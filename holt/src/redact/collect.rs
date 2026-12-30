@@ -531,98 +531,101 @@ fn before_slash(s: &str) -> &str {
 }
 
 impl Collector {
+    /// What the values in V are by their keys, and what `scan` finds in its
+    /// strings and keys.  KEY is V's own (an array's items have the array's),
+    /// PARENT that of the object it is in.
     fn walk(&mut self, v: &Value, key: &str, parent: &str) {
+        // autorewritten
         match v {
-            Value::Obj(kv) => {
-                // A GPT disk's protective MBR: its disk signature is only in
-                // its entry's PARTUUID (SIGNATURE-01, which string() leaves
-                // for a disk_signature key that a GPT dump hasn't), and load
-                // writes it back (load::commands::pmbr_signature).  KIWI's
-                // images have one (microos, docs/design/aeon.md M3).
-                if key == "protective_mbr" {
-                    if let Some(u) = v.at(&["entries", "0", "uuid"]).and_then(Value::as_str) {
-                        if is_mbr_partuuid(u.trim()) {
-                            self.hex(&u.trim()[..8], Kind::Id);
-                        }
-                    }
-                }
-                if v.get("type").and_then(Value::as_str) == Some("zfs_member") {
-                    if let Some(l) = v.get("label").and_then(Value::as_str) {
-                        self.pool_labels.insert(l.to_string());
-                    }
-                }
-                if key == "md_arrays"
-                    || v.get("type").and_then(Value::as_str) == Some("linux_raid_member")
-                {
-                    if let Some(l) = v.get("label").and_then(Value::as_str) {
-                        self.md_labels.insert(l.to_string());
-                    }
-                }
-                for (k, x) in kv {
+            Value::Obj(members) => {
+                self.object(v, key);
+                for (k, x) in members {
                     // Not the topology's keys ("vda2 (partition, 1 GiB) ext4
                     // \"photos\""): those are text, holding names.
                     if !k.contains([' ', '"']) {
                         self.vocab.insert(k.clone());
-                        for part in k.split(['_', '-', '.', ':', '/']) {
-                            self.vocab.insert(part.to_string());
-                        }
+                        let parts = k.split(['_', '-', '.', ':', '/']);
+                        self.vocab.extend(parts.map(str::to_string));
                     }
                     self.scan(k);
                     self.walk(x, k, key);
                 }
             }
-            Value::Arr(a) => {
-                for x in a {
+            Value::Arr(items) => {
+                for x in items {
                     self.walk(x, key, parent);
                 }
             }
             Value::Str(s) => self.string(s, key, parent),
-            Value::UInt(n) => self.number(*n, key, parent),
-            Value::Int(n) if *n > 0 => self.number(*n as u64, key, parent),
-            _ => {}
+            _ => {
+                if let Some(n) = v.as_u64() {
+                    self.number(n, key, parent);
+                }
+            }
         }
     }
 
-    fn number(&mut self, n: u64, key: &str, parent: &str) {
-        if key == "hostid" || (key == "value" && parent == "hostid") {
-            if n != 0 {
-                self.add(Ident::Dec(n, 8));
-            }
-        } else if (GUID_KEYS.contains(&key) || (key == "value" && GUID_KEYS.contains(&parent)))
-            && n >= 10_000_000
+    /// What the object V, under KEY, tells as a whole.
+    fn object(&mut self, v: &Value, key: &str) {
+        // autorewritten
+        // A GPT disk's protective MBR: its disk signature is only in its
+        // entry's PARTUUID (SIGNATURE-01, which `odd_uuid` leaves for a
+        // disk_signature key that a GPT dump hasn't), and load writes it
+        // back (load::commands::pmbr_signature).  KIWI's images have one
+        // (microos, docs/design/aeon.md M3).
+        if key == "protective_mbr"
+            && let Some(partuuid) = v.str_at(&["entries", "0", "uuid"]).map(str::trim)
+            && is_mbr_partuuid(partuuid)
         {
+            self.hex(&partuuid[..8], Kind::Id);
+        }
+        if let Some(label) = v.get_str("label") {
+            let fs = v.get_str("type");
+            if fs == Some("zfs_member") {
+                self.pool_labels.insert(label.to_string());
+            }
+            if fs == Some("linux_raid_member") || key == "md_arrays" {
+                self.md_labels.insert(label.to_string());
+            }
+        }
+    }
+
+    /// N, where its `property` says that it is a hostid or a ZFS GUID.
+    fn number(&mut self, n: u64, key: &str, parent: &str) {
+        let key = property(key, parent);
+        if key == "hostid" && n != 0 {
+            self.add(Ident::Dec(n, 8));
+        } else if GUID_KEYS.contains(&key) && n >= 10_000_000 {
             self.add(Ident::Dec(n, 16));
         }
     }
 
     fn string(&mut self, s: &str, key: &str, parent: &str) {
-        // A PXE entry names its NIC by a MAC() node in its device path,
-        // which only some firmware also puts in the description (QEMU's
-        // "MAC:5254..."; the Lenovo A100's says only "Realtek PCIe GBE
-        // Family Controller"): learned from the load option itself.
-        if key == "load_option_hex" {
-            for d in load_option_macs(s) {
-                if !self
-                    .idents
-                    .iter()
-                    .any(|i| matches!(i, Ident::Hex(x, _, _) if *x == d))
-                {
-                    self.add(Ident::Hex(d.clone(), d, Kind::Mac));
+        // autorewritten
+        if is_blob_key(key) {
+            // A PXE entry names its NIC by a MAC() node in its device path,
+            // which only some firmware also puts in the description (QEMU's
+            // "MAC:5254..."; the Lenovo A100's says only "Realtek PCIe GBE
+            // Family Controller"): learned from the load option itself.
+            if key == "load_option_hex" {
+                for mac in load_option_macs(s) {
+                    self.hex(&mac, Kind::Mac);
                 }
             }
-        }
-        if is_blob_key(key) {
             self.blob(key, s);
             return;
         }
         if TYPE_KEYS.contains(&key) {
-            for (a, b) in uuid_spans(s) {
-                self.types.insert(s[a..b].to_ascii_lowercase());
-            }
+            let types = uuid_spans(s).into_iter();
+            self.types
+                .extend(types.map(|(a, b)| s[a..b].to_ascii_lowercase()));
             return;
         }
         self.scan(s);
         let t = s.trim();
+        if t.is_empty() {
+            return;
+        }
         // An LVM UUID as the whole value of its own key, whatever its
         // letters: scan's lvm_spans wants a digit and a letter so that words
         // don't pass, and vanilla3's lvol0_pmspare had a UUID of letters only
@@ -632,76 +635,96 @@ impl Collector {
         {
             self.add(Ident::Lvm(t.replace('-', "")));
         }
-        // A qube the user named (storage.qubes): redacted as a hostname is,
-        // in the LV names made from it too; the stock ones are kept.
-        if key == "qube" && parent != "raw_volume" && !t.is_empty() && !generic_qube(t) {
-            self.add(Ident::Name(Kind::Hostname, t.to_string()));
-        }
-        if HOST_KEYS.contains(&key) && !t.is_empty() {
-            self.add(Ident::Name(Kind::Hostname, t.to_string()));
-            if let Some((short, _)) = t.split_once('.') {
-                self.add(Ident::Name(Kind::Hostname, short.to_string()));
+        let prop = property(key, parent);
+        match key {
+            // A qube the user named (storage.qubes): redacted as a hostname
+            // is, in the LV names made from it too; the stock ones are kept.
+            "qube" if parent != "raw_volume" && !generic_qube(t) => {
+                self.add(Ident::Name(Kind::Hostname, t.to_string()));
             }
-        } else if key == "machine_id" {
-            if t.len() == 32 && t.bytes().all(is_hex) {
-                if let Ok(arr) = <[u8; 16]>::try_from(hex_bytes(&t.to_ascii_lowercase())) {
-                    self.add(Ident::Uuid(arr, Kind::MachineId));
+            _ if HOST_KEYS.contains(&key) => {
+                self.add(Ident::Name(Kind::Hostname, t.to_string()));
+                if let Some((short, _)) = t.split_once('.') {
+                    self.add(Ident::Name(Kind::Hostname, short.to_string()));
                 }
             }
-        } else if SERIAL_KEYS.contains(&key) && !t.is_empty() {
-            self.add(Ident::Name(Kind::Serial, t.to_string()));
-            // naa.5002538e..., eui.0025...: the hex also names wwn-0x... links.
-            if let Some((_, h)) = t.split_once('.') {
-                if h.len() >= 8 && h.bytes().all(is_hex) {
-                    self.hex(h, Kind::Id);
+            "machine_id" if t.len() == 32 && t.bytes().all(is_hex) => {
+                if let Ok(id) = <[u8; 16]>::try_from(hex_bytes(t)) {
+                    self.add(Ident::Uuid(id, Kind::MachineId));
                 }
             }
-        } else if LABEL_KEYS.contains(&key) && !t.is_empty() {
-            // md names its arrays "host:N" after the host that made them.
-            if let Some((h, n)) = t.rsplit_once(':') {
-                if !h.is_empty()
-                    && !n.is_empty()
-                    && n.bytes().all(|c| c.is_ascii_digit())
-                    && !h.contains(['/', ' '])
+            _ if SERIAL_KEYS.contains(&key) => {
+                self.add(Ident::Name(Kind::Serial, t.to_string()));
+                // naa.5002538e..., eui.0025...: the hex also names wwn-0x...
+                // links.
+                if let Some((_, wwn)) = t.split_once('.')
+                    && wwn.bytes().all(is_hex)
                 {
-                    self.add(Ident::Name(Kind::Hostname, h.to_string()));
+                    self.hex(wwn, Kind::Id);
                 }
             }
-            self.add(Ident::Name(Kind::Label, s.to_string()));
-        } else if ["key_file", "keyfile", "key", "keyfiles", crate::keylink::RESOLVED].contains(&key) {
-            self.key_path(t);
-        } else if key == "keylocation" || (key == "value" && parent == "keylocation") {
-            if let Some(p) = t.strip_prefix("file://") {
-                // A home is one only where a path starts.
-                self.scan(p);
-                self.key_path(p);
-            }
-        } else if HEX_KEYS.contains(&key) || (key == "value" && HEX_KEYS.contains(&parent)) {
-            let h = t.trim_start_matches("0x");
-            if h.len() >= 8 && h.bytes().all(|c| is_hex(c) || c == b'-') {
-                self.hex(h, Kind::Id);
-            }
-        } else if GUID_KEYS.contains(&key) || (key == "value" && GUID_KEYS.contains(&parent)) {
-            if let Ok(n) = t.parse::<u64>() {
-                self.number(n, key, parent);
-            }
-        } else if key.ends_with("uuid") || key.ends_with("guid") || key == "uuid" {
-            // What isn't canonical (scan has those): FAT's 3051-B739, NTFS's
-            // 16 digits, ZFS's decimal pool GUID.  Not an MBR PARTUUID
-            // (signature-NN): the signature itself is learned.
-            if t.len() >= 8 && t.bytes().all(|c| c.is_ascii_digit()) {
-                if let Ok(n) = t.parse::<u64>() {
-                    self.add(Ident::Dec(n, 16));
+            _ if LABEL_KEYS.contains(&key) => {
+                if let Some(host) = md_host(t) {
+                    self.add(Ident::Name(Kind::Hostname, host.to_string()));
                 }
-            } else if t.bytes().all(|c| is_hex(c) || c == b'-')
-                && t.bytes().filter(|&c| is_hex(c)).count() >= 8
-                && uuid_spans(t).is_empty()
-                && !is_mbr_partuuid(t)
-            {
-                self.hex(t, Kind::Id);
+                // With the spaces around it, which are part of the label.
+                self.add(Ident::Name(Kind::Label, s.to_string()));
             }
+            "key_file" | "keyfile" | "key" | "keyfiles" | crate::keylink::RESOLVED => {
+                self.key_path(t);
+            }
+            _ if prop == "keylocation" => {
+                if let Some(path) = t.strip_prefix("file://") {
+                    // A home is one only where a path starts.
+                    self.scan(path);
+                    self.key_path(path);
+                }
+            }
+            _ if HEX_KEYS.contains(&prop) => {
+                let digits = t.trim_start_matches("0x");
+                if digits.bytes().all(hex_or_dash) {
+                    self.hex(digits, Kind::Id);
+                }
+            }
+            _ if GUID_KEYS.contains(&prop) => {
+                if let Ok(n) = t.parse() {
+                    self.number(n, key, parent);
+                }
+            }
+            _ if key.ends_with("uuid") || key.ends_with("guid") => self.odd_uuid(t),
+            _ => {}
         }
     }
+
+    /// A UUID or GUID that isn't canonical (`scan` has those): FAT's
+    /// 3051-B739, NTFS's 16 digits, ZFS's decimal pool GUID.  Not an MBR
+    /// PARTUUID (signature-NN): the signature itself is learned.
+    fn odd_uuid(&mut self, t: &str) {
+        if t.len() >= 8 && t.bytes().all(|c| c.is_ascii_digit()) {
+            if let Ok(n) = t.parse() {
+                self.add(Ident::Dec(n, 16));
+            }
+        } else if t.bytes().all(hex_or_dash) && uuid_spans(t).is_empty() && !is_mbr_partuuid(t) {
+            self.hex(t, Kind::Id);
+        }
+    }
+}
+
+fn hex_or_dash(c: u8) -> bool {
+    is_hex(c) || c == b'-'
+}
+
+/// The key that says what a value is.  A ZFS property is an object with a
+/// "value": {"hostid": {"value": 1}}.
+fn property<'a>(key: &'a str, parent: &'a str) -> &'a str {
+    if key == "value" { parent } else { key }
+}
+
+/// The host in an md array's name: "host:N", after the one that made it.
+fn md_host(label: &str) -> Option<&str> {
+    let (host, n) = label.rsplit_once(':')?;
+    let numbered = !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit());
+    (numbered && !host.is_empty() && !host.contains(['/', ' '])).then_some(host)
 }
 
 impl Collector {

@@ -157,148 +157,151 @@ fn assignment(sys: &Sys, abs: &str, key: &str) -> Option<String> {
         .find_map(|(k, value)| (k == key).then_some(value))
 }
 
-/// Linux's and the BSDs' hint files that name the zone, in order: a link
-/// among them names it by its target (Slackware's).
-const HINTS: &[&str] = &[
+/// What libc reads the zone from, on Linux and the BSDs.
+const LOCALTIME: &str = "/etc/localtime";
+
+/// Linux's and the BSDs' files that name the zone, in order: Debian's,
+/// Slackware's (a link to the zone's file) and FreeBSD's.
+const HINTS: [&str; 3] = [
     "/etc/timezone",
     "/etc/localtime-copied-from",
     "/var/db/zoneinfo",
 ];
 
-/// A copied /etc/localtime's zone: the first zoneinfo file with the same
-/// bytes, zone1970.tab's names first, then zone.tab's, then UTC's.
-fn content_match(sys: &Sys, zi: &str, file: &str) -> Option<String> {
-    let mut names: Vec<String> = Vec::new();
-    for tab in ["zone1970.tab", "zone.tab", "tzdata.zi"] {
-        let Some(t) = sys.read(&format!("{zi}/{tab}")) else {
-            continue;
-        };
-        for l in t.lines() {
-            if l.starts_with('#') {
-                continue;
-            }
-            let name = if tab == "tzdata.zi" {
-                // Its zone lines: "Z Europe/Berlin ...".
-                match l.split_whitespace().collect::<Vec<_>>().as_slice() {
-                    ["Z", n, ..] => (*n).to_string(),
-                    _ => continue,
-                }
-            } else {
-                match l.split('\t').nth(2) {
-                    Some(n) => n.to_string(),
-                    None => continue,
-                }
-            };
-            if olson(&name) && !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    for n in ["UTC", "Etc/UTC"] {
-        if !names.iter().any(|x| x == n) {
-            names.push(n.to_string());
-        }
-    }
-    let src = resolve(sys, file);
-    let size = sys.file_size(&src)?;
-    names
-        .iter()
-        .take(MATCH_MAX)
-        .find(|n| {
-            let p = format!("{zi}/{n}");
-            sys.file_size(&p) == Some(size) && sys.same_bytes(&src, &p) == Some(true)
-        })
-        .cloned()
-}
-
 /// Where the zone came from: (zone, `zone_from`, `zone_file`).
-fn zone(sys: &Sys, fam: Option<Family>) -> (Option<String>, &'static str, Option<String>) {
-    let zi = zoneinfo_dir(fam);
+type Found = (Option<String>, &'static str, Option<String>);
+
+const NOT_FOUND: Found = (None, "none", None);
+
+/// The zone of the system SYS, FAM its family (None: Linux).
+fn zone(sys: &Sys, fam: Option<Family>) -> Found {
+    // autorewritten
+    let tree = zoneinfo_dir(fam);
     match fam {
-        Some(Family::Illumos) => {
-            // init(8): TZ= in /etc/default/init.  A name the zoneinfo tree
-            // has; a POSIX string (EST5EDT, as some installs write) is
-            // the rule itself, read by `json`.
-            let tz = assignment(sys, "/etc/default/init", "TZ");
-            match tz.filter(|t| olson(t)) {
-                Some(t) if sys.is_file(&format!("{zi}/{t}")) => {
-                    let f = format!("{zi}/{t}");
-                    (Some(t), "hint-file", Some(f))
-                }
-                _ => (None, "none", None),
-            }
-        }
+        Some(Family::Illumos) => illumos_zone(sys, tree),
+        // Haiku has no zoneinfo tree, so no `TZif` file and no rule.
         Some(Family::Haiku) => {
-            // The Time preferences' flattened BMessage (low confidence:
-            // its "timezone" field read as text).  Haiku has no zoneinfo
-            // tree, so no TZif file and no rule.
-            match haiku_zone(sys) {
-                Some(z) => (Some(z), "hint-file", None),
-                None => (None, "none", None),
-            }
+            haiku_zone(sys).map_or(NOT_FOUND, |zone| (Some(zone), "hint-file", None))
         }
-        _ => {
-            let lt = "/etc/localtime";
-            if let Some(t) = sys.readlink(lt) {
-                if let Some(z) = zone_of_target(&t) {
-                    return (Some(z), "symlink", Some(lt.to_string()));
-                }
-            }
-            // A hint that disagrees with a copied /etc/localtime is stale
-            // (a Gentoo-style copy beside an old /etc/timezone): the copy
-            // is what libc reads, so its bytes decide (review of RT10l).
-            let agrees = |z: &str| {
-                let p = format!("{zi}/{z}");
-                sys.readlink(lt).is_some()
-                    || !sys.is_file(lt)
-                    || !sys.is_file(&p)
-                    || sys.same_bytes(&resolve(sys, lt), &p) != Some(false)
-            };
-            for h in HINTS {
-                let z = match sys.readlink(h) {
-                    Some(t) => zone_of_target(&t),
-                    None => named_in(sys, h),
-                };
-                if let Some(z) = z.filter(|z| agrees(z)) {
-                    let file = if sys.is_file(lt) {
-                        lt.to_string()
-                    } else {
-                        format!("{zi}/{z}")
-                    };
-                    return (Some(z), "hint-file", Some(file));
-                }
-            }
-            // Old Red Hat and SUSE: ZONE= / TIMEZONE= in /etc/sysconfig/clock.
-            for key in ["ZONE", "TIMEZONE"] {
-                if let Some(z) = assignment(sys, "/etc/sysconfig/clock", key).filter(|z| olson(z) && agrees(z)) {
-                    return (Some(z), "hint-file", sys.is_file(lt).then(|| lt.to_string()));
-                }
-            }
-            if sys.is_file(lt) {
-                if let Some(z) = content_match(sys, zi, lt) {
-                    return (Some(z), "content-match", Some(lt.to_string()));
-                }
-                return (None, "none", Some(lt.to_string()));
-            }
-            (None, "none", None)
-        }
+        _ => localtime_zone(sys, tree),
     }
 }
 
-/// Haiku's zone from `~/config/settings/Time settings` (the dump runs as
-/// the one user, home /boot/home): the first Olson name after the field
-/// name "timezone".
+/// Linux's and the BSDs' zone (Redox and Genode are looked at the same way):
+/// /etc/localtime's link, then the files that name the zone, then the
+/// zoneinfo file /etc/localtime is a copy of.
+fn localtime_zone(sys: &Sys, tree: &str) -> Found {
+    // autorewritten
+    let link = sys.readlink(LOCALTIME);
+    if let Some(zone) = link.as_deref().and_then(zone_of_target) {
+        return (Some(zone), "symlink", Some(LOCALTIME.to_string()));
+    }
+    let localtime = || sys.is_file(LOCALTIME).then(|| LOCALTIME.to_string());
+    for hint in HINTS {
+        // A link names the zone by its target, not by what it leads to.
+        let named = match sys.readlink(hint) {
+            Some(target) => zone_of_target(&target),
+            None => named_in(sys, hint),
+        };
+        if let Some(zone) = named.filter(|zone| !stale(sys, tree, zone)) {
+            let file = localtime().unwrap_or_else(|| format!("{tree}/{zone}"));
+            return (Some(zone), "hint-file", Some(file));
+        }
+    }
+    // Old Red Hat's key, then old SUSE's.
+    for key in ["ZONE", "TIMEZONE"] {
+        let named = assignment(sys, "/etc/sysconfig/clock", key);
+        if let Some(zone) = named.filter(|zone| olson(zone) && !stale(sys, tree, zone)) {
+            // Without /etc/localtime `json` turns to the tree's file itself.
+            return (Some(zone), "hint-file", localtime());
+        }
+    }
+    let Some(file) = localtime() else {
+        return NOT_FOUND;
+    };
+    match content_match(sys, tree) {
+        Some(zone) => (Some(zone), "content-match", Some(file)),
+        None => (None, "none", Some(file)),
+    }
+}
+
+/// Whether /etc/localtime is a copy of another zone's file than ZONE's (a
+/// Gentoo-style copy beside an old /etc/timezone): the copy is what libc
+/// reads, so a hint yields to its bytes (review of `RT10l`).  A hint that
+/// can't be checked stands.
+fn stale(sys: &Sys, tree: &str, zone: &str) -> bool {
+    let file = format!("{tree}/{zone}");
+    sys.readlink(LOCALTIME).is_none()
+        && sys.is_file(LOCALTIME)
+        && sys.is_file(&file)
+        && sys.same_bytes(&resolve(sys, LOCALTIME), &file) == Some(false)
+}
+
+/// The zone /etc/localtime is a copy of: the first of the zoneinfo tree's
+/// whose file has the same bytes.
+fn content_match(sys: &Sys, tree: &str) -> Option<String> {
+    let zones = listed_zones(sys, tree);
+    let localtime = resolve(sys, LOCALTIME);
+    let size = sys.file_size(&localtime)?;
+    zones.into_iter().take(MATCH_MAX).find(|zone| {
+        let file = format!("{tree}/{zone}");
+        sys.file_size(&file) == Some(size) && sys.same_bytes(&localtime, &file) == Some(true)
+    })
+}
+
+/// The zones the zoneinfo tree's own lists name, each once: zone1970.tab's
+/// first, then what zone.tab and tzdata.zi add, then UTC, which the first
+/// two leave out.
+fn listed_zones(sys: &Sys, tree: &str) -> Vec<String> {
+    // autorewritten
+    let mut zones = Vec::new();
+    for list in ["zone1970.tab", "zone.tab", "tzdata.zi"] {
+        let text = sys.read(&format!("{tree}/{list}")).unwrap_or_default();
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            let zone = if list == "tzdata.zi" {
+                // "Z Europe/Berlin 0:53:28 - LMT 1893 Ap"
+                let mut words = line.split_whitespace();
+                words.next().filter(|word| *word == "Z").and(words.next())
+            } else {
+                // Countries, coordinates, zone, perhaps a comment.
+                line.split('\t').nth(2)
+            };
+            zones.extend(zone.filter(|zone| olson(zone)).map(str::to_string));
+        }
+    }
+    zones.extend(["UTC", "Etc/UTC"].map(str::to_string));
+    let mut seen = std::collections::HashSet::new();
+    zones.retain(|zone| seen.insert(zone.clone()));
+    zones
+}
+
+/// illumos' zone, init(8)'s `TZ=` in /etc/default/init: a name the zoneinfo
+/// tree has.  Otherwise it may be a POSIX rule, which `json` reads; some
+/// installs write EST5EDT, which can be either.
+fn illumos_zone(sys: &Sys, tree: &str) -> Found {
+    if let Some(zone) = assignment(sys, "/etc/default/init", "TZ").filter(|tz| olson(tz)) {
+        let file = format!("{tree}/{zone}");
+        if sys.is_file(&file) {
+            return (Some(zone), "hint-file", Some(file));
+        }
+    }
+    NOT_FOUND
+}
+
+/// Haiku's zone, from the Time preferences of its one user (home
+/// /boot/home): a flattened `BMessage`, read as text (low confidence), the
+/// first Olson name with a slash after the field name "timezone".
 fn haiku_zone(sys: &Sys) -> Option<String> {
-    let p = "/boot/home/config/settings/Time settings";
-    if sys.file_size(p)? > 64 << 10 {
+    // autorewritten
+    let settings = "/boot/home/config/settings/Time settings";
+    if sys.file_size(settings)? > 64 << 10 {
         return None;
     }
-    let b = sys.read_bytes(p)?;
-    let at = b.windows(8).position(|w| w == b"timezone")? + 8;
-    b[at..]
-        .split(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+')))
-        .filter_map(|w| std::str::from_utf8(w).ok())
-        .find(|w| w.contains('/') && olson(w))
+    let text = sys.read(settings)?;
+    let (_, after) = text.split_once("timezone")?;
+    after
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "/_-+".contains(c)))
+        .find(|word| word.contains('/') && olson(word))
         .map(str::to_string)
 }
 

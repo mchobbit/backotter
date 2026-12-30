@@ -396,106 +396,138 @@ impl Collector {
     /// The addresses, servers and login names in V, a dump without its
     /// passwords (`scrub_value`), by their shape and by their key.
     fn shapes(&mut self, v: &Value, key: &str, parent: &str) {
-        let s = match v {
-            Value::Obj(kv) => {
-                let net = mount_entry(kv);
-                for (k, x) in kv {
-                    if let (Some(net), "spec" | "source", Some(s)) = (net, k.as_str(), x.as_str()) {
-                        for l in mount_logins(s, net) {
-                            self.login(&l);
+        // autorewritten
+        match v {
+            Value::Obj(members) => {
+                let mount = mount_entry(members);
+                for (k, x) in members {
+                    if let Some(network) = mount
+                        && (k == "spec" || k == "source")
+                        && let Some(source) = x.as_str()
+                    {
+                        for login in mount_logins(source, network) {
+                            self.login(&login);
                         }
                     }
                     self.addresses(k, false);
                     self.names(k);
                     self.shapes(x, k, key);
                 }
-                return;
             }
-            Value::Arr(a) => {
-                for x in a {
+            Value::Arr(items) => {
+                for x in items {
                     self.shapes(x, key, parent);
                 }
-                return;
             }
-            Value::Str(s) if !is_blob_key(key) && !TYPE_KEYS.contains(&key) => s,
-            _ => return,
-        };
-        self.addresses(s, false);
-        self.names(s);
-        let key = if key == "value" { parent } else { key };
-        match key {
-            "vfstab" => self.mount_lines(s),
-            // A key server's URL.
-            "keylocation" => {
-                for l in text_logins(s) {
-                    self.login(&l);
-                }
-            }
-            // An HTTP boot entry's Uri(): a name, for the load option's
-            // bytes hold it too.
-            "device_path" => {
-                for h in text_logins(s).into_iter().filter_map(|l| l.host) {
-                    if private_host(&h) && h.contains(char::is_alphabetic) && !h.contains(':') {
-                        self.add(Ident::Name(Kind::Hostname, h));
-                    }
-                }
-            }
-            // mdadm.conf's: zelda, zelda@tower, Zelda <zelda@tower>.
-            "mailaddr" | "mailfrom" => {
-                for w in s.split(|c: char| c.is_whitespace() || "<>,\"".contains(c)) {
-                    let (user, host) = w.split_once('@').map_or((w, None), |(u, h)| (u, Some(h)));
-                    if host.is_none_or(|h| !h.contains('.')) {
-                        self.login(&Login {
-                            user: Some(user.to_string()),
-                            host: host.map(str::to_string),
-                            ..Login::default()
-                        });
-                    }
-                }
-            }
-            // FreeBSD's: -maproot=root desktop laptop.example.org
-            "sharenfs" if s.starts_with('-') => {
-                for h in s.split_whitespace() {
-                    // Options, and `-mask 0xffffff00`.
-                    if h.starts_with('-') || h.starts_with("0x") {
-                        continue;
-                    }
-                    let h = h.split('/').next().unwrap_or("");
-                    let name = h.contains(char::is_alphabetic) && !h.contains(['.', ':']);
-                    if name && !generic_login(h) {
-                        self.said(Kind::Hostname, h, &[(" ", "")]);
-                    }
-                    self.login(&Login {
-                        host: Some(h.to_string()),
-                        ..Login::default()
-                    });
-                }
-            }
-            // rw=desktop:laptop.example.org:@192.168.1.0/24,root=desktop
-            "sharenfs" => {
-                let lists = s.split(',').filter_map(|i| i.split_once('='));
-                for (_, l) in lists.filter(|(k, _)| ["rw", "ro", "root", "access"].contains(k)) {
-                    for h in l.split(':') {
-                        // *.example.org names the domain; *.lan no one.
-                        let any = h.starts_with('*');
-                        let h = h.trim_start_matches(['-', '@', '.', '*']);
-                        let h = h.split('/').next().unwrap_or("");
-                        let host = Some(h.to_string()).filter(|h| {
-                            !h.is_empty() && !h.contains('*') && (!any || h.contains('.'))
-                        });
-                        if host.is_some() && !h.contains('.') && h.contains(char::is_alphabetic) {
-                            self.said(Kind::Hostname, h, &[("=", ""), (":", "")]);
-                        }
-                        self.login(&Login {
-                            host,
-                            ..Login::default()
-                        });
-                    }
-                }
+            Value::Str(s) if !is_blob_key(key) && !TYPE_KEYS.contains(&key) => {
+                self.addresses(s, false);
+                self.names(s);
+                // A ZFS property is an object with a "value".
+                self.names_under(if key == "value" { parent } else { key }, s);
             }
             _ => {}
         }
     }
+
+    /// The servers and login names in S that only its KEY tells.
+    fn names_under(&mut self, key: &str, s: &str) {
+        // autorewritten
+        match key {
+            "vfstab" => self.mount_lines(s),
+            // A key server's URL.
+            "keylocation" => {
+                for login in text_logins(s) {
+                    self.login(&login);
+                }
+            }
+            // An HTTP boot entry's Uri(): a name, not only where it is said
+            // to be a server, for the load option's bytes hold it too.
+            "device_path" => {
+                for host in text_logins(s).into_iter().filter_map(|l| l.host) {
+                    let name = host.contains(char::is_alphabetic) && !host.contains(':');
+                    if name && private_host(&host) {
+                        self.add(Ident::Name(Kind::Hostname, host));
+                    }
+                }
+            }
+            "mailaddr" | "mailfrom" => self.mail_names(s),
+            "sharenfs" if s.starts_with('-') => self.exports_hosts(s),
+            "sharenfs" => self.share_hosts(s),
+            _ => {}
+        }
+    }
+
+    /// mdadm.conf's: zelda, zelda@tower, Zelda <zelda@tower>.
+    fn mail_names(&mut self, s: &str) {
+        // autorewritten
+        for word in s.split(|c: char| c.is_whitespace() || "<>,\"".contains(c)) {
+            let (user, host) = match word.split_once('@') {
+                Some((user, host)) => (user, Some(host)),
+                None => (word, None),
+            };
+            // One with a domain is an address (`mail_spans`).
+            if host.is_none_or(|h| !h.contains('.')) {
+                self.login(&Login {
+                    user: Some(user.to_string()),
+                    host: host.map(str::to_string),
+                    ..Login::default()
+                });
+            }
+        }
+    }
+
+    /// FreeBSD's sharenfs, as exports(5) has it:
+    /// `-maproot=root desktop laptop.example.org`.
+    fn exports_hosts(&mut self, s: &str) {
+        // autorewritten
+        for word in s.split_whitespace() {
+            // Options, and `-mask 0xffffff00`.
+            if word.starts_with('-') || word.starts_with("0x") {
+                continue;
+            }
+            let host = before_slash(word);
+            let short = host.contains(char::is_alphabetic) && !host.contains(['.', ':']);
+            if short && !generic_login(host) {
+                self.said(Kind::Hostname, host, &[(" ", "")]);
+            }
+            self.share_host(host);
+        }
+    }
+
+    /// illumos's and Linux's sharenfs:
+    /// `rw=desktop:laptop.example.org:@192.168.1.0/24,root=desktop`.
+    fn share_hosts(&mut self, s: &str) {
+        // autorewritten
+        for (option, list) in s.split(',').filter_map(|item| item.split_once('=')) {
+            if !["rw", "ro", "root", "access"].contains(&option) {
+                continue;
+            }
+            for item in list.split(':') {
+                let host = before_slash(item.trim_start_matches(['-', '@', '.', '*']));
+                // *.example.org names the domain; *.lan no one.
+                let no_one = item.starts_with('*') && !host.contains('.');
+                if host.contains('*') || no_one {
+                    continue;
+                }
+                if host.contains(char::is_alphabetic) && !host.contains('.') {
+                    self.said(Kind::Hostname, host, &[("=", ""), (":", "")]);
+                }
+                self.share_host(host);
+            }
+        }
+    }
+
+    fn share_host(&mut self, host: &str) {
+        self.login(&Login {
+            host: Some(host.to_string()),
+            ..Login::default()
+        });
+    }
+}
+
+/// A network without its mask (192.168.1.0/24).
+fn before_slash(s: &str) -> &str {
+    s.split_once('/').map_or(s, |(network, _)| network)
 }
 
 impl Collector {

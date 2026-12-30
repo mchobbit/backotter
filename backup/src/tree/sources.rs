@@ -116,29 +116,35 @@ fn one(entry: &Value) -> Result<Source, String> {
 /// bundle's bko-holt: both mount read-only and write nothing to the device.
 pub const HINT_COMMANDS: &[&str] = &["ro-mount", "xfs-mount"];
 
-/// A word a hint gives `mount` or bko-holt: nothing an option parser
-/// could take for an option, no white space or control character.
+/// Whether W, a hint's device or options, can be a word for `mount`: nothing
+/// an option parser could take for an option, no white space or control
+/// character.  (`command_ok` checks the words of a hint's command.)
 fn word_ok(w: &str) -> bool {
-    !w.is_empty() && !w.starts_with('-') && !w.chars().any(|c| c.is_whitespace() || c.is_control())
+    let plain = |c: char| !c.is_whitespace() && !c.is_control();
+    !w.is_empty() && !w.starts_with('-') && w.chars().all(plain)
 }
 
+/// Whether T can be a file system type's name.
+fn fstype_ok(t: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    !t.starts_with('-') && t.bytes().all(plain)
+}
+
+/// A source's mount hint M.
 fn hint(m: &Value) -> Result<Hint, String> {
+    // autorewritten
     let device = text(m, "device")?;
     let fstype = text(m, "fstype")?;
     // ZFS allows spaces in a dataset's name (a boot environment's).
-    let word = if fstype == "zfs" {
-        device.replace(' ', "_")
+    let mountable = if fstype == "zfs" {
+        word_ok(&device.replace(' ', "_"))
     } else {
-        device.clone()
+        word_ok(&device)
     };
-    if !word_ok(&word) {
+    if !mountable {
         return Err(format!("device {device:?} can't be given to mount"));
     }
-    if !fstype
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        || fstype.starts_with('-')
-    {
+    if !fstype_ok(&fstype) {
         return Err(format!("fstype {fstype:?} isn't a file system type's name"));
     }
     let options = text(m, "options")?;
@@ -149,16 +155,7 @@ fn hint(m: &Value) -> Result<Hint, String> {
     }
     let command = match m.get("command") {
         None | Some(Value::Null) => None,
-        Some(Value::Arr(a)) => {
-            let words: Vec<String> = a
-                .iter()
-                .map(|w| w.as_str().map(str::to_string))
-                .collect::<Option<_>>()
-                .ok_or("command holds something other than words")?;
-            command_ok(&words)?;
-            Some(words)
-        }
-        Some(_) => return Err("command isn't a list of words".into()),
+        Some(c) => Some(command(c)?),
     };
     Ok(Hint {
         device,
@@ -168,29 +165,41 @@ fn hint(m: &Value) -> Result<Hint, String> {
     })
 }
 
-/// A hint's command is `bko-holt SUB ARGS... MOUNTPOINT` with SUB one of
-/// `HINT_COMMANDS`; its last word is replaced by the tool's own mount
-/// point.  Its arguments may be flags (`-t TYPE`).
-fn command_ok(c: &[String]) -> Result<(), String> {
-    match c {
-        [exe, sub, args @ .., _at] if exe == "bko-holt" && !args.is_empty() => {
-            if !HINT_COMMANDS.contains(&sub.as_str()) {
-                return Err(format!(
-                    "command `bko-holt {sub}`: this bko-backup runs only bko-holt {}",
-                    HINT_COMMANDS.join(" and ")
-                ));
-            }
-            if let Some(w) = c
-                .iter()
-                .find(|w| w.is_empty() || w.chars().any(char::is_control))
-            {
-                return Err(format!("command word {w:?}"));
-            }
-            Ok(())
+/// The words of a hint's command C.
+fn command(c: &Value) -> Result<Vec<String>, String> {
+    let list = c.as_array().ok_or("command isn't a list of words")?;
+    let words: Vec<String> = list
+        .iter()
+        .map(|w| w.as_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or("command holds something other than words")?;
+    command_ok(&words)?;
+    Ok(words)
+}
+
+/// Refuses WORDS unless they are `bko-holt SUB ARGS... MOUNTPOINT` with SUB
+/// one of `HINT_COMMANDS`.  The ARGS, one or more, may be flags (`-t TYPE`);
+/// the tool puts its own mount point in place of the last word.
+fn command_ok(words: &[String]) -> Result<(), String> {
+    // autorewritten
+    let sub = match words {
+        [exe, sub, _, .., _mountpoint] if exe == "bko-holt" => sub,
+        _ => {
+            return Err(format!(
+                "command {words:?} isn't `bko-holt SUBCOMMAND ARGS... MOUNTPOINT`"
+            ));
         }
-        _ => Err(format!(
-            "command {c:?} isn't `bko-holt SUBCOMMAND ARGS... MOUNTPOINT`"
-        )),
+    };
+    if !HINT_COMMANDS.contains(&sub.as_str()) {
+        return Err(format!(
+            "command `bko-holt {sub}`: this bko-backup runs only bko-holt {}",
+            HINT_COMMANDS.join(" and ")
+        ));
+    }
+    let bad = |w: &&String| w.is_empty() || w.chars().any(char::is_control);
+    match words.iter().find(bad) {
+        Some(w) => Err(format!("command word {w:?}")),
+        None => Ok(()),
     }
 }
 

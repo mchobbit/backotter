@@ -200,84 +200,90 @@ fn without_end_slashes(path: &str) -> &str {
     }
 }
 
-/// The mounts that aren't backup sources after all:
+/// Takes out of SOURCES the mounts that aren't backup sources after all:
 ///   - with --only-disk (`ONLY_DISK`), a block device's mount that isn't on a
 ///     kept disk (its device isn't in the dump: the backup drive, a USB
 ///     stick), as `BackShot1`'s own tree (bs1-common `internal_mounts`) leaves
 ///     them out;
-///   - a runtime store of ZFS raw/hex key files under /run that fstab
-///     doesn't mount (Ubuntu's keystore, LUKS on the zvol POOL/keystore,
-///     which the initramfs mounts at /run/keystore/POOL): it is the deepest
-///     mount above an encryption root's file:// keylocation, its device is in
-///     the dump, and load writes a new key there (load/commands.rs
-///     `keystores()`, which writes keys only where this leaves the mount
-///     out, and otherwise asks for --key-file), so the old key isn't backed
-///     up, nor restored into the root's /run.  Such a mount anywhere else
-///     (a .mount unit at /keys) is backed up.
+///   - a runtime store of ZFS key files (`runtime_keystores`) whose device is
+///     in the dump: Ubuntu's keystore, LUKS on the zvol POOL/keystore, which
+///     the initramfs mounts at /run/keystore/POOL.  Load writes a new key there
+///     (load/commands.rs `keystores()`, which writes keys only where this
+///     leaves the mount out, and otherwise asks for --key-file), so the old key
+///     isn't backed up, nor restored into the root's /run.  Such a mount
+///     anywhere else (a .mount unit at /keys) is backed up.
 pub fn not_backed_up(
     sources: &mut Vec<BackupSource>,
     only_disk: bool,
     zfs_tools: &Value,
     fstab: &[(&mounts::FstabEntry, Option<String>)],
 ) {
+    // autorewritten
+    // Of all the mounts, those of other disks too: a key on a USB stick
+    // mounted inside another mount isn't in that other one.
     let paths: Vec<String> = sources.iter().map(|s| s.path.clone()).collect();
-    if only_disk {
-        sources.retain(|s| s.device.is_some() || !s.source.starts_with("/dev/"));
-    }
     let fstab: Vec<String> = fstab.iter().map(|(e, _)| e.file.clone()).collect();
-    let stores = runtime_keystores(&paths, zfs_tools, &fstab);
+    let keystores = runtime_keystores(&paths, zfs_tools, &fstab);
+    // A dataset stays: load's `keystores()` writes a key only to a filesystem
+    // that it makes on a device, and otherwise asks for --key-file.
     sources.retain(|s| {
-        s.fstype == "zfs" || s.device.is_none() || !stores.iter().any(|p| p == trim_slash(&s.path))
+        let on_other_disk = only_disk && s.device.is_none() && s.source.starts_with("/dev/");
+        let is_keystore = s.device.is_some()
+            && s.fstype != "zfs"
+            && keystores.iter().any(|k| k == s.path.trim_end_matches('/'));
+        !on_other_disk && !is_keystore
     });
-}
-
-/// PATH without its trailing slashes, `/` kept.
-fn trim_slash(p: &str) -> &str {
-    let t = p.trim_end_matches('/');
-    if t.is_empty() && p.starts_with('/') {
-        "/"
-    } else {
-        t
-    }
 }
 
 /// Of the mount points PATHS, the runtime stores of ZFS key files that
 /// `not_backed_up` leaves out: under /run, none of FSTAB's mount points, and
-/// the deepest of PATHS above a key file of a dataset of `ZFS_TOOLS`.
+/// the deepest of PATHS above the raw or hex key file (`keylocation`
+/// file://...) of an encryption root among the datasets of `ZFS_TOOLS`.  One
+/// that has several keys is there once for each.
 pub(crate) fn runtime_keystores(
     paths: &[String],
     zfs_tools: &Value,
     fstab: &[String],
 ) -> Vec<String> {
-    let keys: Vec<String> = zfs_tools
+    // autorewritten
+    // Without end slashes `/` is empty, and so above every key like any other.
+    let deepest_above = |key: &str| {
+        paths
+            .iter()
+            .map(|p| p.trim_end_matches('/'))
+            .filter(|p| {
+                key.strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|p| p.len())
+    };
+    zfs_tools
         .get("datasets")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|d| {
-            d.get("encryptionroot").is_some()
-                && d.get("encryptionroot") == d.get("name")
-                && matches!(
-                    d.get("keyformat").and_then(Value::as_str),
-                    Some("raw" | "hex") | None
-                )
-        })
-        .filter_map(|d| d.get("keylocation")?.as_str()?.strip_prefix("file://"))
-        .filter(|k| k.starts_with('/') && !k.contains('\0') && !k.split('/').any(|c| c == ".."))
-        .map(str::to_string)
-        .collect();
-    keys.iter()
-        .filter_map(|k| {
-            paths
-                .iter()
-                .map(|p| trim_slash(p))
-                .filter(|&p| p == "/" || k.starts_with(&format!("{p}/")))
-                .max_by_key(|p| p.len())
-        })
+        .filter_map(key_file)
+        .filter_map(deepest_above)
         .filter(|&p| p == "/run" || p.starts_with("/run/"))
-        .filter(|&p| !fstab.iter().any(|f| trim_slash(f) == p))
+        .filter(|&p| !fstab.iter().any(|f| f.trim_end_matches('/') == p))
         .map(str::to_string)
         .collect()
+}
+
+/// The raw or hex key file of DATASET, if it is an encryption root (the others
+/// have their root's key) that has one.  A key whose format the dump doesn't
+/// have counts, a passphrase doesn't.
+fn key_file(dataset: &Value) -> Option<&str> {
+    // autorewritten
+    let root = dataset.get("encryptionroot")?;
+    let format = dataset.get_str("keyformat");
+    if dataset.get("name") != Some(root) || !matches!(format, Some("raw" | "hex") | None) {
+        return None;
+    }
+    let file = dataset.get_str("keylocation")?.strip_prefix("file://")?;
+    // Which mount a path with `..` is on can't be told from its text.
+    let is_plain = !file.contains('\0') && !file.split('/').any(|name| name == "..");
+    is_plain.then_some(file)
 }
 
 /// openKylin's /backup (docs/design/openkylin.md, "bko-holt support";

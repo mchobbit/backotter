@@ -2619,6 +2619,45 @@ pub(super) mod tests {
         }
     }
 
+    /// fstab names its place through a link (/link is one to /), and another file system
+    /// was mounted over it by hand: that one's files went onto fstab's, while a note said
+    /// that fstab's comes back empty.
+    #[test]
+    fn a_line_through_a_link_that_another_mount_covered() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 4000), (UFS_T, 4096, 8150)]);
+        put_ufs(&mut img, 40);
+        put_ufs(&mut img, 4096);
+        for file in ["/data", "/link/data"] {
+            let line = format!("/dev/vtbd1p1\t{file}\tufs\trw");
+            let (t, r, _) = uefi_ufs("fbsd-link", "/dev/vtbd0p2", Some((img.clone(), &line)));
+            let r = r.with(
+                "dumpfs -m /dev/vtbd1p2",
+                "# newfs command for /dev/vtbd1p2 (/dev/vtbd1p2)\nnewfs -O 2 -U -j -t /dev/vtbd1p2 \n",
+            );
+            let mounts = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n/dev/vtbd1p1\t/data\tufs\trw\t2 2\n/dev/vtbd1p2\t/data\tufs\trw\t0 0\n";
+            let r = r.with("mount -p", mounts);
+            let answers = r.answers.clone();
+            let (v, b, lines) = dump_and_plan(&t, r);
+            assert!(b.problems.is_empty(), "{file}: {:?}", b.problems);
+            let on_data: Vec<&String> = lines.iter().filter(|l| l.contains(" /mnt/bko-target/data ") && l.contains("mount -t")).collect();
+            let want = "Mount: mount -t ufs -o rw /dev/vtbd5p2 /mnt/bko-target/data  # vtbd1p2: mounted by no fstab line";
+            assert_eq!(on_data, [want], "{file}");
+            for want in [
+                format!("vtbd1p1: WARNING: its ufs is made anew, EMPTY: it was covered by another mount when the dump was made (fstab's line for {file}), "),
+                "another file system was mounted over fstab's /data (vtbd1p1) when the dump was made: the backup has that one's files, and they go back onto it; ".into(),
+                "the ufs on vtbd1p2 was mounted at /data when the dump was made, though fstab has no line for it: mounted there for the restore, so that its files go back on it; ".into(),
+            ] {
+                let said = b.notes.iter().filter(|n| n.starts_with(&want)).count();
+                assert_eq!(said, 1, "{file}: {want}: {:?}", b.notes);
+            }
+            // (Onto its own disk: refused, as before.)
+            let l = crate::load::layout::Layout::from_json(v).unwrap();
+            let p = only_copies(&t, &answers, &l, &img, &[("vtbd1", "vtbd1")], &[]);
+            let p: Vec<_> = p.iter().map(|p| (p.str_field("dev"), p.str_field("why"))).collect();
+            assert_eq!(p, [(Some("vtbd1p1"), Some("hidden"))], "{file}");
+        }
+    }
+
     /// The dump, the plan and the refusal have one rule for what hides a partition
     /// (`is_covered`): a nullfs of its own place doesn't; one on that place, or on a
     /// directory above it, does, though the partition is mounted for the restore.

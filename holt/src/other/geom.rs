@@ -886,10 +886,11 @@ impl<'a> crate::load::commands::Builder<'a> {
     }
 
     /// Whether nothing was mounted by E, a line of fstab, when the dump was
-    /// made: nothing at its place, or another file system over it there (whose
-    /// files the backup has), though the dump knows the mounts.  E may be of a
-    /// disk that wasn't there.  Not said of /, nor, where nothing else was
-    /// there, of an ESP or what is below /boot, which the restore needs.
+    /// made: nothing at its place (which it may name through a link), or another
+    /// file system over it there (whose files the backup has), though the dump
+    /// knows the mounts.  E may be of a disk that wasn't there.  Not said of /,
+    /// nor, where nothing else was there, of an ESP or what is below /boot,
+    /// which the restore needs.
     pub(super) fn line_off(&self, e: &Value) -> bool {
         // autorewritten
         let Some(file) = e.get_str("file") else {
@@ -904,7 +905,16 @@ impl<'a> crate::load::commands::Builder<'a> {
             return false;
         }
         let on = e.get_str("resolves_to");
-        if let Some(m) = top(mounts, file) {
+        // (A mount's place has no link in it: where FILE has one, the mount is at the
+        // real place.  There a mount of a disk left out doesn't count, as in
+        // `mounts_here`; at FILE itself it does.)
+        let real = self.fstab_real_mount_point(e, file);
+        let seen_at_real = |at: &str| {
+            let here = |m: &&Value| m.get_str("target") == Some(at) && self.is_here(m);
+            mounts.iter().rfind(here)
+        };
+        let seen = top(mounts, file).or_else(|| seen_at_real(real.as_deref()?));
+        if let Some(m) = seen {
             return match m.get_str("device") {
                 Some(device) => on != Some(device),
                 // (One on a mirror has no device in the dump.)
@@ -915,7 +925,7 @@ impl<'a> crate::load::commands::Builder<'a> {
         let needed = file == "/boot"
             || file.starts_with("/boot/")
             || esps.any(|esp| esp.get_str("device") == on);
-        on.is_some() && !needed && self.fstab_real_mount_point(e, file).is_none()
+        on.is_some() && !needed && real.is_none()
     }
 
     /// Notes of the `unknown` partitions that the dump saw something on; their
@@ -2755,6 +2765,168 @@ devfs /dev devfs rw 0 0
         for m in [there, unsaid] {
             assert_eq!(said(std::slice::from_ref(&m), data()), (vec![], 1), "{m:?}");
         }
+    }
+
+    /// A line that names its place through a link (/link is one to /), where another
+    /// mount covered its file system, has the plan of a line that names the place itself:
+    /// it was mounted for the restore, and got the other one's files.
+    #[test]
+    fn a_covered_line_through_a_link() {
+        let line_at = |file: &str| line_of("vtbd1p1", file, "ufs", "rw");
+        let b_at = |at: &str, ty: &str| mount_of("vtbd1p2", at, ty, "rw");
+        let b_line = |options: &str| line_of("vtbd1p2", "/data", "ufs", options);
+        let null = |ty: &str| mount("/usr/home", "/data", ty, "rw");
+        let own = "/dev/vtbd5p1 /mnt/bko-target/data ";
+        let other = "/dev/vtbd5p2 /mnt/bko-target/data ";
+        // What is over /data, lines beside its own, whether its own file system is
+        // mounted there, and whether the other is.
+        for (what, over, more, is_own, is_other) in [
+            ("nothing", vec![], vec![], 1, 0),
+            ("by hand", vec![b_at("/data", "ufs")], vec![], 0, 1),
+            (
+                "listed",
+                vec![b_at("/data", "ufs")],
+                vec![b_line("rw")],
+                0,
+                1,
+            ),
+            (
+                "listed, noauto",
+                vec![b_at("/data", "ufs")],
+                vec![b_line("rw,noauto")],
+                0,
+                1,
+            ),
+            ("a FAT", vec![b_at("/data", "msdosfs")], vec![], 0, 1),
+            (
+                "a dataset",
+                vec![mount("tank/x", "/data", "zfs", "rw")],
+                vec![],
+                0,
+                0,
+            ),
+            ("a nullfs", vec![null("nullfs")], vec![], 1, 0),
+            ("a unionfs", vec![null("unionfs")], vec![], 1, 0),
+        ] {
+            let mut mounts = vec![mount_of("vtbd1p1", "/data", "ufs", "rw")];
+            mounts.extend(over);
+            let planned = |file: &str| {
+                let mut fstab = vec![line_at(file)];
+                fstab.extend(more.clone());
+                let mut v = dump(UFS, &mounts, &fstab);
+                let second = one_more(&mut v, "vtbd1p2", 2);
+                if what == "a FAT" {
+                    second.put("content", json(FAT).get("content").unwrap().clone());
+                }
+                let (b, lines) = plan_of(&v, &[]);
+                let notes = b.notes.iter().map(|n| n.replace("/link/data", "/data"));
+                let lines = having(&lines, "Mount: ").into_iter().map(String::from);
+                (
+                    lines.collect::<Vec<_>>(),
+                    notes.collect::<Vec<_>>(),
+                    b.problems.len(),
+                )
+            };
+            let through = planned("/link/data");
+            assert_eq!(through, planned("/data"), "{what}");
+            let mounted = [own, other].map(|x| having(&through.0, x).len());
+            assert_eq!(mounted, [is_own, is_other], "{what}: {:#?}", through.0);
+        }
+    }
+
+    /// The same, of other places, sources and mounts of it.
+    #[test]
+    fn what_covers_a_line_through_a_link() {
+        // The lines that mount, by the device and the place, and the notes with "fstab's /".
+        let planned = |part: &str, mounts: &[Value], fstab: &[Value]| {
+            let mut v = dump(part, mounts, fstab);
+            let second = one_more(&mut v, "vtbd1p2", 2);
+            for (key, x) in json(UFS).as_object().unwrap() {
+                second.put(key, x.clone());
+            }
+            let (b, lines) = plan_of(&v, &[]);
+            let place = |l: &str| {
+                let l = l.split(" # ").next().unwrap_or_default().trim_end();
+                l.split_once("/dev/vtbd5")
+                    .map(|(_, x)| x.replace("/mnt/bko-target", ""))
+            };
+            let all = having(&lines, "Mount: mount ").into_iter();
+            let notes = having(&b.notes, "fstab's /").into_iter();
+            let notes = notes.filter(|n| !n.contains("WARNING"));
+            (
+                all.filter_map(place).collect::<Vec<_>>(),
+                notes.map(String::from).collect::<Vec<_>>(),
+            )
+        };
+        let a_at = |at: &str| mount_of("vtbd1p1", at, "ufs", "rw");
+        let b_at = |at: &str| mount_of("vtbd1p2", at, "ufs", "rw");
+        let a_line = |file: &str| line_of("vtbd1p1", file, "ufs", "rw");
+        let link = a_line("/link/data");
+        let another = |at: &str| {
+            format!(
+                "another file system was mounted over fstab's {at} (vtbd1p1) when the dump was made: the backup has that one's files, and they go back onto it; the restored system mounts {at} as its fstab says"
+            )
+        };
+
+        // On a directory above it: nothing more is said, as of a line that names the place.
+        let above = [a_at("/srv/data"), b_at("/srv")];
+        for file in ["/link/data", "/srv/data"] {
+            let (at, notes) = planned(UFS, &above, &[a_line(file)]);
+            assert_eq!((at, notes), (vec!["p2 /srv".to_string()], vec![]), "{file}");
+        }
+        // The other's line is before it, so that its own was mounted over that.
+        let both = [a_at("/data"), b_at("/data")];
+        let lines = [line_of("vtbd1p2", "/data", "ufs", "rw"), link.clone()];
+        let covered = (vec!["p2 /data".to_string()], vec![another("/data")]);
+        assert_eq!(planned(UFS, &both, &lines), covered);
+        // By what load doesn't make.
+        let mirror = "something else was mounted over fstab's /data (vtbd1p1) when the dump was made, a gmirror(8) volume, which load doesn't make: its files go into the file system below /data, not onto vtbd1p1; the restored system mounts /data as its fstab says, over them";
+        let mounts = [a_at("/data"), mirror_at("/data")];
+        let (at, notes) = planned(UFS, &mounts, std::slice::from_ref(&link));
+        assert_eq!((at, notes), (vec![], vec![mirror.to_string()]));
+        // Below the link, but not covered.
+        let below = [a_at("/data"), b_at("/data/x")];
+        let want = vec!["p1 /data".to_string(), "p2 /data/x".into()];
+        assert_eq!(planned(UFS, &below, std::slice::from_ref(&link)).0, want);
+        // In a second place too, where nothing covered it: there.
+        let by_label = with(a_at("/two"), "source", "/dev/ufs/old");
+        for second in [a_at("/two"), by_label] {
+            let mounts = [a_at("/data"), b_at("/data"), second];
+            let (at, _) = planned(UFS, &mounts, std::slice::from_ref(&link));
+            assert_eq!(at, ["p2 /data", "p1 /two"], "{mounts:?}");
+        }
+        // By a disk left out: that covers nothing here, and its files go onto this one.
+        let mounts = [a_at("/data"), mount_of("vtbd9p1", "/data", "ufs", "rw")];
+        let (at, notes) = planned(UFS, &mounts, std::slice::from_ref(&link));
+        assert_eq!((at, notes), (vec!["p1 /data".to_string()], vec![]));
+        // Another one at fstab's own place, which is no link then.
+        let mounts = [a_at("/mnt/data"), b_at("/data")];
+        let (at, _) = planned(UFS, &mounts, &[a_line("/data")]);
+        assert_eq!(at, ["p2 /data", "p1 /mnt/data"]);
+
+        // In a GELI provider.
+        let eli = |v: Value, key: &str| with(with(v, key, "/dev/vtbd1p1.eli"), "eli", true);
+        let line = eli(link, "spec");
+        let its = eli(a_at("/data"), "source");
+        let mounts = [its.clone(), b_at("/data")];
+        let (at, notes) = planned(&open_geli(), &mounts, std::slice::from_ref(&line));
+        let want = another("/data").replace("vtbd1p1", "vtbd1p1.eli");
+        assert_eq!((at, notes), (vec!["p2 /data".to_string()], vec![want]));
+        let (at, _) = planned(&open_geli(), &[its], &[line]);
+        assert_eq!(at, ["p1.eli /data"]);
+
+        // bsdinstall's boot pool: /boot is a link to bootpool/boot.  (The restore needs
+        // an ESP, but not where another was mounted over it.)
+        let esp = || mount_of("vtbd1p1", "/bootpool/boot/efi", "msdosfs", "rw");
+        let line = line_of("vtbd1p1", "/boot/efi", "msdosfs", "rw");
+        let pool = || mount("bootpool", "/bootpool", "zfs", "rw");
+        let (at, notes) = planned(FAT, &[pool(), esp()], std::slice::from_ref(&line));
+        let want = vec!["p1 /bootpool/boot/efi".to_string()];
+        assert_eq!((at, notes), (want, vec![]));
+        let mounts = [pool(), esp(), b_at("/bootpool/boot/efi")];
+        let (at, notes) = planned(FAT, &mounts, &[line]);
+        let want = vec!["p2 /bootpool/boot/efi".to_string()];
+        assert_eq!((at, notes), (want, vec![another("/bootpool/boot/efi")]));
     }
 
     /// A line whose file system the restore needs, or was mounted under another

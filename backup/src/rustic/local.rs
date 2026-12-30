@@ -75,18 +75,12 @@ impl Drive for LocalDrive {
     }
 
     fn read_pack(&self, id: &str) -> PackRead {
+        // autorewritten
         if !parse::is_id(id) {
             return PackRead::Unsure(format!("{id:?} isn't a whole pack ID"));
         }
-        let p = self.repo.join("data").join(&id[..2]).join(id);
-        let read = std::fs::symlink_metadata(&p).and_then(|m| {
-            if !m.is_file() {
-                return Err(Error::other("not a plain file"));
-            }
-            drop_pages(&File::open(&p)?)?;
-            bko_holt::bytes::sha256_file(&p)
-        });
-        match read {
+        let pack = self.repo.join("data").join(&id[..2]).join(id);
+        match sha256_on_drive(&pack) {
             Ok(sum) if sum == id => PackRead::Whole,
             Ok(_) => PackRead::Wrong,
             Err(e) if e.kind() == ErrorKind::NotFound => PackRead::Gone,
@@ -192,6 +186,35 @@ fn drop_pages(_: &File) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The SHA-256 of the plain file P (no symlink), its bytes the drive's and
+/// not those in memory.
+fn sha256_on_drive(p: &Path) -> std::io::Result<String> {
+    if !std::fs::symlink_metadata(p)?.is_file() {
+        return Err(Error::other("not a plain file"));
+    }
+    drop_pages(&File::open(p)?)?;
+    bko_holt::bytes::sha256_file(p)
+}
+
+/// Whether E is the drive's own word, or its file system's, that it can't
+/// give a file: a read error (`EIO`, or the block layer's for a bad medium
+/// `ENODATA`, a failing target `EREMOTEIO` and a failed protection check
+/// `EILSEQ`), or a damaged inode or block list (`EUCLEAN`, `EBADMSG`).
+/// Linux's numbers.
+fn is_loss(e: &Error) -> bool {
+    // autorewritten
+    const EIO: i32 = 5;
+    const ENODATA: i32 = 61;
+    const EBADMSG: i32 = 74;
+    const EILSEQ: i32 = 84;
+    const EUCLEAN: i32 = 117;
+    const EREMOTEIO: i32 = 121;
+    matches!(
+        e.raw_os_error(),
+        Some(EIO | ENODATA | EBADMSG | EILSEQ | EUCLEAN | EREMOTEIO)
+    )
+}
+
 /// BYTES written as the new file P, synced, and read back from the drive.
 fn written_and_read(p: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -213,15 +236,6 @@ fn written_and_read(p: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut back = Vec::new();
     f.read_to_end(&mut back)?;
     Ok(back)
-}
-
-/// Whether E is the drive's own word, or its file system's, that it can't
-/// give a file: a read error (`EIO`, or the block layer's for a bad medium
-/// `ENODATA`, a failing target `EREMOTEIO` and a failed protection check
-/// `EILSEQ`), or a damaged inode or block list (`EUCLEAN`, `EBADMSG`).
-/// Linux's numbers.
-fn is_loss(e: &Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 61 | 74 | 84 | 117 | 121))
 }
 
 #[cfg(test)]

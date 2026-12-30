@@ -27,116 +27,147 @@ fn under(p: &str, prefix: &str) -> bool {
         || p.strip_prefix(prefix).is_some_and(|r| r.starts_with('/'))
 }
 
+/// Whether E is a `swap=` entry, on which dmcrypt runs mkswap at every start.
+fn is_swap(e: &Value) -> bool {
+    e.get_str("type") == Some("swap")
+}
+
 impl Builder<'_> {
-    /// Problems and notes of `storage.dmcrypt`'s entries (above).
+    /// Problems and notes of `storage.dmcrypt`'s entries (above), and a note
+    /// for each line that isn't a setting dump knows.
     pub(crate) fn dmcrypt_problems(&mut self) {
-        let Some(d) = self
-            .layout
-            .v
-            .at(&["storage", "dmcrypt"])
-            .filter(|v| !v.is_null())
-        else {
-            return;
-        };
-        for l in d
-            .get("other_lines")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            self.notes.push(format!("/etc/conf.d/dmcrypt: {l:?} isn't a plain setting bko-holt reads (dmcrypt runs each line as shell): restored as it is, not checked"));
+        let layout = self.layout;
+        let other_lines = layout.arr(&["storage", "dmcrypt", "other_lines"]);
+        for line in other_lines.iter().filter_map(Value::as_str) {
+            self.notes.push(format!("/etc/conf.d/dmcrypt: {line:?} isn't a plain setting bko-holt reads (dmcrypt runs each line as shell): restored as it is, not checked"));
         }
-        let entries: Vec<Value> = d
-            .get("entries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for e in &entries {
+        for e in layout.arr(&["storage", "dmcrypt", "entries"]) {
             self.dmcrypt_entry(e);
         }
     }
 
+    /// What is wrong with the entry E: its device first, then its key.  Only
+    /// the first problem is said.
     fn dmcrypt_entry(&mut self, e: &Value) {
-        let name = st(e, "name").unwrap_or_default();
-        let swap = st(e, "type").as_deref() == Some("swap");
+        // autorewritten
         let what = format!(
-            "/etc/conf.d/dmcrypt's {}={name}",
-            if swap { "swap" } else { "target" }
+            "/etc/conf.d/dmcrypt's {}={}",
+            if is_swap(e) { "swap" } else { "target" },
+            e.get_str("name").unwrap_or_default()
         );
-        if name.is_empty() {
-            self.problems.push(format!("{what}: an entry with no name; the restored dmcrypt service can't open it"));
-            return;
+        let checked = self
+            .dmcrypt_entry_device(&what, e)
+            .and_then(|dev| self.dmcrypt_entry_key(&what, dev, e));
+        if let Err(problem) = checked {
+            self.problems.push(problem);
         }
-        if let Some(f) = st(e, "loop_file") {
-            self.problems.push(format!("{what} opens the loop file {f}, which bko-holt load doesn't make"));
-            return;
+    }
+
+    /// The source= of the entry E (WHAT in messages), or why the restored
+    /// system couldn't open it, whatever its key.
+    fn dmcrypt_entry_device<'e>(&self, what: &str, e: &'e Value) -> Result<&'e str, String> {
+        // autorewritten
+        if e.get_str("name").unwrap_or_default().is_empty() {
+            return Err(format!(
+                "{what}: an entry with no name; the restored dmcrypt service can't open it"
+            ));
         }
-        if let Some(h) = st(e, "header") {
-            self.problems.push(format!("{what} has a detached LUKS header ({h}), which bko-holt load doesn't make"));
-            return;
+        if let Some(file) = e.get_str("loop_file") {
+            return Err(format!(
+                "{what} opens the loop file {file}, which bko-holt load doesn't make"
+            ));
         }
-        let Some(dev) = st(e, "device") else {
-            self.problems.push(format!("{what} names no source=: bko-holt load can't tell which device it opens"));
-            return;
+        if let Some(header) = e.get_str("header") {
+            return Err(format!(
+                "{what} has a detached LUKS header ({header}), which bko-holt load doesn't make"
+            ));
+        }
+        let Some(dev) = e.get_str("device") else {
+            return Err(format!(
+                "{what} names no source=: bko-holt load can't tell which device it opens"
+            ));
         };
-        let Some(r) = st(e, "resolves_to") else {
-            self.problems.push(format!("{what} opens {dev}, which is on none of the layout's disks: the restored dmcrypt service would wait for a device the restore doesn't make"));
-            return;
+        let Some(resolved) = e.get_str("resolves_to") else {
+            return Err(format!(
+                "{what} opens {dev}, which is on none of the layout's disks: the restored dmcrypt service would wait for a device the restore doesn't make"
+            ));
         };
-        if self.names.dev(&r).is_none() {
-            self.problems.push(format!("{what} opens {dev} ({r}), which this restore doesn't make"));
-            return;
+        if self.names.dev(resolved).is_none() {
+            return Err(format!(
+                "{what} opens {dev} ({resolved}), which this restore doesn't make"
+            ));
         }
-        let open_on_r = self.layout.arr(&["storage", "dm_devices"]).iter().any(|dm| {
-            dm.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
-                && dm
-                    .get("slaves")
-                    .and_then(Value::as_array)
-                    .is_some_and(|s| s.iter().any(|x| x.as_str() == Some(r.as_str())))
+        // The dump saw a dm-crypt volume open on that device.
+        let mut dms = self.layout.arr(&["storage", "dm_devices"]).iter();
+        let was_open = dms.any(|dm| {
+            let slaves = dm.arr_at(&["slaves"]);
+            dm.str_at(&["dm", "target"]) == Some("crypt")
+                && slaves.iter().any(|s| s.as_str() == Some(resolved))
         });
-        if !swap && !open_on_r {
-            self.problems.push(format!("{what} opens {dev} ({r}), which wasn't open when the dump was made: neither its container nor what's in it was read or backed up"));
-            return;
+        if !is_swap(e) && !was_open {
+            return Err(format!(
+                "{what} opens {dev} ({resolved}), which wasn't open when the dump was made: neither its container nor what's in it was read or backed up"
+            ));
         }
+        Ok(dev)
+    }
+
+    /// Notes on the key of the entry E (WHAT in messages), which opens DEV, or
+    /// why the restored system couldn't open DEV with it.  Ok also where there
+    /// is nothing to check: no key=, or no file that the restore brings back.
+    fn dmcrypt_entry_key(&mut self, what: &str, dev: &str, e: &Value) -> Result<(), String> {
+        // autorewritten
         // No key=: a passphrase at boot, or (swap=) dmcrypt's default
         // `-d /dev/urandom` (Layout::random_key_crypt).
-        let Some(key) = st(e, "key_file") else {
-            return;
+        let Some(key) = e.get_str("key_file") else {
+            return Ok(());
         };
-        let mode = st(e, "key_mode").unwrap_or_else(|| "reg".into());
-        let path = st(e, "key_path").unwrap_or_else(|| key.clone());
-        let gpg = mode == "gpg";
-        if !gpg && mode != "reg" {
-            self.problems.push(format!("{what}: its key={key} ends in the key mode {mode:?}, which dmcrypt refuses (it knows only gpg and reg; a key on a removable device is remdev='s): the source's dmcrypt didn't open {dev} with it, nor would the restored one"));
-            return;
+        let path = e.get_str("key_path").unwrap_or(key);
+        let is_gpg = match e.get_str("key_mode").unwrap_or("reg") {
+            "reg" => false,
+            "gpg" => true,
+            mode => {
+                return Err(format!(
+                    "{what}: its key={key} ends in the key mode {mode:?}, which dmcrypt refuses (it knows only gpg and reg; a key on a removable device is remdev='s): the source's dmcrypt didn't open {dev} with it, nor would the restored one"
+                ));
+            }
+        };
+        // With remdev= or gpg, the format stage asks for --key-file
+        // (key_file_unrestorable: key_file is `PATH:REMDEV` or `PATH:gpg`):
+        // the keyslot is the key's, not the file's bytes.
+        if let Some(on) = e.get_str("remdev") {
+            let which_key = if is_gpg {
+                "the decrypted key"
+            } else {
+                "the key"
+            };
+            self.notes.push(format!("{what}: its key {path} is read from the removable device {on} (remdev=), which the restore neither reads nor makes: the container is made with --key-file's key, which must be {which_key} that file on {on} holds"));
+            return Ok(());
         }
-        // The format stage asks for --key-file (key_file_unrestorable:
-        // key_file is `PATH:REMDEV` or `PATH:gpg`): the keyslot is the
-        // key's, not the file's bytes.
-        if let Some(on) = st(e, "remdev") {
-            let k = if gpg { "the decrypted key" } else { "the key" };
-            self.notes.push(format!("{what}: its key {path} is read from the removable device {on} (remdev=), which the restore neither reads nor makes: the container is made with --key-file's key, which must be {k} that file on {on} holds"));
-            return;
-        }
-        if gpg {
+        if is_gpg {
             self.notes.push(format!("{what}: its key file {path} is gpg-encrypted; the container is made with --key-file's key, which must be the decrypted key, and the restored file stays as it was"));
         }
         // A random key (swap) or a raw key device: nothing to restore.
         // Another path the restore doesn't bring back: the format stage's
         // key_file_unrestorable.
-        if !restorable_key_file(&path) {
-            return;
+        if !restorable_key_file(path) {
+            return Ok(());
         }
-        if e.get("key_present").and_then(Value::as_bool) == Some(false) {
-            self.problems.push(format!("{what}: its key file {path} wasn't there when the dump was made, so it isn't in the backup and the restored system couldn't open {dev}"));
-            return;
+        if e.get_bool("key_present") == Some(false) {
+            return Err(format!(
+                "{what}: its key file {path} wasn't there when the dump was made, so it isn't in the backup and the restored system couldn't open {dev}"
+            ));
         }
-        if !self.in_backup(&path) {
-            self.problems.push(format!("{what}: its key file {path} is on a mount that isn't in the backup, so the restored system couldn't open {dev}"));
+        if !self.in_backup(path) {
+            return Err(format!(
+                "{what}: its key file {path} is on a mount that isn't in the backup, so the restored system couldn't open {dev}"
+            ));
         }
+        Ok(())
     }
+}
 
+impl Builder<'_> {
     /// Whether the file P is in the backup: the mount it's on (the
     /// longest mount point above it) is a backup source; with no mounts
     /// recorded, a backup source above it.

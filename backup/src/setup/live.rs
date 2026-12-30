@@ -47,33 +47,42 @@ fn runs_dcron(pid: u32) -> bool {
     std::fs::read(format!("/proc/{pid}/exe")).is_ok_and(|program| schedule::is_dcron(&program))
 }
 
-/// Writes TEXT as P (0644): a new file beside it, synced, renamed over.
+/// Writes TEXT as P (0644), so that P is never half written: a new file
+/// beside it (`.NAME.bko-new`), synced, renamed over it, the folder synced.
+/// A link at P is replaced, not followed.
 fn put(p: &Path, text: &str) -> Result<(), String> {
+    // autorewritten
     use std::io::Write;
-    let dir = p
-        .parent()
-        .ok_or_else(|| format!("{} has no folder", p.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+
+    let shown = p.display();
+    let dir = p.parent().ok_or_else(|| format!("{shown} has no folder"))?;
     let name = p
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{} names no file", p.display()))?;
-    let tmp = dir.join(format!(".{name}.bko-new"));
-    let _ = std::fs::remove_file(&tmp);
-    let r = (|| {
-        let mut f = std::fs::OpenOptions::new()
+        .ok_or_else(|| format!("{shown} names no file"))?;
+    // Hidden, so that neither systemd nor cron takes it for one of theirs.
+    let new = dir.join(format!(".{name}.bko-new"));
+    let write = || {
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o644)
-            .open(&tmp)?;
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, p)?;
+            .open(&new)?;
+        // The umask may have taken some of the mode away.
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&new, p)?;
+        // Until the folder is synced, a crash can undo the rename.
         std::fs::File::open(dir)?.sync_all()
-    })();
-    r.map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("can't write {}: {e}", p.display())
+    };
+
+    // One that a killed setup left would be in the way.
+    let _ = std::fs::remove_file(&new);
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        format!("can't write {shown}: {e}")
     })
 }
 

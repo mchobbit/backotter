@@ -1129,16 +1129,18 @@ Four things differ:
     to a backup in the same folder that gets another name, it becomes a plain file too, and
     a warning says so.  After a cut it can stay and lead to nothing, and then a warning
     says that.
-  - A link to a backup in the other folder can be left behind, leading to nothing, if that
-    backup gets another name.  A warning names the link, but not always the provider that
-    has no new backup in the link's folder:
-    - A link in `/boot` to a backup in `/var/backups`, also the provider's own:
-      `/var/backups` is done first, so the link leads to nothing by then, and stays.  Its
-      provider gets no new backup in `/boot`.  Nor does another one whose new name is the
-      link's: its old backup stays there with the old metadata.
-    - A link in `/var/backups` whose name stays, to a backup in `/boot`: `/boot` is done
-      last, and the link then leads to nothing.  Its provider has no backup in
-      `/var/backups`.
+  - `load` does `/var/backups` first, and `/boot` last.  This matters for a link to a backup
+    in the other folder, if that backup gets another name:
+    - A link in `/boot`: `load` finds the backup by its new name.  The link's provider gets
+      a plain file of its own in `/boot`, and the link is deleted.  It doesn't matter whose
+      backup it led to.  A warning names the link, and that backup by its new name.  But if
+      another provider's backup has the old name now, nothing is said.
+    - A link in `/boot` with an absolute path (such as `/var/backups/ada0p4.eli`) leads out
+      of the restored system while `load` runs.  So it stays, and its provider gets no new
+      backup in `/boot`.  A warning names the link, but not that provider.
+    - A link in `/var/backups` whose name stays: the backup in `/boot` still has its old name
+      when `load` does the link, so the link stays, and leads to nothing in the end.  Its
+      provider has no backup in `/var/backups`.  A warning names the link and the provider.
   - Each provider that had a backup of its own always has a whole old or a whole new one
     on the disk, also if the power goes.  Run the boot stage again after that.  But if
     another provider's link leads to that backup, it can hold the other's metadata, as
@@ -1185,9 +1187,10 @@ Four things differ:
     the same folder.  Then, where both names stay, one of them has the other's metadata.
     After `/var/backups` and `/boot` are both done, `load` reads each backup that has a
     new provider's name, and warns of each that isn't that provider's.  The next run leaves
-    that as it is, and warns again: write the backup again as the warning says.  If the
-    folder has the flag `schg` or `uchg` (`ls -ldo` shows it), nothing in it can be deleted
-    or made: first run `chflags noschg,nouchg FOLDER`, and set the flag again afterwards.
+    that as it is, and warns again: write the backup again as the warning says.  Nothing
+    can be deleted in a folder that has the flag `schg`, `uchg`, `sappnd` or `uappnd`
+    (`ls -ldo` shows it).  The warnings say so: first run `chflags 0 FOLDER`, and set the
+    flags again afterwards.
   - `load` doesn't warn where a provider has no backup at all, as it can't know whether
     the source had one.
   - An empty or damaged file counts too: the provider that has its name, before or

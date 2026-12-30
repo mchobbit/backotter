@@ -1433,15 +1433,15 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         format!("each {i} {} \"$s{i}\" {}{old}{late}; ", q(&b.dev), new(i))
     });
     format!(
-        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; {GELI_WRITE} h=\"$b\"/.bko-had; : > \"$d\"/old; : > \"$d\"/todo; : > \"$d\"/fresh; for x in {}; do away \"$x\"; done; {names}{}olds=/{}; news=/{}; keep=/; twin=/; salts=\"  {}\"; k=$(was \".$s0\"); r=; [ ! -e \"$h\" ] || r=1; noted=$k; for pass in hold look; do {looks}done; say; \
+        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; {GELI_WRITE} h=\"$b\"/.bko-had; : > \"$d\"/old; : > \"$d\"/todo; : > \"$d\"/fresh; : > \"$d\"/names; {names}{}olds=/{}; news=/{}; keep=/; twin=/; salts=\"  {}\"; k=$(was \".$s0\"); r=; [ ! -e \"$h\" ] || r=1; noted=$k; for pass in hold look; do [ \"$pass\" = hold ] || for x in {}; do away \"$x\"; done; {looks}done; say; \
          trap '' HUP INT QUIT TERM; k=${{k:-$(octal \"$b\")}}; note() {{ [ -n \"$noted\" ] || rm -f \"$h\"; {{ cat \"$d\"/had; sed 's/^/-/' \"$d\"/old; echo \".$s0 $k\"; }} >> \"$h\" && flush \"$h\"; }}; all() {{ [ -z \"$r\" ] || {{ touch -r \"$b\" \"$d\"/times && bare \"$b\" && note || return 1; stops=0x160016; }}; take && drop && put && {{ [ -z \"$r\" ] || rm -f \"$h\"; }}; }}; \
          all; e=$?; [ -z \"$r\" ] || {{ has \"$b\" 0x60006 || touch -r \"$d\"/times \"$b\" || echo \"warning: $(seen \"$b\"): its times aren't the source's\" >&2; same \"$k\" \"$b\"; flush; }}; exit $e",
         q(meta),
-        all.join(" "),
         each(&|i, b| format!("s{i}=$(salt {}); ", q(&b.dev))),
         each(&|_, b| b.cands.iter().chain(&b.labels).map(|n| q(n) + "/").collect()),
         each(&|i, _| format!("{}/", new(i))),
         each(&|i, _| format!("$s{i} ")),
+        all.join(" "),
     )
 }
 
@@ -1462,7 +1462,7 @@ fn quoted(bs: &[Backup], n: &str) -> String {
 const BACKUP_CHECK: &str = concat!(
     crate::other::flags::seen!(),
     crate::other::flags::salt!(),
-    r#" is() { for n; do dev=${n%% *}; f="$b/${n#* }.eli"; [ -e "$f" ] || [ -L "$f" ] || continue; x=$(realpath "$f" 2>/dev/null) && case $x in "$t"/*) ;; *) continue ;; esac; [ "$(salt "$f")" = "$(salt "$dev")" ] || echo "warning: $(seen "$f") isn't a backup of the GELI metadata that $dev has now, though its name says so. Never give it to geli restore: the provider would be lost. On the restored system, delete it, then write it again: geli backup PROVIDER $(seen "$f")" >&2; done; };"#,
+    r#" is() { for n; do dev=${n%% *}; f="$b/${n#* }.eli"; [ -e "$f" ] || [ -L "$f" ] || continue; x=$(realpath "$f" 2>/dev/null) && case $x in "$t"/*) ;; *) continue ;; esac; [ "$(salt "$f")" = "$(salt "$dev")" ] || echo "warning: $(seen "$f") isn't a backup of the GELI metadata that $dev has now, though its name says so. Never give it to geli restore: the provider would be lost. On the restored system, delete it (if ls -ldo shows schg, uchg, sappnd or uappnd on its folder, first run chflags 0 on that, and set the flags again afterwards), then write it again: geli backup PROVIDER $(seen "$f")" >&2; done; };"#,
     r#" t=$(cd -P "$1" && pwd -P) || exit 1; shift; for b in /var/backups /boot; do b=$(cd -P "$t$b" 2>/dev/null && pwd -P) || continue; case $b/ in "$t"/*) is "${@}" ;; esac; done; exit 0"#
 );
 
@@ -3664,7 +3664,7 @@ pub(crate) mod tests {
             "n0=vtbd1p3; ",
             "! ours \"$b\"/'\\''gpt_zfs0.eli'\\'' || n0='\\''gpt_zfs0'\\''; ",
             // Its old names, and its new one, which the source can't have had.
-            "; do each 0 /dev/vtbd1p3 \"$s0\" \"$n0\" vtbd0p3 ",
+            "; do away \"$x\"; done; each 0 /dev/vtbd1p3 \"$s0\" \"$n0\" vtbd0p3 ",
             " . vtbd1p3; done; say; trap ",
         ] {
             assert!(bk.contains(want), "{want}: {bk}");
@@ -5273,6 +5273,177 @@ pub(crate) mod tests {
         let _ = r.run("chmod -R u+w \"$1\"", &[&d.display().to_string()], &[]);
     }
 
+    /// Whole restores, 2026-12-30: `/var/backups` is done first, so a link in `/boot` to a
+    /// backup there led to nothing where that got another name.  It was left, and its provider
+    /// had no backup in `/boot`.  Now that gets a file of its own, also after a cut.
+    ///
+    /// `BKO_CUTS=all` cuts at each command.
+    #[test]
+    fn a_link_to_a_backup_that_moved_gets_a_file() {
+        let whole = std::env::var("BKO_CUTS").is_ok_and(|v| v == "all");
+        let mut all = vec![None];
+        for (i, folders) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+            for (j, files) in ["own", "crossed", "one a link"].into_iter().enumerate() {
+                for (k, m) in [["a1", "a2"], ["a1", "a0"], ["c0", "c1"], ["a0", "c1"], ["c0", "a1"]].into_iter().enumerate() {
+                    // (Without `whole`, each of them once or more, and a few cuts.)
+                    if whole || i == 0 || (i + j + k) % 4 == 0 {
+                        all.push(Some((folders, files, m, if whole { 1 } else if i == 0 && k < 2 && j != 1 { 29 } else { 0 })));
+                    }
+                }
+            }
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..std::thread::available_parallelism().map_or(8, |n| n.get().min(16)) {
+                s.spawn(|| {
+                    while let Some(how) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        moved(*how);
+                    }
+                });
+            }
+        });
+    }
+
+    /// One of its cases: how /boot and /var/backups are links, what is on the source, the new
+    /// names, and at each how many commands a cut comes; or (`None`) the other cases.
+    fn moved(how: Option<((bool, bool), &str, [&str; 2], usize)>) {
+        use std::os::unix::fs::symlink;
+        let r = crate::other::flags::tests::Rig::new("geli-backup-moved");
+        let run = killing(&r);
+        let (t, meta) = (r.root.join("t"), r.root.join("meta").display().to_string());
+        // /boot as a folder or as a link to a boot pool's, and /var/backups as one or a link.
+        let fresh = |pool: bool, vlink: bool, files: &[(&str, &str)]| {
+            let _ = std::fs::remove_dir_all(&t);
+            let _ = std::fs::remove_dir_all(&meta);
+            std::fs::create_dir_all(t.join("var")).unwrap();
+            for (is, dir, name, to) in [(pool, "bootpool/boot", "boot", "bootpool/boot"), (vlink, "var/bk", "var/backups", "bk")] {
+                std::fs::create_dir_all(t.join(if is { dir } else { name })).unwrap();
+                if is {
+                    symlink(to, t.join(name)).unwrap();
+                }
+            }
+            for (n, what) in files {
+                let f = t.join(format!("{n}.eli"));
+                match what.strip_prefix("-> ") {
+                    Some(to) => symlink(format!("{}{to}", if pool && to.starts_with("../") { "../" } else { "" }), f).unwrap(),
+                    None => std::fs::write(f, what).unwrap(),
+                }
+            }
+        };
+        let step = |bs: &[Backup], way: &[&str], n: usize, when: &str| run(&(backup_dir(t.to_str().unwrap(), way) + &backup_script(bs, &meta)), n, when);
+        const WAYS: [&[&str]; 2] = [&["/var", "/var/backups"], &["/boot"]];
+        let go = |bs: &[Backup]| {
+            WAYS.iter().map(|way| step(bs, way, NEVER, "")).fold(String::new(), |all, (end, said)| {
+                assert_eq!(end, Some(0), "{said}");
+                all + &said
+            })
+        };
+        let there = || {
+            let mut v = Vec::new();
+            for d in ["var/backups", "boot"] {
+                for f in std::fs::read_dir(t.join(d)).unwrap().map(|e| e.unwrap()) {
+                    let n = f.file_name().into_string().unwrap();
+                    let to = std::fs::read_link(f.path()).map(|l| format!("->{}", l.display())).unwrap_or_default();
+                    v.push(format!("{d}/{n}{to} {}", std::fs::read_to_string(f.path()).unwrap_or("nothing".into()).trim()));
+                }
+            }
+            v.sort();
+            v
+        };
+        // (The devices stay, and with them the salts; M are the names.)
+        let disk = |i: usize, m: &str| Backup { tgt: m.into(), ..bk(&[["a0", "a1"][i]], ["s0", "s1"][i], &[]) };
+        let two = |m: [&str; 2]| [disk(0, m[0]), disk(1, m[1])];
+        let own: &[(&str, &str)] = &[("var/backups/a0", "old0\n"), ("var/backups/a1", "old1\n"), ("boot/a0", "-> ../var/backups/a0.eli"), ("boot/a1", "-> ../var/backups/a1.eli")];
+        let crossed: &[(&str, &str)] = &[("var/backups/a0", "old0\n"), ("var/backups/a1", "old1\n"), ("boot/a0", "-> ../var/backups/a1.eli"), ("boot/a1", "-> ../var/backups/a0.eli")];
+        let shifted: &[(&str, &str)] = &[("var/backups/a0", "old0\n"), ("boot/a0", "old\n"), ("boot/a1", "-> ../var/backups/a0.eli")];
+        // Each provider has a right backup in /boot, by its new name, and nothing else is there.
+        let right = |bs: &[Backup], what: &str| {
+            let all = there();
+            let boot: Vec<_> = all.iter().filter(|l| l.starts_with("boot/")).map(|l| (l.split([' ', '-']).next().unwrap().to_string(), l.rsplit_once(' ').unwrap().1.to_string())).collect();
+            let mut want: Vec<_> = bs.iter().map(|b| (format!("boot/{}.eli", b.tgt), b.dev.clone())).collect();
+            want.sort();
+            assert_eq!(boot, want, "{what}: {all:?}");
+        };
+        let led = |new: &str, was: &str, now: &str| format!("warning: {new} is a new file (mode 600). {was} was a link to a backup that is {now} now. The new file's mode, owner, flags and ACL may not be the source's\n");
+        if let Some(((pool, vlink), name, m, every)) = how {
+            let (b, v) = (if pool { "/bootpool/boot" } else { "/boot" }, if vlink { "/var/bk" } else { "/var/backups" });
+            let files = match name {
+                "own" => own,
+                "crossed" => crossed,
+                _ => shifted,
+            };
+            let bs = two(m);
+            let what = format!("{name}, {m:?}, {pool} {vlink}");
+            fresh(pool, vlink, files);
+            let said = go(&bs);
+            right(&bs, &what);
+            assert!(!said.contains("it is left as it is") && !said.contains("couldn't be written"), "{what}: {said}");
+            if name == "own" && m == ["c0", "c1"] {
+                let new = |i: usize| led(&format!("{b}/c{i}.eli"), &format!("{b}/a{i}.eli"), &format!("{v}/c{i}.eli"));
+                assert_eq!(said, new(0) + &new(1));
+            }
+            // Again, and with other names.
+            assert_eq!(go(&bs), "", "{what}, again");
+            right(&bs, &what);
+            for m2 in [["a2", "c1"], ["a0", "a1"], ["a1", "a0"]] {
+                go(&two(m2));
+                right(&two(m2), &format!("{what}, then {m2:?}"));
+            }
+            // Cut in either step, then both again, with the same names or others.
+            for (i, m2) in [(0, m), (1, m), (0, ["c1", "a2"]), (1, ["c1", "a2"])] {
+                for n in (1..).step_by(every.max(1)) {
+                    if every == 0 {
+                        break;
+                    }
+                    fresh(pool, vlink, files);
+                    if i == 1 {
+                        assert_eq!(step(&bs, WAYS[0], NEVER, "").0, Some(0));
+                    }
+                    let ended = step(&bs, WAYS[i], n, "before").0.is_some();
+                    let said = go(&two(m2));
+                    right(&two(m2), &format!("{what}, step {i} cut before {n}, then {m2:?}: {said}"));
+                    if ended {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+        for (pool, vlink) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (b, v) = (if pool { "/bootpool/boot" } else { "/boot" }, if vlink { "/var/bk" } else { "/var/backups" });
+            // One provider.
+            fresh(pool, vlink, &[own[0], own[2]]);
+            let one = [disk(0, "a1")];
+            assert_eq!(go(&one), led(&format!("{b}/a1.eli"), &format!("{b}/a0.eli"), &format!("{v}/a1.eli")));
+            assert_eq!(there(), ["boot/a1.eli /dev/s0", "var/backups/a1.eli /dev/s0"]);
+            assert_eq!(go(&one), "");
+            // A name that stays: written through.
+            fresh(pool, vlink, own);
+            assert_eq!(go(&two(["a0", "a1"])), "");
+            assert!(["a0.eli", "a1.eli"].iter().all(|n| t.join("boot").join(n).is_symlink()));
+            right(&two(["a0", "a1"]), "kept");
+        }
+        // Other links to nothing, and links out of the target, stay as they are, and it is said.
+        let far = r.root.join("far.eli");
+        std::fs::write(&far, "far\n").unwrap();
+        for to in [far.to_str().unwrap(), "/var/backups/a0.eli", "/no/such.eli", "../var/backups/zz.eli", "../var/none/a0.eli", "../var/backups/none/a0.eli", "a0.eli"] {
+            for pool in [false, true] {
+                fresh(pool, false, &[own[0], own[1], ("boot/a0", &format!("-> {to}"))]);
+                let is = std::fs::read_link(t.join("boot/a0.eli")).unwrap();
+                for _ in 0..2 {
+                    let said = go(&two(["a1", "a2"]));
+                    assert!(said.starts_with(&format!("warning: {}/a0.eli is a link that leads out of the restored system while load runs, or to nothing: it is left as it is.", if pool { "/bootpool/boot" } else { "/boot" })) && said.lines().count() == 1, "{to}: {said}");
+                    assert_eq!((std::fs::read_link(t.join("boot/a0.eli")).unwrap(), std::fs::read_dir(t.join("boot")).unwrap().count()), (is.clone(), 1), "{to}");
+                }
+                assert_eq!(std::fs::read_to_string(&far).unwrap(), "far\n");
+            }
+        }
+        // The provider that it names had none in /var/backups, so nothing was moved there.
+        fresh(false, false, &[own[1], ("boot/a1", "-> ../var/backups/a0.eli")]);
+        assert!(go(&two(["a1", "a2"])).contains("warning: /boot/a1.eli is a link that leads out"));
+        assert_eq!(there(), ["boot/a1.eli->../var/backups/a0.eli nothing", "var/backups/a2.eli /dev/s1"]);
+    }
+
     /// Fourth review, 2026-12-30: `/var/backups/a0.eli` a link to `/boot/a0.eli` led to nothing
     /// after both steps, as each renamed its own.  Now it is a file of its own; and the last
     /// step says which backup isn't its provider's, where two are one file.
@@ -5316,7 +5487,7 @@ pub(crate) mod tests {
             there.sort();
             (said, last, there)
         };
-        let warning = |f: &str, dev: &str| format!("warning: {f} isn't a backup of the GELI metadata that {dev} has now, though its name says so. Never give it to geli restore: the provider would be lost. On the restored system, delete it, then write it again: geli backup PROVIDER {f}\n");
+        let warning = |f: &str, dev: &str| format!("warning: {f} isn't a backup of the GELI metadata that {dev} has now, though its name says so. Never give it to geli restore: the provider would be lost. On the restored system, delete it (if ls -ldo shows schg, uchg, sappnd or uappnd on its folder, first run chflags 0 on that, and set the flags again afterwards), then write it again: geli backup PROVIDER {f}\n");
         let changed = [bk(&["a0"], "a1", &[])];
         let kept = [bk(&["a0"], "a0", &[]), bk(&["a1"], "a1", &[])];
         // The two folders' names changed, one a link to the other.
@@ -5324,9 +5495,7 @@ pub(crate) mod tests {
         assert_eq!(there, ["boot/a1.eli /dev/a1", "var/backups/a1.eli /dev/a1"]);
         assert!(said.starts_with("warning: /var/backups/a0.eli, an old provider's GELI metadata backup, was a link to /boot/a0.eli, ") && said.lines().count() == 1, "{said}");
         assert_eq!(last, "");
-        // The other way round: /boot's leads to a name that is gone by then, so it is left.
-        let (said, last, _) = go(&changed, &[("var/backups/a0", "old\n"), ("boot/a0", "-> ../var/backups/a0.eli")]);
-        assert!(said.starts_with("warning: /boot/a0.eli is a link that leads out of the restored system while load runs, or to nothing: it is left as it is.") && last.is_empty(), "{said}{last}");
+        // (The other way round: `a_link_to_a_backup_that_moved_gets_a_file`.)
         // One that keeps its GPT name led to one that doesn't.
         let (_, last, there) = go(&[bk(&["a0"], "a1", &["gpt_x"])], &[("boot/a0", "old\n"), ("var/backups/gpt_x", "-> ../../boot/a0.eli")]);
         assert_eq!((last, there), (warning("/var/backups/gpt_x.eli", "/dev/a1"), vec!["boot/a1.eli /dev/a1".to_string(), "var/backups/gpt_x.eli->../../boot/a0.eli ".to_string()]));
@@ -5532,6 +5701,9 @@ pub(crate) mod tests {
                 let l = l.strip_prefix("warning: ")?;
                 let (f, why) = l.split_once(" is a new file (mode 600). ")?;
                 let why = why.strip_suffix(" may not be the source's")?;
+                if let Some((link, rest)) = why.split_once(" was a link to a backup that is ") {
+                    return Some(format!("{} (link {}, {})", short(f), short(link), short(rest.strip_suffix(" now. The new file's mode, owner, flags and ACL")?)));
+                }
                 let held = |w: &str| Some(w.strip_prefix("The file that had ")?.split_once(" name held another provider's new metadata").map(|(w, r)| (w.to_string(), r.to_string()))?);
                 Some(match held(why) {
                     None if why == "Its mode, owner, flags and ACL" => short(f),
@@ -5555,8 +5727,9 @@ pub(crate) mod tests {
             ("1, half", &["va0", "ba1=a0"], false, &[["a0", "a2"]], "ba0 s0 its, ba2 s1 new, va0 s0 its", "ba2 (its old, ba0)"),
             ("1, in one folder", &["va0", "va1+a0"], false, &[["c0", "c1"]], "vc0 s0 its, vc1 s1 new", "vc1"),
             // 2: a link in the other folder leads there, and the names shift, or are swapped.
-            ("2, shift", &["va1", "ba0~a1"], false, &[kept, ["a1", "a2"]], "ba0>, va2 s1 its", "LINK"),
-            ("2, swap", &["va1", "ba0~a1"], false, &[kept, ["a1", "a0"]], "ba0>, va0 s1 its", "LINK"),
+            // (It was left, and s0 had no backup in /boot.)
+            ("2, shift", &["va1", "ba0~a1"], false, &[kept, ["a1", "a2"]], "ba1 s0 new, va2 s1 its", "ba1 (link ba0, va2)"),
+            ("2, swap", &["va1", "ba0~a1"], false, &[kept, ["a1", "a0"]], "ba1 s0 new, va0 s1 its", "ba1 (link ba0, va0)"),
             // 3: /boot in a pool of its own is one folder with two paths.
             ("3", &["ba0"], true, &[["a1", "a2"], ["a1", "a2"]], "ba1 s0 its", ""),
             // One that had none gets one, and that is said, whether its name stays or not.
@@ -5576,10 +5749,7 @@ pub(crate) mod tests {
             for names in runs {
                 said = step(*names, var) + &step(*names, boot);
             }
-            let mut got = news(&said);
-            if says == "LINK" && got.split("; ").all(|l| l.contains("/boot/a0.eli is a link that leads out of the restored system while load runs, or to nothing") || l.starts_with("warning: the new GELI metadata backup of /dev/s1 couldn't be written in /boot")) {
-                got = says.to_string();
-            }
+            let got = news(&said);
             if (there().as_str(), got.as_str()) != (want, says) {
                 bad.push(format!("{what} {files:?}: {}; said: {got}", there()));
             }
@@ -5910,7 +6080,7 @@ pub(crate) mod tests {
             bk.contains("n0=vtbd1p3; ! ours \"$b\"/'\\''gptid_bc000000-0000-4000-8000-000000000004.eli'\\'' || n0='\\''gptid_bc000000-0000-4000-8000-000000000004'\\''; ! ours \"$b\"/'\\''gpt_zfs0.eli'\\'' || n0='\\''gpt_zfs0'\\''; "),
             "{bk}"
         );
-        assert!(bk.contains("; do each 0 /dev/vtbd1p3 \"$s0\" \"$n0\" vtbd0p3 '\\''gpt_zfs0'\\'' '\\''gptid_bc000000-0000-4000-8000-000000000004'\\'' . vtbd1p3; "), "{bk}");
+        assert!(bk.contains("; do away \"$x\"; done; each 0 /dev/vtbd1p3 \"$s0\" \"$n0\" vtbd0p3 '\\''gpt_zfs0'\\'' '\\''gptid_bc000000-0000-4000-8000-000000000004'\\'' . vtbd1p3; "), "{bk}");
     }
 
     /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being

@@ -15,7 +15,7 @@
 //! keeps its one value, "uefi" only where UEFI is all the disks boot with:
 //! load does the same for either, as it writes both boot areas back.
 
-use super::{Family, RawDisk, found_json, read_disk};
+use super::{Family, Found, RawDisk, found_json, read_disk};
 use crate::bytes::{ByteSource, FileSource, OffsetSource};
 use crate::fatfs::Volume;
 use crate::json::{Obj, Value};
@@ -267,80 +267,81 @@ pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, Stri
 
 /// Has the kernel write what the disk DEV's node and those of its partitions
 /// have yet to write (`Sys::flush`): the disk is read through its own node,
-/// past the page cache, for each of them has a cache of its own.
+/// past the page cache, and each of the nodes has a cache of its own.
 fn flush_disk(sys: &Sys, dev: &str) {
     let disk = crate::zimaos::kernel_name(sys, dev);
     sys.flush(&format!("/dev/{disk}"));
-    let at = format!("/sys/class/block/{disk}");
-    for part in sys.list(&at) {
-        if sys.exists(&format!("{at}/{part}/partition")) {
-            sys.flush(&format!("/dev/{part}"));
+    let in_sysfs = format!("/sys/class/block/{disk}");
+    for entry in sys.list(&in_sysfs) {
+        if sys.exists(&format!("{in_sysfs}/{entry}/partition")) {
+            sys.flush(&format!("/dev/{entry}"));
         }
     }
 }
 
-/// Whether TABLE and FOUND are a Tiny Hat disk's: an MBR with its id and
+/// Whether TABLE and FOUND are a Tiny Hat disk's: an MBR with its id, and
 /// a TINYHAT XFS as partition 2 (`crate::tinyhat::is_tinyhat_disk`, on
 /// what `read_disk` found).
-fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
-    let id = matches!(table, Some(Table::Mbr(m))
-        if format!("{:08x}", m.disk_signature) == crate::tinyhat::DISK_ID);
-    id && found.iter().any(|f| {
-        f.number == 2
-            && f.contents.first().is_some_and(|c| {
+fn is_tinyhat(table: Option<&Table>, found: &[Found]) -> bool {
+    // autorewritten
+    let Some(Table::Mbr(mbr)) = table else {
+        return false;
+    };
+    let is_boot = |part: &Found| {
+        part.number == 2
+            && part.contents.first().is_some_and(|c| {
                 c.kind == "xfs" && c.label.as_deref() == Some(crate::tinyhat::BOOT_LABEL)
             })
-    })
+    };
+    format!("{:08x}", mbr.disk_signature) == crate::tinyhat::DISK_ID && found.iter().any(is_boot)
 }
 
-/// OUT, a report read offline, with the warnings about its boot areas
-/// (load/bootarea.rs), the filesystems bigger than their device and the XFS
-/// load refuses (load/sizes.rs), the used disks its backup leaves out
-/// (load/unbacked.rs), the numbers load refuses its layout for
-/// (load/layout.rs `impossible_numbers`), and every other, in `warnings` and
-/// `restore_refused`.
+/// OUT, a report read offline, with all that was warned of in `warnings`,
+/// and what load refuses of it in `restore_refused`.  Warned of here: its
+/// boot areas (load/bootarea.rs), the filesystems bigger than their device
+/// and the XFS load refuses (load/sizes.rs), the used disks its backup
+/// leaves out (load/unbacked.rs), and the numbers load refuses its layout
+/// for (load/layout.rs `impossible_numbers`).
 fn with_warnings(sys: &Sys, out: Obj) -> Value {
+    // autorewritten
     let mut out = out.build();
     crate::load::bootarea::warn(sys, &out);
     crate::load::sizes::warn(sys, &out);
-    if let Some(w) = crate::load::unbacked::dump_warning(&out) {
-        sys.warn_refused(w.0, w.1);
+    if let Some((text, accept)) = crate::load::unbacked::dump_warning(&out) {
+        sys.warn_refused(text, accept);
     }
-    // A number load refuses the layout for (report.rs build_with).
-    if let Some(w) = crate::load::layout::impossible_numbers(&out) {
-        sys.warn_refused(format!("{w}; bko-holt load refuses this layout"), None);
+    // As report.rs's build_with does.
+    if let Some(why) = crate::load::layout::impossible_numbers(&out) {
+        sys.warn_refused(format!("{why}; bko-holt load refuses this layout"), None);
     }
     out.put("warnings", sys.warnings());
-    if let Some(r) = sys.restore_refused() {
-        out.put("restore_refused", r);
+    if let Some(refused) = sys.restore_refused() {
+        out.put("restore_refused", refused);
     }
     out
 }
 
-/// DISKS with no `esp_image` (nor `esp_image_too_big`, `esp_image_error`,
-/// `esp_image_format`) on the partitions named in DEVICES (kernel names): those of a Puppy frugal install
-/// `crate::puppy::offline` found, whose ESP is in the backup tree as files.
-/// Every other disk's ESP keeps its image, for load to write back.
+/// DISKS with nothing of `esp_image`'s on the partitions named in DEVICES
+/// (kernel names): those of the live system found, whose ESP is in the
+/// backup as files (Puppy's, `EasyOS`'s) or raw (`ZimaOS`'s).  Every other
+/// ESP keeps its image, for load to write back.
 fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
-    for d in &mut disks {
-        for p in d
-            .get_mut("partitions")
-            .and_then(Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
-            let ours = p
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|n| devices.iter().any(|x| x == n));
-            if let (true, Value::Obj(kv)) = (ours, p) {
-                kv.retain(|(k, _)| {
-                    !matches!(
-                        k.as_str(),
-                        "esp_image" | "esp_image_too_big" | "esp_image_error" | "esp_image_format"
-                    )
-                });
-            }
+    // autorewritten
+    let dropped = [
+        "esp_image",
+        "esp_image_too_big",
+        "esp_image_error",
+        "esp_image_format",
+    ];
+    let partitions = disks
+        .iter_mut()
+        .filter_map(|disk| disk.get_mut("partitions")?.as_array_mut())
+        .flatten();
+    for part in partitions {
+        let name = part.get_str("name");
+        let ours = name.is_some_and(|name| devices.iter().any(|dev| dev == name));
+        if ours && let Value::Obj(fields) = part {
+            fields.retain(|(key, _)| !dropped.contains(&key.as_str()));
         }
     }
     disks

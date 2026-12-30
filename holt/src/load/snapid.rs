@@ -76,13 +76,15 @@ pub(crate) fn named(opts: &Options, sys: &Sys) -> Result<String, String> {
 
 /// The ID OPTS's snapshot has now: the one given, or the archiver's answer.
 fn id_now(opts: &Options, sys: &Sys) -> Result<String, String> {
+    // autorewritten
     let (word, _) = parts(&opts.snapshot);
     if is_id(word) {
         return Ok(word.to_string());
     }
-    // Every run reads status's rows, `--only mount` too.
-    let minds = |s: &Stage| matches!(s, Stage::Plan | Stage::Status | Stage::Restore);
-    if !opts.stages().iter().any(minds) {
+    // Runs that copy nothing come here too, for status's rows (`--only
+    // mount`), but only these stages are worth a question.
+    let asks = |s: &Stage| matches!(s, Stage::Plan | Stage::Status | Stage::Restore);
+    if !opts.stages().iter().any(asks) {
         return Err("this run copies nothing".into());
     }
     opts.snapshot_id
@@ -95,23 +97,28 @@ fn id_now(opts: &Options, sys: &Sys) -> Result<String, String> {
 /// terminal, no password is used up, and an answer isn't waited for longer
 /// than `Runner::ask_archiver` does.
 fn ask(word: &str, opts: &Options, sys: &Sys, var: Var<'_>) -> Result<String, String> {
-    let repo = opts.repo.as_deref().filter(|_| rawlist::may_list(opts));
-    let repo = repo.ok_or("no repository to ask, or no password for it")?;
+    // autorewritten
+    let repo = opts
+        .repo
+        .as_deref()
+        .filter(|_| rawlist::may_list(opts))
+        .ok_or("no repository to ask, or no password for it")?;
     if let Some(why) = rawlist::hidden(opts, repo) {
         return Err(why.into());
     }
     password_again(opts, sys, var)?;
-    if super::rawvol::is_restic(&opts.archiver) && repo.starts_with("sftp:") {
+    let restic = super::rawvol::is_restic(&opts.archiver);
+    if restic && repo.starts_with("sftp:") {
         return Err("its ssh might ask for a password".into());
     }
     let exe = plan::find(sys, &opts.archiver)
         .ok_or_else(|| format!("{} isn't installed here", opts.archiver))?;
-    let mut a = rawlist::repo_args(opts, repo);
-    if !super::rawvol::is_restic(&opts.archiver) {
-        a.push("--no-progress".into());
+    let repo_args = rawlist::repo_args(opts, repo);
+    let mut args: Vec<&str> = repo_args.iter().map(String::as_str).collect();
+    if !restic {
+        args.push("--no-progress");
     }
-    a.extend(["snapshots", "--json", word].map(String::from));
-    let args: Vec<&str> = a.iter().map(String::as_str).collect();
+    args.extend(["snapshots", "--json", word]);
     let out = sys
         .ask_archiver(&exe, &args, &rawlist::repo_env(opts, repo))
         .map_err(|e| plan::text_repo_redacted(&e).into_owned())?;
@@ -157,21 +164,29 @@ pub(crate) fn password_again(
 }
 
 /// The ID of the one snapshot in OUT, the archiver's `snapshots --json`: a
-/// list of them (restic's), or of groups with one each (rustic's).
+/// list of them (restic's), or of groups with one each (rustic's).  None
+/// where there are several, or no whole ID.
 fn one_id(out: &str) -> Option<String> {
-    fn find(v: &Value, ids: &mut Vec<String>) {
-        if let Some(a) = v.as_array() {
-            a.iter().for_each(|x| find(x, ids));
+    // autorewritten
+    fn find<'a>(v: &'a Value, ids: &mut Vec<&'a str>) {
+        // autorewritten
+        if let Some(list) = v.as_array() {
+            for x in list {
+                find(x, ids);
+            }
         } else if let Some(id) = v.get_str("id") {
-            ids.push(id.to_string());
-        } else if let Some(s) = v.get("snapshots") {
-            find(s, ids);
+            ids.push(id);
+        } else if let Some(snapshots) = v.get("snapshots") {
+            find(snapshots, ids);
         }
     }
+    let answer = crate::json::parse(out).ok()?;
     let mut ids = Vec::new();
-    find(&crate::json::parse(out).ok()?, &mut ids);
-    let one = ids.pop().filter(|_| ids.is_empty())?;
-    (is_id(&one) && one.len() == 64).then_some(one)
+    find(&answer, &mut ids);
+    match ids[..] {
+        [id] if id.len() == 64 && is_id(id) => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

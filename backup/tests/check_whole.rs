@@ -10,7 +10,7 @@
 //! the pack out; one more that can't be read for another reason: no repair;
 //! the newest backup's own packs lost: the repair works all the same; the
 //! only backup's trees lost, and the repair stopped: the next finishes it;
-//! the index files lost: the repair stops until they are made anew; an
+//! the index files lost: the repair makes them anew first; an
 //! index or snapshot file gone bad after this machine cached it: seen;
 //! nothing read back from memory; the next seventh of the old packs read
 //! by each good run; what `prune` goes by, the drive's;
@@ -662,10 +662,10 @@ fn a_stopped_repair_of_the_only_backup() {
     check(&mut t, true, false).unwrap();
 }
 
-/// The index files lost and every pack there: the repair forgets no loss
-/// that isn't one. It stops, and finishes once `repair index` has run.
+/// The index files lost and every pack there: one repair makes them anew,
+/// and no backup is tagged for what only the index had lost.
 #[test]
-fn lost_index_files_stop_a_repair() {
+fn a_repair_makes_lost_index_files_anew() {
     let tmp = TempDir::new("bkob-noindex");
     let Some(mut t) = machine(&tmp) else { return };
     // Two backups: the policy forgets no unchecked one.
@@ -675,46 +675,26 @@ fn lost_index_files_stop_a_repair() {
         .unwrap();
     backed_up(&mut t, "b", 13);
     marked_pack(&mut t);
-    let files = |t: &Test| {
-        let mut ids = rustic(t).list_packs().unwrap();
-        ids.sort();
-        ids
+    let ids = || -> Vec<String> { r.snapshots().unwrap().into_iter().map(|s| s.id).collect() };
+    let files = || {
+        let mut packs = r.list_packs().unwrap();
+        packs.sort();
+        packs
     };
-    let there = files(&t);
+    let before = (ids(), files());
+    assert_eq!(before.0.len(), 2);
     let index = t.repo.join("index");
     std::fs::remove_dir_all(&index).unwrap();
     std::fs::create_dir(&index).unwrap();
-    let id = rustic(&t).cat_config().unwrap().id;
+    let id = r.cat_config().unwrap().id;
     let left = format!(r#"{{"repository_id": "{id}", "packs": [], "found": "x"}}"#);
     private(&t.paths.state.join("damaged"), left.as_bytes());
-    for _ in 0..2 {
-        let text = fails(&mut t, false, true, Exit::Failed, "packs_not_indexed");
-        let n = format!("{} pack(s) in the repository aren't", there.len());
-        assert!(text.starts_with(&n), "{text}");
-        let named = there.iter().filter(|p| text.contains(*p)).count();
-        assert_eq!(named, 3, "{text}");
-        let program = format!("({})", t.paths.rustic().display());
-        assert!(text.contains(&program), "{text}");
-        assert_eq!((mark(&t), files(&t)), (Some(left.clone()), there.clone()));
-    }
     stops(&mut t, Exit::Damaged, "damaged");
-    // As the text has a person do it.
-    let out = std::process::Command::new(t.paths.rustic())
-        .args(["--no-cache", "-r"])
-        .arg(&t.repo)
-        .arg("--password-file")
-        .arg(t.paths.state.join("password"))
-        .args(["repair", "index"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
     check(&mut t, false, true).unwrap();
-    assert_eq!((mark(&t), files(&t)), (None, there));
-    let ids: Vec<String> = r.snapshots().unwrap().into_iter().map(|s| s.id).collect();
-    assert_eq!(ids.len(), 2);
-    assert!(r.check(&ids, ReadData::All).unwrap().passed);
+    // The same IDs: no tag has changed.
+    assert_eq!((mark(&t), (ids(), files())), (None, before));
+    assert!(r.check(&ids(), ReadData::All).unwrap().passed);
+    check(&mut t, true, false).unwrap();
     passes(&mut t);
 }
 

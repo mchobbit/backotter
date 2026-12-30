@@ -83,39 +83,48 @@ fn usage_error(why: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// `new`: the words on one line, then numbered, four to a row.
+/// `new`: prints a new recovery key.
 fn new() -> ExitCode {
-    let w = match recovery::generate() {
-        Ok(w) => w,
+    // autorewritten
+    match recovery::generate() {
+        Ok(key) => {
+            let mut shown = show_new(&key);
+            print!("{shown}");
+            recovery::zeroize_string(&mut shown);
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("bko-recovery-words: {e}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
-    let mut shown = show_new(&w);
-    print!("{shown}");
-    recovery::zeroize_string(&mut shown);
-    ExitCode::SUCCESS
+    }
 }
 
-fn show_new(w: &Words) -> String {
-    let words = w.words();
-    let mut pw = recovery::password(w);
-    let mut s = format!("Recovery key: {pw}\n\n");
-    recovery::zeroize_string(&mut pw);
-    for row in words.chunks(4).enumerate() {
-        let mut line: String = row
-            .1
-            .iter()
-            .enumerate()
-            .map(|(i, x)| format!("{:>4} {:<10}", 4 * row.0 + i + 1, x))
-            .collect();
-        s += line.trim_end();
-        s.push('\n');
-        recovery::zeroize_string(&mut line);
+/// KEY as `new` prints it: its words on one line, then numbered, four to a
+/// row, and what to do with them.  The caller wipes it.
+fn show_new(key: &Words) -> String {
+    // autorewritten
+    use std::fmt::Write as _;
+
+    // Room for all of it (under 500 bytes): growing would leave copies of
+    // the words behind, unwiped.
+    let mut shown = String::with_capacity(512);
+    let mut password = recovery::password(key);
+    // Writing to a String can't fail.
+    let _ = write!(shown, "Recovery key: {password}\n\n");
+    recovery::zeroize_string(&mut password);
+    for (n, word) in (1..).zip(key.words()) {
+        let _ = write!(shown, "{n:>4} {word:<10}");
+        if n % 4 == 0 {
+            shown.truncate(shown.trim_end().len());
+            shown.push('\n');
+        }
     }
-    s += "\nWrite them down in this order.  Typed back, the first 4 letters of each\nword are enough.  Keep them as safe as the passphrase: they open the\nrepository without it.\n";
-    s
+    shown += "\n\
+        Write them down in this order.  Typed back, the first 4 letters of each\n\
+        word are enough.  Keep them as safe as the passphrase: they open the\n\
+        repository without it.\n";
+    shown
 }
 
 /// `check [WORD...]`: the words from the arguments, or else from standard

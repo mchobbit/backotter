@@ -637,100 +637,1201 @@ mod linux {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Swept, holt_pid, is_our_lv, is_ours, is_snapshot_table, lv_leftovers, lv_name, snap_name,
+        stale_dm, stale_loops, zfs_leftovers,
+    };
+
+    const STAMP: &str = "20261216-101500";
+    /// What no run has for a stamp.
+    const NOT_STAMPS: &str = ",x,latest,20261216,20261216-10150,20261216-1015000,20261216_101500,\
+        20261216-101500-,20261216-101500-x,20261216-101500-0, 20261216-101500,20261216-101500 ";
+
+    /// What STALE finds in OUT when the pids 0 and 7 are alive, and which it
+    /// asks about.
+    fn asking(
+        stale: fn(&str, &dyn Fn(u32) -> bool) -> Vec<String>,
+        out: &str,
+    ) -> (Vec<String>, Vec<u32>) {
+        // autorewritten
+        let asked = std::cell::RefCell::new(Vec::new());
+        let found = stale(out, &|pid| {
+            asked.borrow_mut().push(pid);
+            pid == 7 || pid == 0
+        });
+        (found, asked.into_inner())
+    }
+
+    #[test]
+    fn swept_apart() {
+        // autorewritten
+        let fills: [fn(&mut Swept); 5] = [
+            |s| s.removed.push("x".into()),
+            |s| s.failed.push("x".into()),
+            |s| s.left.push("x".into()),
+            |s| drop(s.btrfs_live.insert("x".into(), "x".into())),
+            |s| drop(s.zfs_live.insert("x".into(), "x".into())),
+        ];
+        for fill in fills {
+            let mut s = Swept::default();
+            fill(&mut s);
+            assert_ne!(s, Swept::default());
+            assert_eq!(s, s.clone());
+        }
+    }
 
     #[test]
     fn names() {
-        assert_eq!(snap_name("20261216-101500"), "bko-backup-20261216-101500");
-        assert!(is_ours("bko-backup-20261216-101500"));
-        assert!(is_ours("bko-backup-20261216-101500-2"));
-        for n in [
-            "bko-backup-",
-            "bko-backup-x",
-            "bko-backup-20261216",
-            "my-bko-backup-20261216-101500",
-            "bko-backup-20261216-101500-x",
-        ] {
-            assert!(!is_ours(n), "{n}");
+        // autorewritten
+        assert_eq!(snap_name(STAMP), "bko-backup-20261216-101500");
+        assert_eq!(lv_name(STAMP, 2), "bko-backup-20261216-101500.2");
+        for stamp in [STAMP, "20261216-101500-2", "20261216-101500-99"] {
+            let name = snap_name(stamp);
+            assert!(is_ours(&name) && is_our_lv(&name), "{name}");
+            for n in [0, 1, 9, 10, 100, 1000, 9999] {
+                let name = lv_name(stamp, n);
+                assert!(is_our_lv(&name) && !is_ours(&name), "{name}");
+            }
+        }
+        for stamp in NOT_STAMPS.split(',') {
+            let name = snap_name(stamp);
+            assert!(!is_ours(&name) && !is_our_lv(&name), "{name:?}");
+            assert!(!is_our_lv(&lv_name(stamp, 1)), "{name:?}");
+        }
+        for n in ",x,1x,x1,01,03,00,0000,10000,12345,65537,+1,-1, 1,1 ,1.,1.1,\u{661}".split(',') {
+            let name = format!("{}.{n}", snap_name(STAMP));
+            assert!(!is_our_lv(&name), "{name:?}");
+        }
+        for name in ",.,.1,home.1,bko-backup,20261216-101500,20261216-101500.1,\
+            my-bko-backup-20261216-101500,bko-backup-bko-backup-20261216-101500,\
+            BKO-BACKUP-20261216-101500,bko-holt-20261216-101500"
+            .split(',')
+        {
+            assert!(!is_ours(name) && !is_our_lv(name), "{name}");
         }
     }
 
     #[test]
     fn zfs_list() {
-        let out = "rpool/ROOT/void@bko-backup-20261216-101500\n\
-                   rpool/home@bko-backup-20261216-101500\n\
-                   rpool/home@autosnap_2026-12-16\n\
-                   rpool/home@bko-backup-latest\n\
-                   rpool/home@bko-backup-20261216-101500@x\n\
-                   rpool/My Data@bko-backup-20261216-101500\n\
-                   rpool/ odd @bko-backup-20261216-101500\n\
-                   rpool/home@bko-backup-20261216-101500 \n";
-        assert_eq!(
-            zfs_leftovers(out),
-            [
-                "rpool/ROOT/void@bko-backup-20261216-101500",
-                "rpool/home@bko-backup-20261216-101500",
-                "rpool/My Data@bko-backup-20261216-101500",
-                "rpool/ odd @bko-backup-20261216-101500"
-            ]
-        );
-    }
-
-    #[test]
-    fn holt_leftovers() {
-        assert_eq!(holt_pid("bko-holt-1234-xfs-home"), Some(1234));
-        for n in [
-            "bko-holt-",
-            "bko-holt-12",
-            "bko-holt-x-y",
-            "bko-holt-12-",
-            "luks-x",
-        ] {
-            assert_eq!(holt_pid(n), None, "{n}");
+        // autorewritten
+        let ours = [
+            "rpool@bko-backup-20261216-101500",
+            "rpool/ROOT/void@bko-backup-20261216-101500-3",
+            "rpool/My Data@bko-backup-20261216-101500",
+            "rpool/ odd @bko-backup-20261216-101500",
+            " rpool@bko-backup-20261216-101500",
+        ];
+        // Whatever another line is, these count, in their order.
+        for other in ",rpool,bko-backup-20261216-101500,@bko-backup-20261216-101500,\
+            rpool/home@autosnap_2026-12-16,rpool/home@bko-backup-latest,\
+            rpool/home@my-bko-backup-20261216-101500,rpool/home@bko-backup-20261216-101500@x,\
+            rpool/home@x@bko-backup-20261216-101500,rpool/home@bko-backup-20261216-101500 ,\
+            rpool/home@bko-backup-20261216-101500.1,rpool/home#bko-backup-20261216-101500"
+            .split(',')
+        {
+            let out = format!("{other}\n{}\n{other}", ours.join(&format!("\n{other}\n")));
+            assert_eq!(zfs_leftovers(&out), ours, "{other:?}");
+            assert_eq!(zfs_leftovers(&out.replace('\n', "\r\n")), ours);
         }
-        let alive = |p: u32| p == 7;
-        let info =
-            "bko-holt-5-xfs|0\nbko-holt-6-ext4|1\nbko-holt-7-xfs|0\nluks-abc|0\nbko-holt-x-y|0\n";
-        assert_eq!(stale_dm(info, &alive), ["bko-holt-5-xfs"]);
-        assert!(is_snapshot_table("0 16384 snapshot 253:0 7:7 N 8\n"));
-        assert!(!is_snapshot_table("0 16384 linear 8:1 0\n"));
-        assert!(!is_snapshot_table(""));
-        let lo = "/dev/loop7 /run/bko-holt/bko-holt-5-xfs.cow (deleted)\n\
-                  /dev/loop8 /run/bko-holt/bko-holt-7-xfs.cow\n\
-                  /dev/loop9 /var/lib/x.img\n\
-                  /dev/loop10 /run/bko-holt/sub/bko-holt-5-x.cow\n";
-        assert_eq!(stale_loops(lo, &alive), ["/dev/loop7"]);
     }
 
     #[test]
     fn lvs() {
-        let out = "  vg|root||\n\
-                   \x20 vg|bko-backup-20261216-101500|bko-backup|root\n\
-                   \x20 vg|bko-backup-20261216-101501|other|root\n\
-                   \x20 vg|bko-backup-20261216-101502|bko-backup,x|\n\
-                   \x20 vg|snap1|bko-backup|root\n\
-                   \x20 vg|bko-backup-20261216-101500.3|bko-backup|home\n\
-                   \x20 vg|bko-backup-20261216-101500.03|bko-backup|home\n";
+        // autorewritten
+        // The first three and the last are a run's.  Those between have, in
+        // turn, another's name or number, another tag or none, no origin, no
+        // volume group, a field too few or too many.
+        let out = "\
+  vg|bko-backup-20261216-101500|bko-backup|root
+vg2|bko-backup-20261216-101500-2.0|a,bko-backup,b|[pool]
+ my-vg | bko-backup-20261216-101500.10 | bko-backup | home \n
+|||
+  vg|root||
+  vg|snap1|bko-backup|root
+  vg|bko-backup-20261216-101500.03|bko-backup|home
+  vg|bko-backup-20261216-101501|other|root
+  vg|bko-backup-20261216-101501||root
+  vg|bko-backup-20261216-101501|bko-backup2,my-bko-backup|root
+  vg|bko-backup-20261216-101502|bko-backup,x|
+  vg|bko-backup-20261216-101502|bko-backup|  \n\
+  |bko-backup-20261216-101503|bko-backup|root
+  vg|bko-backup-20261216-101503|bko-backup
+  vg|bko-backup-20261216-101503|bko-backup|root|
+  vg|bko-backup-20261216-101500.3|bko-backup|home";
         assert_eq!(
             lv_leftovers(out),
             [
                 "vg/bko-backup-20261216-101500",
-                "vg/bko-backup-20261216-101500.3"
+                "vg2/bko-backup-20261216-101500-2.0",
+                "my-vg/bko-backup-20261216-101500.10",
+                "vg/bko-backup-20261216-101500.3",
             ]
         );
-        assert_eq!(
-            lv_name("20261216-101500", 2),
-            "bko-backup-20261216-101500.2"
-        );
-        assert!(is_our_lv("bko-backup-20261216-101500-2.0"));
-        for n in [
-            "bko-backup-20261216-101500.",
-            "bko-backup-20261216-101500.x",
-            "bko-backup-20261216-101500.12345",
-            "bko-backup-x.1",
-            "home.1",
+    }
+
+    #[test]
+    fn pids() {
+        // autorewritten
+        for (name, pid) in [
+            ("bko-holt-1234-xfs-home", 1234),
+            ("bko-holt-0-x", 0),
+            ("bko-holt-5--", 5),
+            ("bko-holt-5-x.cow", 5),
+            ("bko-holt-4294967295-x", u32::MAX),
         ] {
-            assert!(!is_our_lv(n), "{n}");
+            assert_eq!(holt_pid(name), Some(pid), "{name}");
+        }
+        for name in ",bko-holt-,bko-holt-12,bko-holt-12-,bko-holt--x,bko-holt--5-x,bko-holt-+5-x,\
+            bko-holt-x-y,bko-holt-5x-y,bko-holt- 5-x,bko-holt-4294967296-x,my-bko-holt-5-x,\
+            bko-backup-5-x,luks-x,5-x"
+            .split(',')
+        {
+            assert_eq!(holt_pid(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn devices() {
+        // autorewritten
+        let out = "\
+bko-holt-5-xfs|0
+  bko-holt-6-ext4-home| 0 \n\
+bko-holt-5-open|1
+bko-holt-5-open|10
+bko-holt-5-open|00
+bko-holt-5-open|
+bko-holt-5-open
+bko-holt-5-open|0|0
+bko-holt-7-alive|0
+bko-holt-x-y|0
+luks-abc|0
+my-bko-holt-5-xfs|0
+
+bko-holt-8-last|0";
+        let (found, asked) = asking(stale_dm, out);
+        assert_eq!(
+            found,
+            ["bko-holt-5-xfs", "bko-holt-6-ext4-home", "bko-holt-8-last"]
+        );
+        assert_eq!(asked, [5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn tables() {
+        // autorewritten
+        for (table, is) in [
+            ("0 16384 snapshot 253:0 7:7 N 8\n", true),
+            ("\n  0  16384\tsnapshot 253:0 7:7 P 8\n \n", true),
+            ("0 16384 snapshot", true),
+            ("", false),
+            ("\n", false),
+            ("snapshot", false),
+            ("0 snapshot 16384", false),
+            ("0 16384 linear 8:1 0\n", false),
+            ("0 16384 linear snapshot 0\n", false),
+            ("0 16384 snapshot-origin 8:1\n", false),
+            ("0 16384 snapshot-merge 253:0 7:7 N 8\n", false),
+            ("0 8 snapshot 8:1 7:7 N 8\n8 8 snapshot 8:1 7:8 N 8", false),
+            ("0 8 snapshot 8:1 7:7 N 8\n8 8 linear 8:1 0\n", false),
+            ("0 8 linear 8:1 0\n8 8 snapshot 8:1 7:7 N 8\n", false),
+        ] {
+            assert_eq!(is_snapshot_table(table), is, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn loops() {
+        // autorewritten
+        let out = "\
+/dev/loop7 /run/bko-holt/bko-holt-5-xfs.cow (deleted)
+/dev/loop8 /run/bko-holt/bko-holt-7-alive.cow
+/dev/loop9 /var/lib/x.img
+/dev/loop10 /run/bko-holt/sub/bko-holt-5-x.cow
+/dev/loop11 /run/bko-holt/bko-holt-5-sub/x.cow
+/dev/loop12 /run/bko-holt/bko-holt-5-xfs
+/dev/loop13 /run/bko-holt/bko-holt-5-xfs.cow.bak
+/dev/loop14 /run/bko-holtbko-holt-5-xfs.cow
+/dev/loop15 /mnt/run/bko-holt/bko-holt-5-xfs.cow
+/dev/loop16 /run/bko-holt/bko-holt-5-.cow
+/dev/loop17 /run/bko-holt/other.cow
+/dev/loop18
+/dev/sda /run/bko-holt/bko-holt-5-xfs.cow
+loop19 /run/bko-holt/bko-holt-5-xfs.cow
+
+  /dev/loop20   /run/bko-holt/bko-holt-6-a b.cow  \n\
+/dev/loop21 /run/bko-holt/bko-holt-8-x.cow (deleted) (deleted)";
+        let (found, asked) = asking(stale_loops, out);
+        assert_eq!(found, ["/dev/loop7", "/dev/loop20", "/dev/loop21"]);
+        assert_eq!(asked, [5, 7, 6, 8]);
+    }
+
+    /// The sweep itself.  It destroys snapshots, LVs and loop devices, so it
+    /// runs only in a process of namespaces of its own (`confined`), with a
+    /// /run of its own, nothing in /dev but null, and, where the tools are
+    /// looked for, stand-ins: scripts that note how they were called and
+    /// answer as the test says.  `sweep` and `holt_snapshots` are here the
+    /// module's own, which check all that before each call of the real ones;
+    /// the tests above don't import those.
+    ///
+    /// Not tested, as no btrfs can be mounted here: `btrfs_live` filled in,
+    /// and a subvolume really deleted (testvm/bko-backup-proof's fault SW
+    /// does that on a guest).  Nor are the tools' timeouts, and that no
+    /// SIGKILL ends lvremove.
+    #[cfg(target_os = "linux")]
+    mod confined {
+        use super::super::{self as code, Swept};
+        use crate::ns::{mount_at, sys};
+        use crate::tool;
+        use bko_holt::mounts::parse_mountinfo;
+        use std::collections::BTreeSet;
+        use std::ffi::OsString;
+        use std::fs::{File, Permissions, metadata, read_to_string, set_permissions, write};
+        use std::io::Error;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::sync::mpsc::TryRecvError;
+
+        /// Has, in the process that a test runs itself again in, the
+        /// namespaces of the first one.
+        const OUTSIDE: &str = "BKO_TEST_SWEEP";
+        /// The source of the test's own tmpfs.
+        const OURS: &str = "bko-test";
+        /// Bound over the mount table that the sweep reads.
+        const TABLE: &str = "/run/mountinfo";
+        /// Where the sweep mounts top levels, and the first.
+        const TOPS: &str = "/run/bko-backup/sweep";
+        const TOP: &str = "/run/bko-backup/sweep/0";
+
+        const TOOLS: &str = "zfs lvs lvremove dmsetup losetup mount";
+        /// `$a` is the last argument.
+        const STAND_IN: &str = r#"#!/run/real/sh
+call=${0##*/}
+for a; do call="$call|$a"; done
+printf '%s\n' "$call" >>/run/asked
+. /run/answers
+"#;
+        /// A tool that can't be started.
+        const BROKEN: &str = "#!/nowhere\n";
+        /// What an answer can do: break its tool from the next call on; as
+        /// mount, put the `top` for its device where it is asked to.
+        const DOES: &str = r#"
+breaks() { echo '#!/nowhere' >"$0"; }
+move() { /run/real/mount -n -o move "$1" "$2"; }
+top() { source=${call%|*}; move "/run/tops/${source##*/}" "$a"; }
+"#;
+
+        const ZFS: &str = "zfs|list|-H|-t|snapshot|-o|name";
+        const LVS: &str = "lvs|--noheadings|--separator|||-o|vg_name,lv_name,lv_tags,origin";
+        const DM: &str = "dmsetup|info|-c|--noheadings|--separator|||-o|name,open";
+        const LOOPS: &str = "losetup|-n|-l|--raw|-O|NAME,BACK-FILE";
+
+        /// Runs TEST, all of a test function, in namespaces of its own: the
+        /// test program is run there again for that function alone.
+        fn confined(test: impl Fn()) {
+            // autorewritten
+            if std::env::var_os(OUTSIDE).is_some() {
+                set_up();
+                return test();
+            }
+            // CRATE::MODULE::FUNCTION::{{closure}}.  Were it another, no test
+            // would run there, and this one fail.
+            let name = std::any::type_name_of_val(&test);
+            let (_, name) = name.split_once("::").unwrap();
+            let name = name.trim_end_matches("::{{closure}}");
+            let ran = Command::new("unshare")
+                .args(["-Urmpf", "--mount-proc", "sh", "-c"])
+                .arg(format!(
+                    r#"mount -t tmpfs {OURS} /run && test -x "$0" && echo ready && exec "$0" "$@""#
+                ))
+                .arg(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(OUTSIDE, namespaces().join(" "))
+                .output();
+            let ran = match ran {
+                Ok(ran) => ran,
+                Err(e) => return eprintln!("{name}: not tested, no unshare: {e}"),
+            };
+            let [out, err] = [&ran.stdout, &ran.stderr].map(|b| String::from_utf8_lossy(b));
+            if !out.starts_with("ready") {
+                return eprintln!("{name}: not tested, no namespaces: {err}");
+            }
+            let passed = ran.status.success() && out.contains(" 1 passed;");
+            assert!(passed, "{out}\n{err}");
+            // What it couldn't test.
+            eprint!("{err}");
+        }
+
+        /// This process's user and mount namespaces.
+        fn namespaces() -> [String; 2] {
+            ["user", "mnt"].map(|ns| {
+                let link = std::fs::read_link(format!("/proc/self/ns/{ns}")).unwrap();
+                link.into_os_string().into_string().unwrap()
+            })
+        }
+
+        /// Stops the test unless its process is one that `confined` started.
+        fn check_namespaces() {
+            let outside = std::env::var(OUTSIDE).unwrap();
+            let outside: Vec<&str> = outside.split(' ').collect();
+            let [user, mnt] = namespaces();
+            assert!(matches!(outside[..], [u, m] if u != user && m != mnt));
+            assert_eq!(std::process::id(), 1);
+        }
+
+        /// The folders that a tmpfs of the test's must be over.
+        fn covered() -> BTreeSet<PathBuf> {
+            let dirs = ["/run", "/dev"].iter().chain(tool::DIRS);
+            dirs.filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+        }
+
+        /// Stops the test unless nothing of the machine's can be reached.
+        fn check() {
+            // autorewritten
+            check_namespaces();
+            let mounts = parse_mountinfo(&read_to_string("/proc/self/mountinfo").unwrap());
+            for dir in covered() {
+                let m = mount_at(&mounts, &dir).unwrap();
+                assert_eq!(Path::new(&m.target), dir);
+                assert_eq!((&*m.fstype, &*m.source), ("tmpfs", OURS), "{dir:?}");
+            }
+            assert_eq!(tree("/dev"), ["null"]);
+            assert!(metadata("/dev/null").unwrap().file_type().is_char_device());
+            for exe in TOOLS.split(' ').filter_map(tool::which) {
+                let script = read_to_string(exe).unwrap();
+                assert!([STAND_IN, BROKEN].contains(&&*script));
+            }
+            let table = read_to_string("/proc/thread-self/mountinfo").unwrap();
+            assert_eq!(table, read_to_string(TABLE).unwrap());
+        }
+
+        fn set_up() {
+            // autorewritten
+            check_namespaces();
+            dir("/run/real", 0o755);
+            for name in ["sh", "mount"] {
+                let real = tool::which(name).unwrap();
+                std::fs::copy(real, format!("/run/real/{name}")).unwrap();
+            }
+            for file in ["/run/null", TABLE] {
+                write(file, "").unwrap();
+            }
+            bind("/dev/null", "/run/null");
+            bind(TABLE, "/proc/thread-self/mountinfo");
+            for dir in covered().iter().filter(|d| *d != Path::new("/run")) {
+                tmpfs(dir.to_str().unwrap());
+            }
+            write("/dev/null", "").unwrap();
+            bind("/run/null", "/dev/null");
+            tools("");
+        }
+
+        fn tmpfs(at: &str) {
+            sys::mount(Some(OURS), at, Some("tmpfs"), sys::MS_NOATIME, None).unwrap();
+        }
+
+        fn bind(from: &str, to: &str) {
+            sys::mount(Some(from), to, None, sys::MS_BIND, None).unwrap();
+        }
+
+        fn chmod(path: &str, mode: u32) {
+            set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        }
+
+        /// The folder PATH, of this MODE from now on.
+        fn dir(path: &str, mode: u32) {
+            std::fs::create_dir_all(path).unwrap();
+            chmod(path, mode);
+        }
+
+        /// PATH with a byte that isn't UTF-8 where it has the sign that such
+        /// a one is shown as.
+        fn raw(path: &str) -> PathBuf {
+            let parts: Vec<&[u8]> = path.split('\u{fffd}').map(str::as_bytes).collect();
+            OsString::from_vec(parts.join(&b"\xff"[..])).into()
+        }
+
+        fn there(path: &str) -> bool {
+            raw(path).symlink_metadata().is_ok()
+        }
+
+        /// All that is below DIR, by its path there as it is shown, sorted.
+        fn tree(dir: &str) -> Vec<String> {
+            // autorewritten
+            let mut all = Vec::new();
+            for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type().unwrap().is_dir() {
+                    let below = tree(&format!("{dir}/{name}"));
+                    all.extend(below.iter().map(|b| format!("{name}/{b}")));
+                }
+                all.push(name);
+            }
+            all.sort();
+            all
+        }
+
+        /// From now on there are these tools alone, stand-ins.
+        fn tools(names: &str) {
+            for name in TOOLS.split(' ') {
+                let is_there = names.split(' ').any(|n| n == name);
+                tool_is(name, STAND_IN, if is_there { 0o755 } else { 0o644 });
+            }
+        }
+
+        fn tool_is(name: &str, script: &str, mode: u32) {
+            check();
+            let path = format!("/usr/bin/{name}");
+            write(&path, script).unwrap();
+            chmod(&path, mode);
+        }
+
+        /// What the system says of its error N.
+        fn errno(n: i32) -> Error {
+            Error::from_raw_os_error(n)
+        }
+
+        /// What is said of the tool NAME when it is `BROKEN`.
+        fn broken(name: &str) -> String {
+            let exe = tool::which(name).unwrap();
+            let exe = exe.display();
+            format!("failed: {exe}: {exe} couldn't be started: {}", errno(2))
+        }
+
+        /// What SWEEP said and what it asked of the tools, whose ANSWERS are
+        /// the branches of a shell's `case` on `NAME|ARGUMENT...`.
+        fn checked(answers: &str, sweep: impl FnOnce() -> Swept) -> [Vec<String>; 2] {
+            // autorewritten
+            let answers = format!("{DOES}case $call in\n{answers}\nesac\n");
+            write("/run/answers", answers).unwrap();
+            write("/run/asked", "").unwrap();
+            check();
+            let s = sweep();
+            let lists = [
+                ("removed", s.removed),
+                ("failed", s.failed),
+                ("left", s.left),
+            ];
+            let maps = [("btrfs_live", s.btrfs_live), ("zfs_live", s.zfs_live)];
+            let mut said = Vec::new();
+            for (what, list) in lists {
+                said.extend(list.iter().map(|line| format!("{what}: {line}")));
+            }
+            for (what, map) in maps {
+                said.extend(map.iter().map(|(k, why)| format!("{what}: {k}: {why}")));
+            }
+            let asked = read_to_string("/run/asked").unwrap();
+            [said, asked.lines().map(str::to_string).collect()]
+        }
+
+        fn sweep(answers: &str) -> [Vec<String>; 2] {
+            checked(answers, code::sweep)
+        }
+
+        /// `holt_snapshots`, with something said before it.
+        fn holt_snapshots(answers: &str) -> [Vec<String>; 2] {
+            let mut s = Swept::default();
+            s.removed.push("before".into());
+            s.failed.push("before".into());
+            checked(answers, || {
+                code::holt_snapshots(&mut s);
+                s
+            })
+        }
+
+        /// The sweep, so answered, says SAID and asks ASKED.
+        #[track_caller]
+        fn sweeps(answers: &str, said: &[&str], asked: &[&str]) {
+            let [s, a] = sweep(answers);
+            assert_eq!(s, said);
+            assert_eq!(a, asked);
+        }
+
+        #[test]
+        fn nothing_to_sweep() {
+            // autorewritten
+            confined(|| {
+                sweeps("", &[], &[]);
+                tools(TOOLS);
+                sweeps("", &[], &[ZFS, DM, LOOPS, LVS]);
+                assert!(!there("/run/bko-backup"));
+                // With no btrfs mounted, what is there isn't touched.
+                dir(TOPS, 0o700);
+                sweeps("", &[], &[ZFS, DM, LOOPS, LVS]);
+                assert!(there(TOPS));
+            });
+        }
+
+        /// A leftover of each kind.
+        #[test]
+        fn order() {
+            // autorewritten
+            confined(|| {
+                tools(TOOLS);
+                dir("/run/bko-holt", 0o700);
+                write("/run/bko-holt/bko-holt-4194305-xfs.cow", "").unwrap();
+                btrfs_on(&["/dev/a".into()]);
+                let held = top("a", &[(SNAPS, Dir(0o700)), (RUN, Dir(0o700))]);
+                let answers = r"
+                    'zfs|list|'*) printf 'tank/my data@bko-backup-20261216-101500\ntank@mine\n' ;;
+                    'dmsetup|info|'*) printf 'bko-holt-4194305-xfs|0\nbko-holt-1-xfs|0\n' ;;
+                    'dmsetup|table|'*) echo '0 8 snapshot 253:0 7:7 N 8' ;;
+                    'losetup|-n|'*) echo '/dev/loop7 /run/bko-holt/bko-holt-4194305-xfs.cow' ;;
+                    'losetup|-d|'*) echo /run/bko-holt/* >>/run/asked ;;
+                    'lvs|'*) echo '  vg|bko-backup-20261216-101500.0|bko-backup|root' ;;
+                    'lvremove|'*) echo /run/bko-holt/* >>/run/asked ;;
+                    'mount|'*) top ;;";
+                sweeps(
+                    answers,
+                    &[
+                        "removed: ZFS snapshot tank/my data@bko-backup-20261216-101500",
+                        "removed: device-mapper snapshot bko-holt-4194305-xfs (a killed bko-holt ro-mount's)",
+                        "removed: loop device /dev/loop7 (a killed bko-holt ro-mount's)",
+                        "removed: /run/bko-holt/bko-holt-4194305-xfs.cow (a killed bko-holt ro-mount's)",
+                        "removed: LVM snapshot vg/bko-backup-20261216-101500.0",
+                        "removed: /.bko-backup-snap on /dev/a",
+                    ],
+                    &[
+                        ZFS,
+                        "zfs|destroy|tank/my data@bko-backup-20261216-101500",
+                        DM,
+                        "dmsetup|table|bko-holt-4194305-xfs",
+                        "dmsetup|remove|bko-holt-4194305-xfs",
+                        LOOPS,
+                        "losetup|-d|/dev/loop7",
+                        "/run/bko-holt/bko-holt-4194305-xfs.cow",
+                        LVS,
+                        "lvremove|-y|vg/bko-backup-20261216-101500.0",
+                        "/run/bko-holt/*",
+                        &mount_call("/dev/a", 0),
+                    ],
+                );
+                assert!(held.tree().is_empty());
+            });
+        }
+
+        #[test]
+        fn zfs() {
+            // autorewritten
+            confined(|| {
+                // It lists nothing, or fails: then what it lists isn't gone by.
+                tools("zfs lvs");
+                let snap = "echo tank@bko-backup-20261216-101500;";
+                let none = "echo 'no datasets available' >&2; exit 1";
+                for (does, said) in [
+                    (none, None),
+                    (&format!("{snap} {none}"), None),
+                    ("echo oops >&2; exit 1", None),
+                    ("echo ' '; echo oops >&2; exit 1", None),
+                    (
+                        &format!("{snap} echo oops >&2; exit 2"),
+                        Some("failed: `zfs list -t snapshot` exited 2: oops"),
+                    ),
+                ] {
+                    let answers = format!("'zfs|list|'*) {does} ;;");
+                    sweeps(&answers, said.as_slice(), &[ZFS, LVS]);
+                }
+
+                // One that stays doesn't keep the next.
+                let answers = "
+                    'zfs|list|'*) for ds in tank/a tank/b pool tank/c tank/d tank/e tank/f tank/g; do
+                        echo $ds@bko-backup-20261216-101500
+                    done ;;
+                    *'|tank/a@'* | *'|tank/b@'* | *'|pool@'*)
+                        echo 'cannot destroy: dataset is busy' >&2; exit 1 ;;
+                    *'|tank/c@'*) echo busy; echo denied >&2; exit 3 ;;
+                    *'|tank/d@'*) echo 'busy, but done' >&2 ;;
+                    *'|tank/e@'*) breaks ;;";
+                let [said, asked] = sweep(answers);
+                let left = |ds: &str, pool: &str| {
+                    format!(
+                        "left: ZFS snapshot {ds}@bko-backup-20261216-101500 is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the pool {pool} is read live until it is gone"
+                    )
+                };
+                let want = [
+                    "removed: ZFS snapshot tank/d@bko-backup-20261216-101500",
+                    "removed: ZFS snapshot tank/e@bko-backup-20261216-101500",
+                    "failed: `zfs destroy tank/c@bko-backup-20261216-101500` exited 3: denied",
+                    &broken("zfs"),
+                    &broken("zfs"),
+                    &left("tank/a", "tank"),
+                    &left("tank/b", "tank"),
+                    &left("pool", "pool"),
+                    "zfs_live: pool: a run's leftover snapshot pool@bko-backup-20261216-101500 is busy and couldn't be destroyed",
+                    "zfs_live: tank: a run's leftover snapshot tank/a@bko-backup-20261216-101500 is busy and couldn't be destroyed",
+                ];
+                assert_eq!(said, want);
+                let destroyed = ["tank/a", "tank/b", "pool", "tank/c", "tank/d", "tank/e"]
+                    .map(|ds| format!("zfs|destroy|{ds}@bko-backup-20261216-101500"));
+                assert_eq!(asked[1..7], destroyed);
+                assert_eq!(asked[7..], [LVS]);
+                sweeps("", &[&broken("zfs")], &[LVS]);
+            });
+        }
+
+        #[test]
+        fn lvm() {
+            // autorewritten
+            confined(|| {
+                tools("lvs lvremove");
+                let list = "for n in 0 1; do echo \"vg|bko-backup-20261216-101500.$n|bko-backup|root\"; done";
+                sweeps(
+                    &format!("'lvs|'*) {list} ;;\n*.0) echo why >&2; exit 5 ;;"),
+                    &[
+                        "removed: LVM snapshot vg/bko-backup-20261216-101500.1",
+                        "failed: `lvremove -y vg/bko-backup-20261216-101500.0` exited 5: why",
+                    ],
+                    &[
+                        LVS,
+                        "lvremove|-y|vg/bko-backup-20261216-101500.0",
+                        "lvremove|-y|vg/bko-backup-20261216-101500.1",
+                    ],
+                );
+                // What a failed list says isn't gone by.
+                let answers = format!("'lvs|'*) {list}; echo oops >&2; exit 5 ;;");
+                sweeps(&answers, &["failed: `lvs` exited 5: oops"], &[LVS]);
+                tools("lvs");
+                let none = "failed: lvremove isn't installed (in /usr/sbin:/usr/bin:/sbin:/bin)";
+                sweeps(&format!("*) {list} ;;"), &[none; 2], &[LVS]);
+                tool_is("lvs", BROKEN, 0o755);
+                sweeps("", &[&broken("lvs")], &[]);
+            });
+        }
+
+        #[test]
+        fn throwaway_devices() {
+            // autorewritten
+            confined(|| {
+                tools("dmsetup losetup zfs lvs");
+                let list =
+                    "for t in linear fails held last; do echo \"bko-holt-4194305-$t|0\"; done
+                    echo 'bko-holt-4194305-open|1'";
+                let answers = format!(
+                    r"
+                    'dmsetup|info|'*) {list} ;;
+                    'dmsetup|table|'*-linear) echo '0 8 linear 8:1 0' ;;
+                    'dmsetup|table|'*-fails) echo '0 8 snapshot a'; exit 1 ;;
+                    'dmsetup|table|'*) echo '0 8 snapshot a' ;;
+                    'dmsetup|remove|'*-held) echo why >&2; exit 1 ;;"
+                );
+                let [said, asked] = holt_snapshots(&answers);
+                let want = [
+                    "removed: before",
+                    "removed: device-mapper snapshot bko-holt-4194305-last (a killed bko-holt ro-mount's)",
+                    "failed: before",
+                    "failed: `dmsetup remove bko-holt-4194305-held` exited 1: why",
+                ];
+                assert_eq!(said, want);
+                let want = [
+                    DM,
+                    "dmsetup|table|bko-holt-4194305-linear",
+                    "dmsetup|table|bko-holt-4194305-fails",
+                    "dmsetup|table|bko-holt-4194305-held",
+                    "dmsetup|remove|bko-holt-4194305-held",
+                    "dmsetup|table|bko-holt-4194305-last",
+                    "dmsetup|remove|bko-holt-4194305-last",
+                    LOOPS,
+                ];
+                assert_eq!(asked, want);
+
+                // A list that failed: nothing said, and the loop devices next.
+                let answers = format!("'dmsetup|'*) {list}; exit 1 ;;");
+                sweeps(&answers, &[], &[ZFS, DM, LOOPS, LVS]);
+                tools("dmsetup");
+                let answers = "
+                    'dmsetup|info|'*) echo 'bko-holt-4194305-x|0' ;;
+                    *) echo '0 8 snapshot a'; breaks ;;";
+                let asked = [DM, "dmsetup|table|bko-holt-4194305-x"];
+                sweeps(answers, &[&broken("dmsetup")], &asked);
+                sweeps("", &[], &[]);
+            });
+        }
+
+        #[test]
+        fn throwaway_loops() {
+            // autorewritten
+            confined(|| {
+                tools("losetup");
+                // What it lists counts, however it ends.
+                let answers = "
+                    'losetup|-n|'*) for n in 1 2 3 4; do
+                        echo /dev/loop$n /run/bko-holt/bko-holt-4194305-$n.cow '(deleted)'
+                    done
+                    echo /dev/loop5 /run/bko-holt/bko-holt-1-x.cow
+                    exit 1 ;;
+                    *loop1) echo held >&2; exit 1 ;;
+                    *loop3) breaks ;;";
+                sweeps(
+                    answers,
+                    &[
+                        "removed: loop device /dev/loop2 (a killed bko-holt ro-mount's)",
+                        "removed: loop device /dev/loop3 (a killed bko-holt ro-mount's)",
+                        "failed: `losetup -d /dev/loop1` exited 1: held",
+                        &broken("losetup"),
+                    ],
+                    &[
+                        LOOPS,
+                        "losetup|-d|/dev/loop1",
+                        "losetup|-d|/dev/loop2",
+                        "losetup|-d|/dev/loop3",
+                    ],
+                );
+                sweeps("", &[], &[]);
+            });
+        }
+
+        #[test]
+        fn throwaway_files() {
+            // autorewritten
+            confined(|| {
+                dir("/run/bko-holt", 0o700);
+                let path = |name: &str| format!("/run/bko-holt/bko-holt-{name}.cow");
+                let gone = ["4194305-a", "4194305-b c", "4194305-\u{fffd}"].map(path);
+                let [held, folder, link] =
+                    ["4194305-held", "4194305-dir", "4194305-link"].map(path);
+                let mut stay = vec![
+                    path("1-a"),
+                    path("4194305-"),
+                    "/run/bko-holt/bko-holt-4194305-a".into(),
+                    "/run/bko-holt/bko-holt-4194305-a.cow.x".into(),
+                    "/run/bko-holt/my-bko-holt-4194305-a.cow".into(),
+                    "/run/bko-holt/x.cow".into(),
+                    held.clone(),
+                ];
+                for file in stay.iter().chain(&gone) {
+                    write(raw(file), "").unwrap();
+                }
+                bind(TABLE, &held);
+                dir(&folder, 0o700);
+                symlink(TABLE, &link).unwrap();
+                stay.extend([folder, link]);
+                let [mut said, _] = sweep("");
+                said.sort();
+                // Another mount is on that one.
+                let mut want = vec![format!("failed: {held}: {}", errno(16))];
+                want.extend(
+                    gone.each_ref()
+                        .map(|file| format!("removed: {file} (a killed bko-holt ro-mount's)")),
+                );
+                assert_eq!(said, want);
+                assert!(stay.iter().all(|path| there(path)));
+                assert!(!gone.iter().any(|path| there(path)));
+            });
+        }
+
+        // ---- btrfs ----
+
+        const SNAPS: &str = ".bko-backup-snap";
+        const RUN: &str = ".bko-backup-snap/20261216-101500";
+        const RUN_2: &str = ".bko-backup-snap/20261216-101500-2";
+
+        /// A folder of /proc that is another user's: nobody's, or the
+        /// machine's root's, who is root here when the tests are root's.
+        const THEIRS: &str = "/proc/tty";
+
+        fn is_theirs() -> bool {
+            metadata(THEIRS).unwrap().uid() != 0
+        }
+
+        /// The mount table is a btrfs on each of SOURCES.
+        fn btrfs_on(sources: &[String]) {
+            let line = |(n, source)| format!("36 1 0:{n} / /mnt rw - btrfs {source} rw\n");
+            let table: String = sources.iter().enumerate().map(line).collect();
+            write(TABLE, table).unwrap();
+        }
+
+        /// How the top level of SOURCE is asked for, the Nth.
+        fn mount_call(source: &str, n: usize) -> String {
+            format!(
+                "mount|-t|btrfs|-o|ro,subvolid=5,nodev,nosuid,noexec,noatime|--|{source}|{TOPS}/{n}"
+            )
+        }
+
+        /// What is at a path in a top level.
+        enum Is<'a> {
+            Dir(u32),
+            Empty,
+            Link(&'a str),
+            /// A folder with this one bound over it.
+            Bound(&'a str),
+        }
+        use Is::{Bound, Dir, Empty, Link};
+
+        /// A top level, held open: only a lazy unmount takes it away, and it
+        /// can be looked at afterwards.
+        struct Top(File);
+
+        /// The top level of /dev/NAME, a tmpfs that HOLDS these, mounted as
+        /// the sweep asks for it, that the stand-in mount puts in place.
+        fn top(name: &str, holds: &[(&str, Is<'_>)]) -> Top {
+            // autorewritten
+            let at = format!("/run/tops/{name}");
+            dir(&at, 0o755);
+            tmpfs(&at);
+            chmod(&at, 0o755);
+            for (path, is) in holds {
+                let path = format!("{at}/{path}");
+                match is {
+                    Dir(mode) => dir(&path, *mode),
+                    Empty => write(raw(&path), "").unwrap(),
+                    Link(to) => symlink(to, path).unwrap(),
+                    Bound(from) => {
+                        dir(&path, 0o755);
+                        bind(from, &path);
+                    }
+                }
+            }
+            let flags = sys::MS_RDONLY | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
+            let flags = flags | sys::MS_REMOUNT | sys::MS_BIND;
+            sys::mount(None, &at, None, flags, None).unwrap();
+            Top(File::open(at).unwrap())
+        }
+
+        impl Top {
+            fn path(&self) -> String {
+                format!("/proc/self/fd/{}", self.0.as_raw_fd())
+            }
+
+            fn tree(&self) -> Vec<String> {
+                tree(&self.path())
+            }
+
+            fn was_made_writable(&self) -> bool {
+                std::fs::create_dir(format!("{}/new", self.path())).is_ok()
+            }
+        }
+
+        /// What is said, sorted, of the `top`s for the devices NAMES.
+        fn sweep_tops(names: &[impl std::fmt::Display]) -> Vec<String> {
+            tools("mount");
+            let sources: Vec<String> = names.iter().map(|n| format!("/dev/{n}")).collect();
+            btrfs_on(&sources);
+            let [mut said, asked] = sweep("*) top ;;");
+            assert_eq!(asked.len(), names.len());
+            assert_tidy();
+            said.sort();
+            said
+        }
+
+        /// Nothing is mounted where the sweep did, and its folder is gone.
+        #[track_caller]
+        fn assert_tidy() {
+            let mounts = read_to_string("/proc/self/mountinfo").unwrap();
+            assert!(!mounts.contains(" /run/bko-backup"), "{mounts}");
+            assert_eq!(tree("/run/bko-backup"), [""; 0]);
+            assert_eq!(metadata("/run/bko-backup").unwrap().mode() & 0o7777, 0o700);
+        }
+
+        /// Each file system once, how and where; and on after one that fails.
+        #[test]
+        fn mounts() {
+            // autorewritten
+            confined(|| {
+                tools("mount");
+                // 0:30 and 0:31 are seen first where they don't count.
+                let table = r"36 1 8:1 / / rw - ext4 /dev/ext4 rw
+36 1 0:30 / /run/bko-backup/t rw - btrfs /dev/own rw
+36 1 0:31 / /a rw - btrfs nothing rw
+36 1 0:32 / /b rw - btrfs /mnt/dev/x rw
+36 1 0:33 / /run/bko-backup2 rw - btrfs /dev/a rw
+36 1 0:33 / /home rw - btrfs /dev/a2 rw
+36 1 0:30 / /d rw - btrfs /dev/fails rw
+36 1 0:31 / /e rw - btrfs /dev/my\040disk rw
+36 1 0:33 / /f rw - btrfs /dev/a rw
+36 1 0:34 / /g rw - btrfs /dev/b rw
+";
+                write(TABLE, table).unwrap();
+                let _held = ["a", "my disk", "b"].map(|name| top(name, &[]));
+                let fails = mount_call("/dev/fails", 1);
+                let failed = format!("failed: `{}` exited 32: why", fails.replace('|', " "));
+                let asked = [
+                    &mount_call("/dev/a", 0),
+                    &*fails,
+                    &mount_call("/dev/my disk", 2),
+                    &mount_call("/dev/b", 3),
+                ];
+                let answers = "*'|/dev/fails|'*) echo why >&2; exit 32 ;;\n*) top ;;";
+                sweeps(answers, &[&failed], &asked);
+                assert_tidy();
+                tool_is("mount", BROKEN, 0o755);
+                sweeps("", &[&*broken("mount"); 4], &[]);
+                assert_tidy();
+            });
+        }
+
+        /// Nothing is mounted in a folder that others could be in.
+        #[test]
+        fn private_folders() {
+            // autorewritten
+            confined(|| {
+                tools("mount");
+                btrfs_on(&["/dev/a", "/dev/b"].map(String::from));
+                let _held = ["a", "b"].map(|name| top(name, &[]));
+                let second = format!("{TOPS}/1");
+                let isnt = |dir: &str, uid: u32, mode: u32| {
+                    format!(
+                        "{dir} isn't a folder of root's closed to others (owner {uid}, mode {mode:o})"
+                    )
+                };
+                let both = |why: &str| {
+                    let said = [TOP, &second].map(|at| format!("failed: {at}: {why}"));
+                    sweeps("*) top ;;", &[&said[0], &said[1]], &[]);
+                };
+                // The folder they are both in; how open that one's own is isn't
+                // looked at.
+                dir("/run/bko-backup", 0o755);
+                for mode in [0o755, 0o710, 0o701, 0o1720] {
+                    dir(TOPS, mode);
+                    both(&isnt(TOPS, 0, mode));
+                }
+                std::fs::remove_dir_all(TOPS).unwrap();
+                dir("/run/elsewhere", 0o700);
+                symlink("/run/elsewhere", TOPS).unwrap();
+                both(&isnt(TOPS, 0, 0o777));
+                std::fs::remove_file(TOPS).unwrap();
+                write(TOPS, "").unwrap();
+                both(&errno(20).to_string());
+                std::fs::remove_file(TOPS).unwrap();
+
+                // Its own is looked at first; when that alone is open, the other
+                // has its turn.
+                dir(TOP, 0o750);
+                chmod(TOPS, 0o755);
+                let first = format!("failed: {TOP}: {}", isnt(TOP, 0, 0o750));
+                let other = format!("failed: {second}: {}", isnt(TOPS, 0, 0o755));
+                sweeps("*) top ;;", &[&first, &other], &[]);
+                chmod(TOPS, 0o700);
+                std::fs::remove_dir(&second).unwrap();
+                sweeps("*) top ;;", &[&first], &[&mount_call("/dev/b", 1)]);
+                assert_eq!(tree(TOPS), ["0"]);
+                if is_theirs() {
+                    // Closed, but another user's.
+                    let theirs = "/proc/tty/driver";
+                    let m = metadata(theirs).unwrap();
+                    assert_eq!(m.mode() & 0o7777, 0o500);
+                    bind(theirs, TOP);
+                    btrfs_on(&["/dev/a".into()]);
+                    let said = format!("failed: {TOP}: {}", isnt(TOP, m.uid(), 0o500));
+                    sweeps("*) top ;;", &[&said], &[]);
+                    sys::umount2(TOP, sys::MNT_DETACH).unwrap();
+                }
+                // One that was there does when it is private.
+                chmod(TOP, 0o700);
+                btrfs_on(&["/dev/a".into()]);
+                sweeps("*) top ;;", &[], &[&mount_call("/dev/a", 0)]);
+                chmod("/run/bko-backup", 0o700);
+                assert_tidy();
+            });
+        }
+
+        /// mount says that it did, and there is no mount, or another.
+        #[test]
+        fn not_mounted() {
+            // autorewritten
+            confined(|| {
+                tools("mount");
+                btrfs_on(&["/dev/a".into()]);
+                let asked = mount_call("/dev/a", 0);
+                let not_mounted = format!("failed: {TOP}: {}", errno(22));
+                sweeps("", &[&not_mounted], &[&asked]);
+                assert_tidy();
+
+                // It can't be made writable then, and all that is there stays.
+                let run = format!("{TOP}/{RUN}");
+                for at in [&*run, &format!("{TOP}/{SNAPS}"), TOP, TOPS] {
+                    dir(at, 0o700);
+                }
+                let not_writable = format!(
+                    "failed: /dev/a: its top level can't be made writable to sweep it: {}",
+                    errno(22)
+                );
+                sweeps("", &[&not_writable, &not_mounted], &[&asked]);
+                // Nor is it looked at when mount fails.
+                let failed = format!("failed: `{}` exited 32", asked.replace('|', " "));
+                sweeps("*) exit 32 ;;", &[&failed], &[&asked]);
+                assert!(there(&run));
+
+                // The folder has become a link: it isn't followed.
+                dir("/run/links", 0o700);
+                tmpfs("/run/links");
+                symlink(format!("/run/elsewhere/{SNAPS}"), "/run/links/0").unwrap();
+                dir(&format!("/run/elsewhere/{RUN}"), 0o700);
+                let a_link = format!("failed: /dev/a: its top level: {}", errno(20));
+                let answers = format!("*) move /run/links {TOPS} ;;");
+                sweeps(&answers, &[&a_link, &not_mounted], &[&asked]);
+                assert!(there(&format!("/run/elsewhere/{RUN}")));
+            });
+        }
+
+        /// What is a run's goes, and nothing else.
+        #[test]
+        fn runs_folders() {
+            // autorewritten
+            confined(|| {
+                // A tmpfs of its own counts its inodes from 1 on; that of a
+                // kernel before 5.9 doesn't.
+                dir("/run/inodes", 0o755);
+                tmpfs("/run/inodes");
+                let subvolume = (0..300).find_map(|n| {
+                    let at = format!("/run/inodes/{n}");
+                    dir(&at, 0o755);
+                    (metadata(&at).unwrap().ino() == 256).then_some(at)
+                });
+                let Some(subvolume) = &subvolume else {
+                    return eprintln!("not tested: no folder has inode number 256");
+                };
+                dir("/run/elsewhere", 0o755);
+
+                let runs = || [(SNAPS, Dir(0o755)), (RUN, Dir(0o755)), (RUN_2, Dir(0o700))];
+                let empty = top("empty", &runs());
+                let none = top("none", &[("20261216-101500", Dir(0o755))]);
+                let theirs = if is_theirs() { Bound(THEIRS) } else { Empty };
+                let mixed = [
+                    (".bko-backup-snap", Dir(0o755)),
+                    (".bko-backup-snap/.hidden", Empty),
+                    (".bko-backup-snap/20261216-101500", Dir(0o755)),
+                    (".bko-backup-snap/20261216-101500-2", Dir(0o755)),
+                    (".bko-backup-snap/20261216-101500-2/257", Dir(0o755)),
+                    (".bko-backup-snap/20261216-101500/+256", Bound(subvolume)),
+                    (".bko-backup-snap/20261216-101500/.hidden", Empty),
+                    (".bko-backup-snap/20261216-101500/256", Bound(subvolume)),
+                    (".bko-backup-snap/20261216-101500/256x", Bound(subvolume)),
+                    (".bko-backup-snap/20261216-101500/258", Empty),
+                    (".bko-backup-snap/20261216-101500/259", Link(subvolume)),
+                    (".bko-backup-snap/20261216-101500/x256", Bound(subvolume)),
+                    (".bko-backup-snap/20261216-101500/\u{fffd}", Empty),
+                    (".bko-backup-snap/20261216-101501", Dir(0o775)),
+                    (".bko-backup-snap/20261216-101502", Dir(0o757)),
+                    (".bko-backup-snap/20261216-101503", Empty),
+                    (".bko-backup-snap/20261216-101504", Link("/run/elsewhere")),
+                    (".bko-backup-snap/20261216-101505", theirs),
+                    (".bko-backup-snap/mine", Dir(0o755)),
+                    (".bko-backup-snap/\u{fffd}", Empty),
+                ];
+                let held = top("mixed", &mixed);
+                // The file system itself is read-only, and stays so.
+                let whole = top("whole", &runs());
+                let read_only = sys::MS_REMOUNT | sys::MS_RDONLY;
+                sys::mount(Some(OURS), "/run/tops/whole", None, read_only, None).unwrap();
+
+                let mut want = vec!["removed: /.bko-backup-snap on /dev/empty".to_string()];
+                let runs_own = [SNAPS, RUN, RUN_2];
+                for (path, _) in mixed.iter().filter(|(path, _)| !runs_own.contains(path)) {
+                    want.push(if path.ends_with("/256") {
+                        let why = errno(25);
+                        format!("failed: /dev/mixed: /{path} can't be deleted: {why}")
+                    } else if path.matches('/').count() == 2 {
+                        format!("failed: /dev/mixed: /{path} isn't a run's snapshot: left alone")
+                    } else {
+                        format!(
+                            "left: /dev/mixed: /{path} isn't a run's (a folder of root's alone): left alone"
+                        )
+                    });
+                }
+                want.sort();
+                assert_eq!(sweep_tops(&["empty", "none", "mixed", "whole"]), want);
+                assert_eq!(empty.tree(), [""; 0]);
+                assert_eq!(none.tree(), ["20261216-101500"]);
+                assert!(!none.was_made_writable());
+                assert_eq!(held.tree(), mixed.map(|(path, _)| path));
+                assert_eq!(whole.tree(), runs().map(|(path, _)| path));
+            });
+        }
+
+        /// What other users could have made: the file system is read live, by
+        /// its UUID, which a tmpfs has none of.
+        #[test]
+        fn others() {
+            // autorewritten
+            confined(|| {
+                dir(&format!("/run/elsewhere/{RUN}"), 0o755);
+                let elsewhere = format!("/run/elsewhere/{SNAPS}");
+                let not_a_dir = &*format!(
+                    "its /.bko-backup-snap isn't a directory ({}), so not a run's",
+                    errno(20)
+                );
+                let not_alone = "its /.bko-backup-snap isn't root's alone (owned by root, not writable by group or others), so not a run's";
+                let open = |uid: u32, mode: u32| {
+                    format!(
+                        "its top level's root directory is open to other users (owner {uid}, mode {mode:o}): the run's /.bko-backup-snap there could be changed by them"
+                    )
+                };
+                let m = metadata(THEIRS).unwrap();
+                // The root, the runs' folder in it, and why it is read live.
+                let mut cases = vec![
+                    (Dir(0o755), Empty, vec![not_a_dir.to_string()]),
+                    (Dir(0o755), Link(&elsewhere), vec![not_a_dir.into()]),
+                    (Dir(0o755), Dir(0o775), vec![not_alone.into()]),
+                    (Dir(0o755), Dir(0o757), vec![not_alone.into()]),
+                    (
+                        Dir(0o1777),
+                        Dir(0o777),
+                        vec![open(0, 0o1777), not_alone.into()],
+                    ),
+                    // Its leftovers go all the same.
+                    (Dir(0o775), Dir(0o755), vec![open(0, 0o775)]),
+                ];
+                let goes = cases.len() - 1;
+                if is_theirs() {
+                    cases.push((Dir(0o755), Bound(THEIRS), vec![not_alone.into()]));
+                    cases.push((Bound(THEIRS), Empty, vec![open(m.uid(), m.mode() & 0o7777)]));
+                }
+                let mut want = vec![format!("removed: /.bko-backup-snap on /dev/{goes}")];
+                let mut held = Vec::new();
+                for (n, (root, snaps, whys)) in cases.into_iter().enumerate() {
+                    for why in whys {
+                        want.push(format!("failed: /dev/{n}: its UUID couldn't be read"));
+                        want.push(format!("left: /dev/{n}: {why}: left alone; read live"));
+                    }
+                    held.push(top(&n.to_string(), &[(SNAPS, snaps), ("", root)]));
+                }
+                want.sort();
+                let names: Vec<String> = (0..held.len()).map(|n| n.to_string()).collect();
+                assert_eq!(sweep_tops(&names), want);
+                for (n, top) in held.iter().enumerate() {
+                    assert_eq!(top.was_made_writable(), n == goes, "{n}");
+                }
+                assert!(held[goes].tree().iter().eq(["new"]));
+                assert!(there(&format!("/run/elsewhere/{RUN}")));
+            });
+        }
+
+        /// What the top level is mounted with once it is made writable.  It
+        /// is seen only while it is swept, so there is much to go through; and
+        /// it is swept again when it wasn't seen.
+        #[test]
+        fn options() {
+            // autorewritten
+            confined(|| {
+                let names: Vec<String> = (0..2000).map(|n| format!("{SNAPS}/{n}")).collect();
+                let mut holds = vec![(SNAPS, Dir(0o755))];
+                holds.extend(names.iter().map(|name| (&**name, Empty)));
+                let read_only = "ro,nosuid,nodev,noexec,noatime";
+                let seen = (0..50).find_map(|_| {
+                    let _held = top("a", &holds);
+                    // Closed once it is swept, or the test has failed.
+                    let (sweeping, swept) = std::sync::mpsc::channel::<()>();
+                    let look = move || {
+                        while swept.try_recv() == Err(TryRecvError::Empty) {
+                            let mounts = read_to_string("/proc/self/mountinfo").unwrap();
+                            let seen = parse_mountinfo(&mounts)
+                                .into_iter()
+                                .find(|m| m.target == TOP && m.options != read_only);
+                            if seen.is_some() {
+                                return seen;
+                            }
+                        }
+                        None
+                    };
+                    let looking = std::thread::spawn(look);
+                    assert_eq!(sweep_tops(&["a"]).len(), names.len());
+                    drop(sweeping);
+                    looking.join().unwrap()
+                });
+                assert_eq!(seen.unwrap().options, "rw,nosuid,nodev,noexec,noatime");
+            });
         }
     }
 }

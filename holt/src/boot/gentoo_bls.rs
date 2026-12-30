@@ -139,3 +139,330 @@ pub(crate) fn generic_uki(sys: &Sys) -> bool {
         .filter_map(|pf| sys.read(&format!("{INSTALLED}/{pf}/USE")))
         .any(|flags| flags.split_whitespace().any(|flag| flag == "generic-uki"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::READ_MAX;
+    use crate::testutil::Tree;
+
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    fn sys(t: &Tree) -> Sys {
+        Sys::sysroot(t.root(), true)
+    }
+
+    /// A file too big for `Sys::read`, which warns of each look at it.
+    fn big(t: &Tree, path: &str) {
+        t.file(path, "");
+        let file = std::fs::File::options().write(true).open(t.p(path));
+        file.unwrap().set_len(READ_MAX + 1).unwrap();
+    }
+
+    /// The kernels of `bls_json` for these loader entries, the ESP at
+    /// `mount`; none when it is None.
+    fn kernels(t: &Tree, mount: &str, entries: &str) -> Vec<Value> {
+        let sd = json(&format!(r#"{{"entries": [{entries}]}}"#));
+        let Some(bls) = bls_json(&sys(t), mount, &sd) else {
+            return Vec::new();
+        };
+        let kernels = bls.get_arr("kernels").unwrap().clone();
+        assert!(!kernels.is_empty());
+        kernels
+    }
+
+    /// The whole value: each entry of a /TOKEN/KVER/linux in its order, the
+    /// others skipped.
+    #[test]
+    fn bls_of_the_entries() {
+        // autorewritten
+        let t = Tree::new("boot-gentoo-bls");
+        t.file("/efi/mid/6.2/initrd", "12345")
+            .dir("/lib/modules/6.2")
+            .file("/etc/machine-id", "mid\n")
+            .file("/etc/kernel/entry-token", " tok \n");
+        let sd = json(
+            r#"{"conf": {}, "entries": [
+                {"file": "z.conf", "title": "Z", "version": "6.2", "linux": "/mid/6.2/linux", "initrd": "/mid/6.2/initrd"},
+                {"file": "manual.conf", "linux": "/vmlinuz"},
+                {"file": "a.conf", "linux": "/EFI/gentoo/vmlinuz"},
+                {"linux": "/x/6.0/linux", "initrd": "/x/6.0/initrd"}
+            ]}"#,
+        );
+        let want = json(
+            r#"{"esp": "/efi", "machine_id": "mid", "entry_token": "tok", "kernels": [
+                {"entry": "z.conf", "version": "6.2", "token": "mid", "linux": "/mid/6.2/linux",
+                 "initrd": "/mid/6.2/initrd", "initrd_bytes": 5, "modules_installed": true},
+                {"entry": "a.conf", "version": "gentoo", "token": "EFI", "linux": "/EFI/gentoo/vmlinuz",
+                 "initrd": null, "initrd_bytes": null, "modules_installed": false},
+                {"entry": null, "version": "6.0", "token": "x", "linux": "/x/6.0/linux",
+                 "initrd": "/x/6.0/initrd", "initrd_bytes": null, "modules_installed": false}
+            ]}"#,
+        );
+        // As text, which has the keys' order too.
+        let got = bls_json(&sys(&t), "/efi", &sd).unwrap();
+        assert_eq!(got.compact(), want.compact());
+    }
+
+    /// Without such a kernel there is nothing, and no file is read.
+    #[test]
+    fn bls_without_a_kernel() {
+        // autorewritten
+        let t = Tree::new("boot-gentoo-none");
+        for path in ["/etc/machine-id", "/etc/kernel/entry-token"] {
+            big(&t, path);
+        }
+        let sys = sys(&t);
+        for sd in ["{}", "null", r#"{"entries": null}"#, r#"{"entries": []}"#] {
+            assert_eq!(bls_json(&sys, "/efi", &json(sd)), None, "{sd}");
+        }
+        for linux in [
+            "",
+            "/",
+            "/linux",
+            "/t/linux",
+            "/t/k/x/linux",
+            "t/k/linux",
+            "x/t/k/linux",
+            "//k/linux",
+            "/t//linux",
+            "/t/k/",
+            "/./k/linux",
+            "/t/./linux",
+            "/t/k/.",
+            "/../k/linux",
+            "/t/../linux",
+            "/t/k/..",
+        ] {
+            let sd = format!(r#"{{"entries": [{{"file": "f", "linux": "{linux}"}}]}}"#);
+            assert_eq!(bls_json(&sys, "/efi", &json(&sd)), None, "{linux}");
+        }
+        for entry in [
+            "{}",
+            r#"{"linux": null}"#,
+            r#"{"linux": 1}"#,
+            r#""/t/k/linux""#,
+        ] {
+            let sd = format!(r#"{{"entries": [{entry}]}}"#);
+            assert_eq!(bls_json(&sys, "/efi", &json(&sd)), None, "{entry}");
+        }
+        assert_eq!(sys.warnings(), [""; 0]);
+        // Dots in a name are no reason.
+        let dots = kernels(&t, "/efi", r#"{"linux": "/.tok/..6/..."}"#);
+        assert_eq!(dots.len(), 1);
+    }
+
+    /// The entry's own version counts, else the directory's; its modules are
+    /// a directory in /lib/modules or /usr/lib/modules.
+    #[test]
+    fn versions_and_modules() {
+        // autorewritten
+        let t = Tree::new("boot-gentoo-version");
+        t.dir("/lib/modules/lib")
+            .dir("/usr/lib/modules/usr")
+            .file("/lib/modules/file", "")
+            .file("/usr/lib/modules/file", "");
+        for (kver, version, want, modules) in [
+            ("lib", "null", "lib", true),
+            ("usr", r#""""#, "usr", true),
+            ("lib", r#""usr""#, "usr", true),
+            ("lib", r#""none""#, "none", false),
+            ("none", r#""lib""#, "lib", true),
+            ("file", "7", "file", false),
+        ] {
+            let entry = format!(r#"{{"version": {version}, "linux": "/t/{kver}/linux"}}"#);
+            let [k] = &kernels(&t, "/efi", &entry)[..] else {
+                panic!("{entry}");
+            };
+            let got = (k.get_str("version"), k.get_bool("modules_installed"));
+            assert_eq!(got, (Some(want), Some(modules)), "{entry}");
+        }
+    }
+
+    /// The initramfs: the directory's `initrd`, else the last one there.
+    #[test]
+    fn the_kernels_own_initrd() {
+        // autorewritten
+        let t = Tree::new("boot-gentoo-initrd");
+        for (n, name) in ["ucode", "initrd", "dracut.img", "sub/x"]
+            .iter()
+            .enumerate()
+        {
+            t.file(&format!("/efi/t/k/{name}"), vec![0; n + 1]);
+        }
+        t.dir("/efi/t/k/dir").file("/efi/t/k2/initrd", "");
+        for (initrds, want, bytes) in [
+            // One initrd line, or none.
+            (r#""initrd": "/t/k/initrd""#, Some("/t/k/initrd"), Some(2)),
+            (r#""initrd": "/t/k/ucode""#, Some("/t/k/ucode"), Some(1)),
+            (
+                r#""initrds": null, "initrd": "/t/k/ucode""#,
+                Some("/t/k/ucode"),
+                Some(1),
+            ),
+            (r#""initrd": "/t/k/gone""#, Some("/t/k/gone"), None),
+            (r#""initrd": "/t/k/dir""#, Some("/t/k/dir"), None),
+            (r#""initrd": "/t/k/sub/x""#, Some("/t/k/sub/x"), Some(4)),
+            (r#""initrd": "/t/k2/initrd""#, None, None),
+            (r#""initrd": "t/k/initrd""#, None, None),
+            (r#""initrd": "/x/t/k/initrd""#, None, None),
+            (r#""initrd": "/t/k/../k/initrd""#, None, None),
+            (r#""initrd": "/t/k/""#, None, None),
+            (r#""initrd": "/t/k""#, None, None),
+            (r#""initrd": null"#, None, None),
+            // Several, which count before `initrd`.
+            (r#""initrd": "/t/k/initrd", "initrds": []"#, None, None),
+            (
+                r#""initrds": ["/t/k/ucode", "/t/k/initrd", "/t/k/dracut.img"]"#,
+                Some("/t/k/initrd"),
+                Some(2),
+            ),
+            (
+                r#""initrds": ["/t/k/ucode", "/t/k/dracut.img"]"#,
+                Some("/t/k/dracut.img"),
+                Some(3),
+            ),
+            (
+                r#""initrds": ["/t/k/dracut.img", "/t/k/ucode", "/t/k/./x", "/t/k2/initrd", "/amd.img", 5]"#,
+                Some("/t/k/ucode"),
+                Some(1),
+            ),
+        ] {
+            for mount in ["/efi", "/efi//"] {
+                let entry = format!(r#"{{"linux": "/t/k/linux", {initrds}}}"#);
+                let [k] = &kernels(&t, mount, &entry)[..] else {
+                    panic!("{entry}");
+                };
+                let got = (k.get_str("initrd"), k.get_u64("initrd_bytes"));
+                assert_eq!(got, (want, bytes), "{initrds}");
+            }
+        }
+        t.file("/t/k/initrd", "1234567");
+        let k = kernels(
+            &t,
+            "/",
+            r#"{"linux": "/t/k/linux", "initrd": "/t/k/initrd"}"#,
+        );
+        assert_eq!(k[0].get_u64("initrd_bytes"), Some(7));
+    }
+
+    /// The machine ID, then the entry token: /etc/kernel's, and
+    /// /usr/lib/kernel's only where that says nothing.
+    #[test]
+    fn machine_id_and_entry_token() {
+        // autorewritten
+        const ID: &str = "/etc/machine-id";
+        const ETC: &str = "/etc/kernel/entry-token";
+        const USR: &str = "/usr/lib/kernel/entry-token";
+        const KERNEL: &str = r#"{"entries": [{"linux": "/t/k/linux"}]}"#;
+        assert_eq!(ENTRY_TOKEN, [ETC, USR]);
+        for (files, id, token) in [
+            (
+                &[(ID, "i\n"), (ETC, "e\n"), (USR, "u\n")][..],
+                Some("i"),
+                Some("e"),
+            ),
+            (&[(ID, " \n"), (ETC, "\n"), (USR, "u")], None, Some("u")),
+            (&[(USR, "u")], None, Some("u")),
+            (&[(ETC, "")], None, None),
+        ] {
+            let t = Tree::new("boot-gentoo-token");
+            for (path, text) in files {
+                t.file(path, text);
+            }
+            let bls = bls_json(&sys(&t), "/boot/", &json(KERNEL)).unwrap();
+            let want =
+                ["esp", "machine_id", "entry_token"].map(|key| bls.get(key).unwrap().clone());
+            assert_eq!(
+                want,
+                [Value::from("/boot/"), id.into(), token.into()],
+                "{files:?}"
+            );
+        }
+        let looks = |token: Option<&str>| {
+            let t = Tree::new("boot-gentoo-looks");
+            for path in [ID, ETC, USR] {
+                big(&t, path);
+            }
+            if let Some(token) = token {
+                t.file(ETC, token);
+            }
+            let sys = sys(&t);
+            bls_json(&sys, "/efi", &json(KERNEL)).unwrap();
+            sys.warnings()
+        };
+        let too_big = |path: &str| format!("{path}: larger than {READ_MAX} bytes, so not read");
+        assert_eq!(looks(None), [ID, ETC, USR].map(too_big));
+        assert_eq!(looks(Some("e")), [too_big(ID)]);
+    }
+
+    /// Only a distribution kernel's own USE flag counts, and no package after
+    /// the first with it is looked at.
+    #[test]
+    fn generic_uki_by_use() {
+        // autorewritten
+        for (packages, want) in [
+            (&[][..], false),
+            (
+                &[("gentoo-kernel-bin-6.2", "amd64 generic-uki initramfs\n")][..],
+                true,
+            ),
+            (&[("gentoo-kernel-6.2-r1", "generic-uki")], true),
+            (
+                &[
+                    ("gentoo-kernel-6.1", "initramfs"),
+                    ("gentoo-kernel-bin-6.2", "x\ngeneric-uki"),
+                ],
+                true,
+            ),
+            (&[("gentoo-kernel-bin-6.2", "")], false),
+            (
+                &[(
+                    "gentoo-kernel-bin-6.2",
+                    "generic-ukis -generic-uki generic uki",
+                )],
+                false,
+            ),
+            (
+                &[
+                    ("gentoo-sources-6.2", "generic-uki"),
+                    ("installkernel-70", "generic-uki"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("my-gentoo-kernel-6.2", "generic-uki"),
+                    ("gentoo-kernel-bins-6.2", "generic-uki"),
+                ],
+                false,
+            ),
+            (
+                &[
+                    ("gentoo-kernel", "generic-uki"),
+                    ("-MERGING-gentoo-kernel-6.2", "generic-uki"),
+                ],
+                false,
+            ),
+        ] {
+            let t = Tree::new("boot-gentoo-uki");
+            for (pf, flags) in packages {
+                t.file(&format!("/var/db/pkg/sys-kernel/{pf}/USE"), flags);
+            }
+            assert_eq!(generic_uki(&sys(&t)), want, "{packages:?}");
+        }
+        let t = Tree::new("boot-gentoo-uki");
+        t.dir("/var/db/pkg/sys-kernel/gentoo-kernel-6.0").file(
+            "/var/db/pkg/sys-kernel/gentoo-kernel-6.1/USE",
+            "generic-uki",
+        );
+        for pf in ["dracut-1", "gentoo-kernel-bin-6.2"] {
+            big(&t, &format!("/var/db/pkg/sys-kernel/{pf}/USE"));
+        }
+        let sys = sys(&t);
+        assert!(generic_uki(&sys));
+        assert_eq!(sys.warnings(), [""; 0]);
+    }
+}

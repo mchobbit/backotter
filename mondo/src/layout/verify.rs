@@ -439,10 +439,31 @@ impl<'a> Verify<'a> {
     }
 }
 
-/// Of a PV: its device, how many extents it has, and those in use, each run
-/// with its end.
-type Pv<'a> = (&'a str, u64, Vec<(u64, u64)>);
+/// A PV of a group: its device and its extents.
+struct Pv<'a> {
+    device: &'a str,
+    extents: u64,
+    /// The runs that LVs have, each as its first extent and the one after its last.
+    used: Vec<(u64, u64)>,
+}
 
+impl Pv<'_> {
+    /// Gives an LV the extents from FIRST up to END.  False if they aren't all there and free.
+    fn take(&mut self, first: u64, end: u64) -> bool {
+        let meets = |&(a, b): &(u64, u64)| first < b && a < end;
+        let free = end <= self.extents && !self.used.iter().any(meets);
+        self.used.push((first, end));
+        free
+    }
+}
+
+/// What a group says of an LV: its bytes and the devices it is on.
+struct Lv<'a> {
+    bytes: u64,
+    on: BTreeSet<&'a str>,
+}
+
+/// Whether LVM takes TEXT as the name of a group or of a volume.
 fn lvm_name(text: &str) -> bool {
     let letter = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'.' | b'-');
     (1..=127).contains(&text.len())
@@ -454,208 +475,200 @@ fn lvm_name(text: &str) -> bool {
 impl<'a> Verify<'a> {
     /// Checks 2 and 10.
     fn volumes(&mut self) {
-        let layout = self.layout;
-        let mut sizes: BTreeMap<(&str, &str), (u64, BTreeSet<&str>)> = BTreeMap::new();
-        let mut groups = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        for (i, g) in layout
-            .arr_at(&["storage", "lvm", "volume_groups"])
-            .iter()
-            .enumerate()
-        {
+        // autorewritten
+        let groups = self.layout.arr_at(&["storage", "lvm", "volume_groups"]);
+        let (mut names, mut ids) = (BTreeSet::new(), BTreeSet::new());
+        // By the names of their group and their own.
+        let mut lvs = BTreeMap::new();
+        for (i, g) in groups.iter().enumerate() {
             let path = format!("/storage/lvm/volume_groups/{i}");
-            let name = g.get_str("name").unwrap_or("");
-            self.need(
-                lvm_name(name),
-                &format!("{path}/name"),
-                "is no name for LVM",
-            );
-            let once = groups.insert(name);
-            self.need(once, &format!("{path}/name"), "is there twice");
-            for (lv, bytes, on) in self.group(g, &path, &mut ids) {
-                if sizes.insert((name, lv), (bytes, on)).is_some() {
-                    self.say(&path, format!("has the volume {lv} twice"));
+            let vg = g.get_str("name").unwrap_or("");
+            let at = format!("{path}/name");
+            self.need(lvm_name(vg), &at, "is no name for LVM");
+            self.need(names.insert(vg), &at, "is there twice");
+            for (name, lv) in self.group(g, &path, &mut ids) {
+                if lvs.insert((vg, name), lv).is_some() {
+                    self.say(&path, format!("has the volume {name} twice"));
                 }
             }
         }
+        self.dm_devices(&lvs);
+    }
+
+    /// The other half of check 10: each of LVS, those of the groups, has its device.
+    fn dm_devices(&mut self, lvs: &BTreeMap<(&'a str, &'a str), Lv<'a>>) {
+        // autorewritten
         let mut seen = BTreeSet::new();
-        for (k, d) in layout.arr_at(&["storage", "dm_devices"]).iter().enumerate() {
-            let path = format!("/storage/dm_devices/{k}");
+        let all = self.layout.arr_at(&["storage", "dm_devices"]);
+        for (i, d) in all.iter().enumerate() {
+            let path = format!("/storage/dm_devices/{i}");
+            let at = |key: &str| format!("{path}/{key}");
             let name = d.get_str("name").unwrap_or("");
             let number = name.strip_prefix("dm-");
             let ok = number.is_some_and(|n| n.parse::<u32>().is_ok());
-            self.need(ok, &format!("{path}/name"), "isn't dm- and a number");
-            let get = |k| d.str_at(&["dm", k]).unwrap_or("");
-            let (vg, lv) = (get("vg"), get("lv"));
-            let dm = format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"));
-            let ok = get("dm_name") == dm && get("mapper_path") == format!("/dev/mapper/{dm}");
-            self.need(ok, &format!("{path}/dm/dm_name"), &format!("isn't {dm}"));
-            let lvm = get("target") == "lvm";
-            self.need(lvm, &format!("{path}/dm/target"), "isn't lvm");
-            let once = seen.insert((vg, lv));
-            self.need(once, &path, "is there twice");
+            self.need(ok, &at("name"), "isn't dm- and a number");
+
+            let of_dm = |key| d.str_at(&["dm", key]).unwrap_or("");
+            let (vg, lv) = (of_dm("vg"), of_dm("lv"));
+            let dm = dm_name(vg, lv);
+            let mapper = of_dm("mapper_path").strip_prefix("/dev/mapper/");
+            let ok = of_dm("dm_name") == dm && mapper == Some(&dm);
+            self.need(ok, &at("dm/dm_name"), &format!("isn't {dm}"));
+            let lvm = of_dm("target") == "lvm";
+            self.need(lvm, &at("dm/target"), "isn't lvm");
+            self.need(seen.insert((vg, lv)), &path, "is there twice");
+
             let bytes = d.get_u64("size_bytes").unwrap_or(0);
-            if let Some((right, on)) = sizes.get(&(vg, lv)) {
-                self.need(
-                    bytes == *right,
-                    &format!("{path}/size_bytes"),
-                    "isn't the volume's",
-                );
-                let slaves = d.arr_at(&["slaves"]).iter().filter_map(Value::as_str);
-                let ok = slaves.collect::<BTreeSet<_>>() == *on;
-                self.need(
-                    ok,
-                    &format!("{path}/slaves"),
-                    "aren't the partitions the volume is on",
-                );
+            let slaves = d.arr_at(&["slaves"]).iter().filter_map(Value::as_str);
+            let slaves: BTreeSet<&str> = slaves.collect();
+            if let Some(own) = lvs.get(&(vg, lv)) {
+                let same = bytes == own.bytes;
+                self.need(same, &at("size_bytes"), "isn't the volume's");
+                let text = "aren't the partitions the volume is on";
+                self.need(slaves == own.on, &at("slaves"), text);
             } else {
                 self.say(&path, "is a volume that no group has");
             }
             let text = "is missing; an empty volume has null";
-            self.need(d.get("content").is_some(), &format!("{path}/content"), text);
-            let under = d.arr_at(&["slaves"]).iter().filter_map(Value::as_str);
-            let under = under.filter_map(|s| Some(self.devices.get(s)?.sector));
+            self.need(d.get("content").is_some(), &at("content"), text);
+
+            let under = slaves.iter().filter_map(|s| self.devices.get(*s));
             let device = Device {
                 path: path.clone(),
                 bytes,
-                sector: under.max().unwrap_or(512),
-                content: d.get("content").filter(|c| !c.is_null()),
+                sector: under.map(|d| d.sector).max().unwrap_or(512),
+                content: there(d, "content"),
                 kind: None,
                 partuuid: None,
                 partlabel: None,
                 dm: Some((vg, lv)),
             };
-            if self.devices.insert(name.into(), device).is_some() {
-                self.say(&format!("{path}/name"), "is there twice");
-            }
+            let once = self.devices.insert(name.into(), device).is_none();
+            self.need(once, &at("name"), "is there twice");
         }
-        for (vg, lv) in sizes.keys().filter(|k| !seen.contains(*k)) {
+        for (vg, lv) in lvs.keys().filter(|names| !seen.contains(names)) {
             self.say("/storage/dm_devices", format!("{vg}/{lv} has none"));
         }
     }
 
-    /// One group; its volumes with their bytes and the devices they are on.
+    /// The group G, at PATH.  Returns its LVs with their names; IDS are all the ids so far.
     fn group(
         &mut self,
         g: &'a Value,
         path: &str,
         ids: &mut BTreeSet<&'a str>,
-    ) -> Vec<(&'a str, u64, BTreeSet<&'a str>)> {
-        let mut id = |v: &'a Value| {
-            let id = v.get_str("id").unwrap_or("");
-            lvm_id(id) && ids.insert(id)
-        };
-        let ok = id(g);
-        self.need(
-            ok,
-            &format!("{path}/id"),
-            "isn't one of LVM's ids, or there twice",
-        );
+    ) -> Vec<(&'a str, Lv<'a>)> {
+        // autorewritten
+        self.new_id(g, path, ids);
         let extent = g.get_u64("extent_size_bytes").unwrap_or(0);
-        let ok = extent >= 1024 && (extent.is_power_of_two() || extent % (128 << 10) == 0);
-        self.need(
-            ok,
-            &format!("{path}/extent_size_bytes"),
-            "is no size for an extent",
-        );
+        let ok = extent >= 1024 && (extent.is_power_of_two() || extent.is_multiple_of(128 << 10));
+        let at = format!("{path}/extent_size_bytes");
+        self.need(ok, &at, "is no size for an extent");
         self.flags(g, path, &["READ", "WRITE"], &["RESIZEABLE"]);
+        let mut pvs = self.physical_volumes(g, path, extent, ids);
 
-        // Of each PV: its device, its extents, and those in use.
-        let mut pvs: BTreeMap<&str, Pv<'_>> = BTreeMap::new();
-        let mut devices = BTreeSet::new();
-        for (k, p) in g.arr_at(&["physical_volumes"]).iter().enumerate() {
-            let at = format!("{path}/physical_volumes/{k}");
-            let ok = id(p);
-            self.need(
-                ok,
-                &format!("{at}/id"),
-                "isn't one of LVM's ids, or there twice",
-            );
-            self.flags(p, &at, &[], &["ALLOCATABLE"]);
-            let get = |k| p.get_u64(k);
-            let sizes = (
-                get("dev_size_bytes"),
-                get("pe_start_bytes"),
-                get("pe_count"),
-            );
-            let (size, start, count) = if let (Some(a), Some(b), Some(c)) = sizes {
-                (a, b, c)
-            } else {
-                self.say(&at, "lacks dev_size_bytes, pe_start_bytes or pe_count");
-                (0, 0, 0)
-            };
-            let end = count.checked_mul(extent).and_then(|n| n.checked_add(start));
-            let ok = start > 0 && end.is_some_and(|e| e <= size);
-            self.need(ok, &at, "has more extents than room");
-            let device = p.get_str("device").unwrap_or("");
-            let (mut member, mut fits) = (false, false);
-            if let Some(d) = self.devices.get(device) {
-                let is = |c: &Value| {
-                    let same = c.get_str("uuid") == p.get_str("id");
-                    same && c.get_str("type") == Some("LVM2_member")
-                };
-                (member, fits) = (d.content.is_some_and(is), size / 1024 <= d.bytes / 1024);
-            }
-            let at_device = format!("{at}/device");
-            self.need(member, &at_device, "isn't a partition with this PV on it");
-            self.need(!member || fits, &at, "is bigger than its partition");
-            self.need(devices.insert(device), &at_device, "is there twice");
-            let name = p.get_str("name").unwrap_or("");
-            if pvs.insert(name, (device, count, Vec::new())).is_some() {
-                self.say(&format!("{at}/name"), "is there twice");
-            }
-        }
-        self.need(
-            !pvs.is_empty(),
-            &format!("{path}/physical_volumes"),
-            "there is none",
-        );
-
-        let mut out = Vec::new();
-        for (k, lv) in g.arr_at(&["logical_volumes"]).iter().enumerate() {
-            let at = format!("{path}/logical_volumes/{k}");
+        let mut lvs = Vec::new();
+        for (i, lv) in g.arr_at(&["logical_volumes"]).iter().enumerate() {
+            let path = format!("{path}/logical_volumes/{i}");
             let name = lv.get_str("name").unwrap_or("");
-            self.need(lvm_name(name), &format!("{at}/name"), "is no name for LVM");
-            let ok = id(lv);
-            self.need(
-                ok,
-                &format!("{at}/id"),
-                "isn't one of LVM's ids, or there twice",
-            );
+            let at = format!("{path}/name");
+            self.need(lvm_name(name), &at, "is no name for LVM");
+            self.new_id(lv, &path, ids);
             // `load` fills one without WRITE too, and makes it read-only after.
-            self.flags(lv, &at, &["READ", "VISIBLE"], &["WRITE"]);
-            let (total, on) = self.segments(lv, &at, extent, &mut pvs);
-            let bytes = total.checked_mul(extent).unwrap_or(0);
+            self.flags(lv, &path, &["READ", "VISIBLE"], &["WRITE"]);
+            let (extents, on) = self.segments(lv, &path, extent, &mut pvs);
+            let bytes = extents.checked_mul(extent).unwrap_or(0);
             let ok = bytes > 0 && lv.get_u64("size_bytes") == Some(bytes);
-            self.need(
-                ok,
-                &format!("{at}/size_bytes"),
-                "isn't what its segments have",
-            );
-            out.push((name, bytes, on));
+            let at = format!("{path}/size_bytes");
+            self.need(ok, &at, "isn't what its segments have");
+            lvs.push((name, Lv { bytes, on }));
         }
-        out
+        lvs
     }
 
-    /// The status and the flags of V, a part of a group.  Any other flag says
-    /// that the group is in use elsewhere, or not whole.
+    /// The PVs of the group G, by their names.
+    fn physical_volumes(
+        &mut self,
+        g: &'a Value,
+        path: &str,
+        extent: u64,
+        ids: &mut BTreeSet<&'a str>,
+    ) -> BTreeMap<&'a str, Pv<'a>> {
+        // autorewritten
+        let mut pvs = BTreeMap::new();
+        let mut devices = BTreeSet::new();
+        for (i, p) in g.arr_at(&["physical_volumes"]).iter().enumerate() {
+            let path = format!("{path}/physical_volumes/{i}");
+            self.new_id(p, &path, ids);
+            self.flags(p, &path, &[], &["ALLOCATABLE"]);
+
+            let sizes = ["dev_size_bytes", "pe_start_bytes", "pe_count"];
+            let sizes = sizes.map(|key| p.get_u64(key));
+            let (size, start, extents) = if let [Some(a), Some(b), Some(c)] = sizes {
+                (a, b, c)
+            } else {
+                self.say(&path, "lacks dev_size_bytes, pe_start_bytes or pe_count");
+                (0, 0, 0)
+            };
+            let end = extents.checked_mul(extent);
+            let end = end.and_then(|bytes| bytes.checked_add(start));
+            let ok = start > 0 && end.is_some_and(|e| e <= size);
+            self.need(ok, &path, "has more extents than room");
+
+            let device = p.get_str("device").unwrap_or("");
+            let is_this = |c: &Value| {
+                c.get_str("uuid") == p.get_str("id") && c.get_str("type") == Some("LVM2_member")
+            };
+            let own = self.devices.get(device);
+            let own = own.filter(|d| d.content.is_some_and(is_this));
+            // Both in whole KiB.
+            let fits = own.is_none_or(|d| size / 1024 <= d.bytes / 1024);
+            let (member, at) = (own.is_some(), format!("{path}/device"));
+            self.need(member, &at, "isn't a partition with this PV on it");
+            self.need(fits, &path, "is bigger than its partition");
+            self.need(devices.insert(device), &at, "is there twice");
+
+            let pv = Pv {
+                device,
+                extents,
+                used: Vec::new(),
+            };
+            let name = p.get_str("name").unwrap_or("");
+            let once = pvs.insert(name, pv).is_none();
+            self.need(once, &format!("{path}/name"), "is there twice");
+        }
+        let at = format!("{path}/physical_volumes");
+        self.need(!pvs.is_empty(), &at, "there is none");
+        pvs
+    }
+
+    /// The id of V, a group or a part of one.  IDS are those before it.
+    fn new_id(&mut self, v: &'a Value, path: &str, ids: &mut BTreeSet<&'a str>) {
+        let id = v.get_str("id").unwrap_or("");
+        let ok = lvm_id(id) && ids.insert(id);
+        let text = "isn't one of LVM's ids, or there twice";
+        self.need(ok, &format!("{path}/id"), text);
+    }
+
+    /// The status and the flags of V, a group or a part of one: all of NEEDED, and else only
+    /// some of MORE.  Any other says that the group is in use elsewhere, or not whole.
     fn flags(&mut self, v: &Value, path: &str, needed: &[&str], more: &[&str]) {
-        let list = |k: &str| {
-            let all = v.get(k)?.as_array()?;
-            all.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
-        };
-        let status = list("status");
+        // autorewritten
+        let status = v.get("status").and_then(Value::as_array);
         let ok = status.is_some_and(|all| {
-            let known = |f: &&str| needed.contains(f) || more.contains(f);
-            needed.iter().all(|f| all.contains(f)) && all.iter().all(known)
+            let has = |flag: &&str| all.iter().any(|f| f.as_str() == Some(flag));
+            let known = |flag: &str| needed.contains(&flag) || more.contains(&flag);
+            needed.iter().all(has) && all.iter().all(|f| f.as_str().is_some_and(known))
         });
         let text = "is missing, lacks a flag, or has one that can't be made";
         self.need(ok, &format!("{path}/status"), text);
-        let there = v.get("flags").filter(|f| !f.is_null());
-        let none = there.is_none() || list("flags").is_some_and(|l| l.is_empty());
+        let flags = there(v, "flags");
+        let none = flags.is_none_or(|f| f.as_array().is_some_and(Vec::is_empty));
         self.need(none, &format!("{path}/flags"), "aren't empty");
     }
 
+    /// The segments of LV, which take their extents from PVS.  Returns how many extents
+    /// they have, and the devices they are on.
     fn segments(
         &mut self,
         lv: &'a Value,
@@ -663,38 +676,39 @@ impl<'a> Verify<'a> {
         extent: u64,
         pvs: &mut BTreeMap<&'a str, Pv<'a>>,
     ) -> (u64, BTreeSet<&'a str>) {
+        // autorewritten
         let (mut next, mut on) = (0u64, BTreeSet::new());
-        for (k, s) in lv.arr_at(&["segments"]).iter().enumerate() {
-            let at = format!("{path}/segments/{k}");
+        for (i, s) in lv.arr_at(&["segments"]).iter().enumerate() {
+            let path = format!("{path}/segments/{i}");
             let striped = s.get_str("type") == Some("striped");
-            self.need(striped, &format!("{at}/type"), "isn't striped");
-            let start = s.get_u64("start_extent");
-            self.need(start == Some(next), &at, "leaves a gap, or overlaps");
+            self.need(striped, &format!("{path}/type"), "isn't striped");
+            let follows = s.get_u64("start_extent") == Some(next);
+            self.need(follows, &path, "leaves a gap, or overlaps");
+
+            // Each stripe is a PV's name and the first extent there.
+            let (pairs, odd) = s.arr_at(&["stripes"]).as_chunks::<2>();
+            let n = pairs.len() as u64;
             let count = s.get_u64("extent_count").unwrap_or(0);
-            let stripes = s.arr_at(&["stripes"]);
-            let n = u64::try_from(stripes.len() / 2).unwrap_or(0);
-            let even = stripes.len() % 2 == 0 && s.get_u64("stripe_count") == Some(n);
-            if n == 0 || !even || count == 0 || count % n != 0 {
-                self.say(&at, "its stripes don't fit its extents");
+            let counted = odd.is_empty() && s.get_u64("stripe_count") == Some(n);
+            if n == 0 || !counted || count == 0 || count % n != 0 {
+                self.say(&path, "its stripes don't fit its extents");
                 continue;
             }
-            // In sectors: LVM takes no less than 4 KiB, and no more than an
-            // extent.
+            // In sectors: LVM takes no less than 4 KiB, and no more than an extent.
             let size = s.get_u64("stripe_size").unwrap_or(0);
             let ok = size.is_power_of_two() && (8..=extent / 512).contains(&size);
             let text = "is missing, or is no size for a stripe";
-            self.need(n == 1 || ok, &format!("{at}/stripe_size"), text);
-            for pair in stripes.chunks(2) {
-                let name = pair[0].as_str().unwrap_or("");
-                let first = pair[1].as_u64().unwrap_or(u64::MAX);
+            self.need(n == 1 || ok, &format!("{path}/stripe_size"), text);
+            for [name, first] in pairs {
+                let first = first.as_u64().unwrap_or(u64::MAX);
                 let end = first.saturating_add(count / n);
-                let mut free = false;
-                if let Some((device, all, used)) = pvs.get_mut(name) {
-                    free = end <= *all && !used.iter().any(|(a, b)| first < *b && *a < end);
-                    used.push((first, end));
-                    on.insert(*device);
-                }
-                self.need(free, &at, "is on extents that aren't there, or used twice");
+                let pv = pvs.get_mut(name.as_str().unwrap_or(""));
+                let free = pv.is_some_and(|pv| {
+                    on.insert(pv.device);
+                    pv.take(first, end)
+                });
+                let text = "is on extents that aren't there, or used twice";
+                self.need(free, &path, text);
             }
             next = next.saturating_add(count);
         }

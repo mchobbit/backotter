@@ -69,38 +69,39 @@ pub fn header(format: &str) -> Obj {
         .set("generated", bko_holt::timestamp())
 }
 
-/// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and passwords (a last net: nothing here should hold one).
+/// Document V as standard output carries it: one line, scrubbed of recovery
+/// keys and passwords (a last net: nothing here should hold one).
 pub fn line(v: &Value) -> String {
-    let c = bko_holt::redact::scrub_recovery_keys(&v.compact()).into_owned();
-    bko_holt::redact::scrub_passwords(&c).into_owned() + "\n"
+    let text = v.compact();
+    let text = bko_holt::redact::scrub_recovery_keys(&text);
+    bko_holt::redact::scrub_passwords(&text).into_owned() + "\n"
 }
 
-/// `bko-backup --version --json`.
+/// The `bko-backup-api` document, `bko-backup --version --json`'s.
 pub fn api_doc() -> String {
-    let mut docs = Obj::new();
+    // autorewritten
+    let mut documents = Obj::new();
     for (name, schemas) in DOCUMENTS {
-        docs.put(name, schemas.to_vec());
+        documents.put(name, schemas.to_vec());
     }
     let platform = Obj::new()
         .set("os", std::env::consts::OS)
         .set("arch", std::env::consts::ARCH);
-    let v = header("bko-backup-api")
-        .set("documents", docs)
+    let doc = header("bko-backup-api")
+        .set("documents", documents)
         .set("built", BUILT.to_vec())
-        .set("platform", platform)
-        .build();
-    line(&v)
+        .set("platform", platform);
+    line(&doc.build())
 }
 
-/// The `bko-backup-error` document for STOP.
+/// The `bko-backup-error` document for STOP, its text without the line ends
+/// it may close with.
 pub fn error_doc(stop: &Stop) -> String {
-    let v = header("bko-backup-error")
-        .set("exit", u64::from(stop.exit.code()))
+    let doc = header("bko-backup-error")
+        .set("exit", stop.exit.code())
         .set("code", stop.code)
-        .set("text", stop.text.trim_end_matches('\n'))
-        .build();
-    line(&v)
+        .set("text", stop.text.trim_end_matches('\n'));
+    line(&doc.build())
 }
 
 /// Writes TEXT on standard output, ignoring errors: a reader gone must not

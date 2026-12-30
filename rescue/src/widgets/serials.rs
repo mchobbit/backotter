@@ -195,65 +195,234 @@ fn tail(value: Clean, w: usize) -> Clean {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::BACKGROUND;
     use crate::term::out::Lines;
 
-    fn o(s: &str) -> Clean {
-        Clean::ours(s)
-    }
-
-    #[test]
-    fn typed_into_the_field_with_the_focus_and_scrolled() {
-        let rows: Vec<(Clean, u16)> = (0..5).map(|i| (o(&format!("ERASED  1.00 TB  disk{i}")), 6)).collect();
-        let mut s = Serials::new(&rows, &["a3".to_string()]);
-        s.window = 3;
-        assert_eq!(s.values, vec!["a3", "", "", "", ""]);
-        for c in "cF".chars() {
-            assert!(s.key(Key::Char(c)));
-        }
-        assert!(s.key(Key::Backspace));
-        assert_eq!(s.values[0], "a3c");
-        assert!(s.key(Key::Down) && s.key(Key::Char('x')));
-        assert_eq!(s.values[1], "x");
-        assert!(s.advance() && s.advance() && s.advance());
-        assert!(!s.advance(), "the last");
-        assert!(!s.key(Key::Down));
-        let mut c = Canvas::new(6, 80, DIALOG);
-        s.draw(&mut c, 0, true);
-        let d = c.dump(Lines::Ascii, true);
-        assert!(d.contains("^ more above") && d.contains("disk4") && d.contains("disk3"), "{d}");
-        let line = d.lines().find(|l| l.contains("disk0") || l.contains("disk3")).unwrap_or("");
-        assert!(line.contains("] |") || line.contains("]  |"), "the field at the row's end: {line:?}");
-        assert_eq!(c.cursor.map(|(r, _)| r), Some(3));
-    }
-
-    #[test]
-    fn a_row_of_two_lines_scrolls_whole() {
-        let rows: Vec<(Clean, u16)> = (0..3).map(|i| (Clean::text(&format!("ERASED   500 GB  Samsung SSD 870 EVO 500GB\n{:40}S6PXNM0T41234{i}A", ""), 99), 6)).collect();
-        assert!(room(6) == 56 && room(16) == 46);
+    /// Rows of these texts, each with a field of six cells, in `window` lines.
+    fn serials(rows: &[&str], window: u16) -> Serials {
+        let rows: Vec<_> = rows.iter().map(|t| (Clean::ours(t), 6)).collect();
         let mut s = Serials::new(&rows, &[]);
-        assert_eq!(s.lines_len(), 6);
-        s.window = 4;
-        s.focus(2);
-        let mut c = Canvas::new(6, 80, DIALOG);
-        s.draw(&mut c, 0, true);
-        let d = c.dump(Lines::Ascii, false);
-        // The focused row, both its lines; the field on its first.
-        assert!(d.contains("S6PXNM0T412342A") && d.contains("^ more above") && !d.contains("S6PXNM0T412340A"), "{d}");
-        let first = d.lines().find(|l| l.contains("Samsung")).unwrap_or("");
-        assert!(first.contains("[      ]"), "{first:?}");
-        assert_eq!(c.cursor.map(|(r, _)| r), d.lines().position(|l| l.contains("Samsung")).map(|r| r as u16));
-        // However few rows it has, the field typed into is on the screen.
-        for window in 3..=6 {
-            s.window = window;
-            for i in [0, 1, 2, 1, 0] {
-                s.focus(i);
-                let mut c = Canvas::new(8, 80, DIALOG);
-                s.draw(&mut c, 0, true);
-                let d = c.dump(Lines::Ascii, false);
-                assert!(c.cursor.is_some(), "field {i} in {window} rows: {d}");
-                // Its serial too, but for a middle one between both markers.
-                assert!(d.contains(&format!("S6PXNM0T41234{i}A")) || (i == 1 && window == 3), "serial {i} in {window} rows: {d}");
+        s.window = window;
+        s
+    }
+
+    /// The cursor as another part left it: without the focus it stays.
+    const ELSEWHERE: Option<(u16, u16)> = Some((0, 0));
+
+    /// Drawn from the second row on.
+    fn drawn(s: &Serials, focused: bool) -> Canvas {
+        let mut c = Canvas::new(8, 80, BACKGROUND);
+        c.cursor = ELSEWHERE;
+        s.draw(&mut c, 1, focused);
+        c
+    }
+
+    /// The canvas's rows, less the blanks at their ends, then as many of
+    /// its colours: `d` the dialog's, `D` the focus, `b` the background.
+    fn dump(c: &Canvas) -> (Vec<String>, Vec<String>) {
+        let dump = c.dump(Lines::Ascii, true);
+        let mut parts = dump.split("\n\n").map(|p| p.lines().map(|l| l.trim_end().to_string()).collect());
+        (parts.next().unwrap(), parts.next().unwrap())
+    }
+
+    /// The canvas with these rows in the frame, as `drawn` has it.
+    fn framed(rows: &[&str]) -> Vec<String> {
+        let border = format!("     +{}+", "-".repeat(68));
+        let mut all = vec![String::new(), border.clone()];
+        all.extend(rows.iter().map(|r| format!("     | {r:66} |")));
+        all.push(border);
+        all.resize(8, String::new());
+        all
+    }
+
+    /// The same text with the focus and without; only the row with the
+    /// cursor is lit.
+    #[track_caller]
+    fn shows(s: &Serials, rows: &[&str]) {
+        for focused in [true, false] {
+            let c = drawn(s, focused);
+            let (text, colours) = dump(&c);
+            assert_eq!(text, framed(rows), "focus {focused}");
+            for (r, row) in (0..).zip(colours) {
+                assert_eq!(row.contains('D'), focused && c.cursor == Some((r, 65)), "focus {focused}, row {r}: {row}");
             }
+        }
+    }
+
+    #[test]
+    fn new_takes_what_can_be_typed() {
+        // autorewritten
+        let long = "é".repeat(32);
+        let typed = ["\u{1b}a\n b\u{9b}\t".to_string(), format!("\0{long}z"), String::new(), "a fourth".into()];
+        let rows = ["one", "two\n\nthree", "three\nof"].map(|t| (Clean::ours(t), 6));
+        let s = Serials::new(&rows, &typed);
+        assert_eq!(s.values, ["a b", &long, ""]);
+        assert_eq!((s.cur, s.window, s.len(), s.is_empty()), (0, 1, 3, false));
+        assert_eq!((s.lines_len(), s.heights(), s.need()), (6, vec![1, 3, 2], 5));
+        assert_eq!(Serials::new(&rows, &typed[..1]).values, ["a b", "", ""]);
+        assert_eq!(serials(&["a\nb", "c\nd", "e\nf"], 1).need(), 4, "one disk and both markers");
+
+        let none = Serials::new(&[], &typed);
+        assert_eq!((none.values.len(), none.len(), none.is_empty()), (0, 0, true));
+        assert_eq!((none.lines_len(), none.need()), (0, 0));
+        assert!(!serials(&["one"], 1).is_empty());
+    }
+
+    #[test]
+    fn keys_type_into_the_field_with_the_focus() {
+        // autorewritten
+        let mut s = serials(&["one", "two", "three"], 3);
+        s.focus(1);
+        // (the key, whether it changed something, the field after it)
+        for (k, changed, value) in [
+            (Key::Backspace, false, ""),
+            (Key::Space, true, " "),
+            (Key::Char('c'), true, " c"),
+            (Key::Char('É'), true, " cÉ"),
+            (Key::Char('\u{7f}'), false, " cÉ"),
+            (Key::Char('\u{9b}'), false, " cÉ"),
+            (Key::Char('-'), true, " cÉ-"),
+            (Key::Backspace, true, " cÉ"),
+            (Key::Backspace, true, " c"),
+        ] {
+            assert_eq!(s.key(k), changed, "{k:?}");
+            assert_eq!((s.cur, s.values.join("|")), (1, format!("|{value}|")), "{k:?}");
+        }
+        for k in [Key::Left, Key::Right, Key::Tab, Key::Enter, Key::Esc] {
+            assert!(!s.key(k), "{k:?} is the dialog's");
+        }
+        assert_eq!((s.cur, s.values.join("|").as_str()), (1, "| c|"));
+        // Characters are counted, not bytes.
+        for k in [Key::Char('é'), Key::Space] {
+            for len in 31..34 {
+                s.values[1] = "é".repeat(len);
+                assert_eq!(s.key(k), len < 32, "{k:?} after {len}");
+            }
+        }
+        s.values.clear();
+        for k in [Key::Char('a'), Key::Space, Key::Backspace, Key::Up, Key::Down] {
+            assert!(!s.key(k), "{k:?} with the values taken away");
+        }
+        assert!(!s.is_empty() && s.advance(), "the disks are still there");
+        assert_eq!((s.cur, s.values.len()), (2, 0));
+    }
+
+    #[test]
+    fn the_focus_stops_at_either_end() {
+        // autorewritten
+        let mut s = serials(&["one", "two", "three"], 3);
+        let keys = [Key::Up, Key::Down, Key::Down, Key::Down, Key::Up, Key::Up];
+        let moves = keys.map(|k| (s.key(k), s.cur));
+        assert_eq!(moves, [(false, 0), (true, 1), (true, 2), (false, 2), (true, 1), (true, 0)]);
+        assert!(s.advance() && s.advance() && !s.advance());
+        assert_eq!(s.cur, 2);
+        s.focus(0);
+        s.focus(3);
+        assert_eq!(s.cur, 0, "no such field");
+    }
+
+    #[test]
+    fn rows_scroll_with_the_focus() {
+        // autorewritten
+        let mut s = serials(&["disk0", "disk1", "disk2", "disk3", "disk4"], 4);
+        let [d0, d1, d2, d3, d4] = [0, 1, 2, 3, 4].map(|i| format!("disk{i}{:51} [      ]", ""));
+        let (above, below) = ("^ more above", "v more below");
+        // (the key, the row the cursor is on then, the rows)
+        for (k, at, rows) in [
+            (Key::Down, 1, [&d0, &d1, &d2, below]),
+            (Key::Down, 2, [&d0, &d1, &d2, below]),
+            (Key::Down, 2, [above, &d2, &d3, &d4]),
+            (Key::Up, 1, [above, &d2, &d3, &d4]),
+            (Key::Up, 1, [above, &d1, &d2, below]),
+            (Key::Down, 2, [above, &d1, &d2, below]),
+            (Key::Up, 1, [above, &d1, &d2, below]),
+            (Key::Up, 0, [&d0, &d1, &d2, below]),
+        ] {
+            assert!(s.key(k), "{k:?}");
+            assert_eq!(drawn(&s, true).cursor, Some((2 + at, 65)), "{k:?} to disk{}", s.cur);
+            shows(&s, &rows);
+        }
+        s.window = 5;
+        shows(&s, &[&d0, &d1, &d2, &d3, &d4]);
+        // Too small a window for a disk: the markers alone.
+        s.cur = 2;
+        s.window = 1;
+        shows(&s, &[below]);
+        s.window = 2;
+        shows(&s, &[above, below]);
+        assert_eq!(drawn(&s, true).cursor, ELSEWHERE);
+        shows(&serials(&[], 1), &[""]);
+    }
+
+    #[test]
+    fn a_disk_of_several_lines_has_its_field_on_the_first() {
+        // autorewritten
+        let (long, cut) = ("x".repeat(70), format!("{}>", "x".repeat(65)));
+        let first = format!("{}> [      ]", "x".repeat(55));
+        let two = format!("two{:53} [      ]", "");
+        let mut s = serials(&[&format!("{long}\nS6PX\n{long}"), "two\nS7QY"], 5);
+        shows(&s, &[&first, "S6PX", &cut, &two, "S7QY"]);
+        s.window = 4;
+        shows(&s, &[&first, "S6PX", &cut, "v more below"]);
+        // One that doesn't fit even alone is cut.
+        s.window = 3;
+        shows(&s, &[&first, "S6PX", "v more below"]);
+        assert_eq!(drawn(&s, true).cursor, Some((2, 65)));
+        // Any other shows whole or not at all.
+        s = serials(&["two\nS7QY", "a\nb\nc"], 4);
+        shows(&s, &[&two, "S7QY", "", "v more below"]);
+    }
+
+    #[test]
+    fn a_field_shows_the_end_of_its_value() {
+        // autorewritten
+        // As long as fits beside its field.
+        let second = " b".repeat(29);
+        // (its width, the value, the field with the focus, where in it the
+        // cursor is, the field without the focus)
+        for (w, value, lit, cursor, unlit) in [
+            (6, "", "[      ]", 0, "[      ]"),
+            (6, "a\u{4e2d}\t", "[a?    ]", 3, "[a?    ]"),
+            (6, "F3A9C", "[F3A9C ]", 5, "[F3A9C ]"),
+            (6, "F3A9C1", "[<A9C1 ]", 5, "[F3A9C1]"),
+            (6, "F3A9C12", "[<9C12 ]", 5, "[<A9C12]"),
+            (0, "abcd", "[<d ]", 2, "[<cd]"),
+            (99, "0123456789abcdefghijklmnopq", "[<56789abcdefghijklmnopq ]", 23, "[<456789abcdefghijklmnopq]"),
+        ] {
+            let mut s = Serials::new(&[(Clean::ours("a"), w), (Clean::ours(&second), 4)], &["".into(), "z".into()]);
+            (s.window, s.values[0]) = (2, value.into());
+            // Its closing bracket is one cell before the row's end, at 71.
+            let field = 72 - lit.len();
+            let on = drawn(&s, true);
+            let (rows, attrs) = dump(&on);
+            assert_eq!(rows[2], format!("     | a{lit:>64}  |"), "{value:?} in {w}");
+            // Lit between its brackets, but for the cell of the cursor.
+            let plain = format!("bbbbb{}bbbbb", "d".repeat(70));
+            let mut colours = plain.clone();
+            colours.replace_range(field + 1..71, &"D".repeat(lit.len() - 2));
+            colours.replace_range(field + 1 + cursor..field + 2 + cursor, "d");
+            assert_eq!(attrs[2], colours, "{value:?} in {w}");
+            assert_eq!(rows[3], format!("     | {second} [z   ]  |"), "the other field");
+            assert_eq!(attrs[3], plain, "the other field");
+            assert_eq!(on.cursor, Some((2, (field + 1 + cursor) as u16)), "{value:?} in {w}");
+
+            let off = drawn(&s, false);
+            let (rows, attrs) = dump(&off);
+            assert_eq!(rows[2], format!("     | a{unlit:>64}  |"), "{value:?} in {w}, no focus");
+            assert_eq!((&attrs[2], off.cursor), (&plain, ELSEWHERE), "{value:?} in {w}, no focus");
+            assert_eq!(room(w), field - 1 - usize::from(ROW_COL), "a blank between the text and `[`");
+        }
+    }
+
+    #[test]
+    fn a_small_canvas_cuts_the_field() {
+        let mut s = serials(&["one"], 1);
+        s.values[0] = "abcd".into();
+        // The insertion point is after the characters the canvas has room for.
+        for (cols, cursor) in [(67, 67), (65, 65), (20, 65)] {
+            let mut c = Canvas::new(2, cols, DIALOG);
+            s.draw(&mut c, 0, true);
+            assert_eq!(c.cursor, Some((1, cursor)), "{cols} columns");
         }
     }
 }

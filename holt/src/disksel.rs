@@ -11,76 +11,78 @@
 use crate::sys::Sys;
 
 /// A whole disk here, as the caller found it: its kernel name, every serial
-/// bko-holt reads for it (Linux: the device's `serial`, a virtio disk's
-/// own `serial`, udev's), and its partitions' kernel names.
+/// bko-holt reads for it (Linux: `linux_serials`; FreeBSD: diskinfo's ident),
+/// and its partitions' kernel names (none where the caller has no list of
+/// them, as on FreeBSD).
 pub struct Here<'a> {
     pub name: &'a str,
     pub serials: Vec<String>,
     pub parts: Vec<&'a str>,
 }
 
-/// The serials of Linux whole disk B: as the dump reads it (the device's
-/// `serial`, else udev's `ID_SERIAL_SHORT`), a virtio disk's own
-/// /sys/block/NAME/serial (which udev passes on only as `ID_SERIAL`), and
-/// udev's `ID_SERIAL_SHORT` and `ID_SERIAL`; once each.  The short one also
-/// where the device gives another: a serial bko-backup recorded before
+/// The serials of Linux whole disk B, once each: as the dump reads it (the
+/// device's `serial`, else udev's `ID_SERIAL_SHORT`, else the disk's own), the
+/// disk's own /sys/block/NAME/serial (virtio's, which udev passes on only as
+/// `ID_SERIAL`), and udev's `ID_SERIAL_SHORT` and `ID_SERIAL`.  The short one
+/// also where the device gives another: a serial bko-backup recorded before
 /// Linux 7.1 gave SCSI disks a device/serial still names the disk.  None for
-/// a disk the kernel hides, one path to an `NVMe` namespace (nvme0c0n1): its
-/// serial is the shown disk's (nvme0n1).
+/// a disk the kernel hides (`hidden_path`): its serial is the shown disk's.
 pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    // autorewritten
+    let mut serials: Vec<String> = Vec::new();
     if hidden_path(sys, &b.name) {
-        return out;
+        return serials;
     }
-    for s in [
-        b.serial.clone(),
-        sys.read_trim(&format!("/sys/block/{}/serial", b.name)),
-        b.udev.get("ID_SERIAL_SHORT").map(str::to_string),
-        b.udev.get("ID_SERIAL").map(str::to_string),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|s| s.trim().to_string())
-    {
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
+    let own = sys.read_trim(&format!("/sys/block/{}/serial", b.name));
+    let sources = [
+        b.serial.as_deref(),
+        own.as_deref(),
+        b.udev.get("ID_SERIAL_SHORT"),
+        b.udev.get("ID_SERIAL"),
+    ];
+    for serial in sources.into_iter().flatten().map(str::trim) {
+        if !serial.is_empty() && !serials.iter().any(|s| s == serial) {
+            serials.push(serial.to_string());
         }
     }
-    out
+    serials
 }
 
 /// Whether the kernel hides whole disk NAME: one path to an `NVMe` namespace
 /// (nvme0c0n1), read and written through the disk it shows (nvme0n1), with
 /// no /dev node of its own.
 pub(crate) fn hidden_path(sys: &Sys, name: &str) -> bool {
-    sys.read_trim(&format!("/sys/block/{name}/hidden")).as_deref() == Some("1")
+    crate::blockdev::hidden(|file| sys.read_trim(file), name)
 }
 
-/// The disk NAME is a hardware partition of, when it is one of an eMMC's
-/// that the kernel makes a whole disk (mmcblk0boot0, mmcblk0boot1,
-/// mmcblk0rpmb) and that eMMC (mmcblk0) is among DISKS.
+/// The eMMC (mmcblk0) that whole disk NAME is a hardware partition of
+/// (mmcblk0boot0, mmcblk0boot1, mmcblk0rpmb), if it is one and that eMMC is
+/// among DISKS.
 fn companion_of<'a>(name: &str, disks: &[Here<'a>]) -> Option<&'a str> {
-    let base = name
-        .rsplit_once("boot")
-        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-        .map(|(b, _)| b)
-        .or_else(|| name.strip_suffix("rpmb"))?;
-    if !base.starts_with("mmcblk") {
+    let emmc = match name.rsplit_once("boot") {
+        Some((emmc, number)) if is_number(number) => emmc,
+        _ => name.strip_suffix("rpmb")?,
+    };
+    if !emmc.starts_with("mmcblk") {
         return None;
     }
-    disks.iter().find(|d| d.name == base).map(|d| d.name)
+    disks.iter().map(|d| d.name).find(|&disk| disk == emmc)
 }
 
 /// Whether every one of NAMES is an `NVMe` namespace (nvme0n1; FreeBSD's
 /// nda0, nvd0), whose controller's serial they all share.
 fn all_namespaces(names: &[&str]) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    names.iter().all(|n| {
-        n.strip_prefix("nvme")
-            .and_then(|r| r.split_once('n'))
-            .is_some_and(|(c, ns)| digits(c) && digits(ns))
-            || n.strip_prefix("nda").is_some_and(digits)
-            || n.strip_prefix("nvd").is_some_and(digits)
+    // autorewritten
+    names.iter().all(|name| {
+        let linux = name
+            .strip_prefix("nvme")
+            .and_then(|rest| rest.split_once('n'))
+            .is_some_and(|(controller, id)| is_number(controller) && is_number(id));
+        let freebsd = name
+            .strip_prefix("nda")
+            .or_else(|| name.strip_prefix("nvd"))
+            .is_some_and(is_number);
+        linux || freebsd
     })
 }
 
@@ -88,17 +90,26 @@ fn all_namespaces(names: &[&str]) -> bool {
 /// sdb4, nvme0n1p2, mmcblk0p1, FreeBSD's da0p3 or ada0s1a.  For a caller
 /// that has no list of the partitions.
 fn looks_like_partition(disk: &str, name: &str) -> bool {
+    // autorewritten
     let Some(rest) = name.strip_prefix(disk) else {
         return false;
     };
-    let rest = rest
-        .strip_prefix('p')
-        .or_else(|| rest.strip_prefix('s'))
-        .unwrap_or(rest);
-    let rest = rest.strip_suffix(|c: char| ('a'..='h').contains(&c)).unwrap_or(rest);
-    let digits_after_digit = disk.ends_with(|c: char| c.is_ascii_digit())
-        && !name[disk.len()..].starts_with(['p', 's']);
-    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && !digits_after_digit
+    let partition = match rest.strip_prefix(['p', 's']) {
+        Some(partition) => partition,
+        // da10 is a disk of its own, not a partition of da1.
+        None if disk.ends_with(|c: char| c.is_ascii_digit()) => return false,
+        None => rest,
+    };
+    // A BSD partition in the slice: ada0s1a.
+    let number = partition
+        .strip_suffix(|c: char| ('a'..='h').contains(&c))
+        .unwrap_or(partition);
+    is_number(number)
+}
+
+/// Whether S is one or more digits, and nothing else.
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The kernel name of the whole disk FLAG's SPEC names, among DISKS.

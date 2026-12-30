@@ -206,64 +206,407 @@ fn back_up(o: run::Options, json: bool) -> Exit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use run::report::{Report, run_doc};
+    use std::process::{Command as Process, Stdio};
+
+    /// Set in a process that `child_of` made: `main`'s arguments, as `args`
+    /// takes them.
+    const LINE: &str = "BKO_BACKUP_TEST_MAIN_LINE";
+    /// Before and after what `main` writes, in a child's standard output.
+    const MARK: char = '\u{2}';
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()
     }
 
+    /// Process PID's soft and hard limit on a core file's size ("self": this
+    /// one's); empty where there is no /proc.
+    fn core_limits(pid: &str) -> String {
+        // autorewritten
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap_or_default();
+        let core = limits.lines().find(|l| l.starts_with("Max core file size"));
+        let numbers: Vec<&str> = core
+            .unwrap_or_default()
+            .split_whitespace()
+            .skip(4)
+            .take(2)
+            .collect();
+        numbers.join(" ")
+    }
+
+    /// `main` itself, on the process's own standard output and error, its
+    /// status the process's.
+    #[test]
+    #[ignore = "a helper: the process of a child_of"]
+    fn child() {
+        // autorewritten
+        let Ok(line) = std::env::var(LINE) else {
+            return;
+        };
+        let before = core_limits("self");
+        // What libtest has written so far goes out apart from the mark.
+        api::write_stdout("");
+        api::write_stdout(&MARK.to_string());
+        let code = main(&args(&line));
+        api::write_stdout(&format!("{MARK}{before}{MARK}{}", core_limits("self")));
+        std::process::exit(code.into());
+    }
+
+    /// This test program again, for `child` alone, with LINE's arguments.
+    /// (`main` writes past libtest's capture, and turns core files off for
+    /// good: never called in the tests' own process.)
+    fn child_of(line: &str) -> Process {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut c = Process::new(std::env::current_exe().unwrap());
+        c.args(["--exact", &format!("{module}::child"), "--ignored"])
+            .args(["--nocapture", "--test-threads", "1"])
+            .env(LINE, line)
+            .stdin(Stdio::null());
+        c
+    }
+
+    /// What `main` did with a command line.
+    struct Ran {
+        code: i32,
+        out: String,
+        err: String,
+        /// `core_limits` before and after it.
+        core: [String; 2],
+    }
+
+    fn ran(line: &str) -> Ran {
+        // autorewritten
+        let o = child_of(line).output().unwrap();
+        let text = String::from_utf8(o.stdout).unwrap();
+        let err = String::from_utf8(o.stderr).unwrap();
+        let parts: Vec<&str> = text.split(MARK).collect();
+        let [_, out, before, after] = parts[..] else {
+            panic!("{line}: {text:?}\n{err}");
+        };
+        Ran {
+            code: o.status.code().unwrap(),
+            out: undated(out),
+            err,
+            core: [before.into(), after.into()],
+        }
+    }
+
+    /// TEXT without the time a JSON document in it was made.
+    fn undated(text: &str) -> String {
+        let key = "\"generated\":\"";
+        let Some((before, rest)) = text.split_once(key) else {
+            return text.into();
+        };
+        let (_, after) = rest.split_once('"').unwrap();
+        format!("{before}{key}\"{after}")
+    }
+
+    /// LINE only tells something: OUT on standard output, exit 0, and core
+    /// files left as they were.
+    fn tells(line: &str, out: &str) {
+        let r = ran(line);
+        assert_eq!((r.code, r.err.as_str()), (0, ""), "{line}");
+        assert_eq!(r.out, undated(out), "{line}");
+        assert_eq!(r.core[0], r.core[1], "{line}");
+    }
+
+    /// LINE did as a command that ended with CODE after it wrote ERR and OUT,
+    /// core files turned off first, for good.
+    fn ends(line: &str, code: u8, err: &str, out: &str) {
+        let r = ran(line);
+        assert_eq!((r.code, r.err.as_str()), (code.into(), err), "{line}");
+        assert_eq!(r.out, undated(out), "{line}");
+        if !r.core[0].is_empty() {
+            assert_eq!(r.core[1], "0 0", "{line}");
+        }
+    }
+
+    #[test]
+    fn version_and_help() {
+        // autorewritten
+        for line in ["--help", "-h"] {
+            tells(line, cli::USAGE);
+        }
+        for line in ["--version", "-V"] {
+            tells(line, &format!("bko-backup {}\n", api::VERSION));
+        }
+        for line in ["--version --json", "-V --json=1"] {
+            tells(line, &api::api_doc());
+        }
+    }
+
+    /// Exit 2: the reason and the usage on standard error, and the error
+    /// document where any argument asks for JSON.
     #[test]
     fn bad_arguments_are_2() {
-        assert_eq!(main(&args("")), 2);
-        assert_eq!(main(&args("run --bogus")), 2);
-        assert_eq!(main(&args("status --json=9")), 2);
+        // autorewritten
+        for (line, json) in [
+            ("", false),
+            ("backup", false),
+            ("run --bogus", false),
+            ("run --jsonx", false),
+            ("run zimaos-read-gpt", false),
+            ("--help me", false),
+            ("stick --stick", false),
+            ("--json", true),
+            ("run --bogus --json", true),
+            ("status --json=9", true),
+            ("check --json", true),
+            ("--version --json=x", true),
+        ] {
+            let r = ran(line);
+            let why = cli::parse(&args(line)).unwrap_err();
+            let err = format!("bko-backup: {why}\n\n{}\n", cli::USAGE);
+            assert_eq!((r.code, r.err), (2, err), "{line}");
+            let stop = Stop::new(Exit::Usage, "bad_args", why);
+            let doc = if json {
+                api::error_doc(&stop)
+            } else {
+                String::new()
+            };
+            assert_eq!(r.out, undated(&doc), "{line}");
+            assert_eq!(r.core[0], r.core[1], "{line}");
+        }
     }
 
     /// The table reader bko-holt's `ZimaOS` dump runs as this program again
     /// answers as `bko-holt zimaos-read-gpt` does.
     #[test]
     fn zimaos_read_gpt_is_bko_holts() {
-        assert_eq!(main(&args("zimaos-read-gpt")), 2);
-        assert_eq!(main(&args("zimaos-read-gpt /dev/null 513")), 2);
-        assert_eq!(main(&args("zimaos-read-gpt /nonexistent/disk 512")), 0);
+        // autorewritten
+        use bko_holt::zimaos::{answer_text, table_at};
+        let usage = "usage: bko-holt zimaos-read-gpt DEVICE SECTOR-SIZE\n";
+        for (line, err) in [
+            ("zimaos-read-gpt", usage),
+            ("zimaos-read-gpt --json", usage),
+            ("zimaos-read-gpt /dev/null", usage),
+            ("zimaos-read-gpt /dev/null 512 --json", usage),
+            (
+                "zimaos-read-gpt /dev/null 513",
+                "bko-holt zimaos-read-gpt: bad sector size \"513\"\n",
+            ),
+        ] {
+            let r = ran(line);
+            assert_eq!((r.code, r.err.as_str()), (2, err), "{line}");
+            assert_eq!(r.out, "", "{line}");
+        }
+        for disk in ["/nonexistent/disk", "/dev/null"] {
+            let answer = answer_text(&table_at(disk.as_ref(), 512));
+            assert!(answer.ends_with("zimaos-read-gpt done\n"), "{answer}");
+            tells(&format!("zimaos-read-gpt {disk} 512"), &answer);
+        }
     }
 
-    #[test]
-    fn version_and_help() {
-        assert_eq!(main(&args("--version")), 0);
-        assert_eq!(main(&args("--version --json")), 0);
-        assert_eq!(main(&args("--help")), 0);
-    }
-
-    /// A run as another user than root stops before the lock, off Linux
+    /// A command as another user than root stops before the lock, off Linux
     /// before anything: refused (exit 3) either way, and nothing is made.
+    /// `main` says what the command's own function gives, once.
     #[test]
-    fn run_needs_linux_and_root() {
+    fn commands_need_linux_and_root() {
+        // autorewritten
         if bko_holt::sys::euid() == 0 {
             return;
         }
-        assert_eq!(main(&args("run --dry-run")), 3);
-        assert_eq!(main(&args("run --json")), 3);
-        assert_eq!(main(&args("check --repair")), 3);
-        assert_eq!(main(&args("prune")), 3);
-        assert_eq!(main(&args("prune --dry-run")), 3);
-        assert_eq!(main(&args("status")), 3);
-        assert_eq!(main(&args("status --json")), 3);
-        assert_eq!(main(&args("stick")), 3);
-        assert_eq!(main(&args("stick repair")), 3);
-        assert_eq!(main(&args("verify-release latest.json")), 3);
-        assert_eq!(main(&args("install")), 3);
-        assert_eq!(main(&args("install --switch")), 3);
-        // An answers file is read first: a missing one is a usage error.
+        let rep = &mut Report::default();
+        let ask = stick::find::Ask {
+            stick: None,
+            allow_fixed: None,
+        };
+        let check = run::check_this_machine(false, true, rep).unwrap_err();
+        let prune = run::prune_this_machine(true, rep).unwrap_err();
+        let status = status::on_this_machine().err().unwrap();
+        let stick = stick::cmd::stick_this_machine(&ask, rep).unwrap_err();
+        let repair = stick::cmd::repair_this_machine(None, rep).unwrap_err();
+        let release = release::Here::this_machine().err().unwrap();
+        let install = setup::place_only::on_this_machine(false, rep).unwrap_err();
+        if cfg!(target_os = "linux") {
+            assert_eq!(status.text, "run it as root");
+        }
+        for (line, stop) in [
+            ("check", &check),
+            ("check --full", &check),
+            ("check --repair", &check),
+            ("prune", &prune),
+            ("prune --dry-run", &prune),
+            ("status", &status),
+            ("stick", &stick),
+            ("stick --stick 12 --allow-fixed-disk /dev/null", &stick),
+            ("stick repair", &repair),
+            ("stick repair --stick 12", &repair),
+            ("verify-release latest.json", &release),
+            ("verify-release --list --older latest.json a.deb", &release),
+            ("install", &install),
+            ("install --switch", &install),
+        ] {
+            ends(line, 3, &format!("bko-backup: {}\n", stop.text), "");
+        }
+        let said = format!("bko-backup: {}\n", status.text);
+        ends("status --json", 3, &said, &api::error_doc(&status));
+    }
+
+    /// An answers file is read first: a missing one is a usage error.
+    #[test]
+    fn setup_reads_its_answers_first() {
+        // autorewritten
+        if bko_holt::sys::euid() == 0 {
+            return;
+        }
+        let file = "/nonexistent/answers.json";
+        let options = setup::Options { new_id: false };
+        let stop =
+            setup::on_this_machine(Some(file), &options, &mut Report::default()).unwrap_err();
         let want = if cfg!(target_os = "linux") { 2 } else { 3 };
-        assert_eq!(
-            main(&args("setup --answers /nonexistent/answers.json")),
-            want
-        );
-        // Each of them turned core files off first, for good.
-        if let Ok(l) = std::fs::read_to_string("/proc/self/limits") {
-            let core = l.lines().find(|l| l.starts_with("Max core file size"));
-            let nums: Vec<&str> = core.unwrap_or("").split_whitespace().skip(4).collect();
-            assert_eq!(nums[..2], ["0", "0"], "{core:?}");
+        let said = format!("bko-backup: {}\n", stop.text);
+        ends(&format!("setup --answers {file}"), want, &said, "");
+        ends(&format!("setup --new-id --answers {file}"), want, &said, "");
+    }
+
+    /// A run says itself why it stopped, on Linux (elsewhere nothing does):
+    /// `main` doesn't again, and its document is the run's, never the error
+    /// document.
+    #[test]
+    fn a_run_tells_of_itself() {
+        // autorewritten
+        if bko_holt::sys::euid() == 0 {
+            return;
+        }
+        let linux = cfg!(target_os = "linux");
+        let (err, code, text) = if linux {
+            ("bko-backup: run it as root\n", "not_root", "run it as root")
+        } else {
+            let text = "backs up a running Linux system only";
+            ("", "not_linux", text)
+        };
+        let done = Err(Stop::new(Exit::Refused, code, text));
+        for (line, json, dry_run) in [
+            ("run", false, false),
+            ("run --dry-run", false, true),
+            ("run --no-stick", false, false),
+            ("run --json", true, false),
+            ("run --json=1 --no-stick", true, false),
+            ("run --json --dry-run", true, true),
+        ] {
+            let mut rep = Report::default();
+            rep.dry_run = dry_run && linux;
+            let doc = if json {
+                api::line(&run_doc(&rep, &done))
+            } else {
+                String::new()
+            };
+            ends(line, 3, err, &doc);
+        }
+    }
+
+    /// Core files are off before a command does anything: here setup waits
+    /// for its answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_files_go_first() {
+        // autorewritten
+        use std::fs::File;
+        if bko_holt::sys::euid() == 0 {
+            return;
+        }
+        let t = bko_holt::testutil::TempDir::new("bkob-main");
+        let fifo = t.path().join("answers.json");
+        // Setup takes no answers others can write: it wouldn't wait for them.
+        let mut mkfifo = Process::new("mkfifo");
+        let made = mkfifo.args(["-m", "600"]).arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let mut setup = child_of(&format!("setup --answers {}", fifo.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = setup.id().to_string();
+        let same = fifo.clone();
+        let ended = std::thread::spawn(move || {
+            let status = setup.wait().unwrap();
+            // Had it never read its answers, the open below would wait on.
+            let end = File::options().read(true).write(true).open(same);
+            (status, end)
+        });
+        // Waits until setup opens it, which then waits for what it says.
+        let answers = File::options().write(true).open(&fifo).unwrap();
+        let limits = core_limits(&pid);
+        // Opened once more, it would wait for ever.
+        std::fs::remove_file(&fifo).unwrap();
+        drop(answers);
+        assert_eq!(ended.join().unwrap().0.code(), Some(2));
+        assert_eq!(limits, "0 0");
+    }
+
+    /// Standard error that can't be written changes neither the document nor
+    /// the exit status.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standard_error_may_be_full() {
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let line = "run --bogus --json";
+        let o = child_of(line).stderr(full.unwrap()).output().unwrap();
+        assert_eq!(o.status.code(), Some(2));
+        let out = String::from_utf8(o.stdout).unwrap();
+        assert_eq!(undated(out.split(MARK).nth(1).unwrap()), ran(line).out);
+    }
+
+    /// Each write LINE's `main` makes, in order, those on standard output and
+    /// on standard error together: both are one datagram socket, which keeps
+    /// them apart.
+    #[cfg(target_os = "linux")]
+    fn writes(line: &str) -> Vec<String> {
+        // autorewritten
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixDatagram;
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        let end = theirs.try_clone().unwrap();
+        let mut child = child_of(line)
+            .stdout(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stderr(OwnedFd::from(theirs))
+            .spawn()
+            .unwrap();
+        // Read while it writes: a full socket would hold it up.  A datagram
+        // socket has no end of file: an empty datagram stands for it.
+        let ended = std::thread::spawn(move || {
+            child.wait().unwrap();
+            end.send(&[]).unwrap();
+        });
+        let mut all = Vec::new();
+        let mut buf = vec![0; 1 << 16];
+        loop {
+            let n = ours.recv(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            all.push(String::from_utf8(buf[..n].to_vec()).unwrap());
+        }
+        ended.join().unwrap();
+        let marks: Vec<usize> = (0..all.len())
+            .filter(|&i| all[i].starts_with(MARK))
+            .collect();
+        let [first, last] = marks[..] else {
+            panic!("{line}: {all:?}");
+        };
+        all[first + 1..last].iter().map(|w| undated(w)).collect()
+    }
+
+    /// One write a message, standard error's before the document.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_write_each_errors_first() {
+        // autorewritten
+        let mut lines = vec![
+            "--help",
+            "--version",
+            "--version --json",
+            "run --bogus --json",
+        ];
+        if bko_holt::sys::euid() != 0 {
+            lines.extend(["status", "status --json", "run --json"]);
+        }
+        for line in lines {
+            let r = ran(line);
+            let mut want = vec![r.err, r.out];
+            want.retain(|w| !w.is_empty());
+            assert_eq!(writes(line), want, "{line}");
         }
     }
 }

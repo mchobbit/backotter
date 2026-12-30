@@ -33,7 +33,7 @@ use super::{Host, Opened, Opening, Start, TargetRoom, failed, forget, hardware_c
 use super::{decide, open_repository, owed};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
-use crate::rustic::{Cache, PruneSaid, Snapshot};
+use crate::rustic::{Cache, Failed, PruneSaid, Snapshot};
 use crate::state::{self, State};
 use crate::store::Machine;
 use bko_holt::report::human;
@@ -147,9 +147,8 @@ fn freed(before: Option<TargetRoom>, after: Option<TargetRoom>) -> String {
 /// machine's memory.
 fn owed_read(o: &Opened, st: &State, rep: &mut Report) -> Result<Vec<Snapshot>, Stop> {
     o.r.fresh().map_err(|e| failed("sync_failed", e))?;
-    owed::pay(&o.r, &st.dir, &o.repository_id, &o.snaps, &mut |l| {
-        rep.say(l);
-    })?;
+    let say = &mut |l: &str| rep.say(l);
+    owed::pay(&o.r, &st.dir, &o.repository_id, &o.snaps, say)?;
     o.r.snapshots().map_err(|e| failed("snapshots", e))
 }
 
@@ -165,7 +164,7 @@ fn drop_old(
     sel: &forget::Selection,
     rep: &mut Report,
 ) -> Result<Option<PruneSaid>, Stop> {
-    let mut gone = 0;
+    // autorewritten
     let left = |gone: usize| {
         format!(
             "{gone} of {} snapshot(s) dropped, their room not won back yet: run `bko-backup prune` again",
@@ -173,28 +172,22 @@ fn drop_old(
         )
     };
     forget::each("forget:", snaps, sel, &mut |l| rep.say(l));
+    let mut gone = 0;
     for ids in sel.forget.chunks(forget::FORGET_CHUNK) {
-        o.r.forget(ids).map_err(|e| {
+        if let Err(e) = o.r.forget(ids) {
             if e.interrupted() {
-                forget::interrupted("forget", &e)
-            } else {
-                failed(
-                    "forget_failed",
-                    format!("the forget failed ({e}): {}", left(gone)),
-                )
+                return Err(forget::interrupted("forget", &e));
             }
-        })?;
+            let text = format!("the forget failed ({e}): {}", left(gone));
+            return Err(failed("forget_failed", text));
+        }
         gone += ids.len();
     }
-    let kept: Vec<Snapshot> = snaps
-        .iter()
-        .filter(|s| !sel.forget.contains(&s.id))
-        .cloned()
-        .collect();
-    rep.say(&format!(
-        "forgot {gone} snapshot(s); {} kept",
-        decide::each_once(&kept).len()
-    ));
+
+    let mut kept = snaps.to_vec();
+    kept.retain(|s| !sel.forget.contains(&s.id));
+    let backups = decide::each_once(&kept).len();
+    rep.say(&format!("forgot {gone} snapshot(s); {backups} kept"));
     if let Some(e) = h.sync_target() {
         return Err(failed("sync_failed", format!("{e}: {}", left(gone))));
     }
@@ -203,8 +196,9 @@ fn drop_old(
 
 /// One prune; what it said.  Never while a restic is at work in the
 /// repository in M's folder (a dry run has none, and deletes nothing):
-/// what that has written so far is in no index yet, so it would go.  LEFT:
-/// what was dropped by then, for its failure.
+/// what that has written so far is in no index yet, so it would go.  SNAPS
+/// are the snapshots there are, HOST's among them; LEFT is what was dropped
+/// by then, for its failure.
 fn least(
     o: &Opened,
     m: Option<&Machine>,
@@ -213,32 +207,36 @@ fn least(
     dry: bool,
     left: &str,
 ) -> Result<Option<PruneSaid>, Stop> {
-    if let Some(l) = m
-        .map_or(Ok(None), Machine::restic_lock)
-        .map_err(|e| failed("store", e))?
-    {
-        return Err(Stop::new(
-            Exit::Deferred,
-            "busy",
-            format!(
-                "a restic is at work in the repository (its lock {l}), so nothing is deleted now: {left}"
-            ),
-        ));
+    // autorewritten
+    let lock = m.map_or(Ok(None), Machine::restic_lock);
+    if let Some(lock) = lock.map_err(|e| failed("store", e))? {
+        let text = format!(
+            "a restic is at work in the repository (its lock {lock}), so nothing is deleted now: {left}"
+        );
+        return Err(Stop::new(Exit::Deferred, "busy", text));
     }
-    o.r.prune_least(o.fs_uuid.is_some(), dry).map_err(|e| {
-        if e.interrupted() {
-            return forget::interrupted("prune", &e);
-        }
-        let mut text = format!("the prune failed ({e}): {left}");
-        if e.no_room() {
-            text += "; its new index comes first and has no room: delete something else there, then run `bko-backup prune` again";
-        }
-        let kept = forget::damaged_kept(snaps, host, &[]);
-        if let Some(why) = forget::refused_for(&text, &kept) {
-            text = format!("{text}; {why}");
-        }
-        failed("prune_failed", text)
-    })
+    let instant = o.fs_uuid.is_some();
+    o.r.prune_least(instant, dry)
+        .map_err(|e| prune_failed(&e, snaps, host, left))
+}
+
+/// The Stop for a prune that failed with E: LEFT, what helps when its new
+/// index had no room, and which of SNAPS (HOST's among them) stop it when
+/// blobs are lost.
+fn prune_failed(e: &Failed, snaps: &[Snapshot], host: &str, left: &str) -> Stop {
+    // autorewritten
+    if e.interrupted() {
+        return forget::interrupted("prune", e);
+    }
+    let mut text = format!("the prune failed ({e}): {left}");
+    if e.no_room() {
+        text += "; its new index comes first and has no room: delete something else there, then run `bko-backup prune` again";
+    }
+    let damaged = forget::damaged_kept(snaps, host, &[]);
+    if let Some(why) = forget::refused_for(&text, &damaged) {
+        text = format!("{text}; {why}");
+    }
+    failed("prune_failed", text)
 }
 
 /// What the prunes that SAID so did on a REST server.

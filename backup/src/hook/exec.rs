@@ -192,27 +192,59 @@ pub fn resolve(argv0: &str) -> Result<PathBuf, String> {
 /// another user could change.  None: it may (or isn't there: its call fails
 /// as not started).
 pub fn unsafe_command(argv0: &str) -> Option<String> {
+    unsafe_path(&resolve(argv0).ok()?).ok()?
+}
+
+/// `unsafe_command` for NAMED, an absolute path.
+///
+/// # Errors
+///
+/// Nothing on its way is unsafe, but it isn't there (or can't be looked at).
+fn unsafe_path(named: &Path) -> std::io::Result<Option<String>> {
     // autorewritten
-    let named = resolve(argv0).ok()?;
-    let real = std::fs::canonicalize(&named).ok().filter(|r| *r != named);
+    let real = std::fs::canonicalize(named).ok().filter(|r| r != named);
     let me = bko_holt::sys::euid();
+    let (seen, end) = way(named);
     // The two ends' own folders first, each from the command up: what is
     // told is the nearest to it.
-    std::iter::once(&named)
-        .chain(&real)
-        .flat_map(|end| end.ancestors())
+    let why = std::iter::once(named)
+        .chain(real.as_deref())
+        .flat_map(Path::ancestors)
         .find_map(|p| others_can_change(p, &std::fs::metadata(p).ok()?, me))
-        .or_else(|| {
-            way(&named)
-                .iter()
-                .find_map(|(p, m)| others_can_change(p, m, me))
-        })
+        .or_else(|| seen.iter().find_map(|(p, m)| others_can_change(p, m, me)));
+    match why {
+        Some(why) => Ok(Some(why)),
+        None => end.map(|()| None),
+    }
+}
+
+/// Whether EXE (as `resolve` gives it) may be started now: the run's start
+/// looked at it, but it may be another by now, or not have been there.
+///
+/// Between this and the exec no other user can put another in its place:
+/// each folder, link and file on its way was there, and is one only root or
+/// the run's user can change or replace.  That holds for none that is
+/// missing (in a sticky folder anybody may make it in that instant), so a
+/// command that isn't there is never tried.
+///
+/// # Errors
+///
+/// Why it may not.
+fn may_start(exe: &Path) -> Result<(), String> {
+    let shown = exe.display();
+    match unsafe_path(exe) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(format!(
+            "{shown} is refused, as it would run as root: {why}"
+        )),
+        Err(e) => Err(format!("{shown}: {e}")),
+    }
 }
 
 /// Every folder and link the kernel goes through from `/` to NAMED (an
-/// absolute path), and the file at its end, in that order; as far as it
-/// gets, when one isn't there or there are too many links.
-fn way(named: &Path) -> Vec<(PathBuf, Metadata)> {
+/// absolute path), and the file at its end, in that order.  With an error
+/// they are as far as it gets: one isn't there, or there are too many links.
+fn way(named: &Path) -> (Vec<(PathBuf, Metadata)>, std::io::Result<()>) {
     // autorewritten
     /// Linux's limit: one more and the path can't be opened.
     const MOST_LINKS: usize = 40;
@@ -224,7 +256,7 @@ fn way(named: &Path) -> Vec<(PathBuf, Metadata)> {
     loop {
         let mut names = ahead.components();
         let Some(name) = names.next() else {
-            return seen;
+            return (seen, Ok(()));
         };
         let rest = names.as_path().to_path_buf();
         if matches!(name, Component::ParentDir | Component::CurDir) {
@@ -235,8 +267,9 @@ fn way(named: &Path) -> Vec<(PathBuf, Metadata)> {
             continue;
         }
         let next = at.join(name);
-        let Ok(m) = next.symlink_metadata() else {
-            return seen;
+        let m = match next.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) => return (seen, Err(e)),
         };
         let target = m.is_symlink().then(|| std::fs::read_link(&next));
         seen.push((next.clone(), m));
@@ -249,7 +282,8 @@ fn way(named: &Path) -> Vec<(PathBuf, Metadata)> {
                 links += 1;
                 to.join(rest)
             }
-            Some(_) => return seen,
+            Some(Ok(_)) => return (seen, Err(std::io::Error::other("too many links"))),
+            Some(Err(e)) => return (seen, Err(e)),
         };
     }
 }
@@ -747,6 +781,7 @@ impl Running {
         // autorewritten
         let argv0 = c.argv.first().ok_or("an empty command")?;
         let exe = resolve(argv0)?;
+        may_start(&exe)?;
         let mut child = command(&exe, c)
             .spawn()
             .map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -1220,7 +1255,8 @@ mod tests {
         let desk = Desk::new("owner");
         let link = desk.path("sh");
         std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
-        let on_the_way = way(Path::new(&link));
+        let (on_the_way, end) = way(Path::new(&link));
+        end.unwrap();
         let (p, m) = on_the_way
             .iter()
             .find(|(p, _)| p.ends_with("sh") && p.is_symlink())
@@ -1272,8 +1308,10 @@ mod tests {
                     w => stops.push(top.join(w)),
                 }
             }
-            let got: Vec<PathBuf> = way(&top.join(named)).into_iter().map(|(p, _)| p).collect();
+            let (got, end) = way(&top.join(named));
+            let got: Vec<PathBuf> = got.into_iter().map(|(p, _)| p).collect();
             assert_eq!(got, stops, "{named}");
+            assert_eq!(end.is_ok(), top.join(named).exists(), "{named}");
         }
         // 40 links are followed, not 41.
         let mut to = "d/f".to_string();
@@ -1283,8 +1321,9 @@ mod tests {
             to = link;
         }
         for (first, opens) in [("n40", true), ("n41", false), ("loop", false)] {
-            let end = way(&top.join(first)).pop().unwrap().0;
-            assert_eq!(end == top.join("d/f"), opens, "{first}");
+            let (got, end) = way(&top.join(first));
+            assert_eq!(got.last().unwrap().0 == top.join("d/f"), opens, "{first}");
+            assert_eq!(end.is_ok(), opens, "{first}");
             assert_eq!(top.join(first).exists(), opens, "{first}");
         }
     }
@@ -1876,6 +1915,48 @@ mod tests {
             );
             assert_eq!(desk.lines(), [format!("hook t pre: $ {}", argv.join(" "))]);
         }
+    }
+
+    /// However it was when the run started.
+    #[test]
+    fn a_command_others_could_change_isnt_started() {
+        // autorewritten
+        let desk = Desk::new("again");
+        let [bin, dump] = ["bin", "bin/dump"].map(|p| desk.path(p));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(&dump, "#!/bin/sh\necho ran\n").unwrap();
+        let argv = words(&[&dump]);
+        for (bin_mode, mode, open) in [
+            (0o755, 0o755, None),
+            (0o1777, 0o755, None),
+            (0o755, 0o777, Some((&dump, "0777"))),
+            (0o777, 0o755, Some((&bin, "0777"))),
+        ] {
+            chmod(&dump, mode);
+            chmod(&bin, bin_mode);
+            let Some((p, mode)) = open else {
+                // Not run: a file just written may be busy, in a child
+                // another test is starting.
+                assert_eq!(may_start(Path::new(&dump)), Ok(()));
+                continue;
+            };
+            let o = run(&pre(&argv));
+            let why = format!(
+                "{dump} is refused, as it would run as root: {p} can be written by others than its owner (mode {mode})"
+            );
+            assert_eq!((o.end, o.tail), (End::NotStarted(why), vec![]));
+        }
+    }
+
+    /// Another user could make it once it was looked for.
+    #[test]
+    fn a_missing_command_is_never_tried() {
+        let desk = Desk::new("missing");
+        chmod(&desk.path(""), 0o1777);
+        let gone = desk.path("gone");
+        assert_eq!(unsafe_command(&gone), None);
+        let why = format!("{gone}: No such file or directory (os error 2)");
+        assert_eq!(may_start(Path::new(&gone)), Err(why));
     }
 
     /// Run again with stacks no thread can have (the test harness then runs

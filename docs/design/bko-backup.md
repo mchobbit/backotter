@@ -2077,7 +2077,10 @@ What was decided where the text above left it open:
   and writable by no one else (a sticky folder allowed, but a link in one
   that others may write to must itself be root's or the run's user's): else
   the run stops before any `pre` (exit 1 `hook_failed`, nothing saved), a dry run
-  and setup say so.  An answers file others than its owner could write,
+  and setup say so.  Each is looked at again right before it starts, a
+  killed run's `post` too: one others could change by then, or that isn't
+  there, isn't started, and counts as any that couldn't be.  An answers
+  file others than its owner could write,
   or not root's (or setup's user's), is refused (exit 2): its hooks run as
   root, its target gets the whole system.
 - Output: a line is filtered whole up to 64 KiB, then cut into 4 KiB

@@ -54,6 +54,7 @@ impl Source for Vec<u8> {
 #[derive(Clone)]
 pub struct Range {
     src: Arc<dyn Source>,
+    /// Can be past the end: then nothing is left.
     pos: u64,
     end: u64,
 }
@@ -66,27 +67,27 @@ impl Range {
     }
 
     pub fn whole(src: Arc<dyn Source>) -> Self {
-        let end = src.size();
-        Self { src, pos: 0, end }
+        Self::new(src, 0, u64::MAX)
     }
 
     pub fn left(&self) -> u64 {
         self.end.saturating_sub(self.pos)
     }
 
-    /// The bytes OFF past where it is, without moving; short at its end.
+    /// The bytes OFF past where it is, without moving; short only at its
+    /// end, or where the source ends early.
     ///
     /// # Errors
     ///
     /// What the medium gives.
     pub fn peek(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
-        let mut r = self.clone();
-        r.pos = self.pos.saturating_add(off);
+        // autorewritten
+        let mut ahead = self.from(off);
         let mut n = 0;
         while n < buf.len() {
-            match r.read(&mut buf[n..]) {
+            match ahead.read(&mut buf[n..]) {
                 Ok(0) => break,
-                Ok(k) => n += k,
+                Ok(more) => n += more,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -97,9 +98,10 @@ impl Range {
     /// What is left of it OFF past where it is.
     #[must_use]
     pub fn from(&self, off: u64) -> Self {
-        let mut r = self.clone();
-        r.pos = self.pos.saturating_add(off).min(self.end);
-        r
+        Self {
+            pos: self.pos.saturating_add(off),
+            ..self.clone()
+        }
     }
 
     /// Ends it LEN bytes from here, if it doesn't end before.
@@ -110,9 +112,10 @@ impl Range {
 
 impl Read for Range {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let want = usize::try_from(self.left())
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
+        // autorewritten
+        let left = usize::try_from(self.left()).unwrap_or(usize::MAX);
+        let want = left.min(buf.len());
+        // A source isn't asked for 0 bytes: even then it could give an error.
         if want == 0 {
             return Ok(0);
         }

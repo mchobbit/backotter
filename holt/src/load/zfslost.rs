@@ -790,14 +790,87 @@ impl<'a> Words<'a> {
     }
 }
 
-/// SETS, the first of them, in a note.
+/// SETS, the first of them (`NAMED`), in a note, each as SHOWN has it.
 fn listed(sets: &[&Set], shown: impl Fn(&Set) -> String) -> String {
     let (first, more) = sets.split_at(sets.len().min(NAMED));
     let first: Vec<String> = first.iter().map(|x| shown(x)).collect();
+    let first = first.join(", ");
     match more.len() {
-        0 => first.join(", "),
-        n => format!("{} and {n} more", first.join(", ")),
+        0 => first,
+        n => format!("{first} and {n} more"),
     }
+}
+
+/// SET's name and what it refers to.
+fn with_bytes(set: &Set) -> String {
+    let bytes = set.bytes.map(|b| format!(" ({})", human(b)));
+    format!("{}{}", set.name, bytes.unwrap_or_default())
+}
+
+/// What a note says of the boot environments among SETS, beside ROOT, the booted one's
+/// dataset.  (`bectl` and `beadm` list them still.)
+fn no_start(sets: &[&Set], root: Option<&str>) -> &'static str {
+    let be = |x: &&&Set| crate::report::other_be(&x.name, root);
+    match sets.iter().filter(be).count() {
+        0 => "",
+        n if n == sets.len() => ", so none of them can be started",
+        _ => ", so the boot environments among them can't be started",
+    }
+}
+
+/// Of those that `problems` refuses where a target has them.
+fn lost_note(sets: &[&Set], root: Option<&str>) -> String {
+    format!(
+        "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}; they are made empty{} (mount them, or load their keys, and dump and back up again to have them)",
+        listed(sets, with_bytes),
+        no_start(sets, root)
+    )
+}
+
+fn hidden_note(sets: &[&Set]) -> String {
+    format!(
+        "ZFS datasets that another mount hid when the dump was made, so the backup has none of their files: {}; they are made empty (unmount what hides them, then dump and back up again to have them)",
+        listed(sets, with_bytes)
+    )
+}
+
+fn beside_note(sets: &[&Set]) -> String {
+    format!(
+        "ZFS datasets of a pool that was imported before the rescue stick opened the system, so the backup has none of their files: {}; they are made empty (export the pool, then dump and back up again to have them)",
+        listed(sets, with_bytes)
+    )
+}
+
+fn small_note(sets: &[&Set]) -> String {
+    format!(
+        "ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more ({} at most): {}; they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again",
+        human(SMALL),
+        listed(sets, with_bytes)
+    )
+}
+
+fn snapshots_note(sets: &[&Set]) -> String {
+    // autorewritten
+    let held = |x: &Set| {
+        let bytes = human(x.snapshots);
+        format!(
+            "{} (its snapshots hold about {bytes}, which no backup has)",
+            x.name
+        )
+    };
+    format!(
+        "ZFS datasets that weren't mounted when the dump was made, with as good as nothing in them now but with snapshots: {}; they are made empty, without the snapshots, and a restore doesn't ask first: to keep what they hold, copy it off first (`zfs send`)",
+        listed(sets, held)
+    )
+}
+
+fn clones_note(sets: &[&Set], root: Option<&str>) -> String {
+    format!(
+        "ZFS clones that weren't mounted when the dump was made, and have as good as nothing of their own ({} at most), like a snapshot: {}; the backup has none of their files{}, and a restore doesn't ask first: to keep one, mount it, then dump and back up again",
+        human(OWN),
+        listed(sets, |x| x.name.clone()),
+        no_start(sets, root)
+    )
 }
 
 impl Builder<'_> {
@@ -805,80 +878,33 @@ impl Builder<'_> {
     /// that no backup has them (audit zfs-8): made empty.  One for those that
     /// `problems` refuses where a target has them, and one each for those that it
     /// doesn't, as they are `SMALL` (with big snapshots or without), or clones with
-    /// nothing of their OWN.  Not of a pool that this restore makes nothing of.
+    /// nothing of their OWN; and one each for the hidden ones and those of a pool that
+    /// the stick didn't open.  Not of a pool that this restore makes nothing of.
     pub(crate) fn unmounted_note(&mut self) {
-        let mut sets = sets(self.layout);
-        let made = |x: &Set| self.zname(x.name.split('/').next().unwrap_or_default());
-        sets.retain(|x| self.pools.contains(&made(x)));
-        let of = |kind: Kind| -> Vec<&Set> {
-            let all = sets.iter();
-            all.filter(|x| x.kind == kind && !x.hidden && !x.beside)
-                .filter(|x| !x.volume || kind == Kind::Clone)
-                .collect()
+        // autorewritten
+        let mut all = sets(self.layout);
+        all.retain(|x| self.pools.contains(&self.zname(pool_of(&x.name))));
+        let root = self.booted_zfs_root().or_else(|| self.illumos_root());
+        let root = root.as_deref();
+        let note = |which: &dyn Fn(&Set) -> bool, words: &dyn Fn(&[&Set]) -> String| {
+            let sets: Vec<&Set> = all.iter().filter(|x| which(x)).collect();
+            (!sets.is_empty()).then(|| words(&sets))
+        };
+        // (Of the volumes, which have a note each from commands.rs, only the clones.)
+        let idle = |x: &Set, kind: Kind| {
+            x.kind == kind && !x.hidden && !x.beside && (!x.volume || kind == Kind::Clone)
         };
         // (On Linux, `covered_notes` has the hidden ones.)
-        let hidden = sets.iter().filter(|x| x.hidden && !x.volume && self.fam.is_some());
-        let beside = sets.iter().filter(|x| x.beside && !x.volume);
-        let (hidden, beside): (Vec<&Set>, Vec<&Set>) = (hidden.collect(), beside.collect());
-        let shown = |x: &Set| {
-            let size = x.bytes.map(|b| format!(" ({})", human(b)));
-            format!("{}{}", x.name, size.unwrap_or_default())
-        };
-        // (`bectl` and `beadm` list them still.)
-        let root = self.booted_zfs_root().or_else(|| self.illumos_root());
-        let no_start = |of: &[&Set]| {
-            let be = |x: &&&Set| crate::report::other_be(&x.name, root.as_deref());
-            match of.iter().filter(be).count() {
-                0 => "",
-                n if n == of.len() => ", so none of them can be started",
-                _ => ", so the boot environments among them can't be started",
-            }
-        };
-        let mut notes = Vec::new();
-        let (lost, small, clones) = (of(Kind::Lost), of(Kind::Small), of(Kind::Clone));
-        let snapshots = of(Kind::Snapshots);
-        if !lost.is_empty() {
-            notes.push(format!(
-                "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}; they are made empty{} (mount them, or load their keys, and dump and back up again to have them)",
-                listed(&lost, shown),
-                no_start(&lost)
-            ));
-        }
-        if !hidden.is_empty() {
-            notes.push(format!(
-                "ZFS datasets that another mount hid when the dump was made, so the backup has none of their files: {}; they are made empty (unmount what hides them, then dump and back up again to have them)",
-                listed(&hidden, shown)
-            ));
-        }
-        if !beside.is_empty() {
-            notes.push(format!(
-                "ZFS datasets of a pool that was imported before the rescue stick opened the system, so the backup has none of their files: {}; they are made empty (export the pool, then dump and back up again to have them)",
-                listed(&beside, shown)
-            ));
-        }
-        if !small.is_empty() {
-            notes.push(format!(
-                "ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more ({} at most): {}; they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again",
-                human(SMALL),
-                listed(&small, shown)
-            ));
-        }
-        if !snapshots.is_empty() {
-            let held = |x: &Set| format!("{} (its snapshots hold about {}, which no backup has)", x.name, human(x.snapshots));
-            notes.push(format!(
-                "ZFS datasets that weren't mounted when the dump was made, with as good as nothing in them now but with snapshots: {}; they are made empty, without the snapshots, and a restore doesn't ask first: to keep what they hold, copy it off first (`zfs send`)",
-                listed(&snapshots, held)
-            ));
-        }
-        if !clones.is_empty() {
-            notes.push(format!(
-                "ZFS clones that weren't mounted when the dump was made, and have as good as nothing of their own ({} at most), like a snapshot: {}; the backup has none of their files{}, and a restore doesn't ask first: to keep one, mount it, then dump and back up again",
-                human(OWN),
-                listed(&clones, |x| x.name.clone()),
-                no_start(&clones)
-            ));
-        }
-        self.notes.append(&mut notes);
+        let hidden = |x: &Set| x.hidden && !x.volume && self.fam.is_some();
+        let notes = [
+            note(&|x| idle(x, Kind::Lost), &|sets| lost_note(sets, root)),
+            note(&hidden, &hidden_note),
+            note(&|x| x.beside && !x.volume, &beside_note),
+            note(&|x| idle(x, Kind::Small), &small_note),
+            note(&|x| idle(x, Kind::Snapshots), &snapshots_note),
+            note(&|x| idle(x, Kind::Clone), &|sets| clones_note(sets, root)),
+        ];
+        self.notes.extend(notes.into_iter().flatten());
         self.hidden_disks_note();
     }
 }

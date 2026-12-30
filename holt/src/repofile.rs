@@ -6,16 +6,20 @@
 //! password percent-encoded, in a regular file only bko-holt's own user may
 //! read (0600).  `--repo` refuses such an address, since a command line is
 //! anyone's to read (`ps`); here only FILE's path is ever in an argument, a
-//! plan, an event, a log or a record.  A step that runs the archiver has
-//! `BKO_REPO_FILE=FILE` among its variables (`args`), and bko-holt reads
-//! FILE as it starts the process (`for_env`) and hands the address over in
-//! the process's own environment: `RUSTIC_REPOSITORY`, which rustic-bko
-//! reads, and `RESTIC_REPOSITORY`, restic-bko's.  What the archiver writes
-//! on standard error, and on standard output where that is logged, loses
-//! the login's password, in every form it could have (`Address::scrub`),
-//! before a log or a message has it.  Only an address whose password
-//! `url_password` finds is taken (`rest_address`): one with a raw '/' in it,
-//! say, would be quoted whole by the archiver as an address it can't read.
+//! plan, an event, a log or a record.
+//!
+//! - In: a step that runs the archiver has `BKO_REPO_FILE=FILE` among its
+//!   variables (`args`).  bko-holt reads FILE as it starts the process
+//!   (`for_env`) and hands the address over in the process's own
+//!   environment (`Address::set`): `RUSTIC_REPOSITORY`, which rustic-bko
+//!   reads, and `RESTIC_REPOSITORY`, restic-bko's.
+//! - Out: what the archiver writes on standard error, and on standard output
+//!   where that is logged, loses the login's password, in every form it
+//!   could have (`Address::scrub`), before a log or a message has it.
+//!
+//! Only an address whose password `url_password` finds is taken
+//! (`rest_address`): one with a raw '/' in it, say, would be quoted whole by
+//! the archiver as an address it can't read.
 //!
 //! The address is bko-holt's own input: nothing of it goes into the
 //! restored system.
@@ -27,21 +31,25 @@ use std::process::Command;
 /// address: a step's variables are shown with it.
 pub const ENV: &str = "BKO_REPO_FILE";
 
-/// The variables the archivers read the repository from.
-const GIVEN: [&str; 2] = ["RUSTIC_REPOSITORY", "RESTIC_REPOSITORY"];
+/// The variable rustic-bko reads the repository from.
+const RUSTIC_VAR: &str = "RUSTIC_REPOSITORY";
 
-/// The variable ARCHIVER, one of the two, reads it from.
+/// The variable restic-bko reads the repository from.
+const RESTIC_VAR: &str = "RESTIC_REPOSITORY";
+
+/// The variable ARCHIVER, one of the two, reads the repository from.
 pub fn given_to(archiver: &str) -> &'static str {
-    GIVEN[usize::from(crate::load::rawvol::is_restic(archiver))]
+    if crate::load::rawvol::is_restic(archiver) {
+        RESTIC_VAR
+    } else {
+        RUSTIC_VAR
+    }
 }
 
 /// What stands for the repository in `Options::repo` and `Fetch::repo` with
 /// `--repo-file`: that there is one, and where from.  Never given to an
 /// archiver (`args`).
 pub const STANDS_FOR: &str = "the rest-server repository --repo-file names";
-
-/// FILE is one address: more than this is something else.
-const MAX: u64 = 4096;
 
 /// An address with its login, wiped from memory when dropped; never shown
 /// (`Debug` says what it is only).
@@ -60,51 +68,50 @@ impl std::fmt::Debug for Address {
 }
 
 impl Address {
-    /// The address given to the archiver CMD starts, in its environment.
+    /// The address given to the archiver CMD starts, in its environment:
+    /// both archivers' variables, whichever it is.
     pub fn set(&self, cmd: &mut Command) {
-        for k in GIVEN {
-            cmd.env(k, &self.0);
-        }
+        cmd.env(RUSTIC_VAR, &self.0).env(RESTIC_VAR, &self.0);
     }
 
     /// TEXT, what an archiver wrote, with the login's password as
     /// `REDACTED`: as the address holds it, decoded, and encoded again.
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
         let mut forms = url_password(&self.0).map(forms).unwrap_or_default();
-        let mut out = text.to_vec();
-        for f in &forms {
-            out = replaced(&out, f.as_bytes(), b"REDACTED");
-        }
+        let scrubbed = forms
+            .iter()
+            .fold(text.to_vec(), |text, form| redacted(&text, form.as_bytes()));
         forms.iter_mut().for_each(crate::recovery::zeroize_string);
-        out
+        scrubbed
     }
 }
 
-/// Each form a password PW, as a URL holds it, may be written in; the
-/// longest first, so that one that holds another goes whole.
-fn forms(pw: &str) -> Vec<String> {
-    let mut v = vec![pw.to_string()];
-    if let Some(raw) = percent_decode(pw) {
-        v.push(percent_encode(raw.as_bytes()));
-        v.push(raw);
+/// Each form PASSWORD (not empty), as a URL holds it, may be written in; the
+/// longest first, so that one that holds another goes whole.  None twice:
+/// looked for again, a form could only match in the `REDACTED`s just
+/// written, or across the edge of one (as a different, later form still may).
+fn forms(password: &str) -> Vec<String> {
+    let mut forms = vec![password.to_string()];
+    if let Some(raw) = percent_decode(password) {
+        forms.push(percent_encode(raw.as_bytes()));
+        forms.push(raw);
     }
-    v.retain(|f| !f.is_empty());
-    v.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    v.dedup();
-    v
+    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    forms.dedup();
+    forms
 }
 
-/// HAY with every FIND (not empty) as WITH.
-fn replaced(hay: &[u8], find: &[u8], with: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(hay.len());
-    let mut i = 0;
-    while i < hay.len() {
-        if hay[i..].starts_with(find) {
-            out.extend_from_slice(with);
-            i += find.len();
+/// TEXT with every SECRET (not empty) as `REDACTED`.
+fn redacted(mut text: &[u8], secret: &[u8]) -> Vec<u8> {
+    // autorewritten
+    let mut out = Vec::with_capacity(text.len());
+    while let Some((&first, rest)) = text.split_first() {
+        if let Some(after) = text.strip_prefix(secret) {
+            out.extend_from_slice(b"REDACTED");
+            text = after;
         } else {
-            out.push(hay[i]);
-            i += 1;
+            out.push(first);
+            text = rest;
         }
     }
     out
@@ -113,15 +120,15 @@ fn replaced(hay: &[u8], find: &[u8], with: &[u8]) -> Vec<u8> {
 /// BYTES percent-encoded for a URL's userinfo: every byte but RFC 3986's
 /// unreserved characters as `%XX` (upper-case hex).
 pub fn percent_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    // autorewritten
+    let digit = |value: u8| char::from(b"0123456789ABCDEF"[usize::from(value)]);
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
-            out.push(char::from(b));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(b >> 4)]));
-            out.push(char::from(HEX[usize::from(b & 15)]));
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(b));
+            }
+            _ => out.extend(['%', digit(b >> 4), digit(b & 15)]),
         }
     }
     out
@@ -131,21 +138,17 @@ pub fn percent_encode(bytes: &[u8]) -> String {
 /// the bytes aren't UTF-8 (rustic-bko would write them lossily: the
 /// encoded form is the one to look for then).
 pub fn percent_decode(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = b.get(i + 1..i + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
-                return None;
-            }
-            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
-            i += 3;
+    // autorewritten
+    let digit = |b: u8| char::from(b).to_digit(16);
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(if b == b'%' {
+            let (high, low) = (digit(bytes.next()?)?, digit(bytes.next()?)?);
+            u8::try_from(high * 16 + low).ok()?
         } else {
-            out.push(b[i]);
-            i += 1;
-        }
+            b
+        });
     }
     String::from_utf8(out).ok()
 }
@@ -275,6 +278,9 @@ fn address_ok(address: &str) -> Result<(), String> {
         .map(drop)
         .map_err(|e| format!("holds {e}"))
 }
+
+/// FILE is one address: more than this is something else.
+const MAX: u64 = 4096;
 
 /// The address in the file at REAL, or why it can't be used (a clause that
 /// follows the file's name; never what the file holds).  Opened once and

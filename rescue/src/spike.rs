@@ -27,15 +27,19 @@ use crate::term::tty::{self, Size};
 const GAUGE_STEP: Duration = Duration::from_millis(500);
 const GAUGE_STEPS: u32 = 20;
 
+/// How many keys the log under the cards keeps.
+const KEYS_KEPT: usize = 16;
+/// The password field counts no further than this.
+const PW_MAX: usize = 1024;
+
+/// The gauge's bar and, right of it, its percentage: columns of the canvas.
 const BAR_COL: u16 = 16;
 const BAR_LEN: u16 = 40;
 const PCT_COL: u16 = 58;
-const KEYS_KEPT: usize = 16;
-const PW_MAX: usize = 1024;
 
 const BG: Attr = Attr::colours(Colour::White, Colour::Blue);
 const DLG: Attr = Attr::colours(Colour::Black, Colour::White);
-const SHADOW: Attr = Attr { fg: None, bg: Some(Colour::Black), bold: false, reverse: false };
+const SHADOW: Attr = Attr { bg: Some(Colour::Black), ..Attr::PLAIN };
 
 /// The box every card draws: rows 5-15, columns 11-70 of the canvas.
 const BOX_TOP: u16 = 5;
@@ -53,15 +57,19 @@ const ITEMS: [&str; 5] = [
 ];
 
 /// Where the 80x24 canvas sits on the terminal: centred on a bigger one.
+/// Canvas rows and columns count from 1, so `top + row` is the terminal's.
 #[derive(Clone, Copy)]
 struct Place {
+    /// The terminal's rows above the canvas, and its columns to the left.
     top: u16,
     left: u16,
+    /// All the terminal's rows, and all its columns.
     rows: u16,
     cols: u16,
 }
 
 impl Place {
+    /// None when the terminal is too small for the canvas.
     fn new(s: Size) -> Option<Place> {
         (s.rows >= 24 && s.cols >= 80).then(|| Place {
             top: (s.rows - 24) / 2,
@@ -74,29 +82,28 @@ impl Place {
     /// How many of `n` cells from canvas (`row`, `col`) may be written:
     /// the terminal's last cell never is, so no console scrolls.
     fn fit(&self, row: u16, col: u16, n: u16) -> u16 {
-        if n > 0 && self.top + row == self.rows && self.left + col + n - 1 >= self.cols {
-            n.saturating_sub(1)
-        } else {
-            n
-        }
+        let takes_last_cell = self.top + row == self.rows && self.left + col + n > self.cols;
+        // No cells stay no cells.
+        n.saturating_sub(u16::from(takes_last_cell))
     }
 }
 
-/// The list window, now the widgets' own (RT6).
+/// The list window is the widgets' own (RT6).
 pub use crate::widgets::list::list_window;
 
 /// One gauge update, from `from` steps to `to` (of GAUGE_STEPS): the
 /// figures first, then only the bar's new cells, then the attributes back.
 pub fn gauge_update(o: &mut Out, p_top: u16, p_left: u16, row: u16, from: u32, to: u32) {
-    let cells = |s: u32| (u32::from(BAR_LEN) * s / GAUGE_STEPS) as u16;
+    // autorewritten
+    let filled = |steps: u32| (u32::from(BAR_LEN) * steps / GAUGE_STEPS) as u16;
+    let (old, new) = (filled(from), filled(to));
     o.move_to(p_top + row, p_left + PCT_COL);
     o.attr(DLG);
     o.text(&format!("{:3}", to * 100 / GAUGE_STEPS));
-    let (a, b) = (cells(from), cells(to));
-    if b > a {
-        o.move_to(p_top + row, p_left + BAR_COL + a);
+    if new > old {
+        o.move_to(p_top + row, p_left + BAR_COL + old);
         o.attr(DLG.reverse());
-        o.spaces(usize::from(b - a));
+        o.spaces(usize::from(new - old));
         o.attr(DLG);
     }
 }

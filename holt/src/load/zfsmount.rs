@@ -251,10 +251,13 @@ mod tests {
             (&["-r", "rpool", "/a//"], req(true, "rpool", "/a")),
             // Names all the same.
             (
-                &["a-/b", "/.a/..b/c./@"],
-                req(false, "a-/b", "/.a/..b/c./@"),
+                &[".a-/b", "/.a/..b/c./@"],
+                req(false, ".a-/b", "/.a/..b/c./@"),
             ),
-            (&["-r", "a b", "/a b/..."], req(true, "a b", "/a b/...")),
+            (
+                &["-r", " a b /", "/a b/.../ c "],
+                req(true, " a b /", "/a b/.../ c "),
+            ),
         ] {
             assert_eq!(parse_args(&args(a)), Ok(want), "{a:?}");
         }
@@ -274,6 +277,7 @@ mod tests {
             &["-r", BE, AT, "x"],
             &["-r", "-r", BE, AT],
             &["-x", BE, AT],
+            &["-rx", BE, AT],
             &[BE, "-r", AT],
             &[BE, AT, "-r"],
             &["-r", "\0"],
@@ -298,7 +302,7 @@ mod tests {
         // Then the directory, shown as it was given.
         for dir in [
             "/", "//", "", "a/b", " /a", "/a/../b", "/a/./b/", "/a//b", "//a", "/a/..", "/..",
-            "/.\t/./",
+            "/.\t/./", "/a/b/..",
         ] {
             let want = format!(
                 "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{usage}"
@@ -309,8 +313,8 @@ mod tests {
 
     /// /etc/mnttab of a machine booted from openindiana-1, with a BE mounted
     /// for a backup, one by beadm and one read-write; then a mount on top of
-    /// another, a dataset mounted twice, and options and a type that are
-    /// nearly those looked for.
+    /// another, a dataset mounted twice, and options, a type and a directory
+    /// that are nearly those looked for.
     const MNTTAB: &str = "\
 rpool/ROOT/openindiana-1\t/\tzfs\tdev=4010002\t0
 swap\t/var/run\ttmpfs\txattr,dev=8900003\t0
@@ -321,8 +325,9 @@ tank/under\t/top\tzfs\trw\t0
 tank/over\t/top\tzfs\txattr,ro\t0
 tank/twice\t/t1\tzfs\trw\t0
 tank/twice\t/t2\tzfs\tro\t0
-tank/near\t/near\tzfs\trox,xrw,xro,rwx,ro=x,rw=x\t0
-tank/lofs\t/lofs\tlofs\trw\t0
+tank/near\t/near\tzfs\trox,xrw,xro,rwx,ro=x,rw=x, ro,rw \t0
+tank/zfsx\t/zfsx\tzfsx\trw\t0
+tank/slash\t/slash/\tzfs\trw\t0
 ";
 
     #[test]
@@ -333,6 +338,8 @@ tank/lofs\t/lofs\tlofs\trw\t0
             "rw rpool/ROOT/new /be: to do",
             "ro rpool/ROOT /var/run/new: to do",
             "ro rpool/ROOT/old/var /mnt/old/var: to do",
+            "rw tank/new /TOP: to do",
+            "rw tank/new /slash: to do",
             // A second run.
             "ro rpool/ROOT/oi-2026:11:14 /be/oi-2026:11:14: done",
             "rw rpool/ROOT/rw /be/rw: done",
@@ -349,13 +356,13 @@ tank/lofs\t/lofs\tlofs\trw\t0
             // Elsewhere: the first place is named, and only zfs counts.
             "ro rpool/ROOT/old /be/old: rpool/ROOT/old is mounted at /mnt/old already",
             "rw tank/twice /t3: tank/twice is mounted at /t1 already",
-            "ro tank/lofs /new: to do",
+            "ro tank/zfsx /new: to do",
             // Something else at DIR, which goes before the dataset elsewhere.
             "ro rpool/ROOT/new /be/oi-2026:11:14: rpool/ROOT/oi-2026:11:14 (zfs) is mounted at /be/oi-2026:11:14 already",
             "ro rpool/ROOT/new /var/run: swap (tmpfs) is mounted at /var/run already",
             "ro rpool/ROOT/old /var/run: swap (tmpfs) is mounted at /var/run already",
             "rw tank/under /top: tank/over (zfs) is mounted at /top already",
-            "rw tank/lofs /lofs: tank/lofs (lofs) is mounted at /lofs already",
+            "rw tank/zfsx /zfsx: tank/zfsx (zfsx) is mounted at /zfsx already",
         ] {
             let (mount, want) = row.split_once(": ").unwrap();
             let [kind, dataset, dir] = mount.split(' ').collect::<Vec<_>>()[..] else {

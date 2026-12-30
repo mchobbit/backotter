@@ -158,66 +158,79 @@ pub(crate) fn parse_cryptsetup(text: &str) -> Cryptsetup {
     (containers, unread, default_key_type)
 }
 
-/// `boot.initramfs.ugrd`: the configuration's path, its containers in
-/// crypttab's shape (plus `uuid`, `partuuid`, `path`, `include_key`,
-/// `key_type`, `header_file` and `key_present`: the key file was there
-/// when the dump was made), and `unread_lines`.  None without the file.
+/// `boot.initramfs.ugrd`: the configuration's path, its containers
+/// (`container`), and `unread_lines`.  None without the file.
 pub(super) fn json(sys: &Sys) -> Option<Value> {
+    // autorewritten
     let text = sys.read(UGRD_CONFIG)?;
-    let (tables, unread, default_key_type) = parse_cryptsetup(&text);
-    let containers: Vec<Value> = tables
+    let (containers, unread, default_key_type) = parse_cryptsetup(&text);
+    let containers: Vec<Value> = containers
         .iter()
-        .map(|(name, kv)| {
-            let get = |k: &str| kv.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-            let device = get("uuid")
-                .map(|u| format!("UUID={u}"))
-                .or_else(|| get("partuuid").map(|u| format!("PARTUUID={u}")))
-                .or_else(|| get("path"));
-            let include = get("include_key").as_deref() == Some("true");
-            // Its own key_type, else the default; an empty one is none
-            // (ugrd tests it for truth).
-            let key_type = get("key_type")
-                .or_else(|| default_key_type.clone())
-                .filter(|t| !t.is_empty());
-            let header = get("header_file");
-            let key = get("key_file");
-            let crypttab_key = key.as_ref().map(|k| {
-                if header.is_some() {
-                    format!("{k}:ugrd-detached-header")
-                } else if key_type.is_some() {
-                    format!("{k}:ugrd-key-type")
-                } else if !include {
-                    format!("{k}:ugrd-not-in-image")
-                } else {
-                    k.clone()
-                }
-            });
-            let present = key
-                .as_ref()
-                .filter(|k| k.starts_with('/') && !k.starts_with("/dev/"))
-                .map(|k| sys.is_file(k));
-            Obj::new()
-                .set("name", name.as_str())
-                .set("device", device)
-                .set("key_file", crypttab_key)
-                .set("options", Vec::<String>::new())
-                .set("uuid", get("uuid"))
-                .set("partuuid", get("partuuid"))
-                .set("path", get("path"))
-                .set("include_key", include)
-                .set("key_type", key_type)
-                .set("header_file", header)
-                .set("key_present", present)
-                .build()
-        })
+        .map(|(name, settings)| container(sys, name, settings, default_key_type.as_deref()))
         .collect();
-    Some(
-        Obj::new()
-            .set("conf", UGRD_CONFIG)
-            .set("cryptsetup", containers)
-            .set("unread_lines", unread)
-            .build(),
-    )
+    let ugrd = Obj::new()
+        .set("conf", UGRD_CONFIG)
+        .set("cryptsetup", containers)
+        .set("unread_lines", unread);
+    Some(ugrd.build())
+}
+
+/// The container NAME in crypttab's shape, plus `uuid`, `partuuid`, `path`,
+/// `include_key`, `key_type`, `header_file` and `key_present`: whether the
+/// key file was there when the dump was made (null without a `key_file`, and
+/// for one that isn't an absolute path or is under /dev).
+fn container(
+    sys: &Sys,
+    name: &str,
+    settings: &[(String, String)],
+    default_key_type: Option<&str>,
+) -> Value {
+    // autorewritten
+    // The last one, if a setting is there twice.
+    let get = |key: &str| {
+        let found = settings.iter().rev().find(|(k, _)| k == key);
+        found.map(|(_, value)| value.as_str())
+    };
+    let (uuid, partuuid, path) = (get("uuid"), get("partuuid"), get("path"));
+    let device = uuid
+        .map(|u| format!("UUID={u}"))
+        .or_else(|| partuuid.map(|u| format!("PARTUUID={u}")))
+        .or_else(|| path.map(str::to_string));
+    let key_file = get("key_file");
+    let include_key = get("include_key") == Some("true");
+    // Its own key_type, else the default; an empty one is none (ugrd tests
+    // it for truth).
+    let key_type = get("key_type")
+        .or(default_key_type)
+        .filter(|t| !t.is_empty());
+    let header_file = get("header_file");
+    // Why the key file's bytes make no keyslot, as the module's doc has it;
+    // empty where they make one.
+    let suffix = if header_file.is_some() {
+        ":ugrd-detached-header"
+    } else if key_type.is_some() {
+        ":ugrd-key-type"
+    } else if !include_key {
+        ":ugrd-not-in-image"
+    } else {
+        ""
+    };
+    let key_present = key_file
+        .filter(|k| k.starts_with('/') && !k.starts_with("/dev/"))
+        .map(|k| sys.is_file(k));
+    Obj::new()
+        .set("name", name)
+        .set("device", device)
+        .set("key_file", key_file.map(|k| format!("{k}{suffix}")))
+        .set("options", Vec::<String>::new())
+        .set("uuid", uuid)
+        .set("partuuid", partuuid)
+        .set("path", path)
+        .set("include_key", include_key)
+        .set("key_type", key_type)
+        .set("header_file", header_file)
+        .set("key_present", key_present)
+        .build()
 }
 
 #[cfg(test)]

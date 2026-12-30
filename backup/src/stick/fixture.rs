@@ -716,3 +716,386 @@ impl Media for Fixture {
         Ok(NEW_ID.into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::StickKind::{Fixed, Loop, Removable, Usb};
+    use super::*;
+    use bko_holt::json::parse;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    const P3: &str = "/dev/sdc3";
+    const STICK_JSON: &str = "backotter/stick.json";
+    /// A new stick's `stick.json`.
+    const NO_ID: &str = "{\n  \"format\": \"backotter-stick\",\n  \"schema\": 1,\n  \"image_id\": \"6f1c2c1e-5b0e-4a51-9d8e-2a3c8f4e7b10\",\n  \"stick_id\": null\n}\n";
+
+    fn stick(kind: StickKind) -> Fixture {
+        Fixture::with_stick("sdc", kind)
+    }
+
+    /// The bytes DEV holds.
+    fn device(fx: &Fixture, dev: &str) -> Vec<u8> {
+        std::fs::read(fx.tree.p(dev)).unwrap()
+    }
+
+    /// The image of a config partition with SERIAL and LABEL that holds what
+    /// a new stick does, TEXT its `stick.json` (none when None).
+    fn image(serial: u32, label: &str, text: Option<&str>) -> Vec<u8> {
+        let settings = bko_holt::stick::sample::SETTINGS_SHIPPED;
+        let mut own = vec![dir("machines", vec![]), file("settings.json", settings)];
+        own.extend(text.map(|text| file("stick.json", text)));
+        let root = [file("README.txt", "BackOtter\n"), dir("backotter", own)];
+        fat16(32768, serial, label, &root)
+    }
+
+    /// What is under FOLDER, called PATH: a line for each folder that holds
+    /// a file, a link or an empty folder (`PATH: NAME=CONTENT NAME->TO NAME/`),
+    /// a device's content by its size.
+    fn listing(folder: &Path, path: &str) -> Vec<String> {
+        // autorewritten
+        let (mut here, mut lines) = (Vec::new(), Vec::new());
+        for e in std::fs::read_dir(folder).unwrap() {
+            let at = e.unwrap().path();
+            let name = at.file_name().unwrap().to_str().unwrap();
+            if let Ok(to) = std::fs::read_link(&at) {
+                here.push(format!("{name}->{}", to.display()));
+            } else if at.is_file() {
+                let content = std::fs::read(&at).unwrap();
+                here.push(match content.len() {
+                    0..1000 => format!("{name}={:?}", String::from_utf8(content).unwrap()),
+                    n => format!("{name}={n} bytes"),
+                });
+            } else {
+                let below = listing(&at, &format!("{path}/{name}"));
+                if below.is_empty() {
+                    here.push(format!("{name}/"));
+                }
+                lines.extend(below);
+            }
+        }
+        if !here.is_empty() {
+            here.sort();
+            lines.push(format!("{path}: {}", here.join(" ")));
+        }
+        lines.sort();
+        lines
+    }
+
+    /// The lines of FX's tree that CHANGE made new.
+    fn new_lines(fx: &mut Fixture, change: impl FnOnce(&mut Fixture)) -> Vec<String> {
+        let before = listing(fx.tree.root(), "");
+        change(fx);
+        let mut after = listing(fx.tree.root(), "");
+        after.retain(|line| !before.contains(line));
+        after
+    }
+
+    /// What F panics with.
+    fn panic_text<T>(f: impl FnOnce() -> T) -> String {
+        let e = catch_unwind(AssertUnwindSafe(f)).err().expect("no panic");
+        let text = e.downcast_ref::<&str>().map(ToString::to_string);
+        text.unwrap_or_else(|| e.downcast_ref::<String>().unwrap().clone())
+    }
+
+    #[test]
+    fn the_marker_and_system_json() {
+        // autorewritten
+        let added = "  \"platform\": \"linux\",\n  \"kernel\": \"7.0.0-30-generic\",\n  \
+                     \"zfs\": {\"version\": \"2.4.1\", \
+                     \"features\": [\"encryption\", \"draid\"]},\n";
+        assert!(marker().contains(added) && parse(&marker()).is_ok());
+        let layout = ", \"layout\": {\"format\": \"bko-holt\", \"schema\": 1, \"pad\": \"xxx\"}";
+        assert_eq!(layout_of(3), layout);
+        let text = system(7, layout);
+        assert!(text.ends_with(&format!("{layout}}}")));
+        let doc = parse(&text).unwrap();
+        assert_eq!(doc.get_u64("sequence"), Some(7));
+        let of = |key| doc.at(&["machine", key]).and_then(|v| v.as_str());
+        assert_eq!(of("install_id"), Some(LOVELACE));
+        assert_eq!(of("hostname"), Some("lovelace"));
+    }
+
+    #[test]
+    fn the_machine_with_a_stick_of_each_kind() {
+        // autorewritten
+        let system = [
+            r#"/dev: nvme0n1=4096 bytes nvme0n1p1=2048 bytes sdc1=34816 bytes sdc3=16777216 bytes sdc="""#,
+            r#"/proc/self: mountinfo="22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n""#,
+            r#"/proc: swaps="Filename\tType\tSize\tUsed\tPriority\n""#,
+            r#"/sys/block/nvme0n1/device: model="Samsung SSD 990 PRO 1TB\n""#,
+            r#"/sys/block/nvme0n1/nvme0n1p1: dev="259:1\n" holders/ partition="1\n" size="4\n""#,
+            r#"/sys/block/nvme0n1/queue: logical_block_size="512\n" physical_block_size="512\n" rotational="0\n""#,
+            r#"/sys/block/nvme0n1: dev="259:0\n" holders/ removable="0\n" ro="0\n" size="8\n" slaves/"#,
+        ];
+        let mut iso = vec![0; 34816];
+        let mut sticks = Vec::new();
+        for kind in [Usb, Removable, Fixed, Loop] {
+            let mut fx = stick(kind);
+            assert!(device(&fx, P3) == image(0x3f2a_9c71, "BACKOTTER", Some(NO_ID)));
+            iso[32769..32774].copy_from_slice(if kind == Usb { &[0; 5] } else { b"CD001" });
+            assert!(device(&fx, "/dev/sdc1") == iso, "{kind:?}");
+            assert_eq!(fx.marker("/dev/sdc1"), Ok(Some(marker())));
+            let (common, own): (Vec<_>, Vec<_>) = listing(fx.tree.root(), "")
+                .into_iter()
+                .partition(|line| system.contains(&line.as_str()));
+            assert_eq!(common, system);
+            sticks.extend(own.iter().map(|line| format!("{kind:?} {line}")));
+        }
+        assert_eq!(
+            sticks,
+            [
+                r#"Usb /run/udev/data: b8:32="E:ID_SERIAL_SHORT=AA0001\n" b8:33="E:ID_FS_TYPE=iso9660\n""#,
+                r"Usb /sys/block: sdc->../devices/pci0000:00/0000:00:14.0/usb2/2-32/2-32:1.0/host6/target6:0:0/6:0:0:0/block/sdc",
+                r#"Usb /sys/devices/pci0000:00/0000:00:14.0/usb2/2-32/2-32:1.0/host6/target6:0:0/6:0:0:0/block/sdc/device: model="Cruzer Blade    \n""#,
+                r#"Usb /sys/devices/pci0000:00/0000:00:14.0/usb2/2-32/2-32:1.0/host6/target6:0:0/6:0:0:0/block/sdc/sdc1: dev="8:33\n" holders/ partition="1\n" size="2048\n""#,
+                r#"Usb /sys/devices/pci0000:00/0000:00:14.0/usb2/2-32/2-32:1.0/host6/target6:0:0/6:0:0:0/block/sdc/sdc2: dev="8:34\n" holders/ partition="2\n" size="1024\n""#,
+                r#"Usb /sys/devices/pci0000:00/0000:00:14.0/usb2/2-32/2-32:1.0/host6/target6:0:0/6:0:0:0/block/sdc/sdc3: dev="8:35\n" holders/ partition="3\n" size="32768\n""#,
+                r#"Usb /sys/devices/pci0000:00/0000:00:14.0/usb2/2-32/2-32:1.0/host6/target6:0:0/6:0:0:0/block/sdc: dev="8:32\n" holders/ removable="0\n" size="36928\n""#,
+                r#"Removable /run/udev/data: b8:32="E:ID_SERIAL_SHORT=AA0001\n""#,
+                r#"Removable /sys/block/sdc/device: model="Cruzer Blade    \n""#,
+                r#"Removable /sys/block/sdc/sdc1: dev="8:33\n" holders/ partition="1\n" size="2048\n""#,
+                r#"Removable /sys/block/sdc/sdc2: dev="8:34\n" holders/ partition="2\n" size="1024\n""#,
+                r#"Removable /sys/block/sdc/sdc3: dev="8:35\n" holders/ partition="3\n" size="32768\n""#,
+                r#"Removable /sys/block/sdc: dev="8:32\n" holders/ removable="1\n" size="36928\n""#,
+                r#"Fixed /run/udev/data: b8:32="E:ID_SERIAL_SHORT=AA0001\n""#,
+                r#"Fixed /sys/block/sdc/device: model="Cruzer Blade    \n""#,
+                r#"Fixed /sys/block/sdc/sdc1: dev="8:33\n" holders/ partition="1\n" size="2048\n""#,
+                r#"Fixed /sys/block/sdc/sdc2: dev="8:34\n" holders/ partition="2\n" size="1024\n""#,
+                r#"Fixed /sys/block/sdc/sdc3: dev="8:35\n" holders/ partition="3\n" size="32768\n""#,
+                r#"Fixed /sys/block/sdc: dev="8:32\n" holders/ removable="0\n" size="36928\n""#,
+                r#"Loop /sys/block/sdc/sdc1: dev="7:33\n" holders/ partition="1\n" size="2048\n""#,
+                r#"Loop /sys/block/sdc/sdc2: dev="7:34\n" holders/ partition="2\n" size="1024\n""#,
+                r#"Loop /sys/block/sdc/sdc3: dev="7:35\n" holders/ partition="3\n" size="32768\n""#,
+                r#"Loop /sys/block/sdc: dev="7:32\n" holders/ removable="0\n" size="36928\n""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_stick() {
+        // autorewritten
+        let mut fx = stick(Removable);
+        let new = new_lines(&mut fx, |fx| {
+            fx.add_stick("mmcblk0", Removable, Some(STICK_B));
+        });
+        for line in [
+            r#"/run/udev/data: b8:32="E:ID_SERIAL_SHORT=AA0001\n" b8:48="E:ID_SERIAL_SHORT=BB0001\n""#,
+            r#"/sys/block/mmcblk0/mmcblk0p3: dev="8:51\n" holders/ partition="3\n" size="32768\n""#,
+        ] {
+            assert!(new.iter().any(|l| l == line), "{line}: {new:#?}");
+        }
+        let stick_json = NO_ID.replace("null", "\"9d8c7b6a-0000-4000-8000-000000000002\"");
+        assert!(device(&fx, "/dev/mmcblk0p3") == image(SERIAL, LABEL, Some(&stick_json)));
+        let text = panic_text(|| fx.the_stick());
+        assert!(text.starts_with("no one stick: Several(["), "{text}");
+    }
+
+    #[test]
+    fn a_disk_in_use() {
+        // autorewritten
+        use Busy::{Claimed, Holder, Mounted, Own, Swap, SystemMounted, Zfs};
+        let mut shows = Vec::new();
+        for how in [Mounted, Own, SystemMounted, Holder, Swap, Zfs, Claimed] {
+            let mut fx = stick(Removable);
+            let new = new_lines(&mut fx, |fx| fx.busy("sdc", how));
+            shows.extend(new.iter().map(|line| format!("{how:?} {line}")));
+            let refused = fx.claim(P3, "8:35").err();
+            let why = (how == Claimed).then_some("is in use: mounted or held");
+            assert_eq!(refused.as_deref(), why, "{how:?}");
+            assert_eq!(fx.claim("/dev/sdc1", "8:33"), Ok(()));
+            assert_eq!(fx.claims, [P3, "/dev/sdc1"]);
+        }
+        assert_eq!(
+            shows,
+            [
+                r#"Mounted /proc/self: mountinfo="22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n40 22 8:35 / /media/m/BACKOTTER rw - vfat /dev/sdc3 rw\n""#,
+                r#"Own /proc/self: mountinfo="22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n40 22 8:35 / /run/bko-backup/stick rw - vfat /dev/sdc3 rw\n""#,
+                r#"SystemMounted /proc/1: mountinfo="612 29 8:35 / /media/m/BACKOTTER rw,nosuid,nodev - vfat /dev/sdc3 rw\n""#,
+                r"Holder /sys/block/sdc/sdc3/holders: dm-3/",
+                r#"Holder /sys/block/sdc/sdc3: dev="8:35\n" partition="3\n" size="32768\n""#,
+                r#"Swap /proc: swaps="Filename\tType\tSize\tUsed\tPriority\n/dev/sdc2\tpartition\t524284\t0\t-2\n""#,
+                r#"Zfs /run/udev/data: b8:32="E:ID_SERIAL_SHORT=AA0001\n" b8:34="E:ID_FS_TYPE=zfs_member\n""#,
+            ]
+        );
+        // A use is added to those the system's table has.
+        let mut fx = stick(Usb);
+        fx.busy("sdc", SystemMounted);
+        fx.busy("sdc", SystemMounted);
+        let table = String::from_utf8(device(&fx, "/proc/1/mountinfo")).unwrap();
+        assert_eq!(table.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_config_partition_unlike_the_images() {
+        // autorewritten
+        let other = NO_ID.replace(IMAGE_ID, BABBAGE);
+        for (bad, want) in [
+            (BadFat::Serial, image(0x1234_5678, LABEL, Some(NO_ID))),
+            (BadFat::Label, image(SERIAL, "NO NAME", Some(NO_ID))),
+            (BadFat::NoStickJson, image(SERIAL, LABEL, None)),
+            (BadFat::OtherImage, image(SERIAL, LABEL, Some(&other))),
+            (BadFat::NotFat, vec![0; 4096]),
+        ] {
+            let mut fx = stick(Usb);
+            fx.bad_fat("sdc", bad);
+            assert!(device(&fx, P3) == want, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_config_partitions_life() {
+        // autorewritten
+        let mut fx = stick(Usb);
+        let made = device(&fx, P3);
+        let at = fx.mount(P3, true).unwrap();
+        assert_eq!((fx.mounted(), fx.free(&at)), (Some(P3), Some(200 << 20)));
+        std::fs::write(at.join("new"), "written").unwrap();
+        assert!(device(&fx, P3) == made, "packed before the unmount");
+        // The closure sees the image packed, and can still make it fail.
+        fx.after_unmount = Some(Box::new(|fx| {
+            assert_eq!(fx.files("sdc")["new"], b"written");
+            assert_eq!(fx.mounted(), None);
+            fx.unmount_fails = true;
+        }));
+        assert_eq!(fx.unmount(), Err("umount: target is busy".into()));
+        assert!(fx.after_unmount.is_none());
+
+        // SERIAL is no number: the files are gone, the image is as it was.
+        let packed = device(&fx, P3);
+        let bad = fx.mkfs(P3, "NEW", "3F2A-9C71");
+        assert_eq!(bad, Err("invalid digit found in string".into()));
+        assert!(!at.exists() && device(&fx, P3) == packed);
+        // So are its serial and label, when it is made again.
+        fx.put("sdc", "a", b"");
+        fx.remove("sdc", "a");
+        assert!(device(&fx, P3) == fat16(32768, SERIAL, LABEL, &[]));
+
+        // What was no FAT is one again, and empty.
+        fx.bad_fat("sdc", BadFat::NotFat);
+        assert_eq!(fx.mkfs(P3, "NEW", "0000BEEF"), Ok(()));
+        assert!(device(&fx, P3) == fat16(32768, 0xbeef, "NEW", &[]));
+        let at = fx.mount(P3, false).unwrap();
+        assert!(listing(&at, "").is_empty());
+        assert_eq!(fx.mounts(), ["/dev/sdc3 rw", "/dev/sdc3 ro"]);
+        let made = ["/dev/sdc3 NEW 3F2A-9C71", "/dev/sdc3 NEW 0000BEEF"];
+        assert_eq!(fx.mkfs_log, made);
+    }
+
+    #[test]
+    fn what_is_asked_of_the_machine() {
+        // autorewritten
+        let mut fx = stick(Usb);
+        assert_eq!(fx.fsck, (0, 0));
+        fx.fsck = (1, 4);
+        assert_eq!((fx.fsck(P3, false), fx.fsck(P3, true)), (Ok(4), Ok(1)));
+        assert_eq!(fx.fsck_log, ["-n /dev/sdc3", "-a /dev/sdc3"]);
+
+        fx.marker_text("/dev/sdc1", "other");
+        assert_eq!(fx.marker("/dev/sdc1"), Ok(Some("other".into())));
+        fx.no_marker("/dev/sdc1");
+        assert_eq!(fx.marker("/dev/sdc1"), Ok(None));
+        assert_eq!(fx.marker("/dev/sdx1"), Ok(None));
+        assert_eq!(fx.markers_read(), ["/dev/sdc1", "/dev/sdc1", "/dev/sdx1"]);
+
+        assert_eq!((fx.new_uuid(), fx.uuids_made()), (Ok(NEW_ID.into()), 1));
+
+        // The closure comes after the prompt and before the answer, once.
+        fx.at_confirm = Some(Box::new(|fx| fx.yes = fx.asked == ["Sure?"]));
+        assert!(fx.confirm("Sure?"));
+        fx.yes = false;
+        assert!(!fx.confirm("Again?"));
+        assert_eq!(fx.asked, ["Sure?", "Again?"]);
+    }
+
+    #[test]
+    fn the_steps_of_a_stick_json_write() {
+        // autorewritten
+        use StickJsonStep::{New, Rename};
+        let mut fx = stick(Usb);
+        fx.stick_json_fails = Some((Rename, std::io::ErrorKind::StorageFull));
+        let at = fx.mount(P3, true).unwrap();
+        let first = fx.files("sdc");
+        assert!(fx.stick_json_step(New).is_ok());
+        std::fs::write(at.join("backotter/new"), "new").unwrap();
+        for _ in 0..2 {
+            let e = fx.stick_json_step(Rename).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        }
+        let mut then = first.clone();
+        then.insert("backotter/new".into(), b"new".to_vec());
+        let want = [(New, first), (Rename, then.clone()), (Rename, then)];
+        assert!(fx.stick_json_steps == want);
+    }
+
+    #[test]
+    fn a_test_changes_the_stick() {
+        // autorewritten
+        let mut fx = stick(Removable);
+        for (id, text) in [
+            (Some(NEW_ID), format!("\"{NEW_ID}\"")),
+            (None, "null".into()),
+        ] {
+            fx.set_stick_id("sdc", id);
+            let want = NO_ID.replace("null", &text);
+            assert_eq!(fx.files("sdc")[STICK_JSON], want.as_bytes());
+            assert_eq!(fx.the_stick().stick_id.as_deref(), id);
+        }
+
+        fx.put("sdc", "a/b/c", b"1");
+        fx.put("sdc", "d", b"2");
+        fx.remove("sdc", "a/b");
+        fx.remove("sdc", "README.txt");
+        let names: Vec<_> = fx.files("sdc").into_keys().collect();
+        assert_eq!(names, ["backotter/settings.json", STICK_JSON, "d"]);
+
+        // Folders left empty stay.
+        let files = BTreeMap::from([("d".into(), vec![3; 5000]), ("e/f/g".into(), vec![b'4'])]);
+        fx.set_files("sdc", &files);
+        assert_eq!(fx.files("sdc"), files);
+        let left = [
+            "/backotter: machines/",
+            r#"/e/f: g="4""#,
+            ": a/ d=5000 bytes",
+        ];
+        assert_eq!(listing(&fx.mount(P3, false).unwrap(), ""), left);
+
+        let new = new_lines(&mut fx, |fx| {
+            fx.set_serial("sdc", "ZZ9999");
+            fx.resize_config_partition("sdc", 5);
+        });
+        assert_eq!(
+            new,
+            [
+                r#"/run/udev/data: b8:32="E:ID_SERIAL_SHORT=ZZ9999\n""#,
+                r#"/sys/block/sdc/sdc3: dev="8:35\n" holders/ partition="3\n" size="5\n""#,
+            ]
+        );
+        fx.drop_config_partition("sdc");
+        assert!(!fx.tree.p("/sys/block/sdc/sdc3").exists() && fx.tree.p(P3).exists());
+    }
+
+    #[test]
+    fn what_fails_and_how() {
+        // autorewritten
+        let mut fx = stick(Usb);
+        assert_eq!(fx.unmount(), Err("nothing mounted".into()));
+        let e = fx.mount("/dev/sdc2", true).unwrap_err();
+        assert_eq!(e, "/dev/sdc2: no such partition");
+        let e = fx.mkfs("/dev/sdc2", "A", "1").unwrap_err();
+        assert_eq!((e.as_str(), fx.mkfs_log.len()), ("no such partition", 1));
+        let text = panic_text(|| fx.stick_json_step(StickJsonStep::New));
+        assert_eq!(text, "written while mounted");
+
+        fx.bad_fat("sdc", BadFat::NotFat);
+        let e = fx.mount(P3, true).unwrap_err();
+        assert_eq!(e, "/dev/sdc3: wrong fs type, bad superblock");
+        assert_eq!((fx.mounted(), fx.mounts().len()), (None, 0));
+        let text = panic_text(|| fx.the_stick());
+        assert!(text.starts_with("no one stick: None Finding {"), "{text}");
+        assert_eq!(fx.the_stick_at(Level::Repair).config_dev, P3);
+
+        assert_eq!(fx.mkfs(P3, LABEL, "3F2A9C71"), Ok(()));
+        fx.mount(P3, true).unwrap();
+        assert_eq!(panic_text(|| fx.mount(P3, true)), "one mount at a time");
+    }
+}

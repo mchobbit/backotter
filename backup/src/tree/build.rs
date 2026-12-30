@@ -1,9 +1,10 @@
 //! The tree itself (docs/design/bko-backup.md, Run step 8), in the tool's
 //! mount namespace (`ns::enter` first: every mount here is the tool's
 //! alone and goes with it): each entry, parents first, bound read-only,
-//! non-recursively, at `T/PATH`, from its live mount point or from the
-//! read-only mount its hint makes (`HINT_DIR/N`); `release` takes it all
-//! away again.
+//! non-recursively, at `T/PATH`, from its live mount point, from the
+//! read-only mount the run made of its snapshot or live subvolume (a
+//! `View`), or from the one its hint makes (`HINT_DIR/N`); `release` takes
+//! it all away again.
 //!
 //! Nothing is reached by a path a link could redirect.  The way to
 //! `T/PATH` is walked one component at a time, each held `O_PATH |
@@ -22,11 +23,11 @@
 //! staged.  It may hold only directories on its source (none at all, or
 //! empty ones such as the `run/lock` of Void's root file system tarball,
 //! up to `STAGE_DIRS_MAX` of them); a tmpfs is mounted over it in the
-//! tree, those directories made again in it, then the missing ones (0755,
-//! root), and the directory's own metadata and each copied one's (mode,
-//! owner, times, extended attributes, the security label and ACLs among
-//! them, inode flags) put on them once the tree is whole
-//! (`load/rootmeta.rs`'s `apply`, as a restore puts a snapshot's root
+//! tree, those directories made again in it, then the missing ones (0755
+//! under the umask 022, root), and the directory's own metadata and each
+//! copied one's (mode, owner, times, extended attributes, the security
+//! label and ACLs among them, inode flags) put on them once the tree is
+//! whole (`load/rootmeta.rs`'s `apply`, as a restore puts a snapshot's root
 //! back), so the snapshot's nodes for them are the source's.  A staged
 //! directory that holds anything else (a file, a link, a device) is
 //! refused (exit 3).
@@ -49,6 +50,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+// open(2)'s flags; Arm has its own numbers for two of them.
 const O_PATH: i32 = 0o10_000_000;
 #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 const O_NOFOLLOW: i32 = 0o100_000;
@@ -112,6 +114,137 @@ struct Staged {
     dirs: Vec<(String, bko_holt::json::Value)>,
 }
 
+/// The tree, built.
+#[derive(Debug)]
+pub struct Tree {
+    pub dir: PathBuf,
+    pub built: Vec<Built>,
+    /// Every staged directory, by its path in the snapshot.
+    pub staged: Vec<String>,
+    hints: Vec<PathBuf>,
+    stages: Vec<Staged>,
+    released: bool,
+}
+
+fn failed(e: impl Into<String>) -> Stop {
+    Stop::new(Exit::Failed, "tree", e)
+}
+
+fn refused(code: &'static str, e: impl Into<String>) -> Stop {
+    Stop::new(Exit::Refused, code, e)
+}
+
+/// The mount table of this thread's namespace (/proc/self is the
+/// thread-group leader's).
+fn mount_table() -> Result<Vec<Mount>, Stop> {
+    crate::ns::read_lossy("/proc/thread-self/mountinfo")
+        .map(|t| bko_holt::mounts::parse_mountinfo(&t))
+        .map_err(|e| failed(format!("/proc/thread-self/mountinfo: {e}")))
+}
+
+/// The mount on top at exactly TARGET.
+fn top_at<'a>(mounts: &'a [Mount], target: &str) -> Option<&'a Mount> {
+    mounts.iter().rev().find(|m| m.target == target)
+}
+
+/// Whether O is one of OPTIONS (`ro,nosuid`), whole.
+fn has_opt(options: &str, o: &str) -> bool {
+    options.split(',').any(|x| x == o)
+}
+
+/// A path to what F holds, whatever is mounted over it or renamed since.
+fn fd_path(f: &File) -> String {
+    format!("/proc/self/fd/{}", f.as_raw_fd())
+}
+
+/// P held `O_PATH | O_NOFOLLOW` (FLAGS added), so a link is held itself;
+/// None when nothing is there.
+fn hold(p: &str, flags: i32) -> std::io::Result<Option<File>> {
+    // autoreviewed: original kept
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_NOFOLLOW | flags)
+        .open(p)
+    {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `1 entry`, `N entries`.
+fn entries(n: usize) -> String {
+    if n == 1 {
+        "1 entry".into()
+    } else {
+        format!("{n} entries")
+    }
+}
+
+fn path_str(p: &Path) -> Result<String, Stop> {
+    p.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| failed(format!("{} isn't UTF-8", p.display())))
+}
+
+/// D and its missing parents made, mode 0700; one that is there already
+/// keeps its mode.  D itself must be a directory, not a link to one (a
+/// parent may be a link).
+fn make_dir_700(d: &Path) -> Result<(), Stop> {
+    // autorewritten
+    use std::os::unix::fs::DirBuilderExt;
+    let shown = d.display();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(d)
+        .map_err(|e| failed(format!("can't make {shown}: {e}")))?;
+    // A link to a directory was good enough for `create`.
+    let m = std::fs::symlink_metadata(d).map_err(|e| failed(format!("{shown}: {e}")))?;
+    if m.is_dir() {
+        Ok(())
+    } else {
+        Err(failed(format!("{shown} isn't a directory")))
+    }
+}
+
+/// The walk from DIR (held) down COMPONENTS: the deepest directory there
+/// is, and how many components were found.
+///
+/// # Errors
+///
+/// A component is a link or not a directory (refused), or can't be read.
+fn walk(dir: File, comps: &[&str], shown: &str) -> Result<(File, usize), Stop> {
+    let mut cur = dir;
+    for (i, c) in comps.iter().enumerate() {
+        let p = format!("{}/{c}", fd_path(&cur));
+        match hold(&p, 0) {
+            Ok(Some(f)) => {
+                let m = f.metadata().map_err(|e| failed(format!("{shown}: {e}")))?;
+                let at = comps[..=i].join("/");
+                if m.file_type().is_symlink() {
+                    return Err(refused(
+                        "tree_link",
+                        format!(
+                            "/{at} is a symbolic link on the way to {shown} in the tree: refused, as a link could lead a mount elsewhere"
+                        ),
+                    ));
+                }
+                if !m.is_dir() {
+                    return Err(refused(
+                        "tree_link",
+                        format!("/{at} isn't a directory, on the way to {shown} in the tree"),
+                    ));
+                }
+                cur = f;
+            }
+            Ok(None) => return Ok((cur, i)),
+            Err(e) => return Err(failed(format!("{shown}: {e}"))),
+        }
+    }
+    Ok((cur, comps.len()))
+}
+
 /// The directories under DIR (held), parents first (`a`, `a/b`), each
 /// with its metadata; an error naming the first entry that isn't a
 /// directory, or saying there are more than `STAGE_DIRS_MAX`.
@@ -158,96 +291,6 @@ fn skeleton(dir: &File, shown: &str) -> Result<Vec<(String, bko_holt::json::Valu
         todo.extend(subs.into_iter().rev());
     }
     Ok(out)
-}
-
-/// The tree, built.
-#[derive(Debug)]
-pub struct Tree {
-    pub dir: PathBuf,
-    pub built: Vec<Built>,
-    /// Every staged directory, by its path in the snapshot.
-    pub staged: Vec<String>,
-    hints: Vec<PathBuf>,
-    stages: Vec<Staged>,
-    released: bool,
-}
-
-fn failed(e: impl Into<String>) -> Stop {
-    Stop::new(Exit::Failed, "tree", e)
-}
-
-fn refused(code: &'static str, e: impl Into<String>) -> Stop {
-    Stop::new(Exit::Refused, code, e)
-}
-
-/// The mount table of this thread's namespace.
-fn mount_table() -> Result<Vec<Mount>, Stop> {
-    crate::ns::read_lossy("/proc/thread-self/mountinfo")
-        .map(|t| bko_holt::mounts::parse_mountinfo(&t))
-        .map_err(|e| failed(format!("/proc/thread-self/mountinfo: {e}")))
-}
-
-/// The mount on top at exactly TARGET.
-fn top_at<'a>(mounts: &'a [Mount], target: &str) -> Option<&'a Mount> {
-    mounts.iter().rev().find(|m| m.target == target)
-}
-
-fn has_opt(options: &str, o: &str) -> bool {
-    options.split(',').any(|x| x == o)
-}
-
-fn fd_path(f: &File) -> String {
-    format!("/proc/self/fd/{}", f.as_raw_fd())
-}
-
-/// P held `O_PATH | O_NOFOLLOW` (FLAGS added); None when nothing is there.
-fn hold(p: &str, flags: i32) -> std::io::Result<Option<File>> {
-    match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_PATH | O_NOFOLLOW | flags)
-        .open(p)
-    {
-        Ok(f) => Ok(Some(f)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// The walk from DIR (held) down COMPONENTS: the deepest directory there
-/// is, and how many components were found.
-///
-/// # Errors
-///
-/// A component is a link or not a directory (refused), or can't be read.
-fn walk(dir: File, comps: &[&str], shown: &str) -> Result<(File, usize), Stop> {
-    let mut cur = dir;
-    for (i, c) in comps.iter().enumerate() {
-        let p = format!("{}/{c}", fd_path(&cur));
-        match hold(&p, 0) {
-            Ok(Some(f)) => {
-                let m = f.metadata().map_err(|e| failed(format!("{shown}: {e}")))?;
-                let at = comps[..=i].join("/");
-                if m.file_type().is_symlink() {
-                    return Err(refused(
-                        "tree_link",
-                        format!(
-                            "/{at} is a symbolic link on the way to {shown} in the tree: refused, as a link could lead a mount elsewhere"
-                        ),
-                    ));
-                }
-                if !m.is_dir() {
-                    return Err(refused(
-                        "tree_link",
-                        format!("/{at} isn't a directory, on the way to {shown} in the tree"),
-                    ));
-                }
-                cur = f;
-            }
-            Ok(None) => return Ok((cur, i)),
-            Err(e) => return Err(failed(format!("{shown}: {e}"))),
-        }
-    }
-    Ok((cur, comps.len()))
 }
 
 impl Tree {
@@ -366,7 +409,9 @@ impl Tree {
         }
         self.finish_stages(say)
     }
+}
 
+impl Tree {
     /// E bound from SRC's mount (its top at its target) at TREE/PATH; how
     /// many entries the file system above has in its directory there,
     /// which the bind hides (as the running system's mount hides them).
@@ -545,7 +590,9 @@ impl Tree {
         }
         Ok(cur)
     }
+}
 
+impl Tree {
     /// Each staged directory's own metadata put on its tmpfs's root, once
     /// nothing more is made in it.
     fn finish_stages(&self, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
@@ -681,38 +728,6 @@ fn apply(p: &str, _: &bko_holt::load::rootmeta::RootMeta) -> bko_holt::load::roo
         failed: vec![format!("{p}: not on a 32-bit system")],
         ..Default::default()
     }
-}
-
-/// `1 entry`, `N entries`.
-fn entries(n: usize) -> String {
-    if n == 1 {
-        "1 entry".into()
-    } else {
-        format!("{n} entries")
-    }
-}
-
-fn path_str(p: &Path) -> Result<String, Stop> {
-    p.to_str()
-        .map(str::to_string)
-        .ok_or_else(|| failed(format!("{} isn't UTF-8", p.display())))
-}
-
-fn make_dir_700(d: &Path) -> Result<(), Stop> {
-    use std::os::unix::fs::DirBuilderExt;
-    match std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(d)
-    {
-        Ok(()) => {}
-        Err(e) => return Err(failed(format!("can't make {}: {e}", d.display()))),
-    }
-    let m = std::fs::symlink_metadata(d).map_err(|e| failed(format!("{}: {e}", d.display())))?;
-    if !m.is_dir() {
-        return Err(failed(format!("{} isn't a directory", d.display())));
-    }
-    Ok(())
 }
 
 /// The live mount SRC is the whole of E's file system: its root, a btrfs

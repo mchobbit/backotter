@@ -942,157 +942,295 @@ fn mapping_of<'a>(layout: &'a Layout, dev: &str) -> Option<&'a str> {
 }
 
 /// For each mount point --reformat could name, the types it could become
-/// and, per type, null or the refusal it would get: `reformat::work_out` as a
-/// trial.  With --reformat given, the trials are the dump's (`LAYOUT_TEXT`,
-/// as read), each with the run's other --reformat choices beside it, and
-/// `type` the dump's.  Empty where --reformat isn't built for the source,
-/// and for a layout that was edited by --reformat before it was given.
+/// (`reformat_choices`).  With --reformat given, those of the dump as read
+/// (`LAYOUT_TEXT`), so `type` is the dump's.  Empty for a layout that was
+/// edited by --reformat before it was given, and where `LAYOUT_TEXT` can't be
+/// read.
 fn reformat_json(layout: &Layout, layout_text: &str, opts: &Options) -> Value {
-    let dump;
-    let layout = if layout.v.get("load_reformat").is_some() && !opts.reformats.is_empty() {
-        match crate::json::parse(layout_text)
-            .ok()
-            .and_then(|j| Layout::from_json(j).ok())
-        {
-            Some(l) => {
-                dump = l;
-                &dump
-            }
-            None => return Value::Arr(Vec::new()),
-        }
-    } else {
-        layout
-    };
-    let v = &layout.v;
-    if v.get("load_reformat").is_some() || !reformat_possible(v) {
+    // autorewritten
+    let edited = |l: &Layout| l.v.get("load_reformat").is_some();
+    if !edited(layout) {
+        return Value::Arr(reformat_choices(layout, opts));
+    }
+    if opts.reformats.is_empty() {
         return Value::Arr(Vec::new());
     }
-    let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for e in layout.arr(&["storage", "fstab"]) {
-        let (Some(file), Some(r)) = (e.get_str("file"), e.get_str("resolves_to")) else {
+    let dump = crate::json::parse(layout_text)
+        .ok()
+        .and_then(|v| Layout::from_json(v).ok())
+        .filter(|dump| !edited(dump));
+    Value::Arr(dump.map_or_else(Vec::new, |dump| reformat_choices(&dump, opts)))
+}
+
+/// Each mount point of LAYOUT's fstab that --reformat could name, its type
+/// and, per other type, null or the refusal it would get (`reformat_refusal`).
+/// None where --reformat isn't built for the source.
+fn reformat_choices(layout: &Layout, opts: &Options) -> Vec<Value> {
+    // autorewritten
+    use super::reformat::TYPES;
+    if !reformat_possible(&layout.v) {
+        return Vec::new();
+    }
+    let mut choices = Vec::new();
+    let mut seen = Vec::new();
+    for entry in layout.arr(&["storage", "fstab"]) {
+        let (Some(mount), Some(dev)) = (entry.get_str("file"), entry.get_str("resolves_to")) else {
             continue;
         };
-        if !file.starts_with('/')
-            || e.get_str("type") == Some("swap")
-            || seen.iter().any(|m| m == file)
+        if !mount.starts_with('/') || entry.get_str("type") == Some("swap") || seen.contains(&mount)
         {
             continue;
         }
-        let Some(ty) = layout
-            .content(r)
-            .and_then(|c| c.get_str("type"))
-            .filter(|t| super::reformat::TYPES.contains(t))
-        else {
+        let fs = layout.content(dev).and_then(|c| c.get_str("type"));
+        let Some(fs) = fs.filter(|t| TYPES.contains(t)) else {
             continue;
         };
-        seen.push(file.to_string());
+        seen.push(mount);
         let mut to = Obj::new();
-        for other in super::reformat::TYPES.iter().filter(|t| **t != ty) {
-            let mut choices: Vec<(String, String)> = opts
-                .reformats
-                .iter()
-                .filter(|(m, _)| m != file)
-                .cloned()
-                .collect();
-            choices.push((file.to_string(), other.to_string()));
-            let trial = super::reformat::work_out(v, &choices);
-            // This mount's refusal (or one of the whole layout's), not
-            // another choice's.
-            let refusal = trial
-                .problems
-                .iter()
-                .find(|p| p.str_field("mount").is_none_or(|m| m == file))
-                .map(|p| {
-                    Obj::new()
-                        .set("code", p.code.as_str())
-                        .set("reason", p.str_field("reason").unwrap_or("other"))
-                        .set("text", p.text.as_str())
-                        .build()
-                });
-            to.put(other, refusal);
+        for other in TYPES.into_iter().filter(|t| *t != fs) {
+            to.put(other, reformat_refusal(layout, opts, mount, other));
         }
-        out.push(
+        choices.push(
             Obj::new()
-                .set("mount", file)
-                .set("type", ty)
+                .set("mount", mount)
+                .set("type", fs)
                 .set("to", to)
                 .build(),
         );
     }
-    Value::Arr(out)
+    choices
+}
+
+/// Why --reformat MOUNT=TO is refused, if it is: `reformat::work_out` as a
+/// trial, with the run's --reformat choices for the other mounts beside it.
+fn reformat_refusal(layout: &Layout, opts: &Options, mount: &str, to: &str) -> Option<Value> {
+    // autorewritten
+    let others = opts.reformats.iter().filter(|(m, _)| m != mount);
+    let this = (mount.to_string(), to.to_string());
+    let choices: Vec<(String, String)> = others.cloned().chain([this]).collect();
+    let trial = super::reformat::work_out(&layout.v, &choices);
+    // This mount's refusal (or one of the whole layout's), not another
+    // choice's.
+    let mut problems = trial.problems.iter();
+    let refusal = problems.find(|p| p.str_field("mount").is_none_or(|m| m == mount))?;
+    Some(
+        Obj::new()
+            .set("code", refusal.code.as_str())
+            .set("reason", refusal.str_field("reason").unwrap_or("other"))
+            .set("text", refusal.text.as_str())
+            .build(),
+    )
 }
 
 /// What --fit-largest or --fit makes of each disk (`Fit::report`'s
-/// figures); `pct` is the disk's own, "fill" or "fill-lv", `flag` the
-/// flag, and `lv` the logical volume fill-lv grew (null for any other).
+/// figures).
 fn fit_json(opts: &Options, fit: &super::fit::Fit) -> Value {
     if !opts.fitting() {
         return Value::Arr(Vec::new());
     }
-    let disks: Vec<Value> = fit
-        .disks
+    Value::Arr(fit.disks.iter().map(fitted_disk).collect())
+}
+
+/// One disk's fit: `pct` is the disk's own, "fill" or "fill-lv", `flag` the
+/// flag, and `lv` the logical volume fill-lv grew (null for any other).
+fn fitted_disk(d: &super::fit::DiskFit) -> Value {
+    // autorewritten
+    let partition = d.part.as_ref().map(|p| {
+        Obj::new()
+            .set("number", p.number)
+            .set("name", p.name.as_str())
+            .set("what", p.what.as_str())
+            .set("old_sectors", p.old_sectors)
+            .set("new_sectors", p.new_sectors)
+    });
+    let moved = d
+        .moved
         .iter()
-        .map(|d| {
-            let part = d.part.as_ref().map(|p| {
-                Obj::new()
-                    .set("number", p.number)
-                    .set("name", p.name.as_str())
-                    .set("what", p.what.as_str())
-                    .set("old_sectors", p.old_sectors)
-                    .set("new_sectors", p.new_sectors)
-                    .build()
-            });
-            let moved: Vec<Value> = d
-                .moved
-                .iter()
-                .map(|(n, by)| Obj::new().set("number", *n).set("sectors", *by).build())
-                .collect();
-            let fits: Vec<Value> = d
-                .fits
-                .iter()
-                .map(|f| {
-                    Obj::new()
-                        .set("dev", f.dev.as_str())
-                        .set("kind", f.kind.as_str())
-                        .set("size_bytes", f.size)
-                        .set("shrink_bytes", f.shrink)
-                        .set("used_bytes", f.used)
-                        .set("free_bytes", f.free)
-                        .set("need_bytes", f.need)
-                        .build()
-                })
-                .collect();
+        .map(|(number, by)| Obj::new().set("number", *number).set("sectors", *by));
+    let data = d.fits.iter().map(|f| {
+        Obj::new()
+            .set("dev", f.dev.as_str())
+            .set("kind", f.kind.as_str())
+            .set("size_bytes", f.size)
+            .set("shrink_bytes", f.shrink)
+            .set("used_bytes", f.used)
+            .set("free_bytes", f.free)
+            .set("need_bytes", f.need)
+    });
+    let lv = d.lv.as_ref().map(|lv| {
+        Obj::new()
+            .set("name", lv.name.as_str())
+            .set("mount", lv.mount.as_deref())
+            .set("what", lv.what.as_str())
+            .set("old_bytes", lv.old_bytes)
+            .set("new_bytes", lv.new_bytes)
+    });
+    Obj::new()
+        .set("disk", d.disk.as_str())
+        .set("target", d.target.as_str())
+        .set("pct", d.by.to_json())
+        .set("flag", d.by.flag(&d.disk))
+        .set("sector", d.sector)
+        .set("old_bytes", d.old_size)
+        .set("new_bytes", d.new_size)
+        .set("old_last_sector", d.old_last)
+        .set("new_last_sector", d.new_last)
+        .set("partition", partition)
+        .set("moved", moved.collect::<Vec<_>>())
+        .set("data", data.collect::<Vec<_>>())
+        .set("lv", lv)
+        .set("notes", d.notes.clone())
+        .build()
+}
+
+/// The rows of the plan document's `disks` and `candidates`, and what they
+/// are told from.
+struct DiskRows<'a> {
+    layout: &'a Layout,
+    opts: &'a Options,
+    sys: &'a Sys,
+    planned: &'a Planned,
+    /// The source disks that hold anything.
+    used: Vec<&'a Disk>,
+    uuids: target::LayoutUuids,
+}
+
+impl DiskRows<'_> {
+    /// One of `disks`: the source disk D and its target.
+    fn disk(&self, d: &Disk) -> Value {
+        Obj::new()
+            .set("source", self.source(d))
+            .set("target", self.target(d))
+            .build()
+    }
+
+    /// D as `disks[].source`.
+    fn source(&self, d: &Disk) -> Value {
+        // autorewritten
+        let table = d.table.as_ref().map(|t| match t.kind {
+            super::layout::TableKind::Gpt => "gpt",
+            super::layout::TableKind::Mbr => "dos",
+        });
+        let (mounts, system) = held_by(self.layout, d);
+        Obj::new()
+            .set("name", d.name.as_str())
+            .set("size_bytes", d.size_bytes)
+            .set("model", d.model.as_deref())
+            .set("serial", d.serial.as_deref())
+            .set("wwid", d.wwid.as_deref())
+            .set("sector", d.sector_size)
+            .set("table", table)
+            .set("mounts", mounts)
+            .set("system", system)
+            .set("largest", self.largest(d))
+            .build()
+    }
+
+    /// The partition of D that fit would change, and how full it was.
+    fn largest(&self, d: &Disk) -> Option<Value> {
+        // autorewritten
+        use super::fit;
+        let v = &self.layout.v;
+        let (name, _, bytes) = fit::largest(v, &d.name)?;
+        let used_bytes = fit::used_at_mount(v, &name).or_else(|| fit::used_beyond_mounts(v, &name));
+        Some(
             Obj::new()
-                .set("disk", d.disk.as_str())
-                .set("target", d.target.as_str())
-                .set("pct", d.by.to_json())
-                .set("flag", d.by.flag(&d.disk))
-                .set("sector", d.sector)
-                .set("old_bytes", d.old_size)
-                .set("new_bytes", d.new_size)
-                .set("old_last_sector", d.old_last)
-                .set("new_last_sector", d.new_last)
-                .set("partition", part)
-                .set("moved", moved)
-                .set("data", fits)
-                .set(
-                    "lv",
-                    d.lv.as_ref().map(|l| {
-                        Obj::new()
-                            .set("name", l.name.as_str())
-                            .set("mount", l.mount.clone())
-                            .set("what", l.what.as_str())
-                            .set("old_bytes", l.old_bytes)
-                            .set("new_bytes", l.new_bytes)
-                            .build()
-                    }),
-                )
-                .set("notes", d.notes.clone())
-                .build()
-        })
-        .collect();
-    Value::Arr(disks)
+                .set("partition", name.as_str())
+                .set("size_bytes", bytes)
+                .set("holds", fit::holds(v, &name))
+                .set("mount", fit::mount_of(v, &name))
+                .set("used_bytes", used_bytes)
+                .build(),
+        )
+    }
+
+    /// The disk that D goes to, if any, as `disks[].target`.
+    fn target(&self, d: &Disk) -> Option<Value> {
+        // autorewritten
+        let node = self.planned.mapping.target_of(&d.name)?;
+        let t = self.planned.system.disk(node)?;
+        let facts = self.planned.json.as_ref();
+        let writes = facts
+            .and_then(|f| f.writes.iter().find(|(n, _)| n == node))
+            .map(|(_, stages)| stages.clone());
+        let size = self.verdict(d, t);
+        Some(
+            disk_json(t)
+                .set("matched_by", self.matched_by(d, t))
+                .set("same_identity", target::same_identity(d, &t.b))
+                .set("blank", t.blank())
+                .set("contents", target::contents(self.sys, t))
+                .set("ours", t.is_ours(d, &self.uuids))
+                .set("recorded", self.recorded(t))
+                .set("erase", target::is_erased(self.opts, t, self.sys))
+                .set("will_erase", facts.is_some_and(|f| f.partition_runs))
+                .set("writes", writes.unwrap_or_default())
+                .set("size", (size.verdict != "same").then(|| size.to_json()))
+                .build(),
+        )
+    }
+
+    /// How T came to be D's target.
+    fn matched_by(&self, d: &Disk, t: &TargetDisk) -> &'static str {
+        let wwid = d.wwid.as_ref().filter(|w| !w.is_empty());
+        if self.opts.maps.iter().any(|(source, _)| *source == d.name) {
+            "map"
+        } else if wwid.is_some() && wwid == t.b.wwid.as_ref() {
+            "wwid"
+        } else {
+            "serial"
+        }
+    }
+
+    /// Whether this session's partition stage recorded T.
+    fn recorded(&self, t: &TargetDisk) -> bool {
+        let facts = self.planned.json.as_ref();
+        facts.is_some_and(|f| f.recorded.contains(&t.b.name))
+    }
+
+    /// How D's layout fits on T.
+    fn verdict(&self, d: &Disk, t: &TargetDisk) -> super::fit::Verdict {
+        super::fit::verdict(&self.layout.v, &d.name, &t.b.name, t.b.size_bytes)
+    }
+
+    /// One of `candidates`: T, a disk here, whether a target or not.
+    fn candidate(&self, t: &TargetDisk) -> Value {
+        // autorewritten
+        let mut pairs = self.planned.mapping.pairs.iter();
+        let target_of = pairs
+            .find(|(_, node)| *node == t.b.name)
+            .map(|(source, _)| source.as_str());
+        let ours = match target_of.and_then(|source| self.layout.disk(source)) {
+            Some(d) => t.is_ours(d, &self.uuids),
+            None => self.used.iter().any(|d| t.is_ours(d, &self.uuids)),
+        };
+        let recorded = if target_of.is_some() {
+            self.recorded(t)
+        } else {
+            target::recorded_for_any(self.layout, t, self.sys)
+        };
+        let system = &self.planned.system;
+        let refused = target::refusal(self.layout, self.opts, system, self.sys, t)
+            .map(|(code, text)| Obj::new().set("code", code.as_str()).set("text", text));
+        let sizes = self.used.iter().map(|d| self.verdict(d, t).to_json());
+        disk_json(t)
+            .set("serial_shared", self.serial_shared(t))
+            .set("target_of", target_of)
+            .set("ours", ours)
+            .set("blank", t.blank())
+            .set("contents", target::contents(self.sys, t))
+            .set("refused", refused)
+            .set("erase_needed", !t.blank() && !recorded)
+            .set("sizes", sizes.collect::<Vec<_>>())
+            .build()
+    }
+
+    /// Whether another disk here has T's serial.
+    fn serial_shared(&self, t: &TargetDisk) -> bool {
+        let serial = t.b.serial.as_ref().filter(|s| !s.is_empty());
+        let mut disks = self.planned.system.disks.iter();
+        serial.is_some() && disks.any(|o| o.b.name != t.b.name && o.b.serial.as_ref() == serial)
+    }
 }
 
 /// The `bko-holt-plan` document (holt-json.md): P, the --json run's checks
@@ -1107,160 +1245,37 @@ pub fn plan_doc(
     code: u8,
     text: &str,
 ) -> String {
-    let v = &layout.v;
-    let facts = p.json.as_ref();
-    let uuids = target::layout_uuids(layout);
-    let used: Vec<&Disk> = layout.disks.iter().filter(|d| d.used).collect();
-    let recorded = |node: &str| facts.is_some_and(|f| f.recorded.iter().any(|r| r == node));
-    let sizes = |t: &TargetDisk| -> Vec<Value> {
-        used.iter()
-            .map(|d| super::fit::verdict(v, &d.name, &t.b.name, t.b.size_bytes).to_json())
-            .collect()
+    // autorewritten
+    let rows = DiskRows {
+        layout,
+        opts,
+        sys,
+        planned: p,
+        used: layout.disks.iter().filter(|d| d.used).collect(),
+        uuids: target::layout_uuids(layout),
     };
-    let disks: Vec<Value> =
-        used.iter()
-            .map(|d| {
-                let largest = super::fit::largest(v, &d.name).map(|(name, _, bytes)| {
-                    let at = super::fit::mount_of(v, &name);
-                    let used_bytes = super::fit::used_at_mount(v, &name)
-                        .or_else(|| super::fit::used_beyond_mounts(v, &name));
-                    Obj::new()
-                        .set("partition", name.as_str())
-                        .set("size_bytes", bytes)
-                        .set("holds", super::fit::holds(v, &name))
-                        .set("mount", at)
-                        .set("used_bytes", used_bytes)
-                        .build()
-                });
-                let table = d.table.as_ref().map(|t| match t.kind {
-                    super::layout::TableKind::Gpt => "gpt",
-                    super::layout::TableKind::Mbr => "dos",
-                });
-                let (mounts, system) = held_by(layout, d);
-                let source = Obj::new()
-                    .set("name", d.name.as_str())
-                    .set("size_bytes", d.size_bytes)
-                    .set("model", d.model.clone())
-                    .set("serial", d.serial.clone())
-                    .set("wwid", d.wwid.clone())
-                    .set("sector", d.sector_size)
-                    .set("table", table)
-                    .set("mounts", mounts)
-                    .set("system", system)
-                    .set("largest", largest);
-                let tgt =
-                    p.mapping
-                        .target_of(&d.name)
-                        .and_then(|n| p.system.disk(n))
-                        .map(|t| {
-                            let node = t.b.name.as_str();
-                            let matched_by =
-                                if opts.maps.iter().any(|(s, _)| *s == d.name) {
-                                    "map"
-                                } else if d.wwid.as_deref().is_some_and(|w| {
-                                    !w.is_empty() && t.b.wwid.as_deref() == Some(w)
-                                }) {
-                                    "wwid"
-                                } else {
-                                    "serial"
-                                };
-                            let verdict = super::fit::verdict(v, &d.name, node, t.b.size_bytes);
-                            let writes: Vec<&str> = facts
-                                .and_then(|f| f.writes.iter().find(|(n, _)| n == node))
-                                .map(|(_, w)| w.clone())
-                                .unwrap_or_default();
-                            disk_json(t)
-                                .set("matched_by", matched_by)
-                                .set("same_identity", target::same_identity(d, &t.b))
-                                .set("blank", t.blank())
-                                .set("contents", target::contents(sys, t))
-                                .set("ours", t.is_ours(d, &uuids))
-                                .set("recorded", recorded(node))
-                                .set("erase", target::is_erased(opts, t, sys))
-                                .set("will_erase", facts.is_some_and(|f| f.partition_runs))
-                                .set("writes", writes)
-                                .set(
-                                    "size",
-                                    (verdict.verdict != "same").then(|| verdict.to_json()),
-                                )
-                                .build()
-                        });
-                Obj::new().set("source", source).set("target", tgt).build()
-            })
-            .collect();
-    let candidates: Vec<Value> = p
-        .system
-        .disks
-        .iter()
-        .map(|t| {
-            let node = t.b.name.as_str();
-            let target_of = p
-                .mapping
-                .pairs
-                .iter()
-                .find(|(_, x)| x == node)
-                .map(|(s, _)| s.clone());
-            let ours = match target_of.as_deref().and_then(|s| layout.disk(s)) {
-                Some(d) => t.is_ours(d, &uuids),
-                None => used.iter().any(|d| t.is_ours(d, &uuids)),
-            };
-            let rec = if target_of.is_some() {
-                recorded(node)
-            } else {
-                target::recorded_for_any(layout, t, sys)
-            };
-            let shared =
-                t.b.serial
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|sn| {
-                        p.system
-                            .disks
-                            .iter()
-                            .any(|o| o.b.name != t.b.name && o.b.serial.as_deref() == Some(sn))
-                    });
-            let refused = target::refusal(layout, opts, &p.system, sys, t)
-                .map(|(c, text)| Obj::new().set("code", c.as_str()).set("text", text).build());
-            disk_json(t)
-                .set("serial_shared", shared)
-                .set("target_of", target_of)
-                .set("ours", ours)
-                .set("blank", t.blank())
-                .set("contents", target::contents(sys, t))
-                .set("refused", refused)
-                .set("erase_needed", !t.blank() && !rec)
-                .set("sizes", sizes(t))
-                .build()
-        })
-        .collect();
-    let stages: Vec<Value> = p
-        .built
-        .stages
-        .iter()
-        .map(|(st, cmds)| {
-            Obj::new()
-                .set("name", st.name())
-                .set("commands", cmds.iter().map(cmd_json).collect::<Vec<_>>())
-                .build()
-        })
-        .collect();
-    // What `--only open` would run (load/open.rs, J14; open question 38):
-    // from the same layout, mapping and keys as assemble's, for Go on's
-    // Commands screen.  Outside `plan_sha256`, which is the writing
-    // stages' (J20); empty when there is nothing to open.
-    let open: Vec<Value> = p.built.open.iter().map(cmd_json).collect();
+    let disks: Vec<Value> = rows.used.iter().map(|d| rows.disk(d)).collect();
+    let candidates: Vec<Value> = p.system.disks.iter().map(|t| rows.candidate(t)).collect();
+
+    let commands = |steps: &[Cmd]| Value::Arr(steps.iter().map(cmd_json).collect());
+    let stages = p.built.stages.iter().map(|(stage, steps)| {
+        Obj::new()
+            .set("name", stage.name())
+            .set("commands", commands(steps))
+    });
     let mut args = vec!["load".to_string()];
     args.extend(super::plan::args_shown(&opts.argv));
+    let layout_file = Obj::new()
+        .set("path", opts.layout.as_str())
+        .set("sha256", crate::bytes::sha256_hex(layout_text.as_bytes()));
+    let facts = p.json.as_ref();
+    let tokens = facts.map_or_else(|| tokens_json(layout), |f| f.tokens.clone());
+
     let doc = header("bko-holt-plan")
         .set("ok", p.problems.is_empty())
         .set("exit", code)
-        .set("plan_sha256", facts.map(|f| f.plan_sha256.clone()))
-        .set(
-            "layout",
-            Obj::new()
-                .set("path", opts.layout.as_str())
-                .set("sha256", crate::bytes::sha256_hex(layout_text.as_bytes())),
-        )
+        .set("plan_sha256", facts.map(|f| f.plan_sha256.as_str()))
+        .set("layout", layout_file)
         .set("args", args)
         .set("source", source_json(layout))
         .set("here", here_json(layout, sys))
@@ -1268,19 +1283,19 @@ pub fn plan_doc(
         .set("candidates", candidates)
         .set("erase", opts.erase.clone())
         .set("keys", keys_json(layout, opts, p))
-        .set(
-            "tokens",
-            facts.map_or_else(|| tokens_json(layout), |f| f.tokens.clone()),
-        )
+        .set("tokens", tokens)
         .set("reformat", reformat_json(layout, layout_text, opts))
         .set("fit", fit_json(opts, &p.fit))
         .set("problems", p.problems.to_json())
         .set("notes", p.notes.to_json())
-        .set("stages", stages)
-        .set("open", open)
-        .set("text", text)
-        .build();
-    line(&doc)
+        .set("stages", stages.collect::<Vec<_>>())
+        // What `--only open` would run (load/open.rs, J14; open question 38):
+        // from the same layout, mapping and keys as assemble's, for Go on's
+        // Commands screen.  Outside `plan_sha256`, which is the writing
+        // stages' (J20); empty when there is nothing to open.
+        .set("open", commands(&p.built.open))
+        .set("text", text);
+    line(&doc.build())
 }
 
 /// Writes TEXT on standard output.  An error stops nothing here (a reader

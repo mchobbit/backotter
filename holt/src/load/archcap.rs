@@ -94,18 +94,15 @@ pub fn env(n: Option<u32>) -> Vec<(String, String)> {
         return Vec::new();
     };
     [ENV, "GOMAXPROCS", "RAYON_NUM_THREADS"]
-        .iter()
-        .map(|k| ((*k).to_string(), n.to_string()))
-        .collect()
+        .map(|name| (name.to_string(), n.to_string()))
+        .into()
 }
 
 /// The cap a step's own variables ENV name: its last
 /// `BKO_ARCHIVER_THREADS`, when that is one (not 0, not invalid).
 pub fn of_env(env: &[(String, String)]) -> Option<u32> {
-    env.iter()
-        .rev()
-        .find(|(k, _)| k == ENV)
-        .and_then(|(_, v)| parse(v).ok().flatten())
+    let (_, last) = env.iter().rfind(|(name, _)| name == ENV)?;
+    parse(last).ok()?
 }
 
 /// CMD made to run on at most N CPUs when its variables ENV name a cap N
@@ -114,6 +111,7 @@ pub fn of_env(env: &[(String, String)]) -> Option<u32> {
 /// leaves it as it was: the variables still cap Go and rayon).  Elsewhere,
 /// and without a cap, unchanged.
 pub fn pin(cmd: &mut Command, env: &[(String, String)]) {
+    // autorewritten
     let Some(n) = of_env(env) else {
         return;
     };
@@ -121,8 +119,8 @@ pub fn pin(cmd: &mut Command, env: &[(String, String)]) {
     {
         use std::os::unix::process::CommandExt;
         // SAFETY: the closure runs in the child between fork and exec and
-        // only calls sched_getaffinity(2) and sched_setaffinity(2) on a
-        // mask on its own stack: system calls, async-signal-safe, that
+        // only calls sched_getaffinity(2) and sched_setaffinity(2) on
+        // masks on its own stack: system calls, async-signal-safe, that
         // touch no memory of the parent's and take no lock.
         unsafe {
             cmd.pre_exec(move || {
@@ -132,9 +130,7 @@ pub fn pin(cmd: &mut Command, env: &[(String, String)]) {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (cmd, n);
-    }
+    let _ = (cmd, n);
 }
 
 #[cfg(target_os = "linux")]

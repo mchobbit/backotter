@@ -1,10 +1,11 @@
-//! The running machine as setup's `SetupHost` (Linux, as root): its facts
-//! as a run gathers them, bko-holt's `needed_by_system`, the running
-//! program, the timer or cron file written and checked live.
+//! The running machine as setup's `SetupHost` (Linux, as root): its facts as
+//! a run gathers them, the program that runs, and what starts the daily runs,
+//! systemd's timer or a cron file: found, written, and checked to be live.
+//! The texts written, and the reading of what the tools say, are schedule.rs's.
 
-use super::SetupHost;
 use super::install::Links;
 use super::schedule::{self, Scheduler};
+use super::{SetupHost, failed};
 use crate::exit::{Exit, Stop};
 use crate::lock;
 use crate::run::busy;
@@ -17,31 +18,24 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
-    Stop::new(Exit::Failed, code, e.to_string())
-}
-
-/// Each process's number, name and program, from /proc.
+/// Every process, as `schedule::cron_reader` takes them: its number, its name
+/// and its program, empty when that can't be read (a kernel thread's).  One
+/// whose name can't be read (it has ended meanwhile) or isn't UTF-8 is left
+/// out.
 fn processes() -> Vec<(u32, String, String)> {
-    let Ok(rd) = std::fs::read_dir("/proc") else {
+    // autorewritten
+    let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
-            continue;
-        };
-        let dir = e.path();
-        let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
-            continue;
-        };
-        let exe = std::fs::read_link(dir.join("exe"))
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        out.push((pid, comm.trim_end().to_string(), exe));
-    }
-    out
+    let process = |entry: std::fs::DirEntry| {
+        // What isn't a number is no process.
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let dir = entry.path();
+        let comm = std::fs::read_to_string(dir.join("comm")).ok()?;
+        let exe = std::fs::read_link(dir.join("exe")).unwrap_or_default();
+        Some((pid, comm.trim_end().to_string(), exe.display().to_string()))
+    };
+    entries.flatten().filter_map(process).collect()
 }
 
 /// Whether the cron daemon PID is dcron, told by the program it runs.  That
@@ -50,7 +44,7 @@ fn processes() -> Vec<(u32, String, String)> {
 /// (`/usr/sbin/crond (deleted)`).  One that can't be read is taken as
 /// cronie's.
 fn runs_dcron(pid: u32) -> bool {
-    std::fs::read(format!("/proc/{pid}/exe")).is_ok_and(|b| schedule::is_dcron(&b))
+    std::fs::read(format!("/proc/{pid}/exe")).is_ok_and(|program| schedule::is_dcron(&program))
 }
 
 /// Writes TEXT as P (0644): a new file beside it, synced, renamed over.

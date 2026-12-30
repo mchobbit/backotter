@@ -1,139 +1,141 @@
-//! Tests of commands/sharing.rs.
+//! Tests of commands/sharing.rs: the snapshots that share their files with a
+//! subvolume restored before them, and the paths left out of the restore.
 
-use super::{built_from, text};
+use super::{
+    BTRFS_UUID, add_fstab, btrfs_line, built_from, corpus, corpus_json, renamed_all, set,
+    subvolume, text, with_subvolumes,
+};
+use crate::json::Value;
 use crate::load::Stage;
 use crate::load::commands::cmd::Cmd;
 use crate::load::commands::sharing::snapshot_path;
-use crate::load::layout::sample;
 #[cfg(target_os = "linux")]
 use crate::load::shared::mounted_tests::Bench;
 
 #[test]
 fn snapshot_paths() {
-    assert_eq!(
-        snapshot_path("latest", "/.snapshots/2/snapshot"),
-        ("latest".into(), "/.snapshots/2/snapshot".into())
-    );
-    assert_eq!(
-        snapshot_path("latest:/mnt/src", "/.snapshots/2/snapshot"),
-        ("latest".into(), "/mnt/src/.snapshots/2/snapshot".into())
-    );
-    assert_eq!(
-        snapshot_path("1a2b:/mnt/src/", "/"),
-        ("1a2b".into(), "/mnt/src".into())
-    );
-    assert_eq!(
-        snapshot_path("1a2b:/", "/home"),
-        ("1a2b".into(), "/home".into())
-    );
+    // autorewritten
+    let two = "/.snapshots/2/snapshot";
+    for (snapshot, path, id, inside) in [
+        ("latest", two, "latest", two),
+        (
+            "latest:/mnt/src",
+            two,
+            "latest",
+            "/mnt/src/.snapshots/2/snapshot",
+        ),
+        ("1a2b:/mnt/src/", "/", "1a2b", "/mnt/src"),
+        ("1a2b:/", "/home", "1a2b", "/home"),
+    ] {
+        assert_eq!(
+            snapshot_path(snapshot, path),
+            (id.into(), inside.into()),
+            "{snapshot} {path}"
+        );
+    }
 }
 
+/// format without --repo plans what restore with it does.
 #[test]
 fn shared_snapshots_whatever_the_stage() {
-    // format without --repo plans what restore with it does.
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/tumbleweed/src.json"
-    ))
-    .unwrap();
-    let fmt = |extra: &[&str]| {
-        let b = built_from(&j, extra);
-        text(b.stage(Stage::Format))
-    };
-    let a = fmt(&[]);
-    assert_eq!(a, fmt(&["--repo", "/r", "--snapshot", "latest:/mnt/src"]));
-    assert!(!a.contains(".snapshots/2/snapshot"), "{a}");
-    assert!(
-        fmt(&["--repo", "/r", "--btrfs-snapshots", "copy"]).contains("@/.snapshots/2/snapshot")
-    );
-    let r = text(
-        built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]).stage(Stage::Restore),
-    );
-    assert!(
-        r.contains(" --from latest:/mnt/src/.snapshots/2/snapshot "),
-        "{r}"
-    );
-    assert!(r.contains(" --clone-at /mnt/src --clone-from @/"), "{r}");
+    // autorewritten
+    let tumbleweed = corpus("tumbleweed");
+    let two = ".snapshots/2/snapshot";
+    let from_src = ["--repo", "/r", "--snapshot", "latest:/mnt/src"];
+    let format = |args: &[&str]| text(built_from(&tumbleweed, args).stage(Stage::Format));
+    assert_lacks!(format(&[]), two);
+    assert_eq!(format(&[]), format(&from_src));
+    let copied = format(&["--repo", "/r", "--btrfs-snapshots", "copy"]);
+    assert_has!(copied, format!("@/{two}"));
+
+    let restore = text(built_from(&tumbleweed, &from_src).stage(Stage::Restore));
+    assert_has!(restore, format!(" --from latest:/mnt/src/{two} "));
+    assert_has!(restore, " --clone-at /mnt/src --clone-from @/");
 }
 
-/// A subvolume `home` left in a btrfs whose top level is /, mounted at
-/// /mnt/oldhome, while another file system (ext4) is mounted at /home, or
-/// below it: the backup holds that file system's files at those paths, so
-/// the restore must not leave them out as an alias's (btrfs-snapshots.md
-/// "Words", Alias: "no mount covers that path"; compare.py's
+// A subvolume `home` left in a btrfs whose top level is /, mounted at
+// /mnt/oldhome: /home shows it again.
+
+/// `bios_mbr` so, with vda1's ext4 mounted at `EXT4_AT`.
+fn with_an_alias_at_home(ext4_at: &str) -> Value {
+    let mut v = with_subvolumes(&[subvolume(256, "home", 0, false)]);
+    set(&mut v, "storage.fstab.0.options", "defaults");
+    set(&mut v, "storage.fstab.1.file", ext4_at);
+    add_fstab(&mut v, [btrfs_line("/mnt/oldhome", "subvol=home")]);
+    v
+}
+
+/// The lines of the files that the restore of `with_an_alias_at_home` writes:
+/// its globs.
+#[track_caller]
+fn globs(ext4_at: &str) -> Vec<String> {
+    // autorewritten
+    let args = ["--repo", "/srv/repo", "--password-file", "/run/pw"];
+    let b = built_from(&with_an_alias_at_home(ext4_at), &args);
+    assert_empty!(b.problems);
+    // The ext4 is mounted there before the restore, which fills it.
+    let mounts = text(b.stage(Stage::Mount));
+    assert_has!(mounts, format!("/dev/vdb1 /mnt/bko-target{ext4_at}\n"));
+    let steps = b.stage(Stage::Restore).iter();
+    let written = steps.filter_map(|c| c.write.as_ref().and(c.stdin.as_ref()));
+    let lines = written.flat_map(|text| text.lines());
+    lines.map(str::to_string).collect()
+}
+
+/// With nothing else on /home, the top level does show the subvolume there
+/// again, and it is left out: the file is all exclusions.
+#[test]
+fn an_alias_is_left_out_of_the_restore() {
+    let globs = globs("/boot");
+    assert_one_is!(globs, "!/home/**");
+    assert!(globs.iter().all(|g| g.starts_with('!')), "{globs:?}");
+}
+
+/// Another file system (ext4) mounted at /home: the backup holds that file
+/// system's files there, so the restore must not leave them out as an alias's
+/// (btrfs-snapshots.md "Words", Alias: "no mount covers that path"; compare.py's
 /// `btrfs_aliases()` counts every mount).
 #[test]
 fn another_file_systems_files_on_an_alias_path_are_restored() {
-    let fs = "b7b7b7b7-0000-4000-8000-000000000003";
-    let top_level_root = sample::bios_mbr()
-        .replace(
-            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
-            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/home", "readonly": false}],"#,
-        )
-        .replace(
-            &format!(r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#),
-            &format!(
-                r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda3"}},
-                   {{"spec": "UUID={fs}", "file": "/mnt/oldhome", "type": "btrfs", "options": "subvol=home", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#
-            ),
-        );
-    let built = |j: &str| {
-        let b = built_from(j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        b
-    };
-    // Control: nothing else on /home, so the top level does show the
-    // subvolume there again, and it is left out.
-    let r = text(built(&top_level_root).stage(Stage::Restore));
-    assert!(r.contains("\n!/home/**\n"), "{r}");
-
-    let mut lost = Vec::new();
-    // vda1 (ext4) at /home, then below it.
-    for at in ["/home", "/home/data"] {
-        let b = built(&top_level_root.replace(
-            r#""file": "/boot", "type": "ext4""#,
-            &format!(r#""file": "{at}", "type": "ext4""#),
-        ));
-        // The ext4 is mounted there before the restore, which fills it.
-        let m = text(b.stage(Stage::Mount));
-        assert!(
-            m.contains(&format!("/dev/vdb1 /mnt/bko-target{at}\n")),
-            "{m}"
-        );
-        let r = text(b.stage(Stage::Restore));
-        if r.contains("\n!/home/**\n") && !r.contains(&format!("\n{at}/**\n")) {
-            lost.push(format!(
-                "the ext4 mounted at {at} is left out of the restore (!/home/**):\n{r}"
-            ));
-        }
-    }
-    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    assert_lacks!(globs("/home"), "!/home");
 }
 
-/// Tumbleweed's restore stage up to the end of its shared snapshots, on a bench
-/// (`mounted_tests::Bench`) with what format makes and the main restore leaves:
-/// /.snapshots/2/snapshot an empty plain directory.  With READS its dump.
+/// Audit meta-1, the glob file itself: an ext4 mounted below the alias
+/// /home is let through again right after `!/home/**`, and since that is
+/// a glob without `!`, the file starts with `**` (else it would let
+/// through nothing else).
+#[test]
+fn a_mount_below_an_alias_is_let_through_after_it() {
+    let globs = globs("/home/data");
+    assert_eq!(globs[0], "**", "{globs:?}");
+    let alias = globs.iter().position(|g| g == "!/home/**").unwrap();
+    let after = &globs[alias + 1..alias + 3];
+    assert_eq!(after, ["/home/data/**", "/home/data"]);
+}
+
+// Tumbleweed's shared snapshots, on a bench (`mounted_tests::Bench`).
+
+/// The shared snapshot, of the ID 265.
 #[cfg(target_os = "linux")]
-fn tumbleweeds_snapshots(name: &str, reads: impl Fn(String) -> String) -> (Bench, Vec<Cmd>) {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/tumbleweed/src.json"
-    ))
-    .unwrap()
-    .replace(
-        "bc000000-0000-4000-8000-000000000004",
-        "b7b7b7b7-0000-4000-8000-000000000003",
-    );
-    let b = built_from(&reads(j), &["--repo", "/srv/repo"]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let cmds = b.stage(Stage::Restore);
-    let ends = |c: &Cmd| c.argv.first().is_some_and(|a| a == "umount");
-    let end = cmds.iter().position(ends).unwrap();
-    let t = Bench::new(name);
-    t.write("next", "264");
-    t.subvolume("@/.snapshots/1/snapshot");
-    std::fs::create_dir_all(t.top("@/.snapshots/2/snapshot")).unwrap();
-    (t, cmds[..=end].to_vec())
+const TWO: &str = "@/.snapshots/2/snapshot";
+
+/// The restore stage of the tumbleweed dump V up to the end of its shared
+/// snapshots, and a bench with what format makes and the main restore leaves:
+/// /.snapshots/2/snapshot an empty plain directory.
+#[cfg(target_os = "linux")]
+fn tumbleweeds_snapshots(name: &str, v: &str) -> (Bench, Vec<Cmd>) {
+    // autorewritten
+    let fs = ("bc000000-0000-4000-8000-000000000004", BTRFS_UUID);
+    let b = built_from(&renamed_all(v, &[fs]), &["--repo", "/srv/repo"]);
+    assert_empty!(b.problems);
+    let restore = b.stage(Stage::Restore);
+    let is_end = |c: &Cmd| c.argv.first().is_some_and(|a| a == "umount");
+    let end = restore.iter().position(is_end).unwrap();
+    let bench = Bench::new(name);
+    bench.write("next", "264");
+    bench.subvolume("@/.snapshots/1/snapshot");
+    std::fs::create_dir_all(bench.top(TWO)).unwrap();
+    (bench, restore[..=end].to_vec())
 }
 
 /// Try again and Go on run the restore stage again (`--only restore`) over
@@ -143,22 +145,25 @@ fn tumbleweeds_snapshots(name: &str, reads: impl Fn(String) -> String) -> (Bench
 #[cfg(target_os = "linux")]
 #[test]
 fn a_failed_shared_snapshot_restore_can_be_run_again() {
-    let two = "@/.snapshots/2/snapshot";
+    // autorewritten
     for id in [265, 268] {
-        let higher = |j: String| j.replace(r#""id": 265,"#, &format!(r#""id": {id},"#));
-        let (t, cmds) = tumbleweeds_snapshots(&format!("rerun-{id}"), higher);
-        let failed = || cmds.iter().map(|c| t.run(c)).find(|x| x.0 != Some(0));
-        t.write("why", "sftp: connection lost");
-        t.write("bad", "latest:/.snapshots/2/snapshot\n");
-        let (_, err) = failed().expect("the snapshot's restore fails");
-        assert!(
-            err.contains("sftp: connection lost") && t.id(two).is_none(),
-            "{err}"
-        );
-        t.write("bad", "");
-        assert_eq!(failed(), None);
-        assert_eq!(t.id(two), Some(id));
-        assert_eq!(t.names(), ["@"]);
+        let its_id = (r#""id": 265,"#, &*format!(r#""id": {id},"#));
+        let v = renamed_all(&corpus_json("tumbleweed"), &[its_id]);
+        let (bench, steps) = tumbleweeds_snapshots(&format!("rerun-{id}"), &v);
+        let failure = || {
+            let mut runs = steps.iter().map(|c| bench.run(c));
+            runs.find(|(code, _)| *code != Some(0))
+        };
+        bench.write("why", "sftp: connection lost");
+        bench.write("bad", "latest:/.snapshots/2/snapshot\n");
+        let (_, err) = failure().expect("the snapshot's restore fails");
+        assert_has!(err, "sftp: connection lost");
+        assert_eq!(bench.id(TWO), None, "{err}");
+
+        bench.write("bad", "");
+        assert_eq!(failure(), None);
+        assert_eq!(bench.id(TWO), Some(id));
+        assert_eq!(bench.names(), ["@"]);
     }
 }
 
@@ -171,74 +176,21 @@ fn a_failed_shared_snapshot_restore_can_be_run_again() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_shared_snapshot_restore_run_again_keeps_the_snapshot() {
-    let two = "@/.snapshots/2/snapshot";
-    let (t, cmds) = tumbleweeds_snapshots("again", |j| j);
-    assert!(
-        cmds.iter()
-            .any(|c| c.argv.join(" ").contains("qgroup create 1/0"))
-    );
-    for (how, exact) in [("first", 1), ("again", 0), ("after a reboot", 1)] {
-        if how == "after a reboot" {
-            t.write("run/bko-holt/btrfs.whole", "");
+    // autorewritten
+    let (bench, steps) = tumbleweeds_snapshots("again", &corpus_json("tumbleweed"));
+    assert_has!(text(&steps), "qgroup create 1/0");
+    for (when, clones) in [("first", 1), ("again", 0), ("after a reboot", 1)] {
+        if when == "after a reboot" {
+            bench.write("run/bko-holt/btrfs.whole", "");
         }
-        for c in &cmds {
-            let (code, out) = t.run(c);
-            assert_eq!(code, Some(0), "{how}: {}{out}", c.shell());
+        for step in &steps {
+            let (code, out) = bench.run(step);
+            assert_eq!(code, Some(0), "{when}: {}{out}", step.shell());
         }
-        let its = t.log("restore").into_iter();
-        let its = its.filter(|l| l.contains(" --clone-from "));
-        assert_eq!((its.count(), t.id(two)), (exact, Some(265)), "{how}");
-        assert!(t.is_ro(two), "{how}");
+        let restores = bench.log("restore").into_iter();
+        let cloned = restores.filter(|l| l.contains(" --clone-from "));
+        assert_eq!(cloned.count(), clones, "{when}");
+        assert_eq!(bench.id(TWO), Some(265), "{when}");
+        assert!(bench.is_ro(TWO), "{when}");
     }
-}
-
-/// Audit meta-1, the glob file itself: an ext4 mounted below the alias
-/// /home is let through again right after `!/home/**`, and since that is
-/// a glob without `!`, the file starts with `**` (else it would let
-/// through nothing else); with nothing below the alias the file is as it
-/// was, all exclusions.
-#[test]
-fn a_mount_below_an_alias_is_let_through_after_it() {
-    let fs = "b7b7b7b7-0000-4000-8000-000000000003";
-    let top_level_root = sample::bios_mbr()
-        .replace(
-            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
-            r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/home", "readonly": false}],"#,
-        )
-        .replace(
-            &format!(r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#),
-            &format!(
-                r#"{{"spec": "UUID={fs}", "file": "/", "type": "btrfs", "options": "defaults", "freq": 0, "passno": 0, "resolves_to": "vda3"}},
-                   {{"spec": "UUID={fs}", "file": "/mnt/oldhome", "type": "btrfs", "options": "subvol=home", "freq": 0, "passno": 0, "resolves_to": "vda3"}},"#
-            ),
-        );
-    let glob_lines = |j: &str| -> Vec<String> {
-        let b = built_from(j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let w = b
-            .stage(Stage::Restore)
-            .iter()
-            .find_map(|c| {
-                c.write
-                    .as_ref()
-                    .and(c.stdin.as_ref())
-                    .filter(|s| s.contains("!/home/**"))
-                    .cloned()
-            })
-            .expect("the glob file");
-        w.lines().map(str::to_string).collect()
-    };
-    let plain = glob_lines(&top_level_root);
-    assert!(plain.iter().all(|g| g.starts_with('!')), "{plain:?}");
-    let below = glob_lines(&top_level_root.replace(
-        r#""file": "/boot", "type": "ext4""#,
-        r#""file": "/home/data", "type": "ext4""#,
-    ));
-    assert_eq!(below[0], "**", "{below:?}");
-    let at = below.iter().position(|g| g == "!/home/**").unwrap();
-    assert_eq!(
-        below[at + 1..at + 3],
-        ["/home/data/**", "/home/data"],
-        "{below:?}"
-    );
 }

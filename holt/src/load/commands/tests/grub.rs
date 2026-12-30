@@ -1,56 +1,105 @@
-//! Tests of commands/grub.rs.
+//! Tests of commands/grub.rs: which grub-install, with which options and on
+//! which disks, for each system; and the fallback loader of an ESP.
 
 use super::{
-    at_mut, built, built_from, built_pairs, corpus_dump, corpus_json, esp_of, every_command, fakes,
-    id_written, run_steps, started_from, stopped_anywhere_and_run_again, swapped, text, told,
-    with_esp_files, zfsmirror_built, zfsmirror_json,
+    Dump, NO_ENTRIES, at_mut, boot_text, builder, built, built_from, built_on, changed, corpus,
+    corpus_json, disk_mut, esp_files, esp_of, every_command, every_step, fakes, has_bash,
+    id_written, json, mapping, notes_of, one_entry, options, out_of, renamed_all, run_script,
+    run_steps, set, set_os, started_from, stopped_anywhere_and_run_again, swapped, text, told,
+    uefi_sample, with_esp_files,
 };
 use crate::json::Value;
+use crate::load::commands::Built;
 use crate::load::commands::cmd::Cmd;
-use crate::load::commands::names::Names;
 use crate::load::commands::scripts::{DRACUT_EACH_KERNEL, GRUB_BIOS_NILFS2, GRUB_KEEP_FALLBACK};
-use crate::load::commands::{Builder, Built};
 use crate::load::layout::{Layout, sample};
-use crate::load::target::Mapping;
 use crate::load::{RUN_DIR, Stage, shell_quote};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::testutil::{TempDir, Tree, executable};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
-#[test]
-fn bios_grub_device_from_the_mbr() {
-    // Mint leaves grub-pc/install_devices empty: the disk whose MBR holds
-    // GRUB's boot code is the one.
-    let j = sample::bios_mbr().replace(
-        r#""grub-pc/install_devices": "/dev/disk/by-id/virtio-x""#,
-        r#""grub-pc/install_devices": """#,
-    );
-    let b = built_from(&j, &[]);
-    let bt = text(b.stage(Stage::Boot));
-    assert!(
-        bt.contains("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n"),
-        "{bt}"
-    );
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
+// Steps of a boot stage, as `boot_text` has them.
+
+const UPDATE_GRUB: &str = "\nchroot /mnt/bko-target env LANG=C update-grub\n";
+const GRUB2_MKCONFIG: &str =
+    "chroot /mnt/bko-target env LANG=C grub2-mkconfig -o /boot/grub2/grub.cfg\n";
+const OS_PROBER_OFF: &str =
+    "mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober";
+const BIOS_GRUB_ON_VDB: &str = "chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n";
+
+/// The grub-install of an x86 UEFI system into EFI/ID.
+fn efi_install(id: &str) -> String {
+    format!(
+        "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id={id} --no-nvram"
+    )
 }
 
-/// The disks a build's boot stage runs BIOS grub-install on.
+/// The step that makes the boot entry LABEL again, for LOADER on vdb1.
+fn entry_made(label: &str, loader: &str) -> String {
+    format!(
+        "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label {label} --loader '{loader}'\n"
+    )
+}
+
+/// The first step of B's boot stage that runs grub-install.
+fn grub_install_of(b: &Built) -> &Cmd {
+    let mut boot = b.stage(Stage::Boot).iter();
+    boot.find(|c| c.argv.iter().any(|a| a == "grub-install"))
+        .expect("no grub-install")
+}
+
+// GRUB for BIOS: on which disks.
+
+/// The disks that a build's boot stage runs BIOS grub-install on.
 fn bios_grub_targets(b: &Built) -> Vec<String> {
-    b.stage(Stage::Boot)
-        .iter()
-        .filter(|c| {
-            c.argv.iter().any(|a| a == "grub-install")
-                && c.argv.iter().any(|a| a == "--target=i386-pc")
-        })
-        .map(|c| c.argv.last().unwrap().clone())
-        .collect()
+    let installs = b.stage(Stage::Boot).iter().filter(|c| {
+        let has = |word: &str| c.argv.iter().any(|a| a == word);
+        has("grub-install") && has("--target=i386-pc")
+    });
+    installs.map(|c| c.argv.last().unwrap().clone()).collect()
+}
+
+/// Mint leaves grub-pc/install_devices empty: the disk whose MBR holds GRUB's
+/// boot code is the one.
+#[test]
+fn bios_grub_device_from_the_mbr() {
+    let v = changed(
+        &sample::bios_mbr(),
+        &[("boot.grub.debconf", r#"{"grub-pc/install_devices": ""}"#)],
+    );
+    let b = built_from(&v, &[]);
+    assert_empty!(b.problems);
+    assert_has!(boot_text(&b), BIOS_GRUB_ON_VDB);
+}
+
+/// ubuntu26-zfsmirror's debconf answer: both disks, whose MBRs hold GRUB; and
+/// /boot is md0, a mirror over both.
+const BOTH_DISKS: &str = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
+
+/// Its dump with the answer ANSWER.
+fn zfsmirror(answer: &str) -> Value {
+    let answer = format!(r#""grub-pc/install_devices": "{answer}""#);
+    let dump = corpus_json("ubuntu26-zfsmirror");
+    json(&swapped(&dump, BOTH_DISKS, &answer))
+}
+
+/// The disks that get GRUB when vda goes to sdq and vdb to sdr.
+fn bios_grub_of_mirror(v: &Value) -> Vec<String> {
+    let b = built_on(v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+    bios_grub_targets(&b)
 }
 
 #[test]
 fn bios_grub_on_both_disks_of_a_whole_zfsmirror() {
-    let j = zfsmirror_json();
-    assert!(j.contains(r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#));
-    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
-    assert_eq!(bios_grub_targets(&b), ["/dev/sdq", "/dev/sdr"]);
+    let v = zfsmirror("/dev/vda, /dev/vdb");
+    assert_eq!(bios_grub_of_mirror(&v), ["/dev/sdq", "/dev/sdr"]);
+}
+
+/// A debconf answer that names every disk of the layout is the list: a
+/// disk whose MBR held GRUB but that debconf leaves out stays as it was.
+#[test]
+fn bios_grub_debconf_whole_answer_is_the_list() {
+    assert_eq!(bios_grub_of_mirror(&zfsmirror("/dev/vdb")), ["/dev/sdr"]);
 }
 
 /// stick-stacks Q41 drop1: the stick dumped ubuntu26-zfsmirror with disk 1
@@ -63,1001 +112,1104 @@ fn bios_grub_on_both_disks_of_a_whole_zfsmirror() {
 /// GRUB 2 gets it, as a whole restore of the guest's own dump does.
 #[test]
 fn bios_grub_on_the_backup_disk_and_the_one_the_heal_added() {
-    let debconf = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
-    let mut j = zfsmirror_json().replace(debconf, "@DEBCONF@");
-    for n in 1..=3 {
-        j = j.replace(&format!("vda{n}"), &format!("nvme0n1p{n}"));
-    }
-    j = j.replace("vda", "nvme0n1").replace("@DEBCONF@", debconf);
-    let mut v = crate::json::parse(&j).unwrap();
-    // The added disk as the heal makes it: no links, no serial.
-    let disks = v
-        .get_mut("storage")
-        .and_then(|s| s.get_mut("disks"))
-        .and_then(Value::as_array_mut)
-        .unwrap();
-    let added = disks
-        .iter_mut()
-        .find(|k| k.get("name").and_then(Value::as_str) == Some("vdb"))
-        .unwrap();
+    // autorewritten
+    let dump = swapped(&corpus_json("ubuntu26-zfsmirror"), BOTH_DISKS, "@ANSWER@");
+    let renamed = renamed_all(
+        &dump,
+        &[
+            ("vda1", "nvme0n1p1"),
+            ("vda2", "nvme0n1p2"),
+            ("vda3", "nvme0n1p3"),
+            ("vda", "nvme0n1"),
+            ("@ANSWER@", BOTH_DISKS),
+        ],
+    );
+    let mut v = json(&renamed);
+    let added = disk_mut(&mut v, "vdb");
+    let boot_code = added.at(&["boot_code", "kind"]).and_then(Value::as_str);
     assert_eq!(
-        added.at(&["boot_code", "kind"]).and_then(Value::as_str),
+        boot_code,
         Some("grub2"),
         "the heal's copy keeps the template's boot_code"
     );
     added.put("links", Value::Arr(vec![]));
     added.put("serial", Value::Null);
-    let j = v.compact();
-    let b = zfsmirror_built(&j, &[("nvme0n1", "nvme0n1"), ("vdb", "nvme1n1")]);
-    let mut got = bios_grub_targets(&b);
-    got.sort();
-    assert_eq!(got, ["/dev/nvme0n1", "/dev/nvme1n1"]);
-    let bt = text(b.stage(Stage::Boot));
+
+    let b = built_on(&v, &[("nvme0n1", "nvme0n1"), ("vdb", "nvme1n1")], &[]);
+    let mut disks = bios_grub_targets(&b);
+    disks.sort();
+    assert_eq!(disks, ["/dev/nvme0n1", "/dev/nvme1n1"]);
+    assert_lacks!(boot_text(&b), "grub-install --target=i386-pc /dev/vda");
+}
+
+/// A stale debconf answer (it names /dev/vdz, gone) adds the disks that GRUB
+/// reads /boot from and whose MBR held GRUB 2 with its core.  Not one outside
+/// that set, which debconf left out, nor one with GRUB's boot.img without its
+/// core (leftover bytes; both the zfsmirror review's).
+#[test]
+fn bios_grub_with_a_stale_answer_adds_the_boot_set() {
+    // autorewritten
+    let stale = || zfsmirror("/dev/vdb, /dev/vdz");
+    assert_eq!(bios_grub_of_mirror(&stale()), ["/dev/sdr", "/dev/sdq"]);
+
+    let mut outside = stale();
+    let arrays = at_mut(&mut outside, "storage.md_arrays").as_array_mut();
+    let mut arrays = arrays.unwrap().iter_mut();
+    let md0 = arrays.find(|m| m.get_str("name") == Some("md0")).unwrap();
+    md0.put("slaves", vec!["vdb1"]);
+    let members = at_mut(md0, "md.members").as_array_mut().unwrap();
+    members.retain(|m| m.get_str("device") == Some("vdb1"));
+    assert_eq!(bios_grub_of_mirror(&outside), ["/dev/sdr"]);
+
+    let mut no_core = stale();
+    let vda = disk_mut(&mut no_core, "vda");
+    set(vda, "boot_code.grub_core_present", false);
+    assert_eq!(bios_grub_of_mirror(&no_core), ["/dev/sdr"]);
+}
+
+/// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
+/// the md RAID1 by hand.  The partition stage blanks disk 2's MBR: it must
+/// get boot code again, or a note must say that it gets none.
+#[test]
+fn a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid() {
+    // autorewritten
+    let mut v = zfsmirror("/dev/vda");
+    let vdb = disk_mut(&mut v, "vdb");
+    let core = vdb.at(&["boot_code", "grub_core_present"]);
+    assert_eq!(core, Some(&Value::Bool(true)));
+    let b = built_on(&v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+    assert_empty!(b.problems);
+    let targets = bios_grub_targets(&b);
+    let said = b.notes.iter().any(|n| {
+        (n.contains("vdb") || n.contains("/dev/sdr"))
+            && (n.contains("GRUB") || n.contains("boot code"))
+    });
     assert!(
-        !bt.contains("grub-install --target=i386-pc /dev/vda"),
-        "{bt}"
+        said || targets.iter().any(|d| d == "/dev/sdr"),
+        "disk 2 gets no BIOS boot code and no note says so: grub-install on {targets:?}\nnotes: {:?}",
+        b.notes
     );
 }
 
-/// A debconf answer that names every disk of the layout is the list: a
-/// disk whose MBR held GRUB but that debconf leaves out stays as it was.
-#[test]
-fn bios_grub_debconf_whole_answer_is_the_list() {
-    let j = zfsmirror_json().replace(
-        r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#,
-        r#""grub-pc/install_devices": "/dev/vdb""#,
-    );
-    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
-    assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
-}
+// GRUB for BIOS on a disk whose last partition is NILFS2, to the disk's end:
+// GRUB would take that one's secondary superblock, in the last whole 4 KiB of
+// the disk, for a filesystem on the whole disk, so `GRUB_BIOS_NILFS2` clears
+// its magic while grub-install runs (t2h-20261119T1959-f82c).
 
-/// zfsmirror with debconf answering ANSWER, /boot's md0 left with only
-/// vdb1 when `md_on_vdb_only`, and vda's recorded core set to CORE.
-fn zfsmirror_variant(answer: &str, md_on_vdb_only: bool, core: bool) -> String {
-    let j = zfsmirror_json().replace(
-        r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#,
-        &format!(r#""grub-pc/install_devices": "{answer}""#),
-    );
-    let mut v = crate::json::parse(&j).unwrap();
-    if md_on_vdb_only {
-        let md = v
-            .at_mut(&["storage", "md_arrays"])
-            .and_then(Value::as_array_mut)
-            .unwrap()
-            .iter_mut()
-            .find(|m| m.get("name").and_then(Value::as_str) == Some("md0"))
-            .unwrap();
-        md.put("slaves", Value::Arr(vec![Value::from("vdb1")]));
-        md.at_mut(&["md", "members"])
-            .and_then(Value::as_array_mut)
-            .unwrap()
-            .retain(|m| m.get("device").and_then(Value::as_str) == Some("vdb1"));
-    }
-    let vda = v
-        .at_mut(&["storage", "disks"])
-        .and_then(Value::as_array_mut)
-        .unwrap()
-        .iter_mut()
-        .find(|k| k.get("name").and_then(Value::as_str) == Some("vda"))
-        .unwrap();
-    vda.get_mut("boot_code")
-        .unwrap()
-        .put("grub_core_present", Value::Bool(core));
-    v.compact()
-}
-
-/// A stale debconf answer (it names /dev/vdz, gone) adds the disks GRUB
-/// reads /boot from whose MBR held GRUB 2 with its core: vda carries
-/// /boot's md0 with vdb.
-#[test]
-fn bios_grub_stale_answer_adds_the_boot_set() {
-    let j = zfsmirror_variant("/dev/vdb, /dev/vdz", false, true);
-    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
-    assert_eq!(bios_grub_targets(&b), ["/dev/sdr", "/dev/sdq"]);
-}
-
-/// A stale debconf answer adds no disk outside the boot set, though its
-/// MBR held GRUB 2 (zfsmirror review): vda carries none of /boot's md0
-/// here, and debconf left it out, so it stays as it was.
-#[test]
-fn bios_grub_stale_answer_leaves_a_disk_outside_the_boot_set() {
-    let j = zfsmirror_variant("/dev/vdb, /dev/vdz", true, true);
-    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
-    assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
-}
-
-/// A stale debconf answer adds no disk whose MBR held GRUB's boot.img
-/// without its core (leftover bytes, zfsmirror review).
-#[test]
-fn bios_grub_stale_answer_needs_the_core() {
-    let j = zfsmirror_variant("/dev/vdb, /dev/vdz", false, false);
-    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
-    assert_eq!(bios_grub_targets(&b), ["/dev/sdr"]);
-}
-
-/// zorin18's / is NILFS2, the MBR disk's last partition, to the disk's
-/// end: BIOS grub-install runs through `GRUB_BIOS_NILFS2`
-/// (t2h-20261119T1959-f82c).  A layout without NILFS2 runs it plain.
+/// zorin18's / is one.  A layout without NILFS2 runs grub-install plain.
 #[test]
 fn bios_grub_install_with_nilfs2_at_the_disk_end() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/zorin18/src.json"
-    ))
-    .unwrap();
-    let b = built_from(&j, &[]);
-    let c = b
-        .stage(Stage::Boot)
-        .iter()
-        .find(|c| c.argv.iter().any(|a| a == "grub-install"))
-        .expect("no grub-install")
-        .clone();
-    assert_eq!(c.argv[..2], ["sh", "-c"]);
-    assert_eq!(c.argv[2], GRUB_BIOS_NILFS2);
+    // autorewritten
+    let b = built_from(&corpus_json("zorin18"), &[]);
+    let install = grub_install_of(&b);
+    assert_eq!(install.argv[..3], ["sh", "-c", GRUB_BIOS_NILFS2]);
     assert_eq!(
-        c.argv[3..],
-        [
-            "sh",
-            "/dev/vdb",
-            "chroot",
-            "/mnt/bko-target",
-            "grub-install",
-            "--target=i386-pc",
-            "/dev/vdb"
-        ]
+        install.argv[3..].join(" "),
+        "sh /dev/vdb chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb"
     );
-    let bt = text(b.stage(Stage::Boot));
-    assert_eq!(bt.matches(" grub-install --target=").count(), 1, "{bt}");
-    assert!(
-        bt.contains("# /dev/vdb: GRUB would take a NILFS2 partition's secondary superblock"),
-        "{bt}"
+    let boot = boot_text(&b);
+    let installs = boot.matches(" grub-install --target=").count();
+    assert_eq!(installs, 1, "{boot}");
+    assert_has!(
+        boot,
+        "# /dev/vdb: GRUB would take a NILFS2 partition's secondary superblock"
     );
-    assert!(!text(built(&[]).stage(Stage::Boot)).contains("GRUB would take a NILFS2"));
+    assert_lacks!(boot_text(&built(&[])), "GRUB would take a NILFS2");
 }
 
-/// `GRUB_BIOS_NILFS2` run on a file for the disk, with a blockdev that
-/// knows files: the command sees the last 4 KiB's magic cleared (the
-/// cache flushed before each read and each write of it), the disk is as
-/// it was after, and the command's exit status is the script's.  Without
-/// the magic, the disk isn't written.
+/// A file for the disk, on which `GRUB_BIOS_NILFS2` runs a command, with a
+/// blockdev that knows files and logs each flush.
+struct Nilfs2Disk {
+    tree: Tree,
+    disk: PathBuf,
+    log: PathBuf,
+}
+
+/// 64 KiB and 1 KiB more: the superblock is in the last whole 4 KiB, its
+/// magic two bytes at `NILFS2_MAGIC`.
+const NILFS2_DISK: usize = 65 * 1024;
+const NILFS2_SUPERBLOCK: usize = 15 * 4096;
+const NILFS2_MAGIC: usize = NILFS2_SUPERBLOCK + 6;
+
+impl Nilfs2Disk {
+    fn new(tag: &str) -> Self {
+        let tree = Tree::new(tag);
+        let (disk, log) = (tree.p("/d/disk"), tree.p("/d/log"));
+        let it = Self { tree, disk, log };
+        it.program(
+            "blockdev",
+            "case $1 in --flushbufs) echo flush >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac",
+        );
+        it
+    }
+
+    fn program(&self, name: &str, body: &str) {
+        let path = format!("/bin/{name}");
+        self.tree.file(&path, format!("#!/bin/sh\n{body}\n"));
+        executable(self.tree.p(&path));
+    }
+
+    /// The disk's bytes, with MAGIC in its superblock's place.
+    fn image(magic: [u8; 2]) -> Vec<u8> {
+        let mut image = vec![0; NILFS2_DISK];
+        image[NILFS2_DISK - 1] = 0xaa;
+        image[NILFS2_SUPERBLOCK] = 2;
+        image[NILFS2_MAGIC..NILFS2_MAGIC + 2].copy_from_slice(&magic);
+        image[NILFS2_MAGIC + 2..NILFS2_MAGIC + 10].copy_from_slice(b"rest of ");
+        image
+    }
+
+    /// Puts IMAGE on the disk and runs the sh script GRUB with ARGS under
+    /// `GRUB_BIOS_NILFS2`; the disk must end as it was.  What it printed and
+    /// what is in the log.
+    #[track_caller]
+    fn run(&self, image: &[u8], grub: &str, args: &[i32]) -> (Output, String) {
+        // autorewritten
+        self.tree.file("/d/disk", image);
+        let _ = std::fs::remove_file(&self.log);
+        let path = std::env::var("PATH").unwrap_or_default();
+        let output = Command::new("sh")
+            .args(["-c", GRUB_BIOS_NILFS2, "sh"])
+            .arg(&self.disk)
+            .args(["sh", "-c", grub, "grub"])
+            .args(args.iter().map(i32::to_string))
+            .env("PATH", format!("{}:{path}", self.tree.p("/bin").display()))
+            .output()
+            .unwrap();
+        let disk = std::fs::read(&self.disk).unwrap();
+        assert!(disk == image, "{args:?}: the disk changed: {output:?}");
+        (output, std::fs::read_to_string(&self.log).unwrap())
+    }
+}
+
+const MAGIC: [u8; 2] = [0x34, 0x34];
+
+/// The command sees the magic cleared (the cache flushed before each read and
+/// each write of it), and its exit status is the script's.  Without the magic,
+/// the disk isn't written.
 #[test]
 fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
-    let t = crate::testutil::Tree::new("grub-nilfs2");
-    t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo \"flush $2\" >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
-    crate::testutil::executable(t.p("/bin/blockdev"));
-    let path = format!(
-        "{}:{}",
-        t.p("/bin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    // 64 KiB and 1 KiB more: the superblock is at the last whole 4 KiB.
-    let size = 65 * 1024;
-    let at = (size / 4096 - 1) * 4096;
-    let mut sb = vec![0u8; 4096];
-    sb[..8].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0x34, 0x34]);
-    sb[8..16].copy_from_slice(b"rest of ");
-    let disk = t.p("/d/disk");
-    let log = t.p("/d/log");
-    // What GRUB sees: bytes 6 and 7 of the last 4 KiB, then exit RC.
+    // autorewritten
+    let t = Nilfs2Disk::new("grub-nilfs2");
+    // What GRUB sees of the magic goes to the log; then exit $1.
     let grub = format!(
-        "dd if={} bs=1 skip={} count=2 status=none | od -An -tx1 | tr -d ' \\n' >> {}; echo >> {}; exit \"$1\"",
-        disk.display(),
-        at + 6,
-        log.display(),
-        log.display()
+        "dd if={} bs=1 skip={NILFS2_MAGIC} count=2 status=none | od -An -tx1 | tr -d ' \\n' >> {log}; echo >> {log}; exit \"$1\"",
+        t.disk.display(),
+        log = t.log.display()
     );
-    for (magic, rc) in [(true, 0), (true, 1), (false, 0), (false, 3)] {
-        let mut img = vec![0u8; size];
-        img[size - 1] = 0xaa;
-        if magic {
-            img[at..at + 4096].copy_from_slice(&sb);
-        } else {
-            img[at + 6..at + 8].copy_from_slice(&[0x12, 0x34]);
-        }
-        t.file("/d/disk", &img);
-        let _ = std::fs::remove_file(&log);
-        let o = std::process::Command::new("sh")
-            .args([
-                "-c",
-                GRUB_BIOS_NILFS2,
-                "sh",
-                disk.to_str().unwrap(),
-                "sh",
-                "-c",
-                &grub,
-                "grub",
-                &rc.to_string(),
-            ])
-            .env("PATH", &path)
-            .output()
-            .unwrap();
-        assert_eq!(
-            o.status.code(),
-            Some(rc),
-            "{magic} {rc}: {}",
-            String::from_utf8_lossy(&o.stderr)
-        );
-        let seen = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            seen,
-            format!(
-                "flush {d}\n{}\n",
-                if magic {
-                    format!("flush {d}\n0000\nflush {d}\nflush {d}", d = disk.display())
-                } else {
-                    "1234".to_string()
-                },
-                d = disk.display()
-            ),
-            "{magic} {rc}"
-        );
-        assert_eq!(
-            std::fs::read(&disk).unwrap(),
-            img,
-            "{magic} {rc}: the disk changed"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&o.stdout).contains("NILFS2 superblock"),
-            magic,
-            "{magic} {rc}"
-        );
+    let hidden = "flush\nflush\n0000\nflush\nflush\n";
+    let as_it_is = "flush\n1234\n";
+    for (magic, status, want) in [
+        (MAGIC, 0, hidden),
+        (MAGIC, 1, hidden),
+        ([0x12, 0x34], 0, as_it_is),
+        ([0x12, 0x34], 3, as_it_is),
+    ] {
+        let (output, log) = t.run(&Nilfs2Disk::image(magic), &grub, &[status]);
+        let case = format!("{magic:x?} {status}: {output:?}");
+        assert_eq!(output.status.code(), Some(status), "{case}");
+        assert_eq!(log, want, "{case}");
+        let said = out_of(&output).contains("NILFS2 superblock");
+        assert_eq!(said, magic == MAGIC, "{case}");
     }
 }
 
-/// `GRUB_BIOS_NILFS2` when the mounted NILFS2 writes its secondary
-/// superblock back while the command runs (a superblock commit that
-/// flips onto it: its in-memory copy has the magic; holt:zorin18 on
-/// clementi, t2h-20261209T0427-7ba7): a failed command runs again, the
-/// magic cleared again after a sync, three runs at most; a command that
-/// succeeded isn't run again; a failure with the magic still cleared isn't
-/// retried.  The cache is flushed before each write of the magic too, not
-/// only before each read: the `sync` after the last read commits a
-/// superblock through the partition, which dd's read-modify-write through
-/// the whole disk's stale cache would undo.  The disk ends as it was each
-/// time.
+/// When the mounted NILFS2 writes its secondary superblock back while the
+/// command runs (a superblock commit that flips onto it: its in-memory copy
+/// has the magic; holt:zorin18 on clementi, t2h-20261209T0427-7ba7): a failed
+/// command runs again, the magic cleared again after a sync, three runs at
+/// most; a command that succeeded isn't run again; a failure with the magic
+/// still cleared isn't retried.  The cache is flushed before each write of the
+/// magic too, not only before each read: the `sync` after the last read
+/// commits a superblock through the partition, which dd's read-modify-write
+/// through the whole disk's stale cache would undo.
 #[test]
 fn grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back() {
-    let t = crate::testutil::Tree::new("grub-nilfs2-back");
-    let d = t.p("/d");
-    t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo flush >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
-    t.file(
-        "/bin/sync",
-        &format!("#!/bin/sh\necho sync >> {}/log\n", d.display()),
-    );
-    for b in ["/bin/blockdev", "/bin/sync"] {
-        crate::testutil::executable(t.p(b));
-    }
-    let path = format!(
-        "{}:{}",
-        t.p("/bin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let size = 65 * 1024;
-    let at = (size / 4096 - 1) * 4096;
-    let mut img = vec![0u8; size];
-    img[size - 1] = 0xaa;
-    img[at..at + 8].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0x34, 0x34]);
-    img[at + 8..at + 16].copy_from_slice(b"rest of ");
-    let disk = t.p("/d/disk");
-    let log = t.p("/d/log");
-    let cnt = t.p("/d/cnt");
-    // GRUB: logs the magic it sees; while cnt > 0, NILFS2 writes the
-    // magic back during the run, which then exits $1; else it exits $2.
+    // autorewritten
+    let t = Nilfs2Disk::new("grub-nilfs2-back");
+    let log = t.log.display();
+    t.program("sync", &format!("echo sync >> {log}"));
+    // GRUB logs the magic that it sees.  While the count in d/left is over 0,
+    // NILFS2 writes the magic back during the run, which then exits $1; else
+    // it exits $2.
+    let (disk, left) = (t.disk.display(), t.tree.p("/d/left"));
+    let left = left.display();
     let grub = format!(
-        "m=$(dd if={disk} bs=1 skip={o} count=2 status=none | od -An -tx1 | tr -d ' \\n'); echo \"grub $m\" >> {log}; n=$(cat {cnt}); \
-         if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {cnt}; printf 44 | dd of={disk} bs=1 seek={o} count=2 conv=notrunc status=none; exit \"$1\"; fi; exit \"$2\"",
-        disk = disk.display(),
-        log = log.display(),
-        cnt = cnt.display(),
-        o = at + 6
+        "m=$(dd if={disk} bs=1 skip={NILFS2_MAGIC} count=2 status=none | od -An -tx1 | tr -d ' \\n'); echo \"grub $m\" >> {log}; n=$(cat {left}); \
+         if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {left}; printf 44 | dd of={disk} bs=1 seek={NILFS2_MAGIC} count=2 conv=notrunc status=none; exit \"$1\"; fi; exit \"$2\""
     );
-    // (rewrites, exit when rewritten, exit otherwise) -> (status, runs)
-    for (n, rc_back, rc, want, runs) in [
-        (1, 1, 0, 0, 2),
-        (9, 1, 0, 1, 3),
-        (1, 0, 0, 0, 1),
-        (0, 1, 1, 1, 1),
+    // How often it is written back; the exits; the script's, and its runs.
+    for (written_back, exits, status, runs) in [
+        (1, [1, 0], 0, 2),
+        (9, [1, 0], 1, 3),
+        (1, [0, 0], 0, 1),
+        (0, [1, 1], 1, 1),
     ] {
-        t.file("/d/disk", &img);
-        t.file("/d/cnt", format!("{n}\n").as_bytes());
-        let _ = std::fs::remove_file(&log);
-        let o = std::process::Command::new("sh")
-            .args([
-                "-c",
-                GRUB_BIOS_NILFS2,
-                "sh",
-                disk.to_str().unwrap(),
-                "sh",
-                "-c",
-                &grub,
-                "grub",
-                &rc_back.to_string(),
-                &rc.to_string(),
-            ])
-            .env("PATH", &path)
-            .output()
-            .unwrap();
-        let what = format!("{n} {rc_back} {rc}: {}", String::from_utf8_lossy(&o.stderr));
-        assert_eq!(o.status.code(), Some(want), "{what}");
-        let seen = std::fs::read_to_string(&log).unwrap();
-        // The last run's magic still cleared (fewer rewrites than runs): put back.
-        let run = "sync\nflush\ngrub 0000\nflush\n";
-        let back = if n < runs { "flush\n" } else { "" };
-        assert_eq!(seen, format!("flush\n{}{back}", run.repeat(runs)), "{what}");
-        assert_eq!(
-            std::fs::read(&disk).unwrap(),
-            img,
-            "{what}: the disk changed"
-        );
-        assert_eq!(
-            String::from_utf8_lossy(&o.stdout).contains("its magic cleared again"),
-            runs > 1,
-            "{what}"
-        );
+        t.tree.file("/d/left", format!("{written_back}\n"));
+        let (output, log) = t.run(&Nilfs2Disk::image(MAGIC), &grub, &exits);
+        let case = format!("{written_back} {exits:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(status), "{case}");
+        // The last run's magic still cleared: it is put back.
+        let put_back = if written_back < runs { "flush\n" } else { "" };
+        let each = "sync\nflush\ngrub 0000\nflush\n".repeat(runs);
+        assert_eq!(log, format!("flush\n{each}{put_back}"), "{case}");
+        let again = out_of(&output).contains("its magic cleared again");
+        assert_eq!(again, runs > 1, "{case}");
+    }
+}
+
+// Each system's tools and directory.
+
+/// The sample with GRUB on UEFI (LOADER's other fields), as OS at VERSION,
+/// with FILES on its ESP and the firmware's variables EFI.
+fn uefi_grub((os, version): (&str, &str), loader: &str, files: &[&str], efi: &str) -> Value {
+    let mut v = uefi_sample(files, efi);
+    set_os(&mut v, os, version);
+    let loader = format!(r#"{{"name": "grub", "firmware": "uefi", {loader}}}"#);
+    set(&mut v, "boot.loader", json(&loader));
+    v
+}
+
+#[test]
+fn update_grub_runs_in_the_sources_language() {
+    let v = changed(
+        &sample::bios_mbr(),
+        &[("boot.grub.grub_cfg", r#"{"lang": "en_US"}"#)],
+    );
+    assert_has!(
+        boot_text(&built_from(&v, &[])),
+        "chroot /mnt/bko-target env LANG=en_US.UTF-8 update-grub\n"
+    );
+}
+
+/// KDE neon, and elementary OS (docs/design/elementary.md, decision 5): by
+/// their IDs, not grub-mkconfig.
+#[test]
+fn ubuntus_derivatives_have_its_update_grub() {
+    for (os, version) in [("neon", "24.04"), ("elementary", "8")] {
+        let mut v = json(&sample::bios_mbr());
+        set_os(&mut v, os, version);
+        let boot = boot_text(&built_from(&v, &[]));
+        assert_has!(boot, UPDATE_GRUB, "{os}");
+        assert_lacks!(boot, "grub-mkconfig", "{os}");
     }
 }
 
 #[test]
-fn update_grub_lang() {
-    let j = sample::bios_mbr().replace(
-        r#""grub": {"debconf""#,
-        r#""grub": {"grub_cfg": {"lang": "en_US"}, "debconf""#,
-    );
-    let bt = text(built_from(&j, &[]).stage(Stage::Boot));
-    assert!(
-        bt.contains("chroot /mnt/bko-target env LANG=en_US.UTF-8 update-grub\n"),
-        "{bt}"
-    );
+fn kde_neons_grub_through_shim_is_in_efi_neon() {
+    let entry = one_entry("neon", r"\EFI\neon\shimx64.efi");
+    let mut v = uefi_grub(("neon", "24.04"), r#""via_shim": false"#, &[], &entry);
+    set(&mut v, "boot.esps", Value::Arr(vec![]));
+    let b = built_from(&v, &[]);
+    assert_eq!(id_written(&b), "neon");
+    assert_has!(boot_text(&b), "update-grub\n");
+    assert_lacks!(boot_text(&b), "grub-mkconfig");
 }
 
-/// KDE neon: Ubuntu's update-grub, and its GRUB through shim in EFI/neon.
-#[test]
-fn kde_neon_boot_tools() {
-    let neon = sample::bios_mbr().replace(
-        r#""id": "debian", "version_id": "13""#,
-        r#""id": "neon", "version_id": "24.04""#,
-    );
-    let bt = text(built_from(&neon, &[]).stage(Stage::Boot));
-    assert!(
-        bt.contains("chroot /mnt/bko-target env LANG=C update-grub\n")
-            && !bt.contains("grub-mkconfig"),
-        "{bt}"
-    );
-    let entry = r#"{"number": "0001", "description": "neon", "file": "\\EFI\\neon\\shimx64.efi", "partition": {"device": "vda1"}}"#;
-    let uefi = neon
-        .replace(
-            r#""firmware": {"mode": "bios"}"#,
-            r#""firmware": {"mode": "uefi"}"#,
-        )
-        .replace(r#""firmware": "bios""#, r#""firmware": "uefi""#)
-        .replace(
-            r#""efi": null,"#,
-            &format!(r#""efi": {{"entries": [{entry}], "boot_order": ["0001"]}}, "esps": [],"#),
-        );
-    let bt = text(built_from(&uefi, &[]).stage(Stage::Boot));
-    let at = bt.find("--bootloader-id=").expect(&bt) + "--bootloader-id=".len();
-    assert_eq!(bt[at..].split_whitespace().next(), Some("neon"), "{bt}");
-    assert!(
-        bt.contains("update-grub\n") && !bt.contains("grub-mkconfig"),
-        "{bt}"
-    );
+/// openSUSE Leap 16 (docs/design/leap16.md, L2) and `AlmaLinux` 10
+/// (docs/design/alma.md), with GRUB 2 through shim.
+const LEAP: (&str, &str) = ("opensuse-leap", "16.1");
+const LEAPS_SHIM: &str = r"\EFI\opensuse\shim.efi";
+const ALMA: (&str, &str) = ("almalinux", "10.3");
+const ALMAS_SHIM: &str = r"\EFI\almalinux\shimx64.efi";
+
+/// The sample as an RPM system with GRUB 2 through shim, started by the entry
+/// LABEL for LOADER.
+fn grub2_through_shim(os: (&str, &str), label: &str, loader: &str) -> Value {
+    // autorewritten
+    let entry = one_entry(label, loader);
+    let mut v = uefi_grub(os, r#""via_shim": true"#, &[], &entry);
+    // This bko-holt's dump: its package list is the source's own
+    // (`foreign_package_list`).
+    set(&mut v, "boot.package_db", "rpm");
+    set(&mut v, "boot.esps", Value::Arr(vec![]));
+    set(&mut v, "boot.grub", json(r#"{"dir": "/boot/grub2"}"#));
+    let dracut = json(r#"{"generator": "dracut"}"#);
+    set(&mut v, "boot.initramfs", dracut);
+    v
 }
 
-/// openSUSE Leap 16 on UEFI (docs/design/leap16.md, L2): GRUB 2
-/// through shim in EFI/opensuse, as Fedora's and Tumbleweed's: no
-/// grub2-install or shim-install over the signed files the ESP brings
-/// back, grub2-mkconfig, dracut, and the source's boot entry made again.
+/// As Fedora's, Rocky's and Tumbleweed's: no grub2-install or shim-install
+/// over the signed files that the ESP brings back; dracut, grub2-mkconfig, and
+/// the source's boot entry made again.
 #[test]
-fn leap16_uefi_grub_through_shim() {
-    let entry = r#"{"number": "0001", "description": "opensuse-secureboot", "file": "\\EFI\\opensuse\\shim.efi", "partition": {"device": "vda1"}}"#;
-    let j = sample::bios_mbr()
-        .replace(r#""id": "debian", "version_id": "13""#, r#""id": "opensuse-leap", "version_id": "16.1""#)
-        // This bko-holt's dump: its package list is the source's own
-        // (`foreign_package_list`).
-        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
-        .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
-        .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
-        .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}, "esps": [],"#))
-        .replace(r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#, r#""grub": {"dir": "/boot/grub2"}, "initramfs": {"generator": "dracut"}"#);
-    assert!(
-        j.contains("opensuse-leap")
-            && j.contains("/boot/grub2")
-            && j.contains("shim.efi")
-            && j.contains(r#""via_shim": true"#)
-    );
-    let b = built_from(&j, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    for no in [
-        "grub2-install",
-        "grub-install",
-        "shim-install",
-        "update-grub",
-        "grub-mkconfig",
+fn grub2_through_shim_is_not_installed_again() {
+    // autorewritten
+    for (os, label, loader) in [
+        (LEAP, "opensuse-secureboot", LEAPS_SHIM),
+        (ALMA, "AlmaLinux", ALMAS_SHIM),
     ] {
-        assert!(!bt.contains(no), "{no}: {bt}");
+        let b = built_from(&grub2_through_shim(os, label, loader), &[]);
+        assert_empty!(b.problems, "{os:?}");
+        let boot = boot_text(&b);
+        for other in [
+            "grub2-install",
+            "grub-install",
+            "shim-install",
+            "update-grub",
+            "grub-mkconfig",
+        ] {
+            assert_lacks!(boot, other, "{os:?}");
+        }
+        let entry = entry_made(label, loader);
+        assert_order!(boot, ["dracut --force", GRUB2_MKCONFIG, &entry], "{os:?}");
+        assert_has!(boot, OS_PROBER_OFF, "{os:?}");
+        assert_starts!(
+            b.notes,
+            "UEFI GRUB 2 through shim (Fedora, Rocky, openSUSE)",
+            "{os:?}"
+        );
     }
-    let cfg = "chroot /mnt/bko-target env LANG=C grub2-mkconfig -o /boot/grub2/grub.cfg\n";
-    let nvram = "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label opensuse-secureboot --loader '\\EFI\\opensuse\\shim.efi'\n";
-    let (d, c, e) = (
-        bt.find("dracut --force").expect(&bt),
-        bt.find(cfg).expect(&bt),
-        bt.find(nvram).expect(&bt),
-    );
-    assert!(d < c && c < e, "{bt}");
-    assert!(
-        bt.contains("mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober"),
-        "{bt}"
-    );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.starts_with("UEFI GRUB 2 through shim (Fedora, Rocky, openSUSE)")),
-        "{:?}",
-        b.notes
-    );
-    // The loader's directory is the entry's, EFI/opensuse.
-    let l = Layout::from_json(crate::json::parse(&j).unwrap()).unwrap();
-    let o = match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
-        crate::load::Parsed::Run(o) => o,
-        _ => unreachable!(),
-    };
-    let m = Mapping {
-        pairs: vec![("vda".into(), "vdb".into())],
-        ..Mapping::default()
-    };
-    let b = Builder {
-        layout: &l,
-        dumped: &l,
-        opts: &o,
-        names: Names {
-            layout: &l,
-            mapping: &m,
-            made: BTreeMap::new(),
-            nowhere: RefCell::default(),
-        },
-        problems: vec![],
-        notes: vec![],
-        codes: vec![],
-        note_codes: vec![],
-        closers: vec![],
-        openers: vec![],
-        undo: vec![],
-        opened: vec![],
-        kept: vec![],
-        pools: vec![],
-        filesystems: vec![],
-        datasets: vec![],
-        mount_points: vec![],
-        mounted_later: vec![],
-        fam: None,
-        btrfs: BTreeMap::new(),
-        not_made: BTreeMap::new(),
-        readonly_later: vec![],
-        rules_later: vec![],
-        zfs_mounted: std::cell::OnceCell::new(),
-        be_mounts: vec![],
-        be_restored: vec![],
-        key_asks: vec![],
-        luks_anew: vec![],
-        key_files_added: BTreeMap::new(),
-        under: BTreeMap::new(),
-        accepted: BTreeSet::new(),
-        luks_unread: Vec::new(),
-        unmade: BTreeSet::new(),
-        lost_said: BTreeSet::new(),
-        own_first: None,
-        unlisted_btrfs_ways: vec![],
-        unlisted_globs: vec![],
-        grub_efi_written: None,
-        zfs_set_aside: vec![],
-        zfs_stale: vec![],
-        md_left_out: vec![],
-        unbacked: vec![],
-        closed: vec![],
-        unmounted: vec![],
-        left_empty_paths: vec![],
-        restore_options: vec![],
-        hidden: crate::covered::Hidden::default(),
-        moved: vec![],
-        moved_globs: vec![],
-        moved_dirs: vec![],
-        last: crate::load::landing::Last::default(),
-    };
+}
+
+/// The loader's directory is the entry's, EFI/opensuse.
+#[test]
+fn leap16s_grub_tools_are_grub2s() {
+    let l = grub2_through_shim(LEAP, "opensuse-secureboot", LEAPS_SHIM).layout();
+    let (opts, onto) = (options(&[]), mapping(&[("vda", "vdb")]));
+    let b = builder(&l, &opts, &onto);
     assert_eq!(b.bootloader_id(), "opensuse");
-    assert_eq!(
-        (b.grub_tool("install"), b.grub_tool("mkconfig")),
-        ("grub2-install", "grub2-mkconfig")
-    );
+    assert_eq!(b.grub_tool("install"), "grub2-install");
+    assert_eq!(b.grub_tool("mkconfig"), "grub2-mkconfig");
 }
 
-/// openSUSE Leap 16 on BIOS (no guest: docs/design/leap16.md):
-/// Tumbleweed's arm, grub2-install --target=i386-pc and grub2-mkconfig.
-/// The tumbleweed guest's dump, named Leap 16.1, plans the same boot
-/// stage.
+/// Load takes `AlmaLinux` by its osrel row, and only by its ID.
 #[test]
-fn leap16_bios_is_tumbleweeds() {
-    let tw = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/tumbleweed/src.json"
-    ))
-    .unwrap();
-    let leap = tw
-        .replace(
-            "\"id\": \"opensuse-tumbleweed\",\n    \"version_id\": \"20261103\"",
-            "\"id\": \"opensuse-leap\",\n    \"version_id\": \"16.1\"",
-        )
-        .replace(
-            r#""pretty_name": "openSUSE Tumbleweed""#,
-            r#""pretty_name": "openSUSE Leap 16.1""#,
-        );
-    assert!(
-        leap.contains(r#""id": "opensuse-leap""#)
-            && !leap.contains(r#""id": "opensuse-tumbleweed""#)
-    );
-    let (a, b) = (built_from(&tw, &[]), built_from(&leap, &[]));
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    assert_eq!(bt, text(a.stage(Stage::Boot)));
-    assert!(
-        bt.contains("grub2-install --target=i386-pc /dev/vdb\n")
-            && bt.contains("grub2-mkconfig -o /boot/grub2/grub.cfg\n"),
-        "{bt}"
-    );
-    assert!(
-        bt.contains("dracut --force")
-            && !bt.contains("grub-install")
-            && !bt.contains("update-grub"),
-        "{bt}"
-    );
+fn almalinux_by_another_id_is_refused() {
+    let v = grub2_through_shim(("alma", "10.3"), "AlmaLinux", ALMAS_SHIM);
+    let refusal = Layout::from_json(v).expect_err("refused");
+    assert_has!(refusal, "the source system is alma 10.3");
+    assert_has!(refusal, "AlmaLinux 10,");
 }
 
-/// AlmaLinux 10 on UEFI (docs/design/alma.md): Rocky's and Fedora's arm,
-/// GRUB 2 through shim in EFI/almalinux.  No grub2-install over the
-/// signed files the ESP brings back; dracut, grub2-mkconfig, and the
-/// source's boot entry (\EFI\almalinux\shimx64.efi) made again.
+/// Leap 16 and `AlmaLinux` 10 on BIOS have no guest: a guest of their family's,
+/// named so, has the boot stage of its own.
 #[test]
-fn almalinux10_uefi_grub_through_shim() {
-    let entry = r#"{"number": "0002", "description": "AlmaLinux", "file": "\\EFI\\almalinux\\shimx64.efi", "partition": {"device": "vda1"}}"#;
-    let j = sample::bios_mbr()
-        .replace(r#""id": "debian", "version_id": "13""#, r#""id": "almalinux", "version_id": "10.3""#)
-        // This bko-holt's dump: its package list is the source's own
-        // (`foreign_package_list`).
-        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
-        .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
-        .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
-        .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0002", "boot_order": ["0002"]}}, "esps": [],"#))
-        .replace(r#""grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}"#, r#""grub": {"dir": "/boot/grub2"}, "initramfs": {"generator": "dracut"}"#);
-    assert!(
-        j.contains(r#""id": "almalinux""#)
-            && j.contains("/boot/grub2")
-            && j.contains("shimx64.efi")
-            && j.contains(r#""via_shim": true"#)
-    );
-    let b = built_from(&j, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    for no in [
-        "grub2-install",
-        "grub-install",
-        "shim-install",
-        "update-grub",
-        "grub-mkconfig",
-    ] {
-        assert!(!bt.contains(no), "{no}: {bt}");
+fn leap16_and_almalinux10_on_bios_are_as_their_family() {
+    // autorewritten
+    for (guest, (os, version)) in [("tumbleweed", LEAP), ("rocky10-lvm", ALMA)] {
+        let theirs = corpus(guest);
+        let mut v = theirs.clone();
+        set_os(&mut v, os, version);
+        let b = built_from(&v, &[]);
+        assert_empty!(b.problems, "{os}");
+        let boot = boot_text(&b);
+        assert_eq!(boot, boot_text(&built_from(&theirs, &[])), "{os}");
+        for want in [
+            "grub2-install --target=i386-pc /dev/vdb\n",
+            "grub2-mkconfig -o /boot/grub2/grub.cfg\n",
+            "dracut --force",
+        ] {
+            assert_has!(boot, want, "{os}");
+        }
+        assert_lacks!(boot, "grub-install", "{os}");
+        assert_lacks!(boot, "update-grub", "{os}");
     }
-    let cfg = "chroot /mnt/bko-target env LANG=C grub2-mkconfig -o /boot/grub2/grub.cfg\n";
-    let nvram = "efibootmgr --quiet --create --disk /dev/vdb --part 1 --label AlmaLinux --loader '\\EFI\\almalinux\\shimx64.efi'\n";
-    let (d, c, e) = (
-        bt.find("dracut --force").expect(&bt),
-        bt.find(cfg).expect(&bt),
-        bt.find(nvram).expect(&bt),
-    );
-    assert!(d < c && c < e, "{bt}");
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.starts_with("UEFI GRUB 2 through shim (Fedora, Rocky, openSUSE)")),
-        "{:?}",
-        b.notes
-    );
-    // Load takes it by its osrel row, and only by its ID.
-    let other = j.replace(r#""id": "almalinux""#, r#""id": "alma""#);
-    let e = Layout::from_json(crate::json::parse(&other).unwrap())
-        .err()
-        .expect("refused");
-    assert!(
-        e.contains("the source system is alma 10.3") && e.contains("AlmaLinux 10,"),
-        "{e}"
-    );
 }
 
-/// AlmaLinux 10 on BIOS (no guest): the rocky10-lvm guest's dump, named
-/// AlmaLinux 10.3, plans Rocky's boot stage: grub2-install
-/// --target=i386-pc, grub2-mkconfig and dracut.
+// Kali (docs/design/kali.md): Debian's arms as they are, named EFI/kali.
+
+const KALIS_GRUB: &str = r#""via_shim": false, "package": "grub-efi-amd64""#;
+const KALIS_LOADER: &str = r"\EFI\kali\grubx64.efi";
+
+/// Kali on UEFI, its ESP with the removable copy too (force-efi-extra-removable).
+fn kali_uefi(loader: &str, efi: &str) -> Value {
+    let files = [
+        "EFI/BOOT/BOOTX64.EFI",
+        "EFI/BOOT/grubx64.efi",
+        "EFI/kali/grubx64.efi",
+        "EFI/kali/grub.cfg",
+    ];
+    uefi_grub(("kali", "2026.3"), loader, &files, efi)
+}
+
+const UPDATE_INITRAMFS: &str = "chroot /mnt/bko-target update-initramfs -u -k all\n";
+
+/// The vm-run guest: booted at the fallback path from blank variables, so no
+/// entry at all; the ESP's EFI/kali names it.  The removable copy comes back
+/// with the ESP; grub-install writes it again only with --removable.
 #[test]
-fn almalinux10_bios_is_rockys() {
-    let rocky = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/rocky10-lvm/src.json"
-    ))
-    .unwrap();
-    let alma = rocky
-        .replace(
-            "\"id\": \"rocky\",\n    \"version_id\": \"10.2\"",
-            "\"id\": \"almalinux\",\n    \"version_id\": \"10.3\"",
+fn kali_with_no_boot_entry() {
+    // autorewritten
+    let b = built_from(&kali_uefi(KALIS_GRUB, NO_ENTRIES), &[]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    let install = efi_install("kali") + "\n";
+    assert_order!(
+        boot,
+        [UPDATE_INITRAMFS, &install, OS_PROBER_OFF, UPDATE_GRUB]
+    );
+    assert_eq!(boot.matches("grub-install").count(), 1, "{boot}");
+    for other in [
+        "grub-mkconfig",
+        "--removable",
+        "efibootmgr",
+        "--target=i386-pc",
+    ] {
+        assert_lacks!(boot, other);
+    }
+}
+
+/// A real PC's install: the firmware's entry for EFI/kali is made again after
+/// update-grub.
+#[test]
+fn kali_with_its_boot_entry() {
+    // autorewritten
+    let v = kali_uefi(KALIS_GRUB, &one_entry("kali", KALIS_LOADER));
+    let install = efi_install("kali") + "\n";
+    let entry = entry_made("kali", KALIS_LOADER);
+    let boot = boot_text(&built_from(&v, &[]));
+    assert_order!(boot, [&*install, UPDATE_GRUB, &entry]);
+
+    let boot = boot_text(&built_from(&v, &["--removable"]));
+    assert_has!(
+        boot,
+        format!(
+            "*--force-extra-removable*) {} --force-extra-removable ;; ",
+            efi_install("kali")
         )
-        .replace(
-            r#""pretty_name": "Rocky Linux 10.2 (Red Quartz)""#,
-            r#""pretty_name": "AlmaLinux 10.3 (Mauve Lion)""#,
-        );
-    assert!(alma.contains(r#""id": "almalinux""#) && !alma.contains(r#""id": "rocky""#));
-    let (a, b) = (built_from(&rocky, &[]), built_from(&alma, &[]));
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    assert_eq!(bt, text(a.stage(Stage::Boot)));
-    assert!(
-        bt.contains("grub2-install --target=i386-pc /dev/vdb\n")
-            && bt.contains("grub2-mkconfig -o /boot/grub2/grub.cfg\n")
-            && bt.contains("dracut --force"),
-        "{bt}"
     );
+
+    let boot = boot_text(&built_from(&v, &["--no-nvram"]));
+    assert_has!(boot, install);
+    assert_lacks!(boot, "efibootmgr");
 }
 
-/// elementary OS (docs/design/elementary.md, decision 5): Ubuntu's
-/// update-grub by its ID, not grub-mkconfig.
+/// Kali has no shim-signed; one that had it: Debian's arm still.
 #[test]
-fn elementary_boot_tools() {
-    let e = sample::bios_mbr().replace(
-        r#""id": "debian", "version_id": "13""#,
-        r#""id": "elementary", "version_id": "8""#,
-    );
-    let bt = text(built_from(&e, &[]).stage(Stage::Boot));
-    assert!(
-        bt.contains("chroot /mnt/bko-target env LANG=C update-grub\n")
-            && !bt.contains("grub-mkconfig"),
-        "{bt}"
+fn kali_through_shim() {
+    // autorewritten
+    let loader =
+        r#""via_shim": true, "package": "grub-efi-amd64-signed", "shim_package": "shim-signed""#;
+    let shim = r"\EFI\kali\shimx64.efi";
+    let b = built_from(&kali_uefi(loader, &one_entry("kali", shim)), &[]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    assert_has!(boot, efi_install("kali") + "\n");
+    assert_has!(boot, UPDATE_GRUB);
+    assert_has!(boot, entry_made("kali", shim));
+    assert_lacks!(boot, "grub-mkconfig");
+}
+
+/// Debian's i386-pc arm, with debconf's note.
+#[test]
+fn kali_on_bios() {
+    // autorewritten
+    let mut v = json(&sample::bios_mbr());
+    set_os(&mut v, "kali", "2026.3");
+    let b = built_from(&v, &[]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    assert_order!(boot, [UPDATE_INITRAMFS, BIOS_GRUB_ON_VDB, UPDATE_GRUB]);
+    for other in ["x86_64-efi", "grub-mkconfig", "efibootmgr"] {
+        assert_lacks!(boot, other);
+    }
+    assert_starts!(
+        b.notes,
+        "debconf's grub-pc/install_devices still names the source's disks"
     );
 }
 
-/// --removable on elementary 8 (elementary8-luks's dump, the corpus's):
-/// its grub-install is Ubuntu's 2.12, which has no
-/// --force-extra-removable (`BackShot2`, the slim builder's seed 2: load
-/// boot failed on "unrecognized option") but --no-extra-removable, and
-/// writes the fallback path by default.  The option is chosen by the
-/// restored grub-install's --help: Debian's when it lists it, nothing
-/// when it lists Ubuntu's, upstream's copy when neither; then the
-/// fallback must be EFI/ubuntu's shim or GRUB, or load fails.
+// `AnduinOS` (docs/design/anduinos.md): Ubuntu's update-grub and the generic
+// dracut loop; through shim (or with the MOK in the dump) no grub-install,
+// only grub.cfg and the boot entry, and a note naming the MOK.
+
+/// A MOK of the dump's, and its fingerprint.
+const ANDUINOS_MOK: &str = r#""mok": {"cert": "/var/lib/shim-signed/mok/MOK.der", "sha256": "5d41402abc4b2a76b9719d911017c592aaaabbbbccccddddeeeeffff00001111"}"#;
+const ANDUINOS_SHIM: &str = r"\EFI\AnduinOS\shimx64.efi";
+
+/// Its own GRUB and shim, and those before 2.0.5: Ubuntu's signed ones.
+const ANDUINOS_PACKAGES: &str = r#"{"anduinos-grub": "2.0.5+repack1-2", "anduinos-shim-signed": "15.8-1", "anduinos-btrfs-snapshots-manager": "2.0.5-3", "dracut": "110-11ubuntu0.1"}"#;
+const UBUNTUS_PACKAGES: &str = r#"{"grub-efi-amd64-signed": "1.218+2.14-2ubuntu1", "shim-signed": "1.61+15.8-0ubuntu1", "dracut": "110-11ubuntu0.1"}"#;
+
+/// `AnduinOS` on UEFI, or on BIOS (LOADER None), as OS says it is.
+fn anduinos(os: (&str, &str), loader: Option<&str>, packages: &str) -> Value {
+    // autorewritten
+    let mut v = match loader {
+        None => json(&sample::bios_mbr()),
+        Some(loader) => {
+            let files = ["EFI/AnduinOS/shimx64.efi", "EFI/AnduinOS/grubx64.efi"];
+            let entry = one_entry("AnduinOS", ANDUINOS_SHIM);
+            uefi_grub(os, loader, &files, &entry)
+        }
+    };
+    set_os(&mut v, os.0, os.1);
+    let dracut = json(r#"{"generator": "dracut"}"#);
+    set(&mut v, "boot.initramfs", dracut);
+    set(&mut v, "boot.packages", json(packages));
+    v
+}
+
+const ANDUINOS: (&str, &str) = ("anduinos", "2.0.5");
+const MOK_NOTE: &str = "AnduinOS: shim, MokManager and AnduinOS's GRUB";
+const SNAPSHOTS_NOTE: &str =
+    "AnduinOS: the Disk Snapshots Manager's records name each snapshot by its Btrfs subvolume UUID";
+
+fn dracut_loop() -> String {
+    let script = shell_quote(DRACUT_EACH_KERNEL);
+    format!("chroot /mnt/bko-target sh -c {script}\n")
+}
+
+#[test]
+fn anduinos_through_shim_keeps_its_signed_grub() {
+    // autorewritten
+    let shim = format!(r#""via_shim": true, "package": "anduinos-grub", {ANDUINOS_MOK}"#);
+    let v = anduinos(ANDUINOS, Some(&shim), ANDUINOS_PACKAGES);
+    let b = built_from(&v, &[]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    for other in ["grub-install", "grub-mkconfig", "update-initramfs"] {
+        assert_lacks!(boot, other);
+    }
+    let entry = entry_made("AnduinOS", ANDUINOS_SHIM);
+    assert_order!(boot, [&*dracut_loop(), OS_PROBER_OFF, UPDATE_GRUB, &entry]);
+    let mok = notes_of(&b, MOK_NOTE);
+    for want in [
+        "signed with the MOK /var/lib/shim-signed/mok/MOK.der (SHA-256 5d41402abc4b2a76b9719d911017c592aaaabbbbccccddddeeeeffff00001111)",
+        "grub-install --target=x86_64-efi isn't run",
+        "`mokutil --import /var/lib/shim-signed/mok/MOK.der`, then confirm it at MokManager",
+        "or turn Secure Boot off",
+    ] {
+        assert_has!(mok, want);
+    }
+    assert_starts!(b.notes, SNAPSHOTS_NOTE);
+
+    let boot = boot_text(&built_from(&v, &["--no-nvram"]));
+    assert_lacks!(boot, "grub-install");
+    assert_lacks!(boot, "efibootmgr");
+    assert_has!(boot, "update-grub\n");
+}
+
+/// The MOK alone (booted at the fallback path, shim not told), or shim with
+/// anduinos-grub but no MOK in the dump: kept too.
+#[test]
+fn anduinos_with_shim_or_a_mok_alone_keeps_its_signed_grub() {
+    // autorewritten
+    let mok_alone = format!(r#""via_shim": false, {ANDUINOS_MOK}"#);
+    let unknown =
+        "signed with the MOK /var/lib/shim-signed/mok/MOK.der (its fingerprint not in the dump)";
+    for (loader, want) in [
+        (&*mok_alone, ""),
+        (r#""via_shim": true, "mok": null"#, ""),
+        (r#""via_shim": true"#, unknown),
+    ] {
+        let v = anduinos(ANDUINOS, Some(loader), ANDUINOS_PACKAGES);
+        let b = built_from(&v, &[]);
+        let boot = boot_text(&b);
+        assert_lacks!(boot, "grub-install", "{loader}");
+        assert_has!(boot, "update-grub\n", "{loader}");
+        assert_has!(notes_of(&b, MOK_NOTE), want, "{loader}");
+    }
+}
+
+/// Without shim or a MOK, or before 2.0.5 with Ubuntu's signed GRUB: Ubuntu's
+/// arm, the case of the ESP's directory kept.
+#[test]
+fn anduinos_with_ubuntus_grub_runs_grub_install() {
+    // autorewritten
+    let signed = r#""via_shim": true, "package": "grub-efi-amd64-signed""#;
+    for (loader, packages) in [
+        (r#""via_shim": false"#, ANDUINOS_PACKAGES),
+        (signed, UBUNTUS_PACKAGES),
+    ] {
+        let b = built_from(&anduinos(ANDUINOS, Some(loader), packages), &[]);
+        let install = efi_install("AnduinOS") + "\n";
+        assert_order!(
+            boot_text(&b),
+            [&*dracut_loop(), &install, UPDATE_GRUB],
+            "{loader}"
+        );
+        assert_empty!(notes_of(&b, MOK_NOTE), "{loader}");
+        let snapshots = notes_of(&b, SNAPSHOTS_NOTE).len();
+        assert_eq!(snapshots == 1, packages == ANDUINOS_PACKAGES, "{loader}");
+    }
+}
+
+#[test]
+fn anduinos_on_bios() {
+    let b = built_from(&anduinos(ANDUINOS, None, ANDUINOS_PACKAGES), &[]);
+    let boot = boot_text(&b);
+    assert_order!(boot, [&*dracut_loop(), BIOS_GRUB_ON_VDB, UPDATE_GRUB]);
+    for other in ["update-initramfs", "grub-mkconfig", "efibootmgr"] {
+        assert_lacks!(boot, other);
+    }
+    assert_empty!(notes_of(&b, MOK_NOTE));
+    assert_starts!(b.notes, SNAPSHOTS_NOTE);
+}
+
+#[test]
+fn a_mok_in_the_dump_changes_nothing_on_ubuntu() {
+    let shim = format!(r#""via_shim": true, "package": "anduinos-grub", {ANDUINOS_MOK}"#);
+    let ubuntu = ("ubuntu", "26.04");
+    let b = built_from(&anduinos(ubuntu, Some(&shim), ANDUINOS_PACKAGES), &[]);
+    assert_has!(boot_text(&b), "grub-install --target=x86_64-efi");
+    assert_empty!(notes_of(&b, "AnduinOS:"));
+}
+
+// The fallback loader, EFI/BOOT/BOOTX64.EFI, that a firmware without a boot
+// entry starts.
+
+/// Alpine's setup-disk installs upstream's GRUB in EFI/alpine and copies its
+/// image to the fallback path, here EFI/boot/bootx64.efi.
+fn alpine(via_shim: bool, files: &[&str]) -> Value {
+    let loader = format!(r#""via_shim": {via_shim}, "package": "grub-efi""#);
+    uefi_grub(("alpine", "3.24.3"), &loader, files, NO_ENTRIES)
+}
+
+const ALPINES_COPY: [&str; 2] = [
+    "EFI/alpine/grubx64.efi",
+    "EFI/boot/bootx64.efi = EFI/alpine/grubx64.efi",
+];
+const ALPINES_AND_ANOTHER: [&str; 2] = ["EFI/alpine/grubx64.efi", "EFI/boot/bootx64.efi"];
+
+const RENEW_ALPINES: &str = "\ncp /mnt/bko-target/boot/efi/EFI/alpine/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n";
+
+/// `BackShot2`'s fail-002 (testvm/backshot2/cases): grub-install renews
+/// EFI/alpine only, and the fallback that the firmware boots kept the old
+/// /boot partition's number, so the copy is renewed too, before grub.cfg.
+#[test]
+fn upstream_grubs_fallback_copy_is_renewed() {
+    // autorewritten
+    let either_way = [
+        "EFI/alpine/grubx64.efi = EFI/boot/bootx64.efi",
+        "EFI/boot/bootx64.efi = EFI/alpine/grubx64.efi",
+    ];
+    let both_of_a_third = [
+        "EFI/BOOT/grubx64.efi = EFI/alpine/grubx64.efi",
+        "EFI/alpine/grubx64.efi = EFI/BOOT/grubx64.efi",
+        "EFI/BOOT/BOOTX64.EFI = EFI/BOOT/grubx64.efi",
+    ];
+    let install = efi_install("alpine") + "\n";
+    for files in [&ALPINES_COPY[..], &either_way, &both_of_a_third] {
+        // With --reformat, the dump's word for it is enough.
+        for args in [&[][..], &["--reformat", "/=xfs"]] {
+            let boot = boot_text(&built_from(&alpine(false, files), args));
+            let case = format!("{files:?} {args:?}");
+            let renew = RENEW_ALPINES.trim_start();
+            let config = "grub-mkconfig -o /boot/grub/grub.cfg";
+            assert_order!(boot, [&*install, renew, config], "{case}");
+            assert_lacks!(boot, "fallback-is-grub", "{case}");
+        }
+    }
+    // Another loader is left.
+    let v = alpine(false, &ALPINES_AND_ANOTHER);
+    let boot = boot_text(&built_from(&v, &[]));
+    assert_has!(boot, install);
+    assert_lacks!(boot, "BOOTX64");
+}
+
+/// fail-003: --removable gave grub-install Debian's --force-extra-removable,
+/// which upstream's refuses; the image is copied there instead, or shim, with
+/// GRUB beside it.
+#[test]
+fn removable_copies_upstream_grubs_image() {
+    // autorewritten
+    let efi = "/mnt/bko-target/boot/efi/EFI";
+    let install = efi_install("alpine") + "\n";
+    let copy = format!("mkdir -p {efi}/BOOT && cp {efi}/alpine/grubx64.efi {efi}/BOOT/BOOTX64.EFI");
+    for files in [ALPINES_COPY, ALPINES_AND_ANOTHER] {
+        let boot = boot_text(&built_from(&alpine(false, &files), &["--removable"]));
+        assert_order!(boot, [&install, &copy], "{files:?}");
+        assert_lacks!(boot, "--no-nvram --force-extra-removable", "{files:?}");
+        assert_lacks!(boot, RENEW_ALPINES, "{files:?}");
+    }
+    let v = alpine(true, &ALPINES_AND_ANOTHER);
+    assert_has!(
+        boot_text(&built_from(&v, &["--removable"])),
+        format!(
+            "cp {efi}/alpine/shimx64.efi {efi}/BOOT/BOOTX64.EFI && cp {efi}/alpine/grubx64.efi {efi}/BOOT/grubx64.efi"
+        )
+    );
+}
+
+/// Debian's GRUB, by its grub-common or its family's IDs.
+#[test]
+fn removable_is_debians_option_on_its_family() {
+    // autorewritten
+    let mut v = alpine(false, &ALPINES_AND_ANOTHER);
+    set_os(&mut v, "devuan", "6");
+    let packages = json(r#"{"grub-common": "2.12-9"}"#);
+    set(&mut v, "boot.packages", packages);
+    let boot = boot_text(&built_from(&v, &["--removable"]));
+    assert_has!(
+        boot,
+        "--bootloader-id=alpine --no-nvram --force-extra-removable ;; "
+    );
+    assert_lacks!(boot, "\nsh -c 'mkdir -p");
+}
+
+/// Where grub-install isn't Debian's, EFI/ID's own loader goes to the fallback
+/// path: this system's, so whether a shim goes with it is whether EFI/ID has
+/// one, not whether the source was started through the passed-over system's.
+#[test]
+fn removable_copies_what_the_own_directory_has() {
+    // autorewritten
+    let efi = "/mnt/bko-target/boot/efi/EFI";
+    let with_shim = esp_of(&["arch", "debian"], "");
+    let archs_shim = r#", {"path": "EFI/arch/shimx64.efi"}"#;
+    let without = swapped(&with_shim, archs_shim, "");
+    for (files, copy) in [
+        (
+            without,
+            format!("cp {efi}/arch/grubx64.efi {efi}/BOOT/BOOTX64.EFI'"),
+        ),
+        (
+            with_shim,
+            format!(
+                "cp {efi}/arch/shimx64.efi {efi}/BOOT/BOOTX64.EFI && cp {efi}/arch/grubx64.efi {efi}/BOOT/grubx64.efi'"
+            ),
+        ),
+    ] {
+        let mut v = started_from("ubuntu24-uefi", &files, "debian");
+        set(&mut v, "os.id", "arch");
+        set(&mut v, "os.version_id", Value::Null);
+        set(&mut v, "boot.loader.via_shim", true);
+        let v = without_debians_grub(&v);
+        let b = built_from(&v, &["--removable"]);
+        assert_eq!(id_written(&b), "arch");
+        assert_has!(boot_text(&b), copy);
+    }
+}
+
+/// V with no package of Debian's GRUB, and so no version of it.
+fn without_debians_grub(v: &Value) -> Value {
+    // autorewritten
+    let renamed = renamed_all(
+        &v.compact(),
+        &[
+            (r#""grub2-common":"#, r#""x-grub2-common":"#),
+            (r#""grub-common":"#, r#""x-grub-common":"#),
+            (r#""package":"grub-efi-"#, r#""package":"x-grub-efi-"#),
+        ],
+    );
+    json(&renamed)
+}
+
+/// elementary 8's grub-install is Ubuntu's 2.12, which has no
+/// --force-extra-removable (`BackShot2`, the slim builder's seed 2: load boot
+/// failed on "unrecognized option") but --no-extra-removable, and writes the
+/// fallback path by default.  The option is chosen by the restored
+/// grub-install's --help: Debian's when it lists it, nothing when it lists
+/// Ubuntu's, upstream's copy when neither; then the fallback must be
+/// EFI/ubuntu's shim or GRUB, or load fails.
 #[test]
 fn elementary_removable_by_its_grub_installs_help() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/elementary8-luks/src.json"
-    ))
-    .unwrap();
-    let install = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram";
-    let b = built_from(&j, &["--removable"]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    assert_eq!(
-        bt.matches("sh -c 'h=$(chroot /mnt/bko-target grub-install --help 2>&1); case \"$h\" in ")
-            .count(),
-        1,
-        "{bt}"
-    );
-    assert!(
-        bt.contains(&format!(
-            "*--force-extra-removable*) {install} --force-extra-removable ;; "
-        )),
-        "{bt}"
-    );
-    assert!(
-        bt.contains(&format!("*--no-extra-removable*) {install} ;; ")),
-        "{bt}"
-    );
+    // autorewritten
+    let dump = corpus_json("elementary8-luks");
+    let install = efi_install("ubuntu");
+    let b = built_from(&dump, &["--removable"]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    let probe = "sh -c 'h=$(chroot /mnt/bko-target grub-install --help 2>&1); case \"$h\" in ";
+    assert_eq!(boot.matches(probe).count(), 1, "{boot}");
     let copy = "mkdir -p /mnt/bko-target/boot/efi/EFI/BOOT && cp /mnt/bko-target/boot/efi/EFI/ubuntu/shimx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI && cp /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/grubx64.efi";
-    assert!(
-        bt.contains(&format!("*) {install} && {copy} ;; esac && ")),
-        "{bt}"
-    );
-    assert!(bt.contains("{ cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI /mnt/bko-target/boot/efi/EFI/ubuntu/shimx64.efi || cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi || { echo \"--removable: EFI/BOOT/BOOTX64.EFI is not a copy of EFI/ubuntu/shimx64.efi or grubx64.efi after grub-install\" >&2; exit 1; }; }'\n"), "{bt}");
+    let or_fails = "{ cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI /mnt/bko-target/boot/efi/EFI/ubuntu/shimx64.efi || cmp -s /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI /mnt/bko-target/boot/efi/EFI/ubuntu/grubx64.efi || { echo \"--removable: EFI/BOOT/BOOTX64.EFI is not a copy of EFI/ubuntu/shimx64.efi or grubx64.efi after grub-install\" >&2; exit 1; }; }'\n";
+    for want in [
+        format!("*--force-extra-removable*) {install} --force-extra-removable ;; "),
+        format!("*--no-extra-removable*) {install} ;; "),
+        format!("*) {install} && {copy} ;; esac && "),
+        or_fails.to_string(),
+    ] {
+        assert_has!(boot, want);
+    }
     // grub-install runs once, in the script: no other step of its own.
-    assert!(!bt.contains(&format!("\n{install}")), "{bt}");
+    assert_lacks!(boot, format!("\n{install}"));
+
     // Without --removable: grub-install as ever, no probe.
-    let bt = text(built_from(&j, &[]).stage(Stage::Boot));
-    assert!(
-        bt.contains(&format!("\n{install}\n"))
-            && !bt.contains("grub-install --help")
-            && !bt.contains("extra-removable"),
-        "{bt}"
-    );
+    let boot = boot_text(&built_from(&dump, &[]));
+    assert_has!(boot, format!("\n{install}\n"));
+    assert_lacks!(boot, "grub-install --help");
+    assert_lacks!(boot, "extra-removable");
 }
 
-/// `debian_grub_removable()`'s script, run by sh on fake grub-installs: each
-/// --help picks its arm, and a fallback that isn't the loader fails.
+/// The options that the grub-installs' --help lists: Debian's, Ubuntu's, and
+/// upstream's.
+const DEBIANS_HELP: &str =
+    "      --force-extra-removable  force installation to the removable media path also";
+const UBUNTUS_HELP: &str =
+    "      --no-extra-removable   Do not install bootloader code to the removable";
+const UPSTREAMS_HELP: &str = "      --removable            the installation device is removable.";
+
+/// That script, run by sh on fake grub-installs: each --help picks its arm,
+/// and a fallback that isn't the loader fails.
 #[test]
 fn debian_grub_removable_script_runs() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/elementary8-luks/src.json"
-    ))
-    .unwrap();
-    let b = built_from(&j, &["--removable"]);
-    let cmd = b
-        .stage(Stage::Boot)
-        .iter()
-        .find(|c| c.argv.len() == 3 && c.argv[2].starts_with("h=$(chroot"))
-        .expect("the script")
-        .argv[2]
-        .clone();
-    let dir = crate::testutil::TempDir::new("debrm");
-    let root = dir.path().to_str().unwrap().to_string();
-    // chroot T grub-install ARGS: a fake chroot that runs T's fake
-    // grub-install, which logs its arguments and writes what HELP says.
-    let bin = format!("{root}/bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let fake_chroot = format!("#!/bin/sh\nshift\nexec \"{root}/$@\"\n");
-    std::fs::write(format!("{bin}/chroot"), fake_chroot).unwrap();
-    let run = |help: &str, writes_fallback: bool| -> (bool, String) {
-        let t = format!("{root}/t");
-        let _ = std::fs::remove_dir_all(&t);
-        std::fs::create_dir_all(format!("{t}/boot/efi/EFI/ubuntu")).unwrap();
-        let fb = if writes_fallback {
-            "mkdir -p \"$T/boot/efi/EFI/BOOT\"; cp \"$T/boot/efi/EFI/ubuntu/shimx64.efi\" \"$T/boot/efi/EFI/BOOT/BOOTX64.EFI\""
-        } else {
-            ":"
-        };
-        let gi = format!(
-            "#!/bin/sh\nT={t}\nif [ \"$1\" = --help ]; then echo '{help}'; exit 0; fi\necho \"$@\" > {root}/args\necho shim > $T/boot/efi/EFI/ubuntu/shimx64.efi\necho grub > $T/boot/efi/EFI/ubuntu/grubx64.efi\ncase \"$*\" in *--force-extra-removable*) mkdir -p $T/boot/efi/EFI/BOOT; cp $T/boot/efi/EFI/ubuntu/shimx64.efi $T/boot/efi/EFI/BOOT/BOOTX64.EFI;; *) {fb};; esac\n"
+    // autorewritten
+    let b = built_from(&corpus_json("elementary8-luks"), &["--removable"]);
+    let scripts = b.stage(Stage::Boot).iter().filter_map(|c| c.argv.get(2));
+    let mut scripts = scripts.filter(|script| script.starts_with("h=$(chroot"));
+    let script = scripts.next().expect("the script");
+
+    let dir = TempDir::new("debrm");
+    let target = dir.path().join("target");
+    let efi = target.join("boot/efi/EFI");
+    let script = script.replace("/mnt/bko-target", target.to_str().unwrap());
+    // Whether the script worked with a grub-install of HELP, whose default
+    // writes the fallback or not, and the arguments that this one got.
+    let run = |help: &str, writes_fallback: bool| {
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::create_dir_all(efi.join("ubuntu")).unwrap();
+        let grub_install = format!(
+            r#"[ "$1" != --help ] || {{ echo '{help}'; exit 0; }}
+echo "$@" > {args}
+cd {efi}
+echo shim > ubuntu/shimx64.efi
+echo grub > ubuntu/grubx64.efi
+case "{writes_fallback} $*" in
+true* | *--force-extra-removable*) mkdir -p BOOT; cp ubuntu/shimx64.efi BOOT/BOOTX64.EFI ;;
+esac"#,
+            args = dir.path().join("args").display(),
+            efi = efi.display(),
         );
-        let p = format!("{root}/grub-install");
-        std::fs::write(&p, gi).unwrap();
-        for f in [&p, &format!("{bin}/chroot")] {
-            crate::testutil::executable(f);
-        }
-        let script = cmd.replace("/mnt/bko-target", &t);
-        let ok = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .env("PATH", format!("{bin}:/usr/bin:/bin"))
-            .status()
-            .unwrap()
-            .success();
-        (
-            ok,
-            std::fs::read_to_string(format!("{root}/args")).unwrap_or_default(),
-        )
+        let bin = fakes(
+            dir.path(),
+            &[
+                ("chroot", "shift; exec \"$@\"".into()),
+                ("grub-install", grub_install),
+            ],
+        );
+        let output = run_script(&script, &bin, dir.path(), dir.path(), None);
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        (output.status.success(), args)
     };
-    // Debian's: its option given, it writes the fallback.
-    let (ok, args) = run(
-        "      --force-extra-removable  force installation to the removable media path also",
-        false,
-    );
-    assert!(
-        ok && args
-            .trim_end()
-            .ends_with("--no-nvram --force-extra-removable"),
-        "{args}"
-    );
-    // Ubuntu's 2.12: no option, its default writes it.
-    let (ok, args) = run(
-        "      --no-extra-removable   Do not install bootloader code to the removable",
-        true,
-    );
-    assert!(ok && args.trim_end().ends_with("--no-nvram"), "{args}");
-    // Ubuntu's, had its default not written it: load fails, not silently.
-    let (ok, _) = run(
-        "      --no-extra-removable   Do not install bootloader code to the removable",
-        false,
-    );
+    let install = efi_install("ubuntu");
+    let plain = install.split_once("grub-install ").unwrap().1;
+
+    let (ok, args) = run(DEBIANS_HELP, false);
+    assert!(ok);
+    assert_eq!(args, format!("{plain} --force-extra-removable\n"));
+
+    let (ok, args) = run(UBUNTUS_HELP, true);
+    assert!(ok);
+    assert_eq!(args, format!("{plain}\n"));
+    // Had its default not written it: load fails, not silently.
+    let (ok, _) = run(UBUNTUS_HELP, false);
     assert!(!ok);
-    // Neither option: upstream's copy (shim and GRUB), then checked.
-    let (ok, args) = run(
-        "      --removable            the installation device is removable.",
-        false,
-    );
-    assert!(ok && args.trim_end().ends_with("--no-nvram"), "{args}");
-    let t = format!("{root}/t/boot/efi/EFI/BOOT");
-    assert_eq!(
-        std::fs::read_to_string(format!("{t}/BOOTX64.EFI")).unwrap(),
-        "shim\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(format!("{t}/grubx64.efi")).unwrap(),
-        "grub\n"
-    );
+
+    // Upstream's: shim and GRUB are copied.
+    let (ok, args) = run(UPSTREAMS_HELP, false);
+    assert!(ok);
+    assert_eq!(args, format!("{plain}\n"));
+    for (file, loader) in [("BOOTX64.EFI", "shim\n"), ("grubx64.efi", "grub\n")] {
+        let copied = std::fs::read_to_string(efi.join("BOOT").join(file));
+        assert_eq!(copied.unwrap(), loader, "{file}");
+    }
 }
 
-/// Ubuntu's grub-install writes the fallback path by default, so a
-/// fallback that is another system's, by the dump's ESP inventory, is kept
-/// with --no-extra-removable, with a boot entry (the usual dual boot) and
-/// without one; its own, one that is a copy of nothing found, none at all,
-/// and --removable get the command as ever (user, 2026-12-14;
-/// docs/design/sparky.md).
+// Ubuntu's grub-install writes the fallback path by default, so a fallback
+// that is another system's, by the dump's ESP inventory, is kept with
+// --no-extra-removable (user, 2026-12-14; docs/design/sparky.md).
+
+/// The ESP of an Ubuntu beside another system: its own loaders and FILES.
+fn beside_ubuntu(files: &[&str]) -> String {
+    let own = ["EFI/ubuntu/grubx64.efi", "EFI/ubuntu/shimx64.efi"];
+    esp_files(&[&own, files].concat())
+}
+
+/// The same with a fallback that is a copy of FILE, another system's.
+fn with_fallback_of(file: &str) -> String {
+    beside_ubuntu(&[
+        &format!("EFI/BOOT/BOOTX64.EFI = {file}"),
+        &format!("{file} = EFI/BOOT/BOOTX64.EFI"),
+    ])
+}
+
+fn ubuntu24(files: &str, entries: bool, args: &[&str]) -> Built {
+    built_from(&with_esp_files("ubuntu24-uefi", files, entries), args)
+}
+
+/// Ubuntu 24.04's plan with FILES on the ESP, and boot entries or none, keeps
+/// the fallback, a copy of OTHER.
+#[track_caller]
+fn assert_keeps_fallback(files: &str, entries: bool, other: &str) -> Built {
+    // autorewritten
+    let b = ubuntu24(files, entries, &[]);
+    assert_empty!(b.problems, "{other}");
+    // In the chroot, grub-install and its arguments in the argv, and named
+    // grub-install in a `failed` event.
+    let step = grub_install_of(&b);
+    let install = efi_install("ubuntu");
+    let (chroot, install_words) = install.split_once(" grub-install").unwrap();
+    let mut want: Vec<&str> = chroot.split(' ').collect();
+    want.extend(["sh", "-c", GRUB_KEEP_FALLBACK, "sh", "grub-install"]);
+    want.extend(install_words.split_whitespace());
+    assert_eq!(step.argv, want, "{other}");
+    let program = crate::load::jsonout::program_of(step);
+    assert_eq!(program.as_deref(), Some("grub-install"));
+
+    let boot = boot_text(&b);
+    assert_has!(
+        boot,
+        format!("EFI/BOOT/BOOTX64.EFI is a copy of {other}, not of EFI/ubuntu's loader")
+    );
+    // Once, and nothing else writes EFI/BOOT.
+    assert_lacks!(boot, format!("\n{install}"), "{other}");
+    assert_lacks!(boot, "/EFI/BOOT", "{other}");
+    let makes_entry = boot.contains("efibootmgr --quiet --create");
+    assert_eq!(makes_entry, entries, "{boot}");
+    b
+}
+
+/// With a boot entry (the usual dual boot) and without one.
 #[test]
-fn ubuntu_grub_keeps_another_systems_fallback() {
-    let install = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram";
-    let own = r#"{"path": "EFI/ubuntu/grubx64.efi"}, {"path": "EFI/ubuntu/shimx64.efi"}"#;
-    let esp = |rest: &str| format!("[{own}, {rest}]");
-    let boot = |name: &str, files: &str, entries: bool, extra: &[&str]| {
-        let b = built_from(&with_esp_files(name, files, entries), extra);
-        let bt = text(b.stage(Stage::Boot));
-        (b, bt)
-    };
-    // The step that keeps it: in the chroot, grub-install and its
-    // arguments in the argv, named grub-install in a `failed` event.
-    let keeps = |files: &str, entries: bool, other: &str| {
-        let (b, bt) = boot("ubuntu24-uefi", files, entries, &[]);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let c = b
-            .stage(Stage::Boot)
-            .iter()
-            .find(|c| c.argv.iter().any(|a| a == "grub-install"))
-            .expect(&bt)
-            .clone();
-        let mut want = vec![
-            "chroot",
-            "/mnt/bko-target",
-            "sh",
-            "-c",
-            GRUB_KEEP_FALLBACK,
-            "sh",
-        ];
-        want.extend(install.split(' ').skip(2));
-        assert_eq!(c.argv, want);
-        assert_eq!(
-            crate::load::jsonout::program_of(&c).as_deref(),
-            Some("grub-install")
-        );
-        assert!(
-            bt.contains(&format!(
-                "EFI/BOOT/BOOTX64.EFI is a copy of {other}, not of EFI/ubuntu's loader"
-            )),
-            "{bt}"
-        );
-        // Once, and nothing else writes EFI/BOOT.
-        assert!(!bt.contains(&format!("\n{install}")), "{bt}");
-        assert!(!bt.contains("/EFI/BOOT"), "{bt}");
-        assert_eq!(bt.contains("efibootmgr --quiet --create"), entries, "{bt}");
-        b.notes.join("\n")
-    };
-    let of = |file: &str| {
-        esp(&format!(
-            r#"{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "{file}"}}, {{"path": "{file}", "same_as": "EFI/BOOT/BOOTX64.EFI"}}"#
-        ))
-    };
-    for file in [
-        "EFI/debian/shimx64.efi",
-        "EFI/fedora/shim.efi",
-        "EFI/arch/grubx64.efi",
-        "EFI/systemd/systemd-bootx64.efi",
-        "EFI/Microsoft/Boot/bootmgfw.efi",
-    ] {
-        for entries in [true, false] {
-            let n = keeps(&of(file), entries, file);
-            // With no entry, Debian's note (of a shim or GRUB by its own
-            // name); with one, none: the firmware doesn't boot the fallback.
-            let named =
-                !entries && (file.ends_with("/shimx64.efi") || file.ends_with("/grubx64.efi"));
-            assert_eq!(n.contains("not renewed"), named, "{file}: {n}");
-            assert!(!n.contains("overwritten"), "{file}: {n}");
-        }
-    }
-    // Named by the other's entry alone, or both naming a third; FAT's case.
-    keeps(
-        &esp(
-            r#"{"path": "EFI/Boot/bootx64.efi"}, {"path": "EFI/Debian/SHIMX64.EFI", "same_as": "EFI/Boot/bootx64.efi"}"#,
-        ),
-        true,
-        "EFI/Debian/SHIMX64.EFI",
-    );
-    keeps(
-        &esp(
-            r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/BOOT/a.efi"}, {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/a.efi"}"#,
-        ),
-        true,
-        "EFI/debian/shimx64.efi",
-    );
-
-    // As ever: its own (here also a copy of another directory's shim, the
-    // same signed one), one that is a copy of nothing found (nor of the
-    // file beside it in EFI/BOOT), and none.
-    let shared = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/tuxedo/shimx64.efi"},
-        {"path": "EFI/tuxedo/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
-        {"path": "EFI/ubuntu/grubx64.efi"},
-        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}]"#;
-    let lone = esp(r#"{"path": "EFI/BOOT/BOOTX64.EFI"}, {"path": "EFI/debian/shimx64.efi"}"#);
-    let beside = esp(
-        r#"{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/BOOT/x.efi"}, {"path": "EFI/BOOT/x.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}, {"path": "EFI/debian/shimx64.efi"}"#,
-    );
-    let none = esp(r#"{"path": "EFI/debian/shimx64.efi"}"#);
-    for files in [shared, &lone, &beside, &none] {
-        for entries in [true, false] {
-            let (b, bt) = boot("ubuntu24-uefi", files, entries, &[]);
-            assert!(b.problems.is_empty(), "{:?}", b.problems);
-            assert!(
-                bt.contains(&format!("\n{install}\n")) && !bt.contains("extra-removable"),
-                "{files}: {bt}"
-            );
-            assert!(
-                !b.notes.iter().any(|n| n.contains("booting fallback")),
-                "{files}: {:?}",
-                b.notes
-            );
-        }
-    }
-
-    // --removable asks for it: the same boot stage whoever's it is.
-    let debs = of("EFI/debian/shimx64.efi");
-    let (b, bt) = boot("ubuntu24-uefi", &debs, true, &["--removable"]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert_eq!(bt, boot("ubuntu24-uefi", shared, true, &["--removable"]).1);
-    assert!(
-        bt.contains(&format!("*--no-extra-removable*) {install} ;; ")),
-        "{bt}"
-    );
-
-    // --reformat: refused with no entry, over a GRUB copy, as on Debian;
-    // a fallback no shim or GRUB is, left, said (not Windows's).
-    let reformat: &[&str] = &["--reformat", "/=xfs"];
-    let grub = of("EFI/arch/grubx64.efi");
-    let (b, bt) = boot("ubuntu24-uefi", &grub, false, reformat);
-    let p = b.problems.join("\n");
-    assert!(
-        p.contains("--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's GRUB, not renewed; ")
-            && !p.contains("overwrite"),
-        "{p}"
-    );
-    assert!(bt.contains("--no-extra-removable"), "{bt}");
-    let (b, bt) = boot("ubuntu24-uefi", &grub, true, reformat);
-    assert!(
-        !b.problems.iter().any(|p| p.contains("fallback")) && bt.contains("--no-extra-removable"),
-        "{:?}\n{bt}",
-        b.problems
-    );
-    for (file, said) in [
-        ("EFI/systemd/systemd-bootx64.efi", true),
+fn ubuntus_grub_keeps_another_systems_fallback() {
+    // autorewritten
+    for (file, is_shim_or_grub) in [
+        ("EFI/debian/shimx64.efi", true),
+        ("EFI/fedora/shim.efi", false),
+        ("EFI/arch/grubx64.efi", true),
+        ("EFI/systemd/systemd-bootx64.efi", false),
         ("EFI/Microsoft/Boot/bootmgfw.efi", false),
     ] {
-        let (b, _) = boot("ubuntu24-uefi", &of(file), false, reformat);
-        let n = b.notes.join("\n");
-        assert_eq!(
-            n.contains("is no copy of EFI/ubuntu's loader and is left as restored"),
-            said,
-            "{n}"
-        );
+        for entries in [true, false] {
+            let b = assert_keeps_fallback(&with_fallback_of(file), entries, file);
+            // With no entry, Debian's note (of a shim or GRUB by its own
+            // name); with one, none: the firmware doesn't boot the fallback.
+            let said = told(&b, |n| n.contains("not renewed"));
+            assert_eq!(said, !entries && is_shim_or_grub, "{file} {entries}");
+            assert_lacks!(b.notes, "overwritten", "{file} {entries}");
+        }
     }
+}
 
-    // ARM64: BOOTAA64.EFI, shimaa64.efi; an x86 fallback beside is nothing
-    // to it.
-    let arm = r#"[{"path": "EFI/BOOT/BOOTAA64.EFI", "same_as": "EFI/debian/shimaa64.efi"},
-        {"path": "EFI/debian/shimaa64.efi", "same_as": "EFI/BOOT/BOOTAA64.EFI"},
-        {"path": "EFI/ubuntu/grubaa64.efi"}, {"path": "EFI/ubuntu/shimaa64.efi"}]"#;
-    let arm_install = install.replace("x86_64-efi", "arm64-efi");
-    let (b, bt) = boot("ubuntu26-arm64", arm, true, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert!(
-        bt.contains("--no-extra-removable")
-            && bt.contains(" grub-install --target=arm64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram\n")
-            && bt.contains("EFI/BOOT/BOOTAA64.EFI is a copy of EFI/debian/shimaa64.efi")
-            && !bt.contains(&format!("\n{arm_install}")),
-        "{bt}"
+/// By the other's `same_as` alone, or both naming a third; whatever the case
+/// of their names (FAT's).
+#[test]
+fn another_systems_fallback_is_found_by_either_name() {
+    // autorewritten
+    let others_alone = [
+        "EFI/Boot/bootx64.efi",
+        "EFI/Debian/SHIMX64.EFI = EFI/Boot/bootx64.efi",
+    ];
+    let files = beside_ubuntu(&others_alone);
+    assert_keeps_fallback(&files, true, "EFI/Debian/SHIMX64.EFI");
+    let both_of_a_third = [
+        "EFI/BOOT/BOOTX64.EFI = EFI/BOOT/a.efi",
+        "EFI/debian/shimx64.efi = EFI/BOOT/a.efi",
+    ];
+    let files = beside_ubuntu(&both_of_a_third);
+    assert_keeps_fallback(&files, true, "EFI/debian/shimx64.efi");
+}
+
+/// Its own fallback, here also a copy of another directory's shim, the same
+/// signed one.
+fn shared_shim() -> String {
+    esp_files(&[
+        "EFI/BOOT/BOOTX64.EFI = EFI/tuxedo/shimx64.efi",
+        "EFI/tuxedo/shimx64.efi = EFI/BOOT/BOOTX64.EFI",
+        "EFI/ubuntu/grubx64.efi",
+        "EFI/ubuntu/shimx64.efi = EFI/BOOT/BOOTX64.EFI",
+    ])
+}
+
+/// Or one that is a copy of nothing found, nor of the file beside it in
+/// EFI/BOOT, or none at all.
+#[test]
+fn ubuntus_grub_renews_a_fallback_that_isnt_anothers() {
+    // autorewritten
+    let debians = "EFI/debian/shimx64.efi";
+    let lone = beside_ubuntu(&["EFI/BOOT/BOOTX64.EFI", debians]);
+    let of_its_neighbour = beside_ubuntu(&[
+        "EFI/BOOT/BOOTX64.EFI = EFI/BOOT/x.efi",
+        "EFI/BOOT/x.efi = EFI/BOOT/BOOTX64.EFI",
+        debians,
+    ]);
+    let none = beside_ubuntu(&[debians]);
+    for files in [shared_shim(), lone, of_its_neighbour, none] {
+        for entries in [true, false] {
+            let b = ubuntu24(&files, entries, &[]);
+            assert_empty!(b.problems, "{files}");
+            let boot = boot_text(&b);
+            let install = efi_install("ubuntu");
+            assert_has!(boot, format!("\n{install}\n"), "{files}");
+            assert_lacks!(boot, "extra-removable", "{files}");
+            assert_lacks!(b.notes, "booting fallback", "{files}");
+        }
+    }
+}
+
+/// --removable asks for it: the same boot stage whoever's it is.
+#[test]
+fn removable_overwrites_another_systems_fallback() {
+    let debians = with_fallback_of("EFI/debian/shimx64.efi");
+    let b = ubuntu24(&debians, true, &["--removable"]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    let install = efi_install("ubuntu");
+    assert_has!(boot, format!("*--no-extra-removable*) {install} ;; "));
+    let own = ubuntu24(&shared_shim(), true, &["--removable"]);
+    assert_eq!(boot, boot_text(&own));
+}
+
+/// With no boot entry, over a GRUB's copy, it is refused as on Debian; a
+/// fallback that no shim or GRUB is, is left, and said (not Windows's).
+#[test]
+fn a_reformat_with_another_systems_fallback() {
+    // autorewritten
+    let reformat = &["--reformat", "/=xfs"][..];
+    let archs = with_fallback_of("EFI/arch/grubx64.efi");
+    let b = ubuntu24(&archs, false, reformat);
+    assert_has!(
+        b.problems,
+        "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/arch's GRUB, not renewed; "
     );
-    let (_, bt) = boot("ubuntu26-arm64", &debs, true, &[]);
-    assert!(bt.contains(&format!("\n{arm_install}\n")), "{bt}");
+    assert_lacks!(b.problems, "overwrite");
+    assert_has!(boot_text(&b), "--no-extra-removable");
+    let b = ubuntu24(&archs, true, reformat);
+    assert_lacks!(b.problems, "fallback");
+    assert_has!(boot_text(&b), "--no-extra-removable");
 
-    // Debian's grub-install doesn't write it: a real Debian's command as it
-    // was, beside Ubuntu's fallback too, with an entry or not.
-    let deb = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/ubuntu/shimx64.efi"},
-        {"path": "EFI/debian/grubx64.efi"}, {"path": "EFI/debian/shimx64.efi"},
-        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}]"#;
+    let left = "is no copy of EFI/ubuntu's loader and is left as restored";
+    let systemds = with_fallback_of("EFI/systemd/systemd-bootx64.efi");
+    assert_has!(ubuntu24(&systemds, false, reformat).notes, left);
+    let windowss = with_fallback_of("EFI/Microsoft/Boot/bootmgfw.efi");
+    assert_lacks!(ubuntu24(&windowss, false, reformat).notes, left);
+}
+
+/// BOOTAA64.EFI and shimaa64.efi; an x86 fallback beside is nothing to it.
+#[test]
+fn ubuntus_grub_keeps_another_systems_fallback_on_arm64() {
+    // autorewritten
+    let plan = |files: &str| built_from(&with_esp_files("ubuntu26-arm64", files, true), &[]);
+    let install = efi_install("ubuntu").replace("x86_64-efi", "arm64-efi");
+    let debians = esp_files(&[
+        "EFI/BOOT/BOOTAA64.EFI = EFI/debian/shimaa64.efi",
+        "EFI/debian/shimaa64.efi = EFI/BOOT/BOOTAA64.EFI",
+        "EFI/ubuntu/grubaa64.efi",
+        "EFI/ubuntu/shimaa64.efi",
+    ]);
+    let b = plan(&debians);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    for want in [
+        "--no-extra-removable",
+        " grub-install --target=arm64-efi --efi-directory=/boot/efi --bootloader-id=ubuntu --no-nvram\n",
+        "EFI/BOOT/BOOTAA64.EFI is a copy of EFI/debian/shimaa64.efi",
+    ] {
+        assert_has!(boot, want);
+    }
+    assert_lacks!(boot, format!("\n{install}"));
+
+    let x86 = with_fallback_of("EFI/debian/shimx64.efi");
+    assert_has!(boot_text(&plan(&x86)), format!("\n{install}\n"));
+}
+
+/// Debian's grub-install doesn't write the fallback: a real Debian's command
+/// as it was, beside Ubuntu's fallback too.
+#[test]
+fn debians_grub_needs_no_option_to_keep_a_fallback() {
+    // autorewritten
+    let ubuntus = esp_files(&[
+        "EFI/BOOT/BOOTX64.EFI = EFI/ubuntu/shimx64.efi",
+        "EFI/debian/grubx64.efi",
+        "EFI/debian/shimx64.efi",
+        "EFI/ubuntu/shimx64.efi = EFI/BOOT/BOOTX64.EFI",
+    ]);
     for entries in [true, false] {
-        let (_, bt) = boot("debian13-4kn", deb, entries, &[]);
-        assert!(
-            bt.contains(&format!("\n{}\n", install.replace("=ubuntu", "=debian")))
-                && !bt.contains("extra-removable"),
-            "{bt}"
-        );
+        let v = with_esp_files("debian13-4kn", &ubuntus, entries);
+        let boot = boot_text(&built_from(&v, &[]));
+        assert_has!(boot, format!("\n{}\n", efi_install("debian")), "{entries}");
+        assert_lacks!(boot, "extra-removable", "{entries}");
     }
 }
 
@@ -1065,953 +1217,261 @@ fn ubuntu_grub_keeps_another_systems_fallback() {
 /// system's: where the source started by its entry, the plan says that the
 /// firmware won't start this system by itself.
 #[test]
-fn ubuntu_grub_kept_fallback_without_nvram() {
-    let files = |fb: &str| {
-        format!(
-            r#"[{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "{fb}"}},
-            {{"path": "EFI/Microsoft/Boot/bootmgfw.efi"}}, {{"path": "EFI/arch/grubx64.efi"}},
-            {{"path": "EFI/debian/shimx64.efi"}}, {{"path": "EFI/ubuntu/shimx64.efi"}}]"#
-        )
-    };
-    let said = |name: &str, fb: &str, entries: bool, extra: &[&str]| {
-        let b = built_from(&with_esp_files(name, &files(fb), entries), extra);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let n = b.notes.join("\n");
-        assert_eq!(
-            n.contains("--no-nvram: no boot entry is made, and the fallback"),
-            n.contains(&format!("the fallback EFI/BOOT/BOOTX64.EFI is a copy of {fb}, another system's, left as restored: firmware without the source's entries starts that loader, not this system's; make an entry for EFI/ubuntu's loader")),
-            "{n}"
-        );
-        n.contains("--no-nvram: no boot entry is made")
-    };
-    let no: &[&str] = &["--no-nvram"];
-    for fb in [
+fn ubuntus_grub_and_a_kept_fallback_without_nvram() {
+    // autorewritten
+    #[track_caller]
+    fn assert_said(fallback_of: &str, entries: bool, args: &[&str], said: bool) {
+        let files = esp_files(&[
+            &format!("EFI/BOOT/BOOTX64.EFI = {fallback_of}"),
+            "EFI/Microsoft/Boot/bootmgfw.efi",
+            "EFI/arch/grubx64.efi",
+            "EFI/debian/shimx64.efi",
+            "EFI/ubuntu/shimx64.efi",
+        ]);
+        let b = ubuntu24(&files, entries, args);
+        let case = format!("{fallback_of} {entries} {args:?}");
+        assert_empty!(b.problems, "{case}");
+        if said {
+            assert_has!(
+                b.notes,
+                format!(
+                    "--no-nvram: no boot entry is made, and the fallback EFI/BOOT/BOOTX64.EFI is a copy of {fallback_of}, another system's, left as restored: firmware without the source's entries starts that loader, not this system's; make an entry for EFI/ubuntu's loader"
+                ),
+                "{case}"
+            );
+        } else {
+            assert_lacks!(b.notes, "--no-nvram: no boot entry is made", "{case}");
+        }
+    }
+    let no_nvram = &["--no-nvram"][..];
+    for fallback_of in [
         "EFI/debian/shimx64.efi",
         "EFI/arch/grubx64.efi",
         "EFI/Microsoft/Boot/bootmgfw.efi",
     ] {
-        assert!(said("ubuntu24-uefi", fb, true, no), "{fb}");
-        // Its entry is made; or the source had none, and started (or not)
-        // by this same fallback.
-        assert!(!said("ubuntu24-uefi", fb, true, &[]), "{fb}");
-        assert!(!said("ubuntu24-uefi", fb, false, no), "{fb}");
+        assert_said(fallback_of, true, no_nvram, true);
+        // Its entry is made; or the source had none, and started (or not) by
+        // this same fallback.
+        assert_said(fallback_of, true, &[], false);
+        assert_said(fallback_of, false, no_nvram, false);
         // Asked for: this system's loader is at the fallback path.
-        assert!(
-            !said("ubuntu24-uefi", fb, true, &["--no-nvram", "--removable"]),
-            "{fb}"
-        );
+        let removable = ["--no-nvram", "--removable"];
+        assert_said(fallback_of, true, &removable, false);
     }
-    // --reformat of this system's / doesn't break the other's fallback: the
-    // note, no problem.
-    assert!(said(
-        "ubuntu24-uefi",
-        "EFI/arch/grubx64.efi",
-        true,
-        &["--no-nvram", "--reformat", "/=xfs"]
-    ));
+    // --reformat of this system's / doesn't break the other's fallback.
+    let reformat = ["--no-nvram", "--reformat", "/=xfs"];
+    assert_said("EFI/arch/grubx64.efi", true, &reformat, true);
     // Its own fallback, renewed, starts it.
-    assert!(!said("ubuntu24-uefi", "EFI/ubuntu/shimx64.efi", true, no));
+    assert_said("EFI/ubuntu/shimx64.efi", true, no_nvram, false);
 }
 
-/// --removable where grub-install isn't Debian's copies EFI/ID's own
-/// loader to the fallback path: this system's, so whether a shim goes with
-/// it is whether EFI/ID has one, not whether the source was started through
-/// the passed-over system's.
-#[test]
-fn removable_copies_what_the_own_directory_has() {
-    let efi = "/mnt/bko-target/boot/efi/EFI";
-    for (shim, want) in [
-        (
-            false,
-            format!("cp {efi}/arch/grubx64.efi {efi}/BOOT/BOOTX64.EFI'"),
-        ),
-        (
-            true,
-            format!(
-                "cp {efi}/arch/shimx64.efi {efi}/BOOT/BOOTX64.EFI && cp {efi}/arch/grubx64.efi {efi}/BOOT/grubx64.efi'"
-            ),
-        ),
-    ] {
-        let files = esp_of(&["arch", "debian"], "");
-        let files = if shim {
-            files
-        } else {
-            files.replace(r#", {"path": "EFI/arch/shimx64.efi"}"#, "")
-        };
-        assert_eq!(files.contains("EFI/arch/shimx64.efi"), shim);
-        let mut v = started_from("ubuntu24-uefi", &files, "debian");
-        *at_mut(&mut v, &["os", "id"]) = Value::Str("arch".into());
-        *at_mut(&mut v, &["os", "version_id"]) = Value::Null;
-        *at_mut(&mut v, &["boot", "loader", "via_shim"]) = true.into();
-        let j = v
-            .compact()
-            .replace(r#""grub2-common":"#, r#""x-grub2-common":"#)
-            .replace(r#""grub-common":"#, r#""x-grub-common":"#)
-            .replace(r#""package":"grub-efi-"#, r#""package":"x-grub-efi-"#);
-        let b = built_from(&j, &["--removable"]);
-        assert_eq!(id_written(&b), "arch");
-        let bt = text(b.stage(Stage::Boot));
-        assert!(bt.contains(&want), "{bt}");
-    }
+// A system can have two directories, the installer's and the one grub-install
+// makes of GRUB_DISTRIBUTOR: a fallback that is a copy of either's loader isn't
+// positively another system's, so grub-install is run as ever, and renews it.
+
+/// elementary's dump, with the fallback a copy of `EFI/FALLBACK_OF`.
+fn elementary_of_two(fallback_of: &str, entries: bool) -> Value {
+    let fallback_of = format!("EFI/{fallback_of}");
+    let files = esp_of(&["debian", "elementary", "ubuntu"], &fallback_of);
+    with_esp_files("elementary8", &files, entries)
 }
 
-/// A system can have two directories, the installer's and the one
-/// grub-install makes of GRUB_DISTRIBUTOR (elementary's EFI/ubuntu and
-/// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux): a fallback
-/// that is a copy of either's loader isn't positively another system's, so
-/// grub-install is run as ever, and renews it.  With no boot entry the note
-/// and the --reformat problem say "overwritten", as before 61892bc6.  A
-/// third directory's is still kept.
+/// Linux Lite's, whose os-release ID is ubuntu, with no boot entry.
+fn linux_lite_of_two(fallback_of: &str) -> Value {
+    let fallback_of = format!("EFI/{fallback_of}");
+    let files = esp_of(&["debian", "Linux_Lite", "linux"], &fallback_of);
+    let mut v = with_esp_files("ubuntu24-uefi", &files, false);
+    let distributor = "boot.grub.default_grub.GRUB_DISTRIBUTOR";
+    set(&mut v, distributor, "Linux Lite");
+    v
+}
+
+/// B writes GRUB to EFI/ID, and keeps the fallback or not.
+#[track_caller]
+fn assert_grub_in(b: &Built, id: &str, keeps_fallback: bool) {
+    assert_eq!(id_written(b), id);
+    let boot = boot_text(b);
+    let option = boot.contains("--no-extra-removable");
+    assert_eq!(option, keeps_fallback, "{boot}");
+    let as_ever = boot.contains(&format!("\n{}\n", efi_install(id)));
+    assert_eq!(as_ever, !keeps_fallback, "{boot}");
+}
+
 #[test]
-fn ubuntu_grub_fallback_of_the_systems_second_directory() {
-    let files = |dirs: [&str; 2], fb: &str| {
-        let d = |d: &str| {
-            format!(r#"{{"path": "EFI/{d}/grubx64.efi"}}, {{"path": "EFI/{d}/shimx64.efi"}}"#)
-        };
-        format!(
-            r#"[{{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/{fb}"}}, {}, {}, {}]"#,
-            d("debian"),
-            d(dirs[0]),
-            d(dirs[1])
-        )
-    };
-    // The plan of J, GRUB written to EFI/ID: whether the fallback is kept;
-    // the notes; the problems.
-    let plan = |j: &str, id: &str, extra: &[&str]| {
-        let b = built_from(j, extra);
-        let bt = text(b.stage(Stage::Boot));
-        let kept = bt.contains("--no-extra-removable");
-        let install = format!(
-            "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id={id} --no-nvram\n"
-        );
-        assert_eq!(bt.contains(&format!("\n{install}")), !kept, "{bt}");
-        assert!(bt.contains(&format!("--bootloader-id={id} ")), "{bt}");
-        (kept, b.notes.join("\n"), b.problems.join("\n"))
-    };
-    let elementary = ["elementary", "ubuntu"];
-    let lite = ["Linux_Lite", "linux"];
-    // Linux Lite's GRUB_DISTRIBUTOR; its os-release ID is ubuntu.
-    let lites = |j: String| {
-        let mut v = crate::json::parse(&j).unwrap();
-        *at_mut(
-            &mut v,
-            &["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"],
-        ) = Value::Str("Linux Lite".into());
-        v.compact()
-    };
-    let reformat: &[&str] = &["--reformat", "/=xfs"];
+fn a_fallback_of_the_systems_second_directory_is_its_own() {
+    // autorewritten
     // With a boot entry (EFI/ubuntu's): nothing to say.
-    for fb in ["elementary/shimx64.efi", "elementary/grubx64.efi"] {
-        let j = with_esp_files("elementary8", &files(elementary, fb), true);
-        for extra in [&[][..], &["--no-nvram"], reformat] {
-            let (kept, n, p) = plan(&j, "ubuntu", extra);
-            assert!(!kept, "{fb}");
-            assert!(
-                !n.contains("booting fallback") && !n.contains("another system's, left"),
-                "{n}"
-            );
-            assert!(!p.contains("fallback"), "{p}");
+    for fallback_of in ["elementary/shimx64.efi", "elementary/grubx64.efi"] {
+        let v = elementary_of_two(fallback_of, true);
+        for args in [&[][..], &["--no-nvram"], &["--reformat", "/=xfs"]] {
+            let b = built_from(&v, args);
+            assert_grub_in(&b, "ubuntu", false);
+            assert_lacks!(b.notes, "booting fallback", "{args:?}");
+            assert_lacks!(b.notes, "another system's, left", "{args:?}");
+            assert_lacks!(b.problems, "fallback", "{args:?}");
         }
     }
-    // With none: GRUB to the one its name says.
-    for (j, id, other) in [
+}
+
+/// With no boot entry GRUB goes to the directory of the system's name, and the
+/// note and the --reformat problem say "overwritten", as before 61892bc6.
+#[test]
+fn a_fallback_of_the_second_directory_with_no_boot_entry() {
+    // autorewritten
+    for (v, id, other) in [
         (
-            with_esp_files(
-                "elementary8",
-                &files(elementary, "ubuntu/grubx64.efi"),
-                false,
-            ),
+            elementary_of_two("ubuntu/grubx64.efi", false),
             "elementary",
             "ubuntu",
         ),
         (
-            lites(with_esp_files(
-                "ubuntu24-uefi",
-                &files(lite, "linux/grubx64.efi"),
-                false,
-            )),
+            linux_lite_of_two("linux/grubx64.efi"),
             "Linux_Lite",
             "linux",
         ),
     ] {
-        let said = format!(
+        let overwritten = format!(
             "is a copy of EFI/{other}'s loader, and is overwritten: GRUB is written to EFI/{id}, "
         );
-        let (kept, n, p) = plan(&j, id, &[]);
-        assert!(!kept && n.contains(&said) && p.is_empty(), "{n}\n{p}");
-        assert!(!n.contains("not renewed"), "{n}");
-        let (kept, n, p) = plan(&j, id, reformat);
-        assert!(!kept && n.contains(&said), "{n}");
-        assert!(
-            p.contains(&format!("--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites")),
-            "{p}"
+        let b = built_from(&v, &[]);
+        assert_grub_in(&b, id, false);
+        assert_empty!(b.problems);
+        assert_has!(b.notes, overwritten);
+        assert_lacks!(b.notes, "not renewed");
+
+        let b = built_from(&v, &["--reformat", "/=xfs"]);
+        assert_grub_in(&b, id, false);
+        assert_has!(b.notes, overwritten);
+        assert_has!(
+            b.problems,
+            format!(
+                "--reformat: the booting fallback EFI/BOOT/BOOTX64.EFI is a copy of EFI/{other}'s GRUB, which this system's grub-install (Ubuntu's) overwrites"
+            )
         );
-    }
-    // Debian's, beside both: kept.
-    for (j, id) in [
-        (
-            with_esp_files(
-                "elementary8",
-                &files(elementary, "debian/shimx64.efi"),
-                true,
-            ),
-            "ubuntu",
-        ),
-        (
-            lites(with_esp_files(
-                "ubuntu24-uefi",
-                &files(lite, "debian/shimx64.efi"),
-                false,
-            )),
-            "Linux_Lite",
-        ),
-    ] {
-        assert!(plan(&j, id, &[]).0, "{id}");
     }
 }
 
-/// With no version of GRUB's package in the dump, the os-release ID says
-/// whose grub-install it is.
 #[test]
-fn ubuntu_grub_by_os_id() {
-    let files = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
-        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
-        {"path": "EFI/ubuntu/shimx64.efi"}]"#;
-    let j = with_esp_files("ubuntu24-uefi", files, true)
-        .replace(r#""grub2-common":"#, r#""x-grub2-common":"#)
-        .replace(r#""grub-common":"#, r#""x-grub-common":"#);
-    let bt = |j: &str| text(built_from(j, &[]).stage(Stage::Boot));
-    assert!(bt(&j).contains("--no-extra-removable"));
-    // A version goes before the ID.
-    let debians =
-        with_esp_files("ubuntu24-uefi", files, true).replace("2.12-1ubuntu7.3", "2.12-9+deb13u2");
-    assert!(!bt(&debians).contains("extra-removable"));
-    // Mint's Debian edition has Mint's ID and Debian's GRUB, with a version
-    // and without: a real Ubuntu's fallback beside its EFI/debian needs no
-    // --no-extra-removable.  The Ubuntu-based Mint's grub-install does,
-    // beside a Debian's.
-    let mint = |j: &str, ver: &str| {
-        let mut v = crate::json::parse(j).unwrap();
-        *at_mut(&mut v, &["os", "id"]) = Value::Str("linuxmint".into());
-        *at_mut(&mut v, &["os", "version_id"]) = Value::Str(ver.into());
-        bt(&v.compact())
+fn a_third_directorys_fallback_is_kept() {
+    let elementary = elementary_of_two("debian/shimx64.efi", true);
+    assert_grub_in(&built_from(&elementary, &[]), "ubuntu", true);
+    let linux_lite = linux_lite_of_two("debian/shimx64.efi");
+    assert_grub_in(&built_from(&linux_lite, &[]), "Linux_Lite", true);
+}
+
+/// Whose grub-install it is says the version of GRUB's package, and with none
+/// in the dump the os-release's ID.
+#[test]
+fn whose_grub_it_is_by_its_version_or_the_os() {
+    // autorewritten
+    let beside = |fallback_of: &str| {
+        let fallback = format!("EFI/BOOT/BOOTX64.EFI = {fallback_of}");
+        let files = [
+            &*fallback,
+            "EFI/debian/shimx64.efi",
+            "EFI/ubuntu/shimx64.efi",
+        ];
+        with_esp_files("ubuntu24-uefi", &esp_files(&files), true)
     };
-    assert!(mint(&j, "22").contains("--no-extra-removable"));
-    let ubuntus_fallback = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/ubuntu/shimx64.efi"},
-        {"path": "EFI/debian/shimx64.efi"},
-        {"path": "EFI/ubuntu/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"}]"#;
-    for j in [debians, j] {
-        let mut v = crate::json::parse(&j).unwrap();
-        *at_mut(&mut v, &["boot", "esps", "0", "contents", "files"]) =
-            crate::json::parse(ubuntus_fallback).unwrap();
-        let bt = mint(&v.compact(), "7");
-        assert!(
-            bt.contains("--bootloader-id=debian") && !bt.contains("extra-removable"),
-            "{bt}"
-        );
-    }
-}
-
-/// `GRUB_KEEP_FALLBACK` run by sh as the plan has it, on fake
-/// grub-installs: --no-extra-removable is given when its --help lists it
-/// (on standard output or error), else the command is as planned; its exit
-/// status is the step's.  The fake writes EFI/BOOT unless told not to, as
-/// Ubuntu's does.
-#[test]
-fn grub_keep_fallback_runs() {
-    let files = r#"[{"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/debian/shimx64.efi"},
-        {"path": "EFI/debian/shimx64.efi", "same_as": "EFI/BOOT/BOOTX64.EFI"},
-        {"path": "EFI/ubuntu/shimx64.efi"}]"#;
-    let b = built_from(&with_esp_files("ubuntu24-uefi", files, true), &[]);
-    let argv = b
-        .stage(Stage::Boot)
-        .iter()
-        .find(|c| c.argv.iter().any(|a| a == GRUB_KEEP_FALLBACK))
-        .expect("the step")
-        .argv
-        .clone();
-    let dir = crate::testutil::TempDir::new("keepfb");
-    let root = dir.path().to_str().unwrap().to_string();
-    let run = |help: &str, exit: i32| -> (Option<i32>, Vec<String>, String) {
-        std::fs::write(format!("{root}/fallback"), "debian's\n").unwrap();
-        let _ = std::fs::remove_file(format!("{root}/args"));
-        let bin = fakes(
-            dir.path(),
+    let no_version = |v: Value| {
+        let renamed = renamed_all(
+            &v.compact(),
             &[
-                (
-                    "chroot",
-                    "[ \"$1\" = /mnt/bko-target ] || exit 99; shift; exec \"$@\"".into(),
-                ),
-                (
-                    "grub-install",
-                    format!(
-                        "if [ \"$1\" = --help ]; then {help}; exit 0; fi\nprintf '%s\\n' \"$@\" >> {root}/args\ncase \" $* \" in *' --no-extra-removable '*) ;; *) echo ubuntu > {root}/fallback ;; esac\nexit {exit}"
-                    ),
-                ),
+                (r#""grub2-common":"#, r#""x-grub2-common":"#),
+                (r#""grub-common":"#, r#""x-grub-common":"#),
             ],
         );
-        let st = std::process::Command::new(format!("{bin}/{}", argv[0]))
-            .args(&argv[1..])
+        json(&renamed)
+    };
+    let debians_version = |v: Value| {
+        let (ubuntus, debians) = ("2.12-1ubuntu7.3", "2.12-9+deb13u2");
+        json(&renamed_all(&v.compact(), &[(ubuntus, debians)]))
+    };
+    let as_mint = |mut v: Value, version: &str| {
+        set_os(&mut v, "linuxmint", version);
+        v
+    };
+    let debians = || beside("EFI/debian/shimx64.efi");
+    let ubuntus = || beside("EFI/ubuntu/shimx64.efi");
+
+    let b = built_from(&no_version(debians()), &[]);
+    assert_has!(boot_text(&b), "--no-extra-removable");
+    let b = built_from(&debians_version(debians()), &[]);
+    assert_lacks!(boot_text(&b), "extra-removable");
+    // The Ubuntu-based Mint's.
+    let b = built_from(&as_mint(no_version(debians()), "22"), &[]);
+    assert_has!(boot_text(&b), "--no-extra-removable");
+    // Mint's Debian edition has Mint's ID and Debian's GRUB, with a version
+    // and without: a real Ubuntu's fallback beside its EFI/debian needs no
+    // --no-extra-removable.
+    for v in [debians_version(ubuntus()), no_version(ubuntus())] {
+        let b = built_from(&as_mint(v, "7"), &[]);
+        assert_eq!(id_written(&b), "debian");
+        assert_lacks!(boot_text(&b), "extra-removable");
+    }
+}
+
+/// `GRUB_KEEP_FALLBACK` run by sh as the plan has it, on fake grub-installs:
+/// --no-extra-removable is given when its --help lists it (on standard output
+/// or error), else the command is as planned; its exit status is the step's.
+#[test]
+fn grub_keep_fallback_runs() {
+    // autorewritten
+    let files = with_fallback_of("EFI/debian/shimx64.efi");
+    let b = ubuntu24(&files, true, &[]);
+    let step = grub_install_of(&b);
+    assert_has!(step.argv, GRUB_KEEP_FALLBACK);
+    let dir = TempDir::new("keepfb");
+    let (fallback, args) = (dir.path().join("fallback"), dir.path().join("args"));
+    // Runs it with a grub-install of HELP, which writes the fallback unless
+    // told not to, as Ubuntu's does: its exit status, the arguments that it
+    // got, and what the fallback is then.
+    let run = |help: &str, exit: i32| {
+        std::fs::write(&fallback, "debian's\n").unwrap();
+        let chroot = r#"[ "$1" = /mnt/bko-target ] || exit 99; shift; exec "$@""#;
+        let grub_install = format!(
+            r#"if [ "$1" = --help ]; then {help}; exit 0; fi
+printf '%s\n' "$@" > {args}
+case " $* " in *' --no-extra-removable '*) ;; *) echo ubuntu > {fallback} ;; esac
+exit {exit}"#,
+            args = args.display(),
+            fallback = fallback.display()
+        );
+        let bin = fakes(
+            dir.path(),
+            &[("chroot", chroot.into()), ("grub-install", grub_install)],
+        );
+        let status = Command::new(Path::new(&bin).join(&step.argv[0]))
+            .args(&step.argv[1..])
             .env("PATH", format!("{bin}:/usr/bin:/bin"))
             .status()
             .unwrap();
-        (
-            st.code(),
-            std::fs::read_to_string(format!("{root}/args"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect(),
-            std::fs::read_to_string(format!("{root}/fallback")).unwrap(),
-        )
-    };
-    let plain = [
-        "--target=x86_64-efi",
-        "--efi-directory=/boot/efi",
-        "--bootloader-id=ubuntu",
-        "--no-nvram",
-    ];
-    let mut kept = plain.to_vec();
-    kept.push("--no-extra-removable");
-    let ubuntus = "echo '      --no-extra-removable   Do not install bootloader code to the removable'; echo '                             media path.'";
-    for help in [ubuntus.to_string(), format!("{{ {ubuntus}; }} >&2")] {
-        let (st, args, fb) = run(&help, 0);
-        assert_eq!((st, fb.as_str()), (Some(0), "debian's\n"));
-        assert_eq!(args, kept);
-    }
-    // Debian's, and upstream's: no such option, so it isn't given.
-    for help in [
-        "echo '      --force-extra-removable  force installation to the removable media path also'",
-        "echo '      --removable            the installation device is removable.'",
-        "echo 'Usage: grub-install [OPTION...]'",
-    ] {
-        let (st, args, _) = run(help, 0);
-        assert_eq!(st, Some(0));
-        assert_eq!(args, plain, "{help}");
-    }
-    // Its failure is the step's.
-    let (st, args, _) = run(ubuntus, 3);
-    assert_eq!(st, Some(3));
-    assert_eq!(args, kept);
-}
-
-/// Kali (docs/design/kali.md): Debian's arms as they are, named EFI/kali.
-/// UEFI without shim (Kali has no shim-signed): grub-install into
-/// EFI/kali with no NVRAM write, update-grub with os-prober off, the
-/// update-initramfs step, and the source's boot entry made again.  The
-/// guest's ESP has the removable copy too (force-efi-extra-removable),
-/// which comes back with the ESP; grub-install writes it again only
-/// with --removable.  Through shim (a Kali that had one) the same arm,
-/// as on Debian; BIOS, Debian's i386-pc arm.
-#[test]
-fn kali_boot_tools() {
-    let kali = sample::bios_mbr()
-        .replace(
-            r#""id": "debian", "version_id": "13""#,
-            r#""id": "kali", "version_id": "2026.3""#,
-        )
-        .replace(r#""hostname": "deb13""#, r#""hostname": "kali""#);
-    let id_of = |bt: &str| {
-        let at = bt.find("--bootloader-id=").expect(bt) + "--bootloader-id=".len();
-        bt[at..].split_whitespace().next().unwrap().to_string()
-    };
-    let esp = r#"[{"device": "vda1", "mounted_at": "/boot/efi", "contents": {"files": [{"path": "EFI/BOOT/BOOTX64.EFI"}, {"path": "EFI/BOOT/grubx64.efi"}, {"path": "EFI/kali/grubx64.efi"}, {"path": "EFI/kali/grub.cfg"}]}}]"#;
-    let uefi = |loader: &str, efi: &str| {
-        kali.replace(
-            r#""firmware": {"mode": "bios"}"#,
-            r#""firmware": {"mode": "uefi"}"#,
-        )
-        .replace(
-            r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#,
-            &format!(r#""loader": {loader}"#),
-        )
-        .replace(
-            r#""efi": null,"#,
-            &format!(r#""efi": {efi}, "esps": {esp},"#),
-        )
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        (status.code(), read(&args), read(&fallback))
     };
     let plain =
-        r#"{"name": "grub", "firmware": "uefi", "via_shim": false, "package": "grub-efi-amd64"}"#;
-    let install = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=kali --no-nvram\n";
-    let cfg = "chroot /mnt/bko-target env LANG=C update-grub\n";
-    let initramfs = "chroot /mnt/bko-target update-initramfs -u -k all\n";
+        "--target=x86_64-efi\n--efi-directory=/boot/efi\n--bootloader-id=ubuntu\n--no-nvram\n";
+    let kept = format!("{plain}--no-extra-removable\n");
 
-    // The vm-run guest: booted at the fallback path from blank variables,
-    // so no entry at all; the ESP's EFI/kali names it.
-    let b = built_from(&uefi(plain, r#"{"entries": [], "boot_order": []}"#), &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    assert_eq!(id_of(&bt), "kali");
-    let (i, g, c) = (
-        bt.find(initramfs).expect(&bt),
-        bt.find(install).expect(&bt),
-        bt.find(cfg).expect(&bt),
-    );
-    let off = bt
-        .find("mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober")
-        .expect(&bt);
-    assert!(i < g && g < off && off < c, "{bt}");
-    assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
-    assert!(
-        !bt.contains("grub-mkconfig")
-            && !bt.contains("--removable")
-            && !bt.contains("efibootmgr")
-            && !bt.contains("--target=i386-pc"),
-        "{bt}"
-    );
-
-    // A real PC's install: NVRAM's entry for EFI/kali, made again after
-    // update-grub.
-    let entry = r#"{"number": "0001", "description": "kali", "file": "\\EFI\\kali\\grubx64.efi", "partition": {"device": "vda1"}}"#;
-    let efi =
-        format!(r#"{{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}"#);
-    let bt = text(built_from(&uefi(plain, &efi), &[]).stage(Stage::Boot));
-    assert_eq!(id_of(&bt), "kali");
-    let nvram = bt.find("efibootmgr --quiet --create --disk /dev/vdb --part 1 --label kali --loader '\\EFI\\kali\\grubx64.efi'\n").expect(&bt);
-    assert!(
-        bt.find(install).expect(&bt) < bt.find(cfg).unwrap() && bt.find(cfg).unwrap() < nvram,
-        "{bt}"
-    );
-    // --removable: the fallback copy too; --no-nvram: no entry.
-    let bt = text(built_from(&uefi(plain, &efi), &["--removable"]).stage(Stage::Boot));
-    assert!(bt.contains("*--force-extra-removable*) chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=kali --no-nvram --force-extra-removable ;; "), "{bt}");
-    let bt = text(built_from(&uefi(plain, &efi), &["--no-nvram"]).stage(Stage::Boot));
-    assert!(bt.contains(install) && !bt.contains("efibootmgr"), "{bt}");
-
-    // Through shim: Debian's arm still, shim's entry made again.
-    let shim = r#"{"name": "grub", "firmware": "uefi", "via_shim": true, "package": "grub-efi-amd64-signed", "shim_package": "shim-signed"}"#;
-    let entry = r#"{"number": "0001", "description": "kali", "file": "\\EFI\\kali\\shimx64.efi", "partition": {"device": "vda1"}}"#;
-    let b = built_from(
-        &uefi(
-            shim,
-            &format!(r#"{{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}"#),
-        ),
-        &[],
-    );
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    assert!(
-        bt.contains(install)
-            && bt.contains(cfg)
-            && bt.contains("--loader '\\EFI\\kali\\shimx64.efi'\n")
-            && !bt.contains("grub-mkconfig"),
-        "{bt}"
-    );
-
-    // BIOS: Debian's i386-pc arm, with debconf's note.
-    let b = built_from(&kali, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    let g = bt
-        .find("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n")
-        .expect(&bt);
-    assert!(
-        bt.find(initramfs).expect(&bt) < g && g < bt.find(cfg).expect(&bt),
-        "{bt}"
-    );
-    assert!(
-        !bt.contains("x86_64-efi") && !bt.contains("grub-mkconfig") && !bt.contains("efibootmgr"),
-        "{bt}"
-    );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n
-                .starts_with("debconf's grub-pc/install_devices still names the source's disks")),
-        "{:?}",
-        b.notes
-    );
-}
-
-/// Upstream GRUB on UEFI, as Alpine's setup-disk installs it: EFI/alpine
-/// and a copy of its image at the fallback path (EFI/boot/bootx64.efi).
-/// `BackShot2`'s fail-002 (testvm/backshot2/cases): grub-install renews
-/// EFI/alpine only, and the fallback the firmware boots kept the old
-/// /boot partition's number, so the copy is renewed too.  fail-003:
-/// --removable gave grub-install Debian's --force-extra-removable,
-/// which upstream GRUB refuses; the image is copied there instead.
-#[test]
-fn upstream_uefi_grub_fallback_copy_and_removable() {
-    let alpine = sample::bios_mbr().replace(
-        r#""id": "debian", "version_id": "13""#,
-        r#""id": "alpine", "version_id": "3.24.3""#,
-    );
-    let esp = |same: &str| {
-        format!(
-            r#"[{{"device": "vda1", "mounted_at": "/boot/efi", "contents": {{"files": [{{"path": "EFI/alpine/grubx64.efi"}}, {{"path": "EFI/boot/bootx64.efi"{same}}}]}}}}]"#
-        )
-    };
-    let uefi = |loader: &str, esp: &str| {
-        alpine
-            .replace(
-                r#""firmware": {"mode": "bios"}"#,
-                r#""firmware": {"mode": "uefi"}"#,
-            )
-            .replace(
-                r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#,
-                &format!(r#""loader": {loader}"#),
-            )
-            .replace(
-                r#""efi": null,"#,
-                &format!(r#""efi": {{"entries": [], "boot_order": []}}, "esps": {esp},"#),
-            )
-    };
-    let plain = r#"{"name": "grub", "firmware": "uefi", "via_shim": false, "package": "grub-efi"}"#;
-    let copy = esp(r#", "same_as": "EFI/alpine/grubx64.efi""#);
-    let install = "chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=alpine --no-nvram\n";
-    let renew = "cp /mnt/bko-target/boot/efi/EFI/alpine/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI\n";
-
-    // fail-002: the copy renewed after grub-install, before grub.cfg.
-    let bt = text(built_from(&uefi(plain, &copy), &[]).stage(Stage::Boot));
-    let (i, r, c) = (
-        bt.find(install).expect(&bt),
-        bt.find(renew).expect(&bt),
-        bt.find("grub-mkconfig -o /boot/grub/grub.cfg").expect(&bt),
-    );
-    assert!(i < r && r < c, "{bt}");
-    assert!(!bt.contains("fallback-is-grub"), "{bt}");
-    // Named either way round by same_as, or both naming a third.
-    let twin = r#"[{"device": "vda1", "mounted_at": "/boot/efi", "contents": {"files": [{"path": "EFI/alpine/grubx64.efi", "same_as": "EFI/boot/bootx64.efi"}, {"path": "EFI/boot/bootx64.efi", "same_as": "EFI/alpine/grubx64.efi"}]}}]"#;
-    assert!(text(built_from(&uefi(plain, twin), &[]).stage(Stage::Boot)).contains(renew));
-    let third = r#"[{"device": "vda1", "mounted_at": "/boot/efi", "contents": {"files": [{"path": "EFI/BOOT/grubx64.efi", "same_as": "EFI/alpine/grubx64.efi"}, {"path": "EFI/alpine/grubx64.efi", "same_as": "EFI/BOOT/grubx64.efi"}, {"path": "EFI/BOOT/BOOTX64.EFI", "same_as": "EFI/BOOT/grubx64.efi"}]}}]"#;
-    assert!(text(built_from(&uefi(plain, third), &[]).stage(Stage::Boot)).contains(renew));
-    // A fallback that isn't GRUB's copy (another loader) is left.
-    let bt = text(built_from(&uefi(plain, &esp("")), &[]).stage(Stage::Boot));
-    assert!(
-        bt.contains(install) && !bt.contains(renew) && !bt.contains("BOOTX64"),
-        "{bt}"
-    );
-    // With --reformat, the dump's word for it is enough.
-    let bt = text(built_from(&uefi(plain, &copy), &["--reformat", "/=xfs"]).stage(Stage::Boot));
-    assert!(
-        bt.contains(renew) && !bt.contains("fallback-is-grub"),
-        "{bt}"
-    );
-
-    // fail-003: --removable copies the image; no Debian option.
-    for files in [copy.as_str(), &esp("")] {
-        let bt = text(built_from(&uefi(plain, files), &["--removable"]).stage(Stage::Boot));
-        assert!(
-            !bt.contains("--no-nvram --force-extra-removable") && bt.contains(install),
-            "{bt}"
-        );
-        let cp = bt.find("mkdir -p /mnt/bko-target/boot/efi/EFI/BOOT && cp /mnt/bko-target/boot/efi/EFI/alpine/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI").expect(&bt);
-        assert!(
-            bt.find(install).unwrap() < cp && !bt.contains(renew),
-            "{bt}"
-        );
+    let ubuntus = format!("echo '{UBUNTUS_HELP}'; echo '                             media path.'");
+    for help in [ubuntus.clone(), format!("{{ {ubuntus}; }} >&2")] {
+        let (status, args, fallback) = run(&help, 0);
+        assert_eq!(status, Some(0), "{help}");
+        assert_eq!(fallback, "debian's\n", "{help}");
+        assert_eq!(args, kept, "{help}");
     }
-    // Through shim: shim at the fallback path, GRUB beside it.
-    let shim = r#"{"name": "grub", "firmware": "uefi", "via_shim": true, "package": "grub-efi"}"#;
-    let bt = text(built_from(&uefi(shim, &esp("")), &["--removable"]).stage(Stage::Boot));
-    assert!(bt.contains("cp /mnt/bko-target/boot/efi/EFI/alpine/shimx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/BOOTX64.EFI && cp /mnt/bko-target/boot/efi/EFI/alpine/grubx64.efi /mnt/bko-target/boot/efi/EFI/BOOT/grubx64.efi"), "{bt}");
-    // Debian's GRUB (grub-common, or its family's ids) keeps its option.
-    let deb = uefi(plain, &esp(""))
-        .replace(
-            r#""id": "alpine", "version_id": "3.24.3""#,
-            r#""id": "devuan", "version_id": "6""#,
-        )
-        .replace(
-            r#""kernels":"#,
-            r#""packages": {"grub-common": "2.12-9"}, "kernels":"#,
-        );
-    let bt = text(built_from(&deb, &["--removable"]).stage(Stage::Boot));
-    // (Chosen by its --help at load time: elementary_removable_by_its_grub_installs_help.)
-    assert!(
-        bt.contains("--bootloader-id=alpine --no-nvram --force-extra-removable ;; ")
-            && !bt.contains("\nsh -c 'mkdir -p"),
-        "{bt}"
-    );
-}
-
-/// `AnduinOS` (docs/design/anduinos.md): Ubuntu's update-grub and the
-/// generic dracut loop; through shim (or with the MOK in the dump) no
-/// grub-install, only grub.cfg and the boot entry, and a note naming the
-/// MOK; without shim, Ubuntu's arms, with the ESP directory's case kept.
-#[test]
-fn anduinos_boot_tools() {
-    const FP: &str = "5d41402abc4b2a76b9719d911017c592aaaabbbbccccddddeeeeffff00001111";
-    let base = sample::bios_mbr()
-        .replace(
-            r#""id": "debian", "version_id": "13""#,
-            r#""id": "anduinos", "version_id": "2.0.5""#,
-        )
-        .replace(
-            r#""efi": null,"#,
-            r#""efi": null, "initramfs": {"generator": "dracut"}, "packages": {PKGS},"#,
-        );
-    let uefi = |loader: &str, pkgs: &str| {
-        let entry = r#"{"number": "0001", "description": "AnduinOS", "file": "\\EFI\\AnduinOS\\shimx64.efi", "partition": {"device": "vda1"}}"#;
-        base.replace("{PKGS}", pkgs)
-            .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
-            .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, &format!(r#""loader": {loader}"#))
-            .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}, "esps": [{{"device": "vda1", "mounted_at": "/boot/efi", "contents": {{"files": [{{"path": "EFI/AnduinOS/shimx64.efi"}}, {{"path": "EFI/AnduinOS/grubx64.efi"}}]}}}}],"#))
-    };
-    let ours = r#"{"anduinos-grub": "2.0.5+repack1-2", "anduinos-shim-signed": "15.8-1", "anduinos-btrfs-snapshots-manager": "2.0.5-3", "dracut": "110-11ubuntu0.1"}"#;
-    let mok = format!(r#""mok": {{"cert": "/var/lib/shim-signed/mok/MOK.der", "sha256": "{FP}"}}"#);
-    let shim = format!(
-        r#"{{"name": "grub", "firmware": "uefi", "via_shim": true, "package": "anduinos-grub", {mok}}}"#
-    );
-    let dracut = &format!(
-        "chroot /mnt/bko-target sh -c {}\n",
-        shell_quote(DRACUT_EACH_KERNEL)
-    );
-    let snap_note = |n: &[String]| {
-        n.iter().any(|n| n.starts_with("AnduinOS: the Disk Snapshots Manager's records name each snapshot by its Btrfs subvolume UUID"))
-    };
-    let mok_note = |n: &[String]| {
-        n.iter()
-            .find(|n| n.starts_with("AnduinOS: shim, MokManager and AnduinOS's GRUB"))
-            .cloned()
-    };
-
-    // Through shim, its MOK in the dump.
-    let b = built_from(&uefi(&shim, ours), &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    assert!(
-        !bt.contains("grub-install")
-            && !bt.contains("grub-mkconfig")
-            && !bt.contains("update-initramfs"),
-        "{bt}"
-    );
-    let d = bt.find(dracut).expect(&bt);
-    let off = bt
-        .find("mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober")
-        .expect(&bt);
-    let cfg = bt
-        .find("chroot /mnt/bko-target env LANG=C update-grub\n")
-        .expect(&bt);
-    let nvram = bt.find("efibootmgr --quiet --create --disk /dev/vdb --part 1 --label AnduinOS --loader '\\EFI\\AnduinOS\\shimx64.efi'\n").expect(&bt);
-    assert!(d < off && off < cfg && cfg < nvram, "{bt}");
-    let n = mok_note(&b.notes).expect(&b.notes.join("\n"));
-    assert!(
-        n.contains(&format!(
-            "signed with the MOK /var/lib/shim-signed/mok/MOK.der (SHA-256 {FP})"
-        )),
-        "{n}"
-    );
-    assert!(
-        n.contains("grub-install --target=x86_64-efi isn't run")
-            && n.contains(
-                "`mokutil --import /var/lib/shim-signed/mok/MOK.der`, then confirm it at MokManager"
-            )
-            && n.contains("or turn Secure Boot off"),
-        "{n}"
-    );
-    assert!(snap_note(&b.notes), "{:?}", b.notes);
-    // --no-nvram: still no grub-install, and no entry.
-    let bt = text(built_from(&uefi(&shim, ours), &["--no-nvram"]).stage(Stage::Boot));
-    assert!(
-        !bt.contains("grub-install") && !bt.contains("efibootmgr") && bt.contains("update-grub\n"),
-        "{bt}"
-    );
-    // The MOK alone (booted at the fallback path, shim not told), or
-    // shim with anduinos-grub but no MOK in the dump: kept too.
-    for loader in [
-        format!(r#"{{"name": "grub", "firmware": "uefi", "via_shim": false, {mok}}}"#),
-        r#"{"name": "grub", "firmware": "uefi", "via_shim": true, "mok": null}"#.to_string(),
+    for help in [
+        DEBIANS_HELP,
+        UPSTREAMS_HELP,
+        "Usage: grub-install [OPTION...]",
     ] {
-        let b = built_from(&uefi(&loader, ours), &[]);
-        let bt = text(b.stage(Stage::Boot));
-        assert!(
-            !bt.contains("grub-install") && bt.contains("update-grub\n"),
-            "{loader}: {bt}"
-        );
-        assert!(mok_note(&b.notes).is_some(), "{loader}: {:?}", b.notes);
+        let (status, args, _) = run(&format!("echo '{help}'"), 0);
+        assert_eq!(status, Some(0), "{help}");
+        assert_eq!(args, plain, "{help}");
     }
-    let b = built_from(
-        &uefi(
-            r#"{"name": "grub", "firmware": "uefi", "via_shim": true}"#,
-            ours,
-        ),
-        &[],
-    );
-    assert!(
-        mok_note(&b.notes).unwrap().contains(
-            "signed with the MOK /var/lib/shim-signed/mok/MOK.der (its fingerprint not in the dump)"
-        ),
-        "{:?}",
-        b.notes
-    );
-
-    // UEFI GRUB without shim or a MOK: Ubuntu's arm, as EFI/AnduinOS.
-    let b = built_from(
-        &uefi(
-            r#"{"name": "grub", "firmware": "uefi", "via_shim": false}"#,
-            ours,
-        ),
-        &[],
-    );
-    let bt = text(b.stage(Stage::Boot));
-    let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=AnduinOS --no-nvram\n").expect(&bt);
-    assert!(
-        bt.find(dracut).unwrap() < install
-            && install < bt.find("env LANG=C update-grub\n").unwrap(),
-        "{bt}"
-    );
-    assert!(mok_note(&b.notes).is_none(), "{:?}", b.notes);
-    // Before 2.0.5: Ubuntu's signed GRUB through shim, no anduinos-grub.
-    let ubuntu = r#"{"grub-efi-amd64-signed": "1.218+2.14-2ubuntu1", "shim-signed": "1.61+15.8-0ubuntu1", "dracut": "110-11ubuntu0.1"}"#;
-    let b = built_from(
-        &uefi(
-            r#"{"name": "grub", "firmware": "uefi", "via_shim": true, "package": "grub-efi-amd64-signed"}"#,
-            ubuntu,
-        ),
-        &[],
-    );
-    let bt = text(b.stage(Stage::Boot));
-    assert!(bt.contains("grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=AnduinOS --no-nvram\n") && bt.contains("update-grub\n"), "{bt}");
-    assert!(
-        mok_note(&b.notes).is_none() && !snap_note(&b.notes),
-        "{:?}",
-        b.notes
-    );
-
-    // BIOS: Ubuntu's arm, with dracut's loop; the snapshot note on btrfs.
-    let b = built_from(&base.replace("{PKGS}", ours), &[]);
-    let bt = text(b.stage(Stage::Boot));
-    let d = bt.find(dracut).expect(&bt);
-    let install = bt
-        .find("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n")
-        .expect(&bt);
-    assert!(
-        d < install && install < bt.find("env LANG=C update-grub\n").unwrap(),
-        "{bt}"
-    );
-    assert!(
-        !bt.contains("update-initramfs")
-            && !bt.contains("grub-mkconfig")
-            && !bt.contains("efibootmgr"),
-        "{bt}"
-    );
-    assert!(
-        mok_note(&b.notes).is_none() && snap_note(&b.notes),
-        "{:?}",
-        b.notes
-    );
-    // Not AnduinOS: a MOK in the dump changes nothing on Ubuntu.
-    let u = uefi(&shim, ours).replace(
-        r#""id": "anduinos", "version_id": "2.0.5""#,
-        r#""id": "ubuntu", "version_id": "26.04""#,
-    );
-    let b = built_from(&u, &[]);
-    assert!(
-        text(b.stage(Stage::Boot)).contains("grub-install --target=x86_64-efi"),
-        "{:?}",
-        b.notes
-    );
-    assert!(
-        mok_note(&b.notes).is_none() && !snap_note(&b.notes),
-        "{:?}",
-        b.notes
-    );
-}
-
-/// `AnduinOS`'s erase-disk UEFI install is a BIOS install too (its
-/// golden dump): the i386-pc grub-install comes back, before
-/// update-grub, and still no x86_64-efi one.  A BIOS boot partition
-/// without GRUB's core recorded: neither, and a note.
-#[test]
-fn anduinos_bios_install_too() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/anduinos2/src.json"
-    ))
-    .unwrap();
-    let note = |n: &[String]| {
-        n.iter().any(|n| {
-            n.starts_with("vda has a BIOS boot partition, but the dump records no GRUB core in it")
-        })
-    };
-    let b = built_from(&j, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let bt = text(b.stage(Stage::Boot));
-    let bios = bt
-        .find("chroot /mnt/bko-target grub-install --target=i386-pc /dev/vdb\n")
-        .expect(&bt);
-    assert!(
-        bios < bt
-            .find("chroot /mnt/bko-target env LANG=C update-grub\n")
-            .expect(&bt),
-        "{bt}"
-    );
-    assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
-    assert!(
-        !bt.contains("--target=x86_64-efi") && !note(&b.notes),
-        "{bt}\n{:?}",
-        b.notes
-    );
-    let none = j.replace(
-        r#""grub_core_present": true"#,
-        r#""grub_core_present": false"#,
-    );
-    assert_ne!(none, j);
-    let b = built_from(&none, &[]);
-    let bt = text(b.stage(Stage::Boot));
-    assert!(
-        !bt.contains("grub-install") && bt.contains("update-grub\n"),
-        "{bt}"
-    );
-    assert!(note(&b.notes), "{:?}", b.notes);
-}
-
-/// cmds2-3: a GPT disk that boots both ways (an ESP, and GRUB's core in a
-/// BIOS boot partition), dumped under UEFI: the partition stage blanks the
-/// disk's start, so the boot stage must write the i386-pc boot code again,
-/// as it does for `AnduinOS` (`anduinos_bios_install_too`).  The generic UEFI
-/// GRUB arm (Debian) and the /boot/grub2 through-shim one (Fedora).
-#[test]
-#[ignore = "cmds2-3: a UEFI+BIOS disk gets no BIOS boot code back"]
-fn a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back() {
-    let mut lost = Vec::new();
-    for (name, at, sectors, install) in [
-        ("debian13-hostile", 16_517_120u64, 2048u64, "grub-install"),
-        ("fedora44-uefi", 33_552_384, 2015, "grub2-install"),
-    ] {
-        let mut v = crate::json::parse(&corpus_json(name)).unwrap();
-        let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
-        let parts = disk
-            .get_mut("partitions")
-            .and_then(Value::as_array_mut)
-            .unwrap();
-        let n = parts.len() + 1;
-        parts.push(
-            crate::json::parse(&format!(
-                r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "start_lba": {at}, "end_lba": {}, "sectors": {sectors}, "start_bytes": {}, "size_bytes": {}, "type": "21686148-6449-6e6f-744e-656564454649", "type_name": "BIOS boot", "uuid": "bc000000-0000-4000-8000-0000000000bb", "partlabel": "bios", "attributes": "0x0000000000000000", "attribute_flags": [], "links": [], "holders": [], "mounted_at": [], "content": null}}"#,
-                at + sectors - 1,
-                at * 512,
-                sectors * 512
-            ))
-            .unwrap(),
-        );
-        disk.put(
-            "boot_code",
-            crate::json::parse(&format!(
-                r#"{{"kind": "grub2", "first_bytes": "eb639000000000000000000000000000", "grub_core_lba": {at}, "grub_boot_drive": "0xff", "grub_core_present": true, "grub_core_in": "partition"}}"#
-            ))
-            .unwrap(),
-        );
-        v.at_mut(&["boot", "grub"]).unwrap().put(
-            "installed_platforms",
-            Value::Arr(vec![Value::from("i386-pc"), Value::from("x86_64-efi")]),
-        );
-        let b = built_from(&v.compact(), &[]);
-        let bt = text(b.stage(Stage::Boot));
-        // The premise: the partition table has the BIOS boot partition.
-        let pt = text(b.stage(Stage::Partition));
-        assert!(
-            pt.to_ascii_uppercase()
-                .contains("21686148-6449-6E6F-744E-656564454649"),
-            "{name}: {pt}"
-        );
-        let bios = bt.lines().any(|l| {
-            l.contains(install) && l.contains("--target=i386-pc") && l.ends_with(" /dev/vdb")
-        });
-        if !bios && b.problems.is_empty() {
-            lost.push(format!(
-                "{name}: no {install} --target=i386-pc and no problem\nboot stage:\n{bt}notes: {:?}",
-                b.notes
-            ));
-        }
-    }
-    assert!(lost.is_empty(), "{}", lost.join("\n"));
-}
-
-/// `corpus_json(name)` with a BIOS boot partition added to its first disk
-/// at AT (SECTORS long), and the disk's boot code GRUB's with its core
-/// there (CORE) or not found there.
-fn with_bios_boot(name: &str, at: u64, sectors: u64, core: bool) -> String {
-    let mut v = crate::json::parse(&corpus_json(name)).unwrap();
-    let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
-    let parts = disk
-        .get_mut("partitions")
-        .and_then(Value::as_array_mut)
-        .unwrap();
-    let n = parts.len() + 1;
-    parts.push(
-        crate::json::parse(&format!(
-            r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "start_lba": {at}, "end_lba": {}, "sectors": {sectors}, "start_bytes": {}, "size_bytes": {}, "type": "21686148-6449-6e6f-744e-656564454649", "type_name": "BIOS boot", "uuid": "bc000000-0000-4000-8000-0000000000bb", "partlabel": "bios", "attributes": "0x0000000000000000", "attribute_flags": [], "links": [], "holders": [], "mounted_at": [], "content": null}}"#,
-            at + sectors - 1,
-            at * 512,
-            sectors * 512
-        ))
-        .unwrap(),
-    );
-    disk.put(
-        "boot_code",
-        crate::json::parse(&format!(
-            r#"{{"kind": "grub2", "first_bytes": "eb639000000000000000000000000000", "grub_core_lba": {at}, "grub_boot_drive": "0xff", "grub_core_present": {core}, "grub_core_in": "partition"}}"#
-        ))
-        .unwrap(),
-    );
-    v.compact()
-}
-
-/// Every stage's commands, as the plan shows them.
-fn all_stages(b: &Built) -> String {
-    [
-        Stage::Partition,
-        Stage::Assemble,
-        Stage::Format,
-        Stage::Mount,
-        Stage::Restore,
-        Stage::Boot,
-        Stage::Close,
-    ]
-    .iter()
-    .map(|st| text(b.stage(*st)))
-    .collect()
-}
-
-/// cmds2-3, B5 (option 3): a UEFI disk that boots by BIOS too (GRUB's core
-/// in its BIOS boot partition), restored by an arm that writes no BIOS
-/// GRUB (Debian's generic UEFI GRUB, Fedora's through shim), gets a
-/// WARNING that it boots by UEFI only and how to install GRUB for BIOS by
-/// hand; nothing a stage runs changes.  A BIOS boot partition with no core
-/// in the dump, an arm that writes the BIOS GRUB (`AnduinOS`, the
-/// transactional one, `TrueNAS`) and a BIOS source get none.
-#[test]
-fn a_disk_that_boots_by_bios_too_is_warned_of_when_its_bios_code_isnt_written() {
-    for (name, at, sectors, tool) in [
-        ("debian13-hostile", 16_517_120u64, 2048u64, "grub-install"),
-        ("fedora44-uefi", 33_552_384, 2015, "grub2-install"),
-    ] {
-        let b = built_from(&with_bios_boot(name, at, sectors, true), &[]);
-        let warned: Vec<&String> = b
-            .notes
-            .iter()
-            .filter(|n| n.contains("boots by BIOS too"))
-            .collect();
-        assert_eq!(warned.len(), 1, "{name}: {:#?}", b.notes);
-        let n = warned[0];
-        assert!(
-            n.starts_with(
-                "WARNING: vda boots by BIOS too (GRUB's core is in its BIOS boot partition, vda"
-            ) && n
-                .contains("this restore writes no BIOS boot code, so /dev/vdb boots by UEFI only")
-                && n.contains(&format!(
-                    "`{tool} --target=i386-pc /dev/vdb` in a chroot of the restored system"
-                )),
-            "{name}: {n}"
-        );
-        let none = built_from(&with_bios_boot(name, at, sectors, false), &[]);
-        assert!(
-            !none.notes.iter().any(|n| n.contains("boots by BIOS too")),
-            "{name}: {:#?}",
-            none.notes
-        );
-        assert_eq!(all_stages(&b), all_stages(&none), "{name}");
-        assert_eq!(b.problems, none.problems, "{name}");
-    }
-    for name in ["anduinos2", "microos", "truenas25", "rocky10-lvm"] {
-        let b = built_from(&corpus_json(name), &[]);
-        assert!(
-            !b.notes.iter().any(|n| n.contains("boots by BIOS too")),
-            "{name}: {:#?}",
-            b.notes
-        );
-    }
+    let (status, args, _) = run(&ubuntus, 3);
+    assert_eq!(status, Some(3));
+    assert_eq!(args, kept);
 }
 
 /// --reformat's fallback loader: whether it was a copy of GRUB is told
@@ -2020,43 +1480,36 @@ fn a_disk_that_boots_by_bios_too_is_warned_of_when_its_bios_code_isnt_written() 
 /// wasn't mounted in the first run, the compare is made in the next.
 #[test]
 fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
-    if std::process::Command::new("bash")
-        .args(["-c", "true"])
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: no bash");
+    // autorewritten
+    if !has_bash() {
         return;
     }
-    let t = crate::testutil::TempDir::new("fallback-again");
+    let t = TempDir::new("fallback-again");
     let (root, run) = (t.path().join("target"), t.path().join("run"));
-    let b = built_from(
-        &corpus_json("mageia10"),
-        &["--target", root.to_str().unwrap(), "--reformat", "/=xfs"],
-    );
+    let args = ["--target", root.to_str().unwrap(), "--reformat", "/=xfs"];
+    let b = built_from(&corpus_json("mageia10"), &args);
+    // From the step that compares to the one that renews.
     let boot = b.stage(Stage::Boot);
-    let is = |c: &Cmd| c.argv.iter().any(|a| a.contains("/fallback-is-grub"));
-    let at: Vec<usize> = (0..boot.len()).filter(|i| is(&boot[*i])).collect();
-    let [keep, renew] = at[..] else {
-        panic!("{at:?}: {}", text(boot))
+    let about_it = |c: &Cmd| c.argv.iter().any(|a| a.contains("/fallback-is-grub"));
+    let first = boot.iter().position(about_it).unwrap();
+    let last = boot.iter().rposition(about_it).unwrap();
+    let script = |c: &Cmd| match &c.argv[..] {
+        [sh, _, script] if sh == "sh" => script.clone(),
+        argv => argv.join(" "),
     };
-    let steps: Vec<String> = boot[keep..=renew]
-        .iter()
-        .map(|c| match &c.argv[..] {
-            [sh, _, script] if sh == "sh" => script.clone(),
-            argv => argv.join(" "),
-        })
-        .map(|s| s.replace(RUN_DIR, run.to_str().unwrap()))
-        .collect();
-    assert!(
-        steps.len() == 3 && steps[1].contains(" grub2-install "),
-        "{steps:?}"
-    );
+    let steps = boot[first..=last].iter().map(script);
+    let steps = steps.map(|s| s.replace(RUN_DIR, run.to_str().unwrap()));
+    let steps: Vec<String> = steps.collect();
+    let about = boot.iter().filter(|c| about_it(c)).count();
+    assert_eq!((about, steps.len()), (2, 3), "{steps:?}");
+    assert_has!(steps[1], " grub2-install ");
+
     let efi = root.join("boot/EFI/EFI");
     let (own, fallback) = (efi.join("mageia/grubx64.efi"), efi.join("BOOT/BOOTX64.EFI"));
     let install = format!("echo new > {}", own.display());
     let bin = fakes(t.path(), &[("chroot", install)]);
-    for (name, grub, fb, then) in [
+    // What GRUB and the fallback are, and what the fallback is in the end.
+    for (case, grub, before, after) in [
         ("a copy", Some("old"), Some("old"), Some("new\n")),
         ("another loader", Some("old"), Some("other"), Some("other")),
         ("none", Some("old"), None, None),
@@ -2064,125 +1517,206 @@ fn a_reformats_fallback_is_renewed_after_a_stop_anywhere() {
     ] {
         let fresh = || {
             let _ = std::fs::remove_dir_all(&root);
-            for (p, what) in [(&own, grub), (&fallback, fb)] {
-                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-                if let Some(what) = what {
-                    std::fs::write(p, what).unwrap();
+            for (file, content) in [(&own, grub), (&fallback, before)] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                if let Some(content) = content {
+                    std::fs::write(file, content).unwrap();
                 }
             }
         };
         let state = || format!("{:?}", std::fs::read_to_string(&fallback).ok());
-        stopped_anywhere_and_run_again(name, &steps, &bin, &run, &fresh, &state);
-        let then = format!("{:?}", then.map(str::to_string));
-        assert_eq!(state(), then, "{name}");
+        stopped_anywhere_and_run_again(case, &steps, &bin, &run, &fresh, &state);
+        let after = format!("{:?}", after.map(str::to_string));
+        assert_eq!(state(), after, "{case}");
+
         let _ = std::fs::remove_dir_all(&root);
         assert!(run_steps(&steps, &bin, Some((1, 0))));
         fresh();
         assert!(!run_steps(&steps, &bin, None));
-        assert_eq!(state(), then, "{name}: the ESP mounted late");
+        assert_eq!(state(), after, "{case}: the ESP mounted late");
     }
 }
 
-/// cmds2-6: debconf names only disk 1, and grub-install was run on disk 2 of
-/// the md RAID1 by hand (ubuntu26-zfsmirror: /boot is md0 over both disks,
-/// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk
-/// 2's MBR: it must get boot code again, or a note must say it gets none.
+// A UEFI disk that boots by BIOS too: GRUB's core is in a BIOS boot partition.
+
+const NO_CORE: &str = "vda has a BIOS boot partition, but the dump records no GRUB core in it";
+
+/// `AnduinOS`'s erase-disk UEFI install is a BIOS install too (its golden
+/// dump): the i386-pc grub-install comes back, and still no x86_64-efi one.
 #[test]
-fn a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid() {
-    let j = zfsmirror_json();
-    let both = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
-    assert!(j.contains(both));
-    let j = j.replace(both, r#""grub-pc/install_devices": "/dev/vda""#);
-    let v = crate::json::parse(&j).unwrap();
-    assert_eq!(
-        v.at(&["storage", "disks", "1", "boot_code", "grub_core_present"]),
-        Some(&Value::Bool(true))
-    );
-    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let got = bios_grub_targets(&b);
-    let said = b.notes.iter().any(|n| {
-        (n.contains("vdb") || n.contains("/dev/sdr"))
-            && (n.contains("GRUB") || n.contains("boot code"))
-    });
-    assert!(
-        got.iter().any(|d| d == "/dev/sdr") || said,
-        "disk 2 gets no BIOS boot code and no note says so: grub-install on {got:?}\nnotes: {:?}",
-        b.notes
-    );
+fn anduinos_bios_install_too() {
+    let b = built_from(&corpus_json("anduinos2"), &[]);
+    assert_empty!(b.problems);
+    let boot = boot_text(&b);
+    assert_order!(boot, [BIOS_GRUB_ON_VDB, UPDATE_GRUB]);
+    assert_eq!(boot.matches("grub-install").count(), 1, "{boot}");
+    assert_lacks!(boot, "--target=x86_64-efi");
+    assert_empty!(notes_of(&b, NO_CORE));
+}
+
+/// A BIOS boot partition where the dump found no core, or couldn't read it
+/// (null): no BIOS boot code is written over it, and the plan says so.
+#[test]
+fn no_bios_grub_is_written_without_a_core_in_the_dump() {
+    // autorewritten
+    let dump = corpus_json("anduinos2");
+    let core = r#""grub_core_present": true"#;
+    for no_core in ["false", "null"] {
+        let no_core = format!(r#""grub_core_present": {no_core}"#);
+        let b = built_from(&swapped(&dump, core, &no_core), &[]);
+        assert_lacks!(boot_text(&b), "grub-install", "{no_core}");
+        assert_has!(boot_text(&b), "update-grub\n", "{no_core}");
+        assert_starts!(b.notes, NO_CORE, "{no_core}");
+    }
+}
+
+/// UEFI guests whose arms write no BIOS GRUB: Debian's generic one and
+/// Fedora's through shim.  Room for a BIOS boot partition on their first disk
+/// (sector, sectors), and their grub-install.
+const UEFI_ONLY: [(&str, u64, u64, &str); 2] = [
+    ("debian13-hostile", 16_517_120, 2048, "grub-install"),
+    ("fedora44-uefi", 33_552_384, 2015, "grub2-install"),
+];
+
+/// GUEST's dump with a BIOS boot partition added to its first disk at sector
+/// AT, and the disk's boot code GRUB's, with its core there (CORE) or not
+/// found there.
+fn with_bios_boot(guest: &str, at: u64, sectors: u64, core: bool) -> Value {
+    // autorewritten
+    let mut v = corpus(guest);
+    let disk = at_mut(&mut v, "storage.disks.0");
+    let partitions = at_mut(disk, "partitions").as_array_mut().unwrap();
+    let n = partitions.len() + 1;
+    partitions.push(json(&format!(
+        r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "start_lba": {at}, "end_lba": {}, "sectors": {sectors}, "start_bytes": {}, "size_bytes": {}, "type": "21686148-6449-6e6f-744e-656564454649", "type_name": "BIOS boot", "uuid": "bc000000-0000-4000-8000-0000000000bb", "partlabel": "bios", "attributes": "0x0000000000000000", "attribute_flags": [], "links": [], "holders": [], "mounted_at": [], "content": null}}"#,
+        at + sectors - 1,
+        at * 512,
+        sectors * 512
+    )));
+    let boot_code = json(&format!(
+        r#"{{"kind": "grub2", "first_bytes": "eb639000000000000000000000000000", "grub_core_lba": {at}, "grub_boot_drive": "0xff", "grub_core_present": {core}, "grub_core_in": "partition"}}"#
+    ));
+    disk.put("boot_code", boot_code);
+    v
+}
+
+/// cmds2-3, B5 (option 3): such a disk, restored by an arm that writes no BIOS
+/// GRUB, gets a WARNING that it boots by UEFI only and how to install GRUB for
+/// BIOS by hand; nothing that a stage runs changes.
+#[test]
+fn a_disk_that_boots_by_bios_too_is_warned_of_when_its_bios_code_isnt_written() {
+    // autorewritten
+    let by_bios_too = "boots by BIOS too";
+    for (guest, at, sectors, install) in UEFI_ONLY {
+        let b = built_from(&with_bios_boot(guest, at, sectors, true), &[]);
+        let mut warnings = b.notes.clone();
+        warnings.retain(|n| n.contains(by_bios_too));
+        assert_eq!(warnings.len(), 1, "{guest}: {:#?}", b.notes);
+        assert_starts!(
+            warnings,
+            "WARNING: vda boots by BIOS too (GRUB's core is in its BIOS boot partition, vda",
+            "{guest}"
+        );
+        for want in [
+            "this restore writes no BIOS boot code, so /dev/vdb boots by UEFI only",
+            &format!("`{install} --target=i386-pc /dev/vdb` in a chroot of the restored system"),
+        ] {
+            assert_has!(warnings[0], want, "{guest}");
+        }
+
+        let no_core = built_from(&with_bios_boot(guest, at, sectors, false), &[]);
+        assert_lacks!(no_core.notes, by_bios_too, "{guest}");
+        assert_eq!(every_step(&b), every_step(&no_core), "{guest}");
+        assert_eq!(b.problems, no_core.problems, "{guest}");
+    }
+}
+
+/// An arm that writes the BIOS GRUB (`AnduinOS`, the transactional one,
+/// `TrueNAS`), and a BIOS source.
+#[test]
+fn a_disk_whose_bios_code_is_written_is_not_warned_of() {
+    for guest in ["anduinos2", "microos", "truenas25", "rocky10-lvm"] {
+        let b = built_from(&corpus_json(guest), &[]);
+        assert_lacks!(b.notes, "boots by BIOS too", "{guest}");
+    }
+}
+
+/// cmds2-3: the partition stage blanks such a disk's start, so the boot stage
+/// must write the i386-pc boot code again, as it does for `AnduinOS`
+/// (`anduinos_bios_install_too`).
+#[test]
+#[ignore = "cmds2-3: a UEFI+BIOS disk gets no BIOS boot code back"]
+fn a_disk_that_boots_by_bios_too_gets_its_bios_boot_code_back() {
+    // autorewritten
+    let mut lost = vec![];
+    for (guest, at, sectors, install) in UEFI_ONLY {
+        let mut v = with_bios_boot(guest, at, sectors, true);
+        let platforms = vec!["i386-pc", "x86_64-efi"];
+        set(&mut v, "boot.grub.installed_platforms", platforms);
+        let b = built_from(&v, &[]);
+        // The partition table has the BIOS boot partition.
+        let partition = text(b.stage(Stage::Partition)).to_ascii_uppercase();
+        let bios_boot = "21686148-6449-6E6F-744E-656564454649";
+        assert_has!(partition, bios_boot, "{guest}");
+        let boot = boot_text(&b);
+        let written = boot.lines().any(|l| {
+            l.contains(install) && l.contains("--target=i386-pc") && l.ends_with(" /dev/vdb")
+        });
+        if !written && b.problems.is_empty() {
+            lost.push(format!(
+                "{guest}: no {install} --target=i386-pc and no problem\nboot stage:\n{boot}notes: {:?}",
+                b.notes
+            ));
+        }
+    }
+    assert_empty!(lost);
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's
-/// install_devices /dev/vda1) and a generic MBR that chainloads it: that
+/// `install_devices` /dev/vda1) and a generic MBR that chainloads it: that
 /// grub-install needs --force (blocklists), and the MBR's code is written
-/// again, or load says it isn't.
+/// again, or load says that it isn't.
 #[test]
 #[ignore = "r2fields-8: GRUB in a partition with a generic MBR gets no boot code"]
 fn audit_r2fields8_grub_in_a_partition_boots_again() {
-    let mut v = corpus_dump("debian13");
-    v.at_mut(&["boot", "grub", "debconf"])
-        .unwrap()
-        .put("grub-pc/install_devices", "/dev/vda1");
-    let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
+    // autorewritten
+    let mut v = corpus("debian13");
+    let answers = at_mut(&mut v, "boot.grub.debconf");
+    answers.put("grub-pc/install_devices", "/dev/vda1");
+    let disk = at_mut(&mut v, "storage.disks.0");
     // 440 bytes of another loader's MBR, under the key write-table reads.
     let code = "M8CO0LwA".repeat(55) + "M8CO0Lw=";
     let mbr =
         format!(r#"{{"kind": "unknown", "first_bytes": "33c08ed0bc00", "code_b64": "{code}"}}"#);
-    disk.put("boot_code", crate::json::parse(&mbr).unwrap());
-    disk.at_mut(&["partitions", "0"]).unwrap().put(
-        "boot_code",
-        crate::json::parse(r#"{"kind": "grub2"}"#).unwrap(),
-    );
-    let b = built_pairs(&v.compact(), &[("vda", "sdq")]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let steps = every_command(&b);
-    let install = steps
+    set(disk, "boot_code", json(&mbr));
+    set(disk, "partitions.0.boot_code", json(r#"{"kind": "grub2"}"#));
+    let b = built_on(&v, &[("vda", "sdq")], &[]);
+    assert_empty!(b.problems);
+
+    let commands = every_command(&b);
+    let has = |line: &str, word: &str| line.split_whitespace().any(|w| w == word);
+    let install = commands
         .lines()
-        .find(|l| l.contains("grub-install ") && l.split_whitespace().any(|w| w == "/dev/sdq1"))
-        .unwrap_or_else(|| panic!("no grub-install on sdq1: {steps}"));
-    let mut wrong = Vec::new();
-    if !install.split_whitespace().any(|w| w == "--force") {
+        .find(|l| l.contains("grub-install ") && has(l, "/dev/sdq1"))
+        .unwrap_or_else(|| panic!("no grub-install on sdq1: {commands}"));
+    let mut wrong = vec![];
+    if !has(install, "--force") {
         wrong.push(format!(
             "grub-install on a partition without --force: {install}"
         ));
     }
     // A step that writes boot code onto the whole disk (not the zeroing).
-    let written = steps.lines().any(|l| {
-        !l.contains("if=/dev/zero")
-            && l.split(|c: char| c.is_whitespace() || c == '=' || c == '\'')
-                .any(|w| w == "/dev/sdq")
-            && ["bs=440", "count=440", "mbr", "boot-code", "bootcode"]
-                .iter()
-                .any(|x| l.contains(x))
-    });
+    let on_the_disk = |l: &str| {
+        let mut words = l.split(|c: char| c.is_whitespace() || c == '=' || c == '\'');
+        words.any(|w| w == "/dev/sdq") && !l.contains("if=/dev/zero")
+    };
+    let is_boot_code = |l: &str| {
+        let names = ["bs=440", "count=440", "mbr", "boot-code", "bootcode"];
+        names.iter().any(|name| l.contains(name))
+    };
+    let written = commands.lines().any(|l| on_the_disk(l) && is_boot_code(l));
     if !written && !told(&b, |m| m.contains("MBR") || m.contains("boot code")) {
         wrong.push("the MBR's code is neither written nor spoken of".to_string());
     }
-    assert!(wrong.is_empty(), "{wrong:#?}\nnotes {:?}\n{steps}", b.notes);
-}
-
-/// A BIOS boot partition whose GRUB core the dump couldn't read
-/// (`grub_core_present` null): no BIOS boot code is written over it, and the
-/// plan says so.
-#[test]
-fn boot_stage_writes_no_bios_grub_over_an_unread_core() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/anduinos2/src.json"
-    ))
-    .unwrap();
-    let unread = swapped(
-        &j,
-        r#""grub_core_present": true"#,
-        r#""grub_core_present": null"#,
-    );
-    let b = built_from(&unread, &[]);
-    let bt = text(b.stage(Stage::Boot));
-    assert!(!bt.contains("grub-install"), "{bt}");
-    assert!(
-        b.notes.iter().any(|n| n
-            .starts_with("vda has a BIOS boot partition, but the dump records no GRUB core in it")),
-        "{:?}",
-        b.notes
-    );
+    assert_empty!(wrong, "notes {:?}\n{commands}", b.notes);
 }

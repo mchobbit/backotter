@@ -1,957 +1,684 @@
-//! Tests of commands/pool.rs.
+//! Tests of commands/pool.rs: `zpool create`, and the second import that has
+//! ZFS write the devices' own names (docs/design/zfs-vdev-devid.md).
 
 use super::{
-    at_mut, built_from, corpus_dump, corpus_value, fakes, leaf3, run_script, run_script_in, shells,
-    text, without_label_hostid, zfs_corpus_json, zfsmirror_built, zfsmirror_json,
+    Dump, at_mut, boot_text, built_from, built_on, corpus, dataset_mut, err_of, fakes, json, leaf,
+    leaf3, line_of, mapping, options, owned, partition_content, run_script, run_script_in, set,
+    shells, text, unset, without_label_hostid,
 };
 use crate::json::Value;
 use crate::load::commands::cmd::Cmd;
 use crate::load::commands::pool::records_dev_strs;
 use crate::load::commands::{Built, build};
-use crate::load::layout::Layout;
 use crate::load::target::Mapping;
 use crate::load::{RUN_DIR, Stage};
+use crate::testutil::TempDir;
 
-/// A legacy pool (version 28) is made at its version, with no feature@
-/// words; a feature-flags pool's command is as before, its version (`-`
-/// or 5000) never named.
+/// The path of debian13-zfs's one pool, rpool, and of its label.
+const DEBIANS_POOL: &str = "storage.zfs.tools.imported_pools.0";
+const DEBIANS_LABEL: &str = "storage.zfs.pools_from_labels.0";
+
+/// B's assemble stage.
+fn assemble(b: &Built) -> String {
+    text(b.stage(Stage::Assemble))
+}
+
+/// The `zpool create` line of V's plan.
+#[track_caller]
+fn zpool_create(v: &Value) -> String {
+    let assemble = assemble(&built_from(v, &[]));
+    line_of(&assemble, "zpool create ").to_string()
+}
+
+/// A legacy pool (version 28) is made at its version, named once, with no
+/// feature@ words, though its features are listed (as zpool get lists them)
+/// and its version is set locally too.
 #[test]
 fn legacy_pool_keeps_its_version() {
-    fn set(v: &mut Value, path: &[&str], to: Value) {
-        let Some((k, rest)) = path.split_first() else {
-            *v = to;
-            return;
-        };
-        match v {
-            Value::Arr(a) => set(&mut a[k.parse::<usize>().unwrap()], rest, to),
-            Value::Obj(o) => match o.iter_mut().find(|(n, _)| n == k) {
-                Some((_, x)) => set(x, rest, to),
-                None => {
-                    o.push((k.to_string(), Value::Null));
-                    set(&mut o.last_mut().unwrap().1, rest, to);
-                }
-            },
-            _ => panic!("no {k}"),
-        }
-    }
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/debian13-zfs/src.json"
-    ))
-    .unwrap();
-    let create = |v: &Value| {
-        let t = text(built_from(&v.compact(), &[]).stage(Stage::Assemble));
-        t.lines()
-            .find(|l| l.contains("zpool create "))
-            .unwrap_or_else(|| panic!("no zpool create in\n{t}"))
-            .to_string()
-    };
-    let src = crate::json::parse(&j).unwrap();
-    let pool = ["storage", "zfs", "tools", "imported_pools", "0"];
-    let at = |k: &[&'static str]| -> Vec<&'static str> { pool.iter().chain(k).copied().collect() };
-    let before = create(&src);
-    assert!(
-        before.contains("-o feature@async_destroy=enabled ") && !before.contains("version="),
-        "{before}"
-    );
-    let mut v5000 = src.clone();
-    set(&mut v5000, &at(&["properties", "version"]), "5000".into());
-    assert_eq!(create(&v5000), before);
-    // v28, its features listed (as zpool get lists them) and the version
-    // set locally too: named once.
-    for path in [
-        &["properties", "version"][..],
-        &["local_properties", "version"],
+    // autorewritten
+    let debian = corpus("debian13-zfs");
+    let with_features = zpool_create(&debian);
+    let start = with_features.split(" -o feature@").next().unwrap();
+    let end = &with_features[with_features.find(" -O ").unwrap()..];
+
+    for (key, version) in [
+        ("properties.version", Value::from("28")),
+        ("local_properties.version", "28".into()),
+        ("properties.version", 28u64.into()),
     ] {
-        let mut v28 = src.clone();
-        set(&mut v28, &at(path), "28".into());
-        let a = create(&v28);
-        assert_eq!(a.matches("version=").count(), 1, "{a}");
-        assert!(
-            a.contains(" -o version=28 ") && !a.contains("feature@"),
-            "{a}"
-        );
+        let mut v28 = debian.clone();
+        set(&mut v28, &format!("{DEBIANS_POOL}.{key}"), version);
+        let create = zpool_create(&v28);
+        assert_eq!(create.matches("version=").count(), 1, "{create}");
+        assert_has!(create, " -o version=28 ", "{key}");
+        assert_lacks!(create, "feature@", "{key}");
         assert_eq!(
-            a.replace(" -o version=28", ""),
-            before.split(" -o feature@").next().unwrap().to_string()
-                + &before[before.find(" -O ").unwrap()..]
+            create.replace(" -o version=28", ""),
+            format!("{start}{end}"),
+            "{key}"
         );
     }
-    let mut v28 = src.clone();
-    set(&mut v28, &at(&["properties", "version"]), 28u64.into());
-    assert!(create(&v28).contains(" -o version=28 "));
+}
+
+/// Its version is `-` or 5000.
+#[test]
+fn a_pool_with_features_never_names_its_version() {
+    let mut v = corpus("debian13-zfs");
+    let create = zpool_create(&v);
+    assert_has!(create, "-o feature@async_destroy=enabled ");
+    assert_lacks!(create, "version=");
+    let version = format!("{DEBIANS_POOL}.properties.version");
+    set(&mut v, &version, "5000");
+    assert_eq!(zpool_create(&v), create);
+}
+
+// The sector size, 2^ashift bytes.
+
+/// debian13-zfs with the pool's ashift 0 (automatic) and its vdev's, in the
+/// label, ASHIFT.
+fn with_automatic_ashift(ashift: u64) -> Value {
+    let mut v = corpus("debian13-zfs");
+    unset(&mut v, &format!("{DEBIANS_POOL}.local_properties.ashift"));
+    set(&mut v, &format!("{DEBIANS_POOL}.properties.ashift"), "0");
+    let vdev = format!("{DEBIANS_LABEL}.top_level_vdevs.0.ashift");
+    set(&mut v, &vdev, ashift);
+    v
 }
 
 /// The review of F6 (illumos' min-ashift): a pool whose ashift property is
 /// 0 (automatic) is made under the least ashift its vdevs' labels have:
-/// Linux's zfs_vdev_min_auto_ashift, FreeBSD's vfs.zfs.vdev.min_auto_ashift (the
-/// old vfs.zfs.min_auto_ashift where that isn't: its use warns on the console).
+/// Linux's `zfs_vdev_min_auto_ashift`, FreeBSD's `vfs.zfs.vdev.min_auto_ashift` (the
+/// old `vfs.zfs.min_auto_ashift` where that isn't: its use warns on the console).
+#[test]
+fn zfs_least_ashift_by_system() {
+    // autorewritten
+    let mut v = with_automatic_ashift(12);
+    let least = "/sys/module/zfs/parameters/zfs_vdev_min_auto_ashift";
+    let linux = zpool_create(&v);
+    assert_has!(linux, format!("old=$(cat {least}); echo 12 > {least}"));
+    // Put back, in the function that its traps call.
+    assert_has!(linux, format!("; echo $old > {least}; }}; trap pb EXIT"));
+    set(&mut v, "os.family", "freebsd");
+    let freebsd = zpool_create(&v);
+    assert_has!(
+        freebsd,
+        "ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak=12 >/dev/null"
+    );
+    assert_has!(freebsd, r#"[ -z "$ak" ] || sysctl $ak=$old >/dev/null"#);
+    assert_lacks!(freebsd, "/sys/");
+}
+
 /// illumos' ZFS has no such setting (its vdevs take their disks'), so its
 /// plan wrote Linux's /sys path, which isn't there: now nothing, and a note
 /// where the source's ashift was more than 9.
 #[test]
-fn zfs_least_ashift_by_system() {
-    fn obj<'a>(v: &'a mut Value, path: &[&str]) -> &'a mut Vec<(String, Value)> {
-        let mut v = v;
-        for k in path {
-            v = match v {
-                Value::Arr(a) => &mut a[k.parse::<usize>().unwrap()],
-                Value::Obj(o) => &mut o.iter_mut().find(|(n, _)| n == k).unwrap().1,
-                _ => panic!("no {k}"),
-            };
-        }
-        match v {
-            Value::Obj(o) => o,
-            _ => panic!("not an object"),
-        }
-    }
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/debian13-zfs/src.json"
-    ))
-    .unwrap();
-    let src = crate::json::parse(&j).unwrap();
-    let plan = |family: Option<&str>, ashift: u64| {
-        let mut v = src.clone();
-        let pool = ["storage", "zfs", "tools", "imported_pools", "0"];
-        obj(&mut v, &[&pool[..], &["local_properties"]].concat()).retain(|(k, _)| k != "ashift");
-        let props = obj(&mut v, &[&pool[..], &["properties"]].concat());
-        props.retain(|(k, _)| k != "ashift");
-        props.push(("ashift".into(), "0".into()));
-        let vdev = obj(
-            &mut v,
-            &[
-                "storage",
-                "zfs",
-                "pools_from_labels",
-                "0",
-                "top_level_vdevs",
-                "0",
-            ],
+fn illumos_has_no_least_ashift_to_set() {
+    // autorewritten
+    for (ashift, noted) in [(9, false), (12, true)] {
+        let mut v = with_automatic_ashift(ashift);
+        set(&mut v, "os.family", "illumos");
+        let create = zpool_create(&v);
+        assert_lacks!(create, "ashift");
+        assert!(create.starts_with("zpool create "), "{create}");
+        let note = format!(
+            "the source's vdevs have ashift {ashift}, its pool property 0 (automatic); this system's ZFS has no least ashift to set"
         );
-        vdev.retain(|(k, _)| k != "ashift");
-        vdev.push(("ashift".into(), ashift.into()));
-        if let Some(f) = family {
-            obj(&mut v, &["os"]).push(("family".into(), f.into()));
-        }
-        let b = built_from(&v.compact(), &[]);
-        let asm = text(b.stage(Stage::Assemble));
-        let create = asm
-            .lines()
-            .find(|l| l.contains("zpool create "))
-            .unwrap_or_else(|| panic!("{family:?}: {asm}"))
-            .to_string();
-        (create, b.notes.join("\n"))
-    };
-    let (linux, _) = plan(None, 12);
-    assert!(
-        linux.contains("old=$(cat /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift); echo 12 > /sys/module/zfs/parameters/zfs_vdev_min_auto_ashift"),
-        "{linux}"
-    );
-    let (freebsd, _) = plan(Some("freebsd"), 12);
-    assert!(
-        freebsd.contains("ak=vfs.zfs.vdev.min_auto_ashift; sysctl -n $ak >/dev/null 2>&1 || ak=vfs.zfs.min_auto_ashift; old=$(sysctl -n $ak); sysctl $ak=12 >/dev/null"),
-        "{freebsd}"
-    );
-    assert!(
-        freebsd.contains(r#"[ -z "$ak" ] || sysctl $ak=$old >/dev/null"#),
-        "{freebsd}"
-    );
-    assert!(!freebsd.contains("/sys/"), "{freebsd}");
-    for (ashift, note) in [(9, false), (12, true)] {
-        let (illumos, notes) = plan(Some("illumos"), ashift);
-        assert!(!illumos.contains("ashift"), "{illumos}");
-        assert!(illumos.starts_with("zpool create "), "{illumos}");
-        assert_eq!(
-            notes.contains(&format!("the source's vdevs have ashift {ashift}, its pool property 0 (automatic); this system's ZFS has no least ashift to set")),
-            note,
-            "{ashift}: {notes}"
-        );
+        let mut notes = built_from(&v, &[]).notes.into_iter();
+        assert_eq!(notes.any(|n| n.contains(&note)), noted, "{ashift}");
     }
 }
+
+/// Audit r2numbers-2: a pool made on 512-byte-sector disks with the ashift
+/// property 0 (automatic) has ashift 9 vdevs.  `min_auto_ashift` is only a
+/// floor: `OpenZFS` takes a new vdev's ashift from the disk's physical sector
+/// size where that is larger, so on a 512e replacement disk (logical 512,
+/// physical 4096; load compares the logical sizes only) the pool comes back
+/// ashift 12, and it can't be changed after.  The maximum over the vdevs
+/// also raises the data vdevs to 12 where only a log vdev is 12, on disks
+/// like the source's own.
+#[test]
+#[ignore = "r2numbers-2: an ashift 9 pool is made with another ashift"]
+fn audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again() {
+    // autorewritten
+    // The same disks as the source's (512n) get its ashift 9, and a source of
+    // ashift 12 gets 12 on 512e ones.
+    let nine = with_automatic_ashift(9);
+    assert_eq!(ashift_made(&nine, 9), 9);
+    assert_eq!(ashift_made(&with_automatic_ashift(12), 12), 12);
+
+    let logged = with_log_of_ashift_12(nine.clone());
+    let made = [
+        ("all vdevs 9, onto a 512e disk", ashift_made(&nine, 12)),
+        (
+            "data vdev 9 and log vdev 12, onto 512n disks",
+            ashift_made(&logged, 9),
+        ),
+    ];
+    let wrong: Vec<_> = made.iter().filter(|(_, ashift)| *ashift != 9).collect();
+    assert_empty!(wrong, "the data vdev's ashift");
+}
+
+/// V, a debian13-zfs, with a log vdev on vda2 (its swap otherwise).
+fn with_log_of_ashift_12(mut v: Value) -> Value {
+    // autorewritten
+    let vdevs = at_mut(&mut v, &format!("{DEBIANS_LABEL}.top_level_vdevs")).as_array_mut();
+    vdevs.unwrap().push(json(
+        r#"{"type": "disk", "id": 1, "guid": 7, "path": "/dev/vda2", "whole_disk": 0, "ashift": 12, "is_log": 1}"#,
+    ));
+    let logs = json(&format!("{{{}}}", leaf("/dev/vda2")));
+    set(&mut v, &format!("{DEBIANS_POOL}.vdevs.logs"), logs);
+    *partition_content(&mut v, "vda2") = json(r#"{"type": "zfs_member", "pool_name": "rpool"}"#);
+    set(&mut v, "storage.swaps", Value::Arr(vec![]));
+    let fstab = at_mut(&mut v, "storage.fstab").as_array_mut().unwrap();
+    fstab.retain(|line| line.get_str("type") != Some("swap"));
+    v
+}
+
+/// The data vdev's ashift when V's `zpool create` makes it on a disk of
+/// 512-byte logical and 2^PHYSICAL-byte physical sectors.
+///
+/// The command is run by sh with a fake zpool that notes its words and the
+/// module's two limits at that moment; vdev.c's rule (`OpenZFS` 2.4.5,
+/// `vdev_open` and `vdev_ashift_optimize`) then gives the ashift.
+fn ashift_made(v: &Value, physical: u64) -> u64 {
+    // autorewritten
+    let b = built_from(v, &[]);
+    assert_empty!(b.problems);
+    let creates = |c: &&Cmd| c.shell().contains("zpool create ");
+    let command = b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(creates)
+        .unwrap()
+        .shell();
+
+    let t = TempDir::new("audit-r2numbers2");
+    let dir = t.path().display().to_string();
+    // The module's defaults (vdev.c).
+    std::fs::write(t.path().join("zfs_vdev_min_auto_ashift"), "9\n").unwrap();
+    std::fs::write(t.path().join("zfs_vdev_max_auto_ashift"), "14\n").unwrap();
+    let zpool = format!(
+        "[ \"$1\" = create ] || exit 0\necho $(cat {dir}/zfs_vdev_min_auto_ashift {dir}/zfs_vdev_max_auto_ashift) \"$@\" >{dir}/made"
+    );
+    let bin = fakes(t.path(), &[("zpool", zpool)]);
+    let script = command.replace("/sys/module/zfs/parameters", &dir);
+    let out = run_script(&script, &bin, t.path(), &t.path().join("tmp"), None);
+    assert_ran!(out, "{command}\n");
+
+    let made = std::fs::read_to_string(t.path().join("made")).expect("zpool create ran");
+    let words: Vec<&str> = made.split_whitespace().collect();
+    let number = |word: &str| word.parse::<u64>().unwrap();
+    let (min, max) = (number(words[0]), number(words[1]));
+    let options = words.windows(2).filter(|pair| pair[0] == "-o");
+    let mut asked = options.filter_map(|pair| pair[1].strip_prefix("ashift="));
+    let asked = asked.next().map_or(0, number);
+    let logical = 9;
+    if asked >= logical {
+        asked
+    } else if logical < physical && physical <= max {
+        max.max(logical).min(min.max(physical))
+    } else {
+        min.max(logical)
+    }
+}
+
+// The hostid.
+
+const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
 
 /// F6 (the user's decision of 2026-12-16): the restored pool is made, and
 /// imported again by the open stage, under the source's hostid (its label's
 /// in the dump), spl's put back after, so every label it writes, its
-/// export's too, carries the source's hostid, not the rescue system's.  A
-/// label without one (or with one of more than 32 bits): as before.
+/// export's too, carries the source's hostid, not the rescue system's.
 #[test]
 fn zfs_pool_made_and_imported_under_the_source_hostid() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/debian13-zfs/src.json"
-    ))
-    .unwrap();
-    let src = crate::json::parse(&j).unwrap();
-    let h = src
-        .at(&["storage", "zfs", "pools_from_labels", "0", "hostid"])
-        .and_then(Value::as_u64)
-        .unwrap();
-    let param = "/sys/module/spl/parameters/spl_hostid";
-    let set = format!("{{ echo {h} > {param}; }} 2>/dev/null");
-    let back = format!(r#"pb; exit $s"#);
-    let b = built_from(&j, &[]);
-    let asm = text(b.stage(Stage::Assemble));
-    let create = asm
-        .lines()
-        .find(|l| l.contains("zpool create "))
-        .expect(&asm);
-    let (i, c, k) = (
-        create.find(&set).expect(create),
-        create.find("zpool create ").unwrap(),
-        create.find(&back).expect(create),
+    // autorewritten
+    let mut v = corpus("debian13-zfs");
+    let hostid = at_mut(&mut v, &format!("{DEBIANS_LABEL}.hostid")).as_u64();
+    let hostid = hostid.unwrap();
+    let source = format!("{{ echo {hostid} > {SPL_HOSTID}; }} 2>/dev/null");
+    let b = built_from(&v, &[]);
+
+    let assemble = assemble(&b);
+    assert_has!(
+        assemble,
+        format!("under the source's hostid 0x{hostid:08x}")
     );
+    let create = line_of(&assemble, "zpool create ");
     assert!(create.starts_with("sh -c 'ho=; pb() { "), "{create}");
-    assert!(create.contains(&format!(r#"[ -z "$ho" ] || {{ echo "$ho" > {param}; }} 2>/dev/null || echo "warning: spl_hostid can not be put back"#)), "{create}");
-    assert!(i < c && c < k && create.ends_with("; exit $s'"), "{create}");
-    assert!(create.contains(" 9>&-; s=$?; pb; exit $s'"), "{create}");
-    assert!(
-        asm.contains(&format!("under the source's hostid 0x{h:08x}")),
-        "{asm}"
+    let put_back = format!(
+        r#"[ -z "$ho" ] || {{ echo "$ho" > {SPL_HOSTID}; }} 2>/dev/null || echo "warning: spl_hostid can not be put back"#
     );
+    assert_has!(create, put_back);
+    assert_order!(
+        create,
+        [&source, "zpool create ", " 9>&-; s=$?; pb; exit $s'"]
+    );
+    assert!(create.ends_with("; exit $s'"), "{create}");
+
     let open = text(b.stage(Stage::Open));
-    let import = open
-        .lines()
-        .find(|l| l.contains("zpool import "))
-        .expect(&open);
-    let (i, c, k) = (
-        import.find(&set).expect(import),
-        import.find("zpool import ").unwrap(),
-        import.find(&back).expect(import),
-    );
-    assert!(
-        import.contains(">/dev/null 2>&1 && exit 0; ho=; pb() { "),
-        "{import}"
-    );
-    assert!(
-        i < c && c < k && import.ends_with(" 9>&-; s=$?; pb; exit $s'"),
-        "{import}"
-    );
-    assert!(
-        b.stage(Stage::Assemble)
-            .iter()
-            .chain(b.stage(Stage::Open))
-            .any(|c| c.warns)
-    );
-    // No hostid in the label, or one spl can't hold: no spl_hostid anywhere.
-    for to in [Value::Null, Value::from(1u64 << 32)] {
-        let mut v = src.clone();
-        if let Some(Value::Obj(o)) = v
-            .get_mut("storage")
-            .and_then(|s| s.get_mut("zfs"))
-            .and_then(|z| z.get_mut("pools_from_labels"))
-            .and_then(|p| match p {
-                Value::Arr(a) => a.first_mut(),
-                _ => None,
-            })
-        {
-            o.retain(|(k, _)| k != "hostid");
-            o.push(("hostid".into(), to.clone()));
+    let import = line_of(&open, "zpool import ");
+    assert_has!(import, ">/dev/null 2>&1 && exit 0; ho=; pb() { ");
+    assert_order!(import, [&source, "zpool import ", "pb; exit $s"]);
+    assert!(import.ends_with(" 9>&-; s=$?; pb; exit $s'"), "{import}");
+
+    let mut steps = b.stage(Stage::Assemble).iter().chain(b.stage(Stage::Open));
+    assert!(steps.any(|c| c.warns));
+}
+
+/// None, or one of more than 32 bits.
+#[test]
+fn a_label_without_a_hostid_that_spl_takes_changes_none() {
+    // autorewritten
+    for hostid in [Value::Null, Value::from(1u64 << 32)] {
+        let mut v = corpus("debian13-zfs");
+        set(&mut v, &format!("{DEBIANS_LABEL}.hostid"), hostid.clone());
+        let b = built_from(&v, &[]);
+        for stage in [Stage::Assemble, Stage::Open, Stage::Close] {
+            assert_lacks!(text(b.stage(stage)), "spl_hostid", "{hostid:?}");
         }
-        let b = built_from(&v.compact(), &[]);
-        let all = text(b.stage(Stage::Assemble))
-            + &text(b.stage(Stage::Open))
-            + &text(b.stage(Stage::Close));
-        assert!(!all.contains("spl_hostid"), "{to:?}: {all}");
-        assert!(all.lines().any(|l| l.starts_with("zpool create ")), "{all}");
+        let create = zpool_create(&v);
+        assert!(create.starts_with("zpool create "), "{create}");
     }
 }
 
-/// zfs-vdev-devid (docs/design/zfs-vdev-devid.md): which pools are
-/// imported again by a scan.  A source vdev with a `devid` or `phys_path`
-/// (a non-empty string), in its labels' tree or in `zpool status -j`'s,
-/// at any depth (a mirror's children): yes; none, or null or empty: no.
+// zfs-vdev-devid: a pool whose source vdevs record a `devid` or `phys_path` is
+// exported and imported again by a scan.
+
+/// Which are: a source vdev with one of them (a non-empty string), in its
+/// labels' tree or in `zpool status -j`'s, at any depth (a mirror's children).
 #[test]
 fn zfs_records_dev_strs_decides_from_the_dump() {
-    let p = |j: &str| crate::json::parse(j).unwrap();
-    let label = |vdev: &str| p(&format!(r#"{{"name":"tank","top_level_vdevs":[{vdev}]}}"#));
-    let none = p(
-        r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3"}}}}}}"#,
-    );
-    let cases: [(Option<Value>, &Value, bool); 9] = [
-        (None, &none, false),
+    // autorewritten
+    const PLAIN: &str = r#"{"/dev/vda3": {"path": "/dev/vda3"}}"#;
+    let pool = |vdevs: &str| {
+        json(&format!(
+            r#"{{"name": "tank", "vdevs": {{"vdevs": {{"tank": {{"vdevs": {vdevs}}}}}, "spares": null}}}}"#
+        ))
+    };
+    for (vdev, recorded) in [
+        (r#"{"type": "disk", "path": "/dev/vda3"}"#, false),
         (
-            Some(label(r#"{"type":"disk","path":"/dev/vda3"}"#)),
-            &none,
+            r#"{"type": "disk", "path": "/dev/vda3", "devid": null, "phys_path": null}"#,
             false,
         ),
         (
-            Some(label(
-                r#"{"type":"disk","path":"/dev/vda3","devid":null,"phys_path":null}"#,
-            )),
-            &none,
+            r#"{"type": "disk", "path": "/dev/vda3", "devid": "", "phys_path": ""}"#,
             false,
         ),
         (
-            Some(label(
-                r#"{"type":"disk","path":"/dev/vda3","devid":"","phys_path":""}"#,
-            )),
-            &none,
+            r#"{"type": "disk", "path": "/dev/mapper/v", "devid": "dm-uuid-CRYPT-LUKS2-a-v"}"#,
+            true,
+        ),
+        (
+            r#"{"type": "disk", "path": "/dev/mapper/v", "phys_path": "/dev/disk/by-uuid/7"}"#,
+            true,
+        ),
+        (
+            r#"{"type": "mirror", "children": [{"type": "disk", "path": "/dev/vda3"}, {"type": "disk", "path": "/dev/vdb3", "devid": "ata-X-part3"}]}"#,
+            true,
+        ),
+    ] {
+        let label = json(&format!(
+            r#"{{"name": "tank", "top_level_vdevs": [{vdev}]}}"#
+        ));
+        let is = records_dev_strs(Some(&label), &pool(PLAIN));
+        assert_eq!(is, recorded, "label's {vdev}");
+    }
+    for (vdevs, recorded) in [
+        (PLAIN, false),
+        (
+            r#"{"/dev/vda3": {"path": "/dev/vda3", "phys_path": "pci-0000:00:05.0"}}"#,
+            true,
+        ),
+        (
+            r#"{"/dev/vda3": {"path": "/dev/vda3", "devid": null}}"#,
             false,
         ),
-        (
-            Some(label(
-                r#"{"type":"disk","path":"/dev/mapper/v","devid":"dm-uuid-CRYPT-LUKS2-a-v"}"#,
-            )),
-            &none,
-            true,
-        ),
-        (
-            Some(label(
-                r#"{"type":"disk","path":"/dev/mapper/v","phys_path":"/dev/disk/by-uuid/7"}"#,
-            )),
-            &none,
-            true,
-        ),
-        (
-            Some(label(
-                r#"{"type":"mirror","children":[{"type":"disk","path":"/dev/vda3"},{"type":"disk","path":"/dev/vdb3","devid":"ata-X-part3"}]}"#,
-            )),
-            &none,
-            true,
-        ),
-        (
-            None,
-            &p(
-                r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3","phys_path":"pci-0000:00:05.0"}}}}}}"#,
-            ),
-            true,
-        ),
-        (
-            None,
-            &p(
-                r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3","devid":null}}}},"spares":null}}"#,
-            ),
-            false,
-        ),
-    ];
-    for (i, (l, pool, want)) in cases.iter().enumerate() {
-        assert_eq!(records_dev_strs(l.as_ref(), pool), *want, "case {i}");
+    ] {
+        let is = records_dev_strs(None, &pool(vdevs));
+        assert_eq!(is, recorded, "status's {vdevs}");
     }
 }
 
-/// V (a dump) with DEVID and PHYS set on its pool labels' first top-level
-/// vdev of pool POOL (at PATH below it: a mirror's child), and on the
-/// matching leaf in `zpool status -j`'s tree.
-fn with_dev_strs(v: &mut Value, pool: &str, path: &[&str], devid: &str, phys: &str) {
-    let labels = at_mut(v, &["storage", "zfs", "pools_from_labels"]);
-    let Value::Arr(ls) = labels else { panic!() };
-    let l = ls
-        .iter_mut()
-        .find(|l| l.get("name").and_then(Value::as_str) == Some(pool))
-        .unwrap();
-    let leaf = at_mut(l, &[&["top_level_vdevs", "0"][..], path].concat());
-    let Value::Obj(o) = leaf else { panic!() };
-    o.retain(|(k, _)| k != "devid" && k != "phys_path");
-    o.push(("devid".into(), devid.into()));
-    o.push(("phys_path".into(), phys.into()));
+/// Sets what the label of POOL in V records of its first top-level vdev, or of
+/// that one's CHILD (a mirror's).
+#[track_caller]
+fn set_dev_strs(v: &mut Value, pool: &str, child: Option<usize>, devid: &str, phys_path: &str) {
+    // autorewritten
+    let labels = at_mut(v, "storage.zfs.pools_from_labels").as_array_mut();
+    let mut labels = labels.unwrap().iter_mut();
+    let label = labels.find(|l| l.get_str("name") == Some(pool)).unwrap();
+    let mut vdev = at_mut(label, "top_level_vdevs.0");
+    if let Some(child) = child {
+        vdev = at_mut(vdev, &format!("children.{child}"));
+    }
+    vdev.put("devid", devid);
+    vdev.put("phys_path", phys_path);
 }
 
-/// zfs-vdev-devid: on Linux, a pool whose source vdevs record a `devid` or
-/// `phys_path` is, after its reguid and its own dataset's unmount, exported
-/// (udev shown its devices again, settled) and imported again by a scan
-/// of its own devices, as open imports it (by its GUID, -N, cachefile=none,
-/// under the source's hostid, F6): a cache-file import (the restored
-/// system's first) never writes them.  The rest of the plan as before; a
-/// pool without them, or FreeBSD's, as before.
+/// debian13-zfs whose vdev records its devid, and its pool's GUID.
+fn with_a_devid() -> (Value, String) {
+    let mut v = corpus("debian13-zfs");
+    set_dev_strs(&mut v, "rpool", None, "virtio-bkodisk-part3", "");
+    let guid = at_mut(&mut v, &format!("{DEBIANS_LABEL}.pool_guid")).as_str();
+    let guid = guid.unwrap().to_string();
+    (v, guid)
+}
+
+/// On Linux, after the pool's reguid and its own dataset's unmount, it is
+/// exported (udev shown its devices again, settled) and imported again by a
+/// scan of its own devices, as open imports it (by its GUID, -N,
+/// cachefile=none, under the source's hostid, F6): a cache-file import (the
+/// restored system's first) never writes them.
 #[test]
 fn zfs_pool_with_source_devids_is_imported_again_by_a_scan() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/debian13-zfs/src.json"
-    ))
-    .unwrap();
-    let src = crate::json::parse(&j).unwrap();
-    let h = src
-        .at(&["storage", "zfs", "pools_from_labels", "0", "hostid"])
-        .and_then(Value::as_u64)
-        .unwrap();
-    let g = src
-        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_string();
-    let before = built_from(&j, &[]);
-    let asm0 = text(before.stage(Stage::Assemble));
-    assert!(
-        !asm0.contains("zpool export") && !asm0.contains("zpool import"),
-        "{asm0}"
+    // autorewritten
+    let (mut v, guid) = with_a_devid();
+    let hostid = at_mut(&mut v, &format!("{DEBIANS_LABEL}.hostid")).as_u64();
+    let hostid = hostid.unwrap();
+    let b = built_from(&v, &[]);
+    let assemble = assemble(&b);
+    let reguid = format!("zpool reguid -g {guid} rpool");
+    let steps = [
+        &*reguid,
+        "zfs unmount",
+        "zpool export rpool",
+        "zpool import ",
+    ];
+    assert_order!(assemble, steps);
+
+    let export = line_of(&assemble, "zpool export rpool");
+    assert_has!(export, "until udevadm settle; zpool export rpool; do");
+    assert_has!(
+        export,
+        "; udevadm trigger --action=change /dev/vdb3 || echo \"warning: udevadm trigger failed"
     );
-    let mut v = src.clone();
-    with_dev_strs(
-        &mut v,
-        "rpool",
-        &[],
-        "virtio-bkodisk-part3",
-        "virtio-pci-0000:00:05.0",
+    assert!(export.ends_with("; udevadm settle || echo \"warning: udevadm settle failed, so the pool'\\''s vdevs may get no devid or phys_path\" >&2'"), "{export}");
+
+    assert_has!(
+        assemble,
+        "# ZFS pool rpool: imported again by a scan of its own devices, nothing mounted, so that its vdevs' labels and the restored zpool.cache record their devid and phys_path"
     );
-    let b = built_from(&v.compact(), &[]);
-    let asm = text(b.stage(Stage::Assemble));
-    let lines: Vec<&str> = asm.lines().collect();
-    let at = |w: &str| {
-        lines
-            .iter()
-            .position(|l| l.contains(w))
-            .unwrap_or_else(|| panic!("{w}: {asm}"))
-    };
-    let (reguid, unmount, export, import) = (
-        at(&format!("zpool reguid -g {g} rpool")),
-        at("zfs unmount"),
-        at("zpool export rpool"),
-        at("zpool import "),
+    let import = line_of(&assemble, "zpool import ");
+    let unless_imported =
+        "sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 && exit 0; ho=; pb() { ";
+    assert!(import.starts_with(unless_imported), "{import}");
+    assert_has!(import, format!("{{ echo {hostid} > {SPL_HOSTID}; }}"));
+    assert_has!(
+        import,
+        format!("zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {guid} 9>&-")
     );
-    assert!(
-        reguid < unmount && unmount < export && export < import,
-        "{asm}"
-    );
-    let ex = lines[export];
-    assert!(
-        ex.contains("until udevadm settle; zpool export rpool; do"),
-        "{ex}"
-    );
-    assert!(
-        ex.contains(
-            "; udevadm trigger --action=change /dev/vdb3 || echo \"warning: udevadm trigger failed"
-        ),
-        "{ex}"
-    );
-    assert!(ex.ends_with("; udevadm settle || echo \"warning: udevadm settle failed, so the pool'\\''s vdevs may get no devid or phys_path\" >&2'"), "{ex}");
-    let im = lines[import];
-    assert!(
-        im.contains(&format!(
-            "zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {g} 9>&-"
-        )),
-        "{im}"
-    );
-    assert!(
-        im.starts_with(
-            "sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 && exit 0; ho=; pb() { "
-        ),
-        "{im}"
-    );
-    assert!(
-        im.contains(&format!(
-            "{{ echo {h} > /sys/module/spl/parameters/spl_hostid; }}"
-        )),
-        "{im}"
-    );
-    assert!(asm.contains("# ZFS pool rpool: imported again by a scan of its own devices, nothing mounted, so that its vdevs' labels and the restored zpool.cache record their devid and phys_path"), "{asm}");
-    assert!(b.stage(Stage::Assemble).iter().filter(|c| c.warns).count() >= 3);
-    // The same import as open's, why aside.
     let open = text(b.stage(Stage::Open));
-    assert!(open.lines().any(|l| l == im), "{open}\n{im}");
-    // Nothing else changed: the plan is the one before, with the two steps.
-    let strip = |cs: &[Cmd]| -> Vec<String> {
-        cs.iter()
-            .map(Cmd::shell)
-            .filter(|c| !c.contains("zpool export rpool") && !c.contains("zpool import "))
-            .collect()
-    };
-    for st in [
+    assert_eq!(line_of(&open, "zpool import "), import);
+
+    let warning = b.stage(Stage::Assemble).iter().filter(|c| c.warns);
+    assert!(warning.count() >= 3);
+}
+
+/// The rest of the plan is that of a pool without them.
+#[test]
+fn a_rescan_is_two_steps_more() {
+    // autorewritten
+    let without = built_from(&corpus("debian13-zfs"), &[]);
+    let with = built_from(&with_a_devid().0, &[]);
+    for stage in [
         Stage::Partition,
-        Stage::Assemble,
         Stage::Format,
         Stage::Mount,
         Stage::Boot,
         Stage::Close,
         Stage::Open,
     ] {
-        assert_eq!(strip(before.stage(st)), strip(b.stage(st)), "{st:?}");
+        assert_eq!(text(with.stage(stage)), text(without.stage(stage)));
     }
-    assert_eq!(
-        b.stage(Stage::Assemble).len(),
-        before.stage(Stage::Assemble).len() + 2
-    );
-    // FreeBSD: no rescan (its ZFS writes no such strings this way).
-    let mut f = v.clone();
-    if let Value::Obj(o) = at_mut(&mut f, &["os"]) {
-        o.retain(|(k, _)| k != "family");
-        o.push(("family".into(), "freebsd".into()));
-    }
-    let fb = text(built_from(&f.compact(), &[]).stage(Stage::Assemble));
-    assert!(
-        !fb.contains("zpool export") && !fb.contains("zpool import"),
-        "{fb}"
-    );
+    let is_rescan = |c: &Cmd| {
+        let shell = c.shell();
+        shell.contains("zpool export") || shell.contains("zpool import")
+    };
+    let assembled = without.stage(Stage::Assemble);
+    assert!(!assembled.iter().any(is_rescan), "{}", text(assembled));
+    let steps = with.stage(Stage::Assemble).iter();
+    let (rescan, rest): (Vec<&Cmd>, Vec<&Cmd>) = steps.partition(|c| is_rescan(c));
+    assert_eq!(rescan.len(), 2);
+    let shells = rest.iter().map(|c| c.shell());
+    assert_eq!(shells.collect::<String>(), text(assembled));
 }
 
-/// zfs-vdev-devid with more than one pool (Ubuntu's bpool and rpool): only
-/// the pool whose source vdevs record them is imported again; and with a
-/// mirror whose root is an encryption root (ubuntu26-zfsmirror): each of
-/// its devices shown to udev and named to the import, and its key loaded
-/// again after, before the datasets below it are made.
+/// FreeBSD's ZFS writes no such strings this way; illumos' dumps record them,
+/// but its ZFS writes them at its own import.
 #[test]
-fn zfs_rescan_is_per_pool_and_loads_the_roots_key() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/ubuntu26-zfs/src.json"
-    ))
-    .unwrap();
-    let mut v = crate::json::parse(&j).unwrap();
-    with_dev_strs(&mut v, "rpool", &[], "", "/dev/disk/by-uuid/1");
-    let asm = text(built_from(&v.compact(), &[]).stage(Stage::Assemble));
-    assert!(asm.contains("zpool export rpool;"), "{asm}");
-    assert!(!asm.contains("zpool export bpool"), "{asm}");
-    assert_eq!(asm.matches("zpool import ").count(), 1, "{asm}");
-    assert!(asm.contains(" -d /dev/vdb4 "), "{asm}");
-    assert!(!asm.contains(" -d /dev/vdb2 "), "{asm}");
+fn only_linux_makes_a_rescan() {
+    // autorewritten
+    let mut freebsd = with_a_devid().0;
+    set(&mut freebsd, "os.family", "freebsd");
+    let illumos = corpus("omnios58");
+    let of = |path: &str| illumos.at(&path.split('.').collect::<Vec<_>>());
+    let pool = of("storage.zfs.tools.imported_pools.0").unwrap();
+    assert!(records_dev_strs(
+        of("storage.zfs.pools_from_labels.0"),
+        pool
+    ));
+    for b in [
+        built_from(&freebsd, &[]),
+        built_on(&illumos, &[("c3t0d0", "sdq")], &[]),
+    ] {
+        let assemble = assemble(&b);
+        assert_has!(assemble, "zpool create ");
+        assert_lacks!(assemble, "zpool export");
+        assert_lacks!(assemble, "zpool import");
+    }
+}
 
-    let mut v = crate::json::parse(&zfsmirror_json()).unwrap();
-    with_dev_strs(&mut v, "rpool", &["children", "1"], "virtio-b-part3", "");
-    let b = zfsmirror_built(&v.compact(), &[("vda", "sdq"), ("vdb", "sdr")]);
-    let asm = text(b.stage(Stage::Assemble));
-    let lines: Vec<&str> = asm.lines().collect();
-    let at = |w: &str| {
-        lines
-            .iter()
-            .position(|l| l.contains(w))
-            .unwrap_or_else(|| panic!("{w}: {asm}"))
-    };
-    let (export, import, key) = (
-        at("zpool export rpool"),
-        at("zpool import "),
-        at("zfs load-key -L "),
+/// With more than one pool (Ubuntu's bpool and rpool), only the one whose
+/// source vdevs record them.
+#[test]
+fn a_rescan_is_of_one_pool() {
+    let mut v = corpus("ubuntu26-zfs");
+    set_dev_strs(&mut v, "rpool", None, "", "/dev/disk/by-uuid/1");
+    let assemble = assemble(&built_from(&v, &[]));
+    assert_has!(assemble, "zpool export rpool;");
+    assert_lacks!(assemble, "zpool export bpool");
+    assert_eq!(assemble.matches("zpool import ").count(), 1, "{assemble}");
+    assert_has!(assemble, " -d /dev/vdb4 ");
+    assert_lacks!(assemble, " -d /dev/vdb2 ");
+}
+
+/// A mirror whose root is an encryption root: each of its devices is shown to
+/// udev and named to the import, and its key loaded again after, before any
+/// dataset below the root is made.
+#[test]
+fn a_rescan_loads_the_roots_key() {
+    // autorewritten
+    let mut v = corpus("ubuntu26-zfsmirror");
+    set_dev_strs(&mut v, "rpool", Some(1), "virtio-b-part3", "");
+    let b = built_on(&v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+    let load_key = format!(
+        "keystatus rpool)\" = available ] || zfs load-key -L file://{RUN_DIR}/keys/rpool rpool"
     );
-    assert!(
-        lines[export].contains("udevadm trigger --action=change /dev/sdq3 /dev/sdr3 ||"),
-        "{}",
-        lines[export]
+    let assemble = assemble(&b);
+    assert_order!(
+        assemble,
+        [
+            "zpool export rpool",
+            "udevadm trigger --action=change /dev/sdq3 /dev/sdr3 ||",
+            "zpool import ",
+            " -d /dev/sdq3 -d /dev/sdr3 ",
+            &load_key,
+            "zfs create ",
+        ]
     );
-    assert!(
-        lines[import].contains(" -d /dev/sdq3 -d /dev/sdr3 "),
-        "{}",
-        lines[import]
-    );
-    assert!(export < import && import < key, "{asm}");
-    assert!(
-        lines[key].contains(&format!(
-            "keystatus rpool)\" = available ] || zfs load-key -L file://{RUN_DIR}/keys/rpool rpool"
-        )),
-        "{}",
-        lines[key]
-    );
-    // Before any dataset below the root is made.
-    let first_child = at("zfs create ");
-    assert!(key < first_child, "{asm}");
+    let made = assemble.find("zfs create ");
+    assert!(assemble.find(&load_key) < made, "{assemble}");
+}
+
+/// A pool's spare or cache device is shown to udev and named to the import
+/// with its other devices.  (A file vdev isn't planned at all: `leaf` refuses
+/// a path that isn't a layout device.)
+#[test]
+fn zfs_rescan_names_spare_and_cache_devices() {
+    // autorewritten
+    for class in ["spares", "l2cache"] {
+        let mut v = corpus("proxmox9-mirror");
+        without_label_hostid(&mut v);
+        let vdevs = at_mut(&mut v, "storage.zfs.tools.imported_pools.0.vdevs");
+        let mut data = json(&format!("{{{}}}", leaf3("vda")));
+        at_mut(&mut data, "/dev/vda3").put("devid", "virtio-a-part3");
+        set(vdevs, "vdevs.rpool.vdevs", data);
+        set(vdevs, class, json(&format!("{{{}}}", leaf3("vdb"))));
+        let b = built_on(&v, &[("vda", "vda"), ("vdb", "vdb")], &[]);
+        assert_empty!(b.problems, "{class}");
+        let assemble = assemble(&b);
+        let export = line_of(&assemble, "zpool export rpool;");
+        let trigger = "udevadm trigger --action=change /dev/vda3 /dev/vdb3 ||";
+        assert_has!(export, trigger, "{class}");
+        let import = line_of(&assemble, "zpool import ");
+        assert_has!(import, " -d /dev/vda3 -d /dev/vdb3 ", "{class}");
+    }
 }
 
 /// zfs-vdev-devid review: the rescan's first step fails only when the
 /// export does.  udev's trigger and settle after it (udevadm missing, or
 /// its queue busy past settle's timeout) are warnings, so an exported pool
 /// always goes on to the import; an export that keeps failing (busy) ends
-/// the step 1, after settled_loop's tries, the pool still imported.
+/// the step 1, after `settled_loop`'s tries, the pool still imported.
 #[test]
 fn zfs_rescan_export_step_fails_only_on_the_export() {
-    let mut v = corpus_dump("debian13-zfs");
-    with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "");
-    let b = built_from(&v.compact(), &[]);
-    let script = b
-        .stage(Stage::Assemble)
-        .iter()
-        .find(|c| c.argv.len() == 3 && c.argv[2].contains("zpool export rpool"))
-        .map(|c| c.argv[2].clone())
-        .unwrap();
-    let t = crate::testutil::TempDir::new("zfs-rescan-export");
-    let (r, tmp) = (t.path().join("root"), t.path().join("tmp"));
-    std::fs::create_dir_all(&r).unwrap();
+    // autorewritten
+    let b = built_from(&with_a_devid().0, &[]);
+    let mut steps = b.stage(Stage::Assemble).iter();
+    let exports = |c: &&Cmd| c.argv.len() == 3 && c.argv[2].contains("zpool export rpool");
+    let script = &steps.find(exports).unwrap().argv[2];
+
+    let t = TempDir::new("zfs-rescan-export");
+    let (root, tmp) = (t.path().join("root"), t.path().join("tmp"));
+    std::fs::create_dir_all(&root).unwrap();
     let log = t.path().join("calls");
-    let rec = |ret: &str| format!("echo \"$(basename \"$0\") $*\" >> {}; {ret}", log.display());
-    // udevadm fails every time (settle and trigger); the export works.
-    let udev_fails = fakes(
-        t.path(),
-        &[
-            ("udevadm", rec("exit 1")),
-            ("zpool", rec("exit 0")),
-            ("sleep", ":".into()),
-        ],
-    );
-    for sh in shells() {
+    // What the step SH runs does when udevadm and zpool end with these.
+    let run = |sh: &[&'static str], udevadm: u8, zpool: u8| {
         let _ = std::fs::remove_file(&log);
-        let o = run_script_in(&sh, &script, &udev_fails, &r, &tmp, None);
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(o.status.success(), "{sh:?}: {err}");
-        assert!(
-            err.contains("warning: udevadm trigger failed"),
-            "{sh:?}: {err}"
-        );
-        assert!(
-            err.contains("warning: udevadm settle failed"),
-            "{sh:?}: {err}"
-        );
-        let calls = std::fs::read_to_string(&log).unwrap();
+        let ends = |status: u8| {
+            let log = log.display();
+            format!("echo \"$(basename \"$0\") $*\" >> {log}; exit {status}")
+        };
+        let programs = [
+            ("udevadm", ends(udevadm)),
+            ("zpool", ends(zpool)),
+            ("sleep", ":".into()),
+        ];
+        let bin = fakes(t.path(), &programs);
+        let o = run_script_in(sh, script, &bin, &root, &tmp, None);
+        (o, std::fs::read_to_string(&log).unwrap())
+    };
+
+    for sh in shells() {
+        let (o, calls) = run(&sh, 1, 0);
+        let err = err_of(&o);
+        assert_ran!(o, "{sh:?}: {err}");
+        assert_has!(err, "warning: udevadm trigger failed", "{sh:?}");
+        assert_has!(err, "warning: udevadm settle failed", "{sh:?}");
         assert_eq!(calls.matches("zpool export rpool").count(), 1, "{calls}");
         assert!(calls.trim_end().ends_with("udevadm settle"), "{calls}");
     }
-    // The export fails every try: the step fails, and runs no udev step after.
-    let busy = fakes(
-        t.path(),
-        &[
-            ("udevadm", rec("exit 0")),
-            ("zpool", rec("exit 1")),
-            ("sleep", ":".into()),
-        ],
-    );
-    let _ = std::fs::remove_file(&log);
-    let o = run_script(&script, &busy, &r, &tmp, None);
+
+    let (o, calls) = run(&["sh"], 0, 1);
     assert_eq!(o.status.code(), Some(1));
-    let calls = std::fs::read_to_string(&log).unwrap();
     assert_eq!(calls.matches("zpool export rpool").count(), 5, "{calls}");
-    assert!(!calls.contains("udevadm trigger"), "{calls}");
+    assert_lacks!(calls, "udevadm trigger");
 }
 
-/// zfs-vdev-devid review, the rescan's import in its other forms: (a) a
-/// pool renamed here (the system load runs on has an rpool) is imported
-/// as `-t GUID HERE`, its root's key loaded under HERE, and both come
-/// before the `zfs set mountpoint=/NAME HERE` of a pool whose own
-/// mountpoint isn't local; (b) with no pool GUID in the dump it is imported
-/// by its name; (c) with no source hostid, with no F6 wrapper.
+/// zfs-vdev-devid review: with no pool GUID in the dump it is imported by its
+/// name.
 #[test]
-fn zfs_rescan_import_renamed_no_guid_no_hostid() {
-    let lines_of = |b: &Built| text(b.stage(Stage::Assemble));
-    let find = |asm: &str, w: &str| -> usize {
-        asm.lines()
-            .position(|l| l.contains(w))
-            .unwrap_or_else(|| panic!("{w}: {asm}"))
-    };
-    // (a)
-    let mut v = crate::json::parse(&zfsmirror_json()).unwrap();
-    with_dev_strs(&mut v, "rpool", &[], "virtio-a-part3", "");
-    let g = v
-        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_string();
-    if let Value::Arr(ds) = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]) {
-        let root = ds
-            .iter_mut()
-            .find(|d| d.get("name").and_then(Value::as_str) == Some("rpool"))
-            .unwrap();
-        *at_mut(root, &["properties", "mountpoint", "source"]) = "default".into();
-    }
-    let l = Layout::from_json(v).unwrap();
-    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
-        unreachable!()
-    };
-    let m = Mapping {
-        pairs: vec![("vda".into(), "sdq".into()), ("vdb".into(), "sdr".into())],
-        pool_names: vec![("rpool".into(), "rpool_bko".into())],
-        ..Mapping::default()
-    };
-    let b = build(&l, &o, &m);
-    let asm = lines_of(&b);
-    let (export, import, key, set_mp) = (
-        find(&asm, "zpool export rpool_bko;"),
-        find(&asm, "zpool import "),
-        find(&asm, "zfs load-key -L "),
-        find(&asm, "zfs set mountpoint=/rpool rpool_bko"),
-    );
-    assert!(export < import && import < key && key < set_mp, "{asm}");
-    let al: Vec<&str> = asm.lines().collect();
-    assert!(
-        al[import]
-            .starts_with("sh -c 'zpool list -H -o name rpool_bko >/dev/null 2>&1 && exit 0; "),
-        "{}",
-        al[import]
-    );
-    assert!(
-        al[import].contains(&format!(" -d /dev/sdq3 -d /dev/sdr3 -t {g} rpool_bko 9>&-")),
-        "{}",
-        al[import]
-    );
-    assert!(
-        al[key].ends_with(&format!(
-            "zfs load-key -L file://{RUN_DIR}/keys/rpool rpool_bko'"
-        )),
-        "{}",
-        al[key]
-    );
-    assert!(
-        !asm.contains("zpool export rpool;") && !asm.contains(" rpool'\n"),
-        "{asm}"
-    );
+fn a_rescan_without_a_guid_is_by_name() {
+    let mut v = with_a_devid().0;
+    unset(&mut v, &format!("{DEBIANS_LABEL}.pool_guid"));
+    unset(&mut v, &format!("{DEBIANS_POOL}.properties.guid"));
+    let assemble = assemble(&built_from(&v, &[]));
+    assert_lacks!(assemble, "zpool reguid");
+    let import = line_of(&assemble, "zpool import ");
+    assert_has!(import, " -d /dev/vdb3 rpool 9>&-");
+    assert_has!(import, SPL_HOSTID);
+}
 
-    // (b) and (c), on debian13-zfs.
-    let base = || {
-        let mut v = corpus_dump("debian13-zfs");
-        with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "");
-        v
-    };
-    let import_of = |v: &Value| -> String {
-        let asm = lines_of(&built_from(&v.compact(), &[]));
-        asm.lines()
-            .find(|l| l.contains("zpool import "))
-            .unwrap_or_else(|| panic!("{asm}"))
-            .to_string()
-    };
-    let mut no_guid = base();
-    if let Value::Obj(o) = at_mut(&mut no_guid, &["storage", "zfs", "pools_from_labels", "0"]) {
-        o.retain(|(k, _)| k != "pool_guid");
-    }
-    if let Value::Obj(o) = at_mut(
-        &mut no_guid,
-        &[
-            "storage",
-            "zfs",
-            "tools",
-            "imported_pools",
-            "0",
-            "properties",
-        ],
-    ) {
-        o.retain(|(k, _)| k != "guid");
-    }
-    let asm = lines_of(&built_from(&no_guid.compact(), &[]));
-    assert!(!asm.contains("zpool reguid"), "{asm}");
-    let im = import_of(&no_guid);
-    assert!(im.contains(" -d /dev/vdb3 rpool 9>&-"), "{im}");
-    assert!(im.contains("/sys/module/spl/parameters/spl_hostid"), "{im}");
-
-    let mut no_hostid = base();
-    without_label_hostid(&mut no_hostid);
-    let g = no_hostid
-        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
-        .and_then(Value::as_str)
-        .unwrap()
-        .to_string();
+/// With no source hostid, it has no F6 wrapper.
+#[test]
+fn a_rescan_without_a_hostid_is_plain() {
+    // autorewritten
+    let (mut v, guid) = with_a_devid();
+    without_label_hostid(&mut v);
+    let assemble = assemble(&built_from(&v, &[]));
     assert_eq!(
-        import_of(&no_hostid),
+        line_of(&assemble, "zpool import "),
         format!(
-            "sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 || zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {g}'"
+            "sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 || zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {guid}'"
         )
     );
 }
 
-/// zfs-vdev-devid review: a pool's spare or cache device is shown to udev
-/// and named to the import with its other devices.  (A file vdev isn't
-/// planned at all: `leaf` refuses a path that isn't a layout device.)
-#[test]
-fn zfs_rescan_names_spare_and_cache_devices() {
-    for k in ["spares", "l2cache"] {
-        let mut v = corpus_value("proxmox9-mirror");
-        without_label_hostid(&mut v);
-        let pool = at_mut(
-            &mut v,
-            &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"],
-        );
-        *at_mut(pool, &["vdevs", "rpool", "vdevs"]) = crate::json::parse(
-            r#"{"/dev/vda3": {"name": "/dev/vda3", "vdev_type": "disk", "path": "/dev/vda3", "devid": "virtio-a-part3"}}"#,
-        )
-        .unwrap();
-        *at_mut(pool, &[k]) = crate::json::parse(&format!("{{{}}}", leaf3("vdb"))).unwrap();
-        let b = zfsmirror_built(&v.compact(), &[("vda", "vda"), ("vdb", "vdb")]);
-        assert!(b.problems.is_empty(), "{k}: {:?}", b.problems);
-        let asm = text(b.stage(Stage::Assemble));
-        let ex = asm
-            .lines()
-            .find(|l| l.contains("zpool export rpool;"))
-            .unwrap_or_else(|| panic!("{k}: {asm}"));
-        assert!(
-            ex.contains("udevadm trigger --action=change /dev/vda3 /dev/vdb3 ||"),
-            "{k}: {ex}"
-        );
-        let im = asm.lines().find(|l| l.contains("zpool import ")).unwrap();
-        assert!(im.contains(" -d /dev/vda3 -d /dev/vdb3 "), "{k}: {im}");
-    }
+// A pool renamed because the system load runs on has one of its name.
+
+/// The plan for V, an ubuntu26-zfsmirror, onto sdq and sdr, its rpool made as
+/// `rpool_bko`.
+fn renamed_plan(v: &Value) -> Built {
+    let onto = mapping(&[("vda", "sdq"), ("vdb", "sdr")]);
+    let renamed = Mapping {
+        pool_names: owned(&[("rpool", "rpool_bko")]),
+        ..onto
+    };
+    build(&v.layout(), &options(&[]), &renamed)
 }
 
-/// zfs-vdev-devid review: illumos' dumps record devid and phys_path, but
-/// its load makes no rescan (illumos' ZFS writes them at its own import).
+/// The rescan imports it as `-t GUID HERE` and loads its root's key under
+/// HERE, both before the `zfs set mountpoint=/NAME HERE` of a pool whose own
+/// mountpoint isn't local.
 #[test]
-fn zfs_rescan_not_on_illumos() {
-    let v = corpus_dump("omnios58");
-    let pool = v
-        .at(&["storage", "zfs", "tools", "imported_pools", "0"])
-        .unwrap();
-    let labels = v.at(&["storage", "zfs", "pools_from_labels", "0"]);
-    assert!(records_dev_strs(labels, pool));
-    let b = zfsmirror_built(&v.compact(), &[("c3t0d0", "sdq")]);
-    let asm = text(b.stage(Stage::Assemble));
-    assert!(asm.contains("zpool create "), "{asm}");
-    assert!(
-        !asm.contains("zpool export") && !asm.contains("zpool import"),
-        "{asm}"
+fn a_renamed_pools_rescan_is_by_its_name_here() {
+    // autorewritten
+    let mut v = corpus("ubuntu26-zfsmirror");
+    set_dev_strs(&mut v, "rpool", None, "virtio-a-part3", "");
+    let root = dataset_mut(&mut v, "rpool");
+    set(root, "properties.mountpoint.source", "default");
+    let guid = at_mut(&mut v, "storage.zfs.pools_from_labels.0.pool_guid");
+    let guid = guid.as_str().unwrap().to_string();
+    let assemble = assemble(&renamed_plan(&v));
+
+    let import = line_of(&assemble, "zpool import ");
+    let unless_imported = "sh -c 'zpool list -H -o name rpool_bko >/dev/null 2>&1 && exit 0; ";
+    assert!(import.starts_with(unless_imported), "{import}");
+    let from = format!(" -d /dev/sdq3 -d /dev/sdr3 -t {guid} rpool_bko 9>&-");
+    assert_has!(import, from);
+    let load_key = line_of(&assemble, "zfs load-key -L ");
+    let key = format!("zfs load-key -L file://{RUN_DIR}/keys/rpool rpool_bko'");
+    assert!(load_key.ends_with(&key), "{load_key}");
+    assert_order!(
+        assemble,
+        [
+            "zpool export rpool_bko;",
+            import,
+            load_key,
+            "zfs set mountpoint=/rpool rpool_bko",
+        ]
     );
+    assert_lacks!(assemble, "zpool export rpool;");
+    assert_lacks!(assemble, " rpool'\n");
 }
 
-/// Audit r2numbers-2: a pool made on 512-byte-sector disks with the ashift
-/// property 0 (automatic) has ashift 9 vdevs.  `min_auto_ashift` is only a
-/// floor: OpenZFS takes a new vdev's ashift from the disk's physical sector
-/// size where that is larger, so on a 512e replacement disk (logical 512,
-/// physical 4096; load compares the logical sizes only) the pool comes back
-/// ashift 12, and it can't be changed after.  The maximum over the vdevs
-/// also raises the data vdevs to 12 where only a log vdev is 12, on disks
-/// like the source's own.
-///
-/// The plan's `zpool create` is run by sh with a fake zpool that notes its
-/// words and the module's two limits at that moment; vdev.c's rule (OpenZFS
-/// 2.4.5, `vdev_open` and `vdev_ashift_optimize`) then gives the ashift of
-/// the data vdev it makes.
-#[test]
-#[ignore = "r2numbers-2: an ashift 9 pool is made with another ashift"]
-fn audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again() {
-    // debian13-zfs's dump with the pool's ashift 0 and its data vdev's 9;
-    // LOG: a log vdev of that ashift on vda2 (its swap otherwise).
-    let source = |log: Option<u64>| -> Value {
-        let mut v = zfs_corpus_json("debian13-zfs");
-        let pool = v
-            .at_mut(&["storage", "zfs", "tools", "imported_pools", "0"])
-            .unwrap();
-        pool.at_mut(&["properties"]).unwrap().put("ashift", "0");
-        match pool.at_mut(&["local_properties"]).unwrap() {
-            Value::Obj(o) => o.retain(|(k, _)| k != "ashift"),
-            _ => panic!("local_properties"),
-        }
-        let label = v
-            .at_mut(&["storage", "zfs", "pools_from_labels", "0"])
-            .unwrap();
-        let vdevs = label
-            .at_mut(&["top_level_vdevs"])
-            .and_then(Value::as_array_mut)
-            .unwrap();
-        vdevs[0].put("ashift", 9_u64);
-        if let Some(a) = log {
-            vdevs.push(
-                crate::json::parse(&format!(
-                    r#"{{"type": "disk", "id": 1, "guid": 7, "path": "/dev/vda2", "whole_disk": 0, "ashift": {a}, "is_log": 1}}"#
-                ))
-                .unwrap(),
-            );
-            v.at_mut(&["storage", "zfs", "tools", "imported_pools", "0", "vdevs"])
-                .unwrap()
-                .put(
-                    "logs",
-                    crate::json::parse(
-                        r#"{"/dev/vda2": {"vdev_type": "disk", "path": "/dev/vda2"}}"#,
-                    )
-                    .unwrap(),
-                );
-            v.at_mut(&["storage", "disks", "0", "partitions", "1"])
-                .unwrap()
-                .put(
-                    "content",
-                    crate::json::parse(r#"{"type": "zfs_member", "pool_name": "rpool"}"#).unwrap(),
-                );
-            v.at_mut(&["storage"])
-                .unwrap()
-                .put("swaps", Value::Arr(vec![]));
-            v.at_mut(&["storage", "fstab"])
-                .and_then(Value::as_array_mut)
-                .unwrap()
-                .retain(|e| e.get_str("type") != Some("swap"));
-        }
-        v
-    };
-    // The data vdev's ashift when the plan's zpool create makes it on a disk
-    // of 512-byte logical and 2^PHYSICAL-byte physical sectors, and that
-    // command.
-    let made = |v: &Value, physical: u64| -> (u64, String) {
-        let b = built_from(&v.compact(), &[]);
-        assert!(b.problems.is_empty(), "{:?}", b.problems);
-        let cmd = b
-            .stages
-            .iter()
-            .flat_map(|(_, c)| c)
-            .map(Cmd::shell)
-            .find(|c| c.contains("zpool create "))
-            .expect("a zpool create");
-        let t = crate::testutil::TempDir::new("audit-r2numbers2");
-        let d = t.path().display().to_string();
-        // The module's defaults (vdev.c).
-        std::fs::write(t.path().join("zfs_vdev_min_auto_ashift"), "9\n").unwrap();
-        std::fs::write(t.path().join("zfs_vdev_max_auto_ashift"), "14\n").unwrap();
-        let bin = fakes(
-            t.path(),
-            &[(
-                "zpool",
-                format!(
-                    "[ \"$1\" = create ] || exit 0\necho $(cat {d}/zfs_vdev_min_auto_ashift {d}/zfs_vdev_max_auto_ashift) \"$@\" >{d}/made"
-                ),
-            )],
-        );
-        let out = run_script(
-            &cmd.replace("/sys/module/zfs/parameters", &d),
-            &bin,
-            t.path(),
-            &t.path().join("tmp"),
-            None,
-        );
-        assert!(out.status.success(), "{cmd}\n{out:?}");
-        let call = std::fs::read_to_string(t.path().join("made")).expect("zpool create ran");
-        let words: Vec<&str> = call.split_whitespace().collect();
-        let (min, max): (u64, u64) = (words[0].parse().unwrap(), words[1].parse().unwrap());
-        let asked = words
-            .windows(2)
-            .find(|w| w[0] == "-o" && w[1].starts_with("ashift="))
-            .map_or(0, |w| w[1]["ashift=".len()..].parse::<u64>().unwrap());
-        let logical = 9;
-        let ashift = if asked >= logical {
-            asked
-        } else if logical < physical && physical <= max {
-            max.max(logical).min(min.max(physical))
-        } else {
-            min.max(logical)
-        };
-        (ashift, cmd)
-    };
-    // Controls: the same disks as the source's (512n) get its ashift 9, and
-    // a source of ashift 12 gets 12 on 512e ones.
-    assert_eq!(made(&source(None), 9).0, 9);
-    let mut twelve = source(None);
-    twelve
-        .at_mut(&[
-            "storage",
-            "zfs",
-            "pools_from_labels",
-            "0",
-            "top_level_vdevs",
-            "0",
-        ])
-        .unwrap()
-        .put("ashift", 12_u64);
-    assert_eq!(made(&twelve, 12).0, 12);
-
-    let mut wrong = Vec::new();
-    for (what, log, physical) in [
-        ("all vdevs 9, onto a 512e disk", None, 12),
-        ("data vdev 9 and log vdev 12, onto 512n disks", Some(12), 9),
-    ] {
-        let (ashift, cmd) = made(&source(log), physical);
-        if ashift != 9 {
-            wrong.push(format!(
-                "{what}: the data vdev comes back ashift {ashift}\n{cmd}"
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// A pool renamed because the system load runs on has one of its name: the
-/// boot stage's `zfs set keylocation` and `zpool set cachefile` name the
+/// The boot stage's `zfs set keylocation` and `zpool set cachefile` name the
 /// restored pool, never the running system's.
 #[test]
 fn boot_stage_zfs_sets_name_the_renamed_pool() {
-    let l = Layout::from_json(crate::json::parse(&zfsmirror_json()).unwrap()).unwrap();
-    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
-        unreachable!()
-    };
-    let m = Mapping {
-        pairs: vec![("vda".into(), "vdc".into()), ("vdb".into(), "vdd".into())],
-        pool_names: vec![("rpool".into(), "rpool_bko".into())],
-        ..Mapping::default()
-    };
-    let bt = text(build(&l, &o, &m).stage(Stage::Boot));
-    assert!(
-        bt.contains("zfs set keylocation=file:///run/keystore/rpool/system.key rpool_bko\n"),
-        "{bt}"
-    );
-    assert!(
-        bt.contains("zpool set cachefile=/mnt/bko-target/etc/zfs/zpool.cache rpool_bko\n"),
-        "{bt}"
-    );
-    for l in bt
-        .lines()
-        .filter(|l| l.starts_with("zfs set") || l.starts_with("zpool set"))
-    {
-        assert!(!l.ends_with(" rpool") && !l.contains(" rpool/"), "{l}");
+    // autorewritten
+    let boot = boot_text(&renamed_plan(&corpus("ubuntu26-zfsmirror")));
+    for set in [
+        "zfs set keylocation=file:///run/keystore/rpool/system.key rpool_bko\n",
+        "zpool set cachefile=/mnt/bko-target/etc/zfs/zpool.cache rpool_bko\n",
+    ] {
+        assert_has!(boot, set);
+    }
+    let sets = |l: &&str| l.starts_with("zfs set") || l.starts_with("zpool set");
+    for line in boot.lines().filter(sets) {
+        assert!(!line.ends_with(" rpool"), "{line}");
+        assert_lacks!(line, " rpool/");
     }
 }

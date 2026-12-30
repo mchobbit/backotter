@@ -4,7 +4,7 @@ E2's step 2 (holt-e2.sh; docs/design/img-speed.md §8.2) runs holt's tests in a 
 
 A group is a heading `## NAME: SYSTEM...` (freebsd, netbsd, openbsd, dragonfly, illumos), the reason, then a line `- BINARY TEST` for each test; holt_e2.py refuses a list that has another form. A group marked "(suspected defect)" shows a fault of bko-holt's on that system, not of the test's: step 2 counts its failures apart, and it goes when the fault is fixed.
 
-The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 152, 152 and 153 failures, holt at 07e9e26ed), ref-20261218-oi6 (openbsd: 152, 8c2f0dc9a), ref-20261219-oi7 (illumos: 158, bded41f98) and that of 2026-12-29 (holt at c0f084717; the Mac's ~/backotter-work/rust195/logs/e2-fix), under the tests' names of 2026-12-29 (3efd227b4). Only freebsd's of 2026-12-29 is whole: 580 failures. On the other four holt's library tests were cut short, so a line that is newer than 2026-12-19 may not have been seen there yet: it then goes by what freebsd said and by the code, which takes the same way on that system. `simulated` has the tests that no system has run; the `gnu-*` groups (2026-12-30) are by reading.
+The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 152, 152 and 153 failures, holt at 07e9e26ed), ref-20261218-oi6 (openbsd: 152, 8c2f0dc9a), ref-20261219-oi7 (illumos: 158, bded41f98) and that of 2026-12-29 (holt at c0f084717; the Mac's ~/backotter-work/rust195/logs/e2-fix), under the tests' names of 2026-12-29 (3efd227b4). Only freebsd's of 2026-12-29 is whole: 580 failures. On the other four holt's library tests were cut short, so a line that is newer than 2026-12-19 may not have been seen there yet: it then goes by what freebsd said and by the code, which takes the same way on that system. `simulated` has the tests that no system has run; the `gnu-*` groups (2026-12-30) are by reading. The lines of `load::commands::tests` have the names of that module's rewrite (2026-12-30): each new test does a part of what an old line's test did, and none has run on these systems yet, so some may pass there.
 
 Bringing it up to date, when a run FAILs here or has notes:
 
@@ -488,8 +488,9 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 
 The test names /run/bko-holt, where bko-holt keeps its files on Linux, in a command it expects or in its tree. Elsewhere that is /var/run/bko-holt (`load::RUN_DIR`). `openkylin_absent_mount_point_steps_run` stops earlier where `touch -d @SECONDS` is refused (`touch`).
 
-- lib-bko_holt load::commands::tests::close::mount_restore_boot_close
-- lib-bko_holt load::commands::tests::datasets::keystore_only_where_the_backup_leaves_it_out
+- lib-bko_holt load::commands::tests::close::the_boot_stage_puts_the_atimes_back_that_it_moved
+- lib-bko_holt load::commands::tests::datasets::a_keystore_the_backup_leaves_out_gets_the_new_key
+- lib-bko_holt load::commands::tests::keyslots::a_given_passphrase_and_its_key_file_beside_argon2
 - lib-bko_holt load::snapid::tests::what_the_archiver_is_asked
 - lib-bko_holt load::unlisted::tests::mounted_twice_is_restored_once
 - lib-bko_holt scenarios::linuxlite::linuxlite_key_file_record_checked
@@ -646,12 +647,20 @@ The test has error 95 as Linux's (EOPNOTSUPP, "Operation not supported"); there 
 
 The test runs a script that load runs on Linux alone, has bash read a command back, or has a stand-in for a Linux tool that needs GNU's: GNU `stat -c` (the initramfs scripts) and bash aren't there.
 
-- lib-bko_holt load::commands::tests::boot::health_checkers_kept_state_is_only_for_its_own_file
+- lib-bko_holt load::commands::tests::boot::health_checkers_copy_and_another_vars_file_both_stay
+- lib-bko_holt load::commands::tests::boot::health_checkers_copy_serves_the_file_restored_again
+- lib-bko_holt load::commands::tests::boot::health_checkers_copy_stays_while_var_isnt_mounted
+- lib-bko_holt load::commands::tests::boot::health_checkers_copy_that_isnt_whole_or_no_file_is_never_used
+- lib-bko_holt load::commands::tests::boot::health_checkers_half_a_copy_goes_when_the_id_is_right
+- lib-bko_holt load::commands::tests::boot::health_checkers_state_changed_since_stays_until_the_copy_is_removed
+- lib-bko_holt load::commands::tests::boot::health_checkers_state_missing_with_var_fails_and_keeps_nothing
 - lib-bko_holt load::commands::tests::btrfs::a_subvolume_nested_in_a_shared_snapshot_finds_its_place
+- lib-bko_holt load::commands::tests::cmd::an_odd_target_is_quoted_in_every_script
 - lib-bko_holt load::commands::tests::cmd::odd_names_are_quoted_in_every_script
-- lib-bko_holt load::commands::tests::cmd::shell_heredoc_and_hostile_targets_are_quoted
-- lib-bko_holt load::commands::tests::scripts::dracut_one_image_keeps_crypttab_mode_and_owner
-- lib-bko_holt load::commands::tests::scripts::dracut_one_image_keeps_mode_and_owner
+- lib-bko_holt load::commands::tests::scripts::a_remade_image_gets_back_its_mode_and_owner
+- lib-bko_holt load::commands::tests::scripts::an_image_remade_for_its_crypttab_gets_back_its_mode_and_owner
+- lib-bko_holt load::commands::tests::scripts::an_image_that_was_no_file_keeps_dracuts_mode_and_isnt_chowned
+- lib-bko_holt load::commands::tests::scripts::an_image_that_wasnt_there_or_whose_dracut_failed_keeps_dracuts_mode
 - lib-bko_holt load::commands::tests::slackware::a_directory_is_told_by_its_inode_and_birth_or_device
 - lib-bko_holt scenarios::slackware::slackware_current_thinkpad
 
@@ -726,7 +735,19 @@ load's script round GRUB on a NILFS2 disk (Linux alone) uses GNU dd's `status=no
 
 The test sets a time with `touch -d` in a form that GNU's touch takes.
 
-- lib-bko_holt load::commands::tests::scripts::kaos_dracut_remakes_both_images
+- lib-bko_holt load::commands::tests::scripts::a_dracut_conf_d_made_for_the_drop_in_goes_with_it
+- lib-bko_holt load::commands::tests::scripts::a_dracut_conf_d_that_isnt_a_directory_stays
+- lib-bko_holt load::commands::tests::scripts::a_module_name_that_bash_could_run_fails_the_step_first
+- lib-bko_holt load::commands::tests::scripts::a_signal_while_dracut_conf_d_is_made_or_removed_is_ignored
+- lib-bko_holt load::commands::tests::scripts::a_signal_while_kaoss_hook_runs_leaves_no_drop_in
+- lib-bko_holt load::commands::tests::scripts::an_administrators_drop_in_of_that_name_stays
+- lib-bko_holt load::commands::tests::scripts::an_image_that_kaoss_hook_didnt_make_fails_the_step
+- lib-bko_holt load::commands::tests::scripts::an_unreadable_image_gives_no_drop_in
+- lib-bko_holt load::commands::tests::scripts::kaoss_hook_makes_both_images_and_finds_the_drop_in
+- lib-bko_holt load::commands::tests::scripts::kaoss_hooks_failure_is_the_steps
+- lib-bko_holt load::commands::tests::scripts::kaoss_images_are_made_by_dracut_without_the_hook
+- lib-bko_holt load::commands::tests::scripts::without_the_hook_each_of_linuxs_files_must_be_there
+- lib-bko_holt load::commands::tests::scripts::without_the_hook_two_kernels_are_refused
 - lib-bko_holt load::mocaccino::tests::mocaccino_dracut_script
 
 ## sh-interrupt: freebsd dragonfly illumos
@@ -800,7 +821,7 @@ The same read(2): deepin's writable.json, a directory here, is refused as "isn't
 
 load's hostid script (Linux's /sys/module/spl alone) holds a lock with `exec 9>>FILE; flock 9`. NetBSD's sh closes such a descriptor in the programs it runs, so its flock takes no lock.
 
-- lib-bko_holt load::commands::tests::cmd::hostid_script_run_puts_the_value_back
+- lib-bko_holt load::commands::tests::cmd::two_commands_under_a_hostid_take_turns
 
 ## openbsd-tools: openbsd
 

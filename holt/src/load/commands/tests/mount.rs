@@ -1,320 +1,260 @@
-//! Tests of commands/mount.rs.
+//! Tests of commands/mount.rs: what is mounted for the restore, how, and what
+//! a note says of the rest.
 
-use super::{bios_mbr_unlisted, built_from, corpus_json, debian13_4kn_with, text};
+use super::{
+    SrcMount, add_fstab, at_mut, bios_mbr_unlisted, built_from, corpus, json, partition_content,
+    set, subvolume, text,
+};
 use crate::json::Value;
 use crate::load::Stage;
 use crate::load::commands::Built;
+use crate::load::commands::mount::{mount_options, view_options};
 use crate::load::layout::sample;
+use crate::load::reformat;
+
+/// B's mount stage.
+fn mounts(b: &Built) -> String {
+    text(b.stage(Stage::Mount))
+}
+
+/// How many `mount`s of B are at AT.
+fn mounts_at(b: &Built, at: &str) -> usize {
+    let end = format!(" /mnt/bko-target{at}");
+    let mounts = mounts(b);
+    let lines = mounts.lines();
+    lines
+        .filter(|l| l.starts_with("mount ") && l.ends_with(&end))
+        .count()
+}
+
+/// Whether a note of B has each of PARTS.
+fn noted(b: &Built, parts: &[&str]) -> bool {
+    let mut notes = b.notes.iter();
+    notes.any(|n| parts.iter().all(|part| n.contains(part)))
+}
+
+#[track_caller]
+fn assert_noted(b: &Built, parts: &[&str]) {
+    assert!(noted(b, parts), "no note of {parts:?}: {:#?}", b.notes);
+}
+
+/// B makes vda1's ext4 anew.
+#[track_caller]
+fn assert_vda1_is_made(b: &Built) {
+    let format = text(b.stage(Stage::Format));
+    let makes = |l: &str| l.starts_with("mke2fs ") && l.contains(" /dev/vdb1 ");
+    assert!(format.lines().any(makes), "{format}");
+}
+
+// A line of fstab that names no device the dump could resolve (OG4 H-2):
+// debian13-4kn's of /boot/efi, on vda1.
+
+const EFI_LINE: &str = "storage.fstab.1";
+const EFI_MOUNT: &str = "storage.mounts.1";
+
+/// debian13-4kn without the device of its /boot/efi line.
+fn unresolved_efi() -> Value {
+    let mut v = corpus("debian13-4kn");
+    assert_eq!(at_mut(&mut v, EFI_LINE).get_str("file"), Some("/boot/efi"));
+    assert_eq!(
+        at_mut(&mut v, EFI_MOUNT).get_str("target"),
+        Some("/boot/efi")
+    );
+    set(&mut v, &format!("{EFI_LINE}.resolves_to"), Value::Null);
+    v
+}
+
+/// The mount stage of debian13-4kn, whose line of /boot/efi resolves.
+fn mounts_when_resolved() -> String {
+    let b = built_from(&corpus("debian13-4kn"), &[]);
+    let mounts = mounts(&b);
+    assert_has!(mounts, " /dev/vdb1 /mnt/bko-target/boot/efi\n");
+    assert_eq!(mounts_at(&b, "/boot/efi"), 1, "{mounts}");
+    mounts
+}
+
+/// How many notes of B say that a mount stands in for a line of fstab.
+fn stand_ins(b: &Built) -> usize {
+    let stands_in = |n: &&String| n.contains("names no device the dump could resolve");
+    b.notes.iter().filter(stands_in).count()
+}
 
 /// OG4 H-2's load side: an fstab entry whose spec the dump couldn't
 /// resolve (a dump before the fix took PARTLABEL=data,\040"x" for
 /// `data, "x`), at a mount point the source had a device mounted on, is
 /// mounted from that device, with a Note: its files go back on it, not
 /// into the file system below, where the restored system's own mount
-/// would hide them.  Without such a mount (or one of another type, or a
-/// bind of a directory) it isn't mounted, as before.
+/// would hide them.
 #[test]
 fn unresolved_fstab_entry_mounts_the_device_the_source_had_there() {
-    let spec = r#""spec": "UUID=BC00-0001","#;
-    let resolved = r#""passno": 1,
-        "resolves_to": "vda1""#;
-    let unresolved = r#""passno": 1,
-        "resolves_to": null"#;
-    let hostile = r#""spec": "PARTLABEL=EFI \"x","#;
-    let mount_of = |b: &Built| text(b.stage(Stage::Mount));
-    let want = mount_of(&built_from(&debian13_4kn_with(&[]), &[]));
-    assert!(
-        want.contains(" /dev/vdb1 /mnt/bko-target/boot/efi\n"),
-        "{want}"
+    // autorewritten
+    let mut v = unresolved_efi();
+    set(&mut v, &format!("{EFI_LINE}.spec"), r#"PARTLABEL=EFI "x"#);
+    let b = built_from(&v, &[]);
+    assert_empty!(b.problems);
+    assert_eq!(mounts(&b), mounts_when_resolved());
+    assert_one_is!(
+        b.notes,
+        "fstab's /boot/efi (PARTLABEL=EFI \"x, vfat) names no device the dump could resolve; mounted from vda1, which the source had mounted there when it was dumped, so that the backup's files under /boot/efi go back on it"
     );
-    let b = built_from(
-        &debian13_4kn_with(&[(spec, hostile), (resolved, unresolved)]),
-        &[],
-    );
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert_eq!(mount_of(&b), want);
-    assert!(
-        b.notes.iter().any(|n| n
-            == "fstab's /boot/efi (PARTLABEL=EFI \"x, vfat) names no device the dump could resolve; mounted from vda1, which the source had mounted there when it was dumped, so that the backup's files under /boot/efi go back on it"),
-        "{:?}",
-        b.notes
-    );
-    // Nothing mounted there, another type, a bind: not mounted, as before.
-    for mount in [
-        (r#""target": "/boot/efi","#, r#""target": "/boot/efi2","#),
-        (r#""fstype": "vfat","#, r#""fstype": "ext4","#),
-        (
-            r#""root": "/",
-        "options": "rw,relatime",
-        "super_options": "rw,fmask"#,
-            r#""root": "/sub",
-        "options": "rw,relatime",
-        "super_options": "rw,fmask"#,
-        ),
+}
+
+/// With nothing mounted there, another type, or a bind of a directory.
+#[test]
+fn unresolved_fstab_entry_without_its_mount_is_not_mounted() {
+    // autorewritten
+    for (field, value) in [
+        ("target", "/boot/efi2"),
+        ("fstype", "ext4"),
+        ("root", "/sub"),
     ] {
-        let b = built_from(
-            &debian13_4kn_with(&[(spec, hostile), (resolved, unresolved), mount]),
-            &[],
-        );
-        let t = mount_of(&b);
-        assert!(!t.contains("/boot/efi\n"), "{mount:?}: {t}");
-        assert!(
-            b.notes
-                .iter()
-                .any(|n| n == "fstab's /boot/efi (vfat) isn't on the layout's disks; not mounted"),
-            "{mount:?}: {:?}",
-            b.notes
+        let mut v = unresolved_efi();
+        set(&mut v, &format!("{EFI_MOUNT}.{field}"), value);
+        let b = built_from(&v, &[]);
+        assert_lacks!(mounts(&b), "/boot/efi\n", "{field}");
+        assert_one_is!(
+            b.notes,
+            "fstab's /boot/efi (vfat) isn't on the layout's disks; not mounted",
+            "{field}"
         );
     }
 }
 
-/// The fallback of `unresolved_fstab_entry_mounts_the_device_the_source_had_there`
-/// (OG4 H-2) stays out of the way: beside a line at the same mount point
-/// that resolves (a stale or alternate line), for a second unresolved line
-/// there, for a btrfs subvolume other than the one the line names (or one
-/// named by id only), and its Note only when the mount is planned.
+/// A second line there that doesn't resolve (stale, noauto): the mount stands
+/// in for one line at most, and for none beside one that resolves.
 #[test]
-fn unresolved_fstab_fallback_only_where_it_is_the_mount() {
-    let efi_entry = r#""resolves_to": "vda1"
-      },"#;
-    let line = |spec: &str, ty: &str, opts: &str| {
-        format!(
-            r#""resolves_to": "vda1"
-      }},
-      {{
-        "spec": "{spec}",
-        "file": "/boot/efi",
-        "type": "{ty}",
-        "options": "{opts}",
-        "freq": 0,
-        "passno": 0,
-        "resolves_to": null
-      }},"#
-        )
-    };
-    let mount_of = |b: &Built| text(b.stage(Stage::Mount));
-    let fell_back = |b: &Built| {
-        b.notes
-            .iter()
-            .filter(|n| n.contains("names no device the dump could resolve"))
-            .count()
-    };
-    let want = mount_of(&built_from(&debian13_4kn_with(&[]), &[]));
-    let n_efi = |t: &str| {
-        t.lines()
-            .filter(|l| l.starts_with("mount ") && l.ends_with(" /mnt/bko-target/boot/efi"))
-            .count()
-    };
-    assert_eq!(n_efi(&want), 1, "{want}");
+fn a_mount_stands_in_for_one_line_at_most() {
+    // autorewritten
+    let stale = r#"{"spec": "PARTLABEL=gone", "file": "/boot/efi", "type": "vfat", "options": "noauto", "freq": 0, "passno": 0, "resolves_to": null}"#;
+    for (mut v, notes) in [(corpus("debian13-4kn"), 0), (unresolved_efi(), 1)] {
+        let fstab = at_mut(&mut v, "storage.fstab").as_array_mut().unwrap();
+        fstab.insert(2, json(stale));
+        let b = built_from(&v, &[]);
+        assert_eq!(mounts(&b), mounts_when_resolved());
+        assert_eq!(stand_ins(&b), notes, "{:?}", b.notes);
+        if notes == 0 {
+            assert_one_is!(
+                b.notes,
+                "fstab's /boot/efi (vfat) isn't on the layout's disks; not mounted"
+            );
+        }
+    }
+}
 
-    // A stale noauto line beside the one that resolves: one mount, as before.
-    let stale = line("PARTLABEL=gone", "vfat", "noauto");
-    let b = built_from(&debian13_4kn_with(&[(efi_entry, &stale)]), &[]);
-    assert_eq!(mount_of(&b), want);
-    assert_eq!(fell_back(&b), 0, "{:?}", b.notes);
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n == "fstab's /boot/efi (vfat) isn't on the layout's disks; not mounted"),
-        "{:?}",
-        b.notes
+/// The device the source had there isn't restored: no Note that says it's
+/// mounted from it.
+#[test]
+fn a_mount_of_a_disk_left_out_does_not_stand_in() {
+    // autorewritten
+    let mut v = unresolved_efi();
+    set(&mut v, &format!("{EFI_MOUNT}.devno"), "8:1");
+    set(&mut v, &format!("{EFI_MOUNT}.device"), "sdz1");
+    let b = built_from(&v, &[]);
+    assert_eq!(mounts_at(&b, "/boot/efi"), 0, "{}", mounts(&b));
+    assert_eq!(stand_ins(&b), 0, "{:?}", b.notes);
+    assert_one_is!(
+        b.notes,
+        "fstab's /boot/efi is on sdz1, which isn't restored"
     );
+}
 
-    // Two lines that don't resolve: the first falls back, the second doesn't.
-    let unresolved = (
-        r#""passno": 1,
-        "resolves_to": "vda1""#,
-        r#""passno": 1,
-        "resolves_to": null"#,
-    );
-    let b = built_from(
-        &debian13_4kn_with(&[
-            (efi_entry, &line("PARTLABEL=gone", "vfat", "noauto")),
-            unresolved,
-        ]),
-        &[],
-    );
-    assert_eq!(mount_of(&b), want);
-    assert_eq!(fell_back(&b), 1, "{:?}", b.notes);
-
-    // The device the source had there isn't restored: no Note that says
-    // it's mounted from it.
-    let b = built_from(
-        &debian13_4kn_with(&[
-            unresolved,
-            (
-                r#""devno": "254:1",
-        "device": "vda1","#,
-                r#""devno": "8:1",
-        "device": "sdz1","#,
-            ),
-        ]),
-        &[],
-    );
-    assert_eq!(n_efi(&mount_of(&b)), 0, "{}", mount_of(&b));
-    assert_eq!(fell_back(&b), 0, "{:?}", b.notes);
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n == "fstab's /boot/efi is on sdz1, which isn't restored"),
-        "{:?}",
-        b.notes
-    );
-
-    // btrfs: the mount's root must be the subvolume the line names.
-    let btrfs = |opts: &str, root: &str| {
-        built_from(
-            &debian13_4kn_with(&[
-                (
-                    r#""type": "vfat",
-        "options": "umask=0077",
-        "freq": 0,
-        "passno": 1,
-        "resolves_to": "vda1""#,
-                    &format!(
-                        r#""type": "btrfs",
-        "options": "{opts}",
-        "freq": 0,
-        "passno": 1,
-        "resolves_to": null"#
-                    ),
-                ),
-                (
-                    r#""fstype": "vfat",
-        "devno": "254:1",
-        "device": "vda1",
-        "root": "/","#,
-                    &format!(
-                        r#""fstype": "btrfs",
-        "devno": "254:1",
-        "device": "vda1",
-        "root": "{root}","#
-                    ),
-                ),
-            ]),
-            &[],
-        )
-    };
-    for (opts, root, mounted) in [
+/// btrfs: the mount's root must be the subvolume that the line names, the last
+/// one where it names two.
+#[test]
+fn a_btrfs_mount_stands_in_for_a_line_of_its_subvolume() {
+    // autorewritten
+    for (options, root, stands_in) in [
         ("subvol=@home", "/@home", true),
         ("subvol=/@home", "/@home", true),
-        (r#"subvol=\"@home\""#, "/@home", true),
+        (r#"subvol="@home""#, "/@home", true),
         ("subvol=@old,subvol=@home", "/@home", true),
         ("subvol=@old,subvol=@home", "/@old", false),
-        (r#"subvol=@home,subvol=\"@old"#, "/@home", true),
-        (r#"x=\"a,subvol=@home"#, "/", true),
-        (r#"x=\"a,subvolid=257"#, "/", true),
+        (r#"subvol=@home,subvol="@old"#, "/@home", true),
+        (r#"x="a,subvol=@home"#, "/", true),
+        (r#"x="a,subvolid=257"#, "/", true),
         ("noatime,subvol=@home", "/@old", false),
         ("subvol=@home", "/", false),
         ("subvolid=257", "/@home", false),
         ("defaults", "/", true),
         ("defaults", "/@home", false),
     ] {
-        let b = btrfs(opts, root);
-        assert_eq!(
-            n_efi(&mount_of(&b)),
-            usize::from(mounted),
-            "{opts} {root}: {}",
-            mount_of(&b)
-        );
-        assert_eq!(
-            fell_back(&b),
-            usize::from(mounted),
-            "{opts} {root}: {:?}",
-            b.notes
-        );
+        let mut v = unresolved_efi();
+        set(&mut v, &format!("{EFI_LINE}.type"), "btrfs");
+        set(&mut v, &format!("{EFI_LINE}.options"), options);
+        set(&mut v, &format!("{EFI_MOUNT}.fstype"), "btrfs");
+        set(&mut v, &format!("{EFI_MOUNT}.root"), root);
+        let b = built_from(&v, &[]);
+        let count = usize::from(stands_in);
+        assert_eq!(mounts_at(&b, "/boot/efi"), count, "{options} {root}");
+        assert_eq!(stand_ins(&b), count, "{options} {root}: {:?}", b.notes);
     }
 }
 
-/// `bios_mbr` with vda1's fstab line replaced by `line` (nothing, when
-/// empty), and `mounts` and `backup_sources` as the dump records them.
-fn bios_mbr_vda1(line: &str, data_at: Option<&str>) -> String {
-    let boot = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},"#;
-    let mut mounts = vec![r#"{"target": "/", "source": "/dev/vda3", "device": "vda3", "fstype": "btrfs", "root": "/@rootfs", "options": "rw,relatime", "super_options": "rw,subvol=/@rootfs"}"#.to_string()];
-    let mut sources = vec![r#"{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "@rootfs"}"#.to_string()];
-    if let Some(at) = data_at {
-        mounts.push(format!(
-            r#"{{"target": "{at}", "source": "/dev/vda1", "device": "vda1", "fstype": "ext4", "root": "/", "options": "rw,relatime", "super_options": "rw"}}"#
-        ));
-        sources.push(format!(
-            r#"{{"path": "{at}", "from": "{at}", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null}}"#
-        ));
+/// The mount that stands in for an fstab line the dump couldn't resolve is
+/// the one seen at the mount point: the last of two stacked there, and no
+/// bind or alias of another.
+#[test]
+fn unresolved_fstab_fallback_takes_the_mount_seen_there() {
+    // autorewritten
+    let other = r#"{"target": "/boot/efi", "source": "/dev/sdz1", "fstype": "vfat", "devno": "8:1", "device": "sdz1", "root": "/"}"#;
+    let mut alias = json(other);
+    alias.put("alias_of", "/srv/esp");
+    // Another file system mounted there first, hidden under the ESP; and an
+    // alias listed after the ESP's own mount.
+    for (index, mount) in [(1, json(other)), (2, alias)] {
+        let mut v = unresolved_efi();
+        let mounted = at_mut(&mut v, "storage.mounts").as_array_mut().unwrap();
+        mounted.insert(index, mount);
+        assert_eq!(mounts(&built_from(&v, &[])), mounts_when_resolved());
     }
-    let j = sample::bios_mbr();
-    assert!(j.contains(boot) && j.contains(r#""mounts": [],"#));
-    j.replace(boot, line).replace(
-        r#""mounts": [],"#,
-        &format!(
-            r#""mounts": [{}], "backup_sources": [{}],"#,
-            mounts.join(", "),
-            sources.join(", ")
-        ),
-    )
+}
+
+// Mounts of the source's with no line in fstab, and noauto lines: `bios_mbr`'s
+// vda1.
+
+/// vda1's ext4, which the source had mounted at TARGET.
+fn vda1_at(target: &str) -> SrcMount<'_> {
+    // autorewritten
+    SrcMount {
+        target,
+        device: "vda1",
+        fstype: "ext4",
+        root: "/",
+        options: "rw,relatime",
+        super_options: "rw",
+        subvol: None,
+    }
+}
+
+/// `bios_mbr` with vda1's line of fstab at FILE with OPTIONS, and the mounts ON
+/// beside that of /.
+fn with_vda1_line(file: &str, options: &str, on: &[SrcMount<'_>]) -> Value {
+    let mut v = json(&bios_mbr_unlisted(on));
+    let line = json(&format!(
+        r#"{{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "{file}", "type": "ext4", "options": "{options}", "freq": 0, "passno": 0, "resolves_to": "vda1"}}"#
+    ));
+    add_fstab(&mut v, [line]);
+    v
+}
+
+/// Makes vda1 of V a vfat.
+fn make_vda1_vfat(v: &mut Value) {
+    *partition_content(v, "vda1") = json(
+        r#"{"type": "vfat", "usage": "filesystem", "uuid": "1A2B-3C4D", "label": null, "version": "FAT32"}"#,
+    );
 }
 
 /// cmds2-1: a filesystem the source mounted without an fstab line (Proxmox
 /// VE's directory storage is a mnt-pve-NAME.mount unit) is in the backup's
 /// tree (`backup_sources`), and format makes it, so the mount stage must mount
-/// it (or load must refuse).  Else the restore writes its files into the
-/// parent filesystem, and the unit mounts the empty one over them at boot.
+/// it.  Else the restore writes its files into the parent filesystem, and the
+/// unit mounts the empty one over them at boot.
 #[test]
 fn a_filesystem_mounted_without_an_fstab_line_is_mounted_for_the_restore() {
-    let j = bios_mbr_vda1("", Some("/mnt/pve/data"));
-    let b = built_from(&j, &["--repo", "/srv/repo", "--password-file", "/run/pw"]);
-    // The premise: its filesystem is made anew.
-    let f = text(b.stage(Stage::Format));
-    assert!(
-        f.lines()
-            .any(|l| l.starts_with("mke2fs ") && l.contains(" /dev/vdb1 ")),
-        "{f}"
-    );
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        m.contains(" /dev/vdb1 /mnt/bko-target/mnt/pve/data\n")
-            || b.problems.iter().any(|p| p.contains("/mnt/pve/data")),
-        "vda1 is made but never mounted, so /mnt/pve/data's files are restored into /\nmount stage:\n{m}problems: {:?}\nnotes: {:?}",
-        b.problems,
-        b.notes
-    );
-}
-
-/// cmds2-7: a noauto fstab filesystem that wasn't mounted when the source
-/// was dumped is not in the backup; what the backup has under its mount
-/// point are /'s own files.  Mounting it for the restore puts them on it,
-/// hidden from the restored system, which doesn't mount it.
-#[test]
-fn an_unmounted_noauto_filesystem_is_not_mounted_for_the_restore() {
-    let line = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/mnt/backup", "type": "ext4", "options": "noauto", "freq": 0, "passno": 0, "resolves_to": "vda1"},"#;
-    let at = " /dev/vdb1 /mnt/bko-target/mnt/backup\n";
-    // The control: mounted when dumped, it is in the backup, and is mounted.
-    let b = built_from(&bios_mbr_vda1(line, Some("/mnt/backup")), &[]);
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        b.problems.is_empty() && m.contains(at),
-        "{m}{:?}",
-        b.problems
-    );
-    let b = built_from(&bios_mbr_vda1(line, None), &[]);
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        !m.contains(at),
-        "the unmounted noauto filesystem is mounted over /'s own /mnt/backup, whose files the restore then puts on it\nmount stage:\n{m}problems: {:?}\nnotes: {:?}",
-        b.problems,
-        b.notes
-    );
-}
-
-/// vda1 made a vfat (the sample's is an ext4).
-fn vda1_vfat(j: &str) -> String {
-    let ext4 = r#"{"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455556666", "label": null,"#;
-    let start = j.find(ext4).unwrap();
-    let end = start + j[start..].find("\"blocks\": 244224}").unwrap() + "\"blocks\": 244224}".len();
-    format!(
-        "{}{}{}",
-        &j[..start],
-        r#"{"type": "vfat", "usage": "filesystem", "uuid": "1A2B-3C4D", "label": null, "version": "FAT32"}"#,
-        &j[end..]
-    )
+    let b = built_from(&bios_mbr_unlisted(&[vda1_at("/mnt/pve/data")]), &[]);
+    assert_empty!(b.problems);
+    assert_vda1_is_made(&b);
+    assert_has!(mounts(&b), " /dev/vdb1 /mnt/bko-target/mnt/pve/data\n");
 }
 
 /// A btrfs subvolume and a vfat mounted with no fstab line are mounted as
@@ -324,245 +264,173 @@ fn vda1_vfat(j: &str) -> String {
 /// iocharset and shortname decide the names written.  A note says so.
 #[test]
 fn an_unlisted_mount_takes_the_sources_subvolume_and_options() {
-    let j = bios_mbr_unlisted(&[
-        (
-            "/srv/data",
-            "vda3",
-            "btrfs",
-            "/@data",
-            "rw,noatime",
-            "rw,compress=zstd:3,ssd,space_cache=v2,subvolid=257,subvol=/@data",
-            Some("@data"),
-        ),
-        (
-            "/srv/fat",
-            "vda1",
-            "vfat",
-            "/",
-            "rw,relatime",
-            "rw,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro",
-            None,
-        ),
-    ])
-    .replace(
-        r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],"#,
-        r#""subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}, {"id": 257, "top_level": 5, "path": "<FS_TREE>/@data", "readonly": false}],"#,
+    // autorewritten
+    let mut v = json(&bios_mbr_unlisted(&[
+        SrcMount {
+            target: "/srv/data",
+            device: "vda3",
+            fstype: "btrfs",
+            root: "/@data",
+            options: "rw,noatime",
+            super_options: "rw,compress=zstd:3,ssd,space_cache=v2,subvolid=257,subvol=/@data",
+            subvol: Some("@data"),
+        },
+        SrcMount {
+            fstype: "vfat",
+            super_options: "rw,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro",
+            ..vda1_at("/srv/fat")
+        },
+    ]));
+    make_vda1_vfat(&mut v);
+    let subvolumes = at_mut(&mut v, "storage.btrfs.0.subvolumes").as_array_mut();
+    subvolumes
+        .unwrap()
+        .push(json(&subvolume(257, "@data", 0, false)));
+    let b = built_from(&v, &[]);
+    let mounts = mounts(&b);
+    assert_has!(
+        mounts,
+        "\nmount -t btrfs -o subvol=/@data,compress=zstd:3 /dev/vdb3 /mnt/bko-target/srv/data\n"
     );
-    let b = built_from(&vda1_vfat(&j), &[]);
-    let m = text(b.stage(Stage::Mount));
+    let vfat = mounts.lines().find(|l| l.starts_with("mount -t vfat -o "));
+    let vfat = vfat.unwrap();
+    assert_has!(vfat, "codepage=437,iocharset=ascii,shortname=mixed");
     assert!(
-        m.contains(
-            "\nmount -t btrfs -o subvol=/@data,compress=zstd:3 /dev/vdb3 /mnt/bko-target/srv/data\n"
-        ),
-        "{m}"
+        vfat.ends_with(" /dev/vdb1 /mnt/bko-target/srv/fat"),
+        "{vfat}"
     );
-    assert!(
-        m.lines().any(|l| l.starts_with("mount -t vfat -o ")
-            && l.contains("codepage=437,iocharset=ascii,shortname=mixed")
-            && l.ends_with(" /dev/vdb1 /mnt/bko-target/srv/fat")),
-        "{m}"
-    );
-    assert!(!m.contains("subvolid="), "{m}");
+    assert_lacks!(mounts, "subvolid=");
     for at in ["/srv/data", "/srv/fat"] {
-        assert!(
-            b.notes
-                .iter()
-                .any(|n| n.contains(at) && n.contains("fstab has no line")),
-            "{at}: {:?}",
-            b.notes
-        );
+        assert_noted(&b, &[at, "fstab has no line"]);
     }
+}
+
+/// A running dump's gpt-auto ESP at /efi is mounted there, so that its files
+/// go back on it (the user's "fix it" of 2026-12-15, a077652e;
+/// load/unlisted.rs's module doc).
+#[test]
+fn an_esp_that_gpt_auto_mounted_is_mounted_for_the_restore() {
+    // autorewritten
+    let mut v = json(&bios_mbr_unlisted(&[SrcMount {
+        fstype: "vfat",
+        super_options: "rw,fmask=0077,dmask=0077",
+        ..vda1_at("/efi")
+    }]));
+    make_vda1_vfat(&mut v);
+    let esps = json(r#"[{"device": "vda1", "mounted_at": "/efi"}]"#);
+    set(&mut v, "boot.esps", esps);
+    let b = built_from(&v, &[]);
+    let mounts = mounts(&b);
+    let vfat = mounts.lines().find(|l| l.starts_with("mount -t vfat "));
+    let vfat = vfat.unwrap();
+    assert!(vfat.ends_with(" /dev/vdb1 /mnt/bko-target/efi"), "{vfat}");
+    assert_noted(&b, &["/efi", "fstab has no line"]);
 }
 
 /// What the mount stage can't mount as the source had it, with no fstab
 /// line, isn't mounted, and a note says where its files go: a directory
 /// of a filesystem bound there (its root isn't the filesystem's), any
-/// such mount on an ostree system.  A running dump's gpt-auto ESP at /efi
-/// is mounted there, so that its files go back on it (the user's "fix
-/// it" of 2026-12-15, a077652e; load/unlisted.rs's module doc).
+/// such mount on an ostree system (fstab's lines only).
 #[test]
 fn an_unlisted_mount_load_cannot_make_as_the_source_had_it_is_said() {
-    let said = |b: &Built, at: &str, what: &str| {
-        let m = text(b.stage(Stage::Mount));
-        assert!(!m.contains(&format!("/mnt/bko-target{at}\n")), "{m}");
-        assert!(
-            b.notes.iter().any(|n| n.contains(at) && n.contains(what)),
-            "{at}: no note says {what:?}: {:?}",
-            b.notes
-        );
+    // autorewritten
+    let sub = SrcMount {
+        root: "/sub",
+        ..vda1_at("/srv/sub")
     };
-    // A directory of vda1, bound at /srv/sub.
-    let j = bios_mbr_unlisted(&[("/srv/sub", "vda1", "ext4", "/sub", "rw", "rw", None)]);
-    said(&built_from(&j, &[]), "/srv/sub", "filesystem below");
-    // A running dump's ESP at /efi, gpt-auto's.
-    let j = vda1_vfat(&bios_mbr_unlisted(&[(
-        "/efi",
-        "vda1",
-        "vfat",
-        "/",
-        "rw,relatime",
-        "rw,fmask=0077,dmask=0077",
-        None,
-    )]))
-    .replace(
-        r#""efi": null,"#,
-        r#""efi": null, "esps": [{"device": "vda1", "mounted_at": "/efi"}],"#,
-    );
-    let b = built_from(&j, &[]);
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        m.lines()
-            .any(|l| l.starts_with("mount -t vfat ")
-                && l.ends_with(" /dev/vdb1 /mnt/bko-target/efi")),
-        "{m}"
-    );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.contains("/efi") && n.contains("fstab has no line")),
-        "{:?}",
-        b.notes
-    );
-    // ostree: fstab's lines only.
-    let j = bios_mbr_unlisted(&[("/srv/data", "vda1", "ext4", "/", "rw", "rw", None)])
-        .replace(r#""efi": null,"#, r#""efi": null, "ostree": {},"#);
-    said(&built_from(&j, &[]), "/srv/data", "ostree");
+    let bound = json(&bios_mbr_unlisted(&[sub]));
+    let mut ostree = json(&bios_mbr_unlisted(&[vda1_at("/srv/data")]));
+    set(&mut ostree, "boot.ostree", json("{}"));
+    for (v, at, said) in [
+        (bound, "/srv/sub", "filesystem below"),
+        (ostree, "/srv/data", "ostree"),
+    ] {
+        let b = built_from(&v, &[]);
+        assert_lacks!(mounts(&b), format!("/mnt/bko-target{at}\n"));
+        assert_noted(&b, &[at, said]);
+    }
+}
+
+/// cmds2-7: a noauto fstab filesystem that wasn't mounted when the source
+/// was dumped is not in the backup; what the backup has under its mount
+/// point are /'s own files.  Mounting it for the restore puts them on it,
+/// hidden from the restored system, which doesn't mount it.  A note says that
+/// it comes back empty.
+#[test]
+fn an_unmounted_noauto_filesystem_is_not_mounted_for_the_restore() {
+    // autorewritten
+    let at = "/mnt/backup";
+    let b = built_from(&with_vda1_line(at, "noauto", &[]), &[]);
+    assert_empty!(b.problems);
+    assert_vda1_is_made(&b);
+    assert_lacks!(mounts(&b), "/mnt/bko-target/mnt/backup\n");
+    assert_noted(&b, &[at, "made empty and not mounted", "filesystem below"]);
+
+    // Mounted when dumped, it is in the backup.
+    let b = built_from(&with_vda1_line(at, "noauto", &[vda1_at(at)]), &[]);
+    assert_empty!(b.problems);
+    assert_has!(mounts(&b), " /dev/vdb1 /mnt/bko-target/mnt/backup\n");
 }
 
 /// The noauto lines that are mounted for the restore all the same: /boot,
 /// which the boot stage writes (a note says the backup has none of its
 /// files); an x-systemd.automount line (the restored system mounts it at
 /// the first access); one the source had mounted, though the backup
-/// sources don't list it; and any, in a dump without backup sources (an
-/// older one, which can't tell).
+/// sources don't list it (--only-disk's way); and any, in a dump without
+/// backup sources (an older one, which can't tell).
 #[test]
 fn the_noauto_lines_still_mounted_for_the_restore() {
-    let line = |at: &str, o: &str| {
-        format!(
-            r#"{{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "{at}", "type": "ext4", "options": "{o}", "freq": 0, "passno": 0, "resolves_to": "vda1"}},"#
-        )
-    };
-    let mounted = |j: &str, at: &str| {
-        let b = built_from(j, &[]);
-        let m = text(b.stage(Stage::Mount));
-        assert!(
-            m.contains(&format!(" /dev/vdb1 /mnt/bko-target{at}\n")),
-            "{at}: {m}{:?}",
-            b.problems
-        );
+    // autorewritten
+    let plan = |v: &Value, at: &str| {
+        let b = built_from(v, &[]);
+        assert_has!(mounts(&b), format!(" /dev/vdb1 /mnt/bko-target{at}\n"));
         b
     };
-    let b = mounted(
-        &bios_mbr_vda1(&line("/boot", "defaults,noauto"), None),
-        "/boot",
-    );
-    assert!(
-        b.notes
-            .iter()
-            .any(|n| n.contains("/boot") && n.contains("none of its files")),
-        "{:?}",
-        b.notes
-    );
-    let b = mounted(
-        &bios_mbr_vda1(&line("/mnt/auto", "noauto,x-systemd.automount"), None),
-        "/mnt/auto",
-    );
-    assert!(
-        !b.notes.iter().any(|n| n.contains("noauto")),
-        "{:?}",
-        b.notes
-    );
-    // Mounted when dumped, but not a backup source (--only-disk's way).
-    let j = bios_mbr_vda1(&line("/mnt/backup", "noauto"), Some("/mnt/backup")).replace(
-        r#", {"path": "/mnt/backup", "from": "/mnt/backup", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null}"#,
-        "",
-    );
-    assert!(!j.contains(r#""path": "/mnt/backup""#));
-    mounted(&j, "/mnt/backup");
-    // No backup sources at all.
-    let j = sample::bios_mbr().replace(
-        r#""options": "defaults", "freq": 0, "passno": 2"#,
-        r#""options": "noauto", "freq": 0, "passno": 2"#,
-    );
-    assert!(j.contains(r#""options": "noauto""#) && !j.contains("backup_sources"));
-    mounted(&j, "/boot");
+    let b = plan(&with_vda1_line("/boot", "defaults,noauto", &[]), "/boot");
+    assert_noted(&b, &["/boot", "none of its files"]);
+
+    let auto = with_vda1_line("/mnt/auto", "noauto,x-systemd.automount", &[]);
+    assert_lacks!(plan(&auto, "/mnt/auto").notes, "noauto");
+
+    let at = "/mnt/backup";
+    let mut mounted = with_vda1_line(at, "noauto", &[vda1_at(at)]);
+    let sources = at_mut(&mut mounted, "storage.backup_sources");
+    let not_listed = sources.as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(not_listed.get_str("path"), Some(at));
+    plan(&mounted, at);
+
+    let mut older = json(&sample::bios_mbr());
+    assert_eq!(older.at(&["storage", "backup_sources"]), None);
+    set(&mut older, "storage.fstab.1.options", "noauto");
+    plan(&older, "/boot");
 }
 
-/// The unmounted noauto line that isn't mounted (the audit's test): a note
-/// says it comes back empty, and that what the backup has under it is the
-/// filesystem below's.
-#[test]
-fn an_unmounted_noauto_line_left_unmounted_is_said() {
-    let line = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/mnt/backup", "type": "ext4", "options": "noauto", "freq": 0, "passno": 0, "resolves_to": "vda1"},"#;
-    let b = built_from(&bios_mbr_vda1(line, None), &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert!(
-        b.notes.iter().any(|n| n.contains("/mnt/backup")
-            && n.contains("made empty and not mounted")
-            && n.contains("filesystem below")),
-        "{:?}",
-        b.notes
-    );
-    // Still made (empty, as the source's had what the backup can't give).
-    let f = text(b.stage(Stage::Format));
-    assert!(
-        f.lines()
-            .any(|l| l.starts_with("mke2fs ") && l.contains(" /dev/vdb1 ")),
-        "{f}"
-    );
-}
+// With --reformat.
 
-/// The mount that stands in for an fstab line the dump couldn't resolve is
-/// the one seen at the mount point: the last of two stacked there, and no
-/// bind or alias of another.
-#[test]
-fn unresolved_fstab_fallback_takes_the_mount_seen_there() {
-    let unresolved = (
-        r#""passno": 1,
-        "resolves_to": "vda1""#,
-        r#""passno": 1,
-        "resolves_to": null"#,
-    );
-    let mount_of =
-        |repl: &[(&str, &str)]| text(built_from(&debian13_4kn_with(repl), &[]).stage(Stage::Mount));
-    let want = mount_of(&[]);
-    assert!(
-        want.contains(" /dev/vdb1 /mnt/bko-target/boot/efi\n"),
-        "{want}"
-    );
-    let other = r#""target": "/boot/efi", "source": "/dev/sdz1", "fstype": "vfat", "devno": "8:1", "device": "sdz1", "root": "/""#;
-    // Another file system mounted there first, hidden under the ESP.
-    let under = format!(r#"{other}}}, {{"target": "/boot/efi","#);
-    assert_eq!(
-        mount_of(&[unresolved, (r#""target": "/boot/efi","#, &under)]),
-        want
-    );
-    // An alias listed after the ESP's own mount.
-    let alias = format!(r#""available_bytes": 526209024}}, {{{other}, "alias_of": "/srv/esp""#);
-    assert_eq!(
-        mount_of(&[unresolved, (r#""available_bytes": 526209024"#, &alias)]),
-        want
-    );
+/// The plan for V with --reformat AT=TO: as load does it (load/mod.rs), the
+/// layout edited, then planned.
+fn reformatted(v: &Value, at: &str, to: &str) -> Built {
+    let work = reformat::work_out(v, &[(at.into(), to.into())]);
+    let edited = reformat::apply(v.clone(), &work);
+    let b = built_from(&edited, &["--reformat", &format!("{at}={to}")]);
+    assert_empty!(b.problems, "{at}={to}");
+    b
 }
 
 /// fedora44's corpus dump with the backup sources a dump of it records
 /// now (the VM's, batch 6 re-check): / and /home are subvolumes `root` and
 /// `home` of vda3's btrfs, both on fstab lines, /boot is vda1.
 fn fedora44_with_sources() -> Value {
-    let mut v = crate::json::parse(&corpus_json("fedora44")).unwrap();
-    assert!(
-        v.at(&["storage", "backup_sources"])
-            .is_none_or(Value::is_null)
+    // autorewritten
+    let mut v = corpus("fedora44");
+    let now = v.at(&["storage", "backup_sources"]);
+    assert!(now.is_none_or(Value::is_null));
+    let sources = json(
+        r#"[{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/root"},
+            {"path": "/boot", "from": "/boot", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null},
+            {"path": "/home", "from": "/home", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/home"}]"#,
     );
-    v.at_mut(&["storage"]).unwrap().put(
-        "backup_sources",
-        crate::json::parse(
-            r#"[{"path": "/", "from": "/", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/root"},
-                {"path": "/boot", "from": "/boot", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null},
-                {"path": "/home", "from": "/home", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/home"}]"#,
-        )
-        .unwrap(),
-    );
+    set(&mut v, "storage.backup_sources", sources);
     v
 }
 
@@ -575,122 +443,69 @@ fn fedora44_with_sources() -> Value {
 /// target.  A filesystem --reformat makes again has no such mounts.
 #[test]
 fn audit_b6_recheck_a_reformatted_btrfs_subvolume_is_not_an_unlisted_mount() {
+    // autorewritten
     let v = fedora44_with_sources();
-    // Control: without --reformat, fstab's /home line mounts it, once.
-    let b = built_from(&v.compact(), &[]);
-    let m = text(b.stage(Stage::Mount));
-    let home = |m: &str| {
-        m.lines()
-            .filter(|l| l.starts_with("mount ") && l.ends_with(" /mnt/bko-target/home"))
-            .count()
-    };
-    assert_eq!(home(&m), 1, "{m}");
-    assert!(
-        !b.notes
-            .iter()
-            .any(|n| n.contains("though fstab has no line")),
-        "{:?}",
-        b.notes
-    );
+    // Without --reformat, fstab's /home line mounts it, once.
+    let b = built_from(&v, &[]);
+    assert_eq!(mounts_at(&b, "/home"), 1, "{}", mounts(&b));
+    assert_lacks!(b.notes, "though fstab has no line");
     for to in ["xfs", "ext4"] {
-        // As load does it (load/mod.rs): the layout edited, then planned.
-        let r = crate::load::reformat::work_out(&v, &[("/".into(), to.into())]);
-        let edited = crate::load::reformat::apply(v.clone(), &r).compact();
-        let b = built_from(&edited, &["--reformat", &format!("/={to}")]);
-        assert!(b.problems.is_empty(), "{to}: {:?}", b.problems);
-        let m = text(b.stage(Stage::Mount));
-        assert!(
-            !m.contains("btrfs") && !m.contains("/mnt/bko-target/home"),
-            "{to}: the mount stage mounts the old btrfs's /home on the new {to}\n{m}"
-        );
-        assert!(
-            m.contains(&format!(
-                "mount -t {to} -o defaults /dev/vdb3 /mnt/bko-target\n"
-            )),
-            "{to}: {m}"
-        );
-        assert!(
-            b.notes
-                .iter()
-                .any(|n| n == &format!("fstab's /home: a directory of / now (--reformat /={to})")),
-            "{to}: {:?}",
-            b.notes
-        );
-        assert!(
-            !b.notes
-                .iter()
-                .any(|n| n.contains("/home") && n.contains("no fstab line")),
-            "{to}: {:?}",
-            b.notes
-        );
+        let b = reformatted(&v, "/", to);
+        let mounts = mounts(&b);
+        assert_lacks!(mounts, "btrfs", "{to}");
+        assert_lacks!(mounts, "/mnt/bko-target/home", "{to}");
+        let root = format!("mount -t {to} -o defaults /dev/vdb3 /mnt/bko-target\n");
+        assert_has!(mounts, root);
+        let note = format!("fstab's /home: a directory of / now (--reformat /={to})");
+        assert_one_is!(b.notes, note);
+        assert!(!noted(&b, &["/home", "no fstab line"]), "{:?}", b.notes);
         // The restore still writes /home's files, into /'s directory.
-        let rs = text(b.stage(Stage::Restore));
-        assert!(!rs.contains("!/home"), "{to}: {rs}");
+        assert_lacks!(text(b.stage(Stage::Restore)), "!/home", "{to}");
     }
 }
 
 /// cmds2-1's unlisted mounts under --reformat: one on another device than
-/// the reformatted one is still mounted as the source had it; one on the
-/// reformatted device outside the mount kept is not, and a note says so.
+/// the reformatted one is still mounted as the source had it.
 #[test]
-fn audit_b6_recheck_unlisted_mounts_beside_a_reformat() {
-    // vda1 (ext4) mounted at /mnt/pve/data with no fstab line; / (vda3,
-    // btrfs, /boot inside it, so GRUB's: ext4 only) reformatted.
-    let v = crate::json::parse(&bios_mbr_vda1("", Some("/mnt/pve/data"))).unwrap();
-    let r = crate::load::reformat::work_out(&v, &[("/".into(), "ext4".into())]);
-    let edited = crate::load::reformat::apply(v.clone(), &r).compact();
-    let b = built_from(
-        &edited,
-        &[
-            "--repo",
-            "/srv/repo",
-            "--password-file",
-            "/run/pw",
-            "--reformat",
-            "/=ext4",
-        ],
-    );
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        m.contains("mount -t ext4 -o defaults /dev/vdb1 /mnt/bko-target/mnt/pve/data\n"),
-        "{m}"
-    );
-    // vda1 mounted at /data by fstab and seen again at /mnt/pve/data with
-    // no fstab line; --reformat /data=xfs: the second has no new mount.
-    let line = r#"{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/data", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},"#;
-    let j = bios_mbr_vda1(line, Some("/mnt/pve/data")).replacen(
-        r#""mounts": ["#,
-        r#""mounts": [{"target": "/data", "source": "/dev/vda1", "device": "vda1", "fstype": "ext4", "root": "/", "options": "rw,relatime", "super_options": "rw"}, "#,
-        1,
-    );
-    let v = crate::json::parse(&j).unwrap();
-    // Control: without --reformat, both are mounted.
-    let b = built_from(&j, &[]);
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        m.contains(" /dev/vdb1 /mnt/bko-target/data\n")
-            && m.contains(" /dev/vdb1 /mnt/bko-target/mnt/pve/data\n"),
-        "{m}"
-    );
-    let r = crate::load::reformat::work_out(&v, &[("/data".into(), "xfs".into())]);
-    let edited = crate::load::reformat::apply(v.clone(), &r).compact();
-    let b = built_from(&edited, &["--reformat", "/data=xfs"]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    let m = text(b.stage(Stage::Mount));
-    assert!(
-        m.contains("mount -t xfs -o defaults /dev/vdb1 /mnt/bko-target/data\n"),
-        "{m}"
-    );
-    assert!(!m.contains("/mnt/pve/data"), "{m}");
-    assert!(
-        b.notes.iter().any(|n| n.contains(
-            "mounted at /mnt/pve/data with no fstab line, and --reformat makes vda1 xfs"
-        )),
-        "{:?}",
-        b.notes
+fn audit_b6_recheck_an_unlisted_mount_beside_a_reformat_is_mounted() {
+    // / is vda3, a btrfs with /boot inside it, so GRUB's: ext4 only.
+    let v = json(&bios_mbr_unlisted(&[vda1_at("/mnt/pve/data")]));
+    assert_has!(
+        mounts(&reformatted(&v, "/", "ext4")),
+        "mount -t ext4 -o defaults /dev/vdb1 /mnt/bko-target/mnt/pve/data\n"
     );
 }
+
+/// One on the reformatted device outside the mount kept is not, and a note
+/// says so: vda1, mounted at /data by fstab and seen again at /mnt/pve/data
+/// with no line.
+#[test]
+fn audit_b6_recheck_an_unlisted_mount_of_a_reformatted_device_is_said() {
+    // autorewritten
+    let on = [vda1_at("/data"), vda1_at("/mnt/pve/data")];
+    let mut v = with_vda1_line("/data", "defaults", &on);
+    // The dump lists a filesystem as a backup source once.
+    let sources = at_mut(&mut v, "storage.backup_sources").as_array_mut();
+    let first = sources.unwrap().remove(1);
+    assert_eq!(first.get_str("path"), Some("/data"));
+    let as_it_was = mounts(&built_from(&v, &[]));
+    assert_has!(as_it_was, " /dev/vdb1 /mnt/bko-target/data\n");
+    assert_has!(as_it_was, " /dev/vdb1 /mnt/bko-target/mnt/pve/data\n");
+
+    let b = reformatted(&v, "/data", "xfs");
+    let mounts = mounts(&b);
+    assert_has!(
+        mounts,
+        "mount -t xfs -o defaults /dev/vdb1 /mnt/bko-target/data\n"
+    );
+    assert_lacks!(mounts, "/mnt/pve/data");
+    assert_has!(
+        b.notes,
+        "mounted at /mnt/pve/data with no fstab line, and --reformat makes vda1 xfs"
+    );
+}
+
+// Options.
 
 /// fstab's `X-mount.subdir=` (or `X-mount.idmap=`): the restore's mount
 /// would leave it out with libmount's other X-* options, and the backup's
@@ -699,18 +514,86 @@ fn audit_b6_recheck_unlisted_mounts_beside_a_reformat() {
 /// not mounted for the restore) isn't one.
 #[test]
 fn fstab_view_options_are_a_problem() {
-    let line = r#""options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},"#;
-    let j = sample::bios_mbr();
-    assert!(j.contains(line), "{j}");
-    let sub = j.replace(
-        line,
-        &line.replace("\"defaults\"", "\"defaults,X-mount.subdir=data\""),
-    );
-    let b = built_from(&sub, &[]);
+    // autorewritten
+    let mut v = json(&sample::bios_mbr());
+    assert_empty!(built_from(&v, &[]).problems);
+    let options = "defaults,X-mount.subdir=data";
+    set(&mut v, "storage.fstab.1.options", options);
+    let b = built_from(&v, &[]);
     assert_eq!(
         b.problems,
-        vec!["fstab's /boot mounts with X-mount.subdir=data: a subdirectory or an ID-mapped view of its filesystem, which the restore's mount doesn't make (mount_options drops libmount's X-* options); the backup's files under /boot would go back at the filesystem's root or with other owners".to_string()]
+        [
+            "fstab's /boot mounts with X-mount.subdir=data: a subdirectory or an ID-mapped view of its filesystem, which the restore's mount doesn't make (mount_options drops libmount's X-* options); the backup's files under /boot would go back at the filesystem's root or with other owners"
+        ]
     );
-    assert!(!text(b.stage(Stage::Mount)).contains("X-mount"));
-    assert!(built_from(&j, &[]).problems.is_empty());
+    assert_lacks!(mounts(&b), "X-mount");
+
+    let options = "noauto,X-mount.subdir=data";
+    let b = built_from(&with_vda1_line("/mnt/backup", options, &[]), &[]);
+    assert_empty!(b.problems);
+}
+
+/// The stage writes into every mount, ostree's ro `/` too; x-* are systemd's
+/// and mount(8)'s own, and libmount's X-* are userspace-only too (Nobara's
+/// btrfs lines).
+#[test]
+fn mount_options_are_fstabs_without_ro_and_userspaces_own() {
+    // autorewritten
+    for (options, want) in [
+        ("defaults", "defaults"),
+        (
+            "defaults,noatime,x-systemd.device-timeout=5,nofail",
+            "noatime",
+        ),
+        (
+            "subvol=root,compress=zstd:1,ro",
+            "subvol=root,compress=zstd:1",
+        ),
+        ("ro,noatime", "noatime"),
+        ("ro", "defaults"),
+        ("errors=remount-ro", "errors=remount-ro"),
+        (
+            "subvol=/@,defaults,relatime,compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0",
+            "subvol=/@,relatime,compress=zstd:1,discard=async",
+        ),
+        ("X-mount.mkdir", "defaults"),
+        // Those that change what the mount shows: dropped too, but told
+        // apart (a problem, `fstab_view_options_are_a_problem`).
+        (
+            "defaults,X-mount.subdir=data,x-mount.idmap=b:0:1000:1",
+            "defaults",
+        ),
+        // A comma in quotes is part of its option; one whose quotes aren't
+        // closed is none, nor is any after it.
+        (r#"x-a="b, main",subvol="/a,ro",ro"#, r#"subvol="/a,ro""#),
+        (r#"noatime,x-a="b, main,subvol=@old"#, "noatime"),
+    ] {
+        assert_eq!(mount_options(options), want, "{options}");
+    }
+}
+
+#[test]
+fn view_options_are_those_that_change_what_a_mount_shows() {
+    // autorewritten
+    let none: &[&str] = &[];
+    for (options, want) in [
+        (
+            "defaults,X-mount.subdir=data,X-mount.mkdir,x-mount.idmap=b:0:1000:1,X-mount.idmap=u:0:1:1,X-fstrim.notrim",
+            &[
+                "X-mount.subdir=data",
+                "x-mount.idmap=b:0:1000:1",
+                "X-mount.idmap=u:0:1:1",
+            ][..],
+        ),
+        (
+            "subvol=/@,X-fstrim.notrim,x-systemd.automount,X-mount.subdirx=1",
+            none,
+        ),
+        (
+            r#"x-a="b,X-mount.subdir=c",X-mount.subdir="d,e",x-b="f,X-mount.subdir=g"#,
+            &[r#"X-mount.subdir="d,e""#],
+        ),
+    ] {
+        assert_eq!(view_options(options), want, "{options}");
+    }
 }

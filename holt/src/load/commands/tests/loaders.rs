@@ -1,9 +1,14 @@
-//! Tests of commands/loaders.rs.
+//! Tests of commands/loaders.rs, and of --reformat under rEFInd.
 
-use super::{built_from, built_pairs, corpus_dump, corpus_json, every_step, text, told};
+use super::{
+    at_mut, boot_text, built_from, built_on, corpus, corpus_json, every_step, json, renamed_all,
+    set, swapped, text, told, unset,
+};
 use crate::json::Value;
 use crate::load::Stage;
 use crate::load::codes::ProblemCode;
+use crate::load::reformat::{Reformat, apply, work_out};
+use crate::testutil::Tree;
 
 /// cmds2-2: Secure Boot on and no shim: the loader on the restored ESP is
 /// signed with the owner's own keys (`sbctl sign -s`), and grub-install
@@ -12,339 +17,271 @@ use crate::load::codes::ProblemCode;
 #[test]
 #[ignore = "cmds2-2: an owner-key-signed loader is replaced by an unsigned one"]
 fn an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one() {
-    let j = corpus_json("endeavouros-grub");
-    assert!(j.contains(r#""secure_boot": null,"#) && j.contains(r#""via_shim": false"#));
-    let j = j
-        .replace(r#""secure_boot": null,"#, r#""secure_boot": true,"#)
-        .replacen(r#""id": "endeavouros""#, r#""id": "arch""#, 1);
-    let b = built_from(&j, &[]);
-    let bt = text(b.stage(Stage::Boot));
-    let overwritten = bt
-        .lines()
-        .any(|l| l.contains("grub-install ") && l.contains("--target=x86_64-efi"));
+    // autorewritten
+    let dump = corpus_json("endeavouros-grub");
+    assert_has!(dump, r#""via_shim": false"#);
+    let mut v = json(&dump);
+    assert_eq!(*at_mut(&mut v, "boot.efi.secure_boot"), Value::Null);
+    set(&mut v, "boot.efi.secure_boot", true);
+    set(&mut v, "os.id", "arch");
+    let b = built_from(&v, &[]);
+    let boot = boot_text(&b);
+    let mut lines = boot.lines();
+    let overwritten =
+        lines.any(|l| l.contains("grub-install ") && l.contains("--target=x86_64-efi"));
+    let signed = boot.contains("sbctl sign") || boot.contains("sbsign ");
     assert!(
-        !overwritten
-            || bt.contains("sbctl sign")
-            || bt.contains("sbsign ")
-            || !b.problems.is_empty(),
-        "Secure Boot with own keys: an unsigned GRUB is written over the signed one, with no problem\nboot stage:\n{bt}problems: {:?}\nnotes: {:?}",
+        !overwritten || signed || !b.problems.is_empty(),
+        "Secure Boot with own keys: an unsigned GRUB is written over the signed one, with no problem\nboot stage:\n{boot}problems: {:?}\nnotes: {:?}",
         b.problems,
         b.notes
     );
 }
 
-/// Audit rewrite-3: rEFInd reads `PikaOS`'s kernels from its ext4 /boot with
-/// the one driver on the ESP, `ext4_x64.efi` (rEFInd has none for XFS at
-/// all), so --reformat may not make that filesystem another type, as it may
-/// not under GRUB.
+/// r2fields-1: the default saved in systemd-boot's menu (`bootctl
+/// set-default`: `LoaderEntryDefault`, in NVRAM alone) is written again by the
+/// generic systemd-boot arm, or load says it isn't.
+#[test]
+#[ignore = "r2fields-1: systemd-boot's saved default is lost unsaid"]
+fn audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently() {
+    // autorewritten
+    let mut v = corpus("endeavouros");
+    let saved = "boot.efi.loader_interface.loader_entry_default";
+    set(&mut v, saved, "arch-lts.conf");
+    let b = built_on(&v, &[("vda", "sdq")], &[]);
+    assert_empty!(b.problems);
+    // The generic systemd-boot arm.
+    let boot = boot_text(&b);
+    assert_has!(boot, "bootctl install --no-variables\n");
+    let names = |m: &str| m.contains("arch-lts.conf") || m.contains("LoaderEntryDefault");
+    assert!(
+        names(&every_step(&b)) || told(&b, names),
+        "the saved default arch-lts.conf is neither set nor spoken of: notes {:?}\n{boot}",
+        b.notes
+    );
+}
+
+// Audit rewrite-3: rEFInd reads the kernels from /boot with the drivers on the
+// ESP, so --reformat may not make /boot a type that it can't read, as it may
+// not under GRUB.  PikaOS: /boot is ext4, / XFS, and the ESP has the one
+// driver ext4_x64.efi (rEFInd has none for XFS at all).
+
+const PIKAS_DRIVER: &str = "EFI/refind/drivers_x64/ext4_x64.efi";
+const ESP_FILES: &str = "boot.esps.0.contents.files";
+
+fn pikaos() -> Value {
+    corpus("pikaos4")
+}
+
+/// `PikaOS` with a driver on the ESP that isn't ext4's: rEFInd reads /boot some
+/// other way, or an old dump of the D2b shape (a big theme ahead of
+/// `EFI/BOOT/drivers_x64`) left it out.
+fn pikaos_without_ext4s() -> Value {
+    let dump = corpus_json("pikaos4");
+    json(&renamed_all(&dump, &[("ext4_x64.efi", "hfs_x64.efi")]))
+}
+
+/// V with PATH on its ESP too.
+fn with_file(mut v: Value, path: &str) -> Value {
+    let file = json(&format!(r#"{{"path": "{path}"}}"#));
+    let files = at_mut(&mut v, ESP_FILES).as_array_mut();
+    files.unwrap().push(file);
+    v
+}
+
+/// `--reformat MOUNT=TO` of V.
+fn reformat(v: &Value, mount: &str, to: &str) -> Reformat {
+    work_out(v, &[(mount.into(), to.into())])
+}
+
+/// The refusal for rEFInd's sake: its code and its text.
+fn refusal(r: &Reformat) -> Option<(ProblemCode, &str)> {
+    let refind_reads =
+        |(key, value): &(String, Value)| key == "reason" && value.as_str() == Some("refind_reads");
+    let mut problems = r.problems.iter();
+    let p = problems.find(|p| p.fields.iter().any(refind_reads))?;
+    Some((p.code, &p.text))
+}
+
+/// The refusal's text; nothing is changed.
+#[track_caller]
+fn refused<'a>(r: &'a Reformat, case: &str) -> &'a str {
+    let refusal = refusal(r);
+    let (code, text) = refusal.unwrap_or_else(|| panic!("{case}: {:?} {:?}", r.problems, r.notes));
+    assert_eq!(code, ProblemCode::ReformatRefused, "{case}");
+    assert_empty!(r.changes, "{case}");
+    text
+}
+
+/// R isn't refused, and a note on rEFInd says SAYS.
+#[track_caller]
+fn assert_noted(r: &Reformat, says: &str, case: &str) {
+    assert!(refusal(r).is_none(), "{case}: {:?}", r.problems);
+    let mut notes = r.notes.iter();
+    let noted = notes.any(|n| n.text.contains("rEFInd") && n.text.contains(says));
+    assert!(noted, "{case}: {:?}", r.notes);
+}
+
+const NO_DRIVER: &str = "the ESP has no ext4 driver and no xfs driver";
+
 #[test]
 fn audit_rewrite3_refinds_boot_is_not_reformatted() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/pikaos4/src.json"
-    ))
-    .unwrap();
-    assert!(j.contains("EFI/refind/drivers_x64/ext4_x64.efi"));
-    assert!(!j.contains("btrfs_x64.efi") && !j.contains("xfs_x64.efi"));
-    let v = crate::json::parse(&j).unwrap();
-    // Control: the plan without --reformat has no problem.
-    let b = built_from(&j, &[]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-
-    let mut accepted = Vec::new();
+    // autorewritten
+    let v = pikaos();
+    let dump = v.compact();
+    assert_has!(dump, PIKAS_DRIVER);
+    assert_lacks!(dump, "btrfs_x64.efi");
+    assert_lacks!(dump, "xfs_x64.efi");
+    assert_empty!(built_from(&v, &[]).problems);
     for to in ["xfs", "btrfs"] {
+        let r = reformat(&v, "/boot", to);
+        assert_has!(refused(&r, to), "with the ESP's ext4 driver");
         // As load does it (load/mod.rs): the layout edited, then planned.
-        let r = crate::load::reformat::work_out(&v, &[("/boot".into(), to.into())]);
-        let edited = crate::load::reformat::apply(v.clone(), &r).compact();
-        let b = built_from(&edited, &["--reformat", &format!("/boot={to}")]);
-        if b.problems.is_empty() {
-            let mkfs: Vec<String> = text(b.stage(Stage::Format))
-                .lines()
-                .filter(|l| l.starts_with("mkfs") && l.ends_with("/dev/vdb2"))
-                .map(str::to_string)
-                .collect();
-            accepted.push(format!("/boot={to}: no problem; {mkfs:?}"));
-        }
-    }
-    assert!(
-        accepted.is_empty(),
-        "accepted, though rEFInd on the restored ESP can't read them:\n{}",
-        accepted.join("\n")
-    );
-}
-
-/// rEFInd and --reformat (audit rewrite-3): a type it has a driver for on
-/// the ESP is let through; a filesystem it doesn't read the kernels from
-/// isn't its business; with no ESP inventory, or no driver for the old type
-/// either, a note says what to check, rather than a refusal.
-#[test]
-fn refind_reformats_with_a_driver_or_a_note() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/pikaos4/src.json"
-    ))
-    .unwrap();
-    let v = crate::json::parse(&j).unwrap();
-    let work = |v: &Value, mount: &str, to: &str| {
-        crate::load::reformat::work_out(v, &[(mount.into(), to.into())])
-    };
-    let refind_refused = |r: &crate::load::reformat::Reformat| {
-        r.problems.iter().any(|p| {
-            p.fields
-                .iter()
-                .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
-        })
-    };
-    let said = |r: &crate::load::reformat::Reformat| {
-        r.notes
-            .iter()
-            .map(|n| n.text.clone())
-            .filter(|t| t.contains("rEFInd"))
-            .collect::<Vec<_>>()
-    };
-    // As dumped: xfs and btrfs refused, by the ext4 driver alone.
-    for to in ["xfs", "btrfs"] {
-        let r = work(&v, "/boot", to);
-        assert!(refind_refused(&r), "/boot={to}: {:?}", r.problems);
-        assert!(r.changes.is_empty());
-    }
-    // / is XFS, and rEFInd reads the kernels from /boot: / isn't its.
-    let r = work(&v, "/", "ext4");
-    assert!(
-        !refind_refused(&r) && said(&r).is_empty(),
-        "{:?} {:?}",
-        r.problems,
-        r.notes
-    );
-    // A btrfs driver on the ESP (EFI/refind/drivers_x64/btrfs_x64.efi):
-    // /boot=btrfs goes; xfs still doesn't.
-    let with_btrfs = crate::json::parse(&j.replace(
-        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi""#,
-        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi"}, {"path": "EFI/refind/drivers_x64/btrfs_x64.efi""#,
-    ))
-    .unwrap();
-    let r = work(&with_btrfs, "/boot", "btrfs");
-    assert!(
-        !refind_refused(&r) && r.changes.len() == 1,
-        "{:?}",
-        r.problems
-    );
-    assert!(refind_refused(&work(&with_btrfs, "/boot", "xfs")));
-    // No inventory of the ESP: a note, not a refusal.
-    let mut bare = v.clone();
-    for e in bare
-        .at_mut(&["boot", "esps"])
-        .and_then(Value::as_array_mut)
-        .unwrap()
-    {
-        if let Value::Obj(o) = e {
-            o.retain(|(k, _)| k != "contents");
-        }
-    }
-    let r = work(&bare, "/boot", "xfs");
-    assert!(!refind_refused(&r), "{:?}", r.problems);
-    assert!(
-        said(&r)
-            .iter()
-            .any(|t| t.contains("doesn't list the ESP's files")),
-        "{:?}",
-        r.notes
-    );
-    // Kernels on the ESP too (a hook's copies): rEFInd may boot those; a note.
-    let esp_kernel = crate::json::parse(&j.replace(
-        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi""#,
-        r#""path": "EFI/refind/drivers_x64/ext4_x64.efi"}, {"path": "EFI/pika/vmlinuz-6.19""#,
-    ))
-    .unwrap();
-    let r = work(&esp_kernel, "/boot", "xfs");
-    assert!(!refind_refused(&r), "{:?}", r.problems);
-    assert!(
-        said(&r)
-            .iter()
-            .any(|t| t.contains("the ESP holds kernels of its own")),
-        "{:?}",
-        r.notes
-    );
-    // No driver for ext4 either: rEFInd reads it some other way; a note.
-    let no_driver = crate::json::parse(&j.replace("ext4_x64.efi", "hfs_x64.efi")).unwrap();
-    let r = work(&no_driver, "/boot", "xfs");
-    assert!(!refind_refused(&r), "{:?}", r.problems);
-    assert!(
-        said(&r)
-            .iter()
-            .any(|t| t.contains("the ESP has no ext4 driver and no xfs driver")),
-        "{:?}",
-        r.notes
-    );
-}
-
-/// rEFInd, --reformat and an ESP list cut short (audit list A item 13):
-/// with no FROM or TO driver listed and no kernel on the ESP, a drivers
-/// directory the dump didn't list whole (`truncated_drivers`), or an old
-/// dump's list of 500 files or more with no `truncated` key, refuses
-/// (`refind_reads`); a list cut elsewhere, a TO driver listed, or kernels
-/// on the ESP decide as before.
-#[test]
-fn refind_reformat_refuses_when_a_drivers_directory_was_cut() {
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/pikaos4/src.json"
-    ))
-    .unwrap();
-    // No driver for ext4 listed: as an old dump of the D2b shape (a big
-    // theme ahead of EFI/BOOT/drivers_x64) left it.
-    let blind = j.replace("ext4_x64.efi", "hfs_x64.efi");
-    let work =
-        |v: &Value, to: &str| crate::load::reformat::work_out(v, &[("/boot".into(), to.into())]);
-    let refusal = |r: &crate::load::reformat::Reformat| {
-        r.problems
-            .iter()
-            .find(|p| {
-                p.fields
-                    .iter()
-                    .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
-            })
-            .map(|p| (p.code, p.text.clone()))
-    };
-    // CONTENTS's keys set to EXTRA's, and its files to N filler ones more.
-    let with = |base: &str, extra: &[(&str, &str)], n: usize| {
-        let mut v = crate::json::parse(base).unwrap();
-        let c = v.at_mut(&["boot", "esps", "0", "contents"]).unwrap();
-        if let Value::Obj(o) = c {
-            for (k, x) in extra {
-                o.retain(|(key, _)| key != k);
-                o.push(((*k).to_string(), crate::json::parse(x).unwrap()));
-            }
-        }
-        let files = c.at_mut(&["files"]).and_then(Value::as_array_mut).unwrap();
-        for i in 0..n {
-            files.push(
-                crate::json::parse(&format!(
-                    r#"{{"path": "EFI/BOOT/themes/big/icons/os_{i}.png", "size": 1}}"#
-                ))
-                .unwrap(),
-            );
-        }
-        v
-    };
-    let listed = crate::json::parse(&blind)
-        .unwrap()
-        .at(&["boot", "esps", "0", "contents", "files"])
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    assert!(listed < 500);
-    let cut = r#"["EFI/refind/drivers_x64"]"#;
-
-    // A new dump that cut EFI/refind/drivers_x64: refused, by name.
-    for to in ["xfs", "btrfs"] {
-        let v = with(
-            &blind,
-            &[("truncated", "true"), ("truncated_drivers", cut)],
-            0,
+        let b = built_from(
+            &apply(v.clone(), &r),
+            &["--reformat", &format!("/boot={to}")],
         );
-        let r = work(&v, to);
-        let (code, text) =
-            refusal(&r).unwrap_or_else(|| panic!("{to}: {:?} {:?}", r.problems, r.notes));
-        assert_eq!(code, ProblemCode::ReformatRefused);
         assert!(
-            text.contains("leaves out files of EFI/refind/drivers_x64")
-                && text.contains("restore without this --reformat"),
-            "{text}"
+            !b.problems.is_empty(),
+            "{to}: {}",
+            text(b.stage(Stage::Format))
         );
-        assert!(r.changes.is_empty());
     }
-    // An old dump (no `truncated` key) of 500 files or more: refused,
-    // dump again; of fewer: the note as before.
-    let r = work(&with(&blind, &[], 500 - listed), "xfs");
-    let (_, text) = refusal(&r).unwrap_or_else(|| panic!("{:?}", r.notes));
-    assert!(
-        text.contains("stops at 500 files") && text.contains("dump the source again"),
-        "{text}"
-    );
-    let r = work(&with(&blind, &[], 499 - listed), "xfs");
+}
+
+/// rEFInd reads the kernels from /boot.
+#[test]
+fn a_reformatted_root_is_not_refinds_business() {
+    let r = reformat(&pikaos(), "/", "ext4");
     assert!(refusal(&r).is_none(), "{:?}", r.problems);
-    assert!(r.notes.iter().any(|n| {
-        n.text
-            .contains("the ESP has no ext4 driver and no xfs driver")
-    }));
-    // Flagged truncated without the directories: as an old dump.
-    let r = work(&with(&blind, &[("truncated", "true")], 0), "xfs");
-    assert!(refusal(&r).is_some_and(|(_, t)| t.contains("stops at 500 files")));
-    // Cut, but no drivers directory among it, or not cut at all (500
-    // files and `truncated` false): the note as before.
-    for extra in [
-        &[("truncated", "true"), ("truncated_drivers", "[]")][..],
-        &[("truncated", "false")][..],
+    let refinds = r.notes.iter().filter(|n| n.text.contains("rEFInd"));
+    assert_eq!(refinds.count(), 0, "{:?}", r.notes);
+}
+
+#[test]
+fn a_type_that_refind_has_a_driver_for_is_let_through() {
+    let v = with_file(pikaos(), "EFI/refind/drivers_x64/btrfs_x64.efi");
+    let r = reformat(&v, "/boot", "btrfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert_eq!(r.changes.len(), 1);
+    refused(&reformat(&v, "/boot", "xfs"), "xfs");
+}
+
+/// Where it isn't known that rEFInd reads /boot by a driver, a note says what
+/// to check, rather than a refusal.
+#[test]
+fn refinds_way_to_read_boot_may_not_be_known() {
+    // autorewritten
+    let mut unlisted = pikaos();
+    for esp in at_mut(&mut unlisted, "boot.esps").as_array_mut().unwrap() {
+        unset(esp, "contents");
+    }
+    // A hook's copies: rEFInd may boot those.
+    let own_kernels = with_file(pikaos(), "EFI/pika/vmlinuz-6.19");
+    for (v, says) in [
+        (unlisted, "doesn't list the ESP's files"),
+        (own_kernels, "the ESP holds kernels of its own"),
+        (pikaos_without_ext4s(), NO_DRIVER),
     ] {
-        let r = work(&with(&blind, extra, 500 - listed), "xfs");
-        assert!(refusal(&r).is_none(), "{extra:?}: {:?}", r.problems);
-        assert!(r.notes.iter().any(|n| {
-            n.text
-                .contains("the ESP has no ext4 driver and no xfs driver")
-        }));
+        assert_noted(&reformat(&v, "/boot", "xfs"), says, says);
     }
-    // A TO driver listed: let through, cut or not.
-    let btrfs = blind.replace(
-        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
-        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/BOOT/drivers_x64/btrfs_x64.efi""#,
-    );
-    let r = work(
-        &with(
-            &btrfs,
-            &[("truncated", "true"), ("truncated_drivers", cut)],
-            0,
-        ),
-        "btrfs",
-    );
-    assert!(
-        refusal(&r).is_none() && r.changes.len() == 1,
-        "{:?}",
-        r.problems
-    );
-    // Kernels on the ESP: rEFInd may boot those; the note as before.
-    let kernel = blind.replace(
-        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
-        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/pika/vmlinuz-6.19""#,
-    );
-    let r = work(
-        &with(
-            &kernel,
-            &[("truncated", "true"), ("truncated_drivers", cut)],
-            0,
-        ),
-        "xfs",
-    );
+}
+
+// An ESP list cut short (audit list A item 13), with no driver for the old or
+// the new type in what there is of it.
+
+/// V with contents.truncated TRUNCATED and, if DRIVERS isn't "",
+/// `truncated_drivers` DRIVERS (JSON), and enough icons for N files.
+fn cut(mut v: Value, truncated: &str, drivers: &str, n: usize) -> Value {
+    // autorewritten
+    if !truncated.is_empty() {
+        set(&mut v, "boot.esps.0.contents.truncated", json(truncated));
+    }
+    if !drivers.is_empty() {
+        let path = "boot.esps.0.contents.truncated_drivers";
+        set(&mut v, path, json(drivers));
+    }
+    let files = at_mut(&mut v, ESP_FILES).as_array_mut().unwrap();
+    for i in files.len()..n {
+        let icon = format!(r#"{{"path": "EFI/BOOT/themes/big/icons/os_{i}.png", "size": 1}}"#);
+        files.push(json(&icon));
+    }
+    v
+}
+
+/// `PikaOS`'s drivers directory among what the dump left out.
+fn drivers_cut(v: Value) -> Value {
+    cut(v, "true", r#"["EFI/refind/drivers_x64"]"#, 0)
+}
+
+#[test]
+fn a_drivers_directory_cut_short_refuses_by_name() {
+    for to in ["xfs", "btrfs"] {
+        let r = reformat(&drivers_cut(pikaos_without_ext4s()), "/boot", to);
+        let text = refused(&r, to);
+        assert_has!(text, "leaves out files of EFI/refind/drivers_x64", "{to}");
+        assert_has!(text, "restore without this --reformat", "{to}");
+    }
+}
+
+/// An old dump (no `truncated` key) of 500 files or more, or one that says it
+/// is cut but not where, refuses: dump again.  Of fewer files, a note.
+#[test]
+fn an_old_dumps_list_of_500_files_may_be_cut_short() {
+    // autorewritten
+    let v = pikaos_without_ext4s;
+    assert_lacks!(v().compact(), r#""truncated""#);
+    for v in [cut(v(), "", "", 500), cut(v(), "true", "", 0)] {
+        let r = reformat(&v, "/boot", "xfs");
+        let text = refused(&r, "old");
+        assert_has!(text, "stops at 500 files");
+        assert_has!(text, "dump the source again");
+    }
+    let r = reformat(&cut(v(), "", "", 499), "/boot", "xfs");
+    assert_noted(&r, NO_DRIVER, "499 files");
+}
+
+#[test]
+fn a_list_cut_elsewhere_or_whole_decides_as_it_stands() {
+    for (truncated, drivers) in [("true", "[]"), ("false", "")] {
+        let v = cut(pikaos_without_ext4s(), truncated, drivers, 500);
+        let r = reformat(&v, "/boot", "xfs");
+        assert_noted(&r, NO_DRIVER, truncated);
+    }
+}
+
+/// A driver for the new type, a kernel on the ESP, or the old type's driver
+/// decide as with a whole list.
+#[test]
+fn what_a_cut_list_has_decides() {
+    // autorewritten
+    let blind = pikaos_without_ext4s;
+    let v = with_file(blind(), "EFI/BOOT/drivers_x64/btrfs_x64.efi");
+    let r = reformat(&drivers_cut(v), "/boot", "btrfs");
     assert!(refusal(&r).is_none(), "{:?}", r.problems);
-    assert!(
-        r.notes
-            .iter()
-            .any(|n| n.text.contains("the ESP holds kernels of its own"))
-    );
-    // The FROM driver listed: the refusal it always was.
-    let v = with(&j, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
-    let (_, text) = refusal(&work(&v, "xfs")).unwrap();
-    assert!(text.contains("with the ESP's ext4 driver"), "{text}");
+    assert_eq!(r.changes.len(), 1);
+
+    let v = with_file(blind(), "EFI/pika/vmlinuz-6.19");
+    let r = reformat(&drivers_cut(v), "/boot", "xfs");
+    assert_noted(&r, "the ESP holds kernels of its own", "kernel");
+
+    let r = reformat(&drivers_cut(pikaos()), "/boot", "xfs");
+    assert_has!(refused(&r, "ext4's"), "with the ESP's ext4 driver");
 }
 
 /// The dump of a D2b ESP (list A item 13: a 900-icon theme in EFI/BOOT
-/// named to sort ahead of its drivers_x64, ext4 drivers in both rEFInd
-/// copies) put in pikaos4's dump: the drivers are listed, so --reformat
-/// /boot=xfs is refused for the ext4 driver; without them on the ESP
-/// at all the note stays.
+/// named to sort ahead of its `drivers_x64`, ext4 drivers in both rEFInd
+/// copies): the drivers are listed all the same, so --reformat /boot=xfs is
+/// refused; without them on the ESP at all the note stays.
 #[test]
-fn refind_reformat_of_a_large_theme_esp_dump() {
-    use crate::testutil::Tree;
-    let j = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/corpus/pikaos4/src.json"
-    ))
-    .unwrap();
+fn a_large_themes_esp_dump_lists_its_drivers() {
+    // autorewritten
     for drivers in [true, false] {
         let t = Tree::new("refind-d2b");
-        for d in ["/esp/EFI/BOOT", "/esp/EFI/refind"] {
-            t.file(&format!("{d}/refind.conf"), "timeout 5\n");
+        for dir in ["/esp/EFI/BOOT", "/esp/EFI/refind"] {
+            t.file(&format!("{dir}/refind.conf"), "timeout 5\n");
             if drivers {
-                t.file(&format!("{d}/drivers_x64/ext4_x64.efi"), vec![4u8; 40]);
+                t.file(&format!("{dir}/drivers_x64/ext4_x64.efi"), vec![4u8; 40]);
             }
         }
         t.file("/esp/EFI/BOOT/BOOTX64.EFI", vec![1u8; 30])
@@ -352,46 +289,136 @@ fn refind_reformat_of_a_large_theme_esp_dump() {
         for i in 0..900 {
             t.file(&format!("/esp/EFI/BOOT/0big/icons/os_{i:04}.png"), "i");
         }
-        let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), false);
-        let inv = crate::boot::esp_inventory(&s, "/esp");
-        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
-        let mut v = crate::json::parse(&j).unwrap();
-        *v.at_mut(&["boot", "esps", "0", "contents"]).unwrap() = inv;
-        let r = crate::load::reformat::work_out(&v, &[("/boot".into(), "xfs".into())]);
-        let refused = r.problems.iter().any(|p| {
-            p.fields
-                .iter()
-                .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
-        });
-        assert_eq!(refused, drivers, "{:?} {:?}", r.problems, r.notes);
-        if !drivers {
-            assert!(r.notes.iter().any(|n| {
-                n.text
-                    .contains("the ESP has no ext4 driver and no xfs driver")
-            }));
+        let runner = Box::new(crate::sys::FakeRunner::default());
+        let sys = crate::sys::Sys::new(t.root(), runner, false);
+        let inventory = crate::boot::esp_inventory(&sys, "/esp");
+        let truncated = inventory.get("truncated").and_then(Value::as_bool);
+        assert_eq!(truncated, Some(true));
+
+        let mut v = pikaos();
+        set(&mut v, "boot.esps.0.contents", inventory);
+        let r = reformat(&v, "/boot", "xfs");
+        if drivers {
+            refused(&r, "drivers");
+        } else {
+            assert_noted(&r, NO_DRIVER, "no drivers");
         }
     }
 }
 
-/// r2fields-1: the default saved in systemd-boot's menu (`bootctl
-/// set-default`: LoaderEntryDefault, in NVRAM alone) is written again by the
-/// generic systemd-boot arm, or load says it isn't.
+// Guix's own grub.cfg and generations name the root (docs/design/guix.md): one
+// that the layout doesn't make would leave GRUB or the initrd without it.
+
+/// The problems of the plan of GUEST, a Guix, with the text at PATH in its
+/// boot.store made NAMED.
+fn guix_problems(guest: &str, path: &str, named: &str) -> Vec<String> {
+    let mut v = corpus(guest);
+    assert_empty!(built_from(&v, &[]).problems, "{guest}");
+    let path = format!("boot.store.{path}");
+    at_mut(&mut v, &path);
+    set(&mut v, &path, named);
+    built_from(&v, &[]).problems
+}
+
 #[test]
-#[ignore = "r2fields-1: systemd-boot's saved default is lost unsaid"]
-fn audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently() {
-    let mut v = corpus_dump("endeavouros");
-    v.at_mut(&["boot", "efi", "loader_interface"])
-        .unwrap()
-        .put("loader_entry_default", "arch-lts.conf");
-    let b = built_pairs(&v.compact(), &[("vda", "sdq")]);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    // The generic systemd-boot arm.
-    let boot = text(b.stage(Stage::Boot));
-    assert!(boot.contains("bootctl install --no-variables\n"), "{boot}");
-    let names = |m: &str| m.contains("arch-lts.conf") || m.contains("LoaderEntryDefault");
-    assert!(
-        names(&every_step(&b)) || told(&b, names),
-        "the saved default arch-lts.conf is neither set nor spoken of: notes {:?}\n{boot}",
-        b.notes
+fn a_guix_that_names_a_root_the_layout_doesnt_make_is_refused() {
+    // autorewritten
+    let cfg = "/boot/grub/grub.cfg";
+    let grub_cant = "which no file system in the layout has; the restored GRUB couldn't find it";
+    let no_root = "which no file system in the layout has as its UUID or label;";
+    let initrd_cant = "initrd couldn't find its root";
+    let device_cant = format!("which no file system in the layout has; its {initrd_cant}");
+    for (guest, path, named, refused) in [
+        (
+            "guix15",
+            "grub_cfg.searches.0.value",
+            "dead",
+            format!("{cfg} searches --fs-uuid dead, {grub_cant}"),
+        ),
+        (
+            "guix15-bios",
+            "grub_cfg.searches.0.value",
+            "dead",
+            format!("{cfg} searches --label dead, {grub_cant}"),
+        ),
+        (
+            "guix15",
+            "grub_cfg.roots.0",
+            "dead",
+            format!("{cfg} boots with root dead, {no_root} the restored {initrd_cant}"),
+        ),
+        (
+            "guix15",
+            "generations.0.kernel_arguments.0",
+            "root=dead",
+            format!("generation 1 boots with root dead, {no_root} its {initrd_cant}"),
+        ),
+        (
+            "guix15",
+            "generations.0.root_device.value",
+            "dead",
+            format!("generation 1's root device is UUID dead, {device_cant}"),
+        ),
+        (
+            "guix15-bios",
+            "generations.0.root_device.value",
+            "dead",
+            format!("generation 1's root device is the label dead, {device_cant}"),
+        ),
+    ] {
+        let problems = guix_problems(guest, path, named);
+        assert_eq!(
+            problems,
+            [format!("Guix System: {refused}")],
+            "{guest} {path}"
+        );
+    }
+}
+
+/// GRUB's `search --file`, a /dev path, and a UUID in capitals.
+#[test]
+fn a_guix_that_names_its_root_another_way_is_fine() {
+    // autorewritten
+    let uuid = "BC000000-0000-4000-8000-000000000006";
+    for (guest, path, named) in [
+        ("guix15-luks", "grub_cfg.searches.0.value", "/anything"),
+        ("guix15", "grub_cfg.searches.0.value", uuid),
+        ("guix15", "grub_cfg.roots.0", uuid),
+        ("guix15", "grub_cfg.roots.0", "/dev/vda2"),
+        ("guix15", "generations.0.root_device.value", uuid),
+        (
+            "guix15",
+            "generations.0.kernel_arguments.0",
+            "root=/dev/vda2",
+        ),
+    ] {
+        assert_empty!(guix_problems(guest, path, named), "{guest} {path} {named}");
+    }
+}
+
+// Solus: clr-boot-manager's ESP, mounted at /boot.
+
+#[test]
+fn a_solus_without_its_esp_is_refused() {
+    // autorewritten
+    let solus = corpus_json("solus49");
+    let elsewhere = swapped(
+        &solus,
+        r#""mounted_at": "/boot""#,
+        r#""mounted_at": "/efi""#,
     );
+    // Neither on the ESP nor in its boot entry.
+    let without_shim = renamed_all(&solus, &[("bootloaderx64.efi", "other.efi")]);
+    for (dump, refused) in [
+        (
+            elsewhere,
+            "Solus: no ESP was mounted at /boot when the dump was made, so the restore has nowhere to put the kernels and the loader",
+        ),
+        (
+            without_shim,
+            "Solus: no ESP in the dump holds clr-boot-manager's shim, EFI/com.solus-project/bootloaderx64.efi, so there's nothing to boot",
+        ),
+    ] {
+        assert_one_is!(built_from(&dump, &[]).problems, refused);
+    }
 }

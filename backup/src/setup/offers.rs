@@ -1,5 +1,6 @@
-//! What setup offers from the dump: the keyboards (Setup step 6) and the
-//! LUKS volumes' keyslots (step 8, decision 11).  Pure, over the layout.
+//! What setup offers and says from the dump: the keyboards (Setup step 6), the
+//! LUKS volumes' keyslots (step 8, decision 11), and the notes on an encrypted
+//! backup drive.  Pure, over the layout.
 
 use crate::config::Keyboard;
 use bko_holt::json::Value;
@@ -221,48 +222,58 @@ fn luks_line(vol: &Luks) -> String {
 /// rescue stick, which has no key file, TPM or security key of this
 /// machine's.
 pub fn drive_luks_lines(full: &Value, uuid: &str) -> Vec<String> {
+    // autorewritten
     let vol = luks(full)
         .into_iter()
         .find(|v| v.uuid.eq_ignore_ascii_case(uuid));
-    let at = vol
-        .as_ref()
-        .map_or_else(|| format!("UUID {uuid}"), |v| format!("/dev/{}", v.name));
-    // Every keyslot known, and held by a token (none known: it can't be told).
-    if let Some(v) = vol
-        .as_ref()
-        .filter(|v| v.usable.is_empty() && !v.machine.is_empty())
-    {
-        let held: BTreeSet<&str> = v.machine.iter().map(|(_, t)| t.as_str()).collect();
-        let held: Vec<&str> = held.into_iter().collect();
+    let at = match &vol {
+        Some(v) => format!("/dev/{}", v.name),
+        None => format!("UUID {uuid}"),
+    };
+    if let Some(held) = vol.as_ref().and_then(only_machine_keys) {
         return vec![format!(
-            "the backup drive is encrypted (LUKS, {at}) and no passphrase opens it, only keys the rescue stick can't use ({}): the stick couldn't open it, so a restore would be impossible: add a passphrase or recovery key (`systemd-cryptenroll --recovery-key`) and keep it",
-            held.join(", ")
+            "the backup drive is encrypted (LUKS, {at}) and no passphrase opens it, only keys the rescue stick can't use ({held}): the stick couldn't open it, so a restore would be impossible: add a passphrase or recovery key (`systemd-cryptenroll --recovery-key`) and keep it"
         )];
     }
-    let mut out = vec![format!(
+    let mut lines = vec![format!(
         "the backup drive is encrypted (LUKS, {at}): a restore needs its passphrase or recovery key, typed on the rescue stick; a key file or this machine's TPM can't open it there"
     )];
-    // crypttab's key file for it (OpenRC's dmcrypt entries alike); whether
-    // it is all that opens it can't be told.
-    let by_uuid = format!("UUID={uuid}");
-    let key = full
-        .arr_at(&["storage", "crypttab"])
-        .iter()
-        .chain(full.arr_at(&["storage", "dmcrypt", "entries"]))
-        .filter(|e| {
-            e.get_str("device")
-                .is_some_and(|d| d.eq_ignore_ascii_case(&by_uuid))
-                || vol
-                    .as_ref()
-                    .is_some_and(|v| e.get_str("resolves_to") == Some(v.name.as_str()))
-        })
-        .find_map(|e| e.get_str("key_file"));
-    if let Some(f) = key {
-        out.push(format!(
-            "this machine opens the backup drive with the key file {f}, which the rescue stick doesn't have: be sure you know a passphrase for it too, or add one (`cryptsetup luksAddKey`)"
+    // Whether the key file is all that opens it can't be told.
+    if let Some(file) = key_file(full, uuid, vol.as_ref()) {
+        lines.push(format!(
+            "this machine opens the backup drive with the key file {file}, which the rescue stick doesn't have: be sure you know a passphrase for it too, or add one (`cryptsetup luksAddKey`)"
         ));
     }
-    out
+    lines
+}
+
+/// The types of the tokens that hold VOL's keyslots, each once and sorted, if
+/// they hold every one.  None too if no keyslot is known: then it can't be
+/// told.
+fn only_machine_keys(vol: &Luks) -> Option<String> {
+    if !vol.usable.is_empty() || vol.machine.is_empty() {
+        return None;
+    }
+    let kinds: BTreeSet<&str> = vol.machine.iter().map(|(_, kind)| kind.as_str()).collect();
+    Some(kinds.into_iter().collect::<Vec<_>>().join(", "))
+}
+
+/// The key file that FULL's crypttab (or `OpenRC`'s dmcrypt, whose entries
+/// are alike) has for the LUKS container UUID: the first in an entry that
+/// names it by that UUID, or that resolves to VOL, its volume.
+fn key_file<'a>(full: &'a Value, uuid: &str, vol: Option<&Luks>) -> Option<&'a str> {
+    // autorewritten
+    let by_uuid = format!("UUID={uuid}");
+    let is_for_it = |entry: &Value| {
+        let device = entry.get_str("device");
+        device.is_some_and(|d| d.eq_ignore_ascii_case(&by_uuid))
+            || vol.is_some_and(|v| entry.get_str("resolves_to") == Some(v.name.as_str()))
+    };
+    full.arr_at(&["storage", "crypttab"])
+        .iter()
+        .chain(full.arr_at(&["storage", "dmcrypt", "entries"]))
+        .filter(|entry| is_for_it(entry))
+        .find_map(|entry| entry.get_str("key_file"))
 }
 
 #[cfg(test)]

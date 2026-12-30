@@ -98,8 +98,8 @@ pub(crate) const UKI_SIZES: &str = concat!(
 
 /// `sh -c BOOTCTL_KEEP_ETC sh TARGET`: `bootctl install --no-variables` in
 /// TARGET, with /etc/kernel/entry-token left as the source had it.  Its
-/// status is bootctl's, or 1 when the token or the mtime can't be kept
-/// (bootctl isn't run then) or the token can't be put back.
+/// status is bootctl's, or 1 when any other step fails: with a message, but
+/// for a token that can't be put back.
 ///
 /// bootctl writes the entry token to that file (systemd's bootctl-install.c,
 /// install_entry_token) whenever the token isn't the machine ID or the entry
@@ -109,43 +109,70 @@ pub(crate) const UKI_SIZES: &str = concat!(
 /// read from the file, or from /usr/lib/kernel's, is written again,
 /// atomically, as a new inode.
 ///
-/// So the source's file is kept by a hard link and renamed back: its inode,
-/// mode, owner, times and xattrs stay.  A file the source lacked is removed,
-/// and so is an /etc/kernel that bootctl made.  The directory that changes
-/// (/etc/kernel, or /etc without one) gets its mtime back.
+/// So the source's file is kept by a hard link, `.bko-entry-token`, and
+/// renamed back: its inode, mode, owner, times and xattrs stay.  A file the
+/// source lacked is removed, and so is an /etc/kernel that bootctl made.  The
+/// directory that changes (/etc/kernel, or /etc without one) gets its mtime
+/// back.
 ///
-/// A step stopped while bootctl runs (there is no trap) or by a power cut
-/// can be run again (audit mut-8).  The directory's mtime is kept in the
-/// directory itself, by the file `.bko-entry-token.ref`, which is put there
-/// after the link and taken away last.  So where a .ref is found, the link
-/// beside /etc/kernel/entry-token (or its absence, for a source without the
-/// file) and the .ref's mtime are the source's, kept by the first run, and
-/// nothing is kept anew.  One case isn't covered: the source's file is back
-/// and the link gone, but the .ref is still there, by a stop just then or
-/// because the second `mktemp` or the `mv` after it failed.  A run again finds
-/// no link then, takes the file for bootctl's and removes it.
+/// A step that was stopped anywhere, by a kill (there is no trap) or a power
+/// cut, or that failed before the token was to be put back can be run again
+/// (audit mut-8).  What the source had
+/// stands in a symlink in the directory that changes,
+/// `.bko-entry-token.ref`, made in one step before anything is changed and
+/// removed when all is back.  Its text is "HAD MTIME": HAD is 1 if the source
+/// has a token, else 0, and MTIME is the directory's.  A run that finds it
+/// goes by it.  With HAD 1 the hard link is the source's token; without the
+/// link, the token itself is (not linked yet, or already back).  With HAD 0 a
+/// token there is bootctl's.
+///
+/// - A hard link without a .ref is a leftover, and is removed.  An older
+///   bko-holt that couldn't put the token back may have left the source's
+///   there, which can't be told from a stale one.
+/// - A .ref that is a file is an older bko-holt's, with the mtime as its own
+///   and no HAD.  In /etc it says that the source had no /etc/kernel.  In
+///   /etc/kernel, a token without a hard link may be anyone's: the step fails
+///   and changes nothing.
+/// - The mtime is lost by a stop between the last two steps, the .ref's
+///   removal and the `touch`, or between a leftover's removal and the .ref.
 pub(crate) const BOOTCTL_KEEP_ETC: &str = concat!(
     // f: the token; k: the link that keeps the source's; p: the directory
-    // whose mtime is kept, in p/n.
+    // whose mtime (m) is kept, in p/n; h: HAD.
     "t=$1; d=$t/etc/kernel; f=$d/entry-token; ",
     "k=$d/.bko-entry-token; n=.bko-entry-token.ref; ",
+    r#"is() { [ -e "$1" ] || [ -L "$1" ]; }; "#,
+    r#"fail() { echo "gentoo: $1" >&2; exit 1; }; "#,
     // Where an earlier run left its .ref, that directory is p.
-    r#"if [ -e "$d/$n" ]; then p=$d; elif [ -e "$t/etc/$n" ]; then p=$t/etc; else "#,
-    // The first run: keep the mtime, then the file, then put the .ref there.
-    // It is made in /tmp: a new file in p would move the mtime to keep.
-    r#"p=$d; [ -d "$d" ] || p=$t/etc; "#,
-    r#"ref=$(mktemp) || exit 1; touch -r "$p" "$ref" || { rm -f "$ref"; exit 1; }; "#,
-    r#"rm -f "$k"; if [ -e "$f" ] || [ -L "$f" ]; then ln "$f" "$k" || { rm -f "$ref"; exit 1; }; fi; "#,
-    r#"mv -f "$ref" "$p/$n" || { rm -f "$ref"; exit 1; }; fi; "#,
-    r#"had=0; [ ! -e "$k" ] && [ ! -L "$k" ] || had=1; "#,
+    r#"p=; if is "$d/$n"; then p=$d; elif is "$t/etc/$n"; then p=$t/etc; fi; "#,
+    // The first run.  /etc/kernel may be a link to a directory: `touch`
+    // sets the directory's mtime, so that is the one to read.
+    r#"if [ -z "$p" ]; then p=$d; [ -d "$d" ] || p=$t/etc; h=0; ! is "$f" || h=1; "#,
+    r#"m=$(stat -L -c %.9Y "$p") || fail "the mtime of $p can't be read"; "#,
+    r#"! is "$k" || rm -f "$k" || fail "$k, a leftover, can't be removed"; "#,
+    r#"ln -s "$h $m" "$p/$n" || fail "$p/$n can't be made"; "#,
+    r#"elif [ -L "$p/$n" ]; then "#,
+    r#"m=$(readlink "$p/$n") || fail "$p/$n can't be read"; h=${m%% *}; m=${m#* }; "#,
+    // An older bko-holt's.
+    r#"else m=$(stat -c %.9Y "$p/$n") || fail "the mtime of $p/$n can't be read"; "#,
+    r#"h=0; if is "$k"; then h=1; elif [ "$p" = "$d" ] && is "$f"; then "#,
+    r#"fail "$f may be the source's or bootctl's: an older bko-holt's run stopped here and left $p/$n, "#,
+    r#"which doesn't say; remove that file if the token is right, or both if the source had none"; fi; fi; "#,
+    r#"case $h in 0 | 1) ;; *) fail "$p/$n isn't one that bko-holt made" ;; esac; "#,
+    r#"if [ "$h" = 1 ] && ! is "$k"; then is "$f" || fail "$f, which the source had, is gone"; "#,
+    r#"ln "$f" "$k" || fail "$f can't be kept by a link"; fi; "#,
     r#"chroot "$t" bootctl install --no-variables; r=$?; "#,
+    r#"if [ "$h" = 1 ]; then "#,
     // If bootctl wrote nothing, both names are one file, and rename(2) would
     // keep both: only the link goes.
-    r#"if [ "$had" = 1 ]; then "#,
     r#"if [ "$f" -ef "$k" ]; then rm -f "$k"; else mv -f "$k" "$f" || r=1; fi; "#,
-    r#"else rm -f "$f"; [ "$p" = "$d" ] || rmdir "$d" 2>/dev/null; fi; "#,
+    r#"else rm -f "$f" || fail "$f, which the source hadn't, can't be removed"; "#,
+    // An /etc/kernel in which bootctl made more than the token stays.
+    r#"[ "$p" = "$d" ] || [ ! -d "$d" ] || rmdir --ignore-fail-on-non-empty "$d" || "#,
+    r#"fail "$d, which the source hadn't, can't be removed"; fi; "#,
     // The .ref leaves the directory before the mtime is put back.
-    r#"ref=$(mktemp) && mv -f "$p/$n" "$ref" && touch -r "$ref" "$p"; rm -f "$ref"; exit "$r""#,
+    r#"rm -f "$p/$n" || fail "$p/$n can't be removed"; "#,
+    r#"touch -d "@$m" "$p" || { ln -s "$h $m" "$p/$n"; fail "the mtime of $p can't be put back"; }; "#,
+    r#"exit "$r""#,
 );
 
 impl Builder<'_> {
@@ -658,9 +685,10 @@ mod tests {
     use crate::load::target::Mapping;
     use crate::load::{Parsed, Stage, parse_args};
     use crate::testutil::{TempDir, executable};
-    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
     use std::time::{Duration, SystemTime};
 
     const TARGET: &str = "/mnt/t";
@@ -865,16 +893,18 @@ mod tests {
     }
 
     impl Bench {
-        /// `tools` do what the real ones do, but the call that `$FAIL` names
-        /// (`mv:2`, the second mv) fails.  chroot runs `$BOOTCTL` instead,
-        /// on the target `$t`.
+        /// `tools` do what the real ones do, but their `$FAIL`th call in all
+        /// fails instead.  chroot runs `$BOOTCTL`, on the target `$t`.  For
+        /// `stopped`, the `$STOP`th call says so when it is done and waits.
         fn new(tools: &[&str]) -> Self {
             // autorewritten
             const STAND_IN: &str = r#"#!/bin/sh
                 log=${0%/*}/../log; name=${0##*/}; echo "$name $*" >>"$log"; PATH=/usr/bin:/bin
-                [ "$FAIL" != "$name:$(grep -c "^$name " "$log")" ] || exit 9
-                [ "$name" = chroot ] || exec "$name" "$@"
-                t=$1; eval "$BOOTCTL""#;
+                n=0; while read -r _; do n=$((n + 1)); done <"$log"
+                stop() { [ "$1" != "$STOP" ] || { echo stopped >&2; read -r _; exit; }; }
+                [ "$n" != 1 ] || stop 0; [ "$FAIL" != "$n" ] || exit 9
+                if [ "$name" = chroot ]; then t=$1; (eval "$BOOTCTL"); else "$name" "$@"; fi
+                s=$?; stop "$n"; exit "$s""#;
             let dir = TempDir::new("load-gentoo-bls");
             let bin = dir.path().join("bin");
             for d in ["bin", "a tmp", "the target/etc"] {
@@ -896,19 +926,47 @@ mod tests {
             self.target().join("etc").join(name)
         }
 
-        fn sh(&self, script: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
-            // autorewritten
-            Command::new("sh")
-                .args(["-c", script, "sh"])
+        fn command(&self, script: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", script, "sh"])
                 .args(args)
                 .env(
                     "PATH",
                     format!("{}/bin:/usr/bin:/bin", self.dir.path().display()),
                 )
                 .env("TMPDIR", self.dir.path().join("a tmp"))
-                .envs(env.iter().copied())
-                .output()
-                .unwrap()
+                .envs(env.iter().copied());
+            sh
+        }
+
+        fn sh(&self, script: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+            // autorewritten
+            self.command(script, args, env).output().unwrap()
+        }
+
+        /// `sh`, killed (SIGKILL) when the stand-ins' call `stop` of this run
+        /// is done (0: before the first); false if it ended without one.
+        fn stopped(&self, stop: usize, script: &str, args: &[&str], env: &[(&str, &str)]) -> bool {
+            let _ = std::fs::remove_file(self.dir.path().join("log"));
+            let mut sh = self
+                .command(script, args, env)
+                .env("STOP", stop.to_string())
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stderr = BufReader::new(sh.stderr.take().unwrap());
+            let mut said = String::new();
+            stderr.read_line(&mut said).unwrap();
+            let stopped = said == "stopped\n";
+            if stopped {
+                sh.kill().unwrap();
+            }
+            // This closes its stdin, for which the stand-in waits.
+            sh.wait().unwrap();
+            // To the end: until the stand-in is gone too.
+            stderr.read_to_string(&mut said).unwrap();
+            stopped
         }
 
         /// The stand-ins' calls, one a line, the target as T and any file of
@@ -984,7 +1042,10 @@ mod tests {
     /// A target whose /etc has `items` (as `listing` says them).
     fn keep_bench(items: &[&str]) -> Bench {
         // autorewritten
-        let b = Bench::new(&["chroot", "ln", "mktemp", "mv", "rmdir", "touch"]);
+        let tools = [
+            "chroot", "ln", "mktemp", "mv", "readlink", "rm", "rmdir", "stat", "touch",
+        ];
+        let b = Bench::new(&tools);
         for item in items {
             if let Some((name, text)) = item.split_once(": ") {
                 std::fs::write(b.etc(name), text).unwrap();
@@ -1004,15 +1065,26 @@ mod tests {
     }
 
     /// Runs `BOOTCTL_KEEP_ETC` there: its status, the mtimes of /etc and
-    /// /etc/kernel, and what /etc has then.
-    fn keep(b: &Bench, bootctl: &str, fail: &str) -> (i32, [&'static str; 2], Vec<String>) {
+    /// /etc/kernel, what /etc has then, and what it said.
+    fn keep_said(b: &Bench, bootctl: &str, fail: &str) -> (Kept, String) {
         let target = b.target();
         let env = [("BOOTCTL", bootctl), ("FAIL", fail)];
         let out = b.sh(BOOTCTL_KEEP_ETC, &[target.to_str().unwrap()], &env);
-        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
         assert_eq!(listing(&b.dir.path().join("a tmp")), [""; 0], "{out:?}");
         let mtimes = ["", "kernel"].map(|dir| mtime(&b.etc(dir)));
-        (out.status.code().unwrap(), mtimes, listing(&b.etc("")))
+        let kept = (out.status.code().unwrap(), mtimes, listing(&b.etc("")));
+        let said = String::from_utf8(out.stderr).unwrap();
+        (kept, said.replace(target.to_str().unwrap(), "T"))
+    }
+
+    type Kept = (i32, [&'static str; 2], Vec<String>);
+
+    /// `keep_said` of a run that has nothing to say.
+    fn keep(b: &Bench, bootctl: &str) -> Kept {
+        let (kept, said) = keep_said(b, bootctl, "");
+        assert_eq!(said, "", "{:#?}", b.log());
+        kept
     }
 
     /// The source's entry token, or its absence, outlasts what bootctl
@@ -1064,7 +1136,7 @@ mod tests {
             (&STALE[..2], WRITES, 0, same, &["kernel/"]),
         ] {
             let b = keep_bench(before);
-            let got = keep(&b, bootctl, "");
+            let got = keep(&b, bootctl);
             let want = (
                 status,
                 mtimes,
@@ -1082,122 +1154,287 @@ mod tests {
             let b = keep_bench(&["kernel/", "kernel/entry-token: mine"]);
             let file = || std::fs::metadata(b.etc("kernel/entry-token")).unwrap();
             let inode = file().ino();
-            keep(&b, bootctl, "");
+            keep(&b, bootctl);
             assert_eq!((file().ino(), file().nlink()), (inode, 1), "{bootctl}");
         }
     }
 
+    /// Everything of the target's /etc: each name with its contents, inode,
+    /// links, mode and mtime, then the user xattrs; without the directories'
+    /// mtimes if `!mtimes`.
+    fn state(b: &Bench, mtimes: bool) -> Vec<String> {
+        let whole = |entry: String| {
+            let name = entry.split([':', ' ']).next().unwrap();
+            let m = std::fs::symlink_metadata(b.etc(name)).unwrap();
+            let time = (mtimes || !m.is_dir()).then(|| (m.mtime(), m.mtime_nsec()));
+            let links = if m.is_dir() { 0 } else { m.nlink() };
+            format!("{entry} {} {links} {:o} {time:?}", m.ino(), m.mode())
+        };
+        let names = [vec![".".to_string()], listing(&b.etc(""))].concat();
+        let mut all: Vec<String> = names.into_iter().map(whole).collect();
+        let xattrs = Command::new("getfattr")
+            .args(["-Rhd", "--absolute-names"])
+            .arg(b.etc(""))
+            .output();
+        // Nothing without the program.
+        all.extend(xattrs.map(|out| String::from_utf8(out.stdout).unwrap()));
+        all
+    }
+
+    /// `keep_bench` with a token of an odd mode and with an xattr (where the
+    /// file system has them).
+    fn odd_bench(items: &[&str]) -> Bench {
+        let b = keep_bench(items);
+        let token = b.etc("kernel/entry-token");
+        if token.is_file() && !token.is_symlink() {
+            let mode = std::fs::Permissions::from_mode(0o604);
+            std::fs::set_permissions(&token, mode).unwrap();
+            let _ = Command::new("setfattr")
+                .args(["-n", "user.bko", "-v", "x"])
+                .arg(&token)
+                .output();
+        }
+        b
+    }
+
+    /// The sources that the tests of a stop and of a failure start from.
+    const SOURCES: [&[&str]; 6] = [
+        &["kernel/", "kernel/cmdline: ro", "kernel/entry-token: mine"],
+        &[
+            "kernel/",
+            "kernel/cmdline: ro",
+            "kernel/entry-token -> cmdline",
+        ],
+        &["kernel/", "kernel/cmdline: ro"],
+        &["kernel/"],
+        &["real/", "real/entry-token: mine", "kernel -> real"],
+        &[],
+    ];
+
+    /// The source's `items`, the step killed at the calls `stops` of one run
+    /// after another, and then run to its end: all is as the source had it.
+    /// False if a run ended before its stop.
+    ///
+    /// One stop loses the directory's mtime: that between the last two steps,
+    /// when the .ref is gone and the mtime not yet put back.
+    fn outlasts(items: &[&str], bootctl: &str, stops: &[usize]) -> bool {
+        let b = odd_bench(items);
+        let source = [false, true].map(|mtimes| state(&b, mtimes));
+        let target = b.target();
+        let args = [target.to_str().unwrap()];
+        let mut mtime_kept = true;
+        let mut calls = Vec::new();
+        for stop in stops {
+            if !b.stopped(*stop, BOOTCTL_KEEP_ETC, &args, &[("BOOTCTL", bootctl)]) {
+                return false;
+            }
+            calls.push(b.log());
+            let last = b.log().pop().unwrap();
+            let no_ref = last.starts_with("rm ") && last.ends_with("-token.ref");
+            mtime_kept &= *stop == 0 || !no_ref;
+        }
+        let ((status, ..), said) = keep_said(&b, bootctl, "");
+        let of_bootctl = if bootctl.ends_with("exit 4") { 4 } else { 0 };
+        assert_eq!((status, &*said), (of_bootctl, ""), "{calls:#?}");
+        assert_eq!(
+            state(&b, mtime_kept),
+            source[usize::from(mtime_kept)],
+            "{bootctl}, stopped after {calls:#?}"
+        );
+        true
+    }
+
+    /// Killed after any of its commands, or before the first, the step run
+    /// again leaves the source's token, the same file, or none.
+    #[test]
+    fn bootctl_stopped_anywhere() {
+        let write_and_fail = format!("{WRITES}; exit 4");
+        // bootctl may also have made only the directory when it stops.
+        let bootctls = [WRITES, "", &write_and_fail, r#"mkdir -p "$t/etc/kernel""#];
+        each_at_once(&SOURCES, |items| {
+            for bootctl in bootctls {
+                let stops = (0..).take_while(|stop| outlasts(items, bootctl, &[*stop]));
+                assert!(stops.count() >= 6, "{items:?} {bootctl}");
+            }
+        });
+    }
+
+    /// The second run killed anywhere too, and then a third.
+    #[test]
+    fn bootctl_stopped_twice() {
+        each_at_once(&[SOURCES[0], &[]], |items| {
+            for first in (0..).take_while(|first| outlasts(items, WRITES, &[*first])) {
+                let both = |second: &usize| outlasts(items, WRITES, &[first, *second]);
+                assert!((0..100).take_while(both).count() >= 6, "{items:?} {first}");
+            }
+        });
+    }
+
+    /// `test` of every source, each in a thread of its own.
+    fn each_at_once(sources: &[&[&str]], test: impl Fn(&[&str]) + Sync) {
+        std::thread::scope(|threads| {
+            for items in sources {
+                threads.spawn(|| test(items));
+            }
+        });
+    }
+
     /// Run again after a stop: what the first run kept is the source's, not
-    /// what is there now, and /etc/kernel's .ref counts before /etc's.
+    /// what is there now, and /etc/kernel's .ref counts before /etc's.  A
+    /// .ref that is a file is an older bko-holt's, with the mtime as its own.
     #[test]
     fn bootctl_keeps_nothing_anew_after_a_stop() {
         // autorewritten
         const LINK: &str = "kernel/.bko-entry-token: mine";
         const NEW: &str = "kernel/entry-token: new";
         const MINE: &str = "kernel/entry-token: mine";
-        const KERNEL_REF: &str = "kernel/.bko-entry-token.ref: ";
-        const ETC_REF: &str = ".bko-entry-token.ref: ";
+        const HAD: &str = "kernel/.bko-entry-token.ref -> 1 1500000000.000000000";
+        const HAD_NONE: &str = "kernel/.bko-entry-token.ref -> 0 1500000000.000000000";
+        const IN_ETC: &str = ".bko-entry-token.ref -> 0 1500000000.000000000";
+        const KERNEL_FILE: &str = "kernel/.bko-entry-token.ref: ";
+        const ETC_FILE: &str = ".bko-entry-token.ref: ";
         let to_gone = [
             "kernel/.bko-entry-token -> gone",
             "kernel/entry-token -> gone",
         ];
         let (in_kernel, in_etc) = (["old", "kept"], ["kept", "-"]);
+        let mine = &["kernel/", MINE][..];
         for (before, mtimes, after) in [
+            (&["kernel/", LINK, HAD, NEW][..], in_kernel, mine),
+            (&["kernel/", LINK, HAD], in_kernel, mine),
+            (&["kernel/", HAD, MINE], in_kernel, mine),
+            (&["kernel/", HAD_NONE, NEW], in_kernel, &["kernel/"]),
+            (&["kernel/", HAD_NONE], in_kernel, &["kernel/"]),
+            (&[IN_ETC, "kernel/", NEW], in_etc, &[]),
+            (&[IN_ETC], in_etc, &[]),
             (
-                &["kernel/", LINK, KERNEL_REF, NEW][..],
+                &[ETC_FILE, "kernel/", HAD, MINE],
                 in_kernel,
-                &["kernel/", MINE][..],
+                &[ETC_FILE, "kernel/", MINE],
             ),
+            // The older bko-holt's.
+            (&["kernel/", LINK, KERNEL_FILE, NEW], in_kernel, mine),
+            (&["kernel/", LINK, KERNEL_FILE], in_kernel, mine),
             (
-                &["kernel/", LINK, KERNEL_REF],
-                in_kernel,
-                &["kernel/", MINE],
-            ),
-            (
-                &["kernel/", to_gone[0], KERNEL_REF, NEW],
+                &["kernel/", to_gone[0], KERNEL_FILE, NEW],
                 in_kernel,
                 &["kernel/", to_gone[1]],
             ),
-            (&["kernel/", KERNEL_REF, NEW], in_kernel, &["kernel/"]),
-            (&[ETC_REF, "kernel/", NEW], in_etc, &[]),
-            (&[ETC_REF], in_etc, &[]),
-            (
-                &[ETC_REF, "kernel/", KERNEL_REF, NEW],
-                in_kernel,
-                &[ETC_REF, "kernel/"],
-            ),
+            (&["kernel/", KERNEL_FILE], in_kernel, &["kernel/"]),
+            (&[ETC_FILE, "kernel/", NEW], in_etc, &[]),
+            (&[ETC_FILE], in_etc, &[]),
         ] {
             let b = keep_bench(before);
             let want = (0, mtimes, after.iter().map(ToString::to_string).collect());
-            assert_eq!(keep(&b, WRITES, ""), want, "{before:?} {:#?}", b.log());
+            assert_eq!(keep(&b, WRITES), want, "{before:?} {:#?}", b.log());
         }
     }
 
-    /// The .ref is there only once the link is, so that a run again finds
-    /// both or starts anew, and it goes last.
+    /// Where a .ref doesn't say whose the token is, nothing is touched.
+    #[test]
+    fn bootctl_ref_that_says_too_little() {
+        const NEW: &str = "kernel/entry-token: new";
+        let unclear = "gentoo: T/etc/kernel/entry-token may be the source's or bootctl's: an older bko-holt's run stopped here and left T/etc/kernel/.bko-entry-token.ref, which doesn't say; remove that file if the token is right, or both if the source had none\n";
+        let gone = "gentoo: T/etc/kernel/entry-token, which the source had, is gone\n";
+        let odd = "gentoo: T/etc/kernel/.bko-entry-token.ref isn't one that bko-holt made\n";
+        for (before, says) in [
+            (
+                &["kernel/", "kernel/.bko-entry-token.ref: ", NEW][..],
+                unclear,
+            ),
+            (
+                &["kernel/", "kernel/.bko-entry-token.ref -> 1 1500000000.0"],
+                gone,
+            ),
+            (&["kernel/", "kernel/.bko-entry-token.ref -> x", NEW], odd),
+            (&["kernel/", "kernel/.bko-entry-token.ref -> 2 1", NEW], odd),
+        ] {
+            let b = keep_bench(before);
+            let source = state(&b, true);
+            let ((status, ..), said) = keep_said(&b, WRITES, "");
+            assert_eq!((status, &*said), (1, says), "{before:?}");
+            assert_eq!(state(&b, true), source, "{before:?}");
+        }
+    }
+
+    /// The .ref is there before anything is changed, and goes last.
     #[test]
     fn bootctl_steps_in_order() {
         // autorewritten
         let calls = |items: &[&str]| {
             let b = keep_bench(items);
-            keep(&b, WRITES, "");
+            keep(&b, WRITES);
             b.log()
         };
         let own = [
-            "mktemp",
-            "touch -r T/etc/kernel TMP",
+            "stat -L -c %.9Y T/etc/kernel",
+            "ln -s 1 1600000000.000000000 T/etc/kernel/.bko-entry-token.ref",
             "ln T/etc/kernel/entry-token T/etc/kernel/.bko-entry-token",
-            "mv -f TMP T/etc/kernel/.bko-entry-token.ref",
             "chroot T bootctl install --no-variables",
             "mv -f T/etc/kernel/.bko-entry-token T/etc/kernel/entry-token",
-            "mktemp",
-            "mv -f T/etc/kernel/.bko-entry-token.ref TMP",
-            "touch -r TMP T/etc/kernel",
+            "rm -f T/etc/kernel/.bko-entry-token.ref",
+            "touch -d @1600000000.000000000 T/etc/kernel",
         ];
         assert_eq!(calls(&["kernel/", "kernel/entry-token: mine"]), own);
-        let lacking = [&own[..2], &own[3..5], &own[6..]].concat();
-        assert_eq!(calls(&["kernel/"]), lacking);
         let no_directory = [
-            "mktemp",
-            "touch -r T/etc TMP",
-            "mv -f TMP T/etc/.bko-entry-token.ref",
+            "stat -L -c %.9Y T/etc",
+            "ln -s 0 1600000000.000000000 T/etc/.bko-entry-token.ref",
             "chroot T bootctl install --no-variables",
-            "rmdir T/etc/kernel",
-            "mktemp",
-            "mv -f T/etc/.bko-entry-token.ref TMP",
-            "touch -r TMP T/etc",
+            "rm -f T/etc/kernel/entry-token",
+            "rmdir --ignore-fail-on-non-empty T/etc/kernel",
+            "rm -f T/etc/.bko-entry-token.ref",
+            "touch -d @1600000000.000000000 T/etc",
         ];
         assert_eq!(calls(&[]), no_directory);
+        let lacking = [
+            "stat -L -c %.9Y T/etc/kernel",
+            "ln -s 0 1600000000.000000000 T/etc/kernel/.bko-entry-token.ref",
+            "chroot T bootctl install --no-variables",
+            "rm -f T/etc/kernel/entry-token",
+            "rm -f T/etc/kernel/.bko-entry-token.ref",
+            "touch -d @1600000000.000000000 T/etc/kernel",
+        ];
+        assert_eq!(calls(&["kernel/"]), lacking);
     }
 
-    /// What can't be kept stops the step before bootctl; what can't be put
-    /// back fails it, but for the mtime.
+    /// Whichever command fails, the step says so and fails, with the source's
+    /// token still there under one of its names, and run again it leaves
+    /// everything as the source had it.
     #[test]
     fn bootctl_failures() {
         // autorewritten
-        const LINK: &str = "kernel/.bko-entry-token: mine";
-        const REF: &str = "kernel/.bko-entry-token.ref: ";
-        const MINE: &str = "kernel/entry-token: mine";
-        for (fail, status, calls, after) in [
-            ("mktemp:1", 1, 1, &["kernel/", MINE][..]),
-            ("touch:1", 1, 2, &["kernel/", MINE]),
-            ("ln:1", 1, 3, &["kernel/", MINE]),
-            ("mv:1", 1, 4, &["kernel/", LINK, MINE]),
-            ("mv:2", 1, 9, &["kernel/", LINK, "kernel/entry-token: new"]),
-            ("mktemp:2", 0, 7, &["kernel/", REF, MINE]),
-            ("mv:3", 0, 8, &["kernel/", REF, MINE]),
-            ("touch:2", 0, 9, &["kernel/", MINE]),
-        ] {
-            let b = keep_bench(&["kernel/", MINE]);
-            let (got, _, left) = keep(&b, WRITES, fail);
-            assert_eq!(
-                (got, b.log().len()),
-                (status, calls),
-                "{fail} {:#?}",
-                b.log()
-            );
-            assert_eq!(left, after, "{fail}");
-        }
+        each_at_once(&SOURCES, |items| {
+            for fail in 1.. {
+                let b = odd_bench(items);
+                let source = state(&b, true);
+                let inode = |name: &str| {
+                    let found = std::fs::symlink_metadata(b.etc(name));
+                    found.map(|m| m.ino()).ok()
+                };
+                let token = inode("kernel/entry-token");
+                let ((status, ..), said) = keep_said(&b, WRITES, &fail.to_string());
+                let calls = b.log();
+                if calls.len() < fail {
+                    assert!(fail > 6, "{calls:#?}");
+                    break;
+                }
+                if calls[fail - 1].starts_with("mv ") {
+                    assert_eq!((status, &*said), (1, ""), "{calls:#?}");
+                    continue;
+                }
+                if calls[fail - 1].starts_with("chroot ") {
+                    assert_eq!((status, &*said), (9, ""), "{calls:#?}");
+                } else {
+                    assert_eq!(status, 1, "{calls:#?}");
+                    assert!(said.starts_with("gentoo: "), "{said} {calls:#?}");
+                    let names = ["kernel/entry-token", "kernel/.bko-entry-token"].map(inode);
+                    assert!(token.is_none() || names.contains(&token), "{calls:#?}");
+                }
+                std::fs::remove_file(b.dir.path().join("log")).unwrap();
+                assert_eq!(keep(&b, WRITES).0, 0, "{calls:#?}");
+                assert_eq!(state(&b, true), source, "{calls:#?}");
+            }
+        });
     }
 
     /// `UKI_SIZES` names every file that is missing or has another size, and

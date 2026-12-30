@@ -8,6 +8,7 @@
 
 use bko_holt::recovery::{self, Words};
 use bko_holt::{eprint, eprintln, print, println};
+use std::ffi::OsString;
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 
@@ -37,52 +38,46 @@ aren't a recovery key (or there's no random source), 2 for bad arguments.
 
 fn main() -> ExitCode {
     let code = command();
-    // Words that didn't get out aren't a new key.
+    // Words that didn't get out aren't a new key.  (Only a command that
+    // succeeds writes to standard output: no other status is lost here.)
     if let Some(e) = print::lost() {
         eprintln!("bko-recovery-words: standard output: {e}");
-        if code == ExitCode::SUCCESS {
-            return ExitCode::from(1);
-        }
+        return ExitCode::from(1);
     }
     code
 }
 
+/// Does what the arguments say, and gives the exit status for it.
 fn command() -> ExitCode {
+    // autorewritten
     // Not std::env::args(), whose panic would echo the argument.
-    let Ok(args) = std::env::args_os()
-        .skip(1)
-        .map(std::ffi::OsString::into_string)
-        .collect::<Result<Vec<String>, _>>()
-    else {
+    let args = std::env::args_os().skip(1).map(OsString::into_string);
+    let Ok(args) = args.collect::<Result<Vec<_>, _>>() else {
         return usage_error("an argument isn't UTF-8 text");
     };
-    match args.first().map(String::as_str) {
-        Some("new") if args.len() == 1 => new(),
-        Some("new" | "check")
-            if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) =>
-        {
+    let args_str: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args_str[..] {
+        ["-h" | "--help"] | ["new" | "check", "-h" | "--help", ..] => {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("check") => check(&args[1..]),
-        Some("-h" | "--help") if args.len() == 1 => {
-            print!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Some("-V" | "--version") if args.len() == 1 => {
+        ["-V" | "--version"] => {
             println!(
                 "bko-recovery-words (bko-holt {})",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
         }
-        Some("new") => usage_error("new takes no arguments"),
+        ["new"] => new(),
+        ["new", ..] => usage_error("new takes no arguments"),
+        ["check", ..] => check(&args[1..]),
+        [] => usage_error("say new or check"),
         // Not echoed: it may be the words, given without "check".
-        Some(_) => usage_error("unknown arguments: say new or check"),
-        None => usage_error("say new or check"),
+        _ => usage_error("unknown arguments: say new or check"),
     }
 }
 
+/// Says WHY the arguments are bad, then the usage; gives their exit status.
 fn usage_error(why: &str) -> ExitCode {
     eprint!("bko-recovery-words: {why}\n\n{USAGE}");
     ExitCode::from(2)

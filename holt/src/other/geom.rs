@@ -1081,62 +1081,75 @@ impl<'a> crate::load::commands::Builder<'a> {
     }
 }
 
-/// The driver a disk's name is of: "ada" of ada0; nvd is NVMe's nda.
+/// The driver a disk's name is of: "ada" of ada0; nvd is `NVMe`'s nda.
 fn driver(disk: &str) -> &str {
     match disk.trim_end_matches(|c: char| c.is_ascii_digit()) {
         "nvd" => "nda",
-        d => d,
+        name => name,
     }
+}
+
+/// Whether NAME, without its /dev/, is the disk DISK or something on it: ada1p2
+/// and ada1 are of ada1, ada10 isn't.
+fn is_of_disk(name: &str, disk: &str) -> bool {
+    name.strip_prefix(disk)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether FreeBSD's rc(8) stops in single-user mode where E, a line of fstab,
+/// can't be mounted.
+fn start_needs(e: &Value) -> bool {
+    !has_option(e, "noauto") && !has_option(e, "failok")
 }
 
 /// `load`'s warning of the lines of FSTAB that name a partition by a disk of
 /// another driver than the new one's (PAIRS, source and target): /dev/ada0p2
 /// on what is nda0 now.  FreeBSD's installer writes such lines, and nothing
-/// finds the root by them after a change from SATA to NVMe.
+/// finds the root by them after a change from SATA to `NVMe`.
 pub(super) fn renamed_disks(fstab: &[Value], pairs: &[(String, String)]) -> Option<String> {
-    let other = |e: &Value| -> Option<(String, String, String)> {
-        let (file, spec, on) = (
-            e.get_str("file")?,
-            e.get_str("spec")?,
-            e.get_str("resolves_to")?,
-        );
-        let (old, new) = pairs.iter().find(|(old, new)| {
-            let rest = on.strip_prefix(old.as_str());
-            rest.is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
-                && driver(old) != driver(new.trim_start_matches("/dev/"))
-        })?;
-        let name = spec.strip_prefix("/dev/")?;
-        // (By the disk's own name, or its other one, /dev/nvd0 for nda0.)
-        let of_old = |n: &str| {
-            n.strip_prefix(old.as_str())
-                .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_digit()))
-        };
-        let by_disk = of_old(name) || super::freebsd::own_name(name).is_some_and(|n| of_old(&n));
-        let starts = !has_option(e, "noauto") && !has_option(e, "failok");
-        let new = new.trim_start_matches("/dev/").to_string();
-        (by_disk && starts && file.starts_with('/')).then(|| (file.to_string(), old.clone(), new))
-    };
-    let all: Vec<_> = fstab.iter().filter_map(other).collect();
-    let (_, old, new) = all.first()?;
-    let files: Vec<String> = all.iter().map(|(f, ..)| f.clone()).collect();
+    // autorewritten
+    let lines: Vec<_> = fstab.iter().filter_map(|e| renamed(e, pairs)).collect();
+    // (Of several such disks, the first line's is named.)
+    let (_, old, new) = lines.first()?;
+    let files: Vec<String> = lines.iter().map(|(file, ..)| (*file).to_string()).collect();
     let stop = if files.iter().any(|f| f == "/") {
         "stops at a `mountroot>` prompt"
     } else {
         "stops in single-user mode"
     };
-    Some(format!("/etc/fstab names {} by the old disk's name, {old}, and the new disk is another kind of disk, {new} here: the restored system finds no {old} and {stop}. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name {old}. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)", crate::load::plan::and_list(&files)))
+    Some(format!(
+        "/etc/fstab names {} by the old disk's name, {old}, and the new disk is another kind of disk, {new} here: the restored system finds no {old} and {stop}. Before its first start, mount its root and put the new names in its /etc/fstab, and in its /etc/rc.conf and /boot/loader.conf where they name {old}. (A line by GPT label, /dev/gpt/..., in the source's fstab holds on any disk.)",
+        crate::load::plan::and_list(&files)
+    ))
+}
+
+/// The mount point of E, a line of fstab, its old disk and the new one, if
+/// `renamed_disks` warns of it: not of a line that the start doesn't need.
+fn renamed<'a>(e: &'a Value, pairs: &'a [(String, String)]) -> Option<(&'a str, &'a str, &'a str)> {
+    // autorewritten
+    let file = e.get_str("file")?;
+    let name = e.get_str("spec")?.strip_prefix("/dev/")?;
+    let on = e.get_str("resolves_to")?;
+    let (old, new) = pairs.iter().find(|(old, new)| {
+        is_of_disk(on, old) && driver(old) != driver(new.trim_start_matches("/dev/"))
+    })?;
+    // (By the disk's own name, or its other one, /dev/nvd0 for nda0.)
+    let by_disk = is_of_disk(name, old)
+        || super::freebsd::own_name(name).is_some_and(|own| is_of_disk(&own, old));
+    (by_disk && start_needs(e) && file.starts_with('/'))
+        .then(|| (file, old.as_str(), new.trim_start_matches("/dev/")))
 }
 
 /// Whether TEXT names the disk DISK or a partition of it: ada1p1 and
-/// geli_ada1_flags name ada1, ada10 and vtbda1 don't.
+/// `geli_ada1_flags` name ada1, ada10 and vtbda1 don't.
 fn names_disk(text: &str, disk: &str) -> bool {
     text.match_indices(disk).any(|(i, _)| {
-        let before = text.get(..i).and_then(|b| b.chars().next_back());
-        let after = text.get(i.saturating_add(disk.len())..).unwrap_or_default();
-        !before.is_some_and(|c| c.is_ascii_alphanumeric())
-            && !after.starts_with(|c: char| c.is_ascii_alphanumeric() && !matches!(c, 'p' | 's'))
-            // (A host's name.)
-            && (!after.starts_with('.') || after.starts_with(".eli"))
+        let (before, after) = (&text[..i], &text[i + disk.len()..]);
+        // (A p or an s after it begins a partition's name: ada1p1, da0s1.)
+        let in_a_word = before.ends_with(|c: char| c.is_ascii_alphanumeric())
+            || after.starts_with(|c: char| c.is_ascii_alphanumeric() && !matches!(c, 'p' | 's'));
+        let in_a_host_name = after.starts_with('.') && !after.starts_with(".eli");
+        !in_a_word && !in_a_host_name
     })
 }
 
@@ -1146,53 +1159,73 @@ pub(super) fn disk_settings<'a>(
     sys: &Sys,
     disks: impl Iterator<Item = &'a str>,
 ) -> Option<Vec<Value>> {
-    let own = ["/boot/loader.conf", "/boot/loader.conf.local"].map(String::from);
+    // autorewritten
+    let mut paths: Vec<String> = Vec::new();
+    paths.extend(["/boot/loader.conf", "/boot/loader.conf.local"].map(String::from));
     let of_dir = sys.list("/boot/loader.conf.d").into_iter();
-    let of_dir = of_dir.filter(|n| n.ends_with(".conf"));
-    let of_dir = of_dir.map(|n| format!("/boot/loader.conf.d/{n}"));
-    let rc = ["/etc/rc.conf", "/etc/rc.conf.local"].map(String::from);
-    let files = own.into_iter().chain(of_dir).chain(rc).filter_map(|f| {
-        let text = sys.read(&f)?;
-        // (vfs.root.mountfrom has points: no name for `parse_conf`.)
-        let lines = text.lines().map(str::trim).filter(|l| !l.starts_with('#'));
-        let set = lines.filter_map(|l| l.split_once('='));
-        let own = |(k, v): (&str, &str)| (k.trim().to_string(), v.to_string());
-        Some((f, set.map(own).collect()))
+    let of_dir = of_dir.filter(|name| name.ends_with(".conf"));
+    paths.extend(of_dir.map(|name| format!("/boot/loader.conf.d/{name}")));
+    paths.extend(["/etc/rc.conf", "/etc/rc.conf.local"].map(String::from));
+    let texts = paths.into_iter().filter_map(|path| {
+        let text = sys.read(&path)?;
+        Some((path, text))
     });
-    let files: Vec<(String, Vec<(String, String)>)> = files.collect();
+    let texts: Vec<(String, String)> = texts.collect();
+    let files: Vec<(&str, Vec<(&str, &str)>)> = texts
+        .iter()
+        .map(|(path, text)| (path.as_str(), settings_in(text)))
+        .collect();
+
     let mut out = Vec::new();
     for disk in disks {
-        for (file, set) in &files {
-            let its = set.iter().filter(|(k, v)| names_disk(k, disk) || names_disk(v, disk));
-            let its: Vec<&str> = its.map(|(k, _)| k.as_str()).collect();
+        for (file, settings) in &files {
+            let its: Vec<&str> = settings
+                .iter()
+                .filter(|(name, value)| names_disk(name, disk) || names_disk(value, disk))
+                .map(|(name, _)| *name)
+                .collect();
             if !its.is_empty() {
-                let o = super::Obj::new().set("disk", disk).set("file", file.as_str());
-                out.push(o.set("settings", its).build());
+                let found = crate::json::Obj::new()
+                    .set("disk", disk)
+                    .set("file", *file)
+                    .set("settings", its);
+                out.push(found.build());
             }
         }
     }
     (!out.is_empty()).then_some(out)
 }
 
+/// The settings of TEXT, a loader.conf or rc.conf: name and value.
+/// (vfs.root.mountfrom has points: no name for `parse_conf`.)
+fn settings_in(text: &str) -> Vec<(&str, &str)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.trim(), value))
+        .collect()
+}
+
 /// `load`'s warnings of SETTINGS (`disk_settings`') that name a disk whose new
 /// one is of another driver (PAIRS, source and target).
-pub(super) fn settings_of_old_disks(
-    settings: &[Value],
-    pairs: &[(String, String)],
-) -> Vec<String> {
-    let new_name = |old: &str| {
-        let (_, new) = pairs.iter().find(|(o, _)| o == old)?;
-        let new = new.trim_start_matches("/dev/");
-        (driver(old) != driver(new)).then_some(new)
-    };
-    let said = settings.iter().filter_map(|s| {
+pub(super) fn settings_of_old_disks(settings: &[Value], pairs: &[(String, String)]) -> Vec<String> {
+    // autorewritten
+    let warning = |s: &Value| {
         let (old, file) = (s.get_str("disk")?, s.get_str("file")?);
-        let new = new_name(old)?;
+        let (_, new) = pairs.iter().find(|(source, _)| source == old)?;
+        let new = new.trim_start_matches("/dev/");
+        if driver(old) == driver(new) {
+            return None;
+        }
         let names = s.arr_at(&["settings"]).iter().filter_map(Value::as_str);
-        let names = crate::load::plan::and_list(&names.map(String::from).collect::<Vec<_>>());
-        Some(format!("{file} names the old disk, {old} ({names}), and the new disk is another kind of disk, {new} here: that does nothing on the restored system until it names the new disk. Where it unlocks a GELI provider or says where / is, change it before the first start, which stops otherwise"))
-    });
-    said.collect()
+        let names: Vec<String> = names.map(String::from).collect();
+        let names = crate::load::plan::and_list(&names);
+        Some(format!(
+            "{file} names the old disk, {old} ({names}), and the new disk is another kind of disk, {new} here: that does nothing on the restored system until it names the new disk. Where it unlocks a GELI provider or says where / is, change it before the first start, which stops otherwise"
+        ))
+    };
+    settings.iter().filter_map(warning).collect()
 }
 
 /// What `load` says of E, an fstab line whose device the dump found on none
@@ -1200,32 +1233,39 @@ pub(super) fn settings_of_old_disks(
 /// can't be mounted, unless it is noauto or failok, and goes on without a
 /// swap.  None for a line that asks for no disk.
 pub(super) fn nowhere(e: &Value) -> Option<String> {
+    // autorewritten
     let (file, spec, ty) = (e.get_str("file")?, e.get_str("spec")?, e.get_str("type")?);
     provider(spec)?;
-    let none = format!("{spec}, which the backup has on none of its disks (a gmirror(8) or gstripe(8) volume, or a BSD disklabel's partition, perhaps): bko-holt load doesn't make it");
+    let none = format!(
+        "{spec}, which the backup has on none of its disks (a gmirror(8) or gstripe(8) volume, or a BSD disklabel's partition, perhaps): bko-holt load doesn't make it"
+    );
     if ty == "swap" {
         // (A ZFS volume is made with its pool.)
-        return (!spec.starts_with("/dev/zvol/")).then(|| format!("/etc/fstab has swap on {none}. The restored system starts without that swap until you make it or change that line"));
+        let made = spec.starts_with("/dev/zvol/");
+        return (!made).then(|| format!("/etc/fstab has swap on {none}. The restored system starts without that swap until you make it or change that line"));
     }
-    let waits = !has_option(e, "noauto") && !has_option(e, "failok");
-    let ours = file.starts_with('/') && file != "/" && !CD_TYPES.contains(&ty);
-    (ours && waits).then(|| format!("/etc/fstab mounts {file} from {none}. What the backup has of {file} goes into the file system above it, and the restored system stops in single-user mode at its first start until you change that line"))
+    let below_root = file.starts_with('/') && file != "/";
+    let of_a_disk = !CD_TYPES.contains(&ty);
+    (below_root && of_a_disk && start_needs(e)).then(|| format!("/etc/fstab mounts {file} from {none}. What the backup has of {file} goes into the file system above it, and the restored system stops in single-user mode at its first start until you change that line"))
 }
 
 /// `dump`'s warnings of the swap that FSTAB, as the dump has it, names on what
 /// load doesn't make (a gmirror).  A line for nothing that is there says
 /// nothing.
 pub(super) fn warn_swap(sys: &Sys, fstab: &Value) {
-    let lines = fstab.as_array().map_or(&[][..], |a| a).iter();
-    let left: Vec<&str> = lines
+    // autorewritten
+    let lines = fstab.as_array().map_or(&[][..], Vec::as_slice).iter();
+    let names: Vec<&str> = lines
         .filter(|e| e.get_str("type") == Some("swap") && e.get_str("resolves_to").is_none())
         .filter_map(|e| provider(e.get_str("spec")?))
         .collect();
-    if left.is_empty() {
+    if names.is_empty() {
         return;
     }
-    let conftxt = sys.ask("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default();
-    for name in left {
+    let conftxt = sys
+        .ask("sysctl", &["-n", "kern.geom.conftxt"])
+        .unwrap_or_default();
+    for name in names {
         // (A onetime provider is there while the swap is in use.)
         let plain = name.strip_suffix(".eli").unwrap_or(name);
         if let Some(what) = unmade(&stack(&conftxt, plain)) {
@@ -1237,7 +1277,11 @@ pub(super) fn warn_swap(sys: &Sys, fstab: &Value) {
 /// E, an fstab line that names its disk by the serial number (GEOM's diskid/):
 /// what to say of it, None for any other line.
 pub(super) fn by_serial(e: &Value) -> Option<String> {
+    // autorewritten
     let (file, spec) = (e.get_str("file")?, e.get_str("spec")?);
+    if !spec.starts_with("/dev/diskid/") {
+        return None;
+    }
     let swap = e.get_str("type") == Some("swap");
     let place = if swap { "swap" } else { file };
     let then = if swap {
@@ -1251,7 +1295,9 @@ pub(super) fn by_serial(e: &Value) -> Option<String> {
     } else {
         "the restored system stops in single-user mode at its first start"
     };
-    spec.starts_with("/dev/diskid/").then(|| format!("/etc/fstab names {place}'s disk by its serial number ({spec}). On a disk with another serial number that line finds nothing, and {then}, until the line is changed: name the partition by a GPT label (/dev/gpt/...) instead"))
+    Some(format!(
+        "/etc/fstab names {place}'s disk by its serial number ({spec}). On a disk with another serial number that line finds nothing, and {then}, until the line is changed: name the partition by a GPT label (/dev/gpt/...) instead"
+    ))
 }
 
 #[cfg(test)]

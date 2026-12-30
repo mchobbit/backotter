@@ -12,7 +12,9 @@ git -C "$HERE" rev-parse -q --verify "$FIX^{commit}" >/dev/null || FIX=HEAD   # 
 
 if [[ ${1:-} != --inside ]]; then
     [[ $(id -u) != 0 ]] || { echo "gbt-test: not as root" >&2; exit 2; }
-    exec bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /var/tmp --tmpfs /dev/shm \
+    # (A test host has records of real runs there, which gbt.sh table would read: out of sight.)
+    runs=() d=/bkoscratch/holttest1d; [[ ! -d $d ]] || runs=(--tmpfs "$d")
+    exec bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /var/tmp --tmpfs /dev/shm "${runs[@]}" \
         --unshare-all --die-with-parent --new-session --cap-drop ALL --setenv GBT_BOXED 1 --setenv TMPDIR /tmp --chdir /tmp \
         "$HERE/gbt-test.sh" --inside
 fi
@@ -174,7 +176,7 @@ for p in token two-entries version link xattr; do
         # (xattr fails later on in this box, at the label.)
         ! grep -q "isn't Gentoo" /tmp/prep.txt && [[ $rc == 0 || $p == xattr ]] && ok "prep-$p.sh takes $id" || no "prep-$p.sh with $id: $(tail -n 1 /tmp/prep.txt)"
     done
-    for id in "ID=gentoox" "ID='gentoox'" "ID_LIKE=gentoo" "ID_LIKE='gentoo'" "ID='gentoo\"" "ID='gentoo" "ID=gentoo'"; do
+    for id in "ID=gentoox" "ID='gentoox'" "ID_LIKE=gentoo" "ID_LIKE='gentoo'" "ID='gentoo"'"' "ID='gentoo" "ID=gentoo'"; do
         source_root; printf '%s\n' "NAME='Gentoo'" "$id" >/tmp/g/etc/os-release
         prep $p >/tmp/prep.txt 2>&1 && no "prep-$p.sh takes $id"
         [[ $(cat /tmp/prep.txt) == "prep-$p: this isn't Gentoo: refused" ]] && ok "prep-$p.sh refuses $id" || no "prep-$p.sh with $id: $(tail -n 1 /tmp/prep.txt)"

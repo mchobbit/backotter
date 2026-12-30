@@ -181,19 +181,19 @@ fn chroot_source_of(
 /// ARGV as one line for people (the log, the documents): a word with
 /// anything but safe bytes in single quotes.
 pub fn shell_words(argv: &[&str]) -> String {
-    argv.iter()
-        .map(|a| {
-            if !a.is_empty()
-                && a.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@+%".contains(&b))
-            {
-                (*a).to_string()
+    // autorewritten
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"-_./=:,@+%".contains(&b);
+    let words: Vec<String> = argv
+        .iter()
+        .map(|word| {
+            if !word.is_empty() && word.bytes().all(safe) {
+                (*word).to_string()
             } else {
-                format!("'{}'", a.replace('\'', "'\\''"))
+                format!("'{}'", word.replace('\'', "'\\''"))
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    words.join(" ")
 }
 
 /// The lock beside the state file that one open or close holds at a time.
@@ -201,162 +201,122 @@ fn lock_path(state_path: &str) -> String {
     format!("{state_path}.lock")
 }
 
+/// The steps a close couldn't undo, each with why, as the documents have them.
 fn problems_json(p: &[(String, String)]) -> Vec<Value> {
     p.iter()
-        .map(|(s, w)| {
-            Obj::new()
-                .set("step", s.as_str())
-                .set("why", w.as_str())
-                .build()
-        })
+        .map(|(step, why)| Obj::new().set("step", step).set("why", why).build())
         .collect()
 }
 
+/// A refusal that names no device.
+fn refuse(code: &'static str, text: impl Into<String>) -> Refusal {
+    Refusal {
+        code,
+        text: text.into(),
+        dev: None,
+    }
+}
+
+/// R as an entry of a document's `refused`.
+fn refusal_json(r: &Refusal) -> Value {
+    Obj::new()
+        .set("code", r.code)
+        .set("text", r.text.as_str())
+        .set("dev", r.dev.clone())
+        .build()
+}
+
 /// `source open`: the exit status and the document.
-#[allow(clippy::many_single_char_names)]
 pub fn open(h: &dyn Host, o: &Opts) -> (u8, Value) {
+    // autorewritten
     let mut op = Opener::new(h, o);
     // Held until this open's document is made: a close started meanwhile
     // (a screen's Cancel) can't lift the guard under it.
-    let (_lock, r) = match h.lock(&lock_path(&o.state_path)) {
-        Ok(Some(l)) => (Some(l), op.run()),
-        Ok(None) => (
-            None,
-            Err(Refusal {
-                code: "busy",
-                text: "another bko-holt source open or close is running".into(),
-                dev: None,
-            }),
-        ),
-        Err(e) => (
-            None,
-            Err(Refusal {
-                code: "state_unwritable",
-                text: format!("the lock can't be taken: {e}"),
-                dev: None,
-            }),
-        ),
+    let lock = h.lock(&lock_path(&o.state_path));
+    let opened = match &lock {
+        Ok(Some(_)) => op.run(),
+        Ok(None) => Err(refuse(
+            "busy",
+            "another bko-holt source open or close is running",
+        )),
+        Err(e) => Err(refuse(
+            "state_unwritable",
+            format!("the lock can't be taken: {e}"),
+        )),
     };
-    let (code, refused, closed) = match r {
-        Ok(()) => (0u8, Vec::new(), close::Closed::default()),
-        Err(f) => {
-            h.log(&format!("refused ({}): {}", f.code, f.text));
-            // Only what this open recorded: a refusal before its state
-            // file was made (another open's) closes nothing.
-            let c = if op.created {
-                close::close_steps(h, &mut op.state, false)
-            } else {
-                close::Closed::default()
-            };
-            let r = Obj::new()
-                .set("code", f.code)
-                .set("text", f.text.as_str())
-                .set("dev", f.dev.clone())
-                .build();
-            (1, vec![r], c)
+    let mut refused = Vec::new();
+    let mut closed = close::Closed::default();
+    if let Err(r) = &opened {
+        h.log(&format!("refused ({}): {}", r.code, r.text));
+        // Only what this open recorded: a refusal before its state
+        // file was made (another open's) closes nothing.
+        if op.created {
+            closed = close::close_steps(h, &mut op.state, false);
         }
-    };
+        refused.push(refusal_json(r));
+    }
     let doc = jsonout::header(DOC)
         .set("action", "open")
-        .set("ok", code == 0)
+        .set("ok", opened.is_ok())
         .set("altroot", o.altroot.as_str())
         .set("state_file", o.state_path.as_str())
-        .set("disks", op.disk_info.clone())
-        .set("opened", op.opened.clone())
-        .set("root", op.root.clone())
-        .set("mounts", op.mounts.clone())
-        .set("extra", op.extra.clone())
-        .set("degraded", op.degraded.clone())
-        .set("unmounted", op.unmounted.clone())
-        .set("notes", op.notes.clone())
+        .set("disks", op.disk_info)
+        .set("opened", op.opened)
+        .set("root", op.root)
+        .set("mounts", op.mounts)
+        .set("extra", op.extra)
+        .set("degraded", op.degraded)
+        .set("unmounted", op.unmounted)
+        .set("notes", op.notes)
         .set("refused", refused)
-        .set("closed", closed.undone.clone())
+        .set("closed", closed.undone)
         .set("close_problems", problems_json(&closed.problems))
         .build();
-    (code, doc)
+    (u8::from(opened.is_err()), doc)
 }
 
 /// `source close`: the exit status and the document.
 pub fn close(h: &dyn Host, state_path: &str) -> (u8, Value) {
-    let base = jsonout::header(DOC)
+    // autorewritten
+    // (Its time is the close's start.)
+    let head = jsonout::header(DOC)
         .set("action", "close")
         .set("state_file", state_path);
-    // No lock file (no run directory): no open made a state file either.
+    let mut nothing_open = false;
+    let mut refused = Vec::new();
+    let mut closed = close::Closed::default();
+    let mut left = Vec::new();
+    // Held to the end.  One that can't be taken stops nothing: with no lock
+    // file (no run directory), no open made a state file either.
     let lock = h.lock(&lock_path(state_path));
     if matches!(lock, Ok(None)) {
-        let r = Obj::new()
-            .set("code", "busy")
-            .set(
-                "text",
-                "a bko-holt source open or close is running: wait for it, then close",
-            )
-            .set("dev", Value::Null)
-            .build();
-        return (
-            1,
-            base.set("ok", false)
-                .set("nothing_open", false)
-                .set("refused", vec![r])
-                .set("closed", Vec::<String>::new())
-                .set("close_problems", Vec::<Value>::new())
-                .set("left", Vec::<Value>::new())
-                .build(),
-        );
-    }
-    match State::load(h, state_path) {
-        Err(e) => {
-            let r = Obj::new()
-                .set("code", "state_unreadable")
-                .set("text", e.as_str())
-                .set("dev", Value::Null)
-                .build();
-            (
-                1,
-                base.set("ok", false)
-                    .set("nothing_open", false)
-                    .set("refused", vec![r])
-                    .set("closed", Vec::<String>::new())
-                    .set("close_problems", Vec::<Value>::new())
-                    .set("left", Vec::<Value>::new())
-                    .build(),
-            )
-        }
-        Ok(None) => (
-            0,
-            base.set("ok", true)
-                .set("nothing_open", true)
-                .set("refused", Vec::<Value>::new())
-                .set("closed", Vec::<String>::new())
-                .set("close_problems", Vec::<Value>::new())
-                .set("left", Vec::<Value>::new())
-                .build(),
-        ),
-        Ok(Some(mut st)) => {
-            let c = close::close_steps(h, &mut st, false);
-            let ok = c.problems.is_empty();
-            h.log(&format!(
-                "close: {} undone, {} couldn't be",
-                c.undone.len(),
-                c.problems.len()
-            ));
-            (
-                u8::from(!ok),
-                base.set("ok", ok)
-                    .set("nothing_open", false)
-                    .set("refused", Vec::<Value>::new())
-                    .set("closed", c.undone.clone())
-                    .set("close_problems", problems_json(&c.problems))
-                    .set(
-                        "left",
-                        st.steps
-                            .iter()
-                            .map(state::Step::to_json)
-                            .collect::<Vec<_>>(),
-                    )
-                    .build(),
-            )
+        let text = "a bko-holt source open or close is running: wait for it, then close";
+        refused.push(refusal_json(&refuse("busy", text)));
+    } else {
+        match State::load(h, state_path) {
+            Err(e) => refused.push(refusal_json(&refuse("state_unreadable", e))),
+            Ok(None) => nothing_open = true,
+            Ok(Some(mut state)) => {
+                closed = close::close_steps(h, &mut state, false);
+                h.log(&format!(
+                    "close: {} undone, {} couldn't be",
+                    closed.undone.len(),
+                    closed.problems.len()
+                ));
+                left = state.steps.iter().map(state::Step::to_json).collect();
+            }
         }
     }
+    let ok = refused.is_empty() && closed.problems.is_empty();
+    let doc = head
+        .set("ok", ok)
+        .set("nothing_open", nothing_open)
+        .set("refused", refused)
+        .set("closed", closed.undone)
+        .set("close_problems", problems_json(&closed.problems))
+        .set("left", left)
+        .build();
+    (u8::from(!ok), doc)
 }
 
 /// Text mode's lines for DOC (standard output) and a refusal's

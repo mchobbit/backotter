@@ -202,82 +202,77 @@ pub(crate) struct Uki {
 }
 
 impl Uki {
-    fn osrel(&self, k: &str) -> Option<&str> {
-        self.osrel
-            .iter()
-            .find(|(x, _)| x == k)
-            .map(|(_, v)| v.as_str())
+    /// The value of its .osrel's first of KEYS that is there.
+    fn osrel(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter().find_map(|key| {
+            let (_, value) = self.osrel.iter().find(|(k, _)| k == key)?;
+            Some(value.as_str())
+        })
     }
 
     /// Whether its .osrel says `ZFSBootMenu`.
     pub(crate) fn names_zbm(&self) -> bool {
-        ["NAME", "ID", "PRETTY_NAME"].iter().any(|k| {
-            self.osrel(k)
+        ["NAME", "ID", "PRETTY_NAME"].iter().any(|key| {
+            self.osrel(&[key])
                 .is_some_and(|v| v.to_ascii_lowercase().contains("zfsbootmenu"))
         })
     }
 
     /// Its .osrel's `PRETTY_NAME`, or NAME.
     pub(crate) fn osrel_name(&self) -> Option<String> {
-        self.osrel("PRETTY_NAME")
-            .or_else(|| self.osrel("NAME"))
-            .map(str::to_string)
+        self.osrel(&["PRETTY_NAME", "NAME"]).map(str::to_string)
     }
 
     /// `ZFSBootMenu`'s version, when its .osrel is `ZFSBootMenu`'s own.
     pub(crate) fn version(&self) -> Option<String> {
-        self.names_zbm()
-            .then(|| {
-                self.osrel("VERSION")
-                    .or_else(|| self.osrel("VERSION_ID"))
-                    .map(str::to_string)
-            })
-            .flatten()
+        if !self.names_zbm() {
+            return None;
+        }
+        self.osrel(&["VERSION", "VERSION_ID"]).map(str::to_string)
     }
 }
 
 /// `.sdmagic`'s text as the stub's name and version ("systemd-stub 262.1").
 pub(crate) fn sdmagic(m: &str) -> Option<String> {
-    let m = m
+    let stub = m
         .trim_matches('#')
         .trim()
         .trim_start_matches("LoaderInfo:")
-        .trim()
-        .to_string();
-    (!m.is_empty()).then_some(m)
+        .trim();
+    (!stub.is_empty()).then(|| stub.to_string())
 }
 
 /// A unified kernel image's sections (`.linux` and `.initrd` both there),
-/// read from the file at ABS: None for anything else.
+/// read from the file at ABS: None for anything else.  A file cut in its
+/// kernel's setup header gives no kernel version; one cut between the
+/// header's `HdrS` and the end of the version's offset gives None.
 pub(crate) fn read_uki(sys: &Sys, abs: &str) -> Option<Uki> {
+    // autorewritten
     let mut pe = Pe::open(sys, abs)?;
-    let find = |pe: &Pe, n: &str| pe.find(n).cloned();
-    let linux = find(&pe, ".linux")?;
-    find(&pe, ".initrd")?;
-    let (osrel_s, cmdline_s, sdmagic_s) = (
-        find(&pe, ".osrel"),
-        find(&pe, ".cmdline"),
-        find(&pe, ".sdmagic"),
-    );
-    let mut small = |s: Option<Section>| s.and_then(|s| pe.text(&s));
-    let osrel = small(osrel_s)
+    let linux = pe.find(".linux")?.clone();
+    pe.find(".initrd")?;
+    let mut text_of = |name: &str| {
+        let section = pe.find(name)?.clone();
+        pe.text(&section)
+    };
+    let osrel = text_of(".osrel")
         .map(|t| crate::boot::parse_shell_assignments(&t))
         .unwrap_or_default();
-    let cmdline = small(cmdline_s).filter(|c| !c.is_empty());
-    let stub = small(sdmagic_s).and_then(|m| sdmagic(&m));
+    let cmdline = text_of(".cmdline").filter(|c| !c.is_empty());
+    let stub = text_of(".sdmagic").and_then(|m| sdmagic(&m));
     // The bzImage's setup header: "HdrS" at 0x202, then at 0x20e the
-    // offset (less 0x200) of its version string.
-    let hdr = pe.bytes(linux.offset, 0x210)?;
-    let kernel = if hdr.get(0x202..0x206) == Some(b"HdrS") {
-        let at = u64::from(le16(&hdr, 0x20e)?) + 0x200;
-        (at < linux.size)
-            .then(|| pe.bytes(linux.offset + at, 256))
-            .flatten()
-            .map(|b| text(&b))
-            .and_then(|t| t.split_whitespace().next().map(str::to_string))
+    // offset (less 0x200) of its version string, whose first word is the
+    // version.
+    let header = pe.bytes(linux.offset, 0x210)?;
+    let version_at = if header.get(0x202..0x206) == Some(b"HdrS") {
+        Some(u64::from(le16(&header, 0x20e)?) + 0x200)
     } else {
         None
     };
+    let kernel = version_at
+        .filter(|at| *at < linux.size)
+        .and_then(|at| pe.bytes(linux.offset + at, 256))
+        .and_then(|b| text(&b).split_whitespace().next().map(str::to_string));
     Some(Uki {
         osrel,
         cmdline,

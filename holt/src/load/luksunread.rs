@@ -231,3 +231,212 @@ fn set_content(v: &mut Value, dev: &str, c: &Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse as json;
+    use crate::luksheader::sample::{backup, json as metadata};
+
+    /// V with CHANGES made, each `PATH = JSON`, one a line.
+    fn with(v: &Value, changes: &str) -> Value {
+        // autorewritten
+        let mut v = v.clone();
+        let changes = changes.replace("PART", "storage disks 0 partitions 0");
+        let changes = changes.replace("OPENED", "storage dm_devices 1");
+        for (path, to) in changes.lines().filter_map(|c| c.split_once(" = ")) {
+            let path: Vec<&str> = path.split_whitespace().collect();
+            let (key, parent) = path.split_last().unwrap();
+            v.at_mut(parent).expect(to).put(key, json(to).expect(to));
+        }
+        v
+    }
+
+    /// An unread container on the partition sda1, of 32 MiB, opened as
+    /// dm-0, of 24 MiB.
+    fn small() -> Value {
+        json(r#"{"boot": {}, "storage": {
+            "disks": [{"name": "sda", "partitions": [{"name": "sda1", "size_bytes": 33554432, "content":
+              {"type": "crypto_LUKS", "version": "2", "uuid": "0a0a-1", "header_size": 16384, "json_error": "bad"}}]}],
+            "md_arrays": [{"name": "md0"}],
+            "dm_devices": [{"name": "dm-9", "slaves": ["sda2"]},
+              {"name": "dm-0", "slaves": ["sda1"], "size_bytes": 25165824, "logical_sector_size": 512,
+               "dm": {"target": "crypt", "crypt_type": "LUKS2", "luks_uuid": "0A0A-1"}}]}}"#)
+        .unwrap()
+    }
+
+    #[test]
+    fn unread_says_why_for_luks2_only() {
+        // autorewritten
+        for (change, want) in [
+            ("", Some("bad")),
+            ("PART content version = null", Some("bad")),
+            ("PART content json_error = [0, 1]", Some("[0,1]")),
+            (r#"PART content json_error = """#, Some("")),
+            ("PART content json_error = null", None),
+            (r#"PART content version = "1""#, None),
+            (r#"PART content type = "ext4""#, None),
+        ] {
+            let v = with(&small(), change);
+            let c = v.at(&["storage", "disks", "0", "partitions", "0", "content"]);
+            assert_eq!(c.and_then(unread).as_deref(), want, "{change}");
+        }
+    }
+
+    #[test]
+    fn a_sealed_system_is_known_by_its_encrypted_partitions() {
+        // autorewritten
+        let core = r#"boot snapcore = {"partitions": [{}, {"device": "sda1", "encrypted": true}]}"#;
+        let gnome =
+            r#"boot sysupdate = {"gnomeos": {"root": {"device": "sda1", "encrypted": true}}}"#;
+        // Ubuntu Core's word alone counts where there is one.
+        let both = format!("{gnome}\nboot snapcore = {{}}");
+        let mut cases = vec![(String::new(), None), (both, None)];
+        for (boot, system) in [(core, "Ubuntu Core"), (gnome, "GNOME OS")] {
+            cases.push((boot.to_string(), Some(system)));
+            cases.push((boot.replace("true", "false"), None));
+            cases.push((boot.replace("true", "null"), None));
+            cases.push((boot.replace("sda1", "sda2"), None));
+        }
+        for (boot, want) in cases {
+            let v = with(&small(), &boot);
+            assert_eq!(sealed_system(&v, "sda1"), want, "{boot}");
+            assert!(!kept_unread(&v), "no header was kept: {boot}");
+            let kept = "PART content kept_header_unread = null";
+            assert_eq!(kept_unread(&with(&v, kept)), want.is_some(), "{boot}");
+        }
+    }
+
+    #[test]
+    fn geometry_is_known_or_why_not() {
+        // autorewritten
+        let not_one = Err("the dump doesn't have exactly one device opened on it");
+        let not_this = Err("what the dump has opened on it isn't this LUKS2 container");
+        let no_sizes =
+            Err("the dump doesn't give the sizes of the device and the opened container");
+        let no_sector = Err("the dump doesn't give the opened container's sector size");
+        // The least offset: two header copies of 16 KiB and the keyslots' room.
+        let least = (32 << 10) + (1 << 20);
+        let at_least = "PART content header_size = null\nOPENED size_bytes = 32473088";
+        for (change, want) in [
+            ("", Ok((8 << 20, 512))),
+            ("OPENED logical_sector_size = 1024", Ok((8 << 20, 1024))),
+            ("OPENED logical_sector_size = 2048", Ok((8 << 20, 2048))),
+            ("OPENED logical_sector_size = 8192", no_sector),
+            (r#"OPENED slaves = ["sda2"]"#, not_one),
+            (r#"storage dm_devices 0 slaves = ["sda3", "sda1"]"#, not_one),
+            (r#"OPENED dm target = "linear""#, not_this),
+            (r#"OPENED dm crypt_type = "LUKS1""#, not_this),
+            (r#"OPENED dm luks_uuid = "0a0a-2""#, not_this),
+            ("PART content uuid = null", not_this),
+            ("OPENED dm luks_uuid = null", Ok((8 << 20, 512))),
+            ("OPENED size_bytes = null", no_sizes),
+            ("PART size_bytes = null", no_sizes),
+            (at_least, Ok((least, 512))),
+            ("PART content header_size = 2097152", Ok((8 << 20, 512))),
+            // One cryptsetup doesn't make counts as 16 KiB.
+            ("PART content header_size = 3932160", Ok((8 << 20, 512))),
+        ] {
+            let got = geometry(&with(&small(), change), "sda1");
+            assert_eq!(got, want.map_err(str::to_string), "{change}");
+        }
+        // Nothing in it; more than the device; 4 KiB short of the least offset;
+        // one not of whole 4 KiB; not whole sectors; no room for a big header.
+        for (whole, inner, more) in [
+            (33_554_432_u64, 0_u64, ""),
+            (33_554_432, 67_108_864, ""),
+            (33_554_432, 32_477_184, "PART content header_size = null"),
+            (33_554_432, 25_165_312, ""),
+            (33_553_920, 25_165_312, "OPENED logical_sector_size = 4096"),
+            (33_554_432, 25_165_824, "PART content header_size = 4194304"),
+        ] {
+            let sizes = format!("PART size_bytes = {whole}\nOPENED size_bytes = {inner}\n{more}");
+            let want = format!(
+                "the device has {whole} bytes and the opened container {inner}, which leaves no room for a header cryptsetup makes"
+            );
+            let got = geometry(&with(&small(), &sizes), "sda1");
+            assert_eq!(got, Err(want), "{sizes}");
+        }
+    }
+
+    #[test]
+    fn an_unread_container_gets_its_segment_wherever_it_is() {
+        // autorewritten
+        let opts = Options::new("l.json");
+        let unread = r#"{"type": "crypto_LUKS", "json_error": "WHY"}"#;
+        let segments = r#"[{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "sector_size": 512}]"#;
+        let read = unread.replace('}', &format!(r#", "segments": {segments}}}"#));
+        // On a partition; and on a disk, an array, a mapping of its name too:
+        // then both get the later one's, a disk's partitions coming after it.
+        for at in "disks 0 partitions 0,disks 0,md_arrays 0,dm_devices 0".split(',') {
+            let later = if at == "disks 0" { "part" } else { "own" };
+            let at = format!("storage {at}");
+            let sda1 = format!("{at} name = \"sda1\"\n{at} size_bytes = 33554432");
+            let v = with(&small(), &sda1);
+            let v = with(&v, "OPENED dm luks_uuid = null");
+            let [part, own] = ["part", "own"].map(|why| unread.replace("WHY", why));
+            let v = with(&v, &format!("PART content = {part}\n{at} content = {own}"));
+            let read = read.replace("WHY", later);
+            let want = with(&v, &format!("{at} content = {read}\nPART content = {read}"));
+            assert_eq!(completed(&v, &opts), Some(want), "{at}");
+        }
+        // One it has stays; one that can't be told isn't made up.
+        for (change, some) in [
+            (r#"PART content segments = [{"id": "7"}]"#, true),
+            ("storage dm_devices = []", true),
+            ("PART content json_error = null", false),
+        ] {
+            let v = with(&small(), change);
+            assert_eq!(completed(&v, &opts), some.then_some(v), "{change}");
+        }
+    }
+
+    #[test]
+    fn a_kept_header_is_read_from_its_file_or_dropped_on_the_flag() {
+        // autorewritten
+        let dir = crate::testutil::TempDir::new("luksunread");
+        let [good, other] =
+            ["0a0a-1", "0b0b-2"].map(|u| backup(u, &metadata(4 << 20, 8_355_840), true));
+        let sealed = r#"boot snapcore = {"partitions": [{"device": "sda1", "encrypted": true}]}"#;
+        // Then: the offset, whether it is `KEPT_UNREAD`, the headers left.
+        let told = Some("8388608");
+        let kept = Some("the header in its file has another UUID");
+        let closed = "storage dm_devices = []";
+        let changed = r#"storage luks_headers 0 sha256 = "0""#;
+        for (what, bytes, accept, change, want) in [
+            ("read", &good, "sda1", "", Some((Some("4194304"), None, 2))),
+            ("another file", &good, "sda1", changed, None),
+            ("not accepted", &other, "sda", "", Some((told, kept, 2))),
+            ("accepted", &other, "sda1", "", Some((told, kept, 1))),
+            ("an LV", &other, "vg/lv", "", Some((told, kept, 1))),
+            ("sealed", &other, "sda1", sealed, Some((told, kept, 2))),
+            ("not opened", &other, "sda1", closed, Some((None, kept, 1))),
+        ] {
+            std::fs::write(dir.path().join("h.img"), bytes).unwrap();
+            let sha = crate::bytes::sha256_hex(bytes);
+            let kept = format!(r#"{{"device": "sda1", "file": "h.img", "sha256": "{sha}"}}"#);
+            let v = with(&small(), &format!("storage luks_headers = [{kept}, {{}}]"));
+            let v = with(&with(&v, r#"PART dm = {"vg": "vg", "lv": "lv"}"#), change);
+            // (Beside the layout: the callers' tests give --luks-header-dir.)
+            let mut opts = Options::new(&format!("{}/l.json", dir.path().display()));
+            opts.accept_luks_defaults = vec![accept.to_string()];
+            let got = completed(&v, &opts);
+            let got = got.as_ref().map(|v| {
+                let part = &v.arr_at(&["storage", "disks", "0", "partitions"])[0];
+                let offset = part.str_at(&["content", "segments", "0", "offset"]);
+                let left = v.arr_at(&["storage", "luks_headers"]).len();
+                (offset, part.str_at(&["content", KEPT_UNREAD]), left)
+            });
+            assert_eq!(got, want, "{what}");
+        }
+        // One whose file is gone leaves the others theirs.
+        let v = r#"storage luks_headers = [{"device": "sda1", "file": "gone"}]
+            storage md_arrays 0 size_bytes = 33554432
+            storage md_arrays 0 content = {"type": "crypto_LUKS", "json_error": "bad"}
+            OPENED slaves = ["md0"]
+            OPENED dm luks_uuid = null"#;
+        let got = completed(&with(&small(), v), &Options::new("l.json")).unwrap();
+        let md0 = &got.arr_at(&["storage", "md_arrays"])[0];
+        assert_eq!(md0.str_at(&["content", "segments", "0", "offset"]), told);
+    }
+}

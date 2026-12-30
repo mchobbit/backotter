@@ -38,44 +38,39 @@ pub fn login(url: &str) -> Option<Login> {
     (!user.is_empty()).then(|| Login { user: user.to_string(), host: place.host.unwrap_or_default() })
 }
 
-fn unreserved(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-')
-}
-
-/// B percent-encoded for a URL's login: all but RFC 3986's unreserved
-/// characters.  Its room is taken once, so no copy is left behind.
-fn encode(b: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(b.len() * 3);
-    for &x in b {
-        if unreserved(x) {
-            v.push(x);
-        } else {
-            v.push(b'%');
-            v.push(b"0123456789ABCDEF"[usize::from(x >> 4)]);
-            v.push(b"0123456789ABCDEF"[usize::from(x & 15)]);
+/// BYTES percent-encoded for a URL's login: all but RFC 3986's unreserved
+/// characters.
+fn encode(bytes: &[u8]) -> Vec<u8> {
+    // autorewritten
+    let digit = |value: u8| b"0123456789ABCDEF"[usize::from(value)];
+    // Room for the longest result: growing would leave a copy behind.
+    let mut out = Vec::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b),
+            _ => out.extend([b'%', digit(b >> 4), digit(b & 15)]),
         }
     }
-    v
+    out
 }
 
-/// B with each `%XX` as its byte; one that isn't is left as it is.
-fn decode(b: &[u8]) -> Vec<u8> {
-    let hex = |x: u8| char::from(x).to_digit(16).map(|d| d as u8);
-    let mut v = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
-            (b'%', Some(h), Some(l)) => {
-                v.push(h << 4 | l);
-                i += 3;
-            }
-            (x, _, _) => {
-                v.push(x);
-                i += 1;
-            }
-        }
+/// BYTES with each `%XX` as the byte it stands for; a '%' without two hex
+/// digits after it is left as it is.
+fn decode(bytes: &[u8]) -> Vec<u8> {
+    // autorewritten
+    let value = |digit: u8| char::from(digit).to_digit(16).map(|v| v as u8);
+    // Never longer than BYTES, so it doesn't grow either.
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        let (byte, after) = match rest {
+            [b'%', h, l, after @ ..] if let (Some(high), Some(low)) = (value(*h), value(*l)) => (high << 4 | low, after),
+            [byte, after @ ..] => (*byte, after),
+            [] => return out,
+        };
+        out.push(byte);
+        rest = after;
     }
-    v
 }
 
 /// An address with its login's password, wiped when dropped.  It can't be

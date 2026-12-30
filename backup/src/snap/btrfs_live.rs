@@ -28,7 +28,7 @@
 //! run's sweep (sweep.rs), which knows them by these names.
 
 use super::Taken;
-use super::btrfs::{FsPlan, TOP_ID};
+use super::btrfs::{FsPlan, Subvol, TOP_ID};
 use crate::ns::sys;
 use crate::sweep::BTRFS_DIR;
 use crate::tree::View;
@@ -147,15 +147,19 @@ fn mount_at(at: &str) -> Result<Option<bko_holt::mounts::Mount>, String> {
 #[derive(Debug)]
 struct MadeFs {
     uuid: String,
+    /// Where its top level is mounted, once `mounted`.
     top_at: String,
     mounted: bool,
+    /// Its top level, held once `/.bko-backup-snap` is there and good.
     top: Option<File>,
+    /// `/.bko-backup-snap`, held once this run's folder is made in it.
     snaps: Option<File>,
     stamp: String,
+    /// This run's folder, `/.bko-backup-snap/<stamp>`.
     stamp_dir: Option<File>,
     /// The snapshots made, by their name (the source's subvolume ID).
     made: Vec<u64>,
-    /// Its views made.
+    /// `views` had its turn with it, whatever came of that.
     viewed: bool,
 }
 
@@ -163,6 +167,7 @@ struct MadeFs {
 #[derive(Debug, Default)]
 pub struct Made {
     fss: Vec<MadeFs>,
+    /// The views' mount points.
     views: Vec<String>,
 }
 
@@ -172,9 +177,9 @@ impl Made {
         self.fss.is_empty() && self.views.is_empty()
     }
 
-    /// Group K's snapshots (P) made for the run STAMP, and its views put
-    /// in TAKEN; each step said.  What it made stays held here for
-    /// `release`, whatever it returns.
+    /// Group K's snapshots (P) made for the run STAMP, and said; its views
+    /// put in TAKEN.  What it made stays held here for `release`, whatever it
+    /// returns.
     ///
     /// # Errors
     ///
@@ -187,6 +192,7 @@ impl Made {
         taken: &mut Taken,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        // autoreviewed: original kept
         self.snap(k, p, stamp, say)?;
         self.views(p, taken)
     }
@@ -196,10 +202,6 @@ impl Made {
     /// # Errors
     ///
     /// Why a step failed.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the steps of the module doc, in order"
-    )]
     pub fn snap(
         &mut self,
         k: usize,
@@ -207,16 +209,32 @@ impl Made {
         stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        // autorewritten
         let shown = format!("btrfs {}", p.uuid);
-        let fail = |e: String| format!("{shown}: {e}");
+        self.make_snapshots(k, p, stamp)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        let n = p.snapshots.len();
+        say(&format!(
+            "{shown}: {n} read-only snapshot{} made in /{BTRFS_DIR}/{stamp} ({})",
+            if n == 1 { "" } else { "s" },
+            p.entries.join(", ")
+        ));
+        Ok(())
+    }
+
+    /// `snap`'s steps, noted in a `MadeFs` as they go: `release` goes by what
+    /// is noted there.
+    fn make_snapshots(&mut self, k: usize, p: &FsPlan, stamp: &str) -> Result<(), String> {
+        // autorewritten
+        // The sweep would never remove a folder of another name.
         if !crate::sweep::is_ours(&crate::sweep::snap_name(stamp)) {
-            return Err(fail(format!("{stamp:?} isn't a run's stamp")));
+            return Err(format!("{stamp:?} isn't a run's stamp"));
         }
         let top_at = format!("{TOP_DIR}/{k}");
-        make_dir_700(Path::new(&top_at)).map_err(fail)?;
-        self.fss.push(MadeFs {
+        make_dir_700(Path::new(&top_at))?;
+        let fs = self.fss.push_mut(MadeFs {
             uuid: p.uuid.clone(),
-            top_at: top_at.clone(),
+            top_at,
             mounted: false,
             top: None,
             snaps: None,
@@ -225,117 +243,140 @@ impl Made {
             made: Vec::new(),
             viewed: false,
         });
-        let i = self.fss.len() - 1;
         // 1. The top level.
-        sys::mount(
-            Some(&p.device),
-            &top_at,
-            Some("btrfs"),
-            sys::MS_NODEV | sys::MS_NOSUID | sys::MS_NOEXEC | sys::MS_NOATIME,
-            Some("subvolid=5"),
-        )
-        .map_err(|e| {
-            fail(format!(
-                "its top level (subvolid 5 of {}) can't be mounted: {e}",
-                p.device
-            ))
-        })?;
-        self.fss[i].mounted = true;
-        let top = open_dir(&top_at)
-            .map_err(|e| fail(format!("{top_at}: {e}")))?
-            .ok_or_else(|| fail(format!("{top_at} isn't there")))?;
-        let uuid = sys::fs_uuid(top.as_raw_fd()).map_err(|e| fail(format!("{top_at}: {e}")))?;
-        let id = sys::subvol_id(top.as_raw_fd()).map_err(|e| fail(format!("{top_at}: {e}")))?;
-        if !uuid.eq_ignore_ascii_case(&p.uuid) || id != TOP_ID {
-            return Err(fail(format!(
-                "{} mounted there is btrfs {uuid}'s subvolume {id}, not its top level",
-                p.device
-            )));
-        }
-        match mount_at(&top_at).map_err(fail)? {
-            Some(m) if m.fstype == "btrfs" && m.root == "/" => {}
-            m => return Err(fail(format!("{top_at}: the mount there is {m:?}"))),
-        }
+        mount_top(&p.device, &fs.top_at)?;
+        fs.mounted = true;
+        let top = open_top(&fs.top_at, p)?;
         // 2. A top-level source's root directory, before anything is made.
-        let top_times = if p.top_sources.is_empty() {
+        let root_before = if p.top_sources.is_empty() {
             None
         } else {
-            let m = top.metadata().map_err(|e| fail(e.to_string()))?;
-            Some((m.accessed(), m.modified()))
+            Some(top.metadata().map_err(|e| e.to_string())?)
         };
         // 3. The folders.
-        let snaps =
-            match open_in(&top, BTRFS_DIR).map_err(|e| fail(format!("/{BTRFS_DIR}: {e}")))? {
-                Some(f) => {
-                    // Left by an earlier run and not swept: only a folder of
-                    // root's alone is used.
-                    closed(&f).map_err(|e| fail(format!("/{BTRFS_DIR}: {e}")))?;
-                    f
-                }
-                None => make_private(&top, BTRFS_DIR).map_err(fail)?,
-            };
-        self.fss[i].top = Some(top.try_clone().map_err(|e| fail(e.to_string()))?);
-        let stamp_dir =
-            make_private(&snaps, stamp).map_err(|e| fail(format!("/{BTRFS_DIR}/{e}")))?;
-        self.fss[i].snaps = Some(snaps);
-        self.fss[i].stamp_dir = Some(stamp_dir.try_clone().map_err(|e| fail(e.to_string()))?);
+        let snaps = snaps_folder(&top)?;
+        let top = fs.top.insert(top);
+        let stamp_dir = make_private(&snaps, stamp).map_err(|e| format!("/{BTRFS_DIR}/{e}"))?;
+        fs.snaps = Some(snaps);
+        let stamp_dir = fs.stamp_dir.insert(stamp_dir);
         // 4. The snapshots, one after another.
         for s in &p.snapshots {
-            let src = subvolume(&top, &s.path, s.id).map_err(fail)?;
-            let name = s.id.to_string();
-            let top_level = s.id == TOP_ID;
-            sys::snap_create(stamp_dir.as_raw_fd(), &name, src.as_raw_fd(), !top_level).map_err(
-                |e| {
-                    fail(format!(
-                        "subvolume {} ({}) can't be snapshotted: {e}",
-                        s.id,
-                        if s.path.is_empty() {
-                            "<top level>"
-                        } else {
-                            &s.path
-                        }
-                    ))
-                },
-            )?;
-            self.fss[i].made.push(s.id);
-            let snap = open_in(&stamp_dir, &name)
-                .map_err(|e| fail(format!("its snapshot of {}: {e}", s.id)))?
-                .ok_or_else(|| fail(format!("its snapshot of {} isn't there", s.id)))?;
-            if top_level {
-                if let Some((a, m)) = &top_times {
-                    let mut t = std::fs::FileTimes::new();
-                    if let Ok(a) = a {
-                        t = t.set_accessed(*a);
-                    }
-                    if let Ok(m) = m {
-                        t = t.set_modified(*m);
-                    }
-                    snap.set_times(t).map_err(|e| {
-                        fail(format!(
-                            "the top level's snapshot: its root's times can't be put back: {e}"
-                        ))
-                    })?;
-                }
-                sys::set_readonly(snap.as_raw_fd()).map_err(|e| {
-                    fail(format!(
-                        "the top level's snapshot can't be made read-only: {e}"
-                    ))
-                })?;
-            }
-            let m = snap.metadata().map_err(|e| fail(e.to_string()))?;
-            if m.ino() != sys::BTRFS_SUBVOL_ROOT_INO {
-                return Err(fail(format!("its snapshot of {} isn't a subvolume", s.id)));
-            }
+            create_snapshot(top, s, stamp_dir)?;
+            // Before it is checked: `release` deletes it, sound or not.
+            fs.made.push(s.id);
+            finish_snapshot(stamp_dir, s.id, root_before.as_ref())?;
         }
-        say(&format!(
-            "{shown}: {} read-only snapshot{} made in /{BTRFS_DIR}/{stamp} ({})",
-            p.snapshots.len(),
-            if p.snapshots.len() == 1 { "" } else { "s" },
-            p.entries.join(", ")
-        ));
         Ok(())
     }
+}
 
+/// The top level of the btrfs on DEVICE mounted at `TOP_AT`.
+fn mount_top(device: &str, top_at: &str) -> Result<(), String> {
+    sys::mount(
+        Some(device),
+        top_at,
+        Some("btrfs"),
+        sys::MS_NODEV | sys::MS_NOSUID | sys::MS_NOEXEC | sys::MS_NOATIME,
+        Some("subvolid=5"),
+    )
+    .map_err(|e| format!("its top level (subvolid 5 of {device}) can't be mounted: {e}"))
+}
+
+/// What is mounted at `TOP_AT`, checked to be the top level of P's file
+/// system.
+fn open_top(top_at: &str, p: &FsPlan) -> Result<File, String> {
+    // autorewritten
+    let failed = |e: std::io::Error| format!("{top_at}: {e}");
+    let top = open_dir(top_at)
+        .map_err(failed)?
+        .ok_or_else(|| format!("{top_at} isn't there"))?;
+    let uuid = sys::fs_uuid(top.as_raw_fd()).map_err(failed)?;
+    let id = sys::subvol_id(top.as_raw_fd()).map_err(failed)?;
+    if !uuid.eq_ignore_ascii_case(&p.uuid) || id != TOP_ID {
+        return Err(format!(
+            "{} mounted there is btrfs {uuid}'s subvolume {id}, not its top level",
+            p.device
+        ));
+    }
+    match mount_at(top_at)? {
+        Some(m) if m.fstype == "btrfs" && m.root == "/" => Ok(top),
+        m => Err(format!("{top_at}: the mount there is {m:?}")),
+    }
+}
+
+/// `/.bko-backup-snap` in TOP, made when it is missing.
+fn snaps_folder(top: &File) -> Result<File, String> {
+    let failed = |e: String| format!("/{BTRFS_DIR}: {e}");
+    let Some(snaps) = open_in(top, BTRFS_DIR).map_err(|e| failed(e.to_string()))? else {
+        return make_private(top, BTRFS_DIR);
+    };
+    // Left by an earlier run and not swept: only a folder of root's alone
+    // is used.
+    closed(&snaps).map_err(failed)?;
+    Ok(snaps)
+}
+
+/// The snapshot of S, a subvolume under TOP, made in `STAMP_DIR`: read-only,
+/// but the top level's, which `finish_snapshot` has yet to change.
+fn create_snapshot(top: &File, s: &Subvol, stamp_dir: &File) -> Result<(), String> {
+    // autorewritten
+    let source = subvolume(top, &s.path, s.id)?;
+    sys::snap_create(
+        stamp_dir.as_raw_fd(),
+        &s.id.to_string(),
+        source.as_raw_fd(),
+        s.id != TOP_ID,
+    )
+    .map_err(|e| {
+        let path = if s.path.is_empty() {
+            "<top level>"
+        } else {
+            &s.path
+        };
+        format!("subvolume {} ({path}) can't be snapshotted: {e}", s.id)
+    })
+}
+
+/// The snapshot of subvolume ID in `STAMP_DIR` checked to be one.  The top
+/// level's is first given its root directory's times in `ROOT_BEFORE`, and
+/// made read-only.
+fn finish_snapshot(
+    stamp_dir: &File,
+    id: u64,
+    root_before: Option<&std::fs::Metadata>,
+) -> Result<(), String> {
+    // autorewritten
+    let snap = open_in(stamp_dir, &id.to_string())
+        .map_err(|e| format!("its snapshot of {id}: {e}"))?
+        .ok_or_else(|| format!("its snapshot of {id} isn't there"))?;
+    if id == TOP_ID {
+        if let Some(before) = root_before {
+            put_times_back(&snap, before).map_err(|e| {
+                format!("the top level's snapshot: its root's times can't be put back: {e}")
+            })?;
+        }
+        sys::set_readonly(snap.as_raw_fd())
+            .map_err(|e| format!("the top level's snapshot can't be made read-only: {e}"))?;
+    }
+    if snap.metadata().map_err(|e| e.to_string())?.ino() != sys::BTRFS_SUBVOL_ROOT_INO {
+        return Err(format!("its snapshot of {id} isn't a subvolume"));
+    }
+    Ok(())
+}
+
+/// The atime and mtime in BEFORE put on DIR, each if it could be read.
+fn put_times_back(dir: &File, before: &std::fs::Metadata) -> std::io::Result<()> {
+    let mut times = std::fs::FileTimes::new();
+    if let Ok(atime) = before.accessed() {
+        times = times.set_accessed(atime);
+    }
+    if let Ok(mtime) = before.modified() {
+        times = times.set_modified(mtime);
+    }
+    dir.set_times(times)
+}
+
+impl Made {
     /// Step 5 for P, once `snap` made its snapshots: the views, put in
     /// TAKEN.
     ///

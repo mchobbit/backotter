@@ -369,43 +369,544 @@ fn differences(want: &TermiosBuf, got: &TermiosBuf) -> Vec<String> {
 mod tests {
     use super::*;
 
+    const LFLAGS: [ffi::Tcflag; 5] = [ffi::ICANON, ffi::ECHO, ffi::ECHONL, ffi::ISIG, ffi::IEXTEN];
+    const IFLAGS: [ffi::Tcflag; 7] =
+        [ffi::BRKINT, ffi::ICRNL, ffi::INLCR, ffi::IGNCR, ffi::ISTRIP, ffi::INPCK, ffi::IXON];
+
     #[test]
-    fn raw_clears_only_its_bits() {
-        let mut t = Termios::default();
-        t.c_lflag = !0;
-        t.c_iflag = !0;
-        t.c_oflag = 0x5;
-        t.c_cflag = 0x1234;
-        t.c_cc = [7; ffi::NCCS];
-        let before = t;
-        make_raw(&mut t);
-        assert!(is_raw(&t));
-        assert!(!is_raw(&before));
-        assert_eq!(t.c_lflag & ffi::ICANON, 0);
-        assert_eq!(t.c_lflag & ffi::ISIG, 0);
-        assert_ne!(t.c_lflag, 0, "other lflag bits stay");
-        assert_eq!(t.c_iflag & ffi::IXON, 0);
-        assert_eq!((t.c_oflag, t.c_cflag), (0x5, 0x1234));
-        assert_eq!((t.c_cc[ffi::VMIN], t.c_cc[ffi::VTIME]), (1, 0));
-        let others = (0..ffi::NCCS).filter(|&i| i != ffi::VMIN && i != ffi::VTIME);
-        assert!(others.into_iter().all(|i| t.c_cc[i] == 7));
+    fn raw_clears_its_bits_and_no_others() {
+        // autorewritten
+        let mut full = TermiosBuf::new(0);
+        (full.t.c_iflag, full.t.c_oflag, full.t.c_cflag, full.t.c_lflag) = (!0, !0, !0, !0);
+        full.t.c_cc = [7; ffi::NCCS];
+        let mut want = full;
+        LFLAGS.iter().for_each(|bit| want.t.c_lflag ^= bit);
+        IFLAGS.iter().for_each(|bit| want.t.c_iflag ^= bit);
+        want.t.c_cc[ffi::VMIN] = 1;
+        want.t.c_cc[ffi::VTIME] = 0;
+        make_raw(&mut full.t);
+        assert_eq!(full.fields(), want.fields());
     }
 
     #[test]
-    fn differences_name_the_field() {
-        let a = TermiosBuf::new(0);
-        let mut b = a;
-        b.t.c_oflag = 3;
-        assert_eq!(differences(&a, &b), ["c_oflag is 0x3, not 0x0"]);
+    fn one_bit_left_is_not_raw() {
+        // autorewritten
+        let mut raw = Termios::default();
+        make_raw(&mut raw);
+        assert!(is_raw(&raw));
+        assert!(is_raw(&Termios { c_oflag: 1, c_cflag: 1, ..raw }), "neither is raw mode's");
+        for bit in LFLAGS {
+            assert!(!is_raw(&Termios { c_lflag: bit, ..raw }), "c_lflag {bit:#x}");
+        }
+        for bit in IFLAGS {
+            assert!(!is_raw(&Termios { c_iflag: bit, ..raw }), "c_iflag {bit:#x}");
+        }
+        for (at, value) in [(ffi::VMIN, 0), (ffi::VMIN, 2), (ffi::VTIME, 1)] {
+            let mut t = raw;
+            t.c_cc[at] = value;
+            assert!(!is_raw(&t), "c_cc[{at}] {value}");
+        }
     }
 
     #[test]
-    fn differences_leave_out_the_kernels_status_bits() {
-        let a = TermiosBuf::new(0);
-        let mut b = a;
-        b.t.c_lflag |= ffi::KERNEL_LFLAG;
-        assert!(differences(&a, &b).is_empty());
-        b.t.c_lflag |= ffi::ECHO;
-        assert_eq!(differences(&a, &b).len(), 1);
+    fn differences_name_each_field_but_not_the_kernels_bits() {
+        // autorewritten
+        let (mut want, mut got) = (TermiosBuf::new(1), TermiosBuf::new(2));
+        want.t.c_lflag = ffi::KERNEL_LFLAG;
+        assert!(differences(&want, &got).is_empty());
+        assert!(differences(&got, &want).is_empty());
+        want.t.c_oflag = 0x10;
+        got.t.c_oflag = 0x3;
+        got.t.c_lflag = ffi::ECHO;
+        got.t.c_cc[2] = 0x1a;
+        let echo = format!("c_lflag is {:#x}, not 0x0", ffi::ECHO);
+        let all = ["c_oflag is 0x3, not 0x10", &echo, "c_cc[2] is 0x1a, not 0x0"];
+        assert_eq!(differences(&want, &got), all);
+    }
+
+    /// What needs a terminal on fd 0, or something else there.  Each test
+    /// has this test program play a part (`player`) in a process of its
+    /// own, and looks at what came out.  The part checks the settings
+    /// itself.
+    #[cfg(target_os = "linux")]
+    mod on_fd_0 {
+        use super::*;
+        use std::env;
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::os::unix::process::{parent_id, CommandExt as _};
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        /// Which part to play.
+        const PART: &str = "BKO_TTY_TEST_PART";
+        /// In a shell: this test program again, `player` alone.
+        const PLAYER: &str = r#""$BKO_TTY_TEST_EXE" --exact "$BKO_TTY_TEST_NAME" --nocapture"#;
+        /// For stty: all that raw mode clears is set.
+        const COOKED: &str = "sane rows 30 cols 100 echonl brkint inlcr igncr istrip inpck \
+                              min 5 time 7";
+        const SIGTERM: i32 = 15;
+        const EIO: i32 = 5;
+        const ENOTTY: i32 = 25;
+
+        /// `program`, told to play `part`.
+        fn cast(program: &str, part: &str) -> Command {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let mut c = Command::new(program);
+            c.env(PART, part)
+                .env("BKO_TTY_TEST_EXE", env::current_exe().unwrap())
+                .env("BKO_TTY_TEST_NAME", format!("{module}::player"))
+                .env("SHELL", "/bin/sh");
+            c
+        }
+
+        /// What came out between the marks; without both, all of it is
+        /// shown, a failed assertion of the player's too.
+        fn between_marks(out: &[u8]) -> String {
+            let out = String::from_utf8_lossy(out);
+            let played = out.split_once("BEGIN").and_then(|(_, rest)| rest.split_once("END"));
+            played.unwrap_or_else(|| panic!("the part wasn't played out:\n{out}")).0.to_string()
+        }
+
+        /// Run the shell line `sh` on a new pty and return what came out.
+        /// `keys` are typed when READY is seen.  None: there is no `script`.
+        fn on_a_pty(part: &str, sh: &str, keys: &str) -> Option<String> {
+            // autorewritten
+            if let Err(e) = Command::new("script").arg("--version").output() {
+                // Not eprintln!, which is shown only for a test that fails.
+                let note = format!("script: {e}: the test of {part:?} is passed over\n");
+                io::stderr().write_all(note.as_bytes()).unwrap();
+                return None;
+            }
+            // `timeout`, for a player that hangs or was stopped.
+            let mut script = cast("timeout", part)
+                .args(["-k", "5", "20", "script", "-qec", sh, "/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Held to the end: `script` passes an end of file on as Ctrl-D.
+            let mut typed = script.stdin.take().unwrap();
+            let mut shown = script.stdout.take().unwrap();
+            let (mut out, mut buf, mut ready) = (Vec::new(), [0; 4096], false);
+            while let Ok(n @ 1..) = shown.read(&mut buf) {
+                out.extend_from_slice(&buf[..n]);
+                if !ready && out.windows(5).any(|w| w == b"READY") {
+                    ready = true;
+                    typed.write_all(keys.as_bytes()).unwrap();
+                }
+            }
+            script.wait().unwrap();
+            Some(between_marks(&out))
+        }
+
+        fn play(part: &str, stty: &str, keys: &str) -> Option<String> {
+            on_a_pty(part, &format!("stty {stty}; exec {PLAYER}"), keys)
+        }
+
+        /// Not a test of its own: the part the environment names, if any.
+        #[test]
+        fn player() {
+            // autorewritten
+            let Ok(part) = env::var(PART) else { return };
+            // Longer than `on_a_pty` waits: only for a player left alone.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(40));
+                std::process::exit(1);
+            });
+            say("BEGIN");
+            match part.as_str() {
+                "raw" => play_raw(),
+                "quiet" => play_quiet(),
+                "input" => play_input(),
+                "look" => play_look(),
+                "refused" => play_refused(),
+                "orphan" => play_orphan(),
+                "drain" => play_drain(),
+                "follower" => play_follower(),
+                "piped" => play_piped(),
+                "typed ahead" => play_typed_ahead(),
+                "no terminal" => play_no_terminal(),
+                _ => panic!("no part {part}"),
+            }
+            say("END");
+        }
+
+        fn say(s: &str) {
+            let mut out = io::stdout();
+            out.write_all(s.as_bytes()).and_then(|()| out.flush()).unwrap();
+        }
+
+        fn stty(args: &str) {
+            assert!(Command::new("stty").args(args.split(' ')).status().unwrap().success());
+        }
+
+        fn now() -> TermiosBuf {
+            let mut t = TermiosBuf::new(0);
+            ffi::get_attr(0, &mut t).unwrap();
+            t
+        }
+
+        #[track_caller]
+        fn assert_now(want: &TermiosBuf) {
+            assert_eq!(now().fields(), want.fields());
+        }
+
+        /// Of SIGHUP (bit 0) and SIGTERM (bit 14), those with a handler.
+        fn caught() -> u64 {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap();
+            u64::from_str_radix(mask.trim(), 16).unwrap() & BOTH
+        }
+        const BOTH: u64 = (1 << 14) | 1;
+
+        /// SIGTERM to this process, back when its handler has run.
+        fn terminate_and_wait() {
+            // Never to $PPID alone: that is another program if this one is
+            // killed before the shell starts.
+            let id = std::process::id();
+            let kill = format!("test $PPID = {id} && kill -TERM {id}");
+            assert!(Command::new("sh").args(["-c", &kill]).status().unwrap().success());
+            wait_until(Quiet::signalled);
+        }
+
+        #[track_caller]
+        fn wait_until(seen: impl Fn() -> bool) {
+            let start = Instant::now();
+            while !seen() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn read(input: &mut Input, timeout_ms: i32) -> String {
+            let mut buf = [0; 4];
+            match input.read(&mut buf, timeout_ms) {
+                Ok(Got::Bytes(n)) => format!("{:?}", String::from_utf8_lossy(&buf[..n])),
+                Ok(Got::Timeout) => "timeout".to_string(),
+                Ok(Got::Interrupted) => "interrupted".to_string(),
+                Ok(Got::Eof) => "eof".to_string(),
+                Err(e) => e.to_string(),
+            }
+        }
+
+        /// The reset bytes as `shout` makes them come out.
+        fn shouted_reset(lines: Lines, caps: Caps, rows: u16, cols: u16) -> String {
+            let reset = Out::reset_bytes(lines, caps, rows, cols);
+            String::from_utf8(reset).unwrap().to_ascii_uppercase()
+        }
+
+        /// Raw mode's settings, but the terminal now turns output into
+        /// capitals: what comes out small was sent after the original
+        /// settings, which don't, were back.
+        fn shout() {
+            const OLCUC: ffi::Tcflag = 0o2;
+            let mut t = now();
+            t.t.c_oflag |= OLCUC;
+            ffi::set_attr(0, ffi::TCSADRAIN, &t).unwrap();
+        }
+
+        #[test]
+        fn raw_mode_is_put_back_once_after_the_reset_bytes() {
+            let Some(out) = play("raw", COOKED, "") else { return };
+            let (dropped, panicked) = out.split_once('|').unwrap();
+            let first = shouted_reset(Lines::Dec, Caps::ALL, 30, 100);
+            let second = shouted_reset(Lines::Utf8, Caps::NONE, 2, 7);
+            assert_eq!(dropped, format!("A{first}B{second}C"));
+            let message = panicked.strip_prefix(&shouted_reset(Lines::Ascii, Caps::ALL, 2, 7));
+            let message = message.expect("the reset bytes come before the message");
+            assert!(message.contains("oops") && message.ends_with('D'), "{message:?}");
+        }
+
+        fn play_raw() {
+            // autorewritten
+            let before = now();
+            let mut raw = before;
+            make_raw(&mut raw.t);
+            restore();
+            assert_now(&before);
+
+            let mode = RawMode::enter(Lines::Dec, Caps::ALL).unwrap();
+            assert_now(&raw);
+            shout();
+            say("A");
+            drop(mode);
+            assert_now(&before);
+            say("B");
+
+            // Entered twice: back to the first original, with the last
+            // profile and the size of that moment, and only once.
+            let mode = RawMode::enter(Lines::Dec, Caps::ALL).unwrap();
+            shout();
+            let again = RawMode::enter(Lines::Ascii, Caps::ALL).unwrap();
+            assert_now(&raw);
+            shout();
+            again.set_reset(Lines::Utf8, Caps::NONE);
+            stty("rows 2 cols 7");
+            drop(mode);
+            assert_now(&before);
+            drop(again);
+            restore();
+            say("C|");
+
+            let mode = RawMode::enter(Lines::Ascii, Caps::ALL).unwrap();
+            shout();
+            std::panic::catch_unwind(|| panic!("oops")).unwrap_err();
+            assert_now(&before);
+            drop(mode);
+
+            // Its hook is set once only: another in its place stays alone.
+            std::panic::set_hook(Box::new(|_| {}));
+            let mode = RawMode::enter(Lines::Ascii, Caps::ALL).unwrap();
+            std::panic::catch_unwind(|| panic!("unseen")).unwrap_err();
+            let _ = std::panic::take_hook();
+            assert_now(&raw);
+            drop(mode);
+            say("D");
+        }
+
+        #[test]
+        fn fd_1_need_not_be_a_terminal() {
+            let sh = format!("stty {COOKED}; {PLAYER} | cat");
+            let Some(out) = on_a_pty("piped", &sh, "") else { return };
+            let reset = Out::reset_bytes(Lines::Utf8, Caps::ALL, 30, 100);
+            assert!(out.starts_with(&String::from_utf8(reset).unwrap()), "{out:?}");
+        }
+
+        fn play_piped() {
+            // autorewritten
+            let before = now();
+            let there_and_back = || {
+                let mode = RawMode::enter(Lines::Utf8, Caps::ALL).unwrap();
+                assert!(is_raw(&now().t));
+                drop(mode);
+                assert_now(&before);
+            };
+            there_and_back();
+            let quiet = Quiet::enter().unwrap();
+            assert_eq!(now().t.c_lflag & ffi::ECHO, 0);
+            drop(quiet);
+            assert_now(&before);
+
+            // Also when the reset bytes can't be written.
+            let pipe = io::stdout().as_fd().try_clone_to_owned().unwrap();
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            ffi::dup_onto(full.as_raw_fd(), 1).unwrap();
+            there_and_back();
+            ffi::dup_onto(pipe.as_raw_fd(), 1).unwrap();
+        }
+
+        /// What was typed before is still there to read; and echo, off
+        /// before, stays off.
+        #[test]
+        fn nothing_typed_is_thrown_away() {
+            let Some(out) = play("typed ahead", "sane -echo", "abc\n") else { return };
+            assert!(out.ends_with(r#""abc\n""#), "{out:?}");
+        }
+
+        fn play_typed_ahead() {
+            // autorewritten
+            let before = now();
+            say("READY");
+            assert!(ffi::poll_in(0, 5000).unwrap());
+            drop(RawMode::enter(Lines::Utf8, Caps::ALL).unwrap());
+            assert_now(&before);
+            assert!(ffi::poll_in(0, 0).unwrap(), "raw mode");
+            drop(Quiet::enter().unwrap());
+            assert_now(&before);
+            assert!(ffi::poll_in(0, 0).unwrap(), "quiet");
+            assert!(check_tty().1);
+            say(&read(&mut Input::new(), 0));
+        }
+
+        #[test]
+        fn quiet_is_undone_before_a_signal_ends_the_program() {
+            let back = r#"test "$(stty -g)" = "$was" && echo back"#;
+            let sh =
+                format!("stty {COOKED}; was=$(stty -g); {PLAYER}; echo died $?; {back}; echo END");
+            let Some(out) = on_a_pty("quiet", &sh, "") else { return };
+            assert!(out.starts_with("quiet") && !out.contains("alive"), "{out:?}");
+            assert!(out.ends_with("died 143\r\nback\r\n"), "{out:?}");
+        }
+
+        fn play_quiet() {
+            // autorewritten
+            let before = now();
+            let mut silent = before;
+            LFLAGS.iter().for_each(|bit| silent.t.c_lflag &= !bit);
+            silent.t.c_cc[ffi::VMIN] = 1;
+            silent.t.c_cc[ffi::VTIME] = 0;
+
+            assert_eq!(caught(), 0);
+            let quiet = Quiet::enter().unwrap();
+            assert_now(&silent);
+            assert_eq!((caught(), Quiet::signalled()), (BOTH, false));
+            drop(quiet);
+            assert_now(&before);
+            assert_eq!(caught(), 0);
+
+            // Kept: still caught after the drop, and the signal waits.
+            keep_signals_caught(true);
+            let quiet = Quiet::enter().unwrap();
+            terminate_and_wait();
+            drop(quiet);
+            assert_now(&before);
+            assert_eq!((caught(), ffi::take_signal()), (BOTH, Some(SIGTERM)));
+            keep_signals_caught(false);
+            give_back_signals();
+            assert_eq!(caught(), 0);
+
+            let quiet = Quiet::enter().unwrap();
+            terminate_and_wait();
+            say("quiet");
+            drop(quiet);
+            say("alive");
+        }
+
+        #[test]
+        fn input_is_read_as_it_comes() {
+            let Some(out) = play("input", COOKED, "ab\rdef") else { return };
+            assert_eq!(out, r#"timeout READY "ab\rd" "ef" interrupted"#);
+        }
+
+        fn play_input() {
+            // autorewritten
+            let mut raw = now();
+            make_raw(&mut raw.t);
+            ffi::set_attr(0, ffi::TCSADRAIN, &raw).unwrap();
+            let mut input = Input::default();
+            let start = Instant::now();
+            let nothing = read(&mut input, 50);
+            assert!(start.elapsed() >= Duration::from_millis(50));
+            say(&format!("{nothing} READY "));
+            let (four, rest) = (read(&mut input, 5000), read(&mut input, 5000));
+
+            // To this very thread, which waits in poll, until it is seen.
+            ffi::catch_hup_term();
+            let thread = std::fs::read_link("/proc/thread-self").unwrap();
+            let id = thread.file_name().unwrap().to_str().unwrap();
+            // It ends by itself when the thread is gone.
+            let kill = format!("while sleep 0.05 && kill -TERM {id}; do :; done 2>/dev/null");
+            let mut killer =
+                Command::new("sh").args(["-c", &kill]).stdin(Stdio::null()).spawn().unwrap();
+            let signal = read(&mut input, 5000);
+            killer.kill().unwrap();
+            killer.wait().unwrap();
+            say(&format!("{four} {rest} {signal}"));
+        }
+
+        #[test]
+        fn size_and_check_tty() {
+            let Some(out) = play("look", COOKED, "") else { return };
+            assert_eq!(out, "");
+        }
+
+        fn play_look() {
+            // autorewritten
+            assert_eq!(size(), Size { rows: 30, cols: 100, assumed: false });
+            for none in ["rows 0 cols 0", "rows 0 cols 9", "rows 9 cols 0"] {
+                stty(none);
+                assert_eq!(size(), Size { rows: 24, cols: 80, assumed: true }, "{none}");
+            }
+            stty("rows 1 cols 1");
+            assert_eq!(size(), Size { rows: 1, cols: 1, assumed: false });
+            let before = now();
+            let n = before.fields().len();
+            let ok = format!("check-tty: ok: raw mode set and put back, {n} fields as expected");
+            assert_eq!(check_tty(), (vec![ok], true));
+            assert_now(&before);
+        }
+
+        /// A background job whose shell has gone may read the settings, but
+        /// setting them, or reading input, is an EIO.
+        #[test]
+        fn a_terminal_that_refuses() {
+            let Some(out) = play("refused", "sane rows 30 cols 100", "line\n") else { return };
+            let reset = Out::reset_bytes(Lines::Utf8, Caps::ALL, 30, 100);
+            let want = format!("eof|{}", String::from_utf8(reset).unwrap());
+            assert!(out.ends_with(&want), "{out:?}");
+        }
+
+        fn play_refused() {
+            say("READY");
+            let sh = format!("exec 3<&0; BKO_TTY_TEST_SHELL=$$ {PLAYER} <&3 &");
+            let mut shell = cast("sh", "orphan");
+            let orphan = shell.args(["-c", &sh]).process_group(0).stdin(Stdio::inherit());
+            say(&between_marks(&orphan.output().unwrap().stdout));
+        }
+
+        fn play_orphan() {
+            // autorewritten
+            let shell = env::var("BKO_TTY_TEST_SHELL").unwrap();
+            wait_until(|| parent_id().to_string() != shell);
+            // Of fd 0: fd 1 is a pipe.
+            assert_eq!(size(), Size { rows: 30, cols: 100, assumed: false });
+            assert_eq!(Quiet::enter().err().unwrap().raw_os_error(), Some(EIO));
+            assert_eq!(caught(), 0);
+            let eio = io::Error::from_raw_os_error(EIO);
+            let lines = ["setting raw mode", "putting the settings back"]
+                .map(|what| format!("check-tty: FAIL: {what}: {eio}"));
+            assert_eq!(check_tty(), (lines.to_vec(), false));
+            say(&read(&mut Input::new(), 5000));
+            // Part of it may have been taken, so there is something to put
+            // back.
+            let refused = RawMode::enter(Lines::Utf8, Caps::ALL);
+            assert_eq!(refused.err().unwrap().raw_os_error(), Some(EIO));
+            say("|");
+            restore();
+            restore();
+        }
+
+        #[test]
+        fn drain_flushes_and_leaves_a_follower_alone() {
+            let Some(out) = play("drain", COOKED, "") else { return };
+            assert!(out.starts_with("first, second") && out.ends_with("third, fourth"), "{out:?}");
+        }
+
+        fn play_drain() {
+            // autorewritten
+            assert!(ffi::session_leader());
+            let before = now();
+            io::stdout().write_all(b"first, ").unwrap();
+            drain_if_leader();
+            io::stderr().write_all(b"second").unwrap();
+            assert_now(&before);
+            // In the background, where setting anything would stop it.
+            let mut follower = cast("sh", "follower");
+            follower.args(["-c", &format!("exec {PLAYER}")]).process_group(0);
+            assert!(follower.status().unwrap().success());
+        }
+
+        fn play_follower() {
+            io::stdout().write_all(b"third, ").unwrap();
+            drain_if_leader();
+            io::stderr().write_all(b"fourth").unwrap();
+        }
+
+        #[test]
+        fn without_a_terminal() {
+            for (path, read) in [("/dev/null", "eof"), ("/", "Is a directory (os error 21)")] {
+                let mut player = cast("sh", "no terminal");
+                player.args(["-c", &format!("exec {PLAYER}")]).stdin(File::open(path).unwrap());
+                assert_eq!(between_marks(&player.output().unwrap().stdout), read);
+            }
+        }
+
+        fn play_no_terminal() {
+            // autorewritten
+            assert_eq!(size(), Size { rows: 24, cols: 80, assumed: true });
+            let fail = "check-tty: FAIL: standard input is not a terminal".to_string();
+            assert_eq!(check_tty(), (vec![fail], false));
+            let raw = RawMode::enter(Lines::Utf8, Caps::ALL);
+            assert_eq!(raw.err().unwrap().raw_os_error(), Some(ENOTTY));
+            restore();
+            // The signals stay as they were: default, then caught by the caller.
+            for was in [0, BOTH] {
+                assert_eq!(caught(), was);
+                assert_eq!(Quiet::enter().err().unwrap().raw_os_error(), Some(ENOTTY));
+                assert_eq!(caught(), was);
+                ffi::catch_hup_term();
+            }
+            say(&read(&mut Input::new(), 0));
+        }
     }
 }

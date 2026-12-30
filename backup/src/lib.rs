@@ -74,107 +74,99 @@ fn no_cores(cmd: &Command) {
 }
 
 /// The program: ARGS without its name; the exit status.
-#[allow(clippy::too_many_lines, reason = "one arm a command")]
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     // bko-holt's dump of a ZimaOS system's disks (`dump --disk`, which
     // `bko_holt::dump_layout` runs in-process here too) reads each disk's
     // table in a process of its own: this program again, by
     // /proc/self/exe, as `zimaos-read-gpt DEVICE SS` (holt/src/zimaos.rs
     // `read_command`).  Not a command of bko-backup's: not in the usage.
-    if args.first().map(String::as_str) == Some(bko_holt::zimaos::READ_GPT) {
-        return bko_holt::zimaos::read_gpt_main(&args[1..]);
+    if let Some((first, rest)) = args.split_first()
+        && first == bko_holt::zimaos::READ_GPT
+    {
+        return bko_holt::zimaos::read_gpt_main(rest);
     }
-    let json_asked = args.iter().any(|a| api::is_json_flag(a));
+    // Asked for even on a line that doesn't parse: a caller that reads JSON
+    // gets its error document.
+    let json = args.iter().any(|a| api::is_json_flag(a));
     let cmd = match cli::parse(args) {
-        Ok(c) => c,
-        Err(e) => {
-            let stop = Stop::new(Exit::Usage, "bad_args", e);
-            api::write_stderr(&format!("bko-backup: {}\n\n{}\n", stop.text, cli::USAGE));
-            if json_asked {
-                api::write_stdout(&api::error_doc(&stop));
-            }
-            return stop.exit.code();
+        Ok(cmd) => cmd,
+        Err(why) => {
+            let stop = Stop::new(Exit::Usage, "bad_args", why);
+            return stopped(&stop, &format!("\n{}\n", cli::USAGE), json);
         }
     };
     no_cores(&cmd);
-    let (json, done) = match cmd {
-        Command::Help => {
-            api::write_stdout(cli::USAGE);
-            return 0;
-        }
-        Command::Version { json: true } => {
-            api::write_stdout(&api::api_doc());
-            return 0;
-        }
+    match carry_out(cmd) {
+        Ok(exit) => exit.code(),
+        Err(stop) => stopped(&stop, "", json),
+    }
+}
+
+/// Tells why the program stopped: STOP's line, then MORE, on standard error
+/// in one write; with JSON the error document on standard output.  The exit
+/// status.
+fn stopped(stop: &Stop, more: &str, json: bool) -> u8 {
+    api::write_stderr(&format!("bko-backup: {}\n{more}", stop.text));
+    if json {
+        api::write_stdout(&api::error_doc(stop));
+    }
+    stop.exit.code()
+}
+
+/// Does what CMD asks, its answer on standard output: the exit status.  An
+/// `Err` is still to be said (`stopped`); a backup says its own (`back_up`).
+/// Each `Report` is closed by then, with the log it may hold open.
+fn carry_out(cmd: Command) -> Result<Exit, Stop> {
+    // autorewritten
+    use run::report::Report;
+
+    match cmd {
+        Command::Help => api::write_stdout(cli::USAGE),
+        Command::Version { json: true } => api::write_stdout(&api::api_doc()),
         Command::Version { json: false } => {
             api::write_stdout(&format!("bko-backup {}\n", api::VERSION));
-            return 0;
         }
         Command::Setup { answers, new_id } => {
-            let mut rep = run::report::Report::default();
-            let done =
-                setup::on_this_machine(answers.as_deref(), &setup::Options { new_id }, &mut rep);
-            match done {
-                // The lock released with setup's host: the run takes its own.
-                Ok(d) if d.first_run => {
-                    let mut rep = run::report::Report::default();
-                    let done = run::on_this_machine(&run::Options::default(), &mut rep);
-                    return run::decide::exit_of(&done).code();
-                }
-                Ok(_) => (false, Ok(())),
-                Err(e) => (false, Err(e)),
+            let mut rep = Report::default();
+            let options = setup::Options { new_id };
+            let done = setup::on_this_machine(answers.as_deref(), &options, &mut rep)?;
+            if done.first_run {
+                // The lock was released with setup's host: the run takes
+                // its own.
+                return Ok(back_up(run::Options::default(), false));
             }
         }
         Command::Run {
             json,
             dry_run,
             no_stick,
-        } => {
-            let mut rep = run::report::Report::default();
-            let done = run::on_this_machine(&run::Options { dry_run, no_stick }, &mut rep);
-            if json {
-                api::write_stdout(&api::line(&run::report::run_doc(&rep, &done)));
-            }
-            return run::decide::exit_of(&done).code();
+        } => return Ok(back_up(run::Options { dry_run, no_stick }, json)),
+        Command::Status { json } => {
+            let s = status::on_this_machine()?;
+            api::write_stdout(&if json {
+                api::line(&status::doc(&s))
+            } else {
+                status::human(&s)
+            });
         }
-        Command::Status { json } => match status::on_this_machine() {
-            Ok(s) => {
-                if json {
-                    api::write_stdout(&api::line(&status::doc(&s)));
-                } else {
-                    api::write_stdout(&status::human(&s));
-                }
-                return 0;
-            }
-            Err(e) => (json, Err(e)),
-        },
         Command::Stick {
             stick,
             allow_fixed_disk,
         } => {
-            let mut rep = run::report::Report::default();
             let ask = stick::find::Ask {
                 stick,
                 allow_fixed: allow_fixed_disk,
             };
-            (false, stick::cmd::stick_this_machine(&ask, &mut rep))
+            stick::cmd::stick_this_machine(&ask, &mut Report::default())?;
         }
         Command::StickRepair { stick } => {
-            let mut rep = run::report::Report::default();
-            (
-                false,
-                stick::cmd::repair_this_machine(stick.as_deref(), &mut rep),
-            )
+            stick::cmd::repair_this_machine(stick.as_deref(), &mut Report::default())?;
         }
         Command::Check { full, repair } => {
-            let mut rep = run::report::Report::default();
-            let done = run::check_this_machine(full, repair, &mut rep);
-            (false, done)
+            run::check_this_machine(full, repair, &mut Report::default())?;
         }
-        Command::Prune { dry_run } => {
-            let mut rep = run::report::Report::default();
-            (false, run::prune_this_machine(dry_run, &mut rep))
-        }
+        Command::Prune { dry_run } => run::prune_this_machine(dry_run, &mut Report::default())?,
         Command::VerifyRelease {
             manifest,
             files,
@@ -187,26 +179,28 @@ pub fn main(args: &[String]) -> u8 {
                 older,
                 list,
             };
-            let done = release::Here::this_machine()
-                .and_then(|here| release::verify(&ask, &here))
-                .and_then(|text| release::answer(&mut std::io::stdout().lock(), &text));
-            (false, done)
+            let text = release::verify(&ask, &release::Here::this_machine()?)?;
+            // Not `write_stdout`: a script must learn that it got a part.
+            release::answer(&mut std::io::stdout().lock(), &text)?;
         }
         Command::Install { switch } => {
-            let mut rep = run::report::Report::default();
-            (false, setup::place_only::on_this_machine(switch, &mut rep))
-        }
-    };
-    match done {
-        Ok(()) => 0,
-        Err(stop) => {
-            api::write_stderr(&format!("bko-backup: {}\n", stop.text));
-            if json {
-                api::write_stdout(&api::error_doc(&stop));
-            }
-            stop.exit.code()
+            setup::place_only::on_this_machine(switch, &mut Report::default())?;
         }
     }
+    Ok(Exit::Checked)
+}
+
+/// One backup, as O says; with JSON its result document on standard output.
+/// On Linux a run says itself why it stopped (run/mod.rs `finish`); off it,
+/// where there are no backups, only the document does.  So only the exit
+/// status is left to give.
+fn back_up(o: run::Options, json: bool) -> Exit {
+    let mut rep = run::report::Report::default();
+    let done = run::on_this_machine(&o, &mut rep);
+    if json {
+        api::write_stdout(&api::line(&run::report::run_doc(&rep, &done)));
+    }
+    run::decide::exit_of(&done)
 }
 
 #[cfg(test)]

@@ -119,40 +119,56 @@ impl Address {
         ("RUSTIC_REPOSITORY", std::str::from_utf8(&self.0).unwrap_or_default().trim_end())
     }
 
-    /// TEXT with the login's password, in each form it may have there, as
-    /// `REDACTED`.
+    /// TEXT with the login's password as `REDACTED`, in each form it may
+    /// have there: as the address holds it, encoded as `new` does, and as it
+    /// was typed.
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
-        let url = self.vars().1;
-        let password = url
-            .split_once("://")
-            .and_then(|(_, r)| r.split('/').next())
-            .and_then(|a| a.rsplit_once('@'))
-            .and_then(|(u, _)| u.split_once(':'))
-            .map(|(_, p)| p.as_bytes())
-            .unwrap_or_default();
-        let raw = decode(password);
-        let mut forms = [password.to_vec(), encode(&raw), raw];
-        // The longest first, so that one that holds another goes whole.
-        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        // autorewritten
         let mut out = text.to_vec();
-        for f in forms.iter().filter(|f| !f.is_empty()) {
-            let mut next = Vec::with_capacity(out.len());
-            let mut i = 0;
-            while i < out.len() {
-                if out[i..].starts_with(f) {
-                    next.extend_from_slice(b"REDACTED");
-                    i += f.len();
-                } else {
-                    next.push(out[i]);
-                    i += 1;
-                }
-            }
+        let Some(password) = self.password() else { return out };
+        let mut typed = decode(password);
+        let mut encoded = encode(&typed);
+        let mut forms = [password, &encoded, &typed];
+        // The longest first, so that one that holds another goes whole.
+        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        for form in forms {
+            let next = redacted(&out, form);
+            // It may still hold the forms to come.
             wipe(&mut out);
             out = next;
         }
-        forms.iter_mut().for_each(|f| wipe(f));
+        wipe(&mut typed);
+        wipe(&mut encoded);
         out
     }
+
+    /// The login's password as the address holds it; None without one, or
+    /// with an empty one.
+    fn password(&self) -> Option<&[u8]> {
+        let (_, address) = self.vars().1.split_once("://")?;
+        let server = address.split('/').next()?;
+        let (login, _) = server.rsplit_once('@')?;
+        let (_, password) = login.split_once(':')?;
+        (!password.is_empty()).then_some(password.as_bytes())
+    }
+}
+
+/// TEXT with each SECRET (not empty) as `REDACTED`.
+fn redacted(text: &[u8], secret: &[u8]) -> Vec<u8> {
+    // autorewritten
+    const MARK: &[u8] = b"REDACTED";
+    // Room for as many as TEXT can hold: growing would leave a copy behind,
+    // with any other form of the password in it.
+    let most = text.len() / secret.len();
+    let mut out = Vec::with_capacity(text.len() + most * MARK.len().saturating_sub(secret.len()));
+    let mut rest = text;
+    while let Some(at) = rest.windows(secret.len()).position(|here| here == secret) {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(MARK);
+        rest = &rest[at + secret.len()..];
+    }
+    out.extend_from_slice(rest);
+    out
 }
 
 #[cfg(test)]

@@ -139,21 +139,24 @@ pub(crate) fn geometry(v: &Value, dev: &str) -> Result<(u64, u64), String> {
 /// is there and can't be read either gets `KEPT_UNREAD`, and with
 /// --accept-luks-defaults is made anew: `storage.luks_headers` drops it (but
 /// not a `sealed_system`'s own, which stays refused).
-/// None when there is nothing to add, so any other dump's layout is as it
-/// was, byte for byte.
+/// None when no container is unread, or only ones whose kept header's file
+/// isn't there or isn't the one the dump kept: so any other dump's layout is
+/// as it was, byte for byte.
 pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
-    let mut found: Vec<(String, String, Value)> = Vec::new();
+    // autorewritten
+    let mut found: Vec<(&Value, &str, &Value)> = Vec::new();
     each_device(v, &mut |d| {
-        if let (Some(n), Some(c)) = (d.get_str("name"), d.get("content")) {
-            if unread(c).is_some() {
-                found.push((n.to_string(), super::unrecognised::called(d, n), c.clone()));
+        if let (Some(dev), Some(content)) = (d.get_str("name"), d.get("content")) {
+            if unread(content).is_some() {
+                found.push((d, dev, content));
             }
         }
     });
     let mut out: Option<Value> = None;
-    let mut dropped: Vec<String> = Vec::new();
-    for (dev, name, mut c) in found {
-        if let Some(h) = crate::luksheader::kept(v, &dev) {
+    for (device, dev, content) in found {
+        let mut content = content.clone();
+        let mut made_anew = false;
+        if let Some(h) = crate::luksheader::kept(v, dev) {
             let file = crate::luksheader::path_at_load(
                 opts.luks_header_dir.as_deref(),
                 &opts.layout,
@@ -163,40 +166,35 @@ pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
             if crate::luksheader::check_file(&file, h).is_some() {
                 continue;
             }
-            match crate::luksheader::read_kept(&file, c.get_str("uuid")) {
-                Ok(read) => c = read,
-                Err(e) => {
-                    c.put(KEPT_UNREAD, e);
-                    let given = &opts.accept_luks_defaults;
-                    if sealed_system(v, &dev).is_none()
-                        && (given.contains(&dev) || given.contains(&name))
-                    {
-                        dropped.push(dev.clone());
-                    }
+            match crate::luksheader::read_kept(&file, content.get_str("uuid")) {
+                Ok(read) => content = read,
+                Err(why) => {
+                    content.put(KEPT_UNREAD, why);
+                    let name = super::unrecognised::called(device, dev);
+                    let mut accepted = opts.accept_luks_defaults.iter();
+                    made_anew = accepted.any(|a| *a == dev || *a == name)
+                        && sealed_system(v, dev).is_none();
                 }
             }
         }
-        if unread(&c).is_some() && c.at(&["segments", "0"]).is_none() {
-            if let Ok((off, ss)) = geometry(v, &dev) {
-                let seg = Obj::new()
+        if unread(&content).is_some() && content.at(&["segments", "0"]).is_none() {
+            if let Ok((offset, sector)) = geometry(v, dev) {
+                let segment = Obj::new()
                     .set("id", "0")
                     .set("type", "crypt")
-                    .set("offset", off.to_string())
+                    .set("offset", offset.to_string())
                     .set("size", "dynamic")
-                    .set("sector_size", ss)
-                    .build();
-                c.put("segments", Value::Arr(vec![seg]));
+                    .set("sector_size", sector);
+                content.put("segments", vec![segment]);
             }
         }
-        set_content(out.get_or_insert_with(|| v.clone()), &dev, &c);
-    }
-    if !dropped.is_empty() {
-        if let Some(all) = out
-            .as_mut()
-            .and_then(|o| o.at_mut(&["storage", "luks_headers"]))
-            .and_then(Value::as_array_mut)
-        {
-            all.retain(|h| !dropped.iter().any(|d| h.get_str("device") == Some(d)));
+        let out = out.get_or_insert_with(|| v.clone());
+        set_content(out, dev, &content);
+        if made_anew {
+            let headers = out.at_mut(&["storage", "luks_headers"]);
+            if let Some(all) = headers.and_then(Value::as_array_mut) {
+                all.retain(|h| h.get_str("device") != Some(dev));
+            }
         }
     }
     out
@@ -205,32 +203,31 @@ pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
 /// The sections of `storage` whose devices can hold a container.
 const SECTIONS: [&str; 3] = ["disks", "md_arrays", "dm_devices"];
 
+/// Calls F with every device of `SECTIONS`, each before its partitions.
 fn each_device<'a>(v: &'a Value, f: &mut dyn FnMut(&'a Value)) {
-    for sec in SECTIONS {
-        let devs = v.at(&["storage", sec]).and_then(Value::as_array);
-        for d in devs.into_iter().flatten() {
+    for section in SECTIONS {
+        for d in v.arr_at(&["storage", section]) {
             f(d);
-            let parts = d.get("partitions").and_then(Value::as_array);
-            for p in parts.into_iter().flatten() {
-                f(p);
-            }
+            d.arr_at(&["partitions"]).iter().for_each(&mut *f);
         }
     }
 }
 
+/// Gives every device of `SECTIONS` named DEV, and every such partition, the
+/// content C.
 fn set_content(v: &mut Value, dev: &str, c: &Value) {
-    for sec in SECTIONS {
-        let devs = v.at_mut(&["storage", sec]).and_then(Value::as_array_mut);
-        for d in devs.into_iter().flatten() {
-            if d.get_str("name") == Some(dev) {
-                d.put("content", c.clone());
-            }
-            let parts = d.get_mut("partitions").and_then(Value::as_array_mut);
-            for p in parts.into_iter().flatten() {
-                if p.get_str("name") == Some(dev) {
-                    p.put("content", c.clone());
-                }
-            }
+    // autorewritten
+    let set = |d: &mut Value| {
+        if d.get_str("name") == Some(dev) {
+            d.put("content", c.clone());
+        }
+    };
+    for section in SECTIONS {
+        let devices = v.at_mut(&["storage", section]);
+        for d in devices.and_then(Value::as_array_mut).into_iter().flatten() {
+            set(d);
+            let partitions = d.get_mut("partitions").and_then(Value::as_array_mut);
+            partitions.into_iter().flatten().for_each(set);
         }
     }
 }

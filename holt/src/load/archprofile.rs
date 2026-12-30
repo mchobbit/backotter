@@ -1,26 +1,29 @@
-//! The empty profile every rustic-bko run of bko-holt's reads
-//! (holt-json.md, open question 5's open point, approved 2026-12-10 by
-//! the user): load (every stage and run, dry and real), its plan's raw
-//! image listing, `snapshot-layout` and `luks-headers` give the archiver
-//! `-P FILE`, an empty file of bko-holt's own, so no profile of the
-//! machine's applies: not `/etc/rustic/rustic.toml`, root's own
-//! (`~/.config/rustic`), nor one in the working directory, nor their
-//! `[global.hooks]` (`run-before`, `run-after`), `[restore]` or other
-//! options.
+//! The empty profile that every rustic-bko run of bko-holt's reads, so that
+//! no profile of the machine's applies: not `/etc/rustic/rustic.toml`,
+//! root's own (`~/.config/rustic`), nor one in the working directory, nor
+//! their `[global.hooks]` (`run-before`, `run-after`), `[restore]` or other
+//! options.  Load (every stage and run, dry and real), its plan's raw image
+//! listing, `snapshot-layout` and `luks-headers` give the archiver
+//! `-P FILE`, an empty file of bko-holt's own (holt-json.md, open question
+//! 5's open point, approved 2026-12-10 by the user: "The archiver's empty
+//! profile").
 //!
-//! rustic-bko 0.12.0+backotter.7 (`RusticConfig::merge_profile`): a `-P`
-//! value ending in `.toml` is the file's name as given, and an absolute
-//! one replaces each directory it is looked for in, so `-P /ABS/X.toml`
-//! reads that file and nothing else.  An empty one sets nothing; rustic
-//! logs only `[INFO] using config FILE`.  A missing one would log `[WARN]
-//! using no config file, ...`, which load passes on as a warning, so the
-//! file is made before every run.  `--help` and `--version` read no
-//! profile (clap answers them before the config is merged): their calls
-//! go without.  restic-bko reads no profile at all: nothing for it.
+//! What rustic-bko 0.12.0+backotter.7 does with `-P`
+//! (`RusticConfig::merge_profile`):
+//! - A value ending in `.toml` is the file's name as given, and an absolute
+//!   one replaces each directory it is looked for in: `-P /ABS/X.toml` reads
+//!   that file and nothing else.
+//! - An empty file sets nothing; rustic logs only `[INFO] using config FILE`.
+//! - A missing one would log `[WARN] using no config file, ...`, which load
+//!   passes on as a warning, so the file is made before every run.
+//!
+//! `--help` and `--version` read no profile (clap answers them before the
+//! config is merged): their calls go without.  restic-bko reads no profile
+//! at all: nothing for it.
 
 use std::path::{Path, PathBuf};
 
-/// The profile's file name in `RUN_DIR`.
+/// The profile's file name, in `RUN_DIR` or in a directory of a run's own.
 pub const NAME: &str = "archiver-profile.toml";
 
 /// The profile load's commands name: `RUN_DIR/archiver-profile.toml`.
@@ -38,9 +41,10 @@ pub fn args(archiver: &str) -> Vec<String> {
     }
 }
 
-/// Makes the empty profile AT (`path()` as a `Sys` sees it): its
-/// directory 0700, the file 0600 and empty, never through a link (an
-/// existing one is emptied in place).
+/// Makes the empty profile AT (`path()` as a `Sys` sees it), 0600: one that
+/// is there is emptied in place, a link refused, never written through.  Its
+/// directory is made 0700 where missing, and set to 0700 anyway if it is
+/// `RUN_DIR` or below.
 pub fn make_at(at: &Path) -> std::io::Result<()> {
     if let Some(dir) = at.parent() {
         super::exec::mkdir_private(dir)?;

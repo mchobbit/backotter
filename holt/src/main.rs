@@ -497,3 +497,222 @@ fn refused(e: &bko_holt::DumpError) -> ExitCode {
     }
     ExitCode::from(e.code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bko_holt::testutil::Tree;
+    use std::process::{Command, Stdio};
+
+    /// The arguments of `child`, joined by ASCII's unit separator.
+    const ARGS: &str = "BKO_HOLT_TEST_COMMAND";
+    /// What `child` prints first: the test runner's own lines end here.
+    const FROM_HERE: &str = "\u{1e}";
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// In a process that `run` started: `command`, and its status.
+    #[test]
+    fn child() {
+        let Ok(args) = std::env::var(ARGS) else {
+            return;
+        };
+        std::print!("{FROM_HERE}");
+        let args = args.split('\u{1f}').filter(|a| !a.is_empty());
+        let code = command(&args.map(str::to_string).collect::<Vec<_>>());
+        let _ = std::io::stdout().flush();
+        let status = (0..=u8::MAX).find(|n| ExitCode::from(*n) == code);
+        std::process::exit(status.unwrap().into());
+    }
+
+    /// `run_words` of LINE's words.
+    fn run(line: &str, dry: bool) -> (i32, String, String) {
+        run_words(&words(line), dry)
+    }
+
+    /// `command` of ARGS in a process of its own, in a DRY run or not: its
+    /// status, standard output and standard error.
+    fn run_words(args: &[String], dry: bool) -> (i32, String, String) {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "tests::child", "--nocapture"])
+            .env(ARGS, args.join("\u{1f}"))
+            .env(jsonout::NO_COMMIT_VAR, if dry { "1" } else { "" })
+            .stdin(Stdio::null());
+        let o = c.output().unwrap();
+        let [out, err] = [o.stdout, o.stderr].map(|b| String::from_utf8(b).unwrap());
+        let (_, out) = out.split_once(FROM_HERE).expect("the child ran");
+        (o.status.code().unwrap(), out.to_string(), err)
+    }
+
+    #[test]
+    fn whose_status_tells_what_was_done() {
+        for helper in WRITING_HELPERS {
+            for (rest, tells) in [
+                ("", true),
+                ("/dev/x y", true),
+                ("--help", false),
+                ("x -h", false),
+            ] {
+                let line = format!("{helper} {rest}");
+                assert_eq!(tells_what_it_did(&words(&line)), tells, "{line}");
+            }
+        }
+        for (line, tells) in [
+            ("recovery-key-file out", true),
+            ("recovery-words out --json", true),
+            ("luks-headers l d", true),
+            ("snapshot-layout out", true),
+            ("source close", true),
+            ("source close -h", false),
+            ("source open --disk close", false),
+            ("source --json close", false),
+            ("stick --json", false),
+            ("stick --copy id out --json", true),
+            ("stick --json --boot-default x", true),
+            ("stick close", false),
+            ("dump --copy", false),
+            ("load --boot-default", false),
+            ("zfs-mount a b", false),
+            ("rawpart-stage a b", false),
+            ("", false),
+        ] {
+            assert_eq!(tells_what_it_did(&words(line)), tells, "{line}");
+        }
+    }
+
+    /// The flags `dump --json`'s first pass skips the value of are those the
+    /// usage shows with one.
+    #[test]
+    fn dumps_flags_with_a_value() {
+        let mut shown: Vec<&str> = DUMP_USAGE
+            .lines()
+            .filter_map(|l| l.strip_prefix("  ").filter(|l| l.starts_with("--")))
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(_, v)| v.starts_with(|c: char| c.is_ascii_uppercase()))
+            .map(|(flag, _)| flag)
+            .collect();
+        shown.sort_unstable();
+        let mut skipped = DUMP_VALUE_FLAGS.to_vec();
+        skipped.sort_unstable();
+        assert_eq!(shown, skipped);
+    }
+
+    /// Every command reaches its own program, seen by its usage; a helper
+    /// that writes doesn't run at all in a dry run.
+    #[test]
+    fn each_command_is_its_own() {
+        // Here, too, the helpers that write to disks run outside a dry run.
+        // Only this keeps it harmless: none gets an argument it could work
+        // with, so each only says how it is used.  One that isn't in this list,
+        // and might need no argument, fails the test before any runs.
+        let writers = "snapcore-boot-areas boot-areas md-lbs umount-tree efi-dedupe grub-prefix \
+            grub-meta no-label luks1-digest raw-write write-table rewrite fat-set ufs-id \
+            btrfs-snapshot log-copy atimes-back ovl-origin root-meta";
+        let known: Vec<&str> = writers.split_whitespace().collect();
+        for verb in WRITING_HELPERS {
+            assert!(
+                known.contains(&verb),
+                "{verb}: what does it do without arguments?"
+            );
+        }
+
+        let public = "load report-bug recovery-key-file stick recovery-words luks-headers";
+        for name in public.split(' ').chain(["snapshot-layout", "source"]) {
+            let (code, out, err) = run(&format!("{name} --help"), false);
+            let usage = format!("Usage: bko-holt {name} ");
+            assert!(out.starts_with(&usage), "{name}: {out}");
+            assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        }
+        let readers =
+            "gnomeos-check zimaos-check zimaos-read-gpt zfs-mount xfs-mount ro-mount key-path";
+        let others = readers.split(' ').chain(["rawpart-stage"]);
+        for verb in others.chain(known) {
+            let (line, status, says) = match verb {
+                "snapcore-boot-areas" => (verb, 2, "usage: bko-holt boot-areas "),
+                "btrfs-snapshot" => (verb, 1, "bko-holt btrfs-snapshot: no VERB"),
+                // (It takes no argument, and refuses any; without one it
+                // would read its work on standard input.)
+                "atimes-back" => ("atimes-back x", 2, "| bko-holt atimes-back "),
+                _ => (verb, 2, &*format!("usage: bko-holt {verb} ")),
+            };
+            let (code, out, err) = run(line, false);
+            assert!(err.contains(says) && out.is_empty(), "{verb}: {out}{err}");
+            assert_eq!(code, status, "{verb}");
+        }
+        for verb in WRITING_HELPERS {
+            let refused = jsonout::helper_refusal(verb) + "\n";
+            assert_eq!(run(verb, true), (2, String::new(), refused));
+        }
+    }
+
+    #[test]
+    fn version_and_wrong_words() {
+        let version = format!("bko-holt {}\n", env!("CARGO_PKG_VERSION"));
+        for flag in ["-V", "--version"] {
+            // --json counts right after it only.
+            for line in [flag, &format!("{flag} x --json")] {
+                assert_eq!(run(line, false), (0, version.clone(), String::new()));
+            }
+            let (code, out, err) = run(&format!("{flag} --json=1"), false);
+            assert!(out.contains("\"bko-holt-api\""), "{out}");
+            assert_eq!((code, err.as_str()), (0, ""));
+            let (code, out, err) = run(&format!("{flag} --json=7"), false);
+            assert!(out.contains(r#""exit":2,"code":"schema_unknown""#), "{out}");
+            assert!(err.starts_with("bko-holt: --json=7: ") && err.lines().count() == 1);
+            assert_eq!(code, 2);
+        }
+        let err = |why: &str| format!("bko-holt: {why}\n\n{USAGE}\n");
+        let none = err("say dump or load");
+        assert_eq!(run("", false), (2, String::new(), none));
+        let wrong = err("unknown argument \"Dump\"");
+        assert_eq!(run("Dump", false), (2, String::new(), wrong));
+    }
+
+    /// dump's bad arguments: each line, then what is said of it.  Those with
+    /// --disk show where each flag's value goes; no disk is looked at.
+    #[test]
+    fn dump_arguments() {
+        const BAD: &str = "--disk: --disk needs a device
+            --compact --only-disk: --only-disk needs a disk
+            --exclude-disk: --exclude-disk needs a disk
+            --keep-luks-header: --keep-luks-header needs a device
+            --luks-header-dir: --luks-header-dir needs an absolute directory
+            --luks-header-dir run/x: --luks-header-dir needs an absolute directory
+            --sysroot: --sysroot needs a directory
+            --disk vdb x: unknown argument \"x\"
+            --disk vdb --keyboard-desktop: --keyboard-desktop doesn't go with --disk
+            --sysroot ROOT --disk vdb --only-disk a: --only-disk and --disk don't go together
+            --sysroot ROOT --disk vdb --exclude-disk b: --exclude-disk and --disk don't go together
+            --sysroot ROOT --disk vdb --keep-luks-header a: --keep-luks-header and --luks-header-dir don't go with --disk
+            --sysroot ROOT --disk vdb --luks-header-dir /x: --keep-luks-header and --luks-header-dir don't go with --disk";
+        let t = Tree::new("main-dump");
+        // ROOT is the tree's path, put in after the split: it may have a space.
+        let dump = |line: &str| {
+            let args = words(&format!("dump {line}")).into_iter();
+            let root = t.root().to_str().unwrap();
+            let args: Vec<_> = args.map(|w| w.replace("ROOT", root)).collect();
+            run_words(&args, false)
+        };
+        for (line, why) in BAD.lines().map(|l| l.split_once(": ").unwrap()) {
+            let err = format!("bko-holt dump: {why}\n\n{DUMP_USAGE}\n");
+            assert_eq!(dump(line), (2, String::new(), err), "{line}");
+        }
+        for line in ["-h", "--compact --help x", "--json --help", "--help --json"] {
+            let help = (0, DUMP_USAGE.to_string(), String::new());
+            assert_eq!(dump(line), help, "{line}");
+        }
+        let (code, out, err) = dump("--compact --json=1");
+        assert!(out.contains(r#""exit":2,"code":"json_not_here""#), "{out}");
+        let why = "--json=1: dump writes JSON already; run it without --json";
+        assert_eq!((code, err), (2, format!("bko-holt dump: {why}\n")));
+        // As a flag's value it is no --json.
+        let err = "bko-holt dump: --sysroot --json: not a directory\n".to_string();
+        assert_eq!(dump("--sysroot --json"), (2, String::new(), err));
+        // An empty tree: no system bko-holt knows; how to report a bug.
+        let (code, out, err) = dump("--sysroot ROOT");
+        assert!(!cfg!(target_os = "linux") || err.ends_with(&report_hint()));
+        assert_eq!((code, out.as_str()), (3, ""), "{err}");
+    }
+}

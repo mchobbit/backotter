@@ -11,6 +11,7 @@ use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
 use crate::bytes::{base64, hex, unbase64};
 use crate::load::plan::text_repo_redacted;
+use crate::load::{shell_quote, shell_word};
 
 /// Rewrites JSON and text with the pseudonyms that a `Sealer` chose for what a
 /// `Collector` learned.
@@ -395,177 +396,194 @@ fn map_blob(s: &str, key: &str, change: impl Fn(&[u8], bool) -> Vec<u8>) -> Opti
 }
 
 impl Redactor {
-    /// A plan's line with the stand-ins in a load option's optional data
-    /// back to the names (`unbytes`, as in the load option), where load
-    /// writes that data as other than text (`load::commands`, the UEFI
-    /// entries): as printf's octal escapes (`\162\157...`), or as
-    /// efibootmgr's --unicode text from even-length bytes that aren't
-    /// UTF-16 text (ASCII by pairs: characters past U+00FF, and at or
-    /// below it where a pair's high byte is 0, a NUL after a name).  For
-    /// checking (`bugreport::check_plan`), as `unredact`; the rest of the
-    /// line stays.
-    pub fn unredact_optional_data(&self, line: &str) -> String {
-        // Octal escapes, each run as one blob.
-        let b = line.as_bytes();
-        let esc = |i: usize| -> Option<u8> {
-            let d = b.get(i + 1..i + 4)?;
-            if b[i] != b'\\' || !d.iter().all(|c| (b'0'..=b'7').contains(c)) {
-                return None;
-            }
-            u8::try_from(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0'))).ok()
-        };
-        let mut out = String::with_capacity(line.len());
-        let mut i = 0;
-        while i < b.len() {
-            let start = i;
-            let mut run = Vec::new();
-            while let Some(c) = esc(i) {
-                run.push(c);
-                i += 4;
-            }
-            if run.is_empty() {
-                let ch = line[i..].chars().next().unwrap_or_default();
-                out.push(ch);
-                i += ch.len_utf8().max(1);
-                continue;
-            }
-            let back = self.unbytes(&run, true);
-            if back == run {
-                out.push_str(&line[start..i]);
-            } else {
-                out.extend(back.iter().map(|c| format!("\\{c:03o}")));
-            }
-        }
-        // Each --unicode argument whole, as its UTF-16LE bytes: ASCII by
-        // pairs is characters past U+00FF and at or below it alike (a
-        // name's last byte and a NUL after it).
-        let mut res = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        const FLAG: &str = " --unicode ";
-        while let Some(at) = rest.find(FLAG) {
-            let (head, tail) = rest.split_at(at + FLAG.len());
-            res.push_str(head);
-            let (word, len) = crate::load::shell_word(tail);
-            let bytes: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let back = self.unbytes(&bytes, true);
-            let units: Vec<u16> = back
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            match String::from_utf16(&units) {
-                Ok(t) if back != bytes => res.push_str(&crate::load::shell_quote(&t)),
-                _ => res.push_str(&tail[..len]),
-            }
-            rest = &tail[len..];
-        }
-        res.push_str(rest);
-        res
-    }
-
-    /// `bytes` undone.  The longest stand-in where several fit (`xx12`,
-    /// not `xx1` and a 2; `/home/xx1`, not `/home/x` and x1), as
-    /// `unredact` takes the longest pseudonym.
-    fn unbytes(&self, b: &[u8], short: bool) -> Vec<u8> {
-        let mut out = b.to_vec();
-        let mut i = 0;
-        while i < out.len() {
-            // `rev`: of two as long, the first (max_by_key takes the last).
-            let hit = self
-                .bin
-                .iter()
-                .rev()
-                .filter(|(_, t, s)| (!*s || short) && out[i..].starts_with(t))
-                .max_by_key(|(_, t, _)| t.len());
-            match hit {
-                Some((f, t, _)) => {
-                    out[i..i + t.len()].copy_from_slice(f);
-                    i += t.len();
-                }
-                None => i += 1,
-            }
-        }
-        if !short {
-            self.fat_serials(&mut out, false);
-        }
-        out
-    }
-
-    /// Identifiers in binary: EFI load options (`short`: their 4-byte MBR
-    /// signatures and 6-byte MACs too, and a name's 4- to 7-byte forms),
-    /// boot code, every other blob.  Same lengths, so every offset stays:
-    /// a name's stand-in is as long as the name (`Sealer::name_bin`).  A
-    /// pattern in `bin_edges` only where its edge fits in B.
+    /// Identifiers in a blob replaced: an EFI load option, boot code, any
+    /// other. `short`: also by the short patterns (such as 4-byte MBR
+    /// signatures, 6-byte MACs, a name's 4- to 7-byte forms), which match by
+    /// chance elsewhere. A stand-in is as long as the name
+    /// (`Sealer::name_bin`), so every offset stays.
     fn bytes(&self, b: &[u8], short: bool) -> Vec<u8> {
-        let mut out = b.to_vec();
-        let mut i = 0;
-        'outer: while i < out.len() {
-            for &k in self.bin_first.get(&out[i]).map_or(&[][..], Vec::as_slice) {
-                let (f, t, s) = &self.bin[k];
-                if (!*s || short)
-                    && out[i..].starts_with(f)
-                    && self
-                        .bin_edges
-                        .get(f)
-                        .is_none_or(|&(edge, wide)| bin_fits(edge, wide, b, i, f.len()))
-                {
-                    out[i..i + f.len()].copy_from_slice(t);
-                    i += f.len();
-                    continue 'outer;
-                }
-            }
-            i += 1;
-        }
+        // autorewritten
+        let mut out = overwrite_hits(b, |i| {
+            let candidates = self.bin_first.get(&b[i])?;
+            let mut patterns = candidates.iter().map(|&n| &self.bin[n]);
+            let (from, to, _) = patterns.find(|(from, _, only_short)| {
+                (short || !only_short) && b[i..].starts_with(from) && self.edge_fits(from, b, i)
+            })?;
+            Some((from, to))
+        });
         if !short {
             self.fat_serials(&mut out, true);
         }
         out
     }
 
-    /// A FAT boot sector's 4-byte volume serial (an EFI system partition's
-    /// "UUID", 122A-10FD), in its place only: at 39 (FAT12, FAT16) or 67
-    /// (FAT32) of a sector that is one, which an image of an ESP's sectors
-    /// holds twice (the boot sector and its backup).  Elsewhere a 4-byte
-    /// run matches by chance, as `bytes` says.  `redacting`: original to
-    /// pseudonym, else back (`unbytes`, for the proof in `check_plan`).
-    fn fat_serials(&self, out: &mut [u8], redacting: bool) {
-        for i in (0..out.len().saturating_sub(511)).step_by(512) {
-            let s = &out[i..i + 512];
-            if s[510..] != [0x55, 0xAA] || !matches!(s[0], 0xEB | 0xE9) {
-                continue;
-            }
-            let at = if &s[82..87] == b"FAT32" {
-                67
-            } else if &s[54..57] == b"FAT" {
-                39
-            } else {
-                continue;
-            };
-            let id = out[i + at..i + at + 4].to_vec();
-            let found = self
+    /// `bytes` undone. The longest stand-in where several fit (`xx12`, not
+    /// `xx1` and a 2; `/home/xx1`, not `/home/x` and x1), as `unredact` takes
+    /// the longest pseudonym; of two as long, the first.
+    fn unbytes(&self, b: &[u8], short: bool) -> Vec<u8> {
+        // autorewritten
+        let mut out = overwrite_hits(b, |i| {
+            let fitting = self
                 .bin
                 .iter()
-                .find(|(f, t, short)| *short && if redacting { *f == id } else { *t == id });
-            if let Some((f, t, _)) = found {
-                out[i + at..i + at + 4].copy_from_slice(if redacting { t } else { f });
+                .filter(|(_, to, only_short)| (short || !only_short) && b[i..].starts_with(to));
+            // (`max_by_key` would take the last.)
+            let (from, to, _) = fitting.min_by_key(|(_, to, _)| Reverse(to.len()))?;
+            Some((to, from))
+        });
+        if !short {
+            self.fat_serials(&mut out, false);
+        }
+        out
+    }
+
+    /// Whether the pattern `from`, found at `i` in the blob `b`, may be
+    /// replaced there: if it has an edge in `bin_edges`, that must fit the
+    /// characters around it.
+    fn edge_fits(&self, from: &[u8], b: &[u8], i: usize) -> bool {
+        // autorewritten
+        match self.bin_edges.get(from) {
+            None => true,
+            Some((edge, false)) => edge.fits(b, i, from.len()),
+            Some((edge, true)) => {
+                // The UTF-16LE neighbours as a byte each, for `Edge::fits`. One
+                // that is missing or past U+00FF counts as a NUL.
+                let neighbour = |at: usize| match b.get(at..at + 2) {
+                    Some(&[c, 0]) => c,
+                    _ => 0,
+                };
+                let before = i.checked_sub(2).map_or(0, neighbour);
+                edge.fits(&[before, b'x', neighbour(i + from.len())], 1, 1)
             }
         }
     }
+
+    /// Replaces the 4-byte volume serial of each FAT boot sector in `image` (an
+    /// EFI system partition's "UUID", 122A-10FD), in its own place only:
+    /// elsewhere 4 bytes match by chance. An image of an ESP's sectors can hold
+    /// it twice, in the boot sector and its backup. `redacting`: original to
+    /// pseudonym, else back (for the proof in `check_plan`).
+    fn fat_serials(&self, image: &mut [u8], redacting: bool) {
+        // autorewritten
+        for sector in image.chunks_exact_mut(512) {
+            let Some(at) = fat_serial_at(sector) else {
+                continue;
+            };
+            let serial = &mut sector[at..at + 4];
+            let new = self.bin.iter().find_map(|(from, to, only_short)| {
+                let (old, new) = if redacting { (from, to) } else { (to, from) };
+                (*only_short && *old == *serial).then_some(new)
+            });
+            if let Some(new) = new {
+                serial.copy_from_slice(new);
+            }
+        }
+    }
+
+    /// A plan's line with the stand-ins in a load option's optional data back
+    /// to the names, where load writes that data as other than text
+    /// (`load::commands`, the UEFI entries): as printf's octal escapes, or as
+    /// efibootmgr's --unicode argument. The rest of the line stays. For
+    /// checking (`bugreport::check_plan`), as `unredact`.
+    pub fn unredact_optional_data(&self, line: &str) -> String {
+        self.unredact_unicode(&self.unredact_octal(line))
+    }
+
+    /// `line` with the names back in its octal escapes (`\162\157...`), each
+    /// run of them as one blob.
+    fn unredact_octal(&self, line: &str) -> String {
+        // autorewritten
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        while let Some(at) = rest.find('\\') {
+            let (before, escapes) = rest.split_at(at);
+            out += before;
+            let run = escapes.as_bytes().chunks(4).map_while(octal_escape);
+            let bytes: Vec<u8> = run.collect();
+            // At least the backslash, which may be no escape's.
+            let (escapes, after) = escapes.split_at((4 * bytes.len()).max(1));
+            let back = self.unbytes(&bytes, true);
+            if back == bytes {
+                out += escapes;
+            } else {
+                out.extend(back.iter().map(|byte| format!("\\{byte:03o}")));
+            }
+            rest = after;
+        }
+        out + rest
+    }
+
+    /// `line` with the names back in its --unicode arguments. load writes ASCII
+    /// of even length so too: two bytes make a character past U+00FF, or one at
+    /// or below it where the second is a NUL (after a name's last byte). So
+    /// each argument is taken whole, as its UTF-16LE bytes.
+    fn unredact_unicode(&self, line: &str) -> String {
+        // autorewritten
+        const FLAG: &str = " --unicode ";
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        while let Some(at) = rest.find(FLAG) {
+            let (before, argument) = rest.split_at(at + FLAG.len());
+            let (word, len) = shell_word(argument);
+            let (written, after) = argument.split_at(len);
+            let bytes: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let back = self.unbytes(&bytes, true);
+            let units: Vec<u16> = back
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            out += before;
+            match String::from_utf16(&units) {
+                Ok(name) if back != bytes => out += &shell_quote(&name),
+                _ => out += written,
+            }
+            rest = after;
+        }
+        out + rest
+    }
 }
 
-/// Whether EDGE fits a match of LEN bytes at I in B (the blob as it was,
-/// before any replacement): `Edge::fits` on the characters around it,
-/// which are UTF-16LE code units where WIDE (a character that isn't ASCII
-/// is no letter or digit to an edge).
-fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
-    if !wide {
-        return edge.fits(b, i, len);
+/// `b` with every hit overwritten, from left to right. `hit` gets an index, and
+/// gives the bytes it found there and as many that take their place. What came
+/// in is not looked at again.
+fn overwrite_hits<'a>(b: &[u8], hit: impl Fn(usize) -> Option<(&'a [u8], &'a [u8])>) -> Vec<u8> {
+    // autorewritten
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some((from, to)) = hit(i) {
+            out[i..i + from.len()].copy_from_slice(to);
+            i += from.len();
+        } else {
+            i += 1;
+        }
     }
-    // A neighbour that isn't there, or isn't an ASCII character, as NUL.
-    let unit = |at: Option<usize>| match at.map(|a| (b.get(a), b.get(a + 1))) {
-        Some((Some(&c), Some(0))) => c,
-        _ => 0,
+    out
+}
+
+/// Where the volume serial is in a 512-byte `sector`, if that is a FAT boot
+/// sector.
+fn fat_serial_at(sector: &[u8]) -> Option<usize> {
+    // autorewritten
+    if !matches!(sector[0], 0xEB | 0xE9) || sector[510..] != [0x55, 0xAA] {
+        None
+    } else if sector[82..].starts_with(b"FAT32") {
+        Some(67)
+    } else if sector[54..].starts_with(b"FAT") {
+        // FAT12 and FAT16.
+        Some(39)
+    } else {
+        None
+    }
+}
+
+/// The byte that `escape` is, printf's `\162`: a backslash and three octal
+/// digits, of 377 at most.
+fn octal_escape(escape: &[u8]) -> Option<u8> {
+    let &[b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7'] = escape else {
+        return None;
     };
-    edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
+    Some((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'))
 }
 
 impl Redactor {

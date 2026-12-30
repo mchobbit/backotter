@@ -108,8 +108,10 @@ impl SetupHost for System {
     }
 
     fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop> {
-        let b = std::fs::read(SELF_EXE).map_err(|e| failed("bundle", e))?;
-        Ok((own_path()?, b))
+        // Through the link: these are the running program's bytes even when
+        // its path has another file by now, or none.
+        let bytes = std::fs::read(SELF_EXE).map_err(|e| failed("bundle", e))?;
+        Ok((own_path()?, bytes))
     }
 
     fn links(&self) -> Option<Links> {
@@ -120,12 +122,15 @@ impl SetupHost for System {
     }
 
     fn fs_type(&self, p: &Path) -> Option<String> {
+        // This thread's: setup is in a mount namespace of its own.
         let info = crate::ns::read_lossy("/proc/thread-self/mountinfo").ok()?;
-        let at = p.to_str()?;
+        let target = p.to_str()?;
+        // A mount whose root isn't `/` shows only a part of its file system (a
+        // btrfs subvolume, a folder bound there) and is passed over.  Of the
+        // others there, the last mounted counts.
         bko_holt::mounts::parse_mountinfo(&info)
             .into_iter()
-            .rev()
-            .find(|m| m.target == at && m.root == "/")
+            .rfind(|m| m.target == target && m.root == "/")
             .map(|m| m.fstype)
     }
 
@@ -275,9 +280,10 @@ impl SetupHost for System {
     }
 
     fn random(&self) -> [u8; 4] {
-        let mut b = [0u8; 4];
-        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-        b
+        let mut bytes = [0; 4];
+        // Zeros where it can't be read: nothing secret is made of them.
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+        bytes
     }
 }
 

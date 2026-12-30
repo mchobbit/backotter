@@ -388,23 +388,18 @@ mod linux {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    const O_NOFOLLOW: i32 = 0o100_000;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    const O_NOFOLLOW: i32 = 0o400_000;
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    const O_DIRECTORY: i32 = 0o40_000;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    const O_DIRECTORY: i32 = 0o200_000;
+    /// Where the top levels are mounted, each in a folder of its own.
+    const TOPS: &str = "/run/bko-backup/sweep";
 
     /// Each btrfs file system the namespace has mounted, once: its
     /// top level mounted, its leftovers deleted, unmounted.
     fn btrfs(s: &mut Swept) {
+        // autorewritten
         let Ok(info) = crate::ns::read_lossy("/proc/thread-self/mountinfo") else {
             return;
         };
         let mut seen = BTreeSet::new();
-        let mounts: Vec<_> = bko_holt::mounts::parse_mountinfo(&info)
+        let sources: Vec<String> = bko_holt::mounts::parse_mountinfo(&info)
             .into_iter()
             .filter(|m| {
                 m.fstype == "btrfs"
@@ -412,95 +407,220 @@ mod linux {
                     && !m.target.starts_with("/run/bko-backup/")
                     && seen.insert(m.devno.clone())
             })
+            .map(|m| m.source)
             .collect();
-        if mounts.is_empty() {
+        if sources.is_empty() {
             return;
         }
-        let base = Path::new("/run/bko-backup/sweep");
-        for (n, m) in mounts.iter().enumerate() {
-            let dir = base.join(n.to_string());
-            if let Err(e) = private_dirs(&dir) {
-                s.failed.push(format!("{}: {e}", dir.display()));
+        for (n, source) in sources.iter().enumerate() {
+            let top = format!("{TOPS}/{n}");
+            if let Err(e) = private_dirs(&top) {
+                s.failed.push(format!("{top}: {e}"));
                 continue;
             }
-            let d = dir.to_string_lossy().into_owned();
-            let args = [
-                "-t",
-                "btrfs",
-                "-o",
-                "ro,subvolid=5,nodev,nosuid,noexec,noatime",
-                "--",
-                m.source.as_str(),
-                d.as_str(),
-            ];
-            match tool::system("mount", &args, T) {
-                Ok(o) if o.ok() => {
-                    top_level(&d, &m.source, s);
-                    if let Err(e) = sys::umount2(&d, sys::MNT_DETACH) {
-                        s.failed.push(format!("{d}: {e}"));
-                    }
-                }
-                Ok(o) => s.failed.push(o.why(&tool::shown("mount", &args))),
-                Err(e) => s.failed.push(e),
-            }
-            let _ = std::fs::remove_dir(&dir);
+            mount_and_sweep(s, source, &top);
+            let _ = std::fs::remove_dir(&top);
         }
-        let _ = std::fs::remove_dir(base);
+        let _ = std::fs::remove_dir(TOPS);
     }
 
-    fn fd_path(f: &File) -> String {
-        format!("/proc/self/fd/{}", f.as_raw_fd())
-    }
-
-    /// DIR and the folders above it up to `/run/bko-backup` made 0700
-    /// (the BB5 review: where the sweep mounts a top level is root's and
-    /// closed to every other user), each checked so, never through a link.
-    fn private_dirs(dir: &Path) -> Result<(), String> {
+    /// TOP, a folder in `TOPS`, made with the folders above it, 0700 (the
+    /// BB5 review: where the sweep mounts a top level is root's and closed
+    /// to every other user).  It and `TOPS`, which may have been there, are
+    /// checked to be so, never through a link.
+    fn private_dirs(top: &str) -> Result<(), String> {
+        // autorewritten
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)
+            .create(top)
             .map_err(|e| e.to_string())?;
-        let mut at = Some(dir);
-        while let Some(d) = at.filter(|d| d.starts_with("/run/bko-backup/sweep")) {
-            let m = std::fs::symlink_metadata(d).map_err(|e| e.to_string())?;
+        for dir in [top, TOPS] {
+            let m = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
             if !m.is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 {
                 return Err(format!(
-                    "{} isn't a folder of root's closed to others (owner {}, mode {:o})",
-                    d.display(),
+                    "{dir} isn't a folder of root's closed to others (owner {}, mode {:o})",
                     m.uid(),
                     m.mode() & 0o7777
                 ));
             }
-            at = d.parent();
         }
         Ok(())
     }
 
-    /// NAME in the folder DIR holds, opened as a directory, never through a
-    /// link; None when it isn't there.
-    fn open_in(dir: &File, name: &str) -> std::io::Result<Option<File>> {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
-            .open(format!("{}/{name}", fd_path(dir)))
-        {
-            Ok(f) => Ok(Some(f)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    /// The top level of the btrfs on SOURCE mounted read-only at TOP, swept
+    /// and unmounted.
+    fn mount_and_sweep(s: &mut Swept, source: &str, top: &str) {
+        // autorewritten
+        let options = "ro,subvolid=5,nodev,nosuid,noexec,noatime";
+        let args = ["-t", "btrfs", "-o", options, "--", source, top];
+        match tool::system("mount", &args, T) {
+            Ok(o) if o.ok() => {
+                top_level(s, source, top);
+                if let Err(e) = sys::umount2(top, sys::MNT_DETACH) {
+                    s.failed.push(format!("{top}: {e}"));
+                }
+            }
+            Ok(o) => s.failed.push(o.why(&tool::shown("mount", &args))),
+            Err(e) => s.failed.push(e),
         }
     }
 
-    /// Whether F is a directory of root's that only root can change.
-    fn roots_alone(f: &File) -> bool {
-        f.metadata()
-            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    /// The runs' snapshots in the file system of SOURCE, whose top level is
+    /// mounted read-only at TOP, deleted, and their folders.  TOP is made
+    /// writable only when there is a `.bko-backup-snap` of root's alone.
+    fn top_level(s: &mut Swept, source: &str, top: &str) {
+        // autorewritten
+        let top_dir = match open_dir(top) {
+            Ok(f) => f,
+            Err(e) => return s.failed.push(format!("{source}: its top level: {e}")),
+        };
+        let uuid = sys::fs_uuid(top_dir.as_raw_fd()).ok();
+        // What another user can do there turns that file system's
+        // snapshots off (read live, said), never the run.  Its leftovers go
+        // all the same.
+        if let Some(why) = open_to_others(&top_dir) {
+            read_live(s, source, uuid.as_deref(), why);
+        }
+        let snaps = match snaps_folder(&top_dir) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(why) => return read_live(s, source, uuid.as_deref(), why),
+        };
+        // A remount sets these flags anew: all but read-only are given again
+        // (the kernel keeps noatime by itself).
+        let writable =
+            sys::MS_REMOUNT | sys::MS_BIND | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC;
+        if let Err(e) = sys::mount(None, top, None, writable, None) {
+            return s.failed.push(format!(
+                "{source}: its top level can't be made writable to sweep it: {e}"
+            ));
+        }
+        for name in names(&snaps) {
+            match open_in(&snaps, &name) {
+                Ok(run) if is_log_name(&name) && roots_alone(&run) => {
+                    delete_snapshots(s, source, &name, &run);
+                    // Closed before its folder goes.
+                    drop(run);
+                    // Only when it is empty, as with the one it is in.
+                    let _ = std::fs::remove_dir(path_in(&snaps, &name));
+                }
+                _ => s.left.push(format!(
+                    "{source}: /{BTRFS_DIR}/{name} isn't a run's (a folder of root's alone): left alone"
+                )),
+            }
+        }
+        drop(snaps);
+        if std::fs::remove_dir(path_in(&top_dir, BTRFS_DIR)).is_ok() {
+            s.removed.push(format!("/{BTRFS_DIR} on {source}"));
+        }
     }
 
-    /// The names in the folder F holds.
-    fn names(f: &File) -> Vec<String> {
-        std::fs::read_dir(fd_path(f))
+    /// Notes that the file system of SOURCE is read live, and WHY: the first
+    /// reason stands.  Without its UUID the run can't know it again: that
+    /// fails the run.
+    fn read_live(s: &mut Swept, source: &str, uuid: Option<&str>, why: String) {
+        s.left
+            .push(format!("{source}: {why}: left alone; read live"));
+        if let Some(uuid) = uuid {
+            s.btrfs_live.entry(uuid.to_ascii_lowercase()).or_insert(why);
+        } else {
+            s.failed
+                .push(format!("{source}: its UUID couldn't be read"));
+        }
+    }
+
+    /// Why others than root could change what is in TOP, a top level's root
+    /// directory, if they could.
+    fn open_to_others(top: &File) -> Option<String> {
+        // autorewritten
+        if roots_alone(top) {
+            return None;
+        }
+        Some(match top.metadata() {
+            Ok(m) => format!(
+                "its top level's root directory is open to other users (owner {}, mode {:o}): the run's /{BTRFS_DIR} there could be changed by them",
+                m.uid(),
+                m.mode() & 0o7777
+            ),
+            Err(e) => format!("its top level can't be read ({e})"),
+        })
+    }
+
+    /// The runs' folder in TOP, if there is one; or why what is there isn't
+    /// theirs.
+    fn snaps_folder(top: &File) -> Result<Option<File>, String> {
+        // autorewritten
+        match open_in(top, BTRFS_DIR) {
+            Ok(f) if roots_alone(&f) => Ok(Some(f)),
+            Ok(_) => Err(format!(
+                "its /{BTRFS_DIR} isn't root's alone (owned by root, not writable by group or others), so not a run's"
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "its /{BTRFS_DIR} isn't a directory ({e}), so not a run's"
+            )),
+        }
+    }
+
+    /// Deletes the snapshots in RUN, the folder NAME of a run on SOURCE.
+    fn delete_snapshots(s: &mut Swept, source: &str, name: &str, run: &File) {
+        // autorewritten
+        for id in names(run) {
+            let snap = format!("/{BTRFS_DIR}/{name}/{id}");
+            if !is_subvolume(run, &id) {
+                s.failed.push(format!(
+                    "{source}: {snap} isn't a run's snapshot: left alone"
+                ));
+                continue;
+            }
+            match sys::snap_destroy(run.as_raw_fd(), &id) {
+                Ok(()) => s.removed.push(format!("btrfs snapshot {snap} on {source}")),
+                Err(e) => s
+                    .failed
+                    .push(format!("{source}: {snap} can't be deleted: {e}")),
+            }
+        }
+    }
+
+    /// Whether ID in the folder RUN holds is named by a number, as a run
+    /// names a snapshot, and is a subvolume's root directory.
+    fn is_subvolume(run: &File, id: &str) -> bool {
+        id.bytes().all(|b| b.is_ascii_digit())
+            && open_in(run, id)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| m.ino() == sys::BTRFS_SUBVOL_ROOT_INO)
+    }
+
+    /// PATH opened as a directory; not when its last part is a link.
+    fn open_dir(path: &str) -> std::io::Result<File> {
+        // autorewritten
+        // O_DIRECTORY | O_NOFOLLOW, which Arm numbers its own way.
+        const FLAGS: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+            0o40_000 | 0o100_000
+        } else {
+            0o200_000 | 0o400_000
+        };
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FLAGS)
+            .open(path)
+    }
+
+    /// NAME in the folder DIR holds, opened as `open_dir` does.
+    fn open_in(dir: &File, name: &str) -> std::io::Result<File> {
+        open_dir(&path_in(dir, name))
+    }
+
+    /// The path of NAME in the folder DIR holds, wherever that is by now.
+    fn path_in(dir: &File, name: &str) -> String {
+        format!("/proc/self/fd/{}/{name}", dir.as_raw_fd())
+    }
+
+    /// The names in the folder DIR holds; none when it can't be read.
+    fn names(dir: &File) -> Vec<String> {
+        std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
             .into_iter()
             .flatten()
             .flatten()
@@ -508,119 +628,10 @@ mod linux {
             .collect()
     }
 
-    /// TOP's `.bko-backup-snap/<stamp>/<subvolid>` subvolumes deleted
-    /// (TOP mounted read-only, made writable only when there is one, and
-    /// the folders are root's alone), then the folders, when nothing else
-    /// is in them.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the top level, its folder, each run's, each snapshot"
-    )]
-    fn top_level(top: &str, source: &str, s: &mut Swept) {
-        let top_dir = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_DIRECTORY | O_NOFOLLOW)
-            .open(top)
-        {
-            Ok(f) => f,
-            Err(e) => return s.failed.push(format!("{source}: its top level: {e}")),
-        };
-        // What another user can do there turns that file system's
-        // snapshots off (read live, said), never the run.
-        let uuid = sys::fs_uuid(top_dir.as_raw_fd())
-            .ok()
-            .map(|u| u.to_ascii_lowercase());
-        let hold = |s: &mut Swept, why: String| {
-            s.left
-                .push(format!("{source}: {why}: left alone; read live"));
-            match &uuid {
-                Some(u) => {
-                    s.btrfs_live.entry(u.clone()).or_insert(why);
-                }
-                None => s
-                    .failed
-                    .push(format!("{source}: its UUID couldn't be read")),
-            }
-        };
-        if !roots_alone(&top_dir) {
-            let why = top_dir.metadata().map_or_else(
-                |e| format!("its top level can't be read ({e})"),
-                |m| {
-                    format!(
-                        "its top level's root directory is open to other users (owner {}, mode {:o}): the run's /{BTRFS_DIR} there could be changed by them",
-                        m.uid(),
-                        m.mode() & 0o7777
-                    )
-                },
-            );
-            hold(s, why);
-        }
-        let snaps = match open_in(&top_dir, BTRFS_DIR) {
-            Ok(Some(f)) => f,
-            Ok(None) => return,
-            Err(e) => {
-                return hold(
-                    s,
-                    format!("its /{BTRFS_DIR} isn't a directory ({e}), so not a run's"),
-                );
-            }
-        };
-        if !roots_alone(&snaps) {
-            return hold(
-                s,
-                format!(
-                    "its /{BTRFS_DIR} isn't root's alone (owned by root, not writable by group or others), so not a run's"
-                ),
-            );
-        }
-        if let Err(e) = sys::mount(
-            None,
-            top,
-            None,
-            sys::MS_REMOUNT | sys::MS_BIND | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
-            None,
-        ) {
-            s.failed.push(format!(
-                "{source}: its top level can't be made writable to sweep it: {e}"
-            ));
-            return;
-        }
-        for name in names(&snaps) {
-            let run = match open_in(&snaps, &name) {
-                Ok(Some(f)) if is_log_name(&name) && roots_alone(&f) => f,
-                _ => {
-                    s.left.push(format!(
-                        "{source}: /{BTRFS_DIR}/{name} isn't a run's (a folder of root's alone): left alone"
-                    ));
-                    continue;
-                }
-            };
-            for id in names(&run) {
-                let subvol = !id.is_empty()
-                    && id.bytes().all(|b| b.is_ascii_digit())
-                    && matches!(open_in(&run, &id), Ok(Some(f)) if f.metadata().is_ok_and(|m| m.ino() == 256));
-                if !subvol {
-                    s.failed.push(format!(
-                        "{source}: /{BTRFS_DIR}/{name}/{id} isn't a run's snapshot: left alone"
-                    ));
-                    continue;
-                }
-                match sys::snap_destroy(run.as_raw_fd(), &id) {
-                    Ok(()) => s.removed.push(format!(
-                        "btrfs snapshot /{BTRFS_DIR}/{name}/{id} on {source}"
-                    )),
-                    Err(e) => s.failed.push(format!(
-                        "{source}: /{BTRFS_DIR}/{name}/{id} can't be deleted: {e}"
-                    )),
-                }
-            }
-            drop(run);
-            let _ = std::fs::remove_dir(format!("{}/{name}", fd_path(&snaps)));
-        }
-        drop(snaps);
-        if std::fs::remove_dir(format!("{}/{BTRFS_DIR}", fd_path(&top_dir))).is_ok() {
-            s.removed.push(format!("/{BTRFS_DIR} on {source}"));
-        }
+    /// Whether F is a directory of root's that only root can change.
+    fn roots_alone(f: &File) -> bool {
+        f.metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
     }
 }
 

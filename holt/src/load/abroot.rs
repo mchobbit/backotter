@@ -196,47 +196,54 @@ impl Builder<'_> {
     /// fstab gives): the init LV at /boot/init, the other root at
     /// /part-future, and /var when fstab hasn't it (mount-sys drops it).
     pub(crate) fn abroot_mounts(&mut self, a: &Value, have: &[String]) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
-        let future = s(a, "future");
-        let mut want: Vec<(&str, Option<Value>, String)> = vec![
-            (crate::abroot::INIT_AT, a.get("init").cloned(), "the init LV (both roots' kernels, initramfs and abroot.cfg), where ABRoot mounts it".into()),
-            (crate::abroot::FUTURE_AT, future.as_deref().and_then(|l| root(a, l)).cloned(), format!("the other root ({}), where ABRoot mounts it", future.as_deref().unwrap_or("?"))),
+        // autorewritten
+        let future = a.get_str("future");
+        let other_root = format!(
+            "the other root ({}), where ABRoot mounts it",
+            future.unwrap_or("?")
+        );
+        // Where, boot.abroot's entry of the filesystem, and what it is.
+        let mut wanted = vec![
+            (
+                crate::abroot::INIT_AT,
+                a.get("init"),
+                "the init LV (both roots' kernels, initramfs and abroot.cfg), where ABRoot mounts it",
+            ),
+            (
+                crate::abroot::FUTURE_AT,
+                future.and_then(|label| root(a, label)),
+                other_root.as_str(),
+            ),
         ];
-        if !have.iter().any(|p| p == "/var") {
-            want.push((
+        if !have.iter().any(|at| at == "/var") {
+            wanted.push((
                 "/var",
-                a.get("var").cloned(),
-                "/var, which ABRoot's mount-sys mounts by label".into(),
+                a.get("var"),
+                "/var, which ABRoot's mount-sys mounts by label",
             ));
         }
-        let mut out = Vec::new();
-        for (path, fs, what) in want {
-            let dev = fs.as_ref().and_then(|f| s(f, "device"));
-            let ty = fs.as_ref().and_then(|f| s(f, "fstype"));
-            let (Some(dev), Some(ty)) = (dev, ty) else {
-                self.problems.push(format!("ABRoot: the dump has no device for {what}, so the tree's {path} can't be mounted"));
+
+        let t = &self.opts.target;
+        let mut mounts = Vec::new();
+        for (at, fs, what) in wanted {
+            let text = |key| fs.and_then(|fs| fs.get_str(key));
+            let (Some(dev), Some(fstype)) = (text("device"), text("fstype")) else {
+                self.problems.push(format!(
+                    "ABRoot: the dump has no device for {what}, so the tree's {at} can't be mounted"
+                ));
                 continue;
             };
-            let Some(node) = self.names.dev(&dev) else {
+            let Some(node) = self.names.dev(dev) else {
                 self.problems
                     .push(format!("ABRoot: {what} is on {dev}, which isn't restored"));
                 continue;
             };
-            out.push((
-                path.to_string(),
-                Cmd::new(&[
-                    "mount",
-                    "-t",
-                    &ty,
-                    "-o",
-                    "defaults",
-                    &node,
-                    &format!("{t}{path}"),
-                ])
-                .why(format!("ABRoot: {what} (not in fstab)")),
-            ));
+            let dir = format!("{t}{at}");
+            let mount = Cmd::new(&["mount", "-t", fstype, "-o", "defaults", &node, &dir]);
+            let why = format!("ABRoot: {what} (not in fstab)");
+            mounts.push((at.to_string(), mount.why(why)));
         }
-        out
+        mounts
     }
 
     /// What version 1 doesn't restore on `ABRoot` (plan problems), and what

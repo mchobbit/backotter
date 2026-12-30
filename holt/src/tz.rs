@@ -305,126 +305,148 @@ fn haiku_zone(sys: &Sys) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What the hardware clock keeps and what says so: `rtc` and `rtc_from`.
+type Said = (&'static str, &'static str);
+
+/// No file says, and the system then takes the clock for UTC.
+const UTC_BY_DEFAULT: Said = ("utc", "default");
+
 /// The hardware clock: (`rtc`, `rtc_from`).
 fn rtc(sys: &Sys, fam: Option<Family>) -> (&'static str, Option<String>) {
-    let from = |p: &str| Some(p.to_string());
-    match fam {
-        None => {
-            // hwclock(8): /etc/adjtime's third line, UTC or LOCAL.
-            if let Some(t) = sys.read("/etc/adjtime") {
-                match t.lines().nth(2).map(str::trim) {
-                    Some("UTC") => return ("utc", from("/etc/adjtime")),
-                    Some("LOCAL") => return ("local", from("/etc/adjtime")),
-                    _ => {}
-                }
-            }
-            // Void's rc.conf, OpenRC's conf.d/hwclock, Debian's old rcS.
-            let tries: [(&str, &str); 3] = [
-                ("/etc/rc.conf", "HARDWARECLOCK"),
-                ("/etc/conf.d/hwclock", "clock"),
-                ("/etc/default/rcS", "UTC"),
-            ];
-            for (f, k) in tries {
-                if let Some(v) = assignment(sys, f, k) {
-                    match v.to_ascii_lowercase().as_str() {
-                        "utc" | "yes" => return ("utc", from(f)),
-                        "local" | "localtime" | "no" => return ("local", from(f)),
-                        _ => {}
-                    }
-                }
-            }
-            ("utc", from("default"))
-        }
-        Some(Family::FreeBsd | Family::DragonFly) => {
-            // adjkerntz(8): the file's presence says the clock is local.
-            if sys.exists("/etc/wall_cmos_clock") {
-                ("local", from("/etc/wall_cmos_clock"))
-            } else {
-                ("utc", from("default"))
-            }
-        }
-        Some(Family::NetBsd) => {
-            for f in ["/etc/rc.conf", "/etc/defaults/rc.conf"] {
-                if let Some(v) = assignment(sys, f, "rtclocaltime") {
-                    return match v.to_ascii_lowercase().as_str() {
-                        "yes" | "true" | "on" | "1" => ("local", from(f)),
-                        _ => ("utc", from(f)),
-                    };
-                }
-            }
-            ("utc", from("default"))
-        }
-        Some(Family::OpenBsd) => {
-            // sysctl.conf(5): kern.utc_offset, minutes west, 0 for UTC.
-            let line = sys.read("/etc/sysctl.conf").and_then(|t| {
-                t.lines()
-                    .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
-                    .filter_map(|l| {
-                        l.strip_prefix("kern.utc_offset=")
-                            .map(|v| v.trim().to_string())
-                    })
-                    .last()
-            });
-            match line.and_then(|v| v.parse::<i64>().ok()) {
-                Some(0) => ("utc", from("/etc/sysctl.conf")),
-                Some(_) => ("local", from("/etc/sysctl.conf")),
-                None => ("utc", from("default")),
-            }
-        }
-        Some(Family::Illumos) => {
-            // rtc(8): zone_info= names the zone the clock keeps.
-            match assignment(sys, "/etc/rtc_config", "zone_info") {
-                Some(z) if matches!(z.as_str(), "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "UTC0" | "GMT0") => {
-                    ("utc", from("/etc/rtc_config"))
-                }
-                Some(_) => ("local", from("/etc/rtc_config")),
-                None => ("unknown", None),
-            }
-        }
-        Some(_) => ("unknown", None),
+    // autorewritten
+    let said = match fam {
+        None => Some(linux_rtc(sys)),
+        Some(Family::FreeBsd | Family::DragonFly) => Some(freebsd_rtc(sys)),
+        Some(Family::NetBsd) => Some(netbsd_rtc(sys)),
+        Some(Family::OpenBsd) => Some(openbsd_rtc(sys)),
+        Some(Family::Illumos) => illumos_rtc(sys),
+        // Neither a file that says nor a default is known.
+        Some(Family::Haiku | Family::Redox | Family::Genode) => None,
+    };
+    match said {
+        Some((keeps, from)) => (keeps, Some(from.to_string())),
+        None => ("unknown", None),
     }
+}
+
+/// hwclock(8)'s /etc/adjtime, whose third line is UTC or LOCAL, then the
+/// init systems' settings.
+fn linux_rtc(sys: &Sys) -> Said {
+    // autorewritten
+    let adjtime = "/etc/adjtime";
+    let text = sys.read(adjtime).unwrap_or_default();
+    match text.lines().nth(2).map(str::trim) {
+        Some("UTC") => return ("utc", adjtime),
+        Some("LOCAL") => return ("local", adjtime),
+        _ => {}
+    }
+    // Void's, `OpenRC`'s and old Debian's (UTC=yes or no); a value that says
+    // neither leaves it to the next file.
+    for (file, key) in [
+        ("/etc/rc.conf", "HARDWARECLOCK"),
+        ("/etc/conf.d/hwclock", "clock"),
+        ("/etc/default/rcS", "UTC"),
+    ] {
+        let value = assignment(sys, file, key).unwrap_or_default();
+        match value.to_ascii_lowercase().as_str() {
+            "utc" | "yes" => return ("utc", file),
+            "local" | "localtime" | "no" => return ("local", file),
+            _ => {}
+        }
+    }
+    UTC_BY_DEFAULT
+}
+
+/// adjkerntz(8): the file's presence says the clock is local.
+fn freebsd_rtc(sys: &Sys) -> Said {
+    let file = "/etc/wall_cmos_clock";
+    if sys.exists(file) {
+        ("local", file)
+    } else {
+        UTC_BY_DEFAULT
+    }
+}
+
+/// rc.conf(5)'s `rtclocaltime`, from the first file that sets it: what isn't
+/// a yes is a no, as rc.subr's `checkyesno` has it.
+fn netbsd_rtc(sys: &Sys) -> Said {
+    // autorewritten
+    for file in ["/etc/rc.conf", "/etc/defaults/rc.conf"] {
+        if let Some(value) = assignment(sys, file, "rtclocaltime") {
+            return match value.to_ascii_lowercase().as_str() {
+                "yes" | "true" | "on" | "1" => ("local", file),
+                _ => ("utc", file),
+            };
+        }
+    }
+    UTC_BY_DEFAULT
+}
+
+/// sysctl.conf(5)'s last `kern.utc_offset`, minutes west, 0 for UTC; the
+/// default when that one is no number.
+fn openbsd_rtc(sys: &Sys) -> Said {
+    // autorewritten
+    let file = "/etc/sysctl.conf";
+    let text = sys.read(file).unwrap_or_default();
+    let offset = text
+        .lines()
+        .filter_map(|line| {
+            let setting = line.split('#').next()?.trim();
+            setting.strip_prefix("kern.utc_offset=")
+        })
+        .next_back();
+    match offset.and_then(|minutes| minutes.trim().parse::<i64>().ok()) {
+        Some(0) => ("utc", file),
+        Some(_) => ("local", file),
+        None => UTC_BY_DEFAULT,
+    }
+}
+
+/// rtc(8)'s `zone_info=`, the zone the clock keeps; no default is known.
+fn illumos_rtc(sys: &Sys) -> Option<Said> {
+    let file = "/etc/rtc_config";
+    let zone = assignment(sys, file, "zone_info")?;
+    Some(match zone.as_str() {
+        "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" | "UTC0" | "GMT0" => ("utc", file),
+        _ => ("local", file),
+    })
 }
 
 /// The `time` section of the system SYS, FAM its family (None: Linux),
 /// GENERATED the dump's time (RFC 3339, UTC).
 pub(crate) fn json(sys: &Sys, fam: Option<Family>, generated: &str) -> Value {
+    // autorewritten
+    let rule_in = |file: &str| tzif(sys, file).and_then(|b| tzif_rule(&b));
     let (zone, zone_from, mut zone_file) = zone(sys, fam);
-    let mut rule = zone_file
-        .as_deref()
-        .and_then(|f| tzif(sys, f))
-        .and_then(|b| tzif_rule(&b));
-    if rule.is_none() {
-        // The zoneinfo tree's own file, when /etc/localtime is a version 1
-        // TZif or not readable.
-        if let Some(z) = &zone {
-            let f = format!("{}/{z}", zoneinfo_dir(fam));
-            if let Some(r) = tzif(sys, &f).and_then(|b| tzif_rule(&b)) {
-                rule = Some(r);
-                zone_file = Some(f);
-            }
+    let mut rule = zone_file.as_deref().and_then(rule_in);
+    if rule.is_none()
+        && let Some(zone) = &zone
+    {
+        // The zoneinfo tree's own file, when /etc/localtime is missing, not
+        // readable or a version 1 `TZif`.
+        let file = format!("{}/{zone}", zoneinfo_dir(fam));
+        rule = rule_in(&file);
+        if rule.is_some() {
+            zone_file = Some(file);
         }
     }
     if rule.is_none() && fam == Some(Family::Illumos) {
-        // TZ= set to a POSIX string rather than a name.
-        rule = assignment(sys, "/etc/default/init", "TZ").filter(|t| Rule::parse(t).is_some());
+        // TZ= set to a POSIX rule rather than a name.
+        rule = assignment(sys, "/etc/default/init", "TZ").filter(|tz| Rule::parse(tz).is_some());
     }
-    let now = parse_utc(generated);
-    let at = rule
-        .as_deref()
-        .and_then(Rule::parse)
-        .zip(now)
-        .map(|(r, t)| {
-            let (off, name) = r.at(t);
-            (off, name.to_string())
-        });
+    let parsed = rule.as_deref().and_then(Rule::parse);
+    let shown = parsed
+        .as_ref()
+        .zip(parse_utc(generated))
+        .map(|(rule, t)| rule.at(t));
     let (rtc, rtc_from) = rtc(sys, fam);
     Obj::new()
         .set("zone", zone)
         .set("zone_from", zone_from)
         .set("zone_file", zone_file)
-        .set("posix_rule", rule)
-        .set("utc_offset_seconds", at.as_ref().map(|a| a.0))
-        .set("abbreviation", at.map(|a| a.1))
+        .set("posix_rule", rule.as_deref())
+        .set("utc_offset_seconds", shown.map(|(offset, _)| offset))
+        .set("abbreviation", shown.map(|(_, name)| name))
         .set("measured_at", generated)
         .set("rtc", rtc)
         .set("rtc_from", rtc_from)

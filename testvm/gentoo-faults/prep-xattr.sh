@@ -4,7 +4,7 @@
 # throwaway overlay.  (GBT_ROOT: gbt-test.sh's.)
 set -eu
 r=${GBT_ROOT:-}
-grep -Eqx 'ID="?gentoo"?' "$r/etc/os-release" || { echo "prep-xattr: this isn't Gentoo: refused" >&2; exit 1; }
+grep -Eqx "ID=(gentoo|\"gentoo\"|'gentoo')" "$r/etc/os-release" || { echo "prep-xattr: this isn't Gentoo: refused" >&2; exit 1; }
 i=$r/boot/initramfs-${GBT_KERNEL:-$(uname -r)}.img
 if [ ! -f "$i" ] || [ -L "$i" ]; then echo "prep-xattr: $i isn't a plain file" >&2; exit 1; fi
 python3 -I - "$i" <<'PY'

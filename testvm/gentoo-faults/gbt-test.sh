@@ -12,7 +12,9 @@ git -C "$HERE" rev-parse -q --verify "$FIX^{commit}" >/dev/null || FIX=HEAD   # 
 
 if [[ ${1:-} != --inside ]]; then
     [[ $(id -u) != 0 ]] || { echo "gbt-test: not as root" >&2; exit 2; }
-    exec bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /var/tmp --tmpfs /dev/shm \
+    # (A test host has records of real runs there, which gbt.sh table would read: out of sight.)
+    runs=() d=/bkoscratch/holttest1d; [[ ! -d $d ]] || runs=(--tmpfs "$d")
+    exec bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --tmpfs /var/tmp --tmpfs /dev/shm "${runs[@]}" \
         --unshare-all --die-with-parent --new-session --cap-drop ALL --setenv GBT_BOXED 1 --setenv TMPDIR /tmp --chdir /tmp \
         "$HERE/gbt-test.sh" --inside
 fi
@@ -141,9 +143,12 @@ done
 prep() { GBT_ROOT=/tmp/g GBT_KERNEL=6.1.2-dist "$HERE/prep-$1.sh"; }
 source_root() {
     rm -rf /tmp/g; mkdir -p /tmp/g/{etc,boot,efi/loader/entries}
-    echo 'ID=gentoo' >/tmp/g/etc/os-release; echo 0123456789abcdef0123456789abcdef >/tmp/g/etc/machine-id
+    echo "ID='gentoo'" >/tmp/g/etc/os-release; echo 0123456789abcdef0123456789abcdef >/tmp/g/etc/machine-id
     m=0123456789abcdef0123456789abcdef; e=/tmp/g/efi/loader/entries/$m-6.1.2-dist.conf
-    printf '%s\n' 'title      Gentoo Linux' 'version    6.1.2-dist' "machine-id $m" 'sort-key   gentoo' 'options    root=UUID=1 ro' \
+    # (As in gentoo-sdboot's own, byte for byte but for the names: 2026-12-30.)
+    printf '%s\n' '# Boot Loader Specification type#1 entry' \
+        '# File created by /usr/lib/kernel/install.d/90-loaderentry.install (systemd 261.2)' 'title      Gentoo Linux' 'version    6.1.2-dist' "machine-id $m" 'sort-key   gentoo' \
+        "options    root=UUID=1 ro console=tty0 console=ttyS0,115200n8 systemd.machine_id=$m" \
         "linux      /$m/6.1.2-dist/linux" "initrd     /$m/6.1.2-dist/initrd" >"$e"
     echo image >/tmp/g/boot/initramfs-6.1.2-dist.img
 }
@@ -153,11 +158,29 @@ for p in token two-entries version link; do
     GBT_ROOT=/tmp/g sh "$HERE/probe.sh" >/tmp/probe.txt || no "probe.sh"
     case $p in
     token) grep -q $'entry-token\tfile\t640' /tmp/probe.txt || no "the probe has no token" ;;
-    two-entries) is "entries" 2 "$(grep -c $'\.conf\tfile' /tmp/probe.txt)" ;;
+    two-entries)
+        is "entries" 2 "$(grep -c $'\.conf\tfile' /tmp/probe.txt)"
+        # (systemd-boot takes the lowest sort-key first.)
+        is "the entry that is booted" 'sort-key   gentoo' "$(grep -h ^sort-key /tmp/g/efi/loader/entries/*.conf | LC_ALL=C sort | head -n 1)"
+        is "the second entry's place" 'sort-key   gentoo-again' "$(grep ^sort-key "${e%.conf}-again.conf")" ;;
     version) grep -qx 'version    6.1.2 (Gentoo test)' "$e" || no "the version line: $(grep ^version "$e")" ;;
     link) grep -q $'img\tsymlink\t.*\tinitramfs-6.1.2-dist.img.1.old\t' /tmp/probe.txt || no "the probe has no link" ;;
     esac
     is "probe's last line" "END PROBE" "$(tail -n 1 /tmp/probe.txt)"
+done
+# /etc/os-release: Gentoo's own has single quotes.  Each form is let in, a like one isn't.
+for p in token two-entries version link xattr; do
+    for id in "ID=gentoo" 'ID="gentoo"' "ID='gentoo'"; do
+        source_root; printf '%s\n' "NAME='Gentoo'" "$id" "PRETTY_NAME='Gentoo Linux'" >/tmp/g/etc/os-release
+        prep $p >/tmp/prep.txt 2>&1; rc=$?
+        # (xattr fails later on in this box, at the label.)
+        ! grep -q "isn't Gentoo" /tmp/prep.txt && [[ $rc == 0 || $p == xattr ]] && ok "prep-$p.sh takes $id" || no "prep-$p.sh with $id: $(tail -n 1 /tmp/prep.txt)"
+    done
+    for id in "ID=gentoox" "ID='gentoox'" "ID_LIKE=gentoo" "ID_LIKE='gentoo'" "ID='gentoo"'"' "ID='gentoo" "ID=gentoo'"; do
+        source_root; printf '%s\n' "NAME='Gentoo'" "$id" >/tmp/g/etc/os-release
+        prep $p >/tmp/prep.txt 2>&1 && no "prep-$p.sh takes $id"
+        [[ $(cat /tmp/prep.txt) == "prep-$p: this isn't Gentoo: refused" ]] && ok "prep-$p.sh refuses $id" || no "prep-$p.sh with $id: $(tail -n 1 /tmp/prep.txt)"
+    done
 done
 source_root; prep xattr >/tmp/prep.txt 2>&1 && no "prep-xattr.sh passed where security.selinux can't be set" || ok "prep-xattr.sh fails where it can't: $(tail -n 1 /tmp/prep.txt)"
 for p in token two-entries version link xattr; do "$HERE/prep-$p.sh" >/dev/null 2>&1 && no "prep-$p.sh ran outside Gentoo"; done

@@ -4,7 +4,7 @@
 # root in the guest's throwaway overlay.  (GBT_ROOT: gbt-test.sh's.)
 set -eu
 r=${GBT_ROOT:-}
-grep -Eqx 'ID="?gentoo"?' "$r/etc/os-release" || { echo "prep-link: this isn't Gentoo: refused" >&2; exit 1; }
+grep -Eqx "ID=(gentoo|\"gentoo\"|'gentoo')" "$r/etc/os-release" || { echo "prep-link: this isn't Gentoo: refused" >&2; exit 1; }
 n=initramfs-${GBT_KERNEL:-$(uname -r)}.img
 i=$r/boot/$n
 if [ ! -f "$i" ] || [ -L "$i" ]; then echo "prep-link: $i isn't a plain file" >&2; exit 1; fi

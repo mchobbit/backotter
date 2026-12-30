@@ -17,8 +17,9 @@
 //! which sysupdate matches as version "empty" and ranks below every real
 //! version; here they are empty slots, never a version.
 
-use super::{Read, UkiFile, cmdline_arg};
+use super::{Input, Instance, Part, Read, UkiFile, cmdline_arg};
 use crate::json::{Obj, Value};
+use crate::mounts::Mount;
 use crate::osrel::OsRelease;
 use crate::sys::Sys;
 
@@ -110,44 +111,24 @@ fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-/// The partitions of DISKS (name, its JSON, its disk's name).
-fn partitions(disks: &[Value]) -> Vec<(&Value, &str)> {
-    disks
-        .iter()
-        .flat_map(|d| {
-            let disk = s(d, "name").unwrap_or("");
-            d.get("partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(move |p| (p, disk))
-        })
-        .collect()
+/// What the parts of `read` have to say.
+#[derive(Default)]
+struct Told {
+    refusals: Vec<String>,
+    warnings: Vec<String>,
 }
 
-/// The process ids whose program is systemd-sysupdate (not
-/// systemd-sysupdated, the idle D-Bus service: by argv[0], since comm cuts
-/// both to 15 characters).
-fn sysupdate_jobs(sys: &Sys) -> Vec<String> {
-    sys.list("/proc")
-        .into_iter()
-        .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-        .filter(|p| {
-            sys.read(&format!("/proc/{p}/cmdline")).is_some_and(|c| {
-                let argv0 = c.split('\0').next().unwrap_or("");
-                argv0.rsplit('/').next() == Some("systemd-sysupdate")
-            })
-        })
-        .collect()
-}
+/// The note on the root's backup source: the physical btrfs root, never
+/// the merged view.
+pub(crate) const ROOT_NOTE: &str = "GNOME OS: / is the btrfs top level as it is on disk (a non-recursive bind): /etc there is the upper of the confext overlay at /etc, its whiteouts and opaque directories included, never the merged view; /usr is the booted slot, taken raw with the other slot (docs/design/gnome-os.md, \"One tree convention\")";
 
 struct Slot<'a> {
     version: Option<String>,
-    usr: Option<&'a super::Instance>,
-    verity: Option<&'a super::Instance>,
+    usr: Option<&'a Instance>,
+    verity: Option<&'a Instance>,
 }
 
-fn part_json(i: Option<&super::Instance>) -> Value {
+fn part_json(i: Option<&Instance>) -> Value {
     i.and_then(|i| i.part.as_ref()).map_or(Value::Null, |p| {
         Obj::new()
             .set("device", p.device.as_str())
@@ -158,53 +139,38 @@ fn part_json(i: Option<&super::Instance>) -> Value {
     })
 }
 
-fn dev_of(i: Option<&super::Instance>) -> Option<&str> {
+fn dev_of(i: Option<&Instance>) -> Option<&str> {
     i.and_then(|i| i.part.as_ref()).map(|p| p.device.as_str())
 }
 
-/// GNOME OS's part, when this is GNOME OS (os-release's ID) or its usr
-/// transfer is here.
-#[allow(clippy::too_many_lines)]
-pub(super) fn read(
-    sys: &Sys,
-    inp: &super::Input<'_>,
-    reads: &[Read],
-    ukis: &[UkiFile],
-    booted: Option<&str>,
-) -> Option<GnomeOs> {
-    let id = inp.os.and_then(|o| o.get("ID"));
-    let has = |pat: &str| {
-        reads.iter().find(|r| {
-            r.t.target_type() == "partition" && r.t.target_patterns().iter().any(|p| p == pat)
-        })
-    };
-    let usr_t = has(USR_PATTERN);
-    let ver_t = has(VERITY_PATTERN);
-    if id != Some(OS_ID) && usr_t.is_none() {
-        return None;
+impl Slot<'_> {
+    /// The root hash by the DPS, where both partitions are there.
+    fn roothash(&self) -> Option<String> {
+        let pu = self.usr?.part.as_ref()?.partuuid.as_deref()?;
+        let pv = self.verity?.part.as_ref()?.partuuid.as_deref()?;
+        Some(roothash(pu, pv))
     }
-    let f = &inp.gnome;
-    let mut refusals: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    if id != Some(OS_ID) {
-        refusals.push(format!(
-            "GNOME OS's usr transfer ({}) is here but os-release says ID={}: a layout bko-holt hasn't seen",
-            usr_t.map_or("", |r| r.t.path.as_str()),
-            id.unwrap_or("")
-        ));
+
+    fn json(&self, booted: bool) -> Value {
+        Obj::new()
+            .set("version", self.version.clone())
+            .set("empty", self.version.is_none())
+            .set("usr", part_json(self.usr))
+            .set("verity", part_json(self.verity))
+            .set("roothash", self.roothash())
+            .set("booted", booted)
+            .build()
     }
-    for (pat, r) in [(USR_PATTERN, usr_t), (VERITY_PATTERN, ver_t)] {
-        if r.is_none() {
-            refusals.push(format!("this is GNOME OS, but no sysupdate partition transfer has MatchPattern={pat}: a layout bko-holt hasn't seen"));
-        }
-    }
-    // The slots: each version's usr and usr-verity partitions; the empty
-    // ones paired in disk order.
-    fn inst(r: Option<&Read>) -> Vec<&super::Instance> {
+}
+
+/// The slots: each version's usr and usr-verity partitions; the empty
+/// ones paired in disk order.
+fn slots<'a>(usr: Option<&'a Read>, verity: Option<&'a Read>, told: &mut Told) -> Vec<Slot<'a>> {
+    fn inst(r: Option<&Read>) -> Vec<&Instance> {
         r.map(|r| r.inst.iter().filter(|i| i.part.is_some()).collect())
             .unwrap_or_default()
     }
-    let (usrs, vers) = (inst(usr_t), inst(ver_t));
+    let (usrs, vers) = (inst(usr), inst(verity));
     let mut slots: Vec<Slot<'_>> = Vec::new();
     for u in usrs.iter().filter(|i| i.m.is_some()) {
         let v = u.m.as_ref().map(|m| m.version.clone());
@@ -244,7 +210,7 @@ pub(super) fn read(
         .filter(|s| s.usr.is_none() || s.verity.is_none())
     {
         let have = dev_of(sl.usr).or(dev_of(sl.verity)).unwrap_or("");
-        warnings.push(format!(
+        told.warnings.push(format!(
             "GNOME OS: the {} slot on {have} has its {} partition but no {} one",
             sl.version.as_deref().unwrap_or("empty"),
             if sl.usr.is_some() {
@@ -259,12 +225,31 @@ pub(super) fn read(
             },
         ));
     }
-    let slot_hash = |sl: &Slot<'_>| -> Option<String> {
-        let pu = sl.usr?.part.as_ref()?.partuuid.as_deref()?;
-        let pv = sl.verity?.part.as_ref()?.partuuid.as_deref()?;
-        Some(roothash(pu, pv))
-    };
-    // /usr: an erofs on a dm-verity device whose slaves are the booted slot.
+    slots
+}
+
+/// /usr as it is mounted.
+struct Usr<'a> {
+    mount: Option<&'a Mount>,
+    device: Option<String>,
+    dm_uuid: Option<&'a str>,
+    verity: bool,
+    slaves: Vec<String>,
+}
+
+impl Usr<'_> {
+    fn json(&self) -> Obj {
+        Obj::new()
+            .set("device", self.device.clone())
+            .set("fstype", self.mount.map(|m| m.fstype.as_str()))
+            .set("dm_uuid", self.dm_uuid)
+            .set("verity", self.verity)
+            .set("slaves", self.slaves.clone())
+    }
+}
+
+/// /usr: an erofs on a dm-verity device whose slaves are the booted slot.
+fn usr<'a>(inp: &Input<'a>, told: &mut Told) -> Usr<'a> {
     let usr_mount = inp
         .mounts
         .iter()
@@ -273,7 +258,7 @@ pub(super) fn read(
     let usr_dev = usr_mount.and_then(|m| (inp.device)(m));
     let usr_dm = usr_dev
         .as_deref()
-        .and_then(|d| f.dm.iter().find(|x| s(x, "name") == Some(d)));
+        .and_then(|d| inp.gnome.dm.iter().find(|x| s(x, "name") == Some(d)));
     let dm_uuid = usr_dm.and_then(|x| x.str_at(&["dm", "dm_uuid"]));
     let verity = dm_uuid.is_some_and(|u| u.starts_with("CRYPT-VERITY-"));
     let slaves: Vec<String> = usr_dm
@@ -287,115 +272,131 @@ pub(super) fn read(
         })
         .unwrap_or_default();
     match usr_mount {
-        None => refusals.push("this is GNOME OS, but nothing is mounted at /usr: a layout bko-holt hasn't seen".into()),
-        Some(m) if m.fstype != "erofs" || !verity => refusals.push(format!(
+        None => told.refusals.push("this is GNOME OS, but nothing is mounted at /usr: a layout bko-holt hasn't seen".into()),
+        Some(m) if m.fstype != "erofs" || !verity => told.refusals.push(format!(
             "this is GNOME OS, but /usr ({}, {}) is not an erofs on dm-verity: a layout bko-holt hasn't seen",
             m.source, m.fstype
         )),
         Some(_) => {}
     }
-    let cmdline = sys.read("/proc/cmdline").unwrap_or_default();
-    let usrhash = cmdline_arg(&cmdline, "usrhash");
+    Usr {
+        mount: usr_mount,
+        device: usr_dev,
+        dm_uuid,
+        verity,
+        slaves,
+    }
+}
+
+/// Which of SLOTS is booted.
+fn booted_slot(
+    usr: &Usr<'_>,
+    slots: &[Slot<'_>],
+    booted: Option<&str>,
+    usrhash: Option<&str>,
+    told: &mut Told,
+) -> Option<usize> {
     let booted_idx = slots.iter().position(|sl| {
         let mut d: Vec<&str> = [dev_of(sl.usr), dev_of(sl.verity)]
             .into_iter()
             .flatten()
             .collect();
-        let mut want: Vec<&str> = slaves.iter().map(String::as_str).collect();
+        let mut want: Vec<&str> = usr.slaves.iter().map(String::as_str).collect();
         d.sort_unstable();
         want.sort_unstable();
         !want.is_empty() && d == want
     });
-    if verity && booted_idx.is_none() {
-        refusals.push(format!(
+    if usr.verity && booted_idx.is_none() {
+        told.refusals.push(format!(
             "GNOME OS: /usr's dm-verity device is on {}, which is no usr and usr-verity slot of the transfers: a layout bko-holt hasn't seen",
-            slaves.join(" and ")
+            usr.slaves.join(" and ")
         ));
     }
     if let Some(sl) = booted_idx.and_then(|i| slots.get(i)) {
         if sl.version.as_deref() != booted {
-            warnings.push(format!(
+            told.warnings.push(format!(
                 "GNOME OS: the booted slot is version {}, but os-release's IMAGE_VERSION is {}",
                 sl.version.as_deref().unwrap_or("empty"),
                 booted.unwrap_or("(none)")
             ));
         }
-        if let (Some(h), Some(c)) = (slot_hash(sl), usrhash.as_deref()) {
+        if let (Some(h), Some(c)) = (sl.roothash(), usrhash) {
             if !h.eq_ignore_ascii_case(c) {
-                warnings.push(format!("GNOME OS: the kernel command line's usrhash={c} isn't the booted slot's PARTUUIDs ({h}), as the DPS has it"));
+                told.warnings.push(format!("GNOME OS: the kernel command line's usrhash={c} isn't the booted slot's PARTUUIDs ({h}), as the DPS has it"));
             }
         }
     }
-    // The UKIs of the kernel transfer: which slot each one's usrhash= (and
-    // every profile's and addon's) leads to.
-    let mut uki_json: Vec<Value> = Vec::new();
-    for u in ukis {
-        let mut hashes: Vec<String> = u
-            .cmdline()
-            .and_then(|c| cmdline_arg(c, "usrhash"))
-            .into_iter()
-            .collect();
-        hashes.extend(
-            u.profiles
-                .iter()
-                .filter_map(|p| p.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash"))),
-        );
-        hashes.extend(
-            u.extra_d
-                .iter()
-                .flat_map(|(_, a)| a)
-                .filter_map(|a| a.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash"))),
-        );
-        hashes.sort();
-        hashes.dedup();
-        let slot_of = |h: &str| {
-            slots
-                .iter()
-                .find(|sl| slot_hash(sl).is_some_and(|x| x.eq_ignore_ascii_case(h)))
-        };
-        let to: Vec<Option<String>> = hashes
+    booted_idx
+}
+
+/// A UKI of the kernel transfer: which slot its usrhash= (and every
+/// profile's and addon's) leads to.
+fn uki_json(u: &UkiFile, slots: &[Slot<'_>], booted: Option<&str>, told: &mut Told) -> Value {
+    let mut hashes: Vec<String> = u
+        .cmdline()
+        .and_then(|c| cmdline_arg(c, "usrhash"))
+        .into_iter()
+        .collect();
+    hashes.extend(
+        u.profiles
             .iter()
-            .map(|h| slot_of(h).map(|sl| sl.version.clone().unwrap_or_else(|| "empty".into())))
-            .collect();
-        if hashes.is_empty() {
-            warnings.push(format!(
-                "GNOME OS: the UKI {} has no usrhash=: a /usr it boots can't be told",
-                u.path
-            ));
-        }
-        for (h, t) in hashes.iter().zip(&to) {
-            match t {
-                None => warnings.push(format!("GNOME OS: the UKI {} (version {}) boots usrhash={h}, which no slot's PARTUUIDs are: its /usr isn't on this disk (a half version, kept as is)", u.path, u.m.version)),
-                Some(v) if *v != u.m.version => warnings.push(format!("GNOME OS: the UKI {} (version {}) boots the slot of version {v}", u.path, u.m.version)),
-                Some(_) => {}
-            }
-        }
-        // A UKI still counting its tries isn't blessed yet: a newer one is
-        // an update that hasn't booted well once (refused); the booted
-        // version's own is a boot that hasn't reached boot-complete.
-        let newer = booted.is_some_and(|b| {
-            crate::load::transactional::vercmp(&u.m.version, b) == std::cmp::Ordering::Greater
-        });
-        let counting = u.m.tries_left.is_some();
-        if counting && newer {
-            refusals.push(format!("GNOME OS: the UKI {} (version {}) is newer than the booted {} and not yet blessed (boot counting: {} tries left): an update waits for its first good boot; boot it (or remove it) and dump again", u.path, u.m.version, booted.unwrap_or(""), u.m.tries_left.unwrap_or(0)));
-        } else if counting && booted == Some(u.m.version.as_str()) {
-            warnings.push(format!("GNOME OS: the booted version's UKI {} still counts its tries (not blessed: boot-complete not reached yet); it comes back so named", u.path));
-        }
-        uki_json.push(
-            Obj::new()
-                .set("path", u.path.as_str())
-                .set("version", u.m.version.as_str())
-                .set("usrhashes", hashes.clone())
-                .set("slots", to)
-                .set("blessed", !counting)
-                .set("newer_than_booted", newer)
-                .build(),
-        );
+            .filter_map(|p| p.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash"))),
+    );
+    hashes.extend(
+        u.extra_d
+            .iter()
+            .flat_map(|(_, a)| a)
+            .filter_map(|a| a.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash"))),
+    );
+    hashes.sort();
+    hashes.dedup();
+    let slot_of = |h: &str| {
+        slots
+            .iter()
+            .find(|sl| sl.roothash().is_some_and(|x| x.eq_ignore_ascii_case(h)))
+    };
+    let to: Vec<Option<String>> = hashes
+        .iter()
+        .map(|h| slot_of(h).map(|sl| sl.version.clone().unwrap_or_else(|| "empty".into())))
+        .collect();
+    if hashes.is_empty() {
+        told.warnings.push(format!(
+            "GNOME OS: the UKI {} has no usrhash=: a /usr it boots can't be told",
+            u.path
+        ));
     }
-    // Partitions sysupdate is writing, or wrote and hasn't made current.
-    let pending: Vec<Value> = inp
-        .parts
+    for (h, t) in hashes.iter().zip(&to) {
+        match t {
+            None => told.warnings.push(format!("GNOME OS: the UKI {} (version {}) boots usrhash={h}, which no slot's PARTUUIDs are: its /usr isn't on this disk (a half version, kept as is)", u.path, u.m.version)),
+            Some(v) if *v != u.m.version => told.warnings.push(format!("GNOME OS: the UKI {} (version {}) boots the slot of version {v}", u.path, u.m.version)),
+            Some(_) => {}
+        }
+    }
+    // A UKI still counting its tries isn't blessed yet: a newer one is
+    // an update that hasn't booted well once (refused); the booted
+    // version's own is a boot that hasn't reached boot-complete.
+    let newer = booted.is_some_and(|b| {
+        crate::load::transactional::vercmp(&u.m.version, b) == std::cmp::Ordering::Greater
+    });
+    let counting = u.m.tries_left.is_some();
+    if counting && newer {
+        told.refusals.push(format!("GNOME OS: the UKI {} (version {}) is newer than the booted {} and not yet blessed (boot counting: {} tries left): an update waits for its first good boot; boot it (or remove it) and dump again", u.path, u.m.version, booted.unwrap_or(""), u.m.tries_left.unwrap_or(0)));
+    } else if counting && booted == Some(u.m.version.as_str()) {
+        told.warnings.push(format!("GNOME OS: the booted version's UKI {} still counts its tries (not blessed: boot-complete not reached yet); it comes back so named", u.path));
+    }
+    Obj::new()
+        .set("path", u.path.as_str())
+        .set("version", u.m.version.as_str())
+        .set("usrhashes", hashes.clone())
+        .set("slots", to)
+        .set("blessed", !counting)
+        .set("newer_than_booted", newer)
+        .build()
+}
+
+/// Partitions sysupdate is writing, or wrote and hasn't made current.
+fn pending(parts: &[Part], told: &mut Told) -> Vec<Value> {
+    parts
         .iter()
         .filter_map(|p| {
             PARTIAL_PENDING
@@ -404,7 +405,7 @@ pub(super) fn read(
                 .map(|(_, what)| (p, *what))
         })
         .map(|(p, what)| {
-            refusals.push(format!("GNOME OS: {} ({}) has sysupdate's {what} type: an update is under way or was interrupted; let it finish (updatectl update) or reboot, and dump again", p.device, p.partlabel));
+            told.refusals.push(format!("GNOME OS: {} ({}) has sysupdate's {what} type: an update is under way or was interrupted; let it finish (updatectl update) or reboot, and dump again", p.device, p.partlabel));
             Obj::new()
                 .set("device", p.device.as_str())
                 .set("partlabel", p.partlabel.as_str())
@@ -412,21 +413,61 @@ pub(super) fn read(
                 .set("state", what)
                 .build()
         })
-        .collect();
+        .collect()
+}
+
+/// The process ids whose program is systemd-sysupdate (not
+/// systemd-sysupdated, the idle D-Bus service: by argv[0], since comm cuts
+/// both to 15 characters).
+fn sysupdate_jobs(sys: &Sys) -> Vec<String> {
+    sys.list("/proc")
+        .into_iter()
+        .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+        .filter(|p| {
+            sys.read(&format!("/proc/{p}/cmdline")).is_some_and(|c| {
+                let argv0 = c.split('\0').next().unwrap_or("");
+                argv0.rsplit('/').next() == Some("systemd-sysupdate")
+            })
+        })
+        .collect()
+}
+
+/// An update that runs now.
+fn running(sys: &Sys, told: &mut Told) {
     let jobs = sysupdate_jobs(sys);
     if !jobs.is_empty() {
-        refusals.push(format!("GNOME OS: systemd-sysupdate is running (pid {}): an update is under way; let it finish and dump again", jobs.join(", ")));
+        told.refusals.push(format!("GNOME OS: systemd-sysupdate is running (pid {}): an update is under way; let it finish and dump again", jobs.join(", ")));
     }
-    // An active systemd-homed home: a LUKS image on a loop device.
-    for l in f.loops {
+}
+
+/// An active systemd-homed home: a LUKS image on a loop device.
+fn open_homes(loops: &[Value], told: &mut Told) {
+    for l in loops {
         if let Some(b) =
             s(l, "backing_file").filter(|b| b.trim_end_matches(" (deleted)").ends_with(".home"))
         {
-            refusals.push(format!("GNOME OS: {} is an active systemd-homed home ({}, on {}): bko-holt v1 doesn't back one up while it's open; log the user out, or `homectl deactivate`, and dump again", b, s(l, "name").unwrap_or(""), b));
+            told.refusals.push(format!("GNOME OS: {} is an active systemd-homed home ({}, on {}): bko-holt v1 doesn't back one up while it's open; log the user out, or `homectl deactivate`, and dump again", b, s(l, "name").unwrap_or(""), b));
         }
     }
-    // One GNOME OS disk only.
-    let parts = partitions(f.disks);
+}
+
+/// The partitions of DISKS (name, its JSON, its disk's name).
+fn partitions(disks: &[Value]) -> Vec<(&Value, &str)> {
+    disks
+        .iter()
+        .flat_map(|d| {
+            let disk = s(d, "name").unwrap_or("");
+            d.get("partitions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(move |p| (p, disk))
+        })
+        .collect()
+}
+
+/// One GNOME OS disk only.
+fn os_disk<'a>(parts: &[(&'a Value, &'a str)], told: &mut Told) -> Option<&'a str> {
     let mut os_disks: Vec<&str> = parts
         .iter()
         .filter(|(p, _)| s(p, "partlabel").is_some_and(|l| l.starts_with("gnomeos_usr")))
@@ -435,16 +476,32 @@ pub(super) fn read(
     os_disks.sort_unstable();
     os_disks.dedup();
     if os_disks.len() > 1 {
-        refusals.push(format!(
+        told.refusals.push(format!(
             "GNOME OS: {} each hold GNOME OS's usr slots: bko-holt v1 supports one GNOME OS disk",
             os_disks.join(" and ")
         ));
     }
-    // The root: GPT name `root`, btrfs, LUKS2 where there's a TPM2.
-    let root_disk = os_disks.first().copied();
+    os_disks.first().copied()
+}
+
+/// The root: GPT name `root`, btrfs, LUKS2 where there's a TPM2.
+struct Root<'a> {
+    part: Option<&'a Value>,
+    encrypted: bool,
+    /// Its device, if it is encrypted.
+    luks: Vec<String>,
+    tokens: Vec<String>,
+}
+
+fn root<'a>(
+    parts: &[(&'a Value, &'a str)],
+    disk: Option<&str>,
+    mounts: &[Mount],
+    told: &mut Told,
+) -> Root<'a> {
     let root = parts
         .iter()
-        .find(|(p, d)| s(p, "partlabel") == Some("root") && root_disk.is_none_or(|r| r == *d))
+        .find(|(p, d)| s(p, "partlabel") == Some("root") && disk.is_none_or(|r| r == *d))
         .map(|(p, _)| *p);
     let encrypted = root.is_some_and(|p| p.str_at(&["content", "type"]) == Some("crypto_LUKS"));
     let luks: Vec<String> = root
@@ -465,19 +522,47 @@ pub(super) fn read(
         })
         .unwrap_or_default();
     if root.is_none() {
-        refusals.push(
+        told.refusals.push(
             "this is GNOME OS, but no partition is named `root`: a layout bko-holt hasn't seen"
                 .into(),
         );
     }
-    let root_mount = inp.mounts.iter().rev().find(|m| m.target == "/");
+    let root_mount = mounts.iter().rev().find(|m| m.target == "/");
     if let Some(m) = root_mount.filter(|m| m.fstype != "btrfs" || m.root != "/") {
-        refusals.push(format!("this is GNOME OS, but / ({}, {}, {}) isn't the btrfs top level: a layout bko-holt hasn't seen", m.source, m.fstype, m.root));
+        told.refusals.push(format!("this is GNOME OS, but / ({}, {}, {}) isn't the btrfs top level: a layout bko-holt hasn't seen", m.source, m.fstype, m.root));
     }
-    // The ESP gpt-auto mounts at /boot (an automount), with no fstab line.
+    Root {
+        part: root,
+        encrypted,
+        luks,
+        tokens,
+    }
+}
+
+impl Root<'_> {
+    fn json(&self, sys: &Sys) -> Obj {
+        let root = self.part;
+        Obj::new()
+            .set("device", root.and_then(|p| s(p, "name")))
+            .set("partuuid", root.and_then(|p| s(p, "uuid")))
+            .set("encrypted", self.encrypted)
+            .set("luks_tokens", self.tokens.clone())
+            .set("restored_marker_present", sys.is_file("/etc/machine-id"))
+    }
+}
+
+/// The ESP gpt-auto mounts at /boot (an automount), with no fstab line.
+struct Esp {
+    device: String,
+    at: String,
+    automount: bool,
+    shim: Option<String>,
+}
+
+fn esp(sys: &Sys, inp: &Input<'_>, told: &mut Told) -> Option<Esp> {
     let esp = inp.esps.first().cloned();
     if esp.is_none() {
-        refusals.push("this is GNOME OS, and no ESP is mounted (gpt-auto's automount puts it at /boot): its shim, systemd-boot and UKIs would not be backed up; ls /boot/ and dump again".into());
+        told.refusals.push("this is GNOME OS, and no ESP is mounted (gpt-auto's automount puts it at /boot): its shim, systemd-boot and UKIs would not be backed up; ls /boot/ and dump again".into());
     }
     let automount = esp.as_ref().is_some_and(|(_, at)| {
         inp.mounts
@@ -490,17 +575,39 @@ pub(super) fn read(
     };
     let shim = on_esp(SHIM).then(|| SHIM.to_string());
     if esp.is_some() && shim.is_none() {
-        warnings.push(format!("GNOME OS: the ESP has no {SHIM}: GNOME's shim isn't where GNOME OS puts it, so load names no loader for it"));
+        told.warnings.push(format!("GNOME OS: the ESP has no {SHIM}: GNOME's shim isn't where GNOME OS puts it, so load names no loader for it"));
     }
-    // A swap file (51.1-66's /swap/default-swap, on a loop device).
-    let swap_files: Vec<Value> = sys
-        .read("/proc/swaps")
+    esp.map(|(device, at)| Esp {
+        device,
+        at,
+        automount,
+        shim,
+    })
+}
+
+impl Esp {
+    fn json(&self, sys: &Sys) -> Value {
+        let on_esp = |rel: &str| sys.is_file(&format!("{}/{rel}", self.at.trim_end_matches('/')));
+        Obj::new()
+            .set("device", self.device.as_str())
+            .set("mounted_at", self.at.as_str())
+            .set("automount", self.automount)
+            .set("fstab", sys.exists("/etc/fstab"))
+            .set("shim", self.shim.clone())
+            .set("systemd_boot", on_esp(SYSTEMD_BOOT))
+            .build()
+    }
+}
+
+/// A swap file (51.1-66's /swap/default-swap, on a loop device).
+fn swap_files(sys: &Sys, loops: &[Value]) -> Vec<Value> {
+    sys.read("/proc/swaps")
         .map(|t| crate::mounts::parse_swaps(&t))
         .unwrap_or_default()
         .iter()
         .filter_map(|sw| {
             let name = sw.file.strip_prefix("/dev/")?;
-            let l = f.loops.iter().find(|l| s(l, "name") == Some(name))?;
+            let l = loops.iter().find(|l| s(l, "name") == Some(name))?;
             Some(
                 Obj::new()
                     .set("device", name)
@@ -509,59 +616,76 @@ pub(super) fn read(
                     .build(),
             )
         })
+        .collect()
+}
+
+/// GNOME OS's part, when this is GNOME OS (os-release's ID) or its usr
+/// transfer is here.
+pub(super) fn read(
+    sys: &Sys,
+    inp: &Input<'_>,
+    reads: &[Read],
+    ukis: &[UkiFile],
+    booted: Option<&str>,
+) -> Option<GnomeOs> {
+    let id = inp.os.and_then(|o| o.get("ID"));
+    let has = |pat: &str| {
+        reads.iter().find(|r| {
+            r.t.target_type() == "partition" && r.t.target_patterns().iter().any(|p| p == pat)
+        })
+    };
+    let usr_t = has(USR_PATTERN);
+    let ver_t = has(VERITY_PATTERN);
+    if id != Some(OS_ID) && usr_t.is_none() {
+        return None;
+    }
+    let f = &inp.gnome;
+    let mut told = Told::default();
+    if id != Some(OS_ID) {
+        told.refusals.push(format!(
+            "GNOME OS's usr transfer ({}) is here but os-release says ID={}: a layout bko-holt hasn't seen",
+            usr_t.map_or("", |r| r.t.path.as_str()),
+            id.unwrap_or("")
+        ));
+    }
+    for (pat, r) in [(USR_PATTERN, usr_t), (VERITY_PATTERN, ver_t)] {
+        if r.is_none() {
+            told.refusals.push(format!("this is GNOME OS, but no sysupdate partition transfer has MatchPattern={pat}: a layout bko-holt hasn't seen"));
+        }
+    }
+    let slots = slots(usr_t, ver_t, &mut told);
+    let usr = usr(inp, &mut told);
+    let cmdline = sys.read("/proc/cmdline").unwrap_or_default();
+    let usrhash = cmdline_arg(&cmdline, "usrhash");
+    let booted_idx = booted_slot(&usr, &slots, booted, usrhash.as_deref(), &mut told);
+    let uki_json: Vec<Value> = ukis
+        .iter()
+        .map(|u| uki_json(u, &slots, booted, &mut told))
         .collect();
+    let pending = pending(&inp.parts, &mut told);
+    running(sys, &mut told);
+    open_homes(f.loops, &mut told);
+    let parts = partitions(f.disks);
+    let disk = os_disk(&parts, &mut told);
+    let root = root(&parts, disk, inp.mounts, &mut told);
+    let esp = esp(sys, inp, &mut told);
+    let swap_files = swap_files(sys, f.loops);
     let slots_json: Vec<Value> = slots
         .iter()
         .enumerate()
-        .map(|(k, sl)| {
-            Obj::new()
-                .set("version", sl.version.clone())
-                .set("empty", sl.version.is_none())
-                .set("usr", part_json(sl.usr))
-                .set("verity", part_json(sl.verity))
-                .set("roothash", slot_hash(sl))
-                .set("booted", booted_idx == Some(k))
-                .build()
-        })
+        .map(|(k, sl)| sl.json(booted_idx == Some(k)))
         .collect();
+    let Told { refusals, warnings } = told;
     let json = Obj::new()
         .set("layout", refusals.is_empty().then_some("gnomeos-usr-ab"))
         .set("booted_version", booted)
-        .set("usrhash", usrhash.clone())
-        .set(
-            "usr",
-            Obj::new()
-                .set("device", usr_dev.clone())
-                .set("fstype", usr_mount.map(|m| m.fstype.as_str()))
-                .set("dm_uuid", dm_uuid)
-                .set("verity", verity)
-                .set("slaves", slaves.clone()),
-        )
+        .set("usrhash", usrhash)
+        .set("usr", usr.json())
         .set("slots", slots_json)
         .set("ukis", uki_json)
         .set("pending", pending)
-        .set(
-            "root",
-            Obj::new()
-                .set("device", root.and_then(|p| s(p, "name")))
-                .set("partuuid", root.and_then(|p| s(p, "uuid")))
-                .set("encrypted", encrypted)
-                .set("luks_tokens", tokens)
-                .set("restored_marker_present", sys.is_file("/etc/machine-id")),
-        )
-        .set(
-            "esp",
-            esp.as_ref().map(|(d, m)| {
-                Obj::new()
-                    .set("device", d.as_str())
-                    .set("mounted_at", m.as_str())
-                    .set("automount", automount)
-                    .set("fstab", sys.exists("/etc/fstab"))
-                    .set("shim", shim.clone())
-                    .set("systemd_boot", on_esp(SYSTEMD_BOOT))
-                    .build()
-            }),
-        )
+        .set("root", root.json(sys))
+        .set("esp", esp.as_ref().map(|e| e.json(sys)))
         .set("swap_files", swap_files)
         .set("refusals", refusals.clone())
         .build();
@@ -569,11 +693,7 @@ pub(super) fn read(
         json,
         refusals,
         warnings,
-        luks,
-        shim,
+        luks: root.luks,
+        shim: esp.and_then(|e| e.shim),
     })
 }
-
-/// The note on the root's backup source: the physical btrfs root, never
-/// the merged view.
-pub(crate) const ROOT_NOTE: &str = "GNOME OS: / is the btrfs top level as it is on disk (a non-recursive bind): /etc there is the upper of the confext overlay at /etc, its whiteouts and opaque directories included, never the merged view; /usr is the booted slot, taken raw with the other slot (docs/design/gnome-os.md, \"One tree convention\")";

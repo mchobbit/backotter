@@ -1057,3 +1057,531 @@ impl Builder<'_> {
         Some(self.covered_coded(mount, "covering", text))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+    use crate::load::commands::{Built, build};
+    use crate::load::layout::Layout;
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, parse_args};
+
+    /// The partitions of the one disk, vda1 and on: type and label.  vda8 and vda9
+    /// are one btrfs.
+    const PARTS: &str = "ext4 system, ext4 old, ext4 new, ext4 third, btrfs pool, ntfs win, \
+                         vfat ESP, btrfs tub, btrfs tub, ntfs still";
+
+    /// A dump, but for its MOUNTS, SOURCES, LINES and PARTITIONS.
+    const BARE: &str = "{'format':'bko-holt','schema':1,'os':{'id':'debian','version_id':'13'},
+        'firmware':{'mode':'bios'},'boot':{'loader':{'name':'grub','firmware':'bios'},
+            'grub':{'installed_platforms':['i386-pc'],'debconf':{'grub-pc/install_devices':'/dev/vda'}}},
+        'storage':{'disks':[{'name':'vda','path':'/dev/vda','kind':'disk','size_bytes':21474836480,
+                'partition_table':{'type':'dos','sector_size':512,'disk_signature':'bc000001'},
+                'partitions':[PARTITIONS]}],
+            'mounts':[MOUNTS],'covered_by_recorded':true,'backup_sources':[SOURCES],'fstab':[LINES],
+            'btrfs':[{'uuid':'5','devices':['vda5'],'subvolumes':[
+                    {'id':256,'path':'@a'},{'id':257,'path':'@a/in'},{'id':258,'path':'@b'}]},
+                {'uuid':'8','devices':['vda9','vda8'],'subvolumes':[]}],
+            'zfs':{'tools':{'datasets':[{'name':'tank/a'},{'name':'tank/c'}]}}}}";
+
+    /// JSON written with ' for ".
+    fn json(text: &str) -> Value {
+        parse(&text.replace('\'', "\"")).unwrap()
+    }
+
+    /// The type of what is on DEV, and DEV as JSON (null: none of the disk's).
+    fn device(dev: &str) -> (&str, String) {
+        let Some(n) = dev.strip_prefix("vda") else {
+            return (dev, "null".into());
+        };
+        let part = PARTS.split(", ").nth(n.parse::<usize>().unwrap() - 1);
+        (part.unwrap().split_once(' ').unwrap().0, format!("'{dev}'"))
+    }
+
+    /// The keys that say what is mounted, of SPEC: DEV/ROOT (a btrfs's
+    /// subvolume, another's directory), `tank/a`, `tmpfs`, `nas:/x` (a share), or
+    /// `bindfs/srv` (a view of /srv).
+    fn what(spec: &str) -> String {
+        // autorewritten
+        let (dev, root) = spec.split_once('/').unwrap_or((spec, ""));
+        let (fstype, device) = device(dev);
+        let (source, fstype, root) = match fstype {
+            "tank" => (spec.into(), "zfs", ""),
+            "nas:" => (spec.into(), "nfs4", ""),
+            "bindfs" => (format!("/{root}"), "fuse.bindfs", ""),
+            "tmpfs" => (spec.into(), fstype, ""),
+            _ => (format!("/dev/{dev}"), fstype, root),
+        };
+        format!(
+            "'source':'{source}','fstype':'{fstype}','device':{device},'root':'/{root}',\
+             'super_options':'rw,subvol=/{root}'"
+        )
+    }
+
+    /// The dump of CASE, `MOUNTS | FSTAB | EDITS`, the items of each separated by
+    /// "; ".  Always there: vda1 at /, and a line for it.
+    ///   - MOUNTS: `SPEC AT`, a backup source too, or `SPEC AT < SPEC AT [SEEN]`,
+    ///     one that another hid (SPEC: `what`'s)
+    ///   - FSTAB: `DEV AT [OPTIONS]`
+    ///   - EDITS: `PATH JSON`, what to have at PATH, from `storage` or /; `-`: no key
+    fn dump(case: &str) -> Value {
+        // autorewritten
+        let cells: Vec<&str> = case.split('|').map(str::trim).collect();
+        let cell = |i: usize| cells.get(i).copied().unwrap_or_default();
+        let (mut mounts, mut sources, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+        for item in format!("vda1 /; {}", cell(0)).split_terminator("; ") {
+            let item: Vec<&str> = item.split(' ').collect();
+            let (at, keys) = (item[1], what(item[0]));
+            let mount = format!("'target':'{at}','path':'{at}','from':'{at}',{keys}");
+            if let [_, _, _, by, over, seen @ ..] = &item[..] {
+                let (seen, by) = (seen.first().unwrap_or(&"nothing"), what(by));
+                let by = format!("'covered_by':{{'target':'{over}','seen':'{seen}',{by}}}");
+                mounts.push(format!("{{{mount},{by}}}"));
+            } else {
+                mounts.push(format!("{{{mount}}}"));
+                sources.push(format!("{{{mount}}}"));
+            }
+        }
+        for item in format!("vda1 /; {}", cell(1)).split_terminator("; ") {
+            let item: Vec<&str> = item.split(' ').collect();
+            let (spec, at, (fstype, to)) = (item[0], item[1], device(item[0]));
+            let options = item.get(2).unwrap_or(&"defaults");
+            let line =
+                format!("'spec':'{spec}','file':'{at}','type':'{fstype}','options':'{options}'");
+            lines.push(format!("{{{line},'resolves_to':{to}}}"));
+        }
+        let mut partitions = Vec::new();
+        for (part, n) in PARTS.split(", ").zip(1..) {
+            let (fstype, label) = part.split_once(' ').unwrap();
+            let ty = if fstype == "vfat" { "0xef" } else { "0x83" };
+            let content = format!("'type':'{fstype}','label':'{label}','uuid':'{n}'");
+            let place = format!("'start_lba':{},'sectors':2097152", n * 2_097_152);
+            let part = format!("'name':'vda{n}','number':{n},'type':'{ty}',{place}");
+            partitions.push(format!("{{{part},'content':{{{content}}}}}"));
+        }
+        let text = BARE.replace("MOUNTS", &mounts.join(","));
+        let text = text.replace("SOURCES", &sources.join(","));
+        let text = text.replace("LINES", &lines.join(","));
+        let mut v = json(&text.replace("PARTITIONS", &partitions.join(",")));
+        for edit in cell(2).split_terminator("; ") {
+            let (path, new) = edit.split_once(' ').unwrap();
+            let path = format!("storage/{path}").replace("storage//", "");
+            let steps: Vec<&str> = path.split('/').collect();
+            let (key, parent) = steps.split_last().unwrap();
+            match v.at_mut(parent).unwrap() {
+                Value::Obj(keys) if new == "-" => keys.retain(|(k, _)| k != key),
+                object => object.put(key, json(new)),
+            }
+        }
+        v
+    }
+
+    /// The plan of V, with the further ARGS, onto another disk.  The pool tank is
+    /// pond there, and vda10's NTFS is there still.
+    fn plan(v: Value, args: &str) -> Built {
+        // autorewritten
+        let args = format!("l.json --target /x {args}");
+        let args: Vec<String> = args.split_whitespace().map(Into::into).collect();
+        let Ok(Parsed::Run(options)) = parse_args(&args) else {
+            panic!("{args:?}")
+        };
+        let mapping = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            pool_names: vec![("tank".into(), "pond".into())],
+            windows_found: vec!["vda10".into(), "vda11".into()],
+            ..Mapping::default()
+        };
+        build(&Layout::from_json(v).unwrap(), &options, &mapping)
+    }
+
+    /// What the plan B says, a line each: `WHAT MOUNT (DEVICE): TEXT` of its
+    /// `not_restored` notes; what it refuses, `refused DEV MOUNT LACK: ...`; and
+    /// all notes and problems, `note TEXT` and `problem TEXT`.
+    fn said(b: &Built) -> Vec<String> {
+        // autorewritten
+        let mut said = Vec::new();
+        let is_lost = |n: &&Note| n.code == NoteCode::NotRestored;
+        for n in b.note_codes.iter().filter(is_lost) {
+            let of = |key: &str| n.str_field(key).unwrap_or("-");
+            let (what, mount, device) = (of("what"), of("mount"), of("device"));
+            said.push(format!("{what} {mount} ({device}): {}", n.text));
+        }
+        for u in &b.unbacked {
+            let mount = if u.mount.is_empty() { "-" } else { &u.mount };
+            let (lack, way) = (u.lack.as_str(), u.way.as_deref().unwrap_or("-"));
+            let what = format!("{}; {}; {}; {way}", u.why, u.copy, u.then);
+            said.push(format!("refused {} {mount} {lack}: {what}", u.dev));
+            assert!(u.accepted == "without them" || !lack.starts_with("hidden"));
+        }
+        said.extend(b.notes.iter().map(|text| format!("note {text}")));
+        said.extend(b.problems.iter().map(|text| format!("problem {text}")));
+        said
+    }
+
+    /// Whether TEXT is PATTERN, in which `...` stands for any text.
+    fn fits(text: &str, pattern: &str) -> bool {
+        let Some((start, rest)) = pattern.split_once("...") else {
+            return text == pattern;
+        };
+        let Some(text) = text.strip_prefix(start) else {
+            return false;
+        };
+        (0..=text.len()).any(|i| text.get(i..).is_some_and(|text| fits(text, rest)))
+    }
+
+    /// TABLE: how the lines of `said` that count begin, and then cases, each `dump`'s
+    /// with a fourth cell, `plan`'s arguments.  Whether each plan says just the
+    /// lines that are indented below it (`fits`); deeper: a line goes on.  `#` starts
+    /// a remark.
+    fn check(table: &str) {
+        // autorewritten
+        let table = table.trim().replace("\n        ", " ");
+        let table = table.replace("\n    ", "\t");
+        let mut cases = table.lines();
+        let kinds: Vec<&str> = cases.next().unwrap().split(", ").collect();
+        for case in cases.filter(|line| !line.starts_with('#')) {
+            let (case, expected) = case.split_once('\t').unwrap_or((case, ""));
+            let expected: Vec<&str> = expected.split_terminator('\t').collect();
+            let args = case.split('|').nth(3).unwrap_or_default();
+            let mut found = said(&plan(dump(case), args));
+            found.retain(|line| kinds.iter().any(|kind| line.starts_with(kind)));
+            let fit = found.len() == expected.len()
+                && found
+                    .iter()
+                    .zip(&expected)
+                    .all(|(text, line)| fits(text, line));
+            assert!(fit, "{case}\nsays {found:#?}\nand not {expected:#?}");
+        }
+    }
+
+    /// How it comes back, and where files of others go onto it.
+    #[test]
+    fn a_hidden_filesystem_comes_back_without_its_files() {
+        // autorewritten
+        let table = r#"
+covered, astray, mixed
+# What hid it is mounted there, unless fstab has a line for it.
+vda2 /srv < vda3 /srv; vda3 /srv
+    covered - (vda2): vda2: WARNING: its ext4 "old" is made anew, EMPTY: ... has what was on it, and
+        whatever the target holds there is erased; if it holds data, mount one of the two elsewhere
+        instead, then dump and back up again (or back it up another way) before ... that disk
+vda2 /srv < vda3 /srv; vda3 /srv | vda2 /srv
+    covered /srv (vda2): vda2: WARNING: its ext4 "old" is made anew without the files it had: it was
+        mounted at /srv, with /dev/vda3 (ext4 "new") mounted over it, when the dump was made, so no
+        backup of files has those, and whatever the target holds there is erased; the restore mounts
+        it at /srv, and what the backup has under /srv, the files that were seen in its place, goes
+        onto it; if it holds data, mount what hides it elsewhere instead, then dump and back up
+        again (or back it up another way) before restoring onto that disk
+# What hid it showed a part, which goes back only where it is mounted in that place.
+vda2 /srv < vda3 /srv part; vda3 /srv; vda4 /o | vda2 /o
+    covered /o (vda2): ... without the files it had: ... has the rest of what was on it, ...; the
+        restore mounts it at /o, ..., the files that were seen there without it, goes onto it; ...
+vda2 /srv < tmpfs /srv part; vda2/pub /pub < vda3 /pub; vda3 /pub
+    covered - (vda2): vda2: WARNING: its ext4 "old" is made anew with only part of the files it had:
+        it was mounted at /srv, with a tmpfs mounted over it, and at /pub (only its directory /pub),
+        with /dev/vda3 (ext4 "new") mounted over it, ... has the rest of what was on it, ...; the
+        restore mounts it at /srv, ... in its place, goes onto it; ..., mount it elsewhere, ...
+vda2 /srv < vda3 /srv part; vda4 /a; vda3 /srv | vda2 /a; vda2 /var/srv
+        | backup_sources/2/path '/var/srv/'
+    covered /a (vda2): ... with only part of the files it had: ... the rest of what was on it, ...;
+        the restore mounts it at /a and /var/srv, and what the backup has under /a and /var/srv, the
+        files that were seen there without it, goes onto it; ...
+vda2 /srv < vda3 /srv; vda3 /srv; vda2 /o/b < vda4 /o; vda4 /o | vda2 /srv; vda2 /o/b
+    covered /srv (vda2): ... at /srv, with ... over it, and at /o/b, with ... mounted over /o, ...;
+        the restore mounts it at /o/b and /srv, ..., the files that were seen in its place, goes ...
+    astray - (vda4): ...
+vda5 /p < vda3 /p subvolumes; vda3 /p; vda5/@a /a | vda5 /a subvol=@a
+    covered - (vda5): ... with only part of the files it had: ... has the rest of what was on it, ...
+# The boot stage writes into an ESP; an NTFS isn't made again.
+vda7 /srv < vda3 /srv; vda3 /srv | | disks/0/partitions/2/content/label null;
+        disks/0/partitions/6/dm {'target':'lvm','vg':'vg','lv':'efi'}
+    covered - (vda7): vg/efi: WARNING: its vfat "ESP" is made anew without the files it had: it was
+        mounted at /srv, with /dev/vda3 (ext4) mounted over it, ... has what was on it, ...
+tank/b /a < vda3 /a; vda6 /srv < vda3 /srv; vda3 /srv
+    covered - (vda6): vda6: WARNING: its ntfs "win" isn't made again, its partition left EMPTY: ...
+# --reformat leaves a btrfs one mount.
+vda5/@a /srv < vda3 /srv; vda3 /srv | vda5 /boot/x | disks/0/partitions/4/content/type 'ext4';
+        disks/0/partitions/4/content/reformatted_from 'btrfs'
+    covered - (vda5): vda5: WARNING: subvolume @a of its btrfs "pool" isn't made again (--reformat):
+        it was mounted at /srv, with ... has what was on it, ... erased; if it holds data, ...
+vda5/@a /b < vda3 /b; vda3 /b | vda5 /b/ | disks/0/partitions/4/content/reformatted_from 'btrfs'
+    covered - (vda5): vda5: WARNING: subvolume @a of its btrfs "pool" is made anew without the files
+        ... goes onto it; if it holds data, mount it elsewhere, ...
+vda5 /b < vda3 /b; vda3 /b | | disks/0/partitions/4/content/reformatted_from 'btrfs'
+    covered - (vda5): vda5: WARNING: its btrfs "pool" is made anew, EMPTY: ...
+tank/a /srv < vda3 /srv; vda3 /srv | | zfs/tools/datasets/0/mountpoint '/srv'
+    covered - (tank/a): tank/a: WARNING: the ZFS dataset is made anew without ... goes onto it; ...
+vda8 /srv < vda3 /srv; vda3 /srv; vda5/@a /a | vda9 /srv; vda5 /a subvol=@a
+    covered /srv (vda8): vda8: WARNING: its btrfs "tub" is made anew without ... goes onto it; ...
+# The backup has nothing of its place, or that is left out.
+vda2 /srv < vda3 /srv; vda3 /srv | vda6 /srv; vda2 /srv
+    covered /srv (vda2): ..., EMPTY: ... erased; if it holds data, mount what hides it elsewhere ...
+vda2 /srv < vda3 /srv; vda3 /srv | vda2 /srv | backup_sources/1/path '/b'
+    covered /srv (vda2): ..., EMPTY: ... erased; if it holds data, ...
+# On ostree, and beside a system whose backup is its own tree.
+vda2 /b < vda3 /b; vda4 /b < vda3 /b; vda3 /b | vda2 /b | /boot/ostree {}
+    covered /b (vda2): ... goes onto it; if it holds data, back it up another way before ...
+    covered - (vda4): ...
+vda2 /srv < vda3 /srv; vda3 /srv | vda2 /srv | /boot/tinyhat {}
+    covered /srv (vda2): ..., EMPTY: ... erased; if it holds data, back it up another way ...
+vda2 /srv < vda3 /srv; vda3 /srv | | /boot/tinyhat {}; disks/0/partitions/1/mounted_at ['/srv']
+vda2 /srv < vda3 /srv; vda3 /srv; vda2 /mnt | | /boot/tinyhat {}
+    covered - (vda2): ... erased; unmount what hides it, then dump and back up again before ...
+"#;
+        check(table);
+    }
+
+    /// Of what was read, when its files go elsewhere.
+    #[test]
+    fn what_was_read_goes_onto_what_is_mounted_there() {
+        // autorewritten
+        let table = r#"
+covering, astray, mixed
+vda3/sub /srv | | backup_sources/1/source '/dev/vda4'
+    covering - (vda3): vda3: WARNING: its ext4 "new" is made anew, EMPTY, and whatever the target
+        holds there is erased: it was mounted at /srv when the dump was made, so the backup has its
+        files under /srv, but the restore mounts nothing at /srv, so they don't go back on it; to
+        have them on it again, copy them onto it afterwards
+vda3 /mnt; vda3 /srv | vda2 /srv/; nas: /mnt
+    covering - (vda3): ... at /srv when ... under /srv, but the restore mounts vda2 there (fstab's
+        line for /srv), and they go onto that; to have them on it again, mount it elsewhere instead,
+        then dump and back up again before restoring onto that disk, or copy them onto it afterwards
+    mixed / (vda1): vda1: WARNING: its ext4 "system" gets files that aren't its own: what the backup
+        has under /mnt, of the ext4 "new" on vda3, goes onto it
+# Into the directory of what is mounted above.
+vda5/@a /a; vda5/@b /a/in | vda5 /a subvol=@a; nas: /a/in
+    covering - (vda5): vda5: WARNING: subvolume @b of its btrfs "pool" is made anew without the
+        files it had, and ... mounts nothing at /a/in, so they go onto subvolume @a of vda5, not
+        back on it; to have ...
+vda5 /a; vda5/@b /x | vda5 /a; nas: /x
+    mixed / (vda1): ...
+vda5/@a /srv | vda5 /b subvol=@a; vda5 /srv subvol=@b
+        | disks/0/partitions/4/dm {'target':'lvm','vg':'vg','lv':'all'}
+    covering /b (vda5): vg/all: WARNING: subvolume @a of its btrfs "pool" is made anew without
+        the files it had, ... mounts subvolume @b of vg/all there (fstab's line for /srv), ...
+vda5 /srv; vda5/@a /srv/@a; vda5/@a/in /in | vda2 /srv; vda5 /x subvol=@a; vda5 /y subvol=@a/in
+        | backup_sources/2/path '/x'; backup_sources/3/path '/y'
+    covering - (vda5): ... is made anew with only part of the files it had, and ... mounts vda2 ...
+# Of two lines the later one counts; that of the root can only be wrong.
+vda3 /srv | vda4 /var/srv; vda2 /var/srv | backup_sources/1/path '/var/srv/'
+    covering - (vda3): ... at /srv when ... under /var/srv, but ... (fstab's line for /var/srv), ...
+vda3 /srv | | fstab/0/resolves_to 'vda2'
+    covering - (vda1): ... to have them on it again, correct that line, then dump and back up again
+        before restoring onto that disk
+    mixed / (vda2): ... has under /, of the ext4 "system" on vda1, goes onto it
+vda2 / < vda1 / | | fstab/0/resolves_to 'vda2'
+    covering - (vda1): ... over the ext4 "old" on vda2 at / when ... again, correct that line, ...
+vda3 /srv | vda6 /srv
+    covering - (vda3): ..., but the restore leaves those out; to have them on it again, mount it
+        elsewhere instead, ... that disk, or restore them onto it by hand afterwards
+tank/a /srv | vda9 /srv | zfs/tools/datasets/0/mountpoint '/b'
+    covering - (tank/a): tank/a: WARNING: the ZFS dataset is made anew without the files it had,
+        and ... mounts vda9 there (...; to have them on it again, copy them onto it afterwards
+tank/a /srv | | /boot/sysupdate {'gnomeos':{}}; zfs/tools/datasets/0/mountpoint 'none'
+    covering - (tank/a): ... anew, EMPTY, and ...; to have them on it again, copy them onto it ...
+# Of several that it hid the one that is mounted there, or the first.
+vda2 /srv < tmpfs /srv; vda3 /srv < tmpfs /srv; vda4 /srv | vda3 /srv
+        | disks/0/partitions/2/content/label 'its own'
+    covering - (vda4): ...: it was mounted over the ext4 "its own" on vda3 at /srv when the dump was
+        made, so the backup has its files under /srv, but the restore mounts vda3 there (fstab's ...
+tank/a /srv < vda3 /srv; vda3 /srv | nas: /srv | zfs/tools/datasets/0/mountpoint '/srv'
+    covering - (vda3): ... over the ZFS dataset tank/a at /srv when ..., but the restore mounts the
+        ZFS dataset tank/a there, and they go onto that; ...
+nas:/x /srv < vda4 /srv; vda4 /srv | nas: /srv
+    covering - (vda4): ... over nas:/x (nfs4) at /srv when ...
+vda5/@a /a < vda5 /a; vda5/@b /a | vda5 /a subvol=@a
+    covering - (vda5): ... over subvolume @a of the btrfs "pool" on vda5 at /a when ...
+# Seen through a view of its place: the last one below that whose files aren't lost.
+vda2 /b < bindfs/b /b all; vda3 /b < bindfs/b /b all; vda9 /a < tmpfs /a all; bindfs/b /b | vda4 /b
+    covering - (vda3): ... over the ext4 "old" on vda2 at /b when ...
+vda2 /a < tmpfs /a all; vda3 /b < tmpfs /b all; vda4 /b < tmpfs /b; bindfs/b /b | nas: /b
+    covering - (vda3): ... over the ext4 "third" on vda4 at /b when ...
+bindfs/b /b < tmpfs /b; vda3 /b < tmpfs /b; vda2 /b < tmpfs /b; vda4 /b | nas: /b
+    covering - (vda4): ... over the ext4 "new" on vda3 at /b when ...
+vda2 /srv < vda3 /srv; vda3 /srv | vda2 /srv | /boot/tinyhat {}
+    covering - (vda3): ... back on it; unmount it, then dump and back up again, and back it up
+        another way, before restoring onto that disk
+# A top level whose subvolumes are all back, and the like: only load/landing.rs tells.
+vda2/sub /srv < vda2 /srv; vda2 /srv | vda1 / | backup_sources/1/device 'vda4'
+    astray - (vda2): vda2: ..., but what the backup has of it under /srv goes onto vda4; to have ...
+vda5 /srv; vda5/@a /srv/@a; vda5/@b /srv/@b
+        | vda5 /srv/@a subvol=@a; vda5 /srv/@b subvol=@b; nas: /srv
+    astray - (vda5): ... made anew, but what the backup has of it under /srv goes into the directory
+        there; to have that on it again, restore it there by hand afterwards
+# Mounted where it was hidden; the first place where it was read is told.
+vda2/sub /boot/x < vda3 /boot all; vda2/sub /srv; vda2/sub /z; vda3 /boot | vda2 /boot/x
+        | backup_sources/1/path '/var/srv'; backup_sources/2/path '/var/z'
+    covering /boot/x (vda2): ... without the files it had, and ...: it was mounted at /srv when the
+        dump was made, so the backup has its files under /var/srv, but the restore puts those into
+        the directory there, and mounts it at /boot/x, where /dev/vda3 (ext4 "new") was mounted over
+        /boot: what was seen there goes onto it; to have its own on it again, mount what hides it
+        elsewhere instead, then ... before restoring onto that disk, or copy them onto it afterwards
+    astray - (vda3): vda3: ..., but what the backup has of it under /boot/x (if anything) goes ...
+vda2 /a < vda3 /a; vda2 /srv | vda2 /a
+    covering /a (vda2): ..., but the restore leaves those out, and mounts it at /a, where /dev/vda3
+        (ext4 "new") was mounted over it: what was seen there goes onto it; to have its own on it
+        again, unmount what hides it, then ... disk, or restore them onto it by hand afterwards
+vda4 /mnt < tmpfs /mnt all; vda2/sub /mnt < vda3 /mnt all; vda2/sub /srv; vda3 /mnt | vda2 /mnt
+    covering /mnt (vda2): ... where /dev/vda3 (ext4 "new") was mounted over it: ...; to have its own on it again, copy them onto it afterwards
+    covering - (vda3): ... over the ext4 "old" on vda2 at /mnt when ...
+"#;
+        check(table);
+    }
+
+    /// What would be lost with the disk, its only copy.
+    #[test]
+    fn the_only_copy_of_what_was_hidden_is_refused() {
+        // autorewritten
+        let table = r#"
+refused, problem btrfs, problem --
+vda2 /srv < vda3 /srv; vda3 /srv; vda2 /mnt | vda2 /srv
+    refused vda2 /srv hidden_part: it was hidden when the dump was made, mounted at /srv, with
+        /dev/vda3 (ext4 "new") mounted over it, so no backup of files has what is on it; its only
+        copy; erase it and make it anew without those files; mount what hides it elsewhere instead
+vda2/sub /b < vda3 /b part; vda2 /a < tmpfs /a; vda4 /b < vda3 /b; vda3 /b | vda2 /b
+        | /boot/ostree {}
+    refused vda2 /b hidden_part: ... mounted at /b (only its directory /sub), with ... over it, and
+        ..., so a backup of files has only part of what is on it; the only copy of the rest; ...; -
+    refused vda4 - hidden: ...
+vda6 /srv < tmpfs /srv; vda2 /srv | vda2 /srv
+    refused vda6 - hidden: ... with a tmpfs mounted over it, so ...; erase it and leave its
+        partition EMPTY; mount it elsewhere
+vda5/@a /a < vda3 /a; vda3 /a; vda5 /srv < vda3 /srv; vda3 /srv; vda5/@b /b < tmpfs /b
+        | vda5 /b subvol=@b; vda5 /a subvol=@a
+    refused vda5 /a hidden: it was hidden when the dump was made, mounted at /srv, with /dev/vda3
+        (ext4 "new") mounted over it, and so was its subvolume @a, mounted at /a, with ..., and so
+        was its subvolume @b, mounted at /b, with a tmpfs mounted over it, so no backup of files has
+        what is on it; ...
+# What else of a btrfs was mounted nowhere, or in part.
+vda5/@b /b < vda3 /b; vda3 /b | | btrfs/0/subvolumes [{'path':'1','properties':null},
+        {'path':'2','properties':null},{'path':'3','properties':null},{'path':'4','properties':null},
+        {'path':'5','properties':null},{'path':'6','properties':null}]
+    refused vda5 - hidden: ... over it, and its subvolumes 1, 2, 3, 4, 5, 6 were mounted nowhere, so
+        ...; mount one of the two elsewhere instead and mount its subvolumes 1, 2, 3, 4, 5 and 1 more
+vda5/@b /b < vda3 /b; vda3 /b; vda5/@a/pub /a; vda5/@a/x /x; vda5/@a/in/x /y
+        | | mounts/3/super_options 'subvol=/@a'; mounts/4/super_options 'subvol=/@a';
+        mounts/5/super_options 'subvol=/@a/in'; btrfs/0/subvolumes/1/properties null
+    refused vda5 - hidden_part: ... over it, and its subvolume @a was mounted at /a (only its
+        directory /@a/pub) and at /x (only its directory /@a/x), and the files beside that nowhere,
+        and its subvolume @a/in was ... nowhere, so a backup of files has only part of what is on
+        those; ... and mount its subvolume @a whole and mount its subvolume @a/in whole
+# Beside a system whose backup is its own tree only a disk that this has.
+vda2 /srv < vda3 /srv; vda3 /srv; vda8 /b < vda3 /b; vda9 /mnt | | /boot/tinyhat {}
+    refused vda8 - hidden_part: ...; unmount what hides it
+    refused vda9 - hidden_part: ...; unmount what hides it
+vda4 /a < tmpfs /a; vda8 /srv | | | --accept-empty vda8
+    refused vda4 - hidden: ...; unmount what hides it or mount it elsewhere
+    problem --accept-empty vda8: not an LV whose content the dump couldn't read; ...
+# load/seeds.rs has the same words of a btrfs on a seed device.
+vda8 /srv < vda3 /srv; vda3 /srv | | btrfs/1/seeds [{'uuid':'7','device':'vda4'}]
+    refused vda8 - hidden: ...
+    refused vda9 - hidden: ...
+    problem btrfs 8 (vda9, vda8) is ... again; it was hidden when the dump was made, mounted at ...
+vda3 /srv < vda9 /srv; vda9 /srv
+        | | btrfs/1/seeds [{'uuid':'7','device':'vda4'}]; backup_sources/1/device null
+    refused vda3 ...
+    problem btrfs 8 ... all its files would go to vda9, vda8 alone...
+"#;
+        check(table);
+    }
+
+    /// An older dump doesn't record what hid what, but has the mounts in order.
+    #[test]
+    fn an_older_dump_is_guessed_at_and_nothing_said_without_need() {
+        // autorewritten
+        let table = r#"
+cover, astray, mixed, refused
+vda2 /srv; vda3 /srv | | covered_by_recorded -
+    covered - (vda2): ... with /dev/vda3 (ext4 "new") mounted over it, when the dump was made (as
+        far as this older dump shows), so no backup of files has those, ...
+    covering - (vda3): ... over the ext4 "old" on vda2 at /srv when the dump was made (as far as
+        this older dump shows), so ..., but the restore mounts vda2 there, and they go onto ...
+    refused vda2 - hidden: it was hidden when the dump was made (as far as this older dump shows),
+        mounted at /srv, with ...
+vda2/sub /mnt; vda3 /mnt; vda2/sub /srv | vda2 /mnt | covered_by_recorded -
+    covering - (vda3): ...
+    covering /mnt (vda2): ...: it was mounted at /srv when the dump was made (as far as this older
+        dump shows), so ...
+    refused vda2 /mnt part: ...
+# Mounted where it was, not made again, or told of by others.
+vda3 /srv
+vda3 /srv | | fstab null; backup_sources/0/device 'vda4'
+tank/b /srv < vda3 /srv; vda3 /srv
+vda10 /srv < tmpfs /srv
+vda2 /srv < vda3 /srv all; vda3 /srv; vda2 /mnt
+vda5/@a /a; vda5/@a/in /a/in | vda5 /a subvol=@a; nas: /a/in
+vda3 /srv | vda2 /srv | /boot/tinyhat {}
+vda3 /srv | vda2 /srv | /boot/sysupdate {'gnomeos':{}}
+vda3 /srv | | /boot/ostree {}
+vda3 /srv | nas: /srv | disks/0/partitions/2/content/type 'crypto_LUKS'
+vda2 /srv < vda3 /srv; vda3 /srv | | disks/0/partitions/1/content/type 'crypto_LUKS'
+"#;
+        check(table);
+    }
+
+    /// What others ask, `hidden_by` and `is_hidden_at`: whether files go back on what
+    /// is mounted at their place.
+    #[test]
+    fn what_was_hidden_at_a_place_gets_the_files_of_others() {
+        // autorewritten
+        let table = r#"
+note the, note fstab
+vda5/@b /srv; vda5/@a /srv < vda3 /srv | | mounts/1/target '/x'; mounts/2/target '/srv/';
+        backup_sources/1/from '/srv/'; backup_sources/1/subvol '/@a/'
+    note the btrfs on vda5 was mounted at /srv ... goes onto it: the files that were seen there,
+        with /dev/vda3 (ext4 "new") mounted over /srv, and not its own, ...
+vda5/@b /srv; vda5/@a /srv < vda3 /srv; vda5/@b /srv < tmpfs /srv
+        | | mounts/1/target '/x'; backup_sources/1/subvol '/@b'
+    note the btrfs on vda5 was mounted at /srv ... seen there, with a tmpfs mounted over it, and ...
+vda5/@a/in /srv < vda5/@a /srv; vda5/@a /srv | | backup_sources/1/subvol '/@a'
+    note the btrfs on vda5 was mounted at /srv ... so that its files go back on it; ...
+vda4 /srv < vda3 /srv; vda3 /srv; vda2 /srv < tmpfs /srv
+    note the ext4 on vda2 was mounted at /srv ... seen there, with a tmpfs mounted over it, and ...
+vda2 /a < tmpfs /a; vda2 /srv < vda3 /srv | vda2 /srv | fstab/1/resolves_to null
+    note fstab's /srv ... which the source had mounted there when it was dumped
+vda4 /srv < vda3 /srv; vda2 /x < vda3 /x; vda2 /srv | vda2 /srv | fstab/1/resolves_to null
+    note fstab's /srv ... when it was dumped, so that the backup's files under /srv go back on it
+vda2 /srv < vda2 /srv; vda2 /srv | vda2 /srv | fstab/1/resolves_to null
+    note fstab's /srv ... when it was dumped, so that the backup's files under /srv go back on it
+"#;
+        check(table);
+    }
+
+    /// Any key may lack, or have a value of another type: no panic.
+    #[test]
+    fn a_dump_may_be_damaged() {
+        // autorewritten
+        let mounts = "vda2 /srv < vda3 /srv; vda3 /srv; vda5/@a /a < vda5/@b /a; tank/a /c";
+        let text = dump(&format!("{mounts} | vda2 /srv; vda5 /a subvol=@a; vda3 /c")).compact();
+        let (start, storage) = text.split_at(text.find("\"mounts\"").unwrap());
+        for new in ["null", "[]", "\"/\""] {
+            for (at, _) in storage.match_indices("\":") {
+                let (key, value) = storage.split_at(at + 2);
+                // (What the key had goes to another.)
+                let v = parse(&format!("{start}{key}{new},\"x\":{value}")).unwrap();
+                if Layout::from_json(v.clone()).is_ok() {
+                    plan(v, "");
+                }
+            }
+        }
+    }
+
+    /// `mounted`: only a plain mount; its options are the word after the first -o.
+    #[test]
+    fn what_a_command_mounts() {
+        // autorewritten
+        for (line, says) in [
+            ("mount /dev/a /t", Some(("/dev/a", "", "/t"))),
+            ("mount -t xfs -o ro /dev/a /t", Some(("/dev/a", "ro", "/t"))),
+            ("zfs mount -o ro tank/a", Some(("tank/a", "", ""))),
+            ("zfs set mount tank/a", None),
+            ("zfs mount", None),
+            ("mount /t", None),
+            ("mkdir -p /a /t", None),
+        ] {
+            let argv: Vec<&str> = line.split(' ').collect();
+            assert_eq!(mounted(&Cmd::new(&argv)), says, "{line}");
+        }
+    }
+}

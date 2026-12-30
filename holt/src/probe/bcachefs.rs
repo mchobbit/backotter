@@ -1,6 +1,5 @@
-//! bcachefs: its superblock, at 4 KiB (sector 8).  NixOS can be installed on
-//! it.  The options that `bcachefs format` takes are bit fields in the
-//! superblock's flags words (`bcachefs_format.h`'s `LE64_BITMASKs`).
+//! bcachefs, which NixOS can be installed on, and bcache, the block-layer
+//! cache it grew out of: the superblock of either, at 4 KiB (sector 8).
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -14,46 +13,57 @@ use super::Content;
 use crate::bytes::{ByteSource, label, le16, le32, le64, sub, u8_at, uuid};
 use crate::json::Obj;
 
-/// `BCACHE_MAGIC` (bcache's, which bcachefs's first versions kept) and
-/// `BCHFS_MAGIC`.
-const MAGICS: [[u8; 16]; 2] = [
-    [
-        0xc6, 0x85, 0x73, 0xf6, 0x4e, 0x1a, 0x45, 0xca, 0x82, 0x65, 0xf5, 0x7f, 0x48, 0xba, 0x6d,
-        0x81,
-    ],
-    [
-        0xc6, 0x85, 0x73, 0xf6, 0x66, 0xce, 0x90, 0xa9, 0xd9, 0x6a, 0x60, 0xcf, 0x80, 0x3d, 0xf7,
-        0xef,
-    ],
-];
+/// bcache's magic, which bcachefs's first versions kept.
+const BCACHE_MAGIC: [u8; 16] = 0xc68573f6_4e1a_45ca_8265_f57f48ba6d81_u128.to_be_bytes();
+/// bcachefs's own.
+const BCHFS_MAGIC: [u8; 16] = 0xc68573f6_66ce_90a9_d96a_60cf803df7ef_u128.to_be_bytes();
 
+/// The checksums: the names `bcachefs format` takes, each at the number that
+/// the superblock has for it.
 pub const CSUM: &[&str] = &["none", "crc32c", "crc64", "xxhash"];
+/// The compressions, likewise.
 pub const COMPRESSION: &[&str] = &["none", "lz4", "gzip", "zstd"];
+/// The hashes for the names in directories, likewise.
 pub const STR_HASH: &[&str] = &["crc32c", "crc64", "siphash"];
 
-fn bits(w: u64, lo: u32, hi: u32) -> u64 {
-    (w >> lo) & ((1u64 << (hi - lo)) - 1)
+/// The name TABLE has for VALUE, or the number itself past its end.
+fn name(table: &[&str], value: u64) -> String {
+    usize::try_from(value)
+        .ok()
+        .and_then(|i| table.get(i))
+        .map_or_else(|| value.to_string(), ToString::to_string)
 }
 
-fn name(table: &[&str], v: u64) -> String {
-    table
-        .get(v as usize)
-        .map_or_else(|| v.to_string(), ToString::to_string)
+/// The bit field of WORD from bit LO up to, not including, bit HI: the two
+/// numbers that `bcachefs_format.h` gives in the field's `LE64_BITMASK`.  HI
+/// must be below 64.
+fn bits(word: u64, lo: u32, hi: u32) -> u64 {
+    (word & !(u64::MAX << hi)) >> lo
 }
 
-/// "1.13" from `BCH_VERSION(major`, minor) = major << 10 | minor.
+/// The size in bytes of so many SECTORS.
+fn in_bytes(sectors: u64) -> u64 {
+    sectors.saturating_mul(512)
+}
+
+/// "1.13" from `BCH_VERSION(major, minor)`, which is major << 10 | minor.
 pub fn version_name(v: u16) -> String {
     format!("{}.{}", v >> 10, v & 0x3ff)
 }
 
-/// bcache's superblock (`struct cache_sb_disk`, linux/bcache.h, at sector
-/// 8): `BCACHE_MAGIC` at byte 24, and at byte 8 `offset`, the sector it was
-/// written at, which is 8.  bcachefs's first versions kept that magic, but
-/// their byte 8 is in the 16-byte checksum (`struct bch_sb`'s `csum`), whose
-/// upper half is 0 for crc32c and crc64; bcachefs keeps its own `offset` at
+/// Whether SB is bcache's superblock (`struct cache_sb_disk`, linux/bcache.h).
+/// Its magic alone doesn't say so, as bcachefs's first versions kept that;
+/// but bcache has at byte 8 `offset`, the sector it was written at, which is
+/// 8.  In bcachefs's (`struct bch_sb`) byte 8 is in the 16-byte checksum
+/// `csum`, whose upper half is 0 for crc32c and crc64; its own `offset` is at
 /// byte 104.
-fn is_bcache(b: &[u8]) -> bool {
-    sub(b, 24, 16) == MAGICS[0] && le64(b, 8) == 8
+fn is_bcache(sb: &[u8]) -> bool {
+    sub(sb, 24, 16) == BCACHE_MAGIC && le64(sb, 8) == 8
+}
+
+fn is_bcachefs(sb: &[u8]) -> bool {
+    let magic = sub(sb, 24, 16);
+    magic == BCHFS_MAGIC || (magic == BCACHE_MAGIC && !is_bcache(sb))
 }
 
 /// bcache, the block-layer cache (not bcachefs): a backing device (the
@@ -61,64 +71,73 @@ fn is_bcache(b: &[u8]) -> bool {
 /// devices), as blkid calls it (TYPE bcache, USAGE other).  load can't make
 /// it (audit r2stacks-4): the dump warns, and load refuses the layout.
 pub fn bcache(src: &dyn ByteSource) -> Option<Content> {
-    let b = src.read_exact_at(4096, 512)?;
-    if !is_bcache(&b) {
+    // autorewritten
+    let sb = src.read_exact_at(4096, 512)?;
+    if !is_bcache(&sb) {
         return None;
     }
-    // BCACHE_SB_VERSION_*: CDEV 0, BDEV 1, CDEV_WITH_UUID 3,
-    // BDEV_WITH_OFFSET 4, CDEV_WITH_FEATURES 5, BDEV_WITH_FEATURES 6.
-    let version = le64(&b, 16);
+    let version = le64(&sb, 16);
     let role = match version {
-        1 | 4 | 6 => "backing",
+        // BCACHE_SB_VERSION_CDEV, CDEV_WITH_UUID and CDEV_WITH_FEATURES.
         0 | 3 | 5 => "cache",
+        // BCACHE_SB_VERSION_BDEV, BDEV_WITH_OFFSET and BDEV_WITH_FEATURES.
+        1 | 4 | 6 => "backing",
         _ => "unknown",
     };
-    let d = Obj::new()
+    let details = Obj::new()
         .set("sb_version", version)
         .set("role", role)
-        .set("set_uuid", uuid(sub(&b, 56, 16)));
+        .set("set_uuid", uuid(sub(&sb, 56, 16)));
     Some(Content {
         kind: "bcache".into(),
         usage: "other",
-        uuid: Some(uuid(sub(&b, 40, 16))),
-        label: label(sub(&b, 72, 32)),
+        uuid: Some(uuid(sub(&sb, 40, 16))),
+        label: label(sub(&sb, 72, 32)),
         version: Some(version.to_string()),
-        details: d,
+        details,
         extra: None,
     })
 }
 
+/// bcachefs.  The offsets are those of `struct bch_sb` (`bcachefs_format.h`).
+/// Most of the options that `bcachefs format` takes are bit fields
+/// (`BCH_SB_...`) in its `flags`, 64-bit words from byte 144 on.
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
-    let b = src.read_exact_at(4096, 512)?;
-    if !MAGICS.iter().any(|m| sub(&b, 24, 16) == m) || is_bcache(&b) {
+    // autorewritten
+    let sb = src.read_exact_at(4096, 512)?;
+    if !is_bcachefs(&sb) {
         return None;
     }
-    let f0 = le64(&b, 144);
-    let f1 = le64(&b, 152);
-    let block = u64::from(le16(&b, 120)) * 512;
-    let d = Obj::new()
-        .set("version_min", version_name(le16(&b, 18)))
-        .set("internal_uuid", uuid(sub(&b, 40, 16)))
-        .set("block_size", block)
-        .set("btree_node_size", bits(f0, 12, 28) * 512)
-        .set("nr_devices", u64::from(u8_at(&b, 123)))
-        .set("dev_idx", u64::from(u8_at(&b, 122)))
-        .set("u64s", le32(&b, 124))
-        .set("metadata_checksum", name(CSUM, bits(f0, 40, 44)))
-        .set("data_checksum", name(CSUM, bits(f0, 44, 48)))
-        .set("metadata_replicas", bits(f0, 48, 52))
-        .set("data_replicas", bits(f0, 52, 56))
-        .set("acl", bits(f0, 56, 57) == 1)
-        .set("str_hash", name(STR_HASH, bits(f1, 0, 4)))
-        .set("compression", name(COMPRESSION, bits(f1, 4, 8)))
-        .set("encrypted", bits(f1, 10, 14) != 0);
+    let flags0 = le64(&sb, 144);
+    let flags1 = le64(&sb, 152);
+    let details = Obj::new()
+        .set("version_min", version_name(le16(&sb, 18)))
+        // `uuid`, which never changes.  `user_uuid`, below, is what users see
+        // and can change.
+        .set("internal_uuid", uuid(sub(&sb, 40, 16)))
+        .set("block_size", in_bytes(le16(&sb, 120).into()))
+        .set("btree_node_size", in_bytes(bits(flags0, 12, 28)))
+        .set("nr_devices", u8_at(&sb, 123))
+        .set("dev_idx", u8_at(&sb, 122))
+        // How much follows the superblock's fixed part, in 64-bit words.
+        .set("u64s", le32(&sb, 124))
+        .set("metadata_checksum", name(CSUM, bits(flags0, 40, 44)))
+        .set("data_checksum", name(CSUM, bits(flags0, 44, 48)))
+        .set("metadata_replicas", bits(flags0, 48, 52))
+        .set("data_replicas", bits(flags0, 52, 56))
+        .set("acl", bits(flags0, 56, 57) != 0)
+        .set("str_hash", name(STR_HASH, bits(flags1, 0, 4)))
+        // Without its level (zstd:3), which is in `flags[4]`.
+        .set("compression", name(COMPRESSION, bits(flags1, 4, 8)))
+        // The type of encryption, 0 for none.
+        .set("encrypted", bits(flags1, 10, 14) != 0);
     Some(Content {
         kind: "bcachefs".into(),
         usage: "filesystem",
-        uuid: Some(uuid(sub(&b, 56, 16))),
-        label: label(sub(&b, 72, 32)),
-        version: Some(version_name(le16(&b, 16))),
-        details: d,
+        uuid: Some(uuid(sub(&sb, 56, 16))),
+        label: label(sub(&sb, 72, 32)),
+        version: Some(version_name(le16(&sb, 16))),
+        details,
         extra: None,
     })
 }
@@ -248,7 +267,7 @@ mod tests {
         assert!(bcache(&MemSource(sample::image("nixroot", 0))).is_none());
         // bcachefs under BCACHE_MAGIC (a crc32c checksum: byte 8 is 0).
         let mut old = sample::image("old", 0);
-        old[4096 + 24..4096 + 40].copy_from_slice(&MAGICS[0]);
+        old[4096 + 24..4096 + 40].copy_from_slice(&BCACHE_MAGIC);
         assert!(bcache(&MemSource(old.clone())).is_none());
         assert_eq!(probe(&MemSource(old)).unwrap().kind, "bcachefs");
         // bcache's magic with another offset isn't bcache.

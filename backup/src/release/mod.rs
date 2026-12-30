@@ -119,14 +119,15 @@ fn built_in(text: &str) -> Result<keys::Keys, Stop> {
     })
 }
 
-/// The release that MANIFEST lists: its signature, its form and its age,
-/// and its number kept when it is the highest yet.
+/// The release that MANIFEST lists, once its signature, its form and its age
+/// are found good.  Its number is kept when it is the highest yet.
 ///
 /// # Errors
 ///
 /// It isn't good, is older (without OLDER), or can't be checked: nothing of
 /// it may be used.
 pub fn checked(manifest: &Path, older: bool, here: &Here<'_>) -> Result<Checked, Stop> {
+    // autorewritten
     let keys = built_in(here.keys)?;
     let _lock = lock::take(here.lock, LOCK_FILE)
         .map_err(|e| failed("lock", e))?
@@ -135,35 +136,22 @@ pub fn checked(manifest: &Path, older: bool, here: &Here<'_>) -> Result<Checked,
             Stop::new(Exit::Deferred, "busy", text)
         })?;
     let seen = seen(here.state)?;
-
-    let shown = manifest.display();
-    let (dir, name) = place(manifest, "bad_manifest")?;
-    let bytes = small(&dir, name, MANIFEST_MAX)?;
-    let signature = small(&dir, &format!("{name}.minisig"), SIGNATURE_MAX)?;
-    let key = std::str::from_utf8(&signature)
-        .ok()
-        .and_then(|s| keys::signed_by(&keys, &bytes, s))
-        .ok_or_else(|| {
-            failed(
-                "bad_signature",
-                format!("{shown} isn't signed with BackOtter's release keys: don't use it or the files with it. Download both again; if this comes back, tell BackOtter"),
-            )
-        })?;
-    let m = manifest::parse(&bytes).map_err(|e| match e {
-        Wrong::Newer(n) => refused(
-            "newer_manifest",
-            format!("the list of releases is in a newer form (schema {n}) than this BackOtter reads: install the new version by hand from https://kotter.dev/"),
-        ),
-        Wrong::Bad(e) => failed("bad_manifest", format!("{shown} isn't a list of a BackOtter release: {e}")),
-    })?;
+    let (release, key) = signed(manifest, &keys)?;
 
     // DECISION(release-older-refused): a release whose number is below the highest seen on this
     // computer, or whose version is below this program's, is refused unless --older is given.
     // Alternative: only warn. Default, not asked.
-    let below_seen = seen.filter(|s| m.number < *s);
-    let below_own = manifest::version(here.version)
-        .is_none_or(|own| manifest::version(&m.version).is_none_or(|v| v < own));
-    if !older && (below_seen.is_some() || below_own) {
+    let below_seen = seen.filter(|&s| release.number < s);
+    let below_own = match (
+        manifest::version(&release.version),
+        manifest::version(here.version),
+    ) {
+        (Some(its), Some(own)) => its < own,
+        // This program's version isn't X.Y.Z: the release may well be older.
+        _ => true,
+    };
+    let is_older = below_seen.is_some() || below_own;
+    if is_older && !older {
         let than = match below_seen {
             Some(s) => format!("release {s} was already seen on this computer"),
             None => format!("this BackOtter is {}", here.version),
@@ -172,52 +160,82 @@ pub fn checked(manifest: &Path, older: bool, here: &Here<'_>) -> Result<Checked,
             "older_release",
             format!(
                 "this is release {} ({}), and {than}: an old release was offered as the newest. Nothing was accepted. If you asked for an old one, add --older",
-                m.number, m.version
+                release.number, release.version
             ),
         ));
     }
-    if seen.is_none_or(|s| m.number > s) {
-        state::write_file(
-            here.state,
-            state::RELEASE_SEEN,
-            format!("{}\n", m.number).as_bytes(),
-        )
-        .map_err(|e| failed("state", e))?;
+
+    // Only now: a release that is refused doesn't count as seen.  With --older a lower number
+    // gets here too.
+    if seen.is_none_or(|s| release.number > s) {
+        let line = format!("{}\n", release.number);
+        state::write_file(here.state, state::RELEASE_SEEN, line.as_bytes())
+            .map_err(|e| failed("state", e))?;
     }
-    let own = format!("this BackOtter ({})", here.version);
+    let program = format!("this BackOtter ({})", here.version);
     Ok(Checked {
-        manifest: m,
+        manifest: release,
         key,
         first: seen.is_none(),
-        older: (below_seen.is_some() || below_own).then(|| match seen {
-            Some(s) => format!("release {s} or than {own}"),
-            None => own,
+        older: is_older.then(|| match seen {
+            Some(s) => format!("release {s} or than {program}"),
+            None => program,
         }),
     })
 }
 
 /// The number kept in STATE; None when there is none.
 fn seen(state: &Path) -> Result<Option<u64>, Stop> {
-    let wrong = |text: String| Stop::new(Exit::Usage, "bad_state", text);
-    state::check_dir(state).map_err(wrong)?;
-    let file = state.join(state::RELEASE_SEEN);
+    // autorewritten
+    let bad_state = |text: String| Stop::new(Exit::Usage, "bad_state", text);
     let or_remove = |why: String| {
-        wrong(format!(
+        bad_state(format!(
             "{why}. It keeps the number of the newest release seen. If you know why it is so, remove it: the next release checked then counts as the first"
         ))
     };
+    state::check_dir(state).map_err(bad_state)?;
     // DECISION(release-number-missing): with no number kept, the release checked counts as the
     // first; it still can't be older than this program. Alternative: refuse until the user says
     // so. Default, not asked.
     let Some(text) = state::read_own(state, state::RELEASE_SEEN, 64).map_err(or_remove)? else {
         return Ok(None);
     };
-    match text.trim_end().parse::<u64>() {
-        Ok(n) => Ok(Some(n)),
-        Err(_) => Err(or_remove(format!(
-            "{} isn't a whole number",
-            file.display()
-        ))),
+    let number = text.trim_end().parse().map_err(|_| {
+        let file = state.join(state::RELEASE_SEEN);
+        or_remove(format!("{} isn't a whole number", file.display()))
+    })?;
+    Ok(Some(number))
+}
+
+/// The list in the file MANIFEST, and the name of the key, one of KEYS, that
+/// signed it.  Both files are read once: what was checked is what is used.
+fn signed(manifest: &Path, keys: &keys::Keys) -> Result<(Manifest, &'static str), Stop> {
+    // autorewritten
+    let shown = manifest.display();
+    let (dir, name) = place(manifest, "bad_manifest")?;
+    let bytes = small(&dir, name, MANIFEST_MAX)?;
+    let signature = small(&dir, &format!("{name}.minisig"), SIGNATURE_MAX)?;
+    let key = std::str::from_utf8(&signature)
+        .ok()
+        .and_then(|s| keys::signed_by(keys, &bytes, s))
+        .ok_or_else(|| {
+            failed(
+                "bad_signature",
+                format!("{shown} isn't signed with BackOtter's release keys: don't use it or the files with it. Download both again; if this comes back, tell BackOtter"),
+            )
+        })?;
+    match manifest::parse(&bytes) {
+        Ok(list) => Ok((list, key)),
+        Err(Wrong::Newer(n)) => Err(refused(
+            "newer_manifest",
+            format!(
+                "the list of releases is in a newer form (schema {n}) than this BackOtter reads: install the new version by hand from https://kotter.dev/"
+            ),
+        )),
+        Err(Wrong::Bad(e)) => Err(failed(
+            "bad_manifest",
+            format!("{shown} isn't a list of a BackOtter release: {e}"),
+        )),
     }
 }
 

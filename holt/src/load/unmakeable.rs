@@ -792,32 +792,28 @@ impl Builder<'_> {
     /// The plan's problem for the group VG where a PV of it is on no device
     /// of the dump; whether there is one.
     pub(crate) fn lost_pv_problems(&mut self, vg: &str) -> bool {
-        let lost = lost_pvs(&self.layout.v);
-        let mut any = false;
-        for p in lost.iter().filter(|p| p.vg == vg) {
-            any = true;
-            self.coded(
-                Problem::new(
-                    ProblemCode::Unsupported,
-                    format!(
-                        "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again{}",
-                        p.says(),
-                        p.way(),
-                        if p.on.is_empty() { "" } else { newer(&self.layout.v) }
-                    ),
-                )
-                .with("vg", vg),
+        // autorewritten
+        let v = &self.layout.v;
+        let mut lost = lost_pvs(v);
+        lost.retain(|p| p.vg == vg);
+        for p in &lost {
+            // (No disk is there for it: a newer dump would find none either.)
+            let again = if p.on.is_empty() { "" } else { newer(v) };
+            let text = format!(
+                "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again{again}",
+                p.says(),
+                p.way()
             );
+            self.coded(Problem::new(ProblemCode::Unsupported, text).with("vg", vg));
         }
-        any
+        !lost.is_empty()
     }
 
     /// `lost_pv_problems` for the LV SRC, whose group the dump lacks: once
-    /// for all of a group's.
+    /// for all of a group's.  Whether it is such an LV.
     pub(crate) fn lost_group(&mut self, src: &str) -> bool {
-        let lost = lost_pvs(&self.layout.v);
-        let of = |p: &&LostPv| matches!(&p.pv, Err(l) if l.iter().any(|x| x == src));
-        let Some(p) = lost.iter().find(of) else {
+        let has_src = |p: &LostPv| matches!(&p.pv, Err(lvs) if lvs.iter().any(|lv| lv == src));
+        let Some(p) = lost_pvs(&self.layout.v).into_iter().find(has_src) else {
             return false;
         };
         if self.lost_said.insert(p.vg.clone()) {
@@ -830,93 +826,106 @@ impl Builder<'_> {
     /// named N, on a target that `misfit` says can't have it.  (A target
     /// smaller than the source is `target_too_small`.)
     fn misfit_problem(&mut self, d: &Value, n: &str) {
+        // autorewritten
         let m = self.names.mapping;
-        let size = m.target_bytes.iter().find(|(src, _)| src == n);
         let source = d.get_u64_lenient("size_bytes").unwrap_or(0);
-        let Some((_, size)) = size.filter(|(_, b)| m.partition_runs && *b >= source) else {
+        let Some(&(_, size)) = m.target_bytes.iter().find(|(src, _)| src == n) else {
             return;
         };
-        if let Some((why, way)) = misfit(&self.layout.v, d, *size) {
-            let to = m.target_of(n).unwrap_or_default();
-            self.coded(
-                Problem::new(
-                    ProblemCode::Unsupported,
-                    format!(
-                        "{n} -> /dev/{to}: {why}: load can't write the source's partition table there, and the restore would stop there with the disks wiped; {way}"
-                    ),
-                )
-                .with("disk", n),
-            );
+        if !m.partition_runs || size < source {
+            return;
         }
+        let Some((why, way)) = misfit(&self.layout.v, d, size) else {
+            return;
+        };
+        let text = format!(
+            "{n} -> /dev/{}: {why}: load can't write the source's partition table there, and the restore would stop there with the disks wiped; {way}",
+            m.target_of(n).unwrap_or_default()
+        );
+        self.coded(Problem::new(ProblemCode::Unsupported, text).with("disk", n));
     }
 
     /// The plan's problem for each disk whose table load can't make.
     pub(crate) fn unmakeable_problems(&mut self) {
-        let (v, m) = (&self.layout.v, self.names.mapping);
+        // autorewritten
+        let v = &self.layout.v;
         for d in self.layout.arr(&["storage", "disks"]) {
             let Some(n) = s(d, "name") else { continue };
-            // (An extended partition on a table this run doesn't write stays;
-            // Haiku's / in one other/haiku.rs has refused.)
-            let said =
-                |p: &Problem| p.code == ProblemCode::Unsupported && p.str_field("disk") == Some(n);
-            let written = m.partition_runs || m.target_of(n).is_none();
-            let (why, anew) = match (never(v, d), extended(v, d)) {
-                (Some(why), _) => (why, MOVE),
-                (None, Some(why)) if written && !m.problems.iter().any(said) => (why, NO_EXTENDED),
-                (None, None) => {
-                    self.misfit_problem(d, n);
-                    continue;
+            if let Some(why) = never(v, d) {
+                self.unmakeable_problem(d, n, &why, MOVE);
+            } else if let Some(why) = extended(v, d) {
+                if self.extended_counts(n) {
+                    self.unmakeable_problem(d, n, &why, NO_EXTENDED);
                 }
-                _ => continue,
-            };
-            let ends = "then dump and back up again";
-            // (Of the disks of a system whose backup is its own tree
-            // bko-rescue and the stick ask, by `disk_not_in_backup`.)
-            let way = match unbacked::way_without(self.layout, n) {
-                Some(Ok(with)) => {
-                    let those = if let [_] = &with[..] {
-                        "that disk".to_string()
-                    } else {
-                        format!("those disks, {TOGETHER}")
-                    };
-                    let flags = with.join(" --leave-out-disk ");
-                    format!("give load --leave-out-disk {flags} to restore without {those}")
-                }
-                Some(Err(Some(todo))) => todo,
-                Some(Err(None)) => format!("{IN_BACKUP}: {anew}, {ends}"),
-                None => match (leave_out(self.layout, n), clear_mbr(d)) {
-                    (Some(Err(need)), Some(clear)) => {
-                        format!("{need}, so it can't be left out: {clear}, {ends}")
-                    }
-                    (Some(Err(need)), None) => {
-                        format!("{need}, so it can't be left out: {anew}, {ends}")
-                    }
-                    _ => {
-                        let at = mounted(self.layout, n);
-                        let but = if at.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                " (what the backup has under {} is then restored into the filesystem above)",
-                                at.join(", ")
-                            )
-                        };
-                        format!(
-                            "give load --leave-out-disk {n} to restore without that disk{but}; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
-                        )
-                    }
-                },
-            };
-            self.coded(
-                Problem::new(
-                    ProblemCode::Unsupported,
-                    format!(
-                        "{n}: {why}: load can't make such a table, and the restore would stop there with the disks wiped; {way}{}",
-                        if newer_may(d) { newer(&self.layout.v) } else { "" }
-                    ),
-                )
-                .with("disk", n),
-            );
+            } else {
+                self.misfit_problem(d, n);
+            }
         }
+    }
+
+    /// Whether the plan refuses an extended partition on the disk N: one on a
+    /// table this run doesn't write stays, and Haiku's / in one
+    /// other/haiku.rs has refused.
+    fn extended_counts(&self, n: &str) -> bool {
+        let m = self.names.mapping;
+        let written = m.partition_runs || m.target_of(n).is_none();
+        let refused =
+            |p: &Problem| p.code == ProblemCode::Unsupported && p.str_field("disk") == Some(n);
+        written && !m.problems.iter().any(refused)
+    }
+
+    /// The plan's problem for the disk D, named N, whose table load can't make
+    /// for WHY; ANEW is what to do on the source where the disk has to stay.
+    fn unmakeable_problem(&mut self, d: &Value, n: &str, why: &str, anew: &str) {
+        // autorewritten
+        let way = self.way_out(d, n, anew);
+        let again = if newer_may(d) {
+            newer(&self.layout.v)
+        } else {
+            ""
+        };
+        let text = format!(
+            "{n}: {why}: load can't make such a table, and the restore would stop there with the disks wiped; {way}{again}"
+        );
+        self.coded(Problem::new(ProblemCode::Unsupported, text).with("disk", n));
+    }
+
+    /// `unmakeable_problem`'s way out: to leave the disk out, or what to do
+    /// first where that can't be.
+    fn way_out(&self, d: &Value, n: &str, anew: &str) -> String {
+        // autorewritten
+        // (Of the disks of a system whose backup is its own tree
+        // bko-rescue and the stick ask, by `disk_not_in_backup`.)
+        match unbacked::way_without(self.layout, n) {
+            Some(Ok(with)) => {
+                let flags = with.join(" --leave-out-disk ");
+                let those = if with.len() == 1 {
+                    "that disk".to_string()
+                } else {
+                    format!("those disks, {TOGETHER}")
+                };
+                return format!("give load --leave-out-disk {flags} to restore without {those}");
+            }
+            Some(Err(Some(todo))) => return todo,
+            Some(Err(None)) => return format!("{IN_BACKUP}: {anew}, then dump and back up again"),
+            None => {}
+        }
+        if let Some(Err(need)) = leave_out(self.layout, n) {
+            let clear = clear_mbr(d);
+            let fix = clear.as_deref().unwrap_or(anew);
+            return format!("{need}, so it can't be left out: {fix}, then dump and back up again");
+        }
+        let at = mounted(self.layout, n);
+        let but = if at.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " (what the backup has under {} is then restored into the filesystem above)",
+                at.join(", ")
+            )
+        };
+        format!(
+            "give load --leave-out-disk {n} to restore without that disk{but}; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
+        )
     }
 }

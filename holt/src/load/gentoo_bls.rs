@@ -167,17 +167,96 @@ impl Builder<'_> {
     }
 }
 
+/// The bls layout's kernels, as `boot.gentoo.bls` has them.
+struct BlsKernels<'a> {
+    /// The ESP's mount point, without a slash at its end.
+    esp: &'a str,
+    /// The name of this machine's directory on the ESP.
+    token: &'a str,
+    /// The kernels in that directory: at least one.
+    own: Vec<&'a Value>,
+    /// Another system's on a shared ESP (/OTHER-TOKEN/KVER/linux), or a
+    /// hand-written entry's (/EFI/gentoo/vmlinuz).
+    others: Vec<&'a Value>,
+}
+
+/// `bls` (`boot.gentoo.bls`) sorted into this machine's kernels and others;
+/// Err is the refusal of a dump that doesn't say which are the machine's, or
+/// has none of them.
+fn bls_kernels(bls: &Value) -> Result<BlsKernels<'_>, String> {
+    // autorewritten
+    let text = |key: &str| bls.get_str(key).filter(|text| !text.is_empty());
+    let esp = text("esp").unwrap_or_default().trim_end_matches('/');
+    if !esp.is_empty() && !plain(esp) {
+        return Err(format!(
+            "Gentoo: the dump's systemd-boot ESP {esp:?} isn't a plain path"
+        ));
+    }
+    // As kernel-install on the restored system will choose.
+    let (token, source) = match (text("entry_token"), text("machine_id")) {
+        (Some(token), _) => (token, "entry token"),
+        (None, Some(id)) => (id, "/etc/machine-id"),
+        (None, None) => {
+            return Err(
+                "Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor \
+                 an entry token in /etc/kernel or /usr/lib/kernel): kernel-install on the \
+                 restored system couldn't name the ESP's kernel directories; bko-holt load \
+                 refuses it"
+                    .into(),
+            );
+        }
+    };
+    let (own, others): (Vec<&Value>, Vec<&Value>) = bls
+        .arr_at(&["kernels"])
+        .iter()
+        .partition(|kernel| kernel.get_str("token") == Some(token));
+    if own.is_empty() {
+        return Err(format!(
+            "Gentoo: no systemd-boot entry keeps a kernel under {esp}/{token}/, the directory the \
+             source's {source} ({token}) names; the entries' kernels are under {}: kernel-install \
+             would put the next kernel in another directory (a reinstalled ESP?); bko-holt load \
+             refuses an ESP whose kernel directory isn't the machine's",
+            bls_dirs(esp, &others)
+        ));
+    }
+    Ok(BlsKernels {
+        esp,
+        token,
+        own,
+        others,
+    })
+}
+
+/// The directories `kernels` are in, each once.
+fn bls_dirs(esp: &str, kernels: &[&Value]) -> String {
+    let mut dirs: Vec<String> = kernels
+        .iter()
+        .map(|kernel| format!("{esp}/{}/", s(kernel, "token").unwrap_or_default()))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.join(", ")
+}
+
+/// The file name of the loader entry that names `kernel`.
+fn bls_entry(kernel: &Value) -> &str {
+    kernel.get_str("entry").unwrap_or("?")
+}
+
 impl Builder<'_> {
-    /// installkernel's `bls` or `uki` layout (`layout`), with the dump's
-    /// generator (boot.initramfs.generator).
+    /// installkernel's `bls` or `uki` layout (`layout`), which bko-holt takes
+    /// only with systemd-boot on UEFI.
     pub(super) fn gentoo_sd_layouts(&mut self, t: &str, layout: &str) -> Vec<Cmd> {
+        // autorewritten
         let loader = self
             .layout
             .str_at(&["boot", "loader", "name"])
-            .unwrap_or("unknown")
-            .to_string();
+            .unwrap_or("unknown");
         if loader != "systemd-boot" || !self.layout.uefi() {
-            self.problems.push(format!("Gentoo: installkernel's layout={layout} with boot loader {loader}: bko-holt load supports that layout only with systemd-boot on UEFI"));
+            self.problems.push(format!(
+                "Gentoo: installkernel's layout={layout} with boot loader {loader}: bko-holt load \
+                 supports that layout only with systemd-boot on UEFI"
+            ));
             return Vec::new();
         }
         if layout == "uki" {
@@ -187,104 +266,139 @@ impl Builder<'_> {
         }
     }
 
-    /// `layout=bls`: boot.gentoo.bls's kernels.
+    /// `layout=bls`: dracut's image of each of the machine's own kernels,
+    /// remade on the ESP.
     fn gentoo_bls(&mut self, t: &str) -> Vec<Cmd> {
-        let mut out = Vec::new();
-        let Some(bls) = self
-            .layout
-            .v
-            .at(&["boot", "gentoo", "bls"])
-            .filter(|v| !v.is_null())
-            .cloned()
-        else {
-            self.problems.push("Gentoo: installkernel's layout=bls, but the dump found no systemd-boot entry naming a kernel under /TOKEN/KVER/ on the ESP (no boot.gentoo.bls): bko-holt load can't tell which images to remake; dump the source again with this bko-holt".into());
-            return out;
-        };
-        let esp = s(&bls, "esp").unwrap_or_default();
-        let esp = esp.trim_end_matches('/');
-        if !esp.is_empty() && !plain(esp) {
-            self.problems.push(format!("Gentoo: the dump's systemd-boot ESP {esp:?} isn't a plain path"));
-            return out;
-        }
-        // What kernel-install names the directory by on the restored
-        // system: its entry token, else its machine ID.
-        let (want, by) = match (s(&bls, "entry_token"), s(&bls, "machine_id")) {
-            (Some(e), _) if !e.is_empty() => (e, "entry token"),
-            (_, Some(m)) if !m.is_empty() => (m, "/etc/machine-id"),
-            _ => {
-                self.problems.push("Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor an entry token in /etc/kernel or /usr/lib/kernel): kernel-install on the restored system couldn't name the ESP's kernel directories; bko-holt load refuses it".into());
-                return out;
-            }
-        };
-        let generator = self
-            .layout
-            .str_at(&["boot", "initramfs", "generator"])
-            .map(str::to_string);
-        // Only the entries under this machine's own directory are its
-        // kernels: another system's on a shared ESP (its kernel-install's
-        // /OTHER-TOKEN/KVER/linux) or a hand-written one (/EFI/gentoo/
-        // vmlinuz) come back with the ESP as they were.  None under it
-        // while others are there is a reinstalled ESP (or machine ID): refused.
-        let all = bls.get("kernels").and_then(Value::as_array).cloned().unwrap_or_default();
-        let (own, other): (Vec<Value>, Vec<Value>) =
-            all.into_iter().partition(|k| s(k, "token").as_deref() == Some(want.as_str()));
-        if own.is_empty() {
-            let mut dirs: Vec<String> = other
-                .iter()
-                .map(|k| format!("{esp}/{}/", s(k, "token").unwrap_or_default()))
-                .collect();
-            dirs.sort();
-            dirs.dedup();
-            self.problems.push(format!("Gentoo: no systemd-boot entry keeps a kernel under {esp}/{want}/, the directory the source's {by} ({want}) names; the entries' kernels are under {}: kernel-install would put the next kernel in another directory (a reinstalled ESP?); bko-holt load refuses an ESP whose kernel directory isn't the machine's", dirs.join(", ")));
-            return out;
-        }
-        for k in &other {
-            let entry = s(k, "entry").unwrap_or_else(|| "?".into());
-            let linux = s(k, "linux").unwrap_or_default();
-            self.notes.push(format!("Gentoo: systemd-boot's entry {entry} (linux {linux}) isn't under this machine's {esp}/{want}/ (another system's, or hand-written): it comes back with the ESP as it was, and nothing of it is remade"));
-        }
-        let mut with_image = 0;
-        let mut refused = false;
-        for k in own {
-            let v = s(&k, "version").unwrap_or_default();
-            let entry = s(&k, "entry").unwrap_or_else(|| "?".into());
-            let Some(initrd) = s(&k, "initrd") else {
-                continue;
-            };
-            if !plain(&initrd) {
-                self.problems.push(format!("Gentoo: systemd-boot's entry {entry} names initrd {initrd:?}, not a plain path on the ESP"));
-                refused = true;
-                continue;
-            }
-            with_image += 1;
-            if generator.as_deref() != Some("dracut") {
-                continue;
-            }
-            if k.get("modules_installed").and_then(Value::as_bool) != Some(true) {
-                self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored {esp}{initrd} stays"));
-                continue;
-            }
-            let image = format!("{esp}{initrd}");
-            out.push(
-                self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &v, &image)
-                    .why(format!("kernel {v}'s initramfs on the ESP, where installkernel's bls layout put it and systemd-boot's entry {entry} names it, with the restored image's modules and resume")),
+        // autorewritten
+        let bls = self.layout.v.at(&["boot", "gentoo", "bls"]);
+        let Some(bls) = bls.filter(|bls| !bls.is_null()) else {
+            self.problems.push(
+                "Gentoo: installkernel's layout=bls, but the dump found no systemd-boot entry \
+                 naming a kernel under /TOKEN/KVER/ on the ESP (no boot.gentoo.bls): bko-holt \
+                 load can't tell which images to remake; dump the source again with this bko-holt"
+                    .into(),
             );
+            return Vec::new();
+        };
+        let kernels = match bls_kernels(bls) {
+            Ok(kernels) => kernels,
+            Err(refusal) => {
+                self.problems.push(refusal);
+                return Vec::new();
+            }
+        };
+        self.bls_others_kept(&kernels);
+        self.bls_images(t, &kernels)
+    }
+
+    /// A note for each entry whose kernel isn't this machine's.
+    fn bls_others_kept(&mut self, kernels: &BlsKernels<'_>) {
+        // autorewritten
+        let BlsKernels { esp, token, .. } = kernels;
+        for kernel in &kernels.others {
+            let entry = bls_entry(kernel);
+            let linux = s(kernel, "linux").unwrap_or_default();
+            self.notes.push(format!(
+                "Gentoo: systemd-boot's entry {entry} (linux {linux}) isn't under this machine's \
+                 {esp}/{token}/ (another system's, or hand-written): it comes back with the ESP \
+                 as it was, and nothing of it is remade"
+            ));
         }
-        if refused {
+    }
+
+    /// The steps that remake the images of the machine's own kernels; none
+    /// when an entry names an initrd whose path isn't a plain one.
+    fn bls_images(&mut self, t: &str, kernels: &BlsKernels<'_>) -> Vec<Cmd> {
+        // autorewritten
+        let BlsKernels { esp, token, .. } = kernels;
+        let (images, unplain): (Vec<_>, Vec<_>) = kernels
+            .own
+            .iter()
+            .filter_map(|kernel| Some((*kernel, kernel.get_str("initrd")?)))
+            .partition(|(_, initrd)| plain(initrd));
+        for (kernel, initrd) in &unplain {
+            self.problems.push(format!(
+                "Gentoo: systemd-boot's entry {} names initrd {initrd:?}, not a plain path on the \
+                 ESP",
+                bls_entry(kernel)
+            ));
+        }
+        let generator = self.layout.str_at(&["boot", "initramfs", "generator"]);
+        // Made even when a path above is refused, and only then dropped: the
+        // notes on kernels without modules are wanted all the same.
+        let mut cmds = Vec::new();
+        if generator == Some("dracut") {
+            for (kernel, initrd) in &images {
+                cmds.extend(self.bls_image(t, kernel, esp, initrd));
+            }
+        }
+        if !unplain.is_empty() {
             return Vec::new();
         }
-        match generator.as_deref() {
-            Some("dracut") if with_image == 0 => self.problems.push("Gentoo: the initramfs generator is dracut, but no systemd-boot entry names an initramfs on the ESP to remake".into()),
-            Some("dracut") => {}
-            Some("none") if with_image == 0 => self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none): nothing is made, and the kernels boot from the ESP without one, as on the source".into()),
-            Some("none") => self.notes.push("Gentoo: installkernel's initrd_generator=none, but systemd-boot's entries still name an initramfs on the ESP: nothing is made, and the restored images stay as they were".into()),
-            None => self.problems.push("Gentoo: the dump records no initramfs generator (no boot.initramfs.generator); dump the source again with this bko-holt".into()),
-            Some(g) => self.problems.push(format!("Gentoo: with installkernel's bls layout, bko-holt load remakes only dracut's initramfs (or none), not {g}'s")),
+        self.bls_generator(generator, !images.is_empty());
+        if !cmds.is_empty() {
+            self.notes.push(format!(
+                "Gentoo: installkernel's bls layout: the kernels and their entries on the ESP \
+                 ({esp}/{token}/) came back as they were; dracut remakes each initramfs there"
+            ));
         }
-        if !out.is_empty() {
-            self.notes.push(format!("Gentoo: installkernel's bls layout: the kernels and their entries on the ESP ({esp}/{want}/) came back as they were; dracut remakes each initramfs there"));
+        cmds
+    }
+
+    /// dracut's step for `kernel`'s image, `initrd` on the ESP; None, with a
+    /// note, for a kernel without modules, whose restored image stays.
+    fn bls_image(&mut self, t: &str, kernel: &Value, esp: &str, initrd: &str) -> Option<Cmd> {
+        // autorewritten
+        let version = s(kernel, "version").unwrap_or_default();
+        let image = format!("{esp}{initrd}");
+        if kernel.get_bool("modules_installed") != Some(true) {
+            self.notes.push(format!(
+                "Gentoo: kernel {version} has no /lib/modules/{version}, so dracut can't remake \
+                 its initramfs; the restored {image} stays"
+            ));
+            return None;
         }
-        out
+        let dracut = self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &version, &image);
+        Some(dracut.why(format!(
+            "kernel {version}'s initramfs on the ESP, where installkernel's bls layout put it and \
+             systemd-boot's entry {} names it, with the restored image's modules and resume",
+            bls_entry(kernel)
+        )))
+    }
+
+    /// What there is to say of the initramfs generator (none for dracut with
+    /// images to remake).  `images`: whether the machine's own entries name
+    /// any on the ESP.
+    fn bls_generator(&mut self, generator: Option<&str>, images: bool) {
+        // autorewritten
+        match (generator, images) {
+            (Some("dracut"), true) => {}
+            (Some("dracut"), false) => self.problems.push(
+                "Gentoo: the initramfs generator is dracut, but no systemd-boot entry names an \
+                 initramfs on the ESP to remake"
+                    .into(),
+            ),
+            (Some("none"), true) => self.notes.push(
+                "Gentoo: installkernel's initrd_generator=none, but systemd-boot's entries still \
+                 name an initramfs on the ESP: nothing is made, and the restored images stay as \
+                 they were"
+                    .into(),
+            ),
+            (Some("none"), false) => self.notes.push(
+                "Gentoo: no initramfs generator (installkernel's initrd_generator=none): nothing \
+                 is made, and the kernels boot from the ESP without one, as on the source"
+                    .into(),
+            ),
+            (Some(other), _) => self.problems.push(format!(
+                "Gentoo: with installkernel's bls layout, bko-holt load remakes only dracut's \
+                 initramfs (or none), not {other}'s"
+            )),
+            (None, _) => self.problems.push(
+                "Gentoo: the dump records no initramfs generator (no boot.initramfs.generator); \
+                 dump the source again with this bko-holt"
+                    .into(),
+            ),
+        }
     }
 }
 

@@ -151,173 +151,175 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// A `/usr` slot.  It has at least one of its two partitions.
 struct Slot<'a> {
+    /// None for an empty slot.
     version: Option<String>,
-    usr: Option<&'a Instance>,
-    verity: Option<&'a Instance>,
-}
-
-fn part_json(i: Option<&Instance>) -> Value {
-    i.and_then(|i| i.part.as_ref()).map_or(Value::Null, |p| {
-        Obj::new()
-            .set("device", p.device.as_str())
-            .set("partuuid", p.partuuid.clone())
-            .set("partlabel", p.partlabel.as_str())
-            .set("size_bytes", p.size_bytes)
-            .build()
-    })
-}
-
-fn dev_of(i: Option<&Instance>) -> Option<&str> {
-    i.and_then(|i| i.part.as_ref()).map(|p| p.device.as_str())
+    usr: Option<&'a Part>,
+    verity: Option<&'a Part>,
 }
 
 impl Slot<'_> {
-    /// The root hash by the DPS, where both partitions are there.
+    /// What the messages call it.
+    fn name(&self) -> &str {
+        self.version.as_deref().unwrap_or("empty")
+    }
+
+    /// The root hash by the DPS, where both PARTUUIDs are known.
     fn roothash(&self) -> Option<String> {
-        let pu = self.usr?.part.as_ref()?.partuuid.as_deref()?;
-        let pv = self.verity?.part.as_ref()?.partuuid.as_deref()?;
-        Some(roothash(pu, pv))
+        let usr = self.usr?.partuuid.as_deref()?;
+        let verity = self.verity?.partuuid.as_deref()?;
+        Some(roothash(usr, verity))
     }
 
     fn json(&self, booted: bool) -> Value {
+        // autorewritten
+        let partition = |p: &Part| {
+            Obj::new()
+                .set("device", p.device.as_str())
+                .set("partuuid", p.partuuid.as_deref())
+                .set("partlabel", p.partlabel.as_str())
+                .set("size_bytes", p.size_bytes)
+        };
         Obj::new()
-            .set("version", self.version.clone())
+            .set("version", self.version.as_deref())
             .set("empty", self.version.is_none())
-            .set("usr", part_json(self.usr))
-            .set("verity", part_json(self.verity))
+            .set("usr", self.usr.map(partition))
+            .set("verity", self.verity.map(partition))
             .set("roothash", self.roothash())
             .set("booted", booted)
             .build()
     }
 }
 
-/// The slots: each version's usr and usr-verity partitions; the empty
-/// ones paired in disk order.
-fn slots<'a>(usr: Option<&'a Read>, verity: Option<&'a Read>, told: &mut Told) -> Vec<Slot<'a>> {
-    fn inst(r: Option<&Read>) -> Vec<&Instance> {
-        r.map(|r| r.inst.iter().filter(|i| i.part.is_some()).collect())
-            .unwrap_or_default()
+/// A transfer's partitions, in disk order: those that hold a version, with
+/// it, and the empty ones.
+fn versions_and_empty(instances: &[Instance]) -> (Vec<(&str, &Part)>, Vec<&Part>) {
+    // autorewritten
+    let (mut versions, mut empty) = (Vec::new(), Vec::new());
+    for i in instances {
+        match (&i.part, &i.m) {
+            (Some(part), Some(m)) => versions.push((m.version.as_str(), part)),
+            (Some(part), None) => empty.push(part),
+            (None, _) => {}
+        }
     }
-    let (usrs, vers) = (inst(usr), inst(verity));
-    let mut slots: Vec<Slot<'_>> = Vec::new();
-    for u in usrs.iter().filter(|i| i.m.is_some()) {
-        let v = u.m.as_ref().map(|m| m.version.clone());
-        let verity = vers
-            .iter()
-            .find(|x| x.m.as_ref().map(|m| &m.version) == v.as_ref())
-            .copied();
+    (versions, empty)
+}
+
+/// The slots, from the usr and the usr-verity transfer.  A version's two
+/// partitions make a slot.  Nothing says which empty partitions belong
+/// together: they are paired in disk order.
+fn slots<'a>(usr: Option<&'a Read>, verity: Option<&'a Read>, told: &mut Told) -> Vec<Slot<'a>> {
+    // autorewritten
+    let (usrs, empty_usrs) = versions_and_empty(usr.map_or(&[], |r| &r.inst));
+    let (verities, empty_verities) = versions_and_empty(verity.map_or(&[], |r| &r.inst));
+    let mut slots: Vec<Slot<'a>> = Vec::new();
+    for (version, usr) in usrs {
+        let verity = verities.iter().find(|(v, _)| *v == version);
         slots.push(Slot {
-            version: v,
-            usr: Some(*u),
-            verity,
+            version: Some(version.to_string()),
+            usr: Some(usr),
+            verity: verity.map(|(_, part)| *part),
         });
     }
-    for x in vers.iter().filter(|x| x.m.is_some()) {
-        let v = x.m.as_ref().map(|m| m.version.clone());
-        if !slots.iter().any(|s| s.version == v) {
+    // The versions that only have a usr-verity partition.
+    for (version, verity) in verities {
+        if !slots.iter().any(|s| s.version.as_deref() == Some(version)) {
             slots.push(Slot {
-                version: v,
+                version: Some(version.to_string()),
                 usr: None,
-                verity: Some(*x),
+                verity: Some(verity),
             });
         }
     }
-    let (eu, ev): (Vec<_>, Vec<_>) = (
-        usrs.iter().filter(|i| i.m.is_none()).collect(),
-        vers.iter().filter(|i| i.m.is_none()).collect(),
-    );
-    for k in 0..eu.len().max(ev.len()) {
+    for k in 0..empty_usrs.len().max(empty_verities.len()) {
         slots.push(Slot {
             version: None,
-            usr: eu.get(k).map(|i| **i),
-            verity: ev.get(k).map(|i| **i),
+            usr: empty_usrs.get(k).copied(),
+            verity: empty_verities.get(k).copied(),
         });
     }
-    for sl in slots
-        .iter()
-        .filter(|s| s.usr.is_none() || s.verity.is_none())
-    {
-        let have = dev_of(sl.usr).or(dev_of(sl.verity)).unwrap_or("");
+    for slot in &slots {
+        let (part, has, lacks) = match (slot.usr, slot.verity) {
+            (Some(usr), None) => (usr, "usr", "usr-verity"),
+            (None, Some(verity)) => (verity, "usr-verity", "usr"),
+            _ => continue,
+        };
         told.warnings.push(format!(
-            "GNOME OS: the {} slot on {have} has its {} partition but no {} one",
-            sl.version.as_deref().unwrap_or("empty"),
-            if sl.usr.is_some() {
-                "usr"
-            } else {
-                "usr-verity"
-            },
-            if sl.usr.is_some() {
-                "usr-verity"
-            } else {
-                "usr"
-            },
+            "GNOME OS: the {} slot on {} has its {has} partition but no {lacks} one",
+            slot.name(),
+            part.device
         ));
     }
     slots
 }
 
-/// /usr as it is mounted.
+/// `/usr` as it is mounted, and its device-mapper device.
 struct Usr<'a> {
-    mount: Option<&'a Mount>,
+    fstype: Option<&'a str>,
     device: Option<String>,
     dm_uuid: Option<&'a str>,
+    /// Whether the device is a dm-verity one.
     verity: bool,
-    slaves: Vec<String>,
+    /// The devices under it.
+    slaves: Vec<&'a str>,
 }
 
 impl Usr<'_> {
     fn json(&self) -> Obj {
         Obj::new()
-            .set("device", self.device.clone())
-            .set("fstype", self.mount.map(|m| m.fstype.as_str()))
+            .set("device", self.device.as_deref())
+            .set("fstype", self.fstype)
             .set("dm_uuid", self.dm_uuid)
             .set("verity", self.verity)
             .set("slaves", self.slaves.clone())
     }
 }
 
-/// /usr: an erofs on a dm-verity device whose slaves are the booted slot.
+/// Reads `/usr`, which must be an erofs on a dm-verity device.
 fn usr<'a>(inp: &Input<'a>, told: &mut Told) -> Usr<'a> {
-    let usr_mount = inp
+    // autorewritten
+    // Of the mounts at one place the last is the one in use.  An autofs only
+    // waits to mount the real one.
+    let mount = inp
         .mounts
         .iter()
-        .rev()
-        .find(|m| m.target == "/usr" && m.fstype != "autofs");
-    let usr_dev = usr_mount.and_then(|m| (inp.device)(m));
-    let usr_dm = usr_dev
+        .rfind(|m| m.target == "/usr" && m.fstype != "autofs");
+    let device = mount.and_then(|m| (inp.device)(m));
+    let dm = device
         .as_deref()
-        .and_then(|d| inp.gnome.dm.iter().find(|x| s(x, "name") == Some(d)));
-    let dm_uuid = usr_dm.and_then(|x| x.str_at(&["dm", "dm_uuid"]));
-    let verity = dm_uuid.is_some_and(|u| u.starts_with("CRYPT-VERITY-"));
-    let slaves: Vec<String> = usr_dm
-        .and_then(|x| x.get("slaves"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    match usr_mount {
-        None => told.refusals.push("this is GNOME OS, but nothing is mounted at /usr: a layout bko-holt hasn't seen".into()),
+        .and_then(|name| inp.gnome.dm.iter().find(|dm| s(dm, "name") == Some(name)));
+    let dm_uuid = dm.and_then(|dm| dm.str_at(&["dm", "dm_uuid"]));
+    let verity = dm_uuid.is_some_and(|uuid| uuid.starts_with("CRYPT-VERITY-"));
+    match mount {
+        None => told.refusals.push(
+            "this is GNOME OS, but nothing is mounted at /usr: a layout bko-holt hasn't seen"
+                .into(),
+        ),
         Some(m) if m.fstype != "erofs" || !verity => told.refusals.push(format!(
-            "this is GNOME OS, but /usr ({}, {}) is not an erofs on dm-verity: a layout bko-holt hasn't seen",
+            "this is GNOME OS, but /usr ({}, {}) is not an erofs on dm-verity: a layout \
+             bko-holt hasn't seen",
             m.source, m.fstype
         )),
         Some(_) => {}
     }
     Usr {
-        mount: usr_mount,
-        device: usr_dev,
+        fstype: mount.map(|m| m.fstype.as_str()),
+        device,
         dm_uuid,
         verity,
-        slaves,
+        slaves: dm
+            .map_or(&[][..], |dm| dm.arr_at(&["slaves"]))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect(),
     }
 }
 
-/// Which of SLOTS is booted.
+/// Which of SLOTS is booted: the one whose partitions are the slaves of
+/// `/usr`'s device.  Its version should be BOOTED (os-release's) and its root
+/// hash USRHASH (the kernel command line's).
 fn booted_slot(
     usr: &Usr<'_>,
     slots: &[Slot<'_>],
@@ -325,37 +327,47 @@ fn booted_slot(
     usrhash: Option<&str>,
     told: &mut Told,
 ) -> Option<usize> {
-    let booted_idx = slots.iter().position(|sl| {
-        let mut d: Vec<&str> = [dev_of(sl.usr), dev_of(sl.verity)]
+    // autorewritten
+    let mut slaves = usr.slaves.clone();
+    slaves.sort_unstable();
+    let found = slots.iter().enumerate().find(|(_, slot)| {
+        // A slot has at least one partition, so a `/usr` without slaves
+        // matches none.
+        let mut devices: Vec<&str> = [slot.usr, slot.verity]
             .into_iter()
             .flatten()
+            .map(|part| part.device.as_str())
             .collect();
-        let mut want: Vec<&str> = usr.slaves.iter().map(String::as_str).collect();
-        d.sort_unstable();
-        want.sort_unstable();
-        !want.is_empty() && d == want
+        devices.sort_unstable();
+        devices == slaves
     });
-    if usr.verity && booted_idx.is_none() {
-        told.refusals.push(format!(
-            "GNOME OS: /usr's dm-verity device is on {}, which is no usr and usr-verity slot of the transfers: a layout bko-holt hasn't seen",
-            usr.slaves.join(" and ")
-        ));
-    }
-    if let Some(sl) = booted_idx.and_then(|i| slots.get(i)) {
-        if sl.version.as_deref() != booted {
-            told.warnings.push(format!(
-                "GNOME OS: the booted slot is version {}, but os-release's IMAGE_VERSION is {}",
-                sl.version.as_deref().unwrap_or("empty"),
-                booted.unwrap_or("(none)")
+    let Some((index, slot)) = found else {
+        // Without dm-verity, `usr` has refused already.
+        if usr.verity {
+            told.refusals.push(format!(
+                "GNOME OS: /usr's dm-verity device is on {}, which is no usr and usr-verity \
+                 slot of the transfers: a layout bko-holt hasn't seen",
+                usr.slaves.join(" and ")
             ));
         }
-        if let (Some(h), Some(c)) = (sl.roothash(), usrhash) {
-            if !h.eq_ignore_ascii_case(c) {
-                told.warnings.push(format!("GNOME OS: the kernel command line's usrhash={c} isn't the booted slot's PARTUUIDs ({h}), as the DPS has it"));
-            }
+        return None;
+    };
+    if slot.version.as_deref() != booted {
+        told.warnings.push(format!(
+            "GNOME OS: the booted slot is version {}, but os-release's IMAGE_VERSION is {}",
+            slot.name(),
+            booted.unwrap_or("(none)")
+        ));
+    }
+    if let (Some(roothash), Some(usrhash)) = (slot.roothash(), usrhash) {
+        if !roothash.eq_ignore_ascii_case(usrhash) {
+            told.warnings.push(format!(
+                "GNOME OS: the kernel command line's usrhash={usrhash} isn't the booted slot's \
+                 PARTUUIDs ({roothash}), as the DPS has it"
+            ));
         }
     }
-    booted_idx
+    Some(index)
 }
 
 /// A UKI of the kernel transfer: which slot its usrhash= (and every

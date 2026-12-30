@@ -149,49 +149,66 @@ pub struct Drive {
 /// serial 9, an NTFS one 16.
 pub const DRIVE_UUID_MAX: usize = 64;
 
+/// The most characters of each string from the document in `Drive::words`.
+const DRIVE_WORD_MAX: usize = 48;
+
 impl Drive {
-    /// The row's `repository.drive`, when it is one this can look for: a
-    /// UUID of letters, digits and `-` only, and a path from the top of
-    /// plain names (no `.`, `..` or empty one, nothing absolute, no control
-    /// character).  Anything else is none (fail closed: the machine's
-    /// address then decides whether it can be chosen).
+    /// The row's `repository.drive`, when its UUID and path are ones this
+    /// can look for.  Anything else is none (fail closed: the machine's
+    /// address then decides whether it can be chosen).  A hint or a LUKS
+    /// UUID that can't be used is only left out: the drive can be looked for
+    /// without it.
     pub fn read(v: Option<&Value>) -> Option<Drive> {
-        let v = v.filter(|v| v.as_object().is_some())?;
-        let is_uuid = |u: &String| u.len() <= DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        let uuid = opt_str(v, "uuid").filter(is_uuid)?;
-        let path = opt_str(v, "path")?;
-        if path.len() > cap::LINE || path.starts_with('/') || path.chars().any(char::is_control) || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
-            return None;
-        }
-        let hint = |k: &str| opt_str(v, k).map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.chars().any(char::is_control));
-        let luks_uuid = opt_str(v, "luks_uuid").filter(is_uuid);
-        Some(Drive { uuid, label: hint("label"), serial: hint("serial"), fstype: hint("fstype"), path, luks_uuid })
+        // autorewritten
+        let v = v?;
+        let uuid = |key| opt_str(v, key).filter(|uuid| is_uuid(uuid));
+        let hint = |key| {
+            let text = v.get_str(key)?.trim();
+            (!text.is_empty() && !text.contains(char::is_control)).then(|| text.to_string())
+        };
+        Some(Drive {
+            uuid: uuid("uuid")?,
+            label: hint("label"),
+            serial: hint("serial"),
+            fstype: hint("fstype"),
+            path: opt_str(v, "path").filter(|path| is_path_from_top(path))?,
+            luks_uuid: uuid("luks_uuid"),
+        })
     }
 
-    /// How the screens name it: `the drive labelled L (ext4, serial S)`,
-    /// `encrypted` first when it is, else by its UUID; cleaned.
+    /// How the screens name it, cleaned: `the drive labelled L (encrypted,
+    /// ext4, serial S)`, with only what is known in the brackets; by its
+    /// file system's UUID when it has no label.
     pub fn words(&self) -> String {
-        let clean = |x: &str| Clean::line(x, 48).as_str().to_string();
-        let mut more = Vec::new();
-        if self.luks_uuid.is_some() {
-            more.push(s::DRIVE_ENCRYPTED.to_string());
-        }
-        if let Some(t) = &self.fstype {
-            more.push(clean(t));
-        }
-        if let Some(sn) = &self.serial {
-            more.push(s::drive_serial(&clean(sn)));
-        }
-        let head = match &self.label {
-            Some(l) => s::drive_labelled(&clean(l)),
+        // autorewritten
+        let clean = |text: &str| Clean::line(text, DRIVE_WORD_MAX).as_str().to_string();
+        let name = match &self.label {
+            Some(label) => s::drive_labelled(&clean(label)),
             None => s::drive_by_uuid(&clean(&self.uuid)),
         };
-        if more.is_empty() {
-            head
+        let encrypted = self.luks_uuid.is_some().then(|| s::DRIVE_ENCRYPTED.to_string());
+        let fstype = self.fstype.as_deref().map(clean);
+        let serial = self.serial.as_deref().map(|serial| s::drive_serial(&clean(serial)));
+        let details: Vec<String> = [encrypted, fstype, serial].into_iter().flatten().collect();
+        if details.is_empty() {
+            name
         } else {
-            format!("{head} ({})", more.join(", "))
+            format!("{name} ({})", details.join(", "))
         }
     }
+}
+
+/// Letters, digits and `-` only, so it can't lead out of a folder it is
+/// looked up in.
+fn is_uuid(text: &str) -> bool {
+    text.len() <= DRIVE_UUID_MAX && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Plain names from the file system's top down: no `.`, `..` or empty one
+/// (so nothing absolute: that starts with an empty name), no control
+/// character.
+fn is_path_from_top(path: &str) -> bool {
+    path.len() <= cap::LINE && !path.contains(char::is_control) && path.split('/').all(|name| !matches!(name, "" | "." | ".."))
 }
 
 #[derive(Clone, Debug)]

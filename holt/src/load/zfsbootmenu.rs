@@ -44,14 +44,21 @@ use std::collections::HashSet;
 /// stays): so the two files may also differ by one '\n' at the end of either
 /// (a key file written by `echo PASSPHRASE >`, as the `ZFSBootMenu` guide
 /// has it).  Any other difference fails.
+///
+/// So does a file that can't be read, as nothing and a newline are the same as
+/// a file with only a newline: both are read to their end before a newline is
+/// added to either (cat says on stderr why it can't).  A K that is no regular
+/// file (`<(...)`) has been read up by the first cmp.  Nor is one on stdin
+/// (`/dev/stdin`) compared again, as a pipe is stdin there: with one newline
+/// more or less it fails.
 fn key_file_check(k: &str, r: &str, raw: bool, msg: &str) -> String {
-    // autoreviewed: original kept
+    // autorewritten
     let same = if raw {
         format!("cmp -s {k} {r}")
     } else {
         // The same, or K is R and a newline, or R is K and a newline.
         format!(
-            "cmp -s {k} {r} || echo | cat {r} - | cmp -s {k} - || echo | cat {k} - | cmp -s - {r}"
+            "cmp -s {k} {r} || {{ [ -f {k} ] && cat {k} {r} >/dev/null && {{ echo | cat {r} - | cmp -s {k} - || echo | cat {k} - | cmp -s - {r}; }}; }} </dev/null"
         )
     };
     format!("{same} || {{ echo {} >&2; exit 1; }}", shell_quote(msg))
@@ -784,6 +791,97 @@ exit "$CODE"
             assert_eq!(said.is_empty(), *same, "{row}: {said}");
             assert_eq!(std::fs::read(&key).unwrap(), *given, "{row}");
             assert_eq!(std::fs::read(&restored).ok().as_deref(), *content, "{row}");
+        }
+    }
+
+    /// Every pair of what can be at the two paths: a file that can't be read
+    /// is no key, and passes for none (it passed for a key that is one '\n').
+    #[test]
+    fn a_key_file_that_cannot_be_read_never_passes() {
+        const MISSING: &str = "nothing";
+        const DIRECTORY: &str = "a directory";
+        let dir = TempDir::new("zbm-pairs");
+        let holt = stand_in(&dir);
+        let [key, restored] =
+            ["given", "restored"].map(|name| dir.path().join(name).to_str().unwrap().to_string());
+        let args = ["--key-file", &format!("zroot={key}")];
+        let put = |path: &str, what: &str| {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir(path);
+            match what {
+                MISSING => {}
+                DIRECTORY => std::fs::create_dir(path).unwrap(),
+                content => std::fs::write(path, content).unwrap(),
+            }
+        };
+        let there = [
+            MISSING, DIRECTORY, "", "\n", "\n\n", "\r", "key", "key\n", "key\n\n", "key\r",
+            "key\r\n",
+        ];
+        for format in ["passphrase", "hex", "raw"] {
+            let json = format!(r#""{format}""#);
+            let b = plan(&changed(VOID_ENC, &[(KEYFORMAT, &json)]), &args);
+            let step = checks(&b)[0];
+            for given in there {
+                for found in there {
+                    put(&key, given);
+                    put(&restored, found);
+                    let read = ![given, found]
+                        .iter()
+                        .any(|w| [MISSING, DIRECTORY].contains(w));
+                    let one_more = |a: &str, b: &str| a.strip_suffix('\n') == Some(b);
+                    let but_a_newline =
+                        format != "raw" && (one_more(given, found) || one_more(found, given));
+                    let same = read && (given == found || but_a_newline);
+                    let row = format!("{format}: {given:?}, {found:?}");
+                    let (ended, said) = run(step, &dir, &holt, 0, &restored);
+                    assert_eq!(ended, Some(i32::from(!same)), "{row}: {said}");
+                    let another = said.contains("is not the key --key-file zroot=");
+                    assert_eq!((said.is_empty(), another), (same, !same), "{row}: {said}");
+                }
+            }
+        }
+    }
+
+    /// A key given through a pipe can be read only once: it's compared, and
+    /// what is left of it, nothing, isn't.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_from_a_pipe_is_compared_once() {
+        let dir = TempDir::new("zbm-pipe");
+        let holt = stand_in(&dir);
+        let restored = dir.path().join("restored").to_str().unwrap().to_string();
+        let b = plan(&changed(VOID_ENC, &[]), &["--key-file", "zroot=/dev/fd/3"]);
+        let mut step = checks(&b)[0].clone();
+        let script = super::shell_quote(&step.argv[2]);
+        step.argv[2] = format!("printf 'Some words' | sh -c {script} 3<&0");
+        for (found, same) in [("Some words", true), ("\n", false), ("Other", false)] {
+            std::fs::write(&restored, found).unwrap();
+            let (ended, said) = run(&step, &dir, &holt, 0, &restored);
+            assert_eq!(ended, Some(i32::from(!same)), "{found:?}: {said}");
+        }
+
+        // On stdin, a file too: beside a pipe it was compared with that pipe,
+        // itself, and any key passed.
+        let key = dir.path().join("key");
+        std::fs::write(&key, "Some words").unwrap();
+        for stdin in ["/dev/stdin", "/proc/self/fd/0"] {
+            let b = plan(
+                &changed(VOID_ENC, &[]),
+                &["--key-file", &format!("zroot={stdin}")],
+            );
+            let mut step = checks(&b)[0].clone();
+            let script = super::shell_quote(&step.argv[2]);
+            step.argv[2] = format!("sh -c {script} <{}", key.display());
+            for (found, same) in [
+                ("Some words", true),
+                ("Other", false),
+                ("Some words\n", false),
+            ] {
+                std::fs::write(&restored, found).unwrap();
+                let (ended, said) = run(&step, &dir, &holt, 0, &restored);
+                assert_eq!(ended, Some(i32::from(!same)), "{stdin} {found:?}: {said}");
+            }
         }
     }
 }

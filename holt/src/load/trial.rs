@@ -91,75 +91,52 @@ fn clear_impossible(device: &mut Value) {
     }
 }
 
+/// What load's plan says of STORAGE, with what it says of any dump that is no
+/// more than a storage (`says` takes that out).
 fn plan(mut storage: Value) -> Says {
+    // autorewritten
     without_impossible(&mut storage);
     let os = Obj::new().set("id", "debian").set("version_id", "13");
-    let v = Obj::new()
+    let dump = Obj::new()
         .set("format", FORMATS[0])
         .set("schema", crate::report::SCHEMA)
         .set("os", os.build())
         .set("storage", storage)
         .build();
-    let mut l = match Layout::from_json(v) {
-        Ok(l) => l,
-        Err(e) => {
+    let layout = match Layout::from_json(dump) {
+        Ok(layout) => without_unmakeable(layout),
+        Err(why) => {
             return Says {
-                refuses: BTreeSet::from([e]),
+                refuses: BTreeSet::from([why]),
                 steps: Vec::new(),
             };
         }
     };
-    let disks = l.v.at(&["storage", "disks"]).and_then(Value::as_array);
-    let unmade = disks.into_iter().flatten();
-    let unmade = unmade.filter(|d| super::unmakeable::why(&l.v, d).is_some());
-    let out: Vec<String> = unmade
-        .filter_map(|d| Some(d.get("name")?.as_str()?.to_string()))
-        .collect();
-    for name in out {
-        let left = l.leave_out_disks(&[name]);
-        if left.problems.is_empty() {
-            l = left.layout;
-        }
-    }
+
     let mut opts = Options::new("");
-    let named = super::unrecognised::named(&l.v).into_iter();
+    let named = super::unrecognised::named(&layout.v).into_iter();
     opts.accept_empty = named.map(|n| n.name).collect();
-    let disks = l.disks.iter().filter(|d| d.used);
+    let used = layout.disks.iter().filter(|d| d.used);
     let mapping = Mapping {
-        pairs: disks.map(|d| (d.name.clone(), d.name.clone())).collect(),
+        pairs: used.map(|d| (d.name.clone(), d.name.clone())).collect(),
         ..Mapping::default()
     };
-    let b = commands::build(&l, &opts, &mapping);
-    let sizes = super::sizes::problems(&l.v).into_iter().map(|p| p.text);
+    let built = commands::build(&layout, &opts, &mapping);
+
+    // (Load finds these where it maps the disks to targets, not in `build`.)
+    let sizes = super::sizes::problems(&layout.v)
+        .into_iter()
+        .map(|p| p.text);
+    // (`build` has a problem for these only where it has no other.)
+    let nowhere = built.nowhere.iter().map(|d| format!("{d} has no device"));
     let steps = [Stage::Assemble, Stage::Format].into_iter();
-    let steps = steps.flat_map(|s| b.stage(s)).filter(|c| !c.is_note());
-    // (Less the comments, which may name a device that the step isn't on.)
-    let bare = |c: &commands::Cmd| {
-        commands::Cmd {
-            why: None,
-            ..c.clone()
-        }
-        .shell()
-    };
-    // (The text of a pool that isn't imported names its devices: with one of
-    // them gone it is still the same reason, `Says` are compared by them.)
-    let reason = |p: &Problem| match p.code {
-        ProblemCode::ZfsNotImported => format!(
-            "{} {} {}",
-            p.code.as_str(),
-            p.str_field("pool").unwrap_or_default(),
-            p.str_field("guid").unwrap_or_default()
-        ),
-        _ => p.text.clone(),
-    };
-    // (`build` says this one only where it has no other problem.)
-    let nowhere = b.nowhere.iter().map(|d| format!("{d} has no device"));
+    let steps = steps.flat_map(|s| built.stage(s)).filter(|c| !c.is_note());
     Says {
         refuses: sizes
-            .chain(b.coded_problems().iter().map(reason))
+            .chain(built.coded_problems().iter().map(reason))
             .chain(nowhere)
             .collect(),
-        steps: steps.map(bare).collect(),
+        steps: steps.map(without_comment).collect(),
     }
 }
 
@@ -167,13 +144,14 @@ fn plan(mut storage: Value) -> Says {
 /// thing on its only disk, of 1 PiB.  Never of a part of something on several
 /// devices: that may take the others.
 pub(crate) fn refuses(c: &Value) -> bool {
-    let part = match c.get("type").and_then(Value::as_str) {
+    // autorewritten
+    let needs_others = match c.get_str("type") {
         Some("LVM2_member" | "linux_raid_member" | "zfs_member") => true,
-        Some("btrfs") => c.get("num_devices").and_then(Value::as_u64) != Some(1),
-        Some("xfs") => c.get("log_internal") == Some(&Value::Bool(false)),
+        Some("btrfs") => c.get_u64("num_devices") != Some(1),
+        Some("xfs") => c.get_bool("log_internal") == Some(false),
         _ => false,
     };
-    if part {
+    if needs_others {
         return false;
     }
     let disk = Obj::new()
@@ -182,6 +160,46 @@ pub(crate) fn refuses(c: &Value) -> bool {
         .set("content", c.clone());
     let storage = Obj::new().set("disks", vec![disk.build()]).build();
     says(storage).is_none_or(|s| !s.refuses.is_empty())
+}
+
+/// LAYOUT without each disk whose table load can't make, where it lets that
+/// disk be left out.
+fn without_unmakeable(mut layout: Layout) -> Layout {
+    // autorewritten
+    let v = &layout.v;
+    let disks = v.arr_at(&["storage", "disks"]).iter();
+    let unmakeable: Vec<String> = disks
+        .filter(|d| super::unmakeable::why(v, d).is_some())
+        .filter_map(|d| Some(d.get_str("name")?.to_string()))
+        .collect();
+    // (One at a time: one that has to stay doesn't keep the others.)
+    for name in unmakeable {
+        let left = layout.leave_out_disks(&[name]);
+        if left.problems.is_empty() {
+            layout = left.layout;
+        }
+    }
+    layout
+}
+
+/// The problem P as `Says` are compared by it.  The text of a pool that isn't
+/// imported names its devices: with one of them gone the reason is the same.
+fn reason(p: &Problem) -> String {
+    let field = |key| p.str_field(key).unwrap_or_default();
+    match p.code {
+        ProblemCode::ZfsNotImported => {
+            format!("{} {} {}", p.code.as_str(), field("pool"), field("guid"))
+        }
+        _ => p.text.clone(),
+    }
+}
+
+/// The step C in a shell, less its comment: that may name a device that the
+/// step isn't on (`Says::makes`).
+fn without_comment(c: &commands::Cmd) -> String {
+    let mut bare = c.clone();
+    bare.why = None;
+    bare.shell()
 }
 
 #[cfg(test)]

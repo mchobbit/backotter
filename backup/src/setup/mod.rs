@@ -553,9 +553,21 @@ struct Recorded {
     left_out: Vec<LeftOut>,
 }
 
+impl Recorded {
+    /// Disk D recorded; said when that is by a name that can change.
+    fn record(&mut self, d: &disks::Disk, rep: &mut Report) {
+        let (id, why) = disks::record_id(d);
+        if let Some(w) = why {
+            rep.note(w);
+        }
+        self.ids.push(id);
+    }
+}
+
 /// A left-out entry of LO that is also on a disk the system needs, among
 /// DISKS (a pool, an LV or an md array across both): why it can't be.
 fn left_out_needed(lo: &[LeftOut], disks: &[disks::Disk], from: &disks::Disk) -> Option<String> {
+    // autoreviewed: original kept
     for l in lo {
         for d in disks.iter().filter(|d| matches!(d.role, Role::Needed(_))) {
             if let Some(f) = d.fss.iter().find(|f| f.id.as_ref() == Some(&l.id)) {
@@ -569,15 +581,17 @@ fn left_out_needed(lo: &[LeftOut], disks: &[disks::Disk], from: &disks::Disk) ->
     None
 }
 
+/// Whether file system F, by what names it, is on disk D.
+fn is_on(f: &disks::Fs, d: &disks::Disk) -> bool {
+    f.id.is_some() && d.fss.iter().any(|x| x.id == f.id)
+}
+
 /// A file system of D that is on one of OTHERS too, disks answered the
 /// other way (HOW): why D can't be, as load can't make it from some of its
 /// disks.
 fn on_both(d: &disks::Disk, others: &[&disks::Disk], how: &str) -> Option<String> {
     others.iter().find_map(|o| {
-        let f = d
-            .fss
-            .iter()
-            .find(|f| f.id.is_some() && o.fss.iter().any(|x| x.id == f.id))?;
+        let f = d.fss.iter().find(|f| is_on(f, o))?;
         Some(format!(
             "{} is on {} too, {how}: record both disks or neither",
             f.what, o.shown
@@ -585,6 +599,26 @@ fn on_both(d: &disks::Disk, others: &[&disks::Disk], how: &str) -> Option<String
     })
 }
 
+/// Notes what is on D, a removable disk of DISKS.  A file system that is on
+/// an internal disk too is said with that one (or by the check of the
+/// machine's other disks).
+fn note_removable(d: &disks::Disk, disks: &[disks::Disk], rep: &mut Report) {
+    // autorewritten
+    let inner = |f: &disks::Fs| {
+        disks
+            .iter()
+            .any(|o| o.role != Role::Removable && is_on(f, o))
+    };
+    for f in d.fss.iter().filter(|f| !inner(f)) {
+        rep.note(format!(
+            "{} ({} {}) on {} (removable): not in the backup",
+            f.what, f.fstype, f.source, d.shown
+        ));
+    }
+}
+
+/// Which of DISKS are recorded: those the system needs; of the other
+/// internal ones, those ASK says, the file systems of the rest left out.
 /// EARLIER: what config.json leaves out (`leave_out_uncovered` too).
 fn choose_disks(
     disks: &[disks::Disk],
@@ -593,14 +627,10 @@ fn choose_disks(
     ask: &mut dyn Ask,
     rep: &mut Report,
 ) -> Result<Recorded, Stop> {
-    let mut ids = Vec::new();
-    let mut left_out: Vec<LeftOut> = Vec::new();
-    let record = |d: &disks::Disk, rep: &mut Report, ids: &mut Vec<String>| {
-        let (id, why) = disks::record_id(d);
-        if let Some(w) = why {
-            rep.note(w);
-        }
-        ids.push(id);
+    // autorewritten
+    let mut rec = Recorded {
+        ids: Vec::new(),
+        left_out: Vec::new(),
     };
     // The disks asked about: recorded, and with their file systems left out.
     let (mut kept, mut gone): (Vec<&disks::Disk>, Vec<&disks::Disk>) = (Vec::new(), Vec::new());
@@ -611,77 +641,79 @@ fn choose_disks(
                     "recorded: {} (the system needs it: {why})",
                     d.shown
                 ));
-                record(d, rep, &mut ids);
+                rec.record(d, rep);
             }
-            Role::Removable => {
-                // One that is on an internal disk too is said with it (or by
-                // the check of the machine's other disks).
-                let inner = |f: &&disks::Fs| {
-                    disks.iter().any(|o| {
-                        o.role != Role::Removable
-                            && f.id.is_some()
-                            && o.fss.iter().any(|x| x.id == f.id)
-                    })
-                };
-                for f in d.fss.iter().filter(|f| !inner(f)) {
-                    rep.note(format!(
-                        "{} ({} {}) on {} (removable): not in the backup",
-                        f.what, f.fstype, f.source, d.shown
-                    ));
-                }
-            }
-            Role::Ask => loop {
+            Role::Removable => note_removable(d, disks, rep),
+            Role::Ask => {
                 let left = |f: &disks::Fs| f.id.as_ref().is_some_and(|i| earlier.left_out_id(i));
-                let choice = ask.disk(d, !d.fss.is_empty() && d.fss.iter().all(left))?;
-                let holds_target = target_disks.contains(&d.name);
-                let refused = match choice {
-                    Choice::Record if holds_target => format!(
-                        "{} holds the backup's target: it can't be recorded (it would be in its own backup); leave its file systems out",
-                        d.shown
-                    ),
-                    Choice::Record => {
-                        if let Some(e) = on_both(d, &gone, "whose file systems are left out") {
-                            e
-                        } else {
+                let all_left = !d.fss.is_empty() && d.fss.iter().all(left);
+                // Asked until the answer can be taken.
+                loop {
+                    let done = match ask.disk(d, all_left)? {
+                        Choice::Record => may_record(d, target_disks, &gone).map(|()| {
                             rep.say(&format!("recorded: {}", d.shown));
-                            record(d, rep, &mut ids);
+                            rec.record(d, rep);
                             kept.push(d);
-                            break;
-                        }
-                    }
-                    Choice::LeaveOut => match disks::leave_out(d) {
-                        Ok((lo, said)) => {
-                            if let Some(e) = left_out_needed(&lo, disks, d)
-                                .or_else(|| on_both(d, &kept, "which is recorded"))
-                            {
-                                e
-                            } else {
-                                for l in said {
-                                    rep.note(l);
-                                }
-                                left_out.extend(lo);
-                                gone.push(d);
-                                break;
+                        }),
+                        Choice::LeaveOut => may_leave_out(d, disks, &kept).map(|(lo, said)| {
+                            for l in said {
+                                rep.note(l);
                             }
-                        }
-                        Err(e) => e,
-                    },
-                };
-                if !ask.interactive() {
-                    return Err(bad_answer(refused));
+                            rec.left_out.extend(lo);
+                            gone.push(d);
+                        }),
+                    };
+                    let Err(refused) = done else { break };
+                    if !ask.interactive() {
+                        return Err(bad_answer(refused));
+                    }
+                    ask.show(&refused);
                 }
-                ask.show(&refused);
-            },
+            }
         }
     }
-    if ids.is_empty() {
+    if rec.ids.is_empty() {
         return Err(Stop::new(
             Exit::Refused,
             "no_disk",
             "no disk to record: the root file system is on none of this machine's disks",
         ));
     }
-    Ok(Recorded { ids, left_out })
+    Ok(rec)
+}
+
+/// Whether disk D can be recorded, with GONE's file systems left out.
+fn may_record(
+    d: &disks::Disk,
+    target_disks: &[String],
+    gone: &[&disks::Disk],
+) -> Result<(), String> {
+    // autorewritten
+    if target_disks.contains(&d.name) {
+        return Err(format!(
+            "{} holds the backup's target: it can't be recorded (it would be in its own backup); leave its file systems out",
+            d.shown
+        ));
+    }
+    match on_both(d, gone, "whose file systems are left out") {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
+}
+
+/// D's file systems left out, with KEPT recorded: `disks::leave_out`'s, or
+/// why they can't be.
+fn may_leave_out(
+    d: &disks::Disk,
+    disks: &[disks::Disk],
+    kept: &[&disks::Disk],
+) -> Result<(Vec<LeftOut>, Vec<String>), String> {
+    // autorewritten
+    let (lo, said) = disks::leave_out(d)?;
+    match left_out_needed(&lo, disks, d).or_else(|| on_both(d, kept, "which is recorded")) {
+        Some(why) => Err(why),
+        None => Ok((lo, said)),
+    }
 }
 
 /// Asks about each thing on LAYOUT's disks that no backup would have, and
@@ -696,12 +728,14 @@ fn leave_out_uncovered(
     left_out: &mut Vec<LeftOut>,
     ask: &mut dyn Ask,
 ) -> Result<bool, Stop> {
+    // autorewritten
     let before = Setup {
         left_out: earlier.left_out,
         target_uuid,
     };
     let anew = tree::uncovered(layout, &before)?;
     loop {
+        // Judged again after each answer: one entry may cover several things.
         let view = Setup {
             left_out,
             target_uuid,
@@ -710,6 +744,8 @@ fn leave_out_uncovered(
             return Ok(false);
         };
         let still = before.left_out_id(&item.id) && !anew.iter().any(|i| i.id == item.id);
+        // (One already left out that isn't covered all the same would be
+        // asked about for ever.)
         if left_out.iter().any(|l| l.id == item.id) || !ask.leave_out(&item, still)? {
             return Ok(true);
         }
@@ -724,17 +760,21 @@ fn leave_out_uncovered(
 /// by the same name, or on LAYOUT's disks by another (a partition formatted
 /// since, by its file system's UUID; what it is in, whole).
 fn still_left_out(l: &LeftOut, layout: &Value, now: &Setup<'_>) -> bool {
+    // autorewritten
+    if now.left_out_id(&l.id) {
+        return true;
+    }
     let was = Setup {
         left_out: std::slice::from_ref(l),
         target_uuid: None,
     };
     let devs = tree::coverage::devices(layout);
     let out = tree::coverage::left_out(&devs, now);
-    let mut on = devs
+    let mut named = devs
         .iter()
         .filter(|d| was.naming(d).next().is_some())
         .peekable();
-    now.left_out_id(&l.id) || (on.peek().is_some() && on.all(|d| out.contains(&d.name)))
+    named.peek().is_some() && named.all(|d| out.contains(&d.name))
 }
 
 /// The UUID of LAYOUT's root file system, for `root-<uuid>` (open

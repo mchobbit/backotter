@@ -1591,6 +1591,11 @@ pub fn looks_like_tinyhat(sys: &Sys) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::fatfs::testimg::{Node, dir, fat16, file};
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+    use crate::xfslog::Log;
+    use std::cell::RefCell;
 
     /// The mkfs time of 1.0.8's root.sfs (2026-11-25 21:58:18 UTC, 22:58:18
     /// CET as unsquashfs -s printed it on Chopin;
@@ -1600,6 +1605,7 @@ pub(crate) mod tests {
     /// A squashfs 4.0 superblock as 1.0.8's root.sfs starts (xz, 65 346
     /// inodes, 128 KiB blocks), padded to LEN bytes.
     pub(crate) fn squashfs(len: usize) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut b = vec![0u8; len.max(96)];
         b[..4].copy_from_slice(b"hsqs");
         b[4..8].copy_from_slice(&65_346u32.to_le_bytes());
@@ -1620,136 +1626,1356 @@ pub(crate) mod tests {
         b
     }
 
+    // ---- the system the tests look at ----
+
+    /// The root on THDATA that `squashfs`'s time names.
+    const ROOT: &str = "root-1795643898";
+    /// Where dump mounts TINYHAT and THDATA itself.
+    const OWN_BOOT: &str = "/run/bko-holt/tinyhat-boot";
+    const OWN_DATA: &str = "/run/bko-holt/tinyhat-data";
+    const CLEAN: &str = "log tail: 26 head: 26 state: <CLEAN>\n";
+    const DIRTY: &str = "log tail: 26 head: 58 state: <DIRTY>\n";
+
+    /// JSON, written with ' for ".
+    fn json(text: &str) -> Value {
+        crate::json::parse(&text.replace('\'', "\"")).unwrap()
+    }
+
+    /// V with X at PATH ("partitions/1/type").
+    fn with(mut v: Value, path: &str, x: impl Into<Value>) -> Value {
+        let mut keys: Vec<&str> = path.split('/').collect();
+        let last = keys.pop().unwrap();
+        v.at_mut(&keys).unwrap().put(last, x);
+        v
+    }
+
+    /// What V has at each of PATHS, `-` for nothing.
+    fn at(v: &Value, paths: &str) -> String {
+        let one = |path: &str| {
+            let keys: Vec<&str> = path.split('/').collect();
+            v.at(&keys).map_or("-".into(), Value::compact)
+        };
+        paths.split(' ').map(one).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The disk NAME as a Tiny Hat image makes it, nothing of it mounted.
+    fn disk(name: &str) -> Value {
+        // autorewritten
+        let text = r"{'name': 'DISK',
+            'partition_table': {'type': 'dos', 'disk_signature': '7417a700'},
+            'partitions': [
+              {'name': 'DISK1', 'number': 1, 'uuid': '7417a700-01', 'type': '0xef',
+               'bootable': false, 'start_lba': 2048, 'start_bytes': 1048576, 'size_bytes': 10240000,
+               'content': {'type': 'vfat', 'uuid': '1234-ABCD', 'label': 'HATESP'}},
+              {'name': 'DISK2', 'number': 2, 'uuid': '7417a700-02', 'type': '0x83',
+               'bootable': true, 'start_lba': 34816, 'start_bytes': 17825792, 'size_bytes': 131072,
+               'content': {'type': 'xfs', 'uuid': 'B00T', 'label': 'TINYHAT'}},
+              {'name': 'DISK3', 'number': 3, 'type': '0x83', 'start_lba': 35072,
+               'content': {'type': 'xfs', 'uuid': 'DA7A', 'label': 'THDATA'}}]}";
+        json(&text.replace("DISK", name))
+    }
+
+    /// DISK's partition N, from 1.
+    fn part(disk: &Value, n: usize) -> &Value {
+        &disk.get_arr("partitions").unwrap()[n - 1]
+    }
+
+    /// DISK with its partition N mounted at PLACES.
+    fn mounted(disk: Value, n: usize, places: &[&str]) -> Value {
+        let path = format!("partitions/{}/mounted_at", n - 1);
+        with(disk, &path, places.to_vec())
+    }
+
+    /// DISK without its partition N.
+    fn without(mut disk: Value, n: usize) -> Value {
+        let parts = disk.get_mut("partitions").unwrap().as_array_mut().unwrap();
+        parts.remove(n - 1);
+        disk
+    }
+
+    fn esp_image(nodes: &[Node]) -> Vec<u8> {
+        fat16(20_000, 0x1234_abcd, "HATESP", nodes)
+    }
+
+    fn loader(name: &str) -> Node {
+        dir("EFI", vec![dir("BOOT", vec![file(name, "x")])])
+    }
+
+    fn grubenv(text: impl AsRef<[u8]>) -> Node {
+        dir("tinyhat", vec![file("grubenv", text)])
+    }
+
+    /// The first sectors of a disk: boot code (not GRUB's), an id and a table
+    /// that no dump keeps, and GAP from sector 1.
+    fn disk_start(gap: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x11u8; 512];
+        b[440..].fill(0x77);
+        b.extend(gap);
+        b.resize(2048 * 512, 0);
+        b
+    }
+
+    /// TINYHAT's files at BASE.
+    fn boot_files(t: &Tree, base: &str) {
+        t.file(&join(base, ROOT_SFS), squashfs(200))
+            .file(&join(base, ARCH_CFG), "set tinyhat_arch=x86_64\n")
+            .file(&join(base, KERNEL), bzimage("7.3.5-tinyhat64 #1"))
+            .file(&join(base, INITRAMFS), "i")
+            .file(&join(base, GRUB_CFG), "g");
+    }
+
+    /// A machine with Tiny Hat's disk vda, whose TINYHAT is at BOOT and whose
+    /// THDATA is at DATA.
+    fn machine(boot: &str, data: &str) -> Tree {
+        // autorewritten
+        let t = Tree::new("tinyhat");
+        let env = "th_mode=stick\nth_cmdline=quiet a=b\n";
+        let esp = esp_image(&[loader("BOOTX64.EFI"), grubenv(env)]);
+        t.file("/dev/vda", disk_start(&[0x22; 700]))
+            .file("/dev/vda1", esp)
+            .dir(&format!("{data}/{ROOT}/upper"))
+            .dir(&format!("{data}/{ROOT}/work"));
+        boot_files(&t, boot);
+        t
+    }
+
+    fn own_mount(dev: &str, at: &str) -> String {
+        format!("mount -t xfs -o ro,norecovery,nouuid,nodev,nosuid,noexec /dev/{dev} {at}")
+    }
+
+    /// Answers for dump's own mounts of vda2 and vda3, both logs clean, and
+    /// for unsquashfs.
+    fn answers() -> FakeRunner {
+        // autorewritten
+        let mut r = FakeRunner::default();
+        for (dev, at) in [("vda2", OWN_BOOT), ("vda3", OWN_DATA)] {
+            r = r
+                .with(&format!("xfs_logprint -t /dev/{dev}"), CLEAN)
+                .with(&own_mount(dev, at), "")
+                .with(&format!("umount {at}"), "");
+        }
+        let bash = "squashfs-root/var/lib/pacman/local/bash-5.3-1/desc\n";
+        for base in [BOOT_AT, OWN_BOOT] {
+            let sfs = format!("{base}/tinyhat/root.sfs");
+            let os = crate::osrel::tests::TINYHAT;
+            r = r
+                .with(&format!("unsquashfs -cat {sfs} etc/os-release"), os)
+                .with(&format!("unsquashfs -l {sfs} var/lib/pacman/local"), bash);
+        }
+        r
+    }
+
+    /// The name of the snapshot dump makes of vda3.
+    fn snapshot() -> String {
+        format!("bko-holt-{}-tinyhat-data", std::process::id())
+    }
+
+    fn replay_mount() -> String {
+        let x = snapshot();
+        format!("mount -t xfs -o ro,nouuid,nodev,nosuid,noexec /dev/mapper/{x} {OWN_DATA}")
+    }
+
+    /// `answers` with vda3's log dirty, and all that a snapshot of it takes.
+    fn dirty_answers() -> FakeRunner {
+        // autorewritten
+        let x = snapshot();
+        let create = format!("dmsetup create {x} --table 0 16 snapshot /dev/vda3 /dev/loop7 N 8");
+        let losetup = format!("losetup --find --show /run/bko-holt/{x}.cow");
+        answers()
+            .with("xfs_logprint -t /dev/vda3", DIRTY)
+            .with("blockdev --getsz /dev/vda3", "16\n")
+            .with(&losetup, "/dev/loop7\n")
+            .with(&create, "")
+            .with("losetup -d /dev/loop7", "")
+            .with(&replay_mount(), "")
+            .with(&format!("dmsetup remove --deferred {x}"), "")
+    }
+
+    /// T with R's commands, as root.
+    fn system(t: &Tree, r: FakeRunner) -> Sys {
+        Sys::new(t.root(), Box::new(r), true)
+    }
+
+    fn quiet(t: &Tree) -> Sys {
+        system(t, FakeRunner::default())
+    }
+
+    // ---- constants and parsers ----
+
+    /// What load reads of the image's layout, and the code no test here can
+    /// have a dump say (it takes a file system nearly full).
+    #[test]
+    fn constants_and_low_free() {
+        assert_eq!(P1_START, 2048);
+        assert_eq!(ARCHES, ["x86_64", "i686"]);
+        assert_eq!(code::PERSIST_LOW_FREE, "persist_low_free");
+        // Under 5 %.
+        assert!(low_free(10_000, 499) && low_free(1, 0) && low_free(u64::MAX, 0));
+        assert!(!low_free(10_000, 500) && !low_free(0, 0) && !low_free(u64::MAX, u64::MAX));
+    }
+
     #[test]
     fn arch_cfg() {
-        assert_eq!(
-            parse_arch_cfg("set tinyhat_arch=x86_64\n").as_deref(),
-            Some("x86_64")
-        );
-        assert_eq!(
-            parse_arch_cfg("# x\nset tinyhat_arch=\"i686\"\n").as_deref(),
-            Some("i686")
-        );
-        assert_eq!(
-            parse_arch_cfg("tinyhat_arch=aarch64").as_deref(),
-            Some("aarch64")
-        );
-        assert_eq!(parse_arch_cfg("set tinyhat_arch=\n"), None);
-        assert_eq!(parse_arch_cfg("set other=1\n"), None);
+        // autorewritten
+        for (text, want) in [
+            ("set tinyhat_arch=x86_64\n", Some("x86_64")),
+            ("# x\nset tinyhat_arch=\"i686\"\n", Some("i686")),
+            ("tinyhat_arch=aarch64", Some("aarch64")),
+            ("  set   tinyhat_arch= 'rpi4' \r\n", Some("rpi4")),
+            // The first that names one.
+            ("tinyhat_arch=''\ntinyhat_arch=a\ntinyhat_arch=b", Some("a")),
+            ("set tinyhat_arch=\n", None),
+            ("set other=1\n", None),
+            ("setx tinyhat_arch=a\n", None),
+            ("set xtinyhat_arch=a\n", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_arch_cfg(text).as_deref(), want, "{text:?}");
+        }
     }
 
     #[test]
     fn squashfs_superblock() {
-        let sb = parse_squashfs_super(&squashfs(96)).unwrap();
-        assert_eq!(sb.mkfs_time, MKFS_TIME);
-        assert_eq!(sb.inodes, 65_346);
-        assert_eq!(sb.version, (4, 0));
-        assert_eq!(compression_name(sb.compression), "xz");
-        assert_eq!(sb.bytes_used, 682_455_147);
-        assert_eq!(root_dir_name(sb.mkfs_time), "root-1795643898");
-        assert_eq!(
-            crate::report::rfc3339(u64::from(sb.mkfs_time)),
-            "2026-11-25T21:58:18Z"
-        );
-        assert_eq!(parse_squashfs_super(&[0u8; 96]), None);
+        // autorewritten
+        let mut b = squashfs(96);
+        b[30] = 1;
+        let x = parse_squashfs_super(&b).unwrap();
+        assert_eq!((x.inodes, x.block_size), (65_346, 131_072));
+        assert_eq!((x.compression, x.version), (4, (4, 1)));
+        assert_eq!((x.mkfs_time, x.bytes_used), (MKFS_TIME, 682_455_147));
+        assert_eq!(root_dir_name(MKFS_TIME), ROOT);
+        // Cut short, and not a squashfs ("sqsh": a big-endian one).
+        assert_eq!(parse_squashfs_super(&b[..95]), None);
         assert_eq!(parse_squashfs_super(b"hsqs"), None);
+        b[..4].copy_from_slice(b"sqsh");
+        assert_eq!(parse_squashfs_super(&b), None);
+        let names = [0, 1, 2, 3, 4, 5, 6, 7].map(compression_name).join(" ");
+        assert_eq!(names, "unknown gzip lzma lzo xz lz4 zstd unknown");
     }
 
     #[test]
     fn kernel_version() {
-        assert_eq!(
-            bzimage_version(&bzimage(
-                "7.3.5-tinyhat64 (tinyhat@tinyhat) #1 SMP PREEMPT @1795256159\0"
-            ))
-            .as_deref(),
-            Some("7.3.5-tinyhat64")
-        );
-        assert_eq!(bzimage_version(&[0u8; 0x600]), None);
-        // An offset past the end, a header cut short.
-        let mut b = bzimage("x");
-        b[0x20e..0x210].copy_from_slice(&0xfff0u16.to_le_bytes());
-        assert_eq!(bzimage_version(&b), None);
-        assert_eq!(bzimage_version(&b[..0x208]), None);
+        // autorewritten
+        let of = |b: &[u8]| bzimage_version(b);
+        let b = bzimage("7.3.5-tinyhat64 (tinyhat@tinyhat) #1 SMP PREEMPT @1795256159\0");
+        assert_eq!(of(&b).as_deref(), Some("7.3.5-tinyhat64"));
+        // No more than its NUL, 256 bytes, or the end of the file.
+        assert_eq!(of(&bzimage("7.3\0.5 x")).as_deref(), Some("7.3"));
+        assert_eq!(of(&bzimage(&"7".repeat(300))), Some("7".repeat(256)));
+        assert_eq!(of(&bzimage("7.3.5")[..0x403]).as_deref(), Some("7.3"));
+        assert_eq!(of(&bzimage("  ")), None);
+        assert_eq!(of(&bzimage("")[..0x400]), None);
+        // No header, one cut short, and an offset past the end.
+        assert_eq!(of(&[0u8; 0x600]), None);
+        for len in [0, 0x205, 0x206, 0x20e, 0x20f, 0x210] {
+            assert_eq!(of(&b[..len]), None, "{len:#x}");
+        }
+        for (offset, want) in [(0x3fd_u16, Some("xyz")), (0x400, None), (0xfff0, None)] {
+            let mut b = bzimage("x");
+            b[0x5fd..].copy_from_slice(b"xyz");
+            b[0x20e..0x210].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(of(&b).as_deref(), want, "{offset:#x}");
+        }
     }
 
     #[test]
     fn modes() {
-        assert_eq!(cmdline_mode("quiet tinyhat.label=TINYHAT"), "stick");
-        assert_eq!(
-            cmdline_mode("tinyhat.label=TINYHAT tinyhat.persist=machine quiet"),
-            "machine"
-        );
-        assert_eq!(cmdline_mode("tinyhat.persist= x"), "stick");
-        assert_eq!(
-            cmdline_mode("tinyhat.persist=stick tinyhat.nopersist"),
-            "none"
-        );
-        // The last word wins, as persist's loop has it.
-        assert_eq!(
-            cmdline_mode("tinyhat.nopersist tinyhat.persist=stick"),
-            "stick"
-        );
+        // autorewritten
+        for (cmdline, want) in [
+            ("", "stick"),
+            ("quiet tinyhat.label=TINYHAT", "stick"),
+            ("quiet tinyhat.persist=machine x", "machine"),
+            ("tinyhat.persist= x", "stick"),
+            ("tinyhat.persist=none tinyhat.persist=", "none"),
+            ("tinyhat.nopersist", "none"),
+            ("tinyhat.persist=none\n", "none"),
+            ("tinyhat.nopersist=1 xtinyhat.persist=none", "stick"),
+            // The last word wins, as persist's loop has it.
+            ("tinyhat.persist=stick tinyhat.nopersist", "none"),
+            ("tinyhat.nopersist tinyhat.persist=stick", "stick"),
+        ] {
+            assert_eq!(cmdline_mode(cmdline), want, "{cmdline:?}");
+        }
     }
 
     #[test]
     fn pacman_names() {
-        assert_eq!(
-            pacman_dir("7zip-26.04-2"),
-            Some(("7zip".into(), "26.04-2".into()))
+        let of = |dir: &str| pacman_dir(dir).map_or("-".into(), |(n, v)| format!("{n} {v}"));
+        assert_eq!(of("7zip-26.04-2"), "7zip 26.04-2");
+        assert_eq!(of("lib32-glibc-2.42+r3-1"), "lib32-glibc 2.42+r3-1");
+        assert_eq!(of("python-1:3.14.1-1"), "python 1:3.14.1-1");
+        for none in ["ALPM_DB_VERSION", "a-1", "-1-2", "a--2", "a-1-"] {
+            assert_eq!(of(none), "-", "{none}");
+        }
+    }
+
+    #[test]
+    fn pacman_dirs_of_the_squashfs_and_the_upper() {
+        // autorewritten
+        let at = "squashfs-root/var/lib/pacman/local";
+        let listing = format!(
+            "squashfs-root\n{at}\n{at}/\n{at}/zstd-1.5.7-5/desc\n {at}/7zip-26.04-2 \n\
+             {at}/zstd-1.5.7-5/files\n{at}x/no-1-1\n/var/lib/pacman/local/no-1-1\n\
+             {at}/ALPM_DB_VERSION\n"
         );
-        assert_eq!(
-            pacman_dir("lib32-glibc-2.42+r3-1"),
-            Some(("lib32-glibc".into(), "2.42+r3-1".into()))
-        );
-        assert_eq!(
-            pacman_dir("python-1:3.14.1-1"),
-            Some(("python".into(), "1:3.14.1-1".into()))
-        );
-        assert_eq!(pacman_dir("nodash"), None);
-        assert_eq!(pacman_dir("-1-2"), None);
-        let listing = "squashfs-root\nsquashfs-root/var\nsquashfs-root/var/lib/pacman/local\nsquashfs-root/var/lib/pacman/local/7zip-26.04-2\nsquashfs-root/var/lib/pacman/local/7zip-26.04-2/desc\nsquashfs-root/var/lib/pacman/local/7zip-26.04-2/files\nsquashfs-root/var/lib/pacman/local/ALPM_DB_VERSION\nsquashfs-root/var/lib/pacman/local/zstd-1.5.7-5/desc\n";
-        let dirs = squashfs_pacman_dirs(listing);
+        let dirs = squashfs_pacman_dirs(&listing);
         assert_eq!(dirs, ["7zip-26.04-2", "ALPM_DB_VERSION", "zstd-1.5.7-5"]);
-        // The upper: an update's new directory and its old one's whiteout.
-        let merged = merge_upper(
-            dirs,
-            &[
-                ("zstd-1.5.7-5".into(), true),
-                ("zstd-1.5.8-1".into(), false),
-                ("htop-3.4.1-1".into(), false),
-                ("7zip-26.04-2".into(), false),
-            ],
-        );
-        assert_eq!(
-            merged,
-            [
-                "7zip-26.04-2",
-                "ALPM_DB_VERSION",
-                "htop-3.4.1-1",
-                "zstd-1.5.8-1"
-            ]
-        );
-        let pk: Vec<_> = merged.iter().filter_map(|d| pacman_dir(d)).collect();
-        assert_eq!(pk.len(), 3, "{pk:?}");
+        // The upper: an update's new directory and its old one's whiteout,
+        // one that both have, and a whiteout of nothing.
+        let entries = [
+            ("zstd-1.5.7-5", true),
+            ("zstd-1.5.8-1", false),
+            ("htop-3.4.1-1", false),
+            ("7zip-26.04-2", false),
+            ("gone-1-1", true),
+        ];
+        let merged = merge_upper(dirs, &entries.map(|(d, gone)| (d.to_string(), gone)));
+        let want = "7zip-26.04-2 ALPM_DB_VERSION htop-3.4.1-1 zstd-1.5.8-1";
+        assert_eq!(merged.join(" "), want);
+    }
+
+    // ---- finding the disk ----
+
+    #[test]
+    fn a_partition_in_the_dump_and_paths() {
+        let p = json("{'name': 'vda9', 'mounted_at': ['/b', 1, '/a']}");
+        assert_eq!((name(&p), node(&p)), ("vda9".into(), "/dev/vda9".into()));
+        assert_eq!(mounted_at(&p), ["/b", "/a"]);
+        let p = json("{'path': '/dev/mapper/x'}");
+        assert_eq!([name(&p), node(&p)], ["", "/dev/mapper/x"]);
+        assert_eq!((mounted_at(&p).len(), parts(&p).count()), (0, 0));
+        let joined = [join("/a", "b/c"), join("/a//", "b"), join("/", "b")];
+        assert_eq!(joined, ["/a/b/c", "/a/b", "/b"]);
+    }
+
+    /// LIST as lines "CODE: TEXT".
+    fn lines(list: &[(&'static str, String)]) -> Vec<String> {
+        list.iter().map(|(c, m)| format!("{c}: {m}")).collect()
+    }
+
+    /// The LINES are those wanted: each a whole line, or its code and
+    /// fragments of its text ("CODE|FRAGMENT|...").
+    fn check(lines: &[String], want: &[&str]) {
+        // autorewritten
+        let fits = |(line, want): (&String, &&str)| match want.split_once('|') {
+            None => line == want,
+            Some((code, rest)) => {
+                line.starts_with(&format!("{code}: Tiny Hat: "))
+                    && rest.split('|').all(|x| line.contains(x))
+            }
+        };
+        let all = lines.len() == want.len() && lines.iter().zip(want).all(fits);
+        assert!(all, "{lines:#?}\naren't\n{want:#?}");
+    }
+
+    /// The same words are kept once, whatever their code, and a warning goes
+    /// to the dump's own too.
+    #[test]
+    fn said_once() {
+        // autorewritten
+        let t = Tree::new("tinyhat-said");
+        let sys = quiet(&t);
+        let mut said = Said::default();
+        for (code, msg) in [("a", "x"), ("b", "x"), ("a", "y")] {
+            said.refuse(code, msg);
+            said.warn(&sys, code, format!("w{msg}"));
+        }
+        assert_eq!(lines(&said.refusals), ["a: x", "a: y"]);
+        assert_eq!(lines(&said.warnings), ["a: wx", "a: wy"]);
+        assert_eq!(sys.warnings(), ["wx", "wy"]);
+    }
+
+    /// `find` finds NAMES (disk, TINYHAT, ESP, THDATA; "" for nothing) on
+    /// DISKS, and refuses them so.
+    fn finds(disks: &[Value], names: &str, refused: &[&str]) {
+        let mut said = Said::default();
+        let found = find(disks, &mut said).map(|f| {
+            let of = |p: Option<Value>| p.map_or("-".into(), |p| name(&p));
+            [Some(f.disk), Some(f.boot), f.esp, f.data].map(of)
+        });
+        assert_eq!(found.map(|f| f.join(" ")).unwrap_or_default(), names);
+        assert!(said.warnings.is_empty());
+        check(&lines(&said.refusals), refused);
+    }
+
+    /// The whole disk sdc, an XFS labelled LABEL.
+    fn whole(label: &str) -> Value {
+        let sdc = json("{'name': 'sdc', 'content': {'type': 'xfs'}}");
+        with(sdc, "content/label", label)
     }
 
     #[test]
-    fn persist_free_space() {
-        assert!(low_free(1000, 49));
-        assert!(!low_free(1000, 50));
-        assert!(!low_free(0, 0));
-        assert!(!low_free(u64::MAX, u64::MAX));
+    fn the_disk_is_found() {
+        // autorewritten
+        let vda = disk("vda");
+        let other = with(whole("TINYHAT"), "content/type", "ext4");
+        finds(&[other, vda.clone()], "vda vda2 vda1 vda3", &[]);
+        // The other type of a FAT ESP.
+        let fat = with(vda.clone(), "partitions/0/type", "0x0c");
+        finds(&[fat], "vda vda2 vda1 vda3", &[]);
+        // Never booted: no THDATA.
+        finds(&[without(vda.clone(), 3)], "vda vda2 vda1 -", &[]);
+        // No TINYHAT to go by.
+        finds(&[without(vda, 2)], "", &[]);
+        finds(&[], "", &[]);
     }
 
     #[test]
-    fn refusal_reads_the_section() {
-        let v = crate::json::parse(
-            r#"{"boot": {"tinyhat": {"refusals": ["a", "b"], "refusal_codes": ["iso", "arch"]}}}"#,
-        )
-        .unwrap();
-        assert_eq!(refusal(&v).as_deref(), Some("a; b"));
-        let none = crate::json::parse(r#"{"boot": {"tinyhat": {"refusals": []}}}"#).unwrap();
-        assert_eq!(refusal(&none), None);
-        assert_eq!(refusal(&crate::json::parse("{}").unwrap()), None);
+    fn two_of_a_label_are_refused() {
+        // autorewritten
+        let (vda, vdb) = (disk("vda"), disk("vdb"));
+        let boots = "duplicate|2 XFS file systems are labelled TINYHAT (vda2, vdb2)|--only-disk";
+        let datas = "duplicate|2 XFS file systems are labelled THDATA (vda3, vdb3)";
+        finds(&[vda.clone(), vdb.clone()], "", &[boots, datas]);
+        finds(&[vda.clone(), without(vdb, 3)], "", &[boots]);
+        // One on a whole disk counts, in the order of the disks.
+        let datas = "duplicate|labelled THDATA (sdc, vda3)";
+        finds(&[whole("THDATA"), vda.clone()], "", &[datas]);
+        // THDATAs alone too.
+        let datas = "duplicate|labelled THDATA (vda3, sdc)";
+        finds(&[without(vda, 2), whole("THDATA")], "", &[datas]);
+    }
+
+    #[test]
+    fn another_layout_is_refused() {
+        // autorewritten
+        let vda = || disk("vda");
+        let not_p2 = "layout|vda2 is labelled TINYHAT, but isn't partition 2|0x7417a700";
+        let no_esp = "layout|partition 1 of vda isn't a FAT ESP";
+        for (path, x, names, why) in [
+            ("partition_table/type", "gpt".into(), "vda1", not_p2),
+            ("partition_table/disk_signature", "1".into(), "vda1", not_p2),
+            ("partitions/1/number", Value::from(4u64), "vda1", not_p2),
+            ("partitions/0/number", 5u64.into(), "-", no_esp),
+            ("partitions/0/type", "0x83".into(), "vda1", no_esp),
+            ("partitions/0/content/type", "ext4".into(), "vda1", no_esp),
+        ] {
+            let d = with(vda(), path, x);
+            assert_eq!(is_tinyhat_disk(&d), why == no_esp, "{path}");
+            finds(&[d], &format!("vda vda2 {names} vda3"), &[why]);
+        }
+        assert!(is_tinyhat_disk(&vda()));
+        for path in ["partitions/1/content/type", "partitions/1/content/label"] {
+            assert!(!is_tinyhat_disk(&with(vda(), path, "x")), "{path}");
+        }
+        // A whole disk, though it has the table and a TINYHAT's label.
+        let d = with(vda(), "content", whole("TINYHAT").get("content").cloned());
+        let d = with(d, "partitions/1/content/label", "x");
+        finds(&[d], "vda vda vda1 vda3", &["layout|vda is labelled"]);
+        // THDATA on another disk isn't this system's.
+        let elsewhere = without(without(disk("vdb"), 2), 1);
+        let why = "layout|THDATA is vdb3, not on the Tiny Hat disk vda:";
+        finds(&[without(vda(), 3), elsewhere], "vda vda2 vda1 -", &[why]);
+    }
+
+    // ---- reading the partitions ----
+
+    /// Where `with_read` has THDATA, P, readable (`-`: nowhere) in T with R's
+    /// commands, as root when PRIVILEGED; the commands run, `true` where F is
+    /// called; the warnings; and OFFLINE's logs.
+    fn look(
+        (t, p): (&Tree, &Value),
+        r: FakeRunner,
+        privileged: bool,
+        offline: bool,
+    ) -> (String, Vec<String>, String, Logs) {
+        // autorewritten
+        let calls = r.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(r), privileged);
+        let logs = RefCell::new(Logs::default());
+        let at = with_read(&sys, p, DATA_AT, "data", offline.then_some(&logs), |base| {
+            sys.run("true", &[]);
+            base.unwrap_or("-").to_string()
+        });
+        let warnings = sys.warnings().join("\n");
+        // Its place goes with it.
+        assert!(!t.p(OWN_DATA).exists() || warnings.contains(" is still mounted "));
+        (at, calls.take(), warnings, logs.into_inner())
+    }
+
+    #[test]
+    fn a_partition_that_cant_be_mounted_is_not_read() {
+        // autorewritten
+        let t = Tree::new("tinyhat-read");
+        // Not root; a name that is no path component.
+        for (privileged, name) in [(false, "vda"), (true, "../v")] {
+            let p = part(&disk(name), 3).clone();
+            let (at, calls, warnings, _) = look((&t, &p), answers(), privileged, true);
+            assert!(at == "-" && calls.concat().replace("true", "").is_empty());
+            assert!(warnings.is_empty() && !t.p("/run").exists());
+        }
+        // No directory to mount it on, of a file system with no label.
+        t.file("/run/bko-holt", "");
+        let p = json("{'name': 'vda3'}");
+        let (at, calls, warnings, _) = look((&t, &p), answers(), true, false);
+        assert_eq!((at.as_str(), calls.concat()), ("-", "true".into()));
+        let why = format!("can't make {OWN_DATA} to read ? (/dev/vda3): ");
+        assert!(warnings.contains(&why), "{warnings}");
+    }
+
+    #[test]
+    fn a_dirty_log_is_replayed_into_a_snapshot() {
+        // autorewritten
+        let t = Tree::new("tinyhat-read");
+        let (vda, x) = (disk("vda"), snapshot());
+        let (umount, run) = (format!("umount {OWN_DATA}"), "true".to_string());
+        let release = format!("dmsetup remove --deferred {x}");
+        let without = |commands: &[&String]| {
+            let mut r = dirty_answers();
+            r.answers.retain(|c, _| !commands.contains(&c));
+            look((&t, part(&vda, 3)), r, true, true)
+        };
+        // It isn't set to go with its mount, which stays too.
+        let (at, calls, warnings, logs) = without(&[&release, &umount]);
+        assert_eq!(at, OWN_DATA);
+        let mounted = calls.iter().position(|c| *c == replay_mount()).unwrap();
+        let then = [release, run.clone(), umount];
+        assert_eq!(calls[mounted + 1..mounted + 4], then);
+        assert_eq!(logs.seen, [("/dev/vda3".to_string(), Log::Dirty)]);
+        assert!(logs.refusals.is_empty());
+        let stays = format!(
+            "Tiny Hat: /dev/mapper/{x} (a throwaway snapshot of /dev/vda3) isn't set to go when \
+             unmounted: `dmsetup remove {x}` after this dump\n\
+             Tiny Hat: /dev/mapper/{x} is still mounted read-only at {OWN_DATA}; `umount \
+             {OWN_DATA}` when this dump is done"
+        );
+        assert_eq!(warnings, stays);
+        // Its mount fails: it is removed before anything else is done.
+        let (at, calls, warnings, _) = without(&[&replay_mount()]);
+        let remove = format!("dmsetup remove --retry {x}");
+        assert_eq!(calls[calls.len() - 3..], [replay_mount(), remove, run]);
+        let why = format!("THDATA (/dev/vda3) (through /dev/mapper/{x}, a throwaway snapshot");
+        assert!(at == "-" && warnings.contains(&why), "{warnings}");
+    }
+
+    /// `esp_json` of P on vda, and the warnings.
+    fn esp_of(t: &Tree, p: &Value) -> (String, Env, String) {
+        let sys = quiet(t);
+        let (v, env) = esp_json(&sys, "/dev/vda", p);
+        (v.compact(), env, sys.warnings().concat())
+    }
+
+    #[test]
+    fn the_esp_is_read_off_its_partition() {
+        // autorewritten
+        let vda = disk("vda");
+        let read = |t: &Tree, x64: bool, ia32: bool, env: Option<&str>| {
+            let json = format!(
+                r#"{{"device":"vda1","fstype":"vfat","volume_id":"1234-ABCD","label":"HATESP","read":true,"bootx64":{x64},"bootia32":{ia32},"grubenv":{}}}"#,
+                env.is_some()
+            );
+            let env = parse_grubenv(env.unwrap_or_default().as_bytes());
+            assert_eq!(esp_of(t, part(&vda, 1)), (json, env, String::new()));
+        };
+        let t = Tree::new("tinyhat-esp");
+        let image = esp_image(&[loader("BOOTX64.EFI"), grubenv("th_mode=a\n")]);
+        t.file("/dev/vda1", &image);
+        read(&t, true, false, Some("th_mode=a"));
+        // Without a node of its own, off the disk, where it starts.
+        let u = Tree::new("tinyhat-esp");
+        u.file("/dev/vda", [vec![0u8; 1 << 20], image.clone()].concat());
+        read(&u, true, false, Some("th_mode=a"));
+        // At its start, where the dump doesn't say.
+        u.file("/dev/vda", image);
+        let p = json("{'name': 'vda1', 'size_bytes': 10240000}");
+        assert!(esp_of(&u, &p).0.contains(r#""read":true"#));
+        // A grubenv of 64 KiB is read, a bigger one isn't.
+        for (len, env) in [(64 << 10, Some("th_mode=b")), ((64 << 10) + 1, None)] {
+            let mut text = b"th_mode=b\n".to_vec();
+            text.resize(len, b'#');
+            let nodes = [loader("BOOTIA32.EFI"), grubenv(text)];
+            t.file("/dev/vda1", esp_image(&nodes));
+            read(&t, false, true, env);
+        }
+        // Directories by those names are none of them.
+        let dirs = ["BOOTX64.EFI", "BOOTIA32.EFI"].map(|n| dir(n, vec![]));
+        let nodes = [
+            dir("EFI", vec![dir("BOOT", dirs.into())]),
+            dir("tinyhat", vec![dir("grubenv", vec![])]),
+        ];
+        t.file("/dev/vda1", esp_image(&nodes));
+        read(&t, false, false, None);
+    }
+
+    #[test]
+    fn an_esp_that_cant_be_read() {
+        // autorewritten
+        let t = Tree::new("tinyhat-esp");
+        let vda = disk("vda");
+        let unread = |why: &str| {
+            let (json, env, warned) = esp_of(&t, part(&vda, 1));
+            assert!(json.ends_with(r#""HATESP","read":false}"#), "{json}");
+            assert_eq!(env, Env::default());
+            assert!(warned.starts_with(why), "{warned}");
+        };
+        t.file("/dev/vda1", vec![1u8; 4096]);
+        unread("Tiny Hat: the ESP vda1 can't be read (");
+        // Neither the partition nor the disk.
+        std::fs::remove_file(t.p("/dev/vda1")).unwrap();
+        unread("/dev/vda: ");
+    }
+
+    #[test]
+    fn boot_areas() {
+        // autorewritten
+        use crate::bytes::{base64, sha256_hex};
+        let t = Tree::new("tinyhat-areas");
+        // Of a disk that starts with B, its partitions at STARTS.
+        let areas = |b: &[u8], starts: &[u64]| {
+            t.file("/dev/vda", b);
+            let part = |&n: &u64| Obj::new().set("start_lba", n).build();
+            let parts: Vec<Value> = starts.iter().map(part).collect();
+            let vda = with(json("{'name': 'vda'}"), "partitions", parts);
+            boot_areas_of(&quiet(&t), &vda).unwrap()
+        };
+        // 440 bytes of code, never the id and the table; the gap to its last
+        // sector that isn't zero, from the first partition's back.
+        let start = disk_start(&[0x22; 700]);
+        let [code, gap] = [&start[..440], &start[512..1536]].map(|b| (sha256_hex(b), base64(b)));
+        let want = format!(
+            "{{'disk': 'vda', 'first_partition_lba': 9, 'mbr_code_kind': 'unknown',
+              'grub_core_lba': null, 'mbr_code_sha256': '{}', 'mbr_code_b64': '{}',
+              'gap': {{'first_sector': 1, 'sectors': 2, 'last_sector': 2, 'bytes': 1024,
+                       'sha256': '{}', 'image_b64': '{}'}}}}",
+            code.0, code.1, gap.0, gap.1
+        );
+        assert_eq!(areas(&start, &[20, 9, 30]).compact(), json(&want).compact());
+        assert_eq!(at(&areas(&start, &[2]), "gap/bytes"), "512");
+        // No gap, or none known; a disk may end with its MBR.
+        let gap = |b: &[u8], starts: &[u64]| at(&areas(b, starts), "first_partition_lba gap");
+        assert_eq!(gap(&start, &[1]), "1 null");
+        assert_eq!(gap(&start, &[0]), "0 null");
+        assert_eq!(gap(&start[..512], &[]), "null null");
+        // No code, and nothing in the gap.
+        let mut blank = disk_start(&[]);
+        blank[..440].fill(0);
+        let keys = "mbr_code_kind mbr_code_sha256 mbr_code_b64 gap/bytes";
+        assert_eq!(at(&areas(&blank, &[9]), keys), r#""none" null null 0"#);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let no = Err("/dev/vda couldn't be opened".to_string());
+        assert_eq!(boot_areas_of(&sys, &disk("vda")), no);
+    }
+
+    // ---- what is told of them ----
+
+    /// The backup's sources of DISK: a line for each.
+    fn sources(disk: &Value, live: bool, logs: &Logs) -> Vec<String> {
+        // autorewritten
+        let f = find(std::slice::from_ref(disk), &mut Said::default()).unwrap();
+        let line = |x: &BackupSource| {
+            let dev = format!("/dev/{}", x.device.as_deref().unwrap());
+            assert_eq!((&x.source, &x.subvol), (&dev, &None));
+            let note = match x.path.as_str() {
+                DATA_AT => "Tiny Hat: THDATA (p3)",
+                BOOT_AT => "Tiny Hat: TINYHAT (p2",
+                _ => "Tiny Hat: the ESP (p1",
+            };
+            assert!(x.note.as_ref().unwrap().starts_with(note), "{x:?}");
+            let how = match (&x.from, &x.mount) {
+                (Some(from), None) => format!("from {from}"),
+                (None, Some(m)) => {
+                    assert_eq!((&m.fstype, &m.device), (&x.fstype, &dev));
+                    let command = m.command.as_ref().map(|c| format!(": {}", c.join(" ")));
+                    format!("{}{}", m.options, command.unwrap_or_default())
+                }
+                other => panic!("{other:?}"),
+            };
+            format!("{dev} {} {} {how}", x.path, x.fstype)
+        };
+        sources_of(&f, live, logs).iter().map(line).collect()
+    }
+
+    #[test]
+    fn sources_of_a_running_system() {
+        // autorewritten
+        let logs = Logs::default();
+        let places = [("vda3", DATA_AT), ("vda2", BOOT_AT), ("vda1", ESP_AT)];
+        let own = places.map(|(dev, at)| match dev {
+            "vda1" => format!("/dev/vda1 {at} vfat ro,nodev,nosuid,noexec"),
+            _ => format!("/dev/{dev} {at} xfs ro,nouuid,nodev,nosuid,noexec"),
+        });
+        assert_eq!(sources(&disk("vda"), true, &logs), own);
+        // Mounted elsewhere, only the ESP is read there.
+        let vda = (1..4).fold(disk("vda"), |d, n| mounted(d, n, &["/media/a", "/media/b"]));
+        let got = sources(&vda, true, &logs);
+        assert_eq!(got[..2], own[..2]);
+        assert_eq!(got[2..], [format!("/dev/vda1 {ESP_AT} vfat from /media/a")]);
+        // In place, each is.
+        let vda = mounted(vda, 1, &["/media/a", ESP_AT]);
+        let vda = mounted(vda, 2, &["/media/a", BOOT_AT]);
+        let vda = mounted(vda, 3, &["/home", DATA_AT]);
+        let from = sources(&vda, true, &logs);
+        let from = from.iter().map(|x| x.split_once(" from ").unwrap().1);
+        assert!(from.eq(places.map(|(_, at)| at)));
+    }
+
+    /// Offline, an XFS is mounted as its log was found: not clean, or not
+    /// looked at, by `bko-holt xfs-mount`.
+    #[test]
+    fn sources_of_an_offline_disk() {
+        // autorewritten
+        let unknown = Log::Unknown("x".into());
+        for (vda2, vda3, replayed) in [
+            (Some(Log::Clean), Some(Log::Active), ""),
+            (Some(Log::Clean), Some(Log::Dirty), "vda3"),
+            (Some(unknown), Some(Log::Clean), "vda2"),
+            (None, None, "vda2 vda3"),
+        ] {
+            let seen = [("/dev/vda2", vda2), ("/dev/vda3", vda3)].into_iter();
+            let logs = Logs {
+                seen: seen.filter_map(|(d, l)| Some((d.into(), l?))).collect(),
+                refusals: vec![],
+            };
+            let xfs = |dev: &str, at: &str| {
+                let mount = format!("/dev/{dev} {at} xfs ro,norecovery,nouuid,nodev,nosuid,noexec");
+                let command = format!(": bko-holt xfs-mount /dev/{dev} {at}");
+                mount + if replayed.contains(dev) { &command } else { "" }
+            };
+            let esp = "/dev/vda1 /run/tinyhat/esp vfat ro,nodev,nosuid,noexec".to_string();
+            let want = [xfs("vda3", DATA_AT), xfs("vda2", BOOT_AT), esp];
+            assert_eq!(sources(&disk("vda"), false, &logs), want);
+        }
+    }
+
+    #[test]
+    fn tinyhat_as_read() {
+        // autorewritten
+        let t = Tree::new("tinyhat-boot");
+        boot_files(&t, "/b");
+        let r = FakeRunner::default();
+        let calls = r.calls.clone();
+        let sys = system(&t, r);
+        let r = read_boot(&sys, "/b", false, Some("/d"), Some(ROOT));
+        let want = r#"{"read":true,"squashfs":{"path":"tinyhat/root.sfs","size_bytes":200,"sha256":"SHA","superblock":true,"mkfs_time":1795643898,"created":"2026-11-25T21:58:18Z","inodes":65346,"block_size":131072,"compression":"xz","bytes_used":682455147,"root_dir":"root-1795643898"},"arch_cfg":{"present":true,"text":"set tinyhat_arch=x86_64","arch":"x86_64"},"kernel":{"path":"boot/vmlinuz","present":true,"version":"7.3.5-tinyhat64"},"files":{"initramfs":true,"grub_cfg":true}}"#;
+        let sha = crate::bytes::sha256_hex(&squashfs(200));
+        assert_eq!(r.json.compact(), want.replace("SHA", &sha));
+        assert_eq!((r.arch.as_deref(), r.os_release), (Some("x86_64"), None));
+        assert_eq!(r.sfs, parse_squashfs_super(&squashfs(96)));
+        assert_eq!(r.sfs_path, "/b/tinyhat/root.sfs");
+        // Live, nothing is asked of unsquashfs.
+        assert!(calls.borrow().is_empty());
+        // Nothing there, and each of three files alone.
+        let want = r#"{"read":true,"squashfs":{"path":"tinyhat/root.sfs","size_bytes":null,"sha256":null,"superblock":false,"mkfs_time":null,"created":null,"inodes":null,"block_size":null,"compression":null,"bytes_used":null,"root_dir":null},"arch_cfg":{"present":false,"text":null,"arch":null},"kernel":{"path":"boot/vmlinuz","present":false,"version":null},"files":{"initramfs":false,"grub_cfg":false}}"#;
+        for (path, file, key) in [
+            ("/none", "x", "none"),
+            ("/k", KERNEL, r#""path":"boot/vmlinuz","present""#),
+            ("/i", INITRAMFS, r#""initramfs""#),
+            ("/g", "boot/grub/grub.cfg", r#""grub_cfg""#),
+        ] {
+            t.file(&join(path, file), "");
+            let r = read_boot(&sys, path, false, None, None);
+            let there = |x: &str| format!("{key}:{x}");
+            let want = want.replace(&there("false"), &there("true"));
+            assert_eq!(r.json.compact(), want, "{path}");
+            assert!(r.arch.is_none() && r.sfs.is_none());
+        }
+    }
+
+    /// The current root's upper goes before the squashfs, its etc before its
+    /// usr/lib; what unsquashfs says without an ID isn't an os-release.
+    #[test]
+    fn os_release_offline() {
+        // autorewritten
+        let t = Tree::new("tinyhat-osrel");
+        let upper = format!("/d/{ROOT}/upper/etc/os-release");
+        t.file(&upper, "ID=u\nPRETTY_NAME=U\n");
+        let cat = |file: &str| format!("unsquashfs -cat /b/tinyhat/root.sfs {file}");
+        let e = "ID=e\nVERSION_ID=1.0.8\n";
+        let upper = r#"{"source":"THDATA root-1795643898/upper","id":"u","version_id":null,"pretty_name":"U"}"#;
+        let etc = r#"{"source":"tinyhat/root.sfs etc/os-release","id":"e","version_id":"1.0.8","pretty_name":null}"#;
+        let lib = r#"{"source":"tinyhat/root.sfs usr/lib/os-release","id":"l","version_id":null,"pretty_name":null}"#;
+        for (etc_text, lib_text, data, current, want, asked) in [
+            (e, "ID=l\n", Some("/d"), Some(ROOT), upper, 0),
+            (e, "ID=l\n", Some("/d"), Some("root-1"), etc, 1),
+            (e, "ID=l\n", Some("/d"), None, etc, 1),
+            (e, "ID=l\n", None, Some(ROOT), etc, 1),
+            ("", "ID=l\n", None, None, lib, 2),
+            ("NAME=e\n", "ID=l\n", None, None, lib, 2),
+            ("", "", None, None, "-", 2),
+        ] {
+            let r = FakeRunner::default()
+                .with(&cat("etc/os-release"), etc_text)
+                .with(&cat("usr/lib/os-release"), lib_text);
+            let calls = r.calls.clone();
+            let r = read_boot(&system(&t, r), "/b", true, data, current);
+            assert_eq!(at(&r.json, "os_release"), want);
+            assert_eq!(calls.borrow().len(), asked, "{want}");
+            let id = r.os_release.and_then(|o| o.get("ID").map(str::to_string));
+            assert_eq!(id.is_some(), want != "-");
+        }
+    }
+
+    #[test]
+    fn roots_of_thdata() {
+        // autorewritten
+        let t = Tree::new("tinyhat-roots");
+        t.dir("/d/root-10/upper")
+            .dir("/d/root-9/work")
+            .dir("/d/home/upper")
+            .file("/d/root-7", "")
+            .file("/d/root-8/upper", "");
+        let roots = Value::from(roots_json(&quiet(&t), "/d", Some("root-10")));
+        let want = r"[{'name':'root-8','current':false,'upper':false,'work':false},
+            {'name':'root-9','current':false,'upper':false,'work':true},
+            {'name':'root-10','current':true,'upper':true,'work':false}]";
+        assert_eq!(roots.compact(), json(want).compact());
+        assert!(roots_json(&quiet(&t), "/none", None).is_empty());
+    }
+
+    #[test]
+    fn packages_offline() {
+        // autorewritten
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let t = Tree::new("tinyhat-packages");
+        let dirs = "@b-2-1/desc\n@ALPM_DB_VERSION\n@a++-1-1\n@a-1-1\n";
+        let listing = dirs.replace('@', "squashfs-root/var/lib/pacman/local/");
+        let list = "unsquashfs -l /b/root.sfs var/lib/pacman/local";
+        let sys = system(&t, FakeRunner::default().with(list, &listing));
+        let of = |sys: &Sys, upper: Option<&str>| {
+            let list = offline_packages(sys, "/b/root.sfs", upper)?;
+            let list = list.iter().map(|(n, v)| format!("{n} {v}, "));
+            Some(list.collect::<Vec<_>>().concat())
+        };
+        assert_eq!(of(&sys, None).unwrap(), "a 1-1, a++ 1-1, b 2-1, ");
+        // The upper adds its directories, not its files; and takes away what
+        // it has a whiteout of, where the test can make one.
+        let local = t.p("/u/var/lib/pacman/local");
+        std::fs::create_dir_all(local.join("c-1-1")).unwrap();
+        std::fs::write(local.join("d-1-1"), "").unwrap();
+        let gone = local.join("b-2-1");
+        let mut mknod = std::process::Command::new("mknod");
+        let _ = mknod.arg(&gone).args(["c", "0", "0"]).output();
+        // (fakeroot's mknod makes a plain file, and says that all is well.)
+        let made = std::fs::symlink_metadata(&gone);
+        let made = made.is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == 0);
+        if !made {
+            eprintln!("NOT TESTED: a package's whiteout (none can be made here)");
+        }
+        let b = if made { "" } else { "b 2-1, " };
+        let want = format!("a 1-1, a++ 1-1, {b}c 1-1, ");
+        assert_eq!(of(&sys, Some("/u")), Some(want));
+        // Another character device is none.
+        let host = Sys::new("/", Box::new(FakeRunner::default()), false);
+        assert!(!whiteout(&host, "/dev/null"));
+        // Without a listing nothing is known, whatever the upper has.
+        assert_eq!(of(&quiet(&t), Some("/u")), None);
+    }
+
+    // ---- the dump ----
+
+    /// The dump D by SYS has these refusals and warnings, as `check` has
+    /// them; `-` is the code of a warning that only SYS has.  (Of the space
+    /// free where the tests run, nothing is looked at.)
+    fn check_dump(sys: &Sys, d: &Dump, refused: &[&str], warned: &[&str]) {
+        // autorewritten
+        let list = |key: &str| -> Vec<&str> {
+            let list = d.json.get_arr(key).unwrap().iter();
+            list.map(|x| x.as_str().unwrap()).collect()
+        };
+        assert_eq!(list("refusals"), d.refusals);
+        let coded = |codes: &[&str], texts: &[String]| -> Vec<String> {
+            assert_eq!(codes.len(), texts.len(), "{codes:?} {texts:#?}");
+            let lines = codes.iter().zip(texts);
+            lines.map(|(c, x)| format!("{c}: {x}")).collect()
+        };
+        check(&coded(&list("refusal_codes"), &d.refusals), refused);
+        let mut texts = sys.warnings();
+        texts.retain(|w| !w.starts_with("Tiny Hat: THDATA has under 5 % free ("));
+        let codes = warned.iter().map(|w| w.split(['|', ':']).next().unwrap());
+        let mut codes: Vec<&str> = codes.collect();
+        check(&coded(&codes, &texts), warned);
+        codes.retain(|c| *c != "-");
+        let mut told = list("warning_codes");
+        told.retain(|c| *c != "persist_low_free");
+        assert_eq!(told, codes);
+    }
+
+    /// An offline dump to be made: of DISK, with R's commands, in T.
+    struct Offline {
+        t: Tree,
+        r: FakeRunner,
+        disk: Value,
+    }
+
+    impl Offline {
+        /// Of vda, with TINYHAT's files at BOOT and THDATA's at DATA; and
+        /// pacman's lock where it says nothing: on the rescue system, and in
+        /// another root.
+        fn new(boot: &str, data: &str) -> Self {
+            // autorewritten
+            let t = machine(boot, data);
+            t.file("/var/lib/pacman/db.lck", "")
+                .file(&format!("{data}/root-1/upper/{PACMAN_LOCK}"), "")
+                .dir(&format!("{data}/{ROOT}/upper/{PACMAN_LOCAL}/htop-3.4-1"));
+            Self {
+                t,
+                r: answers(),
+                disk: disk("vda"),
+            }
+        }
+
+        /// unsquashfs finds the os-release TEXT.
+        fn release(&mut self, text: &str) {
+            let cat = format!("unsquashfs -cat {OWN_BOOT}/tinyhat/root.sfs etc/os-release");
+            self.r.answers.insert(cat, text.into());
+        }
+
+        /// TINYHAT's file at PATH is TEXT.
+        fn boot(&self, path: &str, text: impl AsRef<[u8]>) {
+            self.t.file(&join(OWN_BOOT, path), text);
+        }
+
+        /// GRUB's mode is MODE.
+        fn mode(&self, mode: &str) {
+            let env = grubenv(format!("th_mode={mode}\n"));
+            self.t.file("/dev/vda1", esp_image(&[env]));
+        }
+
+        /// The disk has no partition N.
+        fn lose(&mut self, n: usize) {
+            self.disk = without(self.disk.clone(), n);
+        }
+
+        /// THDATA has no ROOT.
+        fn lose_root(&self, root: &str) {
+            std::fs::remove_dir_all(self.t.p(&format!("{OWN_DATA}/{root}"))).unwrap();
+        }
+
+        /// The dump, `check_dump`ed, and the commands it ran.
+        fn dump(self, refused: &[&str], warned: &[&str]) -> (Dump, Vec<String>) {
+            let calls = self.r.calls.clone();
+            let sys = system(&self.t, self.r);
+            let d = offline(&sys, &[self.disk]).unwrap();
+            check_dump(&sys, &d, refused, warned);
+            (d, calls.take())
+        }
+    }
+
+    #[test]
+    fn an_offline_dump() {
+        // autorewritten
+        let mut o = Offline::new(OWN_BOOT, OWN_DATA);
+        // Mounted elsewhere; THDATA's may be a bind of a directory of it, so
+        // that dump mounts it itself.
+        o.disk = mounted(mounted(o.disk, 1, &["/media/a"]), 3, &["/home"]);
+        let (mut d, calls) = o.dump(&[], &[]);
+        let keys = "boot/os_release/id esp/bootx64 boot_areas/gap/sectors";
+        assert_eq!(at(&d.json, keys), r#""tinyhat" true 2"#);
+        // The tests above have these whole; the sizes are the host's.
+        for key in ["esp", "boot", "boot_areas", "warning_codes"] {
+            d.json.put(key, 0u64);
+        }
+        for key in ["size_bytes", "available_bytes"] {
+            *d.json.at_mut(&["data", key]).unwrap() = 0u64.into();
+        }
+        // What the dump's partition doesn't have is null.
+        let want = r"{'live': false, 'disk': 'vda', 'disk_id': '7417a700', 'partitions': [
+              {'role': 'esp', 'device': 'vda1', 'disk': 'vda', 'number': 1, 'partuuid':
+              '7417a700-01', 'type': '0xef', 'bootable': false, 'start_bytes': 1048576,
+              'size_bytes': 10240000, 'fstype': 'vfat', 'fs_label': 'HATESP', 'fs_uuid':
+              '1234-ABCD', 'at': '/run/tinyhat/esp', 'mounted_there': false}, {'role': 'boot',
+              'device': 'vda2', 'disk': 'vda', 'number': 2, 'partuuid': '7417a700-02', 'type':
+              '0x83', 'bootable': true, 'start_bytes': 17825792, 'size_bytes': 131072, 'fstype':
+              'xfs', 'fs_label': 'TINYHAT', 'fs_uuid': 'B00T', 'at': '/run/tinyhat/boot',
+              'mounted_there': false}, {'role': 'data', 'device': 'vda3', 'disk': 'vda', 'number':
+              3, 'partuuid': null, 'type': '0x83', 'bootable': null, 'start_bytes': null,
+              'size_bytes': null, 'fstype': 'xfs', 'fs_label': 'THDATA', 'fs_uuid': 'DA7A', 'at':
+              '/persist', 'mounted_there': false}],
+            'mode': 'stick', 'grubenv': {'th_mode': 'stick', 'th_cmdline': 'quiet a=b'},
+            'esp': 0, 'boot': 0,
+            'data': {'read': true, 'current_root': 'root-1795643898',
+              'expected_root': 'root-1795643898', 'persistroot': null,
+              'roots': [{'name': 'root-1', 'current': false, 'upper': true, 'work': false},
+                {'name': 'root-1795643898', 'current': true, 'upper': true, 'work': true}],
+              'pacman_locked': false, 'size_bytes': 0, 'available_bytes': 0},
+            'lower': null,
+            'packages': {'source': 'squashfs and upper', 'count': 2,
+              'list': ['bash 5.3-1', 'htop 3.4-1']},
+            'boot_areas': 0, 'refusals': [], 'refusal_codes': [], 'warning_codes': 0}";
+        assert_eq!(d.json.compact(), json(want).compact());
+        assert_eq!(d.devices, ["vda3", "vda2", "vda1"]);
+        // Both logs were clean, and known to be.
+        let mut hints = d.sources.iter().filter_map(|x| x.mount.as_ref());
+        assert!(hints.all(|m| m.command.is_none()));
+        assert_eq!(d.arch.as_deref(), Some("x86_64"));
+        assert_eq!(d.os.unwrap().get("VERSION_ID"), Some("1.0.8"));
+        // THDATA is mounted while TINYHAT is.
+        let ran = calls.iter().map(|c| c.split(' ').next().unwrap());
+        let want = "xfs_logprint mount xfs_logprint mount unsquashfs unsquashfs umount umount";
+        assert_eq!(ran.collect::<Vec<_>>().join(" "), want);
+        assert!(calls[1].ends_with(OWN_BOOT) && calls[6].ends_with(OWN_DATA));
+    }
+
+    /// Where the rescue system has both mounted in place, they're read there.
+    #[test]
+    fn an_offline_dump_of_mounted_partitions() {
+        let mut o = Offline::new(BOOT_AT, DATA_AT);
+        o.disk = mounted(mounted(o.disk, 2, &["/x", BOOT_AT]), 3, &["/home", DATA_AT]);
+        let (d, calls) = o.dump(&[], &[]);
+        let mut calls = calls.iter();
+        assert!(calls.all(|c| c.starts_with("unsquashfs ")));
+        let told = at(&d.json, "data/current_root partitions/1/mounted_there");
+        assert_eq!(told, format!("{ROOT:?} true"));
+    }
+
+    /// All that an offline dump is refused for or warns of, and what it tells
+    /// then: each case's refusals, warnings and change to the whole one.
+    #[test]
+    fn offline_refusals_and_warnings() {
+        // autorewritten
+        let case = |refused: &[&str], warned: &[&str], change: &dyn Fn(&mut Offline)| {
+            let mut o = Offline::new(OWN_BOOT, OWN_DATA);
+            change(&mut o);
+            let (d, _) = o.dump(refused, warned);
+            assert_eq!(d.devices.len(), d.json.arr_at(&["partitions"]).len());
+            let read = at(&d.json, "boot/read") == "true";
+            assert!(read || d.os.is_none() && d.arch.is_none());
+            d.json
+        };
+        // The release.
+        for (text, why) in [
+            ("ID=arch32\n", "ID=arch32, not tinyhat|1.0.6"),
+            ("ID=tinyhat\nVERSION_ID=2.0\n", "VERSION_ID=2.0 isn't one"),
+            ("ID=tinyhat\n", "VERSION_ID= isn't one"),
+        ] {
+            let why = format!("os_release|{why}");
+            case(&[&why], &[], &|o| o.release(text));
+        }
+        // The current root's own goes before the squashfs's.
+        let own = format!("{OWN_DATA}/{ROOT}/upper/etc/os-release");
+        let why = "os_release|ID=arch32, not tinyhat";
+        case(&[why], &[], &|o| _ = o.t.file(&own, "ID=arch32\n"));
+        let why = "os_release|couldn't be read (`unsquashfs -cat tinyhat/root.sfs etc/";
+        let d = case(&[why], &[], &|o| o.r.missing.push("unsquashfs".into()));
+        assert_eq!(at(&d, "packages"), "null");
+        // The architecture.
+        let why = "i686_offline|(i686)|BIOS only";
+        case(&[], &[why], &|o| o.boot(ARCH_CFG, "tinyhat_arch=i686"));
+        let why = "arch|tinyhat_arch=rpi4:";
+        case(&[why], &[], &|o| o.boot(ARCH_CFG, "tinyhat_arch=rpi4"));
+        // The squashfs: one cut short, and none.
+        let (why, no_root) = ("layout|isn't a squashfs 4.0", "no_current_root|(?)");
+        let short = &squashfs(96)[..95];
+        case(&[why], &[no_root], &|o| o.boot(ROOT_SFS, short));
+        let why = "layout|TINYHAT (vda2) has no tinyhat/root.sfs";
+        let d = case(&[why, "arch|no boot/grub/arch.cfg"], &[no_root], &|o| {
+            std::fs::remove_file(o.t.p(&join(OWN_BOOT, ROOT_SFS))).unwrap();
+            o.boot(ARCH_CFG, "");
+        });
+        let told = at(&d, "boot/arch_cfg");
+        assert_eq!(told, r#"{"present":true,"text":"","arch":null}"#);
+        // THDATA unread, then TINYHAT.
+        let log = "xfs_log: Tiny Hat: THDATA (/dev/vda3): its log is dirty (not cleanly \
+                   unmounted), and no throwaway snapshot to replay it into could be made here (no \
+                   losetup; device-mapper's snapshot target, dmsetup and losetup are needed): it \
+                   isn't read, as a read without the log would miss its last changes and one with \
+                   it would write the source disk";
+        let d = case(&["data_unread|THDATA (vda3)", log], &[], &|o| {
+            o.r = dirty_answers().without("losetup");
+        });
+        assert_eq!(at(&d, "data"), "null");
+        let why = "-|read-only mount of TINYHAT (/dev/vda2) at /run/bko-holt/tinyhat-boot failed";
+        let d = case(&["boot_unread|(vda2)|/run/tinyhat/boot"], &[why], &|o| {
+            o.r.answers.remove(&own_mount("vda2", OWN_BOOT));
+        });
+        let told = at(&d, "boot data packages boot_areas/gap/sectors");
+        assert_eq!(told, r#"{"read":false} null null 2"#);
+        // The squashfs's time names the current root, whose upper has the lock.
+        let why = "pacman_locked|/var/lib/pacman/db.lck";
+        let lock = format!("{OWN_DATA}/{ROOT}/upper/{PACMAN_LOCK}");
+        let d = case(&[], &[why], &|o| _ = o.t.file(&lock, ""));
+        assert_eq!(at(&d, "data/pacman_locked"), "true");
+        // Another release's roots only: nothing of theirs is this system's.
+        let why = "no_current_root|(root-1795643898)";
+        let d = case(&[], &[why], &|o| o.lose_root(ROOT));
+        let told = at(&d, "data/current_root data/expected_root packages/list");
+        assert_eq!(told, r#"null "root-1795643898" ["bash 5.3-1"]"#);
+        // No root at all: as after THDATA was made.
+        case(&[], &[], &|o| {
+            o.lose_root("root-1");
+            o.lose_root(ROOT);
+        });
+        // GRUB's mode: machine's files are elsewhere, none's stay out of
+        // THDATA only while it runs.
+        let why = "machine_mode|th_mode is machine";
+        let d = case(&[], &[why], &|o| o.mode("machine"));
+        assert_eq!(at(&d, "mode grubenv/th_cmdline"), r#""machine" null"#);
+        for mode in ["none", "other"] {
+            let d = case(&[], &[], &|o| o.mode(mode));
+            assert_eq!(at(&d, "mode"), format!("{mode:?}"));
+        }
+        // Without THDATA; no mode set is stick, though grubenv is told as it is.
+        let save_file = "machine_save_file|no THDATA on vda|XFS THCONFIG";
+        let none = "no_thdata|no THDATA partition (mode none, or";
+        let other = "no_thdata|no THDATA partition (mode other, or";
+        let stick = "no_thdata|no THDATA partition (mode stick, or";
+        for (mode, why, told) in [
+            ("machine", save_file, r#""machine" null -"#),
+            ("none", none, r#""none" null -"#),
+            ("other", other, r#""other" null -"#),
+            ("", stick, "null null -"),
+        ] {
+            let d = case(&[why], &[], &|o| {
+                o.mode(mode);
+                o.lose(3);
+            });
+            assert_eq!(at(&d, "grubenv/th_mode data partitions/2"), told);
+        }
+        // Without an ESP there is no grubenv.
+        let d = case(&["layout|partition 1 of vda"], &[], &|o| o.lose(1));
+        let told = at(&d, "mode esp partitions/0/role");
+        assert_eq!(told, r#""stick" null "boot""#);
+    }
+
+    /// What `live` is asked of a running Tiny Hat: vda's partitions in their
+    /// places, but where a test says otherwise.
+    struct Live {
+        t: Tree,
+        disks: Vec<Value>,
+        loops: Vec<Value>,
+        /// As /proc/self/mountinfo has them.
+        mounts: String,
+        /// The generic sources: a path and a device.
+        sources: Vec<(&'static str, Option<&'static str>)>,
+    }
+
+    impl Live {
+        fn new() -> Self {
+            // autorewritten
+            let t = machine(BOOT_AT, DATA_AT);
+            let bash = "%NAME%\nbash\n\n%VERSION%\n5.3-1\n";
+            t.file("/proc/cmdline", "quiet tinyhat.persist=stick\n")
+                .file("/run/tinyhat/persistroot", "root-1795643898\n")
+                .file("/run/tinyhat/bootdev", "/dev/vda2\n")
+                // (Of the running system, the lock is looked at through /.)
+                .file(&format!("/persist/{ROOT}/upper/{PACMAN_LOCK}"), "")
+                .file("/var/lib/pacman/local/bash-5.3-1/desc", bash);
+            let vda = mounted(disk("vda"), 2, &[BOOT_AT]);
+            let loops = r"[{'name': 'loop0'}, {'backing_file': '/x/root.sfs.old'}, {'backing_file': '/z/x.sfs'},
+                {'backing_file': '/a/root.sfs (deleted)'}, {'backing_file': '/y/root.sfs'}]";
+            let loops = json(loops);
+            Self {
+                t,
+                disks: vec![mounted(vda, 3, &["/home", DATA_AT])],
+                loops: loops.as_array().unwrap().clone(),
+                mounts: "30 1 254:3 / /persist rw - xfs /dev/vda3 rw\n".into(),
+                sources: vec![],
+            }
+        }
+
+        /// The dump, `check_dump`ed.
+        fn dump(&self, refused: &[&str], warned: &[&str]) -> Dump {
+            // autorewritten
+            let r = answers();
+            let calls = r.calls.clone();
+            let sys = system(&self.t, r);
+            let mounts = crate::mounts::parse_mountinfo(&self.mounts);
+            let device = |m: &Mount| m.source.strip_prefix("/dev/").map(str::to_string);
+            let label = |_: &str| None;
+            let source = |&(path, device): &(&str, Option<&str>)| BackupSource {
+                path: path.into(),
+                from: None,
+                device: device.map(str::to_string),
+                fstype: "x".into(),
+                source: "srv:/x".into(),
+                subvol: None,
+                mount: None,
+                note: None,
+            };
+            let input = LiveInput {
+                os_id: Some("tinyhat"),
+                disks: &self.disks,
+                loops: &self.loops,
+                mounts: &mounts,
+                sources: &self.sources.iter().map(source).collect::<Vec<_>>(),
+                own: &crate::covered::OwnPlaces::new(&sys, &mounts, &device, &label),
+            };
+            let d = live(&sys, &input).unwrap();
+            check_dump(&sys, &d, refused, warned);
+            for os_id in [Some("arch"), Some("tinyhat64"), None] {
+                assert!(live(&sys, &LiveInput { os_id, ..input }).is_none());
+            }
+            // The running system's own files say it all.
+            assert!(d.os.is_none());
+            assert!(!calls.borrow().iter().any(|c| c.starts_with("unsquashfs")));
+            d
+        }
+
+        fn remove(&self, path: &str) {
+            std::fs::remove_file(self.t.p(path)).unwrap();
+        }
+    }
+
+    /// The .iso is told by TINYHAT's mount (the first there), or by the
+    /// initramfs's note of the boot partition.
+    #[test]
+    fn booted_from_the_iso() {
+        // autorewritten
+        let mut l = Live::new();
+        l.sources = vec![("/x", None)];
+        l.disks.push(json(
+            "{'name': 'sdb', 'content': {'type': 'iso9660'},
+              'partitions': [{'name': 'sdb1', 'content': {'type': 'iso9660'}},
+                             {'name': 'sdb2', 'content': {'type': 'vfat'}}]}",
+        ));
+        let iso = "31 1 11:0 / /run/tinyhat/boot ro - iso9660 /dev/sr0 ro\n";
+        let elsewhere = "31 1 11:0 / /mnt ro - iso9660 /dev/sr0 ro\n";
+        let second = format!("29 1 254:2 / /run/tinyhat/boot ro - xfs /dev/vda2 ro\n{iso}");
+        for (bootdev, mounts, is_iso) in [
+            ("/dev/vda2", iso, true),
+            ("/dev/vda2", elsewhere, false),
+            ("/dev/vda2", &second, false),
+            ("/dev/sdb\n", "", true),
+            ("sdb1", "", true),
+            ("/dev/sdb2", "", false),
+        ] {
+            l.t.file("/run/tinyhat/bootdev", bootdev);
+            l.mounts = mounts.into();
+            if !is_iso {
+                l.dump(&[], &["other_mount|/x"]);
+                continue;
+            }
+            let mut d = l.dump(&["iso|booted from the .iso"], &[]);
+            d.json.put("refusals", 0u64);
+            let want = r#"{"live":true,"refusals":0,"refusal_codes":["iso"],"warning_codes":[]}"#;
+            assert_eq!(d.json.compact(), want, "{bootdev} {mounts}");
+            assert!(d.sources.is_empty() && d.devices.is_empty());
+        }
+        l.remove("/run/tinyhat/bootdev");
+        l.dump(&[], &["other_mount|/x"]);
+    }
+
+    #[test]
+    fn modes_live() {
+        // autorewritten
+        let mut l = Live::new();
+        let in_ram = "no_thdata|running in mode none";
+        let save_file = "machine_save_file|mode machine, and /persist isn't THDATA|XFS THCONFIG";
+        let not_mounted = "persist_not_thdata|THDATA (vda3) isn't mounted at /persist";
+        let dump = |l: &Live, cmdline: &str, refused: &[&str]| {
+            l.t.file("/proc/cmdline", cmdline);
+            l.dump(refused, &[]).json
+        };
+        dump(&l, "tinyhat.nopersist", &[in_ram]);
+        // On a disk that isn't removable, mode machine uses THDATA.
+        let d = dump(&l, "tinyhat.persist=machine", &[]);
+        let want = r#"true "machine" "/a/root.sfs (deleted)""#;
+        assert_eq!(at(&d, "live mode lower"), want);
+        // THDATA not where tinyhat-persist.service has it: it isn't read.
+        l.disks = vec![mounted(l.disks.remove(0), 3, &["/mnt"])];
+        dump(&l, "tinyhat.persist=machine", &[save_file]);
+        dump(&l, "tinyhat.persist=none", &[in_ram]);
+        dump(&l, "tinyhat.persist=other", &[not_mounted]);
+        assert_eq!(at(&dump(&l, "", &[not_mounted]), "data"), "null");
+        // No THDATA at all, nor a word of where it is mounted.
+        l.disks = vec![without(l.disks.remove(0), 3)];
+        dump(&l, "", &["no_thdata|has no THDATA partition (mode stick,"]);
+        // No Tiny Hat disk to go by.
+        l.disks.clear();
+        let d = l.dump(&["no_thdata|no XFS file system labelled TINYHAT"], &[]);
+        assert!(at(&d.json, "live") == "-" && d.sources.is_empty());
+        // Two of them: that is why, not that there is none.
+        l.disks = vec![without(disk("vda"), 3), without(disk("vdb"), 3)];
+        l.dump(&["duplicate|TINYHAT (vda2, vdb2)"], &[]);
+    }
+
+    #[test]
+    fn live_warnings() {
+        // autorewritten
+        let l = Live::new();
+        l.t.file("/var/lib/pacman/db.lck", "");
+        l.dump(&[], &["pacman_locked|/var/lib/pacman/db.lck"]);
+        l.remove("/var/lib/pacman/db.lck");
+        // THDATA's size and free space are the host's, which may move: of many
+        // dumps one has both between what they were before and after it.
+        let usage = || {
+            let usage = quiet(&l.t).statvfs(DATA_AT);
+            usage.map_or([0, 0], |(size, _, free)| [size, free])
+        };
+        assert!((0..50).any(|_| {
+            let (before, d, after) = (usage(), l.dump(&[], &[]).json, usage());
+            let told = ["data/size_bytes", "data/available_bytes"].map(|k| at(&d, k).parse());
+            let told = told.map(|x| x.unwrap_or(0));
+            (0..2)
+                .all(|i| told[i].clamp(before[i].min(after[i]), before[i].max(after[i])) == told[i])
+        }));
+        // The initramfs's note is of a root that isn't on THDATA.
+        let no_root = "no_current_root|(root-1795643898)";
+        l.t.file("/run/tinyhat/persistroot", "root-9\n");
+        let d = l.dump(&[], &[no_root]);
+        let told = at(&d.json, "data/persistroot data/current_root");
+        assert_eq!(told, r#""root-9" null"#);
+        // Without it no root is the running one, whatever the squashfs's time
+        // says.
+        l.remove("/run/tinyhat/persistroot");
+        l.dump(&[], &[no_root, "upper_in_ram|/run/tinyhat/persistroot"]);
+        l.t.file("/run/tinyhat/persistroot", ROOT);
+        l.t.file(&join(BOOT_AT, ARCH_CFG), "tinyhat_arch=i686\n");
+        l.dump(&["arch|(i686)|can't be dumped live|dump --disk"], &[]);
+        // Every other file system in the generic sources is said, with one
+        // code for all.
+        let mut l = Live::new();
+        l.sources = vec![("/persist", Some("vda3")), ("/media/a", Some("vda1"))];
+        l.sources.push(("/mnt/usb", Some("sdb1")));
+        l.sources.push(("/mnt/nfs", None));
+        let usb = "other_mount|/mnt/usb (sdb1) is not in the backup tree";
+        l.dump(&[], &[usb, "-|/mnt/nfs (srv:/x) is not in"]);
+    }
+
+    /// Mounted over /persist: another disk's file system is refused before it
+    /// is read there; a tmpfs is what `covered` says, not one more file
+    /// system out of the tree.
+    #[test]
+    fn another_file_system_over_persist() {
+        // autorewritten
+        let mut l = Live::new();
+        let img = vec![0u8; 64 * 512];
+        l.t.disk("vda", "254:0", &img, 512)
+            .partition("vda", "vda3", "254:3", 3, 8, 8, &img)
+            .disk("sdb", "8:16", &img, 512)
+            .partition("sdb", "sdb1", "8:17", 1, 8, 8, &img);
+        l.sources = vec![("/persist", Some("sdb1"))];
+        let thdata = l.mounts.clone();
+        l.mounts = format!("{thdata}31 30 0:9 / /persist rw - tmpfs tmpfs rw\n");
+        l.dump(&[], &[]);
+        l.mounts = format!("{thdata}31 30 8:17 / /persist rw - ext4 /dev/sdb1 rw\n");
+        l.disks = vec![mounted(disk("vda"), 3, &[DATA_AT])];
+        let d = l.dump(&["covered|vda3 holds xfs"], &[]);
+        assert_eq!(at(&d.json, "live boot"), "true -");
+        // The tree is still its three partitions, as a live backup mounts them.
+        assert_eq!((d.sources.len(), d.devices.len()), (3, 0));
+        let boot = d.sources[1].mount.as_ref().unwrap();
+        assert_eq!(boot.options, "ro,nouuid,nodev,nosuid,noexec");
+    }
+
+    // ---- the rest of the dump ----
+
+    #[test]
+    fn the_section_and_its_refusals() {
+        // autorewritten
+        let t = Tree::new("tinyhat-refusal");
+        let none = with(disk("vda"), "partition_table/type", "gpt");
+        let disks = [none, disk("vda"), disk("vdb")];
+        assert!(offline(&quiet(&t), &disks[..1]).is_none());
+        let d = offline(&quiet(&t), &disks).unwrap();
+        let v = json("{'boot': {'kind': 'x'}}");
+        let boot = add_to_boot(v.get("boot").unwrap().clone(), Some(&d));
+        assert_eq!(at(&boot, "kind"), "\"x\"");
+        assert_eq!(boot.get("tinyhat"), Some(&d.json));
+        let v = with(v, "boot", boot);
+        assert_eq!(refusal(&v), Some(d.refusals.join("; ")));
+        assert_eq!(refusal(&with(v, "boot/tinyhat/refusals", json("[]"))), None);
+        assert_eq!(refusal(&json("{}")), None);
+        assert_eq!(add_to_boot(json("{}"), None), json("{}"));
+    }
+
+    #[test]
+    fn tinyhat_by_its_marks() {
+        let persist = "/usr/lib/tinyhat/persist";
+        for (mark, want) in [(persist, true), (BOOTDEV, true), (PERSISTROOT, false)] {
+            let t = Tree::new("tinyhat-marks");
+            t.file(mark, "");
+            assert_eq!(looks_like_tinyhat(&quiet(&t)), want, "{mark}");
+        }
     }
 }

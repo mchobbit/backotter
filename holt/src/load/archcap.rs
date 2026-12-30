@@ -3,11 +3,12 @@
 //! default; with it, every archiver bko-holt runs uses at most N CPUs, so
 //! that a restore fits a machine with little RAM.  rustic-bko's restore
 //! peaked at 660 MiB with 2 CPUs and 982 MiB with 8 (rescue-ram.md,
-//! measured 2026-12-14/15).
+//! measured 2026-12-14/15).  The cap changes how fast the archiver goes,
+//! never what it writes.
 //!
 //! What each archiver honours, read in the forks (2026-12-15):
 //!
-//! - rustic-bko (rustic_core 0.14.0+backotter.8): the restore's reader
+//! - rustic-bko (`rustic_core` 0.14.0+backotter.8): the restore's reader
 //!   pool is `available_parallelism()` x 4, at most 20 threads
 //!   (`commands/restore.rs`, `READER_THREADS_PER_CPU`); the backup's
 //!   `pariter` maps take `num_cpus`.  Both count the CPUs in the process's
@@ -18,13 +19,15 @@
 //!   count on Linux).  Its restore's workers are the backend's connections
 //!   (`-o local.connections`, 2 by default), left as they are.
 //!
-//! So a capped step runs with `BKO_ARCHIVER_THREADS=N`, `GOMAXPROCS=N` and
-//! `RAYON_NUM_THREADS=N` in its environment (the plan shows them), and on
-//! Linux the step's process is pinned, between fork and exec, to the first
-//! N CPUs of the mask bko-holt has (`pin`): what the archiver, and an
-//! `sh -c` around it, inherit.  rustic-bko's restore then has 4 x N
-//! readers.  Elsewhere (FreeBSD, illumos) the variables alone.  The cap
-//! changes how fast the archiver goes, never what it writes.
+//! So a capped step gets both:
+//!
+//! - `BKO_ARCHIVER_THREADS=N`, `GOMAXPROCS=N` and `RAYON_NUM_THREADS=N` in
+//!   its environment (`env`; the plan shows them);
+//! - on Linux, its process pinned, between fork and exec, to the first N
+//!   CPUs of the mask bko-holt has (`pin`), which the archiver, and an
+//!   `sh -c` around it, inherit.  rustic-bko's restore then has 4 x N
+//!   readers, at most 20.  Elsewhere (FreeBSD, illumos) there are the
+//!   variables alone.
 //!
 //! Where it comes from: load's `--archiver-threads N`, else the variable
 //! `BKO_ARCHIVER_THREADS` in bko-holt's own environment (`from_env`), so a
@@ -41,6 +44,7 @@
 //! affinity mask only, not these variables, so a script caps it by
 //! pinning (`taskset -c 0-$((N-1))`).
 
+use std::ffi::OsStr;
 use std::process::Command;
 
 /// The variable that names the cap, in bko-holt's environment and in each
@@ -54,9 +58,12 @@ pub const MAX: u32 = 1024;
 /// A cap as given (`--archiver-threads V`, `BKO_ARCHIVER_THREADS=V`): a
 /// whole number of CPUs from 1 to `MAX`, or 0 for none.
 pub fn parse(v: &str) -> Result<Option<u32>, String> {
-    match v.parse::<u32>() {
+    // autorewritten
+    match v.parse() {
         Ok(0) => Ok(None),
-        Ok(n) if n <= MAX && v.bytes().all(|b| b.is_ascii_digit()) => Ok(Some(n)),
+        // u32's own parse takes a leading plus; a cap may have none (but
+        // "+0" passes, as 0).
+        Ok(n @ 1..=MAX) if !v.starts_with('+') => Ok(Some(n)),
         _ => Err(format!(
             "{v:?}: give the archiver's threads as a whole number from 1 to {MAX} (0: no cap)"
         )),
@@ -64,15 +71,12 @@ pub fn parse(v: &str) -> Result<Option<u32>, String> {
 }
 
 /// The cap VALUE (`BKO_ARCHIVER_THREADS`'s) names: unset or empty, none.
-pub fn from_value(value: Option<&std::ffi::OsStr>) -> Result<Option<u32>, String> {
-    match value {
-        None => Ok(None),
-        Some(v) if v.is_empty() => Ok(None),
-        Some(v) => match v.to_str() {
-            Some(s) => parse(s).map_err(|e| format!("{ENV}={e}")),
-            None => Err(format!("{ENV}: not a number")),
-        },
-    }
+pub fn from_value(value: Option<&OsStr>) -> Result<Option<u32>, String> {
+    let Some(v) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let v = v.to_str().ok_or_else(|| format!("{ENV}: not a number"))?;
+    parse(v).map_err(|e| format!("{ENV}={e}"))
 }
 
 /// The cap bko-holt's environment names (`from_value`).  Tests never read

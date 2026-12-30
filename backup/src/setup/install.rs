@@ -160,14 +160,14 @@ fn read_checked(src: &Source, running: &[u8]) -> Result<Vec<(String, Vec<u8>, St
     Ok(out)
 }
 
-/// The nearest of P and the folders above it that is there.
+/// The nearest of P and the folders above it that is there (none: the
+/// last of them).
 fn nearest(p: &Path) -> &Path {
     let mut at = p;
-    while std::fs::symlink_metadata(at).is_err() {
-        match at.parent() {
-            Some(up) => at = up,
-            None => break,
-        }
+    while std::fs::symlink_metadata(at).is_err()
+        && let Some(up) = at.parent()
+    {
+        at = up;
     }
     at
 }
@@ -176,8 +176,8 @@ fn nearest(p: &Path) -> &Path {
 /// nearest folder above it that is there, and every folder above that,
 /// belongs to root (or this user) and no one else can write it
 /// (`bundle::verify`'s rule).  (`bin` isn't asked: `commit` makes no link
-/// in an open one.)  And `SBIN/bko-backup` is a link or isn't
-/// there.  Checked before anything is written: a group that could write
+/// in an open one.)  And `SBIN/bko-backup` is a link or isn't there.
+/// Checked before anything is written: a group that could write
 /// /usr/local/sbin could replace the link root runs, and the bundle there
 /// now stays when the new one's link can't be made.
 ///
@@ -185,20 +185,27 @@ fn nearest(p: &Path) -> &Path {
 ///
 /// Exit 1, naming the folder or the file and what to do.
 pub fn check_places(dest: &Path, links: Option<&Links>) -> Result<(), Stop> {
-    for p in std::iter::once(dest).chain(links.map(|l| l.sbin.as_path())) {
+    // autorewritten
+    let closed = |p: &Path| {
         bundle::closed_dir(nearest(p)).map_err(|e| {
             fail(format!(
                 "{e}: the bundle can't be installed there safely (chmod go-w, chown root, then run this again)"
             ))
-        })?;
-    }
-    match links.map(|l| l.sbin.join(BACKUP)) {
-        Some(at) if occupied(&at)? => Err(fail(format!(
+        })
+    };
+    closed(dest)?;
+    let Some(Links { sbin, .. }) = links else {
+        return Ok(());
+    };
+    closed(sbin)?;
+    let at = sbin.join(BACKUP);
+    if occupied(&at)? {
+        return Err(fail(format!(
             "{} is there and isn't a link to the bundle's: move it away, then run this again",
             at.display()
-        ))),
-        _ => Ok(()),
+        )));
     }
+    Ok(())
 }
 
 /// DEST is about to be replaced and removed: it must hold nothing but a
@@ -208,27 +215,28 @@ pub fn check_places(dest: &Path, links: Option<&Links>) -> Result<(), Stop> {
 ///
 /// Exit 3, naming (some of) the others; exit 1: it can't be read.
 fn only_ours(dest: &Path) -> Result<(), Stop> {
+    // autorewritten
+    const SHOWN: usize = 5;
     let cant = |e: std::io::Error| fail(format!("{}: {e}", dest.display()));
-    let mut others = Vec::new();
-    match std::fs::read_dir(dest) {
-        Ok(dir) => {
-            for e in dir {
-                let name = e.map_err(cant)?.file_name();
-                let ours = |n: &str| name == *n;
-                if !FILES.into_iter().chain([SUMS, GET]).any(ours) {
-                    others.push(name.to_string_lossy().into_owned());
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    let entries = match std::fs::read_dir(dest) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(cant(e)),
+    };
+    let mut others = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(cant)?.file_name();
+        let mut ours = FILES.into_iter().chain([SUMS, GET]);
+        if !ours.any(|n| name == n) {
+            others.push(name.to_string_lossy().into_owned());
+        }
     }
     if others.is_empty() {
         return Ok(());
     }
     others.sort();
-    if others.len() > 5 {
-        others.truncate(5);
+    if others.len() > SHOWN {
+        others.truncate(SHOWN);
         others.push("...".into());
     }
     Err(Stop::new(
@@ -245,7 +253,7 @@ fn only_ours(dest: &Path) -> Result<(), Stop> {
 /// Whether something that isn't a link is at AT: not ours.
 fn occupied(at: &Path) -> Result<bool, Stop> {
     match std::fs::symlink_metadata(at) {
-        Ok(m) => Ok(!m.file_type().is_symlink()),
+        Ok(m) => Ok(!m.is_symlink()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(fail(format!("{}: {e}", at.display()))),
     }

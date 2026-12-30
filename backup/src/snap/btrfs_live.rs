@@ -28,7 +28,7 @@
 //! run's sweep (sweep.rs), which knows them by these names.
 
 use super::Taken;
-use super::btrfs::{FsPlan, Subvol, TOP_ID};
+use super::btrfs::{Bind, FsPlan, Subvol, TOP_ID};
 use crate::ns::sys;
 use crate::sweep::BTRFS_DIR;
 use crate::tree::View;
@@ -384,90 +384,103 @@ impl Made {
     ///
     /// Why a step failed.
     pub fn views(&mut self, p: &FsPlan, taken: &mut Taken) -> Result<(), String> {
-        let shown = format!("btrfs {}", p.uuid);
-        let fail = |e: String| format!("{shown}: {e}");
-        let Some(i) = self.fss.iter().position(|f| f.uuid == p.uuid && !f.viewed) else {
-            return Err(fail("its snapshots weren't made".into()));
+        self.make_views(p, taken)
+            .map_err(|e| format!("btrfs {}: {e}", p.uuid))
+    }
+
+    fn make_views(&mut self, p: &FsPlan, taken: &mut Taken) -> Result<(), String> {
+        // autorewritten
+        use std::collections::btree_map::{BTreeMap, Entry};
+        let fs = self
+            .fss
+            .iter_mut()
+            .find(|f| f.uuid == p.uuid && !f.viewed)
+            .ok_or("its snapshots weren't made")?;
+        fs.viewed = true;
+        let (Some(top), Some(stamp_dir)) = (&fs.top, &fs.stamp_dir) else {
+            return Err("its top level isn't held".into());
         };
-        self.fss[i].viewed = true;
-        let (Some(top), Some(stamp_dir)) = (
-            self.fss[i].top.as_ref().and_then(|f| f.try_clone().ok()),
-            self.fss[i]
-                .stamp_dir
-                .as_ref()
-                .and_then(|f| f.try_clone().ok()),
-        ) else {
-            return Err(fail("its top level isn't held".into()));
-        };
-        let stamp = self.fss[i].stamp.clone();
-        // 5. The views: one per subvolume, shared by its binds.
-        let mut views: std::collections::BTreeMap<(u64, bool), View> =
-            std::collections::BTreeMap::new();
+        // One per subvolume, shared by its binds.
+        let mut views = BTreeMap::new();
         for b in &p.binds {
+            // An entry read live is bound from its own mount.
             if b.entry && !b.snapshot {
                 continue;
             }
-            let v = if let Some(v) = views.get(&(b.id, b.snapshot)) {
-                v.clone()
-            } else {
-                let (from, root) = if b.snapshot {
-                    let f = open_in(&stamp_dir, &b.id.to_string())
-                        .map_err(|e| fail(e.to_string()))?
-                        .ok_or_else(|| fail(format!("its snapshot of {} isn't there", b.id)))?;
-                    (f, format!("/{BTRFS_DIR}/{stamp}/{}", b.id))
-                } else {
-                    (
-                        subvolume(&top, &b.subvol, b.id).map_err(fail)?,
-                        format!("/{}", b.subvol),
-                    )
-                };
-                let at = format!("{VIEW_DIR}/{}", self.views.len());
-                make_dir_700(Path::new(&at)).map_err(fail)?;
-                sys::mount(Some(&fd_path(&from)), &at, None, sys::MS_BIND, None)
-                    .map_err(|e| fail(format!("{at}: {e}")))?;
-                self.views.push(at.clone());
-                sys::mount(
-                    None,
-                    &at,
-                    None,
-                    sys::MS_REMOUNT
-                        | sys::MS_BIND
-                        | sys::MS_RDONLY
-                        | sys::MS_NOSUID
-                        | sys::MS_NODEV
-                        | sys::MS_NOEXEC,
-                    None,
-                )
-                .map_err(|e| fail(format!("{at} can't be made read-only: {e}")))?;
-                sys::mount(None, &at, None, sys::MS_PRIVATE, None)
-                    .map_err(|e| fail(format!("{at} can't be made private: {e}")))?;
-                match mount_at(&at).map_err(fail)? {
-                    Some(m)
-                        if m.fstype == "btrfs"
-                            && m.root == root
-                            && m.options.split(',').any(|o| o == "ro") => {}
-                    m => {
-                        return Err(fail(format!("{at}: the view of {root} is {m:?}")));
-                    }
+            let view = match views.entry((b.id, b.snapshot)) {
+                Entry::Occupied(made) => made.into_mut(),
+                Entry::Vacant(missing) => {
+                    let (from, root) = bind_source(top, stamp_dir, &fs.stamp, b)?;
+                    let at = bind_view(&mut self.views, &from, &root)?;
+                    missing.insert(View {
+                        at,
+                        root,
+                        snapshot: b.snapshot,
+                        unmounted: false,
+                    })
                 }
-                let v = View {
-                    at,
-                    root,
-                    snapshot: b.snapshot,
-                    unmounted: false,
-                };
-                views.insert((b.id, b.snapshot), v.clone());
-                v
             };
             if b.entry {
-                taken.entries.insert(b.path.clone(), v);
+                taken.entries.insert(b.path.clone(), view.clone());
             } else {
-                taken.nested.push((b.path.clone(), v));
+                taken.nested.push((b.path.clone(), view.clone()));
             }
         }
         Ok(())
     }
+}
 
+/// What B is to show, and its path from the top level: the subvolume's
+/// snapshot in `STAMP_DIR` (the run STAMP's), or itself, live, under TOP.
+fn bind_source(
+    top: &File,
+    stamp_dir: &File,
+    stamp: &str,
+    b: &Bind,
+) -> Result<(File, String), String> {
+    // autorewritten
+    if !b.snapshot {
+        let live = subvolume(top, &b.subvol, b.id)?;
+        return Ok((live, format!("/{}", b.subvol)));
+    }
+    let snap = open_in(stamp_dir, &b.id.to_string())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("its snapshot of {} isn't there", b.id))?;
+    Ok((snap, format!("/{BTRFS_DIR}/{stamp}/{}", b.id)))
+}
+
+/// The next view, noted in VIEWS once it is mounted: the subvolume FROM
+/// holds, ROOT in its file system, bound read-only and private.  Returns
+/// its place.
+fn bind_view(views: &mut Vec<String>, from: &File, root: &str) -> Result<String, String> {
+    // autorewritten
+    let at = format!("{VIEW_DIR}/{}", views.len());
+    make_dir_700(Path::new(&at))?;
+    sys::mount(Some(&fd_path(from)), &at, None, sys::MS_BIND, None)
+        .map_err(|e| format!("{at}: {e}"))?;
+    views.push(at.clone());
+    // A second call: a new bind mount ignores these flags.
+    let restrict = sys::MS_REMOUNT
+        | sys::MS_BIND
+        | sys::MS_RDONLY
+        | sys::MS_NOSUID
+        | sys::MS_NODEV
+        | sys::MS_NOEXEC;
+    sys::mount(None, &at, None, restrict, None)
+        .map_err(|e| format!("{at} can't be made read-only: {e}"))?;
+    sys::mount(None, &at, None, sys::MS_PRIVATE, None)
+        .map_err(|e| format!("{at} can't be made private: {e}"))?;
+    match mount_at(&at)? {
+        Some(m)
+            if m.fstype == "btrfs" && m.root == root && m.options.split(',').any(|o| o == "ro") =>
+        {
+            Ok(at)
+        }
+        m => Err(format!("{at}: the view of {root} is {m:?}")),
+    }
+}
+
+impl Made {
     /// Everything taken away (the tree released first: nothing may hold a
     /// view); what is said.  Again: nothing.
     pub fn release(&mut self) -> Vec<String> {

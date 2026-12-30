@@ -1913,6 +1913,10 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
   bko-holt's dump, which judge.py can't be (two dumps that lose a value
   the same way agree).  R11's is probe/zfs-r11-probe.sh, judged by
   `cmp-rig.py r11`.
+- `HT_BSD_HOOK=FILE` (ht1-bsd.sh; with `HT_NO_T2_ROW=1`, a plain run): bash
+  of the test's own, read before the first phase, so that it can wrap the
+  driver's functions: change the source before its dump, mount it as it was
+  mounted.  testvm/freebsd-covered-mount/hook.sh is the one there is.
 - `HT_PROBE_KEY=1` (with `HT_PROBE`, a guest with a passphrase): the
   passphrase is in the guest's /run/ht-probe-pass, root's alone and in RAM,
   while the probe runs, sent over ssh's standard input and removed after it.

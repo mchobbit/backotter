@@ -1,25 +1,26 @@
 //! A disk whose partition table load can't make: the partition stage would
-//! wipe every target, then stop at it.  The plan refuses the layout instead,
-//! `dump` warns, and `--leave-out-disk` leaves the disk out
+//! wipe every target, then stop at that one.  So the plan refuses the layout,
+//! `dump` warns of it, and `--leave-out-disk` leaves the disk out
 //! (`Layout::leave_out_disks`) where the system doesn't need it.
 //!
-//! On Linux an MBR with no partition: sfdisk writes the table but no boot
-//! code, and without either there is no table to read back
-//! (`parttable::read_table`).  The other systems' `write-table` writes the
-//! boot code with it, and such a dump always has some.
+//! Such a table is:
+//!   - on Linux, an MBR with no partition: sfdisk writes the table but no
+//!     boot code, and without either there is no table to read back
+//!     (`parttable::read_table`).  The other systems' `write-table` writes the
+//!     boot code with it, and such a dump always has some.
+//!   - everywhere, one with a partition from sector 0, as the kernel shows for
+//!     the MBR that `mkfs.vfat -I` puts in a FAT on the whole disk, and for an
+//!     ISO image written to a disk: sfdisk and `write-table` refuse it.
+//!   - on the other systems, one with an extended partition: `write-table`
+//!     makes none.
+//!   - there too, one with a partition past the target's end, as a disk copied
+//!     to a smaller one has (`misfit`).
 //!
-//! Everywhere a partition from sector 0, as the kernel shows for the MBR
-//! `mkfs.vfat -I` puts in a FAT on the whole disk, and for an ISO image
-//! written to a disk: sfdisk and `write-table` refuse it.
+//! The plan refuses the last two only where this run writes the table: one
+//! that is on the target already stays.
 //!
-//! On the other systems an extended partition: `write-table` makes none.
-//! Nor a partition past the target's end, as a disk copied to a smaller one
-//! has (`misfit`).  The plan refuses these two only where this run writes
-//! the table; one that is on the target already stays.
-//!
-//! And a volume group with a PV on no device of the dump (`lost_pvs`), as
-//! one is on a disk that keeps an older GPT: assemble would stop at its
-//! pvcreate.
+//! And a volume group with a PV on no device of the dump (`lost_pvs`), as one
+//! is on a disk that keeps an older GPT: assemble would stop at its pvcreate.
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
@@ -28,13 +29,16 @@ use super::writetable;
 use crate::json::Value;
 use crate::other::Family;
 use crate::report::human;
+use crate::{rawpart, wholedisk};
 
-fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
+/// The text KEY of V, if it has one.
+fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get_str(key)
 }
 
+/// The list at PATH in V, empty where there is none.
 fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
-    v.at(path).and_then(Value::as_array).map_or(&[], |a| a)
+    v.arr_at(path)
 }
 
 /// Why load can't make the table of the disk D of V, if it can't.
@@ -42,12 +46,22 @@ pub(crate) fn why(v: &Value, d: &Value) -> Option<String> {
     never(v, d).or_else(|| extended(v, d))
 }
 
+/// Whether `write-table` would write the table of the disk D of V: another
+/// system's, and of a disk that load makes a table on.
+fn by_write_table(v: &Value, d: &Value) -> bool {
+    Family::of_layout(v).is_some() && !rawpart::unmapped_kind(d)
+}
+
 /// `why`, for an extended partition on a disk of another system.
 fn extended(v: &Value, d: &Value) -> Option<String> {
-    Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
-    let is = |p: &Value, k: &str| p.get(k).and_then(Value::as_bool) == Some(true);
-    let mut parts = arr(d, &["partitions"]).iter();
-    let p = parts.find(|p| is(p, "extended") || is(p, "logical"))?;
+    // autorewritten
+    if !by_write_table(v, d) {
+        return None;
+    }
+    let is = |p: &Value, key: &str| p.get_bool(key) == Some(true);
+    let p = arr(d, &["partitions"])
+        .iter()
+        .find(|p| is(p, "extended") || is(p, "logical"))?;
     Some(format!(
         "its partition {} is an extended one, which load makes for Linux systems only",
         s(p, "name").unwrap_or_default()
@@ -59,28 +73,32 @@ const NO_EXTENDED: &str = "move what its logical partitions hold to primary ones
 
 /// `why`, for the tables the plan refuses whatever this run does.
 fn never(v: &Value, d: &Value) -> Option<String> {
-    let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str)?;
-    if crate::rawpart::unmapped_kind(d) || crate::wholedisk::marked_fat(d) {
+    // autorewritten
+    let table = d.str_at(&["partition_table", "type"])?;
+    // (A disk that is a FAT itself is made as one: `wholedisk::fat_layout`.)
+    if rawpart::unmapped_kind(d) || wholedisk::marked_fat(d) {
         return None;
     }
     let parts = arr(d, &["partitions"]);
-    let at_0 = |p: &&Value| {
-        let n = |k: &str| p.get_u64_lenient(k);
-        n("start_lba").or_else(|| n("start_bytes")) == Some(0)
-    };
-    if let Some(p) = parts.iter().find(at_0) {
+    if let Some(p) = parts.iter().find(|p| starts_at_0(p)) {
         return Some(format!(
             "its partition {} starts at sector 0, over the table itself (a filesystem or an ISO image on the whole disk)",
             s(p, "name").unwrap_or_default()
         ));
     }
-    (matches!(kind, "dos" | "mbr")
-        && parts.is_empty()
-        && Family::of_layout(v).is_none()
-        && crate::wholedisk::code_sector(d).is_none())
-    .then(|| {
+    let empty_mbr = matches!(table, "dos" | "mbr") && parts.is_empty();
+    // (With boot code alone in the dump, load writes the sector itself.)
+    let unreadable = Family::of_layout(v).is_none() && wholedisk::code_sector(d).is_none();
+    (empty_mbr && unreadable).then(|| {
         "its table in the dump is an MBR with no partition (a filesystem or RAID member on the whole disk, or a table that is damaged or wiped)".to_string()
     })
+}
+
+/// Whether the partition P starts at sector 0: by its sector, or by its byte
+/// where the dump has no sector.
+fn starts_at_0(p: &Value) -> bool {
+    let start = p.get_u64_lenient("start_lba");
+    start.or_else(|| p.get_u64_lenient("start_bytes")) == Some(0)
 }
 
 /// The way out for the disk D whose table is an MBR with no partition and
@@ -89,53 +107,46 @@ fn never(v: &Value, d: &Value) -> Option<String> {
 /// the dump and the restore after are whole).  Not for a disk with a boot
 /// loader there, which that signature starts.
 fn clear_mbr(d: &Value) -> Option<String> {
-    let c = d.get("content")?;
-    let loader = d.at(&["boot_code", "kind"]).and_then(Value::as_str);
-    let member = s(c, "type") == Some("linux_raid_member")
-        && ["metadata", "version"]
-            .iter()
-            .any(|k| s(c, k) == Some("1.2"));
+    // autorewritten
+    let content = d.get("content")?;
     let n = s(d, "name")?;
-    (member
-        && arr(d, &["partitions"]).is_empty()
-        && loader.is_none_or(|k| matches!(k, "none" | "unknown")))
-    .then(|| {
+    let is_1_2 = |key: &str| s(content, key) == Some("1.2");
+    let member = s(content, "type") == Some("linux_raid_member")
+        && (is_1_2("metadata") || is_1_2("version"));
+    let no_loader = matches!(
+        d.str_at(&["boot_code", "kind"]),
+        None | Some("none" | "unknown")
+    );
+    (member && no_loader && arr(d, &["partitions"]).is_empty()).then(|| {
         format!(
             "clear that table on the source, which the array doesn't use, on each member that has one (`wipefs /dev/{n}` lists what is on the disk; `wipefs -b -f -o 0x1fe /dev/{n}`, the offset it lists for dos and only that line, clears it with the array running and keeps a copy of it in root's home)"
         )
     })
 }
 
+/// More than a GPT's backup takes, after the last partition.
+const GPT_BACKUP: u64 = 1 << 20;
+
 /// Why `write-table` can't put the table of the disk D of V on a disk of
 /// SIZE bytes, for another reason than `why`, and what to do then.
 pub(crate) fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
-    Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
-    let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str);
-    kind.filter(|k| matches!(*k, "gpt" | "dos" | "mbr"))?;
-    let e = writetable::check(d, size).err()?;
-    let end = |p: &Value| {
-        let start = p.get_u64_lenient("start_lba")?;
-        let end = start.checked_add(p.get_u64_lenient("sectors")?)?;
-        end.checked_mul(writetable::sector_size(d))
+    // autorewritten
+    let table = d.str_at(&["partition_table", "type"])?;
+    if !by_write_table(v, d) || !matches!(table, "gpt" | "dos" | "mbr") {
+        return None;
+    }
+    let refusal = writetable::check(d, size).err()?;
+    let Some(enough) = bigger_that_fits(d, size) else {
+        let way = "correct that table on the source, then dump and back up again";
+        return Some((refusal, way.to_string()));
     };
-    let parts = arr(d, &["partitions"]);
-    let last = parts.iter().filter_map(end).max().unwrap_or(0);
-    // (A GPT's backup, after the last partition, takes less than 1 MiB.)
-    let mut sizes = [last, last.saturating_add(1 << 20)].into_iter();
-    let fits = |n: &u64| *n > size && writetable::check(d, *n).is_ok();
-    let Some(n) = sizes.find(fits) else {
-        return Some((
-            e,
-            "correct that table on the source, then dump and back up again".to_string(),
-        ));
-    };
-    let past: Vec<&str> = parts
+    let past: Vec<&str> = arr(d, &["partitions"])
         .iter()
-        .filter(|p| end(p).is_some_and(|end| end > size))
+        .filter(|p| end_on(d, p).is_some_and(|end| end > size))
         .filter_map(|p| s(p, "name"))
         .collect();
     let why = if past.is_empty() {
-        e
+        refusal
     } else {
         format!(
             "its partitions go past the end of a disk of {} ({})",
@@ -143,13 +154,29 @@ pub(crate) fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)
             past.join(", ")
         )
     };
-    Some((
-        why,
-        format!(
-            "use a disk of at least {} ({n} bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again",
-            human(n)
-        ),
-    ))
+    let way = format!(
+        "use a disk of at least {} ({enough} bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again",
+        human(enough)
+    );
+    Some((why, way))
+}
+
+/// A size over SIZE that `write-table` takes the table of the disk D on:
+/// the end of its last partition, or `GPT_BACKUP` more.  None: more room is
+/// no help.
+fn bigger_that_fits(d: &Value, size: u64) -> Option<u64> {
+    let ends = arr(d, &["partitions"]).iter().filter_map(|p| end_on(d, p));
+    let last = ends.max().unwrap_or(0);
+    [last, last.saturating_add(GPT_BACKUP)]
+        .into_iter()
+        .find(|&n| n > size && writetable::check(d, n).is_ok())
+}
+
+/// The byte of the disk D that its partition P ends before.
+fn end_on(d: &Value, p: &Value) -> Option<u64> {
+    let start = p.get_u64_lenient("start_lba")?;
+    let end = start.checked_add(p.get_u64_lenient("sectors")?)?;
+    end.checked_mul(writetable::sector_size(d))
 }
 
 /// The name of a device, without its /dev/, that E of a dump's list was given
@@ -402,11 +429,7 @@ pub(crate) const NEWER: &str = "; an older bko-holt made this dump, and one as n
 
 /// `NEWER`, where an older bko-holt made the dump V (its `tool.features`).
 pub(crate) fn newer(v: &Value) -> &'static str {
-    if crate::wholedisk::older(v) {
-        NEWER
-    } else {
-        ""
-    }
+    if wholedisk::older(v) { NEWER } else { "" }
 }
 
 /// Whether a dump made now may have what is on D, whose table load can't

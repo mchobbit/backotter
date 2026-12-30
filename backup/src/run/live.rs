@@ -16,6 +16,7 @@ use crate::store::Machine;
 use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
 use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
 use bko_holt::json::{Obj, Value};
+use bko_holt::mounts::Mount;
 use bko_holt::sys::Sys;
 use std::os::raw::c_int;
 use std::os::unix::fs::MetadataExt;
@@ -202,19 +203,25 @@ pub const TARGET_DIR: &str = "/run/bko-backup/target";
 /// while the run uses it) and the folder there on the drive (`on_drive`).
 /// None: the run mounts the drive itself instead.
 pub fn mounted_at(
-    table: &[bko_holt::mounts::Mount],
+    table: &[Mount],
     dev: &str,
     rdev: (u32, u32),
-    usable: &dyn Fn(&bko_holt::mounts::Mount) -> bool,
+    usable: &dyn Fn(&Mount) -> bool,
 ) -> Option<(String, bool)> {
+    // autorewritten
     let devno = format!("{}:{}", rdev.0, rdev.1);
-    table
-        .iter()
-        .filter(|m| m.root == "/" && (m.devno == devno || (m.source == dev && m.fstype == "btrfs")))
-        .filter(|m| !m.target.starts_with(ns::RUN_DIR) || m.target == TARGET_DIR)
-        .filter(|m| !bko_holt::mounts::hidden(table, m))
-        .find(|m| m.target == TARGET_DIR || usable(m))
-        .map(|m| (m.target.clone(), m.options.split(',').any(|o| o == "rw")))
+    let the_drive = |m: &Mount| m.devno == devno || (m.fstype == "btrfs" && m.source == dev);
+    // Of the mounts in the run's own folder, only the target's, which needs
+    // no look.
+    let ours = |m: &Mount| m.target == TARGET_DIR;
+    let other = |m: &Mount| !m.target.starts_with(ns::RUN_DIR) && usable(m);
+    let m = table.iter().find(|m| {
+        m.root == "/"
+            && the_drive(m)
+            && !bko_holt::mounts::hidden(table, m)
+            && (ours(m) || other(m))
+    })?;
+    Some((m.target.clone(), m.options.split(',').any(|o| o == "rw")))
 }
 
 /// Whether the folder at M's mount point, opened now, is on the device
@@ -222,7 +229,7 @@ pub fn mounted_at(
 /// written to another file system.  A btrfs's folders have anonymous
 /// numbers of their own, a bcachefs's that of any of its disks: for these
 /// the mount table alone tells.
-fn on_drive(m: &bko_holt::mounts::Mount, rdev: u64) -> bool {
+fn on_drive(m: &Mount, rdev: u64) -> bool {
     matches!(m.fstype.as_str(), "btrfs" | "bcachefs")
         || std::fs::metadata(&m.target).is_ok_and(|f| f.dev() == rdev)
 }
@@ -233,28 +240,67 @@ fn on_drive(m: &bko_holt::mounts::Mount, rdev: u64) -> bool {
 /// again by the run, in its namespace.)  False too for a mount point that
 /// isn't UTF-8: AT, from the mount table, is another path (`exact`).
 pub fn closed_above(at: &Path) -> bool {
-    if !crate::tree::exact(&at.to_string_lossy()) {
-        return false;
-    }
-    let mut p = at.parent();
-    while let Some(d) = p {
-        let Ok(m) = std::fs::symlink_metadata(d) else {
-            return false;
-        };
-        if !m.is_dir() || m.uid() != 0 || m.mode() & 0o022 != 0 {
-            return false;
-        }
-        p = d.parent();
-    }
-    true
+    let closed = |d: &Path| {
+        std::fs::symlink_metadata(d)
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    };
+    crate::tree::exact(&at.to_string_lossy()) && at.ancestors().skip(1).all(closed)
 }
 
+/// The major number in DEV, a device number as stat(2) gives it.
 fn major(dev: u64) -> u32 {
     u32::try_from(((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)).unwrap_or(u32::MAX)
 }
 
+/// The minor number in DEV, as `major`.
 fn minor(dev: u64) -> u32 {
     u32::try_from(((dev >> 12) & 0xffff_ff00) | (dev & 0xff)).unwrap_or(u32::MAX)
+}
+
+/// This thread's mounts now, in the run's namespace.
+fn mounts_now() -> std::io::Result<Vec<Mount>> {
+    let info = ns::read_lossy("/proc/thread-self/mountinfo")?;
+    Ok(bko_holt::mounts::parse_mountinfo(&info))
+}
+
+/// `mounts_now` for `mount_target`, which can't go on without them.
+fn mounts_or_stop() -> Result<Vec<Mount>, Stop> {
+    mounts_now().map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))
+}
+
+/// Mounts DEV, whose node's number is RDEV, at `TARGET_DIR`, and checks
+/// that the folder there is on it.  DRY: read-only.
+fn mount_at_target_dir(dev: &str, rdev: u64, dry: bool) -> Result<(), Stop> {
+    // autorewritten
+    let failed = |e: String| Stop::new(Exit::Failed, "target", e);
+    let not_mounted = |why: String| Stop::new(Exit::Failed, "target_mount_failed", why);
+    crate::state::ensure_dir(Path::new(TARGET_DIR)).map_err(failed)?;
+    let opts = if dry {
+        "ro,nosuid,nodev,noexec"
+    } else {
+        "nosuid,nodev,noexec"
+    };
+    let o = tool::system(
+        "mount",
+        &["-o", opts, "--", dev, TARGET_DIR],
+        Duration::from_secs(300),
+    )
+    .map_err(failed)?;
+    if !o.ok() {
+        let shown = tool::shown("mount", &["-o", opts, dev, TARGET_DIR]);
+        return Err(not_mounted(o.why(&shown)));
+    }
+    // The last there is the one on top.
+    let own = mounts_or_stop()?
+        .into_iter()
+        .rfind(|m| m.target == TARGET_DIR);
+    if own.is_some_and(|m| on_drive(&m, rdev)) {
+        Ok(())
+    } else {
+        Err(not_mounted(format!(
+            "{dev} was mounted at {TARGET_DIR}, but the folder there isn't on it"
+        )))
+    }
 }
 
 impl Host for System {
@@ -370,6 +416,8 @@ impl Host for System {
         dry: bool,
         say: &mut dyn FnMut(&str),
     ) -> Result<Option<PathBuf>, Stop> {
+        // autorewritten
+        // A name in by-uuid, no path out of it.
         if uuid.is_empty() || uuid.contains('/') || uuid.starts_with('.') {
             return Err(Stop::new(
                 Exit::Usage,
@@ -377,84 +425,49 @@ impl Host for System {
                 format!("config.json's target UUID {uuid:?}"),
             ));
         }
-        let link = Path::new("/dev/disk/by-uuid").join(uuid);
-        let Ok(dev) = std::fs::canonicalize(&link) else {
+        let Ok(node) = std::fs::canonicalize(Path::new("/dev/disk/by-uuid").join(uuid)) else {
             return Ok(None);
         };
-        let Ok(m) = std::fs::metadata(&dev) else {
+        let Ok(meta) = std::fs::metadata(&node) else {
             return Ok(None);
         };
-        let dev_s = dev.display().to_string();
-        let mounts = || {
-            ns::read_lossy("/proc/thread-self/mountinfo")
-                .map(|t| bko_holt::mounts::parse_mountinfo(&t))
-                .map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))
-        };
-        let table = mounts()?;
-        let usable = |t: &bko_holt::mounts::Mount| {
-            closed_above(Path::new(&t.target)) && on_drive(t, m.rdev())
-        };
-        if let Some((at, rw)) =
-            mounted_at(&table, &dev_s, (major(m.rdev()), minor(m.rdev())), &usable)
-        {
-            if !rw && !dry {
+        let (dev, rdev) = (node.display().to_string(), meta.rdev());
+        let usable = |m: &Mount| closed_above(Path::new(&m.target)) && on_drive(m, rdev);
+        let number = (major(rdev), minor(rdev));
+        let at = match mounted_at(&mounts_or_stop()?, &dev, number, &usable) {
+            Some((at, false)) if !dry => {
                 return Err(Stop::new(
                     Exit::Failed,
                     "target_read_only",
-                    format!("the backup drive ({dev_s}) is mounted read-only at {at}"),
+                    format!("the backup drive ({dev}) is mounted read-only at {at}"),
                 ));
             }
-            say(&format!("the backup drive {dev_s} is mounted at {at}"));
-            self.target = Some(PathBuf::from(&at));
-            return Ok(Some(PathBuf::from(at)));
-        }
-        crate::state::ensure_dir(Path::new(TARGET_DIR))
-            .map_err(|e| Stop::new(Exit::Failed, "target", e))?;
-        let opts = if dry {
-            "ro,nosuid,nodev,noexec"
-        } else {
-            "nosuid,nodev,noexec"
+            Some((at, _)) => {
+                say(&format!("the backup drive {dev} is mounted at {at}"));
+                PathBuf::from(at)
+            }
+            None => {
+                mount_at_target_dir(&dev, rdev, dry)?;
+                say(&format!(
+                    "the backup drive {dev} mounted at {TARGET_DIR} (in this run's namespace only)"
+                ));
+                PathBuf::from(TARGET_DIR)
+            }
         };
-        let o = tool::system(
-            "mount",
-            &["-o", opts, "--", &dev_s, TARGET_DIR],
-            Duration::from_secs(300),
-        )
-        .map_err(|e| Stop::new(Exit::Failed, "target", e))?;
-        if !o.ok() {
-            return Err(Stop::new(
-                Exit::Failed,
-                "target_mount_failed",
-                o.why(&tool::shown("mount", &["-o", opts, &dev_s, TARGET_DIR])),
-            ));
-        }
-        let own = mounts()?.into_iter().rev().find(|t| t.target == TARGET_DIR);
-        if own.is_none_or(|t| !on_drive(&t, m.rdev())) {
-            return Err(Stop::new(
-                Exit::Failed,
-                "target_mount_failed",
-                format!("{dev_s} was mounted at {TARGET_DIR}, but the folder there isn't on it"),
-            ));
-        }
-        say(&format!(
-            "the backup drive {dev_s} mounted at {TARGET_DIR} (in this run's namespace only)"
-        ));
-        self.target = Some(PathBuf::from(TARGET_DIR));
-        Ok(Some(PathBuf::from(TARGET_DIR)))
+        self.target = Some(at.clone());
+        Ok(Some(at))
     }
 
     fn drive_facts(&mut self, uuid: &str) -> crate::system::DriveFacts {
+        // autorewritten
         let mut f = crate::drive::facts(Path::new("/"), uuid);
         // No udev record of its type: the mount's own.
         if f.fstype.is_none() {
-            if let (Some(at), Ok(info)) = (
-                self.target.as_ref().and_then(|p| p.to_str()),
-                ns::read_lossy("/proc/thread-self/mountinfo"),
-            ) {
-                f.fstype = bko_holt::mounts::parse_mountinfo(&info)
-                    .into_iter()
-                    .rev()
-                    .find(|m| m.target == at && m.root == "/")
+            let at = self.target.as_ref().and_then(|p| p.to_str());
+            if let (Ok(mounts), Some(at)) = (mounts_now(), at) {
+                f.fstype = mounts
+                    .iter()
+                    .rfind(|m| m.target == at && m.root == "/")
                     .map(|m| crate::drive::lsblk_type(&m.fstype))
                     .filter(|t| !t.is_empty());
             }
@@ -704,21 +717,18 @@ impl Host for System {
     }
 
     fn sync_target(&self) -> Option<String> {
+        // autorewritten
         use std::os::fd::AsRawFd;
         let at = self.target.as_ref()?;
-        let synced = std::fs::File::open(at).and_then(|f| {
-            if syncfs(f.as_raw_fd()) == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
+        let synced = std::fs::File::open(at).and_then(|top| match syncfs(top.as_raw_fd()) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
         });
-        synced.err().map(|e| {
-            format!(
-                "the backup drive at {} couldn't be synced: {e}",
-                at.display()
-            )
-        })
+        let e = synced.err()?;
+        Some(format!(
+            "the backup drive at {} couldn't be synced: {e}",
+            at.display()
+        ))
     }
 }
 

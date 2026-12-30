@@ -27,10 +27,11 @@ use crate::secret::Secret;
 pub const PASS_PREFIX: &str = "FAKE_BKO_";
 
 /// Set to 1 by the pty tests, whose repositories are fakes with no
-/// server: every server counts as reachable.  Nothing on a stick sets it.
+/// server: every server counts as reachable, and there is no known_hosts
+/// file.  Nothing on a stick sets it.
 pub const ASSUME_REACHABLE: &str = "BKO_RESCUE_ASSUME_REACHABLE";
 
-/// The PATH every child gets when ours is unset.
+/// The PATH every child gets when ours is unset, empty or not UTF-8.
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// A program to run.
@@ -41,7 +42,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     /// The session's file with a rest-server's address, its login's
     /// password in it (restlogin.rs): read as the program starts, given to
-    /// it in its environment alone, and taken out of what it says.
+    /// it in its environment alone, and taken out of its standard error.
     pub repo_file: Option<PathBuf>,
     /// Bytes for its standard input through a pipe (the recovery words);
     /// None is /dev/null.  Kept in a `Secret`, wiped after the write.
@@ -63,8 +64,8 @@ impl Cmd {
     /// The command line, for raw output and tests: the program and its
     /// arguments as given (never a secret: those go in files).
     pub fn line(&self) -> String {
-        let mut v = vec![self.prog.display().to_string()];
-        v.extend(self.args.iter().map(|a| a.to_string_lossy().to_string()));
+        let mut v = vec![self.prog.to_string_lossy()];
+        v.extend(self.args.iter().map(|a| a.to_string_lossy()));
         v.join(" ")
     }
 }
@@ -72,7 +73,8 @@ impl Cmd {
 /// How a program ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
-    /// Its exit status; None when a signal ended it, or it couldn't start.
+    /// Its exit status; None when a signal ended it, it couldn't start, or
+    /// it was killed and didn't end (`KILL_WAIT`).
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
     /// Its last 64 KiB.
@@ -198,7 +200,8 @@ pub trait Sys {
     fn shell(&mut self);
     /// Now, in seconds since 1970 (UTC).
     fn now(&self) -> i64;
-    /// A file's bytes, at most `max` (zoneinfo, a report to view).
+    /// A file's bytes (zoneinfo, a report to view); None when it isn't
+    /// there or is longer than `max`.
     fn read(&self, path: &Path, max: usize) -> Option<Vec<u8>>;
     /// A file's last `max` bytes (a log that may be long).
     fn read_tail(&self, path: &Path, max: usize) -> Option<Vec<u8>>;
@@ -243,8 +246,8 @@ pub trait Sys {
         None
     }
     /// The known_hosts file ssh reads for us: `~/.ssh/known_hosts` in our
-    /// user's home as the passwd file names it (ssh's own, never $HOME);
-    /// None when it can't be told (hostkey.rs).
+    /// user's home as the passwd file names it (as ssh does; $HOME only when
+    /// that file names none); None when it can't be told (hostkey.rs).
     fn known_hosts(&self) -> Option<PathBuf> {
         None
     }

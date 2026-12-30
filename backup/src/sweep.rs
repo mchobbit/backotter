@@ -118,9 +118,18 @@ pub fn lv_leftovers(out: &str) -> Vec<String> {
 /// or with `.cow`, a file's), when it is one.
 pub fn holt_pid(name: &str) -> Option<u32> {
     let (pid, tag) = name.strip_prefix("bko-holt-")?.split_once('-')?;
-    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && !tag.is_empty())
-        .then(|| pid.parse().ok())
-        .flatten()
+    // `parse` alone would take a `+`.
+    let digits = pid.bytes().all(|b| b.is_ascii_digit());
+    if digits && !tag.is_empty() {
+        pid.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Whether NAME is a `bko-holt-<pid>-<tag>` whose pid isn't ALIVE.
+fn is_stale(name: &str, alive: &dyn Fn(u32) -> bool) -> bool {
+    holt_pid(name).is_some_and(|pid| !alive(pid))
 }
 
 /// `dmsetup info`'s arguments for `stale_dm`.
@@ -139,18 +148,18 @@ pub const DM_INFO_ARGS: &[&str] = &[
 /// their pid not ALIVE.
 pub fn stale_dm(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
     out.lines()
-        .filter_map(|l| {
-            let (name, open) = l.trim().split_once('|')?;
-            let pid = holt_pid(name)?;
-            (open.trim() == "0" && !alive(pid)).then(|| name.to_string())
-        })
+        .filter_map(|line| line.trim().split_once('|'))
+        .filter(|(name, open)| open.trim() == "0" && is_stale(name, alive))
+        .map(|(name, _)| name.to_string())
         .collect()
 }
 
 /// Whether `dmsetup table`'s OUT is one snapshot target's.
 pub fn is_snapshot_table(out: &str) -> bool {
-    let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-    matches!(lines.as_slice(), [l] if l.split_whitespace().nth(2) == Some("snapshot"))
+    let mut targets = out.lines().filter(|line| !line.trim().is_empty());
+    // A target's line: its start, its length, its type, the type's own.
+    let first = targets.next().and_then(|t| t.split_whitespace().nth(2));
+    first == Some("snapshot") && targets.next().is_none()
 }
 
 /// Where bko-holt keeps a throwaway snapshot's file (holt's `RUN_DIR`).
@@ -163,16 +172,20 @@ pub const LOSETUP_ARGS: &[&str] = &["-n", "-l", "--raw", "-O", "NAME,BACK-FILE"]
 /// `HOLT_RUN_DIR/bko-holt-<pid>-<tag>.cow` (maybe deleted) whose pid isn't
 /// ALIVE.
 pub fn stale_loops(out: &str, alive: &dyn Fn(u32) -> bool) -> Vec<String> {
+    // autorewritten
     out.lines()
-        .filter_map(|l| {
-            let (dev, file) = l.trim().split_once(' ')?;
-            let file = file.trim().trim_end_matches(" (deleted)");
+        .filter_map(|line| {
+            let (dev, file) = line.trim().split_once(' ')?;
             let name = file
+                .trim()
+                .trim_end_matches(" (deleted)")
                 .strip_prefix(HOLT_RUN_DIR)?
                 .strip_prefix('/')?
                 .strip_suffix(".cow")?;
-            let pid = holt_pid(name).filter(|_| !name.contains('/'))?;
-            (dev.starts_with("/dev/loop") && !alive(pid)).then(|| dev.to_string())
+            // With a `/` it is a file in a folder below.
+            let stale =
+                dev.starts_with("/dev/loop") && !name.contains('/') && is_stale(name, alive);
+            stale.then(|| dev.to_string())
         })
         .collect()
 }

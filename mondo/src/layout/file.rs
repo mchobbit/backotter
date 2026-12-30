@@ -2,7 +2,7 @@
 
 use crate::entry::show;
 use crate::sys;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
@@ -17,6 +17,7 @@ pub const MAX: u64 = 16 << 20;
 pub struct Spot {
     dir: File,
     name: Vec<u8>,
+    /// The path as the user gave it, escaped, for the texts.
     shown: String,
 }
 
@@ -25,11 +26,14 @@ impl Spot {
     ///
     /// PATH has no file name, or its directory isn't there.
     pub fn find(path: &Path) -> Result<Self, String> {
+        // autorewritten
         let shown = show(path.as_os_str().as_bytes());
-        let name = path.file_name();
-        let name = name.ok_or_else(|| format!("{shown} isn't the name of a file"))?;
+        let Some(name) = path.file_name() else {
+            return Err(format!("{shown} isn't the name of a file"));
+        };
+        // A bare name's parent is empty, and no directory has that name.
         let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let dir = sys::open_top(dir.unwrap_or_else(|| Path::new(".")))
+        let dir = sys::open_top(dir.unwrap_or(Path::new(".")))
             .map_err(|e| format!("the directory of {shown}: {e}"))?;
         Ok(Self {
             dir,
@@ -56,20 +60,26 @@ impl Spot {
     /// Whether it is a symbolic link: replacing one would leave the file
     /// itself as it was.
     pub fn is_link(&self) -> bool {
-        let at = sys::open_path(&self.dir, &self.name).and_then(|f| f.metadata());
-        at.is_ok_and(|m| m.is_symlink())
+        self.metadata().is_ok_and(|m| m.is_symlink())
+    }
+
+    /// Of what has the name itself: a link isn't followed.
+    fn metadata(&self) -> io::Result<Metadata> {
+        sys::open_path(&self.dir, &self.name)?.metadata()
     }
 
     /// # Errors
     ///
     /// It isn't there, isn't a regular file, or is longer than `MAX`.
     pub fn read(&self) -> Result<Vec<u8>, String> {
+        // autorewritten
         let mut data = Vec::new();
+        // One byte more than it may have shows that it is too long.
         sys::open_read(&self.dir, &self.name)
             .and_then(|f| f.take(MAX + 1).read_to_end(&mut data))
             .map_err(|e| format!("{}: {e}", self.shown))?;
         if data.len() as u64 > MAX {
-            return Err(format!("{} is longer than 16 MiB", self.shown));
+            return Err(format!("{} is longer than {} MiB", self.shown, MAX >> 20));
         }
         Ok(data)
     }

@@ -570,3 +570,493 @@ impl Drop for Made {
         let _ = self.release();
     }
 }
+
+/// None of these may mount anything or touch a snapshot, whoever runs them,
+/// on a btrfs or not: a run's stamp never goes to `snap`, no bind here has
+/// what its view would show, and no `MadeFs` has a mount or a snapshot.
+#[cfg(test)]
+mod tests {
+    use super::super::btrfs::{Bind, Subvol};
+    use super::*;
+    use bko_holt::testutil::TempDir;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const STAMP: &str = "20261221-101500";
+    const NOT_A_DIR: &str = "Not a directory (os error 20)";
+
+    fn text(p: &Path) -> String {
+        p.display().to_string()
+    }
+
+    fn hold(p: &Path) -> File {
+        open_dir(&text(p)).unwrap().unwrap()
+    }
+
+    fn chmod(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().mode() & 0o7777
+    }
+
+    fn inode(p: &Path) -> u64 {
+        std::fs::symlink_metadata(p).unwrap().ino()
+    }
+
+    fn held_inode(f: &File) -> u64 {
+        f.metadata().unwrap().ino()
+    }
+
+    fn not_closed(uid: u32, mode: u32) -> String {
+        format!("not a folder of root's closed to others (owner {uid}, mode {mode:o})")
+    }
+
+    /// What `closed` says of a folder of UID's whose MODE is good: only
+    /// root's will do.
+    fn closed_if_root(uid: u32, mode: u32) -> Result<(), String> {
+        if uid == 0 {
+            return Ok(());
+        }
+        Err(not_closed(uid, mode))
+    }
+
+    fn plan(binds: Vec<Bind>) -> FsPlan {
+        // autorewritten
+        FsPlan {
+            uuid: "u-1".into(),
+            device: "/dev/none".into(),
+            snapshots: vec![Subvol {
+                id: 256,
+                path: "home".into(),
+            }],
+            binds,
+            entries: vec!["/home".into()],
+            top_sources: vec![],
+            said: vec![],
+        }
+    }
+
+    fn bind(id: u64, subvol: &str, entry: bool, snapshot: bool) -> Bind {
+        Bind {
+            path: format!("/{subvol}"),
+            id,
+            subvol: subvol.into(),
+            entry,
+            snapshot,
+        }
+    }
+
+    /// A file system's part with nothing held, its top level to be mounted at
+    /// `top_at`.
+    fn part(uuid: &str, top_at: &Path) -> MadeFs {
+        // autorewritten
+        MadeFs {
+            uuid: uuid.into(),
+            top_at: text(top_at),
+            mounted: false,
+            top: None,
+            snaps: None,
+            stamp: STAMP.into(),
+            stamp_dir: None,
+            made: vec![],
+            viewed: false,
+        }
+    }
+
+    /// The same with the run's folders made in TOP, and held.
+    fn part_held(uuid: &str, top_at: &Path, top: &Path) -> MadeFs {
+        let snaps = top.join(BTRFS_DIR);
+        std::fs::create_dir_all(snaps.join(STAMP)).unwrap();
+        MadeFs {
+            top: Some(hold(top)),
+            stamp_dir: Some(hold(&snaps.join(STAMP))),
+            snaps: Some(hold(&snaps)),
+            ..part(uuid, top_at)
+        }
+    }
+
+    /// Which parts `views` had its turn with.
+    fn viewed(made: &Made) -> Vec<bool> {
+        made.fss.iter().map(|fs| fs.viewed).collect()
+    }
+
+    #[test]
+    fn only_a_directory_is_opened() {
+        // autorewritten
+        let t = TempDir::new("bkob-open");
+        let at = |name: &str| t.path().join(name);
+        std::fs::create_dir(at("d")).unwrap();
+        std::fs::write(at("file"), "").unwrap();
+        symlink("d", at("link")).unwrap();
+        symlink("none", at("dangling")).unwrap();
+        let dir = hold(t.path());
+        for (name, want) in [
+            ("d", Ok(Some(inode(&at("d"))))),
+            ("none", Ok(None)),
+            ("file", Err(NOT_A_DIR)),
+            ("link", Err(NOT_A_DIR)),
+            ("dangling", Err(NOT_A_DIR)),
+            ("file/x", Err(NOT_A_DIR)),
+        ] {
+            let want = want.map_err(str::to_string);
+            for opened in [open_dir(&text(&at(name))), open_in(&dir, name)] {
+                let got = opened
+                    .map(|f| f.as_ref().map(held_inode))
+                    .map_err(|e| e.to_string());
+                assert_eq!(got, want, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_folder_is_used_wherever_it_went() {
+        // autorewritten
+        let t = TempDir::new("bkob-held");
+        let [old, new] = ["old", "new"].map(|n| t.path().join(n));
+        std::fs::create_dir_all(old.join("mine")).unwrap();
+        let mine = inode(&old.join("mine"));
+        let dir = hold(&old);
+        std::fs::rename(&old, &new).unwrap();
+        for name in ["mine", "other"] {
+            std::fs::create_dir_all(old.join(name)).unwrap();
+        }
+        let path = std::fs::canonicalize(fd_path(&dir)).unwrap();
+        assert_eq!(path, new.canonicalize().unwrap());
+        assert_eq!(held_inode(&open_in(&dir, "mine").unwrap().unwrap()), mine);
+        assert!(open_in(&dir, "other").unwrap().is_none());
+        let _ = make_private(&dir, "made");
+        assert_eq!([&new, &old].map(|d| d.join("made").exists()), [true, false]);
+    }
+
+    #[test]
+    fn subvolume_never_reached_through_a_link() {
+        // autorewritten
+        let t = TempDir::new("bkob-way");
+        std::fs::create_dir_all(t.path().join("a/b")).unwrap();
+        std::fs::write(t.path().join("a/file"), "").unwrap();
+        symlink("a", t.path().join("link")).unwrap();
+        let top = hold(t.path());
+        for (path, why) in [
+            ("none", "none isn't there"),
+            ("a/none/b", "a/none/b isn't there"),
+            ("/a//none/", "/a//none/ isn't there"),
+            ("link", "link: Not a directory (os error 20)"),
+            ("link/b", "link/b: Not a directory (os error 20)"),
+            ("a/file", "a/file: Not a directory (os error 20)"),
+            ("a/file/b", "a/file/b: Not a directory (os error 20)"),
+        ] {
+            assert_eq!(subvolume(&top, path, 256).unwrap_err(), why);
+        }
+    }
+
+    #[test]
+    fn a_plain_directory_is_no_subvolume() {
+        // autorewritten
+        let t = TempDir::new("bkob-plain");
+        std::fs::create_dir_all(t.path().join("a/b")).unwrap();
+        let top = hold(t.path());
+        for (path, at, id) in [("", "", 7), ("a/b", "a/b", 257), ("/a//b/", "a/b", 257)] {
+            let inode = inode(&t.path().join(at));
+            let not_it = format!(" (inode {inode}) now, not the dump's subvolume {id}");
+            let e = subvolume(&top, path, id).unwrap_err();
+            // Off btrfs it has no subvolume ID; on one it has its subvolume's,
+            // which may be the very one asked for: its inode tells.
+            let on_btrfs = e.starts_with(&format!("/{path} is subvolume ")) && e.ends_with(&not_it);
+            assert!(on_btrfs || e.starts_with(&format!("{path}: ")), "{e}");
+        }
+    }
+
+    #[test]
+    fn only_a_folder_of_roots_alone_is_closed() {
+        // autorewritten
+        let t = TempDir::new("bkob-closed");
+        let [d, file] = ["d", "file"].map(|n| t.path().join(n));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let uid = std::fs::metadata(&d).unwrap().uid();
+        let refused = |p: &Path, mode: u32| {
+            chmod(p, mode);
+            assert_eq!(closed(&File::open(p).unwrap()), Err(not_closed(uid, mode)));
+        };
+        for mode in [0o755, 0o750, 0o740, 0o720, 0o710, 0o704, 0o702, 0o701] {
+            refused(&d, mode);
+        }
+        refused(&d, 0o1777);
+        refused(&file, 0o700);
+        for mode in [0o500, 0o1700, 0o700] {
+            chmod(&d, mode);
+            assert_eq!(closed(&hold(&d)), closed_if_root(uid, mode));
+        }
+    }
+
+    #[test]
+    fn private_folder_made_once() {
+        // autorewritten
+        let t = TempDir::new("bkob-private");
+        let d = t.path().join("d");
+        let dir = hold(t.path());
+        let made = make_private(&dir, "d").map(|f| held_inode(&f));
+        // Whoever isn't root is refused only once it is made.
+        let m = std::fs::metadata(&d).unwrap();
+        let want = closed_if_root(m.uid(), 0o700).map(|()| m.ino());
+        assert_eq!(made, want.map_err(|e| format!("d: {e}")));
+        assert_eq!(mode(&d), 0o700);
+        // What is there already is never taken for it.
+        chmod(&d, 0o755);
+        std::fs::write(t.path().join("file"), "").unwrap();
+        symlink("d", t.path().join("link")).unwrap();
+        for name in ["d", "file", "link"] {
+            let again = make_private(&dir, name).unwrap_err();
+            assert_eq!(again, format!("{name}: File exists (os error 17)"));
+        }
+        assert_eq!(mode(&d), 0o755, "one already there was changed");
+        let below = make_private(&dir, "none/d").unwrap_err();
+        assert_eq!(below, "none/d: No such file or directory (os error 2)");
+    }
+
+    #[test]
+    fn missing_folders_made_0700() {
+        // autorewritten
+        let t = TempDir::new("bkob-dirs");
+        let [a, b, file] = ["a", "a/b", "file"].map(|n| t.path().join(n));
+        make_dir_700(&b).unwrap();
+        assert_eq!([mode(&a), mode(&b)], [0o700, 0o700]);
+        chmod(&b, 0o755);
+        assert_eq!(make_dir_700(&b), Ok(()));
+        assert_eq!(mode(&b), 0o755, "one already there was changed");
+        std::fs::write(&file, "").unwrap();
+        let below = file.join("x");
+        let want = format!("{}: {NOT_A_DIR}", below.display());
+        assert_eq!(make_dir_700(&below), Err(want));
+    }
+
+    #[test]
+    fn mount_found_only_at_its_very_place() {
+        let m = mount_at("/proc").unwrap().unwrap();
+        assert_eq!((&*m.target, &*m.fstype), ("/proc", "proc"));
+        let t = TempDir::new("bkob-mount");
+        for at in ["/proc/", "proc", "/proc/self", "", &text(t.path())] {
+            assert_eq!(mount_at(at), Ok(None), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_made_for_a_stamp_that_isnt_a_runs() {
+        // autorewritten
+        let t = TempDir::new("bkob-stamp");
+        for (stamp, shown) in [
+            ("", r#""""#),
+            ("20261221", r#""20261221""#),
+            ("20261221-101500/..", r#""20261221-101500/..""#),
+            (
+                "bko-backup-20261221-101500",
+                r#""bko-backup-20261221-101500""#,
+            ),
+            ("20261221-101500\n", r#""20261221-101500\n""#),
+        ] {
+            let want = Err(format!("btrfs u-1: {shown} isn't a run's stamp"));
+            let mut say = |said: &str| panic!("said {said}");
+            let mut made = Made::default();
+            assert_eq!(made.snap(0, &plan(vec![]), stamp, &mut say), want);
+            assert!(made.is_empty());
+            // `take` ends there: the views aren't tried.
+            made.fss.push(part("u-1", &t.path().join("none")));
+            let mut taken = Taken::default();
+            let took = made.take(0, &plan(vec![]), stamp, &mut taken, &mut say);
+            assert_eq!(took, want);
+            assert_eq!(viewed(&made), [false]);
+        }
+    }
+
+    #[test]
+    fn views_need_what_snap_holds() {
+        // autorewritten
+        let t = TempDir::new("bkob-unheld");
+        let none = t.path().join("none");
+        let mut taken = Taken::default();
+        let mut views = |made: &mut Made| made.views(&plan(vec![]), &mut taken);
+        let not_made = || Err("btrfs u-1: its snapshots weren't made".to_string());
+        let not_held = || Err("btrfs u-1: its top level isn't held".to_string());
+        assert_eq!(views(&mut Made::default()), not_made());
+
+        // Another file system's part, and three of this one's: without the top
+        // level, whole, and with the top level alone.
+        let mut no_top = part_held("u-1", &none, t.path());
+        no_top.top = None;
+        let mut only_top = part("u-1", &none);
+        only_top.top = Some(hold(t.path()));
+        let mut made = Made {
+            fss: vec![
+                part_held("U-1", &none, t.path()),
+                no_top,
+                part_held("u-1", &none, t.path()),
+                only_top,
+            ],
+            views: vec![],
+        };
+        // Each has its turn once, whatever came of it, and never another's.
+        for (want, had) in [
+            (not_held(), [false, true, false, false]),
+            (Ok(()), [false, true, true, false]),
+            (not_held(), [false, true, true, true]),
+            (not_made(), [false, true, true, true]),
+        ] {
+            assert_eq!(views(&mut made), want);
+            assert_eq!(viewed(&made), had);
+        }
+    }
+
+    #[test]
+    fn no_view_without_its_subvolume() {
+        // autorewritten
+        let t = TempDir::new("bkob-views");
+        let none = t.path().join("none");
+        let snaps = t.path().join(BTRFS_DIR).join(STAMP);
+        std::fs::create_dir_all(&snaps).unwrap();
+        std::fs::write(snaps.join("300"), "").unwrap();
+        // It leads nowhere: followed, it would still not be mounted.
+        symlink("nowhere", snaps.join("301")).unwrap();
+        let views = |binds| {
+            let mut made = Made {
+                fss: vec![part_held("u-1", &none, t.path())],
+                views: vec![],
+            };
+            let mut taken = Taken::default();
+            let r = made.views(&plan(binds), &mut taken);
+            assert_eq!(made.views, [""; 0]);
+            assert_eq!(taken, Taken::default());
+            r
+        };
+        assert_eq!(views(vec![]), Ok(()));
+        // An entry read live has its own mount: its subvolume isn't looked for.
+        let live_entry = || bind(256, "home", true, false);
+        assert_eq!(views(vec![live_entry()]), Ok(()));
+        for (b, why) in [
+            (
+                bind(256, "home", true, true),
+                "its snapshot of 256 isn't there",
+            ),
+            (
+                bind(257, "home/c", false, true),
+                "its snapshot of 257 isn't there",
+            ),
+            (bind(300, "srv", true, true), NOT_A_DIR),
+            (bind(301, "srv", true, true), NOT_A_DIR),
+            (bind(258, "swap", false, false), "swap isn't there"),
+        ] {
+            let want = Err(format!("btrfs u-1: {why}"));
+            assert_eq!(views(vec![live_entry(), b]), want);
+        }
+    }
+
+    #[test]
+    fn released_once_the_last_made_first() {
+        // autorewritten
+        let t = TempDir::new("bkob-release");
+        let at = |name: &str| t.path().join(name);
+        // Each is in the one before it, so only this order removes them all.
+        std::fs::create_dir_all(at("top0/top1/view0/view1")).unwrap();
+        std::fs::create_dir(at("fs")).unwrap();
+        let mut made = Made {
+            fss: vec![
+                part_held("u-1", &at("top0"), &at("fs")),
+                part("u-2", &at("top0/top1")),
+            ],
+            views: ["top0/top1/view0", "top0/top1/view0/view1"]
+                .map(|v| text(&at(v)))
+                .to_vec(),
+        };
+        assert!(!made.is_empty());
+        assert_eq!(made.release(), [""; 0]);
+        assert!(made.is_empty());
+        let left = ["top0", "fs", "fs/.bko-backup-snap"].map(|p| at(p).exists());
+        assert_eq!(left, [false, true, false]);
+        assert_eq!(made.release(), [""; 0]);
+    }
+
+    #[test]
+    fn either_part_left_is_something_to_release() {
+        let t = TempDir::new("bkob-left");
+        let none = t.path().join("none");
+        let mut fs = Made::default();
+        fs.fss.push(part("u-1", &none));
+        let mut view = Made::default();
+        view.views.push(text(&none));
+        let empty = [Made::default(), fs, view].map(|made| made.is_empty());
+        assert_eq!(empty, [true, false, false]);
+    }
+
+    #[test]
+    fn folders_not_held_or_not_empty_are_left() {
+        // autorewritten
+        type Change = fn(&mut MadeFs, &Path);
+        let t = TempDir::new("bkob-kept");
+        let cases: [(&str, Change, [bool; 2]); 5] = [
+            // What is left: the runs' folder, this run's in it.
+            ("top", |fs, _| fs.top = None, [true, false]),
+            ("snaps", |fs, _| fs.snaps = None, [true, true]),
+            (
+                // The run's folder was there already: another's, not held.
+                "there",
+                |fs, _| (fs.snaps, fs.stamp_dir) = (None, None),
+                [true, true],
+            ),
+            (
+                "used",
+                |_, snaps| std::fs::write(snaps.join(STAMP).join("x"), "").unwrap(),
+                [true, true],
+            ),
+            (
+                "another",
+                |_, snaps| std::fs::create_dir(snaps.join("20261220-101500")).unwrap(),
+                [true, false],
+            ),
+        ];
+        for (name, change, left) in cases {
+            let top = t.path().join(name);
+            let snaps = top.join(BTRFS_DIR);
+            std::fs::create_dir(&top).unwrap();
+            let mut fs = part_held("u-1", &t.path().join("none"), &top);
+            change(&mut fs, &snaps);
+            let mut made = Made::default();
+            made.fss.push(fs);
+            assert_eq!(made.release(), [""; 0], "{name}");
+            assert_eq!([snaps.exists(), snaps.join(STAMP).exists()], left, "{name}");
+        }
+    }
+
+    #[test]
+    fn released_wherever_it_is_moved() {
+        // autorewritten
+        let t = TempDir::new("bkob-moved");
+        let [none, old, new] = ["none", "old", "new"].map(|n| t.path().join(n));
+        let mut made = Made {
+            fss: vec![part_held("u-1", &none, &old)],
+            views: vec![],
+        };
+        std::fs::rename(&old, &new).unwrap();
+        // Another's folders take the place of the run's.
+        let others = old.join(BTRFS_DIR).join(STAMP);
+        std::fs::create_dir_all(&others).unwrap();
+        assert_eq!(made.release(), [""; 0]);
+        let left = [&new, &new.join(BTRFS_DIR), &others].map(|p| p.exists());
+        assert_eq!(left, [true, false, true]);
+    }
+
+    #[test]
+    fn dropped_is_released() {
+        // autorewritten
+        let t = TempDir::new("bkob-drop");
+        let [view, top_at, fs] = ["view", "top", "fs"].map(|n| t.path().join(n));
+        for d in [&view, &top_at, &fs] {
+            std::fs::create_dir(d).unwrap();
+        }
+        drop(Made {
+            fss: vec![part_held("u-1", &top_at, &fs)],
+            views: vec![text(&view)],
+        });
+        let left = [&view, &top_at, &fs.join(BTRFS_DIR)].map(|p| p.exists());
+        assert_eq!(left, [false; 3]);
+    }
+}

@@ -301,12 +301,14 @@ impl Tree {
     ///
     /// # Errors
     ///
-    /// Refused (3): a link on a mount point's way, a live source that is
-    /// a directory of its file system, a staged directory that isn't
-    /// empty.  Failed (1): a mount failed, a source is no longer mounted
-    /// where the dump saw it, a bind isn't what was asked for.  What was
-    /// mounted is taken away again before it returns.
+    /// Refused (3): a link or a file on a mount point's way, a live source
+    /// that is a directory of its file system, a staged directory that holds
+    /// more than directories, a mount that would hide files the running
+    /// system shows.  Failed (1): a mount failed, a source is no longer
+    /// mounted where the dump saw it, a bind isn't what was asked for.  What
+    /// was mounted is taken away again before it returns.
     pub fn build(plan: &Plan, o: &Options, say: &mut dyn FnMut(&str)) -> Result<Self, Stop> {
+        // autorewritten
         let mut t = Tree {
             dir: o.tree.clone(),
             built: Vec::new(),
@@ -315,101 +317,113 @@ impl Tree {
             stages: Vec::new(),
             released: false,
         };
-        match t.make(plan, o, say) {
-            Ok(()) => Ok(t),
-            Err(e) => {
-                t.release();
-                Err(e)
-            }
-        }
+        // On an error T is dropped here, and `Drop` releases it.
+        t.make(plan, o, say)?;
+        Ok(t)
     }
 
     fn make(&mut self, plan: &Plan, o: &Options, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        // autorewritten
         let tree = path_str(&self.dir)?;
-        let table = mount_table()?;
-        if table
-            .iter()
-            .any(|m| m.target == tree || m.target.starts_with(&format!("{tree}/")))
-        {
+        let in_tree = |m: &Mount| {
+            let rest = m.target.strip_prefix(&tree);
+            rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        };
+        if mount_table()?.iter().any(in_tree) {
             return Err(failed(format!("{tree} is mounted already")));
         }
         make_dir_700(&self.dir)?;
         make_dir_700(&o.hint_dir)?;
-        if plan.entries.first().map(|e| e.path.as_str()) != Some("/") {
+        if plan.entries.first().is_none_or(|entry| entry.path != "/") {
             return Err(failed("the tree's first entry isn't /"));
         }
-        for (n, e) in plan.entries.iter().enumerate() {
-            let (from, how) = match &e.origin {
+        for (n, entry) in plan.entries.iter().enumerate() {
+            let Entry {
+                path,
+                fstype,
+                source,
+                ..
+            } = entry;
+            let (from, how) = match &entry.origin {
                 Origin::Live { from } => (from.clone(), "live"),
-                Origin::View(v) => (v.at.clone(), if v.snapshot { "snapshot" } else { "view" }),
+                Origin::View(v) if v.snapshot => (v.at.clone(), "snapshot"),
+                Origin::View(v) => (v.at.clone(), "view"),
                 Origin::Nested(v) => (v.at.clone(), "nested"),
-                Origin::Hint(h) | Origin::Unmounted(h) => {
-                    let dir = o.hint_dir.join(n.to_string());
-                    make_dir_700(&dir)?;
-                    let dir = path_str(&dir)?;
-                    self.hints.push(PathBuf::from(&dir));
-                    mount_hint(h, &dir, &o.holt, &e.path)?;
-                    let how = if matches!(e.origin, Origin::Hint(_)) {
-                        "hint"
-                    } else {
-                        "unmounted"
-                    };
-                    (dir, how)
-                }
+                Origin::Hint(h) => (self.mounted_hint(h, n, path, o)?, "hint"),
+                Origin::Unmounted(h) => (self.mounted_hint(h, n, path, o)?, "unmounted"),
             };
+            // Read anew for each: a hint's mount is in it now.
             let table = mount_table()?;
-            let Some(src) = top_at(&table, &from).cloned() else {
-                return Err(failed(format!(
-                    "{} ({} {}): nothing is mounted at {from} now",
-                    e.path, e.fstype, e.source
-                )));
-            };
-            check_source(e, &src, how)?;
-            let hidden = self.bind(e, &src, &tree)?;
+            let src = top_at(&table, &from).ok_or_else(|| {
+                failed(format!(
+                    "{path} ({fstype} {source}): nothing is mounted at {from} now"
+                ))
+            })?;
+            check_source(entry, src, how)?;
+            let hidden = self.bind(entry, src, &tree)?;
             if hidden > 0 {
                 say(&format!(
-                    "tree: {}: {} the file system above has in its own {}, under the mount the running system has there too, {} in the backup",
-                    e.path,
+                    "tree: {path}: {} the file system above has in its own {path}, under the mount the running system has there too, {} in the backup",
                     entries(hidden),
-                    e.path,
                     if hidden == 1 { "isn't" } else { "aren't" }
                 ));
             }
             say(&format!(
-                "tree: {} ({} {}) {}",
-                e.path,
-                e.fstype,
-                e.source,
-                match how {
-                    "live" => format!("bound from {from}"),
-                    // A btrfs snapshot's root is its path; a ZFS one's
-                    // `/`, its source the snapshot's name.
-                    "snapshot" if src.root == "/" => {
-                        format!("bound from its snapshot ({})", src.source)
-                    }
-                    "snapshot" => format!("bound from its snapshot ({})", src.root),
-                    "view" => format!("bound from its live subvolume ({})", src.root),
-                    "nested" => format!(
-                        "bound from {} ({}), a nested subvolume's",
-                        if matches!(&e.origin, Origin::Nested(v) if v.snapshot) {
-                            "its snapshot"
-                        } else {
-                            "the live subvolume"
-                        },
-                        src.root
-                    ),
-                    "hint" => "mounted read-only as the dump's hint says".to_string(),
-                    _ => "mounted read-only (nothing mounts it)".to_string(),
-                }
+                "tree: {path} ({fstype} {source}) {}",
+                bound_from(&entry.origin, src)
             ));
             self.built.push(Built {
-                path: e.path.clone(),
-                fstype: e.fstype.clone(),
-                source: e.source.clone(),
+                path: path.clone(),
+                fstype: fstype.clone(),
+                source: source.clone(),
                 how,
             });
         }
         self.finish_stages(say)
+    }
+
+    /// The mount hint H makes for PATH, the plan's entry N: its mount point.
+    fn mounted_hint(
+        &mut self,
+        h: &super::Hint,
+        n: usize,
+        path: &str,
+        o: &Options,
+    ) -> Result<String, Stop> {
+        // autorewritten
+        let dir = o.hint_dir.join(n.to_string());
+        make_dir_700(&dir)?;
+        let dir = path_str(&dir)?;
+        // Before the mount: what a hint that fails left there is released too.
+        self.hints.push(PathBuf::from(&dir));
+        mount_hint(h, &dir, &o.holt, path)?;
+        Ok(dir)
+    }
+}
+
+/// What is said of an entry of ORIGIN once it is in the tree: what it was
+/// bound from (SRC is its mount), or why it was mounted read-only.
+fn bound_from(origin: &Origin, src: &Mount) -> String {
+    // autorewritten
+    match origin {
+        Origin::Live { from } => format!("bound from {from}"),
+        // A btrfs snapshot's root is its path; a ZFS one's `/`, its source
+        // the snapshot's name.
+        Origin::View(v) if v.snapshot && src.root == "/" => {
+            format!("bound from its snapshot ({})", src.source)
+        }
+        Origin::View(v) if v.snapshot => format!("bound from its snapshot ({})", src.root),
+        Origin::View(_) => format!("bound from its live subvolume ({})", src.root),
+        Origin::Nested(v) => {
+            let of = if v.snapshot {
+                "its snapshot"
+            } else {
+                "the live subvolume"
+            };
+            format!("bound from {of} ({}), a nested subvolume's", src.root)
+        }
+        Origin::Hint(_) => "mounted read-only as the dump's hint says".into(),
+        Origin::Unmounted(_) => "mounted read-only (nothing mounts it)".into(),
     }
 }
 

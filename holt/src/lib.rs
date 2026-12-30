@@ -361,7 +361,13 @@ pub fn dump_layout_warned(
         // boot would show; on the running system this is None.
         None => {
             let source = source::chrooted_source();
-            if matches!(source, Ok(Some(_))) {
+            // (A dump not run as root says that it reads little.)
+            if let (Err(why), 0) = (&source, sys::euid()) {
+                let refusal = source::source_untold(why);
+                return Err(DumpError::new(3, refusal, false, false));
+            }
+            let source = source.unwrap_or_default();
+            if source.is_some() {
                 if let Err(e) = source::enter_source_view() {
                     return Err(DumpError::new(
                         3,
@@ -373,13 +379,7 @@ pub fn dump_layout_warned(
                     ));
                 }
             }
-            let untold = source.as_ref().err().map(|why| source::source_untold(why));
-            let sys = sys::Sys::host().with_source(source.unwrap_or_default());
-            // (A dump not run as root says that it isn't.)
-            if let Some(warning) = untold.filter(|_| sys.privileged) {
-                sys.warn(warning);
-            }
-            sys
+            sys::Sys::host().with_source(source)
         }
     }
     .with_keyboard_desktop(req.keyboard_desktop);

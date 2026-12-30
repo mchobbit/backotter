@@ -107,8 +107,8 @@ file keeps it for another close), 2 bad arguments or not root.
 ///
 /// # Errors
 ///
-/// Why the state file that is there can't be taken, where `/` isn't known to
-/// be init's root: whether the dump runs in a source can't be told.
+/// Why the state file that is there can't be taken, where `/` isn't init's
+/// root: whether the dump runs in a source can't be told.
 pub fn chrooted_source() -> Result<Option<crate::sys::SourceChroot>, String> {
     // autorewritten
     use std::io::ErrorKind::{NotADirectory, NotFound};
@@ -134,7 +134,8 @@ fn source_of(
     init: Option<(u64, u64)>,
     alt: impl Fn(&str) -> Option<(u64, u64)>,
 ) -> Result<Option<crate::sys::SourceChroot>, String> {
-    if init == Some(me) {
+    // (Without init's root, nor is the altroot as init sees it known.)
+    if init.is_none_or(|init| init == me) {
         return Ok(None);
     }
     let text = text?;
@@ -149,10 +150,15 @@ fn source_of(
     }))
 }
 
-/// The dump's warning where `chrooted_source` can't tell, WHY saying why.
+/// Why the dump is refused where `chrooted_source` can't tell, WHY saying why:
+/// without the state file it would take the rescue system's name, firmware
+/// entries and ZFS mount points for the machine's, and leave out what is
+/// mounted beside the tree (`crate::sys::SourceChroot`).  A close may do with
+/// less of the file than the dump; where it can't, only a restart is left, as
+/// an open refuses what is open already.
 pub fn source_untold(why: &str) -> String {
     format!(
-        "{STATE}, which says what `bko-holt source open` opened, can't be read ({why}), and this dump may run in what it opened: then this layout is wrong in places (the host's name, the firmware's boot entries and the ZFS mount points may be the rescue system's, /etc may lack a layer, and ESPs and ZFS boot environments mounted for the backup may be missing); restart the rescue system, open the disks again and make the backup then"
+        "what source open opened can't be told ({STATE}: {why}), and a restore of a backup made now could go wrong: run `bko-holt source close`, then `bko-holt source open` and the dump again; if the close is refused too, restart the rescue system (that closes everything; the disks are only open for reading) and begin again"
     )
 }
 
@@ -846,20 +852,18 @@ mod source_mod_tests {
             source.map(|s| s.map(|s| (s.altroot, s.etc_upper, s.tree_esps.len())))
         };
         let there = Some(("/a".to_string(), Some("u".to_string()), 1));
-        for init in [other, None] {
-            assert_eq!(of(Ok(&text), init), Ok(there.clone()));
-            // Another chroot than the source's.
-            assert_eq!(of(Ok(&text.replace("/a", "/b")), init), Ok(None));
-            for (bad, why) in [
-                (Err("denied"), "denied"),
-                (Ok(""), "it isn't JSON: "),
-                (Ok(&text[..text.len() - 1]), "it isn't JSON: "),
-                (Ok("{}"), "it isn't a bko-holt-source-state document"),
-            ] {
-                let e = of(bad, init).unwrap_err();
-                assert!(e.starts_with(why), "{e}");
-                assert_eq!(of(bad, me), Ok(None));
-            }
+        assert_eq!(of(Ok(&text), other), Ok(there));
+        // Another chroot than the source's.
+        assert_eq!(of(Ok(&text.replace("/a", "/b")), other), Ok(None));
+        for (bad, why) in [
+            (Err("denied"), "denied"),
+            (Ok(""), "it isn't JSON: "),
+            (Ok(&text[..text.len() - 1]), "it isn't JSON: "),
+            (Ok("{}"), "it isn't a bko-holt-source-state document"),
+        ] {
+            let e = of(bad, other).unwrap_err();
+            assert!(e.starts_with(why), "{e}");
+            assert_eq!([of(bad, me), of(bad, None)], [Ok(None), Ok(None)]);
         }
         assert_eq!(of(Ok(&text), me), Ok(None));
 
@@ -900,14 +904,14 @@ mod source_mod_tests {
         exit $?
     "#;
 
-    /// A dump in a chroot with a state file that can't be taken says so.  (The
-    /// system there is none that bko-holt knows: refused before the dump looks
-    /// at anything else.)
+    /// A dump in a chroot with a state file that can't be taken is refused.
+    /// (The system there is none that bko-holt knows: refused in any case,
+    /// before the dump looks at anything else.)
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_dump_that_cant_tell_its_source_says_so() {
+    fn a_dump_that_cant_tell_its_source_is_refused() {
         use std::process::Command;
-        const NAME: &str = "a_dump_that_cant_tell_its_source_says_so";
+        const NAME: &str = "a_dump_that_cant_tell_its_source_is_refused";
         if std::env::var_os("BKO_TEST_BOX").is_none() {
             let unshared = |what: &[&str]| {
                 let mut c = Command::new("timeout");
@@ -930,29 +934,31 @@ mod source_mod_tests {
             assert!(out.contains("1 passed"), "{}\n{out}\n{err}", ran.status);
             return;
         }
-        let warned = || {
-            let mut warned = Vec::new();
-            let refused = crate::dump_layout_warned(&crate::DumpRequest::default(), &mut warned);
-            let why = refused.unwrap_err().message;
-            assert!(why.contains("bko-test"), "{why}");
-            warned
+        let refused = || {
+            let e = crate::dump_layout(&crate::DumpRequest::default()).unwrap_err();
+            assert_eq!((e.code, e.usage), (3, false), "{e:?}");
+            e.message
         };
         let state = state_file("").unwrap().replace("/a", "/tmp/src");
-        assert_eq!((chrooted_source(), warned().len()), (Ok(None), 0));
+        assert_eq!(chrooted_source(), Ok(None));
+        assert!(refused().contains("bko-test"));
         std::fs::write(STATE, &state).unwrap();
         let source = chrooted_source().unwrap().unwrap();
-        assert_eq!((source.altroot.as_str(), warned().len()), ("/tmp/src", 0));
+        assert_eq!(source.altroot, "/tmp/src");
+        assert!(refused().contains("bko-test"));
         // Half of it; then a folder and a link to nothing in its place.
         std::fs::write(STATE, &state[..40]).unwrap();
-        assert!(warned()[0].contains("source.json, which says"));
+        let why = chrooted_source().unwrap_err();
+        assert!(why.starts_with("it isn't JSON"), "{why}");
+        assert_eq!(refused(), source_untold(&why));
         assert!(enter_source_view().is_err());
         std::fs::remove_file(STATE).unwrap();
         std::fs::create_dir(STATE).unwrap();
-        assert_eq!(warned(), [source_untold("Is a directory (os error 21)")]);
+        assert_eq!(refused(), source_untold("Is a directory (os error 21)"));
         std::fs::remove_dir(STATE).unwrap();
         std::os::unix::fs::symlink("nothing", STATE).unwrap();
         let why = "No such file or directory (os error 2)";
-        assert_eq!(warned(), [source_untold(why)]);
+        assert_eq!(refused(), source_untold(why));
     }
 
     /// On real files: a lock that can't be opened while an open holds it, or

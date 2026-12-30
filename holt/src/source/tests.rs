@@ -2888,6 +2888,33 @@ fn an_inactive_boot_environment_is_mounted_on_the_stick_for_the_backup() {
     assert!(off(&var) < off(&old) && off(&old) < off(&dir));
 }
 
+/// The way out that `source_untold` names: a close and an open again, where
+/// the close can read the file; where it can't, it leaves all as it is, and an
+/// open refuses too.
+#[test]
+fn a_state_the_dump_cant_take_is_closed_or_needs_a_restart() {
+    let f = be_fake(&[("run/.k", "")], "available");
+    let o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    let edit = |edit: &dyn Fn(&str) -> String| {
+        let text = f.files.borrow()[STATE].clone();
+        f.files.borrow_mut().insert(STATE.into(), edit(&text));
+    };
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    edit(&|text| text.replace("\"/run/bko-be/old\"", "\"/elsewhere\""));
+    assert_eq!(super::close(&f, STATE).0, 0);
+    all_closed(&f, &["/dev/vda"]);
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    edit(&|text| text[..text.len() / 2].into());
+    let mounted = f.mounted();
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "state_unreadable"));
+    let (c, v) = open(&f, &o);
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "altroot_unsafe"));
+    assert_eq!(f.mounted(), mounted);
+}
+
 /// A ZFS dataset's name can end in a space: the pool's bootfs
 /// `rpool/ROOT/void ` is the root, and the `rpool/ROOT/void` beside it an
 /// inactive boot environment, on `TrueNAS`'s pool too (whose bootfs

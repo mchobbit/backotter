@@ -137,11 +137,12 @@ with a dump made on the running guest; the only differences allowed are
 the running-system fields (kernel, command line, NVRAM order).
 
 A state file that is there but can't be taken (not readable, no JSON, another
-schema) isn't "no source".  A dump in another root than init's then warns that
-its layout may be wrong in places, also on `bko-stick-backup`'s confirm screen;
-one that can't take the file's `view` (deepin's layers) is refused.  A deepin
-read without its layers has no os-release, and is refused for that.  On the
-running system no dump goes by the file, whatever is in it.
+schema) isn't "no source": a dump by root in another root than init's is then
+refused (exit 3), as its layout could lack boot environments and carry the
+altroot in ZFS mount points.  The way out is `source close`, `source open` and
+the dump again.  Where the close refuses the file too (`state_unreadable`), so
+does an open, whose altroot is mounted: only a restart of the rescue system
+closes everything then.  On the running system no dump goes by the file.
 
 ### 3. The backup
 

@@ -423,170 +423,513 @@ pub(crate) fn chosen(
 pub(crate) mod tests {
     use super::*;
     use crate::testutil::TempDir;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     /// An address whose login's password needs encoding, and that
     /// password's forms.
     pub(crate) const ADDRESS: &str = "rest:http://bko:s3%40cr%2fet@nas.local:8000/m";
     pub(crate) const PASSWORD: [&str; 3] = ["s3%40cr%2fet", "s3%40cr%2Fet", "s3@cr/et"];
 
+    /// What `rest_address` says is wrong, in the order it looks.
+    const NO_SCHEME: &str = "no rest:http:// or rest:https:// address";
+    const BLANK: &str = "more than one line, or white space (percent-encode it in a password)";
+    const DELIMITER: &str = "a '?', '#' or '\\' (percent-encode it in a password)";
+    const AT_IN_PATH: &str = "an '@' after the server's name (percent-encode a '/' in a password)";
+    const NO_USER: &str = "a login without a user's name";
+    const RAW_IN_LOGIN: &str =
+        "a login with a character RFC 3986 doesn't allow raw (percent-encode it)";
+    const NO_HOST: &str = "an address without a server's name";
+    const NO_BRACKET: &str = "an IPv6 address without its ']'";
+    const AFTER_BRACKET: &str = "more than a port after an IPv6 address";
+    const BAD_PORT: &str = "a port that isn't a number";
+
+    /// What `address_ok` says of anything but a rest-server's address.
+    const NOT_REST: &str = "doesn't hold a rest-server's address (rest:http://... or rest:https://...); give any other repository with --repo";
+
     /// FILE's path in D, holding TEXT, with MODE.
     pub(crate) fn file(d: &TempDir, name: &str, text: &str, mode: u32) -> String {
         let p = d.path().join(name);
         std::fs::write(&p, text).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        chmod(&p, mode);
         p.display().to_string()
     }
 
-    #[test]
-    fn a_private_file_with_one_address() {
+    fn chmod(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// What `read` makes of a new file that holds TEXT, with MODE.
+    fn read_new(text: &str, mode: u32) -> Result<String, String> {
         let d = TempDir::new("repofile-read");
-        let ok = file(&d, "ok", &format!("{ADDRESS}\n"), 0o600);
-        let a = read(Path::new(&ok)).unwrap();
-        assert_eq!(a.0, ADDRESS);
-        assert_eq!(format!("{a:?}"), "Address(..)");
-        // No login, and an owner-only read: fine too.
-        let plain = file(&d, "plain", "rest:https://nas/m", 0o400);
-        assert_eq!(read(Path::new(&plain)).unwrap().0, "rest:https://nas/m");
-        let why = |text: &str, mode: u32| {
-            let e = read(Path::new(&file(&d, "bad", text, mode))).unwrap_err();
-            assert!(!PASSWORD.iter().any(|p| e.contains(p)), "{e}");
-            std::fs::remove_file(d.path().join("bad")).unwrap();
-            e
-        };
-        assert!(why(ADDRESS, 0o640).contains("mode 640"));
-        assert!(why(ADDRESS, 0o604).contains("mode 604"));
-        assert!(why("", 0o600).contains("rest-server's address"));
-        for other in ["/srv/s3@cr/et", "sftp://u:s3%40cr%2fet@h/x", "s3@cr/et"] {
-            assert!(why(other, 0o600).contains("--repo"), "{other}");
-        }
-        assert!(why(&format!("{ADDRESS}\n{ADDRESS}\n"), 0o600).contains("one line"));
-        assert!(why("rest:http://u:s3@cr et@h/x", 0o600).contains("white space"));
-        assert!(why("rest:http://u:s3%40cr%2fet@/x", 0o600).contains("server's name"));
-        // A password with a character that ends the server's part, raw, is
-        // missed by `url_password`, so it would be in what rustic-bko says
-        // of an address it can't read: never taken.
-        for (bad, say) in [
-            ("rest:http://u:s3/hush@nas/m", "after the server's name"),
-            ("rest:http://u:8000/hush@nas/m", "after the server's name"),
-            ("rest:http://u:s3?hush@nas/m", "'?'"),
-            ("rest:http://u:s3#hush@nas/m", "'?'"),
-            ("rest:http://u:s3\\hush@nas/m", "'?'"),
-            ("rest:http://u:s3/hush", "port"),
-            ("rest:http://u:hush@nas:80x/m", "port"),
-            ("rest:http://u:hush@nas:/m", "port"),
-            ("rest:http://u:hush@[::1/m", "IPv6"),
-            ("rest:http://u:hush@[::1]x/m", "IPv6"),
-            ("rest:http://u:hu@sh@nas/m", "RFC 3986"),
-            ("rest:http://u:hush%4@nas/m", "RFC 3986"),
-            ("rest:http://u:hush\"@nas/m", "RFC 3986"),
-            ("rest:http://:hush@nas/m", "user's name"),
-        ] {
-            let e = why(bad, 0o600);
-            assert!(e.contains(say), "{bad}: {e}");
-            for p in ["hush", "s3", "nas", "hu@"] {
-                assert!(!e.contains(p), "{bad}: {e}");
-            }
-        }
-        for good in [
-            "rest:http://u:p%2Fs%3fs!$&'()*+,;=~@nas:8000/m",
-            "rest:https://u:hush@[::1]:8000",
-            "rest:https://u@nas/",
-        ] {
-            assert_eq!(address_ok(good), Ok(()), "{good}");
-            assert_eq!(url_password(good).is_some(), good.contains("u:"), "{good}");
-        }
-        assert!(why(&format!("{ADDRESS}{}", "x".repeat(5000)), 0o600).contains("no one address"));
-        assert_eq!(read(&d.path().join("none")).unwrap_err(), "isn't there");
-        let link = d.path().join("link");
-        std::os::unix::fs::symlink(&ok, &link).unwrap();
-        assert!(read(&link).unwrap_err().contains("symbolic link"));
-        assert!(read(d.path()).unwrap_err().contains("regular file"));
-        assert!(unusable("k", Path::new(&ok)).unwrap().contains("absolute"));
-        assert_eq!(unusable(&ok, Path::new(&ok)), None);
+        read(Path::new(&file(&d, "url", text, mode))).map(|a| a.0.clone())
+    }
+
+    /// A step's variables: `ENV` once for each of FILES, among others.
+    fn step_env(files: &[&str]) -> Vec<(String, String)> {
+        let var = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let mut env = vec![var("PATH", "/bin")];
+        env.extend(files.iter().map(|f| var(ENV, f)));
+        env.push(var("BKO_REPO_FILE2", "/nowhere/other"));
+        env
     }
 
     #[test]
-    fn given_in_the_environment_only() {
-        let d = TempDir::new("repofile-env");
-        let f = file(&d, "url", ADDRESS, 0o600);
-        let (argv, env) = args("rustic-bko", "--repository", STANDS_FOR, Some(&f), None);
+    fn each_archiver_has_its_variable() {
+        assert_eq!(ENV, "BKO_REPO_FILE");
+        assert_eq!(STANDS_FOR, "the rest-server repository --repo-file names");
+        for (archiver, var) in [
+            ("rustic-bko", "RUSTIC_REPOSITORY"),
+            ("/opt/restic/rustic", "RUSTIC_REPOSITORY"),
+            ("restic-bko", "RESTIC_REPOSITORY"),
+            ("/opt/rustic/restic", "RESTIC_REPOSITORY"),
+        ] {
+            assert_eq!(given_to(archiver), var, "{archiver}");
+        }
+    }
+
+    #[test]
+    fn set_gives_it_in_the_environment_only() {
+        let mut c = Command::new("true");
+        Address(ADDRESS.into()).set(&mut c);
+        assert_eq!(c.get_args().count(), 0);
+        let mut vars: Vec<_> = c.get_envs().collect();
+        vars.sort_unstable();
+        let address = Some(ADDRESS.as_ref());
         assert_eq!(
-            (argv, env.clone()),
-            (vec![], vec![(ENV.to_string(), f.clone())])
+            vars,
+            [
+                ("RESTIC_REPOSITORY".as_ref(), address),
+                ("RUSTIC_REPOSITORY".as_ref(), address)
+            ]
         );
-        assert_eq!(
-            args("rustic-bko", "--repository", "/srv/r", None, None),
-            (
-                vec!["--repository".to_string(), "/srv/r".to_string()],
-                vec![]
-            )
-        );
-        assert!(for_env(&[]).unwrap().is_none());
-        let mut c = Command::new("sh");
-        c.args([
-            "-c",
-            r#"printf '%s\n%s\n' "$RUSTIC_REPOSITORY" "$RESTIC_REPOSITORY""#,
-        ]);
-        for_env(&env).unwrap().unwrap().set(&mut c);
-        assert!(!format!("{:?}", c.get_args()).contains("nas.local"));
-        let out = String::from_utf8(c.output().unwrap().stdout).unwrap();
-        assert_eq!(out, format!("{ADDRESS}\n{ADDRESS}\n"));
-        let e = for_env(&[(ENV.to_string(), "/nowhere/url".into())]).unwrap_err();
-        assert_eq!(e, "--repo-file /nowhere/url: it isn't there");
-        assert!(for_env(&[(ENV.to_string(), "url".into())]).is_err());
+    }
+
+    #[test]
+    fn debug_never_shows_it() {
+        let a = Address(ADDRESS.into());
+        assert_eq!(format!("{a:?} {a:#?}"), "Address(..) Address(..)");
+    }
+
+    /// Looks at the memory the address was in.  Another thread may have it
+    /// by then, but never writes this password there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wiped_when_dropped() {
+        use std::os::unix::fs::FileExt;
+        let Ok(memory) = std::fs::File::open("/proc/self/mem") else {
+            return; // Not every sandbox lets a process read it.
+        };
+        let a = Address(format!("rest:http://u:{}@nas/m", "wipe-me".repeat(50)));
+        let at = a.0.as_ptr().addr() as u64;
+        let mut now = vec![0; a.0.len()];
+        let mut is_there = || {
+            memory.read_exact_at(&mut now, at).is_ok() && now.windows(7).any(|w| w == b"wipe-me")
+        };
+        assert!(is_there());
+        drop(a);
+        assert!(!is_there());
     }
 
     #[test]
     fn every_form_of_the_password_goes() {
-        let a = Address(ADDRESS.to_string());
         for p in PASSWORD {
-            let out = a.scrub(format!("at {p}, {p}\u{e9}\n").as_bytes());
+            let text = format!("{p}{p} at {p}, s3%40{p}\u{e9}\n{p}");
             assert_eq!(
-                String::from_utf8(out).unwrap(),
-                "at REDACTED, REDACTED\u{e9}\n"
+                String::from_utf8(Address(ADDRESS.into()).scrub(text.as_bytes())).unwrap(),
+                "REDACTEDREDACTED at REDACTED, s3%40REDACTED\u{e9}\nREDACTED"
             );
         }
-        assert_eq!(a.scrub(b"\xff nothing"), b"\xff nothing");
-        // No password: nothing to look for.
-        let none = Address("rest:http://u:@nas/r".into());
-        assert_eq!(none.scrub(b"u nas"), b"u nas");
+        for (login, text, scrubbed) in [
+            ("u:hush", "", ""),
+            ("u:hush", "u hus HUSH ush", "u hus HUSH ush"),
+            ("u:hush", "hushush", "REDACTEDush"),
+            ("u:a:b@c", "u a:b b@c a:b@c", "u a:b b@c REDACTED"),
+            // The longest form first: "%25" holds "%".
+            ("u:%25", "%25 %", "REDACTED REDACTED"),
+            ("u:%61b", "%61b ab %61", "REDACTED REDACTED %61"),
+            // Of two as long, the one with the upper-case hex.
+            ("u:%2F%2f", "%2F%2F%2f", "REDACTED%2f"),
+            // Its forms are all the same: not looked for in "REDACTED".
+            ("u:E", "E", "REDACTED"),
+            // Two are the same: not looked for again, over its edge.
+            ("u:D!", "D!!", "REDACTED!"),
+            // It can't be decoded: only as it is.
+            ("u:hush%ff", "hush%ff hush%FF hush", "REDACTED hush%FF hush"),
+            // No password.
+            ("u:", "u: nas", "u: nas"),
+            ("u", "u nas", "u nas"),
+        ] {
+            let a = Address(format!("rest:http://{login}@nas/m"));
+            let out = a.scrub(text.as_bytes());
+            assert_eq!(String::from_utf8(out).unwrap(), scrubbed, "{login}: {text}");
+        }
+        let not_utf8 = Address(ADDRESS.into()).scrub(b"\xff s3@cr/et \xfe");
+        assert_eq!(not_utf8, b"\xff REDACTED \xfe");
     }
 
     #[test]
     fn percent_encoding() {
-        assert_eq!(percent_encode(b"a-Z_0.9~"), "a-Z_0.9~");
+        for b in 0..=u8::MAX {
+            let c = char::from(b);
+            let encoded = if c.is_ascii_alphanumeric() || "-._~".contains(c) {
+                c.to_string()
+            } else {
+                format!("%{b:02X}")
+            };
+            assert_eq!(percent_encode(&[b]), encoded);
+            let decoded = c.is_ascii().then(|| c.to_string());
+            assert_eq!(percent_decode(&format!("%{b:02X}")), decoded, "{b}");
+            assert_eq!(percent_decode(&format!("%{b:02x}")), decoded, "{b}");
+        }
+        assert_eq!(percent_encode(b""), "");
         assert_eq!(percent_encode(b"p@ss w/rd:%"), "p%40ss%20w%2Frd%3A%25");
-        assert_eq!(percent_decode("p%40ss%2fx").as_deref(), Some("p@ss/x"));
-        for bad in ["bad%4", "bad%zz", "bad%+1", "%ff"] {
+        for (encoded, raw) in [
+            ("", ""),
+            ("p%40ss%2fx", "p@ss/x"),
+            ("+ \u{e9}%C3%a9", "+ \u{e9}\u{e9}"),
+            ("%2541", "%41"),
+        ] {
+            assert_eq!(percent_decode(encoded).as_deref(), Some(raw), "{encoded}");
+        }
+        for bad in [
+            "%", "x%4", "x%zz", "%4g", "%g4", "%+1", "%-1", "% 1", "%%41", "%4\u{e9}", "%C3",
+            "%C3x", "%ff",
+        ] {
             assert_eq!(percent_decode(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn password_of_a_url() {
+        for (url, password) in [
+            (ADDRESS, Some("s3%40cr%2fet")),
+            ("rest:https://u:hush@nas", Some("hush")),
+            ("sftp://:hush@nas/m", Some("hush")),
+            ("rest:http://u:a:b@nas/m", Some("a:b")),
+            ("rest:http://u:a@b@nas/m", Some("a@b")),
+            ("rest:http://u:a?b@nas/m://v:c@d", Some("a?b")),
+            ("rest:http://u:@nas/m", None),
+            ("rest:http://u@nas:80/m", None),
+            ("rest:http://nas:80/m", None),
+            ("rest:http://nas/u:hush@m", None),
+            ("rest:http://nas/u:hush@m/n", None),
+            ("rest:u:hush@nas/m", None),
+            ("", None),
+        ] {
+            assert_eq!(url_password(url), password, "{url}");
+        }
+    }
+
+    #[test]
+    fn parts_of_an_address() {
+        for (address, login, host, port, path) in [
+            ("http://nas", None, "nas", None, ""),
+            ("https://u@nas/", Some("u"), "nas", None, ""),
+            ("http://u:@nas//m/", Some("u:"), "nas", None, "/m/"),
+            ("https://u:p@n:0/m:1", Some("u:p"), "n", Some("0"), "m:1"),
+            ("http://nas:123456/[m]", None, "nas", Some("123456"), "[m]"),
+            ("https://[::1]/m", None, "::1", None, "m"),
+            ("http://u:p@[::1]:80", Some("u:p"), "::1", Some("80"), ""),
+            ("http://[]", None, "", None, ""),
+            ("http://n\u{e9}/\"%", None, "n\u{e9}", None, "\"%"),
+            ("http://u:%2F%fa9@n", Some("u:%2F%fa9"), "n", None, ""),
+        ] {
+            let address = format!("rest:{address}");
+            let parts = rest_address(&address).map(|a| (a.login, a.host, a.port, a.path));
+            assert_eq!(parts, Ok((login, host, port, path)), "{address}");
+            assert_eq!(address_ok(&address), Ok(()), "{address}");
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_with_an_address() {
+        for (address, wrong) in [
+            ("", NO_SCHEME),
+            ("rest:http:/nas/m", NO_SCHEME),
+            ("rest:HTTP://nas/m", NO_SCHEME),
+            ("rest:ftp://nas/m", NO_SCHEME),
+            (" rest:http://nas/m", NO_SCHEME),
+            ("http://u:hush ?@nas/m", NO_SCHEME),
+            ("rest:http://nas/m\n", BLANK),
+            ("rest:http://nas/m\u{a0}", BLANK),
+            ("rest:http://nas/m\u{85}", BLANK),
+            ("rest:http://nas/m\u{80}", BLANK),
+            ("rest:http://nas/m\u{2028}", BLANK),
+            ("rest:http://nas/m? x", BLANK),
+            ("rest:http://u:hush/@nas?", DELIMITER),
+            ("rest:http://nas/m#", DELIMITER),
+            ("rest:http://nas\\m", DELIMITER),
+            ("rest:http://u:8000/hush@nas/m", AT_IN_PATH),
+            ("rest:http://:hush@/m@", AT_IN_PATH),
+            ("rest:http://@nas/m", NO_USER),
+            ("rest:http://:hush\"@/m", NO_USER),
+            ("rest:http://\u{e9}@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:hush%4@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:hush%4g@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:hush%g4@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:hush%%41@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:%41%zz@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:hush%41\"@nas/m", RAW_IN_LOGIN),
+            ("rest:http://u:hush%@/m", RAW_IN_LOGIN),
+            ("rest:http://", NO_HOST),
+            ("rest:http://u:hush@/m", NO_HOST),
+            ("rest:http://:80x/m", NO_HOST),
+            ("rest:http://[::1:80x/m", NO_BRACKET),
+            ("rest:http://[::1]80/m", AFTER_BRACKET),
+            ("rest:http://[::1]x:80x/m", AFTER_BRACKET),
+            ("rest:http://[::1]:/m", BAD_PORT),
+            ("rest:http://[::1]:80x/m", BAD_PORT),
+            ("rest:http://[::1]:80]/m", BAD_PORT),
+            ("rest:http://nas:/m", BAD_PORT),
+            ("rest:http://nas:+80/m", BAD_PORT),
+            ("rest:http://nas:8a/m", BAD_PORT),
+            ("rest:http://nas:80:81/m", BAD_PORT),
+            ("rest:http://nas::80/m", BAD_PORT),
+            ("rest:http://nas:\u{664}/m", BAD_PORT),
+            ("rest:http://u:hush", BAD_PORT),
+        ] {
+            assert_eq!(rest_address(address).err(), Some(wrong), "{address}");
+            let clause = match wrong {
+                NO_SCHEME => NOT_REST.to_string(),
+                _ => format!("holds {wrong}"),
+            };
+            assert_eq!(address_ok(address), Err(clause), "{address}");
+        }
+    }
+
+    /// Each ASCII character raw in a password: taken only when no reader
+    /// ends the login there.
+    #[test]
+    fn raw_characters_in_a_password() {
+        for c in (0..128).map(char::from) {
+            let wrong = match c {
+                '\0'..=' ' | '\x7f' => Some(BLANK),
+                '?' | '#' | '\\' => Some(DELIMITER),
+                '/' => Some(AT_IN_PATH),
+                '%' | '@' | '"' | '<' | '>' | '[' | ']' | '^' | '`' | '{' | '|' | '}' => {
+                    Some(RAW_IN_LOGIN)
+                }
+                _ => None,
+            };
+            let address = format!("rest:http://u:a{c}z@nas/m");
+            assert_eq!(rest_address(&address).err(), wrong, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_one_address() {
+        for end in ["", "\n", "\r\n", "\r"] {
+            let read = read_new(&format!("{ADDRESS}{end}"), 0o600);
+            assert_eq!(read.as_deref(), Ok(ADDRESS), "{end:?}");
+        }
+        let holds_blank = format!("holds {BLANK}");
+        for (text, why) in [
+            (String::new(), NOT_REST),
+            ("\n".into(), NOT_REST),
+            ("s3@cr/et".into(), NOT_REST),
+            ("sftp://u:s3%40cr%2fet@h/x".into(), NOT_REST),
+            (format!("\n{ADDRESS}"), NOT_REST),
+            (format!("{ADDRESS}\n\n"), &holds_blank),
+            (format!("{ADDRESS}\r\r\n"), &holds_blank),
+            (format!("{ADDRESS}\n{ADDRESS}\n"), &holds_blank),
+            ("rest:http://u:s3@cr et@h/x".into(), &holds_blank),
+        ] {
+            let e = read_new(&text, 0o600).unwrap_err();
+            assert_eq!(e, why, "{text:?}");
+            assert!(!PASSWORD.iter().any(|p| e.contains(p)), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_at_most_4096_bytes() {
+        let longest = format!("{ADDRESS:x<4096}");
+        assert_eq!(read_new(&longest, 0o600), Ok(longest.clone()));
+        let too_long = Err("is 4097 bytes, no one address".to_string());
+        assert_eq!(read_new(&format!("{longest}\n"), 0o600), too_long);
+        assert_eq!(read_new(&" ".repeat(4097), 0o600), too_long);
+    }
+
+    #[test]
+    fn a_file_only_its_owner_may_read() {
+        for mode in [0o600, 0o400, 0o700, 0o4600] {
+            assert_eq!(read_new(ADDRESS, mode).as_deref(), Ok(ADDRESS), "{mode:o}");
+        }
+        for mode in [0o601, 0o602, 0o604, 0o610, 0o620, 0o640, 0o4604] {
+            let why = format!(
+                "has mode {mode:o}: it holds a login, so only its owner may read it (0600)"
+            );
+            assert_eq!(read_new(ADDRESS, mode), Err(why.clone()));
+            // Said before its size.
+            assert_eq!(read_new(&"x".repeat(4097), mode), Err(why));
+        }
+        // Another user's, said before its mode (0644).  Run as root, the
+        // tests have no such file at hand.
+        let (other, me) = ("/etc/passwd", crate::sys::euid());
+        let uid = std::fs::metadata(other).unwrap().uid();
+        if uid != me {
+            let why = format!("is owned by uid {uid}, not bko-holt's {me}");
+            assert_eq!(read(Path::new(other)).unwrap_err(), why);
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_no_such_file() {
+        let d = TempDir::new("repofile-path");
+        let ok = file(&d, "ok", ADDRESS, 0o600);
+        let at = |name: &str| d.path().join(name);
+        symlink(&ok, at("link")).unwrap();
+        symlink("nowhere", at("dangling")).unwrap();
+        std::fs::create_dir(at("dir")).unwrap();
+        std::fs::write(at("latin1"), b"rest:http://u:hush\xe9@nas/m").unwrap();
+        chmod(&at("latin1"), 0o600);
+        let not_a_directory = std::io::Error::from_raw_os_error(20);
+        for (name, why) in [
+            ("none", "isn't there"),
+            ("link", "is a symbolic link, which is refused"),
+            ("dangling", "is a symbolic link, which is refused"),
+            ("dir", "isn't a regular file"),
+            ("ok/x", &format!("can't be read ({not_a_directory})")),
+            (
+                "latin1",
+                "can't be read (stream did not contain valid UTF-8)",
+            ),
+        ] {
+            assert_eq!(read(&at(name)).unwrap_err(), why, "{name}");
+        }
+        // Its kind is told before its owner.
+        assert_eq!(read(Path::new("/")).unwrap_err(), "isn't a regular file");
+        // A link on the way there is fine.
+        symlink(d.path(), at("up")).unwrap();
+        assert_eq!(read(&at("up/ok")).unwrap().0, ADDRESS);
+    }
+
+    #[test]
+    fn a_fifo_is_not_waited_for() {
+        let d = TempDir::new("repofile-fifo");
+        let fifo = d.path().join("fifo");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read(&fifo).unwrap_err()));
+        // Waits this long only for a `read` that hangs.
+        let why = rx.recv_timeout(std::time::Duration::from_secs(120));
+        assert_eq!(why.as_deref(), Ok("isn't a regular file"));
+    }
+
+    #[test]
+    fn unusable_says_why() {
+        let d = TempDir::new("repofile-unusable");
+        let ok = file(&d, "ok", ADDRESS, 0o600);
+        let none = d.path().join("none");
+        for (name, real, why) in [
+            // Read at REAL, whatever FILE is.
+            ("/nowhere/url", Path::new(&ok), None),
+            (&ok, &none, Some("isn't there")),
+            ("url", Path::new(&ok), Some("isn't an absolute path")),
+            ("", &none, Some("isn't an absolute path")),
+        ] {
+            assert_eq!(unusable(name, real).as_deref(), why, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_steps_variables_name_the_file() {
+        let d = TempDir::new("repofile-env");
+        let ok = file(&d, "ok", ADDRESS, 0o600);
+        let open = file(&d, "open", ADDRESS, 0o644);
+        assert!(for_env(&[]).unwrap().is_none());
+        assert!(for_env(&step_env(&[])).unwrap().is_none());
+        // The last one counts.
+        for files in [&[ok.as_str()][..], &["/nowhere/url", &ok]] {
+            let address = for_env(&step_env(files)).unwrap().unwrap();
+            assert_eq!(address.0, ADDRESS);
+        }
+        for (files, why) in [
+            (
+                &[ok.as_str(), "/nowhere/url"][..],
+                "--repo-file /nowhere/url: it isn't there",
+            ),
+            (&["url"], "--repo-file url: isn't an absolute path"),
+            (&[""], "--repo-file : isn't an absolute path"),
+            (
+                &[&open],
+                &format!(
+                    "--repo-file {open}: it has mode 644: it holds a login, so only its owner may read it (0600)"
+                ),
+            ),
+        ] {
+            assert_eq!(for_env(&step_env(files)).unwrap_err(), why);
+        }
+    }
+
+    #[test]
+    fn a_steps_arguments_never_name_the_file() {
+        // FILE isn't looked at yet, and nothing else counts with it.
+        for (repo, key) in [(STANDS_FOR, None), ("sftp://u@nas/m", Some("/key"))] {
+            assert_eq!(
+                args("rustic-bko", "--repository", repo, Some("/run/url"), key),
+                (vec![], vec![(ENV.to_string(), "/run/url".to_string())])
+            );
+        }
+        assert_eq!(
+            args("restic-bko", "-r", "/srv/r", None, None),
+            (vec!["-r".into(), "/srv/r".into()], vec![])
+        );
+        // An sftp repository is `archiver_repo`'s to say, KEY with it.
+        let (sftp, key) = ("sftp://u@nas/m", Some("/key"));
+        for archiver in ["rustic-bko", "restic-bko"] {
+            let (repo, env) = crate::sftp::archiver_repo(archiver, sftp, key);
+            assert_eq!(
+                args(archiver, "--repo", sftp, None, key),
+                (vec!["--repo".into(), repo], env),
+                "{archiver}"
+            );
         }
     }
 
     #[test]
     fn one_of_repo_and_repo_file() {
         let d = TempDir::new("repofile-chosen");
-        let f = file(&d, "url", ADDRESS, 0o600);
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let c =
-            |r: Option<&str>, f: Option<&str>, json| chosen(r.map(String::from), f, json, "it is");
-        assert_eq!(c(Some("/r"), None, true).as_deref(), Ok("/r"));
-        assert_eq!(c(None, Some(&f), true).as_deref(), Ok(STANDS_FOR));
-        assert!(c(None, None, false).unwrap_err().contains("--repo REPO"));
-        assert!(
-            c(Some("/r"), Some(&f), false)
-                .unwrap_err()
-                .contains("give one")
+        // A newline at its end is fine, under --json too.
+        let f = file(&d, "url", &format!("{ADDRESS}\n"), 0o600);
+        let none = d.path().join("none").display().to_string();
+        let choose = |repo: Option<&str>, file, json| {
+            chosen(repo.map(String::from), file, json, "to look in")
+        };
+        let not_there = format!("--repo-file {none}: it isn't there");
+        let in_the_open = format!(
+            "--repo-file {f}: is in a directory of mode 755: group or others may reach it; under --json it must be a private file of bko-holt's own user"
         );
-        let e = c(Some(ADDRESS), None, false).unwrap_err();
-        assert!(e.contains("--repo-file") && !e.contains("s3"), "{e}");
+        let give_one = Err("--repo and --repo-file: give one");
+        let has_password = Err(
+            "--repo: the repository's URL holds a password; a rest-server's login goes in --repo-file FILE, never on the command line",
+        );
+        for json in [false, true] {
+            for (repo, file, want) in [
+                (None, None, Err("--repo REPO: the repository to look in")),
+                (Some("/r"), None, Ok("/r")),
+                (Some("rest:http://u@nas/m"), None, Ok("rest:http://u@nas/m")),
+                (Some(ADDRESS), None, has_password),
+                (Some("sftp://u:hush@nas/m"), None, has_password),
+                (Some("rest:http://u:@nas/m"), None, has_password),
+                (Some("/r"), Some(f.as_str()), give_one),
+                (Some(ADDRESS), Some("url"), give_one),
+                (
+                    None,
+                    Some("url"),
+                    Err("--repo-file url: it isn't an absolute path"),
+                ),
+                (None, Some(&none), Err(not_there.as_str())),
+            ] {
+                let got = choose(repo, file, json);
+                assert_eq!(got.as_deref().map_err(String::as_str), want);
+            }
+        }
         // In a directory others may enter: text mode only.
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(c(None, Some(&f), false).is_ok());
-        assert!(
-            c(None, Some(&f), true)
-                .unwrap_err()
-                .contains("directory of mode")
-        );
+        chmod(d.path(), 0o755);
+        assert_eq!(choose(None, Some(&f), false).as_deref(), Ok(STANDS_FOR));
+        assert_eq!(choose(None, Some(&f), true), Err(in_the_open));
+        chmod(d.path(), 0o700);
+        assert_eq!(choose(None, Some(&f), true).as_deref(), Ok(STANDS_FOR));
     }
 }

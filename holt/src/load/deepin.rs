@@ -140,6 +140,7 @@ END
 /// and a pending merge or cleanup, which deepin's next start does.  `$now`
 /// has the ids found, as `$want` has the dump's, and `$nd` their number.
 fn check_deployments() -> String {
+    // autorewritten
     format!(
         r#"now=; nd=0
 for i in $(sed '/:/d' "$t/{MARKER}"); do

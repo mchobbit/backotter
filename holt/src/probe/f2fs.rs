@@ -1,6 +1,7 @@
 //! F2FS: its superblock, at 1 KiB (and a backup copy one block later).  It is
 //! the kernel's packed, little-endian struct `f2fs_super_block`
-//! (`include/linux/f2fs_fs.h`).
+//! (`include/linux/f2fs_fs.h`): each field read here has the struct's name
+//! beside its offset.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -11,7 +12,7 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, le16, le32, le64, sub, uuid};
+use crate::bytes::{ByteSource, le16, le32, le64, sub, utf16le, uuid};
 use crate::json::Obj;
 
 const MAGIC: u32 = 0xF2F5_2010;
@@ -40,7 +41,10 @@ pub fn checkpoints(src: &dyn ByteSource) -> Option<(u64, u64)> {
     Some((start, len))
 }
 
-/// The superblock's feature bits, by the names mkfs.f2fs -O takes.
+const CASEFOLD: u32 = 0x1000;
+
+/// The superblock's feature bits, by the names mkfs.f2fs -O takes (`blkzoned`
+/// and `atomic_write`, which it doesn't take, by the kernel's).
 pub const FEATURES: &[(u32, &str)] = &[
     (0x0001, "encrypt"),
     (0x0002, "blkzoned"),
@@ -54,72 +58,70 @@ pub const FEATURES: &[(u32, &str)] = &[
     (0x0200, "lost_found"),
     (0x0400, "verity"),
     (0x0800, "sb_checksum"),
-    (0x1000, "casefold"),
+    (CASEFOLD, "casefold"),
     (0x2000, "compression"),
     (0x4000, "ro"),
 ];
 
-/// The volume name: up to 512 UTF-16LE units, zero-padded.
-fn volume_name(b: &[u8]) -> Option<String> {
-    let units: Vec<u16> = b
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .take_while(|&u| u != 0)
-        .collect();
-    let s = String::from_utf16_lossy(&units);
-    (!s.is_empty()).then_some(s)
+/// The names of the bits set in FEATURE, the lowest first; a bit that has no
+/// name goes by its number.
+fn feature_names(feature: u32) -> Vec<String> {
+    (0..u32::BITS)
+        .filter(|bit| feature & (1 << bit) != 0)
+        .map(|bit| {
+            let known = FEATURES.iter().find(|(flag, _)| *flag == 1 << bit);
+            known.map_or_else(|| format!("feature_bit{bit}"), |(_, name)| name.to_string())
+        })
+        .collect()
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
-    let b = src.read_exact_at(1024, 3072)?;
-    if le32(&b, 0) != MAGIC {
+    // autorewritten
+    let sb = superblock(src, 3072)?;
+    let major_ver = le16(&sb, 4);
+    let minor_ver = le16(&sb, 6);
+    let log_sectorsize = le32(&sb, 8);
+    let log_blocksize = le32(&sb, 16);
+    let log_blocks_per_seg = le32(&sb, 20);
+    let segs_per_sec = le32(&sb, 24);
+    let secs_per_zone = le32(&sb, 28);
+    let blocks = le64(&sb, 36); // block_count
+    let segment_count = le32(&sb, 48);
+    let volume_uuid = sub(&sb, 108, 16); // uuid
+    // 512 units of UTF-16; a name that fills them all has no zero after it.
+    let volume_name = sub(&sb, 124, 1024);
+    let feature = le32(&sb, 2180);
+    let s_encoding = le16(&sb, 2758);
+
+    // From a sector to 64 KiB: Linux mounts only blocks of its page's size,
+    // which is seldom larger.
+    if !(9..=16).contains(&log_blocksize) {
         return None;
     }
-    let log_block = le32(&b, 16);
-    if !(9..=16).contains(&log_block) {
-        return None;
-    }
-    let block = 1u64 << log_block;
-    let blocks = le64(&b, 36);
-    let feature = le32(&b, 2180);
-    let mut names = Vec::new();
-    for bit in 0..32 {
-        if feature & (1 << bit) != 0 {
-            match FEATURES.iter().find(|(v, _)| *v == 1 << bit) {
-                Some((_, n)) => names.push(n.to_string()),
-                None => names.push(format!("feature_bit{bit}")),
-            }
-        }
-    }
-    let mut d = Obj::new()
-        .set("block_size", block)
-        .set("blocks", blocks)
-        .set("size_bytes", blocks * block)
-        .set("sector_size", 1u64 << le32(&b, 8).min(16))
-        .set("blocks_per_segment", 1u64 << le32(&b, 20).min(16))
-        .set("segments_per_section", le32(&b, 24))
-        .set("sections_per_zone", le32(&b, 28))
-        .set("segment_count", le32(&b, 48))
-        .set("features", names);
-    if feature & 0x1000 != 0 {
-        // s_encoding: 1 is UTF-8 (12.1).
-        d.put(
-            "encoding",
-            if le16(&b, 2758) == 1 {
-                "utf8"
-            } else {
-                "unknown"
-            },
-        );
-    }
-    let version = format!("{}.{}", le16(&b, 4), le16(&b, 6));
+    let block = 1u64 << log_blocksize;
+    let casefold = feature & CASEFOLD != 0;
+    // 1 is UTF-8 (12.1), the only one the kernel knows.
+    let encoding = if s_encoding == 1 { "utf8" } else { "unknown" };
+
     Some(Content {
         kind: "f2fs".into(),
         usage: "filesystem",
-        uuid: Some(uuid(sub(&b, 108, 16))),
-        label: volume_name(sub(&b, 124, 1024)),
-        version: Some(version),
-        details: d,
+        uuid: Some(uuid(volume_uuid)),
+        label: Some(utf16le(volume_name)).filter(|name| !name.is_empty()),
+        version: Some(format!("{major_ver}.{minor_ver}")),
+        details: Obj::new()
+            .set("block_size", block)
+            .set("blocks", blocks)
+            .set("size_bytes", blocks * block)
+            // Nothing has checked these two logarithms: capped at 2^16, the
+            // largest block's 64 KiB.
+            .set("sector_size", 1u64 << log_sectorsize.min(16))
+            .set("blocks_per_segment", 1u64 << log_blocks_per_seg.min(16))
+            .set("segments_per_section", segs_per_sec)
+            .set("sections_per_zone", secs_per_zone)
+            .set("segment_count", segment_count)
+            .set("features", feature_names(feature))
+            .set_some("encoding", casefold.then_some(encoding)),
         extra: None,
     })
 }

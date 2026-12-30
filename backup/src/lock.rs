@@ -1,7 +1,9 @@
-//! One run at a time: `flock /run/backotter/bko-backup.lock`
-//! (docs/design/bko-backup.md, "Run sequence"); a second run exits 4.
+//! One run at a time (docs/design/bko-backup.md, "Run sequence"): a run holds
+//! an flock(2) on `/run/backotter/bko-backup.lock`, and a second one exits 4.
+//! The file stays when the run ends: that it is there says nothing.
 
-use std::os::fd::AsRawFd;
+use std::fs::{self, DirBuilder, File, Permissions, TryLockError};
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -12,75 +14,71 @@ pub const LOCK_FILE: &str = "bko-backup.lock";
 /// ends, however it ends).
 #[derive(Debug)]
 pub struct Lock {
-    _file: std::fs::File,
+    _file: File,
 }
 
-// SAFETY: flock(2) has this signature in every libc of the systems this
-// builds for, and takes no pointer, so it is safe to call.
-unsafe extern "C" {
-    safe fn flock(fd: std::os::raw::c_int, op: std::os::raw::c_int) -> std::os::raw::c_int;
-}
-const LOCK_EX: std::os::raw::c_int = 2;
-const LOCK_NB: std::os::raw::c_int = 4;
-
-/// Takes the lock FILE in DIR (made, mode 0700, when it isn't there; its
-/// parent must be).  None: another process holds it.
+/// Takes the lock FILE in DIR, each made when it isn't there (DIR with mode
+/// 0700; its parent must be there).  None: it is held already.
 ///
 /// # Errors
 ///
-/// DIR or FILE isn't the tool's own (a link, another user's, open to
-/// others), or can't be made or opened.
+/// DIR isn't a directory of this user's that only it can write, FILE isn't
+/// a plain file (a link is neither), or one of them can't be made, opened
+/// or locked.
 pub fn take(dir: &Path, file: &str) -> Result<Option<Lock>, String> {
+    // autorewritten
     let me = bko_holt::sys::euid();
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(dir)
-                .and_then(|()| {
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                })
-                .or_else(|e| {
-                    // Another run made it first.
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                })
-                .map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-        }
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    match fs::symlink_metadata(dir) {
         Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            make_dir(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+        }
+        Err(e) => return Err(failed_at(dir)(e)),
     }
-    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !m.is_dir() || m.uid() != me || m.mode() & 0o022 != 0 {
+    // Looked at again, whoever made it.
+    let found = fs::symlink_metadata(dir).map_err(failed_at(dir))?;
+    if !found.is_dir() || found.uid() != me || found.mode() & 0o022 != 0 {
         return Err(format!(
             "{} isn't a directory of user {me}'s that only it can write",
             dir.display()
         ));
     }
-    let p = dir.join(file);
-    if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file()) {
-        return Err(format!("{} isn't a plain file", p.display()));
+
+    let path = dir.join(file);
+    if fs::symlink_metadata(&path).is_ok_and(|found| !found.is_file()) {
+        return Err(format!("{} isn't a plain file", path.display()));
     }
-    let f = std::fs::OpenOptions::new()
+    let file = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(&p)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    if flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 {
-        return Ok(Some(Lock { _file: f }));
+        .open(&path)
+        .map_err(failed_at(&path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock { _file: file })),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(failed_at(&path)(e)),
     }
-    let e = std::io::Error::last_os_error();
-    if e.kind() == std::io::ErrorKind::WouldBlock {
-        Ok(None)
-    } else {
-        Err(format!("{}: {e}", p.display()))
+}
+
+/// Makes DIR, unless another run makes it first.  Its mode is set again:
+/// mkdir(2)'s loses the umask's bits and gains a parent's set-group-ID bit.
+fn make_dir(dir: &Path) -> io::Result<()> {
+    let made = DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .and_then(|()| fs::set_permissions(dir, Permissions::from_mode(0o700)));
+    match made {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        made => made,
     }
+}
+
+/// An error's text, PATH before it.
+fn failed_at(path: &Path) -> impl FnOnce(io::Error) -> String {
+    move |e| format!("{}: {e}", path.display())
 }
 
 /// Whether FREE holds within 10 s: a program that another test is starting

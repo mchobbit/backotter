@@ -1,87 +1,94 @@
-//! The layout file every `bko-holt load` of this session reads: the disk
-//! layout the chosen snapshot's own system.json carries, else the one the
-//! chosen machine's system.json on the stick carries, written once a
-//! snapshot into the session's directory (0700).
+//! The layout file that every `bko-holt load` of this session reads: the old
+//! disks' layout, found once for the chosen snapshot and written into the
+//! session's directory (0700); and the LUKS2 headers that go with it.
 //!
-//! First the snapshot's own (holt-json.md's open question 15, approved
-//! 2026-11-26; stick-config.md's "Which copy wins", step 2): once the
-//! password is in and the snapshot chosen, `bko-holt snapshot-layout OUT
-//! --repo URL --password-file FILE --snapshot ID [--install-id ID] --json`
-//! reads `/.bko-holt/system.json` from that snapshot, checks it as `stick
-//! --copy` checks the stick's (and that it is the chosen machine's), and
-//! writes its `layout` to OUT.  The stick's copy is some backup's (the
-//! newest one the stick was plugged in for), so only the snapshot's own is
-//! the layout of the backup restored.  A snapshot that holds none (a backup
-//! from before the backup tool kept one, bko-holt's `no_system_json`) falls
-//! back to the stick's copy, as before; any other failure is a problem
-//! screen, never that fallback.  A bko-holt whose api document doesn't list
-//! `snapshot_layout` isn't asked: the stick's copy, as before.
+//! # Which layout
 //!
-//! Not every snapshot without one is from before (holt-json.md's open
-//! question 22, approved 2026-11-26): the backup tool tags a snapshot whose
-//! read-back failed `bko-unchecked`, and the stick's system.json says since
-//! when the machine's backups hold their own (`layouts_since`).  For a
-//! snapshot so tagged, or one at or after that time, `no_system_json` is a
-//! problem screen ("this backup's layout is missing"), never the stick's
-//! copy: that is some other backup's layout.
+//! 1. The snapshot's own (holt-json.md's open question 15, approved
+//!    2026-11-26; stick-config.md's "Which copy wins", step 2): the backup
+//!    keeps `/.bko-holt/system.json`, and that alone is sure to be the layout
+//!    of the backup restored.  `bko-holt snapshot-layout OUT --repo URL
+//!    --password-file FILE --snapshot ID [--install-id ID] --json` reads it
+//!    once the password is in and the snapshot chosen, checks it as `stick
+//!    --copy` checks the stick's, and that it is the chosen machine's, and
+//!    writes its `layout` to OUT.
+//! 2. The stick's copy (open question 8, approved 2026-11-26): `bko-holt stick
+//!    --copy INSTALL_ID OUT --json` writes the `layout` of the chosen
+//!    machine's system.json.  That is some backup's, the newest one the stick
+//!    was plugged in for, so it serves only a snapshot that holds none
+//!    (`no_system_json`: from before the backup tool kept one), or a bko-holt
+//!    whose api document doesn't list `snapshot_layout`.  Any other failure of
+//!    step 1 is a problem screen, never this fallback.
 //!
-//! Disks says where the layout came from (rescue-screens.md, Snapshot):
-//! the backup's own, when the stick's copy of the chosen machine (`stick
-//! --copy` into a second file, compared as JSON and wiped) is another
-//! layout: "This backup's disk layout differs from the stick's copy; the
-//! backup's is used"; and the stick's copy for a backup that holds none,
-//! with when the stick's copy was written (stick-config.md's "Which copy
-//! wins", step 3).  A layout from a bko-holt that can't ask, or for a
-//! typed address, says nothing.  When the stick's bko-holt doesn't list
-//! `layouts_since` (open question 32) and the machine's row has no such
-//! member (not even null), the stick's copy is still used, but Disks says
-//! the backup may have been made since its backups began to keep one:
-//! such a bko-holt drops the time.  A row with the member, null or a time,
-//! is from a bko-holt that passes it on (from 26a79e4a), and is trusted.
+//! Not every snapshot without a layout is from before (open question 22,
+//! approved 2026-11-26).  The backup tool tags one whose read-back failed
+//! `bko-unchecked`, and the stick's system.json says since when the machine's
+//! backups hold their own (`layouts_since`).  A snapshot so tagged, or made at
+//! or after that time, should hold one: a problem screen says that it is
+//! missing, and the stick's copy, some other backup's, isn't used.
 //!
-//! The stick's copy: `bko-holt stick --copy INSTALL_ID OUT --json`
-//! (holt-json.md's open question 8, approved 2026-11-26).
+//! A typed address has no system.json on the stick: only step 1, with no
+//! install ID, and a screen says so when that gives none.  An old stick's
+//! snapshot has neither: its folder saved the layout (`App::old_layout`).
+//!
+//! # What Disks says of it (rescue-screens.md, Snapshot)
+//!
+//! - The snapshot's own, when the stick's copy (put in a second file, compared
+//!   as JSON and wiped) is another layout: that they differ, and that the
+//!   backup's is used.
+//! - The stick's copy, for a snapshot that holds none: so, and when that copy
+//!   was written (stick-config.md's "Which copy wins", step 3).
+//! - The same from a bko-holt that may have dropped `layouts_since` (open
+//!   question 32): also that the backup may have been made since then.
+//! - The one an old stick's folder saved: so, and when it was saved.
+//! - Nothing for a layout from a bko-holt that can't ask, or a typed address.
+//!
+//! # The stick's copy
 //!
 //! bko-holt finds the config partition as `stick --json` did, checks the
-//! machine's system.json against its `.sha256`, and writes the dump it
-//! carries (its `layout`) to OUT, a new 0600 file: parsed from the bytes it
-//! checked, with no second read, and printed as dump prints it.  So
-//! bko-rescue mounts nothing to have it and reads no FAT (D11), and what
-//! load reads is the JSON whose checksum was checked.  bko-holt's
-//! refusal (no layout in system.json, a checksum gone bad since, a layout
-//! load won't take) is shown in its words on the Disks screen.  A typed
-//! location has no system.json on the stick: only the snapshot's own then,
-//! asked with no install ID, and without it a screen says there is none.
+//! machine's system.json against its `.sha256`, and writes the dump it carries
+//! to OUT, a new 0600 file: parsed from the bytes it checked, with no second
+//! read, and printed as dump prints it.  So bko-rescue mounts nothing and
+//! reads no FAT (D11), and load reads the JSON whose checksum was checked.
+//! bko-holt's refusal (no layout in system.json, a checksum gone bad since, a
+//! layout load won't take) is shown in its words on the Disks screen.
 //!
-//! A layout that kept LUKS2 headers (`dump --keep-luks-header`, Ubuntu
-//! Core's encryption always: the copy document's `luks_headers` counts
-//! them) needs their files, which the backup holds (holt-json.md's open
-//! question 12, approved 2026-11-26).  Once the password is in and the
-//! snapshot chosen, before the first plan, `bko-holt luks-headers LAYOUT
-//! DIR --repo URL --password-file FILE --snapshot ID --json` fetches them
-//! into DIR, `h` in the session's directory: bko-holt makes it 0700, each
-//! header 0600, checked against the dump's size and SHA-256 (the layout's:
-//! the snapshot's own, so its headers match).  Every load then gets
-//! `--luks-header-dir DIR`.  Another snapshot finds its layout and fetches
-//! them again; the session's end wipes them with the rest (key material).
+//! # The LUKS2 headers
+//!
+//! A layout may keep LUKS2 headers (`dump --keep-luks-header`, Ubuntu Core's
+//! encryption always: `luks_headers` in bko-holt's answer counts them), whose
+//! files the backup holds (open question 12, approved 2026-11-26).  Once the
+//! password is in and the snapshot chosen, before the first plan, `bko-holt
+//! luks-headers LAYOUT DIR --repo URL --password-file FILE --snapshot ID
+//! --json` fetches them into DIR, `h` in the session's directory: bko-holt
+//! makes it 0700, each header 0600, and checks each against the size and
+//! SHA-256 in the layout (the snapshot's own, so its headers match).  Every
+//! load then gets `--luks-header-dir DIR`.  When another snapshot is chosen,
+//! its layout is found and its headers are fetched; the session's end wipes
+//! them with the rest (they are key material).
 
 use std::path::{Path, PathBuf};
 
 use super::holt_args::HoltCmd;
 use super::strings as s;
 use super::sys;
+use super::time;
 use super::{document, raw_lines, same_version, wait, App, Go, Problem};
+use crate::json::{self, Value};
 use crate::text::{cap, Clean};
 use crate::ui::Ui;
 
-/// Its name in the session's directory.
+/// The layout file, in the session's directory.
 pub const NAME: &str = "layout.json";
+
+/// The stick's copy, there only while it is compared with the snapshot's own.
+const STICK_NAME: &str = "stick-layout.json";
+
+/// The headers' directory, in the session's.
+pub const HEADERS_DIR: &str = "h";
 
 /// The `bko-holt-stick-copy` schema read.
 pub const COPY_SCHEMA: u64 = 1;
-
-/// The headers' directory's name in the session's directory.
-pub const HEADERS_DIR: &str = "h";
 
 /// The `bko-holt-luks-headers` schema read.
 pub const HEADERS_SCHEMA: u64 = 1;
@@ -95,55 +102,23 @@ pub const SNAP_SCHEMA: u64 = 1;
 /// has no cap).  The gauge's Back stops it before then.
 pub const SNAP_MS: u64 = 1_800_000;
 
+/// How long fetching the headers may take: two Ubuntu Core headers are
+/// 13 MiB, a big keyslots area 128 MiB each, over the network.
+pub const HEADERS_MS: u64 = 600_000;
+
 /// The most an old stick's saved layout may be (a dump of many disks is
 /// well under 1 MiB).
 pub const OLD_LAYOUT_MAX: usize = 16 * 1024 * 1024;
 
-/// `YYYYMMDD-HHMMSS` (UTC) as seconds since 1970.
-fn stamp_time(s: &str) -> Option<i64> {
-    let n = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
-    let (y, mo, d) = (n(0..4)?, n(4..6)?, n(6..8)?);
-    let (h, mi, se) = (n(9..11)?, n(11..13)?, n(13..15)?);
-    if s.len() != 15 || !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
-        return None;
-    }
-    Some(super::time::days_from_civil(y, u32::try_from(mo).ok()?, u32::try_from(d).ok()?) * 86_400 + h * 3600 + mi * 60 + se)
-}
-
-/// The stick's copy's file in the session's directory, compared with the
-/// snapshot's own and wiped.
-const STICK_NAME: &str = "stick-layout.json";
-
-/// How long a fetch may take: two Ubuntu Core headers are 13 MiB, a big
-/// keyslots area 128 MiB each, over the network.
-pub const HEADERS_MS: u64 = 600_000;
-
-/// Whether the document V names COUNT headers, each a plain file in DIR.
-fn headers_there(v: &crate::json::Value, dir: &Path, count: u64) -> bool {
-    let rows = v.get_arr("headers").map(Vec::as_slice).unwrap_or(&[]);
-    rows.len() as u64 == count
-        && rows.iter().all(|r| {
-            let file = r.get_str("file").unwrap_or("");
-            let plain = !file.is_empty() && !file.starts_with('.') && !file.contains('/');
-            let p = dir.join(file);
-            plain && r.get_str("path") == p.to_str() && std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && Some(m.len()) == r.get_u64("bytes"))
-        })
-}
-
-/// An install ID as bko-holt names a machine: a UUID's shape, so nothing
-/// else ever reaches its argument list.
-pub fn install_id_ok(id: &str) -> bool {
-    let b = id.as_bytes();
-    b.len() == 36 && b.iter().enumerate().all(|(i, &c)| if matches!(i, 8 | 13 | 18 | 23) { c == b'-' } else { c.is_ascii_hexdigit() })
-}
-
-/// Why there is no layout file: the words, and whether bko-holt said the
-/// machine's system.json carries none (`no_layout`: none written, or left
-/// out by the backup tool for the stick's room, holt-json.md's open
-/// question 16), which the Disks screen answers with its own words.
+/// Why there is no layout file, for the Disks screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NoLayout {
+    /// What happened, in words.
     pub what: String,
+    /// bko-holt said that the machine's system.json on the stick carries none
+    /// (`no_layout`: none written, or left out by the backup tool for the
+    /// stick's room, holt-json.md's open question 16).  Disks has its own
+    /// words for that.
     pub none_on_stick: bool,
     /// The snapshot was asked for its own, and holds none (`no_system_json`).
     pub none_in_backup: bool,
@@ -155,28 +130,69 @@ impl NoLayout {
     }
 }
 
-/// What the snapshot said of its own layout.
+/// Why `App::layout_file` gives none.
+#[derive(Debug)]
+pub(crate) enum LayoutErr {
+    /// There is no layout: Disks shows why.
+    None(NoLayout),
+    /// Where to go: a problem screen was shown, or a gauge left.
+    Go(Go),
+}
+
+/// What came of asking the snapshot for its own layout.
 enum Own {
     /// Written: the layout file.
     Written(PathBuf),
-    /// It holds none (`no_system_json`).
+    /// It holds none (`no_system_json`), and needn't.
     NoneThere,
     /// Not asked: a bko-holt that can't, or nothing to ask with.
     NotAsked,
 }
 
-/// Why the layout file isn't there: no layout (a screen of its own), or
-/// where to go, its problem screen shown.
-#[derive(Debug)]
-pub(crate) enum LayoutErr {
-    None(NoLayout),
-    Go(Go),
+/// An install ID as bko-holt names a machine: a UUID's shape, so nothing
+/// else ever reaches its argument list.
+pub fn install_id_ok(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
-/// Whether a run's standard output is bko-holt's refusal CODE.
-fn is_refusal(x: &sys::Output, code: &str) -> bool {
-    let v = std::str::from_utf8(&x.stdout).ok().and_then(|t| crate::json::parse(t.trim()).ok());
-    v.is_some_and(|v| v.get_str("format") == Some("bko-holt-error") && v.get_str("code") == Some(code))
+/// `YYYYMMDD-HHMMSS` (UTC) as seconds since 1970; None when it is no time.
+/// scan.rs passes on stamps of that shape only, so the `-` isn't looked at.
+fn stamp_time(stamp: &str) -> Option<i64> {
+    // autorewritten
+    fn part<T: std::str::FromStr>(stamp: &str, at: std::ops::Range<usize>) -> Option<T> {
+        stamp.get(at)?.parse().ok()
+    }
+    let (year, month, day): (i64, u32, u32) = (part(stamp, 0..4)?, part(stamp, 4..6)?, part(stamp, 6..8)?);
+    let (hour, min, sec): (i64, i64, i64) = (part(stamp, 9..11)?, part(stamp, 11..13)?, part(stamp, 13..15)?);
+    // Second 60 is a leap second.
+    let is_time =
+        stamp.len() == 15 && (1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23 && min <= 59 && sec <= 60;
+    is_time.then(|| time::days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+/// How long the plain file at PATH is.  None: there is nothing, or something
+/// else, a link too.
+fn plain_size(path: &Path) -> Option<u64> {
+    std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// Whether the document V names COUNT headers, each a plain file in DIR.
+fn headers_there(v: &Value, dir: &Path, count: u64) -> bool {
+    let is_there = |row: &Value| {
+        let name = row.get_str("file").unwrap_or("");
+        let file = dir.join(name);
+        let in_dir = !name.is_empty() && !name.starts_with('.') && !name.contains('/');
+        in_dir && row.get_str("path") == file.to_str() && plain_size(&file).is_some_and(|size| row.get_u64("bytes") == Some(size))
+    };
+    let rows = v.arr_at(&["headers"]);
+    rows.len() as u64 == count && rows.iter().all(is_there)
+}
+
+/// Whether RUN's standard output is bko-holt's refusal CODE.
+fn is_refusal(run: &sys::Output, code: &str) -> bool {
+    let doc = std::str::from_utf8(&run.stdout).ok().and_then(|text| json::parse(text.trim()).ok());
+    doc.is_some_and(|v| v.get_str("format") == Some("bko-holt-error") && v.get_str("code") == Some(code))
 }
 
 impl App {
@@ -262,37 +278,9 @@ impl App {
         self.layout_note = Some(s::layout_from_old(when.as_deref()));
         Ok(out)
     }
+}
 
-    /// Whether the stick holds a copy of the chosen machine's layout, and
-    /// it is another layout than OWN's (compared as JSON).  No machine, no
-    /// copy, a refusal: false, nothing to say.
-    fn differs_from_stick(&mut self, own: &Path) -> bool {
-        let Some(m) = self.chosen().cloned() else { return false };
-        if !install_id_ok(&m.install_id) {
-            return false;
-        }
-        let out = self.session.path(STICK_NAME);
-        sys::wipe_file(&out);
-        let Some(cmd) = self.holt_cmd(&HoltCmd::StickCopy { install_id: &m.install_id, out: &out }) else { return false };
-        let x = wait(self.sys.start(cmd), &mut *self.sys);
-        let version = self.version.clone();
-        let doc = document(&x, "bko-holt-stick-copy").and_then(|v| same_version(v, COPY_SCHEMA, version.as_deref()));
-        let size = std::fs::symlink_metadata(&out).ok().filter(|f| f.is_file()).map(|f| f.len());
-        let theirs = match doc {
-            Ok(v) if x.code == Some(0) && v.get_str("install_id").is_some_and(|i| i.eq_ignore_ascii_case(&m.install_id)) && size.is_some() && v.get_u64("bytes") == size => std::fs::read(&out).ok(),
-            _ => None,
-        };
-        sys::wipe_file(&out);
-        let parse = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|t| crate::json::parse(t).ok());
-        match (theirs, std::fs::read(own).ok()) {
-            (Some(a), Some(b)) => match (parse(&a), parse(&b)) {
-                (Some(a), Some(b)) => a != b,
-                _ => a != b,
-            },
-            _ => false,
-        }
-    }
-
+impl App {
     /// The chosen snapshot's own layout (open question 15).  Err is where
     /// to go, its problem screen shown.
     fn snapshot_layout(&mut self, ui: &mut dyn Ui) -> Result<Own, Go> {
@@ -425,6 +413,38 @@ impl App {
             back: Some(Go::Back),
         };
         self.problem(ui, p)
+    }
+}
+
+impl App {
+    /// Whether the stick holds a copy of the chosen machine's layout, and
+    /// it is another layout than OWN's (compared as JSON).  No machine, no
+    /// copy, a refusal: false, nothing to say.
+    fn differs_from_stick(&mut self, own: &Path) -> bool {
+        let Some(m) = self.chosen().cloned() else { return false };
+        if !install_id_ok(&m.install_id) {
+            return false;
+        }
+        let out = self.session.path(STICK_NAME);
+        sys::wipe_file(&out);
+        let Some(cmd) = self.holt_cmd(&HoltCmd::StickCopy { install_id: &m.install_id, out: &out }) else { return false };
+        let x = wait(self.sys.start(cmd), &mut *self.sys);
+        let version = self.version.clone();
+        let doc = document(&x, "bko-holt-stick-copy").and_then(|v| same_version(v, COPY_SCHEMA, version.as_deref()));
+        let size = std::fs::symlink_metadata(&out).ok().filter(|f| f.is_file()).map(|f| f.len());
+        let theirs = match doc {
+            Ok(v) if x.code == Some(0) && v.get_str("install_id").is_some_and(|i| i.eq_ignore_ascii_case(&m.install_id)) && size.is_some() && v.get_u64("bytes") == size => std::fs::read(&out).ok(),
+            _ => None,
+        };
+        sys::wipe_file(&out);
+        let parse = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|t| crate::json::parse(t).ok());
+        match (theirs, std::fs::read(own).ok()) {
+            (Some(a), Some(b)) => match (parse(&a), parse(&b)) {
+                (Some(a), Some(b)) => a != b,
+                _ => a != b,
+            },
+            _ => false,
+        }
     }
 
     /// The stick's copy of the chosen machine's layout; ASKED: the

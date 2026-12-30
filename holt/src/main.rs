@@ -163,13 +163,15 @@ const DUMP_VALUE_FLAGS: &[&str] = &[
 ];
 
 fn main() -> ExitCode {
+    // autorewritten
     // std::env::args() would panic on an argument that isn't UTF-8.
-    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let args: Vec<String> = given
-        .iter()
-        .filter_map(|a| a.to_str().map(str::to_string))
+    let given: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
         .collect();
-    if let Some(i) = given.iter().position(|a| a.to_str().is_none()) {
+    let odd = given.iter().position(Result::is_err);
+    let args: Vec<String> = given.into_iter().flatten().collect();
+    if let Some(i) = odd {
         return not_utf8(i + 1, &args);
     }
     let code = command(&args);
@@ -192,25 +194,26 @@ fn main() -> ExitCode {
 /// stick call for a reboot over disks that are closed).  `source open`'s
 /// isn't one: what it opened is only in its text.
 fn tells_what_it_did(args: &[String]) -> bool {
-    let Some(cmd) = args.first().map(String::as_str) else {
+    // autorewritten
+    let Some((cmd, rest)) = args.split_first() else {
         return false;
     };
-    let has = |f: &str| args.iter().any(|a| a == f);
+    let has = |flag: &str| rest.iter().any(|a| a == flag);
     if has("--help") || has("-h") {
         return false;
     }
-    WRITING_HELPERS.contains(&cmd)
-        || matches!(
-            cmd,
-            "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout"
-        )
-        || cmd == "source" && args.get(1).is_some_and(|a| a == "close")
-        || cmd == "stick" && (has("--copy") || has("--boot-default"))
+    match cmd.as_str() {
+        "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout" => true,
+        "source" => rest.first().is_some_and(|a| a == "close"),
+        "stick" => has("--copy") || has("--boot-default"),
+        cmd => WRITING_HELPERS.contains(&cmd),
+    }
 }
 
 /// Argument N isn't UTF-8; READABLE are those that are.  It isn't quoted:
 /// it may hold a repository's password.
 fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
+    // autoreviewed: original kept
     let line = format!(
         "bko-holt: argument {n} isn't UTF-8 text, which bko-holt can't take: give a file by a path in UTF-8, such as a symbolic link to it"
     );

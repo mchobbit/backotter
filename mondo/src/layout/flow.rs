@@ -1,5 +1,6 @@
 //! What was at each place during the backup, and what is there for the restore: so where
-//! the files of a btrfs go.  docs/design/mondo-layout.md, "btrfs", "Mounted by hand".
+//! the files of a btrfs go, and which other file systems lay on top of what fstab has.
+//! docs/design/mondo-layout.md, "btrfs", "Mounted by hand".
 
 use super::Facts;
 use super::btrfs::{KIND, Tree, idle, is_below, is_in, trim};
@@ -21,7 +22,7 @@ pub(super) struct Spot {
 /// What the backup has from one place, down to the next one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Flow {
-    /// Without a slash at the end.
+    /// Without a slash at the end, but for `/`.
     pub at: String,
     /// What was there.  `None`: a mount of which no record says what it showed.
     pub from: Option<Spot>,
@@ -29,7 +30,8 @@ pub(super) struct Flow {
     pub by: String,
     /// What the files go into.
     pub to: Option<Spot>,
-    /// Whether there are any.  `None`: only that there are some here or beside it.
+    /// Whether there are any.  `None`: only that there are some here or beside it, since files
+    /// are counted at mount points only, and this place isn't one.
     pub files: Option<bool>,
 }
 
@@ -41,34 +43,33 @@ impl Flow {
 }
 
 /// Which of `mount`'s lines could be seen during the backup.  What is mounted later at the
-/// same place, or above it, hides one.  Not `/`: the initramfs moves what it has mounted
-/// there, so that `/` comes after `/proc`.  Nor what stands for a mount that is made at the
-/// first look.
+/// same place, or above it, hides one.
+///
+/// Nothing is hidden by a later `/`, but another `/`: the initramfs mounts `/proc` and the
+/// like first and moves them there, so that `/` comes after them.  And an `autofs` neither
+/// hides nor is seen: it only stands for a mount that is made at the first look.
 pub(super) fn visible(facts: &Facts) -> Vec<bool> {
-    let all = facts.mounts.here().map_or(&[][..], |m| m);
+    // autorewritten
+    let mounts = facts.mounts.here().map_or(&[][..], |m| m);
+    let mut out = vec![false; mounts.len()];
+    // From the last line back, so that all that can hide a line come before it.
     let mut later: BTreeSet<&str> = BTreeSet::new();
-    let mut out: Vec<bool> = Vec::new();
-    for m in all.iter().rev() {
-        let at = trim(&m.target);
-        let auto = m.fstype == "autofs";
-        out.push(!auto && !ups(at).any(|p| later.contains(p)));
-        if !auto {
-            later.insert(at);
+    for (m, seen) in mounts.iter().zip(&mut out).rev() {
+        if m.fstype == "autofs" {
+            continue;
         }
+        let at = trim(&m.target);
+        *seen = !ups(at).any(|up| later.contains(up));
+        later.insert(at);
     }
-    // Only the last of several at `/` is there.
-    out.reverse();
     out
 }
 
-/// The place AT and all above it but `/`, from the lowest; for `/` itself that.
+/// The place AT and those above it, the lowest first.  `/` is only there if AT is that.
 fn ups(at: &str) -> impl Iterator<Item = &str> {
-    let mut next = Some(at);
-    std::iter::from_fn(move || {
-        let own = next?;
-        let up = own.rfind('/').map(|i| &own[..i]);
-        next = up.filter(|u| !u.is_empty());
-        Some(own)
+    std::iter::successors(Some(at), |own| {
+        let up = &own[..own.rfind('/')?];
+        (!up.is_empty()).then_some(up)
     })
 }
 

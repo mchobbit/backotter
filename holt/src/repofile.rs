@@ -287,55 +287,59 @@ fn address_ok(address: &str) -> Result<(), String> {
     }
 }
 
-/// FILE is one address: more than this is something else.
+/// The most bytes FILE may have: more than this is no one address.
 const MAX: u64 = 4096;
 
 /// The address in the file at REAL, or why it can't be used (a clause that
 /// follows the file's name; never what the file holds).  Opened once and
 /// checked open, so no other file can take its place in between.
 pub fn read(real: &Path) -> Result<Address, String> {
-    use std::io::Read;
+    // autorewritten
+    use std::io::{Error, ErrorKind, Read};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let is_link = || std::fs::symlink_metadata(real).is_ok_and(|m| m.file_type().is_symlink());
-    if is_link() {
+
+    let unreadable = |e: Error| format!("can't be read ({e})");
+    if std::fs::symlink_metadata(real).is_ok_and(|m| m.is_symlink()) {
         return Err("is a symbolic link, which is refused".into());
     }
     // Not through a link, and without waiting: a FIFO put there would hold
     // the open for good.
-    let f = std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(crate::sys::nofollow_nonblock().unwrap_or(0))
         .open(real)
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "isn't there".to_string(),
-            _ => format!("can't be read ({e})"),
+            ErrorKind::NotFound => "isn't there".into(),
+            _ => unreadable(e),
         })?;
-    let m = f.metadata().map_err(|e| format!("can't be read ({e})"))?;
-    if !m.file_type().is_file() {
+
+    let meta = file.metadata().map_err(unreadable)?;
+    if !meta.is_file() {
         return Err("isn't a regular file".into());
     }
-    let me = crate::sys::euid();
-    if m.uid() != me {
-        return Err(format!("is owned by uid {}, not bko-holt's {me}", m.uid()));
+    let (owner, me) = (meta.uid(), crate::sys::euid());
+    if owner != me {
+        return Err(format!("is owned by uid {owner}, not bko-holt's {me}"));
     }
-    if m.mode() & 0o077 != 0 {
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 != 0 {
         return Err(format!(
-            "has mode {:o}: it holds a login, so only its owner may read it (0600)",
-            m.mode() & 0o7777
+            "has mode {mode:o}: it holds a login, so only its owner may read it (0600)"
         ));
     }
-    if m.len() > MAX {
-        return Err(format!("is {} bytes, no one address", m.len()));
+    if meta.len() > MAX {
+        return Err(format!("is {} bytes, no one address", meta.len()));
     }
+
     // At its full size from the start: no regrowth leaves a copy behind.
     let mut text = Address(String::with_capacity(MAX as usize + 1));
-    f.take(MAX + 1)
+    file.take(MAX + 1)
         .read_to_string(&mut text.0)
-        .map_err(|e| format!("can't be read ({e})"))?;
+        .map_err(unreadable)?;
     let line = text.0.strip_suffix('\n').unwrap_or(&text.0);
-    let line = Address(line.strip_suffix('\r').unwrap_or(line).to_string());
-    address_ok(&line.0)?;
-    Ok(line)
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    address_ok(line)?;
+    Ok(Address(line.to_string()))
 }
 
 /// Why `--repo-file FILE` can't be used, or None: it is an absolute path,
@@ -348,17 +352,20 @@ pub fn unusable(file: &str, real: &Path) -> Option<String> {
 }
 
 /// The address for a process that runs with a step's variables ENV: None
-/// without `--repo-file`'s among them.
+/// without `--repo-file`'s among them.  The last one counts, as it does for
+/// the process.
 pub fn for_env(env: &[(String, String)]) -> Result<Option<Address>, String> {
-    let Some((_, file)) = env.iter().rev().find(|(k, _)| k == ENV) else {
+    // autorewritten
+    let Some((_, file)) = env.iter().rfind(|(name, _)| name == ENV) else {
         return Ok(None);
     };
     if !file.starts_with('/') {
         return Err(format!("--repo-file {file}: isn't an absolute path"));
     }
-    read(Path::new(file))
-        .map(Some)
-        .map_err(|e| format!("--repo-file {file}: it {e}"))
+    match read(Path::new(file)) {
+        Ok(address) => Ok(Some(address)),
+        Err(why) => Err(format!("--repo-file {file}: it {why}")),
+    }
 }
 
 /// What an archiver step's command line and variables name the repository
@@ -371,8 +378,9 @@ pub fn args(
     file: Option<&str>,
     key: Option<&str>,
 ) -> (Vec<String>, Vec<(String, String)>) {
-    if let Some(f) = file {
-        return (Vec::new(), vec![(ENV.to_string(), f.to_string())]);
+    // autorewritten
+    if let Some(file) = file {
+        return (Vec::new(), vec![(ENV.to_string(), file.to_string())]);
     }
     let (repo, env) = crate::sftp::archiver_repo(archiver, repo, key);
     (vec![flag.to_string(), repo], env)
@@ -388,26 +396,25 @@ pub(crate) fn chosen(
     json: bool,
     what: &str,
 ) -> Result<String, String> {
-    let Some(f) = file else {
-        let repo = repo.ok_or_else(|| format!("--repo REPO: the repository {what}"))?;
-        if crate::load::plan::repo_has_password(&repo) {
+    // autorewritten
+    use crate::load::plan::{key_file_unsafe, repo_has_password};
+
+    let file = match (repo, file) {
+        (None, None) => return Err(format!("--repo REPO: the repository {what}")),
+        (Some(_), Some(_)) => return Err("--repo and --repo-file: give one".into()),
+        (Some(repo), None) if repo_has_password(&repo) => {
             return Err("--repo: the repository's URL holds a password; a rest-server's login goes in --repo-file FILE, never on the command line".into());
         }
-        return Ok(repo);
+        (Some(repo), None) => return Ok(repo),
+        (None, Some(file)) => file,
     };
-    if repo.is_some() {
-        return Err("--repo and --repo-file: give one".into());
+    if let Some(why) = unusable(file, Path::new(file)) {
+        return Err(format!("--repo-file {file}: it {why}"));
     }
-    if let Some(why) = unusable(f, Path::new(f)) {
-        return Err(format!("--repo-file {f}: it {why}"));
-    }
-    if json {
-        let sys = crate::sys::Sys::host();
-        if let Some((_, why)) = crate::load::plan::key_file_unsafe(&sys, f, false) {
-            return Err(format!(
-                "--repo-file {f}: {why}; under --json it must be a private file of bko-holt's own user"
-            ));
-        }
+    if json && let Some((_, why)) = key_file_unsafe(&crate::sys::Sys::host(), file, false) {
+        return Err(format!(
+            "--repo-file {file}: {why}; under --json it must be a private file of bko-holt's own user"
+        ));
     }
     Ok(STANDS_FOR.to_string())
 }

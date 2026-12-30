@@ -138,80 +138,69 @@ pub fn capture_line(rows: &[Capture]) -> String {
     line
 }
 
-/// `run --json`'s document for a run that ended DONE (Ok: checked with
-/// N unreadable entries; Err: its Stop).
+/// The `bko-backup-run` document of a run that ended DONE (Ok: checked,
+/// with that many entries unreadable; Err: why it stopped).
 pub fn run_doc(r: &Report, done: &Result<usize, Stop>) -> Value {
-    let exit = crate::run::decide::exit_of(done);
+    // autorewritten
     let (code, text) = match done {
-        Ok(0) => ("checked", String::new()),
-        Ok(_) => ("partial", String::new()),
-        Err(s) => (s.code, s.text.trim_end_matches('\n').to_string()),
+        Ok(0) => ("checked", ""),
+        Ok(_) => ("partial", ""),
+        Err(stop) => (stop.code, stop.text.trim_end_matches('\n')),
     };
-    let capture: Vec<Value> = r
+    let unreadable: Vec<&String> = r.unreadable.iter().take(UNREADABLE_LISTED).collect();
+    let capture: Vec<Obj> = r
         .capture
         .iter()
-        .map(|c| {
+        .map(|row| {
             Obj::new()
-                .set("path", c.path.as_str())
-                .set("fstype", c.fstype.as_str())
-                .set("how", c.how.as_str())
-                .build()
+                .set("path", &row.path)
+                .set("fstype", &row.fstype)
+                .set("how", row.how.as_str())
         })
         .collect();
-    let strs = |v: &[String]| Value::Arr(v.iter().map(|s| Value::Str(s.clone())).collect());
+    let hooks: Vec<Value> = r.hooks.iter().map(Ran::to_json).collect();
+    // JSON text is Unicode: other bytes in the path are shown as U+FFFD.
+    let log = r.log.as_ref().map(|dir| dir.display().to_string());
     crate::api::header("bko-backup-run")
-        .set("exit", u64::from(exit.code()))
+        .set("exit", crate::run::decide::exit_of(done).code())
         .set("code", code)
-        .set("text", text.as_str())
+        .set("text", text)
         .set("dry_run", r.dry_run)
-        .set("snapshot", r.id.clone().map_or(Value::Null, Value::Str))
-        .set(
-            "first_id",
-            r.first_id.clone().map_or(Value::Null, Value::Str),
-        )
+        .set("snapshot", r.id.as_ref())
+        .set("first_id", r.first_id.as_ref())
         .set("checked", r.checked)
-        .set("partial", u64::try_from(r.partial).unwrap_or(u64::MAX))
-        .set(
-            "unreadable",
-            strs(&r.unreadable[..r.unreadable.len().min(UNREADABLE_LISTED)]),
-        )
-        .set("capture", Value::Arr(capture))
+        .set("partial", r.partial)
+        .set("unreadable", unreadable)
+        .set("capture", capture)
         .set("capture_line", capture_line(&r.capture))
-        .set("said", strs(&r.said))
-        .set(
-            "hooks",
-            Value::Arr(r.hooks.iter().map(Ran::to_json).collect()),
-        )
-        .set("stick", r.stick.clone().unwrap_or(Value::Null))
-        .set(
-            "log",
-            r.log
-                .as_ref()
-                .map_or(Value::Null, |p| Value::Str(p.display().to_string())),
-        )
+        .set("said", r.said.clone())
+        .set("hooks", hooks)
+        .set("stick", r.stick.clone())
+        .set("log", log)
         .build()
 }
 
-/// The run's last line on standard error.
+/// The last line of a run that ended DONE (Ok: checked, with that many
+/// entries unreadable; Err: why it stopped), without "bko-backup: " before
+/// it.
 pub fn last_line(r: &Report, done: &Result<usize, Stop>) -> String {
+    // autorewritten
+    let snapshot = r.snapshot_words();
+    let captured = capture_line(&r.capture);
     match done {
         Ok(0) if r.dry_run => "dry run: every check passed; nothing was written".into(),
-        Ok(0) => format!(
-            "checked: {}; {}",
-            r.snapshot_words(),
-            capture_line(&r.capture)
-        ),
-        Ok(n) => format!(
-            "checked but PARTIAL: {}, tagged partial:{n}: {n} entr{} couldn't be read and are listed in the log; {}",
-            r.snapshot_words(),
-            if *n == 1 { "y" } else { "ies" },
-            capture_line(&r.capture)
-        ),
-        Err(s) if s.exit == Exit::Damaged => format!(
+        Ok(0) => format!("checked: {snapshot}; {captured}"),
+        Ok(n) => {
+            let entries = if *n == 1 { "entry" } else { "entries" };
+            format!(
+                "checked but PARTIAL: {snapshot}, tagged partial:{n}: {n} {entries} couldn't be read and are listed in the log; {captured}"
+            )
+        }
+        Err(stop) if stop.exit == Exit::Damaged => format!(
             "repository damaged: {} (runs stop until `bko-backup check --repair`)",
-            s.text
+            stop.text
         ),
-        Err(s) => s.text.clone(),
+        Err(stop) => stop.text.clone(),
     }
 }
 

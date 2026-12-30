@@ -2,11 +2,12 @@
 //! pools' among it.
 
 use super::names::{num, s};
-use crate::json::Value;
+use crate::json::{Obj, Value};
 use std::collections::BTreeSet;
 
 /// An LVM metadata value in its text format.
 fn lvm_text(v: &Value, indent: usize, out: &mut String) {
+    // autoreviewed: original kept
     let pad = "\t".repeat(indent);
     if let Value::Obj(kv) = v {
         for (k, x) in kv {
@@ -24,6 +25,7 @@ fn lvm_text(v: &Value, indent: usize, out: &mut String) {
 }
 
 fn lvm_scalar(v: &Value) -> String {
+    // autoreviewed: original kept
     match v {
         Value::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
         Value::Arr(a) => format!(
@@ -90,27 +92,24 @@ pub struct LvAttrs {
     pub read_only: bool,
 }
 
+/// Whether LV has FLAG, which the metadata text has under `status` or `flags`.
+fn has_flag(lv: &Value, flag: &str) -> bool {
+    ["status", "flags"].iter().any(|k| lists(lv, k, flag))
+}
+
+/// Whether the list K of V has WORD.
+fn lists(v: &Value, k: &str, word: &str) -> bool {
+    let list = v.arr_at(&[k]);
+    list.iter().any(|x| x.as_str() == Some(word))
+}
+
 impl LvAttrs {
     pub(super) fn of(lv: &Value) -> Self {
-        let list = |k: &str| {
-            lv.get(k)
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        };
-        let has = |f: &str| {
-            list("status")
-                .iter()
-                .chain(list("flags").iter())
-                .any(|x| x.as_str() == Some(f))
-        };
+        let tags = lv.arr_at(&["tags"]).iter();
         Self {
-            tags: list("tags")
-                .iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect(),
-            activation_skip: has("ACTIVATION_SKIP"),
-            read_only: lv.get("status").is_some() && !has("WRITE"),
+            tags: tags.filter_map(Value::as_str).map(str::to_string).collect(),
+            activation_skip: has_flag(lv, "ACTIVATION_SKIP"),
+            read_only: lv.get("status").is_some() && !has_flag(lv, "WRITE"),
         }
     }
 }
@@ -134,23 +133,23 @@ pub struct Thin {
 impl Thin {
     /// The pool or thin LV LV's autoactivation.
     fn autoactivation(&mut self, lv: &Value) {
-        let off = [lv.get("status"), lv.get("flags")]
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_array)
-            .flatten()
-            .any(|x| x.as_str() == Some("NOAUTOACTIVATE"));
-        if let Some(n) = s(lv, "name").filter(|_| off) {
-            self.no_autoactivation.insert(n);
+        if has_flag(lv, "NOAUTOACTIVATE") {
+            self.no_autoactivation.extend(s(lv, "name"));
         }
     }
 }
 
-fn lv_segments(lv: &Value) -> Vec<Value> {
-    lv.get("segments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+fn lv_segments(lv: &Value) -> &[Value] {
+    lv.arr_at(&["segments"])
+}
+
+fn segment_type(seg: &Value) -> &str {
+    seg.get_str("type").unwrap_or("?")
+}
+
+/// Whether LV has a segment of type TY.
+fn has_segment(lv: &Value, ty: &str) -> bool {
+    lv_segments(lv).iter().any(|seg| segment_type(seg) == ty)
 }
 
 /// The volume group's thin pools and thin LVs.  Refused: a thin LV with an
@@ -162,221 +161,236 @@ fn lv_segments(lv: &Value) -> Vec<Value> {
 /// LV whose pool isn't in the group.  And a group whose sizes can't be
 /// counted (sizes.rs `vg_impossible`).
 pub fn thin_of(vg: &Value) -> Result<Thin, String> {
-    let name = s(vg, "name").unwrap_or_default();
+    // autorewritten
     // No sum or product of the group's sizes below is past a u64 then.
     if let Some(why) = crate::load::sizes::vg_impossible(vg) {
         return Err(why);
     }
-    let ext = num(vg, "extent_size_bytes").unwrap_or(0);
-    let lvs = vg
-        .get("logical_volumes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let pvs = vg
-        .get("physical_volumes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let by_name = |n: &str| lvs.iter().find(|l| s(l, "name").as_deref() == Some(n));
-    let ty_of = |seg: &Value| {
-        seg.get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .to_string()
+    let group = Group {
+        name: s(vg, "name").unwrap_or_default(),
+        extent: num(vg, "extent_size_bytes").unwrap_or(0),
+        lvs: vg.arr_at(&["logical_volumes"]),
+        pvs: vg.arr_at(&["physical_volumes"]),
     };
-    // The PVs a striped segment sits on that lvcreate can't allocate on.
-    let unallocatable = |seg: &Value| -> Vec<String> {
-        let on = seg
-            .get("stripes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        on.iter()
-            .step_by(2)
-            .filter_map(|x| x.as_str())
-            .filter(|pv| {
-                !pvs.iter().any(|p| {
-                    s(p, "name").as_deref() == Some(pv)
-                        && p.get("status")
-                            .and_then(Value::as_array)
-                            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("ALLOCATABLE")))
-                })
-            })
-            .map(str::to_string)
-            .collect()
-    };
-    let mut t = Thin::default();
-    for lv in &lvs {
+    let mut thin = Thin::default();
+    for lv in group.lvs.iter().filter(|lv| has_segment(lv, "thin-pool")) {
+        group.add_pool(lv, &mut thin)?;
+    }
+    for lv in group.lvs.iter().filter(|lv| has_segment(lv, "thin")) {
+        group.add_thin_lv(lv, &mut thin)?;
+    }
+    for p in &mut thin.pools {
+        p.thins = thin_forest(&group.name, &p.name, std::mem::take(&mut p.thins))?;
+    }
+    if !thin.pools.is_empty() {
+        group.add_spare(&mut thin)?;
+    }
+    Ok(thin)
+}
+
+/// The volume group `thin_of` reads.
+struct Group<'a> {
+    name: String,
+    /// Its extents' size, in bytes.
+    extent: u64,
+    lvs: &'a [Value],
+    pvs: &'a [Value],
+}
+
+/// A thin pool's data or metadata LV: its size in bytes, and its stripes
+/// (count, stripe size in bytes) where it has more than one.
+struct SubLv {
+    name: String,
+    bytes: u64,
+    stripes: Option<(u64, u64)>,
+}
+
+impl Group<'_> {
+    /// Adds the thin pool LV to THIN.
+    fn add_pool(&self, lv: &Value, thin: &mut Thin) -> Result<(), String> {
+        // autorewritten
         let ln = s(lv, "name").unwrap_or_default();
-        let segs = lv_segments(lv);
-        if !segs.iter().any(|g| ty_of(g) == "thin-pool") {
-            continue;
-        }
-        if segs.len() != 1 {
+        let pool = format!("thin pool {}/{ln}", self.name);
+        let [seg] = lv_segments(lv) else {
             return Err(format!(
-                "thin pool {name}/{ln} has {} segments; version 1 makes a pool of one",
-                segs.len()
+                "{pool} has {} segments; version 1 makes a pool of one",
+                lv_segments(lv).len()
             ));
-        }
-        let seg = &segs[0];
-        // A sub-LV's size, and its stripes (count, stripe size) when more
-        // than one.
-        let mut size = |key: &str, what: &str| -> Result<(u64, Option<(u64, u64)>), String> {
-            let sub = s(seg, key)
-                .ok_or_else(|| format!("thin pool {name}/{ln} doesn't name its {what} LV"))?;
-            let l = by_name(&sub).ok_or_else(|| {
-                format!("thin pool {name}/{ln}'s {what} LV {sub} isn't in the group")
-            })?;
-            let mut extents = 0;
-            let mut stripes: Vec<(u64, u64)> = vec![];
-            for g in lv_segments(l) {
-                let ty = ty_of(&g);
-                if ty != "striped" {
-                    return Err(format!(
-                        "thin pool {name}/{ln}'s {what} LV {sub} has a {ty} segment; version 1 makes thin pools on linear and striped LVs only (not RAID or cache)"
-                    ));
-                }
-                if let Some(pv) = unallocatable(&g).first() {
-                    return Err(format!(
-                        "thin pool {name}/{ln}'s {what} LV {sub} is on {pv}, which isn't allocatable (pvchange -x n): lvcreate can't make it there again"
-                    ));
-                }
-                extents += num(&g, "extent_count").unwrap_or(0);
-                stripes.push((
-                    num(&g, "stripe_count").unwrap_or(1).max(1),
-                    num(&g, "stripe_size").unwrap_or(0) * 512,
-                ));
-            }
-            stripes.dedup();
-            let striped = match stripes.as_slice() {
-                [] | [(1, _)] => None,
-                [one] => Some(*one),
-                _ => {
-                    return Err(format!(
-                        "thin pool {name}/{ln}'s {what} LV {sub} has segments of different stripes; version 1 makes a pool's data LV with one stripe count and size"
-                    ));
-                }
-            };
-            t.dropped.push(sub);
-            Ok((extents * ext, striped))
         };
-        let (data_bytes, data_stripes) = size("pool", "data")?;
-        let (meta_bytes, meta_stripes) = size("metadata", "metadata")?;
-        if let Some((n, _)) = meta_stripes {
+        let data = self.sub_lv(&pool, seg, "pool", "data")?;
+        let meta = self.sub_lv(&pool, seg, "metadata", "metadata")?;
+        if let Some((n, _)) = meta.stripes {
             return Err(format!(
-                "thin pool {name}/{ln}'s metadata LV is striped across {n} PVs; version 1 makes a pool's metadata LV linear only"
+                "{pool}'s metadata LV is striped across {n} PVs; version 1 makes a pool's metadata LV linear only"
             ));
         }
-        t.dropped.push(ln.clone());
-        t.pools.push(ThinPool {
+        thin.dropped.extend([data.name, meta.name, ln.clone()]);
+        thin.pools.push(ThinPool {
             name: ln,
-            data_bytes,
-            meta_bytes,
-            data_stripes,
-            chunk_bytes: num(seg, "chunk_size").map(|c| c * 512),
+            data_bytes: data.bytes,
+            meta_bytes: meta.bytes,
+            data_stripes: data.stripes,
+            chunk_bytes: num(seg, "chunk_size").map(|sectors| sectors * 512),
             discards: s(seg, "discards"),
             zero: num(seg, "zero_new_blocks").is_some_and(|z| z != 0),
-            error_when_full: [lv.get("status"), lv.get("flags")]
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_array)
-                .flatten()
-                .any(|x| x.as_str() == Some("ERROR_WHEN_FULL")),
+            error_when_full: has_flag(lv, "ERROR_WHEN_FULL"),
             attrs: LvAttrs::of(lv),
             thins: vec![],
             data_used: num(lv, "data_used_bytes"),
             meta_used: num(lv, "metadata_used_bytes"),
         });
-        t.autoactivation(lv);
+        thin.autoactivation(lv);
+        Ok(())
     }
-    for lv in &lvs {
+
+    /// The WHAT LV of POOL ("thin pool VG/LV"), which the pool's segment SEG
+    /// names under KEY.
+    fn sub_lv(&self, pool: &str, seg: &Value, key: &str, what: &str) -> Result<SubLv, String> {
+        // autorewritten
+        let name = s(seg, key).ok_or_else(|| format!("{pool} doesn't name its {what} LV"))?;
+        let lv = self
+            .lvs
+            .iter()
+            .find(|l| l.get_str("name") == Some(name.as_str()));
+        let lv = lv.ok_or_else(|| format!("{pool}'s {what} LV {name} isn't in the group"))?;
+        let mut extents = 0;
+        let mut stripes: Vec<(u64, u64)> = vec![];
+        for g in lv_segments(lv) {
+            let ty = segment_type(g);
+            if ty != "striped" {
+                return Err(format!(
+                    "{pool}'s {what} LV {name} has a {ty} segment; version 1 makes thin pools on linear and striped LVs only (not RAID or cache)"
+                ));
+            }
+            self.check_allocatable(g, || format!("{pool}'s {what} LV {name}"))?;
+            extents += num(g, "extent_count").unwrap_or(0);
+            stripes.push((
+                num(g, "stripe_count").unwrap_or(1).max(1),
+                num(g, "stripe_size").unwrap_or(0) * 512,
+            ));
+        }
+        stripes.dedup();
+        let stripes = match stripes.as_slice() {
+            [] | [(1, _)] => None,
+            [one] => Some(*one),
+            _ => {
+                return Err(format!(
+                    "{pool}'s {what} LV {name} has segments of different stripes; version 1 makes a pool's data LV with one stripe count and size"
+                ));
+            }
+        };
+        Ok(SubLv {
+            name,
+            bytes: extents * self.extent,
+            stripes,
+        })
+    }
+
+    /// Refuses the striped segment SEG of the LV that WHOSE says where it is
+    /// on a PV that lvcreate can't allocate on.
+    fn check_allocatable(&self, seg: &Value, whose: impl Fn() -> String) -> Result<(), String> {
+        // autorewritten
+        // (`stripes`: each PV's name, then its first extent there.)
+        let on = seg.arr_at(&["stripes"]).iter().step_by(2);
+        let is_allocatable = |pv: &str| {
+            let mut pvs = self.pvs.iter();
+            pvs.any(|p| p.get_str("name") == Some(pv) && lists(p, "status", "ALLOCATABLE"))
+        };
+        match on.filter_map(Value::as_str).find(|pv| !is_allocatable(pv)) {
+            Some(pv) => Err(format!(
+                "{} is on {pv}, which isn't allocatable (pvchange -x n): lvcreate can't make it there again",
+                whose()
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Adds the thin LV LV to its pool in THIN.
+    fn add_thin_lv(&self, lv: &Value, thin: &mut Thin) -> Result<(), String> {
+        // autorewritten
         let ln = s(lv, "name").unwrap_or_default();
-        let segs = lv_segments(lv);
-        if !segs.iter().any(|g| ty_of(g) == "thin") {
-            continue;
-        }
-        if segs.len() != 1 {
+        let called = format!("thin LV {}/{ln}", self.name);
+        let [seg] = lv_segments(lv) else {
             return Err(format!(
-                "thin LV {name}/{ln} has {} segments; version 1 makes a thin LV of one",
-                segs.len()
+                "{called} has {} segments; version 1 makes a thin LV of one",
+                lv_segments(lv).len()
+            ));
+        };
+        if let Some(o) = seg.get_str("external_origin") {
+            return Err(format!(
+                "{called} has the external origin {o}; version 1 doesn't make thin LVs with one"
             ));
         }
-        let seg = &segs[0];
-        if let Some(o) = s(seg, "external_origin") {
+        let pool = seg.get_str("thin_pool").unwrap_or_default();
+        let Some(p) = thin.pools.iter_mut().find(|p| p.name == pool) else {
             return Err(format!(
-                "thin LV {name}/{ln} has the external origin {o}; version 1 doesn't make thin LVs with one"
-            ));
-        }
-        let pool = s(seg, "thin_pool").unwrap_or_default();
-        let Some(p) = t.pools.iter_mut().find(|p| p.name == pool) else {
-            return Err(format!(
-                "thin LV {name}/{ln}'s pool {pool} isn't a thin pool in the group"
+                "{called}'s pool {pool} isn't a thin pool in the group"
             ));
         };
         p.thins.push(ThinLv {
             name: ln.clone(),
-            bytes: num(seg, "extent_count").unwrap_or(0) * ext,
+            bytes: num(seg, "extent_count").unwrap_or(0) * self.extent,
             device_id: num(seg, "device_id").unwrap_or(0),
             attrs: LvAttrs::of(lv),
             origin: s(seg, "origin"),
         });
-        t.autoactivation(lv);
-        t.dropped.push(ln);
+        thin.autoactivation(lv);
+        thin.dropped.push(ln);
+        Ok(())
     }
-    for p in &mut t.pools {
-        p.thins = thin_forest(&name, &p.name, std::mem::take(&mut p.thins))?;
-    }
-    // The spare: lvcreate makes its own for a pool (with
-    // --poolmetadataspare y), sized for the largest pool's metadata.  One
-    // the source had smaller than that (the metadata grown since) gave
-    // back fewer extents than the new one takes: it is made only where the
-    // group's free extents cover the difference.
-    if !t.pools.is_empty() {
-        let mut spare_bytes = 0;
-        for lv in &lvs {
+
+    /// Whether THIN gets a pool metadata spare.  lvcreate makes its own for a
+    /// pool (with --poolmetadataspare y), sized for the largest pool's
+    /// metadata.  One the source had smaller than that (the metadata grown
+    /// since) gave back fewer extents than the new one takes: it is made only
+    /// where the group's free extents cover the difference.
+    fn add_spare(&self, thin: &mut Thin) -> Result<(), String> {
+        // autorewritten
+        let mut spare = 0;
+        for lv in self.lvs {
             let ln = s(lv, "name").unwrap_or_default();
-            let visible = lv
-                .get("status")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("VISIBLE")));
-            if ln.ends_with("_pmspare") && !visible {
-                for g in lv_segments(lv) {
-                    if let Some(pv) = unallocatable(&g).first() {
-                        return Err(format!(
-                            "the pool metadata spare {name}/{ln} is on {pv}, which isn't allocatable (pvchange -x n): lvcreate can't make it there again"
-                        ));
-                    }
-                    spare_bytes += num(&g, "extent_count").unwrap_or(0) * ext;
-                }
-                t.spare = true;
-                t.dropped.push(ln);
+            if !ln.ends_with("_pmspare") || lists(lv, "status", "VISIBLE") {
+                continue;
             }
-        }
-        let meta = t.pools.iter().map(|p| p.meta_bytes).max().unwrap_or(0);
-        if t.spare && spare_bytes < meta {
-            let total: u64 = pvs.iter().filter_map(|p| num(p, "pe_count")).sum::<u64>() * ext;
-            let used: u64 = lvs
-                .iter()
-                .flat_map(lv_segments)
-                .filter(|g| ty_of(g) == "striped")
-                .filter_map(|g| num(&g, "extent_count"))
-                .sum::<u64>()
-                * ext;
-            let free = total.saturating_sub(used);
-            if free < meta - spare_bytes {
-                t.spare = false;
-                t.spare_note = Some(format!(
-                    "volume group {name}: its pool metadata spare ({}) is smaller than the largest pool's metadata ({}), and the group's {} free can't make up the {} a new one takes: the pools are made without a spare (--poolmetadataspare n); `lvconvert --repair` needs one, which `lvconvert --poolmetadataspare y` makes once there is room",
-                    crate::report::human(spare_bytes),
-                    crate::report::human(meta),
-                    crate::report::human(free),
-                    crate::report::human(meta - spare_bytes),
-                ));
+            for g in lv_segments(lv) {
+                self.check_allocatable(g, || {
+                    format!("the pool metadata spare {}/{ln}", self.name)
+                })?;
+                spare += num(g, "extent_count").unwrap_or(0) * self.extent;
             }
+            thin.spare = true;
+            thin.dropped.push(ln);
         }
+        let meta = thin.pools.iter().map(|p| p.meta_bytes).max().unwrap_or(0);
+        if !thin.spare || spare >= meta {
+            return Ok(());
+        }
+        let free = self.free_bytes();
+        if free < meta - spare {
+            let human = crate::report::human;
+            thin.spare = false;
+            thin.spare_note = Some(format!(
+                "volume group {}: its pool metadata spare ({}) is smaller than the largest pool's metadata ({}), and the group's {} free can't make up the {} a new one takes: the pools are made without a spare (--poolmetadataspare n); `lvconvert --repair` needs one, which `lvconvert --poolmetadataspare y` makes once there is room",
+                self.name,
+                human(spare),
+                human(meta),
+                human(free),
+                human(meta - spare),
+            ));
+        }
+        Ok(())
     }
-    Ok(t)
+
+    /// The bytes of the group that no LV has.
+    fn free_bytes(&self) -> u64 {
+        let total: u64 = self.pvs.iter().filter_map(|p| num(p, "pe_count")).sum();
+        let segments = self.lvs.iter().flat_map(lv_segments);
+        let used: u64 = segments
+            .filter(|g| segment_type(g) == "striped")
+            .filter_map(|g| num(g, "extent_count"))
+            .sum();
+        (total * self.extent).saturating_sub(used * self.extent)
+    }
 }
 
 /// A pool's thin LVs in the order load makes them: a forest from their
@@ -385,47 +399,36 @@ pub fn thin_of(vg: &Value) -> Result<Thin, String> {
 /// first), siblings in `device_id` order.  A snapshot whose origin isn't a
 /// thin LV of this pool, or a loop of origins, is refused.
 pub fn thin_forest(vg: &str, pool: &str, mut thins: Vec<ThinLv>) -> Result<Vec<ThinLv>, String> {
+    // autorewritten
     thins.sort_by_key(|l| l.device_id);
+    let is_in = |name: &String, thins: &[ThinLv]| thins.iter().any(|l| l.name == *name);
     for l in &thins {
-        if let Some(o) = &l.origin {
-            if !thins.iter().any(|x| &x.name == o) {
-                return Err(format!(
-                    "thin LV {vg}/{} is a thin snapshot of {o}, which isn't a thin LV of pool {pool} in the dump: bko-holt load can't make it without its origin",
-                    l.name
-                ));
-            }
+        if let Some(o) = l.origin.as_ref().filter(|o| !is_in(o, &thins)) {
+            return Err(format!(
+                "thin LV {vg}/{} is a thin snapshot of {o}, which isn't a thin LV of pool {pool} in the dump: bko-holt load can't make it without its origin",
+                l.name
+            ));
         }
     }
     let mut out: Vec<ThinLv> = Vec::new();
     let mut left = thins;
-    loop {
-        let before = out.len();
-        let ready: Vec<usize> = (0..left.len())
-            .filter(|&i| {
-                left[i]
-                    .origin
-                    .as_ref()
-                    .is_none_or(|o| out.iter().any(|x| &x.name == o))
-            })
-            .collect();
-        for i in ready.into_iter().rev() {
-            out.push(left.remove(i));
-        }
-        // (Each round's newly ready ones, in device_id order.)
-        out[before..].sort_by_key(|l| l.device_id);
-        if left.is_empty() {
-            return Ok(out);
-        }
-        if out.len() == before {
+    while !left.is_empty() {
+        let has_origin = |l: &ThinLv| l.origin.as_ref().is_none_or(|o| is_in(o, &out));
+        let (mut ready, waiting): (Vec<_>, Vec<_>) = left.into_iter().partition(has_origin);
+        if ready.is_empty() {
+            let names: Vec<&str> = waiting.iter().map(|l| l.name.as_str()).collect();
             return Err(format!(
                 "thin LVs {} in {vg}/{pool} are snapshots of each other in a loop",
-                left.iter()
-                    .map(|l| l.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                names.join(", ")
             ));
         }
+        // (Of two with one device_id, which LVM never makes, the last first.)
+        ready.reverse();
+        ready.sort_by_key(|l| l.device_id);
+        out.extend(ready);
+        left = waiting;
     }
+    Ok(out)
 }
 
 /// The tags of a group or an LV in the dump (`tags`, there only where it
@@ -451,161 +454,131 @@ pub fn vg_metadata(vg: &Value) -> Result<String, String> {
 
 /// `vg_metadata` with SEQNO for the group's seqno.
 pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
-    use crate::json::Obj;
-    let lvm_name = |what: &str, n: String| {
-        if crate::sys::safe_lvm_name(&n) {
-            Ok(n)
-        } else {
-            Err(format!(
-                "{what} {n:?} isn't a name LVM makes (1 to 127 of A-Z a-z 0-9 + _ . -, not . or .., no leading -)"
-            ))
-        }
-    };
-    let lvm_id = |what: &str, v: &Value| match s(v, "id") {
-        Some(id) if !crate::sys::safe_lvm_id(&id) => Err(format!(
-            "{what} ID {id:?} isn't one LVM takes (32 of A-Z a-z 0-9 ! #, hyphens not counted): pvcreate or vgcfgrestore would refuse it, after the disk is wiped; check the source and dump it again"
-        )),
-        _ => Ok(v.get("id").cloned().unwrap_or(Value::Null)),
-    };
-    let name = lvm_name(
-        "the name",
-        s(vg, "name").ok_or("a volume group without a name")?,
-    )?;
-    let ext = num(vg, "extent_size_bytes").ok_or("no extent size")? / 512;
+    // autorewritten
+    let name = s(vg, "name").ok_or("a volume group without a name")?;
+    let name = lvm_name("the name", name)?;
+    let extent_bytes = num(vg, "extent_size_bytes").ok_or("no extent size")?;
     let thin = thin_of(vg)?;
     let mut pvs = Obj::new();
-    for pv in vg
-        .get("physical_volumes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for pv in vg.arr_at(&["physical_volumes"]) {
         let pn = lvm_name("PV", s(pv, "name").ok_or("a PV without a name")?)?;
-        // vgcfgrestore takes a PV without a size, never one without this.
-        if num(pv, "pe_start_bytes").is_none() {
-            return Err(format!(
-                "the dump doesn't give where {pn}'s extents start (pe_start_bytes)"
-            ));
-        }
-        pvs.put(
-            &pn,
-            Obj::new()
-                .set("id", lvm_id(&format!("PV {pn}'s"), pv)?)
-                .set(
-                    "device",
-                    pv.get("device_hint").cloned().unwrap_or(Value::Null),
-                )
-                .set(
-                    "status",
-                    pv.get("status").cloned().unwrap_or(Value::Arr(vec![])),
-                )
-                .set("flags", Value::Arr(vec![]))
-                .set("dev_size", num(pv, "dev_size_bytes").map(|b| b / 512))
-                .set("pe_start", num(pv, "pe_start_bytes").map(|b| b / 512))
-                .set("pe_count", num(pv, "pe_count"))
-                .build(),
-        );
+        pvs.put(&pn, pv_metadata(&pn, pv)?);
     }
     let mut lvs = Obj::new();
-    for lv in vg
-        .get("logical_volumes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for lv in vg.arr_at(&["logical_volumes"]) {
         let ln = lvm_name("LV", s(lv, "name").ok_or("an LV without a name")?)?;
-        if thin.dropped.contains(&ln) {
-            continue;
+        if !thin.dropped.contains(&ln) {
+            lvs.put(&ln, lv_metadata(&name, &ln, lv)?);
         }
-        let segs = lv
-            .get("segments")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for seg in &segs {
-            let ty = seg.get("type").and_then(Value::as_str).unwrap_or("?");
-            if ty != "striped" {
-                return Err(format!(
-                    "LV {name}/{ln} has a {ty} segment; version 1 makes linear and striped LVs only"
-                ));
-            }
-        }
-        let mut status: Vec<Value> = lv
-            .get("status")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|x| x.as_str() != Some("ACTIVATION_SKIP"))
-            .collect();
-        if lv.get("status").is_some() && !status.iter().any(|x| x.as_str() == Some("WRITE")) {
-            let idx = status
-                .iter()
-                .position(|x| x.as_str() == Some("READ"))
-                .map_or(0, |i| i + 1);
-            status.insert(idx, Value::Str("WRITE".into()));
-        }
-        let flags: Vec<Value> = lv
-            .get("flags")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|x| x.as_str() != Some("ACTIVATION_SKIP"))
-            .collect();
-        let mut o = Obj::new()
-            .set("id", lvm_id(&format!("LV {ln}'s"), lv)?)
-            .set("status", Value::Arr(status))
-            .set("flags", Value::Arr(flags))
-            .set_some("tags", tags_of(lv))
-            .set(
-                "creation_host",
-                lv.get("creation_host").cloned().unwrap_or(Value::Null),
-            )
-            .set(
-                "creation_time",
-                lv.get("creation_time").cloned().unwrap_or(Value::Null),
-            )
-            .set("segment_count", segs.len() as u64);
-        for (i, seg) in segs.into_iter().enumerate() {
-            o.put(&format!("segment{}", i + 1), seg);
-        }
-        lvs.put(&ln, o.build());
     }
-    let body = Obj::new()
+    let group = Obj::new()
         .set("id", lvm_id("its", vg)?)
         .set("seqno", seqno)
         .set("format", s(vg, "format").unwrap_or("lvm2".into()))
-        .set(
-            "status",
-            vg.get("status").cloned().unwrap_or(Value::Arr(vec![])),
-        )
-        .set(
-            "flags",
-            vg.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
-        )
+        .set("status", or_empty(vg, "status"))
+        .set("flags", or_empty(vg, "flags"))
         .set_some("tags", tags_of(vg))
-        .set("extent_size", ext)
+        .set("extent_size", extent_bytes / 512)
         .set("max_lv", num(vg, "max_lv").unwrap_or(0))
         .set("max_pv", num(vg, "max_pv").unwrap_or(0))
         .set("metadata_copies", num(vg, "metadata_copies").unwrap_or(0))
         .set("physical_volumes", pvs)
         .set("logical_volumes", lvs);
     let doc = Obj::new()
-        .set(&name, body)
+        .set(&name, group)
         .set("contents", "Text Format Volume Group")
         .set("version", 1u64)
         .set("description", "made by bko-holt load from a bko-holt dump")
-        .set(
-            "creation_host",
-            vg.get("creation_host").cloned().unwrap_or(Value::Null),
-        )
-        .set(
-            "creation_time",
-            vg.get("creation_time").cloned().unwrap_or(Value::Null),
-        )
+        .set("creation_host", or_null(vg, "creation_host"))
+        .set("creation_time", or_null(vg, "creation_time"))
         .build();
     let mut out = String::new();
     lvm_text(&doc, 0, &mut out);
     Ok(out)
+}
+
+/// The physical volume PV, named PN, as the metadata text has it.
+fn pv_metadata(pn: &str, pv: &Value) -> Result<Value, String> {
+    // autorewritten
+    // vgcfgrestore takes a PV without a size, never one without this.
+    let Some(pe_start) = num(pv, "pe_start_bytes") else {
+        return Err(format!(
+            "the dump doesn't give where {pn}'s extents start (pe_start_bytes)"
+        ));
+    };
+    Ok(Obj::new()
+        .set("id", lvm_id(&format!("PV {pn}'s"), pv)?)
+        .set("device", or_null(pv, "device_hint"))
+        .set("status", or_empty(pv, "status"))
+        .set("flags", Value::Arr(vec![]))
+        .set("dev_size", num(pv, "dev_size_bytes").map(|b| b / 512))
+        .set("pe_start", pe_start / 512)
+        .set("pe_count", num(pv, "pe_count"))
+        .build())
+}
+
+/// The logical volume LV, LN of group VG, as the metadata text has it:
+/// writable and activated, whatever it was (close sets its `ACTIVATION_SKIP`
+/// and read-only flags back, `Builder::vg`).
+fn lv_metadata(vg: &str, ln: &str, lv: &Value) -> Result<Value, String> {
+    // autorewritten
+    let segs = lv_segments(lv);
+    if let Some(ty) = segs.iter().map(segment_type).find(|ty| *ty != "striped") {
+        return Err(format!(
+            "LV {vg}/{ln} has a {ty} segment; version 1 makes linear and striped LVs only"
+        ));
+    }
+    let without_skip = |k: &str| -> Vec<Value> {
+        let list = lv.arr_at(&[k]).iter();
+        list.filter(|x| x.as_str() != Some("ACTIVATION_SKIP"))
+            .cloned()
+            .collect()
+    };
+    let mut status = without_skip("status");
+    if lv.get("status").is_some() && !lists(lv, "status", "WRITE") {
+        let read = status.iter().position(|x| x.as_str() == Some("READ"));
+        status.insert(read.map_or(0, |i| i + 1), "WRITE".into());
+    }
+    let mut o = Obj::new()
+        .set("id", lvm_id(&format!("LV {ln}'s"), lv)?)
+        .set("status", Value::Arr(status))
+        .set("flags", Value::Arr(without_skip("flags")))
+        .set_some("tags", tags_of(lv))
+        .set("creation_host", or_null(lv, "creation_host"))
+        .set("creation_time", or_null(lv, "creation_time"))
+        .set("segment_count", segs.len() as u64);
+    for (i, seg) in segs.iter().enumerate() {
+        o.put(&format!("segment{}", i + 1), seg.clone());
+    }
+    Ok(o.build())
+}
+
+/// N, the name of WHAT, where LVM would make it.
+fn lvm_name(what: &str, n: String) -> Result<String, String> {
+    if crate::sys::safe_lvm_name(&n) {
+        return Ok(n);
+    }
+    Err(format!(
+        "{what} {n:?} isn't a name LVM makes (1 to 127 of A-Z a-z 0-9 + _ . -, not . or .., no leading -)"
+    ))
+}
+
+/// V's ID, where LVM reads it; WHAT: whose it is.
+fn lvm_id(what: &str, v: &Value) -> Result<Value, String> {
+    match v.get_str("id") {
+        Some(id) if !crate::sys::safe_lvm_id(id) => Err(format!(
+            "{what} ID {id:?} isn't one LVM takes (32 of A-Z a-z 0-9 ! #, hyphens not counted): pvcreate or vgcfgrestore would refuse it, after the disk is wiped; check the source and dump it again"
+        )),
+        _ => Ok(or_null(v, "id")),
+    }
+}
+
+/// V's K as it is, or else null (which the text leaves out).
+fn or_null(v: &Value, k: &str) -> Value {
+    v.get(k).cloned().unwrap_or(Value::Null)
+}
+
+/// V's K as it is, or else an empty list.
+fn or_empty(v: &Value, k: &str) -> Value {
+    v.get(k).cloned().unwrap_or(Value::Arr(vec![]))
 }

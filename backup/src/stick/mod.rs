@@ -1,24 +1,27 @@
-//! The rescue stick's config partition (docs/design/bko-backup.md, "Stick
-//! update", build step BB10; stick-config.md, "Finding the stick at backup
-//! time", "How it writes", "Room on the partition", "Is this stick good
-//! enough?", "Repairing the config partition").
+//! The rescue stick's config partition: found, written and repaired
+//! (docs/design/bko-backup.md, "Stick update", build step BB10;
+//! stick-config.md, "Finding the stick at backup time", "How it writes",
+//! "Room on the partition", "Is this stick good enough?", "Repairing the
+//! config partition").
+//!
+//! `update`, here, writes one machine's system.json to a stick and checks
+//! it.  The parts:
 //!
 //! - find.rs: the sticks plugged in, by stick-config.md's five conditions:
 //!   the marker on partition 1's ISO 9660 (mounted read-only, in the run's
-//!   namespace), the config partition's number, size, FAT label and serial
+//!   namespace); the config partition's number, size, FAT label and serial,
 //!   and its `stick.json`'s `image_id` (read off the partition's device by
-//!   bko-holt's FAT reader, nothing mounted), nothing on the disk in use,
-//!   removable or USB (else `--allow-fixed-disk /dev/X`), exactly one
-//!   (else listed, `--stick ID`).  Never by a device name alone.
-//! - write.rs: the mounted partition's `Room`, bko-holt's `stick_write`
-//!   and `write_steps` carried out in order, `stick.json`'s `stick_id`,
-//!   and the read-only check after.
-//! - good.rs: the write-time warnings (bko-holt's `schema_warnings`, the
-//!   ZFS features against the marker, a newer kernel series, bcachefs with
-//!   Secure Boot on): said, and the stick still written.
-//! - cmd.rs: `bko-backup stick`, `stick repair`, and the run's step 16
-//!   (and its read of the stick's copy's `layouts_since` before the
-//!   backup).
+//!   bko-holt's FAT reader, nothing mounted); nothing on the disk in use;
+//!   removable or USB (else `--allow-fixed-disk /dev/X`); exactly one (else
+//!   listed, `--stick ID`).  Never by a device name alone.
+//! - write.rs: on the mounted partition, its `Room` measured, bko-holt's
+//!   `stick_write` and `write_steps` carried out in order, `stick.json`'s
+//!   `stick_id` set, and the read-only check after.
+//! - good.rs: the write-time warnings (the ZFS features against the marker,
+//!   a newer kernel series, bcachefs with Secure Boot on), beside bko-holt's
+//!   `schema_warnings`: said, and the stick still written.
+//! - cmd.rs: `bko-backup stick`, `stick repair`, and the run's steps 8 (the
+//!   sticks' copies read, before the backup) and 16 (the stick written).
 //! - live.rs: the machine's `Media` (mount, umount, statvfs, fsck.vfat,
 //!   mkfs.vfat, the terminal).  fixture.rs: a test's.
 
@@ -38,39 +41,46 @@ use bko_holt::sys::Sys;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-/// The stick's own files on its config partition (stick-config.md,
-/// "Layout of the config partition").
+// The paths on the config partition (stick-config.md, "Layout of the config
+// partition").
+
+/// `BackOtter`'s own folder.
 pub const DIR: &str = "backotter";
+/// A folder for each machine, named by its `install_id`.
 pub const MACHINES: &str = "backotter/machines";
+/// The stick's own document: its `image_id` and `stick_id`.
 pub const STICK_JSON: &str = "backotter/stick.json";
+/// bko-rescue's bug reports.
 pub const REPORTS: &str = "backotter/reports";
-/// The biggest `stick.json` or marker read (bko-holt's `SMALL_MAX`).
+
+/// The biggest `stick.json`, marker or `.sha256` read, in bytes (bko-holt's
+/// `SMALL_MAX`).
 pub const SMALL_MAX: u64 = 64 << 10;
 
-/// What the stick code asks of the machine: its sysfs, `/dev` and
-/// `/proc` as bko-holt reads them, and the mounts and tools it needs.
-/// Every mount is the tool's own, in its namespace, at one folder of its
-/// own; one is made at a time.
+/// What the stick code asks of the machine: its sysfs, `/dev` and `/proc` as
+/// bko-holt reads them, and the mounts and tools it needs.  Every mount is
+/// the tool's own, in its namespace, at a folder of its own; one is made at
+/// a time.
 pub trait Media {
     /// The system as bko-holt reads it (sysfs, `/dev`, mountinfo, swaps,
     /// udev's records).
     fn sys(&self) -> &Sys;
     /// The text of `/.disk/backotter.json` on the ISO 9660 of DEV (a
-    /// stick's partition 1), mounted read-only, `nosuid,nodev,noexec`,
-    /// and unmounted again; None when it has no such file.
+    /// stick's partition 1), mounted read-only, `nosuid,nodev,noexec`, and
+    /// unmounted again; None when it has no such file.
     ///
     /// # Errors
     ///
-    /// The mount or the read failed.
+    /// The mount, the read or the umount failed.
     fn marker(&mut self, dev: &str) -> Result<Option<String>, String>;
-    /// The config partition DEV mounted (`vfat`, `nosuid,nodev,noexec`,
-    /// with `flush` when RW, else read-only): where.
+    /// Mounts the config partition DEV (`vfat`, `nosuid,nodev,noexec`, with
+    /// `flush` when RW, else read-only), and says where.
     ///
     /// # Errors
     ///
     /// The mount failed.
     fn mount(&mut self, dev: &str, rw: bool) -> Result<PathBuf, String>;
-    /// The mount `mount` made taken away.
+    /// Takes away the mount that `mount` made.
     ///
     /// # Errors
     ///
@@ -84,13 +94,14 @@ pub trait Media {
     fn resolve(&self, dev: &str) -> String {
         dev.to_string()
     }
-    /// `fsck.vfat -a DEV` (FIX) or `fsck.vfat -n DEV`: its exit status.
+    /// The exit status of `fsck.vfat -a DEV` (FIX) or `fsck.vfat -n DEV`.
     ///
     /// # Errors
     ///
     /// It isn't installed or couldn't run.
     fn fsck(&mut self, dev: &str, fix: bool) -> Result<i32, String>;
-    /// `mkfs.vfat -F 16 -n LABEL -i SERIAL DEV` (SERIAL eight hex digits).
+    /// Runs `mkfs.vfat -F 16 -n LABEL -i SERIAL DEV` (SERIAL eight hex
+    /// digits).
     ///
     /// # Errors
     ///
@@ -99,9 +110,9 @@ pub trait Media {
     /// Asks PROMPT at the terminal: whether `YES` was typed.  No terminal:
     /// no.
     fn confirm(&mut self, prompt: &str) -> bool;
-    /// DEV (a partition) still the block device DEVNO (`M:N`), and free:
-    /// opened exclusively (`O_EXCL`) and closed again, which fails while
-    /// any mount or holder has it, in any mount namespace.
+    /// Makes sure that DEV (a partition) is still the block device DEVNO
+    /// (`M:N`), and free: opened exclusively (`O_EXCL`) and closed again,
+    /// which fails while any mount or holder has it, in any mount namespace.
     ///
     /// # Errors
     ///
@@ -124,7 +135,7 @@ pub trait Media {
     }
 }
 
-/// The steps of a `stick.json` write (`write::put_stick_json`).
+/// The steps of a `stick.json` write (`write::put_stick_json`), in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StickJsonStep {
     /// `stick.json.new` written and fsynced.
@@ -221,6 +232,33 @@ impl Outcome {
             ),
         }
     }
+}
+
+/// `sticks.json`'s list once O was written at NOW: its stick's entry
+/// replaced (or added), the others kept.  A stick that holds no copy
+/// after it (`RemoveOld`) keeps its entry as it was.
+pub fn recorded(
+    list: &[crate::state::StickWrite],
+    o: &Outcome,
+    now: &str,
+) -> Vec<crate::state::StickWrite> {
+    let mut out: Vec<crate::state::StickWrite> = list.to_vec();
+    let (true, Some(seq)) = (o.answer.holds_it(), o.sequence) else {
+        return out;
+    };
+    let entry = crate::state::StickWrite {
+        stick_id: o.stick_id.clone(),
+        written: now.to_string(),
+        sequence: seq,
+    };
+    match out
+        .iter_mut()
+        .find(|x| x.stick_id.eq_ignore_ascii_case(&o.stick_id))
+    {
+        Some(x) => *x = entry,
+        None => out.push(entry),
+    }
+    out
 }
 
 /// What `update` writes: the machine's system.json as the backup holds
@@ -363,33 +401,6 @@ pub fn has_folder(sys: &Sys, s: &find::Stick, folder: &str) -> bool {
             .and_then(|vol| vol.find(&format!("{MACHINES}/{folder}")).ok().flatten())
             .is_some()
     })
-}
-
-/// `sticks.json`'s list once O was written at NOW: its stick's entry
-/// replaced (or added), the others kept.  A stick that holds no copy
-/// after it (`RemoveOld`) keeps its entry as it was.
-pub fn recorded(
-    list: &[crate::state::StickWrite],
-    o: &Outcome,
-    now: &str,
-) -> Vec<crate::state::StickWrite> {
-    let mut out: Vec<crate::state::StickWrite> = list.to_vec();
-    let (true, Some(seq)) = (o.answer.holds_it(), o.sequence) else {
-        return out;
-    };
-    let entry = crate::state::StickWrite {
-        stick_id: o.stick_id.clone(),
-        written: now.to_string(),
-        sequence: seq,
-    };
-    match out
-        .iter_mut()
-        .find(|x| x.stick_id.eq_ignore_ascii_case(&o.stick_id))
-    {
-        Some(x) => *x = entry,
-        None => out.push(entry),
-    }
-    out
 }
 
 #[cfg(test)]

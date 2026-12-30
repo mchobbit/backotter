@@ -452,77 +452,97 @@ fn disk_of(text: &str) -> Option<Disk> {
     })
 }
 
-/// Whether no-label's list is there though `there` doesn't say so.
-fn no_label_unsaid(sys: &Sys) -> bool {
-    let done = format!("{}.done", super::nolabel::list_path());
-    none_unlabelled(sys) || std::fs::symlink_metadata(sys.p(&done)).is_ok()
-}
-
-/// Whether no-label's list is there, without a path.
-fn none_unlabelled(sys: &Sys) -> bool {
-    std::fs::read(sys.p(&super::nolabel::list_path()))
-        .is_ok_and(|b| super::nolabel::is_empty_list(&b))
-}
-
-/// The groups that have a file there.  Slackware's copy under its .new name
-/// is none: mkinitrd hasn't run yet, or all of it is back.  Nor is
-/// health-checker's: its file isn't changed yet.  Nor is no-label's, nor its
-/// list without a path, which has nothing to put back.  Nor is its .done: the
-/// labels are off again.  Its loss is unsaid, and has a price: after A's boot
-/// stage, then B's (which discards it), A's once more has no list, takes the
-/// files that its first one made again for made in the tree, and leaves them
-/// the policy's label, though the source's had none.
+/// The groups that have a file there with something to put back.
 fn there(sys: &Sys) -> Vec<&'static str> {
-    let is = |k: &String| {
-        std::fs::symlink_metadata(sys.p(k)).is_ok()
-            && !k.ends_with("/slackware-initrd.new")
-            && !k.ends_with("/health-check.state.new")
-            && !k.ends_with("/no-label.new")
-            && !k.ends_with("/no-label.done")
-            && !(k.ends_with("/no-label") && none_unlabelled(sys))
-    };
-    let all = groups().into_iter();
-    all.filter(|(_, paths)| paths.iter().any(is))
+    let counts = |path: &String| is_there(path, sys) && is_a_loss(path, sys);
+    groups()
+        .into_iter()
+        .filter(|(_, paths)| paths.iter().any(counts))
         .map(|(what, _)| what)
         .collect()
 }
 
-/// PATHS removed, a directory with what's in it: under its .new name, which
-/// is free by then (`groups`' order), so that a kill leaves no part of it
-/// under its own.
+/// Whether there is anything at PATH, a dangling link too.
+fn is_there(path: &str, sys: &Sys) -> bool {
+    std::fs::symlink_metadata(sys.p(path)).is_ok()
+}
+
+/// Whether a boot stage may still have something to put back from PATH, which
+/// is there.  It has nothing from
+/// - slackware-initrd.new: mkinitrd hasn't run yet, or all of it is back;
+/// - health-check.state.new: the state file isn't changed yet;
+/// - no-label.new: no label is changed yet;
+/// - no-label without a path in it;
+/// - no-label.done: the labels are off again.
+///
+/// The loss of a .done list is never said, but has a price: after A's boot
+/// stage, then B's (which discards the list), A's once more has none.  It takes
+/// the files that its first one made again for made in the tree, and leaves
+/// them the policy's label, though the source's had none.
+fn is_a_loss(path: &str, sys: &Sys) -> bool {
+    match path.rsplit('/').next() {
+        Some(
+            "slackware-initrd.new" | "health-check.state.new" | "no-label.new" | "no-label.done",
+        ) => false,
+        Some("no-label") => !lists_no_path(sys),
+        _ => true,
+    }
+}
+
+/// Whether no-label's list is there without a path in it.
+fn lists_no_path(sys: &Sys) -> bool {
+    std::fs::read(sys.p(&super::nolabel::list_path()))
+        .is_ok_and(|list| super::nolabel::is_empty_list(&list))
+}
+
+/// Whether no-label's list is there though `there` leaves it out: it has to go
+/// with the other files all the same, or another restore's boot stage goes by it.
+fn no_label_unsaid(sys: &Sys) -> bool {
+    let done = format!("{}.done", super::nolabel::list_path());
+    lists_no_path(sys) || is_there(&done, sys)
+}
+
+/// Removes what is there of PATHS, in their order, a directory with all in it.
+/// One without a .new name gets it first, so that a kill leaves no part of it
+/// under its own.  The .new name is free by then (the order of `groups`).
 fn remove(sys: &Sys, paths: &[String]) -> Result<(), String> {
-    for k in paths {
-        let p = sys.p(k);
-        let removed = match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.is_dir() && !k.ends_with(".new") => {
-                let new = sys.p(&format!("{k}.new"));
-                std::fs::rename(&p, &new).and_then(|()| std::fs::remove_dir_all(&new))
-            }
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
-            Ok(_) => std::fs::remove_file(&p),
-            Err(_) => continue,
+    // autorewritten
+    for path in paths {
+        let at = sys.p(path);
+        let Ok(meta) = std::fs::symlink_metadata(&at) else {
+            continue;
         };
-        removed.map_err(|e| format!("{k}: {e}"))?;
+        let removed = if !meta.is_dir() {
+            std::fs::remove_file(&at)
+        } else if at.extension().is_some_and(|ext| ext == "new") {
+            std::fs::remove_dir_all(&at)
+        } else {
+            let new = sys.p(&format!("{path}.new"));
+            std::fs::rename(&at, &new).and_then(|()| std::fs::remove_dir_all(&new))
+        };
+        removed.map_err(|e| format!("{path}: {e}"))?;
     }
     Ok(())
 }
 
-/// Whether losing WHAT matters to the restore it is of: its atimes alone are
-/// there after a boot stage that ended, too.
+/// Whether losing the groups WHAT matters to the restore they are of: its
+/// atimes alone are there after a boot stage that ended, too.
 fn matters(what: &[&str]) -> bool {
-    what.iter().any(|g| *g != ATIMES)
+    what.iter().any(|group| *group != ATIMES)
 }
 
-/// Partition or format STAGE begins on NEW's disks: the mark says so, where
-/// the files may be of a tree there.  Whether it says that only now.
+/// The partition or format stage STAGE begins on NEW's disks.  Where the files
+/// may be of a tree on those, the mark says so from here (`Mark::since`).
+/// Returned is whether it says that only now, not since an earlier stage.
 pub(crate) fn begins(stage: &str, new: &Restore, sys: &Sys) -> Result<bool, String> {
     let mut mark = Mark::read(sys);
-    let on = mark.of.as_ref().map_or(Same::No, |of| of.shares(new));
-    if on == Same::No || mark.since.is_some() || there(sys).is_empty() {
+    let on_them = |of: &Restore| of.shares(new) != Same::No;
+    if !mark.of.as_ref().is_some_and(on_them) || mark.since.is_some() || there(sys).is_empty() {
         return Ok(false);
     }
     mark.since = Some(stage.into());
-    mark.write(sys).map(|()| true)
+    mark.write(sys)?;
+    Ok(true)
 }
 
 /// That stage changed nothing after all, or a boot stage has ended since: the
@@ -535,42 +555,51 @@ pub(crate) fn not_begun(sys: &Sys) -> Result<(), String> {
     mark.write(sys)
 }
 
-/// A partition or format stage has made NEW's disks anew, and with TREE the
-/// file systems too: what is of a tree that was there goes, and what to say
-/// of that.  Not where the disks may be others by their names: then the mark
-/// has what `begins` wrote.  Under the same name, but with nothing else to
-/// tell them, it goes and the mark has it (`Mark::lost`).
+/// A partition or format stage has made NEW's disks anew, with TREE the file
+/// systems too: the files of a tree that was on them go.
+///
+/// - One of the disks is that tree's by its numbers: the tree is gone, and
+///   nothing is owed to it.
+/// - One is by its name alone: the files go too, but the mark keeps that they
+///   did (`Mark::lost`), unless NEW may be that restore, with a new tree.
+/// - One only may be, under another name: the files stay, and the mark has what
+///   `begins` wrote.
+///
+/// Returned is what to say of the files that went, where they matter: they have
+/// gone by then, while `take` says it first.
 pub(crate) fn made_anew(new: &Restore, tree: bool, sys: &Sys) -> Result<Option<String>, String> {
+    // autorewritten
     let mut mark = Mark::read(sys);
-    // One's own tree is new: nothing in it is changed.
-    let over = |of: &Restore| of.surely_shares(new) || tree && of.same(new) != Same::No;
-    mark.lost.retain(|l| !over(&l.of));
+    // OF's tree is gone, or is or may be NEW's, in which nothing is changed yet.
+    let no_matter = |of: &Restore| of.surely_shares(new) || (tree && of.same(new) != Same::No);
+    mark.lost.retain(|lost| !no_matter(&lost.of));
     let Some(of) = mark.of.take_if(|of| of.shares(new) == Same::Yes) else {
-        return mark.write(sys).map(|()| None);
+        mark.write(sys)?;
+        return Ok(None);
     };
-    let gone = there(sys);
-    let (what, sure) = (gone.join(", "), of.surely_shares(new));
-    let text = format!(
-        "note: what {RUN_DIR} had for the boot stage of {of} {}: {what}",
-        if sure {
-            "went with the tree it was of"
-        } else {
-            "is discarded: the disk made anew has that one's name, and no serial number or WWID of its own to tell whether it is that one"
-        }
-    );
-    let mut then = Mark {
-        lost: mark.lost,
-        ..Mark::default()
+    let had = there(sys);
+    let what = had.join(", ");
+    let why = if of.surely_shares(new) {
+        "went with the tree it was of"
+    } else {
+        "is discarded: the disk made anew has that one's name, \
+         and no serial number or WWID of its own to tell whether it is that one"
     };
-    if !over(&of) && matters(&gone) {
-        then.lost.push(Lost {
+    let note = format!("note: what {RUN_DIR} had for the boot stage of {of} {why}: {what}");
+    let mut lost = mark.lost;
+    if matters(&had) && !no_matter(&of) {
+        lost.push(Lost {
             of,
             what,
             said: false,
         });
     }
+    let then = Mark {
+        lost,
+        ..Mark::default()
+    };
     Mark::clear(sys, &then)?;
-    Ok(matters(&gone).then_some(text))
+    Ok(matters(&had).then_some(note))
 }
 
 /// The place is NEW's from here: as its boot stage begins, or, with a new

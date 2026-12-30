@@ -23,6 +23,7 @@ fn zero_segment_stays_in_the_segment() {
     let image = t.p("/it's an image");
     let path = std::env::var("PATH").unwrap_or_default();
     let path = format!("{}:{path}", t.p("/bin").display());
+    let index = |n: u64| usize::try_from(n).unwrap();
 
     // An image of so many bytes, the segment's offset and size (None: to the
     // end), and the ranges zeroed, or None where it is refused.
@@ -60,7 +61,7 @@ fn zero_segment_stays_in_the_segment() {
         (20 * M, 16 * M, Some(5 * M), None),
     ] {
         let case = format!("{bytes} {offset} {size:?}");
-        std::fs::write(&image, vec![0xa5; bytes as usize]).unwrap();
+        std::fs::write(&image, vec![0xa5; index(bytes)]).unwrap();
         let step = zero_segment(&image.to_string_lossy(), offset, size);
         let mut command = Command::new(&step.argv[0]);
         let o = command.args(&step.argv[1..]).env("PATH", &path).output();
@@ -72,9 +73,9 @@ fn zero_segment_stays_in_the_segment() {
             err_of(&o)
         );
 
-        let mut want = vec![0xa5; bytes as usize];
+        let mut want = vec![0xa5; index(bytes)];
         for range in zeroed.into_iter().flatten() {
-            want[range.start as usize..range.end as usize].fill(0);
+            want[index(range.start)..index(range.end)].fill(0);
         }
         let is = std::fs::read(&image).unwrap();
         assert_eq!(is.len(), want.len(), "{case}");

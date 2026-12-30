@@ -41,9 +41,10 @@
 use super::decide::{self, DAMAGED_TAG, READ_OWED, Verdict};
 use super::owed;
 use super::report::Report;
-use super::{Host, Opening, Start, open_repository};
+use super::{Host, Opened, Opening, Start, open_repository};
 use crate::exit::{Exit, Stop};
-use crate::rustic::{ReadData, TagChange, UNCHECKED};
+use crate::rustic::parse::is_id;
+use crate::rustic::{Checked, ReadData, Snapshot, TagChange, UNCHECKED};
 use crate::state;
 use crate::store::{self, Machine, TakenOut};
 use std::path::Path;
@@ -119,153 +120,214 @@ pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Re
     }
 }
 
-/// Whether every error of a check is a blob the index lacks (a snapshot
-/// whose pack an earlier, stopped repair already took out): those are
-/// step 5's to tag, not a reason to stop.
-fn only_missing_blobs(c: &crate::rustic::Checked) -> bool {
-    c.findings.packs.iter().all(|p| !p.kind.is_damage())
-        && c.findings
-            .errors
-            .iter()
-            .all(|e| e.contains("is missing in index") || e.contains("check found errors"))
+/// Whether all that check C found is blobs the index lacks, as after a
+/// repair that was stopped once its packs were out of the index.  Step 4 tags
+/// the snapshots that need them; they are no reason to stop.
+fn only_missing_blobs(c: &Checked) -> bool {
+    let damage = c.findings.packs.iter().any(|p| p.kind.is_damage());
+    // The second is rustic-bko's last word after any error.
+    let expected =
+        |e: &String| e.contains("is missing in index") || e.contains("check found errors");
+    !damage && c.findings.errors.iter().all(expected)
 }
 
-#[allow(clippy::too_many_lines, reason = "the repair, step by step")]
+/// `check --repair` of the repository O, its state in DIR, MACHINE its
+/// folder on a local store.  The order of the steps is what makes a stop
+/// half way safe: nothing is moved before the damage is marked, and the mark
+/// goes last.
+///
+/// # Errors
+///
+/// A step failed, or can't be done on a REST server.  Only the last step
+/// removes the mark.
 fn repair(
     sys: &dyn Host,
-    o: &super::Opened,
+    o: &Opened,
     machine: Option<&Machine>,
     dir: &Path,
     rep: &mut Report,
 ) -> Result<(), Stop> {
+    // autorewritten
     let r = &o.r;
-    // 1. The whole read.
-    rep.say("reading the whole repository");
-    let mut snaps = o.snaps.clone();
-    let mut c = owed::whole_read(r, &snaps).map_err(|e| failed("check_failed", e))?;
-    if c.findings.missing_trees > 0 && c.findings.damaged().is_empty() {
-        // A snapshot's tree is gone from the index (a repair stopped after
-        // its `repair index`): rustic-bko's check stops at it and reads no
-        // data, so that read stands for nothing.  Step 4 first, then the
-        // read again without it.
-        rep.say(
-            "a snapshot's trees are no longer in the index (a repair stopped after `repair index`): it is tagged first, then the whole repository read",
-        );
-        tag_lost(r, rep)?;
-        snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-        c = owed::whole_read(r, &snaps).map_err(|e| failed("check_failed", e))?;
-    }
-    let short = match decide::verdict(&c) {
-        Verdict::Passed => Vec::new(),
-        Verdict::Damaged(p) => p,
-        Verdict::Failed(_) | Verdict::NotIndexed(_) if only_missing_blobs(&c) => Vec::new(),
-        Verdict::NotIndexed(p) | Verdict::Failed(p) => {
-            return Err(failed(
-                "check_failed",
-                format!(
-                    "the whole read failed otherwise, so nothing is repaired: {}",
-                    p.join("; ")
-                ),
-            ));
-        }
-    };
-    // The damage it found recorded first: whatever fails after this, the
-    // mark stays and later runs refuse until a repair finishes.  The
-    // packs' whole IDs from the backend's list and the index's (a pack
-    // lost from the backend, or moved out by a repair that was stopped,
-    // is only in the index).
-    let damaged = if short.is_empty() {
-        Vec::new()
-    } else {
-        let (packs, written) = owed::record_damage(
-            r,
-            dir,
-            &o.repository_id,
-            &short,
-            "bko-backup check --repair",
-            &mut |l| rep.say(l),
-        );
-        written
-            .map_err(|e| failed("state", format!("the damage mark couldn't be written: {e}")))?;
-        if packs.iter().all(|p| crate::rustic::parse::is_id(p)) {
-            packs
-        } else {
-            // Recorded as named: the lists failed, or a name matched no
-            // pack or more than one; said again, with why.
-            let known = r.known_packs().map_err(|e| failed("list_packs", e))?;
-            decide::whole_packs(&packs, &known).map_err(|e| failed("repair", e))?
-        }
-    };
-    // A pack beside them that couldn't be read, and isn't known to be
-    // damaged: left in, it would go with the mark.
-    let unread: Vec<&str> = c.findings.unreadable().map(|p| p.line.as_str()).collect();
-    if !unread.is_empty() {
-        return Err(failed(
-            "check_failed",
-            format!(
-                "nothing is repaired and the repository stays marked damaged, since not every pack could be read: {}",
-                unread.join("; ")
-            ),
-        ));
-    }
+    // 1. The whole read, and its damage marked.
+    let (snaps, c) = read_whole(o, rep)?;
+    let damaged = mark_found(o, dir, &c, rep)?;
+    all_were_read(&c)?;
+
     // 2. It stands for any read owed.
-    let tagged: Vec<String> = snaps
+    let owing: Vec<String> = snaps
         .iter()
         .filter(|s| s.has_tag(READ_OWED))
         .map(|s| s.id.clone())
         .collect();
-    owed::settled(r, dir, &tagged)?;
-    // 3. The damaged packs out of the index, inside step 14's 1-6.
+    owed::settled(r, dir, &owing)?;
+
+    // 3. The damaged packs out of the index.
     if damaged.is_empty() {
         rep.say("no pack failed its read");
     } else {
-        let Some(m) = machine else {
-            return Err(failed(
-                "repair_not_built",
-                format!(
-                    "pack(s) {} failed their read, and a pack can't be taken out of a REST repository by this tool: that needs a rustic-bko change (a command that drops named packs from the index and the server); until then copy the repository to a local drive and repair it there",
-                    damaged.join(", ")
-                ),
-            ));
-        };
-        let host = snaps.last().map(|s| s.hostname.clone()).unwrap_or_default();
-        let mut action = || -> Result<(), Stop> {
-            take_out(m, &damaged, &mut |l| rep.say(l))?;
-            r.repair_index().map_err(|e| failed("repair_index", e))
-        };
-        let mut lines = Vec::new();
-        owed::around_pack_writes(
-            r,
-            dir,
-            &o.repository_id,
-            &host,
-            &mut owed::Tracked::default(),
-            &mut action,
-            &mut |_| Ok(()),
-            &mut |l| lines.push(l.to_string()),
-        )?;
-        for l in lines {
-            rep.say(&l);
-        }
+        let host = snaps.last().map_or("", |s| &s.hostname);
+        drop_packs(o, machine, dir, host, &damaged, rep)?;
     }
-    // 4. The snapshots whose blobs or trees went with them; any other
-    // failed check keeps the mark.
-    let tagged_damaged = tag_lost(r, rep)?;
-    // On the drive before the mark goes: later backups would reuse a bad
-    // pack it still had.
-    if let Some(e) = sys.sync_target() {
+
+    // 4. The snapshots that lost blobs or trees tagged.
+    let tagged = tag_lost(r, rep)?;
+
+    // 5. The mark goes, once all this is on the drive: if a bad pack were
+    // still there after a power cut, later backups would reuse it.
+    if let Some(why) = sys.sync_target() {
         return Err(failed(
             "sync_failed",
             format!(
-                "{e}; what the repair changed may not be on it: run `bko-backup check --repair` again"
+                "{why}; what the repair changed may not be on it: run `bko-backup check --repair` again"
             ),
         ));
     }
     owed::clear_damage(dir).map_err(|e| failed("state", e))?;
     rep.say(&format!(
-        "repaired: {} pack(s) taken out of the index, {tagged_damaged} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",
+        "repaired: {} pack(s) taken out of the index, {tagged} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",
         damaged.len()
     ));
+    Ok(())
+}
+
+/// Step 1's read: what it found, and the snapshots as they were when it
+/// began.
+///
+/// A snapshot whose tree is gone from the index (a repair was stopped after
+/// its `repair index`) ends rustic-bko's check before it reads any data.
+/// Such a check stands for nothing: step 4 comes first then, and the read
+/// is made again without that snapshot (unless every snapshot is tagged now:
+/// then all are read).  Not when it names damaged packs all the same
+/// (`Rustic::check` then read the packs by name): those go first.
+fn read_whole(o: &Opened, rep: &mut Report) -> Result<(Vec<Snapshot>, Checked), Stop> {
+    // autorewritten
+    let read =
+        |snaps: &[Snapshot]| owed::whole_read(&o.r, snaps).map_err(|e| failed("check_failed", e));
+    rep.say("reading the whole repository");
+    let c = read(&o.snaps)?;
+    if c.findings.missing_trees == 0 || !c.findings.damaged().is_empty() {
+        return Ok((o.snaps.clone(), c));
+    }
+    rep.say(
+        "a snapshot's trees are no longer in the index (a repair stopped after `repair index`): it is tagged first, then the whole repository read",
+    );
+    tag_lost(&o.r, rep)?;
+    let snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
+    let c = read(&snaps)?;
+    Ok((snaps, c))
+}
+
+/// The packs that failed the whole read C, by their whole IDs, once the
+/// repository is marked damaged with them; none when no pack did.
+///
+/// # Errors
+///
+/// The read failed for another reason than damage or `only_missing_blobs`;
+/// the mark couldn't be written; or a pack's whole ID can't be told (the
+/// mark then names the packs as the check did).
+fn mark_found(o: &Opened, dir: &Path, c: &Checked, rep: &mut Report) -> Result<Vec<String>, Stop> {
+    // autorewritten
+    let named = match decide::verdict(c) {
+        Verdict::Damaged(packs) => packs,
+        Verdict::Passed => return Ok(Vec::new()),
+        Verdict::NotIndexed(_) | Verdict::Failed(_) if only_missing_blobs(c) => {
+            return Ok(Vec::new());
+        }
+        Verdict::NotIndexed(found) | Verdict::Failed(found) => {
+            return Err(failed(
+                "check_failed",
+                format!(
+                    "the whole read failed otherwise, so nothing is repaired: {}",
+                    found.join("; ")
+                ),
+            ));
+        }
+    };
+    let (packs, written) = owed::record_damage(
+        &o.r,
+        dir,
+        &o.repository_id,
+        &named,
+        "bko-backup check --repair",
+        &mut |l| rep.say(l),
+    );
+    written.map_err(|e| failed("state", format!("the damage mark couldn't be written: {e}")))?;
+    if packs.iter().all(|p| is_id(p)) {
+        return Ok(packs);
+    }
+    // Marked as the check named them: the packs couldn't be listed, or a
+    // name fits none or several.  Tried once more, now to stop with why.
+    let known = o.r.known_packs().map_err(|e| failed("list_packs", e))?;
+    decide::whole_packs(&packs, &known).map_err(|e| failed("repair", e))
+}
+
+/// Ok when the whole read C left no pack unread.
+///
+/// # Errors
+///
+/// A pack couldn't be read, and isn't known to be damaged: the repair would
+/// leave it in and still take the mark away.
+fn all_were_read(c: &Checked) -> Result<(), Stop> {
+    // autorewritten
+    let unread: Vec<&str> = c.findings.unreadable().map(|p| p.line.as_str()).collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    Err(failed(
+        "check_failed",
+        format!(
+            "nothing is repaired and the repository stays marked damaged, since not every pack could be read: {}",
+            unread.join("; ")
+        ),
+    ))
+}
+
+/// Step 3: the packs DAMAGED moved out of MACHINE's repository, then `repair
+/// index`, both as the action of Run step 14's items 1-6 for the group of
+/// HOST.
+///
+/// # Errors
+///
+/// A REST repository (no MACHINE), or a step that failed.
+fn drop_packs(
+    o: &Opened,
+    machine: Option<&Machine>,
+    dir: &Path,
+    host: &str,
+    damaged: &[String],
+    rep: &mut Report,
+) -> Result<(), Stop> {
+    // autorewritten
+    let Some(machine) = machine else {
+        return Err(failed(
+            "repair_not_built",
+            format!(
+                "pack(s) {} failed their read, and a pack can't be taken out of a REST repository by this tool: that needs a rustic-bko change (a command that drops named packs from the index and the server); until then copy the repository to a local drive and repair it there",
+                damaged.join(", ")
+            ),
+        ));
+    };
+    let mut action = || {
+        take_out(machine, damaged, &mut |l| rep.say(l))?;
+        o.r.repair_index().map_err(|e| failed("repair_index", e))
+    };
+    // REP is the action's meanwhile: what the items themselves say waits,
+    // and goes unsaid when one fails.
+    let mut lines = Vec::new();
+    owed::around_pack_writes(
+        &o.r,
+        dir,
+        &o.repository_id,
+        host,
+        &mut owed::Tracked::default(),
+        &mut action,
+        &mut |_| Ok(()),
+        &mut |l| lines.push(l.to_string()),
+    )?;
+    for l in &lines {
+        rep.say(l);
+    }
     Ok(())
 }
 
@@ -330,7 +392,7 @@ pub(crate) enum Lost {
     Other(Vec<String>),
 }
 
-pub(crate) fn lost(c: &crate::rustic::Checked) -> Lost {
+pub(crate) fn lost(c: &Checked) -> Lost {
     if c.findings.missing_blobs > 0 || c.findings.missing_trees > 0 {
         Lost::Data
     } else if c.passed {

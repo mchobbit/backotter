@@ -25,6 +25,7 @@ use crate::fsprofiles::{EXT4_BASE, XFS_PROFILES};
 use crate::json::{Obj, Value};
 use crate::load::shared::{self, Mount};
 use crate::mounts::{last_value, mount_point, split_options, unescape};
+use std::collections::HashSet;
 
 /// The types --reformat converts between.
 pub const TYPES: [&str; 3] = ["ext4", "xfs", "btrfs"];
@@ -702,121 +703,114 @@ fn geninitrd_refusal(initramfs: &Value) -> Option<String> {
     Some(why)
 }
 
+/// One `--reformat MOUNT=TO`.
+#[derive(Debug)]
+struct Asked<'a> {
+    mount: &'a str,
+    to: &'a str,
+    /// The option as given: what every text about it starts with.
+    what: &'a str,
+}
+
 /// The filesystem a --reformat names, as the layout has it.
 #[derive(Debug)]
 struct Named<'a> {
     /// Its fstab entry.
     entry: &'a Value,
     /// Its source device.
-    src: String,
+    src: &'a str,
     /// The device's content (the filesystem's probe).
     content: &'a Value,
-    from: String,
-    uuid: String,
-    /// Its storage.btrfs entry, null for another type.
-    fs: Value,
+    from: &'a str,
+    uuid: &'a str,
+    /// The storage.btrfs entry of its UUID, null without one.
+    fs: &'a Value,
 }
 
-/// The filesystem `--reformat MOUNT=TO` (WHAT) names, or why it can't be
-/// reformatted: no fstab entry, no filesystem, a type it doesn't convert or
-/// the same one, no UUID, reformatted twice (CHANGES so far), a btrfs on
-/// more than one device or whose fsid another btrfs has.
+/// The filesystem ASKED names, or why it can't be reformatted: no fstab
+/// entry, no filesystem, a type it doesn't convert or the same one, no UUID,
+/// reformatted twice (CHANGES so far), a btrfs on more than one device or
+/// whose fsid another btrfs has.
 fn validate_entry<'a>(
     v: &'a Value,
     changes: &[Change],
-    mount: &str,
-    to: &str,
-    what: &str,
+    asked: &Asked<'_>,
 ) -> Result<Named<'a>, Problem> {
-    let fstab = arr(v, &["storage", "fstab"]);
-    let Some(entry) = fstab.iter().find(|e| {
-        s(e, "file").as_deref() == Some(mount) && s(e, "type").as_deref() != Some("swap")
-    }) else {
-        return Err(refused(
+    // autorewritten
+    let &Asked { mount, to, what } = asked;
+    // By `refused`'s own name, here and below: codes.rs's test
+    // every_reason_given_is_listed finds the reasons in this file by its calls.
+    let refused = |reason: &str, text: String| refused(reason, Some(mount), Some(to), text);
+
+    let entry = arr(v, &["storage", "fstab"])
+        .iter()
+        .find(|e| e.get_str("file") == Some(mount) && e.get_str("type") != Some("swap"))
+        .ok_or_else(|| refused("other", format!("{what}: no fstab entry mounts {mount}")))?;
+    let src = entry.get_str("resolves_to").ok_or_else(|| {
+        refused(
             "other",
-            Some(mount),
-            Some(to),
-            format!("{what}: no fstab entry mounts {mount}"),
-        ));
-    };
-    let Some(src) = s(entry, "resolves_to") else {
-        return Err(refused(
-            "other",
-            Some(mount),
-            Some(to),
             format!("{what}: fstab's {mount} isn't on the layout's disks"),
-        ));
-    };
-    let Some(content) = find_device(v, &src)
+        )
+    })?;
+    let content = find_device(v, src)
         .and_then(|d| d.get("content"))
         .filter(|c| !c.is_null())
-    else {
-        return Err(refused(
-            "other",
-            Some(mount),
-            Some(to),
-            format!("{what}: {src} has no filesystem in the layout"),
-        ));
-    };
-    let from = s(content, "type").unwrap_or_default();
-    if !TYPES.contains(&from.as_str()) {
+        .ok_or_else(|| {
+            refused(
+                "other",
+                format!("{what}: {src} has no filesystem in the layout"),
+            )
+        })?;
+    let from = content.get_str("type").unwrap_or_default();
+    if !TYPES.contains(&from) {
         return Err(refused(
             "not_convertible",
-            Some(mount),
-            Some(to),
             format!("{what}: {mount} is {from} on {src}; --reformat converts ext4, XFS and btrfs"),
         ));
     }
     if from == to {
         return Err(refused(
             "same_type",
-            Some(mount),
-            Some(to),
             format!("{what}: {mount} is {from} already"),
         ));
     }
-    let Some(uuid) = s(content, "uuid") else {
-        return Err(refused(
+    let uuid = content.get_str("uuid").ok_or_else(|| {
+        refused(
             "no_uuid",
-            Some(mount),
-            Some(to),
             format!("{what}: {src}'s filesystem has no UUID in the layout"),
-        ));
-    };
+        )
+    })?;
     if changes.iter().any(|c| c.src == src) {
         return Err(refused(
             "twice",
-            Some(mount),
-            Some(to),
             format!("{what}: {src} is reformatted twice"),
         ));
     }
-    let mut same = arr(v, &["storage", "btrfs"])
+
+    let mut of_uuid = arr(v, &["storage", "btrfs"])
         .iter()
-        .filter(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()));
-    let fs = same.next().cloned().unwrap_or(Value::Null);
-    // Two filesystems of one fsid (a clone) have an entry each: `apply`
-    // takes an entry out by its fsid, so a change would drop both, and with
-    // them the plan's refusal of the pair.
-    if from == "btrfs" && same.next().is_some() {
-        return Err(refused(
-            "multi_device",
-            Some(mount),
-            Some(to),
-            format!(
-                "{what}: two separate btrfs filesystems have the fsid {uuid}; --reformat takes a btrfs whose fsid is its own"
-            ),
-        ));
-    }
-    // (The seeds it is built on with them.)
-    let on = arr(&fs, &["devices"]).len() + arr(&fs, &["seeds"]).len();
-    if from == "btrfs" && on > 1 {
-        return Err(refused(
-            "multi_device",
-            Some(mount),
-            Some(to),
-            format!("{what}: btrfs {uuid} is on {on} devices; --reformat takes a btrfs on one"),
-        ));
+        .filter(|f| f.get_str("uuid") == Some(uuid));
+    let fs = of_uuid.next().unwrap_or(&Value::Null);
+    if from == "btrfs" {
+        // Two filesystems of one fsid (a clone) have an entry each: `apply`
+        // takes an entry out by its fsid, so a change would drop both, and with
+        // them the plan's refusal of the pair.
+        if of_uuid.next().is_some() {
+            return Err(refused(
+                "multi_device",
+                format!(
+                    "{what}: two separate btrfs filesystems have the fsid {uuid}; --reformat takes a btrfs whose fsid is its own"
+                ),
+            ));
+        }
+        // (The seeds it is built on with them.)
+        let on = arr(fs, &["devices"]).len() + arr(fs, &["seeds"]).len();
+        if on > 1 {
+            return Err(refused(
+                "multi_device",
+                format!("{what}: btrfs {uuid} is on {on} devices; --reformat takes a btrfs on one"),
+            ));
+        }
     }
     Ok(Named {
         entry,
@@ -828,7 +822,7 @@ fn validate_entry<'a>(
     })
 }
 
-/// N's mounts, from one pass over fstab's entries of its device.
+/// N's mounts, by fstab's entries of its device.
 #[derive(Debug)]
 struct Folds {
     /// Its other mount points, each to be a directory of MOUNT.
@@ -842,253 +836,304 @@ struct Folds {
     specs: Vec<String>,
 }
 
-/// N's mounts (Folds), or None, with a problem pushed for each, when one
-/// isn't under MOUNT: every other mount of the same filesystem becomes a
-/// directory of this one, so each must be under it.  Nor when the boot stage
-/// (`rewrite::fstab`) wouldn't find a mount point's entry by its type.
-fn fold_mounts(
-    v: &Value,
-    n: &Named<'_>,
-    mount: &str,
-    to: &str,
-    what: &str,
-    problems: &mut Problems,
-) -> Option<Folds> {
-    let mut f = Folds {
-        folded: Vec::new(),
-        mounted_subs: vec![mounted_subvolume(
-            &s(n.entry, "options").unwrap_or_default(),
-            &n.fs,
-        )],
-        mounts: Vec::new(),
-        fstab_type: String::new(),
-        specs: Vec::new(),
-    };
-    // Each entry's mount point and type, and whether every spec is as fstab
-    // has it (not where bytes in it aren't UTF-8): the boot stage goes by
-    // them all, where it finds one by `auto`.
-    let mut types: Vec<(String, String)> = Vec::new();
-    let mut told = true;
-    let mut bad = false;
-    for e in arr(v, &["storage", "fstab"]).iter().filter(|e| {
-        s(e, "resolves_to").as_deref() == Some(n.src.as_str())
-            && s(e, "type").as_deref() != Some("swap")
-    }) {
-        let file = s(e, "file").unwrap_or_default();
-        let subvol = mounted_subvolume(&s(e, "options").unwrap_or_default(), &n.fs);
-        f.mounts.push(Mount {
-            target: file.clone(),
+/// N's mounts (Folds), or a problem for each that isn't under MOUNT: every
+/// other mount of the same filesystem becomes a directory of this one, so
+/// each must be under it.  And one for each mount point whose entry the boot
+/// stage (`rewrite::fstab`) wouldn't find by its type.
+fn fold_mounts(v: &Value, n: &Named<'_>, asked: &Asked<'_>) -> Result<Folds, Problems> {
+    // autorewritten
+    let &Asked { mount, to, what } = asked;
+    let refused = |reason: &str, text: String| refused(reason, Some(mount), Some(to), text);
+    let &Named { src, from, .. } = n;
+    let subvolume_of =
+        |e: &Value| mounted_subvolume(e.get_str("options").unwrap_or_default(), n.fs);
+
+    let mut problems = Problems::new();
+    let mut folded: Vec<String> = Vec::new();
+    let mut mounted_subs = vec![subvolume_of(n.entry)];
+    let mut mounts: Vec<Mount> = Vec::new();
+    let mut specs: Vec<String> = Vec::new();
+    // Each entry's mount point and type.
+    let mut types: Vec<(&str, &str)> = Vec::new();
+    for e in arr(v, &["storage", "fstab"])
+        .iter()
+        .filter(|e| e.get_str("resolves_to") == Some(src) && e.get_str("type") != Some("swap"))
+    {
+        let file = e.get_str("file").unwrap_or_default();
+        let subvol = subvolume_of(e);
+        types.push((file, e.get_str("type").unwrap_or(from)));
+        specs.push(s(e, "spec").unwrap_or_default());
+        mounts.push(Mount {
+            target: file.to_string(),
             subvol: subvol.clone(),
         });
-        let spec = s(e, "spec").unwrap_or_default();
-        types.push((
-            file.clone(),
-            s(e, "type").unwrap_or_else(|| n.from.clone()),
-        ));
-        told &= !spec.contains('\u{fffd}');
-        f.specs.push(spec);
         if file == mount {
             continue;
         }
-        if !under(&file, mount) {
-            problems.push(refused("mounted_elsewhere", Some(mount), Some(to), format!("{what}: the same filesystem is mounted at {file} too, which isn't under {mount}; name the mount point that holds the others")));
-            bad = true;
-            continue;
+        if under(file, mount) {
+            folded.push(file.to_string());
+            mounted_subs.push(subvol);
+        } else {
+            problems.push(refused("mounted_elsewhere", format!("{what}: the same filesystem is mounted at {file} too, which isn't under {mount}; name the mount point that holds the others")));
         }
-        f.mounted_subs.push(subvol);
-        f.folded.push(file);
     }
+
+    // Whether every spec is as fstab has it (not where bytes in it aren't
+    // UTF-8): the boot stage goes by them all, where it finds one by `auto`.
+    let is_told = !specs.iter().any(|spec| spec.contains('\u{fffd}'));
     // The type FILE's entry is found by: the old one, else one mount finds
     // it by.  MOUNT's may have the new one already, where there is nothing
-    // to fold.
-    let found = |file: &str| {
-        let of = || types.iter().filter(|(at, _)| at == file);
-        of().find(|(_, ty)| *ty == n.from)
-            .or_else(|| of().find(|(_, ty)| told && finds(ty, &n.from)))
-            .or_else(|| of().find(|(_, ty)| f.folded.is_empty() && ty == to))
-            .map(|(_, ty)| ty)
-            .ok_or_else(|| of().map(|(_, ty)| ty.as_str()).next().unwrap_or_default())
+    // to fold.  Err with the type it has, where it isn't found.
+    let found_by = |file: &str| {
+        let of_file = || {
+            types
+                .iter()
+                .filter(|(at, _)| *at == file)
+                .map(|(_, ty)| *ty)
+        };
+        of_file()
+            .find(|ty| *ty == from)
+            .or_else(|| of_file().find(|ty| is_told && finds(ty, from)))
+            .or_else(|| of_file().find(|ty| folded.is_empty() && *ty == to))
+            .ok_or_else(|| of_file().next().unwrap_or_default())
     };
-    for file in std::iter::once(mount).chain(f.folded.iter().map(String::as_str)) {
-        if let Err(ty) = found(file) {
-            let (src, from) = (&n.src, &n.from);
-            problems.push(refused("other", Some(mount), Some(to), format!("{what}: fstab mounts {file} as {ty}, but {src} holds {from}; make that {from} on the source and back up again")));
-            bad = true;
+    for file in std::iter::once(mount).chain(folded.iter().map(String::as_str)) {
+        if let Err(ty) = found_by(file) {
+            problems.push(refused("other", format!("{what}: fstab mounts {file} as {ty}, but {src} holds {from}; make that {from} on the source and back up again")));
         }
     }
-    f.fstab_type = found(mount)
-        .map(|ty| fstab_type(ty, &n.from, to))
-        .unwrap_or_default();
-    (!bad).then_some(f)
+    match found_by(mount) {
+        Ok(ty) if problems.is_empty() => Ok(Folds {
+            fstab_type: fstab_type(ty, from, to),
+            folded,
+            mounted_subs,
+            mounts,
+            specs,
+        }),
+        _ => Err(problems),
+    }
 }
 
-/// The subvolumes of btrfs FS that aren't mounted (`MOUNTED_SUBS)`: (those
-/// the backup doesn't hold, those below a mount, which the backup holds
-/// there, and the snapshots below a mount, each with where the backup has
-/// it, which the restore leaves out).
-fn classify_subvolumes(
-    fs: &Value,
+/// N's mounts (MOUNTS, by fstab) as the backup was read from them
+/// (`unlisted::as_read`).  For each subvolume that an older dump didn't list, a
+/// note in R, and where its files are restored instead among R's mount points.
+fn mounts_read(
+    v: &Value,
+    n: &Named<'_>,
+    what: &str,
     mounts: &[Mount],
     others: &[String],
-    mounted_subs: &[String],
-) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
-    let all: Vec<(String, Option<String>, Option<String>)> = arr(fs, &["subvolumes"])
-        .iter()
-        .filter_map(|x| {
-            Some((
-                s(x, "path")?
-                    .trim_start_matches("<FS_TREE>/")
-                    .trim_matches('/')
-                    .to_string(),
-                s(x, "uuid"),
-                s(x, "parent_uuid"),
-            ))
-        })
-        .collect();
-    let (mut unmounted, mut nested, mut snapshots) = (Vec::new(), Vec::new(), Vec::new());
-    for (p, _, parent) in &all {
-        if mounted_subs.contains(p) {
-            continue;
-        }
-        let Some(b) = shared::backup_path(mounts, others, p) else {
-            unmounted.push(p.clone());
+    r: &mut Reformat,
+) -> Vec<Mount> {
+    // autorewritten
+    let (mounts, unread) = super::unlisted::as_read(v, &[n.src], mounts, others);
+    for u in unread.iter().filter(|u| !u.bare().is_empty()) {
+        let Some(from) = &u.from else {
+            r.notes.push(format!("{what}: {}", u.lost()));
             continue;
         };
-        let snapshot = shared::snapper_slot(p).is_some()
-            || parent
-                .as_ref()
-                .is_some_and(|pu| all.iter().any(|(_, u, _)| u.as_ref() == Some(pu)));
-        if snapshot {
-            snapshots.push((p.clone(), b));
+        r.notes.push(format!(
+            "{what}: {}: the backup has its files under {from}, and there they are restored; move them to {} afterwards",
+            u.text(),
+            u.bare().join(" and ")
+        ));
+        r.mount_points.push(from.clone());
+    }
+    mounts
+}
+
+/// What becomes of the subvolumes in N's storage.btrfs entry: `Change`'s
+/// fields of the same names.
+#[derive(Debug, Default)]
+struct Subvolumes {
+    unmounted: Vec<String>,
+    hidden: Vec<shared::Hidden>,
+    nested: Vec<String>,
+    snapshots: Vec<(String, String)>,
+    aliases: Vec<String>,
+}
+
+/// N's subvolumes: those mounted (`MOUNTED_SUBS`) are gone into directories,
+/// those below a mount the backup holds there, and the others it doesn't
+/// hold.  A snapshot below a mount is left out of the restore, as is a
+/// mounted subvolume seen again below another mount (shared.rs).  MOUNTS:
+/// N's; OTHERS: every mount point the backup read, as another filesystem
+/// mounted at or above a path covers it: the backup holds that one's files
+/// there (audit meta-1).
+fn classify_subvolumes(
+    n: &Named<'_>,
+    mounted_subs: &[String],
+    mounts: &[Mount],
+    others: &[String],
+) -> Subvolumes {
+    // autorewritten
+    let listed = || {
+        arr(n.fs, &["subvolumes"])
+            .iter()
+            .filter_map(|sub| Some((listed_path(sub)?, sub)))
+    };
+    let uuids: HashSet<&str> = listed()
+        .filter_map(|(_, sub)| sub.get_str("uuid"))
+        .collect();
+    let mut subs = Subvolumes::default();
+    for (path, sub) in listed() {
+        if mounted_subs.iter().any(|m| m == path) {
+            continue;
+        }
+        let Some(in_backup) = shared::backup_path(mounts, others, path) else {
+            // Though it may lie below a mount: another covers it there (the
+            // plan's note says which).
+            subs.hidden.extend(shared::hidden(mounts, others, path));
+            subs.unmounted.push(path.to_string());
+            continue;
+        };
+        let is_snapshot = shared::snapper_slot(path).is_some()
+            || sub
+                .get_str("parent_uuid")
+                .is_some_and(|p| uuids.contains(p));
+        if is_snapshot {
+            subs.snapshots.push((path.to_string(), in_backup));
         } else {
-            nested.push(p.clone());
+            subs.nested.push(path.to_string());
         }
     }
-    (unmounted, nested, snapshots)
-}
-
-fn cut_label(label: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in label.chars() {
-        if out.len() + c.len_utf8() > max {
-            break;
-        }
-        out.push(c);
+    if n.from == "btrfs" {
+        subs.aliases = shared::aliases(mounts, others);
     }
-    out
+    subs
 }
 
-/// The features a new TO filesystem gets, and where they came from, for
-/// the oldest installed kernel KV, the source's `TOOL_VERSION` of TO's tools,
-/// and whether GRUB READS it; Err, the refusal's text, for a kernel older
-/// than mkfs.xfs's oldest profile.
+/// The features a new filesystem gets.
+#[derive(Debug)]
+struct FeatureSet {
+    /// `Change`'s fields of the same names.
+    features: Vec<String>,
+    compat_ro: Vec<String>,
+    features_from: String,
+}
+
+/// The features a new TO filesystem gets, for the oldest installed kernel
+/// KV, the source's `TOOL_VERSION` of TO's tools, and whether GRUB READS it;
+/// Err, the refusal's text, for a kernel older than mkfs.xfs's oldest
+/// profile.
 fn features_for(
     to: &str,
     kv: (u32, u32),
     tool_version: Option<(u32, u32)>,
     reads: bool,
     what: &str,
-) -> Result<(Vec<String>, String), String> {
-    Ok(match to {
-        "xfs" => match XFS_PROFILES.iter().rev().find(|(k, _)| *k <= kv) {
-            Some(((a, b), f)) => (
-                f.iter().map(ToString::to_string).collect(),
-                format!(
-                    "mkfs.xfs's lts_{a}.{b} profile (the oldest installed kernel is {}.{})",
-                    kv.0, kv.1
-                ),
-            ),
-            None => {
+) -> Result<FeatureSet, String> {
+    // autorewritten
+    let strings = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let kernel = format!("{}.{}", kv.0, kv.1);
+    let (features, features_from) = match to {
+        "xfs" => {
+            let newest = XFS_PROFILES.iter().rev().find(|(since, _)| *since <= kv);
+            let Some(((a, b), profile)) = newest else {
                 return Err(format!(
-                    "{what}: the oldest installed kernel, {}.{}, is older than mkfs.xfs's oldest profile (4.19)",
-                    kv.0, kv.1
+                    "{what}: the oldest installed kernel, {kernel}, is older than mkfs.xfs's oldest profile (4.19)"
                 ));
-            }
-        },
+            };
+            let from =
+                format!("mkfs.xfs's lts_{a}.{b} profile (the oldest installed kernel is {kernel})");
+            (strings(profile), from)
+        }
         "ext4" => {
-            let mut f: Vec<String> = EXT4_BASE.iter().map(ToString::to_string).collect();
-            let new = tool_version.is_some_and(|t| t >= (1, 47)) && kv >= (5, 15);
-            if new {
-                f.push("orphan_file".into());
+            let mut features = strings(&EXT4_BASE);
+            if tool_version.is_some_and(|t| t >= (1, 47)) && kv >= (5, 15) {
+                features.push("orphan_file".into());
                 // GRUB before 2.12 refuses metadata_csum_seed.
                 if !reads {
-                    f.push("metadata_csum_seed".into());
+                    features.push("metadata_csum_seed".into());
                 }
             }
-            let by = match tool_version {
-                Some((a, b)) => format!(
-                    "e2fsprogs {a}.{b}'s defaults, for a {}.{} kernel{}",
-                    kv.0,
-                    kv.1,
-                    if reads { ", that GRUB reads" } else { "" }
-                ),
+            let from = match tool_version {
+                Some((a, b)) => {
+                    let grub = if reads { ", that GRUB reads" } else { "" };
+                    format!("e2fsprogs {a}.{b}'s defaults, for a {kernel} kernel{grub}")
+                }
                 None => format!(
-                    "e2fsprogs 1.43's defaults (its version isn't in the layout), for a {}.{} kernel",
-                    kv.0, kv.1
+                    "e2fsprogs 1.43's defaults (its version isn't in the layout), for a {kernel} kernel"
                 ),
             };
-            (f, by)
+            (features, from)
         }
         _ => (
-            vec![
-                "extended_iref".to_string(),
-                "skinny_metadata".into(),
-                "no_holes".into(),
-            ],
-            format!("mkfs.btrfs's defaults, for a {}.{} kernel", kv.0, kv.1),
+            strings(&["extended_iref", "skinny_metadata", "no_holes"]),
+            format!("mkfs.btrfs's defaults, for a {kernel} kernel"),
         ),
+    };
+    // free_space_tree is a compat_ro feature, as the dump records it.
+    let compat_ro = if to == "btrfs" && kv >= (4, 5) {
+        strings(&["free_space_tree"])
+    } else {
+        Vec::new()
+    };
+    Ok(FeatureSet {
+        features,
+        compat_ro,
+        features_from,
     })
 }
 
-/// CONTENT's label cut to TO's limit, with a note when it's cut; None for
-/// no label.
-/// The new filesystem's label, and the old one when that is cut short.
+/// `Change::label` and `label_was`: CONTENT's label, cut to TO's limit
+/// between two characters, and, with a note, the old one when that is cut
+/// short; None for no label.
 fn new_label(
     content: &Value,
     to: &str,
     what: &str,
     notes: &mut Notes,
 ) -> (Option<String>, Option<String>) {
-    let Some(l) = s(content, "label").filter(|l| !l.is_empty()) else {
+    // autorewritten
+    let Some(label) = s(content, "label").filter(|l| !l.is_empty()) else {
         return (None, None);
     };
-    let max = match to {
+    let most_bytes = match to {
         "xfs" => 12,
         "ext4" => 16,
         _ => 255,
     };
-    let cut = cut_label(&l, max);
-    if cut == l {
-        return (Some(cut), None);
+    if label.len() <= most_bytes {
+        return (Some(label), None);
     }
+    let cut = label[..label.floor_char_boundary(most_bytes)].to_string();
     notes.push(format!(
-        "{what}: the label {l:?} is cut to {cut:?}, {to}'s limit; what names it by its old label (fstab's LABEL= or /dev/disk/by-label/, root=LABEL=, a mount unit's What=) is made to name it by its UUID"
+        "{what}: the label {label:?} is cut to {cut:?}, {to}'s limit; what names it by its old label (fstab's LABEL= or /dev/disk/by-label/, root=LABEL=, a mount unit's What=) is made to name it by its UUID"
     ));
-    (Some(cut), Some(l))
+    (Some(cut), Some(label))
 }
 
-/// Whether a swap file under MOUNT refuses it (hibernation into it: the
-/// file moves, and `resume_offset`= with it), with a note for one that
-/// doesn't.
-fn swap_refused(v: &Value, mount: &str, to: &str, what: &str, r: &mut Reformat) -> bool {
-    let resume_offset = v
+/// The swap files under ASKED's mount: refused, each, when the system
+/// hibernates into one (the file moves, and `resume_offset=` with it), else
+/// noted.
+fn check_swap_files(v: &Value, asked: &Asked<'_>, notes: &mut Notes) -> Result<(), Problems> {
+    // autorewritten
+    let &Asked { mount, to, what } = asked;
+    let hibernates = v
         .at(&["boot", "cmdline", "storage", "resume_offset"])
-        .is_some_and(|x| !x.is_null());
-    let mut bad = false;
-    for sw in arr(v, &["storage", "swaps"]) {
-        let Some(file) = s(sw, "file") else { continue };
-        if s(sw, "type").as_deref() == Some("file") && under(&file, mount) {
-            if resume_offset {
-                r.problems.push(refused("hibernation", Some(mount), Some(to), format!("{what}: the system hibernates into the swap file {file} on it, and resume_offset= would no longer match")));
-                bad = true;
-            } else if to != "btrfs" {
-                // (Onto btrfs, change_notes says it's made again.)
-                r.notes
-                    .push(format!("{what}: the swap file {file} is on it"));
-            }
-        }
+        .is_some_and(|offset| !offset.is_null());
+    let files: Vec<&str> = arr(v, &["storage", "swaps"])
+        .iter()
+        .filter(|sw| sw.get_str("type") == Some("file"))
+        .filter_map(|sw| sw.get_str("file"))
+        .filter(|file| under(file, mount))
+        .collect();
+    if hibernates && !files.is_empty() {
+        let refusals = files.iter().map(|file| {
+            refused("hibernation", Some(mount), Some(to), format!("{what}: the system hibernates into the swap file {file} on it, and resume_offset= would no longer match"))
+        });
+        return Err(refusals.collect());
     }
-    bad
+    // (Onto btrfs, change_notes says it's made again.)
+    if to != "btrfs" {
+        notes.extend(
+            files
+                .iter()
+                .map(|file| format!("{what}: the swap file {file} is on it")),
+        );
+    }
+    Ok(())
 }
 
 /// The change `--reformat MOUNT=TO` makes, or None, with its problems in
@@ -1102,149 +1147,116 @@ fn one_change(
     mount: &str,
     to: &str,
 ) -> Option<Change> {
-    let what = format!("--reformat {mount}={to}");
-    let n = validate_entry(v, &r.changes, mount, to, &what)
-        .map_err(|p| r.problems.push(p))
-        .ok()?;
-    let Folds {
-        folded,
-        mounted_subs,
-        mounts,
-        fstab_type,
-        specs,
-    } = fold_mounts(v, &n, mount, to, &what, &mut r.problems)?;
-    // The subvolumes: those mounted (gone into directories), those below
-    // a mount (the backup holds them there), and those it doesn't hold.
-    // A snapshot below a mount is left out of the restore, as is a
-    // mounted subvolume seen again below another mount (shared.rs).
-    // Another filesystem mounted at or above a path covers it: the backup
-    // holds that one's files there (audit meta-1).
-    let others = shared::backup_mount_points(v);
-    let (mounts, unread) = super::unlisted::as_read(v, &[&n.src], &mounts, &others);
-    for u in unread.iter().filter(|u| !u.bare().is_empty()) {
-        let Some(from) = &u.from else {
-            r.notes.push(format!("{what}: {}", u.lost()));
-            continue;
-        };
-        r.notes.push(format!(
-            "{what}: {}: the backup has its files under {from}, and there they are restored; move them to {} afterwards",
-            u.text(),
-            u.bare().join(" and ")
-        ));
-        r.mount_points.push(from.clone());
-    }
-    let (unmounted, nested, snapshots) =
-        classify_subvolumes(&n.fs, &mounts, &others, &mounted_subs);
-    // Those the backup doesn't hold though they lie below a mount: another
-    // covers them there (the plan's note says which).
-    let hidden: Vec<shared::Hidden> = unmounted
-        .iter()
-        .filter_map(|u| shared::hidden(&mounts, &others, u))
-        .collect();
-    let aliases = if n.from == "btrfs" {
-        shared::aliases(&mounts, &others)
-    } else {
-        Vec::new()
+    // autorewritten
+    let what = &format!("--reformat {mount}={to}");
+    let asked = Asked { mount, to, what };
+    checked_change(v, r, packages, kernel, &asked)
+        .map_err(|problems| r.problems.extend(problems))
+        .ok()
+}
+
+/// `one_change`'s change, or its problems.  Its notes go into R as they come
+/// up, so a refusal leaves those from before it there.
+fn checked_change(
+    v: &Value,
+    r: &mut Reformat,
+    packages: Option<&Value>,
+    kernel: Option<(u32, u32)>,
+    asked: &Asked<'_>,
+) -> Result<Change, Problems> {
+    // autorewritten
+    let &Asked { mount, to, what } = asked;
+    let refused = |reason: &str, text: String| {
+        Problems::from(vec![refused(reason, Some(mount), Some(to), text)])
     };
-    let reads = loader_reads(v, &n.src);
+
+    let n = validate_entry(v, &r.changes, asked).map_err(|p| Problems::from(vec![p]))?;
+    let folds = fold_mounts(v, &n, asked)?;
+
+    let others = shared::backup_mount_points(v);
+    let mounts = mounts_read(v, &n, what, &folds.mounts, &others, r);
+    let subs = classify_subvolumes(&n, &folds.mounted_subs, &mounts, &others);
+
+    // What boots the system has to read the new type.
+    let reads = loader_reads(v, n.src);
     if reads && to != "ext4" {
-        r.problems.push(refused(
+        return Err(refused(
             "grub_reads",
-            Some(mount),
-            Some(to),
             format!("{what}: GRUB reads /boot from it; under GRUB, --reformat makes ext4 only"),
         ));
-        return None;
     }
-    match refind_reads(v, &n.src, &n.from, to, &what) {
-        Err(text) => {
-            r.problems
-                .push(refused("refind_reads", Some(mount), Some(to), text));
-            return None;
-        }
-        Ok(Some(note)) => r.notes.push(note),
-        Ok(None) => {}
+    let note =
+        refind_reads(v, n.src, n.from, to, what).map_err(|text| refused("refind_reads", text))?;
+    r.notes.extend(note);
+    if mount == "/"
+        && let Some(text) = root_boot_refusal(v, what)
+    {
+        return Err(refused("other", text));
     }
-    if mount == "/" {
-        if let Some(text) = root_boot_refusal(v, &what) {
-            r.problems
-                .push(refused("other", Some(mount), Some(to), text));
-            return None;
-        }
-    }
+
     // The new type's tools on the restored system (its fsck, repair).
     let tool = match to {
         "xfs" => "xfsprogs",
         "btrfs" => "btrfs-progs",
         _ => "e2fsprogs",
     };
-    let tool_version = packages
-        .and_then(|p| p.get(tool))
-        .and_then(Value::as_str)
-        .and_then(package_version);
     match packages {
-        Some(p) if p.get(tool).is_none_or(Value::is_null) => {
-            r.problems.push(refused("no_fsck", Some(mount), Some(to), format!("{what}: the source doesn't have {tool} installed; install it there and back up again, or the restored system has no fsck or repair for {to}")));
-            return None;
-        }
         None => r.notes.push(format!("{what}: the layout doesn't list the source's packages, so whether it has {tool} isn't known")),
-        _ => {}
+        Some(p) if p.get(tool).is_none_or(Value::is_null) => {
+            return Err(refused("no_fsck", format!("{what}: the source doesn't have {tool} installed; install it there and back up again, or the restored system has no fsck or repair for {to}")));
+        }
+        Some(_) => {}
     }
-    let Some(kv) = kernel else {
-        r.problems.push(refused("old_kernel", Some(mount), Some(to), format!("{what}: the layout lists no installed kernel, so the {to} features it can mount aren't known")));
-        return None;
-    };
-    let (features, features_from) = features_for(to, kv, tool_version, reads, &what)
-        .map_err(|text| {
-            r.problems
-                .push(refused("old_kernel", Some(mount), Some(to), text));
-        })
-        .ok()?;
-    // free_space_tree is a compat_ro feature, as the dump records it.
-    let compat_ro: Vec<String> = if to == "btrfs" && kv >= (4, 5) {
-        vec!["free_space_tree".into()]
-    } else {
-        vec![]
-    };
-    let (options, dropped) = generic_options(&s(n.entry, "options").unwrap_or_default());
-    let passno = if to == "ext4" {
-        if mount == "/" { 1 } else { 2 }
-    } else {
-        0
-    };
-    let (label, label_was) = new_label(n.content, to, &what, &mut r.notes);
-    // Hibernation into a swap file on it: the file moves, resume_offset with it.
-    if swap_refused(v, mount, to, &what, r) {
-        return None;
-    }
-    let other_specs = arr(v, &["storage", "fstab"])
-        .iter()
-        .filter(|e| s(e, "resolves_to").as_deref() != Some(n.src.as_str()))
-        .filter_map(|e| s(e, "spec"))
-        .collect();
-    Some(Change {
-        mount: mount.to_string(),
-        src: n.src,
-        uuid: n.uuid,
-        from: n.from,
-        to: to.to_string(),
-        label,
-        label_was,
-        folded,
-        unmounted,
-        hidden,
-        nested,
-        snapshots,
-        aliases,
+    let tool_version = packages
+        .and_then(|p| p.get_str(tool))
+        .and_then(package_version);
+    let kernel = kernel.ok_or_else(|| {
+        refused("old_kernel", format!("{what}: the layout lists no installed kernel, so the {to} features it can mount aren't known"))
+    })?;
+    let FeatureSet {
         features,
         compat_ro,
         features_from,
-        fstab_type,
+    } = features_for(to, kernel, tool_version, reads, what)
+        .map_err(|text| refused("old_kernel", text))?;
+
+    let (options, dropped) = generic_options(n.entry.get_str("options").unwrap_or_default());
+    let (label, label_was) = new_label(n.content, to, what, &mut r.notes);
+    check_swap_files(v, asked, &mut r.notes)?;
+
+    Ok(Change {
+        mount: mount.to_string(),
+        src: n.src.to_string(),
+        uuid: n.uuid.to_string(),
+        from: n.from.to_string(),
+        to: to.to_string(),
+        label,
+        label_was,
+        folded: folds.folded,
+        unmounted: subs.unmounted,
+        hidden: subs.hidden,
+        nested: subs.nested,
+        snapshots: subs.snapshots,
+        aliases: subs.aliases,
+        features,
+        compat_ro,
+        features_from,
+        fstab_type: folds.fstab_type,
         options,
         dropped,
-        passno,
-        specs,
-        other_specs,
+        // Only ext4 has a check at boot, / first.
+        passno: match (to, mount) {
+            ("ext4", "/") => 1,
+            ("ext4", _) => 2,
+            _ => 0,
+        },
+        specs: folds.specs,
+        other_specs: arr(v, &["storage", "fstab"])
+            .iter()
+            .filter(|e| e.get_str("resolves_to") != Some(n.src))
+            .filter_map(|e| s(e, "spec"))
+            .collect(),
+        // `work_out` has it once every change is known.
         covering: Vec::new(),
     })
 }

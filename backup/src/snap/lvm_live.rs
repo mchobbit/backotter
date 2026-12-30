@@ -728,20 +728,24 @@ impl Made {
     }
 }
 
+/// How often the lvremove of an LV in use is tried again.
+const BUSY_TRIES: u32 = 20;
+/// How long after.
+const BUSY_WAIT: Duration = Duration::from_millis(500);
+
 impl Made {
     /// The watch asked for: from the first snapshot made on (now, when
     /// there is one), checking every EVERY each snapshot made so far: a
     /// thin pool at `STOP_PCT`, a classic snapshot overflowed.
     pub fn watch(&mut self, stop_pct: u64, every: Duration) {
-        if self.armed.is_none() {
-            self.armed = Some((stop_pct, every));
-        }
+        self.armed.get_or_insert((stop_pct, every));
         self.start_watch();
     }
 
     /// The watch's thread started, once it is asked for and a snapshot is
     /// there.
     fn start_watch(&mut self) {
+        // autorewritten
         let Some((stop_pct, every)) = self.armed else {
             return;
         };
@@ -750,67 +754,28 @@ impl Made {
         }
         let quit = Arc::new(AtomicBool::new(false));
         let found = Arc::new(Mutex::new(Found::default()));
+        let (its_quit, its_found) = (Arc::clone(&quit), Arc::clone(&found));
         let lvs = Arc::clone(&self.watched);
-        let (q, fd) = (Arc::clone(&quit), Arc::clone(&found));
         let thread = std::thread::Builder::new()
             .name("bko-lvm-watch".into())
-            .spawn(move || {
-                let tick = Duration::from_millis(100).min(every);
-                'watch: loop {
-                    let from = Instant::now();
-                    while from.elapsed() < every {
-                        if q.load(Ordering::SeqCst) {
-                            break 'watch;
-                        }
-                        std::thread::sleep(tick);
-                    }
-                    let now: Vec<MadeLv> = lock_watched(&lvs).clone();
-                    let mut f = lock_found(&fd);
-                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        check(&now, stop_pct, &mut f)
-                    }));
-                    match checked {
-                        Ok(true) => HALT.store(true, Ordering::SeqCst),
-                        Ok(false) => {}
-                        Err(_) => {
-                            // Nothing watches from here: nothing may be read.
-                            HALT.store(true, Ordering::SeqCst);
-                            f.faults.said.push(
-                                "the LVM snapshots' watch stopped (it panicked): the backup was stopped"
-                                    .into(),
-                            );
-                            break 'watch;
-                        }
-                    }
-                }
-            });
-        match thread {
-            Ok(t) => {
-                self.watch = Some(Watch {
-                    quit,
-                    found,
-                    thread: Some(t),
-                });
-            }
-            Err(e) => {
-                // No watch: nothing may be read meanwhile.
-                HALT.store(true, Ordering::SeqCst);
-                lock_found(&found)
-                    .faults
-                    .said
-                    .push(format!("the watch couldn't be started: {e}"));
-                self.watch = Some(Watch {
-                    quit,
-                    found,
-                    thread: None,
-                });
-            }
+            .spawn(move || keep_watch(&lvs, stop_pct, every, &its_quit, &its_found));
+        if let Err(e) = &thread {
+            // No watch: nothing may be read meanwhile.
+            HALT.store(true, Ordering::SeqCst);
+            let said = format!("the watch couldn't be started: {e}");
+            lock_found(&found).faults.said.push(said);
         }
+        self.watch = Some(Watch {
+            quit,
+            found,
+            thread: thread.ok(),
+        });
     }
 
     /// The watch ended, and the classic snapshots checked once more
     /// (before they are removed, Run step 10): what was found.
     pub fn faults(&mut self) -> Faults {
+        // autorewritten
         let mut f = self.watch.take().map(|mut w| w.end()).unwrap_or_default();
         let classic: Vec<&MadeLv> = self
             .lvs
@@ -820,142 +785,175 @@ impl Made {
         if classic.is_empty() {
             return f;
         }
-        let mut vgs: Vec<&str> = classic.iter().map(|l| l.vg.as_str()).collect();
-        vgs.sort_unstable();
-        vgs.dedup();
-        let facts = read_lvs(&vgs, T).map(|(_, l)| l);
+        let vgs: BTreeSet<&str> = classic.iter().map(|l| l.vg.as_str()).collect();
+        let vgs: Vec<&str> = vgs.into_iter().collect();
+        let facts = read_lvs(&vgs, T).map(|(_, lvs)| lvs);
         for l in classic {
-            let s = match &facts {
-                Some(lvs)
-                    if lvs
-                        .get(&lvm::key(&l.vg, &l.name))
-                        .is_some_and(|s| !s.overflowed()) =>
-                {
-                    continue;
+            let shown = l.shown();
+            // Not again what the watch found.
+            if f.overflowed.contains(&shown) {
+                continue;
+            }
+            match &facts {
+                None => f
+                    .overflowed
+                    .push(format!("{shown} (whether it overflowed couldn't be read)")),
+                Some(lvs) => {
+                    // One that is gone counts as overflowed.
+                    let snapshot = lvs.get(&lvm::key(&l.vg, &l.name));
+                    if snapshot.is_none_or(lvm::LvFacts::overflowed) {
+                        f.overflowed.push(shown);
+                    }
                 }
-                Some(_) => l.shown(),
-                None => format!("{} (whether it overflowed couldn't be read)", l.shown()),
-            };
-            if !f.overflowed.contains(&s) && !f.overflowed.contains(&l.shown()) {
-                f.overflowed.push(s);
             }
         }
         f
     }
 
     /// Everything taken away (the tree released first: nothing may hold a
-    /// view); what is said.  Again: nothing.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "the views, the throwaways, then each LV"
-    )]
+    /// view); what is said.  Again: nothing.  In this order, as each may
+    /// hold the next open: the views, a killed `bko-holt ro-mount`'s
+    /// throwaway snapshots, the LVs; the last made first.
     pub fn release(&mut self) -> Vec<String> {
+        // autorewritten
         let mut out = Vec::new();
+        // The watch first: it would take a snapshot removed for a lost one.
         if let Some(mut w) = self.watch.take() {
             let _ = w.end();
         }
         self.armed = None;
         lock_watched(&self.watched).clear();
+
         for at in self.views.drain(..).rev() {
-            while mount_at(&at).ok().flatten().is_some() {
-                // A plain unmount first: a lazy one could leave the
-                // snapshot open for its removal.
-                if sys::umount2(&at, 0).is_ok() {
-                    continue;
-                }
-                if let Err(e) = sys::umount2(&at, sys::MNT_DETACH) {
-                    out.push(format!("{at}: {e}"));
-                    break;
-                }
+            if let Err(e) = unmount(&at) {
+                out.push(format!("{at}: {e}"));
             }
             let _ = std::fs::remove_dir(&at);
         }
         let _ = std::fs::remove_dir(VIEW_DIR);
+
         if !self.lvs.is_empty() {
             // A bko-holt ro-mount killed mid-replay leaves its throwaway
-            // snapshot holding the LV snapshot open: removed first.
-            let mut sw = crate::sweep::Swept::default();
-            crate::sweep::holt_snapshots(&mut sw);
-            out.extend(sw.removed.iter().map(|r| format!("removed {r}")));
-            out.extend(sw.failed);
+            // snapshot holding the LV snapshot open.
+            let mut swept = crate::sweep::Swept::default();
+            crate::sweep::holt_snapshots(&mut swept);
+            out.extend(swept.removed.iter().map(|r| format!("removed {r}")));
+            out.extend(swept.failed);
         }
+
         let mut removed = 0;
         for l in self.lvs.drain(..).rev() {
-            // Never anything but an LV of the run's name and tag.
-            if !crate::sweep::is_our_lv(&l.name) || !plain(&l.vg) {
-                continue;
-            }
-            let at = lvm::key(&l.vg, &l.name);
-            match lv_tagged_retry(&l.vg, &l.name) {
-                Ok(Some(true)) => {}
-                Ok(None) => continue,
-                Ok(Some(false)) => {
-                    out.push(format!(
-                        "{}: it isn't tagged {} any more: left alone",
-                        l.shown(),
-                        crate::sweep::LV_TAG
-                    ));
-                    self.left.push(at);
-                    continue;
-                }
-                Err(e) => {
-                    out.push(format!(
-                        "{}: its tag can't be read ({e}): the next run sweeps it",
-                        l.shown()
-                    ));
-                    self.left.push(at);
-                    continue;
-                }
-            }
-            let mut tries = 0;
-            loop {
-                // Never SIGKILLed, as lvcreate.
-                match tool::system_term_only("lvremove", &["-y", &at], T) {
-                    Ok(o) if o.ok() => {
-                        removed += 1;
-                        break;
-                    }
-                    Ok(o) if o.stderr.contains("in use") && tries < 20 => {
-                        tries += 1;
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    Ok(o) if o.stderr.contains("not found") => break,
-                    Ok(o) => {
-                        out.push(format!(
-                            "{}: {}: the next run sweeps it",
-                            l.shown(),
-                            o.why(&format!("lvremove -y {at}"))
-                        ));
-                        self.left.push(at);
-                        break;
-                    }
-                    Err(e) => {
-                        out.push(format!(
-                            "{}: can't be removed ({e}): the next run sweeps it",
-                            l.shown()
-                        ));
-                        self.left.push(at);
-                        break;
-                    }
+            match remove_lv(&l) {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(why) => {
+                    out.push(format!("{}: {why}", l.shown()));
+                    self.left.push(lvm::key(&l.vg, &l.name));
                 }
             }
         }
-        if removed > 0 {
-            out.push(format!(
-                "LVM: {removed} snapshot{} removed",
-                if removed == 1 { "" } else { "s" }
-            ));
+        match removed {
+            0 => {}
+            1 => out.push("LVM: 1 snapshot removed".into()),
+            n => out.push(format!("LVM: {n} snapshots removed")),
         }
         out
     }
 }
 
+/// The watch's thread, until QUIT: every EVERY a `check` of the LVS made by
+/// then, what it finds put in FOUND, `HALT` set when the backup must stop.
+fn keep_watch(
+    lvs: &Mutex<Vec<MadeLv>>,
+    stop_pct: u64,
+    every: Duration,
+    quit: &AtomicBool,
+    found: &Mutex<Found>,
+) {
+    // autorewritten
+    // Short sleeps: `Watch::end` waits for the one, or the check, under way.
+    let tick = Duration::from_millis(100).min(every);
+    loop {
+        let from = Instant::now();
+        while from.elapsed() < every {
+            if quit.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(tick);
+        }
+        // A copy: lvs may hang, and `snap` adds to them meanwhile.
+        let now = lock_watched(lvs).clone();
+        let mut found = lock_found(found);
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            check(&now, stop_pct, &mut found)
+        }));
+        match checked {
+            Ok(false) => {}
+            Ok(true) => HALT.store(true, Ordering::SeqCst),
+            Err(_) => {
+                // Nothing watches from here: nothing may be read.
+                HALT.store(true, Ordering::SeqCst);
+                let said = "the LVM snapshots' watch stopped (it panicked): the backup was stopped";
+                found.faults.said.push(said.into());
+                return;
+            }
+        }
+    }
+}
+
+/// Every mount at AT unmounted.  A plain unmount first: a lazy one could
+/// leave the snapshot open for its removal.
+fn unmount(at: &str) -> std::io::Result<()> {
+    while let Ok(Some(_)) = mount_at(at) {
+        sys::umount2(at, 0).or_else(|_| sys::umount2(at, sys::MNT_DETACH))?;
+    }
+    Ok(())
+}
+
+/// L's LV removed, never one without the run's name and tag: whether it was
+/// removed here; Err: why it is left.
+fn remove_lv(l: &MadeLv) -> Result<bool, String> {
+    // autorewritten
+    if !crate::sweep::is_our_lv(&l.name) || !plain(&l.vg) {
+        return Ok(false);
+    }
+    match lv_tagged_retry(&l.vg, &l.name) {
+        Ok(Some(true)) => {}
+        Ok(None) => return Ok(false),
+        Ok(Some(false)) => {
+            let tag = crate::sweep::LV_TAG;
+            return Err(format!("it isn't tagged {tag} any more: left alone"));
+        }
+        Err(e) => {
+            return Err(format!(
+                "its tag can't be read ({e}): the next run sweeps it"
+            ));
+        }
+    }
+    let at = lvm::key(&l.vg, &l.name);
+    let mut tries = 0;
+    loop {
+        // Never SIGKILLed, as lvcreate.
+        match tool::system_term_only("lvremove", &["-y", &at], T) {
+            Ok(o) if o.ok() => return Ok(true),
+            Ok(o) if o.stderr.contains("in use") && tries < BUSY_TRIES => {
+                tries += 1;
+                std::thread::sleep(BUSY_WAIT);
+            }
+            // Gone meanwhile.
+            Ok(o) if o.stderr.contains("not found") => return Ok(false),
+            Ok(o) => {
+                let why = o.why(&format!("lvremove -y {at}"));
+                return Err(format!("{why}: the next run sweeps it"));
+            }
+            Err(e) => return Err(format!("can't be removed ({e}): the next run sweeps it")),
+        }
+    }
+}
+
 /// The LVs the watch reads, poisoned or not.
 fn lock_watched(w: &Mutex<Vec<MadeLv>>) -> std::sync::MutexGuard<'_, Vec<MadeLv>> {
-    match w.lock() {
-        Ok(v) => v,
-        Err(p) => p.into_inner(),
-    }
+    w.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Drop for Made {

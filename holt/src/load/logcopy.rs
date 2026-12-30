@@ -161,56 +161,58 @@ fn log_dir(root: &str, dir: &str, mode: u32) -> Result<Dir, String> {
 
 /// Each regular file in SRC (load's log directory) copied into DIR under
 /// ROOT (`log_dir`, DIR with SRC's mode), replacing whatever has its name
-/// there: a new file, with the source's mode and times.  Ok with where DIR
-/// was found (nothing copied into a host bind).
+/// there.  Ok with where DIR was found (nothing copied into a host bind).
 fn copy(src: &Path, root: &str, dir: &str) -> Result<Dir, String> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let src_mode = std::fs::metadata(src)
-        .map_err(|e| format!("{}: {e}", src.display()))?
-        .permissions()
-        .mode()
-        & 0o7777;
-    let d = match log_dir(root, dir, src_mode)? {
-        Dir::Made(d) => d,
-        h @ Dir::HostBind(_) => return Ok(h),
+    // autorewritten
+    let src_mode = mode_of(&fs::metadata(src).map_err(on(src))?);
+    let found = log_dir(root, dir, src_mode)?;
+    let Dir::Made(to) = &found else {
+        return Ok(found);
     };
-    let mut files: Vec<_> = std::fs::read_dir(src)
-        .map_err(|e| format!("{}: {e}", src.display()))?
+    let mut files: Vec<_> = fs::read_dir(src)
+        .map_err(on(src))?
         .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
         .collect();
-    files.sort_by_key(std::fs::DirEntry::file_name);
+    files.sort_by_key(fs::DirEntry::file_name);
     for f in files {
-        let to = d.join(f.file_name());
-        let err = |e: std::io::Error| format!("{}: {e}", to.display());
-        match std::fs::symlink_metadata(&to) {
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&to).map_err(err)?,
-            Ok(_) => std::fs::remove_file(&to).map_err(err)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(err(e)),
-        }
-        let from = f.path();
-        let mut i = std::fs::File::open(&from).map_err(|e| format!("{}: {e}", from.display()))?;
-        let m = i
-            .metadata()
-            .map_err(|e| format!("{}: {e}", from.display()))?;
-        let mode = m.permissions().mode() & 0o7777;
-        // O_EXCL: whatever got there since is refused, not written through.
-        let mut o = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&to)
-            .map_err(err)?;
-        std::io::copy(&mut i, &mut o).map_err(err)?;
-        o.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(err)?;
-        let times = std::fs::FileTimes::new()
-            .set_accessed(m.accessed().map_err(err)?)
-            .set_modified(m.modified().map_err(err)?);
-        o.set_times(times).map_err(err)?;
+        copy_file(&f.path(), &to.join(f.file_name()))?;
     }
-    Ok(Dir::Made(d))
+    Ok(found)
+}
+
+/// The file FROM copied to TO, whatever is there: a new file, with FROM's mode
+/// and times.  An error in the copying itself is said of TO.
+fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+    // autorewritten
+    match look(to)? {
+        Some(m) if m.is_dir() => fs::remove_dir_all(to).map_err(on(to))?,
+        Some(_) => fs::remove_file(to).map_err(on(to))?,
+        None => {}
+    }
+    let mut old = fs::File::open(from).map_err(on(from))?;
+    let m = old.metadata().map_err(on(from))?;
+    // O_EXCL: whatever got there since is refused, not written through.
+    let mut new = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode_of(&m))
+        .open(to)
+        .map_err(on(to))?;
+    io::copy(&mut old, &mut new).map_err(on(to))?;
+    // The umask had its say in open.
+    new.set_permissions(Permissions::from_mode(mode_of(&m)))
+        .map_err(on(to))?;
+    // Last, as writing sets the time.
+    let times = fs::FileTimes::new()
+        .set_accessed(m.accessed().map_err(on(to))?)
+        .set_modified(m.modified().map_err(on(to))?);
+    new.set_times(times).map_err(on(to))
+}
+
+/// The mode of M, without the kind of file.
+fn mode_of(m: &Metadata) -> u32 {
+    m.permissions().mode() & 0o7777
 }
 
 /// `bko-holt log-copy ROOT DIR`.

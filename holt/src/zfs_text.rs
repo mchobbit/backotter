@@ -1,4 +1,5 @@
 //! What `zfs list -H` and `zfs get -H` print, taken apart into its records.
+//!
 //! `-H` prints a value as it is, and some are free text (a user property's,
 //! `mountpoint`'s, `keylocation`'s): one that holds a tab or a newline reads
 //! as more fields, or as more records, other datasets' among them.  Anyone
@@ -7,8 +8,10 @@
 //!
 //! A dataset's name, a property's and a source hold neither.  So the names
 //! are asked for by themselves, a record is looked for by its name, and it
-//! is taken only where the text can say nothing else (`records`); the caller
-//! asks zfs for each of the others by itself, where the answer is one value.
+//! is taken only where one line alone can be it, whole (`records`, which also
+//! says what still gets by); the caller asks zfs for each of the others by
+//! itself, where the answer is one value.
+//!
 //! Not `zfs get -j` (`OpenZFS` 2.3 and later) for the odd ones: in the C
 //! locale `FreeBSD`'s writes each byte of a character that isn't ASCII as a
 //! character of its own, and its JSON is sound all the same.
@@ -18,42 +21,78 @@ use std::collections::HashMap;
 /// Whether the column COL, of those bko-holt asks `zfs list` for, holds free
 /// text: a tab or a newline may be in it.
 pub(crate) fn free_text(col: &str) -> bool {
+    // (A user property's name has a colon.)
     col.contains(':') || matches!(col, "mountpoint" | "keylocation")
 }
 
 /// The records of TEXT, what `zfs list -H` or `zfs get -H` printed, that
-/// KEYS name: the first FIELDS fields of each of its records (the dataset,
-/// or the dataset and the property), with the tab between.  For each key the
-/// rest of its record's line, after the tab that follows the key; None where
-/// TEXT doesn't settle it: no line begins with the key, or more than one
-/// does (another value holds such a line), or the line after it doesn't
-/// begin another of the records in the same way (this value has more lines,
-/// or a record came or went between the two commands).
+/// KEYS name: a key is the first FIELDS fields of a record (the dataset, or
+/// the dataset and the property), with the tab between; FIELDS 0 is as 1.
+///
+/// For each key, the rest of its record's line, after the tab that follows
+/// the key; None where TEXT doesn't settle it:
+/// - no line begins with the key;
+/// - more than one does: another value holds such a line, and nothing tells
+///   it from the true one;
+/// - the line after it doesn't begin another of the records, or begins one
+///   that more lines begin: this value may have more lines, or a record came
+///   or went between the two commands.  (The last line needs none after it.)
+///
+/// What still gets by: where a record that KEYS name isn't in TEXT (it came
+/// or went between the two commands) and another value holds a line for it,
+/// that lone line can be taken for it, and the value it is in is cut short.
+///
+/// Of a key that KEYS holds more than once, the last is the one answered.
 pub(crate) fn records<'t>(text: &'t str, keys: &[String], fields: usize) -> Vec<Option<&'t str>> {
-    let lines: Vec<&str> = text.strip_suffix('\n').unwrap_or(text).split('\n').collect();
-    let index: HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    // The key each line begins with, and how many lines begin with each key.
-    let begins: Vec<Option<usize>> = lines
+    // autorewritten
+    let index: HashMap<&str, usize> = keys
         .iter()
-        .map(|l| {
-            let (end, _) = l.match_indices('\t').nth(fields.saturating_sub(1))?;
-            index.get(&l[..end]).copied()
+        .enumerate()
+        .map(|(i, key)| (key.as_str(), i))
+        .collect();
+
+    // For each line, the index of the key it begins with, and the rest; None
+    // where it begins with no key.
+    let lines: Vec<Option<(usize, &str)>> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .map(|line| {
+            let (key, rest) = split_key(line, fields)?;
+            Some((*index.get(key)?, rest))
         })
         .collect();
-    let mut count = vec![0_usize; keys.len()];
-    for i in begins.iter().flatten() {
-        count[*i] += 1;
+
+    // How many lines begin with each key.
+    let mut times = vec![0_usize; keys.len()];
+    for (i, _) in lines.iter().flatten() {
+        times[*i] += 1;
     }
-    let only = |j: usize| begins[j].filter(|i| count[*i] == 1);
-    let mut out = vec![None; keys.len()];
-    for j in 0..lines.len() {
-        if let Some(i) = only(j) {
-            if j + 1 == lines.len() || only(j + 1).is_some() {
-                out[i] = Some(&lines[j][keys[i].len() + 1..]);
-            }
+
+    // `lines`, but None too where other lines begin with the same key.
+    let alone: Vec<Option<(usize, &str)>> = lines
+        .into_iter()
+        .map(|line| line.filter(|(i, _)| times[*i] == 1))
+        .collect();
+
+    // A line is the whole of its record only where the next begins another,
+    // or the text ends.
+    let mut found = vec![None; keys.len()];
+    for (n, line) in alone.iter().enumerate() {
+        if let Some((i, rest)) = *line
+            && alone.get(n + 1).is_none_or(Option::is_some)
+        {
+            found[i] = Some(rest);
         }
     }
-    out
+    found
+}
+
+/// LINE's first FIELDS fields (at least one) and what follows the tab after
+/// them; None where there is no such tab.
+fn split_key(line: &str, fields: usize) -> Option<(&str, &str)> {
+    let (tab, _) = line.match_indices('\t').nth(fields.saturating_sub(1))?;
+    Some((&line[..tab], &line[tab + 1..]))
 }
 
 #[cfg(test)]

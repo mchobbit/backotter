@@ -226,48 +226,44 @@ fn loaders(media: &Media, tools: &Tools, names: &Names) -> BTreeMap<String, (u64
     files.into_iter().filter_map(sum).collect()
 }
 
-/// Of fstab, the mountlist and `mount` in the log, as far as they can be
-/// read: a bad one of the first two stops the run later, with its line.
+/// Without the first slash: those of fstab, the mountlist and `mount` in the log, or
+/// `df` there, as far as they can be read.  A bad one of the first two stops the run
+/// later, with its line.
 fn mount_points(b: &Backup) -> BTreeSet<String> {
-    let mut all = BTreeSet::new();
-    let fstab = [b.files.get("etc/fstab"), b.records.get("etc/fstab")];
-    let fstab = fstab.into_iter().flatten().find_map(|s| match s {
-        Small::Bytes(b) => Some(b),
-        _ => None,
-    });
-    if let Some(Ok(lines)) = fstab.map(|b| tables::fstab(b)) {
+    // autorewritten
+    let mut all = Vec::new();
+    let fstab = bytes(&b.files, "etc/fstab").or_else(|| bytes(&b.records, "etc/fstab"));
+    if let Some(Ok(lines)) = fstab.map(tables::fstab) {
         all.extend(lines.into_iter().map(|l| l.file));
     }
-    if let Some(Small::Bytes(rows)) = b.records.get("tmp/mountlist.txt") {
-        all.extend(
-            mountlist::parse(rows)
-                .into_iter()
-                .flatten()
-                .map(|r| r.mount),
-        );
+    if let Some(Ok(rows)) = bytes(&b.records, "tmp/mountlist.txt").map(mountlist::parse) {
+        all.extend(rows.into_iter().map(|r| r.mount));
     }
     // One made by hand is only in the log.  What is neither on a device nor a
     // share (`/proc`) keeps its files with the file system above it.  An image has
     // its file's name there, or a loop device.
-    let on = |device: &str, kind: &str| {
-        device.starts_with("/dev/") || tables::share(device, kind) || kind == IMAGE
+    let own = |device: &str, kind: &str, target| {
+        let counts = device.starts_with("/dev/") || tables::share(device, kind) || kind == IMAGE;
+        counts.then_some(target)
     };
     if let Some(Ok(mounts)) = b.log.mounts.here().map(|t| tables::mounts(t)) {
-        all.extend(
-            mounts
-                .into_iter()
-                .filter(|m| on(&m.source, &m.fstype))
-                .map(|m| m.target),
-        );
+        let by_mount = |m: tables::Mounted| own(&m.source, &m.fstype, m.target);
+        all.extend(mounts.into_iter().filter_map(by_mount));
     } else if let Some(Ok(rows)) = b.log.df.here().map(|t| tables::df(t)) {
-        all.extend(
-            rows.into_iter()
-                .filter(|r| on(&r.device, &r.kind))
-                .map(|r| r.target),
-        );
+        let by_df = |r: tables::DfRow| own(&r.device, &r.kind, r.target);
+        all.extend(rows.into_iter().filter_map(by_df));
     }
-    let absolute = all.iter().filter_map(|m| m.strip_prefix('/'));
-    absolute.map(Into::into).collect()
+    // `swap`, `none` and `lvm` are no paths.
+    let paths = all.iter().filter_map(|m| m.strip_prefix('/'));
+    paths.map(Into::into).collect()
+}
+
+/// What is in the file NAME, if that could be read.
+fn bytes<'a>(files: &'a BTreeMap<String, Small>, name: &str) -> Option<&'a [u8]> {
+    match files.get(name)? {
+        Small::Bytes(b) => Some(b),
+        Small::Absent | Small::Unreadable(_) => None,
+    }
 }
 
 #[cfg(test)]

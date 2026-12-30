@@ -21,7 +21,7 @@
 use super::facts::fstab;
 use crate::exit::{Exit, Stop};
 use crate::ns::read_lossy;
-use crate::tool::{shown, system};
+use crate::tool::{shown, system, which};
 use bko_holt::mounts::{FstabEntry, Mount, parse_mountinfo};
 use std::path::Path;
 use std::time::Duration;
@@ -122,69 +122,43 @@ pub fn walk_automounts(say: &mut dyn FnMut(&str)) {
 ///
 /// mount-boot failed, or mounted nothing at `/boot` (exit 1).
 pub fn solus_esp(say: &mut dyn FnMut(&str)) -> Result<Option<String>, Stop> {
-    if crate::tool::which("clr-boot-manager").is_none() {
+    // autorewritten
+    if which("clr-boot-manager").is_none() || mounted(&table(), "/boot").is_some() {
         return Ok(None);
     }
-    let mounted = |t: &[Mount]| {
-        t.iter()
-            .rev()
-            .find(|m| m.target == "/boot")
-            .filter(|m| m.fstype != "autofs")
-            .map(|m| format!("{} {}", m.fstype, m.source))
-    };
-    if mounted(&table()).is_some() {
-        return Ok(None);
-    }
-    let out = system(
-        "clr-boot-manager",
-        &["mount-boot"],
-        Duration::from_secs(120),
-    )
-    .map_err(|e| Stop::new(Exit::Failed, "solus_esp", format!("Solus's ESP: {e}")))?;
-    if !out.ok() {
-        return Err(Stop::new(
-            Exit::Failed,
-            "solus_esp",
-            format!("Solus's ESP: {}", out.why("clr-boot-manager mount-boot")),
-        ));
-    }
-    let Some(m) = mounted(&table()) else {
-        return Err(Stop::new(
-            Exit::Failed,
-            "solus_esp",
-            "Solus's ESP: clr-boot-manager mount-boot left nothing mounted at /boot",
-        ));
-    };
+    let failed = |why: &str| Stop::new(Exit::Failed, "solus_esp", format!("Solus's ESP: {why}"));
+    let limit = Duration::from_secs(120);
+    run("clr-boot-manager", &["mount-boot"], limit).map_err(|why| failed(&why))?;
+    let esp = mounted(&table(), "/boot")
+        .map(|m| format!("{} {}", m.fstype, m.source))
+        .ok_or_else(|| failed("clr-boot-manager mount-boot left nothing mounted at /boot"))?;
     say(&format!(
-        "Solus's ESP, out of fstab: mounted at /boot by clr-boot-manager mount-boot, in the tool's own namespace ({m})"
+        "Solus's ESP, out of fstab: mounted at /boot by clr-boot-manager mount-boot, in the tool's own namespace ({esp})"
     ));
     read_only_boot(say);
-    Ok(Some(m))
+    Ok(Some(esp))
 }
 
 /// mount-boot mounts the ESP read-write, and a FAT mounted read-write is
 /// marked dirty on disk until it is unmounted: so the mount at `/boot` is
 /// made read-only (which clears the mark), when it is that file system's
 /// only one here (one the system has mounted elsewhere is read-write
-/// there, and stays so).  Said when it can't be.
+/// there, and stays so).  Said when the remount fails.
 fn read_only_boot(say: &mut dyn FnMut(&str)) {
-    let t = table();
-    let Some(m) = t.iter().rev().find(|m| m.target == "/boot") else {
+    // autorewritten
+    let table = table();
+    // Not `mounted`: whatever is last at /boot now, an autofs too.
+    let Some(boot) = table.iter().rfind(|m| m.target == "/boot") else {
         return;
     };
-    if m.options.split(',').any(|o| o == "ro")
-        || t.iter().filter(|x| x.devno == m.devno).count() > 1
-    {
+    let read_only = boot.options.split(',').any(|o| o == "ro");
+    let mounts = table.iter().filter(|m| m.devno == boot.devno).count();
+    if read_only || mounts > 1 {
         return;
     }
     let args = ["-o", "remount,ro", "--", "/boot"];
-    match system("mount", &args, Duration::from_secs(60)) {
-        Ok(o) if o.ok() => {}
-        Ok(o) => say(&format!(
-            "Solus's ESP stays read-write for the run: {}",
-            o.why(&shown("mount", &args))
-        )),
-        Err(e) => say(&format!("Solus's ESP stays read-write for the run: {e}")),
+    if let Err(why) = run("mount", &args, Duration::from_secs(60)) {
+        say(&format!("Solus's ESP stays read-write for the run: {why}"));
     }
 }
 

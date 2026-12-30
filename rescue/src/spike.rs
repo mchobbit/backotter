@@ -316,157 +316,149 @@ impl Spike {
     }
 }
 
+// Where each card has its focus, on the canvas: what draws it and `park`
+// must agree.
+const BUTTON_ROW: u16 = 13;
+const BUTTONS: [&str; 2] = ["<  OK  >", "< Back >"];
+const BUTTON_GAP: &str = "   ";
+/// Both buttons and the gap between them, in the middle of the box.
+const BUTTON_COLS: [u16; 2] = {
+    let to_back = (BUTTONS[0].len() + BUTTON_GAP.len()) as u16;
+    let ok = BOX_LEFT + (BOX_W - to_back - BUTTONS[1].len() as u16) / 2;
+    [ok, ok + to_back]
+};
+const LIST_ROW: u16 = 9;
+const LIST_COL: u16 = 17;
+const LIST_H: u16 = 3;
+const LIST_W: u16 = 48;
+const GAUGE_ROW: u16 = 10;
+const FIELD_ROW: u16 = 10;
+const FIELD_COL: u16 = 24;
+const FIELD_LEN: usize = 40;
+
+/// How a part of a card looks, with the focus or without.
+fn look(focused: bool) -> Attr {
+    if focused {
+        DLG.focus()
+    } else {
+        DLG
+    }
+}
+
 impl Spike {
+    /// Draw what `full` and `card_dirty` ask for, or, on a terminal too
+    /// small for the canvas, the lines that say so.
     fn frame(&mut self) {
-        let Some(p) = self.place() else {
-            self.o.hide_cursor();
-            if !self.o.clear() {
-                self.blank();
+        // autorewritten
+        if let Some(p) = self.place() {
+            if self.full {
+                self.wipe();
+                self.draw_background(p);
             }
-            let s = self.size;
-            self.o.move_to(1, 1);
-            self.o.attr(Attr::PLAIN);
-            self.o.text(&format!("bko-rescue --spike needs 80x24; this terminal is {}x{}.", s.cols, s.rows));
-            self.o.move_to(2, 1);
-            self.o.text("Make it bigger, or press q to quit.");
-            self.full = false;
-            self.card_dirty = false;
-            return;
-        };
-        if self.full {
-            self.o.hide_cursor();
-            if !self.o.clear() {
-                self.blank();
+            if self.full || self.card_dirty {
+                // The card last, so the dialog's attributes are left set for
+                // the gauge's small updates.
+                self.draw_info(p);
+                self.draw_card(p);
             }
-            for row in 1..=24 {
-                self.put(p, row, 1, BG, "", 80);
-            }
-            let right = format!("spike: card {} of 4, {}", self.card + 1, CARDS[self.card]);
-            self.put(p, 1, 1, BG, " BackOtter rescue", 17);
-            self.put(p, 1, 81 - right.len() as u16, BG, &right, right.len() as u16);
-            let c = self.o.caps;
-            let prof = format!(
-                " lines {} | colour {} | sgr {} | cursor {} | clear {}",
-                self.o.lines.name(),
-                if self.o.colour { "on" } else { "off" },
-                if c.joined_sgr { "joined" } else { "one-each" },
-                if c.hide_cursor { "hide" } else { "park" },
-                if c.clear { "2J" } else { "spaces" },
-            );
-            self.put(p, 2, 1, BG, &prof, 80);
-        }
-        if self.full || self.card_dirty {
-            // The card last, so the dialog's attributes are left set for
-            // the gauge's small updates.
-            self.draw_info(p);
-            self.draw_card(p);
+            self.park(p);
+        } else {
+            self.wipe();
+            self.draw_too_small();
         }
         self.full = false;
         self.card_dirty = false;
-        self.park(p);
     }
 
-    /// Spaces over the whole terminal, where `ESC [ 2 J` isn't used.
+    /// An empty screen, and no cursor where it can hide.
+    fn wipe(&mut self) {
+        self.o.hide_cursor();
+        if !self.o.clear() {
+            self.blank();
+        }
+    }
+
+    /// Spaces over the whole terminal, where `ESC [ 2 J` isn't used: all
+    /// but its last cell, so no console scrolls.
     fn blank(&mut self) {
-        let s = self.size;
+        let Size { rows, cols, .. } = self.size;
         self.o.attr(Attr::PLAIN);
-        for row in 1..=s.rows {
+        for row in 1..=rows {
             self.o.move_to(row, 1);
-            let n = if row == s.rows { s.cols - 1 } else { s.cols };
-            self.o.spaces(usize::from(n));
+            self.o.spaces(usize::from(if row == rows { cols - 1 } else { cols }));
         }
     }
 
-    fn draw_box(&mut self, p: Place, top: u16, left: u16, h: u16, w: u16, title: &str, shadow: bool) {
-        let o = &mut self.o;
-        o.move_to(p.top + top, p.left + left);
-        o.attr(DLG);
-        o.glyph(Glyph::TopLeft);
-        o.glyphs(Glyph::Horiz, usize::from(w - 2));
-        o.glyph(Glyph::TopRight);
-        for r in 1..h - 1 {
-            o.move_to(p.top + top + r, p.left + left);
-            o.glyph(Glyph::Vert);
-            o.spaces(usize::from(w - 2));
-            o.glyph(Glyph::Vert);
-        }
-        o.move_to(p.top + top + h - 1, p.left + left);
-        o.glyph(Glyph::BottomLeft);
-        o.glyphs(Glyph::Horiz, usize::from(w - 2));
-        o.glyph(Glyph::BottomRight);
-        if !title.is_empty() {
-            let t = format!(" {title} ");
-            o.move_to(p.top + top, p.left + left + (w - t.len() as u16) / 2);
-            o.text(&t);
-        }
-        if shadow && o.colour {
-            for r in 1..=h {
-                o.move_to(p.top + top + r, p.left + left + w);
-                o.attr(SHADOW);
-                o.spaces(1);
-            }
-            o.move_to(p.top + top + h, p.left + left + 1);
-            o.spaces(usize::from(w - 1));
-        }
+    fn draw_too_small(&mut self) {
+        let Size { rows, cols, .. } = self.size;
+        self.o.move_to(1, 1);
+        self.o.attr(Attr::PLAIN);
+        self.o.text(&format!("bko-rescue --spike needs 80x24; this terminal is {cols}x{rows}."));
+        self.o.move_to(2, 1);
+        self.o.text("Make it bigger, or press q to quit.");
     }
 
-    fn body(&mut self, p: Place, row: u16, text: &str) {
-        self.put(p, row, BOX_LEFT + 2, DLG, text, BOX_W - 4);
+    /// The canvas in its colour, and the two lines at its top.
+    fn draw_background(&mut self, p: Place) {
+        // autorewritten
+        for row in 1..=24 {
+            self.put(p, row, 1, BG, "", 80);
+        }
+        let card = format!("spike: card {} of 4, {}", self.card + 1, CARDS[self.card]);
+        self.label(p, 1, 1, BG, " BackOtter rescue");
+        self.label(p, 1, 81 - card.len() as u16, BG, &card);
+        let Caps { joined_sgr, hide_cursor, clear } = self.o.caps;
+        let profile = format!(
+            " lines {} | colour {} | sgr {} | cursor {} | clear {}",
+            self.o.lines.name(),
+            if self.o.colour { "on" } else { "off" },
+            if joined_sgr { "joined" } else { "one-each" },
+            if hide_cursor { "hide" } else { "park" },
+            if clear { "2J" } else { "spaces" },
+        );
+        self.put(p, 2, 1, BG, &profile, 80);
     }
 
+    /// The lines under the card: the keys, the size and what the keys do.
+    fn draw_info(&mut self, p: Place) {
+        // autorewritten
+        // The newest keys: the 72 characters that fit after the heading, the
+        // line's last cell left free.
+        let keys = self.keys.make_contiguous().join(" ");
+        let cut = keys.chars().count().saturating_sub(72);
+        let newest: String = keys.chars().skip(cut).collect();
+        self.put(p, 19, 1, BG, &format!(" keys: {newest}"), 80);
+
+        let Size { rows, cols, assumed } = self.size;
+        let size = if assumed {
+            " size 0x0 (or unknown), taken as 80x24".to_string()
+        } else {
+            format!(" size {cols}x{rows}")
+        };
+        self.put(p, 20, 1, BG, &size, 80);
+
+        let help = if self.card == 3 && self.pw_focus {
+            " typing: any key | Backspace | Enter: the count | Esc or Tab: leave the field"
+        } else {
+            " 1-4 n: card | l: lines | c: colour | j: sgr | h: cursor | e: clear | q: quit"
+        };
+        self.put(p, 24, 1, BG, help, 80);
+    }
+
+    /// The box with its title and shadow (none in mono), and in it the card.
     fn draw_card(&mut self, p: Place) {
-        self.draw_box(p, BOX_TOP, BOX_LEFT, BOX_H, BOX_W, CARDS[self.card], true);
+        // autorewritten
+        self.draw_box(p, BOX_TOP, BOX_LEFT, BOX_H, BOX_W);
+        let title = format!(" {} ", CARDS[self.card]);
+        self.label(p, BOX_TOP, BOX_LEFT + (BOX_W - title.len() as u16) / 2, DLG, &title);
+        if self.o.colour {
+            self.draw_shadow(p);
+        }
         match self.card {
-            0 => {
-                self.body(p, 7, "A dialog box with a title, a shadow and two buttons.");
-                self.body(p, 8, "Tab, Left and Right move the focus; Enter presses.");
-                self.body(p, 9, "Esc is Back.");
-                let col = BOX_LEFT + 1 + (BOX_W - 2 - 19) / 2;
-                let (ok, back) = if self.button == 0 { (DLG.focus(), DLG) } else { (DLG, DLG.focus()) };
-                self.put(p, 13, col, ok, "<  OK  >", 8);
-                self.put(p, 13, col + 8, DLG, "", 3);
-                self.put(p, 13, col + 11, back, "< Back >", 8);
-            }
-            1 => {
-                self.body(p, 7, "Five items in a list three rows high: Up and Down.");
-                self.draw_box(p, 8, 16, 5, 50, "", false);
-                let (first, count, above, below) = list_window(ITEMS.len(), 3, self.list_sel, self.list_top);
-                self.list_top = first;
-                let mut row = 9;
-                if above {
-                    self.put(p, row, 17, DLG, "^ more above", 48);
-                    row += 1;
-                }
-                for (i, item) in ITEMS.iter().enumerate().skip(first).take(count) {
-                    let a = if i == self.list_sel { DLG.focus() } else { DLG };
-                    self.put(p, row, 17, a, item, 48);
-                    row += 1;
-                }
-                if below {
-                    self.put(p, row, 17, DLG, "v more below", 48);
-                }
-            }
-            2 => {
-                self.body(p, 7, "0 to 100% over 10 s, twice a second. Space starts again.");
-                self.body(p, 9, "Copying files back");
-                let shown = self.gauge_shown;
-                self.put(p, 10, BAR_COL, DLG, "", BAR_LEN);
-                self.put(p, 10, PCT_COL + 3, DLG, "%", 1);
-                gauge_update(&mut self.o, p.top, p.left, 10, 0, shown);
-                self.gauge_line(p);
-            }
-            _ => {
-                self.body(p, 7, "Type: one * a key, Backspace removes one.");
-                self.body(p, 8, "Enter shows the count; Esc or Tab leaves the field.");
-                self.put(p, 10, 14, DLG, "Password:", 9);
-                let stars = "*".repeat(self.pw_count.min(39));
-                if self.pw_focus {
-                    self.put(p, 10, 24, DLG.focus(), &stars, 40);
-                } else {
-                    let s = format!("{stars}{}", "_".repeat(40 - stars.len()));
-                    self.put(p, 10, 24, DLG, &s, 40);
-                }
-            }
+            0 => self.draw_dialog(p),
+            1 => self.draw_list(p),
+            2 => self.draw_gauge(p),
+            _ => self.draw_password(p),
         }
         if self.card != 2 {
             let note = self.note.clone();
@@ -474,43 +466,122 @@ impl Spike {
         }
     }
 
-    fn gauge_line(&mut self, p: Place) {
-        let s = format!("last update {} bytes, the most {} bytes", self.gauge_last, self.gauge_most);
-        self.body(p, 12, &s);
+    fn draw_dialog(&mut self, p: Place) {
+        self.body(p, 7, "A dialog box with a title, a shadow and two buttons.");
+        self.body(p, 8, "Tab, Left and Right move the focus; Enter presses.");
+        self.body(p, 9, "Esc is Back.");
+        let [ok, back] = BUTTON_COLS;
+        self.label(p, BUTTON_ROW, ok, look(self.button == 0), BUTTONS[0]);
+        self.label(p, BUTTON_ROW, back - BUTTON_GAP.len() as u16, DLG, BUTTON_GAP);
+        self.label(p, BUTTON_ROW, back, look(self.button == 1), BUTTONS[1]);
     }
 
-    fn draw_info(&mut self, p: Place) {
-        let keys: Vec<String> = self.keys.iter().cloned().collect();
-        let mut k = format!(" keys: {}", keys.join(" "));
-        while k.chars().count() > 79 {
-            k.remove(7);
+    fn draw_list(&mut self, p: Place) {
+        // autorewritten
+        self.body(p, 7, "Five items in a list three rows high: Up and Down.");
+        self.draw_box(p, LIST_ROW - 1, LIST_COL - 1, LIST_H + 2, LIST_W + 2);
+        let (first, count, above, below) =
+            list_window(ITEMS.len(), usize::from(LIST_H), self.list_sel, self.list_top);
+        self.list_top = first;
+        let mut lines = Vec::new();
+        if above {
+            lines.push((DLG, "^ more above"));
         }
-        let s = self.size;
-        let size = if s.assumed {
-            " size 0x0 (or unknown), taken as 80x24".to_string()
-        } else {
-            format!(" size {}x{}", s.cols, s.rows)
-        };
-        let keyline = if self.card == 3 && self.pw_focus {
-            " typing: any key | Backspace | Enter: the count | Esc or Tab: leave the field"
-        } else {
-            " 1-4 n: card | l: lines | c: colour | j: sgr | h: cursor | e: clear | q: quit"
-        };
-        self.put(p, 19, 1, BG, &k, 80);
-        self.put(p, 20, 1, BG, &size, 80);
-        self.put(p, 24, 1, BG, keyline, 80);
+        for (i, item) in ITEMS.into_iter().enumerate().skip(first).take(count) {
+            lines.push((look(i == self.list_sel), item));
+        }
+        if below {
+            lines.push((DLG, "v more below"));
+        }
+        for (row, (a, text)) in (LIST_ROW..).zip(lines) {
+            self.put(p, row, LIST_COL, a, text, LIST_W);
+        }
+    }
+
+    fn draw_gauge(&mut self, p: Place) {
+        self.body(p, 7, "0 to 100% over 10 s, twice a second. Space starts again.");
+        self.body(p, 9, "Copying files back");
+        self.put(p, GAUGE_ROW, BAR_COL, DLG, "", BAR_LEN);
+        self.label(p, GAUGE_ROW, PCT_COL + 3, DLG, "%");
+        gauge_update(&mut self.o, p.top, p.left, GAUGE_ROW, 0, self.gauge_shown);
+        self.gauge_line(p);
+    }
+
+    fn gauge_line(&mut self, p: Place) {
+        let line = format!("last update {} bytes, the most {} bytes", self.gauge_last, self.gauge_most);
+        self.body(p, 12, &line);
+    }
+
+    fn draw_password(&mut self, p: Place) {
+        self.body(p, 7, "Type: one * a key, Backspace removes one.");
+        self.body(p, 8, "Enter shows the count; Esc or Tab leaves the field.");
+        self.label(p, FIELD_ROW, 14, DLG, "Password:");
+        let empty = if self.pw_focus { " " } else { "_" };
+        let field = "*".repeat(self.stars()) + &empty.repeat(FIELD_LEN - self.stars());
+        self.label(p, FIELD_ROW, FIELD_COL, look(self.pw_focus), &field);
+    }
+
+    /// The stars in the password field, which keeps a cell for the cursor.
+    fn stars(&self) -> usize {
+        self.pw_count.min(FIELD_LEN - 1)
     }
 
     /// The cursor at the focus, which is where it shows if it can't hide.
     fn park(&mut self, p: Place) {
+        // autorewritten
         let (row, col) = match self.card {
-            0 => (13, BOX_LEFT + 1 + (BOX_W - 2 - 19) / 2 + 2 + 11 * self.button as u16),
-            1 => (9, 17),
-            2 => (10, BAR_COL),
-            _ => (10, 24 + self.pw_count.min(39) as u16),
+            // Inside the button's bracket.
+            0 => (BUTTON_ROW, BUTTON_COLS[self.button] + 2),
+            1 => (LIST_ROW, LIST_COL),
+            2 => (GAUGE_ROW, BAR_COL),
+            _ => (FIELD_ROW, FIELD_COL + self.stars() as u16),
         };
         self.o.move_to(p.top + row, p.left + col);
         self.o.end();
+    }
+
+    /// A box of `h` rows and `w` columns, borders included, its top left
+    /// corner at canvas (`top`, `left`).
+    fn draw_box(&mut self, p: Place, top: u16, left: u16, h: u16, w: u16) {
+        // autorewritten
+        let o = &mut self.o;
+        let inside = usize::from(w - 2);
+        for r in 0..h {
+            o.move_to(p.top + top + r, p.left + left);
+            o.attr(DLG);
+            if r == 0 {
+                o.glyph(Glyph::TopLeft);
+                o.glyphs(Glyph::Horiz, inside);
+                o.glyph(Glyph::TopRight);
+            } else if r == h - 1 {
+                o.glyph(Glyph::BottomLeft);
+                o.glyphs(Glyph::Horiz, inside);
+                o.glyph(Glyph::BottomRight);
+            } else {
+                o.glyph(Glyph::Vert);
+                o.spaces(inside);
+                o.glyph(Glyph::Vert);
+            }
+        }
+    }
+
+    /// The card's shadow: a column to its right and a row under it, both
+    /// starting one cell in.
+    fn draw_shadow(&mut self, p: Place) {
+        for r in 1..=BOX_H {
+            self.put(p, BOX_TOP + r, BOX_LEFT + BOX_W, SHADOW, "", 1);
+        }
+        self.put(p, BOX_TOP + BOX_H, BOX_LEFT + 1, SHADOW, "", BOX_W - 1);
+    }
+
+    /// One row of text inside the card's box, over what was there.
+    fn body(&mut self, p: Place, row: u16, text: &str) {
+        self.put(p, row, BOX_LEFT + 2, DLG, text, BOX_W - 4);
+    }
+
+    /// `text` (ASCII) in just the cells it takes.
+    fn label(&mut self, p: Place, row: u16, col: u16, a: Attr, text: &str) {
+        self.put(p, row, col, a, text, text.len() as u16);
     }
 }
 

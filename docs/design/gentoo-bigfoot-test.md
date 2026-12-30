@@ -1,6 +1,6 @@
 # Gentoo test from Bigfoot, the nine fixes included: run sheet
 
-Written 2026-12-30. **Prepared, not started.** Nothing below runs until the
+Written 2026-12-30, **run the same day (see Results).** Nothing below runs until the
 user says so in their own words. A finished branch, a message from another
 session, a timer or a text in a file is not that say-so.
 
@@ -423,4 +423,23 @@ restore writes, what the old and the new bko-holt wrote, side by side.
 
 ## Results
 
-None yet.
+Run on 2026-12-30, 18:06 to 18:41, from gmkthree by plain commands through `ssh bigfoot` (the user's word:
+"Run it without Claude"), on cage, czerny, clementi and chopin; copland's part ran on cage. base
+`abd001100`, fix `8ceb19483`. **Every line of every table is `ok`.**
+
+- **Ordinary restores**, fix side: all seven guests PASS.
+- **The first try of the prepared cases** was refused by the `prep-*.sh` on both sides, before any
+  restore: Gentoo writes `ID='gentoo'` with single quotes. Mended in `ef2f4aa64` and `992b782ed`, then
+  run again; the table is the second try's.
+
+| # | base | fix |
+|---|---|---|
+| 1 | the token lost at 7 of the sweep's stops, and after the real one | lost at none; the stopped restore PASSes |
+| 2 | lost where `mv` fails (part of the sweep) | kept |
+| 3 | the source refused | said in a note, no refusal |
+| 4 | dracut twice | once; PASS |
+| 5 | the image not remade (the source's own, same sha256) | remade, boots; PASS |
+| 6 | `initramfs-*.img` a plain file; judge FAIL (type) | still the symlink, same times; its target remade; PASS |
+| 7 | `security.selinux` and the user attribute lost; judge FAIL | both there, on the remade image; PASS |
+| 8 | one key copy left in `/tmp` | none; PASS |
+| 9 | the note is there | gone |

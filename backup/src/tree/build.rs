@@ -428,105 +428,66 @@ fn bound_from(origin: &Origin, src: &Mount) -> String {
 }
 
 impl Tree {
-    /// E bound from SRC's mount (its top at its target) at TREE/PATH; how
-    /// many entries the file system above has in its directory there,
+    /// ENTRY bound from SRC's mount (its top at its target) at TREE/PATH;
+    /// how many entries the file system above has in its directory there,
     /// which the bind hides (as the running system's mount hides them).
     ///
     /// # Errors
     ///
-    /// Refused (`tree_hidden`) when E is a hint's or a dataset nothing
-    /// mounts and that directory isn't empty: the running system shows
-    /// those files, and the bind would leave them out.
-    fn bind(&mut self, e: &Entry, src: &Mount, tree: &str) -> Result<usize, Stop> {
-        let comps = super::components(&e.path);
-        let top = hold(tree, O_DIRECTORY)
-            .map_err(|x| failed(format!("{tree}: {x}")))?
-            .ok_or_else(|| failed(format!("{tree} isn't there")))?;
-        let (mut at, found) = walk(top, &comps, &e.path)?;
+    /// Refused as `walk`, `stage` and `hidden_by` do.  Failed: a mount
+    /// failed, or what is at TREE/PATH then isn't SRC's, read-only.
+    fn bind(&mut self, entry: &Entry, src: &Mount, tree: &str) -> Result<usize, Stop> {
+        // autorewritten
+        use sys::{MS_BIND, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_RDONLY, MS_REMOUNT};
+        let path = &entry.path;
+        let comps = super::components(path);
+        let (mut at, found) = walk(held_dir(tree)?, &comps, path)?;
         let mut hidden = 0;
         if found < comps.len() {
-            at = self.stage(at, &comps, found, &e.path, tree)?;
+            at = self.stage(at, &comps, found, path, tree)?;
         } else if !comps.is_empty() {
-            hidden = std::fs::read_dir(fd_path(&at))
-                .map_err(|x| failed(format!("{}: {x}", e.path)))?
-                .count();
-            // A snapshot's view or a nested subvolume's stands where the
-            // running system's mount is: what it hides, the system's hides.
-            // A dataset nothing mounts read from its snapshot is still one
-            // the running system doesn't mount.
-            let unmounted = match &e.origin {
-                Origin::Hint(_) | Origin::Unmounted(_) => true,
-                Origin::View(v) => v.unmounted,
-                Origin::Live { .. } | Origin::Nested(_) => false,
-            };
-            if hidden > 0 && unmounted {
-                return Err(refused(
-                    "tree_hidden",
-                    format!(
-                        "{} ({} {}): the running system doesn't mount it, and the file system above has {} in its own {}, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)",
-                        e.path,
-                        e.fstype,
-                        e.source,
-                        entries(hidden),
-                        e.path
-                    ),
-                ));
-            }
+            // (T itself: no file system of the backup's is above it.)
+            hidden = hidden_by(entry, &at)?;
         }
-        let from = hold(&src.target, O_DIRECTORY)
-            .map_err(|x| failed(format!("{}: {x}", src.target)))?
-            .ok_or_else(|| failed(format!("{} isn't there", src.target)))?;
-        sys::mount(
-            Some(&fd_path(&from)),
-            &fd_path(&at),
-            None,
-            sys::MS_BIND,
-            None,
-        )
-        .map_err(|x| failed(format!("{}: can't bind {} there: {x}", e.path, src.target)))?;
-        let want = if e.path == "/" {
+        let from = held_dir(&src.target)?;
+        sys::mount(Some(&fd_path(&from)), &fd_path(&at), None, MS_BIND, None)
+            .map_err(|e| failed(format!("{path}: can't bind {} there: {e}", src.target)))?;
+
+        // AT is the directory under the bind; the way walked again leads to
+        // the bind's own root.
+        let want = if path == "/" {
             tree.to_string()
         } else {
-            format!("{tree}{}", e.path)
+            format!("{tree}{path}")
         };
-        let top = hold(tree, O_DIRECTORY)
-            .map_err(|x| failed(format!("{tree}: {x}")))?
-            .ok_or_else(|| failed(format!("{tree} isn't there")))?;
-        let (now, n) = walk(top, &comps, &e.path)?;
-        if n < comps.len() {
+        let (bound, found) = walk(held_dir(tree)?, &comps, path)?;
+        if found < comps.len() {
             return Err(failed(format!("{want} went away after its bind")));
         }
-        let p = fd_path(&now);
-        sys::mount(
-            None,
-            &p,
-            None,
-            sys::MS_REMOUNT
-                | sys::MS_BIND
-                | sys::MS_RDONLY
-                | sys::MS_NOSUID
-                | sys::MS_NODEV
-                | sys::MS_NOEXEC,
-            None,
-        )
-        .map_err(|x| failed(format!("{want}: can't make its bind read-only: {x}")))?;
-        sys::mount(None, &p, None, sys::MS_PRIVATE, None)
-            .map_err(|x| failed(format!("{want}: can't make its bind private: {x}")))?;
+        let bound_path = fd_path(&bound);
+        // A new bind mount takes its source's flags and ignores these, so a
+        // second call sets them; MS_PRIVATE needs one of its own.
+        let read_only = MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+        sys::mount(None, &bound_path, None, read_only, None)
+            .map_err(|e| failed(format!("{want}: can't make its bind read-only: {e}")))?;
+        sys::mount(None, &bound_path, None, MS_PRIVATE, None)
+            .map_err(|e| failed(format!("{want}: can't make its bind private: {e}")))?;
+
         let table = mount_table()?;
-        match top_at(&table, &want) {
-            Some(m) if m.devno == src.devno && m.root == src.root && has_opt(&m.options, "ro") => {
-                Ok(hidden)
-            }
-            Some(m) => Err(failed(format!(
+        let m = top_at(&table, &want)
+            .ok_or_else(|| failed(format!("{want}: no mount there after its bind")))?;
+        if m.devno != src.devno || m.root != src.root || !has_opt(&m.options, "ro") {
+            return Err(failed(format!(
                 "{want}: the bind is of {} (device {}, root {}, {}), not of {} (device {}, root {})",
                 m.source, m.devno, m.root, m.options, src.source, src.devno, src.root
-            ))),
-            None => Err(failed(format!("{want}: no mount there after its bind"))),
+            )));
         }
+        Ok(hidden)
     }
 
-    /// The directory at COMPS[..FOUND] (AT, held) staged, and the rest of
-    /// COMPS made in it; the last one, held.
+    /// The missing directories of COMPS made below AT (held), which is at
+    /// COMPS[..FOUND], and the last of them, held.  They go in a stage: the
+    /// one AT is in, else a new one over AT.  PATH is the entry's.
     fn stage(
         &mut self,
         at: File,
@@ -535,10 +496,10 @@ impl Tree {
         path: &str,
         tree: &str,
     ) -> Result<File, Stop> {
-        let dir_path = format!("/{}", comps[..found].join("/"));
+        // autorewritten
         let dev = at
             .metadata()
-            .map_err(|e| failed(format!("{dir_path}: {e}")))?
+            .map_err(|e| failed(format!("{}: {e}", from_root(&comps[..found]))))?
             .dev();
         let ours = self
             .stages
@@ -546,66 +507,138 @@ impl Tree {
             .any(|s| s.root.metadata().is_ok_and(|m| m.dev() == dev));
         let mut cur = at;
         if !ours {
-            let p = format!("{}/.", fd_path(&cur));
-            let dirs = skeleton(&cur, &dir_path).map_err(|why| {
-                refused(
-                    "tree_stage",
-                    format!(
-                        "{path} isn't in the tree, and {dir_path}, where it would go, holds more than empty directories on its own file system (under what the running system mounts there: {why}): the tree can't place it"
-                    ),
-                )
-            })?;
-            let meta = crate::rootmeta::root_meta(Path::new(&p))
-                .map_err(|e| failed(format!("{dir_path}: {e}")))?;
-            sys::mount(
-                Some("bko-backup-stage"),
-                &fd_path(&cur),
-                Some("tmpfs"),
-                sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
-                Some("mode=0755,size=1m"),
-            )
-            .map_err(|e| failed(format!("{dir_path}: can't stage it: {e}")))?;
-            let top = hold(tree, O_DIRECTORY)
-                .map_err(|x| failed(format!("{tree}: {x}")))?
-                .ok_or_else(|| failed(format!("{tree} isn't there")))?;
-            let (root, n) = walk(top, &comps[..found], &dir_path)?;
-            if n < found || root.metadata().is_ok_and(|m| m.dev() == dev) {
-                return Err(failed(format!("{dir_path}: its stage isn't there")));
-            }
-            let held = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(O_PATH | O_DIRECTORY)
-                .open(fd_path(&root))
-                .map_err(|e| failed(format!("{dir_path}: {e}")))?;
-            for (r, _) in &dirs {
-                std::fs::create_dir(format!("{}/{r}", fd_path(&held))).map_err(|e| {
-                    failed(format!("{dir_path}/{r}: can't make it in its stage: {e}"))
-                })?;
-            }
-            self.stages.push(Staged {
-                path: dir_path.clone(),
-                root: held,
-                meta,
-                dirs,
-            });
-            self.staged.push(dir_path);
-            cur = root;
+            cur = self.new_stage(&cur, dev, &comps[..found], path, tree)?;
         }
-        for (i, c) in comps.iter().enumerate().skip(found) {
-            let p = format!("{}/{c}", fd_path(&cur));
-            match std::fs::create_dir(&p) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(failed(format!("/{}: {e}", comps[..=i].join("/")))),
+        for i in found..comps.len() {
+            let shown = from_root(&comps[..=i]);
+            let p = format!("{}/{}", fd_path(&cur), comps[i]);
+            // One that is there by now will do, if it is a directory: `hold` tells.
+            if let Err(e) = std::fs::create_dir(&p)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(failed(format!("{shown}: {e}")));
             }
-            cur = match hold(&p, O_DIRECTORY) {
-                Ok(Some(f)) => f,
-                Ok(None) => return Err(failed(format!("/{} went away", comps[..=i].join("/")))),
-                Err(e) => return Err(failed(format!("/{}: {e}", comps[..=i].join("/")))),
-            };
+            cur = hold(&p, O_DIRECTORY)
+                .map_err(|e| failed(format!("{shown}: {e}")))?
+                .ok_or_else(|| failed(format!("{shown} went away")))?;
         }
         Ok(cur)
     }
+
+    /// The directory at COMPS (AT, held, on device DEV) staged: a tmpfs over
+    /// it, with the directories it holds on its source.  The tmpfs's root,
+    /// held.  PATH is the entry that needs it.
+    ///
+    /// # Errors
+    ///
+    /// Refused (`tree_stage`) when it holds anything but directories, or
+    /// too many: the tmpfs would leave it out.
+    fn new_stage(
+        &mut self,
+        at: &File,
+        dev: u64,
+        comps: &[&str],
+        path: &str,
+        tree: &str,
+    ) -> Result<File, Stop> {
+        // autorewritten
+        let dir = from_root(comps);
+        let dirs = skeleton(at, &dir).map_err(|why| {
+            refused(
+                "tree_stage",
+                format!(
+                    "{path} isn't in the tree, and {dir}, where it would go, holds more than empty directories on its own file system (under what the running system mounts there: {why}): the tree can't place it"
+                ),
+            )
+        })?;
+        let meta = crate::rootmeta::root_meta(Path::new(&format!("{}/.", fd_path(at))))
+            .map_err(|e| failed(format!("{dir}: {e}")))?;
+        sys::mount(
+            Some("bko-backup-stage"),
+            &fd_path(at),
+            Some("tmpfs"),
+            sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
+            Some("mode=0755,size=1m"),
+        )
+        .map_err(|e| failed(format!("{dir}: can't stage it: {e}")))?;
+
+        // AT is the directory under the tmpfs; the way walked again leads to
+        // the tmpfs's root, which is on another device.
+        let (root, found) = walk(held_dir(tree)?, comps, &dir)?;
+        if found < comps.len() || root.metadata().is_ok_and(|m| m.dev() == dev) {
+            return Err(failed(format!("{dir}: its stage isn't there")));
+        }
+        // For `stages`, beside the one returned.  No O_NOFOLLOW: /proc's path
+        // to a descriptor is a link.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_DIRECTORY)
+            .open(fd_path(&root))
+            .map_err(|e| failed(format!("{dir}: {e}")))?;
+        for (r, _) in &dirs {
+            std::fs::create_dir(format!("{}/{r}", fd_path(&held)))
+                .map_err(|e| failed(format!("{dir}/{r}: can't make it in its stage: {e}")))?;
+        }
+        self.staged.push(dir.clone());
+        self.stages.push(Staged {
+            path: dir,
+            root: held,
+            meta,
+            dirs,
+        });
+        Ok(root)
+    }
+}
+
+/// COMPS as a path in the snapshot.
+fn from_root(comps: &[&str]) -> String {
+    format!("/{}", comps.join("/"))
+}
+
+/// The directory at P (the tree, or a source's mount point), held.
+fn held_dir(p: &str) -> Result<File, Stop> {
+    hold(p, O_DIRECTORY)
+        .map_err(|e| failed(format!("{p}: {e}")))?
+        .ok_or_else(|| failed(format!("{p} isn't there")))
+}
+
+/// How many entries the directory AT, which ENTRY is to be bound over, has.
+///
+/// # Errors
+///
+/// Refused (`tree_hidden`) when there are any and the running system
+/// doesn't mount ENTRY (a hint's, or a dataset nothing mounts): it shows
+/// those files, and the bind would leave them out.
+fn hidden_by(entry: &Entry, at: &File) -> Result<usize, Stop> {
+    // autorewritten
+    let Entry {
+        path,
+        fstype,
+        source,
+        ..
+    } = entry;
+    let hidden = std::fs::read_dir(fd_path(at))
+        .map_err(|e| failed(format!("{path}: {e}")))?
+        .count();
+    // A snapshot's view or a nested subvolume's stands where the running
+    // system's mount is: what it hides, the system's hides.  A dataset
+    // nothing mounts read from its snapshot is still one the running system
+    // doesn't mount.
+    let unmounted = match &entry.origin {
+        Origin::Hint(_) | Origin::Unmounted(_) => true,
+        Origin::View(v) => v.unmounted,
+        Origin::Live { .. } | Origin::Nested(_) => false,
+    };
+    if hidden > 0 && unmounted {
+        return Err(refused(
+            "tree_hidden",
+            format!(
+                "{path} ({fstype} {source}): the running system doesn't mount it, and the file system above has {} in its own {path}, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)",
+                entries(hidden)
+            ),
+        ));
+    }
+    Ok(hidden)
 }
 
 impl Tree {

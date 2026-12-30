@@ -747,6 +747,7 @@
     "tree:testvm/farm-monitor/**",
     "tree:testvm/fedora/**",
     "tree:testvm/freebsd/**",
+    "tree:testvm/gentoo-faults/**",
     "tree:testvm/ghostbsd/**",
     "tree:testvm/gnomeos/**",
     "tree:testvm/guix/**",

@@ -151,12 +151,297 @@ mod tests {
     use super::*;
 
     #[test]
-    fn options() {
+    fn an_overlays_layers_are_from_the_root_the_upper_first() {
         assert_eq!(
             overlay_options(&["persistent/a/usr".into(), "ostree/b/usr".into()]),
             "lowerdir=/persistent/a/usr:/ostree/b/usr,redirect_dir=follow"
         );
-        // Nothing to do, whoever runs it.
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn there_is_nothing_to_enter() {
         assert_eq!(enter(&[]), Ok(()));
+    }
+
+    /// Views that are mounted, and what stops one.
+    #[cfg(target_os = "linux")]
+    mod mounted {
+        use super::super::{View, enter, mnt};
+        use crate::skip::{NEED_ROOT, skip, skip_unless};
+        use crate::testutil::TempDir;
+        use std::fs;
+        use std::os::unix::fs::MetadataExt as _;
+        use std::path::{Path, PathBuf};
+        use std::process::{Command, Stdio};
+
+        /// This thread's mount namespace.
+        fn namespace() -> PathBuf {
+            fs::read_link("/proc/thread-self/ns/mnt").unwrap()
+        }
+
+        /// The mounts this thread sees.
+        fn table() -> String {
+            fs::read_to_string("/proc/thread-self/mountinfo").unwrap()
+        }
+
+        /// Runs `IN_CHILD`, given an empty directory, in this program started
+        /// once more for the test NAME, by unshare(1) with FLAG: `-rm`, or `-m`
+        /// for what only the real root may.  Its mounts show nowhere else and
+        /// end with it.
+        fn unshared(flag: &str, name: &str, in_child: fn(&Path)) {
+            // autorewritten
+            const INSIDE: &str = "BKO_SOURCE_VIEW";
+            if let Some(dir) = std::env::var_os(INSIDE) {
+                in_child(Path::new(&dir));
+                return;
+            }
+            let unshare = || {
+                let mut c = Command::new("unshare");
+                c.args([flag, "--propagation", "private"]);
+                c
+            };
+            if !unshare()
+                .arg("true")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                skip_unless(NEED_ROOT, &format!("no namespace (unshare {flag})"));
+                return;
+            }
+            let d = TempDir::new("source-view");
+            let out = unshare()
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("source::view::tests::mounted::{name}")])
+                .arg("--include-ignored")
+                .env(INSIDE, fs::canonicalize(d.path()).unwrap())
+                .stderr(Stdio::inherit())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains(" 1 passed"), "{said}");
+        }
+
+        fn is_root() -> bool {
+            fs::metadata("/proc/thread-self").unwrap().uid() == 0
+        }
+
+        /// Runs CHECK, which is to mount nothing.  The kernel lets no user do
+        /// that here; for root it is `unshared`, in case the code is broken.
+        fn unmounted(name: &str, check: fn(&Path)) {
+            if is_root() {
+                unshared("-m", name, check);
+            } else {
+                check(Path::new("/missing"));
+            }
+        }
+
+        /// The flags of the mount at AT, and what it is of: type, source and
+        /// the file system's own options.
+        fn mounted_at(at: &Path) -> (Vec<String>, String) {
+            let (table, at) = (table(), at.to_str());
+            let line = table.lines().find(|l| l.split(' ').nth(4) == at).unwrap();
+            let (mount, of) = line.split_once(" - ").unwrap();
+            let flags = mount.split(' ').nth(5).unwrap().split(',');
+            (flags.map(str::to_string).collect(), of.to_string())
+        }
+
+        /// DIRS over AT, all of them below D.
+        fn view(d: &Path, at: &str, dirs: &[&str]) -> View {
+            let from_root = |p: &str| {
+                let p = d.join(p).into_os_string().into_string().unwrap();
+                p.trim_start_matches('/').to_string()
+            };
+            View {
+                at: from_root(at),
+                dirs: dirs.iter().map(|p| from_root(p)).collect(),
+            }
+        }
+
+        fn put(d: &Path, files: &[&str]) {
+            for f in files {
+                let p = d.join(f);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, f).unwrap();
+            }
+        }
+
+        /// On most systems there is nothing to mount, and perhaps no right to.
+        #[test]
+        fn an_empty_view_does_nothing() {
+            unmounted("an_empty_view_does_nothing", |_| {
+                let before = namespace();
+                assert_eq!(enter(&[]), Ok(()));
+                assert_eq!(namespace(), before);
+            });
+        }
+
+        #[test]
+        fn binds_are_made_in_their_order_for_this_thread_alone() {
+            // autorewritten
+            let name = "binds_are_made_in_their_order_for_this_thread_alone";
+            unshared("-rm", name, |d| {
+                // A mount below /, and all of them shared: what is mounted in a
+                // copy of the namespace then shows here too, unless the copy is
+                // made private.
+                let mount = |args: &[&str]| {
+                    let done = Command::new("mount").args(args).status();
+                    assert!(done.unwrap().success(), "mount {args:?}");
+                };
+                let dir = d.to_str().unwrap();
+                mount(&["--bind", dir, dir]);
+                mount(&["--make-rshared", "/"]);
+                put(d, &["new/file", "new/local/hidden", "own/file"]);
+                put(d, &["usr/hidden", "opt/file", "home/file"]);
+                let (before, outside) = (table(), namespace());
+
+                let inside = || {
+                    let views = [
+                        view(d, "usr", &["new"]),
+                        // On a directory that the first one brought.
+                        view(d, "usr/local", &["own"]),
+                        view(d, "opt", &[]),
+                        // Without what is mounted in it.
+                        view(d, "home", &["usr"]),
+                    ];
+                    assert_eq!(enter(&views), Ok(()));
+                    assert_ne!(namespace(), outside);
+                    let read = |p: &str| fs::read_to_string(d.join(p)).unwrap();
+                    assert_eq!(read("usr/file"), "new/file");
+                    assert_eq!(read("usr/local/file"), "own/file");
+                    assert_eq!(read("opt/file"), "opt/file");
+                    assert!(!d.join("usr/hidden").exists());
+                    assert!(!d.join("usr/local/hidden").exists());
+                    assert!(d.join("home/local/hidden").exists());
+                };
+                std::thread::scope(|s| s.spawn(inside).join().unwrap());
+                assert_eq!(table(), before);
+                assert!(d.join("usr/hidden").exists());
+            });
+        }
+
+        #[test]
+        #[ignore = "root only: mounts an overlay with redirect_dir"]
+        fn layers_are_one_read_only_directory() {
+            // autorewritten
+            unshared("-m", "layers_are_one_read_only_directory", |d| {
+                put(d, &["new/both", "old/both", "old/one", "usr/hidden"]);
+                match enter(&[view(d, "usr", &["new", "old"])]) {
+                    // The kernel's answer to `redirect_dir=follow` there.
+                    Err(e) if e.ends_with("Operation not permitted (os error 1)") => {
+                        skip_unless(NEED_ROOT, "a container's root, not the real one");
+                        return;
+                    }
+                    done => assert_eq!(done, Ok(())),
+                }
+                let read = |p: &str| fs::read_to_string(d.join(p)).unwrap();
+                assert_eq!(read("usr/both"), "new/both");
+                assert_eq!(read("usr/one"), "old/one");
+                assert!(!d.join("usr/hidden").exists());
+                let (flags, of) = mounted_at(&d.join("usr"));
+                assert!(flags.contains(&"ro".into()), "{flags:?}");
+                assert!(flags.contains(&"nodev".into()), "{flags:?}");
+                assert!(of.starts_with("overlay overlay "), "{of}");
+            });
+        }
+
+        #[test]
+        fn mount_hands_on_all_that_it_is_given() {
+            // autorewritten
+            unshared("-rm", "mount_hands_on_all_that_it_is_given", |d| {
+                put(d, &["new/file", "old/file", "usr/hidden"]);
+                let usr = d.join("usr");
+                let (source, at) = (Some("bko"), usr.to_str().unwrap());
+                let flags = mnt::MS_RDONLY | mnt::MS_NODEV;
+                let layers = format!("lowerdir={0}/new:{0}/old", d.display());
+                mnt::mount(source, at, Some("overlay"), flags, Some(&layers)).unwrap();
+                let (flags, of) = mounted_at(&usr);
+                assert_eq!(flags[..2], ["ro", "nodev"]);
+                assert!(of.starts_with("overlay bko "), "{of}");
+                assert!(of.contains(&layers), "{of}");
+            });
+        }
+
+        #[test]
+        fn only_a_directory_is_mounted_on() {
+            // autorewritten
+            unshared("-rm", "only_a_directory_is_mounted_on", |d| {
+                put(d, &["own/file", "dir/file"]);
+                std::os::unix::fs::symlink("dir", d.join("link")).unwrap();
+                for at in ["link", "own/file", "missing"] {
+                    // Nor is a place without layers passed over.
+                    for dirs in [&["own"][..], &[]] {
+                        let why = format!("{}/{at} isn't a directory", d.display());
+                        assert_eq!(enter(&[view(d, at, dirs)]), Err(why));
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn a_mount_that_fails_is_named_with_its_layers() {
+            // autorewritten
+            unshared("-rm", "a_mount_that_fails_is_named_with_its_layers", |d| {
+                put(d, &["old/file", "usr/file"]);
+                let failed = |dirs: &[&str]| {
+                    let v = view(d, "usr", dirs);
+                    let from = v.dirs.join(" over ");
+                    let why = "No such file or directory (os error 2)";
+                    assert_eq!(
+                        enter(&[v]),
+                        Err(format!("{}/usr from {from}: {why}", d.display()))
+                    );
+                };
+                failed(&["missing"]);
+                failed(&["missing", "old"]);
+            });
+        }
+
+        #[test]
+        fn nothing_is_mounted_after_a_failure() {
+            unshared("-rm", "nothing_is_mounted_after_a_failure", |d| {
+                put(d, &["new/file", "usr/file", "opt/file"]);
+                let views = [view(d, "usr", &["missing"]), view(d, "opt", &["new"])];
+                assert!(enter(&views).is_err());
+                assert_eq!(fs::read_to_string(d.join("opt/file")).unwrap(), "opt/file");
+            });
+        }
+
+        #[test]
+        fn a_root_that_cant_be_made_private_is_an_error() {
+            unshared("-rm", "a_root_that_cant_be_made_private_is_an_error", |d| {
+                // Such a root isn't a mount point.
+                std::os::unix::fs::chroot(d).unwrap();
+                let why = "/ can't be made private: Invalid argument (os error 22)";
+                assert_eq!(enter(&[view(d, "usr", &[])]), Err(why.into()));
+            });
+        }
+
+        #[test]
+        fn who_isnt_root_gets_no_namespace() {
+            if is_root() {
+                skip("root gets one");
+                return;
+            }
+            let why = "no mount namespace of its own: Operation not permitted (os error 1)";
+            assert_eq!(enter(&[view(Path::new("/"), "usr", &[])]), Err(why.into()));
+        }
+
+        #[test]
+        fn a_text_with_a_nul_is_an_error_before_the_call() {
+            // autorewritten
+            unmounted("a_text_with_a_nul_is_an_error_before_the_call", |_| {
+                let nul = "a\0b";
+                for e in [
+                    mnt::mount(Some(nul), "/missing", None, 0, None),
+                    mnt::mount(None, nul, None, 0, None),
+                    mnt::mount(None, "/missing", Some(nul), 0, None),
+                    mnt::mount(None, "/missing", None, 0, Some(nul)),
+                ] {
+                    let why = "nul byte found in provided data at position: 1";
+                    assert_eq!(e.unwrap_err().to_string(), why);
+                }
+            });
+        }
     }
 }

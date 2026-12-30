@@ -1,4 +1,3 @@
-use crate::json::Value;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
@@ -10,7 +9,8 @@ use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
 use crate::bytes::{base64, hex, unbase64};
-use crate::load::plan::text_repo_redacted;
+use crate::json::Value;
+use crate::load::plan::{repo_redacted, text_repo_redacted};
 use crate::load::{shell_quote, shell_word};
 
 /// Rewrites JSON and text with the pseudonyms that a `Sealer` chose for what a
@@ -586,90 +586,111 @@ fn octal_escape(escape: &[u8]) -> Option<u8> {
     Some((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'))
 }
 
+/// What is never redacted, by design; the names that were kept follow.
+const KEPT_BY_DESIGN: &str = "\
+Kept as they are: sizes, offsets, sector sizes, feature flags, partition and
+  filesystem types, device names (sda1, nvme0n1p2), the device topology, disk
+  models, pool, VG and LV names, mount points, package versions";
+
+/// What the redaction can't look into: the end of the summary.
+const KEPT_BOOT_CODE: &str = ";
+  boot code (GRUB's core.img and the like) apart from identifiers found in it
+  as plain bytes: compressed parts of it may still hold a filesystem UUID
+";
+
 impl Redactor {
-    /// Originals still in `text` (a check on the redaction itself).
+    /// Originals still in `text` (a check on the redaction itself), each once.
+    /// Only those of `subs`, and not the ones under 6 bytes.
     pub fn leaks(&self, text: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for s in &self.subs {
-            if s.from.len() < 6 {
-                continue;
-            }
-            let b = text.as_bytes();
-            let found = text
-                .match_indices(s.from.as_str())
-                .any(|(i, _)| s.edge.fits(b, i, s.from.len()));
-            if found && !out.contains(&s.from) {
-                out.push(s.from.clone());
+        let mut leaks = Vec::new();
+        for Sub { from, edge, .. } in &self.subs {
+            let is_left = |(i, _)| edge.fits(text.as_bytes(), i, from.len());
+            if from.len() >= 6 && !leaks.contains(from) && text.match_indices(from).any(is_left) {
+                leaks.push(from.clone());
             }
         }
-        out
+        leaks
     }
 
-    /// What was redacted, for the terminal: originals only for the kinds
-    /// a person would recognise (never UUIDs: there are too many).
+    /// What was redacted and what was kept, for people. `originals`: with the
+    /// originals, for the terminal only, and only of the kinds a person would
+    /// recognise (never UUIDs: there are too many).
     pub fn summary(&self, originals: bool) -> String {
-        let mut by: BTreeMap<Kind, Vec<&Entry>> = BTreeMap::new();
-        for e in &self.entries {
-            by.entry(e.kind).or_default().push(e);
+        let redacted = self.redacted_lines(originals);
+        let kept = self.kept_lines();
+        format!("{redacted}{KEPT_BY_DESIGN}{kept}{KEPT_BOOT_CODE}")
+    }
+
+    /// The summary's lines on what was redacted, one a kind.
+    fn redacted_lines(&self, originals: bool) -> String {
+        // autorewritten
+        if self.is_empty() {
+            return "Redacted: nothing (no identifiers found)\n".to_string();
         }
-        // What holds a string to strip is never shown.
-        let hidden = |x: &str| {
-            self.entries
-                .iter()
-                .any(|e| self.stripped.contains(&e.pseudonym) && x.contains(&e.original))
-        };
-        let mut s = String::new();
-        if by.is_empty() {
-            s += "Redacted: nothing (no identifiers found)\n";
-        } else {
-            s += "Redacted (each replaced by the same pseudonym everywhere in the file):\n";
-            for (k, es) in &by {
-                // Stripped strings are other identifiers, but none of those
-                // the plural names: a line of their own, never shown.
-                let (es, stripped): (Vec<&Entry>, Vec<&Entry>) = es
-                    .iter()
-                    .copied()
-                    .partition(|e| *k != Kind::Id || !self.stripped.contains(&e.pseudonym));
-                if !stripped.is_empty() {
-                    s += &format!(
-                        "  {} strings given to strip (--strip-file)\n",
-                        stripped.len()
-                    );
-                }
-                if es.is_empty() {
-                    continue;
-                }
-                s += &format!("  {} {}", es.len(), k.plural());
-                if originals && k.shown() {
-                    let mut list: Vec<String> = es
-                        .iter()
-                        .take(8)
-                        .filter(|e| !hidden(&e.original))
-                        .map(|e| {
-                            let orig = crate::load::plan::repo_redacted(&e.original);
-                            format!("{orig} -> {}", e.pseudonym)
-                        })
-                        .collect();
-                    if es.len() > list.len() {
-                        list.push("...".to_string());
-                    }
-                    s += &format!(": {}", list.join(", "));
-                }
-                s.push('\n');
+        let mut lines =
+            "Redacted (each replaced by the same pseudonym everywhere in the file):\n".to_string();
+        for kind in Kind::ALL {
+            // Stripped strings are other identifiers, but none of those the
+            // plural names: a line of their own, and never shown.
+            let of_kind = self.entries.iter().filter(|e| e.kind == kind);
+            let (stripped, entries): (Vec<&Entry>, Vec<&Entry>) =
+                of_kind.partition(|e| kind == Kind::Id && self.is_stripped(e));
+            if !stripped.is_empty() {
+                let count = stripped.len();
+                lines += &format!("  {count} strings given to strip (--strip-file)\n");
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            lines += &format!("  {} {}", entries.len(), kind.plural());
+            if originals && kind.shown() {
+                lines += &format!(": {}", self.examples(&entries));
+            }
+            lines.push('\n');
+        }
+        lines
+    }
+
+    /// The first 8 of `entries` as "original -> pseudonym", and dots where
+    /// there are more or some can't be shown.
+    fn examples(&self, entries: &[&Entry]) -> String {
+        // autorewritten
+        let first = entries.iter().take(8);
+        let mut examples: Vec<String> = first
+            .filter(|e| !self.holds_stripped(&e.original))
+            .map(|e| format!("{} -> {}", repo_redacted(&e.original), e.pseudonym))
+            .collect();
+        if examples.len() < entries.len() {
+            examples.push("...".to_string());
+        }
+        examples.join(", ")
+    }
+
+    /// The summary's lines on the values that were kept, one a kind. Each
+    /// starts with the `;` and the newline that end the line before it.
+    fn kept_lines(&self) -> String {
+        // autorewritten
+        let mut lines = String::new();
+        for kind in Kind::ALL {
+            let of_kind = self.kept.iter().filter(|(k, _, _)| *k == kind);
+            let values: Vec<String> = of_kind
+                .filter(|(_, value, _)| !self.holds_stripped(value))
+                .map(|(_, value, why)| format!("{value:?} ({why})"))
+                .collect();
+            if !values.is_empty() {
+                lines += &format!(";\n  {}: {}", kind.plural(), values.join(", "));
             }
         }
-        s += "Kept as they are: sizes, offsets, sector sizes, feature flags, partition and\n";
-        s += "  filesystem types, device names (sda1, nvme0n1p2), the device topology, disk\n";
-        s += "  models, pool, VG and LV names, mount points, package versions";
-        let mut kept: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
-        for (k, w, why) in self.kept.iter().filter(|(_, w, _)| !hidden(w)) {
-            kept.entry(*k).or_default().push(format!("{w:?} ({why})"));
-        }
-        for (k, ws) in &kept {
-            s += &format!(";\n  {}: {}", k.plural(), ws.join(", "));
-        }
-        s += ";\n  boot code (GRUB's core.img and the like) apart from identifiers found in it\n";
-        s += "  as plain bytes: compressed parts of it may still hold a filesystem UUID\n";
-        s
+        lines
+    }
+
+    fn is_stripped(&self, entry: &Entry) -> bool {
+        self.stripped.contains(&entry.pseudonym)
+    }
+
+    /// Whether `text` holds a string to strip: then it's never shown.
+    fn holds_stripped(&self, text: &str) -> bool {
+        let mut stripped = self.entries.iter().filter(|e| self.is_stripped(e));
+        stripped.any(|e| text.contains(&e.original))
     }
 }

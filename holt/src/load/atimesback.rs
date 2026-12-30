@@ -370,158 +370,254 @@ pub fn main(args: &[String]) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::collections::HashMap;
-    use std::path::PathBuf;
+    use super::{Atime, EPERM, Kind, Sys, Tally, one, parse_record, parse_time, put_back};
+    use std::cell::RefCell;
+    use std::io::{self, BufReader, Read};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
     #[test]
     fn times_as_find_prints_them() {
-        let t = |s: &str| parse_time(s.as_bytes());
-        let a = |sec, nsec| Some(Atime { sec, nsec });
-        assert_eq!(t("0.0000000000"), a(0, 0));
-        assert_eq!(t("1733580000.1234567890"), a(1_733_580_000, 123_456_789));
-        assert_eq!(t("4102444800.9999999990"), a(4_102_444_800, 999_999_999));
-        // Before 1970: the timespec's own fields (-1.5 s is -2 and 0.5e9).
-        assert_eq!(t("-2.5000000000"), a(-2, 500_000_000));
-        assert_eq!(t("-2000000001.9999999990"), a(-2_000_000_001, 999_999_999));
-        // Fewer digits, more, none.
-        assert_eq!(t("7.5"), a(7, 500_000_000));
-        assert_eq!(t("7.0000000019"), a(7, 1));
-        assert_eq!(t("7"), a(7, 0));
-        for bad in [
-            "",
-            "-",
-            ".5",
-            "7.",
-            "7.x",
-            "x",
-            "1e9",
-            "+7",
-            "7.5.5",
-            "99999999999999999999",
+        for (text, sec, nsec) in [
+            ("0.0000000000", 0, 0),
+            ("1733580000.1234567890", 1_733_580_000, 123_456_789),
+            ("4102444800.9999999990", 4_102_444_800, 999_999_999),
+            // Before 1970: the timespec's own fields (-1.5 s is -2 and 0.5e9).
+            ("-2.5000000000", -2, 500_000_000),
+            ("-2000000001.9999999990", -2_000_000_001, 999_999_999),
+            // Fewer digits, none, and more, which aren't rounded.
+            ("7.5", 7, 500_000_000),
+            ("7.000000001", 7, 1),
+            ("7", 7, 0),
+            ("7.0000000019", 7, 1),
+            ("7.99999999999999999999999999", 7, 999_999_999),
+            ("007.05", 7, 50_000_000),
+            // An i64's limits, but for its lowest.
+            ("9223372036854775807.0", i64::MAX, 0),
+            ("-9223372036854775807.0", -i64::MAX, 0),
         ] {
-            assert_eq!(t(bad), None, "{bad}");
+            let want = Some(Atime { sec, nsec });
+            assert_eq!(parse_time(text.as_bytes()), want, "{text}");
+        }
+        // Among the shapes, the neighbours of 0 and 9.
+        let shapes = [
+            "", "-", ".", ".5", "-.5", "7.", "7.x", "7.-5", "7.5.5", "x", "7x", "1e9", "+7", "--7",
+            " 7", "7 ", "7/", "7:", "7./", "7.:",
+        ];
+        let long = [
+            "7.000000000x",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "99999999999999999999",
+        ];
+        for bad in shapes.into_iter().chain(long) {
+            assert_eq!(parse_time(bad.as_bytes()), None, "{bad:?}");
         }
     }
 
     #[test]
     fn records_split_at_the_first_tab() {
-        let (a, p) = parse_record(b"12.3400000000\t/t/a\tb\nc").unwrap();
+        let split = |r| parse_record(r).map(|(at, p)| (at.sec, at.nsec, p.as_os_str().as_bytes()));
         assert_eq!(
-            a,
-            Atime {
-                sec: 12,
-                nsec: 340_000_000
-            }
+            split(b"12.3400000000\t/t/a\tb\nc"),
+            Some((12, 340_000_000, &b"/t/a\tb\nc"[..]))
         );
-        assert_eq!(p, Path::new("/t/a\tb\nc"));
-        // A path's bytes as they are, UTF-8 or not, and a trailing tab kept
-        // (bash's read took that off).
-        let (_, p) = parse_record(b"1.0\t/t/\xff\t").unwrap();
-        assert_eq!(p.as_os_str().as_bytes(), b"/t/\xff\t");
-        assert!(parse_record(b"1.0").is_none());
-        assert!(parse_record(b"1.0\t").is_none());
-        assert!(parse_record(b"x\t/t").is_none());
+        // A path's bytes as they are, UTF-8 or not, and a trailing tab kept.
+        assert_eq!(split(b"1.0\t/t/\xff\t"), Some((1, 0, &b"/t/\xff\t"[..])));
+        assert_eq!(split(b"1.0\t\t"), Some((1, 0, &b"\t"[..])));
+        for bad in [&b""[..], b"1.0", b"1.0\t", b"\t/t", b"x\t/t", b"1.0 /t"] {
+            assert_eq!(split(bad), None, "{}", bad.escape_ascii());
+        }
     }
 
-    /// Paths and their kinds, atimes and flags in memory; a set atime is
-    /// refused (EPERM) while the path has a restricting flag, and always
-    /// as REFUSE says.
-    #[derive(Default)]
-    struct Fake {
-        kinds: HashMap<PathBuf, Kind>,
-        atimes: HashMap<PathBuf, Atime>,
-        flags: HashMap<PathBuf, u32>,
-        flag_sets: Vec<(PathBuf, u32)>,
-        refuse: HashMap<PathBuf, i32>,
+    /// How a call goes: well, with the flags it was asked for if any, or with
+    /// the error of this number.
+    type Answer = Result<Option<u32>, i32>;
+    const DONE: Answer = Ok(None);
+    const REFUSED: Answer = Err(EPERM);
+
+    /// A `Sys` in memory, for records of the atime -2.5 only.
+    struct Fake<'a> {
+        /// What is at every path.
+        kind: Option<Kind>,
+        /// How the calls after `kind` go, in turn.
+        answers: &'a [Answer],
+        /// Each call made, in order, and the reads of `Pieces`.
+        log: &'a RefCell<Vec<String>>,
     }
 
-    impl Sys for Fake {
+    impl Fake<'_> {
+        fn answer(&mut self, call: &str, p: &Path) -> io::Result<Option<u32>> {
+            let call = format!("{call} {}", p.display());
+            self.log.borrow_mut().push(call);
+            let (answer, rest) = self.answers.split_first().expect("no more calls");
+            self.answers = rest;
+            answer.map_err(io::Error::from_raw_os_error)
+        }
+    }
+
+    impl Sys for Fake<'_> {
         fn kind(&mut self, p: &Path) -> Option<Kind> {
-            self.kinds.get(p).copied()
+            self.log.borrow_mut().push(format!("kind {}", p.display()));
+            self.kind
         }
         fn set_atime(&mut self, p: &Path, t: Atime) -> io::Result<()> {
-            if let Some(e) = self.refuse.get(p) {
-                return Err(io::Error::from_raw_os_error(*e));
-            }
-            if self.flags.get(p).is_some_and(|f| f & RESTRICTING != 0) {
-                return Err(io::Error::from_raw_os_error(EPERM));
-            }
-            self.atimes.insert(p.into(), t);
-            Ok(())
+            assert_eq!((t.sec, t.nsec), (-2, 500_000_000));
+            self.answer("atime", p).map(|_| ())
         }
         fn flags(&mut self, p: &Path) -> io::Result<Option<u32>> {
-            Ok(Some(*self.flags.get(p).unwrap_or(&0)))
+            self.answer("flags", p)
         }
         fn set_flags(&mut self, p: &Path, flags: u32) -> io::Result<()> {
-            self.flag_sets.push((p.into(), flags));
-            self.flags.insert(p.into(), flags);
-            Ok(())
+            self.answer(&format!("set {flags:#x}"), p).map(|_| ())
         }
+    }
+
+    /// Deals with a record of `/\`, where a KIND is, and counts it in T, the
+    /// calls after `kind` going as ANSWERS say.  Gives the calls, without the
+    /// path.
+    fn calls(kind: Option<Kind>, answers: &[Answer], t: &mut Tally) -> String {
+        let log = RefCell::default();
+        let mut sys = Fake {
+            kind,
+            answers,
+            log: &log,
+        };
+        one(b"-2.5000000000\t/\\", &mut sys, t);
+        log.take().join(", ").replace(" /\\", "")
     }
 
     #[test]
     fn immutable_and_append_only_unflagged_and_flagged_again() {
-        let mut f = Fake::default();
-        for (p, k) in [
-            ("/t/i", Kind::FileOrDir),
-            ("/t/a", Kind::FileOrDir),
-            ("/t/plain", Kind::FileOrDir),
-            ("/t/link", Kind::Symlink),
-            ("/t/ro", Kind::FileOrDir),
-            ("/t/eperm", Kind::FileOrDir),
-            ("/t/linkperm", Kind::Symlink),
-        ] {
-            f.kinds.insert(p.into(), k);
-        }
-        // Immutable with extents (0x80000), and append-only.
-        f.flags.insert("/t/i".into(), 0x80010);
-        f.flags.insert("/t/a".into(), 0x20);
-        // EROFS; an EPERM with no flag to blame; a symlink's EPERM (its
-        // flags never looked at).
-        f.refuse.insert("/t/ro".into(), 30);
-        f.refuse.insert("/t/eperm".into(), EPERM);
-        f.refuse.insert("/t/linkperm".into(), EPERM);
-        let mut input = Vec::new();
-        for p in [
-            "/t/i",
-            "/t/a",
-            "/t/plain",
-            "/t/link",
-            "/t/gone",
-            "/t/ro",
-            "/t/eperm",
-            "/t/linkperm",
-        ] {
-            input.extend_from_slice(format!("-2.5000000000\t{p}\0").as_bytes());
-        }
-        input.extend_from_slice(b"junk\0\0");
-        let t = put_back(&input[..], &mut f).unwrap();
-        let want = Atime {
-            sec: -2,
-            nsec: 500_000_000,
-        };
-        for p in ["/t/i", "/t/a", "/t/plain", "/t/link"] {
-            assert_eq!(f.atimes.get(Path::new(p)), Some(&want), "{p}");
-        }
-        assert_eq!(f.atimes.len(), 4);
-        assert_eq!((t.back, t.unflagged, t.gone), (4, 2, 1));
-        assert_eq!(t.failed.len(), 4, "{:?}", t.failed);
-        for p in ["/t/ro: ", "/t/eperm: ", "/t/linkperm: ", "junk"] {
-            assert!(
-                t.failed.iter().any(|e| e.contains(p)),
-                "{p}: {:?}",
-                t.failed
+        let mut t = Tally::default();
+        // Immutable with extents (0x80000), append-only, and both.
+        for (had, off) in [(0x80010, 0x80000), (0x20, 0), (0x31, 1)] {
+            let answers = [REFUSED, Ok(Some(had)), DONE, DONE, DONE];
+            assert_eq!(
+                calls(Some(Kind::FileOrDir), &answers, &mut t),
+                format!("kind, atime, flags, set {off:#x}, atime, set {had:#x}")
             );
         }
-        // Each flagged one: off, then back word for word; no other sets.
+        // One set does for the rest, whatever they are.
+        for kind in [Kind::FileOrDir, Kind::Symlink, Kind::Special] {
+            assert_eq!(calls(Some(kind), &[DONE], &mut t), "kind, atime");
+        }
+        assert_eq!(calls(None, &[], &mut t), "kind");
+        assert_eq!((t.back, t.unflagged, t.gone), (6, 3, 1));
+        assert_eq!(t.failed, [""; 0]);
+    }
+
+    /// What is said of each failure, and the calls made up to it: flags once
+    /// off are put back whatever became of the atime.  What failed counts
+    /// neither as put back nor as gone.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn failures_are_told_and_counted() {
+        const EACCES: Answer = Err(13);
+        const EROFS: Answer = Err(30);
+        const FILE: Kind = Kind::FileOrDir;
+        const RO: &str = r"/\x5c: Read-only file system (os error 30)";
+        const DENIED: &str = r"/\x5c: Permission denied (os error 13)";
+        const NOT_PERMITTED: &str = r"/\x5c: Operation not permitted (os error 1)";
+        const UNREAD: &str = r"/\x5c: Operation not permitted (os error 1) (and its flags not read: Permission denied (os error 13))";
+        const STAYED: &str = r"/\x5c: Operation not permitted (os error 1) (it is i a, and that wasn't taken off: Read-only file system (os error 30))";
+        const ATIME: &str = r"/\x5c: Read-only file system (os error 30) (with its i taken off)";
+        const FLAGS: &str =
+            r"/\x5c: its flags (i) NOT put back after its atime: Permission denied (os error 13)";
+        let had = |flags| Ok(Some(flags));
+        let i = had(0x11);
+        let set = "kind, atime";
+        let read = "kind, atime, flags";
+        let off = "kind, atime, flags, set 0x0";
+        let all = "kind, atime, flags, set 0x1, atime, set 0x11";
+        let cases: [(Kind, &[Answer], &str, &[&str]); 12] = [
+            // Not EPERM, or not a file or directory: its flags aren't read.
+            (FILE, &[EROFS], set, &[RO]),
+            (FILE, &[EACCES], set, &[DENIED]),
+            (Kind::Symlink, &[REFUSED], set, &[NOT_PERMITTED]),
+            (Kind::Special, &[REFUSED], set, &[NOT_PERMITTED]),
+            // No flags kept, none set, and all but the two that restrict.
+            (FILE, &[REFUSED, Ok(None)], read, &[NOT_PERMITTED]),
+            (FILE, &[REFUSED, had(0)], read, &[NOT_PERMITTED]),
+            (FILE, &[REFUSED, had(!0x30)], read, &[NOT_PERMITTED]),
+            (FILE, &[REFUSED, EACCES], read, &[UNREAD]),
+            (FILE, &[REFUSED, had(0x30), EROFS], off, &[STAYED]),
+            (FILE, &[REFUSED, i, DONE, EROFS, DONE], all, &[ATIME]),
+            (FILE, &[REFUSED, i, DONE, DONE, EACCES], all, &[FLAGS]),
+            (
+                FILE,
+                &[REFUSED, i, DONE, EROFS, EACCES],
+                all,
+                &[ATIME, FLAGS],
+            ),
+        ];
+        let mut t = Tally::default();
+        for (kind, answers, want, why) in cases {
+            assert_eq!(calls(Some(kind), answers, &mut t), want, "{why:?}");
+            assert_eq!(std::mem::take(&mut t.failed), why);
+        }
+        assert_eq!((t.back, t.unflagged, t.gone), (0, 0, 0));
+    }
+
+    /// Input that comes a piece a read, then fails.
+    struct Pieces<'a> {
+        left: &'a [&'a str],
+        log: &'a RefCell<Vec<String>>,
+    }
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.log.borrow_mut().push("read".into());
+            let Some((piece, rest)) = self.left.split_first() else {
+                return Err(io::Error::from_raw_os_error(5));
+            };
+            self.left = rest;
+            piece.as_bytes().read(buf)
+        }
+    }
+
+    /// Each record is dealt with before more is read, so a read that fails
+    /// costs only what was still to come, the record it cut short included.
+    #[test]
+    fn records_dealt_with_as_they_come() {
+        let log = RefCell::default();
+        let input = Pieces {
+            left: &["-2.5\t/a\0", "-2.5\t/b\0-2.5\t", "/c\0-2.5\t/cut"],
+            log: &log,
+        };
+        let mut sys = Fake {
+            kind: None,
+            answers: &[],
+            log: &log,
+        };
+        let e = put_back(BufReader::new(input), &mut sys).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(5));
         assert_eq!(
-            f.flag_sets,
-            vec![
-                ("/t/i".into(), 0x80000),
-                ("/t/i".into(), 0x80010),
-                ("/t/a".into(), 0),
-                ("/t/a".into(), 0x20),
+            log.take().join(", "),
+            "read, kind /a, read, kind /b, read, kind /c, read"
+        );
+    }
+
+    /// What isn't a record is told and takes no call, an empty one is passed
+    /// over, and the last needs no NUL.
+    #[test]
+    fn what_is_no_record_does_not_stop_it() {
+        let log = RefCell::default();
+        let mut sys = Fake {
+            kind: None,
+            answers: &[],
+            log: &log,
+        };
+        let input = b"\0junk\0\0-2.5\t/a\0x\t/t\xff\n\0-2.5\t\0-2.5\t/b";
+        let t = put_back(&input[..], &mut sys).unwrap();
+        assert_eq!(log.take(), ["kind /a", "kind /b"]);
+        assert_eq!((t.back, t.unflagged, t.gone), (0, 0, 2));
+        assert_eq!(
+            t.failed,
+            [
+                r"not a record of find's %A@\t%p: junk",
+                r"not a record of find's %A@\t%p: x\x09/t\xff\x0a",
+                r"not a record of find's %A@\t%p: -2.5\x09",
             ]
         );
     }
@@ -530,50 +626,193 @@ mod tests {
     /// symlink's own atime set to the nanosecond (the link's target kept),
     /// mtimes kept, a gone path skipped.
     ///
-    /// The tree is `Tree::hidden`: another reader of d meanwhile (the du -sk
-    /// that HoltTest2's gate:holt runs over its RAM directory every 0.2 s)
-    /// moved its atime between `put_back` and the check (relatime: the -2.5
-    /// set is older than its ctime).
+    /// The tree is `Tree::hidden`: another reader of d meanwhile (the du
+    /// -sk that `HoltTest2`'s gate:holt runs over its RAM directory every
+    /// 0.2 s) moved its atime between `put_back` and the check (relatime:
+    /// the -2.5 set is older than its ctime).
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn sets_atimes_exactly_on_a_tree() {
         use std::os::unix::fs::MetadataExt;
-        let d = crate::testutil::Tree::hidden("atimes-back");
-        let r = d.root();
-        std::fs::write(r.join("f"), "f").unwrap();
-        std::fs::create_dir(r.join("d")).unwrap();
-        std::os::unix::fs::symlink("f", r.join("l")).unwrap();
-        let m = |p: &str| std::fs::symlink_metadata(r.join(p)).unwrap();
-        let (fm, dm, lm) = (m("f").mtime_nsec(), m("d").mtime(), m("l").mtime());
-        let mut input = Vec::new();
-        for (t, p) in [
-            ("1000000000.1234567890", "f"),
-            ("-2.5000000000", "d"),
-            ("1234567890.0000000010", "l"),
-            ("5.0000000000", "gone"),
-        ] {
-            input.extend_from_slice(t.as_bytes());
-            input.push(b'\t');
-            input.extend_from_slice(r.join(p).as_os_str().as_bytes());
-            input.push(0);
+        use std::time::{Duration, SystemTime};
+        let tree = crate::testutil::Tree::hidden("atimes-back");
+        tree.file("/f", "f").dir("/d");
+        tree.symlink("/l", "f").symlink("/dangling", "none");
+        // An mtime of the past, lest one set to now pass for one kept.
+        let past = SystemTime::UNIX_EPOCH + Duration::new(1_100_000_000, 500);
+        for p in ["/f", "/d"] {
+            let f = std::fs::File::open(tree.p(p)).unwrap();
+            f.set_modified(past).unwrap();
         }
-        let t = put_back(&input[..], &mut Real).unwrap();
-        assert_eq!(
-            (t.back, t.gone, t.failed.len()),
-            (3, 1, 0),
-            "{:?}",
-            t.failed
-        );
-        assert_eq!(
-            (m("f").atime(), m("f").atime_nsec()),
-            (1_000_000_000, 123_456_789)
-        );
-        assert_eq!((m("d").atime(), m("d").atime_nsec()), (-2, 500_000_000));
-        assert_eq!((m("l").atime(), m("l").atime_nsec()), (1_234_567_890, 1));
-        assert_eq!(m("f").mtime_nsec(), fm);
-        assert_eq!(m("d").mtime(), dm);
-        assert_eq!(m("l").mtime(), lm);
-        // The link's own atime, not its target's: f kept its record's.
-        assert_ne!(m("l").atime(), m("f").atime());
+        let set = [
+            ("/f", "1000000000.1234567890", (1_000_000_000, 123_456_789)),
+            ("/d", "-2.5000000000", (-2, 500_000_000)),
+            ("/l", "1234567890.0000000010", (1_234_567_890, 1)),
+            ("/dangling", "5.0000000000", (5, 0)),
+        ];
+        let meta = |p| std::fs::symlink_metadata(tree.p(p)).unwrap();
+        let mtimes = || set.map(|(p, ..)| (meta(p).mtime(), meta(p).mtime_nsec()));
+        let before = mtimes();
+        let record = |p, atime: &str| {
+            let p = tree.p(p);
+            [atime.as_bytes(), b"\t", p.as_os_str().as_bytes(), b"\0"].concat()
+        };
+        let mut input = record("/gone", "5.0");
+        for (p, atime, _) in set {
+            input.extend(record(p, atime));
+        }
+        let t = put_back(&input[..], &mut super::Real).unwrap();
+        assert_eq!(t.failed, [""; 0]);
+        assert_eq!((t.back, t.unflagged, t.gone), (4, 0, 1));
+        // After all the sets, so the link's left f's as its record's.
+        for (p, _, atime) in set {
+            assert_eq!((meta(p).atime(), meta(p).atime_nsec()), atime, "{p}");
+        }
+        assert_eq!(mtimes(), before);
+    }
+
+    /// What `Real` finds at a path, a symlink not followed, and its errors.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn the_kernels_kinds_and_errors() {
+        use super::Real;
+        let tree = crate::testutil::Tree::new("atimes-back-kinds");
+        tree.file("/f", "f").dir("/d");
+        tree.symlink("/to-d", "d").symlink("/null", "/dev/null");
+        for (p, want) in [
+            ("/f", Some(Kind::FileOrDir)),
+            ("/d", Some(Kind::FileOrDir)),
+            ("/to-d", Some(Kind::Symlink)),
+            ("/null", Some(Kind::Symlink)),
+            ("/gone", None),
+        ] {
+            assert_eq!(Real.kind(&tree.p(p)), want, "{p}");
+        }
+        assert_eq!(Real.kind(Path::new("/dev/null")), Some(Kind::Special));
+
+        let gone = tree.p("/gone");
+        let none = "No such file or directory (os error 2)";
+        let at = Atime { sec: 1, nsec: 0 };
+        for (p, why) in [
+            (&*gone, none),
+            (Path::new("/f\0"), "Invalid argument (os error 22)"),
+        ] {
+            assert_eq!(Real.set_atime(p, at).unwrap_err().to_string(), why);
+        }
+        // Something else has taken the place of what lstat found: a device,
+        // or a symlink to one.
+        let changed = "changed while it was put back";
+        for (p, why) in [
+            (&*gone, none),
+            (Path::new("/dev/null"), changed),
+            (&tree.p("/null"), changed),
+        ] {
+            assert_eq!(Real.flags(p).unwrap_err().to_string(), why);
+            assert_eq!(Real.set_flags(p, 0).unwrap_err().to_string(), why);
+        }
+    }
+
+    /// `Real`'s flags are those of the file or directory at the path: nodump,
+    /// which takes no root, as `Kernel` sets and reads it.  Not where the file
+    /// system keeps no flags, or not this one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_kernels_flags() {
+        use super::super::unflag::{Flags as _, Kernel};
+        use super::Real;
+        const NODUMP: u32 = 0x40;
+        let tree = crate::testutil::Tree::new("atimes-back-flags");
+        tree.file("/f", "f").dir("/d");
+        for p in [tree.p("/f"), tree.p("/d")] {
+            let f = std::fs::File::open(&p).unwrap();
+            let Ok(Some(had)) = Kernel.get(&f) else {
+                continue;
+            };
+            if Kernel.set(&f, had ^ NODUMP).is_err() {
+                continue;
+            }
+            assert_eq!(Real.flags(&p).unwrap(), Kernel.get(&f).unwrap());
+            Real.set_flags(&p, had).unwrap();
+            assert_eq!(Kernel.get(&f).unwrap(), Some(had));
+        }
+    }
+
+    /// Everything `main` prints, where and in what order, and its exit status.
+    #[test]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn main_prints_and_exits() {
+        use std::fs::File;
+        // Set for the processes this starts: main's arguments there.
+        const CHILD: &str = "BKO_HOLT_TEST_ATIMES_BACK_MAIN";
+        // Before it, the test harness's own.
+        const MARK: &str = "=== atimes-back main ===\n";
+        if let Ok(args) = std::env::var(CHILD) {
+            let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+            print!("{MARK}");
+            eprint!("{MARK}");
+            std::process::exit(super::main(&args).into());
+        }
+        let tree = crate::testutil::Tree::new("atimes-back-main");
+        tree.file("/f", "").dir("/d").symlink("/l", "f");
+        let (_, module) = module_path!().split_once("::").unwrap();
+        // The paths in STDIN are from the tree.
+        let child = |args: &str, stdin: &str| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &format!("{module}::main_prints_and_exits")])
+                .args(["--nocapture", "--test-threads", "1"])
+                .env(CHILD, args)
+                .current_dir(tree.root())
+                .stdin(File::open(tree.p(stdin)).unwrap());
+            child
+        };
+        let own = |out: Vec<u8>| {
+            let out = String::from_utf8(out).unwrap();
+            out.rsplit_once(MARK).expect("no mark").1.to_string()
+        };
+
+        // Standard input a directory, which can't be read.
+        let usage = "usage: ... | bko-holt atimes-back  (comm -z -23's records of find -printf '%A@\\t%p\\0', on stdin)\n";
+        let unread = "bko-holt atimes-back: stdin: Is a directory (os error 21)\n";
+        for (args, status, stderr) in [("-h", 2, usage), ("", 1, unread)] {
+            let o = child(args, "/").output().unwrap();
+            assert_eq!(o.status.code(), Some(status), "{args}");
+            assert_eq!([own(o.stdout), own(o.stderr)], ["", stderr], "{args}");
+        }
+
+        // Twenty failures are shown, and the rest counted.
+        for failed in [0, 20, 21, 22] {
+            let mut input = ["f", "d", "l", "gone"]
+                .map(|p| format!("5.0\t{p}\0"))
+                .to_vec();
+            input.extend((1..=failed).map(|i| format!("junk {i}\0")));
+            let warning = |i| {
+                format!(
+                    "warning: bko-holt atimes-back: not a record of find's %A@\\t%p: junk {i}\n"
+                )
+            };
+            let mut stderr: Vec<String> = (1..=failed.min(20)).map(warning).collect();
+            if failed > 20 {
+                let more = failed - 20;
+                stderr.push(format!(
+                    "warning: bko-holt atimes-back: {more} more not put back\n"
+                ));
+            }
+            let stderr = stderr.concat();
+            let stdout = format!(
+                "atimes-back: 3 put back (0 immutable or append-only for the moment), 1 gone (skipped), {failed} failed\n"
+            );
+            tree.file("/in", input.concat());
+            let o = child("", "/in").output().unwrap();
+            assert_eq!(o.status.code(), Some(0));
+            assert_eq!([own(o.stdout), own(o.stderr)], [&*stdout, &*stderr]);
+            // Both into one file: the warnings come first.
+            let both = File::create(tree.p("/both")).unwrap();
+            let mut child = child("", "/in");
+            child.stdout(both.try_clone().unwrap()).stderr(both);
+            assert_eq!(child.status().unwrap().code(), Some(0));
+            let both = std::fs::read(tree.p("/both")).unwrap();
+            assert_eq!(own(both), stderr + &stdout);
+        }
     }
 }

@@ -257,24 +257,25 @@ impl Builder<'_> {
 
 impl Builder<'_> {
     /// The boot stage on Nitrux (docs/design/nitrux.md, "bko-holt support
-    /// (N3)").
+    /// (N3)").  D is `boot.nitrux`, as `of` gives it.
     pub(crate) fn nitrux_boot(&mut self, d: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.nitrux_problems(d);
-        let t = self.opts.target.clone();
+        let t = &self.opts.target;
         let mut out = vec![Cmd::note(format!(
             "refuses to start unless {t}/etc/fstab is the restored system's (its / matches the layout's)"
         ))];
         // /crypto_keyfile.bin's keyslots (or none, with kept headers): from
         // the rescue system, on the restored file; nothing runs in the tree.
-        out.extend(self.restored_key_files(&t));
-        out.push(self.atimes_cmd(&t, "if-missing"));
+        out.extend(self.restored_key_files(t));
+        out.push(self.atimes_cmd(t, "if-missing"));
         self.notes.push(KEPT.into());
         out.push(Cmd::note(KEPT));
-        if d.get("mode").and_then(Value::as_str) == Some("overlayroot") {
+        if d.get_str("mode") == Some("overlayroot") {
             self.notes.push(crate::nitrux::ROOT_NOTE.into());
         }
         out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, d)])
+            Cmd::new(&["sh", "-c", &check_script(t, d)])
                 .why("the kernel and initramfs of each GRUB entry are on the restored /, grub.cfg starts the root by the UUIDs the restore kept, GRUB is on the ESP")
                 .warns(),
         );
@@ -282,10 +283,10 @@ impl Builder<'_> {
             out.extend(self.efi_entries());
         }
         out.push(
-            log_copy(&t, &format!("{t}/var/log/bko-holt"))
+            log_copy(t, &format!("{t}/var/log/bko-holt"))
                 .why("this restore's log, on the restored system"),
         );
-        out.extend(self.boot_tail(&t));
+        out.extend(self.boot_tail(t));
         out
     }
 }

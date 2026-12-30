@@ -333,6 +333,7 @@ pub fn api_doc() -> String {
 /// A step's kind in the documents: run, write (a file load writes), check
 /// (a read-back load makes in-process), note.
 pub(crate) fn kind(c: &Cmd) -> &'static str {
+    // autorewritten
     if c.check.is_some() {
         "check"
     } else if c.write.is_some() {
@@ -351,265 +352,231 @@ pub(crate) fn env_of(c: &Cmd) -> Value {
     if kind(c) != "run" {
         return Value::Arr(Vec::new());
     }
-    let mut v = vec![Value::from(vec!["LC_ALL".to_string(), "C".to_string()])];
-    v.extend(
-        c.env
-            .iter()
-            .map(|(k, x)| Value::from(vec![k.clone(), x.clone()])),
-    );
-    Value::Arr(v)
+    let mut env = vec![vec!["LC_ALL", "C"]];
+    env.extend(c.env.iter().map(|(name, value)| vec![name.as_str(), value]));
+    env.into()
+}
+
+/// The device step C reads back, for a check.
+fn checked_dev(c: &Cmd) -> Option<&str> {
+    c.check.as_ref().map(|(dev, _)| dev.as_str())
+}
+
+/// The SHA-256 of a step's input: a command's standard input, or the text of
+/// a file load writes.
+fn stdin_sha256(c: &Cmd) -> Option<String> {
+    let stdin = c.stdin.as_deref()?;
+    Some(crate::bytes::sha256_hex(stdin.as_bytes()))
 }
 
 /// A step as the plan document's `stages` carry it.  A private write's
 /// text is never in it: its size and SHA-256 stand for it.
 fn cmd_json(c: &Cmd) -> Value {
-    let stdin = c.stdin.as_deref();
-    let shown = c.shown_stdin().filter(|_| !c.private);
+    // autorewritten
+    let stdin = if c.private { None } else { c.shown_stdin() };
     Obj::new()
         .set("kind", kind(c))
         .set("argv", c.shown_argv())
         .set("env", env_of(c))
-        .set("why", c.why.clone())
-        .set("path", c.write.clone())
-        .set("dev", c.check.as_ref().map(|(d, _)| d.clone()))
-        .set("stdin", shown)
-        .set("stdin_bytes", stdin.map(str::len))
-        .set(
-            "stdin_sha256",
-            stdin.map(|t| crate::bytes::sha256_hex(t.as_bytes())),
-        )
+        .set("why", c.why.as_deref())
+        .set("path", c.write.as_deref())
+        .set("dev", checked_dev(c))
+        .set("stdin", stdin)
+        .set("stdin_bytes", c.stdin.as_deref().map(str::len))
+        .set("stdin_sha256", stdin_sha256(c))
         .set("private", c.private)
         .set("archiver", c.archiver)
         .build()
 }
 
-/// What the kernel says of target T, as the partition record names it
-/// (`target::table_record_text)`: its serial and WWID from sysfs, empty when
-/// its driver gives none.  Off Linux, the scan's.
-fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
-    if crate::other::Family::current().is_some() {
-        return (
-            t.b.serial.clone().unwrap_or_default(),
-            t.b.wwid.clone().unwrap_or_default(),
-        );
-    }
-    let attr = |a: &str| {
-        sys.read_trim(&format!("/sys/block/{}/device/{a}", t.b.name))
-            .unwrap_or_default()
-    };
-    (attr("serial"), attr("wwid"))
-}
-
 /// The plan's hash (J20): SHA-256 over a canonical form of what the run
-/// would do and to what: each stage's steps (kind, argv, environment, path,
-/// device, and their input's SHA-256), and each target's node, by-id link,
-/// size, kernel serial and WWID.  Not over the time, the text, the notes or
-/// the candidates; and not over whether the backup has a raw image's SHA-256
-/// beside it (`planned_argv`), which a stage after restore, alone, doesn't
-/// look for, nor over where a kept LUKS2 header's file is (`planned_argv`
-/// again: the SHA-256 the dump kept stands for it), so a plan has the same
-/// hash on every run of it.
+/// would do (`hashed_step`) and to what (`hashed_target`).  Not over the
+/// time, the text, the notes or the candidates.  A plan has the same hash on
+/// every run of it.
 pub fn plan_sha256(
     built: &super::commands::Built,
     mapping: &Mapping,
     system: &System,
     sys: &Sys,
 ) -> String {
-    let stages: Vec<Value> = built
+    // autorewritten
+    let stages: Vec<Obj> = built
         .stages
         .iter()
-        .map(|(st, cmds)| {
-            let cmds: Vec<Value> = cmds
-                .iter()
-                .map(|c| {
-                    Obj::new()
-                        .set("kind", kind(c))
-                        .set("argv", c.planned_argv.as_ref().unwrap_or(&c.argv).clone())
-                        .set("env", env_of(c))
-                        .set("path", c.write.clone())
-                        .set("dev", c.check.as_ref().map(|(d, _)| d.clone()))
-                        .set(
-                            "stdin_sha256",
-                            c.stdin
-                                .as_deref()
-                                .map(|t| crate::bytes::sha256_hex(t.as_bytes())),
-                        )
-                        .build()
-                })
-                .collect();
+        .map(|(stage, cmds)| {
             Obj::new()
-                .set("stage", st.name())
-                .set("commands", cmds)
-                .build()
+                .set("stage", stage.name())
+                .set("commands", cmds.iter().map(hashed_step).collect::<Vec<_>>())
         })
         .collect();
-    let targets: Vec<Value> = mapping
+    let targets: Vec<Obj> = mapping
         .pairs
         .iter()
-        .filter_map(|(src, tgt)| {
-            let t = system.disk(tgt)?;
-            let (serial, wwid) = kernel_identity(sys, t);
-            Some(
-                Obj::new()
-                    .set("source", src)
-                    .set("node", tgt)
-                    .set("by_id", target::by_id(t))
-                    .set("size_bytes", t.b.size_bytes)
-                    .set("serial", serial)
-                    .set("wwid", wwid)
-                    .build(),
-            )
-        })
+        .filter_map(|(source, node)| Some(hashed_target(source, system.disk(node)?, sys)))
         .collect();
-    crate::bytes::sha256_hex(
-        Obj::new()
-            .set("stages", stages)
-            .set("targets", targets)
-            .build()
-            .compact()
-            .as_bytes(),
-    )
+    let plan = Obj::new().set("stages", stages).set("targets", targets);
+    crate::bytes::sha256_hex(plan.build().compact().as_bytes())
+}
+
+/// What `plan_sha256` takes of step C.  Its argv is `planned_argv` where it
+/// has one, without what may differ between runs of one plan.  That is
+/// whether the backup has a raw image's SHA-256 beside it, which a stage
+/// after restore, alone, doesn't look for.  And it is where a kept LUKS2
+/// header's file is: the SHA-256 the dump kept stands for it.
+fn hashed_step(c: &Cmd) -> Obj {
+    Obj::new()
+        .set("kind", kind(c))
+        .set("argv", c.planned_argv.as_ref().unwrap_or(&c.argv).clone())
+        .set("env", env_of(c))
+        .set("path", c.write.as_deref())
+        .set("dev", checked_dev(c))
+        .set("stdin_sha256", stdin_sha256(c))
+}
+
+/// What `plan_sha256` takes of target T, which source disk SOURCE goes to.
+fn hashed_target(source: &str, t: &TargetDisk, sys: &Sys) -> Obj {
+    let (serial, wwid) = kernel_identity(sys, t);
+    Obj::new()
+        .set("source", source)
+        .set("node", t.b.name.as_str())
+        .set("by_id", target::by_id(t))
+        .set("size_bytes", t.b.size_bytes)
+        .set("serial", serial)
+        .set("wwid", wwid)
+}
+
+/// What the kernel says target T is, for `plan_sha256`: the serial and the
+/// WWID its driver gives in sysfs (NAME/device), empty where it gives none.
+/// Off Linux, the scan's.  `target::kernel_identity`, which the partition
+/// record goes by, takes NAME/serial and NAME/wwid (a virtio disk's) where
+/// the driver gives none, and no serial on OpenBSD and NetBSD.
+fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
+    // autorewritten
+    if crate::other::Family::current().is_some() {
+        let or_empty = |id: &Option<String>| id.clone().unwrap_or_default();
+        return (or_empty(&t.b.serial), or_empty(&t.b.wwid));
+    }
+    let attr = |name: &str| {
+        sys.read_trim(&format!("/sys/block/{}/device/{name}", t.b.name))
+            .unwrap_or_default()
+    };
+    (attr("serial"), attr("wwid"))
 }
 
 /// What a disk here is, as the plan's targets and candidates both say it.
 fn disk_json(t: &TargetDisk) -> Obj {
-    let mut o = Obj::new()
+    // autorewritten
+    Obj::new()
         .set("node", t.b.name.as_str())
         .set("path", t.path())
         .set("by_id", target::by_id(t))
         .set("size_bytes", t.b.size_bytes)
-        .set("model", t.b.model.clone())
-        .set("serial", t.b.serial.clone())
-        .set("wwid", t.b.wwid.clone())
+        .set("model", t.b.model.as_deref())
+        .set("serial", t.b.serial.as_deref())
+        .set("wwid", t.b.wwid.as_deref())
         .set("sector", t.b.logical_block_size.max(512))
         .set("transport", t.b.transport())
-        .set("removable", t.b.removable);
-    o.put_some("unread", t.unread.clone());
-    o
+        .set("removable", t.b.removable)
+        .set_some("unread", t.unread.as_deref())
 }
 
-/// This machine (`here`): its DMI UUID as the dump reads it, how it booted,
-/// whether UEFI variables can be written here.
 /// How this machine booted: uefi, bios, or None where it can't be told.
 pub(crate) fn boot_mode_here(sys: &Sys) -> Option<&'static str> {
+    // autorewritten
     use crate::other::Family;
-    let bootmethod =
-        |out: Option<String>| match out.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("uefi") => Some("uefi"),
-            Some("bios") => Some("bios"),
-            _ => None,
-        };
-    match Family::current() {
-        None => Some(if sys.exists("/sys/firmware/efi") {
-            "uefi"
-        } else {
-            "bios"
-        }),
+    let uefi = match Family::current() {
+        None => sys.exists("/sys/firmware/efi"),
         Some(Family::FreeBsd | Family::NetBsd) => {
-            bootmethod(sys.run("sysctl", &["-n", "machdep.bootmethod"]))
+            let method = sys.run("sysctl", &["-n", "machdep.bootmethod"])?;
+            match method.trim().to_ascii_lowercase().as_str() {
+                "uefi" => true,
+                "bios" => false,
+                _ => return None,
+            }
         }
-        Some(Family::OpenBsd) => sys.run("dmesg", &[]).map(|t| {
-            if t.contains("efi0 at ") {
-                "uefi"
-            } else {
-                "bios"
-            }
-        }),
-        Some(Family::Illumos) => sys.run("prtconf", &["-v"]).map(|t| {
-            if t.contains("efi-systab") {
-                "uefi"
-            } else {
-                "bios"
-            }
-        }),
-        _ => None,
-    }
+        Some(Family::OpenBsd) => sys.run("dmesg", &[])?.contains("efi0 at "),
+        Some(Family::Illumos) => sys.run("prtconf", &["-v"])?.contains("efi-systab"),
+        Some(_) => return None,
+    };
+    Some(if uefi { "uefi" } else { "bios" })
 }
 
 /// Whether UEFI variables can be written here (the plan's `here.efivars`,
 /// and a failed efibootmgr's or grub-install's `efi_vars`).
 pub(crate) fn efivars_here(sys: &Sys) -> Option<bool> {
+    // autorewritten
     use crate::other::Family;
-    let boot_mode = boot_mode_here(sys);
+    let uefi = boot_mode_here(sys).map(|mode| mode == "uefi");
     match Family::current() {
         None => {
-            let mounts = sys
-                .read("/proc/self/mountinfo")
-                .map(|t| crate::mounts::parse_mountinfo(&t))
-                .unwrap_or_default();
-            match mounts.iter().find(|m| m.fstype == "efivarfs") {
-                Some(m) => Some(m.options.split(',').any(|o| o == "rw")),
-                None => Some(
-                    boot_mode == Some("uefi") && !sys.list("/sys/firmware/efi/efivars").is_empty(),
-                ),
-            }
+            let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
+            let mounts = crate::mounts::parse_mountinfo(&mountinfo);
+            Some(match mounts.iter().find(|m| m.fstype == "efivarfs") {
+                Some(m) => m.options.split(',').any(|o| o == "rw"),
+                None => uefi == Some(true) && !sys.list("/sys/firmware/efi/efivars").is_empty(),
+            })
         }
         // FreeBSD's efibootmgr writes them through the kernel's EFI runtime.
-        Some(Family::FreeBsd) => boot_mode.map(|m| m == "uefi"),
+        Some(Family::FreeBsd) => uefi,
         // load writes none elsewhere.
         Some(_) => Some(false),
     }
 }
 
+/// This machine (`here`): its DMI UUID as the dump reads it, how it booted,
+/// whether UEFI variables can be written here, and whether it is the source
+/// (by that UUID).
 fn here_json(layout: &Layout, sys: &Sys) -> Value {
-    let fam = crate::other::Family::current();
-    let dmi = if fam.is_none() {
-        sys.read_trim("/sys/class/dmi/id/product_uuid")
-    } else {
-        None
+    // autorewritten
+    let dmi_uuid = match crate::other::Family::current() {
+        None => sys.read_trim("/sys/class/dmi/id/product_uuid"),
+        Some(_) => None,
     };
-    let boot_mode = boot_mode_here(sys);
-    let efivars = efivars_here(sys);
-    let src = layout.str_at(&["host", "dmi", "product_uuid"]);
-    let same = matches!((src, dmi.as_deref()), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+    let same_machine = layout
+        .str_at(&["host", "dmi", "product_uuid"])
+        .zip(dmi_uuid.as_deref())
+        .is_some_and(|(source, here)| source.eq_ignore_ascii_case(here));
     Obj::new()
-        .set("dmi_uuid", dmi.clone())
-        .set("boot_mode", boot_mode)
-        .set("efivars", efivars)
+        .set("dmi_uuid", dmi_uuid)
+        .set("boot_mode", boot_mode_here(sys))
+        .set("efivars", efivars_here(sys))
         .set("arch", std::env::consts::ARCH)
         .set("privileged", sys.privileged)
-        .set("same_machine", same)
+        .set("same_machine", same_machine)
         .build()
 }
 
 /// The source, from the dump (`source`).
 fn source_json(layout: &Layout) -> Value {
-    let v = &layout.v;
-    let family = crate::other::Family::of_layout(v).map_or("linux", |f| f.name());
-    let boot_mode = match layout
-        .str_at(&["firmware", "mode"])
-        .or(layout.str_at(&["boot", "loader", "firmware"]))
-    {
+    // autorewritten
+    let either = |a: &[&str], b: &[&str]| layout.str_at(a).or_else(|| layout.str_at(b));
+    let os = Obj::new()
+        .set("id", layout.str_at(&["os", "id"]))
+        .set("version_id", layout.str_at(&["os", "version_id"]))
+        .set("name", layout.os_name());
+    let family = crate::other::Family::of_layout(&layout.v).map_or("linux", |f| f.name());
+    let boot_mode = match either(&["firmware", "mode"], &["boot", "loader", "firmware"]) {
         Some("unknown") => "unknown",
         _ if layout.uefi() => "uefi",
         _ => "bios",
     };
-    let arch = layout
-        .str_at(&["os", "machine"])
-        .or(layout.str_at(&["os", "architecture"]));
     Obj::new()
         .set("hostname", layout.str_at(&["host", "hostname"]))
-        .set(
-            "os",
-            Obj::new()
-                .set("id", layout.str_at(&["os", "id"]))
-                .set("version_id", layout.str_at(&["os", "version_id"]))
-                .set("name", layout.os_name()),
-        )
+        .set("os", os)
         .set("family", family)
-        .set("arch", arch)
+        .set("arch", either(&["os", "machine"], &["os", "architecture"]))
         .set("boot_mode", boot_mode)
         .set("loader", layout.str_at(&["boot", "loader", "name"]))
         .set("generated", layout.str_at(&["generated"]))
         .set("dmi_uuid", layout.str_at(&["host", "dmi", "product_uuid"]))
-        .set("reformat_possible", reformat_possible(v))
+        .set("reformat_possible", reformat_possible(&layout.v))
         .build()
 }
 
 /// Whether --reformat is built for this source at all: not off Linux, not
 /// for ostree, `ABRoot`, KDE Linux, `SteamOS`, NixOS or Guix (their own
-/// tools write what names their filesystems).  A layout --reformat edited
-/// already is one it is.
+/// tools write what names their filesystems).  A layout that --reformat has
+/// edited is one it is built for.
 fn reformat_possible(v: &Value) -> bool {
     if v.get("load_reformat").is_some() {
         return true;

@@ -1284,7 +1284,9 @@ restored system.
 `close` takes what is already closed as closed, so it can run again, and
 after a stop or a failure in an earlier stage (bko-rescue's Start again runs
 `--only close` first): with nothing mounted at the target itself it runs
-`bko-holt umount-tree` there instead of `umount --recursive`, and each
+`bko-holt umount-tree` there instead of `umount --recursive` (umount-tree
+first follows the links and `..` on the target's path, which mountinfo has
+without them; until 2026-12-30 it found nothing mounted there), and each
 closer asks first whether its pool is imported (`zpool list`), its mapping
 open (`cryptsetup status`), its group there (`vgs`) or its array's node
 there, and says so and goes on when it isn't.  What is there and won't let

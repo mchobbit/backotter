@@ -8,10 +8,81 @@
 //! under T/run/mnt (load/snapcore.rs).  Any other tree is so when close runs
 //! again, or after a stop before the mount stage: there may be nothing under T
 //! either then, and that is success.
+//!
+//! mountinfo has each path without `//`, `.`, `..` or symbolic links, so T is
+//! made one like that first (`leads_to`): compared as it was given, `/mnt//x`
+//! or a link to the tree had "nothing mounted", with all of it still there.
 
 use crate::mounts::{Mount, parse_mountinfo};
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+/// The most symbolic links followed for T, so a loop ends: Linux's own limit.
+const MAX_LINKS: u32 = 40;
+
+/// Where the absolute path T leads, as mountinfo names it.  A link at its end
+/// is followed too: umount does, and what it leads to is what T names.
+/// `READ_LINK` is `std::fs::read_link`, which a mount whose server is gone
+/// can answer as well.
+///
+/// From the first part that can't be looked at the rest stays as it's written.
+/// It may be gone, and then nothing is mounted there; or dead, and then what
+/// mountinfo has there is to come off all the same.
+///
+/// # Errors
+///
+/// When it can't be told: a `..` after such a part or after a file, or too
+/// many links.  And when T leads to /.  (A T that is / or not absolute is
+/// given back as it is, for `run` to refuse.)
+fn leads_to(
+    t: &str,
+    read_link: impl Fn(&Path) -> std::io::Result<PathBuf>,
+) -> Result<String, String> {
+    if !t.starts_with('/') || t.trim_matches('/').is_empty() {
+        return Ok(t.to_string());
+    }
+    // `/` is a part too: it leads back to the root.
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev().filter(|c| *c != Component::CurDir);
+        parts.map(|c| c.as_os_str().to_owned()).collect()
+    };
+    // The parts still to follow, the next one last.
+    let mut todo = parts(Path::new(t));
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    let mut unseen = None;
+    while let Some(part) = todo.pop() {
+        let up = part == "..";
+        let here = at.join(part);
+        if unseen.is_none() {
+            match read_link(&here) {
+                Ok(to) if links < MAX_LINKS => {
+                    links += 1;
+                    todo.extend(parts(&to));
+                    continue;
+                }
+                Ok(_) => return Err(format!("{t} has too many symbolic links")),
+                // EINVAL: it's there, and no link.
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(e) => unseen = Some(format!("{}: {e}", here.display())),
+            }
+        }
+        match &unseen {
+            Some(why) if up => return Err(format!("where {t} leads isn't known: {why}")),
+            None if up => {
+                at.pop();
+            }
+            _ => at = here,
+        }
+    }
+    if at == Path::new("/") {
+        return Err(format!("{t} leads to /, which isn't unmounted"));
+    }
+    // (As `parse_mountinfo` has a name that isn't UTF-8.)
+    Ok(at.to_string_lossy().into_owned())
+}
 
 /// Those of MOUNTS at or under T, in the order they come off: the deepest in
 /// the tree of mounts first, so each before the mount it's on, and of two
@@ -42,10 +113,10 @@ pub fn order<'a>(mounts: &'a [Mount], t: &str) -> Vec<&'a Mount> {
     found
 }
 
-/// Unmounts what's at or under T, and gives back the paths in the order they
-/// were unmounted.  READ gives mountinfo's text, UMOUNT unmounts what is at a
-/// path.  The mounts are read again before each umount, as the one before may
-/// have taken others with it (propagation).
+/// Unmounts what's at or under T, a path as mountinfo has it, and gives back
+/// the paths in the order they were unmounted.  READ gives mountinfo's text,
+/// UMOUNT unmounts what is at a path.  The mounts are read again before each
+/// umount, as the one before may have taken others with it (propagation).
 ///
 /// # Errors
 ///
@@ -92,7 +163,9 @@ pub fn main(args: &[String]) -> u8 {
         eprintln!("usage: bko-holt umount-tree TARGET");
         return 2;
     };
-    match run(t, mountinfo, umount) {
+    // Once, before the first umount: after it a path may lead elsewhere.
+    let at = leads_to(t, |p| std::fs::read_link(p));
+    match at.and_then(|at| run(&at, mountinfo, umount)) {
         Ok(done) => {
             if done.is_empty() {
                 println!("umount-tree: nothing is mounted at or under {t}");
@@ -109,7 +182,7 @@ pub fn main(args: &[String]) -> u8 {
 /// The text of this process's mountinfo.
 fn mountinfo() -> Result<String, String> {
     const MOUNTINFO: &str = "/proc/self/mountinfo";
-    crate::bytes::read_to_string_bounded(std::path::Path::new(MOUNTINFO), 16 << 20)
+    crate::bytes::read_to_string_bounded(Path::new(MOUNTINFO), 16 << 20)
         .map_err(|e| format!("{MOUNTINFO}: {e}"))
 }
 
@@ -135,9 +208,10 @@ fn umount(p: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{order, run};
+    use super::{leads_to, order, run};
     use crate::mounts::parse_mountinfo;
     use std::cell::RefCell;
+    use std::io::{Error, ErrorKind};
 
     /// A mount: its ID, its parent's and where it is.
     type Row = (u32, u32, &'static str);
@@ -292,6 +366,77 @@ mod tests {
         }
     }
 
+    /// What `leads_to` gives for T, where these are directories, a file, links,
+    /// and mounts whose server is gone.
+    fn led(t: &str) -> Result<String, String> {
+        leads_to(t, |path| {
+            let path = path.to_str().unwrap();
+            if let Some(dir) = path.strip_suffix("/file/..") {
+                return Err(Error::new(ErrorKind::NotADirectory, format!("{dir}: no")));
+            }
+            match path.strip_suffix("/..").unwrap_or(path) {
+                "/" | "" | "/mnt" | "/mnt/t" | "/mnt/t/a" | "/mnt/a b" | "/mnt/file" => {
+                    Err(ErrorKind::InvalidInput.into())
+                }
+                "/mnt/dead" | "/mnt/dead/x" => Err(ErrorKind::NotConnected.into()),
+                "/mnt/stale" => Err(ErrorKind::StaleNetworkFileHandle.into()),
+                "/mnt/link" => Ok("t".into()),
+                "/mnt/t/up" => Ok("../../mnt/./t//a/".into()),
+                "/mnt/abs" => Ok("/mnt/link/a".into()),
+                "/mnt/todead" => Ok("dead".into()),
+                "/mnt/togone" => Ok("/mnt/gone/y".into()),
+                "/mnt/top" => Ok("/".into()),
+                "/mnt/loop" => Ok("loop".into()),
+                _ => Err(ErrorKind::NotFound.into()),
+            }
+        })
+    }
+
+    #[test]
+    fn where_a_target_leads() {
+        for (t, at) in [
+            ("/mnt/t", "/mnt/t"),
+            ("//mnt/./t//", "/mnt/t"),
+            ("/mnt/t/..", "/mnt"),
+            ("/../mnt/t/a/../../t", "/mnt/t"),
+            ("/mnt/a b", "/mnt/a b"),
+            ("/mnt/link", "/mnt/t"),
+            ("/mnt/link/", "/mnt/t"),
+            // `..` is what is above the link's directory, not above the link.
+            ("/mnt/abs/..", "/mnt/t"),
+            ("/mnt/t/up", "/mnt/t/a"),
+            ("/mnt/top/mnt/t", "/mnt/t"),
+            // Not there, or below a file.
+            ("/mnt/gone//x/.", "/mnt/gone/x"),
+            ("/mnt/togone", "/mnt/gone/y"),
+            ("/mnt/file/x", "/mnt/file/x"),
+            // Dead, and to be unmounted all the same.
+            ("/mnt/dead/", "/mnt/dead"),
+            ("/mnt/todead//x", "/mnt/dead/x"),
+            ("/mnt/stale/y", "/mnt/stale/y"),
+            // `run` refuses these.
+            ("/", "/"),
+            ("//", "//"),
+            ("", ""),
+            ("mnt/t", "mnt/t"),
+        ] {
+            assert_eq!(led(t), Ok(at.into()), "{t}");
+        }
+        for (t, why) in [
+            ("/mnt/gone/../t", " leads isn't known: /mnt/gone: "),
+            ("/mnt/link/gone/x/..", " leads isn't known: /mnt/t/gone: "),
+            ("/mnt/dead/../t", " leads isn't known: /mnt/dead: "),
+            ("/mnt/file/../t", " leads isn't known: /mnt/file/..: "),
+            ("/mnt/loop", "/mnt/loop has too many symbolic links"),
+            ("/mnt/top", "/mnt/top leads to /, which isn't unmounted"),
+            ("/mnt/..", "/mnt/.. leads to /, which isn't unmounted"),
+            ("/.", "/. leads to /, which isn't unmounted"),
+        ] {
+            let e = led(t).unwrap_err();
+            assert!(e.contains(why) && e.contains(t), "{t}: {e}");
+        }
+    }
+
     /// `main` in a process of its own, whose /proc/self/mountinfo is a file and
     /// whose PATH holds no program but a stand-in for umount.  It has its own
     /// mount namespace too: nothing it does could unmount anything outside.
@@ -381,6 +526,62 @@ printf %s "$left" >"$LIST"
             let usage = "usage: bko-holt umount-tree TARGET\n";
             check(&[], &other, Some(WORKS), (2, "", usage));
             check(&["/t2", "/t2"], &other, Some(WORKS), (2, "", usage));
+        }
+
+        /// Mountinfo has the path without links: T said "nothing is mounted"
+        /// where it was written in another way.
+        #[test]
+        fn a_target_written_in_another_way() {
+            let dir = TempDir::new("umount-tree-at");
+            let real = dir.path().canonicalize().unwrap();
+            std::fs::create_dir_all(real.join("tree/a")).unwrap();
+            std::fs::create_dir(real.join("other")).unwrap();
+            for (to, link) in [
+                ("tree", "link"),
+                ("../other/../link", "other/up"),
+                ("/", "top"),
+            ] {
+                std::os::unix::fs::symlink(to, real.join(link)).unwrap();
+            }
+            std::os::unix::fs::symlink(&real, real.join("abs")).unwrap();
+            let real = real.to_str().unwrap();
+            let line =
+                |id: u32, at: &str| format!("{id} 22 0:9 / {real}/{at} rw - tmpfs tmpfs rw\n");
+            let mounts = &[line(31, "other"), line(30, "tree/a")].concat();
+            let said = format!("umount {real}/tree/a\n(1: {real}/tree/a, LC_ALL=C)\n");
+            for t in [
+                "/tree",
+                "//tree/",
+                "/./tree/.",
+                "/other/../tree",
+                "/link",
+                "/link/",
+                "/other/up",
+                "/abs/link/a",
+                "/tree/a/..",
+            ] {
+                check(
+                    &[&format!("{real}{t}")],
+                    mounts,
+                    Some(WORKS),
+                    (0, &said, ""),
+                );
+            }
+            // What isn't there has nothing on it.
+            for t in ["/gone", "/gone/x", "/link/gone"] {
+                let t = format!("{real}{t}");
+                let nothing = format!("umount-tree: nothing is mounted at or under {t}\n");
+                check(&[&t], mounts, Some(WORKS), (0, &nothing, ""));
+            }
+            // Where it leads can't be told, or it's all there is.
+            let gone = format!("{real}/gone/../tree");
+            let why = format!(
+                "bko-holt umount-tree: where {gone} leads isn't known: {real}/gone: No such file or directory (os error 2)\n"
+            );
+            check(&[&gone], mounts, Some(WORKS), (1, "", &why));
+            let top = format!("{real}/top");
+            let why = format!("bko-holt umount-tree: {top} leads to /, which isn't unmounted\n");
+            check(&[&top], mounts, Some(WORKS), (1, "", &why));
         }
 
         #[test]

@@ -64,14 +64,6 @@ impl Default for Places {
     }
 }
 
-/// Whether DIR holds an installed bundle, or a part of one.
-fn there(dir: &Path) -> bool {
-    [BACKUP, HOLT, RUSTIC, SUMS].iter().any(|n| {
-        !matches!(std::fs::symlink_metadata(dir.join(n)), Err(e)
-            if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
-    })
-}
-
 /// The folder beside DIR that a new bundle is written in.  The two then
 /// change places, so it holds the earlier bundle until that is removed.
 pub fn beside(dir: &Path) -> Option<PathBuf> {
@@ -87,6 +79,19 @@ fn resolved(dir: &Path) -> Option<PathBuf> {
     }
     let parent = std::fs::canonicalize(dir.parent()?).ok()?;
     Some(parent.join(dir.file_name()?))
+}
+
+/// Whether DIR holds a bundle, or a part of one.  An empty folder that a
+/// package left is none.
+fn holds_bundle(dir: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let present = |name| match std::fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => true,
+        // (NotADirectory: DIR is a file.  Any other error doesn't show that
+        // it is missing.)
+        Err(e) => !matches!(e.kind(), NotFound | NotADirectory),
+    };
+    [BACKUP, HOLT, RUSTIC, SUMS].into_iter().any(present)
 }
 
 fn refused(code: &'static str, text: String) -> Stop {
@@ -122,23 +127,25 @@ impl Places {
         }
     }
 
-    /// The bundle's folder for every command but setup, run as EXE, and
-    /// whether EXE is that bundle's own.  With none installed, the
-    /// tarball's: its check then says what to do.
+    /// The folder of the bundle that a command run as EXE uses (any but
+    /// `setup` and `install`), and whether EXE is that bundle's own.  With
+    /// none installed, the tarball's: the check of the bundle there then says
+    /// what to do.
     ///
     /// # Errors
     ///
     /// Exit 3: EXE is in neither folder, and both hold a bundle.
     pub fn for_command(&self, exe: &Path) -> Result<(PathBuf, bool), Stop> {
-        if let Some(k) = self.kind_of(exe) {
-            return Ok((self.folder(k).to_path_buf(), true));
+        // autorewritten
+        if let Some(kind) = self.kind_of(exe) {
+            return Ok((self.folder(kind).to_path_buf(), true));
         }
         // DECISION(bundle-from-elsewhere): a bko-backup that isn't an installed one uses the
         // one installed bundle, and says so when it is another version's; with two
         // installed it is refused.
         // Alternative: refuse it always (a build under test then needs an install).
         // Default, not asked.
-        match (there(&self.local), there(&self.package)) {
+        match (holds_bundle(&self.local), holds_bundle(&self.package)) {
             (true, true) => Err(refused(
                 "two_bundles",
                 format!(
@@ -149,57 +156,73 @@ impl Places {
                 ),
             )),
             (false, true) => Ok((self.package.clone(), false)),
-            _ => Ok((self.local.clone(), false)),
+            (_, false) => Ok((self.local.clone(), false)),
         }
     }
 
-    /// Whose bundle setup, run as EXE, sets up.
+    /// Whose bundle setup, run as EXE, sets up: the package's when EXE is
+    /// the package's own, else the tarball's.
     ///
     /// # Errors
     ///
     /// Exit 3: both folders hold a bundle; or EXE isn't the package's, and
     /// the package's is there.
     pub fn for_setup(&self, exe: &Path) -> Result<Kind, Stop> {
+        // autorewritten
         let kind = self.kind_of(exe).unwrap_or(Kind::Local);
-        let (local, package) = (self.local.display(), self.package.display());
-        if !there(&self.package) {
+        if !holds_bundle(&self.package) {
             return Ok(kind);
         }
         // DECISION(one-bundle): setup takes neither when both are installed, nor adds the
         // second; the message says how to keep either. Alternative: remove the other one.
         // User, 2026-12-28.
-        if there(&self.local) {
-            return Err(refused(
-                "two_bundles",
-                format!(
-                    "BackOtter is installed twice: a tarball's in {local}, a package's in {package}. Keep one. \
-                     The package's: remove {local} and the links {SBIN}/{BACKUP} and {BIN}/{GET}, then run `{package}/{BACKUP} setup`. \
-                     The tarball's: remove the package with the system's package manager, then run setup again. \
-                     Setup keeps the settings, and has the daily runs start the one kept"
-                ),
-            ));
+        if holds_bundle(&self.local) {
+            return Err(self.installed_twice());
         }
-        if kind == Kind::Local {
-            return Err(refused(
-                "package_installed",
-                format!(
-                    "BackOtter's package is installed, in {package}: this would add a second one in {local}. \
-                     Run `{package}/{BACKUP} setup`, or remove the package first"
-                ),
-            ));
+        match kind {
+            Kind::Package => Ok(kind),
+            Kind::Local => Err(self.would_be_second()),
         }
-        Ok(kind)
     }
 
-    /// Whether `install`, run as EXE, may put its bundle in the tarball's
-    /// folder, and whether that is the first one there.  SWITCH: the
-    /// package's bundle may be there too.
+    /// Setup's refusal with both installed.
+    fn installed_twice(&self) -> Stop {
+        // autorewritten
+        let (local, package) = (self.local.display(), self.package.display());
+        refused(
+            "two_bundles",
+            format!(
+                "BackOtter is installed twice: a tarball's in {local}, a package's in {package}. Keep one. \
+                 The package's: remove {local} and the links {SBIN}/{BACKUP} and {BIN}/{GET}, then run `{package}/{BACKUP} setup`. \
+                 The tarball's: remove the package with the system's package manager, then run setup again. \
+                 Setup keeps the settings, and has the daily runs start the one kept"
+            ),
+        )
+    }
+
+    /// Setup's refusal to add the tarball's to the package's.
+    fn would_be_second(&self) -> Stop {
+        // autorewritten
+        let (local, package) = (self.local.display(), self.package.display());
+        refused(
+            "package_installed",
+            format!(
+                "BackOtter's package is installed, in {package}: this would add a second one in {local}. \
+                 Run `{package}/{BACKUP} setup`, or remove the package first"
+            ),
+        )
+    }
+
+    /// Refuses unless `install`, run as EXE, may put its bundle in the
+    /// tarball's folder.  True: it is the first one there.  SWITCH: the
+    /// package's may be installed too.
     ///
     /// # Errors
     ///
     /// Exit 3: EXE is the package's own; or, without SWITCH, as
     /// `for_setup`.
     pub fn for_install(&self, exe: &Path, switch: bool) -> Result<bool, Stop> {
+        // autorewritten
         if self.kind_of(exe) == Some(Kind::Package) {
             return Err(refused(
                 "package_installed",
@@ -212,7 +235,7 @@ impl Places {
         if !switch {
             self.for_setup(exe)?;
         }
-        Ok(!there(&self.local))
+        Ok(!holds_bundle(&self.local))
     }
 }
 

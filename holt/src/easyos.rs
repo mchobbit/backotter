@@ -1742,8 +1742,11 @@ pub fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::fatfs::testimg;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
 
-    /// EasyOS 7.5.3's /etc/DISTRO_SPECS (easy.sfs's and the initrd's), the
+    /// `EasyOS` 7.5.3's `/etc/DISTRO_SPECS` (easy.sfs's and the initrd's), the
     /// fields read.
     pub(crate) const SPECS: &str = "#One or more words that identify this distribution:\nDISTRO_NAME='Easy Excalibur64'\nDISTRO_NAME_LONG='Easy Excalibur64'\nDISTRO_NAME_NORMAL='EasyOS'\nDISTRO_NAME_SHORT='Easy'\n#version number of this distribution:\nDISTRO_VERSION=7.5.3\nDISTRO_BINARY_COMPAT='devuan'\nDISTRO_FILE_PREFIX='excalibur64'\nDISTRO_COMPAT_VERSION='excalibur'\nDISTRO_TARGETARCH='amd64'\nDISTRO_DB_SUBNAME='excalibur'\n";
     /// easy.sfs's /etc/os-release: Devuan's.
@@ -1763,254 +1766,724 @@ pub(crate) mod tests {
 
     /// A newc cpio of FILES (name, bytes), as the initrd is.
     pub(crate) fn cpio(files: &[(&str, &[u8])]) -> Vec<u8> {
+        // autorewritten
         let mut out = Vec::new();
-        let pad = |v: &mut Vec<u8>| {
-            while v.len() % 4 != 0 {
-                v.push(0);
+        let mut add = |name: &str, data: &[u8], mode: u32| {
+            let (size, name_size) = (data.len(), name.len() + 1);
+            let head = format!("070701{:08x}{mode:08x}{:016x}{:08x}{:08x}", 1, 0, 1, 0);
+            out.extend(format!("{head}{size:08x}{:032x}{name_size:08x}{:08x}", 0, 0).bytes());
+            for part in [&[name.as_bytes(), &[0]].concat(), data] {
+                out.extend(part);
+                out.resize(out.len().next_multiple_of(4), 0);
             }
         };
-        let add = |out: &mut Vec<u8>, n: &str, b: &[u8], mode: u32| {
-            out.extend(format!("070701{:08x}{mode:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}", 1, 0, 0, 1, 0, b.len(), 0, 0, 0, 0, n.len() + 1, 0).bytes());
-            out.extend(n.bytes());
-            out.push(0);
-            pad(out);
-            out.extend(b);
-            pad(out);
-        };
-        add(&mut out, ".", b"", 0o40755);
-        for (n, b) in files {
-            add(&mut out, n, b, 0o100644);
+        add(".", b"", 0o40755);
+        for (name, data) in files {
+            add(name, data, 0o10_0644);
         }
-        add(&mut out, "TRAILER!!!", b"", 0);
+        add("TRAILER!!!", b"", 0);
         out
     }
 
+    const UUID: &str = "0be90b8b-f199-4087-a35e-8c30e52b6bf4";
+    const SFS: &str = "sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs";
+    /// The image on vda, live, as the dump's disks have it (' for ").
+    const DISK: &str = "{'name': 'vda', 'partition_table': {'type': 'dos'}, 'partitions': [\
+        {'name': 'vda1', 'number': 1, 'type': '0xef', 'bootable': true, 'start_lba': 8, 'start_bytes': 4096, \
+        'size_bytes': 204800, 'mounted_at': [], 'content': {'type': 'vfat', 'uuid': '7F0F-41C8', \
+        'label': 'EASYOS1'}}, {'name': 'vda2', 'number': 2, 'type': '0x83', 'bootable': false, \
+        'start_lba': 408, 'start_bytes': 208896, 'size_bytes': 4096, 'mounted_at': ['/mnt', '/mnt/vda2'], \
+        'content': {'type': 'ext4', 'uuid': '0BE90B8B-f199-4087-a35e-8c30e52b6bf4', 'label': 'easyos2'}}]}";
+    const MOUNTS: &str = "\
+        20 1 0:20 / / rw - overlay o rw,upperdir=/mnt/vda2/easyos/.session/session1,workdir=/w\n\
+        21 20 254:2 / /mnt/vda2 rw - ext4 /dev/vda2 rw\n\
+        22 20 254:1 / /esp rw - vfat /dev/vda1 rw\n";
+    /// Where dump's own mounts go offline: vda2's and vda3's to look, and vda2's to read.
+    const PROBE: &str = "/run/bko-holt/easyos-probe-vda2";
+    const PROBE3: &str = "/run/bko-holt/easyos-probe-vda3";
+    const OWN: &str = "/run/bko-holt/easyos-wkg";
+
+    fn json(text: &str) -> Value {
+        crate::json::parse(&text.replace('\'', "\"")).unwrap()
+    }
+
+    fn text(v: &Value) -> String {
+        v.compact().replace('"', "'")
+    }
+
+    /// TABLE's rows, each of N cells between |, the last ones left out where empty.  A row is a
+    /// line, which goes on in the next one after a \ at its end.  In a cell ~ is a newline (A=1~B=2),
+    /// @U the image's UUID (`wkg_uuid=@U`), and & between two of a list; a change (`edit`) is one of:
+    /// ```text
+    /// /proc/cmdline: easyos/ => a;b   the first easyos/ in it made a;b (or gone: nothing after =>)
+    /// W/.lockdown.flg = x             its text now x; W is the working directory
+    /// W/initrd -> vmlinuz             now a link to vmlinuz
+    /// W/sfs -                         gone, with all below it
+    /// ```
+    fn rows<const N: usize>(table: &str) -> Vec<[String; N]> {
+        // autorewritten
+        let table: String = table.split("\\\n").map(str::trim_start).collect();
+        let lines = table.lines().map(str::trim).filter(|l| !l.is_empty());
+        let row = |line: &str| {
+            let line = line.replace("@U", UUID).replace('~', "\n");
+            let cells = line.split('|').map(|c| c.trim_matches(' ').to_string());
+            let mut cells: Vec<String> = cells.collect();
+            cells.resize(cells.len().max(N), String::new());
+            <[String; N]>::try_from(cells).expect(&line)
+        };
+        lines.map(row).collect()
+    }
+
+    /// What F makes of the first cell of each of TABLE's rows is the second, None being -.
+    fn each(table: &str, f: impl Fn(&str) -> Option<String>) {
+        for [given, want] in rows(table) {
+            assert_eq!(f(&given).unwrap_or("-".into()), want, "{given}");
+        }
+    }
+
+    /// That the texts SAID are those of WANT, a list of "CODE a part of the text", one for one;
+    /// its codes (- is none), to compare with the dump's.
+    fn check(case: &str, said: &[String], want: &str) -> String {
+        let want = want.split(" & ").filter(|w| !w.is_empty());
+        let want: Vec<_> = want.map(|w| w.split_once(' ').expect(w)).collect();
+        let mut pairs = said.iter().zip(&want);
+        let same = said.len() == want.len() && pairs.all(|(said, (_, part))| said.contains(part));
+        assert!(same, "{case}: {said:#?}\nnot {want:#?}");
+        let codes = want.iter().map(|(code, _)| *code).filter(|c| *c != "-");
+        codes.collect::<Vec<_>>().join(" ")
+    }
+
+    /// TEXT with each of CHANGES made, "FROM => TO & FROM => TO".
+    fn changed(text: &str, changes: &str) -> String {
+        let changes = changes.split(" & ").filter_map(|c| c.split_once("=>"));
+        changes.fold(text.to_string(), |text, (from, to)| {
+            assert!(text.contains(from.trim()), "no {from}");
+            text.replacen(from.trim(), to.trim_matches(' '), 1)
+        })
+    }
+
+    /// Makes CHANGES (`rows`) in T, whose working directory is DIR.
+    fn edit(t: &Tree, dir: &str, changes: &str) {
+        // autorewritten
+        for change in changes.split(" & ").filter(|c| !c.is_empty()) {
+            let change = change.replace("W/", &format!("{dir}/"));
+            if let Some(p) = change.strip_suffix(" -").map(|path| t.p(path)) {
+                std::fs::remove_file(&p).unwrap_or_else(|_| std::fs::remove_dir_all(&p).unwrap());
+            } else if let Some((path, target)) = change.split_once(" -> ") {
+                t.symlink(path, target);
+            } else if let Some((path, text)) = change.split_once(" = ") {
+                t.file(path, text);
+            } else {
+                let (path, change) = change.split_once(": ").unwrap();
+                let was = String::from_utf8(std::fs::read(t.p(path)).unwrap()).unwrap();
+                t.file(path, changed(&was, change));
+            }
+        }
+    }
+
+    /// `EasyOS` on vda, the second of the disks, its files at each of DIRS, and a disk vdb; for
+    /// `sys_of` the FAT's /conf and /efi, for `dump_of` /disks (a line each) and /mounts.
+    fn tree(dirs: &[String]) -> Tree {
+        // autorewritten
+        let t = Tree::new("easyos-unit");
+        for (disk, part, no) in [("vda", "vda2", "254"), ("vdb", "vdb2", "253")] {
+            t.disk(disk, &format!("{no}:0"), &[0x5a; 8192], 512);
+            t.partition(disk, part, &format!("{no}:2"), 2, 8, 8, &[]);
+        }
+        t.file("/disks", format!("{{'name': 'x'}}\n{DISK}"));
+        t.file("/mounts", MOUNTS).file("/efi", "MZ64");
+        t.file("/conf", limine_conf(UUID));
+        t.file(CMDLINE, format!("rw wkg_uuid={UUID} wkg_dir=easyos/\n"));
+        t.file(PUPSTATE, pupstate("vda2", UUID, 0, 0))
+            .file(DISTRO_SPECS, SPECS);
+        let initrd = cpio(&[("init", b"x"), ("etc/DISTRO_SPECS", SPECS.as_bytes())]);
+        for d in dirs {
+            t.file(&format!("{d}/initrd"), &initrd);
+            t.file(&format!("{d}/.zramtl.flg"), "0\n");
+            let others = ".session/session1/x releases/x .session/tempwork/work/x";
+            for file in others.split(' ').chain([KERNEL, SFS, IMAGE_SFS]) {
+                t.file(&format!("{d}/{file}"), file);
+            }
+        }
+        t
+    }
+
+    /// T, with its FAT on /dev/vda1 unless something is there (its files, each a directory where the
+    /// tree has none), and the commands that mount vda2 and vda3 read-only.  KIND: "once", those at
+    /// `OWN` fail; "dirty", so are the journals; "dirty later", but until the first mount the
+    /// kernel has vda2's file system.
+    fn sys_of(t: &Tree, kind: &str) -> Sys {
+        // autorewritten
+        use crate::rolog::samples::{EXT_CLEAN, EXT_DIRTY};
+        let file = |name: &str, path: &str| match std::fs::read(t.p(path)) {
+            Ok(data) => testimg::file(name, data),
+            Err(_) => testimg::dir(name, vec![]),
+        };
+        let boot = vec![file("BOOTX64.EFI", "/efi"), file("BOOTIA32.EFI", "/ia32")];
+        let efi = testimg::dir("EFI", vec![testimg::dir("BOOT", boot)]);
+        let bios = file("limine-bios.sys", "/bios");
+        let small = testimg::Geometry {
+            kind: crate::fatfs::Kind::Fat12,
+            total: 400,
+            spc: 1,
+            reserved: 1,
+            fatsz: 2,
+            root_entries: 64,
+            first: 2,
+        };
+        if !t.p("/dev/vda1").exists() {
+            let nodes = [file("limine.conf", "/conf"), bios, efi];
+            t.file("/dev/vda1", testimg::fat(small, 1, "EASYOS1", &nodes));
+        }
+        let journal = [EXT_CLEAN, EXT_DIRTY][usize::from(kind.starts_with("dirty"))];
+        let mut runner = FakeRunner::default();
+        let mounted = [("vda2", OWN), ("vda2", PROBE), ("vda3", PROBE3)];
+        for (dev, at) in &mounted[usize::from(kind == "once")..] {
+            let mount = format!("mount -t ext4 -o ro,noload,nodev,nosuid,noexec /dev/{dev} {at}");
+            runner = runner.with(&format!("dumpe2fs -h /dev/{dev}"), journal);
+            runner = runner.with(&mount, "").with(&format!("umount {at}"), "");
+        }
+        if kind == "dirty later" {
+            let active = t.dir("/sys/fs/ext4/vda2").p("/sys/fs/ext4/vda2");
+            runner.act = Some(std::rc::Rc::new(move |_: &str, _: &[(&str, &str)]| {
+                let _ = std::fs::remove_dir(&active);
+            }));
+        }
+        Sys::new(t.root(), Box::new(runner), true)
+    }
+
+    /// The dump of T, "live" or offline with the mounts of `sys_of`'s KIND, and its warnings.
+    #[cfg(target_os = "linux")]
+    fn dump_of(t: &Tree, kind: &str) -> (Option<Dump>, Vec<String>) {
+        // autorewritten
+        let sys = sys_of(t, kind);
+        let disks: Vec<Value> = sys.read("/disks").unwrap().lines().map(json).collect();
+        if !kind.starts_with("live") {
+            return (offline(&sys, &disks), sys.warnings());
+        }
+        let mounts = crate::mounts::parse_mountinfo(&sys.read("/mounts").unwrap());
+        let device = |m: &Mount| m.source.strip_prefix("/dev/").map(str::to_string);
+        let all: Vec<&Mount> = mounts.iter().filter(|m| m.target != "/").collect();
+        let input = LiveInput {
+            disks: &disks,
+            mounts: &mounts,
+            sources: &crate::report::backup_sources(&all, &device, &[], false),
+            own: &crate::covered::OwnPlaces::new(&sys, &mounts, &device, &|_| None),
+        };
+        (live(&sys, &input), sys.warnings())
+    }
+
+    /// The end of a file's JSON: its size and SHA-256 (null where it can't be read).
+    fn sums(t: &Tree, path: &str) -> String {
+        let sum = |b: Vec<u8>| format!("'{}'", crate::bytes::sha256_hex(&b));
+        let sha = std::fs::read(t.p(path)).map_or("null".into(), sum);
+        let size = t.p(path).metadata().unwrap().len();
+        format!("'size_bytes':{size},'sha256':{sha}}}")
+    }
+
+    /// The release and the os-release made of it: whole, and with nothing.
     #[test]
     fn specs_and_os_release() {
-        let s = parse_specs(SPECS);
-        assert!(s.is_easyos());
-        assert_eq!(s.version.as_deref(), Some("7.5.3"));
-        assert_eq!(
-            s.sfs_rel().as_deref(),
-            Some("sfs/easyos/devuan/excalibur/easy_7.5.3_amd64.sfs")
-        );
-        let o = os_release(&s);
-        assert_eq!(
-            (o.get("ID"), o.get("VERSION_ID")),
-            (Some("easyos"), Some("7.5.3"))
-        );
-        assert_eq!(
-            o.get("PRETTY_NAME"),
-            Some("EasyOS 7.5.3 (Easy Excalibur64)")
-        );
+        // autorewritten
+        let specs = parse_specs(&SPECS.replace("LONG='Easy", "LONG='Long"));
+        assert_eq!(specs.sfs_rel().as_deref(), Some(SFS));
+        let o = os_release(&specs);
+        let fields: Vec<String> = o.0.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let want = "NAME=EasyOS ID=easyos VERSION_ID=7.5.3 VERSION_CODENAME=excalibur \
+                    PRETTY_NAME=EasyOS 7.5.3 (Easy Excalibur64)";
+        assert_eq!(fields.join(" "), want);
         assert!(crate::osrel::check_supported(Some(&o)).is_ok());
-        // 8.x isn't claimed by the row; Puppy's specs aren't EasyOS's.
-        let mut other = s.clone();
-        other.version = Some("8.0".into());
-        assert!(crate::osrel::check_supported(Some(&os_release(&other))).is_err());
-        assert!(!parse_specs(crate::puppy::tests::SPECS).is_easyos());
-    }
-
-    /// The cmdline and limine.conf name the working partition; PUPSTATE's
-    /// fields read; the zram refusal says why, and 0 (with the boot's own
-    /// mode agreeing) is no refusal.
-    #[test]
-    fn cmdline_pupstate_and_zram() {
-        let u = "0be90b8b-f199-4087-a35e-8c30e52b6bf4";
-        let w = parse_cmdline(&format!(
-            "rw intel_iommu=igfx_off wkg_uuid={} wkg_dir=easyos/\n",
-            u.to_uppercase()
-        ));
-        assert_eq!(
-            (w.uuid.as_deref(), w.dir.as_deref()),
-            (Some(u), Some("easyos"))
-        );
-        assert_eq!(parse_cmdline("quiet"), Wkg::default());
-        // Quotes go as the kernel takes them, per value; an empty
-        // wkg_uuid= names nothing.
-        for q in [
-            format!("wkg_uuid=\"{u}\" wkg_dir=\"easyos/\""),
-            format!("\"wkg_uuid={u}\" \"wkg_dir=easyos\""),
-        ] {
-            let w = parse_cmdline(&q);
-            assert_eq!(
-                (w.uuid.as_deref(), w.dir.as_deref()),
-                (Some(u), Some("easyos")),
-                "{q}"
-            );
+        // 8.x isn't claimed by the row.
+        let later = os_release(&parse_specs(&SPECS.replace("7.5.3", "8.0")));
+        assert!(crate::osrel::check_supported(Some(&later)).is_err());
+        // An empty value is none, and the sfs's path needs all four.
+        for key in ["BINARY_COMPAT", "COMPAT_VERSION", "VERSION", "TARGETARCH"] {
+            let specs = parse_specs(&format!("{SPECS}DISTRO_{key}=''"));
+            assert_eq!((specs.is_easyos(), specs.sfs_rel()), (true, None), "{key}");
         }
-        assert_eq!(parse_cmdline("rw wkg_uuid= wkg_dir=easyos/").uuid, None);
-        assert_eq!(parse_cmdline("rw wkg_uuid=\"\" quiet").uuid, None);
-        assert_eq!(cmdline_words("a=\"b c\" d"), ["a=b c", "d"]);
-        assert_eq!(
-            limine_wkgs("    cmdline: rw wkg_uuid=\"ABC\" wkg_dir=easyos/\n")[0]
-                .uuid
-                .as_deref(),
-            Some("abc")
-        );
-        let l = limine_wkgs(&limine_conf(u));
-        assert_eq!(l.len(), 1);
-        assert_eq!(l[0].uuid.as_deref(), Some(u));
-        let ps = parse_pupstate(&pupstate("nvme0n1p2", u, 0, 0));
-        assert_eq!(
-            (ps.wkg_dev.as_deref(), ps.wkg_dir.as_deref(), ps.eosmode),
-            (Some("nvme0n1p2"), Some("easyos"), Some(0))
-        );
-        assert_eq!(ps.boot_lock, None);
-        assert_eq!(zram_refusal(Some("0"), &ps), None);
-        assert_eq!(zram_refusal(Some("0\n"), &ps), None);
-        let r = zram_refusal(None, &ps).unwrap();
-        assert!(
-            r.contains("EOS_TOP_LEVEL_ZRAM=1") && r.contains("offline"),
-            "{r}"
-        );
-        assert!(zram_refusal(Some("1"), &ps).unwrap().contains("says \"1\""));
-        let zr = parse_pupstate(&pupstate("nvme0n1p2", u, 2, 1));
-        assert!(zram_refusal(Some("0"), &zr).unwrap().contains("EOSMODE=2"));
+        let none = os_release(&parse_specs("DISTRO_NAME=''\nDISTRO_NAME_NORMAL=''"));
+        assert_eq!((none.0.len(), none.get("PRETTY_NAME")), (3, Some("EasyOS")));
+        // The running system's, by that one name, whole; no release is needed.
+        let t = Tree::new("easyos-os");
+        for (rest, is) in [("EasyOS", true), ("EasyOS2\nDISTRO_NAME=EasyOS", false)] {
+            t.file(DISTRO_SPECS, format!("DISTRO_NAME_NORMAL={rest}"));
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            assert_eq!((is_easyos(&sys), live_os(&sys).is_some()), (is, is));
+        }
     }
 
-    /// An fscrypt policy (FS_ENCRYPT_FL) on any directory of the partition
-    /// is found, deep ones too (data/, inside the session), named once
-    /// (not what is under it); unreadable flags said; plain directories
-    /// none.
+    #[test]
+    fn cmdlines() {
+        // autorewritten
+        let table = r#"
+            rw wkg_uuid=AB-1 wkg_dir=easyos/~  | Some("ab-1") Some("easyos")
+            quiet xwkg_uuid=1 wkg_uuid         | None None
+            wkg_uuid=" a "~wkg_dir="a b/"      | Some("a") Some("a b")
+            "wkg_uuid=a" "wkg_dir='/x/y//'"    | Some("a") Some("x/y")
+            wkg_uuid=a wkg_dir='b c'           | Some("a") Some("b")
+            wkg_uuid=a wkg_uuid=b wkg_dir=c wkg_dir=/ | Some("b") Some("")
+            wkg_uuid=a wkg_uuid=""             | None None"#;
+        let shown = |w: Wkg| format!("{:?} {:?}", w.uuid, w.dir);
+        each(table, |line| Some(shown(parse_cmdline(line))));
+        let words = cmdline_words(" a=\"b c\"  d\"\" \"\"\n\"e f");
+        assert_eq!(words, ["a=b c", "d", "", "e f"]);
+        let conf = "cmdline: wkg_uuid=A:1\n\tkernel_cmdline : quiet\r\ncmdline\nCmdline: x\n\
+                    path: wkg_uuid=b\ncomment: wkg_uuid=c\n cmdline:wkg_dir=\"z \n";
+        let wkgs = ["wkg_uuid=a:1", "", "wkg_dir=z"].map(parse_cmdline);
+        assert_eq!(limine_wkgs(conf), wkgs);
+    }
+
+    #[test]
+    fn pupstate_and_zram() {
+        // autorewritten
+        let state = "WKG_UUID=AB\nWKG_DEV=/dev/vda2\nWKG_FS=' ext4 '\nWKG_DIR=/easyos/\nEOSMODE=3\n\
+                     EOS_TOP_LEVEL_ZRAM=1\nBOOT_LOCK=true";
+        let want = "Pupstate { wkg_uuid: Some('ab'), wkg_dev: Some('vda2'), wkg_fs: Some('ext4'), \
+                    wkg_dir: Some('easyos'), eosmode: Some(3), top_level_zram: Some('1'), \
+                    boot_lock: Some('true') }";
+        let got = format!("{:?}", parse_pupstate(state));
+        assert_eq!(got.replace('"', "'"), want);
+        let blank = parse_pupstate("EOSMODE=x\nBOOT_LOCK=' '\nWKG_DEV=''");
+        assert_eq!(blank, Pupstate::default());
+        // The flag file's text, "none" without one, and PUPSTATE's.
+        let table = r#"
+            0;      | -
+            0~;EOSMODE=1~EOS_TOP_LEVEL_ZRAM=0 | -
+            0;EOSMODE=3 | .zramtl.flg says 0, but this boot runs with EOS_TOP_LEVEL_ZRAM=? and EOSMODE=3
+            0;EOS_TOP_LEVEL_ZRAM=1 | \
+                .zramtl.flg says 0, but this boot runs with EOS_TOP_LEVEL_ZRAM=1 and EOSMODE=?
+            1~;     | .zramtl.flg says "1"
+            ;       | .zramtl.flg says ""
+            none;   | no .zramtl.flg: the build's default, EOS_TOP_LEVEL_ZRAM=1"#;
+        each(table, |cell| {
+            let (flag, state) = cell.split_once(';').unwrap();
+            let flag = Some(flag).filter(|f| *f != "none");
+            let why = zram_refusal(flag, &parse_pupstate(state))?;
+            let parts: Vec<&str> = why.splitn(3, ['(', ')']).collect();
+            assert!(parts[0].ends_with("is in zram ") && parts[2].starts_with(": what changed"));
+            assert!(parts[2].contains("live. Write 0 to easyos/.zramtl.flg ("));
+            Some(parts[1].into())
+        });
+    }
+
+    /// The initrd's specs: read to their last byte and no further, whatever
+    /// is cut off; none after the trailer, or in a faulty cpio.
+    #[test]
+    fn initrd_cpio_specs() {
+        // autorewritten
+        let specs = "etc/DISTRO_SPECS";
+        let c = cpio(&[("init", b"#!/bin/sh\n"), (specs, b"A=1\xff"), (specs, b"B")]);
+        let end = c.windows(4).position(|w| w == b"A=1\xff").unwrap() + 4;
+        for n in 0..c.len() {
+            let want = (n >= end).then_some("A=1\u{fffd}");
+            assert_eq!(initrd_specs(&c[..n]).as_deref(), want, "{n} of {end}");
+        }
+        let after = cpio(&[("TRAILER!!!", b""), (specs, b"x")]);
+        assert_eq!(initrd_specs(&after), None);
+        // Written over the second header, which is at 112.
+        let table = "
+            112 070702   | abc
+            112 070707   | -
+            166 00000002 | ab
+            166 0000000g | -
+            166 ffffffff | -
+            206 00000000 | -
+            206 ffffffff | -
+            222 ./etcXDIS | -";
+        each(table, |cell| {
+            let (at, bytes) = cell.split_once(' ').unwrap();
+            let (at, mut c) = (at.parse().unwrap(), cpio(&[("./etc/DISTRO_SPECS", b"abc")]));
+            c[at..at + bytes.len()].copy_from_slice(bytes.as_bytes());
+            initrd_specs(&c)
+        });
+    }
+
+    /// A working directory's names; the refusals of a dump, and each message said once.
+    #[test]
+    fn wkg_dir_names_and_refusals() {
+        // autorewritten
+        let table = "
+            vmlinuz initrd easy.sfs              | true
+            releases .session vmlinuz sfs initrd | true
+            vmlinuz initrd sfs                   | false
+            initrd easy.sfs                      | false
+            vmlinuz initrd.gz easy.sfs           | false";
+        each(table, |names| {
+            let names: Vec<String> = names.split(' ').map(str::to_string).collect();
+            Some(is_wkg_dir(&names).to_string())
+        });
+        let table = "
+            {'boot': {'easyos': {'refusals': ['a', 1, 'b']}}} | a; b
+            {'boot': {'easyos': {'refusals': []}}}            | -
+            {'boot': {'puppy': {'refusals': ['a']}}}          | -";
+        each(table, |dump| refusal(&json(dump)));
+        let sys = Sys::new("/none", Box::new(FakeRunner::default()), true);
+        let mut said = Said::default();
+        for (code, msg) in [("a", "x"), ("b", "x"), ("a", "y")] {
+            said.refuse(code, msg);
+            said.warn(&sys, code, msg);
+        }
+        assert_eq!(said.refusals, [("a", "x".into()), ("a", "y".into())]);
+        assert_eq!(said.warnings, said.refusals);
+        assert_eq!(sys.warnings(), ["x", "y"]);
+    }
+
+    /// The disk found, with its faults: DISK changed; the FAT and the working partition found, and
+    /// whether the disk may be one offline; the refusals.
+    #[test]
+    fn finding_the_disk() {
+        // autorewritten
+        let table = "
+        | vda1 vda2 true
+        0xef => 0xEF | vda1 vda2 true
+        }}]} => }}, {'name': 'vda3', 'content': {'type': 'swap'}}]} | vda1 vda2 true
+        }}]} => }}, {'name': 'vda3', 'content': {'type': 'xfs'}}, {'name': 'vda4'}]} | vda1 vda2 true | \
+            layout besides the FAT and the working partition (vda3 (xfs), vda4 (no file system)): they
+        'dos' => 'gpt' | vda1 vda2 false | layout vda's partition table is gpt, not MBR
+        'ext4' => 'ext3' | vda1 vda2 false | not_ext4 partition vda2 is ext3, not ext4
+        'dos' => null & 'ext4' => null | vda1 vda2 false | \
+            layout partition table is unknown, not MBR & not_ext4 vda2 is of no known type, not ext4
+        'vfat' => 'swap' | - vda2 false | fat vda has no FAT partition of MBR type ef
+        0xef => 0x0c | - vda2 false | layout (vda1 (vfat)) & fat no FAT
+        }}]} => }}, {'name': 'vda3', 'type': '0xef', 'content': {'type': 'vfat'}}]} | - vda2 true | \
+            layout vda has 2 FAT partitions of type ef (vda1, vda3): the image has one
+        6bf4' => 6bf40' | - - true | not_easyos no partition here has the file system UUID @U the
+        }}]} => }}, {'name': 'vda3', 'content': {'uuid': '@U'}}]}, \
+            {'name': 'vdb', 'content': {'uuid': '@U'}} | - - true | \
+            duplicate 3 file systems have the UUID @U (vda2, vda3, vdb): another
+        'vda', => 'vda', 'content': {'uuid': '@U'}, & 0BE9 => 9 | - - true | layout vda is a whole disk";
+        for [changes, found, refusals] in rows(table) {
+            let disks = json(&format!("[{{'name': 'x'}}, {}]", changed(DISK, &changes)));
+            let disks = disks.as_array().unwrap();
+            let mut said = Said::default();
+            let f = find(disks, &UUID.to_uppercase(), &mut said);
+            let (codes, texts): (Vec<_>, Vec<_>) = said.refusals.into_iter().unzip();
+            assert_eq!(codes.join(" "), check(&changes, &texts, &refusals));
+            let (esp, wkg) = f.map_or((None, None), |f| (f.esp, Some(f.wkg)));
+            let [esp, wkg] = [esp, wkg].map(|p| p.as_ref().map_or("-".into(), name));
+            let may_be = may_be_easyos_disk(&disks[1]);
+            assert_eq!(format!("{esp} {wkg} {may_be}"), found, "{changes}");
+        }
+        let p = json("{'name': 'a-b_1', 'mounted_at': ['/a', 1, '/b']}");
+        assert_eq!(wkg_at(&p).as_deref(), Some("/mnt/a-b_1"));
+        assert_eq!(mounted_at(&p), ["/a", "/b"]);
+    }
+
+    /// An fscrypt policy (`FS_ENCRYPT_FL`, 0x800) on any directory of the partition is named, not
+    /// what is under it; what can't be read said; no link followed.
     #[test]
     #[cfg(target_os = "linux")]
     fn fscrypt_folders() {
-        let t = crate::testutil::Tree::new("easyos-fscrypt");
-        t.dir("/w/easyos/releases")
-            .dir("/w/easyos/files/a")
-            .dir("/w/easyos/.session/session1/root/vault/inner")
-            .dir("/w/easyos/data/photos/2026/private")
-            .dir("/w/easyos/containers/www")
-            .dir("/w/lost+found")
-            .file("/w/easyos/data/x.txt", "x");
-        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        let flags = |p: &str| -> Result<Option<u32>, String> {
-            if p.ends_with("/files") || p.ends_with("/vault") || p.ends_with("/2026/private") {
-                Ok(Some(ENCRYPT_FL | 0x80000))
-            } else if p.ends_with("/containers/www") {
-                Err("EACCES".into())
-            } else {
-                Ok(Some(0x80000))
+        // autorewritten
+        use crate::load::unflag::{Flags, Kernel};
+        let t = Tree::new("easyos-fscrypt");
+        for d in "b/enc/enc b/x/enc a/bad/enc a-b/enc gone z".split(' ') {
+            t.dir(&format!("/w/{d}"));
+        }
+        t.symlink("/w/link", "b").file("/w/enc", "a file");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let flags = |p: &str| match p.rsplit('/').next() {
+            Some("enc") => Ok(Some(0x80800)),
+            Some("bad") => Err("EACCES".to_string()),
+            Some("z") => Ok(None),
+            Some("gone") => Ok(std::fs::remove_dir(t.p(p)).ok().map(|()| 0)),
+            _ => Ok(Some(!0x800)),
+        };
+        let (enc, unread) = fscrypt_dirs(&sys, "/w/", &flags);
+        assert_eq!(enc, ["a-b/enc", "b/enc", "b/x/enc"]);
+        assert!(unread.join(", ").starts_with("a/bad (EACCES), gone (No"));
+        let root = fscrypt_dirs(&sys, "/w", &|p| Ok((p == "/w").then_some(ENCRYPT_FL)));
+        assert_eq!(root, (vec!["/".to_string()], vec![]));
+        assert_eq!(fscrypt_dirs(&sys, "/none", &flags), (vec![], vec![]));
+        // Another file system on a directory (/dev/pts) isn't the partition's.
+        let host = Sys::new("/", Box::new(FakeRunner::default()), false);
+        let below = |p: &str| Ok((p != "/dev").then_some(ENCRYPT_FL));
+        let (all, _) = fscrypt_dirs(&host, "/dev", &below);
+        assert!(!host.exists("/dev/pts/ptmx") || !all.contains(&"pts".to_string()));
+        // The real flags; none where nothing is; an error said.
+        let kernels = Kernel.get(&std::fs::File::open(t.p("/w")).unwrap());
+        assert_eq!(dir_flags(&sys, "/w").ok(), kernels.ok());
+        assert_eq!(dir_flags(&sys, "/none"), Ok(None));
+        assert!(dir_flags(&sys, "/w/enc/x").is_err());
+        let many: Vec<String> = (0..14).map(|i| format!("d{i}")).collect();
+        assert!(some_of(&many[..12]).ends_with("d10, d11"));
+        assert!(some_of(&many).ends_with("d10, d11 and 2 more"));
+    }
+
+    /// Where a partition is read: where it is mounted, else in a mount of
+    /// dump's own, else nowhere; F is called once whatever fails.
+    #[test]
+    fn reading_a_partition() {
+        // autorewritten
+        for (base, rel, path) in [("/", "", ""), ("/a/", "/b/c/", "/a/b/c"), ("", "b", "/b")] {
+            assert_eq!(join(base, rel), path);
+        }
+        // The user, the partition and its type, AT; BASE, what is warned of.
+        let table = "
+            user | vda2 ext4  | /mnt/vda2 | /mnt/vda2 |
+            root | vda2 ext4  | /mnt/x    | OWN       |
+            root | vda2 ext4  |           | OWN       |
+            user | vda2 ext4  |           | -         |
+            root | vda/2 ext4 |           | -         |
+            root | vda2 vfat  |           | -         | \
+                - EasyOS: a read-only mount of /dev/vda2 at OWN failed, so";
+        for [who, p, at, base, warnings] in rows(&table.replace("OWN", OWN)) {
+            let t = tree(&[]);
+            let mut sys = sys_of(&t, "live");
+            sys.privileged = who == "root";
+            let (dev, ty) = p.split_once(' ').unwrap();
+            let p = format!("'content': {{'type': '{ty}'}}, 'mounted_at': ['', '/mnt/vda2']");
+            let p = json(&format!("{{'name': '{dev}', {p}}}"));
+            let mut log = Vec::new();
+            let seen = |base: Option<&str>| vec![base.unwrap_or("-").to_string()];
+            let got = with_read(&sys, &p, &at, "wkg", &mut log, seen);
+            assert_eq!((got, log), (vec![base], vec![]), "{who} {dev} {at}");
+            check(&dev.replace("vda", &who), &sys.warnings(), &warnings);
+        }
+    }
+
+    /// The FAT's part: read off its own node, else at its place on the disk;
+    /// each UUID and directory once; none of it where there is no FAT.
+    #[test]
+    fn the_fat() {
+        // autorewritten
+        let t = tree(&[]);
+        let conf = "cmdline:wkg_uuid=B wkg_dir=x\ncmdline:wkg_uuid=a wkg_dir=x\n\
+                    cmdline:wkg_uuid=b wkg_dir=";
+        t.file("/conf", conf).file("/ia32", "MZ");
+        t.file("/bios", vec![7; 70_000]);
+        let mut sys = sys_of(&t, "live");
+        let disk = json(DISK);
+        let fat = parts(&disk).next().unwrap();
+        let none = "{'device':'vda1','fstype':'vfat','volume_id':'7F0F-41C8','label':'EASYOS1',\
+                    'read':false}";
+        let [conf, efi, ia32, bios] = ["/conf", "/efi", "/ia32", "/bios"].map(|p| sums(&t, p));
+        let read = format!(
+            "true,'limine_conf':{{{conf},'limine_wkg_uuids':['b','a'],\
+             'limine_wkg_dirs':['x',''],'bootx64':{{{efi},'bootia32':{{{ia32},\
+             'limine_bios_sys':{{{bios}}}"
+        );
+        let want = none.replace("false}", &read);
+        assert_eq!(text(&esp_json(&sys, "/dev/vda", fat)), want);
+        let image = std::fs::read(t.p("/dev/vda1")).unwrap();
+        t.file("/dev/img", [vec![0; 4096], image].concat());
+        edit(&t, "", "/dev/vda1 -");
+        assert_eq!(text(&esp_json(&sys, "/dev/img", fat)), want);
+        // No FAT there, and not root: not read.
+        assert_eq!(text(&esp_json(&sys, "/dev/vda", fat)), none);
+        check("", &sys.warnings(), "- the FAT vda1 can't be read (");
+        sys.privileged = false;
+        assert_eq!(text(&esp_json(&sys, "/dev/img", fat)), none);
+    }
+
+    /// The sources, by path: where each partition is mounted, else with the mount a backup makes.
+    #[test]
+    fn sources() {
+        // autorewritten
+        let kinds = "
+            vda1 | vfat | ro,nodev,nosuid,noexec' | the FAT (p1:
+            vda2 | ext4 | ro,noload,nodev,nosuid,noexec',\
+                'command':['bko-holt','ro-mount','/dev/vda2','AT'] | the working partition (";
+        let kinds = rows::<4>(kinds);
+        // Where the FAT is mounted, AT, LIVE; each source's path and from.
+        let table = "
+            | /mnt/vda2 | live | /mnt/vda2 '/mnt/vda2', /run/easyos/esp null
+            | /mnt/vda2 |      | /mnt/vda2 null, /run/easyos/esp null
+            '/boot', '/x' | /z | live | /run/easyos/esp '/boot', /z null
+            '/x', '/run/easyos/esp' | /a | live | /a null, /run/easyos/esp '/run/easyos/esp'";
+        for [esp_at, at, live, want] in rows(table) {
+            let disk = json(&changed(DISK, &format!("[], => [{esp_at}],")));
+            let f = find(&[disk], UUID, &mut Said::default()).unwrap();
+            let got = sources_of(&f, &at, live == "live").into_iter();
+            let got: Vec<String> = got.map(|source| text(&source.to_json())).collect();
+            assert_eq!(got.len(), 2);
+            for (got, want) in got.iter().zip(want.split(", ")) {
+                let (path, from) = want.split_once(' ').unwrap();
+                let [dev, ty, options, note] = &kinds[usize::from(path != ESP_AT)];
+                let of = format!("'device':'/dev/{dev}','fstype':'{ty}','options':'{options}");
+                let mount = format!(",'mount':{{{}}}", of.replace("AT", &at));
+                let mount = if from == "null" { &mount } else { "" };
+                let want = format!(
+                    "{{'path':'{path}','from':{from},'device':'{dev}','fstype':'{ty}',\
+                     'source':'/dev/{dev}','subvol':null{mount},'note':'EasyOS: {note}"
+                );
+                assert!(got.starts_with(&want), "{got}");
             }
-        };
-        let (enc, unread) = fscrypt_dirs(&sys, "/w", &flags);
-        assert_eq!(
-            enc,
-            [
-                "easyos/.session/session1/root/vault",
-                "easyos/data/photos/2026/private",
-                "easyos/files"
-            ]
-        );
-        assert_eq!(unread, ["easyos/containers/www (EACCES)"]);
-        // The partition's root itself.
-        let (enc, _) = fscrypt_dirs(&sys, "/w", &|p| {
-            if p == "/w" {
-                Ok(Some(ENCRYPT_FL))
-            } else {
-                Ok(None)
-            }
-        });
-        assert_eq!(enc, ["/"]);
-        // The real flags of plain directories: none encrypted.
-        let (enc, unread) = fscrypt_dirs(&sys, "/w", &|p| dir_flags(&sys, p));
-        assert!(enc.is_empty() && unread.is_empty(), "{enc:?} {unread:?}");
-        let many: Vec<String> = (0..20).map(|i| format!("d{i}")).collect();
-        assert!(
-            some_of(&many).ends_with("d11 and 8 more"),
-            "{}",
-            some_of(&many)
-        );
+        }
+    }
+
+    /// All that a running `EasyOS`'s dump says, in order; the FAT mounted, not at its place there.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn live_whole() {
+        // autorewritten
+        let t = tree(&["/mnt/vda2/easyos".into()]);
+        t.dir("/mnt/vda2/lost+found/x");
+        edit(&t, "", "/disks: [] => ['/esp']");
+        // An sfs that only root can read, and a whiteout where one can be made.
+        let changes = format!("cd \"$0\" && chmod 0 {SFS} && mknod .session/session1/w c 0 0");
+        let mut sh = std::process::Command::new("sh");
+        let done = sh.args(["-c", &changes]).arg(t.p("/mnt/vda2/easyos"));
+        let made = u64::from(done.output().unwrap().status.success());
+        let mut d = dump_of(&t, "live").0.unwrap();
+        // Those two: `the_fat`, and tinyhat.rs's own tests.
+        d.json.put("esp", Value::Null);
+        d.json.put("boot_areas", Value::Null);
+        let want = "{'live':true,'disk':'vda','wkg_uuid':'@U','wkg_dir':'easyos','wkg_at':'/mnt/vda2',\
+        'partitions':[{'role':'esp','device':'vda1','disk':'vda','number':1,'type':'0xef',\
+        'bootable':true,'start_bytes':4096,'size_bytes':204800,'fstype':'vfat',\
+        'fs_label':'EASYOS1','fs_uuid':'7F0F-41C8','at':'/run/easyos/esp','mounted_there':false},\
+        {'role':'wkg','device':'vda2','disk':'vda','number':2,'type':'0x83','bootable':false,\
+        'start_bytes':208896,'size_bytes':4096,'fstype':'ext4','fs_label':'easyos2',\
+        'fs_uuid':'0BE90B8B-f199-4087-a35e-8c30e52b6bf4','at':'/mnt/vda2','mounted_there':true}],\
+        'pupstate':{'wkg_uuid':'@U','wkg_dev':'vda2','wkg_fs':'ext4','wkg_dir':'easyos',\
+        'eosmode':0,'eos_top_level_zram':'0','boot_lock':null},\
+        'distro':{'source':'/etc/DISTRO_SPECS','name':'Easy Excalibur64','name_normal':'EasyOS',\
+        'version':'7.5.3','binary_compat':'devuan','compat_version':'excalibur',\
+        'target_arch':'amd64'},'wkg':{'read':true,'kernel':@vmlinuz,'initrd':@initrd,'sfs':@sfs,\
+        'zramtl':'0','lockdown_flg':false,'fsckme_flg':false,'root_lost_found':true,'fscrypt':[]},\
+        'session':{'upper':true,'tempwork':true,'tempwork_entries':['work'],'upper_entries':@n,\
+        'whiteouts':@w,'other_devices':0},'esp':null,'boot_areas':null,'refusals':[],\
+        'refusal_codes':[],'warning_codes':[]}";
+        let mut want = want.replace("@U", UUID);
+        want = want.replace("@w", &made.to_string());
+        want = want.replace("@n", &(1 + made).to_string());
+        for (mark, rel) in [("@vmlinuz", KERNEL), ("@initrd", INITRD), ("@sfs", SFS)] {
+            let sums = sums(&t, &format!("/mnt/vda2/easyos/{rel}"));
+            want = want.replace(mark, &format!("{{'path':'easyos/{rel}',{sums}"));
+        }
+        assert_eq!(text(&d.json), want);
+        assert_eq!(d.os, Some(os_release(&parse_specs(SPECS))));
+        assert_eq!(d.arch.as_deref(), Some("x86_64"));
+        assert_eq!(d.devices, ["vda2", "vda1"]);
+    }
+
+    /// Dumps, one for each of TABLE's rows: `dump_of`'s kind ("root": the working directory is the
+    /// partition's), changes of the tree (`rows`), the refusals and the warnings (`check`; "none":
+    /// no dump), and what else boot.easyos has.
+    #[cfg(target_os = "linux")]
+    fn dumps(table: &str) {
+        // autorewritten
+        for [kind, changes, refusals, warnings, has] in rows(table) {
+            let live = kind.starts_with("live");
+            let dir = if kind.ends_with("root") { "" } else { "easyos" };
+            let at = if live { "/mnt/vda2" } else { OWN };
+            let dirs = [at, PROBE, PROBE3].map(|at| join(at, dir));
+            let t = tree(&dirs);
+            edit(&t, &dirs[0], &changes);
+            let (dump, warned) = dump_of(&t, &kind);
+            let case = format!("{kind} {changes}");
+            let warned = check(&case, &warned, &warnings);
+            assert_eq!(dump.is_none(), refusals == "none", "{case}");
+            let Some(d) = dump else { continue };
+            let list = |key| text(d.json.get(key).unwrap()).replace(['[', ']', '\''], "");
+            let codes = ["refusal_codes", "warning_codes"].map(|key| list(key).replace(',', " "));
+            let refused = check(&case, &d.refusals, &refusals);
+            assert_eq!(codes, [refused, warned], "{case}");
+            assert_eq!(d.json.get("refusals"), Some(&d.refusals.clone().into()));
+            let json = text(&d.json);
+            assert!(json.starts_with(&format!("{{'live':{live},")), "{case}");
+            let has_all = has.split(" & ").all(|part| json.contains(part));
+            assert!(has_all, "{case}: {json}");
+            // Offline nothing is read where it is mounted now.
+            assert!(live || d.sources.iter().all(|source| source.from.is_none()));
+        }
     }
 
     #[test]
-    fn initrd_cpio_specs() {
-        let c = cpio(&[
-            ("init", b"#!/bin/sh\n"),
-            ("etc/DISTRO_SPECS", SPECS.as_bytes()),
-        ]);
-        assert_eq!(initrd_specs(&c).as_deref(), Some(SPECS));
-        assert_eq!(initrd_specs(&cpio(&[("init", b"x")])), None);
-        assert_eq!(initrd_specs(&[0x1f, 0x8b, 0, 0]), None);
-        assert_eq!(initrd_specs(&c[..120]), None);
+    #[cfg(target_os = "linux")]
+    fn dumps_refused_live() {
+        // autorewritten
+        let table = r#"
+        live | /etc/DISTRO_SPECS - | none
+        live | /etc/DISTRO_SPECS: ='EasyOS' => ='Easy' | none
+        live | /proc/cmdline: @U => | cmdline has no wkg_uuid= | other_mount /esp (vda1) & - /mnt/vda2 (vda2)
+        live | /proc/cmdline: easyos/ => a;b | session not /mnt/vda2/a;b/.session/session1: & \
+            not_easyos wkg_dir "a;b" has characters load | other_mount /esp & - /mnt/vda2
+        live | /etc/rc.d/PUPSTATE = BOOT_LOCK=lock1~EOSMODE=2 & W/.lockdown.flg = x | \
+            lockdown BOOT_LOCK=lock1) & lockdown easyos/.lockdown.flg & zram EOSMODE=2 | | 'lockdown_flg':true
+        live | /mounts: =/mnt => =/rw | session not /mnt/vda2/easyos/.session/session1: the
+        live | /mounts: upperdir= => x= | session / isn't an overlay with an upper layer
+        live | /mounts: / / rw => / /x rw | session / isn't an overlay | other_mount /x (o)
+        live | /mounts: - overlay => - aufs | session / isn't an overlay
+        live | /mounts: 21 20 => 22 20 0:9 / / rw - overlay o rw,upperdir=/late~21 20 | session at /late,
+        live | /disks: '/mnt/vda2' => '/mnt/x' & /disks: 'vfat' => 'ntfs' | layout (vda1 (ntfs)) & \
+            fat no FAT & wkg_not_mounted vda2 isn't mounted at /mnt/vda2, where | other_mount /esp
+        live | /disks: 'vda2' => 'vda 2' | layout name "vda 2" isn't one load puts | \
+            wkg_dev is vda2, but the partition with wkg_uuid= is vda 2 & other_mount /esp & - /mnt/vda2
+        live | /conf - | fat vda1 has no limine.conf or no EFI/BOOT/BOOTX64.EFI: not | | 'limine_conf':null
+        live | /efi - | fat has no limine.conf or no
+        live | /dev/vda1 = x | fat the FAT vda1 couldn't be read, so what boots | - vda1 can't be read
+        live | /etc/DISTRO_SPECS: 7.5.3 => 7.50.3 & /etc/DISTRO_SPECS: amd64 => arm64 | \
+            distro is 7.50.3: bko-holt supports EasyOS 7.5 (Excalibur, checked on 7.5.3) & distro is arm64
+        live | /etc/DISTRO_SPECS: 7.5.3 => | distro no DISTRO_VERSION in /etc/DISTRO_SPECS
+        live | W/vmlinuz - | not_easyos the working directory easyos/ has no vmlinuz
+        live | W/initrd -> vmlinuz | not_easyos easyos/ has no initrd
+        live | W/sfs - & W/easy.sfs - | not_easyos has neither easy.sfs nor easyos/sfs/easyos/devuan/
+        live | /etc/DISTRO_SPECS: 'devuan' => & W/easy.sfs - | \
+            not_easyos nor sfs/easyos/<compat>/<release>/easy_<version>_<arch>.sfs: the
+        live | W/.session/session1 - | session easyos/ has no .session/session1/: EasyOS hasn't | | \
+            {'upper':false,'tempwork':true,'tempwork_entries':['work'],'upper_entries':null,'whiteouts':null
+        live | W/.session/session1 - & W/.session/session1 -> ../releases & W/.session/tempwork - | \
+            session has no | | {'upper':true,'tempwork':false,'tempwork_entries':[],'upper_entries':1
+        live | W/../etc/fstab = x & W/../etc/os-release = x | installed_root vda2 holds an EasyOS working"#;
+        dumps(table);
     }
 
+    /// What is no fault or only warned of, and other mounts: one over the partition isn't read.
     #[test]
-    fn wkg_dir_names() {
-        let n = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert!(is_wkg_dir(&n(&["vmlinuz", "initrd", "easy.sfs"])));
-        assert!(is_wkg_dir(&n(&[
-            "vmlinuz", "initrd", "sfs", "releases", ".session"
-        ])));
-        assert!(!is_wkg_dir(&n(&[
-            "vmlinuz",
-            "initrd.gz",
-            "puppy_dpupt64w_2606.sfs"
-        ])));
-        assert!(!is_wkg_dir(&n(&["vmlinuz", "easy.sfs"])));
+    #[cfg(target_os = "linux")]
+    fn dumps_live() {
+        // autorewritten
+        let table = "
+        live | /etc/rc.d/PUPSTATE - & W/sfs - & W/.fsckme.flg = x & /mounts: session1, => session1/, \
+            & W/../lost+found -> . | | | 'path':'easyos/easy.sfs' & 'fsckme_flg':true,'root_lost_found':false
+        live root | /proc/cmdline: wkg_dir=easyos/ => & /etc/rc.d/PUPSTATE - & /mounts: /easyos/ => / | | | \
+            'wkg_dir':'' & 'kernel':{'path':'/vmlinuz'
+        live | /proc/cmdline: wkg_dir=easyos/ => & /etc/rc.d/PUPSTATE: 'vda2' => 'vda' & \
+            /conf: cmdline => cmdline: wkg_uuid=9~cmdline & /etc/DISTRO_SPECS: 7.5.3 => 7.5.2 | | \
+            wkg_dev WKG_DEV is vda, but & version this is 7.5.2; bko-holt's EasyOS support was checked \
+            on 7.5.3 & uuid_mismatch wkg_uuid=9 where the working partition is @U: restored
+        live | /mounts: 22 20 => 23 20 253:1 / /d rw - xfs /dev/vdb1 rw~24 20 0:9 / /net rw - nfs srv:/x rw~\
+            22 20 | | other_mount /d (vdb1) is not in the backup tree & - /net (srv:/x) is not
+        live | /mounts: 22 20 => 23 21 0:9 / /mnt/vda2 rw - tmpfs tmpfs rw~22 20
+        live | /mounts: 22 20 => 23 21 253:2 / /mnt/vda2 rw - ext4 /dev/vdb2 rw~22 20 | \
+            covered that is mounted at /mnt/vda2 but hidden there by /dev/vdb2 | | 'live':true,'ref";
+        dumps(table);
     }
 
-    /// The disk's layout: MBR with the FAT and the ext4; GPT, another
-    /// partition (but swap), or another file system refused.
+    /// Disks read offline; one partition that two FATs name is one.
     #[test]
-    fn layout_checks() {
-        let u = "0be90b8b-f199-4087-a35e-8c30e52b6bf4";
-        let part = |n: &str, ty: &str, fs: &str, uuid: &str| {
-            format!(
-                r#"{{"name": "{n}", "number": 1, "type": "{ty}", "content": {{"type": "{fs}", "uuid": "{uuid}"}}}}"#
-            )
-        };
-        let disk = |table: &str, ps: &[String]| {
-            crate::json::parse(&format!(r#"{{"name": "nvme0n1", "partition_table": {{"type": "{table}"}}, "partitions": [{}]}}"#, ps.join(", "))).unwrap()
-        };
-        let fat = part("nvme0n1p1", "0xef", "vfat", "7F0F-41C8");
-        let wkg = part("nvme0n1p2", "0x83", "ext4", u);
-        let codes = |d: &Value| {
-            let mut said = Said::default();
-            let f = find(std::slice::from_ref(d), u, &mut said);
-            (
-                f.map(|f| f.esp.is_some()),
-                said.refusals.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
-            )
-        };
-        assert_eq!(
-            codes(&disk("dos", &[fat.clone(), wkg.clone()])),
-            (Some(true), vec![])
-        );
-        let swap = part("nvme0n1p3", "0x82", "swap", "");
-        assert_eq!(
-            codes(&disk("dos", &[fat.clone(), wkg.clone(), swap])),
-            (Some(true), vec![])
-        );
-        let home = part("nvme0n1p3", "0x83", "xfs", "x");
-        assert_eq!(
-            codes(&disk("dos", &[fat.clone(), wkg.clone(), home])),
-            (Some(true), vec![code::LAYOUT])
-        );
-        assert_eq!(
-            codes(&disk("gpt", &[fat.clone(), wkg.clone()])).1,
-            vec![code::LAYOUT]
-        );
-        assert_eq!(
-            codes(&disk("dos", &[wkg.clone()])),
-            (Some(false), vec![code::FAT])
-        );
-        let f2 = part("nvme0n1p2", "0x83", "f2fs", u);
-        assert_eq!(
-            codes(&disk("dos", &[fat.clone(), f2])).1,
-            vec![code::NOT_EXT4]
-        );
-        let mut said = Said::default();
-        assert!(find(&[disk("dos", &[fat])], u, &mut said).is_none());
-        assert_eq!(said.refusals[0].0, code::NOT_EASYOS);
-    }
-
-    #[test]
-    fn refusal_reads_the_section() {
-        let v = crate::json::parse(r#"{"boot": {"easyos": {"refusals": ["a", "b"]}}}"#).unwrap();
-        assert_eq!(refusal(&v).as_deref(), Some("a; b"));
-        let none = crate::json::parse(r#"{"boot": {"easyos": {"refusals": []}}}"#).unwrap();
-        assert_eq!(refusal(&none), None);
+    #[cfg(target_os = "linux")]
+    fn dumps_offline() {
+        // autorewritten
+        let table = r#"
+        clean | /disks: 'dos' => 'gpt' | none
+        clean | /conf: @U => 9 | none
+        clean | /disks: 'ext4' => 'ext3' & /disks: }}]} => }}, {'content': {'type': 'ext4'}}]} | none
+        clean | /run/bko-holt/easyos-probe-vda2/easyos/initrd - | none
+        clean | /conf: wkg_dir=easyos/ => wkg_dir=easyos/~cmdline: wkg_dir=x & /disks: \
+            /mnt/vda2 => /x | | | 'wkg_uuid':'@U','wkg_dir':'easyos' & 'pupstate':null & 'wkg':{'read':true
+        clean | W/.zramtl.flg - & /conf: wkg_dir=easyos/ => & W/.fsckme.flg = x | | \
+            unclean easyos/.fsckme.flg is there: EasyOS wasn't shut down cleanly | 'zramtl':null
+        clean | /conf: wkg_dir=easyos/ => wkg_dir=a*b | not_easyos limine.conf's wkg_dir "a*b" has
+        clean | /disks: }}]} => }}]}~{'name': 'vdb', 'content': {'uuid': '@U'}} | duplicate (vda2, vdb)
+        clean | /conf: timeout: 0 => cmdline: wkg_uuid=9 & \
+            /disks: }}]} => }}, {'name': 'vda3', 'content': {'type': 'ext4', 'uuid': '9'}}]} | \
+            duplicate 2 EasyOS working partitions on the disks (9, @U): dump --disk
+        clean | /disks: }}]} => }}, {'name': 'vda3', 'path': '/dev/vda1', 'type': '0xef', \
+            'size_bytes': 204800, 'content': {'type': 'vfat'}}]} | layout 2 FAT partitions
+        clean root | /conf: wkg_dir=easyos/ => wkg_dir=/ & W/sfs - & W/easy.sfs - | \
+            not_easyos the working directory / has neither easy.sfs nor /sfs/easyos/devuan/
+        clean | W/initrd: 7.5.3 => 7.5.4 & W/initrd: ='EasyOS' => ='Easy__' | \
+            distro easyos/initrd etc/DISTRO_SPECS has no DISTRO_NAME_NORMAL='EasyOS', so | version is 7.5.4;
+        clean | W/initrd = x | distro easyos/initrd isn't a plain cpio with etc/DISTRO_SPECS & \
+            distro easyos/initrd has no DISTRO_NAME & distro no DISTRO_VERSION in easyos/initrd
+        clean | W/.session/session1 - | session has no .session/session1/
+        clean | W/../etc/fstab = x & W/../etc/os-release = x | installed_root another system's installed root
+        once | | wkg_unread vda2 couldn't be read (not mounted at /mnt/vda2, and | - easyos-wkg failed
+        dirty | | fs_log while looking for EasyOS's working partition: /dev/vda2: its journal
+        dirty later | | fs_log EasyOS: /dev/vda2: its journal"#;
+        dumps(table);
     }
 }

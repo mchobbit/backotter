@@ -546,135 +546,146 @@ fn os_disk<'a>(parts: &[(&'a Value, &'a str)], told: &mut Told) -> Option<&'a st
     disks.first().copied()
 }
 
-/// The root: GPT name `root`, btrfs, LUKS2 where there's a TPM2.
+/// The root partition.
 struct Root<'a> {
     part: Option<&'a Value>,
     encrypted: bool,
-    /// Its device, if it is encrypted.
+    /// Its device, if it is encrypted: at most one, and a list only for
+    /// `GnomeOs.luks`.
     luks: Vec<String>,
-    tokens: Vec<String>,
+    /// The types of its LUKS2 tokens (systemd-tpm2, systemd-recovery).
+    tokens: Vec<&'a str>,
 }
 
+/// Finds the root by its GPT name, `root`, on DISK (on any disk, if that
+/// isn't known).  What is mounted at / must be a btrfs's top level.
 fn root<'a>(
     parts: &[(&'a Value, &'a str)],
     disk: Option<&str>,
     mounts: &[Mount],
     told: &mut Told,
 ) -> Root<'a> {
-    let root = parts
+    // autorewritten
+    let part = parts
         .iter()
-        .find(|(p, d)| s(p, "partlabel") == Some("root") && disk.is_none_or(|r| r == *d))
+        .find(|(p, on)| s(p, "partlabel") == Some("root") && disk.is_none_or(|d| d == *on))
         .map(|(p, _)| *p);
-    let encrypted = root.is_some_and(|p| p.str_at(&["content", "type"]) == Some("crypto_LUKS"));
-    let luks: Vec<String> = root
-        .filter(|_| encrypted)
-        .and_then(|p| s(p, "name"))
-        .map(str::to_string)
-        .into_iter()
-        .collect();
-    let tokens: Vec<String> = root
-        .filter(|_| encrypted)
-        .and_then(|p| p.at(&["content", "tokens"]))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| s(t, "type"))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if root.is_none() {
+    if part.is_none() {
         told.refusals.push(
             "this is GNOME OS, but no partition is named `root`: a layout bko-holt hasn't seen"
                 .into(),
         );
     }
-    let root_mount = mounts.iter().rev().find(|m| m.target == "/");
-    if let Some(m) = root_mount.filter(|m| m.fstype != "btrfs" || m.root != "/") {
-        told.refusals.push(format!("this is GNOME OS, but / ({}, {}, {}) isn't the btrfs top level: a layout bko-holt hasn't seen", m.source, m.fstype, m.root));
+    // The last mount there is on top.
+    let mount = mounts.iter().rev().find(|m| m.target == "/");
+    if let Some(m) = mount.filter(|m| m.fstype != "btrfs" || m.root != "/") {
+        told.refusals.push(format!(
+            "this is GNOME OS, but / ({}, {}, {}) isn't the btrfs top level: a layout bko-holt \
+             hasn't seen",
+            m.source, m.fstype, m.root
+        ));
     }
+    let luks = part.filter(|p| p.str_at(&["content", "type"]) == Some("crypto_LUKS"));
     Root {
-        part: root,
-        encrypted,
-        luks,
-        tokens,
+        part,
+        encrypted: luks.is_some(),
+        luks: luks
+            .and_then(|p| s(p, "name"))
+            .map(str::to_string)
+            .into_iter()
+            .collect(),
+        tokens: luks
+            .map_or(&[][..], |p| p.arr_at(&["content", "tokens"]))
+            .iter()
+            .filter_map(|token| s(token, "type"))
+            .collect(),
     }
 }
 
 impl Root<'_> {
     fn json(&self, sys: &Sys) -> Obj {
-        let root = self.part;
         Obj::new()
-            .set("device", root.and_then(|p| s(p, "name")))
-            .set("partuuid", root.and_then(|p| s(p, "uuid")))
+            .set("device", self.part.and_then(|p| s(p, "name")))
+            .set("partuuid", self.part.and_then(|p| s(p, "uuid")))
             .set("encrypted", self.encrypted)
             .set("luks_tokens", self.tokens.clone())
+            // Load knows by this file that a root has been restored
+            // (`load::gnomeos::MARKER`).
             .set("restored_marker_present", sys.is_file("/etc/machine-id"))
     }
 }
 
-/// The ESP gpt-auto mounts at /boot (an automount), with no fstab line.
+/// The ESP.
 struct Esp {
     device: String,
+    /// Where it is mounted: gpt-auto's automount puts it at /boot.
     at: String,
     automount: bool,
     shim: Option<String>,
 }
 
+/// Whether the ESP mounted at AT has the file PATH.
+fn on_esp(sys: &Sys, at: &str, path: &str) -> bool {
+    sys.is_file(&format!("{}/{path}", at.trim_end_matches('/')))
+}
+
+/// The system's own ESP, which must be mounted: the first in the list.
 fn esp(sys: &Sys, inp: &Input<'_>, told: &mut Told) -> Option<Esp> {
-    let esp = inp.esps.first().cloned();
-    if esp.is_none() {
-        told.refusals.push("this is GNOME OS, and no ESP is mounted (gpt-auto's automount puts it at /boot): its shim, systemd-boot and UKIs would not be backed up; ls /boot/ and dump again".into());
-    }
-    let automount = esp.as_ref().is_some_and(|(_, at)| {
-        inp.mounts
-            .iter()
-            .any(|m| m.target == *at && m.fstype == "autofs")
-    });
-    let on_esp = |rel: &str| {
-        esp.as_ref()
-            .is_some_and(|(_, at)| sys.is_file(&format!("{}/{rel}", at.trim_end_matches('/'))))
+    // autorewritten
+    let Some((device, at)) = inp.esps.first() else {
+        told.refusals.push(
+            "this is GNOME OS, and no ESP is mounted (gpt-auto's automount puts it at /boot): \
+             its shim, systemd-boot and UKIs would not be backed up; ls /boot/ and dump again"
+                .into(),
+        );
+        return None;
     };
-    let shim = on_esp(SHIM).then(|| SHIM.to_string());
-    if esp.is_some() && shim.is_none() {
-        told.warnings.push(format!("GNOME OS: the ESP has no {SHIM}: GNOME's shim isn't where GNOME OS puts it, so load names no loader for it"));
+    let shim = on_esp(sys, at, SHIM).then(|| SHIM.to_string());
+    if shim.is_none() {
+        told.warnings.push(format!(
+            "GNOME OS: the ESP has no {SHIM}: GNOME's shim isn't where GNOME OS puts it, so load \
+             names no loader for it"
+        ));
     }
-    esp.map(|(device, at)| Esp {
-        device,
-        at,
-        automount,
+    Some(Esp {
+        device: device.clone(),
+        at: at.clone(),
+        automount: inp
+            .mounts
+            .iter()
+            .any(|m| m.target == *at && m.fstype == "autofs"),
         shim,
     })
 }
 
 impl Esp {
     fn json(&self, sys: &Sys) -> Value {
-        let on_esp = |rel: &str| sys.is_file(&format!("{}/{rel}", self.at.trim_end_matches('/')));
         Obj::new()
             .set("device", self.device.as_str())
             .set("mounted_at", self.at.as_str())
             .set("automount", self.automount)
             .set("fstab", sys.exists("/etc/fstab"))
-            .set("shim", self.shim.clone())
-            .set("systemd_boot", on_esp(SYSTEMD_BOOT))
+            .set("shim", self.shim.as_deref())
+            .set("systemd_boot", on_esp(sys, &self.at, SYSTEMD_BOOT))
             .build()
     }
 }
 
-/// A swap file (51.1-66's /swap/default-swap, on a loop device).
+/// The files that are swapped on through a loop device, as GNOME OS does with
+/// /swap/default-swap (seen in 51.1-66).
 fn swap_files(sys: &Sys, loops: &[Value]) -> Vec<Value> {
-    sys.read("/proc/swaps")
-        .map(|t| crate::mounts::parse_swaps(&t))
-        .unwrap_or_default()
+    // autorewritten
+    let swaps = sys.read("/proc/swaps").unwrap_or_default();
+    crate::mounts::parse_swaps(&swaps)
         .iter()
-        .filter_map(|sw| {
-            let name = sw.file.strip_prefix("/dev/")?;
-            let l = loops.iter().find(|l| s(l, "name") == Some(name))?;
+        .filter_map(|swap| {
+            let name = swap.file.strip_prefix("/dev/")?;
+            let on = loops.iter().find(|l| s(l, "name") == Some(name))?;
             Some(
                 Obj::new()
                     .set("device", name)
-                    .set("file", s(l, "backing_file"))
-                    .set("size_bytes", sw.size_kib * 1024)
+                    .set("file", s(on, "backing_file"))
+                    .set("size_bytes", swap.size_kib * 1024)
                     .build(),
             )
         })

@@ -411,6 +411,7 @@ impl Run {
 
     /// The step L failed with the text WHY and the exit status STATUS.
     pub fn fail(&mut self, l: &Late, why: &str, status: Option<i32>) {
+        // autorewritten
         if l.kind == Kind::Opens {
             self.shut.insert(l.fs.clone());
             return;
@@ -421,79 +422,94 @@ impl Run {
             self.full.insert(l.fs.clone());
         }
         let is_shut = self.shut.contains(&l.fs);
-        let skipped = is_full && status == Some(EXIT_NO_ROOM) || is_shut;
-        let full = is_full.then_some(NO_ROOM);
+        let skipped = is_shut || is_full && status == Some(EXIT_NO_ROOM);
         self.failed.push(Failed {
             late: l.clone(),
-            state: is_absent.then_some(NOT_THERE).or(full),
+            state: if is_absent {
+                Some(NOT_THERE)
+            } else {
+                is_full.then_some(NO_ROOM)
+            },
             is_owed: l.undo.is_some() && !is_shut,
             may_go: !is_absent && !skipped,
-            is_absent,
             skipped,
+            is_absent,
             cause: if is_full {
                 "no room".into()
             } else {
                 cause(why)
             },
-            ..Failed::default()
+            left: None,
+            stays: None,
         });
     }
 
     /// What is still to undo, now that all are made: which of `failed`, and the step
-    /// with its `STATE`.  First those whose ID a line of fstab goes by, in their
-    /// order: they may take one.
+    /// with its `STATE`.  First those whose ID a line of fstab goes by, in the order of
+    /// the IDs they get here: they may take one.
     pub fn owed(&mut self) -> Vec<(usize, Cmd)> {
-        let all = self.failed.iter().enumerate();
+        // autorewritten
+        let all = self.failed.iter_mut().enumerate();
         let mut owed: Vec<_> = all.filter(|(_, f)| f.is_owed).collect();
         owed.sort_by_key(|(_, f)| (!f.late.is_by_id, f.late.ids.1));
-        let of = |(n, f): (usize, &Failed)| Some((n, in_state(f.late.undo.as_deref()?, f.state)));
-        let owed = owed.into_iter().filter_map(of).collect();
-        self.failed.iter_mut().for_each(|f| f.is_owed = false);
-        owed
+        let mut steps = Vec::new();
+        for (n, f) in owed {
+            f.is_owed = false;
+            if let Some(undo) = &f.late.undo {
+                steps.push((n, in_state(undo, f.state)));
+            }
+        }
+        steps
     }
 
     /// The undoing for the Nth of `failed`: what it LEFT, and why it failed itself.
     /// What the backup hasn't got is a failure, if that is; and of the live system's,
     /// what that lacks then.
     pub fn undone(&mut self, n: usize, left: Option<Left>, why: Option<&str>) -> Option<String> {
+        // autorewritten
         let f = self.failed.get_mut(n)?;
-        f.stays = why.map(cause);
         f.left = left;
-        let is_wrong = f.left.as_ref().is_none_or(|l| !l.wrong.is_empty());
-        if f.is_absent && (is_wrong || f.stays.is_some()) {
-            f.is_absent = false;
-            f.cause = "the backup hasn't got it".into();
-            return Some(format!("{}: {}\n    {AGAIN}", f.late.lacks()?, f.text()));
+        f.stays = why.map(cause);
+        let is_clean = f.stays.is_none() && f.left.as_ref().is_some_and(|l| l.wrong.is_empty());
+        if !f.is_absent || is_clean {
+            return None;
         }
-        None
+        f.is_absent = false;
+        f.cause = "the backup hasn't got it".into();
+        Some(format!("{}: {}\n    {AGAIN}", f.late.lacks()?, f.text()))
     }
 
     /// What to do where the live system lacks the snapshot of L, whose step ended with
     /// STATUS and said WHY.
     pub fn advice(&self, l: &Late, why: &str, status: Option<i32>) -> String {
+        // autorewritten
         if !l.is_full(why, status) {
             return AGAIN.into();
         }
-        let gone = self.failed.iter();
-        let gone = gone.filter(|f| f.late.fs == l.fs && f.state == Some(NO_ROOM));
-        let gone: Vec<&str> = gone.filter_map(|f| f.late.name.as_deref()).collect();
+        let gone = self.failed.iter().filter(|f| f.state == Some(NO_ROOM));
+        let gone = names_on(&l.fs, gone.map(|f| &f.late));
         let without = if gone.is_empty() {
             String::new()
         } else {
             format!(", not even without the snapshots {}", gone.join(", "))
         };
-        let stayed = self.stayed.iter().filter(|s| s.fs == l.fs);
-        let stayed: Vec<&str> = stayed.filter_map(|s| s.name.as_deref()).collect();
+        let stayed = names_on(&l.fs, self.stayed.iter());
         let what = if stayed.is_empty() {
             "use a bigger disk".to_string()
         } else {
-            let all = stayed.join(", ");
             format!(
-                "delete some of the old snapshots that this run didn't make, by hand ({all}), and run the restore stage again, or use a bigger disk"
+                "delete some of the old snapshots that this run didn't make, by hand ({}), and run the restore stage again, or use a bigger disk",
+                stayed.join(", ")
             )
         };
         format!("it doesn't fit{without}: {what}")
     }
+}
+
+/// The names of those of ALL that are on the btrfs FS.
+fn names_on<'a>(fs: &str, all: impl Iterator<Item = &'a Late>) -> Vec<&'a str> {
+    let its = all.filter(|l| l.fs == fs);
+    its.filter_map(|l| l.name.as_deref()).collect()
 }
 
 const AGAIN: &str =
@@ -502,36 +518,35 @@ const AGAIN: &str =
 /// C with `STATE` set to STATE, if there is one.
 pub fn in_state(c: &Cmd, state: Option<&str>) -> Cmd {
     let mut c = c.clone();
-    let set = state.map(|x| (STATE.to_string(), x.to_string()));
-    c.env.extend(set);
+    c.env.extend(state.map(|s| (STATE.into(), s.into())));
     c
 }
 
 /// Of what `Lacks::kept` names.
 pub const HOW_KEPT: &str = "A name that starts with .bko-holt-unfinished is in the top level of the btrfs: if the system doesn't show that, mount the btrfs with -o subvolid=5.  It takes up space.  You may delete it, with btrfs subvolume delete.";
 
-/// WHY, a step's failure, on one line: the last it said; how it ended, if it
-/// said nothing.
+/// WHY, a step's failure, on one line: what its first line says after the exit status,
+/// and its last line, if it has more than one; if there is neither, the first line.
 fn cause(why: &str) -> String {
+    // autorewritten
     let mut lines = why.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next().unwrap_or_default().trim_end_matches(':');
+    let last = lines.next_back();
     // (`PROGRAM failed (exit status: 1): ` says nothing to who reads it.)
     let said = first
         .split_once("): ")
-        .filter(|(a, _)| a.contains(" failed ("));
-    match (said, lines.next_back()) {
+        .filter(|(how, _)| how.contains(" failed ("));
+    match (said, last) {
         (Some((_, said)), Some(last)) => format!("{said}: {last}"),
         (Some((_, said)), None) => said.to_string(),
-        (None, Some(last)) => last.to_string(),
-        (None, None) => first.to_string(),
+        (None, _) => last.unwrap_or(first).to_string(),
     }
 }
 
 /// What ERR, a command's standard error, says of a full filesystem or quota.
 pub fn no_space(err: &str) -> Option<&'static str> {
-    ["No space left on device", "Disk quota exceeded"]
-        .into_iter()
-        .find(|x| err.contains(x))
+    let all = ["No space left on device", "Disk quota exceeded"];
+    all.into_iter().find(|x| err.contains(x))
 }
 
 /// The snapshots that the last restore onto these targets didn't make, or not

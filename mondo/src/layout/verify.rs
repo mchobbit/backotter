@@ -169,13 +169,61 @@ impl Verify<'_> {
     }
 }
 
-fn disk_name(text: &str) -> bool {
-    let letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    (1..=32).contains(&text.len())
-        && text.starts_with(|c: char| c.is_ascii_lowercase())
-        && text.bytes().all(letter)
+/// A disk with a partition table, as the checks of its partitions need it.
+struct PartedDisk<'a> {
+    path: &'a str,
+    name: &'a str,
+    /// Whether the table is a GPT; else it is an MBR.
+    gpt: bool,
+    /// An MBR's.
+    signature: &'a str,
+    /// A GPT's, as the layout has it.
+    first_usable: Option<u64>,
+    /// The bytes of a sector, and how many sectors there are.
+    sector: u64,
+    sectors: u64,
 }
 
+impl PartedDisk<'_> {
+    /// The first sector that the table leaves free, and the one after the last.
+    fn usable(&self) -> (u64, u64) {
+        match (self.gpt, self.sector) {
+            (false, _) => (1, self.sectors.min(1 << 32)),
+            (true, 4096) => (6, self.sectors.saturating_sub(5)),
+            (true, _) => (34, self.sectors.saturating_sub(33)),
+        }
+    }
+}
+
+/// The place of a partition: its first sector and the one after its last.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PartSpan {
+    start: u64,
+    end: u64,
+    path: String,
+}
+
+/// Whether TEXT can be the kernel's name of a disk, such as `vda` or `nvme0n1`.
+fn disk_name(text: &str) -> bool {
+    text.len() <= 32
+        && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Whether TEXT is hex digits in lower case, as many as ZERO has, and isn't ZERO.
+fn hex_not_zero(text: &str, zero: &str) -> bool {
+    text.len() == zero.len() && hex(text) && text != zero
+}
+
+/// Whether TEXT is a type in an MBR, such as `0x83`, and not that of an empty entry.
+fn mbr_type(text: &str) -> bool {
+    text.strip_prefix("0x")
+        .is_some_and(|digits| hex_not_zero(digits, "00"))
+}
+
+/// Whether KIND, a type in an MBR, is one of an extended partition.
 fn extended(kind: Option<&str>) -> bool {
     matches!(kind, Some("0x05" | "0x0f" | "0x85"))
 }
@@ -183,242 +231,210 @@ fn extended(kind: Option<&str>) -> bool {
 impl<'a> Verify<'a> {
     /// Checks 2 to 6.
     fn disks(&mut self) {
-        let layout = self.layout;
-        let all = layout.arr_at(&["storage", "disks"]);
+        // autorewritten
+        let all = self.layout.arr_at(&["storage", "disks"]);
         self.need(!all.is_empty(), "/storage/disks", "there is none");
         let mut names = BTreeSet::new();
         for (i, d) in all.iter().enumerate() {
             let path = format!("/storage/disks/{i}");
             let name = d.get_str("name").unwrap_or("");
-            self.need(
-                disk_name(name),
-                &format!("{path}/name"),
-                "is no disk's name",
-            );
-            let once = names.insert(name);
-            self.need(once, &format!("{path}/name"), "is there twice");
+            let at = format!("{path}/name");
+            self.need(disk_name(name), &at, "is no disk's name");
+            self.need(names.insert(name), &at, "is there twice");
             self.disk(d, &path, name);
         }
     }
 
     fn disk(&mut self, d: &'a Value, path: &str, name: &str) {
-        let sector = d.get_u64("logical_sector_size").unwrap_or(0);
-        if !matches!(sector, 512 | 4096) {
-            self.say(
-                &format!("{path}/logical_sector_size"),
-                "is neither 512 nor 4096",
-            );
+        // autorewritten
+        let at = |key: &str| format!("{path}/{key}");
+        let Some(sector @ (512 | 4096)) = d.get_u64("logical_sector_size") else {
+            self.say(&at("logical_sector_size"), "is neither 512 nor 4096");
             return;
-        }
+        };
         let bytes = d.get_u64("size_bytes").unwrap_or(0);
-        let whole = bytes > 0 && bytes % sector == 0;
-        self.need(
-            whole,
-            &format!("{path}/size_bytes"),
-            "isn't a number of sectors",
-        );
-        let empty = d.get("content").is_none_or(Value::is_null);
-        self.need(
-            empty,
-            &format!("{path}/content"),
-            "a whole disk can't have one here",
-        );
-        let table = d.get("partition_table");
-        let at = format!("{path}/partition_table");
-        let get = |k| table.and_then(|t| t.get_str(k));
-        let gpt = match get("type") {
+        let whole = bytes > 0 && bytes.is_multiple_of(sector);
+        self.need(whole, &at("size_bytes"), "isn't a number of sectors");
+        let bare = there(d, "content").is_none();
+        self.need(bare, &at("content"), "a whole disk can't have one here");
+
+        let of_table = |key| d.str_at(&["partition_table", key]);
+        let gpt = match of_table("type") {
             Some("gpt") => true,
             Some("dos") => false,
             _ => {
-                self.say(&format!("{at}/type"), "is neither gpt nor dos");
+                self.say(&at("partition_table/type"), "is neither gpt nor dos");
                 return;
             }
         };
+        let signature = of_table("disk_signature").unwrap_or("");
         if gpt {
-            let ok = get("disk_guid").is_some_and(guid);
-            self.need(
-                ok,
-                &format!("{at}/disk_guid"),
-                "isn't a GUID in lower case, or is 0",
-            );
+            let ok = of_table("disk_guid").is_some_and(guid);
+            let text = "isn't a GUID in lower case, or is 0";
+            self.need(ok, &at("partition_table/disk_guid"), text);
         } else {
-            let ok = |s: &str| s.len() == 8 && hex(s) && s != "00000000";
-            let ok = get("disk_signature").is_some_and(ok);
+            let ok = hex_not_zero(signature, "00000000");
             let text = "isn't 8 hex digits in lower case, or is 0";
-            self.need(ok, &format!("{at}/disk_signature"), text);
+            self.need(ok, &at("partition_table/disk_signature"), text);
         }
+
+        let disk = PartedDisk {
+            path,
+            name,
+            gpt,
+            signature,
+            first_usable: d.u64_at(&["partition_table", "first_usable_lba"]),
+            sector,
+            sectors: bytes / sector,
+        };
         let parts = d.arr_at(&["partitions"]);
-        let text = "there is no partition";
-        self.need(!parts.is_empty(), &format!("{path}/partitions"), text);
+        let some = !parts.is_empty();
+        self.need(some, &at("partitions"), "there is no partition");
         for (j, p) in parts.iter().enumerate() {
-            let id = get("disk_signature").unwrap_or("");
-            self.part(
-                p,
-                &format!("{path}/partitions/{j}"),
-                name,
-                (gpt, sector, id),
-            );
+            self.part(p, &format!("{path}/partitions/{j}"), &disk);
         }
-        self.places(d, path, gpt, bytes / sector);
+        self.places(parts, &disk);
     }
 
-    /// Checks 2, 3 and 6 for one partition.
-    fn part(&mut self, p: &'a Value, path: &str, disk: &str, (gpt, sector, id): (bool, u64, &str)) {
+    /// Checks 2, 3 and 6 for P, a partition of DISK.
+    fn part(&mut self, p: &'a Value, path: &str, disk: &PartedDisk<'_>) {
+        // autorewritten
+        let at = |key: &str| format!("{path}/{key}");
+        let gpt = disk.gpt;
+
         let number = p.get_u64("number").unwrap_or(0);
-        let digit = disk.ends_with(|c: char| c.is_ascii_digit());
-        let right = format!("{disk}{}{number}", if digit { "p" } else { "" });
+        // After a digit there is a `p`: `vda1`, but `nvme0n1p1`.
+        let digit = disk.name.ends_with(|c: char| c.is_ascii_digit());
+        let right = format!("{}{}{number}", disk.name, if digit { "p" } else { "" });
         let name = p.get_str("name").unwrap_or("");
         let text = format!("isn't {right}, the disk's with its number");
-        self.need(name == right, &format!("{path}/name"), &text);
+        self.need(name == right, &at("name"), &text);
+
         let sectors = p.get_u64("sectors").unwrap_or(0);
-        self.need(sectors > 0, &format!("{path}/sectors"), "is missing or 0");
+        self.need(sectors > 0, &at("sectors"), "is missing or 0");
         let start = p.get_u64("start_lba");
-        self.need(start.is_some(), &format!("{path}/start_lba"), "is missing");
-        let content = p.get("content");
+        self.need(start.is_some(), &at("start_lba"), "is missing");
         let text = "is missing; an empty partition has null";
-        self.need(content.is_some(), &format!("{path}/content"), text);
+        self.need(p.get("content").is_some(), &at("content"), text);
+
         let kind = p.get_str("type");
-        let ok = kind.is_some_and(|k| {
-            let byte = |h: &str| h.len() == 2 && hex(h) && h != "00";
-            if gpt {
-                guid(k)
-            } else {
-                k.strip_prefix("0x").is_some_and(byte)
-            }
-        });
-        let text = if gpt {
-            "isn't a GUID in lower case, or is 0"
+        let (ok, text) = if gpt {
+            let text = "isn't a GUID in lower case, or is 0";
+            (kind.is_some_and(guid), text)
         } else {
-            "isn't an MBR type such as 0x83"
+            let text = "isn't an MBR type such as 0x83";
+            (kind.is_some_and(mbr_type), text)
         };
-        self.need(ok, &format!("{path}/type"), text);
-        let uuid = p.get("uuid").filter(|u| !u.is_null());
+        self.need(ok, &at("type"), text);
+        let uuid = there(p, "uuid");
         let ok = uuid.is_none_or(|u| gpt && u.as_str().is_some_and(guid));
-        self.need(
-            ok,
-            &format!("{path}/uuid"),
-            "isn't a GUID in lower case, on GPT",
-        );
-        let label = p.get("partlabel").filter(|u| !u.is_null());
-        let fits = |l: &str| gpt && !l.is_empty() && l.encode_utf16().count() <= 36;
-        let ok = label.is_none_or(|l| l.as_str().is_some_and(fits));
-        self.need(
-            ok,
-            &format!("{path}/partlabel"),
-            "isn't up to 36 characters, on GPT",
-        );
-        let content = content.filter(|c| !c.is_null());
-        if extended(kind) && !gpt && content.is_some() {
-            self.say(
-                &format!("{path}/content"),
-                "an extended partition can't have one",
-            );
-        }
+        self.need(ok, &at("uuid"), "isn't a GUID in lower case, on GPT");
+        let label = there(p, "partlabel");
+        let fits = |l: &str| !l.is_empty() && l.encode_utf16().count() <= 36;
+        let ok = label.is_none_or(|l| gpt && l.as_str().is_some_and(fits));
+        self.need(ok, &at("partlabel"), "isn't up to 36 characters, on GPT");
+        let content = there(p, "content");
+        let ok = gpt || !extended(kind) || content.is_none();
+        let text = "an extended partition can't have one";
+        self.need(ok, &at("content"), text);
+
         let partuuid = if gpt {
             uuid.and_then(Value::as_str).map(Into::into)
         } else {
-            Some(format!("{id}-{number:02x}"))
+            // As the kernel makes one up.
+            Some(format!("{}-{number:02x}", disk.signature))
         };
         let device = Device {
             path: path.into(),
-            bytes: sectors.checked_mul(sector).unwrap_or(0),
-            sector,
+            bytes: sectors.checked_mul(disk.sector).unwrap_or(0),
+            sector: disk.sector,
             content,
             kind,
             partuuid,
             partlabel: label.and_then(Value::as_str),
             dm: None,
         };
-        if self.devices.insert(name.into(), device).is_some() {
-            self.say(&format!("{path}/name"), "is there twice");
-        }
+        let once = self.devices.insert(name.into(), device).is_none();
+        self.need(once, &at("name"), "is there twice");
     }
 
-    /// Checks 2, 4 and 5: numbers and places on one disk.
-    fn places(&mut self, d: &'a Value, path: &str, gpt: bool, all: u64) {
-        let sector = d.get_u64("logical_sector_size").unwrap_or(512);
-        // The first usable sector, and the one after the last.
-        let (low, high) = match (gpt, sector) {
-            (false, _) => (1, all.min(u64::from(u32::MAX) + 1)),
-            (true, 4096) => (6, all.saturating_sub(5)),
-            (true, _) => (34, all.saturating_sub(33)),
-        };
-        let first = d
-            .at(&["partition_table", "first_usable_lba"])
-            .and_then(Value::as_u64);
+    /// Checks 2, 4 and 5: the numbers and places of PARTS, all those of DISK.
+    fn places(&mut self, parts: &[Value], disk: &PartedDisk<'_>) {
+        // autorewritten
+        let (gpt, first) = (disk.gpt, disk.first_usable);
+        let (low, high) = disk.usable();
+        let most = if gpt { 128 } else { 60 };
         let (mut numbers, mut uuids) = (BTreeSet::new(), BTreeSet::new());
-        let mut spans: Vec<(u64, u64, String)> = Vec::new();
-        let (mut outer, mut logical, mut after) = (Vec::new(), Vec::new(), Vec::new());
-        for (j, p) in d.arr_at(&["partitions"]).iter().enumerate() {
-            let at = format!("{path}/partitions/{j}");
-            let get = |k| p.get_u64(k).unwrap_or(0);
+        let (mut spans, mut outer, mut logical) = (Vec::new(), Vec::new(), Vec::new());
+        for (j, p) in parts.iter().enumerate() {
+            let path = format!("{}/partitions/{j}", disk.path);
+            let get = |key| p.get_u64(key).unwrap_or(0);
             let (number, start) = (get("number"), get("start_lba"));
-            let most = if gpt { 128 } else { 60 };
+            let at = format!("{path}/number");
             let ok = (1..=most).contains(&number);
-            self.need(ok, &format!("{at}/number"), "is out of range");
-            let once = numbers.insert(number);
-            self.need(once, &format!("{at}/number"), "is there twice");
+            self.need(ok, &at, "is out of range");
+            self.need(numbers.insert(number), &at, "is there twice");
             let uuid = p.get_str("uuid").filter(|_| gpt);
             let once = uuid.is_none_or(|u| uuids.insert(u));
-            self.need(once, &format!("{at}/uuid"), "is there twice");
+            self.need(once, &format!("{path}/uuid"), "is there twice");
             let Some(end) = start.checked_add(get("sectors")) else {
-                self.say(&at, "ends beyond any disk");
+                self.say(&path, "ends beyond any disk");
                 continue;
             };
-            let on = start >= low && end <= high;
-            self.need(
-                on,
-                &at,
-                "isn't between the first and the last usable sector",
-            );
-            if gpt {
-                let ok = first.is_some_and(|f| start >= f);
-                self.need(ok, &at, "starts before first_usable_lba");
-            }
-            if gpt {
-                spans.push((start, end, at));
-            } else if number > 4 {
-                logical.push((start, end, at.clone()));
-                after.push((number, at));
-            } else if extended(p.get_str("type")) {
-                outer.push((start, end, at));
+            let ok = start >= low && end <= high;
+            let text = "isn't between the first and the last usable sector";
+            self.need(ok, &path, text);
+            let ok = !gpt || first.is_some_and(|f| start >= f);
+            self.need(ok, &path, "starts before first_usable_lba");
+            let span = PartSpan { start, end, path };
+            if !gpt && number > 4 {
+                logical.push((number, span));
+            } else if !gpt && extended(p.get_str("type")) {
+                outer.push(span);
             } else {
-                spans.push((start, end, at));
+                spans.push(span);
             }
         }
-        if gpt {
-            let ok = first.is_some_and(|f| f >= low);
-            let at = format!("{path}/partition_table/first_usable_lba");
-            self.need(ok, &at, "is missing, or inside the table");
-        }
-        for o in outer.iter().skip(1) {
-            self.say(&o.2, "is a second extended partition");
-        }
-        for (start, end, at) in &logical {
-            let inside = outer.first().is_some_and(|o| *start > o.0 && *end <= o.1);
-            self.need(inside, at, "isn't inside an extended partition");
-        }
-        // sfdisk gives them the next number each, whatever the layout has.
-        after.sort_unstable();
-        for (right, (number, at)) in (5..).zip(after) {
-            let text = "leaves a gap in the numbers of the logical ones";
-            self.need(number <= right, &format!("{at}/number"), text);
-        }
-        // A logical one has its own table in the sector before it.
-        for l in &mut logical {
-            l.0 = l.0.saturating_sub(1);
-        }
+        let ok = !gpt || first.is_some_and(|f| f >= low);
+        let at = format!("{}/partition_table/first_usable_lba", disk.path);
+        self.need(ok, &at, "is missing, or inside the table");
+        self.logical_places(logical, &outer);
         spans.extend(outer.into_iter().take(1));
-        self.overlap(logical);
         self.overlap(spans);
     }
 
-    fn overlap(&mut self, mut spans: Vec<(u64, u64, String)>) {
+    /// Checks 4 and 5 for the LOGICAL partitions of an MBR, each with its number.
+    /// OUTER are the extended ones, of which there can be one.
+    fn logical_places(&mut self, mut logical: Vec<(u64, PartSpan)>, outer: &[PartSpan]) {
+        // autorewritten
+        for second in outer.iter().skip(1) {
+            self.say(&second.path, "is a second extended partition");
+        }
+        for (_, l) in &logical {
+            let holds = |o: &PartSpan| o.start < l.start && l.end <= o.end;
+            let inside = outer.first().is_some_and(holds);
+            self.need(inside, &l.path, "isn't inside an extended partition");
+        }
+        // sfdisk gives them the next number each, whatever the layout has.
+        let mut numbers: Vec<_> = logical.iter().map(|(n, l)| (*n, &l.path)).collect();
+        numbers.sort_unstable();
+        for (right, (number, path)) in (5..).zip(numbers) {
+            let text = "leaves a gap in the numbers of the logical ones";
+            self.need(number <= right, &format!("{path}/number"), text);
+        }
+        // Each has a table of its own in the sector before it.
+        for (_, l) in &mut logical {
+            l.start = l.start.saturating_sub(1);
+        }
+        self.overlap(logical.into_iter().map(|(_, l)| l).collect());
+    }
+
+    fn overlap(&mut self, mut spans: Vec<PartSpan>) {
         spans.sort_unstable();
         let mut end = 0;
-        for (a, b, at) in spans {
-            self.need(a >= end, &at, "overlaps the one before it");
-            end = end.max(b);
+        for s in spans {
+            self.need(s.start >= end, &s.path, "overlaps the one before it");
+            end = end.max(s.end);
         }
     }
 }

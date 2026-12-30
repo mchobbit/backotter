@@ -117,74 +117,136 @@ mod tests {
     use super::super::testing::*;
     use super::super::{Facts, Found};
     use super::*;
-    use crate::json::Value;
+    use crate::json::parse;
 
-    fn said(f: &Facts) -> Option<String> {
+    /// The open point of F, a `deb` with more: what it says, and its source.
+    fn said(f: &Facts) -> Option<[String; 3]> {
         let v = made(f, &[]);
-        let all = v.arr_at(&["mondo", "open"]);
-        let one = all
-            .iter()
-            .find(|o| o.get_str("code") == Some("encrypted_home"))?;
-        assert_eq!(one.get_str("level"), Some("loss"));
-        one.get("what").and_then(Value::as_str).map(Into::into)
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let point = all.find(|o| o.get_str("code") == Some("encrypted_home"))?;
+        assert!(all.all(|o| o.get_str("code") != Some("encrypted_home")));
+        Some(["what", "from", "source"].map(|k| point.get_str(k).unwrap().into()))
+    }
+
+    const LOG: [&str; 2] = ["log", "mount in Mondo's log"];
+    const NAMES: [&str; 2] = ["file", "the names in the backup"];
+
+    #[track_caller]
+    fn is(f: &Facts, what: &str, [from, source]: [&str; 2]) {
+        assert_eq!(said(f), Some([what, from, source].map(Into::into)));
     }
 
     #[test]
-    fn homes_that_were_open_are_told() {
+    fn what_mount_has_was_open_for_certain() {
+        // autorewritten
         assert_eq!(said(&deb()), None);
+        for (kind, ours) in [
+            ("ecryptfs", true),
+            ("fuse.gocryptfs", true),
+            ("fuse.encfs", true),
+            ("fuse.cryfs", true),
+            ("gocryptfs", true),
+            ("encfs", true),
+            ("fuse.sshfs", false),
+            ("cryfs", false),
+        ] {
+            let mut f = deb();
+            mount(&mut f, &format!("x /home/ann {kind} rw"));
+            assert_eq!(said(&f).is_some(), ours, "{kind}");
+        }
         let mut f = deb();
-        mount(&mut f, "/home/.ecryptfs/ann/.Private /home/ann ecryptfs rw");
-        let want = "/home/ann was encrypted.  Its files will be readable on the new disk.";
-        assert_eq!(said(&f).as_deref(), Some(want));
-        mount(&mut f, "/home/bob/.vault /home/bob/Vault fuse.gocryptfs rw");
-        mount(&mut f, "encfs /home/eve/x fuse.encfs rw");
-        let want = "/home/ann, /home/bob/Vault, /home/eve/x were encrypted.  Their files will be \
-                    readable on the new disk.";
-        assert_eq!(said(&f).as_deref(), Some(want));
-        // Closed, by `mount`: what comes back is as unreadable as it was.
-        let mut f = deb();
-        keep(
-            &mut f,
-            "home/.ecryptfs home/.ecryptfs/ann home/bob/v/gocryptfs.conf",
-        );
+        // What `mount` doesn't have was closed: it comes back as unreadable as it was.
+        keep(&mut f, "home/.ecryptfs/eve root/x/cryfs.config");
         assert_eq!(said(&f), None);
-        // Nobody can tell.
-        f.mounts = Found::Absent;
-        let got = said(&f).unwrap();
-        assert!(
-            got.starts_with("/home/ann, /home/bob/v may have been"),
-            "{got}"
-        );
+        mount(&mut f, "/home/bob/.v /home/bob/v\x1b fuse.gocryptfs rw");
+        let one = r"/home/bob/v\033 was encrypted.  Its files will be readable on the new disk.";
+        is(&f, one, LOG);
+        mount(&mut f, "/home/.ecryptfs/ann/.Private /home/ann ecryptfs rw");
+        let two = r"/home/ann, /home/bob/v\033 were encrypted.  Their files will be readable on the new disk.";
+        is(&f, two, LOG);
     }
 
     #[test]
-    fn a_file_system_with_a_key_store_is_told() {
+    fn without_mount_it_may_have_been_open() {
+        // autorewritten
         let mut f = deb();
-        keep(&mut f, ".fscrypt home/.fscrypt");
-        let got = said(&f).unwrap();
-        assert!(
-            got.starts_with("/, /home had encrypted directories"),
-            "{got}"
-        );
+        f.mounts = Found::Absent;
+        assert_eq!(said(&f), None);
+        keep(&mut f, "home/.ecryptfs/ann home/b\u{7}/v/gocryptfs.conf");
+        line(&mut f, "/x /home/eve encfs noauto");
+        row(&mut f, "/dev/vda3 /home/fay ecryptfs 13775872");
+        let all = "/home/ann, /home/b\\007/v, /home/eve, /home/fay may have been encrypted.  Files \
+                   that were open during the backup will be readable on the new disk.";
+        is(&f, all, NAMES);
+        f.mounts = bad("it is cut off");
+        is(&f, all, NAMES);
+        // An empty one is sure of it: nothing was open.
+        f.mounts = Found::Here(Vec::new());
+        assert_eq!(said(&f), None);
+    }
+
+    #[test]
+    fn a_file_system_can_have_encrypted_directories_of_its_own() {
+        // autorewritten
+        let mut f = deb();
+        keep(&mut f, ".fscrypt home/\u{7}/.fscrypt");
+        let own = "/, /home/\\007 had encrypted directories (.fscrypt is there).  Their files will \
+                   be readable on the new disk.";
+        is(&f, own, NAMES);
+        f.mounts = Found::Absent;
+        is(&f, own, NAMES);
+        f.mounts = deb().mounts;
+        mount(&mut f, "x /home/ann ecryptfs rw");
+        let ann = "/home/ann was encrypted.  Its files will be readable on the new disk.";
+        is(&f, &format!("{ann}  {own}"), NAMES);
+
+        let v = made(&f, &[]);
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let point = all.find(|o| o.get_str("code") == Some("encrypted_home"));
+        let mut rest = point.unwrap().clone();
+        set(&mut rest, "/what", "");
+        let want = r#"{"code": "encrypted_home", "level": "loss", "kind": "left_out", "paths": [],
+            "from": "file", "source": "the names in the backup", "what": "",
+            "why": "Mondo saves what it can read, and what was open during the backup it could read",
+            "risk": "anyone who has the disk can read them; encrypt them again after the restore",
+            "change": []}"#;
+        assert_eq!(rest.compact(), parse(want).unwrap().compact());
     }
 
     #[test]
     fn names_that_tell() {
+        // autorewritten
         for (name, want) in [
             ("home/.ecryptfs/ann", Some("/home/ann")),
             ("home/.ecryptfs/ann/.Private", None),
+            ("home/.ecryptfs/ann/gocryptfs.conf", None),
+            ("home/.ecryptfs/", None),
             ("home/.ecryptfs", None),
+            ("srv/home/.ecryptfs/ann", None),
             ("home/bob/c/gocryptfs.conf", Some("/home/bob/c")),
+            ("home/bob/.encfs6.xml", Some("/home/bob")),
+            ("home/bob/cryfs.config", Some("/home/bob")),
+            ("root/cryfs.config", Some("/root")),
             ("root/.x/.encfs6.xml", Some("/root/.x")),
+            ("home/gocryptfs.conf", None),
+            ("rooted/gocryptfs.conf", None),
+            ("srv/root/gocryptfs.conf", None),
             ("usr/src/gocryptfs.conf", None),
             ("gocryptfs.conf", None),
+            ("home/bob/my.gocryptfs.conf", None),
+            ("home/bob/gocryptfs.conf/x", None),
         ] {
             assert_eq!(mark(name).as_deref(), want, "{name}");
         }
-        assert_eq!(fscrypt(".fscrypt").as_deref(), Some("/"));
-        assert_eq!(fscrypt("home/.fscrypt").as_deref(), Some("/home"));
-        assert_eq!(fscrypt("srv/data/.fscrypt").as_deref(), Some("/srv/data"));
-        assert_eq!(fscrypt("home/x.fscrypt"), None);
-        assert_eq!(fscrypt(".fscrypt/policies"), None);
+        for (name, want) in [
+            (".fscrypt", Some("/")),
+            ("home/.fscrypt", Some("/home")),
+            ("srv/data/.fscrypt", Some("/srv/data")),
+            ("home/x.fscrypt", None),
+            (".fscrypt/policies", None),
+            ("home/fscrypt", None),
+        ] {
+            assert_eq!(fscrypt(name).as_deref(), want, "{name}");
+        }
     }
 }

@@ -311,68 +311,99 @@ fn has_files(facts: &Facts, place: &str) -> Option<bool> {
 /// The flows of each of TREES, in the order of their places.  Where the log's list of mounts
 /// has nothing, not even `/`, the place had what fstab says.
 pub(super) fn all(work: &Work<'_>, trees: &[Tree]) -> Vec<Vec<Flow>> {
-    let facts = work.facts;
-    let rows = facts.mounts.here().map_or(&[][..], |m| m);
-    let mut seen = Mounts::new();
-    for (m, _) in rows.iter().zip(visible(facts)).filter(|(_, v)| *v) {
-        let on = work.device(&m.source).unwrap_or_else(|| m.source.clone());
-        let tree = trees.iter().find(|t| t.device == on && m.fstype == KIND);
-        let path = tree.map_or(Some(String::new()), |t| t.shown.get(&m.target).cloned());
-        let spot = path.map(|path| Spot { on, path });
-        seen.insert(trim(&m.target).into(), spot);
-    }
-    let mut back = Mounts::new();
-    let mut add = |at: &str, on: &str, path: &str| {
-        let (on, path) = (on.to_string(), path.to_string());
-        back.insert(trim(at).into(), Some(Spot { on, path }));
-    };
-    let some = trees.iter().any(|t| !t.by_hand.is_empty());
-    let lines = || facts.fstab.here().into_iter().flatten();
-    for (name, c) in work.contents.iter().filter(|(_, c)| c.kind != KIND) {
-        let idle = |at: &String| some && lines().any(|l| l.file == *at && idle(work, l));
-        let places = c.mounts().filter(|at| at.starts_with('/') && !idle(at));
-        places.for_each(|at| add(at, name, ""));
-    }
-    for t in trees {
-        let lines = t.listed.iter().filter(|(at, _)| !t.left.contains(*at));
-        lines.for_each(|(at, path)| add(at, &t.device, path));
-        for at in &t.by_hand {
-            let shown = t.shown.iter().find(|(s, _)| trim(s) == at);
-            if let Some((_, path)) = shown {
-                add(at, &t.device, path);
-            }
-        }
-    }
-    // And where a subvolume shows in one around it.
+    // autorewritten
+    let (seen, back) = (seen_mounts(work, trees), restored_mounts(work, trees));
     let mut places: BTreeSet<String> = seen.keys().chain(back.keys()).cloned().collect();
     for (at, spot) in seen.iter().chain(&back) {
-        let Some(spot) = spot else { continue };
-        let tree = trees.iter().find(|t| t.device == spot.on);
-        let inner = tree.into_iter().flat_map(|t| &t.subvolumes);
-        for s in inner.filter(|s| s.path != spot.path && is_in(&s.path, &spot.path)) {
-            let rest = s.path[spot.path.len()..].trim_start_matches('/');
-            places.insert(format!("{}/{rest}", at.trim_end_matches('/')));
+        if let Some(spot) = spot {
+            places.extend(inner_places(trees, at, spot));
         }
     }
-    let flow = |place: &String| {
-        let to = at(&back, place).and_then(|(_, to)| to);
-        let (by, from) = match at(&seen, place) {
+    let flow = |place: String| {
+        let to = at(&back, &place).and_then(|(_, to)| to);
+        let (by, from) = match at(&seen, &place) {
             Some((by, from)) => (by.clone(), from),
             None => (String::new(), to.clone()),
         };
         Flow {
-            at: place.clone(),
+            files: has_files(work.facts, &place),
+            at: place,
             from,
             by,
             to,
-            files: has_files(facts, place),
         }
     };
-    let flows: Vec<Flow> = places.iter().map(flow).collect();
-    let on = |s: &Option<Spot>, t: &Tree| s.as_ref().is_some_and(|s| s.on == t.device);
-    let own = |t: &Tree| {
-        let own = flows.iter().filter(|f| on(&f.from, t) || on(&f.to, t));
+    let flows: Vec<Flow> = places.into_iter().map(flow).collect();
+    let of = |t: &Tree| {
+        let on = |s: &Option<Spot>| s.as_ref().is_some_and(|s| s.on == t.device);
+        let own = flows.iter().filter(|f| on(&f.from) || on(&f.to));
         own.cloned().collect()
     };
-    trees.iter().map(own).collect()
+    trees.iter().map(of).collect()
+}
+
+/// What could be seen at each place during the backup.
+fn seen_mounts(work: &Work<'_>, trees: &[Tree]) -> Mounts {
+    // autorewritten
+    let facts = work.facts;
+    let mounts = facts.mounts.here().into_iter().flatten();
+    let mut out = Mounts::new();
+    for (m, _) in mounts.zip(visible(facts)).filter(|(_, seen)| *seen) {
+        // What the layout doesn't make keeps the name that `mount` has for it.
+        let on = work.device(&m.source).unwrap_or_else(|| m.source.clone());
+        let tree = trees.iter().find(|t| t.device == on && m.fstype == KIND);
+        // Of a btrfs the tree knows the subvolume; any other shows its top level.
+        let path = match tree {
+            Some(t) => t.shown.get(&m.target).cloned(),
+            None => Some(String::new()),
+        };
+        let spot = path.map(|path| Spot { on, path });
+        out.insert(trim(&m.target).into(), spot);
+    }
+    out
+}
+
+/// What `load` mounts at each place for the restore.
+fn restored_mounts(work: &Work<'_>, trees: &[Tree]) -> Mounts {
+    // autorewritten
+    let mut out = Mounts::new();
+    let mut add = |at: &str, on: &str, path: &str| {
+        let (on, path) = (on.to_string(), path.to_string());
+        out.insert(trim(at).into(), Some(Spot { on, path }));
+    };
+    // It leaves out the idle lines of fstab only where something was mounted by hand.
+    let by_hand = trees.iter().any(|t| !t.by_hand.is_empty());
+    let left_out = |at: &String| {
+        let mut fstab = work.facts.fstab.here().into_iter().flatten();
+        by_hand && fstab.any(|l| l.file == *at && idle(work, l))
+    };
+    for (name, c) in work.contents.iter().filter(|(_, c)| c.kind != KIND) {
+        // `fs` keeps only paths, not a word like `none`, which the mountlist can have instead.
+        for at in c.mounts().filter(|at| at.starts_with('/') && !left_out(at)) {
+            add(at, name, "");
+        }
+    }
+    for t in trees {
+        for (at, path) in t.listed.iter().filter(|(at, _)| !t.left.contains(*at)) {
+            add(at, &t.device, path);
+        }
+        for at in &t.by_hand {
+            // `by_hand` has the places without a slash at the end, `shown` as `mount` has them.
+            if let Some((_, path)) = t.shown.iter().find(|(s, _)| trim(s) == at) {
+                add(at, &t.device, path);
+            }
+        }
+    }
+    out
+}
+
+/// Where the subvolumes that are somewhere in SPOT show, with SPOT mounted at PLACE.
+fn inner_places(trees: &[Tree], place: &str, spot: &Spot) -> impl Iterator<Item = String> {
+    let tree = trees.iter().find(|t| t.device == spot.on);
+    let subvolumes = tree.into_iter().flat_map(|t| &t.subvolumes);
+    let inner = subvolumes.filter(|s| s.path != spot.path && is_in(&s.path, &spot.path));
+    inner.map(|s| {
+        let rest = s.path[spot.path.len()..].trim_start_matches('/');
+        format!("{}/{rest}", place.trim_end_matches('/'))
+    })
 }

@@ -90,52 +90,53 @@ impl Words {
     }
 
     /// What the line under the fields says: the completion of the word
-    /// with the focus, or the first word that can't be on the list.
+    /// with the focus, or that a word can't be on the list: the one with
+    /// the focus, else the first such.
     pub fn line(&self, focused: bool) -> Clean {
-        let i = self.cur;
-        if focused {
-            match bip39::typed(self.word(i)) {
-                Typed::Completes(w) => {
-                    let then = if i + 1 < COUNT {
-                        format!("Space takes it and moves to word {}.", i + 2)
-                    } else {
-                        "Space takes it.".to_string()
-                    };
-                    return Clean::ours(&format!("Word {}: {} -> {w}.  {then}", i + 1, self.word(i)));
-                }
-                Typed::Unknown => return Clean::ours(&format!("Word {} isn't one of the recovery words.", i + 1)),
-                _ => {}
+        // autorewritten
+        let focus = focused.then_some(self.cur);
+        if let Some(i) = focus {
+            let letters = self.word(i);
+            if let Typed::Completes(full) = bip39::typed(letters) {
+                let next = if i + 1 < COUNT { format!(" and moves to word {}", i + 2) } else { String::new() };
+                return Clean::ours(&format!("Word {}: {letters} -> {full}.  Space takes it{next}.", i + 1));
             }
         }
-        match (0..COUNT).find(|&j| bip39::typed(self.word(j)) == Typed::Unknown) {
-            Some(j) => Clean::ours(&format!("Word {} isn't one of the recovery words.", j + 1)),
-            None => Clean::default(),
-        }
+        let unknown = focus.into_iter().chain(0..COUNT).find(|&i| bip39::typed(self.word(i)) == Typed::Unknown);
+        unknown.map(Self::not_listed).unwrap_or_default()
     }
 
     /// The twelve words, each completed, one space between, in a
-    /// `Secret`; or why not yet, in words.
+    /// `Secret`; or why not yet, in words: the first fault.
     pub fn take(&self) -> Result<Secret, Clean> {
-        let mut s = Secret::new();
+        // autorewritten
+        let mut key = Secret::new();
         for i in 0..COUNT {
-            let w = self.word(i);
-            let full = match bip39::typed(w) {
-                Typed::Whole(x) | Typed::Completes(x) => x,
-                Typed::Empty => return Err(Clean::ours(&format!("Type all {COUNT} words first: word {} is empty.", i + 1))),
-                Typed::Unknown => return Err(Clean::ours(&format!("Word {} isn't one of the recovery words.", i + 1))),
+            let (n, letters) = (i + 1, self.word(i));
+            let full = match bip39::typed(letters) {
+                Typed::Whole(full) | Typed::Completes(full) => full,
+                Typed::Empty => return Err(Clean::ours(&format!("Type all {COUNT} words first: word {n} is empty."))),
+                Typed::Unknown => return Err(Self::not_listed(i)),
                 Typed::Partial => {
-                    let some: Vec<&str> = bip39::starting(w).iter().take(3).copied().collect();
-                    return Err(Clean::ours(&format!("Word {}: type more of it ({w}: {}).", i + 1, some.join(", "))));
+                    // A few of the words it could be, not up to hundreds.
+                    let could_be = bip39::starting(letters);
+                    let some = could_be[..could_be.len().min(3)].join(", ");
+                    return Err(Clean::ours(&format!("Word {n}: type more of it ({letters}: {some}).")));
                 }
             };
             if i > 0 {
-                s.push_byte(b' ');
+                key.push_byte(b' ');
             }
             for b in full.bytes() {
-                s.push_byte(b);
+                key.push_byte(b);
             }
         }
-        Ok(s)
+        Ok(key)
+    }
+
+    /// Says that no word on the list starts as word `i` does.
+    fn not_listed(i: usize) -> Clean {
+        Clean::ours(&format!("Word {} isn't one of the recovery words.", i + 1))
     }
 
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {

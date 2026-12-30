@@ -167,7 +167,12 @@ fn repair(
     // autorewritten
     let r = &o.r;
     // 1. The whole read, and its damage marked.
-    let WholeRead { snaps, c, by_name } = read_whole(o, rep)?;
+    let WholeRead {
+        snaps,
+        c,
+        by_name,
+        mut tagged,
+    } = read_whole(o, rep)?;
     let damaged = mark_found(o, dir, &c, by_name, rep)?;
     all_were_read(&c)?;
 
@@ -188,7 +193,7 @@ fn repair(
     }
 
     // 4. The snapshots that lost blobs or trees tagged.
-    let tagged = tag_lost(r, rep)?;
+    tagged.extend(tag_lost(r, rep)?);
 
     // 5. The mark goes, once all this is on the drive: if a bad pack were
     // still there after a power cut, later backups would reuse it.
@@ -202,8 +207,9 @@ fn repair(
     }
     owed::clear_damage(dir).map_err(|e| failed("state", e))?;
     rep.say(&format!(
-        "repaired: {} pack(s) taken out of the index, {tagged} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",
-        damaged.len()
+        "repaired: {} pack(s) taken out of the index, {} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",
+        damaged.len(),
+        tagged.len()
     ));
     Ok(())
 }
@@ -217,6 +223,8 @@ struct WholeRead {
     /// Every backup is tagged `bko-damaged`, and the packs were read by
     /// name (`Rustic::check_by_name`).
     by_name: bool,
+    /// The backups that `tag_lost` tagged before it.
+    tagged: BTreeSet<Backup>,
 }
 
 /// Step 1's read made.
@@ -244,6 +252,7 @@ fn read_whole(o: &Opened, rep: &mut Report) -> Result<WholeRead, Stop> {
             snaps: o.snaps.clone(),
             c,
             by_name: false,
+            tagged: BTreeSet::new(),
         });
     }
     if !o.snaps.iter().all(|s| s.has_tag(DAMAGED_TAG)) {
@@ -251,7 +260,7 @@ fn read_whole(o: &Opened, rep: &mut Report) -> Result<WholeRead, Stop> {
             "a snapshot's trees are no longer in the index (a repair stopped after `repair index`): it is tagged first, then the whole repository read",
         );
     }
-    tag_lost(&o.r, rep)?;
+    let tagged = tag_lost(&o.r, rep)?;
     let snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
     let (c, by_name) = match snaps.last() {
         Some(newest) if owed::whole_read_ids(&snaps).is_empty() => {
@@ -264,7 +273,12 @@ fn read_whole(o: &Opened, rep: &mut Report) -> Result<WholeRead, Stop> {
         }
         _ => (read(&snaps)?, false),
     };
-    Ok(WholeRead { snaps, c, by_name })
+    Ok(WholeRead {
+        snaps,
+        c,
+        by_name,
+        tagged,
+    })
 }
 
 /// The first three of PACKS by their whole IDs, and how many more there are.
@@ -419,17 +433,20 @@ fn drop_packs(
     Ok(())
 }
 
+/// A backup, whichever copy of its snapshot (a tag change that was cut short
+/// can leave two): the ID it was first saved with, and its tree.
+type Backup = (String, String);
+
 /// Step 4 of the repair: each snapshot not tagged `bko-damaged` checked
 /// without `--read-data`, and tagged `bko-unchecked` and `bko-damaged` when
-/// its blobs or trees are missing.  How many were tagged, a backup counted
-/// once (a tag change that was cut short can leave two copies of it).
+/// its blobs or trees are missing.  The backups that were tagged.
 ///
 /// # Errors
 ///
 /// A check or a tag change that failed, at once; a snapshot whose check
 /// failed otherwise, once every snapshot was checked.  The repair ends there,
 /// so a damage mark stays.
-fn tag_lost(r: &Rustic, rep: &mut Report) -> Result<usize, Stop> {
+fn tag_lost(r: &Rustic, rep: &mut Report) -> Result<BTreeSet<Backup>, Stop> {
     // autorewritten
     // The index as the drive has it: `repair index` may just have written it.
     r.fresh().map_err(|e| failed("check_failed", e))?;
@@ -451,7 +468,7 @@ fn tag_lost(r: &Rustic, rep: &mut Report) -> Result<usize, Stop> {
                     "snapshot {} lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now {})",
                     s.id, now.id
                 ));
-                tagged.insert((s.first_id(), &s.tree));
+                tagged.insert((s.first_id().to_string(), s.tree.clone()));
             }
             Lost::Other(lines) => other.push(format!("snapshot {}: {}", s.id, lines.join("; "))),
         }
@@ -465,7 +482,7 @@ fn tag_lost(r: &Rustic, rep: &mut Report) -> Result<usize, Stop> {
             ),
         ));
     }
-    Ok(tagged.len())
+    Ok(tagged)
 }
 
 /// What a check without `--read-data` of one snapshot says it lost.
@@ -900,6 +917,8 @@ snapshot 111a: error checking trees : backend / snapshot 22aa: error checking tr
         let first = " it is tagged first, then the whole repository read\nsnapshot 1111 lost";
         assert!(said.contains(first), "{said}");
         assert!(said.contains("\nno pack failed its read\nsnapshot 2222 lost"));
+        // Both count, tagged before that read and after it.
+        assert!(said.contains(" the index, 2 snapshot(s) tagged"), "{said}");
         let read = " check --read-data 2222; snapshots --json; tag --remove=bko-read-owed 111a;";
         assert!(calls.contains(read), "{calls}");
         assert!(calls.ends_with(" sync;\n[dddd eeee] end;"), "{calls}");
@@ -985,7 +1004,7 @@ repository and its password, then `bko-backup check --repair` again"
         let mut b = Bench::new(LOCAL, "1 1 x");
         put(&b.at, "state/damaged", "");
         let [said, calls] = b.run("--repair", &[TREE, TREE, TREE], "no call");
-        let (steps, _) = said.split_once("\nrepaired: ").unwrap();
+        let (steps, last) = said.split_once("\nrepaired: ").unwrap();
         assert_eq!(
             steps,
             "reading the whole repository
@@ -996,8 +1015,16 @@ every backup is tagged bko-damaged, and trees of one are no longer in the index:
 read by its name
 no pack failed its read"
         );
+        assert!(last.starts_with("0 pack(s) taken out of the index, 1 snapshot(s) tagged"));
         assert!(calls.contains("/packs-by-name 111a;"), "{calls}");
         assert!(calls.ends_with(" sync;\n[dddd eeee] end;"), "{calls}");
+
+        // Two copies of it, as a tag change that was cut short leaves them, are
+        // one backup.
+        let mut b = Bench::new(LOCAL, "1 1 x, 2 1 x");
+        let [said, _] = b.run("--repair", &[TREE; 4], "no call");
+        assert!(said.contains("(now 111a)\n") && said.contains("(now 222a)\n"));
+        assert!(said.contains(" the index, 1 snapshot(s) tagged"), "{said}");
     }
 
     /// What the read by name finds, and the packs and marks it leaves.

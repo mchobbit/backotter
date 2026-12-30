@@ -274,94 +274,289 @@ impl Drop for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rustic::exec::End;
+    use bko_holt::testutil::TempDir;
+    use fake::{ANSWERS, Answer, CALLS};
 
     /// Stand-ins: each call is written down, nothing is run or made.
-    #[allow(
-        dead_code,
-        clippy::unnecessary_wraps,
-        reason = "for any test to set; the real ones' signatures"
-    )]
     pub(super) mod fake {
-        use crate::{rustic::exec::End, tool::Out};
-        use std::cell::RefCell;
-        use std::collections::VecDeque;
-        use std::path::{Path, PathBuf};
-        use std::time::Duration;
+        use super::*;
+        use crate::tool::Out;
+        use std::{cell::RefCell, collections::VecDeque};
 
-        #[derive(Default)]
-        pub(crate) struct Fake {
-            /// The calls in order: `ensure_dir "/x"`, `which "mkfs.vfat"`,
-            /// `system "umount" ["--", "/x"] 60s`.
-            pub(crate) calls: Vec<String>,
-            /// Why `ensure_dir` fails.
-            pub(crate) no_dir: Option<String>,
-            /// The end and standard error of each `system` to come; then
-            /// `Exit(0)`.
-            pub(crate) ends: VecDeque<(End, String)>,
-            /// The names `which` finds.
-            pub(crate) installed: Vec<&'static str>,
-        }
+        /// A tool's end and standard error, or why it didn't start.
+        pub(crate) type Answer = Result<(End, &'static str), &'static str>;
 
         thread_local! {
-            pub(crate) static FAKE: RefCell<Fake> = RefCell::default();
+            /// The calls in order: `ensure_dir /x`, `which mkfs.vfat`,
+            /// `60s umount|--|/x`.
+            pub(crate) static CALLS: RefCell<Vec<String>> = RefCell::default();
+            /// One for each call to come, then `OK`: an `Err` fails an
+            /// `ensure_dir`, and is a tool that `which` doesn't find.
+            pub(crate) static ANSWERS: RefCell<VecDeque<Answer>> = RefCell::default();
+        }
+
+        fn answer(call: String) -> Answer {
+            CALLS.with_borrow_mut(|calls| calls.push(call));
+            ANSWERS.with_borrow_mut(VecDeque::pop_front).unwrap_or(OK)
         }
 
         pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
-            FAKE.with_borrow_mut(|f| {
-                f.calls.push(format!("ensure_dir {dir:?}"));
-                f.no_dir.clone().map_or(Ok(()), Err)
-            })
+            answer(format!("ensure_dir {}", dir.display()))?;
+            Ok(())
         }
 
         pub(crate) fn system(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
-            FAKE.with_borrow_mut(|f| {
-                f.calls
-                    .push(format!("system {name:?} {args:?} {timeout:?}"));
-                let (end, stderr) = f.ends.pop_front().unwrap_or((End::Exit(0), String::new()));
-                Ok(Out {
-                    end,
-                    stdout: String::new(),
-                    stderr,
-                })
+            let (end, stderr) = answer(format!("{timeout:?} {name}|{}", args.join("|")))?;
+            Ok(Out {
+                end,
+                stdout: String::new(),
+                stderr: stderr.into(),
             })
         }
 
         pub(crate) fn which(name: &str) -> Option<PathBuf> {
-            FAKE.with_borrow_mut(|f| {
-                f.calls.push(format!("which {name:?}"));
-                f.installed.contains(&name).then(|| PathBuf::from(name))
-            })
+            answer(format!("which {name}")).ok().map(|_| name.into())
+        }
+    }
+
+    const OK: Answer = Ok((End::Exit(0), "a warning"));
+    const BUSY: Answer = Ok((End::Exit(32), "busy"));
+    const NONE: Answer = Err("none");
+
+    const DEV: &str = "/dev/sdz3";
+    const NO_DEV: &str = "/dev/../sdz3";
+    const NOT_A_PATH: &str = r#""/dev/../sdz3" isn't a device's path"#;
+
+    /// ACT on a new `Live` gives WANT, and it and the drop after it make
+    /// CALLS, when these get ANSWERS.
+    #[track_caller]
+    fn check<T: PartialEq + std::fmt::Debug>(
+        answers: &[Answer],
+        act: impl FnOnce(&mut Live) -> Result<T, String>,
+        want: Result<T, &str>,
+        calls: &[&str],
+    ) {
+        // autorewritten
+        ANSWERS.set(answers.to_vec().into());
+        let gave = act(&mut Live::default());
+        let called = CALLS.take();
+        let want = want.map_err(String::from);
+        assert_eq!(gave, want, "what it gave, answered {answers:?}");
+        assert_eq!(called, calls, "what it called, answered {answers:?}");
+    }
+
+    #[test]
+    fn device_paths() {
+        for ok in "sdc3 nvme1n1p3 mmcblk0p3 loop7p3 dm-0 A_z".split(' ') {
+            assert_eq!(dev_ok(&format!("/dev/{ok}")), Ok(()), "{ok}");
+        }
+        let others = "|sdc3|/dev/|/dev//sdc|/dev/../sda|/dev/sd c|/dev/sdc\n|/dev/sd.c|/dev/\u{e9}|/DEV/sdc|-o/dev/sdc";
+        for no in others.split('|') {
+            assert_eq!(dev_ok(no), Err(format!("{no:?} isn't a device's path")));
         }
     }
 
     #[test]
     fn device_numbers() {
-        // makedev(8, 35) and makedev(259, 1048577).
         assert_eq!(devno_text(0x0823), "8:35");
-        let (ma, mi) = (259u64, 1_048_577u64);
-        let d = ((ma & 0xfff) << 8) | ((ma & !0xfff) << 32) | (mi & 0xff) | ((mi & !0xff) << 12);
-        assert_eq!(devno_text(d), "259:1048577");
+        assert_eq!(devno_text(0x1_fff1_0301), "259:2096897", "both parts of N");
+        assert!(devno_text(1 << 44).starts_with("4096:"), "both parts of M");
     }
 
     #[test]
-    fn device_paths() {
-        for ok in [
-            "/dev/sdc3",
-            "/dev/nvme1n1p3",
-            "/dev/mmcblk0p3",
-            "/dev/loop7p3",
-        ] {
-            assert!(dev_ok(ok).is_ok(), "{ok}");
+    fn the_config_partition_mounted_and_taken_away() {
+        // autorewritten
+        let make = "ensure_dir /run/bko-backup/stick";
+        let write =
+            "60s mount|-t|vfat|-o|flush,nosuid,nodev,noexec|--|/dev/sdz3|/run/bko-backup/stick";
+        let read = "60s mount|-t|vfat|-o|ro,nosuid,nodev,noexec|--|/dev/sdz3|/run/bko-backup/stick";
+        let off = "60s umount|--|/run/bko-backup/stick";
+        let detach = "60s umount|-l|--|/run/bko-backup/stick";
+        let at = Ok(PathBuf::from("/run/bko-backup/stick"));
+        check(&[], |l| l.mount(DEV, false), at, &[make, read, off]);
+        let mount = |live: &mut Live| live.mount(DEV, true);
+        let twice = |l: &mut Live| mount(l).and_then(|_| mount(l));
+        let why = "/run/bko-backup/stick is mounted already";
+        check(&[], twice, Err(why), &[make, write, off]);
+
+        let why = "`mount -t vfat -o flush,nosuid,nodev,noexec -- /dev/sdz3 /run/bko-backup/stick` exited 32: busy";
+        check(&[OK, BUSY], mount, Err(why), &[make, write]);
+        check(&[NONE], mount, Err("none"), &[make]);
+        check(&[], |l| l.mount(NO_DEV, true), Err(NOT_A_PATH), &[]);
+
+        // Tried once, failed or not: the drop finds nothing mounted.
+        let unmount = |l: &mut Live| mount(l).and_then(|_| l.unmount());
+        check(&[], Live::unmount, Ok(()), &[]);
+        check(&[], unmount, Ok(()), &[make, write, off]);
+        check(&[OK, OK, NONE], unmount, Err("none"), &[make, write, off]);
+        let why = "`umount -- /run/bko-backup/stick` exited 32: busy";
+        let all = [make, write, off, detach];
+        check(&[OK, OK, BUSY], unmount, Err(why), &all);
+        check(&[OK, OK, BUSY, NONE], unmount, Err(why), &all);
+    }
+
+    /// What `marker` calls when no call fails.
+    const ISO: [&str; 3] = [
+        "ensure_dir /run/bko-backup/stick-iso",
+        "60s mount|-t|iso9660|-o|ro,nosuid,nodev,noexec|--|/dev/sdz3|/run/bko-backup/stick-iso",
+        "60s umount|--|/run/bko-backup/stick-iso",
+    ];
+
+    /// Nothing is mounted over the fakes, so there is no marker to read.
+    #[test]
+    fn the_iso_mounted_only_to_read_the_marker() {
+        let marker = |live: &mut Live| live.marker(DEV);
+        check(&[], marker, Ok(None), &ISO);
+        check(&[OK, OK, NONE], marker, Err("none"), &ISO);
+        // The mount fails: no umount.
+        check(&[OK, NONE], marker, Err("none"), &ISO[..2]);
+    }
+
+    #[test]
+    fn fsck_gives_the_exit_status() {
+        // autorewritten
+        let fsck = |live: &mut Live| live.fsck(DEV, true);
+        let [vfat, fat, dos] = ["which fsck.vfat", "which fsck.fat", "which dosfsck"];
+        let fix = [vfat, "600s fsck.vfat|-a|/dev/sdz3"];
+        check(&[OK, BUSY], fsck, Ok(32), &fix);
+        check(&[OK, NONE], fsck, Err("none"), &fix);
+        let look = [vfat, "600s fsck.vfat|-n|/dev/sdz3"];
+        check(&[], |l| l.fsck(DEV, false), Ok(0), &look);
+        check(&[], |l| l.fsck(NO_DEV, true), Err(NOT_A_PATH), &[]);
+
+        let why = "fsck.vfat or fsck.fat or dosfsck isn't installed (dosfstools)";
+        check(&[NONE; 3], fsck, Err(why), &[vfat, fat, dos]);
+        let killed = Ok((End::Signal(9), "oops"));
+        let why = "`fsck.vfat /dev/sdz3` was killed by signal 9: oops";
+        check(&[OK, killed], fsck, Err(why), &fix);
+    }
+
+    #[test]
+    fn mkfs_with_the_first_tool_there() {
+        // autorewritten
+        let mkfs = |live: &mut Live| live.mkfs(DEV, "BKO CONF", "1234abcd");
+        let [vfat, fat, dos] = ["which mkfs.vfat", "which mkfs.fat", "which mkdosfs"];
+        let run = "600s mkfs.fat|-F|16|-n|BKO CONF|-i|1234abcd|/dev/sdz3";
+        check(&[NONE], mkfs, Ok(()), &[vfat, fat, run]);
+        check(&[NONE, OK, NONE], mkfs, Err("none"), &[vfat, fat, run]);
+        let why = "`mkfs.fat -F 16 -n BKO CONF -i 1234abcd /dev/sdz3` exited 32: busy";
+        check(&[NONE, OK, BUSY], mkfs, Err(why), &[vfat, fat, run]);
+        let why = "mkfs.vfat or mkfs.fat or mkdosfs isn't installed (dosfstools)";
+        check(&[NONE; 3], mkfs, Err(why), &[vfat, fat, dos]);
+        check(&[], |l| l.mkfs(NO_DEV, "", ""), Err(NOT_A_PATH), &[]);
+    }
+
+    #[test]
+    fn a_marker_is_a_small_text() {
+        // autorewritten
+        let iso = TempDir::new("bko-backup-live");
+        assert_eq!(read_marker(iso.path()), Ok(None), "no file");
+        std::fs::create_dir(iso.path().join(".disk")).unwrap();
+        let read = |bytes: &[u8]| {
+            std::fs::write(iso.path().join(".disk/backotter.json"), bytes).unwrap();
+            read_marker(iso.path())
+        };
+        assert_eq!(read(b" {}\n"), Ok(Some(" {}\n".into())));
+        let most = " ".repeat(65536);
+        assert!(read(most.as_bytes()) == Ok(Some(most)), "65536 bytes");
+        let why = "/.disk/backotter.json is 65537 bytes";
+        assert_eq!(read(" ".repeat(65537).as_bytes()), Err(why.into()));
+        let why = read(b"\xff").unwrap_err();
+        assert!(why.starts_with("/.disk/backotter.json: "), "{why}");
+    }
+
+    #[test]
+    fn only_a_block_device_is_claimed() {
+        // autorewritten
+        check(&[], |l| l.claim(NO_DEV, "1:3"), Err(NOT_A_PATH), &[]);
+        // /dev/null has this number, as a character device.
+        let why = Err("isn't a block device");
+        check(&[], |l| l.claim("/dev/null", "1:3"), why, &[]);
+        let why = Live::default().claim("/dev/bko-none", "1:3").unwrap_err();
+        assert!(why.starts_with("can't be looked at: "), "{why}");
+        let why = open_alone("/none/such").unwrap_err();
+        assert!(why.starts_with("can't be opened: "), "{why}");
+        // A folder opens to be read, not to be written or made.
+        assert_eq!(open_alone("/"), Ok(()));
+    }
+
+    #[test]
+    fn only_yes_is_yes() {
+        let said = |mut typed: &[u8]| ask_yes("Sure? ", &mut typed, &mut Vec::new());
+        for yes in [&b"YES\n"[..], b"YES \r\n", b"YES", b"YES\nno\n"] {
+            assert!(said(yes), "{:?}", yes.escape_ascii().to_string());
         }
-        for no in [
-            "sdc3",
-            "/dev/",
-            "/dev/../sda",
-            "/dev/sd c",
-            "-o/dev/sdc",
-            "/dev/disk/by-id/x",
-        ] {
-            assert!(dev_ok(no).is_err(), "{no}");
+        for no in [&b"yes\n"[..], b"YES!", b" YES", b"\nYES\n", b"YES\xff\n"] {
+            assert!(!said(no), "{:?}", no.escape_ascii().to_string());
         }
+    }
+
+    /// The prompt itself comes back as the line typed, but only when all of
+    /// it is out before the line is read.
+    #[test]
+    fn the_prompt_is_out_before_the_answer_is_read() {
+        let (out, back) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Nothing there yet is an error, not a wait.
+        back.set_nonblocking(true).unwrap();
+        let mut out = std::io::BufWriter::new(out);
+        let yes = ask_yes("YES\n", &mut std::io::BufReader::new(back), &mut out);
+        assert!(yes, "read before the prompt was out");
+    }
+
+    #[test]
+    fn small_answers() {
+        // autorewritten
+        let mut live = Live::default();
+        assert_eq!(live.resolve("/proc/self/root/usr"), "/usr", "a link");
+        assert_eq!(live.resolve("/none/../usr"), "/none/../usr", "as given");
+        // Others write there: asked until two answers agree.
+        let avail = || live.sys().statvfs("/usr").unwrap().2;
+        let agree = (0..1000).any(|_| live.free(Path::new("/usr")) == Some(avail()));
+        assert!(agree, "not the bytes available");
+        assert_eq!(live.free(Path::new("/none")), None);
+        let [a, b] = [live.new_uuid().unwrap(), live.new_uuid().unwrap()];
+        assert!(crate::installid::is_uuid(&a) && a != b, "{a} {b}");
+        assert_eq!(a, a.to_lowercase());
+    }
+
+    /// A marker's file under `/run`, and `confirm` with no terminal: this
+    /// test runs itself again, as `/live-test`, in a box with an empty root,
+    /// no devices and nothing of the machine's but its programs.
+    #[test]
+    fn in_a_box() {
+        // autorewritten
+        if std::env::args().next().as_deref() == Some("/live-test") {
+            return boxed();
+        }
+        let test = std::env::current_exe().unwrap();
+        let bwrap = |run: &str| {
+            let options = "--unshare-all --dir /run/bko-backup/stick-iso/.disk --ro-bind /usr /usr \
+                --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind";
+            let mut bwrap = std::process::Command::new("bwrap");
+            bwrap.args(options.split(' ')).arg(&test).arg("/live-test");
+            bwrap.args(run.split(' ')).output()
+        };
+        let empty = bwrap("/usr/bin/true");
+        if !empty.as_ref().is_ok_and(|o| o.status.success()) {
+            return eprintln!("no box here, so not tested in one: {empty:?}");
+        }
+        let said = format!("{:?}", bwrap("/live-test stick::live::tests::in_a_box"));
+        assert!(said.contains(" 1 passed"), "failed, or no test: {said}");
+        assert!(!said.contains("Sure?"), "asked without a terminal: {said}");
+    }
+
+    /// `in_a_box`'s part in the box: an ordinary file is the marker.
+    fn boxed() {
+        // autorewritten
+        assert!(!Live::default().confirm("Sure? "), "yes without a terminal");
+        let marker = |live: &mut Live| live.marker(DEV);
+        let file = "/run/bko-backup/stick-iso/.disk/backotter.json";
+        std::fs::write(file, "{}").unwrap();
+        check(&[], marker, Ok(Some("{}".into())), &ISO);
+        // The read's error is said, not the umount's.
+        std::fs::write(file, " ".repeat(65537)).unwrap();
+        let why = "/.disk/backotter.json is 65537 bytes";
+        check(&[OK, OK, NONE], marker, Err(why), &ISO);
     }
 }

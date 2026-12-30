@@ -1,6 +1,7 @@
 //! What a file set gives, whichever format it is in: entries one after
 //! another, each file's data pushed into a sink.  `afio` and `star` are the
-//! two readers; `unpack` and `check` the two users.
+//! two readers.  `unpack` and `check` go through whole sets; `media` takes
+//! single files out of them.
 
 use crate::codec::Tools;
 use crate::entry::{self, RelPath, Time};
@@ -15,10 +16,13 @@ use std::sync::Arc;
 
 /// Where a file's data go.
 pub trait DataSink {
+    /// The file's next bytes.
+    ///
     /// # Errors
     ///
     /// See `SinkError`.
     fn data(&mut self, buf: &[u8]) -> Result<(), SinkError>;
+
     /// LEN bytes the archive itself records as a hole (star's map).
     ///
     /// # Errors
@@ -27,6 +31,7 @@ pub trait DataSink {
     fn hole(&mut self, len: u64) -> Result<(), SinkError>;
 }
 
+/// Why a sink takes no more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SinkError {
     /// This file can't be written (too big for the file system, say); the
@@ -40,7 +45,7 @@ pub enum SinkError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataError {
     /// The backup's side: damaged, cut short, or no program to unpack it.
-    /// What was read before it is in the sink.
+    /// What came before it is in the sink, or nearly all of that.
     Bad(String),
     Sink(SinkError),
 }
@@ -54,6 +59,7 @@ impl From<SinkError> for DataError {
 /// How a file's data ended, when they ended well.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DataEnd {
+    /// The file's length, holes and all.
     pub bytes: u64,
     /// Zeros after the compressed stream: the file changed while Mondo read
     /// it, and afio filled up the difference.
@@ -63,10 +69,13 @@ pub struct DataEnd {
     pub unsummed: bool,
 }
 
+/// What a set has next.
 pub enum Step {
     Entry(Box<entry::Entry>),
-    /// A member that gives no file: a control file, a name with `..`, a type
-    /// nobody knows.  The reader has already passed over its data.
+    /// What can't be restored, or only in doubt, and why: a member that gives
+    /// no file (a control file, a name with `..`, a type nobody knows), or
+    /// something of the entry that comes next (an ACL that makes no sense).
+    /// There are no data to ask for.
     Skipped {
         name: Vec<u8>,
         code: Code,
@@ -81,10 +90,12 @@ pub struct SetEnd {
     /// Files with more names than the set holds: the other names are in
     /// other sets, or weren't backed up.  afio only; star records no count.
     pub split_links: Vec<SplitLink>,
-    /// For the report's notes (data after the trailer, no end block).
+    /// For the report's notes (data after the set's end, say).
     pub notes: Vec<String>,
 }
 
+/// A file with more names than the set holds: those that are in the set, and
+/// how many it had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitLink {
     pub names: Vec<RelPath>,
@@ -93,15 +104,16 @@ pub struct SplitLink {
 
 /// The set can't be followed past OFFSET.  Everything after it is lost: a
 /// reader never searches for the next header, since a file's own data can
-/// look like one.
+/// look like one.  In a star set OFFSET counts what is unpacked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetDamage {
     pub offset: u64,
     pub text: String,
 }
 
+/// Goes through a set once, from its start.
 pub trait SetReader {
-    /// The next member.  Data not asked for since the last one are passed
+    /// What comes next.  Data not asked for since the last entry are passed
     /// over.  After `End` or an error it isn't called again.
     ///
     /// # Errors
@@ -110,9 +122,9 @@ pub trait SetReader {
     fn step(&mut self) -> Result<Step, SetDamage>;
 
     /// The data of the entry `step` has just given, once: a `Kind::File`, or
-    /// a link that `has_data`.
-    /// After `DataError::Bad` or `SinkError::File`, `step` still works
-    /// wherever the archive's own headers are readable.
+    /// a link that `has_data`.  After `DataError::Bad` or
+    /// `SinkError::File`, `step` still works wherever the archive's own
+    /// headers are readable.
     ///
     /// # Errors
     ///

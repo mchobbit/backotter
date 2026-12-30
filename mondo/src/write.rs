@@ -1025,11 +1025,18 @@ pub(crate) fn times_kept(
 /// As far into a file as a swap signature can be: a 64 KiB page's end.
 const HEAD: usize = 64 << 10;
 
+/// Whether HEAD has swap's magic.  It ends the first page, whose size is the
+/// source's: every one there is gets tried.
 fn has_swap_signature(head: &[u8]) -> bool {
     [4 << 10, 8 << 10, 16 << 10, 64 << 10].iter().any(|&page| {
-        head.get(page - 10..page)
-            .is_some_and(|s| s == b"SWAPSPACE2" || s == b"SWAP-SPACE")
+        head.get(..page)
+            .is_some_and(|p| p.ends_with(b"SWAPSPACE2") || p.ends_with(b"SWAP-SPACE"))
     })
+}
+
+/// N, or MOST if that is less.
+fn at_most(most: usize, n: u64) -> usize {
+    usize::try_from(n).map_or(most, |n| n.min(most))
 }
 
 /// Where a `FileSink` puts what it doesn't make a hole.
@@ -1050,7 +1057,7 @@ pub(crate) trait Out {
     fn zeros(&self, mut at: u64, mut len: u64) -> io::Result<()> {
         static ZEROS: [u8; HEAD] = [0; HEAD];
         while len > 0 {
-            let n = usize::try_from(len).map_or(HEAD, |n| n.min(HEAD));
+            let n = at_most(HEAD, len);
             self.write_all_at(&ZEROS[..n], at)?;
             at += n as u64;
             len -= n as u64;
@@ -1083,6 +1090,9 @@ impl Out for File {
     }
 }
 
+/// So many ranges are remembered before their room goes back, 16 bytes each.
+const PUNCHES: usize = 8192;
+
 /// Writes a file's data and decides about its holes.  The first `HEAD` bytes
 /// are held back until the swap signature is known.
 pub(crate) struct FileSink<'a> {
@@ -1102,7 +1112,8 @@ pub(crate) struct FileSink<'a> {
     /// Zero blocks passed over in a file that may turn out to have had no
     /// holes: at most every other one of `MONDO_BIG`'s blocks.
     passed: Vec<(u64, u64)>,
-    /// What is a hole for sure, and may have got room all the same: at most `PUNCHES`.
+    /// What is a hole for sure, and may have got room all the same: at most
+    /// `PUNCHES`.
     skipped: Vec<(u64, u64)>,
     /// Whether the file system has holes, as far as it has said.
     punches: bool,
@@ -1112,42 +1123,42 @@ pub(crate) struct FileSink<'a> {
 
 impl DataSink for FileSink<'_> {
     fn data(&mut self, buf: &[u8]) -> Result<(), SinkError> {
+        // autorewritten
         self.guard(|s| {
-            let mut buf = buf;
-            if let Some(head) = &mut s.head {
-                let (now, rest) = buf.split_at(buf.len().min(HEAD - head.len()));
-                head.extend_from_slice(now);
-                buf = rest;
-                if head.len() < HEAD {
-                    return Ok(());
-                }
-                s.settle()?;
+            let Some(head) = &mut s.head else {
+                return s.emit(buf);
+            };
+            let (now, rest) = buf.split_at(buf.len().min(HEAD - head.len()));
+            head.extend_from_slice(now);
+            if head.len() < HEAD {
+                return Ok(());
             }
-            s.emit(buf)
+            s.settle()?;
+            s.emit(rest)
         })
     }
 
     fn hole(&mut self, len: u64) -> Result<(), SinkError> {
+        // autorewritten
         self.guard(|s| {
-            let mut len = len;
-            if let Some(head) = &mut s.head {
-                let room = HEAD - head.len();
-                let now = usize::try_from(len).map_or(room, |n| n.min(room));
-                s.head_holes.push((head.len(), now));
-                head.resize(head.len() + now, 0);
-                len -= now as u64;
-                if head.len() < HEAD {
-                    return Ok(());
-                }
-                s.settle()?;
+            let Some(head) = &mut s.head else {
+                return s.pass(len);
+            };
+            let now = at_most(HEAD - head.len(), len);
+            s.head_holes.push((head.len(), now));
+            head.resize(head.len() + now, 0);
+            if head.len() < HEAD {
+                return Ok(());
             }
-            s.pass(len)
+            s.settle()?;
+            s.pass(len - now as u64)
         })
     }
 }
 
 impl<'a> FileSink<'a> {
     pub(crate) fn new(file: &'a dyn Out, holes: Holes) -> Self {
+        // autoreviewed: original kept
         Self {
             file,
             holes,
@@ -1170,19 +1181,16 @@ impl<'a> FileSink<'a> {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(), SinkError>,
     ) -> Result<(), SinkError> {
-        if let Some(e) = &self.failed {
-            return Err(e.clone());
+        if self.failed.is_none() {
+            self.failed = f(self).err();
         }
-        let r = f(self);
-        if let Err(e) = &r {
-            self.failed = Some(e.clone());
-        }
-        r
+        self.failed.clone().map_or(Ok(()), Err)
     }
 
     /// The head is all there: whether holes are allowed, then the head
     /// itself.
     fn settle(&mut self) -> Result<(), SinkError> {
+        // autoreviewed: original kept
         let Some(head) = self.head.take() else {
             return Ok(());
         };
@@ -1220,6 +1228,7 @@ impl<'a> FileSink<'a> {
 
     /// A hole the archive names.
     fn pass(&mut self, len: u64) -> Result<(), SinkError> {
+        // autoreviewed: original kept
         let end = self.after(len)?;
         if self.swap {
             self.zeros(self.pos, len)?;
@@ -1239,13 +1248,14 @@ impl<'a> FileSink<'a> {
         self.write(&part, self.pos - part.len() as u64)
     }
 
+    /// The next bytes, of which zeros can become holes a block at a time.
     fn emit(&mut self, mut buf: &[u8]) -> Result<(), SinkError> {
+        // autorewritten
         let end = self.after(buf.len() as u64)?;
-        if buf.is_empty() {
-            return Ok(());
-        }
         if self.swap || self.holes == Holes::AsGiven {
-            self.write(buf, self.pos)?;
+            if !buf.is_empty() {
+                self.write(buf, self.pos)?;
+            }
             self.pos = end;
             return Ok(());
         }
@@ -1253,46 +1263,38 @@ impl<'a> FileSink<'a> {
             let (now, rest) = buf.split_at(buf.len().min(HOLE - self.part.len()));
             self.part.extend_from_slice(now);
             self.pos += now.len() as u64;
-            buf = rest;
             if self.part.len() < HOLE {
                 return Ok(());
             }
             let block = std::mem::take(&mut self.part);
             self.blocks(&block, self.pos - HOLE as u64)?;
+            buf = rest;
         }
-        let whole = buf.len() - buf.len() % HOLE;
-        self.blocks(&buf[..whole], self.pos)?;
-        self.part.extend_from_slice(&buf[whole..]);
+        let (whole, rest) = buf.split_at(buf.len() - buf.len() % HOLE);
+        self.blocks(whole, self.pos)?;
+        self.part.extend_from_slice(rest);
         self.pos = end;
         Ok(())
     }
 
     /// Whole blocks at AT: what isn't zeros in as few writes as can be.
     fn blocks(&mut self, buf: &[u8], at: u64) -> Result<(), SinkError> {
-        let is_zero = |b: &[u8]| b.iter().all(|&x| x == 0);
-        for run in buf
-            .chunks(HOLE)
-            .map(|b| (is_zero(b), b.len()))
-            .scan(0, |start, (zero, len)| {
-                let s = *start;
-                *start += len;
-                Some((zero, s, s + len))
-            })
-            .fold(Vec::<(bool, usize, usize)>::new(), |mut runs, r| {
-                match runs.last_mut() {
-                    Some(last) if last.0 == r.0 => last.2 = r.2,
-                    _ => runs.push(r),
-                }
-                runs
-            })
-        {
-            let (zero, start, end) = run;
+        // autorewritten
+        let zero = |block: &[u8]| block.iter().all(|&b| b == 0);
+        let mut blocks = buf.chunks(HOLE).map(zero).peekable();
+        let mut start = 0;
+        while let Some(zero) = blocks.next() {
+            let mut end = start + HOLE;
+            while blocks.next_if_eq(&zero).is_some() {
+                end += HOLE;
+            }
             let from = at + start as u64;
             if zero {
                 self.zero_run(from, (end - start) as u64)?;
             } else {
                 self.write(&buf[start..end], from)?;
             }
+            start = end;
         }
         Ok(())
     }
@@ -1305,69 +1307,69 @@ impl<'a> FileSink<'a> {
         Ok(())
     }
 
-    /// LEN bytes at AT are a hole, and nothing is written to them.  XFS has given them
-    /// room all the same, if they come soon after the end of what was written: while a
-    /// file grows it sets some aside behind its end.
+    /// LEN bytes at AT are a hole, and nothing is written to them.  XFS has
+    /// given them room all the same, if they come soon after the end of what
+    /// was written: while a file grows it sets some aside behind its end.
     fn skip(&mut self, at: u64, len: u64) -> Result<(), SinkError> {
+        // autorewritten
         self.sparse = true;
         if self.punches {
             add(&mut self.skipped, at, len);
         }
-        if self.skipped.len() < PUNCHES {
-            return Ok(());
+        if self.skipped.len() >= PUNCHES {
+            // Behind the last one more can still be set aside.
+            let last = self.skipped.pop();
+            self.punch(None)?;
+            self.skipped.extend(last);
         }
-        // Behind the last one more can still be set aside.
-        let last = self.skipped.pop();
-        self.punch(None)?;
-        self.skipped.extend(last);
         Ok(())
     }
 
-    /// The room of what was skipped goes back, in whole blocks.  Without that the file is
-    /// as good, but larger.  END is the file's, once nothing more is written: the block a
-    /// hole ends in there has nothing else in it.
+    /// The room of what was skipped goes back, in whole blocks.  Without that
+    /// the file is as good, but larger.  END is the file's, once nothing more
+    /// is written: the block a hole ends in there has nothing else in it.
     fn punch(&mut self, end: Option<u64>) -> Result<(), SinkError> {
+        // autorewritten
         if self.skipped.is_empty() {
             return Ok(());
         }
         let block = self.file.block();
+        let up = |n: u64| {
+            let up = n.checked_next_multiple_of(block);
+            up.filter(|&n| i64::try_from(n).is_ok())
+        };
         for (at, len) in std::mem::take(&mut self.skipped) {
-            let mut to = at + len;
-            let up = to.checked_next_multiple_of(block);
-            match up.filter(|&n| Some(to) == end && i64::try_from(n).is_ok()) {
-                Some(up) => to = up,
-                None if Some(to) == end => {}
-                None => to -= to % block,
-            }
-            let Some(at) = at.checked_next_multiple_of(block).filter(|&at| at < to) else {
+            let stop = at + len;
+            let to = if end == Some(stop) {
+                up(stop).unwrap_or(stop)
+            } else {
+                stop - stop % block
+            };
+            let Some(at) = up(at).filter(|&at| at < to) else {
                 continue;
             };
-            match self.file.punch(at, to - at) {
-                Ok(()) => {}
-                // The rest of the disk isn't in order either.
-                Err(e) if matches!(e.raw_os_error(), Some(sys::EIO | sys::EROFS)) => {
-                    return Err(failure(&e));
-                }
-                Err(_) => {
-                    self.punches = false;
-                    break;
-                }
+            let Err(e) = self.file.punch(at, to - at) else {
+                continue;
+            };
+            // The rest of the disk isn't in order either.
+            if matches!(e.raw_os_error(), Some(sys::EIO | sys::EROFS)) {
+                return Err(failure(&e));
             }
+            self.punches = false;
+            break;
         }
         Ok(())
     }
 
     /// The end of the file, or of what could be read of it.
     pub(crate) fn finish(&mut self) -> Result<(), SinkError> {
+        // autorewritten
         self.guard(|s| {
-            if s.holes == Holes::Unknown {
-                if let Some(head) = &s.head {
-                    // Too short for holes: one write.
-                    s.swap = has_swap_signature(head);
-                    let head = std::mem::take(&mut s.head).unwrap_or_default();
-                    s.write(&head, 0)?;
-                    s.pos = head.len() as u64;
-                }
+            if let Some(head) = s.head.take_if(|_| s.holes == Holes::Unknown) {
+                // Too short for holes: one write.
+                s.swap = has_swap_signature(&head);
+                s.write(&head, 0)?;
+                s.pos = head.len() as u64;
             }
             s.settle()?;
             s.flush_part()?;
@@ -1393,9 +1395,6 @@ impl<'a> FileSink<'a> {
         })
     }
 }
-
-/// So many ranges are remembered before their room goes back, 16 bytes each.
-const PUNCHES: usize = 8192;
 
 /// LEN bytes at AT to ALL, together with the last if they come right after it.
 fn add(all: &mut Vec<(u64, u64)>, at: u64, len: u64) {

@@ -2,10 +2,10 @@
 
 use crate::entry::show;
 use crate::sys;
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
 use std::path::Path;
 
 /// Of a layout's file.  The biggest one with 4096 of everything is smaller.
@@ -90,70 +90,79 @@ impl Spot {
     ///
     /// Something has the name by now, or what the file system gives.
     pub fn place(&self, data: &[u8]) -> Result<(), String> {
-        self.beside(
-            data,
-            |_| Ok(()),
-            |temp| sys::rename_new(&self.dir, temp, &self.name),
-        )
+        // autorewritten
+        self.with_temp(|file, temp| {
+            file.write_all(data)?;
+            file.sync_all()?;
+            sys::rename_new(&self.dir, temp, &self.name)
+        })
         .map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists => self.taken(),
-            _ => format!("{} can't be written: {e}", self.shown),
+            _ => self.unwritten(&e),
         })
     }
 
-    /// DATA in place of the file, with its owner and mode.
+    /// DATA in place of the file, with its owner, group and permissions (not
+    /// the set-id and sticky bits).  Where it can't have both that owner and
+    /// that group, it is ours and 0600.
     ///
     /// # Errors
     ///
     /// What the file system gives; the file is then as it was.
     pub fn replace(&self, data: &[u8]) -> Result<(), String> {
-        let like = |f: &File| {
-            let old = sys::open_path(&self.dir, &self.name)?.metadata()?;
-            let new = f.metadata()?;
-            if (old.uid(), old.gid()) != (new.uid(), new.gid())
-                && std::os::unix::fs::fchown(f, Some(old.uid()), Some(old.gid())).is_err()
-            {
-                // Another's file, and not root: then it is ours, for us alone.
-                return Ok(());
-            }
-            let mode = std::os::unix::fs::PermissionsExt::from_mode(old.mode() & 0o777);
-            f.set_permissions(mode)
-        };
-        self.beside(data, like, |temp| sys::rename(&self.dir, temp, &self.name))
-            .map_err(|e| format!("{} can't be written: {e}", self.shown))
+        self.with_temp(|file, temp| {
+            file.write_all(data)?;
+            self.copy_owner_and_mode(file)?;
+            file.sync_all()?;
+            sys::rename(&self.dir, temp, &self.name)
+        })
+        .map_err(|e| self.unwritten(&e))
     }
 
-    /// DATA in a new file beside it, made ready by LIKE and moved by MOVE.
-    fn beside(
-        &self,
-        data: &[u8],
-        like: impl Fn(&File) -> io::Result<()>,
-        put: impl Fn(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let mut n = 0;
-        // One may be left from a run that was killed under the same number.
-        let (temp, mut f) = loop {
-            let temp = format!(".bko-mondo-layout.{}.{n}", std::process::id()).into_bytes();
-            match sys::create_file(&self.dir, &temp) {
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
-                r => break (temp, r?),
-            }
-        };
-        let done = f
-            .write_all(data)
-            .and_then(|()| like(&f))
-            .and_then(|()| f.sync_all())
-            .and_then(|()| put(&temp));
-        if done.is_err() {
+    fn unwritten(&self, e: &io::Error) -> String {
+        format!("{} can't be written: {e}", self.shown)
+    }
+
+    /// Has FILL write a new file and move it to the name; if that fails, the
+    /// new file goes again.  FILL gets the file and the name it has till then.
+    fn with_temp(&self, fill: impl FnOnce(&mut File, &[u8]) -> io::Result<()>) -> io::Result<()> {
+        // autorewritten
+        let (mut file, temp) = self.create_temp()?;
+        let done = fill(&mut file, &temp);
+        if done.is_ok() {
+            // It is in place; not every file system can sync a directory.
+            let _ = sys::reopen_dir(&self.dir).and_then(|dir| dir.sync_all());
+        } else {
             // What stopped it is what counts.
             let _ = sys::remove(&self.dir, &temp, false);
-            return done;
         }
-        // It is in place; not every file system can sync a directory.
-        if let Ok(d) = sys::reopen_dir(&self.dir) {
-            let _ = d.sync_all();
+        done
+    }
+
+    /// A new file in the directory, for us alone, and its name.
+    fn create_temp(&self) -> io::Result<(File, Vec<u8>)> {
+        // autorewritten
+        let mut n = 0;
+        loop {
+            let temp = format!(".bko-mondo-layout.{}.{n}", std::process::id()).into_bytes();
+            match sys::create_file(&self.dir, &temp) {
+                // One may be left from a run that was killed under the same number.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+                made => return Ok((made?, temp)),
+            }
         }
-        Ok(())
+    }
+
+    /// FILE gets the owner, group and permissions of what has the name now.
+    fn copy_owner_and_mode(&self, file: &File) -> io::Result<()> {
+        let old = self.metadata()?;
+        let new = file.metadata()?;
+        let same_owner = (old.uid(), old.gid()) == (new.uid(), new.gid());
+        if !same_owner && fchown(file, Some(old.uid()), Some(old.gid())).is_err() {
+            // It can't be given away: then it is ours, for us alone.
+            return Ok(());
+        }
+        file.set_permissions(Permissions::from_mode(old.mode() & 0o777))
     }
 }
 
@@ -161,7 +170,7 @@ impl Spot {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
 
     struct Tmp(PathBuf);
@@ -218,7 +227,7 @@ mod tests {
         let tmp = Tmp::new("replace");
         let path = tmp.0.join("a.json");
         fs::write(&path, "one").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
         let spot = Spot::find(&path).unwrap();
         spot.replace(b"two").unwrap();
         assert_eq!(

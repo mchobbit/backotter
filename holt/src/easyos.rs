@@ -388,6 +388,236 @@ pub fn refusal(v: &Value) -> Option<String> {
     (!why.is_empty()).then(|| why.join("; "))
 }
 
+// ---- finding the disk ---------------------------------------------------
+
+fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
+    v.str_at(path)
+}
+
+fn parts(d: &Value) -> impl Iterator<Item = &Value> {
+    d.arr_at(&["partitions"]).iter()
+}
+
+fn mounted_at(p: &Value) -> Vec<String> {
+    let places = p.arr_at(&["mounted_at"]).iter();
+    places
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+fn name(v: &Value) -> String {
+    s(v, &["name"]).unwrap_or_default().to_string()
+}
+
+/// The names of ALL, as a message lists them.
+fn names<'a>(all: impl Iterator<Item = &'a Value>) -> String {
+    all.map(name).collect::<Vec<_>>().join(", ")
+}
+
+/// The node a partition is read through.
+fn node(p: &Value) -> String {
+    s(p, &["path"]).map_or_else(|| format!("/dev/{}", name(p)), str::to_string)
+}
+
+fn fstype(p: &Value) -> &str {
+    s(p, &["content", "type"]).unwrap_or_default()
+}
+
+/// `fstype`, or NONE where there is none known.
+fn fstype_or<'a>(p: &'a Value, none: &'a str) -> &'a str {
+    Some(fstype(p)).filter(|ty| !ty.is_empty()).unwrap_or(none)
+}
+
+fn fs_uuid(p: &Value) -> String {
+    s(p, &["content", "uuid"])
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// The image's FAT: MBR type ef, holding FAT.
+fn is_fat(p: &Value) -> bool {
+    s(p, &["type"]).is_some_and(|ty| ty.eq_ignore_ascii_case("0xef")) && fstype(p) == "vfat"
+}
+
+/// Where the working partition P is in the tree: /mnt/<its kernel name>,
+/// as `EasyOS`'s initrd mounts it (None for a name that isn't one).
+pub fn wkg_at(p: &Value) -> Option<String> {
+    let kname = name(p);
+    crate::sys::safe_name(&kname, b"-_").then(|| format!("{WKG_PARENT}/{kname}"))
+}
+
+/// What `find` found: the disk, its FAT and the working partition.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub disk: Value,
+    pub wkg: Value,
+    pub esp: Option<Value>,
+}
+
+/// Refusals and warnings, each with its code.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    pub refusals: Vec<(&'static str, String)>,
+    pub warnings: Vec<(&'static str, String)>,
+}
+
+impl Said {
+    /// Refuses the dump, once for the same MSG.
+    fn refuse(&mut self, code: &'static str, msg: impl Into<String>) {
+        add_once(&mut self.refusals, code, msg.into());
+    }
+
+    /// Warns of MSG here and in the dump's own warnings.
+    fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
+        let msg = msg.into();
+        sys.warn(msg.clone());
+        add_once(&mut self.warnings, code, msg);
+    }
+}
+
+/// Adds MSG with its CODE to LIST, unless it is there (with any code).
+fn add_once(list: &mut Vec<(&'static str, String)>, code: &'static str, msg: String) {
+    if !list.iter().any(|(_, said)| *said == msg) {
+        list.push((code, msg));
+    }
+}
+
+/// The disk among DISKS holding the working partition whose file system
+/// UUID is UUID, with its FAT; the layout's faults said in SAID.  None
+/// (said) when no partition has it, or more than one, or a whole disk.
+pub fn find(disks: &[Value], uuid: &str, said: &mut Said) -> Option<Found> {
+    // autorewritten
+    let uuid = uuid.to_ascii_lowercase();
+    // Each with its disk; a disk with no partition table is its own.
+    let hits: Vec<(&Value, &Value)> = disks
+        .iter()
+        .flat_map(|d| std::iter::once(d).chain(parts(d)).map(move |p| (d, p)))
+        .filter(|(_, p)| fs_uuid(p) == uuid)
+        .collect();
+    let (disk, wkg) = match hits[..] {
+        [one] => one,
+        [] => {
+            said.refuse(
+                code::NOT_EASYOS,
+                format!(
+                    "EasyOS: no partition here has the file system UUID {uuid} the kernel's \
+                     command line names (wkg_uuid=): not EasyOS on a disk bko-holt reads"
+                ),
+            );
+            return None;
+        }
+        _ => {
+            said.refuse(
+                code::DUPLICATE,
+                format!(
+                    "EasyOS: {} file systems have the UUID {uuid} ({}): another copy of the \
+                     EasyOS image is attached (every one has the same UUID), and EasyOS boots \
+                     from the first it finds; detach it",
+                    hits.len(),
+                    names(hits.iter().map(|(_, p)| *p))
+                ),
+            );
+            return None;
+        }
+    };
+    if std::ptr::eq(disk, wkg) {
+        said.refuse(
+            code::LAYOUT,
+            format!(
+                "EasyOS: the working partition {} is a whole disk, not a partition of EasyOS's \
+                 MBR image",
+                name(wkg)
+            ),
+        );
+        return None;
+    }
+    check_layout(disk, wkg, said);
+    Some(Found {
+        disk: disk.clone(),
+        wkg: wkg.clone(),
+        esp: the_fat(disk, said).cloned(),
+    })
+}
+
+/// The disk's faults for this module: not MBR, a working partition that
+/// isn't ext4, or a partition that is neither the FAT, the working
+/// partition nor swap (load would make it again empty).
+fn check_layout(disk: &Value, wkg: &Value, said: &mut Said) {
+    // autorewritten
+    let (disk_name, wkg_name) = (name(disk), name(wkg));
+    let table = s(disk, &["partition_table", "type"]).unwrap_or("unknown");
+    if table != "dos" {
+        said.refuse(
+            code::LAYOUT,
+            format!(
+                "EasyOS: {disk_name}'s partition table is {table}, not MBR: bko-holt restores the \
+                 layout of EasyOS's drive image (MBR, the FAT and the ext4) only"
+            ),
+        );
+    }
+    if fstype(wkg) != "ext4" {
+        said.refuse(
+            code::NOT_EXT4,
+            format!(
+                "EasyOS: the working partition {wkg_name} is {}, not ext4: bko-holt reads the \
+                 image's ext4 only",
+                fstype_or(wkg, "of no known type")
+            ),
+        );
+    }
+    let others: Vec<String> = parts(disk)
+        .filter(|p| name(p) != wkg_name && !is_fat(p) && fstype(p) != "swap")
+        .map(|p| format!("{} ({})", name(p), fstype_or(p, "no file system")))
+        .collect();
+    if !others.is_empty() {
+        said.refuse(
+            code::LAYOUT,
+            format!(
+                "EasyOS: {disk_name} has other partitions besides the FAT and the working \
+                 partition ({}): they wouldn't be in the backup, and a restore would make them \
+                 again empty; back them up on their own, or dump with them on another disk",
+                others.join(", ")
+            ),
+        );
+    }
+}
+
+/// DISK's one FAT; None (said) when it has none, or more.
+fn the_fat<'a>(disk: &'a Value, said: &mut Said) -> Option<&'a Value> {
+    // autorewritten
+    let fats: Vec<&Value> = parts(disk).filter(|p| is_fat(p)).collect();
+    match fats[..] {
+        [one] => return Some(one),
+        [] => said.refuse(
+            code::FAT,
+            format!(
+                "EasyOS: {} has no FAT partition of MBR type ef: bko-holt restores EasyOS's \
+                 image (Limine on a small FAT, p1) only",
+                name(disk)
+            ),
+        ),
+        _ => said.refuse(
+            code::LAYOUT,
+            format!(
+                "EasyOS: {} has {} FAT partitions of type ef ({}): the image has one",
+                name(disk),
+                fats.len(),
+                names(fats.iter().copied())
+            ),
+        ),
+    }
+    None
+}
+
+/// Whether a disk read offline may hold `EasyOS`'s image: an MBR table with
+/// a FAT of type ef and an ext4.
+pub fn may_be_easyos_disk(d: &Value) -> bool {
+    s(d, &["partition_table", "type"]) == Some("dos")
+        && parts(d).any(is_fat)
+        && parts(d).any(|p| fstype(p) == "ext4")
+}
+
 /// The SHA-256 of the file at ABS, None unreadable.
 fn sha(sys: &Sys, abs: &str) -> Option<String> {
     crate::bytes::sha256_file(&sys.p(abs)).ok()
@@ -499,178 +729,6 @@ fn some_of(list: &[String]) -> String {
         s.push_str(&format!(" and {} more", list.len() - FSCRYPT_SHOWN));
     }
     s
-}
-
-// ---- finding the disk ---------------------------------------------------
-
-fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
-    v.at(path).and_then(Value::as_str)
-}
-
-fn parts(d: &Value) -> impl Iterator<Item = &Value> {
-    d.get("partitions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-}
-
-fn mounted_at(p: &Value) -> Vec<String> {
-    p.get("mounted_at")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
-}
-
-fn name(v: &Value) -> String {
-    s(v, &["name"]).unwrap_or("").to_string()
-}
-
-/// The node a partition is read through.
-fn node(p: &Value) -> String {
-    s(p, &["path"]).map_or_else(|| format!("/dev/{}", name(p)), str::to_string)
-}
-
-fn fstype(p: &Value) -> &str {
-    s(p, &["content", "type"]).unwrap_or("")
-}
-
-fn fs_uuid(p: &Value) -> String {
-    s(p, &["content", "uuid"])
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-/// The image's FAT: MBR type ef, holding FAT.
-fn is_fat(p: &Value) -> bool {
-    s(p, &["type"]).is_some_and(|t| t.eq_ignore_ascii_case("0xef")) && fstype(p) == "vfat"
-}
-
-/// Where the working partition P is in the tree: /mnt/<its kernel name>,
-/// as EasyOS's initrd mounts it (None for a name that isn't one).
-pub fn wkg_at(p: &Value) -> Option<String> {
-    let n = name(p);
-    crate::sys::safe_name(&n, b"-_").then(|| format!("{WKG_PARENT}/{n}"))
-}
-
-/// What `find` found: the disk, its FAT and the working partition.
-#[derive(Debug, Clone)]
-pub struct Found {
-    pub disk: Value,
-    pub wkg: Value,
-    pub esp: Option<Value>,
-}
-
-/// Refusals and warnings, each with its code.
-#[derive(Debug, Clone, Default)]
-pub struct Said {
-    pub refusals: Vec<(&'static str, String)>,
-    pub warnings: Vec<(&'static str, String)>,
-}
-
-impl Said {
-    fn refuse(&mut self, code: &'static str, msg: impl Into<String>) {
-        let msg = msg.into();
-        if !self.refusals.iter().any(|(_, m)| *m == msg) {
-            self.refusals.push((code, msg));
-        }
-    }
-
-    fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
-        let msg = msg.into();
-        sys.warn(msg.clone());
-        if !self.warnings.iter().any(|(_, m)| *m == msg) {
-            self.warnings.push((code, msg));
-        }
-    }
-}
-
-/// The disk among DISKS holding the working partition whose file system
-/// UUID is UUID, with its FAT; the layout's faults said in SAID.  None
-/// (said) when no partition has it.
-pub fn find(disks: &[Value], uuid: &str, said: &mut Said) -> Option<Found> {
-    let uuid = uuid.to_ascii_lowercase();
-    let hits: Vec<(Value, Value)> = disks
-        .iter()
-        .flat_map(|d| {
-            let whole = (fs_uuid(d) == uuid).then(|| (d.clone(), d.clone()));
-            whole.into_iter().chain(
-                parts(d)
-                    .filter(|p| fs_uuid(p) == uuid)
-                    .map(|p| (d.clone(), p.clone()))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    let (disk, wkg) = match hits.as_slice() {
-        [] => {
-            said.refuse(code::NOT_EASYOS, format!("EasyOS: no partition here has the file system UUID {uuid} the kernel's command line names (wkg_uuid=): not EasyOS on a disk bko-holt reads"));
-            return None;
-        }
-        [one] => one.clone(),
-        more => {
-            said.refuse(code::DUPLICATE, format!("EasyOS: {} file systems have the UUID {uuid} ({}): another copy of the EasyOS image is attached (every one has the same UUID), and EasyOS boots from the first it finds; detach it", more.len(), more.iter().map(|(_, p)| name(p)).collect::<Vec<_>>().join(", ")));
-            return None;
-        }
-    };
-    if wkg == disk {
-        said.refuse(code::LAYOUT, format!("EasyOS: the working partition {} is a whole disk, not a partition of EasyOS's MBR image", name(&wkg)));
-        return None;
-    }
-    check_layout(&disk, &wkg, said);
-    let fats: Vec<&Value> = parts(&disk).filter(|p| is_fat(p)).collect();
-    let esp = match fats.as_slice() {
-        [] => {
-            said.refuse(code::FAT, format!("EasyOS: {} has no FAT partition of MBR type ef: bko-holt restores EasyOS's image (Limine on a small FAT, p1) only", name(&disk)));
-            None
-        }
-        [e] => Some((*e).clone()),
-        more => {
-            said.refuse(
-                code::LAYOUT,
-                format!(
-                    "EasyOS: {} has {} FAT partitions of type ef ({}): the image has one",
-                    name(&disk),
-                    more.len(),
-                    more.iter().map(|p| name(p)).collect::<Vec<_>>().join(", ")
-                ),
-            );
-            None
-        }
-    };
-    Some(Found { disk, wkg, esp })
-}
-
-/// The disk's faults for this module: not MBR, a working partition that
-/// isn't ext4, or a partition that is neither the FAT, the working
-/// partition nor swap (load would make it again empty).
-fn check_layout(disk: &Value, wkg: &Value, said: &mut Said) {
-    let dn = name(disk);
-    if s(disk, &["partition_table", "type"]) != Some("dos") {
-        said.refuse(code::LAYOUT, format!("EasyOS: {dn}'s partition table is {}, not MBR: bko-holt restores the layout of EasyOS's drive image (MBR, the FAT and the ext4) only", s(disk, &["partition_table", "type"]).unwrap_or("unknown")));
-    }
-    if fstype(wkg) != "ext4" {
-        said.refuse(code::NOT_EXT4, format!("EasyOS: the working partition {} is {}, not ext4: bko-holt reads the image's ext4 only", name(wkg), if fstype(wkg).is_empty() { "of no known type" } else { fstype(wkg) }));
-    }
-    let others: Vec<String> = parts(disk)
-        .filter(|p| name(p) != name(wkg) && !is_fat(p) && fstype(p) != "swap")
-        .map(|p| {
-            format!(
-                "{} ({})",
-                name(p),
-                if fstype(p).is_empty() {
-                    "no file system"
-                } else {
-                    fstype(p)
-                }
-            )
-        })
-        .collect();
-    if !others.is_empty() {
-        said.refuse(code::LAYOUT, format!("EasyOS: {dn} has other partitions besides the FAT and the working partition ({}): they wouldn't be in the backup, and a restore would make them again empty; back them up on their own, or dump with them on another disk", others.join(", ")));
-    }
 }
 
 // ---- reading -------------------------------------------------------------
@@ -1378,14 +1436,6 @@ fn add_warning_code(v: &mut Value, c: &str) {
             a.push(Value::from(c));
         }
     }
-}
-
-/// Whether a disk read offline may hold EasyOS's image: an MBR table with
-/// a FAT of type ef and an ext4.
-pub fn may_be_easyos_disk(d: &Value) -> bool {
-    s(d, &["partition_table", "type"]) == Some("dos")
-        && parts(d).any(is_fat)
-        && parts(d).any(|p| fstype(p) == "ext4")
 }
 
 /// boot.easyos of the disks DISKS read offline (`dump --disk`), None when no

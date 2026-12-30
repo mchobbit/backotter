@@ -75,25 +75,118 @@ mod tests {
     use super::*;
     use crate::term::out::Lines;
 
-    fn sz(rows: u16, cols: u16) -> Size {
-        Size { rows, cols, assumed: false }
+    fn notice(rows: u16, cols: u16) -> Canvas {
+        let c = too_small(Size { rows, cols, assumed: false });
+        assert_eq!((c.rows(), c.cols()), (rows.max(1), cols.max(1)), "the terminal's own size");
+        assert_eq!(c.cursor, None, "no focus");
+        c
     }
 
+    /// The glyph rows, less the blanks at their ends.
+    fn screen(c: &Canvas) -> Vec<String> {
+        let dump = c.dump(Lines::Ascii, true);
+        dump.lines().take(c.rows().into()).map(|l| l.trim_end().into()).collect()
+    }
+
+    /// The attribute letters: b the background, d the box, s its shadow.
+    fn attrs(c: &Canvas) -> Vec<String> {
+        let dump = c.dump(Lines::Ascii, true);
+        dump.lines().skip(usize::from(c.rows()) + 1).take(c.rows().into()).map(String::from).collect()
+    }
+
+    /// The narrowest box in the fewest rows.
     #[test]
-    fn small_sizes_get_three_lines() {
-        for s in [sz(9, 60), sz(24, 39), sz(1, 1), sz(10, 40)] {
-            let c = too_small(s);
-            assert_eq!((c.rows(), c.cols()), (s.rows, s.cols));
-            let d = c.dump(Lines::Ascii, true);
-            assert!(!d.contains('+'), "no box at {s:?}");
+    fn the_smallest_box() {
+        // autorewritten
+        let glyphs = [
+            " BackOtter rescue",
+            "",
+            "  +---- This window is too small ----+",
+            "  |                                  |",
+            "  | bko-rescue needs 80 columns and  |",
+            "  | 24 rows.                         |",
+            "  | This one has 40 columns and 15   |",
+            "  | rows.                            |",
+            "  |                                  |",
+            "  | Make the window bigger, or press |",
+            "  | p for plain mode: the same       |",
+            "  | questions, one line at a time.   |",
+            "  |                                  |",
+            "  +----------------------------------+",
+            " p: plain mode | s: shell | Enter: che>",
+        ];
+        let c = notice(15, 40);
+        assert_eq!(screen(&c), glyphs);
+        let (plain, top, side) = ("b".repeat(40), format!("bb{}bb", "d".repeat(36)), format!("bb{}sb", "d".repeat(36)));
+        let mut want = vec![plain.clone(), plain.clone(), top];
+        want.extend(vec![side; 11]);
+        want.push(plain);
+        assert_eq!(attrs(&c), want);
+    }
+
+    /// The shadow is under the box from its second column to one past its
+    /// last.  Where the box just fits, that is the key line's row, and the
+    /// shadow shows past the keys.
+    #[test]
+    fn the_shadow_under_the_box() {
+        assert_eq!(attrs(&notice(13, 53))[11..], [format!("bbb{}b", "s".repeat(49)), "b".repeat(53)]);
+        assert_eq!(attrs(&notice(12, 53))[11], format!("{}{}b", "b".repeat(46), "s".repeat(6)));
+    }
+
+    const TITLE: &str = " This window is too small ";
+
+    /// A narrower box wraps its text to more lines, so it needs more rows.
+    #[test]
+    fn the_box_shows_from_the_first_size_it_fits() {
+        for (cols, rows) in [(40, 15), (43, 15), (44, 14), (47, 14), (48, 13), (52, 13), (53, 12), (79, 12), (80, 12), (300, 12)]
+        {
+            let has_box = |rows| screen(&notice(rows, cols)).iter().any(|l| l.contains(TITLE));
+            assert!(has_box(rows) && has_box(rows + 1), "{cols} columns, {rows} rows");
+            assert!(!has_box(rows - 1), "{cols} columns, {} rows", rows - 1);
         }
-        let d = too_small(sz(3, 50)).dump(Lines::Ascii, true);
-        assert!(d.starts_with("bko-rescue needs 80x24; this is 50x3."), "{d}");
+        assert!(screen(&notice(100, 39))[2].starts_with("p: plain | "), "under 40 columns never");
+    }
+
+    /// Two columns are left on each side, but it is never wider than a
+    /// dialog; the title is in the middle.
+    #[test]
+    fn a_wider_terminal_has_a_wider_box() {
+        // autorewritten
+        for (cols, w) in [(53, 49), (54, 50), (79, 75), (80, 76), (81, 76), (300, 76)] {
+            let s = screen(&notice(20, cols));
+            assert_eq!(s[0], " BackOtter rescue");
+            // An odd cell goes after the title.
+            assert_eq!(s[2], format!("  +{TITLE:-^0$}+", w - 2), "{cols} columns");
+            assert_eq!(s[5], format!("  | {:1$} |", format!("This one has {cols} columns and 20 rows."), w - 4));
+            assert_eq!(s[19], " p: plain mode | s: shell | Enter: check again");
+        }
+        // The key line's 46 cells, and one that stays free.
+        assert!(screen(&notice(20, 47))[19].ends_with("again"));
+        assert!(screen(&notice(20, 46))[19].ends_with("aga>"));
     }
 
     #[test]
-    fn a_box_where_it_fits() {
-        let d = too_small(sz(20, 79)).dump(Lines::Utf8, true);
-        assert!(d.contains("This one has 79 columns and 20 rows.") && d.contains("This window is too small"));
+    fn three_lines_where_no_box_fits() {
+        // autorewritten
+        const BIGGER: &str = "Make it bigger, or press p for plain mode.";
+        const KEYS: &str = "p: plain | s: shell | Enter: check again";
+        for (rows, cols, want) in [
+            (11, 80, &["bko-rescue needs 80x24; this is 80x11.", BIGGER, KEYS][..]),
+            (9, 42, &["bko-rescue needs 80x24; this is 42x9.", BIGGER, KEYS]),
+            (2, 60, &["bko-rescue needs 80x24; this is 60x2.", BIGGER]),
+            (100, 39, &["bko-rescue needs 80x24; this is 39x100.", &format!("{}>", &BIGGER[..38]), &format!("{}>", &KEYS[..38])]),
+            (3, 2, &["b>", "M>", "p>"]),
+            (1, 1, &[">"]),
+            // A side of 0 is drawn as 1.
+            (0, 60, &["bko-rescue needs 80x24; this is 60x1."]),
+            (0, 0, &[">"]),
+        ] {
+            let c = notice(rows, cols);
+            let mut lines = screen(&c);
+            let under = lines.split_off(want.len());
+            assert_eq!(lines, want);
+            assert!(under.iter().all(String::is_empty), "{under:?}");
+            assert!(attrs(&c).iter().all(|r| r.chars().all(|a| a == 'b')));
+        }
     }
 }

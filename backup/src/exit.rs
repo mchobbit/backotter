@@ -1,32 +1,31 @@
 //! bko-backup's exit statuses (docs/design/bko-backup.md, "CLI"), and the
 //! reason a command stopped before its result.
 
-/// What a command's exit status says.
+/// What a command's exit status says; the numbers are the statuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
-    /// 0: the backup was made and read back (or the command did its job).
-    Checked,
-    /// 1: failed; a snapshot already saved stays `bko-unchecked`.  Also what
-    /// 0 becomes when the command's answer couldn't be written on standard
-    /// output (lib.rs `answer`).
-    Failed,
-    /// 2: bad arguments or config.
-    Usage,
-    /// 3: refused, and said why: an unsupported system or layout, an
-    /// uncovered file system, a token-only LUKS volume, another machine's
-    /// repository.
-    Refused,
-    /// 4: deferred (target absent, system busy, another run): the timer
-    /// tries again.
-    Deferred,
-    /// 5: checked, but files that couldn't be read were left out
-    /// (`partial:N`).
-    Partial,
-    /// 6: the repository is damaged; runs stop until `check --repair`.
-    Damaged,
+    /// The backup was made and read back (or the command did its job).
+    Checked = 0,
+    /// Failed.  A snapshot saved but not yet checked stays `bko-unchecked`.
+    /// Also what 0 becomes when the command's answer couldn't be written on
+    /// standard output (lib.rs `answer`).
+    Failed = 1,
+    /// Bad arguments or config.
+    Usage = 2,
+    /// Refused, and said why: an unsupported system or layout, an uncovered
+    /// file system, a token-only LUKS volume, another machine's repository.
+    Refused = 3,
+    /// Put off (target absent, system busy, another run): the timer tries
+    /// again.
+    Deferred = 4,
+    /// Checked, but files that couldn't be read were left out (`partial:N`).
+    Partial = 5,
+    /// The repository is damaged; runs stop until `check --repair`.
+    Damaged = 6,
 }
 
 impl Exit {
+    /// Every status, from 0 up.
     pub const ALL: [Self; 7] = [
         Self::Checked,
         Self::Failed,
@@ -39,15 +38,7 @@ impl Exit {
 
     /// The process's exit status.
     pub const fn code(self) -> u8 {
-        match self {
-            Self::Checked => 0,
-            Self::Failed => 1,
-            Self::Usage => 2,
-            Self::Refused => 3,
-            Self::Deferred => 4,
-            Self::Partial => 5,
-            Self::Damaged => 6,
-        }
+        self as u8
     }
 }
 

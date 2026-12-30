@@ -90,31 +90,8 @@ impl Drive for LocalDrive {
     }
 
     fn answers(&self) -> Result<(), String> {
-        let p = self.repo.with_file_name(PROBE);
-        // Bytes no earlier probe wrote.
-        let stamp = format!(
-            "{:?} {}\n",
-            std::time::SystemTime::now(),
-            std::process::id()
-        );
-        let bytes: Vec<u8> = stamp.bytes().cycle().take(PROBE_LEN).collect();
-        let back = written_and_read(&p, &bytes);
-        let _ = std::fs::remove_file(&p);
-        match back {
-            Ok(b) if b == bytes => {}
-            Ok(_) => return Err("it gave back other bytes than it was just given".into()),
-            // A full drive takes no new file, but it answers.
-            Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {}
-            Err(e) => return Err(format!("a write to it failed: {e}")),
-        }
-        let config = self.repo.join("config");
-        File::open(&config)
-            .and_then(|mut f| {
-                drop_pages(&f)?;
-                f.read_to_end(&mut Vec::new())
-            })
-            .map(drop)
-            .map_err(|e| format!("a read from it failed: {e}"))
+        takes_a_write(&self.repo.with_file_name(PROBE))?;
+        gives_a_read(&self.repo.join("config")).map_err(|e| format!("a read from it failed: {e}"))
     }
 }
 
@@ -215,13 +192,37 @@ fn is_loss(e: &Error) -> bool {
     )
 }
 
+/// The drive takes the new file P and gives its bytes back; P is removed
+/// again, however that went.  The error: why it doesn't.
+fn takes_a_write(p: &Path) -> Result<(), String> {
+    // autorewritten
+    // Bytes no earlier probe wrote.
+    let stamp = format!(
+        "{:?} {}\n",
+        std::time::SystemTime::now(),
+        std::process::id()
+    );
+    let bytes: Vec<u8> = stamp.bytes().cycle().take(PROBE_LEN).collect();
+    let back = written_and_read(p, &bytes);
+    let _ = std::fs::remove_file(p);
+    match back {
+        Ok(b) if b == bytes => Ok(()),
+        Ok(_) => Err("it gave back other bytes than it was just given".into()),
+        // A full drive takes no new file, but it answers.
+        Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => Ok(()),
+        Err(e) => Err(format!("a write to it failed: {e}")),
+    }
+}
+
 /// BYTES written as the new file P, synced, and read back from the drive.
 fn written_and_read(p: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    // autorewritten
     use std::os::unix::fs::OpenOptionsExt;
     // One a stopped check left.
-    match std::fs::remove_file(p) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
+    if let Err(e) = std::fs::remove_file(p)
+        && e.kind() != ErrorKind::NotFound
+    {
+        return Err(e);
     }
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -236,6 +237,14 @@ fn written_and_read(p: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut back = Vec::new();
     f.read_to_end(&mut back)?;
     Ok(back)
+}
+
+/// The file P read to its end from the drive, only to see that it can be.
+fn gives_a_read(p: &Path) -> std::io::Result<()> {
+    let mut f = File::open(p)?;
+    drop_pages(&f)?;
+    f.read_to_end(&mut Vec::new())?;
+    Ok(())
 }
 
 #[cfg(test)]

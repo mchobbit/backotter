@@ -32,9 +32,10 @@
 //! (`Builder::passphrase_cost_view`, `Builder::past_key_file`).
 
 use super::codes::{Note, NoteCode};
-use super::commands::{Builder, HookKey, kept_header_requirements, restorable_key_file};
+use super::commands::{Builder, HookKey, kept_header_requirements, luks2_keyslot_cost, restorable_key_file};
 use super::shell_quote;
 use crate::json::Value;
+use crate::lukskeys::{normal_path, slots_of, token_slots};
 
 /// A key file to give a key slot of its own in a container crypttab gives
 /// no key: the initramfs's, or one the dump recorded.
@@ -141,238 +142,280 @@ pub(crate) fn slots_around(n: Option<u64>, max: u64, given: bool) -> (Option<u64
 /// One checked entry of `content.key_files`.
 struct Recorded {
     path: String,
+    /// The key slot it opened; None where the dump's cryptsetup didn't say.
     slot: Option<u64>,
+    /// LUKS1: that slot's PBKDF2 iterations, which the dump read from the
+    /// header.
     iterations: Option<u64>,
 }
 
-/// The key slots LUKS VERSION has (`crate::lukskeys::slots_of`).
-fn slots_of(version: &str) -> u64 {
-    crate::lukskeys::slots_of(version)
+impl Recorded {
+    /// The entry E of a LUKS VERSION content whose tokens hold the slots
+    /// HELD, or why it is left out.  Its file has to be one the restore
+    /// brings back, written plainly, and its slot, where it gives one, one
+    /// that the version has and no token holds.
+    fn checked(e: &Value, version: &str, held: &[u64]) -> Result<Self, String> {
+        // autorewritten
+        let Some(k) = e.get_str("key_file") else {
+            return Err("an entry of the dump's key_files for it names no key file (a damaged dump): left out".to_string());
+        };
+        if !restorable_key_file(k) || !normal_path(k) {
+            return Err(format!(
+                "the dump found {k:?} opening it, which isn't a file the restore brings back (an absolute path in the restored tree, written plainly): no keyslot of it is added"
+            ));
+        }
+        let slot = match e.get("slot") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let Some(n) = v.as_u64().filter(|&n| n < slots_of(version)) else {
+                    return Err(format!(
+                        "the dump found {k} opening its key slot {}, which LUKS{version} hasn't (a damaged dump): no keyslot of it is added",
+                        v.compact()
+                    ));
+                };
+                if held.contains(&n) {
+                    return Err(format!(
+                        "the dump found {k} opening its key slot {n}, which a token holds (a damaged dump): no keyslot of it is added"
+                    ));
+                }
+                Some(n)
+            }
+        };
+        Ok(Self {
+            path: k.to_string(),
+            slot,
+            iterations: iterations_in(e, "iterations"),
+        })
+    }
+}
+
+/// The LUKS version of the content C, "2" where the dump doesn't say.
+fn version_of(c: &Value) -> &str {
+    c.get_str("version").unwrap_or("2")
+}
+
+/// The number of KEYSLOT, an entry of a LUKS2 content's `keyslots`.
+fn id_of(keyslot: &Value) -> Option<u64> {
+    keyslot.get_u64_lenient("id")
+}
+
+/// The LUKS2 content C's keyslot N.
+fn keyslot(c: &Value, n: u64) -> Option<&Value> {
+    c.arr_at(&["keyslots"]).iter().find(|k| id_of(k) == Some(n))
+}
+
+/// The PBKDF2 iterations that E, the record of a key file, has as FIELD, if
+/// cryptsetup takes as many: it makes no keyslot with fewer than 1000, and
+/// LUKS1's header has 32 bits for them.
+fn iterations_in(e: &Value, field: &str) -> Option<u64> {
+    e.get_u64(field)
+        .filter(|i| (1000..=u64::from(u32::MAX)).contains(i))
+}
+
+/// luksAddKey's options for the cost of a LUKS1 slot, all PBKDF2.
+fn luks1_cost(iterations: Option<u64>) -> Vec<String> {
+    let option = iterations.map(|i| format!("--pbkdf-force-iterations={i}"));
+    option.into_iter().collect()
 }
 
 impl Builder<'_> {
     /// The LUKS content under the container NAME.
     fn luks_content(&self, name: &str) -> Option<&Value> {
-        self.layout
-            .slaves(name)
-            .first()
-            .and_then(|u| self.layout.content(u))
+        self.layout.content(self.layout.slaves(name).first()?)
     }
 
-    /// The container NAME's `content.key_files`, checked: those whose key
-    /// file is a path the restore brings back (written plainly) and whose
-    /// slot the LUKS version has and no token holds, one per slot (PREFER's,
-    /// mkinitcpio's encrypt-hook file, when two files hold the same key,
-    /// else the first); and a note (OPEN_AS's) for each left out.  Empty
-    /// for a dump without the field.
-    fn recorded_key_files(&self, name: &str, open_as: &str, prefer: Option<&str>) -> (Vec<Recorded>, Vec<String>) {
-        let mut out: Vec<Recorded> = Vec::new();
+    /// The key files that the dump found opening the container NAME
+    /// (`content.key_files`), and a note, on `open_as`, for each entry left
+    /// out: a damaged one (`Recorded::checked`), and the second of two files
+    /// with the same key (a copy of one), which open the same slot.  Of those
+    /// PREFER, the initramfs's file, stays, else the first.  Files whose slot
+    /// isn't known all stay.  A path's second entry is left out without a
+    /// note.  Empty for a dump without the field.
+    fn recorded_key_files(
+        &self,
+        name: &str,
+        open_as: &str,
+        prefer: Option<&str>,
+    ) -> (Vec<Recorded>, Vec<String>) {
+        // autorewritten
+        let mut files: Vec<Recorded> = Vec::new();
         let mut notes = Vec::new();
         let Some(c) = self.luks_content(name) else {
-            return (out, notes);
+            return (files, notes);
         };
-        let Some(list) = c.get("key_files") else {
-            return (out, notes);
+        let list = match c.get("key_files") {
+            None => return (files, notes),
+            Some(Value::Arr(list)) => list,
+            Some(_) => {
+                notes.push(format!("{open_as}: the dump's key_files for it isn't a list (a damaged dump): no key file's slot is added"));
+                return (files, notes);
+            }
         };
-        let Some(list) = list.as_array() else {
-            notes.push(format!("{open_as}: the dump's key_files for it isn't a list (a damaged dump): no key file's slot is added"));
-            return (out, notes);
-        };
-        let version = c.get("version").and_then(Value::as_str).unwrap_or("2");
-        let max = slots_of(version);
-        let held = crate::lukskeys::token_slots(c);
+        let held = token_slots(c);
         for e in list {
-            let Some(k) = e.get("key_file").and_then(Value::as_str) else {
-                notes.push(format!("{open_as}: an entry of the dump's key_files for it names no key file (a damaged dump): left out"));
-                continue;
-            };
-            if !restorable_key_file(k) || !crate::lukskeys::normal_path(k) {
-                notes.push(format!("{open_as}: the dump found {k:?} opening it, which isn't a file the restore brings back (an absolute path in the restored tree, written plainly): no keyslot of it is added"));
-                continue;
-            }
-            let slot = match e.get("slot") {
-                None | Some(Value::Null) => None,
-                Some(v) => match v.as_u64().filter(|&n| n < max) {
-                    Some(n) => Some(n),
-                    None => {
-                        notes.push(format!("{open_as}: the dump found {k} opening its key slot {}, which LUKS{version} hasn't (a damaged dump): no keyslot of it is added", v.compact()));
-                        continue;
-                    }
-                },
-            };
-            if let Some(n) = slot.filter(|n| held.contains(n)) {
-                notes.push(format!("{open_as}: the dump found {k} opening its key slot {n}, which a token holds (a damaged dump): no keyslot of it is added"));
-                continue;
-            }
-            if out.iter().any(|r| r.path == k) {
-                continue;
-            }
-            let iterations = e
-                .get("iterations")
-                .and_then(Value::as_u64)
-                .filter(|&i| (1000..=u64::from(u32::MAX)).contains(&i));
-            let r = Recorded {
-                path: k.to_string(),
-                slot,
-                iterations,
-            };
-            if let Some(at) = slot.and_then(|_| out.iter().position(|o| o.slot == slot)) {
-                // Two files with the same bytes (a copy of one) open the
-                // same slot: one key, given its slot once.
-                let n = slot.unwrap_or_default();
-                if prefer == Some(k) {
-                    notes.push(format!("{open_as}: the dump found {} opening key slot {n}, the same key as {k}: it gets no slot of its own", out[at].path));
-                    out[at] = r;
-                } else {
-                    notes.push(format!("{open_as}: the dump found {k} opening key slot {n}, the same key as {}: it gets no slot of its own", out[at].path));
+            let mut file = match Recorded::checked(e, version_of(c), &held) {
+                Ok(file) => file,
+                Err(why) => {
+                    notes.push(format!("{open_as}: {why}"));
+                    continue;
                 }
+            };
+            if files.iter().any(|f| f.path == file.path) {
                 continue;
             }
-            out.push(r);
+            if let Some(n) = file.slot
+                && let Some(same) = files.iter_mut().find(|f| f.slot == Some(n))
+            {
+                if prefer == Some(file.path.as_str()) {
+                    std::mem::swap(same, &mut file);
+                }
+                notes.push(format!("{open_as}: the dump found {} opening key slot {n}, the same key as {}: it gets no slot of its own", file.path, same.path));
+            } else {
+                files.push(file);
+            }
         }
-        (out, notes)
+        (files, notes)
     }
 
-    /// For the LUKS container NAME (opened as `open_as`, its UUID `uuid`)
-    /// that OpenRC's dmcrypt opens with a key file (`storage.dmcrypt`; not
-    /// crypttab): the source's slot of that file, as the dump found it
-    /// (`tabbed_key`), and, where it is LUKS1's first active one, the
-    /// iterations of the passphrase's slot (`other_iterations`).  None
-    /// without the record, or with one that doesn't fit: the plan of an older
-    /// dump.
-    pub(crate) fn dmcrypt_key(&self, name: &str, open_as: &str, uuid: Option<&str>) -> Option<(u64, Option<u64>)> {
-        let k = self.layout.dmcrypt_entry(open_as, uuid)?.get_str("key_file")?;
-        self.found_key(name, k)
+    /// luksAddKey's options for the source's PBKDF cost of R's key slot in
+    /// the container NAME: LUKS1, the iterations recorded with it; LUKS2, what
+    /// the header has of its keyslot (`content.keyslots`), the KDF, then
+    /// PBKDF2's hash and iterations, or argon2's memory, threads and time.
+    /// Without what the dump doesn't give: cryptsetup's benchmark decides that
+    /// then.
+    fn recorded_cost(&self, name: &str, r: &Recorded) -> Vec<String> {
+        // autorewritten
+        let (Some(c), Some(n)) = (self.luks_content(name), r.slot) else {
+            return vec![];
+        };
+        if version_of(c) == "1" {
+            return luks1_cost(r.iterations);
+        }
+        let Some(ks) = keyslot(c, n) else {
+            return vec![];
+        };
+        let number = |option: &str, field: &str| {
+            let v = ks.get_u64_lenient(field).filter(|&v| v > 0)?;
+            Some(format!("{option}={v}"))
+        };
+        let options = match ks.get_str("kdf") {
+            Some("pbkdf2") => {
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+                let hash = ks.get_str("kdf_hash");
+                let hash = hash.filter(|h| !h.is_empty() && h.bytes().all(plain));
+                vec![
+                    Some("--pbkdf=pbkdf2".to_string()),
+                    hash.map(|h| format!("--hash={h}")),
+                    number("--pbkdf-force-iterations", "kdf_iterations"),
+                ]
+            }
+            Some(argon2 @ ("argon2i" | "argon2id")) => vec![
+                Some(format!("--pbkdf={argon2}")),
+                number("--pbkdf-memory", "kdf_memory"),
+                number("--pbkdf-parallel", "kdf_cpus"),
+                number("--pbkdf-force-iterations", "kdf_time"),
+            ],
+            _ => vec![],
+        };
+        options.into_iter().flatten().collect()
     }
 
-    /// The same for the key file crypttab gives it.  None where crypttab's
+    /// The key slot and luksAddKey's cost options for the key file K that
+    /// crypttab (or `OpenRC`'s dmcrypt, where crypttab gives it none) opens the
+    /// LUKS container NAME with, as the dump found them
+    /// (`content.crypttab_key_file`).  None, and so `key_file_keyslot_cost`'s
+    /// rule, without that record or its cost, or with one of another file, of
+    /// a slot the header hasn't or a token holds, or not of crypttab's own
+    /// `key-slot=` (PIN).
+    ///
+    /// The slot is None where it isn't luksAddKey's to say: with PIN, which
+    /// is said already, and where --key-file's key (GIVEN) made the
+    /// container in the one slot the source had, or may have had.
+    pub(crate) fn tabbed_key(
+        &self,
+        name: &str,
+        k: &str,
+        pin: Option<u64>,
+        given: bool,
+    ) -> Option<(Option<u64>, Vec<String>)> {
+        // autorewritten
+        let c = self.luks_content(name)?;
+        let e = c
+            .get("crypttab_key_file")
+            .filter(|e| e.get_str("key_file") == Some(k))?;
+        // DECISION(key-file-slot-as-source): the keyslot of crypttab's or dmcrypt's key file comes
+        // back with its own number and cost. Alternative: cryptsetup's choice of number, and the
+        // cheapest slot's cost. User, 2026-12-15.
+        let slot = e.get_u64("slot").filter(|&n| n < slots_of(version_of(c)))?;
+        if token_slots(c).contains(&slot) || pin.is_some_and(|p| p != slot) {
+            return None;
+        }
+        // LUKS2's as `key_file_keyslot_cost` words it, the hash with it.
+        let cost = match keyslot(c, slot) {
+            Some(ks) => luks2_keyslot_cost(c, ks),
+            None if version_of(c) == "1" => luks1_cost(iterations_in(e, "iterations")),
+            None => return None,
+        };
+        if !cost
+            .iter()
+            .any(|o| o.starts_with("--pbkdf-force-iterations="))
+        {
+            return None;
+        }
+        let alone = given && self.source_open_keyslots(name).is_none_or(|n| n < 2);
+        Some(((pin.is_none() && !alone).then_some(slot), cost))
+    }
+
+    /// `found_key` of the key file that `OpenRC`'s dmcrypt
+    /// (`storage.dmcrypt`), not crypttab, opens the LUKS container NAME with
+    /// (opened as `open_as`, its UUID `uuid`).
+    pub(crate) fn dmcrypt_key(
+        &self,
+        name: &str,
+        open_as: &str,
+        uuid: Option<&str>,
+    ) -> Option<(u64, Option<u64>)> {
+        let e = self.layout.dmcrypt_entry(open_as, uuid)?;
+        self.found_key(name, e.get_str("key_file")?)
+    }
+
+    /// The same for the key file crypttab gives it.  None too where its key
+    /// field names a key in the kernel's keyring (`keyctl_key`), and where its
     /// `key-slot=` (PIN) names another slot than the record.
-    pub(crate) fn crypttab_key(&self, name: &str, open_as: &str, uuid: Option<&str>, pin: Option<u64>) -> Option<(u64, Option<u64>)> {
-        let e = self.layout.crypttab_entry(open_as, uuid).filter(|e| Self::keyctl_key(e).is_none())?;
-        self.found_key(name, e.get_str("key_file")?).filter(|(n, _)| pin.is_none_or(|p| p == *n))
+    pub(crate) fn crypttab_key(
+        &self,
+        name: &str,
+        open_as: &str,
+        uuid: Option<&str>,
+        pin: Option<u64>,
+    ) -> Option<(u64, Option<u64>)> {
+        // autorewritten
+        let e = self.layout.crypttab_entry(open_as, uuid)?;
+        if Self::keyctl_key(e).is_some() {
+            return None;
+        }
+        let found = self.found_key(name, e.get_str("key_file")?)?;
+        pin.is_none_or(|p| p == found.0).then_some(found)
     }
 
-    /// The slot that the dump found the key file K of the container NAME
-    /// opening, and the record's `other_iterations`.
+    /// The source's slot of the key file K of the container NAME, as the dump
+    /// found it (`tabbed_key`), and, where that is LUKS1's first active one,
+    /// the iterations of the passphrase's slot (`other_iterations`).  None
+    /// without the record, or with one that doesn't fit: the plan is an older
+    /// dump's then.
     fn found_key(&self, name: &str, k: &str) -> Option<(u64, Option<u64>)> {
         if !restorable_key_file(k) {
             return None;
         }
-        let slot = self.tabbed_key(name, k, None, false)?.0?;
-        let other = self
-            .luks_content(name)?
-            .at(&["crypttab_key_file", "other_iterations"])
-            .and_then(Value::as_u64)
-            .filter(|i| (1000..=u64::from(u32::MAX)).contains(i));
-        Some((slot, other))
-    }
-
-    /// luksAddKey's options for the source's PBKDF cost of R's key slot:
-    /// LUKS1, its PBKDF2 iterations (recorded with it); LUKS2, the
-    /// keyslot's KDF, memory, threads, time or iterations and PBKDF2 hash
-    /// (the header's own record, `content.keyslots`).  None that the dump
-    /// doesn't give (cryptsetup's benchmark then).
-    fn recorded_cost(&self, name: &str, r: &Recorded) -> Vec<String> {
-        let Some(c) = self.luks_content(name) else {
-            return vec![];
-        };
-        let Some(n) = r.slot else {
-            return vec![];
-        };
-        if c.get("version").and_then(Value::as_str) == Some("1") {
-            return r
-                .iterations
-                .map(|i| vec![format!("--pbkdf-force-iterations={i}")])
-                .unwrap_or_default();
-        }
-        let Some(ks) = c
-            .get("keyslots")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|k| k.get_u64_lenient("id") == Some(n))
-        else {
-            return vec![];
-        };
-        let Some(kdf) = ks
-            .get("kdf")
-            .and_then(Value::as_str)
-            .filter(|k| matches!(*k, "pbkdf2" | "argon2i" | "argon2id"))
-        else {
-            return vec![];
-        };
-        let pos = |k: &str| ks.get_u64_lenient(k).filter(|&v| v > 0);
-        let mut o = vec![format!("--pbkdf={kdf}")];
-        if kdf == "pbkdf2" {
-            if let Some(h) = ks
-                .get("kdf_hash")
-                .and_then(Value::as_str)
-                .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            {
-                o.push(format!("--hash={h}"));
-            }
-            if let Some(i) = pos("kdf_iterations") {
-                o.push(format!("--pbkdf-force-iterations={i}"));
-            }
-        } else {
-            if let Some(m) = pos("kdf_memory") {
-                o.push(format!("--pbkdf-memory={m}"));
-            }
-            if let Some(p) = pos("kdf_cpus") {
-                o.push(format!("--pbkdf-parallel={p}"));
-            }
-            if let Some(t) = pos("kdf_time") {
-                o.push(format!("--pbkdf-force-iterations={t}"));
-            }
-        }
-        o
-    }
-
-    /// The key slot and luksAddKey's cost options for crypttab's key file K
-    /// (or OpenRC's dmcrypt's, where crypttab gives it none) of the LUKS
-    /// container NAME, as the dump found them (`content.crypttab_key_file`).  None without that record, or with one
-    /// of another file, of a slot the header hasn't or a token holds, or not
-    /// crypttab's own `key-slot=` (PIN): `key_file_keyslot_cost`'s rule then.
-    /// The slot is None where it isn't luksAddKey's to say: with PIN, which
-    /// is said already, and where --key-file's key (GIVEN) made the
-    /// container in the one slot the source had.
-    pub(crate) fn tabbed_key(&self, name: &str, k: &str, pin: Option<u64>, given: bool) -> Option<(Option<u64>, Vec<String>)> {
-        let c = self.luks_content(name)?;
-        let e = c.get("crypttab_key_file").filter(|e| e.get("key_file").and_then(Value::as_str) == Some(k))?;
-        let max = slots_of(c.get("version").and_then(Value::as_str).unwrap_or("2"));
-        // DECISION(key-file-slot-as-source): the keyslot of crypttab's or dmcrypt's key file comes
-        // back with its own number and cost. Alternative: cryptsetup's choice of number, and the
-        // cheapest slot's cost. User, 2026-12-15.
-        let slot = e
-            .get("slot")
-            .and_then(Value::as_u64)
-            .filter(|n| *n < max && !crate::lukskeys::token_slots(c).contains(n) && pin.is_none_or(|p| p == *n))?;
-        let r = Recorded {
-            path: k.to_string(),
-            slot: Some(slot),
-            iterations: e
-                .get("iterations")
-                .and_then(Value::as_u64)
-                .filter(|i| (1000..=u64::from(u32::MAX)).contains(i)),
-        };
-        // LUKS2's as `key_file_keyslot_cost` words it, the hash with it.
-        let ks = c.get("keyslots").and_then(Value::as_array).into_iter().flatten().find(|k| k.get_u64_lenient("id") == Some(slot));
-        let cost = match ks {
-            Some(k) => super::commands::luks2_keyslot_cost(c, k),
-            None => self.recorded_cost(name, &r),
-        };
-        let alone = given && self.source_open_keyslots(name).is_none_or(|n| n < 2);
-        cost.iter()
-            .any(|o| o.starts_with("--pbkdf-force-iterations="))
-            .then(|| (Some(slot).filter(|_| pin.is_none() && !alone), cost))
+        let (slot, _) = self.tabbed_key(name, k, None, false)?;
+        let e = self.luks_content(name)?.get("crypttab_key_file")?;
+        Some((slot?, iterations_in(e, "other_iterations")))
     }
 
     /// Whether the dump recorded a key file opening the container NAME.
     pub(crate) fn has_recorded_key_files(&self, name: &str) -> bool {
         self.luks_content(name)
-            .and_then(|c| c.get("key_files"))
-            .and_then(Value::as_array)
-            .is_some_and(|l| !l.is_empty())
+            .is_some_and(|c| !c.arr_at(&["key_files"]).is_empty())
     }
 }
 
@@ -432,7 +475,7 @@ impl Builder<'_> {
         if files.is_empty() {
             return None;
         }
-        let held = crate::lukskeys::token_slots(c);
+        let held = token_slots(c);
         let id = |k: &Value| k.get_u64_lenient("id");
         let slots = c.get("keyslots").and_then(Value::as_array)?;
         let kept: Vec<Value> = slots

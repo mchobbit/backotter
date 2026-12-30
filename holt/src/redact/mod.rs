@@ -1,29 +1,38 @@
 //! Redaction for bug reports (`bko-holt report-bug`).  GitHub issues are
-//! public, and a dump names the machine: its hostname, machine-id, every
-//! UUID and GUID, disk serials and WWIDs, labels, user names (in /home
-//! paths), key-file paths, MAC addresses, e-mail and IP addresses, and the
-//! servers and login names of a mount or a URL.  Each of those gets a
-//! pseudonym, the same one everywhere it appears, in every form it takes
-//! (upper and lower case, with and without dashes, md's colon form, the
-//! device-mapper escaping, GPT's mixed-endian bytes in an EFI load option),
-//! so a reference from fstab to a partition, or from a dm name to its LUKS
-//! header, still resolves.  Sizes, offsets, feature flags, partition and
-//! filesystem types, kernel device names and the topology stay as they are,
-//! and so do names that identify no one (an installer's default hostname,
-//! labels such as EFI or swap0).  A recovery key, a secret's value (a
-//! `password=`, `password2=`, `pass=`, `pass2=`, `passwd=`, `passphrase=`
-//! or `secret=` item, LILO's or a mount's, in its `KEY=VALUE`, `--KEY
-//! VALUE` and `"KEY": "VALUE"` forms; a URL's password; a CIFS user name's
-//! `%PASS`), and a network mount's whole options field
-//! (`scrub::is_network_mount`) are never in a report, `--no-redact` or not.
-//! load hides the same in everything it prints and logs
-//! (`scrub_passwords`, `scrub_value`).
+//! public, and a dump names the machine and its people: its hostname,
+//! machine-id, every UUID and GUID, disk serials and WWIDs, labels, user names
+//! (in /home paths), key-file paths, MAC addresses, e-mail and IP addresses,
+//! and the servers and login names of a mount or a URL.
 //!
-//! A `Collector` learns the identifiers from one or more dumps (and any
-//! extra values, such as a repository URL), then `seal` gives the
-//! `Redactor` that rewrites JSON and text with them.  `unredact` maps the
-//! pseudonyms back, which is how the tests prove that `load`'s plan of a
-//! redacted dump is the plan of the original.
+//! Each of those gets a pseudonym, the same one everywhere it appears, in
+//! every form it takes (upper and lower case, with and without dashes, md's
+//! colon form, the device-mapper escaping, GPT's mixed-endian bytes in an EFI
+//! load option), so a reference from fstab to a partition, or from a dm name to
+//! its LUKS header, still resolves.
+//!
+//! What identifies no one stays: sizes, offsets, feature flags, partition and
+//! filesystem types, kernel device names, the topology, and names such as an
+//! installer's default hostname or the labels EFI and swap0.
+//!
+//! Never in a report, `--no-redact` or not:
+//! - a recovery key;
+//! - the value of a `password=`, `password2=`, `pass=`, `pass2=`, `passwd=`,
+//!   `passphrase=` or `secret=` item, LILO's or a mount's, in its `KEY=VALUE`,
+//!   `--KEY VALUE` and `"KEY": "VALUE"` forms;
+//! - the password in a URL, in `netroot=iscsi:USER:PASS@` and in
+//!   `curlftpfs#USER:PASS@`;
+//! - the password after a mount's user name: CIFS's `username=USER%PASS`,
+//!   curlftpfs's `user=USER:PASS`;
+//! - a network mount's whole options field (`scrub::is_network_mount`).
+//!
+//! load hides the same in everything it prints and logs (`scrub_passwords`,
+//! `scrub_value`).
+//!
+//! A `Collector` learns the identifiers from one or more dumps (and any extra
+//! values, such as a repository URL), then `seal` gives the `Redactor` that
+//! rewrites JSON and text with them.  `unredact` maps the pseudonyms back,
+//! which is how the tests prove that `load`'s plan of a redacted dump is the
+//! plan of the original.
 
 use crate::json::Value;
 
@@ -50,6 +59,7 @@ pub use tables::{STRIP_MIN, is_b64_key, is_blob_key};
 use spans::{is_alnum, is_hex};
 use tables::{HOST_KEYS, LABEL_KEYS, SERIAL_KEYS};
 
+/// The kinds of identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     Hostname,
@@ -85,7 +95,9 @@ impl Kind {
         Self::Secret,
     ];
 
+    /// What the summary calls them.
     pub fn plural(self) -> &'static str {
+        // autoreviewed: original kept
         match self {
             Self::Hostname => "hostnames",
             Self::MachineId => "machine-ids",
@@ -105,16 +117,17 @@ impl Kind {
 
     /// Whether the summary may print the originals (on the terminal only).
     pub fn shown(self) -> bool {
-        matches!(
-            self,
+        // autorewritten
+        match self {
             Self::Hostname
-                | Self::Label
-                | Self::User
-                | Self::KeyFile
-                | Self::Serial
-                | Self::Address
-                | Self::Secret
-        )
+            | Self::Serial
+            | Self::Label
+            | Self::User
+            | Self::KeyFile
+            | Self::Address
+            | Self::Secret => true,
+            Self::MachineId | Self::Uuid | Self::Mac | Self::Id => false,
+        }
     }
 }
 

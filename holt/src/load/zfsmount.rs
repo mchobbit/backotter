@@ -23,9 +23,11 @@
 //! `BKO_HOLT_NO_COMMIT` refusal, or not illumos.
 
 use super::jsonout;
+use crate::bytes::read_to_string_bounded;
 use crate::other::illumos::parse_mnttab;
 use std::io;
 use std::os::raw::c_int;
+use std::path::Path;
 
 const USAGE: &str = "usage: bko-holt zfs-mount [-r] DATASET DIR";
 
@@ -128,36 +130,38 @@ pub fn flags(r: &Request) -> c_int {
     }
 }
 
-/// mount(2)'s option buffer for R: its options, NUL-terminated.
+// `option_buffer` has room for the options and a NUL.
+const _: () = assert!(RO_OPTIONS.len() < OPT_LEN);
+
+/// mount(2)'s option buffer for R: its options (none for a read-write
+/// mount), then NULs to the end.
 pub fn option_buffer(r: &Request) -> [u8; OPT_LEN] {
+    let options = if r.read_only { RO_OPTIONS } else { "" };
     let mut buf = [0; OPT_LEN];
-    if r.read_only {
-        for (b, o) in buf.iter_mut().zip(RO_OPTIONS.bytes()) {
-            *b = o;
-        }
-    }
+    buf[..options.len()].copy_from_slice(options.as_bytes());
     buf
 }
 
 /// mount(2) for R.
 #[cfg(target_os = "illumos")]
 fn mount(r: &Request) -> io::Result<()> {
+    // autorewritten
     use std::ffi::CString;
     use std::os::raw::c_char;
-    // SAFETY: mount(2)'s signature in illumos' sys/mount.h: variadic after
-    // the flags (with MS_OPTIONSTR: fstype, dataptr, datalen, optptr,
-    // optlen).
+    // SAFETY: mount(2)'s signature in illumos' sys/mount.h, variadic after
+    // the flags.
     unsafe extern "C" {
         #[link_name = "mount"]
         fn mount2(spec: *const c_char, dir: *const c_char, mflag: c_int, ...) -> c_int;
     }
     let spec = CString::new(r.dataset.as_str())?;
     let dir = CString::new(r.dir.as_str())?;
-    let mut opts = option_buffer(r);
-    // SAFETY: the strings are NUL-terminated and outlive the call; the
-    // option buffer is writable and as long as it says; there is no data
-    // (NULL, 0); the arguments are those MS_OPTIONSTR calls for.
-    let rc = unsafe {
+    let mut options = option_buffer(r);
+    // SAFETY: after the flags come the arguments that MS_OPTIONSTR calls for,
+    // each of its C type: fstype, dataptr, datalen, optptr, optlen.  The
+    // strings are NUL-terminated and outlive the call, there is no data
+    // (NULL, 0), and the option buffer is writable and as long as it says.
+    let status = unsafe {
         mount2(
             spec.as_ptr(),
             dir.as_ptr(),
@@ -165,41 +169,43 @@ fn mount(r: &Request) -> io::Result<()> {
             c"zfs".as_ptr(),
             std::ptr::null::<c_char>(),
             0 as c_int,
-            opts.as_mut_ptr().cast::<c_char>(),
+            options.as_mut_ptr().cast::<c_char>(),
             OPT_LEN as c_int,
         )
     };
-    if rc == 0 {
+    if status == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
     }
 }
 
-/// (main stops before it here.)
+/// Only illumos has the call; `main` stops before it elsewhere.
 #[cfg(not(target_os = "illumos"))]
 fn mount(_: &Request) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Mounts what R asks for, unless it is mounted already.
 fn run(r: &Request) -> Result<(), String> {
-    let mnttab =
-        crate::bytes::read_to_string_bounded(std::path::Path::new("/etc/mnttab"), 16 << 20)
-            .map_err(|e| format!("/etc/mnttab: {e}"))?;
+    let mnttab = read_to_string_bounded(Path::new("/etc/mnttab"), 16 << 20)
+        .map_err(|e| format!("/etc/mnttab: {e}"))?;
     if already_mounted(&mnttab, r)? {
         return Ok(());
     }
     mount(r).map_err(|e| format!("{} at {}: {e}", r.dataset, r.dir))
 }
 
-/// `bko-holt zfs-mount [-r] DATASET DIR`.
+/// `bko-holt zfs-mount [-r] DATASET DIR`.  Gives its exit status.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
+    let failed = |status: u8, why: &str| {
+        eprintln!("bko-holt zfs-mount: {why}");
+        status
+    };
     let r = match parse_args(args) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("bko-holt zfs-mount: {e}");
-            return 2;
-        }
+        Err(e) => return failed(2, &e),
     };
     if !r.read_only && jsonout::no_commit().is_some() {
         eprintln!("{}", jsonout::helper_refusal("zfs-mount"));
@@ -213,10 +219,7 @@ pub fn main(args: &[String]) -> u8 {
     }
     match run(&r) {
         Ok(()) => 0,
-        Err(e) => {
-            eprintln!("bko-holt zfs-mount: {e}");
-            1
-        }
+        Err(e) => failed(1, &e),
     }
 }
 

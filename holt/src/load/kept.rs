@@ -142,7 +142,7 @@ pub(crate) fn fallback_written(sys: &Sys) -> Result<(), String> {
     remove(sys, &[fallback_is_grub()])
 }
 
-/// Whether two things are the same one, as far as can be told.
+/// Whether two disks, or two restores, are the same one, as far as can be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Same {
     Yes,
@@ -151,22 +151,25 @@ enum Same {
     No,
 }
 
-/// A source disk of a restore and the target it went to.
+/// A source disk of a restore, and the target it went to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Disk {
+    /// The source disk's name.
     src: String,
+    /// The target's name.
     name: String,
-    /// ID alone tells it from the others that are there.
+    /// The target's `id` alone tells it from the other disks that are there.
     sure: bool,
-    /// Its size, serial number and WWID.
+    /// The target's size, serial number and WWID.
     id: String,
 }
 
 impl Disk {
+    /// Whether O's target is this one's, whatever source disk went to it.
     fn same(&self, o: &Self) -> Same {
         if self.id != o.id {
             Same::No
-        } else if self.sure && o.sure || self.name == o.name {
+        } else if self.name == o.name || (self.sure && o.sure) {
             Same::Yes
         } else {
             Same::Maybe
@@ -177,13 +180,17 @@ impl Disk {
 /// A restore, and where its tree is mounted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Restore {
-    /// Its host and dump time.
+    /// The layout's host and dump time.
     layout: String,
+    /// Each source disk with its target.
     disks: Vec<Disk>,
+    /// The tree's mount point.
     tree: String,
 }
 
 impl Restore {
+    /// The restore of LAYOUT onto the disks of SYSTEM that MAPPING names, with
+    /// its tree at TREE.  A target that isn't there has its name alone.
     pub(crate) fn of(
         layout: &Layout,
         mapping: &Mapping,
@@ -191,78 +198,82 @@ impl Restore {
         tree: &str,
         sys: &Sys,
     ) -> Self {
-        let disks = mapping.pairs.iter().map(|(src, tgt)| {
-            let t = system.disk(tgt);
-            let (id, sure) =
-                t.map_or_else(Default::default, |t| status::disk_identity(t, system, sys));
+        // autorewritten
+        let disk = |(src, name): &(String, String)| {
+            let (id, sure) = match system.disk(name) {
+                Some(target) => status::disk_identity(target, system, sys),
+                None => (String::new(), false),
+            };
             Disk {
                 src: src.clone(),
-                name: tgt.clone(),
+                name: name.clone(),
                 sure,
+                // The mark has a line for each disk.
                 id: id.replace('\n', " "),
             }
-        });
+        };
+        let dumped = layout.str_at(&["generated"]).unwrap_or("-");
         Self {
-            layout: format!(
-                "{} {}",
-                layout.hostname(),
-                layout.str_at(&["generated"]).unwrap_or("-")
-            ),
-            disks: disks.collect(),
+            layout: format!("{} {dumped}", layout.hostname()),
+            disks: mapping.pairs.iter().map(disk).collect(),
             tree: tree.into(),
         }
     }
 
-    /// Whether O is this restore, wherever its tree is mounted.
+    /// Whether O is this restore, wherever its tree is mounted: the same layout,
+    /// each source disk on the same target.
     fn same(&self, o: &Self) -> Same {
+        // autorewritten
         if self.layout != o.layout || self.disks.len() != o.disks.len() {
             return Same::No;
         }
-        let of = |d: &Disk| {
-            let mut all = o.disks.iter();
-            all.find(|x| x.src == d.src).map_or(Same::No, |x| d.same(x))
-        };
-        let all: Vec<Same> = self.disks.iter().map(of).collect();
-        if all.contains(&Same::No) {
-            Same::No
-        } else if all.contains(&Same::Maybe) {
-            Same::Maybe
-        } else {
-            Same::Yes
+        let mut all = Same::Yes;
+        for d in &self.disks {
+            let theirs = o.disks.iter().find(|x| x.src == d.src);
+            match theirs.map_or(Same::No, |x| d.same(x)) {
+                Same::Yes => {}
+                Same::Maybe => all = Same::Maybe,
+                Same::No => return Same::No,
+            }
         }
+        all
     }
 
-    /// Whether a disk of O's is one of this restore's.
+    /// Whether a target of O's is one of this restore's.
     fn shares(&self, o: &Self) -> Same {
-        let mut out = Same::No;
+        // autorewritten
+        let mut any = Same::No;
         for d in &self.disks {
             for x in &o.disks {
                 match d.same(x) {
                     Same::Yes => return Same::Yes,
-                    Same::Maybe => out = Same::Maybe,
+                    Same::Maybe => any = Same::Maybe,
                     Same::No => {}
                 }
             }
         }
-        out
+        any
     }
 
-    /// Whether a disk of O's is one of this restore's, told by its serial
+    /// Whether a target of O's is one of this restore's, told by its serial
     /// number or WWID, not by its name.
     fn surely_shares(&self, o: &Self) -> bool {
-        let sure = |d: &&Disk| d.sure;
-        let mut mine = self.disks.iter().filter(sure);
-        mine.any(|d| o.disks.iter().filter(sure).any(|x| d.id == x.id))
+        let surely_same = |d: &Disk, x: &Disk| d.sure && x.sure && d.id == x.id;
+        self.disks
+            .iter()
+            .any(|d| o.disks.iter().any(|x| surely_same(d, x)))
     }
 
-    /// The mark's lines of it.
+    /// The mark's lines of it: `layout`, a `target` for each disk, `tree`.
+    /// `parse_restore` reads them.
     fn text(&self) -> String {
         let mut s = format!("layout {}\n", self.layout);
         for d in &self.disks {
             let how = if d.sure { "by-id" } else { "by-name" };
             let _ = writeln!(s, "target {} {} {how} {}", d.src, d.name, d.id);
         }
-        s + &format!("tree {}\n", self.tree)
+        let _ = writeln!(s, "tree {}", self.tree);
+        s
     }
 }
 

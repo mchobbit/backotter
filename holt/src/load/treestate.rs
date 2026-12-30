@@ -3,6 +3,7 @@
 //! that differ are two trees; reading one leaves its sum as it was (no atimes
 //! in it).
 
+use std::fs::Metadata;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -24,30 +25,40 @@ pub(crate) fn still(top: &Path, held: (u64, u64)) -> bool {
 /// part way can have written a whole system, and a stop isn't to wait while
 /// all of it is read.
 fn up_to(top: &Path, most: u64) -> Option<(u64, u64)> {
-    let (mut n, mut sum) = (0, 0u64);
+    // autorewritten
+    let (mut count, mut sum) = (0, 0u64);
     let mut todo = vec![top.to_path_buf()];
-    while let Some(p) = todo.pop() {
-        let m = match std::fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(e) if n == 0 && e.kind() == ErrorKind::NotFound => break,
+    while let Some(path) = todo.pop() {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            // TOP alone may be missing: any other path was there a moment ago.
+            Err(e) if count == 0 && e.kind() == ErrorKind::NotFound => return Some((0, 0)),
             Err(_) => return None,
         };
-        let mut h = DefaultHasher::new();
-        (m.dev(), m.ino(), m.mode(), m.uid(), m.gid(), m.size()).hash(&mut h);
-        (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()).hash(&mut h);
-        p.hash(&mut h);
-        sum = sum.wrapping_add(h.finish());
-        n += 1;
-        if n > most {
+        count += 1;
+        if count > most {
             return None;
         }
-        if m.is_dir() {
-            for e in std::fs::read_dir(&p).ok()? {
-                todo.push(e.ok()?.path());
+        sum = sum.wrapping_add(hash(&path, &meta));
+        if meta.is_dir() {
+            for entry in path.read_dir().ok()? {
+                todo.push(entry.ok()?.path());
             }
         }
     }
-    Some((n, sum))
+    Some((count, sum))
+}
+
+/// A hash of PATH and of the fields of META, lstat's answer, that show a
+/// change.  Not the atime: reading moves that.
+fn hash(path: &Path, meta: &Metadata) -> u64 {
+    let mut h = DefaultHasher::new();
+    (meta.dev(), meta.ino(), meta.mode()).hash(&mut h);
+    (meta.uid(), meta.gid(), meta.size()).hash(&mut h);
+    (meta.mtime(), meta.mtime_nsec()).hash(&mut h);
+    (meta.ctime(), meta.ctime_nsec()).hash(&mut h);
+    path.hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]

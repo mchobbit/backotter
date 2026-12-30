@@ -13,30 +13,37 @@ const NAMES: [&str; 2] = ["main", "spare"];
 /// The main key, then the spare.
 pub struct Keys([PublicKey; 2]);
 
-/// TEXT's keys; None when it holds none yet.
+/// TEXT's keys, a line for each: `main KEY` and `spare KEY`, in either order.
+/// Empty lines and those that start with `#` don't count.  None when TEXT
+/// holds no key yet.
 ///
 /// # Errors
 ///
 /// It isn't one main key and one spare that differ.
 pub fn parse(text: &str) -> Result<Option<Keys>, String> {
-    let mut found = [None, None];
-    for l in text
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
-        let (name, key) = l.split_once(' ').unwrap_or((l, ""));
-        let Some(i) = NAMES.iter().position(|n| *n == name) else {
-            return Err(format!("{l:?} isn't `main KEY` or `spare KEY`"));
+    // autorewritten
+    let (mut main, mut spare) = (None, None);
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, key) = line.split_once(' ').unwrap_or((line, ""));
+        let slot = match name {
+            "main" => &mut main,
+            "spare" => &mut spare,
+            _ => return Err(format!("{line:?} isn't `main KEY` or `spare KEY`")),
         };
         let key = PublicKey::from_base64(key).map_err(|e| format!("the {name} key: {e}"))?;
-        if found[i].replace(key).is_some() {
+        if slot.replace(key).is_some() {
             return Err(format!("two {name} keys"));
         }
     }
-    match found {
-        [None, None] => Ok(None),
-        [Some(main), Some(spare)] if main != spare => Ok(Some(Keys([main, spare]))),
-        [Some(_), Some(_)] => Err("the main key and the spare are the same".into()),
+    match (main, spare) {
+        (None, None) => Ok(None),
+        (Some(main), Some(spare)) if main == spare => {
+            Err("the main key and the spare are the same".into())
+        }
+        (Some(main), Some(spare)) => Ok(Some(Keys([main, spare]))),
         _ => Err("only one key".into()),
     }
 }

@@ -16,84 +16,87 @@ use crate::unpack::Same;
 use crate::write::{Holes, root_no_dir};
 use std::collections::HashSet;
 
-/// Reads every set, list and slice of MEDIA.  What is damaged is on the
-/// report under the codes `unpack` would give it.  ROOM counts what the files
-/// would take.
+/// Reads every set, big file and attribute list of MEDIA.  What is damaged
+/// is on the report under the codes `unpack` would give it.  ROOM counts what
+/// the files would take.
 pub fn run(
     media: &Media,
     tools: &Tools,
     progress: &mut Progress,
     mut room: Option<&mut Room>,
 ) -> Report {
-    let mut r = Report::default();
-    let told = known(media, &mut r);
+    // autorewritten
+    let mut report = Report::default();
+    let told = known(media, &mut report);
+    // The bytes of the sets and slices already read.
     let mut done = 0u64;
     for s in &media.sets {
-        if let Some(room) = room.as_deref_mut() {
+        if let Some(room) = &mut room {
             room.next_set();
         }
-        progress.at(&format!("file set {}", s.number), done, true);
-        let star = told.of(s.format);
+        let what = format!("file set {}", s.number);
+        progress.at(&what, done, true);
         set(
             media,
             s,
-            star,
+            told.of(s.format),
             tools,
-            &mut r,
+            &mut report,
             room.as_deref_mut(),
-            &mut |at| {
-                progress.at(
-                    &format!("file set {}", s.number),
-                    done.saturating_add(at),
-                    false,
-                );
-            },
+            &mut |offset| progress.at(&what, done.saturating_add(offset), false),
         );
         done = done.saturating_add(s.size);
     }
-    if let Some(room) = room.as_deref_mut() {
+
+    // To the room the big files are one more set.
+    if let Some(room) = &mut room {
         room.next_set();
     }
     for b in &media.bigs {
         progress.at(&format!("big file {}", b.number), done, true);
-        big(media, b, tools, &mut r, room.as_deref_mut());
+        big(media, b, tools, &mut report, room.as_deref_mut());
         let parts = b.parts.iter().map(|p| p.size);
         done = parts.fold(done, u64::saturating_add);
     }
+
     progress.at("attribute lists", done, true);
     for s in &media.sets {
-        let (x, a) = (s.xattrs.as_ref(), s.acls.as_ref());
-        lists(media, x, a, Some(s.number), &mut r, room.as_deref_mut());
+        let n = Some(s.number);
+        let (xattrs, acls) = (s.xattrs.as_ref(), s.acls.as_ref());
+        lists(media, xattrs, acls, n, &mut report, room.as_deref_mut());
     }
-    let (x, a) = (media.big_xattrs.as_ref(), media.big_acls.as_ref());
-    lists(media, x, a, None, &mut r, room);
-    no_checksum(media, &mut r);
-    r
+    let (xattrs, acls) = (media.big_xattrs.as_ref(), media.big_acls.as_ref());
+    lists(media, xattrs, acls, None, &mut report, room);
+
+    no_checksum(media, &mut report);
+    report
 }
 
 /// Where damage can't be seen, said once for the whole run: neither "no
 /// damage found" nor "restored" can mean more than the backup can show.
 pub fn no_checksum(media: &Media, report: &mut Report) {
-    let c = report.counts;
+    // autorewritten
+    let counts = report.counts;
     let mut parts = Vec::new();
-    if c.unsummed > 0 {
+    if counts.unsummed > 0 {
         parts.push(format!(
             "the data of {} files ({} bytes), stored as they are",
-            c.unsummed, c.unsummed_bytes
+            counts.unsummed, counts.unsummed_bytes
         ));
     }
     // tar's headers have a sum; afio's and slice 0 haven't.
-    let bare = |s: &SetFile| s.format == Format::Afio;
-    if media.sets.iter().any(bare) || media.bigs.iter().any(|b| !b.info.is_image()) {
+    let has_afio = media.sets.iter().any(|s| s.format == Format::Afio);
+    if has_afio || media.bigs.iter().any(|b| !b.info.is_image()) {
         parts.push("the names, owners, modes and times".into());
     }
-    if !parts.is_empty() {
-        let text = format!(
-            "the backup has no checksum for {}: damage there can't be seen",
-            parts.join(", nor for ")
-        );
-        report.note(Item::general(Code::NoChecksum, text));
+    if parts.is_empty() {
+        return;
     }
+    let text = format!(
+        "the backup has no checksum for {}: damage there can't be seen",
+        parts.join(", nor for ")
+    );
+    report.note(Item::general(Code::NoChecksum, text));
 }
 
 /// What Mondo's log says of single files.

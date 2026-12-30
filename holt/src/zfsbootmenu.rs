@@ -554,7 +554,7 @@ fn be_json(sys: &Sys, tools: &Value, be: &BootEnv) -> Value {
         .build()
 }
 
-/// Test helpers: a tiny unified kernel image.
+/// Test helpers: tiny PE files, a unified kernel image among them.
 #[cfg(test)]
 pub(crate) mod sample {
     /// A PE image with systemd-stub's sections: `.sdmagic`, `.osrel`
@@ -562,47 +562,67 @@ pub(crate) mod sample {
     /// bzImage header gives KERNEL as its version.  `uki` false leaves out
     /// `.linux` and `.initrd` (a plain EFI program).
     pub(crate) fn uki(osrel: &str, cmdline: &str, kernel: &str, uki: bool) -> Vec<u8> {
-        let mut linux = vec![0u8; 0x400];
-        linux[0x202..0x206].copy_from_slice(b"HdrS");
-        linux[0x20e..0x210].copy_from_slice(&0x100u16.to_le_bytes());
-        let v = format!("{kernel} (builder@host) #1 SMP\0");
-        linux[0x300..0x300 + v.len()].copy_from_slice(v.as_bytes());
-        let mut secs: Vec<(&str, Vec<u8>)> = vec![
-            (".text", vec![0xc3; 16]),
-            (
-                ".sdmagic",
-                b"#### LoaderInfo: systemd-stub 256.6 ####\0".to_vec(),
-            ),
-            (".osrel", osrel.as_bytes().to_vec()),
-            (".cmdline", cmdline.as_bytes().to_vec()),
+        let version = format!("{kernel} (builder@host) #1 SMP\0");
+        let linux = linux(0x400, 0x100, version.as_bytes());
+        let sections: [(&str, &[u8]); 6] = [
+            (".text", &[0xc3; 16]),
+            (".sdmagic", b"#### LoaderInfo: systemd-stub 256.6 ####\0"),
+            (".osrel", osrel.as_bytes()),
+            (".cmdline", cmdline.as_bytes()),
+            (".initrd", &[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0, 0]),
+            (".linux", &linux),
         ];
-        if uki {
-            secs.push((".initrd", vec![0x28, 0xb5, 0x2f, 0xfd, 0, 0, 0, 0]));
-            secs.push((".linux", linux));
+        pe(&sections[..if uki { 6 } else { 4 }])
+    }
+
+    /// The first SIZE bytes of a bzImage whose setup header says that its
+    /// version string, VERSION, is AT bytes after 0x200.
+    pub(super) fn linux(size: usize, at: u16, version: &[u8]) -> Vec<u8> {
+        let mut b = vec![0; size];
+        put(&mut b, 0x202, b"HdrS");
+        put(&mut b, 0x20e, &at.to_le_bytes());
+        put(&mut b, 0x200 + usize::from(at), version);
+        b
+    }
+
+    /// A PE image of SECTIONS (name, bytes), each padded to 512 bytes.
+    pub(super) fn pe(sections: &[(&str, &[u8])]) -> Vec<u8> {
+        let start = (0x80 + 24 + 240 + 40 * sections.len()).next_multiple_of(0x200);
+        let (mut entries, mut body) = (Vec::new(), Vec::new());
+        for (name, data) in sections {
+            let raw = data.len().next_multiple_of(0x200);
+            entries.push((name.as_bytes(), [data.len(), raw, start + body.len()]));
+            body.extend_from_slice(data);
+            body.resize(body.len().next_multiple_of(0x200), 0);
         }
-        let pe = 0x80usize;
-        let opt = 240usize;
-        let table = pe + 24 + opt;
-        let mut at = (table + 40 * secs.len()).div_ceil(0x200) * 0x200;
-        let mut img = vec![0u8; at];
-        img[0..2].copy_from_slice(b"MZ");
-        img[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
-        img[pe..pe + 4].copy_from_slice(b"PE\0\0");
-        img[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes());
-        img[pe + 6..pe + 8].copy_from_slice(&(secs.len() as u16).to_le_bytes());
-        img[pe + 20..pe + 22].copy_from_slice(&(opt as u16).to_le_bytes());
-        for (i, (name, data)) in secs.iter().enumerate() {
-            let e = table + 40 * i;
-            img[e..e + name.len()].copy_from_slice(name.as_bytes());
-            img[e + 8..e + 12].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            let raw = data.len().div_ceil(0x200) * 0x200;
-            img[e + 16..e + 20].copy_from_slice(&(raw as u32).to_le_bytes());
-            img[e + 20..e + 24].copy_from_slice(&(at as u32).to_le_bytes());
-            img.resize(at + raw, 0);
-            img[at..at + data.len()].copy_from_slice(data);
-            at += raw;
+        let mut image = head(0x80, 240, &entries);
+        image.resize(start, 0);
+        image.extend(body);
+        image
+    }
+
+    /// The head of a PE image: "PE\0\0" at AT, an optional header of OPTIONAL
+    /// bytes, and a table of ENTRIES (name; virtual size, raw size, offset).
+    pub(super) fn head(at: usize, optional: u16, entries: &[(&[u8], [usize; 3])]) -> Vec<u8> {
+        let table = at + 24 + usize::from(optional);
+        let mut b = vec![0; table + 40 * entries.len()];
+        put(&mut b, 0, b"MZ");
+        put(&mut b, 0x3c, &(at as u32).to_le_bytes());
+        put(&mut b, at, b"PE\0\0\x64\x86");
+        put(&mut b, at + 6, &(entries.len() as u16).to_le_bytes());
+        put(&mut b, at + 20, &optional.to_le_bytes());
+        for (i, (name, numbers)) in entries.iter().enumerate() {
+            let entry = &mut b[table + 40 * i..];
+            put(entry, 0, name);
+            for (field, n) in [8, 16, 20].into_iter().zip(numbers) {
+                put(entry, field, &(*n as u32).to_le_bytes());
+            }
         }
-        img
+        b
+    }
+
+    fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+        b[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     /// The v3.1.0 release EFI's .osrel and .cmdline (Void's os-release, as
@@ -617,159 +637,370 @@ pub(crate) mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::Tree;
+    use crate::{json::parse, sys::FakeRunner, testutil::Tree};
 
-    /// More sections than `PE_MAX_SECTIONS`: not a PE, however much of the
-    /// file is given or read (ext-audit 007).
+    /// What LOOK makes of a file holding IMAGE.
+    fn with_file<T>(image: &[u8], look: impl Fn(&Sys, &str) -> T) -> T {
+        let t = Tree::new("zbm-pe");
+        t.file("/esp/x.efi", image);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        look(&sys, "/esp/x.efi")
+    }
+
+    /// The cells of a table's ROW, "-" for none.
+    fn cells<const N: usize>(row: &str) -> [Option<&str>; N] {
+        let cells = row.split('|').map(str::trim);
+        let cells: Vec<_> = cells.map(|c| (c != "-").then_some(c)).collect();
+        cells.try_into().unwrap()
+    }
+
+    /// The keys of LIST's objects (the same in all), then each one's values.
+    fn table(list: &[Value]) -> String {
+        let (mut keys, mut rows) = (Vec::new(), Vec::new());
+        for object in list {
+            let members = object.as_object().unwrap().iter().cloned();
+            let (names, values): (Vec<String>, Vec<Value>) = members.unzip();
+            keys.push(names.join(" "));
+            rows.push(Value::from(values).compact());
+        }
+        keys.dedup();
+        [keys, rows].concat().join("\n")
+    }
+
+    /// No sections, one, `PE_MAX_SECTIONS`; and one more, or 256: not a PE,
+    /// however much of the file is given or read (ext-audit 007).
     #[test]
     fn pe_sections_capped() {
-        let img = sample::uki(
-            sample::RELEASE_OSREL,
-            sample::RELEASE_CMDLINE,
-            sample::RELEASE_KERNEL,
-            true,
-        );
-        let pe = le32(&img, 0x3c).unwrap() as usize;
-        assert_eq!(pe_sections(&img).map(|v| v.len()), Some(6));
-        let mut many = img.clone();
-        many[pe + 6..pe + 8].copy_from_slice(&97u16.to_le_bytes());
-        many.resize(many.len() + 40 * 97, 0);
-        assert!(pe_sections(&many).is_none());
-        let t = Tree::new("zbm-pe-many");
-        t.file("/esp/EFI/many.efi", &many);
-        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        assert!(Pe::open(&sys, "/esp/EFI/many.efi").is_none());
+        for count in [0, 1, 96, 97, 256] {
+            let listed = (count <= 96).then_some(count);
+            let mut image = sample::head(0x80, 240, &vec![Default::default(); count]);
+            image.resize(image.len() + 4096, 0);
+            assert_eq!(pe_sections(&image).map(|s| s.len()), listed, "{count}");
+            let opened = with_file(&image, Pe::open).map(|pe| pe.sections.len());
+            assert_eq!(opened, listed, "{count}");
+        }
+        // A table of no sections is one, even past the end of the file.
+        let none = &sample::head(0x80, 240, &[])[..0x98];
+        assert_eq!(pe_sections(none), Some(vec![]));
+        assert!(with_file(none, Pe::open).is_some());
+        assert_eq!(pe_sections(&none[..0x95]), None); // No size of the optional header.
+    }
+
+    #[test]
+    fn pe_section_table() {
+        let entries: [(&[u8], [usize; 3]); 5] = [
+            (b".sdmagic", [0x0102_0304, 0x0506_0708, 0x090a_0b0c]), // Virtual size the less.
+            (b".osrel", [9, 8, 0xffff_ffff]),                       // Raw size the less.
+            (b"\0a\0b", [0, 0xffff_ffff, 0]),                       // No virtual size.
+            (b" \xff ", [5, 0, 1]),                                 // No raw size; not UTF-8.
+            (b"1", [1, 0x200, 0x203]),                              // The least; an odd offset.
+        ];
+        let want = [
+            (".sdmagic", 0x090a_0b0c, 0x0102_0304),
+            (".osrel", 0xffff_ffff, 8),
+            ("\0a\0b", 0, 0xffff_ffff),
+            (" \u{fffd} ", 1, 0),
+            ("1", 0x203, 1),
+        ]
+        .map(|(name, offset, size)| {
+            let name = name.to_string();
+            Section { name, offset, size }
+        });
+        // The table in the first 4 KiB, one byte past them and all past; the
+        // last place "PE\0\0" is looked for, and the one after it.
+        let last = 1 << 20;
+        for (at, optional) in [(64, 0), (3800, 73), (99, 5000), (last, 9), (last + 1, 0)] {
+            let image = sample::head(at, optional, &entries);
+            assert_eq!(pe_sections(&image).as_deref(), Some(&want[..]), "{at}");
+            let opened = with_file(&image, Pe::open).map(|pe| pe.sections);
+            assert_eq!(opened, (at <= last).then(|| want.to_vec()), "{at}");
+            assert!(with_file(&image[..image.len() - 1], Pe::open).is_none());
+        }
+        // No PE; one cut anywhere, or with a byte of a signature changed.
+        assert!(pe_sections(b"MZ not a PE").is_none() && pe_sections(&[0; 512]).is_none());
+        let image = sample::head(0x40, 3, &entries);
+        assert!((0..image.len()).all(|n| pe_sections(&image[..n]).is_none()));
+        for at in [0, 1, 0x40, 0x41, 0x42, 0x43] {
+            let mut bad = image.clone();
+            bad[at] ^= 0x20;
+            assert_eq!(pe_sections(&bad), None, "{at}");
+        }
+    }
+
+    #[test]
+    fn pe_text() {
+        let long = "x".repeat(65537);
+        let first = b" \n one\xfftwo\t\0three";
+        let image = sample::pe(&[(".a", first), (".b", long.as_bytes()), (".a", b"2")]);
+        let mut pe = with_file(&image, Pe::open).unwrap();
+        let (a, b) = (pe.sections[0].clone(), pe.sections[1].clone());
+        assert_eq!((pe.find(".a"), pe.find(".c")), (Some(&a), None));
+        assert_eq!(pe.text(&a).as_deref(), Some("one\u{fffd}two"));
+        assert_eq!(pe.text(&b).as_deref(), Some(&long[..65536]));
+        let short = Section { size: 5, ..a };
+        assert_eq!(pe.text(&short).as_deref(), Some("on"));
+        assert_eq!(pe.text(&Section { size: 0, ..b }).as_deref(), Some(""));
     }
 
     #[test]
     fn pe_sections_and_uki() {
-        let img = sample::uki(
-            sample::RELEASE_OSREL,
-            sample::RELEASE_CMDLINE,
-            sample::RELEASE_KERNEL,
-            true,
-        );
-        let names: Vec<String> = pe_sections(&img)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ".text", ".sdmagic", ".osrel", ".cmdline", ".initrd", ".linux"
-            ]
-        );
-        assert!(pe_sections(b"MZ not a PE").is_none());
-        assert!(pe_sections(&[0u8; 512]).is_none());
-        let t = Tree::new("zbm-pe");
-        t.file("/esp/EFI/ZBM/VMLINUZ.EFI", &img)
-            .file(
-                "/esp/EFI/systemd/systemd-bootx64.efi",
-                sample::uki("NAME=x\n", "", "", false),
-            )
-            .file(
-                "/esp/EFI/Linux/debian.efi",
-                sample::uki(
-                    "NAME=\"Debian GNU/Linux\"\n",
-                    "root=UUID=1 ro",
-                    "6.12.1-amd64",
-                    true,
-                ),
-            )
-            .file(
-                "/esp/EFI/other/zbm.efi",
-                sample::uki(
-                    "NAME=\"ZFSBootMenu\"\nVERSION=\"3.2.0\"\n",
-                    "",
-                    "6.18.1",
-                    true,
-                ),
-            )
-            .file("/esp/EFI/junk.efi", "MZ");
-        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        let u = read_uki(&sys, "/esp/EFI/ZBM/VMLINUZ.EFI").unwrap();
-        assert_eq!(u.osrel_name().as_deref(), Some("Void Linux"));
-        assert_eq!(u.cmdline.as_deref(), Some(sample::RELEASE_CMDLINE));
-        assert_eq!(u.kernel.as_deref(), Some(sample::RELEASE_KERNEL));
-        assert_eq!(u.stub.as_deref(), Some("systemd-stub 256.6"));
-        assert!(!u.names_zbm() && u.version().is_none());
-        assert!(read_uki(&sys, "/esp/EFI/systemd/systemd-bootx64.efi").is_none());
-        assert!(read_uki(&sys, "/esp/EFI/junk.efi").is_none());
-        assert_eq!(
-            read_uki(&sys, "/esp/EFI/other/zbm.efi")
-                .unwrap()
-                .version()
-                .as_deref(),
-            Some("3.2.0")
-        );
-        // The rules: directory, .osrel, zbm. argument, no root= on a BE root.
-        let inv = crate::boot::esp_inventory(&sys, "/esp");
-        let esps = vec![("vda1".to_string(), "/esp".to_string(), inv)];
-        let got: Vec<(String, String)> = find_images(&sys, &esps, false)
-            .into_iter()
-            .map(|i| (i.path, i.why))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                (
-                    "EFI/ZBM/VMLINUZ.EFI".to_string(),
-                    "it is in a zbm directory".to_string()
-                ),
-                (
-                    "EFI/other/zbm.efi".to_string(),
-                    "its .osrel names ZFSBootMenu".to_string()
-                )
-            ]
-        );
-        let img = find_images(&sys, &esps, false).remove(0);
-        let want = crate::bytes::sha256_hex(&sample::uki(
-            sample::RELEASE_OSREL,
-            sample::RELEASE_CMDLINE,
-            sample::RELEASE_KERNEL,
-            true,
-        ));
-        assert_eq!(img.sha256.as_deref(), Some(want.as_str()));
-        assert_eq!(img.json().get("sha256"), Some(&Value::from(want)));
-        assert_eq!(img.json().get("version"), Some(&Value::Null));
-        // One that can't be read: null, not "" (ext-audit 007).
-        let unread = Image {
-            sha256: None,
-            ..img
+        let (osrel, kernel) = (sample::RELEASE_OSREL, sample::RELEASE_KERNEL);
+        let image = sample::uki(osrel, sample::RELEASE_CMDLINE, kernel, true);
+        let sections = pe_sections(&image).unwrap().into_iter();
+        let names: String = sections.map(|s| s.name).collect();
+        assert_eq!(names, ".text.sdmagic.osrel.cmdline.initrd.linux");
+        let uki = with_file(&image, read_uki).unwrap();
+        assert_eq!(uki.cmdline.as_deref(), Some(sample::RELEASE_CMDLINE));
+        assert_eq!(uki.kernel.as_deref(), Some(kernel));
+        assert_eq!(uki.stub.as_deref(), Some("systemd-stub 256.6"));
+        // `.linux` and `.initrd` make one; the rest may be missing or empty.
+        let blank = |names: &str| {
+            let sections = names.split(' ').map(|name| (name, &b" \n"[..]));
+            with_file(&sample::pe(&sections.collect::<Vec<_>>()), read_uki)
         };
-        assert_eq!(unread.json().get("sha256"), Some(&Value::Null));
-        let u = Uki {
-            cmdline: Some("zbm.prefer=zroot".into()),
+        assert_eq!(blank(".osrel .linux"), None);
+        assert_eq!(blank(".Linux .linux2 .initrd"), None);
+        let uki = blank(".osrel .cmdline .sdmagic .initrd .linux");
+        assert_eq!(uki, Some(Uki::default()));
+        assert!(with_file(b"MZ", read_uki).is_none());
+    }
+
+    #[test]
+    fn stub_and_kernel_version() {
+        let magics = ["## LoaderInfo: stub 262.1 ##", "LoaderInfo:a # b", " #x# "];
+        let stubs = magics.map(|magic| sdmagic(magic).unwrap());
+        assert_eq!(stubs, ["stub 262.1", "a # b", "#x#"]);
+        assert_eq!(sdmagic("#### LoaderInfo: ####"), None);
+        let image =
+            |linux: &[u8]| sample::pe(&[(".initrd", b""), (".linux", linux), (".next", b"7.0")]);
+        let kernel = |image: &[u8]| with_file(image, read_uki).unwrap().kernel;
+        for (version, want) in [
+            (&b"6.1_2 (a@b) #1\0"[..], Some("6.1_2")), // The first word.
+            (b"\t 6.1\xc2\xa0x", Some("6.1")),         // After a tab, before a no-break space.
+            (b"\x006.1", None),                        // Empty.
+            (&[b'6'; 300], Some(&"6".repeat(256))),    // Longer than what is read.
+        ] {
+            let got = kernel(&image(&sample::linux(0x500, 0x123, version)));
+            assert_eq!(got.as_deref(), want);
+        }
+        // The version starts at the section's last byte; then, with the size
+        // less, just past it; then without "HdrS" (its first and last byte).
+        let whole = image(&sample::linux(0x324, 0x123, b"6"));
+        assert_eq!(kernel(&whole).as_deref(), Some("6"));
+        for at in [0x80 + 24 + 240 + 40 + 8, 0x402, 0x405] {
+            let mut bad = whole.clone();
+            bad[at] -= 1;
+            assert_eq!(kernel(&bad), None, "{at:#x}");
+        }
+        // (A fault: the next section's bytes are taken for the version's.)
+        let kept = kernel(&image(&sample::linux(0x10200, 0xffff, b"6")));
+        assert_eq!(kept.as_deref(), Some("67.0"));
+        // A file that ends in the setup header.  (A fault: it's no image if
+        // "HdrS" is there but not the whole of the version's offset.)
+        for (end, taken) in [(0x205, true), (0x206, false), (0x20f, false), (0x210, true)] {
+            let got = with_file(&whole[..0x200 + end], read_uki);
+            assert_eq!(got.map(|uki| uki.kernel), taken.then_some(None), "{end:#x}");
+        }
+    }
+
+    fn uki_saying(osrel: Option<&str>, cmdline: Option<&str>) -> Uki {
+        let pairs = osrel.unwrap_or_default().split(' ');
+        let pairs = pairs.filter_map(|pair| pair.split_once('='));
+        Uki {
+            osrel: pairs.map(|(k, v)| (k.into(), v.into())).collect(),
+            cmdline: cmdline.map(str::to_string),
             ..Uki::default()
-        };
-        assert_eq!(
-            zbm_why("EFI/BOOT/BOOTX64.EFI", &u, false).as_deref(),
-            Some("its embedded command line has a zbm. argument")
+        }
+    }
+
+    /// `.osrel`, name, version: `ZFSBootMenu` in NAME, ID, `PRETTY_NAME`; no
+    /// version; in other keys, or not whole; in a second NAME (the first counts).
+    #[test]
+    fn osrel_names_and_versions() {
+        let table = "NAME=ZFSBootMenu VERSION=3.2.0 VERSION_ID=3 | ZFSBootMenu | 3.2.0
+            VERSION_ID=3 VERSION_ID=4 ID=my-zfsbootmenu | - | 3
+            NAME=Void PRETTY_NAME=A-ZFSBOOTMENU-x VERSION=1 | A-ZFSBOOTMENU-x | 1
+            NAME=zfsbootmenu | zfsbootmenu | -
+            NAME=zfsbootmen VERSION=1 VERSION_ID=1 LOGO=zfsbootmenu ID_LIKE=zfsbootmenu | zfsbootmen | -
+            NAME= NAME=zfsbootmenu VERSION=1 | | -";
+        for row in table.lines() {
+            let [osrel, name, version] = cells(row);
+            let uki = uki_saying(osrel, None);
+            assert_eq!(uki.osrel_name().as_deref(), name, "{row}");
+            assert_eq!(uki.version().as_deref(), version, "{row}");
+        }
+    }
+
+    const NO_ROOT: &str = "a unified kernel image whose embedded command line names no root=, on a system whose / is a ZFS boot environment";
+
+    /// Path, `.osrel`, command line, why: each rule, the first that holds
+    /// being the one said; what only looks like one; and a `root=`.
+    #[test]
+    fn whys() {
+        let table = "EFI/ZBM/zfsbootmenu.efi | ID=zfsbootmenu | zbm.x | its .osrel names ZFSBootMenu
+            EFI/ZBM/zfsbootmenu.efi | - | zbm.x | it is in a zbm directory
+            EFI/zbm/a/vmlinuz-backup.EFI | - | - | it is in a zbm directory
+            ZfsBootMenu/ZBM/x.efi | - | - | it is in a zfsbootmenu directory
+            EFI/ZFSBootMenu-v3.1.0-linux6.12.EFI | - | zbm.x | its file name is ZFSBootMenu's
+            zfsbootmenu | - | - | its file name is ZFSBootMenu's
+            EFI/BOOT/BOOTX64.EFI | - | root=1\tzbm.prefer=zroot | its embedded command line has a zbm. argument
+            EFI/BOOT/BOOTX64.EFI | - | quiet xzbm.a zbm ZBM.x noroot=1 rootwait | NO_ROOT
+            EFI/zbm2/zfsbootmenu2/my-zfsbootmenu.efi | - | - | NO_ROOT
+            EFI/a/zbm | - | - | NO_ROOT
+            EFI/Linux/void.efi | - | ro root=zfs:zroot/ROOT/void | -";
+        for (root_is_be, no_root) in [(true, NO_ROOT), (false, "-")] {
+            for row in table.replace("NO_ROOT", no_root).lines() {
+                let [path, osrel, cmdline, why] = cells(row);
+                let uki = uki_saying(osrel, cmdline);
+                let got = zbm_why(path.unwrap(), &uki, root_is_be);
+                assert_eq!(got.as_deref(), why, "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn images_in_order() {
+        let zbm = sample::uki(sample::RELEASE_OSREL, "quiet", "6.12.1", true);
+        let own = b"NAME=\"ZFSBootMenu\"\nVERSION=\"3.2.0\"";
+        let own = sample::pe(&[(".osrel", own), (".initrd", b""), (".linux", b"")]);
+        let debian = sample::uki("NAME=\"Debian GNU/Linux\"\n", "root=UUID=1 ro", "6", true);
+        let t = Tree::new("zbm-images");
+        let paths = "a/EFI/BOOT/BOOTX64.EFI a/EFI/ZBM/VMLINUZ.EFI a/EFI/ZBM/x.efi.bak \
+            a/efi/zbm/Own.Efi a/loader/zbm/x.efi zbm/EFI/ZBM/v.efi zbm/loader/copy.efi \
+            a/EFI/a/zfsbootmenu-v3.1.0.EFI a/EFI/ZBM/xefi a/EFIX/ZBM/x.efi";
+        for path in paths.split(' ') {
+            t.file(path, &zbm);
+        }
+        t.file("a/EFI/ZBM/program.efi", sample::uki("", "", "", false));
+        t.file("zbm/EFI/a.efi", &own).file("zbm/EFI/b.efi", debian);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let b = crate::boot::esp_inventory(&sys, "/zbm"); // The list dump itself makes.
+        // A copy listed before its original, one of a copy (its file gone), one
+        // with a rule of its own, one of no `ZFSBootMenu` image, one of b's, two in
+        // another case; a size that is text; no `.efi` files under EFI/.
+        let a = r#"{"files": [{"size": 1, "same_as": "EFI/ZBM/VMLINUZ.EFI"},
+            {"path": "EFI/BOOT/BOOTX64.EFI", "size": 2, "same_as": "EFI/ZBM/VMLINUZ.EFI"},
+            {"path": "loader/copy.bin", "size": 3, "same_as": "EFI/BOOT/BOOTX64.EFI"},
+            {"path": "EFI/ZBM/x.efi.bak", "size": 4}, {"path": "EFI/ZBM/VMLINUZ.EFI", "size": 5},
+            {"path": "EFI/ZBM/program.efi", "size": 6}, {"path": "EFI/ZBM/gone.efi", "size": 7},
+            {"path": "loader/zbm/x.efi", "size": 8}, {"path": "EFI/y.efi", "same_as": "EFI/ZBM/v.efi"},
+            {"path": "EFI/x.efi", "size": 9, "same_as": "EFI/ZBM/program.efi"}, {"path": "EFI/ZBM/xefi"},
+            {"path": "efi/zbm/Own.Efi", "same_as": "EFI/ZBM/VMLINUZ.EFI"}, {"path": "EFIX/ZBM/x.efi"},
+            {"path": "EFI/ZBM/vmlinuz.efi", "same_as": "EFI/ZBM/VMLINUZ.EFI"},
+            {"path": "EFI/z.efi", "same_as": "efi/zbm/vmlinuz.efi"}, {"path": "EFI/a/zfsbootmenu-v3.1.0.EFI", "size": "5"}]}"#;
+        let esps = [("zbm", b), ("c", Value::Null), ("a", parse(a).unwrap())]
+            .map(|(name, list)| (format!("vd{name}1"), format!("/{name}"), list));
+        let v = json(&sys, &find_images(&sys, &esps, false), &Value::Null);
+        let (size, own_size) = (zbm.len(), own.len());
+        let [zbm, own] = [zbm, own].map(|image| crate::bytes::sha256_hex(&image));
+        // A hash that can't be had is null, not "" (ext-audit 007).
+        let want = format!(
+            r#"esp_device esp_mount path size sha256 version osrel kernel stub cmdline why
+["vdzbm1","/zbm","EFI/ZBM/v.efi",{size},"{zbm}",null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","it is in a zbm directory"]
+["vdzbm1","/zbm","EFI/a.efi",{own_size},"{own}","3.2.0","ZFSBootMenu",null,null,null,"its .osrel names ZFSBootMenu"]
+["vdzbm1","/zbm","loader/copy.efi",{size},"{zbm}",null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","a copy of EFI/ZBM/v.efi"]
+["vda1","/a","EFI/BOOT/BOOTX64.EFI",5,"{zbm}",null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","a copy of EFI/ZBM/VMLINUZ.EFI"]
+["vda1","/a","loader/copy.bin",5,null,null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","a copy of EFI/BOOT/BOOTX64.EFI"]
+["vda1","/a","EFI/ZBM/VMLINUZ.EFI",5,"{zbm}",null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","it is in a zbm directory"]
+["vda1","/a","efi/zbm/Own.Efi",0,"{zbm}",null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","it is in a zbm directory"]
+["vda1","/a","EFI/ZBM/vmlinuz.efi",5,null,null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","a copy of EFI/ZBM/VMLINUZ.EFI"]
+["vda1","/a","EFI/a/zfsbootmenu-v3.1.0.EFI",0,"{zbm}",null,"Void Linux","6.12.1","systemd-stub 256.6","quiet","its file name is ZFSBootMenu's"]"#
         );
-        let u = Uki {
-            cmdline: Some("quiet".into()),
-            ..Uki::default()
-        };
-        assert!(zbm_why("EFI/BOOT/BOOTX64.EFI", &u, false).is_none());
-        assert!(zbm_why("EFI/BOOT/BOOTX64.EFI", &u, true).is_some());
-        let u = Uki {
-            cmdline: Some("root=zfs:zroot/ROOT/void".into()),
-            ..Uki::default()
-        };
-        assert!(zbm_why("EFI/Linux/void.efi", &u, true).is_none());
-        assert_eq!(
-            zbm_why(
-                "EFI/zfsbootmenu-release-x86_64-v3.1.0-linux6.12.EFI",
-                &Uki::default(),
-                false
-            )
-            .as_deref(),
-            Some("its file name is ZFSBootMenu's")
-        );
-        assert_eq!(
-            zbm_why("EFI/zbm/vmlinuz-backup.EFI", &Uki::default(), false).as_deref(),
-            Some("it is in a zbm directory")
-        );
+        assert_eq!(table(v.arr_at(&["images"])), want);
+        // On a BE the fallback path's has its own rule, before the copies'.
+        let mut images = find_images(&sys, &esps, true);
+        images.retain(|i| i.why == NO_ROOT);
+        assert_eq!(images.iter().map(|i| i.size).collect::<Vec<_>>(), [2]);
+    }
+
+    /// Each kind of BE, by its name (y is a pool, x/a isn't listed, stuck legacy): its
+    /// /boot read, or why not; the commands run and the warnings ("@" for where
+    /// a BE is mounted).  `TrueNAS`'s isn't listed.
+    #[test]
+    fn boot_environments() {
+        const AT: &str = "/run/bko-holt/zbm-be-";
+        let t = Tree::new("zbm-bes");
+        let files = "/boot/vmlinuz-1 /boot/vmlinux /boot/linux-2 /boot/kernel /boot/initramfs-1.img
+            /boot/initrd /boot/Vmlinuz /boot/my-linux /boot/vmlinuz.d/linux /boot/vmlinu /boot/init
+            /boot/initramf @file @child/initrd-c @child/boot/linux-no @le-g_a.c+y/boot/linux-l @stuck/kernel-s";
+        for file in files.split_whitespace() {
+            t.file(&file.replace('@', AT), "");
+        }
+        t.symlink("/boot/linux", "linux-2");
+        let tools = r#"{"datasets": [
+            {"name": "boot-pool/ROOT/25", "mountpoint": "legacy", "mounted": "yes"},
+            {"name": "w/locked", "mountpoint": "/", "mounted": "yes", "keystatus": "unavailable"},
+            {"name": "x", "properties": {"org.zfsbootmenu:commandline": {"value": "far"}}},
+            {"name": "x/a/locked-child", "mountpoint": "/"}, {"name": "x/a/locked-child/b", "keystatus": "unavailable"},
+            {"name": "y", "mountpoint": "/", "keystatus": "unavailable"},
+            {"name": "z/ROOTx", "properties": {"org.zfsbootmenu:commandline": {"value": "beside"}}},
+            {"name": "z/ROOT", "properties": {"org.zfsbootmenu:commandline": {"value": "near"}}},
+            {"name": "z/ROOT", "properties": {"org.zfsbootmenu:commandline": {"value": "again"}}},
+            {"name": "z/ROOT/booted", "mountpoint": "/", "mounted": "yes"},
+            {"name": "z/ROOT/child", "mountpoint": "/", "origin": "z/ROOT/booted@s"},
+            {"name": "z/ROOT/child/a", "mountpoint": "/boot/efi"},
+            {"name": "z/ROOT/child/boot", "mountpoint": "/boot"}, {"name": "z/ROOT/child/boot2", "mountpoint": "/boot"},
+            {"name": "z/ROOT/le-g_a.c+y", "mountpoint": "legacy", "properties": {
+                "org.zfsbootmenu:active": {"value": "on"}, "org.zfsbootmenu:commandline": {"value": ""}}},
+            {"name": "z/ROOT/elsewhere", "mountpoint": "/", "mounted": "yes"}, {"name": "z/ROOT/file", "mountpoint": "/"},
+            {"name": "z/ROOT/nomount", "mountpoint": "/"}, {"name": "z/ROOT/not:safe", "mountpoint": "/"},
+            {"name": "z/ROOT/not safe", "mountpoint": "/"}, {"name": "z/ROOT/stuck/boot", "mountpoint": "/boot"},
+            {"name": "z/ROOT/stuck", "mountpoint": "legacy", "properties": {"org.zfsbootmenu:active": {"value": "on"}}}],
+            "imported_pools": [{"name": "w", "properties": {"bootfs": ""}}, {"name": "w", "properties": {"bootfs": "w/2"}},
+            {"name": "y", "properties": {"bootfs": "-"}},
+            {"name": "z", "properties": {"bootfs": "z/ROOT/booted"}}]}"#;
+        let tools = parse(tools).unwrap();
+        let calls = "\
+mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec z/ROOT/child/boot @child
+umount @child
+mount -t zfs -o ro,nodev,nosuid,noexec z/ROOT/le-g_a.c+y @le-g_a.c+y
+umount @le-g_a.c+y
+mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec z/ROOT/nomount @nomount
+mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec z/ROOT/stuck/boot @stuck
+umount @stuck";
+        let calls = calls.replace('@', AT);
+        let fails = |c: &str| c.ends_with("nomount") || c == format!("umount {AT}stuck");
+        let works = calls.lines().filter(|call| !fails(call));
+        let runner = works.fold(FakeRunner::default(), |runner, call| runner.with(call, ""));
+        let called = runner.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let v = json(&sys, &[], &tools);
+        called.borrow_mut().dedup(); // (A umount that fails is tried again.)
+        assert_eq!(called.take().join("\n"), calls);
+        let said = sys.warnings().join("\n").replace(AT, "@");
+        let start = "ZFSBootMenu: can't make @file to read boot environment file's /boot: ";
+        let end = "
+ZFSBootMenu: a read-only mount of z/ROOT/nomount at @nomount failed, so boot.zfsbootmenu doesn't list boot environment nomount's kernels
+ZFSBootMenu: z/ROOT/stuck/boot is still mounted read-only at @stuck; `umount @stuck` when this dump is done";
+        assert!(said.starts_with(start) && said.ends_with(end), "{said}");
+        assert_eq!(said.lines().count(), 3);
+        let want = r#"{"images":[],"pools":[{"name":"w","bootfs":""},{"name":"x","bootfs":null},{"name":"y","bootfs":null},{"name":"z","bootfs":"z/ROOT/booted"}],"bes":["#;
+        assert!(v.compact().starts_with(want));
+        // (A fault: `elsewhere` is given the booted one's files.)
+        let want = r#"name dataset pool bootfs mounted origin commandline commandline_from locked read kernels initramfs
+["locked","w/locked","w",false,true,null,null,null,true,false,[],[]]
+["locked-child","x/a/locked-child","x",false,false,null,"far","x",true,false,[],[]]
+["y","y","y",false,false,null,null,null,true,false,[],[]]
+["booted","z/ROOT/booted","z",true,true,null,"near","z/ROOT",false,true,["kernel","linux","linux-2","vmlinux","vmlinuz-1"],["initramfs-1.img","initrd"]]
+["child","z/ROOT/child","z",false,false,"z/ROOT/booted@s","near","z/ROOT",false,true,[],["initrd-c"]]
+["elsewhere","z/ROOT/elsewhere","z",false,true,null,"near","z/ROOT",false,true,["kernel","linux","linux-2","vmlinux","vmlinuz-1"],["initramfs-1.img","initrd"]]
+["file","z/ROOT/file","z",false,false,null,"near","z/ROOT",false,false,[],[]]
+["le-g_a.c+y","z/ROOT/le-g_a.c+y","z",false,false,null,"","z/ROOT/le-g_a.c+y",false,true,["linux-l"],[]]
+["nomount","z/ROOT/nomount","z",false,false,null,"near","z/ROOT",false,false,[],[]]
+["not safe","z/ROOT/not safe","z",false,false,null,"near","z/ROOT",false,false,[],[]]
+["not:safe","z/ROOT/not:safe","z",false,false,null,"near","z/ROOT",false,false,[],[]]
+["stuck","z/ROOT/stuck","z",false,false,null,"near","z/ROOT",false,true,["kernel-s"],[]]"#;
+        assert_eq!(table(v.arr_at(&["bes"])), want);
+        // Not privileged: only the mounted ones', an empty /boot, no mount tried (and said to fail).
+        let t = Tree::new("zbm-empty");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        let v = json(&sys, &[], &tools).compact();
+        assert_eq!(v.matches(r#""read":true,"kernels":[]"#).count(), 2);
+        assert!(sys.warnings().is_empty());
+        // `TrueNAS`'s booted BE isn't `ZFSBootMenu`'s.
+        let mut bes = crate::zfs_be::list(&tools);
+        assert!(root_is_be(&bes));
+        bes.retain(|be| be.rule == Rule::TrueNas || !be.mounted);
+        assert!(!root_is_be(&bes));
     }
 }

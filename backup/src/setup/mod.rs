@@ -186,12 +186,23 @@ pub const TARGET_TYPES: &[&str] = &[
     "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "msdos", "exfat", "ntfs3",
 ];
 
+/// Exit 1, CODE, with E's text.
 fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, e.to_string())
 }
 
+/// Exit 2, an answer refused: TEXT says why.
 fn bad_answer(text: impl Into<String>) -> Stop {
     Stop::new(Exit::Usage, "bad_answers", text)
+}
+
+/// Zeroes what P, a secret's file, holds, when it is a plain file.
+fn zero_out(p: &Path) {
+    if let Ok(m) = p.symlink_metadata()
+        && m.is_file()
+    {
+        crate::run::zero_file(p, m.len());
+    }
 }
 
 /// `bko-backup setup` over H, its answers from ASK.
@@ -206,19 +217,11 @@ pub fn setup(
     ask: &mut dyn Ask,
     rep: &mut Report,
 ) -> Result<Done, Stop> {
+    // autorewritten
     let mut started = false;
     let done = steps(h, *o, ask, rep, &mut started);
     if started {
-        let work = h.paths().work.clone();
-        for f in WORK_FILES {
-            let p = work.join(f);
-            if let Ok(m) = p.symlink_metadata() {
-                if m.is_file() {
-                    crate::run::zero_file(&p, m.len());
-                }
-                let _ = std::fs::remove_file(&p);
-            }
-        }
+        remove_work_files(&h.paths().work);
     }
     match &done {
         Ok(d) => rep.say(&format!(
@@ -230,8 +233,18 @@ pub fn setup(
     done
 }
 
+/// Each of `WORK_FILES` in WORK zeroed and removed.
+fn remove_work_files(work: &Path) {
+    for name in WORK_FILES {
+        let p = work.join(name);
+        zero_out(&p);
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
 /// What setup finds from an earlier setup: the install ID and config,
 /// and the repository a setup made and didn't finish (`state::SETUP_MADE`).
+#[derive(Default)]
 struct Previous {
     id: Option<InstallId>,
     config: Option<Config>,
@@ -261,6 +274,7 @@ struct Made {
     made: bool,
 }
 
+/// M as `state::SETUP_MADE` holds it.
 fn made_json(m: &Made) -> String {
     bko_holt::json::Obj::new()
         .set("install_id", m.install_id.as_str())
@@ -271,7 +285,9 @@ fn made_json(m: &Made) -> String {
         .pretty()
 }
 
+/// What T, `state::SETUP_MADE`'s text, says; None: it doesn't parse.
 fn parse_made(t: &str) -> Option<Made> {
+    // autoreviewed: original kept
     let v = bko_holt::json::parse(t).ok()?;
     Some(Made {
         install_id: InstallId::parse(v.get_str("install_id")?).ok()?,
@@ -285,58 +301,50 @@ fn parse_made(t: &str) -> Option<Made> {
     })
 }
 
+/// What an earlier setup left in DIR, the state directory (none there:
+/// nothing).  A file that doesn't parse is said and passed over, but an
+/// install ID that doesn't stops setup.
 fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
+    // autorewritten
     let bad = |e: String| Stop::new(Exit::Usage, "bad_state", e);
     if !state::check_dir(dir).map_err(bad)? {
-        return Ok(Previous {
-            id: None,
-            config: None,
-            made: None,
-            lvm_live: Vec::new(),
-        });
+        return Ok(Previous::default());
     }
-    let id = match state::read_state_file(dir, state::INSTALL_ID).map_err(bad)? {
-        None => None,
-        Some(t) => Some(
-            InstallId::parse(&t)
-                .map_err(|e| bad(format!("{}: {e}", dir.join(state::INSTALL_ID).display())))?,
-        ),
-    };
-    let config = match state::read_state_file(dir, state::CONFIG).map_err(bad)? {
-        None => None,
-        Some(t) => match Config::parse(&t) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                rep.say(&format!(
-                    "the earlier config.json isn't read ({e}): setup writes a new one"
-                ));
-                None
-            }
-        },
-    };
-    let made = match state::read_state_file(dir, state::SETUP_MADE).map_err(bad)? {
-        None => None,
-        Some(t) => {
-            let m = parse_made(&t);
-            if m.is_none() {
-                rep.say(&format!(
-                    "{} isn't read: setup passes over it",
-                    dir.join(state::SETUP_MADE).display()
-                ));
-            }
-            m
+    let read = |name: &str| state::read_state_file(dir, name).map_err(bad);
+    let shown = |name: &str| dir.join(name).display().to_string();
+
+    let id = read(state::INSTALL_ID)?
+        .map(|t| InstallId::parse(&t))
+        .transpose()
+        .map_err(|e| bad(format!("{}: {e}", shown(state::INSTALL_ID))))?;
+    let config = read(state::CONFIG)?.and_then(|t| {
+        let config = Config::parse(&t);
+        if let Err(e) = &config {
+            rep.say(&format!(
+                "the earlier config.json isn't read ({e}): setup writes a new one"
+            ));
         }
-    };
-    let lvm_live = match state::read_state_file(dir, state::LVM_LIVE).map_err(bad)? {
-        None => Vec::new(),
-        Some(t) => state::parse_lvm_live(&t).unwrap_or_else(|e| {
+        config.ok()
+    });
+    let made = read(state::SETUP_MADE)?.and_then(|t| {
+        let made = parse_made(&t);
+        if made.is_none() {
+            rep.say(&format!(
+                "{} isn't read: setup passes over it",
+                shown(state::SETUP_MADE)
+            ));
+        }
+        made
+    });
+    let lvm_live = read(state::LVM_LIVE)?.map_or_else(Vec::new, |t| {
+        state::parse_lvm_live(&t).unwrap_or_else(|e| {
             rep.say(&format!(
                 "{} isn't read ({e}): setup removes it",
-                dir.join(state::LVM_LIVE).display()
+                shown(state::LVM_LIVE)
             ));
             Vec::new()
-        }),
-    };
+        })
+    });
     for l in &lvm_live {
         rep.note(format!(
             "LVM {} ({}) has been read live since run {} stopped at its thin pool {}'s ceiling ({}): setup ends that, and the next runs snapshot it again while the pool has room",

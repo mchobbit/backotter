@@ -180,11 +180,15 @@ pub fn main(args: &[String]) -> ExitCode {
     let a = match parse_args(args) {
         Ok(Some(a)) => a,
         Ok(None) => return print_help(),
-        Err(e) => return end_saying(2, &format!("{e}\n\n{USAGE}")),
+        Err(e) => {
+            eprintln!("bko-holt report-bug: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
     };
     let sys = match &a.sysroot {
         Some(d) if !std::path::Path::new(d).is_dir() => {
-            return end_saying(2, &format!("--sysroot {d}: not a directory"));
+            eprintln!("bko-holt report-bug: --sysroot {d}: not a directory");
+            return ExitCode::from(2);
         }
         Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
         None => Sys::host().without_sizes(),
@@ -199,14 +203,25 @@ pub fn main(args: &[String]) -> ExitCode {
             eprintln!("{}", load::jsonout::exists_refusal("report-bug", &path));
             return ExitCode::from(2);
         }
-    } else if let Some(why) = known_refusal(&path) {
-        return end_saying(1, &format!("{path}: {why}"));
+    } else if link_to_file(&path) {
+        // What `write_report` would refuse is refused before the report is
+        // built, as far as a look at PATH tells; it looks again, and at the
+        // descriptor it opened.
+        eprintln!("bko-holt report-bug: {path}: {}", link_refusal());
+        return ExitCode::from(1);
+    } else if has_other_names(&path) {
+        eprintln!(
+            "bko-holt report-bug: {path}: {}",
+            crate::snapcore::HARD_LINKED
+        );
+        return ExitCode::from(1);
     }
     let report = build(&sys, &a, &now);
     // 0600, and under sudo the invoking user's: they can attach it, no one
     // else can read it (a --no-redact one holds what redaction would hide).
     if let Err(e) = write_report(&path, &report.text, new_only) {
-        return end_saying(1, &format!("{path}: {e}"));
+        eprintln!("bko-holt report-bug: {path}: {e}");
+        return ExitCode::from(1);
     }
     for note in &report.notes {
         eprintln!("bko-holt report-bug: {note}");
@@ -225,12 +240,6 @@ fn print_help() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// WHY on standard error, after the command's name; the exit status is STATUS.
-fn end_saying(status: u8, why: &str) -> ExitCode {
-    eprintln!("bko-holt report-bug: {why}");
-    ExitCode::from(status)
-}
-
 /// ARGS with FLAG, a `--json`, in them: the help when they ask for it too, else
 /// a refusal, as a document as well (holt-json.md, "Commands and flags"), as
 /// the report is text for people.
@@ -239,10 +248,12 @@ fn answer_json_flag(args: &[String], flag: &str) -> ExitCode {
     if asks_for_help(args, VALUE_FLAGS) {
         return print_help();
     }
-    let why = format!("{flag}: the report is text for people; run it without --json");
-    let line = format!("bko-holt report-bug: {why}");
+    let line = format!(
+        "bko-holt report-bug: {flag}: the report is text for people; run it without --json"
+    );
     write_stdout(&error_doc(2, ErrorCode::JsonNotHere, &line));
-    end_saying(2, &why)
+    eprintln!("{line}");
+    ExitCode::from(2)
 }
 
 /// The report's name when none is given, made at NOW (`2026-11-07T03:42:00Z`):
@@ -252,17 +263,10 @@ fn dated_name(now: &str) -> String {
     format!("bko-report-{}.txt", digits.trim_end_matches('Z'))
 }
 
-/// Why `write_report` would refuse the file at PATH, as far as a look at it
-/// tells: said before the report is built, not after.  `write_report` looks
-/// again, and at the descriptor it opened.
-fn known_refusal(path: &str) -> Option<String> {
+/// PATH is a regular file with other hard links.
+fn has_other_names(path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
-    if link_to_file(path) {
-        return Some(link_refusal().to_string());
-    }
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|file| file.is_file() && file.nlink() > 1)
-        .then(|| crate::snapcore::HARD_LINKED.to_string())
+    std::fs::symlink_metadata(path).is_ok_and(|file| file.is_file() && file.nlink() > 1)
 }
 
 /// The report, and what to print on the terminal.

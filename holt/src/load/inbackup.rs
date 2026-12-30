@@ -9,7 +9,8 @@
 //! read-back looks for in the restored tree (`other::restored_marker`:
 //! /etc/fstab on most systems, /etc/rc on a FreeBSD without one), or of the
 //! snapshot's top directory for an image-based system, which has another
-//! marker.  Not asked:
+//! marker.  (With a `--snapshot ID:/DIR`, that is of a name below DIR which no
+//! system has: `ls` of a DIR that is a file says that all is well.)  Not asked:
 //!
 //! - in a run that erases nothing (a stage of its own on disks partitioned
 //!   already: `plan` doesn't call `check` then), or that restores nothing;
@@ -25,13 +26,30 @@
 //! no refusal: a machine can have been renamed between the two.
 //!
 //! An answer that doesn't come within `Runner::ask_archiver`'s limit says
-//! nothing of the backup: a note, and the run goes on.
+//! nothing of the backup: a note, and the run goes on.  So it does where /etc
+//! is a symbolic link in the snapshot, which `ls` doesn't follow, and which
+//! `ls -l` tells from a file; but not where the /DIR of a `--snapshot ID:/DIR`
+//! is a link or a file: the restore doesn't follow it either.
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
 use super::layout::Layout;
 use super::{Options, Stage, plan, rawlist, rawvol, snapid};
 use crate::other::{Family, restored_marker};
 use crate::sys::Sys;
+
+/// A name that no system has at its top.
+const NO_SUCH_NAME: &str = ".bko-holt-no-such-name";
+
+/// What rustic says of a part of a path that a directory doesn't have, and of
+/// one below what is no directory.
+const NOT_FOUND: &str = "not found in tree";
+const NO_DIRECTORY: &str = "is not a directory";
+
+/// What `Runner::ask_archiver` says of an archiver that it stopped.
+const NO_ANSWER: &str = " gave no answer in ";
+
+/// The end of the texts about a /DIR that isn't one.
+const GIVE_DIR: &str = "Give the directory that the system was mounted at when it was backed up as --snapshot ID:/DIR, or choose another snapshot";
 
 /// What is wrong with OPTS's backup, or why that isn't known.  EXE is the
 /// archiver's path, once the checks have found it to be `BackOtter`'s.
@@ -55,53 +73,113 @@ pub(crate) fn check(
     let env = rawlist::repo_env(opts, repo);
     // (SNAPSHOT:PATH is rustic-bko's own: `plan::archiver_problem` lets no
     // other archiver run.)
-    let ask = |command: &str, path: &str| {
+    let ask = |command: &[&str], path: &str| {
         let at = rawvol::snapshot_path(snap, path);
         let args: Vec<&str> = repo_args
             .iter()
             .map(String::as_str)
-            .chain(["--no-progress", command, &at])
+            .chain(["--no-progress"])
+            .chain(command.iter().copied())
+            .chain([at.as_str()])
             .collect();
         sys.ask_archiver(exe, &args, &env)
     };
 
     let marker = marker_to_list(layout);
-    match ask("ls", &marker) {
+    // The /DIR that has to be the top of an image-based system.
+    let dir = snap
+        .split_once(':')
+        .map(|(_, dir)| dir.trim_end_matches('/'))
+        .filter(|dir| marker == "/" && !dir.is_empty());
+    let path = match dir {
+        Some(_) => format!("/{NO_SUCH_NAME}"),
+        None => marker.clone(),
+    };
+    let not_at = |dir: &str, what: &str| {
+        let text = format!(
+            "snapshot {snap} of the backup can't be restored from: {dir} {what}. {GIVE_DIR}"
+        );
+        unusable(snap, "no_system", text)
+    };
+    match ask(&["ls"], &path) {
         Ok(_) => {
             if Family::of_layout(&layout.v) == Some(Family::FreeBsd) {
                 // (No rc.conf there, or any other error: no name to compare.)
-                let rc = ask("dump", "/etc/rc.conf").unwrap_or_default();
+                let rc = ask(&["dump"], "/etc/rc.conf").unwrap_or_default();
                 notes.extend(another_host(layout.hostname(), &rc, snap));
             }
         }
         // rustic's word for a path that the snapshot doesn't have.
-        Err(e) if e.contains("not found in tree") => problems.push(unusable(
-            snap,
-            "no_system",
-            format!(
-                "snapshot {snap} of the backup has no {marker}, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR"
-            ),
-        )),
+        Err(e) if e.contains(NOT_FOUND) => problems.extend(match dir {
+            // DIR is a directory.
+            Some(_) if part_named(&e, NOT_FOUND) == Some(NO_SUCH_NAME) => None,
+            Some(dir) => Some(not_at(dir, "isn't there in the snapshot")),
+            None => Some(unusable(
+                snap,
+                "no_system",
+                format!(
+                    "snapshot {snap} of the backup has no {marker}, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR"
+                ),
+            )),
+        }),
         Err(e) => {
-            let e = plan::text_repo_redacted(&e);
-            // Stopped at the time limit; or /etc may be a symbolic link there,
-            // which `ls` doesn't follow.
-            if e.contains(" gave no answer in ") || e.contains("is not a directory") {
+            let mut e = plan::text_repo_redacted(&e).into_owned();
+            let mut etc_is_a_link = false;
+            // Said of the marker's own name: of an /etc that is a link or a
+            // file, or of a DIR that has a part of that name.
+            let part = part_named(&e, NO_DIRECTORY);
+            if part.is_some() && part == marker.strip_prefix("/etc/") {
+                match ask(&["ls", "-l"], "/etc") {
+                    // By its mode.
+                    Ok(line) => etc_is_a_link = line.starts_with('l'),
+                    Err(second) => {
+                        let of_path = [NO_DIRECTORY, NOT_FOUND]
+                            .iter()
+                            .any(|said| part_named(&second, said).is_some());
+                        // Another error, or no answer: that is what is known.
+                        if !of_path {
+                            e = plan::text_repo_redacted(&second).into_owned();
+                        }
+                    }
+                }
+            }
+            if etc_is_a_link || e.contains(NO_ANSWER) {
                 notes.push(Note::new(
                     NoteCode::Other,
                     format!("whether the backup can be read wasn't checked: {e}"),
                 ));
-            } else {
-                problems.push(unusable(
+                return;
+            }
+            problems.push(match (part_named(&e, NO_DIRECTORY), dir) {
+                (Some(_), Some(dir)) => not_at(
+                    dir,
+                    "isn't a directory in the snapshot, but a file or a symbolic link, which isn't followed, or it is below one",
+                ),
+                (Some(_), None) => unusable(
+                    snap,
+                    "no_system",
+                    format!(
+                        "snapshot {snap} of the backup has no {marker}: something on the way to it isn't a directory in the snapshot, but a file or a symbolic link, which isn't followed. {GIVE_DIR}"
+                    ),
+                ),
+                (None, _) => unusable(
                     snap,
                     "unread",
                     format!(
                         "snapshot {snap} of the backup can't be read, so nothing is erased: {e}"
                     ),
-                ));
-            }
+                ),
+            });
         }
     }
+}
+
+/// The part of the path asked for of which rustic's error E says SAID
+/// (`node_from_path` in `rustic_core`): that no directory has it, or that what
+/// is above it is none.
+fn part_named<'a>(e: &'a str, said: &str) -> Option<&'a str> {
+    let (_, part) = e.split_once("Node `")?;
+    Some(part.split_once(&format!("` {said}"))?.0)
 }
 
 /// Whether OPTS's run restores from REPO, and the archiver can be asked of it
@@ -115,8 +193,9 @@ fn may_be_asked(sys: &Sys, opts: &Options, repo: &str) -> bool {
 }
 
 /// The path that a backup of LAYOUT's system has, from the snapshot's top.
-/// An image-based system's is the top itself: that asks only whether the
-/// snapshot can be read, and has the /DIR of a `--snapshot ID:/DIR`.
+/// An image-based system's is the top itself: that tells only whether the
+/// snapshot can be read (and `check` asks for the /DIR of a `--snapshot
+/// ID:/DIR`).
 fn marker_to_list(layout: &Layout) -> String {
     let path = match restored_marker(&layout.v) {
         m @ ("etc/fstab" | "etc/rc" | "etc/vfstab" | "etc/hostname" | "system" | "boot") => m,
@@ -184,10 +263,23 @@ mod tests {
     /// The archiver's word for a snapshot without the path asked for.
     const NOT_THERE: &str = "Node `etc` not found in tree.";
 
-    /// The archiver: what it says to `ls` and to `dump`, and its questions,
-    /// each with the variables it got.
+    /// What it says to `ls -l` of an /etc that is a symbolic link.
+    const ETC_IS_A_LINK: &str =
+        "lrwxrwxrwx        m        m         0 30 Dec 2026 07:14 \"etc\" -> real\n";
+
+    /// What it says to an `ls` that finds no directory to look for PART in, or
+    /// has no PART in one.
+    fn node_error(part: &str, what: &str) -> String {
+        format!(
+            "error: `rustic_core` experienced an error related to `internal operations`.\n\nMessage:\nNode `{part}` {what}.\n\nWe believe this is a bug"
+        )
+    }
+
+    /// The archiver: what it says to `ls` (of a path that ends in /etc: `etc`)
+    /// and to `dump`, and its questions, each with the variables it got.
     struct Archiver {
         ls: Result<String, String>,
+        etc: Result<String, String>,
         dump: Result<String, String>,
         asked: Rc<RefCell<Vec<String>>>,
     }
@@ -219,6 +311,8 @@ mod tests {
             self.asked.borrow_mut().push(line.join(" "));
             if args.contains(&"dump") {
                 self.dump.clone()
+            } else if args.last().is_some_and(|at| at.ends_with("/etc")) {
+                self.etc.clone()
             } else {
                 self.ls.clone()
             }
@@ -265,13 +359,25 @@ mod tests {
         }
     }
 
-    /// `check`, where the archiver answers LS and DUMP.  What was found before
-    /// it stays, and stays first.
+    /// `check`, where the archiver answers LS and DUMP, and /etc is a symbolic
+    /// link if it's asked.
     fn checked(
         layout: &Layout,
         opts: &Options,
         exe: Option<&str>,
         ls: Result<&str, &str>,
+        dump: Result<&str, &str>,
+    ) -> Checked {
+        checked_with_etc(layout, opts, exe, [ls, Ok(ETC_IS_A_LINK)], dump)
+    }
+
+    /// `check`, where the archiver answers LS, the second to an `ls` of /etc,
+    /// and DUMP.  What was found before it stays, and stays first.
+    fn checked_with_etc(
+        layout: &Layout,
+        opts: &Options,
+        exe: Option<&str>,
+        [ls, etc]: [Result<&str, &str>; 2],
         dump: Result<&str, &str>,
     ) -> Checked {
         let owned = |r: Result<&str, &str>| r.map(str::to_string).map_err(str::to_string);
@@ -280,6 +386,7 @@ mod tests {
         let asked = Rc::default();
         let archiver = Archiver {
             ls: owned(ls),
+            etc: owned(etc),
             dump: owned(dump),
             asked: Rc::clone(&asked),
         };
@@ -437,6 +544,148 @@ mod tests {
         }
     }
 
+    /// The archiver names the part it looked for: another than the last one of
+    /// /etc/fstab isn't there for want of a directory above /etc, so there is
+    /// no system.  It was taken for an /etc that is a symbolic link, and the
+    /// disks were erased.
+    #[test]
+    fn a_dir_that_is_no_directory_is_a_problem() {
+        let refused = |snap: &str, marker: &str| {
+            format!(
+                r#"{{"code":"backup_unusable","text":"snapshot {snap} of the backup has no {marker}: something on the way to it isn't a directory in the snapshot, but a file or a symbolic link, which isn't followed. Give the directory that the system was mounted at when it was backed up as --snapshot ID:/DIR, or choose another snapshot","why":"no_system","snapshot":"{snap}"}}"#
+            )
+        };
+        let said = |part: &str| node_error(part, "is not a directory");
+        let haiku = layout("freebsd15", |v| {
+            v.at_mut(&["os"]).unwrap().put("family", "haiku");
+        });
+        let bare = layout("freebsd15", |v| {
+            let fstab = v.at_mut(&["storage", "fstab"]).unwrap();
+            fstab.as_array_mut().unwrap().clear();
+        });
+        for (layout, snap, part, marker) in [
+            (&freebsd(), "1e2a93c1:/home/disk.img", "etc", "/etc/fstab"),
+            (&freebsd(), "1e2a93c1:/a/b/c/", "c", "/etc/fstab"),
+            (&freebsd(), "1e2a93c1:/a/b", "fstab2", "/etc/fstab"),
+            (&freebsd(), "1e2a93c1:/a/b", "rc", "/etc/fstab"),
+            (&bare, "1e2a93c1:/a/b", "etc", "/etc/rc"),
+            // Right below DIR: no /etc to be a link.
+            (&haiku, "1e2a93c1:/a/b", "system", "/system"),
+        ] {
+            let opts = options(&[PW, &["--snapshot", snap]].concat());
+            let c = checked(layout, &opts, Some(EXE), Err(&said(part)), Ok(""));
+            assert_eq!(c.problems, [refused(snap, marker)], "{part}");
+            assert!(c.asked.len() == 1 && c.notes.is_empty(), "{c:?}");
+        }
+        // The marker's own name, which rustic says of an /etc that is a link, of
+        // one that is a file, and below a DIR that has a part of that name and
+        // is no directory.  A link alone may still be a good backup.
+        let late = "/usr/sbin/rustic-bko gave no answer in 20 seconds";
+        let file = "-rw-rw-r--        m        m         2 30 Dec 2026 07:14 \"etc\" \n";
+        for (layout, snap, part) in [
+            (&freebsd(), "latest", "fstab"),
+            (&freebsd(), "1e2a93c1:/x/fstab", "fstab"),
+            (&bare, "latest", "rc"),
+        ] {
+            let opts = options(&[PW, &["--snapshot", snap]].concat());
+            let last = said(part);
+            for (etc, noted) in [
+                (Ok(ETC_IS_A_LINK), Some(&*last)),
+                (Err(late), Some(late)),
+                (Ok(file), None),
+                (Ok(""), None),
+                (Err(&*said("etc")), None),
+                (Err(&*node_error("etc", NOT_FOUND)), None),
+            ] {
+                let c = checked_with_etc(layout, &opts, Some(EXE), [Err(&last), etc], Ok(""));
+                let colon = if snap.contains(':') { "" } else { ":" };
+                let asked = [
+                    format!("ls {snap}{colon}/etc/{part}"),
+                    format!("ls -l {snap}{colon}/etc"),
+                ];
+                assert_eq!(c.questions(), asked);
+                let problem = noted
+                    .is_none()
+                    .then(|| refused(snap, &format!("/etc/{part}")));
+                assert_eq!(c.problems, Vec::from_iter(problem), "{etc:?}");
+                let note = noted.map(|e| {
+                    let e = e.replace('\n', r"\n");
+                    format!(
+                        r#"{{"code":"other","text":"whether the backup can be read wasn't checked: {e}"}}"#
+                    )
+                });
+                assert_eq!(c.notes, Vec::from_iter(note), "{etc:?}");
+            }
+        }
+
+        // An error that isn't about the path says nothing of /etc.
+        let reset = Err("rest:https://me:pw@nas/r: connection reset");
+        let ls = [Err(&*said("fstab")), reset];
+        let c = checked_with_etc(&freebsd(), &options(PW), Some(EXE), ls, Ok(""));
+        assert_eq!(
+            c.problems,
+            [
+                r#"{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: rest:https://me:REDACTED@nas/r: connection reset","why":"unread","snapshot":"latest"}"#
+            ]
+        );
+        assert!(c.asked.len() == 2 && c.notes.is_empty(), "{c:?}");
+
+        // Not said of a part of the path.
+        let c = answered(&[], Err("/srv/r is not a directory"));
+        assert!(c.problems[0].contains(r#""why":"unread""#), "{c:?}");
+        assert!(c.notes.is_empty(), "{c:?}");
+    }
+
+    /// `ls` of a file or a link says its name and that all is well, so with a
+    /// DIR an image-based system's was taken for good, and the disks erased.
+    /// Of a name below it that no system has, rustic says what DIR is.
+    #[test]
+    fn an_image_based_systems_dir_has_to_be_a_directory() {
+        const NAME: &str = ".bko-holt-no-such-name";
+        let (missing, below) = ("not found in tree", "is not a directory");
+        let gone = "isn't there in the snapshot";
+        let other = "isn't a directory in the snapshot, but a file or a symbolic link, which isn't followed, or it is below one";
+        for system in ["kinoite44", "gnomeos51"] {
+            let layout = layout(system, |_| ());
+            for (dir, said, wrong) in [
+                ("/img", Err(node_error(NAME, missing)), None),
+                ("/img", Ok("x\n"), None),
+                ("/img/", Err(node_error("img", missing)), Some(gone)),
+                ("/a/b", Err(node_error("a", missing)), Some(gone)),
+                ("/img", Err(node_error(NAME, below)), Some(other)),
+                ("/a/b/", Err(node_error("b", below)), Some(other)),
+            ] {
+                let snap = format!("1e2a93c1:{dir}");
+                let opts = options(&[PW, &["--snapshot", &snap]].concat());
+                let ls = said.as_ref().map(|s| *s).map_err(String::as_str);
+                let c = checked(&layout, &opts, Some(EXE), ls, Ok(""));
+                let dir = dir.trim_end_matches('/');
+                assert_eq!(c.questions(), [format!("ls 1e2a93c1:{dir}/{NAME}")]);
+                let problem = wrong.map(|wrong| {
+                    format!(
+                        r#"{{"code":"backup_unusable","text":"snapshot {snap} of the backup can't be restored from: {dir} {wrong}. Give the directory that the system was mounted at when it was backed up as --snapshot ID:/DIR, or choose another snapshot","why":"no_system","snapshot":"{snap}"}}"#
+                    )
+                });
+                assert_eq!(c.problems, Vec::from_iter(problem), "{said:?}");
+                assert!(c.notes.is_empty(), "{c:?}");
+            }
+            // Any other answer is as without a DIR, and none there asks for the
+            // top as before.
+            let opts = options(&[PW, &["--snapshot", "1e2a93c1:/img"]].concat());
+            let c = checked(&layout, &opts, Some(EXE), Err("wrong password"), Ok(""));
+            assert!(c.problems[0].contains(r#""why":"unread""#), "{c:?}");
+            let late = Err("/x/rustic-bko gave no answer in 20 seconds");
+            let c = checked(&layout, &opts, Some(EXE), late, Ok(""));
+            assert!(c.notes.len() == 1 && c.problems.is_empty(), "{c:?}");
+            for snap in ["1e2a93c1", "1e2a93c1:", "1e2a93c1:/"] {
+                let opts = options(&[PW, &["--snapshot", snap]].concat());
+                let c = checked(&layout, &opts, Some(EXE), Ok("ostree\n"), Ok(""));
+                assert_eq!(c.questions(), ["ls 1e2a93c1:/"]);
+                assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+            }
+        }
+    }
+
     #[test]
     fn the_archivers_words_are_shown_without_a_password() {
         let repo = "rest:https://me:pw@nas/r";
@@ -479,9 +728,6 @@ mod tests {
         for said in [
             "/usr/sbin/rustic-bko gave no answer in 20 seconds",
             "/usr/sbin/rustic-bko gave no answer in 20 seconds: stopped",
-            // An /etc that is a symbolic link.
-            "Node `etc` is not a directory.",
-            "Node `etc` is not a directory: a symbolic link",
         ] {
             let c = answered(&[], Err(said));
             assert_eq!(

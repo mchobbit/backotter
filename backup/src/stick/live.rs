@@ -7,11 +7,19 @@
 //! YES.
 
 use super::{Media, SMALL_MAX};
-use crate::tool;
 use bko_holt::sys::Sys;
-use std::io::{BufRead as _, IsTerminal as _, Write as _};
+use std::io::{BufRead, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+// A unit test never starts a real tool or makes a real folder.
+#[cfg(not(test))]
+use crate::{
+    state::ensure_dir,
+    tool::{system, which},
+};
+#[cfg(test)]
+use tests::fake::{ensure_dir, system, which};
 
 /// Where partition 1's ISO 9660 is mounted to read the marker.
 pub const ISO_DIR: &str = "/run/bko-backup/stick-iso";
@@ -56,8 +64,8 @@ fn dev_ok(dev: &str) -> Result<(), String> {
 
 fn mount(dev: &str, fstype: &str, opts: &str, at: &str) -> Result<(), String> {
     dev_ok(dev)?;
-    crate::state::ensure_dir(Path::new(at))?;
-    let o = tool::system(
+    ensure_dir(Path::new(at))?;
+    let o = system(
         "mount",
         &["-t", fstype, "-o", opts, "--", dev, at],
         MOUNT_TIME,
@@ -70,14 +78,35 @@ fn mount(dev: &str, fstype: &str, opts: &str, at: &str) -> Result<(), String> {
 }
 
 fn umount(at: &str) -> Result<(), String> {
-    let o = tool::system("umount", &["--", at], MOUNT_TIME)?;
+    let o = system("umount", &["--", at], MOUNT_TIME)?;
     if o.ok() {
         return Ok(());
     }
     // Detached, so that the folder is free for the next: the mount is in
     // the tool's namespace and goes with it.
-    let _ = tool::system("umount", &["-l", "--", at], MOUNT_TIME);
+    let _ = system("umount", &["-l", "--", at], MOUNT_TIME);
     Err(o.why(&format!("umount -- {at}")))
+}
+
+/// The first of NAMES installed.
+fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
+    names
+        .iter()
+        .copied()
+        .find(|n| which(n).is_some())
+        .ok_or_else(|| format!("{} isn't installed (dosfstools)", names.join(" or ")))
+}
+
+/// The marker on the ISO 9660 mounted at ISO; None when it has no such file.
+fn read_marker(iso: &Path) -> Result<Option<String>, String> {
+    let p = iso.join(MARKER);
+    match std::fs::metadata(&p) {
+        Err(_) => Ok(None),
+        Ok(m) if m.len() > SMALL_MAX => Err(format!("/{MARKER} is {} bytes", m.len())),
+        Ok(_) => std::fs::read_to_string(&p)
+            .map(Some)
+            .map_err(|e| format!("/{MARKER}: {e}")),
+    }
 }
 
 /// A device number as sysfs writes it (`M:N`), from Linux's `dev_t`.
@@ -87,13 +116,46 @@ fn devno_text(d: u64) -> String {
     format!("{major}:{minor}")
 }
 
-/// The first of NAMES installed.
-fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
-    names
-        .iter()
-        .copied()
-        .find(|n| tool::which(n).is_some())
-        .ok_or_else(|| format!("{} isn't installed (dosfstools)", names.join(" or ")))
+/// Whether MD is a block device's, with the number DEVNO (`M:N`).
+fn same_device(md: &std::fs::Metadata, devno: &str) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    if !md.file_type().is_block_device() {
+        return Err("isn't a block device".into());
+    }
+    let now = devno_text(md.rdev());
+    if now != devno {
+        return Err(format!("is now the device {now}, not {devno}"));
+    }
+    Ok(())
+}
+
+/// DEV opened exclusively and closed again.
+fn open_alone(dev: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Linux's O_EXCL on a block device: fails (EBUSY) while a mount or
+    // a holder has it, whichever namespace mounted it.
+    const O_EXCL: i32 = 0o200;
+    const EBUSY: i32 = 16;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_EXCL)
+        .open(dev)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(EBUSY) => Err(
+            "is in use: mounted or held, maybe by the desktop or another program's namespace"
+                .into(),
+        ),
+        Err(e) => Err(format!("can't be opened: {e}")),
+    }
+}
+
+/// Writes PROMPT to OUT: whether the line then read from INPUT is `YES`.
+fn ask_yes(prompt: &str, input: &mut impl BufRead, out: &mut impl Write) -> bool {
+    let _ = write!(out, "{prompt}");
+    let _ = out.flush();
+    let mut line = String::new();
+    input.read_line(&mut line).is_ok() && line.trim_end() == "YES"
 }
 
 impl Media for Live {
@@ -103,14 +165,7 @@ impl Media for Live {
 
     fn marker(&mut self, dev: &str) -> Result<Option<String>, String> {
         mount(dev, "iso9660", RO_OPTIONS, ISO_DIR)?;
-        let p = Path::new(ISO_DIR).join(MARKER);
-        let read = match std::fs::metadata(&p) {
-            Err(_) => Ok(None),
-            Ok(m) if m.len() > SMALL_MAX => Err(format!("/{MARKER} is {} bytes", m.len())),
-            Ok(_) => std::fs::read_to_string(&p)
-                .map(Some)
-                .map_err(|e| format!("/{MARKER}: {e}")),
-        };
+        let read = read_marker(Path::new(ISO_DIR));
         let off = umount(ISO_DIR);
         let read = read?;
         off?;
@@ -151,7 +206,7 @@ impl Media for Live {
     fn fsck(&mut self, dev: &str, fix: bool) -> Result<i32, String> {
         dev_ok(dev)?;
         let exe = first_of(&["fsck.vfat", "fsck.fat", "dosfsck"])?;
-        let o = tool::system(exe, &[if fix { "-a" } else { "-n" }, dev], FSCK_TIME)?;
+        let o = system(exe, &[if fix { "-a" } else { "-n" }, dev], FSCK_TIME)?;
         match o.end {
             crate::rustic::exec::End::Exit(n) => Ok(n),
             _ => Err(o.why(&format!("{exe} {dev}"))),
@@ -161,7 +216,7 @@ impl Media for Live {
     fn mkfs(&mut self, dev: &str, label: &str, serial: &str) -> Result<(), String> {
         dev_ok(dev)?;
         let exe = first_of(&["mkfs.vfat", "mkfs.fat", "mkdosfs"])?;
-        let o = tool::system(
+        let o = system(
             exe,
             &["-F", "16", "-n", label, "-i", serial, dev],
             FSCK_TIME,
@@ -174,32 +229,10 @@ impl Media for Live {
     }
 
     fn claim(&mut self, dev: &str, devno: &str) -> Result<(), String> {
-        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
-        // Linux's O_EXCL on a block device: fails (EBUSY) while a mount or
-        // a holder has it, whichever namespace mounted it.
-        const O_EXCL: i32 = 0o200;
-        const EBUSY: i32 = 16;
         dev_ok(dev)?;
         let md = std::fs::metadata(dev).map_err(|e| format!("can't be looked at: {e}"))?;
-        if !md.file_type().is_block_device() {
-            return Err("isn't a block device".into());
-        }
-        let now = devno_text(md.rdev());
-        if now != devno {
-            return Err(format!("is now the device {now}, not {devno}"));
-        }
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_EXCL)
-            .open(dev)
-        {
-            Ok(_) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(EBUSY) => Err(
-                "is in use: mounted or held, maybe by the desktop or another program's namespace"
-                    .into(),
-            ),
-            Err(e) => Err(format!("can't be opened: {e}")),
-        }
+        same_device(&md, devno)?;
+        open_alone(dev)
     }
 
     fn confirm(&mut self, prompt: &str) -> bool {
@@ -209,11 +242,7 @@ impl Media for Live {
         // Ctrl-C at it ends the program, as at setup's prompts (nothing is
         // written while it waits).
         let _at = crate::setup::ask::at_prompt();
-        let mut err = std::io::stderr();
-        let _ = write!(err, "{prompt}");
-        let _ = err.flush();
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line).is_ok() && line.trim_end() == "YES"
+        ask_yes(prompt, &mut std::io::stdin().lock(), &mut std::io::stderr())
     }
 
     fn new_uuid(&mut self) -> Result<String, String> {
@@ -230,6 +259,65 @@ impl Drop for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stand-ins: each call is written down, nothing is run or made.
+    #[allow(
+        dead_code,
+        clippy::unnecessary_wraps,
+        reason = "for any test to set; the real ones' signatures"
+    )]
+    pub(super) mod fake {
+        use crate::{rustic::exec::End, tool::Out};
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        use std::path::{Path, PathBuf};
+        use std::time::Duration;
+
+        #[derive(Default)]
+        pub(crate) struct Fake {
+            /// The calls in order: `ensure_dir "/x"`, `which "mkfs.vfat"`,
+            /// `system "umount" ["--", "/x"] 60s`.
+            pub(crate) calls: Vec<String>,
+            /// Why `ensure_dir` fails.
+            pub(crate) no_dir: Option<String>,
+            /// The end and standard error of each `system` to come; then
+            /// `Exit(0)`.
+            pub(crate) ends: VecDeque<(End, String)>,
+            /// The names `which` finds.
+            pub(crate) installed: Vec<&'static str>,
+        }
+
+        thread_local! {
+            pub(crate) static FAKE: RefCell<Fake> = RefCell::default();
+        }
+
+        pub(crate) fn ensure_dir(dir: &Path) -> Result<(), String> {
+            FAKE.with_borrow_mut(|f| {
+                f.calls.push(format!("ensure_dir {dir:?}"));
+                f.no_dir.clone().map_or(Ok(()), Err)
+            })
+        }
+
+        pub(crate) fn system(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
+            FAKE.with_borrow_mut(|f| {
+                f.calls
+                    .push(format!("system {name:?} {args:?} {timeout:?}"));
+                let (end, stderr) = f.ends.pop_front().unwrap_or((End::Exit(0), String::new()));
+                Ok(Out {
+                    end,
+                    stdout: String::new(),
+                    stderr,
+                })
+            })
+        }
+
+        pub(crate) fn which(name: &str) -> Option<PathBuf> {
+            FAKE.with_borrow_mut(|f| {
+                f.calls.push(format!("which {name:?}"));
+                f.installed.contains(&name).then(|| PathBuf::from(name))
+            })
+        }
+    }
 
     #[test]
     fn device_numbers() {

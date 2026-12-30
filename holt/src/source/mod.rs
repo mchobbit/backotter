@@ -105,25 +105,19 @@ file keeps it for another close), 2 bad arguments or not root.
 /// system, whose dump this never changes: there `/` is init's root, open
 /// or not.
 pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
+    // autorewritten
     use std::os::unix::fs::MetadataExt;
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let text = std::fs::read_to_string(STATE).ok()?;
     let (altroot, etc_upper) = state_source(&text)?;
-    let parsed = crate::json::parse(&text).ok();
-    let tree_esps = parsed.as_ref().map(state::tree_esps_of).unwrap_or_default();
-    let tree_bes = parsed.as_ref().map(state::tree_bes_of).unwrap_or_default();
-    chroot_source_of(
-        id("/")?,
-        id("/proc/1/root"),
-        id(&format!("/proc/1/root{altroot}")),
-        altroot,
-        etc_upper,
-    )
-    .map(|s| crate::sys::SourceChroot {
-        tree_esps,
-        tree_bes,
-        ..s
-    })
+    let me = id("/")?;
+    let init = id("/proc/1/root");
+    let alt = id(&format!("/proc/1/root{altroot}"));
+    let mut source = chroot_source_of(me, init, alt, altroot, etc_upper)?;
+    let state = crate::json::parse(&text).ok()?;
+    source.tree_esps = state::tree_esps_of(&state);
+    source.tree_bes = state::tree_bes_of(&state);
+    Some(source)
 }
 
 /// What the installed system mounts over its own root (`state::View`: deepin
@@ -137,35 +131,37 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
 pub fn enter_source_view() -> Result<(), String> {
     let view = std::fs::read_to_string(STATE)
         .ok()
-        .and_then(|t| crate::json::parse(&t).ok())
-        .map(|v| state::view_of(&v))
+        .and_then(|text| crate::json::parse(&text).ok())
+        .map(|state| state::view_of(&state))
         .unwrap_or_default();
     view::enter(&view)
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one
-/// with an absolute altroot other than `/` and an upper that is a plain
-/// relative path.
+/// with an absolute altroot other than `/` and without `..`.  An upper that
+/// isn't a plain relative path is left out.
 fn state_source(text: &str) -> Option<(String, Option<String>)> {
-    let v = crate::json::parse(text).ok()?;
-    if v.get_str("format") != Some(state::FORMAT) {
+    // autorewritten
+    let state = crate::json::parse(text).ok()?;
+    if state.get_str("format") != Some(state::FORMAT) {
         return None;
     }
-    let altroot = v.get_str("altroot")?.trim_end_matches('/').to_string();
+    // (`/` alone is empty by now, and so not absolute.)
+    let altroot = state.get_str("altroot")?.trim_end_matches('/');
     if !altroot.starts_with('/') || altroot.split('/').any(|c| c == "..") {
         return None;
     }
-    let etc_upper = v.get_str("etc_upper").filter(|u| {
-        !u.is_empty()
-            && !u.starts_with('/')
-            && u.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-    });
-    Some((altroot, etc_upper.map(str::to_string)))
+    // (An empty part: an empty path, an absolute one, `//` or a `/` at the end.)
+    let etc_upper = state
+        .get_str("etc_upper")
+        .filter(|u| u.split('/').all(|c| !matches!(c, "" | "." | "..")));
+    Some((altroot.to_string(), etc_upper.map(str::to_string)))
 }
 
 /// The source, from the (device, inode) of `/` (ME), of init's root
 /// (INIT) and of the altroot as init sees it (ALT): the dump runs in the
-/// source when ME is ALT and isn't INIT.
+/// source when ME is ALT and isn't INIT.  Its ESPs and boot environments are
+/// `chrooted_source`'s to add.
 fn chroot_source_of(
     me: (u64, u64),
     init: Option<(u64, u64)>,
@@ -173,13 +169,13 @@ fn chroot_source_of(
     altroot: String,
     etc_upper: Option<String>,
 ) -> Option<crate::sys::SourceChroot> {
-    (!altroot.is_empty() && init != Some(me) && alt == Some(me))
-        .then_some(crate::sys::SourceChroot {
-            altroot,
-            etc_upper,
-            tree_esps: Vec::new(),
-            tree_bes: Vec::new(),
-        })
+    // autorewritten
+    let in_source = !altroot.is_empty() && alt == Some(me) && init != Some(me);
+    in_source.then(|| crate::sys::SourceChroot {
+        altroot,
+        etc_upper,
+        ..Default::default()
+    })
 }
 
 /// ARGV as one line for people (the log, the documents): a word with

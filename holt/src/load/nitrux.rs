@@ -194,68 +194,68 @@ echo "Nitrux: $n kernels with their initramfs, grub.cfg and GRUB in place"
 "#;
 
 impl Builder<'_> {
-    /// What isn't restored on Nitrux (plan problems).  D is `boot.nitrux`.
+    /// What isn't restored on Nitrux (plan problems).  D is `boot.nitrux`,
+    /// as `of` gives it.
     fn nitrux_problems(&mut self, d: &Value) {
+        // autorewritten
         if d.as_object().is_none() {
             self.problems.push("Nitrux: the dump has nothing of its layout (boot.nitrux), so load can't restore it: dump again with this bko-holt".into());
             return;
         }
-        for r in d
-            .get("refusals")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            self.problems
-                .push(format!("the dump refused this system: {r}"));
-        }
+        let refusals = d.arr_at(&["refusals"]).iter().filter_map(Value::as_str);
+        self.problems
+            .extend(refusals.map(|r| format!("the dump refused this system: {r}")));
         if !self.layout.uefi() {
             self.problems.push("Nitrux with BIOS boot isn't restored: load knows its UEFI install only (GRUB in EFI/Nitrux)".into());
         }
         if self.opts.new_uuids {
             self.problems.push("Nitrux with --new-uuids isn't restored: its grub.cfg, its initramfs and its kernel line name the filesystems and LUKS containers by UUID, and load makes none of them again".into());
         }
-        // The filesystems at fstab's mount points are the ones grub.cfg and
-        // the kernel line name.
-        let layout = self.layout;
-        for (file, key) in [("/", "root_uuid"), ("/home", "home_uuid"), ("/var/lib", "var_lib_uuid")] {
-            let want = d.get(key).and_then(Value::as_str);
-            let entry = layout
-                .arr(&["storage", "fstab"])
-                .iter()
-                .find(|e| e.str_at(&["file"]) == Some(file));
-            let dev = entry.and_then(|e| e.str_at(&["resolves_to"]));
-            let have = dev
-                .and_then(|x| layout.content(x))
-                .and_then(|c| c.str_at(&["uuid"]));
-            if want.is_none() || have != want {
-                self.problems.push(format!(
-                    "Nitrux: the dump has {} as the UUID of {file}, and fstab's {file} is {}: which filesystem it is can't be told",
-                    want.unwrap_or("nothing"),
-                    match (entry, dev, have) {
-                        (None, ..) => "missing".to_string(),
-                        (_, None, _) => "on no device of the dump".to_string(),
-                        (_, Some(x), None) => format!("on {x}, which has no UUID"),
-                        (_, Some(x), Some(u)) => format!("on {x} ({u})"),
-                    }
-                ));
-            }
+        for (place, key) in [
+            ("/", "root_uuid"),
+            ("/home", "home_uuid"),
+            ("/var/lib", "var_lib_uuid"),
+        ] {
+            self.problems
+                .extend(self.nitrux_uuid_problem(place, d.get_str(key)));
         }
-        if d.get("grub_efi").and_then(Value::as_bool) != Some(true) {
+        if d.get_bool("grub_efi") != Some(true) {
             self.problems.push(format!("Nitrux: the dump found no GRUB at /boot/efi/{GRUB_EFI}, which Nitrux's UEFI entry starts and load doesn't install (no grub-install): dump a system whose ESP has it"));
         }
-        for f in TREE {
-            if !layout
-                .arr(&["storage", "backup_sources"])
-                .iter()
-                .any(|b| b.str_at(&["path"]) == Some(f))
-            {
-                self.problems.push(format!("Nitrux: {f} isn't among the backup's sources, and nothing load does could make what is on it"));
+        let sources = self.layout.arr(&["storage", "backup_sources"]);
+        for place in TREE {
+            if !sources.iter().any(|b| b.get_str("path") == Some(place)) {
+                self.problems.push(format!("Nitrux: {place} isn't among the backup's sources, and nothing load does could make what is on it"));
             }
         }
     }
 
+    /// The problem, unless the filesystem that fstab mounts at PLACE has the
+    /// UUID WANT, `boot.nitrux`'s, which grub.cfg and the kernel line name.
+    /// The first line of fstab for PLACE counts.
+    fn nitrux_uuid_problem(&self, place: &str, want: Option<&str>) -> Option<String> {
+        // autorewritten
+        let mut fstab = self.layout.arr(&["storage", "fstab"]).iter();
+        let line = fstab.find(|e| e.get_str("file") == Some(place));
+        let dev = line.and_then(|e| e.get_str("resolves_to"));
+        let have = dev.and_then(|dev| self.layout.content(dev)?.get_str("uuid"));
+        if want.is_some() && have == want {
+            return None;
+        }
+        let found = match (line, dev, have) {
+            (None, ..) => "missing".to_string(),
+            (_, None, _) => "on no device of the dump".to_string(),
+            (_, Some(dev), None) => format!("on {dev}, which has no UUID"),
+            (_, Some(dev), Some(uuid)) => format!("on {dev} ({uuid})"),
+        };
+        Some(format!(
+            "Nitrux: the dump has {} as the UUID of {place}, and fstab's {place} is {found}: which filesystem it is can't be told",
+            want.unwrap_or("nothing")
+        ))
+    }
+}
+
+impl Builder<'_> {
     /// The boot stage on Nitrux (docs/design/nitrux.md, "bko-holt support
     /// (N3)").
     pub(crate) fn nitrux_boot(&mut self, d: &Value) -> Vec<Cmd> {

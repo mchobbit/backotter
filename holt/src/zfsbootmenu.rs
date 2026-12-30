@@ -1,6 +1,6 @@
-//! `ZFSBootMenu` (docs/design/zfsbootmenu.md): how dump tells an ESP's EFI
-//! image is `ZFSBootMenu`'s, and what it records of it and of the boot
-//! environments it chooses among (boot.zfsbootmenu).
+//! `ZFSBootMenu` (docs/design/zfsbootmenu.md): how dump tells that an EFI
+//! image on an ESP is `ZFSBootMenu`'s, and what it records of the image and
+//! of the boot environments it chooses among (boot.zfsbootmenu).
 //!
 //! A `ZFSBootMenu` image is a Linux unified kernel image: a PE file built on
 //! systemd's EFI stub, with the sections `.osrel`, `.cmdline`, `.initrd`
@@ -10,8 +10,9 @@
 //! plain bytes: its `.osrel` is the build system's os-release (the release
 //! image's says Void Linux, as generate-zbm copies the host's
 //! /etc/os-release), and its menu's scripts are in the zstd-compressed
-//! initramfs.  So a unified kernel image on an ESP is taken for `ZFSBootMenu`
-//! when one of these holds (the first that does is its `why`):
+//! initramfs.  So a unified kernel image on an ESP, a `.efi` file under its
+//! EFI/, is taken for `ZFSBootMenu` when one of these holds (the first that
+//! does is its `why`):
 //!
 //! - its `.osrel` names `ZFSBootMenu` (a build that says so);
 //! - its path on the ESP is in a directory `ZBM` or `zfsbootmenu` (the
@@ -21,24 +22,27 @@
 //! - the running system's / is a ZFS boot environment (`crate::zfs_be`'s
 //!   `ZFSBootMenu` rule) and the embedded command line names no `root=`: a
 //!   distribution's own unified image must say where its root is;
-//! - it is a byte copy (`esp_inventory`'s `same_as`) of one of the above.
+//! - it is a byte copy (`esp_inventory`'s `same_as`) of one of the above,
+//!   whatever its own name and place.
 //!
 //! Its version is recorded only when its `.osrel` names `ZFSBootMenu`; the
 //! release image's identity is its SHA-256 (the whole file streamed, null
 //! when it can't be read), with its kernel's version (the bzImage's own
 //! string) and stub beside it.
 //!
-//! The boot environments are `crate::zfs_be::list`'s, `ZFSBootMenu`'s rule;
-//! for each, the kernels and initramfs files in its own /boot, which
-//! `ZFSBootMenu` boots from: the booted one's from the running tree, an
-//! inactive one's through a private read-only mount under /run/bko-holt,
-//! unmounted at once (as `crate::boot::read_unmounted_esp` reads an ESP).  A
-//! BE whose key isn't loaded can't be read: `crate::zfs_be::backup_sources`
-//! already warns of it, and its entry says `read: false`.
+//! The boot environments are those `crate::zfs_be::list` finds by
+//! `ZFSBootMenu`'s rule, each with the kernels and initramfs files in its
+//! own /boot, which `ZFSBootMenu` boots from: the booted one's from the
+//! running tree, an inactive one's through a private read-only mount under
+//! /run/bko-holt, unmounted at once (as `crate::boot::read_unmounted_esp`
+//! reads an ESP).  A BE whose key isn't loaded can't be read:
+//! `crate::zfs_be::backup_sources` already warns of it, and its entry says
+//! `read: false`.
 
 use crate::json::{Obj, Value};
 use crate::sys::{RUN_DIR, RoMountWords, Sys, safe_name};
 use crate::zfs_be::{BootEnv, Rule};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 /// `ZFSBootMenu`'s per-BE kernel command line (user property).
@@ -53,56 +57,135 @@ pub(crate) struct Section {
     pub size: u64,
 }
 
+/// The number at AT of B; None past its end (`crate::bytes`' give 0).
 fn le16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(*b.get(at..)?.first_chunk()?))
 }
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(*b.get(at..)?.first_chunk()?))
 }
+
+/// Where a file's first bytes say its PE header is.
+const PE_AT: usize = 0x3c;
+
+/// The PE header up to its optional part: the signature and COFF's header.
+const PE_HEADER: usize = 24;
+
+/// An entry of the section table.
+const PE_ENTRY: usize = 40;
 
 /// The most sections a PE image may have: Windows' loader's limit, and
 /// all `pe_sections` reads (a real unified image has 6 to 15).
 const PE_MAX_SECTIONS: usize = 96;
 
+/// Where in the file the section table starts (after the PE header's
+/// optional part) and how many entries it has.  HEADER: the bytes at PE,
+/// the PE header's place.
+fn section_table(pe: usize, header: &[u8]) -> Option<(usize, usize)> {
+    let count = le16(header, 6)?.into();
+    let optional = usize::from(le16(header, 20)?);
+    Some((pe + PE_HEADER + optional, count))
+}
+
 /// The section table of a PE image from its first bytes (`head`, which
 /// must reach the end of the table): None when it isn't one, has more
 /// than `PE_MAX_SECTIONS` sections, or `head` stops short of its table.
 pub(crate) fn pe_sections(head: &[u8]) -> Option<Vec<Section>> {
-    if head.get(0..2)? != b"MZ" {
+    // autorewritten
+    let pe = le32(head, PE_AT)? as usize;
+    let header = head.get(pe..)?;
+    if !head.starts_with(b"MZ") || !header.starts_with(b"PE\0\0") {
         return None;
     }
-    let pe = le32(head, 0x3c)? as usize;
-    if head.get(pe..pe + 4)? != b"PE\0\0" {
+    let (table, count) = section_table(pe, header)?;
+    if count > PE_MAX_SECTIONS {
         return None;
     }
-    let n = le16(head, pe + 6)? as usize;
-    if n > PE_MAX_SECTIONS {
-        return None;
+    let mut sections = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry = head.get(table + PE_ENTRY * i..)?.first_chunk()?;
+        sections.push(section(entry)?);
     }
-    let opt = le16(head, pe + 20)? as usize;
-    let table = pe + 24 + opt;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let e = head.get(table + 40 * i..table + 40 * (i + 1))?;
-        let name = String::from_utf8_lossy(&e[..8])
-            .trim_end_matches('\0')
-            .to_string();
-        let vsize = u64::from(le32(e, 8)?);
-        let raw_size = u64::from(le32(e, 16)?);
-        let raw_at = u64::from(le32(e, 20)?);
-        let size = if vsize == 0 {
-            raw_size
-        } else {
-            vsize.min(raw_size)
-        };
-        out.push(Section {
-            name,
-            offset: raw_at,
-            size,
-        });
+    Some(sections)
+}
+
+/// The section that an entry of the table describes.  Its raw size is
+/// rounded up to the file's alignment; its virtual size is the exact one,
+/// or 0 where a linker left it out.
+fn section(entry: &[u8; PE_ENTRY]) -> Option<Section> {
+    // autorewritten
+    let name = String::from_utf8_lossy(entry.first_chunk::<8>()?);
+    let virtual_size = le32(entry, 8)?;
+    let raw_size = le32(entry, 16)?;
+    let size = match virtual_size {
+        0 => raw_size,
+        exact => exact.min(raw_size),
+    };
+    Some(Section {
+        name: name.trim_end_matches('\0').to_string(),
+        offset: le32(entry, 20)?.into(),
+        size: size.into(),
+    })
+}
+
+/// Reads LEN bytes at AT of an open file (fewer at its end).
+fn read_at(f: &mut File, at: u64, len: u64) -> Option<Vec<u8>> {
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut b = Vec::new();
+    f.take(len).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
+/// The text of a small section: NUL-terminated, trimmed.
+fn text(b: &[u8]) -> String {
+    crate::bytes::cstr(b).trim().to_string()
+}
+
+/// A PE file opened for its sections: the file and its section table.
+pub(crate) struct Pe {
+    f: File,
+    pub sections: Vec<Section>,
+}
+
+impl Pe {
+    /// The PE file at ABS (its section table read wherever it lies): None
+    /// for anything that isn't one, or has its header past the first MiB.
+    pub(crate) fn open(sys: &Sys, abs: &str) -> Option<Self> {
+        // autorewritten
+        let mut f = File::open(sys.p(abs)).ok()?;
+        let mut head = read_at(&mut f, 0, 4096)?;
+        let pe = le32(&head, PE_AT)?;
+        if pe > 1 << 20 {
+            return None;
+        }
+        // The section table can lie beyond the first 4 KiB.
+        let header = read_at(&mut f, pe.into(), PE_HEADER as u64)?;
+        let (table, count) = section_table(pe as usize, &header)?;
+        // No more than `pe_sections` takes (which refuses a longer table).
+        let end = table + PE_ENTRY * count.min(PE_MAX_SECTIONS);
+        if end > head.len() {
+            head = read_at(&mut f, 0, end as u64)?;
+        }
+        let sections = pe_sections(&head)?;
+        Some(Self { f, sections })
     }
-    Some(out)
+
+    /// The first section named NAME.
+    pub(crate) fn find(&self, name: &str) -> Option<&Section> {
+        self.sections.iter().find(|s| s.name == name)
+    }
+
+    /// A small section's text (at most 64 KiB read), NUL-terminated and
+    /// trimmed.
+    pub(crate) fn text(&mut self, s: &Section) -> Option<String> {
+        self.bytes(s.offset, s.size.min(64 << 10)).map(|b| text(&b))
+    }
+
+    /// LEN bytes at AT of the file.
+    fn bytes(&mut self, at: u64, len: u64) -> Option<Vec<u8>> {
+        read_at(&mut self.f, at, len)
+    }
 }
 
 /// What a unified kernel image's sections say.
@@ -150,66 +233,6 @@ impl Uki {
                     .map(str::to_string)
             })
             .flatten()
-    }
-}
-
-/// Reads LEN bytes at AT of an open file (fewer at its end).
-fn read_at(f: &mut std::fs::File, at: u64, len: u64) -> Option<Vec<u8>> {
-    f.seek(SeekFrom::Start(at)).ok()?;
-    let mut b = Vec::new();
-    f.take(len).read_to_end(&mut b).ok()?;
-    Some(b)
-}
-
-/// The text of a small section: NUL-terminated, trimmed.
-fn text(b: &[u8]) -> String {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(&b[..end]).trim().to_string()
-}
-
-/// A PE file opened for its sections: the file and its section table.
-pub(crate) struct Pe {
-    f: std::fs::File,
-    pub sections: Vec<Section>,
-}
-
-impl Pe {
-    /// The PE file at ABS (its section table read wherever it lies): None
-    /// for anything that isn't one.
-    pub(crate) fn open(sys: &Sys, abs: &str) -> Option<Self> {
-        let mut f = std::fs::File::open(sys.p(abs)).ok()?;
-        let mut head = read_at(&mut f, 0, 4096)?;
-        let pe = u64::from(le32(&head, 0x3c)?);
-        if pe > 1 << 20 {
-            return None;
-        }
-        // The section table can lie beyond the first 4 KiB.
-        let hdr = read_at(&mut f, pe, 24)?;
-        // No more than `pe_sections` takes (which refuses a longer table).
-        let n = u64::from(le16(&hdr, 6)?).min(PE_MAX_SECTIONS as u64);
-        let opt = u64::from(le16(&hdr, 20)?);
-        let end = pe + 24 + opt + 40 * n;
-        if end > head.len() as u64 {
-            head = read_at(&mut f, 0, end)?;
-        }
-        let sections = pe_sections(&head)?;
-        Some(Self { f, sections })
-    }
-
-    /// The first section named NAME.
-    pub(crate) fn find(&self, name: &str) -> Option<&Section> {
-        self.sections.iter().find(|s| s.name == name)
-    }
-
-    /// A small section's text (at most 64 KiB read), NUL-terminated and
-    /// trimmed.
-    pub(crate) fn text(&mut self, s: &Section) -> Option<String> {
-        read_at(&mut self.f, s.offset, s.size.min(64 << 10)).map(|b| text(&b))
-    }
-
-    /// LEN bytes at AT of the file.
-    fn bytes(&mut self, at: u64, len: u64) -> Option<Vec<u8>> {
-        read_at(&mut self.f, at, len)
     }
 }
 

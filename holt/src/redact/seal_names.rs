@@ -419,13 +419,13 @@ fn octal_escape(s: &str) -> String {
 }
 
 impl Sealer {
+    /// A path replaced wherever it appears: a key file's (`/etc/keyfile1.key`
+    /// for /etc/alice.key), or a secret, a repository or password file given to
+    /// load (`REDACTED1`).
     pub(super) fn path(&mut self, kind: Kind, orig: &str) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.kind == kind && e.original == orig)
-        {
+        // autorewritten
+        let is_known = |e: &Entry| e.kind == kind && e.original == orig;
+        if self.r.entries.iter().any(is_known) {
             return;
         }
         if kind == Kind::KeyFile && orig.starts_with("/run/keystore/") {
@@ -437,136 +437,153 @@ impl Sealer {
             return;
         }
         let pseudo = if kind == Kind::KeyFile {
-            // The directory stays (it says where a key lives: in the
-            // restored tree, or on a stick), but for the names in it; the
-            // file's name goes, wherever load puts the file.
-            let (dir, base) = orig.rsplit_once('/').unwrap_or(("", orig));
-            let dir = self.names.text(dir);
-            let ext = base
-                .rsplit_once('.')
-                .map(|(_, e)| format!(".{e}"))
-                .filter(|e| e.len() <= 5)
-                .filter(|e| !self.is_name(e))
-                .unwrap_or_default();
-            let p = self.next("keyfile", |n| vec![format!("keyfile{n}{ext}")]);
-            if base.len() >= 3 {
-                self.sub(format!("/{base}"), format!("/{}", p[0]), Edge::Right);
-            }
-            format!("{dir}/{}", p[0])
+            self.key_file_pseudonym(orig)
         } else {
-            self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone()
+            self.numbered("secret", |n| format!("REDACTED{n}"))
         };
         self.entry(kind, orig, &pseudo);
         self.sub(orig, &pseudo, Edge::Any);
         self.name_bin(orig, &pseudo);
     }
 
+    /// The directory stays (it says where a key lives: in the restored tree,
+    /// or on a stick), but for the names in it.  The file's name goes,
+    /// wherever load puts the file, and keeps a short ending (.key) that is
+    /// no name.
+    fn key_file_pseudonym(&mut self, orig: &str) -> String {
+        // autorewritten
+        let (dir, base) = orig.rsplit_once('/').unwrap_or(("", orig));
+        let dir = self.names.text(dir);
+        let ending = base
+            .rfind('.')
+            .map(|dot| &base[dot..])
+            .filter(|e| e.len() <= 5 && !self.ending_is_name(e))
+            .unwrap_or_default();
+        let file = self.numbered("keyfile", |n| format!("keyfile{n}{ending}"));
+        // Not one of a character or two: too many paths end in `/a`.
+        if base.len() >= 3 {
+            self.sub(format!("/{base}"), format!("/{file}"), Edge::Right);
+        }
+        format!("{dir}/{file}")
+    }
+
     /// Whether the ending EXT (`.ada`) is a name that is replaced, in any
     /// case, or holds a string to strip.
-    fn is_name(&self, ext: &str) -> bool {
+    fn ending_is_name(&self, ext: &str) -> bool {
         let name = ext[1..].to_lowercase();
         let is = |e: &Entry| e.original.to_lowercase() == name;
         self.names.entries.iter().any(is) || self.names.text(ext) != ext
     }
 
     /// A value too short to replace wherever it appears (an sftp folder,
-    /// `/zelda`), replaced in FORMS only: [before, the value as written
-    /// there, after], each with the value's pseudonym (a secret's, the
-    /// one it has as a path when it has one) between the same two.  A
-    /// server's bare name (`//nas`, `nas:/`) and a login name (`amy@`) alike,
-    /// unless it is replaced as a word already.
+    /// `/zelda`; a server's bare name, `//nas`; a login name, `amy@`),
+    /// replaced in FORMS only: [before, the value as written there, after],
+    /// each with the value's pseudonym between the same two.  A secret has
+    /// the pseudonym it has as a path, when it has one.  A name that is
+    /// replaced as a word already needs none of this.
     pub(super) fn keyed(&mut self, kind: Kind, orig: &str, forms: &[[String; 3]]) {
-        let tag = match kind {
-            Kind::Hostname => "host",
-            Kind::User => "user",
-            _ => "secret",
-        };
-        if tag != "secret" {
-            if kind == Kind::Hostname && self.generic_host(orig) {
-                self.kept(kind, orig, "an installer's or the system's default");
-                return;
-            }
-            if self.word_sub(orig) || self.c.os_words.contains(&orig.to_ascii_lowercase()) {
-                return;
-            }
+        // autorewritten
+        let is_secret = !matches!(kind, Kind::Hostname | Kind::User);
+        if kind == Kind::Hostname && self.generic_host(orig) {
+            self.kept(kind, orig, "an installer's or the system's default");
+            return;
         }
-        let pseudo = match self
-            .r
-            .entries
-            .iter()
-            .find(|e| e.kind == kind && e.original == orig)
-        {
-            Some(e) => e.pseudonym.clone(),
-            None => {
-                let p = self.next(tag, |n| {
-                    vec![if tag == "secret" {
-                        format!("REDACTED{n}")
-                    } else {
-                        format!("{tag}{n}")
-                    }]
-                })[0]
-                    .clone();
-                self.entry(kind, orig, &p);
-                p
-            }
-        };
-        if tag != "secret" {
-            // A name's way back is its pseudonym alone: that of " by user1"
-            // would take " by user10" with it.
-            self.whole(kind, orig, &pseudo);
+        let is_os_word = self.c.os_words.contains(&orig.to_ascii_lowercase());
+        if !is_secret && (is_os_word || self.word_sub(orig)) {
+            return;
         }
+        let pseudo = self.keyed_pseudonym(kind, orig);
+        if is_secret {
+            for [before, value, after] in forms {
+                let [from, to] = [value, &pseudo].map(|v| format!("{before}{v}{after}"));
+                self.sub(from, to, Edge::Right);
+            }
+            return;
+        }
+        // The way back is the pseudonym alone, so each form is a
+        // `text_form`: that of " by user1" would take " by user10" with it.
+        self.whole(kind, orig, &pseudo);
         for [before, value, after] in forms {
-            // `amy@nas`: each side's form leaves the '@' to the other.
-            let (after, edge) = match (before.as_str(), after.as_str()) {
-                (_, a) if tag == "secret" => (a, Edge::Right),
-                ("", "@") | ("@", "") => ("", Edge::Login),
-                ("", ":/") => (":/", Edge::Login),
-                ("", ",") => ("", Edge::List),
-                // A folder there may be named after the user too.
-                ("/media/", "") => ("", Edge::Right),
-                (_, "") => ("", Edge::Name),
-                (_, a) => (a, Edge::Left),
-            };
-            let from = format!("{before}{value}{after}");
-            let to = format!("{before}{pseudo}{after}");
-            if tag == "secret" {
-                self.sub(from, to, edge);
-            } else {
-                self.text_form(from, to, edge);
-            }
+            let (after, edge) = name_edge(before, after);
+            let [from, to] = [value, &pseudo].map(|v| format!("{before}{v}{after}"));
+            self.text_form(from, to, edge);
         }
+    }
+
+    /// The pseudonym ORIG has as this KIND, or a new one.
+    fn keyed_pseudonym(&mut self, kind: Kind, orig: &str) -> String {
+        // autorewritten
+        let is_known = |e: &&Entry| e.kind == kind && e.original == orig;
+        if let Some(known) = self.r.entries.iter().find(is_known) {
+            return known.pseudonym.clone();
+        }
+        let (tag, word) = match kind {
+            Kind::Hostname => ("host", "host"),
+            Kind::User => ("user", "user"),
+            _ => ("secret", "REDACTED"),
+        };
+        let pseudo = self.numbered(tag, |n| format!("{word}{n}"));
+        self.entry(kind, orig, &pseudo);
+        pseudo
     }
 
     /// An IP address with the words mount.cifs prints right after it.
     pub(super) fn unspaced(&mut self, ip: &str) {
+        // An e-mail address is a `Kind::Address` too.
         if ip.contains('@') {
             return;
         }
-        let entry = self.r.entries.iter().find(|e| e.original == ip);
-        if let Some(p) = entry.map(|e| e.pseudonym.clone()) {
-            let (from, to) = (format!("{ip}{UNABLE}"), format!("{p}{UNABLE}"));
-            self.sub(from, to, Edge::Left);
+        if let Some(e) = self.r.entries.iter().find(|e| e.original == ip) {
+            let to = format!("{}{UNABLE}", e.pseudonym);
+            self.sub(format!("{ip}{UNABLE}"), to, Edge::Left);
         }
     }
 
-    /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
+    /// A string to strip: `stripped1`, `stripped2`... anywhere it appears,
+    /// inside words as well, even where it is a name that is replaced as a
+    /// word.
     pub(super) fn strip(&mut self, orig: &str) {
-        let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
-        self.entry(Kind::Id, orig, &p);
-        self.r.stripped.push(p.clone());
-        self.name_bin(orig, &p);
-        // In values and text wherever it is, but never in an object key:
-        // bko-holt's keys are its own words, not the user's.  Inside words
-        // as well where it is a name that is replaced as a word.
-        let any = |s: &Sub| s.from == orig && s.edge == Edge::Any;
-        if !self.r.subs.iter().any(any) {
-            self.r.subs.push(Sub {
-                from: orig.to_string(),
-                to: p,
-                edge: Edge::Any,
-                in_keys: false,
-                maps_back: true,
-            });
+        // autorewritten
+        let pseudo = self.numbered("stripped", |n| format!("stripped{n}"));
+        self.entry(Kind::Id, orig, &pseudo);
+        self.r.stripped.push(pseudo.clone());
+        self.name_bin(orig, &pseudo);
+        let is_replaced = |s: &Sub| s.from == orig && s.edge == Edge::Any;
+        if self.r.subs.iter().any(is_replaced) {
+            return;
         }
+        // Not by `sub`, which goes for object keys too: bko-holt's keys are
+        // its own words, not the user's.
+        self.r.subs.push(Sub {
+            from: orig.to_string(),
+            to: pseudo,
+            edge: Edge::Any,
+            in_keys: false,
+            maps_back: true,
+        });
+    }
+
+    /// `next` for a pseudonym of one form.
+    fn numbered(&mut self, tag: &'static str, form: impl Fn(u64) -> String) -> String {
+        self.next(tag, |n| vec![form(n)]).swap_remove(0)
+    }
+}
+
+/// What of the text AFTER belongs to the form of a server's or a login name
+/// that stands between BEFORE and AFTER, and where that form may match.
+fn name_edge<'a>(before: &str, after: &'a str) -> (&'a str, Edge) {
+    // autorewritten
+    match (before, after) {
+        // `amy@nas`: each side's form leaves the '@' to the other.
+        ("", "@") | ("@", "") => ("", Edge::Login),
+        // `nas:/export`, but not `/data:/data`.
+        ("", ":/") => (after, Edge::Login),
+        // One of several servers: the ',' is left to the next one's form.
+        ("", ",") => ("", Edge::List),
+        // A folder there may be named after the user too, with more after
+        // it (`/media/amy-old`).
+        ("/media/", "") => ("", Edge::Right),
+        (_, "") => ("", Edge::Name),
+        _ => (after, Edge::Left),
     }
 }

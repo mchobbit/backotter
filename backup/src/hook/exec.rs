@@ -35,8 +35,10 @@
 //! `hooks-pending` recorded it), before the next run's pending `post`s.
 
 use crate::rustic::redact::Redactor;
+use bko_holt::recovery::{zeroize_bytes, zeroize_string};
 use std::collections::VecDeque;
-use std::io::{BufRead, Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -487,8 +489,15 @@ impl Shared {
     /// RAW, a line read (up to `READ_MAX` bytes), filtered whole, then
     /// kept in pieces of at most `LINE_MAX` bytes.
     fn line(&self, raw: &[u8]) {
-        let text = String::from_utf8_lossy(raw);
+        let mut copy = String::new();
+        let text = if let Ok(text) = std::str::from_utf8(raw) {
+            text
+        } else {
+            copy = lossy(raw);
+            &copy
+        };
         let line = self.redactor.line(text.trim_end_matches(['\n', '\r']));
+        zeroize_string(&mut copy);
         for piece in pieces(&line, LINE_MAX) {
             self.log_piece(piece);
             self.keep_in_tail(piece);
@@ -539,33 +548,107 @@ fn cut_char(raw: &[u8]) -> usize {
     }
 }
 
+/// RAW as `String::from_utf8_lossy` has it, its room taken at once: a
+/// string that grew would leave copies of it in memory.
+fn lossy(raw: &[u8]) -> String {
+    // autorewritten
+    const BAD: char = char::REPLACEMENT_CHARACTER;
+    let mut text = String::with_capacity(raw.len() * BAD.len_utf8());
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(BAD);
+        }
+    }
+    text
+}
+
+/// Output read and not filtered yet, so it may hold a secret: it is only
+/// here, in room that never grows, and wiped once done with.
+struct Raw {
+    /// `READ_MAX` bytes, all 0 but those of `at`.
+    bytes: Box<[u8]>,
+    at: Range<usize>,
+}
+
+impl Raw {
+    fn new() -> Raw {
+        Raw {
+            bytes: vec![0; READ_MAX].into(),
+            at: 0..0,
+        }
+    }
+
+    fn held(&self) -> &[u8] {
+        &self.bytes[self.at.clone()]
+    }
+
+    /// Reads once from PIPE, to behind what is held (less than `READ_MAX`):
+    /// how many bytes came, 0 at its end.
+    fn fill(&mut self, mut pipe: impl Read) -> std::io::Result<usize> {
+        // autorewritten
+        let Range { start, end } = self.at;
+        let len = end - start;
+        self.bytes.copy_within(start..end, 0);
+        zeroize_bytes(&mut self.bytes[start.max(len)..end]);
+        self.at = 0..len;
+        loop {
+            match pipe.read(&mut self.bytes[len..]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+                Ok(n) => {
+                    self.at.end += n;
+                    return Ok(n);
+                }
+            }
+        }
+    }
+
+    /// Hands the first N bytes held to S, as a line, and wipes them.
+    fn line(&mut self, n: usize, s: &Shared) {
+        let line = &mut self.bytes[self.at.start..][..n];
+        s.line(line);
+        zeroize_bytes(line);
+        self.at.start += n;
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
 /// Reads PIPE to its end, a line at a time (at most `READ_MAX` bytes, a
 /// character cut at that edge carried to the next), then says so on DONE.
-fn read(pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
+fn read(mut pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
     // autorewritten
-    let mut pipe = std::io::BufReader::new(pipe);
-    let mut raw = Vec::new();
+    let mut raw = Raw::new();
+    // How many of the bytes held are known to have no line break.
+    let mut seen = 0;
     loop {
-        let room = (READ_MAX - raw.len()) as u64;
-        let got = pipe.by_ref().take(room).read_until(b'\n', &mut raw);
-        if matches!(got, Ok(0) | Err(_)) {
-            break;
-        }
-        // Short of `READ_MAX`, it is the line's end, or the output's.
-        let carried = if raw.len() < READ_MAX {
-            0
-        } else {
-            cut_char(&raw)
+        let held = raw.held();
+        let line = match held[seen..].iter().position(|b| *b == b'\n') {
+            Some(at) => seen + at + 1,
+            None if held.len() == READ_MAX => READ_MAX - cut_char(held),
+            None => {
+                seen = held.len();
+                if matches!(raw.fill(&mut pipe), Ok(0) | Err(_)) {
+                    break;
+                }
+                continue;
+            }
         };
-        let end = raw.len() - carried;
-        s.line(&raw[..end]);
-        raw.drain(..end);
+        raw.line(line, s);
+        seen = 0;
     }
-    // A character never finished, or what came before an error.
-    if !raw.is_empty() {
-        s.line(&raw);
+    // The last line has no break, or an error came.
+    let left = raw.held().len();
+    if left > 0 {
+        raw.line(left, s);
     }
-    raw.fill(0);
+    // Wiped before the call may end.
+    drop(raw);
     let _ = done.send(());
 }
 
@@ -1424,18 +1507,66 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "\u{fffd}");
     }
 
+    /// A pipe that gives one of these at each read, then its end.  The room
+    /// it is given must hold nothing of what was read before.
+    struct Reads<I>(I);
+
+    impl<I: Iterator<Item = std::io::Result<&'static [u8]>>> Read for Reads<I> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(buf.iter().all(|b| *b == 0), "output left in memory");
+            let got = self.0.next().unwrap_or(Ok(b""))?;
+            buf[..got.len()].copy_from_slice(got);
+            Ok(got.len())
+        }
+    }
+
+    #[test]
+    fn output_done_with_is_wiped() {
+        let reads = ["pw hunter2 horse\nhun", "ter2", " horse\n\nx\ny", "\nend"];
+        let pipe = Reads(reads.into_iter().map(|r| Ok(r.as_bytes())));
+        assert_eq!(lines_of(pipe), ["pw ***", "***", "", "x", "y", "end"]);
+    }
+
+    /// All but what is held is 0 at each step, the stretch a move leaves too.
+    #[test]
+    fn only_what_is_held_is_in_memory() {
+        // autorewritten
+        let desk = Desk::new("raw");
+        let s = desk.shared();
+        let mut raw = Raw::new();
+        let holds = |raw: &Raw, at: Range<usize>, held: &[u8]| {
+            assert_eq!((&raw.at, raw.held()), (&at, held));
+            let rest = [&raw.bytes[..at.start], &raw.bytes[at.end..]].concat();
+            assert!(rest.iter().all(|b| *b == 0), "{at:?}");
+        };
+        assert_eq!(raw.fill(&b"one\nthree and"[..]).unwrap(), 13);
+        raw.line(4, &s);
+        holds(&raw, 4..13, b"three and");
+        assert_eq!(raw.fill(&b" 4\n"[..]).unwrap(), 3);
+        holds(&raw, 0..12, b"three and 4\n");
+        raw.line(12, &s);
+        holds(&raw, 12..12, b"");
+        assert_eq!(desk.lines(), ["P one", "P three and 4"]);
+    }
+
+    /// As std's, in the room first taken.
+    #[test]
+    fn bytes_that_are_no_characters_are_replaced() {
+        for raw in [
+            &b""[..],
+            b"caf\xe9 au lait",
+            b"\xff\xfe\xfd",
+            b"a\xf0\x9f\xa6",
+        ] {
+            let text = lossy(raw);
+            assert_eq!(text, String::from_utf8_lossy(raw));
+            assert!(text.len() <= 3 * raw.len());
+        }
+    }
+
     #[test]
     fn output_that_can_t_be_read_ends_there() {
         // autorewritten
-        /// A pipe that gives one of these at each read, then its end.
-        struct Reads<I>(I);
-        impl<I: Iterator<Item = std::io::Result<&'static [u8]>>> Read for Reads<I> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let got = self.0.next().unwrap_or(Ok(b""))?;
-                buf[..got.len()].copy_from_slice(got);
-                Ok(got.len())
-            }
-        }
         let broken = Err(std::io::Error::other("broken"));
         let pipe = Reads([Ok(&b"a\nb"[..]), broken, Ok(b"c\n")].into_iter());
         // What came before the error is kept, nothing asked for after it.

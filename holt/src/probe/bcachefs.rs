@@ -206,74 +206,364 @@ pub mod sample {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::bytes::MemSource;
+    use super::{COMPRESSION, CSUM, STR_HASH, bcache, probe, sample, version_name};
+    use crate::bytes::{ByteSource, MemSource};
     use crate::json::Value;
+    use std::cell::RefCell;
 
-    #[test]
-    fn reads_a_superblock() {
-        let c = probe(&MemSource(sample::image("nixroot", 3))).unwrap();
-        assert_eq!(c.kind, "bcachefs");
-        assert_eq!(
-            c.uuid.as_deref(),
-            Some("80818283-8485-8687-8889-8a8b8c8d8e8f")
-        );
-        assert_eq!(c.label.as_deref(), Some("nixroot"));
-        assert_eq!(c.version.as_deref(), Some("1.13"));
-        let d = c.details.build();
-        assert_eq!(d.get("block_size").and_then(Value::as_u64), Some(4096));
-        assert_eq!(
-            d.get("btree_node_size").and_then(Value::as_u64),
-            Some(262_144)
-        );
-        assert_eq!(
-            d.get("data_checksum").and_then(Value::as_str),
-            Some("crc32c")
-        );
-        assert_eq!(d.get("str_hash").and_then(Value::as_str), Some("siphash"));
-        assert_eq!(d.get("compression").and_then(Value::as_str), Some("zstd"));
-        assert_eq!(d.get("acl").and_then(Value::as_bool), Some(true));
-        assert!(
-            probe(&MemSource(sample::image("", 0)))
-                .unwrap()
-                .label
-                .is_none()
-        );
-        assert!(probe(&MemSource(vec![0u8; 65536])).is_none());
+    /// The superblock's place in an image.
+    const SB: usize = 4096;
+    /// Where the superblock's two words of bit fields are in it.
+    const FLAGS: [usize; 2] = [144, 152];
+    const BCACHE_MAGIC: &[u8; 16] =
+        b"\xc6\x85\x73\xf6\x4e\x1a\x45\xca\x82\x65\xf5\x7f\x48\xba\x6d\x81";
+
+    /// IMG with BYTES at AT in its superblock.
+    fn with(mut img: Vec<u8>, at: usize, bytes: &[u8]) -> Vec<u8> {
+        img[SB..][at..][..bytes.len()].copy_from_slice(bytes);
+        img
     }
 
-    /// r2stacks-4: a bcache superblock is bcache's, not bcachefs's; a
-    /// bcachefs with bcache's magic (its first versions), whose byte 8 is
-    /// in its checksum, is still bcachefs.
+    /// An image whose superblock is ROWS, 16 bytes each and written as `od`
+    /// shows them, each at its offset in it; the rest is zero.
+    fn dumped(rows: &[(usize, u128)]) -> Vec<u8> {
+        rows.iter().fold(vec![0; 65536], |img, &(at, row)| {
+            with(img, at, &row.to_be_bytes())
+        })
+    }
+
+    /// All that `probe` says of IMG as bcachefs, and `bcache` nothing.
+    fn bcachefs_json(img: Vec<u8>) -> Value {
+        let src = MemSource(img);
+        assert!(bcache(&src).is_none());
+        let found = probe(&src).unwrap();
+        assert!(found.extra.is_none());
+        found.to_json()
+    }
+
+    /// All that `bcache` says of IMG as bcache, and `probe` nothing.
+    fn bcache_json(img: Vec<u8>) -> Value {
+        let src = MemSource(img);
+        assert!(probe(&src).is_none());
+        let found = bcache(&src).unwrap();
+        assert!(found.extra.is_none());
+        found.to_json()
+    }
+
+    /// The bcachefs sample with FLAGS as its two words of bit fields.
+    fn flagged(flags: [u64; 2]) -> Value {
+        let img = with(sample::image("", 0), FLAGS[0], &flags[0].to_le_bytes());
+        bcachefs_json(with(img, FLAGS[1], &flags[1].to_le_bytes()))
+    }
+
     #[test]
-    fn bcache_is_not_bcachefs() {
-        for (version, role) in [(1, "backing"), (3, "cache"), (4, "backing"), (5, "cache")] {
-            let img = sample::bcache(version);
-            assert!(probe(&MemSource(img.clone())).is_none(), "{version}");
-            let c = bcache(&MemSource(img)).unwrap();
-            assert_eq!((c.kind.as_str(), c.usage), ("bcache", "other"));
+    fn reads_the_sample() {
+        // autorewritten
+        assert_eq!(
+            bcachefs_json(sample::image("nixroot", 3)).compact(),
+            concat!(
+                r#"{"type":"bcachefs","usage":"filesystem","#,
+                r#""uuid":"80818283-8485-8687-8889-8a8b8c8d8e8f","#,
+                r#""label":"nixroot","version":"1.13","version_min":"1.13","#,
+                r#""internal_uuid":"40414243-4445-4647-4849-4a4b4c4d4e4f","#,
+                r#""block_size":4096,"btree_node_size":262144,"#,
+                r#""nr_devices":1,"dev_idx":0,"u64s":0,"#,
+                r#""metadata_checksum":"crc32c","data_checksum":"crc32c","#,
+                r#""metadata_replicas":1,"data_replicas":1,"acl":true,"#,
+                r#""str_hash":"siphash","compression":"zstd","encrypted":false}"#
+            )
+        );
+    }
+
+    /// One that bcachefs-tools 1.40.2 formatted: metadata checksum xxhash,
+    /// data's crc64, names hashed with crc64, compression zstd:3.  What follows
+    /// these rows, which `probe` doesn't read, is left out.
+    #[test]
+    fn reads_a_real_bcachefs() {
+        // autorewritten
+        let img = dumped(&[
+            (16, 0x2804_2804_0000_0000_c685_73f6_66ce_90a9),
+            (32, 0xd96a_60cf_803d_f7ef_babb_b00b_f94b_4629),
+            (48, 0xa421_fb0e_7e08_ace4_0bfa_4616_dc26_4327),
+            (64, 0xba54_19a8_5021_89ec_0000_0000_0000_0000),
+            (96, 0x0000_0000_0000_0000_0800_0000_0000_0000),
+            (112, 0x0000_0000_0000_0000_0100_0001_4200_0000),
+            (128, 0xedd8_9a21_7cf3_f518_0000_0000_0100_0000),
+            (144, 0x0001_0880_0023_1181_3140_1201_0000_0000),
+            (160, 0x0000_0000_0000_0000_0000_0000_fa00_0000),
+            (176, 0x6400_0000_0100_0003_0000_1e00_0000_2804),
+        ]);
+        assert_eq!(
+            bcachefs_json(img).compact(),
+            concat!(
+                r#"{"type":"bcachefs","usage":"filesystem","#,
+                r#""uuid":"0bfa4616-dc26-4327-ba54-19a8502189ec","#,
+                r#""label":null,"version":"1.40","version_min":"1.40","#,
+                r#""internal_uuid":"babbb00b-f94b-4629-a421-fb0e7e08ace4","#,
+                r#""block_size":512,"btree_node_size":65536,"#,
+                r#""nr_devices":1,"dev_idx":0,"u64s":66,"#,
+                r#""metadata_checksum":"xxhash","data_checksum":"crc64","#,
+                r#""metadata_replicas":1,"data_replicas":1,"acl":true,"#,
+                r#""str_hash":"crc64","compression":"zstd","encrypted":false}"#
+            )
+        );
+    }
+
+    /// Two that make-bcache formatted: a cache device, and a backing device
+    /// with its data further in (`--data-offset`).
+    #[test]
+    fn reads_a_real_bcache() {
+        // autorewritten
+        let cache = dumped(&[
+            (0, 0x71b3_b1ee_4b87_5d90_0800_0000_0000_0000),
+            (16, 0x0000_0000_0000_0000_c685_73f6_4e1a_45ca),
+            (32, 0x8265_f57f_48ba_6d81_0eba_030f_e4ec_45e8),
+            (48, 0x8cc6_ca66_113f_808f_2d59_8b0c_0e22_4483),
+            (64, 0x86c1_fb96_5b96_3909_0000_0000_0000_0000),
+            (176, 0x0000_0000_0000_0000_8000_0000_0000_0000),
+            (192, 0x0800_0004_0100_0000_0000_0000_0100_0000),
+        ]);
+        assert_eq!(
+            bcache_json(cache).compact(),
+            concat!(
+                r#"{"type":"bcache","usage":"other","#,
+                r#""uuid":"0eba030f-e4ec-45e8-8cc6-ca66113f808f","#,
+                r#""label":null,"version":"0","sb_version":0,"role":"cache","#,
+                r#""set_uuid":"2d598b0c-0e22-4483-86c1-fb965b963909"}"#
+            )
+        );
+        let backing = dumped(&[
+            (0, 0x7ab5_9ee2_d7cb_f601_0800_0000_0000_0000),
+            (16, 0x0400_0000_0000_0000_c685_73f6_4e1a_45ca),
+            (32, 0x8265_f57f_48ba_6d81_9286_f38e_6315_47f1),
+            (48, 0x8893_de1a_5039_14e2_41c4_0b7e_572c_4ca7),
+            (64, 0x9535_a121_21c1_7efa_0000_0000_0000_0000),
+            (176, 0x0000_0000_0000_0000_0004_0000_0000_0000),
+            (192, 0x0800_0004_0000_0000_0000_0000_0000_0000),
+        ]);
+        assert_eq!(
+            bcache_json(backing).compact(),
+            concat!(
+                r#"{"type":"bcache","usage":"other","#,
+                r#""uuid":"9286f38e-6315-47f1-8893-de1a503914e2","#,
+                r#""label":null,"version":"4","sb_version":4,"role":"backing","#,
+                r#""set_uuid":"41c40b7e-572c-4ca7-9535-a12121c17efa"}"#
+            )
+        );
+    }
+
+    /// Whole fields that the samples leave 0 or give the same value as another.
+    #[test]
+    fn each_plain_field_is_read_whole_from_its_place() {
+        // autorewritten
+        let fields: [(usize, &[u8], &str, Value); 6] = [
+            (16, &[0x02, 0x81], "version", "32.258".into()),
+            (18, &[0x02, 0x81], "version_min", "32.258".into()),
+            (120, &[0x02, 0x81], "block_size", (0x8102_u64 * 512).into()),
+            (122, &[0x82], "dev_idx", 0x82_u64.into()),
+            (123, &[0x83], "nr_devices", 0x83_u64.into()),
+            (124, &[1, 2, 3, 0x84], "u64s", 0x8403_0201_u64.into()),
+        ];
+        let plain = bcachefs_json(sample::image("", 0));
+        for (at, bytes, key, value) in fields {
+            let mut want = plain.clone();
+            want.put(key, value);
+            let got = bcachefs_json(with(sample::image("", 0), at, bytes));
+            assert_eq!(got, want, "{key}");
+        }
+    }
+
+    /// Each field of the flags has the value given here when all bits are set,
+    /// and each of its own bits alone changes it, and nothing else.
+    #[test]
+    fn each_bit_field_has_its_own_bits() {
+        // autorewritten
+        let fields: [(usize, std::ops::Range<u32>, &str, Value); 9] = [
+            (0, 12..28, "btree_node_size", (0xffff * 512).into()),
+            (0, 40..44, "metadata_checksum", "15".into()),
+            (0, 44..48, "data_checksum", "15".into()),
+            (0, 48..52, "metadata_replicas", 15.into()),
+            (0, 52..56, "data_replicas", 15.into()),
+            (0, 56..57, "acl", true.into()),
+            (1, 0..4, "str_hash", "15".into()),
+            (1, 4..8, "compression", "15".into()),
+            (1, 10..14, "encrypted", true.into()),
+        ];
+        let none = flagged([0, 0]);
+        let mut all = none.clone();
+        for (_, _, key, full) in &fields {
+            all.put(key, full.clone());
+        }
+        assert_eq!(flagged([u64::MAX; 2]), all);
+        for word in 0..2 {
+            for bit in 0..64 {
+                let mut flags = [0, 0];
+                flags[word] = 1 << bit;
+                let mut got = flagged(flags);
+                if let Some((_, _, key, _)) =
+                    fields.iter().find(|f| f.0 == word && f.1.contains(&bit))
+                {
+                    let unset = none.get(key).unwrap();
+                    assert_ne!(got.get(key), Some(unset), "{key}, bit {bit}");
+                    got.put(key, unset.clone());
+                }
+                assert_eq!(got, none, "flags[{word}], bit {bit}");
+            }
+        }
+    }
+
+    /// The options' names by their numbers, and past a table's end the number.
+    #[test]
+    fn names_the_options() {
+        // autorewritten
+        assert_eq!(CSUM, ["none", "crc32c", "crc64", "xxhash"]);
+        assert_eq!(COMPRESSION, ["none", "lz4", "gzip", "zstd"]);
+        assert_eq!(STR_HASH, ["crc32c", "crc64", "siphash"]);
+        for (key, word, shift, table) in [
+            ("metadata_checksum", 0, 40, CSUM),
+            ("data_checksum", 0, 44, CSUM),
+            ("str_hash", 1, 0, STR_HASH),
+            ("compression", 1, 4, COMPRESSION),
+        ] {
+            for n in 0..16_u8 {
+                let mut flags = [0, 0];
+                flags[word] = u64::from(n) << shift;
+                let number = n.to_string();
+                let want = table.get(usize::from(n)).copied().unwrap_or(&number);
+                assert_eq!(flagged(flags).get_str(key), Some(want), "{key} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn names_versions() {
+        // autorewritten
+        for (v, name) in [
+            (0, "0.0"),
+            (0x03ff, "0.1023"),
+            (0x0400, "1.0"),
+            (0x040d, "1.13"),
+            (0xffff, "63.1023"),
+        ] {
+            assert_eq!(version_name(v), name);
+        }
+    }
+
+    /// The label is 32 bytes, all of which it may fill, or None.
+    #[test]
+    fn reads_the_label() {
+        // autorewritten
+        let around = [b'x'; 34]; // from the byte before the label to the one after
+        for (label, want) in [
+            (&b"\0"[..], None),
+            (b"data\0junk", Some("data")),
+            (&[b'l'; 32], Some("llllllllllllllllllllllllllllllll")),
+        ] {
+            let labelled = |img| with(with(img, 71, &around), 72, label);
+            let fs = bcachefs_json(labelled(sample::image("", 0)));
+            assert_eq!(fs.get_str("label"), want);
+            let cache = bcache_json(labelled(sample::bcache(1)));
+            assert_eq!(cache.get_str("label"), want);
+        }
+    }
+
+    #[test]
+    fn each_bcache_version_has_its_role() {
+        // autorewritten
+        for (version, role) in [
+            (0, "cache"),
+            (1, "backing"),
+            (2, "unknown"),
+            (3, "cache"),
+            (4, "backing"),
+            (5, "cache"),
+            (6, "backing"),
+            (7, "unknown"),
+            (1 << 32 | 1, "unknown"),
+            (u64::MAX, "unknown"),
+        ] {
             assert_eq!(
-                c.uuid.as_deref(),
-                Some("b1b1b1b1-b1b1-b1b1-b1b1-b1b1b1b1b1b1")
-            );
-            let d = c.details.build();
-            assert_eq!(d.get("role").and_then(Value::as_str), Some(role));
-            assert_eq!(
-                d.get("set_uuid").and_then(Value::as_str),
-                Some("5e5e5e5e-5e5e-5e5e-5e5e-5e5e5e5e5e5e")
+                bcache_json(sample::bcache(version)).compact(),
+                format!(
+                    concat!(
+                        r#"{{"type":"bcache","usage":"other","#,
+                        r#""uuid":"b1b1b1b1-b1b1-b1b1-b1b1-b1b1b1b1b1b1","#,
+                        r#""label":null,"version":"{0}","sb_version":{0},"role":"{1}","#,
+                        r#""set_uuid":"5e5e5e5e-5e5e-5e5e-5e5e-5e5e5e5e5e5e"}}"#
+                    ),
+                    version, role
+                )
             );
         }
-        // Real bcachefs: never bcache.
-        assert!(bcache(&MemSource(sample::image("nixroot", 0))).is_none());
-        // bcachefs under BCACHE_MAGIC (a crc32c checksum: byte 8 is 0).
-        let mut old = sample::image("old", 0);
-        old[4096 + 24..4096 + 40].copy_from_slice(&BCACHE_MAGIC);
-        assert!(bcache(&MemSource(old.clone())).is_none());
-        assert_eq!(probe(&MemSource(old)).unwrap().kind, "bcachefs");
-        // bcache's magic with another offset isn't bcache.
-        let mut odd = sample::bcache(1);
-        odd[4096 + 8..4096 + 16].copy_from_slice(&16u64.to_le_bytes());
-        assert!(bcache(&MemSource(odd)).is_none());
-        assert!(bcache(&MemSource(vec![0u8; 65536])).is_none());
+    }
+
+    /// r2stacks-4: a superblock with bcache's magic is bcache's only if it
+    /// was written at sector 8.  Else it is one of bcachefs's first versions,
+    /// whose byte 8 is in its checksum.
+    #[test]
+    fn tells_an_early_bcachefs_from_bcache() {
+        // autorewritten
+        let early = with(sample::image("old", 0), 24, BCACHE_MAGIC);
+        assert_eq!(
+            bcachefs_json(early.clone()),
+            bcachefs_json(sample::image("old", 0))
+        );
+        for not_8 in [0, 9, 16, 8 << 8, 1 << 63 | 8] {
+            let at = u64::to_le_bytes(not_8);
+            bcachefs_json(with(early.clone(), 8, &at));
+            bcachefs_json(with(sample::bcache(1), 8, &at));
+        }
+        bcache_json(with(early, 8, &8_u64.to_le_bytes()));
+        // bcachefs's own magic is always bcachefs's.
+        bcachefs_json(with(sample::image("", 0), 8, &8_u64.to_le_bytes()));
+    }
+
+    #[test]
+    fn wants_the_whole_magic() {
+        // autorewritten
+        let images = [
+            sample::image("", 0),
+            with(sample::image("", 0), 24, BCACHE_MAGIC),
+            sample::bcache(1),
+        ];
+        for img in images {
+            for at in SB + 24..SB + 40 {
+                let mut other = img.clone();
+                other[at] ^= 1;
+                let src = MemSource(other);
+                assert!(probe(&src).is_none() && bcache(&src).is_none(), "{at}");
+            }
+        }
+        let zeros = MemSource(vec![0; 65536]);
+        assert!(probe(&zeros).is_none() && bcache(&zeros).is_none());
+    }
+
+    /// A source that notes what is read of it.
+    struct Noted(MemSource, RefCell<Vec<(u64, usize)>>);
+
+    impl ByteSource for Noted {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            self.1.borrow_mut().push((offset, len));
+            self.0.read_at(offset, len)
+        }
+    }
+
+    /// Each prober reads the superblock's 512 bytes, once, and has nothing to
+    /// say of a device that ends before their end.
+    #[test]
+    fn reads_512_bytes_or_nothing() {
+        // autorewritten
+        for (size, whole) in [(0, false), (SB, false), (SB + 511, false), (SB + 512, true)] {
+            let start = |img: Vec<u8>| Noted(MemSource(img[..size].to_vec()), RefCell::default());
+            let fs = start(sample::image("", 0));
+            assert_eq!(probe(&fs).is_some(), whole, "{size}");
+            assert_eq!(fs.1.into_inner(), [(4096, 512)]);
+            let cache = start(sample::bcache(1));
+            assert_eq!(bcache(&cache).is_some(), whole, "{size}");
+            assert_eq!(cache.1.into_inner(), [(4096, 512)]);
+        }
     }
 }

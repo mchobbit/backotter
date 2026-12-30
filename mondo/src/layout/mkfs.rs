@@ -117,128 +117,164 @@ fn counted(work: &Work<'_>, name: &str) -> Result<Counted, Refusal> {
     })
 }
 
-/// Nor mkfs.btrfs with its data twice too (7.3, run).
+/// mkfs.btrfs makes none on less with its data twice too (7.3, run).
 const BTRFS_DUP_LEAST: u64 = 229 << 20;
-
-/// What mkfs.btrfs turns on by itself, by its own release: each is made for the kernel of
-/// its number, and no record has another one.  And whether an older kernel can read the file
-/// system without it.
-const FEATURES: [((u32, u32), &str, bool); 5] = [
-    ((0, 0), "extended_iref", false),
-    ((0, 0), "skinny_metadata", false),
-    ((5, 15), "no_holes", false),
-    ((5, 15), "free_space_tree", true),
-    (NEW_KERNEL, "block_group_tree", true),
-];
-const NEW_KERNEL: (u32, u32) = (6, 19);
-/// It is written so that `df` counts it once.
+/// What is there twice; `df` counts it once.
 const DUP: &str = "dup";
+// The usual sizes.  mkfs takes nodes as large as a page at least, and sectors as large as
+// one.
+const NODE_SIZE: u64 = 16384;
+const SECTOR_SIZE: u64 = 4096;
+const CHECKSUM: &str = "crc32c";
 
-/// How the btrfs on each of NAMES is made.  Returns what `df` counts there.
-///
-/// # Errors
-///
-/// `df` shows one that is on several devices.
-pub(super) fn btrfs(
-    work: &mut Work<'_>,
-    names: &[String],
-) -> Result<BTreeMap<String, Counted>, Refusal> {
-    let kernel = fs::oldest(work.facts).unwrap_or((0, 0));
-    let ubuntus = is_ubuntus(work);
-    let (mut paths, mut all) = (Vec::new(), Vec::<(String, Vec<String>)>::new());
-    let mut out = BTreeMap::new();
-    let mut shown = BTreeSet::new();
-    for (i, name) in names.iter().enumerate() {
-        let df = counted(work, name)?;
-        let tree = space_tree(work, name);
-        shown.extend(tree.map(|(_, by)| by));
-        let tree = tree.map(|(tree, _)| tree);
-        let on = |(since, feature, _): &&((u32, u32), &str, bool)| match (*feature, tree) {
-            ("free_space_tree", Some(tree)) => tree,
-            // It needs the other.
-            ("block_group_tree", Some(false)) => false,
-            ("block_group_tree", _) if ubuntus => false,
-            _ => *since <= kernel,
+/// How one btrfs is made, where that isn't the same for all.
+struct BtrfsWay {
+    features: Vec<&'static str>,
+    /// Those that an older kernel can read the file system without.
+    compat_ro: Vec<&'static str>,
+    data: &'static str,
+}
+
+impl BtrfsWay {
+    /// What mkfs.btrfs of RELEASE turns on by itself: each release is made for the kernel
+    /// of its number, and no record has another one.  But the free space is kept as it was,
+    /// in a TREE or not, if something says so, and data that `df` has COUNTED as half are
+    /// there twice.
+    fn new(release: (u32, u32), ubuntus: bool, tree: Option<bool>, counted: Counted) -> Self {
+        // autorewritten
+        let space_tree = tree.unwrap_or(release >= (5, 15));
+        // It needs the other, and Ubuntu's programs are older than its kernels.
+        let group_tree = space_tree && release >= (6, 19) && !ubuntus;
+        let on = |all: &[(&'static str, bool)]| {
+            let those = all.iter().filter(|(_, on)| *on);
+            those.map(|(feature, _)| *feature).collect()
         };
-        let features: Vec<_> = FEATURES.iter().filter(on).collect();
-        let of = |ro: bool| features.iter().filter(move |f| f.2 == ro).map(|f| f.1);
-        let data = if df == Counted::Half { DUP } else { "single" };
-        // The usual ones.  mkfs takes nodes as large as a page at least, and sectors
-        // as large as one.
-        let (node, unit) = (16384, 4096);
-        let how = format!(
-            "features {}, nodes of {node} bytes, sectors of {unit}, checksum crc32c, data {data}, \
-             metadata {DUP}",
-            features.iter().map(|f| f.1).collect::<Vec<_>>().join(" ")
-        );
-        let at = format!("{}/content", work.path(name));
-        for key in [
-            "features",
-            "compat_ro_features",
-            "node_size",
-            "sector_size",
-            "checksum",
-        ] {
-            paths.push(format!("{at}/{key}"));
+        Self {
+            features: on(&[
+                ("extended_iref", true),
+                ("skinny_metadata", true),
+                ("no_holes", release >= (5, 15)),
+            ]),
+            compat_ro: on(&[
+                ("free_space_tree", space_tree),
+                ("block_group_tree", group_tree),
+            ]),
+            data: if counted == Counted::Half {
+                DUP
+            } else {
+                "single"
+            },
         }
-        paths.push(format!("/storage/btrfs/{i}/allocation_profiles"));
-        let size = btrfs::whole(work, name);
-        if data == DUP && size < BTRFS_DUP_LEAST {
-            let what = format!("{KIND} with its data twice");
-            return Err(fs::small(&work.called(name), &what, size, BTRFS_DUP_LEAST));
-        }
-        work.marks.value(
-            format!("{at}/total_bytes"),
-            Whence::Derived,
-            "the device's size",
-        );
-        let (plain, compat_ro) = (of(false).collect(), of(true).collect());
-        if let Some(c) = work.contents.get_mut(name) {
-            c.features = plain;
-            c.compat_ro = compat_ro;
-            c.node_size = Some(node);
-            c.sector_size = Some(unit);
-            c.checksum = Some("crc32c");
-            c.data = data;
-            c.bytes = Some(size);
-        }
-        let called = work.called(name);
-        match all.iter_mut().find(|(h, _)| *h == how) {
-            Some((_, on)) => on.push(called),
-            None => all.push((how, vec![called])),
-        }
-        out.insert(name.clone(), df);
     }
-    let one = |(how, on): &(String, Vec<String>)| format!("on {}: {how}", on.join(", "));
-    let by = if ubuntus {
+
+    /// In words, for the open point: this, and what is the same for all.
+    fn text(&self) -> String {
+        let features = [&self.features[..], &self.compat_ro].concat().join(" ");
+        format!(
+            "features {features}, nodes of {NODE_SIZE} bytes, sectors of {SECTOR_SIZE}, checksum \
+             {CHECKSUM}, data {}, metadata {DUP}",
+            self.data
+        )
+    }
+}
+
+/// What MADE has, the devices and in words how each is made: each way once, after all the
+/// devices that are made so.
+fn by_way(made: &[(String, String)]) -> String {
+    // autorewritten
+    let mut ways: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (device, way) in made {
+        match ways.iter_mut().find(|(known, _)| known == way) {
+            Some((_, on)) => on.push(device),
+            None => ways.push((way, vec![device])),
+        }
+    }
+    let ways = ways.iter();
+    let ways = ways.map(|(way, on)| format!("on {}: {way}", on.join(", ")));
+    ways.collect::<Vec<_>>().join("; ")
+}
+
+/// Why each btrfs is made as mkfs.btrfs of RELEASE does it.  `TREE_SHOWN_BY` is all that says
+/// how free space was kept.
+fn why_so(release: (u32, u32), ubuntus: bool, tree_shown_by: BTreeSet<&str>) -> String {
+    // autorewritten
+    let (major, minor) = release;
+    let tree = if tree_shown_by.is_empty() {
+        String::new()
+    } else {
+        let by = Vec::from_iter(tree_shown_by).join(" or ");
+        format!(".  How free space is kept is by {by}")
+    };
+    let older = if ubuntus {
         ".  Ubuntu's btrfs-progs are older than its newer kernels, so what only the newest turn \
          on isn't"
     } else {
         ""
     };
-    let log = if shown.is_empty() {
-        String::new()
-    } else {
-        let by: Vec<&str> = shown.into_iter().collect();
-        format!(".  How free space is kept is by {}", by.join(" or "))
-    };
+    format!(
+        "Mondo doesn't record how a btrfs was made.  These are what mkfs.btrfs gives it by itself \
+         in release {major}.{minor}, the number of the oldest installed kernel.  The system's own \
+         can be another one, as beside a kernel from backports{tree}{older}"
+    )
+}
+
+/// How the btrfs on each of NAMES is made.  Returns what `df` counts there.
+///
+/// # Errors
+///
+/// `df` shows one that is on several devices, or one is too small for its data twice.
+pub(super) fn btrfs(
+    work: &mut Work<'_>,
+    names: &[String],
+) -> Result<BTreeMap<String, Counted>, Refusal> {
+    // autorewritten
+    let release = fs::oldest(work.facts).unwrap_or((0, 0));
+    let ubuntus = is_ubuntus(work);
+    let (mut paths, mut made) = (Vec::new(), Vec::new());
+    let (mut all_counted, mut tree_shown_by) = (BTreeMap::new(), BTreeSet::new());
+    for (i, name) in names.iter().enumerate() {
+        let counted = counted(work, name)?;
+        let tree = space_tree(work, name);
+        let way = BtrfsWay::new(release, ubuntus, tree.map(|(tree, _)| tree), counted);
+        let size = btrfs::whole(work, name);
+        if way.data == DUP && size < BTRFS_DUP_LEAST {
+            let what = format!("{KIND} with its data twice");
+            return Err(fs::small(&work.called(name), &what, size, BTRFS_DUP_LEAST));
+        }
+        let at = format!("{}/content", work.path(name));
+        let guessed = [
+            "features",
+            "compat_ro_features",
+            "node_size",
+            "sector_size",
+            "checksum",
+        ];
+        paths.extend(guessed.map(|key| format!("{at}/{key}")));
+        paths.push(format!("/storage/btrfs/{i}/allocation_profiles"));
+        let at = format!("{at}/total_bytes");
+        work.marks.value(at, Whence::Derived, "the device's size");
+        made.push((work.called(name), way.text()));
+        tree_shown_by.extend(tree.map(|(_, by)| by));
+        all_counted.insert(name.clone(), counted);
+        if let Some(content) = work.contents.get_mut(name) {
+            content.features = way.features;
+            content.compat_ro = way.compat_ro;
+            content.node_size = Some(NODE_SIZE);
+            content.sector_size = Some(SECTOR_SIZE);
+            content.checksum = Some(CHECKSUM);
+            content.data = way.data;
+            content.bytes = Some(size);
+        }
+    }
     let words = Words {
-        what: format!(
-            "btrfs {}",
-            all.iter().map(one).collect::<Vec<_>>().join("; ")
-        ),
-        why: format!(
-            "Mondo doesn't record how a btrfs was made.  These are what mkfs.btrfs gives it by \
-             itself in release {}.{}, the number of the oldest installed kernel.  The system's \
-             own can be another one, as beside a kernel from backports{log}{by}",
-            kernel.0, kernel.1
-        ),
+        what: format!("btrfs {}", by_way(&made)),
+        why: why_so(release, ubuntus, tree_shown_by),
         risk: "the system doesn't start if its GRUB or its kernel can't read one of them".into(),
         ..Words::default()
     };
     let from = (Whence::Derived, "the oldest installed kernel");
     work.marks.guess("btrfs_features", paths, from, words);
-    Ok(out)
+    Ok(all_counted)
 }
 
 /// mkfs.f2fs makes none on less (1.16.0, run).

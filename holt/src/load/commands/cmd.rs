@@ -13,14 +13,24 @@ use crate::redact::address;
 /// udev is waited for first, and ARGV is tried up to five times, a second
 /// apart.
 pub(super) fn settled_loop(argv: &[&str]) -> String {
-    let cmd = argv
-        .iter()
-        .map(|a| shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let cmd = shell_words(argv);
     format!(
         "i=0; until udevadm settle; {cmd}; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done"
     )
+}
+
+/// ARGV as a shell reads it back, word for word.
+fn shell_words<S: AsRef<str>>(argv: &[S]) -> String {
+    let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a.as_ref())).collect();
+    quoted.join(" ")
+}
+
+/// A step that runs CHECK first: where that fails, it says GONE and ends 0;
+/// else it runs THEN, a script.
+fn guarded(check: &[&str], gone: &str, then: &str) -> Cmd {
+    let (check, gone) = (shell_words(check), shell_quote(gone));
+    let script = format!("{check} >/dev/null 2>&1 || {{ echo {gone}; exit 0; }}; {then}");
+    Cmd::new(&["sh", "-c", &script])
 }
 
 /// A closer of close's (`settled_loop`) that asks first whether what it
@@ -30,26 +40,19 @@ pub(super) fn settled_loop(argv: &[&str]) -> String {
 /// early failure (audit r2rerun-1, open-findings-A 2).  What's there and
 /// won't close (busy) still fails it, after the same tries.
 pub(super) fn settled_unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
-    let check = check
-        .iter()
-        .map(|a| shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Cmd::new(&[
-        "sh",
-        "-c",
-        &format!(
-            "{check} >/dev/null 2>&1 || {{ echo {}; exit 0; }}; {}",
-            shell_quote(gone),
-            settled_loop(argv)
-        ),
-    ])
+    // autorewritten
     // Without udevadm it only doesn't wait, and without CHECK's tool nothing
     // is there to close.
-    .may_lack(&["udevadm", "cryptsetup", "vgs", "vgchange", "zpool"])
+    guarded(check, gone, &settled_loop(argv)).may_lack(&[
+        "udevadm",
+        "cryptsetup",
+        "vgs",
+        "vgchange",
+        "zpool",
+    ])
 }
 
-/// spl's hostid (OpenZFS on Linux), which a pool takes when it is created
+/// spl's hostid (`OpenZFS` on Linux), which a pool takes when it is created
 /// or imported: `spa_add` keeps `zone_get_hostid()` in the pool, and every
 /// label it writes after carries it, its export's too.
 const SPL_HOSTID: &str = "/sys/module/spl/parameters/spl_hostid";
@@ -76,7 +79,7 @@ const SPL_HOSTID_LOCK: &str = "/run/bko-holt-spl-hostid.lock";
 ///   `flock` on `SPL_HOSTID_LOCK` (the stick's util-linux has it; without
 ///   it, or without a /run to hold the lock, none), CMD not holding it.
 /// - spl loaded first (`modprobe zfs`, as zpool would load it): before it is,
-///   there is no spl_hostid to read or set, and the first pool made would
+///   there is no `spl_hostid` to read or set, and the first pool made would
 ///   carry this system's hostid with a warning.
 pub(crate) fn under_hostid(hostid: u64, pre: &[String], cmd: &str, post: &[String]) -> String {
     hostid_script(SPL_HOSTID, SPL_HOSTID_LOCK, hostid, pre, cmd, post)
@@ -91,23 +94,20 @@ pub(super) fn hostid_script(
     cmd: &str,
     post: &[String],
 ) -> String {
-    let (p, l) = (shell_quote(param), shell_quote(lock));
-    let mut back = format!(
-        "[ -z \"$ho\" ] || {{ echo \"$ho\" > {p}; }} 2>/dev/null || echo \"warning: spl_hostid can not be put back to $ho, so a pool made or imported here before a reboot carries the source hostid 0x{hostid:08x}\" >&2"
+    // autorewritten
+    let (param, lock) = (shell_quote(param), shell_quote(lock));
+    let put_back = format!(
+        "[ -z \"$ho\" ] || {{ echo \"$ho\" > {param}; }} 2>/dev/null || echo \"warning: spl_hostid can not be put back to $ho, so a pool made or imported here before a reboot carries the source hostid 0x{hostid:08x}\" >&2"
     );
-    for c in post {
-        back = format!("{back}; {c}");
-    }
-    let mut s = format!(
-        "ho=; pb() {{ trap \"\" HUP INT TERM; trap - EXIT; {back}; }}; trap pb EXIT; trap \"pb; exit 129\" HUP; trap \"pb; exit 130\" INT; trap \"pb; exit 143\" TERM; \
-         if command -v flock >/dev/null 2>&1 && (exec 9>>{l}) 2>/dev/null; then exec 9>>{l}; flock 9; fi; \
-         [ -e {p} ] || modprobe -q zfs 2>/dev/null; \
-         ho=$(cat {p} 2>/dev/null) && {{ echo {hostid} > {p}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}; "
-    );
-    for c in pre {
-        s = format!("{s}{c}; ");
-    }
-    format!("{s}{cmd} 9>&-; s=$?; pb; exit $s")
+    let post: String = post.iter().flat_map(|c| ["; ", c]).collect();
+    let pre: String = pre.iter().flat_map(|c| [c, "; "]).collect();
+    format!(
+        "ho=; pb() {{ trap \"\" HUP INT TERM; trap - EXIT; {put_back}{post}; }}; trap pb EXIT; trap \"pb; exit 129\" HUP; trap \"pb; exit 130\" INT; trap \"pb; exit 143\" TERM; \
+         if command -v flock >/dev/null 2>&1 && (exec 9>>{lock}) 2>/dev/null; then exec 9>>{lock}; flock 9; fi; \
+         [ -e {param} ] || modprobe -q zfs 2>/dev/null; \
+         ho=$(cat {param} 2>/dev/null) && {{ echo {hostid} > {param}; }} 2>/dev/null || {{ ho=; echo \"warning: spl_hostid can not be set to the source hostid 0x{hostid:08x}, so the pool labels carry this system hostid until its first import\" >&2; }}; \
+         {pre}{cmd} 9>&-; s=$?; pb; exit $s"
+    )
 }
 
 /// The tools `under_hostid`'s script does without: no lock then, or a
@@ -129,40 +129,23 @@ pub(crate) fn hostid_words(hostid: u64) -> String {
 /// failure is close's, as before (audit review I-1, I-2: LA2's guard for
 /// md-lbs and for the LVs' flags).
 pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
-    let q = |v: &[&str]| {
-        v.iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    Cmd::new(&[
-        "sh",
-        "-c",
-        &format!(
-            "{} >/dev/null 2>&1 || {{ echo {}; exit 0; }}; {}",
-            q(check),
-            shell_quote(gone),
-            q(argv)
-        ),
-    ])
     // As in settled_unless_gone.
-    .may_lack(&["mdadm", "lvs", "lvchange", "zpool"])
+    guarded(check, gone, &shell_words(argv)).may_lack(&["mdadm", "lvs", "lvchange", "zpool"])
 }
 
 /// Close's `lvchange --devices DEVICES ... VG/LV` (C: an LV's
-/// ACTIVATION_SKIP or read-only flag, set back at close), run only when
+/// `ACTIVATION_SKIP` or read-only flag, set back at close), run only when
 /// `lvs` finds VG/LV (`unless_gone`): close run again after its group was
 /// closed, or after a stop or failure before the LV was made, ends 0.
 pub(crate) fn lv_flag_closer(c: Cmd, devices: &str) -> Cmd {
-    let full = c.argv.last().cloned().unwrap_or_default();
     let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
-    let mut g = unless_gone(
-        &lvm_argv("lvs", devices, &[&full]),
-        &format!("{full}: not found, no flag to set"),
+    let lv = argv.last().copied().unwrap_or_default();
+    let step = unless_gone(
+        &lvm_argv("lvs", devices, &[lv]),
+        &format!("{lv}: not found, no flag to set"),
         &argv,
     );
-    g.why = c.why;
-    g
+    Cmd { why: c.why, ..step }
 }
 
 /// udev's link to the zvol DS: /dev/zvol/DS, with `+` for each space ZFS
@@ -181,8 +164,11 @@ pub(crate) fn zvol_of(link: &str) -> Option<String> {
 /// LUKS, a swap) fails without it.  Up to 30 s.
 pub(crate) fn zvol_wait(ds: &str) -> Cmd {
     let link = zvol_link(ds);
-    let p = shell_quote(&link);
-    Cmd::new(&["sh", "-c", &format!("i=0; until udevadm settle; [ -b {p} ]; do i=$((i + 1)); [ $i -lt 30 ] || {{ echo {p}\": no such block device 30 s after zfs create (udev never linked it)\" >&2; exit 1; }}; sleep 1; done")])
+    let node = shell_quote(&link);
+    let script = format!(
+        "i=0; until udevadm settle; [ -b {node} ]; do i=$((i + 1)); [ $i -lt 30 ] || {{ echo {node}\": no such block device 30 s after zfs create (udev never linked it)\" >&2; exit 1; }}; sleep 1; done"
+    );
+    Cmd::new(&["sh", "-c", &script])
         .why(format!("udev links {link} a moment after zfs create"))
         .may_lack(&["udevadm"])
 }
@@ -273,6 +259,7 @@ impl Cmd {
     /// which OUT gets the steps to write first.  (Not as sh's input: restic
     /// asks for the password on the terminal it has there.)
     pub(crate) fn sh(script: &str, out: &mut Vec<Self>) -> Self {
+        // autoreviewed: original kept
         if script.len() < 128 << 10 {
             return Self::new(&["sh", "-c", script]);
         }
@@ -292,10 +279,7 @@ impl Cmd {
 
     /// The script this step writes for the next one to run (`sh`).
     pub(crate) fn written_script(&self) -> Option<&str> {
-        let script = self
-            .write
-            .as_ref()
-            .is_some_and(|f| *f == Self::script_file());
+        let script = self.write.as_deref() == Some(&Self::script_file());
         self.stdin.as_deref().filter(|_| script)
     }
 
@@ -306,12 +290,9 @@ impl Cmd {
     /// where each must be `shell_quote`d as a word and `dq_escape`d inside
     /// "..."; `no_new_hand_quoted_scripts` (commands/tests.rs) counts them.
     pub fn script<S: AsRef<str>>(text: &'static str, args: &[S]) -> Self {
-        let mut argv: Vec<String> = ["sh", "-c", text, "sh"].map(str::to_string).to_vec();
-        argv.extend(args.iter().map(|a| a.as_ref().to_string()));
-        Self {
-            argv,
-            ..Self::default()
-        }
+        let args = args.iter().map(AsRef::as_ref);
+        let argv: Vec<&str> = ["sh", "-c", text, "sh"].into_iter().chain(args).collect();
+        Self::new(&argv)
     }
 
     /// The words of the `mount` command C runs: its argv, or, for one
@@ -319,6 +300,7 @@ impl Cmd {
     /// `ostree_absent_mount_cmds`), the words after `sh`.  None for any
     /// other command.
     pub fn mount_argv(&self) -> Option<&[String]> {
+        // autoreviewed: original kept
         match self.argv.as_slice() {
             [m, ..] if m == "mount" => Some(&self.argv),
             [sh, c, script, zero, m, ..]
@@ -396,10 +378,9 @@ impl Cmd {
     /// The boot stage's wipe of `RUN_DIR/keys` (`wipes_keys`).
     pub fn keys_wipe() -> Self {
         Self {
-            argv: vec!["rm".into(), "-rf".into(), format!("{RUN_DIR}/keys")],
-            why: Some("the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)".into()),
             wipes_keys: true,
-            ..Self::default()
+            ..Self::new(&["rm", "-rf", &format!("{RUN_DIR}/keys")])
+                .why("the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)")
         }
     }
 
@@ -461,72 +442,82 @@ impl Cmd {
     /// The step as a person would type it in a shell (a read-back, which
     /// bko-holt makes itself, as a comment).
     pub fn shell(&self) -> String {
-        let mut out = String::new();
-        if let Some(w) = &self.why {
-            for l in w.lines() {
-                out += &format!("# {l}\n");
-            }
-        }
+        // autorewritten
+        let why = self.why.as_deref().unwrap_or_default();
+        let comment: String = why.lines().flat_map(|l| ["# ", l, "\n"]).collect();
         if let Some((dev, content)) = &self.check {
-            return out + &crate::load::readback::line(dev, content);
+            return comment + &crate::load::readback::line(dev, content);
         }
         if self.is_note() {
-            return out;
+            return comment;
         }
-        let line = match &self.write {
-            Some(p) => format!("cat > {}", shell_quote(p)),
-            None if self.env.iter().all(|(k, _)| valid_env_key(k)) => self
+        comment + &self.shell_line() + &self.shell_input()
+    }
+
+    /// The command itself, without its input or a newline.
+    fn shell_line(&self) -> String {
+        // autorewritten
+        if let Some(path) = &self.write {
+            return format!("cat > {}", shell_quote(path));
+        }
+        let mut words: Vec<String> = if self.env.iter().all(|(k, _)| valid_env_key(k)) {
+            let set = |(k, v): &(String, String)| format!("{k}={}", shell_quote(v));
+            self.env.iter().map(set).collect()
+        } else {
+            // `env` sets the names a shell can't; an empty one, or one with
+            // a `=` in it, nothing can.
+            let settable = self
                 .env
                 .iter()
-                .map(|(k, v)| format!("{k}={}", shell_quote(v)))
-                .chain(self.shown_argv().iter().map(|a| shell_quote(a)))
-                .collect::<Vec<_>>()
-                .join(" "),
-            None => std::iter::once("env".to_string())
-                .chain(
-                    self.env
-                        .iter()
-                        .filter(|(k, _)| !k.is_empty() && !k.contains('='))
-                        .map(|(k, v)| shell_quote(&format!("{k}={v}"))),
-                )
-                .chain(self.shown_argv().iter().map(|a| shell_quote(a)))
-                .collect::<Vec<_>>()
-                .join(" "),
+                .filter(|(k, _)| !k.is_empty() && !k.contains('='));
+            std::iter::once("env".to_string())
+                .chain(settable.map(|(k, v)| shell_quote(&format!("{k}={v}"))))
+                .collect()
         };
-        match &self.shown_stdin() {
-            // An empty standard input (not the terminal's: mkfs -F pcfs
-            // then asks nothing) for a command, not a file to write.
-            Some(s) if s.is_empty() && self.write.is_none() => {
-                out += &format!("{line} </dev/null\n");
-            }
-            Some(s) => {
-                let mut eof = String::from("EOF");
-                let mut n = 1u32;
-                while s.lines().any(|l| l == eof) {
-                    eof = format!("EOF_{n}");
-                    n += 1;
-                }
-                out += &format!("{line} <<'{eof}'\n{s}");
-                if !s.ends_with('\n') {
-                    out.push('\n');
-                }
-                out += &format!("{eof}\n");
-            }
-            None => out += &format!("{line}\n"),
+        words.extend(self.shown_argv().iter().map(|a| shell_quote(a)));
+        words.join(" ")
+    }
+
+    /// What follows the command: its input as a here-document, if it has
+    /// one, and the newline.
+    fn shell_input(&self) -> String {
+        // autorewritten
+        let Some(text) = self.shown_stdin() else {
+            return "\n".into();
+        };
+        // An empty standard input (not the terminal's: mkfs -F pcfs then asks
+        // nothing) for a command, not a file to write.
+        if text.is_empty() && self.write.is_none() {
+            return " </dev/null\n".into();
         }
-        out
+        let eof = heredoc_end(&text);
+        let newline = if text.ends_with('\n') { "" } else { "\n" };
+        format!(" <<'{eof}'\n{text}{newline}{eof}\n")
     }
 }
 
+/// Whether P is an absolute path that stays below the target when it is put
+/// after it.
 pub(crate) fn safe_target_subpath(p: &str) -> bool {
     p.starts_with('/') && !p.contains('\0') && !p.split('/').any(|c| c == "..")
 }
 
+/// A here-document's end mark that is no line of TEXT: EOF, `EOF_1`, ...
+fn heredoc_end(text: &str) -> String {
+    let mut eof = String::from("EOF");
+    let mut n = 1u32;
+    while text.lines().any(|l| l == eof) {
+        eof = format!("EOF_{n}");
+        n += 1;
+    }
+    eof
+}
+
+/// Whether a shell can set K: a letter or _, then letters, digits and _.
 fn valid_env_key(k: &str) -> bool {
-    let mut b = k.bytes();
-    b.next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-        && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    !k.starts_with(|c: char| c.is_ascii_digit())
+        && !k.is_empty()
+        && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// S for a place inside "..." in a script (a message's `echo "..."`), where

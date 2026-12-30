@@ -14,23 +14,27 @@
 //! - `zone`: an Olson name or null; `zone_from` says how it was found:
 //!   `symlink` (/etc/localtime's link into a zoneinfo tree), `hint-file`
 //!   (a file that names it: Debian's /etc/timezone, Slackware's
-//!   /etc/localtime-copied-from, FreeBSD's /var/db/zoneinfo, illumos'
-//!   `TZ=` in /etc/default/init, Haiku's Time settings), `content-match`
-//!   (a copied /etc/localtime compared with the zoneinfo tree, the names
-//!   of zone1970.tab first) or `none`.
-//! - `zone_file`: the TZif file the rule was read from, null when none.
-//! - `posix_rule`: that file's footer (TZif version 2 and later), read
+//!   /etc/localtime-copied-from, FreeBSD's /var/db/zoneinfo, old Red Hat's
+//!   and SUSE's /etc/sysconfig/clock, illumos' `TZ=` in /etc/default/init,
+//!   Haiku's Time settings), `content-match` (a copied /etc/localtime
+//!   compared with the zoneinfo tree, the names of zone1970.tab first) or
+//!   `none`.
+//! - `zone_file`: the `TZif` file the rule was read from.  Without a rule,
+//!   the file it was looked for in, which needn't be there; or null.
+//! - `posix_rule`: that file's footer (`TZif` version 2 and later), read
 //!   here: the stick needs no zoneinfo of its own to work out the offset.
+//!   On illumos it can be `TZ=` itself, and then isn't from `zone_file`.
 //! - `utc_offset_seconds` and `abbreviation`: the rule worked out at
 //!   `measured_at` (the dump's `generated`), a last resort only (wrong
 //!   across a change to or from summer time).  judge.py ignores these
 //!   three, which differ between two dumps of one machine.
 //! - `rtc`: whether the hardware clock keeps `utc` or `local` time, or
-//!   `unknown`; `rtc_from` is the file that says so, or `default` when no
-//!   file does and the system's own default is UTC (systemd and hwclock(8)
-//!   without /etc/adjtime, FreeBSD without /etc/wall_cmos_clock, NetBSD's
-//!   rc.conf without `rtclocaltime`, OpenBSD without `kern.utc_offset`).
-//!   Never from the kernel's `sys_tz`, which stays where it is
+//!   `unknown` (`rtc_from` null); `rtc_from` is the file that says so, or
+//!   `default` when no file does and the system's own default is UTC
+//!   (systemd and hwclock(8) without /etc/adjtime, FreeBSD and `DragonFly`
+//!   without `/etc/wall_cmos_clock`, NetBSD's rc.conf without
+//!   `rtclocaltime`, OpenBSD without `kern.utc_offset`).  Never from the
+//!   kernel's `sys_tz`, which stays where it is
 //!   (`storage.sys_tz_minuteswest`, for FAT).
 //!
 //! Files only: nothing is run.
@@ -39,7 +43,7 @@ use crate::json::{Obj, Value};
 use crate::other::Family;
 use crate::sys::Sys;
 
-/// The most of a TZif file read (`/etc/localtime`, a zoneinfo file).
+/// The most of a `TZif` file read (`/etc/localtime`, a zoneinfo file).
 pub(crate) const TZIF_MAX: u64 = 256 << 10;
 
 /// The most zoneinfo files compared with a copied /etc/localtime.
@@ -47,105 +51,110 @@ pub(crate) const MATCH_MAX: usize = 1200;
 
 /// The zoneinfo tree of the system dumped.
 pub(crate) fn zoneinfo_dir(fam: Option<Family>) -> &'static str {
-    if fam == Some(Family::Illumos) {
-        "/usr/share/lib/zoneinfo"
-    } else {
-        "/usr/share/zoneinfo"
+    match fam {
+        Some(Family::Illumos) => "/usr/share/lib/zoneinfo",
+        _ => "/usr/share/zoneinfo",
     }
 }
 
-/// A valid Olson name: letters, digits, `/`, `_`, `-`, `+`, no `..`, not
-/// absolute (bko-rescue's `time::olson`).
+/// Whether NAME can be an Olson name (bko-rescue's `time::olson`): parts of
+/// letters, digits, `_`, `-` and `+` between single slashes, so neither an
+/// absolute path nor one with `..`.
 pub(crate) fn olson(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('/')
-        && !name
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == "..")
+    name.len() <= 64
         && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+'))
+            .split('/')
+            .all(|part| crate::sys::safe_name(part, b"_-+"))
 }
 
-/// The zone a link target names: the part after its last `zoneinfo/`,
-/// `posix/` and `right/` taken off (`../usr/share/zoneinfo/Europe/Berlin`,
-/// NixOS's `/etc/zoneinfo/Europe/Berlin`).
+/// The zone a link's target names: what follows its last `zoneinfo/`, less
+/// a `posix/` or `right/` (`../usr/share/zoneinfo/Europe/Berlin`, NixOS's
+/// `/etc/zoneinfo/Europe/Berlin`).
 pub(crate) fn zone_of_target(target: &str) -> Option<String> {
-    let (_, after) = target.rsplit_once("zoneinfo/")?;
-    let after = after
+    let (_, name) = target.rsplit_once("zoneinfo/")?;
+    let name = name
         .strip_prefix("posix/")
-        .or_else(|| after.strip_prefix("right/"))
-        .unwrap_or(after);
-    olson(after).then(|| after.to_string())
+        .or_else(|| name.strip_prefix("right/"))
+        .unwrap_or(name);
+    olson(name).then(|| name.to_string())
 }
 
-/// ABS with its symbolic links followed inside the system's own tree (an
-/// absolute target is the dumped system's path, not this one's under
-/// `--sysroot`), at most 8 deep.
+/// Where ABS leads when it is itself a symbolic link (links among its
+/// folders are left alone): at most 8 links, followed inside the system's
+/// own tree (an absolute target is the dumped system's path, not this one's
+/// under `--sysroot`).
 fn resolve(sys: &Sys, abs: &str) -> String {
-    let mut p = abs.to_string();
+    // autorewritten
+    let mut path = abs.to_string();
     for _ in 0..8 {
-        let Some(t) = sys.readlink(&p) else {
-            return p;
+        let Some(target) = sys.readlink(&path) else {
+            break;
         };
-        p = if t.starts_with('/') {
-            t
+        path = if target.starts_with('/') {
+            target
         } else {
-            let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
-            normalize(&format!("{dir}/{t}"))
+            let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            without_dots(&format!("{dir}/{target}"))
         };
     }
-    p
+    path
 }
 
-/// An absolute path with its `.` and `..` worked out.
-fn normalize(p: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for part in p.split('/') {
+/// An absolute path with its `.` and `..` worked out; the root's `..` is the
+/// root.
+fn without_dots(path: &str) -> String {
+    // autorewritten
+    let mut parts = Vec::new();
+    for part in path.split('/') {
         match part {
             "" | "." => {}
             ".." => {
-                out.pop();
+                parts.pop();
             }
-            x => out.push(x),
+            _ => parts.push(part),
         }
     }
-    format!("/{}", out.join("/"))
+    format!("/{}", parts.join("/"))
 }
 
-/// A TZif file's bytes, read only when it is one and small enough.
+/// A `TZif` file's bytes; None when it isn't one or is over `TZIF_MAX`.
 fn tzif(sys: &Sys, abs: &str) -> Option<Vec<u8>> {
-    let p = resolve(sys, abs);
-    if sys.file_size(&p)? > TZIF_MAX {
+    let path = resolve(sys, abs);
+    if sys.file_size(&path)? > TZIF_MAX {
         return None;
     }
-    let b = sys.read_bytes(&p)?;
-    b.starts_with(b"TZif").then_some(b)
+    sys.read_bytes(&path).filter(|b| b.starts_with(b"TZif"))
 }
 
-/// A TZif file's footer, its POSIX rule (version 2 and later): the text
+/// A `TZif` file's footer, its POSIX rule (version 2 and later): the text
 /// between the file's last two newlines (RFC 8536, section 3.3).
 pub(crate) fn tzif_rule(b: &[u8]) -> Option<String> {
-    if !b.starts_with(b"TZif") || b.get(4).is_none_or(|v| *v < b'2') || b.last() != Some(&b'\n')
-    {
+    // After the magic the version, a digit; version 1 has a NUL there.
+    let [b'T', b'Z', b'i', b'f', b'2'..=u8::MAX, body @ .., b'\n'] = b else {
         return None;
-    }
-    let body = &b[..b.len() - 1];
-    let nl = body.iter().rposition(|c| *c == b'\n')?;
-    let r = std::str::from_utf8(&body[nl + 1..]).ok()?;
-    (!r.is_empty() && r.len() <= 128 && r.is_ascii() && !r.contains(char::is_control))
-        .then(|| r.to_string())
+    };
+    let newline = body.iter().rposition(|c| *c == b'\n')?;
+    let rule = std::str::from_utf8(&body[newline + 1..]).ok()?;
+    let printable = rule.bytes().all(|c| matches!(c, b' '..=b'~'));
+    (printable && (1..=128).contains(&rule.len())).then(|| rule.to_string())
 }
 
-/// The first line of a file, trimmed, when it is an Olson name.
+/// The first line of a small file, trimmed, when it is an Olson name.
 fn named_in(sys: &Sys, abs: &str) -> Option<String> {
     if sys.file_size(abs)? > 4096 {
         return None;
     }
-    let t = sys.read(abs)?;
-    let l = t.lines().next()?.trim();
-    olson(l).then(|| l.to_string())
+    let text = sys.read(abs)?;
+    let name = text.lines().next()?.trim();
+    olson(name).then(|| name.to_string())
+}
+
+/// KEY's value (quotes off) in a file of shell assignments: the last one
+/// given, the only one `parse_shell_assignments` keeps.
+fn assignment(sys: &Sys, abs: &str, key: &str) -> Option<String> {
+    crate::boot::parse_shell_assignments(&sys.read(abs)?)
+        .into_iter()
+        .find_map(|(k, value)| (k == key).then_some(value))
 }
 
 /// Linux's and the BSDs' hint files that name the zone, in order: a link
@@ -155,16 +164,6 @@ const HINTS: &[&str] = &[
     "/etc/localtime-copied-from",
     "/var/db/zoneinfo",
 ];
-
-/// `KEY=value` (quotes off) from a shell-like file.
-fn assignment(sys: &Sys, abs: &str, key: &str) -> Option<String> {
-    let t = sys.read(abs)?;
-    crate::boot::parse_shell_assignments(&t)
-        .into_iter()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v)
-}
 
 /// A copied /etc/localtime's zone: the first zoneinfo file with the same
 /// bytes, zone1970.tab's names first, then zone.tab's, then UTC's.

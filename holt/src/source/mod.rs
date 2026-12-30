@@ -105,25 +105,19 @@ file keeps it for another close), 2 bad arguments or not root.
 /// system, whose dump this never changes: there `/` is init's root, open
 /// or not.
 pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
+    // autorewritten
     use std::os::unix::fs::MetadataExt;
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
     let text = std::fs::read_to_string(STATE).ok()?;
     let (altroot, etc_upper) = state_source(&text)?;
-    let parsed = crate::json::parse(&text).ok();
-    let tree_esps = parsed.as_ref().map(state::tree_esps_of).unwrap_or_default();
-    let tree_bes = parsed.as_ref().map(state::tree_bes_of).unwrap_or_default();
-    chroot_source_of(
-        id("/")?,
-        id("/proc/1/root"),
-        id(&format!("/proc/1/root{altroot}")),
-        altroot,
-        etc_upper,
-    )
-    .map(|s| crate::sys::SourceChroot {
-        tree_esps,
-        tree_bes,
-        ..s
-    })
+    let me = id("/")?;
+    let init = id("/proc/1/root");
+    let alt = id(&format!("/proc/1/root{altroot}"));
+    let mut source = chroot_source_of(me, init, alt, altroot, etc_upper)?;
+    let state = crate::json::parse(&text).ok()?;
+    source.tree_esps = state::tree_esps_of(&state);
+    source.tree_bes = state::tree_bes_of(&state);
+    Some(source)
 }
 
 /// What the installed system mounts over its own root (`state::View`: deepin
@@ -137,35 +131,37 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
 pub fn enter_source_view() -> Result<(), String> {
     let view = std::fs::read_to_string(STATE)
         .ok()
-        .and_then(|t| crate::json::parse(&t).ok())
-        .map(|v| state::view_of(&v))
+        .and_then(|text| crate::json::parse(&text).ok())
+        .map(|state| state::view_of(&state))
         .unwrap_or_default();
     view::enter(&view)
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one
-/// with an absolute altroot other than `/` and an upper that is a plain
-/// relative path.
+/// with an absolute altroot other than `/` and without `..`.  An upper that
+/// isn't a plain relative path is left out.
 fn state_source(text: &str) -> Option<(String, Option<String>)> {
-    let v = crate::json::parse(text).ok()?;
-    if v.get_str("format") != Some(state::FORMAT) {
+    // autorewritten
+    let state = crate::json::parse(text).ok()?;
+    if state.get_str("format") != Some(state::FORMAT) {
         return None;
     }
-    let altroot = v.get_str("altroot")?.trim_end_matches('/').to_string();
+    // (`/` alone is empty by now, and so not absolute.)
+    let altroot = state.get_str("altroot")?.trim_end_matches('/');
     if !altroot.starts_with('/') || altroot.split('/').any(|c| c == "..") {
         return None;
     }
-    let etc_upper = v.get_str("etc_upper").filter(|u| {
-        !u.is_empty()
-            && !u.starts_with('/')
-            && u.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-    });
-    Some((altroot, etc_upper.map(str::to_string)))
+    // (An empty part: an empty path, an absolute one, `//` or a `/` at the end.)
+    let etc_upper = state
+        .get_str("etc_upper")
+        .filter(|u| u.split('/').all(|c| !matches!(c, "" | "." | "..")));
+    Some((altroot.to_string(), etc_upper.map(str::to_string)))
 }
 
 /// The source, from the (device, inode) of `/` (ME), of init's root
 /// (INIT) and of the altroot as init sees it (ALT): the dump runs in the
-/// source when ME is ALT and isn't INIT.
+/// source when ME is ALT and isn't INIT.  Its ESPs and boot environments are
+/// `chrooted_source`'s to add.
 fn chroot_source_of(
     me: (u64, u64),
     init: Option<(u64, u64)>,
@@ -173,31 +169,31 @@ fn chroot_source_of(
     altroot: String,
     etc_upper: Option<String>,
 ) -> Option<crate::sys::SourceChroot> {
-    (!altroot.is_empty() && init != Some(me) && alt == Some(me))
-        .then_some(crate::sys::SourceChroot {
-            altroot,
-            etc_upper,
-            tree_esps: Vec::new(),
-            tree_bes: Vec::new(),
-        })
+    // autorewritten
+    let in_source = !altroot.is_empty() && alt == Some(me) && init != Some(me);
+    in_source.then(|| crate::sys::SourceChroot {
+        altroot,
+        etc_upper,
+        ..Default::default()
+    })
 }
 
 /// ARGV as one line for people (the log, the documents): a word with
 /// anything but safe bytes in single quotes.
 pub fn shell_words(argv: &[&str]) -> String {
-    argv.iter()
-        .map(|a| {
-            if !a.is_empty()
-                && a.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_./=:,@+%".contains(&b))
-            {
-                (*a).to_string()
+    // autorewritten
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"-_./=:,@+%".contains(&b);
+    let words: Vec<String> = argv
+        .iter()
+        .map(|word| {
+            if !word.is_empty() && word.bytes().all(safe) {
+                (*word).to_string()
             } else {
-                format!("'{}'", a.replace('\'', "'\\''"))
+                format!("'{}'", word.replace('\'', "'\\''"))
             }
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    words.join(" ")
 }
 
 /// The lock beside the state file that one open or close holds at a time.
@@ -205,186 +201,138 @@ fn lock_path(state_path: &str) -> String {
     format!("{state_path}.lock")
 }
 
+/// The steps a close couldn't undo, each with why, as the documents have them.
 fn problems_json(p: &[(String, String)]) -> Vec<Value> {
     p.iter()
-        .map(|(s, w)| {
-            Obj::new()
-                .set("step", s.as_str())
-                .set("why", w.as_str())
-                .build()
-        })
+        .map(|(step, why)| Obj::new().set("step", step).set("why", why).build())
         .collect()
 }
 
+/// A refusal that names no device.
+fn refuse(code: &'static str, text: impl Into<String>) -> Refusal {
+    Refusal {
+        code,
+        text: text.into(),
+        dev: None,
+    }
+}
+
+/// R as an entry of a document's `refused`.
+fn refusal_json(r: &Refusal) -> Value {
+    Obj::new()
+        .set("code", r.code)
+        .set("text", r.text.as_str())
+        .set("dev", r.dev.clone())
+        .build()
+}
+
 /// `source open`: the exit status and the document.
-#[allow(clippy::many_single_char_names)]
 pub fn open(h: &dyn Host, o: &Opts) -> (u8, Value) {
+    // autorewritten
     let mut op = Opener::new(h, o);
     // Held until this open's document is made: a close started meanwhile
     // (a screen's Cancel) can't lift the guard under it.
-    let (_lock, r) = match h.lock(&lock_path(&o.state_path)) {
-        Ok(Some(l)) => (Some(l), op.run()),
-        Ok(None) => (
-            None,
-            Err(Refusal {
-                code: "busy",
-                text: "another bko-holt source open or close is running".into(),
-                dev: None,
-            }),
-        ),
-        Err(e) => (
-            None,
-            Err(Refusal {
-                code: "state_unwritable",
-                text: format!("the lock can't be taken: {e}"),
-                dev: None,
-            }),
-        ),
+    let lock = h.lock(&lock_path(&o.state_path));
+    let opened = match &lock {
+        Ok(Some(_)) => op.run(),
+        Ok(None) => Err(refuse(
+            "busy",
+            "another bko-holt source open or close is running",
+        )),
+        Err(e) => Err(refuse(
+            "state_unwritable",
+            format!("the lock can't be taken: {e}"),
+        )),
     };
-    let (code, refused, closed) = match r {
-        Ok(()) => (0u8, Vec::new(), close::Closed::default()),
-        Err(f) => {
-            h.log(&format!("refused ({}): {}", f.code, f.text));
-            // Only what this open recorded: a refusal before its state
-            // file was made (another open's) closes nothing.
-            let c = if op.created {
-                close::close_steps(h, &mut op.state, false)
-            } else {
-                close::Closed::default()
-            };
-            let r = Obj::new()
-                .set("code", f.code)
-                .set("text", f.text.as_str())
-                .set("dev", f.dev.clone())
-                .build();
-            (1, vec![r], c)
+    let mut refused = Vec::new();
+    let mut closed = close::Closed::default();
+    if let Err(r) = &opened {
+        h.log(&format!("refused ({}): {}", r.code, r.text));
+        // Only what this open recorded: a refusal before its state
+        // file was made (another open's) closes nothing.
+        if op.created {
+            closed = close::close_steps(h, &mut op.state, false);
         }
-    };
+        refused.push(refusal_json(r));
+    }
     let doc = jsonout::header(DOC)
         .set("action", "open")
-        .set("ok", code == 0)
+        .set("ok", opened.is_ok())
         .set("altroot", o.altroot.as_str())
         .set("state_file", o.state_path.as_str())
-        .set("disks", op.disk_info.clone())
-        .set("opened", op.opened.clone())
-        .set("root", op.root.clone())
-        .set("mounts", op.mounts.clone())
-        .set("extra", op.extra.clone())
-        .set("degraded", op.degraded.clone())
-        .set("unmounted", op.unmounted.clone())
-        .set("notes", op.notes.clone())
+        .set("disks", op.disk_info)
+        .set("opened", op.opened)
+        .set("root", op.root)
+        .set("mounts", op.mounts)
+        .set("extra", op.extra)
+        .set("degraded", op.degraded)
+        .set("unmounted", op.unmounted)
+        .set("notes", op.notes)
         .set("refused", refused)
-        .set("closed", closed.undone.clone())
+        .set("closed", closed.undone)
         .set("close_problems", problems_json(&closed.problems))
         .build();
-    (code, doc)
+    (u8::from(opened.is_err()), doc)
 }
 
 /// `source close`: the exit status and the document.
 pub fn close(h: &dyn Host, state_path: &str) -> (u8, Value) {
-    let base = jsonout::header(DOC)
+    // autorewritten
+    // (Its time is the close's start.)
+    let head = jsonout::header(DOC)
         .set("action", "close")
         .set("state_file", state_path);
-    // No lock file (no run directory): no open made a state file either.
+    let mut nothing_open = false;
+    let mut refused = Vec::new();
+    let mut closed = close::Closed::default();
+    let mut left = Vec::new();
+    // Held to the end.  One that can't be taken stops nothing: with no lock
+    // file (no run directory), no open made a state file either.
     let lock = h.lock(&lock_path(state_path));
     if matches!(lock, Ok(None)) {
-        let r = Obj::new()
-            .set("code", "busy")
-            .set(
-                "text",
-                "a bko-holt source open or close is running: wait for it, then close",
-            )
-            .set("dev", Value::Null)
-            .build();
-        return (
-            1,
-            base.set("ok", false)
-                .set("nothing_open", false)
-                .set("refused", vec![r])
-                .set("closed", Vec::<String>::new())
-                .set("close_problems", Vec::<Value>::new())
-                .set("left", Vec::<Value>::new())
-                .build(),
-        );
-    }
-    match State::load(h, state_path) {
-        Err(e) => {
-            let r = Obj::new()
-                .set("code", "state_unreadable")
-                .set("text", e.as_str())
-                .set("dev", Value::Null)
-                .build();
-            (
-                1,
-                base.set("ok", false)
-                    .set("nothing_open", false)
-                    .set("refused", vec![r])
-                    .set("closed", Vec::<String>::new())
-                    .set("close_problems", Vec::<Value>::new())
-                    .set("left", Vec::<Value>::new())
-                    .build(),
-            )
-        }
-        Ok(None) => (
-            0,
-            base.set("ok", true)
-                .set("nothing_open", true)
-                .set("refused", Vec::<Value>::new())
-                .set("closed", Vec::<String>::new())
-                .set("close_problems", Vec::<Value>::new())
-                .set("left", Vec::<Value>::new())
-                .build(),
-        ),
-        Ok(Some(mut st)) => {
-            let c = close::close_steps(h, &mut st, false);
-            let ok = c.problems.is_empty();
-            h.log(&format!(
-                "close: {} undone, {} couldn't be",
-                c.undone.len(),
-                c.problems.len()
-            ));
-            (
-                u8::from(!ok),
-                base.set("ok", ok)
-                    .set("nothing_open", false)
-                    .set("refused", Vec::<Value>::new())
-                    .set("closed", c.undone.clone())
-                    .set("close_problems", problems_json(&c.problems))
-                    .set(
-                        "left",
-                        st.steps
-                            .iter()
-                            .map(state::Step::to_json)
-                            .collect::<Vec<_>>(),
-                    )
-                    .build(),
-            )
+        let text = "a bko-holt source open or close is running: wait for it, then close";
+        refused.push(refusal_json(&refuse("busy", text)));
+    } else {
+        match State::load(h, state_path) {
+            Err(e) => refused.push(refusal_json(&refuse("state_unreadable", e))),
+            Ok(None) => nothing_open = true,
+            Ok(Some(mut state)) => {
+                closed = close::close_steps(h, &mut state, false);
+                h.log(&format!(
+                    "close: {} undone, {} couldn't be",
+                    closed.undone.len(),
+                    closed.problems.len()
+                ));
+                left = state.steps.iter().map(state::Step::to_json).collect();
+            }
         }
     }
+    let ok = refused.is_empty() && closed.problems.is_empty();
+    let doc = head
+        .set("ok", ok)
+        .set("nothing_open", nothing_open)
+        .set("refused", refused)
+        .set("closed", closed.undone)
+        .set("close_problems", problems_json(&closed.problems))
+        .set("left", left)
+        .build();
+    (u8::from(!ok), doc)
 }
 
 /// Text mode's lines for DOC (standard output) and a refusal's
 /// (standard error).
 fn text_of(doc: &Value) -> (String, String) {
+    // autorewritten
     let mut out = String::new();
     let mut err = String::new();
+    let list = |k: &str| doc.get_arr(k).map(Vec::as_slice).unwrap_or_default();
     let action = doc.get_str("action").unwrap_or("");
-    for r in doc
-        .get_arr("refused")
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let _ = writeln!(
-            err,
-            "bko-holt source {action}: {}",
-            r.get_str("text").unwrap_or("")
-        );
+    let ok = doc.get_bool("ok") == Some(true);
+    for r in list("refused") {
+        let text = r.get_str("text").unwrap_or("");
+        let _ = writeln!(err, "bko-holt source {action}: {text}");
     }
-    for p in doc
-        .get_arr("close_problems")
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for p in list("close_problems") {
         let _ = writeln!(
             err,
             "bko-holt source {action}: couldn't undo `{}`: {}",
@@ -392,8 +340,7 @@ fn text_of(doc: &Value) -> (String, String) {
             p.get_str("why").unwrap_or("")
         );
     }
-    let list = |k: &str| doc.get_arr(k).map(Vec::as_slice).unwrap_or_default();
-    if action == "open" && doc.get_bool("ok") == Some(true) {
+    if action == "open" && ok {
         let _ = writeln!(
             out,
             "bko-holt source: the installed system is open read-only at {}",
@@ -439,19 +386,16 @@ fn text_of(doc: &Value) -> (String, String) {
         for n in list("notes") {
             let _ = writeln!(out, "  note: {}", n.as_str().unwrap_or(""));
         }
-    } else if action == "close" && doc.get_bool("ok") == Some(true) {
-        if doc.get_bool("nothing_open") == Some(true) {
-            out.push_str("bko-holt source: nothing is open\n");
+    } else if action == "close" && ok {
+        out.push_str(if doc.get_bool("nothing_open") == Some(true) {
+            "bko-holt source: nothing is open\n"
         } else {
-            out.push_str("bko-holt source: closed\n");
-        }
+            "bko-holt source: closed\n"
+        });
     } else {
         for c in list("closed") {
-            let _ = writeln!(
-                err,
-                "bko-holt source {action}: undid `{}`",
-                c.as_str().unwrap_or("")
-            );
+            let words = c.as_str().unwrap_or("");
+            let _ = writeln!(err, "bko-holt source {action}: undid `{words}`");
         }
     }
     (out, err)
@@ -583,4 +527,242 @@ pub fn main(args: &[String]) -> u8 {
     }
     eprint!("{err}");
     code
+}
+
+#[cfg(test)]
+mod source_mod_tests {
+    use super::host::Out;
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Journal = Rc<RefCell<Vec<String>>>;
+
+    /// The lock: its end is in the journal.
+    struct Guard(Journal);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("unlock".into());
+        }
+    }
+
+    /// Two disks: vda is a rescue stick, and no command on vdb succeeds.
+    const DISKS: &str = r#"{"blockdevices": [
+        {"name": "/dev/vda", "kname": "/dev/vda", "type": "disk", "label": "BACKOTTER"},
+        {"name": "/dev/vdb", "kname": "/dev/vdb", "type": "disk", "size": 1048576}]}"#;
+
+    /// A machine with DISKS and one file.
+    struct Fake {
+        /// Whether the lock is free, or why it can't be taken.
+        lock: Result<bool, &'static str>,
+        /// The state file /s; empty: there, but not to be read.
+        state: Option<String>,
+        /// What was done, in order.
+        journal: Journal,
+    }
+
+    #[rustfmt::skip]
+    impl Host for Fake {
+        fn run(&self, argv: &[&str]) -> Out {
+            if argv[0] == "lsblk" { return Out::text(DISKS); }
+            self.log(&argv.join(" "));
+            if argv.iter().any(|a| a.ends_with("vdb")) { Out::fail(1, "no") } else { Out::text("") }
+        }
+        fn read(&self, _: &str) -> Option<String> { self.state.clone().filter(|s| !s.is_empty()) }
+        fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> { None }
+        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> { None }
+        fn lexists(&self, path: &str) -> bool { path == "/s" && self.state.is_some() }
+        fn is_real_dir(&self, _: &str) -> bool { true }
+        fn readlink(&self, _: &str) -> Option<String> { None }
+        fn realpath(&self, _: &str) -> Option<String> { None }
+        fn list(&self, _: &str) -> Vec<String> { Vec::new() }
+        fn mkdir(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn write_private(&self, _: &str, _: &str, _: bool) -> Result<(), String> { Ok(()) }
+        fn remove(&self, path: &str) { self.log(&format!("rm {path}")); }
+        fn lock(&self, path: &str) -> Result<Option<Box<dyn std::any::Any>>, String> {
+            self.log(&format!("lock {path}"));
+            Ok(self.lock?.then(|| Box::new(Guard(self.journal.clone())) as _))
+        }
+        fn key_problem(&self, _: &str) -> Option<String> { None }
+        fn sleep(&self, _: u64) {}
+        fn log(&self, line: &str) { self.journal.borrow_mut().push(line.into()); }
+    }
+
+    /// A step that is undone.
+    const STEP: &str = r#"{"kind":"set_ro","dev":"vda"}"#;
+
+    /// A good state file with STEPS.
+    fn state_file(steps: &str) -> Option<String> {
+        let head = r#""format": "bko-holt-source-state", "schema": 1, "altroot": "/a""#;
+        Some(format!(r#"{{{head}, "steps": [{steps}]}}"#))
+    }
+
+    /// What RUN made of the Fake with LOCK and STATE: its status, its document
+    /// from "action" on, and what was done under the lock.
+    fn told(
+        lock: Result<bool, &'static str>,
+        state: Option<String>,
+        run: impl Fn(&Fake) -> (u8, Value),
+    ) -> (u8, String, String) {
+        let journal = Journal::default();
+        let h = Fake {
+            lock,
+            state,
+            journal: journal.clone(),
+        };
+        let (status, doc) = run(&h);
+        let text = doc.compact();
+        assert!(
+            text.starts_with(r#"{"format":"bko-holt-source","#),
+            "{text}"
+        );
+        let from = text.find(r#""action""#).unwrap();
+        let mut did = journal.borrow().clone();
+        assert_eq!(did.remove(0), "lock /s.lock");
+        // Held to the end, where it was got.
+        let unlocked = did.pop_if(|last| last == "unlock").is_some();
+        assert_eq!(unlocked, lock == Ok(true), "{did:?}");
+        (status, text[from..].to_string(), did.join("; "))
+    }
+
+    /// Before an open's state file is made, a refusal closes nothing (the
+    /// file there is another open's); after it, the close runs, here with no
+    /// step left to undo (source/tests.rs has those with some), and the state
+    /// file goes.
+    #[test]
+    fn a_refused_open() {
+        let stick = "/dev/vda holds /dev/vda (label BACKOTTER): it is the rescue stick, never an internal disk";
+        let busy = "another bko-holt source open or close is running";
+        let guard = "blockdev --setro /dev/vdb: exit 1: no; if that disk doesn't answer (dmesg says), leave it out: give --disk for the others only";
+        let theirs = state_file(STEP);
+        #[rustfmt::skip]
+        let cases = [
+            (Ok(false), &theirs, "vda", "busy", busy, "null", ""),
+            (Err("no"), &theirs, "vda", "state_unwritable", "the lock can't be taken: no", "null", ""),
+            (Ok(true), &theirs, "vda", "is_stick", stick, r#""/dev/vda""#, ""),
+            (Ok(true), &None, "vdb", "guard_failed", guard, r#""/dev/vdb""#, "; rm /s"),
+        ];
+        for (lock, state, disk, code, why, dev, then) in cases {
+            let o = Opts {
+                disks: vec![disk.into()],
+                altroot: "/a".into(),
+                state_path: "/s".into(),
+                ..Opts::default()
+            };
+            let (status, doc, did) = told(lock, state.clone(), |h| open(h, &o));
+            let start = r#""action":"open","ok":false,"altroot":"/a","state_file":"/s","disks":["#;
+            let end = format!(
+                r#""refused":[{{"code":"{code}","text":"{why}","dev":{dev}}}],"closed":[],"close_problems":[]}}"#
+            );
+            assert_eq!(status, 1);
+            assert!(doc.starts_with(start) && doc.ends_with(&end), "{doc}");
+            let last = format!("refused ({code}): {why}{then}");
+            assert!(did.ends_with(&last), "{did}");
+            assert_eq!(did == last, state.is_some(), "{did}");
+        }
+    }
+
+    #[test]
+    fn every_end_of_a_close() {
+        let (state, a) = (state_file, STEP);
+        let b = r#"{"kind":"set_ro","dev":"vdb"}"#;
+        let busy = r#"{"code":"busy","text":"a bko-holt source open or close is running: wait for it, then close","dev":null}"#;
+        let unread = r#"{"code":"state_unreadable","text":"/s can't be read","dev":null}"#;
+        let undid = r#""blockdev --setrw vda""#;
+        let problem = r#"{"step":"blockdev --setrw vdb","why":"blockdev --setrw vdb: exit 1: no"}"#;
+        let done = "blockdev --setrw vda; rm /s; close: 1 undone, 0 couldn't be";
+        let half = "blockdev --setrw vdb; blockdev --setrw vda; close: 1 undone, 1 couldn't be";
+        // The last ones: nothing_open, refused, closed, close_problems, left;
+        // what was done.
+        #[rustfmt::skip]
+        let cases = [
+            (Ok(false), state(a), 1, (false, busy, "", "", ""), ""),
+            (Ok(true), Some(String::new()), 1, (false, unread, "", "", ""), ""),
+            (Ok(true), None, 0, (true, "", "", "", ""), ""),
+            (Err("no"), state(a), 0, (false, "", undid, "", ""), done),
+            (Ok(true), state(&format!("{a}, {b}")), 1, (false, "", undid, problem, b), half),
+        ];
+        for (lock, file, status, (nothing, refused, closed, problems, left), did) in cases {
+            let ok = status == 0;
+            let doc = format!(
+                r#""action":"close","state_file":"/s","ok":{ok},"nothing_open":{nothing},"refused":[{refused}],"closed":[{closed}],"close_problems":[{problems}],"left":[{left}]}}"#
+            );
+            let got = told(lock, file, |h| close(h, "/s"));
+            assert_eq!(got, (status, doc, did.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_documents_text() {
+        const ALL: &str = r#""refused": [{"text": "R"}], "close_problems": [{"step": "S", "why": "W"}],
+            "closed": ["C"], "altroot": "/a", "notes": ["n"],
+            "mounts": [{"target": "/t", "source": "s", "fstype": "f", "options": "o"}],
+            "degraded": [{"kind": "md", "name": "m"}],
+            "unmounted": [{"kind": "part", "name": "p", "why": "w"}]"#;
+        const REST: &str = "  mounted /t from s (f, o)\n  WARNING: degraded md m\n  not backed up: part p: w\n  note: n\n";
+        let opened = |root: &str| {
+            let first = "bko-holt source: the installed system is open read-only at /a\n";
+            format!("{first}{root}{REST}")
+        };
+        let device =
+            r#""ok": true, "root": {"dev": "D", "dataset": "T", "os": {"pretty_name": "N"}}"#;
+        let closed = "bko-holt source: closed\n".to_string();
+        let nothing = "bko-holt source: nothing is open\n".to_string();
+        #[rustfmt::skip]
+        let cases = [
+            ("open", device, opened("  root: D (N)\n"), false),
+            ("open", r#""ok": true, "root": {"dataset": "T"}"#, opened("  root: T (?)\n"), false),
+            ("open", r#""ok": false"#, String::new(), true),
+            ("close", r#""no": 1"#, String::new(), true),
+            ("close", r#""ok": true"#, closed, false),
+            ("close", r#""ok": true, "nothing_open": true"#, nothing, false),
+        ];
+        for (action, more, out, undid) in cases {
+            let doc = format!(r#"{{"action": "{action}", {more}, {ALL}}}"#);
+            let who = format!("bko-holt source {action}");
+            let undid = format!("{who}: undid `C`\n").repeat(undid.into());
+            let err = format!("{who}: R\n{who}: couldn't undo `S`: W\n{undid}");
+            let got = text_of(&crate::json::parse(&doc).unwrap());
+            assert_eq!(got, (out, err), "{doc}");
+        }
+    }
+
+    #[test]
+    fn the_dumps_source() {
+        let state = r#"{"format": "bko-holt-source-state", "altroot": "AT", "etc_upper": "UP"}"#;
+        let of = |at: &str, up: &str| state_source(&state.replace("AT", at).replace("UP", up));
+        assert_eq!(of("/a/..b//", "").unwrap().0, "/a/..b");
+        for at in ["/", "", "a", "/a/../b"] {
+            assert_eq!(of(at, "u"), None, "{at}");
+        }
+        let other = state.replace("-state", "").replace("AT", "/a");
+        assert_eq!(state_source(&other), None);
+        let kept = Some(("/a".to_string(), Some("var/.a/..b".to_string())));
+        assert_eq!(of("/a", "var/.a/..b"), kept);
+        for up in ["", "/var", "var/", "a//b", "./a", "a/.."] {
+            assert_eq!(of("/a", up), Some(("/a".to_string(), None)), "{up}");
+        }
+
+        // `/` is (1, 2).
+        let of = |init, alt, at: &str| {
+            let source = chroot_source_of((1, 2), init, alt, at.into(), Some("u".into()));
+            source.map(|s| (s.altroot, s.etc_upper))
+        };
+        let (me, other) = (Some((1, 2)), Some((1, 3)));
+        let there = Some(("/a".to_string(), Some("u".to_string())));
+        assert_eq!(
+            [of(other, me, "/a"), of(None, me, "/a")],
+            [there.clone(), there]
+        );
+        for (init, alt, at) in [
+            (me, me, "/a"),
+            (other, other, "/a"),
+            (other, None, "/a"),
+            (other, me, ""),
+        ] {
+            assert_eq!(of(init, alt, at), None, "{init:?} {alt:?} {at:?}");
+        }
+        let words = shell_words(&["a-Z_0./=:,@+%", "", "it's", "é", "*"]);
+        assert_eq!(words, r"a-Z_0./=:,@+% '' 'it'\''s' 'é' '*'");
+    }
 }

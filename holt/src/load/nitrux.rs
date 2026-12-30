@@ -10,7 +10,7 @@
 //! The kernel, its initramfs and grub.cfg come back with `/` (which holds
 //! /boot), GRUB with the ESP; they name the filesystems and containers by
 //! the UUIDs the restore kept (`--new-uuids` is refused).  The stage gives
-//! the restored /crypto_keyfile.bin its keyslots, as every Linux boot stage
+//! the restored `/crypto_keyfile.bin` its keyslots, as every Linux boot stage
 //! does (`restored_key_files`, no chroot), checks that what each GRUB entry
 //! needs came back (`check_script`), makes the UEFI entry
 //! (\EFI\Nitrux\grubx64.efi, the source's), writes its log and ends as
@@ -23,14 +23,15 @@ use crate::nitrux::{GRUB_EFI, OS_ID, TREE};
 /// For the plan's notes: what the boot stage leaves as it is.
 pub const KEPT: &str = "Nitrux: /boot (the kernel, its initramfs and grub.cfg) and GRUB on the ESP are restored verbatim; no update-initramfs, no update-grub, no grub-install, no chroot";
 
-/// The layout's `boot.nitrux`, when the source is Nitrux: Null where the
-/// dump has none, which `nitrux_problems` refuses.
+/// The layout's `boot.nitrux` where it's an object, whatever `os.id` says.
+/// Where it's none and the source is Nitrux: Null, which `nitrux_problems`
+/// refuses.
 pub fn of(layout: &Value) -> Option<&Value> {
-    static MISSING: Value = Value::Null;
-    match layout.at(&["boot", "nitrux"]) {
-        Some(v) if v.as_object().is_some() => Some(v),
-        _ => (layout.str_at(&["os", "id"]) == Some(OS_ID)).then_some(&MISSING),
-    }
+    let recorded = layout.at(&["boot", "nitrux"]);
+    let is_nitrux = layout.str_at(&["os", "id"]) == Some(OS_ID);
+    recorded
+        .filter(|d| d.as_object().is_some())
+        .or(is_nitrux.then_some(&Value::Null))
 }
 
 /// The check of a restored Nitrux at T, as a shell script; D is the dump's

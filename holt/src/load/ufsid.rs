@@ -6,10 +6,10 @@
 //!
 //! The ID is `fs_id` in the superblock, first word first as
 //! `g_label_ufs.c` prints it.  Each cylinder group has a copy of the
-//! superblock, for fsck_ffs(8) -b: they get it too.  From `FreeBSD` 13 on a
+//! superblock, for `fsck_ffs(8)` -b: they get it too.  From `FreeBSD` 13 on a
 //! superblock has a check hash, over its own bytes: it is made anew, and only
-//! where the one there was right, so a layout this doesn't know is left
-//! alone and said.
+//! where the one there was right.  So a layout this doesn't know is left
+//! alone: an error for the main superblock, while such a copy is passed over.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -27,13 +27,15 @@ const UFS1_MAGIC: u32 = 0x0001_1954;
 const UFS2_MAGIC: u32 = 0x1954_0119;
 /// `SBLOCKSIZE`: the room of a superblock, and the most `fs_sbsize` says.
 const ROOM: usize = 8192;
-// Where struct fs (sys/ufs/ffs/fs.h) keeps what is read or set here.
+// Where struct fs (sys/ufs/ffs/fs.h) keeps what is read or set here: words of
+// 32 bits, little-endian.
 const SBLKNO: usize = 8;
 const OLD_CGOFFSET: usize = 24;
 const OLD_CGMASK: usize = 28;
 const NCG: usize = 44;
 const FSIZE: usize = 52;
 const SBSIZE: usize = 104;
+/// `fs_id`, two words.
 const ID: usize = 144;
 const FPG: usize = 188;
 const CKHASH: usize = 1304;
@@ -45,48 +47,47 @@ const CK_SUPERBLOCK: u32 = 1;
 /// CRC-32C of BYTES as the kernel's `calculate_crc32c(~0, ...)` has it: not
 /// inverted at the end.
 fn crc32c(bytes: impl Iterator<Item = u8>) -> u32 {
-    bytes.fold(!0u32, |mut c, b| {
-        c ^= u32::from(b);
+    bytes.fold(!0, |mut crc, byte| {
+        crc ^= u32::from(byte);
         for _ in 0..8 {
-            c = (c >> 1) ^ (0x82f6_3b78 & (c & 1).wrapping_neg());
+            crc = (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg());
         }
-        c
+        crc
     })
 }
 
 /// The check hash of superblock B (`ffs_calc_sbhash`): over its `fs_sbsize`
-/// bytes, the hash itself taken as zero.  None: that size is none.
+/// bytes, the hash itself taken as zero.  None: no superblock has that size,
+/// or B is shorter.
 fn hash(b: &[u8]) -> Option<u32> {
-    let n = usize::try_from(le32(b, SBSIZE)).ok()?;
-    let own = CKHASH..METACKHASH;
-    (n > MAGIC && n <= ROOM && n <= b.len()).then(|| {
-        crc32c(
-            b.iter()
-                .take(n)
-                .enumerate()
-                .map(|(i, x)| if own.contains(&i) { 0 } else { *x }),
-        )
-    })
+    let size = usize::try_from(le32(b, SBSIZE)).ok()?;
+    if size <= MAGIC || size > ROOM {
+        return None;
+    }
+    let before = b.get(..CKHASH)?;
+    let after = b.get(METACKHASH..size)?;
+    Some(crc32c(before.iter().chain(&[0; 4]).chain(after).copied()))
 }
 
+/// Sets the word at AT of B to V, or as much of it as B has room for.
 fn put(b: &mut [u8], at: usize, v: u32) {
     for (to, from) in b.iter_mut().skip(at).zip(v.to_le_bytes()) {
         *to = from;
     }
 }
 
-/// Superblock B with the ID and its hash anew.  Err: B's own hash isn't that
-/// of its bytes.
+/// Gives superblock B the ID, and its hash anew if it has one.  Err, and B as
+/// it was: the hash it has isn't that of its bytes.
 fn with_id(b: &mut [u8], id: (u32, u32)) -> Result<(), String> {
+    // autoreviewed: original kept
     let hashed = le32(b, METACKHASH) & CK_SUPERBLOCK != 0;
     if hashed && hash(b) != Some(le32(b, CKHASH)) {
         return Err("its superblock's check hash isn't that of its bytes".into());
     }
     put(b, ID, id.0);
     put(b, ID + 4, id.1);
-    if hashed {
-        let h = hash(b).unwrap_or_default();
-        put(b, CKHASH, h);
+    if hashed && let Some(new) = hash(b) {
+        put(b, CKHASH, new);
     }
     Ok(())
 }

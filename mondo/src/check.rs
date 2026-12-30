@@ -5,7 +5,7 @@ use crate::codec::Tools;
 use crate::entry::{Entry, Kind, RelPath, no_slash};
 use crate::layout::{gather, twice};
 use crate::links::Links;
-use crate::lists::{AclList, ListError, XattrList, unread};
+use crate::lists::{AclBlock, AclList, ListError, XattrBlock, XattrList, unread};
 use crate::media::{Format, Media, Place, SetFile};
 use crate::progress::Progress;
 use crate::report::{Code, Counts, Item, Report};
@@ -15,6 +15,7 @@ use crate::slices::{self, BigFile, Slice0};
 use crate::unpack::Same;
 use crate::write::{Holes, root_no_dir};
 use std::collections::HashSet;
+use std::io;
 
 /// Reads every set, big file and attribute list of MEDIA.  What is damaged
 /// is on the report under the codes `unpack` would give it.  ROOM counts what
@@ -441,131 +442,135 @@ pub const NO_MD5: &str = "the backup has no MD5 for it, so only its length was c
 
 /// Of a big file that is neither a file nor a directory, in both commands.
 pub(crate) fn no_data(info: &Slice0) -> Item {
-    let t = info.mode & 0o170_000;
-    let text = format!("a big file of a kind that has no data (mode {t:o})");
+    let kind = info.mode & 0o170_000;
+    let text = format!("a big file of a kind that has no data (mode {kind:o})");
     Item::about(Code::Unsupported, no_slash(&info.name), text)
 }
 
-fn big(media: &Media, b: &BigFile, tools: &Tools, r: &mut Report, room: Option<&mut Room>) {
-    let path = no_slash(&b.info.name);
-    let clean = RelPath::clean(&b.info.name);
-    if !b.info.is_image() {
-        match (&clean, b.info.mode >> 12) {
-            (Err(e), _) => r.incomplete(Item::about(Code::BadName, path, e)),
-            (Ok(p), 0o10) if p.is_root() => return r.incomplete(root_no_dir()),
-            (Ok(_), 0o04 | 0o10) => {}
-            (Ok(_), _) => return r.incomplete(no_data(&b.info)),
+/// Reads the big file B and compares it with its slice 0.
+fn big(media: &Media, b: &BigFile, tools: &Tools, report: &mut Report, room: Option<&mut Room>) {
+    // autorewritten
+    let info = &b.info;
+    let path = no_slash(&info.name);
+    let clean = RelPath::clean(&info.name);
+    let is_image = info.is_image();
+    let is_dir = info.mode >> 12 == 0o04;
+    let is_file = info.mode >> 12 == 0o10;
+    // `known` has said of an image that it is never written.
+    if !is_image {
+        match &clean {
+            // Its slices are read all the same: they can be damaged too.
+            Err(e) => report.incomplete(Item::about(Code::BadName, path, e)),
+            Ok(p) if is_file && p.is_root() => return report.incomplete(root_no_dir()),
+            Ok(_) if is_file || is_dir => {}
+            Ok(_) => return report.incomplete(no_data(info)),
         }
     }
-    // An image is never written.
-    let mut room = room.filter(|_| !b.info.is_image()).zip(clean.ok());
-    if b.info.mode >> 12 == 0o04 {
-        r.counts.dirs += 1;
+    // Only what would be written takes room.
+    let mut room = room.zip(clean.ok()).filter(|_| !is_image);
+    if is_dir {
+        report.counts.dirs += 1;
         if let Some((room, path)) = room {
             room.directory(&path);
         }
         return;
     }
-    r.counts.big_files += 1;
-    let mut sink = NullSink::default();
+    report.counts.big_files += 1;
+    let mut read = NullSink::default();
     let end = match &mut room {
-        None => slices::copy(media, b, tools, &mut sink),
-        Some((room, path)) => {
-            let (same, holes) = (Same::of(&b.info), Holes::of_big(b));
-            room.big(path, same, holes, &mut |out| {
-                slices::copy(media, b, tools, &mut Both(&mut sink, out))
-            })
-        }
+        None => slices::copy(media, b, tools, &mut read),
+        Some((room, path)) => room.big(path, Same::of(info), Holes::of_big(b), &mut |out| {
+            slices::copy(media, b, tools, &mut Both(&mut read, out))
+        }),
     };
-    let right = end.as_ref().is_ok_and(|end| b.info.differs(end).is_none());
-    if let Some((room, path)) = room.filter(|_| !right) {
-        room.spoilt(&path);
-    }
-    match end {
+    report.counts.bytes = report.counts.bytes.saturating_add(read.bytes);
+    let fault = match end {
         // An image's length and sum are whatever its device had.
-        Ok(_) if b.info.is_image() => {}
+        Ok(_) if is_image => None,
         Ok(end) => {
-            if b.info.md5.is_none() {
-                r.note(Item::about(Code::Records, path, NO_MD5));
+            if info.md5.is_none() {
+                report.note(Item::about(Code::Records, path, NO_MD5));
             }
-            if let Some(text) = b.info.differs(&end) {
-                r.incomplete(Item::about(Code::Mismatch, path, text));
-            }
+            info.differs(&end).map(|text| (Code::Mismatch, text))
         }
-        Err(e) => r.incomplete(Item::about(Code::DataDamaged, path, why(e))),
+        Err(e) => Some((Code::DataDamaged, why(e))),
+    };
+    if let Some((code, text)) = fault {
+        report.incomplete(Item::about(code, path, text));
+        if let Some((room, path)) = room {
+            room.spoilt(&path);
+        }
     }
-    r.counts.bytes = r.counts.bytes.saturating_add(sink.bytes);
 }
 
+/// Reads the attribute lists of set N, or with `None` those of the big files.
 fn lists(
     media: &Media,
     xattrs: Option<&Place>,
     acls: Option<&Place>,
     n: Option<u32>,
-    r: &mut Report,
+    report: &mut Report,
     mut room: Option<&mut Room>,
 ) {
-    let mut fail = |mut item: Item| {
-        item.set = n;
-        r.incomplete(item);
+    // autorewritten
+    if let Some(place) = xattrs {
+        let list = media.list(place).map(XattrList::new);
+        let each = |block: &XattrBlock, counts: &mut Counts| {
+            let is_acl = |name: &[u8]| name.starts_with(b"system.posix_acl_");
+            let acls = block.attrs.iter().filter(|(name, _)| is_acl(name)).count();
+            counts.acls += acls as u64;
+            counts.xattrs += (block.attrs.len() - acls) as u64;
+            if let (Some(room), Ok(path)) = (&mut room, RelPath::clean(&block.path)) {
+                room.attributes(&path, &block.attrs);
+            }
+        };
+        each_block(list, "xattr", XattrList::block, n, report, each);
+    }
+    if let Some(place) = acls {
+        let list = media.list(place).map(AclList::new);
+        let each = |block: &AclBlock, counts: &mut Counts| {
+            // The mode alone gives three entries.
+            let has_acl = block.access.len() > 3 || !block.default.is_empty();
+            // The xattr list, where there is one, has counted it.
+            counts.acls += u64::from(has_acl && xattrs.is_none());
+        };
+        each_block(list, "ACL", AclList::block, n, report, each);
+    }
+}
+
+/// Hands each block that NEXT finds in LIST to EACH, with the counts to add it
+/// to.  A block that can't be used costs only itself.  KIND is `xattr` or `ACL`,
+/// N the list's set.
+fn each_block<L, B>(
+    list: io::Result<L>,
+    kind: &str,
+    next: fn(&mut L) -> Result<Option<B>, ListError>,
+    n: Option<u32>,
+    report: &mut Report,
+    mut each: impl FnMut(&B, &mut Counts),
+) {
+    // autorewritten
+    let mut list = match list {
+        Ok(list) => list,
+        Err(e) => {
+            let item = unread(kind, &e);
+            return report.incomplete(Item { set: n, ..item });
+        }
     };
-    let (mut attrs, mut with_acl) = (0, 0);
-    if let Some(p) = xattrs {
-        match media.list(p) {
-            Err(e) => fail(unread("xattr", &e)),
-            Ok(l) => {
-                let mut l = XattrList::new(l);
-                loop {
-                    match l.block() {
-                        Ok(None) => break,
-                        Ok(Some(b)) => {
-                            let acl = |name: &[u8]| name.starts_with(b"system.posix_acl_");
-                            let n = b.attrs.iter().filter(|(name, _)| acl(name)).count();
-                            with_acl += n as u64;
-                            attrs += (b.attrs.len() - n) as u64;
-                            if let (Some(r), Ok(p)) = (&mut room, RelPath::clean(&b.path)) {
-                                r.attributes(&p, &b.attrs);
-                            }
-                        }
-                        Err(e) => {
-                            let ends = matches!(e, ListError::End(_));
-                            fail(e.item("xattr"));
-                            if ends {
-                                break;
-                            }
-                        }
-                    }
+    loop {
+        match next(&mut list) {
+            Ok(None) => return,
+            Ok(Some(block)) => each(&block, &mut report.counts),
+            Err(e) => {
+                let ends = matches!(e, ListError::End(_));
+                let item = e.item(kind);
+                report.incomplete(Item { set: n, ..item });
+                if ends {
+                    return;
                 }
             }
         }
     }
-    if let Some(p) = acls {
-        match media.list(p) {
-            Err(e) => fail(unread("ACL", &e)),
-            Ok(l) => {
-                let mut l = AclList::new(l);
-                loop {
-                    match l.block() {
-                        Ok(None) => break,
-                        // The xattr list, where there is one, has counted it.
-                        Ok(Some(b)) => {
-                            let more = b.access.len() > 3 || !b.default.is_empty();
-                            with_acl += u64::from(more && xattrs.is_none());
-                        }
-                        Err(e) => {
-                            let ends = matches!(e, ListError::End(_));
-                            fail(e.item("ACL"));
-                            if ends {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    r.counts.xattrs += attrs;
-    r.counts.acls += with_acl;
 }
 
 /// A set's file list, compared with what the set turns out to hold.

@@ -345,23 +345,23 @@ pub fn update(
     Ok(outcome)
 }
 
-/// The cluster of the FAT on DEV, from its boot sector (bytes per sector
-/// times sectors per cluster): each file takes whole clusters.
+/// The bytes in a cluster of the FAT on DEV, from its boot sector: each file
+/// takes whole clusters.  None when DEV can't be read, or gives fewer than
+/// 512 (it isn't a FAT).
 pub fn cluster(sys: &Sys, dev: &str) -> Option<u64> {
-    let b = sys.open_dev(dev)?.read_exact_at(0, 512)?;
-    let n = u64::from(u16::from_le_bytes([b[11], b[12]])) * u64::from(b[13]);
-    (n >= 512).then_some(n)
+    let boot = sys.open_dev(dev)?.read_exact_at(0, 512)?;
+    let sector_bytes = u16::from_le_bytes([boot[11], boot[12]]);
+    let cluster_sectors = boot[13];
+    let bytes = u64::from(sector_bytes) * u64::from(cluster_sectors);
+    (bytes >= 512).then_some(bytes)
 }
 
-/// The stick's copy of FOLDER's system.json, when its `.sha256` matches:
-/// read off the config partition's device by bko-holt's FAT reader,
-/// nothing mounted (for the run's `layouts_since`, before its backup).
+/// S's copy of FOLDER's system.json, parsed, when its `.sha256` matches: for
+/// the run's step 8 (`layouts_since` and `sequence`), and for what `stick
+/// repair` says of it.
 pub fn copy_of(sys: &Sys, s: &find::Stick, folder: &str) -> Option<Value> {
-    let c = held(sys, s, folder)?;
-    if !c.sum_ok {
-        return None;
-    }
-    bko_holt::json::parse(std::str::from_utf8(&c.body).ok()?).ok()
+    let copy = held(sys, s, folder).filter(|copy| copy.sum_ok)?;
+    bko_holt::json::parse(std::str::from_utf8(&copy.body).ok()?).ok()
 }
 
 /// A machine's system.json as a stick holds it.
@@ -371,32 +371,34 @@ pub struct Held {
     pub sum_ok: bool,
 }
 
-/// The stick's copy of FOLDER's system.json, its `.sha256` matching or not
-/// (what `stick_newer` goes by), read as `copy_of` reads it.
+/// S's copy of FOLDER's system.json, whether its `.sha256` matches or not
+/// (`stick_newer` goes by either): read off the config partition's device by
+/// bko-holt's FAT reader, nothing mounted.  None when there is no copy that
+/// can be read.
 pub fn held(sys: &Sys, s: &find::Stick, folder: &str) -> Option<Held> {
-    let src = sys.open_dev(&s.config_dev)?;
-    let vol = bko_holt::fatfs::Volume::open(&src).ok()?;
-    let dir = format!("{MACHINES}/{folder}");
-    let body = vol.find(&format!("{dir}/system.json")).ok()??;
-    let body = vol.read_file(&body, bko_holt::stick::SYSTEM_MAX).ok()?;
-    let sum_ok = vol
-        .find(&format!("{dir}/system.json.sha256"))
-        .ok()
-        .flatten()
-        .and_then(|e| vol.read_file(&e, SMALL_MAX).ok())
+    // autorewritten
+    let device = sys.open_dev(&s.config_dev)?;
+    let volume = bko_holt::fatfs::Volume::open(&device).ok()?;
+    let read = |name: &str, max: u64| {
+        let path = format!("{MACHINES}/{folder}/{name}");
+        let file = volume.find(&path).ok()??;
+        volume.read_file(&file, max).ok()
+    };
+    let body = read(write::SYSTEM, bko_holt::stick::SYSTEM_MAX)?;
+    let sum_ok = read(write::SUM, SMALL_MAX)
         .is_some_and(|sum| bko_holt::stick::checksum_ok(&sum, &body) == Ok(true));
     Some(Held { body, sum_ok })
 }
 
-/// Whether the config partition of S holds a folder for FOLDER (read off
-/// its device, nothing mounted).
+/// Whether S has a folder for the machine FOLDER, read off its device as
+/// `held` reads.
 pub fn has_folder(sys: &Sys, s: &find::Stick, folder: &str) -> bool {
-    sys.open_dev(&s.config_dev).is_some_and(|src| {
-        bko_holt::fatfs::Volume::open(&src)
-            .ok()
-            .and_then(|vol| vol.find(&format!("{MACHINES}/{folder}")).ok().flatten())
-            .is_some()
-    })
+    let entry = || {
+        let device = sys.open_dev(&s.config_dev)?;
+        let volume = bko_holt::fatfs::Volume::open(&device).ok()?;
+        volume.find(&format!("{MACHINES}/{folder}")).ok()?
+    };
+    entry().is_some()
 }
 
 #[cfg(test)]

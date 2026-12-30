@@ -43,9 +43,10 @@
 //! them), and so does a boot environment that can't be read (its key not
 //! loaded) or mounted; anything else nothing mounts still stops the run.
 
-use super::{MOUNTABLE, Opener, R, Root, RootAt, refuse_dev};
+use super::{MOUNTABLE, Opener, R, Refusal, Root, RootAt, Step, refuse_dev};
 use crate::json::{Obj, Value};
 use crate::source::parse::{self, Dev};
+use crate::sys::TreeEsp;
 
 /// Our tmpfs for the mounts on the stick (`ESP_COPIES`, `BE_COPIES`):
 /// small, it holds directories only; 0700, as a directory of our own.
@@ -186,6 +187,19 @@ pub(super) fn abroot_init_label(files: &[Option<String>]) -> Option<String> {
         .filter(|(key, _)| key.eq_ignore_ascii_case("thinInitVolume"))
         .filter_map(|(_, label)| label.as_str().map(str::to_string))
         .rfind(|label| !label.is_empty())
+}
+
+/// One of D9's mounts, as the notes and the document's `extra` have it.
+struct ExtraMount<'a> {
+    kind: &'a str,
+    dev: &'a str,
+    /// Its path in the installed system, and in the backup.
+    target: &'a str,
+    /// Where it is mounted on the stick, when that is outside the tree.
+    at: Option<&'a str>,
+    fstype: &'a str,
+    options: &'a str,
+    why: &'a str,
 }
 
 impl Opener<'_> {
@@ -464,173 +478,131 @@ impl Opener<'_> {
     }
 
     /// D mounted read-only at AT (a path in the tree, a real directory),
-    /// vfat with fstab-like OPTIONS (the installed kernel's FAT defaults
-    /// added), and listed in the document's `extra`.
+    /// vfat with fstab-like OPTIONS, and listed in the document's `extra`.
     fn extra_mount(&mut self, d: &Dev, at: &str, kind: &str, why: &str, options: &str) -> R<()> {
+        // autorewritten
         let target = format!("{}{at}", self.o.altroot);
-        self.d9_mount(d, &target, at, kind, why, options, false)
+        let used = self.mount_esp(d, &target, options)?;
+        self.list_extra(&ExtraMount {
+            kind,
+            dev: &d.name,
+            target: at,
+            at: None,
+            fstype: "vfat",
+            options: &used,
+            why,
+        });
+        Ok(())
     }
 
-    /// D mounted read-only at TARGET as `extra_mount` does; PATH is where
-    /// the backup has it.  `on_stick`: TARGET is outside the tree (an ESP
-    /// copy), which the document's `extra` names as `at`.
-    #[allow(clippy::too_many_arguments)]
-    fn d9_mount(
-        &mut self,
-        d: &Dev,
-        target: &str,
-        path: &str,
-        kind: &str,
-        why: &str,
-        options: &str,
-        on_stick: bool,
-    ) -> R<()> {
-        let alt = self.o.altroot.clone();
-        let fat = self.fat_defaults(&alt);
-        let o = parse::fs_options_fat("vfat", options, fat.as_ref());
-        let used = self.mount_with_fstab(&d.name, target, "vfat", &o)?;
-        if on_stick {
-            self.note(format!(
-                "{}: {why}; mounted at {target} on the stick and backed up as {path} (D9)",
-                d.name
-            ));
-        } else {
-            self.note(format!(
-                "{}: {why}; mounted at {path} and backed up (D9)",
-                d.name
-            ));
-        }
+    /// The ESP D mounted read-only at TARGET with fstab-like OPTIONS, the
+    /// installed kernel's FAT defaults added.  The options it was mounted
+    /// with.
+    fn mount_esp(&mut self, d: &Dev, target: &str, options: &str) -> R<String> {
+        let fat = self.fat_defaults(&self.o.altroot);
+        let options = parse::fs_options_fat("vfat", options, fat.as_ref());
+        self.mount_with_fstab(&d.name, target, "vfat", &options)
+    }
+
+    /// Says that X is mounted, and lists it in the document's `extra`.
+    fn list_extra(&mut self, x: &ExtraMount<'_>) {
+        // autorewritten
+        let place = match x.at {
+            Some(at) => format!("{at} on the stick and backed up as {}", x.target),
+            None => format!("{} and backed up", x.target),
+        };
+        self.note(format!("{}: {}; mounted at {place} (D9)", x.dev, x.why));
         self.extra.push(
             Obj::new()
-                .set("kind", kind)
-                .set("dev", d.name.as_str())
-                .set("target", path)
-                .set_some("at", on_stick.then_some(target))
-                .set("fstype", "vfat")
-                .set("options", used.as_str())
-                .set("why", why)
+                .set("kind", x.kind)
+                .set("dev", x.dev)
+                .set("target", x.target)
+                .set_some("at", x.at)
+                .set("fstype", x.fstype)
+                .set("options", x.options)
+                .set("why", x.why)
                 .build(),
         );
-        Ok(())
     }
 
     /// `ABRoot`'s init LV at /boot/init, when the tree has that directory.
     fn abroot_init(&mut self, root: &Root) -> R<()> {
+        // autorewritten
         if root.abroot.is_none() {
             return Ok(());
         }
-        let alt = self.o.altroot.clone();
-        let files: Vec<Option<String>> = crate::abroot::CONFIGS
-            .iter()
-            .map(|c| self.read_in(&alt, c.trim_start_matches('/')))
-            .collect();
-        let Some(label) = abroot_init_label(&files) else {
+        let Some(d) = self.abroot_init_lv() else {
             return Ok(());
         };
-        let Some(d) = self
-            .devs
-            .iter()
-            .find(|d| d.label == label && !self.in_tree(d))
-            .cloned()
-        else {
-            return Ok(());
-        };
+        let (dev, fstype) = (d.name.as_str(), d.fstype.as_str());
         let at = crate::abroot::INIT_AT;
-        if !MOUNTABLE.contains(&d.fstype.as_str()) || !self.empty_dir(at) {
+        if !MOUNTABLE.contains(&fstype) || !self.empty_dir(at) {
             self.note(format!(
-                "ABRoot: its init LV {} ({}) can't be mounted at {at} here (no such empty, unmounted directory in the tree: a mount would hide what the root has there; or a type with no proven read-only mount)",
-                d.name, d.fstype
+                "ABRoot: its init LV {dev} ({fstype}) can't be mounted at {at} here (no such empty, unmounted directory in the tree: a mount would hide what the root has there; or a type with no proven read-only mount)"
             ));
             return Ok(());
         }
-        let opts = parse::clean_options(&d.fstype);
-        let target = format!("{alt}{at}");
-        self.mount_at(
-            "mount_failed",
-            &d.name,
-            &target,
-            &["mount", "-t", &d.fstype, "-o", opts, &d.name, &target],
-            &d.fstype,
-            opts,
-        )?;
-        let why = "ABRoot's init LV (both roots' kernels, initramfs and abroot.cfg), which ABRoot mounts itself";
-        self.note(format!(
-            "{}: {why}; mounted at {at} and backed up (D9)",
-            d.name
-        ));
-        self.extra.push(
-            Obj::new()
-                .set("kind", "abroot_init")
-                .set("dev", d.name.as_str())
-                .set("target", at)
-                .set("fstype", d.fstype.as_str())
-                .set("options", opts)
-                .set("why", why)
-                .build(),
-        );
+        let options = parse::clean_options(fstype);
+        let target = format!("{}{at}", self.o.altroot);
+        let argv = ["mount", "-t", fstype, "-o", options, dev, &target];
+        self.mount_at("mount_failed", dev, &target, &argv, fstype, options)?;
+        self.list_extra(&ExtraMount {
+            kind: "abroot_init",
+            dev,
+            target: at,
+            at: None,
+            fstype,
+            options,
+            why: "ABRoot's init LV (both roots' kernels, initramfs and abroot.cfg), which ABRoot mounts itself",
+        });
         Ok(())
     }
 
+    /// The unmounted device with the label that the root's abroot.json
+    /// files give the init LV.
+    fn abroot_init_lv(&self) -> Option<Dev> {
+        let files = crate::abroot::CONFIGS.map(|path| self.read_in(&self.o.altroot, path));
+        let label = abroot_init_label(&files)?;
+        self.devs
+            .iter()
+            .find(|d| d.label == label && !self.in_tree(d))
+            .cloned()
+    }
+
     /// The ESPs nothing mounts, read-only on the stick under
-    /// `ESP_COPIES` (E2): the backup puts them under `TREE_ESP_DIR` in the
-    /// root's /run.  Without a /run directory in the root (the backup would
-    /// make one it never had), or with a /run/bko-esp of the root's own
-    /// (the copies would mix with it), they are left to `coverage`.
+    /// `ESP_COPIES` (E2), which the backup has as `TREE_ESP_DIR`.  Where it
+    /// can't have that (`no_place_in_run`), they are left to `coverage`.
     fn tree_esps(&mut self, esps: &[Dev]) -> R<()> {
-        let alt = self.o.altroot.clone();
-        let names = esps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
-        if !self.safe_target("/run") {
+        // autorewritten
+        let in_backup = crate::boot::TREE_ESP_DIR;
+        if let Some(why) = self.no_place_in_run(in_backup, "the backup's copies") {
+            let names: Vec<&str> = esps.iter().map(|d| d.name.as_str()).collect();
             self.note(format!(
-                "{names}: no ESP nothing mounts can be backed up with the tree (the root has no /run that is a real directory to keep them under: the backup would make one it never had)"
+                "{}: no ESP nothing mounts can be backed up with the tree ({why})",
+                names.join(", ")
             ));
             return Ok(());
         }
-        let own = format!("{alt}{}", crate::boot::TREE_ESP_DIR);
-        if self.h.lexists(&own) {
-            self.note(format!(
-                "{names}: no ESP nothing mounts can be backed up with the tree (the root has its own /run/bko-esp, which the backup's copies would mix with)"
-            ));
-            return Ok(());
-        }
-        let dir = format!("{}/{ESP_COPIES}", self.o.work);
-        self.h.mkdir(&dir).map_err(|e| super::Refusal {
-            code: "state_unwritable",
-            text: format!("can't make {dir}: {e}"),
-            dev: None,
-        })?;
-        if let Err(o) = self.act(
-            super::Step::Mount {
-                target: dir.clone(),
-            },
-            &["mount", "-t", "tmpfs", "-o", COPIES_TMPFS_OPTS, "bko-esp", &dir],
-        )? {
-            return refuse_dev(
-                "mount_failed",
-                &dir,
-                format!("a tmpfs won't mount at {dir}: {}", o.why()),
-            );
-        }
+        let dir = self.copies_dir(ESP_COPIES)?;
         // The fstab ESP's options, so the copies read as the ESP does.
-        let fstab_opts = self.fstab_esp_options();
-        let mut made: Vec<crate::sys::TreeEsp> = Vec::new();
+        let fstab_options = self.fstab_esp_options();
+        let mut made = Vec::new();
         for d in esps {
             let key = esp_key(d);
-            let path = format!("{}/{key}", crate::boot::TREE_ESP_DIR);
+            let path = format!("{in_backup}/{key}");
             let at = format!("{dir}/{key}");
-            self.h.mkdir(&at).map_err(|e| super::Refusal {
-                code: "state_unwritable",
-                text: format!("can't make {at}: {e}"),
-                dev: Some(d.name.clone()),
-            })?;
-            let why = "an ESP the installed system never mounts (a copy kept beside the RAID's, or proxmox-boot-tool's)";
-            self.d9_mount(d, &at, &path, "esp_copy", why, &fstab_opts, true)?;
-            let options = self
-                .extra
-                .last()
-                .and_then(|e| e.get_str("options"))
-                .unwrap_or("ro")
-                .to_string();
-            made.push(crate::sys::TreeEsp {
+            self.make_dir(&at, Some(&d.name))?;
+            let options = self.mount_esp(d, &at, &fstab_options)?;
+            self.list_extra(&ExtraMount {
+                kind: "esp_copy",
+                dev: &d.name,
+                target: &path,
+                at: Some(&at),
+                fstype: "vfat",
+                options: &options,
+                why: "an ESP the installed system never mounts (a copy kept beside the RAID's, or proxmox-boot-tool's)",
+            });
+            made.push(TreeEsp {
                 dev: d.kname.clone(),
                 path,
                 options,
@@ -639,6 +611,67 @@ impl Opener<'_> {
         }
         self.state.tree_esps = made;
         self.save()
+    }
+
+    /// Why the backup can't have a directory DIR, one in /run, beside the
+    /// root's own files; None when it can.  CONTENTS: what it would hold.
+    fn no_place_in_run(&self, dir: &str, contents: &str) -> Option<String> {
+        if !self.safe_target("/run") {
+            return Some("the root has no /run that is a real directory to keep them under: the backup would make one it never had".into());
+        }
+        self.h
+            .lexists(&format!("{}{dir}", self.o.altroot))
+            .then(|| format!("the root has its own {dir}, which {contents} would mix with"))
+    }
+
+    /// The directory NAME (`ESP_COPIES`, `BE_COPIES`) made under the
+    /// opener's work directory, a small tmpfs of ours mounted on it.
+    fn copies_dir(&mut self, name: &str) -> R<String> {
+        // autorewritten
+        let dir = format!("{}/{name}", self.o.work);
+        self.make_dir(&dir, None)?;
+        let source = format!("bko-{name}");
+        let step = Step::Mount {
+            target: dir.clone(),
+        };
+        let argv = [
+            "mount",
+            "-t",
+            "tmpfs",
+            "-o",
+            COPIES_TMPFS_OPTS,
+            &source,
+            &dir,
+        ];
+        match self.act(step, &argv)? {
+            Ok(_) => Ok(dir),
+            Err(o) => refuse_dev(
+                "mount_failed",
+                &dir,
+                format!("a tmpfs won't mount at {dir}: {}", o.why()),
+            ),
+        }
+    }
+
+    /// The directory PATH of our own, made to mount DEV on.
+    fn make_dir(&self, path: &str, dev: Option<&str>) -> R<()> {
+        self.h.mkdir(path).map_err(|e| Refusal {
+            code: "state_unwritable",
+            text: format!("can't make {path}: {e}"),
+            dev: dev.map(str::to_string),
+        })
+    }
+
+    /// The options fstab mounts the system's ESP with (its /boot/efi, /efi
+    /// or /boot vfat line), "" when none.
+    fn fstab_esp_options(&self) -> String {
+        let fstab = self.read_in(&self.o.altroot, "etc/fstab");
+        let lines = crate::mounts::parse_fstab(&fstab.unwrap_or_default());
+        ["/boot/efi", "/efi", "/boot"]
+            .iter()
+            .find_map(|at| lines.iter().find(|l| l.file == *at && l.vfstype == "vfat"))
+            .map(|l| l.options.clone())
+            .unwrap_or_default()
     }
 
     /// The imported pools' filesystems as the dump's `storage.zfs.tools`
@@ -752,13 +785,13 @@ impl Opener<'_> {
             return Ok(());
         }
         let dir = format!("{}/{BE_COPIES}", self.o.work);
-        self.h.mkdir(&dir).map_err(|e| super::Refusal {
+        self.h.mkdir(&dir).map_err(|e| Refusal {
             code: "state_unwritable",
             text: format!("can't make {dir}: {e}"),
             dev: None,
         })?;
         if let Err(o) = self.act(
-            super::Step::Mount {
+            Step::Mount {
                 target: dir.clone(),
             },
             &["mount", "-t", "tmpfs", "-o", COPIES_TMPFS_OPTS, "bko-be", &dir],
@@ -820,7 +853,7 @@ impl Opener<'_> {
                     continue;
                 }
                 if i == 0 {
-                    self.h.mkdir(&at).map_err(|e| super::Refusal {
+                    self.h.mkdir(&at).map_err(|e| Refusal {
                         code: "state_unwritable",
                         text: format!("can't make {at}: {e}"),
                         dev: Some(ds.clone()),
@@ -834,7 +867,7 @@ impl Opener<'_> {
                 }
                 let opts = crate::zfs_be::ro_options(legacy);
                 if let Err(o) = self.act(
-                    super::Step::Mount { target: at.clone() },
+                    Step::Mount { target: at.clone() },
                     &["mount", "-t", "zfs", "-o", &opts, &ds, &at],
                 )? {
                     self.note(format!(
@@ -875,23 +908,6 @@ impl Opener<'_> {
         });
         self.state.tree_bes = made;
         self.save()
-    }
-
-    /// The options fstab mounts the system's ESP with (its /boot/efi, /efi
-    /// or /boot vfat line), "" when none.
-    fn fstab_esp_options(&self) -> String {
-        let alt = self.o.altroot.clone();
-        let rel = "etc/fstab";
-        let lines = crate::mounts::parse_fstab(&self.read_in(&alt, rel).unwrap_or_default());
-        ["/boot/efi", "/efi", "/boot"]
-            .iter()
-            .find_map(|at| {
-                lines
-                    .iter()
-                    .find(|e| e.file.trim_end_matches('/') == *at && e.vfstype == "vfat")
-                    .map(|e| e.options.clone())
-            })
-            .unwrap_or_default()
     }
 }
 

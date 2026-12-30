@@ -60,29 +60,31 @@ fn name_and_hash(line: &str) -> Option<(&str, &str)> {
     (plain && crate::rustic::parse::is_id(hash)).then_some((name, hash))
 }
 
-/// Whether M (of P, for messages) may be trusted as root runs it: the
-/// tool's user's or root's, no one else can write it (a folder above the
-/// bundle's that is root's and sticky, such as /tmp, is closed to others'
-/// renames all the same: `sticky_ok`).
+/// Whether P, whose metadata is M, may be trusted as root runs it: it is
+/// the tool's user's or root's, and no one else can write it.  A folder
+/// above the bundle's (`sticky_ok`) that is root's and sticky, such as /tmp,
+/// will do too: others can't rename what isn't theirs in it.
 fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String> {
+    // autorewritten
     use std::os::unix::fs::MetadataExt;
-    let me = bko_holt::sys::euid();
-    if m.uid() != 0 && m.uid() != me {
+    let (p, owner, mode) = (p.display(), m.uid(), m.mode() & 0o7777);
+    if ![0, bko_holt::sys::euid()].contains(&owner) {
         return Err(format!(
-            "{} belongs to user {}: only root may own what BackOtter uses as root",
-            p.display(),
-            m.uid()
+            "{p} belongs to user {owner}: only root may own what BackOtter uses as root"
         ));
     }
-    let sticky = m.mode() & 0o1000 != 0 && m.uid() == 0;
-    if m.mode() & 0o022 != 0 && !(sticky_ok && sticky) {
+    let sticky = owner == 0 && mode & 0o1000 != 0;
+    if mode & 0o022 != 0 && !(sticky_ok && sticky) {
         return Err(format!(
-            "{} can be written by other users (mode {:04o}): one could replace what BackOtter uses as root",
-            p.display(),
-            m.mode() & 0o7777
+            "{p} can be written by other users (mode {mode:04o}): one could replace what BackOtter uses as root"
         ));
     }
     Ok(())
+}
+
+/// An error's text, after the path P it is about.
+fn error_at(p: &Path) -> impl Fn(std::io::Error) -> String {
+    move |e| format!("{}: {e}", p.display())
 }
 
 /// DIR and every folder above it: `closed`.  Its real path, whose folders
@@ -90,31 +92,29 @@ fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String
 /// callers here name fixed folders; where DIR is the user's word, it must be
 /// that real path (release/mod.rs).
 pub(crate) fn closed_dir(dir: &Path) -> Result<PathBuf, String> {
-    let real = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut p = Some(real.as_path());
-    let mut first = true;
-    while let Some(d) = p {
-        let m = std::fs::symlink_metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    // autorewritten
+    let real = std::fs::canonicalize(dir).map_err(error_at(dir))?;
+    for d in real.ancestors() {
+        let m = std::fs::symlink_metadata(d).map_err(error_at(d))?;
         if !m.is_dir() {
             return Err(format!("{} isn't a directory", d.display()));
         }
-        closed(d, &m, !first)?;
-        first = false;
-        p = d.parent();
+        closed(d, &m, d != real)?;
     }
     Ok(real)
 }
 
 /// The plain file NAME in DIR (never through a link), `closed`, opened.
 pub(crate) fn open_closed(dir: &Path, name: &str) -> Result<std::fs::File, String> {
+    // autorewritten
     use std::os::unix::fs::OpenOptionsExt;
     let p = dir.join(name);
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&p)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
-    let m = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+        .map_err(error_at(&p))?;
+    let m = f.metadata().map_err(error_at(&p))?;
     if !m.is_file() {
         return Err(format!("{} isn't a plain file", p.display()));
     }
@@ -125,30 +125,38 @@ pub(crate) fn open_closed(dir: &Path, name: &str) -> Result<std::fs::File, Strin
 /// `open_closed`'s file, read.
 fn read_closed(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut b = Vec::new();
+    let mut bytes = Vec::new();
     open_closed(dir, name)?
-        .read_to_end(&mut b)
-        .map_err(|e| format!("{}: {e}", dir.join(name).display()))?;
-    Ok(b)
+        .read_to_end(&mut bytes)
+        .map_err(error_at(&dir.join(name)))?;
+    Ok(bytes)
 }
 
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = if cfg!(any(
-    target_arch = "aarch64",
-    target_arch = "arm",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-)) {
-    0o100_000
-} else {
-    0o400_000
+// open(2)'s flags, by number: std has no names for them.
+
+/// Opening a link fails.  (These four architectures have a number of their
+/// own.)
+const O_NOFOLLOW: i32 = cfg_select! {
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ) => 0o100_000,
+    target_os = "linux" => 0o400_000,
+    // (macOS and the BSDs.)
+    _ => 0x100,
 };
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(not(target_os = "linux"))]
-const O_NOFOLLOW: i32 = 0x100;
-#[cfg(not(target_os = "linux"))]
-const O_NONBLOCK: i32 = 0x4;
+
+/// Opening a FIFO doesn't wait for its writer: it is then refused.
+const O_NONBLOCK: i32 = cfg_select! {
+    target_os = "linux" => 0o4000,
+    // (macOS and the BSDs.)
+    _ => 0x4,
+};
 
 /// The bundle's two programs a command starts, copied when their sums were
 /// checked (`open`).

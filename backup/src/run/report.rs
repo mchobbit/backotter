@@ -207,60 +207,362 @@ pub fn last_line(r: &Report, done: &Result<usize, Stop>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook::exec::{End, Stage};
+    use bko_holt::json::parse;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
-    fn row(p: &str, how: How) -> Capture {
-        Capture {
-            path: p.into(),
-            fstype: "ext4".into(),
-            how,
+    const EACH: &str = " (each its own moment; a btrfs's subvolumes one after another)";
+
+    /// A capture table of ROWS, each file system an ext4.
+    fn table(rows: &[(&str, How)]) -> Vec<Capture> {
+        rows.iter()
+            .map(|&(path, how)| Capture {
+                path: path.into(),
+                fstype: "ext4".into(),
+                how,
+            })
+            .collect()
+    }
+
+    /// A report on a snapshot with the ID now NOW, saved as FIRST.
+    fn saved(now: Option<&str>, first: Option<&str>) -> Report {
+        Report {
+            id: now.map(Into::into),
+            first_id: first.map(Into::into),
+            ..Report::default()
         }
     }
 
     #[test]
     fn capture_lines() {
-        let rows = [
-            row("/", How::Snapshot),
-            row("/home", How::Snapshot),
-            row("/srv", How::Quiescent),
-            row("/boot/efi", How::LiveUnchanged),
+        // autorewritten
+        use How::{Live, LiveUnchanged, Quiescent, Snapshot};
+        let cases: [(&[(&str, How)], String); 7] = [
+            (&[], "0 of 0 file systems captured at one moment".into()),
+            (
+                &[("/", Snapshot)],
+                format!("1 of 1 file system captured at one moment{EACH}"),
+            ),
+            (
+                &[("/", Quiescent), ("/home", Snapshot)],
+                format!("2 of 2 file systems captured at one moment{EACH}"),
+            ),
+            (
+                &[("/", Live)],
+                "0 of 1 file system captured at one moment; / was read live (files read at different moments)".into(),
+            ),
+            (
+                &[("/b", LiveUnchanged), ("/a", LiveUnchanged)],
+                "0 of 2 file systems captured at one moment; /b, /a were read live and did not change".into(),
+            ),
+            (
+                &[("/", Snapshot), ("/home", Snapshot), ("/srv", Quiescent), ("/boot/efi", LiveUnchanged)],
+                format!("3 of 4 file systems captured at one moment{EACH}; /boot/efi was read live and did not change"),
+            ),
+            // The unchanged come first, wherever they are in the table.
+            (
+                &[("/z", Live), ("/boot", LiveUnchanged), ("/", Snapshot), ("/a", Live)],
+                format!("1 of 4 file systems captured at one moment{EACH}; /boot was read live and did not change; /z, /a were read live (files read at different moments)"),
+            ),
         ];
-        assert_eq!(
-            capture_line(&rows),
-            "3 of 4 file systems captured at one moment (each its own moment; a btrfs's subvolumes one after another); /boot/efi was read live and did not change"
-        );
-        let rows = [row("/", How::Live), row("/boot", How::Live)];
-        assert_eq!(
-            capture_line(&rows),
-            "0 of 2 file systems captured at one moment; /, /boot were read live (files read at different moments)"
-        );
-        assert_eq!(
-            capture_line(&[]),
-            "0 of 0 file systems captured at one moment"
-        );
+        for (rows, want) in cases {
+            assert_eq!(capture_line(&table(rows)), want);
+        }
     }
 
     #[test]
-    fn documents() {
-        let mut r = Report {
-            first_id: Some("a".into()),
-            id: Some("b".into()),
-            checked: true,
-            partial: 2,
+    fn snapshots_are_named() {
+        // autorewritten
+        for (now, first, want) in [
+            (None, None, "no snapshot"),
+            (None, Some("a"), "snapshot a"),
+            (Some("b"), None, "snapshot b"),
+            (Some("a"), Some("a"), "snapshot a"),
+            (Some("b"), Some("a"), "snapshot b (saved as a)"),
+        ] {
+            let r = saved(now, first);
+            assert_eq!(r.snapshot_words(), want);
+            let doc = run_doc(&r, &Ok(0));
+            assert_eq!(doc.get_str("snapshot"), now);
+            assert_eq!(doc.get_str("first_id"), first);
+        }
+    }
+
+    #[test]
+    fn last_lines() {
+        // autorewritten
+        let real = Report {
+            capture: table(&[("/", How::Snapshot)]),
+            ..saved(Some("b"), Some("a"))
+        };
+        let dry = Report {
+            dry_run: true,
             ..Report::default()
         };
-        r.note("x");
-        r.note("x");
-        assert_eq!(r.said, ["x"]);
-        let v = run_doc(&r, &Ok(2));
-        assert_eq!(v.get_str("format"), Some("bko-backup-run"));
-        assert_eq!(v.get_u64("exit"), Some(5));
-        assert_eq!(v.get_str("code"), Some("partial"));
-        assert_eq!(v.get_str("snapshot"), Some("b"));
-        let v = run_doc(&r, &Err(Stop::new(Exit::Damaged, "damaged", "pack x\n")));
-        assert_eq!(v.get_u64("exit"), Some(6));
-        assert_eq!(v.get_str("text"), Some("pack x"));
-        assert_eq!(r.snapshot_words(), "snapshot b (saved as a)");
-        assert!(last_line(&r, &Ok(2)).contains("partial:2"));
-        assert!(last_line(&r, &Err(Stop::new(Exit::Damaged, "d", "p"))).contains("check --repair"));
+        let captured = format!("1 of 1 file system captured at one moment{EACH}");
+        let stop = |exit, text: &str| Err(Stop::new(exit, "code", text));
+        for (r, done, want) in [
+            (
+                &real,
+                Ok(0),
+                format!("checked: snapshot b (saved as a); {captured}"),
+            ),
+            (
+                &real,
+                Ok(1),
+                format!("checked but PARTIAL: snapshot b (saved as a), tagged partial:1: 1 entry couldn't be read and are listed in the log; {captured}"),
+            ),
+            (
+                &real,
+                Ok(2),
+                format!("checked but PARTIAL: snapshot b (saved as a), tagged partial:2: 2 entries couldn't be read and are listed in the log; {captured}"),
+            ),
+            (
+                &dry,
+                Ok(0),
+                "dry run: every check passed; nothing was written".into(),
+            ),
+            (
+                &dry,
+                Ok(3),
+                "checked but PARTIAL: no snapshot, tagged partial:3: 3 entries couldn't be read and are listed in the log; 0 of 0 file systems captured at one moment".into(),
+            ),
+            (
+                &real,
+                stop(Exit::Damaged, "pack x\n"),
+                "repository damaged: pack x\n (runs stop until `bko-backup check --repair`)".into(),
+            ),
+            (&real, stop(Exit::Failed, "no room\n"), "no room\n".into()),
+            (&dry, stop(Exit::Refused, ""), String::new()),
+        ] {
+            assert_eq!(last_line(r, &done), want, "{done:?}");
+        }
+    }
+
+    /// Checks R's document for DONE: MEMBERS (JSON) after the header, in
+    /// that order.
+    fn check_doc(r: &Report, done: &Result<usize, Stop>, members: &str) {
+        // autorewritten
+        let doc = run_doc(r, done);
+        let want = format!(
+            r#"{{"format": "bko-backup-run", "schema": {}, "version": "{}", "generated": "{}", {members}}}"#,
+            crate::api::SCHEMA,
+            crate::api::VERSION,
+            doc.get_str("generated").unwrap(),
+        );
+        // As `{:?}` shows them: `==` takes an Int for a UInt.
+        assert_eq!(format!("{doc:?}"), format!("{:?}", parse(&want).unwrap()));
+    }
+
+    #[test]
+    fn whole_documents() {
+        // autorewritten
+        check_doc(
+            &Report::default(),
+            &Ok(0),
+            r#""exit": 0, "code": "checked", "text": "", "dry_run": false,
+               "snapshot": null, "first_id": null, "checked": false,
+               "partial": 0, "unreadable": [], "capture": [],
+               "capture_line": "0 of 0 file systems captured at one moment",
+               "said": [], "hooks": [], "stick": null, "log": null"#,
+        );
+        let full = Report {
+            said: vec!["two\nlines".into(), String::new()],
+            capture: table(&[("/", How::Live), ("/é \"q\"", How::LiveUnchanged)]),
+            checked: true,
+            partial: usize::MAX,
+            unreadable: vec!["/x: denied".into(), "/x: denied".into()],
+            log: Some(OsStr::from_bytes(b"/var/log/run \xff").into()),
+            dry_run: true,
+            hooks: vec![
+                Ran {
+                    name: "pg".into(),
+                    stage: Stage::Pre,
+                    pending: true,
+                    end: End::Exit(1),
+                    secs: 3,
+                    tail: vec!["not in the document".into()],
+                },
+                Ran {
+                    name: "db".into(),
+                    stage: Stage::Post,
+                    pending: false,
+                    end: End::Exit(0),
+                    secs: 0,
+                    tail: Vec::new(),
+                },
+            ],
+            stick: Some(Obj::new().set("wrote", true).build()),
+            ..saved(Some("b"), Some("a"))
+        };
+        // `partial` is the report's own count, whatever DONE says.
+        let members = |ended: &str| {
+            format!(
+                r#"{ended}, "dry_run": true,
+                   "snapshot": "b", "first_id": "a", "checked": true,
+                   "partial": {}, "unreadable": ["/x: denied", "/x: denied"],
+                   "capture": [
+                       {{"path": "/", "fstype": "ext4", "how": "live"}},
+                       {{"path": "/é \"q\"", "fstype": "ext4", "how": "live-unchanged"}}],
+                   "capture_line": "0 of 2 file systems captured at one moment; /é \"q\" was read live and did not change; / was read live (files read at different moments)",
+                   "said": ["two\nlines", ""],
+                   "hooks": [
+                       {{"name": "pg", "stage": "pre", "pending": true,
+                         "ok": false, "end": "exited 1", "seconds": 3}},
+                       {{"name": "db", "stage": "post", "pending": false,
+                         "ok": true, "end": "exited 0", "seconds": 0}}],
+                   "stick": {{"wrote": true}}, "log": "/var/log/run \ufffd""#,
+                usize::MAX
+            )
+        };
+        let partial = r#""exit": 5, "code": "partial", "text": """#;
+        check_doc(&full, &Ok(1), &members(partial));
+        // Only the line ends that close the text go.
+        let stop = Stop::new(Exit::Damaged, "damaged", "\n pack x\r\npack y \r\n\n");
+        let damaged = r#""exit": 6, "code": "damaged", "text": "\n pack x\r\npack y \r""#;
+        check_doc(&full, &Err(stop), &members(damaged));
+    }
+
+    #[test]
+    fn at_most_100_unreadable_are_listed() {
+        // autorewritten
+        for (there, listed) in [(99, 99), (100, 100), (101, 100), (250, 100)] {
+            let names: Vec<String> = (0..there).map(|i| format!("/f{i}")).collect();
+            let r = Report {
+                partial: there,
+                unreadable: names.clone(),
+                ..Report::default()
+            };
+            let doc = run_doc(&r, &Ok(there));
+            let want = Value::from(names[..listed].to_vec());
+            assert_eq!(doc.get("unreadable"), Some(&want));
+            assert_eq!(doc.get_u64("partial"), u64::try_from(there).ok());
+        }
+    }
+
+    /// Every write of `say` and `note`, in order: a test starts itself again
+    /// as a child that writes to a datagram socket, which keeps each write
+    /// apart.  Linux only: elsewhere a full socket may refuse a write rather
+    /// than wait.
+    #[cfg(target_os = "linux")]
+    mod writes {
+        use super::*;
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::unix::net::UnixDatagram;
+        use std::process::{Command, Stdio};
+
+        /// Set in the child.
+        const CHILD: &str = "BKO_BACKUP_TEST_REPORT_CHILD";
+
+        /// What the child does: its standard input is the socket, to log to.
+        fn child() {
+            // autorewritten
+            let mut r = Report::default();
+            assert!(r.log_file().is_none());
+            r.say("no log yet\nnor now");
+            let socket = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+            let dir = PathBuf::from(OsStr::from_bytes(b"/logs/\xff"));
+            r.log_to(socket.into(), dir.clone());
+            assert_eq!(r.log, Some(dir));
+            r.say("");
+            r.say("one\n\n  two \r\nthree\rstill {three}\r");
+            assert!(r.said.is_empty());
+            // A dry run is logged as any other.
+            r.dry_run = true;
+            r.note("kept");
+            r.note(String::from("a\nb\n"));
+            r.note("kept");
+            r.note("");
+            assert_eq!(r.said, ["kept", "a\nb\n", ""]);
+            let mut hook = r.log_file().unwrap();
+            hook.write_all(b"a hook's\n").unwrap();
+            // Open for reading only: each write to it fails.
+            let unwritable = File::open(std::env::current_exe().unwrap()).unwrap();
+            r.log_to(unwritable, "/logs/2".into());
+            assert_eq!(r.log, Some("/logs/2".into()));
+            r.note("not logged\nnor this");
+            assert_eq!(r.said.len(), 4);
+        }
+
+        /// The child's writes to the socket: its log, and its standard error
+        /// too unless that is STDERR.
+        fn writes_of_child(stderr: Option<Stdio>) -> Vec<String> {
+            // autorewritten
+            let (ours, theirs) = UnixDatagram::pair().unwrap();
+            let socket = || Stdio::from(OwnedFd::from(theirs.try_clone().unwrap()));
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let name = format!("{module}::each_line_is_one_write");
+            let mut running = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads", "1"])
+                .env(CHILD, "1")
+                .env("SOURCE_DATE_EPOCH", "86400")
+                .stdin(socket())
+                .stdout(Stdio::null())
+                .stderr(stderr.unwrap_or_else(socket))
+                .spawn()
+                .unwrap();
+            // An empty datagram, sent once the child has ended, is the end.
+            let ended = std::thread::spawn(move || {
+                let status = running.wait();
+                let _ = theirs.send(b"");
+                status.unwrap()
+            });
+            let mut writes = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                match ours.recv(&mut buf).unwrap() {
+                    0 => break,
+                    n => writes.push(String::from_utf8_lossy(&buf[..n]).into_owned()),
+                }
+            }
+            // A child that sent the empty one itself can't wait for a reader.
+            drop(ours);
+            assert!(ended.join().unwrap().success(), "{writes:#?}");
+            assert!(!writes.is_empty(), "is `name` still the test's name?");
+            writes
+        }
+
+        #[test]
+        fn each_line_is_one_write() {
+            // autorewritten
+            if std::env::var_os(CHILD).is_some() {
+                child();
+                return;
+            }
+            let mut both = vec![
+                "bko-backup: no log yet\n".to_string(),
+                "bko-backup: nor now\n".into(),
+            ];
+            let mut log = Vec::new();
+            for l in [
+                "one",
+                "",
+                "  two ",
+                "three\rstill {three}\r",
+                "kept",
+                "a",
+                "b",
+                "kept",
+            ] {
+                let logged = format!("1970-01-02T00:00:00Z {l}\n");
+                both.extend([format!("bko-backup: {l}\n"), logged.clone()]);
+                log.push(logged);
+            }
+            both.extend(
+                [
+                    "a hook's\n",
+                    "bko-backup: not logged\n",
+                    "bko-backup: nor this\n",
+                ]
+                .map(String::from),
+            );
+            log.push("a hook's\n".into());
+            assert_eq!(writes_of_child(None), both);
+            // With nobody left to read standard error, the log has it all.
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            assert_eq!(writes_of_child(Some(writer.into())), log);
+        }
     }
 }

@@ -391,7 +391,7 @@ mod tests {
             ("7", 7, 0),
             ("7.0000000019", 7, 1),
             ("7.99999999999999999999999999", 7, 999_999_999),
-            ("007.05", 7, 50_000_000),
+            ("0000000000000000000000007.05", 7, 50_000_000),
             // An i64's limits, but for its lowest.
             ("9223372036854775807.0", i64::MAX, 0),
             ("-9223372036854775807.0", -i64::MAX, 0),
@@ -401,13 +401,15 @@ mod tests {
         }
         // Among the shapes, the neighbours of 0 and 9.
         let shapes = [
-            "", "-", ".", ".5", "-.5", "7.", "7.x", "7.-5", "7.5.5", "x", "7x", "1e9", "+7", "--7",
-            " 7", "7 ", "7/", "7:", "7./", "7.:",
+            "", "-", ".", ".5", "-.5", "7.", "7.x", "7.-5", "7.5.5", "7,5", "x", "7x", "1e9", "+7",
+            "--7", " 7", "7 ", "7/", "7:", "7./", "7.:",
         ];
         let long = [
             "7.000000000x",
+            "7.00000000001x",
             "9223372036854775808",
             "-9223372036854775808",
+            "99999999999999999990",
             "99999999999999999999",
         ];
         for bad in shapes.into_iter().chain(long) {
@@ -422,10 +424,21 @@ mod tests {
             split(b"12.3400000000\t/t/a\tb\nc"),
             Some((12, 340_000_000, &b"/t/a\tb\nc"[..]))
         );
-        // A path's bytes as they are, UTF-8 or not, and a trailing tab kept.
-        assert_eq!(split(b"1.0\t/t/\xff\t"), Some((1, 0, &b"/t/\xff\t"[..])));
-        assert_eq!(split(b"1.0\t\t"), Some((1, 0, &b"\t"[..])));
-        for bad in [&b""[..], b"1.0", b"1.0\t", b"\t/t", b"x\t/t", b"1.0 /t"] {
+        // A path's bytes as they are, whatever they are.
+        for path in [&b"/t/\xff\t"[..], b"\t", b"/t/d/", b"/t/../f", b"/t/a\0b"] {
+            let record = [b"1.0\t", path].concat();
+            let (at, p) = parse_record(&record).unwrap();
+            assert_eq!((at.sec, at.nsec, p.as_os_str().as_bytes()), (1, 0, path));
+        }
+        for bad in [
+            &b""[..],
+            b"1.0",
+            b"1.0\t",
+            b"\t/t",
+            b"x\t/t",
+            b"1.0 /t",
+            b" 5.0\t/t",
+        ] {
             assert_eq!(split(bad), None, "{}", bad.escape_ascii());
         }
     }
@@ -491,7 +504,11 @@ mod tests {
     fn immutable_and_append_only_unflagged_and_flagged_again() {
         let mut t = Tally::default();
         // Immutable with extents (0x80000), append-only, and both.
-        for (had, off) in [(0x80010, 0x80000), (0x20, 0), (0x31, 1)] {
+        for (had, off) in [
+            (0x80010, 0x80000),
+            (0x20, 0),
+            (0x8000_0031, 0x8000_0001_u32),
+        ] {
             let answers = [REFUSED, Ok(Some(had)), DONE, DONE, DONE];
             assert_eq!(
                 calls(Some(Kind::FileOrDir), &answers, &mut t),
@@ -518,22 +535,27 @@ mod tests {
         const FILE: Kind = Kind::FileOrDir;
         const RO: &str = r"/\x5c: Read-only file system (os error 30)";
         const DENIED: &str = r"/\x5c: Permission denied (os error 13)";
+        const NONE: &str = r"/\x5c: No such file or directory (os error 2)";
         const NOT_PERMITTED: &str = r"/\x5c: Operation not permitted (os error 1)";
         const UNREAD: &str = r"/\x5c: Operation not permitted (os error 1) (and its flags not read: Permission denied (os error 13))";
         const STAYED: &str = r"/\x5c: Operation not permitted (os error 1) (it is i a, and that wasn't taken off: Read-only file system (os error 30))";
         const ATIME: &str = r"/\x5c: Read-only file system (os error 30) (with its i taken off)";
         const FLAGS: &str =
             r"/\x5c: its flags (i) NOT put back after its atime: Permission denied (os error 13)";
+        const ATIME_A: &str = r"/\x5c: Read-only file system (os error 30) (with its a taken off)";
+        const FLAGS_A: &str =
+            r"/\x5c: its flags (a) NOT put back after its atime: Permission denied (os error 13)";
         let had = |flags| Ok(Some(flags));
         let i = had(0x11);
         let set = "kind, atime";
         let read = "kind, atime, flags";
         let off = "kind, atime, flags, set 0x0";
         let all = "kind, atime, flags, set 0x1, atime, set 0x11";
-        let cases: [(Kind, &[Answer], &str, &[&str]); 12] = [
+        let cases: [(Kind, &[Answer], &str, &[&str]); 13] = [
             // Not EPERM, or not a file or directory: its flags aren't read.
             (FILE, &[EROFS], set, &[RO]),
             (FILE, &[EACCES], set, &[DENIED]),
+            (FILE, &[Err(2)], set, &[NONE]),
             (Kind::Symlink, &[REFUSED], set, &[NOT_PERMITTED]),
             (Kind::Special, &[REFUSED], set, &[NOT_PERMITTED]),
             // No flags kept, none set, and all but the two that restrict.
@@ -546,9 +568,9 @@ mod tests {
             (FILE, &[REFUSED, i, DONE, DONE, EACCES], all, &[FLAGS]),
             (
                 FILE,
-                &[REFUSED, i, DONE, EROFS, EACCES],
-                all,
-                &[ATIME, FLAGS],
+                &[REFUSED, had(0x20), DONE, EROFS, EACCES],
+                "kind, atime, flags, set 0x0, atime, set 0x20",
+                &[ATIME_A, FLAGS_A],
             ),
         ];
         let mut t = Tally::default();
@@ -608,16 +630,22 @@ mod tests {
             answers: &[],
             log: &log,
         };
-        let input = b"\0junk\0\0-2.5\t/a\0x\t/t\xff\n\0-2.5\t\0-2.5\t/b";
-        let t = put_back(&input[..], &mut sys).unwrap();
+        let long = "y".repeat(5000);
+        let input = [
+            b"\0x\0\0-2.5\t/a\0x\t/t\xff\n\0-2.5\t\0",
+            long.as_bytes(),
+            b"\0-2.5\t/b",
+        ];
+        let t = put_back(&input.concat()[..], &mut sys).unwrap();
         assert_eq!(log.take(), ["kind /a", "kind /b"]);
         assert_eq!((t.back, t.unflagged, t.gone), (0, 0, 2));
         assert_eq!(
             t.failed,
             [
-                r"not a record of find's %A@\t%p: junk",
+                r"not a record of find's %A@\t%p: x",
                 r"not a record of find's %A@\t%p: x\x09/t\xff\x0a",
                 r"not a record of find's %A@\t%p: -2.5\x09",
+                &format!(r"not a record of find's %A@\t%p: {long}"),
             ]
         );
     }
@@ -637,27 +665,29 @@ mod tests {
         use std::time::{Duration, SystemTime};
         let tree = crate::testutil::Tree::hidden("atimes-back");
         tree.file("/f", "f").dir("/d");
-        tree.symlink("/l", "f").symlink("/dangling", "none");
+        let path = |p| tree.root().join(std::ffi::OsStr::from_bytes(p));
+        std::os::unix::fs::symlink("f", path(b"l")).unwrap();
+        std::os::unix::fs::symlink("none", path(b"dangling \xff")).unwrap();
         // An mtime of the past, lest one set to now pass for one kept.
         let past = SystemTime::UNIX_EPOCH + Duration::new(1_100_000_000, 500);
         for p in ["/f", "/d"] {
             let f = std::fs::File::open(tree.p(p)).unwrap();
             f.set_modified(past).unwrap();
         }
-        let set = [
-            ("/f", "1000000000.1234567890", (1_000_000_000, 123_456_789)),
-            ("/d", "-2.5000000000", (-2, 500_000_000)),
-            ("/l", "1234567890.0000000010", (1_234_567_890, 1)),
-            ("/dangling", "5.0000000000", (5, 0)),
+        let set: [(&[u8], &str, (i64, i64)); 4] = [
+            (b"f", "1000000000.1234567890", (1_000_000_000, 123_456_789)),
+            (b"d", "-2.5000000000", (-2, 500_000_000)),
+            (b"l", "1234567890.0000000010", (1_234_567_890, 1)),
+            (b"dangling \xff", "5.0000000000", (5, 0)),
         ];
-        let meta = |p| std::fs::symlink_metadata(tree.p(p)).unwrap();
+        let meta = |p| std::fs::symlink_metadata(path(p)).unwrap();
         let mtimes = || set.map(|(p, ..)| (meta(p).mtime(), meta(p).mtime_nsec()));
         let before = mtimes();
         let record = |p, atime: &str| {
-            let p = tree.p(p);
+            let p = path(p);
             [atime.as_bytes(), b"\t", p.as_os_str().as_bytes(), b"\0"].concat()
         };
-        let mut input = record("/gone", "5.0");
+        let mut input = record(b"gone", "5.0");
         for (p, atime, _) in set {
             input.extend(record(p, atime));
         }
@@ -666,7 +696,8 @@ mod tests {
         assert_eq!((t.back, t.unflagged, t.gone), (4, 0, 1));
         // After all the sets, so the link's left f's as its record's.
         for (p, _, atime) in set {
-            assert_eq!((meta(p).atime(), meta(p).atime_nsec()), atime, "{p}");
+            let p = meta(p);
+            assert_eq!((p.atime(), p.atime_nsec()), atime);
         }
         assert_eq!(mtimes(), before);
     }
@@ -713,13 +744,15 @@ mod tests {
     }
 
     /// `Real`'s flags are those of the file or directory at the path: nodump,
-    /// which takes no root, as `Kernel` sets and reads it.  Not where the file
-    /// system keeps no flags, or not this one.
+    /// which takes no root, as `Kernel` sets and reads it.  Those that can't be
+    /// set fail as `Kernel`'s do: immutable without root, and the top bit where
+    /// the file system refuses it.  Not where that keeps no flags, or not nodump.
     #[test]
     #[cfg(target_os = "linux")]
     fn the_kernels_flags() {
-        use super::super::unflag::{Flags as _, Kernel};
+        use super::super::unflag::{Flags as _, IMMUTABLE, Kernel};
         use super::Real;
+        use std::os::unix::fs::MetadataExt;
         const NODUMP: u32 = 0x40;
         let tree = crate::testutil::Tree::new("atimes-back-flags");
         tree.file("/f", "f").dir("/d");
@@ -732,6 +765,13 @@ mod tests {
                 continue;
             }
             assert_eq!(Real.flags(&p).unwrap(), Kernel.get(&f).unwrap());
+            let errno = |set: io::Result<()>| set.err().map(|e| e.raw_os_error());
+            let root = f.metadata().unwrap().uid() == 0;
+            for more in [if root { 0 } else { IMMUTABLE }, 0x8000_0000] {
+                let flags = had | more;
+                let kernels = errno(Kernel.set(&f, flags));
+                assert_eq!(errno(Real.set_flags(&p, flags)), kernels, "{more:#x}");
+            }
             Real.set_flags(&p, had).unwrap();
             assert_eq!(Kernel.get(&f).unwrap(), Some(had));
         }
@@ -742,12 +782,12 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn main_prints_and_exits() {
         use std::fs::File;
-        // Set for the processes this starts: main's arguments there.
+        // Set for the processes this starts: main's arguments there, a line each.
         const CHILD: &str = "BKO_HOLT_TEST_ATIMES_BACK_MAIN";
         // Before it, the test harness's own.
         const MARK: &str = "=== atimes-back main ===\n";
         if let Ok(args) = std::env::var(CHILD) {
-            let args: Vec<String> = args.split_whitespace().map(String::from).collect();
+            let args: Vec<String> = args.lines().map(String::from).collect();
             print!("{MARK}");
             eprint!("{MARK}");
             std::process::exit(super::main(&args).into());
@@ -774,10 +814,10 @@ mod tests {
         // Standard input a directory, which can't be read.
         let usage = "usage: ... | bko-holt atimes-back  (comm -z -23's records of find -printf '%A@\\t%p\\0', on stdin)\n";
         let unread = "bko-holt atimes-back: stdin: Is a directory (os error 21)\n";
-        for (args, status, stderr) in [("-h", 2, usage), ("", 1, unread)] {
+        for (args, status, stderr) in [("-h", 2, usage), ("\n", 2, usage), ("", 1, unread)] {
             let o = child(args, "/").output().unwrap();
-            assert_eq!(o.status.code(), Some(status), "{args}");
-            assert_eq!([own(o.stdout), own(o.stderr)], ["", stderr], "{args}");
+            assert_eq!(o.status.code(), Some(status), "{args:?}");
+            assert_eq!([own(o.stdout), own(o.stderr)], ["", stderr], "{args:?}");
         }
 
         // Twenty failures are shown, and the rest counted.

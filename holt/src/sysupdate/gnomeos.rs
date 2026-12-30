@@ -444,94 +444,106 @@ fn uki_json(u: &UkiFile, slots: &[Slot<'_>], booted: Option<&str>, told: &mut To
         .build()
 }
 
-/// Partitions sysupdate is writing, or wrote and hasn't made current.
+/// The partitions sysupdate is writing, or has written and not made current.
 fn pending(parts: &[Part], told: &mut Told) -> Vec<Value> {
-    parts
-        .iter()
-        .filter_map(|p| {
-            PARTIAL_PENDING
-                .iter()
-                .find(|(g, _)| *g == p.type_guid)
-                .map(|(_, what)| (p, *what))
-        })
-        .map(|(p, what)| {
-            told.refusals.push(format!("GNOME OS: {} ({}) has sysupdate's {what} type: an update is under way or was interrupted; let it finish (updatectl update) or reboot, and dump again", p.device, p.partlabel));
+    // autorewritten
+    let mut pending = Vec::new();
+    for p in parts {
+        let known = PARTIAL_PENDING
+            .iter()
+            .find(|(guid, _)| *guid == p.type_guid);
+        let Some((_, state)) = known else { continue };
+        told.refusals.push(format!(
+            "GNOME OS: {} ({}) has sysupdate's {state} type: \
+             an update is under way or was interrupted; \
+             let it finish (updatectl update) or reboot, and dump again",
+            p.device, p.partlabel
+        ));
+        pending.push(
             Obj::new()
                 .set("device", p.device.as_str())
                 .set("partlabel", p.partlabel.as_str())
                 .set("type", p.type_guid.as_str())
-                .set("state", what)
-                .build()
-        })
-        .collect()
+                .set("state", *state)
+                .build(),
+        );
+    }
+    pending
 }
 
-/// The process ids whose program is systemd-sysupdate (not
-/// systemd-sysupdated, the idle D-Bus service: by argv[0], since comm cuts
-/// both to 15 characters).
-fn sysupdate_jobs(sys: &Sys) -> Vec<String> {
-    sys.list("/proc")
-        .into_iter()
-        .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-        .filter(|p| {
-            sys.read(&format!("/proc/{p}/cmdline")).is_some_and(|c| {
-                let argv0 = c.split('\0').next().unwrap_or("");
-                argv0.rsplit('/').next() == Some("systemd-sysupdate")
-            })
-        })
-        .collect()
+/// Whether process PID is systemd-sysupdate, and not systemd-sysupdated, the
+/// idle D-Bus service.  Told by argv[0], as comm cuts both names to the same
+/// 15 characters.
+fn is_sysupdate(sys: &Sys, pid: &str) -> bool {
+    let cmdline = sys.read(&format!("/proc/{pid}/cmdline"));
+    let argv0 = cmdline.as_deref().and_then(|c| c.split('\0').next());
+    argv0.and_then(|a| a.rsplit('/').next()) == Some("systemd-sysupdate")
 }
 
-/// An update that runs now.
+/// Refuses while systemd-sysupdate runs.
 fn running(sys: &Sys, told: &mut Told) {
-    let jobs = sysupdate_jobs(sys);
-    if !jobs.is_empty() {
-        told.refusals.push(format!("GNOME OS: systemd-sysupdate is running (pid {}): an update is under way; let it finish and dump again", jobs.join(", ")));
-    }
-}
-
-/// An active systemd-homed home: a LUKS image on a loop device.
-fn open_homes(loops: &[Value], told: &mut Told) {
-    for l in loops {
-        if let Some(b) =
-            s(l, "backing_file").filter(|b| b.trim_end_matches(" (deleted)").ends_with(".home"))
-        {
-            told.refusals.push(format!("GNOME OS: {} is an active systemd-homed home ({}, on {}): bko-holt v1 doesn't back one up while it's open; log the user out, or `homectl deactivate`, and dump again", b, s(l, "name").unwrap_or(""), b));
-        }
-    }
-}
-
-/// The partitions of DISKS (name, its JSON, its disk's name).
-fn partitions(disks: &[Value]) -> Vec<(&Value, &str)> {
-    disks
-        .iter()
-        .flat_map(|d| {
-            let disk = s(d, "name").unwrap_or("");
-            d.get("partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(move |p| (p, disk))
-        })
-        .collect()
-}
-
-/// One GNOME OS disk only.
-fn os_disk<'a>(parts: &[(&'a Value, &'a str)], told: &mut Told) -> Option<&'a str> {
-    let mut os_disks: Vec<&str> = parts
-        .iter()
-        .filter(|(p, _)| s(p, "partlabel").is_some_and(|l| l.starts_with("gnomeos_usr")))
-        .map(|(_, d)| *d)
-        .collect();
-    os_disks.sort_unstable();
-    os_disks.dedup();
-    if os_disks.len() > 1 {
+    // autorewritten
+    let mut pids = sys.list("/proc");
+    pids.retain(|name| name.bytes().all(|c| c.is_ascii_digit()) && is_sysupdate(sys, name));
+    if !pids.is_empty() {
         told.refusals.push(format!(
-            "GNOME OS: {} each hold GNOME OS's usr slots: bko-holt v1 supports one GNOME OS disk",
-            os_disks.join(" and ")
+            "GNOME OS: systemd-sysupdate is running (pid {}): \
+             an update is under way; let it finish and dump again",
+            pids.join(", ")
         ));
     }
-    os_disks.first().copied()
+}
+
+/// Refuses each active systemd-homed home: a LUKS image, `NAME.home`, on a
+/// loop device.
+fn open_homes(loops: &[Value], told: &mut Told) {
+    // autorewritten
+    for l in loops {
+        let Some(file) = s(l, "backing_file") else {
+            continue;
+        };
+        // The kernel adds " (deleted)" to the path of a file that is gone.
+        let path = file.trim_end_matches(" (deleted)");
+        if path.strip_suffix(".home").is_none() {
+            continue;
+        }
+        let device = s(l, "name").unwrap_or("");
+        told.refusals.push(format!(
+            "GNOME OS: {file} is an active systemd-homed home ({device}, on {file}): \
+             bko-holt v1 doesn't back one up while it's open; \
+             log the user out, or `homectl deactivate`, and dump again"
+        ));
+    }
+}
+
+/// The partitions of DISKS, each with its disk's name.
+fn partitions(disks: &[Value]) -> Vec<(&Value, &str)> {
+    let of_disk = |d| {
+        let disk = s(d, "name").unwrap_or("");
+        d.arr_at(&["partitions"]).iter().map(move |p| (p, disk))
+    };
+    disks.iter().flat_map(of_disk).collect()
+}
+
+/// The disk that has GNOME OS's usr slots, the first by name; a second one
+/// is refused.
+fn os_disk<'a>(parts: &[(&'a Value, &'a str)], told: &mut Told) -> Option<&'a str> {
+    // autorewritten
+    let mut disks: Vec<&str> = parts
+        .iter()
+        .filter(|(p, _)| s(p, "partlabel").is_some_and(|l| l.starts_with("gnomeos_usr")))
+        .map(|(_, disk)| *disk)
+        .collect();
+    disks.sort_unstable();
+    disks.dedup();
+    if disks.len() > 1 {
+        told.refusals.push(format!(
+            "GNOME OS: {} each hold GNOME OS's usr slots: \
+             bko-holt v1 supports one GNOME OS disk",
+            disks.join(" and ")
+        ));
+    }
+    disks.first().copied()
 }
 
 /// The root: GPT name `root`, btrfs, LUKS2 where there's a TPM2.

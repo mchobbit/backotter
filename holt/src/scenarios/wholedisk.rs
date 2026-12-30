@@ -527,6 +527,116 @@ fn checked(v: &Value, on: &[u8], args: &[&str]) -> (Vec<String>, Vec<String>) {
     (refused.collect(), cmds.collect())
 }
 
+/// The Linux dump NAME, a disk "extra" added to it that load can't make the
+/// table of, mounted at AT, by a line of fstab with OPTIONS.
+fn with_empty_mbr_at(name: &str, at: &str, options: &str) -> Value {
+    let mut v = super::corpus_dump(name);
+    let extra = r#"{"name": "extra", "kind": "disk", "size_bytes": 68719476736, "logical_sector_size": 512, "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1234abcd"}, "boot_code": {"kind": "none"}, "content": null, "partitions": []}"#;
+    let mount = format!(
+        r#"{{"target": "{at}", "path": "{at}", "source": "/dev/extra", "device": "extra", "fstype": "ext4", "options": "rw", "root": "/"}}"#
+    );
+    let line = format!(
+        r#"{{"spec": "/dev/extra", "file": "{at}", "type": "ext4", "options": "{options}", "freq": 0, "passno": 2, "resolves_to": "extra"}}"#
+    );
+    for (list, x) in [
+        ("disks", extra),
+        ("mounts", &mount),
+        ("backup_sources", &mount),
+        ("fstab", &line),
+    ] {
+        // (An older dump has no backup_sources.)
+        if let Some(l) = v.at_mut(&["storage", list]).and_then(Value::as_array_mut) {
+            l.push(parse(x).unwrap());
+        }
+    }
+    v
+}
+
+/// A disk that the initrd of NixOS or Guix System mounts by what was built
+/// into it can be left out, and its files come back like any other's; dump's
+/// warning, load's refusal and the note all say what the system needs before
+/// it starts without that disk.  Elsewhere they say what they did.
+#[test]
+fn a_disk_that_a_store_systems_initrd_mounts() {
+    const NIXOS: &str = "; without that disk the restored NixOS won't start by itself until its configuration is changed (with the old disk still attached it does), as its initrd mounts AT by what was built into it: start a NixOS installer, mount the restored system on /mnt, take the disk out of its configuration inside `nixos-enter`, and run `nixos-rebuild boot` there; editing /etc/fstab doesn't help, as NixOS makes it anew";
+    const GUIX: &str = "; without that disk the restored Guix System won't start by itself until its configuration is changed (with the old disk still attached it does), as its initrd mounts AT by what was built into it: start a Guix System installer, mount the restored system on /mnt, go into it with `chroot` (its manual's \"Chrooting into an existing system\"), take the disk out of its configuration, and run `guix system reconfigure` on that there; editing /etc/fstab doesn't help, as Guix System makes it anew";
+    const BY_FSTAB: &str = "; the restored fstab's lines for it stay, if it has any: take them out, or give them nofail, before booting without that disk";
+    let (plain, early) = ("defaults", "x-initrd.mount,noatime");
+    for (name, at, options, start) in [
+        ("nixos2605", "/nix/store", early, Some(NIXOS)),
+        // The store without fstab saying it.
+        ("nixos2605", "/nix/store", plain, Some(NIXOS)),
+        ("nixos2605", "/var/lib", early, Some(NIXOS)),
+        ("nixos2605", "/var/lib/nixos", early, Some(NIXOS)),
+        ("nixos2605", "/var/log", early, Some(NIXOS)),
+        ("nixos2605", "/srv", plain, None),
+        ("nixos2605", "/gnu/store", plain, None),
+        ("guix15", "/gnu/store", plain, Some(GUIX)),
+        ("guix15", "/var/lib", plain, None),
+        // Nix as another system's package manager.
+        ("debian13", "/nix/store", plain, None),
+        ("debian13", "/data", early, None),
+        ("debian13", "/var/lib", plain, None),
+        ("arch", "/var/lib/pacman", plain, None),
+        ("gentoo", "/var/db/pkg", plain, None),
+    ] {
+        let v = with_empty_mbr_at(name, at, options);
+        let start = start.map(|s| s.replace("AT", at));
+        let start = start.as_deref();
+        let l = Layout::from_json(v.clone()).unwrap();
+        let left = l.leave_out_disks(&["extra".to_string()]);
+        assert_eq!(left.problems, [""; 0], "{name} {at}");
+        let above = format!(
+            "; it was mounted at {at}, or is by fstab: what the backup has under {at} is restored into the filesystem above, which needs the room for it{}",
+            start.unwrap_or(BY_FSTAB)
+        );
+        assert_eq!(left.notes.len(), 1, "{name} {at}");
+        assert!(
+            left.notes[0].ends_with(&format!(" gets no target and isn't made{above}")),
+            "{name} {at}: {:?}",
+            left.notes
+        );
+
+        // The plan without the option.
+        let (p, _) = checked(&v, &[], &[]);
+        let way = format!(
+            "give load --leave-out-disk extra to restore without that disk (what the backup has under {at} is then restored into the filesystem above){}; bko-rescue and",
+            start.unwrap_or_default()
+        );
+        assert!(p.len() == 1 && p[0].contains(&way), "{name} {at}: {p:?}");
+
+        let w = crate::load::unrecognised::dump_warnings(&v);
+        let said = w.iter().map(|(w, _)| w);
+        let said = said.filter(|w| w.starts_with("extra: its table")).last();
+        let said = said.unwrap();
+        let end = format!(
+            "(--exclude-disk extra leaves it out){}",
+            start.unwrap_or_default()
+        );
+        // (An older dump's has more after it.)
+        assert!(
+            said.contains(&end) && said.contains("won't start") == start.is_some(),
+            "{name} {at}: {said}"
+        );
+
+        // Allowed: no problem, and no command is another for it.
+        let without = super::corpus_dump(name);
+        assert_eq!(planned(&left.layout.v).problems, [""; 0], "{name} {at}");
+        let (_, cmds) = checked(&left.layout.v, &[], &[]);
+        let without = checked(&without, &[], &[]).1;
+        let more: Vec<&String> = cmds.iter().filter(|c| !without.contains(c)).collect();
+        let less: Vec<&String> = without.iter().filter(|c| !cmds.contains(c)).collect();
+        assert!(
+            more.is_empty() && less.is_empty(),
+            "{name} {at}: {more:#?} {less:#?}"
+        );
+        assert_eq!(
+            crate::load::unmakeable::leave_out(&l, "extra"),
+            Some(Ok(above))
+        );
+    }
+}
+
 /// An extended partition on another system's disk, which `write-table`
 /// refuses once the disks before it are wiped (found with QA 28): the dump
 /// warns, the plan refuses, and a disk the system doesn't need can be left

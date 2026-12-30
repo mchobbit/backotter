@@ -9,24 +9,24 @@ use crate::json::{Obj, Value};
 use crate::mounts;
 use crate::probe::{self, Content};
 use crate::sys::Sys;
-
 /// `DragonFly`'s diskinfo: "/dev/vbd0  blksize=512  offset=0x0  size=0x400000000 ...":
 /// (sector size, bytes).
 pub fn parse_diskinfo(text: &str) -> Option<(u64, u64)> {
-    let mut bs = None;
+    // autorewritten
+    let mut sector = None;
     let mut size = None;
-    for w in text.split_whitespace() {
-        if let Some(v) = w.strip_prefix("blksize=") {
-            bs = v.parse().ok();
-        } else if let Some(v) = w.strip_prefix("size=0x") {
-            size = u64::from_str_radix(v, 16).ok();
+    for word in text.split_whitespace() {
+        if let Some(decimal) = word.strip_prefix("blksize=") {
+            sector = decimal.parse().ok();
+        } else if let Some(hex) = word.strip_prefix("size=0x") {
+            size = u64::from_str_radix(hex, 16).ok();
         }
     }
-    Some((bs?, size?))
+    Some((sector?, size?))
 }
 
-/// A disklabel64 partition: letter, KiB offset from the data base, KiB
-/// size, fstype.
+/// A disklabel64 partition, its size and offset in KiB, the offset from the
+/// label's data base.
 #[derive(Debug, Clone, PartialEq)]
 pub struct L64Part {
     pub letter: char,
@@ -36,54 +36,49 @@ pub struct L64Part {
 }
 
 /// disklabel64 -r's text: the partitions' data base (bytes from the slice's
-/// start) and the partitions (sizes and offsets in its display blocks of
-/// 1 KiB).
+/// start) and the partitions, whose sizes and offsets it prints in its
+/// display blocks (1 KiB unless it says otherwise).
 pub fn parse_disklabel64(text: &str) -> (u64, Vec<L64Part>) {
+    // autorewritten
     let mut base = 0;
     let mut block = 1024;
     let mut parts = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("partitions data base:") {
-            base = v
-                .split_whitespace()
-                .next()
-                .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
-                .unwrap_or(0);
-        } else if let Some(v) = t.strip_prefix("display block size:") {
-            block = v
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(1024);
-        } else if let Some((l, rest)) = t.split_once(':') {
-            let mut c = l.chars();
-            let (Some(letter), None) = (c.next(), c.next()) else {
-                continue;
-            };
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            if !letter.is_ascii_lowercase() || f.len() < 3 {
-                continue;
-            }
-            let (Ok(size), Ok(offset)) = (f[0].parse::<u64>(), f[1].parse::<u64>()) else {
-                continue;
-            };
-            // The label is the disk's: a size or offset past 64 bits is no partition.
-            let (Some(size_kib), Some(offset_kib)) = (
-                size.checked_mul(block).map(|b| b / 1024),
-                offset.checked_mul(block).map(|b| b / 1024),
-            ) else {
-                continue;
-            };
-            parts.push(L64Part {
-                letter,
-                size_kib,
-                offset_kib,
-                fstype: f[2].to_string(),
-            });
+    for line in text.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("partitions data base:") {
+            let hex = first_word(value).trim_start_matches("0x");
+            base = u64::from_str_radix(hex, 16).unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("display block size:") {
+            block = first_word(value).parse().unwrap_or(1024);
+        } else {
+            parts.extend(label64_part(line, block));
         }
     }
     (base, parts)
+}
+
+/// The first word of VALUE, a label's: a remark may follow it ("1024  # for
+/// partition display and edit only").  "" if it has none.
+fn first_word(value: &str) -> &str {
+    value.split_whitespace().next().unwrap_or("")
+}
+
+/// The partition on LINE of a disklabel64, "a:  1048576  0  4.2BSD  # ...":
+/// letter, size and offset in blocks of BLOCK bytes, fstype.  None for any
+/// other line ("a-stor_uuid: ..."), and for a size or offset past 64 bits
+/// in bytes: the label is the disk's, and may say anything.
+fn label64_part(line: &str, block: u64) -> Option<L64Part> {
+    // autorewritten
+    let (name, rest) = line.split_once(':')?;
+    let letter = name.parse::<char>().ok().filter(char::is_ascii_lowercase)?;
+    let mut fields = rest.split_whitespace();
+    let (size, offset, fstype) = (fields.next()?, fields.next()?, fields.next()?);
+    let kib = |blocks: &str| Some(blocks.parse::<u64>().ok()?.checked_mul(block)? / 1024);
+    Some(L64Part {
+        letter,
+        size_kib: kib(size)?,
+        offset_kib: kib(offset)?,
+        fstype: fstype.to_string(),
+    })
 }
 
 /// Every whole disk, in kern.disks' order: but CD drives, vnode and memory

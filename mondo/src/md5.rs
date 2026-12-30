@@ -1,6 +1,80 @@
 //! MD5 (RFC 1321), for the sum Mondo keeps of each big file.  It shows
 //! damage, nothing more: whoever can change a backup can change its sums.
 
+#[derive(Clone)]
+pub struct Md5 {
+    /// A, B, C and D, after the last whole block.
+    state: [u32; 4],
+    /// The bytes so far.  It may wrap: the RFC counts bits modulo 2^64.
+    len: u64,
+    /// Starts with the `len % 64` bytes that don't fill a block yet; the rest is stale.
+    block: [u8; 64],
+}
+
+impl Default for Md5 {
+    fn default() -> Self {
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            len: 0,
+            block: [0; 64],
+        }
+    }
+}
+
+impl Md5 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        // autorewritten
+        let held = self.held();
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if held > 0 {
+            let Some((head, tail)) = data.split_at_checked(64 - held) else {
+                self.block[held..held + data.len()].copy_from_slice(data);
+                return;
+            };
+            self.block[held..].copy_from_slice(head);
+            add_block(&mut self.state, &self.block);
+            data = tail;
+        }
+        // Whole blocks are summed where they lie, without a copy.
+        let (blocks, rest) = data.as_chunks();
+        for block in blocks {
+            add_block(&mut self.state, block);
+        }
+        self.block[..rest.len()].copy_from_slice(rest);
+    }
+
+    /// The padding is a 1 bit, then zeros up to the last 8 bytes of a block,
+    /// which hold the length in bits, modulo 2^64.
+    pub fn finish(mut self) -> [u8; 16] {
+        // autorewritten
+        let held = self.held();
+        self.block[held] = 0x80;
+        self.block[held + 1..].fill(0);
+        if held >= 56 {
+            // No room left for the length: it goes at the end of one more block.
+            add_block(&mut self.state, &self.block);
+            self.block.fill(0);
+        }
+        self.block[56..].copy_from_slice(&self.len.wrapping_mul(8).to_le_bytes());
+        add_block(&mut self.state, &self.block);
+
+        let mut sum = [0; 16];
+        for (bytes, word) in sum.as_chunks_mut().0.iter_mut().zip(self.state) {
+            *bytes = word.to_le_bytes();
+        }
+        sum
+    }
+
+    /// Right even after `len` has wrapped: 64 divides 2^64.
+    fn held(&self) -> usize {
+        (self.len % 64) as usize
+    }
+}
+
 const S: [[u32; 4]; 4] = [
     [7, 12, 17, 22],
     [5, 9, 14, 20],
@@ -76,89 +150,27 @@ const K: [u32; 64] = [
     0xeb86_d391,
 ];
 
-#[derive(Clone)]
-pub struct Md5 {
-    h: [u32; 4],
-    block: [u8; 64],
-    held: usize,
-    len: u64,
-}
-
-impl Default for Md5 {
-    fn default() -> Self {
-        Self {
-            h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
-            block: [0; 64],
-            held: 0,
-            len: 0,
-        }
+// The RFC's own letters.
+#[allow(clippy::many_single_char_names)]
+fn add_block(state: &mut [u32; 4], b: &[u8; 64]) {
+    let mut m = [0u32; 16];
+    for (w, c) in m.iter_mut().zip(b.chunks_exact(4)) {
+        *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
     }
-}
-
-impl Md5 {
-    pub fn new() -> Self {
-        Self::default()
+    let [mut a, mut bb, mut c, mut d] = *state;
+    for i in 0..64 {
+        let (f, g) = match i / 16 {
+            0 => ((bb & c) | (!bb & d), i),
+            1 => ((d & bb) | (!d & c), (5 * i + 1) % 16),
+            2 => (bb ^ c ^ d, (3 * i + 5) % 16),
+            _ => (c ^ (bb | !d), (7 * i) % 16),
+        };
+        let t = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+        (a, d, c) = (d, c, bb);
+        bb = bb.wrapping_add(t.rotate_left(S[i / 16][i % 4]));
     }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.len = self.len.wrapping_add(data.len() as u64);
-        if self.held > 0 {
-            let n = data.len().min(64 - self.held);
-            self.block[self.held..self.held + n].copy_from_slice(&data[..n]);
-            self.held += n;
-            data = &data[n..];
-            if self.held < 64 {
-                return;
-            }
-            let b = self.block;
-            self.round(&b);
-            self.held = 0;
-        }
-        let mut blocks = data.chunks_exact(64);
-        for b in &mut blocks {
-            self.round(b);
-        }
-        let rest = blocks.remainder();
-        self.block[..rest.len()].copy_from_slice(rest);
-        self.held = rest.len();
-    }
-
-    pub fn finish(mut self) -> [u8; 16] {
-        let bits = self.len.wrapping_mul(8);
-        self.update(&[0x80]);
-        while self.held != 56 {
-            self.update(&[0]);
-        }
-        self.update(&bits.to_le_bytes());
-        let mut out = [0; 16];
-        for (o, h) in out.chunks_exact_mut(4).zip(self.h) {
-            o.copy_from_slice(&h.to_le_bytes());
-        }
-        out
-    }
-
-    // The RFC's own letters.
-    #[allow(clippy::many_single_char_names)]
-    fn round(&mut self, b: &[u8]) {
-        let mut m = [0u32; 16];
-        for (w, c) in m.iter_mut().zip(b.chunks_exact(4)) {
-            *w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        let [mut a, mut bb, mut c, mut d] = self.h;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((bb & c) | (!bb & d), i),
-                1 => ((d & bb) | (!d & c), (5 * i + 1) % 16),
-                2 => (bb ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (bb | !d), (7 * i) % 16),
-            };
-            let t = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
-            (a, d, c) = (d, c, bb);
-            bb = bb.wrapping_add(t.rotate_left(S[i / 16][i % 4]));
-        }
-        for (h, v) in self.h.iter_mut().zip([a, bb, c, d]) {
-            *h = h.wrapping_add(v);
-        }
+    for (h, v) in state.iter_mut().zip([a, bb, c, d]) {
+        *h = h.wrapping_add(v);
     }
 }
 

@@ -148,10 +148,8 @@ pub struct Item {
 impl Item {
     pub fn about(code: Code, path: &[u8], text: impl Into<String>) -> Self {
         Self {
-            code,
             path: Some(path.to_vec()),
-            text: text.into(),
-            set: None,
+            ..Self::general(code, text)
         }
     }
 
@@ -185,13 +183,15 @@ impl Item {
     }
 }
 
-/// The most memory each list takes.  A hostile backup could otherwise fill
-/// it with failures; past it they are counted, and the report says so.
+/// The most each list holds, as `Item::cost` counts it; spare capacity comes
+/// on top.  A hostile backup could otherwise fill the memory with failures;
+/// what doesn't fit is only counted, and the report says so.
 pub const LIST_MAX: usize = 128 << 20;
 
 #[derive(Debug, Default)]
 pub struct List {
     items: Vec<Item>,
+    /// The sum of the items' `cost()`, never over `LIST_MAX`.
     cost: usize,
     /// How many didn't fit.
     unlisted: u64,

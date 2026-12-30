@@ -3,14 +3,17 @@
 
 use std::time::{Duration, Instant};
 
+/// How old the last line is before the same step gets another.
 pub const EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct Progress {
-    /// `unpack` or `check`, for the start of each line.
+    /// What runs, for the start of each line: `unpack`, `check` or
+    /// `unpack: counting`.
     pub command: &'static str,
     /// The bytes of all the sets and slices.
     pub total: u64,
+    /// When the last line was printed.
     pub last: Option<Instant>,
 }
 
@@ -23,18 +26,25 @@ impl Progress {
         }
     }
 
-    /// WHAT is being done, DONE of `total` bytes read: a line now if the
-    /// last one is `EVERY` old, or if WHAT is NEW.
+    /// WHAT is being done, DONE of `total` bytes read: a line now if WHAT is
+    /// NEW, or if the last line is `EVERY` old.
     pub fn at(&mut self, what: &str, done: u64, new: bool) {
-        if !new && self.last.is_some_and(|t| t.elapsed() < EVERY) {
-            return;
+        if new || self.last.is_none_or(|t| t.elapsed() >= EVERY) {
+            self.last = Some(Instant::now());
+            eprintln!(
+                "bko-mondo {}: {}%, {what}",
+                self.command,
+                self.percent(done)
+            );
         }
-        self.last = Some(Instant::now());
-        let pct = done
-            .min(self.total)
-            .saturating_mul(100)
-            .checked_div(self.total)
-            .unwrap_or(100);
-        eprintln!("bko-mondo {}: {pct}%, {what}", self.command);
+    }
+
+    /// DONE as a percentage of `total`: never over 100, and 100 where there
+    /// is nothing to read.
+    fn percent(&self, done: u64) -> u64 {
+        if self.total == 0 {
+            return 100;
+        }
+        done.min(self.total).saturating_mul(100) / self.total
     }
 }

@@ -142,7 +142,7 @@ fn typed_words() -> Result<String, Refusal> {
     });
     let text = read.map(|len| {
         let fits = len <= STDIN_MAX;
-        fits.then(|| String::from_utf8_lossy(&raw).into_owned())
+        fits.then(|| lossy_text(&raw))
     });
     // Whatever came of it: a failed read may have left some of the words.
     recovery::zeroize_bytes(&mut raw);
@@ -154,6 +154,20 @@ fn typed_words() -> Result<String, Refusal> {
         ),
         Err(_) => refused(ErrorCode::BadArgs, "standard input can't be read"),
     }
+}
+
+/// RAW as `String::from_utf8_lossy` reads it, but in one buffer: that one's
+/// grows when RAW isn't UTF-8, and leaves unwiped copies of the words behind.
+fn lossy_text(raw: &[u8]) -> String {
+    // What isn't UTF-8 becomes 3 bytes, for one byte or more.
+    let mut text = String::with_capacity(3 * raw.len());
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    text
 }
 
 /// The refusal with CODE and WHY.
@@ -276,7 +290,7 @@ pub(crate) fn write_new(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{STDIN_MAX, USAGE, main, out_unsafe, verdict, write_new};
+    use super::{STDIN_MAX, USAGE, lossy_text, main, out_unsafe, verdict, write_new};
     use crate::json::{Value, parse};
     use crate::testutil::{TempDir, golden_json};
     use std::fs::{self, File, Permissions};
@@ -824,6 +838,26 @@ mod tests {
             );
             assert_eq!(ran.read, bytes.len() as u64, "{golden}");
             assert_eq!(held(&out).as_deref(), password, "{golden}");
+        }
+    }
+
+    /// Every row of up to five of these bytes: letters, and parts of longer
+    /// characters, whole, cut short and out of place.
+    #[test]
+    fn what_isnt_utf8_is_read_as_std_reads_it() {
+        let bytes = *b"a\xc3\xa9\xe2\x80\xed\xf0\x9f\xf4\xff";
+        let mut rows = vec![Vec::new()];
+        for _ in 0..5 {
+            let longer = rows
+                .iter()
+                .flat_map(|row| bytes.map(|b| [&row[..], &[b]].concat()));
+            rows = longer.chain([Vec::new()]).collect();
+        }
+        for row in &rows {
+            let text = lossy_text(row);
+            assert_eq!(text, String::from_utf8_lossy(row), "{row:x?}");
+            // So its buffer never grew.
+            assert!(text.len() <= 3 * row.len(), "{row:x?}");
         }
     }
 

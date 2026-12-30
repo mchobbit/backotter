@@ -346,10 +346,14 @@ fn checksum(entropy: &[u8; 16]) -> u8 {
 /// were written on has them ("1.", "2)", "3:", "4"), are left out.
 pub fn check(text: &str) -> Result<Words, Problem> {
     // autoreviewed: original kept
-    let mut found: Vec<u16> = Vec::new();
+    // Room for all of them at once: a buffer that grows leaves an unwiped
+    // copy in the memory it frees.
+    let mut found: Vec<u16> = Vec::with_capacity(typed_count(text));
     let mut unknown: Vec<Unknown> = Vec::new();
     for t in typed(text) {
-        let mut lower = t.to_lowercase();
+        // `str::to_lowercase` may grow: a few letters (İ) get longer.
+        let mut lower = String::with_capacity(2 * t.len());
+        lower.extend(t.chars().flat_map(char::to_lowercase));
         match lookup(&lower) {
             Some(i) => found.push(i),
             None => unknown.push(Unknown {
@@ -449,8 +453,10 @@ fn lookup(t: &str) -> Option<u16> {
 /// By letters, not bytes: "ébandon" (é is a key of its own on some
 /// keyboards) is a letter from abandon.
 fn near(t: &str) -> Vec<&'static str> {
-    // T's letters are part of the key: wiped once looked at.
-    let mut tc: Vec<char> = t.chars().collect();
+    // T's letters are part of the key: in a buffer that never grows, wiped
+    // once looked at.
+    let mut tc: Vec<char> = Vec::with_capacity(t.len());
+    tc.extend(t.chars());
     let out = near_letters(t, &tc);
     wipe(&mut tc);
     out
@@ -815,6 +821,11 @@ mod tests {
         ] {
             assert_eq!(check(text).as_ref(), Ok(&w), "{text:?}");
             assert_eq!(typed_count(text), 12, "{text:?}");
+        }
+        // `check` has room for any letter's lower case.
+        for c in '\0'..=char::MAX {
+            let lower: usize = c.to_lowercase().map(char::len_utf8).sum();
+            assert!(lower <= 2 * c.len_utf8(), "{c:?}");
         }
         // Lower case as Unicode has it: the Kelvin sign is a k.
         let kelvin = VECTORS[1].1.replace("thank", "THAN\u{212a}");

@@ -362,6 +362,7 @@ fn previous(dir: &Path, rep: &mut Report) -> Result<Previous, Stop> {
 /// The dump, as runs make it (step 3's request), of the disks ONLY (all
 /// of them when empty).
 fn dump(h: &mut dyn SetupHost, only: &[String]) -> Result<Value, Stop> {
+    // autoreviewed: original kept
     let req = bko_holt::DumpRequest {
         compact: true,
         only: only.to_vec(),
@@ -382,13 +383,31 @@ pub fn url_shown(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    match rest.rsplit_once('@') {
-        Some((login, after)) => {
-            let user = login.split([':', '/', '?', '#']).next().unwrap_or("");
-            format!("{scheme}://{user}@{after}")
-        }
-        None => url.to_string(),
-    }
+    let Some((login, after)) = rest.rsplit_once('@') else {
+        return url.to_string();
+    };
+    let user = login.split([':', '/', '?', '#']).next().unwrap_or("");
+    format!("{scheme}://{user}@{after}")
+}
+
+/// Whether one of DISKS is internal: not removable, on USB or an SD card.
+fn on_internal(facts: &Facts, disks: &[String]) -> bool {
+    disks
+        .iter()
+        .filter_map(|d| facts.disks.get(d))
+        .any(|d| !(d.removable || d.usb || d.sd))
+}
+
+/// Where fstab names file system DEV (its kernel name) to be mounted at
+/// boot without `nofail`, so that the boot waits for it.
+fn waited_for_at<'a>(facts: &'a Facts, dev: &'a str) -> impl Iterator<Item = &'a String> {
+    facts
+        .fstab
+        .iter()
+        .filter(move |e| {
+            tree::others::waited_for(e) && facts.resolve.get(&e.spec).is_some_and(|d| d == dev)
+        })
+        .map(|e| &e.file)
 }
 
 /// Where the system mounts file system DEV (its kernel name, on DISKS),
@@ -396,34 +415,26 @@ pub fn url_shown(url: &str) -> String {
 /// otherwise be in the backup (mounted from an internal disk, or named in
 /// fstab without `nofail`): as the target they are in none.  None: not so.
 fn holds_data(facts: &Facts, dev: &str, disks: &[String]) -> Option<String> {
-    let internal = disks.iter().any(|d| {
-        facts
-            .disks
-            .get(d)
-            .is_some_and(|x| !(x.removable || x.usb || x.sd))
-    });
-    let own = |t: &str| {
-        t == tree::others::OWN_MOUNTS || t.starts_with(&format!("{}/", tree::others::OWN_MOUNTS))
+    // autorewritten
+    let is_dev = |name: &str| facts.resolve.get(name).is_some_and(|d| d == dev);
+    let own = |at: &str| {
+        at.strip_prefix(tree::others::OWN_MOUNTS)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
     let mut at: Vec<String> = Vec::new();
-    if internal {
+    if on_internal(facts, disks) {
         for m in &facts.mounts {
-            let here = facts.resolve.get(&m.source).map(String::as_str) == Some(dev)
-                || (!m.devno.starts_with("0:")
-                    && facts.resolve.get(&m.devno).map(String::as_str) == Some(dev));
+            // (A device number 0:N is no block device's.)
+            let here = is_dev(&m.source) || (!m.devno.starts_with("0:") && is_dev(&m.devno));
             if here && !own(&m.target) && !at.contains(&m.target) {
                 at.push(m.target.clone());
             }
         }
     }
-    for e in &facts.fstab {
-        if tree::others::waited_for(e)
-            && facts.resolve.get(&e.spec).map(String::as_str) == Some(dev)
-        {
-            let l = format!("fstab's {}", e.file);
-            if !at.contains(&e.file) && !at.contains(&l) {
-                at.push(l);
-            }
+    for file in waited_for_at(facts, dev) {
+        let line = format!("fstab's {file}");
+        if !at.contains(file) && !at.contains(&line) {
+            at.push(line);
         }
     }
     (!at.is_empty()).then(|| at.join(", "))
@@ -432,10 +443,11 @@ fn holds_data(facts: &Facts, dev: &str, disks: &[String]) -> Option<String> {
 /// The file systems setup offers as a local target: every one with a UUID
 /// that isn't on a disk the system needs, each with where it is mounted.
 fn target_offers(facts: &Facts, needed: &[(String, String)]) -> Vec<TargetOffer> {
+    // autorewritten
     let mut out = Vec::new();
     for (dev, uuid) in &facts.uuid_of {
-        let disks = facts.disks_of.get(dev).cloned().unwrap_or_default();
-        if disks.is_empty() || disks.iter().any(|d| needed.iter().any(|(n, _)| n == d)) {
+        let disks = facts.disks_of.get(dev).map_or(&[][..], Vec::as_slice);
+        if disks.is_empty() || needed.iter().any(|(n, _)| disks.contains(n)) {
             continue;
         }
         let on: Vec<String> = disks.iter().map(|d| disks::shown(facts, d)).collect();
@@ -447,16 +459,16 @@ fn target_offers(facts: &Facts, needed: &[(String, String)]) -> Vec<TargetOffer>
             .filter(|t| !t.starts_with(tree::others::OWN_MOUNTS))
             .collect();
         mounted.dedup();
-        let at = if mounted.is_empty() {
-            String::new()
-        } else {
-            format!(", mounted at {}", mounted.join(", "))
-        };
-        let data = holds_data(facts, dev, &disks).map_or_else(String::new, |_| {
-            ": its own files are then in no backup".to_string()
-        });
+        let mut shown = format!("{dev}, UUID {uuid}, on {}", on.join(", "));
+        if !mounted.is_empty() {
+            shown.push_str(", mounted at ");
+            shown.push_str(&mounted.join(", "));
+        }
+        if holds_data(facts, dev, disks).is_some() {
+            shown.push_str(": its own files are then in no backup");
+        }
         out.push(TargetOffer {
-            shown: format!("{dev}, UUID {uuid}, on {}{at}{data}", on.join(", ")),
+            shown,
             uuid: uuid.clone(),
         });
     }
@@ -480,23 +492,30 @@ enum Chosen {
     },
 }
 
+/// T as `Chosen`, of the file systems of FACTS and the disks NEEDED.
+///
+/// # Errors
+///
+/// Exit 2: no such file system here, or a URL that can't be a target.
+/// Exit 3: it is on a disk the system needs.
 fn check_target(
     t: &TargetAnswer,
     facts: &Facts,
     needed: &[(String, String)],
 ) -> Result<Chosen, Stop> {
+    // autorewritten
     match t {
         TargetAnswer::Local {
-            uuid,
+            uuid: typed,
             holds_data_ok,
         } => {
-            let Some((dev, u)) = facts
+            let Some((dev, uuid)) = facts
                 .uuid_of
                 .iter()
-                .find(|(_, u)| u.eq_ignore_ascii_case(uuid))
+                .find(|(_, uuid)| uuid.eq_ignore_ascii_case(typed))
             else {
                 return Err(bad_answer(format!(
-                    "no file system with UUID {uuid} here (is the backup drive plugged in, and unlocked if it is encrypted?)"
+                    "no file system with UUID {typed} here (is the backup drive plugged in, and unlocked if it is encrypted?)"
                 )));
             };
             let disks = facts.disks_of.get(dev).cloned().unwrap_or_default();
@@ -505,13 +524,13 @@ fn check_target(
                     Exit::Refused,
                     "target_on_recorded_disk",
                     format!(
-                        "the file system with UUID {u} is on {}, a disk the system needs ({why}): it would be in its own backup; choose a drive of its own",
+                        "the file system with UUID {uuid} is on {}, a disk the system needs ({why}): it would be in its own backup; choose a drive of its own",
                         disks::shown(facts, d)
                     ),
                 ));
             }
             Ok(Chosen::Local {
-                uuid: u.clone(),
+                uuid: uuid.clone(),
                 dev: dev.clone(),
                 holds: holds_data(facts, dev, &disks),
                 holds_data_ok: *holds_data_ok,

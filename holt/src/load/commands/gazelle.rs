@@ -9,7 +9,8 @@ use super::format::MADE_BY_ASSEMBLE;
 use super::names::s;
 use super::scripts::GRUB_DEBIAN_STUB;
 use crate::json::Value;
-use crate::load::layout::Disk;
+use crate::load::efidedupe::norm_path;
+use crate::load::layout::{Disk, Part};
 
 /// The directory under EFI/ that `VitruvianOS`'s installer puts its GRUB in,
 /// and the name it gives it in `GRUB_DISTRIBUTOR` (`Builder::is_vitruvian`).
@@ -25,11 +26,13 @@ const GAZELLE_EFI_DIRS: [&str; 2] = ["MX", "antiX"];
 /// The one of `GAZELLE_EFI_DIRS` that TEXT, a menu entry's title or a name,
 /// starts with, as a word: "MX 25.4 Infinity", "antiX-26.1 Stephen Kapos".
 fn gazelle_named(text: &str) -> Option<&'static str> {
-    GAZELLE_EFI_DIRS.into_iter().find(|n| {
-        let (head, rest) = (text.get(..n.len()), text.get(n.len()..));
-        head.is_some_and(|h| h.eq_ignore_ascii_case(n))
-            && !rest.is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric()))
-    })
+    let starts = |name: &&str| {
+        let word = text.get(..name.len());
+        let rest = text.get(name.len()..).unwrap_or_default();
+        word.is_some_and(|w| w.eq_ignore_ascii_case(name))
+            && !rest.starts_with(char::is_alphanumeric)
+    };
+    GAZELLE_EFI_DIRS.into_iter().find(starts)
 }
 
 /// Whether EFI/DIR is positively another system's beside NAME, one of
@@ -62,6 +65,40 @@ fn signed_grub_reads_own_dir(v: &str) -> bool {
         .is_some_and(|v| v >= (2, 12))
 }
 
+/// Whether FILES, an ESP's file list in the dump, has one at PATH.
+fn has_file(files: &[Value], path: &str) -> bool {
+    let mut paths = files.iter().filter_map(|f| f.get_str("path"));
+    paths.any(|p| p.eq_ignore_ascii_case(path))
+}
+
+/// The WARNING of `Builder::gazelle_start` for a signed GRUB, of VERSION, that
+/// may not read the grub.cfg in EFI/OWN: WHY is what became of Debian's.
+fn old_signed_grub(own: &str, version: Option<&str>, why: &str) -> String {
+    let which = version.map_or_else(
+        || "of a version that the dump doesn't have".into(),
+        |v| format!("version {v}"),
+    );
+    format!(
+        "WARNING: this system may not start by itself on the restored machine: its signed GRUB, {which}, may read only EFI/debian/grub.cfg, even when it is started from EFI/{own} (2.12 and later look in their own directory first). That file is left as restored, and {why}. After the restore, copy EFI/{own}/grub.cfg over it, on the ESP, as this system's installer does"
+    )
+}
+
+/// What a boot entry, or the fallback, starts.
+struct Start<'a> {
+    /// The entry's.
+    number: Option<String>,
+    file: String,
+    loader: Loader<'a>,
+}
+
+/// Whether the restored machine starts by what started the source.
+enum AsBefore {
+    Yes,
+    /// It should, but for what this note says.
+    Unsure(String),
+    No,
+}
+
 impl Builder<'_> {
     /// The source's `GRUB_DISTRIBUTOR`, where it is literal: no $ or
     /// backtick, which only the shell can tell the value of.
@@ -69,6 +106,19 @@ impl Builder<'_> {
         self.layout
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']))
+    }
+
+    /// Whether the first word of a literal `GRUB_DISTRIBUTOR` is WORD.
+    fn distributor_starts_with(&self, word: &str) -> bool {
+        self.literal_distributor()
+            .and_then(|d| d.split_whitespace().next())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    }
+
+    /// Whether the os-release ID is Debian's: `VitruvianOS`'s, MX's and
+    /// antiX's are too.
+    fn says_debian(&self) -> bool {
+        self.layout.str_at(&["os", "id"]) == Some("debian")
     }
 
     /// Whether the source is `VitruvianOS` (V\OS), whose os-release is a
@@ -79,11 +129,7 @@ impl Builder<'_> {
     /// share.  On a V\OS whose user gave it another name this is false, and
     /// load goes by the ID, as for a Debian (`maybe_vitruvian` says so).
     pub(super) fn is_vitruvian(&self) -> bool {
-        self.layout.str_at(&["os", "id"]) == Some("debian")
-            && self
-                .literal_distributor()
-                .and_then(|d| d.split_whitespace().next())
-                .is_some_and(|d| d.eq_ignore_ascii_case(VITRUVIAN_EFI_DIR))
+        self.says_debian() && self.distributor_starts_with(VITRUVIAN_EFI_DIR)
     }
 
     /// `VitruvianOS`'s own directory under EFI/, where it is one, spelled as
@@ -91,10 +137,11 @@ impl Builder<'_> {
     /// any other may be another system's, EFI/debian too, whatever the
     /// os-release ID and the boot entries say.
     pub(super) fn vitruvian_efi_dir(&self) -> Option<String> {
-        self.is_vitruvian().then(|| {
-            self.grub_esp_dir(VITRUVIAN_EFI_DIR)
-                .unwrap_or_else(|| VITRUVIAN_EFI_DIR.into())
-        })
+        if !self.is_vitruvian() {
+            return None;
+        }
+        let there = self.grub_esp_dir(VITRUVIAN_EFI_DIR);
+        Some(there.unwrap_or_else(|| VITRUVIAN_EFI_DIR.into()))
     }
 
     /// The WARNING for a source that says it is Debian, with a GRUB in
@@ -104,21 +151,21 @@ impl Builder<'_> {
     /// EFI/Vitruvian already, nor for the name of a system known not to be
     /// one, nor for a sure MX Linux or antiX (`gazelle`).
     pub(super) fn maybe_vitruvian(&self, id: &str) -> Option<String> {
-        if self.gazelle().is_some() {
+        // autorewritten
+        let name = self.literal_distributor()?;
+        name.split_whitespace().next()?;
+        let mut known = ["debian", VITRUVIAN_EFI_DIR, "MX", "antiX"].into_iter();
+        if !self.says_debian()
+            || self.gazelle().is_some()
+            || id.eq_ignore_ascii_case(VITRUVIAN_EFI_DIR)
+            || known.any(|k| self.distributor_starts_with(k))
+        {
             return None;
         }
-        let name = self.literal_distributor()?;
-        let first = name.split_whitespace().next()?;
         let grub = format!("/{}", self.boot_names().grub);
-        let has = |d| dir_has(self.grub_esp_files(), d, &grub);
-        // (MX's and antiX's os-release has Debian's ID too.)
-        let known = ["debian", VITRUVIAN_EFI_DIR, "MX", "antiX"];
-        (self.layout.str_at(&["os", "id"]) == Some("debian")
-            && !id.eq_ignore_ascii_case(VITRUVIAN_EFI_DIR)
-            && !known.iter().any(|k| first.eq_ignore_ascii_case(k))
-            && has("debian")
-            && has(VITRUVIAN_EFI_DIR))
-        .then(|| format!("WARNING: GRUB is written to EFI/{id}, but this system may be VitruvianOS, whose os-release is Debian's too: the ESP has a GRUB in EFI/debian and in EFI/{VITRUVIAN_EFI_DIR}, and GRUB_DISTRIBUTOR, by which load tells the two apart, is {name:?}. If it is VitruvianOS, EFI/debian is another system's: set GRUB_DISTRIBUTOR=\"{VITRUVIAN_EFI_DIR}\" in its /etc/default/grub, dump and back up again"))
+        let has_grub = |dir| dir_has(self.grub_esp_files(), dir, &grub);
+        (has_grub("debian") && has_grub(VITRUVIAN_EFI_DIR))
+            .then(|| format!("WARNING: GRUB is written to EFI/{id}, but this system may be VitruvianOS, whose os-release is Debian's too: the ESP has a GRUB in EFI/debian and in EFI/{VITRUVIAN_EFI_DIR}, and GRUB_DISTRIBUTOR, by which load tells the two apart, is {name:?}. If it is VitruvianOS, EFI/debian is another system's: set GRUB_DISTRIBUTOR=\"{VITRUVIAN_EFI_DIR}\" in its /etc/default/grub, dump and back up again"))
     }
 
     /// Which of MX Linux and antiX the source is, whose os-release is a
@@ -132,36 +179,33 @@ impl Builder<'_> {
     /// None in doubt: load goes by the ID, as for a Debian
     /// (`gazelle_warning` says so).
     pub(super) fn gazelle(&self) -> Option<&'static str> {
-        if self.layout.str_at(&["os", "id"]) != Some("debian") || self.is_vitruvian() {
+        // autorewritten
+        if !self.says_debian() || self.is_vitruvian() {
             return None;
         }
-        let menu = self.gazelle_menu();
-        let literal = self.literal_distributor().filter(|d| !d.trim().is_empty());
-        if let Some(d) = self.layout.str_at(&["os", "distrib_id"]) {
-            let name = GAZELLE_EFI_DIRS
-                .into_iter()
-                .find(|n| n.eq_ignore_ascii_case(d))?;
-            let debians = literal
-                .and_then(|l| l.split_whitespace().next())
-                .is_some_and(|w| w.eq_ignore_ascii_case("debian"));
-            let another = |n: Option<&str>| n.is_some_and(|n| n != name);
-            return (!debians && !another(menu) && !another(literal.and_then(gazelle_named)))
-                .then_some(name);
-        }
-        let name = menu?;
-        (self.distributor_reads_lsb_release() || literal.and_then(gazelle_named) == Some(name))
-            .then_some(name)
+        let menus = self.gazelle_menu();
+        let literal = self.literal_distributor().and_then(gazelle_named);
+        let Some(distrib) = self.layout.str_at(&["os", "distrib_id"]) else {
+            let name = menus?;
+            let is_it = self.distributor_reads_lsb_release() || literal == Some(name);
+            return is_it.then_some(name);
+        };
+        let mut names = GAZELLE_EFI_DIRS.into_iter();
+        let name = names.find(|n| n.eq_ignore_ascii_case(distrib))?;
+        let mut told = [menus, literal].into_iter().flatten();
+        let another = self.distributor_starts_with("debian") || told.any(|n| n != name);
+        (!another).then_some(name)
     }
 
     /// The one of `GAZELLE_EFI_DIRS` that the first entry of the source's
     /// GRUB menu names.  Not an os-prober's entry, for a system elsewhere.
     fn gazelle_menu(&self) -> Option<&'static str> {
-        self.layout
-            .arr(&["boot", "grub", "grub_cfg", "entries"])
-            .first()
-            .and_then(Value::as_str)
-            .filter(|t| !t.contains("(on /dev/"))
-            .and_then(gazelle_named)
+        let entries = self.layout.arr(&["boot", "grub", "grub_cfg", "entries"]);
+        let title = entries.first()?.as_str()?;
+        if title.contains("(on /dev/") {
+            return None;
+        }
+        gazelle_named(title)
     }
 
     /// Whether the source's `GRUB_DISTRIBUTOR` is a command that reads
@@ -183,10 +227,8 @@ impl Builder<'_> {
 
     /// EFI/NAME on GRUB's ESP, spelled as the ESP spells it.
     fn grub_esp_dir(&self, name: &str) -> Option<String> {
-        self.grub_esp_files()
-            .iter()
-            .filter_map(|f| efi_dir_of(&s(f, "path")?))
-            .find(|d| d.eq_ignore_ascii_case(name))
+        let mut files = self.grub_esp_files().iter();
+        files.find_map(|f| efi_dir_of(f.get_str("path")?).filter(|d| d.eq_ignore_ascii_case(name)))
     }
 
     /// MX's or antiX's own directory under EFI/, spelled as GRUB's ESP
@@ -198,17 +240,15 @@ impl Builder<'_> {
     /// an EFI/debian too, but with a grub.cfg alone: its installer puts it
     /// there, for Debian's signed GRUB where EFI/BOOT starts it.)
     pub(super) fn gazelle_efi_dir(&self) -> Option<String> {
+        // autorewritten
         let name = self.gazelle().filter(|n| self.esp_dir_has_loader(n))?;
-        let shared = self
-            .layout
-            .arr(&["boot", "esps"])
-            .iter()
-            .filter_map(|e| e.at(&["contents", "files"])?.as_array())
-            .flatten()
-            .filter_map(|f| s(f, "path"))
-            .filter(|p| p.to_ascii_lowercase().ends_with(".efi"))
-            .filter_map(|p| efi_dir_of(&p))
-            .any(|d| not_gazelles(name, &d));
+        let is_anothers = |path: &str| {
+            path.to_ascii_lowercase().ends_with(".efi")
+                && efi_dir_of(path).is_some_and(|d| not_gazelles(name, &d))
+        };
+        let esps = self.layout.arr(&["boot", "esps"]).iter();
+        let mut files = esps.flat_map(|e| e.arr_at(&["contents", "files"]));
+        let shared = files.any(|f| f.get_str("path").is_some_and(is_anothers));
         self.grub_esp_dir(name).filter(|_| shared)
     }
 
@@ -221,9 +261,21 @@ impl Builder<'_> {
         let Some(name) = self.gazelle() else {
             return self.maybe_gazelle(id);
         };
+        let overwrites =
+            !self.esp_dir_has_loader(name) && not_gazelles(name, id) && self.esp_dir_has_loader(id);
         let called = gazelle_called(name);
-        (!self.esp_dir_has_loader(name) && not_gazelles(name, id) && self.esp_dir_has_loader(id))
+        overwrites
             .then(|| format!("WARNING: GRUB is written to EFI/{id}, over the loader that is there, but this system is {called}, whose installer uses EFI/{name}, and the dump lists no loader in that directory on the ESP: whose the one in EFI/{id} is can't be told. If it is another system's, run grub-install --bootloader-id={name} on the source, then dump and back up again before you restore; or copy EFI/{id} back from the backup after the restore"))
+    }
+
+    /// The source's boot entries on the layout's disks, in its `BootOrder`.
+    fn ordered_entries(&self) -> Vec<&Value> {
+        let (order, entries) = (self.boot_order(), self.layout_entries());
+        let numbered = |n: &String| {
+            let mut entries = entries.iter();
+            entries.find(|e| e.get_str("number") == Some(n)).copied()
+        };
+        order.iter().filter_map(numbered).collect()
     }
 
     /// For MX and antiX beside another system, with --reformat of the
@@ -233,24 +285,21 @@ impl Builder<'_> {
     /// be this system's own (`debian_dir_is_anothers`).  Nothing where this
     /// system's own entry goes first.
     pub(super) fn gazelle_old_grub(&self, owns: &[String], written: bool) -> Option<String> {
+        // autorewritten
         self.gazelle_efi_dir()?;
-        if self.opts.reformats.is_empty()
-            || !self.reformat_reaches_grub()
+        if !self.reformat_reaches_grub()
             || self.own_first.is_some()
             || self.debian_dir_is_anothers()
         {
             return None;
         }
-        let entries = self.layout_entries();
-        let order = self.boot_order();
-        let (file, l) = order
-            .iter()
-            .filter_map(|n| entries.iter().find(|e| s(e, "number").as_ref() == Some(n)))
-            .find_map(|e| Some((s(e, "file")?, self.loader_of(e, owns, written)?)))?;
-        let shim = file.to_ascii_lowercase().ends_with(self.boot_names().shim);
-        let debians = matches!(l, Loader::Other(d, _) if d.eq_ignore_ascii_case("debian"));
+        let mut entries = self.ordered_entries().into_iter();
+        let (file, loader) =
+            entries.find_map(|e| Some((e.get_str("file")?, self.loader_of(e, owns, written)?)))?;
+        let through_shim = file.to_ascii_lowercase().ends_with(self.boot_names().shim);
+        let is_debians = matches!(loader, Loader::Other(d, _) if d.eq_ignore_ascii_case("debian"));
         let own = &owns[0];
-        (debians && !shim).then(|| format!("WARNING: --reformat: the first entry in the boot order that starts anything starts {file}, left as restored. If that is this system's own GRUB (a plain grub-install puts it in EFI/debian where GRUB_DISTRIBUTOR says Debian), it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {}", own_first_fix(own)))
+        (is_debians && !through_shim).then(|| format!("WARNING: --reformat: the first entry in the boot order that starts anything starts {file}, left as restored. If that is this system's own GRUB (a plain grub-install puts it in EFI/debian where GRUB_DISTRIBUTOR says Debian), it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {}", own_first_fix(own)))
     }
 
     /// GRUB's ESP, as the dump has it.
@@ -263,26 +312,20 @@ impl Builder<'_> {
     /// grub.cfg on GRUB's ESP leads to isn't restored, where the dump shows
     /// that (`menu_not_restored`).  Not one on a raw volume, which comes back.
     fn debians_menu_lost(&self) -> Option<String> {
+        // autorewritten
         self.gazelle_efi_dir()?;
         let esp = self.grub_esp_value()?;
-        let (why, _) = self
-            .menu_not_restored("debian", esp)
-            .filter(|(_, known)| *known)?;
-        let on = esp
-            .at(&["contents", "debian_grub_stub", "search_uuids"])?
-            .as_array()?;
-        let named = |c: &Value| {
-            s(c, "uuid").is_some_and(|u| {
-                on.iter()
-                    .filter_map(Value::as_str)
-                    .any(|x| x.eq_ignore_ascii_case(&u))
-            })
+        let (why, known) = self.menu_not_restored("debian", esp)?;
+        let searched = esp.arr_at(&["contents", "debian_grub_stub", "search_uuids"]);
+        let is_searched = |content: &Value| {
+            let mut uuids = searched.iter().filter_map(Value::as_str);
+            content
+                .get_str("uuid")
+                .is_some_and(|u| uuids.any(|x| x.eq_ignore_ascii_case(u)))
         };
-        let raw = self
-            .leaves()
-            .iter()
-            .any(|(n, c)| named(c) && self.is_raw_volume(n));
-        (!raw).then_some(why)
+        let leaves = self.leaves();
+        let mut on = leaves.iter().filter(|(_, content)| is_searched(content));
+        (known && !on.any(|(device, _)| self.is_raw_volume(device))).then_some(why)
     }
 
     /// Whether the boot stage may give EFI/debian/grub.cfg the content of
@@ -301,20 +344,22 @@ impl Builder<'_> {
     /// directory.  The script decides, by the restored file and the disks that
     /// are there then (`GRUB_DEBIAN_STUB`).
     pub(super) fn gazelle_stub(&self, t: &str, esp: &str, id: &str) -> Option<Cmd> {
+        // autorewritten
         if !self.may_correct_stub(id) {
             return None;
         }
         let mut args = vec![format!("{t}{esp}"), id.to_string()];
-        for (n, c) in self.leaves() {
-            let ty = s(&c, "type").unwrap_or_default();
-            let closed = self.is_closed_luks(&n, &c);
-            let filled = MADE_BY_ASSEMBLE.contains(&ty.as_str()) || self.has_files(&n, &c);
-            if filled && !closed || self.is_raw_volume(&n) {
+        for (device, content) in self.leaves() {
+            let ty = content.get_str("type").unwrap_or_default();
+            let closed = self.is_closed_luks(&device, &content);
+            let filled = MADE_BY_ASSEMBLE.contains(&ty) || self.has_files(&device, &content);
+            if filled && !closed || self.is_raw_volume(&device) {
                 continue;
             }
-            let uuid = s(&c, "uuid").map(|u| u.to_ascii_lowercase());
-            if let (Some(u), Some(dev)) = (uuid.filter(|u| is_plain_uuid(u)), self.names.dev(&n)) {
-                args.extend([u, if closed { "-".into() } else { dev }]);
+            let uuid = content.get_str("uuid").filter(|u| is_plain_uuid(u));
+            if let (Some(uuid), Some(dev)) = (uuid, self.names.dev(&device)) {
+                args.push(uuid.to_ascii_lowercase());
+                args.push(if closed { "-".into() } else { dev });
             }
         }
         // DECISION(mx-debian-grub-cfg): on an ESP that MX or antiX shares, EFI/debian/grub.cfg is made
@@ -332,21 +377,20 @@ impl Builder<'_> {
     /// open on when the dump was made: load makes nothing in it.
     fn is_closed_luks(&self, n: &str, c: &Value) -> bool {
         let dms = self.layout.arr(&["storage", "dm_devices"]).iter();
-        s(c, "type").as_deref() == Some("crypto_LUKS")
-            && !dms
-                .filter_map(|d| s(d, "name"))
-                .any(|d| self.sits_on(&d, n, 0))
+        let mut names = dms.filter_map(|d| d.get_str("name"));
+        c.get_str("type") == Some("crypto_LUKS") && !names.any(|name| self.sits_on(name, n, 0))
     }
 
     /// Whether the source had an `is_closed_luks` on a volume or an array, whose
     /// start the partition stage doesn't zero as a partition's: on the source's
     /// own disk it may be there whole after the restore.
     fn closed_luks_may_stay(&self) -> bool {
+        let is_disk_or_part = |n: &str| {
+            let mut disks = self.layout.disks.iter();
+            disks.any(|d| d.name == n || d.parts.iter().any(|p| p.name == n))
+        };
         self.leaves().iter().any(|(n, c)| {
-            let on_disk = |d: &Disk| d.name == *n || d.parts.iter().any(|p| p.name == *n);
-            self.is_closed_luks(n, c)
-                && !self.is_raw_volume(n)
-                && !self.layout.disks.iter().any(on_disk)
+            self.is_closed_luks(n, c) && !self.is_raw_volume(n) && !is_disk_or_part(n)
         })
     }
 
@@ -354,20 +398,22 @@ impl Builder<'_> {
     /// what the dump shows: then why.  (What the file says after all, and
     /// another disk of the machine, can still keep it as it is.)
     fn stub_corrected(&self, id: &str) -> Option<String> {
-        let why = self
-            .debians_menu_lost()
-            .filter(|_| self.may_correct_stub(id))?;
-        let stub = self
-            .grub_esp_value()?
-            .at(&["contents", "debian_grub_stub"])?;
-        let on = stub.get("search_uuids")?.as_array()?;
-        let understood = on.iter().all(|u| u.as_str().is_some_and(is_plain_uuid))
-            && s(stub, "configfile").is_some();
+        // autorewritten
+        if !self.may_correct_stub(id) {
+            return None;
+        }
+        let why = self.debians_menu_lost()?;
+        let contents = self.grub_esp_value()?.get("contents")?;
+        let stub = contents.get("debian_grub_stub")?;
+        let mut searched = stub.arr_at(&["search_uuids"]).iter();
+        let understood = searched.all(|u| u.as_str().is_some_and(is_plain_uuid))
+            && stub.get_str("configfile").is_some();
         understood.then_some(why)
     }
 
     /// The note for `stub_corrected`.
     pub(super) fn gazelle_stub_note(&self, id: &str) -> Option<String> {
+        // autoreviewed: original kept
         let why = self.stub_corrected(id)?;
         let kept = if self.closed_luks_may_stay() {
             ". It also stays, with that warning, if it leads into a LUKS container that was closed when the dump was made and that is still on its volume or array here"
@@ -398,88 +444,53 @@ impl Builder<'_> {
     /// of these GRUBs then starts this system, but for another system's that
     /// doesn't read it.
     pub(super) fn gazelle_start(&self, owns: &[String], written: bool) -> Option<String> {
+        // autorewritten
         self.gazelle_efi_dir()?;
-        let (own, n) = (&owns[0], self.boot_names());
-        let norm = crate::load::efidedupe::norm_path;
-        let entries = self.layout_entries();
-        let order = self.boot_order();
-        let start = if self.opts.no_nvram {
-            None
-        } else if let Some((e, _)) = &self.own_first {
-            s(e, "file")
-        } else {
-            order
-                .iter()
-                .filter_map(|x| entries.iter().find(|e| s(e, "number").as_ref() == Some(x)))
-                .find(|e| self.loader_of(e, owns, written).is_some())
-                .and_then(|e| s(e, "file"))
+        let (own, names) = (&owns[0], self.boot_names());
+        let start = self.first_started(owns, written).map(norm_path);
+        let by_fallback = start
+            .as_ref()
+            .is_none_or(|f| *f == norm_path(names.fallback));
+        let copies = |dir: &str, file: &str| {
+            self.esp_files_same(names.fallback, &format!("EFI/{dir}/{file}"))
         };
-        let files = self.grub_esp_files();
-        let has = |p: &str| {
-            files
-                .iter()
-                .any(|f| s(f, "path").is_some_and(|x| x.eq_ignore_ascii_case(p)))
-        };
-        let copies = |d: &str, f: &str| self.esp_files_same(n.fallback, &format!("EFI/{d}/{f}"));
-        let by_fallback = start.as_ref().is_none_or(|f| norm(f) == norm(n.fallback));
-        let mine = written || owns.iter().any(|d| copies(d, n.shim) || copies(d, n.grub));
+        let copies_shim = owns.iter().any(|d| copies(d, names.shim));
+        let is_ours = written || copies_shim || owns.iter().any(|d| copies(d, names.grub));
         // (grub-install uses the packages that are installed.)
         let package = |p: &str| self.layout.str_at(&["boot", "packages", p]);
-        let own_shim =
-            dir_has(files, own, &format!("/{}", n.shim)) || package("shim-signed").is_some();
+        let files = self.grub_esp_files();
         let shim = if written || !by_fallback {
-            own_shim
+            dir_has(files, own, &format!("/{}", names.shim)) || package("shim-signed").is_some()
         } else {
-            owns.iter().any(|d| copies(d, n.shim))
+            copies_shim
         };
-        let version = package(&format!("grub-efi-{}-signed", n.debian));
-        let signed = shim || version.is_some();
+        let version = package(&format!("grub-efi-{}-signed", names.debian));
         let corrected = self.stub_corrected(own).is_some();
-        let lost = self.debians_menu_lost().filter(|_| signed && !corrected);
+        let lost = self
+            .debians_menu_lost()
+            .filter(|_| (shim || version.is_some()) && !corrected);
 
-        let starts_own = start
-            .as_ref()
-            .and_then(|f| efi_dir_of(&norm(f)))
-            .is_some_and(|d| d.eq_ignore_ascii_case(own));
-        if !version.is_some_and(signed_grub_reads_own_dir) && (starts_own || by_fallback && mine) {
-            let why = lost?;
-            let which = version.map_or("of a version that the dump doesn't have".into(), |v| {
-                format!("version {v}")
-            });
-            return Some(format!(
-                "WARNING: this system may not start by itself on the restored machine: its signed GRUB, {which}, may read only EFI/debian/grub.cfg, even when it is started from EFI/{own} (2.12 and later look in their own directory first). That file is left as restored, and {why}. After the restore, copy EFI/{own}/grub.cfg over it, on the ESP, as this system's installer does"
-            ));
+        let started_dir = start.as_deref().and_then(efi_dir_of);
+        let starts_own = started_dir.is_some_and(|d| d.eq_ignore_ascii_case(own));
+        if !version.is_some_and(signed_grub_reads_own_dir) && (starts_own || by_fallback && is_ours)
+        {
+            return Some(old_signed_grub(own, version, &lost?));
         }
-        if !by_fallback || has("EFI/BOOT/grub.cfg") {
+        if !by_fallback || has_file(files, "EFI/BOOT/grub.cfg") {
             return None;
         }
-        if !mine {
+        if !is_ours {
             // (An entry for another system's is `put_own_first`'s.)
-            let Loader::Other(d, esp) = self.fallback_loader(owns, written)? else {
+            let Some(Loader::Other(dir, esp)) = self.fallback_loader(owns, written) else {
                 return None;
             };
-            self.menu_not_restored(&d, esp)?;
-            if corrected && d.eq_ignore_ascii_case("debian") && copies(&d, n.shim) {
-                return None;
-            }
-            return start
-                .is_none()
+            self.menu_not_restored(&dir, esp)?;
+            let starts_us =
+                corrected && dir.eq_ignore_ascii_case("debian") && copies(&dir, names.shim);
+            return (start.is_none() && !starts_us)
                 .then(|| self.may_not_start(owns, &self.fallback_kept(owns)));
         }
-        let why = lost?;
-        let (fb, fbx) = (n.fallback, format!("fb{}.efi", n.efi));
-        let csv = format!("BOOT{}.CSV", n.efi.to_ascii_uppercase());
-        let stops = if !shim || !has(&format!("EFI/BOOT/{fbx}")) {
-            format!(
-                "the fallback {fb} is this system's signed GRUB, which is Debian's: with no grub.cfg in EFI/BOOT it reads EFI/debian/grub.cfg, left as restored, and {why}"
-            )
-        } else if has(&format!("EFI/debian/{csv}")) {
-            format!(
-                "the fallback {fb} starts EFI/BOOT/{fbx}, which makes a boot entry for each directory that has a {csv}, and starts the first in the ESP's order: it may be EFI/debian's loader, and {why}"
-            )
-        } else {
-            return None;
-        };
+        let stops = self.own_fallback_stops(shim, &lost?)?;
         Some(if start.is_some() {
             format!(
                 "WARNING: this system may not start by itself on the restored machine: the first entry in the boot order that starts anything is for EFI/BOOT, and {stops}. After the restore, {}",
@@ -490,32 +501,65 @@ impl Builder<'_> {
         })
     }
 
+    /// The loader of the first boot entry that starts anything on the
+    /// restored machine (`loader_of`, OWNS and WRITTEN as there).
+    fn first_started(&self, owns: &[String], written: bool) -> Option<&str> {
+        // autorewritten
+        if self.opts.no_nvram {
+            return None;
+        }
+        if let Some((entry, _)) = &self.own_first {
+            return entry.get_str("file");
+        }
+        let mut entries = self.ordered_entries().into_iter();
+        let first = entries.find(|e| self.loader_of(e, owns, written).is_some())?;
+        first.get_str("file")
+    }
+
+    /// How the fallback loader, this system's own (behind a shim, with SHIM),
+    /// may stop with no menu: WHY is what became of Debian's.
+    fn own_fallback_stops(&self, shim: bool, why: &str) -> Option<String> {
+        // autorewritten
+        let (names, files) = (self.boot_names(), self.grub_esp_files());
+        let fallback = names.fallback;
+        let fbx = format!("fb{}.efi", names.efi);
+        let csv = format!("BOOT{}.CSV", names.efi.to_ascii_uppercase());
+        if !shim || !has_file(files, &format!("EFI/BOOT/{fbx}")) {
+            return Some(format!(
+                "the fallback {fallback} is this system's signed GRUB, which is Debian's: with no grub.cfg in EFI/BOOT it reads EFI/debian/grub.cfg, left as restored, and {why}"
+            ));
+        }
+        has_file(files, &format!("EFI/debian/{csv}")).then(|| format!(
+            "the fallback {fallback} starts EFI/BOOT/{fbx}, which makes a boot entry for each directory that has a {csv}, and starts the first in the ESP's order: it may be EFI/debian's loader, and {why}"
+        ))
+    }
+
     /// `gazelle_warning`'s, for a source that says it is Debian and that
     /// `gazelle` doesn't take for MX Linux or antiX, though something in the
     /// dump speaks for it, or, in a dump with no `DISTRIB_ID`, GRUB has a name
     /// of the user's own.
     fn maybe_gazelle(&self, id: &str) -> Option<String> {
-        if self.layout.str_at(&["os", "id"]) != Some("debian") || self.is_vitruvian() {
+        // autorewritten
+        if !self.says_debian() || self.is_vitruvian() || !self.esp_dir_has_loader(id) {
             return None;
         }
         let distrib = self.layout.str_at(&["os", "distrib_id"]);
-        let first = self
-            .literal_distributor()
-            .and_then(|d| d.split_whitespace().next());
-        let named = self.literal_distributor().and_then(gazelle_named);
-        let users_own = first.is_some_and(|w| !w.eq_ignore_ascii_case("debian")) && named.is_none();
-        let speaks = |n: &str| {
-            distrib.is_some_and(|d| d.eq_ignore_ascii_case(n))
-                || self.gazelle_menu() == Some(n)
-                || named == Some(n)
-                || (distrib.is_none() && (self.distributor_reads_lsb_release() || users_own))
+        let literal = self.literal_distributor();
+        let named = literal.and_then(gazelle_named);
+        let users_own = literal.is_some_and(|d| !d.trim().is_empty())
+            && !self.distributor_starts_with("debian")
+            && named.is_none();
+        let may_be_either =
+            distrib.is_none() && (self.distributor_reads_lsb_release() || users_own);
+        let speaks_for = |name: &str| {
+            may_be_either
+                || distrib.is_some_and(|d| d.eq_ignore_ascii_case(name))
+                || self.gazelle_menu() == Some(name)
+                || named == Some(name)
         };
-        let name = GAZELLE_EFI_DIRS.into_iter().find(|n| {
-            not_gazelles(n, id)
-                && self.esp_dir_has_loader(id)
-                && self.esp_dir_has_loader(n)
-                && speaks(n)
-        })?;
+        let name = GAZELLE_EFI_DIRS
+            .into_iter()
+            .find(|n| not_gazelles(n, id) && self.esp_dir_has_loader(n) && speaks_for(n))?;
         let called = gazelle_called(name);
         Some(format!(
             "WARNING: GRUB is written to EFI/{id}, but this system may be {called}, whose os-release is Debian's too: the ESP has a loader in EFI/{id} and in EFI/{name}, and the dump's DISTRIB_ID, GRUB_DISTRIBUTOR and GRUB menu, by which load tells the two apart, don't settle it. If it is {called}, EFI/{id} is another system's: see that its /etc/lsb-release has DISTRIB_ID={name} and that its /etc/default/grub names no other system, then dump and back up again with this version of bko-holt"
@@ -525,65 +569,71 @@ impl Builder<'_> {
     /// `loader_of` for `vitruvian_start`, which counts as this system's own
     /// only a loader on GRUB's ESP that load writes or the dump lists: one
     /// in EFI/OWNS[0] that is neither starts nothing, and on another ESP it
-    /// may be an old GRUB, which a --reformat of its filesystem
-    /// (REFORMAT_GRUB) breaks.
-    fn vitruvian_loader(
-        &self,
-        e: &Value,
-        owns: &[String],
-        written: bool,
-        reformat_grub: bool,
-    ) -> Option<Loader<'_>> {
-        let l = self.loader_of(e, owns, written)?;
-        if !matches!(l, Loader::Own) {
-            return Some(l);
+    /// may be an old GRUB, which a --reformat of its filesystem breaks.
+    fn vitruvian_loader(&self, e: &Value, owns: &[String], written: bool) -> Option<Loader<'_>> {
+        // autorewritten
+        let loader = self.loader_of(e, owns, written)?;
+        if !matches!(loader, Loader::Own) {
+            return Some(loader);
         }
-        let on = e.at(&["partition", "device"]).and_then(Value::as_str);
-        if self
-            .grub_esp_part()
-            .is_some_and(|(_, p)| on != Some(p.name.as_str()))
-        {
-            return Some(if reformat_grub { Loader::Unknown } else { l });
+        let device = e.str_at(&["partition", "device"]);
+        let on_another = |(_, part): (&Disk, &Part)| device != Some(&part.name);
+        if self.grub_esp_part().is_some_and(on_another) {
+            return Some(if self.reformat_reaches_grub() {
+                Loader::Unknown
+            } else {
+                loader
+            });
         }
-        let norm = crate::load::efidedupe::norm_path;
-        let path = norm(&s(e, "file")?);
-        let n = self.boot_names();
-        let there = path == norm(&format!("EFI/{}/{}", owns[0], n.grub))
-            || (written && path == norm(n.fallback))
+        let path = norm_path(e.get_str("file")?);
+        let names = self.boot_names();
+        let is_there = path == norm_path(&format!("EFI/{}/{}", owns[0], names.grub))
+            || (written && path == norm_path(names.fallback))
             || self
                 .grub_esp_files()
                 .iter()
-                .any(|f| s(f, "path").is_some_and(|p| norm(&p) == path));
-        there.then_some(l)
+                .any(|f| f.get_str("path").is_some_and(|p| norm_path(p) == path));
+        is_there.then_some(loader)
+    }
+
+    /// What the boot entry E starts (`vitruvian_loader`), if anything.
+    fn vitruvian_entry(&self, e: &Value, owns: &[String], written: bool) -> Option<Start<'_>> {
+        let loader = self.vitruvian_loader(e, owns, written)?;
+        Some(Start {
+            number: s(e, "number"),
+            file: s(e, "file")?,
+            loader,
+        })
     }
 
     /// Whether --reformat makes again the filesystem that EFI/OTHER's menu,
     /// its loader on ESP, is on: EFI/debian's, by its grub.cfg there
     /// (`debian_grub_stub`).  None: the dump doesn't say which one it is.
     fn reformat_reaches_menu(&self, other: &str, esp: &Value) -> Option<bool> {
+        // autorewritten
         if self.opts.reformats.is_empty() {
             return Some(false);
         }
         if !other.eq_ignore_ascii_case("debian") {
             return None;
         }
-        let on: Vec<&str> = esp
-            .at(&["contents", "debian_grub_stub", "search_uuids"])?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        if on.is_empty() {
+        let searched = esp.arr_at(&["contents", "debian_grub_stub", "search_uuids"]);
+        let searched: Vec<&str> = searched.iter().filter_map(Value::as_str).collect();
+        if searched.is_empty() {
             return None;
         }
-        let (fstab, leaves) = (self.layout.arr(&["storage", "fstab"]), self.leaves());
-        Some(self.opts.reformats.iter().any(|(m, _)| {
-            let line = fstab.iter().find(|e| s(e, "file").as_ref() == Some(m));
-            let dev = line.and_then(|e| s(e, "resolves_to"));
-            let leaf = dev.and_then(|d| leaves.iter().find(|(n, _)| *n == d));
-            // (One that isn't found may be it.)
-            leaf.and_then(|(_, c)| s(c, "uuid"))
-                .is_none_or(|u| on.iter().any(|x| x.eq_ignore_ascii_case(&u)))
+        let leaves = self.leaves();
+        let uuid_at = |dir: &str| {
+            let mut lines = self.layout.arr(&["storage", "fstab"]).iter();
+            let line = lines.find(|e| e.get_str("file") == Some(dir))?;
+            let device = line.get_str("resolves_to")?;
+            let (_, content) = leaves.iter().find(|(name, _)| *name == device)?;
+            content.get_str("uuid")
+        };
+        let mut reformats = self.opts.reformats.iter();
+        // (One that isn't found may be it.)
+        Some(reformats.any(|(dir, _)| {
+            uuid_at(dir).is_none_or(|u| searched.iter().any(|x| x.eq_ignore_ascii_case(u)))
         }))
     }
 
@@ -601,119 +651,141 @@ impl Builder<'_> {
     /// whose it is, or where its menu is.  Nothing where a disk that holds
     /// something has no target: the plan is refused.
     pub(super) fn vitruvian_start(&self, owns: &[String], written: bool) -> Option<String> {
+        // autorewritten
         let unmapped = |d: &Disk| d.used && self.names.mapping.target_of(&d.name).is_none();
         if self.layout.disks.iter().any(unmapped) {
             return None;
         }
         let own = &owns[0];
         let fix = self.own_entry_fix(own);
-        let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
-        let entries = self.layout_entries();
-        let order = self.boot_order();
-        let starts = |e: &Value| {
-            let l = self.vitruvian_loader(e, owns, written, reformat_grub)?;
-            Some((s(e, "number"), s(e, "file")?, l))
-        };
-        let sources: Vec<_> = order
-            .iter()
-            .filter_map(|n| entries.iter().find(|e| s(e, "number").as_ref() == Some(n)))
-            .filter_map(|e| starts(e))
-            .collect();
+        let start = |e: &Value| self.vitruvian_entry(e, owns, written);
+        let sources = self.ordered_entries().into_iter();
+        let sources: Vec<Start<'_>> = sources.filter_map(start).collect();
         let nothing_in_order = sources.is_empty();
-        // Why the entry (its number, file and loader), first of those that
-        // start anything, may stop there: another system's, its menu gone.
-        let stops = |(_, by, l): &(Option<String>, String, Loader<'_>)| {
-            let Loader::Other(d, esp) = l else {
-                return None;
-            };
-            let why = match self.menu_not_restored(d, esp) {
-                Some((why, _)) => why,
-                None if self.reformat_reaches_menu(d, esp) == Some(true) => {
-                    "its menu may be on a filesystem that --reformat makes again".into()
-                }
-                None => return None,
-            };
-            Some(format!(
-                "EFI/{d}'s loader is the first in the boot order that starts anything, by the entry for {by}, and {why}: it can stop there with nothing to start, and not go on to this system's. After the restore, {fix}"
-            ))
-        };
-        let made: Vec<_> = if self.opts.no_nvram {
+        let made: Vec<Start<'_>> = if self.opts.no_nvram {
             // On the source's machine its entries may be there still, ahead
             // of the fallback.  (With that not WRITTEN, the WARNING below.)
-            if let Some(why) = sources.first().filter(|_| written).and_then(stops) {
+            let first = sources.first().filter(|_| written);
+            if let Some(why) = first.and_then(|first| self.may_stop(first, &fix)) {
                 return Some(format!(
                     "WARNING: --no-nvram: if the firmware still has the source's entries, {why}"
                 ));
             }
             Vec::new()
         } else {
-            let first = self.own_first.as_ref().and_then(|(e, _)| starts(e));
+            let first = self.own_first.as_ref().and_then(|(e, _)| start(e));
             first.into_iter().chain(sources).collect()
         };
-        if let Some((_, _, Loader::Own)) = made.first() {
-            return None;
-        }
-        if let Some(why) = made.first().and_then(stops) {
-            return Some(format!("WARNING: {why}"));
-        }
-        if let Some((_, by, l)) = made.first().filter(|_| reformat_grub) {
-            if !matches!(l, Loader::Other(d, _) if installers_efi_dir(d)) {
+        let reformat_grub = self.reformat_reaches_grub();
+        if let Some(first) = made.first() {
+            if matches!(first.loader, Loader::Own) {
+                return None;
+            }
+            if let Some(why) = self.may_stop(first, &fix) {
+                return Some(format!("WARNING: {why}"));
+            }
+            let is_installers =
+                matches!(&first.loader, Loader::Other(dir, _) if installers_efi_dir(dir));
+            if reformat_grub && !is_installers {
                 return Some(format!(
-                    "WARNING: --reformat: the first entry in the boot order that starts anything starts {by}, left as restored. If that is this system's own GRUB, it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {fix}"
+                    "WARNING: --reformat: the first entry in the boot order that starts anything starts {}, left as restored. If that is this system's own GRUB, it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {fix}",
+                    first.file
                 ));
             }
         }
-        if written || made.iter().any(|(_, _, l)| matches!(l, Loader::Own)) {
+        if written || made.iter().any(|m| matches!(m.loader, Loader::Own)) {
             return None;
         }
-        // What started the source: an entry that is made again, or, where
-        // `BootCurrent` names no loader file and nothing in the order starts
-        // anything, the fallback.
-        let current = self.layout.str_at(&["boot", "efi", "boot_current"]);
-        let all = self.layout.arr(&["boot", "efi", "entries"]);
-        let names_file = all
-            .iter()
-            .any(|e| s(e, "number").as_deref() == current && s(e, "file").is_some());
-        let by_fallback = current.is_some() && !names_file && nothing_in_order;
-        let fb = self.boot_names().fallback;
+        let by_fallback = nothing_in_order && self.current_names_no_file();
         let started = if reformat_grub {
             None
         } else if by_fallback {
-            self.fallback_loader(owns, written)
-                .map(|l| (fb.to_string(), l))
+            self.fallback_loader(owns, written).map(|loader| Start {
+                number: None,
+                file: self.boot_names().fallback.to_string(),
+                loader,
+            })
         } else {
-            let again = made
-                .into_iter()
-                .find(|(n, ..)| n.is_some() && n.as_deref() == current);
-            again.map(|(_, by, l)| (by, l))
+            let current = self.layout.str_at(&["boot", "efi", "boot_current"]);
+            let mut made = made.into_iter();
+            made.find(|m| m.number.is_some() && m.number.as_deref() == current)
         };
+        let as_before = started.map_or(AsBefore::No, |started| {
+            self.starts_as_before(&started, by_fallback, own, &fix)
+        });
+        match as_before {
+            AsBefore::Yes => None,
+            AsBefore::Unsure(note) => Some(note),
+            AsBefore::No => Some(self.may_not_start(owns, &self.fallback_kept(owns))),
+        }
+    }
+
+    /// Why FIRST, which goes before all else that starts anything, may stop
+    /// there: it is another system's, its menu gone.  FIX: what to do then.
+    fn may_stop(&self, first: &Start<'_>, fix: &str) -> Option<String> {
+        // autorewritten
+        let Loader::Other(dir, esp) = &first.loader else {
+            return None;
+        };
+        let why = if let Some((why, _)) = self.menu_not_restored(dir, esp) {
+            why
+        } else if self.reformat_reaches_menu(dir, esp) == Some(true) {
+            "its menu may be on a filesystem that --reformat makes again".into()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "EFI/{dir}'s loader is the first in the boot order that starts anything, by the entry for {}, and {why}: it can stop there with nothing to start, and not go on to this system's. After the restore, {fix}",
+            first.file
+        ))
+    }
+
+    /// Whether `BootCurrent` is an entry that names no loader file, as the
+    /// one for the disk is: that starts the fallback.
+    fn current_names_no_file(&self) -> bool {
+        let Some(current) = self.layout.str_at(&["boot", "efi", "boot_current"]) else {
+            return false;
+        };
+        let mut entries = self.layout.arr(&["boot", "efi", "entries"]).iter();
+        !entries.any(|e| e.get_str("number") == Some(current) && e.get_str("file").is_some())
+    }
+
+    /// Whether STARTED, what started the source (`BY_FALLBACK`: the fallback),
+    /// starts the restored machine too.  FIX: what makes OWN start.
+    fn starts_as_before(
+        &self,
+        started: &Start<'_>,
+        by_fallback: bool,
+        own: &str,
+        fix: &str,
+    ) -> AsBefore {
+        // autorewritten
+        let by = &started.file;
         let same = "is left as restored, so it should start the restored machine the same way";
-        match started {
-            Some((_, Loader::Own)) => return None,
-            Some((by, Loader::Other(d, esp))) if self.menu_not_restored(&d, esp).is_none() => {
-                if by_fallback && !installers_efi_dir(&d) {
-                    return Some(format!(
-                        "the loader that started the source, {by}, {same}. It is a copy of EFI/{d}'s, {}; to start this system from EFI/{own}, {fix}",
-                        self.whose_dir(&d)
-                    ));
-                }
-                match self.reformat_reaches_menu(&d, esp) {
-                    Some(true) => {}
-                    Some(false) => return None,
-                    None => {
-                        return Some(format!(
-                            "--reformat: the loader that started the source, {by}, is EFI/{d}'s and is left as restored; the dump doesn't say which filesystem its menu is on. If --reformat makes that one again, {fix}"
-                        ));
-                    }
-                }
-            }
-            Some((by, Loader::Unknown)) => {
-                return Some(format!(
+        let (dir, esp) = match &started.loader {
+            Loader::Own => return AsBefore::Yes,
+            Loader::Unknown => {
+                return AsBefore::Unsure(format!(
                     "the loader that started the source, {by}, {same}. Whose it is isn't known (this system's old GRUB, or another system's); to start this system from EFI/{own}, {fix}"
                 ));
             }
-            _ => {}
+            Loader::Other(dir, esp) => (dir, esp),
+        };
+        if self.menu_not_restored(dir, esp).is_some() {
+            return AsBefore::No;
         }
-        Some(self.may_not_start(owns, &self.fallback_kept(owns)))
+        if by_fallback && !installers_efi_dir(dir) {
+            return AsBefore::Unsure(format!(
+                "the loader that started the source, {by}, {same}. It is a copy of EFI/{dir}'s, {}; to start this system from EFI/{own}, {fix}",
+                self.whose_dir(dir)
+            ));
+        }
+        match self.reformat_reaches_menu(dir, esp) {
+            Some(true) => AsBefore::No,
+            Some(false) => AsBefore::Yes,
+            None => AsBefore::Unsure(format!(
+                "--reformat: the loader that started the source, {by}, is EFI/{dir}'s and is left as restored; the dump doesn't say which filesystem its menu is on. If --reformat makes that one again, {fix}"
+            )),
+        }
     }
 }

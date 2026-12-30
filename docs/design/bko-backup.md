@@ -2695,7 +2695,11 @@ a stick plugged in.)*  Where this spec left it open:
   (`stick_other_machine`), or one of the same `repository_id` with a
   later `sequence` (`stick_newer`: another copy of the machine wrote
   it, or it is a backup no longer checked), its `.sha256` matching or
-  not.  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
+  not.  Nothing is written either when a system.json is there and can't be
+  read (a disk error), as it may be one of these: `stick_write_failed`
+  (exit 1), saying to remove it if it stays so.  One that isn't text or
+  JSON is replaced.
+  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
   later copy too (exit 3, why said, the stick, `stick.json` and
   sticks.json as they were); its first build replaced it with the newest
   checked backup.  The tool can't tell a backup damaged, unchecked or

@@ -14,7 +14,8 @@
 //!   stick` alone (decided by the user 2026-12-22): a run numbers its backup
 //!   after a copy whose `.sha256` matches, so it writes over that one and
 //!   notes it (`other_machine`; open question 23 in
-//!   docs/design/bko-backup.md).
+//!   docs/design/bko-backup.md).  One that is there and can't be read may be
+//!   either, so it stops the write.
 //! - A leftover `system.json.new` or `stick.json.new` (a write cut off) is
 //!   removed.
 //! - `stick.json`'s `stick_id`, null until the first write, is set (`.new`,
@@ -242,7 +243,9 @@ pub(super) fn put_stick_json(m: &mut dyn Media, at: &Path, v: &Value) -> std::io
 /// Why the system.json now in the machine's folder D refuses (3) this write
 /// of DOC: it names another machine (`stick_other_machine`), or it is a later
 /// backup of the same repository (`stick_newer`), its `.sha256` matching or
-/// not.  One that can't be read, or isn't JSON, refuses nothing.
+/// not.  One that isn't text or JSON refuses nothing, nor does one that isn't
+/// there.  Any other error reading it stops the write (`stick_write_failed`,
+/// 1): it may be either of the two.
 ///
 /// A run seldom meets the second: its step 8 takes the `sequence` of a
 /// copy whose `.sha256` matches, so what it writes is later still, and
@@ -250,10 +253,22 @@ pub(super) fn put_stick_json(m: &mut dyn Media, at: &Path, v: &Value) -> std::io
 /// any run does it, a timer's too.
 fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
     // autorewritten
-    let Some(there) = fs::read_to_string(d.join(SYSTEM))
-        .ok()
-        .and_then(|text| bko_holt::json::parse(&text).ok())
-    else {
+    // (Not `read_to_string`, whose error for what isn't UTF-8 is no read
+    // error.)
+    let bytes = match fs::read(d.join(SYSTEM)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(failed(
+                "stick_write_failed",
+                format!(
+                    "the stick's {MACHINES}/{folder}/{SYSTEM} can't be read ({e}), so it may be another machine's or a later backup; nothing was written.  If it stays unreadable, remove it from the stick to have this machine's written"
+                ),
+            ));
+        }
+    };
+    let text = std::str::from_utf8(&bytes).ok();
+    let Some(there) = text.and_then(|text| bko_holt::json::parse(text).ok()) else {
         return Ok(());
     };
     if let Some(id) = there.str_at(&["machine", "install_id"])
@@ -394,8 +409,8 @@ fn already_there(d: &Path, w: &ToWrite<'_>, fits: &StickWrite) -> Option<Vec<u8>
 /// # Errors
 ///
 /// Refused (3): the partition isn't S's, another machine's folder, or a
-/// later backup there.  Failed (1): stopped before writing; a read or
-/// write failed.
+/// later backup there.  Failed (1): stopped before writing; a read (of the
+/// machine's system.json there too) or write failed.
 pub fn write(
     m: &mut dyn Media,
     at: &Path,
@@ -1202,6 +1217,56 @@ mod tests {
         other_machine(&t.path().join("no"), us, &new).unwrap();
         fs::write(t.path().join(SYSTEM), b"\xff").unwrap();
         other_machine(t.path(), us, &new).unwrap();
+    }
+
+    /// What is there and can't be read may be another machine's, or later.
+    #[test]
+    fn a_copy_that_cannot_be_read_stops_the_write() {
+        let new = parse(&fixture::system(8, "")).unwrap();
+        let system = |t: &TempDir| t.path().join(SYSTEM);
+        // Nothing there, or a link to nothing.
+        let t = dir_with(&[]);
+        other_machine(t.path(), LOVELACE, &new).unwrap();
+        symlink("nothing", system(&t)).unwrap();
+        other_machine(t.path(), LOVELACE, &new).unwrap();
+        // The machine's folder is a file; a folder has the file's name; a
+        // file that can't be opened (but by root).
+        let file = dir_with(&[("m", "")]);
+        let folder = dir_with(&[("m/system.json/", "")]);
+        let closed = dir_with(&[("m/system.json", &fixture::system(9, ""))]);
+        set_mode(&closed.path().join("m/system.json"), 0o000).unwrap();
+        for t in [file, folder, closed] {
+            let d = t.path().join("m");
+            let Err(why) = fs::read(d.join(SYSTEM)) else {
+                eprintln!("skipped: a file opens whatever its mode (root)");
+                continue;
+            };
+            let e = other_machine(&d, LOVELACE, &new).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Failed, "stick_write_failed"));
+            assert_eq!(
+                e.text,
+                format!(
+                    "the stick's backotter/machines/{LOVELACE}/system.json can't be read ({why}), so it may be another machine's or a later backup; nothing was written.  If it stays unreadable, remove it from the stick to have this machine's written"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_read_is_left_as_it_was() {
+        let mut fx = usb();
+        let s = fx.the_stick();
+        let at = fx.mount("/dev/sdc3", true).unwrap();
+        fs::create_dir_all(at.join(ours("system.json/kept"))).unwrap();
+        for leftover in [ours(NEW), STICK_NEW.to_string()] {
+            fs::write(at.join(leftover), "cut off").unwrap();
+        }
+        let before = [holds(&at.join(home())), holds(&at.join("backotter"))];
+        let e = write_at(&mut fx, &at, &s, &fixture::system(1, ""), None).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Failed, "stick_write_failed"));
+        let after = [holds(&at.join(home())), holds(&at.join("backotter"))];
+        assert_eq!(after, before);
+        assert_eq!(fx.uuids_made(), 0);
     }
 
     #[test]

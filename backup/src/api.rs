@@ -105,12 +105,13 @@ pub fn error_doc(stop: &Stop) -> String {
 }
 
 /// Writes TEXT on standard output, ignoring errors: a reader gone must not
-/// panic the tool (`print!` would).
+/// panic the tool (std's `print!` would).  A caller that must know the text
+/// arrived whole uses `write_whole`.
 pub fn write_stdout(text: &str) {
     let _ = write_whole(&mut std::io::stdout().lock(), text);
 }
 
-/// Writes TEXT to OUT, all of it.
+/// Writes TEXT to OUT, all of it, and flushes OUT.
 ///
 /// # Errors
 ///
@@ -120,14 +121,12 @@ pub fn write_whole(out: &mut impl Write, text: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// TEXT on standard error, errors ignored: `eprintln!` panics when the
-/// write fails (a hung-up terminal after SIGHUP gives EIO, a closed pipe
-/// EPIPE), and a panic there would skip the run's exit path (its secrets
-/// zeroed, result.json, the log copied).
+/// Writes TEXT on standard error, ignoring errors: std's `eprintln!` panics
+/// when the write fails (a hung-up terminal after SIGHUP gives EIO, a closed
+/// pipe EPIPE), and a panic there would skip the run's exit path (its
+/// secrets zeroed, result.json, the log copied).
 pub fn write_stderr(text: &str) {
-    let mut err = std::io::stderr().lock();
-    let _ = err.write_all(text.as_bytes());
-    let _ = err.flush();
+    let _ = write_whole(&mut std::io::stderr().lock(), text);
 }
 
 #[cfg(test)]

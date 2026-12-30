@@ -3,7 +3,7 @@ use super::scrub::contains_word;
 use super::seal::Sealer;
 use super::shapes::UNABLE;
 use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
-use super::{Edge, Kind, Sub};
+use super::{Edge, Entry, Kind, Sub};
 use crate::report::udev_encode;
 
 impl Sealer {
@@ -350,13 +350,15 @@ impl Sealer {
         }
         let pseudo = if kind == Kind::KeyFile {
             // The directory stays (it says where a key lives: in the
-            // restored tree, or on a stick); the file's name goes, wherever
-            // load puts the file.
+            // restored tree, or on a stick), but for the names in it; the
+            // file's name goes, wherever load puts the file.
             let (dir, base) = orig.rsplit_once('/').unwrap_or(("", orig));
+            let dir = self.names.text(dir);
             let ext = base
                 .rsplit_once('.')
                 .map(|(_, e)| format!(".{e}"))
                 .filter(|e| e.len() <= 5)
+                .filter(|e| !self.is_name(e))
                 .unwrap_or_default();
             let p = self.next("keyfile", |n| vec![format!("keyfile{n}{ext}")]);
             if base.len() >= 3 {
@@ -369,6 +371,14 @@ impl Sealer {
         self.entry(kind, orig, &pseudo);
         self.sub(orig, &pseudo, Edge::Any);
         self.name_bin(orig, &pseudo);
+    }
+
+    /// Whether the ending EXT (`.ada`) is a name that is replaced, in any
+    /// case, or holds a string to strip.
+    fn is_name(&self, ext: &str) -> bool {
+        let name = ext[1..].to_lowercase();
+        let is = |e: &Entry| e.original.to_lowercase() == name;
+        self.names.entries.iter().any(is) || self.names.text(ext) != ext
     }
 
     /// A value too short to replace wherever it appears (an sftp folder,
@@ -457,11 +467,6 @@ impl Sealer {
         self.entry(Kind::Id, orig, &p);
         self.r.stripped.push(p.clone());
         self.name_bin(orig, &p);
-        // A key file's folder holds it: the file's name alone is replaced
-        // then (`path`), not the whole path, which keeps the folder.
-        self.r
-            .subs
-            .retain(|s| !(s.edge == Edge::Any && s.to.contains("/keyfile") && s.to.contains(orig)));
         // In values and text wherever it is, but never in an object key:
         // bko-holt's keys are its own words, not the user's.  Inside words
         // as well where it is a name that is replaced as a word.

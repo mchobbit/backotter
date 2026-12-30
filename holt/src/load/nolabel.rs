@@ -299,11 +299,61 @@ fn write_list(list: &Path, paths: &BTreeSet<PathBuf>) -> Result<(), String> {
     write().map_err(|e| format!("{}: {e}", list.display()))
 }
 
-/// The paths by an earlier run of this stage: LIST's, all of them, of one that
-/// stopped; or of one that was through (.done), without those that have a
-/// label now.  None had one when it ended, so somebody else gave it (a
-/// relabelling, a start of the restored system), and it stays.  None without a
-/// whole list, which is said where a part of one is there.
+/// Those of LISTED that have a label now, as `paths` finds them; what can't be
+/// looked at into WARNED. For an empty list the tree isn't read.
+fn labelled_now(
+    listed: &BTreeSet<PathBuf>,
+    target: &str,
+    dirs: &[&str],
+    attr: &str,
+    warned: &mut Vec<String>,
+) -> Vec<Found> {
+    // autorewritten
+    if listed.is_empty() {
+        return Vec::new();
+    }
+    let mut found = paths(target, dirs, attr, warned).unwrap_or_else(|e| {
+        warned.push(e);
+        Vec::new()
+    });
+    found.retain(|f| f.label && listed.contains(&f.name));
+    found
+}
+
+/// The list of a run that was through (.done), if it is whole and no run since
+/// has left LIST.
+fn list_of_done(list: &Path) -> Option<BTreeSet<PathBuf>> {
+    let b = std::fs::read(done_path(list)).ok()?;
+    if list.exists() {
+        return None;
+    }
+    parse_list(&b)
+}
+
+/// LIST, of a run that stopped. None without a whole one, which WARNED says
+/// where there is something under its name.
+fn list_of_stopped(list: &Path, warned: &mut Vec<String>) -> Option<BTreeSet<PathBuf>> {
+    // autorewritten
+    let why = match std::fs::read(list) {
+        Ok(b) => match parse_list(&b) {
+            Some(listed) => return Some(listed),
+            None => "not a whole list of this bko-holt's".into(),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => e.to_string(),
+    };
+    warned.push(format!(
+        "{}: {why}: discarded, and a new one is made",
+        list.display()
+    ));
+    None
+}
+
+/// The paths by an earlier run of this stage, if it left a whole list. All of
+/// them of one that stopped: a label there is setfiles's. Of one that was
+/// through, those that have no label now: none had one when it ended, so
+/// somebody else gave it (a relabelling, a start of the restored system), and
+/// it stays; the rest is written as LIST again.
 fn earlier(
     list: &Path,
     target: &str,
@@ -311,36 +361,26 @@ fn earlier(
     attr: &str,
     warned: &mut Vec<String>,
 ) -> Result<Option<BTreeSet<PathBuf>>, String> {
-    let was = std::fs::read(done_path(list)).ok();
-    if let Some(mut l) = was.filter(|_| !list.exists()).and_then(|b| parse_list(&b)) {
-        if !l.is_empty() {
-            let found = paths(target, dirs, attr, warned).unwrap_or_else(|e| {
-                warned.push(e);
-                Vec::new()
-            });
-            for f in found.iter().filter(|f| f.label) {
-                l.remove(&f.name);
-            }
-        }
-        write_list(list, &l)?;
-        return Ok(Some(l));
-    }
-    let why = match std::fs::read(list) {
-        Ok(b) => match parse_list(&b) {
-            None => "not a whole list of this bko-holt's".into(),
-            l => return Ok(l),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => e.to_string(),
+    // autorewritten
+    let Some(mut listed) = list_of_done(list) else {
+        return Ok(list_of_stopped(list, warned));
     };
-    warned.push(format!(
-        "{}: {why}: discarded, and a new one is made",
-        list.display()
-    ));
-    Ok(None)
+    for f in labelled_now(&listed, target, dirs, attr, warned) {
+        listed.remove(&f.name);
+    }
+    write_list(list, &listed)?;
+    Ok(Some(listed))
 }
 
-/// `keep`, of the attribute ATTR: what it did, and its warnings.  With no
+/// Whether the tree at TARGET has the config without which setfiles isn't run.
+/// One that can't be found or read is none (a link loop), as for that step's
+/// own `[ -f /etc/selinux/config ]`.
+fn has_config(target: &str) -> bool {
+    let config = Path::new(target).join("etc/selinux/config");
+    matches!(resolve_in_target(target, &config), Ok(Some(c)) if c.is_file())
+}
+
+/// `keep`, of the attribute ATTR: what it did, and its warnings. With no
 /// OWNER (`kept.for`) an old list doesn't count.
 fn keep(
     list: &Path,
@@ -349,22 +389,19 @@ fn keep(
     dirs: &[&str],
     attr: &str,
 ) -> Result<(String, Vec<String>), String> {
+    // autorewritten
     let mut warned = Vec::new();
     let all = dirs.join(" and ");
-    if owner.exists() {
-        if let Some(l) = earlier(list, target, dirs, attr, &mut warned)? {
-            let said = format!(
-                "{} paths of {all} had no SELinux label, by an earlier run's list",
-                l.len()
-            );
-            return Ok((said, warned));
-        }
+    if owner.exists()
+        && let Some(listed) = earlier(list, target, dirs, attr, &mut warned)?
+    {
+        let said = format!(
+            "{} paths of {all} had no SELinux label, by an earlier run's list",
+            listed.len()
+        );
+        return Ok((said, warned));
     }
-    // What can't be found or read is none (a link loop), as for the setfiles
-    // step's own `[ -f /etc/selinux/config ]`.
-    let config = Path::new(target).join("etc/selinux/config");
-    let config = resolve_in_target(target, &config).unwrap_or_default();
-    let found = if config.is_some_and(|c| c.is_file()) {
+    let found = if has_config(target) {
         paths(target, dirs, attr, &mut warned)?
     } else {
         Vec::new()
@@ -375,23 +412,21 @@ fn keep(
         .map(|f| f.name)
         .collect();
     write_list(list, &none)?;
-    Ok((
-        format!("{} paths of {all} have no SELinux label", none.len()),
-        warned,
-    ))
+    let said = format!("{} paths of {all} have no SELinux label", none.len());
+    Ok((said, warned))
 }
 
 /// `back`, of the attribute ATTR: the paths whose label it took off, and its
-/// warnings.  The list goes on under its .done name once all is done; with a
+/// warnings. The list goes on under its .done name once all is done; with a
 /// warning it stays.
 fn back(list: &Path, target: &str, dirs: &[&str], attr: &str) -> (Vec<String>, Vec<String>) {
+    // autorewritten
     let (mut done, mut warned) = (Vec::new(), Vec::new());
-    let none = match std::fs::read(list) {
-        Ok(b) => parse_list(&b).ok_or_else(|| "not a whole list of no-label's".to_string()),
-        Err(e) => Err(e.to_string()),
-    };
-    let none = match none {
-        Ok(l) => l,
+    let listed = std::fs::read(list)
+        .map_err(|e| e.to_string())
+        .and_then(|b| parse_list(&b).ok_or_else(|| "not a whole list of no-label's".into()));
+    let listed = match listed {
+        Ok(listed) => listed,
         Err(e) => {
             warned.push(format!(
                 "{}: {e}: what had no SELinux label in {} may have one now",
@@ -401,28 +436,21 @@ fn back(list: &Path, target: &str, dirs: &[&str], attr: &str) -> (Vec<String>, V
             return (done, warned);
         }
     };
-    let found = if none.is_empty() {
-        Vec::new()
-    } else {
-        paths(target, dirs, attr, &mut warned).unwrap_or_else(|e| {
-            warned.push(e);
-            Vec::new()
-        })
-    };
-    for f in found.iter().filter(|f| f.label && none.contains(&f.name)) {
+    for f in labelled_now(&listed, target, dirs, attr, &mut warned) {
         let p = f.at.display();
         match Real.remove_xattr(&f.at, attr) {
             Ok(()) => done.push(p.to_string()),
+            // Gone since the look at it.
             Err(e) if e.raw_os_error() == Some(ENODATA) => {}
             Err(e) => warned.push(format!(
                 "{p}: the SELinux label it hadn't got on the source is NOT taken off: {e}"
             )),
         }
     }
-    if warned.is_empty() {
-        if let Err(e) = std::fs::rename(list, done_path(list)) {
-            warned.push(format!("{}: {e}: not renamed", list.display()));
-        }
+    if warned.is_empty()
+        && let Err(e) = std::fs::rename(list, done_path(list))
+    {
+        warned.push(format!("{}: {e}: not renamed", list.display()));
     }
     (done, warned)
 }

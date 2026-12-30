@@ -1,5 +1,5 @@
 //! Users and groups of the restored system, from its own `/etc/passwd` and
-//! `/etc/group`.  The rescue system's are never asked: the same name has
+//! `/etc/group`.  The rescue system's are never asked: the same name can have
 //! another number there.
 
 use crate::entry::RelPath;
@@ -7,31 +7,31 @@ use crate::target::Target;
 use std::collections::HashMap;
 
 /// The largest passwd or group file taken: hundreds of thousands of users.
-/// The table takes some twenty times as much for the shortest lines.
+/// With the shortest lines its table takes some twenty times as much memory.
 pub const FILE_MAX: u64 = 16 << 20;
 
+/// The numbers of the restored system's users and groups, by their names.
 #[derive(Debug, Default)]
 pub struct Ids {
     users: HashMap<Vec<u8>, u32>,
     groups: HashMap<Vec<u8>, u32>,
-    /// A file is there and can't be read, a link for one.  Its names are
-    /// then unknown; one that isn't there has none.
+    /// Which file is there and can't be read, and why; it is a link, for
+    /// one.  Its names are then unknown.  A file that isn't there just has
+    /// none.
     pub unread: Option<String>,
 }
 
 impl Ids {
+    /// What the two files in TARGET have.
     pub fn read(target: &mut Target) -> Self {
+        // autorewritten
         let mut unread: Vec<String> = Vec::new();
-        let mut table = |path: &str| {
-            let text = RelPath::clean(path.as_bytes()).and_then(|p| {
-                let text = target.read(&p, FILE_MAX);
-                text.map_err(|e| format!("{}: {e}", p.show()))
-            });
-            let text = text.unwrap_or_else(|e| {
+        let mut table = |path: &str| match text(target, path) {
+            Ok(text) => parse(&text),
+            Err(e) => {
                 unread.push(e);
-                None
-            });
-            parse(&text.unwrap_or_default())
+                HashMap::new()
+            }
         };
         Self {
             users: table("etc/passwd"),
@@ -40,8 +40,8 @@ impl Ids {
         }
     }
 
-    /// The first line with NAME, as `getpwnam` does; a name of digits only
-    /// is a number unless a line has it.
+    /// The number in the first line with NAME, as `getpwnam` finds it.  Where
+    /// no line has it, a name of digits only is that number.
     pub fn user(&self, name: &[u8]) -> Option<u32> {
         self.users.get(name).copied().or_else(|| number(name))
     }
@@ -50,6 +50,15 @@ impl Ids {
     pub fn group(&self, name: &[u8]) -> Option<u32> {
         self.groups.get(name).copied().or_else(|| number(name))
     }
+}
+
+/// What is in the file at PATH, nothing if there is none; or why it can't be
+/// read.
+fn text(target: &mut Target, path: &str) -> Result<Vec<u8>, String> {
+    let path = RelPath::clean(path.as_bytes())?;
+    let text = target.read(&path, FILE_MAX);
+    let text = text.map_err(|e| format!("{}: {e}", path.show()))?;
+    Ok(text.unwrap_or_default())
 }
 
 /// Name and number, the first and third field in both files.  NIS's `+` and

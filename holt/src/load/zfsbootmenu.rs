@@ -32,6 +32,7 @@
 use super::commands::{Builder, Cmd};
 use super::shell_quote;
 use crate::json::Value;
+use crate::keylink;
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
@@ -57,6 +58,51 @@ fn key_file_check(k: &str, r: &str, raw: bool, msg: &str) -> String {
         )
     };
     format!("{same} || {{ echo {} >&2; exit 1; }}", shell_quote(msg))
+}
+
+/// What the check of a restored key file says when it can't pass.
+struct KeyFileTexts {
+    /// `bko-holt key-path` refused the file, and said why itself.
+    refused: String,
+    /// `bko-holt key-path` couldn't be run; its exit status comes after this.
+    not_run: String,
+    /// The file isn't the key.
+    another_key: String,
+}
+
+impl KeyFileTexts {
+    /// Those on Linux, where the step fails, for encryption root NAME: PATH is
+    /// its key file on the restored system, KEY the file --key-file gave.
+    fn errors(name: &str, path: &str, key: &str) -> Self {
+        // autorewritten
+        Self {
+            refused: format!(
+                "ZFS encryption root {name}: bko-holt key-path refused the restored key file {path} (above), so it can't be checked against the key --key-file {name}={key} gave, and the initramfs may carry no key that opens the pool. Nothing was changed: the pool opens with that key. To go on, put {path} (or the file a symbolic link on its path leads to, on a filesystem the restore brings back) back in the restored tree as the source had it, and run the boot stage again"
+            ),
+            not_run: format!(
+                "ZFS encryption root {name}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {path} was not checked; exit status"
+            ),
+            another_key: format!(
+                "ZFS encryption root {name}: the restored {path} is not the key --key-file {name}={key} gave, so the initramfs would carry a key that does not open the pool; give the key the source kept there"
+            ),
+        }
+    }
+
+    /// Those on the other systems, where the step only warns.
+    fn warnings(name: &str, path: &str, key: &str) -> Self {
+        // autorewritten
+        Self {
+            refused: format!(
+                "warning: ZFS encryption root {name}: the restored key file {path} can't be checked (above): if it isn't the key --key-file {name}={key} gave, {name} stays locked"
+            ),
+            not_run: format!(
+                "warning: ZFS encryption root {name}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {path} was not checked; exit status"
+            ),
+            another_key: format!(
+                "warning: ZFS encryption root {name}: the restored {path}, where the restored system looks for its key, is not the key --key-file {name}={key} gave: put that key there, or {name} stays locked"
+            ),
+        }
+    }
 }
 
 impl Builder<'_> {
@@ -119,70 +165,62 @@ impl Builder<'_> {
     }
 
     /// The boot stage's check of each encryption root whose key file is in
-    /// the restored tree and whose key --key-file gave: the restored file
-    /// (resolved inside the target T by `bko-holt key-path`; a refusal
-    /// fails the step) is that key, byte for byte but for the one
-    /// newline at the end libzfs drops from a passphrase or hex key
-    /// (`key_file_check`).  The restored file is never rewritten.
-    /// Off Linux, where no initramfs has it, another key is a warning.
+    /// the tree restored at T and whose key --key-file gave: the restored
+    /// file is that key, byte for byte but for the one newline at the end
+    /// libzfs drops from a passphrase or hex key (`key_file_check`).  It is
+    /// never rewritten.
+    ///
+    /// On Linux the step fails on another key, on a file that `bko-holt
+    /// key-path` refuses and when key-path can't be run: the initramfs made
+    /// after it carries the file.  Elsewhere no initramfs does, and each of
+    /// these is only a warning.
     pub(crate) fn zfs_key_file_checks(&self, t: &str) -> Vec<Cmd> {
-        let mut out = Vec::new();
-        for ds in self.layout.arr(&["storage", "zfs", "tools", "datasets"]) {
-            let name = s(ds, "name").unwrap_or_default();
-            if s(ds, "encryptionroot").as_deref() != Some(name.as_str()) {
-                continue;
-            }
-            let (Some(path), Some(key)) = (self.key_file_in_tree(ds), self.opts.key_file(&name))
-            else {
-                continue;
-            };
-            let linux = self.fam.is_none();
-            let msg = if linux {
-                format!(
-                    "ZFS encryption root {name}: the restored {path} is not the key --key-file {name}={key} gave, so the initramfs would carry a key that does not open the pool; give the key the source kept there"
-                )
-            } else {
-                format!(
-                    "warning: ZFS encryption root {name}: the restored {path}, where the restored system looks for its key, is not the key --key-file {name}={key} gave: put that key there, or {name} stays locked"
-                )
-            };
-            let raw = s(ds, "keyformat").as_deref() == Some("raw");
-            // PATH as the restored system reads it (its initramfs, a
-            // chroot at T's root): resolved inside T (`bko-holt key-path`,
-            // docs/design/geli-zfs-key-link.md), never followed in the
-            // rescue system, where an absolute link or `..` past / would
-            // compare the rescuer's file.  A refusal fails the step: the
-            // restored file can't be shown to be the key.
-            let refused = if linux {
-                format!(
-                "ZFS encryption root {name}: bko-holt key-path refused the restored key file {path} (above), so it can't be checked against the key --key-file {name}={key} gave, and the initramfs may carry no key that opens the pool. Nothing was changed: the pool opens with that key. To go on, put {path} (or the file a symbolic link on its path leads to, on a filesystem the restore brings back) back in the restored tree as the source had it, and run the boot stage again"
-                )
-            } else {
-                format!(
-                    "warning: ZFS encryption root {name}: the restored key file {path} can't be checked (above): if it isn't the key --key-file {name}={key} gave, {name} stays locked"
-                )
-            };
-            let failed = format!(
-                "{}ZFS encryption root {name}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {path} was not checked; exit status",
-                if linux { "" } else { "warning: " }
-            );
-            let script = format!(
-                "k=$({}) || {{ s=$?; case $s in {}|{}) echo {} >&2 ;; *) echo {} \"$s\" >&2 ;; esac; exit $s; }}; {}",
-                crate::keylink::call(t, &path, false, crate::keylink::Why::Stderr),
-                crate::keylink::REFUSED,
-                crate::keylink::REFUSED_LINK,
-                shell_quote(&refused),
-                shell_quote(&failed),
-                key_file_check(&shell_quote(key), crate::keylink::VAR, raw, &msg),
-            );
-            let why = format!(
-                "{name}: the restored key file {path} must be the key it was made with"
-            );
-            let script = if linux { script } else { format!("( {script} ) || :") };
-            let c = Cmd::new(&["sh", "-c", &script]).why(why);
-            out.push(if linux { c } else { c.warns() });
+        self.layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .filter_map(|ds| self.zfs_key_file_step(t, ds))
+            .collect()
+    }
+
+    /// `zfs_key_file_checks`' step for dataset DS, if it needs one.
+    fn zfs_key_file_step(&self, t: &str, ds: &Value) -> Option<Cmd> {
+        // autorewritten
+        let name = ds.get_str("name").unwrap_or_default();
+        if ds.get_str("encryptionroot") != Some(name) {
+            return None;
         }
-        out
+        let key = self.opts.key_file(name)?;
+        let path = self.key_file_in_tree(ds)?;
+        let raw = ds.get_str("keyformat") == Some("raw");
+
+        // PATH as the restored system reads it (its initramfs, a chroot at
+        // T's root): resolved inside T (docs/design/geli-zfs-key-link.md),
+        // never followed in the rescue system, where an absolute link or
+        // `..` past / would compare the rescuer's file.  After a refusal the
+        // restored file can't be shown to be the key, so the script fails.
+        let script = |texts: &KeyFileTexts| {
+            format!(
+                "k=$({}) || {{ s=$?; case $s in {}|{}) echo {} >&2 ;; *) echo {} \"$s\" >&2 ;; esac; exit $s; }}; {}",
+                keylink::call(t, &path, false, keylink::Why::Stderr),
+                keylink::REFUSED,
+                keylink::REFUSED_LINK,
+                shell_quote(&texts.refused),
+                shell_quote(&texts.not_run),
+                key_file_check(&shell_quote(key), keylink::VAR, raw, &texts.another_key),
+            )
+        };
+        let step = |script: &str| {
+            Cmd::new(&["sh", "-c", script]).why(format!(
+                "{name}: the restored key file {path} must be the key it was made with"
+            ))
+        };
+        // (Linux has no `Family`.)
+        Some(if self.fam.is_none() {
+            step(&script(&KeyFileTexts::errors(name, &path, key)))
+        } else {
+            let script = script(&KeyFileTexts::warnings(name, &path, key));
+            step(&format!("( {script} ) || :")).warns()
+        })
     }
 
     /// The zfsbootmenu boot arm's notes and refusals (it runs nothing: the

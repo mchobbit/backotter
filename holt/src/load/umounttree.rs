@@ -1,40 +1,45 @@
-//! `bko-holt umount-tree T`, run by load's close stage where the mount
-//! stage mounts nothing at T itself: Ubuntu Core's tree is the four
-//! partitions at snap-bootstrap's mount points under T/run/mnt
-//! (load/snapcore.rs), and `umount --recursive T` there fails with "not
-//! mounted".  It unmounts every mount at or under T, read from
-//! /proc/self/mountinfo, each before the mount it's on, and fails on the
-//! first umount that does (busy and the like).  Nothing mounted there is
-//! success: close can run again.
+//! `bko-holt umount-tree T` unmounts every mount at or under T that
+//! /proc/self/mountinfo lists, each before the one it's on, and stops at the
+//! first umount that fails (busy and the like).
+//!
+//! Load's close stage runs it where nothing is mounted at T itself:
+//! `umount --recursive T` fails there with "not mounted".  Ubuntu Core's tree
+//! is always so, as its four partitions are at snap-bootstrap's mount points
+//! under T/run/mnt (load/snapcore.rs).  Any other tree is so when close runs
+//! again, or after a stop before the mount stage: there may be nothing under T
+//! either then, and that is success.
 
 use crate::mounts::{Mount, parse_mountinfo};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
-/// The mounts at or under T, in the order they come off: each before the
-/// mount it's on (deeper in the mount tree first), the later of two at
-/// the same depth first, so of two stacked at one path the top one.
+/// Those of MOUNTS at or under T, in the order they come off: the deepest in
+/// the tree of mounts first, so each before the mount it's on, and of two
+/// stacked at one path the top one.  Of two at the same depth the one listed
+/// later is first.
+///
+/// T is compared as it's written, so it should have no end slash.
 pub fn order<'a>(mounts: &'a [Mount], t: &str) -> Vec<&'a Mount> {
+    // autorewritten
     let parent: HashMap<u32, u32> = mounts.iter().map(|m| (m.id, m.parent)).collect();
+    // The length of the way up from M.  The longest there can be has every
+    // mount and a parent that isn't listed; a cycle is cut off there.
     let depth = |m: &Mount| {
-        let (mut d, mut id) = (0usize, m.id);
-        while let Some(&p) = parent.get(&id) {
-            if p == id || d > mounts.len() {
-                break;
-            }
-            d += 1;
-            id = p;
-        }
-        d
+        std::iter::successors(Some(m.id), |id| {
+            parent.get(id).copied().filter(|up| up != id)
+        })
+        .take(mounts.len() + 1)
+        .count()
     };
-    let under = |p: &str| p == t || p.strip_prefix(t).is_some_and(|r| r.starts_with('/'));
-    let mut out: Vec<(usize, usize, &Mount)> = mounts
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| under(&m.target))
-        .map(|(i, m)| (depth(m), i, m))
-        .collect();
-    out.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-    out.into_iter().map(|(_, _, m)| m).collect()
+    let at_or_under = |m: &&Mount| {
+        m.target
+            .strip_prefix(t)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let mut found: Vec<&Mount> = mounts.iter().rev().filter(at_or_under).collect();
+    // A stable sort: those at the same depth stay as they are, last listed first.
+    found.sort_by_cached_key(|m| Reverse(depth(m)));
+    found
 }
 
 /// Unmounts what's at or under T, reading the mounts (READ, mountinfo's

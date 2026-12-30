@@ -15,7 +15,8 @@
 //!    name) mounted at `/run/bko-backup/lvm/N` by `bko-holt ro-mount -t
 //!    TYPE` (a log to replay goes into a throwaway snapshot of it, which
 //!    goes with the mount; XFS mounted `nouuid`), made private, checked in
-//!    the mount table (its type, root `/`, `ro`).
+//!    the mount table (its type, root `/`, `ro`, its device or such a
+//!    throwaway).
 //!
 //! Every LV's snapshot is made first (`snap`, for every group: the run
 //! checks the system isn't busy between them and the views, `views`).
@@ -26,19 +27,24 @@
 //! run's tag, or when lvs can't tell and lvcreate didn't fail cleanly.
 //!
 //! From the first snapshot made on, a thread watches them every
-//! `WATCH_EVERY` (one `lvs`, at most `WATCH_T`): a thin pool at
-//! `room.thin_stop_pct` of its data or metadata (a full pool errors the
-//! running system's writes to every thin LV in it), a classic snapshot
-//! that overflowed (invalid: its reads fail), the room unreadable
-//! `UNREAD_MAX` times in a row, or the watch itself failing sets `HALT`,
-//! which stops rustic-bko (nothing saved).  `faults` ends the watch and checks
-//! the classic snapshots once more, before they are removed (Run step
-//! 10).  `release` undoes the rest, whatever the run reached: the views
-//! unmounted, a killed `bko-holt ro-mount`'s throwaway removed (it would
-//! hold an LV snapshot open), each LV this run made removed by its name
-//! once its tag is checked again (`lvremove -y VG/NAME`, retried while in
-//! use).  A run killed before that leaves them
-//! to the next run's sweep (sweep.rs).
+//! `WATCH_EVERY` (one `lvs`, at most `WATCH_T`), once `watch` asked for it.
+//! It sets `HALT`, which stops rustic-bko (nothing saved), for:
+//!
+//! - a thin pool at `room.thin_stop_pct` of its data or metadata (a full
+//!   pool errors the running system's writes to every thin LV in it) or
+//!   gone, or its room unreadable `UNREAD_MAX` times in a row (with classic
+//!   snapshots alone that is only said);
+//! - a classic snapshot that overflowed (invalid: its reads fail) or is
+//!   gone;
+//! - the watch itself failing.
+//!
+//! `faults` ends the watch and checks the classic snapshots once more,
+//! before they are removed (Run step 10).  `release` undoes the rest,
+//! whatever the run reached: the views unmounted, a killed `bko-holt
+//! ro-mount`'s throwaway removed (it would hold an LV snapshot open), each
+//! LV this run made removed by its name once its tag is checked again
+//! (`lvremove -y VG/NAME`, retried while in use).  A run killed before that
+//! leaves them to the next run's sweep (sweep.rs).
 
 use super::Taken;
 use super::lvm::{self, Ceiling, Faults, How, VgPlan};
@@ -58,13 +64,14 @@ pub const VIEW_DIR: &str = "/run/bko-backup/lvm";
 /// How often the watch reads the snapshots' room.
 pub const WATCH_EVERY: Duration = Duration::from_secs(10);
 
-/// How many reads of the room in a row may fail before the watch stops
-/// the backup (it can't tell the pool isn't filling).
+/// How many failed reads of the room in a row make the watch stop a backup
+/// with a thin LV in it (it can't tell the pool isn't filling).
 pub const UNREAD_MAX: u32 = 3;
 
 /// Set by the watch to stop rustic-bko (`Host::watch_flag`).
 pub static HALT: AtomicBool = AtomicBool::new(false);
 
+/// How long an LVM or device-mapper tool may take, unless said otherwise.
 const T: Duration = Duration::from_secs(300);
 /// The watch's own `lvs`: one that hangs (the VG's lock held, a PV
 /// suspended) counts as a read that failed.
@@ -72,6 +79,8 @@ const WATCH_T: Duration = Duration::from_secs(20);
 /// `bko-holt ro-mount` may replay a log.
 const MOUNT_T: Duration = Duration::from_secs(600);
 
+/// The folder D made, and those above it that aren't there: each new one for
+/// root alone.
 fn make_dir_700(d: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -83,23 +92,19 @@ fn make_dir_700(d: &Path) -> Result<(), String> {
 
 /// The mount on top at exactly AT in this namespace.
 fn mount_at(at: &str) -> Result<Option<bko_holt::mounts::Mount>, String> {
-    let t = crate::ns::read_lossy("/proc/thread-self/mountinfo")
+    let table = crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map_err(|e| format!("mountinfo: {e}"))?;
-    Ok(bko_holt::mounts::parse_mountinfo(&t)
-        .into_iter()
-        .rev()
-        .find(|m| m.target == at))
+    let mounts = bko_holt::mounts::parse_mountinfo(&table);
+    Ok(mounts.into_iter().rfind(|m| m.target == at))
 }
 
 /// Whether N is a VG or LV name LVM takes, and no option.
 pub fn plain(n: &str) -> bool {
-    !n.is_empty()
+    !matches!(n, "" | "." | "..")
         && n.len() <= 127
         && !n.starts_with('-')
-        && n != "."
-        && n != ".."
         && n.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'.' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || b"+_.-".contains(&b))
 }
 
 /// The device-mapper name of VG's LV (each `-` doubled, then joined by
@@ -109,23 +114,32 @@ pub fn dm_name(vg: &str, lv: &str) -> String {
 }
 
 /// `lvs`' facts of the volume groups VGS: their extents, their LVs'.
-/// Nothing when lvs isn't there or fails (read live, said).
+/// None of either when lvs isn't there or fails (read live, said).
 pub fn facts(vgs: &[String]) -> lvm::Facts {
-    let mut f = lvm::Facts::default();
+    // autorewritten
     let vgs: Vec<&str> = vgs
         .iter()
         .map(String::as_str)
         .filter(|v| plain(v))
         .collect();
+    // Without a VG named, lvs would list them all.
     if vgs.is_empty() || tool::which("lvs").is_none() {
-        return f;
+        return lvm::Facts::default();
     }
-    if let Some((v, l)) = read_lvs(&vgs, T) {
-        f.vgs = v;
-        f.lvs = l;
+    let (vgs, lvs) = read_lvs(&vgs, T).unwrap_or_default();
+    lvm::Facts {
+        vgs,
+        lvs,
+        thin_autoextend: autoextend(),
+        ..lvm::Facts::default()
     }
-    f.thin_autoextend = autoextend();
-    f
+}
+
+/// What the tool NAME wrote, in at most T; None: it couldn't be run or it
+/// failed.
+fn output(name: &str, args: &[&str], t: Duration) -> Option<String> {
+    let o = tool::system(name, args, t).ok()?;
+    o.ok().then_some(o.stdout)
 }
 
 /// lvm.conf's `activation/thin_pool_autoextend_threshold` (its default
@@ -136,24 +150,25 @@ fn autoextend() -> Option<u64> {
         "full",
         "activation/thin_pool_autoextend_threshold",
     ];
-    let o = tool::system("lvmconfig", &args, Duration::from_secs(60)).ok()?;
-    o.ok().then(|| lvm::parse_autoextend(&o.stdout)).flatten()
+    lvm::parse_autoextend(&output("lvmconfig", &args, Duration::from_secs(60))?)
 }
 
+/// The volume groups' facts by name, their LVs' by `VG/LV`.
 type LvsFacts = (
     BTreeMap<String, lvm::VgFacts>,
     BTreeMap<String, lvm::LvFacts>,
 );
 
+/// The facts of VGS, from an `lvs` of at most T; None: it couldn't tell.
 fn read_lvs(vgs: &[&str], t: Duration) -> Option<LvsFacts> {
-    let mut args: Vec<&str> = lvm::LVS_ARGS.to_vec();
-    args.extend(vgs);
-    let o = tool::system("lvs", &args, t).ok()?;
-    o.ok().then(|| lvm::parse_lvs(&o.stdout))
+    let args = [lvm::LVS_ARGS, vgs].concat();
+    output("lvs", &args, t).map(|o| lvm::parse_lvs(&o))
 }
 
-/// The LV names of VG (`lvs -a`: hidden ones too).
+/// The LV names of VG (`lvs -a`: hidden ones too, which it shows in
+/// brackets).
 fn names_in(vg: &str) -> Result<Vec<String>, String> {
+    // autorewritten
     let args = ["--noheadings", "-a", "-o", "lv_name", vg];
     let o = tool::system("lvs", &args, T)?;
     if !o.ok() {
@@ -162,23 +177,27 @@ fn names_in(vg: &str) -> Result<Vec<String>, String> {
     Ok(o.stdout
         .lines()
         .map(|l| l.trim().trim_matches(['[', ']']).to_string())
-        .filter(|l| !l.is_empty())
+        .filter(|name| !name.is_empty())
         .collect())
+}
+
+/// The device-mapper name of the device DEV leads to; None: there is none.
+fn dm_name_of(dev: &str) -> Option<String> {
+    let node = std::fs::canonicalize(dev).ok()?;
+    let kernel_name = node.file_name()?.to_str()?;
+    let name = std::fs::read_to_string(format!("/sys/block/{kernel_name}/dm/name")).ok()?;
+    Some(name.trim().to_string())
 }
 
 /// DEV, once it is there and is the device-mapper device NAME (up to 10 s:
 /// udev may still be making it).
 fn wait_device(dev: &str, name: &str) -> Result<(), String> {
+    // autorewritten
     let until = Instant::now() + Duration::from_secs(10);
     loop {
-        let found = std::fs::canonicalize(dev).ok().and_then(|p| {
-            let k = p.file_name()?.to_str()?.to_string();
-            let n = std::fs::read_to_string(format!("/sys/block/{k}/dm/name")).ok()?;
-            Some(n.trim() == name)
-        });
-        match found {
-            Some(true) => return Ok(()),
-            Some(false) => return Err(format!("{dev} isn't the device-mapper device {name}")),
+        match dm_name_of(dev) {
+            Some(found) if found == name => return Ok(()),
+            Some(_) => return Err(format!("{dev} isn't the device-mapper device {name}")),
             None if Instant::now() >= until => return Err(format!("{dev} isn't there")),
             None => std::thread::sleep(Duration::from_millis(100)),
         }

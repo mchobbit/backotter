@@ -170,9 +170,17 @@ impl Spot {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::fs::{chown, symlink};
     use std::path::PathBuf;
+    use std::process::Command;
 
+    const ENOENT: i32 = 2;
+    const EISDIR: i32 = 21;
+    const EFBIG: i32 = 27;
+    const ENAMETOOLONG: i32 = 36;
+
+    /// A directory of the test's own.
     struct Tmp(PathBuf);
 
     impl Tmp {
@@ -182,6 +190,46 @@ mod tests {
             fs::create_dir(&p).unwrap();
             Self(p)
         }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+
+        /// The path of a new file with TEXT in it.
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            let path = self.path(name);
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn spot(&self, name: &str) -> Spot {
+            Spot::find(&self.path(name)).unwrap()
+        }
+
+        /// What is in it, sorted.
+        fn names(&self) -> Vec<String> {
+            let entries = fs::read_dir(&self.0).unwrap();
+            let mut names: Vec<_> = entries
+                .map(|e| show(e.unwrap().file_name().as_bytes()))
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Makes the files that killed runs would have left; their names,
+        /// sorted.
+        fn leave_temps(&self, numbers: impl IntoIterator<Item = u32>) -> Vec<String> {
+            // autorewritten
+            let pid = std::process::id();
+            let mut temps = Vec::new();
+            for n in numbers {
+                let temp = format!(".bko-mondo-layout.{pid}.{n}");
+                self.file(&temp, "left");
+                temps.push(temp);
+            }
+            temps.sort();
+            temps
+        }
     }
 
     impl Drop for Tmp {
@@ -190,67 +238,351 @@ mod tests {
         }
     }
 
+    /// A name longer than a path may be, so that no file system is even asked.
+    fn too_long() -> String {
+        "n".repeat(4096)
+    }
+
+    /// P as the texts have it.
+    fn shown(p: &Path) -> String {
+        show(p.as_os_str().as_bytes())
+    }
+
     fn mode(p: &Path) -> u32 {
-        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+        fs::symlink_metadata(p).unwrap().mode() & 0o7777
+    }
+
+    fn set_mode(p: &Path, mode: u32) {
+        fs::set_permissions(p, Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn os(code: i32) -> io::Error {
+        io::Error::from_raw_os_error(code)
+    }
+
+    fn taken(p: &Path) -> Result<(), String> {
+        let p = shown(p);
+        Err(format!("{p} exists already, and nothing is replaced"))
+    }
+
+    fn unwritten(p: &Path, code: i32) -> Result<(), String> {
+        Err(format!("{} can't be written: {}", shown(p), os(code)))
     }
 
     #[test]
-    fn a_new_file_takes_nothings_place() {
-        let tmp = Tmp::new("place");
-        let path = tmp.0.join("a.json");
-        let spot = Spot::find(&path).unwrap();
-        spot.free().unwrap();
-        spot.place(b"one").unwrap();
-        assert_eq!(
-            (spot.read().unwrap().as_slice(), mode(&path)),
-            (&b"one"[..], 0o600)
-        );
-        assert!(spot.free().unwrap_err().contains("exists already"));
-        // It came between the look and the writing.
-        assert!(spot.place(b"two").unwrap_err().contains("exists already"));
-        assert_eq!(spot.read().unwrap(), b"one");
-
-        let link = tmp.0.join("link");
-        symlink("nowhere", &link).unwrap();
-        let spot = Spot::find(&link).unwrap();
-        assert!(spot.free().is_err() && spot.is_link());
-        assert!(spot.place(b"x").is_err() && spot.read().is_err());
-        assert_eq!(
-            fs::read_dir(&tmp.0).unwrap().count(),
-            2,
-            "nothing is left over"
-        );
-    }
-
-    #[test]
-    fn a_replaced_file_keeps_its_mode() {
-        let tmp = Tmp::new("replace");
-        let path = tmp.0.join("a.json");
-        fs::write(&path, "one").unwrap();
-        fs::set_permissions(&path, Permissions::from_mode(0o640)).unwrap();
-        let spot = Spot::find(&path).unwrap();
-        spot.replace(b"two").unwrap();
-        assert_eq!(
-            (spot.read().unwrap().as_slice(), mode(&path)),
-            (&b"two"[..], 0o640)
-        );
-        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
-        fs::remove_file(&path).unwrap();
-        assert!(spot.replace(b"x").is_err());
-        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn what_is_no_file_of_ours() {
-        let tmp = Tmp::new("odd");
-        for no in ["/", "..", "", "/nonexistent/a"] {
-            assert!(Spot::find(Path::new(no)).is_err(), "{no}");
+    fn a_path_without_a_file_name_or_directory_is_refused() {
+        // autorewritten
+        let tmp = Tmp::new("refused");
+        let why = |path: &Path| Spot::find(path).unwrap_err();
+        for no in ["", "/", ".", "..", "a/.."] {
+            let text = format!("{no} isn't the name of a file");
+            assert_eq!(why(Path::new(no)), text);
         }
-        assert!(Spot::find(Path::new("a")).is_ok());
-        assert!(Spot::find(&tmp.0).unwrap().read().is_err());
-        let long = tmp.0.join("long");
-        fs::write(&long, vec![b' '; (MAX + 1).try_into().unwrap()]).unwrap();
-        let why = Spot::find(&long).unwrap().read().unwrap_err();
-        assert!(why.contains("longer than 16 MiB"), "{why}");
+        let file = tmp.file("file", "");
+        for (dir, code) in [(tmp.path("none"), ENOENT), (file, sys::ENOTDIR)] {
+            let path = dir.join("a\n");
+            let text = format!("the directory of {}: {}", shown(&path), os(code));
+            assert_eq!(why(&path), text);
+        }
+    }
+
+    #[test]
+    fn a_path_is_a_directory_and_a_name() {
+        // autorewritten
+        for (path, dir) in [
+            ("a", "."),
+            ("../a", ".."),
+            ("/a", "/"),
+            ("/a/", "/"),
+            ("/a/.", "/"),
+        ] {
+            let spot = Spot::find(Path::new(path)).unwrap();
+            let (is, should) = (spot.dir.metadata().unwrap(), fs::metadata(dir).unwrap());
+            assert_eq!((is.dev(), is.ino()), (should.dev(), should.ino()), "{path}");
+            assert_eq!((&spot.name[..], &spot.shown[..]), (&b"a"[..], path));
+        }
+    }
+
+    #[test]
+    fn an_odd_name_is_kept_and_shown_escaped() {
+        // autorewritten
+        let tmp = Tmp::new("odd");
+        let path = tmp.0.join(std::ffi::OsString::from_vec(b"\xff\n".to_vec()));
+        let spot = Spot::find(&path).unwrap();
+        spot.place(b"one").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        let text = format!(
+            r"{}/\377\012 exists already, and nothing is replaced",
+            shown(&tmp.0)
+        );
+        assert_eq!(spot.free(), Err(text));
+    }
+
+    #[test]
+    fn the_directory_stays_the_same_when_renamed() {
+        // autorewritten
+        let tmp = Tmp::new("renamed");
+        let (dir, moved) = (tmp.path("dir"), tmp.path("moved"));
+        fs::create_dir(&dir).unwrap();
+        let spot = tmp.spot("dir/a");
+        fs::rename(&dir, &moved).unwrap();
+        fs::create_dir(&dir).unwrap();
+        spot.place(b"one").unwrap();
+        assert_eq!(fs::read(moved.join("a")).unwrap(), b"one");
+        spot.replace(b"two").unwrap();
+        assert_eq!(fs::read(moved.join("a")).unwrap(), b"two");
+        assert_eq!(spot.read().unwrap(), b"two");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        symlink("none", dir.join("a")).unwrap();
+        assert!(!spot.is_link());
+    }
+
+    #[test]
+    fn whatever_has_the_name_takes_it_and_only_links_are_links() {
+        // autorewritten
+        let tmp = Tmp::new("taken");
+        tmp.file("file", "one");
+        fs::create_dir(tmp.path("dir")).unwrap();
+        for (link, to) in [("to-file", "file"), ("to-dir", "dir"), ("to-none", "none")] {
+            symlink(to, tmp.path(link)).unwrap();
+        }
+        let before = tmp.names();
+        for name in &before {
+            let (path, spot) = (tmp.path(name), tmp.spot(name));
+            assert_eq!(spot.free(), taken(&path));
+            assert_eq!(spot.is_link(), name.starts_with("to-"), "{name}");
+            // As when it came between the look and the writing.
+            assert_eq!(spot.place(b"two"), taken(&path));
+        }
+        assert_eq!(tmp.names(), before);
+        assert_eq!(fs::read(tmp.path("file")).unwrap(), b"one");
+
+        let none = tmp.spot("none");
+        assert_eq!((none.free(), none.is_link()), (Ok(()), false));
+        let (path, long) = (tmp.path(&too_long()), tmp.spot(&too_long()));
+        let text = format!("{}: {}", shown(&path), os(ENAMETOOLONG));
+        assert_eq!((long.free(), long.is_link()), (Err(text), false));
+    }
+
+    #[test]
+    fn only_a_regular_file_is_read() {
+        // autorewritten
+        let tmp = Tmp::new("read");
+        tmp.file("file", "one");
+        tmp.file("empty", "");
+        fs::create_dir(tmp.path("dir")).unwrap();
+        symlink("file", tmp.path("link")).unwrap();
+        assert_eq!(tmp.spot("file").read().unwrap(), b"one");
+        assert_eq!(tmp.spot("empty").read().unwrap(), b"");
+        let irregular = "not a regular file".to_string();
+        for (name, why) in [
+            ("dir", irregular.clone()),
+            ("link", irregular),
+            ("none", os(ENOENT).to_string()),
+        ] {
+            let text = format!("{}: {why}", shown(&tmp.path(name)));
+            assert_eq!(tmp.spot(name).read(), Err(text));
+        }
+    }
+
+    /// How many bytes this thread has read, where the kernel counts them.
+    fn bytes_read() -> Option<u64> {
+        let io = fs::read_to_string("/proc/thread-self/io").ok()?;
+        let count = io.lines().find_map(|l| l.strip_prefix("rchar: "))?;
+        Some(count.parse().unwrap())
+    }
+
+    #[test]
+    fn a_file_is_read_up_to_16_mib() {
+        // autorewritten
+        assert_eq!(MAX, 16_777_216);
+        let tmp = Tmp::new("long");
+        let path = tmp.path("a");
+        let spot = tmp.spot("a");
+        // All of it holes.
+        let file = File::create(&path).unwrap();
+        let too_long = Err(format!("{} is longer than 16 MiB", shown(&path)));
+        for (len, want) in [
+            (MAX, Ok(MAX)),
+            (MAX + 1, too_long.clone()),
+            (MAX + (1 << 20), too_long),
+        ] {
+            file.set_len(len).unwrap();
+            let before = bytes_read();
+            let read = spot.read().map(|data| data.len() as u64);
+            assert_eq!(read, want, "{len}");
+            // What is past the limit stays unread; the count itself is read too.
+            if let (Some(before), Some(after)) = (before, bytes_read()) {
+                assert!(after - before < MAX + 10_000, "{len}: {before} to {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_placed_file_is_whole_and_ours_alone() {
+        let tmp = Tmp::new("place");
+        let data: Vec<u8> = (0..25_000_u32).flat_map(u32::to_le_bytes).collect();
+        tmp.spot("a").place(&data).unwrap();
+        assert!(fs::read(tmp.path("a")).unwrap() == data);
+        tmp.spot("a").replace(&data[1..]).unwrap();
+        assert!(fs::read(tmp.path("a")).unwrap() == data[1..]);
+        assert_eq!(mode(&tmp.path("a")), 0o600);
+        assert_eq!(tmp.names(), ["a"]);
+    }
+
+    #[test]
+    fn a_replaced_file_is_another_with_the_same_mode() {
+        // autorewritten
+        let tmp = Tmp::new("replace");
+        for (old, new) in [
+            (0o600, 0o600),
+            (0o640, 0o640),
+            (0o777, 0o777),
+            (0o000, 0o000),
+            (0o7751, 0o751),
+        ] {
+            let path = tmp.file("a", "one");
+            set_mode(&path, old);
+            fs::hard_link(&path, tmp.path("b")).unwrap();
+            let spot = tmp.spot("a");
+            assert!(!spot.is_link(), "a second name isn't a link");
+            spot.replace(b"two").unwrap();
+            assert_eq!(mode(&path), new, "{old:o}");
+            assert_eq!(tmp.names(), ["a", "b"]);
+            set_mode(&path, 0o600);
+            set_mode(&tmp.path("b"), 0o600);
+            assert_eq!(fs::read(&path).unwrap(), b"two");
+            assert_eq!(fs::read(tmp.path("b")).unwrap(), b"one");
+            fs::remove_file(tmp.path("b")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_replaced_file_keeps_its_group() {
+        // autorewritten
+        let tmp = Tmp::new("group");
+        let path = tmp.file("a", "one");
+        set_mode(&path, 0o640);
+        let ours = fs::metadata(&path).unwrap().gid();
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let groups = status.lines().find_map(|l| l.strip_prefix("Groups:"));
+        let mut groups = groups
+            .unwrap()
+            .split_whitespace()
+            .map(|g| g.parse().unwrap());
+        let Some(other) = groups.find(|&g| g != ours && chown(&path, None, Some(g)).is_ok()) else {
+            println!("not tested: this user is in one group only");
+            return;
+        };
+        tmp.spot("a").replace(b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(fs::metadata(&path).unwrap().gid(), other);
+        assert_eq!(mode(&path), 0o640);
+    }
+
+    #[test]
+    fn a_replaced_link_leaves_its_file_as_it_was() {
+        let tmp = Tmp::new("link");
+        let file = tmp.file("file", "one");
+        symlink("file", tmp.path("link")).unwrap();
+        let spot = tmp.spot("link");
+        spot.replace(b"two").unwrap();
+        assert!(!spot.is_link());
+        assert_eq!(spot.read().unwrap(), b"two");
+        assert_eq!(fs::read(file).unwrap(), b"one");
+    }
+
+    #[test]
+    fn what_cannot_be_put_in_place_leaves_nothing() {
+        // autorewritten
+        let tmp = Tmp::new("failed");
+        let (dir, none, long) = (tmp.path("dir"), tmp.path("none"), tmp.path(&too_long()));
+        fs::create_dir(&dir).unwrap();
+        let spot = tmp.spot(&too_long());
+        assert_eq!(spot.place(b"x"), unwritten(&long, ENAMETOOLONG));
+        assert_eq!(tmp.spot("dir").replace(b"x"), unwritten(&dir, EISDIR));
+        assert_eq!(tmp.spot("none").replace(b"x"), unwritten(&none, ENOENT));
+        assert_eq!(tmp.names(), ["dir"]);
+
+        // And here it can't even be made.
+        let (path, spot) = (tmp.path("dir/a"), tmp.spot("dir/a"));
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(spot.place(b"x"), unwritten(&path, ENOENT));
+        assert_eq!(spot.replace(b"x"), unwritten(&path, ENOENT));
+    }
+
+    /// In a process of its own, whose files can't grow past a block.
+    #[test]
+    fn what_cannot_be_written_whole_leaves_nothing() {
+        // autorewritten
+        const LIMITED: &str = "BKO_MONDO_FILE_TEST_LIMITED";
+        if std::env::var_os(LIMITED).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let run = Command::new("sh")
+                .args(["-c", r#"trap "" XFSZ; ulimit -f 1; exec "$0" "$@""#])
+                .arg(std::env::current_exe().unwrap())
+                .arg(format!(
+                    "{module}::what_cannot_be_written_whole_leaves_nothing"
+                ))
+                .arg("--exact")
+                .env(LIMITED, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            let ok = run.status.success() && said.contains("1 passed");
+            let errors = String::from_utf8_lossy(&run.stderr);
+            assert!(ok, "{}\n{said}\n{errors}", run.status);
+            return;
+        }
+        let tmp = Tmp::new("limited");
+        let (path, new) = (tmp.file("a", "one"), tmp.path("new"));
+        let data = [b'x'; 10_000];
+        assert_eq!(tmp.spot("new").place(&data), unwritten(&new, EFBIG));
+        assert_eq!(tmp.spot("a").replace(&data), unwritten(&path, EFBIG));
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        assert_eq!(tmp.names(), ["a"]);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_synced_is_no_error() {
+        let tmp = Tmp::new("unsynced");
+        let spot = tmp.spot("a");
+        // Not to be opened for reading, but by root.
+        set_mode(&tmp.0, 0o300);
+        let done = (spot.place(b"one"), spot.replace(b"two"));
+        set_mode(&tmp.0, 0o700);
+        assert_eq!(done, (Ok(()), Ok(())));
+        assert_eq!(spot.read().unwrap(), b"two");
+    }
+
+    #[test]
+    fn what_killed_runs_left_is_passed_over() {
+        // autorewritten
+        for free in [0, 1, 100] {
+            let tmp = Tmp::new(&format!("left-{free}"));
+            let mut names = tmp.leave_temps((0..=100).filter(|&n| n != free));
+            tmp.spot("a").place(b"one").unwrap();
+            tmp.spot("a").replace(b"two").unwrap();
+            for temp in &names {
+                assert_eq!(fs::read(tmp.path(temp)).unwrap(), b"left");
+            }
+            names.push("a".to_string());
+            assert_eq!(tmp.names(), names);
+            assert_eq!(fs::read(tmp.path("a")).unwrap(), b"two");
+        }
+    }
+
+    #[test]
+    fn past_101_names_it_gives_up() {
+        // autorewritten
+        let tmp = Tmp::new("all");
+        let mut names = tmp.leave_temps(0..=100);
+        let (new, old) = (tmp.path("new"), tmp.file("old", "one"));
+        // It says so of the name itself, though that is free.
+        assert_eq!(tmp.spot("new").place(b"x"), taken(&new));
+        assert_eq!(tmp.spot("old").replace(b"x"), unwritten(&old, sys::EEXIST));
+        names.push("old".to_string());
+        assert_eq!(tmp.names(), names);
+        assert_eq!(fs::read(&old).unwrap(), b"one");
     }
 }

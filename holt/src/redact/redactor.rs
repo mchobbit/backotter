@@ -694,3 +694,753 @@ impl Redactor {
         stripped.any(|e| text.contains(&e.original))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Collector, redact};
+    use super::*;
+    use crate::bytes::{base64, hex};
+    use crate::json::parse;
+
+    /// A `Redactor` as the Sealer leaves it, with the lists that `fill` fills.
+    fn redactor(fill: impl FnOnce(&mut Redactor)) -> Redactor {
+        let mut r = Redactor::default();
+        fill(&mut r);
+        r.index();
+        r
+    }
+
+    fn sub(from: &str, to: &str, edge: Edge) -> Sub {
+        Sub {
+            from: from.to_string(),
+            to: to.to_string(),
+            edge,
+            in_keys: true,
+            maps_back: true,
+        }
+    }
+
+    fn of_kind(kind: Kind, from: &str, to: &str) -> (Kind, String, String) {
+        (kind, from.to_string(), to.to_string())
+    }
+
+    fn pattern(from: &[u8], to: &[u8], short: bool) -> (Vec<u8>, Vec<u8>, bool) {
+        (from.to_vec(), to.to_vec(), short)
+    }
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// Checks what `r` makes of dumps, a row each: "DUMP => REDACTED", or
+    /// "DUMP <=> REDACTED" where that maps back to the dump.
+    fn check_values(r: &Redactor, rows: &[&str]) {
+        // autorewritten
+        for row in rows {
+            let (dump, want) = row.split_once("=>").unwrap();
+            let and_back = dump.strip_suffix('<');
+            let [dump, want] = [and_back.unwrap_or(dump), want].map(|v| parse(v).unwrap());
+            let there = r.value(&dump);
+            assert_eq!(there.compact(), want.compact(), "{row}");
+            let back = r.unredact_value(&there);
+            assert!(and_back.is_none() || back == dump, "{row}, back: {back:?}");
+        }
+    }
+
+    #[test]
+    fn secrets_go_with_nothing_to_redact_too() {
+        // autorewritten
+        let r = redactor(|_| ());
+        let key = "12345-".repeat(7) + "12345";
+        for (s, want) in [
+            ("", ""),
+            ("é\0\u{10000} nas", "é\0\u{10000} nas"),
+            (&format!("key {key}."), "key <recovery-key>."),
+            // In text a quote ends the value (`mounts_and_secret_members` has
+            // the other two ends).
+            ("password=a\" b,c", "password=<password>\" b,c"),
+            ("rest:https://u:pw@h/r", "rest:https://u:REDACTED@h/r"),
+            ("//h/x / cifs rw,x=y", "//h/x / cifs <mount-options>"),
+        ] {
+            assert_eq!(r.text(s), want, "text of {s}");
+            assert_eq!(r.key(s), want, "key {s}");
+            assert_eq!(r.text_beside(s, ""), want, "text_beside of {s}");
+            assert_eq!(r.unredact(want), want, "unredact of {want}");
+        }
+    }
+
+    #[test]
+    fn the_first_that_fits_is_taken() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![
+                sub("nas.lan", "host-1", Edge::Word),
+                sub("nas", "login", Edge::Login),
+                sub("nas", "host-2", Edge::Word),
+                sub("nas", "never", Edge::Any),
+                sub("ß1", "nas", Edge::Any),
+                sub("0", "00", Edge::Any),
+                sub("LINK", "https://u:pw@h/", Edge::Any),
+            ];
+        });
+        for (s, want) in [
+            ("nas.lan nas@x nas", "host-1 login@x host-2"),
+            // Each one's edges are its own.
+            ("nas.lan2 xnas", "host-2.lan2 xnever"),
+            // What came in is not looked at again.
+            ("ß1ß1 00", "nasnas 0000"),
+            ("éß1é\0nas\u{10000}", "énasé\0host-2\u{10000}"),
+            ("ß na 1 nAS", "ß na 1 nAS"),
+            // A URL's password that only a replacement made.
+            ("LINK", "https://u:REDACTED@h/"),
+        ] {
+            assert_eq!(r.text(s), want, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_string_to_strip_stays_in_keys() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![
+                sub("disks", "stripped1", Edge::Any),
+                sub("disks", "label1", Edge::Word),
+            ];
+            r.subs[0].in_keys = false;
+        });
+        assert_eq!(r.text("xdisks disks"), "xstripped1 stripped1");
+        assert_eq!(r.key("xdisks disks"), "xdisks label1");
+        // The same with the lists as a Sealer fills them, at the top and below.
+        let mut c = Collector::new();
+        assert!(c.learn_strip("disks"));
+        let row = r#"{"disks":{"disks":"xdisks"}} <=> {"disks":{"disks":"xstripped1"}}"#;
+        check_values(&c.seal(), &[row]);
+    }
+
+    #[test]
+    fn a_pseudonym_goes_back_to_its_first_original() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![
+                sub("'nas'", "host-1", Edge::Any),
+                sub("nas", "host-1", Edge::Word),
+                sub("NAS", "host-1", Edge::Word),
+                sub("tower", "host-12", Edge::Word),
+                sub("é", "9", Edge::Any),
+            ];
+            r.subs[0].maps_back = false;
+            r.whole_subs = vec![
+                of_kind(Kind::Label, "never", "host-1"),
+                of_kind(Kind::Label, "data", "label1"),
+                of_kind(Kind::Label, "home", "label1"),
+            ];
+            r.bin_text = vec![
+                ("never".into(), "label1".into()),
+                ("Photos".into(), "Label2".into()),
+                ("never".into(), "Label2".into()),
+            ];
+        });
+        for (s, want) in [
+            // The longest first, whatever is around it.
+            ("host-1 host-12 host-123", "nas tower tower3"),
+            ("xlabel1x Label2", "xdatax Photos"),
+            ("99\0host-ß9", "éé\0host-ßé"),
+        ] {
+            assert_eq!(r.unredact(s), want, "{s}");
+        }
+    }
+
+    #[test]
+    fn a_second_index_forgets_the_first() {
+        // autorewritten
+        let mut r = redactor(|r| {
+            r.subs = vec![sub("aa", "11", Edge::Any), sub("bb", "22", Edge::Any)];
+            r.whole_subs = vec![of_kind(Kind::Label, "data", "label1")];
+            r.bin = vec![pattern(b"aa", b"xx", false), pattern(b"bb", b"yy", false)];
+        });
+        r.subs.pop();
+        r.whole_subs[0].2 = "label2".to_string();
+        r.bin.pop();
+        r.index();
+        assert_eq!(r.text("aa bb"), "11 bb");
+        assert_eq!(r.unredact("11 22 label1 label2"), "aa 22 label1 data");
+        assert_eq!(r.bytes(b"aabb", false), b"xxbb");
+        check_values(&r, &[r#"{"label":"data"} <=> {"label":"label2"}"#]);
+    }
+
+    /// An empty one would fit everywhere: `index` panics.
+    #[test]
+    fn no_pattern_or_pseudonym_is_empty() {
+        // autorewritten
+        let fills: [fn(&mut Redactor); 5] = [
+            |r| r.subs = vec![sub("", "x", Edge::Any)],
+            |r| r.subs = vec![sub("x", "", Edge::Any)],
+            |r| r.bin = vec![pattern(b"", b"", true)],
+            |r| r.bin_text = vec![("x".into(), String::new())],
+            |r| r.whole_subs = vec![of_kind(Kind::Label, "x", "")],
+        ];
+        for (i, fill) in fills.into_iter().enumerate() {
+            assert!(std::panic::catch_unwind(|| redactor(fill)).is_err(), "{i}");
+        }
+    }
+
+    #[test]
+    fn text_beside_replaces_what_load_does_not_say_itself() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![sub("tower", "host-9", Edge::Word)];
+            r.whole_subs = vec![
+                of_kind(Kind::Label, "data", "label1"),
+                of_kind(Kind::Serial, "vg0", "serial1"),
+                of_kind(Kind::Hostname, "nas", "host-1"),
+                of_kind(Kind::Label, "data-old", "label2"),
+            ];
+        });
+        for (s, redacted, want) in [
+            // The longest name first; words only.
+            ("tower vg0 nas", "", "host-9 serial1 host-1"),
+            ("data data-old data", "", "label1 label2 label1"),
+            ("vg01 xnas data_ _data", "", "vg01 xnas label1_ _label1"),
+            // load has the word: only what it writes before the name tells.
+            ("vg0 serial vg0", "a vg0", "vg0 serial serial1"),
+            ("serial vg01", "vg0", "serial vg01"),
+            ("xserial vg0", "vg0", "xserial vg0"),
+            ("# Source: nas\nnas", "nas", "# Source: host-1\nnas"),
+            ("serial nas", "nas", "serial nas"),
+            ("# Source: data nas", "-data-", "# Source: data host-1"),
+            // A longer word is not the name.
+            ("vg0 nas data", "vg01 nas2 xdata", "serial1 host-1 label1"),
+        ] {
+            assert_eq!(r.text_beside(s, redacted), want, "{s} beside {redacted}");
+        }
+    }
+
+    #[test]
+    fn whole_values_go_by_their_keys_kind() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![sub("nas", "text", Edge::Word)];
+            r.whole_subs = vec![
+                of_kind(Kind::Label, "nas", "label1"),
+                of_kind(Kind::Hostname, "nas", "host-1"),
+                of_kind(Kind::Serial, "nas", "serial1"),
+                of_kind(Kind::Serial, "nas", "never"),
+                of_kind(Kind::User, "nas", "user1"),
+                of_kind(Kind::Label, "disk", "label2"),
+            ];
+        });
+        let rows = [
+            r#"{"label":"nas","hostname":"nas"} <=> {"label":"label1","hostname":"host-1"}"#,
+            r#"{"wwid":["nas",["nas"]]} <=> {"wwid":["serial1",["serial1"]]}"#,
+            r#"{"mailaddr":"nas"} <=> {"mailaddr":"user1"}"#,
+            // Another key, or more than the name: text.
+            r#"{"name":"nas","label":"nas 2"} <=> {"name":"text","label":"text 2"}"#,
+            r#"{"serial":"disk","nas":1} <=> {"serial":"disk","text":1}"#,
+            // The key is the nearest one, and a name there is text.
+            r#"{"label":{"nas":"nas","fs_label":"disk"}}
+                <=> {"label":{"text":"text","fs_label":"label2"}}"#,
+            r#"["nas"] <=> ["text"]"#,
+            r#""nas" <=> "text""#,
+        ];
+        check_values(&r, &rows);
+    }
+
+    #[test]
+    fn numbers_at_the_limits() {
+        // autorewritten
+        const TOP: u64 = i64::MAX.cast_unsigned();
+        let r = redactor(|r| {
+            r.nums = vec![(5, 6), (5, 7), (8, 6), (0, 1), (3, 0)];
+            r.nums.extend([(TOP, TOP + 1), (TOP - 1, TOP)]);
+            r.nums.extend([(TOP + 2, 9), (TOP + 3, u64::MAX)]);
+        });
+        // Debug, as an `Int` and a `UInt` of one value are equal.
+        let same = |a: &Value, b: &Value| assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        for (n, there, back) in [
+            (5, 6, 5),
+            (6, 6, 5),
+            (7, 7, 5),
+            (8, 6, 8),
+            (0, 1, 3),
+            (1, 1, 0),
+            (3, 0, 3),
+            (TOP - 1, TOP, TOP - 1),
+            // Its pseudonym wouldn't fit an `Int`.
+            (TOP, TOP, TOP - 1),
+            (TOP + 1, TOP + 1, TOP),
+            (TOP + 2, 9, TOP + 2),
+            (TOP + 3, u64::MAX, TOP + 3),
+            (u64::MAX, u64::MAX, TOP + 3),
+        ] {
+            same(&r.value(&Value::UInt(n)), &Value::UInt(there));
+            same(&r.unredact_value(&Value::UInt(n)), &Value::UInt(back));
+            // An `Int` alike, but for 0.
+            if let Ok(n @ 1..) = i64::try_from(n) {
+                let [there, back] = [there, back].map(|n| Value::Int(n.cast_signed()));
+                same(&r.value(&Value::Int(n)), &there);
+                same(&r.unredact_value(&Value::Int(n)), &back);
+            }
+        }
+        // An original that no `Int` holds comes back from one as a negative.
+        same(&r.unredact_value(&Value::Int(9)), &Value::Int(i64::MIN + 1));
+        let others = [Value::Float(5.0), Value::Bool(true), Value::Null];
+        let ints = [0, -5, -6, i64::MIN].map(Value::Int);
+        for v in ints.iter().chain(&others) {
+            same(&r.value(v), v);
+            same(&r.unredact_value(v), v);
+        }
+        check_values(&r, &[r#"{"5":[5,"5"]} <=> {"5":[6,"5"]}"#]);
+    }
+
+    #[test]
+    fn blobs_by_their_key_and_form() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![sub("6162", "text", Edge::Any)];
+            r.bin = vec![
+                pattern(b"longname", b"xxxxxx12", false),
+                pattern(b"abcd", b"wxyz", true),
+            ];
+        });
+        // Short patterns are not for base64, on the way back either.
+        let long = base64(b"a longname, abcd wxyz");
+        let long_there = base64(b"a xxxxxx12, abcd wxyz");
+        for (key, s, want) in [
+            ("a_hex", "61626364ff", "7778797aff"),
+            ("a_hex", "61626364FF", "7778797AFF"),
+            ("a_hex", "", ""),
+            // No bytes, or no blob's key: text.
+            ("a_hex", "616263640", "text63640"),
+            ("a_hex", "6162zz", "textzz"),
+            ("hex", "61626364", "text6364"),
+            ("hex", "7778797a", "7778797a"),
+            ("a_hex", "7778797a0", "7778797a0"),
+            ("b64", &long, &long_there),
+            ("a_b64", &long, &long_there),
+            // Not as `base64` has it (bits left over, a letter too few, no
+            // padding, damaged): it stays, and is no text either.
+            ("a_b64", "6162YR==", "6162YR=="),
+            ("a_b64", "6162Y", "6162Y"),
+            ("b64", "6162YQ", "6162YQ"),
+            ("b64", "text!", "text!"),
+        ] {
+            let row = format!(r#"{{"{key}":["{s}"]}} <=> {{"{key}":["{want}"]}}"#);
+            check_values(&r, &[&row]);
+        }
+        let rows = [
+            // One capital letter makes them all so.
+            r#"{"a_hex":"61626364fFaa"} => {"a_hex":"7778797AFFAA"}"#,
+            // The key is the nearest one.
+            r#"{"a_hex":{"x":"7778797a"}} <=> {"a_hex":{"x":"7778797a"}}"#,
+        ];
+        check_values(&r, &rows);
+    }
+
+    #[test]
+    fn mounts_and_secret_members() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![
+                sub("amy", "user1", Edge::Word),
+                sub("secret", "user2", Edge::Word),
+            ];
+            r.whole_subs = vec![of_kind(Kind::Label, "s3cret", "label1")];
+        });
+        let rows = [
+            // A network mount, fstab's and mountinfo's: nothing of its options.
+            r#"[{"type":"cifs","file":"/amy","options":"rw","super_options":""}]
+                => [{"type":"cifs","file":"/user1","options":"<mount-options>",
+                     "super_options":"<mount-options>"}]"#,
+            r#"[{"fstype":"fuse","source":"sshfs#amy@h:","options":"amy","x":"rw"}]
+                => [{"fstype":"fuse","source":"sshfs#user1@h:","options":"<mount-options>","x":"rw"}]"#,
+            r#"[{"fstype":"cifs","options":["amy"]}] => [{"fstype":"cifs","options":["user1"]}]"#,
+            // Another: a secret among them ends where mount options say.
+            r#"[{"type":"ext4","spec":"x","options":"password=a\" b,c","password":"x"}]
+                => [{"type":"ext4","spec":"x","options":"password=<password> b,c","password":"<password>"}]"#,
+            r#"[{"fstype":"ext4","super_options":"uid=amy,pass=a,,b,c"}]
+                => [{"fstype":"ext4","super_options":"uid=user1,pass=<password>,c"}]"#,
+            // No mount: a value that starts its string runs to the string's end.
+            r#"[{"type":"cifs","options":"password=a\" b,c","o":["pass=a b","x pass=a b"]}]
+                => [{"type":"cifs","options":"password=<password>",
+                     "o":["pass=<password>","x pass=<password> b"]}]"#,
+            // Secrets by their key, in any case; only strings with something
+            // in them. A key is redacted after it was looked at.
+            r#"[{"secret":"s3cret","PassWD":"x","password":"","pass":7,"secrets":"amy"}]
+                => [{"user2":"<password>","PassWD":"<password>","password":"","pass":7,"secrets":"user1"}]"#,
+            r#"[{"password":["s3cret",{"label":"s3cret"}]}]
+                => [{"password":["s3cret",{"label":"label1"}]}]"#,
+        ];
+        check_values(&r, &rows);
+    }
+
+    #[test]
+    fn the_os_section_keeps_all_but_its_kernel() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![sub("amy", "user1", Edge::Word), sub("os", "x", Edge::Word)];
+            r.nums = vec![(5, 6)];
+            r.whole_subs = vec![of_kind(Kind::Hostname, "amy", "host-1")];
+        });
+        let rows = [
+            r#"{"os":{"kernel":"amy","amy":5,"kernel_version":"amy@h","kernel_release":"6-amy"},"n":5}
+                => {"x":{"kernel":"amy","amy":5,"kernel_version":"user1@h","kernel_release":"6-user1"},"n":6}"#,
+            // Not a string, or not at the top.
+            r#"{"os":{"kernel_version":["amy"],"x":{"kernel_release":"amy"}}}
+                => {"x":{"kernel_version":["amy"],"x":{"kernel_release":"amy"}}}"#,
+            r#"{"os":"amy"} => {"x":"amy"}"#,
+            r#"{"host":{"os":{"id":"amy"}}} => {"host":{"x":{"id":"user1"}}}"#,
+        ];
+        check_values(&r, &rows);
+        // Back: the section is known by the key it has.
+        let there = r#"{"os":{"id":"user1","kernel_version":"user1"},"n":{"os":{"id":"user1"}}}"#;
+        let back = r#"{"os":{"id":"user1","kernel_version":"amy"},"n":{"os":{"id":"amy"}}}"#;
+        assert_eq!(r.unredact_value(&parse(there).unwrap()).compact(), back);
+    }
+
+    #[test]
+    fn patterns_in_blobs() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.bin = vec![
+                pattern(b"aabb", b"0000", false),
+                pattern(b"aa", b"--", true),
+                pattern(b"aa", b"11", false),
+                pattern(b"cccc", b"2222", false),
+                pattern(b"cc", b"33", false),
+                pattern(b"\0\xff", b"aa", false),
+            ];
+            r.bin_edges.insert(b"cccc".to_vec(), (Edge::Word, false));
+        });
+        for (b, short, want) in [
+            (&b"aabbaaxaab"[..], true, &b"0000--x--b"[..]),
+            (b"aabbaaxaab", false, b"000011x11b"),
+            (b"a\0\xffaa\0", false, b"aaa11\0"),
+            // The edge fits, or the next pattern is tried.
+            (b"cccc.ccccc", false, b"2222.3333c"),
+            // The neighbours are those of the blob as it was.
+            (b"aacccc", true, b"--3333"),
+            (b"\0\xffcccc", true, b"aa2222"),
+        ] {
+            assert_eq!(r.bytes(b, short), want, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn wide_patterns_have_wide_neighbours() {
+        // autorewritten
+        let (name, to) = (utf16("nas"), utf16("xx1"));
+        let with_edge = |edge, wide| {
+            redactor(|r| {
+                r.bin = vec![pattern(&name, &to, true)];
+                r.bin_edges.insert(name.clone(), (edge, wide));
+            })
+        };
+        let r = with_edge(Edge::Word, true);
+        for (before, after, fits) in [
+            (&b""[..], &b""[..], true),
+            (b" \0", b".\0", true),
+            (b"1\0", b"", false),
+            (b"", b"z\0", false),
+            // U+6161 and U+00E9 are no letters to an edge; a lone byte is no
+            // character.
+            (b"aa", b"aa", true),
+            (b"\xe9\0", b"\xe9\0", true),
+            (b"a", b"a", true),
+            // The character next to it, not one farther on.
+            (b"a\0 \0", b" \0a\0", true),
+        ] {
+            let blob = [before, &name, after].concat();
+            let there = [before, if fits { &to } else { &name }, after].concat();
+            assert_eq!(r.bytes(&blob, true), there, "{before:?} {after:?}");
+            assert_eq!(r.unbytes(&there, true), blob, "{before:?} {after:?}");
+        }
+        let made = |edge, wide, s| with_edge(edge, wide).bytes(&utf16(s), true);
+        assert_eq!(made(Edge::Right, true, "1nas nas1"), utf16("1xx1 nas1"));
+        // A narrow one of the same bytes has the NUL of the `1` beside it.
+        assert_eq!(made(Edge::Word, false, "1nas"), utf16("1xx1"));
+    }
+
+    #[test]
+    fn the_longest_stand_in_goes_back() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.bin = vec![
+                pattern(b"nas", b"xx1", false),
+                pattern(b"NAS", b"xx1", false),
+                pattern(b"disk", b"xx12", false),
+                pattern(b"DISK", b"xx12", false),
+                pattern(b"photo", b"xx123", true),
+                pattern(b"0xx1", b"1234", false),
+            ];
+            r.bin_edges.insert(b"nas".to_vec(), (Edge::Word, false));
+        });
+        for (b, short, want) in [
+            (&b"xx1 xx12 xx123"[..], true, &b"nas disk photo"[..]),
+            (b"xx1 xx12 xx123", false, b"nas disk disk3"),
+            // Edges are for the way there only.
+            (b"axx1axx", false, b"anasaxx"),
+            // What came in is not looked at again.
+            (b"1234", false, b"0xx1"),
+        ] {
+            assert_eq!(r.unbytes(b, short), want, "{b:?}");
+        }
+    }
+
+    /// A 512-byte boot sector with `parts` at their offsets and the serial at
+    /// both of its places.
+    fn sector(parts: &[(usize, &[u8])], serial: [u8; 4]) -> Vec<u8> {
+        let mut s = vec![0; 512];
+        s[0] = 0xEB;
+        s[510..].copy_from_slice(&[0x55, 0xAA]);
+        let serials = [(39, &serial[..]), (67, &serial)];
+        for (at, bytes) in serials.iter().chain(parts) {
+            s[*at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        s
+    }
+
+    #[test]
+    fn fat_serials_in_their_place_only() {
+        // autorewritten
+        type Part = (usize, &'static [u8]);
+        let old = b"\x01\x02\x03\x04";
+        let r = redactor(|r| {
+            r.bin = vec![
+                pattern(b"\x01\x02\x03\x04\xff", b"never", true),
+                // No short one, so no serial's; and its edge doesn't fit here.
+                pattern(old, b"long", false),
+                pattern(old, b"new1", true),
+                pattern(old, b"new2", true),
+                pattern(b"\x05\x02\x03\x04", b"new1", true),
+                pattern(b"new1", b"new3", true),
+                pattern(b"new3", b"new4", true),
+            ];
+            r.bin_edges.insert(old.to_vec(), (Edge::Login, false));
+        });
+        let (fat16, fat32): (Part, Part) = ((54, b"FAT12"), (82, b"FAT32"));
+        for (parts, at) in [
+            (vec![fat16], Some(39)),
+            (vec![fat32], Some(67)),
+            (vec![fat16, fat32], Some(67)),
+            (vec![fat32, (0, b"\xe9")], Some(67)),
+            (vec![(82, b"FAT16")], None),
+            (vec![(54, b"FA")], None),
+            (vec![fat32, (0, b"\xe8")], None),
+            (vec![fat32, (510, b"\x55\x55")], None),
+            (vec![fat32, (510, b"\xaa\xaa")], None),
+        ] {
+            let image = sector(&parts, *old);
+            let mut want = image.clone();
+            if let Some(at) = at {
+                want[at..at + 4].copy_from_slice(b"new1");
+            }
+            assert!(r.bytes(&image, false) == want, "{parts:?}");
+            assert!(r.unbytes(&want, false) == image, "{parts:?}, back");
+        }
+
+        // Every whole sector of an image, each by its own serial, but no part
+        // of one, and none that starts elsewhere.
+        let [one, new1, new3, new4] =
+            [old, b"new1", b"new3", b"new4"].map(|serial| sector(&[fat32], *serial));
+        let image = [&one[..], &[0; 512], &one, &new1, &one[..511]].concat();
+        let mut want = image.clone();
+        for (n, new) in [(0, b"new1"), (2, b"new1"), (3, b"new3")] {
+            want[n * 512 + 67..][..4].copy_from_slice(new);
+        }
+        assert!(r.bytes(&image, false) == want && r.unbytes(&want, false) == image);
+        let shifted = [&[0; 16][..], &one].concat();
+        assert!(r.bytes(&shifted, false) == shifted);
+        // In a load option they go wherever they are, and only once.
+        assert!(r.bytes(&new1, true) == new3 && r.unbytes(&new4, true) == new3);
+    }
+
+    #[test]
+    fn a_load_options_data_in_octal() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.bin = vec![
+                pattern(b"\x07nas", b"xx12", true),
+                pattern(b"n", b"x", true),
+                pattern(b"\xff", b"\x01", false),
+                pattern(b"s", b"\xfe", true),
+            ];
+        });
+        for (line, want) in [
+            (r"\170\170\061\062\000 xx12", r"\007\156\141\163\000 xx12"),
+            // Two runs are two blobs, and é is no escape.
+            (r"\170\170éé\061\062", r"\156\156éé\061\062"),
+            (r"\001\170\376", r"\377\156\163"),
+            // No octal byte: past 377, a digit too few, an 8, an escaped
+            // backslash (what is behind it is one).
+            (r"\570\400\17 \168\1", r"\570\400\17 \168\1"),
+            (r"\\170\", r"\\156\"),
+            (r"\n\170\n", r"\n\156\n"),
+            // Nothing in it that is a stand-in.
+            (r"\101\102 170", r"\101\102 170"),
+        ] {
+            assert_eq!(r.unredact_optional_data(line), want);
+        }
+    }
+
+    #[test]
+    fn a_load_options_data_as_unicode() {
+        // autorewritten
+        // ASCII as load has it from its bytes, two to a character.
+        let quoted = |s: &str| {
+            let units = s.as_bytes().chunks(2);
+            let units = units.map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]));
+            let text = String::from_utf16(&units.collect::<Vec<_>>()).unwrap();
+            format!("'{text}'")
+        };
+        let r = redactor(|r| {
+            r.bin = vec![
+                pattern(b"Photos1", b"xxxxxx1", true),
+                pattern(&utf16("my nas"), &utf16("xxxx12"), true),
+                pattern(&utf16(r"\172\172"), &utf16("xxxxxx34"), true),
+                pattern(b"\0\xd8", b"zz", true),
+            ];
+        });
+        let line = |a: &str| format!("efibootmgr -u xxxx12 --unicode {a} --unicode {a}\nxxxx12");
+        for (arg, want) in [
+            (quoted("LABEL=xxxxxx1 "), quoted("LABEL=Photos1 ")),
+            // The last character is one of U+0000 to U+00FF.
+            (quoted("LABEL=xxxxxx1"), quoted("LABEL=Photos1")),
+            // Quoted where that is needed now.
+            ("xxxx12".into(), "'my nas'".into()),
+            ("'a xxxx12'".into(), "'a my nas'".into()),
+            // What came in is not looked at again.
+            ("xxxxxx34".into(), r"'\172\172'".into()),
+            // As it was written: nothing in it, or no text any more.
+            ("'abc'".into(), "'abc'".into()),
+            (quoted("zz"), quoted("zz")),
+            (String::new(), String::new()),
+        ] {
+            assert_eq!(r.unredact_optional_data(&line(&arg)), line(&want));
+        }
+        let no_flag = "--unicode xxxx12 x--unicode xxxx12 --unicode=xxxx12";
+        assert_eq!(r.unredact_optional_data(no_flag), no_flag);
+        // The octal runs of the same line go too.
+        let both = r.unredact_optional_data(r"\172\172 --unicode xxxx12");
+        assert_eq!(both, r"\000\330 --unicode 'my nas'");
+    }
+
+    #[test]
+    fn leaks_are_originals_where_they_would_go() {
+        // autorewritten
+        let r = redactor(|r| {
+            r.subs = vec![
+                sub("tower", "host-4", Edge::Any),
+                sub("zelda-pc", "host-1", Edge::Right),
+                sub("tower1", "host-2", Edge::Word),
+                sub("tower1", "host-3", Edge::Any),
+                sub("photos", "label1", Edge::Word),
+            ];
+            r.whole_subs = vec![of_kind(Kind::Label, "whole-name", "label2")];
+        });
+        for (text, want) in [
+            ("tower whole-name host-1", &[][..]),
+            ("xphotosx photosy zelda-pcs", &[]),
+            // Behind one in a longer word; once each; in the order of `subs`.
+            ("xphotos photos, photos", &["photos"]),
+            ("tower1 xzelda-pc xtower1", &["zelda-pc", "tower1"]),
+        ] {
+            assert_eq!(r.leaks(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_summary_part_by_part() {
+        // autorewritten
+        let mut r = redactor(|r| {
+            let mut add = |kind, original: &str, pseudonym: &str| {
+                r.entries.push(Entry {
+                    kind,
+                    original: original.into(),
+                    pseudonym: pseudonym.into(),
+                });
+            };
+            add(Kind::Secret, "rest:https://u:pw@h/r", "REDACTED1");
+            add(Kind::Id, "Mittens", "stripped1");
+            add(Kind::Id, "12345678", "10000001");
+            add(Kind::Id, "Felix", "stripped2");
+            add(Kind::Label, "Mittens' disk", "label1");
+            add(Kind::Label, "Photos", "label2");
+            // Not an Id: still a user name.
+            add(Kind::User, "SirFelix", "stripped1");
+            add(Kind::Uuid, "1-2-3", "bc-1");
+            // Only the first 8 are looked at, though one of them isn't shown.
+            for key in ["/1", "/2", "/Felix", "/4", "/5", "/6", "/7", "/8", "/9"] {
+                add(Kind::KeyFile, key, "/k");
+            }
+            r.stripped = vec!["stripped1".into(), "stripped2".into()];
+            r.kept = vec![
+                of_kind(Kind::Label, "EFI", "common"),
+                of_kind(Kind::Label, "Mittens2", "hidden"),
+                of_kind(Kind::User, "Felix", "hidden"),
+                of_kind(Kind::Hostname, "localhost", "not Felix"),
+                of_kind(Kind::Label, "a\"b", "short"),
+            ];
+        });
+        assert!(!r.is_empty());
+        let shown = "\
+Redacted (each replaced by the same pseudonym everywhere in the file):
+  1 UUIDs and GUIDs
+  2 labels: Photos -> label2, ...
+  1 user names: ...
+  9 key-file paths: /1 -> /k, /2 -> /k, /4 -> /k, /5 -> /k, /6 -> /k, /7 -> /k, /8 -> /k, ...
+  2 strings given to strip (--strip-file)
+  1 other identifiers (ZFS GUIDs, hostids, disk signatures, FAT/NTFS serials, DUIDs)
+  1 repositories and password-file paths: rest:https://u:REDACTED@h/r -> REDACTED1
+Kept as they are: sizes, offsets, sector sizes, feature flags, partition and
+  filesystem types, device names (sda1, nvme0n1p2), the device topology, disk
+  models, pool, VG and LV names, mount points, package versions;
+  hostnames: \"localhost\" (not Felix);
+  labels: \"EFI\" (common), \"a\\\"b\" (short);
+  boot code (GRUB's core.img and the like) apart from identifiers found in it
+  as plain bytes: compressed parts of it may still hold a filesystem UUID
+";
+        assert_eq!(r.summary(true), shown);
+        // Without the originals: the same lines, none with a list.
+        let counts = shown.lines().map(|line| match line.split_once(": ") {
+            Some((count, list)) if list.contains("->") || list == "..." => count,
+            _ => line,
+        });
+        let counts: Vec<&str> = counts.collect();
+        assert_eq!(r.summary(false), counts.join("\n") + "\n");
+
+        // Only a stripped string: no line of other identifiers.
+        r.entries.retain(|e| e.original == "Felix");
+        let stripped = "file):\n  1 strings given to strip (--strip-file)\nKept";
+        assert!(r.summary(true).contains(stripped), "{}", r.summary(true));
+        // Nothing, but names that were kept; and not even those.
+        r.entries.clear();
+        assert!(r.is_empty());
+        let nothing = "Redacted: nothing (no identifiers found)\nKept";
+        assert!(r.summary(true).starts_with(nothing));
+        r.kept.clear();
+        assert!(r.summary(true).contains("package versions;\n  boot code"));
+    }
+
+    /// The lists as a Sealer fills them: a disk's serial in text, whole, in a
+    /// load option and in boot code, and all of it back.
+    #[test]
+    fn a_sealed_dump_there_and_back() {
+        // autorewritten
+        let serial = "WX12D34567890";
+        let option = hex(&utf16(&format!("{serial}\0")));
+        let code = base64(format!("root {serial} ").as_bytes());
+        let guid = "15105800815207446011";
+        let dump = format!(
+            r#"{{"os":{{"id":"debian"}},"disks":[{{"serial":"{serial}","path":"/dev/disk/by-id/ata-X_{serial}"}}],"load_option_hex":"{option}","code_b64":"{code}","pool_guid":{guid}}}"#
+        );
+        let dump = parse(&dump).unwrap();
+        let (redacted, r) = redact(&dump);
+        let text = redacted.compact();
+        for gone in [serial, &option, &code, guid] {
+            assert!(!text.contains(gone), "{gone} in {text}");
+        }
+        assert!(!r.is_empty() && r.leaks(&text).is_empty());
+        assert_eq!(r.leaks(&dump.compact()), [guid, serial]);
+        assert_eq!(r.unredact_value(&redacted), dump);
+    }
+}

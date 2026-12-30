@@ -249,72 +249,134 @@ impl Builder<'_> {
     /// What version 1 doesn't restore on `ABRoot` (plan problems), and what
     /// the plan should say (notes).
     fn abroot_problems(&mut self, a: &Value) {
-        if a.get("thin_two_roots") != Some(&Value::Bool(true))
-            || a.get("v1_system") == Some(&Value::Bool(true))
-        {
-            let c = |k: &str| {
-                a.at(&["config", k])
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            };
+        // autorewritten
+        self.abroot_layout_problem(a);
+        if yes(a, "operation_lock") {
             self.problems.push(format!(
-                "ABRoot: not the layout version 1 restores (ABRoot v2 with thinProvisioning, the thinInitVolume LV and two roots labelled partLabelA and partLabelB: here thinProvisioning={}, thinInitVolume={:?}, partLabelA={:?}, partLabelB={:?}{}); ABRoot v1's /.system and layouts without thin provisioning aren't restored",
-                a.at(&["config", "thinProvisioning"]).and_then(Value::as_bool).unwrap_or(false),
-                c("thinInitVolume"),
-                c("partLabelA"),
-                c("partLabelB"),
-                if a.get("v1_system") == Some(&Value::Bool(true)) { ", and / has ABRoot v1's /.system" } else { "" },
+                "ABRoot: {} was there when the dump was made: \
+                 an `abroot upgrade` (or `abroot pkg`) was running, \
+                 so the other root, the init LV and grub.cfg may have been half-written; \
+                 dump and back up again once it has finished",
+                crate::abroot::LOCK
             ));
         }
-        if a.get("operation_lock") == Some(&Value::Bool(true)) {
-            self.problems.push(format!("ABRoot: {} was there when the dump was made: an `abroot upgrade` (or `abroot pkg`) was running, so the other root, the init LV and grub.cfg may have been half-written; dump and back up again once it has finished", crate::abroot::LOCK));
-        }
         if !self.layout.uefi() {
-            self.problems.push("ABRoot with BIOS boot isn't restored: Vanilla OS's installer makes UEFI systems only".into());
+            self.problems.push(
+                "ABRoot with BIOS boot isn't restored: \
+                 Vanilla OS's installer makes UEFI systems only"
+                    .into(),
+            );
         }
-        let default_label = a.at(&["grub", "default_label"]).and_then(Value::as_str);
+        let default_label = a.str_at(&["grub", "default_label"]);
         if default_label.is_none() {
-            self.problems.push(format!("ABRoot: the dump has no default entry of the master {} (its `set default=0|1` and the entry's configfile), so the restored boot can't be checked", crate::abroot::GRUB_CFG));
+            self.problems.push(format!(
+                "ABRoot: the dump has no default entry of the master {} (its `set default=0|1` and the entry's configfile), \
+                 so the restored boot can't be checked",
+                crate::abroot::GRUB_CFG
+            ));
         }
-        let key_files: Vec<String> = self
-            .layout
-            .arr(&["storage", "crypttab"])
-            .iter()
-            .filter(|e| s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | "")))
-            .filter_map(|e| s(e, "name"))
+        self.abroot_key_file_problem();
+        if a.get_str("present").is_none() {
+            self.problems.push(
+                "ABRoot: the dump names no present root (no filesystem labelled partLabelA or partLabelB was mounted at /)"
+                    .into(),
+            );
+        }
+        let is_empty = |label: &&str| root(a, label).is_some_and(|r| yes(r, "empty"));
+        if let Some(d) = default_label.filter(is_empty) {
+            self.problems.push(format!(
+                "ABRoot: the source's grub.cfg boots {d} by default, \
+                 and {d} was empty (no usr/, nothing in init/{d}): \
+                 the restored system would boot nothing"
+            ));
+        }
+        self.abroot_notes(a, default_label);
+    }
+
+    /// A layout other than `ABRoot` v2's on thin LVs with its two labelled
+    /// roots, or one with `ABRoot` v1's /.system.
+    fn abroot_layout_problem(&mut self, a: &Value) {
+        // autorewritten
+        let v1_system = yes(a, "v1_system");
+        if yes(a, "thin_two_roots") && !v1_system {
+            return;
+        }
+        let text = |key| a.str_at(&["config", key]).unwrap_or_default();
+        self.problems.push(format!(
+            "ABRoot: not the layout version 1 restores (ABRoot v2 with thinProvisioning, \
+             the thinInitVolume LV and two roots labelled partLabelA and partLabelB: \
+             here thinProvisioning={}, thinInitVolume={:?}, partLabelA={:?}, partLabelB={:?}{}); \
+             ABRoot v1's /.system and layouts without thin provisioning aren't restored",
+            a.bool_at(&["config", "thinProvisioning"]) == Some(true),
+            text("thinInitVolume"),
+            text("partLabelA"),
+            text("partLabelB"),
+            if v1_system {
+                ", and / has ABRoot v1's /.system"
+            } else {
+                ""
+            },
+        ));
+    }
+
+    /// The crypttab entries with a key file (`none`, `-` and an empty field
+    /// mean there is none).
+    fn abroot_key_file_problem(&mut self) {
+        // autorewritten
+        let has_key_file = |e: &&Value| {
+            e.get_str("key_file")
+                .is_some_and(|k| !matches!(k, "none" | "-" | ""))
+        };
+        let crypttab = self.layout.arr(&["storage", "crypttab"]).iter();
+        let names: Vec<&str> = crypttab
+            .filter(has_key_file)
+            .filter_map(|e| e.get_str("name"))
             .collect();
-        if !key_files.is_empty() {
-            self.problems.push(format!("ABRoot: crypttab opens {} with a key file, which the ABRoot boot stage doesn't put back yet (Vanilla's /var unlocks by passphrase)", key_files.join(", ")));
+        if !names.is_empty() {
+            self.problems.push(format!(
+                "ABRoot: crypttab opens {} with a key file, \
+                 which the ABRoot boot stage doesn't put back yet (Vanilla's /var unlocks by passphrase)",
+                names.join(", ")
+            ));
         }
-        let present = s(a, "present");
-        if present.is_none() {
-            self.problems.push("ABRoot: the dump names no present root (no filesystem labelled partLabelA or partLabelB was mounted at /)".into());
-        }
-        if let Some(d) = default_label
-            .filter(|d| root(a, d).is_some_and(|r| r.get("empty") == Some(&Value::Bool(true))))
-        {
-            self.problems.push(format!("ABRoot: the source's grub.cfg boots {d} by default, and {d} was empty (no usr/, nothing in init/{d}): the restored system would boot nothing"));
-        }
-        if let (Some(d), Some(p)) = (default_label, present.as_deref()) {
+    }
+
+    /// The plan's notes: the source was to boot its other root next, a root
+    /// that was empty or not read, and `ABRoot`'s way of finding its disk.
+    fn abroot_notes(&mut self, a: &Value, default_label: Option<&str>) {
+        // autorewritten
+        if let (Some(d), Some(p)) = (default_label, a.get_str("present")) {
             if d != p {
-                self.notes.push(format!("ABRoot: the source's grub.cfg boots {d} next, not {p}, the root it was running (an upgrade had finished and not been rebooted into, or {p}'s entry was picked at GRUB's menu): the restored system boots {d} first, as the source would have"));
+                self.notes.push(format!(
+                    "ABRoot: the source's grub.cfg boots {d} next, not {p}, \
+                     the root it was running (an upgrade had finished and not been rebooted into, \
+                     or {p}'s entry was picked at GRUB's menu): \
+                     the restored system boots {d} first, as the source would have"
+                ));
             }
         }
-        for r in a
-            .get("roots")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let l = s(r, "label").unwrap_or_default();
-            if r.get("empty") == Some(&Value::Bool(true)) {
-                self.notes.push(format!("ABRoot: {l} was empty on the source (a fresh install's other root: no usr/, nothing in init/{l}): restored empty, and its grub.cfg entry boots nothing until the next `abroot upgrade`, as on the source"));
-            } else if r.get("read") != Some(&Value::Bool(true)) {
-                self.notes.push(format!("ABRoot: the dump couldn't read {l} (not run as root, or its read-only mount failed), so it can't say whether it was empty: the boot stage's check counts it as used"));
+        for r in a.arr_at(&["roots"]) {
+            let l = r.get_str("label").unwrap_or_default();
+            if yes(r, "empty") {
+                self.notes.push(format!(
+                    "ABRoot: {l} was empty on the source (a fresh install's other root: \
+                     no usr/, nothing in init/{l}): restored empty, \
+                     and its grub.cfg entry boots nothing until the next `abroot upgrade`, \
+                     as on the source"
+                ));
+            } else if !yes(r, "read") {
+                self.notes.push(format!(
+                    "ABRoot: the dump couldn't read {l} (not run as root, \
+                     or its read-only mount failed), so it can't say whether it was empty: \
+                     the boot stage's check counts it as used"
+                ));
             }
         }
-        self.notes.push("ABRoot finds its roots, init and /var by label, the first match: boot the restored disk with the source's disk (or any other Vanilla OS disk) detached".into());
+        self.notes.push(
+            "ABRoot finds its roots, init and /var by label, the first match: \
+             boot the restored disk with the source's disk (or any other Vanilla OS disk) detached"
+                .into(),
+        );
     }
 
     /// The consistency check's expectations, from boot.abroot.

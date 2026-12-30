@@ -211,6 +211,11 @@ fn is_path_from_top(path: &str) -> bool {
     path.len() <= cap::LINE && !path.contains(char::is_control) && path.split('/').all(|name| !matches!(name, "" | "." | ".."))
 }
 
+/// The most machines taken from a document: bko-holt lists no more (its
+/// stick.rs's `MACHINES_MAX`).
+const MACHINES_MAX: usize = 64;
+
+/// A machine on the stick: one row of the document's `machines`.
 #[derive(Clone, Debug)]
 pub struct Machine {
     pub install_id: String,
@@ -241,7 +246,9 @@ pub struct Machine {
     pub layout: OnStick,
     /// When its backups began to hold their own system.json (the row's
     /// `layouts_since`, holt-json.md's open question 22), as bko-holt
-    /// passed it on: a UTC time, or None when the stick says none.
+    /// passed it on: a UTC time, or None when the stick says none.  Empty
+    /// for a value that isn't a string: `layouts_since_secs` then fails
+    /// closed.
     pub layouts_since: Option<String>,
     /// The row has the member at all, null or not: its bko-holt passes
     /// `layouts_since` on (from 26a79e4a), so a null means none, not
@@ -250,28 +257,59 @@ pub struct Machine {
 }
 
 impl Machine {
+    fn read(row: &Value) -> Machine {
+        // autorewritten
+        let text = |key| opt_str(row, key);
+        let section = |key| row.get(key).filter(|v| !v.is_null()).cloned();
+        let repository = row.get("repository").unwrap_or(&Value::Null);
+        let layouts_since = row.get("layouts_since");
+        Machine {
+            install_id: text("install_id").unwrap_or_default(),
+            path: text("path"),
+            state: state_of(row),
+            why: text("why"),
+            hostname: text("hostname"),
+            os: row.get("os").and_then(os_label),
+            written: text("written"),
+            this_computer: row.get_bool("this_computer") == Some(true),
+            repo_kind: opt_str(repository, "kind"),
+            repo_url: opt_str(repository, "url"),
+            drive: Drive::read(repository.get("drive")),
+            repository_id: text("repository_id"),
+            keyboard: section("keyboard"),
+            time: section("time"),
+            hint: text("password_hint"),
+            layout: OnStick::read(row.get("layout")),
+            layouts_since: layouts_since.filter(|v| !v.is_null()).map(|v| v.as_str().unwrap_or_default().to_string()),
+            layouts_since_sent: layouts_since.is_some(),
+        }
+    }
+
     /// It can be chosen: its settings are good, and its backups' address
     /// is one this stick can open (`repo::place`), or their drive is one
     /// it can look for.
     pub fn ok(&self) -> bool {
-        self.state == "ok" && self.hostname.is_some() && (self.drive.is_some() || self.repo_url.as_deref().and_then(super::repo::place).is_some())
+        let can_open = |url: &String| super::repo::place(url).is_some();
+        self.state == "ok" && self.hostname.is_some() && (self.drive.is_some() || self.repo_url.as_ref().is_some_and(can_open))
     }
 
     /// What to say of its layout before the password (holt-json.md's open
     /// question 18): None when it carries one, or when nothing is known;
-    /// else why the stick holds none, and the advice for that reason alone.
+    /// else why the stick holds none, and the advice for that reason alone
+    /// (empty when the reason has no name).
     pub fn no_layout(&self) -> Option<(String, &'static str)> {
-        match &self.layout {
+        // autorewritten
+        match self.layout {
             OnStick::Present | OnStick::Unknown => None,
             OnStick::None => Some((s::left_out_why(None, None, true), s::ADVICE_NONE)),
-            OnStick::LeftOut { code, bytes } => Some((
-                s::left_out_why(*code, *bytes, false),
-                match code {
+            OnStick::LeftOut { code, bytes } => {
+                let advice = match code {
                     Some("stick_full") => s::ADVICE_ROOM,
                     Some("system_too_big") => s::ADVICE_TOO_BIG,
                     _ => "",
-                },
-            )),
+                };
+                Some((s::left_out_why(code, bytes, false), advice))
+            }
         }
     }
 
@@ -286,19 +324,20 @@ impl Machine {
     /// this can't read is taken as the earliest time (fail closed: every
     /// backup then must hold its own).
     pub fn layouts_since_secs(&self) -> Option<i64> {
-        let t = self.layouts_since.as_deref()?;
-        Some(super::time::parse_rfc3339(t).map_or(i64::MIN, |(s, _)| s))
+        let since = self.layouts_since.as_deref()?;
+        Some(super::time::parse_rfc3339(since).map_or(i64::MIN, |(secs, _offset)| secs))
     }
 
     /// The hostname, cleaned, or `(no name)`.
     pub fn name(&self) -> Clean {
         match &self.hostname {
-            Some(h) => Clean::line(h, cap::HOSTNAME),
+            Some(hostname) => Clean::line(hostname, cap::HOSTNAME),
             None => Clean::ours(s::NO_NAME),
         }
     }
 }
 
+/// The stick's config partition, and the machines on it.
 #[derive(Clone, Debug)]
 pub struct Stick {
     /// `ok`, `missing`, `damaged`, `two_sticks`, `unreadable`, or a state
@@ -319,9 +358,10 @@ pub struct Stick {
     pub machines: Vec<Machine>,
 }
 
-/// The document, checked: its format and schema, and the version the api
-/// document gave.
+/// The document, checked: its format and schema, and that it is from
+/// `version`, the bko-holt the api document named (when both give one).
 pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
+    // autorewritten
     if v.get_str("format") != Some("bko-holt-stick") {
         return Err("not a bko-holt-stick document".to_string());
     }
@@ -334,45 +374,36 @@ pub fn read(v: &Value, version: Option<&str>) -> Result<Stick, String> {
         }
     }
     let config = v.get("config").ok_or("no config")?;
-    let state = config.get_str("state").unwrap_or("unknown").to_string();
-    let mut machines = Vec::new();
-    if state == "ok" {
-        for m in v.arr_at(&["machines"]).iter().take(64) {
-            let repo = m.get("repository");
-            machines.push(Machine {
-                install_id: opt_str(m, "install_id").unwrap_or_default(),
-                path: opt_str(m, "path"),
-                state: m.get_str("state").unwrap_or("unknown").to_string(),
-                why: opt_str(m, "why"),
-                hostname: opt_str(m, "hostname"),
-                os: m.get("os").and_then(os_label),
-                written: opt_str(m, "written"),
-                this_computer: m.get_bool("this_computer") == Some(true),
-                repo_kind: repo.and_then(|r| opt_str(r, "kind")),
-                repo_url: repo.and_then(|r| opt_str(r, "url")),
-                drive: Drive::read(repo.and_then(|r| r.get("drive"))),
-                repository_id: opt_str(m, "repository_id"),
-                keyboard: m.get("keyboard").filter(|k| !k.is_null()).cloned(),
-                time: m.get("time").filter(|t| !t.is_null()).cloned(),
-                hint: opt_str(m, "password_hint"),
-                layout: OnStick::read(m.get("layout")),
-                // A string bko-holt checked, or a value it didn't send.
-                layouts_since: match m.get("layouts_since") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(v.as_str().unwrap_or("").to_string()),
-                },
-                layouts_since_sent: m.get("layouts_since").is_some(),
-            });
-        }
-    }
+    let state = state_of(config);
+    Ok(Stick {
+        // A stick with no settings has no machines to choose, whatever the
+        // document lists.
+        machines: if state == "ok" { machines_in(v) } else { Vec::new() },
+        state,
+        why: opt_str(config, "why"),
+        dev: opt_str(config, "dev"),
+        from_ram_copy: v.get_str("config_from") == Some("ram_copy"),
+        fat_id: None,
+    })
+}
+
+fn machines_in(document: &Value) -> Vec<Machine> {
+    // autorewritten
+    let rows = document.arr_at(&["machines"]);
+    let mut machines: Vec<Machine> = rows.iter().take(MACHINES_MAX).map(Machine::read).collect();
     // Two rows "this computer" would be a bko-holt bug: then none is.
     if machines.iter().filter(|m| m.this_computer).count() > 1 {
         for m in &mut machines {
             m.this_computer = false;
         }
     }
-    let from_ram_copy = v.get_str("config_from") == Some("ram_copy");
-    Ok(Stick { state, why: opt_str(config, "why"), dev: opt_str(config, "dev"), from_ram_copy, fat_id: None, machines })
+    machines
+}
+
+/// The `state` of a row or of the config partition.  One that isn't given
+/// is `unknown`: anything but `ok` fails closed.
+fn state_of(v: &Value) -> String {
+    v.get_str("state").unwrap_or("unknown").to_string()
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! The command line (docs/design/bko-backup.md, "CLI").
 
+use std::{iter, mem};
+
 use crate::api;
 
 pub const USAGE: &str = "\
@@ -73,34 +75,26 @@ pub enum Command {
 ///
 /// What is wrong with them: exit status 2.
 pub fn parse(args: &[String]) -> Result<Command, String> {
-    let first = args
-        .first()
+    // autorewritten
+    let (cmd, rest) = args
+        .split_first()
         .ok_or("say setup, run, status, stick, check, prune, verify-release or install")?;
-    let rest = &args[1..];
-    match first.as_str() {
-        "-h" | "--help" => {
-            no_more(rest, first)?;
-            Ok(Command::Help)
-        }
+    match cmd.as_str() {
+        "-h" | "--help" => match rest.first() {
+            None => Ok(Command::Help),
+            Some(a) => Err(format!("{cmd}: unexpected argument {a:?}")),
+        },
         "-V" | "--version" => {
-            let mut f = Flags::new(rest, &[], &["--json"], first)?;
-            let json = f.json()?;
-            f.done()?;
+            let ([], [json]) = read_flags(cmd, rest, [], ["--json"])?;
             Ok(Command::Version { json })
         }
         "setup" => {
-            let mut f = Flags::new(rest, &["--answers"], &["--new-id"], first)?;
-            let answers = f.value("--answers");
-            let new_id = f.switch("--new-id");
-            f.done()?;
+            let ([answers], [new_id]) = read_flags(cmd, rest, ["--answers"], ["--new-id"])?;
             Ok(Command::Setup { answers, new_id })
         }
         "run" => {
-            let mut f = Flags::new(rest, &[], &["--dry-run", "--json", "--no-stick"], first)?;
-            let json = f.json()?;
-            let dry_run = f.switch("--dry-run");
-            let no_stick = f.switch("--no-stick");
-            f.done()?;
+            let ([], [dry_run, json, no_stick]) =
+                read_flags(cmd, rest, [], ["--dry-run", "--json", "--no-stick"])?;
             Ok(Command::Run {
                 dry_run,
                 json,
@@ -108,293 +102,535 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             })
         }
         "status" => {
-            let mut f = Flags::new(rest, &[], &["--json"], first)?;
-            let json = f.json()?;
-            f.done()?;
+            let ([], [json]) = read_flags(cmd, rest, [], ["--json"])?;
             Ok(Command::Status { json })
         }
-        "stick" if rest.first().is_some_and(|a| a == "repair") => {
-            let mut f = Flags::new(&rest[1..], &["--stick"], &[], "stick repair")?;
-            let stick = f.value("--stick");
-            f.done()?;
-            Ok(Command::StickRepair { stick })
-        }
-        "stick" => {
-            let mut f = Flags::new(rest, &["--stick", "--allow-fixed-disk"], &[], first)?;
-            let stick = f.value("--stick");
-            let allow_fixed_disk = f.value("--allow-fixed-disk");
-            f.done()?;
-            if let Some(d) = &allow_fixed_disk {
-                if !d.starts_with("/dev/") || d.len() == "/dev/".len() {
-                    return Err(format!("--allow-fixed-disk {d}: a disk's /dev path"));
-                }
+        "stick" => match rest {
+            [word, after @ ..] if word == "repair" => {
+                let ([stick], []) = read_flags("stick repair", after, ["--stick"], [])?;
+                Ok(Command::StickRepair { stick })
             }
-            Ok(Command::Stick {
-                stick,
-                allow_fixed_disk,
-            })
-        }
+            _ => {
+                let ([stick, allow_fixed_disk], []) =
+                    read_flags(cmd, rest, ["--stick", "--allow-fixed-disk"], [])?;
+                if let Some(d) = &allow_fixed_disk {
+                    if !d.starts_with("/dev/") || d == "/dev/" {
+                        return Err(format!("--allow-fixed-disk {d}: a disk's /dev path"));
+                    }
+                }
+                Ok(Command::Stick {
+                    stick,
+                    allow_fixed_disk,
+                })
+            }
+        },
         "check" => {
-            let mut f = Flags::new(rest, &[], &["--full", "--repair"], first)?;
-            let full = f.switch("--full");
-            let repair = f.switch("--repair");
-            f.done()?;
+            let ([], [full, repair]) = read_flags(cmd, rest, [], ["--full", "--repair"])?;
             Ok(Command::Check { full, repair })
         }
         "prune" => {
-            let mut f = Flags::new(rest, &[], &["--dry-run"], first)?;
-            let dry_run = f.switch("--dry-run");
-            f.done()?;
+            let ([], [dry_run]) = read_flags(cmd, rest, [], ["--dry-run"])?;
             Ok(Command::Prune { dry_run })
         }
         "verify-release" => {
-            let (options, mut files): (Vec<String>, Vec<String>) =
+            // The options may stand anywhere among the files.
+            let (options, files): (Vec<_>, Vec<_>) =
                 rest.iter().cloned().partition(|a| a.starts_with('-'));
-            let mut f = Flags::new(&options, &[], &["--older", "--list"], first)?;
-            let older = f.switch("--older");
-            let list = f.switch("--list");
-            f.done()?;
-            if files.is_empty() {
-                return Err(format!("{first}: name the release's list, latest.json"));
-            }
-            let manifest = files.remove(0);
+            let ([], [older, list]) = read_flags(cmd, &options, [], ["--older", "--list"])?;
+            let mut files = files.into_iter();
+            let manifest = files
+                .next()
+                .ok_or_else(|| format!("{cmd}: name the release's list, latest.json"))?;
             Ok(Command::VerifyRelease {
                 manifest,
-                files,
+                files: files.collect(),
                 older,
                 list,
             })
         }
         "install" => {
-            let mut f = Flags::new(rest, &[], &["--switch"], first)?;
-            let switch = f.switch("--switch");
-            f.done().map(|()| Command::Install { switch })
+            let ([], [switch]) = read_flags(cmd, rest, [], ["--switch"])?;
+            Ok(Command::Install { switch })
         }
         other => Err(format!("unknown command {other:?}")),
     }
 }
 
-fn no_more(rest: &[String], cmd: &str) -> Result<(), String> {
-    match rest.first() {
-        None => Ok(()),
-        Some(a) => Err(format!("{cmd}: unexpected argument {a:?}")),
-    }
-}
-
-/// A command's flags: each given once at most, values non-empty, nothing
-/// else on the line.
-struct Flags<'a> {
-    cmd: &'a str,
-    /// Each flag given and its value (a switch's: the flag as given).
-    given: Vec<(&'a str, &'a str)>,
-}
-
-impl<'a> Flags<'a> {
-    fn new(
-        args: &'a [String],
-        with_value: &[&str],
-        switches: &[&str],
-        cmd: &'a str,
-    ) -> Result<Self, String> {
-        let mut given: Vec<(&'a str, &'a str)> = Vec::new();
-        let mut it = args.iter();
-        while let Some(a) = it.next() {
-            let a = a.as_str();
-            // --json=N: the schema asked for (`api::check_schema`).
-            let name = if switches.contains(&"--json") && api::is_json_flag(a) {
-                "--json"
-            } else {
-                a
-            };
-            let value = if with_value.contains(&name) {
-                match it.next() {
-                    Some(v) if !v.is_empty() && !v.starts_with('-') => v.as_str(),
-                    _ => return Err(format!("{cmd}: {name} needs a value")),
-                }
-            } else if switches.contains(&name) {
-                a
-            } else {
-                return Err(format!("{cmd}: unknown argument {a:?}"));
-            };
-            if given.iter().any(|(n, _)| *n == name) {
-                return Err(format!("{cmd}: {name} given twice"));
-            }
-            given.push((name, value));
-        }
-        Ok(Flags { cmd, given })
-    }
-
-    fn take(&mut self, name: &str) -> Option<&'a str> {
-        let i = self.given.iter().position(|(n, _)| *n == name)?;
-        Some(self.given.remove(i).1)
-    }
-
-    fn switch(&mut self, name: &str) -> bool {
-        self.take(name).is_some()
-    }
-
-    fn value(&mut self, name: &str) -> Option<String> {
-        self.take(name).map(str::to_string)
-    }
-
-    /// `--json` or `--json=N`, N a schema this bko-backup writes.
-    fn json(&mut self) -> Result<bool, String> {
-        match self.take("--json") {
-            None => Ok(false),
-            Some(flag) => {
-                api::check_schema(flag)?;
-                Ok(true)
-            }
+/// Reads ARGS, which may hold only flags of CMD: those that take a value,
+/// and switches.  Each may be given once, a value is never empty nor starts
+/// with `-`, and `--json` may be `--json=N`, N a schema this bko-backup
+/// writes.
+///
+/// Returns each flag's value, then whether each switch was given, in the
+/// order they are named in the call.
+fn read_flags<const V: usize, const S: usize>(
+    cmd: &str,
+    args: &[String],
+    with_value: [&str; V],
+    switches: [&str; S],
+) -> Result<([Option<String>; V], [bool; S]), String> {
+    // autorewritten
+    let mut values = [const { None }; V];
+    let mut given = [false; S];
+    let mut json_as_given = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let name = if api::is_json_flag(arg) {
+            json_as_given = Some(arg);
+            "--json"
+        } else {
+            arg
+        };
+        let value_slot = iter::zip(with_value, &mut values).find(|(flag, _)| *flag == name);
+        let switch_slot = iter::zip(switches, &mut given).find(|(flag, _)| *flag == name);
+        let twice = if let Some((_, slot)) = value_slot {
+            let value = rest
+                .next()
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                .ok_or_else(|| format!("{cmd}: {name} needs a value"))?;
+            slot.replace(value.clone()).is_some()
+        } else if let Some((_, slot)) = switch_slot {
+            mem::replace(slot, true)
+        } else {
+            return Err(format!("{cmd}: unknown argument {arg:?}"));
+        };
+        if twice {
+            return Err(format!("{cmd}: {name} given twice"));
         }
     }
-
-    /// Every flag was taken: a flag a command accepts but doesn't read
-    /// would be a bug here, not the caller's.
-    fn done(self) -> Result<(), String> {
-        match self.given.first() {
-            None => Ok(()),
-            Some((n, _)) => Err(format!("{}: {n} is not read (a bug)", self.cmd)),
-        }
+    // Last: any other mistake on the line is told before a wrong schema.
+    if let Some(flag) = json_as_given {
+        api::check_schema(flag)?;
     }
+    Ok((values, given))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Parses LINE, its arguments parted by white space.
     fn p(line: &str) -> Result<Command, String> {
-        let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-        parse(&args)
+        parse_args(&line.split_whitespace().collect::<Vec<_>>())
+    }
+
+    /// Parses ARGS as they are: empty ones, ones with spaces.
+    fn parse_args(args: &[&str]) -> Result<Command, String> {
+        parse(&args.iter().map(ToString::to_string).collect::<Vec<_>>())
+    }
+
+    /// The commands but `stick` and `verify-release`, each bare, with each
+    /// flag alone and with all, in another order than the usage's.
+    #[test]
+    fn every_command() {
+        // autorewritten
+        for line in ["--help", "-h"] {
+            assert_eq!(p(line), Ok(Command::Help), "{line}");
+        }
+        for (line, json) in [
+            ("--version", false),
+            ("-V", false),
+            ("--version --json", true),
+            ("-V --json", true),
+        ] {
+            assert_eq!(p(line), Ok(Command::Version { json }), "{line}");
+        }
+        for (line, answers, new_id) in [
+            ("setup", None, false),
+            ("setup --answers /root/a.json", Some("/root/a.json"), false),
+            ("setup --new-id", None, true),
+            ("setup --new-id --answers a-b", Some("a-b"), true),
+        ] {
+            let answers = answers.map(str::to_string);
+            assert_eq!(p(line), Ok(Command::Setup { answers, new_id }), "{line}");
+        }
+        for (line, dry_run, json, no_stick) in [
+            ("run", false, false, false),
+            ("run --dry-run", true, false, false),
+            ("run --json", false, true, false),
+            ("run --no-stick", false, false, true),
+            ("run --json --no-stick --dry-run", true, true, true),
+        ] {
+            let run = Command::Run {
+                dry_run,
+                json,
+                no_stick,
+            };
+            assert_eq!(p(line), Ok(run), "{line}");
+        }
+        for (line, json) in [("status", false), ("status --json", true)] {
+            assert_eq!(p(line), Ok(Command::Status { json }), "{line}");
+        }
+        for (line, full, repair) in [
+            ("check", false, false),
+            ("check --full", true, false),
+            ("check --repair", false, true),
+            ("check --repair --full", true, true),
+        ] {
+            assert_eq!(p(line), Ok(Command::Check { full, repair }), "{line}");
+        }
+        for (line, dry_run) in [("prune", false), ("prune --dry-run", true)] {
+            assert_eq!(p(line), Ok(Command::Prune { dry_run }), "{line}");
+        }
+        for (line, switch) in [("install", false), ("install --switch", true)] {
+            assert_eq!(p(line), Ok(Command::Install { switch }), "{line}");
+        }
     }
 
     #[test]
-    fn every_command() {
-        assert_eq!(p("--help"), Ok(Command::Help));
-        assert_eq!(p("-V"), Ok(Command::Version { json: false }));
-        assert_eq!(p("--version --json"), Ok(Command::Version { json: true }));
-        assert_eq!(p("--version --json=1"), Ok(Command::Version { json: true }));
-        assert_eq!(
-            p("setup --new-id --answers /root/a.json"),
-            Ok(Command::Setup {
-                answers: Some("/root/a.json".into()),
-                new_id: true
-            })
-        );
-        assert_eq!(
-            p("setup"),
-            Ok(Command::Setup {
-                answers: None,
-                new_id: false
-            })
-        );
-        assert_eq!(
-            p("run --json --no-stick --dry-run"),
-            Ok(Command::Run {
-                dry_run: true,
-                json: true,
-                no_stick: true
-            })
-        );
-        assert_eq!(p("status"), Ok(Command::Status { json: false }));
-        assert_eq!(
-            p("stick --stick 1234 --allow-fixed-disk /dev/sdb"),
-            Ok(Command::Stick {
-                stick: Some("1234".into()),
-                allow_fixed_disk: Some("/dev/sdb".into())
-            })
-        );
-        assert_eq!(
-            p("stick repair --stick ab"),
-            Ok(Command::StickRepair {
-                stick: Some("ab".into())
-            })
-        );
-        assert_eq!(
-            p("check --full --repair"),
-            Ok(Command::Check {
-                full: true,
-                repair: true
-            })
-        );
-        assert_eq!(p("prune"), Ok(Command::Prune { dry_run: false }));
-        assert_eq!(p("prune --dry-run"), Ok(Command::Prune { dry_run: true }));
-        assert_eq!(
-            p("verify-release latest.json"),
-            Ok(Command::VerifyRelease {
-                manifest: "latest.json".into(),
-                files: Vec::new(),
-                older: false,
-                list: false
-            })
-        );
-        assert_eq!(
-            p("verify-release --list l.json a.deb --older b.img"),
-            Ok(Command::VerifyRelease {
-                manifest: "l.json".into(),
-                files: vec!["a.deb".into(), "b.img".into()],
-                older: true,
-                list: true
-            })
-        );
-        for (line, switch) in [("install", false), ("install --switch", true)] {
-            assert_eq!(p(line), Ok(Command::Install { switch }));
+    fn stick_and_stick_repair() {
+        // autorewritten
+        for (line, stick, disk) in [
+            ("stick", None, None),
+            ("stick --stick 1234", Some("1234"), None),
+            ("stick --allow-fixed-disk /dev//", None, Some("/dev//")),
+            (
+                "stick --allow-fixed-disk /dev/sdb --stick 1234",
+                Some("1234"),
+                Some("/dev/sdb"),
+            ),
+            // `repair` is a command's word only right after `stick`.
+            ("stick --stick repair", Some("repair"), None),
+        ] {
+            let command = Command::Stick {
+                stick: stick.map(str::to_string),
+                allow_fixed_disk: disk.map(str::to_string),
+            };
+            assert_eq!(p(line), Ok(command), "{line}");
+        }
+        for (line, stick) in [
+            ("stick repair", None),
+            ("stick repair --stick ab", Some("ab")),
+        ] {
+            let stick = stick.map(str::to_string);
+            assert_eq!(p(line), Ok(Command::StickRepair { stick }), "{line}");
+        }
+    }
+
+    /// Its options stand anywhere; the first other argument is the list.
+    #[test]
+    fn verify_release() {
+        // autorewritten
+        for (line, manifest, files, older, list) in [
+            ("latest.json", "latest.json", &[][..], false, false),
+            ("--older l.json", "l.json", &[], true, false),
+            ("l.json --list", "l.json", &[], false, true),
+            (
+                "l.json l.json b a a",
+                "l.json",
+                &["l.json", "b", "a", "a"],
+                false,
+                false,
+            ),
+            (
+                "--list l.json a --older b",
+                "l.json",
+                &["a", "b"],
+                true,
+                true,
+            ),
+        ] {
+            let command = Command::VerifyRelease {
+                manifest: manifest.into(),
+                files: files.iter().map(ToString::to_string).collect(),
+                older,
+                list,
+            };
+            assert_eq!(p(&format!("verify-release {line}")), Ok(command), "{line}");
+        }
+    }
+
+    /// `--json=N`, with every command that writes JSON.
+    #[test]
+    fn json_schemas() {
+        // autorewritten
+        for cmd in ["--version", "-V", "run", "status"] {
+            let plain = p(&format!("{cmd} --json"));
+            assert!(plain.is_ok(), "{cmd}: {plain:?}");
+            assert_eq!(p(&format!("{cmd} --json=1")), plain, "{cmd}");
+            for flag in ["--json=", "--json=0", "--json=2", "--json=-1", "--json=x"] {
+                let why =
+                    format!("{flag}: this bko-backup writes schema 1 of its JSON documents only");
+                assert_eq!(p(&format!("{cmd} {flag}")), Err(why), "{cmd} {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn values_needed() {
+        // autorewritten
+        for (cmd, flag) in [
+            ("setup", "--answers"),
+            ("stick", "--stick"),
+            ("stick", "--allow-fixed-disk"),
+            ("stick repair", "--stick"),
+        ] {
+            let needed = Err(format!("{cmd}: {flag} needs a value"));
+            assert_eq!(p(&format!("{cmd} {flag}")), needed, "{cmd} {flag}");
+            for value in ["", "-", "--", "-x", "--new-id", flag] {
+                let args: Vec<&str> = cmd.split(' ').chain([flag, value]).collect();
+                assert_eq!(parse_args(&args), needed, "{args:?}");
+            }
+        }
+    }
+
+    /// Holds each row of TABLE, `line => error`, against the parser.
+    fn refused(table: &str) {
+        for row in table.trim().lines() {
+            let (line, why) = row.trim().split_once(" => ").unwrap();
+            assert_eq!(p(line), Err(why.to_string()), "{line}");
         }
     }
 
     #[test]
     fn refusals() {
-        for (line, why) in [
-            ("", "say setup"),
-            ("backup", "unknown command"),
-            ("run --dry-run --dry-run", "given twice"),
-            ("run --json --json=1", "given twice"),
-            ("run -x", "unknown argument"),
-            ("run --stick a", "unknown argument"),
-            ("status --json=2", "schema 1"),
-            ("--version --json=x", "schema 1"),
-            ("--version extra", "unknown argument"),
-            ("--help me", "unexpected argument"),
-            ("setup --answers", "needs a value"),
-            ("setup --answers --new-id", "needs a value"),
-            ("stick --allow-fixed-disk sdb", "/dev path"),
-            ("stick --allow-fixed-disk /dev/", "/dev path"),
+        // autorewritten
+        assert_eq!(
+            p(""),
+            Err("say setup, run, status, stick, check, prune, verify-release or install".into())
+        );
+        refused(
+            r#"
+            backup => unknown command "backup"
+            Run => unknown command "Run"
+            repair => unknown command "repair"
+            help => unknown command "help"
+            --json => unknown command "--json"
+            -v => unknown command "-v"
+            "#,
+        );
+        // Not a flag of this command, or no flag at all.
+        refused(
+            r#"
+            --help me => --help: unexpected argument "me"
+            -h --json => -h: unexpected argument "--json"
+            --version extra => --version: unknown argument "extra"
+            -V -V => -V: unknown argument "-V"
+            setup --ANSWERS a => setup: unknown argument "--ANSWERS"
+            run -x => run: unknown argument "-x"
+            run - => run: unknown argument "-"
+            run -- => run: unknown argument "--"
+            run --help => run: unknown argument "--help"
+            run --dry => run: unknown argument "--dry"
+            run --Dry-run => run: unknown argument "--Dry-run"
+            run --dry-run=1 => run: unknown argument "--dry-run=1"
+            run --jsonx => run: unknown argument "--jsonx"
+            status --json 1 => status: unknown argument "1"
+            check --json=1 => check: unknown argument "--json=1"
+            prune latest => prune: unknown argument "latest"
+            stick --sti a => stick: unknown argument "--sti"
+            stick --stick=a => stick: unknown argument "--stick=a"
+            stick repairs => stick: unknown argument "repairs"
+            stick --stick a repair => stick: unknown argument "repair"
+            stick repair repair => stick repair: unknown argument "repair"
+            install /usr/local => install: unknown argument "/usr/local"
+            verify-release l.json - => verify-release: unknown argument "-"
+            verify-release -- l.json => verify-release: unknown argument "--"
+            verify-release l.json --key x => verify-release: unknown argument "--key"
+            "#,
+        );
+        // Twice, with something between, in two forms or with two values.
+        refused(
+            "
+            run --json --no-stick --json=1 => run: --json given twice
+            status --json=1 --json => status: --json given twice
+            setup --answers a --new-id --answers b => setup: --answers given twice
+            verify-release --list l.json --list => verify-release: --list given twice
+            ",
+        );
+        // A disk that isn't a path below /dev; no list.
+        refused(
+            "
+            stick --allow-fixed-disk x/dev/sdb => --allow-fixed-disk x/dev/sdb: a disk's /dev path
+            stick --allow-fixed-disk /DEV/sdb => --allow-fixed-disk /DEV/sdb: a disk's /dev path
+            stick --allow-fixed-disk /dev => --allow-fixed-disk /dev: a disk's /dev path
+            stick --allow-fixed-disk /dev/ => --allow-fixed-disk /dev/: a disk's /dev path
+            verify-release => verify-release: name the release's list, latest.json
+            verify-release --older => verify-release: name the release's list, latest.json
+            ",
+        );
+    }
+
+    /// Of several mistakes the first on the line is told; a wrong schema, a
+    /// wrong disk and a missing list only when there is no other.
+    #[test]
+    fn which_mistake_is_told() {
+        // autorewritten
+        refused(
+            r#"
+            backup --json=2 => unknown command "backup"
+            --help a b => --help: unexpected argument "a"
+            run -x --json --json => run: unknown argument "-x"
+            run --json --json -x => run: --json given twice
+            stick --stick a --stick => stick: --stick needs a value
+            stick --stick a --stick b -x => stick: --stick given twice
+            run --json=2 -x => run: unknown argument "-x"
+            run --json=2 --json=3 => run: --json given twice
+            check --json=2 => check: unknown argument "--json=2"
+            stick --allow-fixed-disk sdb -x => stick: unknown argument "-x"
+            stick --allow-fixed-disk sdb --stick => stick: --stick needs a value
+            verify-release -x => verify-release: unknown argument "-x"
+            verify-release --list --list => verify-release: --list given twice
+            verify-release a --list b -y -x => verify-release: unknown argument "-y"
+            "#,
+        );
+    }
+
+    /// Arguments that are empty, or hold spaces, control or non-ASCII
+    /// characters.
+    #[test]
+    fn odd_arguments() {
+        // autorewritten
+        for (args, why) in [
+            (&[""][..], r#"unknown command """#),
+            (&["stick repair"], r#"unknown command "stick repair""#),
+            (&[" run"], r#"unknown command " run""#),
+            (&["é\n\u{1b}"], r#"unknown command "é\n\u{1b}""#),
+            (&["--help", ""], r#"--help: unexpected argument """#),
+            (&["run", ""], r#"run: unknown argument """#),
+            (&["run", "--json "], r#"run: unknown argument "--json ""#),
             (
-                "stick repair --allow-fixed-disk /dev/sdb",
-                "unknown argument",
+                &["stick", " repair"],
+                r#"stick: unknown argument " repair""#,
             ),
-            ("check --json", "unknown argument"),
-            ("prune --full", "unknown argument"),
-            ("prune latest", "unknown argument"),
-            ("setup --json", "unknown argument"),
-            ("", "or install"),
-            ("install /usr/local", "unknown argument"),
-            ("install --switch --switch", "given twice"),
-            ("verify-release", "name the release's list"),
-            ("verify-release --older", "name the release's list"),
-            ("verify-release l.json --json", "unknown argument"),
-            ("verify-release l.json --key x", "unknown argument"),
-            ("verify-release --list l.json --list", "given twice"),
+            (&["check", "ü\t\""], r#"check: unknown argument "ü\t\"""#),
+            // These two texts give the argument as it is.
+            (
+                &["stick", "--allow-fixed-disk", "é\n"],
+                "--allow-fixed-disk é\n: a disk's /dev path",
+            ),
+            (
+                &["status", "--json=é\n"],
+                "--json=é\n: this bko-backup writes schema 1 of its JSON documents only",
+            ),
         ] {
-            let e = p(line).expect_err(line);
-            assert!(e.contains(why), "{line}: {e}");
+            assert_eq!(parse_args(args), Err(why.to_string()), "{args:?}");
         }
+
+        for answers in [" ", " é\n"] {
+            assert_eq!(
+                parse_args(&["setup", "--answers", answers]),
+                Ok(Command::Setup {
+                    answers: Some(answers.into()),
+                    new_id: false
+                }),
+                "{answers:?}"
+            );
+        }
+        for (manifest, files) in [("", ["a b", ""]), (" -x", ["", "b"])] {
+            assert_eq!(
+                parse_args(&["verify-release", manifest, files[0], files[1]]),
+                Ok(Command::VerifyRelease {
+                    manifest: manifest.into(),
+                    files: files.map(str::to_string).to_vec(),
+                    older: false,
+                    list: false
+                }),
+                "{manifest:?} {files:?}"
+            );
+        }
+    }
+
+    /// The commands of the usage, each with what it must have after it
+    /// (" MANIFEST") and what it may have ("--stick ID").
+    fn usage_commands() -> Vec<(&'static str, String, Vec<&'static str>)> {
+        // autorewritten
+        USAGE
+            .lines()
+            .filter_map(|line| line.strip_prefix("  bko-backup "))
+            .map(|line| {
+                // What the command does stands after three spaces.
+                let synopsis = line.split("   ").next().unwrap();
+                let mut parts = synopsis.split(" [");
+                let cmd = parts.next().unwrap();
+                let (mut must, mut may) = (String::new(), Vec::new());
+                for part in parts {
+                    let (option, after) = part.split_once(']').unwrap();
+                    may.push(option);
+                    must += after;
+                }
+                (cmd, must, may)
+            })
+            .collect()
     }
 
     #[test]
     fn usage_lists_every_command() {
-        for c in [
-            "setup",
-            "run",
-            "status",
-            "stick [",
-            "stick repair",
-            "check",
-            "prune",
-            "verify-release",
-            "install",
-            "--version",
-        ] {
-            assert!(USAGE.contains(&format!("bko-backup {c}")), "{c}");
+        // autorewritten
+        let commands: Vec<String> = usage_commands()
+            .iter()
+            .map(|(cmd, must, _)| format!("{cmd}{must}"))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "setup",
+                "run",
+                "status",
+                "stick",
+                "stick repair",
+                "check",
+                "prune",
+                "verify-release MANIFEST",
+                "install",
+                "--version",
+                "--help",
+            ]
+        );
+        // Scripts rely on these numbers.
+        assert!(
+            USAGE.ends_with(
+                "
+Exit status: 0 checked; 1 failed; 2 bad arguments or config; 3 refused;
+4 deferred; 5 checked but partial; 6 repository damaged.
+"
+            ),
+            "{USAGE}"
+        );
+    }
+
+    /// Each command takes the flags the usage names for it, each once, and
+    /// no other command's.
+    #[test]
+    fn commands_take_the_flags_of_the_usage() {
+        // autorewritten
+        let flags = [
+            "--answers FILE",
+            "--new-id",
+            "--dry-run",
+            "--json",
+            "--no-stick",
+            "--stick ID",
+            "--allow-fixed-disk /dev/X",
+            "--full",
+            "--repair",
+            "--older",
+            "--list",
+            "--switch",
+        ];
+        for (cmd, must, may) in usage_commands() {
+            let bare = p(&format!("{cmd}{must}"));
+            assert!(bare.is_ok(), "{cmd}{must}: {bare:?}");
+            let all = format!("{cmd}{must} {}", may.join(" "));
+            assert!(p(&all).is_ok(), "{all}");
+            for flag in flags {
+                let name = flag.split(' ').next().unwrap();
+                let line = format!("{cmd}{must} {flag}");
+                let got = p(&line);
+                if may.contains(&flag) {
+                    assert!(got.is_ok() && got != bare, "{line}: {got:?}");
+                    let why = format!("{cmd}: {name} given twice");
+                    assert_eq!(p(&format!("{line} {flag}")), Err(why), "{line} {flag}");
+                } else {
+                    let what = if cmd == "--help" {
+                        "unexpected"
+                    } else {
+                        "unknown"
+                    };
+                    let why = format!("{cmd}: {what} argument {name:?}");
+                    assert_eq!(got, Err(why), "{line}");
+                }
+            }
         }
     }
 }

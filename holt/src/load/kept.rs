@@ -288,47 +288,69 @@ impl fmt::Display for Restore {
     }
 }
 
-/// What was discarded of a restore, for its boot stage to say.
+/// What was discarded of a restore, for its own boot stage to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Lost {
+    /// The restore.
     of: Restore,
+    /// The names of the groups, as a message lists them.
     what: String,
-    /// A boot stage of one that may be it has said so.
+    /// The boot stage of a restore that may be this one has said so.
     said: bool,
 }
 
-/// What `kept.for` says.
+/// What `kept.for` says.  Its lines, all but the last only where there is
+/// something to say:
+///
+/// ```text
+/// layout HOST TIME                       `of`: `Restore::text`
+/// target SOURCE TARGET by-id|by-name ID
+/// tree DIR
+/// since STAGE
+/// clearing
+/// lost|lost-said WHAT                    each of `lost`, then its restore's
+/// layout ...
+/// end
+/// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Mark {
-    /// Whose the files are.
+    /// Whose the files are; while `clearing`, whose the place is next.
     of: Option<Restore>,
-    /// The partition or format stage that began on its disks since, and
+    /// The partition or format stage that began on that one's disks since, and
     /// didn't end.
     since: Option<String>,
     /// The files are being removed: what is left of them is no one's.
     clearing: bool,
+    /// What was discarded of restores whose trees may still be there.
     lost: Vec<Lost>,
 }
 
 impl Mark {
-    /// The mark that is there; one that isn't whole says nothing, as none.
+    /// The mark that is there.  One that isn't whole says nothing, as none does.
     fn read(sys: &Sys) -> Self {
-        let text = sys.read(&marker());
-        text.and_then(|t| Self::parse(&t)).unwrap_or_default()
+        sys.read(&marker())
+            .and_then(|text| Self::parse(&text))
+            .unwrap_or_default()
     }
 
+    /// `text` read back.  None where TEXT isn't whole: without its last line,
+    /// `end`, or with a line that `text` doesn't write.
     fn parse(text: &str) -> Option<Self> {
+        // autorewritten
         let mut lines = text.strip_suffix("end\n")?.lines();
         let mut mark = Self::default();
         while let Some(line) = lines.next() {
-            match line.split_once(' ') {
-                None if line == "clearing" => mark.clearing = true,
-                Some(("layout", l)) => mark.of = Some(parse_restore(l, &mut lines)?),
-                Some(("since", stage)) => mark.since = Some(stage.into()),
-                Some((word @ ("lost" | "lost-said"), what)) => {
-                    let l = lines.next()?.strip_prefix("layout ")?;
+            if line == "clearing" {
+                mark.clearing = true;
+                continue;
+            }
+            match line.split_once(' ')? {
+                ("layout", layout) => mark.of = Some(parse_restore(layout, &mut lines)?),
+                ("since", stage) => mark.since = Some(stage.into()),
+                (word @ ("lost" | "lost-said"), what) => {
+                    let layout = lines.next()?.strip_prefix("layout ")?;
                     mark.lost.push(Lost {
-                        of: parse_restore(l, &mut lines)?,
+                        of: parse_restore(layout, &mut lines)?,
                         what: what.into(),
                         said: word == "lost-said",
                     });
@@ -339,35 +361,46 @@ impl Mark {
         Some(mark)
     }
 
+    /// The file's text.  `end` tells that it is whole.
     fn text(&self) -> String {
-        let mut s = self.of.as_ref().map_or_else(String::new, Restore::text);
+        // autorewritten
+        let mut s = self.of.as_ref().map(Restore::text).unwrap_or_default();
         if let Some(stage) = &self.since {
             let _ = writeln!(s, "since {stage}");
         }
         if self.clearing {
-            s += "clearing\n";
+            s.push_str("clearing\n");
         }
-        for l in &self.lost {
-            let word = if l.said { "lost-said" } else { "lost" };
-            let _ = write!(s, "{word} {}\n{}", l.what, l.of.text());
+        for lost in &self.lost {
+            let word = if lost.said { "lost-said" } else { "lost" };
+            let _ = writeln!(s, "{word} {}", lost.what);
+            s.push_str(&lost.of.text());
         }
-        s + "end\n"
+        s.push_str("end\n");
+        s
     }
 
-    /// Written, or gone where it says nothing.
+    /// Puts this mark in the place of the one there; one that says nothing is no
+    /// file.
     fn write(&self, sys: &Sys) -> Result<(), String> {
+        let path = marker();
         if *self == Self::default() {
-            return super::exec::forget_mark(sys, &marker());
+            return super::exec::forget_mark(sys, &path);
         }
-        // Whole under its name: a torn one would be no one's.
-        let new = format!("{}.new", marker());
+        // Renamed once it is whole: with a torn mark the files would be no one's.
+        let new = format!("{path}.new");
         super::exec::write_mark(sys, &new, &self.text())?;
-        std::fs::rename(sys.p(&new), sys.p(&marker())).map_err(|e| format!("{}: {e}", marker()))
+        std::fs::rename(sys.p(&new), sys.p(&path)).map_err(|e| format!("{path}: {e}"))
     }
 
-    /// Every file removed, then the mark as THEN.  A kill in between leaves
-    /// one that says so: what is left is never taken for anybody's.
+    /// Removes the files of every group, and leaves the mark THEN.  Until they
+    /// are gone the mark says `clearing`: what a kill in between leaves of them
+    /// is never taken for anybody's.
+    ///
+    /// Where nothing is there but .new names that `there` leaves out, they stay:
+    /// the boot stage makes those anew.
     fn clear(sys: &Sys, then: &Self) -> Result<(), String> {
+        // autoreviewed: original kept
         if !there(sys).is_empty() || no_label_unsaid(sys) {
             let clearing = Self {
                 clearing: true,
@@ -382,11 +415,14 @@ impl Mark {
     }
 }
 
-/// `Restore::text`'s lines from LINES, after its first, which says LAYOUT.
+/// `Restore::text` read back: its first line said LAYOUT, and the others are
+/// taken from LINES.
 fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restore> {
+    // autorewritten
     let mut disks = Vec::new();
     loop {
         match lines.next()?.split_once(' ')? {
+            ("target", disk) => disks.push(disk_of(disk)?),
             ("tree", tree) => {
                 return Some(Restore {
                     layout: layout.into(),
@@ -394,22 +430,26 @@ fn parse_restore(layout: &str, lines: &mut std::str::Lines<'_>) -> Option<Restor
                     tree: tree.into(),
                 });
             }
-            ("target", rest) => {
-                let mut w = rest.splitn(4, ' ');
-                disks.push(Disk {
-                    src: w.next()?.into(),
-                    name: w.next()?.into(),
-                    sure: match w.next()? {
-                        "by-id" => true,
-                        "by-name" => false,
-                        _ => return None,
-                    },
-                    id: w.next()?.into(),
-                });
-            }
             _ => return None,
         }
     }
+}
+
+/// The disk of a `target` line, whose other words are TEXT.  The last, its ID,
+/// may have spaces.
+fn disk_of(text: &str) -> Option<Disk> {
+    // autorewritten
+    let mut words = text.splitn(4, ' ');
+    Some(Disk {
+        src: words.next()?.into(),
+        name: words.next()?.into(),
+        sure: match words.next()? {
+            "by-id" => true,
+            "by-name" => false,
+            _ => return None,
+        },
+        id: words.next()?.into(),
+    })
 }
 
 /// Whether no-label's list is there though `there` doesn't say so.

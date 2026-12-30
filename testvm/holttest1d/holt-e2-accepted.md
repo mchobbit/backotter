@@ -488,8 +488,8 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 
 The test names /run/bko-holt, where bko-holt keeps its files on Linux, in a command it expects or in its tree. Elsewhere that is /var/run/bko-holt (`load::RUN_DIR`). `openkylin_absent_mount_point_steps_run` stops earlier where `touch -d @SECONDS` is refused (`touch`).
 
-- lib-bko_holt load::commands::tests::keystore_only_where_the_backup_leaves_it_out
-- lib-bko_holt load::commands::tests::mount_restore_boot_close
+- lib-bko_holt load::commands::tests::close::mount_restore_boot_close
+- lib-bko_holt load::commands::tests::datasets::keystore_only_where_the_backup_leaves_it_out
 - lib-bko_holt load::snapid::tests::what_the_archiver_is_asked
 - lib-bko_holt load::unlisted::tests::mounted_twice_is_restored_once
 - lib-bko_holt scenarios::linuxlite::linuxlite_key_file_record_checked
@@ -646,13 +646,13 @@ The test has error 95 as Linux's (EOPNOTSUPP, "Operation not supported"); there 
 
 The test runs a script that load runs on Linux alone, has bash read a command back, or has a stand-in for a Linux tool that needs GNU's: GNU `stat -c` (the initramfs scripts) and bash aren't there.
 
-- lib-bko_holt load::commands::tests::a_directory_is_told_by_its_inode_and_birth_or_device
-- lib-bko_holt load::commands::tests::a_subvolume_nested_in_a_shared_snapshot_finds_its_place
-- lib-bko_holt load::commands::tests::dracut_one_image_keeps_crypttab_mode_and_owner
-- lib-bko_holt load::commands::tests::dracut_one_image_keeps_mode_and_owner
-- lib-bko_holt load::commands::tests::health_checkers_kept_state_is_only_for_its_own_file
-- lib-bko_holt load::commands::tests::odd_names_are_quoted_in_every_script
-- lib-bko_holt load::commands::tests::shell_heredoc_and_hostile_targets_are_quoted
+- lib-bko_holt load::commands::tests::boot::health_checkers_kept_state_is_only_for_its_own_file
+- lib-bko_holt load::commands::tests::btrfs::a_subvolume_nested_in_a_shared_snapshot_finds_its_place
+- lib-bko_holt load::commands::tests::cmd::odd_names_are_quoted_in_every_script
+- lib-bko_holt load::commands::tests::cmd::shell_heredoc_and_hostile_targets_are_quoted
+- lib-bko_holt load::commands::tests::scripts::dracut_one_image_keeps_crypttab_mode_and_owner
+- lib-bko_holt load::commands::tests::scripts::dracut_one_image_keeps_mode_and_owner
+- lib-bko_holt load::commands::tests::slackware::a_directory_is_told_by_its_inode_and_birth_or_device
 - lib-bko_holt scenarios::slackware::slackware_current_thinkpad
 
 ## gnu-stat: freebsd netbsd openbsd dragonfly
@@ -719,14 +719,14 @@ The test runs dosfstools' mkfs.fat or e2fsprogs' mke2fs, which it looks for in /
 
 load's script round GRUB on a NILFS2 disk (Linux alone) uses GNU dd's `status=none` and `conv=fsync`.
 
-- lib-bko_holt load::commands::tests::grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back
-- lib-bko_holt load::commands::tests::grub_bios_nilfs2_hides_the_superblock_while_grub_runs
+- lib-bko_holt load::commands::tests::grub::grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back
+- lib-bko_holt load::commands::tests::grub::grub_bios_nilfs2_hides_the_superblock_while_grub_runs
 
 ## touch: freebsd openbsd dragonfly illumos
 
 The test sets a time with `touch -d` in a form that GNU's touch takes.
 
-- lib-bko_holt load::commands::tests::kaos_dracut_remakes_both_images
+- lib-bko_holt load::commands::tests::scripts::kaos_dracut_remakes_both_images
 - lib-bko_holt load::mocaccino::tests::mocaccino_dracut_script
 
 ## sh-interrupt: freebsd dragonfly illumos
@@ -800,7 +800,7 @@ The same read(2): deepin's writable.json, a directory here, is refused as "isn't
 
 load's hostid script (Linux's /sys/module/spl alone) holds a lock with `exec 9>>FILE; flock 9`. NetBSD's sh closes such a descriptor in the programs it runs, so its flock takes no lock.
 
-- lib-bko_holt load::commands::tests::hostid_script_run_puts_the_value_back
+- lib-bko_holt load::commands::tests::cmd::hostid_script_run_puts_the_value_back
 
 ## openbsd-tools: openbsd
 

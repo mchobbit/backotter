@@ -27,7 +27,7 @@ use super::commands::Builder;
 use super::layout::Layout;
 use super::writetable;
 use crate::json::Value;
-use crate::other::Family;
+use crate::other::{Family, softraid};
 use crate::report::human;
 use crate::{rawpart, wholedisk};
 
@@ -187,44 +187,66 @@ fn given<'a>(e: &'a Value, name: &str) -> Option<&'a str> {
     x.strip_prefix("/dev/").or(hammer2.then_some(x))
 }
 
+/// FreeBSD's older name of its disk N, which a dump doesn't have: nda0 is
+/// nvd0 too, and sdda0 mmcsd0.
+fn alias(n: &str) -> Option<String> {
+    [("nda", "nvd"), ("sdda", "mmcsd")]
+        .into_iter()
+        .find_map(|(driver, other)| Some(format!("{other}{}", n.strip_prefix(driver)?)))
+}
+
 /// Whether E, of a list of L's, is on L's disk N: by its device in the dump
 /// (DEV), or, on another system, by the name it was given (NAME).  FreeBSD's
 /// dump has no device for a partition of a slice's bsdlabel (/dev/ada1s1a),
-/// nor for an alias: its nda0 is nvd0 too, and sdda0 mmcsd0.
+/// nor for an `alias`.
 fn is_on(l: &Layout, e: &Value, dev: &str, name: &str, n: &str) -> bool {
-    let d = s(e, dev);
-    if d.is_some_and(|d| l.on_disks(d, &[n.to_string()], 0)) {
+    // autorewritten
+    let device = s(e, dev);
+    if device.is_some_and(|d| l.on_disks(d, &[n.to_string()], 0)) {
         return true;
     }
-    let mut aliases = [("nda", "nvd"), ("sdda", "mmcsd")].into_iter();
-    let alias = aliases.find_map(|(x, y)| Some(format!("{y}{}", n.strip_prefix(x)?)));
-    let rest = d.or_else(|| given(e, name)).and_then(|d| {
-        d.strip_prefix(n)
-            .or_else(|| d.strip_prefix(alias.as_deref()?))
-    });
-    Family::of_layout(&l.v).is_some()
-        && rest.is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_digit()))
+    if Family::of_layout(&l.v).is_none() {
+        return false;
+    }
+    let Some(part) = device.or_else(|| given(e, name)) else {
+        return false;
+    };
+    // (A digit would go on with the unit's number: ada10s1 isn't on ada1.)
+    let of = |disk: &str| {
+        part.strip_prefix(disk)
+            .is_some_and(|rest| rest.starts_with(|c: char| !c.is_ascii_digit()))
+    };
+    of(n) || alias(n).is_some_and(|other| of(&other))
 }
 
-/// The lists of what is mounted, or is by fstab, and their fields for the
-/// device, for its name there and for the path.
-const MOUNTS: [(&str, &str, &str, &str); 3] = [
-    ("mounts", "device", "source", "target"),
-    ("backup_sources", "device", "source", "path"),
-    ("fstab", "resolves_to", "spec", "file"),
+/// The lists of what is mounted, or is by fstab, each with its fields for the
+/// device, for the device's name there and for the path.
+const MOUNTS: [(&str, [&str; 3]); 3] = [
+    ("mounts", ["device", "source", "target"]),
+    ("backup_sources", ["device", "source", "path"]),
+    ("fstab", ["resolves_to", "spec", "file"]),
 ];
 
-/// Where V's disk N, or a partition of it, was mounted or is by fstab.
+/// The entries of L's `MOUNTS`, each with the names of its fields.
+fn mount_entries(l: &Layout) -> impl Iterator<Item = (&Value, [&'static str; 3])> {
+    MOUNTS.into_iter().flat_map(move |(list, fields)| {
+        let entries = l.arr(&["storage", list]).iter();
+        entries.map(move |e| (e, fields))
+    })
+}
+
+/// Where L's disk N, or a partition of it, was mounted or is by fstab, each
+/// path once.
 fn mounted(l: &Layout, n: &str) -> Vec<String> {
+    // autorewritten
     let mut out: Vec<String> = Vec::new();
-    for (list, dev, name, at) in MOUNTS {
-        for e in l.arr(&["storage", list]) {
-            let on = is_on(l, e, dev, name, n);
-            if let Some(p) = s(e, at).filter(|p| on && p.starts_with('/')) {
-                if !out.iter().any(|x| x == p) {
-                    out.push(p.to_string());
-                }
-            }
+    for (e, [dev, name, at]) in mount_entries(l) {
+        // (Not fstab's "none", a swap's.)
+        let Some(path) = s(e, at).filter(|p| p.starts_with('/')) else {
+            continue;
+        };
+        if !out.iter().any(|p| p == path) && is_on(l, e, dev, name, n) {
+            out.push(path.to_string());
         }
     }
     out
@@ -242,6 +264,7 @@ fn driver(n: &str) -> &str {
 /// its plain name, for the dump has every disk that was attached.  Not
 /// NetBSD's dk7: a wedge may be on a raid.
 fn is_elsewhere(fam: Family, n: &str) -> bool {
+    // autorewritten
     let drives: &[&str] = match fam {
         Family::FreeBsd => &[
             "ada", "da", "nda", "nvd", "vtbd", "xbd", "mmcsd", "sdda", "aacd", "amrd", "idad",
@@ -255,8 +278,9 @@ fn is_elsewhere(fam: Family, n: &str) -> bool {
         Family::OpenBsd => &["sd", "wd", "cd", "fd", "rd"],
         _ => &[],
     };
-    drives.contains(&driver(n))
-        || matches!(driver(n), "fuse" | "puffs")
+    let driver = driver(n);
+    drives.contains(&driver)
+        || matches!(driver, "fuse" | "puffs")
         || n.starts_with("zvol/")
         || n.starts_with("ramdisk/")
 }
@@ -266,34 +290,30 @@ fn is_elsewhere(fam: Family, n: &str) -> bool {
 /// FreeBSD's label or id of a partition in a slice's bsdlabel, a volume
 /// (gmirror, NetBSD's raid), or an image file's device.
 fn unplaced(l: &Layout) -> Vec<(String, String)> {
+    // autorewritten
     let mut out = Vec::new();
     let Some(fam) = Family::of_layout(&l.v) else {
         return out;
     };
-    for (list, dev, name, at) in MOUNTS {
-        for e in l
-            .arr(&["storage", list])
-            .iter()
-            .filter(|e| s(e, dev).is_none())
-        {
-            let (Some(p), Some(x)) = (s(e, at), s(e, name)) else {
-                continue;
-            };
-            let n = given(e, name);
-            let id = x.starts_with("NAME=") || crate::other::softraid::duid_node(x).is_some();
-            if (n.is_none() && !id)
-                || n.is_some_and(|n| is_elsewhere(fam, n))
-                || l.disks.iter().any(|d| is_on(l, e, dev, name, &d.name))
-            {
-                continue;
-            }
-            let why = if matches!(n.map(driver), Some("vnd" | "vn" | "lofi/")) {
-                format!("{x} is an image file's device, and that file may be there")
-            } else {
-                format!("{x}, which the dump has on no disk")
-            };
-            out.push((p.to_string(), why));
+    for (e, [dev, name, at]) in mount_entries(l) {
+        let (None, Some(path), Some(spec)) = (s(e, dev), s(e, at), s(e, name)) else {
+            continue;
+        };
+        let device = given(e, name);
+        let may_be_on_any = match device {
+            Some(n) => !is_elsewhere(fam, n),
+            // (No device, unless it's an id: tmpfs, a dataset, a server's.)
+            None => spec.starts_with("NAME=") || softraid::duid_node(spec).is_some(),
+        };
+        if !may_be_on_any || l.disks.iter().any(|d| is_on(l, e, dev, name, &d.name)) {
+            continue;
         }
+        let why = if matches!(device.map(driver), Some("vnd" | "vn" | "lofi/")) {
+            format!("{spec} is an image file's device, and that file may be there")
+        } else {
+            format!("{spec}, which the dump has on no disk")
+        };
+        out.push((path.to_string(), why));
     }
     out
 }

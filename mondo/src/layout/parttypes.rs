@@ -277,24 +277,28 @@ const TYPES: [(&str, &str); 222] = [
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use std::fs::{self, File};
+    use std::process::Command;
 
     #[test]
-    fn every_name_has_one_guid() {
+    fn every_name_has_one_guid_of_its_own() {
+        // autorewritten
         let names: BTreeSet<_> = TYPES.iter().map(|t| t.0).collect();
-        let ids: BTreeSet<_> = TYPES.iter().map(|t| t.1).collect();
-        assert_eq!((names.len(), ids.len()), (TYPES.len(), TYPES.len()));
-        for (name, id) in TYPES {
-            let groups: Vec<_> = id.split('-').map(str::len).collect();
+        let guids: BTreeSet<_> = TYPES.iter().map(|t| t.1).collect();
+        assert_eq!((names.len(), guids.len()), (TYPES.len(), TYPES.len()));
+        for (name, guid) in TYPES {
+            let groups: Vec<_> = guid.split('-').map(str::len).collect();
             assert_eq!(groups, [8, 4, 4, 4, 12], "{name}");
-            let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-');
-            assert!(id.bytes().all(hex), "{name}");
-            assert_eq!(gpt(name), TypeGuess::One(id));
+            let lower_hex = |c| matches!(c, '0'..='9' | 'a'..='f' | '-');
+            assert!(guid.chars().all(lower_hex), "{name}");
+            assert_eq!(gpt(name), TypeGuess::One(guid));
         }
     }
 
     #[test]
     fn the_names_in_the_real_logs() {
-        for (name, id) in [
+        // autorewritten
+        for (name, guid) in [
             ("EFI System", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
             ("Linux filesystem", "0fc63daf-8483-4772-8e79-3d69d8477de4"),
             ("BIOS boot", "21686148-6449-6e6f-744e-656564454649"),
@@ -304,67 +308,124 @@ mod tests {
             ),
             ("Linux LVM", "e6d6d379-f507-44c2-a23c-238f2a3df928"),
         ] {
-            assert_eq!(gpt(name), TypeGuess::One(id), "{name}");
+            assert_eq!(gpt(name), TypeGuess::One(guid), "{name}");
         }
-        for name in ["unknown", "", "linux lvm", "Linux LVM ", "BIOS"] {
+    }
+
+    #[test]
+    fn any_other_text_is_unknown() {
+        // autorewritten
+        for name in [
+            "unknown",
+            "",
+            "BIOS",
+            "linux lvm",
+            "Linux LVM ",
+            "Linux LVM\n",
+            " Linux LVM",
+            "Linux  LVM",
+            "e6d6d379-f507-44c2-a23c-238f2a3df928",
+        ] {
             assert_eq!(gpt(name), TypeGuess::Unknown, "{name:?}");
         }
     }
 
-    /// Against the machine's own fdisk, where there is one: sfdisk makes a
-    /// partition of each type in a file, and fdisk names it.
+    /// A slip in the table (a digit, two GUIDs swapped, a row lost or moved)
+    /// shows here on any machine, by the FNV-1a hash of all rows.
+    #[test]
+    fn no_row_has_changed() {
+        // autorewritten
+        let rows = TYPES.map(|(name, guid)| format!("{name}\t{guid}\n"));
+        let hash = rows.concat().bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        assert_eq!(
+            hash, 0xf1c6_e933_2463_8588,
+            "the table has changed.  If you meant it: see that the tests below pass \
+             with the fdisk the table is from, then put {hash:#x} here"
+        );
+    }
+
+    const SFDISK: &str = "/sbin/sfdisk";
+    const FDISK: &str = "/sbin/fdisk";
+
+    /// PROGRAM's version, like `2.41.5`.  None, and a word about it, if there is no
+    /// such program here or it isn't util-linux's.
+    fn util_linux(program: &str) -> Option<String> {
+        let said = Command::new(program).arg("--version").output();
+        let said = said.map_or(String::new(), |o| String::from_utf8(o.stdout).unwrap());
+        let version = said.split_once("util-linux ").map(|(_, v)| v.trim().into());
+        if version.is_none() {
+            eprintln!("no {program} of util-linux here: not compared");
+        }
+        version
+    }
+
+    /// The installed libfdisk may have types that the table lacks.  If one of them
+    /// has a name of ours, that name is `Several`.
+    #[test]
+    fn no_name_has_another_guid_here() {
+        // autorewritten
+        let Some(version) = util_linux(SFDISK) else {
+            return;
+        };
+        let mut sfdisk = Command::new(SFDISK);
+        sfdisk.args(["--label", "gpt", "--list-types"]);
+        let list = sfdisk.env("LC_ALL", "C").output().unwrap(); // the names are translated
+        let list = String::from_utf8(list.stdout).unwrap();
+        assert!(list.contains("  EFI System\n"), "{list}");
+        for (guid, name) in list.lines().filter_map(|l| l.split_once("  ")) {
+            if let TypeGuess::One(ours) = gpt(name) {
+                assert_eq!(guid.to_lowercase(), ours, "{name} in {version}");
+            }
+        }
+    }
+
+    /// There and back: sfdisk makes a partition of each type in a file, `fdisk -l`
+    /// names it, and `gpt` finds the GUID again by that name.
     #[test]
     fn the_installed_fdisk_says_the_same() {
-        use std::process::{Command, Stdio};
+        // autorewritten
+        let (Some(_), Some(version)) = (util_linux(SFDISK), util_linux(FDISK)) else {
+            return;
+        };
+
         let dir = std::env::temp_dir().join(format!("bko-mondo-types-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let image = dir.join("disk");
-        let mut wrong = Vec::new();
-        for part in TYPES.chunks(120) {
-            let rows = part.iter().map(|(_, id)| format!("size=8,type={id}\n"));
-            let script = ["label: gpt\n".into()].into_iter().chain(rows);
-            let script = script.collect::<Vec<_>>().concat();
-            std::fs::File::create(&image)
-                .unwrap()
-                .set_len(1 << 30)
-                .unwrap();
-            let sfdisk = Command::new("/sbin/sfdisk")
-                .args(["-q", "--wipe=never"])
-                .arg(&image)
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-            let Ok(mut sfdisk) = sfdisk else {
-                eprintln!("no sfdisk here: not compared");
-                break;
-            };
-            std::io::Write::write_all(&mut sfdisk.stdin.take().unwrap(), script.as_bytes())
-                .unwrap();
-            assert!(sfdisk.wait().unwrap().success());
-            let list = Command::new("/sbin/fdisk")
-                .arg("-l")
-                .arg(&image)
-                .output()
-                .unwrap();
-            let list = String::from_utf8(list.stdout).unwrap();
-            let rows = list
-                .lines()
-                .skip_while(|l| !l.starts_with("Device"))
-                .skip(1);
-            let names: Vec<_> = rows
-                .map(|l| l.split_whitespace().skip(5).collect::<Vec<_>>().join(" "))
-                .collect();
-            assert_eq!(names.len(), part.len(), "{list}");
-            let pairs = part.iter().zip(&names);
-            wrong.extend(
-                pairs
-                    .filter(|((n, _), got)| n != got)
-                    .map(|(t, got)| (t.0, got.clone())),
-            );
+        fs::create_dir_all(&dir).unwrap();
+        let [disk, script] = ["disk", "script"].map(|name| dir.join(name));
+        File::create(&disk).unwrap().set_len(1 << 30).unwrap();
+        let parts = TYPES.map(|(_, guid)| format!("size=8, type={guid}\n"));
+        let head = format!("label: gpt\ntable-length: {}\n", TYPES.len());
+        fs::write(&script, head + &parts.concat()).unwrap();
+
+        let made = Command::new(SFDISK)
+            .arg(&disk)
+            .stdin(File::open(&script).unwrap())
+            .output()
+            .unwrap();
+        let listed = Command::new(FDISK)
+            .args(["-l", "-o", "Type"])
+            .arg(&disk)
+            .env("LC_ALL", "C") // the names are translated
+            .output()
+            .unwrap();
+        // Before the checks: a failure leaves no file behind.
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let listed = String::from_utf8(listed.stdout).unwrap();
+        let mut lines = listed.lines();
+        lines.find(|l| *l == "Type").expect("a list of types");
+        let names: Vec<_> = lines.collect();
+        assert_eq!(names.len(), TYPES.len(), "{listed}");
+
+        let table_is_from_it = version.split('.').take(2).eq(["2", "41"]);
+        for ((name, guid), printed) in TYPES.into_iter().zip(names) {
+            if table_is_from_it || gpt(printed) != TypeGuess::Unknown {
+                assert_eq!(gpt(printed), TypeGuess::One(guid), "{name}: {printed}");
+            } else {
+                // An older fdisk doesn't know them all; a newer one may rename some.
+                eprintln!("{name}: {printed:?} in {version}");
+            }
         }
-        std::fs::remove_dir_all(&dir).unwrap();
-        // An older one doesn't know them all; a newer one may rename some.
-        wrong.retain(|(_, got)| got != "unknown");
-        assert_eq!(wrong, []);
     }
 }

@@ -49,17 +49,16 @@ pub fn parse(text: &str) -> Result<Option<Keys>, String> {
 }
 
 /// Which of KEYS made SIGNATURE (the text of a `.minisig` file) over BYTES:
-/// `main` or `spare`; None: neither did.
+/// `main` or `spare`; None: neither did, or it's a legacy signature.
 pub fn signed_by(keys: &Keys, bytes: &[u8], signature: &str) -> Option<&'static str> {
     // DECISION(release-key-kind): the keys are Ed25519, which every minisign can check; a
     // post-quantum (SLH-DSA) key also works in backup/release-keys. Alternative: SLH-DSA from the
     // start. Default, not asked.
     let signature = Signature::decode(signature).ok()?;
+    // `false` refuses a legacy signature, made over the bytes and not their hash: a newer
+    // minisign makes one only when told to (`-l`), so no release needs it.
     let made = |key: &PublicKey| key.verify(bytes, &signature, false).is_ok();
-    NAMES
-        .into_iter()
-        .zip(&keys.0)
-        .find_map(|(name, key)| made(key).then_some(name))
+    keys.0.iter().position(made).map(|i| NAMES[i])
 }
 
 #[cfg(test)]

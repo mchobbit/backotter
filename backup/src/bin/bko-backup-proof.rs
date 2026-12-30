@@ -424,4 +424,241 @@ mod linux {
             Origin::Hint(_) | Origin::Unmounted(_) => How::Quiescent,
         }
     }
+
+    /// The options, `result.json` and `how`; in backup/:
+    /// `cargo test --features proof --bin bko-backup-proof`.  None of these may
+    /// call `main` or `run`: as root they back the machine up.
+    #[cfg(test)]
+    mod tests {
+        use super::{Args, Outcome, args, document, how};
+        use bko_backup::config::{LeftOut, LeftOutId};
+        use bko_backup::system::How;
+        use bko_backup::tree::{Hint, Origin, View};
+        use bko_holt::json::{Obj, Value};
+        use std::path::Path;
+
+        fn parse(words: &[&str]) -> Result<Args, String> {
+            args(words.iter().map(ToString::to_string))
+        }
+
+        /// `parse` of LINE's words.
+        fn parse_line(line: &str) -> Result<Args, String> {
+            args(line.split_whitespace().map(String::from))
+        }
+
+        fn left_out(id: LeftOutId) -> LeftOut {
+            LeftOut { id, path: None }
+        }
+
+        #[test]
+        fn no_options() {
+            let a = parse(&[]).unwrap();
+            assert!(a.only.is_empty() && a.left_out.is_empty());
+            assert_eq!(a.target_uuid, None);
+            assert_eq!([a.holt, a.out, a.rustic], [None, None, None]);
+            assert_eq!([a.repo, a.password_file], [None, None]);
+            assert_eq!(a.hold, 0);
+            assert!(!a.init);
+        }
+
+        #[test]
+        fn each_option_goes_to_its_own_field() {
+            // autorewritten
+            let a = parse_line(
+                "--only-disk vda --left-out-dataset tank/Ds --left-out-uuid 1A-b --init
+                 --left-out-partuuid 2C-d --left-out-dataset a --only-disk vdb
+                 --target-uuid 3E-f --holt /T/holt --hold 90 --out /T/out
+                 --rustic /T/rustic --repo /T/repo --password-file /T/pw",
+            )
+            .unwrap();
+            assert_eq!(a.only, ["vda", "vdb"]);
+            assert_eq!(
+                a.left_out,
+                [
+                    left_out(LeftOutId::Dataset("tank/Ds".into())),
+                    left_out(LeftOutId::Uuid("1A-b".into())),
+                    left_out(LeftOutId::Partuuid("2C-d".into())),
+                    left_out(LeftOutId::Dataset("a".into())),
+                ]
+            );
+            assert_eq!(a.target_uuid.as_deref(), Some("3E-f"));
+            assert_eq!(a.holt.as_deref(), Some(Path::new("/T/holt")));
+            assert_eq!(a.hold, 90);
+            assert_eq!(a.out.as_deref(), Some(Path::new("/T/out")));
+            assert_eq!(a.rustic.as_deref(), Some(Path::new("/T/rustic")));
+            assert_eq!(a.repo.as_deref(), Some(Path::new("/T/repo")));
+            assert_eq!(a.password_file.as_deref(), Some(Path::new("/T/pw")));
+            assert!(a.init);
+        }
+
+        #[test]
+        fn the_last_of_an_option_given_twice_counts() {
+            // autorewritten
+            let twice = |option: &str| parse_line(&format!("{option} x {option} y")).unwrap();
+            let y = Some(Path::new("y"));
+            assert_eq!(twice("--target-uuid").target_uuid.as_deref(), Some("y"));
+            assert_eq!(twice("--holt").holt.as_deref(), y);
+            assert_eq!(twice("--out").out.as_deref(), y);
+            assert_eq!(twice("--rustic").rustic.as_deref(), y);
+            assert_eq!(twice("--password-file").password_file.as_deref(), y);
+            assert_eq!(parse_line("--hold 7 --hold 0").unwrap().hold, 0);
+            let a = parse_line("--init --repo x --rustic r --password-file p --repo y --init");
+            assert_eq!(a.map(|a| (a.init, a.repo)), Ok((true, y.map(Into::into))));
+        }
+
+        #[test]
+        fn only_disk_keeps_each_word_as_given_and_in_order() {
+            let [k, serial] = ["--only-disk", " S 1,2 "];
+            let a = parse(&[k, "vdb", k, serial, k, "vdb"]).unwrap();
+            assert_eq!(a.only, ["vdb", serial, "vdb"]);
+        }
+
+        #[test]
+        fn a_value_may_look_like_an_option_or_be_empty() {
+            let a = parse_line("--target-uuid --init --only-disk --out").unwrap();
+            assert_eq!(a.target_uuid.as_deref(), Some("--init"));
+            assert_eq!(a.only, ["--out"]);
+            assert!(!a.init);
+            assert_eq!(a.out, None);
+            let a = parse(&["--holt", ""]).unwrap();
+            assert_eq!(a.holt.as_deref(), Some(Path::new("")));
+        }
+
+        #[test]
+        fn hold_is_a_whole_number_of_seconds() {
+            // autorewritten
+            for (value, seconds) in [("0", 0), ("18446744073709551615", u64::MAX)] {
+                assert_eq!(parse(&["--hold", value]).unwrap().hold, seconds, "{value}");
+            }
+            for value in ["", "-1", "1.5", "5s", " 5", "18446744073709551616"] {
+                assert_eq!(
+                    parse(&["--hold", value]).err(),
+                    Some(format!("--hold {value}: not seconds"))
+                );
+            }
+        }
+
+        #[test]
+        fn what_is_wrong_with_the_options() {
+            // autorewritten
+            const REPO: &str = "--repo needs --rustic and --password-file";
+            let cases: &[(&[&str], &str)] = &[
+                (&["--out"], "--out: a value is missing"),
+                (&["--init", "--repo"], "--repo: a value is missing"),
+                (&["--only-disks", "x"], "--only-disks: no such option"),
+                (&["--OUT", "x"], "--OUT: no such option"),
+                (&["--init=1", "x"], "--init=1: no such option"),
+                (&["--out=/t", "x"], "--out=/t: no such option"),
+                (&["", "x"], ": no such option"),
+                // The value is asked for before the option is known.
+                (&["--help"], "--help: a value is missing"),
+                (&["--init", "true"], "true: a value is missing"),
+                // The first error is the one told.
+                (&["--hold", "x", "--nope", "y"], "--hold x: not seconds"),
+                (&["--nope", "y", "--hold", "x"], "--nope: no such option"),
+                (&["--hold", "x", "--hold", "1"], "--hold x: not seconds"),
+                (&["--repo", "r", "--out"], "--out: a value is missing"),
+                (&["--repo", "r"], REPO),
+                (&["--repo", "r", "--rustic", "x"], REPO),
+                (&["--repo", "r", "--password-file", "p", "--init"], REPO),
+                (&["--password-file", "p", "--repo", "r"], REPO),
+            ];
+            for (words, error) in cases {
+                assert_eq!(parse(words).err().as_deref(), Some(*error), "{words:?}");
+            }
+        }
+
+        #[test]
+        fn rustic_s_options_need_no_repo() {
+            let a = parse_line("--rustic x --password-file p --init");
+            assert_eq!(a.unwrap().repo, None);
+        }
+
+        /// `std::env::args()` panics at a word that isn't UTF-8: an error
+        /// before that word must be told instead.
+        #[test]
+        fn no_word_is_taken_after_an_error() {
+            for bad in [["--nope", "x"], ["--hold", "x"]] {
+                let rest = std::iter::once_with(|| -> String { panic!("a word too many") });
+                let words = bad.iter().map(ToString::to_string).chain(rest);
+                assert!(args(words).is_err(), "{bad:?}");
+            }
+        }
+
+        #[test]
+        fn result_json_of_a_backup() {
+            // autorewritten
+            let entry = Obj::new().set("path", "/").set("how", "live").build();
+            let id = "0123456789abcdef".repeat(4);
+            let mut r = Outcome {
+                snapshot: Some(id.clone()),
+                entries: vec![entry, Value::Null],
+                said: vec!["one".into(), String::new(), "a \"two\"".into()],
+                staged: vec!["/srv".into(), "/mnt".into()],
+                partial: false,
+            };
+            let rest = concat!(
+                r#""text":"","snapshot":"ID","#,
+                r#""entries":[{"path":"/","how":"live"},null],"#,
+                r#""said":["one","","a \"two\""],"staged":["/srv","/mnt"]}"#
+            )
+            .replace("ID", &id);
+            assert_eq!(
+                document(0, "ok", "", &r).compact(),
+                format!(r#"{{"exit":0,"code":"ok",{rest}"#)
+            );
+            // `partial` is told by the exit status and the code, by no key.
+            r.partial = true;
+            assert_eq!(
+                document(5, "partial", "", &r).compact(),
+                format!(r#"{{"exit":5,"code":"partial",{rest}"#)
+            );
+        }
+
+        /// Every key is there after a failure too, with what the run had by
+        /// then.
+        #[test]
+        fn result_json_of_a_failure() {
+            // autorewritten
+            let r = Outcome {
+                said: vec!["left out".into()],
+                ..Outcome::default()
+            };
+            assert_eq!(
+                document(3, "other_disk", "vdb\nvdc \n", &r).compact(),
+                concat!(
+                    r#"{"exit":3,"code":"other_disk","text":"vdb\nvdc \n","#,
+                    r#""snapshot":null,"entries":[],"said":["left out"],"staged":[]}"#
+                )
+            );
+        }
+
+        #[test]
+        fn how_each_origin_was_captured() {
+            // autorewritten
+            let hint = Hint {
+                device: "/dev/vda2".into(),
+                fstype: "ext4".into(),
+                options: "ro".into(),
+                command: None,
+            };
+            let view = |snapshot| View {
+                at: "/run/bko-backup/snap/0".into(),
+                root: "/".into(),
+                snapshot,
+                unmounted: false,
+            };
+            for (origin, want) in [
+                (Origin::Live { from: "/".into() }, How::Live),
+                (Origin::Hint(hint.clone()), How::Quiescent),
+                (Origin::Unmounted(hint), How::Quiescent),
+                (Origin::View(view(true)), How::Snapshot),
+                (Origin::View(view(false)), How::Snapshot),
+                (Origin::Nested(view(true)), How::Live),
+                (Origin::Nested(view(false)), How::Live),
+            ] {
+                assert_eq!(how(&origin), want, "{origin:?}");
+            }
+        }
+    }
 }

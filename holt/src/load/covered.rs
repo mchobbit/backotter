@@ -508,64 +508,69 @@ impl Builder<'_> {
 
 impl Builder<'_> {
     /// The notes of the filesystems the dump found hidden, and of those that
-    /// were read where the restore doesn't mount them (the module doc).  MS:
-    /// the mount stage's mounts, in order, so the last at a path is on top
-    /// there.
+    /// were read where the restore doesn't mount them (the module doc); and what
+    /// is refused of the hidden ones, in `unbacked`.  MS: the mount stage's
+    /// mounts, in order, so the last at a path is on top there.
     pub(crate) fn covered_notes(&mut self, ms: &[(String, Cmd)]) {
+        // autorewritten
         let v = &self.layout.v;
         if self.fam.is_some() || v.at(&["storage", "backup_sources"]).is_none() {
             return;
         }
-        let tops: Tops<'_> = ms.iter().map(|(p, c)| (trim(p), c)).collect();
+        let tops: Tops<'_> = ms.iter().map(|(at, c)| (trim(at), c)).collect();
         let landing = self.landing(ms, &self.tree_globs(ms));
         let mut notes = Vec::new();
         let mut told = Vec::new();
         // By device, what of it was hidden: --accept-empty takes a device.
         let mut lost: Vec<(String, Vec<Group<'_>>)> = Vec::new();
-        let entries = v.arr_at(&["storage", "mounts"]);
-        for group in covered::groups(entries, &self.hidden.found) {
+        for group in self.hidden_groups() {
             let e = group[0].0;
-            let devs = covered::devices(v, e);
-            let devs: Vec<String> = devs.iter().map(ToString::to_string).collect();
+            let devices = covered::devices(v, e);
+            let devices: Vec<String> = devices.iter().map(ToString::to_string).collect();
             // (An own-tree system's data disk has `unbacked_note`'s.)
-            if !(self.is_made(e) || self.is_left_empty(e)) || self.said_unbacked(&devs) {
+            if !(self.is_made(e) || self.is_left_empty(e)) || self.said_unbacked(&devices) {
                 continue;
             }
             notes.push(self.covered_note(&group, &tops, &landing, &mut told));
-            for d in devs.into_iter().filter(|_| self.is_ours(e)) {
-                match lost.iter_mut().find(|(x, _)| *x == d) {
-                    Some((_, all)) => all.push(group.clone()),
-                    None => lost.push((d, vec![group.clone()])),
+            if !self.is_ours(e) {
+                continue;
+            }
+            for device in devices {
+                match lost.iter_mut().find(|(known, _)| *known == device) {
+                    Some((_, groups)) => groups.push(group.clone()),
+                    None => lost.push((device, vec![group.clone()])),
                 }
             }
         }
         for places in self.read_at() {
             notes.extend(self.covering_note(&places, &tops, &landing, &mut told));
         }
-        let lost: Vec<Unbacked> = lost
-            .into_iter()
-            .map(|(dev, groups)| self.only_copy_of(dev, groups))
+        let lost = lost.into_iter();
+        let unbacked: Vec<Unbacked> = lost
+            .map(|(device, groups)| self.only_copy_of(device, groups))
             .collect();
-        self.unbacked.extend(lost);
+        self.unbacked.extend(unbacked);
         self.last.told.extend(told);
-        for n in notes {
-            self.coded_note(n);
+        // (Only now: `said_unbacked` goes by the notes of others.)
+        for note in notes {
+            self.coded_note(note);
         }
     }
 
     /// A `not_restored` note, WHAT it is of E, with TEXT.
     pub(super) fn covered_coded(&self, e: &Value, what: &str, text: String) -> Note {
+        // autorewritten
         let v = &self.layout.v;
-        let devs = covered::devices(v, e);
-        let device = devs.first().copied().or(e.get_str("source"));
-        let n = Note::new(NoteCode::NotRestored, text)
-            .with("device", device.unwrap_or_default())
+        let device = covered::devices(v, e).first().copied();
+        let device = device.or(e.get_str("source")).unwrap_or_default();
+        let note = Note::new(NoteCode::NotRestored, text)
+            .with("device", device)
             .with("what", what);
         let mut fstab = v.arr_at(&["storage", "fstab"]).iter();
         let line = fstab.find(|l| covered::names(v, l, e));
         match line.and_then(|l| l.get_str("file")) {
-            Some(file) => n.with("mount", file),
-            None => n,
+            Some(file) => note.with("mount", file),
+            None => note,
         }
     }
 
@@ -579,75 +584,105 @@ impl Builder<'_> {
         landing: &Landing<'_>,
         told: &mut Vec<Told>,
     ) -> Note {
-        let v = &self.layout.v;
+        // autorewritten
         let e = at[0].0;
+        let gets = self.gets_files_at(at, tops, landing);
+        told.extend(gets.iter().map(|(place, _)| Told {
+            at: (*place).to_string(),
+            there: There::On,
+            of: None,
+            onto: Some(self.fs_of(e)),
+        }));
+        // What hid it may have shown a part of it, and that goes back onto it.
+        let gets_part =
+            at.iter().any(|(_, by)| by.seen == Seen::Part) && gets.iter().any(|(_, hid)| *hid);
+        let has_part = gets_part || !self.inner(e, tops).is_empty();
+
         let (shown, what) = self.subject(e);
-        // Where it is on top now, but for a place the backup has nothing of
-        // (what hid it was left out of the dump), or whose files the restore
-        // leaves out.
-        let read = |p: &str| {
-            let mut all = v.arr_at(&["storage", "backup_sources"]).iter();
-            all.find(|b| b.get_str("path").map(trim) == Some(p))
-        };
-        let hidden = |p: &str| {
-            let from = read(p).and_then(|b| b.get_str("from")).unwrap_or(p);
-            at.iter().any(|(e, _)| e.get_str("target") == Some(from))
-        };
-        let is_out = |p: &str| landing.goes(p) == Goes::Out;
-        let gives = |p: &str| (read(p).is_some() || !hidden(p)) && !is_out(p);
-        let gets: Vec<&str> = tops
-            .iter()
-            .filter(|(p, c)| self.mounts_it(c, e) && gives(p))
-            .map(|(p, _)| *p)
-            .collect();
-        for p in &gets {
-            told.push(Told {
-                at: (*p).to_string(),
-                there: There::On,
-                of: None,
-                onto: Some(self.fs_of(e)),
-            });
-        }
-        let part = at.iter().any(|(_, c)| c.seen == Seen::Part) && gets.iter().any(|p| hidden(p));
-        let part = part || !self.inner(e, tops).is_empty();
-        let them = if at.iter().any(|(_, c)| c.seen != Seen::Nothing) {
+        let comes = self.comes(e, has_part, !gets.is_empty());
+        let places = self.hidden_places(at);
+        let older = as_shown(self.hidden.guessed);
+        let them = if at.iter().any(|(_, by)| by.seen != Seen::Nothing) {
             "the rest of what was on it"
         } else if gets.is_empty() {
             "what was on it"
         } else {
             "those"
         };
-        let then = if gets.is_empty() {
-            String::new()
-        } else {
-            let files = if gets.iter().all(|p| hidden(p)) {
-                "the files that were seen in its place"
-            } else {
-                "the files that were seen there without it"
-            };
-            let gets = gets.join(" and ");
-            format!(
-                "; the restore mounts it at {gets}, and what the backup has under {gets}, {files}, goes onto it"
-            )
-        };
-        let ways = match covered::own_tree(v, e) {
-            None => match covered::ways(&self.dumped.v, at) {
-                Some(w) => format!(
-                    "if it holds data, {w}, then dump and back up again (or back it up another way)"
-                ),
-                None => "if it holds data, back it up another way".to_string(),
-            },
-            Some((_, _, true)) => "unmount what hides it, then dump and back up again".to_string(),
-            Some(_) => "if it holds data, back it up another way".to_string(),
-        };
+        let then = goes_onto_it(&gets);
+        let ways = self.ways_to_back_it_up(at);
         let text = format!(
-            "{shown}: WARNING: {what} {}: it was mounted {}, when the dump was made{}, so no backup of files has {them}, and whatever the target holds there is erased{then}; {ways} before restoring onto that disk",
-            self.comes(e, part, !gets.is_empty()),
-            self.hidden_places(at),
-            as_shown(self.hidden.guessed)
+            "{shown}: WARNING: {what} {comes}: it was mounted {places}, when the dump was made{older}, so no backup of files has {them}, and whatever the target holds there is erased{then}; {ways} before restoring onto that disk"
         );
         self.covered_coded(e, "covered", text)
     }
+
+    /// The places where the mount stage (TOPS) mounts the filesystem that was
+    /// hidden at each of AT, and so what the backup has there goes onto it, by
+    /// LANDING; each with whether it was hidden there.  Not one that the backup
+    /// has nothing of (what hid it was left out of the dump), nor one whose files
+    /// the restore leaves out.
+    fn gets_files_at<'t>(
+        &self,
+        at: &[(&Value, &Cover)],
+        tops: &Tops<'t>,
+        landing: &Landing<'_>,
+    ) -> Vec<(&'t str, bool)> {
+        // autorewritten
+        let sources = self.layout.v.arr_at(&["storage", "backup_sources"]);
+        let mut gets = Vec::new();
+        for (place, _) in tops.iter().filter(|(_, c)| self.mounts_it(c, at[0].0)) {
+            let is_here = |s: &&Value| s.get_str("path").map(trim) == Some(place);
+            let source = sources.iter().find(is_here);
+            // Where that was when the dump was made.
+            let from = source.and_then(|s| s.get_str("from")).unwrap_or(place);
+            let was_hidden = at.iter().any(|(e, _)| e.get_str("target") == Some(from));
+            let has_nothing = was_hidden && source.is_none();
+            if !has_nothing && landing.goes(place) != Goes::Out {
+                gets.push((*place, was_hidden));
+            }
+        }
+        gets
+    }
+
+    /// What to do to have the filesystem that was hidden at each of AT in a
+    /// backup, before a restore.
+    fn ways_to_back_it_up(&self, at: &[(&Value, &Cover)]) -> String {
+        // autorewritten
+        let way = match covered::own_tree(&self.layout.v, at[0].0) {
+            None => covered::ways(&self.dumped.v, at),
+            Some((_, _, true)) => {
+                return "unmount what hides it, then dump and back up again".to_string();
+            }
+            // (No backup of such a system has a disk beside its own tree.)
+            Some((_, _, false)) => None,
+        };
+        match way {
+            Some(way) => format!(
+                "if it holds data, {way}, then dump and back up again (or back it up another way)"
+            ),
+            None => "if it holds data, back it up another way".to_string(),
+        }
+    }
+}
+
+/// What a `covered` note says of the files that go onto the filesystem at GETS
+/// (`gets_files_at`), if there are any.
+fn goes_onto_it(gets: &[(&str, bool)]) -> String {
+    // autorewritten
+    if gets.is_empty() {
+        return String::new();
+    }
+    let files = if gets.iter().all(|(_, was_hidden)| *was_hidden) {
+        "the files that were seen in its place"
+    } else {
+        "the files that were seen there without it"
+    };
+    let places: Vec<&str> = gets.iter().map(|(place, _)| *place).collect();
+    let places = places.join(" and ");
+    format!(
+        "; the restore mounts it at {places}, and what the backup has under {places}, {files}, goes onto it"
+    )
 }
 
 /// A place that a filesystem was read at.

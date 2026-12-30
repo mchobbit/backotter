@@ -2,24 +2,25 @@
 //! preflight): the ESPs a system mounts on demand are mounted, so the dump
 //! and the tree have them.
 //!
-//! - Automounts (`/boot`, `/efi`, `/boot/efi`, and every fstab entry with
-//!   `x-systemd.automount` of a local disk file system: never a network
-//!   one, nor `_netdev`, which the tree leaves out anyway and whose server
-//!   could hang the walk), walked into *before* the tool's namespace is
-//!   entered: an automount's daemon mounts in the system's namespace, and a
-//!   private namespace made before that never sees the mount (a walk from
-//!   inside it waits, then finds nothing).  The copy the namespace takes
-//!   keeps the mount even when the system's expires.  Each walk is a child
-//!   (`ls`), stopped after `AUTOMOUNT_TIMEOUT`: a device that never comes
-//!   doesn't hold the run.
+//! - Automounts: `/boot`, `/efi`, `/boot/efi`, and fstab's entries with
+//!   `x-systemd.automount` of a local disk file system.  Never a network
+//!   one, nor `_netdev`: the tree leaves those out anyway, and their server
+//!   could hang the walk.  They are walked into *before* the tool's
+//!   namespace is entered: an automount's daemon mounts in the system's
+//!   namespace, and a private one made before that never sees the mount (a
+//!   walk from inside it waits, then finds nothing).  The copy the namespace
+//!   takes keeps the mount even when the system's expires.  Each walk is a
+//!   child (`ls`), stopped after `AUTOMOUNT_TIMEOUT`: a device that never
+//!   comes doesn't hold the run.
 //! - Solus's ESP (docs/design/solus.md): out of fstab, mounted at `/boot`
 //!   only while clr-boot-manager works.  `clr-boot-manager mount-boot`, the
-//!   user's own step, run *in* the namespace, so the system never sees the
-//!   mount and nothing has to undo it; then made read-only (a FAT mounted
-//!   read-write is marked dirty on disk while it is).
+//!   user's own step, is run *in* the namespace, so the system never sees
+//!   the mount and nothing has to undo it; then the mount is made read-only
+//!   (`read_only_boot` says when).
 
 use crate::exit::{Exit, Stop};
-use bko_holt::mounts::Mount;
+use crate::ns::read_lossy;
+use bko_holt::mounts::{FstabEntry, Mount, parse_mountinfo};
 use std::path::Path;
 use std::time::Duration;
 
@@ -35,31 +36,37 @@ pub const LOCAL_TYPES: &[&str] = &[
 /// How long one walk into an automount may take.
 pub const AUTOMOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The mounts this thread sees now; none when they can't be read.
 fn table() -> Vec<Mount> {
-    crate::ns::read_lossy("/proc/thread-self/mountinfo")
-        .map(|t| bko_holt::mounts::parse_mountinfo(&t))
-        .unwrap_or_default()
+    let text = read_lossy("/proc/thread-self/mountinfo").unwrap_or_default();
+    parse_mountinfo(&text)
 }
 
-/// The automount points: `AUTOMOUNTS`, then fstab's `x-systemd.automount`
-/// file systems of `LOCAL_TYPES` (not `_netdev`), each once, those an
-/// autofs is mounted at in TABLE only.
-pub fn automount_points(table: &[Mount], fstab: &[bko_holt::mounts::FstabEntry]) -> Vec<String> {
-    let mut want: Vec<String> = AUTOMOUNTS.iter().map(|s| (*s).to_string()).collect();
-    for e in fstab {
-        let opt = |o: &str| e.options.split(',').any(|x| x == o);
-        if e.file.starts_with('/')
-            && opt("x-systemd.automount")
-            && !opt("_netdev")
-            && LOCAL_TYPES.contains(&e.vfstype.as_str())
-            && !want.contains(&e.file)
-        {
-            want.push(e.file.clone());
+/// The automount points: `AUTOMOUNTS`, then those of fstab's automounts of
+/// local disks, each once, and only where TABLE has an autofs (what it
+/// mounted may be there too).
+pub fn automount_points(table: &[Mount], fstab: &[FstabEntry]) -> Vec<String> {
+    // autorewritten
+    let known = AUTOMOUNTS.iter().copied();
+    let of_fstab = fstab.iter().filter(|e| is_local_automount(e));
+    let mut points: Vec<String> = Vec::new();
+    for at in known.chain(of_fstab.map(|e| e.file.as_str())) {
+        let is_automount = table.iter().any(|m| m.target == at && m.fstype == "autofs");
+        if is_automount && !points.iter().any(|p| p == at) {
+            points.push(at.to_string());
         }
     }
-    want.into_iter()
-        .filter(|p| table.iter().any(|m| m.target == *p && m.fstype == "autofs"))
-        .collect()
+    points
+}
+
+/// Whether fstab's ENTRY is an `x-systemd.automount` of one of `LOCAL_TYPES`,
+/// at a path (not `none`), and not `_netdev`.
+fn is_local_automount(entry: &FstabEntry) -> bool {
+    let has = |option: &str| entry.options.split(',').any(|o| o == option);
+    entry.file.starts_with('/')
+        && LOCAL_TYPES.contains(&entry.vfstype.as_str())
+        && has("x-systemd.automount")
+        && !has("_netdev")
 }
 
 /// Walks into each automount point, so its file system is mounted when
@@ -175,7 +182,7 @@ mod tests {
 
     #[test]
     fn points() {
-        let t = bko_holt::mounts::parse_mountinfo(
+        let t = parse_mountinfo(
             "30 1 0:40 / /efi rw - autofs systemd-1 rw\n\
              31 1 0:41 / /data rw - autofs systemd-1 rw\n\
              32 1 8:1 / /boot rw - ext4 /dev/sda1 rw\n\
@@ -187,7 +194,7 @@ mod tests {
              UUID=c /media/y ext4 x-systemd.automount,_netdev 0 0\n",
         );
         assert_eq!(automount_points(&t, &f), ["/efi", "/data"]);
-        let t = bko_holt::mounts::parse_mountinfo(
+        let t = parse_mountinfo(
             "30 1 0:40 / /media/x rw - autofs systemd-1 rw\n\
              31 1 0:41 / /media/y rw - autofs systemd-1 rw\n",
         );

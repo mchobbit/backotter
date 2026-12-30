@@ -19,7 +19,8 @@
 //! ukify made are refused.  The restored ESP/EFI/Linux/*.efi, where
 //! systemd-boot finds them, are kept as they were, and only their sizes are
 //! checked: they are what boots, so one missing or of another size
-//! fails the step.  The package's install also leaves the UKI's initramfs at
+//! fails the step.  One whose size the dump lacks is only noted.  The
+//! package's install also leaves the UKI's initramfs at
 //! /lib/modules/KVER/initrd.  It comes back from the backup; an image there
 //! that the dump can't tie to a kept generic UKI is refused
 //! (`gentoo_uki_initrd_kept`).
@@ -432,8 +433,8 @@ impl Builder<'_> {
 }
 
 /// A UKI in an ESP's EFI/Linux, as the dump has it: its path in the restored
-/// system and its size.
-type Uki = (String, u64);
+/// system and its size, None where the dump has none.
+type Uki = (String, Option<u64>);
 
 /// Whether `path`, from an ESP's root, is EFI/Linux/NAME.efi, in any case of
 /// letters (vfat): what systemd-boot takes for a UKI.
@@ -463,14 +464,15 @@ impl Builder<'_> {
             let files = esp.arr_at(&["contents", "files"]).iter();
             ukis.extend(files.filter_map(|file| {
                 let path = file.get_str("path").filter(|path| is_uki_path(path))?;
-                Some((format!("{mount}/{path}"), file.get_u64("size")?))
+                Some((format!("{mount}/{path}"), file.get_u64("size")))
             }));
         }
         Ok(ukis)
     }
 
     /// Whether the source's UKIs are kept, and an ESP has one named for kernel
-    /// `k`.  No ESP has one when `esp_ukis` refuses.
+    /// `k`, with a size in the dump or without.  No ESP has one when `esp_ukis`
+    /// refuses.
     fn keeps_uki_of(&self, k: &str) -> bool {
         self.gentoo_keeps_ukis()
             && self
@@ -660,7 +662,7 @@ impl Builder<'_> {
     }
 
     /// `layout=uki` with the prebuilt `generic-uki` (D7): the check of the
-    /// restored UKIs' sizes.
+    /// restored UKIs' sizes.  A note names those whose size the dump lacks.
     fn gentoo_generic_uki(&mut self, t: &str) -> Vec<Cmd> {
         // autorewritten
         let ukis = match self.kept_ukis() {
@@ -671,10 +673,26 @@ impl Builder<'_> {
             }
         };
         self.notes.extend(self.kept_notes(&ukis));
+        let unsized_ukis: Vec<&str> = ukis
+            .iter()
+            .filter(|(_, size)| size.is_none())
+            .map(|(path, _)| path.as_str())
+            .collect();
+        if !unsized_ukis.is_empty() {
+            self.notes.push(format!(
+                "Gentoo: the dump has no size for {}: bko-holt can't check that what came back is \
+                 whole",
+                unsized_ukis.join(", ")
+            ));
+        }
         let args: Vec<String> = ukis
             .iter()
-            .flat_map(|(path, size)| [format!("{t}{path}"), size.to_string()])
+            .filter_map(|(path, size)| Some([format!("{t}{path}"), size.as_ref()?.to_string()]))
+            .flatten()
             .collect();
+        if args.is_empty() {
+            return Vec::new();
+        }
         vec![Cmd::script(UKI_SIZES, &args).why("the restored UKIs, each with the dump's size")]
     }
 }
@@ -1906,6 +1924,12 @@ mod tests {
         )
     }
 
+    fn no_size(paths: &str) -> String {
+        format!(
+            "Gentoo: the dump has no size for {paths}: bko-holt can't check that what came back is whole"
+        )
+    }
+
     fn sizes(ukis: &[(&str, &str)]) -> Vec<Cmd> {
         // autorewritten
         let paths: Vec<String> = ukis
@@ -1968,11 +1992,23 @@ mod tests {
             ("/EFI/Linux/a.efi", "0"),
             ("/boot/efi/EFI/Linux/a.efi", "18446744073709551615"),
         ];
-        let note = unknown(
-            "the UKIs in EFI/Linux (/efi/LINUX/B.EFI, /EFI/Linux/a.efi, /boot/efi/EFI/Linux/a.efi)",
-        );
+        let notes = [
+            unknown(
+                "the UKIs in EFI/Linux (/efi/LINUX/B.EFI, /EFI/Linux/a.efi, /EFI/Linux/nosize.efi, /EFI/Linux/negative.efi, /boot/efi/EFI/Linux/a.efi)",
+            ),
+            no_size("/EFI/Linux/nosize.efi, /EFI/Linux/negative.efi"),
+        ];
         let got = uki(&[("boot/esps", esps)]);
-        assert_eq!(got, sd_plan(&[initrd_refused(K)], &[note], sizes(&found)));
+        assert_eq!(got, sd_plan(&[initrd_refused(K)], &notes, sizes(&found)));
+    }
+
+    /// A UKI whose size the dump lacks is a UKI all the same: kept and noted,
+    /// with nothing to check when it is the only one.
+    #[test]
+    fn uki_without_a_size() {
+        let only = r#"[{"path": "EFI/Linux/mid-6.2-gentoo-dist.efi"}]"#;
+        let notes = [initrd_kept(K), generic_note(GENERIC), no_size(GENERIC)];
+        assert_eq!(uki(&[(FILES, only)]), sd_plan(&[], &notes, vec![]));
     }
 
     /// Why the uki layout is refused, the first reason alone; the initramfs

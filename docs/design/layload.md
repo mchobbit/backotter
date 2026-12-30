@@ -857,8 +857,8 @@ efivarfs bound in):
      note, and none under the token while others exist (a reinstalled
      ESP) is refused.  The `uki` layout (GF8): only the dist-kernel's
      prebuilt `generic-uki` with no generator, kept as restored in
-     `ESP/EFI/Linux` (each checked against the dump's size), nothing
-     remade.  Refused by name: genkernel, an unknown generator (images in
+     `ESP/EFI/Linux` (each checked against the dump's size, or noted where
+     the dump has none), nothing remade.  Refused by name: genkernel, an unknown generator (images in
      /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
      layouts, an image at `/lib/modules/K/initrd` (but not the kept
      generic UKI's own, from the backup); at plan time also a ZFS

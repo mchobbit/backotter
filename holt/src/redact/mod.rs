@@ -223,28 +223,32 @@ fn ends_login(c: u8) -> bool {
     is_alnum(c) || !c.is_ascii() || b"_-.+%>".contains(&c)
 }
 
+/// One substitution: FROM becomes TO where EDGE lets it.
 #[derive(Clone, Debug)]
 struct Sub {
     from: String,
     to: String,
     edge: Edge,
-    /// Whether it applies in JSON object keys too.  A string to strip
-    /// doesn't: one that is a word bko-holt's documents use as a key
-    /// ("disks", "boot") would leave the report's JSON no layout.
+    /// Whether it applies in JSON object keys too.  Not for a string to
+    /// strip: it may be a word that bko-holt's documents use as a key
+    /// ("disks", "boot"), without which the report's JSON is no layout.
     in_keys: bool,
-    /// Whether `unredact` takes its pseudonym back to it.  Not for another
+    /// Whether `unredact` turns `to` back into `from`.  Not for another
     /// form of a name (shell-quoted, JSON-escaped) that report-bug's free
     /// text may hold: the pseudonym goes back to the name itself.
     maps_back: bool,
 }
 
+/// An identifier as a `Collector` learned it.
 #[derive(Clone, Debug, PartialEq)]
 enum Ident {
     /// 16 bytes in the order the canonical text form prints them.
     Uuid([u8; 16], Kind),
-    /// LVM's 32 letters and digits (printed 6-4-4-4-4-4-6).
+    /// LVM's 32 letters and digits, without the dashes (printed
+    /// 6-4-4-4-4-4-6).
     Lvm(String),
-    /// Hex digits, lower case, without separators; the form first seen.
+    /// Hex digits: in lower case without separators, and in the form first
+    /// seen (a later one with a '-' takes the place of one without).
     Hex(String, String, Kind),
     /// A decimal number and the width of its hex form (16 for ZFS GUIDs as
     /// GRUB prints them, 8 for a hostid).
@@ -256,17 +260,18 @@ enum Ident {
     /// [before, the value as written there, after].
     Keyed(Kind, String, Vec<[String; 3]>),
     /// A string given to be stripped (report-bug's `--strip-file`): replaced
-    /// wherever it appears, as an other identifier.
+    /// wherever it appears, as an other identifier (`Kind::Id`).
     Strip(String),
 }
 
-/// Whether a whole-value pseudonym of `kind` applies under `key`.
+/// Whether a value under KEY is, as a whole, an identifier of KIND, to be
+/// replaced by its pseudonym.
 fn kind_key(kind: Kind, key: &str) -> bool {
     match kind {
         Kind::Hostname => HOST_KEYS.contains(&key),
         Kind::Serial => SERIAL_KEYS.contains(&key),
         Kind::Label => LABEL_KEYS.contains(&key),
-        // mdadm.conf's: whom it writes to.
+        // mdadm.conf's: whom it writes to, and as whom.
         Kind::User => ["mailaddr", "mailfrom"].contains(&key),
         _ => false,
     }
@@ -275,10 +280,10 @@ fn kind_key(kind: Kind, key: &str) -> bool {
 /// Redacts one dump on its own.
 #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
 pub fn redact(v: &Value) -> (Value, Redactor) {
-    let mut c = Collector::new();
-    c.learn(v);
-    let r = c.seal();
-    (r.value(v), r)
+    let mut collector = Collector::new();
+    collector.learn(v);
+    let redactor = collector.seal();
+    (redactor.value(v), redactor)
 }
 
 #[cfg(test)]

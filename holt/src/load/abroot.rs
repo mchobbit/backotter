@@ -379,69 +379,70 @@ impl Builder<'_> {
         );
     }
 
-    /// The consistency check's expectations, from boot.abroot.
-    fn abroot_want(&self, a: &Value) -> (String, String, String, Vec<RootWant>) {
-        let default_label = a
-            .at(&["grub", "default_label"])
-            .and_then(Value::as_str)
-            .or(a.get("present").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_string();
-        let init = a.get("init").cloned().unwrap_or(Value::Null);
-        let roots = a
-            .get("roots")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|r| {
-                let mapper = s(r, "dm_name").unwrap_or_default();
-                let vg_lv = crate::blockdev::split_lvm_dm_name(&mapper)
-                    .map(|(vg, lv)| format!("/dev/{vg}/{lv}"))
-                    .unwrap_or_default();
-                RootWant {
-                    label: s(r, "label").unwrap_or_default(),
-                    empty: r.get("empty") == Some(&Value::Bool(true)),
-                    uuid: s(r, "uuid").unwrap_or_default(),
-                    mapper,
-                    vg_lv,
-                }
-            })
-            .collect();
-        (
-            default_label,
-            s(&init, "dm_name").unwrap_or_default(),
-            s(&init, "uuid").unwrap_or_default(),
-            roots,
-        )
-    }
-
     /// The boot stage on `ABRoot` (docs/design/vanillaos.md, "load").
     pub(crate) fn abroot_boot(&mut self, a: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.abroot_problems(a);
-        let t = self.opts.target.clone();
-        let marker = marker(&self.layout.v);
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{marker} is there: the restored present root"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "ABRoot: /boot (the master grub.cfg), the ESP, the init LV and both roots are restored as they were; no initramfs, no grub-install, no update-grub (a failing stub on Vanilla OS), no chroot";
+        let what = "ABRoot: /boot (the master grub.cfg), the ESP, \
+                    the init LV and both roots are restored as they were; \
+                    no initramfs, no grub-install, \
+                    no update-grub (a failing stub on Vanilla OS), no chroot";
         self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        let (default_label, init_lv, init_uuid, roots) = self.abroot_want(a);
-        out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, &default_label, &init_lv, &init_uuid, &roots)])
-                .why("the master grub.cfg's default entry leads to the dump's root, and each root's abroot.cfg to its kernel, initramfs and filesystem, in the restored tree")
+        let t = &self.opts.target;
+        let marker = marker(&self.layout.v);
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{marker} is there: the restored present root"
+            )),
+            self.atimes_cmd(t, "if-missing"),
+            Cmd::note(what),
+            Cmd::new(&["sh", "-c", &check_of(t, a)])
+                .why(
+                    "the master grub.cfg's default entry leads to the dump's root, \
+                     and each root's abroot.cfg to its kernel, initramfs and filesystem, \
+                     in the restored tree",
+                )
                 .warns(),
-        );
+        ];
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }
         out.push(
-            log_copy(&t, &format!("{t}/var/log/bko-holt"))
+            log_copy(t, &format!("{t}/var/log/bko-holt"))
                 .why("this restore's log, on the restored system (/var is the vos-var filesystem)"),
         );
-        out.extend(self.boot_tail(&t));
+        out.extend(self.boot_tail(t));
         out
+    }
+}
+
+/// `check_script` for the tree at T, with what boot.abroot says of the
+/// source.  A value the dump lacks is empty, and fails the check where it is
+/// compared.  Without a default entry the present root is wanted
+/// (`abroot_problems` refuses such a dump).
+fn check_of(t: &str, a: &Value) -> String {
+    let default_label = a
+        .str_at(&["grub", "default_label"])
+        .or_else(|| a.get_str("present"))
+        .unwrap_or_default();
+    let init = |key| a.str_at(&["init", key]).unwrap_or_default();
+    let roots: Vec<RootWant> = a.arr_at(&["roots"]).iter().map(root_want).collect();
+    check_script(t, default_label, init("dm_name"), init("uuid"), &roots)
+}
+
+/// The check's expectations of R, one of boot.abroot's roots.
+fn root_want(r: &Value) -> RootWant {
+    // autorewritten
+    let mapper = s(r, "dm_name").unwrap_or_default();
+    let vg_lv = crate::blockdev::split_lvm_dm_name(&mapper)
+        .map(|(vg, lv)| format!("/dev/{vg}/{lv}"))
+        .unwrap_or_default();
+    RootWant {
+        label: s(r, "label").unwrap_or_default(),
+        empty: yes(r, "empty"),
+        uuid: s(r, "uuid").unwrap_or_default(),
+        mapper,
+        vg_lv,
     }
 }
 

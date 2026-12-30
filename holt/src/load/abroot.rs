@@ -449,199 +449,450 @@ fn root_want(r: &Value) -> RootWant {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::Stage;
+    use crate::load::commands::Built;
+    use crate::testutil::Tree;
+    use std::path::Path;
 
-    fn run(script: &str) -> (bool, String, String) {
-        let o = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .output()
-            .unwrap();
-        (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        )
+    /// JSON written with ' for ".
+    fn json(text: &str) -> Value {
+        crate::json::parse(&text.replace('\'', "\"")).unwrap()
     }
 
-    const UA: &str = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
-    const UB: &str = "c0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
-    const UI: &str = "20111213-1415-1617-1819-1a1b1c1d1e1f";
-
-    fn wants(b_empty: bool) -> Vec<RootWant> {
-        vec![
-            RootWant {
-                label: "vos-a".into(),
-                empty: false,
-                uuid: UA.into(),
-                mapper: "vos--root-root--a".into(),
-                vg_lv: "/dev/vos-root/root-a".into(),
-            },
-            RootWant {
-                label: "vos-b".into(),
-                empty: b_empty,
-                uuid: UB.into(),
-                mapper: "vos--root-root--b".into(),
-                vg_lv: "/dev/vos-root/root-b".into(),
-            },
-        ]
+    /// A real dump, both roots used: it ran vos-b, its grub.cfg's default,
+    /// and there is nothing to complain of.  EDITS ("PATH JSON; PATH JSON")
+    /// change it: a path is from boot.abroot, or with a slash first from the
+    /// top; one without JSON is taken away.
+    fn dump(edits: &str) -> Value {
+        // autorewritten
+        let real = include_str!("../../tests/corpus/vanilla3/src.json");
+        let mut v = crate::json::parse(real).unwrap();
+        for edit in edits.split("; ").filter(|e| !e.is_empty()) {
+            let (path, new) = edit.split_once(' ').unwrap_or((edit, ""));
+            let abroot = format!("/boot/abroot/{path}");
+            let path = if path.starts_with('/') { path } else { &abroot };
+            let steps: Vec<&str> = path[1..].split('/').collect();
+            let (key, parent) = steps.split_last().unwrap();
+            match v.at_mut(parent) {
+                Some(Value::Obj(keys)) if new.is_empty() => keys.retain(|(k, _)| k != key),
+                Some(object @ Value::Obj(_)) => object.put(key, json(new)),
+                _ => panic!("{edit}: nothing to put it in"),
+            }
+        }
+        v
     }
 
-    /// A restored tree: the installer's master grub.cfg, vos-a's abroot.cfg
-    /// as the installer writes it, vos-b's as an upgrade does (or none).
-    fn tree(b: bool) -> crate::testutil::Tree {
-        let t = crate::testutil::Tree::new("abroot-check");
-        t.file("/boot/grub/grub.cfg", crate::abroot::tests_master());
-        let k = "6.17.8-amd64";
-        t.file(&format!("/boot/init/vos-a/vmlinuz-{k}"), "k")
-            .file(&format!("/boot/init/vos-a/initrd.img-{k}"), "i")
-            .file("/boot/init/vos-a/abroot.cfg", format!("insmod gzio\nlinux   (lvm/vos--root-init)/vos-a/vmlinuz-{k} root=UUID={UA} quiet splash\ninitrd  (lvm/vos--root-init)/vos-a/initrd.img-{k}\n"));
-        if b {
-            t.file("/boot/init/vos-b/vmlinuz-6.18.1-amd64", "k")
-                .file("/boot/init/vos-b/initrd.img-6.18.1-amd64", "i")
-                // An upgrade's: grub-mkconfig's 00_header, with its font
-                // search of another filesystem, first.
-                .file("/boot/init/vos-b/abroot.cfg", format!("{}  search --no-floppy --fs-uuid --set=root {UI}\n  linux   /vos-b/vmlinuz-6.18.1-amd64 root=/dev/mapper/vos--root-root--b quiet\n  initrd  /vos-b/initrd.img-6.18.1-amd64\n", crate::abroot::tests_upgrade_header()));
+    /// The plan of the edited dump onto /x, its disk going to vdb.
+    fn plan(edits: &str, options: &[&str]) -> Built {
+        // autorewritten
+        use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+        let args = ["l.json", "--target", "/x"].iter().chain(options);
+        let args: Vec<String> = args.map(ToString::to_string).collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            panic!("{options:?}")
+        };
+        let mut to_vdb = Mapping::default();
+        to_vdb.pairs.push(("vda".into(), "vdb".into()));
+        commands::build(&Layout::from_json(dump(edits)).unwrap(), &o, &to_vdb)
+    }
+
+    /// The `ABRoot` lines of a plan's problems or notes.
+    fn own(list: &[String]) -> Vec<&str> {
+        let lines = list.iter().map(String::as_str);
+        lines.filter(|x| x.starts_with("ABRoot")).collect()
+    }
+
+    /// `ABRoot`'s steps in the mount stage, each command after its why.
+    fn mounts(b: &Built) -> Vec<String> {
+        let steps = b.stage(Stage::Mount).iter();
+        let steps = steps.filter_map(|c| Some((c.why.as_ref()?, c.argv.join(" "))));
+        let own = steps.filter(|(why, _)| why.starts_with("ABRoot"));
+        own.map(|(why, argv)| format!("{why}: {argv}")).collect()
+    }
+
+    #[test]
+    fn reads_boot_abroot() {
+        // autorewritten
+        for (roots, want) in [
+            ("[{'present':true,'abimage':{}}]", MARKER),
+            ("[{'present':true}]", MARKER),
+            ("[{'present':true,'abimage':null}]", MARKER_NO_IMAGE),
+            // Only the present root's counts, the first one's.
+            ("[{'present':true},{'abimage':null}]", MARKER),
+            ("[{'present':true},{'present':true,'abimage':null}]", MARKER),
+            ("[{},{'present':true,'abimage':null}]", MARKER_NO_IMAGE),
+            ("[{'present':'true','abimage':null}]", MARKER),
+            ("{'present':true,'abimage':null}", MARKER),
+            ("null", MARKER),
+        ] {
+            let v = json(&format!("{{'boot':{{'abroot':{{'roots':{roots}}}}}}}"));
+            assert_eq!(of(&v), v.at(&["boot", "abroot"]), "{roots}");
+            assert_eq!(marker(&v), want, "{roots}");
+            assert_eq!(crate::other::restored_marker(&v), want, "{roots}");
+        }
+        for (abroot, is) in [("{}", true), ("[]", false), ("null", false)] {
+            let v = json(&format!("{{'boot':{{'abroot':{abroot}}}}}"));
+            assert_eq!((of(&v).is_some(), marker(&v)), (is, MARKER), "{abroot}");
+        }
+        assert_eq!(of(&json("{}")), None);
+    }
+
+    #[test]
+    fn mounts_what_fstab_does_not() {
+        // autorewritten
+        let future = "ABRoot: the other root (vos-a), where ABRoot mounts it (not in fstab): mount -t btrfs -o defaults /dev/mapper/vos--root-root--a /x/part-future";
+        let var = "ABRoot: /var, which ABRoot's mount-sys mounts by label (not in fstab): mount -t btrfs -o defaults /dev/mapper/vos--var-var /x/var";
+        let init = "ABRoot: the init LV (both roots' kernels, initramfs and abroot.cfg), where ABRoot mounts it (not in fstab): mount -t ext4 -o defaults /dev/mapper/vos--root-init /x/boot/init";
+        let no_init = "ABRoot: the dump has no device for the init LV (both roots' kernels, initramfs and abroot.cfg), where ABRoot mounts it, so the tree's /boot/init can't be mounted";
+        let no_future = "ABRoot: the dump has no device for the other root (vos-a), where ABRoot mounts it, so the tree's /part-future can't be mounted";
+        let unnamed = &no_future.replace("vos-a", "?");
+        let no_var = "ABRoot: the dump has no device for /var, which ABRoot's mount-sys mounts by label, so the tree's /var can't be mounted";
+        let lost_init = "ABRoot: the init LV (both roots' kernels, initramfs and abroot.cfg), where ABRoot mounts it is on sdz1, which isn't restored";
+        let lost_var = "ABRoot: /var, which ABRoot's mount-sys mounts by label is on sdz1, which isn't restored";
+        for (edits, problems, want) in [
+            ("", &[][..], &[future, var, init][..]),
+            // fstab's own /var, and one that is only below it.
+            ("/storage/fstab/2/file '/var'", &[], &[future, init]),
+            ("/storage/fstab/2/file '/var/x'", &[], &[future, var, init]),
+            ("init/device 7", &[no_init], &[future, var]),
+            ("init/device 'sdz1'", &[lost_init], &[future, var]),
+            ("init/fstype", &[no_init], &[future, var]),
+            ("future null", &[unnamed], &[var, init]),
+            // The first root of just that label.
+            ("roots/1/label 'vos-a'", &[], &[future, var, init]),
+            ("roots/0/label 'vos-a2'", &[no_future], &[var, init]),
+            ("roots/0/label 'VOS-A'", &[no_future], &[var, init]),
+            ("var/device 'sdz1'", &[lost_var], &[future, init]),
+            ("init; future; var", &[no_init, unnamed, no_var], &[]),
+        ] {
+            let b = plan(edits, &[]);
+            assert_eq!(own(&b.problems), problems, "{edits}");
+            assert_eq!(mounts(&b), want, "{edits}");
+        }
+    }
+
+    #[test]
+    fn problems_in_order() {
+        // autorewritten
+        let not_two = r#"ABRoot: not the layout version 1 restores (ABRoot v2 with thinProvisioning, the thinInitVolume LV and two roots labelled partLabelA and partLabelB: here thinProvisioning=true, thinInitVolume="vos-init", partLabelA="vos-a", partLabelB="vos-b"); ABRoot v1's /.system and layouts without thin provisioning aren't restored"#;
+        let not_thin = &not_two.replace("=true", "=false");
+        let v1 = r#"ABRoot: not the layout version 1 restores (ABRoot v2 with thinProvisioning, the thinInitVolume LV and two roots labelled partLabelA and partLabelB: here thinProvisioning=false, thinInitVolume="a\\b", partLabelA="", partLabelB="", and / has ABRoot v1's /.system); ABRoot v1's /.system and layouts without thin provisioning aren't restored"#;
+        let locked = "ABRoot: /run/abroot/operation.lock was there when the dump was made: an `abroot upgrade` (or `abroot pkg`) was running, so the other root, the init LV and grub.cfg may have been half-written; dump and back up again once it has finished";
+        let bios =
+            "ABRoot with BIOS boot isn't restored: Vanilla OS's installer makes UEFI systems only";
+        let no_default = "ABRoot: the dump has no default entry of the master /boot/grub/grub.cfg (its `set default=0|1` and the entry's configfile), so the restored boot can't be checked";
+        let key_files = "ABRoot: crypttab opens a, c with a key file, which the ABRoot boot stage doesn't put back yet (Vanilla's /var unlocks by passphrase)";
+        let key_file = &key_files.replace("a, c", "a");
+        let no_present = "ABRoot: the dump names no present root (no filesystem labelled partLabelA or partLabelB was mounted at /)";
+        let empty = "ABRoot: the source's grub.cfg boots vos-b by default, and vos-b was empty (no usr/, nothing in init/vos-b): the restored system would boot nothing";
+
+        let wrong = r"v1_system true; config {'thinInitVolume':'a\\b','partLabelB':7}; operation_lock true; present null; /firmware/mode 'bios'; /boot/loader/firmware 'bios'; /storage/crypttab [{'name':'a','key_file':'/a'},{'name':'b','key_file':'none'},{'key_file':'/x'},{'name':'c','key_file':'c'}]";
+        let one_key_file = "/storage/crypttab [{'name':'a','key_file':'/a'}]";
+        let no_key_file = "/storage/crypttab [{'name':'a','key_file':'none'},{'name':'b','key_file':'-'},{'name':'c','key_file':''},{'name':'d'}]";
+        for (edits, want) in [
+            // All at once; `no_default` and `empty` exclude each other: hence two.
+            (
+                &format!("{wrong}; grub null")[..],
+                &[v1, locked, bios, no_default, key_files, no_present][..],
+            ),
+            (
+                &format!("{wrong}; roots/1/empty true"),
+                &[v1, locked, bios, key_files, no_present, empty],
+            ),
+            // Alone, and what is none.
+            ("thin_two_roots false", &[not_two]),
+            ("thin_two_roots", &[not_two]),
+            ("thin_two_roots 1; config/thinProvisioning 1", &[not_thin]),
+            ("v1_system 'true'; operation_lock 1", &[]),
+            ("grub/default_label 1", &[no_default]),
+            ("grub/default_label ''; present ''", &[]),
+            (one_key_file, &[key_file]),
+            (no_key_file, &[]),
+            ("roots/1/empty true", &[empty]),
+            ("roots/0/empty true; roots/1/empty 'true'", &[]),
+            ("grub/default_label 'x'", &[]),
+        ] {
+            assert_eq!(own(&plan(edits, &[]).problems), want, "{edits}");
+        }
+    }
+
+    #[test]
+    fn notes_in_order() {
+        // autorewritten
+        let next_a = "ABRoot: the source's grub.cfg boots vos-a next, not vos-b, the root it was running (an upgrade had finished and not been rebooted into, or vos-b's entry was picked at GRUB's menu): the restored system boots vos-a first, as the source would have";
+        let a_empty = "ABRoot: vos-a was empty on the source (a fresh install's other root: no usr/, nothing in init/vos-a): restored empty, and its grub.cfg entry boots nothing until the next `abroot upgrade`, as on the source";
+        let a_unread = "ABRoot: the dump couldn't read vos-a (not run as root, or its read-only mount failed), so it can't say whether it was empty: the boot stage's check counts it as used";
+        let b_unread = &a_unread.replace("vos-a", "vos-b");
+        let unnamed = &a_unread.replace("vos-a", "");
+        let always = [
+            "ABRoot finds its roots, init and /var by label, the first match: boot the restored disk with the source's disk (or any other Vanilla OS disk) detached",
+            "ABRoot: /boot (the master grub.cfg), the ESP, the init LV and both roots are restored as they were; no initramfs, no grub-install, no update-grub (a failing stub on Vanilla OS), no chroot",
+        ];
+        for (edits, want) in [
+            ("", &[][..]),
+            (
+                "grub/default_label 'vos-a'; roots/0/read false; roots/1/read",
+                &[next_a, a_unread, b_unread],
+            ),
+            ("roots/0/empty true; roots/0/read false", &[a_empty]),
+            ("roots/0/empty 1; roots/1/read 1", &[b_unread]),
+            ("roots [{'read':null}]", &[unnamed]),
+            ("roots null; grub null", &[]),
+            ("grub/default_label 'vos-a'; present null", &[]),
+        ] {
+            let b = plan(edits, &[]);
+            assert_eq!(own(&b.notes), [want, &always].concat(), "{edits}");
+        }
+    }
+
+    #[test]
+    fn boot_stage() {
+        // autorewritten
+        let entry = r"/boot/efi/entries/1/file '\\EFI\\vanilla\\shimx64.efi'; /boot/efi/entries/1/partition {'number':2,'table':'gpt','uuid':'bc000000-0000-4000-8000-000000000005','device':'vda2'}";
+        let b = plan(entry, &[]);
+        let boot = b.stage(Stage::Boot);
+        let is = |c: &Cmd, why: &str| c.why.as_deref().is_some_and(|w| w.starts_with(why));
+        let check = "the master grub.cfg's default entry leads to the dump's root, and each root's abroot.cfg to its kernel, initramfs and filesystem, in the restored tree";
+        let nvram = "NVRAM's entries for this partition and loader";
+        let log = "this restore's log, on the restored system (/var is the vos-var filesystem)";
+        let mut steps = boot.iter();
+        for why in [
+            "refuses to start unless /x/abimage.abr is there: the restored present root",
+            "the restored atimes (the restore stage lists them), to put back",
+            own(&b.notes).last().unwrap(),
+            check,
+            nvram,
+            log,
+            "the atimes this stage's reads changed, put back",
+        ] {
+            assert!(steps.any(|c| is(c, why)), "{why}");
+        }
+        let step = |why| boot.iter().find(|c| is(c, why)).unwrap();
+        assert!(step(check).warns && step(check).argv[..2] == ["sh", "-c"]);
+        let log_copy = ["log-copy", "/x", "/x/var/log/bko-holt"];
+        assert_eq!(step(log).argv[1..], log_copy);
+
+        let bios = format!("{entry}; /firmware/mode null; /boot/loader/firmware null");
+        for b in [plan(entry, &["--no-nvram"]), plan(&bios, &[])] {
+            assert!(!b.stage(Stage::Boot).iter().any(|c| is(c, nvram)));
+        }
+        let no_image = plan("roots/1/abimage null", &[]);
+        let gate = no_image.stage(Stage::Boot)[0].why.as_deref().unwrap();
+        assert!(gate.contains(" /x/var/lib/abroot is there"), "{gate}");
+    }
+
+    /// The check's first line and its `chk` calls, from the dump.
+    #[test]
+    fn check_is_told_the_dump() {
+        // autorewritten
+        for (edits, want) in [
+            (
+                "grub/default_label 'vos-a'; roots/0/empty true",
+                "want=vos-a; ilv=vos--root-init; iuuid=bc000000-0000-4000-8000-000000000008; errs=; nbad=0
+chk vos-a 1 bc000000-0000-4000-8000-00000000000c vos--root-root--a /dev/vos-root/root-a
+chk vos-b 0 bc000000-0000-4000-8000-00000000000e vos--root-root--b /dev/vos-root/root-b",
+            ),
+            // No default entry: the root it ran.
+            (
+                "grub; init null; roots null",
+                "want=vos-b; ilv=''; iuuid=''; errs=; nbad=0",
+            ),
+            // An empty one is a default entry too.
+            (
+                "grub/default_label ''; init/uuid 7; init/dm_name 'a b'; roots [{'label':'$(x)','empty':1,'uuid':5,'dm_name':'c'},{}]",
+                "want=''; ilv='a b'; iuuid=''; errs=; nbad=0
+chk '$(x)' 0 '' c ''
+chk '' 0 '' '' ''",
+            ),
+        ] {
+            let b = plan(edits, &[]);
+            let mut words = b.stage(Stage::Boot).iter().flat_map(|c| &c.argv);
+            let script = words.find(|w| w.contains("\nchk() {")).unwrap();
+            let told = |l: &&str| l.starts_with("t=") || l.starts_with("chk ");
+            let told: Vec<&str> = script.lines().filter(told).collect();
+            let want = format!("t=$(readlink -f /x) || exit 1; {want}");
+            assert_eq!(told.join("\n"), want, "{edits}");
+        }
+    }
+
+    // The check, run by sh on a made-up restored tree.
+
+    const SWAPPED: &str = "grub.cfg's default entry (0) leads to vos-a, the dump's to vos-b (a backup taken across an upgrade's grub.cfg swap?)";
+
+    /// The installer's master grub.cfg, vos-a's abroot.cfg as the installer
+    /// writes it, and vos-b's as an upgrade does: grub-mkconfig's
+    /// `00_header`, with its font search of another filesystem, first.  The
+    /// tree is under /it's, a target that the script must quote.
+    fn tree() -> Tree {
+        // autorewritten
+        let t = Tree::new("abroot-check");
+        let header = crate::abroot::tests_upgrade_header();
+        let init = "(lvm/vos--root-init)";
+        t.file("/it's/boot/grub/grub.cfg", crate::abroot::tests_master())
+            .file("/it's/boot/init/vos-a/abroot.cfg", format!("insmod gzio\nlinux   {init}/vos-a/k root=UUID=u-a quiet\ninitrd  {init}/vos-a/i\n"))
+            .file("/it's/boot/init/vos-b/abroot.cfg", format!("{header}  search --no-floppy --fs-uuid --set=root u-i\n  linux   /vos-b/k root=/dev/mapper/r-b quiet\n  initrd  /vos-b/i\n"));
+        for file in ["vos-a/k", "vos-a/i", "vos-b/k", "vos-b/i", "vos-b2/i"] {
+            t.file(&format!("/it's/boot/init/{file}"), "");
         }
         t
     }
 
-    #[test]
-    fn check_passes_and_fails() {
-        let root = |t: &crate::testutil::Tree| t.root().to_string_lossy().into_owned();
-        let t = tree(true);
-        let (ok, out, err) = run(&check_script(
-            &root(&t),
-            "vos-a",
-            "vos--root-init",
-            UI,
-            &wants(false),
-        ));
-        assert!(ok, "{out}{err}");
-        assert!(
-            out.contains("grub.cfg boots vos-a by default") && err.is_empty(),
-            "{out}{err}"
+    /// The check of TARGET, whose dump's grub.cfg booted DEFAULT and whose
+    /// root EMPTY was empty: whether it passes, its output, and its errors.
+    fn run(target: &Path, default: &str, empty: &str) -> (bool, String, String) {
+        // autorewritten
+        let roots = ["a", "b"].map(|x| RootWant {
+            label: format!("vos-{x}"),
+            empty: empty == format!("vos-{x}"),
+            uuid: format!("u-{x}"),
+            mapper: format!("r-{x}"),
+            vg_lv: format!("/dev/r/{x}"),
+        });
+        let target = target.to_str().unwrap();
+        let script = check_script(target, default, "vos--root-init", "u-i", &roots);
+        let mut sh = std::process::Command::new("sh");
+        let o = sh.args(["-c", &script]).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (o.status.success(), text(o.stdout), text(o.stderr))
+    }
+
+    /// The check of T's tree says exactly SAID: it passes when that is only
+    /// warnings, and otherwise ends with the errors' count.
+    fn checked(t: &Tree, default: &str, empty: &str, said: &[&str], case: &str) {
+        // autorewritten
+        let (ok, out, err) = run(&t.p("/it's"), default, empty);
+        let lines = err.lines().map(|l| l.strip_prefix("abroot: ").unwrap());
+        let errors = said.iter().filter(|l| !l.starts_with("warning: ")).count();
+        let right = format!(
+            "abroot: grub.cfg boots {default} by default; each root's abroot.cfg leads to its kernel, initramfs and filesystem\n"
         );
-        // A fresh install: vos-b empty, a warning; but not as the default.
-        let t = tree(false);
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "vos-a",
-            "vos--root-init",
-            UI,
-            &wants(true),
-        ));
-        assert!(
-            ok && err.contains("abroot: warning: vos-b was empty on the source"),
-            "{err}"
+        let count = format!(
+            "{errors} mismatches between grub.cfg, the init LV and the roots in the restored tree (a backup taken across an upgrade?)"
         );
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "vos-a",
-            "vos--root-init",
-            UI,
-            &wants(false),
-        ));
-        assert!(
-            !ok && err.contains("vos-b: init/vos-b/abroot.cfg isn't on the restored init LV"),
-            "{err}"
-        );
-        // The default entry leads elsewhere than the dump's.
-        let t = tree(true);
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "vos-b",
-            "vos--root-init",
-            UI,
-            &wants(false),
-        ));
-        assert!(
-            !ok && err.contains("grub.cfg's default entry (0) leads to vos-a, the dump's to vos-b"),
-            "{err}"
-        );
-        assert!(err.trim_end().ends_with("abroot: 1 mismatches between grub.cfg, the init LV and the roots in the restored tree (a backup taken across an upgrade?)"), "{err}");
-        // A kernel missing, a root= of another root, a search for another
-        // filesystem, a set root= of another LV.
-        std::fs::remove_file(t.p("/boot/init/vos-a/initrd.img-6.17.8-amd64")).unwrap();
-        t.file("/boot/init/vos-b/abroot.cfg", format!("  search --no-floppy --fs-uuid --set=root {UA}\n  linux   /vos-b/vmlinuz-6.18.1-amd64 root=UUID={UA} quiet\n  initrd  /vos-a/initrd.img-6.18.1-amd64\n"));
-        t.file(
-            "/boot/grub/grub.cfg",
-            crate::abroot::tests_master().replacen("(lvm/vos--root-init)", "(lvm/other-init)", 1),
-        );
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "vos-a",
-            "vos--root-init",
-            UI,
-            &wants(false),
-        ));
-        assert!(!ok, "{err}");
-        for want in [
-            "grub.cfg sets root=(lvm/other-init), not (lvm/vos--root-init), the init LV",
-            "vos-a: abroot.cfg's (lvm/vos--root-init)/vos-a/initrd.img-6.17.8-amd64 isn't on the restored init LV",
-            "vos-b: abroot.cfg's /vos-a/initrd.img-6.18.1-amd64 isn't in init/vos-b/",
-            &format!("vos-b: abroot.cfg's root=UUID={UA} isn't vos-b's filesystem"),
-            &format!(
-                "vos-b: abroot.cfg searches for the filesystem {UA}, not the init LV's ({UI})"
-            ),
-            "abroot: 5 mismatches",
-        ] {
-            assert!(err.contains(want), "{want}: {err}");
-        }
-        // No default, a third configfile.
-        t.file(
-            "/boot/grub/grub.cfg",
-            crate::abroot::tests_master().replace("set default=0", "set default=saved")
-                + "menuentry x {\n configfile /x/abroot.cfg\n}\n",
-        );
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "vos-a",
-            "vos--root-init",
-            UI,
-            &wants(false),
-        ));
-        assert!(
-            !ok && err.contains("grub.cfg has 3 configfile lines, not 2")
-                && err.contains("grub.cfg has no set default=0 or 1"),
-            "{err}"
-        );
-        // /dev/VG/LV as root= counts.
-        let t = tree(true);
-        t.file("/boot/init/vos-b/abroot.cfg", "linux /vos-b/vmlinuz-6.18.1-amd64 root=/dev/vos-root/root-b\ninitrd /vos-b/initrd.img-6.18.1-amd64\n");
-        assert!(
-            run(&check_script(
-                &root(&t),
-                "vos-a",
-                "vos--root-init",
-                UI,
-                &wants(false)
-            ))
-            .0
-        );
-        // Only another root's kernel in vos-b's abroot.cfg.
-        t.file("/boot/init/vos-b/abroot.cfg", format!("linux /vos-a/vmlinuz-6.17.8-amd64 root=UUID={UB}\ninitrd /vos-a/initrd.img-6.17.8-amd64\n"));
-        let (ok, _, err) = run(&check_script(
-            &root(&t),
-            "vos-a",
-            "vos--root-init",
-            UI,
-            &wants(false),
-        ));
-        assert!(
-            !ok && err.contains("vos-b: abroot.cfg has no linux line with a kernel in init/vos-b/")
-                && err.contains("abroot: 1 mismatches"),
-            "{err}"
-        );
+        let want = match errors {
+            0 => (true, right, said.to_vec()),
+            _ => (false, String::new(), [said, &[&count]].concat()),
+        };
+        assert_eq!((ok, out, lines.collect()), want, "{case}");
     }
 
     #[test]
-    fn markers() {
-        let v = crate::json::parse(r#"{"boot": {"abroot": {"roots": [{"label": "vos-a", "present": true, "abimage": {"digest": "sha256:x"}}, {"label": "vos-b", "present": false, "abimage": null}]}}}"#).unwrap();
-        assert!(of(&v).is_some());
-        assert_eq!(marker(&v), MARKER);
-        assert_eq!(crate::other::restored_marker(&v), MARKER);
-        let v = crate::json::parse(r#"{"boot": {"abroot": {"roots": [{"label": "vos-a", "present": true, "abimage": null}]}}}"#).unwrap();
-        assert_eq!(crate::other::restored_marker(&v), MARKER_NO_IMAGE);
-        assert!(of(&crate::json::parse(r#"{"boot": {"abroot": null}}"#).unwrap()).is_none());
+    fn check_the_master_grub_cfg() {
+        // autorewritten
+        let t = tree();
+        checked(&t, "vos-a", "", &[], "the installer's");
+        checked(&t, "vos-b", "", &[SWAPPED], "another default");
+        let one = "grub.cfg has 1 configfile lines, not 2";
+        let three = "grub.cfg has 3 configfile lines, not 2";
+        let no_default = "grub.cfg has no set default=0 or 1";
+        let default_12 = "grub.cfg has no set default=0 or 1 (it has default=12)";
+        let b2 = "grub.cfg's default entry (1) leads to vos-b2, the dump's to vos-b (a backup taken across an upgrade's grub.cfg swap?)";
+        let lv2 = "grub.cfg sets root=(lvm/vos--root-init2), not (lvm/vos--root-init), the init LV";
+        // The dump's default is vos-b; `@` is both entries' configfile lines.
+        for (cfg, said) in [
+            // The first `set default=` counts.
+            (" set\t default=1 \nset default=0\n@", &[][..]),
+            ("@", &[no_default]),
+            ("set default=saved\n@", &[no_default]),
+            ("set default=1 x\n@", &[no_default]),
+            ("set default=1\nset root=(hd0)\n# root=(lvm/x)\n@", &[]),
+            ("set default=1\n# configfile /x/c\n@", &[]),
+            ("set default=1\n@configfile /x/c", &[three]),
+            ("set default=1\nconfigfile x\nconfigfile vos-b2/c", &[b2]),
+            // The default entry isn't there: it leads nowhere.
+            ("set default=1\nconfigfile /vos-a/c", &[one]),
+            (
+                "set default=12\nset root=(lvm/vos--root-init)\nset root=(lvm/vos--root-init2)\nconfigfile /vos-a/c",
+                &[one, default_12, lv2],
+            ),
+        ] {
+            let cfg = cfg.replace('@', "configfile /vos-a/c\nconfigfile \"(x)vos-b/c\"\n");
+            t.file("/it's/boot/grub/grub.cfg", &cfg);
+            checked(&t, "vos-b", "", said, &cfg);
+        }
+        // No grub.cfg, a directory in its place, and no target: that ends the
+        // check, which would else read the rescue system's own /boot.
+        let grub_cfg = t.p("/it's/boot/grub/grub.cfg");
+        std::fs::remove_file(&grub_cfg).unwrap();
+        let none = "abroot: boot/grub/grub.cfg isn't on the restored /boot\n";
+        let none = (false, String::new(), none.to_string());
+        assert_eq!(run(&t.p("/it's"), "vos-a", ""), none);
+        std::fs::create_dir(&grub_cfg).unwrap();
+        assert_eq!(run(&t.p("/it's"), "vos-a", ""), none, "a directory");
+        let silent = (false, String::new(), String::new());
+        assert_eq!(run(Path::new("/none/such"), "vos-a", ""), silent);
+    }
+
+    #[test]
+    fn check_an_empty_root() {
+        // autorewritten
+        let t = tree();
+        checked(&t, "vos-a", "vos-b", &[], "not empty after all");
+        std::fs::remove_file(t.p("/it's/boot/init/vos-b/abroot.cfg")).unwrap();
+        let empty = "warning: vos-b was empty on the source (no usr/, no init/vos-b/abroot.cfg): restored empty, its grub.cfg entry boots nothing, as on the source";
+        checked(&t, "vos-a", "vos-b", &[empty], "empty");
+        let lost = "vos-b: init/vos-b/abroot.cfg isn't on the restored init LV";
+        checked(&t, "vos-a", "vos-a", &[lost], "lost");
+        // It is grub.cfg's own default entry that mustn't lead to it.
+        let said = [empty, SWAPPED];
+        checked(&t, "vos-b", "vos-b", &said, "the dump's default");
+        // The errors come last, though the first was found before the warning.
+        let master = crate::abroot::tests_master().replace("default=0", "default=1");
+        let master = master.replacen("(lvm/vos--root-init)", "(lvm/x)", 1);
+        t.file("/it's/boot/grub/grub.cfg", master);
+        let other_lv = "grub.cfg sets root=(lvm/x), not (lvm/vos--root-init), the init LV";
+        let default = "grub.cfg's default entry leads to vos-b, which is empty";
+        let said = [empty, other_lv, default];
+        checked(&t, "vos-b", "vos-b", &said, "the default");
+    }
+
+    #[test]
+    fn check_an_abroot_cfg() {
+        // autorewritten
+        let t = tree();
+        t.dir("/it's/boot/init/vos-b/d");
+        let astray = "vos-b: abroot.cfg searches for the filesystem u-b, not the init LV's (u-i)";
+        let no_kernel = "vos-b: abroot.cfg has no linux line with a kernel in init/vos-b/";
+        let no_initrd = "vos-b: abroot.cfg has no initrd line after its linux line";
+        let no_root = "vos-b: abroot.cfg's linux line has no root=";
+        let a_root = "vos-b: abroot.cfg's root=UUID=u-a isn't vos-b's filesystem (UUID=u-b, /dev/mapper/r-b or /dev/r/b)";
+        let a_mapper = &a_root.replace("root=UUID=u-a", "root=/dev/mapper/r-a");
+        let gone = "vos-b: abroot.cfg's (lvm/i)/vos-b/gone isn't on the restored init LV";
+        let no_d = "vos-b: abroot.cfg's /vos-b/d isn't on the restored init LV";
+        let elsewhere = "vos-b: abroot.cfg's /vos-b2/i isn't in init/vos-b/";
+        let boot_b = "linux /vos-b/k root=UUID=u-b quiet\ninitrd /vos-b/i\n";
+        let boot_a = "linux /vos-a/k root=UUID=u-a\ninitrd /vos-a/i\n";
+        // `@` is what boots vos-b.
+        for (cfg, said) in [
+            // The last search of the block, by UUID.
+            ("@", &[][..]),
+            ("search --fs-uuid u-b\n@", &[astray]),
+            ("search --fs-uuid u-i\nsearch -u u-b\n@", &[astray]),
+            ("search -u u-a\nsearch --label x\n@", &[]),
+            ("search -u u-a\n}\n@", &[]),
+            ("search -u u-a\nmenuentry x {\n@", &[]),
+            ("search -u u-a\nsubmenu x {\n@", &[]),
+            ("@search -u u-a\n", &[]),
+            // The first linux line of its own, and the first initrd after it.
+            ("linux /vos-a/k root=x\ninitrd /vos-a/i\n@", &[]),
+            ("linux /vos-b2/k\nlinux /x/vos-b/k\n@", &[]),
+            ("@linux /vos-b/x root=x\ninitrd /vos-b/x\n", &[]),
+            (boot_a, &[no_kernel]),
+            ("", &[no_kernel]),
+            ("initrd x\nlinux /vos-b/k root=/dev/r/b", &[no_initrd]),
+            // Its files, and the first root=.
+            ("linux /vos-b/d root=/dev/r/b\ninitrd /vos-b/d", &[no_d; 2]),
+            ("linux /vos-b/k nfsroot=x root=/dev/r/b root=x\n@", &[]),
+            ("linux /vos-b/k ro\ninitrd /vos-b/i", &[no_root]),
+            ("linux /vos-b/k root=/dev/mapper/r-a\n@", &[a_mapper]),
+            (
+                "linux (lvm/i)/vos-b/gone root=UUID=u-a\ninitrd /vos-b2/i",
+                &[gone, elsewhere, a_root],
+            ),
+        ] {
+            let cfg = cfg.replace('@', boot_b);
+            t.file("/it's/boot/init/vos-b/abroot.cfg", &cfg);
+            checked(&t, "vos-a", "", said, &cfg);
+        }
     }
 }

@@ -335,13 +335,31 @@ step's end.
 - `git -C ~/git/backotter status` shows what it showed before: this test
   changed nothing there.
 
-## The prompt for Bigfoot
+## Starting it
 
-The user pastes this into a Claude session on Bigfoot (from gmkthree:
-`testvm/bigfoot claude` in a terminal opens one). Pasting it is the say-so.
-`testvm/bigfoot start` can't run this test: it takes Test2's words only.
+A Claude session on Bigfoot does the run; gmkthree may open it since
+2026-12-30 (CLAUDE.md, "Repo and git"). `testvm/bigfoot start` can't do this
+test: it takes Test2's words only, and this one runs by hand.
 
+**From gmkthree**, in a terminal, in a checkout that has `testvm/bigfoot`:
+
+```bash
+git fetch origin && testvm/bigfoot claude "$(git show origin/claude/gentoo-bigfoot-test-352455:docs/design/gentoo-bigfoot-test.md | sed -n '/^```prompt$/,/^```$/p' | sed '1d;$d')"
 ```
+
+It opens Claude on Bigfoot with the prompt below. The user runs it, which is
+the say-so; or, once the user has said so in their own words, the session on
+gmkthree that prepared this runs it in a Terminal tab, where the user can
+follow it and answer its questions. Nobody runs it before that.
+
+Leave the terminal open until the report is there. If the connection breaks,
+the lanes go on on their hosts, but nobody watches them: open
+`testvm/bigfoot claude` again and have it go on from step 8 (`gbt.env` on
+Bigfoot still has the names). Don't start the lanes a second time.
+
+**On Bigfoot itself**: paste the prompt into a Claude session there.
+
+```prompt
 I say so: run the Gentoo test now. It takes about 35 minutes on five farm
 hosts, and that is fine.
 

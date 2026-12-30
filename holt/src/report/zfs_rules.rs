@@ -352,67 +352,110 @@ fn append(d: &mut Value, key: &str, v: impl Into<Value>) {
     }
 }
 
-/// At most `NAMED` of ALL, for a warning.
+/// ALL in words, for a warning: at most `NAMED` of them, and how many more there are.
 fn some(all: &[&str]) -> String {
-    let more = all.len().saturating_sub(NAMED);
-    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-    format!("{}{more}", all[..all.len().min(NAMED)].join(", "))
+    let named = all[..all.len().min(NAMED)].join(", ");
+    match all.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
 }
 
-/// A warning on the datasets that `ask` couldn't say for WHY, in words REASON: which of the
-/// two it is, or both.
-fn warn_unsaid(sys: &Sys, un: &Unsaid, why: Why, reason: &str) {
-    let of = |all: &[(String, Why)]| -> Vec<String> { all.iter().filter(|(_, w)| *w == why).map(|(n, _)| n.clone()).collect() };
-    let (quotas, allow) = (of(&un.quotas), of(&un.allow));
-    let pick = |all: &[String], other: &[String], both: bool| -> Vec<String> { all.iter().filter(|n| other.contains(n) == both).cloned().collect() };
+/// The names of those in ALL, a list of `Unsaid`'s, that are there for WHY.
+fn unsaid_for(all: &[(String, Why)], why: Why) -> Vec<&str> {
+    let of = all.iter().filter(|(_, w)| *w == why);
+    of.map(|(name, _)| name.as_str()).collect()
+}
+
+/// Warnings on the datasets that `ask` couldn't say for WHY, in words REASON: one on those
+/// where it is both the quotas and the permissions, and one on each of the two alone.
+fn warn_unsaid(sys: &Sys, unsaid: &Unsaid, why: Why, reason: &str) {
+    // autorewritten
+    let mut quotas = unsaid_for(&unsaid.quotas, why);
+    let allow = unsaid_for(&unsaid.allow, why);
+    let (both, allow): (Vec<&str>, Vec<&str>) =
+        allow.into_iter().partition(|name| quotas.contains(name));
+    quotas.retain(|name| !both.contains(name));
     for (names, what) in [
-        (pick(&allow, &quotas, true), "quotas for users, groups and projects, or for permissions (`zfs allow`)"),
-        (pick(&quotas, &allow, false), "quotas for users, groups and projects"),
-        (pick(&allow, &quotas, false), "permissions (`zfs allow`)"),
+        (
+            both,
+            "quotas for users, groups and projects, or for permissions (`zfs allow`)",
+        ),
+        (quotas, "quotas for users, groups and projects"),
+        (allow, "permissions (`zfs allow`)"),
     ] {
         if !names.is_empty() {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
             sys.warn(format!(
-                "ZFS: the dump couldn't check these for {what}, as {reason}: {}. A restore doesn't bring those back: look for them yourself, and set them by hand after a restore",
+                "ZFS: the dump couldn't check these for {what}, as {reason}: {}. \
+                 A restore doesn't bring those back: \
+                 look for them yourself, and set them by hand after a restore",
                 some(&names)
             ));
         }
     }
 }
 
+/// `warn_unsaid`'s REASON for `Why::Failed`.
 const FAILED: &str = "`zfs` failed or gave no answer";
 
 /// `ask` of the datasets in ZFS (`zfs_section`'s), for load, which sets it all again.
 pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
-    let Some(list) = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut) else {
+    // autorewritten
+    let datasets = zfs.at_mut(&["tools", "datasets"]);
+    let Some(list) = datasets.and_then(Value::as_array_mut) else {
         return;
     };
-    let count = list.len();
-    let un = ask(sys, list, LIMIT);
-    let locked: Vec<&str> = un.quotas.iter().filter(|(_, why)| *why == Why::Locked).map(|(n, _)| n.as_str()).collect();
+    let unsaid = ask(sys, list, LIMIT);
+    let unknown = add_numbers(sys, list);
+
+    let mut whys = unsaid.quotas.iter().chain(&unsaid.allow);
+    if whys.any(|(_, why)| *why == Why::Late) {
+        sys.warn(format!(
+            "ZFS: the quotas for users, groups and projects and what `zfs allow` permits \
+             aren't all recorded: the {} datasets took more than {} minutes to ask; \
+             set the missing ones by hand after a restore",
+            list.len(),
+            LIMIT.as_secs() / 60
+        ));
+    }
+    let locked = unsaid_for(&unsaid.quotas, Why::Locked);
+    if !locked.is_empty() {
+        sys.warn(format!(
+            "ZFS: any quotas for users, groups and projects aren't recorded for {}, \
+             whose key isn't loaded: `zfs load-key` and dump again to have them",
+            locked.join(", ")
+        ));
+    }
+    warn_unsaid(sys, &unsaid, Why::Failed, FAILED);
+    if !unknown.is_empty() {
+        sys.warn(format!(
+            "ZFS: `zfs allow` names {}, whose number this system can't tell: \
+             bko-holt load leaves that permission out",
+            unknown.join(", ")
+        ));
+    }
+}
+
+/// Gives each rule in the `allow` of LIST's datasets that names a user or a group their
+/// `id`.  Returns those whose number this system can't tell, each once: "user alice".
+fn add_numbers(sys: &Sys, list: &mut [Value]) -> Vec<String> {
+    // autorewritten
     let mut unknown = Vec::new();
-    for d in list {
-        for r in d.at_mut(&["allow"]).and_then(Value::as_array_mut).into_iter().flatten() {
-            let Some((ty, name)) = r.get_str("type").zip(r.get_str("name")) else {
-                continue;
-            };
-            match (number(sys, ty, name), format!("{ty} {name}")) {
-                (Some(id), _) => r.put("id", id),
-                (None, who) if !unknown.contains(&who) => unknown.push(who),
-                _ => {}
-            }
+    let allows = list.iter_mut().filter_map(|d| d.get_mut("allow"));
+    for rule in allows.filter_map(Value::as_array_mut).flatten() {
+        let (Some(ty), Some(name)) = (rule.get_str("type"), rule.get_str("name")) else {
+            continue;
+        };
+        if let Some(id) = number(sys, ty, name) {
+            rule.put("id", id);
+            continue;
+        }
+        let who = format!("{ty} {name}");
+        if !unknown.contains(&who) {
+            unknown.push(who);
         }
     }
-    if un.quotas.iter().chain(&un.allow).any(|(_, why)| *why == Why::Late) {
-        sys.warn(format!("ZFS: the quotas for users, groups and projects and what `zfs allow` permits aren't all recorded: the {count} datasets took more than {} minutes to ask; set the missing ones by hand after a restore", LIMIT.as_secs() / 60));
-    }
-    if !locked.is_empty() {
-        sys.warn(format!("ZFS: any quotas for users, groups and projects aren't recorded for {}, whose key isn't loaded: `zfs load-key` and dump again to have them", locked.join(", ")));
-    }
-    warn_unsaid(sys, &un, Why::Failed, FAILED);
-    if !unknown.is_empty() {
-        sys.warn(format!("ZFS: `zfs allow` names {}, whose number this system can't tell: bko-holt load leaves that permission out", unknown.join(", ")));
-    }
+    unknown
 }
 
 /// A warning on what ZFS (`zfs_section`'s) has of all that on Linux, where load sets none
@@ -422,7 +465,9 @@ pub(super) fn warn_not_kept(sys: &Sys, zfs: &Value) {
     warn_within(sys, zfs, SHORT);
 }
 
+/// `warn_not_kept`, its questions within LIMIT.
 fn warn_within(sys: &Sys, zfs: &Value, limit: Duration) {
+    // autorewritten
     // DECISION(zfs-user-quotas-linux): on Linux, quotas for users, groups and projects and what
     // `zfs allow` permits aren't restored, and the dump warns. Alternative: set them again, as on
     // FreeBSD. Default, not asked.
@@ -430,27 +475,41 @@ fn warn_within(sys: &Sys, zfs: &Value, limit: Duration) {
     if list.is_empty() {
         return;
     }
-    let un = ask(sys, &mut list, limit);
-    let having = |keys: &[&str]| -> Option<String> {
-        let has = |d: &&Value| keys.iter().any(|k| !d.arr_at(&[*k]).is_empty());
-        let all: Vec<&str> = list.iter().filter(has).filter_map(|d| d.get_str("name")).collect();
-        (!all.is_empty()).then(|| some(&all))
+    let unsaid = ask(sys, &mut list, limit);
+    // The datasets that have something under one of KEYS, in words.
+    let having = |keys: &[&str]| {
+        let has = |d: &&Value| keys.iter().any(|key| !d.arr_at(&[*key]).is_empty());
+        let with = list.iter().filter(has);
+        let names: Vec<&str> = with.filter_map(|d| d.get_str("name")).collect();
+        (!names.is_empty()).then(|| some(&names))
     };
-    let quotas = having(&["quotas", "default_quotas"]).map(|on| {
-        format!("the quotas for users, groups or projects on {on} (`zfs userspace`, `zfs groupspace`, `zfs projectspace`; ZFS 2.4: `zfs get defaultuserquota`, and the like)")
-    });
-    let allow = having(&["allow"]).map(|on| format!("the permissions on {on} (`zfs allow`)"));
-    let found: Vec<String> = quotas.into_iter().chain(allow).collect();
-    if !found.is_empty() {
-        sys.warn(format!(
-            "ZFS: a restore doesn't bring back {}, and the dump doesn't record them: note them now, and set them by hand after a restore",
-            found.join(", nor ")
+    let mut lost = Vec::new();
+    if let Some(on) = having(&["quotas", "default_quotas"]) {
+        lost.push(format!(
+            "the quotas for users, groups or projects on {on} \
+             (`zfs userspace`, `zfs groupspace`, `zfs projectspace`; \
+             ZFS 2.4: `zfs get defaultuserquota`, and the like)"
         ));
     }
-    warn_unsaid(sys, &un, Why::Locked, "their key isn't loaded (`zfs load-key`, then dump again)");
-    warn_unsaid(sys, &un, Why::Failed, FAILED);
-    let secs = format!("asking all {} datasets takes more than {} seconds", list.len(), limit.as_secs());
-    warn_unsaid(sys, &un, Why::Late, &secs);
+    if let Some(on) = having(&["allow"]) {
+        lost.push(format!("the permissions on {on} (`zfs allow`)"));
+    }
+    if !lost.is_empty() {
+        sys.warn(format!(
+            "ZFS: a restore doesn't bring back {}, and the dump doesn't record them: \
+             note them now, and set them by hand after a restore",
+            lost.join(", nor ")
+        ));
+    }
+    let locked = "their key isn't loaded (`zfs load-key`, then dump again)";
+    let late = format!(
+        "asking all {} datasets takes more than {} seconds",
+        list.len(),
+        limit.as_secs()
+    );
+    warn_unsaid(sys, &unsaid, Why::Locked, locked);
+    warn_unsaid(sys, &unsaid, Why::Failed, FAILED);
+    warn_unsaid(sys, &unsaid, Why::Late, &late);
 }
 
 #[cfg(test)]

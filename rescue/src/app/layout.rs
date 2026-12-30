@@ -592,103 +592,93 @@ impl App {
     }
 }
 
+const LUKS_HEADERS: Writer =
+    Writer { prefix: "bko-holt luks-headers: ", format: "bko-holt-luks-headers", schema: HEADERS_SCHEMA };
+
 impl App {
     /// The headers' directory gone, its files zeroed first.
     pub(crate) fn forget_headers(&mut self) {
-        if let Some((d, _)) = self.headers.take() {
-            sys::wipe_dir(&d);
+        if let Some((dir, _)) = self.headers.take() {
+            sys::wipe_dir(&dir);
         }
     }
 
     /// The directory of the LUKS2 headers the layout kept, fetched from
     /// the chosen snapshot the first time (None: it kept none).  Err is
-    /// where to go, its problem screen shown.
+    /// where to go: a problem screen was shown, or the gauge left.
     pub(crate) fn header_dir(&mut self, ui: &mut dyn Ui) -> Result<Option<PathBuf>, Go> {
+        // autorewritten
         if self.layout_headers == 0 {
             return Ok(None);
         }
         // An old stick's snapshot is of /mnt/bko-src: no headers in it
         // (bko-stick-restore refuses the same), whatever folder it is in.
         if self.snap_from_old_folder() || self.snap_elsewhere().is_some() {
-            return Err(self.headers_failed(ui, s::LAYOUT_OLD_HEADERS));
+            return Err(self.headers_failed(ui, s::LAYOUT_OLD_HEADERS, s::HEADERS_FAILED_TODO));
         }
-        if let Some((d, from)) = &self.headers {
-            if *from == self.snap && d.is_dir() {
-                return Ok(Some(d.clone()));
-            }
+        if let Some((dir, _)) = self.headers.as_ref().filter(|(dir, from)| *from == self.snap && dir.is_dir()) {
+            return Ok(Some(dir.clone()));
         }
         self.forget_headers();
-        let (Some(layout), Some(t), Some(pw)) = (self.layout.clone(), self.target(), self.password.clone()) else {
-            return Err(self.headers_failed(ui, s::HEADERS_NO_REPO));
+        let (Some(layout), Some(t), Some(password)) = (self.layout.clone(), self.target(), self.password.clone()) else {
+            return Err(self.headers_failed(ui, s::HEADERS_NO_REPO, s::HEADERS_FAILED_TODO));
         };
         let dir = self.session.path(HEADERS_DIR);
-        sys::wipe_dir(&dir);
+        let wipe = || sys::wipe_dir(&dir);
         let snap = self.snap.clone();
-        let key = self.ssh_key_for(&t.place.url);
-        let login = self.repo_file_for(&t.place.url);
-        let c = HoltCmd::LuksHeaders { layout: &layout, dir: &dir, repo: &t.place.url, repo_file: login.as_deref(), password_file: &pw, ssh_key: key.as_deref(), snapshot: snap.as_deref() };
-        if let Some(f) = self.holt_lack(&c) {
-            return Err(self.problem(ui, Problem::holt_lacks(s::SCR_DISKS, f)));
-        }
-        let Some(mut cmd) = self.holt_cmd(&c) else {
-            return Err(Go::Back);
+        let url = &t.place.url;
+        let (login, key) = (self.repo_file_for(url), self.ssh_key_for(url));
+        let command = HoltCmd::LuksHeaders {
+            layout: &layout,
+            dir: &dir,
+            repo: url,
+            repo_file: login.as_deref(),
+            password_file: &password,
+            ssh_key: key.as_deref(),
+            snapshot: snap.as_deref(),
         };
-        cmd.timeout_ms = HEADERS_MS;
-        // Cancelled or timed out: bko-holt (and the archiver, in its group)
-        // was killed before its own undo, so what it wrote goes here.
-        let x = match self.run_job(ui, s::SCR_DISKS, s::HEADERS_TITLE, Clean::ours(s::HEADERS_TEXT), cmd) {
-            Ok(x) => x,
-            Err(g) => {
-                sys::wipe_dir(&dir);
-                return Err(g);
-            }
-        };
-        let version = self.version.clone();
-        let doc = document(&x, "bko-holt-luks-headers").and_then(|v| same_version(v, HEADERS_SCHEMA, version.as_deref()));
-        match doc {
-            Ok(v) if x.code == Some(0) && v.get_str("dir") == dir.to_str() && headers_there(&v, &dir, self.layout_headers) => {
-                self.headers = Some((dir.clone(), snap));
-                Ok(Some(dir))
-            }
+        let gauge = Gauge { title: s::HEADERS_TITLE, text: s::HEADERS_TEXT, timeout_ms: HEADERS_MS };
+        let Some(run) = self.read_backup(ui, &command, gauge, wipe)? else { return Err(Go::Back) };
+        let as_said = |v: &Value| v.get_str("dir") == dir.to_str() && headers_there(v, &dir, self.layout_headers);
+        let why = match self.answer(&LUKS_HEADERS, &run, as_said) {
             Ok(_) => {
-                sys::wipe_dir(&dir);
-                Err(self.headers_failed(ui, s::HEADERS_NOT_WRITTEN))
+                self.headers = Some((dir.clone(), snap));
+                return Ok(Some(dir));
             }
-            Err(why) => {
-                sys::wipe_dir(&dir);
-                let why = why.strip_prefix("bko-holt luks-headers: ").unwrap_or(&why).to_string();
-                // Another snapshot's headers than the layout's: the stick's
-                // copy, used for a backup that holds no layout of its own,
-                // is another backup's (open question 15).
-                let todo = match (is_refusal(&x, "header_mismatch"), self.layout_own, self.layout_none_in_backup) {
-                    (true, false, true) => s::HEADERS_MISMATCH_STICK_TODO,
-                    (true, false, false) => s::HEADERS_MISMATCH_UNASKED_TODO,
-                    _ => s::HEADERS_FAILED_TODO,
-                };
-                Err(self.headers_failed_todo(ui, &why, todo))
+            Err(why) => why,
+        };
+        wipe();
+        Err(match why {
+            Unusable::NotAsSaid => self.headers_failed(ui, s::HEADERS_NOT_WRITTEN, s::HEADERS_FAILED_TODO),
+            Unusable::Refused(why) => {
+                let todo = if is_refusal(&run, "header_mismatch") { self.mismatch_todo() } else { s::HEADERS_FAILED_TODO };
+                self.headers_failed(ui, &why, todo)
             }
+        })
+    }
+
+    /// What to do when bko-holt says `header_mismatch`: the headers are of
+    /// another snapshot than the layout.  The stick's copy is another backup's
+    /// (open question 15): it was used as this backup holds none of its own, or
+    /// as it couldn't be asked.
+    fn mismatch_todo(&self) -> &'static str {
+        match (self.layout_own, self.layout_none_in_backup) {
+            (true, _) => s::HEADERS_FAILED_TODO,
+            (false, true) => s::HEADERS_MISMATCH_STICK_TODO,
+            (false, false) => s::HEADERS_MISMATCH_UNASKED_TODO,
         }
     }
 
-    /// The headers couldn't be fetched: why, Try again, Back, Report.
-    fn headers_failed(&mut self, ui: &mut dyn Ui, why: &str) -> Go {
-        self.headers_failed_todo(ui, why, s::HEADERS_FAILED_TODO)
-    }
-
-    /// The same, with TODO's words for what to do.
-    fn headers_failed_todo(&mut self, ui: &mut dyn Ui, why: &str, todo: &str) -> Go {
-        let p = Problem {
+    /// The headers couldn't be fetched: WHY, and TODO, what to do about it.
+    fn headers_failed(&mut self, ui: &mut dyn Ui, why: &str, todo: &'static str) -> Go {
+        let words = ProblemWords {
             code: "headers_failed",
-            screen: s::SCR_DISKS,
-            title: s::HEADERS_FAILED_TITLE.to_string(),
-            what: s::headers_failed(Clean::line(why, cap::PROBLEM).as_str()),
-            why: s::HEADERS_FAILED_WHY.to_string(),
-            todo: todo.to_string(),
-            fixes: Vec::new(),
+            title: s::HEADERS_FAILED_TITLE,
+            why: s::HEADERS_FAILED_WHY,
+            todo,
             again: true,
-            back: Some(Go::Back),
         };
-        self.problem(ui, p)
+        self.layout_problem(ui, words, s::headers_failed(Clean::line(why, cap::PROBLEM).as_str()))
     }
 }
 

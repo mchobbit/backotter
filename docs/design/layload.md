@@ -845,7 +845,8 @@ efivarfs bound in):
      nothing, and its note names kernels that still have an image in
      /boot.  ugrd (GF7) remakes each `/boot/initramfs-K.img` in the chroot
      as installkernel's hook does, `ugrd --no-rotate --kver K` into a new
-     file that gets the old image's mode and owner and then replaces it
+     file that gets the old image's mode, owner, ACL, xattrs and SELinux
+     label (`cp --attributes-only`) and then replaces it
      (a failed run leaves the restored one), with the restored
      `config.toml` as it is, host-only and validated against the restored
      mounts; refused without ugrd installed, with a detached header or a

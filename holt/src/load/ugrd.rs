@@ -22,8 +22,8 @@
 //!
 //! ugrd writes to a new file beside the image (the hook, too, has it write
 //! elsewhere, to installkernel's staging area).  That file gets the restored
-//! image's mode and owner and then replaces it, so a failed run leaves the
-//! restored image as it was.
+//! image's mode, owner, ACL, xattrs and SELinux label and then replaces it, so
+//! a failed run leaves the restored image as it was.
 //!
 //! ugrd's validation passes in a rescue chroot, with the rescue kernel's
 //! /proc/crypto and /proc/cmdline: the `gentoo-ugrd` guest's HoltTest1 has
@@ -62,8 +62,16 @@ use crate::json::Value;
 /// last one left, in /tmp only directories (not symlinks) by TMPDIR's name
 /// that belong to whoever runs it.
 ///
-/// ugrd's file gets IMAGE's mode and owner before the move; ugrd's own stay
-/// where it replaces no regular file.
+/// Before the move, ugrd's file gets all attributes of a regular IMAGE but
+/// the times: mode, owner, ACL, xattrs and SELinux label (without one,
+/// ugrd's own stay).  GNU cp with `--attributes-only` leaves the contents of a
+/// file that is there alone.  It takes the label as the xattr it is where the
+/// rescue kernel runs without SELinux, else by the context.  An xattr or a
+/// label that can't be set is a message on stderr, not a failure; a file
+/// system without them (a vfat /boot) is neither.  An owner, mode or ACL that
+/// can't be set fails the script.  A cp built without xattr or ACL support
+/// leaves them out and says nothing.  An ACL that ugrd's file gets from its
+/// directory's default stays where IMAGE has none.
 pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
     "k=$1; i=$2; ",
     // A link: from here on i is the file it leads to, j.
@@ -83,10 +91,8 @@ pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
     r#"d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; "#,
     r#"TMPDIR="$d" ugrd --no-rotate --kver "$k" "$n" || exit; "#,
     r#"[ -s "$n" ] || { echo "ugrd made no image at $n" >&2; exit 1; }; "#,
-    // o: IMAGE's "MODE UID:GID".
-    r#"o=; if [ -f "$i" ] && [ ! -h "$i" ]; then o=$(stat -c '%a %u:%g' "$i") || exit; fi; "#,
-    // The owner first: chown can clear bits of the mode.
-    r#"if [ -n "$o" ]; then chown "${o#* }" "$n" && chmod "${o%% *}" "$n" || exit; fi; "#,
+    r#"if [ -f "$i" ] && [ ! -h "$i" ]; then "#,
+    r#"cp -a --no-preserve=timestamps --attributes-only "$i" "$n" || exit; fi; "#,
     r#"mv -f "$n" "$i" || exit"#,
 );
 
@@ -186,7 +192,7 @@ impl Builder<'_> {
             let image = format!("/boot/initramfs-{version}.img");
             cmds.push(
                 Cmd::new(&["chroot", t, "sh", "-c", UGRD_ONE_IMAGE, "sh", &version, &image])
-                    .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode and owner")),
+                    .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode, owner, ACL, xattrs and label")),
             );
         }
         if with_image {
@@ -278,7 +284,7 @@ mod tests {
     fn remade(version: &str) -> Cmd {
         let image = format!("/boot/initramfs-{version}.img");
         Cmd::new(&["chroot", TARGET, "sh", "-c", UGRD_ONE_IMAGE, "sh", version, &image])
-            .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode and owner"))
+            .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode, owner, ACL, xattrs and label"))
     }
 
     fn texts(texts: &[&str]) -> Vec<String> {
@@ -599,29 +605,66 @@ mod tests {
 
     const WRITES: &str = r#"printf new >"$n""#;
 
-    /// ugrd's image replaces the old one with its mode and owner, and is
-    /// never in its place before it has them.
+    /// ugrd's image replaces the old one with its attributes, and is never in
+    /// its place before it has them.
     #[test]
     fn one_image_remade() {
         // autorewritten
         let b = Bench::with_image();
-        let image = b.boot("i.img").metadata().unwrap();
         let ran = b.run(WRITES);
         assert_eq!(ran, (0, String::new(), texts(&["i.img 640: new"])));
-        let owner = format!("{}:{}", image.uid(), image.gid());
         let n = "B/.bko-holt-ugrd-6.1";
         let tmp = b.dir.path().join("tmp").display().to_string();
         let calls = [
             format!("rm -f {n}"),
             format!("mktemp -d {tmp}/.bko-holt-ugrd.XXXXXX"),
             format!("ugrd --no-rotate --kver 6.1 {n}"),
-            "stat -c %a %u:%g B/i.img".into(),
-            format!("chown {owner} {n}"),
-            format!("chmod 640 {n}"),
+            format!("cp -a --no-preserve=timestamps --attributes-only B/i.img {n}"),
             format!("mv -f {n} B/i.img"),
             format!("rm -rf {n} TMP"),
         ];
         assert_eq!(b.calls(), calls);
+    }
+
+    /// The new image has the old one's xattrs and ACL (where the file system
+    /// and the programs to set them with are there), but ugrd's mtime.
+    #[test]
+    fn one_image_attributes() {
+        let b = Bench::with_image();
+        let did = |program: &str, args: &[&str]| {
+            let mut tool = Command::new(program);
+            let out = tool.args(args).arg(b.boot("i.img")).output();
+            out.is_ok_and(|out| out.status.success())
+        };
+        let xattr = did("setfattr", &["-n", "user.bko", "-v", "x"]);
+        let acl = did("setfacl", &["-m", &format!("u:{}:r", owner(&b))]);
+        if !xattr || !acl {
+            crate::skip::skip("no user xattrs or no ACLs here: only the rest is checked");
+        }
+        let attributes = || {
+            let shown = |program: &str, args: &[&str]| {
+                let mut tool = Command::new(program);
+                let out = tool.args(args).arg(b.boot("i.img")).output();
+                out.map(|out| String::from_utf8(out.stdout).unwrap())
+                    .unwrap_or_default()
+            };
+            let mode = b.boot("i.img").metadata().unwrap().mode();
+            let xattrs = shown("getfattr", &["-d", "--absolute-names"]);
+            (mode, xattrs, shown("getfacl", &["-p"]))
+        };
+        let old = attributes();
+        assert!(!xattr || old.1.contains("user.bko=\"x\""), "{old:?}");
+        assert!(!acl || old.2.contains("mask::r--"), "{old:?}");
+        let writes = r#"printf new >"$n" && touch -d @1500000000 "$n""#;
+        let (status, said, _) = b.run(writes);
+        assert_eq!((status, &*said), (0, ""));
+        assert_eq!(attributes(), old);
+        assert_eq!(b.boot("i.img").metadata().unwrap().mtime(), 1_500_000_000);
+        assert_eq!(std::fs::read(b.boot("i.img")).unwrap(), b"new");
+    }
+
+    fn owner(b: &Bench) -> u32 {
+        b.boot("i.img").metadata().unwrap().uid()
     }
 
     /// When ugrd fails, or makes no image, its status or 1 is the script's,

@@ -334,6 +334,7 @@ pub fn dump_layout_warned(
     req: &DumpRequest,
     warned: &mut Vec<String>,
 ) -> Result<String, DumpError> {
+    // autorewritten
     if req.keyboard_desktop && !req.disks.is_empty() {
         // The systems --disk describes get no keyboard section.
         return Err(DumpError::new(
@@ -376,61 +377,53 @@ pub fn dump_layout_warned(
         }
     }
     .with_keyboard_desktop(req.keyboard_desktop);
-    let sys = if req.no_sizes { sys.without_sizes() } else { sys };
-    if !req.disks.is_empty() {
-        for (flag, l) in [("--only-disk", &req.only), ("--exclude-disk", &req.exclude)] {
-            if !l.is_empty() {
-                return Err(DumpError::new(
-                    2,
-                    format!("{flag} and --disk don't go together"),
-                    true,
-                    false,
-                ));
-            }
-        }
-    }
-    // Every form of a disk's name as its kernel name, the exclusions as
-    // what's kept, and a disk the system needs refused (choose_disks).
-    let chosen = choose_disks(&sys, &req.only, &req.exclude)
-        .map_err(|(code, e)| DumpError::new(code, e, false, code == 3))?;
-    if !req.disks.is_empty() && (!req.luks.keep.is_empty() || req.luks.dir.is_some()) {
-        return Err(DumpError::new(
-            2,
-            "--keep-luks-header and --luks-header-dir don't go with --disk",
-            true,
-            false,
-        ));
-    }
+    let sys = if req.no_sizes {
+        sys.without_sizes()
+    } else {
+        sys
+    };
     let report = if req.disks.is_empty() {
+        // Every form of a disk's name as its kernel name, the exclusions as
+        // what's kept, and a disk the system needs refused (choose_disks).
+        let chosen = choose_disks(&sys, &req.only, &req.exclude)
+            .map_err(|(code, e)| DumpError::new(code, e, false, code == 3))?;
         dump_with(&sys, &chosen, &req.luks)
     } else {
+        let refuse = |flags: &str| Err(DumpError::new(2, flags, true, false));
+        if !req.only.is_empty() {
+            return refuse("--only-disk and --disk don't go together");
+        }
+        if !req.exclude.is_empty() {
+            return refuse("--exclude-disk and --disk don't go together");
+        }
+        if !req.luks.keep.is_empty() || req.luks.dir.is_some() {
+            return refuse("--keep-luks-header and --luks-header-dir don't go with --disk");
+        }
         other::offline::report(&sys, &req.disks, &timestamp())
     };
     *warned = sys.warnings();
     let report = report.map_err(|e| DumpError::new(3, e, false, true))?;
-    let text = if req.compact {
+    layout_text(&report, req.compact)
+}
+
+/// REPORT as `bko-holt dump` writes it, unless that is more than load reads.
+fn layout_text(report: &json::Value, compact: bool) -> Result<String, DumpError> {
+    // autorewritten
+    let mut text = if compact {
         report.compact() + "\n"
     } else {
         report.pretty()
     };
-    // Never a recovery key, whatever a file the dump read held.  (Unchanged
-    // text comes back borrowed: keep it rather than copy it.)
-    let text = if let std::borrow::Cow::Owned(s) = redact::scrub_recovery_keys(&text) {
-        s
-    } else {
-        text
-    };
-    if text.len() as u64 > LAYOUT_MAX {
-        return Err(DumpError::new(
-            3,
-            format!(
-                "the layout is {} bytes, more than load reads ({}): not written",
-                text.len(),
-                LAYOUT_MAX
-            ),
-            false,
-            true,
-        ));
+    // Never a recovery key, whatever a file the dump read held.  (Text without
+    // one comes back borrowed: it stays, rather than being copied.)
+    if let std::borrow::Cow::Owned(scrubbed) = redact::scrub_recovery_keys(&text) {
+        text = scrubbed;
+    }
+    let size = text.len();
+    if size as u64 > LAYOUT_MAX {
+        let why =
+            format!("the layout is {size} bytes, more than load reads ({LAYOUT_MAX}): not written");
+        return Err(DumpError::new(3, why, false, true));
     }
     Ok(text)
 }

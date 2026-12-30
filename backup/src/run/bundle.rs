@@ -30,34 +30,34 @@ pub const HOLT: &str = "bko-holt";
 /// A line that isn't `HASH  NAME` (64 lower-case hex digits, a plain
 /// name), or a name twice.
 pub fn parse(text: &str) -> Result<Vec<(String, String)>, String> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (i, l) in text.lines().enumerate() {
-        if l.trim().is_empty() {
+    // autorewritten
+    let mut sums: Vec<(String, String)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
             continue;
         }
-        let bad = || format!("{SUMS} line {}: {l:?} isn't `HASH  NAME`", i + 1);
-        let (hash, name) = l
-            .split_once("  ")
-            .or_else(|| l.split_once(" *"))
-            .ok_or_else(bad)?;
-        let name = name.trim_end();
-        let name = match name.split_once('/') {
-            Some((dir, rest)) if dir.starts_with("linux-") => rest,
-            _ => name,
-        };
-        if !crate::rustic::parse::is_id(hash)
-            || name.is_empty()
-            || name.contains('/')
-            || name.starts_with('.')
-        {
-            return Err(bad());
-        }
-        if out.iter().any(|(n, _)| n == name) {
+        let (name, hash) = name_and_hash(line)
+            .ok_or_else(|| format!("{SUMS} line {}: {line:?} isn't `HASH  NAME`", i + 1))?;
+        if sums.iter().any(|(n, _)| n == name) {
             return Err(format!("{SUMS}: {name} is named twice"));
         }
-        out.push((name.to_string(), hash.to_string()));
+        sums.push((name.to_string(), hash.to_string()));
     }
-    Ok(out)
+    Ok(sums)
+}
+
+/// The name in LINE, without a `linux-<arch>/` before it, and its hash
+/// (`sha256sum --binary` puts ` *` between the two).  None: LINE isn't
+/// `HASH  NAME`.
+fn name_and_hash(line: &str) -> Option<(&str, &str)> {
+    let (hash, path) = line.split_once("  ").or_else(|| line.split_once(" *"))?;
+    let path = path.trim_end();
+    let name = match path.split_once('/') {
+        Some((dir, rest)) if dir.starts_with("linux-") => rest,
+        _ => path,
+    };
+    let plain = !name.is_empty() && !name.starts_with('.') && !name.contains('/');
+    (plain && crate::rustic::parse::is_id(hash)).then_some((name, hash))
 }
 
 /// Whether M (of P, for messages) may be trusted as root runs it: the

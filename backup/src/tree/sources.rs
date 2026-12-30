@@ -203,9 +203,9 @@ fn command_ok(words: &[String]) -> Result<(), String> {
     }
 }
 
-/// The pool a ZFS dataset (or snapshot) is in.
+/// The pool that ZFS dataset (or snapshot) DS is in.
 pub fn pool_of(ds: &str) -> &str {
-    ds.split(['/', '@']).next().unwrap_or(ds)
+    ds.split_once(['/', '@']).map_or(ds, |(pool, _)| pool)
 }
 
 /// A pool the dump found on its disks by its vdev labels
@@ -229,79 +229,108 @@ pub struct LabelPool {
     pub taken: Option<Taken>,
 }
 
+/// Where a layout has the records of the vdev labels.
+const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
+
 /// The pools of LAYOUT's vdev labels.  Which are imported goes by GUID where
-/// both have one, as `bko-holt load` tells them.
+/// both have one, as `bko-holt load` tells them, else by name.
 pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
-    let guid = |g: Option<&Value>| {
-        g.and_then(|g| {
-            g.as_str()
-                .map(str::to_string)
-                .or_else(|| g.as_u64().map(|n| n.to_string()))
+    // autorewritten
+    let labels = layout.arr_at(LABELS);
+    if labels.is_empty() {
+        return Vec::new();
+    }
+    let imported = imported_pools(layout);
+    let md_members = md_members(layout);
+    let pool = |(label, taken): (&Value, Option<Taken>)| {
+        // (The label of a spare or cache device names no pool.)
+        let name = label.get_str("name").filter(|n| !n.is_empty())?;
+        let guid = guid(label.get("pool_guid"));
+        let now = imported
+            .iter()
+            .find(|(its_name, its_guid)| match (&guid, its_guid) {
+                (Some(guid), Some(its_guid)) => guid == its_guid,
+                _ => *its_name == name,
+            })
+            .map(|(its_name, _)| (*its_name).to_string());
+        Some(LabelPool {
+            name: name.to_string(),
+            on: devices_of(label, &md_members, now.is_some()),
+            namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
+            guid: guid.unwrap_or_default(),
+            imported: now,
+            taken,
         })
-        .filter(|t| !t.is_empty() && t != "-")
     };
-    // An md member whose superblock is at its end has the label of the pool on
-    // the array, too, also one that the array runs without.
-    let member = |dev: &String| {
-        super::coverage::each(layout).iter().any(|(d, _)| {
-            d.get_str("name") == Some(dev)
-                && d.str_at(&["content", "type"]) == Some("linux_raid_member")
-        })
-    };
-    let imported: Vec<(&str, Option<String>)> = layout
+    let records = labels.iter().zip(labels_taken(layout));
+    records.filter_map(pool).collect()
+}
+
+/// The name and GUID of each pool that was imported when LAYOUT was dumped.
+fn imported_pools(layout: &Value) -> Vec<(&str, Option<String>)> {
+    layout
         .arr_at(&["storage", "zfs", "tools", "imported_pools"])
         .iter()
         .filter_map(|p| Some((p.get_str("name")?, guid(p.at(&["properties", "guid"])))))
-        .collect();
-    let mut taken = labels_taken(layout).into_iter();
-    layout
-        .arr_at(&["storage", "zfs", "pools_from_labels"])
-        .iter()
-        .filter_map(|p| {
-            let taken = taken.next().flatten();
-            // (The label of a spare or cache device names no pool.)
-            let name = p.get_str("name").filter(|n| !n.is_empty())?;
-            let g = guid(p.get("pool_guid"));
-            let devs = p.arr_at(&["member_devices"]).iter();
-            let devs = devs.filter_map(Value::as_str).map(str::to_string);
-            let (members, mut on): (Vec<_>, Vec<_>) = devs.partition(member);
-            let now = imported
-                .iter()
-                .find(|(n, i)| match (&g, i) {
-                    (Some(g), Some(i)) => g == i,
-                    _ => *n == name,
-                })
-                .map(|(n, _)| (*n).to_string());
-            // (An imported one isn't in an array that doesn't run: such a
-            // superblock is older than the pool.)
-            if on.is_empty() && now.is_none() {
-                on = members;
-            }
-            Some(LabelPool {
-                name: name.to_string(),
-                guid: g.unwrap_or_default(),
-                on,
-                namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
-                imported: now,
-                taken,
-            })
-        })
         .collect()
 }
 
-/// `label_taken` of each record of LAYOUT's vdev labels, a spare's or cache
-/// device's too.
-pub fn labels_taken(layout: &Value) -> Vec<Option<Taken>> {
-    let labels = layout.arr_at(&["storage", "zfs", "pools_from_labels"]);
-    let l = (!labels.is_empty()).then(|| layout.clone());
-    let Some(l) = l.and_then(|l| Layout::from_json(l).ok()) else {
-        return vec![None; labels.len()];
+/// The GUID that V holds, as text or as a number; "" and "-" are none.
+fn guid(v: Option<&Value>) -> Option<String> {
+    let text = match v? {
+        Value::Str(s) => s.clone(),
+        number => number.as_u64()?.to_string(),
     };
-    labels.iter().map(|p| label_taken(&l, p)).collect()
+    (!text.is_empty() && text != "-").then_some(text)
+}
+
+/// The kernel names of LAYOUT's devices with an md superblock.
+fn md_members(layout: &Value) -> BTreeSet<&str> {
+    super::coverage::each(layout)
+        .into_iter()
+        .filter(|(d, _)| d.str_at(&["content", "type"]) == Some("linux_raid_member"))
+        .filter_map(|(d, _)| d.get_str("name"))
+        .collect()
+}
+
+/// `LabelPool::on` of LABEL's pool, which is IMPORTED or not.
+///
+/// An md member whose superblock is at its end has the label of the pool on
+/// the array, too, also one that the array runs without: the pool isn't on
+/// it.  Only a pool that is on nothing else may be in an array that doesn't
+/// run; an imported one isn't (such a superblock is older than the pool).
+fn devices_of(label: &Value, md_members: &BTreeSet<&str>, imported: bool) -> Vec<String> {
+    // autorewritten
+    let devices = label.arr_at(&["member_devices"]).iter();
+    let (members, on): (Vec<_>, Vec<_>) = devices
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .partition(|d| md_members.contains(d.as_str()));
+    if on.is_empty() && !imported {
+        members
+    } else {
+        on
+    }
+}
+
+/// `label_taken` of each record of LAYOUT's vdev labels, a spare's or cache
+/// device's too; None for all where load can't read LAYOUT.
+pub fn labels_taken(layout: &Value) -> Vec<Option<Taken>> {
+    // autorewritten
+    let labels = layout.arr_at(LABELS);
+    if labels.is_empty() {
+        // (Spares the copy below.)
+        return Vec::new();
+    }
+    match Layout::from_json(layout.clone()) {
+        Ok(read) => labels.iter().map(|l| label_taken(&read, l)).collect(),
+        Err(_) => vec![None; labels.len()],
+    }
 }
 
 /// The names of the pools the dump found on its disks, a `namesake` aside:
-/// the pool that has its name now may be on another disk.
+/// the pool that has its name now may be on another disk.  An imported pool
+/// goes by the name it is imported under, not by its label's.
 pub fn layout_pools(layout: &Value) -> BTreeSet<String> {
     label_pools(layout)
         .into_iter()

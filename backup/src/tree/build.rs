@@ -642,79 +642,39 @@ fn hidden_by(entry: &Entry, at: &File) -> Result<usize, Stop> {
 }
 
 impl Tree {
-    /// Each staged directory's own metadata put on its tmpfs's root, once
-    /// nothing more is made in it.
+    /// Each staged directory's own metadata put on its tmpfs's root, and
+    /// that of the directories copied from its source on theirs, once
+    /// nothing more is made in it; then the tmpfs made read-only.
     fn finish_stages(&self, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        // autorewritten
         for s in &self.stages {
-            // The copied directories deepest first, then the stage's root.
-            let all = s
-                .dirs
-                .iter()
-                .rev()
-                .map(|(r, m)| {
-                    (
-                        format!("{}/{r}", s.path.trim_end_matches('/')),
-                        format!("{}/{r}", fd_path(&s.root)),
-                        m,
-                    )
-                })
-                .chain(std::iter::once((
-                    s.path.clone(),
-                    format!("{}/.", fd_path(&s.root)),
-                    &s.meta,
-                )));
-            for (shown, at, meta) in all {
-                let m = bko_holt::load::rootmeta::RootMeta::of_layout(
-                    &Obj::new()
-                        .set(bko_holt::load::rootmeta::KEY, meta.clone())
-                        .build(),
-                )
-                .map_err(|e| failed(format!("{shown}: {e}")))?
-                .ok_or_else(|| failed(format!("{shown}: no metadata")))?;
-                let r = apply(&at, &m);
-                for w in &r.warnings {
-                    say(&format!("tree: {shown} staged: {w}"));
-                }
-                if !r.failed.is_empty() {
-                    return Err(failed(format!(
-                        "{shown}: its own metadata can't be put on its stage in the tree: {}",
-                        r.failed.join("; ")
-                    )));
-                }
+            let (path, root) = (&s.path, fd_path(&s.root));
+            let above = path.trim_end_matches('/');
+            // Each copied directory before its parent, the stage's root last.
+            for (r, meta) in s.dirs.iter().rev() {
+                put_meta(&format!("{above}/{r}"), &format!("{root}/{r}"), meta, say)?;
             }
+            put_meta(path, &format!("{root}/."), &s.meta, say)?;
             sys::mount(
                 None,
-                &fd_path(&s.root),
+                &root,
                 None,
                 sys::MS_REMOUNT | sys::MS_RDONLY | sys::MS_NOSUID | sys::MS_NODEV | sys::MS_NOEXEC,
                 None,
             )
-            .map_err(|e| {
-                failed(format!(
-                    "{}: its stage can't be made read-only: {e}",
-                    s.path
-                ))
-            })?;
+            .map_err(|e| failed(format!("{path}: its stage can't be made read-only: {e}")))?;
+            let dirs: Vec<&str> = s.dirs.iter().map(|(r, _)| r.as_str()).collect();
+            let copied = match dirs[..] {
+                [] => String::new(),
+                [dir] => format!(" and the directory it holds on its source: {dir}"),
+                _ => format!(
+                    " and the {} directories it holds on its source: {}",
+                    dirs.len(),
+                    dirs.join(", ")
+                ),
+            };
             say(&format!(
-                "tree: {} staged (a tmpfs with its metadata{}, for the mount points the running system has under it)",
-                s.path,
-                if s.dirs.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " and the {} it holds on its source: {}",
-                        if s.dirs.len() == 1 {
-                            "directory".to_string()
-                        } else {
-                            format!("{} directories", s.dirs.len())
-                        },
-                        s.dirs
-                            .iter()
-                            .map(|(r, _)| r.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }
+                "tree: {path} staged (a tmpfs with its metadata{copied}, for the mount points the running system has under it)"
             ));
         }
         Ok(())
@@ -723,36 +683,33 @@ impl Tree {
     /// Takes the tree away: the tree and everything under it, then the
     /// hint mounts (a throwaway snapshot `bko-holt ro-mount` made goes
     /// with its mount).  Said, not failed: what is left goes with the
-    /// namespace.
+    /// namespace.  Only the first call does anything.
     pub fn release(&mut self) -> Vec<String> {
-        if self.released {
+        // autorewritten
+        if std::mem::replace(&mut self.released, true) {
             return Vec::new();
         }
-        self.released = true;
+        // A descriptor held in a stage would keep its tmpfs after the umount.
         self.stages.clear();
         let mut left = Vec::new();
-        let mounted = |p: &str| {
-            mount_table().is_ok_and(|t| {
-                t.iter()
-                    .any(|m| m.target == p || m.target.starts_with(&format!("{p}/")))
-            })
-        };
-        if let Some(t) = self.dir.to_str() {
-            if mounted(t) {
-                if let Err(e) = sys::umount2(t, sys::MNT_DETACH) {
-                    left.push(format!("{t}: {e}"));
-                }
-            }
+        // The tree's umount takes all that is under it along.
+        if let Some(t) = self.dir.to_str()
+            && mounted_in(t)
+            && let Err(e) = sys::umount2(t, sys::MNT_DETACH)
+        {
+            left.push(format!("{t}: {e}"));
         }
         for h in self.hints.iter().rev() {
             if let Some(p) = h.to_str() {
-                while mounted(p) {
+                // A hint's command may have mounted more than one there.
+                while mounted_in(p) {
                     if let Err(e) = sys::umount2(p, sys::MNT_DETACH) {
                         left.push(format!("{p}: {e}"));
                         break;
                     }
                 }
             }
+            // One that is still mounted, or not empty, stays.
             let _ = std::fs::remove_dir(h);
         }
         let _ = std::fs::remove_dir(&self.dir);
@@ -763,6 +720,44 @@ impl Tree {
 impl Drop for Tree {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Whether anything is mounted at DIR or below it (no, when the mount table
+/// can't be read).
+fn mounted_in(dir: &str) -> bool {
+    let within = |m: &Mount| {
+        let rest = m.target.strip_prefix(dir);
+        rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    mount_table().is_ok_and(|t| t.iter().any(within))
+}
+
+/// META (`snapshot_root`'s form) put on the directory AT, SHOWN in what is
+/// said; an error when any of it can't be.
+fn put_meta(
+    shown: &str,
+    at: &str,
+    meta: &bko_holt::json::Value,
+    say: &mut dyn FnMut(&str),
+) -> Result<(), Stop> {
+    // autorewritten
+    use bko_holt::load::rootmeta::{KEY, RootMeta};
+    let layout = Obj::new().set(KEY, meta.clone()).build();
+    let m = RootMeta::of_layout(&layout)
+        .map_err(|e| failed(format!("{shown}: {e}")))?
+        .ok_or_else(|| failed(format!("{shown}: no metadata")))?;
+    let report = apply(at, &m);
+    for w in &report.warnings {
+        say(&format!("tree: {shown} staged: {w}"));
+    }
+    if report.failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed(format!(
+            "{shown}: its own metadata can't be put on its stage in the tree: {}",
+            report.failed.join("; ")
+        )))
     }
 }
 

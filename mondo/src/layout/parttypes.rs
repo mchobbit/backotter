@@ -1,17 +1,24 @@
-//! fdisk's names of the GPT partition types.
+//! fdisk's names of the GPT partition types.  `fdisk -l` prints only the name of
+//! a type, but it takes the GUID to make such a partition again.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeGuess {
     One(&'static str),
-    /// What the name stood for in one version or another.
+    /// What the name stood for in one version or another.  No name in the table
+    /// needs this yet.
     Several(&'static [&'static str]),
+    /// The table doesn't have the name.  This includes `unknown`, which fdisk
+    /// prints for a GUID it has no name for.
     Unknown,
 }
 
-/// The GUIDs NAME can mean, in lower case.
+/// The GUIDs NAME can mean, in lower case.  NAME is as fdisk prints it: case
+/// and white space count.
 pub fn gpt(name: &str) -> TypeGuess {
-    let known = TYPES.iter().find(|(n, _)| *n == name);
-    known.map_or(TypeGuess::Unknown, |&(_, id)| TypeGuess::One(id))
+    match TYPES.iter().find(|(known, _)| *known == name) {
+        Some((_, guid)) => TypeGuess::One(guid),
+        None => TypeGuess::Unknown,
+    }
 }
 
 /// libfdisk's own table, of util-linux 2.41, in its order.  Those of 2.38 to

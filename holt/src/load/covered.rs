@@ -337,62 +337,65 @@ impl Builder<'_> {
     }
 }
 
+/// The subvolume that E, an entry of `storage.mounts`, shows; None: a btrfs's
+/// top level, or another filesystem.
+fn subvolume_of(e: &Value) -> Option<String> {
+    covered::subvol(e).filter(|subvol| !subvol.is_empty())
+}
+
+/// What a text on the device of E calls what E shows.
+fn it_or_subvolume(e: &Value) -> String {
+    subvolume_of(e).map_or("it".into(), |subvol| format!("its subvolume {subvol}"))
+}
+
+/// PARTS (`only_parts`) by what they are of, as `it_or_subvolume` has that.
+fn by_subvolume(parts: Vec<&Value>) -> Vec<(String, Vec<&Value>)> {
+    // autorewritten
+    let mut out: Vec<(String, Vec<&Value>)> = Vec::new();
+    for e in parts {
+        let what = it_or_subvolume(e);
+        match out.iter_mut().find(|(known, _)| *known == what) {
+            Some((_, its)) => its.push(e),
+            None => out.push((what, vec![e])),
+        }
+    }
+    out
+}
+
 impl Builder<'_> {
-    /// The same of a filesystem on DEV that `is_hidden`.
+    /// What `only_copy_problems` says of DEV where a target holds it, for what
+    /// load/seeds.rs says of a btrfs on a seed device; None: its filesystem isn't
+    /// one that `is_hidden`.
     pub(crate) fn hidden_on(&self, dev: &str) -> Option<Unbacked> {
-        let v = &self.layout.v;
-        let mut groups = covered::groups(v.arr_at(&["storage", "mounts"]), &self.hidden.found);
-        groups.retain(|g| self.is_ours(g[0].0) && covered::devices(v, g[0].0).contains(&dev));
+        let mut groups = self.hidden_groups();
+        groups.retain(|group| {
+            let e = group[0].0;
+            covered::devices(&self.layout.v, e).contains(&dev) && self.is_ours(e)
+        });
         (!groups.is_empty()).then(|| self.only_copy_of(dev.to_string(), groups))
     }
 
     /// What `only_copy_problems` says of DEV where a target holds it, on whose
-    /// filesystem GROUPS were hidden.
+    /// filesystem GROUPS were hidden (at least one).
     fn only_copy_of(&self, dev: String, mut groups: Vec<Group<'_>>) -> Unbacked {
+        // autorewritten
         let v = &self.layout.v;
         // The whole filesystem first, then its subvolumes.
-        let named = |e: &Value| covered::subvol(e).filter(|sv| !sv.is_empty());
-        let what = |e| named(e).map_or("it".into(), |sv| format!("its subvolume {sv}"));
-        groups.sort_by_key(|g| named(g[0].0).is_some());
-        let whole = named(groups[0][0].0).is_none();
-        let hidden = groups.iter().enumerate().map(|(i, g)| {
-            let what = what(g[0].0);
-            let was = if i == 0 {
-                let older = as_shown(self.hidden.guessed);
-                format!("{what} was hidden when the dump was made{older}")
-            } else {
-                format!("so was {what}")
-            };
-            format!("{was}, mounted {}", self.hidden_places(g))
-        });
-        let mut lost: Vec<String> = hidden.collect();
-        // What else of a btrfs the one answer gives up: `only_parts`, and
-        // `lost_subvolumes`.
-        let mut parts: Vec<(String, Vec<&Value>)> = Vec::new();
-        for e in self.only_parts(&dev) {
-            match parts.iter_mut().find(|(x, _)| *x == what(e)) {
-                Some((_, its)) => its.push(e),
-                None => parts.push((what(e), vec![e])),
-            }
-        }
-        lost.extend(parts.iter().map(|(what, its)| {
-            let at = covered::parts_at(its);
-            format!("{what} was mounted {at}, and the files beside that nowhere")
-        }));
-        let nowhere = self.lost_subvolumes(&dev);
-        let (names, many) = covered::name_subvolumes(&nowhere);
-        if !nowhere.is_empty() {
-            let was = if many { "were" } else { "was" };
-            lost.push(format!("{names} {was} mounted nowhere"));
-        }
+        groups.sort_by_key(|group| subvolume_of(group[0].0).is_some());
+        let hidden: Group<'_> = groups.concat();
+        let first = hidden[0].0;
+        // What else of a btrfs the one answer gives up.
+        let parts = by_subvolume(self.only_parts(&dev));
+        let unmounted = self.lost_subvolumes(&dev);
+
+        let lost = self.how_lost(&groups, &parts, &unmounted);
         let on = match lost.len() {
-            _ if whole => "it",
+            _ if subvolume_of(first).is_none() => "it",
             1 => "that",
             _ => "those",
         };
-        let all: Group<'_> = groups.concat();
-        let some = !parts.is_empty() || all.iter().any(|(_, c)| c.seen != Seen::Nothing);
-        let (none, copy) = if some {
+        let has_some = !parts.is_empty() || hidden.iter().any(|(_, c)| c.seen != Seen::Nothing);
+        let (none, copy) = if has_some {
             (
                 format!("a backup of files has only part of what is on {on}"),
                 "the only copy of the rest",
@@ -403,67 +406,102 @@ impl Builder<'_> {
                 "its only copy",
             )
         };
-        let way = match covered::own_tree(v, all[0].0) {
-            None => covered::ways(&self.dumped.v, &all),
-            Some(_) => Some("unmount what hides it".to_string()),
-        };
-        let whole = |w, (what, _): &(String, _)| format!("{w} and mount {what} whole");
-        let way = way.map(|w| parts.iter().fold(w, whole));
-        let too = |w: String| {
-            if nowhere.is_empty() {
-                w
-            } else {
-                format!("{w} and mount {}", covered::first_subvolumes(&nowhere))
-            }
-        };
-        let way = way.map(too);
-        let fstab = v.arr_at(&["storage", "fstab"]);
-        let line = |(e, _): &(&Value, &Cover)| fstab.iter().find(|l| covered::names(v, l, e));
-        let line = all.iter().find_map(line);
         // (Of the whole filesystem: NONE is of what was hidden.)
-        let devs = covered::devices(v, all[0].0);
+        let devices = covered::devices(v, first);
         // DECISION(hidden-fs-only-copy): a restore in place over a file system that another mount
         // hid at the backup is refused until --accept-empty. Alternative: only a note.
         // User, 2026-12-24.
-        let lack = if some || self.hidden.has_any(v, &devs) {
+        let lack = if has_some || self.hidden.has_any(v, &devices) {
             Lack::HiddenPart
         } else {
             Lack::Hidden
         };
-        let then = if self.is_left_empty(all[0].0) {
-            "leave its partition EMPTY"
+        let then = if self.is_left_empty(first) {
+            "erase it and leave its partition EMPTY"
         } else {
-            "make it anew without those files"
+            "erase it and make it anew without those files"
         };
+        let fstab = v.arr_at(&["storage", "fstab"]);
+        let line_of = |(e, _): &(&Value, &Cover)| fstab.iter().find(|l| covered::names(v, l, e));
+        let line = hidden.iter().find_map(line_of);
+        let mount = line.and_then(|l| l.get_str("file")).unwrap_or_default();
         Unbacked {
             dev,
-            mount: line
-                .and_then(|l| l.get_str("file"))
-                .unwrap_or_default()
-                .to_string(),
+            mount: mount.to_string(),
             lack,
             why: format!("{}, so {none}", lost.join(", and ")),
             copy,
-            then: format!("erase it and {then}"),
-            way,
+            then: then.to_string(),
+            way: self.way_to_have(&hidden, &parts, &unmounted),
             accepted: "without them",
         }
     }
 
+    /// Within a sentence, how no backup has all of a filesystem: each of GROUPS
+    /// was hidden, of each of PARTS (`by_subvolume`) only directories were
+    /// mounted, and the subvolumes UNMOUNTED not at all.
+    fn how_lost(
+        &self,
+        groups: &[Group<'_>],
+        parts: &[(String, Vec<&Value>)],
+        unmounted: &[String],
+    ) -> Vec<String> {
+        // autorewritten
+        let mut lost = Vec::new();
+        for (i, group) in groups.iter().enumerate() {
+            let what = it_or_subvolume(group[0].0);
+            let places = self.hidden_places(group);
+            lost.push(if i == 0 {
+                let older = as_shown(self.hidden.guessed);
+                format!("{what} was hidden when the dump was made{older}, mounted {places}")
+            } else {
+                format!("so was {what}, mounted {places}")
+            });
+        }
+        for (what, its) in parts {
+            let places = covered::parts_at(its);
+            lost.push(format!(
+                "{what} was mounted {places}, and the files beside that nowhere"
+            ));
+        }
+        if !unmounted.is_empty() {
+            let (names, are_many) = covered::name_subvolumes(unmounted);
+            let were = if are_many { "were" } else { "was" };
+            lost.push(format!("{names} {were} mounted nowhere"));
+        }
+        lost
+    }
+
+    /// Within a sentence, what to do for the next backup to have HIDDEN, and
+    /// PARTS and UNMOUNTED (`how_lost`'s) too; None: there is no simple way.
+    fn way_to_have(
+        &self,
+        hidden: &[(&Value, &Cover)],
+        parts: &[(String, Vec<&Value>)],
+        unmounted: &[String],
+    ) -> Option<String> {
+        // autorewritten
+        let mut steps = vec![match covered::own_tree(&self.layout.v, hidden[0].0) {
+            None => covered::ways(&self.dumped.v, hidden)?,
+            Some(_) => "unmount what hides it".to_string(),
+        }];
+        let whole = parts.iter().map(|(what, _)| format!("mount {what} whole"));
+        steps.extend(whole);
+        if !unmounted.is_empty() {
+            steps.push(format!("mount {}", covered::first_subvolumes(unmounted)));
+        }
+        Some(steps.join(" and "))
+    }
+
     /// Where the filesystem of AT was mounted, and what hid it there.
     fn hidden_places(&self, at: &[(&Value, &Cover)]) -> String {
-        let places: Vec<String> = at
-            .iter()
-            .map(|(e, c)| {
-                let target = e.get_str("target").unwrap_or_default();
-                format!(
-                    "at {target}{}, with {} mounted over {}",
-                    covered::directory(e),
-                    c.name(&self.layout.v),
-                    c.over(target)
-                )
-            })
-            .collect();
+        let place = |(e, cover): &(&Value, &Cover)| {
+            let target = e.get_str("target").unwrap_or_default();
+            let directory = covered::directory(e);
+            let (by, over) = (cover.name(&self.layout.v), cover.over(target));
+            format!("at {target}{directory}, with {by} mounted over {over}")
+        };
+        let places: Vec<String> = at.iter().map(place).collect();
         places.join(", and ")
     }
 }

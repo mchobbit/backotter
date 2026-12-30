@@ -3,7 +3,6 @@
 
 use super::Builder;
 use super::cmd::{Cmd, dq_escape};
-use super::names::s;
 use super::scripts::{GRUB_BIOS_NILFS2, GRUB_KEEP_FALLBACK};
 use crate::json::Value;
 use crate::load::shell_quote;
@@ -53,7 +52,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 /// restored machine can give another disk (the stick or the backup drive
 /// took an earlier letter here), so what's written is DISK's
 /// `/dev/disk/by-id/` link, read when this runs: a model-and-serial one
-/// (`ata-`, `scsi-`, `virtio-`, `nvme-`) first, then `wwn-`, then NVMe's
+/// (`ata-`, `scsi-`, `virtio-`, `nvme-`) first, then `wwn-`, then `NVMe`'s
 /// `nvme-eui.`.  A USB disk (a `usb-` link), or one with no such link, is
 /// left alone, as are all but that one-line form (UEFI's plain
 /// `grub2-install`, a missing file) and a line naming that link already.
@@ -61,6 +60,7 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 /// `/dev/\S+`, and `typeOfMBR` opens it through `devices::make`, which
 /// returns an existing path as it is.
 pub(super) fn drakx_install_sh(t: &str, disk: &str, os: &str, package: &str) -> Cmd {
+    // autoreviewed: original kept
     let (f, d) = (
         shell_quote(&format!("{t}/boot/grub2/install.sh")),
         shell_quote(disk),
@@ -79,28 +79,37 @@ grep -qxF \"grub2-install $s\" \"$f\" || sed -i \"1s|^grub2-install /dev/[^ ]*\\
     .why(format!("{os}: /boot/grub2/install.sh, which {package}'s updates run, made to name {disk}, where GRUB is now, by its /dev/disk/by-id name, not the source's disk"))
 }
 
+/// DEV added to OUT, unless it is there.
+fn push_once(out: &mut Vec<String>, dev: String) {
+    if !out.contains(&dev) {
+        out.push(dev);
+    }
+}
+
 impl Builder<'_> {
     /// grub.cfg remade, with the LANG the source's was made with: it
     /// decides whether grub.cfg loads gettext and sets lang.  Debian and its
     /// derivatives have update-grub; Arch and Fedora run grub-mkconfig.
     fn update_grub(&self, t: &str) -> Cmd {
+        // autorewritten
         let lang = match self.layout.str_at(&["boot", "grub", "grub_cfg", "lang"]) {
             Some(l) if !l.is_empty() => format!("LANG={l}.UTF-8"),
             _ => "LANG=C".to_string(),
         };
-        if matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id)) {
+        if self.os_is_one_of(&DEBIAN_GRUB_IDS) {
             return Cmd::new(&["chroot", t, "env", &lang, "update-grub"]);
         }
-        let cfg = format!("{}/grub.cfg", self.grub_dir());
-        Cmd::new(&[
-            "chroot",
-            t,
-            "env",
-            &lang,
+        let (mkconfig, cfg) = (
             self.grub_tool("mkconfig"),
-            "-o",
-            &cfg,
-        ])
+            format!("{}/grub.cfg", self.grub_dir()),
+        );
+        Cmd::new(&["chroot", t, "env", &lang, mkconfig, "-o", &cfg])
+    }
+
+    fn os_is_one_of(&self, ids: &[&str]) -> bool {
+        self.layout
+            .str_at(&["os", "id"])
+            .is_some_and(|id| ids.contains(&id))
     }
 
     /// grub.cfg remade with os-prober out of the way: in the rescue system
@@ -115,23 +124,26 @@ impl Builder<'_> {
         out.push(Cmd::new(&["sh", "-c", &on]));
     }
 
+    /// `AnduinOS` with its own GRUB on the ESP, signed with the machine's MOK:
+    /// the dump found the MOK beside anduinos-grub (boot.loader.mok), or the
+    /// firmware booted shim and anduinos-grub is installed.
     pub(super) fn anduinos_signed_grub(&self, via_shim: bool) -> bool {
-        self.layout.str_at(&["os", "id"]) == Some("anduinos")
-            && (self
-                .layout
-                .v
-                .at(&["boot", "loader", "mok"])
-                .is_some_and(|m| !m.is_null())
-                || (via_shim
-                    && self
-                        .layout
-                        .str_at(&["boot", "packages", "anduinos-grub"])
-                        .is_some()))
+        // autorewritten
+        let has_mok = || {
+            let mok = self.layout.v.at(&["boot", "loader", "mok"]);
+            mok.is_some_and(|m| !m.is_null())
+        };
+        let has_package = || {
+            let package = ["boot", "packages", "anduinos-grub"];
+            self.layout.str_at(&package).is_some()
+        };
+        self.os_is_one_of(&["anduinos"]) && (has_mok() || (via_shim && has_package()))
     }
 
     /// What the restored machine's firmware needs to boot `AnduinOS`'s
     /// MOK-signed GRUB: the same MOK, which only the source's machine has.
     pub(super) fn anduinos_mok_note(&self) -> String {
+        // autoreviewed: original kept
         let cert = self
             .layout
             .str_at(&["boot", "loader", "mok", "cert"])
@@ -157,23 +169,17 @@ impl Builder<'_> {
     /// has NILFS2, through `GRUB_BIOS_NILFS2`, which makes it hide a NILFS2
     /// superblock at the disk's end from GRUB's look at the whole disk.
     pub(super) fn grub_bios_install(&self, t: &str, disk: &str) -> Cmd {
-        let install = [
-            "chroot",
-            t,
-            self.grub_tool("install"),
-            "--target=i386-pc",
-            disk,
-        ];
-        if !self
-            .leaves()
-            .iter()
-            .any(|(_, c)| s(c, "type").as_deref() == Some("nilfs2"))
-        {
+        // autorewritten
+        let grub_install = self.grub_tool("install");
+        let install = ["chroot", t, grub_install, "--target=i386-pc", disk];
+        let leaves = self.leaves();
+        let mut contents = leaves.iter().map(|(_, content)| content);
+        if !contents.any(|c| c.get_str("type") == Some("nilfs2")) {
             return Cmd::new(&install);
         }
-        let mut a = vec!["sh", "-c", GRUB_BIOS_NILFS2, "sh", disk];
-        a.extend(install);
-        Cmd::new(&a).why(format!("{disk}: GRUB would take a NILFS2 partition's secondary superblock, when it's the disk's last 4 KiB, for a filesystem on the whole disk, and refuse to embed core.img; while grub-install runs, that superblock's magic is cleared, then put back"))
+        let mut argv = vec!["sh", "-c", GRUB_BIOS_NILFS2, "sh", disk];
+        argv.extend(install);
+        Cmd::new(&argv).why(format!("{disk}: GRUB would take a NILFS2 partition's secondary superblock, when it's the disk's last 4 KiB, for a filesystem on the whole disk, and refuse to embed core.img; while grub-install runs, that superblock's magic is cleared, then put back"))
     }
 
     /// grub-install / grub-mkconfig, or Fedora's grub2-*.
@@ -191,14 +197,11 @@ impl Builder<'_> {
     /// option): Debian's GRUB comes in grub-common and its UEFI packages
     /// are grub-efi-ARCH(-signed); or the system is one of Debian's family.
     pub(super) fn grub_install_is_debians(&self) -> bool {
-        self.layout
-            .str_at(&["boot", "packages", "grub-common"])
-            .is_some()
-            || self
-                .layout
-                .str_at(&["boot", "loader", "package"])
-                .is_some_and(|p| p.starts_with("grub-efi-"))
-            || matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
+        let common = self.layout.str_at(&["boot", "packages", "grub-common"]);
+        let package = self.layout.str_at(&["boot", "loader", "package"]);
+        common.is_some()
+            || package.is_some_and(|p| p.starts_with("grub-efi-"))
+            || self.os_is_one_of(&DEBIAN_GRUB_IDS)
     }
 
     /// The version of the package the source's grub-install comes in:
@@ -216,11 +219,8 @@ impl Builder<'_> {
     /// (`GRUB_KEEP_FALLBACK`).
     pub(super) fn grub_install_is_ubuntus(&self) -> bool {
         match self.grub_install_version() {
-            Some(v) => v.contains("ubuntu"),
-            None => {
-                matches!(self.layout.str_at(&["os", "id"]), Some(id) if UBUNTU_GRUB_IDS.contains(&id))
-                    && !self.is_lmde()
-            }
+            Some(version) => version.contains("ubuntu"),
+            None => self.os_is_one_of(&UBUNTU_GRUB_IDS) && !self.is_lmde(),
         }
     }
 
@@ -241,10 +241,8 @@ impl Builder<'_> {
     /// `GRUB_KEEP_FALLBACK`.
     pub(super) fn grub_keep_fallback(&self, a: &[String], own: &str, other: &str) -> Cmd {
         let (chroot, install) = a.split_at(2.min(a.len()));
-        let mut argv: Vec<&str> = chroot.iter().map(String::as_str).collect();
-        argv.extend(["sh", "-c", GRUB_KEEP_FALLBACK, "sh"]);
-        argv.extend(install.iter().map(String::as_str));
-        Cmd::new(&argv).why(format!(
+        let through = ["sh", "-c", GRUB_KEEP_FALLBACK, "sh"].map(str::to_string);
+        Cmd::new(&[chroot, &through, install].concat()).why(format!(
             "{} is a copy of {other}, not of EFI/{own}'s loader: another system's, so EFI/BOOT is left as restored (--no-extra-removable, when this grub-install's --help has it: Ubuntu's writes the fallback path by default)",
             self.boot_names().fallback
         ))
@@ -265,24 +263,25 @@ impl Builder<'_> {
     /// Debian's option does (shim loads GRUB from its own directory).
     pub(super) fn grub_removable_copy(&self, t: &str, esp: &str, id: &str, via_shim: bool) -> Cmd {
         let what = if via_shim { "shim and GRUB" } else { "GRUB" };
-        Cmd::new(&["sh", "-c", &self.grub_removable_copy_script(t, esp, id, via_shim)]).why(format!("--removable: {what} at the fallback path too ({}'s grub-install has no --force-extra-removable, Debian's option)", self.layout.str_at(&["os", "id"]).unwrap_or("this system")))
+        let os = self.layout.str_at(&["os", "id"]).unwrap_or("this system");
+        let script = self.grub_removable_copy_script(t, esp, id, via_shim);
+        Cmd::new(&["sh", "-c", &script]).why(format!("--removable: {what} at the fallback path too ({os}'s grub-install has no --force-extra-removable, Debian's option)"))
     }
 
     /// `grub_removable_copy()`'s shell command.
     fn grub_removable_copy_script(&self, t: &str, esp: &str, id: &str, via_shim: bool) -> String {
-        let n = self.boot_names();
-        let (from, dir) = (
-            shell_quote(&format!("{t}{esp}/EFI/{id}")),
-            shell_quote(&format!("{t}{esp}/EFI/BOOT")),
-        );
-        let (f, g) = (n.fallback_file, n.grub);
+        // autorewritten
+        let names = self.boot_names();
+        let from = shell_quote(&format!("{t}{esp}/EFI/{id}"));
+        let dir = shell_quote(&format!("{t}{esp}/EFI/BOOT"));
+        let (fallback, shim, grub) = (names.fallback_file, names.shim, names.grub);
         if via_shim {
-            let sh = n.shim;
-            return format!(
-                "mkdir -p {dir} && cp {from}/{sh} {dir}/{f} && cp {from}/{g} {dir}/{g}"
-            );
+            format!(
+                "mkdir -p {dir} && cp {from}/{shim} {dir}/{fallback} && cp {from}/{grub} {dir}/{grub}"
+            )
+        } else {
+            format!("mkdir -p {dir} && cp {from}/{grub} {dir}/{fallback}")
         }
-        format!("mkdir -p {dir} && cp {from}/{g} {dir}/{f}")
     }
 
     /// --removable for the grub-install of Debian's family (`a`, its argv:
@@ -306,30 +305,26 @@ impl Builder<'_> {
         id: &str,
         via_shim: bool,
     ) -> Cmd {
-        let n = self.boot_names();
-        let install = a
-            .iter()
-            .map(|x| shell_quote(x))
-            .collect::<Vec<_>>()
-            .join(" ");
+        // autorewritten
+        let names = self.boot_names();
+        let install: Vec<String> = a.iter().map(|word| shell_quote(word)).collect();
+        let install = install.join(" ");
         let copy = self.grub_removable_copy_script(t, esp, id, via_shim);
-        let dir = format!("{t}{esp}/EFI/{id}");
-        let (fb, sh, g) = (
-            shell_quote(&format!("{t}{esp}/{}", n.fallback)),
-            shell_quote(&format!("{dir}/{}", n.shim)),
-            shell_quote(&format!("{dir}/{}", n.grub)),
-        );
+        let on_esp = |file: &str| shell_quote(&format!("{t}{esp}/{file}"));
+        let fallback = on_esp(names.fallback);
+        let shim = on_esp(&format!("EFI/{id}/{}", names.shim));
+        let grub = on_esp(&format!("EFI/{id}/{}", names.grub));
         let script = format!(
-            "h=$(chroot {} grub-install --help 2>&1); case \"$h\" in *--force-extra-removable*) {install} --force-extra-removable ;; *--no-extra-removable*) {install} ;; *) {install} && {copy} ;; esac && {{ cmp -s {fb} {sh} || cmp -s {fb} {g} || {{ echo \"--removable: {} is not a copy of EFI/{}/{} or {} after grub-install\" >&2; exit 1; }}; }}",
+            "h=$(chroot {} grub-install --help 2>&1); case \"$h\" in *--force-extra-removable*) {install} --force-extra-removable ;; *--no-extra-removable*) {install} ;; *) {install} && {copy} ;; esac && {{ cmp -s {fallback} {shim} || cmp -s {fallback} {grub} || {{ echo \"--removable: {} is not a copy of EFI/{}/{} or {} after grub-install\" >&2; exit 1; }}; }}",
             shell_quote(t),
-            n.fallback,
+            names.fallback,
             dq_escape(id),
-            n.shim,
-            n.grub
+            names.shim,
+            names.grub
         );
         Cmd::new(&["sh", "-c", &script]).why(format!(
             "--removable: GRUB at the fallback path too, {}, as this grub-install does it (its --help: --force-extra-removable, Debian's; --no-extra-removable, Ubuntu's 2.12, which writes it by default; else its image copied there), then checked",
-            n.fallback
+            names.fallback
         ))
     }
 
@@ -338,6 +333,7 @@ impl Builder<'_> {
     /// a BIOS install too).  A disk with a BIOS boot partition and no core
     /// recorded gets a note: it boots by UEFI only.
     pub(crate) fn grub_core_partition_devices(&mut self) -> Vec<String> {
+        // autoreviewed: original kept
         let mut out = Vec::new();
         for (src, t, _, core) in self.bios_boot_disks() {
             if core {
@@ -353,41 +349,35 @@ impl Builder<'_> {
     /// device (md members, device-mapper slaves, a multi-device btrfs's
     /// devices), or a ZFS mount's pool's.  Empty when the dump doesn't say.
     fn grub_boot_set_disks(&self) -> Vec<String> {
+        // autorewritten
         let mounts = self.layout.arr(&["storage", "mounts"]);
-        let Some(m) = ["/boot", "/"].iter().find_map(|t| {
-            mounts
-                .iter()
-                .find(|m| s(m, "target").as_deref() == Some(*t))
-        }) else {
+        let mount_at = |dir| mounts.iter().find(|m| m.get_str("target") == Some(dir));
+        let Some(mount) = mount_at("/boot").or_else(|| mount_at("/")) else {
             return Vec::new();
         };
-        let mut out: Vec<String> = Vec::new();
-        let mut add = |ds: Vec<String>| {
-            for d in ds {
-                if !out.contains(&d) {
-                    out.push(d);
-                }
+        let mut disks = Vec::new();
+        if let Some(dev) = mount.get_str("device") {
+            disks = self.disks_under(dev);
+            if let Some(fs) = self.btrfs_fs_on(dev) {
+                let members = fs.arr_at(&["devices"]).iter().filter_map(Value::as_str);
+                disks.extend(members.flat_map(|member| self.disks_under(member)));
             }
-        };
-        if let Some(dev) = s(m, "device") {
-            add(self.disks_under(&dev));
-            if let Some(fs) = self.btrfs_fs_on(&dev) {
-                for d in fs
-                    .get("devices")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    add(self.disks_under(d));
-                }
-            }
-        } else if s(m, "fstype").as_deref() == Some("zfs") {
-            if let Some(src) = s(m, "source") {
-                add(self.pool_disks(src.split('/').next().unwrap_or_default()));
-            }
+        } else if mount.get_str("fstype") == Some("zfs")
+            && let Some(dataset) = mount.get_str("source")
+        {
+            disks = self.pool_disks(dataset.split('/').next().unwrap_or_default());
+        }
+        let mut out = Vec::new();
+        for disk in disks {
+            push_once(&mut out, disk);
         }
         out
+    }
+
+    /// debconf's answer to where GRUB goes, where the source has one.
+    fn debconf_install_devices(&self) -> Option<&str> {
+        self.layout
+            .str_at(&["boot", "grub", "debconf", "grub-pc/install_devices"])
     }
 
     /// A note for each disk whose MBR held GRUB on the source but which
@@ -396,26 +386,22 @@ impl Builder<'_> {
     /// hand: a mirror's second disk).  Its MBR is written anew without boot
     /// code (audit cmds2-6).
     pub(super) fn grub_mbr_left_out(&mut self, devs: &[String]) {
-        if self
-            .layout
-            .str_at(&["boot", "grub", "debconf", "grub-pc/install_devices"])
-            .is_none()
-        {
+        // autorewritten
+        if self.debconf_install_devices().is_none() {
             return;
         }
-        for d in &self.layout.disks {
-            let grub = self
-                .layout
-                .device(&d.name)
-                .and_then(|v| v.at(&["boot_code", "kind"]))
-                .and_then(Value::as_str)
-                == Some("grub2");
-            let Some(tg) = self.names.mapping.target_of(&d.name).filter(|_| grub) else {
+        let layout = self.layout;
+        for disk in &layout.disks {
+            let device = layout.device(&disk.name);
+            if device.and_then(|d| d.str_at(&["boot_code", "kind"])) != Some("grub2") {
+                continue;
+            }
+            let Some(target) = self.names.mapping.target_of(&disk.name) else {
                 continue;
             };
-            let dev = format!("/dev/{tg}");
+            let dev = format!("/dev/{target}");
             if !devs.contains(&dev) {
-                self.notes.push(format!("BIOS GRUB: {}'s MBR held GRUB's boot code on the source, but debconf's grub-pc/install_devices doesn't name it, so {dev} gets none; `grub-install {dev}` on the restored system gives it boot code again", d.name));
+                self.notes.push(format!("BIOS GRUB: {}'s MBR held GRUB's boot code on the source, but debconf's grub-pc/install_devices doesn't name it, so {dev} gets none; `grub-install {dev}` on the restored system gives it boot code again", disk.name));
             }
         }
     }
@@ -432,53 +418,44 @@ impl Builder<'_> {
     /// "/dev/vda, /dev/vdb" found only vdb, and the disk that was in the
     /// backup got no boot code.
     pub(crate) fn grub_bios_devices(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut stale = false;
-        if let Some(list) =
-            self.layout
-                .str_at(&["boot", "grub", "debconf", "grub-pc/install_devices"])
-        {
-            for p in list
-                .split([',', ' '])
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                match self.names.src_of_path(p) {
-                    Some(src) => {
-                        if let Some(d) = self.names.dev(&src) {
-                            if !out.contains(&d) {
-                                out.push(d);
-                            }
-                        }
-                    }
-                    None => stale = true,
-                }
-            }
+        // autorewritten
+        let (mut out, stale) = self.debconf_grub_disks();
+        if !out.is_empty() && !stale {
+            return out;
         }
-        let none = out.is_empty();
-        if none || stale {
-            let boot_set = if none {
-                Vec::new()
-            } else {
-                self.grub_boot_set_disks()
+        let boot_set = (!out.is_empty()).then(|| self.grub_boot_set_disks());
+        for disk in &self.layout.disks {
+            let device = self.layout.device(&disk.name);
+            let Some(code) = device.and_then(|d| d.get("boot_code")) else {
+                continue;
             };
-            for d in &self.layout.disks {
-                let code = self.layout.device(&d.name).and_then(|v| v.get("boot_code"));
-                let at = |k: &str| code.and_then(|c| c.get(k));
-                let mut grub = at("kind").and_then(Value::as_str) == Some("grub2");
-                if !none {
-                    grub = grub
-                        && at("grub_core_present").and_then(Value::as_bool) == Some(true)
-                        && boot_set.contains(&d.name);
-                }
-                if let (true, Some(t)) = (grub, self.names.mapping.target_of(&d.name)) {
-                    let dev = format!("/dev/{t}");
-                    if !out.contains(&dev) {
-                        out.push(dev);
-                    }
-                }
+            let had_grub = code.get_str("kind") == Some("grub2")
+                && boot_set.as_ref().is_none_or(|set| {
+                    code.get_bool("grub_core_present") == Some(true) && set.contains(&disk.name)
+                });
+            if had_grub && let Some(target) = self.names.mapping.target_of(&disk.name) {
+                push_once(&mut out, format!("/dev/{target}"));
             }
         }
         out
+    }
+
+    /// The target disks that debconf's answer names, and whether it is stale:
+    /// it names a device that the layout doesn't have.
+    fn debconf_grub_disks(&self) -> (Vec<String>, bool) {
+        // autorewritten
+        let (mut out, mut stale) = (Vec::new(), false);
+        let answer = self.debconf_install_devices().unwrap_or_default();
+        let paths = answer.split([',', ' ']).map(str::trim);
+        for path in paths.filter(|p| !p.is_empty()) {
+            let Some(src) = self.names.src_of_path(path) else {
+                stale = true;
+                continue;
+            };
+            if let Some(dev) = self.names.dev(&src) {
+                push_once(&mut out, dev);
+            }
+        }
+        (out, stale)
     }
 }

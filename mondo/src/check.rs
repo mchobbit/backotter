@@ -8,7 +8,7 @@ use crate::links::Links;
 use crate::lists::{AclList, ListError, XattrList, unread};
 use crate::media::{Format, Media, Place, SetFile};
 use crate::progress::Progress;
-use crate::report::{Code, Item, Report};
+use crate::report::{Code, Counts, Item, Report};
 use crate::room::{Both, Room};
 use crate::set::{DataError, NullSink, SetDamage, SetEnd, SetReader, SinkError, Step};
 use crate::slices::{self, BigFile, Slice0};
@@ -213,112 +213,171 @@ fn no_lists(media: &Media, report: &mut Report) {
     report.note(Item::general(Code::Records, text));
 }
 
+/// Reads the set S and compares it with its file list.  STAR: see `Told::of`.
+/// AT is told how far into the set file it is.
 fn set(
     media: &Media,
     s: &SetFile,
     star: Option<&Sockets>,
     tools: &Tools,
-    r: &mut Report,
+    report: &mut Report,
     room: Option<&mut Room>,
     at: &mut dyn FnMut(u64),
 ) {
+    // autorewritten
     let n = s.number;
+    // A set without a list is among the media's notes.
+    let names = media.names(s).unwrap_or_else(|e| {
+        let text = format!("the set's file list can't be used: {e}");
+        report.incomplete(Item::general(Code::ListDamaged, text).in_set(n));
+        None
+    });
+    let mut listing = names.map(Listing::new);
     let room = room.map(|room| (room, Holes::of(s.format)));
-    let mut listing = match media.names(s) {
-        Ok(names) => names.map(Listing::new),
-        Err(e) => {
-            let text = format!("the set's file list can't be used: {e}");
-            r.incomplete(Item::general(Code::ListDamaged, text).in_set(n));
-            None
-        }
-    };
     let end = media
         .reader(s, tools)
-        .and_then(|mut reader| members(&mut *reader, n, listing.as_mut(), r, room, at));
+        .and_then(|mut reader| members(&mut *reader, n, listing.as_mut(), report, room, at));
     let damaged = end.is_err();
     match end {
-        Ok(end) => {
-            r.counts.sets += 1;
-            for l in end.split_links {
-                let first = l.names.first().map(RelPath::bytes).unwrap_or_default();
-                let text = format!("{} of its {} names are in this set", l.names.len(), l.nlink);
-                r.note(Item::about(Code::SplitLink, first, text).in_set(n));
+        Ok(SetEnd { split_links, notes }) => {
+            report.counts.sets += 1;
+            for link in split_links {
+                let first = link.names.first().map(RelPath::bytes).unwrap_or_default();
+                let (here, all) = (link.names.len(), link.nlink);
+                let text = format!("{here} of its {all} names are in this set");
+                report.note(Item::about(Code::SplitLink, first, text).in_set(n));
             }
-            for text in end.notes {
-                r.note(Item::general(Code::Records, text).in_set(n));
+            for text in notes {
+                report.note(Item::general(Code::Records, text).in_set(n));
             }
         }
         Err(SetDamage { offset, text }) => {
             let text = format!("at byte {offset}: {text}; what follows is lost");
-            r.incomplete(Item::general(Code::SetDamaged, text).in_set(n));
+            report.incomplete(Item::general(Code::SetDamaged, text).in_set(n));
         }
     }
     for (is_loss, item) in listing.iter().flat_map(|l| l.unseen(damaged, star)) {
+        let item = item.in_set(n);
         if is_loss {
-            r.incomplete(item.in_set(n));
+            report.incomplete(item);
         } else {
-            r.note(item.in_set(n));
+            report.note(item);
         }
     }
 }
 
-/// Every member of set N.
+/// Reads every member of set N and marks its name in LISTING.
 pub(crate) fn members(
     reader: &mut dyn SetReader,
     n: u32,
     mut listing: Option<&mut Listing>,
-    r: &mut Report,
-    mut room: Option<(&mut Room, Holes)>,
+    report: &mut Report,
+    room: Option<(&mut Room, Holes)>,
     at: &mut dyn FnMut(u64),
 ) -> Result<SetEnd, SetDamage> {
-    // The damaged files, for the links to them.
-    let mut damaged: HashSet<u64> = HashSet::new();
-    // Which files still have a name when a link to one comes.
-    let mut links = Links::default();
+    // autorewritten
+    let mut this_set = Members {
+        n,
+        report,
+        room,
+        links: Links::default(),
+        damaged: HashSet::new(),
+    };
     loop {
         at(reader.offset());
         match reader.step()? {
             Step::End(end) => return Ok(end),
             Step::Skipped { name, code, text } => {
-                if let Some(l) = &mut listing {
-                    l.see(&name);
+                if let Some(listing) = &mut listing {
+                    listing.see(&name);
                 }
-                r.incomplete(Item::about(code, no_slash(&name), text).in_set(n));
+                this_set.incomplete(Item::about(code, no_slash(&name), text));
             }
             Step::Entry(e) => {
-                if let Some(l) = &mut listing {
-                    l.see(e.path.bytes());
+                if let Some(listing) = &mut listing {
+                    listing.see(e.path.bytes());
                 }
-                if e.path.is_root() && e.kind != Kind::Dir {
-                    r.incomplete(root_no_dir().in_set(n));
-                    continue;
-                }
-                if let Some(why) = lost(&e, &mut links) {
-                    r.incomplete(Item::about(Code::LinkTarget, e.path.bytes(), why).in_set(n));
-                    continue;
-                }
-                count(&e, r);
-                match &e.kind {
-                    Kind::File => {
-                        let bad = !file(reader, &e, n, r, &mut room);
-                        // Past the report's limit its links aren't listed
-                        // either, so it needn't grow.
-                        if bad && r.incomplete_list().unlisted() == 0 {
-                            damaged.extend(e.file);
-                        }
-                    }
-                    Kind::HardLink { to } if e.file.is_some_and(|f| damaged.contains(&f)) => {
-                        let item = Item::same_file(Code::DataDamaged, &e.path, to);
-                        r.incomplete(item.in_set(n));
-                    }
-                    _ => {}
-                }
-                if let Some((room, _)) = room.as_mut().filter(|_| e.kind != Kind::File) {
-                    room.other(&e);
-                }
-                if let Some((room, _)) = room.as_mut().filter(|_| !e.xattrs.is_empty()) {
-                    // Where a list has them too they count twice: it is the most.
-                    room.attributes(&e.path, &e.xattrs);
+                this_set.entry(reader, &e);
+            }
+        }
+    }
+}
+
+/// What the members of one set are held against, and where they are counted.
+struct Members<'a> {
+    /// The set's number.
+    n: u32,
+    report: &'a mut Report,
+    room: Option<(&'a mut Room, Holes)>,
+    /// Which files still have a name when a link to one comes.
+    links: Links,
+    /// The files whose data are damaged, by `Entry::file`: so is each link to them.
+    damaged: HashSet<u64>,
+}
+
+impl Members<'_> {
+    fn incomplete(&mut self, item: Item) {
+        self.report.incomplete(item.in_set(self.n));
+    }
+
+    fn note(&mut self, item: Item) {
+        self.report.note(item.in_set(self.n));
+    }
+
+    /// Takes in the member E.  What `unpack` couldn't make isn't counted.
+    fn entry(&mut self, reader: &mut dyn SetReader, e: &Entry) {
+        // autorewritten
+        if e.path.is_root() && e.kind != Kind::Dir {
+            return self.incomplete(root_no_dir());
+        }
+        if let Some(why) = lost(e, &mut self.links) {
+            return self.incomplete(Item::about(Code::LinkTarget, e.path.bytes(), why));
+        }
+        count(e, &mut self.report.counts);
+        match &e.kind {
+            Kind::File => self.file(reader, e),
+            Kind::HardLink { to } if e.file.is_some_and(|f| self.damaged.contains(&f)) => {
+                self.incomplete(Item::same_file(Code::DataDamaged, &e.path, to));
+            }
+            _ => {}
+        }
+        if let Some((room, _)) = &mut self.room {
+            if e.kind != Kind::File {
+                room.other(e);
+            }
+            if !e.xattrs.is_empty() {
+                // Where a list has them too they count twice: it is the most.
+                room.attributes(&e.path, &e.xattrs);
+            }
+        }
+    }
+
+    /// Reads the data of the file E.
+    fn file(&mut self, reader: &mut dyn SetReader, e: &Entry) {
+        // autorewritten
+        let mut read = NullSink::default();
+        let end = match &mut self.room {
+            None => reader.data(&mut read),
+            Some((room, holes)) => room.file(&e.path, e.file, *holes, &mut |out| {
+                reader.data(&mut Both(&mut read, out))
+            }),
+        };
+        // Of a damaged file, what could be read counts.
+        let unsummed = end.as_ref().is_ok_and(|end| end.unsummed);
+        self.report.counts.data(read.bytes, unsummed);
+        match end {
+            Ok(end) if end.zero_tail => {
+                let text =
+                    "it changed while Mondo read it; this is how it was at the second reading";
+                self.note(Item::about(Code::ChangedInBackup, e.path.bytes(), text));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.incomplete(Item::about(Code::DataDamaged, e.path.bytes(), why(error)));
+                // Past the report's limit its links aren't listed either, so
+                // it needn't be remembered.
+                if self.report.incomplete_list().unlisted() == 0 {
+                    self.damaged.extend(e.file);
                 }
             }
         }
@@ -332,71 +391,43 @@ const NAMES_MAX: usize = 128 << 20;
 /// its file went to another member of the set, and the file's data with them.
 /// Past the names there is room for, nothing is said: it's no damage.
 fn lost(e: &Entry, links: &mut Links) -> Option<String> {
+    // autorewritten
     let room = NAMES_MAX.saturating_sub(links.cost());
     match &e.kind {
         Kind::Dir => links.forget(&e.path),
-        Kind::HardLink { to } if !links.is_name(&e.path, e.file) => {
+        // The same name once more.
+        Kind::HardLink { .. } if links.is_name(&e.path, e.file) => {}
+        Kind::HardLink { to } => {
             if let Some(name) = links.name(e.file, 0).cloned() {
-                let _ = links.linked(&e.path, &name, room); // no ACL waits here
+                // It can only fail to keep an ACL, and none waits here.
+                let _ = links.linked(&e.path, &name, room);
             } else if e.has_data || links.lacks_some() {
                 links.made(&e.path, e.file, room);
             } else {
-                let why = "and what the set has there by then is another file";
-                return Some(format!("a hard link to {}, {why}", to.show()));
+                return Some(format!(
+                    "a hard link to {}, and what the set has there by then is another file",
+                    to.show()
+                ));
             }
         }
-        Kind::HardLink { .. } => {}
         _ => links.made(&e.path, e.file, room),
     }
     None
 }
 
-fn count(e: &Entry, r: &mut Report) {
-    let c = &mut r.counts;
-    match e.kind {
-        Kind::File => c.files += 1,
-        Kind::HardLink { .. } => c.hard_links += 1,
-        Kind::Dir => c.dirs += 1,
-        Kind::Symlink { .. } => c.symlinks += 1,
-        Kind::Char { .. } | Kind::Block { .. } => c.devices += 1,
-        Kind::Fifo | Kind::Socket => c.specials += 1,
-    }
-    c.xattrs += e.xattrs.len() as u64;
-    c.acls += u64::from(!e.acl_access.is_empty()) + u64::from(!e.acl_default.is_empty());
-}
-
-/// False if its data are damaged.
-fn file(
-    reader: &mut dyn SetReader,
-    e: &Entry,
-    n: u32,
-    r: &mut Report,
-    room: &mut Option<(&mut Room, Holes)>,
-) -> bool {
-    let mut sink = NullSink::default();
-    let path = e.path.bytes();
-    let end = match room {
-        None => reader.data(&mut sink),
-        Some((room, holes)) => room.file(&e.path, e.file, *holes, &mut |out| {
-            reader.data(&mut Both(&mut sink, out))
-        }),
+fn count(e: &Entry, counts: &mut Counts) {
+    // autorewritten
+    let of_its_kind = match e.kind {
+        Kind::File => &mut counts.files,
+        Kind::HardLink { .. } => &mut counts.hard_links,
+        Kind::Dir => &mut counts.dirs,
+        Kind::Symlink { .. } => &mut counts.symlinks,
+        Kind::Char { .. } | Kind::Block { .. } => &mut counts.devices,
+        Kind::Fifo | Kind::Socket => &mut counts.specials,
     };
-    r.counts
-        .data(sink.bytes, end.as_ref().is_ok_and(|e| e.unsummed));
-    match end {
-        Ok(end) => {
-            if end.zero_tail {
-                let text =
-                    "it changed while Mondo read it; this is how it was at the second reading";
-                r.note(Item::about(Code::ChangedInBackup, path, text).in_set(n));
-            }
-            true
-        }
-        Err(e) => {
-            r.incomplete(Item::about(Code::DataDamaged, path, why(e)).in_set(n));
-            false
-        }
-    }
+    *of_its_kind += 1;
+    counts.xattrs += e.xattrs.len() as u64;
+    counts.acls += u64::from(!e.acl_access.is_empty()) + u64::from(!e.acl_default.is_empty());
 }
 
 fn why(e: DataError) -> String {

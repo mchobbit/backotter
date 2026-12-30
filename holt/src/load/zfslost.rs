@@ -94,6 +94,11 @@ impl Set {
     }
 }
 
+/// The pool of the dataset or volume NAME.
+fn pool_of(name: &str) -> &str {
+    name.split('/').next().unwrap_or_default()
+}
+
 /// Whether the dataset or volume NAME is TOP, or below it.
 fn is_within(name: &str, top: &str) -> bool {
     let rest = name.strip_prefix(top);
@@ -162,43 +167,56 @@ impl<'a> By<'a> {
 /// The datasets, and the devices, whose mount another hid when LAYOUT was dumped, so
 /// that no backup has all their files (load/covered.rs).
 fn hidden(layout: &Layout) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut found = Hidden::of(&layout.v);
-    let (mut sets, mut devs) = (BTreeSet::new(), BTreeSet::new());
+    // autorewritten
     if Family::of_layout(&layout.v).is_some() {
-        // (`FreeBSD` and illumos list their mounts in the order that they were made.
-        // Not hidden by a unionfs, nor by a nullfs of itself: `covers`.)
-        let all = layout.arr(&["storage", "mounts"]);
-        for (i, e) in all.iter().enumerate() {
-            let of = e.get_str("source");
-            // (Not one that the backup mounts itself: another boot environment's.)
-            let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
-            let itself = sources.any(|b| of.is_some() && b.str_at(&["mount", "device"]) == of);
-            // (Nor one that was seen at another place.)
-            let over = |i: usize| crate::other::freebsd::is_covered(all, i);
-            let seen = || (0..all.len()).any(|j| all[j].get_str("source") == of && !over(j));
-            if over(i) && !itself && !seen() {
-                let zfs = e.get_str("fstype") == Some("zfs");
-                let hid = if zfs { &mut sets } else { &mut devs };
-                hid.extend(of.map(str::to_string));
-            }
-        }
-        return (sets, devs);
+        return hidden_by_order(layout);
     }
-    if found.found.is_empty() {
-        return (sets, devs);
+    let (mut datasets, mut devices) = (BTreeSet::new(), BTreeSet::new());
+    let mut hidden = Hidden::of(&layout.v);
+    if hidden.found.is_empty() {
+        return (datasets, devices);
     }
     // (Not one that was read at another place.)
-    let settled = elsewhere::settle(layout, &mut found);
+    let settled = elsewhere::settle(layout, &mut hidden);
     let v = &settled.as_ref().map_or(layout, |(l, _)| l).v;
-    for group in covered::groups(v.arr_at(&["storage", "mounts"]), &found.found) {
-        let e = group[0].0;
-        if e.get_str("fstype") == Some("zfs") {
-            sets.extend(e.get_str("source").map(str::to_string));
+    for group in covered::groups(v.arr_at(&["storage", "mounts"]), &hidden.found) {
+        let mount = group[0].0;
+        if mount.get_str("fstype") == Some("zfs") {
+            datasets.extend(mount.get_str("source").map(str::to_string));
         } else {
-            devs.extend(covered::devices(v, e).into_iter().map(str::to_string));
+            devices.extend(covered::devices(v, mount).into_iter().map(str::to_string));
         }
     }
-    (sets, devs)
+    (datasets, devices)
+}
+
+/// `hidden` of `FreeBSD` and illumos, which list their mounts in the order that they were
+/// made.  (Not hidden by a unionfs, nor by a nullfs of itself: `covers`.)
+fn hidden_by_order(layout: &Layout) -> (BTreeSet<String>, BTreeSet<String>) {
+    // autorewritten
+    let mounts = layout.arr(&["storage", "mounts"]);
+    let covered = |i: usize| crate::other::freebsd::is_covered(mounts, i);
+    // What was seen, if only at one of its places.
+    let seen = mounts.iter().enumerate().filter(|(i, _)| !covered(*i));
+    let seen: BTreeSet<&str> = seen.filter_map(|(_, m)| m.get_str("source")).collect();
+    // What the backup mounts itself: another boot environment.
+    let sources = layout.arr(&["storage", "backup_sources"]).iter();
+    let mounted: BTreeSet<&str> = sources
+        .filter_map(|b| b.str_at(&["mount", "device"]))
+        .collect();
+    let (mut datasets, mut devices) = (BTreeSet::new(), BTreeSet::new());
+    for mount in mounts {
+        let Some(source) = mount.get_str("source") else {
+            continue;
+        };
+        if seen.contains(source) || mounted.contains(source) {
+            continue;
+        }
+        let zfs = mount.get_str("fstype") == Some("zfs");
+        let hidden = if zfs { &mut datasets } else { &mut devices };
+        hidden.insert(source.to_string());
+    }
+    (datasets, devices)
 }
 
 /// What no backup has of LAYOUT's pools.
@@ -206,69 +224,114 @@ fn sets(layout: &Layout) -> Vec<Set> {
     if covered::tree_of(&layout.v).is_some() {
         return Vec::new();
     }
-    let (by, (hidden, devs)) = (By::of(layout), hidden(layout));
-    let number = |d: &Value, k: &str| d.get(k).and_then(Value::as_u64);
     let all = layout.arr(&["storage", "zfs", "tools", "datasets"]);
-    // What those right below each take in all, with the room kept for them.
-    let mut below: BTreeMap<&str, u64> = BTreeMap::new();
-    for d in all {
-        let up = d.get_str("name").and_then(|n| n.rsplit_once('/'));
-        if let Some(((up, _), used)) = up.zip(number(d, "used")) {
-            let sum = below.entry(up).or_default();
-            *sum = sum.saturating_add(used.max(kept_for(d, "reservation")));
+    let dump = Dump::of(layout, all);
+    all.iter().filter_map(|d| dump.missing(d)).collect()
+}
+
+/// What tells of each dataset whether a backup has it, worked out once for all.
+struct Dump<'a> {
+    layout: &'a Layout,
+    by: By<'a>,
+    /// The datasets that another mount hid (`hidden`).
+    hidden_sets: BTreeSet<String>,
+    /// The devices of any other filesystem that another mount hid.
+    hidden_devices: BTreeSet<String>,
+    /// What those right below each dataset take in all, with the room kept for them.
+    below: BTreeMap<&'a str, u64>,
+}
+
+impl<'a> Dump<'a> {
+    /// LAYOUT's, with ALL its datasets.
+    fn of(layout: &'a Layout, all: &'a [Value]) -> Self {
+        // autorewritten
+        let mut below: BTreeMap<&str, u64> = BTreeMap::new();
+        for d in all {
+            let above = d.get_str("name").and_then(|n| n.rsplit_once('/'));
+            if let (Some((above, _)), Some(used)) = (above, d.get_u64("used")) {
+                let sum = below.entry(above).or_default();
+                *sum = sum.saturating_add(used.max(kept_for(d, "reservation")));
+            }
+        }
+        let (hidden_sets, hidden_devices) = hidden(layout);
+        Self {
+            layout,
+            by: By::of(layout),
+            hidden_sets,
+            hidden_devices,
+            below,
         }
     }
-    let set = |d: &Value| {
-        let name = d.get_str("name")?.to_string();
-        let (bytes, used) = (number(d, "referenced"), number(d, "used"));
+
+    /// Dataset or volume D, if no backup has it.
+    fn missing(&self, d: &Value) -> Option<Set> {
+        // autorewritten
+        let name = d.get_str("name")?;
         let volume = d.get_str("type") == Some("volume");
         let ufs = volume && d.get("ufs").is_some_and(|u| !u.is_null());
-        let hidden = hidden.contains(&name) || ufs && devs.iter().any(|x| is_on_volume(d, x, &name));
-        let beside = by.beside.iter().any(|p| name.split('/').next() == Some(p));
-        let idle = || d.get_str("mounted") == Some("no") && !by.read(d);
-        // (Its snapshots may hold what it doesn't any more: the rest of `used`, by our
-        // reckoning, so this only makes a note, and refuses nothing.  Of a pool's own
-        // dataset that has ZFS's own data too, so the dump has ZFS's word for it.)
-        let its = bytes.unwrap_or(0).max(kept_for(d, "refreservation"));
-        let its = its.saturating_add(below.get(name.as_str()).copied().unwrap_or(0));
-        let snapshots = if name.contains('/') {
-            used.unwrap_or(0).saturating_sub(its)
-        } else {
-            number(d, "usedbysnapshots").unwrap_or(0)
-        };
+        let hidden = self.hidden_sets.contains(name)
+            || ufs && self.hidden_devices.iter().any(|x| is_on_volume(d, x, name));
+        let beside = self.by.beside.contains(&pool_of(name));
+        let snapshots = self.snapshots(d, name);
+        // (`holds_none` is for one that isn't mounted, and a hidden one was.)
         let none = !hidden && !volume && crate::report::holds_none(d);
-        let empty = || none && snapshots <= OWN;
-        let there = if volume {
-            for_system(layout, &name) || volume_read(layout, &name, &devs, beside)
+        let nothing_lost = if volume {
+            for_system(self.layout, name)
+                || volume_read(self.layout, name, &self.hidden_devices, beside)
         } else {
-            d.get_str("type") != Some("filesystem") || !(hidden || beside || idle()) || empty()
+            let idle = || d.get_str("mounted") == Some("no") && !self.by.read(d);
+            let unread = hidden || beside || idle();
+            d.get_str("type") != Some("filesystem") || !unread || none && snapshots <= OWN
         };
-        if there || !hidden && is_source(layout, &name, beside) {
+        if nothing_lost || !hidden && is_source(self.layout, name, beside) {
             return None;
         }
-        let cloned = d.get_str("origin").is_some_and(|o| !matches!(o, "" | "-"));
-        let kind = if cloned && used.is_some_and(|u| u <= OWN) {
-            Kind::Clone
-        } else if !volume && (none || bytes.is_some_and(|b| b <= SMALL)) {
-            if snapshots > OWN { Kind::Snapshots } else { Kind::Small }
-        } else {
-            Kind::Lost
-        };
-        let size = number(d, "volsize").filter(|_| volume);
         let set = Set {
-            name,
+            name: name.to_string(),
             volume,
             ufs,
             hidden: hidden && !beside,
             beside,
-            bytes,
-            size,
+            bytes: d.get_u64("referenced"),
+            size: d.get_u64("volsize").filter(|_| volume),
             snapshots,
-            kind,
+            kind: kind(d, volume, none, snapshots),
         };
-        (!by.answers(&set)).then_some(set)
-    };
-    all.iter().filter_map(set).collect()
+        (!self.by.answers(&set)).then_some(set)
+    }
+
+    /// What the snapshots of dataset D, NAME, hold, about: they may have what it doesn't
+    /// any more.  That is the rest of `used`, by our reckoning, so this only makes a note,
+    /// and refuses nothing.  In a pool's own dataset the rest has ZFS's own data too, so
+    /// for that one the dump has ZFS's word.
+    fn snapshots(&self, d: &Value, name: &str) -> u64 {
+        // autorewritten
+        if !name.contains('/') {
+            return d.get_u64("usedbysnapshots").unwrap_or(0);
+        }
+        let own = d.get_u64("referenced").unwrap_or(0);
+        let own = own.max(kept_for(d, "refreservation"));
+        let below = self.below.get(name).copied().unwrap_or(0);
+        let used = d.get_u64("used").unwrap_or(0);
+        used.saturating_sub(own.saturating_add(below))
+    }
+}
+
+/// How much of a loss D is, a VOLUME or a dataset; NONE: it is known to hold no file.  Its
+/// snapshots hold SNAPSHOTS.
+fn kind(d: &Value, volume: bool, none: bool, snapshots: u64) -> Kind {
+    // autorewritten
+    let at_most = |key: &str, most: u64| d.get_u64(key).is_some_and(|n| n <= most);
+    let cloned = d.get_str("origin").is_some_and(|o| !matches!(o, "" | "-"));
+    if cloned && at_most("used", OWN) {
+        Kind::Clone
+    } else if volume || !none && !at_most("referenced", SMALL) {
+        Kind::Lost
+    } else if snapshots > OWN {
+        Kind::Snapshots
+    } else {
+        Kind::Small
+    }
 }
 
 /// The room that dataset D keeps by its property KEY, `reservation` (it and all below it;
@@ -282,13 +345,16 @@ fn kept_for(d: &Value, key: &str) -> u64 {
 /// (`By`): the dump has a source for each boot environment there too, but the stick mounts,
 /// and so reads, only those of the pools that it opened.
 fn is_source(layout: &Layout, name: &str, beside: bool) -> bool {
-    let its = |b: &Value| {
-        let names = [b.get_str("source"), b.str_at(&["mount", "device"])];
+    // autorewritten
+    let has_it = |b: &Value| {
         let path = Path::new(b.get_str("path").unwrap_or_default());
-        names.contains(&Some(name)) && !(beside && path.starts_with(crate::zfs_be::BE_DIR))
+        let named = [b.get_str("source"), b.str_at(&["mount", "device"])].contains(&Some(name));
+        named && !(beside && path.starts_with(crate::zfs_be::BE_DIR))
     };
-    let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
-    sources.any(its)
+    layout
+        .arr(&["storage", "backup_sources"])
+        .iter()
+        .any(has_it)
 }
 
 /// Whether volume NAME is the system's for swap, or for illumos' crash dumps

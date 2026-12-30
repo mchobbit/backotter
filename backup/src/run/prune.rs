@@ -7,29 +7,29 @@
 //!   newest checked one, the newest complete one or a `bko-damaged` one.
 //!   A copy left over by a cut tag change goes whatever its tags, and
 //!   counts as none: its backup stays (`decide::leftovers`).
-//!   Nothing goes while a run is at work (its lock), from a repository
-//!   marked damaged or one another machine backs up to.  A read owed is
-//!   done first, as step 11 does it: what a prune deletes may be the only
-//!   good copy of what the packs not read yet hold.  That read, and the
+//! - Nothing goes while a run is at work (its lock), from a repository
+//!   marked damaged, or from one that another machine backs up to.  A read
+//!   owed is done first, as step 11 does it: what a prune deletes may be the
+//!   only good copy of what the packs not read yet hold.  That read, and the
 //!   list of the snapshots what goes is chosen from, are the drive's or
 //!   server's own files, as step 11's.
 //! - The room is won back in the same command, by the prune that needs the
 //!   least of it (`Rustic::prune_least`).  It writes no pack, so there is
 //!   none to read back (step 14's items 1-6).
-//! - On a local drive at once, which rustic allows only when nobody else
-//!   uses the repository: it is this machine's alone, runs wait for the
-//!   lock, and a restic started by hand is told by its own.  On a REST
-//!   server, where another machine given the same address can't be seen,
-//!   only marked, as step 14's prune does it: a prune 23 hours later
-//!   deletes it.
-//! - Twice.  First before anything is dropped, so a prune that can't pass
-//!   (no room for its new index, a kept snapshot's blobs lost) costs no
-//!   snapshot; what failed backups left goes then, and makes that room.
-//!   Again once the dropped snapshots are off the drive (synced), so a
+//! - On a local drive what no snapshot uses is deleted at once, which rustic
+//!   allows only when nobody else uses the repository: it is this machine's
+//!   alone, runs wait for the lock, and a restic started by hand is told by
+//!   its own.  On a REST server, where another machine given the same address
+//!   can't be seen, it is only marked, as step 14's prune does it: a prune
+//!   23 hours later deletes it.
+//! - It prunes twice.  First before anything is dropped, so a prune that
+//!   can't pass (no room for its new index, a kept snapshot's blobs lost)
+//!   costs no snapshot; what failed backups left goes then, and makes that
+//!   room.  Again once the dropped snapshots are off the drive (synced), so a
 //!   drive pulled half way never holds one whose packs are gone.
 
 use super::report::Report;
-use super::{Host, Opened, Opening, Start, failed, forget, hardware_check, host_of};
+use super::{Host, Opened, Opening, Start, TargetRoom, failed, forget, hardware_check, host_of};
 use super::{decide, open_repository, owed};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
@@ -42,42 +42,40 @@ use bko_holt::report::human;
 ///
 /// # Errors
 ///
-/// Why not: refused (3); a run or a restic at work, or the target absent
-/// (4); the repository damaged (6); a step that failed (1).
+/// Why not: not set up, or one of the state's files that setup writes is
+/// wrong (2); refused (3); a run or a restic at work, the target absent, or
+/// the bundle just replaced (4); the repository damaged (6); a step that
+/// failed (1).
 pub fn prune(h: &mut dyn Host, dry: bool, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     h.start(Start::Check, &mut |l| rep.say(l))?;
-    let paths = h.paths().clone();
-    let st = state::load(&paths.state)?;
+    let state_dir = h.paths().state.clone();
+    let st = state::load(&state_dir)?;
     let programs = h.open_bundle(&mut |l| rep.say(l))?;
-    let mut machine = None;
     let opening = Opening::Run { dry };
-    let mut o = open_repository(h, &st, &programs, opening, &mut machine, None, &mut |l| {
-        rep.say(l);
-    })?;
+    let mut machine = None;
+    let say = &mut |l: &str| rep.say(l);
+    let mut o = open_repository(h, &st, &programs, opening, &mut machine, None, say)?;
     let facts = h.host_facts();
     hardware_check(&o, &facts, h.now(), rep)?;
     let host = host_of(&facts, &st.install_id);
     if dry {
         return would(&o, &st, &host, h.now(), rep);
     }
-    let before = h.target_room();
+
+    let room_before = h.target_room();
     let m = machine.as_ref();
     if let Some(m) = m {
-        match m.remove_unfinished() {
-            Ok(0) => {}
-            Ok(n) => rep.say(&format!(
-                "removed {n} file(s) a failed backup left half written"
-            )),
-            Err(e) => rep.say(&format!("half-written files stay: {e}")),
-        }
+        remove_unfinished(m, rep);
     }
     // As a run reads back: never this machine's copies.
     let cache = o.r.use_cache(Cache::None);
     let snaps = owed_read(&o, &st, rep);
     o.r.use_cache(cache);
     let snaps = snaps?;
-    let none = "no snapshot was dropped";
-    let mut said = vec![least(&o, m, &snaps, &host, false, none)?];
+
+    let first = least(&o, m, &snaps, &host, false, "no snapshot was dropped")?;
+    let mut said = vec![first];
     let keep = &st.config.keep;
     let sel = forget::select(&snaps, &host, None, keep, h.now());
     if sel.forget.is_empty() {
@@ -87,37 +85,61 @@ pub fn prune(h: &mut dyn Host, dry: bool, rep: &mut Report) -> Result<(), Stop> 
         ));
     } else {
         let dropped = drop_old(h, &o, m, &snaps, &host, &sel, rep);
+        // Also when that failed: some may be gone by then.
         if let Some(m) = m {
-            let listed = o.r.snapshots().map_err(|e| e.to_string());
-            if let Err(e) = listed.and_then(|s| m.write_backups_txt(&s)) {
-                rep.say(&format!("backups.txt not written: {e}"));
-            }
+            list_backups(&o, m, rep);
         }
         said.push(dropped?);
     }
+
     if let Some(e) = h.sync_target() {
-        return Err(failed(
-            "sync_failed",
-            format!("{e}: what was dropped and freed may not be so on it"),
-        ));
+        let text = format!("{e}: what was dropped and freed may not be so on it");
+        return Err(failed("sync_failed", text));
     }
     if let Err(e) = forget::record_prune(&st.dir, &o.repository_id, h.now()) {
         rep.say(&format!(
             "the state's pruned couldn't be written ({e}): the next run may prune again"
         ));
     }
-    let won = if o.fs_uuid.is_none() {
-        marked(&said)
-    } else if let (Some(b), Some(a)) = (before, h.target_room()) {
-        format!(
-            "freed {}: {a} on the backup drive",
-            human(a.free.saturating_sub(b.free))
-        )
+    let done = if o.fs_uuid.is_some() {
+        freed(room_before, h.target_room())
     } else {
-        "freed what no snapshot uses".into()
+        marked(&said)
     };
-    rep.say(&format!("{won}; {}", more(&snaps, &host, &st, h.now())));
+    rep.say(&format!("{done}; {}", more(&snaps, &host, &st, h.now())));
     Ok(())
+}
+
+/// What failed backups left half written in M's repository removed, said;
+/// a failure is only said.
+fn remove_unfinished(m: &Machine, rep: &mut Report) {
+    match m.remove_unfinished() {
+        Ok(0) => {}
+        Ok(n) => rep.say(&format!(
+            "removed {n} file(s) a failed backup left half written"
+        )),
+        Err(e) => rep.say(&format!("half-written files stay: {e}")),
+    }
+}
+
+/// M's backups.txt written from O's snapshots now; a failure is only said.
+fn list_backups(o: &Opened, m: &Machine, rep: &mut Report) {
+    let snaps = o.r.snapshots().map_err(|e| e.to_string());
+    if let Err(e) = snaps.and_then(|s| m.write_backups_txt(&s)) {
+        rep.say(&format!("backups.txt not written: {e}"));
+    }
+}
+
+/// What was won on a local drive that had the room BEFORE and has AFTER now
+/// (None: it can't be told).
+fn freed(before: Option<TargetRoom>, after: Option<TargetRoom>) -> String {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            let won = human(after.free.saturating_sub(before.free));
+            format!("freed {won}: {after} on the backup drive")
+        }
+        _ => "freed what no snapshot uses".into(),
+    }
 }
 
 /// A read owed done (its tag, once off, gives its snapshot a new ID), and

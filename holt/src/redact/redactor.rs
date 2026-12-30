@@ -9,6 +9,7 @@ use super::scrub::{
 use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
+use crate::load::plan::text_repo_redacted;
 
 /// Rewrites JSON and text with the pseudonyms that a `Sealer` chose for what a
 /// `Collector` learned.
@@ -108,115 +109,115 @@ impl Redactor {
     /// `s` with every identifier replaced.
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn text(&self, s: &str) -> String {
-        self.text_with(s, true, false)
+        self.text_as(s, false, Values::Text)
     }
 
-    /// `text` of S, which load made of the original dump; REDACTED is what it
-    /// made of the redacted copy.  A name that `text` replaces only where a
-    /// key or a prefix says what it is (a short one, or a word the dump uses
-    /// for itself) is replaced in S as a word too.  Where REDACTED has the
-    /// word, load says it of itself, and only what load writes before a serial
-    /// and a hostname tells the name from it.
+    /// `text` of `s`, which load made of the original dump; `redacted` is what
+    /// it made of the redacted copy.
+    ///
+    /// `text` replaces some names (short ones, and words the dump uses for
+    /// itself) only where a key or a prefix says what they are. Here they are
+    /// replaced as words too. But if `redacted` has the word, load says it of
+    /// itself, and only what load writes before a serial and a hostname tells
+    /// the name from it.
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn text_beside(&self, s: &str, redacted: &str) -> String {
+        // autorewritten
         let mut out = self.text(s);
         let mut names: Vec<_> = self.whole_subs.iter().collect();
-        names.sort_by_key(|(_, from, _)| std::cmp::Reverse(from.len()));
-        for (kind, from, to) in names {
+        // The longest first: another name may be a part of it.
+        names.sort_by_key(|(_, name, _)| Reverse(name.len()));
+        for (kind, name, to) in names {
             let before = match kind {
-                _ if !contains_word(redacted, from) => "",
+                _ if !contains_word(redacted, name) => "",
                 Kind::Serial => "serial ",
                 Kind::Hostname => "# Source: ",
                 _ => continue,
             };
-            let (from, to) = (format!("{before}{from}"), format!("{before}{to}"));
-            let mut done = String::with_capacity(out.len());
-            let mut at = 0;
-            for (i, _) in out.match_indices(from.as_str()) {
-                if i >= at && Edge::Word.fits(out.as_bytes(), i, from.len()) {
-                    done += &out[at..i];
-                    done += &to;
-                    at = i + from.len();
-                }
-            }
-            out = done + &out[at..];
+            out = replace_words(&out, &format!("{before}{name}"), &format!("{before}{to}"));
         }
         out
     }
 
-    /// An object key (the topology's are text; EFI variables' hold GUIDs).
-    /// Names that are words the dump uses as keys ("data") have no word
-    /// substitution, so "`data_offset`" stays.
-    /// A string to strip is left out of keys (`Sub::in_keys`).
+    /// An object's key redacted: the topology's are text, and EFI variables'
+    /// hold GUIDs. A name that is a word the dump uses as a key ("data") has no
+    /// word sub, so "`data_offset`" stays; a string to strip can be such a word
+    /// too, and `Sub::in_keys` keeps it out of here.
     fn key(&self, s: &str) -> String {
-        self.text_with(s, true, true)
+        self.text_as(s, true, Values::Text)
     }
 
-    fn text_with(&self, s: &str, words: bool, key: bool) -> String {
-        self.text_as(s, words, key, Values::Text)
-    }
-
-    /// `text_with`, a password's value ended as MODE says.
-    fn text_as(&self, s: &str, words: bool, key: bool, mode: Values) -> String {
-        let s = &scrub_recovery_keys(s);
-        // Nor a network mount's options, nor a password (pass=, secret=
-        // and the like), nor a URL's password, --no-redact or not
-        // (RustAudit1 HD1-01, audit r2bugreport-3, P-7): load's rule.
-        let s = &scrub_secrets_as(s, mode);
+    /// `s` with every secret hidden and every identifier replaced. `key`: `s`
+    /// is an object's key. `mode` says where a password's value ends.
+    fn text_as(&self, s: &str, key: bool, mode: Values) -> String {
+        // autorewritten
+        // Secrets are hidden by load's rules, --no-redact or not: recovery
+        // keys, a network mount's options, passwords (pass=, secret= and the
+        // like) and a URL's password (RustAudit1 HD1-01, audit r2bugreport-3,
+        // P-7).
+        let s = scrub_recovery_keys(s);
+        let s = scrub_secrets_as(&s, mode);
         let b = s.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(b.len());
-        let mut i = 0;
-        'outer: while i < b.len() {
-            if let Some(cands) = self.by_first.get(&b[i]) {
-                for &k in cands {
-                    let sub = &self.subs[k];
-                    let f = sub.from.as_bytes();
-                    if b[i..].starts_with(f)
-                        && (words || sub.edge != Edge::Word)
-                        && (sub.in_keys || !key)
-                        && sub.edge.fits(b, i, f.len())
-                    {
-                        out.extend_from_slice(sub.to.as_bytes());
-                        i += f.len();
-                        continue 'outer;
-                    }
-                }
-            }
-            out.push(b[i]);
-            i += 1;
-        }
-        let out = String::from_utf8(out)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        // Nor a repository URL's password, --no-redact or not (ext-audit
-        // 006): after the substitutions, so a repository learned whole as
-        // a secret still gets its pseudonym.
-        match crate::load::plan::text_repo_redacted(&out) {
-            std::borrow::Cow::Borrowed(_) => out,
-            std::borrow::Cow::Owned(r) => r,
-        }
+        let out = replace_hits(&s, |i| {
+            let candidates = self.by_first.get(&b[i])?;
+            let sub = candidates.iter().map(|&n| &self.subs[n]).find(|sub| {
+                b[i..].starts_with(sub.from.as_bytes())
+                    && (sub.in_keys || !key)
+                    && sub.edge.fits(b, i, sub.from.len())
+            })?;
+            Some((&sub.from, &sub.to))
+        });
+        // A repository URL's password once more (ext-audit 006): what the
+        // replacements put in can make one.
+        text_repo_redacted(&out).into_owned()
     }
 
     /// Pseudonyms back to the originals: for checking, never for the bundle.
     pub fn unredact(&self, s: &str) -> String {
         let b = s.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(b.len());
-        let mut i = 0;
-        'outer: while i < b.len() {
-            if let Some(cands) = self.back_first.get(&b[i]) {
-                for &k in cands {
-                    let (to, from) = &self.back[k];
-                    if b[i..].starts_with(to.as_bytes()) {
-                        out.extend_from_slice(from.as_bytes());
-                        i += to.len();
-                        continue 'outer;
-                    }
-                }
-            }
-            out.push(b[i]);
+        replace_hits(s, |i| {
+            let candidates = self.back_first.get(&b[i])?;
+            let mut known = candidates.iter().map(|&n| &self.back[n]);
+            let (to, from) = known.find(|(to, _)| b[i..].starts_with(to.as_bytes()))?;
+            Some((to, from))
+        })
+    }
+}
+
+/// `s` with every hit replaced, from left to right. `hit` gets a byte's index,
+/// and gives the text it found there and what takes its place. What came in is
+/// not looked at again.
+fn replace_hits<'a>(s: &str, hit: impl Fn(usize) -> Option<(&'a str, &'a str)>) -> String {
+    // autorewritten
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    let mut i = 0;
+    while i < s.len() {
+        if let Some((from, to)) = hit(i) {
+            out += &s[copied..i];
+            out += to;
+            i += from.len();
+            copied = i;
+        } else {
             i += 1;
         }
-        String::from_utf8_lossy(&out).into_owned()
     }
+    out + &s[copied..]
+}
+
+/// `s` with `to` for each `from` that is a word of its own.
+fn replace_words(s: &str, from: &str, to: &str) -> String {
+    // autorewritten
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    for (i, _) in s.match_indices(from) {
+        if Edge::Word.fits(s.as_bytes(), i, from.len()) {
+            out += &s[copied..i];
+            out += to;
+            copied = i + from.len();
+        }
+    }
+    out + &s[copied..]
 }
 
 impl Redactor {
@@ -363,7 +364,7 @@ impl Redactor {
             .and_then(|ts| ts.iter().find(|(k, _)| kind_key(*k, key)))
         {
             Some((_, t)) => Value::Str(t.clone()),
-            None => Value::Str(self.text_as(s, true, false, mode)),
+            None => Value::Str(self.text_as(s, false, mode)),
         }
     }
 

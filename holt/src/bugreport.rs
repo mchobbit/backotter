@@ -17,16 +17,18 @@ use crate::redact::{Collector, Redactor};
 use crate::sys::{FakeRunner, Sys};
 use std::process::ExitCode;
 
-/// Where issues go: in the help, its last line and the report hint
-/// (main.rs) alike.
+/// Where issues go: in the help, the last line of `main` and load's hint at
+/// this command (main.rs) alike.
 pub const ISSUES: &str = "https://github.com/mchobbit/backotter/issues";
 
-/// Where `load` records its last run, for this command to find.
+/// The file in `RUN_DIR` where `load` records its last run, for this command
+/// to find.
 pub const LAST_RUN: &str = "last-load.json";
 
-/// Lines kept from each log.
+/// Lines kept from the end of each log and each file given.
 const LOG_LINES: usize = 3000;
 
+/// What `--help` prints.
 pub const USAGE: &str =
     "Usage: bko-holt report-bug [--output FILE] [--stderr FILE]... [--attach FILE]...
                           [--strip-file FILE]... [--no-redact] [-- LOAD-ARGUMENTS...]
@@ -92,16 +94,23 @@ the report has the flags' names and the .json layout only.
 Exit status: 0 written, 1 it couldn't be written, 2 bad arguments.
 ";
 
+/// What the command line asks for.
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
+    /// --output FILE: where the report goes (None: a new name with the date
+    /// in it, here).
     pub output: Option<String>,
+    /// --stderr FILE: saved error output.
     pub stderr: Vec<String>,
     /// --attach FILE: bko-rescue's files (its events, the last plan and
     /// status documents, its log), included as --stderr's are.
     pub attach: Vec<String>,
     /// --strip-file FILE: strings, one a line, to strip wherever they are.
     pub strip_files: Vec<String>,
+    /// --no-redact: identifiers stay as they are.
     pub no_redact: bool,
+    /// What follows `--`: the arguments of the load run to report, instead of
+    /// the last one's.
     pub load_args: Option<Vec<String>>,
     /// For tests: read the system from this tree, running no commands.
     pub sysroot: Option<String>,
@@ -118,29 +127,36 @@ pub const VALUE_FLAGS: &[&str] = &[
     "--sysroot",
 ];
 
+/// The command line ARGS, or None when it asks for the help.
+///
+/// # Errors
+///
+/// The first argument that isn't one of report-bug's, or a flag whose value
+/// is missing, in words for the user.
 pub fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
-    let mut a = Args::default();
-    let mut it = args.iter();
-    while let Some(x) = it.next() {
+    // autorewritten
+    let mut parsed = Args::default();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
         let mut value = |flag: &str| {
             debug_assert!(
                 VALUE_FLAGS.contains(&flag),
                 "{flag} takes a value: add it to VALUE_FLAGS"
             );
-            it.next()
+            rest.next()
                 .cloned()
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
-        match x.as_str() {
+        match arg.as_str() {
             "-h" | "--help" => return Ok(None),
-            "--output" | "-o" => a.output = Some(value(x)?),
-            "--stderr" => a.stderr.push(value(x)?),
-            "--attach" => a.attach.push(value(x)?),
-            "--strip-file" => a.strip_files.push(value(x)?),
-            "--no-redact" => a.no_redact = true,
-            "--sysroot" => a.sysroot = Some(value(x)?),
+            "--output" | "-o" => parsed.output = Some(value(arg)?),
+            "--stderr" => parsed.stderr.push(value(arg)?),
+            "--attach" => parsed.attach.push(value(arg)?),
+            "--strip-file" => parsed.strip_files.push(value(arg)?),
+            "--no-redact" => parsed.no_redact = true,
+            "--sysroot" => parsed.sysroot = Some(value(arg)?),
             "--" => {
-                a.load_args = Some(it.cloned().collect());
+                parsed.load_args = Some(rest.cloned().collect());
                 break;
             }
             other => {
@@ -150,100 +166,103 @@ pub fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
             }
         }
     }
-    Ok(Some(a))
+    Ok(Some(parsed))
 }
 
+/// `bko-holt report-bug ARGS`: writes the report, says on standard output
+/// what was redacted and where the file is, and on standard error what went
+/// wrong.
 pub fn main(args: &[String]) -> ExitCode {
-    // The report is text for people: --json is refused, as a document
-    // (holt-json.md, "Commands and flags"); beside --help, the help.
+    // autorewritten
     if let Some(flag) = load::jsonout::find_json_flag(args, VALUE_FLAGS) {
-        if load::jsonout::asks_for_help(args, VALUE_FLAGS) {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        let line = format!(
-            "bko-holt report-bug: {flag}: the report is text for people; run it without --json"
-        );
-        load::jsonout::write_stdout(&load::jsonout::error_doc(
-            2,
-            load::jsonout::ErrorCode::JsonNotHere,
-            &line,
-        ));
-        eprintln!("{line}");
-        return ExitCode::from(2);
+        return answer_json_flag(args, flag);
     }
     let a = match parse_args(args) {
         Ok(Some(a)) => a,
-        Ok(None) => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => {
-            eprintln!("bko-holt report-bug: {e}\n\n{USAGE}");
-            return ExitCode::from(2);
-        }
+        Ok(None) => return print_help(),
+        Err(e) => return end_saying(2, &format!("{e}\n\n{USAGE}")),
     };
     let sys = match &a.sysroot {
         Some(d) if !std::path::Path::new(d).is_dir() => {
-            eprintln!("bko-holt report-bug: --sysroot {d}: not a directory");
-            return ExitCode::from(2);
+            return end_saying(2, &format!("--sysroot {d}: not a directory"));
         }
         Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
         None => Sys::host().without_sizes(),
     };
     let now = crate::timestamp();
-    let path = a.output.clone().unwrap_or_else(|| {
-        format!(
-            "bko-report-{}.txt",
-            now.replace(['-', ':'], "")
-                .replace('T', "-")
-                .trim_end_matches('Z')
-        )
-    });
+    let path = a.output.clone().unwrap_or_else(|| dated_name(&now));
     // A dry run writes only a new file, so a device (or anything else that
     // is there) can't be written over.
     let new_only = load::jsonout::no_commit().is_some();
-    if new_only && std::fs::symlink_metadata(&path).is_ok() {
-        eprintln!("{}", load::jsonout::exists_refusal("report-bug", &path));
-        return ExitCode::from(2);
+    if new_only {
+        if std::fs::symlink_metadata(&path).is_ok() {
+            eprintln!("{}", load::jsonout::exists_refusal("report-bug", &path));
+            return ExitCode::from(2);
+        }
+    } else if let Some(why) = known_refusal(&path) {
+        return end_saying(1, &format!("{path}: {why}"));
     }
-    // A link to a regular file is refused before the report is built (and
-    // again as it is written, `write_report`).
-    if !new_only && link_to_file(&path) {
-        eprintln!("bko-holt report-bug: {path}: {}", link_refusal());
-        return ExitCode::from(1);
-    }
-    // So is a regular file with other hard links (asked again of the
-    // descriptor, `write_report`).
-    if !new_only
-        && std::fs::symlink_metadata(&path).is_ok_and(|l| {
-            use std::os::unix::fs::MetadataExt;
-            l.is_file() && l.nlink() > 1
-        })
-    {
-        eprintln!(
-            "bko-holt report-bug: {path}: {}",
-            crate::snapcore::HARD_LINKED
-        );
-        return ExitCode::from(1);
-    }
-    let b = build(&sys, &a, &now);
+    let report = build(&sys, &a, &now);
     // 0600, and under sudo the invoking user's: they can attach it, no one
     // else can read it (a --no-redact one holds what redaction would hide).
-    if let Err(e) = write_report(&path, &b.text, new_only) {
-        eprintln!("bko-holt report-bug: {path}: {e}");
-        return ExitCode::from(1);
+    if let Err(e) = write_report(&path, &report.text, new_only) {
+        return end_saying(1, &format!("{path}: {e}"));
     }
-    for n in &b.notes {
-        eprintln!("bko-holt report-bug: {n}");
+    for note in &report.notes {
+        eprintln!("bko-holt report-bug: {note}");
     }
-    print!("{}", b.terminal);
-    let shown = std::fs::canonicalize(&path)
-        .map(|p| p.display().to_string())
-        .unwrap_or(path);
-    println!("\nWrote {shown} ({} KiB).", b.text.len().div_ceil(1024));
+    print!("{}", report.terminal);
+    let shown = std::fs::canonicalize(&path).map_or(path, |p| p.display().to_string());
+    let kib = report.text.len().div_ceil(1024);
+    println!("\nWrote {shown} ({kib} KiB).");
     println!("Read it, then attach it to a new issue at {ISSUES}");
     ExitCode::SUCCESS
+}
+
+/// The help on standard output, which is a success.
+fn print_help() -> ExitCode {
+    print!("{USAGE}");
+    ExitCode::SUCCESS
+}
+
+/// WHY on standard error, after the command's name; the exit status is STATUS.
+fn end_saying(status: u8, why: &str) -> ExitCode {
+    eprintln!("bko-holt report-bug: {why}");
+    ExitCode::from(status)
+}
+
+/// ARGS with FLAG, a `--json`, in them: the help when they ask for it too, else
+/// a refusal, as a document as well (holt-json.md, "Commands and flags"), as
+/// the report is text for people.
+fn answer_json_flag(args: &[String], flag: &str) -> ExitCode {
+    use load::jsonout::{ErrorCode, asks_for_help, error_doc, write_stdout};
+    if asks_for_help(args, VALUE_FLAGS) {
+        return print_help();
+    }
+    let why = format!("{flag}: the report is text for people; run it without --json");
+    let line = format!("bko-holt report-bug: {why}");
+    write_stdout(&error_doc(2, ErrorCode::JsonNotHere, &line));
+    end_saying(2, &why)
+}
+
+/// The report's name when none is given, made at NOW (`2026-11-07T03:42:00Z`):
+/// `bko-report-20261107-034200.txt`.
+fn dated_name(now: &str) -> String {
+    let digits = now.replace(['-', ':'], "").replace('T', "-");
+    format!("bko-report-{}.txt", digits.trim_end_matches('Z'))
+}
+
+/// Why `write_report` would refuse the file at PATH, as far as a look at it
+/// tells: said before the report is built, not after.  `write_report` looks
+/// again, and at the descriptor it opened.
+fn known_refusal(path: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if link_to_file(path) {
+        return Some(link_refusal().to_string());
+    }
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|file| file.is_file() && file.nlink() > 1)
+        .then(|| crate::snapcore::HARD_LINKED.to_string())
 }
 
 /// The report, and what to print on the terminal.

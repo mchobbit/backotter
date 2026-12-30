@@ -36,7 +36,7 @@
 
 use super::unflag::{Flags, Kernel, RESTRICTING, letters, show};
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, FileType};
 use std::io::{self, BufRead};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -191,16 +191,16 @@ fn set_unflagged(p: &Path, at: Atime, refused: &io::Error, sys: &mut impl Sys) -
     [set, flagged].into_iter().filter_map(Result::err).collect()
 }
 
-/// The kernel's calls: lstat, utimensat, and the inode flags' ioctls on
-/// the path opened (only once lstat says it's a regular file or
-/// directory, and only if what was opened is still one).
+/// The kernel's calls: lstat, utimensat, and the inode flags' ioctls, which
+/// take an open file.
 pub struct Real;
 
 impl Real {
+    /// Opens the regular file or directory that lstat found at P, if what is
+    /// there now still is one.
     fn open(p: &Path) -> io::Result<File> {
         let f = File::open(p)?;
-        let ft = f.metadata()?.file_type();
-        if ft.is_file() || ft.is_dir() {
+        if can_have_flags(f.metadata()?.file_type()) {
             Ok(f)
         } else {
             Err(io::Error::other("changed while it was put back"))
@@ -208,32 +208,9 @@ impl Real {
     }
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-mod sys {
-    use std::os::raw::{c_char, c_int, c_long};
-
-    /// `struct timespec` on 64-bit Linux, glibc's and musl's: `time_t` and
-    /// the nanoseconds both a long.
-    #[repr(C)]
-    pub(super) struct Timespec {
-        pub(super) tv_sec: i64,
-        pub(super) tv_nsec: c_long,
-    }
-
-    pub(super) const AT_FDCWD: c_int = -100;
-    pub(super) const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
-    pub(super) const UTIME_OMIT: c_long = (1 << 30) - 2;
-
-    // SAFETY: utimensat(2)'s prototype in every Linux libc; on a 64-bit
-    // architecture its timespec is Timespec's layout.
-    unsafe extern "C" {
-        pub(super) fn utimensat(
-            dirfd: c_int,
-            path: *const c_char,
-            times: *const Timespec,
-            flags: c_int,
-        ) -> c_int;
-    }
+/// Whether what is of type FT can have inode flags.
+fn can_have_flags(ft: FileType) -> bool {
+    ft.is_file() || ft.is_dir()
 }
 
 impl Sys for Real {
@@ -241,49 +218,15 @@ impl Sys for Real {
         let ft = std::fs::symlink_metadata(p).ok()?.file_type();
         Some(if ft.is_symlink() {
             Kind::Symlink
-        } else if ft.is_file() || ft.is_dir() {
+        } else if can_have_flags(ft) {
             Kind::FileOrDir
         } else {
             Kind::Special
         })
     }
 
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     fn set_atime(&mut self, p: &Path, t: Atime) -> io::Result<()> {
-        let c = std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| io::Error::from_raw_os_error(22))?;
-        let times = [
-            sys::Timespec {
-                tv_sec: t.sec,
-                tv_nsec: std::os::raw::c_long::from(t.nsec),
-            },
-            sys::Timespec {
-                tv_sec: 0,
-                tv_nsec: sys::UTIME_OMIT,
-            },
-        ];
-        // SAFETY: c is a NUL-ended path and times two timespecs, both
-        // living for the call, which only reads them.
-        let rc = unsafe {
-            sys::utimensat(
-                sys::AT_FDCWD,
-                c.as_ptr(),
-                times.as_ptr(),
-                sys::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    }
-
-    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-    fn set_atime(&mut self, _p: &Path, _t: Atime) -> io::Result<()> {
-        Err(io::Error::other(
-            "atimes are put back only on Linux, on a 64-bit architecture",
-        ))
+        utimens::set_atime(p, t)
     }
 
     fn flags(&mut self, p: &Path) -> io::Result<Option<u32>> {
@@ -292,6 +235,79 @@ impl Sys for Real {
 
     fn set_flags(&mut self, p: &Path, flags: u32) -> io::Result<()> {
         Kernel.set(&Self::open(p)?, flags)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod utimens {
+    use super::Atime;
+    use std::ffi::CString;
+    use std::io;
+    use std::os::raw::{c_char, c_int, c_long};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// `struct timespec` on 64-bit Linux, glibc's and musl's: `time_t` and
+    /// the nanoseconds are both a long.
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: c_long,
+    }
+
+    const AT_FDCWD: c_int = -100;
+    const AT_SYMLINK_NOFOLLOW: c_int = 0x100;
+    /// As a `tv_nsec`: leave this time as it is.
+    const UTIME_OMIT: c_long = (1 << 30) - 2;
+    const EINVAL: i32 = 22;
+
+    // SAFETY: utimensat(2)'s prototype in every Linux libc; on a 64-bit
+    // architecture its timespec has Timespec's layout.
+    unsafe extern "C" {
+        fn utimensat(
+            dirfd: c_int,
+            path: *const c_char,
+            times: *const Timespec,
+            flags: c_int,
+        ) -> c_int;
+    }
+
+    /// `Sys::set_atime`.
+    pub(super) fn set_atime(p: &Path, t: Atime) -> io::Result<()> {
+        // autorewritten
+        let path = CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
+        let atime = Timespec {
+            tv_sec: t.sec,
+            tv_nsec: t.nsec.into(),
+        };
+        let mtime = Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        };
+        let times = [atime, mtime];
+        // SAFETY: path is NUL-ended and times is the two timespecs it takes;
+        // both outlive the call, which only reads them.
+        let rc = unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), AT_SYMLINK_NOFOLLOW) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+mod utimens {
+    use super::Atime;
+    use std::io;
+    use std::path::Path;
+
+    /// `Sys::set_atime`, where utimensat isn't declared: always an error.
+    pub(super) fn set_atime(_: &Path, _: Atime) -> io::Result<()> {
+        Err(io::Error::other(
+            "atimes are put back only on Linux, on a 64-bit architecture",
+        ))
     }
 }
 

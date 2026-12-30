@@ -100,19 +100,25 @@ fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
         .ok_or_else(|| format!("{} isn't installed (dosfstools)", names.join(" or ")))
 }
 
-/// The marker on the ISO 9660 mounted at ISO; None when it has no such file.
+/// The marker on the ISO 9660 mounted at ISO; None when it can't be looked
+/// at, whatever the error: as a rule there is no such file.
 fn read_marker(iso: &Path) -> Result<Option<String>, String> {
-    let p = iso.join(MARKER);
-    match std::fs::metadata(&p) {
-        Err(_) => Ok(None),
-        Ok(m) if m.len() > SMALL_MAX => Err(format!("/{MARKER} is {} bytes", m.len())),
-        Ok(_) => std::fs::read_to_string(&p)
-            .map(Some)
-            .map_err(|e| format!("/{MARKER}: {e}")),
+    // autorewritten
+    let path = iso.join(MARKER);
+    let Ok(md) = std::fs::metadata(&path) else {
+        return Ok(None);
+    };
+    if md.len() > SMALL_MAX {
+        return Err(format!("/{MARKER} is {} bytes", md.len()));
     }
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|e| format!("/{MARKER}: {e}"))
 }
 
-/// A device number as sysfs writes it (`M:N`), from Linux's `dev_t`.
+/// A device number as sysfs writes it (`M:N`), from Linux's `dev_t`: the
+/// low 12 bits of M from bit 8 on, the low 8 of N from bit 0 on, and the
+/// rest of each higher up.
 fn devno_text(d: u64) -> String {
     let major = ((d >> 8) & 0xfff) | ((d >> 32) & !0xfff);
     let minor = (d & 0xff) | ((d >> 12) & !0xff);
@@ -121,31 +127,33 @@ fn devno_text(d: u64) -> String {
 
 /// Whether MD is a block device's, with the number DEVNO (`M:N`).
 fn same_device(md: &std::fs::Metadata, devno: &str) -> Result<(), String> {
+    // autorewritten
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     if !md.file_type().is_block_device() {
         return Err("isn't a block device".into());
     }
     let now = devno_text(md.rdev());
-    if now != devno {
-        return Err(format!("is now the device {now}, not {devno}"));
+    if now == devno {
+        Ok(())
+    } else {
+        Err(format!("is now the device {now}, not {devno}"))
     }
-    Ok(())
 }
 
-/// DEV opened exclusively and closed again.
+/// Whether nothing else has DEV: opened exclusively and closed again.
 fn open_alone(dev: &str) -> Result<(), String> {
+    // autorewritten
     use std::os::unix::fs::OpenOptionsExt as _;
     // Linux's O_EXCL on a block device: fails (EBUSY) while a mount or
     // a holder has it, whichever namespace mounted it.
     const O_EXCL: i32 = 0o200;
-    const EBUSY: i32 = 16;
-    match std::fs::OpenOptions::new()
+    let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_EXCL)
-        .open(dev)
-    {
+        .open(dev);
+    match opened {
         Ok(_) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(EBUSY) => Err(
+        Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => Err(
             "is in use: mounted or held, maybe by the desktop or another program's namespace"
                 .into(),
         ),

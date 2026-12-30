@@ -1,14 +1,16 @@
-//! The dump's `storage.backup_sources`, read strictly, and the ones on the
-//! recorded disks chosen for the tree (docs/design/bko-backup.md, Run step
-//! 8): each source the running system mounts is bound from its live mount
-//! point; one it doesn't mount (`from` null: an inactive ZFS boot
-//! environment, an ESP nothing mounts) is mounted read-only as its hint
-//! says.  A source with neither is refused by name (`unhinted_check`, as
-//! bs1-backup's), and so is a raw partition or volume (a system refused in
-//! v1 has them).  Sources that aren't on the recorded disks (a network file
-//! system, a data pool on another disk) aren't in the tree: the dump made
-//! with `--only-disk` keeps every one whose device it can't place, and
-//! `others.rs` judges those disks.
+//! The dump's `storage.backup_sources`, read strictly, and which of them make
+//! the tree (docs/design/bko-backup.md, Run step 8):
+//!
+//! - One the running system mounts is bound from its live mount point.
+//! - One it doesn't mount (`from` null: an inactive ZFS boot environment, an
+//!   ESP nothing mounts) is mounted read-only as its hint says.
+//! - One with neither is refused by name (`unhinted_check`, as
+//!   bs1-backup's), and so is a raw partition or volume (a system refused in
+//!   v1 has them).
+//! - One that isn't on the recorded disks (a network file system, a data
+//!   pool on another disk) isn't in the tree. The dump made with
+//!   `--only-disk` keeps every source whose device it can't place;
+//!   `others.rs` judges those disks.
 
 use super::{Entry, Hint, Origin, Refusals, components, path_ok};
 use bko_holt::json::Value;
@@ -20,6 +22,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub path: String,
+    /// Where the running system mounts it; None: it doesn't.
     pub from: Option<String>,
     /// The kernel name of its device, where the dump placed it on a
     /// device it describes (so on a recorded disk).
@@ -31,71 +34,70 @@ pub struct Source {
     pub hint: Option<Hint>,
 }
 
-/// The `bko-holt` subcommands a hint's command may name, run with the
-/// bundle's bko-holt: both mount read-only and write nothing to the device.
-pub const HINT_COMMANDS: &[&str] = &["ro-mount", "xfs-mount"];
-
-/// The layout's `storage.backup_sources`.
+/// The layout's `storage.backup_sources`, in its order.
 ///
 /// # Errors
 ///
-/// The list is missing or an entry isn't one this bko-backup can follow.
+/// The list is missing, an entry isn't one this bko-backup can follow, or
+/// two have the same path.
 pub fn parse(layout: &Value) -> Result<Vec<Source>, String> {
-    let Some(list) = layout
+    // autorewritten
+    let list = layout
         .at(&["storage", "backup_sources"])
         .and_then(Value::as_array)
-    else {
-        return Err("the dump has no storage.backup_sources".into());
-    };
-    let mut out = Vec::new();
+        .ok_or("the dump has no storage.backup_sources")?;
     let mut seen = BTreeSet::new();
-    for (i, s) in list.iter().enumerate() {
-        let src = one(s).map_err(|e| format!("storage.backup_sources[{i}]: {e}"))?;
-        if !seen.insert(src.path.clone()) {
-            return Err(format!(
-                "storage.backup_sources: {} is there twice",
-                src.path
-            ));
+    let mut sources = Vec::with_capacity(list.len());
+    for (i, entry) in list.iter().enumerate() {
+        let source = one(entry).map_err(|e| format!("storage.backup_sources[{i}]: {e}"))?;
+        if !seen.insert(source.path.clone()) {
+            let path = source.path;
+            return Err(format!("storage.backup_sources: {path} is there twice"));
         }
-        out.push(src);
+        sources.push(source);
     }
-    Ok(out)
+    Ok(sources)
 }
 
-fn text(v: &Value, k: &str) -> Result<String, String> {
-    match v.get(k) {
+/// V's string KEY, which must be there: not empty, and with no NUL, which no
+/// path or argument can hold.
+fn text(v: &Value, key: &str) -> Result<String, String> {
+    match v.get(key) {
+        None => Err(format!("no {key}")),
         Some(Value::Str(s)) if !s.is_empty() && !s.contains('\0') => Ok(s.clone()),
-        Some(_) => Err(format!("{k} isn't a string of one or more characters")),
-        None => Err(format!("no {k}")),
+        Some(_) => Err(format!("{key} isn't a string of one or more characters")),
     }
 }
 
-fn maybe_text(v: &Value, k: &str) -> Result<Option<String>, String> {
-    match v.get(k) {
+/// `text`, or None where V has no KEY, or a null.
+fn maybe_text(v: &Value, key: &str) -> Result<Option<String>, String> {
+    match v.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(_) => text(v, k).map(Some),
+        Some(_) => text(v, key).map(Some),
     }
 }
 
-fn one(s: &Value) -> Result<Source, String> {
-    let path = text(s, "path")?;
+/// One ENTRY of the list.
+fn one(entry: &Value) -> Result<Source, String> {
+    // autorewritten
+    let path = text(entry, "path")?;
     if !path_ok(&path) {
         return Err(format!("path {path:?} isn't a plain absolute path"));
     }
-    let from = maybe_text(s, "from")?;
-    if let Some(f) = &from {
-        if !path_ok(f) {
-            return Err(format!("{path}: from {f:?} isn't a plain absolute path"));
-        }
+    let from = maybe_text(entry, "from")?;
+    if let Some(from) = &from
+        && !path_ok(from)
+    {
+        return Err(format!("{path}: from {from:?} isn't a plain absolute path"));
     }
-    let device = maybe_text(s, "device")?;
-    if device.as_deref().is_some_and(|d| d.contains('/')) {
+    let device = maybe_text(entry, "device")?;
+    if device.as_ref().is_some_and(|d| d.contains('/')) {
         return Err(format!("{path}: device {device:?} isn't a kernel name"));
     }
-    let fstype = text(s, "fstype")?;
-    let source = text(s, "source")?;
-    let subvol = maybe_text(s, "subvol")?;
-    let hint = match s.get("mount") {
+    let fstype = text(entry, "fstype")?;
+    let source = text(entry, "source")?;
+    let subvol = maybe_text(entry, "subvol")?;
+    let hint = match entry.get("mount") {
         None | Some(Value::Null) => None,
         Some(m) => Some(hint(m).map_err(|e| format!("{path}: its mount hint: {e}"))?),
     };
@@ -109,6 +111,10 @@ fn one(s: &Value) -> Result<Source, String> {
         hint,
     })
 }
+
+/// The `bko-holt` subcommands a hint's command may name, run with the
+/// bundle's bko-holt: both mount read-only and write nothing to the device.
+pub const HINT_COMMANDS: &[&str] = &["ro-mount", "xfs-mount"];
 
 /// A word a hint gives `mount` or bko-holt: nothing an option parser
 /// could take for an option, no white space or control character.

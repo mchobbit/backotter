@@ -322,25 +322,17 @@ pub fn close(h: &dyn Host, state_path: &str) -> (u8, Value) {
 /// Text mode's lines for DOC (standard output) and a refusal's
 /// (standard error).
 fn text_of(doc: &Value) -> (String, String) {
+    // autorewritten
     let mut out = String::new();
     let mut err = String::new();
+    let list = |k: &str| doc.get_arr(k).map(Vec::as_slice).unwrap_or_default();
     let action = doc.get_str("action").unwrap_or("");
-    for r in doc
-        .get_arr("refused")
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let _ = writeln!(
-            err,
-            "bko-holt source {action}: {}",
-            r.get_str("text").unwrap_or("")
-        );
+    let ok = doc.get_bool("ok") == Some(true);
+    for r in list("refused") {
+        let text = r.get_str("text").unwrap_or("");
+        let _ = writeln!(err, "bko-holt source {action}: {text}");
     }
-    for p in doc
-        .get_arr("close_problems")
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for p in list("close_problems") {
         let _ = writeln!(
             err,
             "bko-holt source {action}: couldn't undo `{}`: {}",
@@ -348,8 +340,7 @@ fn text_of(doc: &Value) -> (String, String) {
             p.get_str("why").unwrap_or("")
         );
     }
-    let list = |k: &str| doc.get_arr(k).map(Vec::as_slice).unwrap_or_default();
-    if action == "open" && doc.get_bool("ok") == Some(true) {
+    if action == "open" && ok {
         let _ = writeln!(
             out,
             "bko-holt source: the installed system is open read-only at {}",
@@ -395,19 +386,16 @@ fn text_of(doc: &Value) -> (String, String) {
         for n in list("notes") {
             let _ = writeln!(out, "  note: {}", n.as_str().unwrap_or(""));
         }
-    } else if action == "close" && doc.get_bool("ok") == Some(true) {
-        if doc.get_bool("nothing_open") == Some(true) {
-            out.push_str("bko-holt source: nothing is open\n");
+    } else if action == "close" && ok {
+        out.push_str(if doc.get_bool("nothing_open") == Some(true) {
+            "bko-holt source: nothing is open\n"
         } else {
-            out.push_str("bko-holt source: closed\n");
-        }
+            "bko-holt source: closed\n"
+        });
     } else {
         for c in list("closed") {
-            let _ = writeln!(
-                err,
-                "bko-holt source {action}: undid `{}`",
-                c.as_str().unwrap_or("")
-            );
+            let words = c.as_str().unwrap_or("");
+            let _ = writeln!(err, "bko-holt source {action}: undid `{words}`");
         }
     }
     (out, err)

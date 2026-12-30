@@ -1,41 +1,42 @@
-//! Leftovers of a killed run (docs/design/bko-backup.md, Run step 1):
-//! snapshots a run made and didn't remove (SIGKILL, a power cut), found by
-//! their names and removed before anything else is made, each said and
-//! logged.  The names are this module's (BB8 makes them with `snap_name`):
+//! What a killed run (SIGKILL, a power cut) left behind: its snapshots,
+//! found by their names and removed before a run makes anything else, each
+//! said and logged (docs/design/bko-backup.md, Run step 1).
 //!
-//! - ZFS: `DS@bko-backup-<stamp>` (`zfs destroy`, never `-r`);
-//! - LVM: an LV named `bko-backup-<stamp>.<n>` (`lv_name`; or
-//!   `bko-backup-<stamp>`), tagged `bko-backup`, a snapshot (it has an
-//!   origin) (`lvremove -y`);
-//! - btrfs: `/.bko-backup-snap/<stamp>/<subvolid>` at a file system's top
-//!   level (subvolid 5, mounted read-only in the namespace for the sweep,
-//!   writable only where there is something to sweep), each a
-//!   subvolume, then the empty folders.  `/.bko-backup-snap` and each
-//!   `<stamp>` must be root's, not writable by group or others (BB8 makes
-//!   them so), and no link: nobody else can change them while they are
-//!   walked.  They are walked by held descriptors, and each subvolume is
-//!   deleted by its name in its held folder (`BTRFS_IOC_SNAP_DESTROY`),
-//!   never by a path a link could lead elsewhere.
+//! The names are this module's (BB8 makes them with `snap_name` and
+//! `lv_name`).  `<stamp>` is a run's (`store::log_stamp`,
+//! `YYYYMMDD-HHMMSS`, maybe `-N`); a name that isn't exactly so is never
+//! touched, so nothing the user made is.
+//!
+//! - ZFS: `DS@bko-backup-<stamp>` (`zfs destroy`, never `-r`).
 //! - A hint's throwaway snapshot: `bko-holt ro-mount` makes a
 //!   device-mapper snapshot `bko-holt-<pid>-<tag>` over a loop device on
 //!   `/run/bko-holt/bko-holt-<pid>-<tag>.cow`, and lets the kernel remove
-//!   it (deferred remove) once its mount is made; a bko-holt killed in
+//!   it (deferred remove) once its mount is made.  A bko-holt killed in
 //!   between (the hint's timeout, the run killed) leaves it on the system,
-//!   holding its origin open.  One whose bko-holt is gone, that nothing
-//!   has open and whose table is a snapshot's is removed (`dmsetup
-//!   remove`), then a loop device on such a file, then the file.
-//!
-//! `<stamp>` is a run's (`store::log_stamp`, `YYYYMMDD-HHMMSS`, maybe
-//! `-N`); a name that isn't exactly so is never touched, so nothing the
-//! user made is.
+//!   holding its origin open.  One whose bko-holt is gone, that nothing has
+//!   open and whose table is a snapshot's is removed (`dmsetup remove`),
+//!   then a loop device on such a file, then the file.  They go before the
+//!   LVs, which they may hold open.
+//! - LVM: an LV named `bko-backup-<stamp>.<n>` (or `bko-backup-<stamp>`),
+//!   tagged `bko-backup`, that is a snapshot (it has an origin)
+//!   (`lvremove -y`).
+//! - btrfs: `/.bko-backup-snap/<stamp>/<subvolid>` at a file system's top
+//!   level, each a subvolume, then the empty folders.  The top level
+//!   (subvolid 5) is mounted read-only in the run's namespace for the sweep,
+//!   and made writable only when there is a `/.bko-backup-snap` of root's
+//!   alone.  That and each `<stamp>` must be root's, not writable by group
+//!   or others (BB8 makes them so), and no link: nobody else can change them
+//!   while they are walked.  They are walked by held descriptors, and each
+//!   subvolume is deleted by its name in its held folder
+//!   (`BTRFS_IOC_SNAP_DESTROY`), never by a path a link could lead
+//!   elsewhere.
 //!
 //! What another user can cause doesn't fail the run (it would turn the
-//! machine's backups off): a busy ZFS leftover (a process in its
-//! `.zfs/snapshot` automount) is left and its pool read live; a btrfs
-//! whose top level's root is open to other users, or whose
-//! `.bko-backup-snap` isn't a run's, is read live (`Swept::left`,
-//! `btrfs_live`, `zfs_live`).  The throwaways go before the LVs they may
-//! hold open.
+//! machine's backups off): it is said (`Swept::left`), and that pool or file
+//! system is read live (`zfs_live`, `btrfs_live`).  So it is with a busy ZFS
+//! leftover (a process in its `.zfs/snapshot` automount), a btrfs whose top
+//! level's root is open to other users, and one whose `.bko-backup-snap`
+//! isn't a run's.
 
 use crate::store::is_log_name;
 
@@ -63,28 +64,25 @@ pub fn lv_name(stamp: &str, n: usize) -> String {
     format!("{PREFIX}{stamp}.{n}")
 }
 
-/// Whether NAME is a run's LVM snapshot name: `lv_name`'s, or a plain
-/// `snap_name`.
+/// Whether NAME is a run's LVM snapshot name: `lv_name`'s, its number as
+/// that writes it and at most 9999, or a plain `snap_name`.
 pub fn is_our_lv(name: &str) -> bool {
-    match name.rsplit_once('.') {
-        Some((stem, n)) => {
-            is_ours(stem)
-                && !n.is_empty()
-                && n.len() <= 4
-                && n.bytes().all(|b| b.is_ascii_digit())
-                && (n == "0" || !n.starts_with('0'))
-        }
-        None => is_ours(name),
-    }
+    let Some((snap, number)) = name.rsplit_once('.') else {
+        return is_ours(name);
+    };
+    is_ours(snap)
+        && number
+            .parse::<u16>()
+            .is_ok_and(|n| n <= 9999 && n.to_string() == number)
 }
 
 /// The run's ZFS snapshots in `zfs list -H -t snapshot -o name`'s OUT (each
 /// line a name as it is: ZFS allows spaces in one, at its end too).
 pub fn zfs_leftovers(out: &str) -> Vec<String> {
     out.lines()
-        .filter(|l| {
-            l.split_once('@')
-                .is_some_and(|(ds, snap)| !ds.is_empty() && !ds.contains('@') && is_ours(snap))
+        .filter(|line| {
+            line.split_once('@')
+                .is_some_and(|(ds, snap)| !ds.is_empty() && is_ours(snap))
         })
         .map(str::to_string)
         .collect()
@@ -99,19 +97,19 @@ pub const LVS_ARGS: &[&str] = &[
     "vg_name,lv_name,lv_tags,origin",
 ];
 
-/// The run's LVs (`VG/LV`) in OUT, `lvs LVS_ARGS`'s.
+/// The run's LVs (`VG/LV`) in OUT, `lvs LVS_ARGS`'s: by the name, the tag
+/// and that there is an origin, all three.
 pub fn lv_leftovers(out: &str) -> Vec<String> {
+    // autorewritten
     out.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.trim().split('|').map(str::trim).collect();
-            let [vg, lv, tags, origin] = f.as_slice() else {
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('|').map(str::trim).collect();
+            let &[vg, lv, tags, origin] = fields.as_slice() else {
                 return None;
             };
-            (!vg.is_empty()
-                && is_our_lv(lv)
-                && tags.split(',').any(|t| t == LV_TAG)
-                && !origin.is_empty())
-            .then(|| format!("{vg}/{lv}"))
+            let tagged = tags.split(',').any(|tag| tag == LV_TAG);
+            let ours = !vg.is_empty() && is_our_lv(lv) && tagged && !origin.is_empty();
+            ours.then(|| format!("{vg}/{lv}"))
         })
         .collect()
 }

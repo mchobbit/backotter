@@ -182,6 +182,19 @@ fn plain_size(path: &Path) -> Option<u64> {
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len())
 }
 
+/// Whether bko-holt's answer V is about the machine ID (a UUID: in either
+/// case).
+fn is_of_machine(v: &Value, id: &str) -> bool {
+    v.get_str("install_id").is_some_and(|said| said.eq_ignore_ascii_case(id))
+}
+
+/// How many LUKS2 headers are kept by the layout that bko-holt's answer V is
+/// about.  A bko-holt from before open question 12 doesn't say: it refused a
+/// layout that kept any.
+fn headers_kept(v: &Value) -> u64 {
+    v.get_u64("luks_headers").unwrap_or(0)
+}
+
 /// Whether the document V names COUNT headers, each a plain file in DIR.
 fn headers_there(v: &Value, dir: &Path, count: u64) -> bool {
     let is_there = |row: &Value| {
@@ -200,7 +213,96 @@ fn is_refusal(run: &sys::Output, code: &str) -> bool {
     doc.is_some_and(|v| v.get_str("format") == Some("bko-holt-error") && v.get_str("code") == Some(code))
 }
 
+/// A bko-holt command that writes into the session's directory, and says in
+/// a document what it wrote.
+struct Writer {
+    /// What its refusals begin with.
+    prefix: &'static str,
+    /// Its document's format and schema.
+    format: &'static str,
+    schema: u64,
+}
+
+/// Why what a `Writer` was to write can't be used.
+enum Unusable {
+    /// It says that it wrote it, but it failed all the same, or what it says
+    /// isn't what was asked for, or isn't what is there.
+    NotAsSaid,
+    /// It refused, or its answer is no answer: why, without its prefix (the
+    /// screen's words before it name bko-holt already).
+    Refused(String),
+}
+
+/// What the user sees while bko-holt reads the backup, and for how long.
+struct Gauge {
+    title: &'static str,
+    text: &'static str,
+    /// bko-holt is killed after this long.
+    timeout_ms: u64,
+}
+
+/// A problem screen of this file, all but what happened.  They are all on
+/// Disks and offer no fix, and Back leaves Disks.
+struct ProblemWords {
+    code: &'static str,
+    title: &'static str,
+    why: &'static str,
+    todo: &'static str,
+    /// Try again is offered.
+    again: bool,
+}
+
 impl App {
+    /// Run COMMAND, which reads the backup, under GAUGE.  None: there is no
+    /// bko-holt to run.  Err is where to go: the gauge was left, or this
+    /// bko-holt lacks a flag that COMMAND needs (its problem screen shown).
+    ///
+    /// WIPE wipes what COMMAND writes: first, and again when the gauge was
+    /// left, as bko-holt (and the archiver, in its group) was then killed
+    /// before its own undo.  One that took too long was killed so too, but its
+    /// run is returned: `answer` finds it unusable, and the caller wipes.
+    fn read_backup(
+        &mut self,
+        ui: &mut dyn Ui,
+        command: &HoltCmd,
+        gauge: Gauge,
+        wipe: impl Fn(),
+    ) -> Result<Option<sys::Output>, Go> {
+        // autorewritten
+        wipe();
+        if let Some(feature) = self.holt_lack(command) {
+            return Err(self.problem(ui, Problem::holt_lacks(s::SCR_DISKS, feature)));
+        }
+        let Some(mut cmd) = self.holt_cmd(command) else { return Ok(None) };
+        cmd.timeout_ms = gauge.timeout_ms;
+        self.run_job(ui, s::SCR_DISKS, gauge.title, Clean::ours(gauge.text), cmd).map(Some).inspect_err(|_| wipe())
+    }
+
+    /// The document that RUN, one of WRITER's, printed, if the run went well and
+    /// AS_SAID finds in the document what was asked for, and on disk what it
+    /// says.  With an Err, what was written is still to be wiped.
+    fn answer(&self, writer: &Writer, run: &sys::Output, as_said: impl FnOnce(&Value) -> bool) -> Result<Value, Unusable> {
+        let doc = document(run, writer.format).and_then(|v| same_version(v, writer.schema, self.version.as_deref()));
+        match doc {
+            Ok(v) if run.code == Some(0) && as_said(&v) => Ok(v),
+            Ok(_) => Err(Unusable::NotAsSaid),
+            Err(why) => Err(Unusable::Refused(why.strip_prefix(writer.prefix).unwrap_or(&why).to_string())),
+        }
+    }
+
+    /// The same for a layout written to OUT: a plain file of the size said, and
+    /// ASKED_FOR finds that it is the layout asked for.
+    fn layout_answer(
+        &self,
+        writer: &Writer,
+        run: &sys::Output,
+        out: &Path,
+        asked_for: impl FnOnce(&Value) -> bool,
+    ) -> Result<Value, Unusable> {
+        let size = plain_size(out);
+        self.answer(writer, run, |v| asked_for(v) && size.is_some_and(|size| v.get_u64("bytes") == Some(size)))
+    }
+
     /// FILE is the chosen snapshot's layout from now on, and keeps HEADERS
     /// LUKS2 headers.  OWN: the snapshot itself held it.
     fn use_layout(&mut self, file: &Path, headers: u64, own: bool) {
@@ -208,6 +310,24 @@ impl App {
         self.layout_headers = headers;
         self.layout_for = self.snap.clone();
         self.layout_own = own;
+    }
+
+    /// The problem screen of WORDS, with WHAT happened, until the user picks a
+    /// way on.
+    fn layout_problem(&mut self, ui: &mut dyn Ui, words: ProblemWords, what: String) -> Go {
+        // autorewritten
+        let p = Problem {
+            code: words.code,
+            screen: s::SCR_DISKS,
+            title: words.title.to_string(),
+            what,
+            why: words.why.to_string(),
+            todo: words.todo.to_string(),
+            fixes: Vec::new(),
+            again: words.again,
+            back: Some(Go::Back),
+        };
+        self.problem(ui, p)
     }
 }
 
@@ -297,80 +417,87 @@ impl App {
     }
 }
 
+const SNAPSHOT_LAYOUT: Writer =
+    Writer { prefix: "bko-holt snapshot-layout: ", format: "bko-holt-snapshot-layout", schema: SNAP_SCHEMA };
+
+/// The snapshot's layout couldn't be had.
+const SNAPSHOT_LAYOUT_FAILED: ProblemWords = ProblemWords {
+    code: "snapshot_layout_failed",
+    title: s::SNAP_LAYOUT_FAILED_TITLE,
+    why: s::SNAP_LAYOUT_FAILED_WHY,
+    todo: s::SNAP_LAYOUT_FAILED_TODO,
+    again: true,
+};
+
+/// The snapshot holds no layout, though it should.  Trying again would say
+/// the same.
+const LAYOUT_MISSING: ProblemWords = ProblemWords {
+    code: "layout_missing",
+    title: s::LAYOUT_MISSING_TITLE,
+    why: s::LAYOUT_MISSING_WHY,
+    todo: s::LAYOUT_MISSING_TODO,
+    again: false,
+};
+
 impl App {
-    /// The chosen snapshot's own layout (open question 15).  Err is where
-    /// to go, its problem screen shown.
+    /// The chosen snapshot's own layout (open question 15).  Err is where to
+    /// go: a problem screen was shown, or the gauge left.
     fn snapshot_layout(&mut self, ui: &mut dyn Ui) -> Result<Own, Go> {
-        let (Some(t), Some(pw), Some(snap)) = (self.target(), self.password.clone(), self.snap.clone()) else { return Ok(Own::NotAsked) };
-        if !self.snapshot_layouts {
+        // autorewritten
+        let (Some(t), Some(password), Some(snap)) = (self.target(), self.password.clone(), self.snap.clone()) else {
             return Ok(Own::NotAsked);
-        }
+        };
         let id = self.chosen().map(|m| m.install_id.clone());
-        if id.as_deref().is_some_and(|i| !install_id_ok(i)) {
-            // Not asked: the stick's copy then says the ID is bad, in
-            // its own words (LAYOUT_NO_ID), not as bko-holt's answer.
+        // With a bad ID it isn't asked either: the stick's copy then says so in
+        // our own words (LAYOUT_NO_ID), not as bko-holt's answer.
+        if !self.snapshot_layouts || id.as_deref().is_some_and(|id| !install_id_ok(id)) {
             return Ok(Own::NotAsked);
         }
         let out = self.session.path(NAME);
-        sys::wipe_file(&out);
-        let key = self.ssh_key_for(&t.place.url);
-        let login = self.repo_file_for(&t.place.url);
-        let c = HoltCmd::SnapshotLayout { out: &out, repo: &t.place.url, repo_file: login.as_deref(), password_file: &pw, ssh_key: key.as_deref(), snapshot: &snap, install_id: id.as_deref() };
-        // A problem screen, never the stick's copy in its place: this
-        // backup's own was asked for.
-        if let Some(f) = self.holt_lack(&c) {
-            return Err(self.problem(ui, Problem::holt_lacks(s::SCR_DISKS, f)));
-        }
-        let Some(mut cmd) = self.holt_cmd(&c) else {
-            return Ok(Own::NotAsked);
+        let wipe = || sys::wipe_file(&out);
+        let url = &t.place.url;
+        let (login, key) = (self.repo_file_for(url), self.ssh_key_for(url));
+        let command = HoltCmd::SnapshotLayout {
+            out: &out,
+            repo: url,
+            repo_file: login.as_deref(),
+            password_file: &password,
+            ssh_key: key.as_deref(),
+            snapshot: &snap,
+            install_id: id.as_deref(),
         };
-        cmd.timeout_ms = SNAP_MS;
-        let x = match self.run_job(ui, s::SCR_DISKS, s::SNAP_LAYOUT_TITLE, Clean::ours(s::SNAP_LAYOUT_TEXT), cmd) {
-            Ok(x) => x,
-            Err(g) => {
-                sys::wipe_file(&out);
-                return Err(g);
+        let gauge = Gauge { title: s::SNAP_LAYOUT_TITLE, text: s::SNAP_LAYOUT_TEXT, timeout_ms: SNAP_MS };
+        // An Err never becomes the stick's copy: this backup's own was asked
+        // for.
+        let Some(run) = self.read_backup(ui, &command, gauge, wipe)? else { return Ok(Own::NotAsked) };
+        let asked_for =
+            |v: &Value| v.get_str("snapshot") == Some(snap.as_str()) && id.as_deref().is_none_or(|id| is_of_machine(v, id));
+        let why = match self.layout_answer(&SNAPSHOT_LAYOUT, &run, &out, asked_for) {
+            Ok(v) => {
+                self.use_layout(&out, headers_kept(&v), true);
+                return Ok(Own::Written(out));
             }
+            Err(why) => why,
         };
-        let version = self.version.clone();
-        let doc = document(&x, "bko-holt-snapshot-layout").and_then(|v| same_version(v, SNAP_SCHEMA, version.as_deref()));
-        let size = std::fs::symlink_metadata(&out).ok().filter(|f| f.is_file()).map(|f| f.len());
-        match doc {
-            Ok(v) if x.code == Some(0)
-                && v.get_str("snapshot") == Some(snap.as_str())
-                && id.as_deref().is_none_or(|i| v.get_str("install_id").is_some_and(|g| g.eq_ignore_ascii_case(i)))
-                && size.is_some()
-                && v.get_u64("bytes") == size =>
-            {
-                self.layout = Some(out.clone());
-                self.layout_headers = v.get_u64("luks_headers").unwrap_or(0);
-                self.layout_for = Some(snap);
-                self.layout_own = true;
-                Ok(Own::Written(out))
-            }
-            Ok(_) => {
-                sys::wipe_file(&out);
-                Err(self.snapshot_layout_failed(ui, s::SNAP_LAYOUT_NOT_WRITTEN))
-            }
-            Err(_) if is_refusal(&x, "no_system_json") => {
-                // A backup from before the backup tool kept one: the
-                // stick's copy, as before.  Unless it should hold one
-                // (open question 22).
-                sys::wipe_file(&out);
+        wipe();
+        match why {
+            Unusable::Refused(_) if is_refusal(&run, "no_system_json") => {
                 // DECISION(snapshot-without-layout): a recent backup that lacks its own layout is a
                 // problem screen; an old one gets the stick's copy. Alternative: always offer the
                 // stick's copy, with a warning. User, 2026-11-26.
                 match self.layout_missing(&snap) {
-                    Some(what) => Err(self.layout_missing_problem(ui, what)),
+                    Some(what) => Err(self.layout_problem(ui, LAYOUT_MISSING, what)),
                     None => Ok(Own::NoneThere),
                 }
             }
-            Err(why) => {
-                sys::wipe_file(&out);
-                let why = why.strip_prefix("bko-holt snapshot-layout: ").unwrap_or(&why).to_string();
-                Err(self.snapshot_layout_failed(ui, &why))
-            }
+            Unusable::Refused(why) => Err(self.snapshot_layout_failed(ui, &why)),
+            Unusable::NotAsSaid => Err(self.snapshot_layout_failed(ui, s::SNAP_LAYOUT_NOT_WRITTEN)),
         }
+    }
+
+    fn snapshot_layout_failed(&mut self, ui: &mut dyn Ui, why: &str) -> Go {
+        let what = s::snap_layout_failed(Clean::line(why, cap::PROBLEM).as_str());
+        self.layout_problem(ui, SNAPSHOT_LAYOUT_FAILED, what)
     }
 
     /// Why the snapshot SNAP, which holds no system.json, should have held
@@ -379,57 +506,27 @@ impl App {
     /// before, which the stick's copy serves.  A snapshot not in the list
     /// is judged by neither.
     pub(crate) fn layout_missing(&self, snap: &str) -> Option<String> {
-        let s = self.snaps.iter().find(|x| x.id == snap)?;
-        if s.unchecked() {
+        // autorewritten
+        let backup = self.snaps.iter().find(|x| x.id == snap)?;
+        if backup.unchecked() {
             return Some(s::LAYOUT_MISSING_UNCHECKED.to_string());
         }
         let m = self.chosen()?;
         let since = m.layouts_since_secs()?;
-        if s.time < since {
+        if backup.time < since {
             return None;
         }
         let when = if since == i64::MIN {
+            // `layouts_since_secs` for one that it can't read.
             "a time this stick can't read".to_string()
         } else {
             match self.zone_of(m) {
-                super::time::Zone::Offset => super::time::Zone::Utc.show(since, 0),
-                z => z.show(since, 0),
+                // The machine's zone isn't known.
+                Zone::Offset => Zone::Utc.show(since, 0),
+                zone => zone.show(since, 0),
             }
         };
         Some(s::layout_missing_since(&when))
-    }
-
-    /// The snapshot holds no layout, though it should: WHAT, Back, Report.
-    /// Never the stick's copy, and Try again would say the same.
-    fn layout_missing_problem(&mut self, ui: &mut dyn Ui, what: String) -> Go {
-        let p = Problem {
-            code: "layout_missing",
-            screen: s::SCR_DISKS,
-            title: s::LAYOUT_MISSING_TITLE.to_string(),
-            what,
-            why: s::LAYOUT_MISSING_WHY.to_string(),
-            todo: s::LAYOUT_MISSING_TODO.to_string(),
-            fixes: Vec::new(),
-            again: false,
-            back: Some(Go::Back),
-        };
-        self.problem(ui, p)
-    }
-
-    /// The snapshot's layout couldn't be had: why, Try again, Back, Report.
-    fn snapshot_layout_failed(&mut self, ui: &mut dyn Ui, why: &str) -> Go {
-        let p = Problem {
-            code: "snapshot_layout_failed",
-            screen: s::SCR_DISKS,
-            title: s::SNAP_LAYOUT_FAILED_TITLE.to_string(),
-            what: s::snap_layout_failed(Clean::line(why, cap::PROBLEM).as_str()),
-            why: s::SNAP_LAYOUT_FAILED_WHY.to_string(),
-            todo: s::SNAP_LAYOUT_FAILED_TODO.to_string(),
-            fixes: Vec::new(),
-            again: true,
-            back: Some(Go::Back),
-        };
-        self.problem(ui, p)
     }
 }
 

@@ -86,6 +86,98 @@ fn put(p: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+/// Exit 1, `schedule`, with E's text.
+fn unscheduled(e: impl std::fmt::Display) -> Stop {
+    failed("schedule", e)
+}
+
+/// Writes the service (EXE's run, `STOP_S` its stop timeout) and its timer,
+/// enables and starts the timer, then asks systemd whether the timer is live:
+/// `enable` can end well without that.
+fn start_timer(exe: &str, stop_s: u64) -> Result<(), Stop> {
+    // autorewritten
+    let timer = schedule::TIMER;
+    let units = [
+        (schedule::SERVICE, schedule::service_unit(exe, stop_s)),
+        (timer, schedule::timer_unit()),
+    ];
+    for (name, text) in units {
+        put(&Path::new(schedule::UNIT_DIR).join(name), &text).map_err(unscheduled)?;
+    }
+    let steps: [&[&str]; 2] = [&["daemon-reload"], &["enable", "--now", timer]];
+    for args in steps {
+        let done = systemctl(args)?;
+        if !done.ok() {
+            return Err(unscheduled(done.why(&tool::shown("systemctl", args))));
+        }
+    }
+
+    let listed = systemctl(&["list-timers", "--all", "--no-legend", "--no-pager", timer])?;
+    let active = systemctl(&["is-active", timer])?;
+    let state = active.stdout.trim();
+    if listed.ok() && schedule::timer_listed(&listed.stdout) && state == "active" {
+        return Ok(());
+    }
+    Err(unscheduled(format!(
+        "{timer} was enabled but isn't active (systemctl is-active: {state:?})"
+    )))
+}
+
+/// Removes the cron file of an earlier setup, which would start a second run
+/// a day beside the timer's.  The line said, if there was one.
+fn remove_cron_file() -> Result<Option<String>, Stop> {
+    let file = schedule::CRON_FILE;
+    if !Path::new(file).exists() {
+        return Ok(None);
+    }
+    std::fs::remove_file(file).map_err(unscheduled)?;
+    Ok(Some(format!("removed {file} (the timer starts runs now)")))
+}
+
+/// Writes the cron file, EXE's run at a time that SEED picks, for DAEMON
+/// (`USER_FIELD`: see `Scheduler::Cron`), and looks whether a cron daemon
+/// still runs to read it.  The lines said.
+fn write_cron_file(
+    exe: &str,
+    seed: u32,
+    daemon: &str,
+    user_field: bool,
+) -> Result<Vec<String>, Stop> {
+    // autorewritten
+    let file = schedule::CRON_FILE;
+    let (minute, hour) = schedule::cron_time(seed);
+    let logger = ["/usr/bin/logger", "/bin/logger"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file());
+    let text = schedule::cron_file(exe, minute, hour, user_field, logger);
+    put(Path::new(file), &text).map_err(unscheduled)?;
+    if schedule::cron_reader(&processes()).is_none() {
+        return Err(unscheduled(format!(
+            "{file} was written, but {daemon} is no longer running"
+        )));
+    }
+
+    let mut said = Vec::new();
+    if logger.is_none() {
+        said.push(
+            "no logger here: the cron job's own output goes nowhere \
+             (each run's log is in /var/log/backotter)"
+                .to_string(),
+        );
+    }
+    if !user_field {
+        said.push(format!(
+            "{daemon} is dcron: its /etc/cron.d line has no user field (root's); \
+             dcron isn't checked by a run of the job here"
+        ));
+    }
+    said.push(format!(
+        "wrote {file}: a run daily at {hour:02}:{minute:02}, started by {daemon} \
+         (a day the machine is off at that time has no run)"
+    ));
+    Ok(said)
+}
+
 /// `systemctl ARGS`, for setting the timer up.  One that ran and failed is no
 /// error here (`tool::Out`).
 fn systemctl(args: &[&str]) -> Result<tool::Out, Stop> {
@@ -167,97 +259,28 @@ impl SetupHost for System {
         seed: u32,
         stop_s: u64,
     ) -> Result<Vec<String>, Stop> {
-        let exe_s = exe.display().to_string();
-        let mut said = Vec::new();
+        // autorewritten
+        let exe = exe.display().to_string();
         match s {
             Scheduler::Systemd => {
-                let dir = Path::new(schedule::UNIT_DIR);
-                put(
-                    &dir.join(schedule::SERVICE),
-                    &schedule::service_unit(&exe_s, stop_s),
-                )
-                .map_err(|e| failed("schedule", e))?;
-                put(&dir.join(schedule::TIMER), &schedule::timer_unit())
-                    .map_err(|e| failed("schedule", e))?;
-                for args in [
-                    &["daemon-reload"][..],
-                    &["enable", "--now", schedule::TIMER][..],
-                ] {
-                    let o = systemctl(args)?;
-                    if !o.ok() {
-                        return Err(failed("schedule", o.why(&tool::shown("systemctl", args))));
-                    }
-                }
-                let listed = systemctl(&[
-                    "list-timers",
-                    "--all",
-                    "--no-legend",
-                    "--no-pager",
-                    schedule::TIMER,
-                ])?;
-                let active = systemctl(&["is-active", schedule::TIMER])?;
-                if !(listed.ok()
-                    && schedule::timer_listed(&listed.stdout)
-                    && active.stdout.trim() == "active")
-                {
-                    return Err(failed(
-                        "schedule",
-                        format!(
-                            "{} was enabled but isn't active (systemctl is-active: {:?})",
-                            schedule::TIMER,
-                            active.stdout.trim()
-                        ),
-                    ));
-                }
-                // An earlier setup's cron file would start a second run.
-                if Path::new(schedule::CRON_FILE).exists() {
-                    std::fs::remove_file(schedule::CRON_FILE).map_err(|e| failed("schedule", e))?;
-                    said.push(format!(
-                        "removed {} (the timer starts runs now)",
-                        schedule::CRON_FILE
-                    ));
-                }
-                said.push(format!(
-                    "{} is active: a run daily, caught up after the machine was off ({})",
-                    schedule::TIMER,
-                    self.next_run()
-                        .map_or_else(|| "next: not known yet".into(), |n| format!("next {n}"))
-                ));
+                start_timer(&exe, stop_s)?;
+                // Only now that the timer is live: until then the cron file is
+                // all that starts runs.
+                let removed = remove_cron_file()?;
+                let next = match self.next_run() {
+                    Some(time) => format!("next {time}"),
+                    None => "next: not known yet".to_string(),
+                };
+                let active = format!(
+                    "{} is active: a run daily, caught up after the machine was off ({next})",
+                    schedule::TIMER
+                );
+                Ok(removed.into_iter().chain([active]).collect())
             }
             Scheduler::Cron { daemon, user_field } => {
-                let (m, h) = schedule::cron_time(seed);
-                let logger = ["/usr/bin/logger", "/bin/logger"]
-                    .into_iter()
-                    .find(|p| Path::new(p).is_file());
-                put(
-                    Path::new(schedule::CRON_FILE),
-                    &schedule::cron_file(&exe_s, m, h, *user_field, logger),
-                )
-                .map_err(|e| failed("schedule", e))?;
-                if logger.is_none() {
-                    said.push("no logger here: the cron job's own output goes nowhere (each run's log is in /var/log/backotter)".into());
-                }
-                if !user_field {
-                    said.push(format!(
-                        "{daemon} is dcron: its /etc/cron.d line has no user field (root's); dcron isn't checked by a run of the job here"
-                    ));
-                }
-                if schedule::cron_reader(&processes()).is_none() {
-                    return Err(failed(
-                        "schedule",
-                        format!(
-                            "{} was written, but {daemon} is no longer running",
-                            schedule::CRON_FILE
-                        ),
-                    ));
-                }
-                said.push(format!(
-                    "wrote {}: a run daily at {h:02}:{m:02}, started by {daemon} (a day the machine is off at that time has no run)",
-                    schedule::CRON_FILE
-                ));
+                write_cron_file(&exe, seed, daemon, *user_field)
             }
         }
-        Ok(said)
     }
 
     fn next_run(&self) -> Option<String> {

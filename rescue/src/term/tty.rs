@@ -284,66 +284,66 @@ impl Input {
 }
 
 /// `bko-rescue --check-tty`: the raw mode round trip, for checks.sh.  It
-/// reads the settings, sets raw mode, reads them back and checks the
-/// cleared bits read back cleared and every other field unchanged, then
-/// puts the original back and checks that too.  It draws nothing.
-/// Returns the lines to print and whether it passed.
+/// draws nothing.  Returns the lines to print and whether it passed.
 pub fn check_tty() -> (Vec<String>, bool) {
-    use std::io::IsTerminal;
-    let mut v = Vec::new();
-    if !io::stdin().is_terminal() {
-        v.push("check-tty: FAIL: standard input is not a terminal".to_string());
-        return (v, false);
-    }
-    let mut ok = true;
-    let mut fail = |v: &mut Vec<String>, s: String| {
-        v.push(format!("check-tty: FAIL: {s}"));
-        ok = false;
+    // autorewritten
+    use std::io::IsTerminal as _;
+    let faults = if io::stdin().is_terminal() {
+        round_trip_faults()
+    } else {
+        vec!["standard input is not a terminal".to_string()]
     };
-    // Two reads with different fill bytes: a spare byte changed in both is
-    // one the system's struct termios has and ours doesn't.
-    let (mut a, mut b) = (TermiosBuf::new(0xa5), TermiosBuf::new(0x5a));
-    if let Err(e) = ffi::get_attr(0, &mut a).and_then(|_| ffi::get_attr(0, &mut b)) {
-        fail(&mut v, format!("tcgetattr: {e}"));
-        return (v, false);
+    if faults.is_empty() {
+        let n = TermiosBuf::new(0).fields().len();
+        let ok = format!("check-tty: ok: raw mode set and put back, {n} fields as expected");
+        return (vec![ok], true);
     }
-    let over = (0..ffi::SPARE).filter(|&i| a.spare[i] != 0xa5 || b.spare[i] != 0x5a).count();
+    (faults.iter().map(|fault| format!("check-tty: FAIL: {fault}")).collect(), false)
+}
+
+/// Read the settings, set raw mode, read it back, put the original back
+/// and read that too; then say all that is wrong: a bit not cleared, or
+/// any other field that changed.
+fn round_trip_faults() -> Vec<String> {
+    // autorewritten
+    let mut faults = Vec::new();
+    // Two reads with different fill bytes: a spare byte changed in either
+    // is one the system's struct termios has and ours doesn't.
+    let (mut orig, mut twin) = (TermiosBuf::new(0xa5), TermiosBuf::new(0x5a));
+    if let Err(e) = ffi::get_attr(0, &mut orig).and_then(|()| ffi::get_attr(0, &mut twin)) {
+        return vec![format!("tcgetattr: {e}")];
+    }
+    let spares = orig.spare.into_iter().zip(twin.spare);
+    let over = spares.filter(|&pair| pair != (0xa5, 0x5a)).count();
     if over > 0 {
-        fail(&mut v, format!("tcgetattr wrote {over} bytes past our struct termios"));
+        faults.push(format!("tcgetattr wrote {over} bytes past our struct termios"));
     }
-    let orig = a;
+
     let mut raw = orig;
     make_raw(&mut raw.t);
-    let mut back = TermiosBuf::new(0);
-    let set = ffi::set_attr(0, ffi::TCSADRAIN, &raw).and_then(|_| ffi::get_attr(0, &mut back));
+    let (mut during, mut after) = (TermiosBuf::new(0), TermiosBuf::new(0));
+    let set = ffi::set_attr(0, ffi::TCSADRAIN, &raw).and_then(|()| ffi::get_attr(0, &mut during));
     // Whatever happened, the original goes back before anything else.
     let put = ffi::set_attr(0, ffi::TCSADRAIN, &orig);
-    let mut again = TermiosBuf::new(0);
-    let reread = ffi::get_attr(0, &mut again);
+    let reread = ffi::get_attr(0, &mut after);
+
     match set {
-        Err(e) => fail(&mut v, format!("setting raw mode: {e}")),
+        Err(e) => faults.push(format!("setting raw mode: {e}")),
         Ok(()) => {
-            if !is_raw(&back.t) {
-                fail(&mut v, "raw mode's cleared bits didn't read back cleared".to_string());
+            if !is_raw(&during.t) {
+                faults.push("raw mode's cleared bits didn't read back cleared".to_string());
             }
-            for d in differences(&raw, &back) {
-                fail(&mut v, format!("in raw mode, {d}"));
-            }
+            faults.extend(differences(&raw, &during).iter().map(|d| format!("in raw mode, {d}")));
         }
     }
     match put.and(reread) {
-        Err(e) => fail(&mut v, format!("putting the settings back: {e}")),
+        Err(e) => faults.push(format!("putting the settings back: {e}")),
         Ok(()) => {
-            for d in differences(&orig, &again) {
-                fail(&mut v, format!("after putting back, {d}"));
-            }
+            let left = differences(&orig, &after);
+            faults.extend(left.iter().map(|d| format!("after putting back, {d}")));
         }
     }
-    let n = orig.fields().len();
-    if ok {
-        v.push(format!("check-tty: ok: raw mode set and put back, {n} fields as expected"));
-    }
-    (v, ok)
+    faults
 }
 
 /// The fields that differ, by name.  The lflag bits the kernel sets by
@@ -351,14 +351,17 @@ pub fn check_tty() -> (Vec<String>, bool) {
 /// goes back on) are left out: they are status, not settings, and
 /// putting the settings back exactly as read still sets them (RT3).
 fn differences(want: &TermiosBuf, got: &TermiosBuf) -> Vec<String> {
-    let (mut want, mut got) = (*want, *got);
-    want.t.c_lflag &= !ffi::KERNEL_LFLAG;
-    got.t.c_lflag &= !ffi::KERNEL_LFLAG;
-    want.fields()
+    // autorewritten
+    let settings_of = |buf: &TermiosBuf| {
+        let mut buf = *buf;
+        buf.t.c_lflag &= !ffi::KERNEL_LFLAG;
+        buf.fields()
+    };
+    settings_of(want)
         .into_iter()
-        .zip(got.fields())
-        .filter(|(w, g)| w.1 != g.1)
-        .map(|(w, g)| format!("{} is {:#x}, not {:#x}", w.0, g.1, w.1))
+        .zip(settings_of(got))
+        .filter(|((_, want), (_, got))| want != got)
+        .map(|((name, want), (_, got))| format!("{name} is {got:#x}, not {want:#x}"))
         .collect()
 }
 

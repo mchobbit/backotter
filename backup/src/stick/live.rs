@@ -177,27 +177,29 @@ impl Media for Live {
     fn marker(&mut self, dev: &str) -> Result<Option<String>, String> {
         mount(dev, "iso9660", RO_OPTIONS, ISO_DIR)?;
         let read = read_marker(Path::new(ISO_DIR));
+        // Taken away whatever the read gave. When both fail, the read's error
+        // is the one to tell.
         let off = umount(ISO_DIR);
-        let read = read?;
+        let text = read?;
         off?;
-        Ok(read)
+        Ok(text)
     }
 
     fn mount(&mut self, dev: &str, rw: bool) -> Result<PathBuf, String> {
-        if let Some(p) = &self.mounted {
-            return Err(format!("{} is mounted already", p.display()));
+        // autorewritten
+        if let Some(at) = &self.mounted {
+            return Err(format!("{} is mounted already", at.display()));
         }
-        mount(
-            dev,
-            "vfat",
-            if rw { RW_OPTIONS } else { RO_OPTIONS },
-            CONFIG_DIR,
-        )?;
-        self.mounted = Some(PathBuf::from(CONFIG_DIR));
-        Ok(PathBuf::from(CONFIG_DIR))
+        let opts = if rw { RW_OPTIONS } else { RO_OPTIONS };
+        mount(dev, "vfat", opts, CONFIG_DIR)?;
+        let at = PathBuf::from(CONFIG_DIR);
+        self.mounted = Some(at.clone());
+        Ok(at)
     }
 
     fn unmount(&mut self) -> Result<(), String> {
+        // Forgotten whatever `umount` gives, so tried once only. One that ran
+        // and failed has detached it; one that couldn't be started has not.
         match self.mounted.take() {
             Some(_) => umount(CONFIG_DIR),
             None => Ok(()),
@@ -205,37 +207,39 @@ impl Media for Live {
     }
 
     fn free(&self, at: &Path) -> Option<u64> {
-        self.sys
-            .statvfs(&at.to_string_lossy())
-            .map(|(_, _, avail)| avail)
+        let (_total, _free, avail) = self.sys.statvfs(&at.to_string_lossy())?;
+        Some(avail)
     }
 
     fn resolve(&self, dev: &str) -> String {
-        std::fs::canonicalize(dev).map_or_else(|_| dev.to_string(), |p| p.display().to_string())
+        match std::fs::canonicalize(dev) {
+            Ok(path) => path.display().to_string(),
+            Err(_) => dev.to_string(),
+        }
     }
 
     fn fsck(&mut self, dev: &str, fix: bool) -> Result<i32, String> {
+        // autorewritten
         dev_ok(dev)?;
         let exe = first_of(&["fsck.vfat", "fsck.fat", "dosfsck"])?;
-        let o = system(exe, &[if fix { "-a" } else { "-n" }, dev], FSCK_TIME)?;
+        let how = if fix { "-a" } else { "-n" };
+        let o = system(exe, &[how, dev], FSCK_TIME)?;
         match o.end {
-            crate::rustic::exec::End::Exit(n) => Ok(n),
+            crate::rustic::exec::End::Exit(status) => Ok(status),
             _ => Err(o.why(&format!("{exe} {dev}"))),
         }
     }
 
     fn mkfs(&mut self, dev: &str, label: &str, serial: &str) -> Result<(), String> {
+        // autorewritten
         dev_ok(dev)?;
         let exe = first_of(&["mkfs.vfat", "mkfs.fat", "mkdosfs"])?;
-        let o = system(
-            exe,
-            &["-F", "16", "-n", label, "-i", serial, dev],
-            FSCK_TIME,
-        )?;
+        let args = ["-F", "16", "-n", label, "-i", serial, dev];
+        let o = system(exe, &args, FSCK_TIME)?;
         if o.ok() {
             Ok(())
         } else {
-            Err(o.why(&format!("{exe} -F 16 -n {label} -i {serial} {dev}")))
+            Err(o.why(&crate::tool::shown(exe, &args)))
         }
     }
 
@@ -257,7 +261,7 @@ impl Media for Live {
     }
 
     fn new_uuid(&mut self) -> Result<String, String> {
-        crate::installid::InstallId::new_random().map(|i| i.as_str().to_string())
+        crate::installid::InstallId::new_random().map(|id| id.to_string())
     }
 }
 

@@ -15,8 +15,12 @@
 //!
 //! The system's own tools are started by their path (`From`).
 
+use std::fs::{DirBuilder, File};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A program to start: by its path, or its checked copy.
 #[derive(Debug, Clone)]
@@ -49,30 +53,21 @@ impl Program {
     ///
     /// # Errors
     ///
-    /// The copy can't be written.
+    /// NAME has no last component, or the copy can't be written.  Nothing is
+    /// left of it then.
     pub fn copied(name: &Path, bytes: &[u8], run: &Path) -> Result<Self, String> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        // autorewritten
+        let shown = name.display();
         let base = name
             .file_name()
-            .ok_or_else(|| format!("{} names no program", name.display()))?;
+            .ok_or_else(|| format!("{shown} names no program"))?;
+        // Before the file is made, so that an error removes the folder too.
         let copy = Copy {
-            at: own_folder(run)?.join(base),
+            at: new_folder(run)?.join(base),
         };
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o500)
-            .open(&copy.at)
-            .and_then(|mut f| f.write_all(bytes))
-            .map_err(|e| {
-                format!(
-                    "can't copy {} to {}: {e}",
-                    name.display(),
-                    copy.at.display()
-                )
-            })?;
-        Ok(Program {
+        write_program(&copy.at, bytes)
+            .map_err(|e| format!("can't copy {shown} to {}: {e}", copy.at.display()))?;
+        Ok(Self {
             name: name.to_path_buf(),
             copy: Some(Arc::new(copy)),
         })
@@ -115,19 +110,32 @@ impl From<&str> for Program {
 }
 
 /// A new folder, 0700, in RUN: never one that was there.
-fn own_folder(run: &Path) -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
+fn new_folder(run: &Path) -> Result<PathBuf, String> {
+    // autorewritten
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     loop {
-        let d = run.join(format!("program-{}", N.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::DirBuilder::new().mode(0o700).create(&d) {
-            Ok(()) => return Ok(d),
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let folder = run.join(format!("program-{n}"));
+        match DirBuilder::new().mode(0o700).create(&folder) {
+            Ok(()) => return Ok(folder),
             // Left by a process that was killed.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("can't make {}: {e}", d.display())),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("can't make {}: {e}", folder.display())),
         }
     }
+}
+
+/// Writes BYTES as a new program at AT, closed again when this returns: one
+/// still open for writing can't be started ("Text file busy").  A child that
+/// another thread forked meanwhile can have it open a moment longer:
+/// rustic/exec.rs's `spawn` tries again.
+fn write_program(at: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o500)
+        .open(at)?
+        .write_all(bytes)
 }
 
 #[cfg(all(test, target_os = "linux"))]

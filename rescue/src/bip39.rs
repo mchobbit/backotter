@@ -53,21 +53,20 @@ pub enum Typed {
     Partial,
 }
 
+/// What `letters` say.  They must be lower case, as the list is: `ACT` is
+/// `Unknown`.
 pub fn typed(letters: &str) -> Typed {
+    // autorewritten
     if letters.is_empty() {
         return Typed::Empty;
     }
-    let ws = starting(letters);
-    if ws.is_empty() {
-        return Typed::Unknown;
+    match starting(letters) {
+        [] => Typed::Unknown,
+        // A word comes before the longer ones it starts (`act`, `action`).
+        [first, ..] if *first == letters => Typed::Whole(first),
+        [only] if letters.len() >= UNIQUE => Typed::Completes(only),
+        _ => Typed::Partial,
     }
-    if let Some(w) = ws.iter().find(|w| **w == letters) {
-        return Typed::Whole(w);
-    }
-    if letters.len() >= UNIQUE && ws.len() == 1 {
-        return Typed::Completes(ws[0]);
-    }
-    Typed::Partial
 }
 
 /// The word a typed word stands for, as bko-holt reads it: the word

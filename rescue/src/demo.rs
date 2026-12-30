@@ -1242,16 +1242,66 @@ fn secs(ms: u64) -> String {
     }
 }
 
+/// V's KEY as one line, cut to `cap`; `or` when it has no such text.
+fn line_of(v: &Value, key: &str, or: &str, cap: usize) -> Clean {
+    Clean::line(v.get_str(key).unwrap_or(or), cap)
+}
+
+/// V's `text`, which may have more than one line.
+fn text_of(v: &Value) -> Clean {
+    Clean::text(v.get_str("text").unwrap_or("(no text)"), cap::PROBLEM)
+}
+
+/// V's KEY as a whole number, which may be negative.
+fn int_of(v: &Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(Value::as_i64)
+}
+
+/// The error for a first line whose format or schema isn't one we know.
+fn unknown_format(format: &str, schema: Option<u64>) -> String {
+    let schema = schema.map_or("(none)".to_string(), |n| n.to_string());
+    format!("format {} schema {schema}, not one this bko-rescue knows", Clean::line(format, 32).as_str())
+}
+
+/// The "s" of a word that counts N things.
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+/// A stage's name for the page: in plain words, or its own when it isn't
+/// one we know.
+fn label(st: &Stage) -> &str {
+    stage_label(st.name.as_str()).unwrap_or(st.name.as_str())
+}
+
+/// A stage's row above the gauge, at `ms` since the start.
+fn stage_row(st: &Stage, ms: u64) -> String {
+    // autorewritten
+    let would_run = || format!("would run {} command{}", st.would, plural(st.would));
+    let (mark, after) = match st.state {
+        State::Waiting => ("[ ]", String::new()),
+        State::Running => ("[>]", format!("running for {}", secs(ms.saturating_sub(st.from_ms)))),
+        State::Done => ("[x]", st.took_ms.map(secs).unwrap_or_default()),
+        State::Would => ("[~]", st.would_restore.as_ref().and_then(WouldRestore::words).unwrap_or_else(would_run)),
+        State::Skipped => ("[-]", "nothing to do".to_string()),
+        State::SkippedWhy => ("[-]", "skipped, why unknown".to_string()),
+        State::Failed => ("[!]", "FAILED".to_string()),
+    };
+    format!("  {mark} {:<26}{after}", label(st)).trim_end().to_string()
+}
+
 impl Follow {
     pub fn new() -> Follow {
-        let mut f = Follow::default();
         // Until start names them, the stages holt-json.md lists.
-        for n in ["partition", "assemble", "format", "mount", "restore", "boot", "close"] {
-            f.stages.push(Stage::new(n));
-        }
-        f
+        let stages = ["partition", "assemble", "format", "mount", "restore", "boot", "close"];
+        Follow { stages: stages.map(Stage::new).to_vec(), ..Follow::default() }
     }
 
+    /// Only the first thing wrong is kept.
     fn fail(&mut self, why: String) {
         if self.error.is_none() {
             self.error = Some(Clean::line(&why, cap::LINE));
@@ -1263,7 +1313,11 @@ impl Follow {
     /// dry run's stage is through when all its commands would run.  None
     /// when start named no stages.
     pub fn unfinished(&self) -> Option<(String, String)> {
-        self.stages.iter().filter(|_| self.stages_named).find_map(|s| {
+        // autorewritten
+        if !self.stages_named {
+            return None;
+        }
+        self.stages.iter().find_map(|s| {
             let why = match s.state {
                 // An unknown skip has its own words (odd_skip).
                 State::Done | State::Skipped | State::SkippedWhy => return None,
@@ -1288,6 +1342,7 @@ impl Follow {
     /// read (holt-json.md, "The flow" 6: stop at once unless `dry_run` is
     /// true and `commit` false), or a command really ran.
     pub fn not_dry(&self) -> Option<NotDry> {
+        // autoreviewed: original kept
         if !self.started {
             None
         } else if self.commit != Some(false) {
@@ -1304,6 +1359,7 @@ impl Follow {
     /// More bytes of the events file, at `ms` since the start.  Lines
     /// are taken whole; a line longer than EVENT_LINE_MAX is an error.
     pub fn feed(&mut self, bytes: &[u8], ms: u64) {
+        // autoreviewed: original kept
         for &b in bytes {
             if self.error.is_some() {
                 return;
@@ -1320,7 +1376,10 @@ impl Follow {
         }
     }
 
+    /// The stage V names.  One that isn't in the list yet is added to it,
+    /// up to STAGES_MAX.
     fn stage_mut(&mut self, v: &Value) -> Option<&mut Stage> {
+        // autoreviewed: original kept
         let name = v.get_str("stage")?;
         if let Some(i) = self.stages.iter().position(|s| s.name.as_str() == name) {
             return Some(&mut self.stages[i]);
@@ -1342,21 +1401,18 @@ impl Follow {
 
     /// The first line, a `bko-holt-error` document: the whole stream.
     fn refused(&mut self, v: &Value) {
-        if v.get_u64("schema") != Some(1) {
-            return self.fail(format!(
-                "format bko-holt-error schema {}, not one this bko-rescue knows",
-                v.get_u64("schema").map_or("(none)".to_string(), |n| n.to_string())
-            ));
+        let schema = v.get_u64("schema");
+        if schema != Some(1) {
+            return self.fail(unknown_format("bko-holt-error", schema));
         }
         self.events += 1;
-        self.refusal = Some(Refusal {
-            code: Clean::line(v.get_str("code").unwrap_or("(no code)"), 64),
-            text: Clean::text(v.get_str("text").unwrap_or("(no text)"), cap::PROBLEM),
-            exit: v.get("exit").and_then(Value::as_i64),
-        });
+        self.refusal = Some(Refusal { code: line_of(v, "code", "(no code)", 64), text: text_of(v), exit: int_of(v, "exit") });
     }
 
+    /// One whole line, without its newline: first whether an event may
+    /// stand there, then what the event does.
     fn line(&mut self, raw: &[u8], ms: u64) {
+        // autorewritten
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         if raw.iter().all(u8::is_ascii_whitespace) {
             return;
@@ -1385,79 +1441,10 @@ impl Follow {
             return self.fail(format!("{} before start", Clean::line(&ev, 32).as_str()));
         }
         match ev.as_str() {
-            "start" => {
-                if self.started {
-                    return self.fail("a second start".to_string());
-                }
-                let (fmt, schema) = (v.get_str("format"), v.get_u64("schema"));
-                if fmt != Some("bko-holt-events") || schema != Some(1) {
-                    return self.fail(format!(
-                        "format {} schema {}, not one this bko-rescue knows",
-                        Clean::line(fmt.unwrap_or("(none)"), 32).as_str(),
-                        schema.map_or("(none)".to_string(), |n| n.to_string())
-                    ));
-                }
-                self.started = true;
-                self.commit = v.get_bool("commit");
-                self.dry_run = v.get_bool("dry_run");
-                self.pid = v.get_u64("pid");
-                let short = |k: &str| v.get_str(k).filter(|x| x.len() <= 4096).map(str::to_string);
-                self.version = short("version");
-                self.plan_sha256 = short("plan_sha256");
-                self.log = short("log");
-                self.hostname = v.at(&["layout", "hostname"]).and_then(Value::as_str).map(|h| Clean::line(h, cap::HOSTNAME));
-                if let Some(a) = v.get_arr("stages") {
-                    if a.len() > STAGES_MAX || a.iter().any(|x| x.as_str().is_none()) {
-                        return self.fail("start's stages aren't a short list of names".to_string());
-                    }
-                    // A panic before the stages were known names none.
-                    if !a.is_empty() {
-                        self.stages = a.iter().filter_map(Value::as_str).map(Stage::new).collect();
-                        self.stages_named = true;
-                    }
-                    let counts = v.get("stage_commands");
-                    for s in &mut self.stages {
-                        s.commands = counts.and_then(|c| c.get_u64(s.name.as_str()));
-                    }
-                }
-            }
-            "problems" => {
-                let list = v.get_arr("problems").map(|a| a.as_slice()).unwrap_or_default();
-                let ps = list
-                    .iter()
-                    .take(PROBLEMS_MAX)
-                    .map(|p| match p.as_str() {
-                        Some(t) => (Clean::line("other", 64), Clean::text(t, cap::PROBLEM)),
-                        None => (
-                            Clean::line(p.get_str("code").unwrap_or("other"), 64),
-                            Clean::text(p.get_str("text").unwrap_or("(no text)"), cap::PROBLEM),
-                        ),
-                    })
-                    .collect();
-                self.problems = Some(ps);
-            }
-            "stage" => {
-                let now = self.stages.iter_mut().filter(|s| s.state == State::Running);
-                now.for_each(|s| s.state = State::Done);
-                if let Some(s) = self.stage_mut(&v) {
-                    s.state = State::Running;
-                    s.from_ms = ms;
-                }
-                self.now = None;
-                self.doing = None;
-                self.bytes = None;
-                self.total = None;
-                self.part = None;
-            }
-            "skip" => {
-                // A state it doesn't know fails closed: the run isn't then
-                // plainly done.
-                let known = matches!(v.get_str("state"), Some("done" | "nothing"));
-                self.odd_skip |= !known;
-                if let Some(s) = self.stage_mut(&v) {
-                    s.state = if known { State::Skipped } else { State::SkippedWhy };
-                }
-            }
+            "start" => self.on_start(&v),
+            "problems" => self.on_problems(&v),
+            "stage" => self.on_stage(&v, ms),
+            "skip" => self.on_skip(&v),
             "cmd" => {
                 let would = v.get_bool("would") == Some(true);
                 self.would_pending = would;
@@ -1508,95 +1495,20 @@ impl Follow {
                     self.total = None;
                 }
             }
-            // A dry run's commands have none: one after them means it ran.
-            "cmd_done" => {
-                if std::mem::take(&mut self.would_pending) {
-                    self.one_ran(&v);
-                }
-                if v.get("status").and_then(Value::as_i64) == Some(0) {
-                    if let Some(s) = self.stage_mut(&v) {
-                        s.ran_well += 1;
-                    }
-                }
-            }
-            "progress" => {
-                if let Some(b) = v.get_u64("bytes") {
-                    self.bytes = Some(b);
-                }
-                // Null until it is known.
-                if let Some(t) = v.get_u64("total_bytes") {
-                    self.total = Some(t);
-                }
-                if let (Some(p), Some(ps)) = (v.get_u64("part"), v.get_u64("parts")) {
-                    self.part = Some((p, ps));
-                }
-            }
-            "warning" => {
-                self.warnings += 1;
-                // One that says why nothing goes on: not only at the end,
-                // which may never come.
-                if v.get_bool("now") == Some(true) {
-                    self.now = Some(Clean::line(v.get_str("text").unwrap_or("?"), cap::PROBLEM));
-                }
-                let cmd = v.get_str("source") != Some("archiver");
-                if self.warned.iter().filter(|w| w.cmd == cmd).count() < WARNED_MAX {
-                    self.warned.push(Warning { cmd, text: Clean::line(v.get_str("text").unwrap_or("?"), cap::PROBLEM) });
-                }
-            }
+            "cmd_done" => self.on_cmd_done(&v),
+            "progress" => self.on_progress(&v),
+            "warning" => self.on_warning(&v),
             "keys_done" => self.keys_done = true,
-            "restart_needed" => self.restart_next = Some(Clean::line(v.get_str("next").unwrap_or("?"), 32)),
+            "restart_needed" => self.restart_next = Some(line_of(&v, "next", "?", 32)),
             "stopping" => {
                 self.stopping = true;
                 self.now = Some(Clean::ours("stopping after the command now running"));
                 self.doing = self.now.clone();
             }
-            "stage_done" => {
-                let checked = v.get_bool("checked");
-                let would_restore = WouldRestore::of(&v);
-                if let Some(s) = self.stage_mut(&v) {
-                    s.state = if checked == Some(false) { State::Would } else { State::Done };
-                    s.took_ms = Some(ms.saturating_sub(s.from_ms));
-                    s.would_restore = would_restore;
-                }
-                self.now = None;
-                self.doing = None;
-            }
-            // Every stage is through all the same.
-            "failed" if v.get_str("code") == Some("snapshots_failed") => {
-                let of = |x: &Value| Warning { cmd: true, text: Clean::line(x.get_str("text").unwrap_or("?"), cap::PROBLEM) };
-                // (The backup hasn't got the others: a warning said so.)
-                let is_one = |x: &&Value| x.get_str("state") != Some("not-in-backup");
-                let all = v.arr_at(&["missing"]).iter().filter(is_one).take(MISSING_MAX);
-                self.kept = all.clone().any(|x| x.get_str("kept_as").is_some());
-                self.missing = Some(all.map(of).collect());
-            }
-            "failed" => {
-                let text = Clean::text(v.get_str("text").unwrap_or("(no text)"), cap::PROBLEM);
-                let stage = match self.stage_mut(&v) {
-                    Some(s) => {
-                        s.state = State::Failed;
-                        // One that names a command: it ran, whether or
-                        // not its own event came.
-                        if v.get("n").and_then(Value::as_i64).is_some() {
-                            s.ran = s.ran.max(1);
-                        }
-                        s.name.clone()
-                    }
-                    None => Clean::line(v.get_str("stage").unwrap_or("?"), 32),
-                };
-                let tail = v.get_arr("tail").map(|a| a.as_slice()).unwrap_or_default();
-                self.failed = Some(Failure {
-                    stage,
-                    text,
-                    code: Clean::line(v.get_str("code").unwrap_or("(no code)"), 64),
-                    program: v.get_str("program").map(|p| Clean::line(p, 64)),
-                    tail: tail.iter().filter_map(Value::as_str).take(TAIL_MAX).map(|l| Clean::line(l, cap::LOG_LINE)).collect(),
-                    argv: v.get_arr("argv").map(|a| a.iter().take(64).map(|x| Clean::line(x.as_str().unwrap_or("?"), cap::LOG_LINE)).collect()).unwrap_or_default(),
-                    status: v.get("status").and_then(Value::as_i64),
-                    signal: v.get("signal").and_then(Value::as_i64),
-                });
-            }
-            "end" => match v.get("exit").and_then(Value::as_i64) {
+            "stage_done" => self.on_stage_done(&v, ms),
+            "failed" if v.get_str("code") == Some("snapshots_failed") => self.on_snapshots_failed(&v),
+            "failed" => self.on_failed(&v),
+            "end" => match int_of(&v, "exit") {
                 Some(e) => {
                     self.ended = Some(e);
                     self.stopped = v.get_bool("stopped");
@@ -1607,47 +1519,196 @@ impl Follow {
         }
     }
 
+    fn on_start(&mut self, v: &Value) {
+        // autorewritten
+        if self.started {
+            return self.fail("a second start".to_string());
+        }
+        let (format, schema) = (v.get_str("format"), v.get_u64("schema"));
+        if format != Some("bko-holt-events") || schema != Some(1) {
+            return self.fail(unknown_format(format.unwrap_or("(none)"), schema));
+        }
+        self.started = true;
+        self.commit = v.get_bool("commit");
+        self.dry_run = v.get_bool("dry_run");
+        self.pid = v.get_u64("pid");
+        // Kept as they came, for the program and not for the screen.  One
+        // too long is left out: cut, it would be another value.
+        let short = |key: &str| v.get_str(key).filter(|s| s.len() <= 4096).map(str::to_string);
+        self.version = short("version");
+        self.plan_sha256 = short("plan_sha256");
+        self.log = short("log");
+        self.hostname = v.at(&["layout", "hostname"]).and_then(Value::as_str).map(|h| Clean::line(h, cap::HOSTNAME));
+        if let Some(names) = v.get_arr("stages") {
+            self.name_stages(names, v.get("stage_commands"));
+        }
+    }
+
+    /// The stages `start` names take the place of the usual ones, each
+    /// with its number of commands from `counts`.
+    fn name_stages(&mut self, names: &[Value], counts: Option<&Value>) {
+        // autorewritten
+        if names.len() > STAGES_MAX || names.iter().any(|x| x.as_str().is_none()) {
+            return self.fail("start's stages aren't a short list of names".to_string());
+        }
+        // A panic before the stages were known names none.
+        if !names.is_empty() {
+            self.stages = names.iter().filter_map(Value::as_str).map(Stage::new).collect();
+            self.stages_named = true;
+        }
+        for s in &mut self.stages {
+            s.commands = counts.and_then(|c| c.get_u64(s.name.as_str()));
+        }
+    }
+
+    /// Each problem is an object with a code, or only its text.
+    fn on_problems(&mut self, v: &Value) {
+        let one = |p: &Value| match p.as_str() {
+            Some(text) => (Clean::ours("other"), Clean::text(text, cap::PROBLEM)),
+            None => (line_of(p, "code", "other", 64), text_of(p)),
+        };
+        self.problems = Some(v.arr_at(&["problems"]).iter().take(PROBLEMS_MAX).map(one).collect());
+    }
+
+    /// A stage begins: the one before it is through, and its command and
+    /// figures leave the page.
+    fn on_stage(&mut self, v: &Value, ms: u64) {
+        // autorewritten
+        for s in self.stages.iter_mut().filter(|s| s.state == State::Running) {
+            s.state = State::Done;
+        }
+        if let Some(s) = self.stage_mut(v) {
+            s.state = State::Running;
+            s.from_ms = ms;
+        }
+        (self.now, self.doing) = (None, None);
+        (self.bytes, self.total, self.part) = (None, None, None);
+    }
+
+    /// A reason it doesn't know fails closed: the run isn't then plainly
+    /// done.
+    fn on_skip(&mut self, v: &Value) {
+        let known = matches!(v.get_str("state"), Some("done" | "nothing"));
+        self.odd_skip |= !known;
+        if let Some(s) = self.stage_mut(v) {
+            s.state = if known { State::Skipped } else { State::SkippedWhy };
+        }
+    }
+
+    /// A dry run's commands have no `cmd_done`: one after them means the
+    /// command ran.
+    fn on_cmd_done(&mut self, v: &Value) {
+        if std::mem::take(&mut self.would_pending) {
+            self.one_ran(v);
+        }
+        if int_of(v, "status") == Some(0) {
+            if let Some(s) = self.stage_mut(v) {
+                s.ran_well += 1;
+            }
+        }
+    }
+
+    /// A figure that is missing or null (a total not known yet) leaves the
+    /// last one as it is.
+    fn on_progress(&mut self, v: &Value) {
+        self.bytes = v.get_u64("bytes").or(self.bytes);
+        self.total = v.get_u64("total_bytes").or(self.total);
+        self.part = v.get_u64("part").zip(v.get_u64("parts")).or(self.part);
+    }
+
+    fn on_warning(&mut self, v: &Value) {
+        // autorewritten
+        self.warnings += 1;
+        let text = line_of(v, "text", "?", cap::PROBLEM);
+        // One that says why nothing goes on is shown at once, not only at
+        // the end, which may never come.
+        if v.get_bool("now") == Some(true) {
+            self.now = Some(text.clone());
+        }
+        let cmd = v.get_str("source") != Some("archiver");
+        if self.warned.iter().filter(|w| w.cmd == cmd).count() < WARNED_MAX {
+            self.warned.push(Warning { cmd, text });
+        }
+    }
+
+    fn on_stage_done(&mut self, v: &Value, ms: u64) {
+        if let Some(s) = self.stage_mut(v) {
+            s.state = if v.get_bool("checked") == Some(false) { State::Would } else { State::Done };
+            s.took_ms = Some(ms.saturating_sub(s.from_ms));
+            s.would_restore = WouldRestore::of(v);
+        }
+        (self.now, self.doing) = (None, None);
+    }
+
+    /// Only snapshots failed: every stage is through all the same, so this
+    /// isn't `on_failed`.
+    fn on_snapshots_failed(&mut self, v: &Value) {
+        // One the backup hasn't got isn't missing: a warning said so.
+        let in_backup = |x: &&Value| x.get_str("state") != Some("not-in-backup");
+        let missing: Vec<&Value> = v.arr_at(&["missing"]).iter().filter(in_backup).take(MISSING_MAX).collect();
+        self.kept = missing.iter().any(|x| x.get_str("kept_as").is_some());
+        let warning = |x: &&Value| Warning { cmd: true, text: line_of(x, "text", "?", cap::PROBLEM) };
+        self.missing = Some(missing.iter().map(warning).collect());
+    }
+
+    fn on_failed(&mut self, v: &Value) {
+        // autorewritten
+        let stage = match self.stage_mut(v) {
+            Some(s) => {
+                s.state = State::Failed;
+                // It names a command: that one ran, whether or not its own
+                // event came.
+                if int_of(v, "n").is_some() {
+                    s.ran = s.ran.max(1);
+                }
+                s.name.clone()
+            }
+            None => line_of(v, "stage", "?", 32),
+        };
+        let log_line = |s: &str| Clean::line(s, cap::LOG_LINE);
+        self.failed = Some(Failure {
+            stage,
+            text: text_of(v),
+            code: line_of(v, "code", "(no code)", 64),
+            program: v.get_str("program").map(|p| Clean::line(p, 64)),
+            tail: v.arr_at(&["tail"]).iter().filter_map(Value::as_str).take(TAIL_MAX).map(log_line).collect(),
+            argv: v.arr_at(&["argv"]).iter().take(64).map(|word| log_line(word.as_str().unwrap_or("?"))).collect(),
+            status: int_of(v, "status"),
+            signal: int_of(v, "signal"),
+        });
+    }
+
     /// The text above the gauge: a row a stage, then what runs now.
     pub fn text(&self, ms: u64) -> Clean {
-        let mut s = String::new();
-        for st in &self.stages {
-            let label = stage_label(st.name.as_str()).unwrap_or(st.name.as_str());
-            let (mark, after) = match st.state {
-                State::Waiting => ("[ ]", String::new()),
-                State::Running => ("[>]", format!("running for {}", secs(ms.saturating_sub(st.from_ms)))),
-                State::Done => ("[x]", st.took_ms.map(secs).unwrap_or_default()),
-                State::Would => ("[~]", st.would_restore.as_ref().and_then(WouldRestore::words).unwrap_or_else(|| format!("would run {} command{}", st.would, if st.would == 1 { "" } else { "s" }))),
-                State::Skipped => ("[-]", "nothing to do".to_string()),
-                State::SkippedWhy => ("[-]", "skipped, why unknown".to_string()),
-                State::Failed => ("[!]", "FAILED".to_string()),
-            };
-            let row = format!("  {mark} {label:<26}{after}");
-            s.push_str(row.trim_end());
-            s.push('\n');
-        }
-        s.push('\n');
-        match (&self.now, self.started) {
-            (Some(n), _) => s.push_str(&format!("Now: {}.", n.as_str())),
-            (None, false) => s.push_str("Now: starting bko-holt."),
-            (None, true) => match self.stages.iter().find(|st| st.state == State::Running) {
-                Some(st) => s.push_str(&format!("Now: {}.", stage_label(st.name.as_str()).unwrap_or(st.name.as_str()))),
-                None => s.push_str("Now: between stages."),
-            },
-        }
+        let rows: String = self.stages.iter().map(|st| stage_row(st, ms) + "\n").collect();
         // Every piece from outside is a Clean line already.
-        Clean::text(&s, cap::PROBLEM)
+        Clean::text(&format!("{rows}\nNow: {}.", self.now_words()), cap::PROBLEM)
+    }
+
+    /// What runs now: the command, else the stage it is in.
+    fn now_words(&self) -> &str {
+        match &self.now {
+            Some(now) => now.as_str(),
+            None if !self.started => "starting bko-holt",
+            None => self.stages.iter().find(|st| st.state == State::Running).map_or("between stages", label),
+        }
     }
 
     /// The bar, from `progress` events; None before any, or while the
     /// total isn't known.
     pub fn pct(&self) -> Option<u8> {
-        let (b, t) = (self.bytes?, self.total?);
-        Some(if t == 0 { 100 } else { (u128::from(b.min(t)) * 100 / u128::from(t)).min(100) as u8 })
+        let (bytes, total) = (self.bytes?, self.total?);
+        if total == 0 {
+            return Some(100);
+        }
+        // In u128: a hundred times the bytes may not fit in a u64.
+        Some((u128::from(bytes.min(total)) * 100 / u128::from(total)) as u8)
     }
 
     /// The line under the bar: the figures, from `progress` events (no
     /// file count: J17), which archiver run, and the warnings so far.
     pub fn figures(&self) -> Clean {
+        // autorewritten
         let mut parts: Vec<String> = Vec::new();
         match (self.bytes, self.total) {
             (Some(b), Some(t)) => parts.push(format!("{} of {}", size(b.min(t)), size(t))),
@@ -1658,8 +1719,7 @@ impl Follow {
             parts.push(format!("part {p} of {ps}"));
         }
         if self.warnings > 0 {
-            let n = u64::try_from(self.warnings).unwrap_or(u64::MAX);
-            parts.push(format!("{} warning{}", thousands(n), if n == 1 { "" } else { "s" }));
+            parts.push(format!("{} warning{}", thousands(self.warnings as u64), plural(self.warnings)));
         }
         Clean::line(&parts.join("   "), cap::LINE)
     }

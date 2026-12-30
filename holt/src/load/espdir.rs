@@ -38,7 +38,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 /// Whether PATH is one directory right under `TREE_ESP_DIR`, of the names
-/// source open gives them (a PARTUUID, a kernel name).  Such a path stays
+/// source open gives them (a PARTUUID, a volume ID, a kernel name).  Such a path stays
 /// below the target it is put after.
 pub(crate) fn is_tree_esp_path(path: &str) -> bool {
     path.strip_prefix(TREE_ESP_DIR)

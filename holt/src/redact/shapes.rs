@@ -946,6 +946,18 @@ fn json_strings(s: &str, key: &str, ends: &[char]) -> impl Iterator<Item = Optio
     })
 }
 
+/// The names of the directories where source open has the ESPs that nothing
+/// mounts (`crate::boot::TREE_ESP_DIR`), in the backup and on the stick.
+pub(super) fn esp_places(s: &str) -> impl Iterator<Item = &str> {
+    ["/run/bko-esp/", "/run/bko-holt/source/esp/"]
+        .into_iter()
+        .flat_map(move |dir| s.split(dir).skip(1))
+        .filter_map(|rest| {
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .next()
+        })
+}
+
 /// The login names in udisks' mount points, /run/media/USER/VOLUME (true)
 /// and /media/USER/VOLUME (false: there the folder can be anything else).
 pub(super) fn media_users(s: &str) -> Vec<(&str, bool)> {

@@ -455,3 +455,30 @@ fn values_given_one_by_one() {
     let all = format!("{addresses} & User ada & User? ada & Hostname? oak; {log}|");
     given(|c| c.learn_text(log), &all);
 }
+
+/// Where source open has an ESP that nothing mounts, in a log without the
+/// dump: the volume ID or PARTUUID it goes by is learned from the path, and
+/// replaced everywhere.  A kernel name is kept.
+#[test]
+fn an_esp_copys_place_names_it() {
+    for (name, is_id) in [
+        ("1A34-ABCD", true),
+        ("0b0b0b0b-0000-4000-8000-000000000001", true),
+        ("1a2b3c4d-01", true),
+        ("vdb1", false),
+        ("nvme0n1p1", false),
+    ] {
+        for dir in ["/run/bko-esp", "/run/bko-holt/source/esp"] {
+            let log = format!(
+                "umount: {dir}/{name}: target is busy\nmounted at {dir}/{name}/EFI, \"{name}\"\n"
+            );
+            let mut c = Collector::new();
+            c.learn_text(&log);
+            let r = c.seal();
+            let out = r.text(&log);
+            let id = name.trim_end_matches("-01");
+            assert_eq!(out.contains(id), !is_id, "{out}");
+            assert_eq!(r.unredact(&out), log);
+        }
+    }
+}

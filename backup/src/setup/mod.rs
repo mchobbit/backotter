@@ -791,57 +791,50 @@ fn root_uuid(layout: &Value) -> Option<String> {
 /// newest not tagged `bko-damaged`, a `bko-unchecked` one whose system.json
 /// is missing or unreadable passed over.  One whose tree is no longer in
 /// the index is passed over too, but when nothing else is found the first
-/// such is the answer (`Missing`), never "no snapshot": the repository
-/// holds snapshots, possibly another machine's.
+/// such is the answer (a `Doc` that can't be read), never "no snapshot":
+/// the repository holds snapshots, possibly another machine's.
 fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem, Stop> {
-    let order: Vec<&Snapshot> = snaps
+    // autorewritten
+    use decide::NewestSystem;
+    let (damaged, sound): (Vec<&Snapshot>, Vec<&Snapshot>) = snaps
         .iter()
         .rev()
-        .filter(|s| !s.has_tag(decide::DAMAGED_TAG))
-        .chain(
-            snaps
-                .iter()
-                .rev()
-                .filter(|s| s.has_tag(decide::DAMAGED_TAG)),
-        )
-        .collect();
+        .partition(|s| s.has_tag(decide::DAMAGED_TAG));
+    // The first passed over, and the first whose tree is lost.
     let mut passed = None;
-    let mut lost: Option<String> = None;
-    for s in order.into_iter().take(64) {
+    let mut lost = None;
+    for s in sound.into_iter().chain(damaged).take(64) {
         let read = match r.dump(
             &s.id,
             crate::run::SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            Ok(Dumped::NotInTree) => decide::NewestSystem::Missing(s.id.clone()),
-            Ok(Dumped::Bytes(b)) => decide::NewestSystem::Doc(
+            Ok(Dumped::NotInTree) => NewestSystem::Missing(s.id.clone()),
+            Ok(Dumped::Bytes(b)) => NewestSystem::Doc(
                 s.id.clone(),
                 String::from_utf8(b)
                     .map_err(|_| "not UTF-8".to_string())
                     .and_then(|t| bko_holt::json::parse(&t).map_err(|e| format!("{e:?}"))),
             ),
             Err(e) if crate::run::parse_lost_from_index(&e) => {
-                lost.get_or_insert_with(|| s.id.clone());
+                lost.get_or_insert(&s.id);
                 continue;
             }
             Err(e) => return Err(failed("snapshot_read", e)),
         };
-        if decide::passes_over(s, &read) {
-            passed.get_or_insert(read);
-            continue;
+        if !decide::passes_over(s, &read) {
+            return Ok(read);
         }
-        return Ok(read);
+        passed.get_or_insert(read);
     }
-    Ok(passed
-        .or_else(|| {
-            lost.map(|id| {
-                decide::NewestSystem::Doc(
-                    id,
-                    Err("its tree is no longer in the repository's index".into()),
-                )
-            })
-        })
-        .unwrap_or(decide::NewestSystem::NoSnapshot))
+    Ok(match (passed, lost) {
+        (Some(read), _) => read,
+        (None, Some(id)) => NewestSystem::Doc(
+            id.clone(),
+            Err("its tree is no longer in the repository's index".into()),
+        ),
+        (None, None) => NewestSystem::NoSnapshot,
+    })
 }
 
 /// The password in the work folder's NAME (0600, in RAM), for rustic-bko;
@@ -849,11 +842,7 @@ fn newest_system(r: &Rustic, snaps: &[Snapshot]) -> Result<decide::NewestSystem,
 /// password but for a letter).
 fn password_file(work: &Path, name: &str, pw: &str) -> Result<PathBuf, Stop> {
     let p = work.join(name);
-    if let Ok(m) = p.symlink_metadata() {
-        if m.is_file() {
-            crate::run::zero_file(&p, m.len());
-        }
-    }
+    zero_out(&p);
     state::write_file(work, name, pw.as_bytes()).map_err(|e| failed("work", e))?;
     Ok(p)
 }
@@ -873,14 +862,14 @@ fn probe_password(h: &dyn SetupHost) -> String {
 /// Exit 1 when STOP (SIGTERM, SIGINT or SIGHUP) came while setup worked
 /// (at a prompt it ends setup at once: `ask::interrupted_at_prompt`).
 fn stopped(stop: Option<&'static AtomicBool>) -> Result<(), Stop> {
-    match stop {
-        Some(f) if f.load(Ordering::SeqCst) => Err(Stop::new(
+    if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        return Err(Stop::new(
             Exit::Failed,
             "interrupted",
             "stopped by a signal",
-        )),
-        _ => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 /// E, with what a setup that made a new repository leaves: the repository,
@@ -904,55 +893,53 @@ fn with_made(mut e: Stop, made: Option<(&str, &str)>) -> Stop {
 ///
 /// Exit 2, naming the file.
 fn check_words_file(words: &Path, run: Option<&Path>, top: Option<&Path>) -> Result<(), Stop> {
-    use std::os::unix::fs::MetadataExt;
+    // autorewritten
+    let bad = |why: &str| bad_answer(format!("recovery_words_file {}{why}", words.display()));
     let dir = words.parent().unwrap_or(Path::new("/"));
-    let real = std::fs::canonicalize(dir).map_err(|e| {
-        bad_answer(format!(
-            "recovery_words_file {}: {}: {e}",
-            words.display(),
-            dir.display()
-        ))
-    })?;
-    let under = |base: &Path| std::fs::canonicalize(base).is_ok_and(|b| real.starts_with(b));
-    if run.is_some_and(under) {
-        return Err(bad_answer(format!(
-            "recovery_words_file {} is in setup's own folder, which is gone when setup ends: name a file elsewhere",
-            words.display()
-        )));
+    let real = std::fs::canonicalize(dir).map_err(|e| bad(&format!(": {}: {e}", dir.display())))?;
+    if run.is_some_and(|run| is_under(&real, run)) {
+        return Err(bad(
+            " is in setup's own folder, which is gone when setup ends: name a file elsewhere",
+        ));
     }
-    if let Some(top) = top {
-        // A mount's root: its file system by device; else (a test's
-        // folder) by path.
-        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        let mount_root = dev(top).is_some() && top.parent().and_then(dev) != dev(top);
-        let on_target = if mount_root {
-            dev(&real) == dev(top)
-        } else {
-            under(top)
-        };
-        if on_target {
-            return Err(bad_answer(format!(
-                "recovery_words_file {} is on the backup drive: the words would lie in the clear beside the repository they open; name a file elsewhere",
-                words.display()
-            )));
-        }
+    if top.is_some_and(|top| is_on_target(&real, top)) {
+        return Err(bad(
+            " is on the backup drive: the words would lie in the clear beside the repository they open; name a file elsewhere",
+        ));
     }
     Ok(())
 }
 
+/// Whether folder REAL, a real path, is BASE or under it.
+fn is_under(real: &Path, base: &Path) -> bool {
+    std::fs::canonicalize(base).is_ok_and(|b| real.starts_with(b))
+}
+
+/// Whether folder REAL, a real path, is on the target mounted at TOP: by
+/// the file system's device when TOP is a mount's root, else (a test's
+/// folder) by its path.
+fn is_on_target(real: &Path, top: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    let mount_root = dev(top).is_some() && top.parent().and_then(dev) != dev(top);
+    if mount_root {
+        dev(real) == dev(top)
+    } else {
+        is_under(real, top)
+    }
+}
+
 /// This machine's DMI system UUID and the one the newest snapshot's
-/// system.json NEWEST names, when both are known and differ.
+/// system.json NEWEST names, when both are known and differ: theirs, then
+/// ours.
 fn other_dmi(full: &Value, newest: &decide::NewestSystem) -> Option<(String, String)> {
     let decide::NewestSystem::Doc(_, Ok(v)) = newest else {
         return None;
     };
-    let ours = full
-        .str_at(&["host", "dmi", "product_uuid"])
-        .filter(|s| !s.is_empty())?;
-    let theirs = v
-        .str_at(&["machine", "dmi", "system_uuid"])
-        .filter(|s| !s.is_empty())?;
-    (!ours.eq_ignore_ascii_case(theirs)).then(|| (theirs.to_string(), ours.to_string()))
+    let known = |v: &Value, at: &[&str]| v.str_at(at).filter(|s| !s.is_empty()).map(String::from);
+    let ours = known(full, &["host", "dmi", "product_uuid"])?;
+    let theirs = known(v, &["machine", "dmi", "system_uuid"])?;
+    (!ours.eq_ignore_ascii_case(&theirs)).then_some((theirs, ours))
 }
 
 #[allow(

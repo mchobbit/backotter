@@ -253,91 +253,95 @@ pub fn recorded(
     list
 }
 
-/// What `update` writes: the machine's system.json as the backup holds
-/// it (TEXT, its bytes, and DOC, parsed), and the folder it goes in (its
-/// `machine.install_id`).
+/// What `update` writes: a machine's system.json, as the backup holds it.
 pub struct ToWrite<'a> {
+    /// Its very text.
     pub text: &'a str,
+    /// TEXT, parsed.
     pub doc: &'a Value,
+    /// The machine's folder under `MACHINES`: its `machine.install_id`.
     pub folder: &'a str,
 }
 
+/// A stop with exit status 1.
 fn failed(code: &'static str, why: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, why.to_string())
 }
 
+/// A stop with exit status 3.
 fn refused(code: &'static str, why: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Refused, code, why.to_string())
 }
 
-/// Writes W to the stick S (`find`'s, passed), as "How it writes" says:
-/// S looked for again first (`find::again`: the same disk, partition and
-/// marker, every condition passed again, the partition free in any
-/// namespace), its config partition mounted with `flush`, its
-/// `stick.json` S's (the marker's `image_id`, S's `stick_id`), a leftover
-/// `system.json.new` and `stick.json.new` removed, `stick.json`'s
-/// `stick_id` set on the first write, `Room` filled, bko-holt's `stick_write` and its `write_steps`
-/// carried out in order, then unmounted, mounted again read-only and what
-/// was written checked (the bytes and the sha256), and unmounted.
+/// Writes W to the stick S (`find`'s, passed), as stick-config.md's "How it
+/// writes" says:
 ///
-/// A stick whose folder for this machine holds another machine's
-/// system.json, or one of this repository with a later `sequence`, is
-/// refused (exit 3), nothing written, whoever asks (a run, `bko-backup
-/// stick`).  STOP set before the first write
-/// stops it, nothing written; once the steps begin they run to their end
-/// (each is short, and their order is what makes a cut-off write safe:
-/// bko-holt's `write_steps`).
+/// 1. S is looked for again (`find::again`): the same disk, partition and
+///    marker, every condition passed again, the partition free in any
+///    namespace.
+/// 2. Its config partition is mounted with `flush`, written (`write::write`)
+///    and unmounted.
+/// 3. It is mounted again read-only, what was written is checked
+///    (`write::check`: the bytes, the sha256, the `stick_id`), and it is
+///    unmounted.
+///
+/// STOP set before the first write stops it, nothing written.  Once the
+/// steps begin they run to their end: each is short, and their order is what
+/// makes a cut-off write safe (bko-holt's `write_steps`).
 ///
 /// # Errors
 ///
-/// Refused (3) as above, or the stick isn't S now (`stick_changed`,
-/// `in_use`); failed (1): a mount, a write or the check.
+/// Refused (3), nothing written, whoever asks (a run, `bko-backup stick`):
+/// the stick isn't S now (`stick_changed`) or no longer passes (`in_use`,
+/// say), or its folder for this machine holds another machine's system.json,
+/// or one of this repository with a later `sequence`.  Failed (1): stopped,
+/// or a mount, a write, the check or an unmount failed.
 pub fn update(
     m: &mut dyn Media,
     s: &find::Stick,
     w: &ToWrite<'_>,
     stop: Option<&AtomicBool>,
 ) -> Result<Outcome, Stop> {
+    // autorewritten
     find::again(m, s, find::Level::Write)?;
+    let words = s.words();
+    let fail = |code, why: String| failed(code, format!("{words}: {why}"));
+
     let at = m
         .mount(&s.config_dev, true)
-        .map_err(|e| failed("stick_mount_failed", format!("{}: {e}", s.words())))?;
-    let done = write::write(m, &at, s, w, stop);
-    let off = m.unmount();
-    let (outcome, expect) = done?;
-    if let Err(e) = off {
-        return Err(failed(
+        .map_err(|e| fail("stick_mount_failed", e))?;
+    // Unmounted whatever became of the write, whose own error comes first.
+    let written = write::write(m, &at, s, w, stop);
+    let unmounted = m.unmount();
+    let (outcome, expect) = written?;
+    unmounted.map_err(|e| {
+        fail(
             "stick_write_failed",
-            format!(
-                "{}: written, but the partition couldn't be unmounted to check it ({e}); `bko-backup stick` again",
-                s.words()
-            ),
-        ));
-    }
-    // Mounted again read-only: what the stick will read.
+            format!("written, but the partition couldn't be unmounted to check it ({e}); `bko-backup stick` again"),
+        )
+    })?;
+
+    // Mounted again, it shows what the stick holds, not what was cached.
     let at = m.mount(&s.config_dev, false).map_err(|e| {
-        failed(
+        fail(
             "stick_check_failed",
-            format!(
-                "{}: written, but not mounted again to check it: {e}",
-                s.words()
-            ),
+            format!("written, but not mounted again to check it: {e}"),
         )
     })?;
     let checked = write::check(&at, w.folder, &expect, &outcome.stick_id);
-    let off = m.unmount();
+    let unmounted = m.unmount();
     checked.map_err(|e| {
-        failed(
+        fail(
             "stick_check_failed",
-            format!("{}: what was written doesn't read back: {e}", s.words()),
+            format!("what was written doesn't read back: {e}"),
         )
     })?;
-    if let Err(e) = off {
-        return Err(failed(
+    unmounted.map_err(|e| {
+        fail(
             "stick_write_failed",
-            format!("{}: checked, but not unmounted: {e}", s.words()),
-        ));
-    }
+            format!("checked, but not unmounted: {e}"),
+        )
+    })?;
     Ok(outcome)
 }
 

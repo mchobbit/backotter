@@ -7966,6 +7966,16 @@ fn esp_copies_with_one_partuuid_dont_hide_each_other() {
     }
 }
 
+/// What a dump finds in the state after source open mounted two ESP copies on
+/// cloned disks (vdb1 and vdc1, one PARTUUID), whose volume IDs are VOLUMES.
+pub(crate) fn twin_esps(volumes: [&str; 2]) -> Vec<crate::sys::TreeEsp> {
+    let root = [("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"), ("boot/efi/.k", ""), ("run/x", "")];
+    let f = esp_machine_of(&root, Some(volumes.map(|id| (PU_B, id))), "");
+    let (code, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+    ok_or_show(code, &v, &f);
+    super::state::State::load(&f, STATE).unwrap().unwrap().tree_esps
+}
+
 /// A root with no /run directory (the snapshot would get one it never
 /// had), or whose own /run holds a bko-esp (the backup's would mix with
 /// it), leaves the copies to coverage: refused, or listed.

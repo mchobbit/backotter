@@ -44,28 +44,28 @@ fn with_copy() -> Tree {
 }
 
 fn dump(t: &Tree) -> Value {
-    dump_of(t, &[("nvme2n1p1", COPY_PU)])
+    let copy = TreeEsp {
+        dev: "nvme2n1p1".into(),
+        path: format!("/run/bko-esp/{COPY_PU}"),
+        options: "ro,umask=0077,utf8".into(),
+        at: COPY_AT.into(),
+    };
+    dump_of(t, vec![copy])
 }
 
-/// T's dump, COPIES (a device and the name of its place) opened with it.
-fn dump_of(t: &Tree, copies: &[(&str, &str)]) -> Value {
+/// T's dump, the ESP copies COPIES opened with it.
+fn dump_of(t: &Tree, copies: Vec<TreeEsp>) -> Value {
     let mut runner = FakeRunner::default();
-    for (dev, _) in copies {
+    for TreeEsp { dev, .. } in &copies {
         let at = format!("{}/esp-{dev}", crate::sys::RUN_DIR);
         runner = runner
             .with(&format!("mount -t vfat -o ro,noexec,nodev,nosuid /dev/{dev} {at}"), "")
             .with(&format!("umount {at}"), "");
     }
-    let tree_esp = |(dev, name): &(&str, &str)| TreeEsp {
-        dev: (*dev).into(),
-        path: format!("/run/bko-esp/{name}"),
-        options: "ro,umask=0077,utf8".into(),
-        at: format!("/run/bko-holt/source/esp/{name}"),
-    };
     let sys = Sys::new(t.root(), Box::new(runner), true).with_source(Some(SourceChroot {
         altroot: "/mnt/bko-src".into(),
         etc_upper: None,
-        tree_esps: copies.iter().map(tree_esp).collect(),
+        tree_esps: copies,
         ..Default::default()
     }));
     let os = crate::osrel::read(&sys);
@@ -192,46 +192,44 @@ fn load_fills_the_copy_and_takes_its_directories_away() {
     );
 }
 
-/// Two copies on cloned disks, with one PARTUUID: source open gave each its
-/// own place (by its volume ID; by its kernel name where that is the same
-/// too), the dump lists both with their own files, and load mounts each
-/// place's files on the disk they are from.
+/// Two copies on cloned disks, with one PARTUUID, their volume IDs different
+/// or the same: where source open puts them, the dump lists both with their
+/// own files, and load mounts each place's files on the disk they are from.
 #[test]
 fn copies_with_one_partuuid_go_back_each_to_its_own_disk() {
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
-    for (volume, places) in [
-        (0x1234_abcd, ["5678-ABCD", "1234-ABCD"]),
-        (0x5678_abcd, ["nvme2n1p1", "nvme3n1p1"]),
-    ] {
-        let mut img = vec![0u8; 48 * MIB];
-        write_gpt(
-            &mut img,
-            512,
-            &GptSpec {
-                disk_guid: "6f1c2c3d-0000-4000-8000-00000000bbbb",
-                parts: vec![(ESP, COPY_PU, 2048, 73727, 0, "")],
-            },
-        );
-        put(&mut img, 2048, &fat::sample::fat32(71680, volume, ""));
-        let t = with_copy();
-        t.disk("nvme3n1", "259:5", &img, 512)
-            .partition("nvme3n1", "nvme3n1p1", "259:6", 1, 2048, 71680, &img)
-            .file("/sys/block/nvme3n1/device/model", "CT2000P3SSD8\n")
-            .file("/sys/block/nvme3n1/device/serial", "2240E6789ABE\n")
-            .file(&format!("{}/esp-nvme3n1p1/EFI/other/x.efi", crate::sys::RUN_DIR), vec![3u8; 500]);
-        let [b, c] = places;
-        // Mounted on the stick as source open did it.
-        let mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
-        let [at_b, at_c] = places.map(|name| format!("/run/bko-holt/source/esp/{name}"));
-        t.file(
-            "/proc/self/mountinfo",
-            format!("{}45 43 259:6 / {at_c} ro,relatime shared:14 - vfat /dev/nvme3n1p1 ro,fmask=0077,dmask=0077\n", mi.replace(COPY_AT, &at_b)),
-        );
-        let v = dump_of(&t, &[("nvme2n1p1", b), ("nvme3n1p1", c)]);
+    for volume in [0x1234_abcd, 0x5678_abcd] {
+        let t = uefi_shim();
+        let run = crate::sys::RUN_DIR;
+        let mut mi = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        let id = format!("{:04X}-{:04X}", volume >> 16, volume & 0xffff);
+        let copies = crate::source::tests::twin_esps(["5678-ABCD", &id]);
+        for (n, (copy, volume)) in copies.iter().zip([0x5678_abcd, volume]).enumerate() {
+            let mut img = vec![0u8; 48 * MIB];
+            write_gpt(
+                &mut img,
+                512,
+                &GptSpec {
+                    disk_guid: "6f1c2c3d-0000-4000-8000-00000000bbbb",
+                    parts: vec![(ESP, COPY_PU, 2048, 73727, 0, "")],
+                },
+            );
+            put(&mut img, 2048, &fat::sample::fat32(71680, volume, ""));
+            let TreeEsp { dev, at, .. } = copy;
+            let (disk, devno) = (&dev[..3], format!("252:{}", 16 * n + 17));
+            t.disk(disk, &format!("252:{}", 16 * n + 16), &img, 512)
+                .partition(disk, dev, &devno, 1, 2048, 71680, &img)
+                .file(&format!("/sys/block/{disk}/serial"), format!("QM00{}\n", n + 2))
+                .file(&format!("{run}/esp-{dev}/EFI/debian/shimx64.efi"), vec![1u8; 300]);
+            mi += &format!("{} 26 {devno} / {at} ro,relatime shared:13 - vfat /dev/{dev} ro\n", n + 44);
+        }
+        t.file(&format!("{run}/esp-vdc1/EFI/other/x.efi"), vec![3u8; 500])
+            .file("/proc/self/mountinfo", mi);
+        let [b, c] = [0, 1].map(|i| copies[i].path.clone());
+        let v = dump_of(&t, copies);
         // A volume ID in a place is redacted as anywhere else.
         let (redacted, _) = crate::redact::redact(&v);
         assert!(!redacted.pretty().contains("-ABCD"), "{}", redacted.pretty());
-        let [b, c] = places.map(|name| format!("/run/bko-esp/{name}"));
         let esps = arr(&v, &["boot", "esps"]);
         let read: Vec<(&str, &str, usize)> = esps[1..]
             .iter()
@@ -240,13 +238,13 @@ fn copies_with_one_partuuid_go_back_each_to_its_own_disk() {
                 (s(e, &["device"]), s(e, &["mounted_at"]), files)
             })
             .collect();
-        assert_eq!(read, [("nvme2n1p1", b.as_str(), 2), ("nvme3n1p1", c.as_str(), 1)]);
+        assert_eq!(read, [("vdb1", b.as_str(), 1), ("vdc1", c.as_str(), 2)]);
         let layout = Layout::from_json(v).unwrap();
         let Ok(Parsed::Run(opts)) = crate::load::parse_args(&["l.json".to_string()]) else {
             unreachable!()
         };
         // (The disks the other way round: the place says which is which.)
-        let pairs = [("nvme1n1", "vda"), ("nvme2n1", "vdc"), ("nvme3n1", "vdb")];
+        let pairs = [("nvme1n1", "sda"), ("vdb", "sdc"), ("vdc", "sdb")];
         let mapping = Mapping {
             pairs: pairs.map(|(from, to)| (from.into(), to.into())).to_vec(),
             ..Mapping::default()
@@ -258,7 +256,7 @@ fn copies_with_one_partuuid_go_back_each_to_its_own_disk() {
         let line = |c: &commands::Cmd| c.argv.join(" ");
         let mounts: Vec<String> = plan.stage(Stage::Mount).iter().map(line).collect();
         let boot: Vec<String> = plan.stage(Stage::Boot).iter().map(line).collect();
-        for (dev, path) in [("/dev/vdc1", &b), ("/dev/vdb1", &c)] {
+        for (dev, path) in [("/dev/sdc1", &b), ("/dev/sdb1", &c)] {
             let at = format!("{}{path}", opts.target);
             let on: Vec<&String> = mounts.iter().filter(|m| m.ends_with(&format!(" {at}")) && m.starts_with("mount ")).collect();
             assert_eq!(on.len(), 1, "{mounts:#?}");

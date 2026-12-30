@@ -289,48 +289,55 @@ fn key_file(dataset: &Value) -> Option<&str> {
 /// openKylin's /backup (docs/design/openkylin.md, "bko-holt support";
 /// the user's decision, 2026-12-13): the backup LV (ext4 `KYLIN-BACKUP`)
 /// the installer's `set_backup` fills (`backup/current`, `backup/snapshots`)
-/// and kylin's backup tool writes to, which fstab mounts `noauto`, so
-/// nothing has it mounted at dump time.  As `ABRoot`'s init LV
-/// (`crate::abroot`), a source with no `from`, at /backup, with the
-/// read-only mount a backup makes there; load mounts it from fstab for the
-/// restore.  Only on `openKylin` (os-release's ID `openkylin`), for
-/// fstab's `noauto` /backup whose device resolved, when no source has
-/// /backup already.  `FS_OF` gives the resolved device's (node, type) when
-/// it holds a file system that nothing mounts.
+/// and kylin's backup tool writes to.  Fstab mounts it `noauto`, so nothing
+/// has it mounted at dump time: like `ABRoot`'s init LV (`crate::abroot`) it is
+/// a source with no `from`, but with the read-only mount a backup makes at
+/// /backup.  Load mounts it from fstab for the restore.
+///
+/// Only on openKylin (`OS_ID`, os-release's ID, is `openkylin`), for the first
+/// `noauto` /backup of FSTAB whose device resolved, when none of SOURCES has
+/// /backup already.  `FS_OF` gives that device's (node, type) when it holds a
+/// filesystem that nothing mounts.
 pub fn kylin_backup(
     os_id: Option<&str>,
     fstab: &[(&mounts::FstabEntry, Option<String>)],
     sources: &[BackupSource],
     fs_of: &dyn Fn(&str) -> Option<(String, String)>,
 ) -> Option<BackupSource> {
+    // autorewritten
     const AT: &str = "/backup";
+    const NOTE: &str = "openKylin's /backup (kylin's backup tool's LV), which fstab mounts noauto: \
+        not mounted on the running system; a backup mounts it read-only here as `mount` says \
+        (its `command`, `bko-holt ro-mount`, for an ext4: the options alone read stale files \
+        if it wasn't cleanly unmounted), reads it, and unmounts it; load mounts it from fstab \
+        for the restore";
     // DECISION(openkylin-backup-volume): openKylin's own /backup volume is in the backup, though it
     // isn't mounted. Alternative: leave it out, as it holds backups of the same system.
     // User, 2026-12-13.
     if os_id != Some("openkylin") || sources.iter().any(|s| s.path == AT) {
         return None;
     }
-    let (_, dev) = fstab.iter().find(|(e, r)| {
-        e.file.trim_end_matches('/') == AT
-            && r.is_some()
-            && e.options.split(',').any(|o| o == "noauto")
-    })?;
-    let dev = dev.clone()?;
-    let (node, fstype) = fs_of(&dev)?;
+    let is_noauto = |e: &mounts::FstabEntry| e.options.split(',').any(|o| o == "noauto");
+    let device = fstab
+        .iter()
+        .filter(|(e, _)| e.file.trim_end_matches('/') == AT && is_noauto(e))
+        .find_map(|(_, resolved)| resolved.clone())?;
+    let (node, fstype) = fs_of(&device)?;
+    let mount = MountHint {
+        device: node.clone(),
+        fstype: fstype.clone(),
+        options: crate::rolog::clean_options(&fstype).to_string(),
+        command: crate::rolog::hint_command(&fstype, &node, AT),
+    };
     Some(BackupSource {
         path: AT.to_string(),
         from: None,
-        device: Some(dev),
-        fstype: fstype.clone(),
-        source: node.clone(),
+        device: Some(device),
+        fstype,
+        source: node,
         subvol: None,
-        mount: Some(MountHint {
-            options: crate::rolog::clean_options(&fstype).to_string(),
-            command: crate::rolog::hint_command(&fstype, &node, AT),
-            device: node,
-            fstype,
-        }),
-        note: Some("openKylin's /backup (kylin's backup tool's LV), which fstab mounts noauto: not mounted on the running system; a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for an ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it; load mounts it from fstab for the restore".into()),
+        mount: Some(mount),
+        note: Some(NOTE.to_string()),
     })
 }
 
@@ -338,25 +345,23 @@ pub fn kylin_backup(
 /// (`TrueNAS`'s boot-pool/.system/cores, at /var/db/system/cores and
 /// /var/lib/systemd/coredump): backed up once, at its first path, whose
 /// note names the others; load mounts it there only (the restored system
-/// mounts it again where it wants it).
+/// mounts it again where it wants it).  SOURCES has one source for a path.
 pub fn zfs_mounted_twice(sources: &mut Vec<BackupSource>) {
+    // autorewritten
     let mut i = 0;
     while i < sources.len() {
-        let s = &sources[i];
-        if s.fstype != "zfs" || s.from.is_none() {
-            i += 1;
-            continue;
-        }
-        let ds = s.source.clone();
+        let dataset = sources[i].source.clone();
+        let is_dataset = |s: &BackupSource| s.fstype == "zfs" && s.source == dataset;
+        let is_mounted = |s: &BackupSource| is_dataset(s) && s.from.is_some();
         let others: Vec<String> = sources[i + 1..]
             .iter()
-            .filter(|o| o.fstype == "zfs" && o.from.is_some() && o.source == ds)
-            .map(|o| o.path.clone())
+            .filter(|s| is_mounted(s))
+            .map(|s| s.path.clone())
             .collect();
-        if !others.is_empty() {
-            sources.retain(|o| !(o.fstype == "zfs" && o.source == ds && others.contains(&o.path)));
+        if is_mounted(&sources[i]) && !others.is_empty() {
+            sources.retain(|s| !(is_dataset(s) && others.contains(&s.path)));
             sources[i].note = Some(format!(
-                "ZFS dataset {ds} is also mounted at {}: backed up here only, once",
+                "ZFS dataset {dataset} is also mounted at {}: backed up here only, once",
                 others.join(", ")
             ));
         }

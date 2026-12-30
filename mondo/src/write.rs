@@ -847,7 +847,7 @@ impl Job<'_> {
         let failure = self.why_not("setting its owner", owned)?;
         if let Some(err) = failure.filter(|_| !fat) {
             said.owner = true;
-            self.owner_failed(&err.to_string());
+            self.owner_failed(&err.to_string(), false);
         }
         // Setuid for an owner it isn't meant for would be a hole.
         let mode = if said.owner && !is_dir {
@@ -905,13 +905,25 @@ impl Job<'_> {
             }
         } else {
             if other_owner && !said.owner {
-                let (uid, gid) = (got.uid(), got.gid());
-                self.owner_failed(&format!("the file system made it {uid}:{gid}"));
-                if !is_dir && !is_link && mode & 0o6000 != 0 {
+                let set = if !is_dir && !is_link && mode & 0o6000 != 0 {
                     // As in `dress`; it's 1777 or nothing now.
-                    let set = sys::chmod(&self.dir, self.name, mode & 0o1777);
-                    self.why_not("setting its mode", set)?;
+                    sys::chmod(&self.dir, self.name, mode & 0o1777)
+                } else {
+                    Ok(())
+                };
+                // They may never have been on, as the first try failed too.
+                let still_on = set.as_ref().err().filter(|_| got_mode & 0o6000 != 0);
+                let (uid, gid) = (got.uid(), got.gid());
+                let why = format!("the file system made it {uid}:{gid}");
+                self.owner_failed(&why, still_on.is_some());
+                if let Some(err) = still_on {
+                    let text = format!(
+                        "it is still {got_mode:04o}, as its setuid and setgid bits can't be \
+                         taken off again: {err}"
+                    );
+                    self.incomplete(Code::Mode, text);
                 }
+                self.why_not("setting its mode", set)?;
             }
             if other_mode && !said.mode {
                 let text = format!("the file system made it {got_mode:04o} instead of {mode:04o}");
@@ -924,9 +936,10 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn owner_failed(&mut self, why: &str) {
+    /// WHY says what went wrong; `still_on`: its setuid and setgid bits couldn't be taken off.
+    fn owner_failed(&mut self, why: &str, still_on: bool) {
         let e = self.e;
-        let bits = if e.kind != Kind::Dir && e.mode & 0o6000 != 0 {
+        let bits = if e.kind != Kind::Dir && e.mode & 0o6000 != 0 && !still_on {
             "; its setuid and setgid bits are left off"
         } else {
             ""
@@ -1419,11 +1432,12 @@ mod tests {
     use crate::media::Medium;
     use crate::meta::{Names, finish};
     use crate::room::Volume;
-    use crate::target::testing::{Tmp, as_root, mount_tmpfs, rel, run, target};
+    use crate::target::testing::{Tmp, as_root, mount_tmpfs, rel, run, target, unchecked};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -1827,6 +1841,52 @@ mod tests {
             );
             assert_eq!(w.said(7), [said]);
             assert_eq!(w.mode("e"), 0o755);
+        }
+    }
+
+    /// The file system took the owner and gave another, and then the bits can't be taken
+    /// off again, as the file went meanwhile.
+    #[test]
+    fn setuid_that_stays_for_another_owner_is_told() {
+        let t = Tmp::new("write-setuid-that-stays");
+        let mut w = World::on(unchecked(&t.0));
+        let off = "; its setuid and setgid bits are left off";
+        let still = |mode| {
+            let why = "as its setuid and setgid bits can't be taken off again";
+            Some(format!("it is still {mode}, {why}: {}", os(ENOENT)))
+        };
+        // What was asked for, what the first try gave, and whether it was told that it failed.
+        for (n, mode, gave, failed, end, more) in [
+            ("a", 0o4755, 0o4755, false, "", still("4755")),
+            ("b", 0o2711, 0o2711, false, "", still("2711")),
+            ("c", 0o6755, 0o600, true, off, None),
+            ("d", 0o755, 0o755, false, "", None),
+        ] {
+            let path = w.at(n);
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(gave)).unwrap();
+            let got = fs::metadata(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert_eq!(got.mode() & 0o7777, gave);
+            let (uid, gid) = (got.uid(), got.gid());
+            let e = Entry {
+                uid: uid + 1,
+                gid,
+                mode,
+                ..file(n)
+            };
+            let said = Said {
+                mode: failed,
+                times: true,
+                ..Said::default()
+            };
+            let (before, top) = (w.codes().len(), w.target.root().clone());
+            w.job(top, &e, |job| job.compare(&got, mode, false, said).unwrap());
+            let why = format!("the file system made it {uid}:{gid}{end}");
+            let owner = format!("owner {n}: can't be given to {}:{gid}: {why}", uid + 1);
+            let more = more.map(|m| format!("mode {n}: {m}"));
+            let want: Vec<_> = [owner].into_iter().chain(more).collect();
+            assert_eq!(w.said(before), want);
         }
     }
 

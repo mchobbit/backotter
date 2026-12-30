@@ -98,8 +98,7 @@ pub(crate) const UKI_SIZES: &str = concat!(
 
 /// `sh -c BOOTCTL_KEEP_ETC sh TARGET`: `bootctl install --no-variables` in
 /// TARGET, with /etc/kernel/entry-token left as the source had it.  Its
-/// status is bootctl's, or 1 when any other step fails: with a message, but
-/// for a token that can't be put back.
+/// status is bootctl's, or 1, with a message, when any other step fails.
 ///
 /// bootctl writes the entry token to that file (systemd's bootctl-install.c,
 /// install_entry_token) whenever the token isn't the machine ID or the entry
@@ -116,8 +115,7 @@ pub(crate) const UKI_SIZES: &str = concat!(
 /// back.
 ///
 /// A step that was stopped anywhere, by a kill (there is no trap) or a power
-/// cut, or that failed before the token was to be put back can be run again
-/// (audit mut-8).  What the source had
+/// cut, or that failed can be run again (audit mut-8).  What the source had
 /// stands in a symlink in the directory that changes,
 /// `.bko-entry-token.ref`, made in one step before anything is changed and
 /// removed when all is back.  Its text is "HAD MTIME": HAD is 1 if the source
@@ -160,11 +158,15 @@ pub(crate) const BOOTCTL_KEEP_ETC: &str = concat!(
     r#"case $h in 0 | 1) ;; *) fail "$p/$n isn't one that bko-holt made" ;; esac; "#,
     r#"if [ "$h" = 1 ] && ! is "$k"; then is "$f" || fail "$f, which the source had, is gone"; "#,
     r#"ln "$f" "$k" || fail "$f can't be kept by a link"; fi; "#,
+    // bootctl goes by the token, which a stop below may have left only as k.
+    r#"[ "$h" = 0 ] || is "$f" || ln "$k" "$f" || "#,
+    r#"fail "$f can't be put back for bootctl; the source's is $k, for a run again"; "#,
     r#"chroot "$t" bootctl install --no-variables; r=$?; "#,
     r#"if [ "$h" = 1 ]; then "#,
-    // If bootctl wrote nothing, both names are one file, and rename(2) would
-    // keep both: only the link goes.
-    r#"if [ "$f" -ef "$k" ]; then rm -f "$k"; else mv -f "$k" "$f" || r=1; fi; "#,
+    // The token goes first: if bootctl wrote nothing, both names are one
+    // file, and mv refuses that for a link that leads nowhere.
+    r#"{ rm -f "$f" && mv -f "$k" "$f"; } || "#,
+    r#"fail "$f can't be put back as the source had it; the source's is $k, for a run again"; "#,
     r#"else rm -f "$f" || fail "$f, which the source hadn't, can't be removed"; "#,
     // An /etc/kernel in which bootctl made more than the token stays.
     r#"[ "$p" = "$d" ] || [ ! -d "$d" ] || rmdir --ignore-fail-on-non-empty "$d" || "#,
@@ -1198,8 +1200,9 @@ mod tests {
     }
 
     /// The sources that the tests of a stop and of a failure start from.
-    const SOURCES: [&[&str]; 6] = [
+    const SOURCES: [&[&str]; 7] = [
         &["kernel/", "kernel/cmdline: ro", "kernel/entry-token: mine"],
+        &["kernel/", "kernel/entry-token -> gone"],
         &[
             "kernel/",
             "kernel/cmdline: ro",
@@ -1212,7 +1215,8 @@ mod tests {
     ];
 
     /// The source's `items`, the step killed at the calls `stops` of one run
-    /// after another, and then run to its end: all is as the source had it.
+    /// after another, and then run to its end: all is as the source had it, and
+    /// bootctl found the source's token, or one it wrote, every time.
     /// False if a run ended before its stop.
     ///
     /// One stop loses the directory's mtime: that between the last two steps,
@@ -1222,10 +1226,18 @@ mod tests {
         let source = [false, true].map(|mtimes| state(&b, mtimes));
         let target = b.target();
         let args = [target.to_str().unwrap()];
+        let bootctl_looks = format!(
+            r#"[ -e "$t/etc/kernel/entry-token" ] || [ -L "$t/etc/kernel/entry-token" ] || : >"$t/../unseen"; {bootctl}"#
+        );
         let mut mtime_kept = true;
         let mut calls = Vec::new();
         for stop in stops {
-            if !b.stopped(*stop, BOOTCTL_KEEP_ETC, &args, &[("BOOTCTL", bootctl)]) {
+            if !b.stopped(
+                *stop,
+                BOOTCTL_KEEP_ETC,
+                &args,
+                &[("BOOTCTL", &bootctl_looks)],
+            ) {
                 return false;
             }
             calls.push(b.log());
@@ -1233,7 +1245,7 @@ mod tests {
             let no_ref = last.starts_with("rm ") && last.ends_with("-token.ref");
             mtime_kept &= *stop == 0 || !no_ref;
         }
-        let ((status, ..), said) = keep_said(&b, bootctl, "");
+        let ((status, ..), said) = keep_said(&b, &bootctl_looks, "");
         let of_bootctl = if bootctl.ends_with("exit 4") { 4 } else { 0 };
         assert_eq!((status, &*said), (of_bootctl, ""), "{calls:#?}");
         assert_eq!(
@@ -1241,6 +1253,9 @@ mod tests {
             source[usize::from(mtime_kept)],
             "{bootctl}, stopped after {calls:#?}"
         );
+        let has_token = items.iter().any(|item| item.contains("entry-token"));
+        let unseen = b.dir.path().join("unseen").exists();
+        assert_eq!(unseen, !has_token, "{bootctl}, stopped after {calls:#?}");
         true
     }
 
@@ -1330,6 +1345,25 @@ mod tests {
         }
     }
 
+    /// A token that is only under its kept name, and can't be put back for
+    /// bootctl: bootctl isn't run, and a run again repairs it.
+    #[test]
+    fn bootctl_needs_the_token() {
+        let b = keep_bench(&[
+            "kernel/",
+            "kernel/.bko-entry-token: mine",
+            "kernel/.bko-entry-token.ref -> 1 1500000000.000000000",
+        ]);
+        let source = state(&b, true);
+        // readlink, then ln.
+        let ((status, ..), said) = keep_said(&b, WRITES, "2");
+        let says = "gentoo: T/etc/kernel/entry-token can't be put back for bootctl; the source's is T/etc/kernel/.bko-entry-token, for a run again\n";
+        assert_eq!((status, &*said), (1, says), "{:#?}", b.log());
+        assert_eq!(state(&b, true), source);
+        let after = ["kernel/", "kernel/entry-token: mine"].map(String::from);
+        assert_eq!(keep(&b, WRITES), (0, ["old", "kept"], after.to_vec()));
+    }
+
     /// Where a .ref doesn't say whose the token is, nothing is touched.
     #[test]
     fn bootctl_ref_that_says_too_little() {
@@ -1371,6 +1405,7 @@ mod tests {
             "ln -s 1 1600000000.000000000 T/etc/kernel/.bko-entry-token.ref",
             "ln T/etc/kernel/entry-token T/etc/kernel/.bko-entry-token",
             "chroot T bootctl install --no-variables",
+            "rm -f T/etc/kernel/entry-token",
             "mv -f T/etc/kernel/.bko-entry-token T/etc/kernel/entry-token",
             "rm -f T/etc/kernel/.bko-entry-token.ref",
             "touch -d @1600000000.000000000 T/etc/kernel",
@@ -1417,10 +1452,6 @@ mod tests {
                 if calls.len() < fail {
                     assert!(fail > 6, "{calls:#?}");
                     break;
-                }
-                if calls[fail - 1].starts_with("mv ") {
-                    assert_eq!((status, &*said), (1, ""), "{calls:#?}");
-                    continue;
                 }
                 if calls[fail - 1].starts_with("chroot ") {
                     assert_eq!((status, &*said), (9, ""), "{calls:#?}");

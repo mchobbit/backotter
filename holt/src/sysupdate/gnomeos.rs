@@ -370,67 +370,76 @@ fn booted_slot(
     Some(index)
 }
 
-/// A UKI of the kernel transfer: which slot its usrhash= (and every
-/// profile's and addon's) leads to.
+/// A UKI of the kernel transfer: every `usrhash=` it can boot with (its own,
+/// its profiles' and its addons'), and the slot each leads to; and whether it
+/// has booted well yet.
 fn uki_json(u: &UkiFile, slots: &[Slot<'_>], booted: Option<&str>, told: &mut Told) -> Value {
+    // autorewritten
+    let (path, version) = (u.path.as_str(), u.m.version.as_str());
+
+    // Its own command line, each profile's and each addon's can have one.
+    let profiles = u.profiles.iter().filter_map(|p| p.cmdline.as_deref());
+    let addons = u.extra_d.iter().flat_map(|(_, addons)| addons);
     let mut hashes: Vec<String> = u
         .cmdline()
-        .and_then(|c| cmdline_arg(c, "usrhash"))
         .into_iter()
+        .chain(profiles)
+        .chain(addons.filter_map(|a| a.cmdline.as_deref()))
+        .filter_map(|cmdline| cmdline_arg(cmdline, "usrhash"))
         .collect();
-    hashes.extend(
-        u.profiles
-            .iter()
-            .filter_map(|p| p.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash"))),
-    );
-    hashes.extend(
-        u.extra_d
-            .iter()
-            .flat_map(|(_, a)| a)
-            .filter_map(|a| a.cmdline.as_deref().and_then(|c| cmdline_arg(c, "usrhash"))),
-    );
     hashes.sort();
     hashes.dedup();
-    let slot_of = |h: &str| {
-        slots
-            .iter()
-            .find(|sl| sl.roothash().is_some_and(|x| x.eq_ignore_ascii_case(h)))
-    };
-    let to: Vec<Option<String>> = hashes
-        .iter()
-        .map(|h| slot_of(h).map(|sl| sl.version.clone().unwrap_or_else(|| "empty".into())))
-        .collect();
     if hashes.is_empty() {
         told.warnings.push(format!(
-            "GNOME OS: the UKI {} has no usrhash=: a /usr it boots can't be told",
-            u.path
+            "GNOME OS: the UKI {path} has no usrhash=: a /usr it boots can't be told"
         ));
     }
-    for (h, t) in hashes.iter().zip(&to) {
-        match t {
-            None => told.warnings.push(format!("GNOME OS: the UKI {} (version {}) boots usrhash={h}, which no slot's PARTUUIDs are: its /usr isn't on this disk (a half version, kept as is)", u.path, u.m.version)),
-            Some(v) if *v != u.m.version => told.warnings.push(format!("GNOME OS: the UKI {} (version {}) boots the slot of version {v}", u.path, u.m.version)),
+
+    // The version of the slot that each hash leads to.
+    let mut leads_to: Vec<Option<&str>> = Vec::new();
+    for hash in &hashes {
+        let slot = slots.iter().find(|slot| {
+            slot.roothash()
+                .is_some_and(|roothash| roothash.eq_ignore_ascii_case(hash))
+        });
+        let found = slot.map(|slot| slot.version.as_deref().unwrap_or("empty"));
+        match found {
+            None => told.warnings.push(format!(
+                "GNOME OS: the UKI {path} (version {version}) boots usrhash={hash}, which no \
+                 slot's PARTUUIDs are: its /usr isn't on this disk (a half version, kept as is)"
+            )),
+            Some(other) if other != version => told.warnings.push(format!(
+                "GNOME OS: the UKI {path} (version {version}) boots the slot of version {other}"
+            )),
             Some(_) => {}
         }
+        leads_to.push(found);
     }
-    // A UKI still counting its tries isn't blessed yet: a newer one is
-    // an update that hasn't booted well once (refused); the booted
-    // version's own is a boot that hasn't reached boot-complete.
-    let newer = booted.is_some_and(|b| {
-        crate::load::transactional::vercmp(&u.m.version, b) == std::cmp::Ordering::Greater
-    });
-    let counting = u.m.tries_left.is_some();
-    if counting && newer {
-        told.refusals.push(format!("GNOME OS: the UKI {} (version {}) is newer than the booted {} and not yet blessed (boot counting: {} tries left): an update waits for its first good boot; boot it (or remove it) and dump again", u.path, u.m.version, booted.unwrap_or(""), u.m.tries_left.unwrap_or(0)));
-    } else if counting && booted == Some(u.m.version.as_str()) {
-        told.warnings.push(format!("GNOME OS: the booted version's UKI {} still counts its tries (not blessed: boot-complete not reached yet); it comes back so named", u.path));
+
+    // systemd-boot counts a new UKI's tries in its name until a boot of it has
+    // gone well: then it is blessed, and the counter goes.  A newer UKI that
+    // still has one is an update that hasn't booted well once: refused.  The
+    // booted version's own only means that this boot hasn't reached
+    // boot-complete.
+    let newer = booted.is_some_and(|b| crate::load::transactional::vercmp(version, b).is_gt());
+    match (u.m.tries_left, booted) {
+        (Some(tries), Some(booted)) if newer => told.refusals.push(format!(
+            "GNOME OS: the UKI {path} (version {version}) is newer than the booted {booted} and \
+             not yet blessed (boot counting: {tries} tries left): an update waits for its first \
+             good boot; boot it (or remove it) and dump again"
+        )),
+        (Some(_), Some(booted)) if booted == version => told.warnings.push(format!(
+            "GNOME OS: the booted version's UKI {path} still counts its tries (not blessed: \
+             boot-complete not reached yet); it comes back so named"
+        )),
+        _ => {}
     }
     Obj::new()
-        .set("path", u.path.as_str())
-        .set("version", u.m.version.as_str())
-        .set("usrhashes", hashes.clone())
-        .set("slots", to)
-        .set("blessed", !counting)
+        .set("path", path)
+        .set("version", version)
+        .set("usrhashes", hashes)
+        .set("slots", leads_to)
+        .set("blessed", u.m.tries_left.is_none())
         .set("newer_than_booted", newer)
         .build()
 }

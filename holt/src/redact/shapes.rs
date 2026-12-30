@@ -14,12 +14,10 @@ use super::tables::generic_login;
 /// What a URL's password is replaced with (`load::plan::text_repo_redacted`):
 /// no login name, nor an address's.
 const HIDDEN: &str = "REDACTED";
-/// What follows the last dot of a name with an '@' in it that is a file or
-/// a unit, not an address: systemd's unit types (`getty@tty1.service`),
-/// the files of a sysupdate match pattern (`gnomeos_@v.efi`), an ESP or a
-/// theme (`icon@2x.png`), and what people end a snapshot's name with
-/// (`rpool@before.upgrade`).  None is a top-level domain.
+/// What follows the last dot of a name with an '@' in it that is a file, a
+/// unit or a snapshot, not an address.  None is a top-level domain.
 const NOT_DOMAINS: [&str; 39] = [
+    // systemd's unit types (`getty@tty1.service`).
     "service",
     "socket",
     "device",
@@ -31,6 +29,7 @@ const NOT_DOMAINS: [&str; 39] = [
     "timer",
     "slice",
     "scope",
+    // The files of a sysupdate match pattern (`gnomeos_@v.efi`).
     "efi",
     "extra",
     "raw",
@@ -42,6 +41,7 @@ const NOT_DOMAINS: [&str; 39] = [
     "zst",
     "erofs",
     "squashfs",
+    // Those of an ESP or a theme (`icon@2x.png`).
     "png",
     "jpg",
     "svg",
@@ -52,6 +52,7 @@ const NOT_DOMAINS: [&str; 39] = [
     "txt",
     "log",
     "json",
+    // What people end a snapshot's name with (`rpool@before.upgrade`).
     "bak",
     "old",
     "orig",
@@ -125,6 +126,7 @@ const PUBLIC_SITES: [&str; 42] = [
 /// What ssh, the kernel, mount(8)'s helpers, restic, curl and Go's resolver
 /// and TLS say before a server's name.
 pub(super) const SAID_BEFORE: [&str; 23] = [
+    // ssh; [HOST]:PORT where the port isn't 22.
     "resolve hostname ",
     "connect to host ",
     "authenticity of host '",
@@ -135,15 +137,20 @@ pub(super) const SAID_BEFORE: [&str; 23] = [
     "Host key for [",
     "host key is known for ",
     "host key is known for [",
+    // The kernel.
     "nfs: server ",
     "NFS: server ",
     "lockd: server ",
+    // mount.nfs and mount.cifs.
     "resolve server ",
     "resolve address for ",
+    // curl.
     "resolve host: ",
+    // Go.
     "certificate is valid for ",
     "names, but none matched ",
     "dial tcp: lookup ",
+    // restic, and a command line of it.
     "snapshots for (host [",
     "Hosts:[",
     "--host ",
@@ -186,12 +193,7 @@ fn apart(c: char) -> bool {
 
 /// Where the run of OK characters that ends at END starts.
 fn run_back(s: &str, end: usize, ok: impl Fn(char) -> bool) -> usize {
-    s[..end]
-        .char_indices()
-        .rev()
-        .take_while(|&(_, c)| ok(c))
-        .last()
-        .map_or(end, |(i, _)| i)
+    s[..end].trim_end_matches(ok).len()
 }
 
 /// Where the run of OK characters that starts at START ends.
@@ -201,25 +203,26 @@ fn run_on(s: &str, start: usize, ok: impl Fn(char) -> bool) -> usize {
 
 /// Whether HOST is one of a BSD project's build machines.
 fn builder(host: &str) -> bool {
-    let l = host.to_ascii_lowercase();
-    BUILDERS.iter().any(|b| l.ends_with(b))
+    let host = host.to_ascii_lowercase();
+    BUILDERS.iter().any(|machines| host.ends_with(machines))
 }
 
 /// Whether HOST is a unit's or a file's name (`getty@tty1.service`).
 fn file_name(host: &str) -> bool {
     host.rsplit_once('.')
-        .is_some_and(|(_, l)| NOT_DOMAINS.contains(&l.to_lowercase().as_str()))
+        .is_some_and(|(_, last)| NOT_DOMAINS.contains(&last.to_lowercase().as_str()))
 }
 
 /// Whether HOST names a server of someone's own: not a project's build
 /// machine, a public site or one letter (a drive, `C:/`).
 pub(super) fn private_host(host: &str) -> bool {
-    let l = host.to_ascii_lowercase();
-    let public = PUBLIC_SITES.iter().any(|p| {
-        l.strip_suffix(p)
-            .is_some_and(|r| r.is_empty() || r.ends_with('.'))
+    let host = host.to_ascii_lowercase();
+    // The site itself or a name below it, not `notdebian.org`.
+    let public = PUBLIC_SITES.iter().any(|site| {
+        host.strip_suffix(site)
+            .is_some_and(|below| below.is_empty() || below.ends_with('.'))
     });
-    l.len() > 1 && !public && !builder(&l)
+    host.len() > 1 && !public && !builder(&host)
 }
 
 /// The e-mail addresses in S, as byte ranges: LOCAL@DOMAIN, the domain with

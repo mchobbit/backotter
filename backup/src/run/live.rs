@@ -17,6 +17,7 @@ use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
 use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
 use bko_holt::json::{Obj, Value};
 use bko_holt::sys::Sys;
+use std::os::raw::c_int;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -32,55 +33,57 @@ const SIGTERM: i32 = 15;
 
 const SIGKILL: i32 = 9;
 
+/// The handler that stands for a signal's default action.
+const SIG_DFL: usize = 0;
+
 // SAFETY: signal(2) has this signature on Linux: a handler is
 // pointer-sized (SIG_DFL 0, SIG_ERR all ones).  kill(2), syncfs(2) and
 // getpid(2) take integers and no pointer; write(2) a buffer and its length.
 unsafe extern "C" {
-    fn signal(sig: std::os::raw::c_int, handler: usize) -> usize;
-    safe fn kill(pid: std::os::raw::c_int, sig: std::os::raw::c_int) -> std::os::raw::c_int;
-    safe fn syncfs(fd: std::os::raw::c_int) -> std::os::raw::c_int;
-    safe fn getpid() -> std::os::raw::c_int;
-    fn write(fd: std::os::raw::c_int, buf: *const u8, n: usize) -> isize;
+    fn signal(sig: c_int, handler: usize) -> usize;
+    safe fn kill(pid: c_int, sig: c_int) -> c_int;
+    safe fn syncfs(fd: c_int) -> c_int;
+    safe fn getpid() -> c_int;
+    fn write(fd: c_int, buf: *const u8, n: usize) -> isize;
 }
 
-extern "C" fn on_stop(sig: std::os::raw::c_int) {
+/// The handler of the signals that stop a run: async-signal-safe calls
+/// only.
+extern "C" fn on_stop(sig: c_int) {
+    // autorewritten
     STOP.store(true, Ordering::SeqCst);
     // A person waiting at a prompt, setup's or `stick repair`'s (a read of
-    // the terminal, which SA_RESTART would only start again): ended now, as the signal's default ends a
-    // program, the terminal's echo put back first.  Nothing is written
-    // while a prompt waits.
+    // the terminal, which SA_RESTART would only start again): ended now, as
+    // the signal's default ends a program, the terminal's echo put back
+    // first.  Nothing is written while a prompt waits.
     if crate::setup::ask::interrupted_at_prompt() {
         const MSG: &[u8] = b"\nbko-backup: stopped at the prompt\n";
-        // SAFETY: write(2), signal(2), getpid(2) and kill(2) are
-        // async-signal-safe; MSG is a static buffer.  SIG is blocked while
-        // this handler runs, so it is delivered, with its default action,
-        // once the handler returns.
+        // SAFETY: write(2) is async-signal-safe; MSG is a static buffer.
         let _ = unsafe { write(2, MSG.as_ptr(), MSG.len()) };
-        // SAFETY: as above.
-        unsafe {
-            signal(sig, 0);
-        }
+        // SAFETY: signal(2) is async-signal-safe; SIG_DFL names the default
+        // action, no address that would be called.
+        unsafe { signal(sig, SIG_DFL) };
+        // SIG is blocked while this handler runs, so it is delivered, with
+        // its default action, once the handler returns.
         kill(getpid(), sig);
-        return;
+    } else {
+        catch(sig);
     }
+}
+
+/// Has SIG handled by `on_stop`, which calls this too.
+fn catch(sig: c_int) {
+    let handler = on_stop as extern "C" fn(c_int) as usize;
     // SAFETY: signal(2) is async-signal-safe; on_stop lives as long as the
-    // program.
-    unsafe {
-        signal(sig, on_stop as extern "C" fn(std::os::raw::c_int) as usize);
-    }
+    // program, and makes async-signal-safe calls only.
+    unsafe { signal(sig, handler) };
 }
 
 fn catch_signals() {
     for sig in [SIGTERM, SIGINT, SIGHUP] {
-        // SAFETY: on_stop only stores to an atomic and calls signal(2).
-        unsafe {
-            signal(sig, on_stop as extern "C" fn(std::os::raw::c_int) as usize);
-        }
+        catch(sig);
     }
 }
-
-/// Where the run mounts the target drive when the system hasn't.
-pub const TARGET_DIR: &str = "/run/bko-backup/target";
 
 /// The machine.
 pub struct System {
@@ -110,6 +113,7 @@ pub struct System {
 
 impl Default for System {
     fn default() -> Self {
+        // autoreviewed: original kept
         System {
             paths: Paths::system(),
             programs: None,
@@ -128,19 +132,22 @@ impl Default for System {
 }
 
 impl Drop for System {
+    /// The tree first: it binds from the snapshots' views.  The LVM
+    /// snapshots' own drop takes them away.
     fn drop(&mut self) {
-        if let Some(t) = &mut self.tree {
-            t.release();
+        // autorewritten
+        if let Some(tree) = &mut self.tree {
+            tree.release();
         }
         let _ = self.snaps.release();
         let _ = self.zfs_snaps.release();
-        if let Some((mut c, stdin)) = self.awake.take() {
+        if let Some((mut inhibitor, stdin)) = self.awake.take() {
             drop(stdin);
             // The whole group: systemd-inhibit and the shell it runs.
-            if let Ok(pid) = i32::try_from(c.id()) {
+            if let Ok(pid) = i32::try_from(inhibitor.id()) {
                 kill(-pid, SIGKILL);
             }
-            let _ = c.wait();
+            let _ = inhibitor.wait();
         }
     }
 }
@@ -157,21 +164,29 @@ pub(crate) const SELF_EXE: &str = "/proc/self/exe";
 /// a process, not a `System`: setup's first run has one of its own, after
 /// setup's namespace.
 pub(crate) fn own_path() -> Result<PathBuf, Stop> {
-    static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| std::fs::read_link(SELF_EXE).map_err(|e| e.to_string()))
-        .clone()
-        .map_err(|e| Stop::new(Exit::Failed, "bundle", format!("{SELF_EXE}: {e}")))
+    static PATH: std::sync::LazyLock<Result<PathBuf, String>> = std::sync::LazyLock::new(|| {
+        std::fs::read_link(SELF_EXE).map_err(|e| format!("{SELF_EXE}: {e}"))
+    });
+    PATH.clone()
+        .map_err(|e| Stop::new(Exit::Failed, "bundle", e))
 }
 
 impl System {
     /// The bundle's bko-holt, as `open_bundle` checked it.
     fn holt(&self) -> Result<Program, Stop> {
-        self.programs
-            .as_ref()
-            .map(|p| p.holt.clone())
-            .ok_or_else(|| Stop::new(Exit::Failed, "internal", "the bundle wasn't checked"))
+        match &self.programs {
+            Some(p) => Ok(p.holt.clone()),
+            None => Err(Stop::new(
+                Exit::Failed,
+                "internal",
+                "the bundle wasn't checked",
+            )),
+        }
     }
 }
+
+/// Where the run mounts the target drive when the system hasn't.
+pub const TARGET_DIR: &str = "/run/bko-backup/target";
 
 /// The mount of the file system on device DEV (its node's `rdev`, and
 /// path) at its root, among TABLE: where it is and whether it is

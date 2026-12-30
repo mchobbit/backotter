@@ -177,63 +177,99 @@ const CHECK_VERDICT: &str = r#"[ -z "$errs" ] || { printf %s "$errs" >&2; echo "
 echo "deepin: $n kernels with their initramfs, $nd deployments with their bases"
 "#;
 
+/// A LUKS volume that load makes anew and that the restored crypttab opens,
+/// by the name `open_as`, with a key file of the restored system.
+struct KeyFileVolume<'a> {
+    open_as: &'a str,
+    key_file: &'a str,
+    /// The source device it is on.
+    under: String,
+}
+
+impl<'a> KeyFileVolume<'a> {
+    /// DM, one of the layout's `dm_devices`, when it is such a volume.
+    fn of(layout: &'a super::layout::Layout, dm: &'a Value) -> Option<Self> {
+        // autorewritten
+        let name = dm.get_str("name").unwrap_or_default();
+        if dm.str_at(&["dm", "target"]) != Some("crypt") || layout.random_key_crypt(name).is_some()
+        {
+            return None;
+        }
+        let under = layout.slaves(name).into_iter().next().unwrap_or_default();
+        // A kept header has the key file's keyslot in it.
+        if crate::luksheader::kept(&layout.v, &under).is_some() {
+            return None;
+        }
+        let dm_name = dm.str_at(&["dm", "dm_name"]).unwrap_or(name);
+        let entry = layout.crypttab_entry(dm_name, dm.str_at(&["dm", "luks_uuid"]))?;
+        Some(Self {
+            open_as: entry.get_str("name").unwrap_or(dm_name),
+            key_file: entry
+                .get_str("key_file")
+                .filter(|k| restorable_key_file(k))?,
+            under,
+        })
+    }
+}
+
 impl Builder<'_> {
     /// The LUKS volumes that crypttab opens with a key file of the restored
-    /// system, where load makes the container anew (a kept header has the
-    /// key file's keyslot in it).  The generic boot stage gives the restored
-    /// file a keyslot (`restored_key_files`) and takes the temporary key
-    /// away.  Here the file is in a layer of `/etc`, not at its path in the
-    /// target, and no keyslot of it is made: without --key-file the
-    /// temporary key would be the only one, and it goes with the rescue
+    /// system, where load makes the container anew.  The generic boot stage
+    /// gives the restored file a keyslot (`restored_key_files`) and takes the
+    /// temporary key away.  Here the file is in a layer of `/etc`, not at its
+    /// path in the target, and no keyslot of it is made: without --key-file
+    /// the temporary key would be the only one, and it goes with the rescue
     /// system, so that's a problem; with it, a note.
     fn deepin_key_files(&mut self) {
+        // autorewritten
         let layout = self.layout;
         for dm in layout.arr(&["storage", "dm_devices"]) {
-            let name = dm.str_at(&["name"]).unwrap_or_default();
-            if dm.str_at(&["dm", "target"]) != Some("crypt")
-                || layout.random_key_crypt(name).is_some()
-            {
-                continue;
-            }
-            let under = layout.slaves(name).into_iter().next().unwrap_or_default();
-            if crate::luksheader::kept(&layout.v, &under).is_some() {
-                continue;
-            }
-            let dm_name = dm.str_at(&["dm", "dm_name"]).unwrap_or(name);
-            let Some(e) = layout.crypttab_entry(dm_name, dm.str_at(&["dm", "luks_uuid"])) else {
-                continue;
-            };
-            let open_as = e.str_at(&["name"]).unwrap_or(dm_name).to_string();
-            let Some(k) = e.str_at(&["key_file"]).filter(|k| restorable_key_file(k)) else {
+            let Some(KeyFileVolume {
+                open_as,
+                key_file,
+                under,
+            }) = KeyFileVolume::of(layout, dm)
+            else {
                 continue;
             };
             // As the plan's keys have it: one that has to be given.
-            for a in self.key_asks.iter_mut().filter(|a| a.kind == "luks") {
-                if a.names.contains(&open_as) {
-                    a.unlock = "key_file_elsewhere";
+            for ask in self.key_asks.iter_mut().filter(|ask| ask.kind == "luks") {
+                if ask.names.iter().any(|name| name == open_as) {
+                    ask.unlock = "key_file_elsewhere";
                 }
             }
-            if self.opts.key_file(&open_as).is_some() {
-                self.notes.push(format!("deepin: {open_as}: crypttab opens it with the key file {k}, which load makes no keyslot for (the file is in one of /etc's layers): unless --key-file's FILE has that key, the restored system can't open {open_as} by itself until you add it there: cryptsetup luksAddKey DEVICE {k}"));
-            } else {
-                let keep = if layout.content(&under).and_then(|c| c.str_at(&["version"]))
-                    == Some("2")
-                {
-                    format!(
-                        ", or dump again with --keep-luks-header {under}, which keeps the keyslots it has"
-                    )
-                } else {
-                    String::new()
-                };
-                self.problem_once_coded(
-                    Problem::new(
-                        ProblemCode::KeyFileUnrestorable,
-                        format!("deepin: {open_as}: crypttab opens it with the key file {k}, which load makes no keyslot for (the file is in one of /etc's layers), so the new container would have no key that lasts: give --key-file {open_as}=FILE, FILE a copy of {k} (the backup has it, under /persistent){keep}"),
-                    )
-                    .with("name", &open_as)
-                    .with("key_file", k),
-                );
+            let no_keyslot = format!(
+                "deepin: {open_as}: crypttab opens it with the key file {key_file}, \
+                 which load makes no keyslot for (the file is in one of /etc's layers)"
+            );
+            if self.opts.key_file(open_as).is_some() {
+                self.notes.push(format!(
+                    "{no_keyslot}: unless --key-file's FILE has that key, \
+                     the restored system can't open {open_as} by itself \
+                     until you add it there: cryptsetup luksAddKey DEVICE {key_file}"
+                ));
+                continue;
             }
+            // Dump can keep a LUKS2 header only.
+            let luks2 = layout.content(&under).and_then(|c| c.get_str("version")) == Some("2");
+            let or_keep = if luks2 {
+                format!(
+                    ", or dump again with --keep-luks-header {under}, \
+                     which keeps the keyslots it has"
+                )
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "{no_keyslot}, so the new container would have no key that lasts: \
+                 give --key-file {open_as}=FILE, FILE a copy of {key_file} \
+                 (the backup has it, under /persistent){or_keep}"
+            );
+            self.problem_once_coded(
+                Problem::new(ProblemCode::KeyFileUnrestorable, text)
+                    .with("name", open_as)
+                    .with("key_file", key_file),
+            );
         }
     }
 }

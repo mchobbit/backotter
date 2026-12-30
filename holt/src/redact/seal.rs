@@ -8,6 +8,7 @@
 //! `seal_names` (names, paths, values known by what is around them, strings
 //! to strip).
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use super::collect::Collector;
@@ -33,15 +34,12 @@ pub(super) struct Sealer {
     /// The (pad, number) of every core taken so far.  One is used at one
     /// length only: no core may be another's tail (`xx1` and `xxx1`).
     bin_used: HashSet<(char, u64)>,
-    /// A label's FreeBSD GEOM node subs (from, to, the label), added by
-    /// `run` after every label: one whose node is another label's plain
-    /// gpt/, label/ or ufs/ name, or an earlier label's node (GEOM trims
-    /// white space and drops byte-order marks, so ` data` is gpt/data),
-    /// is left out, so the other label's subs keep its node.
+    /// (from, to, the label): the labels' FreeBSD GEOM nodes, which `run`
+    /// makes subs of once it has every label (`node_subs`).
     pub(super) nodes: Vec<(String, String, String)>,
     /// Replaces every name but the key files', whose folders it is for
-    /// (`path`): it has them all before the first key file's pseudonym is
-    /// made.  A file's own name may be its folder's too (/etc/luks/luks).
+    /// (`path`).  `run` makes it first (`all_but_key_files`); empty where
+    /// there is no key file.
     pub(super) names: Redactor,
 }
 
@@ -386,113 +384,144 @@ fn cores(len: usize) -> impl Iterator<Item = (String, (char, u64))> {
 }
 
 impl Sealer {
+    /// The `Redactor` for everything the `Collector` learned.  The order
+    /// counts, as an identifier can be, or hold, another: hostnames first,
+    /// then the rest by `turn`, the labels' FreeBSD nodes last.
     pub(super) fn run(mut self) -> Redactor {
-        let key_file = |i: &Ident| matches!(i, Ident::Path(Kind::KeyFile, _));
-        if self.c.idents.iter().any(key_file) {
-            let mut others = self.c.clone();
-            others.idents.retain(|i| !key_file(i));
-            self.names = Self::new(others).run();
-        }
-        let idents = std::mem::take(&mut self.c.idents);
-        // Hostnames first: a label or VG name that holds one (md's
-        // "host:0", Rocky's "rl_host") is redacted through it.
+        // autorewritten
+        self.names = self.all_but_key_files();
+        let mut idents = std::mem::take(&mut self.c.idents);
+        // A label or VG name that holds a hostname (md's "host:0", Rocky's
+        // "rl_host") is redacted through it.
         let mut hosts: Vec<String> = Vec::new();
-        for id in &idents {
-            if let Ident::Name(Kind::Hostname, h) = id {
-                if self.generic_host(h) {
-                    self.kept(Kind::Hostname, h, "an installer's or the system's default");
-                } else if !hosts.contains(h) {
-                    hosts.push(h.clone());
+        for ident in &idents {
+            if let Ident::Name(Kind::Hostname, host) = ident {
+                if self.generic_host(host) {
+                    let why = "an installer's or the system's default";
+                    self.kept(Kind::Hostname, host, why);
+                } else {
+                    hosts.push(host.clone());
                 }
             }
         }
         // Longest first, so "deb13.lan" is named before "deb13".
-        hosts.sort_by_key(|h| std::cmp::Reverse(h.len()));
-        for h in &hosts {
-            self.name(Kind::Hostname, h, "host");
+        hosts.sort_by_key(|host| Reverse(host.len()));
+        for host in &hosts {
+            self.name(Kind::Hostname, host, "host");
         }
-        // Decimal GUIDs and hostids before hex ids: a hostid's hex form is
-        // the same identifier.
-        for id in &idents {
-            if let Ident::Dec(n, w) = id {
-                self.dec(*n, *w);
-            }
+        idents.sort_by_key(turn);
+        for ident in &idents {
+            self.assign(ident, &hosts);
         }
-        // A keyed value last: one also learned whole (a path) keeps that
-        // pseudonym, and the path's own replacement is still made.  An
-        // address before them: one that is a label too keeps the label's
-        // (LABEL=zelda@example.org).  A string to strip after all: one that
-        // is a name too has the name's pseudonym where it is a word.
-        let mut idents = idents;
-        idents.sort_by_key(|i| match i {
-            Ident::Strip(_) => 3,
-            Ident::Keyed(..) => 2,
-            Ident::Name(Kind::Address, _) => 1,
-            _ => 0,
-        });
-        for id in idents {
-            match id {
-                Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}
-                Ident::Uuid(b, kind) => self.uuid(b, kind),
-                Ident::Lvm(s) => self.lvm(&s),
-                Ident::Hex(d, form, kind) => self.hex(&d, &form, kind),
-                Ident::Name(Kind::Label, l) => self.label(&l, &hosts),
-                Ident::Name(Kind::User, u) => {
-                    if self.c.os_words.contains(&u.to_ascii_lowercase()) {
-                        self.kept(Kind::User, &u, "the system's own name");
-                    } else {
-                        self.name(Kind::User, &u, "user");
-                    }
-                }
-                Ident::Name(Kind::Serial, s) => self.name(Kind::Serial, &s, "serial"),
-                Ident::Name(Kind::Address, a) => {
-                    if !self.word_sub(&a) {
-                        self.name(Kind::Address, &a, "address");
-                        self.unspaced(&a);
-                    }
-                }
-                Ident::Name(k, s) => self.name(k, &s, "name"),
-                Ident::Path(k, p) => self.path(k, &p),
-                Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),
-                Ident::Strip(t) => self.strip(&t),
-            }
-        }
-        let labels: Vec<String> = self
-            .r
-            .entries
-            .iter()
-            .filter(|e| e.kind == Kind::Label)
-            .map(|e| e.original.clone())
-            .collect();
-        let mut taken: Vec<String> = Vec::new();
-        for (f, t, orig) in std::mem::take(&mut self.nodes) {
-            let plain = labels.iter().any(|l| {
-                *l != orig
-                    && ["gpt/", "label/", "ufs/"]
-                        .iter()
-                        .any(|p| f == format!("{p}{l}"))
-            });
-            if !plain && !taken.contains(&f) {
-                taken.push(f.clone());
-                self.sub(f, t, Edge::Word);
-            }
-        }
-        // Longest first; ties in a stable order.
+        self.node_subs();
+
+        // Longest first: the redactor takes the first that matches.  Ties in
+        // a stable order.
         self.r.subs.sort_by(|a, b| {
-            b.from
-                .len()
-                .cmp(&a.from.len())
-                .then_with(|| a.from.cmp(&b.from))
+            let longer = b.from.len().cmp(&a.from.len());
+            longer.then_with(|| a.from.cmp(&b.from))
         });
-        self.r.bin.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.r.bin.sort_by_key(|(from, _, _)| Reverse(from.len()));
         self.r.index();
         self.r
     }
 
+    /// What `run` makes of everything but the key files, for `names`: a key
+    /// file's folder may hold any of the names, also those that come after
+    /// it.  Without the key files' own names, as a file's may be its
+    /// folder's too (/etc/luks/luks), which stays.
+    fn all_but_key_files(&self) -> Redactor {
+        let key_file = |ident: &Ident| matches!(ident, Ident::Path(Kind::KeyFile, _));
+        if !self.c.idents.iter().any(key_file) {
+            // The rest costs a second run.
+            return Redactor::default();
+        }
+        let mut others = self.c.clone();
+        others.idents.retain(|ident| !key_file(ident));
+        Self::new(others).run()
+    }
+
+    /// Gives one identifier its pseudonym, or keeps it.  HOSTS: the
+    /// hostnames that have theirs.
+    fn assign(&mut self, ident: &Ident, hosts: &[String]) {
+        // autorewritten
+        match ident {
+            Ident::Name(Kind::Hostname, _) => {} // `run` has done them all.
+            Ident::Name(Kind::Label, label) => self.label(label, hosts),
+            Ident::Name(Kind::User, user) => {
+                if self.c.os_words.contains(&user.to_ascii_lowercase()) {
+                    self.kept(Kind::User, user, "the system's own name");
+                } else {
+                    self.name(Kind::User, user, "user");
+                }
+            }
+            Ident::Name(Kind::Serial, serial) => self.name(Kind::Serial, serial, "serial"),
+            Ident::Name(Kind::Address, address) => {
+                if !self.word_sub(address) {
+                    self.name(Kind::Address, address, "address");
+                    self.unspaced(address);
+                }
+            }
+            Ident::Name(kind, name) => self.name(*kind, name, "name"),
+            Ident::Dec(number, width) => self.dec(*number, *width),
+            Ident::Uuid(bytes, kind) => self.uuid(*bytes, *kind),
+            Ident::Lvm(id) => self.lvm(id),
+            Ident::Hex(digits, form, kind) => self.hex(digits, form, *kind),
+            Ident::Path(kind, path) => self.path(*kind, path),
+            Ident::Keyed(kind, value, forms) => self.keyed(*kind, value, forms),
+            Ident::Strip(string) => self.strip(string),
+        }
+    }
+
+    /// Adds the subs of the labels' GEOM nodes (`nodes`).  GEOM trims white
+    /// space and drops byte-order marks, so the label ` data` is gpt/data
+    /// too: a node that is another label's plain gpt/, label/ or ufs/ name,
+    /// or an earlier label's node, is left out and stays that label's.
+    fn node_subs(&mut self) {
+        // autorewritten
+        let mut done: HashSet<String> = HashSet::new();
+        for (node, to, label) in std::mem::take(&mut self.nodes) {
+            let plain = ["gpt/", "label/", "ufs/"]
+                .iter()
+                .find_map(|dir| node.strip_prefix(dir));
+            let is_other_label = |e: &Entry| {
+                e.kind == Kind::Label && e.original != label && Some(e.original.as_str()) == plain
+            };
+            if !self.r.entries.iter().any(is_other_label) && done.insert(node.clone()) {
+                self.sub(node, to, Edge::Word);
+            }
+        }
+    }
+
+    /// Whether H names no one, and so stays: an installer's default, a word
+    /// the system calls itself, or anything that starts with localhost.
     pub(super) fn generic_host(&self, h: &str) -> bool {
-        let l = h.to_ascii_lowercase();
-        GENERIC_HOSTS.contains(&l.as_str())
-            || self.c.os_words.contains(&l)
-            || l.starts_with("localhost")
+        let h = h.to_ascii_lowercase();
+        GENERIC_HOSTS.contains(&h.as_str())
+            || self.c.os_words.contains(&h)
+            || h.starts_with("localhost")
+    }
+}
+
+/// When `run` comes to an identifier, after the hostnames: the lowest first,
+/// those of one turn in the order they were learned.
+fn turn(ident: &Ident) -> u8 {
+    // autorewritten
+    match ident {
+        // Decimal GUIDs and hostids before hex ids: a hostid's hex form is
+        // the same identifier.
+        Ident::Dec(..) => 0,
+        // After the labels: one that is a label too keeps the label's
+        // pseudonym (LABEL=zelda@example.org).
+        Ident::Name(Kind::Address, _) => 2,
+        // After the names and paths: one also learned whole keeps that
+        // pseudonym (a path's own replacement is still made), and a name
+        // replaced as a word needs no forms.
+        Ident::Keyed(..) => 3,
+        // After all: one that is a name too has the name's pseudonym where
+        // it is a word.
+        Ident::Strip(_) => 4,
+        // Labels and all the rest.
+        _ => 1,
     }
 }

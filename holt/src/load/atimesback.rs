@@ -311,26 +311,32 @@ mod utimens {
     }
 }
 
-/// The failures shown one by one; the rest are only counted.
-const SHOWN: usize = 20;
-
-/// Every NUL-ended record of IN through SYS.
-pub fn put_back(input: impl BufRead, sys: &mut impl Sys) -> io::Result<Tally> {
+/// Every NUL-ended record of INPUT through SYS, each before the next is read.
+/// An empty one is skipped; the last may lack its NUL.
+pub fn put_back(mut input: impl BufRead, sys: &mut impl Sys) -> io::Result<Tally> {
+    // autorewritten
     let mut t = Tally::default();
-    for rec in input.split(0) {
-        let rec = rec?;
+    let mut buf = Vec::new();
+    while input.read_until(0, &mut buf)? != 0 {
+        let rec = buf.strip_suffix(&[0]).unwrap_or(&buf);
         if !rec.is_empty() {
-            one(&rec, sys, &mut t);
+            one(rec, sys, &mut t);
         }
+        buf.clear();
     }
     Ok(t)
 }
 
-/// `bko-holt atimes-back` (the records on stdin).
+/// The failures shown one by one; the rest are only counted.
+const SHOWN: usize = 20;
+
+/// `bko-holt atimes-back`, the records on stdin.  Gives its exit status.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     if !args.is_empty() {
         eprintln!(
-            "usage: ... | bko-holt atimes-back  (comm -z -23's records of find -printf '%A@\\t%p\\0', on stdin)"
+            "usage: ... | bko-holt atimes-back  \
+             (comm -z -23's records of find -printf '%A@\\t%p\\0', on stdin)"
         );
         return 2;
     }
@@ -341,17 +347,19 @@ pub fn main(args: &[String]) -> u8 {
             return 1;
         }
     };
-    for f in t.failed.iter().take(SHOWN) {
-        eprintln!("warning: bko-holt atimes-back: {f}");
+    let (shown, more) = t.failed.split_at(t.failed.len().min(SHOWN));
+    for why in shown {
+        eprintln!("warning: bko-holt atimes-back: {why}");
     }
-    if t.failed.len() > SHOWN {
+    if !more.is_empty() {
         eprintln!(
             "warning: bko-holt atimes-back: {} more not put back",
-            t.failed.len() - SHOWN
+            more.len()
         );
     }
     println!(
-        "atimes-back: {} put back ({} immutable or append-only for the moment), {} gone (skipped), {} failed",
+        "atimes-back: {} put back ({} immutable or append-only for the moment), \
+         {} gone (skipped), {} failed",
         t.back,
         t.unflagged,
         t.gone,

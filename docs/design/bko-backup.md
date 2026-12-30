@@ -1088,11 +1088,13 @@ this spec left it open, and what later steps fill in:
   no pack: that snapshot is tagged first, and the read made again
   without it; once every backup is tagged `bko-damaged`, every pack
   the index names is read by its name instead, and missing trees are
-  then no bar either, so such a repair can still be finished.  Not when
-  the repository has packs the index doesn't name (index files lost;
-  those a prune marked for deletion are named): the trees may be in
-  them, so the repair stops (exit 1, `packs_not_indexed`), the mark as
-  it is, and says that `rustic-bko repair index` may bring them back.
+  then no bar either, so such a repair can still be finished.  When
+  the repository also has packs the index doesn't name (index files
+  lost; those a prune marked for deletion are named), the trees may be
+  in them: `repair index` runs before any snapshot is tagged, and the
+  whole repository is read again.  Packs it can't take in stop the
+  repair instead of that read by name (exit 1, `packs_not_indexed`),
+  the mark as it is.
   With damaged packs and others that couldn't be read (Run step 13:
   neither whole nor damaged), nothing is taken out: the mark is written
   and stays, exit 1 with the unread packs' names.

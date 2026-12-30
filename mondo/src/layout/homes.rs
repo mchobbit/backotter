@@ -7,7 +7,8 @@ use super::make::{Words, Work};
 use crate::entry::show;
 use std::collections::BTreeSet;
 
-/// eCryptfs, gocryptfs, `EncFS` and `CryFS`, as `mount` calls them.
+/// eCryptfs, gocryptfs, `EncFS` and `CryFS`, as `mount`, fstab and the mountlist
+/// can have them.
 const TYPES: [&str; 6] = [
     "ecryptfs",
     "fuse.gocryptfs",
@@ -17,17 +18,20 @@ const TYPES: [&str; 6] = [
     "encfs",
 ];
 
-/// What a name in the file lists says of the directory it is in.
+/// The encrypted directory that NAME, a name in the file lists, tells of.
 pub(super) fn mark(name: &str) -> Option<String> {
-    // Ubuntu's encrypted homes: `/home/.ecryptfs/NAME/.Private`.
+    // autorewritten
+    // Ubuntu has what is in `/home/NAME` in `/home/.ecryptfs/NAME/.Private`.
     if let Some(user) = name.strip_prefix("home/.ecryptfs/") {
-        return (!user.is_empty() && !user.contains('/')).then(|| format!("/home/{user}"));
+        let is_name = !user.is_empty() && !user.contains('/');
+        return is_name.then(|| format!("/home/{user}"));
     }
+    // The others have their settings beside the encrypted files.  These are
+    // opened somewhere else, and no name tells where.
     let (dir, file) = name.rsplit_once('/')?;
-    let in_home = dir.starts_with("home/") || dir == "root" || dir.starts_with("root/");
-    let own = matches!(file, "gocryptfs.conf" | ".encfs6.xml" | "cryfs.config");
-    // The kept files are in it, and it is opened somewhere else.
-    (own && in_home).then(|| format!("/{dir}"))
+    let settings = matches!(file, "gocryptfs.conf" | ".encfs6.xml" | "cryfs.config");
+    let in_home = dir == "root" || dir.starts_with("root/") || dir.starts_with("home/");
+    (settings && in_home).then(|| format!("/{dir}"))
 }
 
 /// The file system with encrypted directories of its own (fscrypt) that NAME

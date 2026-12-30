@@ -1,7 +1,9 @@
-//! bko-backup's JSON documents: `--version --json`'s `bko-backup-api`, and
-//! the `bko-backup-error` document a `--json` command writes when it stops
-//! before its own (docs/design/bko-backup.md, "CLI").  Each is one line on
-//! standard output, as bko-holt's (holt/src/load/jsonout.rs).
+//! bko-backup's JSON documents: what they share, and the two that are made
+//! here, `bko-backup-api` (`--version --json`) and `bko-backup-error`, which
+//! `--json` gives when a command stops before its own document
+//! (docs/design/bko-backup.md, "CLI").  Each is one line on standard output,
+//! as bko-holt's are (holt/src/load/jsonout.rs).  Here too are the writes to
+//! standard output and standard error that don't panic when they fail.
 
 use crate::exit::Stop;
 use bko_holt::json::{Obj, Value};
@@ -12,17 +14,19 @@ pub const SCHEMA: u64 = 1;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The documents this bko-backup writes, each with the schemas it writes.
-/// `run --json`'s result is `bko-backup-run` (run/report.rs).
+/// The documents a command's `--json` gives, each a `bko-backup-NAME`, with
+/// the schemas this bko-backup writes of it.  `api` isn't listed: this is
+/// what `bko-backup-api` says of the others, and its header has its own
+/// schema.
 pub const DOCUMENTS: &[(&str, &[u64])] = &[
     ("error", &[SCHEMA]),
     ("run", &[SCHEMA]),
     ("status", &[SCHEMA]),
 ];
 
-/// The commands that do their job in this build.  Every other command
-/// exits 1, "not built yet", so a caller (`BackShot1`, a test) can tell
-/// before it runs one.
+/// The commands this build has, so that a caller can tell before it runs
+/// one: any other is a bad argument (exit 2).  `version` and `help` stand
+/// for `--version` and `--help`.
 pub const BUILT: &[&str] = &[
     "version",
     "help",
@@ -36,21 +40,20 @@ pub const BUILT: &[&str] = &[
     "install",
 ];
 
-/// Whether A is `--json` or `--json=N`.
+/// Whether A is `--json` or `--json=N`, whatever N is (`check_schema`).
 pub fn is_json_flag(a: &str) -> bool {
     a == "--json" || a.starts_with("--json=")
 }
 
-/// Whether FLAG (`--json` or `--json=N`) asks for a schema this bko-backup
-/// writes: plain `--json` means the oldest still written.
+/// Checks that FLAG, `--json` or `--json=N`, asks for a schema this
+/// bko-backup writes.  Plain `--json` means the oldest still written.
 ///
 /// # Errors
 ///
-/// The schema isn't one written here.
+/// N is another schema, or no number.
 pub fn check_schema(flag: &str) -> Result<(), String> {
-    match flag.strip_prefix("--json=") {
-        None => Ok(()),
-        Some(n) if n.parse::<u64>().ok() == Some(SCHEMA) => Ok(()),
+    match flag.strip_prefix("--json=").map(str::parse::<u64>) {
+        None | Some(Ok(SCHEMA)) => Ok(()),
         Some(_) => Err(format!(
             "{flag}: this bko-backup writes schema {SCHEMA} of its JSON documents only"
         )),

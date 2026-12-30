@@ -13,9 +13,13 @@ const SYSCONFIG_MKINITRD: &str = "/etc/sysconfig/mkinitrd";
 /// installkernel's, whose INITRDOPTS a kernel update's mkinitrd gets.
 pub(crate) const SYSCONFIG_INSTALLKERNEL: &str = "/etc/sysconfig/installkernel";
 
+/// How a nash init begins (options may come after it).
+const NASH_INIT: &str = "#!/bin/nash";
+
 /// Prints the first line of the init in an image (`$1`): mkinitrd 6 packs
-/// `cpio -H newc | gzip -9` (`--nocompress` leaves out the gzip, which -f
-/// passes through).
+/// `cpio -H newc | gzip -9` (`--nocompress` leaves out the gzip; with -f gzip
+/// passes such an image through).  It prints nothing where it finds no init,
+/// or there is no gzip or cpio: the status is head's.
 pub(crate) const FIRST_LINE_OF_INIT: &str =
     "gzip -dcf -- \"$1\" | cpio -i --quiet --to-stdout init | head -n 1";
 
@@ -26,29 +30,33 @@ fn script(sys: &Sys, packages: &[Package]) -> Option<&'static str> {
     if !has_package(packages, "mkinitrd") {
         return None;
     }
+    let is_red_hats = |text: String| text.starts_with("#!") && text.contains(NASH_INIT);
     ["/sbin/mkinitrd", "/usr/sbin/mkinitrd"]
         .into_iter()
-        .find(|p| {
-            sys.read(p)
-                .is_some_and(|t| t.starts_with("#!") && t.contains("#!/bin/nash"))
-        })
+        .find(|path| sys.read(path).is_some_and(is_red_hats))
 }
 
 /// What made the image at PATH: `nash` (mkinitrd), `dracut`, `other`
-/// (neither), or None when no init could be read from it.
+/// (neither), or None when no init could be read from it.  Dracut's own
+/// lsinitrd tells its images, those too in which cpio found no init.
 fn made_by(sys: &Sys, packages: &[Package], path: &str) -> Option<&'static str> {
+    // autorewritten
     let init = sys.run("sh", &["-c", FIRST_LINE_OF_INIT, "sh", path])?;
-    if init.starts_with("#!/bin/nash") {
-        return Some("nash");
+    let is_dracuts = || {
+        has_package(packages, "dracut")
+            && sys
+                .run("lsinitrd", &[path])
+                .is_some_and(|said| said.lines().any(|l| l.starts_with("dracut modules:")))
+    };
+    if init.starts_with(NASH_INIT) {
+        Some("nash")
+    } else if is_dracuts() {
+        Some("dracut")
+    } else if init.trim().is_empty() {
+        None
+    } else {
+        Some("other")
     }
-    if has_package(packages, "dracut")
-        && sys
-            .run("lsinitrd", &[path])
-            .is_some_and(|t| t.lines().any(|l| l.starts_with("dracut modules:")))
-    {
-        return Some("dracut");
-    }
-    (!init.trim().is_empty()).then_some("other")
 }
 
 /// Red Hat's mkinitrd's generator, then the `boot.initramfs` fields only it

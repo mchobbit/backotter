@@ -272,10 +272,11 @@ fn add_child(v: &mut Value, name: &str, fields: &str) {
 
 const LEGACY_NAMES: &str = r#""normalization": "none", "utf8only": "off""#;
 
-/// Those of the arguments that make DS which it would inherit.
-fn inheritable(b: &Built, ds: &str) -> Vec<String> {
+/// Those of the properties that DS is made with (`-o`) which it would inherit.
+fn inheritable<'a>(b: &'a Built, ds: &str) -> Vec<&'a str> {
     const PROPERTIES: [&str; 3] = ["normalization=", "utf8only=", "casesensitivity="];
-    let mut said = making(b, ds).to_vec();
+    let options = making(b, ds).windows(2).filter(|w| w[0] == "-o");
+    let mut said: Vec<&str> = options.map(|w| &*w[1]).collect();
     said.retain(|w| PROPERTIES.iter().any(|p| w.starts_with(p)));
     said
 }
@@ -295,14 +296,19 @@ fn audit_zfs7_a_default_under_a_parent_that_differs() {
     let sensitive = r#""casesensitivity": "sensitive""#;
     add_child(&mut v, "rpool/share/exact", sensitive);
     let b = built_from(&v, &[]);
-    for (ds, property) in [
-        ("rpool/legacy", "normalization=none"),
-        ("rpool/legacy", "utf8only=off"),
-        ("rpool/share", "casesensitivity=insensitive"),
-        ("rpool/share/exact", "casesensitivity=sensitive"),
+    let (form_d, utf8) = ("normalization=formD", "utf8only=on");
+    for (ds, said) in [
+        ("rpool/legacy", &["normalization=none", "utf8only=off"][..]),
+        (
+            "rpool/share",
+            &[form_d, utf8, "casesensitivity=insensitive"],
+        ),
+        (
+            "rpool/share/exact",
+            &[form_d, utf8, "casesensitivity=sensitive"],
+        ),
     ] {
-        let argv = making(&b, ds);
-        assert!(has_o(argv, property), "{ds}, {property}: {argv:?}");
+        assert_eq!(inheritable(&b, ds), said, "{ds}");
     }
 }
 
@@ -318,9 +324,10 @@ fn zfs7_a_child_like_its_parent_is_made_as_before() {
     let unknown = r#""normalization": "-", "utf8only": "-", "casesensitivity": "-""#;
     add_child(&mut v, "rpool/unknown", unknown);
     let b = built_from(&v, &[]);
-    let srv = making(&b, "rpool/srv");
-    assert!(has_o(srv, "normalization=formD"), "{srv:?}");
-    assert!(has_o(srv, "utf8only=on"), "{srv:?}");
+    assert_eq!(
+        inheritable(&b, "rpool/srv"),
+        ["normalization=formD", "utf8only=on"]
+    );
     assert_eq!(
         inheritable(&b, "rpool/legacy"),
         ["normalization=none", "utf8only=off"]
@@ -461,15 +468,19 @@ fn a_zvol_with_a_space_in_its_name_is_found_by_its_link() {
         "{:?}",
         b.made
     );
+    let wait = "[ -b /dev/zvol/rpool/my+keys ]";
+    let assemble = text(b.stage(Stage::Assemble));
     assert_order!(
-        text(b.stage(Stage::Assemble)),
+        assemble,
         [
             "-o encryption=off 'rpool/my keys'\n",
-            "[ -b /dev/zvol/rpool/my+keys ]",
+            wait,
             "cryptsetup open /dev/zvol/rpool/my+keys ",
         ]
     );
-    assert_has!(text(b.stage(Stage::Open)), "[ -b /dev/zvol/rpool/my+keys ]");
+    // None before the volume is made, which would wait in vain.
+    assert_eq!(assemble.matches(wait).count(), 1, "{assemble}");
+    assert_has!(text(b.stage(Stage::Open)), wait);
 }
 
 /// A volume of proxmox9.
@@ -545,19 +556,17 @@ const BOOTFS: &str = "storage.zfs.tools.imported_pools.0.properties.bootfs";
 #[test]
 fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
     // autorewritten
-    let mut v = corpus("freebsd14");
-    let on = [("vtbd0", "vtbd1")];
-    let before = roots(&v, &on);
-    assert_empty!(before.plan.problems);
-    assert_eq!(before.mounted, ["zroot/ROOT/default"]);
-
-    set(&mut v, BOOTFS, "zroot/ROOT/14.5-RELEASE_2026-11-06_085140");
-    let activated = roots(&v, &on);
-    assert_eq!(activated.mounted, ["zroot/ROOT/default"]);
-    assert_eq!(
-        activated.bootfs,
-        ["zpool set bootfs=zroot/ROOT/default zroot"]
-    );
+    let before = corpus("freebsd14");
+    let mut activated = before.clone();
+    let new = "zroot/ROOT/14.5-RELEASE_2026-11-06_085140";
+    set(&mut activated, BOOTFS, new);
+    for (case, v) in [("before", before), ("activated", activated)] {
+        let r = roots(&v, &[("vtbd0", "vtbd1")]);
+        assert_empty!(r.plan.problems, "{case}");
+        assert_eq!(r.mounted, ["zroot/ROOT/default"], "{case}");
+        let bootfs = ["zpool set bootfs=zroot/ROOT/default zroot"];
+        assert_eq!(r.bootfs, bootfs, "{case}");
+    }
 }
 
 /// void-zbm's boot environment that `ZFSBootMenu` didn't boot; it booted
@@ -982,19 +991,20 @@ fn a_visible_snapdir_is_left_out_of_the_restore() {
         ],
     );
     let restore = words(&freebsd_plan(&v), Stage::Restore);
-    assert_has!(
-        restore,
-        "--glob !/zroot/vis/.zfs/** --glob !/zroot/vis/.zfs"
-    );
-    assert_lacks!(restore, "/hid/.zfs");
-    assert_lacks!(restore, "!/.zfs");
-    // zroot/vis's own and zroot/vis/kid's.
-    let args = restore.split_whitespace();
+    let globs = restore.split(" --glob ").skip(1);
+    let words = globs.filter_map(|glob| glob.split_whitespace().next());
     assert_eq!(
-        args.filter(|a| a.ends_with("/.zfs")).count(),
-        2,
-        "{restore}"
+        words
+            .filter(|glob| glob.contains(".zfs"))
+            .collect::<Vec<_>>(),
+        [
+            "!/zroot/vis/.zfs/**",
+            "!/zroot/vis/.zfs",
+            r"!/zroot/vis/k\[id\]/.zfs/**",
+            r"!/zroot/vis/k\[id\]/.zfs",
+        ]
     );
+    assert_eq!(restore.matches("/.zfs").count(), 4, "{restore}");
 }
 
 #[test]
@@ -1565,19 +1575,14 @@ fn what_comes_back_of_a_zfs_volume_is_said() {
 fn the_open_stage_waits_for_a_ufs_volume() {
     // autorewritten
     let b = freebsd_plan(&with_ufs_volumes());
-    let step = |part: &str, on: &str| {
-        let is = |c: &Cmd| {
-            c.argv.iter().any(|a| a.contains(part)) && c.argv.iter().any(|a| a.contains(on))
-        };
-        b.open
-            .iter()
-            .position(is)
-            .unwrap_or_else(|| panic!("no {part}"))
+    let has = |c: &Cmd, part: &str| c.argv.iter().any(|a| a.contains(part));
+    let import = b.open.iter().position(|c| has(c, "zpool import"));
+    let on_volume = |part: &str| {
+        let names_it = |c: &Cmd| c.argv.iter().any(|a| a == "/dev/zvol/zroot/vol");
+        b.open.iter().position(|c| has(c, part) && names_it(c))
     };
-    let volume = "/dev/zvol/zroot/vol";
-    let wait = step("didn't appear", volume);
-    assert!(step("zpool import", "") < wait);
-    assert!(wait < step("fsck_ffs", volume));
+    let steps = [import, on_volume("didn't appear"), on_volume("fsck_ffs")];
+    assert!(!steps.contains(&None) && steps.is_sorted(), "{steps:?}");
 }
 
 /// Under a later mount: another file system's, a nullfs (whose files go into

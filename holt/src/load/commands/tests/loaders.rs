@@ -21,8 +21,8 @@ fn an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one() {
     let dump = corpus_json("endeavouros-grub");
     assert_has!(dump, r#""via_shim": false"#);
     let mut v = json(&dump);
-    assert_eq!(*at_mut(&mut v, "boot.efi.secure_boot"), Value::Null);
-    set(&mut v, "boot.efi.secure_boot", true);
+    assert_eq!(*at_mut(&mut v, "firmware.secure_boot"), Value::Null);
+    set(&mut v, "firmware.secure_boot", true);
     set(&mut v, "os.id", "arch");
     let b = built_from(&v, &[]);
     let boot = boot_text(&b);

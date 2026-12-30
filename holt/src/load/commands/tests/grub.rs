@@ -218,7 +218,7 @@ fn bios_grub_install_with_nilfs2_at_the_disk_end() {
 }
 
 /// A file for the disk, on which `GRUB_BIOS_NILFS2` runs a command, with a
-/// blockdev that knows files and logs each flush.
+/// blockdev that knows files and logs what it flushes.
 struct Nilfs2Disk {
     tree: Tree,
     disk: PathBuf,
@@ -238,7 +238,7 @@ impl Nilfs2Disk {
         let it = Self { tree, disk, log };
         it.program(
             "blockdev",
-            "case $1 in --flushbufs) echo flush >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac",
+            "case $1 in --flushbufs) echo \"flush $2\" >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac",
         );
         it
     }
@@ -297,18 +297,19 @@ fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
         t.disk.display(),
         log = t.log.display()
     );
-    let hidden = "flush\nflush\n0000\nflush\nflush\n";
-    let as_it_is = "flush\n1234\n";
+    let flush = format!("flush {}\n", t.disk.display());
+    let hidden = format!("{flush}{flush}0000\n{flush}{flush}");
+    let as_it_is = format!("{flush}1234\n");
     for (magic, status, want) in [
-        (MAGIC, 0, hidden),
-        (MAGIC, 1, hidden),
-        ([0x12, 0x34], 0, as_it_is),
-        ([0x12, 0x34], 3, as_it_is),
+        (MAGIC, 0, &hidden),
+        (MAGIC, 1, &hidden),
+        ([0x12, 0x34], 0, &as_it_is),
+        ([0x12, 0x34], 3, &as_it_is),
     ] {
         let (output, log) = t.run(&Nilfs2Disk::image(magic), &grub, &[status]);
         let case = format!("{magic:x?} {status}: {output:?}");
         assert_eq!(output.status.code(), Some(status), "{case}");
-        assert_eq!(log, want, "{case}");
+        assert_eq!(&log, want, "{case}");
         let said = out_of(&output).contains("NILFS2 superblock");
         assert_eq!(said, magic == MAGIC, "{case}");
     }
@@ -338,6 +339,7 @@ fn grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back() {
         "m=$(dd if={disk} bs=1 skip={NILFS2_MAGIC} count=2 status=none | od -An -tx1 | tr -d ' \\n'); echo \"grub $m\" >> {log}; n=$(cat {left}); \
          if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {left}; printf 44 | dd of={disk} bs=1 seek={NILFS2_MAGIC} count=2 conv=notrunc status=none; exit \"$1\"; fi; exit \"$2\""
     );
+    let flush = format!("flush {disk}\n");
     // How often it is written back; the exits; the script's, and its runs.
     for (written_back, exits, status, runs) in [
         (1, [1, 0], 0, 2),
@@ -350,9 +352,9 @@ fn grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back() {
         let case = format!("{written_back} {exits:?}: {output:?}");
         assert_eq!(output.status.code(), Some(status), "{case}");
         // The last run's magic still cleared: it is put back.
-        let put_back = if written_back < runs { "flush\n" } else { "" };
-        let each = "sync\nflush\ngrub 0000\nflush\n".repeat(runs);
-        assert_eq!(log, format!("flush\n{each}{put_back}"), "{case}");
+        let put_back = if written_back < runs { &*flush } else { "" };
+        let each = format!("sync\n{flush}grub 0000\n{flush}").repeat(runs);
+        assert_eq!(log, format!("{flush}{each}{put_back}"), "{case}");
         let again = out_of(&output).contains("its magic cleared again");
         assert_eq!(again, runs > 1, "{case}");
     }
@@ -584,10 +586,10 @@ fn kali_through_shim() {
     let shim = r"\EFI\kali\shimx64.efi";
     let b = built_from(&kali_uefi(loader, &one_entry("kali", shim)), &[]);
     assert_empty!(b.problems);
+    assert_eq!(id_written(&b), "kali");
     let boot = boot_text(&b);
-    assert_has!(boot, efi_install("kali") + "\n");
-    assert_has!(boot, UPDATE_GRUB);
-    assert_has!(boot, entry_made("kali", shim));
+    let (install, entry) = (efi_install("kali") + "\n", entry_made("kali", shim));
+    assert_order!(boot, [&*install, UPDATE_GRUB, &entry]);
     assert_lacks!(boot, "grub-mkconfig");
 }
 
@@ -1425,13 +1427,14 @@ fn grub_keep_fallback_runs() {
     let (fallback, args) = (dir.path().join("fallback"), dir.path().join("args"));
     // Runs it with a grub-install of HELP, which writes the fallback unless
     // told not to, as Ubuntu's does: its exit status, the arguments that it
-    // got, and what the fallback is then.
+    // got, of every run, and what the fallback is then.
     let run = |help: &str, exit: i32| {
+        std::fs::write(&args, "").unwrap();
         std::fs::write(&fallback, "debian's\n").unwrap();
         let chroot = r#"[ "$1" = /mnt/bko-target ] || exit 99; shift; exec "$@""#;
         let grub_install = format!(
             r#"if [ "$1" = --help ]; then {help}; exit 0; fi
-printf '%s\n' "$@" > {args}
+printf '%s\n' "$@" >> {args}
 case " $* " in *' --no-extra-removable '*) ;; *) echo ubuntu > {fallback} ;; esac
 exit {exit}"#,
             args = args.display(),

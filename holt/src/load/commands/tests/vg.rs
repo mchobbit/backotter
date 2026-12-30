@@ -38,7 +38,9 @@ fn vg_restored_at_the_source_seqno() {
 
     // Close's two lvchanges (`lv_flag_closer`), one commit each.
     let vg = vg0_read_only();
-    assert_eq!(metadata_file(&vg, &[]), vg_metadata_at(&vg, 0).unwrap());
+    let file = metadata_file(&vg, &[]);
+    assert_has!(file, "\tseqno = 0\n");
+    assert_eq!(file, vg_metadata_at(&vg, 0).unwrap());
     let closers = vg_plan(&vg).0;
     let changes =
         |c: &&String| c.starts_with("sh -c lvs ") && c.contains("; lvchange --devicesfile ");
@@ -90,10 +92,13 @@ fn close_checks_the_seqno_after_its_lvchanges() {
 /// per command.
 #[test]
 fn a_changed_or_thin_group_keeps_the_dumps_seqno_unchecked() {
+    // autorewritten
     let fitted = vg0_read_only();
     let thin = thin_vg();
-    for (vg, fitted) in [(&fitted, &["vg0"][..]), (&thin, &[])] {
-        assert_eq!(metadata_file(vg, fitted), vg_metadata(vg).unwrap());
+    for (vg, fitted, seqno) in [(&fitted, &["vg0"][..], 3), (&thin, &[], 9)] {
+        let file = metadata_file(vg, fitted);
+        assert_has!(file, format!("\tseqno = {seqno}\n"));
+        assert_eq!(file, vg_metadata(vg).unwrap());
         assert_lacks!(vg_plan_fitted(vg, fitted).0, "vg_seqno");
     }
     // Another group's fit changes nothing here.

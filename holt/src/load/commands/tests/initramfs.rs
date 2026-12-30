@@ -228,11 +228,14 @@ fn dracut_root_gets_the_source_atime_options() {
         ("rw,relatime,nodiratime", "atime,relatime,nodiratime"),
     ] {
         let remount = format!("mount -o remount,{remounted} /mnt/bko-target\n");
+        let boot = mounted("dracut", options);
         assert_order!(
-            mounted("dracut", options),
+            boot,
             [&*remount, "mount --rbind", "dracut --force --kver"],
             "{options}"
         );
+        let (before, _) = boot.split_once(&remount).unwrap();
+        assert_lacks!(before, "mount --rbind", "{options}");
     }
     assert_lacks!(mounted("mkinitcpio", "rw,noatime"), "remount");
     // Without the source's / in the dump's mounts.

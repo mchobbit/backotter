@@ -90,7 +90,8 @@ macro_rules! assert_starts {
     };
 }
 
-/// `assert_one_is!(LIST, WHOLE, CASE)`: a text of LIST is WHOLE.
+/// `assert_one_is!(LIST, WHOLE, CASE)`: one text of LIST is WHOLE, and no
+/// second one.
 macro_rules! assert_one_is {
     ($list:expr, $whole:expr $(, $($case:tt)*)?) => {
         $crate::load::commands::tests::one_is(&$list, &$whole, case!($($($case)*)?))
@@ -144,8 +145,13 @@ fn one_starts(list: &[String], start: &str, case: impl Fn() -> String) {
 
 #[track_caller]
 fn one_is(list: &[impl AsRef<str>], whole: &str, case: impl Fn() -> String) {
-    let found = list.iter().any(|x| x.as_ref() == whole);
-    assert!(found, "{}none is {whole:?} in:\n{}", case(), list.shown());
+    let count = list.iter().filter(|x| x.as_ref() == whole).count();
+    let list = list.shown();
+    assert!(
+        count == 1,
+        "{}{count} times, not once: {whole:?} in:\n{list}",
+        case()
+    );
 }
 
 #[track_caller]

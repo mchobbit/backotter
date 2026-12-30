@@ -251,7 +251,7 @@ fn plain_dm_crypt_swap_with_a_real_key_is_a_problem() {
     let b = built_from(&crypttab_swap("/etc/keys/swap.key", "PLAIN"), &[]);
     assert_one_is!(b.problems, NOT_PLAIN);
     let b = built_from(&crypttab_swap("/dev/urandom", "LUKS2"), &[]);
-    assert_has!(b.problems, "doesn't hold a LUKS header");
+    assert_one_is!(b.problems, NOT_PLAIN);
 }
 
 /// `OpenRC`'s dmcrypt (Gentoo, Alpine) `swap=crypt-swap` with no `key=`, as the

@@ -226,10 +226,12 @@ fn a_replace_in_progress_is_made_with_the_new_device() {
     assert_empty!(b.problems);
     assert_eq!(vdev_words(&b), ["/dev/vdb3"]);
     assert_eq!(b.zfs_set_aside, ["vda3"]);
-    let starts = "ZFS pool rpool: replacing-0 was a replace in progress";
-    let note = notes_of(&b, starts).remove(0);
-    assert_has!(note, "made with vdb3");
-    assert!(note.ends_with("nothing is made on vda3"), "{note}");
+    assert_eq!(
+        notes_of(&b, "ZFS pool rpool:"),
+        [
+            "ZFS pool rpool: replacing-0 was a replace in progress when the dump was made; the pool is made with vdb3 in its place, as it is once the replace is done, and nothing is made on vda3"
+        ]
+    );
 }
 
 /// The old device gone (a failed disk replaced): the new one, and nothing set
@@ -241,6 +243,12 @@ fn a_replace_of_a_gone_device_sets_nothing_aside() {
     assert_empty!(b.problems);
     assert_eq!(vdev_words(&b), ["/dev/vdb3 /dev/vda3"]);
     assert_empty!(b.zfs_set_aside);
+    assert_eq!(
+        notes_of(&b, "ZFS pool rpool:"),
+        [
+            "ZFS pool rpool: replacing-0 was a replace in progress when the dump was made; the pool is made with vdb3 in its place, as it is once the replace is done"
+        ]
+    );
 }
 
 /// In a mirror, which was refused before.
@@ -251,6 +259,12 @@ fn a_replace_in_a_mirror_is_made_with_the_new_device() {
     assert_empty!(b.problems);
     assert_eq!(vdev_words(&b), ["mirror /dev/vda3 /dev/vdc3"]);
     assert_eq!(b.zfs_set_aside, ["vdb3"]);
+    assert_eq!(
+        notes_of(&b, "ZFS pool rpool:"),
+        [
+            "ZFS pool rpool: replacing-0 was a replace in progress when the dump was made; the pool is made with vdc3 in its place, as it is once the replace is done, and nothing is made on vdb3"
+        ]
+    );
 }
 
 /// Added after the create, as any single disk there (audit cmds-2).

@@ -489,10 +489,9 @@ fn a_dos_entry_with_a_zero_signature_is_said() {
     // autorewritten
     let b = built_from(&zero_signature(), &[]);
     assert_empty!(b.problems);
-    assert_creates(&b, &[], "a zero signature");
-    assert_has!(
-        b.notes,
-        "UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 1 of a dos table with a zero signature, as vda has) isn't recreated"
+    assert_not_recreated(
+        &b,
+        "partition 1 of a dos table with a zero signature, as vda has) isn't recreated: a zero signature doesn't say which disk the firmware is to look on",
     );
 
     let on_both = with_vdc(zero_signature(), "00000000", COPIED);

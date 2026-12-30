@@ -245,6 +245,28 @@ fn each_kernels_image_keeps_its_modules_and_its_resume() {
     }
 }
 
+#[test]
+fn what_one_kernels_image_keeps_isnt_given_to_the_next() {
+    // autorewritten
+    let (keeps, plain) = ("6.12.0-160100.8-default", "7.0.1-1-default");
+    let of_keeps = format!("lib/modules/{keeps}/kernel/drivers/block/loop.ko");
+    let of_plain = format!("lib/modules/{plain}/kernel/drivers/block/loop.ko");
+    let s = System::new("dracut-next-kernel", &[&of_keeps, &of_plain]);
+    let lsinitrd = lsinitrd(&[
+        (&format!("-k {keeps}"), &listing(&["resume"], &[&of_keeps])),
+        (
+            &format!("-k {keeps} -f etc/cmdline.d/95resume.conf"),
+            " resume=/dev/vda2",
+        ),
+        (&format!("-k {plain}"), &listing(&["systemd"], &[])),
+    ]);
+    let bin = s.fakes(&[("lsinitrd", &lsinitrd), ("dracut", DRACUT)]);
+    let each = format!(
+        "[--force][--kver][{keeps}][--add-drivers][ loop][--add][resume][--include][ resume=/dev/vda2][/etc/cmdline.d/95resume.conf]\n[--force][--kver][{plain}]\n"
+    );
+    assert_eq!(s.run(SH, &each_kernel(), &bin), ran(0, &each, ""));
+}
+
 /// Files named resume are no dracut module.
 #[test]
 fn an_image_without_the_resume_module_gets_none() {
@@ -585,6 +607,39 @@ fn an_image_read_by_bsdtar_keeps_its_modules_and_its_resume() {
     }
 }
 
+/// As `what_one_kernels_image_keeps_isnt_given_to_the_next`, by the script's
+/// own resets: to an image with one driver and no resume, and to one that
+/// bsdtar can't read.
+#[test]
+fn what_one_image_read_by_bsdtar_keeps_isnt_given_to_the_next() {
+    // autorewritten
+    let kernels @ [keeps, one_driver, unreadable] = ["7.2.5-omv", "7.2.6-omv", "7.2.7-omv"];
+    let s = omv_system("bsdtar-next-kernel", &kernels);
+    let modules_txt = "usr/lib/dracut/modules.txt";
+    let (resume_conf, x) = ("etc/cmdline.d/95resume.conf", "kernel/x.ko");
+    let x_of = |k: &str| format!("lib/modules/{k}/{x}");
+    let xfs = format!("lib/modules/{one_driver}/kernel/fs/xfs.ko.zst");
+    s.write(&xfs, "");
+    let first = image(
+        &[&x_of(keeps), modules_txt, resume_conf],
+        &["systemd", "resume"],
+        " resume=/dev/vda2",
+    );
+    let second = image(&[&xfs, modules_txt], &["systemd"], "");
+    let third = image(&[&x_of(unreadable)], &[], "").replace("status=0", "status=1");
+    for (k, image) in kernels.iter().zip([first, second, third]) {
+        s.write(&format!("boot/initrd-{k}.img"), &image);
+    }
+    let each = format!(
+        "[--force][--kver][{keeps}][--add-drivers][ x][--add][resume][--include][ resume=/dev/vda2][/etc/cmdline.d/95resume.conf]\n[--force][--kver][{one_driver}][--add-drivers][ xfs]\n[--force][--kver][{unreadable}]\n"
+    );
+    let said = format!(
+        "{}: bsdtar can't read it: made again without its kernel modules and resume kept\n",
+        s.at(&format!("boot/initrd-{unreadable}.img")).display()
+    );
+    assert_eq!(by_bsdtar(&s), ran(0, &each, &said));
+}
+
 /// dracut has modules.txt in one of four directories.
 #[test]
 fn bsdtar_finds_the_resume_module_wherever_dracut_lists_its_modules() {
@@ -630,11 +685,8 @@ fn an_early_cpio_without_skipcpio_stops_the_step() {
     let older = "7.2.6-desktop-1omv2690";
     let s = omv_system("bsdtar-no-skipcpio", &[older, OMV]);
     s.remove("usr/lib/dracut/skipcpio");
-    s.write(&format!("boot/initrd-{older}.img"), &image(&[], &[], ""));
-    s.write(
-        &format!("boot/initrd-{older}.img"),
-        &image(&["init"], &[], ""),
-    );
+    let nothing_kept = image(&["init"], &[], "");
+    s.write(&format!("boot/initrd-{older}.img"), &nothing_kept);
     let image = after_early_cpio("early_cpio", &image_with(&["xfs"]));
     s.write(&format!("boot/initrd-{OMV}.img"), &image);
     let path = s.at(&format!("boot/initrd-{OMV}.img"));
@@ -2053,14 +2105,16 @@ fn a_dracut_conf_d_that_isnt_a_directory_stays() {
     assert_eq!(system.s.read(CONF_D), "not a dir\n");
 }
 
-/// dracut sources the drop-in as bash.
+/// dracut sources the drop-in as bash.  Every name is looked at, not the first
+/// alone.
 #[test]
 fn a_module_name_that_bash_could_run_fails_the_step_first() {
     // autorewritten
     let mut system = KaosSystem::with_hook(HOOK);
     let module = format!("lib/modules/{KAOS_KERNEL}/kernel/fs/x\"y.ko.zst");
     system.s.write(&module, "");
-    system.listing = Some(listing(&["crypt"], &[&module]));
+    let xfs = format!("lib/modules/{KAOS_KERNEL}/kernel/fs/xfs/xfs.ko.zst");
+    system.listing = Some(listing(&["crypt", "resume"], &[&xfs, &module]));
     let said = format!(
         "KaOS: a kernel module in {} has a name outside [A-Za-z0-9_-], not for {}\n",
         system.s.at(KAOS_IMAGE).display(),

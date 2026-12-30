@@ -1452,8 +1452,10 @@ fn the_temporary_key_costs_what_the_first_keyslot_did() {
         let header = header(&slots, &[]) + record;
         data_format(&built_from(&data_luks(&header, DATA_KEY, &["luks"]), &[]))
     };
+    let without = format("");
+    assert_has!(without, " --pbkdf=pbkdf2 --pbkdf-force-iterations=1000 ");
     let with_record = format(&recorded("/etc/keys/data.key", 0));
-    assert_eq!(swapped(&with_record, " --key-slot=31", ""), format(""));
+    assert_eq!(swapped(&with_record, " --key-slot=31", ""), without);
 }
 
 /// The fields of a LUKS1 header with N keyslots active, and MORE.
@@ -1807,22 +1809,29 @@ fn the_lost_keyslots_note_advises_a_kept_header_where_load_takes_it() {
 #[test]
 fn the_lost_keyslots_note_advises_a_keyslot_that_grub_opens() {
     // autorewritten
-    let any = "(cryptsetup luksAddKey /dev/disk/by-uuid/";
-    let of_pbkdf2 = "(cryptsetup luksAddKey --pbkdf=pbkdf2 /dev/disk/by-uuid/";
+    let advice = |b: &Built| {
+        let lost = keyslots_lost_text(b);
+        let (_, advice) = lost.split_once("(cryptsetup ").unwrap();
+        advice
+            .split_once("/dev/disk/by-uuid/")
+            .unwrap()
+            .0
+            .to_string()
+    };
     let slots = [pbkdf2(1, 2_000_000), pbkdf2(2, 2_000_000)];
     for grub in [GRUB_212, GRUB_214] {
         let b = built_from(&root(&slots, None, grub), &[]);
         assert_has!(root_passphrase(&b), "--pbkdf=pbkdf2");
-        assert_has!(keyslots_lost_text(&b), of_pbkdf2);
+        assert_eq!(advice(&b), "luksAddKey --pbkdf=pbkdf2 ");
     }
 
     let b = built_from(&root(&[argon2(1, 4), argon2(2, 4)], None, None), &[]);
     assert_lacks!(root_passphrase(&b), "--pbkdf=pbkdf2");
-    assert_has!(keyslots_lost_text(&b), any);
+    assert_eq!(advice(&b), "luksAddKey ");
 
     let luks1 = with_field(root(&slots, None, GRUB_212), "version", r#""1""#);
     let luks1 = with_field(luks1, "keyslots_active", "2");
-    assert_has!(keyslots_lost_text(&built_from(&luks1, &[])), any);
+    assert_eq!(advice(&built_from(&luks1, &[])), "luksAddKey ");
 }
 
 #[test]

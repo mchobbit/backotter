@@ -155,31 +155,30 @@ fn audit_r2fields2_md_members_keep_write_mostly_and_failfast() {
     assert_empty!(lost, "the member's flag is dropped, unsaid");
 }
 
-/// r2fields-5: a RAID5 kept consistent by a partial parity log
-/// (--consistency-policy=ppl) or by a write journal is made so again, or
-/// load says it can't be.  A journal appended as one more device is neither:
-/// mdadm refuses it once the disks are partitioned.
-#[test]
-#[ignore = "r2fields-5: an md array loses its ppl or write journal"]
-fn audit_r2fields5_md_keeps_its_ppl_and_write_journal() {
+/// The plan of V, a rocky10-raid5, and the options that its RAID5 is made with.
+fn made_raid5(v: &Value) -> (Built, String) {
     // autorewritten
-    let plan = |v: &Value| {
-        let targets = [("vda", "sdq"), ("vdb", "sdr"), ("vdc", "sds")];
-        let b = built_on(v, &targets, &[]);
-        let commands = every_command(&b);
-        let is_raid5 = |l: &&str| l.starts_with("mdadm --create ") && l.contains("--level=raid5");
-        let create = commands.lines().find(is_raid5).unwrap().to_string();
-        (b, create)
-    };
-    let mut wrong = Vec::new();
+    let targets = [("vda", "sdq"), ("vdb", "sdr"), ("vdc", "sds")];
+    let b = built_on(v, &targets, &[]);
+    let commands = every_command(&b);
+    let is_raid5 = |l: &&str| l.starts_with("mdadm --create ") && l.contains("--level=raid5");
+    let create = commands.lines().find(is_raid5).unwrap().to_string();
+    (b, create)
+}
 
+/// r2fields-5: a RAID5 kept consistent by a partial parity log
+/// (--consistency-policy=ppl) is made so again, or load says it can't be.
+#[test]
+#[ignore = "r2fields-5: an md array loses its ppl"]
+fn audit_r2fields5_md_keeps_its_ppl() {
+    // autorewritten
     let mut v = corpus("rocky10-raid5");
     for partition in ["vda2", "vdb2", "vdc2"] {
         let content = partition_content(&mut v, partition);
         content.put("ppl", true);
         content.put("write_intent_bitmap", false);
     }
-    let (b, create) = plan(&v);
+    let (b, create) = made_raid5(&v);
     let said = told(&b, |m| {
         let m = m.to_lowercase();
         let mut words = m.split(|c: char| !c.is_ascii_alphanumeric());
@@ -188,12 +187,17 @@ fn audit_r2fields5_md_keeps_its_ppl_and_write_journal() {
     let has_ppl = create
         .replace('=', " ")
         .contains("--consistency-policy ppl");
-    if !has_ppl && !said {
-        wrong.push(format!(
-            "PPL: the array has no log and no bitmap, unsaid: {create}"
-        ));
-    }
+    assert!(
+        has_ppl || said,
+        "the array has no log and no bitmap, unsaid: {create}"
+    );
+}
 
+/// r2fields-5: a RAID5 with a write journal is made so again.  Appended as one
+/// more device it is none: mdadm refuses it once the disks are partitioned.
+#[test]
+fn audit_r2fields5_md_keeps_its_write_journal() {
+    // autorewritten
     let mut v = corpus("rocky10-raid5");
     let md = at_mut(&mut v, "storage.md_arrays.1.md");
     assert_eq!(md.get_str("level"), Some("raid5"));
@@ -202,18 +206,10 @@ fn audit_r2fields5_md_keeps_its_ppl_and_write_journal() {
     assert_eq!(journal.get_str("device"), Some("vdc2"));
     journal.put("slot", "journal");
     journal.put("state", "journal");
-    let (b, create) = plan(&v);
-    let has_journal = create
-        .replace('=', " ")
-        .contains("--write-journal /dev/sds2");
-    let mut problems = b.problems.iter();
-    if !has_journal && !problems.any(|p| p.to_lowercase().contains("journal")) {
-        wrong.push(format!(
-            "journal: not made a journal, no problem (problems {:?}): {create}",
-            b.problems
-        ));
-    }
-    assert_empty!(wrong);
+    let (b, create) = made_raid5(&v);
+    assert_empty!(b.problems);
+    assert_has!(create, " --write-journal=/dev/sds2 ");
+    assert!(create.ends_with(" /dev/sdq2 /dev/sdr2"), "{create}");
 }
 
 #[test]

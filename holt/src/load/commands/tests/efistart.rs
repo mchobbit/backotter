@@ -8,7 +8,6 @@ use super::{
 };
 use crate::json::Value;
 use crate::load::commands::Built;
-use crate::load::commands::efistart::own_first_fix;
 
 // The loaders that boot entries are for, and the same files on the ESP.
 const UBUNTU: &str = r"\EFI\ubuntu\shimx64.efi";
@@ -678,6 +677,10 @@ fn an_entry_whose_menu_isnt_restored_comes_after_this_systems() {
     }
 }
 
+/// What the plan says where Debian's loader is the first and its menu "may"
+/// be lost.
+const MAY_STOP: &str = r"WARNING: EFI/debian's loader is the first in the source's boot order that starts anything, by the entry for \EFI\debian\shimx64.efi, and its menu or system may have been on vda3 (ext4), made empty: not mounted when the dump was made, so not in the backup: it can stop there with nothing to start, and not go on to this system's: choose EFI/ubuntu's entry in the firmware's boot menu and put it first (efibootmgr --bootorder), or make one (efibootmgr --create --loader)";
+
 /// With no grub.cfg of Debian's.
 #[test]
 fn a_menu_that_may_be_lost_is_a_warning() {
@@ -685,12 +688,7 @@ fn a_menu_that_may_be_lost_is_a_warning() {
     let v = from_debian(UBUNTU, DEBIAN_FIRST, DEBIAN_SHIM);
     let b = built_from(&with_debians_root(v, "ext4"), &[]);
     assert_debian_is_passed_over(&b, "may be lost");
-    let may = "its menu or system may have been on vda3 (ext4), made empty: not mounted when the dump was made, so not in the backup";
-    let (first, fix) = (debian_is_first(may), own_first_fix("ubuntu"));
-    assert_eq!(
-        notes_of(&b, "WARNING"),
-        [format!("WARNING: {first}: {fix}")]
-    );
+    assert_eq!(notes_of(&b, "WARNING"), [MAY_STOP]);
     assert_empty!(first_notes(&b));
     assert_lacks!(notes_of(&b, "GRUB is written to"), "and none is made");
     assert_eq!(created(&b), [UBUNTU, DEBIAN]);
@@ -1121,10 +1119,7 @@ fn a_passed_over_entry_with_a_disk_not_mapped() {
 #[test]
 fn a_may_keeps_the_sources_order() {
     // autorewritten
-    let why = "its menu or system may have been on vda3 (ext4), made empty: not mounted when the dump was made, so not in the backup";
-    let (first, fix) = (debian_is_first(why), own_first_fix("ubuntu"));
-    let warning = format!("WARNING: {first}: {fix}");
-    for (current, warnings) in [("0007", vec![warning]), ("0006", vec![])] {
+    for (current, warnings) in [("0007", &[MAY_STOP][..]), ("0006", &[])] {
         let mut v = debian_on_vdb(DEBIAN_FIRST, "");
         let stub = "boot.esps.0.contents.debian_grub_stub";
         set(&mut v, stub, Value::Null);

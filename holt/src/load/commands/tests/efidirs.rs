@@ -47,6 +47,15 @@ fn bootloader_id_is_the_booted_entrys_or_the_first_in_boot_order() {
     }
 }
 
+/// Nor is there an ESP.
+#[test]
+fn bootloader_id_without_an_entry_or_an_esp_is_the_systems_id() {
+    let efi = format!(r#"{{"entries": [{WINDOWS}], "boot_order": ["0000"]}}"#);
+    let mut v = uefi_sample(&[], &efi);
+    set(&mut v, "boot.esps", Value::Arr(vec![]));
+    assert_eq!(id_written(&built_from(&v, &[])), "debian");
+}
+
 /// Nothing on the layout's disks: what's on the ESP, or the system's ID.  In
 /// the source's spelling (`BigLinux`'s); EFI and BOOT matched without case.
 #[test]

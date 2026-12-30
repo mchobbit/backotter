@@ -4,8 +4,8 @@
 use super::{
     ARGON2_SLOT0, BIOS_SWAP, BIOS_SWAP_FSTAB, DATA_UUID, Dump, LUKS2_UNREAD, at_mut, built_from,
     built_on, closed_data_luks, corpus, corpus_json, data_content, data_crypttab, data_luks,
-    data_luks1, every_command, every_step, json, luks_format_of, notes_with, options, pbkdf_notes,
-    problems_with, renamed_all, set, swapped, swapped_all, text, told,
+    data_luks1, every_command, every_step, json, luks_format_of, notes_of, notes_with, options,
+    pbkdf_notes, problems_with, renamed_all, set, swapped, swapped_all, text, told,
 };
 use crate::bytes::sha256_hex;
 use crate::json::Value;
@@ -427,8 +427,8 @@ fn luks2_keeps_the_headers_label_and_subsystem() {
     let named = swapped(plain, "null", r#""vault", "subsystem": "tagged""#);
     let dump = swapped(&sample::luks_keyfile(), plain, &named);
     let format = luks_format_of(&built_from(&dump, &[]));
-    assert_has!(format, "--subsystem=tagged");
-    assert_has!(format, "--label=vault");
+    assert_one_is!(format, "--subsystem=tagged");
+    assert_one_is!(format, "--label=vault");
 }
 
 // The user's decision, 2026-12-22: a LUKS2 container load would make anew
@@ -1626,6 +1626,23 @@ fn a_luks_uuid_cryptsetup_refuses_is_refused_at_plan_time() {
         assert_lacks!(every_command(&b), "--uuid=", "{bad:?}");
     }
     assert_empty!(of_uuid(&DATA_UUID.to_uppercase()).problems);
+}
+
+/// One opened by hand, then.
+#[test]
+fn a_closed_container_that_crypttab_doesnt_name_is_said() {
+    // autorewritten
+    let line = data_crypttab("vda2", None, &["luks", "noauto"]);
+    let by_hand = swapped(&closed_data_luks(""), &line, r#""crypttab": null"#);
+    let b = built_from(&by_hand, &[]);
+    assert_empty!(b.problems);
+    let said = notes_of(&b, "vda2: it holds a LUKS container");
+    assert_eq!(said.len(), 1, "{:?}", b.notes);
+    assert_has!(
+        said,
+        "container that was closed when the dump was made, so the dump couldn't see inside it"
+    );
+    assert_has!(said, "the container and its content don't come back; ");
 }
 
 /// A container load doesn't make (closed when the dump was made) or whose kept

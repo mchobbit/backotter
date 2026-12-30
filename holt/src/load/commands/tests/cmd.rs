@@ -208,6 +208,16 @@ impl HostidBench {
         sh.spawn().unwrap()
     }
 
+    /// A command that runs until `let_end` NAME.
+    fn until_let_end(&self, name: &str) -> String {
+        let end = self.t.path().join(name);
+        format!("while ! [ -e {} ]; do sleep 0.02; done", end.display())
+    }
+
+    fn let_end(&self, name: &str) {
+        std::fs::write(self.t.path().join(name), "").unwrap();
+    }
+
     fn value(&self) -> String {
         let value = std::fs::read_to_string(&self.parameter).unwrap();
         value.trim().to_string()
@@ -247,11 +257,13 @@ fn spl_hostid_is_the_sources_for_the_command_alone() {
 /// To the shell alone, while the command runs: once that has ended.
 #[test]
 fn spl_hostid_is_put_back_after_a_sigterm() {
+    // autorewritten
     let bench = HostidBench::new();
-    let sh = bench.start(222, "sleep 1");
+    let sh = bench.start(222, &bench.until_let_end("command"));
     bench.wait_for("222");
     let pid = i32::try_from(sh.id()).unwrap();
     assert!(crate::sys::send_signal(pid, crate::sys::SIGTERM));
+    bench.let_end("command");
     let o = ended(sh);
     assert_eq!(o.status.code(), Some(143), "{}", err_of(&o));
     assert_eq!(bench.value(), "7");
@@ -280,10 +292,16 @@ fn two_commands_under_a_hostid_take_turns() {
         return;
     }
     let bench = HostidBench::new();
-    let first = bench.start(444, "sleep 1");
+    let first = bench.start(444, &bench.until_let_end("first"));
     bench.wait_for("444");
-    let second = bench.start(555, "sleep 1.5");
+    let second = bench.start(555, &bench.until_let_end("second"));
+    // Time for the second to go on, if nothing held it.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(bench.value(), "444");
+    bench.let_end("first");
     assert_eq!(ended(first).status.code(), Some(0));
+    bench.wait_for("555");
+    bench.let_end("second");
     assert_eq!(ended(second).status.code(), Some(0));
     assert_eq!(bench.value(), "7");
 }
@@ -357,7 +375,9 @@ fn script_with(b: &Built, part: &str) -> String {
 fn an_odd_target_is_quoted_in_every_script() {
     let target = "/mnt/new d'isk\"$HOME`id`\nz";
     let b = built(&["--target", target]);
-    for (stage, sh, script) in scripts(&b) {
+    let scripts = scripts(&b);
+    assert!(!scripts.is_empty());
+    for (stage, sh, script) in scripts {
         assert_lacks!(script, target, "{stage}, unquoted");
         assert_syntax(sh, script, stage);
     }

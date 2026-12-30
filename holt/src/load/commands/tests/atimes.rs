@@ -302,9 +302,22 @@ fn before_leaves_no_list_when_its_sort_fails_part_way() {
     for f in [list.clone(), format!("{list}.part")] {
         assert!(!Path::new(&f).exists(), "{f}");
     }
+}
 
+/// All three, as "before" would have written them.
+#[test]
+fn if_missing_writes_the_lists_that_arent_there() {
+    // autorewritten
+    let bench = two_files_listed("atimes-if-missing");
+    bench.t.file("/dev/w", "w");
+    for name in ["", "dev", "run"] {
+        let _ = std::fs::remove_file(bench.list_path(name));
+    }
     assert_ran!(bench.sh("if-missing"));
-    assert!(bench.record(&bench.list(""), "/etc/x").is_some());
+    for (name, file) in [("", "/etc/x"), ("dev", "/dev/w"), ("run", "/run/z")] {
+        let list = bench.list(name);
+        assert!(bench.record(&list, file).is_some(), "{file}: {list:?}");
+    }
 }
 
 /// Each path is set to what it was.  T/run's own list (F4) comes first:

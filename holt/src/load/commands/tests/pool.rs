@@ -128,6 +128,15 @@ fn illumos_has_no_least_ashift_to_set() {
     }
 }
 
+/// The same disks as the source's (512n) get its ashift 9, and a source of
+/// ashift 12 gets 12 on 512e ones.
+#[test]
+fn a_pool_on_disks_like_the_sources_gets_its_ashift() {
+    for ashift in [9, 12] {
+        assert_eq!(ashift_made(&with_automatic_ashift(ashift), ashift), ashift);
+    }
+}
+
 /// Audit r2numbers-2: a pool made on 512-byte-sector disks with the ashift
 /// property 0 (automatic) has ashift 9 vdevs.  `min_auto_ashift` is only a
 /// floor: `OpenZFS` takes a new vdev's ashift from the disk's physical sector
@@ -140,12 +149,7 @@ fn illumos_has_no_least_ashift_to_set() {
 #[ignore = "r2numbers-2: an ashift 9 pool is made with another ashift"]
 fn audit_r2numbers2_an_ashift_9_pool_is_made_ashift_9_again() {
     // autorewritten
-    // The same disks as the source's (512n) get its ashift 9, and a source of
-    // ashift 12 gets 12 on 512e ones.
     let nine = with_automatic_ashift(9);
-    assert_eq!(ashift_made(&nine, 9), 9);
-    assert_eq!(ashift_made(&with_automatic_ashift(12), 12), 12);
-
     let logged = with_log_of_ashift_12(nine.clone());
     let made = [
         ("all vdevs 9, onto a 512e disk", ashift_made(&nine, 12)),
@@ -510,6 +514,8 @@ fn a_rescan_loads_the_roots_key() {
     );
     let made = assemble.find("zfs create ");
     assert!(assemble.find(&load_key) < made, "{assemble}");
+    let loads = assemble.matches("zfs load-key -L ").count();
+    assert_eq!(loads, 1, "one before the import: {assemble}");
 }
 
 /// A pool's spare or cache device is shown to udev and named to the import
@@ -660,6 +666,7 @@ fn a_renamed_pools_rescan_is_by_its_name_here() {
             "zfs set mountpoint=/rpool rpool_bko",
         ]
     );
+    assert_eq!(assemble.matches("zfs load-key -L ").count(), 1);
     assert_lacks!(assemble, "zpool export rpool;");
     assert_lacks!(assemble, " rpool'\n");
 }

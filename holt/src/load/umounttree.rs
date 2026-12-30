@@ -42,34 +42,44 @@ pub fn order<'a>(mounts: &'a [Mount], t: &str) -> Vec<&'a Mount> {
     found
 }
 
-/// Unmounts what's at or under T, reading the mounts (READ, mountinfo's
-/// text) again before each umount (UMOUNT, of a path): one may take others
-/// with it (propagation).  Gives back the paths unmounted, in order.
+/// Unmounts what's at or under T, and gives back the paths in the order they
+/// were unmounted.  READ gives mountinfo's text, UMOUNT unmounts what is at a
+/// path.  The mounts are read again before each umount, as the one before may
+/// have taken others with it (propagation).
+///
+/// # Errors
+///
+/// When T is / or not an absolute path, and at the first READ or UMOUNT that
+/// fails.  Also when a mount is still there after its umount: without that,
+/// it would be tried forever.
 pub fn run(
     t: &str,
     mut read: impl FnMut() -> Result<String, String>,
     mut umount: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
+    // autorewritten
+    // Nothing is left of /, so it's refused too.
     let t = t.trim_end_matches('/');
-    if t.is_empty() || !t.starts_with('/') {
+    if !t.starts_with('/') {
         return Err("umount-tree: the target is an absolute path other than /".into());
     }
-    let mut done: Vec<String> = Vec::new();
-    let mut last: Option<u32> = None;
+    let mut done = Vec::new();
+    let mut last = None;
     loop {
         let mounts = parse_mountinfo(&read()?);
-        let Some(m) = order(&mounts, t).first().map(|m| (*m).clone()) else {
+        let Some(&next) = order(&mounts, t).first() else {
             return Ok(done);
         };
-        if last == Some(m.id) {
+        // By its ID: another mount may have been under it at the same path.
+        if last == Some(next.id) {
             return Err(format!(
                 "{} is still mounted (mount {}) after umount said it wasn't",
-                m.target, m.id
+                next.target, next.id
             ));
         }
-        umount(&m.target)?;
-        done.push(m.target.clone());
-        last = Some(m.id);
+        umount(&next.target)?;
+        done.push(next.target.clone());
+        last = Some(next.id);
     }
 }
 

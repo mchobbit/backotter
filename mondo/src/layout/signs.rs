@@ -26,6 +26,7 @@ pub(super) fn check(facts: &Facts) -> Result<(), Refusal> {
 
 /// Every file system that must come back is of a kind that can be made.
 pub(super) fn formats(facts: &Facts) -> Result<(), Refusal> {
+    // autoreviewed: original kept
     outside(facts)?;
     let rows = facts.mountlist.here().into_iter().flatten();
     for r in rows.filter(|r| r.mount.starts_with('/') && needed(facts, &r.mount)) {
@@ -48,6 +49,7 @@ pub(super) fn aside(options: &str) -> Option<&str> {
 /// A file system that needs a second device: `load` would make it on one, and
 /// then the option in fstab keeps it from being mounted.
 fn outside(facts: &Facts) -> Result<(), Refusal> {
+    // autoreviewed: original kept
     let lines = facts.fstab.here().into_iter().flatten();
     let lines = lines.map(|l| (&l.file, &l.options));
     let mounts = facts.mounts.here().into_iter().flatten();
@@ -120,41 +122,19 @@ struct Seen<'a> {
 
 impl<'a> Seen<'a> {
     fn of(facts: &'a Facts) -> Self {
-        let mut uses: Vec<Use> = Vec::new();
-        let mut add = |recorded, device: &str, mount: &str, format: &str| {
-            uses.push(Use {
-                device: device.into(),
-                mount: mount.into(),
-                format: format.into(),
-                needed: needed(facts, mount),
-                recorded,
-            });
-        };
-        for r in facts.mountlist.here().into_iter().flatten() {
-            add(true, &r.device, &r.mount, &r.format);
-        }
-        for l in facts.fstab.here().into_iter().flatten() {
-            add(true, &l.spec, &l.file, &l.fstype);
-        }
-        for l in facts.fstab_copy.here().into_iter().flatten() {
-            add(true, &l.spec, &l.file, &l.fstype);
-        }
-        for m in facts.mounts.here().into_iter().flatten() {
-            add(false, &m.source, &m.target, &m.fstype);
-        }
-        for d in facts.df.here().into_iter().flatten() {
-            add(false, &d.device, &d.target, &d.kind);
-        }
-        let known = volumes::known(facts);
-        let mut groups: BTreeSet<String> = known.iter().map(|(vg, _)| vg.clone()).collect();
-        groups.extend(facts.lvm_backups.keys().cloned());
+        // autorewritten
+        let mut groups: BTreeSet<String> = facts.lvm_backups.keys().cloned().collect();
         let commands = facts.lvm_commands.here().into_iter();
         groups.extend(commands.flat_map(|c| &c.groups).map(|g| g.name.clone()));
-        let volumes = known.iter().map(|(vg, lv)| volumes::dm_name(vg, lv));
+        let mut volumes = BTreeSet::new();
+        for (vg, lv) in volumes::known(facts) {
+            volumes.insert(volumes::dm_name(&vg, &lv));
+            groups.insert(vg);
+        }
         Self {
             facts,
-            uses,
-            volumes: volumes.collect(),
+            uses: uses(facts),
+            volumes,
             groups,
             pvs: pvs(facts),
         }
@@ -162,28 +142,32 @@ impl<'a> Seen<'a> {
 
     /// Every device a record names, and where.
     fn devices(&self) -> Vec<(Weight, String, String)> {
+        // autorewritten
         let facts = self.facts;
         let mut all = Vec::new();
         let mut add = |w, device: &str, place: String| all.push((w, device.to_string(), place));
-        for u in self.uses.iter().filter(|u| u.recorded || u.needed) {
+        for u in self.own() {
             let how = if u.mount.starts_with('/') { "at" } else { "as" };
             add(Weight::Own, &u.device, format!("{how} {}", u.mount));
         }
         for (pv, place) in &self.pvs {
             add(Weight::Own, pv, format!("in {place}"));
         }
-        for (what, c) in self.command_lines() {
-            for (k, v) in c.iter() {
-                let Some(v) = v else { continue };
-                let own = k == "root";
-                let weight = if own { Weight::Own } else { Weight::Old };
-                add(weight, v, format!("as {k}= in {what}"));
+        for (what, line) in self.command_lines() {
+            for (key, value) in line.iter() {
+                let Some(value) = value else { continue };
+                let weight = if key == "root" {
+                    Weight::Own
+                } else {
+                    Weight::Old
+                };
+                add(weight, value, format!("as {key}= in {what}"));
             }
         }
         let resume = facts.resume.here().into_iter();
-        for r in resume.flat_map(|r| r.every("RESUME")) {
+        for device in resume.flat_map(|r| r.every("RESUME")) {
             let place = "in /etc/initramfs-tools/conf.d/resume";
-            add(Weight::Old, r, place.into());
+            add(Weight::Old, device, place.into());
         }
         for (device, _) in &facts.excluded {
             add(Weight::Old, device, "in Mondo's log".into());
@@ -200,21 +184,26 @@ impl<'a> Seen<'a> {
         self.facts.fdisk.here().into_iter().flatten()
     }
 
+    /// The uses that make a device the system's.
+    fn own(&self) -> impl Iterator<Item = &Use> {
+        self.uses.iter().filter(|u| u.recorded || u.needed)
+    }
+
     /// The uses of devices that are none of the system's.
     fn apart(&self) -> impl Iterator<Item = &Use> {
         // Without the list of mounts nobody has counted the files there.
-        let known = self.facts.mounts.here().is_some();
-        let own = self.uses.iter().filter(|u| u.recorded || u.needed);
-        let own: BTreeSet<&str> = own.map(|u| u.device.as_str()).collect();
-        let all = self.uses.iter().filter(move |_| known);
-        all.filter(move |u| self.odd(&u.device).is_some() && !own.contains(u.device.as_str()))
+        let counted = self.facts.mounts.here().is_some();
+        let own: BTreeSet<&str> = self.own().map(|u| u.device.as_str()).collect();
+        self.uses.iter().filter(move |u| {
+            counted && self.odd(&u.device).is_some() && !own.contains(u.device.as_str())
+        })
     }
 
-    /// The name of DEVICE, if it is one of device-mapper's and no volume of
-    /// LVM's that a record has.
+    /// The name of DEVICE, if it is one of device-mapper's, but no volume of
+    /// LVM's that a record has, no multipath and no RAID of a BIOS.
     fn odd<'d>(&self, device: &'d str) -> Option<&'d str> {
         let name = mapped(device)?;
-        // By its link `dm-uuid-LVM-...` it is one too.
+        // By its link `dm-uuid-LVM-...` it is a volume too.
         let volume = self.volumes.contains(name) || name.starts_with("LVM-");
         let known = volume || multipath(name) || dmraid(name);
         (!known).then_some(name)
@@ -226,38 +215,46 @@ impl<'a> Seen<'a> {
         volumes::undo(name).is_some_and(|(vg, _)| self.groups.contains(&vg))
     }
 
+    /// GRUB's modules, by each of its menus and by the files that can't be used.
     fn modules(&self) -> impl Iterator<Item = &String> {
         let facts = self.facts;
         let stubs = facts.esps.iter().flat_map(|e| e.stubs.values());
-        let files = facts.grub_cfg.values().chain(stubs);
-        let files = files.filter_map(Found::here);
-        let files = files.chain(facts.unused.iter().map(|u| &u.words));
-        files.flat_map(|g: &GrubFacts| &g.modules)
+        let menus = facts.grub_cfg.values().chain(stubs);
+        let menus = menus.filter_map(Found::here);
+        let all = menus.chain(facts.unused.iter().map(|u| &u.words));
+        all.flat_map(|g: &GrubFacts| &g.modules)
+    }
+
+    /// The first of GRUB's modules that is one of NAMES.
+    fn module(&self, names: &[&str]) -> Option<&String> {
+        self.modules().find(|m| names.contains(&m.as_str()))
     }
 
     /// Every command line that the backup has, whether it was in force or not: with
     /// those that a later line of the same file is over, and with the words in files
     /// that can't be used.
     fn command_lines(&self) -> Vec<(String, Cow<'a, Cmdline>)> {
-        let mut all = command_lines(self.facts);
-        for (file, set) in self.facts.grub_settings() {
-            let over = set.over.iter();
-            let over = over.filter(|(k, _)| GRUB_LINES.contains(&k.as_str()));
-            all.extend(over.map(|(k, v)| (format!("{k} in {file}"), Cow::Owned(words(v)))));
+        // autorewritten
+        let facts = self.facts;
+        let mut all = command_lines(facts);
+        for (file, set) in facts.grub_settings() {
+            for (key, value) in &set.over {
+                if GRUB_LINES.contains(&key.as_str()) {
+                    all.push((format!("{key} in {file}"), Cow::Owned(words(value))));
+                }
+            }
         }
-        let unused = self.facts.unused.iter();
+        let unused = facts.unused.iter();
         all.extend(unused.map(|u| (u.what.clone(), Cow::Borrowed(&u.words.cmdline))));
         all
     }
 
-    fn module(&self, names: &[&str]) -> Option<&String> {
-        self.modules().find(|m| names.contains(&m.as_str()))
-    }
-
+    /// The first word of a command line that `is`: where the line is from, and the
+    /// word's name.
     fn word(&self, is: impl Fn(&str, Option<&str>) -> bool) -> Option<(String, String)> {
-        self.command_lines().into_iter().find_map(|(what, c)| {
-            let w = c.iter().find(|(k, v)| is(k, v.as_deref()))?;
-            Some((what, w.0.clone()))
+        self.command_lines().into_iter().find_map(|(what, line)| {
+            let (key, _) = line.iter().find(|(k, v)| is(k, v.as_deref()))?;
+            Some((what, key.clone()))
         })
     }
 
@@ -269,8 +266,8 @@ impl<'a> Seen<'a> {
         let used = |d: &str| used.contains(d) || self.pvs.contains_key(d);
         let ours = |d: &&Disk| d.parts.iter().any(|p| used(&p.device));
         let mut parts = self.disks().filter(ours).flat_map(|d| &d.parts);
-        let part = parts.find(|p| is(&p.kind) && !used(&p.device));
-        part.map(|p| p.device.as_str())
+        let part = parts.find(|p| is(&p.kind) && !used(&p.device))?;
+        Some(&part.device)
     }
 
     /// Whether a source that lists what is encrypted is there: by now, none
@@ -286,17 +283,73 @@ impl<'a> Seen<'a> {
     /// of those with GRUB's settings, whichever is read last.  What is over it can be in
     /// an `if`, and of a file that can't be used only the name of the setting is sure.
     fn grub_opens(&self) -> Option<(String, &'static str)> {
+        // autorewritten
         const KEY: &str = "GRUB_ENABLE_CRYPTODISK";
         // A value that the shell has to work out can be `y`.
         let yes = |v: &str| v == "y" || v.contains(['$', '`']);
         let mut files = self.facts.grub_settings();
-        let set = files.find(|(_, s)| s.every(KEY).any(yes));
+        if let Some((file, _)) = files.find(|(_, set)| set.every(KEY).any(yes)) {
+            return Some((file, "GRUB_ENABLE_CRYPTODISK=y"));
+        }
         let mut unused = self.facts.unused.iter();
-        let odd = unused.find(|u| u.text.contains(KEY));
-        set.map(|(file, _)| (file, "GRUB_ENABLE_CRYPTODISK=y"))
-            .or_else(|| Some((odd?.what.clone(), "a line with GRUB_ENABLE_CRYPTODISK")))
+        let file = unused.find(|u| u.text.contains(KEY))?;
+        Some((file.what.clone(), "a line with GRUB_ENABLE_CRYPTODISK"))
     }
+}
 
+/// What the records say is on a device: the mountlist first, then fstab and Mondo's
+/// copy of it, `mount` and `df`.
+fn uses(facts: &Facts) -> Vec<Use> {
+    // autorewritten
+    let mut all = Vec::new();
+    let mut add = |recorded, device: &str, mount: &str, format: &str| {
+        all.push(Use {
+            device: device.into(),
+            mount: mount.into(),
+            format: format.into(),
+            needed: needed(facts, mount),
+            recorded,
+        });
+    };
+    for r in facts.mountlist.here().into_iter().flatten() {
+        add(true, &r.device, &r.mount, &r.format);
+    }
+    let fstabs = [&facts.fstab, &facts.fstab_copy].into_iter();
+    for l in fstabs.filter_map(Found::here).flatten() {
+        add(true, &l.spec, &l.file, &l.fstype);
+    }
+    for m in facts.mounts.here().into_iter().flatten() {
+        add(false, &m.source, &m.target, &m.fstype);
+    }
+    for d in facts.df.here().into_iter().flatten() {
+        add(false, &d.device, &d.target, &d.kind);
+    }
+    all
+}
+
+/// The physical volumes, and where each is named: the last place, if in more.
+fn pvs(facts: &Facts) -> BTreeMap<String, String> {
+    // autorewritten
+    let mut all = BTreeMap::new();
+    for d in facts.lvm_devices.here().into_iter().flatten() {
+        let place = "/etc/lvm/devices/system.devices";
+        all.insert(d.device.clone(), place.into());
+    }
+    if let Some(c) = facts.lvm_commands.here() {
+        let listed = c.groups.iter().flat_map(|g| &g.pvs).chain(&c.pvs);
+        all.extend(listed.map(|pv| (pv.clone(), "i-want-my-lvm".into())));
+    }
+    for (vg, file) in &facts.lvm_backups {
+        let Some(text) = file.here() else { continue };
+        for pv in text.group.arr_at(&["physical_volumes"]) {
+            let hint = pv.get_str("device_hint").unwrap_or_default();
+            all.insert(hint.into(), format!("/etc/lvm/backup/{vg}"));
+        }
+    }
+    all
+}
+
+impl Seen<'_> {
     /// What says by itself that something is encrypted.
     fn luks(&self) -> Result<(), Refusal> {
         let facts = self.facts;
@@ -520,27 +573,6 @@ impl<'a> Seen<'a> {
             Err(luks(&format!("/dev/{n}"), how, false))
         })
     }
-}
-
-/// The physical volumes, and where each is named.
-fn pvs(facts: &Facts) -> BTreeMap<String, String> {
-    let mut all = BTreeMap::new();
-    for d in facts.lvm_devices.here().into_iter().flatten() {
-        let place = "/etc/lvm/devices/system.devices";
-        all.insert(d.device.clone(), place.into());
-    }
-    if let Some(c) = facts.lvm_commands.here() {
-        let listed = c.groups.iter().flat_map(|g| &g.pvs).chain(&c.pvs);
-        all.extend(listed.map(|pv| (pv.clone(), "i-want-my-lvm".into())));
-    }
-    for (vg, text) in &facts.lvm_backups {
-        let group = text.here().into_iter();
-        for pv in group.flat_map(|t| t.group.arr_at(&["physical_volumes"])) {
-            let hint = pv.get_str("device_hint").unwrap_or_default();
-            all.insert(hint.into(), format!("/etc/lvm/backup/{vg}"));
-        }
-    }
-    all
 }
 
 /// SURE: it says so; else nothing else explains it.

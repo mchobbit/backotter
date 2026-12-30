@@ -746,6 +746,7 @@
     "tree:testvm/dragonfly/**",
     "tree:testvm/farm-monitor/**",
     "tree:testvm/fedora/**",
+    "tree:testvm/freebsd-covered-mount/**",
     "tree:testvm/freebsd/**",
     "tree:testvm/gentoo-faults/**",
     "tree:testvm/ghostbsd/**",

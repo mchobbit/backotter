@@ -191,79 +191,99 @@ pub(super) fn abroot_init_label(files: &[Option<String>]) -> Option<String> {
 impl Opener<'_> {
     /// D9's mounts (the module's comment).
     pub(super) fn extra_filesystems(&mut self, root: &Root) -> R<()> {
+        // autorewritten
         self.abroot_init(root)?;
         self.inactive_bes()?;
         // DECISION(unmounted-boot-filesystems): an ESP that the system never mounts but starts from
         // is backed up. Alternative: leave it out, and say so. User, 2026-12-08.
         let mut esps = self.unmounted_esps();
-        if esps.is_empty() {
-            return Ok(());
+        if !esps.is_empty() {
+            self.systems_own_esp(&mut esps)?;
         }
-        if let Some(i) = self.cbm_esp(&esps) {
+        if !esps.is_empty() {
+            self.tree_esps(&esps)?;
+        }
+        Ok(())
+    }
+
+    /// The one of ESPS that the installed system mounts without fstab, if
+    /// it does: mounted where it would, and taken off ESPS.
+    fn systems_own_esp(&mut self, esps: &mut Vec<Dev>) -> R<()> {
+        // autorewritten
+        if let Some(i) = self.cbm_esp(esps) {
             let d = esps.remove(i);
-            self.extra_mount(
+            return self.extra_mount(
                 &d,
                 "/boot",
                 "esp_cbm",
                 "Solus keeps its ESP out of fstab; clr-boot-manager mounts it at /boot",
                 "",
-            )?;
-        } else if let Some((i, at)) = self.gpt_auto_esp(&esps) {
-            let d = esps.remove(i);
-            // gpt-auto's own options for an ESP, as the installed systemd has them.
-            let opts = self.gpt_auto_options(&d);
-            self.extra_mount(
-                &d,
-                &at,
-                "esp_gpt_auto",
-                "no fstab line: systemd's gpt-auto mounts the root disk's ESP here",
-                &opts,
-            )?;
+            );
         }
-        if esps.is_empty() {
+        let Some((i, at)) = self.gpt_auto_esp(esps) else {
             return Ok(());
-        }
-        self.tree_esps(&esps)
-    }
-
-    /// Whether D is mounted somewhere in the tree.
-    fn in_tree(&self, d: &Dev) -> bool {
-        let alt = &self.o.altroot;
-        let mi = crate::mounts::parse_mountinfo(
-            &self.h.read("/proc/self/mountinfo").unwrap_or_default(),
-        );
-        mi.iter()
-            .filter(|m| m.target == *alt || m.target.starts_with(&format!("{alt}/")))
-            .any(|m| {
-                m.source == d.name
-                    || (!d.majmin.is_empty() && m.devno == d.majmin)
-                    || self
-                        .h
-                        .realpath(&m.source)
-                        .is_some_and(|r| r == format!("/dev/{}", d.kname))
-            })
+        };
+        let d = esps.remove(i);
+        // gpt-auto's own options for an ESP, as the installed systemd has them.
+        let options = self.gpt_auto_options(&d);
+        self.extra_mount(
+            &d,
+            at,
+            "esp_gpt_auto",
+            "no fstab line: systemd's gpt-auto mounts the root disk's ESP here",
+            &options,
+        )
     }
 
     /// The ESPs on the internal disks nothing in the tree mounts, by
     /// kernel name.
     fn unmounted_esps(&self) -> Vec<Dev> {
-        let mut v: Vec<Dev> = self
-            .devs
+        let unmounted = |d: &&Dev| d.is_esp() && !self.in_tree(d);
+        let mut esps: Vec<Dev> = self.devs.iter().filter(unmounted).cloned().collect();
+        esps.sort_by(|a, b| crate::sys::natural_cmp(&a.kname, &b.kname));
+        esps
+    }
+
+    /// Whether D is mounted somewhere in the tree: by the name, the number
+    /// or, where both differ, the link that mountinfo has for it.
+    fn in_tree(&self, d: &Dev) -> bool {
+        // autorewritten
+        let kernel_path = format!("/dev/{}", d.kname);
+        let is_d = |m: &crate::mounts::Mount| {
+            m.source == d.name
+                || (!d.majmin.is_empty() && m.devno == d.majmin)
+                || self.h.realpath(&m.source).as_ref() == Some(&kernel_path)
+        };
+        let mountinfo = self.h.read("/proc/self/mountinfo").unwrap_or_default();
+        crate::mounts::parse_mountinfo(&mountinfo)
             .iter()
-            .filter(|d| d.is_esp() && !self.in_tree(d))
-            .cloned()
-            .collect();
-        v.sort_by(|a, b| crate::sys::natural_cmp(&a.kname, &b.kname));
-        v
+            .filter(|m| {
+                m.target
+                    .strip_prefix(&self.o.altroot)
+                    .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+            })
+            .any(is_d)
     }
 
     /// The whole disks under the root's device (none for a ZFS root).
     pub(super) fn root_disks(&self, root: &Root) -> Vec<String> {
-        let dev = match &root.at {
-            RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } => dev.clone(),
-            RootAt::Zfs { .. } => return Vec::new(),
-        };
-        self.disks_of(&dev)
+        match &root.at {
+            RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } => self.disks_of(dev),
+            RootAt::Zfs { .. } => Vec::new(),
+        }
+    }
+
+    /// The whole disks under what is mounted as the tree's root (none for a
+    /// ZFS root).
+    fn mounted_root_disks(&self) -> Vec<String> {
+        let root = self
+            .mounts
+            .iter()
+            .find(|m| m.get_str("target") == Some("/"));
+        match root.and_then(|m| m.get_str("source")) {
+            Some(dev) if dev.starts_with("/dev/") => self.disks_of(dev),
+            _ => Vec::new(),
+        }
     }
 
     /// The whole disks under DEV (none where lsblk can't say).
@@ -275,19 +295,24 @@ impl Opener<'_> {
         parse::disks_under(&o.stdout).unwrap_or_default()
     }
 
-    /// Whether the partition D is on the whole disk DISK (a kernel name).
-    fn on_disk(&self, d: &Dev, disk: &str) -> bool {
-        self.devs
+    /// Whether the partition D is on one of the whole disks DISKS (kernel
+    /// names).
+    fn on_one_of(&self, d: &Dev, disks: &[String]) -> bool {
+        disks
             .iter()
-            .find(|x| x.kname == disk)
-            .is_some_and(|x| x.children.contains(&d.name))
+            .filter_map(|disk| self.devs.iter().find(|x| x.kname == *disk))
+            .any(|x| x.children.contains(&d.name))
     }
 
+    /// Whether the root has one of the files RELS.
     fn root_has(&self, rels: &[&str]) -> bool {
-        rels.iter().any(|r| {
-            self.in_root(&self.o.altroot, r)
-                .is_some_and(|p| self.h.lexists(&p))
-        })
+        rels.iter().any(|rel| self.root_file(rel).is_some())
+    }
+
+    /// Where the root's REL is, its links followed, when it is there.
+    fn root_file(&self, rel: &str) -> Option<String> {
+        self.in_root(&self.o.altroot, rel)
+            .filter(|p| self.h.lexists(p))
     }
 
     /// Whether REL (/boot, /efi) is a real empty directory of the tree,
@@ -295,41 +320,22 @@ impl Opener<'_> {
     /// over it would hide its files.
     fn empty_dir(&self, rel: &str) -> bool {
         let p = format!("{}{rel}", self.o.altroot);
-        self.safe_target(rel) && !super::close::is_mounted(self.h, &p) && self.h.empty(&p) == Some(true)
+        self.safe_target(rel) && !super::is_mounted(self.h, &p) && self.h.empty(&p) == Some(true)
     }
 
     /// clr-boot-manager's ESP, as `cbm_esps` in the dump finds it: the one
-    /// named ESP, else the ESP type on the root's disk (by its order).
+    /// named ESP, else the first on the root's disk.
     fn cbm_esp(&self, esps: &[Dev]) -> Option<usize> {
+        // autorewritten
         // A /boot of the root that holds files keeps them: the ESP goes
-        // where it hides nothing (gpt-auto's /efi, or the tree's /run).
+        // where it hides nothing (gpt-auto's /efi, or on the stick).
         if !self.root_has(&CBM) || !self.empty_dir("/boot") {
             return None;
         }
-        if let Some(i) = esps.iter().position(|d| d.partlabel == "ESP") {
-            return Some(i);
-        }
-        let root = self.root_at()?;
-        let disks = self.root_disks(&root);
-        esps.iter()
-            .position(|d| disks.iter().any(|k| self.on_disk(d, k)))
-    }
-
-    /// The root as found (the `/` mount's source), for its disks.
-    fn root_at(&self) -> Option<Root> {
-        let src = self
-            .mounts
-            .iter()
-            .find(|m| m.get_str("target") == Some("/"))?
-            .get_str("source")?
-            .to_string();
-        src.starts_with("/dev/").then(|| Root {
-            at: RootAt::Dev {
-                dev: src,
-                fstype: String::new(),
-            },
-            abroot: None,
-            deepin: false,
+        let named = esps.iter().position(|d| d.partlabel == "ESP");
+        named.or_else(|| {
+            let disks = self.mounted_root_disks();
+            esps.iter().position(|d| self.on_one_of(d, &disks))
         })
     }
 
@@ -337,26 +343,24 @@ impl Opener<'_> {
     /// when the tree has no ESP mounted, the root has the generator, and
     /// the ESP is on the root's disk; /boot when it is an empty, unmounted
     /// directory and the disk has no XBOOTLDR, else /efi on the same terms.
-    fn gpt_auto_esp(&self, esps: &[Dev]) -> Option<(usize, String)> {
-        if !self.root_has(&GPT_AUTO) {
+    fn gpt_auto_esp(&self, esps: &[Dev]) -> Option<(usize, &'static str)> {
+        // autorewritten
+        if !self.root_has(&GPT_AUTO) || self.devs.iter().any(|d| d.is_esp() && self.in_tree(d)) {
             return None;
         }
-        let any_esp_mounted = self.devs.iter().any(|d| d.is_esp() && self.in_tree(d));
-        if any_esp_mounted {
-            return None;
-        }
-        let root = self.root_at()?;
-        let disks = self.root_disks(&root);
-        let i = esps
+        let disks = self.mounted_root_disks();
+        let i = esps.iter().position(|d| self.on_one_of(d, &disks))?;
+        let xbootldr = self
+            .devs
             .iter()
-            .position(|d| disks.iter().any(|k| self.on_disk(d, k)))?;
-        let xbootldr = self.devs.iter().any(|x| {
-            x.parttype == crate::parttable::XBOOTLDR && disks.iter().any(|k| self.on_disk(x, k))
-        });
-        if !xbootldr && self.empty_dir("/boot") {
-            return Some((i, "/boot".into()));
-        }
-        self.empty_dir("/efi").then(|| (i, "/efi".into()))
+            .any(|d| d.parttype == crate::parttable::XBOOTLDR && self.on_one_of(d, &disks));
+        let places: &[&str] = if xbootldr {
+            &["/efi"]
+        } else {
+            &["/boot", "/efi"]
+        };
+        let at = places.iter().find(|at| self.empty_dir(at))?;
+        Some((i, at))
     }
 
     /// The options the installed systemd's gpt-auto generator mounts the

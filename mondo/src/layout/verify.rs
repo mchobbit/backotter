@@ -743,14 +743,6 @@ const EXT2: [&str; 6] = [
     "sparse_super",
     "large_file",
 ];
-/// A feature that mke2fs or mkfs.xfs refuses without the other.
-const NEEDS: [(&str, &str); 5] = [
-    ("resize_inode", "sparse_super"),
-    ("64bit", "extent"),
-    ("orphan_file", "has_journal"),
-    ("metadata_csum_seed", "metadata_csum"),
-    ("inobtcount", "finobt"),
-];
 const XFS: [&str; 12] = [
     "lazysbcount",
     "attr2",
@@ -765,7 +757,14 @@ const XFS: [&str; 12] = [
     "bigtime",
     "nrext64",
 ];
-
+/// A feature that mke2fs or mkfs.xfs refuses without the other.
+const NEEDS: [(&str, &str); 5] = [
+    ("resize_inode", "sparse_super"),
+    ("64bit", "extent"),
+    ("orphan_file", "has_journal"),
+    ("metadata_csum_seed", "metadata_csum"),
+    ("inobtcount", "finobt"),
+];
 /// Those of a btrfs that `load` passes to mkfs, and those of them that the kernel
 /// can read past.
 const BTRFS: [&str; 3] = ["extended_iref", "skinny_metadata", "no_holes"];
@@ -784,290 +783,310 @@ const F2FS: [&str; 11] = [
     "sb_checksum",
     "compression",
 ];
+const NILFS2: [&str; 1] = ["block_count"];
 
-impl<'a> Verify<'a> {
+// What is said of more than one type.
+const UNKNOWN_FEATURE: &str = "have one that isn't known";
+const BAD_BLOCK: &str = "is no size for this type, or less than a sector of the disk";
+const TOO_LARGE: &str = "is more than the device has";
+
+/// Whether TEXT is the id of a FAT, `DF75-11F7`, and not 0.
+fn fat_id(text: &str) -> bool {
+    let digit = |b: u8| matches!(b, b'0'..=b'9' | b'A'..=b'F' | b'-');
+    text.split('-').map(str::len).eq([4, 4]) && text.bytes().all(digit) && text != "0000-0000"
+}
+
+impl Verify<'_> {
     /// Checks 7 to 9.
     fn contents(&mut self) {
+        // autorewritten
         let mut uuids = BTreeSet::new();
-        let mut faults = Vec::new();
-        for d in self.devices.values() {
-            let Some(c) = d.content else { continue };
-            let path = format!("{}/content", d.path);
-            let mut say = |key: &str, text: &str| {
-                faults.push(Fault {
-                    path: format!("{path}{key}"),
-                    text: text.into(),
-                });
+        for device in self.devices.values() {
+            let Some(content) = device.content else {
+                continue;
             };
-            let kind = c.get_str("type").unwrap_or("");
-            let uuid = c.get_str("uuid").unwrap_or("");
-            let fat = |u: &str| {
-                let half = |p: &str| {
-                    p.len() == 4 && p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
-                };
-                u.split_once('-').is_some_and(|(a, b)| half(a) && half(b))
+            let mut check = ContentCheck {
+                content,
+                device,
+                path: format!("{}/content", device.path),
+                faults: &mut self.faults,
             };
-            let (ok, most) = match kind {
-                "ext2" | "ext3" | "ext4" => (guid(uuid), 16),
-                "xfs" => (guid(uuid), 12),
-                "btrfs" => (guid(uuid), 255),
-                "f2fs" => (guid(uuid), 512),
-                "nilfs2" => (guid(uuid), 80),
-                "swap" => (guid(uuid), 15),
-                "vfat" => (fat(uuid) && uuid != "0000-0000", 11),
-                "LVM2_member" => (lvm_id(uuid), 0),
+            let kind = content.get_str("type").unwrap_or("");
+            // The form of its id, and how many bytes its label can have.
+            let (is_id, most): (fn(&str) -> bool, usize) = match kind {
+                "ext2" | "ext3" | "ext4" => (guid, 16),
+                "xfs" => (guid, 12),
+                "btrfs" => (guid, 255),
+                "f2fs" => (guid, 512),
+                "nilfs2" => (guid, 80),
+                "swap" => (guid, 15),
+                "vfat" => (fat_id, 11),
+                "LVM2_member" => (lvm_id, 0),
                 _ => {
-                    say("/type", "is no type that can be made");
+                    check.need(false, "type", "is no type that can be made");
                     continue;
                 }
             };
-            if !ok {
-                say(
-                    "/uuid",
-                    "is missing, is 0, or isn't in the form of this type",
-                );
+            let uuid = content.get_str("uuid").unwrap_or("");
+            let text = "is missing, is 0, or isn't in the form of this type";
+            check.need(is_id(uuid), "uuid", text);
+            check.need(uuids.insert(uuid), "uuid", "is there twice");
+            check.label(kind, most);
+            match kind {
+                "btrfs" => check.btrfs(),
+                "f2fs" => check.f2fs(),
+                "nilfs2" => check.nilfs2(),
+                "swap" => check.swap(),
+                "vfat" => check.fat(),
+                "LVM2_member" => {}
+                _ => check.ext_or_xfs(kind),
             }
-            if !uuids.insert(uuid) {
-                say("/uuid", "is there twice");
-            }
-            let label = c.get("label").filter(|l| !l.is_null());
-            let fits = |l: &str| !l.is_empty() && l.len() <= most;
-            if label.is_some_and(|l| !l.as_str().is_some_and(fits)) {
-                say("/label", "is empty, or too long for this type");
-            }
+        }
+    }
+}
+
+/// The checks of what is on one device.
+struct ContentCheck<'c> {
+    content: &'c Value,
+    device: &'c Device<'c>,
+    /// The content's.
+    path: String,
+    faults: &'c mut Vec<Fault>,
+}
+
+impl<'c> ContentCheck<'c> {
+    /// Says TEXT of KEY in the content, or of the content if KEY is empty, unless OK.
+    fn need(&mut self, ok: bool, key: &str, text: &str) {
+        if !ok {
+            let slash = if key.is_empty() { "" } else { "/" };
+            self.faults.push(Fault {
+                path: format!("{}{slash}{key}", self.path),
+                text: text.into(),
+            });
+        }
+    }
+
+    /// The number KEY, 0 if there is none.
+    fn number(&self, key: &str) -> u64 {
+        self.content.get_u64(key).unwrap_or(0)
+    }
+
+    /// The names in the list KEY, an empty one for what is no text.
+    fn names(&self, key: &str) -> Vec<&'c str> {
+        let all = self.content.arr_at(&[key]).iter();
+        all.map(|name| name.as_str().unwrap_or("")).collect()
+    }
+
+    /// Whether the device has room for COUNT blocks of SIZE bytes.
+    fn has_room(&self, count: u64, size: u64) -> bool {
+        let bytes = count.checked_mul(size);
+        bytes.is_some_and(|bytes| bytes <= self.device.bytes)
+    }
+
+    /// Check 9: at MOST so many bytes.
+    fn label(&mut self, kind: &str, most: usize) {
+        // autorewritten
+        let Some(label) = there(self.content, "label") else {
+            return;
+        };
+        let label = label.as_str().unwrap_or("");
+        let ok = (1..=most).contains(&label.len());
+        self.need(ok, "label", "is empty, or too long for this type");
+        if kind == "vfat" {
             // What mkfs.fat takes, in any locale.
             let odd = |c: char| !matches!(c, ' '..='~') || "*?.,;:/\\|+=<>[]\"".contains(c);
-            let text = label.and_then(Value::as_str).unwrap_or("");
-            if kind == "vfat" && (text.starts_with(' ') || text.contains(odd)) {
-                say("/label", "has a character that mkfs.fat doesn't take");
-            }
-            match kind {
-                "ext2" | "ext3" | "ext4" | "xfs" => file_system(c, kind, d, &mut say),
-                "btrfs" | "f2fs" | "nilfs2" => other_system(c, kind, d, &mut say),
-                "vfat" => fat_size(c, d, &mut say),
-                "swap" => {
-                    if d.bytes < 40 << 10 {
-                        say("", "is a swap under 40 KiB");
-                    }
-                    let page = c.get("page_size").filter(|p| !p.is_null());
-                    if page.is_some_and(|p| p.as_u64() != Some(4096)) {
-                        say("/page_size", "isn't 4096");
-                    }
-                }
-                _ => {}
-            }
+            let ok = !label.starts_with(' ') && !label.contains(odd);
+            self.need(ok, "label", "has a character that mkfs.fat doesn't take");
         }
-        self.faults.append(&mut faults);
     }
-}
 
-/// Check 8 for ext and XFS.
-fn file_system(c: &Value, kind: &str, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
-    let bytes = d.bytes;
-    let list = c.arr_at(&["features"]);
-    let has = |f: &str| list.iter().any(|x| x.as_str() == Some(f));
-    let known: &[&str] = if kind == "xfs" { &XFS } else { &EXT };
-    let ok = |f: &Value| f.as_str().is_some_and(|f| known.contains(&f));
-    if list.is_empty() || !list.iter().all(ok) {
-        say("/features", "is empty, or has one that isn't known");
-    }
-    if kind == "ext4" && !(has("has_journal") && has("extent")) {
-        say("/features", "lacks has_journal or extent");
-    }
-    if kind == "xfs" && !(has("crc") && has("ftype")) {
-        say("/features", "lacks crc or ftype");
-    }
-    // To blkid and the kernel ext3 is ext2 with a journal, and anything newer
-    // makes either ext4.
-    let journal = |f: &Value| f.as_str() == Some("has_journal");
-    let old = |f: &Value| f.as_str().is_some_and(|f| EXT2.contains(&f));
-    let right = match kind {
-        "ext2" => list.iter().all(old),
-        "ext3" => has("has_journal") && list.iter().all(|f| old(f) || journal(f)),
-        _ => true,
-    };
-    if !right {
-        say("/features", "aren't those of this type");
-    }
-    if NEEDS.iter().any(|(a, b)| has(a) && !has(b)) {
-        say("/features", "has one without another that it needs");
-    }
-    let get = |k: &str| c.get_u64(k);
-    let block = get("block_size").unwrap_or(0);
-    if block < d.sector {
-        say("/block_size", "is less than a sector of the disk");
-    }
-    if !block.is_power_of_two() || !(1024..=4096).contains(&block) {
-        say("/block_size", "isn't 1024, 2048 or 4096");
-    }
-    let blocks = get("blocks").unwrap_or(0);
-    if blocks == 0 || blocks.checked_mul(block).is_none_or(|b| b > bytes) {
-        say("/blocks", "is missing, or more than the device has");
-    }
-    for key in ["free_blocks", "reserved_blocks"] {
-        let there = c.get(key).filter(|v| !v.is_null());
-        if there.is_some_and(|v| v.as_u64().is_none_or(|n| n >= blocks)) {
-            say(&format!("/{key}"), "isn't less than blocks");
-        }
-    }
-    // tune2fs takes no more.
-    if get("reserved_blocks").is_some_and(|r| r > blocks / 2) {
-        say("/reserved_blocks", "is more than half of the blocks");
-    }
-    if kind == "xfs" {
-        if bytes < 16 * MIB {
-            say("", "is an XFS under 16 MiB");
-        }
-        return;
-    }
-    if blocks < 128 {
-        say("/blocks", "is fewer than 128");
-    }
-    let size = get("inode_size").unwrap_or(0);
-    if !size.is_power_of_two() || size < 128 || size > block {
-        say(
-            "/inode_size",
-            "isn't a power of two from 128 to the block size",
-        );
-    }
-    let inodes = c.get("inodes").filter(|v| !v.is_null());
-    let fits = |v: &Value| {
-        let all = v
-            .as_u64()
-            .filter(|n| *n > 0)
-            .and_then(|n| n.checked_mul(size));
-        all.is_some_and(|a| a < bytes / 8 * 3)
-    };
-    if inodes.is_some_and(|v| !fits(v)) {
-        say("/inodes", "is 0, or takes three eighths of the device");
-    }
-}
+    fn ext_or_xfs(&mut self, kind: &str) {
+        // autorewritten
+        let (content, bytes) = (self.content, self.device.bytes);
+        self.ext_or_xfs_features(kind);
 
-/// Check 8 for the others: what `load` tells mkfs of a btrfs, an F2FS or a NILFS2.
-fn other_system(c: &Value, kind: &str, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
-    const UNKNOWN: &str = "have one that isn't known";
-    const SECTOR: &str = "is no size for this type, or less than a sector of the disk";
-    const LARGE: &str = "is more than the device has";
-    let number = |key: &str| c.get_u64(key).unwrap_or(0);
-    let list = |key: &str| -> Vec<&str> {
-        let all = c.arr_at(&[key]).iter();
-        all.map(|f| f.as_str().unwrap_or("")).collect()
-    };
-    let known = |key: &str, all: &[&str]| list(key).iter().all(|f| all.contains(f));
-    let some = |key: &str| c.get(key).and_then(Value::as_array).is_some();
-    if !some("features") {
-        say("/features", "are missing");
-    }
-    let block = number("block_size");
-    match kind {
-        "btrfs" => {
-            if !known("features", &BTRFS) {
-                say("/features", UNKNOWN);
-            }
-            let ro = list("compat_ro_features");
-            if !some("compat_ro_features") || !known("compat_ro_features", &BTRFS_RO) {
-                say("/compat_ro_features", UNKNOWN);
-            }
-            // The kernel doesn't take the one without the others.
-            let needs = ro.contains(&"free_space_tree") && list("features").contains(&"no_holes");
-            if ro.contains(&"block_group_tree") && !needs {
-                let text = "have block_group_tree without free_space_tree and no_holes";
-                say("/compat_ro_features", text);
-            }
-            let sector = number("sector_size");
-            if sector != 4096 || d.sector > sector {
-                say(
-                    "/sector_size",
-                    "isn't 4096, or less than a sector of the disk",
-                );
-            }
-            let node = number("node_size");
-            if !node.is_power_of_two() || !(4096..=65536).contains(&node) {
-                say("/node_size", "is no size for this type");
-            }
-            let sums = ["crc32c", "xxhash", "sha256", "blake2"];
-            if !c.get_str("checksum").is_some_and(|s| sums.contains(&s)) {
-                say("/checksum", "is none that btrfs has");
-            }
-            let block = c.get("grub_env_block");
-            if block.is_some_and(|b| b.as_object().is_none_or(|o| !o.is_empty())) {
-                say("/grub_env_block", "isn't the empty one that is made");
-            }
-            if number("total_bytes") > d.bytes {
-                say("/total_bytes", LARGE);
-            }
+        let block = self.number("block_size");
+        let ok = block >= self.device.sector;
+        self.need(ok, "block_size", "is less than a sector of the disk");
+        let ok = matches!(block, 1024 | 2048 | 4096);
+        self.need(ok, "block_size", "isn't 1024, 2048 or 4096");
+        let blocks = self.number("blocks");
+        let ok = blocks > 0 && self.has_room(blocks, block);
+        let text = "is missing, or more than the device has";
+        self.need(ok, "blocks", text);
+        for key in ["free_blocks", "reserved_blocks"] {
+            let less = |v: &Value| v.as_u64().is_some_and(|n| n < blocks);
+            let ok = there(content, key).is_none_or(less);
+            self.need(ok, key, "isn't less than blocks");
         }
-        "f2fs" => {
-            if !known("features", &F2FS) {
-                say("/features", UNKNOWN);
-            }
-            if block != 4096 || d.sector > block {
-                say("/block_size", SECTOR);
-            }
-            if number("blocks")
-                .checked_mul(block)
-                .is_none_or(|b| b > d.bytes)
-            {
-                say("/blocks", LARGE);
-            }
+        // tune2fs takes no more.
+        let ok = self.number("reserved_blocks") <= blocks / 2;
+        let text = "is more than half of the blocks";
+        self.need(ok, "reserved_blocks", text);
+        if kind == "xfs" {
+            self.need(bytes >= 16 * MIB, "", "is an XFS under 16 MiB");
+            return;
         }
-        _ => {
-            if !known("features", &["block_count"]) {
-                say("/features", UNKNOWN);
-            }
-            if !matches!(block, 1024 | 2048 | 4096) || d.sector > block {
-                say("/block_size", SECTOR);
-            }
-            let per = number("blocks_per_segment");
-            if !per.is_power_of_two() || per < 16 {
-                say("/blocks_per_segment", "is no size for a segment");
-            }
-            if !(1..100).contains(&number("reserved_segments_percentage")) {
-                say("/reserved_segments_percentage", "is no part of 100");
-            }
-            if number("size_bytes") > d.bytes {
-                say("/size_bytes", LARGE);
-            }
-        }
-    }
-}
 
-/// Check 8 for FAT.
-fn fat_size(c: &Value, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
-    let bits = c.get("fat_bits").filter(|v| !v.is_null());
-    let bits = bits.map(|b| b.as_u64().unwrap_or(0));
-    if bits.is_some_and(|b| !matches!(b, 12 | 16 | 32)) {
-        say("/fat_bits", "isn't 12, 16 or 32");
+        self.need(blocks >= 128, "blocks", "is fewer than 128");
+        let size = self.number("inode_size");
+        let ok = size.is_power_of_two() && (128..=block).contains(&size);
+        let text = "isn't a power of two from 128 to the block size";
+        self.need(ok, "inode_size", text);
+        let fits = |inodes: &Value| {
+            let inodes = inodes.as_u64().filter(|n| *n > 0);
+            let all = inodes.and_then(|n| n.checked_mul(size));
+            all.is_some_and(|all| all < bytes / 8 * 3)
+        };
+        let ok = there(content, "inodes").is_none_or(fits);
+        let text = "is 0, or takes three eighths of the device";
+        self.need(ok, "inodes", text);
     }
-    if d.bytes < 64 << 10 {
-        say("", "is a FAT under 64 KiB");
+
+    fn ext_or_xfs_features(&mut self, kind: &str) {
+        // autorewritten
+        let features = self.names("features");
+        let has = |name: &str| features.contains(&name);
+        let known: &[&str] = if kind == "xfs" { &XFS } else { &EXT };
+        let ok = !features.is_empty() && features.iter().all(|f| known.contains(f));
+        let text = "is empty, or has one that isn't known";
+        self.need(ok, "features", text);
+        // To blkid and the kernel ext3 is ext2 with a journal, and anything newer
+        // makes either ext4.
+        let of_ext2 = |f: &&str| EXT2.contains(f);
+        let (ok, text) = match kind {
+            "xfs" => (has("crc") && has("ftype"), "lacks crc or ftype"),
+            "ext4" => (
+                has("has_journal") && has("extent"),
+                "lacks has_journal or extent",
+            ),
+            "ext3" => {
+                let of_ext3 = |f: &&str| of_ext2(f) || *f == "has_journal";
+                let ok = has("has_journal") && features.iter().all(of_ext3);
+                (ok, "aren't those of this type")
+            }
+            _ => (features.iter().all(of_ext2), "aren't those of this type"),
+        };
+        self.need(ok, "features", text);
+        let ok = NEEDS.iter().all(|(one, other)| !has(one) || has(other));
+        let text = "has one without another that it needs";
+        self.need(ok, "features", text);
     }
-    let cluster = c.get("sectors_per_cluster").filter(|v| !v.is_null());
-    let cluster = cluster.map(|b| b.as_u64().unwrap_or(0));
-    if cluster.is_some_and(|n| !n.is_power_of_two() || n > 128) {
-        say("/sectors_per_cluster", "isn't a power of two up to 128");
-        return;
+
+    /// The features that `load` tells mkfs of a btrfs, an F2FS or a NILFS2: the list must
+    /// be there, and have none but those KNOWN.
+    fn known_features(&mut self, known: &[&str]) {
+        let there_are = self.content.get_arr("features").is_some();
+        self.need(there_are, "features", "are missing");
+        let ok = self.names("features").iter().all(|f| known.contains(f));
+        self.need(ok, "features", UNKNOWN_FEATURE);
     }
-    // mkfs.fat only warns of too few clusters.  With a size of theirs they
-    // are as they were; without one, it is no FAT32 that anyone had.
-    let least = cluster.map_or(65525, |c| c.saturating_mul(8));
-    let room = least.saturating_mul(d.sector);
-    if bits == Some(32) && d.bytes < room {
-        say("/fat_bits", "is 32 on a device too small for FAT32");
+
+    fn btrfs(&mut self) {
+        // autorewritten
+        let (content, sector) = (self.content, self.device.sector);
+        self.known_features(&BTRFS);
+        let key = "compat_ro_features";
+        let ro = self.names(key);
+        let there_are = content.get_arr(key).is_some();
+        let ok = there_are && ro.iter().all(|f| BTRFS_RO.contains(f));
+        self.need(ok, key, UNKNOWN_FEATURE);
+        // The kernel doesn't take the one without the others.
+        let ok = !ro.contains(&"block_group_tree")
+            || (ro.contains(&"free_space_tree") && self.names("features").contains(&"no_holes"));
+        let text = "have block_group_tree without free_space_tree and no_holes";
+        self.need(ok, key, text);
+
+        let ok = self.number("sector_size") == 4096 && sector <= 4096;
+        let text = "isn't 4096, or less than a sector of the disk";
+        self.need(ok, "sector_size", text);
+        let node = self.number("node_size");
+        let ok = node.is_power_of_two() && (4096..=65536).contains(&node);
+        self.need(ok, "node_size", "is no size for this type");
+        let sum = content.get_str("checksum");
+        let ok = matches!(sum, Some("crc32c" | "xxhash" | "sha256" | "blake2"));
+        self.need(ok, "checksum", "is none that btrfs has");
+        let empty = |block: &Value| block.as_object().is_some_and(Vec::is_empty);
+        let ok = content.get("grub_env_block").is_none_or(empty);
+        let text = "isn't the empty one that is made";
+        self.need(ok, "grub_env_block", text);
+        let ok = self.has_room(self.number("total_bytes"), 1);
+        self.need(ok, "total_bytes", TOO_LARGE);
     }
-    // The clusters that can be, and those that must: without a size of its
-    // own mkfs.fat takes one that fits, up to 128 sectors.
-    let sectors = d.bytes / d.sector;
-    let most = sectors / cluster.unwrap_or(1);
-    let size = cluster.unwrap_or(128);
-    // Two copies of the FAT, the root directory and what is kept free.
-    let own = |bits: u64| 2 * (most + 2) * bits / 8 / d.sector + 40 + 2 * size;
-    let least = |bits| sectors.saturating_sub(own(bits)) / size;
-    if bits == Some(12) && least(12) > 4084 {
-        say("/fat_bits", "is 12 on a device too big for FAT12");
+
+    fn f2fs(&mut self) {
+        self.known_features(&F2FS);
+        let block = self.number("block_size");
+        let ok = block == 4096 && self.device.sector <= block;
+        self.need(ok, "block_size", BAD_BLOCK);
+        let ok = self.has_room(self.number("blocks"), block);
+        self.need(ok, "blocks", TOO_LARGE);
     }
-    if bits == Some(16) && (most < 4085 || least(16) > 65524) {
-        say("/fat_bits", "is 16, which doesn't fit the device");
+
+    fn nilfs2(&mut self) {
+        // autorewritten
+        self.known_features(&NILFS2);
+        let block = self.number("block_size");
+        let ok = matches!(block, 1024 | 2048 | 4096) && self.device.sector <= block;
+        self.need(ok, "block_size", BAD_BLOCK);
+        let per = self.number("blocks_per_segment");
+        let ok = per.is_power_of_two() && per >= 16;
+        self.need(ok, "blocks_per_segment", "is no size for a segment");
+        let key = "reserved_segments_percentage";
+        let ok = (1..100).contains(&self.number(key));
+        self.need(ok, key, "is no part of 100");
+        let ok = self.has_room(self.number("size_bytes"), 1);
+        self.need(ok, "size_bytes", TOO_LARGE);
+    }
+
+    fn swap(&mut self) {
+        let ok = self.device.bytes >= 40 << 10;
+        self.need(ok, "", "is a swap under 40 KiB");
+        let page = there(self.content, "page_size");
+        let ok = page.is_none_or(|size| size.as_u64() == Some(4096));
+        self.need(ok, "page_size", "isn't 4096");
+    }
+
+    fn fat(&mut self) {
+        // autorewritten
+        let Device { bytes, sector, .. } = *self.device;
+        // One that isn't a number is as wrong as 0.
+        let number = |key| there(self.content, key).map(|n| n.as_u64().unwrap_or(0));
+        let (bits, cluster) = (number("fat_bits"), number("sectors_per_cluster"));
+        let ok = matches!(bits, None | Some(12 | 16 | 32));
+        self.need(ok, "fat_bits", "isn't 12, 16 or 32");
+        self.need(bytes >= 64 << 10, "", "is a FAT under 64 KiB");
+        if cluster.is_some_and(|n| !n.is_power_of_two() || n > 128) {
+            let text = "isn't a power of two up to 128";
+            self.need(false, "sectors_per_cluster", text);
+            return;
+        }
+        // The clusters that can be, and those that must: without a size of its
+        // own mkfs.fat takes one that fits, up to 128 sectors.
+        let sectors = bytes / sector;
+        let size = cluster.unwrap_or(128);
+        let most = sectors / cluster.unwrap_or(1);
+        let least = |bits: u64| {
+            // Two copies of the FAT, the root directory and what is kept free.
+            let own = 2 * (most + 2) * bits / 8 / sector + 40 + 2 * size;
+            sectors.saturating_sub(own) / size
+        };
+        let (ok, text) = match bits {
+            Some(12) => (least(12) <= 4084, "is 12 on a device too big for FAT12"),
+            Some(16) => (
+                most >= 4085 && least(16) <= 65524,
+                "is 16, which doesn't fit the device",
+            ),
+            Some(32) => {
+                // mkfs.fat only warns of too few clusters.  With a size of theirs they
+                // are as they were; without one, it is no FAT32 that anyone had.
+                let least = cluster.map_or(65525, |size| 8 * size);
+                let text = "is 32 on a device too small for FAT32";
+                (sectors >= least, text)
+            }
+            _ => return,
+        };
+        self.need(ok, "fat_bits", text);
     }
 }
 

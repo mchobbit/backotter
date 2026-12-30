@@ -1,133 +1,170 @@
 //! Gentoo's ugrd (docs/design/gentoo-finish.md GF7, D6): each kernel's
 //! initramfs remade in the chroot, as installkernel's ugrd hook makes it.
 //!
-//! What ugrd reads when it builds (its `hostonly` and `validate`, on by
+//! What ugrd looks at when it builds (its `hostonly` and `validate`, on by
 //! default; ugrd's docs/configuration.md and src/ugrd/fs/mounts.py): the
-//! root mount and its LUKS container from /proc/mounts, blkid,
-//! /sys/devices/virtual/block and `cryptsetup luksDump`, the ciphers from
-//! /proc/crypto, and the kernel version from `uname -r` unless `--kver`
-//! names it.  /proc/mounts lists only the mounts under the reader's root,
-//! by their paths there, so in load's chroot ugrd sees the restored tree's
-//! mounts (the restored LUKS opened under the name the source's ugrd gave
-//! it, the same UUIDs, btrfs's subvol=@) and not the rescue system's.
-//! `--kver K` stands in for the rescue kernel's `uname -r`.  Its own
-//! configuration (/etc/ugrd/config.toml, restored) is read as it is: no
-//! option overrides it, and `--no-hostonly` or `--no-validate` aren't
-//! given, so what the source's ugrd checked is checked again.
-//! `--no-rotate`, as installkernel's 52-ugrd.install passes it: no `.old`
-//! copy of the image is left.  ugrd writes to a new file beside the image
-//! (the hook writes to installkernel's staging area too), which gets the
-//! restored image's mode and owner and then replaces it: a failed run
-//! leaves the restored image as it was.
+//! root mount and its LUKS container, from /proc/mounts, blkid,
+//! /sys/devices/virtual/block and `cryptsetup luksDump`; the ciphers, from
+//! /proc/crypto; and the kernel version, from `uname -r` unless `--kver`
+//! names it.
 //!
-//! Not yet tried on a booted guest (GF7's `gentoo-ugrd`): whether ugrd's
-//! validation passes in a rescue chroot (the rescue kernel's /proc/crypto
-//! and /proc/cmdline) is the HoltTest1 run's to show, and the plan says so.
+//! /proc/mounts lists only the mounts under the reader's root, by their
+//! paths there.  So in load's chroot ugrd sees the restored tree's mounts,
+//! not the rescue system's: the restored LUKS container, opened under the
+//! name the source's ugrd gave it, the same UUIDs, btrfs's subvol=@.
+//! `--kver K` stands in for the rescue kernel's `uname -r`.
+//!
+//! ugrd's own configuration, the restored /etc/ugrd/config.toml, is used as
+//! it is: no option overrides it, and neither `--no-hostonly` nor
+//! `--no-validate` is given, so what the source's ugrd checked is checked
+//! again.  `--no-rotate`, as installkernel's 52-ugrd.install passes it,
+//! leaves no `.old` copy of the image.
+//!
+//! ugrd writes to a new file beside the image (the hook, too, has it write
+//! elsewhere, to installkernel's staging area).  That file gets the restored
+//! image's mode and owner and then replaces it, so a failed run leaves the
+//! restored image as it was.
+//!
+//! ugrd's validation passes in a rescue chroot, with the rescue kernel's
+//! /proc/crypto and /proc/cmdline: the `gentoo-ugrd` guest's HoltTest1 has
+//! shown it (gentoo-finish.md, GF7).  The plan's note still says "untested".
 
 use super::commands::{Builder, Cmd, restorable_key_file};
 use crate::json::Value;
 
-/// `sh -c UGRD_ONE_IMAGE sh K IMAGE`: ugrd's image for kernel K, made as
-/// `IMAGE`'s directory's `.bko-holt-ugrd-K`, given IMAGE's mode and owner
-/// (a symlink's or a missing image's: ugrd's own), then moved over it.
-/// Empty or failed, it's removed and the restored image stays.  ugrd
-/// builds in `$TMPDIR/initramfs_build` (its `tmpdir`, /tmp by default)
-/// and leaves it there, a copy of every key file it puts in the image
-/// with it: TMPDIR is a private directory of bko-holt's own (`mktemp -d`,
-/// mode 0700) under the restored /tmp, removed whatever ugrd did, so the
-/// restored tree gets nothing ugrd built.  TMPDIR overrides config.toml's
-/// `tmpdir` (ugrd's get_tmpdir runs after the config is read); an
-/// absolute `build_dir` there is built in as the source's ugrd did.
-pub(crate) const UGRD_ONE_IMAGE: &str = "k=$1; i=$2; n=\"${i%/*}/.bko-holt-ugrd-$k\"; rm -f \"$n\" || exit; \
-o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; \
-d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; \
-TMPDIR=\"$d\" ugrd --no-rotate --kver \"$k\" \"$n\"; s=$?; rm -rf \"$d\"; \
-if [ \"$s\" -eq 0 ] && [ ! -s \"$n\" ]; then echo \"ugrd made no image at $n\" >&2; s=1; fi; \
-if [ \"$s\" -eq 0 ] && [ -n \"$o\" ]; then { chown \"${o#* }\" \"$n\" && chmod \"${o%% *}\" \"$n\"; } || s=$?; fi; \
-if [ \"$s\" -eq 0 ]; then mv -f \"$n\" \"$i\" || s=$?; fi; \
-[ \"$s\" -eq 0 ] || rm -f \"$n\"; exit \"$s\"";
+/// `sh -c UGRD_ONE_IMAGE sh K IMAGE`: IMAGE remade by ugrd for kernel K.
+/// ugrd writes `.bko-holt-ugrd-K` in IMAGE's directory, which gets IMAGE's
+/// mode and owner (ugrd's own stay where IMAGE is a symlink or missing) and
+/// is moved over it.  When a step fails, or ugrd's file is empty, that file
+/// is removed, IMAGE stays, and the script fails.
+///
+/// ugrd builds in `$TMPDIR/initramfs_build` (its `tmpdir`, /tmp by default)
+/// and leaves that there, with a copy of every key file it puts in the image.
+/// So TMPDIR is a private directory (`mktemp -d`, mode 0700) in the restored
+/// /tmp, removed whatever ugrd did: nothing of the build stays in the
+/// restored tree.  TMPDIR wins over config.toml's `tmpdir` (ugrd's
+/// get_tmpdir runs after the config is read); with an absolute `build_dir`
+/// there, ugrd builds in that, as the source's did.
+pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
+    // n: ugrd's file, beside the restored one, so that mv only renames it.
+    r#"k=$1; i=$2; n="${i%/*}/.bko-holt-ugrd-$k"; rm -f "$n" || exit; "#,
+    // o: IMAGE's "MODE UID:GID".
+    r#"o=; if [ -f "$i" ] && [ ! -h "$i" ]; then o=$(stat -c '%a %u:%g' "$i") || exit; fi; "#,
+    r#"d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; "#,
+    r#"TMPDIR="$d" ugrd --no-rotate --kver "$k" "$n"; s=$?; rm -rf "$d"; "#,
+    r#"if [ "$s" -eq 0 ] && [ ! -s "$n" ]; then echo "ugrd made no image at $n" >&2; s=1; fi; "#,
+    // The owner first: chown can clear bits of the mode.
+    r#"if [ "$s" -eq 0 ] && [ -n "$o" ]; then "#,
+    r#"{ chown "${o#* }" "$n" && chmod "${o%% *}" "$n"; } || s=$?; fi; "#,
+    r#"if [ "$s" -eq 0 ]; then mv -f "$n" "$i" || s=$?; fi; "#,
+    r#"[ "$s" -eq 0 ] || rm -f "$n"; exit "$s""#,
+);
 
+/// The text at key `k` of the dump's object `v`.
 fn st(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
+}
+
+/// The version of `kernel` (one of `boot.kernels.installed`) if it has an
+/// initramfs in /boot itself, not in a directory of its own.
+fn version_with_image(kernel: &Value) -> Option<String> {
+    let is_set = |key: &str| kernel.get(key).is_some_and(|v| !v.is_null());
+    st(kernel, "version").filter(|_| is_set("initrd_bytes") && !is_set("dir"))
 }
 
 impl Builder<'_> {
-    /// Gentoo's `ugrd` generator: each kernel's /boot/initramfs-K.img by
-    /// `UGRD_ONE_IMAGE`, the kernels as dracut's arm walks them.  Refused
-    /// when ugrd isn't installed, when a container's key file wasn't there
-    /// at the dump, or for a detached LUKS header.
+    /// Gentoo's `ugrd` generator: `UGRD_ONE_IMAGE` for each kernel's
+    /// /boot/initramfs-K.img, in the chroot `t`.  Refused when ugrd isn't
+    /// installed, for a LUKS container that the remade image couldn't open
+    /// (`ugrd_container`), or without an image to remake.
     pub(crate) fn gentoo_ugrd(&mut self, t: &str) -> Vec<Cmd> {
-        let mut out = Vec::new();
-        if self.layout.str_at(&["boot", "packages", "ugrd"]).is_none() {
+        // autorewritten
+        let layout = self.layout;
+        if layout.str_at(&["boot", "packages", "ugrd"]).is_none() {
             self.problems.push("Gentoo: installkernel's initramfs generator is ugrd, but sys-kernel/ugrd isn't installed: nothing in the restored system can remake the images".into());
-            return out;
+            return Vec::new();
         }
-        for c in self
-            .layout
-            .arr(&["boot", "initramfs", "ugrd", "cryptsetup"])
-            .to_vec()
+        for container in layout.arr(&["boot", "initramfs", "ugrd", "cryptsetup"]) {
+            self.ugrd_container(container);
+        }
+        let unread = layout.arr(&["boot", "initramfs", "ugrd", "unread_lines"]);
+        for line in unread.iter().filter_map(Value::as_str) {
+            self.notes.push(format!("Gentoo: ugrd's config.toml line {line:?} sets up its LUKS containers in a way bko-holt doesn't read: a key file it names gets no keyslot of its own"));
+        }
+        self.ugrd_images(t)
+    }
+
+    /// The problem or the note, if any, on a LUKS container (`container`, a
+    /// `[cryptsetup.NAME]` of config.toml) that ugrd's initramfs opens: a
+    /// detached header, a key file that isn't the key itself, or one that
+    /// wasn't there at the dump.
+    fn ugrd_container(&mut self, container: &Value) {
+        // autorewritten
+        let name = st(container, "name").unwrap_or_default();
+        if let Some(header) = st(container, "header_file") {
+            self.problems.push(format!("Gentoo: ugrd opens {name} with the detached LUKS header {header}, which bko-holt load doesn't make"));
+            return;
+        }
+        let Some(key_file) = st(container, "key_file") else {
+            return;
+        };
+        if let Some(key_type) = st(container, "key_type") {
+            self.ugrd_typed_key(&name, &key_type, &key_file);
+        } else if restorable_key_file(&key_file) && container.get_bool("key_present") == Some(false)
         {
-            let name = st(&c, "name").unwrap_or_default();
-            if let Some(h) = st(&c, "header_file") {
-                self.problems.push(format!("Gentoo: ugrd opens {name} with the detached LUKS header {h}, which bko-holt load doesn't make"));
-                continue;
-            }
-            // A key_type (its own, or config.toml's cryptsetup_key_type):
-            // the key is what that type's key_command makes of the file
-            // (gpg's: `gpg --decrypt`), not the file's bytes, so no keyslot
-            // can be made of it.  Only --key-file's key (the decrypted
-            // one) makes a container the restored image opens.
-            if let (Some(kt), Some(k)) = (st(&c, "key_type"), st(&c, "key_file")) {
-                let path = k.strip_suffix(":ugrd-key-type").unwrap_or(&k);
-                let how = if kt == "gpg" {
-                    format!("decrypts {path} with gpg at boot")
-                } else {
-                    format!("unlocks it with what key_type {kt}'s key_command makes of {path}")
-                };
-                if self.opts.key_file(&name).is_some() {
-                    self.notes.push(format!("Gentoo: ugrd's initramfs {how}: {name} is made with --key-file's key, which must be that key, and the restored {path} stays as it was"));
-                } else {
-                    self.problems.push(format!("Gentoo: ugrd's initramfs {how} (key_type {kt}) to open {name}: bko-holt can't make a keyslot of that key from the file, so the remade image couldn't unlock {name}: give --key-file {name}=FILE with the key itself"));
-                }
-                continue;
-            }
-            let Some(k) = st(&c, "key_file").filter(|k| restorable_key_file(k)) else {
+            self.problems.push(format!("Gentoo: ugrd's config.toml puts the key file {key_file} for {name} in the initramfs, but it wasn't there when the dump was made: ugrd would refuse to build, and the restored container would have no keyslot of it"));
+        }
+    }
+
+    /// The container `name` has a key_type, its own or config.toml's
+    /// cryptsetup_key_type: its key is what that type's key_command makes of
+    /// `key_file` (gpg's: `gpg --decrypt`), not the file's bytes, so no
+    /// keyslot can be made from the file.  Only a container made with the key
+    /// itself, --key-file's, is one that the restored image opens.
+    fn ugrd_typed_key(&mut self, name: &str, key_type: &str, key_file: &str) {
+        // autorewritten
+        // The dump marks such a key file so (boot/ugrd.rs).
+        let path = key_file.strip_suffix(":ugrd-key-type").unwrap_or(key_file);
+        let how = if key_type == "gpg" {
+            format!("decrypts {path} with gpg at boot")
+        } else {
+            format!("unlocks it with what key_type {key_type}'s key_command makes of {path}")
+        };
+        if self.opts.key_file(name).is_some() {
+            self.notes.push(format!("Gentoo: ugrd's initramfs {how}: {name} is made with --key-file's key, which must be that key, and the restored {path} stays as it was"));
+        } else {
+            self.problems.push(format!("Gentoo: ugrd's initramfs {how} (key_type {key_type}) to open {name}: bko-holt can't make a keyslot of that key from the file, so the remade image couldn't unlock {name}: give --key-file {name}=FILE with the key itself"));
+        }
+    }
+
+    /// `UGRD_ONE_IMAGE` for each kernel in /boot itself that has an
+    /// initramfs, as for dracut (`gentoo_initramfs`).  One whose modules are
+    /// missing keeps its restored image, with a note.
+    fn ugrd_images(&mut self, t: &str) -> Vec<Cmd> {
+        // autorewritten
+        let mut cmds = Vec::new();
+        let mut with_image = false;
+        for kernel in self.layout.arr(&["boot", "kernels", "installed"]) {
+            let Some(version) = version_with_image(kernel) else {
                 continue;
             };
-            if c.get("key_present").and_then(Value::as_bool) == Some(false) {
-                self.problems.push(format!("Gentoo: ugrd's config.toml puts the key file {k} for {name} in the initramfs, but it wasn't there when the dump was made: ugrd would refuse to build, and the restored container would have no keyslot of it"));
-            }
-        }
-        for l in self
-            .layout
-            .arr(&["boot", "initramfs", "ugrd", "unread_lines"])
-            .iter()
-            .filter_map(Value::as_str)
-        {
-            self.notes.push(format!("Gentoo: ugrd's config.toml line {l:?} sets up its LUKS containers in a way bko-holt doesn't read: a key file it names gets no keyslot of its own"));
-        }
-        let mut with_image = 0;
-        for k in self.layout.arr(&["boot", "kernels", "installed"]).to_vec() {
-            let Some(v) = st(&k, "version") else { continue };
-            if k.get("dir").is_some_and(|d| !d.is_null()) || k.get("initrd_bytes").is_none_or(Value::is_null) {
+            with_image = true;
+            if kernel.get_bool("modules_installed") != Some(true) {
+                self.notes.push(format!("Gentoo: kernel {version} has no /lib/modules/{version}, so ugrd can't remake its initramfs; the restored one stays"));
                 continue;
             }
-            with_image += 1;
-            if k.get("modules_installed").and_then(Value::as_bool) != Some(true) {
-                self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so ugrd can't remake its initramfs; the restored one stays"));
-                continue;
-            }
-            out.push(
-                Cmd::new(&["chroot", t, "sh", "-c", UGRD_ONE_IMAGE, "sh", &v, &format!("/boot/initramfs-{v}.img")])
-                    .why(format!("kernel {v}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode and owner")),
+            let image = format!("/boot/initramfs-{version}.img");
+            cmds.push(
+                Cmd::new(&["chroot", t, "sh", "-c", UGRD_ONE_IMAGE, "sh", &version, &image])
+                    .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode and owner")),
             );
         }
-        if with_image == 0 {
-            self.problems.push("Gentoo: the initramfs generator is ugrd, but no kernel in /boot has an initramfs to remake".into());
-        } else {
+        if with_image {
             self.notes.push("Gentoo: ugrd remakes the initramfs in the rescue system's chroot, host-only and validated against the restored mounts; untested on a booted restore until the gentoo-ugrd guest's HoltTest1 passes (gentoo-finish.md GF7)".into());
+        } else {
+            self.problems.push("Gentoo: the initramfs generator is ugrd, but no kernel in /boot has an initramfs to remake".into());
         }
-        out
+        cmds
     }
 }
 

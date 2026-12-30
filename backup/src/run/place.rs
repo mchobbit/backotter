@@ -1,31 +1,35 @@
-//! Where the bundle is installed (docs/design/distribution.md, build step
-//! DI1): one of two known folders, never another.
+//! Where the bundle is installed, and which program uses which one
+//! (docs/design/distribution.md, build step DI1).  It is in one of two known
+//! folders, never another:
 //!
-//! - `/usr/local/lib/backotter`: `bko-backup setup`, run from an unpacked
-//!   tarball, copies the bundle there.
-//! - `/usr/libexec/backotter`: a `.deb` or `.rpm` owns it.
+//! - `/usr/local/lib/backotter`, the tarball's: `bko-backup setup` or
+//!   `install`, run from an unpacked tarball, copies the bundle there.
+//! - `/usr/libexec/backotter`, the package's: a `.deb` or `.rpm` owns it.
 //!
-//! A command uses the bundle of the folder its own program is in.  A
-//! program that runs from elsewhere (an unpacked tarball, a build under
-//! test) uses the installed bundle, and says so when it is of another
-//! version; where both folders
-//! hold one, it is refused, since neither is the plain answer.  `setup`
-//! takes the package's bundle where it is, or puts its own in
-//! `/usr/local/lib/backotter`; it refuses to work with both, or to add the
-//! second.  `install` puts a tarball's there and nothing else, beside the
-//! package's only with `--switch`: backotter-get removes that one next.
+//! Only one of them should hold a bundle: with two, neither is the plain
+//! answer.  So:
+//!
+//! - A command uses the bundle its own program is in, whatever the other
+//!   folder holds.  A program that runs from elsewhere (an unpacked tarball,
+//!   a build under test) uses the installed bundle, and says so when that is
+//!   of another version (`status` doesn't); with two installed it is refused.
+//! - `setup` takes the package's bundle where it is, or puts its own in the
+//!   tarball's folder.  It refuses to work with both, or to add the second.
+//! - `install` only ever puts its own in the tarball's folder, and refuses as
+//!   `setup` does.  `--switch` lets it do so beside the package's, which
+//!   backotter-get removes next.
 
 use super::bundle::{HOLT, RUSTIC, SUMS};
 use crate::exit::{Exit, Stop};
 use crate::setup::install::{BACKUP, GET};
 use std::path::{Path, PathBuf};
 
-/// Where setup installs the tarball's bundle (decision 4, open question 2).
+/// The tarball's bundle (decision 4, open question 2).
 pub const LOCAL: &str = "/usr/local/lib/backotter";
 /// The package's bundle.
 pub const PACKAGE: &str = "/usr/libexec/backotter";
-/// Where setup links the tarball's bko-backup, for people to type (the
-/// package has a link of its own, `/usr/sbin/bko-backup`).
+/// Where the tarball's bko-backup is linked, for people to type.  (The
+/// package's link is `/usr/sbin/bko-backup`.)
 pub const SBIN: &str = "/usr/local/sbin";
 /// Where the tarball's backotter-get is linked.  Not `SBIN`: a normal user
 /// starts it, and Debian's PATH for them has no sbin.  (The package's link
@@ -38,9 +42,9 @@ pub const BIN: &str = "/usr/local/bin";
 /// Whose bundle a folder holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Setup's, from a tarball.
+    /// The tarball's, which setup or `install` put there.
     Local,
-    /// A package manager's.
+    /// The package manager's.
     Package,
 }
 
@@ -68,22 +72,21 @@ fn there(dir: &Path) -> bool {
     })
 }
 
-/// The folder beside DIR that setup writes a new bundle in, and that holds
-/// the earlier one, on its way out, once the two have changed places.
+/// The folder beside DIR that a new bundle is written in.  The two then
+/// change places, so it holds the earlier bundle until that is removed.
 pub fn beside(dir: &Path) -> Option<PathBuf> {
-    let name = dir.file_name()?.to_string_lossy().into_owned();
+    let name = dir.file_name()?.display();
     Some(dir.with_file_name(format!(".{name}.new")))
 }
 
-/// DIR, the links on its way resolved, DIR itself there or not.
+/// DIR with its links resolved.  DIR itself may be gone, but not the folder
+/// above it.
 fn resolved(dir: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(dir).ok().or_else(|| {
-        Some(
-            std::fs::canonicalize(dir.parent()?)
-                .ok()?
-                .join(dir.file_name()?),
-        )
-    })
+    if let Ok(real) = std::fs::canonicalize(dir) {
+        return Some(real);
+    }
+    let parent = std::fs::canonicalize(dir.parent()?).ok()?;
+    Some(parent.join(dir.file_name()?))
 }
 
 fn refused(code: &'static str, text: String) -> Stop {
@@ -91,25 +94,29 @@ fn refused(code: &'static str, text: String) -> Stop {
 }
 
 impl Places {
-    /// Which of the two folders EXE, a running program's file, is in, links
-    /// resolved (`/usr/local` may be one).  Its name isn't looked at: the
-    /// file may have been replaced since it started, by a setup in the
-    /// folder `beside` too.
+    /// Whose bundle EXE, a running program's file, is part of, by the folder
+    /// it is in; None: neither's.  Links are resolved (`/usr/local` may be
+    /// one).  EXE's own name isn't looked at: the file may have been replaced
+    /// or removed since it started.
     pub fn kind_of(&self, exe: &Path) -> Option<Kind> {
+        // autorewritten
         let folder = exe.parent()?;
         let real = resolved(folder);
-        let is = |known: &Path| folder == known || (real.is_some() && resolved(known) == real);
-        if is(&self.package) {
+        let is_in = |known: &Path| folder == known || (real.is_some() && resolved(known) == real);
+        if is_in(&self.package) {
             Some(Kind::Package)
-        } else if is(&self.local) || beside(&self.local).is_some_and(|b| is(&b)) {
+        } else if is_in(&self.local) || beside(&self.local).is_some_and(|old| is_in(&old)) {
+            // (A setup that replaces the tarball's bundle moves the earlier
+            // one, with the programs of it that still run, to `beside`.)
             Some(Kind::Local)
         } else {
             None
         }
     }
 
-    pub fn folder(&self, k: Kind) -> &Path {
-        match k {
+    /// The folder for KIND's bundle.
+    pub fn folder(&self, kind: Kind) -> &Path {
+        match kind {
             Kind::Local => &self.local,
             Kind::Package => &self.package,
         }

@@ -42,35 +42,31 @@ impl Exit {
     }
 }
 
-/// Why a command stopped: its exit status, a short code for `--json`'s
-/// error document, and the line said on standard error (without
-/// "bko-backup: " before it).
+/// Why a command stopped before its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stop {
     pub exit: Exit,
+    /// A short name for the reason, for `--json`'s documents and a run's
+    /// result.
     pub code: &'static str,
+    /// What standard error says after "bko-backup: "; it can be several lines.
     pub text: String,
 }
 
 impl Stop {
     pub fn new(exit: Exit, code: &'static str, text: impl Into<String>) -> Self {
-        Stop {
-            exit,
-            code,
-            text: text.into(),
-        }
+        let text = text.into();
+        Self { exit, code, text }
     }
 
-    /// A command, or the rest of one, that a later build step makes.  It
-    /// fails (exit 1) rather than pretend: nothing was backed up.
+    /// For WHAT, a command or the rest of one, that build step STEP is still
+    /// to make: it fails rather than pretend that something was backed up.
     pub fn not_built(what: &str, step: &str) -> Self {
-        Stop::new(
-            Exit::Failed,
-            "not_built",
-            format!(
-                "{what} is not built yet (build step {step} of docs/design/bko-backup.md); nothing was done"
-            ),
-        )
+        let text = format!(
+            "{what} is not built yet (build step {step} of docs/design/bko-backup.md); \
+             nothing was done"
+        );
+        Self::new(Exit::Failed, "not_built", text)
     }
 }
 

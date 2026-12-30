@@ -57,6 +57,10 @@ pub(crate) struct StoreSystem {
     /// of its own here.  NixOS: not checked on a NixOS image; its plan stays
     /// as its golden has it.
     pub efi_prefix_by_number: bool,
+    /// How to have the restored system start without a disk that its initrd
+    /// mounts (load/unmakeable.rs): the initrd and /etc/fstab are both built
+    /// from its configuration.
+    pub without_a_disk: &'static str,
 }
 
 pub(crate) const SYSTEMS: &[StoreSystem] = &[
@@ -76,6 +80,7 @@ pub(crate) const SYSTEMS: &[StoreSystem] = &[
             "NixOS: systemd-boot, its loader entries and every generation's kernel and initrd came back with the ESP; only the boot entry is made",
         ),
         efi_prefix_by_number: false,
+        without_a_disk: "start a NixOS installer with a network, mount the restored root on /mnt and its /boot (and ESP) below it, take the disk out of its configuration inside `nixos-enter`, and run `nixos-rebuild boot` there (with a flake: `--flake DIR#NAME`)",
     },
     StoreSystem {
         id: "guix",
@@ -96,6 +101,7 @@ pub(crate) const SYSTEMS: &[StoreSystem] = &[
         ),
         systemd_boot: None,
         efi_prefix_by_number: true,
+        without_a_disk: "start a Guix System installer with a network, mount the restored root on /mnt and its /boot (and ESP) below it, go into it with `chroot` (its manual's \"Chrooting into an existing system\"), take the disk out of its configuration, and run `guix system reconfigure` on that there",
     },
 ];
 

@@ -1474,7 +1474,18 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
   needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
   disk whose partition table load can't make and that the system doesn't
-  need; what the backup has of it goes into the filesystem above.  A path of
+  need; what the backup has of it goes into the filesystem above.  On NixOS
+  and Guix System the initrd mounts some places by what was built into it:
+  those whose fstab line has `x-initrd.mount` (NixOS's /nix/store, /var/lib,
+  /var/lib/nixos and /var/log) and the store.  A disk with one can be left
+  out all the same (2026-12-30), for the files are all restored and the old
+  disk may be there still; the dump's warning, the plan's problem and the
+  note say that without it the system won't start by itself until its
+  configuration is changed (with the old disk attached it may: the store
+  there can lack the backup's generation), and how (from an installer, with
+  /boot and the ESP mounted too; NixOS: `nixos-enter` and
+  `nixos-rebuild boot`; Guix: `chroot` and `guix system reconfigure`), as
+  fstab, which the note else says to edit, is made anew there.  A path of
   the system on a device that the dump has on no disk may be on any of them,
   so none is left out then: FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel,
   or an image file's device, as the file may be there.  Not so FUSE, a CD

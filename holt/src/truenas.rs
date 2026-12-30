@@ -5,39 +5,49 @@
 //! To os-release `TrueNAS` is Debian 12.  Its own marks are the
 //! middleware's config database and `TrueNAS`'s GRUB helper; the product
 //! version is /etc/version.  Every install or update is a boot environment
-//! `boot-pool/ROOT/VERSION` (`crate::zfs_be`'s `TrueNAS` rule), a legacy,
-//! read-only root with 15 child datasets, the bootfs one booted.  The ESP
-//! on each boot-pool disk (partition 2, type EF00) isn't mounted:
-//! `truenas_install` mounts it only to run grub-install.  dump reads each
-//! one through a private read-only mount, as Proxmox's (`crate::boot`).
+//! (BE) `boot-pool/ROOT/VERSION` (`crate::zfs_be`'s `TrueNAS` rule): a
+//! legacy, read-only root with 15 child datasets.  The bootfs one is booted.
+//!
+//! Each boot-pool disk has an ESP (partition 2, type EF00) that isn't
+//! mounted: `truenas_install` mounts it only to run grub-install.  So dump
+//! reads each one through a private read-only mount, as it does Proxmox's
+//! (`crate::boot`).
 
 use crate::json::{Obj, Value};
 use crate::sys::{RUN_DIR, RoMountWords, Sys, safe_name};
-use crate::zfs_be::{BootEnv, Rule};
+use crate::zfs_be::{BootEnv, Rule, TRUENAS_POOL, ro_options};
 
-/// The middleware's config database and `TrueNAS`'s GRUB helper: both there
-/// on a `TrueNAS` system.
+/// The middleware's config database and `TrueNAS`'s GRUB helper: a `TrueNAS`
+/// system has both.
 pub(crate) const MARKS: [&str; 2] = ["/data/freenas-v1.db", "/usr/local/bin/truenas-grub.py"];
-/// The product version (`25.10.8`).
+/// The file with the booted BE's product version (`25.10.8`).
 pub(crate) const VERSION: &str = "/etc/version";
+/// The user property of a BE's root that names its kernel, for its GRUB entry.
 pub(crate) const KERNEL_PROP: &str = "truenas:kernel_version";
+/// The user property of a BE's root that says whether the user keeps it
+/// (`True` or `False`).
 pub(crate) const KEEP_PROP: &str = "zectl:keep";
 
 /// Whether the running system is `TrueNAS`.
 pub(crate) fn detect(sys: &Sys) -> bool {
-    MARKS.iter().all(|f| sys.exists(f))
+    MARKS.iter().all(|mark| sys.exists(mark))
 }
 
 /// os.product: "`TrueNAS` 25.10.8".
 pub(crate) fn product(sys: &Sys) -> Option<String> {
-    let v = sys.read_trim(VERSION)?;
-    let v = v.lines().next().unwrap_or("").trim().to_string();
-    (!v.is_empty()).then(|| format!("TrueNAS {v}"))
+    version_in(sys, VERSION).map(|version| format!("TrueNAS {version}"))
+}
+
+/// The version in FILE, an /etc/version: its first line that isn't blank.
+/// None when the file is missing or blank.
+fn version_in(sys: &Sys, file: &str) -> Option<String> {
+    let text = sys.read_trim(file)?;
+    text.lines().next().map(|line| line.trim().to_string())
 }
 
 /// One ESP of a boot-pool disk: its partition, and what a read of it found
-/// (`Value::Null` when it couldn't be read).  boot.truenas's esps list has
-/// its disk, volume ID and label.
+/// (`Value::Null` when it couldn't be read).  Its disk, volume ID and label
+/// are in boot.truenas's esps list.
 pub(crate) struct Esp {
     pub device: String,
     pub contents: Value,
@@ -49,64 +59,11 @@ pub(crate) struct TrueNas {
     pub esps: Vec<Esp>,
 }
 
-/// A dataset's local user property K, from the dump's tools.datasets.
-fn user_prop(tools: &Value, ds: &str, k: &str) -> Option<String> {
-    tools
-        .get("datasets")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|d| d.get("name").and_then(Value::as_str) == Some(ds))?
-        .at(&["properties", k, "value"])
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-/// An inactive BE's /etc/version: its `etc` dataset mounted read-only in
-/// dump's run directory, read, unmounted at once.  None (said) when it
-/// can't be.
-fn be_version(sys: &Sys, be: &BootEnv) -> Option<String> {
-    let etc = be
-        .children
-        .iter()
-        .find(|c| c.mountpoint == "/etc" || c.dataset == format!("{}/etc", be.dataset))?;
-    if !sys.privileged || !safe_name(&be.name, b"-_.+") {
-        return None;
-    }
-    // dump's own read-only mount of the BE's `etc` dataset:
-    // `/run/bko-holt/truenas-be-NAME`.
-    let at = format!("{RUN_DIR}/truenas-be-{}", be.name);
-    let words = RoMountWords {
-        cant_make: format!(
-            "TrueNAS: can't make {at} to read boot environment {}'s /etc/version",
-            be.name
-        ),
-        mount_failed: format!(
-            "TrueNAS: a read-only mount of {} at {at} failed, so boot.truenas doesn't say boot environment {}'s version",
-            etc.dataset, be.name
-        ),
-        still_mounted: format!(
-            "TrueNAS: {} is still mounted read-only at {at}; `umount {at}` when this dump is done",
-            etc.dataset
-        ),
-    };
-    sys.with_ro_mount(
-        "zfs",
-        &crate::zfs_be::ro_options(etc.legacy()),
-        &etc.dataset,
-        &at,
-        &words,
-        |at| {
-            sys.read_trim(&format!("{at}/version"))
-                .map(|v| v.lines().next().unwrap_or("").trim().to_string())
-                .filter(|v| !v.is_empty())
-        },
-    )?
-}
-
-/// boot.truenas for a `TrueNAS` system: its BEs (`bes`, `crate::zfs_be::list`
-/// of the dump's tools, `tools`) and the ESPs of its boot-pool disks
-/// (`esps`: device, disk, volume ID, label), each read through
-/// `read_esp` (device -> contents; `crate::boot`'s private read-only mount).
+/// boot.truenas for a `TrueNAS` system.  BES are the boot environments that
+/// `crate::zfs_be::list` found in TOOLS, the dump's record of the ZFS tools'
+/// output.  ESPS are the ESPs of the boot-pool disks (device, disk, volume
+/// ID, label), and `read_esp` gives a device's contents (`crate::boot`'s
+/// private read-only mount).
 pub(crate) fn read(
     sys: &Sys,
     tools: &Value,
@@ -114,83 +71,128 @@ pub(crate) fn read(
     esps: Vec<(String, String, Option<String>, Option<String>)>,
     read_esp: &dyn Fn(&str) -> Option<Value>,
 ) -> TrueNas {
-    let mut list = Vec::new();
-    for be in bes.iter().filter(|b| b.rule == Rule::TrueNas) {
-        // The booted one (a bootfs that isn't booted is warned of by
-        // crate::zfs_be::backup_sources, and refused by load).
-        let active = be.mounted;
-        let version = if active {
-            sys.read_trim(VERSION)
-                .map(|v| v.lines().next().unwrap_or("").trim().to_string())
-                .filter(|v| !v.is_empty())
-        } else if be.locked {
-            None
-        } else {
-            be_version(sys, be)
-        };
-        let clones: Vec<Value> = be
-            .children
-            .iter()
-            .filter_map(|c| {
-                c.origin.as_ref().map(|o| {
-                    Obj::new()
-                        .set("dataset", c.dataset.as_str())
-                        .set("origin", o.as_str())
-                        .build()
-                })
-            })
-            .collect();
-        list.push(
-            Obj::new()
-                .set("name", be.name.as_str())
-                .set("dataset", be.dataset.as_str())
-                .set("version", version)
-                .set("kernel", user_prop(tools, &be.dataset, KERNEL_PROP))
-                .set("keep", user_prop(tools, &be.dataset, KEEP_PROP))
-                .set("active", active)
-                .set("bootfs", be.bootfs)
-                .set("origin", be.origin.clone())
-                .set("clones", clones)
-                .set("locked", be.locked)
-                .build(),
-        );
-    }
-    let mut out_esps = Vec::new();
-    let mut esp_json = Vec::new();
+    // autorewritten
+    let bes: Vec<Value> = bes
+        .iter()
+        .filter(|be| be.rule == Rule::TrueNas)
+        .map(|be| be_json(sys, tools, be))
+        .collect();
+    let mut esps_json = Vec::new();
+    let mut esps_read = Vec::new();
     for (device, disk, uuid, label) in esps {
         let contents = read_esp(&device).unwrap_or(Value::Null);
-        esp_json.push(
+        esps_json.push(
             Obj::new()
                 .set("device", device.as_str())
-                .set("disk", disk.as_str())
+                .set("disk", disk)
                 .set("uuid", uuid)
                 .set("label", label)
                 .set("read", !contents.is_null())
                 .build(),
         );
-        out_esps.push(Esp { device, contents });
+        esps_read.push(Esp { device, contents });
     }
     let json = Obj::new()
-        .set("pool", crate::zfs_be::TRUENAS_POOL)
-        .set(
-            "version",
-            sys.read_trim(VERSION)
-                .map(|v| v.lines().next().unwrap_or("").trim().to_string()),
-        )
-        .set("bes", list)
-        .set("esps", esp_json)
+        .set("pool", TRUENAS_POOL)
+        .set("version", version_in(sys, VERSION))
+        .set("bes", bes)
+        .set("esps", esps_json)
         .build();
     TrueNas {
         json,
-        esps: out_esps,
+        esps: esps_read,
     }
 }
 
-/// BOOT (the dump's boot section) with boot.truenas in it.
-pub(crate) fn add_to_boot(boot: Value, t: Option<&TrueNas>) -> Value {
-    let (Some(t), Value::Obj(mut o)) = (t, boot.clone()) else {
-        return boot;
+/// BE's entry in boot.truenas's bes list.
+fn be_json(sys: &Sys, tools: &Value, be: &BootEnv) -> Value {
+    // autorewritten
+    // The mounted BE is the booted one.  Where the bootfs is another one,
+    // `crate::zfs_be::backup_sources` warns and load refuses.
+    let active = be.mounted;
+    let version = if active {
+        version_in(sys, VERSION)
+    } else if be.locked {
+        // Its key isn't loaded: nothing of it can be read.
+        None
+    } else {
+        inactive_version(sys, be)
     };
-    o.push(("truenas".into(), t.json.clone()));
-    Value::Obj(o)
+    let clones: Vec<Value> = be
+        .children
+        .iter()
+        .filter_map(|child| {
+            let origin = child.origin.as_deref()?;
+            let clone = Obj::new()
+                .set("dataset", child.dataset.as_str())
+                .set("origin", origin);
+            Some(clone.build())
+        })
+        .collect();
+    Obj::new()
+        .set("name", be.name.as_str())
+        .set("dataset", be.dataset.as_str())
+        .set("version", version)
+        .set("kernel", user_prop(tools, &be.dataset, KERNEL_PROP))
+        .set("keep", user_prop(tools, &be.dataset, KEEP_PROP))
+        .set("active", active)
+        .set("bootfs", be.bootfs)
+        .set("origin", be.origin.as_deref())
+        .set("clones", clones)
+        .set("locked", be.locked)
+        .build()
+}
+
+/// The version of BE, which isn't mounted: its `etc` dataset is mounted
+/// read-only in dump's run directory (`/run/bko-holt/truenas-be-NAME`), read,
+/// and unmounted at once.  None without a word where BE has no such dataset,
+/// dump isn't root, or BE's name isn't safe in a path; a mount that fails is
+/// warned of.
+fn inactive_version(sys: &Sys, be: &BootEnv) -> Option<String> {
+    // autorewritten
+    let etc_dataset = format!("{}/etc", be.dataset);
+    let etc = be
+        .children
+        .iter()
+        .find(|child| child.mountpoint == "/etc" || child.dataset == etc_dataset)?;
+    if !sys.privileged || !safe_name(&be.name, b"-_.+") {
+        return None;
+    }
+    let (name, dataset) = (&be.name, &etc.dataset);
+    let at = format!("{RUN_DIR}/truenas-be-{name}");
+    let words = RoMountWords {
+        cant_make: format!(
+            "TrueNAS: can't make {at} to read boot environment {name}'s /etc/version"
+        ),
+        mount_failed: format!(
+            "TrueNAS: a read-only mount of {dataset} at {at} failed, so boot.truenas doesn't say boot environment {name}'s version"
+        ),
+        still_mounted: format!(
+            "TrueNAS: {dataset} is still mounted read-only at {at}; `umount {at}` when this dump is done"
+        ),
+    };
+    let options = ro_options(etc.legacy());
+    sys.with_ro_mount("zfs", &options, dataset, &at, &words, |at| {
+        version_in(sys, &format!("{at}/version"))
+    })
+    .flatten()
+}
+
+/// The user property PROP set on DATASET itself, from the dump's
+/// tools.datasets.
+fn user_prop<'a>(tools: &'a Value, dataset: &str, prop: &str) -> Option<&'a str> {
+    tools
+        .get_arr("datasets")?
+        .iter()
+        .find(|d| d.get_str("name") == Some(dataset))?
+        .str_at(&["properties", prop, "value"])
+}
+
+/// BOOT, the dump's boot section, with boot.truenas (T's) at its end; as it
+/// is where the system isn't `TrueNAS`.
+pub(crate) fn add_to_boot(mut boot: Value, t: Option<&TrueNas>) -> Value {
+    if let (Value::Obj(section), Some(t)) = (&mut boot, t) {
+        section.push(("truenas".into(), t.json.clone()));
+    }
+    boot
 }

@@ -507,10 +507,100 @@ impl Builder<'_> {
     }
 }
 
+/// The initramfs's key file, where HOOK adds its keyslot.
+fn hook_file(hook: Option<&HookKey>) -> Option<&str> {
+    match hook {
+        Some(HookKey::Add(file)) => Some(file),
+        Some(HookKey::Note(_) | HookKey::Refused(..)) | None => None,
+    }
+}
+
+/// dracut's key file, where HOOK refuses it, and the note that says why.
+fn refused_file(hook: Option<&HookKey>) -> Option<(&str, &str)> {
+    match hook {
+        Some(HookKey::Refused(file, why)) => Some((file, why)),
+        Some(HookKey::Note(_) | HookKey::Add(_)) | None => None,
+    }
+}
+
 impl Builder<'_> {
-    /// What the plan says of where U comes from: `UntabbedKey::origin`,
-    /// but dracut's `install_items` for a hook file on a dracut system
-    /// (`MocaccinoOS`), whose key file isn't mkinitcpio's.
+    /// The key file that gets a key slot of the LUKS container NAME (opened
+    /// as `open_as`), which crypttab gives no key (the caller has checked), or
+    /// a `Note` saying why none does; None when nothing applies.  The format
+    /// and the boot stage ask the same, so they agree.
+    ///
+    /// Without a record (`content.key_files`: an older dump, no file that
+    /// opened it, or only entries left out) that is the initramfs's file, if
+    /// `encrypt_hook_key` adds it: in the lowest free slot, at
+    /// `key_file_keyslot_cost`'s cost (LUKS1: cryptsetup's benchmark).
+    ///
+    /// With a record it is only ever a file the record names, with its
+    /// recorded slot and cost: the one `encrypt_hook_key` adds if it is
+    /// there, else the first.  The file in dracut's `install_items` goes
+    /// before the first even where `encrypt_hook_key` doesn't add it
+    /// (mkinitcpio's then doesn't): the dump tries it for the record too
+    /// (`crate::lukskeys::record`), so an `rd.luks.key=` file is there with
+    /// its slot and gets it back, and a `/crypto_keyfile.bin` that opens the
+    /// container as well gets a note (`recorded_key_notes`).
+    ///
+    /// But dracut's file is never taken where the dump's test of it
+    /// (`dracut_key.opens`) said no, or gave no answer (null: the dump's
+    /// warnings say why): `HookKey::Refused`.  The record and `opens` come
+    /// from one test (`crate::lukskeys::test_key`), and no record stands in
+    /// for its answer.
+    ///
+    /// The source must have had another slot beside the key file's, the
+    /// passphrase's: two keyslots or more that no token holds.
+    /// `encrypt_hook_key` has seen to that for the file it adds (dracut's by
+    /// `dracut_key.opens`, never by a count).
+    pub(crate) fn untabbed_key(&self, name: &str, open_as: &str) -> Option<Untabbed> {
+        // autorewritten
+        let hook = self.encrypt_hook_key(name, open_as);
+        let hooks_own = hook_file(hook.as_ref());
+        let (recorded, _) = self.recorded_key_files(name, open_as, hooks_own);
+        let add = |path: &str, hook: bool, r: Option<&Recorded>| {
+            Some(Untabbed::Add(UntabbedKey {
+                path: path.to_string(),
+                hook,
+                recorded: r.is_some(),
+                slot: r.and_then(|r| r.slot),
+                cost: r.map_or_else(Vec::new, |r| self.recorded_cost(name, r)),
+            }))
+        };
+        if let Some(file) = hooks_own {
+            let r = recorded.iter().find(|r| r.path == file);
+            if r.is_some() || recorded.is_empty() {
+                return add(file, true, r);
+            }
+        }
+
+        // A file that the record alone names, never the refused one.
+        let refused = refused_file(hook.as_ref()).map(|(file, _)| file);
+        let others = || recorded.iter().filter(|r| refused != Some(r.path.as_str()));
+        let dracuts = match self.layout.encrypt_hook_key() {
+            Some((file, .., true)) => others().find(|r| r.path == file),
+            _ => None,
+        };
+        let Some(r) = dracuts.or_else(|| others().next()) else {
+            return match hook {
+                Some(HookKey::Note(why) | HookKey::Refused(_, why)) => Some(Untabbed::Note(why)),
+                Some(HookKey::Add(_)) | None => None,
+            };
+        };
+        let (had, s) = match self.source_open_keyslots(name) {
+            Some(2..) => return add(&r.path, false, Some(r)),
+            Some(1) => ("1".to_string(), ""),
+            Some(n) => (n.to_string(), "s"),
+            None => ("no record of the".to_string(), "s"),
+        };
+        Some(Untabbed::Note(format!(
+            "{open_as}: the dump found {} opening it, but the source's LUKS header had {had} keyslot{s} no token holds, so no passphrase's slot was beside the key file's: no keyslot of it is added, and the container gets the new passphrase alone, one keyslot as the source had",
+            r.path
+        )))
+    }
+
+    /// What the plan says of where U comes from: `UntabbedKey::origin`, but
+    /// dracut's `install_items` for the initramfs's file on a dracut system.
     pub(crate) fn untabbed_origin(&self, u: &UntabbedKey) -> String {
         if u.hook && self.hook_by_dracut() {
             "dracut's install_items, which carries it into the initramfs".to_string()
@@ -519,119 +609,49 @@ impl Builder<'_> {
         }
     }
 
-    /// The notes on the container NAME's `content.key_files` (the entries
-    /// left out, and those beyond the one load adds, ADDED), for the plan;
-    /// and on mkinitcpio's encrypt-hook file when the dump recorded others
-    /// opening it but not that one.  Where dracut's file is `Refused` and
-    /// the record has another, which `untabbed_key` takes (or notes), the
-    /// refusal's note: never one asking to add dracut's file by hand.
-    pub(crate) fn recorded_key_notes(&self, name: &str, open_as: &str, added: Option<&str>) -> Vec<String> {
-        let (hook, refused) = match self.encrypt_hook_key(name, open_as) {
-            Some(HookKey::Add(k)) => (Some(k), None),
-            Some(HookKey::Refused(f, n)) => (None, Some((f, n))),
-            _ => (None, None),
-        };
-        let (rec, mut notes) = self.recorded_key_files(name, open_as, hook.as_deref());
-        if let Some((f, n)) = &refused {
-            // `untabbed_key` said it only where the record had no other.
-            if rec.iter().any(|r| &r.path != f) {
-                notes.push(n.clone());
-            }
-        }
-        let refused = refused.map(|(f, _)| f);
-        for r in rec
-            .iter()
-            .filter(|r| added.is_some_and(|a| a != r.path) && refused.as_ref() != Some(&r.path))
+    /// The plan's notes on the record of the container NAME
+    /// (`content.key_files`), once `untabbed_key` has chosen the file ADDED,
+    /// in this order:
+    /// - the entries left out (`recorded_key_files`);
+    /// - why dracut's file is refused, where the record has another
+    ///   (`untabbed_key` says it where not);
+    /// - each file beside ADDED, to add by hand, but never the refused one;
+    /// - the initramfs's file, if the record has others and not that one.
+    pub(crate) fn recorded_key_notes(
+        &self,
+        name: &str,
+        open_as: &str,
+        added: Option<&str>,
+    ) -> Vec<String> {
+        // autorewritten
+        let hook = self.encrypt_hook_key(name, open_as);
+        let hooks_own = hook_file(hook.as_ref());
+        let refused = refused_file(hook.as_ref());
+        let (recorded, mut notes) = self.recorded_key_files(name, open_as, hooks_own);
+        let paths = recorded.iter().map(|r| r.path.as_str());
+        let others = paths.filter(|&k| refused.is_none_or(|(file, _)| file != k));
+        if let Some((_, why)) = refused
+            && others.clone().next().is_some()
         {
-            notes.push(format!("{open_as}: the dump found {} opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE {})", r.path, r.path));
+            notes.push(why.to_string());
         }
-        if let Some(k) = hook.filter(|k| !rec.is_empty() && !rec.iter().any(|r| &r.path == k)) {
-            if self.hook_by_dracut() {
-                notes.push(format!("{open_as}: dracut's install_items carries {k}, but it isn't among the key files the dump found opening it: no keyslot of it is added"));
+        if let Some(added) = added {
+            notes.extend(others.filter(|&k| k != added).map(|k| {
+                format!("{open_as}: the dump found {k} opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE {k})")
+            }));
+        }
+        if let Some(file) = hooks_own
+            && !recorded.is_empty()
+            && !recorded.iter().any(|r| r.path == file)
+        {
+            let named = if self.hook_by_dracut() {
+                format!("dracut's install_items carries {file}")
             } else {
-                notes.push(format!("{open_as}: mkinitcpio's encrypt hook names {k} (FILES=), but it isn't among the key files the dump found opening it: no keyslot of it is added"));
-            }
+                format!("mkinitcpio's encrypt hook names {file} (FILES=)")
+            };
+            notes.push(format!("{open_as}: {named}, but it isn't among the key files the dump found opening it: no keyslot of it is added"));
         }
         notes
-    }
-
-    /// The key file the LUKS container NAME (opened as OPEN_AS), which
-    /// crypttab gives no key, gets a key slot of.  With no record
-    /// (`content.key_files`: an older dump, or nothing opened), mkinitcpio's
-    /// encrypt hook's (`encrypt_hook_key`), as before the record existed.
-    /// With one, only a file it names: the hook's (mkinitcpio's, or
-    /// dracut's `install_items` one), when it does, else the first, each
-    /// with its recorded slot and cost; and only when the source had
-    /// another keyslot no token holds beside it (the passphrase's), as the
-    /// hook's needs too (dracut's: `dracut_key.opens`, not a count).  With
-    /// dracut, the first is its `install_items` file when the record has
-    /// it though `dracut_key` gives a note, and never that file where
-    /// `opens` said false or null (`HookKey::Refused`: its note here only
-    /// where the record has no other file, else `recorded_key_notes`'s);
-    /// mkinitcpio's hook file is never preferred so (the record's first,
-    /// as before).  A `Note` when one says why not; None when nothing
-    /// applies.  The format and the boot stage ask
-    /// the same, so they agree.  The caller has checked crypttab gives it
-    /// no key.
-    pub(crate) fn untabbed_key(&self, name: &str, open_as: &str) -> Option<Untabbed> {
-        let hook = self.encrypt_hook_key(name, open_as);
-        let hook_file = match &hook {
-            Some(HookKey::Add(k)) => Some(k.as_str()),
-            _ => None,
-        };
-        let (rec, _) = self.recorded_key_files(name, open_as, hook_file);
-        let with = |path: String, hook: bool| {
-            let r = rec.iter().find(|r| r.path == path);
-            UntabbedKey {
-                hook,
-                recorded: r.is_some(),
-                slot: r.and_then(|r| r.slot),
-                cost: r.map(|r| self.recorded_cost(name, r)).unwrap_or_default(),
-                path,
-            }
-        };
-        match hook {
-            Some(HookKey::Add(k)) if rec.is_empty() || rec.iter().any(|r| r.path == k) => {
-                Some(Untabbed::Add(with(k, true)))
-            }
-            // The record without the hook's file as an `Add` (none, or a
-            // note): the first, as before dracut's file was a candidate;
-            // with dracut, its `install_items` file first when the record
-            // has it (an `rd.luks.key=` one), unless the dump's own test of
-            // it said no or wasn't sure (`Refused`): no record stands in
-            // for that answer, which a dump warning gave.
-            other => {
-                let refused = match &other {
-                    Some(HookKey::Refused(f, _)) => Some(f.as_str()),
-                    _ => None,
-                };
-                let mut pool = rec.iter().filter(|r| Some(r.path.as_str()) != refused);
-                let dracut_file = self
-                    .layout
-                    .encrypt_hook_key()
-                    .filter(|(.., dracut)| *dracut)
-                    .map(|(f, ..)| f);
-                let pick = match dracut_file {
-                    Some(f) => pool.clone().find(|r| r.path == f).or_else(|| pool.next()),
-                    None => pool.next(),
-                };
-                match pick {
-                    Some(r) => match self.source_open_keyslots(name) {
-                        Some(n) if n >= 2 => Some(Untabbed::Add(with(r.path.clone(), false))),
-                        n => Some(Untabbed::Note(format!(
-                            "{open_as}: the dump found {} opening it, but the source's LUKS header had {} keyslot{} no token holds, so no passphrase's slot was beside the key file's: no keyslot of it is added, and the container gets the new passphrase alone, one keyslot as the source had",
-                            r.path,
-                            n.map_or_else(|| "no record of the".to_string(), |n| n.to_string()),
-                            if n == Some(1) { "" } else { "s" },
-                        ))),
-                    },
-                    None => match other {
-                        Some(HookKey::Note(n) | HookKey::Refused(_, n)) => Some(Untabbed::Note(n)),
-                        _ => None,
-                    },
-                }
-            }
-        }
     }
 }
 

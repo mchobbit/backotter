@@ -1,46 +1,35 @@
-//! load's side of `crate::lukskeys`: a key file the source's dump found
-//! opening a LUKS container that crypttab gives no key (`content.key_files`:
-//! Calamares's luksbootkeyfile, `/crypto_keyfile.bin` in key slot 1 beside
-//! the passphrase's, crypttab's key field `none`; Linux Lite 8.2,
-//! docs/design/linuxlite.md "The key file's key slot").  The container is
-//! made as one whose key file mkinitcpio's encrypt hook names (pearOS's,
-//! `Builder::encrypt_hook_key`): the temporary key and a new passphrase
-//! (--key-file's, else asked for in assemble), and the boot stage adds the
-//! restored file's key slot and removes the temporary key.
+//! load's side of `crate::lukskeys`: the key slots that a LUKS container's
+//! key files had on the source, given back from the dump's record of which
+//! file opened which slot; what the passphrase's slot beside them costs; and
+//! the note on the keyslots that don't come back.
 //!
-//! Only from the dump's record: no record (an older dump, or a file that
-//! opened nothing), no slot added, the hook's file as before.  With a
-//! record, only a file it names (the initramfs's when it does: the hook's,
-//! or dracut's), and only when the source had a keyslot beside the key
-//! file's: for mkinitcpio's hook file and a file the record alone names,
-//! two keyslots or more no token holds; for dracut's file, the dump's
-//! `dracut_key.opens` instead (`Builder::encrypt_hook_key`), never a
-//! keyslot count, as below: where `opens` says false, or null (the dump
-//! tried and the answer isn't known), no record of dracut's file adds it
-//! (`HookKey::Refused`).  The record's slot
-//! number is kept: the key file goes back in the source's slot
-//! (`--key-slot`), the passphrase in the lowest other one (the temporary
-//! key in the highest, out of their way; so too when the slot is
-//! unknown), and the key file's slot gets the source's PBKDF cost (LUKS1:
-//! its iterations, which the dump read from the header; LUKS2: its
-//! keyslot's KDF, memory, threads and time), as the passphrase's does,
-//! whose LUKS2 cost never comes from a key file's slot.  A restored file
-//! that isn't a plain file in the tree gets no slot: the boot step warns
-//! and goes on.
+//! Where crypttab (or `OpenRC`'s dmcrypt) names the key file, the record
+//! (`content.crypttab_key_file`) gives its slot's number and cost
+//! (`Builder::tabbed_key`).
 //!
-//! `MocaccinoOS`'s key file (dracut's `install_items`,
-//! `boot.initramfs.dracut_key`, docs/design/mocaccino.md) comes through
-//! `encrypt_hook_key` as the hook's does, so it is the same one key file:
-//! with a record naming it, its slot goes back with the recorded number
-//! and cost; without one (an older dump), as `dracut_key.opens` says, in
-//! the lowest free slot at `key_file_keyslot_cost`'s cost (LUKS1:
-//! cryptsetup's benchmark).  One luksAddKey either way.  The dump tries
-//! dracut's file for the record too (`crate::lukskeys::record`), so an
-//! `rd.luks.key=` file other than /crypto_keyfile.bin is in it with its
-//! slot, and is the one that gets it back: a /crypto_keyfile.bin that
-//! opens the container as well gets a note (add it by hand), not the
-//! initramfs's slot.  The dump tries that file on a device once
-//! (`crate::lukskeys::test_key`): the record and `opens` are one answer.
+//! Where crypttab gives the container no key, the record
+//! (`content.key_files`) says which files opened it all the same:
+//! Calamares's luksbootkeyfile puts `/crypto_keyfile.bin` in key slot 1,
+//! beside the passphrase's, while crypttab's key field may say `none` (Linux
+//! Lite 8.2; docs/design/linuxlite.md "The key file's key slot").  One file
+//! gets its slot back (`Builder::untabbed_key`): one of these, or the one
+//! that the initramfs opens the container with (`Builder::encrypt_hook_key`),
+//! which is mkinitcpio's encrypt hook's (pearOS) or, on openmamba and
+//! `MocaccinoOS` alone, the one that dracut's `install_items` carries
+//! (docs/design/mocaccino.md).
+//!
+//! Such a container is made with --key-file's key, or else with a temporary
+//! key, beside which assemble asks for a new passphrase.  The boot stage adds
+//! the restored file's slot, with one luksAddKey, and removes the temporary
+//! key, if there is one.  Where a recorded file, or dracut's, isn't a plain
+//! file in the restored tree, it gets no slot: the boot step warns and goes
+//! on.
+//!
+//! The key file goes back in the slot it had, so the other keys keep out of
+//! it (`slots_around`).  Its slot costs what the source's did
+//! (`Builder::recorded_cost`), and so does the passphrase's, which for LUKS2
+//! isn't read from a slot known to be a key file's while another is left
+//! (`Builder::passphrase_cost_view`, `Builder::past_key_file`).
 
 use super::codes::{Note, NoteCode};
 use super::commands::{Builder, HookKey, kept_header_requirements, restorable_key_file};
@@ -48,14 +37,14 @@ use super::shell_quote;
 use crate::json::Value;
 
 /// A key file to give a key slot of its own in a container crypttab gives
-/// no key: mkinitcpio's encrypt-hook file, or one the dump recorded.
+/// no key: the initramfs's, or one the dump recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UntabbedKey {
     /// The file's path in the restored tree.
     pub path: String,
-    /// mkinitcpio's encrypt hook names it (FILES=), or dracut's
-    /// `install_items` carries it (`MocaccinoOS`, `boot.initramfs.dracut_key`;
-    /// `Builder::untabbed_origin` words it).
+    /// The initramfs opens the container with it: mkinitcpio's encrypt hook
+    /// names it (FILES=), or dracut's `install_items` carries it
+    /// (`boot.initramfs.dracut_key`).  `Builder::untabbed_origin` words it.
     pub hook: bool,
     /// The dump recorded it opening the container (`content.key_files`).
     pub recorded: bool,
@@ -69,24 +58,29 @@ impl UntabbedKey {
     /// luksAddKey's options for the key file's slot (each with its space
     /// before it): its number, then its cost.
     pub(crate) fn add_options(&self) -> String {
-        self.slot
-            .map(|n| format!("--key-slot={n}"))
-            .into_iter()
-            .chain(self.cost.iter().cloned())
-            .map(|o| format!(" {}", shell_quote(&o)))
-            .collect()
+        let number = self.slot.map(|n| format!("--key-slot={n}"));
+        let mut text = String::new();
+        for option in number.iter().chain(&self.cost) {
+            text.push(' ');
+            text.push_str(&shell_quote(option));
+        }
+        text
     }
 
-    /// What the plan says of where it comes from.
+    /// What the plan says of where it comes from, but for dracut's file
+    /// (`Builder::untabbed_origin`).
     pub(crate) fn origin(&self) -> String {
+        // autorewritten
         if self.hook {
-            "mkinitcpio's FILES=, which its encrypt hook opens it with".to_string()
-        } else {
-            match self.slot {
-                Some(n) => format!("which opened the source's key slot {n} though crypttab doesn't name it, as the dump found"),
-                None => "which opened the source's container though crypttab doesn't name it, as the dump found".to_string(),
-            }
+            return "mkinitcpio's FILES=, which its encrypt hook opens it with".to_string();
         }
+        let opened = match self.slot {
+            Some(n) => format!("key slot {n}"),
+            None => "container".to_string(),
+        };
+        format!(
+            "which opened the source's {opened} though crypttab doesn't name it, as the dump found"
+        )
     }
 }
 
@@ -101,10 +95,11 @@ pub(crate) enum Untabbed {
 /// A LUKS container assemble makes anew, for `lost_keyslot_notes`.
 #[derive(Debug, Clone)]
 pub(crate) struct MadeAnew {
-    /// Its source name (dm-0), the name it's opened as, and what messages
-    /// call the device it's on.
+    /// Its source name (dm-0).
     pub name: String,
+    /// The name it's opened as.
     pub open_as: String,
+    /// What messages call the device it's on.
     pub called: String,
     /// The passphrase whose keyslot stays in it, as the note calls it:
     /// --key-file's, or the one asked for.
@@ -117,9 +112,30 @@ pub(crate) struct MadeAnew {
     pub link_said: bool,
     /// Crypttab names a key file for it.
     pub tabbed: bool,
-    /// Else the recorded slot, if known, of the key file that gets one
-    /// (`untabbed_key`).
+    /// Where crypttab names none: the recorded slot, if known, of the key
+    /// file that gets one (`untabbed_key`).
     pub slot: Option<u64>,
+}
+
+/// Where the other keys go while a key file's slot N, of a LUKS container
+/// with MAX slots, waits for it: (luksFormat's `--key-slot`, the new
+/// passphrase's), None where cryptsetup's own choice will do.
+///
+/// Made with --key-file's key (GIVEN), the container gets no new passphrase:
+/// that key takes the lowest slot but N, said only when it isn't 0,
+/// luksFormat's own choice.  Made with the temporary key, that one takes the
+/// highest but N and the passphrase the lowest of the rest, so that the slots
+/// are the source's once the temporary key is gone.  Where N is unknown (the
+/// dump's cryptsetup didn't say) there is no slot to keep out of, and the key
+/// file then takes the lowest free one, as luksAddKey did on the source.
+pub(crate) fn slots_around(n: Option<u64>, max: u64, given: bool) -> (Option<u64>, Option<u64>) {
+    if given {
+        let lowest = (0..max).find(|&slot| Some(slot) != n);
+        return (lowest.filter(|&slot| slot != 0), None);
+    }
+    let temporary = (0..max).rev().find(|&slot| Some(slot) != n);
+    let passphrase = (0..max).find(|&slot| Some(slot) != n && Some(slot) != temporary);
+    (temporary, passphrase)
 }
 
 /// One checked entry of `content.key_files`.
@@ -132,32 +148,6 @@ struct Recorded {
 /// The key slots LUKS VERSION has (`crate::lukskeys::slots_of`).
 fn slots_of(version: &str) -> u64 {
     crate::lukskeys::slots_of(version)
-}
-
-/// For a key file going back in key slot N of a LUKS container with MAX
-/// slots: (luksFormat's `--key-slot`, the new passphrase's `--key-slot`).
-/// Made with --key-file's key (GIVEN): that key takes the lowest slot but
-/// N (said only when it isn't 0, luksFormat's own choice).  Made with the
-/// temporary key: it takes the highest but N, and the passphrase the
-/// lowest of the rest, so that once the temporary key is gone the slots
-/// are the source's.  N unknown (the dump's cryptsetup didn't say): with
-/// --key-file's key, cryptsetup's own choice; with the temporary key, it
-/// in the highest slot and the passphrase in the lowest still, and the
-/// key file then takes the lowest free one, as luksAddKey did there.
-pub(crate) fn slots_around(n: Option<u64>, max: u64, given: bool) -> (Option<u64>, Option<u64>) {
-    let lowest = |not: &[u64]| (0..max).find(|i| !not.contains(i));
-    match (n, given) {
-        (Some(n), true) => (lowest(&[n]).filter(|&p| p != 0), None),
-        (None, true) => (None, None),
-        (Some(n), false) => {
-            let t = (0..max).rev().find(|&i| i != n);
-            (t, t.and_then(|t| lowest(&[n, t])))
-        }
-        (None, false) => {
-            let t = max.checked_sub(1);
-            (t, t.and_then(|t| lowest(&[t])))
-        }
-    }
 }
 
 impl Builder<'_> {
@@ -241,77 +231,6 @@ impl Builder<'_> {
             out.push(r);
         }
         (out, notes)
-    }
-
-    /// The source's LUKS content C as the new passphrase's PBKDF cost is
-    /// read from it (`luks_passphrase_keyslot`): without the keyslots
-    /// the dump found a key file opening (`content.key_files`), and TAB's,
-    /// the one crypttab's `key-slot=` names for its key file (given where
-    /// GRUB reads /boot through it only: elsewhere the first keyslot's cost
-    /// stays, audit A29), when another keyslot no token holds is left, so a
-    /// key file's slot never lends its cost to the passphrase.  C itself
-    /// with neither.  DMCRYPT, the slot of the key file OpenRC's dmcrypt
-    /// opens it with (`dmcrypt_key`), is left out too, and before
-    /// `key_files`' where those are all the others: the file in one of them
-    /// holds the passphrase then (`gentoo-luks`: crypttab's key file for the
-    /// root is the passphrase of both containers).
-    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>, dmcrypt: Option<u64>) -> Value {
-        let (rec, _) = self.recorded_key_files(name, "", None);
-        let own: Vec<u64> = tab.into_iter().chain(dmcrypt).collect();
-        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(own.iter().copied()).collect();
-        Self::without_keyslots(c, &files)
-            .or_else(|| dmcrypt.and_then(|_| Self::without_keyslots(c, &own)))
-            .unwrap_or_else(|| c.clone())
-    }
-
-    /// The LUKS2 content VIEW without N, the keyslot of crypttab's key file,
-    /// where the passphrase's cost would be read from it: the passphrase's
-    /// comes after it.  Left out too: a keyslot whose key has another size,
-    /// which isn't of the volume key (cryptsetup's --unbound, or a
-    /// reencryption's), and one of PBKDF2 with too few iterations for a
-    /// passphrase, a random key's (`too_cheap`).  None when the choice
-    /// doesn't fall on N, or no keyslot is left that no token holds.  With
-    /// GRUB reading /boot through it, the cheap ones stay where there are
-    /// no others: whoever asks then has the cost measured.
-    pub(crate) fn past_key_file(view: &Value, n: u64, grub: bool) -> Option<Value> {
-        // DECISION(passphrase-keeps-its-own-cost): where crypttab's key file is in an earlier
-        // keyslot than the passphrase, the new passphrase's keyslot costs what the next one did
-        // that is dear enough for a passphrase. Alternative: what the first did, the key file's.
-        // User, 2026-12-28.
-        let file = Some(super::commands::luks_passphrase_keyslot(view)).filter(|k| k.get_u64_lenient("id") == Some(n))?;
-        let pbkdf2 = |k: &Value| (k.get_str("kdf") == Some("pbkdf2")).then(|| k.get_u64_lenient("kdf_iterations")).flatten();
-        let floor = pbkdf2(&file).filter(|_| !grub);
-        let size = |k: &Value| k.get_u64_lenient("key_bits");
-        let without = |out: &dyn Fn(&Value) -> bool| {
-            let slots = view.get("keyslots").and_then(Value::as_array).into_iter().flatten();
-            let ids: Vec<u64> = slots.filter(|k| out(k)).filter_map(|k| k.get_u64_lenient("id")).chain([n]).collect();
-            Self::without_keyslots(view, &ids)
-        };
-        let other = |k: &Value| size(k) != size(&file);
-        let cheap = |k: &Value| pbkdf2(k).is_some_and(|i| crate::lukskeys::too_cheap(i, floor));
-        without(&|k| other(k) || cheap(k)).or_else(|| grub.then(|| without(&other)).flatten())
-    }
-
-    /// The LUKS2 content C without the keyslots FILES; None when there are
-    /// none to leave out, or no keyslot is left that no token holds.
-    fn without_keyslots(c: &Value, files: &[u64]) -> Option<Value> {
-        if files.is_empty() {
-            return None;
-        }
-        let held = crate::lukskeys::token_slots(c);
-        let id = |k: &Value| k.get_u64_lenient("id");
-        let slots = c.get("keyslots").and_then(Value::as_array)?;
-        let kept: Vec<Value> = slots
-            .iter()
-            .filter(|k| !id(k).is_some_and(|i| files.contains(&i)))
-            .cloned()
-            .collect();
-        if !kept.iter().any(|k| id(k).is_some_and(|i| !held.contains(&i))) {
-            return None;
-        }
-        let mut v = c.clone();
-        v.put("keyslots", Value::Arr(kept));
-        Some(v)
     }
 
     /// For the LUKS container NAME (opened as `open_as`, its UUID `uuid`)
@@ -448,6 +367,89 @@ impl Builder<'_> {
             .then(|| (Some(slot).filter(|_| pin.is_none() && !alone), cost))
     }
 
+    /// Whether the dump recorded a key file opening the container NAME.
+    pub(crate) fn has_recorded_key_files(&self, name: &str) -> bool {
+        self.luks_content(name)
+            .and_then(|c| c.get("key_files"))
+            .and_then(Value::as_array)
+            .is_some_and(|l| !l.is_empty())
+    }
+}
+
+impl Builder<'_> {
+    /// The source's LUKS content C as the new passphrase's PBKDF cost is
+    /// read from it (`luks_passphrase_keyslot`): without the keyslots
+    /// the dump found a key file opening (`content.key_files`), and TAB's,
+    /// the one crypttab's `key-slot=` names for its key file (given where
+    /// GRUB reads /boot through it only: elsewhere the first keyslot's cost
+    /// stays, audit A29), when another keyslot no token holds is left, so a
+    /// key file's slot never lends its cost to the passphrase.  C itself
+    /// with neither.  DMCRYPT, the slot of the key file OpenRC's dmcrypt
+    /// opens it with (`dmcrypt_key`), is left out too, and before
+    /// `key_files`' where those are all the others: the file in one of them
+    /// holds the passphrase then (`gentoo-luks`: crypttab's key file for the
+    /// root is the passphrase of both containers).
+    pub(crate) fn passphrase_cost_view(&self, name: &str, c: &Value, tab: Option<u64>, dmcrypt: Option<u64>) -> Value {
+        let (rec, _) = self.recorded_key_files(name, "", None);
+        let own: Vec<u64> = tab.into_iter().chain(dmcrypt).collect();
+        let files: Vec<u64> = rec.iter().filter_map(|r| r.slot).chain(own.iter().copied()).collect();
+        Self::without_keyslots(c, &files)
+            .or_else(|| dmcrypt.and_then(|_| Self::without_keyslots(c, &own)))
+            .unwrap_or_else(|| c.clone())
+    }
+
+    /// The LUKS2 content VIEW without N, the keyslot of crypttab's key file,
+    /// where the passphrase's cost would be read from it: the passphrase's
+    /// comes after it.  Left out too: a keyslot whose key has another size,
+    /// which isn't of the volume key (cryptsetup's --unbound, or a
+    /// reencryption's), and one of PBKDF2 with too few iterations for a
+    /// passphrase, a random key's (`too_cheap`).  None when the choice
+    /// doesn't fall on N, or no keyslot is left that no token holds.  With
+    /// GRUB reading /boot through it, the cheap ones stay where there are
+    /// no others: whoever asks then has the cost measured.
+    pub(crate) fn past_key_file(view: &Value, n: u64, grub: bool) -> Option<Value> {
+        // DECISION(passphrase-keeps-its-own-cost): where crypttab's key file is in an earlier
+        // keyslot than the passphrase, the new passphrase's keyslot costs what the next one did
+        // that is dear enough for a passphrase. Alternative: what the first did, the key file's.
+        // User, 2026-12-28.
+        let file = Some(super::commands::luks_passphrase_keyslot(view)).filter(|k| k.get_u64_lenient("id") == Some(n))?;
+        let pbkdf2 = |k: &Value| (k.get_str("kdf") == Some("pbkdf2")).then(|| k.get_u64_lenient("kdf_iterations")).flatten();
+        let floor = pbkdf2(&file).filter(|_| !grub);
+        let size = |k: &Value| k.get_u64_lenient("key_bits");
+        let without = |out: &dyn Fn(&Value) -> bool| {
+            let slots = view.get("keyslots").and_then(Value::as_array).into_iter().flatten();
+            let ids: Vec<u64> = slots.filter(|k| out(k)).filter_map(|k| k.get_u64_lenient("id")).chain([n]).collect();
+            Self::without_keyslots(view, &ids)
+        };
+        let other = |k: &Value| size(k) != size(&file);
+        let cheap = |k: &Value| pbkdf2(k).is_some_and(|i| crate::lukskeys::too_cheap(i, floor));
+        without(&|k| other(k) || cheap(k)).or_else(|| grub.then(|| without(&other)).flatten())
+    }
+
+    /// The LUKS2 content C without the keyslots FILES; None when there are
+    /// none to leave out, or no keyslot is left that no token holds.
+    fn without_keyslots(c: &Value, files: &[u64]) -> Option<Value> {
+        if files.is_empty() {
+            return None;
+        }
+        let held = crate::lukskeys::token_slots(c);
+        let id = |k: &Value| k.get_u64_lenient("id");
+        let slots = c.get("keyslots").and_then(Value::as_array)?;
+        let kept: Vec<Value> = slots
+            .iter()
+            .filter(|k| !id(k).is_some_and(|i| files.contains(&i)))
+            .cloned()
+            .collect();
+        if !kept.iter().any(|k| id(k).is_some_and(|i| !held.contains(&i))) {
+            return None;
+        }
+        let mut v = c.clone();
+        v.put("keyslots", Value::Arr(kept));
+        Some(v)
+    }
+}
+
+impl Builder<'_> {
     /// What the plan says of where U comes from: `UntabbedKey::origin`,
     /// but dracut's `install_items` for a hook file on a dracut system
     /// (`MocaccinoOS`), whose key file isn't mkinitcpio's.
@@ -573,7 +575,9 @@ impl Builder<'_> {
             }
         }
     }
+}
 
+impl Builder<'_> {
     /// The LUKS2 content C's keyslots that hold a token's own key
     /// (systemd-tpm2's, clevis's).  Not those of a token that only marks a
     /// passphrase's: deepin's, and cryptsetup's luks2-keyring (the
@@ -704,14 +708,6 @@ impl Builder<'_> {
                     .with("back", back),
             );
         }
-    }
-
-    /// Whether the dump recorded a key file opening the container NAME.
-    pub(crate) fn has_recorded_key_files(&self, name: &str) -> bool {
-        self.luks_content(name)
-            .and_then(|c| c.get("key_files"))
-            .and_then(Value::as_array)
-            .is_some_and(|l| !l.is_empty())
     }
 }
 

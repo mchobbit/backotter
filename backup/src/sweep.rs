@@ -214,8 +214,8 @@ pub use linux::{holt_snapshots, sweep};
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        BTRFS_DIR, DM_INFO_ARGS, HOLT_RUN_DIR, LOSETUP_ARGS, LVS_ARGS, Swept, holt_pid,
-        is_snapshot_table, lv_leftovers, stale_dm, stale_loops, zfs_leftovers,
+        BTRFS_DIR, DM_INFO_ARGS, HOLT_RUN_DIR, LOSETUP_ARGS, LVS_ARGS, Swept, is_snapshot_table,
+        is_stale, lv_leftovers, stale_dm, stale_loops, zfs_leftovers,
     };
     use crate::ns::sys;
     use crate::store::is_log_name;
@@ -227,15 +227,8 @@ mod linux {
     use std::path::Path;
     use std::time::Duration;
 
+    /// How long each tool may take.
     const T: Duration = Duration::from_secs(300);
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    const O_NOFOLLOW: i32 = 0o100_000;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    const O_NOFOLLOW: i32 = 0o400_000;
-    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-    const O_DIRECTORY: i32 = 0o40_000;
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-    const O_DIRECTORY: i32 = 0o200_000;
 
     /// Removes every leftover, in this process's namespace (call
     /// `ns::enter` first: the btrfs top levels are mounted there, under
@@ -251,62 +244,158 @@ mod linux {
         s
     }
 
+    /// Notes what came of a removal: WHAT is gone once the tool ended well,
+    /// else why COMMAND didn't.
+    fn note(s: &mut Swept, ran: Result<tool::Out, String>, command: &str, what: String) {
+        match ran {
+            Ok(o) if o.ok() => s.removed.push(what),
+            Ok(o) => s.failed.push(o.why(command)),
+            Err(e) => s.failed.push(e),
+        }
+    }
+
     fn zfs(s: &mut Swept) {
+        // autorewritten
         if tool::which("zfs").is_none() {
             return;
         }
-        let out = match tool::system("zfs", &["list", "-H", "-t", "snapshot", "-o", "name"], T) {
-            Ok(o) if o.ok() => o,
-            Ok(o) => {
-                // No pool imported: nothing to sweep.
-                if !o.stderr.contains("no datasets available") && !o.stdout.trim().is_empty() {
-                    s.failed.push(o.why("zfs list -t snapshot"));
-                }
+        let list = match tool::system("zfs", &["list", "-H", "-t", "snapshot", "-o", "name"], T) {
+            Ok(o) if o.ok() => o.stdout,
+            // No pool imported.  Any other failure that lists nothing is taken
+            // for that too.
+            Ok(o) if o.stderr.contains("no datasets available") || o.stdout.trim().is_empty() => {
                 return;
             }
+            Ok(o) => return s.failed.push(o.why("zfs list -t snapshot")),
             Err(e) => return s.failed.push(e),
         };
-        for snap in zfs_leftovers(&out.stdout) {
+        for snap in zfs_leftovers(&list) {
             match tool::system("zfs", &["destroy", &snap], T) {
-                Ok(o) if o.ok() => s.removed.push(format!("ZFS snapshot {snap}")),
-                // Busy: something holds it (a user's process in its
-                // `.zfs/snapshot` automount, which the run can't unmount):
-                // its pool is read live until it is gone.
-                Ok(o) if o.stderr.contains("busy") => {
-                    let pool = crate::tree::sources::pool_of(&snap).to_string();
-                    s.left.push(format!(
-                        "ZFS snapshot {snap} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the pool {pool} is read live until it is gone"
-                    ));
-                    s.zfs_live.entry(pool).or_insert_with(|| {
-                        format!(
-                            "a run's leftover snapshot {snap} is busy and couldn't be destroyed"
-                        )
-                    });
+                Ok(o) if !o.ok() && o.stderr.contains("busy") => zfs_busy(s, &snap),
+                ran => {
+                    let command = format!("zfs destroy {snap}");
+                    note(s, ran, &command, format!("ZFS snapshot {snap}"));
                 }
-                Ok(o) => s.failed.push(o.why(&format!("zfs destroy {snap}"))),
-                Err(e) => s.failed.push(e),
             }
         }
     }
 
+    /// Something holds SNAP (a user's process in its `.zfs/snapshot`
+    /// automount, which the run can't unmount): its pool is read live until
+    /// it is gone.
+    fn zfs_busy(s: &mut Swept, snap: &str) {
+        let pool = crate::tree::sources::pool_of(snap);
+        s.left.push(format!(
+            "ZFS snapshot {snap} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the pool {pool} is read live until it is gone"
+        ));
+        s.zfs_live.entry(pool.to_string()).or_insert_with(|| {
+            format!("a run's leftover snapshot {snap} is busy and couldn't be destroyed")
+        });
+    }
+
     fn lvm(s: &mut Swept) {
+        // autorewritten
         if tool::which("lvs").is_none() {
             return;
         }
-        let out = match tool::system("lvs", LVS_ARGS, T) {
-            Ok(o) if o.ok() => o,
+        let list = match tool::system("lvs", LVS_ARGS, T) {
+            Ok(o) if o.ok() => o.stdout,
             Ok(o) => return s.failed.push(o.why("lvs")),
             Err(e) => return s.failed.push(e),
         };
-        for lv in lv_leftovers(&out.stdout) {
+        for lv in lv_leftovers(&list) {
             // Never SIGKILLed (lvremove may hold a device suspended).
-            match tool::system_term_only("lvremove", &["-y", &lv], T) {
-                Ok(o) if o.ok() => s.removed.push(format!("LVM snapshot {lv}")),
-                Ok(o) => s.failed.push(o.why(&format!("lvremove -y {lv}"))),
-                Err(e) => s.failed.push(e),
+            let ran = tool::system_term_only("lvremove", &["-y", &lv], T);
+            let command = format!("lvremove -y {lv}");
+            note(s, ran, &command, format!("LVM snapshot {lv}"));
+        }
+    }
+
+    /// A killed `bko-holt ro-mount`'s device-mapper snapshots, loop devices
+    /// and files (the sweep's, and a run's release before it removes its
+    /// LVs: such a throwaway holds the LV snapshot it replayed open).  In
+    /// that order, as each holds the next.
+    pub fn holt_snapshots(s: &mut Swept) {
+        dm_devices(s);
+        loop_devices(s);
+        cow_files(s);
+    }
+
+    fn dm_devices(s: &mut Swept) {
+        // autorewritten
+        if tool::which("dmsetup").is_none() {
+            return;
+        }
+        let info = match tool::system("dmsetup", DM_INFO_ARGS, T) {
+            Ok(o) if o.ok() => o.stdout,
+            // No device-mapper (no dm module loaded): nothing to sweep.
+            _ => return,
+        };
+        for name in stale_dm(&info, &alive) {
+            let is_snapshot = tool::system("dmsetup", &["table", &name], T)
+                .is_ok_and(|o| o.ok() && is_snapshot_table(&o.stdout));
+            if is_snapshot {
+                let ran = tool::system("dmsetup", &["remove", &name], T);
+                let command = format!("dmsetup remove {name}");
+                let what = format!("device-mapper snapshot {name} (a killed bko-holt ro-mount's)");
+                note(s, ran, &command, what);
             }
         }
     }
+
+    fn loop_devices(s: &mut Swept) {
+        // autorewritten
+        if tool::which("losetup").is_none() {
+            return;
+        }
+        // However it ended: the devices it did list are looked at.
+        let Ok(list) = tool::system("losetup", LOSETUP_ARGS, T) else {
+            return;
+        };
+        for dev in stale_loops(&list.stdout, &alive) {
+            let ran = tool::system("losetup", &["-d", &dev], T);
+            let command = format!("losetup -d {dev}");
+            let what = format!("loop device {dev} (a killed bko-holt ro-mount's)");
+            note(s, ran, &command, what);
+        }
+    }
+
+    fn cow_files(s: &mut Swept) {
+        // autorewritten
+        let Ok(dir) = std::fs::read_dir(HOLT_RUN_DIR) else {
+            return;
+        };
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stale = name
+                .strip_suffix(".cow")
+                .is_some_and(|name| is_stale(name, &alive));
+            if !stale || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let file = format!("{HOLT_RUN_DIR}/{name}");
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => s
+                    .removed
+                    .push(format!("{file} (a killed bko-holt ro-mount's)")),
+                Err(e) => s.failed.push(format!("{file}: {e}")),
+            }
+        }
+    }
+
+    /// Whether process PID is there.
+    fn alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_NOFOLLOW: i32 = 0o100_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o400_000;
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+    const O_DIRECTORY: i32 = 0o40_000;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_DIRECTORY: i32 = 0o200_000;
 
     /// Each btrfs file system the namespace has mounted, once: its
     /// top level mounted, its leftovers deleted, unmounted.
@@ -531,70 +620,6 @@ mod linux {
         drop(snaps);
         if std::fs::remove_dir(format!("{}/{BTRFS_DIR}", fd_path(&top_dir))).is_ok() {
             s.removed.push(format!("/{BTRFS_DIR} on {source}"));
-        }
-    }
-
-    /// Whether process PID is there.
-    fn alive(pid: u32) -> bool {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    /// A killed `bko-holt ro-mount`'s device-mapper snapshots, loop devices
-    /// and files (the sweep's, and a run's release before it removes its
-    /// LVs: such a throwaway holds the LV snapshot it replayed open).
-    pub fn holt_snapshots(s: &mut Swept) {
-        if tool::which("dmsetup").is_some() {
-            match tool::system("dmsetup", DM_INFO_ARGS, T) {
-                Ok(o) if o.ok() => {
-                    for name in stale_dm(&o.stdout, &alive) {
-                        let snapshot = tool::system("dmsetup", &["table", &name], T)
-                            .is_ok_and(|t| t.ok() && is_snapshot_table(&t.stdout));
-                        if !snapshot {
-                            continue;
-                        }
-                        match tool::system("dmsetup", &["remove", &name], T) {
-                            Ok(o) if o.ok() => s.removed.push(format!(
-                                "device-mapper snapshot {name} (a killed bko-holt ro-mount's)"
-                            )),
-                            Ok(o) => s.failed.push(o.why(&format!("dmsetup remove {name}"))),
-                            Err(e) => s.failed.push(e),
-                        }
-                    }
-                }
-                // No device-mapper (no dm module loaded): nothing to sweep.
-                Ok(_) | Err(_) => {}
-            }
-        }
-        if tool::which("losetup").is_some() {
-            if let Ok(o) = tool::system("losetup", LOSETUP_ARGS, T) {
-                for dev in stale_loops(&o.stdout, &alive) {
-                    match tool::system("losetup", &["-d", &dev], T) {
-                        Ok(o) if o.ok() => s
-                            .removed
-                            .push(format!("loop device {dev} (a killed bko-holt ro-mount's)")),
-                        Ok(o) => s.failed.push(o.why(&format!("losetup -d {dev}"))),
-                        Err(e) => s.failed.push(e),
-                    }
-                }
-            }
-        }
-        let Ok(dir) = std::fs::read_dir(HOLT_RUN_DIR) else {
-            return;
-        };
-        for e in dir.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let stale = name
-                .strip_suffix(".cow")
-                .and_then(holt_pid)
-                .is_some_and(|p| !alive(p));
-            if stale && e.file_type().is_ok_and(|t| t.is_file()) {
-                match std::fs::remove_file(e.path()) {
-                    Ok(()) => s.removed.push(format!(
-                        "{HOLT_RUN_DIR}/{name} (a killed bko-holt ro-mount's)"
-                    )),
-                    Err(x) => s.failed.push(format!("{HOLT_RUN_DIR}/{name}: {x}")),
-                }
-            }
         }
     }
 }

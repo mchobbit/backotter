@@ -73,8 +73,26 @@ fn ups(at: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// One line of the log's lists: what was mounted, where, and as which type.
-type Line<'a> = (&'a str, &'a str, &'a str);
+/// A mount, as either of the log's lists has it.
+#[derive(Clone, Copy, PartialEq)]
+struct Line<'a> {
+    source: &'a str,
+    /// Without a slash at the end, but for `/`.
+    at: &'a str,
+    kind: &'a str,
+}
+
+impl<'a> Line<'a> {
+    fn new(source: &'a str, target: &'a str, kind: &'a str) -> Self {
+        let at = trim(target);
+        Self { source, at, kind }
+    }
+
+    /// Whether it is the file system on the device NAME.
+    fn is_on(&self, work: &Work<'_>, name: &str) -> bool {
+        work.device(self.source).as_deref() == Some(name)
+    }
+}
 
 /// What the files were in that the backup has from a place, where that isn't what fstab has
 /// there.
@@ -90,8 +108,10 @@ pub(super) struct Top<'a> {
 impl Top<'_> {
     /// It, as the log has it, seen from the place AT.
     pub(super) fn shown(&self, at: &str) -> String {
+        // autorewritten
         let (source, kind) = (show(self.source.as_bytes()), show(self.kind.as_bytes()));
-        let what = if [self.kind, "none"].contains(&self.source) {
+        // Without a device the source is often the type once more, or `none`.
+        let what = if self.source == self.kind || self.source == "none" {
             kind
         } else {
             format!("{source} ({kind})")
@@ -108,66 +128,76 @@ impl Top<'_> {
 /// there instead of it.  `None` too where that one wasn't mounted at all and nothing else took
 /// its place, and where the log doesn't say for certain what was there.
 pub(super) fn on_top<'a>(work: &Work<'a>, name: &str, place: &str) -> Option<Top<'a>> {
-    let facts = work.facts;
+    // autorewritten
     let place = trim(place);
-    // What is mounted over `/` no program sees that runs already, though both lists have it.
+    // Both lists have what is mounted over `/`, but no program that runs already sees it.
     if place == "/" {
         return None;
     }
-    let is_own = |l: &Line<'_>| work.device(l.0).as_deref() == Some(name);
-    let mounts = facts.mounts.here().map_or(&[][..], |m| m);
-    let lines = mounts.iter();
+    let mounts = work.facts.mounts.here().into_iter().flatten();
+    let lines = mounts.clone();
     let lines: Vec<Line<'a>> = lines
-        .map(|m| (&*m.source, trim(&m.target), &*m.fstype))
+        .map(|m| Line::new(&m.source, &m.target, &m.fstype))
         .collect();
-    let over = lines.iter().any(|l| l.1 == place && is_own(l));
-    // `df` has numbers only of what can be seen.
-    let df = facts.df.here().into_iter().flatten();
-    let df: Vec<Line<'a>> = df
-        .map(|d| (&*d.device, trim(&d.target), &*d.kind))
-        .collect();
-    let there: Vec<_> = df.iter().filter(|l| l.1 == place).collect();
-    let own = there.iter().filter(|l| is_own(l)).count();
-    let top = match there.last() {
-        Some(l) if own == 0 => **l,
-        Some(_) if own == there.len() => return None,
-        None if facts.mounts.here().is_none() => above(work, &df, place)?,
-        last => {
-            let i = seen_at(facts, &lines, place)?;
-            let l = lines[i];
-            // The list doesn't say what is mounted at the first look.
-            let mut later = lines[i + 1..].iter().filter(|l| l.2 == "autofs");
-            if later.any(|a| is_below(place, a.1) && is_below(a.1, l.1)) {
-                return None;
-            }
-            if is_own(&l) && last.is_none() {
-                // `df` should have it then.  What that has instead can be missing here.
-                above(work, &df, place).filter(|l| !lines.contains(l))?
-            } else {
-                Some(l).filter(|l| l.1 == place || over || !by_fstab(work, l))?
-            }
-        }
-    };
-    let (source, by, kind) = top;
-    // Its options are only in the list of mounts.
-    let mut same = mounts
-        .iter()
-        .filter(|m| m.source == source && trim(&m.target) == by);
-    let options = same.next_back().map_or("", |m| &*m.options);
-    let known = !is_own(&top) && !another_name(source) && !shows(&top, options, place);
-    known.then_some(Top {
+    let top = topmost(work, name, place, &lines)?;
+    if top.is_on(work, name) || another_name(top.source) {
+        return None;
+    }
+    let over = lines.iter().any(|l| l.at == place && l.is_on(work, name));
+    // Fstab has this one further up too, and nothing of NAME's was hidden: then NAME's
+    // just wasn't mounted, and nothing else took its place.
+    if top.at != place && !over && by_fstab(work, &top) {
+        return None;
+    }
+    // `df` has no options.
+    let mut same = mounts.filter(|m| m.source == top.source && trim(&m.target) == top.at);
+    let options = same.next_back().map_or("", |m| &m.options);
+    let Line { source, at, kind } = top;
+    (!shows(&top, options, place)).then_some(Top {
         source,
         kind,
-        by,
+        by: at,
         over,
     })
 }
 
-/// Which of LINES, those of `mount`, was to be seen at PLACE or nearest above it, but for `/`.
-fn seen_at(facts: &Facts, lines: &[Line<'_>], place: &str) -> Option<usize> {
+/// The mount whose files were to be seen at PLACE, by LINES, those of `mount`, and by `df`.
+/// It can be the one of NAME itself.  `None` where nothing was there, and where the two don't
+/// say it for certain.
+fn topmost<'a>(work: &Work<'a>, name: &str, place: &str, lines: &[Line<'a>]) -> Option<Line<'a>> {
+    // autorewritten
+    let facts = work.facts;
+    let df = facts.df.here().into_iter().flatten();
+    let df: Vec<Line<'a>> = df
+        .map(|d| Line::new(&d.device, &d.target, &d.kind))
+        .collect();
+    // `df` comes first, as it has numbers only of what can be seen.
+    let there: Vec<&Line<'a>> = df.iter().filter(|l| l.at == place).collect();
+    if let Some(last) = there.last() {
+        let own = there.iter().filter(|l| l.is_on(work, name)).count();
+        if own == 0 || own == there.len() {
+            return Some(**last);
+        }
+        // An older `df` has what is hidden too: then the order in the other list decides.
+    } else if facts.mounts.here().is_none() {
+        return above(work, &df, place);
+    }
+
     let seen = visible(facts);
-    let last = |p| (0..lines.len()).rfind(|&i| seen[i] && lines[i].1 == p);
-    ups(place).find_map(last)
+    // Of those at one place only the last can be seen.
+    let seen_at = |p| (0..lines.len()).find(|&i| seen[i] && lines[i].at == p);
+    let i = ups(place).find_map(seen_at)?;
+    let top = lines[i];
+    // A later `autofs` between the two: the list doesn't say what the first look mounted.
+    let mut later = lines[i + 1..].iter().filter(|l| l.kind == "autofs");
+    if later.any(|l| is_below(place, l.at) && is_below(l.at, top.at)) {
+        return None;
+    }
+    if there.is_empty() && top.is_on(work, name) {
+        // `df` should have it then.  If it has another one instead, the list may lack that.
+        return above(work, &df, place).filter(|l| !lines.contains(l));
+    }
+    Some(top)
 }
 
 /// What was mounted above PLACE by DF, which has nothing there, if fstab hasn't got it.
@@ -178,20 +208,24 @@ fn above<'a>(work: &Work<'_>, df: &[Line<'a>], place: &str) -> Option<Line<'a>> 
     if own.options.split(',').any(|o| o == "x-systemd.automount") {
         return None;
     }
-    let up = ups(place).find_map(|p| df.iter().rfind(|l| l.1 == p));
-    up.filter(|l| !by_fstab(work, l)).copied()
+    let up = ups(place).find_map(|p| df.iter().rfind(|l| l.at == p))?;
+    (!by_fstab(work, up)).then_some(*up)
 }
 
 /// Whether fstab has L where that was mounted.
 fn by_fstab(work: &Work<'_>, l: &Line<'_>) -> bool {
-    let (source, at, kind) = *l;
-    let device = work.device(source);
-    if device.is_some() && work.at(at) == device.as_deref() {
+    // autorewritten
+    let device = work.device(l.source);
+    if device.is_some() && work.at(l.at) == device.as_deref() {
         return true;
     }
+    // What is on no device can have another source in fstab: there the type is enough.
+    let no_device = !l.source.starts_with("/dev/");
     let mut lines = work.facts.fstab.here().into_iter().flatten();
-    let same = |f: &str| f == kind && !source.starts_with("/dev/");
-    lines.any(|f| trim(&f.file) == at && (f.spec == source || same(&f.fstype)))
+    lines.any(|f| {
+        let same = f.spec == l.source || (no_device && f.fstype == l.kind);
+        same && trim(&f.file) == l.at
+    })
 }
 
 /// Whether SOURCE can be a name of any device: `mount` shows the one that the kernel or an
@@ -204,11 +238,12 @@ fn another_name(source: &str) -> bool {
 /// Whether L, mounted with OPTIONS, shows the files that are at PLACE below it, as an overlay
 /// or gocryptfs does it: then its source or its options name that, or something in it.
 fn shows(l: &Line<'_>, options: &str, place: &str) -> bool {
-    let (source, _, kind) = *l;
-    let words = source.split(':').chain(options.split([',', ':', '=']));
-    let mut dirs = words.filter(|w| w.starts_with('/'));
-    let other = source.starts_with("/dev/") || share(source, kind);
-    !other && dirs.any(|w| is_below(trim(w), place))
+    // A device has files of its own, and the paths of a share are another machine's.
+    if l.source.starts_with("/dev/") || share(l.source, l.kind) {
+        return false;
+    }
+    let mut words = l.source.split(':').chain(options.split([',', ':', '=']));
+    words.any(|w| w.starts_with('/') && is_below(w, place))
 }
 
 /// Where else the file system on NAME could be seen than at PLACE, with files in the backup.

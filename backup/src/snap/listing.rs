@@ -225,18 +225,31 @@ fn differences<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -
 }
 
 #[cfg(test)]
-#[allow(clippy::many_single_char_names, reason = "short-lived test values")]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
+    use bko_holt::testutil::TempDir;
+    use std::fs::{create_dir, create_dir_all, symlink_metadata, write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn set_mtime(p: &Path, secs: u64) {
-        let f = std::fs::File::open(p).unwrap();
-        f.set_times(
-            std::fs::FileTimes::new()
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
-        )
-        .unwrap();
+    fn set_mtime(at: &Path, time: SystemTime) {
+        std::fs::File::open(at).unwrap().set_modified(time).unwrap();
+    }
+
+    fn set_mode(at: &Path, mode: u32) {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn keys<V>(of: &BTreeMap<String, V>) -> String {
+        of.keys().map(String::as_str).collect::<Vec<_>>().join(" ")
+    }
+
+    fn strings(of: &[&str]) -> Vec<String> {
+        of.iter().map(ToString::to_string).collect()
+    }
+
+    fn path(bytes: &[u8]) -> PathBuf {
+        PathBuf::from(OsString::from_vec(bytes.to_vec()))
     }
 
     /// Names that differ only in a byte that isn't UTF-8 stay apart: a
@@ -244,109 +257,297 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn names_that_arent_utf8() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
-        let t = bko_holt::testutil::TempDir::new("bkob-latin1");
-        let r = t.path();
-        for d in [&b"caf\xe9"[..], b"caf\xe8", b"a b"] {
-            std::fs::create_dir(r.join(OsStr::from_bytes(d))).unwrap();
+        // autorewritten
+        let tmp = TempDir::new("bkob-latin1");
+        let root = tmp.path();
+        for dir in [&b"caf\xe9"[..], b"caf\xe8", b"a b"] {
+            create_dir(root.join(path(dir))).unwrap();
         }
-        let line = |at: &[u8]| {
-            let r = r.as_os_str().as_bytes();
-            [b"36 1 0:9 / ", r, b"/", at, b" rw - ext4 /dev/sdb1 rw\n"].concat()
+        let top = root.as_os_str().as_encoded_bytes();
+        let line = |at: &[u8]| [b"36 1 0:9 / ", top, b"/", at, b" rw - ext4 /dev/b rw\n"].concat();
+        let mounts = mount_points(&[line(b"caf\xe9"), line(b"a\\040b")].concat()).collect();
+        let dirs = list_in(root, LISTING_MAX, &mounts).unwrap();
+        assert_eq!(keys(&dirs.entries), r#""caf\xE8" ."#);
+        // What is under such a folder too, and a name that is UTF-8.
+        for file in [&b"\xe9"[..], b"\xe8", b"caf\xe8/x", b"\xc3\xa9"] {
+            write(root.join(path(file)), file).unwrap();
+        }
+        let all = list_in(root, LISTING_MAX, &mounts).unwrap();
+        let want = r#""\xE8" "\xE9" "caf\xE8" "caf\xE8"/x . é"#;
+        assert_eq!(keys(&all.entries), want);
+        // `package_marks` has U+FFFD for such a byte.
+        write(root.join(path(b"a b/\xe9")), b"").unwrap();
+        let marks = package_marks(root, &strings(&["a b"]));
+        assert_eq!(keys(&marks), "a b a b/\u{fffd}");
+    }
+
+    /// A name that reads like another's quoted form shares its key, but
+    /// both are met: the marks are those of the one met last, and the second
+    /// is one too many for a full listing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_collide() {
+        // autorewritten
+        let tmp = TempDir::new("bkob-collide");
+        let [raw, quoted] = [&b"\xe9"[..], br#""\xE9""#].map(|dir| tmp.path().join(path(dir)));
+        let inside = BTreeSet::from([raw.join("one"), quoted.join("two")]);
+        for dir in &inside {
+            create_dir_all(dir).unwrap();
+        }
+        set_mode(&quoted, 0o700);
+        assert!(list_in(tmp.path(), 3, &inside).is_ok());
+        assert!(list_in(tmp.path(), 2, &inside).is_err());
+        let all = list_in(tmp.path(), LISTING_MAX, &BTreeSet::new()).unwrap();
+        assert_eq!(keys(&all.entries), r#""\xE9" "\xE9"/one "\xE9"/two ."#);
+        let last = std::fs::read_dir(tmp.path()).unwrap().last();
+        let last = last.unwrap().unwrap().metadata().unwrap();
+        assert_eq!(all.entries[r#""\xE9""#], Marks::of(&last));
+    }
+
+    /// The second line is a bind mount's: its fourth field is a folder.
+    #[test]
+    fn mount_points_of_mountinfo() {
+        let info = b"1 0 8:1 / / rw shared:1 master:2 - ext4 /dev/sda1 rw\n\
+            2 1 0:5 /sub /a\\040b\\011c\\134d rw - tmpfs  rw\n\
+            not a whole line\n\
+            3 1 0:6 / /\xe9\xff\xc3\xa9 rw - xfs /dev/sdb rw\n";
+        let want = [&b"/"[..], b"/a b\tc\\d", b"/\xe9\xff\xc3\xa9"].map(path);
+        assert_eq!(mount_points(info).collect::<Vec<_>>(), want);
+    }
+
+    /// `list` leaves out this thread's mount points, deep ones too, also under
+    /// a root that is one (/dev); in /sys/fs only root can read one of them.
+    /// Another device not among MOUNTS is listed and entered, like a subvolume.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounts_of_this_machine() {
+        // autorewritten
+        let info = std::fs::read("/proc/thread-self/mountinfo").unwrap();
+        for root in ["/sys/fs", "/proc/sys", "/dev"] {
+            // What was met: an error (no /sys, an entry gone) begins with it.
+            let met: Vec<String> = match list(Path::new(root), LISTING_MAX) {
+                Ok(all) => all.entries.keys().map(|k| format!("{root}/{k}")).collect(),
+                Err(e) => vec![e.replace(": ", "/")],
+            };
+            assert!(!met.is_empty(), "{root}");
+            for at in mount_points(&info).filter(|at| at != root && at.starts_with(root)) {
+                assert!(!met.iter().any(|m| Path::new(m).starts_with(&at)), "{at:?}");
+            }
+        }
+        // An automount alone is left be: reading it would mount.
+        let is_misc = |line: &str| {
+            line.contains(" /proc/sys/fs/binfmt_misc ") && line.contains(" - binfmt_misc ")
         };
-        let info = [line(b"caf\xe9"), line(b"a\\040b")].concat();
-        let mounts: BTreeSet<PathBuf> = mount_points(&info).collect();
-        let a = list_in(r, LISTING_MAX, &mounts).unwrap();
-        assert_eq!(a.entries.len(), 2, "{:?}", a.entries.keys());
-        for f in [&b"\xe9"[..], b"\xe8"] {
-            std::fs::write(r.join(OsStr::from_bytes(f)), f).unwrap();
+        if String::from_utf8_lossy(&info).lines().any(is_misc) {
+            let all = list_in(Path::new("/proc/sys/fs"), LISTING_MAX, &BTreeSet::new());
+            assert!(all.unwrap().entries.contains_key("binfmt_misc/status"));
         }
-        let b = list_in(r, LISTING_MAX, &mounts).unwrap();
-        assert_eq!(b.entries.len(), 4, "{:?}", b.entries.keys());
+    }
+
+    #[test]
+    fn marks() {
+        // autorewritten
+        let tmp = TempDir::new("bkob-marks");
+        let file = tmp.path().join("f");
+        // Over 4 GiB, all of it a hole, and from before 1970.
+        let made = std::fs::File::create(&file);
+        made.unwrap().set_len(0x1_0000_0003).unwrap();
+        set_mtime(&file, UNIX_EPOCH - Duration::new(1, 999_993_000));
+        set_mode(&file, 0o4750);
+        let mut meta = symlink_metadata(&file).unwrap();
+        // Until the ctime's nanoseconds, too, begin with a zero.
+        while meta.ctime_nsec() >= 100_000_000 {
+            std::thread::sleep(Duration::from_millis(5));
+            set_mode(&file, 0o4750);
+            meta = symlink_metadata(&file).unwrap();
+        }
+        let (secs, nanos) = (meta.ctime(), meta.ctime_nsec());
+        let marks = Marks::of(&meta);
+        assert_eq!((marks.mode, marks.size), (0o104_750, 0x1_0000_0003));
+        assert_eq!((marks.mtime, marks.ctime), ((-2, 7000), (secs, nanos)));
+        // The same as a package database's line.
+        let line = &package_marks(tmp.path(), &strings(&["f"]))["f"];
+        let want = format!("104750 4294967299 -2.000007000 {secs}.{nanos:09}");
+        assert_eq!(*line, want);
     }
 
     #[test]
     fn listings() {
-        let t = bko_holt::testutil::TempDir::new("bkob-listing");
-        let r = t.path();
-        std::fs::create_dir_all(r.join("EFI/BOOT")).unwrap();
-        std::fs::write(r.join("EFI/BOOT/BOOTX64.EFI"), b"x").unwrap();
-        std::os::unix::fs::symlink("EFI", r.join("link")).unwrap();
-        let a = list(r, LISTING_MAX).unwrap();
-        assert_eq!(
-            a.entries.keys().collect::<Vec<_>>(),
-            [".", "EFI", "EFI/BOOT", "EFI/BOOT/BOOTX64.EFI", "link"]
-        );
-        assert_eq!(list(r, LISTING_MAX).unwrap(), a);
-        assert!(changes(&a, &a).is_empty());
-        // A kernel installed: a new file, its folder's times.
-        std::fs::write(r.join("EFI/BOOT/new"), b"y").unwrap();
-        let b = list(r, LISTING_MAX).unwrap();
-        let c = changes(&a, &b);
-        assert!(c.contains(&"EFI/BOOT changed".to_string()), "{c:?}");
-        assert!(c.contains(&"EFI/BOOT/new was made".to_string()), "{c:?}");
-        // A file rewritten in place, same size: its mtime.
-        let f = r.join("EFI/BOOT/BOOTX64.EFI");
-        set_mtime(&f, 1_000_000);
-        let c2 = list(r, LISTING_MAX).unwrap();
-        assert!(changes(&b, &c2).contains(&"EFI/BOOT/BOOTX64.EFI changed".to_string()));
-        std::fs::remove_file(r.join("EFI/BOOT/new")).unwrap();
-        let d = list(r, LISTING_MAX).unwrap();
-        assert!(changes(&c2, &d).contains(&"EFI/BOOT/new went away".to_string()));
-        // A mount point under it is left out (a subvolume, on its own
-        // device but no mount point, would be in).
-        let mut m = BTreeSet::new();
-        m.insert(r.join("EFI/BOOT"));
-        let x = list_in(r, LISTING_MAX, &m).unwrap();
-        assert_eq!(x.entries.keys().collect::<Vec<_>>(), [".", "EFI", "link"]);
-        // Too many entries: not listed.
-        assert!(list(r, 2).unwrap_err().contains("more than 2"));
-        assert!(list(&r.join("link"), 10).is_err());
-        // Many differences: capped.
-        for i in 0..15 {
-            std::fs::write(r.join(format!("f{i}")), b"").unwrap();
+        // autorewritten
+        let tmp = TempDir::new("bkob-listing");
+        let root = tmp.path();
+        create_dir_all(root.join("EFI/BOOT")).unwrap();
+        create_dir(root.join("grub")).unwrap();
+        write(root.join("EFI/BOOT/BOOTX64.EFI"), b"x").unwrap();
+        write(root.join(".hidden"), b"").unwrap();
+        symlink("EFI", root.join("link")).unwrap();
+        symlink("nowhere", root.join("grub/BOOT")).unwrap();
+        set_mtime(&root.join("EFI/BOOT"), UNIX_EPOCH);
+        let first = list(root, LISTING_MAX).unwrap();
+        let all = ". .hidden EFI EFI/BOOT EFI/BOOT/BOOTX64.EFI grub grub/BOOT link";
+        assert_eq!(keys(&first.entries), all);
+        for (key, marks) in &first.entries {
+            let meta = symlink_metadata(root.join(key)).unwrap();
+            assert_eq!(*marks, Marks::of(&meta), "{key}");
         }
-        let e = list(r, LISTING_MAX).unwrap();
-        let c = changes(&d, &e);
-        assert_eq!(c.len(), SAID_MAX + 1);
-        assert!(c[SAID_MAX].starts_with("and "), "{c:?}");
+        assert_eq!(list(root, LISTING_MAX).unwrap(), first);
+        // A file rewritten in place, same size: its mtime.
+        set_mtime(&root.join("EFI/BOOT/BOOTX64.EFI"), UNIX_EPOCH);
+        let touched = list(root, LISTING_MAX).unwrap();
+        assert_eq!(changes(&first, &touched), ["EFI/BOOT/BOOTX64.EFI changed"]);
+        // A kernel installed: a new file, its folder's times.
+        write(root.join("EFI/BOOT/new"), b"y").unwrap();
+        let new = list(root, LISTING_MAX).unwrap();
+        let said = changes(&touched, &new).join(", ");
+        assert_eq!(said, "EFI/BOOT changed, EFI/BOOT/new was made");
+        let said = changes(&new, &touched).join(", ");
+        assert_eq!(said, "EFI/BOOT changed, EFI/BOOT/new went away");
+        // A mount point under it is left out, a file's too, and doesn't count
+        // (a subvolume would be in); the root is listed, one itself.
+        let mounts = BTreeSet::from(["", "EFI/BOOT", "link"].map(|at| root.join(at)));
+        let rest = list_in(root, 5, &mounts).unwrap();
+        assert_eq!(keys(&rest.entries), ". .hidden EFI grub grub/BOOT");
+        let rest = list_in(&root.join("EFI"), 1, &mounts).unwrap();
+        assert_eq!(keys(&rest.entries), ".");
+        // Too many entries: not listed.
+        let many = |max| format!("{} has more than {max} entries: not listed", root.display());
+        assert_eq!(list(root, 9).unwrap(), new);
+        assert_eq!(list(root, 8).unwrap_err(), many(8));
+        assert_eq!(list(root, 0).unwrap_err(), many(0));
+    }
+
+    #[test]
+    fn what_cant_be_listed() {
+        // autorewritten
+        let tmp = TempDir::new("bkob-unlisted");
+        let root = tmp.path();
+        let text = |at: &Path, e: std::io::Error| format!("{}: {e}", at.display());
+        let none = root.join("none");
+        let want = text(&none, symlink_metadata(&none).unwrap_err());
+        assert_eq!(list(&none, 10).unwrap_err(), want);
+        write(root.join("file"), b"").unwrap();
+        symlink(".", root.join("link")).unwrap();
+        for at in [root.join("file"), root.join("link")] {
+            let want = format!("{} isn't a directory", at.display());
+            assert_eq!(list(&at, 10).unwrap_err(), want);
+        }
+        // What only root can read, or look at: a mount point is looked at too.
+        let (shut, inside) = (root.join("shut"), root.join("shut/f"));
+        create_dir(&shut).unwrap();
+        write(&inside, b"").unwrap();
+        let mounts = BTreeSet::from([inside.clone()]);
+        for mode in [0o000, 0o444] {
+            set_mode(&shut, mode);
+            let read = std::fs::read_dir(&shut).map_err(|e| text(&shut, e));
+            let want = read.and_then(|_| symlink_metadata(&inside).map_err(|e| text(&inside, e)));
+            let got = list_in(root, 10, &mounts);
+            let marks = package_marks(root, &strings(&["shut"]));
+            set_mode(&shut, 0o755);
+            assert_eq!(marks.len(), 1 + usize::from(want.is_ok()));
+            assert_eq!(got.map(drop), want.map(drop));
+        }
+    }
+
+    /// Marks that differ from those of 0 in their Nth field only.
+    fn marks_no(n: usize) -> Marks {
+        let field = |i| i64::from(i != n);
+        Marks {
+            mode: u32::from(n != 1),
+            size: u64::from(n != 2),
+            mtime: (field(3), field(4)),
+            ctime: (field(5), field(6)),
+        }
+    }
+
+    /// NAMES, each with the mark of its number.
+    fn named<V>(names: &[(&str, usize)], mark: impl Fn(usize) -> V) -> BTreeMap<String, V> {
+        let marked = names.iter().map(|(name, n)| (name.to_string(), mark(*n)));
+        marked.collect()
+    }
+
+    /// `changes` and `moved` of the same names, each with its `marks_no`.
+    fn said(a: &[(&str, usize)], b: &[(&str, usize)]) -> String {
+        let [old, new] = [a, b].map(|names| Listing {
+            entries: named(names, marks_no),
+        });
+        let [a, b] = [a, b].map(|names| named(names, |n| n.to_string()));
+        let said = changes(&old, &new);
+        assert_eq!(moved(&a, &b), said);
+        said.join(", ")
+    }
+
+    /// By name, what was made last, and at most ten.
+    #[test]
+    fn differences_said() {
+        // autorewritten
+        for n in 1..=6 {
+            assert_eq!(said(&[("f", 0)], &[("f", n)]), "f changed");
+        }
+        let a = [("b", 1), ("c", 1), ("d", 1), ("e", 1)];
+        let b = [("a", 1), ("c", 2), ("d", 1), ("f", 1)];
+        let want = "b went away, c changed, e went away, a was made, f was made";
+        assert_eq!(said(&a, &b), want);
+        assert_eq!(said(&a, &a), "");
+        let new = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "91"].map(|k| (k, 1));
+        let ten = "0 was made, 1 was made, 2 was made, 3 was made, 4 was made, \
+            5 was made, 6 was made, 7 was made, 8 was made, 9 was made";
+        assert_eq!(said(&[], &new[..10]), ten);
+        assert_eq!(said(&[], &new), format!("{ten}, and 1 more"));
+        let gone = ten.replace("was made", "went away");
+        assert_eq!(said(&new, &a), format!("{gone}, and 5 more"));
+        assert_eq!((SAID_MAX, LISTING_MAX), (10, 100_000));
     }
 
     #[test]
     fn package_databases() {
-        let t = bko_holt::testutil::TempDir::new("bkob-pkgdb");
-        let r = t.path();
-        std::fs::create_dir_all(r.join("var/lib/dpkg")).unwrap();
-        std::fs::write(r.join("var/lib/dpkg/status"), b"Package: a\n").unwrap();
-        std::fs::create_dir_all(r.join("var/lib/pacman/local/a-1")).unwrap();
-        let paths: Vec<String> = PACKAGE_DBS.iter().map(|s| (*s).to_string()).collect();
-        let a = package_marks(r, &paths);
-        assert_eq!(
-            a.keys().collect::<Vec<_>>(),
-            [
-                "/var/lib/dpkg/status",
-                "/var/lib/pacman/local",
-                "/var/lib/pacman/local/a-1"
-            ]
-        );
-        assert!(moved(&a, &package_marks(r, &paths)).is_empty());
+        // autorewritten
+        let tmp = TempDir::new("bkob-pkgdb");
+        let root = tmp.path();
+        let paths = strings(PACKAGE_DBS);
+        assert!(package_marks(root, &paths).is_empty());
+        let dirs = "lib/apk/db usr/lib/sysimage/rpm var/cache/edb var/db/xbps var/lib/dpkg \
+            var/lib/rpm var/lib/eopkg/info var/lib/pacman/local/a-1/in var/lib/pkgtools/packages";
+        for dir in dirs.split(' ') {
+            create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in "lib/apk/db/installed var/cache/edb/counter var/lib/dpkg/status".split(' ') {
+            write(root.join(file), b"Package: a\n").unwrap();
+        }
+        let old = package_marks(root, &paths);
+        let want = "/lib/apk/db/installed /usr/lib/sysimage/rpm /var/cache/edb/counter \
+            /var/db/xbps /var/lib/dpkg/status /var/lib/eopkg/info /var/lib/pacman/local \
+            /var/lib/pacman/local/a-1 /var/lib/pkgtools/packages /var/lib/rpm";
+        assert_eq!(keys(&old), want);
+        assert!(moved(&old, &package_marks(root, &paths)).is_empty());
         // An upgrade: the status file rewritten, a package folder replaced.
-        std::fs::write(r.join("var/lib/dpkg/status"), b"Package: a\nVersion: 2\n").unwrap();
-        std::fs::remove_dir(r.join("var/lib/pacman/local/a-1")).unwrap();
-        std::fs::create_dir(r.join("var/lib/pacman/local/a-2")).unwrap();
-        let m = moved(&a, &package_marks(r, &paths));
-        assert!(
-            m.contains(&"/var/lib/dpkg/status changed".to_string()),
-            "{m:?}"
-        );
-        assert!(
-            m.contains(&"/var/lib/pacman/local/a-1 went away".to_string()),
-            "{m:?}"
-        );
-        assert!(
-            m.contains(&"/var/lib/pacman/local/a-2 was made".to_string()),
-            "{m:?}"
-        );
+        let status = root.join("var/lib/dpkg/status");
+        write(status, b"Package: a\nVersion: 2\n").unwrap();
+        let local = root.join("var/lib/pacman/local");
+        std::fs::rename(local.join("a-1"), local.join("a-2")).unwrap();
+        set_mtime(&local, UNIX_EPOCH);
+        let want = "/var/lib/dpkg/status changed, /var/lib/pacman/local changed, \
+            /var/lib/pacman/local/a-1 went away, /var/lib/pacman/local/a-2 was made";
+        let new = package_marks(root, &paths);
+        assert_eq!(moved(&old, &new).join(", "), want);
+    }
+
+    /// The keys are PATHS as given; no link is followed, a path's or an
+    /// entry's, but one with a slash after it is the folder it points to.
+    #[test]
+    fn package_paths() {
+        // autorewritten
+        let tmp = TempDir::new("bkob-pkgpath");
+        let root = tmp.path();
+        create_dir_all(root.join("db/sub")).unwrap();
+        symlink("sub", root.join("db/ln")).unwrap();
+        symlink("db", root.join("link")).unwrap();
+        let marks = package_marks(root, &strings(&["//db", "none", "link", "db", "link/"]));
+        let want = "//db //db/ln //db/sub db db/ln db/sub link link/ link//ln link//sub";
+        assert_eq!(keys(&marks), want);
+        for key in ["link", "db/ln"] {
+            let meta = symlink_metadata(root.join(key)).unwrap();
+            let want = format!("{:o} {} ", meta.mode(), meta.size());
+            assert!(marks[key].starts_with(&want), "{key}: {}", marks[key]);
+        }
     }
 }

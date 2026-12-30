@@ -368,23 +368,26 @@ fn for_scripts(m: &Manifest) -> String {
     out
 }
 
-/// P's folder, one that only root can change, and P's name in it.  The
-/// folder must be named by its real path, which is the one `closed_dir`
+/// The real path of P's folder, one that only root can change, and P's name
+/// in it.  P must name the folder by that path, the one that `closed_dir`
 /// checks: whoever owns a link on the way could turn it elsewhere after the
-/// check.  CODE: when there is no such folder.
+/// check.  CODE is for a P that names no file, or whose folder isn't there.
 fn place<'a>(p: &'a Path, code: &'static str) -> Result<(PathBuf, &'a str), Stop> {
-    let none = |e: &dyn std::fmt::Display| failed(code, format!("{}: {e}", p.display()));
+    // autorewritten
+    let bad = |why: &dyn std::fmt::Display| failed(code, format!("{}: {why}", p.display()));
     let name = p
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| none(&"not a file's name"))?;
+        .ok_or_else(|| bad(&"not a file's name"))?;
     let dir = match p.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    std::fs::metadata(dir).map_err(|e| none(&e))?;
+    // (For CODE: `closed_dir`'s own error would become `not_closed`.)
+    std::fs::metadata(dir).map_err(|e| bad(&e))?;
     let real = closed_dir(dir).map_err(|e| not_closed(&e))?;
-    if std::path::absolute(dir).map_err(|e| none(&e))? != real {
+    // (A "." or a doubled slash makes no difference here; a link or ".." does.)
+    if std::path::absolute(dir).map_err(|e| bad(&e))? != real {
         return Err(refused(
             "not_closed",
             format!(
@@ -397,6 +400,20 @@ fn place<'a>(p: &'a Path, code: &'static str) -> Result<(PathBuf, &'a str), Stop
     Ok((real, name))
 }
 
+/// The plain file NAME in DIR, which others can't change, and its size.  CODE
+/// is for one that isn't there.
+fn opened(dir: &Path, name: &str, code: &'static str) -> Result<(File, u64), Stop> {
+    let p = dir.join(name);
+    let bad = |e: std::io::Error| failed(code, format!("{}: {e}", p.display()));
+    // (For CODE, as in `place`.  A link is there, even one to nothing: `open_closed` refuses it.)
+    std::fs::symlink_metadata(&p).map_err(bad)?;
+    let file = open_closed(dir, name).map_err(|e| not_closed(&e))?;
+    let size = file.metadata().map_err(bad)?.len();
+    Ok((file, size))
+}
+
+/// WHY a file or a folder can't be trusted to stay as it is, and what to do
+/// about it.
 fn not_closed(why: &str) -> Stop {
     refused(
         "not_closed",
@@ -406,32 +423,25 @@ fn not_closed(why: &str) -> Stop {
     )
 }
 
-/// The plain file NAME in DIR, closed to others, and its size.  CODE: when
-/// it isn't there.
-fn opened(dir: &Path, name: &str, code: &'static str) -> Result<(File, u64), Stop> {
-    let p = dir.join(name);
-    let none = |e: std::io::Error| failed(code, format!("{}: {e}", p.display()));
-    std::fs::symlink_metadata(&p).map_err(none)?;
-    let file = open_closed(dir, name).map_err(|e| not_closed(&e))?;
-    let size = file.metadata().map_err(none)?.len();
-    Ok((file, size))
-}
-
-/// The list or its signature, NAME in DIR, read whole: at most MAX bytes.
+/// The bytes of the list or of its signature, NAME in DIR: at most MAX.
 fn small(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, Stop> {
+    // autorewritten
     let (file, size) = opened(dir, name, "bad_manifest")?;
     let bad = |why: String| {
         let p = dir.join(name);
         failed("bad_manifest", format!("{}: {why}", p.display()))
     };
-    let mut bytes = Vec::new();
-    if size <= max {
-        file.take(max + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| bad(e.to_string()))?;
+    let too_long = || bad(format!("over {max} bytes: not a release's"));
+    if size > max {
+        return Err(too_long());
     }
-    if size > max || bytes.len() as u64 > max {
-        return Err(bad(format!("over {max} bytes: not a release's")));
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| bad(e.to_string()))?;
+    // It may have grown since.
+    if bytes.len() as u64 > max {
+        return Err(too_long());
     }
     Ok(bytes)
 }

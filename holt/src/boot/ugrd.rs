@@ -6,12 +6,13 @@
 //! Each container is written in crypttab's shape (`name`, `device`,
 //! `key_file`, `options`), so load finds it where it finds crypttab's
 //! (`Layout::crypttab_entry`): made with a temporary key, then the
-//! restored key file's keyslot.  A key file ugrd doesn't put in the image
-//! (`include_key` not true), one of a `key_type` (gpg, a command's; the
-//! container's own or the top-level `cryptsetup_key_type`) or a detached
-//! header (`header_file`) isn't a file whose bytes make a
-//! keyslot: its `key_file` gets a `:ugrd-...` suffix, which no restorable
-//! path has, and load asks for --key-file as for crypttab's `path:device`.
+//! restored key file's keyslot.  Some key files' bytes make no keyslot of
+//! the container: one that ugrd doesn't put in the image (`include_key` not
+//! true), one of a `key_type` (gpg, a command's; the container's own or the
+//! top-level `cryptsetup_key_type`), and that of a container with a detached
+//! header (`header_file`).  Such a `key_file` gets a `:ugrd-...` suffix,
+//! which no restorable path has, and load asks for --key-file as for
+//! crypttab's `path:device`.
 
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
@@ -20,60 +21,75 @@ use crate::sys::Sys;
 /// `ugrd` read.
 pub(crate) const UGRD_CONFIG: &str = "/etc/ugrd/config.toml";
 
+/// TEXT up to its first `#`, trimmed.  A `#` in quotes counts too, so the
+/// one-line array `["a#b"]` is taken for one that goes on in the next lines.
+fn before_comment(text: &str) -> &str {
+    let before = text.split_once('#').map_or(text, |(before, _)| before);
+    before.trim()
+}
+
 /// A TOML value as this reader keeps it: a string's contents, or a bare
 /// value (true, false, a number) as written.  None for what it doesn't
-/// read (arrays, inline tables, multi-line strings).
-fn toml_value(v: &str) -> Option<String> {
-    let v = v.trim();
-    let q = v.chars().next()?;
-    if q == '"' || q == '\'' {
-        if v.starts_with("\"\"\"") || v.starts_with("'''") {
-            return None;
+/// read (arrays, inline tables, multi-line strings, other escapes than `\"`,
+/// `\\`, `\t` and `\n`).
+fn toml_value(text: &str) -> Option<String> {
+    // autorewritten
+    let text = text.trim();
+    match text.chars().next()? {
+        quote @ ('"' | '\'') => toml_string(&text[1..], quote),
+        '[' | '{' => None,
+        _ => {
+            let bare = before_comment(text);
+            let one_word = !bare.is_empty() && !bare.contains(char::is_whitespace);
+            one_word.then(|| bare.to_string())
         }
-        let mut out = String::new();
-        let mut chars = v[1..].chars();
-        loop {
-            match chars.next()? {
-                c if c == q => break,
-                '\\' if q == '"' => match chars.next()? {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    't' => out.push('\t'),
-                    'n' => out.push('\n'),
-                    _ => return None,
-                },
-                c => out.push(c),
-            }
-        }
-        let rest = chars.as_str().trim();
-        return (rest.is_empty() || rest.starts_with('#')).then_some(out);
     }
-    let bare = v.split('#').next().unwrap_or("").trim();
-    (!bare.is_empty() && !bare.starts_with(['[', '{']) && !bare.contains(char::is_whitespace))
-        .then(|| bare.to_string())
+}
+
+/// The contents of the string whose opening QUOTE stands before TEXT.  Only
+/// a comment may follow the closing one: that rules out a multi-line string
+/// (`"""`) too, an empty one with more after it.
+fn toml_string(text: &str, quote: char) -> Option<String> {
+    // autorewritten
+    let mut contents = String::new();
+    let mut chars = text.chars();
+    loop {
+        let c = match chars.next()? {
+            c if c == quote => break,
+            // (A '...' string has no escapes.)
+            '\\' if quote == '"' => match chars.next()? {
+                c @ ('"' | '\\') => c,
+                't' => '\t',
+                'n' => '\n',
+                _ => return None,
+            },
+            c => c,
+        };
+        contents.push(c);
+    }
+    let after = before_comment(chars.as_str());
+    after.is_empty().then_some(contents)
 }
 
 /// A dotted TOML key's parts, quotes taken off (`cryptsetup."my root"`).
-fn key_parts(k: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for p in k.split('.') {
-        let p = p.trim();
-        let p = p
-            .strip_prefix('"')
-            .and_then(|x| x.strip_suffix('"'))
-            .or_else(|| p.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-            .unwrap_or(p);
-        if p.is_empty() {
-            return None;
-        }
-        out.push(p.to_string());
-    }
-    Some(out)
+/// None when one is empty.  A dot in quotes parts it too: a container with
+/// one in its name has a part too many, so its settings are unread.
+fn key_parts(key: &str) -> Option<Vec<&str>> {
+    let parts = key.split('.').map(str::trim).map(|part| {
+        let within = |quote: char| part.strip_prefix(quote)?.strip_suffix(quote);
+        let name = within('"').or_else(|| within('\'')).unwrap_or(part);
+        (!name.is_empty()).then_some(name)
+    });
+    parts.collect()
 }
 
 /// What `parse_cryptsetup` reads: the containers' settings by name, the
 /// lines it couldn't read, and the top-level `cryptsetup_key_type`.
-pub(crate) type Cryptsetup = (Vec<(String, Vec<(String, String)>)>, Vec<String>, Option<String>);
+pub(crate) type Cryptsetup = (
+    Vec<(String, Vec<(String, String)>)>,
+    Vec<String>,
+    Option<String>,
+);
 
 /// config.toml's `cryptsetup.NAME.KEY = VALUE` settings, by NAME in the
 /// order first seen, the lines under `cryptsetup` this reader couldn't
@@ -82,78 +98,64 @@ pub(crate) type Cryptsetup = (Vec<(String, Vec<(String, String)>)>, Vec<String>,
 /// `config.get("key_type", self.get("cryptsetup_key_type"))`).  Other
 /// settings are ugrd's business: the restored file is the one ugrd reads.
 pub(crate) fn parse_cryptsetup(text: &str) -> Cryptsetup {
-    let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    // autorewritten
+    let mut containers: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut unread = Vec::new();
     let mut default_key_type = None;
-    let mut table: Vec<String> = Vec::new();
-    // A multi-line array's lines until its `]`: none of them is a key.
-    let mut in_array = false;
-    for line in text.lines() {
-        let l = line.trim();
-        if in_array {
-            if l.starts_with(']') || l.split('#').next().unwrap_or("").trim_end().ends_with(']') {
-                in_array = false;
+    // The table the line is in, as its name's parts: [] at the top level,
+    // None under an array of tables ([[NAME]]) or a header this reader can't
+    // split.  Nothing there is taken for a container's.
+    let mut table = Some(Vec::new());
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            table = before_comment(header)
+                .strip_suffix(']')
+                .filter(|name| !name.starts_with('['))
+                .and_then(key_parts);
+            if table.is_none() && line.contains("cryptsetup") {
+                unread.push(line.to_string());
             }
             continue;
         }
-        if l.is_empty() || l.starts_with('#') {
+        let Some((key, value)) = line.split_once('=') else {
+            if matches!(table.as_deref(), Some(["cryptsetup", ..])) {
+                unread.push(line.to_string());
+            }
             continue;
+        };
+        // An array over several lines: `find` moves past them, to the first
+        // that starts or ends with `]`, so none is taken for a setting.
+        let start = before_comment(value);
+        if start.starts_with('[') && !start.ends_with(']') {
+            lines.find(|l| l.starts_with(']') || before_comment(l).ends_with(']'));
         }
-        if let Some(h) = l.strip_prefix('[') {
-            let h = h.split('#').next().unwrap_or("").trim();
-            table = h
-                .strip_suffix(']')
-                .filter(|h| !h.starts_with('['))
-                .and_then(key_parts)
-                .unwrap_or_default();
-            if table.is_empty() {
-                // An array of tables, or a header this reader can't split.
-                table = vec![String::new()];
-                if l.contains("cryptsetup") {
-                    unread.push(l.to_string());
+        let (Some(table), Some(key)) = (&table, key_parts(key)) else {
+            continue;
+        };
+        let path = [&table[..], &key[..]].concat();
+        match (&path[..], toml_value(value)) {
+            (&["cryptsetup", name, setting], Some(value)) => {
+                let setting = (setting.to_string(), value);
+                match containers.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, settings)) => settings.push(setting),
+                    None => containers.push((name.to_string(), vec![setting])),
                 }
             }
-            continue;
-        }
-        let Some((k, v)) = l.split_once('=') else {
-            if table.first().map(String::as_str) == Some("cryptsetup") {
-                unread.push(l.to_string());
+            (["cryptsetup", ..], _) => unread.push(line.to_string()),
+            (["cryptsetup_key_type"], value) => {
+                if value.is_none() {
+                    unread.push(line.to_string());
+                }
+                default_key_type = value;
             }
-            continue;
-        };
-        let vt = v.trim();
-        if vt.starts_with('[') && !vt.split('#').next().unwrap_or("").trim_end().ends_with(']') {
-            in_array = true;
-        }
-        let Some(kp) = key_parts(k) else {
-            continue;
-        };
-        let full: Vec<String> = table.iter().cloned().chain(kp).collect();
-        if full == ["cryptsetup_key_type"] {
-            default_key_type = toml_value(v);
-            if default_key_type.is_none() {
-                unread.push(l.to_string());
-            }
-            continue;
-        }
-        if full.first().map(String::as_str) != Some("cryptsetup") {
-            continue;
-        }
-        match (full.len(), toml_value(v)) {
-            (3, Some(val)) => {
-                let i = match out.iter().position(|(n, _)| *n == full[1]) {
-                    Some(i) => i,
-                    None => {
-                        out.push((full[1].clone(), Vec::new()));
-                        out.len() - 1
-                    }
-                };
-                out[i].1.push((full[2].clone(), val));
-            }
-            _ => unread.push(l.to_string()),
+            _ => {}
         }
     }
-    (out, unread, default_key_type)
+    (containers, unread, default_key_type)
 }
 
 /// `boot.initramfs.ugrd`: the configuration's path, its containers in

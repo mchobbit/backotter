@@ -1,52 +1,53 @@
-//! `load`'s side of the boot filesystems the installed system never mounts
-//! (docs/design/stick-stacks.md, D9, the user 2026-12-08).
+//! `load`'s side of the boot filesystems that the installed system never
+//! mounts (docs/design/stick-stacks.md, D9, the user 2026-12-08).
 //!
-//! - The ESPs a stick backup has in its tree under
+//! - The ESPs that a stick backup has in its tree under
 //!   `crate::boot::TREE_ESP_DIR` (a RAID's ESP copies, proxmox-boot-tool's;
-//!   `bko-holt source open` mounted them there): the mount stage mounts each
-//!   restored one at its path under the target, so the archiver fills it
-//!   from the backup; the boot stage unmounts them first and removes the
-//!   directories, and puts the restored /run's times back as the backup
-//!   had them, as `crate::load::zfs_be` does /run/bko-be.
-//! - A degraded array built as it was (`bko-stick-stacks heal`'s DEGRADED
-//!   layout) when the ESP fstab mounts at /boot/efi was on the missing disk:
-//!   one of those copies has the UUID fstab names.  It is filled at its path
-//!   under `TREE_ESP_DIR` like the others, and once they are unmounted the
-//!   boot stage mounts it at /boot/efi, for GRUB to be installed on it (the
-//!   user's decision, 2026-12-14).  Not before: the backup's /boot/efi is an
-//!   empty directory, and the restored tree is compared with the backup
-//!   before the boot stage.
-//! - An ESP that no fstab line mounts but a dump made in an opened source
-//!   has at /efi or /boot, marked `gpt_auto` in boot.esps (source open put
-//!   it where systemd's gpt-auto would), with a backup source there:
-//!   mounted there for the restore, so its files go back on it, not into
-//!   the root's directory.  A running dump's ESP there (no `gpt_auto`
-//!   mark) is mounted there too since the A100's neon (2026-12-15), by
-//!   `crate::load::unlisted`, as any filesystem mounted where no fstab line
-//!   mounts it.  The systems with their
-//!   own tree (Solus, GNOME OS, KDE Linux, `SteamOS`, Ubuntu Core, Tiny Hat)
-//!   mount theirs in their own modules and are left alone here.
+//!   `bko-holt source open` mounted them there).  The mount stage mounts each
+//!   restored one at its path under the target, so the archiver fills it from
+//!   the backup.  The boot stage first unmounts them, removes the directories
+//!   and puts the restored /run's times back as the backup had them, as
+//!   `crate::load::zfs_be` does for /run/bko-be.
+//! - One of those copies in the place of the ESP that fstab mounts at
+//!   /boot/efi, when that was on the missing disk of a degraded array built as
+//!   it was (`bko-stick-stacks heal`'s DEGRADED layout): the copy with the
+//!   UUID that fstab names.  It is filled at its path under `TREE_ESP_DIR`
+//!   like the others, and once they are unmounted the boot stage mounts it at
+//!   /boot/efi, for GRUB to be installed on it (the user's decision,
+//!   2026-12-14).  Not before: the backup's /boot/efi is an empty directory,
+//!   and the restored tree is compared with the backup before the boot stage.
+//! - An ESP that no fstab line mounts, but that a dump made in an opened
+//!   source has at /efi or /boot and marks `gpt_auto` in boot.esps (source
+//!   open put it where systemd's gpt-auto would), with a backup source there:
+//!   mounted there for the restore, so that its files go back on it, not into
+//!   the root's directory.  A running dump's ESP there has no such mark;
+//!   since the A100's neon (2026-12-15) `crate::load::unlisted` mounts it
+//!   there too, as any filesystem mounted where no fstab line mounts it.
+//!
+//! The systems with their own tree (Solus, GNOME OS, KDE Linux, `SteamOS`,
+//! Ubuntu Core, Tiny Hat) mount theirs in their own modules and are left alone
+//! here.
 
-use super::commands::{Builder, Cmd, mount_options, safe_target_subpath};
+use super::commands::{Builder, Cmd, mount_options};
 use super::shell_quote;
 use crate::json::Value;
 use std::fmt::Write as _;
 
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
 /// Whether PATH is one directory right under `TREE_ESP_DIR`, of the names
-/// source open gives them (a PARTUUID, a kernel name).
+/// source open gives them (a PARTUUID, a kernel name).  Such a path stays
+/// below the target it is put after.
 pub(crate) fn is_tree_esp_path(path: &str) -> bool {
     path.strip_prefix(crate::boot::TREE_ESP_DIR)
-        .and_then(|r| r.strip_prefix('/'))
-        .is_some_and(|k| {
-            !k.is_empty()
-                && k != "."
-                && k != ".."
-                && k.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| {
+            !matches!(name, "" | "." | "..")
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
 }
 
@@ -54,31 +55,30 @@ impl Builder<'_> {
     /// The backup sources of ESPs under `TREE_ESP_DIR`: (path, the dump's
     /// device, the options the backup read it with), by path.
     fn tree_esp_sources(&self) -> Vec<(String, String, String)> {
-        let mut v: Vec<(String, String, String)> = self
+        // autorewritten
+        let mut sources: Vec<_> = self
             .layout
             .arr(&["storage", "backup_sources"])
             .iter()
             .filter(|b| b.get("from").is_none_or(Value::is_null))
-            .filter(|b| s(b, "fstype").as_deref() == Some("vfat"))
+            .filter(|b| b.get_str("fstype") == Some("vfat"))
             .filter_map(|b| {
-                let o = b
-                    .get("mount")
-                    .and_then(|m| s(m, "options"))
-                    .unwrap_or_default();
-                Some((s(b, "path")?, s(b, "device")?, o))
+                let path = s(b, "path").filter(|p| is_tree_esp_path(p))?;
+                let options = b.str_at(&["mount", "options"]).unwrap_or_default();
+                Some((path, s(b, "device")?, options.to_string()))
             })
-            .filter(|(p, _, _)| is_tree_esp_path(p) && safe_target_subpath(p))
             .collect();
-        v.sort();
-        v
+        sources.sort();
+        sources
     }
 
-    /// The tree ESPs this plan mounts: those whose device is restored.
+    /// The tree ESPs this plan mounts, those whose device is restored: (path,
+    /// the target's device), by path.
     pub(crate) fn tree_esp_mounted(&self) -> Vec<(String, String)> {
         self.tree_esp_sources()
             .into_iter()
-            .filter(|(_, d, _)| !self.unmade.contains(d))
-            .filter_map(|(p, d, _)| self.names.dev(&d).map(|x| (p, x)))
+            .filter(|(_, dev, _)| !self.unmade.contains(dev))
+            .filter_map(|(path, dev, _)| Some((path, self.names.dev(&dev)?)))
             .collect()
     }
 

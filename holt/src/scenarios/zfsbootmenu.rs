@@ -598,7 +598,7 @@ fn zfsbootmenu_encrypted() {
     let check = bt
         .find("sh -c 'k=$(\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/zfs/zroot.key) || { s=$?; case $s in 3|4) echo '\\''ZFS encryption root zroot: bko-holt key-path refused the restored key file /etc/zfs/zroot.key (above)")
         .expect(&bt);
-    assert!(bt.contains("exit $s; }; cmp -s /root/zroot-passphrase \"$k\" || echo | cat \"$k\" - | cmp -s /root/zroot-passphrase - || echo | cat /root/zroot-passphrase - | cmp -s - \"$k\" || { echo '\\''ZFS encryption root zroot: the restored /etc/zfs/zroot.key is not the key --key-file zroot=/root/zroot-passphrase gave"), "{bt}");
+    assert!(bt.contains("exit $s; }; cmp -s /root/zroot-passphrase \"$k\" || { [ -f /root/zroot-passphrase ] && cat /root/zroot-passphrase \"$k\" >/dev/null && { echo | cat \"$k\" - | cmp -s /root/zroot-passphrase - || echo | cat /root/zroot-passphrase - | cmp -s - \"$k\"; }; } </dev/null || { echo '\\''ZFS encryption root zroot: the restored /etc/zfs/zroot.key is not the key --key-file zroot=/root/zroot-passphrase gave"), "{bt}");
     let loc = bt
         .find("zfs set keylocation=file:///etc/zfs/zroot.key zroot\n")
         .expect(&bt);

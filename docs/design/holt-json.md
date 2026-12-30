@@ -881,7 +881,9 @@ Field by field:
 - `plan_sha256` (J20): SHA-256 over a canonical form of what the run would
   do and to what: `stages` (every command's kind, argv, env, path, dev,
   and stdin's SHA-256), and each target's node, `by_id`, size, kernel
-  serial and WWID (as the partition record reads them from sysfs).  Not
+  serial and WWID (as the partition record reads them from sysfs: the
+  driver's, else the block device's own, a virtio disk's serial or an NVMe
+  namespace's WWID; off Linux, which has no sysfs, the scan's).  Not
   over `generated`, `text`, notes or candidates, nor a raw image's
   SHA-256 check (layload.md, "Raw volumes"), which only a run that lists
   the backup has, nor where a kept LUKS2 header's file is
@@ -3142,8 +3144,10 @@ given a serial (QEMU's `serial=`, vm-run's `--disk-serials`, Proxmox's)
 has one in the dump, the plan's `disks`/`candidates` and status, and J14
 can tell it from the source's own: Go on after a reboot is offered on
 it.  Dumps of guests that have serials (aeon, truenas25-mirror) gain them
-once.  The partition record and `plan_sha256` still name a target by
-`device/serial` alone (`kernel_identity`), as before.  Redaction is by
+once.  The partition record and `plan_sha256` name a target by
+`device/serial`, else `/sys/block/NAME/serial`, not udev's, and by the
+WWID likewise (`target::kernel_identity`; the record since 2026-12-17, the
+hash since 2026-12-30).  Redaction is by
 key (`serial`), so the new source is pseudonymised as the others are.
 
 ### A FAT's geometry (the review of F5, 2026-12-16)

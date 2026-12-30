@@ -284,14 +284,15 @@ impl Report {
 
     /// The kinds of loss listed since there were BEFORE of them, each once.
     pub fn codes_since(&self, before: usize) -> Vec<Code> {
-        let new = self.incomplete.items.get(before..).unwrap_or_default();
-        let mut codes: Vec<Code> = new.iter().map(|i| i.code).collect();
+        let new = self.incomplete.items.iter().skip(before);
+        let mut codes: Vec<Code> = new.map(|i| i.code).collect();
         codes.sort_unstable();
         codes.dedup();
         codes
     }
 
-    /// The status of a run that got to its end.
+    /// The status of a run that got to its end.  `check --layout` answers
+    /// `EXIT_NO_ROOM` instead where the files may not fit: that isn't known here.
     pub fn exit(&self) -> u8 {
         if self.incomplete.is_empty() {
             EXIT_OK

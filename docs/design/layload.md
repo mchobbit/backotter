@@ -1480,7 +1480,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   /gnu/store, which the initrd mounts by what is built into it.  Not what
   else is below /var, /nix and /gnu, such as /var/lib or its dpkg: its files
   are in the filesystem above, and the restored fstab's line is to be taken
-  out, as the note says.  A path of
+  out, as the note says (on NixOS, whose initrd mounts /var/lib and /var/log
+  so too, that isn't enough: its configuration has to be changed; open).  A path of
   the system on a device that the dump has on no disk may be on any of them,
   so none is left out then: FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel,
   or an image file's device, as the file may be there.  Not so FUSE, a CD

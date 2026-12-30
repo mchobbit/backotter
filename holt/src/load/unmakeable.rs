@@ -405,6 +405,8 @@ fn holds_vdev(l: &Layout, disk: &Disk) -> bool {
 /// so a change to the restored fstab, as `leave_out` advises, doesn't help.
 /// The rest is whole in the filesystem above, and that change is enough: a
 /// package database in /var/lib, or the store of a Nix on another system.
+/// (Not on NixOS, whose initrd mounts /var/lib and /var/log so too: they can
+/// be left out all the same, and its configuration has to be changed.)
 fn is_systems(l: &Layout, path: &str) -> bool {
     let in_top = |top: &str| {
         let rest = path.strip_prefix(top);

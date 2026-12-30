@@ -86,7 +86,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// What the list begins with; the number is the format's (1 was of
@@ -252,38 +252,39 @@ fn done_path(list: &Path) -> PathBuf {
 /// The list's bytes: records ended by NUL, the first `HEAD` and how many
 /// follow, then a path each.
 fn list_bytes(paths: &BTreeSet<PathBuf>) -> Vec<u8> {
-    let mut b = format!("{HEAD} {}\0", paths.len()).into_bytes();
+    let mut bytes = format!("{HEAD} {}\0", paths.len()).into_bytes();
     for p in paths {
-        b.extend(p.as_os_str().as_bytes());
-        b.push(0);
+        bytes.extend(p.as_os_str().as_bytes());
+        bytes.push(0);
     }
-    b
+    bytes
 }
 
 /// `list_bytes` read back; None when it isn't a whole one.
 fn parse_list(b: &[u8]) -> Option<BTreeSet<PathBuf>> {
     let mut records = b.strip_suffix(b"\0")?.split(|&c| c == 0);
     let head = std::str::from_utf8(records.next()?).ok()?;
-    let n: usize = head.strip_prefix(HEAD)?.strip_prefix(' ')?.parse().ok()?;
-    let paths: BTreeSet<PathBuf> = records
-        .map(|r| PathBuf::from(OsStr::from_bytes(r)))
-        .collect();
-    (paths.len() == n).then_some(paths)
+    let count: usize = head.strip_prefix(HEAD)?.strip_prefix(' ')?.parse().ok()?;
+    let paths: BTreeSet<PathBuf> = records.map(|r| OsStr::from_bytes(r).into()).collect();
+    (paths.len() == count).then_some(paths)
 }
 
 /// Whether B is a whole list without a path (load/kept.rs).
 pub(crate) fn is_empty_list(b: &[u8]) -> bool {
-    parse_list(b).is_some_and(|l| l.is_empty())
+    parse_list(b).is_some_and(|paths| paths.is_empty())
 }
 
-/// PATHS as LIST, whole under its name or not there; a .done one goes.
+/// PATHS as LIST; a .done one goes. No part of a list is ever under that name:
+/// until the new one is whole, what was there stays.
 fn write_list(list: &Path, paths: &BTreeSet<PathBuf>) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    // autorewritten
+    use std::io::Write as _;
     let part = list.with_extension("new");
     let write = || {
+        // One that a stopped run left, which `create_new` refuses; if it can't
+        // go, that says so.
         let _ = std::fs::remove_file(&part);
-        let mut f = std::fs::OpenOptions::new()
+        let mut f = std::fs::File::options()
             .write(true)
             .create_new(true)
             .mode(0o600)

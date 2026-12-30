@@ -11,8 +11,11 @@ use crate::exit::{Exit, Stop};
 use crate::hook::Offer;
 use crate::tree::Item;
 use bko_holt::recovery::{self, Words};
+use std::error::Error;
 use std::fmt::Write as _;
-use std::io::{BufRead, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// A password, wiped when dropped; never shown by Debug.
@@ -206,9 +209,11 @@ fn bad_answers(text: impl Into<String>) -> Stop {
     Stop::new(Exit::Usage, "bad_answers", text)
 }
 
-/// The answers file's.
+/// The answers file's answers.
 pub struct FromFile {
     pub a: Answers,
+    /// Which entries of `a.record` and `a.leave_out` named something asked
+    /// about: `disks_done` refuses the others.
     used_record: Vec<bool>,
     used_leave: Vec<bool>,
     /// The words file `words` made.
@@ -225,40 +230,42 @@ impl FromFile {
         }
     }
 
-    fn read_password(&self) -> Result<Pw, Stop> {
+    fn repository_password(&self) -> Result<Pw, Stop> {
         first_line("password_file", &self.a.password_file)
     }
 }
 
-/// The password on the first line of the file P the answers' KEY names,
-/// which only root or the caller owns and only its owner may read.
+/// The password on the first line of the file P the answers' KEY names.
 fn first_line(key: &str, p: &Path) -> Result<Pw, Stop> {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
-    let bad = |e: &dyn std::fmt::Display| bad_answers(format!("{key} {}: {e}", p.display()));
+    password_in(p).map_err(|e| bad_answers(format!("{key} {}: {e}", p.display())))
+}
+
+/// The password on P's first line.  Only root or the caller may own P, and
+/// only its owner read it.
+fn password_in(p: &Path) -> Result<Pw, Box<dyn Error>> {
+    // autorewritten
     // Checked open: the file read is the one checked.
-    let f = std::fs::File::open(p).map_err(|e| bad(&e))?;
-    let m = f.metadata().map_err(|e| bad(&e))?;
+    let f = File::open(p)?;
+    let m = f.metadata()?;
     let me = bko_holt::sys::euid();
     if m.uid() != 0 && m.uid() != me {
-        return Err(bad(&format!(
-            "it is owned by uid {}, neither root nor {me}",
-            m.uid()
-        )));
+        return Err(format!("it is owned by uid {}, neither root nor {me}", m.uid()).into());
     }
     if m.mode() & 0o077 != 0 {
-        return Err(bad(&format!(
+        return Err(format!(
             "it has mode {:o}: it holds a password, so only its owner may read it (chmod 600)",
             m.mode() & 0o7777
-        )));
+        )
+        .into());
     }
-    let mut t = String::new();
-    let read = f.take(4096).read_to_string(&mut t);
-    let first = t.lines().next().unwrap_or("").to_string();
-    recovery::zeroize_string(&mut t);
+    let mut text = String::new();
+    let read = f.take(4096).read_to_string(&mut text);
+    // What was read is wiped, and in a Pw, before READ's error is told.
+    let first = text.lines().next().unwrap_or("").to_string();
+    recovery::zeroize_string(&mut text);
     let pw = Pw::new(first);
-    read.map_err(|e| bad(&e))?;
-    pw.map_err(|e| bad(&e))
+    read?;
+    Ok(pw?)
 }
 
 impl Ask for FromFile {
@@ -274,33 +281,36 @@ impl Ask for FromFile {
 
     /// The answers' own, never config.json's (nor in `leave_out`).
     fn disk(&mut self, d: &Disk, _earlier: bool) -> Result<Choice, Stop> {
+        // autorewritten
         if let Some(i) = self.a.record.iter().position(|e| names_disk(e, d)) {
             self.used_record[i] = true;
             return Ok(Choice::Record);
         }
-        let mut hits = Vec::new();
+        let mut entries = Vec::new();
         let mut missing = Vec::new();
         for f in &d.fss {
             match self.a.leave_out.iter().position(|e| names_fs(e, f)) {
-                Some(i) => hits.push(i),
-                None => missing.push(f.what.clone()),
+                Some(i) => entries.push(i),
+                None => missing.push(f.what.as_str()),
             }
         }
-        if missing.is_empty() && !d.fss.is_empty() {
-            for i in hits {
-                self.used_leave[i] = true;
-            }
-            return Ok(Choice::LeaveOut);
+        if d.fss.is_empty() || !missing.is_empty() {
+            return Err(bad_answers(format!(
+                "the answers neither record {} (disks.record: its serial or name) nor leave out {} (disks.leave_out: a mount point, UUID or ZFS pool)",
+                d.shown,
+                missing.join(", ")
+            )));
         }
-        Err(bad_answers(format!(
-            "the answers neither record {} (disks.record: its serial or name) nor leave out {} (disks.leave_out: a mount point, UUID or ZFS pool)",
-            d.shown,
-            missing.join(", ")
-        )))
+        for i in entries {
+            self.used_leave[i] = true;
+        }
+        Ok(Choice::LeaveOut)
     }
 
     fn leave_out(&mut self, item: &Item, _earlier: bool) -> Result<bool, Stop> {
+        // autorewritten
         let mut named = false;
+        // Every entry that names it is used, not only the first.
         for (e, used) in self.a.leave_out.iter().zip(&mut self.used_leave) {
             if item.named(e) {
                 *used = true;
@@ -311,49 +321,41 @@ impl Ask for FromFile {
     }
 
     fn disks_done(&mut self, disks: &[Disk]) -> Result<(), Stop> {
-        for (i, e) in self.a.record.iter().enumerate() {
-            let named: Vec<&str> = disks
-                .iter()
-                .filter(|d| names_disk(e, d))
-                .map(|d| d.shown.as_str())
-                .collect();
+        // autorewritten
+        let needed = |d: &Disk| matches!(d.role, Role::Needed(_));
+        for (e, used) in self.a.record.iter().zip(&self.used_record) {
+            let named: Vec<&Disk> = disks.iter().filter(|d| names_disk(e, d)).collect();
             if named.len() > 1 {
+                let shown: Vec<&str> = named.iter().map(|d| d.shown.as_str()).collect();
                 return Err(bad_answers(format!(
                     "disks.record {e:?} names {}: give the kernel name of the one meant",
-                    named.join(" and ")
+                    shown.join(" and ")
                 )));
             }
-            if self.used_record[i] {
-                continue;
-            }
-            if disks
-                .iter()
-                .any(|d| matches!(d.role, Role::Needed(_)) && names_disk(e, d))
-            {
-                continue;
-            }
-            return Err(bad_answers(format!(
-                "disks.record {e:?} names no internal disk setup lists"
-            )));
-        }
-        for (i, e) in self.a.leave_out.iter().enumerate() {
-            if self.used_leave[i] {
-                continue;
-            }
-            if let Some(d) = disks
-                .iter()
-                .find(|d| matches!(d.role, Role::Needed(_)) && d.fss.iter().any(|f| names_fs(e, f)))
-            {
+            // A needed disk is recorded without being asked about: naming
+            // it is no mistake.
+            if !used && !named.iter().any(|d| needed(d)) {
                 return Err(bad_answers(format!(
-                    "disks.leave_out {e:?} is on {}, which the system needs: it can't be left out",
-                    d.shown
+                    "disks.record {e:?} names no internal disk setup lists"
                 )));
             }
-            return Err(bad_answers(format!(
-                "disks.leave_out {e:?} names no file system of an internal disk setup lists, and nothing on a recorded disk that no backup has"
-            )));
         }
-        Ok(())
+        let mut leave_out = self.a.leave_out.iter().zip(&self.used_leave);
+        let Some((e, _)) = leave_out.find(|(_, used)| !**used) else {
+            return Ok(());
+        };
+        let needed_disk = disks
+            .iter()
+            .find(|d| needed(d) && d.fss.iter().any(|f| names_fs(e, f)));
+        Err(bad_answers(match needed_disk {
+            Some(d) => format!(
+                "disks.leave_out {e:?} is on {}, which the system needs: it can't be left out",
+                d.shown
+            ),
+            None => format!(
+                "disks.leave_out {e:?} names no file system of an internal disk setup lists, and nothing on a recorded disk that no backup has"
+            ),
+        }))
     }
 
     fn target(&mut self, _offers: &[TargetOffer], _suggest: &str) -> Result<TargetAnswer, Stop> {
@@ -371,10 +373,12 @@ impl Ask for FromFile {
     }
 
     fn new_password(&mut self) -> Result<Pw, Stop> {
-        self.read_password()
+        self.repository_password()
     }
 
     fn password(&mut self, attempt: u32) -> Result<Pw, Stop> {
+        // autorewritten
+        // The file would only say the same again.
         if attempt > 0 {
             return Err(Stop::new(
                 Exit::Failed,
@@ -385,7 +389,7 @@ impl Ask for FromFile {
                 ),
             ));
         }
-        self.read_password()
+        self.repository_password()
     }
 
     fn adopt_empty(&mut self, _shown: &str) -> Result<bool, Stop> {
@@ -401,14 +405,10 @@ impl Ask for FromFile {
     }
 
     fn recovery(&mut self, _has_one: bool) -> Result<bool, Stop> {
+        // autorewritten
         // The words' file must be new, in a folder that is there: said
         // before any repository is made.
-        if let Some(p) = self
-            .a
-            .recovery_words_file
-            .as_ref()
-            .filter(|_| self.a.recovery_key)
-        {
+        if let Some(p) = self.words_file() {
             if p.symlink_metadata().is_ok() {
                 return Err(bad_answers(format!(
                     "recovery_words_file {} is there already: name a new file",
@@ -416,7 +416,7 @@ impl Ask for FromFile {
                 )));
             }
             let dir = p.parent().unwrap_or(Path::new("/"));
-            if !std::fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+            if !dir.is_dir() {
                 return Err(bad_answers(format!(
                     "recovery_words_file {}: its folder {} isn't there",
                     p.display(),
@@ -435,13 +435,13 @@ impl Ask for FromFile {
     }
 
     fn words_unused(&mut self) {
-        if let Some(p) = self.written.take() {
-            if let Ok(m) = p.symlink_metadata() {
-                if m.is_file() {
-                    crate::run::zero_file(&p, m.len());
-                }
-                let _ = std::fs::remove_file(&p);
+        if let Some(p) = self.written.take()
+            && let Ok(m) = p.symlink_metadata()
+        {
+            if m.is_file() {
+                crate::run::zero_file(&p, m.len());
             }
+            let _ = std::fs::remove_file(&p);
         }
     }
 
@@ -450,40 +450,40 @@ impl Ask for FromFile {
     }
 
     fn words(&mut self, w: &Words) -> Result<(), Stop> {
-        use std::os::unix::fs::OpenOptionsExt;
+        // autorewritten
         let Some(p) = &self.a.recovery_words_file else {
             return Err(bad_answers("recovery_key without recovery_words_file"));
         };
         // The words, as a person would have written them down.
         let mut line = w.words().join(" ");
         line.push('\n');
-        let r = std::fs::OpenOptions::new()
+        let kept = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(p)
-            .and_then(|mut f| f.write_all(line.as_bytes()).and_then(|()| f.sync_all()));
+            .and_then(|mut f| {
+                f.write_all(line.as_bytes())?;
+                f.sync_all()
+            });
         recovery::zeroize_string(&mut line);
-        match r {
-            Ok(()) => {
-                self.written = Some(p.clone());
-                Ok(())
+        if let Err(e) = kept {
+            // One not written in full is no use; one that was there
+            // already isn't setup's to remove.
+            if e.kind() != ErrorKind::AlreadyExists {
+                let _ = std::fs::remove_file(p);
             }
-            Err(e) => {
-                // A file made but not written in full holds no words.
-                if e.kind() != std::io::ErrorKind::AlreadyExists {
-                    let _ = std::fs::remove_file(p);
-                }
-                Err(Stop::new(
-                    Exit::Failed,
-                    "recovery_words",
-                    format!(
-                        "recovery_words_file {} (a new file): {e}; no recovery key was added",
-                        p.display()
-                    ),
-                ))
-            }
+            return Err(Stop::new(
+                Exit::Failed,
+                "recovery_words",
+                format!(
+                    "recovery_words_file {} (a new file): {e}; no recovery key was added",
+                    p.display()
+                ),
+            ));
         }
+        self.written = Some(p.clone());
+        Ok(())
     }
 
     /// The answers' own list (no key: none), never config.json's.
@@ -494,7 +494,7 @@ impl Ask for FromFile {
     /// The answers' `hooks` when they have the key (an empty list: none),
     /// else config.json's earlier ones; never an example.
     fn hooks(&mut self, kept: &[Hook], _offers: &[Offer]) -> Result<Vec<Hook>, Stop> {
-        Ok(self.a.hooks.clone().unwrap_or_else(|| kept.to_vec()))
+        Ok(self.a.hooks.as_deref().unwrap_or(kept).to_vec())
     }
 
     fn first_run(&mut self) -> Result<bool, Stop> {

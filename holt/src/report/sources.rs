@@ -6,13 +6,15 @@ use crate::json::{Obj, Value};
 use crate::mounts::{self, Mount};
 use std::collections::BTreeMap;
 
-/// One filesystem a whole-system backup reads: the tree it's mounted in
-/// (`path`, fstab's mount point), where the running system has it (`from`),
-/// and what it is.  A filesystem the running system doesn't mount (`ABRoot`'s
-/// `init` and other root, `crate::abroot`; an inactive ZFS boot environment's
-/// datasets, `crate::zfs_be`) has no `from`: its `mount` says
-/// how a backup mounts it at `path` (read-only) for the backup, and `note`
-/// says so in words.  `mount` and `note` are in the JSON only when set.
+/// One filesystem a whole-system backup reads: its place in the backup's tree
+/// (`path`, fstab's mount point), where the running system has it mounted
+/// (`from`), and what it is.
+///
+/// One that the running system doesn't mount (`ABRoot`'s `init` and other
+/// root, `crate::abroot`; an inactive ZFS boot environment's datasets,
+/// `crate::zfs_be`) has no `from`: its `mount` says how a backup mounts it at
+/// `path`, read-only, and its `note` says so in words.
+///
 /// (The raw volumes and partitions, `crate::qubes` and `crate::rawpart`,
 /// are JSON of their own in the list: neither `from` nor `mount`.)
 #[derive(Debug, Clone, PartialEq)]
@@ -35,39 +37,47 @@ pub struct MountHint {
     pub device: String,
     pub fstype: String,
     pub options: String,
-    /// The whole command, where the system's mount won't do it: `bko-holt
-    /// zfs-mount -r DATASET PATH` for an illumos boot environment's dataset
-    /// whose mountpoint isn't `legacy` (`crate::load::zfsmount`); `bko-holt
-    /// ro-mount DEVICE PATH` for an XFS, ext3, ext4 or btrfs, whose
-    /// `options` (no log replay) read stale files if it wasn't cleanly
-    /// unmounted (`crate::rolog`); `bko-holt xfs-mount DEVICE PATH` for an
-    /// offline Tiny Hat's XFS (`crate::xfslog`).  Its last word is always
-    /// the mount point: a backup that mounts elsewhere puts its own there.
-    /// In the JSON only when set.
+    /// The whole command, where the system's mount won't do it:
+    ///   - `bko-holt zfs-mount -r DATASET PATH` for an illumos boot
+    ///     environment's dataset whose mountpoint isn't `legacy`
+    ///     (`crate::load::zfsmount`);
+    ///   - `bko-holt ro-mount DEVICE PATH` for an XFS, ext3, ext4 or btrfs,
+    ///     whose `options` (no log replay) read stale files if it wasn't
+    ///     cleanly unmounted (`crate::rolog`);
+    ///   - `bko-holt xfs-mount DEVICE PATH` for an offline Tiny Hat's XFS
+    ///     (`crate::xfslog`).
+    ///
+    /// Its last word is always the mount point: a backup that mounts
+    /// elsewhere puts its own there.
     pub command: Option<Vec<String>>,
 }
 
 impl BackupSource {
+    /// The source as layout.json has it: null for what there is none of, but
+    /// no `mount` or `note` then.
     pub fn to_json(&self) -> Value {
+        // autorewritten
         Obj::new()
             .set("path", self.path.as_str())
-            .set("from", self.from.clone())
-            .set("device", self.device.clone())
+            .set("from", self.from.as_deref())
+            .set("device", self.device.as_deref())
             .set("fstype", self.fstype.as_str())
             .set("source", self.source.as_str())
-            .set("subvol", self.subvol.clone())
-            .set_some(
-                "mount",
-                self.mount.as_ref().map(|m| {
-                    Obj::new()
-                        .set("device", m.device.as_str())
-                        .set("fstype", m.fstype.as_str())
-                        .set("options", m.options.as_str())
-                        .set_some("command", m.command.clone())
-                        .build()
-                }),
-            )
-            .set_some("note", self.note.clone())
+            .set("subvol", self.subvol.as_deref())
+            .set_some("mount", self.mount.as_ref().map(MountHint::to_json))
+            .set_some("note", self.note.as_deref())
+            .build()
+    }
+}
+
+impl MountHint {
+    /// A source's `mount`; `command` is left out when there is none.
+    fn to_json(&self) -> Value {
+        Obj::new()
+            .set("device", self.device.as_str())
+            .set("fstype", self.fstype.as_str())
+            .set("options", self.options.as_str())
+            .set_some("command", self.command.clone())
             .build()
     }
 }

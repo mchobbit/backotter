@@ -154,13 +154,13 @@ pub fn percent_decode(s: &str) -> Option<String> {
 }
 
 /// The password of URL's login (`SCHEME://USER:PASSWORD@HOST/...`), as
-/// the URL holds it; None without one.
+/// the URL holds it; None without one, or with an empty one.
 pub fn url_password(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
+    let (_, rest) = url.split_once("://")?;
+    let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
     let (userinfo, _) = authority.rsplit_once('@')?;
-    let (_, pw) = userinfo.split_once(':')?;
-    (!pw.is_empty()).then_some(pw)
+    let (_, password) = userinfo.split_once(':')?;
+    (!password.is_empty()).then_some(password)
 }
 
 /// The parts of a rest-server's address that `rest_address` took.
@@ -188,54 +188,31 @@ pub struct RestAddress<'a> {
 ///
 /// What it holds that it may not (a noun phrase, which never quotes it).
 pub fn rest_address(address: &str) -> Result<RestAddress<'_>, &'static str> {
-    let rest = address
-        .strip_prefix("rest:http://")
-        .or_else(|| address.strip_prefix("rest:https://"))
-        .ok_or("no rest:http:// or rest:https:// address")?;
-    if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    // autorewritten
+    let rest = after_scheme(address).ok_or("no rest:http:// or rest:https:// address")?;
+    if rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("more than one line, or white space (percent-encode it in a password)");
     }
-    if address.contains(['?', '#', '\\']) {
+    if rest.contains(['?', '#', '\\']) {
         return Err("a '?', '#' or '\\' (percent-encode it in a password)");
     }
-    let (server, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     if path.contains('@') {
         return Err("an '@' after the server's name (percent-encode a '/' in a password)");
     }
-    let (login, host) = match server.rsplit_once('@') {
-        Some((l, h)) => (Some(l), h),
-        None => (None, server),
+    let (login, server) = match authority.rsplit_once('@') {
+        Some((login, server)) => (Some(login), server),
+        None => (None, authority),
     };
-    if let Some(l) = login {
-        if l.is_empty() || l.starts_with(':') {
+    if let Some(login) = login {
+        if login.is_empty() || login.starts_with(':') {
             return Err("a login without a user's name");
         }
-        if !login_chars_ok(l) {
+        if !login_chars_ok(login) {
             return Err("a login with a character RFC 3986 doesn't allow raw (percent-encode it)");
         }
     }
-    if host.is_empty() || host.starts_with(':') {
-        return Err("an address without a server's name");
-    }
-    let (host, port) = if let Some(v6) = host.strip_prefix('[') {
-        match v6.split_once(']') {
-            Some((h, "")) => (h, None),
-            Some((h, p)) => (
-                h,
-                Some(
-                    p.strip_prefix(':')
-                        .ok_or("more than a port after an IPv6 address")?,
-                ),
-            ),
-            None => return Err("an IPv6 address without its ']'"),
-        }
-    } else {
-        host.split_once(':')
-            .map_or((host, None), |(h, p)| (h, Some(p)))
-    };
-    if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("a port that isn't a number");
-    }
+    let (host, port) = host_and_port(server)?;
     Ok(RestAddress {
         login,
         host,
@@ -244,39 +221,70 @@ pub fn rest_address(address: &str) -> Result<RestAddress<'_>, &'static str> {
     })
 }
 
+/// What follows `rest:http://` or `rest:https://` in ADDRESS; None when it
+/// starts with neither.
+fn after_scheme(address: &str) -> Option<&str> {
+    address
+        .strip_prefix("rest:http://")
+        .or_else(|| address.strip_prefix("rest:https://"))
+}
+
 /// Whether LOGIN (`USER[:PASSWORD]`) holds only what RFC 3986 allows in a
 /// URL's userinfo raw: unreserved characters, sub-delims, ':' and
 /// well-formed `%XX`.
 fn login_chars_ok(login: &str) -> bool {
-    let b = login.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'%' => {
-                if !b
-                    .get(i + 1..i + 3)
-                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
-                {
-                    return false;
-                }
-                i += 3;
-            }
-            c if c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&c) => i += 1,
-            _ => return false,
+    // autorewritten
+    let is_hex = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_hexdigit());
+    let mut bytes = login.bytes();
+    while let Some(b) = bytes.next() {
+        let ok = match b {
+            b'%' => is_hex(bytes.next()) && is_hex(bytes.next()),
+            _ => b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:".contains(&b),
+        };
+        if !ok {
+            return false;
         }
     }
     true
 }
 
+/// The host and the port's digits of SERVER, `HOST[:PORT]`, an IPv6 HOST in
+/// brackets; or what is wrong with it, as `rest_address` says it.
+fn host_and_port(server: &str) -> Result<(&str, Option<&str>), &'static str> {
+    // autorewritten
+    if server.is_empty() || server.starts_with(':') {
+        return Err("an address without a server's name");
+    }
+    // PORT with its colon, or nothing; only an IPv6 HOST, which ends at its
+    // ']', can have anything else after it.
+    let (host, port) = match server.strip_prefix('[') {
+        Some(ipv6) => ipv6
+            .split_once(']')
+            .ok_or("an IPv6 address without its ']'")?,
+        None => server.split_at(server.find(':').unwrap_or(server.len())),
+    };
+    if port.is_empty() {
+        return Ok((host, None));
+    }
+    let digits = port
+        .strip_prefix(':')
+        .ok_or("more than a port after an IPv6 address")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("a port that isn't a number");
+    }
+    Ok((host, Some(digits)))
+}
+
 /// Whether ADDRESS is a rest-server's, as FILE must hold it.  The reason (a
 /// clause) never quotes it.
 fn address_ok(address: &str) -> Result<(), String> {
-    if !(address.starts_with("rest:http://") || address.starts_with("rest:https://")) {
+    if after_scheme(address).is_none() {
         return Err("doesn't hold a rest-server's address (rest:http://... or rest:https://...); give any other repository with --repo".into());
     }
-    rest_address(address)
-        .map(drop)
-        .map_err(|e| format!("holds {e}"))
+    match rest_address(address) {
+        Ok(_) => Ok(()),
+        Err(what) => Err(format!("holds {what}")),
+    }
 }
 
 /// FILE is one address: more than this is something else.

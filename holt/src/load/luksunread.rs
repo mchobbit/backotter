@@ -64,10 +64,13 @@ pub(crate) fn kept_unread(v: &Value) -> bool {
 /// each for a 64-byte volume key).
 const KEYSLOTS_ROOM: u64 = 1 << 20;
 
+/// The smallest LUKS2 header, and the one cryptsetup makes unasked.
+const DEFAULT_HEADER: u64 = 16 << 10;
+
 /// Whether cryptsetup makes a LUKS2 header of H bytes
 /// (`--luks2-metadata-size`): 16 KiB to 4 MiB, a power of two.
 pub(crate) fn header_size_ok(h: u64) -> bool {
-    (16 << 10..=4 << 20).contains(&h) && h.is_power_of_two()
+    (DEFAULT_HEADER..=4 << 20).contains(&h) && h.is_power_of_two()
 }
 
 /// Where the data of the container on DEV (layout V) begins, and its sector
@@ -75,55 +78,59 @@ pub(crate) fn header_size_ok(h: u64) -> bool {
 /// on it: (offset, sector size), in bytes.  Err: why they can't be told so
 /// that a container made with them surely holds what was in it.
 pub(crate) fn geometry(v: &Value, dev: &str) -> Result<(u64, u64), String> {
-    let size = |d: &Value| d.get("size_bytes").and_then(Value::as_u64);
-    let on: Vec<&Value> = v
-        .at(&["storage", "dm_devices"])
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|d| {
-            d.get("slaves")
-                .and_then(Value::as_array)
-                .is_some_and(|s| s.iter().any(|x| x.as_str() == Some(dev)))
-        })
-        .collect();
-    let device = super::layout::device_in(v, dev);
-    let uuid = device.and_then(|d| d.str_at(&["content", "uuid"]));
-    let [dm] = on[..] else {
+    // autorewritten
+    let is_on_dev = |dm: &&Value| {
+        let mut slaves = dm.arr_at(&["slaves"]).iter();
+        slaves.any(|s| s.as_str() == Some(dev))
+    };
+    let mappings = v.arr_at(&["storage", "dm_devices"]).iter();
+    let [opened] = mappings.filter(is_on_dev).collect::<Vec<_>>()[..] else {
         return Err("the dump doesn't have exactly one device opened on it".into());
     };
-    let crypt = dm.str_at(&["dm", "target"]) == Some("crypt")
-        && dm.str_at(&["dm", "crypt_type"]) == Some("LUKS2")
-        && dm
-            .str_at(&["dm", "luks_uuid"])
-            .is_none_or(|u| uuid.is_some_and(|w| w.eq_ignore_ascii_case(u)));
-    if !crypt {
+
+    let device = super::layout::device_in(v, dev);
+    let uuid = device.and_then(|d| d.str_at(&["content", "uuid"]));
+    // Where the dump says which container the mapping opened, it must be
+    // this one.
+    let same_uuid = opened
+        .str_at(&["dm", "luks_uuid"])
+        .is_none_or(|u| uuid.is_some_and(|own| own.eq_ignore_ascii_case(u)));
+    if opened.str_at(&["dm", "target"]) != Some("crypt")
+        || opened.str_at(&["dm", "crypt_type"]) != Some("LUKS2")
+        || !same_uuid
+    {
         return Err("what the dump has opened on it isn't this LUKS2 container".into());
     }
-    let (Some(whole), Some(inner)) = (device.and_then(size), size(dm)) else {
+
+    let size = |d: &Value| d.get_u64("size_bytes");
+    let (Some(whole), Some(inner)) = (device.and_then(size), size(opened)) else {
         return Err(
             "the dump doesn't give the sizes of the device and the opened container".into(),
         );
     };
-    let ss = dm
-        .get("logical_sector_size")
-        .and_then(Value::as_u64)
+    let sector = opened
+        .get_u64("logical_sector_size")
         .filter(|s| matches!(s, 512 | 1024 | 2048 | 4096))
         .ok_or("the dump doesn't give the opened container's sector size")?;
+
+    // Without a size, or with one cryptsetup doesn't make, the new header
+    // gets the default one.
     let header = device
-        .and_then(|d| d.at(&["content", "header_size"]))
-        .and_then(Value::as_u64)
+        .and_then(|d| d.u64_at(&["content", "header_size"]))
         .filter(|&h| header_size_ok(h))
-        .unwrap_or(16 << 10);
-    let least = header.saturating_mul(2).saturating_add(KEYSLOTS_ROOM);
-    let off = whole.saturating_sub(inner);
+        .unwrap_or(DEFAULT_HEADER);
+    let offset = whole.saturating_sub(inner);
     // cryptsetup takes a data offset of whole 4 KiB only.
-    if off < least || off % 4096 != 0 || inner == 0 || inner % ss != 0 {
+    if offset < 2 * header + KEYSLOTS_ROOM
+        || offset % 4096 != 0
+        || inner == 0
+        || inner % sector != 0
+    {
         return Err(format!(
             "the device has {whole} bytes and the opened container {inner}, which leaves no room for a header cryptsetup makes"
         ));
     }
-    Ok((off, ss))
+    Ok((offset, sector))
 }
 
 /// The layout V with what can be known of its unread containers: a kept

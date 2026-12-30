@@ -12,7 +12,7 @@ pub struct KeyboardOffer {
     pub from: String,
 }
 
-/// `de (nodeadkeys)`, `us`, `over SSH`.
+/// K as a person reads it: `de (nodeadkeys)`, `us`, `over SSH`.
 pub fn keyboard_shown(k: &Keyboard) -> String {
     match k {
         Keyboard::Ssh => "over SSH".into(),
@@ -21,73 +21,68 @@ pub fn keyboard_shown(k: &Keyboard) -> String {
     }
 }
 
+/// The keyboard V names, or None unless both names keep to the dump's
+/// `xkb_name` rules (lower case, digits, '_', '-'; at most 32 bytes).  Only
+/// the variant may be missing or empty.
 fn xkb_of(v: &Value) -> Option<Keyboard> {
-    let layout = v.get_str("layout").filter(|l| !l.is_empty())?;
-    let variant = v.get_str("variant").unwrap_or("");
-    // XKB names only, as config.json keeps them: the dump's `xkb_name`
-    // rules (lower case, digits, '_', '-'), at most 32 bytes.
-    let ok = |s: &str| {
+    // autorewritten
+    let well_formed = |s: &str| {
         s.len() <= 32
             && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
     };
-    if !ok(layout) || !ok(variant) {
-        return None;
-    }
-    Some(Keyboard::Xkb {
+    let layout = v.get_str("layout")?;
+    let variant = v.get_str("variant").unwrap_or("");
+    (!layout.is_empty() && well_formed(layout) && well_formed(variant)).then(|| Keyboard::Xkb {
         layout: layout.to_string(),
         variant: variant.to_string(),
     })
 }
 
-/// The dump's keyboard layouts, in XKB names, each once: the machine's
-/// own (`keyboard.canonical`, which is the console's keymap turned into
-/// XKB's names by the dump's kbd-model-map rows when no XKB layout is
-/// set), the X11 default, the start-up prompt's and the prompts', then
-/// the users' desktop layouts (`--keyboard-desktop`).  "Over SSH" is
-/// always offered beside them by the asker.
+/// The keyboards of LAYOUT, the dump, in XKB names, each once, under the
+/// first place that has it: the machine's own (`keyboard.canonical`, which
+/// is the console's keymap turned into XKB's names by the dump's
+/// kbd-model-map rows when no XKB layout is set), the X11 default, the
+/// start-up prompt's (`boot_prompt`) and each container's (`prompts`), then
+/// the users' desktop layouts (`--keyboard-desktop`).  "Over SSH" is always
+/// offered beside them by the asker.
 pub fn keyboards(layout: &Value) -> Vec<KeyboardOffer> {
-    let k = layout.get("keyboard");
-    let mut out: Vec<KeyboardOffer> = Vec::new();
-    let mut push = |kb: Option<Keyboard>, from: &str| {
-        if let Some(kb) = kb {
-            if !out.iter().any(|o| o.keyboard == kb) {
-                out.push(KeyboardOffer {
-                    keyboard: kb,
-                    from: from.to_string(),
-                });
-            }
-        }
+    // autorewritten
+    let own = match layout.str_at(&["keyboard", "canonical", "from"]) {
+        Some("console") => "the console's keymap",
+        _ => "the system's keyboard",
     };
-    let Some(k) = k else {
-        return out;
-    };
-    let canonical_from = k.str_at(&["canonical", "from"]).unwrap_or("");
-    push(
-        k.get("canonical").and_then(xkb_of),
-        if canonical_from == "console" {
-            "the console's keymap"
-        } else {
-            "the system's keyboard"
-        },
-    );
-    push(k.get("xkb").and_then(xkb_of), "the X11 default");
-    push(
-        k.at(&["boot_prompt", "xkb"]).and_then(xkb_of),
-        "the start-up passphrase prompt",
-    );
-    for p in k.arr_at(&["prompts"]) {
-        push(
-            p.get("xkb").and_then(xkb_of),
-            "a start-up passphrase prompt",
-        );
-    }
-    for d in k.arr_at(&["desktop"]) {
-        for l in d.arr_at(&["layouts"]) {
-            push(xkb_of(l), "a user's desktop");
+    let machine = [
+        (own, layout.at(&["keyboard", "canonical"])),
+        ("the X11 default", layout.at(&["keyboard", "xkb"])),
+        (
+            "the start-up passphrase prompt",
+            layout.at(&["keyboard", "boot_prompt", "xkb"]),
+        ),
+    ];
+    let prompts = layout
+        .arr_at(&["keyboard", "prompts"])
+        .iter()
+        .map(|p| ("a start-up passphrase prompt", p.get("xkb")));
+    let desktops = layout
+        .arr_at(&["keyboard", "desktop"])
+        .iter()
+        .flat_map(|d| d.arr_at(&["layouts"]))
+        .map(|l| ("a user's desktop", Some(l)));
+
+    let mut offers: Vec<KeyboardOffer> = Vec::new();
+    for (from, named) in machine.into_iter().chain(prompts).chain(desktops) {
+        let Some(keyboard) = named.and_then(xkb_of) else {
+            continue;
+        };
+        if offers.iter().all(|o| o.keyboard != keyboard) {
+            offers.push(KeyboardOffer {
+                keyboard,
+                from: from.to_string(),
+            });
         }
     }
-    out
+    offers
 }
 
 /// One LUKS volume as setup lists it (Setup step 8).

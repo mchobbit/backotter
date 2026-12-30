@@ -1,6 +1,6 @@
 # FreeBSD: a file system mounted over a line of fstab through a link: run sheet
 
-Written 2026-12-30. **Prepared, not run.** It starts only on the user's word.
+Written 2026-12-30, **run the same day (see Results).** It starts only on the user's word.
 
 What it answers: does commit `84f89a004` (`fix/holt-geom-order`) put the files of a file system that
 was mounted by hand back onto it, in a real FreeBSD restore, where bko-holt without it puts them onto
@@ -143,4 +143,16 @@ a FAIL) and the copy (21 days). Before that, put the table and the files under "
 
 ## Results
 
-None yet.
+Run on 2026-12-30, 18:24 to 18:47, on cinqcent, from gmkthree by plain commands through `ssh bigfoot`.
+base and fix ran at the same time. **All ten lines of the table are `ok`.**
+
+| | base | fix |
+|---|---|---|
+| A, restored | B's files | empty, and the plan says so |
+| B, restored | empty | its own files: owners, modes, times, the links and the attribute as in the source |
+| The run | FAIL (2: mtree, attributes), all of B's files | PASS; after the boot A is at `/data` |
+
+**Ordinary restores with fix** (`9a4c4dd33`), by hand with the same scripts, not by t2 (its slot was
+taken): `freebsd15` PASS, `freebsd15-geli-ufs` PASS (UEFI, an ESP, UFS root and `/data` on GELI).
+
+Merged into `main` as `9b12a2fdc` on the user's word ("Yes, merge it then").

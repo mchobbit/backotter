@@ -587,3 +587,340 @@ fn name_edge<'a>(before: &str, after: &'a str) -> (&'a str, Edge) {
         _ => (after, Edge::Left),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::seal::Sealer;
+    use super::super::{Collector, Edge, Kind};
+
+    const HOST: (Kind, &str) = (Kind::Hostname, "host");
+    const LABEL: (Kind, &str) = (Kind::Label, "label");
+    const SERIAL: (Kind, &str) = (Kind::Serial, "serial");
+    const USER: (Kind, &str) = (Kind::User, "user");
+
+    /// A `Sealer` for a dump whose text is TEXT, with a key "data", made by the
+    /// system "void".
+    fn sealer(text: &str) -> Sealer {
+        let mut c = Collector::new();
+        c.corpus = text.to_string();
+        c.vocab.insert("data".into());
+        c.os_words.insert("void".into());
+        Sealer::new(c)
+    }
+
+    /// A `Sealer` that has been given NAMES.
+    fn named(names: &[((Kind, &'static str), &str)]) -> Sealer {
+        let mut s = sealer("");
+        for &((kind, tag), orig) in names {
+            s.name(kind, orig, tag);
+        }
+        s
+    }
+
+    /// EXPECTED: all that is in S, a line or a part between two | each, tabs as
+    /// ^I and newlines as ^J.  A form with a ~ isn't mapped back.  Of a name's
+    /// forms in a blob only the one as given, in UTF-8: the other cases and
+    /// UTF-16 are `name_bin`'s doing.
+    #[track_caller]
+    fn holds(s: &Sealer, expected: &str) {
+        let (r, mut out) = (&s.r, Vec::new());
+        for e in &r.entries {
+            out.push(format!("{:?} {} = {}", e.kind, e.original, e.pseudonym));
+        }
+        let kept = r.kept.iter();
+        out.extend(kept.map(|(k, what, why)| format!("kept {k:?} {what}: {why}")));
+        let whole = r.whole_subs.iter();
+        out.extend(whole.map(|(k, from, to)| format!("whole {k:?} {from} > {to}")));
+        for x in &r.subs {
+            let back = if x.maps_back { "" } else { " ~" };
+            let keys = if x.in_keys { "" } else { " (not in keys)" };
+            out.push(format!("{:?} {} > {}{back}{keys}", x.edge, x.from, x.to));
+        }
+        let mut blobs = Vec::new();
+        for (from, to, _) in r.bin.iter().filter(|(from, ..)| !from.contains(&0)) {
+            let [f, t] = [from, to].map(|b| String::from_utf8_lossy(b));
+            let edge = r.bin_edges.get(from).map(|(e, _)| format!(" {e:?}"));
+            blobs.push(format!("blob {f} > {t}{}", edge.unwrap_or_default()));
+        }
+        blobs.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        out.append(&mut blobs);
+        let nodes = s.nodes.iter();
+        out.extend(nodes.map(|(from, to, label)| format!("node {from} > {to} of {label}")));
+        let plain = |l: String| l.replace('\t', "^I").replace('\n', "^J");
+        let out = out.into_iter().map(plain).collect::<Vec<_>>().join("\n");
+        let expected: Vec<&str> = expected.trim().split(['\n', '|']).map(str::trim).collect();
+        assert!(out == expected.join("\n"), "it holds:\n{out}");
+    }
+
+    #[test]
+    fn a_pseudonym_is_like_its_name() {
+        for (name, orig, pseudonym) in [
+            (LABEL, "PHOTOS 2", "LABEL1"),
+            (LABEL, "2024", "label1"),
+            (LABEL, "my-photos", "label-1"),
+            (LABEL, "Say \"hi\"", "label1\""),
+            (LABEL, "\u{c9}T\u{c9}-X", "LABEL-1\u{e9}"),
+            (LABEL, "\u{e8}\\", "label1\u{e9}\""),
+            (LABEL, "\u{e8}\u{fffd}\"", "label1\u{fffd}\""),
+            (HOST, "z\u{fc}rich", "host1"),
+            (SERIAL, "AB\"C\\D-9", "SERIAL-1"),
+            (SERIAL, "0042", "serial1"),
+        ] {
+            assert_eq!(named(&[(name, orig)]).r.entries[0].pseudonym, pseudonym);
+        }
+        // A number the dump has is passed over; each tag counts for itself.
+        let mut s = sealer("Label1 LABEL-2 host2");
+        s.name(Kind::Label, "photos", "label");
+        s.name(Kind::Label, "my-photos", "label");
+        s.name(Kind::Hostname, "tower", "host");
+        let names: Vec<_> = s.r.entries.iter().map(|e| &*e.pseudonym).collect();
+        assert_eq!(names, ["label2", "label-3", "host1"]);
+    }
+
+    #[test]
+    fn a_word_or_only_a_whole_value() {
+        for (name, word, whole) in [
+            (HOST, "nas", "nb"),
+            (HOST, "\u{fc}x", "Void"),
+            (USER, "zoey", "zoe"),
+            (LABEL, "abcd", "abc"),
+            // A key of the dump, but only as it is.
+            (LABEL, "DATA", "data"),
+        ] {
+            let s = named(&[(name, word), (name, whole)]);
+            assert!(s.word_sub(word) && !s.word_sub(whole), "{word}, {whole}");
+            let left: Vec<_> = s.r.whole_subs.iter().map(|w| (w.0, &*w.1)).collect();
+            assert_eq!(left, [(name.0, whole)]);
+        }
+    }
+
+    #[test]
+    fn a_labels_forms() {
+        let mut s = named(&[(LABEL, "T's\t/\\ \nb")]);
+        s.nodes.clear();
+        let expected = r#"
+        Label T's^I/\ ^Jb = label1" | Word T's^I/\ ^Jb > label1"
+        Word LABEL=T's^I/\ ^Jb > LABEL=label1" | Any LABEL="T's^I/\ ^Jb" > LABEL="label1""
+        Word PARTLABEL=T's^I/\ ^Jb > PARTLABEL=label1"
+        Any PARTLABEL="T's^I/\ ^Jb" > PARTLABEL="label1""
+        Word by-label/T\x27s\x09\x2f\x5c\x20\x0ab > by-label/label1\x22
+        Any by-label/"T\x27s\x09\x2f\x5c\x20\x0ab" > by-label/"label1\x22"
+        Word by-label/T's^I\x2f\x5c\x20^Jb > by-label/label1"
+        Any by-label/"T's^I\x2f\x5c\x20^Jb" > by-label/"label1""
+        Word by-partlabel/T\x27s\x09\x2f\x5c\x20\x0ab > by-partlabel/label1\x22
+        Any by-partlabel/"T\x27s\x09\x2f\x5c\x20\x0ab" > by-partlabel/"label1\x22"
+        Word by-partlabel/T's^I\x2f\x5c\x20^Jb > by-partlabel/label1"
+        Any by-partlabel/"T's^I\x2f\x5c\x20^Jb" > by-partlabel/"label1""
+        Word label=T's^I/\ ^Jb > label=label1" | Any label="T's^I/\ ^Jb" > label="label1""
+        Word partlabel=T's^I/\ ^Jb > partlabel=label1"
+        Any partlabel="T's^I/\ ^Jb" > partlabel="label1"" | Word T's\t/\\ \nb > label1\" ~
+        Word 'T'\''s^I/\ ^Jb' > 'label1"' ~ | Word T's\011/\134\040\012b > label1" ~
+        Word T\x27s\x09\x2f\x5c\x20\x0ab > label1\x22 ~ | blob T's^I/\ ^Jb > Label1"xx
+        blob T\x27s\x09\x2f\x5c\x20\x0ab > Label1\x22xxxxxxxxxxxxxxxxx"#;
+        holds(&s, expected);
+        // Too short for a word: in a blob only after what says it is a label.
+        let mut s = named(&[(LABEL, "1")]);
+        s.r.subs.clear();
+        let expected = r#"
+        Label 1 = label1 | whole Label 1 > label1 | blob LABEL=1 > LABEL=x Word
+        blob LABEL="1 > LABEL="x Right | blob PARTLABEL=1 > PARTLABEL=x Word
+        blob PARTLABEL="1 > PARTLABEL="x Right | blob by-label/1 > by-label/x Word
+        blob by-label/"1 > by-label/"x Right | blob by-partlabel/1 > by-partlabel/x Word
+        blob by-partlabel/"1 > by-partlabel/"x Right | blob label=1 > label=x Word
+        blob label="1 > label="x Right | blob partlabel=1 > partlabel=x Word
+        blob partlabel="1 > partlabel="x Right"#;
+        holds(&s, expected);
+    }
+
+    #[test]
+    fn geom_nodes_that_are_not_the_plain_name() {
+        let long = "x".repeat(60);
+        let labels = ["plain", " a/b c", "Quux\\ly", " \t ", "a/../b c", &long];
+        let mut s = named(&labels.map(|l| (LABEL, l)));
+        std::mem::take(&mut s.r);
+        let expected = r"
+        node gpt_a_b%20c > gpt_label2 of  a/b c | node gpt/a/b%20c > gpt/label2 of  a/b c
+        node label/a/b%20c > label/label2 of  a/b c | node ufs/a/b%20c > ufs/label2 of  a/b c
+        node gpt_Quux\ly > gpt_label3%22 of Quux\ly | node gpt/Quux\ly > gpt/label3%22 of Quux\ly
+        node label/Quux\ly > label/label3%22 of Quux\ly
+        node ufs/Quux\ly > ufs/label3%22 of Quux\ly";
+        holds(&s, expected);
+    }
+
+    #[test]
+    fn hosts_and_users() {
+        // The second amy adds nothing; another kind has its own.
+        let mut s = named(&[(HOST, "a-pc"), (HOST, "a-"), (USER, "zoey"), (USER, "amy")]);
+        s.name(Kind::User, "amy", "user");
+        s.name(Kind::Hostname, "zoey", "host");
+        let expected = r"
+        Hostname a-pc = host-1 | Hostname a- = host-2 | User zoey = user1 | User amy = user2
+        Hostname zoey = host3 | whole Hostname a- > host-2 | whole User amy > user2 | Word a-pc > host-1
+        Word a--pc > host--1 | Word zoey > user1 | Right /home/zoey > /home/user1
+        Right @home/zoey > @home/user1 | Right /media/zoey > /media/user1
+        Any USERDATA/zoey_ > USERDATA/user1_ | Right /home/amy > /home/user2
+        Right @home/amy > @home/user2 | Right /media/amy > /media/user2
+        Any USERDATA/amy_ > USERDATA/user2_ | Word zoey > host3 | blob a-pc > xxx1 Word | blob a--pc > xxxx2 Word
+        blob zoey > xxx3 Word | blob /home/amy > /home/xx4 Right";
+        holds(&s, expected);
+    }
+
+    #[test]
+    fn serials() {
+        let expected = r"
+        Serial  WD  12 34-5  = SERIAL-1 | Word  WD  12 34-5  > SERIAL-1
+        Word WD  12 34-5 > SERIAL-1 | Left WD  12 34-5 > SERIAL-1 | Word WD_12_34-5 > XXXXXXXXX1
+        Word WD__12_34-5 > XXXXXXXXXX2 | Word WD 12 34-5 > SERIAL-1XX
+        Word  WD  12 34--5  > SERIAL--1 | blob  WD  12 34-5  > SERIAL-1XXXXX
+        blob WD  12 34-5 > SERIAL-1XXX | blob WD 12 34-5 > SERIAL-1XX | blob WD_12_34-5 > XXXXXXXXX1
+        blob WD__12_34-5 > XXXXXXXXXX2 | blob  WD  12 34--5  > SERIAL--1XXXXX";
+        holds(&named(&[(SERIAL, " WD  12 34-5 ")]), expected);
+        let mut s = named(&[(SERIAL, " 123 "), (SERIAL, "qm 001")]);
+        s.r.bin.clear();
+        let expected = r"
+        Serial qm 001 = serial1 | kept Serial  123 : too short to identify anything
+        Word qm 001 > serial1 | Left qm 001 > serial1 | Word qm_001 > xxxxx2";
+        holds(&s, expected);
+    }
+
+    #[test]
+    fn labels_kept_or_named_through_a_host() {
+        let md_default = "an md array named after a default hostname";
+        for (labels, expected) in [
+            // Replaced through a host in it ("nb" is too short to be a word).
+            (
+                "tower:0 | tower: | rl_tower | debian:0 | oldbox:my_tower",
+                "",
+            ),
+            ("towers | swaps | Tank | nb:0", "label1"),
+            ("EFI | swap12* | GRUB2 | Void3", "a default name"),
+            ("gnomeos_usr_5 | Fedora-44-arm64", "a default name"),
+            ("tank", "a ZFS pool's name, part of the layout"),
+            ("Debian:127 | void:0 | :7", md_default),
+            // md's host and name, each with its own pseudonym or kept.
+            ("oldbox:media", "host4:label1"),
+            ("my-box:a_b.c-d", "host-4:label-1"),
+            ("oldbox:boot", "host4:boot"),
+            ("localhost.a:pv00", "localhost.a:label1"),
+            // Not two such parts: as any other label.
+            ("oldbox: | oldbox:12 | oldbox:nb | oldbox:a:b", "label1"),
+            ("oldbox:my media | old_box:x | 9box:x | :x", "label1"),
+        ] {
+            for label in labels.split(" | ") {
+                let hosts = ["tower", "debian", "nb"];
+                let mut s = named(&hosts.map(|h| (HOST, h)));
+                s.c.pool_labels.insert("tank".into());
+                s.c.md_labels.insert(label.to_string());
+                s.label(label, &hosts.map(str::to_string));
+                let whole = s.r.whole_subs.iter().find(|w| w.1 == label);
+                let entry = s.r.entries.iter().find(|e| e.original == label);
+                let kept = s.r.kept.iter().find(|k| k.1 == label).map(|k| &k.2);
+                let got = whole.map(|w| &w.2).or(entry.map(|e| &e.pseudonym));
+                assert_eq!(got.or(kept).map_or("", |s| s), expected, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn key_files_and_secrets() {
+        for (orig, pseudonym) in [
+            ("/home/Amy/a.b.bin", "/home/user1/keyfile1.bin"),
+            ("/etc/x.ABCD", "/etc/keyfile1.ABCD"),
+            ("/etc/x.abcde", "/etc/keyfile1"),
+            ("/etc/x.", "/etc/keyfile1."),
+            // A name as the ending, in any case, or a string to strip in it.
+            ("/etc/x.AMY", "/etc/keyfile1"),
+            ("/etc/x.qzq1", "/etc/keyfile1"),
+            ("bare", "/keyfile1"),
+        ] {
+            let mut names = named(&[(USER, "Amy")]);
+            names.strip("qzq");
+            names.r.index();
+            let mut s = sealer("");
+            s.names = names.r;
+            s.path(Kind::KeyFile, orig);
+            assert_eq!(s.r.entries[0].pseudonym, pseudonym, "{orig}");
+        }
+        let mut s = sealer("");
+        for key in ["/etc/k.x", "/etc/k.x", "/k2", "/run/keystore/a.key"] {
+            s.path(Kind::KeyFile, key);
+        }
+        s.path(Kind::Secret, "/run/keystore/x");
+        let expected = r"
+        KeyFile /etc/k.x = /etc/keyfile1.x | KeyFile /k2 = /keyfile2
+        Secret /run/keystore/x = REDACTED1
+        kept KeyFile /run/keystore/a.key: Ubuntu's ZFS keystore, the same on every install
+        Right /k.x > /keyfile1.x | Any /etc/k.x > /etc/keyfile1.x | Any /k2 > /keyfile2
+        Any /run/keystore/x > REDACTED1 | blob /etc/k.x > xxxxxxx1
+        blob /run/keystore/x > redacted1xxxxxx";
+        holds(&s, expected);
+    }
+
+    /// `keyed` for NAME in FORMS, where _ stands for it.
+    fn keyed(s: &mut Sealer, kind: Kind, name: &str, forms: &[&str]) {
+        let around = forms.iter().filter_map(|form| form.split_once('_'));
+        let forms = around.map(|(before, after)| [before, name, after].map(str::to_string));
+        s.keyed(kind, name, &forms.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn values_where_their_context_says_so() {
+        let mut s = sealer("");
+        let forms = "_@ @_ _:/ /media/_ //_ //_/ nbd:_: _:3300 @_@";
+        let forms: Vec<_> = forms.split(' ').collect();
+        keyed(&mut s, Kind::Hostname, "nas", &forms);
+        keyed(&mut s, Kind::User, "amy", &["_,"]);
+        // Written otherwise there than it was learned.
+        s.keyed(Kind::User, "Bo", &[["by ", "BO", ""].map(str::to_string)]);
+        // A secret's forms are taken as they are, and map back.
+        s.path(Kind::Secret, "/zelda");
+        s.r.bin.clear();
+        keyed(&mut s, Kind::Secret, "/zelda", &["nas:_", "_:/"]);
+        keyed(&mut s, Kind::Secret, "/bko", &["sftp:_"]);
+        let expected = r"
+        Hostname nas = host1 | User amy = user1 | User Bo = user2 | Secret /zelda = REDACTED1
+        Secret /bko = REDACTED2 | whole Hostname nas > host1 | whole User amy > user1
+        whole User Bo > user2 | Login nas > host1 ~ | Login @nas > @host1 ~
+        Login nas:/ > host1:/ ~ | Right /media/nas > /media/host1 ~ | Name //nas > //host1 ~
+        Left //nas/ > //host1/ ~ | Left nbd:nas: > nbd:host1: ~ | Left nas:3300 > host1:3300 ~
+        Left @nas@ > @host1@ ~ | List amy > user1 ~ | Name by BO > by user2 ~
+        Any /zelda > REDACTED1 | Right nas:/zelda > nas:REDACTED1 | Right /zelda:/ > REDACTED1:/
+        Right sftp:/bko > sftp:REDACTED2";
+        holds(&s, expected);
+        // Replaced as a word already, known already, kept.
+        let mut s = named(&[(HOST, "tower"), (HOST, "nb")]);
+        s.r.bin.clear();
+        for host in ["tower", "nb", "LocalHost"] {
+            keyed(&mut s, Kind::Hostname, host, &["//_"]);
+        }
+        keyed(&mut s, Kind::User, "VOID", &["//_"]);
+        keyed(&mut s, Kind::User, "localhost", &["//_"]);
+        let expected = r"
+        Hostname tower = host1 | Hostname nb = host2 | User localhost = user1
+        kept Hostname LocalHost: an installer's or the system's default | whole Hostname nb > host2
+        whole User localhost > user1 | Word tower > host1 | Name //nb > //host2 ~
+        Name //localhost > //user1 ~";
+        holds(&s, expected);
+    }
+
+    #[test]
+    fn an_address_and_strings_to_strip() {
+        let mut s = sealer("stripped1");
+        s.entry(Kind::Address, "192.0.2.7", "address1");
+        s.entry(Kind::Address, "amy@example.org", "address2");
+        for address in ["192.0.2.7", "amy@example.org", "192.0.2.8"] {
+            s.unspaced(address);
+        }
+        s.sub("sesame", "label1", Edge::Word);
+        s.sub("mellon", "label2", Edge::Any);
+        s.strip("sesame");
+        s.strip("mellon");
+        let expected = r"
+        Address 192.0.2.7 = address1 | Address amy@example.org = address2 | Id sesame = stripped2
+        Id mellon = stripped3 | Left 192.0.2.7Unable to find > address1Unable to find
+        Word sesame > label1 | Any mellon > label2 | Any sesame > stripped2 (not in keys)
+        blob sesame > xxxxx1 Word | blob mellon > xxxxx2 Word";
+        holds(&s, expected);
+        assert_eq!(s.r.stripped, ["stripped2", "stripped3"]);
+    }
+}

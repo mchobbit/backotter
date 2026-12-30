@@ -97,40 +97,43 @@ fn after_kind<'a>(address: &'a str, kinds: &[&str]) -> Option<&'a str> {
 
 /// REPO, an address, with its password as `REDACTED`.
 pub(crate) fn shown(repo: &str) -> String {
-    password(repo).map_or_else(
-        || repo.to_string(),
-        |(_, from, to)| format!("{}REDACTED{}", &repo[..from], &repo[to..]),
-    )
+    match password(repo) {
+        Some((_, from, to)) => format!("{}REDACTED{}", &repo[..from], &repo[to..]),
+        None => repo.to_string(),
+    }
 }
 
 /// Whether REPO has `REDACTED` for its password, as a run's record has it:
 /// it isn't the address the run was given.
 pub(crate) fn is_hidden(repo: &str) -> bool {
-    repo.match_indices("REDACTED").any(|(k, hidden)| {
-        let before = repo[..k].trim_end_matches(['"', '\'']);
-        // (Not a report's name for something, `REDACTED1`.)
-        let word = !repo[k + hidden.len()..].starts_with(char::is_alphanumeric);
-        word && (before.is_empty() || before.ends_with([':', '=']))
+    repo.match_indices("REDACTED").any(|(at, redacted)| {
+        let before = repo[..at].trim_end_matches(['"', '\'']);
+        let is_value = before.is_empty() || before.ends_with([':', '=']);
+        // A report's name for something is longer: `REDACTED1`.
+        let is_whole = !repo[at + redacted.len()..].starts_with(char::is_alphanumeric);
+        is_value && is_whole
     })
 }
 
 /// A, an argument that load refuses, as its message and a report show it: a
 /// flag's name or a .json layout; all else may be a password.
 pub(crate) fn refused(a: &str) -> String {
-    let (flag, value) = a.split_once('=').map_or((a, ""), |(f, _)| (f, "=REDACTED"));
-    let long = flag
+    // autorewritten
+    let (flag, value) = match a.split_once('=') {
+        Some((flag, _)) => (flag, "=REDACTED"),
+        None => (a, ""),
+    };
+    let is_short = flag.len() == 2 && flag.starts_with('-');
+    let is_long = flag
         .strip_prefix("--")
         .is_some_and(|name| name.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'));
-    let json = std::path::Path::new(a)
-        .extension()
-        .is_some_and(|e| e == "json");
-    if long || flag.len() == 2 && flag.starts_with('-') {
-        format!("{flag}{value}")
-    } else if json && !a.contains(['@', ':']) {
-        a.to_string()
-    } else {
-        "REDACTED".into()
+    if is_short || is_long {
+        return format!("{flag}{value}");
     }
+
+    let extension = std::path::Path::new(a).extension();
+    let is_layout = extension.is_some_and(|e| e == "json") && !a.contains(['@', ':']);
+    if is_layout { a } else { "REDACTED" }.to_string()
 }
 
 /// The passwords of a load run's arguments, to hide in what the run said:

@@ -339,74 +339,69 @@ pub fn layout_pools(layout: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether S is on the recorded disks: the dump placed its device, or it
-/// is a dataset of one of their pools.
+/// Whether S is on the recorded disks: the dump placed its device, or it is
+/// a dataset of one of their POOLS (and so is what its hint mounts).
 pub fn on_recorded(s: &Source, pools: &BTreeSet<String>) -> bool {
-    if s.device.is_some() {
-        return true;
-    }
-    if s.fstype != "zfs" {
-        return false;
-    }
-    let ds = s
-        .hint
-        .as_ref()
-        .map_or(s.source.as_str(), |h| h.device.as_str());
-    pools.contains(pool_of(ds)) && pools.contains(pool_of(&s.source))
+    let recorded = |ds: &str| pools.contains(pool_of(ds));
+    s.device.is_some()
+        || (s.fstype == "zfs"
+            && recorded(&s.source)
+            && s.hint.as_ref().is_none_or(|h| recorded(&h.device)))
 }
 
-/// The tree's entries from SOURCES, parents first, and what is said of
-/// the sources left out of it; refusals go to R.
+/// The tree's entries from SOURCES, parents first, and what is said of the
+/// sources that aren't on the recorded disks.  POOLS are the pools on those
+/// disks; refusals go to R.
 pub fn select(
     sources: &[Source],
     pools: &BTreeSet<String>,
     r: &mut Refusals,
 ) -> (Vec<Entry>, Vec<String>) {
+    // autorewritten
     let mut entries = Vec::new();
     let mut said = Vec::new();
     for s in sources {
-        if s.fstype == "raw" {
+        let (path, fstype, source) = (&s.path, &s.fstype, &s.source);
+        if fstype == "raw" {
             r.add(
                 "raw_source",
                 format!(
-                    "{}: a raw partition or volume ({}), which this bko-backup doesn't back up (a system with them is refused in v1)",
-                    s.path, s.source
+                    "{path}: a raw partition or volume ({source}), which this bko-backup doesn't back up (a system with them is refused in v1)"
                 ),
             );
-            continue;
-        }
-        if !on_recorded(s, pools) {
+        } else if !on_recorded(s, pools) {
             said.push(format!(
-                "{} ({} {}) isn't on the recorded disks: not in the backup",
-                s.path, s.fstype, s.source
+                "{path} ({fstype} {source}) isn't on the recorded disks: not in the backup"
             ));
-            continue;
+        } else if let Some(origin) = origin(s) {
+            entries.push(Entry {
+                path: path.clone(),
+                fstype: fstype.clone(),
+                source: source.clone(),
+                device: s.device.clone(),
+                subvol: s.subvol.clone(),
+                origin,
+            });
+        } else {
+            r.add(
+                "unhinted",
+                format!(
+                    "{path} ({fstype} {source}): the running system doesn't mount it and the dump says no way to mount it for the backup, so a restore would make it empty"
+                ),
+            );
         }
-        let origin = match (&s.from, &s.hint) {
-            (Some(f), _) => Origin::Live { from: f.clone() },
-            (None, Some(h)) => Origin::Hint(h.clone()),
-            (None, None) => {
-                r.add(
-                    "unhinted",
-                    format!(
-                        "{} ({} {}): the running system doesn't mount it and the dump says no way to mount it for the backup, so a restore would make it empty",
-                        s.path, s.fstype, s.source
-                    ),
-                );
-                continue;
-            }
-        };
-        entries.push(Entry {
-            path: s.path.clone(),
-            fstype: s.fstype.clone(),
-            source: s.source.clone(),
-            device: s.device.clone(),
-            subvol: s.subvol.clone(),
-            origin,
-        });
     }
     sort_parents_first(&mut entries);
     (entries, said)
+}
+
+/// Where S's files come from: the live mount if there is one, else the hint;
+/// None with neither.
+fn origin(s: &Source) -> Option<Origin> {
+    match &s.from {
+        Some(from) => Some(Origin::Live { from: from.clone() }),
+        None => s.hint.clone().map(Origin::Hint),
+    }
 }
 
 /// Sorts by path component by component: a parent always before what is

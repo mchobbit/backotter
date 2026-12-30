@@ -360,3 +360,276 @@ pub fn bye(why: &str, code: i32) -> Obj {
         .set("code", code)
         .set_some("want", want)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::{Choose, Cycle, CycleRow, Input, Menu, Message, Passphrase, Password};
+    use crate::ui::{Progress, Question, Radio, Review, SerialRow, TextView, Words};
+
+    fn o(s: &str) -> Clean {
+        Clean::ours(s)
+    }
+
+    fn c() -> Chrome {
+        Chrome::ours("S", "T")
+    }
+
+    /// `text` with what most dialogs share written out: CHROME (`c()`'s),
+    /// and the buttons OK, BACK and CLOSE.
+    fn full(text: &str) -> String {
+        let chrome = r#"{"screen":"S","title":"T","keys":null,"first":false,"banner":""}"#;
+        text.replace("CHROME", &format!(r#""chrome":{chrome}"#))
+            .replace("OK", r#"{"label":"OK","key":null,"act":"ok"}"#)
+            .replace("BACK", r#"{"label":"Back","key":null,"act":"back"}"#)
+            .replace("CLOSE", r#"{"label":"Close","key":null,"act":"ok"}"#)
+    }
+
+    /// Each message is sent as its line of `lines` and a newline.
+    fn check(messages: Vec<Obj>, lines: &str) {
+        let lines: Vec<&str> = lines.trim().lines().collect();
+        assert_eq!(messages.len(), lines.len());
+        for (message, want) in messages.into_iter().zip(lines) {
+            assert_eq!(line(message), full(want.trim()) + "\n");
+        }
+    }
+
+    #[test]
+    fn the_chrome_and_the_buttons() {
+        let mut m = Message::new(c().first(), o("a \"b\" \\ é\nc"));
+        m.chrome.keys = Some(o("Enter: go on"));
+        m.chrome.banner = o("DRY RUN");
+        let quote = Button::new("Quote", Some('"'), Act::Back);
+        m.buttons = vec![Button::shell(), Button::other("Log", None, 0), quote];
+        check(
+            vec![message(u64::MAX, &m)],
+            r#"{"type":"message","id":18446744073709551615,"chrome":{"screen":"S","title":"T","keys":"Enter: go on","first":true,"banner":"DRY RUN"},"buttons":[{"label":"Shell","key":"s","act":"shell"},{"label":"Log","key":null,"act":"other","n":0},{"label":"Quote","key":"\"","act":"back"}],"text":"a \"b\" \\ é\nc","focus":0,"esc_back":false}"#,
+        );
+    }
+
+    /// Dialogs as `new` makes them, and with every field set: what isn't
+    /// there is sent too, as null, "" or [].
+    #[test]
+    fn dialogs_bare_and_with_every_field() {
+        let items = vec![(o("a\nb"), o("d")), (o("e"), o("f"))];
+        let mut actions = Menu::new(c(), o("t"), items);
+        (actions.start, actions.focus_button) = (1, Some(3));
+        (actions.after, actions.notice) = (o("aft"), Some(o("not")));
+        let mut pick = Radio::new(c(), o("t"), vec![o("a"), o("b")], Some(1));
+        (pick.none, pick.after, pick.try_it) = (o("no"), o("aft"), Some(o("try")));
+        pick.blocked = vec![(0, o("why")), (7, o("too"))];
+        let mut either = Choose::new(c(), o("t"), vec![o("a"), o("b")], Some(1));
+        (either.none, either.between, either.after) = (o("no"), o("btw"), o("aft"));
+        (either.value, either.focus_field) = (r#"C:\"x""#.to_string(), true);
+        let mut wide = Input::new(c(), o("t"));
+        wide.max = 257;
+        let mut field = Input::new(c(), o("t"));
+        (field.value, field.max, field.after) = ("vé\t".to_string(), 255, o("aft"));
+        (field.label, field.notice) = (Some((o("lab"), 5)), Some(o("not")));
+        let mut secret = Password::new(c(), o("t"));
+        secret.after = o("aft");
+        let mut secrets = Passphrase::new(c(), o("t"), vec![o("a"), o("b")]);
+        (secrets.after, secrets.notice) = (o("aft"), Some(o("not")));
+        let mut ask = Question::new(c(), o("t"));
+        (ask.yes, ask.no, ask.no_first) = (o("Y"), o("N"), true);
+        (ask.esc_no, ask.buttons) = (true, vec![Button::back()]);
+        let mut say = Message::new(c(), o("t"));
+        (say.focus, say.esc_back) = (2, true);
+        let mut gauge = Progress::new(c(), o("t"));
+        (gauge.after, gauge.buttons) = (o("aft"), vec![Button::ok()]);
+        gauge.hidden = vec![Button::other("Log", Some('l'), 7)];
+
+        check(
+            vec![
+                menu(1, &Menu::new(c(), o("t"), vec![])),
+                menu(2, &actions),
+                radio(3, &Radio::new(c(), o("t"), vec![], None), false),
+                radio(4, &pick, true),
+                choose(5, &Choose::new(c(), o("t"), vec![], None)),
+                choose(6, &either),
+                input(7, &wide),
+                input(8, &field),
+                password(9, &secret),
+                passphrase(10, &Passphrase::new(c(), o("t"), vec![])),
+                passphrase(11, &secrets),
+                question(12, &Question::new(c(), o("t"))),
+                question(13, &ask),
+                message(14, &say),
+                progress(15, &gauge),
+            ],
+            r#"
+            {"type":"menu","id":1,CHROME,"buttons":[OK,BACK],"text":"t","items":[],"start":0,"focus_button":null,"after":"","notice":null}
+            {"type":"menu","id":2,CHROME,"buttons":[OK,BACK],"text":"t","items":[["a\nb","d"],["e","f"]],"start":1,"focus_button":3,"after":"aft","notice":"not"}
+            {"type":"radio","id":3,CHROME,"buttons":[OK,BACK],"text":"t","items":[],"chosen":null,"none":"Pick one first: move to it with the arrows.","after":"","try_it":null,"blocked":[],"live":false}
+            {"type":"radio","id":4,CHROME,"buttons":[OK,BACK],"text":"t","items":["a","b"],"chosen":1,"none":"no","after":"aft","try_it":"try","blocked":[[0,"why"],[7,"too"]],"live":true}
+            {"type":"choose","id":5,CHROME,"buttons":[OK,BACK],"text":"t","items":[],"chosen":null,"none":"Pick one first: move to it with the arrows.","between":"","value":"","focus_field":false,"after":""}
+            {"type":"choose","id":6,CHROME,"buttons":[OK,BACK],"text":"t","items":["a","b"],"chosen":1,"none":"no","between":"btw","value":"C:\\\"x\"","focus_field":true,"after":"aft"}
+            {"type":"input","id":7,CHROME,"buttons":[OK,BACK],"text":"t","value":"","max":256,"label":null,"after":"","notice":null}
+            {"type":"input","id":8,CHROME,"buttons":[OK,BACK],"text":"t","value":"vé\t","max":255,"label":["lab",5],"after":"aft","notice":"not"}
+            {"type":"password","id":9,CHROME,"buttons":[OK,BACK],"text":"t","after":"aft"}
+            {"type":"passphrase","id":10,CHROME,"buttons":[OK,BACK],"text":"t","labels":[],"after":"","notice":null}
+            {"type":"passphrase","id":11,CHROME,"buttons":[OK,BACK],"text":"t","labels":["a","b"],"after":"aft","notice":"not"}
+            {"type":"question","id":12,CHROME,"buttons":[],"text":"t","yes":"Yes","no":"No","no_first":false,"esc_no":false}
+            {"type":"question","id":13,CHROME,"buttons":[BACK],"text":"t","yes":"Y","no":"N","no_first":true,"esc_no":true}
+            {"type":"message","id":14,CHROME,"buttons":[OK],"text":"t","focus":2,"esc_back":true}
+            {"type":"progress","id":15,CHROME,"buttons":[OK],"text":"t","after":"aft","hidden":[{"label":"Log","key":"l","act":"other","n":7}]}
+            "#,
+        );
+    }
+
+    #[test]
+    fn review_and_cycle() {
+        let disk = SerialRow {
+            text: o("sda"),
+            expect: "F3A9C1".to_string(),
+            width: 8,
+            ask: o("plain"),
+            wrong: o("bad"),
+            confirmed: o("plain"),
+        };
+        let other_disk = SerialRow {
+            text: o("sdb"),
+            expect: "77".to_string(),
+            ..disk.clone()
+        };
+        let mut disks = Review {
+            chrome: c(),
+            text: o("t"),
+            rows: vec![disk, other_disk],
+            after: o("aft"),
+            blocked: Some(o("blk")),
+            notice: None,
+            plain: o("plain"),
+            buttons: vec![Button::back()],
+        };
+        let blocked = review(1, &disks, &["f3".to_string(), "\"".to_string()]);
+        (disks.rows, disks.blocked, disks.notice) = (vec![], None, Some(o("not")));
+        let types = CycleRow {
+            label: o("lab"),
+            choices: vec![o("ext4"), o("xfs")],
+            start: 1,
+            note: o("not"),
+        };
+        let no_types = CycleRow {
+            label: o("two"),
+            choices: vec![],
+            start: 0,
+            note: o(""),
+        };
+        let filesystems = Cycle {
+            chrome: c(),
+            text: o("t"),
+            rows: vec![types, no_types],
+            after: o("aft"),
+            as_was: o("was"),
+            changed: o("chg"),
+            cant: o("cnt"),
+            buttons: vec![Button::ok()],
+        };
+        check(
+            vec![blocked, review(2, &disks, &[]), cycle(3, &filesystems)],
+            r#"
+            {"type":"review","id":1,CHROME,"buttons":[BACK],"text":"t","rows":[{"text":"sda","expect":"F3A9C1","width":8,"wrong":"bad"},{"text":"sdb","expect":"77","width":8,"wrong":"bad"}],"after":"aft","blocked":"blk","notice":null,"typed":["f3","\""]}
+            {"type":"review","id":2,CHROME,"buttons":[BACK],"text":"t","rows":[],"after":"aft","blocked":null,"notice":"not","typed":[]}
+            {"type":"cycle","id":3,CHROME,"buttons":[OK],"text":"t","rows":[{"label":"lab","choices":["ext4","xfs"],"start":1,"note":"not"},{"label":"two","choices":[],"start":0,"note":""}],"after":"aft","as_was":"was","changed":"chg","cant":"cnt"}
+            "#,
+        );
+    }
+
+    #[test]
+    fn words_come_with_the_whole_list() {
+        let mut d = Words::new(c(), o("t"), o("plain"));
+        d.after = o("aft");
+        let text = line(words(1, &d));
+        let start = r#"{"type":"words","id":1,CHROME,"buttons":[OK,BACK],"text":"t","after":"aft","count":12,"unique":4,"word_max":8,"list":["abandon","ability","#;
+        let list = text.strip_prefix(&full(start)).expect(&text);
+        assert!(list.ends_with(",\"zone\",\"zoo\"]}\n"), "{list}");
+        assert_eq!(list.split(',').count(), 2046);
+    }
+
+    #[test]
+    fn what_is_no_dialog() {
+        let at = Tick::At {
+            text: Some(o("t")),
+            pct: Some(0),
+            line: o("l"),
+            next_ms: 9,
+        };
+        check(
+            vec![
+                hello(false, "1.2", "illumos"),
+                hello(true, "", ""),
+                tick(1, None, None, &o("")),
+                tick_of(2, &at),
+                tick_of(3, &Tick::Done),
+                refused(4, &o("no")),
+                error(Some(0), "too long"),
+                error(None, "not json"),
+                shell(5),
+                bye("signal", 143),
+                bye("version", 3),
+            ],
+            r#"
+            {"bko_rescue_ui":1,"type":"hello","program":"bko-rescue","version":"1.2","dry_run":false,"os":"illumos"}
+            {"bko_rescue_ui":1,"type":"hello","program":"bko-rescue","version":"","dry_run":true,"os":""}
+            {"type":"tick","id":1,"text":null,"pct":null,"line":""}
+            {"type":"tick","id":2,"text":"t","pct":0,"line":"l"}
+            {"type":"tick","id":3,"done":true}
+            {"type":"refused","id":4,"notice":"no"}
+            {"type":"error","id":0,"why":"too long"}
+            {"type":"error","id":null,"why":"not json"}
+            {"type":"shell","id":5}
+            {"type":"bye","why":"signal","code":143}
+            {"type":"bye","why":"version","code":3,"want":1}
+            "#,
+        );
+    }
+
+    /// Checks that a view of `lines` is sent with the lines `kept`, written
+    /// as JSON.  Returns the message's length.
+    fn view_keeps(title: &str, lines: &[&str], kept: &[&str]) -> usize {
+        let lines = lines.iter().map(|l| o(l)).collect();
+        let got = line(view(1, &TextView::new(Chrome::ours("S", title), lines)));
+        let start = full(r#"{"type":"view","id":1,CHROME,"buttons":[CLOSE],"lines":["#);
+        let start = start.replace(r#""T""#, &format!(r#""{title}""#));
+        let want = start + &kept.join(",") + "]}\n";
+        // Not assert_eq: it would print both.
+        assert!(got == want, "{} bytes, not {}", got.len(), want.len());
+        got.len()
+    }
+
+    #[test]
+    fn a_view_is_cut_past_out_max() {
+        assert_eq!(OUT_MAX, 4 * 1024 * 1024);
+        let keeps = |lines: &[&str], kept: &[&str]| view_keeps("T", lines, kept);
+        let left = |n| format!(r#""({n} earlier lines left out: too many to send)""#);
+        let quoted = |s: &str| format!(r#""{s}""#);
+        let x = "x".repeat(OUT_MAX);
+        // What the lines can take, their quotes and commas counted: all of
+        // them, and those kept after a cut.
+        let all = OUT_MAX - keeps(&[], &[]);
+        let cut = all - 256;
+
+        // One line: whole at the limit, or not at all.
+        let fits = &x[..all - 2];
+        assert_eq!(keeps(&[fits], &[&quoted(fits)]), OUT_MAX);
+        keeps(&[&x[..all - 1]], &[&left(1)]);
+
+        // A newline takes two bytes, the comma between lines one.
+        let fits = &x[..all - 7];
+        assert_eq!(keeps(&[fits, "\n"], &[&quoted(fits), r#""\n""#]), OUT_MAX);
+        keeps(&[&x[..all - 6], "\n"], &[&left(1), r#""\n""#]);
+
+        // After a cut: the last lines, up to the first that doesn't fit,
+        // though the ones before it would.
+        let (some, fits) = (&x[..300], &x[..cut - 8]);
+        keeps(&[some, fits, "\\"], &[&left(1), &quoted(fits), r#""\\""#]);
+        keeps(&["a", some, &x[..cut - 7], "\\"], &[&left(3), r#""\\""#]);
+        // Bytes count, not characters.
+        keeps(&[some, fits, "é"], &[&left(1), &quoted(fits), r#""é""#]);
+        keeps(&["a", some, &x[..cut - 7], "é"], &[&left(3), r#""é""#]);
+
+        // Even where the title alone is too much, the note is sent.
+        assert!(view_keeps(&x, &["a"], &[&left(1)]) > OUT_MAX);
+    }
+}

@@ -93,7 +93,7 @@ impl Serials {
         items_need(&self.heights())
     }
 
-    /// Put the focus on field `i`.
+    /// Put the focus on field `i`, if there is one, and scroll to it.
     pub fn focus(&mut self, i: usize) {
         if i < self.rows.len() {
             self.cur = i;
@@ -103,34 +103,25 @@ impl Serials {
 
     /// The next field; false at the last.
     pub fn advance(&mut self) -> bool {
-        if self.cur + 1 < self.rows.len() {
+        let more = self.cur + 1 < self.rows.len();
+        if more {
             self.focus(self.cur + 1);
-            true
-        } else {
-            false
         }
+        more
     }
 
     /// A character, Space, Backspace, Up or Down; true when something
     /// changed.
     pub fn key(&mut self, k: Key) -> bool {
-        let Some(v) = self.values.get_mut(self.cur) else { return false };
+        // autorewritten
+        let Some(value) = self.values.get_mut(self.cur) else { return false };
         match k {
-            Key::Char(c) if !c.is_control() => {
-                if v.chars().count() >= VALUE_MAX {
-                    return false;
-                }
-                v.push(c);
+            Key::Char(c) if !c.is_control() && value.chars().count() < VALUE_MAX => {
+                value.push(c);
                 true
             }
-            Key::Space => {
-                if v.chars().count() >= VALUE_MAX {
-                    return false;
-                }
-                v.push(' ');
-                true
-            }
-            Key::Backspace => v.pop().is_some(),
+            Key::Space => self.key(Key::Char(' ')),
+            Key::Backspace => value.pop().is_some(),
             Key::Up if self.cur > 0 => {
                 self.focus(self.cur - 1);
                 true

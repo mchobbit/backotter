@@ -1,27 +1,37 @@
-//! rustic-bko's standard error, filtered (docs/design/bko-backup.md,
-//! "Secrets"): the port of testvm/realworld/backshot1/bs1-rustic's awk
-//! filter.  A REST login's password reaches rustic-bko only in
-//! `RUSTIC_REPOSITORY`; rustic-bko writes it as `***` in its own lines,
-//! but some of its errors name the repository as it got it (a backend
-//! that won't load, a URL that won't parse), so every line it writes on
-//! standard error is filtered before a log or a message sees it: each
-//! secret, percent-encoded and raw, becomes `***`.  Its standard output
-//! (dump's bytes, JSON) is left alone, as bs1-rustic leaves it.
+//! Takes the secrets out of what rustic-bko and the hooks write, before a
+//! log or a message sees it (docs/design/bko-backup.md, "Secrets" and
+//! "Hooks"): each one, percent-encoded or raw, becomes `***`.
 //!
-//! The repository password is never read by bko-backup (state.rs):
-//! rustic-bko reads it from its file and never writes it.  bko-holt's
-//! scrubs (`password=`, recovery keys) run after, as a last net.
+//! For rustic-bko's standard error, this is the port of
+//! testvm/realworld/backshot1/bs1-rustic's awk filter.  A REST login's
+//! password reaches rustic-bko only in `RUSTIC_REPOSITORY`.  rustic-bko
+//! writes it as `***` in its own lines, but some of its errors name the
+//! repository as it got it (a backend that won't load, a URL that won't
+//! parse).  Its standard output (dump's bytes, JSON) is left alone, as
+//! bs1-rustic leaves it.
+//!
+//! The repository password isn't looked for there: rustic-bko reads it from
+//! its file and never writes it.  A hook may write it, so the hooks' filter
+//! learns it.
+//!
+//! bko-holt's scrubs (`password=`, recovery keys) run after, as a last net.
 
 // As bko-holt's own --repo-file reads a login (holt/src/repofile.rs), and
 // as bs1-rustic's `urlenc` encodes one.
 pub use bko_holt::repofile::{percent_decode, percent_encode, url_password};
 
-/// The secrets to take out of each line, longest form first.
+use bko_holt::recovery::zeroize_string;
+
+/// The secrets to take out of each line, wiped from memory when dropped.
 #[derive(Default)]
 pub struct Redactor {
+    /// Every form a secret may be written in, none empty and none twice.
+    /// Longest first, so that one that holds another goes whole; those of
+    /// one length in the order learned.
     secrets: Vec<String>,
 }
 
+/// How many forms it holds, never one of them.
 impl std::fmt::Debug for Redactor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Redactor({} secret form(s))", self.secrets.len())
@@ -30,15 +40,18 @@ impl std::fmt::Debug for Redactor {
 
 impl Drop for Redactor {
     fn drop(&mut self) {
-        for s in &mut self.secrets {
-            bko_holt::recovery::zeroize_string(s);
-        }
+        self.secrets.iter_mut().for_each(zeroize_string);
     }
 }
 
 impl Redactor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether it knows no secret.
+    pub fn is_empty(&self) -> bool {
+        self.secrets.is_empty()
     }
 
     /// Learns a REST login's password as the URL holds it (ENCODED, its
@@ -52,7 +65,7 @@ impl Redactor {
             self.learn(&again);
             self.learn(&raw);
             let mut raw = raw;
-            bko_holt::recovery::zeroize_string(&mut raw);
+            zeroize_string(&mut raw);
         }
     }
 
@@ -64,7 +77,7 @@ impl Redactor {
         if enc != pw {
             self.learn(&enc);
         }
-        bko_holt::recovery::zeroize_string(&mut enc);
+        zeroize_string(&mut enc);
     }
 
     fn learn(&mut self, s: &str) {
@@ -74,11 +87,6 @@ impl Redactor {
         self.secrets.push(s.to_string());
         // Longest first: a form that holds another goes whole.
         self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    }
-
-    /// Whether it knows any secret.
-    pub fn is_empty(&self) -> bool {
-        self.secrets.is_empty()
     }
 
     /// LINE with every secret written as `***`, then bko-holt's scrubs.

@@ -370,7 +370,10 @@ pub fn resolve_name(sys: &Sys, spec: &str) -> String {
 /// /dev/disk/scsi/2/3/0/0) is no name: there the scan's own names are
 /// given (`haiku::dev_name`: `scsi_2_3_0_0`), so the backup's disk is
 /// told by its partition's mount (RT14: the disk holding the repository
-/// was offered as a target).  Every other system's paths go as before.
+/// was offered as a target).
+///
+/// A path that leads to no device keeps all of itself, so it is no disk's
+/// name: a file or a directory can have one too (`/mnt/backups/sda`).
 pub(crate) fn resolve_name_on(
     fam: Option<crate::other::Family>,
     sys: &Sys,
@@ -391,10 +394,27 @@ pub(crate) fn resolve_name_on(
             return n;
         }
     }
-    std::fs::canonicalize(sys.p(spec))
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| spec.trim_start_matches("/dev/").to_string())
+    match std::fs::canonicalize(sys.p(spec)) {
+        Ok(real) => (real.file_name())
+            .filter(|_| is_device(sys, &real))
+            .map_or_else(|| spec.to_string(), |n| n.to_string_lossy().into_owned()),
+        Err(_) => spec.trim_start_matches("/dev/").to_string(),
+    }
+}
+
+/// Whether REAL, a path with no link left in it, is a device's: what is in
+/// /dev (but for /dev/shm, which has ordinary files) or in /sys
+/// (/sys/block/sda), and a device node anywhere (in a chroot's /dev, in
+/// illumos' /devices).
+fn is_device(sys: &Sys, real: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let is_in = |dir: &str| std::fs::canonicalize(sys.p(dir)).is_ok_and(|d| real.starts_with(d));
+    let is_node = || {
+        std::fs::metadata(real)
+            .map(|m| m.file_type())
+            .is_ok_and(|t| t.is_block_device() || t.is_char_device())
+    };
+    is_in("/dev") && !is_in("/dev/shm") || is_in("/sys") || is_node()
 }
 
 /// OPTS with --only-disk's and --exclude-disk's disks as kernel names
@@ -2147,7 +2167,6 @@ pub fn is_erased(opts: &Options, t: &TargetDisk, sys: &Sys) -> bool {
     opts.erase.iter().any(|e| {
         e == &t.path()
             || e == &t.b.name
-            || resolve_tail(e) == t.b.name
             || resolve_name(sys, e) == t.b.name
     })
 }
@@ -4189,10 +4208,6 @@ pub fn lv_sizes(
     out
 }
 
-fn resolve_tail(spec: &str) -> &str {
-    spec.rsplit('/').next().unwrap_or(spec)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5574,6 +5589,101 @@ mod tests {
         assert_eq!(resolve_name_on(None, &s, "/dev/disk/by-id/virtio-tgt"), "vdb");
         assert_eq!(resolve_name_on(None, &s, "/dev/disk/scsi/2/3/0/0"), "disk/scsi/2/3/0/0");
         assert_eq!(resolve_name_on(None, &s, "/dev/disk/by-id/virtio-tgt"), resolve_name(&s, "/dev/disk/by-id/virtio-tgt"));
+    }
+
+    /// Only what leads to a device is called by its last part.
+    #[test]
+    fn paths_that_lead_to_no_device_keep_all_of_themselves() {
+        use crate::other::Family::{FreeBsd, Haiku, Illumos};
+        let t = tree();
+        t.file("/mnt/backups/sda", "")
+            .dir("/mnt/backups/vdb")
+            .file("/swapfile", "")
+            .file("/dev/shm/sda", "")
+            .file("/dev/dm-0", "")
+            .file("/dev/zd0", "")
+            .file("/dev/mapper/mdev", "")
+            .symlink("/dev/mapper/vg-lv", "../dm-0")
+            .symlink("/dev/zvol/tank/v", "../../zd0")
+            .symlink("/dev/image", "../mnt/backups/sda")
+            .symlink("/run/x/sda", "../../dev/vdb")
+            .symlink("/mnt/disk", "backups/sda")
+            .symlink("/sys/class/block/sda", "../../block/sda")
+            // (This machine's own: a node that isn't in the tree's /dev.)
+            .symlink("/mnt/chroot/node", "/dev/null");
+        let table = "\
+/mnt/backups/sda /mnt/backups/sda
+/mnt/backups/../backups/sda /mnt/backups/../backups/sda
+/mnt/backups/vdb /mnt/backups/vdb
+/mnt/disk /mnt/disk
+/mnt/none/sda /mnt/none/sda
+/swapfile /swapfile
+/dev/shm/sda /dev/shm/sda
+/dev/image /dev/image
+/ /
+/dev/sda sda
+/dev/sda3 sda3
+/dev/none none
+/dev/none/sda none/sda
+/dev/mapper/vg-lv dm-0
+/dev/mapper/mdev mdev
+/dev/zvol/tank/v zd0
+/run/x/sda vdb
+/mnt/chroot/node null
+/sys/block/sda sda
+/sys/class/block/sda sda
+sda sda
+tank/data tank/data";
+        let s = sys(&t);
+        for fam in [None, Some(FreeBsd), Some(Haiku), Some(Illumos)] {
+            let named = |row: &str| {
+                let spec = row.split(' ').next().unwrap();
+                format!("{spec} {}", resolve_name_on(fam, &s, spec))
+            };
+            let got: Vec<String> = table.lines().map(named).collect();
+            assert_eq!(got.join("\n"), table, "{fam:?}");
+        }
+        // A /dev that is itself a link.
+        let t = Tree::new("load-target-dev");
+        t.file("/system/dev/sda", "").symlink("/dev", "system/dev");
+        assert_eq!(resolve_name_on(None, &sys(&t), "/dev/sda"), "sda");
+    }
+
+    /// A file or a directory that has a disk's name stands for no disk: to no
+    /// flag that takes one, and not as a swap file.
+    #[test]
+    fn files_named_as_disks_choose_none() {
+        let t = tree();
+        t.file("/mnt/backups/sda", "").dir("/mnt/backups/vdb").file(
+            "/proc/swaps",
+            "Filename\tType\tSize\tUsed\tPriority\n/mnt/backups/sda\tfile\t8\t0\t-2\n",
+        );
+        let s = sys(&t);
+        for flag in ["--only-disk", "--exclude-disk"] {
+            assert_eq!(
+                choose_disks(&s, &opts(&[flag, "/mnt/backups/sda"])).err(),
+                Some(format!(
+                    "{flag} /mnt/backups/sda: that is no whole disk here (disks here: sda, vdb, vdc)"
+                ))
+            );
+        }
+        let o = opts(&["--map", "vda=/mnt/backups/vdb"]);
+        let here = scan(&s, &o, &[]);
+        assert!(here.disk("sda").unwrap().hard_use.is_empty());
+        let m = map(&layout(), &o, &here, &s);
+        assert!(m.pairs.is_empty());
+        assert_eq!(codes(&m), [ProblemCode::NoSuchDisk]);
+        assert_eq!(
+            m.problems.0[0].text,
+            "--map vda=/mnt/backups/vdb: no whole disk /mnt/backups/vdb here"
+        );
+        let o = opts(&["--map", "vda=/dev/vdb", "--erase", "/mnt/backups/vdb"]);
+        let m = map(&layout(), &o, &here, &s);
+        assert!(m.erased.is_empty());
+        assert_eq!(codes(&m), [ProblemCode::EraseNotTarget]);
+        assert!(!is_erased(&o, here.disk("vdb").unwrap(), &s));
+        let o = opts(&["--erase", "/dev/disk/by-id/virtio-tgt"]);
+        assert!(is_erased(&o, here.disk("vdb").unwrap(), &s));
     }
 
     /// RT14 (haiku6, rt17c): Haiku's MBRs carry no disk signature (0), so

@@ -1366,7 +1366,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--commit` lets the writing stages write.  Without it they print their
   commands.
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
-  to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).
+  to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).  A path
+  that leads to no device is no disk, even if its last part is a disk's
+  name (`/mnt/backups/sda`).
 - `--erase DEV` allows a target disk that isn't blank to be wiped.  It names
   the whole disk, once per disk, in any form `--map` takes (`/dev/sdb`,
   `sdb`, or a `/dev/disk/by-id` link).  There's no "erase everything" flag.

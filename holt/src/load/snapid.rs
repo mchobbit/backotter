@@ -129,11 +129,8 @@ fn ask(word: &str, opts: &Options, sys: &Sys, var: Var<'_>) -> Result<String, St
 /// again: a regular file, or a value or a command in a variable of its own
 /// (VAR).  Else why not: it would ask for it, or it's a pipe
 /// (`--password-file <(...)`), whose one reading is the copy's.
-pub(crate) fn password_again(
-    opts: &Options,
-    sys: &Sys,
-    var: Var<'_>,
-) -> Result<(), String> {
+pub(crate) fn password_again(opts: &Options, sys: &Sys, var: Var<'_>) -> Result<(), String> {
+    // autorewritten
     let own = if super::rawvol::is_restic(&opts.archiver) {
         "RESTIC_PASSWORD"
     } else {
@@ -141,26 +138,31 @@ pub(crate) fn password_again(
     };
     let set = |v: &str| var(v).filter(|x| !x.is_empty());
     let own_file = format!("{own}_FILE");
-    let file = match &opts.password_file {
-        Some(f) => Some(("--password-file", f.clone())),
-        None => set(&own_file).map(|f| (own_file.as_str(), f.to_string_lossy().into_owned())),
-    };
-    if let Some((of, f)) = file {
-        let at = if f.starts_with('/') {
-            sys.p(&f)
-        } else {
-            f.clone().into()
-        };
-        return if std::fs::metadata(at).is_ok_and(|m| m.is_file()) {
-            Ok(())
-        } else {
-            Err(format!("{of} {f} isn't a regular file (a pipe is read only once)"))
-        };
-    }
-    if set(own).is_some() || set(&format!("{own}_COMMAND")).is_some() {
+    // A file goes first: restic reads it rather than a value.  rustic
+    // doesn't, but refusing a pipe then is the safe side.
+    let (from, file) = if let Some(f) = &opts.password_file {
+        ("--password-file", f.clone())
+    } else if let Some(f) = set(&own_file) {
+        (own_file.as_str(), f.to_string_lossy().into_owned())
+    } else if set(own).is_some() || set(&format!("{own}_COMMAND")).is_some() {
         return Ok(());
+    } else {
+        return Err("the archiver would ask for the password: give --password-file".into());
+    };
+    // `Sys::p` is for absolute paths; a relative one is from here, as it is
+    // for the archiver.
+    let path = if file.starts_with('/') {
+        sys.p(&file)
+    } else {
+        file.as_str().into()
+    };
+    if path.is_file() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{from} {file} isn't a regular file (a pipe is read only once)"
+        ))
     }
-    Err("the archiver would ask for the password: give --password-file".into())
 }
 
 /// The ID of the one snapshot in OUT, the archiver's `snapshots --json`: a

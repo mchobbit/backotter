@@ -1524,7 +1524,7 @@ fn report_text(parts: &[Part], r: &Redactor, no_redact: bool, now: &str) -> Stri
     text + "\n==== end\n"
 }
 
-/// What kind of failure check_plan found, for a caller to act on without
+/// What kind of failure `check_plan` found, for a caller to act on without
 /// reading its message (tests/corpus_build.rs: a leak stops a dump).
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1560,9 +1560,18 @@ impl CheckPlanFailure {
     pub fn is_leak(self) -> bool {
         matches!(self, Self::LeftInDump | Self::LeftInPlan)
     }
+
+    /// The failure of this kind: its message is the class and then DETAIL,
+    /// which starts with what parts the two (`: `).
+    fn with_detail(self, detail: &str) -> CheckPlanError {
+        CheckPlanError {
+            kind: self,
+            message: format!("{}{detail}", self.class()),
+        }
+    }
 }
 
-/// check_plan's failure: its kind, and the message, which starts with the
+/// `check_plan`'s failure: its kind, and the message, which starts with the
 /// kind's class and may quote the dump's identifiers.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1571,17 +1580,6 @@ pub struct CheckPlanError {
     pub kind: CheckPlanFailure,
     /// What Display prints: the whole message.
     pub message: String,
-}
-
-impl CheckPlanError {
-    fn new(kind: CheckPlanFailure, message: String) -> Self {
-        debug_assert!(
-            message.starts_with(kind.class()),
-            "{message:?} doesn't start with {:?}",
-            kind.class()
-        );
-        Self { kind, message }
-    }
 }
 
 impl std::fmt::Display for CheckPlanError {
@@ -1595,212 +1593,226 @@ impl std::error::Error for CheckPlanError {}
 /// The proof the redaction keeps `load` working: on a fake rescue system
 /// with a blank disk of the same size for each of the dump's, `load`'s plan
 /// of the redacted dump, with the pseudonyms mapped back, is the plan of the
-/// original, byte for byte, Problems and exit status too; the redacted dump
-/// maps back to the original; and no identifier is left in the redacted
-/// dump or its plan, nor anything shaped like an e-mail or IP address,
-/// learned or not.  Returns the number of identifiers and plan lines.
+/// original, byte for byte (but for what `same_line` and `stream_difference`
+/// let pass), Problems and exit status too; the redacted dump maps back to the
+/// original; and no identifier is left in the redacted dump or its plan, nor
+/// anything shaped like an e-mail or IP address, learned or not.  Returns the
+/// number of identifiers and plan lines.
 ///
 /// # Errors
 ///
-/// The first check that fails, by its kind (CheckPlanFailure), with a
+/// The first check that fails, by its kind (`CheckPlanFailure`), with a
 /// message that may quote the dump's identifiers.
 #[doc(hidden)]
 pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
+    // autorewritten
     use CheckPlanFailure as F;
-    let fail = |kind, message| Err(CheckPlanError::new(kind, message));
-    let v = match crate::json::parse(layout_text) {
-        Ok(v) => v,
-        Err(e) => return fail(F::NotJson, format!("not JSON: {}", e.message)),
-    };
-    let (rv, r) = crate::redact::redact(&v);
-    let back = r.unredact_value(&rv);
+    let dump = crate::json::parse(layout_text)
+        .map_err(|e| F::NotJson.with_detail(&format!(": {}", e.message)))?;
+    let (redacted, r) = crate::redact::redact(&dump);
     // Passwords (a LILO password=) never map back: the original as a
     // Redactor with nothing to redact gives it.
-    let v = Collector::new().seal().value(&v);
-    if back.compact() != v.compact() {
-        return fail(
-            F::MapBack,
-            format!(
-                "the redacted dump doesn't map back to the original: {}",
-                value_diff(&back, &v, "").unwrap_or_default()
-            ),
-        );
+    let dump = Collector::new().seal().value(&dump);
+    let back = r.unredact_value(&redacted);
+    if back.compact() != dump.compact() {
+        let differs = value_diff(&back, &dump, "").unwrap_or_default();
+        return Err(F::MapBack.with_detail(&format!(": {differs}")));
     }
-    let rtext = rv.pretty();
-    let mut leaks = r.leaks(&rtext);
-    leaks.extend(crate::redact::leftovers(&rtext));
-    if !leaks.is_empty() {
-        return fail(
-            F::LeftInDump,
-            format!("left in the redacted dump: {leaks:?}"),
-        );
-    }
-    let t = crate::testutil::Tree::new("redact-plan");
-    t.file("/proc/self/mountinfo", "")
-        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
-    // A rescue system of the dump's own architecture (crate::arch), which
-    // load holds it to (x86_64 for Tiny Hat's 32-bit image).
-    t.file(
-        "/proc/sys/kernel/arch",
-        format!("{}\n", crate::arch::rescue_machine(&v)),
-    );
-    let mut args = vec!["layout.json".to_string()];
-    let disks = v
-        .at(&["storage", "disks"])
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for (i, d) in disks.iter().enumerate() {
-        let Some(name) = d.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let tgt = format!("sd{}", (b'q' + i as u8) as char);
-        let size = d
-            .get("size_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(1 << 34);
-        let ss = d
-            .get("logical_sector_size")
-            .and_then(Value::as_u64)
-            .unwrap_or(512) as u32;
-        t.disk(&tgt, &format!("8:{}", 16 * i), &[], ss).file(
-            &format!("/sys/block/{tgt}/size"),
-            format!("{}\n", size / 512),
-        );
-        args.push("--map".into());
-        args.push(format!("{name}={tgt}"));
-    }
-    args.extend(["--repo".to_string(), "/srv/bko-repo".to_string()]);
+    let redacted_text = redacted.pretty();
+    none_left(&r, &redacted_text, F::LeftInDump)?;
+
+    let (rescue, args) = blank_rescue_system(&dump);
     let opts = match load::parse_args(&args) {
-        Ok(Parsed::Run(o)) => o,
-        other => return fail(F::LoadArgs, format!("load's arguments {args:?}: {other:?}")),
+        Ok(Parsed::Run(opts)) => opts,
+        other => return Err(F::LoadArgs.with_detail(&format!(" {args:?}: {other:?}"))),
     };
-    let sys = || {
-        Sys::new(
-            t.root(),
-            Box::new(FakeRunner::default().with(
-                "/usr/sbin/rustic-bko --version",
-                "rustic 0.11.4+backotter.4\n",
-            )),
-            true,
+    rescue.file("/usr/sbin/rustic-bko", "");
+    let run = |opts: &Options, layout: &str| {
+        let runner = FakeRunner::default().with(
+            "/usr/sbin/rustic-bko --version",
+            "rustic 0.11.4+backotter.4\n",
+        );
+        load::run(
+            opts,
+            layout,
+            &Sys::new(rescue.root(), Box::new(runner), true),
         )
     };
-    t.file("/usr/sbin/rustic-bko", "");
-    // Install every tool the plan asks for, as a rescue system would have.
-    let mut orig = load::run(&opts, layout_text, &sys());
+    let mut orig = run(&opts, layout_text);
+    // Install every tool the plan asks for, as a rescue system would have; with
+    // them it may ask for others.
     for _ in 0..4 {
-        let missing: Vec<String> = orig
-            .1
-            .lines()
-            .filter_map(|l| {
-                l.trim_start_matches("#   - ")
-                    .split_once(" isn't installed here")
-                    .map(|(p, _)| p.to_string())
-            })
-            .collect();
+        let missing = tools_asked_for(&orig.1);
         if missing.is_empty() {
             break;
         }
-        for m in missing {
-            t.file(
-                &format!(
-                    "/usr/sbin/{}",
-                    m.trim_start_matches('/').rsplit('/').next().unwrap_or(&m)
-                ),
-                "",
-            );
+        for tool in missing {
+            rescue.file(&format!("/usr/sbin/{tool}"), "");
         }
-        orig = load::run(&opts, layout_text, &sys());
+        orig = run(&opts, layout_text);
     }
-    let ropts = redacted_opts(&opts, &r);
-    let red = load::run(&ropts, &rtext, &sys());
-    let back = (red.0, r.unredact(&red.1), r.unredact(&red.2));
-    // A pseudonym maps back to the name as it is, so a line that holds a
-    // name in an escaped form (sfdisk's name="a \"b\"", a shell-quoted
-    // 'it'\''s') maps back to another line: that line is the same when the
-    // original's, redacted, is the redacted dump's.  A load option's
-    // optional data as load writes it (printf's octal escapes, or bytes as
-    // --unicode text) holds a name's stand-in in that form: the line is
-    // the same when its stand-ins map back there.  A stand-in can change
-    // which of the two load writes (`efi_optional_data_as_bytes`): the
-    // plans are the same when they are with both as bytes.
-    let line_ok =
-        |x: &str, b: &str, o: &str| b == o || r.text(o) == x || r.unredact_optional_data(b) == o;
-    let lines_ok = |red: &str, back: &str, orig: &str| {
-        red.lines().count() == orig.lines().count()
-            && back.lines().count() == orig.lines().count()
-            && red
-                .lines()
-                .zip(back.lines())
-                .zip(orig.lines())
-                .all(|((x, b), o)| line_ok(x, b, o))
-    };
-    let same = |red: &str, back: &str, orig: &str| {
-        back == orig
-            || lines_ok(red, back, orig)
-            || lines_ok(
-                &efi_optional_data_as_bytes(red),
-                &efi_optional_data_as_bytes(back),
-                &efi_optional_data_as_bytes(orig),
-            )
-    };
-    // The first line none of that makes the same (not the first that
-    // differs: an escaped name's line differs and is the same).
-    let what = |red: &str, back: &str, orig: &str| {
-        red.lines()
-            .zip(back.lines())
-            .zip(orig.lines())
-            .enumerate()
-            .find(|(_, ((x, b), o))| !line_ok(x, b, o))
-            .map_or_else(
-                || first_diff(back, orig),
-                |(i, ((_, b), o))| {
-                    format!(
-                        "line {}: {b:?} (redacted, mapped back) vs {o:?} (original)",
-                        i + 1
-                    )
-                },
-            )
-    };
-    if back.0 != orig.0 || !same(&red.1, &back.1, &orig.1) || !same(&red.2, &back.2, &orig.2) {
-        let what = if back.0 != orig.0 {
-            format!("exit {} vs {}", back.0, orig.0)
-        } else if !same(&red.1, &back.1, &orig.1) {
-            what(&red.1, &back.1, &orig.1)
-        } else {
-            what(&red.2, &back.2, &orig.2)
-        };
-        return fail(
-            F::PlanDiffers,
-            format!("the plan of the redacted dump differs: {what}"),
-        );
+    let red = run(&redacted_opts(&opts, &r), &redacted_text);
+    if let Some(differs) = run_difference(&r, &red, &orig) {
+        return Err(F::PlanDiffers.with_detail(&format!(": {differs}")));
     }
-    let mut rplan = red.1.clone() + &red.2;
+    let mut plan = red.1 + &red.2;
     // The steps that run bko-holt itself name it by its path: a developer's
     // is in their home directory, and their login name may be the dump's.
     if let Ok(exe) = std::env::current_exe() {
-        rplan = rplan.replace(&*exe.to_string_lossy(), "bko-holt");
+        plan = plan.replace(&*exe.to_string_lossy(), "bko-holt");
     }
-    let mut leaks = r.leaks(&rplan);
-    leaks.extend(crate::redact::leftovers(&rplan));
-    if !leaks.is_empty() {
-        return fail(
-            F::LeftInPlan,
-            format!("left in the redacted dump's plan: {leaks:?}"),
-        );
-    }
+    none_left(&r, &plan, F::LeftInPlan)?;
     Ok((r.entries.len(), orig.1.lines().count()))
+}
+
+/// Fails, as KIND, when TEXT still holds an identifier that R replaces, or
+/// anything shaped like an address.
+fn none_left(r: &Redactor, text: &str, kind: CheckPlanFailure) -> Result<(), CheckPlanError> {
+    let mut left = r.leaks(text);
+    left.extend(crate::redact::leftovers(text));
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(kind.with_detail(&format!(": {left:?}")))
+    }
+}
+
+/// A rescue system of DUMP's own architecture (`crate::arch`), which load
+/// holds it to (`x86_64` for Tiny Hat's 32-bit image), with a blank disk for
+/// each of DUMP's (sdq, sdr...) and no programs yet, and load's arguments to
+/// restore DUMP, as layout.json, there.
+fn blank_rescue_system(dump: &Value) -> (crate::testutil::Tree, Vec<String>) {
+    // autorewritten
+    let t = crate::testutil::Tree::new("redact-plan");
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+        .file(
+            "/proc/sys/kernel/arch",
+            format!("{}\n", crate::arch::rescue_machine(dump)),
+        );
+    let mut args = vec!["layout.json".to_string()];
+    for (i, disk) in dump.arr_at(&["storage", "disks"]).iter().enumerate() {
+        let Some(name) = disk.get_str("name") else {
+            continue;
+        };
+        let target = format!("sd{}", (b'q' + i as u8) as char);
+        let size = disk.get_u64("size_bytes").unwrap_or(1 << 34);
+        let sector = disk.get_u64("logical_sector_size").unwrap_or(512) as u32;
+        t.disk(&target, &format!("8:{}", 16 * i), &[], sector).file(
+            &format!("/sys/block/{target}/size"),
+            format!("{}\n", size / 512),
+        );
+        args.extend(["--map".to_string(), format!("{name}={target}")]);
+    }
+    args.extend(["--repo".to_string(), "/srv/bko-repo".to_string()]);
+    (t, args)
+}
+
+/// The programs that PLAN's Problems say aren't installed, without their
+/// folders.
+fn tools_asked_for(plan: &str) -> Vec<&str> {
+    plan.lines()
+        .filter_map(|l| {
+            let problem = l.trim_start_matches("#   - ");
+            let (tool, _) = problem.split_once(" isn't installed here")?;
+            Some(tool.rsplit_once('/').map_or(tool, |(_, name)| name))
+        })
+        .collect()
+}
+
+/// How RED, load's run of the redacted dump (exit status, standard output and
+/// error output), differs from ORIG, the original's, but for R's pseudonyms;
+/// None when it doesn't.
+fn run_difference(
+    r: &Redactor,
+    red: &(u8, String, String),
+    orig: &(u8, String, String),
+) -> Option<String> {
+    if red.0 != orig.0 {
+        return Some(format!("exit {} vs {}", red.0, orig.0));
+    }
+    stream_difference(r, &red.1, &orig.1).or_else(|| stream_difference(r, &red.2, &orig.2))
+}
+
+/// Where RED, what load printed for the redacted dump, isn't ORIG, what it
+/// printed for the original, but for R's pseudonyms; None when it is.  A name's
+/// stand-in can change which of two ways load writes a UEFI entry's optional
+/// data (`efi_optional_data_as_bytes`): the two are the same when they are with
+/// both as bytes.
+fn stream_difference(r: &Redactor, red: &str, orig: &str) -> Option<String> {
+    // autorewritten
+    let back = &r.unredact(red);
+    if back == orig || same_lines(r, [red, back, orig]) {
+        return None;
+    }
+    let as_bytes = [red, back, orig].map(efi_optional_data_as_bytes);
+    if same_lines(r, as_bytes.each_ref().map(String::as_str)) {
+        return None;
+    }
+    let differs_at = |i: usize, back_line: &str, orig_line: &str| {
+        Some(format!(
+            "line {}: {back_line:?} (redacted, mapped back) vs {orig_line:?} (original)",
+            i + 1
+        ))
+    };
+    for (i, line) in lines_abreast([red, back, orig]).enumerate() {
+        if !same_line(r, line) {
+            let [_, back_line, orig_line] = line;
+            return differs_at(i, back_line, orig_line);
+        }
+    }
+    // Every line is the same, as far as the shortest text goes: the first that
+    // differs at all (an escaped name's differs and is the same).
+    for (i, (back_line, orig_line)) in back.lines().zip(orig.lines()).enumerate() {
+        if back_line != orig_line {
+            return differs_at(i, back_line, orig_line);
+        }
+    }
+    Some(format!(
+        "{} lines vs {}",
+        back.lines().count(),
+        orig.lines().count()
+    ))
+}
+
+/// The lines of three TEXTS side by side, as far as the shortest goes.
+fn lines_abreast(texts: [&str; 3]) -> impl Iterator<Item = [&str; 3]> {
+    let [first, second, third] = texts.map(str::lines);
+    first.zip(second).zip(third).map(|((a, b), c)| [a, b, c])
+}
+
+/// Whether TEXTS have as many lines each, and each is a `same_line`.
+fn same_lines(r: &Redactor, texts: [&str; 3]) -> bool {
+    let [red, back, orig] = texts.map(|text| text.lines().count());
+    red == orig && back == orig && lines_abreast(texts).all(|line| same_line(r, line))
+}
+
+/// Whether RED, a line of the redacted dump's plan, is ORIG, the original's, but
+/// for R's pseudonyms; BACK is RED with them mapped back.
+///
+/// A pseudonym maps back to the name as it is, so a line that holds a
+/// name in an escaped form (sfdisk's name="a \"b\"", a shell-quoted
+/// 'it'\''s') maps back to another line: that line is the same when the
+/// original's, redacted, is the redacted dump's.  A load option's
+/// optional data as load writes it (printf's octal escapes, or bytes as
+/// --unicode text) holds a name's stand-in in that form: the line is
+/// the same when its stand-ins map back there.
+fn same_line(r: &Redactor, [red, back, orig]: [&str; 3]) -> bool {
+    back == orig || r.text(orig) == red || r.unredact_optional_data(back) == orig
 }
 
 /// Where two JSON values first differ; for a blob, the first byte.
 fn value_diff(a: &Value, b: &Value, path: &str) -> Option<String> {
+    // autorewritten
+    // By chars, not bytes: a byte cut can land inside a multi-byte char.
+    let clip = |s: &str| s.chars().take(200).collect::<String>();
     match (a, b) {
         (Value::Obj(x), Value::Obj(y)) if x.len() == y.len() => {
             x.iter().zip(y).find_map(|((ka, va), (kb, vb))| {
-                if ka != kb {
-                    Some(format!("{path}: key {ka:?} vs {kb:?}"))
-                } else {
+                if ka == kb {
                     value_diff(va, vb, &format!("{path}/{ka}"))
+                } else {
+                    Some(format!("{path}: key {ka:?} vs {kb:?}"))
                 }
             })
         }
@@ -1808,40 +1820,51 @@ fn value_diff(a: &Value, b: &Value, path: &str) -> Option<String> {
             .iter()
             .zip(y)
             .enumerate()
-            .find_map(|(i, (p, q))| value_diff(p, q, &format!("{path}/{i}"))),
-        (Value::Str(x), Value::Str(y)) if x != y => {
-            if let (Some(p), Some(q)) = (crate::bytes::unbase64(x), crate::bytes::unbase64(y)) {
-                if p.len() == q.len()
-                    && crate::redact::is_blob_key(path.rsplit('/').next().unwrap_or(""))
-                {
-                    let i = p.iter().zip(&q).position(|(m, n)| m != n).unwrap_or(0);
-                    let w =
-                        |b: &[u8]| crate::bytes::hex(crate::bytes::sub(b, i.saturating_sub(8), 32));
-                    return Some(format!(
-                        "{path}: byte {i} of {}: {} vs {}",
-                        p.len(),
-                        w(&p),
-                        w(&q)
-                    ));
-                }
-            }
-            // By chars, not bytes: a byte cut can land inside a multi-byte char.
-            let clip = |s: &str| s.chars().take(200).collect::<String>();
-            Some(format!("{path}: {:?} vs {:?}", clip(x), clip(y)))
-        }
+            .find_map(|(i, (va, vb))| value_diff(va, vb, &format!("{path}/{i}"))),
+        (Value::Str(x), Value::Str(y)) if x != y => Some(
+            blob_difference(x, y, path)
+                .unwrap_or_else(|| format!("{path}: {:?} vs {:?}", clip(x), clip(y))),
+        ),
         _ if a != b => Some(format!(
             "{path}: {} vs {}",
-            a.compact().chars().take(200).collect::<String>(),
-            b.compact().chars().take(200).collect::<String>()
+            clip(&a.compact()),
+            clip(&b.compact())
         )),
         _ => None,
     }
 }
 
+/// `value_diff` of A and B, two base64 blobs of one size at PATH: the first
+/// byte that differs, and in hex the 8 before it and the 24 from it on (nothing
+/// when the blobs end before that).  None when they aren't such blobs.
+fn blob_difference(a: &str, b: &str, path: &str) -> Option<String> {
+    // autorewritten
+    let key = path.rsplit('/').next().unwrap_or("");
+    if !crate::redact::is_blob_key(key) {
+        return None;
+    }
+    let (a, b) = (crate::bytes::unbase64(a)?, crate::bytes::unbase64(b)?);
+    if a.len() != b.len() {
+        return None;
+    }
+    let at = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
+    let around = |blob: &[u8]| {
+        let from = at.saturating_sub(8);
+        crate::bytes::hex(crate::bytes::sub(blob, from, 32))
+    };
+    Some(format!(
+        "{path}: byte {at} of {}: {} vs {}",
+        a.len(),
+        around(&a),
+        around(&b)
+    ))
+}
+
+/// The lines of S sorted, to compare texts that have theirs in another order.
 fn sorted_lines(s: &str) -> Vec<&str> {
-    let mut v: Vec<&str> = s.lines().collect();
-    v.sort_unstable();
-    v
+    let mut lines: Vec<&str> = s.lines().collect();
+    lines.sort_unstable();
+    lines
 }
 
 /// PLAN with each UEFI entry's optional data as bytes, whichever way
@@ -1849,104 +1872,83 @@ fn sorted_lines(s: &str) -> Vec<&str> {
 /// `--unicode TEXT` (TEXT's UTF-16LE), or `--append-binary-args FILE`
 /// with the comment and the printf line that write FILE before it, each
 /// as `--optional-data 'OCTAL'` on the efibootmgr line (printf's octal
-/// escapes, which `Redactor::unredact_optional_data` maps back).  For
-/// `check_plan`: a name's stand-in (ASCII) can make the redacted dump's
+/// escapes, which `Redactor::unredact_optional_data` maps back).
+///
+/// For `check_plan`: a name's stand-in (ASCII) can make the redacted dump's
 /// data UTF-16 text where the original's isn't (an Arabic name's UTF-8
 /// puts a lone surrogate in a pair), so load writes it the other way.
-/// --unicode text has no final NUL, so bytes go without their trailing
-/// NUL pairs.
 fn efi_optional_data_as_bytes(plan: &str) -> String {
-    let octal = |mut b: Vec<u8>| -> String {
-        if b.len() % 2 == 0 {
-            while b.len() >= 2 && b[b.len() - 2..] == [0, 0] {
-                b.truncate(b.len() - 2);
-            }
-        }
-        let o: String = b.iter().map(|c| format!("\\{c:03o}")).collect();
-        format!("--optional-data '{o}'")
-    };
+    // autorewritten
     let lines: Vec<&str> = plan.lines().collect();
-    // (file, its bytes) of each printf line, and the lines to leave out.
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut drop = vec![false; lines.len()];
-    for (i, l) in lines.iter().enumerate() {
-        let Some(cmd) = l.strip_prefix("sh -c ") else {
-            continue;
-        };
-        let (cmd, _) = load::shell_word(cmd);
-        let Some((data, file)) = cmd
-            .strip_prefix("printf '")
-            .and_then(|c| c.split_once("' > "))
-            .filter(|(_, f)| f.contains("efi-optional-data-"))
-        else {
-            continue;
-        };
-        let d = data.as_bytes();
-        if d.len() % 4 != 0 {
-            continue;
-        }
-        let byte = |c: &[u8]| {
-            if c[0] != b'\\' || !c[1..].iter().all(|x| (b'0'..=b'7').contains(x)) {
-                return None;
-            }
-            u8::try_from(c[1..].iter().fold(0u32, |n, x| n * 8 + u32::from(x - b'0'))).ok()
-        };
-        let bytes: Option<Vec<u8>> = d.chunks(4).map(byte).collect();
-        let Some(bytes) = bytes else {
-            continue;
-        };
-        files.push((file.trim_matches('\'').to_string(), bytes));
-        drop[i] = true;
-        if i > 0 && lines[i - 1].starts_with("# UEFI entry ") {
-            drop[i - 1] = true;
-        }
-    }
+    let written: Vec<_> = lines.iter().map(|l| optional_data_written(l)).collect();
+    let bytes_of = |file: &str| {
+        let mut files = written.iter().flatten();
+        files.find(|(f, _)| f == file).map(|(_, bytes)| bytes)
+    };
     let mut out = String::with_capacity(plan.len());
-    for (i, l) in lines.iter().enumerate() {
-        if drop[i] {
+    for (i, line) in lines.iter().enumerate() {
+        let comment = line.starts_with("# UEFI entry ");
+        if written[i].is_some() || comment && written.get(i + 1).is_some_and(Option::is_some) {
             continue;
         }
-        let mut line = l.to_string();
-        if l.starts_with("efibootmgr ") {
-            for flag in [" --unicode ", " --append-binary-args "] {
-                let Some(at) = line.find(flag) else {
-                    continue;
-                };
-                let (word, len) = load::shell_word(&line[at + flag.len()..]);
-                let bytes = if flag == " --unicode " {
-                    Some(word.encode_utf16().flat_map(u16::to_le_bytes).collect())
-                } else {
-                    files
-                        .iter()
-                        .find(|(f, _)| *f == word)
-                        .map(|(_, b)| b.clone())
-                };
-                if let Some(b) = bytes {
-                    line = format!(
-                        "{} {}{}",
-                        &line[..at],
-                        octal(b),
-                        &line[at + flag.len() + len..]
-                    );
-                }
-            }
+        let mut line = (*line).to_string();
+        if line.starts_with("efibootmgr ") {
+            replace_flag(&mut line, " --unicode ", |text| {
+                let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                Some(optional_data_flag(&bytes))
+            });
+            replace_flag(&mut line, " --append-binary-args ", |file| {
+                bytes_of(file).map(|bytes| optional_data_flag(bytes))
+            });
         }
-        out.push_str(&line);
+        out += &line;
         out.push('\n');
     }
     out
 }
 
-fn first_diff(a: &str, b: &str) -> String {
-    for (i, (x, y)) in a.lines().zip(b.lines()).enumerate() {
-        if x != y {
-            return format!(
-                "line {}: {x:?} (redacted, mapped back) vs {y:?} (original)",
-                i + 1
-            );
+/// The file of optional data that LINE, a plan's, writes, and its bytes: `sh
+/// -c`'s word is `printf 'OCTAL' > FILE`, each byte an escape (`\162`).
+fn optional_data_written(line: &str) -> Option<(String, Vec<u8>)> {
+    // autorewritten
+    let (script, _) = load::shell_word(line.strip_prefix("sh -c ")?);
+    let (octal, file) = script.strip_prefix("printf '")?.split_once("' > ")?;
+    if !file.contains("efi-optional-data-") {
+        return None;
+    }
+    let byte = |escape: &[u8]| {
+        let digits = escape.strip_prefix(b"\\")?;
+        if digits.len() != 3 || !digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
+            return None;
+        }
+        u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok()
+    };
+    let bytes: Option<Vec<u8>> = octal.as_bytes().chunks(4).map(byte).collect();
+    Some((file.trim_matches('\'').to_string(), bytes?))
+}
+
+/// Replaces FLAG (with the spaces around it) and its value in LINE, a shell
+/// command, by what WITH makes of the value; nothing when it makes nothing.
+fn replace_flag(line: &mut String, flag: &str, with: impl FnOnce(&str) -> Option<String>) {
+    let Some(at) = line.find(flag) else { return };
+    let value_at = at + flag.len();
+    let (value, len) = load::shell_word(&line[value_at..]);
+    if let Some(new) = with(&value) {
+        line.replace_range(at..value_at + len, &new);
+    }
+}
+
+/// BYTES as ` --optional-data 'OCTAL'`, without their trailing NUL pairs:
+/// --unicode text has no final NUL.
+fn optional_data_flag(bytes: &[u8]) -> String {
+    let mut bytes = bytes;
+    if bytes.len() % 2 == 0 {
+        while let Some(shorter) = bytes.strip_suffix(&[0, 0]) {
+            bytes = shorter;
         }
     }
-    format!("{} lines vs {}", a.lines().count(), b.lines().count())
+    let octal: Vec<String> = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+    format!(" --optional-data '{}'", octal.concat())
 }
 
 #[cfg(test)]

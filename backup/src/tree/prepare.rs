@@ -18,8 +18,10 @@
 //!   the mount and nothing has to undo it; then the mount is made read-only
 //!   (`read_only_boot` says when).
 
+use super::facts::fstab;
 use crate::exit::{Exit, Stop};
 use crate::ns::read_lossy;
+use crate::tool::{shown, system};
 use bko_holt::mounts::{FstabEntry, Mount, parse_mountinfo};
 use std::path::Path;
 use std::time::Duration;
@@ -40,6 +42,24 @@ pub const AUTOMOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 fn table() -> Vec<Mount> {
     let text = read_lossy("/proc/thread-self/mountinfo").unwrap_or_default();
     parse_mountinfo(&text)
+}
+
+/// The last mount at AT in TABLE; None when that is an autofs (an automount
+/// that waits), or when there is none.
+fn mounted<'a>(table: &'a [Mount], at: &str) -> Option<&'a Mount> {
+    let last = table.iter().rfind(|m| m.target == at)?;
+    (last.fstype != "autofs").then_some(last)
+}
+
+/// Runs the system's tool NAME with ARGS, for LIMIT at most; an error when
+/// it can't be started, or ends other than with exit 0.
+fn run(name: &str, args: &[&str], limit: Duration) -> Result<(), String> {
+    let out = system(name, args, limit)?;
+    if out.ok() {
+        Ok(())
+    } else {
+        Err(out.why(&shown(name, args)))
+    }
 }
 
 /// The automount points: `AUTOMOUNTS`, then those of fstab's automounts of
@@ -74,31 +94,23 @@ fn is_local_automount(entry: &FstabEntry) -> bool {
 /// it before `ns::enter`: the threads it starts (a child's output read) are
 /// gone when it returns.
 pub fn walk_automounts(say: &mut dyn FnMut(&str)) {
-    let fstab = super::facts::fstab(Path::new("/etc/fstab")).unwrap_or_else(|e| {
+    // autorewritten
+    let entries = fstab(Path::new("/etc/fstab")).unwrap_or_else(|e| {
         say(&e);
         Vec::new()
     });
-    for p in automount_points(&table(), &fstab) {
+    for at in automount_points(&table(), &entries) {
         // Opening the directory crosses the automount; a child does it, so
-        // one that never answers is left behind.
-        let at = format!("{p}/");
-        match crate::tool::system("ls", &["-a", "--", &at], AUTOMOUNT_TIMEOUT) {
-            Ok(o) if !o.ok() => say(&format!("{p}: {}", o.why(&format!("ls -a -- {at}")))),
-            Ok(_) => {}
-            Err(e) => say(&format!("{p}: {e}")),
+        // that one that never answers can be stopped.
+        let args = ["-a", "--", &format!("{at}/")];
+        if let Err(why) = run("ls", &args, AUTOMOUNT_TIMEOUT) {
+            say(&format!("{at}: {why}"));
         }
-        let after = table();
-        match after.iter().rev().find(|m| m.target == p) {
-            Some(m) if m.fstype != "autofs" => {
-                say(&format!(
-                    "{p}: an automount, mounted ({} {})",
-                    m.fstype, m.source
-                ));
-            }
-            _ => say(&format!(
-                "{p}: an automount that mounted nothing when walked into"
-            )),
-        }
+        // Whatever ls said, the mount table tells.
+        say(&match mounted(&table(), &at) {
+            Some(m) => format!("{at}: an automount, mounted ({} {})", m.fstype, m.source),
+            None => format!("{at}: an automount that mounted nothing when walked into"),
+        });
     }
 }
 
@@ -123,7 +135,7 @@ pub fn solus_esp(say: &mut dyn FnMut(&str)) -> Result<Option<String>, Stop> {
     if mounted(&table()).is_some() {
         return Ok(None);
     }
-    let out = crate::tool::system(
+    let out = system(
         "clr-boot-manager",
         &["mount-boot"],
         Duration::from_secs(120),
@@ -166,11 +178,11 @@ fn read_only_boot(say: &mut dyn FnMut(&str)) {
         return;
     }
     let args = ["-o", "remount,ro", "--", "/boot"];
-    match crate::tool::system("mount", &args, Duration::from_secs(60)) {
+    match system("mount", &args, Duration::from_secs(60)) {
         Ok(o) if o.ok() => {}
         Ok(o) => say(&format!(
             "Solus's ESP stays read-write for the run: {}",
-            o.why(&crate::tool::shown("mount", &args))
+            o.why(&shown("mount", &args))
         )),
         Err(e) => say(&format!("Solus's ESP stays read-write for the run: {e}")),
     }

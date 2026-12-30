@@ -181,7 +181,7 @@ fn securelevel_problem(fam: Option<crate::other::Family>, sys: &Sys, writes: imp
     writes().iter().any(|(_, w)| !w.is_empty()).then(|| {
         Problem::new(
             ProblemCode::Securelevel,
-            format!("kern.securelevel is {level} in this rescue system. Above 0, its kernel loads no modules, and clears no schg, sappnd or sunlnk flag, so a restore could stop with the disks already erased. Nothing has been changed. The level can't be lowered while the system runs: start a rescue system that doesn't raise it (its /etc/rc.conf may have kern_securelevel_enable=\"YES\"), then run load again"),
+            format!("kern.securelevel is {level} in this rescue system. Above 0, its kernel loads no modules, and clears no schg, sappnd or sunlnk flag, so a restore could stop with the disks already erased. This run has changed nothing. The level can't be lowered while the system runs: start a rescue system that doesn't raise it (its /etc/rc.conf may have kern_securelevel_enable=\"YES\"), then run load again"),
         )
         .with("level", i64::from(level))
     })
@@ -2219,7 +2219,7 @@ mod tests {
             for args in [&[][..], &["--only", "partition"], &["--only", "assemble"], &["--only", "format"], &["--through", "close", "--repo", "/srv/r"]] {
                 let p = ask(bsd, &at(level), args).unwrap_or_else(|| panic!("{level} {args:?}"));
                 assert_eq!((p.code, p.code.as_str()), (ProblemCode::Securelevel, "securelevel"));
-                assert!(p.text.starts_with(&format!("kern.securelevel is {} in this rescue system. ", level.trim())) && p.text.contains("Nothing has been changed.") && p.text.ends_with("then run load again"), "{}", p.text);
+                assert!(p.text.starts_with(&format!("kern.securelevel is {} in this rescue system. ", level.trim())) && p.text.contains("This run has changed nothing.") && p.text.ends_with("then run load again"), "{}", p.text);
             }
             for stage in ["open", "mount", "restore", "boot", "close"] {
                 assert!(ask(bsd, &at(level), &["--only", stage, "--repo", "/srv/r"]).is_none(), "{stage}");

@@ -248,38 +248,38 @@ fn shows(l: &Line<'_>, options: &str, place: &str) -> bool {
 
 /// Where else the file system on NAME could be seen than at PLACE, with files in the backup.
 pub(super) fn also_seen<'a>(work: &Work<'a>, name: &str, place: &str) -> BTreeSet<&'a str> {
+    // autorewritten
     let facts = work.facts;
-    let mounts = facts
-        .mounts
-        .here()
-        .into_iter()
-        .flatten()
-        .zip(visible(facts));
+    let place = trim(place);
+    let mounts = facts.mounts.here().into_iter().flatten();
     let mounts = mounts
-        .filter(|(_, v)| *v)
+        .zip(visible(facts))
+        .filter(|(_, seen)| *seen)
         .map(|(m, _)| (&m.source, &m.target));
     let df = facts.df.here().into_iter().flatten();
-    let all = mounts.chain(df.map(|d| (&d.device, &d.target)));
-    let own = all.filter(|(d, _)| work.device(d).as_deref() == Some(name));
-    let own = own.map(|(_, at)| trim(at));
-    own.filter(|at| *at != trim(place) && files_at(facts, at) > 0)
+    mounts
+        .chain(df.map(|d| (&d.device, &d.target)))
+        .filter(|(source, _)| work.device(source).as_deref() == Some(name))
+        .map(|(_, target)| trim(target))
+        .filter(|at| *at != place && files_at(facts, at) > 0)
         .collect()
 }
 
-/// PATH with REST below it.
+/// PATH with REST below it; either can be empty.
 fn below(path: &str, rest: &str) -> String {
     let rest = rest.trim_start_matches('/');
     match (path, rest) {
-        (p, "") => p.into(),
-        ("", r) => r.into(),
-        (p, r) => format!("{p}/{r}"),
+        (_, "") => path.into(),
+        ("", _) => rest.into(),
+        _ => format!("{path}/{rest}"),
     }
 }
 
-/// What is mounted at each place.
+/// What is mounted at each place, by its name without a slash at the end, but for `/`.
+/// `None`: something is, but no record says what it shows.
 type Mounts = BTreeMap<String, Option<Spot>>;
 
-/// What is at the place AT where ALL are mounted, and at which of them.
+/// What is at PLACE, and the place of the mount that has it: there or the nearest above.
 fn at<'a>(all: &'a Mounts, place: &str) -> Option<(&'a String, Option<Spot>)> {
     let mut up = ups(place).chain(["/"]);
     let (own, spot) = up.find_map(|p| all.get_key_value(p))?;
@@ -291,8 +291,10 @@ fn at<'a>(all: &'a Mounts, place: &str) -> Option<(&'a String, Option<Spot>)> {
     Some((own, spot))
 }
 
-/// Whether the backup has files from PLACE.  Only mount points have a number.
+/// Whether the backup has files from PLACE.  `None`: only that there are some here or beside
+/// it, since only mount points have a number.
 fn has_files(facts: &Facts, place: &str) -> Option<bool> {
+    // autorewritten
     let counted = |p: &str| facts.names.below.contains_key(p.trim_start_matches('/'));
     if place == "/" {
         return Some(true);
@@ -300,8 +302,9 @@ fn has_files(facts: &Facts, place: &str) -> Option<bool> {
     if counted(place) {
         return Some(files_at(facts, place) > 0);
     }
+    // Where the nearest one above has none, there are none here.  `/` always has some.
     let up = ups(place).find(|p| counted(p)).unwrap_or("/");
-    let none = left::not_read(facts, place) || (up != "/" && files_at(facts, up) == 0);
+    let none = (up != "/" && files_at(facts, up) == 0) || left::not_read(facts, place);
     none.then_some(false)
 }
 

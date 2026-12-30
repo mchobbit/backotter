@@ -109,9 +109,25 @@ pub fn main(args: &[String]) -> u8 {
 fn stopped(stop: &Stop, more: &str, json: bool) -> u8 {
     api::write_stderr(&format!("bko-backup: {}\n{more}", stop.text));
     if json {
-        api::write_stdout(&api::error_doc(stop));
+        answer(&api::error_doc(stop), stop.exit, "");
     }
     stop.exit.code()
+}
+
+/// Writes TEXT, a command's answer, on standard output.  EXIT is the exit
+/// status it ends with, and what this gives.  But when TEXT couldn't be
+/// written whole, that is said on standard error, after DID (what the command
+/// did all the same, if anything), and 0 becomes 1: who reads the answer must
+/// not take a part of it, or nothing, for all of it.
+fn answer(text: &str, exit: Exit, did: &str) -> Exit {
+    let Err(e) = api::write_stdout(text) else {
+        return exit;
+    };
+    api::write_stderr(&format!("bko-backup: {did}standard output: {e}\n"));
+    match exit {
+        Exit::Checked => Exit::Failed,
+        other => other,
+    }
 }
 
 /// Does what CMD asks, its answer on standard output: the exit status.  An
@@ -121,11 +137,12 @@ fn carry_out(cmd: Command) -> Result<Exit, Stop> {
     // autorewritten
     use run::report::Report;
 
+    let tell = |text: &str| Ok(answer(text, Exit::Checked, ""));
     match cmd {
-        Command::Help => api::write_stdout(cli::USAGE),
-        Command::Version { json: true } => api::write_stdout(&api::api_doc()),
+        Command::Help => return tell(cli::USAGE),
+        Command::Version { json: true } => return tell(&api::api_doc()),
         Command::Version { json: false } => {
-            api::write_stdout(&format!("bko-backup {}\n", api::VERSION));
+            return tell(&format!("bko-backup {}\n", api::VERSION));
         }
         Command::Setup { answers, new_id } => {
             let mut rep = Report::default();
@@ -144,7 +161,7 @@ fn carry_out(cmd: Command) -> Result<Exit, Stop> {
         } => return Ok(back_up(run::Options { dry_run, no_stick }, json)),
         Command::Status { json } => {
             let s = status::on_this_machine()?;
-            api::write_stdout(&if json {
+            return tell(&if json {
                 api::line(&status::doc(&s))
             } else {
                 status::human(&s)
@@ -180,7 +197,7 @@ fn carry_out(cmd: Command) -> Result<Exit, Stop> {
                 list,
             };
             let text = release::verify(&ask, &release::Here::this_machine()?)?;
-            // Not `write_stdout`: a script must learn that it got a part.
+            // Not `tell`: it has its own words for an answer cut short.
             release::answer(&mut std::io::stdout().lock(), &text)?;
         }
         Command::Install { switch } => {
@@ -197,10 +214,25 @@ fn carry_out(cmd: Command) -> Result<Exit, Stop> {
 fn back_up(o: run::Options, json: bool) -> Exit {
     let mut rep = run::report::Report::default();
     let done = run::on_this_machine(&o, &mut rep);
+    let exit = run::decide::exit_of(&done);
     if json {
-        api::write_stdout(&api::line(&run::report::run_doc(&rep, &done)));
+        return answer_run(&rep, &done, exit);
     }
-    run::decide::exit_of(&done)
+    exit
+}
+
+/// `answer` with the document of a run that ended DONE.  A lost document
+/// doesn't undo the backup, and exit 1 is a failed run's too: so what was
+/// done is said with it.
+fn answer_run(rep: &run::report::Report, done: &Result<usize, Stop>, exit: Exit) -> Exit {
+    let did = match done {
+        Ok(_) if rep.dry_run => {
+            "the dry run's checks passed, but its JSON document couldn't be written: "
+        }
+        Ok(_) => "the backup was made and checked, but its JSON document couldn't be written: ",
+        Err(_) => "", // The run has said why.
+    };
+    answer(&api::line(&run::report::run_doc(rep, done)), exit, did)
 }
 
 #[cfg(test)]
@@ -212,6 +244,11 @@ mod tests {
     /// Set in a process that `child_of` made: `main`'s arguments, as `args`
     /// takes them.
     const LINE: &str = "BKO_BACKUP_TEST_MAIN_LINE";
+    /// With `LINE`: what the child's standard output is while `main` runs,
+    /// `/dev/full` or `GONE`.
+    const OUTPUT: &str = "BKO_BACKUP_TEST_MAIN_OUTPUT";
+    /// A pipe without a reader.
+    const GONE: &str = "gone";
     /// Before and after what `main` writes, in a child's standard output.
     const MARK: char = '\u{2}';
 
@@ -245,11 +282,44 @@ mod tests {
         };
         let before = core_limits("self");
         // What libtest has written so far goes out apart from the mark.
-        api::write_stdout("");
-        api::write_stdout(&MARK.to_string());
-        let code = main(&args(&line));
-        api::write_stdout(&format!("{MARK}{before}{MARK}{}", core_limits("self")));
+        api::write_stdout("").unwrap();
+        api::write_stdout(&MARK.to_string()).unwrap();
+        #[cfg(target_os = "linux")]
+        if let Ok(output) = std::env::var(OUTPUT) {
+            // Not before: libtest wouldn't start without its own output.
+            output_to(&output);
+        }
+        // A run only gets to its end as root: such an end is made up.
+        let code = match line.strip_prefix("ended ") {
+            Some(how) => {
+                let mut rep = Report::default();
+                rep.dry_run = how == "dry";
+                let done = Ok(usize::from(how == "partial"));
+                answer_run(&rep, &done, run::decide::exit_of(&done)).code()
+            }
+            None => main(&args(&line)),
+        };
+        let _ = api::write_stdout(&format!("{MARK}{before}{MARK}{}", core_limits("self")));
         std::process::exit(code.into());
+    }
+
+    /// Makes OUTPUT, as `OUTPUT` has it, this process's standard output.
+    #[cfg(target_os = "linux")]
+    fn output_to(output: &str) {
+        use std::os::fd::{AsRawFd, OwnedFd};
+        // SAFETY: dup2(2)'s signature.
+        unsafe extern "C" {
+            fn dup2(old: std::os::raw::c_int, new: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        let to: OwnedFd = if output == GONE {
+            std::io::pipe().unwrap().1.into()
+        } else {
+            let file = std::fs::File::options().write(true).open(output);
+            file.unwrap().into()
+        };
+        // SAFETY: the descriptor is open; what standard output was before
+        // isn't used any more.
+        assert_eq!(unsafe { dup2(to.as_raw_fd(), 1) }, 1);
     }
 
     /// This test program again, for `child` alone, with LINE's arguments.
@@ -546,6 +616,52 @@ mod tests {
         assert_eq!(o.status.code(), Some(2));
         let out = String::from_utf8(o.stdout).unwrap();
         assert_eq!(undated(out.split(MARK).nth(1).unwrap()), ran(line).out);
+    }
+
+    /// An answer that is lost, on a full disk or to a closed pipe, is told on
+    /// standard error, and exit 0 becomes 1; any other status stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_answer_is_told() {
+        let bogus = format!(
+            "bko-backup: {}\n\n{}\n",
+            cli::parse(&args("run --bogus --json")).unwrap_err(),
+            cli::USAGE
+        );
+        let but = "but its JSON document couldn't be written: ";
+        let made = format!("bko-backup: the backup was made and checked, {but}");
+        let dry = format!("bko-backup: the dry run's checks passed, {but}");
+        let not_root = "bko-backup: run it as root\nbko-backup: ";
+        let mut lines = vec![
+            ("--help", 1, "bko-backup: ".to_string()),
+            ("--version", 1, "bko-backup: ".into()),
+            ("--version --json", 1, "bko-backup: ".into()),
+            ("run --bogus --json", 2, bogus + "bko-backup: "),
+            ("ended checked", 1, made.clone()),
+            ("ended partial", 5, made),
+            ("ended dry", 1, dry),
+        ];
+        if bko_holt::sys::euid() != 0 {
+            lines.push(("status --json", 3, not_root.into()));
+            lines.push(("run --json", 3, not_root.into()));
+        }
+        for (output, errno) in [("/dev/full", 28), (GONE, 32)] {
+            if output != GONE && !std::path::Path::new(output).exists() {
+                eprintln!("no {output}: not tested");
+                continue;
+            }
+            let why = std::io::Error::from_raw_os_error(errno);
+            for (line, code, said) in &lines {
+                let o = child_of(line).env(OUTPUT, output).output().unwrap();
+                let err = String::from_utf8(o.stderr).unwrap();
+                let want = format!("{said}standard output: {why}\n");
+                assert_eq!(
+                    (o.status.code(), err),
+                    (Some(*code), want),
+                    "{line}, {output}"
+                );
+            }
+        }
     }
 
     /// Each write LINE's `main` makes, in order, those on standard output and

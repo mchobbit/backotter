@@ -6,7 +6,9 @@
 pub enum Exit {
     /// 0: the backup was made and read back (or the command did its job).
     Checked,
-    /// 1: failed; a snapshot already saved stays `bko-unchecked`.
+    /// 1: failed; a snapshot already saved stays `bko-unchecked`.  Also what
+    /// 0 becomes when the command's answer couldn't be written on standard
+    /// output (lib.rs `answer`).
     Failed,
     /// 2: bad arguments or config.
     Usage,

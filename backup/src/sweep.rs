@@ -271,13 +271,27 @@ mod linux {
         };
         for snap in zfs_leftovers(&list) {
             match tool::system("zfs", &["destroy", &snap], T) {
-                Ok(o) if !o.ok() && o.stderr.contains("busy") => zfs_busy(s, &snap),
+                Ok(o) if !o.ok() && says_busy(&o.stderr) => zfs_busy(s, &snap),
                 ran => {
                     let command = format!("zfs destroy {snap}");
                     note(s, ran, &command, format!("ZFS snapshot {snap}"));
                 }
             }
         }
+    }
+
+    /// Whether zfs's STDERR says that what it was to destroy is busy: `cannot
+    /// destroy snapshot tank/a@s: dataset is busy`, or `pool or dataset is
+    /// busy`.  By how such a line begins and ends, as a name in it, or on a line
+    /// of its own (a clone's), may have those words too.
+    fn says_busy(stderr: &str) -> bool {
+        stderr.lines().any(|line| {
+            let why = match line.rsplit_once(": ") {
+                Some((what, why)) if what.starts_with("cannot ") => why,
+                _ => line,
+            };
+            ["dataset is busy", "pool or dataset is busy"].contains(&why.trim_end())
+        })
     }
 
     /// Something holds SNAP (a user's process in its `.zfs/snapshot`
@@ -1268,6 +1282,62 @@ top() { source=${call%|*}; move "/run/tops/${source##*/}" "$a"; }
                 assert_eq!(asked[1..7], destroyed);
                 assert_eq!(asked[7..], [LVS]);
                 sweeps("", &[&broken("zfs")], &[LVS]);
+            });
+        }
+
+        /// A snapshot is busy where zfs's words are that, not where a name in
+        /// them is.
+        #[test]
+        fn a_zfs_snapshot_is_busy_by_zfss_own_words() {
+            confined(|| {
+                tools("zfs lvs");
+                let [said, _] = sweep(
+                    r#"
+                    'zfs|list|'*) for ds in tank/busybox tank/base 'a/x: dataset is busy' b/held c/held; do
+                        echo "$ds@bko-backup-20261216-101500"
+                    done ;;
+                    *'|tank/base@'*) echo "cannot destroy 'tank/base@s': snapshot has dependent clones
+use '-R' to destroy the following datasets:
+tank/busy
+tank/y: dataset is busy" >&2; exit 1 ;;
+                    *'|b/held@'*) echo 'cannot destroy snapshot b/held@s: dataset is busy' >&2; exit 1 ;;
+                    *'|c/held@'*) echo "cannot destroy 'c/held@s': pool or dataset is busy" >&2; exit 1 ;;
+                    'zfs|destroy|tank/busybox@'*) echo 'cannot destroy snapshot tank/busybox@s: permission denied' >&2; exit 1 ;;
+                    'zfs|destroy|'*) echo 'cannot destroy snapshot a/x: dataset is busy@s: permission denied' >&2; exit 1 ;;"#,
+                );
+                let failed = |ds: &str, why: &str| {
+                    format!("failed: `zfs destroy {ds}@bko-backup-20261216-101500` exited 1: {why}")
+                };
+                let left = |ds: &str, pool: &str| {
+                    format!(
+                        "left: ZFS snapshot {ds}@bko-backup-20261216-101500 is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the pool {pool} is read live until it is gone"
+                    )
+                };
+                let live = |ds: &str, pool: &str| {
+                    format!(
+                        "zfs_live: {pool}: a run's leftover snapshot {ds}@bko-backup-20261216-101500 is busy and couldn't be destroyed"
+                    )
+                };
+                let want = [
+                    failed(
+                        "tank/busybox",
+                        "cannot destroy snapshot tank/busybox@s: permission denied",
+                    ),
+                    // (The last three lines of it.)
+                    failed(
+                        "tank/base",
+                        "use '-R' to destroy the following datasets: / tank/busy / tank/y: dataset is busy",
+                    ),
+                    failed(
+                        "a/x: dataset is busy",
+                        "cannot destroy snapshot a/x: dataset is busy@s: permission denied",
+                    ),
+                    left("b/held", "b"),
+                    left("c/held", "c"),
+                    live("b/held", "b"),
+                    live("c/held", "c"),
+                ];
+                assert_eq!(said, want);
             });
         }
 

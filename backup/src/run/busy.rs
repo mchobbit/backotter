@@ -159,10 +159,11 @@ pub fn active_updaters(out: &str) -> Vec<&'static str> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{
-        BUSY_COMMS, LOCKS, PACMAN_LOCK, PORTAGE, UPDATERS, ZYPP_PID, active_updaters, flock_held,
-        flock_pid, mount_devno, proc_locks, status_root, zypp_busy,
+        BUSY_COMMS, LOCKS, PACMAN_LOCK, PORTAGE, ProcLock, UPDATERS, ZYPP_PID, active_updaters,
+        flock_held, flock_pid, mount_devno, proc_locks, status_root, zypp_busy,
     };
     use std::fs::{File, Metadata};
+    use std::io::{self, BufRead, BufReader};
     use std::os::fd::AsRawFd;
     use std::os::raw::{c_int, c_short};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -191,6 +192,11 @@ mod linux {
     ));
     const O_NOFOLLOW: i32 = if ARM_FLAGS { 0o100_000 } else { 0o400_000 };
     const O_NONBLOCK: i32 = 0o4000;
+
+    /// How often `any_seen` reads the list at most: enough where most of a
+    /// long list comes and goes all the time (10 weren't).  All of them take
+    /// some 30 ms for 200 such locks, 2 s for 5000.
+    const READINGS: usize = 30;
 
     // SAFETY: fcntl(2) with F_GETLK reads and writes one struct flock
     // through its third argument; on Linux's 64-bit targets that struct is
@@ -273,13 +279,48 @@ mod linux {
                 .is_ok_and(|t| status_root(&t))
     }
 
+    /// The locks in /proc/locks, as `any_seen` gathers them.
+    fn all_locks() -> io::Result<Vec<ProcLock>> {
+        any_seen(|| {
+            // One read gives a page of the list at most, a small one less.
+            let list = BufReader::with_capacity(1 << 16, File::open("/proc/locks")?);
+            let lines: Vec<String> = list.lines().collect::<io::Result<_>>()?;
+            Ok(proc_locks(&lines.join("\n")))
+        })
+    }
+
+    /// Every lock that any of a few readings of the list (READ) has, the
+    /// newest reading's first.  The kernel gives a long list in pieces, each
+    /// found by its place in the list: when locks before it are freed between
+    /// two pieces, one held all along is in neither.  So it is read until two
+    /// readings are alike, `READINGS` times at most.
+    ///
+    /// # Errors
+    ///
+    /// The first reading's.  A later one's only ends the reading.
+    pub(super) fn any_seen(
+        mut read: impl FnMut() -> io::Result<Vec<ProcLock>>,
+    ) -> io::Result<Vec<ProcLock>> {
+        let mut last = read()?;
+        let mut seen = last.clone();
+        for _ in 1..READINGS {
+            let Ok(now) = read() else { break };
+            if now == last {
+                break;
+            }
+            seen.splice(..0, now.iter().cloned());
+            last = now;
+        }
+        Ok(seen)
+    }
+
     /// The locks of LIST (manager, file) root holds for writing, each
     /// said: an fcntl lock asked about with `F_GETLK`, an flock found in
     /// /proc/locks by the file's device and inode.  ROOT says whether a
     /// pid is root's (`pid_root`).
     pub fn locks_held_by(list: &[(&str, &str)], root: &dyn Fn(i64) -> bool) -> Vec<String> {
         // autorewritten
-        let locks = proc_locks(&std::fs::read_to_string("/proc/locks").unwrap_or_default());
+        let locks = all_locks().unwrap_or_default();
         let said = |&(who, file): &(&str, &str)| {
             let (f, meta) = open(Path::new(file)).filter(|(_, m)| m.is_file())?;
             // Whose a lock is can't be asked for a pid out of this namespace
@@ -301,8 +342,7 @@ mod linux {
     pub fn flock_holder(file: &Path) -> Option<i64> {
         let (f, meta) = open(file)?;
         let devs = devices(&f, &meta);
-        let locks = std::fs::read_to_string("/proc/locks").ok()?;
-        flock_pid(&proc_locks(&locks), meta.ino(), &devs)
+        flock_pid(&all_locks().ok()?, meta.ino(), &devs)
     }
 
     /// `locks_held_by` root.
@@ -664,14 +704,15 @@ mod tests {
         use bko_holt::sys::euid;
         use bko_holt::testutil::{TempDir, executable};
         use std::fs::{File, Permissions};
-        use std::io::{BufRead, BufReader, Read};
+        use std::io::{BufRead, BufReader, ErrorKind, Read};
         use std::iter::zip;
         use std::os::fd::AsRawFd;
         use std::os::raw::{c_int, c_short};
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
         use std::path::{Path, PathBuf};
         use std::process::{Child, ChildStdout, Command, Stdio};
-        use std::time::Duration;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::time::{Duration, Instant};
 
         // ---- Locks, and processes that hold them ----
 
@@ -855,24 +896,6 @@ mod tests {
                 .expect("it blocks, or panicked")
         }
 
-        /// ASK gives WANT, within about two seconds: a read of /proc/locks
-        /// can miss a lock while others come and go.
-        #[track_caller]
-        fn gives<T, W>(ask: impl Fn() -> T, want: W)
-        where
-            T: PartialEq<W> + std::fmt::Debug,
-            W: std::fmt::Debug,
-        {
-            // autorewritten
-            for _ in 0..200 {
-                if ask() == want {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(ask(), want);
-        }
-
         // ---- The tests ----
 
         /// A process whose name the kernel cut inside a letter.
@@ -942,16 +965,16 @@ mod tests {
                 zip(zip(HOWS, &files), &keepers).filter_map(line).collect()
             };
             assert_eq!(lines(&anyone).len(), 5);
-            gives(|| locks_held_by(&list, &anyone), lines(&anyone));
+            assert_eq!(locks_held_by(&list, &anyone), lines(&anyone));
             assert_eq!(locks_held_by(&list, &no_one), lines(&no_one));
             for keeper in &keepers {
                 let root = |p| p == keeper.pid();
-                gives(|| locks_held_by(&list, &root), lines(&root));
+                assert_eq!(locks_held_by(&list, &root), lines(&root));
             }
             // As this test's user: counted only when that is root.
-            gives(|| locks_held(&list), lines(&|_| euid() == 0));
+            assert_eq!(locks_held(&list), lines(&|_| euid() == 0));
             for ((how, p), keeper) in zip(zip(HOWS, &files), &keepers) {
-                gives(|| flock_holder(p), (how == Flock).then_some(keeper.pid()));
+                assert_eq!(flock_holder(p), (how == Flock).then_some(keeper.pid()));
             }
 
             drop(keepers);
@@ -976,8 +999,8 @@ mod tests {
             let with_pid = [format!("{bare} (pid {a})")];
             assert_eq!(locks_held_by(&list, &anyone), with_pid);
             assert_eq!(locks_held_by(&list, &|p| p == a), with_pid);
-            gives(|| locks_held_by(&list, &|p| p == b), [bare]);
-            gives(|| flock_holder(&p), Some(b));
+            assert_eq!(locks_held_by(&list, &|p| p == b), [bare]);
+            assert_eq!(flock_holder(&p), Some(b));
         }
 
         /// One line per held lock, in the list's order, past those that
@@ -997,8 +1020,8 @@ mod tests {
                 ("two", text(&free)),
                 ("three", text(&a)),
             ];
-            gives(
-                || locks_held_by(&list, &anyone),
+            assert_eq!(
+                locks_held_by(&list, &anyone),
                 [
                     format!("one holds its lock {}", z.display()),
                     format!("three holds its lock {} (pid -1)", a.display()),
@@ -1023,7 +1046,7 @@ mod tests {
             assert_eq!(flock_holder(&link), None);
             let through = t.path().join("dir/lock");
             assert_eq!(said(&through).len(), 1);
-            gives(|| flock_holder(&through).is_some(), true);
+            assert!(flock_holder(&through).is_some());
         }
 
         /// Only a regular file is a manager's lock; `flock_holder` takes
@@ -1036,7 +1059,7 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             let keeper = Keeper::new(Flock, &dir);
             assert!(said(&dir).is_empty());
-            gives(|| flock_holder(&dir), Some(keeper.pid()));
+            assert_eq!(flock_holder(&dir), Some(keeper.pid()));
 
             let fifo = t.path().join("fifo");
             let made = Command::new("mkfifo").arg(&fifo).status();
@@ -1047,6 +1070,89 @@ mod tests {
             let p = fifo.clone();
             assert!(soon(move || said(&p)).is_empty());
             assert_eq!(soon(move || flock_holder(&fifo)), None);
+        }
+
+        /// A lock that only one reading has counts, the newest reading's
+        /// first, and two readings alike end it, or an error, or the limit.
+        #[test]
+        fn read_until_two_are_alike() {
+            let list = |pids: &[i64]| -> Vec<ProcLock> {
+                let line = |pid| format!("1: FLOCK  ADVISORY  WRITE {pid} 08:02:131 0 EOF\n");
+                proc_locks(&pids.iter().map(line).collect::<String>())
+            };
+            // Each reading's pids, then an error.
+            let is = |readings: &[&[i64]], seen: Option<&[i64]>, read: usize| {
+                let mut n = 0;
+                let got = linux::any_seen(|| {
+                    n += 1;
+                    let pids = readings.get(n - 1).ok_or(ErrorKind::Other)?;
+                    Ok(list(pids))
+                });
+                assert_eq!(got.ok(), seen.map(list), "{readings:?}");
+                assert_eq!(n, read, "{readings:?}");
+            };
+            is(&[&[], &[], &[1]], Some(&[]), 2);
+            is(&[&[1, 2], &[1, 2], &[1]], Some(&[1, 2]), 2);
+            is(&[&[1], &[2, 1], &[2, 1]], Some(&[2, 1, 1]), 3);
+            is(&[&[1, 2], &[1], &[1]], Some(&[1, 1, 2]), 3);
+            is(&[&[1], &[2], &[1], &[1]], Some(&[1, 2, 1]), 4);
+            is(&[&[1], &[2]], Some(&[2, 1]), 3);
+            is(&[], None, 1);
+
+            let pids: Vec<i64> = (0..99).collect();
+            let never_alike: Vec<&[i64]> = pids.chunks(1).collect();
+            let seen: Vec<i64> = (0..30).rev().collect();
+            is(&never_alike, Some(&seen), 30);
+        }
+
+        /// Locks held all along are seen at every look, however many others
+        /// come and go around them in a list of more than a page.
+        #[test]
+        fn seen_while_others_come_and_go() {
+            let t = TempDir::new("bkob-busy-many");
+            let named = |who: &str, n: usize| -> Vec<PathBuf> {
+                (0..n).map(|i| file(&t, &format!("{who}{i}"))).collect()
+            };
+            let ours = named("ours", 12);
+            let _held = ours.iter().map(|p| take(Flock, p)).collect::<Vec<_>>();
+            let list: Vec<_> = ours.iter().map(|p| ("apk", text(p))).collect();
+            let me = i64::from(std::process::id());
+
+            let (mut looks, mut missed) = (0, 0);
+            let looking = AtomicBool::new(true);
+            std::thread::scope(|threads| {
+                for who in ["a", "b", "c"] {
+                    let files = named(who, 110);
+                    let files: Vec<File> = files.iter().map(|p| File::open(p).unwrap()).collect();
+                    let looking = &looking;
+                    threads.spawn(move || {
+                        let pause = || std::thread::sleep(Duration::from_micros(300));
+                        // Sixty at a time, not the same ones each time.
+                        for some in (0..50).cycle().step_by(7).map(|n| &files[n..n + 60]) {
+                            for f in some {
+                                f.try_lock().unwrap();
+                            }
+                            pause();
+                            for f in some {
+                                f.unlock().unwrap();
+                            }
+                            pause();
+                            if !looking.load(Relaxed) {
+                                break;
+                            }
+                        }
+                    });
+                }
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(1) {
+                    let all = locks_held_by(&list, &anyone).len() == list.len();
+                    let one = flock_holder(&ours[0]) == Some(me);
+                    looks += 1;
+                    missed += usize::from(!(all && one));
+                }
+                looking.store(false, Relaxed);
+            });
+            assert_eq!(missed, 0, "of {looks} looks");
         }
 
         // ---- busy(), in namespaces of its own ----
@@ -1192,7 +1298,7 @@ mod tests {
                 (true, "the updater vanilla-updates is active".into()),
             ];
             let want: Vec<String> = all.into_iter().filter(|a| a.0).map(|a| a.1).collect();
-            gives(busy, want);
+            assert_eq!(busy(), want);
             drop((ours, theirs, emerge));
 
             // An fcntl lock from out of the namespace has no pid here.
@@ -1205,8 +1311,8 @@ mod tests {
             // An flock is found by the mount's device where stat's is another.
             let below = Path::new("/run/over/lock");
             let _below = take(Flock, below);
-            gives(|| flock_holder(below), Some(me.into()));
-            gives(|| said(below).len(), 1);
+            assert_eq!(flock_holder(below), Some(me.into()));
+            assert_eq!(said(below).len(), 1);
             if root {
                 found_by_stat();
             }
@@ -1232,8 +1338,8 @@ mod tests {
                 let lock = PathBuf::from(format!("/proc/self/fd/{}/lock", dir.as_raw_fd()));
                 std::fs::write(&lock, "").unwrap();
                 let _lock = take(Flock, &lock);
-                gives(|| flock_holder(&lock), Some(std::process::id().into()));
-                gives(|| locks_held(&[("x", text(&lock))]).len(), 1);
+                assert_eq!(flock_holder(&lock), Some(std::process::id().into()));
+                assert_eq!(locks_held(&[("x", text(&lock))]).len(), 1);
             }
         }
     }

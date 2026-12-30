@@ -356,7 +356,12 @@ Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal
 or its prune's read failed: result `checked: true`, the read owed to
 the next run's step 11; or the local drive couldn't be synced: step
-12); 2 bad arguments or config; 3 refused (not root, not
+12; or the command would have ended with 0, but its answer couldn't be
+written whole on standard output, said on standard error as
+`bko-backup: standard output: ERROR`; for `run --json` that line also
+says that the backup was made and checked, or a dry run's checks
+passed, and the run's own records have its 0); 2 bad arguments or
+config; 3 refused (not root, not
 Linux, unsupported system or layout, an uncovered file system, a token-only LUKS volume,
 another machine's repository: said why); 4 deferred (target absent,
 system busy: the timer tries again); 5 checked but partial (files that
@@ -790,7 +795,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      out); one whose key isn't loaded is refused unless setup left it
      out.  Said, not refused: one nothing mounts that is `mountpoint=legacy`,
      or that has files but no mount point (none, or `canmount=off`), and a
-     volume with no device (`volmode=none`, its key not loaded);
+     volume with no device (`volmode=none`, its key not loaded).  One that is
+     mounted but not in the tree (another mount hides it) is refused, unless
+     setup left it out, or it has neither files nor a mount point of its own;
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump, a destroyed one too.  Said (by the dump): an old one with the
@@ -2693,7 +2700,11 @@ a stick plugged in.)*  Where this spec left it open:
   (`stick_other_machine`), or one of the same `repository_id` with a
   later `sequence` (`stick_newer`: another copy of the machine wrote
   it, or it is a backup no longer checked), its `.sha256` matching or
-  not.  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
+  not.  Nothing is written either when a system.json is there and can't be
+  read (a disk error), as it may be one of these: `stick_write_failed`
+  (exit 1), saying to remove it if it stays so.  One that isn't text or
+  JSON is replaced.
+  *Decided (user, 2026-12-22):* `bko-backup stick` refuses such a
   later copy too (exit 3, why said, the stick, `stick.json` and
   sticks.json as they were); its first build replaced it with the newest
   checked backup.  The tool can't tell a backup damaged, unchecked or

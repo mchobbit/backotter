@@ -205,51 +205,216 @@ fn without_comment(c: &commands::Cmd) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::parse;
 
-    /// A step that names a disk's path, not a longer one's.
+    /// An ext4 of 256 MiB; MORE is further members, each after a comma.
+    fn ext4(more: &str) -> String {
+        format!(r#"{{"type": "ext4", "uuid": "u", "block_size": 4096, "blocks": 65536{more}}}"#)
+    }
+
+    /// A disk or volume of 1 GiB that holds CONTENT itself; MORE as for `ext4`.
+    fn device(name: &str, content: &str, more: &str) -> String {
+        format!(r#"{{"name": "{name}", "size_bytes": 1073741824, "content": {content}{more}}}"#)
+    }
+
+    /// What load says of DISKS; MORE is the storage's other members.
+    fn says_of(disks: &[String], more: &str) -> Says {
+        let storage = format!(r#"{{"disks": [{}]{more}}}"#, disks.join(", "));
+        says(parse(&storage).unwrap()).unwrap()
+    }
+
+    fn refusals(says: &Says) -> Vec<&str> {
+        says.refuses.iter().map(String::as_str).collect()
+    }
+
+    /// An MBR with no partition: load can't make that.
+    const EMPTY_MBR: &str = r#", "partition_table": {"type": "dos"}, "partitions": []"#;
+
     #[test]
-    fn what_a_step_makes() {
+    fn a_step_makes_what_it_names_whole() {
+        // autorewritten
         let says = |step: &str| Says {
             refuses: BTreeSet::new(),
-            steps: vec![step.to_string()],
+            steps: vec!["# check: /dev/sdd is swap\n".to_string(), step.to_string()],
         };
         let s = says("mkfs.btrfs -f /dev/sdb /dev/sdc\n");
         assert!(s.makes("sdb") && s.makes("sdc") && !s.makes("sd"));
         let s = says("mke2fs /dev/sdb1; cat /dev/sdaa");
         assert!(!s.makes("sdb") && !s.makes("sda") && s.makes("sdaa"));
+        // A longer name first doesn't hide it.
+        assert!(says("cat /dev/sdb1 /dev/sdb").makes("sdb"));
     }
 
-    /// A number no device has, on another disk's partition or on a volume,
-    /// says nothing of what the disk itself holds: load refuses the dump for it
-    /// or, a raw volume's say, passes over it.  One of the disk's own does.
+    /// Not even for the boot loader and the / that no such dump has.
     #[test]
-    fn a_number_no_device_has() {
-        let ext4 = |more: &str| {
-            format!(r#"{{"type": "ext4", "uuid": "u", "block_size": 4096, "blocks": 65536{more}}}"#)
+    fn a_disk_that_load_makes_is_refused_for_nothing() {
+        let says = says_of(&[device("sdb", &ext4(""), "")], "");
+        assert!(says.makes("sdb"));
+        assert_eq!(refusals(&says), [""; 0]);
+    }
+
+    #[test]
+    fn a_disk_with_a_table_load_cant_make_is_left_out() {
+        let disks = [
+            device("sda", "null", EMPTY_MBR),
+            device("sdb", &ext4(""), ""),
+            device("sdc", "null", EMPTY_MBR),
+        ];
+        let says = says_of(&disks, "");
+        assert_eq!(refusals(&says), [""; 0]);
+        assert!(says.makes("sdb"));
+    }
+
+    /// The system needs sda, so that one can't be left out; sdc still is.
+    #[test]
+    fn a_disk_that_must_stay_keeps_no_other_in() {
+        // autorewritten
+        let disks = [
+            device("sda", "null", EMPTY_MBR),
+            device("sdc", "null", EMPTY_MBR),
+        ];
+        let root = r#", "mounts": [{"device": "sda", "target": "/", "fstype": "ext4"}]"#;
+        let says = says_of(&disks, root);
+        assert!(!says.refuses.is_empty());
+        assert!(
+            says.refuses.iter().all(|why| !why.contains("sdc")),
+            "{says:?}"
+        );
+    }
+
+    /// As with --accept-empty.
+    #[test]
+    fn a_mounted_disk_with_nothing_known_on_it_is_no_refusal() {
+        let mount = r#", "mounts": [{"device": "sdb", "target": "/x", "fstype": "ext4"}]"#;
+        let table = r#", "partition_table": {"type": "gpt"}, "partitions": []"#;
+        let says = says_of(&[device("sdb", "null", table)], mount);
+        assert_eq!(refusals(&says), [""; 0]);
+    }
+
+    #[test]
+    fn a_filesystem_bigger_than_its_disk_is_refused() {
+        // autorewritten
+        let small = format!(
+            r#"{{"name": "sdb", "size_bytes": 1048576, "content": {}}}"#,
+            ext4("")
+        );
+        let says = says_of(&[small], "");
+        let [why] = refusals(&says)[..] else {
+            panic!("{says:?}");
         };
+        assert!(why.contains("bigger than sdb itself"), "{why}");
+    }
+
+    /// `wholedisk` compares two `Says` by their reasons: with one of its devices
+    /// gone it is still the same pool that isn't imported.
+    #[test]
+    fn a_pool_not_imported_is_one_reason_whatever_its_devices() {
+        // autorewritten
+        let of = |names: &[&str]| {
+            let member = |name: &&str| device(name, r#"{"type": "zfs_member"}"#, "");
+            let disks: Vec<String> = names.iter().map(member).collect();
+            let pool = format!(
+                r#", "zfs": {{"pools_from_labels": [{{"name": "tank", "pool_guid": "77", "member_devices": {names:?}}}]}}"#
+            );
+            says_of(&disks, &pool).refuses
+        };
+        let want = BTreeSet::from(["zfs_not_imported tank 77".to_string()]);
+        assert_eq!(of(&["sda", "sdb"]), want);
+        assert_eq!(of(&["sda"]), want);
+    }
+
+    /// The array's step has `<>` for the member, so load can't run it.  (The
+    /// refusal's name is empty since the dump has none.)  The step's comment, "md
+    /// array md0 (raid1)", isn't in `steps`.
+    #[test]
+    fn an_array_with_a_member_the_dump_doesnt_name() {
+        // autorewritten
+        let member = r#"{"type": "linux_raid_member", "uuid": "a:b", "version": "1.2"}"#;
+        let array = r#", "md_arrays": [{"name": "md0", "size_bytes": 1000000000, "content": null,
+            "md": {"level": "raid1", "raid_disks": 1, "members": [{"state": "in_sync"}]}}]"#;
+        let says = says_of(&[device("sdb", member, "")], array);
+        assert_eq!(refusals(&says), [" has no device"]);
+        let [step] = &says.steps[..] else {
+            panic!("{says:?}");
+        };
+        assert!(step.starts_with("mdadm --create /dev/md/md0 "), "{step}");
+    }
+
+    /// Load refuses the whole dump for such a number or passes over it (a raw
+    /// volume's): either way it says nothing of what another disk holds.
+    #[test]
+    fn a_number_no_device_has_counts_only_on_a_disk_itself() {
+        // autorewritten
         let odd = ext4(r#", "reserved_blocks": 1152921504606846976"#);
-        let of = |own: &str, other: &str| {
-            let v = crate::json::parse(&format!(
-                r#"{{"disks": [{{"name": "sdb", "size_bytes": 1073741824, "content": {own}}},
-                    {{"name": "sdc", "size_bytes": 1073741824, "partition_table": {{"type": "gpt"}}, "content": null,
-                     "partitions": [{{"name": "sdc1", "number": 1, "size_bytes": 536870912, "content": {other}}}]}}],
-                 "dm_devices": [{{"name": "dm-0", "size_bytes": 536870912, "content": {other}}}]}}"#
-            ));
-            says(v.unwrap()).unwrap()
+        let with = |own: &str, elsewhere: &str| {
+            let parts = format!(
+                r#", "partition_table": {{"type": "gpt"}}, "partitions": [{{"name": "sdc1", "number": 1, "size_bytes": 536870912, "content": {elsewhere}}}]"#
+            );
+            let disks = [device("sdb", own, ""), device("sdc", "null", &parts)];
+            let volume = device("dm-0", elsewhere, "");
+            says_of(&disks, &format!(r#", "dm_devices": [{volume}]"#))
         };
-        assert!(of(&ext4(""), &odd).makes("sdb"));
-        let own = of(&odd, "null");
-        assert!(!own.makes("sdb") && own.refuses.len() == 1, "{own:?}");
+        assert!(with(&ext4(""), &odd).makes("sdb"));
+        let own = with(&odd, "null");
+        assert!(!own.makes("sdb"));
+        assert_eq!(own.refuses.len(), 1, "{own:?}");
     }
 
-    /// A content load makes, one it doesn't, and one that needs another disk.
     #[test]
-    fn a_content_alone() {
-        let of = |json: &str| refuses(&crate::json::parse(json).unwrap());
-        assert!(!of(r#"{"type": "swap", "size_bytes": 1048576}"#));
-        assert!(of(r#"{"type": "erofs"}"#));
-        assert!(of(r#"{"type": "no such type"}"#));
-        assert!(!of(r#"{"type": "LVM2_member"}"#));
-        assert!(!of(r#"{"type": "btrfs", "num_devices": 2}"#));
+    fn only_impossible_contents_of_partitions_and_volumes_are_taken_out() {
+        // autorewritten
+        let good = ext4("");
+        let odd = ext4(r#", "reserved_blocks": 1152921504606846976"#);
+        let storage = |own: &str, others: &str| {
+            let parts = format!(
+                r#", "partitions": [{}, {}]"#,
+                device("p1", others, ""),
+                device("p2", &good, "")
+            );
+            let disk = device("sda", own, &parts);
+            let volumes = [device("dm-0", others, &parts), device("dm-1", &good, "")];
+            let text = format!(
+                r#"{{"disks": [{disk}], "md_arrays": [{}], "dm_devices": [{}]}}"#,
+                device("md0", own, ""),
+                volumes.join(", ")
+            );
+            parse(&text).unwrap()
+        };
+        let mut got = storage(&odd, &odd);
+        without_impossible(&mut got);
+        assert_eq!(got, storage(&odd, "null"));
+    }
+
+    #[test]
+    fn a_content_that_load_refuses_alone() {
+        // autorewritten
+        for (content, want) in [
+            (r#"{"type": "swap", "size_bytes": 1048576}"#, false),
+            (
+                r#"{"type": "ext4", "uuid": "u", "block_size": 4096, "blocks": 268435456}"#,
+                false,
+            ),
+            (r#"{"type": "erofs"}"#, true),
+            (r#"{"type": "no such type"}"#, true),
+        ] {
+            assert_eq!(refuses(&parse(content).unwrap()), want, "{content}");
+        }
+        // Alone each of these has a number that no device has, so load would refuse
+        // it; but not one that is a part of something on several devices.
+        let odd = r#""size_bytes": 1152921504606846977"#;
+        for (kind, part) in [
+            (r#""type": "LVM2_member""#, true),
+            (r#""type": "linux_raid_member""#, true),
+            (r#""type": "zfs_member""#, true),
+            (r#""type": "btrfs", "num_devices": 2"#, true),
+            (r#""type": "btrfs""#, true),
+            (r#""type": "btrfs", "num_devices": 1"#, false),
+            (r#""type": "xfs", "log_internal": false"#, true),
+            (r#""type": "xfs", "log_internal": true"#, false),
+            (r#""type": "xfs""#, false),
+        ] {
+            let content = parse(&format!("{{{kind}, {odd}}}")).unwrap();
+            assert_eq!(refuses(&content), !part, "{kind}");
+        }
     }
 }

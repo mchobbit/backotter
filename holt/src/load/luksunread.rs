@@ -8,11 +8,11 @@
 //! second, and luksHeaderRestore takes it).  So the content is read again
 //! from there, and everything after works as if the dump had read it.
 //!
-//! One load makes anew gets the data offset and sector size of the opened
+//! One that load makes anew gets the data offset and sector size of the opened
 //! container (`geometry`): the mapping then has the size it had there, so
 //! what was in it fits whatever the header said.
 
-use super::Options;
+use super::{Options, gnomeos, snapcore};
 use crate::json::{Obj, Value};
 
 /// Why the dump couldn't read the metadata of the LUKS2 content C
@@ -21,9 +21,8 @@ pub(crate) fn unread(c: &Value) -> Option<String> {
     if c.get_str("type") != Some("crypto_LUKS") || c.get_str("version") == Some("1") {
         return None;
     }
-    c.get("json_error")
-        .filter(|e| !e.is_null())
-        .map(|e| e.as_str().map_or_else(|| e.compact(), str::to_string))
+    let why = c.get("json_error").filter(|e| !e.is_null())?;
+    Some(why.as_str().map_or_else(|| why.compact(), str::to_string))
 }
 
 /// Content key: the dump kept this header, but the file's metadata can't be
@@ -36,27 +35,26 @@ pub(crate) const KEPT_UNREAD: &str = "kept_header_unread";
 /// it would open with none of them, so --accept-luks-defaults doesn't make
 /// it.  Another container there (a data disk's) is as on any system.
 pub(crate) fn sealed_system(v: &Value, dev: &str) -> Option<&'static str> {
-    let sealed = |d: &Value| d.get_str("device") == Some(dev) && d.get("encrypted") == Some(&Value::Bool(true));
-    if let Some(sc) = super::snapcore::of(v) {
-        sc.get("partitions")
-            .and_then(Value::as_array)
-            .is_some_and(|p| p.iter().any(sealed))
-            .then_some("Ubuntu Core")
+    // autorewritten
+    let is_sealed =
+        |d: &Value| d.get_str("device") == Some(dev) && d.get_bool("encrypted") == Some(true);
+    if let Some(core) = snapcore::of(v) {
+        let mut partitions = core.arr_at(&["partitions"]).iter();
+        partitions.any(is_sealed).then_some("Ubuntu Core")
     } else {
-        super::gnomeos::of(v)
-            .and_then(|g| g.get("root"))
-            .is_some_and(sealed)
-            .then_some("GNOME OS")
+        let root = gnomeos::of(v)?.get("root")?;
+        is_sealed(root).then_some("GNOME OS")
     }
 }
 
-/// Whether a container layout V's system seals (`sealed_system`) has a kept
-/// header nothing can read (`KEPT_UNREAD`), so it isn't written back.
+/// Whether a container that layout V's system seals (`sealed_system`) has a
+/// kept header nothing can read (`KEPT_UNREAD`), so it isn't written back.
 pub(crate) fn kept_unread(v: &Value) -> bool {
     let mut any = false;
     each_device(v, &mut |d| {
         any |= d.at(&["content", KEPT_UNREAD]).is_some()
-            && d.get_str("name").is_some_and(|n| sealed_system(v, n).is_some());
+            && d.get_str("name")
+                .is_some_and(|dev| sealed_system(v, dev).is_some());
     });
     any
 }
@@ -103,7 +101,9 @@ pub(crate) fn geometry(v: &Value, dev: &str) -> Result<(u64, u64), String> {
         return Err("what the dump has opened on it isn't this LUKS2 container".into());
     }
     let (Some(whole), Some(inner)) = (device.and_then(size), size(dm)) else {
-        return Err("the dump doesn't give the sizes of the device and the opened container".into());
+        return Err(
+            "the dump doesn't give the sizes of the device and the opened container".into(),
+        );
     };
     let ss = dm
         .get("logical_sector_size")
@@ -139,11 +139,7 @@ pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
     each_device(v, &mut |d| {
         if let (Some(n), Some(c)) = (d.get_str("name"), d.get("content")) {
             if unread(c).is_some() {
-                found.push((
-                    n.to_string(),
-                    super::unrecognised::called(d, n),
-                    c.clone(),
-                ));
+                found.push((n.to_string(), super::unrecognised::called(d, n), c.clone()));
             }
         }
     });
@@ -165,7 +161,9 @@ pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
                 Err(e) => {
                     c.put(KEPT_UNREAD, e);
                     let given = &opts.accept_luks_defaults;
-                    if sealed_system(v, &dev).is_none() && (given.contains(&dev) || given.contains(&name)) {
+                    if sealed_system(v, &dev).is_none()
+                        && (given.contains(&dev) || given.contains(&name))
+                    {
                         dropped.push(dev.clone());
                     }
                 }

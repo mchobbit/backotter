@@ -6,14 +6,6 @@
 use crate::json::Value;
 use crate::probe::lvm::parse_config;
 
-/// lvm2's `LVM_APPLICATION_ID`, for `appmachineid`.
-const APP_ID: [u8; 16] = [
-    0xf6, 0x44, 0x06, 0x83, 0x2c, 0x21, 0x40, 0xe8, 0xac, 0x54, 0x22, 0xd1, 0x08, 0x9a, 0xae, 0x03,
-];
-
-/// lvm2's `NAME_LEN`.
-const MAX_ID: usize = 128;
-
 /// The system IDs whose VGs the installed system opens: its own, and
 /// lvmlocal.conf's `extra_system_ids`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -27,134 +19,163 @@ impl Own {
     /// Whether ID is one of them.  A hostname may be given to the kernel
     /// short or in full: either form of it counts.
     pub fn has(&self, id: &str) -> bool {
-        let short_of =
-            |short: &str, full: &str| !short.contains('.') && full.split('.').next() == Some(short);
-        self.ids.iter().any(|i| i == id)
+        // autorewritten
+        let short_of = |short: &str, full: &str| {
+            full.split_once('.')
+                .is_some_and(|(name, _domain)| name == short)
+        };
+        self.ids.iter().any(|own| own == id)
             || self
                 .host
                 .as_ref()
-                .is_some_and(|h| h == id || short_of(id, h) || short_of(h, id))
+                .is_some_and(|host| host == id || short_of(id, host) || short_of(host, id))
     }
 }
 
-/// `Own`, worked out.  READ gives a file of it (the path
+/// `Own`, worked out.  READ gives a file of the installed system (the path
 /// from its root): Some(None) where there is none, None where it can't be
 /// read.  None: they can't be worked out.
 pub fn own_ids(read: &dyn Fn(&str) -> Option<Option<String>>) -> Option<Own> {
+    // autorewritten
     // One tree in LVM, lvmlocal.conf's settings before lvm.conf's.
-    let mut confs = Vec::new();
-    for f in ["etc/lvm/lvmlocal.conf", "etc/lvm/lvm.conf"] {
-        confs.extend(read(f)?);
-    }
+    let texts = [read("etc/lvm/lvmlocal.conf")?, read("etc/lvm/lvm.conf")?];
+    let confs: Vec<Conf> = texts.into_iter().flatten().map(Conf::new).collect();
     // Host tags bring in files of their own (lvm_TAG.conf).
-    for t in &confs {
-        if words(t, "tags") > 0
-            && !matches!(parse_config(t).ok()?.get("tags"), Some(Value::Obj(o)) if o.is_empty())
-        {
-            return None;
-        }
+    if confs.iter().any(Conf::may_have_tags) {
+        return None;
     }
-    let get = |section: &str, key: &str| -> Option<Option<Value>> {
-        for t in &confs {
-            if let Some(v) = setting(t, section, key)? {
-                return Some(Some(v));
-            }
-        }
-        Some(None)
+    // The first file that names the key decides.  Some(None): none does.
+    // None: what it is can't be told.
+    let get = |section: &str, key: &str| match confs.iter().find(|c| c.count(key) > 0) {
+        Some(conf) => conf.setting(section, key).map(Some),
+        None => Some(None),
     };
-    let text = |v: Option<Value>| v?.as_str().map(str::to_string);
-    let mut ids: Vec<String> = match get("local", "extra_system_ids")? {
-        Some(Value::Arr(a)) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        Some(v) => vec![v.as_str()?.to_string()],
-        None => Vec::new(),
-    };
-    let source = match get("global", "system_id_source")? {
-        Some(v) => v.as_str()?.to_string(),
-        None => return Some(Own { ids, host: None }),
-    };
+    let text = |section: &str, key: &str| get(section, key)??.as_str().map(str::to_string);
     let file = |path: &str| first_line(&read(path)??);
     let machine_id = || {
         // `global/etc` moves it.
         if get("global", "etc")?.is_some() {
             return None;
         }
-        file("etc/machine-id").filter(|m| m.len() == 32)
+        file("etc/machine-id").filter(|id| id.len() == 32)
     };
-    let own = match source.to_ascii_lowercase().as_str() {
-        "none" => return Some(Own { ids, host: None }),
+
+    let ids = match get("local", "extra_system_ids")? {
+        None => Vec::new(),
+        Some(Value::Arr(ids)) => ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(id) => vec![id.as_str()?.to_string()],
+    };
+    let mut own = Own { ids, host: None };
+    let Some(source) = get("global", "system_id_source")? else {
+        return Some(own);
+    };
+    let id = match source.as_str()?.to_ascii_lowercase().as_str() {
+        "none" => return Some(own),
         "uname" => {
-            let host = as_id(&file("etc/hostname")?)?;
-            return Some(Own {
-                ids,
-                host: Some(host),
-            });
+            own.host = Some(as_id(&file("etc/hostname")?)?);
+            return Some(own);
         }
-        "lvmlocal" => text(get("local", "system_id")?)?,
+        "lvmlocal" => text("local", "system_id")?,
         "machineid" | "machine-id" => machine_id()?,
         "appmachineid" => app_specific(&machine_id()?)?,
-        "file" => file(&text(get("global", "system_id_file")?)?)?,
+        "file" => file(&text("global", "system_id_file")?)?,
         _ => return None,
     };
-    ids.push(as_id(&own)?);
-    Some(Own { ids, host: None })
+    own.ids.push(as_id(&id)?);
+    Some(own)
 }
 
-/// How often a configuration names WORD, comments and strings aside.
-fn words(text: &str, word: &str) -> usize {
-    text.lines()
-        .map(|l| {
-            let mut quoted = false;
-            let mut bare = String::new();
-            let mut it = l.chars();
-            while let Some(c) = it.next() {
-                match c {
-                    '\\' if quoted => {
-                        it.next();
-                    }
-                    '"' => {
-                        quoted = !quoted;
-                        bare.push(' ');
-                    }
-                    '#' if !quoted => break,
-                    _ if !quoted => bare.push(c),
-                    _ => {}
-                }
-            }
-            bare.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|w| *w == word)
-                .count()
-        })
-        .sum()
+/// One of LVM's configuration files.
+struct Conf {
+    text: String,
+    /// The text without its comments and strings.
+    bare: String,
 }
 
-/// SECTION/KEY in a configuration: Some(None) where it isn't set, None
-/// where what it is can't be told (named twice, or somewhere else).
-fn setting(text: &str, section: &str, key: &str) -> Option<Option<Value>> {
-    match words(text, key) {
-        0 => return Some(None),
-        1 => {}
-        _ => return None,
+impl Conf {
+    fn new(text: String) -> Self {
+        let bare = bare(&text);
+        Self { text, bare }
     }
-    let v = parse_config(text).ok()?;
-    let found = v
-        .at(&[section, key])
-        .or_else(|| v.get(&format!("{section}/{key}")))?;
-    Some(Some(found.clone()))
+
+    /// How often it names WORD; `section/key` names both.
+    fn count(&self, word: &str) -> usize {
+        self.bare
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| *w == word)
+            .count()
+    }
+
+    /// Whether it may set host tags: it names `tags`, and its `tags` section
+    /// isn't known to be empty.
+    fn may_have_tags(&self) -> bool {
+        let empty = Value::Obj(Vec::new());
+        self.count("tags") > 0
+            && !parse_config(&self.text).is_ok_and(|conf| conf.get("tags") == Some(&empty))
+    }
+
+    /// KEY in SECTION, or SECTION/KEY, of a file that names KEY: None where
+    /// what it is can't be told (KEY is named twice, or somewhere else, or
+    /// the syntax isn't LVM's).
+    fn setting(&self, section: &str, key: &str) -> Option<Value> {
+        if self.count(key) != 1 {
+            return None;
+        }
+        let conf = parse_config(&self.text).ok()?;
+        conf.at(&[section, key])
+            .or_else(|| conf.get(&format!("{section}/{key}")))
+            .cloned()
+    }
+}
+
+/// A configuration's TEXT without its comments, and with a space for each
+/// string.  A string left open ends with its line.
+fn bare(text: &str) -> String {
+    // autorewritten
+    let mut bare = String::new();
+    for line in text.lines() {
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '#' => break,
+                '"' => {
+                    // To its closing quote; a backslash takes the next along.
+                    while let Some(c) = chars.next().filter(|c| *c != '"') {
+                        if c == '\\' {
+                            chars.next();
+                        }
+                    }
+                    bare.push(' ');
+                }
+                _ => bare.push(c),
+            }
+        }
+        bare.push('\n');
+    }
+    bare
 }
 
 /// The first line of a file that isn't blank or a comment, as lvm2 reads an
 /// ID from one.
 fn first_line(text: &str) -> Option<String> {
     text.lines()
-        .filter_map(|l| l.split('#').next())
+        .filter_map(|line| line.split('#').next())
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|id| !id.is_empty())
         .map(str::to_string)
 }
+
+/// lvm2's `LVM_APPLICATION_ID`, for `appmachineid`.
+const APP_ID: [u8; 16] = [
+    0xf6, 0x44, 0x06, 0x83, 0x2c, 0x21, 0x40, 0xe8, 0xac, 0x54, 0x22, 0xd1, 0x08, 0x9a, 0xae, 0x03,
+];
+
+/// lvm2's `NAME_LEN`.
+const MAX_ID: usize = 128;
 
 /// `system_id_from_string`: from its first letter or digit on, the
 /// characters an ID may have.

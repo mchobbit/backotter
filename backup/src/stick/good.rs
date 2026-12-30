@@ -4,11 +4,12 @@
 //! nothing).
 //!
 //! - `zfs_features_unknown`: an entry of system.json's
-//!   `requirements.zfs_features` missing from the marker's `zfs.features`
-//!   (the stick can't import the pool); a marker whose `zfs` is null (an
-//!   image without ZFS) misses them all.
+//!   `requirements.zfs_features` is missing from the marker's
+//!   `zfs.features`, so the stick can't import the pool.  A marker whose
+//!   `zfs` is null (an image without ZFS) misses them all.
 //! - `kernel_newer`: the machine runs a newer kernel series (major.minor)
-//!   than the stick's (7.2 against 7.0): its modules may be missing.
+//!   than the stick's (7.2 against 7.0).  The marker doesn't list the
+//!   image's modules, so all it can say is that one may be missing.
 //! - `bcachefs_secure_boot`: a bcachefs file system in the layout, and the
 //!   machine booted with Secure Boot on: the image's bcachefs module is
 //!   built by DKMS and isn't signed.
@@ -18,23 +19,26 @@ use bko_holt::json::Value;
 /// A warning: its code and words.
 pub type Warning = (&'static str, String);
 
-/// A kernel release's series, `7.0.0-30-generic` as (7, 0).
+/// A kernel release's series, `7.0.0-30-generic` as (7, 0).  `None` when it
+/// doesn't start with two numbers that fit, one character apart.
 fn series(release: &str) -> Option<(u64, u64)> {
-    let mut it = release.split(|c: char| !c.is_ascii_digit());
-    let major = it.next()?.parse().ok()?;
-    let minor = it.next()?.parse().ok()?;
-    Some((major, minor))
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map_while(|digits| digits.parse().ok());
+    Some((numbers.next()?, numbers.next()?))
 }
 
-/// Whether V (a layout) has a bcachefs file system: a `type` or `fstype`
-/// of `bcachefs` anywhere in it.
+/// Whether V (a layout, or a part of one) has a bcachefs file system: a
+/// `type`, `fstype` or `vfstype` of `bcachefs` anywhere in it.
 fn has_bcachefs(v: &Value) -> bool {
+    // autorewritten
     match v {
-        Value::Obj(kv) => kv.iter().any(|(k, x)| {
-            (matches!(k.as_str(), "type" | "fstype" | "vfstype") && x.as_str() == Some("bcachefs"))
-                || has_bcachefs(x)
+        Value::Obj(members) => members.iter().any(|(key, x)| {
+            let is_bcachefs = matches!(key.as_str(), "type" | "fstype" | "vfstype")
+                && x.as_str() == Some("bcachefs");
+            is_bcachefs || has_bcachefs(x)
         }),
-        Value::Arr(a) => a.iter().any(has_bcachefs),
+        Value::Arr(items) => items.iter().any(has_bcachefs),
         _ => false,
     }
 }

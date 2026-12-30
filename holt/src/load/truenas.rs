@@ -290,7 +290,7 @@ mod tests {
         steps(b).iter().filter_map(device).collect()
     }
 
-    /// All steps for one disk, onto an NVMe disk and a target with a blank.
+    /// All steps for one disk, onto an `NVMe` disk and a target with a blank.
     #[test]
     fn steps_of_one_disk() {
         // autorewritten

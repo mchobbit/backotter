@@ -258,14 +258,19 @@ mod tests {
     }
 
     /// A runner whose mount of `old`'s etc shows a version file with TEXT.
-    fn mounts(t: &Tree, text: &'static str) -> FakeRunner {
+    /// With UMOUNTS, its umount takes the file away; without, that fails and the
+    /// file stays.
+    fn mounts(t: &Tree, text: &'static str, umounts: bool) -> FakeRunner {
         // autorewritten
         let file = t.p(&format!("{AT}/version"));
-        let mut runner = FakeRunner::default().with(MOUNT, "").with(UMOUNT, "");
+        let mut runner = FakeRunner::default().with(MOUNT, "");
+        if umounts {
+            runner = runner.with(UMOUNT, "");
+        }
         runner.act = Some(std::rc::Rc::new(move |cmd, _| {
             if cmd.starts_with("mount ") {
                 std::fs::write(&file, text).unwrap();
-            } else {
+            } else if umounts {
                 std::fs::remove_file(&file).unwrap();
             }
         }));
@@ -336,7 +341,7 @@ mod tests {
         old.bootfs = true;
         let mut void = be("void");
         void.rule = Rule::ZfsBootMenu;
-        let runner = mounts(&t, "25.10.7\n");
+        let runner = mounts(&t, "25.10.7\n", true);
         let calls = runner.calls.clone();
         let sys = Sys::new(t.root(), Box::new(runner), true);
         let esp = |device: &str, label: Option<&str>| {
@@ -484,21 +489,8 @@ mod tests {
     /// One that stays mounted was read all the same.
     #[test]
     fn an_unmount_that_fails_is_said() {
-        // autorewritten
         let t = Tree::new("truenas-umount-fails");
-        let mut runner = mounts(&t, " 25.10.7\nmore\n");
-        runner.answers.remove(UMOUNT);
-        // `mounts` takes the version file away at the umount.  This umount
-        // fails, so the file must stay.
-        runner.act = runner
-            .act
-            .map(|act| -> std::rc::Rc<dyn Fn(&str, &[(&str, &str)])> {
-                std::rc::Rc::new(move |cmd, env| {
-                    if cmd == MOUNT {
-                        act(cmd, env)
-                    }
-                })
-            });
+        let runner = mounts(&t, " 25.10.7\nmore\n", false);
         let (version, _, warnings) = version_of(be("old"), &t, runner, true);
         assert_eq!(version.as_deref(), Some("25.10.7"));
         let want = format!(
@@ -511,7 +503,7 @@ mod tests {
     #[test]
     fn a_blank_version_is_none() {
         let t = Tree::new("truenas-blank");
-        let (version, calls, warnings) = version_of(be("old"), &t, mounts(&t, " \n"), true);
+        let (version, calls, warnings) = version_of(be("old"), &t, mounts(&t, " \n", true), true);
         assert_eq!((version, calls.len(), warnings.len()), (None, 2, 0));
     }
 

@@ -25,91 +25,68 @@ use super::{NOTE, TEXT_COL};
 pub const CELL_W: u16 = WORD_MAX as u16 + 1;
 /// A word's number, right-aligned in this many cells, then ` [`.
 const NUM_W: usize = 4;
-/// From one word's number to the next one's.
+/// From one word's number to the next one's: the number, ` [`, the
+/// cells, `]` and three spaces.
 const STRIDE: u16 = NUM_W as u16 + 2 + CELL_W + 1 + 3;
 /// Words a row.
 pub const PER_ROW: usize = 3;
 /// Rows the part takes: four of words, a blank one, the line under.
 pub const HEIGHT: u16 = (COUNT / PER_ROW) as u16 + 2;
 
+#[derive(Default)]
 pub struct Words {
+    /// Each word's letters, a-z, then zeros to the end of its buffer: the
+    /// first zero is where the word ends, so nothing can be left past it.
     letters: [[u8; WORD_MAX]; COUNT],
-    lens: [u8; COUNT],
     /// The word with the focus.
     pub cur: usize,
 }
 
-impl Default for Words {
-    fn default() -> Self {
-        Words::new()
-    }
-}
-
 impl Drop for Words {
     fn drop(&mut self) {
-        for w in &mut self.letters {
-            secret::wipe(w);
-        }
-        self.lens = [0; COUNT];
+        secret::wipe(self.letters.as_flattened_mut());
     }
 }
 
 impl Words {
     pub fn new() -> Words {
-        Words { letters: [[0; WORD_MAX]; COUNT], lens: [0; COUNT], cur: 0 }
+        Words::default()
     }
 
     /// Word `i`'s letters as typed.
     pub fn word(&self, i: usize) -> &str {
-        let n = usize::from(self.lens[i]);
-        // Only a-z is ever stored.
-        std::str::from_utf8(&self.letters[i][..n]).unwrap_or("")
+        let field = &self.letters[i];
+        let len = field.iter().position(|&b| b == 0).unwrap_or(WORD_MAX);
+        // Never the default: only a-z is ever stored.
+        std::str::from_utf8(&field[..len]).unwrap_or_default()
     }
 
-    fn set(&mut self, i: usize, w: &str) {
-        secret::wipe(&mut self.letters[i]);
-        let n = w.len().min(WORD_MAX);
-        self.letters[i][..n].copy_from_slice(&w.as_bytes()[..n]);
-        self.lens[i] = n as u8;
-    }
-
-    /// A key; true when something changed.
+    /// A key; true when something changed, or Space took a word.
     pub fn key(&mut self, k: Key) -> bool {
+        // autorewritten
         let i = self.cur;
         match k {
             Key::Char(c) if c.is_ascii_alphabetic() => {
-                let n = usize::from(self.lens[i]);
-                if n >= WORD_MAX {
-                    return false;
-                }
-                self.letters[i][n] = c.to_ascii_lowercase() as u8;
-                self.lens[i] += 1;
-                true
+                let Some(free) = self.letters[i].iter_mut().find(|b| **b == 0) else {
+                    return false; // as long as the longest word already
+                };
+                *free = c.to_ascii_lowercase() as u8;
             }
-            Key::Space => match bip39::typed(self.word(i)) {
-                Typed::Whole(w) | Typed::Completes(w) => {
-                    self.set(i, w);
-                    if i + 1 < COUNT {
-                        self.cur += 1;
-                    }
-                    true
-                }
-                _ => false,
+            Key::Space => {
+                let Some(full) = bip39::complete(self.word(i)) else { return false };
+                let field = &mut self.letters[i];
+                secret::wipe(field);
+                field[..full.len()].copy_from_slice(full.as_bytes());
+                self.cur = (i + 1).min(COUNT - 1);
+            }
+            Key::Backspace => match self.letters[i].iter_mut().rfind(|b| **b != 0) {
+                Some(last) => *last = 0,
+                None if i > 0 => self.cur -= 1,
+                None => return false,
             },
-            Key::Backspace => {
-                if self.lens[i] > 0 {
-                    self.lens[i] -= 1;
-                    self.letters[i][usize::from(self.lens[i])] = 0;
-                    true
-                } else if i > 0 {
-                    self.cur -= 1;
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
+            _ => return false,
         }
+        true
     }
 
     /// What the line under the fields says: the completion of the word

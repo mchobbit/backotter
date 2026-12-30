@@ -278,22 +278,28 @@ pub enum Turn {
     Fail(String),
 }
 
+/// Whether the steps A and B are for the same snapshot.
+fn is_same(a: &Late, b: &Late) -> bool {
+    a.fs == b.fs && a.name == b.name
+}
+
 impl Run {
+    /// Whether the snapshot NAME of the btrfs FS isn't there: a step that makes it
+    /// failed, or it was deleted again.
     fn is_missing(&self, fs: &str, name: &str) -> bool {
         self.failed.iter().any(|f| f.late.is_of(fs, name))
     }
 
     pub fn turn(&self, l: &Late) -> Turn {
-        let is_missing = |n: &String| l.kind != Kind::Id && self.is_missing(&l.fs, n);
-        if l.name.as_ref().is_some_and(is_missing) {
-            Turn::Skip
-        } else if self.shut.contains(&l.fs) {
-            match l.name.as_ref().filter(|_| l.kind != Kind::Id) {
-                Some(_) => Turn::Fail("its btrfs's top level couldn't be mounted".into()),
-                None => Turn::Skip,
-            }
-        } else {
-            Turn::Run
+        // autorewritten
+        // (An ID is looked for all the same: an empty subvolume may have it.)
+        let name = l.name.as_ref().filter(|_| l.kind != Kind::Id);
+        let is_shut = self.shut.contains(&l.fs);
+        match name {
+            Some(n) if self.is_missing(&l.fs, n) => Turn::Skip,
+            Some(_) if is_shut => Turn::Fail("its btrfs's top level couldn't be mounted".into()),
+            None if is_shut => Turn::Skip,
+            _ => Turn::Run,
         }
     }
 
@@ -301,17 +307,20 @@ impl Run {
     /// the one on whose turn it is, are made from and clone from.  (Load makes no
     /// snapshot that has another nested in it: shared.rs.)
     fn needed<'a>(&self, fs: &str, rest: &'a [Cmd]) -> BTreeSet<&'a String> {
-        let live = rest.iter().filter_map(|c| c.late.as_ref());
-        let live = live.filter(|l| l.kind == Kind::Makes && l.fs == fs && l.is_live);
-        let base = |l: &'a Late| l.bases.iter().find(|b| !self.is_missing(fs, b));
-        live.flat_map(|l| base(l).into_iter().chain(&l.clones))
-            .collect()
+        let mut needed = BTreeSet::new();
+        for l in rest.iter().filter_map(|c| c.late.as_ref()) {
+            if l.kind == Kind::Makes && l.fs == fs && l.is_live {
+                needed.extend(l.bases.iter().find(|b| !self.is_missing(fs, b)));
+                needed.extend(&l.clones);
+            }
+        }
+        needed
     }
 
     /// Whether the live system needs the snapshot of L, the first step of REST.
     pub fn is_needed(&self, l: &Late, rest: &[Cmd]) -> bool {
-        let name = l.name.as_ref();
-        l.is_live || name.is_some_and(|n| self.needed(&l.fs, rest).contains(n))
+        let is_base = |name| self.needed(&l.fs, rest).contains(name);
+        l.is_live || l.name.as_ref().is_some_and(is_base)
     }
 
     /// The value of `STATE` for the step L, the first of REST, that makes its
@@ -327,7 +336,7 @@ impl Run {
     /// The step L ended well.
     pub fn done(&mut self, l: &Late) {
         if l.kind == Kind::Makes && !l.is_live {
-            self.made.retain(|m| m.fs != l.fs || m.name != l.name);
+            self.made.retain(|m| !is_same(m, l));
             self.made.push(l.clone());
         }
     }
@@ -336,66 +345,68 @@ impl Run {
     /// first of REST, on the btrfs FS: one that this run made or tried, not the live
     /// system's, nor what that needs.
     pub fn oldest(&self, fs: &str, rest: &[Cmd]) -> Option<Late> {
+        // autorewritten
         let needed = self.needed(fs, rest);
-        let may_go = |l: &&Late| {
+        // (A step that makes one can fail after another ended well: then it is among the tried.)
+        let is_there = |l: &&Late| l.name.as_ref().is_some_and(|n| !self.is_missing(fs, n));
+        let made = self.made.iter().filter(is_there);
+        let tried = self.failed.iter().filter(|f| f.may_go).map(|f| &f.late);
+        let tried = tried.filter(|l| l.kind == Kind::Makes);
+        let is_free = |l: &&Late| {
             let name = l.name.as_ref();
             l.fs == fs && !l.is_live && name.is_some_and(|n| !needed.contains(n))
         };
-        let made = self.made.iter();
-        let made = made.filter(|l| l.name.as_ref().is_some_and(|n| !self.is_missing(fs, n)));
-        let tried = self.failed.iter();
-        let tried = tried.filter(|f| f.late.kind == Kind::Makes && f.may_go);
         // DECISION(oldest-snapshots-go-first): snapshots are made in the source's order, and the
         // oldest go again if a live one has no room. Alternative: make the live ones first, which
         // can take three times the room. User, 2026-12-26.
-        let all = made.chain(tried.map(|f| &f.late)).filter(may_go);
+        let all = made.chain(tried).filter(is_free);
         all.min_by_key(|l| (l.ids.0, &l.name)).cloned()
     }
 
     /// OLD (`oldest`) was to go, for NEEDS, and that ended with the exit status STATUS
     /// (None: well).  Whether anything of it went.
     pub fn gone(&mut self, old: &Late, status: Option<i32>, needs: &Late) -> bool {
+        // autorewritten
         self.full.insert(old.fs.clone());
-        self.made.retain(|m| m.fs != old.fs || m.name != old.name);
-        let is_its = |f: &&mut Failed| f.late.fs == old.fs && f.late.name == old.name;
-        let tried = self.failed.iter_mut().find(is_its);
+        self.made.retain(|m| !is_same(m, old));
+        let tried = self.failed.iter_mut().find(|f| is_same(&f.late, old));
         if status == Some(EXIT_STAYS) {
-            tried.into_iter().for_each(|f| f.may_go = false);
+            if let Some(f) = tried {
+                f.may_go = false;
+            }
             self.stayed.push(old.clone());
             return false;
         }
+        let (how, but) = match status {
+            None => ("deleted again", ""),
+            Some(_) => ("to be deleted again", ", but that failed"),
+        };
         let name = needs.name.as_deref().unwrap_or_default();
-        let how = if status.is_none() {
-            "deleted again"
-        } else {
-            "to be deleted again"
-        };
-        let how = format!("{how}, as {name}, which the live system needs, had no room");
-        let why = match status {
-            None => how,
-            Some(_) => format!("{how}, but that failed"),
-        };
-        let mut f = tried.map_or_else(Failed::default, |f| f.clone());
-        f.cause = if f.cause.is_empty() {
+        let why = format!("{how}, as {name}, which the live system needs, had no room{but}");
+        let mut f = tried.cloned().unwrap_or_default();
+        if f.cause.is_empty() {
             f.skipped = true;
-            format!("no room: {why}")
+            f.cause = format!("no room: {why}");
         } else {
-            format!("{}; {why}", f.cause)
-        };
-        (f.late, f.state, f.is_owed, f.may_go) = (old.clone(), Some(NO_ROOM), true, false);
-        self.failed
-            .retain(|f| f.late.fs != old.fs || f.late.name != old.name);
-        self.failed.push(f);
+            f.cause = format!("{}; {why}", f.cause);
+        }
+        // (The caller tells of the last that failed.)
+        self.failed.retain(|f| !is_same(&f.late, old));
+        self.failed.push(Failed {
+            late: old.clone(),
+            state: Some(NO_ROOM),
+            is_owed: true,
+            may_go: false,
+            ..f
+        });
         true
     }
 
     /// What there was of the last that failed is deleted.
     pub fn dropped(&mut self) {
-        self.failed
-            .iter_mut()
-            .rev()
-            .take(1)
-            .for_each(|f| f.may_go = false);
+        if let Some(f) = self.failed.last_mut() {
+            f.may_go = false;
+        }
     }
 
     /// The step L failed with the text WHY and the exit status STATUS.

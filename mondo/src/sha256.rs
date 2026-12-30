@@ -119,30 +119,87 @@ fn small_sigma1(x: u32) -> u32 {
 mod tests {
     use super::*;
 
+    /// No data at all, and the examples of FIPS 180-2, appendix B: one block, two,
+    /// and many.
     #[test]
-    fn the_standards_own_examples() {
-        let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-        let million = vec![b'a'; 1_000_000];
-        let cases: [(&[u8], &str); 4] = [
+    fn published_examples() {
+        // autorewritten
+        let million = "a".repeat(1_000_000);
+        for (text, sum) in [
             (
-                b"",
+                "",
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             ),
             (
-                b"abc",
+                "abc",
                 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             ),
             (
-                long,
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
                 "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
             ),
+            // 8,000,000 bits: a length of three bytes.
             (
                 &million,
                 "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
             ),
-        ];
-        for (data, sum) in cases {
-            assert_eq!(hex(data), sum);
+        ] {
+            assert_eq!(hex(text.as_bytes()), sum, "{} bytes", text.len());
         }
+    }
+
+    /// The padding takes a second block from 56 bytes on, and again from 120.
+    /// The bytes all differ, so none can be lost or change places; the last of the
+    /// 256 is a zero, which must count like any other.  The sums are those of
+    /// coreutils:
+    /// `perl -e 'print pack "C*", reverse 0..255' | head -c LENGTH | sha256sum`
+    #[test]
+    fn lengths_around_the_end_of_a_block() {
+        // autorewritten
+        let data: Vec<u8> = (0..=255).rev().collect();
+        for (length, sum) in [
+            (
+                55,
+                "c7d053ff9b2f821dec7e62ccc69fcbb4c87e6160886f4e00c97785b0ecbeca09",
+            ),
+            (
+                56,
+                "ad33529839481919ab4435bc653a1e85b72fe0c585b8807fecb54774dc141093",
+            ),
+            (
+                63,
+                "c5bc6a0bd3be1fd925001d387346390e62125991a96e34b4e032e5143960eb58",
+            ),
+            (
+                64,
+                "bf86051d941bc496b3a75d2229962c216e614e8e67b4b73e293aa6960db28aba",
+            ),
+            (
+                119,
+                "a30ece120479ddeeb4e3c0af22972d0521cee92fca687ddd1709ef1791da2d55",
+            ),
+            (
+                120,
+                "5299e3a18d8111cc5e7cd8e2e01c9b456520964a7f730ef5a98149fe56dc84dd",
+            ),
+            (
+                256,
+                "cd6816b77f68d70001fc3eaa4d42bdd67cb5973b3151cc5292ecc02a3daac6ab",
+            ),
+        ] {
+            assert_eq!(hex(&data[..length]), sum, "{length} bytes");
+        }
+    }
+
+    /// The zeros at the head of a sum are printed, the line end of a text counts,
+    /// and 60 bytes take just one more block.  The number in the line was found by
+    /// trying them in turn; `echo 'The sum of ... 1383286' | sha256sum` gives the
+    /// sum.
+    #[test]
+    fn a_line_whose_sum_begins_with_zeros() {
+        assert_eq!(
+            hex(b"The sum of this line begins with five zeros: number 1383286\n"),
+            "00000338147c99151a9f94637c67379a1a0c53cda0104a1ef928b533d58ae073"
+        );
     }
 }

@@ -52,10 +52,10 @@ use crate::ns::sys;
 use crate::program::Program;
 use crate::tool;
 use crate::tree::View;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Where the snapshots are mounted.
@@ -211,10 +211,11 @@ struct MadeLv {
     name: String,
     /// The origin LV's name.
     origin: String,
+    /// The origin's path in the tree.
     path: String,
     fstype: String,
     how: How,
-    /// Its view made.
+    /// Its view made, or tried.
     viewed: bool,
 }
 
@@ -233,14 +234,35 @@ impl MadeLv {
 #[derive(Debug, Default)]
 struct Found {
     faults: Faults,
+    /// How many reads of the room have failed in a row.
     unread: u32,
+    /// The thin pools whose room couldn't be read `UNREAD_MAX` times in a row.
     pools_said: Vec<String>,
+}
+
+impl Found {
+    /// L's thin pool POOL counts as at its ceiling, WHY is the reason: noted
+    /// once for each origin.
+    fn note_ceiling(&mut self, l: &MadeLv, pool: &str, why: String) {
+        // autorewritten
+        let lv = lvm::key(&l.vg, &l.origin);
+        if self.faults.ceiling.iter().any(|c| c.lv == lv) {
+            return;
+        }
+        self.faults.ceiling.push(Ceiling {
+            lv,
+            path: l.path.clone(),
+            pool: pool.to_string(),
+            why,
+        });
+    }
 }
 
 /// The watch's thread.
 struct Watch {
     quit: Arc<AtomicBool>,
     found: Arc<Mutex<Found>>,
+    /// None: it couldn't be started, or it was waited for.
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -252,26 +274,24 @@ impl std::fmt::Debug for Watch {
 
 /// FOUND, poisoned or not.
 fn lock_found(found: &Mutex<Found>) -> std::sync::MutexGuard<'_, Found> {
-    match found.lock() {
-        Ok(f) => f,
-        Err(p) => p.into_inner(),
-    }
+    found.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Watch {
+    /// The thread told to stop and waited for: what it found.
     fn end(&mut self) -> Faults {
+        // autorewritten
         self.quit.store(true, Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            if t.join().is_err() {
-                // (A panic is caught in the thread; this is what is left.)
-                HALT.store(true, Ordering::SeqCst);
-                lock_found(&self.found)
-                    .faults
-                    .said
-                    .push("the LVM snapshots' watch ended abnormally".into());
-            }
+        let panicked = self.thread.take().is_some_and(|t| t.join().is_err());
+        let mut found = lock_found(&self.found);
+        if panicked {
+            // (A panic in `check` is caught in the thread; this is what is
+            // left.)
+            HALT.store(true, Ordering::SeqCst);
+            let said = "the LVM snapshots' watch ended abnormally";
+            found.faults.said.push(said.into());
         }
-        lock_found(&self.found).faults.clone()
+        found.faults.clone()
     }
 }
 
@@ -284,74 +304,47 @@ impl Drop for Watch {
 /// One check of LVS (the snapshots made) against `STOP_PCT`: what is
 /// found goes in FOUND; whether the backup must stop.
 fn check(lvs: &[MadeLv], stop_pct: u64, found: &mut Found) -> bool {
+    // autorewritten
     if lvs.is_empty() {
         return false;
     }
-    let mut vgs: Vec<&str> = lvs.iter().map(|l| l.vg.as_str()).collect();
-    vgs.sort_unstable();
-    vgs.dedup();
-    let Some((_, facts)) = read_lvs(&vgs, WATCH_T) else {
+    let vgs: BTreeSet<&str> = lvs.iter().map(|l| l.vg.as_str()).collect();
+    let vgs: Vec<&str> = vgs.into_iter().collect();
+    if let Some((_, facts)) = read_lvs(&vgs, WATCH_T) {
+        found.unread = 0;
+        check_room(lvs, &facts, stop_pct, found)
+    } else {
         found.unread += 1;
-        if found.unread < UNREAD_MAX {
-            return false;
-        }
-        // The pools can't be told not to be filling: stop as at the
-        // ceiling.
-        let mut halt = false;
-        for l in lvs {
-            if let How::Thin { pool } = &l.how {
-                if !found.pools_said.contains(pool) {
-                    found.pools_said.push(pool.clone());
-                }
-                if !found
-                    .faults
-                    .ceiling
-                    .iter()
-                    .any(|c| c.lv == lvm::key(&l.vg, &l.origin))
-                {
-                    found.faults.ceiling.push(Ceiling {
-                        lv: lvm::key(&l.vg, &l.origin),
-                        path: l.path.clone(),
-                        pool: pool.clone(),
-                        why: format!("its room couldn't be read {UNREAD_MAX} times in a row"),
-                    });
-                }
-                halt = true;
-            }
-        }
-        if !halt && found.unread == UNREAD_MAX {
-            found.faults.said.push(format!(
-                "the LVM snapshots' room couldn't be read {UNREAD_MAX} times in a row: their overflow is checked again before they are removed"
-            ));
-        }
-        return halt;
-    };
-    found.unread = 0;
+        found.unread >= UNREAD_MAX && room_unread(lvs, found)
+    }
+}
+
+/// `check` when `lvs` gave FACTS: each thin snapshot's pool against
+/// `STOP_PCT`, each classic snapshot for an overflow.  A pool that is gone
+/// counts as full, a snapshot that is gone as overflowed.
+fn check_room(
+    lvs: &[MadeLv],
+    facts: &BTreeMap<String, lvm::LvFacts>,
+    stop_pct: u64,
+    found: &mut Found,
+) -> bool {
+    // autorewritten
     let mut halt = false;
     for l in lvs {
         match &l.how {
             How::Thin { pool } => {
-                let p = facts.get(pool);
-                let why = match p {
+                let why = match facts.get(pool) {
                     Some(p) => lvm::at_ceiling(p.data, p.meta, stop_pct),
                     None => Some("it isn't there".to_string()),
                 };
                 if let Some(why) = why {
-                    let lv = lvm::key(&l.vg, &l.origin);
-                    if !found.faults.ceiling.iter().any(|c| c.lv == lv) {
-                        found.faults.ceiling.push(Ceiling {
-                            lv,
-                            path: l.path.clone(),
-                            pool: pool.clone(),
-                            why,
-                        });
-                    }
+                    found.note_ceiling(l, pool, why);
                     halt = true;
                 }
             }
             How::Classic { .. } => {
-                let s = facts.get(&lvm::key(&l.vg, &l.name));
-                if s.is_none_or(lvm::LvFacts::overflowed) {
+                let snapshot = facts.get(&lvm::key(&l.vg, &l.name));
+                if snapshot.is_none_or(lvm::LvFacts::overflowed) {
                     let shown = l.shown();
                     if !found.faults.overflowed.contains(&shown) {
                         found.faults.overflowed.push(shown);
@@ -360,6 +353,32 @@ fn check(lvs: &[MadeLv], stop_pct: u64, found: &mut Found) -> bool {
                 }
             }
         }
+    }
+    halt
+}
+
+/// `check` when the room couldn't be read `UNREAD_MAX` times in a row or
+/// more.  The thin pools can't be told not to be filling: stop as at the
+/// ceiling.  A classic snapshot's overflow harms only the backup, and
+/// `faults` looks for it again: with those alone the backup goes on, and
+/// that the room couldn't be read is said at the `UNREAD_MAX`th time only.
+fn room_unread(lvs: &[MadeLv], found: &mut Found) -> bool {
+    // autorewritten
+    let mut halt = false;
+    for l in lvs {
+        if let How::Thin { pool } = &l.how {
+            if !found.pools_said.contains(pool) {
+                found.pools_said.push(pool.clone());
+            }
+            let why = format!("its room couldn't be read {UNREAD_MAX} times in a row");
+            found.note_ceiling(l, pool, why);
+            halt = true;
+        }
+    }
+    if !halt && found.unread == UNREAD_MAX {
+        found.faults.said.push(format!(
+            "the LVM snapshots' room couldn't be read {UNREAD_MAX} times in a row: their overflow is checked again before they are removed"
+        ));
     }
     halt
 }

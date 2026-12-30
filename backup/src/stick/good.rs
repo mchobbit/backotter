@@ -127,70 +127,236 @@ mod tests {
     use super::*;
     use bko_holt::json::parse;
 
-    fn codes(m: &str, s: &str) -> Vec<&'static str> {
-        warnings(&parse(m).unwrap(), &parse(s).unwrap())
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect()
-    }
-
     const MARKER: &str = r#"{"kernel": "7.0.0-30-generic", "zfs": {"version": "2.4.1", "features": ["encryption", "draid"]}}"#;
 
-    #[test]
-    fn zfs_features_against_the_marker() {
-        let s = r#"{"requirements": {"zfs_features": ["encryption"]}}"#;
-        assert!(codes(MARKER, s).is_empty());
-        let s = r#"{"requirements": {"zfs_features": ["encryption", "raidz_expansion"]}}"#;
-        let w = warnings(&parse(MARKER).unwrap(), &parse(s).unwrap());
-        assert_eq!(w[0].0, "zfs_features_unknown");
-        assert!(
-            w[0].1.contains("raidz_expansion") && !w[0].1.contains("encryption,"),
-            "{}",
-            w[0].1
+    #[track_caller]
+    fn check(marker: &str, system: &str, want: &[Warning]) {
+        let got = warnings(&parse(marker).unwrap(), &parse(system).unwrap());
+        assert_eq!(got, want, "marker {marker}, system {system}");
+    }
+
+    fn zfs(missing: &str, why: &str) -> Warning {
+        let text = format!(
+            "this machine's ZFS pools use {missing}, and this stick's {why}: the stick can't import them; write a newer image to the stick"
         );
-        assert!(w[0].1.contains("OpenZFS 2.4.1"), "{}", w[0].1);
-        // No ZFS on the image.
-        let w = warnings(&parse(r#"{"zfs": null}"#).unwrap(), &parse(s).unwrap());
-        assert!(w[0].1.contains("has no ZFS"), "{}", w[0].1);
+        ("zfs_features_unknown", text)
+    }
+
+    fn kernel(ours: &str, sticks: &str) -> Warning {
+        let text = format!(
+            "this machine runs kernel {ours}, a newer series than the stick's {sticks}: the stick may lack a driver this machine needs; write a newer image to the stick"
+        );
+        ("kernel_newer", text)
+    }
+
+    fn bcachefs() -> Warning {
+        let text = "this machine has a bcachefs file system and booted with Secure Boot on: the stick's bcachefs module isn't signed, so a restore needs Secure Boot turned off first";
+        ("bcachefs_secure_boot", text.to_string())
+    }
+
+    #[test]
+    fn all_three_in_order() {
+        let system = r#"{"layout": {"type": "bcachefs"}, "os": {"secure_boot": true, "kernel": "7.2.1-arch1-1"},
+            "requirements": {"zfs_features": ["raidz_expansion"]}}"#;
+        let want = [
+            zfs(
+                "raidz_expansion",
+                "OpenZFS 2.4.1 doesn't know raidz_expansion",
+            ),
+            kernel("7.2.1-arch1-1", "7.0.0-30-generic"),
+            bcachefs(),
+        ];
+        check(MARKER, system, &want);
+    }
+
+    #[test]
+    fn documents_with_nothing_to_compare() {
+        for odd in ["{}", "null", "[]", "7", r#""zfs""#] {
+            check(MARKER, odd, &[]);
+            check(odd, "{}", &[]);
+            check(odd, r#"{"os": {"kernel": "9.9.9"}}"#, &[]);
+        }
+    }
+
+    #[test]
+    fn zfs_features_the_stick_lacks() {
+        // What the pools use, and the ones the stick doesn't know.
+        for (used, missing) in [
+            (r#"["encryption"]"#, ""),
+            (r#"["draid", "encryption"]"#, ""),
+            (r#"["encryption", "raidz_expansion"]"#, "raidz_expansion"),
+            // In the machine's order, as often as it names them.
+            (r#"["z", "draid", "z", "a", "z"]"#, "z, z, a, z"),
+            // Only the very name will do.
+            (
+                r#"["draid2", "raid", "Draid", " draid", ""]"#,
+                "draid2, raid, Draid,  draid, ",
+            ),
+            (r#"[7, null, ["x"], "x"]"#, "x"),
+            ("[7, null]", ""),
+            // No pools.
+            ("[]", ""),
+            ("null", ""),
+            (r#""x""#, ""),
+            (r#"{"x": "x"}"#, ""),
+        ] {
+            let system = format!(r#"{{"requirements": {{"zfs_features": {used}}}}}"#);
+            let why = format!("OpenZFS 2.4.1 doesn't know {missing}");
+            let want = (!missing.is_empty()).then(|| zfs(missing, &why));
+            check(MARKER, &system, want.as_slice());
+        }
+    }
+
+    #[test]
+    fn zfs_of_the_marker() {
+        let system = r#"{"requirements": {"zfs_features": ["a", "b"]}}"#;
+        let none = "image has no ZFS";
+        let unknown = "OpenZFS (version unknown) doesn't know a, b";
+        for (marker, missing, why) in [
+            ("{}", "a, b", none),
+            ("null", "a, b", none),
+            (r#"{"zfs": null}"#, "a, b", none),
+            // The first of two `zfs` counts.
+            (r#"{"zfs": null, "zfs": {"features": ["a"]}}"#, "a, b", none),
+            (r#"{"zfs": {}}"#, "a, b", unknown),
+            (r#"{"zfs": "2.4.1"}"#, "a, b", unknown),
+            (r#"{"zfs": ["a", "b"]}"#, "a, b", unknown),
+            (
+                r#"{"zfs": {"version": 2, "features": "a"}}"#,
+                "a, b",
+                unknown,
+            ),
+            (
+                r#"{"zfs": {"version": "2.3", "features": [null, "b"]}}"#,
+                "a",
+                "OpenZFS 2.3 doesn't know a",
+            ),
+            (
+                r#"{"zfs": {"version": ""}}"#,
+                "a, b",
+                "OpenZFS  doesn't know a, b",
+            ),
+        ] {
+            check(marker, system, &[zfs(missing, why)]);
+        }
         // No pools: nothing to say, whatever the image.
-        assert!(
-            codes(
-                r#"{"zfs": null}"#,
-                r#"{"requirements": {"zfs_features": []}}"#
-            )
-            .is_empty()
-        );
+        let no_pools = r#"{"requirements": {"zfs_features": []}}"#;
+        check(r#"{"zfs": null}"#, no_pools, &[]);
     }
 
     #[test]
-    fn newer_kernel_series() {
-        assert!(codes(MARKER, r#"{"os": {"kernel": "7.0.9-31-generic"}}"#).is_empty());
-        assert!(codes(MARKER, r#"{"os": {"kernel": "6.12.48+deb13-amd64"}}"#).is_empty());
-        assert_eq!(
-            codes(MARKER, r#"{"os": {"kernel": "7.2.1-arch1-1"}}"#),
-            ["kernel_newer"]
-        );
-        assert_eq!(
-            codes(MARKER, r#"{"os": {"kernel": "8.0"}}"#),
-            ["kernel_newer"]
-        );
-        // A marker with no kernel, or a machine's that won't parse: no word.
-        assert!(codes("{}", r#"{"os": {"kernel": "9.9.9"}}"#).is_empty());
-        assert!(codes(MARKER, r#"{"os": {"kernel": "unknown"}}"#).is_empty());
-        assert_eq!(series("7.0.0-30-generic"), Some((7, 0)));
-        assert_eq!(series("6.12.48+deb13-amd64"), Some((6, 12)));
+    fn kernel_series_compared() {
+        for (ours, sticks, newer) in [
+            ("7.0.9-31-generic", "7.0.0-30-generic", false),
+            ("6.12.48+deb13-amd64", "7.0.0-30-generic", false),
+            ("6.18.1", "7.0.0", false),
+            ("7.2.1-arch1-1", "7.0.0-30-generic", true),
+            ("8.0", "7.0.0-30-generic", true),
+            ("8.0", "7.9", true),
+            // As numbers, not as text.
+            ("6.10.0", "6.9.0", true),
+            ("6.9.0", "6.10.0", false),
+            // One that can't be read, on either side.
+            ("unknown", "7.0.0", false),
+            ("9", "7.0.0", false),
+            ("9.9.9", "unknown", false),
+            ("9.9.9", "", false),
+        ] {
+            let marker = format!(r#"{{"kernel": "{sticks}"}}"#);
+            let system = format!(r#"{{"os": {{"kernel": "{ours}"}}}}"#);
+            let want = newer.then(|| kernel(ours, sticks));
+            check(&marker, &system, want.as_slice());
+        }
+        check(r#"{"kernel": 7.0}"#, r#"{"os": {"kernel": "9.9.9"}}"#, &[]);
+        check(MARKER, r#"{"os": {"kernel": 9.9}}"#, &[]);
+        // The first of two counts.
+        let twice = r#"{"os": {"kernel": "7.0", "kernel": "9.9.9"}}"#;
+        check(MARKER, twice, &[]);
     }
 
     #[test]
-    fn bcachefs_with_secure_boot() {
-        let lay = r#""layout": {"storage": {"disks": [{"partitions": [{"content": {"type": "bcachefs"}}]}]}}"#;
-        let on = format!(r#"{{"os": {{"secure_boot": true}}, {lay}}}"#);
-        let off = format!(r#"{{"os": {{"secure_boot": false}}, {lay}}}"#);
-        assert_eq!(codes(MARKER, &on), ["bcachefs_secure_boot"]);
-        assert!(codes(MARKER, &off).is_empty());
-        let ext4 = on.replace("bcachefs", "ext4");
-        assert!(codes(MARKER, &ext4).is_empty());
+    fn series_of_a_release() {
+        for (release, want) in [
+            ("7.0.0-30-generic", Some((7, 0))),
+            ("6.12.48+deb13-amd64", Some((6, 12))),
+            ("7.0", Some((7, 0))),
+            ("7.2-rc1", Some((7, 2))),
+            ("7.2rc1", Some((7, 2))),
+            ("7-1", Some((7, 1))),
+            ("07.010", Some((7, 10))),
+            // Up to u64's end.
+            (
+                "18446744073709551615.18446744073709551615",
+                Some((u64::MAX, u64::MAX)),
+            ),
+            ("18446744073709551616.1", None),
+            ("1.100000000000000000000", None),
+            ("", None),
+            ("7", None),
+            ("7.", None),
+            (".7", None),
+            ("7..0", None),
+            ("v7.0", None),
+            ("+7.0", None),
+            ("7.+1", None),
+            (" 7.0", None),
+            // Arabic digits.
+            ("7.\u{660}", None),
+            ("7.2\u{660}", Some((7, 2))),
+        ] {
+            assert_eq!(series(release), want, "{release:?}");
+        }
+    }
+
+    #[test]
+    fn bcachefs_in_the_layout() {
+        let deep = |x: &str| format!("{}{x}{}", "[".repeat(250), "]".repeat(250));
+        for (layout, found) in [
+            (
+                r#"{"storage": {"disks": [{"partitions": [{"content": {"type": "bcachefs"}}]}]}}"#,
+                true,
+            ),
+            (
+                r#"{"storage": {"disks": [{"partitions": [{"content": {"type": "ext4"}}]}]}}"#,
+                false,
+            ),
+            (r#"{"fstype": "bcachefs"}"#, true),
+            (r#"{"mounts": [{}, {"vfstype": "bcachefs"}]}"#, true),
+            // Any of a key given twice.
+            (r#"{"type": "ext4", "type": "bcachefs"}"#, true),
+            (r#"{"type": {"type": "bcachefs"}}"#, true),
+            (&deep(r#"{"type": "bcachefs"}"#), true),
+            (&deep(r#"{"type": "ext4"}"#), false),
+            // Another key, another value.
+            (r#"{"parttype": "bcachefs", "bcachefs": "type"}"#, false),
+            (r#"{"type": "bcachefs2", "fstype": "Bcachefs"}"#, false),
+            (r#"{"type": ["bcachefs"]}"#, false),
+            (r#""bcachefs""#, false),
+            ("null", false),
+        ] {
+            let system = format!(r#"{{"os": {{"secure_boot": true}}, "layout": {layout}}}"#);
+            let want = found.then(bcachefs);
+            check(MARKER, &system, want.as_slice());
+        }
         // Without its layout (left out for room), it can't tell: no word.
-        assert!(codes(MARKER, r#"{"os": {"secure_boot": true}}"#).is_empty());
+        check(MARKER, r#"{"os": {"secure_boot": true}}"#, &[]);
+    }
+
+    #[test]
+    fn bcachefs_without_secure_boot() {
+        for os in [
+            "{}",
+            "null",
+            r#"{"secure_boot": false}"#,
+            r#"{"secure_boot": null}"#,
+            r#"{"secure_boot": "true"}"#,
+            r#"{"secure_boot": false, "secure_boot": true}"#,
+        ] {
+            let system = format!(r#"{{"os": {os}, "layout": {{"type": "bcachefs"}}}}"#);
+            check(MARKER, &system, &[]);
+        }
+        // Only the layout counts.
+        let elsewhere = r#"{"type": "bcachefs", "os": {"secure_boot": true, "type": "bcachefs"}}"#;
+        check(MARKER, elsewhere, &[]);
     }
 }

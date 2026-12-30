@@ -1180,9 +1180,10 @@ Four things differ:
     one of the names changes, the second provider gets a new file (mode 600).  A warning
     says so.  If the names change again in a third run, the shared file can lose its
     flags, and nothing says so.
-  - If a run is cut, two providers' backups are linked (by a link or a hard link), and the
-    next run has other names, a file can lose its flags, or be a new one (mode 600),
-    without a warning.
+  - If a run is cut, and a backup has a link or a hard link to it (also the provider's own,
+    from the other folder), a file can lose its flags after the next run, have another
+    provider's mode, owner and ACL, or be a new one (mode 600).  A warning doesn't always
+    say so.  What is in it is right, except where another provider's link leads to it.
   - Two providers' backups can be one file: by a link that stays, or by a second name in
     the same folder.  Then, where both names stay, one of them has the other's metadata.
     After `/var/backups` and `/boot` are both done, `load` reads each backup that has a

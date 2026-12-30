@@ -164,7 +164,10 @@ fn utf8(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, S
     args.map(|a| a.into_string().map_err(|a| format!("{}: not UTF-8 text", a.to_string_lossy()))).collect()
 }
 
+/// Read the arguments, do what they ask for, and exit with its status; with
+/// 2 when they are wrong.
 fn main() {
+    // autorewritten
     let o = match utf8(std::env::args_os().skip(1)).and_then(|args| parse(&args)) {
         Ok(o) => o,
         Err(e) => {
@@ -173,7 +176,17 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let code = match o.mode {
+    let code = run(o);
+    // What is still queued on the terminal goes out before the exit can
+    // revoke it (tty::drain_if_leader).
+    tty::drain_if_leader();
+    std::process::exit(code);
+}
+
+/// Do what the options ask for.  The exit status.
+fn run(o: Opts) -> i32 {
+    // autorewritten
+    match o.mode {
         Mode::Help => {
             print!("{USAGE}");
             0
@@ -183,57 +196,58 @@ fn main() {
             0
         }
         Mode::Abi => {
-            for l in ffi::abi_lines() {
-                println!("{l}");
-            }
+            print_lines(ffi::abi_lines());
             0
         }
         Mode::CheckTty => {
             let (lines, ok) = tty::check_tty();
-            for l in lines {
-                println!("{l}");
-            }
-            if ok {
-                0
-            } else {
-                1
-            }
+            print_lines(lines);
+            i32::from(!ok)
         }
         Mode::Profile => {
-            let f = Facts::gather(o.plain, o.lines, o.colour);
-            let p = profile::decide(&f);
-            for l in profile::describe(&f, &p, tty::size()) {
-                println!("{l}");
-            }
+            let (facts, profile) = console(&o);
+            print_lines(profile::describe(&facts, &profile, tty::size()));
             0
         }
         Mode::Spike(end) => {
-            let f = Facts::gather(o.plain, o.lines, o.colour);
-            let p = profile::decide(&f);
-            match &p.plain {
-                Some(why) => {
-                    eprintln!("bko-rescue --spike needs a full-screen terminal, and this is plain mode: {why}");
-                    2
-                }
-                None => spike::run(&p, end),
+            let (_, profile) = console(&o);
+            if let Some(why) = &profile.plain {
+                eprintln!("bko-rescue --spike needs a full-screen terminal, and this is plain mode: {why}");
+                return 2;
             }
+            spike::run(&profile, end)
         }
         Mode::Demo => {
-            let f = Facts::gather(o.plain, o.lines, o.colour);
-            demo::run(&profile::decide(&f), o.holt.as_deref())
+            let (_, profile) = console(&o);
+            demo::run(&profile, o.holt.as_deref())
         }
         Mode::SavePending => app::save_pending_now(),
-        Mode::App if o.pipe => bko_rescue::pipe::run_pipe(app::Opts { holt: o.holt.clone(), rustic: o.rustic.clone(), dry_run: o.dry_run }),
+        // `console` reads the terminal, and the pipe has none.
+        Mode::App if o.pipe => bko_rescue::pipe::run_pipe(app_opts(o)),
         Mode::App => {
-            let f = Facts::gather(o.plain, o.lines, o.colour);
-            let p = profile::decide(&f);
-            app::run(&p, &f, app::Opts { holt: o.holt.clone(), rustic: o.rustic.clone(), dry_run: o.dry_run })
+            let (facts, profile) = console(&o);
+            app::run(&profile, &facts, app_opts(o))
         }
-    };
-    // What is still queued on the terminal goes out before the exit can
-    // revoke it (tty::drain_if_leader).
-    tty::drain_if_leader();
-    std::process::exit(code);
+    }
+}
+
+/// This console, the options' overrides counted in, and what it gets.
+fn console(o: &Opts) -> (Facts, profile::Profile) {
+    let facts = Facts::gather(o.plain, o.lines, o.colour);
+    let profile = profile::decide(&facts);
+    (facts, profile)
+}
+
+/// The options that are the restore's own.
+fn app_opts(o: Opts) -> app::Opts {
+    app::Opts { holt: o.holt, rustic: o.rustic, dry_run: o.dry_run }
+}
+
+/// Each of `lines` on standard output.
+fn print_lines(lines: Vec<String>) {
+    for l in lines {
+        println!("{l}");
+    }
 }
 
 #[cfg(test)]

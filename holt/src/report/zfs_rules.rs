@@ -1123,6 +1123,20 @@ p {"scope":"local","type":"user","name":"7","permissions":"e"}"#,
         }
     }
 
+    /// A volume has no such quotas: nothing is said of it, even when `zfs get` fails.
+    #[test]
+    fn a_volume_has_no_quotas_to_miss() {
+        let t = Tree::new("zfs-rules-volume");
+        let (sys, _asked) = system(&t, &[("get", Exits(255, "cannot open 'p': I/O error\n"))]);
+        let mut datasets =
+            list(r#"[{"name": "p", "type": "filesystem"}, {"name": "p/vm", "type": "volume"}]"#);
+        let unsaid = ask(&sys, &mut datasets, LIMIT);
+        assert_eq!(
+            (whys(&unsaid.quotas), whys(&unsaid.allow)),
+            ("p Failed".to_string(), String::new())
+        );
+    }
+
     /// What goes where, and in which order; `objects` only on one that isn't mounted.
     #[test]
     fn each_dataset_gets_its_own() {

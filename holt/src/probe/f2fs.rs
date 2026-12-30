@@ -1,4 +1,6 @@
-//! F2FS: its superblock, at 1 KiB (and a backup copy one block later).
+//! F2FS: its superblock, at 1 KiB (and a backup copy one block later).  It is
+//! the kernel's packed, little-endian struct `f2fs_super_block`
+//! (`include/linux/f2fs_fs.h`).
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -13,6 +15,30 @@ use crate::bytes::{ByteSource, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
 
 const MAGIC: u32 = 0xF2F5_2010;
+
+/// The first LEN bytes of SRC's superblock; None if it isn't an F2FS's.
+fn superblock(src: &dyn ByteSource, len: usize) -> Option<Vec<u8>> {
+    let sb = src.read_exact_at(1024, len)?;
+    (le32(&sb, 0) == MAGIC).then_some(sb)
+}
+
+/// Where the F2FS on SRC keeps its checkpoints, the first thing that using it
+/// changes: from which byte on, and how many.  They come with its second
+/// zone, which mkfs.f2fs's -s and -z put further in.
+pub fn checkpoints(src: &dyn ByteSource) -> Option<(u64, u64)> {
+    // autorewritten
+    let sb = superblock(src, 84)?;
+    let log_blocksize = le32(&sb, 16);
+    let cp_blkaddr = u64::from(le32(&sb, 76));
+    // The segment information table (SIT) comes right after them.
+    let sit_blkaddr = u64::from(le32(&sb, 80));
+
+    // Any block size will do here, unlike in probe: a u64 is the only limit.
+    let block = 1u64.checked_shl(log_blocksize)?;
+    let start = cp_blkaddr.checked_mul(block)?;
+    let len = sit_blkaddr.saturating_sub(cp_blkaddr).checked_mul(block)?;
+    Some((start, len))
+}
 
 /// The superblock's feature bits, by the names mkfs.f2fs -O takes.
 pub const FEATURES: &[(u32, &str)] = &[
@@ -42,22 +68,6 @@ fn volume_name(b: &[u8]) -> Option<String> {
         .collect();
     let s = String::from_utf16_lossy(&units);
     (!s.is_empty()).then_some(s)
-}
-
-/// Where the F2FS on SRC keeps its checkpoints, the first thing that using it
-/// changes: from which byte on, and how many.  They come with its second
-/// zone, which mkfs.f2fs's -s and -z put further in.
-pub fn checkpoints(src: &dyn ByteSource) -> Option<(u64, u64)> {
-    let b = src.read_exact_at(1024, 84)?;
-    if le32(&b, 0) != MAGIC {
-        return None;
-    }
-    let block = 1u64.checked_shl(le32(&b, 16))?;
-    let (from, end) = (u64::from(le32(&b, 76)), u64::from(le32(&b, 80)));
-    Some((
-        from.checked_mul(block)?,
-        end.saturating_sub(from).checked_mul(block)?,
-    ))
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {

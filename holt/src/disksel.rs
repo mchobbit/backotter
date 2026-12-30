@@ -260,13 +260,15 @@ fn with_companions(named: &[String], other: &[String], disks: &[Here<'_>]) -> Ve
 }
 
 /// The disks a dump keeps, of DISKS (every whole disk here a dump keeps
-/// without either flag, kernel names): ONLY's when there's no EXCLUDE (as
-/// before); else ONLY's, or all of DISKS, less EXCLUDE's.  Refused when
-/// NEEDED (the platform's `needed_by_system`) says the system being dumped
-/// needs a disk left out: every reason counts for an excluded disk, and
-/// for one --only-disk leaves out all but swap (`NEEDED`'s second
-/// argument), whose silent leaving out a backup with the rescue stick's
-/// swap active relies on.
+/// without either flag, kernel names): ONLY's, or all of DISKS when ONLY is
+/// empty, less EXCLUDE's.  With neither flag the list is empty: nothing was
+/// chosen, the dump keeps them all.
+///
+/// Refused when NEEDED (the platform's `needed_by_system`: which of these
+/// disks the system being dumped needs, and why) names a disk left out.  Its
+/// second argument is whether active swap counts: it does for an excluded
+/// disk, not for one --only-disk leaves out, since a backup with the rescue
+/// stick's swap active relies on the stick being left out silently.
 ///
 /// # Errors
 ///
@@ -278,38 +280,44 @@ pub fn choose(
     disks: &[String],
     needed: impl Fn(&[String], bool) -> Vec<(String, String)>,
 ) -> Result<Vec<String>, String> {
-    if exclude.is_empty() && only.is_empty() {
+    // autorewritten
+    if only.is_empty() && exclude.is_empty() {
         return Ok(Vec::new());
     }
-    let chosen: Vec<String> = if exclude.is_empty() {
-        only.to_vec()
-    } else {
-        let base = if only.is_empty() { disks } else { only };
-        base.iter().filter(|n| !exclude.contains(n)).cloned().collect()
-    };
+    let candidates = if only.is_empty() { disks } else { only };
+    let chosen: Vec<String> = candidates
+        .iter()
+        .filter(|disk| !exclude.contains(disk))
+        .cloned()
+        .collect();
     if chosen.is_empty() {
         return Err("--exclude-disk leaves no disk here to dump".into());
     }
-    let mut why = Vec::new();
-    for (d, w) in needed(exclude, true) {
-        why.push(format!(
-            "--exclude-disk {d}: the system being dumped needs this disk ({w}), so it can't be left out"
+    // What --only-disk leaves out: nothing, where it isn't given.
+    let left_out_by_only: Vec<String> = if only.is_empty() {
+        Vec::new()
+    } else {
+        disks
+            .iter()
+            .filter(|disk| !chosen.contains(disk) && !exclude.contains(disk))
+            .cloned()
+            .collect()
+    };
+    let mut refusals = Vec::new();
+    for (disk, why) in needed(exclude, true) {
+        refusals.push(format!(
+            "--exclude-disk {disk}: the system being dumped needs this disk ({why}), so it can't be left out"
         ));
     }
-    let left: Vec<String> = disks
-        .iter()
-        .filter(|n| !only.is_empty() && !chosen.contains(n) && !exclude.contains(n))
-        .cloned()
-        .collect();
-    for (d, w) in needed(&left, false) {
-        why.push(format!(
-            "--only-disk leaves out {d}, which the system being dumped needs ({w}): name it too"
+    for (disk, why) in needed(&left_out_by_only, false) {
+        refusals.push(format!(
+            "--only-disk leaves out {disk}, which the system being dumped needs ({why}): name it too"
         ));
     }
-    if why.is_empty() {
+    if refusals.is_empty() {
         Ok(chosen)
     } else {
-        Err(why.join("; "))
+        Err(refusals.join("; "))
     }
 }
 

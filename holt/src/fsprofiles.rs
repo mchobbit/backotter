@@ -1,117 +1,79 @@
 //! The features a new filesystem gets so that an older kernel can still
-//! mount it: `load --reformat` takes them from here, and so does `bko-mondo
-//! layout` (mondo/, which reads this file by path).  It uses nothing else of
-//! the crate.
+//! mount it.  `load --reformat` takes them from here, and so does
+//! `bko-mondo layout` (mondo/, which reads this file by its path, so it
+//! uses nothing else of the crate).
 
-/// mkfs.xfs's kernel profiles (/`usr/share/xfsprogs/mkfs/lts_X.Y.conf)`: the
-/// oldest kernel each is for, and the features it turns on, by the names
-/// bko-holt's XFS probe gives them (format reads the new filesystem back
-/// and holds it to these: load/readback.rs).  A v5 (crc) superblock always
-/// has ftype, lazysbcount, attr2 and projid32bit.  exchange, parent and
-/// metadir are in none of them: `commands::mkfs_xfs` names them off.
+/// mkfs.xfs's kernel profiles (`/usr/share/xfsprogs/mkfs/lts_X.Y.conf`):
+/// the oldest kernel each is for, and the features a filesystem made with it
+/// has.  Oldest kernel first: who uses the table takes the last profile that
+/// the system's oldest kernel is new enough for.
+///
+/// The features have the names bko-holt's XFS probe gives them, in the
+/// superblock's order.  `load` reads the new filesystem back and holds it to
+/// them (load/readback.rs), so four are here that the profiles don't name: a
+/// v5 superblock (`crc=1`) always has lazysbcount, attr2, projid32bit and
+/// ftype.  No profile turns on exchange, parent or metadir:
+/// `commands::mkfs_xfs` names them off.
 pub const XFS_PROFILES: [((u32, u32), &[&str]); 7] = [
-    (
-        (4, 19),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "ftype",
-            "sparse",
-        ],
-    ),
-    (
-        (5, 4),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "ftype",
-            "sparse",
-        ],
-    ),
-    (
-        (5, 10),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "ftype",
-            "sparse",
-        ],
-    ),
-    (
-        (5, 15),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-        ],
-    ),
-    (
-        (6, 1),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-        ],
-    ),
-    (
-        (6, 6),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "rmapbt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-            "nrext64",
-        ],
-    ),
-    (
-        (6, 12),
-        &[
-            "lazysbcount",
-            "attr2",
-            "projid32bit",
-            "crc",
-            "finobt",
-            "rmapbt",
-            "reflink",
-            "inobtcount",
-            "ftype",
-            "sparse",
-            "bigtime",
-            "nrext64",
-        ],
-    ),
+    ((4, 19), XFS_4_19),
+    ((5, 4), XFS_5_4),
+    ((5, 10), XFS_5_4),
+    ((5, 15), XFS_5_15),
+    ((6, 1), XFS_5_15),
+    ((6, 6), XFS_6_6),
+    ((6, 12), XFS_6_6),
+];
+
+const XFS_4_19: &[&str] = &[
+    "lazysbcount",
+    "attr2",
+    "projid32bit",
+    "crc",
+    "finobt",
+    "ftype",
+    "sparse",
+];
+
+/// 4.19's, and reflink.
+const XFS_5_4: &[&str] = &[
+    "lazysbcount",
+    "attr2",
+    "projid32bit",
+    "crc",
+    "finobt",
+    "reflink",
+    "ftype",
+    "sparse",
+];
+
+/// 5.4's, and inobtcount and bigtime.
+const XFS_5_15: &[&str] = &[
+    "lazysbcount",
+    "attr2",
+    "projid32bit",
+    "crc",
+    "finobt",
+    "reflink",
+    "inobtcount",
+    "ftype",
+    "sparse",
+    "bigtime",
+];
+
+/// 5.15's, and rmapbt and nrext64.
+const XFS_6_6: &[&str] = &[
+    "lazysbcount",
+    "attr2",
+    "projid32bit",
+    "crc",
+    "finobt",
+    "rmapbt",
+    "reflink",
+    "inobtcount",
+    "ftype",
+    "sparse",
+    "bigtime",
+    "nrext64",
 ];
 
 /// ext4's features as e2fsprogs 1.43 to 1.46 make them by default.

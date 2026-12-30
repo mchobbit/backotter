@@ -660,6 +660,7 @@ fn wscons_encoding(conf: &str) -> Option<String> {
 
 // ---- XKB --------------------------------------------------------------------
 
+/// The keyboard settings X11 finds in one file (`source`).
 struct XkbConf {
     source: String,
     model: Option<String>,
@@ -668,113 +669,106 @@ struct XkbConf {
     options: Option<String>,
 }
 
-/// An X server config's `Option "XkbLayout" "de"` lines.
+/// An X server configuration's `Option "XkbLayout" "de"` lines, the last of each
+/// option; None when they set no layout.
 fn xorg_conf(sys: &Sys, abs: &str) -> Option<XkbConf> {
-    let t = small(sys, abs)?;
-    let mut c = XkbConf {
+    // autorewritten
+    let text = small(sys, abs)?;
+    let mut conf = XkbConf {
         source: abs.to_string(),
         model: None,
         layout: None,
         variant: None,
         options: None,
     };
-    for l in t.lines() {
-        let l = l.split('#').next().unwrap_or("").trim();
-        let q: Vec<&str> = l.split('"').collect();
-        if !l.starts_with("Option") || q.len() < 4 {
+    for line in settings(&text).filter(|l| l.starts_with("Option")) {
+        let [_, name, _, value, ..] = line.split('"').collect::<Vec<_>>()[..] else {
             continue;
-        }
-        let v = nonempty(Some(q[3].to_string())).and_then(|v| word(&v));
-        match q[1].to_ascii_lowercase().as_str() {
-            "xkblayout" => c.layout = v,
-            "xkbvariant" => c.variant = v,
-            "xkbmodel" => c.model = v,
-            "xkboptions" => c.options = v,
-            _ => {}
-        }
+        };
+        let field = match name.to_ascii_lowercase().as_str() {
+            "xkbmodel" => &mut conf.model,
+            "xkblayout" => &mut conf.layout,
+            "xkbvariant" => &mut conf.variant,
+            "xkboptions" => &mut conf.options,
+            _ => continue,
+        };
+        *field = word(value);
     }
-    c.layout.is_some().then_some(c)
+    conf.layout.is_some().then_some(conf)
 }
 
+/// The XKB values a shell-like file sets under KEYS (model, layout, variant,
+/// options); None when it sets no layout.
 fn shell_xkb(sys: &Sys, abs: &str, keys: [&str; 4]) -> Option<XkbConf> {
-    let g = |k: &str| assignment(sys, abs, k).and_then(|v| word(&v));
-    let c = XkbConf {
+    let [model, layout, variant, options] = keys.map(|key| assignment(sys, abs, key).and_then(|v| word(&v)));
+    layout.is_some().then(|| XkbConf {
         source: abs.to_string(),
-        model: g(keys[0]),
-        layout: g(keys[1]),
-        variant: g(keys[2]),
-        options: g(keys[3]),
-    };
-    c.layout.is_some().then_some(c)
+        model,
+        layout,
+        variant,
+        options,
+    })
 }
 
+/// The system's X11 default: the X server's snippets, its xorg.conf, then on
+/// Linux the files its set-up tools keep.  The BSDs' and illumos's X may be a
+/// package's, under /usr/local.
 fn xkb(sys: &Sys, fam: Option<Family>) -> Option<XkbConf> {
-    let dirs: &[&str] = match fam {
-        None => &["/etc/X11/xorg.conf.d"],
+    // autorewritten
+    let prefixes: &[&str] = match fam {
+        None => &[""],
         Some(Family::Haiku) => return None,
-        Some(_) => &["/usr/local/etc/X11/xorg.conf.d", "/etc/X11/xorg.conf.d"],
+        Some(_) => &["/usr/local", ""],
     };
-    for d in dirs {
-        for f in sys.list(d) {
-            if f.ends_with(".conf") {
-                if let Some(c) = xorg_conf(sys, &format!("{d}/{f}")) {
-                    return Some(c);
-                }
-            }
-        }
-    }
-    let files: &[&str] = match fam {
-        None => &["/etc/X11/xorg.conf"],
-        _ => &["/usr/local/etc/X11/xorg.conf", "/etc/X11/xorg.conf"],
+    let snippet = |prefix: &&str| {
+        let dir = format!("{prefix}/etc/X11/xorg.conf.d");
+        files_ending(sys, &dir, ".conf").find_map(|f| xorg_conf(sys, &f))
     };
-    if let Some(c) = files.iter().find_map(|f| xorg_conf(sys, f)) {
-        return Some(c);
+    let main = |prefix: &&str| xorg_conf(sys, &format!("{prefix}/etc/X11/xorg.conf"));
+    let x_server = prefixes
+        .iter()
+        .find_map(snippet)
+        .or_else(|| prefixes.iter().find_map(main));
+    if fam.is_none() {
+        x_server.or_else(|| linux_xkb(sys))
+    } else {
+        x_server
     }
-    if fam.is_some() {
-        return None;
-    }
-    shell_xkb(
-        sys,
-        "/etc/default/keyboard",
-        ["XKBMODEL", "XKBLAYOUT", "XKBVARIANT", "XKBOPTIONS"],
-    )
-    .or_else(|| {
-        shell_xkb(
-            sys,
-            "/etc/vconsole.conf",
-            ["XKBMODEL", "XKBLAYOUT", "XKBVARIANT", "XKBOPTIONS"],
-        )
-    })
-    .or_else(|| {
-        shell_xkb(
-            sys,
+}
+
+/// The XKB values Debian's console-setup, systemd or /etc/sysconfig keep.
+fn linux_xkb(sys: &Sys) -> Option<XkbConf> {
+    // autorewritten
+    [
+        ("/etc/default/keyboard", XKB_KEYS),
+        ("/etc/vconsole.conf", XKB_KEYS),
+        (
             "/etc/sysconfig/keyboard",
             ["XkbModel", "XkbLayout", "XkbVariant", "XkbOptions"],
-        )
-    })
+        ),
+    ]
+    .into_iter()
+    .find_map(|(file, keys)| shell_xkb(sys, file, keys))
 }
 
 /// The first layout of an XKB list (`de,us`) and its variant (`nodeadkeys,`).
 fn first_xkb(layout: &str, variant: Option<&str>) -> Option<Xkb> {
-    let l = layout.split(',').next()?.trim();
-    if !xkb_name(l) {
-        return None;
+    fn first(list: &str) -> &str {
+        list.split_once(',').map_or(list, |(first, _)| first).trim()
     }
-    let v = variant
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|v| xkb_name(v))
-        .map(str::to_string);
-    Some((l.to_string(), v))
+    checked_xkb(first(layout), variant.map_or("", first))
 }
 
-/// XKB's own form of a name (as bko-rescue's `keyboard::xkb_name`).
+/// LAYOUT with VARIANT, left out when it isn't a name of XKB's; None when LAYOUT
+/// isn't one.
+fn checked_xkb(layout: &str, variant: &str) -> Option<Xkb> {
+    xkb_name(layout).then(|| (layout.to_string(), xkb_name(variant).then(|| variant.to_string())))
+}
+
+/// Whether S has XKB's own form of a name (as bko-rescue's
+/// `keyboard::xkb_name`).
 fn xkb_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    (1..=32).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
 }
 
 // ---- console names to XKB's --------------------------------------------------
@@ -834,7 +828,7 @@ const LINUX_TABLE: &[(&str, &str, Option<&str>)] = &[
 ];
 
 /// Country and language words in console names, to XKB layouts (and a
-/// variant): Linux kbd's, FreeBSD's vt and syscons's (DragonFly's), wscons's
+/// variant): Linux kbd's, FreeBSD's vt and syscons's (`DragonFly`'s), wscons's
 /// (NetBSD, OpenBSD) and illumos's names, lower-cased, `-` and `_` taken out.
 const WORDS: &[(&str, &str, Option<&str>)] = &[
     ("us", "us", None),
@@ -967,9 +961,10 @@ const VARIANTS: &[(&str, Option<&str>)] = &[
 /// wscons's encoding flags that change no layout (wsconsctl(8)).
 const WSCONS_FLAGS: &[&str] = &["swapctrlcaps", "metaesc", "iopener", "declk", "nodead_off"];
 
+/// A part of a console name as `WORDS` and `VARIANTS` have it.
 fn key(s: &str) -> String {
     s.chars()
-        .filter(|c| *c != '-' && *c != '_')
+        .filter(|c| !matches!(c, '-' | '_'))
         .flat_map(char::to_lowercase)
         .collect()
 }
@@ -978,40 +973,40 @@ fn key(s: &str) -> String {
 /// counterpart (the layout kept, the variant left out).  None: the layout
 /// itself is unknown.
 pub(crate) fn to_xkb(fam: Option<Family>, native: &str) -> Option<(Xkb, Option<String>)> {
-    if fam.is_none() {
-        if let Some(&(_, l, v)) = LINUX_TABLE.iter().find(|r| r.0 == native) {
-            return Some(((l.to_string(), v.map(str::to_string)), None));
-        }
+    // autorewritten
+    let xkb = |layout: &str, variant: Option<&str>| (layout.to_string(), variant.map(str::to_string));
+    if fam.is_none()
+        && let Some(&(_, layout, variant)) = LINUX_TABLE.iter().find(|row| row.0 == native)
+    {
+        return Some((xkb(layout, variant), None));
     }
-    let name = native.strip_suffix(".kbd").unwrap_or(native);
     // Linux names part by '-' (de-latin1-nodeadkeys); the BSDs' and
     // wscons's by '.' (de.noacc, german.iso.acc, de.nodead); illumos's
     // are one word (Swiss-German).
-    let parts: Vec<&str> = match fam {
-        None => name.split('-').collect(),
-        Some(Family::Illumos) => vec![name],
-        Some(_) => name.split('.').collect(),
+    let separators: &[char] = match fam {
+        None => &['-'],
+        Some(Family::Illumos) => &[],
+        Some(_) => &['.'],
     };
-    let (first, rest) = parts.split_first()?;
-    let &(_, layout, mut variant) = WORDS.iter().find(|w| w.0 == key(first))?;
+    let mut parts = native.strip_suffix(".kbd").unwrap_or(native).split(separators);
+    let first = key(parts.next()?);
+    let &(_, layout, mut variant) = WORDS.iter().find(|row| row.0 == first)?;
     let mut unknown: Vec<&str> = Vec::new();
-    for p in rest {
-        if WSCONS_FLAGS.contains(p) {
-            continue;
-        }
-        match VARIANTS.iter().find(|v| v.0 == key(p)) {
-            Some(&(_, Some(v))) if variant.is_none() => variant = Some(v),
-            Some(_) => {}
-            None => unknown.push(p),
+    for part in parts.filter(|part| !WSCONS_FLAGS.contains(part)) {
+        let word = key(part);
+        match VARIANTS.iter().find(|row| row.0 == word) {
+            Some((_, named)) => variant = variant.or(*named),
+            None => unknown.push(part),
         }
     }
     let note = (!unknown.is_empty()).then(|| {
         format!(
-            "the console keymap {native}'s {} has no XKB variant in bko-holt's table: the layout {layout} is given without it",
+            "the console keymap {native}'s {} has no XKB variant in bko-holt's table: \
+             the layout {layout} is given without it",
             unknown.join(".")
         )
     });
-    Some(((layout.to_string(), variant.map(str::to_string)), note))
+    Some((xkb(layout, variant), note))
 }
 
 // ---- the start-up prompt -------------------------------------------------------

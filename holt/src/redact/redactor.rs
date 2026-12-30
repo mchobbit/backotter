@@ -1,4 +1,5 @@
 use crate::json::Value;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 use super::scrub::{
@@ -9,81 +10,101 @@ use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
 
-/// Rewrites JSON and text with the pseudonyms a `Collector` chose.
+/// Rewrites JSON and text with the pseudonyms that a `Sealer` chose for what a
+/// `Collector` learned.
+///
+/// The `Sealer` fills the lists, `subs` and `bin` with the longest first, and
+/// then calls `index`. Where two items of a list fit at the same place, the
+/// first one wins; on the way back, the one with the longest pseudonym.
 #[derive(Default, Debug)]
 pub struct Redactor {
+    /// The replacements in text.
     pub(super) subs: Vec<Sub>,
-    /// (from, to, short): byte patterns for decoded boot code and EFI load
-    /// options; short ones (8 bytes or fewer) only in EFI load options.
+    /// (from, to, short): the replacements in blobs, `to` as long as `from`.
+    /// The short ones (8 bytes or fewer) are only for blobs in hex, such as an
+    /// EFI load option, and for a FAT boot sector's serial.
     pub(super) bin: Vec<(Vec<u8>, Vec<u8>, bool)>,
-    /// (name's form, stand-in): a name's same-length stand-ins in blobs
-    /// (`Sealer::name_bin`), which `unredact` maps back in text too.
+    /// (a name's form, its stand-in in blobs), from `Sealer::name_bin`. load
+    /// writes a load option's data into its plan as text, so `unredact` maps
+    /// these back too.
     pub(super) bin_text: Vec<(String, String)>,
-    /// (edge, wide) of a `bin` pattern that matches only where the edge
-    /// fits, as its text sub does: a name's short forms (4 to 7 bytes)
-    /// and the forms of one text has only after a prefix ("LABEL=abc"),
-    /// `Sealer::name_bin_after`.  `wide`: the pattern is UTF-16LE, so its
+    /// A `bin` pattern to (edge, wide), if it matches only where the edge fits,
+    /// as its text sub does: a name's short forms (4 to 7 bytes), and forms
+    /// that text has only after a prefix ("LABEL=abc",
+    /// `Sealer::name_bin_after`). `wide`: the pattern is UTF-16LE, so its
     /// neighbours are UTF-16 code units.
     pub(super) bin_edges: HashMap<Vec<u8>, (Edge, bool)>,
+    /// (number, pseudonym): the replacements of JSON numbers.
     pub(super) nums: Vec<(u64, u64)>,
     pub entries: Vec<Entry>,
     /// (kind, value, why it was kept)
     pub kept: Vec<(Kind, String, String)>,
+    /// (kind, name, pseudonym): replaced as the whole value of one of the
+    /// kind's keys (`kind_key`), and by `text_beside`.
     pub(super) whole_subs: Vec<(Kind, String, String)>,
+
+    // The next five are what `index` makes of the lists above.
+    /// First byte of `from` to the indices in `subs`.
     by_first: HashMap<u8, Vec<usize>>,
+    /// First byte of `from` to the indices in `bin`.
     bin_first: HashMap<u8, Vec<usize>>,
+    /// `whole_subs` by name.
     whole: HashMap<String, Vec<(Kind, String)>>,
+    /// (pseudonym, original) for `unredact`, the longest pseudonym first.
     back: Vec<(String, String)>,
+    /// First byte of the pseudonym to the indices in `back`.
     back_first: HashMap<u8, Vec<usize>>,
+
     /// The pseudonyms of report-bug's stripped strings (`Kind::Id` entries
     /// the summary counts on their own line).
     pub(super) stripped: Vec<String>,
 }
 
 impl Redactor {
+    /// Makes the lookup tables, once the lists are full. No pattern may be
+    /// empty, and no pseudonym that maps back: that panics.
     pub(super) fn index(&mut self) {
-        self.by_first.clear();
+        // autorewritten
+        self.by_first = by_first_byte(self.subs.iter().map(|sub| &sub.from));
+        self.bin_first = by_first_byte(self.bin.iter().map(|(from, _, _)| from));
+
         self.whole.clear();
-        for (i, s) in self.subs.iter().enumerate() {
-            self.by_first
-                .entry(s.from.as_bytes()[0])
-                .or_default()
-                .push(i);
+        for (kind, name, to) in &self.whole_subs {
+            let known = self.whole.entry(name.clone()).or_default();
+            known.push((*kind, to.clone()));
         }
-        self.bin_first.clear();
-        for (i, (f, _, _)) in self.bin.iter().enumerate() {
-            self.bin_first.entry(f[0]).or_default().push(i);
-        }
-        for (k, f, t) in &self.whole_subs {
-            self.whole
-                .entry(f.clone())
-                .or_default()
-                .push((*k, t.clone()));
-        }
-        let mut back: BTreeMap<String, String> = BTreeMap::new();
-        for s in self.subs.iter().filter(|s| s.maps_back) {
-            back.entry(s.to.clone()).or_insert_with(|| s.from.clone());
-        }
-        for (_, f, t) in &self.whole_subs {
-            back.entry(t.clone()).or_insert_with(|| f.clone());
-        }
-        for (f, t) in &self.bin_text {
-            back.entry(t.clone()).or_insert_with(|| f.clone());
+
+        // A pseudonym that stands for several forms goes back to the first.
+        let subs = self.subs.iter().filter(|sub| sub.maps_back);
+        let subs = subs.map(|sub| (&sub.to, &sub.from));
+        let wholes = self.whole_subs.iter().map(|(_, name, to)| (to, name));
+        let stand_ins = self.bin_text.iter().map(|(form, to)| (to, form));
+        let mut back = BTreeMap::new();
+        for (to, from) in subs.chain(wholes).chain(stand_ins) {
+            back.entry(to.clone()).or_insert_with(|| from.clone());
         }
         self.back = back.into_iter().collect();
-        self.back
-            .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        self.back_first.clear();
-        for (i, (to, _)) in self.back.iter().enumerate() {
-            self.back_first.entry(to.as_bytes()[0]).or_default().push(i);
-        }
+        // host12 before host1.
+        self.back.sort_by_key(|(to, _)| Reverse(to.len()));
+        self.back_first = by_first_byte(self.back.iter().map(|(to, _)| to));
     }
 
-    /// Whether there was anything to redact.
+    /// Whether there was nothing to redact.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+}
 
+/// The indices of `patterns` by first byte, in their order.
+fn by_first_byte(patterns: impl Iterator<Item = impl AsRef<[u8]>>) -> HashMap<u8, Vec<usize>> {
+    let mut indices: HashMap<u8, Vec<usize>> = HashMap::new();
+    for (i, pattern) in patterns.enumerate() {
+        indices.entry(pattern.as_ref()[0]).or_default().push(i);
+    }
+    indices
+}
+
+impl Redactor {
     /// `s` with every identifier replaced.
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn text(&self, s: &str) -> String {
@@ -196,74 +217,9 @@ impl Redactor {
         }
         String::from_utf8_lossy(&out).into_owned()
     }
+}
 
-    /// A plan's line with the stand-ins in a load option's optional data
-    /// back to the names (`unbytes`, as in the load option), where load
-    /// writes that data as other than text (`load::commands`, the UEFI
-    /// entries): as printf's octal escapes (`\162\157...`), or as
-    /// efibootmgr's --unicode text from even-length bytes that aren't
-    /// UTF-16 text (ASCII by pairs: characters past U+00FF, and at or
-    /// below it where a pair's high byte is 0, a NUL after a name).  For
-    /// checking (`bugreport::check_plan`), as `unredact`; the rest of the
-    /// line stays.
-    pub fn unredact_optional_data(&self, line: &str) -> String {
-        // Octal escapes, each run as one blob.
-        let b = line.as_bytes();
-        let esc = |i: usize| -> Option<u8> {
-            let d = b.get(i + 1..i + 4)?;
-            if b[i] != b'\\' || !d.iter().all(|c| (b'0'..=b'7').contains(c)) {
-                return None;
-            }
-            u8::try_from(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0'))).ok()
-        };
-        let mut out = String::with_capacity(line.len());
-        let mut i = 0;
-        while i < b.len() {
-            let start = i;
-            let mut run = Vec::new();
-            while let Some(c) = esc(i) {
-                run.push(c);
-                i += 4;
-            }
-            if run.is_empty() {
-                let ch = line[i..].chars().next().unwrap_or_default();
-                out.push(ch);
-                i += ch.len_utf8().max(1);
-                continue;
-            }
-            let back = self.unbytes(&run, true);
-            if back == run {
-                out.push_str(&line[start..i]);
-            } else {
-                out.extend(back.iter().map(|c| format!("\\{c:03o}")));
-            }
-        }
-        // Each --unicode argument whole, as its UTF-16LE bytes: ASCII by
-        // pairs is characters past U+00FF and at or below it alike (a
-        // name's last byte and a NUL after it).
-        let mut res = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        const FLAG: &str = " --unicode ";
-        while let Some(at) = rest.find(FLAG) {
-            let (head, tail) = rest.split_at(at + FLAG.len());
-            res.push_str(head);
-            let (word, len) = crate::load::shell_word(tail);
-            let bytes: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let back = self.unbytes(&bytes, true);
-            let units: Vec<u16> = back
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            match String::from_utf16(&units) {
-                Ok(t) if back != bytes => res.push_str(&crate::load::shell_quote(&t)),
-                _ => res.push_str(&tail[..len]),
-            }
-            rest = &tail[len..];
-        }
-        res.push_str(rest);
-        res
-    }
-
+impl Redactor {
     /// A redacted copy of a dump (or any JSON).  A dump's `os` section
     /// (os-release) stays as it is, but for the kernel's (`os`): it
     /// identifies no one, and `load` checks it.
@@ -346,34 +302,6 @@ impl Redactor {
         }
     }
 
-    /// `bytes` undone.  The longest stand-in where several fit (`xx12`,
-    /// not `xx1` and a 2; `/home/xx1`, not `/home/x` and x1), as
-    /// `unredact` takes the longest pseudonym.
-    fn unbytes(&self, b: &[u8], short: bool) -> Vec<u8> {
-        let mut out = b.to_vec();
-        let mut i = 0;
-        while i < out.len() {
-            // `rev`: of two as long, the first (max_by_key takes the last).
-            let hit = self
-                .bin
-                .iter()
-                .rev()
-                .filter(|(_, t, s)| (!*s || short) && out[i..].starts_with(t))
-                .max_by_key(|(_, t, _)| t.len());
-            match hit {
-                Some((f, t, _)) => {
-                    out[i..i + t.len()].copy_from_slice(f);
-                    i += t.len();
-                }
-                None => i += 1,
-            }
-        }
-        if !short {
-            self.fat_serials(&mut out, false);
-        }
-        out
-    }
-
     fn val(&self, v: &Value, key: &str) -> Value {
         match v {
             Value::Str(s) if is_hex_blob_key(key) && s.len() % 2 == 0 && s.bytes().all(is_hex) => {
@@ -447,6 +375,120 @@ impl Redactor {
             .filter(|p| *p <= i64::MAX as u64 || n > i64::MAX as u64)
             .unwrap_or(n)
     }
+}
+
+/// V, a dump's `os` section, with F of its kernel's release and version:
+/// one built by hand names the machine and the user that built it
+/// (`root@myhost:/usr/obj/...`).
+fn os(v: &Value, f: impl Fn(&str) -> String) -> Value {
+    let Value::Obj(kv) = v else { return v.clone() };
+    Value::Obj(
+        kv.iter()
+            .map(|(k, x)| match x {
+                Value::Str(s) if k == "kernel_version" || k == "kernel_release" => {
+                    (k.clone(), Value::Str(f(s)))
+                }
+                _ => (k.clone(), x.clone()),
+            })
+            .collect(),
+    )
+}
+
+impl Redactor {
+    /// A plan's line with the stand-ins in a load option's optional data
+    /// back to the names (`unbytes`, as in the load option), where load
+    /// writes that data as other than text (`load::commands`, the UEFI
+    /// entries): as printf's octal escapes (`\162\157...`), or as
+    /// efibootmgr's --unicode text from even-length bytes that aren't
+    /// UTF-16 text (ASCII by pairs: characters past U+00FF, and at or
+    /// below it where a pair's high byte is 0, a NUL after a name).  For
+    /// checking (`bugreport::check_plan`), as `unredact`; the rest of the
+    /// line stays.
+    pub fn unredact_optional_data(&self, line: &str) -> String {
+        // Octal escapes, each run as one blob.
+        let b = line.as_bytes();
+        let esc = |i: usize| -> Option<u8> {
+            let d = b.get(i + 1..i + 4)?;
+            if b[i] != b'\\' || !d.iter().all(|c| (b'0'..=b'7').contains(c)) {
+                return None;
+            }
+            u8::try_from(d.iter().fold(0u32, |n, c| n * 8 + u32::from(c - b'0'))).ok()
+        };
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0;
+        while i < b.len() {
+            let start = i;
+            let mut run = Vec::new();
+            while let Some(c) = esc(i) {
+                run.push(c);
+                i += 4;
+            }
+            if run.is_empty() {
+                let ch = line[i..].chars().next().unwrap_or_default();
+                out.push(ch);
+                i += ch.len_utf8().max(1);
+                continue;
+            }
+            let back = self.unbytes(&run, true);
+            if back == run {
+                out.push_str(&line[start..i]);
+            } else {
+                out.extend(back.iter().map(|c| format!("\\{c:03o}")));
+            }
+        }
+        // Each --unicode argument whole, as its UTF-16LE bytes: ASCII by
+        // pairs is characters past U+00FF and at or below it alike (a
+        // name's last byte and a NUL after it).
+        let mut res = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        const FLAG: &str = " --unicode ";
+        while let Some(at) = rest.find(FLAG) {
+            let (head, tail) = rest.split_at(at + FLAG.len());
+            res.push_str(head);
+            let (word, len) = crate::load::shell_word(tail);
+            let bytes: Vec<u8> = word.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let back = self.unbytes(&bytes, true);
+            let units: Vec<u16> = back
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            match String::from_utf16(&units) {
+                Ok(t) if back != bytes => res.push_str(&crate::load::shell_quote(&t)),
+                _ => res.push_str(&tail[..len]),
+            }
+            rest = &tail[len..];
+        }
+        res.push_str(rest);
+        res
+    }
+
+    /// `bytes` undone.  The longest stand-in where several fit (`xx12`,
+    /// not `xx1` and a 2; `/home/xx1`, not `/home/x` and x1), as
+    /// `unredact` takes the longest pseudonym.
+    fn unbytes(&self, b: &[u8], short: bool) -> Vec<u8> {
+        let mut out = b.to_vec();
+        let mut i = 0;
+        while i < out.len() {
+            // `rev`: of two as long, the first (max_by_key takes the last).
+            let hit = self
+                .bin
+                .iter()
+                .rev()
+                .filter(|(_, t, s)| (!*s || short) && out[i..].starts_with(t))
+                .max_by_key(|(_, t, _)| t.len());
+            match hit {
+                Some((f, t, _)) => {
+                    out[i..i + t.len()].copy_from_slice(f);
+                    i += t.len();
+                }
+                None => i += 1,
+            }
+        }
+        if !short {
+            self.fat_serials(&mut out, false);
+        }
+        out
+    }
 
     /// Identifiers in binary: EFI load options (`short`: their 4-byte MBR
     /// signatures and 6-byte MACs too, and a name's 4- to 7-byte forms),
@@ -508,7 +550,25 @@ impl Redactor {
             }
         }
     }
+}
 
+/// Whether EDGE fits a match of LEN bytes at I in B (the blob as it was,
+/// before any replacement): `Edge::fits` on the characters around it,
+/// which are UTF-16LE code units where WIDE (a character that isn't ASCII
+/// is no letter or digit to an edge).
+fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
+    if !wide {
+        return edge.fits(b, i, len);
+    }
+    // A neighbour that isn't there, or isn't an ASCII character, as NUL.
+    let unit = |at: Option<usize>| match at.map(|a| (b.get(a), b.get(a + 1))) {
+        Some((Some(&c), Some(0))) => c,
+        _ => 0,
+    };
+    edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
+}
+
+impl Redactor {
     /// Originals still in `text` (a check on the redaction itself).
     pub fn leaks(&self, text: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -595,37 +655,3 @@ impl Redactor {
         s
     }
 }
-
-/// V, a dump's `os` section, with F of its kernel's release and version:
-/// one built by hand names the machine and the user that built it
-/// (`root@myhost:/usr/obj/...`).
-fn os(v: &Value, f: impl Fn(&str) -> String) -> Value {
-    let Value::Obj(kv) = v else { return v.clone() };
-    Value::Obj(
-        kv.iter()
-            .map(|(k, x)| match x {
-                Value::Str(s) if k == "kernel_version" || k == "kernel_release" => {
-                    (k.clone(), Value::Str(f(s)))
-                }
-                _ => (k.clone(), x.clone()),
-            })
-            .collect(),
-    )
-}
-
-/// Whether EDGE fits a match of LEN bytes at I in B (the blob as it was,
-/// before any replacement): `Edge::fits` on the characters around it,
-/// which are UTF-16LE code units where WIDE (a character that isn't ASCII
-/// is no letter or digit to an edge).
-fn bin_fits(edge: Edge, wide: bool, b: &[u8], i: usize, len: usize) -> bool {
-    if !wide {
-        return edge.fits(b, i, len);
-    }
-    // A neighbour that isn't there, or isn't an ASCII character, as NUL.
-    let unit = |at: Option<usize>| match at.map(|a| (b.get(a), b.get(a + 1))) {
-        Some((Some(&c), Some(0))) => c,
-        _ => 0,
-    };
-    edge.fits(&[unit(i.checked_sub(2)), b'x', unit(Some(i + len))], 1, 1)
-}
-

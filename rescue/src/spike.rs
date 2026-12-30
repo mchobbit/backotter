@@ -588,16 +588,19 @@ impl Spike {
 impl Spike {
     /// The gauge's due step, drawn with only what changed.
     fn gauge_tick(&mut self) {
+        // autorewritten
+        // No look at the clock where no step can be due.
         if self.card != 2 || self.gauge_shown >= GAUGE_STEPS {
             return;
         }
-        let due = ((self.gauge_start.elapsed().as_millis() / GAUGE_STEP.as_millis()) as u32).min(GAUGE_STEPS);
+        let steps = (self.gauge_start.elapsed().as_millis() / GAUGE_STEP.as_millis()) as u32;
+        let due = steps.min(GAUGE_STEPS);
         if due <= self.gauge_shown {
             return;
         }
         let Some(p) = self.place() else { return };
         let before = self.o.buf.len();
-        gauge_update(&mut self.o, p.top, p.left, 10, self.gauge_shown, due);
+        gauge_update(&mut self.o, p.top, p.left, GAUGE_ROW, self.gauge_shown, due);
         self.gauge_last = self.o.buf.len() - before;
         self.gauge_most = self.gauge_most.max(self.gauge_last);
         self.gauge_shown = due;
@@ -630,16 +633,6 @@ impl Spike {
         }
         self.o.end();
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let bytes = self.o.take();
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let mut out = io::stdout().lock();
-        out.write_all(&bytes)?;
-        out.flush()
-    }
 }
 
 /// How the spike ends, besides `q`: a panic on purpose a second after the
@@ -654,22 +647,20 @@ pub enum End {
 
 /// Run the spike on fd 0 and 1.  Returns the exit status.
 pub fn run(p: &Profile, end: End) -> i32 {
-    match run_inner(p, end) {
-        Ok(code) => code,
-        Err(e) => {
-            tty::restore();
-            eprintln!("bko-rescue --spike: {e}");
-            1
-        }
-    }
+    run_inner(p, end).unwrap_or_else(|e| {
+        tty::restore();
+        eprintln!("bko-rescue --spike: {e}");
+        1
+    })
 }
 
 fn run_inner(p: &Profile, end: End) -> io::Result<i32> {
+    // autorewritten
     let mut term = Term::open(p)?;
     let mut s = Spike::new(p);
     s.size = term.events.size();
     s.frame();
-    s.flush()?;
+    term.write(&s.o.take())?;
     if end == End::Panic {
         std::thread::sleep(Duration::from_secs(1));
         panic!("bko-rescue --spike panic: a panic on purpose, to see the terminal come back");
@@ -682,14 +673,14 @@ fn run_inner(p: &Profile, end: End) -> io::Result<i32> {
         // What a signal or a panic resets for.
         term.raw().set_reset(s.o.lines, s.o.caps);
         // Draw once the keys that came together are all handled.
-        if term.events.queued() {
-            continue;
+        if !term.events.queued() {
+            s.update();
+            term.write(&s.o.take())?;
         }
-        s.update();
-        s.flush()?;
     };
     s.close();
-    s.flush()?;
+    term.write(&s.o.take())?;
+    // The terminal is put back before anything is printed.
     drop(term);
     println!("bko-rescue --spike: done");
     if end == End::Linger && code == 0 {

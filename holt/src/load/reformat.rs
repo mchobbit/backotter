@@ -18,7 +18,7 @@
 //! --glob-file), as it leaves out the aliases of a btrfs it remakes.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
-use super::layout::{find_device, for_each_device_mut};
+use super::layout::{Layout, find_device, for_each_device_mut};
 use super::{abroot, deepin, easyos, gnomeos, kdelinux, nitrux, ostree, puppy, tinyhat, zimaos};
 pub use crate::fsprofiles::kernel_version;
 use crate::fsprofiles::{EXT4_BASE, XFS_PROFILES};
@@ -1276,24 +1276,26 @@ fn fields(e: &Value) -> [String; 4] {
 /// change sees to its own).  Nor where the source had another filesystem on
 /// top: the backup's files there are that one's, and go back to it.
 fn covering(v: &Value, c: &Change, srcs: &[String]) -> Vec<[String; 4]> {
+    // autorewritten
+    let folded: Vec<String> = c.folded.iter().map(|f| mount_point(f)).collect();
+    let mounted_at_boot = |options: &str| {
+        let has = |option: &str| options.split(',').any(|o| o == option);
+        !has("noauto") || has("x-systemd.automount")
+    };
     let own_on_top = |file: &str| {
         arr(v, &["storage", "mounts"])
             .iter()
-            .rfind(|m| s(m, "target").as_deref() == Some(file))
+            .rfind(|m| m.get_str("target") == Some(file))
             .is_none_or(|m| {
-                s(m, "device").as_deref() == Some(c.src.as_str()) && m.get("alias_of").is_none()
+                m.get_str("device") == Some(c.src.as_str()) && m.get("alias_of").is_none()
             })
     };
     arr(v, &["storage", "fstab"])
         .iter()
-        .filter(|e| s(e, "resolves_to").is_none_or(|d| !srcs.contains(&d)))
+        .filter(|e| s(e, "resolves_to").is_none_or(|dev| !srcs.contains(&dev)))
         .map(fields)
         .filter(|[_, file, ty, options]| {
-            let o: Vec<&str> = options.split(',').collect();
-            *ty == c.from
-                && c.folded.iter().any(|f| mount_point(f) == *file)
-                && (!o.contains(&"noauto") || o.contains(&"x-systemd.automount"))
-                && own_on_top(file)
+            *ty == c.from && folded.contains(file) && mounted_at_boot(options) && own_on_top(file)
         })
         .collect()
 }
@@ -1302,80 +1304,80 @@ fn covering(v: &Value, c: &Change, srcs: &[String]) -> Vec<[String; 4]> {
 /// subvolume, snapshot and alias it touches, what doesn't come along, and
 /// what boot rewrites.
 fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
-    let first = format!(
-        "reformat {}: {} {} -> {} (same UUID{}); its features: {}",
-        c.src,
-        c.from,
-        c.uuid,
-        c.to,
-        c.label
-            .as_ref()
-            .map(|l| format!(", label {l:?}"))
-            .unwrap_or_default(),
-        c.features_from
-    );
+    // autorewritten
+    let Change {
+        mount,
+        src,
+        uuid,
+        from,
+        to,
+        ..
+    } = c;
+    let label = c.label.as_ref();
+    let label = label.map_or_else(String::new, |l| format!(", label {l:?}"));
     notes.push(
-        Note::new(NoteCode::Reformat, first)
-            .with("mount", c.mount.as_str())
-            .with("from", c.from.as_str())
-            .with("to", c.to.as_str()),
+        Note::new(
+            NoteCode::Reformat,
+            format!(
+                "reformat {src}: {from} {uuid} -> {to} (same UUID{label}); its features: {}",
+                c.features_from
+            ),
+        )
+        .with("mount", mount)
+        .with("from", from)
+        .with("to", to),
     );
-    let mut n = Vec::new();
-    n.push(format!(
-        "fstab's {}: {} with {} (pass {}){}",
-        c.mount,
-        c.fstab_type,
-        c.options,
-        c.passno,
-        if c.dropped.is_empty() {
-            String::new()
-        } else {
-            format!("; {} dropped", c.dropped.join(","))
-        }
+
+    let dropped = if c.dropped.is_empty() {
+        String::new()
+    } else {
+        format!("; {} dropped", c.dropped.join(","))
+    };
+    notes.push(format!(
+        "fstab's {mount}: {} with {} (pass {}){dropped}",
+        c.fstab_type, c.options, c.passno
     ));
     for f in &c.folded {
-        n.push(format!(
-            "fstab's {f}: a directory of {} now (--reformat {}={})",
-            c.mount, c.mount, c.to
+        notes.push(format!(
+            "fstab's {f}: a directory of {mount} now (--reformat {mount}={to})"
         ));
     }
     for [spec, file, ty, _] in &c.covering {
-        n.push(format!(
-            "fstab's other line for {file} ({spec}, {ty}) goes too: at boot it would cover the files restored there, or stop the boot if its disk is missing"
-        ));
+        notes.push(format!("fstab's other line for {file} ({spec}, {ty}) goes too: at boot it would cover the files restored there, or stop the boot if its disk is missing"));
     }
+
     if !c.nested.is_empty() {
-        n.push(format!(
-            "reformat {}: subvolumes {} become plain directories",
-            c.src,
+        notes.push(format!(
+            "reformat {src}: subvolumes {} become plain directories",
             c.nested.join(", ")
         ));
     }
     for u in &c.unmounted {
-        match c.hidden.iter().find(|h| h.subvol == *u) {
-            // Below a mount, but another covers its place there (audit
-            // meta-1): the backup holds that one's files there.
-            Some(h) => n.push(format!("reformat {}: subvolume {u} isn't mounted, and the mount at {} covers where it lies ({}, below {}), so it isn't in the backup; it isn't recreated", c.src, h.by, h.path, h.at)),
-            None => n.push(format!("reformat {}: subvolume {u} isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated", c.src)),
-        }
+        // Below a mount, but another covers its place there (audit
+        // meta-1): the backup holds that one's files there.
+        let why = match c.hidden.iter().find(|h| h.subvol == *u) {
+            Some(shared::Hidden { by, path, at, .. }) => {
+                format!("and the mount at {by} covers where it lies ({path}, below {at})")
+            }
+            None => "nor below a mount".to_string(),
+        };
+        notes.push(format!("reformat {src}: subvolume {u} isn't mounted, {why}, so it isn't in the backup; it isn't recreated"));
     }
-    for (sv, b) in &c.snapshots {
-        n.push(format!("reformat {}: snapshot {sv} isn't recreated: {} has no btrfs snapshots, so the restore leaves out {b}", c.src, c.to));
+    for (snapshot, at) in &c.snapshots {
+        notes.push(format!("reformat {src}: snapshot {snapshot} isn't recreated: {to} has no btrfs snapshots, so the restore leaves out {at}"));
     }
-    for a in &c.aliases {
-        n.push(format!(
-            "reformat {}: {a} is a mounted subvolume seen again; the restore leaves it out",
-            c.src
+    for alias in &c.aliases {
+        notes.push(format!(
+            "reformat {src}: {alias} is a mounted subvolume seen again; the restore leaves it out"
         ));
     }
-    if c.from == "btrfs" {
-        n.push(format!("reformat {}: chattr C and c and btrfs.* xattrs don't come along ({} refuses them; rustic-bko warns in load.log)", c.src, c.to));
+
+    if from == "btrfs" {
+        notes.push(format!("reformat {src}: chattr C and c and btrfs.* xattrs don't come along ({to} refuses them; rustic-bko warns in load.log)"));
     }
-    if let Some(b) = grub_env_block(v, c) {
-        let vars: Vec<String> = b
-            .as_object()
-            .into_iter()
-            .flatten()
+    if let Some(Value::Obj(block)) = grub_env_block(v, c) {
+        let vars: Vec<String> = block
+            .iter()
             .map(|(k, x)| format!("{k}={}", x.as_str().unwrap_or_default()))
             .collect();
         let vars = if vars.is_empty() {
@@ -1383,19 +1385,19 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
         } else {
             vars.join(" ")
         };
-        n.push(format!("reformat {}: GRUB's environment block in btrfs's reserved area ({vars}) has no place on {}: boot moves its variables into grubenv and takes out grubenv's env_block=", c.src, c.to));
+        notes.push(format!("reformat {src}: GRUB's environment block in btrfs's reserved area ({vars}) has no place on {to}: boot moves its variables into grubenv and takes out grubenv's env_block="));
     }
     if remakes_swapfiles(c) {
-        for f in swap_files(v, c) {
-            n.push(format!("reformat {}: the swap file {f} is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size, kept first in {}/rewrite so that a boot run again after a failed step makes it too; its owner, mode, xattrs and times stay", c.src, super::RUN_DIR));
+        for file in swap_files(v, c) {
+            notes.push(format!("reformat {src}: the swap file {file} is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size, kept first in {}/rewrite so that a boot run again after a failed step makes it too; its owner, mode, xattrs and times stay", super::RUN_DIR));
         }
     }
-    if c.mount == "/" {
-        n.push("reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module".into());
+
+    notes.push(if mount == "/" {
+        "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module".to_string()
     } else {
-        n.push(format!("reformat: boot rewrites fstab for {}", c.mount));
-    }
-    notes.extend(n);
+        format!("reformat: boot rewrites fstab for {mount}")
+    });
 }
 
 /// What --reformat changes, worked out from the source's layout, with its
@@ -1403,18 +1405,20 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
 /// snapshot's entry, a thin pool's own devices out), whether V is the dump
 /// as read (load, rewrite) or a `Layout`'s (the --json plan's trials).
 pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
+    // autorewritten
     let mut r = Reformat::default();
     if reformats.is_empty() {
         return r;
     }
-    let mut taken = v.clone();
-    super::layout::btrfs_load_makes(&mut taken);
-    let v = &taken;
+    let mut made = v.clone();
+    super::layout::btrfs_load_makes(&mut made);
+    let v = &made;
     r.mount_points = shared::backup_mount_points(v);
-    if let Some(p) = layout_refusal(v) {
-        r.problems.push(p);
+    if let Some(problem) = layout_refusal(v) {
+        r.problems.push(problem);
         return r;
     }
+
     let packages = v.at(&["boot", "packages"]);
     let kernel = oldest_kernel(v);
     for (mount, to) in reformats {
@@ -1422,11 +1426,10 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
             r.changes.push(c);
         }
     }
+    // Only now is every device that is made again known.
     let srcs: Vec<String> = r.changes.iter().map(|c| c.src.clone()).collect();
     for c in &mut r.changes {
         c.covering = covering(v, c, &srcs);
-    }
-    for c in &r.changes {
         change_notes(v, c, &mut r.notes);
     }
     r
@@ -1435,51 +1438,48 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
 impl Reformat {
     /// The restore's exclusions, as --glob-file lines (`shared::Plan::globs`).
     pub fn restore_globs(&self) -> Vec<String> {
-        // Escape literal paths with `shared::glob_literal` so metacharacters
-        // (`[`, `]`, `*`, `?`, `{`, `}`, `\`) aren't parsed as wildcards.
-        let mut g = Vec::new();
+        // autorewritten
+        let mut globs = Vec::new();
         for c in &self.changes {
             // A mount point below an alias, let through again after it
             // (`shared::alias_globs`): the restore stage puts `**` first.
-            let mut mps: Vec<String> = self.mount_points.clone();
-            mps.extend(std::iter::once(&c.mount).chain(&c.folded).cloned());
-            mps.sort();
-            mps.dedup();
-            g.extend(c.aliases.iter().flat_map(|a| shared::alias_globs(a, &mps)));
-            g.extend(
-                c.snapshots
-                    .iter()
-                    .map(|(_, b)| format!("!{}/**", shared::glob_literal(b))),
-            );
+            let mut mount_points = self.mount_points.clone();
+            mount_points.push(c.mount.clone());
+            mount_points.extend_from_slice(&c.folded);
+            mount_points.sort();
+            mount_points.dedup();
+            for alias in &c.aliases {
+                globs.extend(shared::alias_globs(alias, &mount_points));
+            }
+            // As `alias_globs` does, with each path literal: metacharacters
+            // (`[`, `]`, `*`, `?`, `{`, `}`, `\`) aren't wildcards.
+            for (_, at) in &c.snapshots {
+                globs.push(format!("!{}/**", shared::glob_literal(at)));
+            }
         }
-        g
+        globs
     }
 }
 
 /// The new content of a reformatted device, of SIZE bytes.
 fn content(c: &Change, size: Option<u64>) -> Value {
-    let mut o = Obj::new()
-        .set("type", c.to.as_str())
-        .set("usage", "filesystem")
-        .set("uuid", c.uuid.as_str())
-        .set("label", c.label.clone())
-        .set(
-            "features",
-            c.features.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-    if c.to == "btrfs" {
-        o = o.set(
-            "compat_ro_features",
-            c.compat_ro.iter().map(String::as_str).collect::<Vec<_>>(),
-        );
-    }
+    // autorewritten
+    let compat_ro = (c.to == "btrfs").then(|| c.compat_ro.clone());
     // mke2fs chooses all of an ext4's sizes, but 1.47.4 a wrong one for this.
-    if c.to == "ext4" && c.features.iter().any(|f| f == "orphan_file") {
-        if let Some(n) = size.and_then(super::commands::new_ext_orphan_blocks) {
-            o = o.set("orphan_file_blocks", n);
-        }
-    }
-    o.set("reformatted_from", c.from.as_str()).build()
+    let has_orphan_file = c.to == "ext4" && c.features.iter().any(|f| f == "orphan_file");
+    let orphan_blocks = size
+        .filter(|_| has_orphan_file)
+        .and_then(super::commands::new_ext_orphan_blocks);
+    Obj::new()
+        .set("type", &c.to)
+        .set("usage", "filesystem")
+        .set("uuid", &c.uuid)
+        .set("label", c.label.clone())
+        .set("features", c.features.clone())
+        .set_some("compat_ro_features", compat_ro)
+        .set_some("orphan_file_blocks", orphan_blocks)
+        .set("reformatted_from", &c.from)
+        .build()
 }
 
 /// The layout every stage works from: each change's device holds its new
@@ -1489,83 +1489,71 @@ fn content(c: &Change, size: Option<u64>) -> Value {
 /// each filesystem it changes as `load_reformat.was` (`dumped_content`).  Its
 /// storage.btrfs is as load makes it (`work_out`'s).
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
+    // autorewritten
     super::layout::btrfs_load_makes(&mut v);
-    let mut was = Obj::new().build();
+    let mut was = Obj::new();
     for c in &r.changes {
         for_each_device_mut(&mut v, |d| {
-            if d.get("name").and_then(Value::as_str) == Some(c.src.as_str()) {
+            if d.get_str("name") == Some(c.src.as_str()) {
                 if let Some(old) = d.get("content") {
                     was.put(&c.src, old.clone());
                 }
-                let size = d.get("size_bytes").and_then(Value::as_u64);
-                d.put("content", content(c, size));
+                d.put("content", content(c, d.get_u64("size_bytes")));
             }
         });
-        if let Some(list) = v
-            .at_mut(&["storage", "btrfs"])
-            .and_then(Value::as_array_mut)
-        {
-            list.retain(|f| f.get("uuid").and_then(Value::as_str) != Some(c.uuid.as_str()));
+        if let Some(Value::Arr(btrfs)) = v.at_mut(&["storage", "btrfs"]) {
+            btrfs.retain(|fs| fs.get_str("uuid") != Some(c.uuid.as_str()));
         }
-        if let Some(list) = v
-            .at_mut(&["storage", "fstab"])
-            .and_then(Value::as_array_mut)
-        {
-            list.retain(|e| {
-                !(e.get("resolves_to").and_then(Value::as_str) == Some(c.src.as_str())
-                    && e.get("file")
-                        .and_then(Value::as_str)
-                        .is_some_and(|f| c.folded.iter().any(|x| x == f)))
-                    && !c.covering.contains(&fields(e))
-            });
-            for e in list.iter_mut() {
-                if e.get("resolves_to").and_then(Value::as_str) == Some(c.src.as_str())
-                    && e.get("file").and_then(Value::as_str) == Some(c.mount.as_str())
-                {
-                    e.put("type", c.to.as_str());
-                    e.put("options", c.options.as_str());
-                    e.put("passno", Value::Int(c.passno as i64));
-                }
-            }
+        if let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) {
+            apply_to_fstab(fstab, c);
         }
     }
     // Problems and notes with their codes (codes::Coded::to_json), for the
     // plan to take back (commands.rs, build).
-    let problems: Vec<Value> = r.problems.iter().map(Problem::to_json).collect();
-    let notes: Vec<Value> = r.notes.iter().map(Note::to_json).collect();
     v.put(
         "load_reformat",
         Obj::new()
-            .set("problems", problems)
-            .set("notes", notes)
+            .set("problems", r.problems.to_json())
+            .set("notes", r.notes.to_json())
             .set("restore_globs", r.restore_globs())
-            .set("was", was)
-            .build(),
+            .set("was", was),
     );
     v
 }
 
+/// `apply`'s change C to the layout's FSTAB.
+fn apply_to_fstab(fstab: &mut Vec<Value>, c: &Change) {
+    // autorewritten
+    let is_own = |e: &Value| e.get_str("resolves_to") == Some(c.src.as_str());
+    let is_folded = |e: &Value| {
+        e.get_str("file")
+            .is_some_and(|file| c.folded.iter().any(|f| f == file))
+    };
+    fstab.retain(|e| !(is_own(e) && is_folded(e) || c.covering.contains(&fields(e))));
+    for e in fstab {
+        if is_own(e) && e.get_str("file") == Some(c.mount.as_str()) {
+            e.put("type", &c.to);
+            e.put("options", &c.options);
+            e.put("passno", Value::Int(c.passno.cast_signed()));
+        }
+    }
+}
+
 /// What the dump found on the device DEV of LAYOUT, which --reformat may have
 /// edited: a disk has that until it is formatted, not what --reformat makes.
-pub(crate) fn dumped_content<'a>(
-    layout: &'a crate::load::layout::Layout,
-    dev: &str,
-) -> Option<&'a Value> {
+pub(crate) fn dumped_content<'a>(layout: &'a Layout, dev: &str) -> Option<&'a Value> {
     let was = layout.v.at(&["load_reformat", "was", dev]);
     was.or_else(|| layout.content(dev))
 }
 
 /// LAYOUT as the stages work from it with OPTS's --reformats: edited once
 /// (`load::run` does it; `load_reformat` marks it done), else as it is.
-pub fn edited(
-    layout: &crate::load::layout::Layout,
-    reformats: &[(String, String)],
-) -> Option<crate::load::layout::Layout> {
+pub fn edited(layout: &Layout, reformats: &[(String, String)]) -> Option<Layout> {
     if reformats.is_empty() || layout.v.get("load_reformat").is_some() {
         return None;
     }
-    crate::load::layout::Layout::from_json(apply(layout.v.clone(), &work_out(&layout.v, reformats)))
-        .ok()
+    let r = work_out(&layout.v, reformats);
+    Layout::from_json(apply(layout.v.clone(), &r)).ok()
 }
 
 #[cfg(test)]

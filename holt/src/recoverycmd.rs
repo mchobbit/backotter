@@ -165,35 +165,35 @@ fn refused<T>(code: ErrorCode, why: impl Into<String>) -> Result<T, Refusal> {
 /// that isn't a real one of our own with no group or other bits.  None when
 /// it can.
 pub fn out_unsafe(out: &str) -> Option<String> {
+    // autorewritten
     use std::os::unix::fs::MetadataExt;
-    let p = std::path::Path::new(out);
-    if !p.is_absolute() {
+    let path = std::path::Path::new(out);
+    if !path.is_absolute() {
         return Some("not an absolute path".into());
     }
-    if std::fs::symlink_metadata(p).is_ok() {
+    // Not `exists`: it follows links, and would miss one that leads nowhere.
+    if std::fs::symlink_metadata(path).is_ok() {
         return Some("is there already: OUT must be a new file".into());
     }
-    let Some(dir) = p.parent() else {
+    let Some(dir) = path.parent() else {
         return Some("has no directory".into());
     };
     let me = crate::sys::euid();
+    let shown = dir.display();
     match std::fs::symlink_metadata(dir) {
-        Ok(d) if !d.file_type().is_dir() => Some(format!(
-            "{} isn't a directory (a symbolic link is refused)",
-            dir.display()
+        Err(e) => Some(format!("{shown}: {e}")),
+        Ok(d) if !d.is_dir() => Some(format!(
+            "{shown} isn't a directory (a symbolic link is refused)"
         )),
         Ok(d) if d.uid() != me => Some(format!(
-            "{} is owned by uid {}, not bko-holt's {me}",
-            dir.display(),
+            "{shown} is owned by uid {}, not bko-holt's {me}",
             d.uid()
         )),
         Ok(d) if d.mode() & 0o077 != 0 => Some(format!(
-            "{} has mode {:o}: group or others may reach it",
-            dir.display(),
+            "{shown} has mode {:o}: group or others may reach it",
             d.mode() & 0o7777
         )),
         Ok(_) => None,
-        Err(e) => Some(format!("{}: {e}", dir.display())),
     }
 }
 

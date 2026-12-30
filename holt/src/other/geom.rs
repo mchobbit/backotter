@@ -2404,7 +2404,7 @@ devfs /dev devfs rw 0 0
         all.filter(|t| t.contains(word)).collect()
     }
 
-    /// The not_restored notes of B's as JSON's, but their texts.
+    /// The `not_restored` notes of B's as JSON's, but their texts.
     fn codes(b: &Built) -> Vec<String> {
         let all = b
             .note_codes

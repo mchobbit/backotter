@@ -1115,28 +1115,32 @@ impl WkgDir<'_> {
     }
 }
 
+// ---- the FAT and the sources ----------------------------------------------
+
+/// The most read of a file on the FAT; a larger one is as one not there.
+const ESP_FILE_MAX: u64 = 64 << 20;
+
 /// The FAT's part of boot.easyos, read off the partition P of the disk at
-/// DISK_PATH (`crate::fatfs`): Limine's files, each's SHA-256, and what
+/// `DISK_PATH` (`crate::fatfs`): Limine's files, each's SHA-256, and what
 /// limine.conf's command lines name.
 fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> Value {
-    use crate::bytes::OffsetSource;
-    let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
-    let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+    // autorewritten
     let base = Obj::new()
         .set("device", name(p))
         .set("fstype", fstype(p))
         .set("volume_id", s(p, &["content", "uuid"]))
         .set("label", s(p, &["content", "label"]));
+    let start = p.get_u64("start_bytes").unwrap_or(0);
     let Some((src, start)) = sys.open_part(&node(p), disk_path, start) else {
         return base.set("read", false).build();
     };
-    let part = OffsetSource {
+    let part = crate::bytes::OffsetSource {
         inner: &src,
         start,
-        len: size,
+        len: p.get_u64("size_bytes").unwrap_or(0),
     };
     let vol = match crate::fatfs::Volume::open(&part) {
-        Ok(v) => v,
+        Ok(vol) => vol,
         Err(e) => {
             sys.warn(format!(
                 "EasyOS: the FAT {} can't be read ({e}), so boot.easyos doesn't say what it holds",
@@ -1145,9 +1149,9 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> Value {
             return base.set("read", false).build();
         }
     };
-    let bytes = |path: &str| match vol.find(path) {
-        Ok(Some(e)) if !e.dir => vol.read_file(&e, 64 << 20).ok(),
-        _ => None,
+    let bytes = |path: &str| {
+        let entry = vol.find(path).ok()??;
+        vol.read_file(&entry, ESP_FILE_MAX).ok()
     };
     let file = |path: &str| {
         bytes(path).map(|b| {
@@ -1157,22 +1161,11 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> Value {
                 .build()
         })
     };
-    let conf = bytes(LIMINE_CONF).map(|b| String::from_utf8_lossy(&b).into_owned());
-    let wkgs = conf.as_deref().map(limine_wkgs).unwrap_or_default();
-    let mut uuids: Vec<String> = Vec::new();
-    let mut dirs: Vec<String> = Vec::new();
-    for w in &wkgs {
-        if let Some(u) = &w.uuid {
-            if !uuids.contains(u) {
-                uuids.push(u.clone());
-            }
-        }
-        if let Some(d) = &w.dir {
-            if !dirs.contains(d) {
-                dirs.push(d.clone());
-            }
-        }
-    }
+    let wkgs = bytes(LIMINE_CONF)
+        .map(|b| limine_wkgs(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
+    let uuids = distinct(wkgs.iter().filter_map(|w| w.uuid.as_ref()));
+    let dirs = distinct(wkgs.iter().filter_map(|w| w.dir.as_ref()));
     base.set("read", true)
         .set("limine_conf", file(LIMINE_CONF))
         .set("limine_wkg_uuids", uuids)
@@ -1183,18 +1176,30 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> Value {
         .build()
 }
 
+/// ITEMS in their order, each once.
+fn distinct<'a>(items: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// One of the tree's roots in boot.easyos.partitions.
 fn part_json(role: &str, disk: &Value, p: &Value, at: &str) -> Value {
-    let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
+    // autorewritten
+    let field = |k: &str| p.get(k).cloned();
     Obj::new()
         .set("role", role)
         .set("device", name(p))
         .set("disk", name(disk))
-        .set("number", g("number"))
-        .set("type", g("type"))
-        .set("bootable", g("bootable"))
-        .set("start_bytes", g("start_bytes"))
-        .set("size_bytes", g("size_bytes"))
+        .set("number", field("number"))
+        .set("type", field("type"))
+        .set("bootable", field("bootable"))
+        .set("start_bytes", field("start_bytes"))
+        .set("size_bytes", field("size_bytes"))
         .set("fstype", fstype(p))
         .set("fs_label", s(p, &["content", "label"]))
         .set("fs_uuid", s(p, &["content", "uuid"]))
@@ -1203,55 +1208,69 @@ fn part_json(role: &str, disk: &Value, p: &Value, at: &str) -> Value {
         .build()
 }
 
-const WKG_NOTE: &str = "EasyOS: the working partition (the ext4 EasyOS has at /mnt/<its name>): the working directory's vmlinuz, initrd, sfs files, releases, containers, files and the session, whose .session/session1 is the running system's overlay upper (its 0:0 character-device whiteouts and trusted.overlay.* xattrs kept as they are; read as root) and whose .session/tempwork load restores empty. Read here, never through the merged /";
-const ESP_NOTE: &str = "EasyOS: the FAT (p1: Limine, limine.conf, EFI/BOOT), which EasyOS mounts nowhere: mounted read-only here for the backup and unmounted after (one mounted elsewhere is read there)";
+const WKG_NOTE: &str = "EasyOS: the working partition (the ext4 EasyOS has at /mnt/<its name>): \
+    the working directory's vmlinuz, initrd, sfs files, releases, containers, files and the \
+    session, whose .session/session1 is the running system's overlay upper (its 0:0 \
+    character-device whiteouts and trusted.overlay.* xattrs kept as they are; read as root) and \
+    whose .session/tempwork load restores empty. Read here, never through the merged /";
+const ESP_NOTE: &str = "EasyOS: the FAT (p1: Limine, limine.conf, EFI/BOOT), which EasyOS mounts \
+    nowhere: mounted read-only here for the backup and unmounted after (one mounted elsewhere is \
+    read there)";
 
 /// The backup's sources: the two roots, sorted by path.  LIVE: the ext4
-/// where EasyOS has it; else with the mount a backup makes for it.
+/// where `EasyOS` has it; else with the mount a backup makes for it.
 fn sources_of(f: &Found, at: &str, live: bool) -> Vec<BackupSource> {
-    let mut out = Vec::new();
-    let there = mounted_at(&f.wkg).iter().any(|m| m == at);
-    let ty = fstype(&f.wkg).to_string();
-    out.push(BackupSource {
-        path: at.to_string(),
-        from: (live && there).then(|| at.to_string()),
-        mount: (!(live && there)).then(|| MountHint {
-            device: node(&f.wkg),
-            fstype: ty.clone(),
-            options: crate::rolog::clean_options(&ty).to_string(),
-            command: crate::rolog::hint_command(&ty, &node(&f.wkg), at),
-        }),
-        device: Some(name(&f.wkg)),
-        fstype: ty,
-        source: node(&f.wkg),
-        subvol: None,
-        note: Some(WKG_NOTE.to_string()),
-    });
-    if let Some(e) = &f.esp {
-        let all = mounted_at(e);
-        let from = if all.iter().any(|m| m == ESP_AT) {
-            Some(ESP_AT.to_string())
-        } else {
-            all.first().cloned()
-        };
-        out.push(BackupSource {
-            path: ESP_AT.to_string(),
-            mount: from.is_none().then(|| MountHint {
-                device: node(e),
-                fstype: fstype(e).to_string(),
-                options: HINT_VFAT_OPTIONS.to_string(),
-                command: None,
-            }),
-            from,
-            device: Some(name(e)),
-            fstype: fstype(e).to_string(),
-            source: node(e),
-            subvol: None,
-            note: Some(ESP_NOTE.to_string()),
-        });
-    }
+    let mut out = vec![wkg_source(&f.wkg, at, live)];
+    out.extend(f.esp.as_ref().map(esp_source));
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// The working partition P as a source at AT: read there where it is
+/// mounted there LIVE, else mounted there read-only by the backup.
+fn wkg_source(p: &Value, at: &str, live: bool) -> BackupSource {
+    // autorewritten
+    let ty = fstype(p);
+    let there = live && mounted_at(p).iter().any(|m| m == at);
+    BackupSource {
+        path: at.to_string(),
+        from: there.then(|| at.to_string()),
+        mount: (!there).then(|| MountHint {
+            device: node(p),
+            fstype: ty.to_string(),
+            options: crate::rolog::clean_options(ty).to_string(),
+            command: crate::rolog::hint_command(ty, &node(p), at),
+        }),
+        device: Some(name(p)),
+        fstype: ty.to_string(),
+        source: node(p),
+        subvol: None,
+        note: Some(WKG_NOTE.to_string()),
+    }
+}
+
+/// The FAT P as a source: read where it is mounted (at its own place, if
+/// it is there too), else mounted at `ESP_AT` by the backup.
+fn esp_source(p: &Value) -> BackupSource {
+    // autorewritten
+    let mounted = mounted_at(p);
+    let own = mounted.iter().find(|m| *m == ESP_AT);
+    let from = own.or_else(|| mounted.first()).cloned();
+    BackupSource {
+        path: ESP_AT.to_string(),
+        mount: from.is_none().then(|| MountHint {
+            device: node(p),
+            fstype: fstype(p).to_string(),
+            options: HINT_VFAT_OPTIONS.to_string(),
+            command: None,
+        }),
+        from,
+        device: Some(name(p)),
+        fstype: fstype(p).to_string(),
+        source: node(p),
+        subvol: None,
+        note: Some(ESP_NOTE.to_string()),
+    }
 }
 
 /// boot.easyos and what goes with it in the rest of the dump.

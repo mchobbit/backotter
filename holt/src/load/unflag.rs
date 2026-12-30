@@ -42,17 +42,18 @@
 //!
 //! Each entry is opened by its name in its directory's descriptor, through
 //! /proc/self/fd, so a tree deeper than `PATH_MAX` is walked whole.  What is
-//! listed as a symlink or a special file is left alone, unopened.  Each entry
-//! changed is named (`Walked::report`).  A file system that keeps no inode
-//! flags has none to clear; anything else that fails is an error, listed once
-//! the rest is done.  Linux only (btrfs).
+//! listed as a symlink or a special file is left alone, unopened; one that took
+//! an entry's place after that is an error, and is neither followed nor waited
+//! for.  Each entry changed is named (`Walked::report`).  A file system that
+//! keeps no inode flags has none to clear; anything else that fails is an
+//! error, listed once the rest is done.  Linux only (btrfs).
 
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{File, FileType, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -137,11 +138,12 @@ impl Walked {
 /// be opened.
 pub fn clear_tree(dir: &Path, ops: &mut impl Flags) -> Result<Walked, String> {
     // autorewritten
-    let failed = |e: io::Error| format!("{}: {e}", dir.display());
-    if !std::fs::symlink_metadata(dir).map_err(failed)?.is_dir() {
-        return Err(format!("{}: not a directory", dir.display()));
+    let failed = |why: &dyn Display| format!("{}: {why}", dir.display());
+    let listed = std::fs::symlink_metadata(dir).map_err(|e| failed(&e))?;
+    if !listed.is_dir() {
+        return Err(failed(&"not a directory"));
     }
-    let root = File::open(dir).map_err(failed)?;
+    let (root, _) = open_listed(dir, listed.file_type()).map_err(|e| failed(&e))?;
     let mut walk = Walk {
         ops,
         rel: Vec::new(),
@@ -150,6 +152,31 @@ pub fn clear_tree(dir: &Path, ops: &mut impl Flags) -> Result<Walked, String> {
     walk.clear(&root);
     walk.descend(&root);
     Ok(walk.done)
+}
+
+/// Opens PATH, listed as a LISTED, and gives what it is now.  Something else
+/// may have taken the name since.  A symlink there isn't followed: it may lead
+/// out of the tree, to what must keep its flags.  Nor is a FIFO's writer waited
+/// for, which may never come.  (`O_NONBLOCK` changes nothing in what is done
+/// here with a regular file or a directory; only the open of a file that
+/// another process has a write lease on fails at once, instead of waiting.)
+fn open_listed(path: &Path, listed: FileType) -> Result<(File, Metadata), String> {
+    let changed = |m: &Metadata| format!("changed while it was walked (mode {:o})", m.mode());
+    let flags = crate::sys::nofollow_nonblock()
+        .ok_or("not opened: bko-holt can't keep from following a symlink on this system")?;
+    let f = File::options()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|e| match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type() != listed => changed(&m),
+            _ => format!("not opened: {e}"),
+        })?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if m.file_type() != listed {
+        return Err(changed(&m));
+    }
+    Ok((f, m))
 }
 
 /// A walk under way.  What `visit`, `clear_flags` and `clear_sticky` return as
@@ -214,15 +241,7 @@ impl<F: Flags> Walk<'_, F> {
     /// is one of btrfs's empty directories, else clears it and all below it.
     fn visit(&mut self, path: &Path, listed: FileType) -> Result<(), String> {
         // autorewritten
-        // Something else may have taken the name since it was listed.  Its
-        // type tells, but for a symlink to something of the same type, which
-        // the open follows; and a FIFO with no writer blocks the open.
-        let f = File::open(path).map_err(|e| format!("not opened: {e}"))?;
-        let m = f.metadata().map_err(|e| e.to_string())?;
-        if m.file_type() != listed {
-            let mode = m.mode();
-            return Err(format!("changed while it was walked (mode {mode:o})"));
-        }
+        let (f, m) = open_listed(path, listed)?;
         if self.ops.is_stub(&m) {
             std::fs::remove_dir(path).map_err(|e| format!("not removed: {e}"))?;
             self.done.removed.push(self.rel.clone());
@@ -799,14 +818,20 @@ mod tests {
 
     /// Entries that go, or turn into something else, between their directory's
     /// listing and their turn are errors, and what is there now is left alone,
-    /// even one of btrfs's empty directories; the rest is still done.
+    /// even one of btrfs's empty directories, and what a symlink leads to; the
+    /// rest is still done.
     #[cfg(target_os = "linux")]
     #[test]
     fn what_changes_under_the_walk_is_an_error() {
         // autorewritten
-        let files = ["first", "gone", "to-dir", "to-fifo", "z"];
-        let (t, root) = tree("unflag-race", &["to-link"], &files);
+        let files = ["first", "gone", "to-dir", "to-fifo", "to-link", "z"];
+        let (t, root) = tree("unflag-race", &["to-dirlink"], &files);
         let at = |p: &str| root.join(p);
+        // What the links lead to, outside DIR and of the types listed there.
+        let (kept, kept_dir) = (t.path().join("kept"), t.path().join("kept-dir"));
+        fs::write(&kept, b"").unwrap();
+        fs::create_dir(&kept_dir).unwrap();
+        chmod(&kept_dir, 0o1777);
         chmod(&at("first"), 0o600);
         // What takes their places, made beside DIR.
         let (dir, fifo) = (t.path().join("dir"), t.path().join("fifo"));
@@ -816,7 +841,11 @@ mod tests {
         chmod(&fifo, 0o600);
         let first = ino(&at("first"));
         let mut ops = Fake {
-            flags: HashMap::from([(ino(&at("z")), APPEND)]),
+            flags: HashMap::from([
+                (ino(&at("z")), APPEND),
+                (ino(&kept), IMMUTABLE),
+                (ino(&kept_dir), IMMUTABLE),
+            ]),
             stubs: vec![ino(&dir)],
             on_get: Some(Box::new(|ino| {
                 if ino == first {
@@ -824,8 +853,10 @@ mod tests {
                     fs::remove_file(at("to-dir"))?;
                     fs::rename(&dir, at("to-dir"))?;
                     fs::rename(&fifo, at("to-fifo"))?;
-                    fs::remove_dir(at("to-link"))?;
-                    symlink("first", at("to-link"))?;
+                    fs::remove_file(at("to-link"))?;
+                    symlink(&kept, at("to-link"))?;
+                    fs::remove_dir(at("to-dirlink"))?;
+                    symlink(&kept_dir, at("to-dirlink"))?;
                 }
                 Ok(())
             })),
@@ -837,14 +868,72 @@ mod tests {
             [
                 "gone: not opened: No such file or directory (os error 2)",
                 "to-dir: changed while it was walked (mode 41777)",
+                "to-dirlink: changed while it was walked (mode 120777)",
                 "to-fifo: changed while it was walked (mode 10600)",
-                "to-link: changed while it was walked (mode 100600)"
+                "to-link: changed while it was walked (mode 120777)"
             ]
         );
+        assert_eq!(mode(&kept_dir), 0o1777);
         assert_eq!(mode(&at("to-dir")), 0o1777);
         assert_eq!(cleared(&w), [("z".into(), APPEND)]);
         // DIR, first, z.
         assert_eq!(w.seen, 3);
+    }
+
+    /// A file that a FIFO without a writer took the place of is an error at
+    /// once: the walk doesn't wait for a writer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_in_a_files_place_does_not_hold_the_walk() {
+        use std::sync::mpsc;
+        let (_t, root) = tree("unflag-fifo", &[], &["f"]);
+        let f = root.join("f");
+        let listed = fs::symlink_metadata(&f).unwrap().file_type();
+        fs::remove_file(&f).unwrap();
+        drop(mkfifo(&f));
+        chmod(&f, 0o600);
+        let (done, ended) = mpsc::channel();
+        let (said, waited) = std::thread::scope(|s| {
+            let visit = s.spawn(|| {
+                let mut walk = Walk {
+                    ops: &mut Fake::default(),
+                    rel: b"f".to_vec(),
+                    done: Walked::default(),
+                };
+                let said = walk.visit(&f, listed);
+                let _ = done.send(());
+                said
+            });
+            let waited = ended
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_err();
+            // The writer it waits for, so that the test ends.  (Open for both,
+            // on Linux, waits for no one itself.)
+            let mut both = File::options();
+            both.read(true).write(true);
+            let _writer = waited.then(|| both.open(&f).unwrap());
+            (visit.join().unwrap(), waited)
+        });
+        assert_eq!(
+            said,
+            Err("changed while it was walked (mode 10600)".to_string())
+        );
+        assert!(!waited, "the open waited for a writer");
+    }
+
+    /// DIR itself is opened as its entries are: a symlink to a directory that
+    /// took its place after `clear_tree` looked at it isn't followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_in_dirs_place_is_not_followed() {
+        let (_t, root) = tree("unflag-dirlink", &["dir"], &[]);
+        symlink("dir", root.join("link")).unwrap();
+        let dir = fs::symlink_metadata(root.join("dir")).unwrap().file_type();
+        assert!(open_listed(&root.join("dir"), dir).is_ok());
+        assert_eq!(
+            open_listed(&root.join("link"), dir).err().unwrap(),
+            "changed while it was walked (mode 120777)"
+        );
     }
 
     /// A directory, DIR too, that can't be read once it is open is an error,
@@ -902,7 +991,8 @@ mod tests {
         chmod(&root.join("shut"), 0o700);
         // Root may open it whatever its mode.
         if !readable {
-            assert_eq!(shut, refused("shut", "Permission denied (os error 13)"));
+            let denied = "not opened: Permission denied (os error 13)";
+            assert_eq!(shut, refused("shut", denied));
         }
     }
 

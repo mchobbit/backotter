@@ -4,7 +4,7 @@
 //! PFS names, and the boot code.
 
 use super::{Family, Found, RawDisk, found_json, open, read_disk};
-use crate::bytes::OffsetSource;
+use crate::bytes::{ByteSource, OffsetSource};
 use crate::json::{Obj, Value};
 use crate::mounts;
 use crate::probe::{self, Content};
@@ -113,9 +113,14 @@ fn is_whole_disk(name: &str) -> bool {
 /// Which of NAMES (disks, slices and partitions) a SPEC names: /dev/vbd0s1a,
 /// vbd0s1d@ROOT (a HAMMER2 PFS).
 fn resolve(spec: &str, names: &[String]) -> Option<String> {
-    let node = spec.strip_prefix("/dev/").unwrap_or(spec);
-    let device = node.split_once('@').map_or(node, |(device, _pfs)| device);
+    let device = device_of(spec);
     names.iter().find(|name| *name == device).cloned()
+}
+
+/// The device name in SPEC, without its /dev/ and a HAMMER2 PFS's @NAME.
+fn device_of(spec: &str) -> &str {
+    let node = spec.strip_prefix("/dev/").unwrap_or(spec);
+    node.split_once('@').map_or(node, |(device, _pfs)| device)
 }
 
 /// A disk as the report reads it.
@@ -181,10 +186,14 @@ pub fn report(
     let mut raw = disks(sys);
     raw.sort_by(|a, b| crate::sys::natural_cmp(&a.name, &b.name));
     let mount_p = super::listed(sys, "mount", &["-p"], super::NO_MOUNTS);
+    let mounts = mounts::parse_mount_p(&mount_p);
 
-    let seen: Vec<DiskSeen> = raw.into_iter().filter_map(|d| see_disk(sys, d)).collect();
+    let seen: Vec<DiskSeen> = raw
+        .into_iter()
+        .filter_map(|d| see_disk(sys, d, &mounts))
+        .collect();
     let names: Vec<String> = seen.iter().flat_map(DiskSeen::names).cloned().collect();
-    let mounted: Vec<Mount> = mounts::parse_mount_p(&mount_p)
+    let mounted: Vec<Mount> = mounts
         .into_iter()
         .map(|entry| Mount {
             device: resolve(&entry.spec, &names),
@@ -215,8 +224,8 @@ pub fn report(
 }
 
 /// What is on DISK: its table, slices, disklabel64s and their partitions.
-/// None, with a warning, if it can't be opened.
-fn see_disk(sys: &Sys, disk: RawDisk) -> Option<DiskSeen> {
+/// None, with a warning, if it can't be opened.  MOUNTS: what is mounted.
+fn see_disk(sys: &Sys, disk: RawDisk, mounts: &[mounts::FstabEntry]) -> Option<DiskSeen> {
     // autorewritten
     let Some(src) = open(sys, &disk) else {
         sys.warn(format!("{}: can't read the disk", disk.path));
@@ -227,7 +236,10 @@ fn see_disk(sys: &Sys, disk: RawDisk) -> Option<DiskSeen> {
     let mut label_parts = Vec::new();
     // 0x6c is DragonFly's type of slice.
     for slice in slices.iter().filter(|s| s.field("type") == Some("0x6c")) {
-        let Some(text) = sys.run("disklabel64", &["-r", &slice.name]) else {
+        let Some(text) = sys.ask("disklabel64", &["-r", &slice.name]) else {
+            if sys.runs_commands() && may_have_label(&src, slice, mounts) {
+                sys.warn(no_label(&slice.name));
+            }
             continue;
         };
         let (base, entries) = parse_disklabel64(&text);
@@ -249,12 +261,50 @@ fn see_disk(sys: &Sys, disk: RawDisk) -> Option<DiskSeen> {
     })
 }
 
+/// Whether SLICE of the disk SRC, which disklabel64 says nothing of, may have
+/// partitions all the same: a disklabel64 is there, or its place can't be
+/// read, or one of MOUNTS is of a partition there (an old 32-bit disklabel's
+/// have the same names).  Not a slice that never had a label.
+fn may_have_label(src: &dyn ByteSource, slice: &Found, mounts: &[mounts::FstabEntry]) -> bool {
+    let inside = OffsetSource {
+        inner: src,
+        start: slice.start,
+        len: slice.size,
+    };
+    let is_its = |spec: &str| {
+        let letter = device_of(spec).strip_prefix(&slice.name);
+        letter.is_some_and(|l| l.len() == 1 && l.bytes().all(|b| b.is_ascii_lowercase()))
+    };
+    (0..LABEL64_SECTORS).any(|n| inside.read_exact_at(n * 512, 512).is_none())
+        || label64_sectors(&inside).next().is_some()
+        || mounts.iter().any(|m| is_its(&m.spec))
+}
+
+/// What a dump without the label of SLICE lacks, and what a restore then does.
+fn no_label(slice: &str) -> String {
+    format!(
+        "`disklabel64 -r {slice}` gives no answer: any partitions in this slice aren't in this dump. bko-holt load makes the slice without them, and what the backup has of their files goes into the file system above (or it refuses the layout, if nothing is left to mount at /). Run that command to see why, and once it answers, dump and back up again"
+    )
+}
+
+/// How many of a slice's first sectors may have its disklabel64.
+const LABEL64_SECTORS: u64 = 16;
+
+/// Those of SLICE's first sectors that start with a disklabel64's magic number
+/// (the second, as disklabel64 writes it).
+pub(super) fn label64_sectors(slice: &dyn ByteSource) -> impl Iterator<Item = Vec<u8>> {
+    const DISKMAGIC64: u32 = 0xc446_4c59;
+    (0..LABEL64_SECTORS)
+        .filter_map(|n| slice.read_exact_at(n * 512, 512))
+        .filter(|sector| crate::bytes::le32(sector, 0) == DISKMAGIC64)
+}
+
 /// The partition ENTRY of the disklabel64 in SLICE, whose data base is BASE,
 /// with what the disk SRC has there.  None, with a warning, if its place in
 /// bytes doesn't fit in 64 bits.
 fn find_label_part(
     sys: &Sys,
-    src: &dyn crate::bytes::ByteSource,
+    src: &dyn ByteSource,
     slice: &Found,
     base: u64,
     entry: L64Part,
@@ -959,7 +1009,6 @@ display block size: 1024
                 "label_partitions/0/mounted_at",
                 r#"["/x","/x"]"#,
             ),
-            (label, None, "disklabels64", "[]"),
             // A label without partitions is kept all the same.
             (
                 label,
@@ -1023,6 +1072,52 @@ display block size: 1024
         }
     }
 
+    /// A slice that disklabel64 says nothing of, asked twice, is warned of where
+    /// it may have a label: not where its sectors are read and have none, and no
+    /// partition of its is mounted.  Nor where no command runs.
+    #[test]
+    fn a_label_without_an_answer_is_warned_of() {
+        const NONE: &str = "/dev/vbd0s10a /x ufs rw 0 0\n/dev/vbd0s1 /y ufs rw 0 0\n";
+        const UFS: &str = "/dev/vbd0s1a /e ufs rw 0 0\n";
+        const PFS: &str = "vbd0s1d@ROOT / hammer2 rw 0 0\n";
+        for (case, has_magic, is_unread, mounts, is_warned) in [
+            ("a label", true, false, NONE, true),
+            ("none", false, false, NONE, false),
+            ("unread", false, true, NONE, true),
+            ("a's", false, false, UFS, true),
+            ("a PFS", false, false, PFS, true),
+        ] {
+            let (tree, mut runner) = dfly_system("dfly-no-label");
+            runner.answers.remove("disklabel64 -r vbd0s1");
+            let mut disk = dfly_disk();
+            if has_magic {
+                disk[SLICE + 512..][..4].copy_from_slice(&0xc446_4c59_u32.to_le_bytes());
+            }
+            tree.file("/dev/vbd0", disk);
+            if is_unread {
+                crate::bytes::fail_read(&tree.p("/dev/vbd0"), SLICE as u64 + 512);
+            }
+            let (v, warnings, calls) = report_of(&tree, runner.with("mount -p", mounts));
+            assert_eq!(warnings.contains(&no_label("vbd0s1")), is_warned, "{case}");
+            assert!(!at(&v, "restore_refused").contains("disklabel64"), "{case}");
+            let asked = calls.iter().filter(|c| c.starts_with("disklabel64"));
+            assert_eq!(asked.count(), 2, "{case}");
+
+            let sys = Sys::sysroot(tree.root(), true);
+            let disk = RawDisk {
+                name: "vbd0".into(),
+                path: "/dev/vbd0".into(),
+                size: DISK as u64,
+                sector: 512,
+                model: None,
+                serial: None,
+            };
+            let seen = see_disk(&sys, disk, &mounts::parse_mount_p(mounts)).unwrap();
+            assert_eq!((seen.slices.len(), seen.labels.len()), (1, 0), "{case}");
+            assert!(!sys.warnings().contains(&no_label("vbd0s1")), "{case}");
+        }
+    }
+
     /// Disks come in the order of their names, whatever kern.disks' is: here
     /// one that can't be opened, one without a table, which is mounted whole,
     /// and `FreeBSD`'s, whose slice isn't asked for a disklabel64.
@@ -1068,7 +1163,7 @@ display block size: 1024
 
     /// Each `DragonFly` slice of a disk is asked for its label, and the
     /// partitions are told by the slice's number, though another slice comes
-    /// before it and one gives no answer.
+    /// before it and one gives no answer, which is asked again.
     #[test]
     fn report_of_several_slices() {
         let tree = Tree::new("dfly-report-slices");
@@ -1109,6 +1204,7 @@ display block size: 1024
             calls,
             [
                 "disklabel64 -r da0s2",
+                "disklabel64 -r da0s3",
                 "disklabel64 -r da0s3",
                 "disklabel64 -r da0s4"
             ]

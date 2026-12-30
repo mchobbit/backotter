@@ -1585,8 +1585,10 @@ The tool erases disks.  So:
    counts (in status, as one of the disks the stage is done on or not) only
    by its record, which says the disk was wiped.  The target is named by
    what sysfs says of it, which holds while the disk stays attached: its
-   kernel name, its size, and the serial and WWID its driver gives
-   (`device/serial`, `device/wwid`, empty when there are none); not by
+   kernel name, its size, and its serial and WWID: its driver's
+   (`device/serial`, `device/wwid`), else the block device's own
+   (`/sys/block/NAME/serial`, a virtio disk's; `/sys/block/NAME/wwid`, an
+   NVMe namespace's), empty when there are none; not by
    udev's `ID_SERIAL_SHORT` or `ID_WWN`, which change with udev's database
    and would make a rerun wipe a disk load had restored.  The source's own
    disk as found has the source's table (or, with no table, the source's

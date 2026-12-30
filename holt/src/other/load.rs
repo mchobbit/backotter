@@ -240,15 +240,10 @@ fn s(v: &Value, k: &str) -> Option<String> {
 const STICK_CONFIG_LABEL: &str = "BACKOTTER";
 
 /// A `DragonFly` slice's disklabel64 name (its `d_packname`), read off the
-/// slice: what devfs shows as /dev/part-by-label/NAME.LETTER.  The label
-/// is in the slice's first sectors (the second, as disklabel64 writes it).
+/// slice: what devfs shows as /dev/part-by-label/NAME.LETTER.
 fn label64_name(slice: &dyn crate::bytes::ByteSource) -> Option<String> {
-    const DISKMAGIC64: u32 = 0xc446_4c59;
-    (0..16u64).find_map(|i| {
-        let b = slice.read_exact_at(i * 512, 512)?;
-        (crate::bytes::le32(&b, 0) == DISKMAGIC64)
-            .then(|| crate::bytes::label(crate::bytes::sub(&b, 72, 64)))?
-    })
+    super::dfly::label64_sectors(slice)
+        .find_map(|b| crate::bytes::label(crate::bytes::sub(&b, 72, 64)))
 }
 
 /// OpenBSD's disklabel prototype PROTO (the source's disklabel, SRC_C

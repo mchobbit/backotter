@@ -7,14 +7,17 @@
 //!
 //! One question to the archiver: `ls` of the file that the restore stage's
 //! read-back looks for in the restored tree (`other::restored_marker`:
-//! /etc/fstab on most systems, /etc/rc on a FreeBSD without one; of the snapshot's top directory for an
-//! image-based one, which has another).  Not asked:
+//! /etc/fstab on most systems, /etc/rc on a FreeBSD without one), or of the
+//! snapshot's top directory for an image-based system, which has another
+//! marker.  Not asked:
 //!
 //! - in a run that erases nothing (a stage of its own on disks partitioned
-//!   already), or that restores nothing;
+//!   already: `plan` doesn't call `check` then), or that restores nothing;
 //! - where the archiver would ask for the password on the terminal, or reads
 //!   it from a pipe, which the restore stage needs whole
 //!   (`snapid::password_again`);
+//! - where the repository's address has REDACTED for its password
+//!   (`rawlist::hidden`);
 //! - under --json: bko-rescue has read the dump out of that snapshot before.
 //!
 //! A second question on FreeBSD and `MidnightBSD`: the name that the backup's
@@ -26,7 +29,8 @@
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
 use super::layout::Layout;
-use super::{Options, Stage, rawlist, rawvol, snapid};
+use super::{Options, Stage, plan, rawlist, rawvol, snapid};
+use crate::other::{Family, restored_marker};
 use crate::sys::Sys;
 
 /// What is wrong with OPTS's backup, or why that isn't known.  EXE is the
@@ -39,71 +43,93 @@ pub(crate) fn check(
     problems: &mut Problems,
     notes: &mut Vec<Note>,
 ) {
+    // autorewritten
     let (Some(repo), Some(exe)) = (opts.repo.as_deref(), exe) else {
         return;
     };
-    let restores = |s: &Stage| matches!(s, Stage::Plan | Stage::Restore);
-    if opts.json || !opts.stages().iter().any(restores) || rawlist::hidden(opts, repo).is_some() {
+    if !may_be_asked(sys, opts, repo) {
         return;
     }
-    if snapid::password_again(opts, sys, &|v| std::env::var_os(v)).is_err() {
-        return;
-    }
-    let marker = match crate::other::restored_marker(&layout.v) {
-        m @ ("etc/fstab" | "etc/rc" | "etc/vfstab" | "etc/hostname" | "system" | "boot") => format!("/{m}"),
-        // An image-based system's: only whether the snapshot can be read.
-        _ => "/".into(),
+    let snap = opts.snapshot.as_str();
+    let repo_args = rawlist::repo_args(opts, repo);
+    let env = rawlist::repo_env(opts, repo);
+    // (SNAPSHOT:PATH is rustic-bko's own: `plan::archiver_problem` lets no
+    // other archiver run.)
+    let ask = |command: &str, path: &str| {
+        let at = rawvol::snapshot_path(snap, path);
+        let args: Vec<&str> = repo_args
+            .iter()
+            .map(String::as_str)
+            .chain(["--no-progress", command, &at])
+            .collect();
+        sys.ask_archiver(exe, &args, &env)
     };
-    let mut a = rawlist::repo_args(opts, repo);
-    // (rustic-bko's own: `plan::archiver_problem` lets no other run.)
-    let at = rawvol::snapshot_path(&opts.snapshot, &marker);
-    a.extend(["--no-progress".into(), "ls".into(), at]);
-    let args: Vec<&str> = a.iter().map(String::as_str).collect();
-    let said = sys.ask_archiver(exe, &args, &rawlist::repo_env(opts, repo));
-    let snap = &opts.snapshot;
-    match said {
+
+    let marker = marker_to_list(layout);
+    match ask("ls", &marker) {
         Ok(_) => {
-            if crate::other::Family::of_layout(&layout.v) == Some(crate::other::Family::FreeBsd) {
-                a.truncate(a.len() - 2);
-                a.push("dump".into());
-                a.push(rawvol::snapshot_path(snap, "/etc/rc.conf"));
-                let args: Vec<&str> = a.iter().map(String::as_str).collect();
-                let rc = sys.ask_archiver(exe, &args, &rawlist::repo_env(opts, repo));
-                notes.extend(another_host(layout.hostname(), &rc.unwrap_or_default(), snap));
+            if Family::of_layout(&layout.v) == Some(Family::FreeBsd) {
+                // (No rc.conf there, or any other error: no name to compare.)
+                let rc = ask("dump", "/etc/rc.conf").unwrap_or_default();
+                notes.extend(another_host(layout.hostname(), &rc, snap));
             }
         }
-        Err(e) if !not_in_tree(&e) => {
-            let e = super::plan::text_repo_redacted(&e).into_owned();
-            // (`is not a directory`: /etc may be a symbolic link there.)
-            if ran_out(&e) || e.contains("is not a directory") {
+        // rustic's word for a path that the snapshot doesn't have.
+        Err(e) if e.contains("not found in tree") => problems.push(unusable(
+            snap,
+            "no_system",
+            format!(
+                "snapshot {snap} of the backup has no {marker}, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR"
+            ),
+        )),
+        Err(e) => {
+            let e = plan::text_repo_redacted(&e);
+            // Stopped at the time limit; or /etc may be a symbolic link there,
+            // which `ls` doesn't follow.
+            if e.contains(" gave no answer in ") || e.contains("is not a directory") {
                 notes.push(Note::new(
                     NoteCode::Other,
                     format!("whether the backup can be read wasn't checked: {e}"),
                 ));
-                return;
-            }
-            problems.push(
-                Problem::new(
-                    ProblemCode::BackupUnusable,
+            } else {
+                problems.push(unusable(
+                    snap,
+                    "unread",
                     format!(
                         "snapshot {snap} of the backup can't be read, so nothing is erased: {e}"
                     ),
-                )
-                .with("why", "unread")
-                .with("snapshot", snap.as_str()),
-            );
+                ));
+            }
         }
-        Err(_) => problems.push(
-            Problem::new(
-                ProblemCode::BackupUnusable,
-                format!(
-                    "snapshot {snap} of the backup has no {marker}, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR"
-                ),
-            )
-            .with("why", "no_system")
-            .with("snapshot", snap.as_str()),
-        ),
     }
+}
+
+/// Whether OPTS's run restores from REPO, and the archiver can be asked of it
+/// without a password typed or used up (the file's header has the cases).
+fn may_be_asked(sys: &Sys, opts: &Options, repo: &str) -> bool {
+    let restores = |s: &Stage| matches!(s, Stage::Plan | Stage::Restore);
+    !opts.json
+        && opts.stages().iter().any(restores)
+        && rawlist::hidden(opts, repo).is_none()
+        && snapid::password_again(opts, sys, &|v| std::env::var_os(v)).is_ok()
+}
+
+/// The path that a backup of LAYOUT's system has, from the snapshot's top.
+/// An image-based system's is the top itself: that asks only whether the
+/// snapshot can be read, and has the /DIR of a `--snapshot ID:/DIR`.
+fn marker_to_list(layout: &Layout) -> String {
+    let path = match restored_marker(&layout.v) {
+        m @ ("etc/fstab" | "etc/rc" | "etc/vfstab" | "etc/hostname" | "system" | "boot") => m,
+        _ => "",
+    };
+    format!("/{path}")
+}
+
+/// The problem TEXT of snapshot SNAP; WHY is its word for a screen.
+fn unusable(snap: &str, why: &str, text: String) -> Problem {
+    Problem::new(ProblemCode::BackupUnusable, text)
+        .with("why", why)
+        .with("snapshot", snap)
 }
 
 /// The backup of another machine than the dump's, by the name that its
@@ -126,16 +152,6 @@ fn another_host(dumps: &str, rc: &str, snap: &str) -> Option<Note> {
         NoteCode::Other,
         format!("WARNING: the layout is of a machine named {dumps}, and snapshot {snap} of the backup has one named {set}: go on only if that is the same machine, renamed; another machine's files in this layout don't make a system that starts"),
     ))
-}
-
-/// Whether E is rustic's word for a path that the snapshot doesn't have.
-fn not_in_tree(e: &str) -> bool {
-    e.contains("not found in tree")
-}
-
-/// Whether E says that the archiver was stopped at the time limit.
-fn ran_out(e: &str) -> bool {
-    e.contains(" gave no answer in ")
 }
 
 #[cfg(test)]

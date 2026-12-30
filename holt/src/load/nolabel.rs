@@ -1,78 +1,96 @@
-//! `bko-holt no-label keep|back TARGET DIR...` (not in the usage: run by load's
-//! boot stage around the setfiles step, `Builder::no_label_around`).
+//! `bko-holt no-label keep|back TARGET DIR...`: what a restore left without an
+//! `SELinux` label in the DIRs has none after the boot stage either. Not in
+//! the usage: load's boot stage runs the two around its setfiles step
+//! (`Builder::no_label_around`), with /boot and /etc/kernel.
 //!
-//! That step gives what the boot stage wrote the `SELinux` policy's labels.
-//! What a program of the restored system makes anew in one of the DIRs (/boot:
-//! the initramfs images and GRUB's files; /etc/kernel: bootctl's entry-token,
-//! and the directory itself) has none, for the rescue system's kernel gives
-//! none; so setfiles is told the whole directory, and labels every path there.
-//! A path that the source had without a label got one too: Qubes OS's dom0 has
-//! a policy and a config that isn't `disabled`, but its kernel runs without
-//! `SELinux`, and only /boot itself and its lost+found have a label
-//! (docs/design/layload.md, boot step 7). setfiles can't be told to leave out a
-//! file, nor to take a directory without what is in it, and by then a new file
-//! and a restored one without a label look the same.
+//! # Why
 //!
-//! So `keep`, before anything of the stage runs in the chroot, writes the paths
-//! of TARGET's DIRs, themselves among them, that have no label to
-//! `RUN_DIR/no-label`; and `back`, right after setfiles, takes the label off
-//! each of them that has one now. A path that isn't in the list keeps what
-//! setfiles gave it: one that had a label, which can be stale (openSUSE's
-//! update leaves its new kernel's files another type), and one made anew. One
-//! in the list that the stage's programs made again (an initramfs, a grub.cfg
-//! or an entry-token renamed over the old one) has none, as on the source.
+//! The setfiles step gives what the boot stage wrote the policy's labels. What
+//! a program of the restored system makes anew has none, for the rescue
+//! system's kernel gives none: in /boot the initramfs images and GRUB's files,
+//! in /etc/kernel bootctl's entry-token, and that directory itself. So
+//! setfiles is told the whole directories, and labels every path there, also
+//! one that had no label on the source. Qubes OS's dom0 is full of those: it
+//! has a policy and a config that isn't `disabled`, but its kernel runs
+//! without `SELinux`, and only /boot itself and its lost+found have a label
+//! (docs/design/layload.md, boot step 7). setfiles can't be told to leave out
+//! a file, nor to take a directory without what is in it, and by then a new
+//! file and a restored one without a label look the same.
+//!
+//! # The two steps
+//!
+//! `keep`, before anything of the stage runs in the chroot, writes a list to
+//! `RUN_DIR/no-label`: the paths of the DIRs, themselves among them, that have
+//! no label. `back`, right after setfiles, takes the label off each path in
+//! the list that has one now. So
+//! - a path in the list has none, as on the source, also where the stage's
+//!   programs made it again (an initramfs, a grub.cfg or an entry-token
+//!   renamed over the old one);
+//! - any other keeps what setfiles gave it: one made anew, and one that had a
+//!   label, which can be stale (openSUSE's update leaves its new kernel's
+//!   files another type).
+//!
 //! `grub-meta back` runs after it, and gives a label only to a file that was
 //! restored with one, which isn't in this list.
 //!
-//! The list is empty with no DIR in the tree, or none without a label, and
-//! where the tree has no /etc/selinux/config, for setfiles isn't run then. It
-//! is written all the same. What is on a file system that keeps no labels (an
+//! The list is written even where it is empty: with no DIR in the tree, or
+//! none without a label, and where the tree has no /etc/selinux/config, for
+//! setfiles isn't run then. What is on a file system that keeps no labels (an
 //! ESP at /boot/efi) isn't in it.
 //!
-//! A run of the stage again goes by the first one's list, for the tree has that
-//! one's new files by then, and setfiles's labels: the list stays where `back`
-//! wasn't reached or gave a warning, and goes on as `RUN_DIR/no-label.done`
-//! once all is done. None of that one's paths had a label then, so one that has
-//! one now was given it by somebody since, and keeps it. Whose it is says
-//! `kept.for` (load/kept.rs), and a restore stage's new tree has no use for it;
-//! without that mark the stage's commands are run by hand, nothing says it, and
-//! the list is made again.
+//! # A run of the stage again
 //!
-//! That list may be gone too: after a restore stage run again, which leaves in
-//! the tree what the backup hasn't got, or a rescue system started again. So
-//! `keep` doesn't list a file or directory that shows that it was made in the
-//! tree (`made_there`): it is to get its label. A path that the source had
-//! without one, and that a program made again in a stage that ran or stopped,
-//! looks the same: where the list is lost with the rescue system and the boot
-//! stage alone is run again, it keeps the policy's label.
+//! It goes by the first one's list, for by then the tree has that one's new
+//! files, and setfiles's labels. The list stays where `back` wasn't reached or
+//! gave a warning, and goes on as `RUN_DIR/no-label.done` once all is done.
+//! None of the paths in a .done one had a label then, so one that has one now
+//! was given it by somebody since, and keeps it. Whose the list is says
+//! `kept.for` (load/kept.rs), and a restore stage's new tree has no use for
+//! it. Without that mark the stage's commands are run by hand, nothing says
+//! whose it is, and the list is made again.
 //!
-//! On a rescue system whose own kernel runs `SELinux`, the list is most often
-//! empty, and all is as without it: that kernel stores a label on each file as
-//! the restore makes it. A tree restored without `SELinux`, whose boot stage
-//! alone is run under it, has paths to list; that kernel lets nobody take a
-//! label off, so `back` gives a warning for each.
+//! The first one's list may be gone too: after a restore stage run again,
+//! which leaves in the tree what the backup hasn't got, or a rescue system
+//! started again. So `keep` doesn't list a file or directory that shows that
+//! it was made in the tree (`made_there`): it is to get its label. A path that
+//! the source had without one, and that a program made again in a stage that
+//! ran or stopped, looks the same: where the list is lost with the rescue
+//! system and the boot stage alone is run again, it keeps the policy's label.
 //!
-//! No symbolic link is followed at a DIR or below it (setfiles follows none),
-//! and those above it as a chroot at TARGET would
+//! # A rescue system whose own kernel runs `SELinux`
+//!
+//! The list is most often empty there, and all is as without it: that kernel
+//! stores a label on each file as the restore makes it. A tree restored
+//! without `SELinux`, whose boot stage alone is run under it, has paths to
+//! list; that kernel lets nobody take a label off, so `back` gives a warning
+//! for each.
+//!
+//! # Links
+//!
+//! No symbolic link is followed at a DIR or below it (setfiles follows none);
+//! those above it are, as a chroot at TARGET would
 //! (`rewrite::resolve_in_target`).
 //!
-//! `keep` fails (exit status 1), and the stage with it, when it can't write its
-//! list, as `grub-meta keep` does. Links above a DIR that it can't follow (a
-//! loop) don't stop it where they hide the config too, as in /etc: the list is
-//! empty then. `back` never fails the stage: what it couldn't do is a
-//! `warning:` line each, and exit status 0. 2 for bad arguments.
+//! # Exit status
+//!
+//! `keep` fails (1), and the stage with it, when it can't write its list, as
+//! `grub-meta keep` does. Links above a DIR that it can't follow (a loop)
+//! don't stop it where they hide the config too, as in /etc: the list is empty
+//! then. `back` never fails the stage: what it couldn't do is a `warning:`
+//! line each, and exit status 0. 2 is for bad arguments.
 
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
 use super::rootmeta::{Real, Sys as _, born, get_xattr};
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// The list's first record.
+/// What the list begins with; the number is the format's (1 was of
+/// /etc/kernel alone).
 const HEAD: &str = "bko-holt no-label 2";
 
 /// The label's extended attribute.
@@ -81,7 +99,7 @@ const LABEL: &str = "security.selinux";
 /// ENODATA: no such extended attribute.
 const ENODATA: i32 = 61;
 
-/// EOPNOTSUPP: a file system without any.
+/// EOPNOTSUPP: the file system has no extended attributes.
 const EOPNOTSUPP: i32 = 95;
 
 /// How far apart, in seconds, a path's birth and its mtime may be where one
@@ -92,51 +110,46 @@ const COARSE: i64 = 2;
 /// initramfs).
 const SLOW: i64 = 600;
 
-/// Where `keep` writes its list.
-pub(crate) fn list_path() -> String {
-    format!("{RUN_DIR}/no-label")
-}
-
-/// Where `back` leaves LIST once all is done, for a run of the stage again.
-fn done_path(list: &Path) -> PathBuf {
-    list.with_extension("done")
-}
-
 /// Whether P, not followed, has the extended attribute ATTR; None where its
 /// file system keeps none.
 fn has(p: &Path, attr: &str) -> io::Result<Option<bool>> {
-    let none = |e: &io::Error| e.raw_os_error() == Some(EOPNOTSUPP);
-    match Real.xattr_names(p) {
-        Ok(names) if names.iter().any(|n| n == attr) => Ok(Some(true)),
-        // A file system without any may list none, too: FAT does.
-        Ok(_) if get_xattr(p, attr).is_err_and(|e| none(&e)) => Ok(None),
-        Ok(_) => Ok(Some(false)),
-        Err(e) if none(&e) => Ok(None),
+    // autorewritten
+    let unsupported = |e: &io::Error| e.raw_os_error() == Some(EOPNOTSUPP);
+    let listed = Real
+        .xattr_names(p)
+        .map(|names| names.iter().any(|n| n == attr));
+    match listed {
+        // FAT keeps none, but lists none without an error: only asking for
+        // one tells.
+        Ok(false) if get_xattr(p, attr).is_err_and(|e| unsupported(&e)) => Ok(None),
+        Ok(listed) => Ok(Some(listed)),
+        Err(e) if unsupported(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 /// Whether P shows that a program made it in the tree: it was last written as
-/// it was made, or, a file, not long after.  What an archiver restored has the
-/// source's mtime, which is not the moment of the restore, whatever the rescue
-/// system's clock says; and a restored directory that a later step wrote in
-/// has that step's.  Not told (false) where the file system has no birth
+/// it was made, or, a file, not long after (`made`). What an archiver restored
+/// has the source's mtime, which is not the moment of the restore, whatever the
+/// rescue system's clock says; and a restored directory that a later step wrote
+/// in has that step's. Not told (false) where the file system has no birth
 /// times, nor of a symbolic link, whose own mtime an archiver may leave.
 fn made_there(p: &Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(p) else {
         return false;
     };
-    !m.is_symlink() && born(p).is_some_and(|b| made(b.0, m.mtime(), m.ctime(), m.is_file()))
+    !m.is_symlink() && born(p).is_some_and(|(b, _)| made(b, m.mtime(), m.ctime(), m.is_file()))
 }
 
-/// `made_there` by the seconds of the birth, the mtime and the ctime.  A write
-/// sets the last two from one clock.  So a file whose mtime is after its ctime
-/// was restored, by a rescue system whose clock is behind the source's (not
-/// asked within `COARSE` of the birth).
+/// `made_there` by the seconds of the birth, the mtime and the ctime.
 fn made(born: i64, mtime: i64, ctime: i64, file: bool) -> bool {
     let after = mtime.saturating_sub(born);
-    (-COARSE..=COARSE).contains(&after)
-        || file && (COARSE..=SLOW).contains(&after) && mtime <= ctime
+    let at_once = (-COARSE..=COARSE).contains(&after);
+    // A write sets the mtime and the ctime from one clock. So a file whose mtime
+    // is after its ctime was restored, by a rescue system whose clock is behind
+    // the source's. (Not asked within `COARSE` of the birth.)
+    let slowly = file && (COARSE..=SLOW).contains(&after) && mtime <= ctime;
+    at_once || slowly
 }
 
 /// A path of the tree.
@@ -149,11 +162,14 @@ struct Found {
 
 /// AT, NAME in the list, and all below it, through its directories but no
 /// symbolic link, into OUT, with whether it has the attribute ATTR; what can't
-/// be read into WARNED.  It goes into other mounts too: where setfiles leaves
-/// them out, what is listed there has nothing to take off.  But it stops at a
-/// file system that keeps no attributes (an ESP), and so leaves out whatever
-/// is mounted below that, also what would keep them.
+/// be read into WARNED.
+///
+/// It goes into other mounts too: where setfiles leaves them out, what is
+/// listed there has nothing to take off. But it stops at a file system that
+/// keeps no attributes (an ESP), and so leaves out whatever is mounted below
+/// that, also what would keep them.
 fn walk(at: &Path, name: &Path, attr: &str, out: &mut Vec<Found>, warned: &mut Vec<String>) {
+    // autorewritten
     let is_dir = match std::fs::symlink_metadata(at) {
         Ok(m) => m.is_dir(),
         Err(e) => {
@@ -176,13 +192,8 @@ fn walk(at: &Path, name: &Path, attr: &str, out: &mut Vec<Found>, warned: &mut V
     if !is_dir {
         return;
     }
-    let names = std::fs::read_dir(at).and_then(|d| {
-        d.map(|e| e.map(|e| e.file_name()))
-            .collect::<io::Result<Vec<_>>>()
-    });
-    match names {
-        Ok(mut names) => {
-            names.sort();
+    match names_in(at) {
+        Ok(names) => {
             for n in names {
                 walk(&at.join(&n), &name.join(&n), attr, out, warned);
             }
@@ -191,7 +202,16 @@ fn walk(at: &Path, name: &Path, attr: &str, out: &mut Vec<Found>, warned: &mut V
     }
 }
 
-/// The paths of TARGET's DIRS, each of them first.  None of one that isn't
+/// The names in the directory DIR, sorted; an error when it can't tell all.
+fn names_in(dir: &Path) -> io::Result<Vec<OsString>> {
+    let mut names = std::fs::read_dir(dir)?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+/// The paths of TARGET's DIRS, each of them first. None of one that isn't
 /// there.
 fn paths(
     target: &str,
@@ -199,22 +219,34 @@ fn paths(
     attr: &str,
     warned: &mut Vec<String>,
 ) -> Result<Vec<Found>, String> {
+    // autorewritten
     let mut found = Vec::new();
-    for dir in dirs {
-        let dir = Path::new(dir);
+    for dir in dirs.iter().map(Path::new) {
         let (Some(above), Some(name)) = (dir.parent(), dir.file_name()) else {
             return Err(format!("{}: not a directory of the tree's", dir.display()));
         };
+        // Only what is above DIR is resolved: DIR itself may be a link.
         let above = format!("{target}{}", above.display());
-        let above = resolve_in_target(target, Path::new(above.trim_end_matches('/')))?;
-        let Some(top) = above.map(|a| a.join(name)) else {
+        let above = Path::new(above.trim_end_matches('/'));
+        let Some(above) = resolve_in_target(target, above)? else {
             continue;
         };
+        let top = above.join(name);
         if std::fs::symlink_metadata(&top).is_ok() {
             walk(&top, dir, attr, &mut found, warned);
         }
     }
     Ok(found)
+}
+
+/// Where `keep` writes its list.
+pub(crate) fn list_path() -> String {
+    format!("{RUN_DIR}/no-label")
+}
+
+/// Where `back` leaves LIST once all is done, for a run of the stage again.
+fn done_path(list: &Path) -> PathBuf {
+    list.with_extension("done")
 }
 
 /// The list's bytes: records ended by NUL, the first `HEAD` and how many

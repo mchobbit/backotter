@@ -2,13 +2,13 @@
 //! build step BB12; rescue-screens.md, "A server that wants a login").
 //!
 //! The address on the stick, or typed, holds the login's user name only
-//! (`rest:https://USER@HOST/PATH`).  Its password is typed on a screen of
-//! its own and goes, percent-encoded into the address, into one 0600 file
-//! of the session (`FILE`), wiped with the session's other secrets.
+//! (`rest:https://USER@HOST/PATH`).  The password is typed on a screen of
+//! its own and put, percent-encoded, into a copy of the address in one 0600
+//! file of the session (`FILE`), which is wiped with its other secrets.
 //! bko-holt is given that file's path (`--repo-file`), rustic-bko the
-//! address in its own environment as it starts (`Address::vars`): it is
-//! never in an argument, a log or on the stick.  What rustic-bko says is
-//! read without the password (`Address::scrub`).
+//! address in its own environment as it starts (`Address::vars`): the
+//! password is never in an argument, a log or on the stick, and is taken out
+//! of what rustic-bko says (`Address::scrub`).
 
 use std::path::Path;
 
@@ -17,22 +17,25 @@ use crate::secret::{wipe, Secret};
 /// The session's file with the address, password and all.
 pub const FILE: &str = "repo-url";
 
-/// The most bko-holt reads of it (holt/src/repofile.rs).
+/// The most bko-holt reads of `FILE` (holt/src/repofile.rs).
 const MAX: usize = 4096;
 
 /// The login a rest-server's address names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Login {
+    /// As the address has it, `%XX` and all.
     pub user: String,
     pub host: String,
 }
 
 /// URL's login, when it is a rest-server's address with a user name in it.
 pub fn login(url: &str) -> Option<Login> {
-    let p = super::repo::place(url)?;
-    let rest = p.url.strip_prefix("rest:")?.split_once("://")?.1;
-    let (user, _) = rest.split_once('/')?.0.rsplit_once('@')?;
-    (!user.is_empty()).then(|| Login { user: user.to_string(), host: p.host.unwrap_or_default() })
+    let place = super::repo::place(url)?;
+    let (_, address) = place.url.strip_prefix("rest:")?.split_once("://")?;
+    // Only up to the '/': without a login, PATH may hold an '@'.
+    let (server, _) = address.split_once('/')?;
+    let (user, _) = server.split_once('@')?;
+    (!user.is_empty()).then(|| Login { user: user.to_string(), host: place.host.unwrap_or_default() })
 }
 
 fn unreserved(b: u8) -> bool {

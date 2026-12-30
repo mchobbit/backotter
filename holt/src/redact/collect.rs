@@ -1,3 +1,22 @@
+//! What names a machine or a person, learned from dumps and from the free
+//! text that goes into a bug report beside them.
+//!
+//! A `Collector` is told of everything the report will hold and keeps two
+//! things: the identifiers (`idents`), and what their pseudonyms must keep
+//! clear of (`corpus`, `blobs`, `os_words`...).  The order in which it learns
+//! matters: the pseudonyms are numbered by it.
+//!
+//! A dump is searched twice.  `walk` goes by the keys (a `serial`, a
+//! `hostid`) and looks into every string for what has a form of its own
+//! (`scan`: UUIDs, MAC addresses, homes); `shapes` looks for addresses,
+//! servers and login names, in a copy without the passwords.  Free text has
+//! no keys: `scan`, and what the text around a word says it is.
+//!
+//! A name that is missed is published; a word that is taken for a name
+//! spoils the report.  So a name that may be a word of the text too is
+//! learned as `Ident::Keyed` (`said`), for the places where something beside
+//! it says what it is.
+
 use crate::json::Value;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -22,18 +41,20 @@ use super::{Ident, Kind};
 /// Learns what to redact.
 #[derive(Clone, Default)]
 pub struct Collector {
+    /// Each once, in the order they were learned.
     pub(super) idents: Vec<Ident>,
     /// UUID-shaped values that name a type (partition types, EFI vendors).
     pub(super) types: BTreeSet<String>,
     /// Lower-case words the OS calls itself: never pseudonyms.
     pub(super) os_words: BTreeSet<String>,
-    /// Every object key and its '_'/'-' parts: a name that is also one of
-    /// these can't be replaced as a word.
+    /// Every object key and its parts between separators ('_', '-'...): a
+    /// name that is also one of these can't be replaced as a word.
     pub(super) vocab: BTreeSet<String>,
     /// `zfs_member` labels: pool names, part of the topology.
     pub(super) pool_labels: BTreeSet<String>,
     /// md's array names, "host:name": the labels whose colon is md's.
     pub(super) md_labels: BTreeSet<String>,
+    /// All the text seen: no pseudonym may be in it already.
     pub(super) corpus: String,
     /// Every blob's bytes (`_hex`, `_b64` values): a name's stand-in in
     /// binary must not be in one already (`Sealer::standin`).
@@ -53,30 +74,32 @@ impl Collector {
 
     /// Everything in `v` that identifies the machine.
     pub fn learn(&mut self, v: &Value) {
-        self.corpus.push_str(&v.compact());
-        self.corpus.push('\n');
-        if let Some(os) = v.get("os") {
-            for k in ["id", "id_like", "name", "version_codename", "variant_id"] {
-                if let Some(s) = os.get(k).and_then(Value::as_str) {
-                    for w in s.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
-                        self.os_words.insert(w.to_ascii_lowercase());
-                        for part in w.split('-') {
-                            self.os_words.insert(part.to_ascii_lowercase());
-                        }
-                    }
-                }
+        self.see_text(&v.compact());
+        for key in ["id", "id_like", "name", "version_codename", "variant_id"] {
+            if let Some(text) = v.str_at(&["os", key]) {
+                self.learn_os_words(text);
             }
         }
         self.walk(v, "", "");
         self.shapes(&scrub_value(v), "", "");
     }
 
+    /// The words of an os-release value, with their '-' ("pop-os") and
+    /// without.
+    fn learn_os_words(&mut self, text: &str) {
+        for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+            let word = word.to_ascii_lowercase();
+            self.os_words.extend(word.split('-').map(str::to_string));
+            self.os_words.insert(word);
+        }
+    }
+
     /// A value given on the command line or found outside a dump (a
-    /// repository URL, a password file): replaced wherever it appears.
+    /// repository URL, a password file): replaced wherever it appears, if it
+    /// has three bytes or more.
     pub fn learn_secret(&mut self, s: &str) {
         if s.len() >= 3 {
-            self.corpus.push_str(s);
-            self.corpus.push('\n');
+            self.see_text(s);
             self.add(Ident::Path(Kind::Secret, s.to_string()));
         }
     }
@@ -89,43 +112,45 @@ impl Collector {
         if value.is_empty() || forms.is_empty() {
             return;
         }
-        for f in &forms {
-            self.see_text(&f.concat());
+        for form in &forms {
+            self.see_text(&form.concat());
         }
         self.add(Ident::Keyed(Kind::Secret, value.to_string(), forms));
     }
 
-    /// An sftp repository's server HOST and login name USER (crate::sftp:
+    /// An sftp repository's server HOST and login name USER (`crate::sftp`:
     /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
     /// the address): a hostname and a user name, as a dump's are.  An IP
     /// address has no short name; root and the like are kept
     /// (`generic_login`).
     pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
-        if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
-            if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                self.see_text(h);
-                self.addresses(&format!("//{h}"), false);
+        // autorewritten
+        let host = host.map(str::trim).filter(|h| !h.is_empty());
+        if let Some(host) = host {
+            self.see_text(host);
+            let ip = host.contains(':') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+            if ip {
+                // `//` says that four numbers are no version (`ip_spans`).
+                self.addresses(&format!("//{host}"), false);
             } else {
-                self.see_text(h);
-                self.add(Ident::Name(Kind::Hostname, h.to_string()));
-                if let Some((short, _)) = h.split_once('.') {
+                self.add(Ident::Name(Kind::Hostname, host.to_string()));
+                if let Some((short, _)) = host.split_once('.') {
                     self.add(Ident::Name(Kind::Hostname, short.to_string()));
                 }
             }
         }
-        if let Some(u) = user
-            .map(str::trim)
-            .filter(|u| !u.is_empty() && !generic_login(u))
-        {
-            self.see_text(u);
-            self.add(Ident::Name(Kind::User, u.to_string()));
-            // A plan's env, a log's; the name may be too short to be a word.
+        let user = user.map(str::trim).filter(|u| !u.is_empty());
+        if let Some(user) = user.filter(|u| !generic_login(u)) {
+            self.see_text(user);
+            self.add(Ident::Name(Kind::User, user.to_string()));
+            // In a plan's environment and in a log's: the name may be too
+            // short to be replaced as a word.
             let forms = [
                 ("OPENDAL_USER=", ""),
                 ("\"OPENDAL_USER\",\"", "\""),
                 ("\"OPENDAL_USER\", \"", "\""),
             ];
-            self.said(Kind::User, u, &forms);
+            self.said(Kind::User, user, &forms);
         }
     }
 
@@ -140,12 +165,12 @@ impl Collector {
     /// `STRIP_MIN` characters (after trimming), which is left as it is:
     /// replacing it everywhere would take it out of words.
     pub fn learn_strip(&mut self, s: &str) -> bool {
-        let t = s.trim();
-        if t.chars().count() < STRIP_MIN {
+        let s = s.trim();
+        if s.chars().count() < STRIP_MIN {
             return false;
         }
-        self.see_text(t);
-        self.add(Ident::Strip(t.to_string()));
+        self.see_text(s);
+        self.add(Ident::Strip(s.to_string()));
         true
     }
 
@@ -161,12 +186,13 @@ impl Collector {
     /// UUIDs, MACs, by-id serials, e-mail and IP addresses), and the
     /// servers and login names of its URLs, mounts and of restic's and
     /// ssh's messages.  A bare name with nothing around it to say what it
-    /// is stays as it is (`RustAudit1` H5-01).  A password is no name: the
-    /// text is searched as `Redactor::text` shows it.
+    /// is stays as it is (`RustAudit1` H5-01).
     pub fn learn_text(&mut self, s: &str) {
         self.see_text(s);
-        self.addresses(&opened(&scrub_passwords(s)), true);
-        self.learn_cut(s);
+        let shown = scrub_passwords(s);
+        let lines = opened(&shown);
+        self.addresses(&lines, true);
+        self.learn_names(s, &shown, &lines);
     }
 
     /// The names of `learn_text`, without the addresses, from text that the
@@ -174,23 +200,39 @@ impl Collector {
     /// the rest that it is a name.  An address is one wherever it is, and
     /// the thousands in a server's log would each cost a search.
     pub fn learn_cut(&mut self, s: &str) {
-        self.scan(&opened(s));
-        let raw = scrub_passwords(s);
-        let s = &opened(&raw);
-        self.names(s);
-        for l in text_logins(s).iter().chain(&raw_logins(&raw)) {
-            self.login(l);
-        }
-        for l in json_names(&raw).into_iter().chain(json_names(s)) {
-            // Not one whose first label is a word ("home", "backup.lan").
-            let word = |h: &str| generic_login(h.split('.').next().unwrap_or(h));
-            let host = l.host.as_deref().filter(|h| !word(h));
-            self.learn_login(l.user.as_deref(), host);
-            self.login(&l);
-        }
-        self.mount_lines(s);
+        let shown = scrub_passwords(s);
+        self.learn_names(s, &shown, &opened(&shown));
     }
 
+    /// The names in the text S.  A password is no name, so servers and login
+    /// names are looked for in SHOWN, S as `Redactor::text` shows it, and in
+    /// LINES, that with its escapes `opened`.
+    fn learn_names(&mut self, s: &str, shown: &str, lines: &str) {
+        // autorewritten
+        self.scan(&opened(s));
+        self.names(lines);
+        // `raw_logins` and `json_names` want the backslash of CORP\nancy,
+        // which `opened` takes for an escape's.
+        for login in text_logins(lines).iter().chain(&raw_logins(shown)) {
+            self.login(login);
+        }
+        for login in json_names(shown).iter().chain(&json_names(lines)) {
+            // Not a host whose first label is a word ("home", "backup.lan").
+            let word = |h: &str| generic_login(h.split('.').next().unwrap_or(h));
+            let host = login.host.as_deref().filter(|h| !word(h));
+            self.learn_login(login.user.as_deref(), host);
+            self.login(login);
+        }
+        self.mount_lines(lines);
+    }
+
+    /// The pseudonyms, and what's left as it is.
+    pub fn seal(self) -> Redactor {
+        Sealer::new(self).run()
+    }
+}
+
+impl Collector {
     /// The addresses in S (FREE: `ip_spans`) and its iSCSI names.
     fn addresses(&mut self, s: &str, free: bool) {
         for (a, b) in mail_spans(s).into_iter().chain(ip_spans(s, free)) {
@@ -312,7 +354,9 @@ impl Collector {
             }
         }
     }
+}
 
+impl Collector {
     /// The addresses, servers and login names in V, a dump without its
     /// passwords (`scrub_value`), by their shape and by their key.
     fn shapes(&mut self, v: &Value, key: &str, parent: &str) {
@@ -416,7 +460,9 @@ impl Collector {
             _ => {}
         }
     }
+}
 
+impl Collector {
     fn walk(&mut self, v: &Value, key: &str, parent: &str) {
         match v {
             Value::Obj(kv) => {
@@ -588,7 +634,9 @@ impl Collector {
             }
         }
     }
+}
 
+impl Collector {
     /// A blob's bytes, decoded as `Redactor::value` decodes them.
     fn blob(&mut self, key: &str, s: &str) {
         let b = if is_b64_key(key) {
@@ -727,10 +775,5 @@ impl Collector {
                 from = st;
             }
         }
-    }
-
-    /// The pseudonyms, and what's left as it is.
-    pub fn seal(self) -> Redactor {
-        Sealer::new(self).run()
     }
 }

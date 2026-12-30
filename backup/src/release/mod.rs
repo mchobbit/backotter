@@ -1,20 +1,20 @@
 //! `verify-release`: whether a downloaded release is a real one
-//! (docs/design/distribution.md, "Trust").  A release has a list of its
-//! files with their sizes and sums (`latest.json`, manifest.rs), signed with
-//! one of the two keys built into this program (`latest.json.minisig`,
-//! keys.rs).  The signature is checked over the list's bytes before anything
-//! in them is read.
+//! (docs/design/distribution.md, "Trust").  A release comes with a list of
+//! its files, their sizes and their sums (`latest.json`, read by
+//! manifest.rs).  The list is signed (`latest.json.minisig`) with one of the
+//! two keys built into this program (keys.rs).  The signature is checked over
+//! the list's bytes before anything in them is read.
 //!
-//! **Root copies first, then checks its own copies, and uses those.**  A
-//! file that another user owns or can write, or whose folder one can change,
-//! is refused: it could be another by the time it is used.  Copied, with
-//! `cp`: whoever has a file open can go on writing to it after a `mv` or a
-//! `chown`.
+//! **Root copies the files first, then checks its own copies, and uses
+//! those.**  A file is refused when another user owns it, can write it or can
+//! change a folder on the way to it: by the time it is used it could be
+//! another.  It must be copied, with `cp`: after a `mv` or a `chown`, whoever
+//! has the file open can still write to it.
 //!
 //! The highest release number seen is kept (`state::RELEASE_SEEN`), so that
 //! an old release can't be offered as the newest.  Known limit: a site that
 //! goes on showing the last release it knows looks like one with nothing
-//! new.  The date is shown for that.
+//! new.  The release's date is shown for that.
 
 pub mod keys;
 pub mod manifest;
@@ -28,19 +28,22 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Two at once could each keep their own number, the lower one last.
+/// Held while the number kept is read, compared and written.  Two at once
+/// could each keep their own, the lower one last.
 pub const LOCK_FILE: &str = "release.lock";
 
-/// The most that is read of the list, and of its signature.
+/// The most bytes that a list may have.
 const MANIFEST_MAX: u64 = 1 << 20;
+/// The most bytes that a list's signature may have.
 const SIGNATURE_MAX: u64 = 64 << 10;
 
-/// What the checks go by.  `this_machine`'s but in tests.
+/// What the checks go by: `this_machine`'s, except in tests.
 pub struct Here<'a> {
     /// The folder of the number kept.
     pub state: &'a Path,
+    /// The folder of `LOCK_FILE`.
     pub lock: &'a Path,
-    /// `keys::SHIPPED`'s form.
+    /// The release keys, in the form of `keys::SHIPPED`.
     pub keys: &'a str,
     /// This program's version.
     pub version: &'a str,
@@ -54,6 +57,7 @@ impl Here<'static> {
     /// Exit 3: the program was built without keys, or isn't run as root on
     /// Linux.
     pub fn this_machine() -> Result<Self, Stop> {
+        // autoreviewed: original kept
         built_in(keys::SHIPPED)?;
         if !cfg!(target_os = "linux") {
             return Err(refused("not_linux", "a release is checked on Linux only"));
@@ -73,24 +77,26 @@ impl Here<'static> {
 /// What `verify-release` was asked.
 #[derive(Debug)]
 pub struct Ask {
+    /// The release's list; its signature is beside it.
     pub manifest: PathBuf,
     pub files: Vec<PathBuf>,
-    /// An older release is taken too.
+    /// Take an older release too.
     pub older: bool,
-    /// The answer for a script.
+    /// Answer with the list, for a script.
     pub list: bool,
 }
 
-/// A release whose list has a good signature, and isn't older than what
-/// this computer has seen (or was asked for all the same).
+/// A release whose list has a good signature.  It isn't older than this
+/// program or than what this computer has seen, unless that was allowed.
+/// Only `checked` makes one.
 #[derive(Debug)]
 pub struct Checked {
     manifest: Manifest,
-    /// `main` or `spare`.
+    /// The key that signed it: `main` or `spare`.
     key: &'static str,
-    /// No number was kept.
+    /// No number was kept before.
     first: bool,
-    /// What it is older than.
+    /// What it is older than, in words; None: it isn't.
     older: Option<String>,
 }
 
@@ -102,8 +108,9 @@ fn failed(code: &'static str, text: impl Into<String>) -> Stop {
     Stop::new(Exit::Failed, code, text)
 }
 
+/// The keys in TEXT.  A mistake in it counts as no keys: a test in keys.rs
+/// keeps mistakes out of the real ones.
 fn built_in(text: &str) -> Result<keys::Keys, Stop> {
-    // (A file with a mistake in it gives none: keys.rs tests the real one.)
     keys::parse(text).ok().flatten().ok_or_else(|| {
         refused(
             "no_release_keys",

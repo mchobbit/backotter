@@ -136,6 +136,13 @@ and hostid).  Step S3 proves it, by comparing each guest's offline dump
 with a dump made on the running guest; the only differences allowed are
 the running-system fields (kernel, command line, NVRAM order).
 
+A state file that is there but can't be taken (not readable, no JSON, another
+schema) isn't "no source".  A dump in another root than init's then warns that
+its layout may be wrong in places, also on `bko-stick-backup`'s confirm screen;
+one that can't take the file's `view` (deepin's layers) is refused.  A deepin
+read without its layers has no os-release, and is refused for that.  On the
+running system no dump goes by the file, whatever is in it.
+
 ### 3. The backup
 
 Unchanged: the tree mounted at /mnt/bko-src goes through

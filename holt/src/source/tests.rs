@@ -7532,20 +7532,20 @@ fn chrooted_source_is_the_altroot_seen_from_init_never_the_running_system() {
     // State files that name no usable altroot or upper.
     for bad in [
         "{}",
-        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/\"}",
-        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"rel\"}",
-        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/mnt/../x\"}",
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"/\"}",
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"rel\"}",
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"/mnt/../x\"}",
         "not json",
     ] {
-        assert_eq!(super::state_source(bad), None, "{bad}");
+        assert!(super::state_source(bad).is_err(), "{bad}");
     }
     for up in ["/abs", "../x", "a/../b", "a//b", ""] {
         let t = format!(
-            "{{\"format\": \"bko-holt-source-state\", \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
+            "{{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
         );
         assert_eq!(
             super::state_source(&t),
-            Some((ALT.to_string(), None)),
+            Ok((ALT.to_string(), None)),
             "{up}"
         );
     }

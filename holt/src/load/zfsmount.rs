@@ -1,20 +1,26 @@
-//! `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; not in the usage,
-//! but in README.md, since the dump's `storage.backup_sources` hints name
-//! it): mounts a boot environment's dataset at DIR whatever its mountpoint
-//! property says, as `mount -F zfs` does for a legacy one only.  illumos'
-//! `mount -F zfs` refuses a dataset whose mountpoint isn't `legacy`, and
-//! `beadm mount` mounts read-write and changes the property; the refusal is
-//! in the command, not the kernel, so this calls mount(2) itself, as libzfs
-//! does.  No property is changed, and a plain `umount DIR` takes it off.
+//! `bko-holt zfs-mount [-r] DATASET DIR`: mounts a boot environment's dataset
+//! at DIR, whatever its mountpoint property says.  illumos only.  It is not in
+//! the usage, but README.md has it, as the dump's `storage.backup_sources`
+//! hints name it.
 //!
-//! `-r` mounts read-only, without devices, setuid or exec: a backup's mount
-//! (so it isn't one of main.rs's writing helpers).  Without it the mount is
-//! read-write, load's for the restore; that form refuses under
-//! `BKO_HOLT_NO_COMMIT`.  DATASET already at DIR is success (a second run);
-//! DATASET mounted elsewhere, or anything else mounted at DIR, is an error.
+//! illumos' own commands won't do.  `mount -F zfs` refuses a dataset whose
+//! mountpoint isn't `legacy`, and `beadm mount` mounts read-write and changes
+//! the property.  That refusal is the command's, not the kernel's, so this
+//! calls mount(2) itself, as libzfs does.  No property is changed, and a plain
+//! `umount DIR` takes the mount off.
 //!
-//! Exit status: 0 mounted, 1 refused or failed, 2 bad arguments or not
-//! illumos.
+//! With `-r` the mount is a backup's: read-only, without devices, setuid or
+//! exec.  Nothing is written, so it isn't one of main.rs's writing helpers.
+//! Without `-r` it is read-write, load's for the restore, and refused under
+//! `BKO_HOLT_NO_COMMIT`.
+//!
+//! DATASET already at DIR is success (a second run), but an error if the mount
+//! there says that it is the other kind (`ro` or `rw`).  One that says neither
+//! passes, and nodevices, nosetuid and noexec aren't compared.  DATASET mounted
+//! elsewhere, or anything else mounted at DIR, is an error.
+//!
+//! Exit status: 0 mounted, 1 refused or failed, 2 bad arguments, the
+//! `BKO_HOLT_NO_COMMIT` refusal, or not illumos.
 
 use super::jsonout;
 use crate::other::illumos::parse_mnttab;
@@ -23,9 +29,9 @@ use std::os::raw::c_int;
 
 const USAGE: &str = "usage: bko-holt zfs-mount [-r] DATASET DIR";
 
-/// mount(2)'s flags (illumos' sys/mount.h): read-only, and options handed
-/// over as a string.
+/// mount(2)'s flag for a read-only mount (illumos' sys/mount.h).
 pub const MS_RDONLY: c_int = 0x1;
+/// mount(2)'s flag for options handed over as a string.
 pub const MS_OPTIONSTR: c_int = 0x100;
 /// The size of mount(2)'s option buffer (`MAX_MNTOPT_STR`): the kernel
 /// writes the options it took back into it.
@@ -38,43 +44,47 @@ pub const RO_OPTIONS: &str = "ro,nodevices,nosetuid,noexec";
 pub struct Request {
     pub read_only: bool,
     pub dataset: String,
+    /// As mnttab would have it (`plain_dir`).
     pub dir: String,
 }
 
-/// DIR as mnttab would have it: absolute, not `/`, without a trailing
-/// slash, and no component that isn't a name.
-fn plain_dir(dir: &str) -> Option<String> {
-    let d = dir.trim_end_matches('/');
-    let mut parts = d.strip_prefix('/')?.split('/');
-    parts
-        .all(|c| !matches!(c, "" | "." | ".."))
-        .then(|| d.to_string())
+/// DIR as mnttab would have it, without a trailing slash; None unless it is
+/// absolute, not `/`, and each of its components is a name.
+fn plain_dir(dir: &str) -> Option<&str> {
+    let dir = dir.trim_end_matches('/');
+    let mut names = dir.strip_prefix('/')?.split('/');
+    names
+        .all(|name| !matches!(name, "" | "." | ".."))
+        .then_some(dir)
 }
 
-/// The command's arguments.
+/// The command's arguments; an error ends with the usage.
 fn parse_args(args: &[String]) -> Result<Request, String> {
-    let (read_only, rest) = match args {
-        [r, rest @ ..] if r == "-r" => (true, rest),
+    // autorewritten
+    let (read_only, operands) = match args {
+        [flag, operands @ ..] if flag == "-r" => (true, operands),
         _ => (false, args),
     };
-    let [dataset, dir] = rest else {
+    let [dataset, dir] = operands else {
         return Err(USAGE.to_string());
     };
-    if args.iter().any(|a| a.contains('\0')) {
-        return Err(format!("a NUL in an argument\n{USAGE}"));
+    let refused = |why: String| Err(format!("{why}\n{USAGE}"));
+    if operands.iter().any(|a| a.contains('\0')) {
+        return refused("a NUL in an argument".to_string());
     }
     if dataset.is_empty() || dataset.starts_with(['-', '/']) || dataset.contains('@') {
-        return Err(format!("{dataset:?} isn't a dataset's name\n{USAGE}"));
+        return refused(format!("{dataset:?} isn't a dataset's name"));
     }
-    let dir = plain_dir(dir).ok_or_else(|| {
-        format!(
-            "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{USAGE}"
-        )
-    })?;
+    let Some(dir) = plain_dir(dir) else {
+        return refused(format!(
+            "{dir:?} isn't a directory to mount on \
+             (an absolute path other than /, without . or ..)"
+        ));
+    };
     Ok(Request {
         read_only,
         dataset: dataset.clone(),
-        dir,
+        dir: dir.to_string(),
     })
 }
 

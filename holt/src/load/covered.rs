@@ -165,14 +165,16 @@ impl Builder<'_> {
 }
 
 /// What C, a command of the mount stage, mounts (a device, a ZFS dataset),
-/// with which options, and where; None: it isn't a plain mount.
+/// with which options, and where; None: it isn't a plain mount.  Of a dataset
+/// the command has neither options nor a place.
 pub(super) fn mounted(c: &Cmd) -> Option<(&str, &str, &str)> {
+    // autorewritten
     let argv: Vec<&str> = c.argv.iter().map(String::as_str).collect();
     match argv[..] {
-        ["zfs", "mount", .., ds] => Some((ds, "", "")),
-        ["mount", .., dev, at] => {
-            let opts = argv.iter().skip_while(|a| **a != "-o").nth(1);
-            Some((dev, opts.unwrap_or(&""), at))
+        ["zfs", "mount", .., dataset] => Some((dataset, "", "")),
+        ["mount", .., device, at] => {
+            let options = argv.iter().skip_while(|arg| **arg != "-o").nth(1);
+            Some((device, options.unwrap_or(&""), at))
         }
         _ => None,
     }
@@ -184,37 +186,37 @@ impl Builder<'_> {
     pub(super) fn is_made(&self, e: &Value) -> bool {
         let v = &self.layout.v;
         if e.get_str("fstype") == Some("zfs") {
-            return v
-                .arr_at(&["storage", "zfs", "tools", "datasets"])
-                .iter()
-                .any(|d| d.get_str("name") == e.get_str("source"));
+            let mut datasets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
+            return datasets.any(|d| d.get_str("name") == e.get_str("source"));
         }
-        covered::devices(v, e)
-            .into_iter()
-            .filter_map(|d| self.names.dev(d))
-            .any(|d| self.filesystems.iter().any(|(f, _, _)| *f == d))
+        let devices = covered::devices(v, e).into_iter();
+        let mut here = devices.filter_map(|d| self.names.dev(d));
+        here.any(|node| self.filesystems.iter().any(|(made, _, _)| *made == node))
     }
 
     /// Whether the format stage leaves the partition of E empty: an NTFS or
     /// exFAT, but one the target holds still.
     fn is_left_empty(&self, e: &Value) -> bool {
-        let d = e.get_str("device").unwrap_or_default();
-        self.left_empty(d).is_some()
-            && self.names.dev(d).is_some()
-            && !self.names.mapping.windows_found.iter().any(|x| x == d)
+        let device = e.get_str("device").unwrap_or_default();
+        let still_there = &self.names.mapping.windows_found;
+        self.left_empty(device).is_some()
+            && self.names.dev(device).is_some()
+            && !still_there.iter().any(|d| d == device)
     }
 
     /// Whether E is a subvolume of a btrfs that --reformat makes another
     /// type of: the new filesystem has none, and only one mount.
     fn is_folded(&self, e: &Value) -> bool {
-        let c = self.layout.content(e.get_str("device").unwrap_or_default());
-        c.is_some_and(|c| c.get_str("reformatted_from") == Some("btrfs"))
-            && covered::subvol(e).is_some_and(|sv| !sv.is_empty())
+        let device = e.get_str("device").unwrap_or_default();
+        let content = self.layout.content(device);
+        content.is_some_and(|c| c.get_str("reformatted_from") == Some("btrfs"))
+            && covered::subvol(e).is_some_and(|subvol| !subvol.is_empty())
     }
 
     /// How the filesystem of E comes back: with PART of its files, or WITH
     /// files of the backup that aren't its own.
     fn comes(&self, e: &Value, part: bool, with: bool) -> &'static str {
+        // autorewritten
         if self.is_left_empty(e) {
             "isn't made again, its partition left EMPTY"
         } else if self.is_folded(e) && !with {
@@ -222,103 +224,114 @@ impl Builder<'_> {
         } else if part {
             "is made anew with only part of the files it had"
         } else if with || covered::is_esp(&self.layout.v, e) {
+            // (The boot stage writes the boot loader into an ESP.)
             "is made anew without the files it had"
         } else {
             "is made anew, EMPTY"
         }
     }
 
-    /// Whether C, a command of the mount stage, mounts the filesystem of E
-    /// (of a btrfs, the same subvolume, or its place where --reformat left
-    /// it that one mount).
+    /// Whether C, a command of the mount stage, mounts the filesystem of E:
+    /// of a btrfs, the same subvolume, or at the subvolume's place the one
+    /// mount that --reformat left it.
     pub(super) fn mounts_it(&self, c: &Cmd, e: &Value) -> bool {
-        let Some((what, opts, at)) = mounted(c) else {
+        // autorewritten
+        let Some((what, options, at)) = mounted(c) else {
             return false;
         };
         if e.get_str("fstype") == Some("zfs") {
-            return e.get_str("source").is_some_and(|s| self.zname(s) == what);
+            let dataset = e.get_str("source");
+            return dataset.is_some_and(|name| self.zname(name) == what);
         }
-        let devs = covered::devices(&self.layout.v, e);
-        if !devs
-            .iter()
-            .any(|d| self.names.dev(d).as_deref() == Some(what))
-        {
+        let v = &self.layout.v;
+        let devices = covered::devices(v, e);
+        let is_what = |d: &&str| self.names.dev(d).as_deref() == Some(what);
+        if !devices.iter().any(is_what) {
             return false;
         }
-        let Some(sv) = covered::subvol(e) else {
-            return true;
-        };
-        if self.is_folded(e) {
-            return at.strip_prefix(&self.opts.target).map(trim) == e.get_str("target");
+        match covered::subvol(e) {
+            None => true,
+            Some(_) if self.is_folded(e) => {
+                at.strip_prefix(&self.opts.target).map(trim) == e.get_str("target")
+            }
+            Some(subvol) => covered::subvol_by(v, devices[0], options) == subvol,
         }
-        covered::subvol_by(&self.layout.v, devs[0], opts) == sv
     }
 
     /// What C, a command of the mount stage, mounts, by its name on the
-    /// source: a ZFS dataset, or a device, and of a btrfs its subvolume.
-    /// None: load can't tell that here.
+    /// source: a ZFS dataset, or a device, and of a btrfs its subvolume.  With
+    /// the source's device, where it is on one.  None: load can't tell that here.
     pub(super) fn mounts_what(&self, c: &Cmd) -> Option<(String, Option<&str>)> {
+        // autorewritten
         let v = &self.layout.v;
-        let (what, opts, _) = mounted(c)?;
-        let mut sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
-        let set = sets.find(|d| d.get_str("name").is_some_and(|n| self.zname(n) == what));
-        if let Some(name) = set.and_then(|d| d.get_str("name")) {
+        let (what, options, _) = mounted(c)?;
+        let datasets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
+        let mut datasets = datasets.filter_map(|d| d.get_str("name"));
+        if let Some(name) = datasets.find(|name| self.zname(name) == what) {
             return Some((format!("the ZFS dataset {name}"), None));
         }
-        let of = |k: &str, f: &'static str| {
-            let all = v.arr_at(&["storage", k]).iter();
-            all.filter_map(move |e| e.get_str(f))
-        };
-        let mut devs = of("fstab", "resolves_to").chain(of("mounts", "device"));
-        let d = devs.find(|d| self.names.dev(d).as_deref() == Some(what))?;
-        let name = self.lv_name(d).unwrap_or_else(|| d.to_string());
-        let content = self.layout.content(d);
+        let lines = v.arr_at(&["storage", "fstab"]).iter();
+        let entries = v.arr_at(&["storage", "mounts"]).iter();
+        let mut devices = lines
+            .filter_map(|l| l.get_str("resolves_to"))
+            .chain(entries.filter_map(|e| e.get_str("device")));
+        let device = devices.find(|d| self.names.dev(d).as_deref() == Some(what))?;
+        let name = self.lv_name(device).unwrap_or_else(|| device.to_string());
+        let content = self.layout.content(device);
         if content.and_then(|c| c.get_str("type")) == Some("btrfs") {
-            let sv = covered::subvol_by(v, d, opts);
-            if !sv.is_empty() {
-                return Some((format!("subvolume {sv} of {name}"), Some(d)));
+            let subvol = covered::subvol_by(v, device, options);
+            if !subvol.is_empty() {
+                return Some((format!("subvolume {subvol} of {name}"), Some(device)));
             }
         }
-        Some((name, Some(d)))
+        Some((name, Some(device)))
     }
 
     /// The filesystem of E as a note's subject has it: its device (an LV as
     /// VG/LV) or dataset, and what is on it.
     pub(super) fn subject(&self, e: &Value) -> (String, String) {
+        // autorewritten
         if e.get_str("fstype") == Some("zfs") {
-            let ds = e.get_str("source").unwrap_or_default();
-            return (ds.to_string(), "the ZFS dataset".into());
+            let dataset = e.get_str("source").unwrap_or_default();
+            return (dataset.to_string(), "the ZFS dataset".into());
         }
-        let dev = e.get_str("device").unwrap_or_default();
-        let c = self.layout.content(dev);
-        let of = |k: &str| c.and_then(|c| c.get_str(k));
-        let ty = of("reformatted_from").or(of("type"));
-        let ty = ty.or(e.get_str("fstype")).unwrap_or_default();
+        let device = e.get_str("device").unwrap_or_default();
+        let shown = self.lv_name(device).unwrap_or_else(|| device.to_string());
+        let content = self.layout.content(device);
+        let of = |key: &str| content.and_then(|c| c.get_str(key));
+        // What it was, whatever --reformat makes of it.
+        let fstype = of("reformatted_from").or(of("type"));
+        let fstype = fstype.or(e.get_str("fstype")).unwrap_or_default();
         let label = of("label").map(|l| format!(" \"{l}\"")).unwrap_or_default();
-        let shown = self.lv_name(dev).unwrap_or_else(|| dev.to_string());
-        let sv = covered::subvol(e).unwrap_or_default();
-        if sv.is_empty() {
-            (shown, format!("its {ty}{label}"))
-        } else {
-            (shown, format!("subvolume {sv} of its {ty}{label}"))
-        }
+        let what = match covered::subvol(e) {
+            Some(subvol) if !subvol.is_empty() => {
+                format!("subvolume {subvol} of its {fstype}{label}")
+            }
+            _ => format!("its {fstype}{label}"),
+        };
+        (shown, what)
     }
 
     /// The same, named within a sentence; by its source where that is on
     /// none of the dump's disks (a share).
     pub(super) fn named(&self, e: &Value) -> String {
-        let of = |k: &str| e.get_str(k).unwrap_or_default();
-        match self.subject(e) {
-            (ds, what) if of("fstype") == "zfs" => format!("{what} {ds}"),
-            (dev, _) if dev.is_empty() => format!("{} ({})", of("source"), of("fstype")),
-            (dev, what) => format!("{} on {dev}", what.replacen("its ", "the ", 1)),
+        // autorewritten
+        let of = |key: &str| e.get_str(key).unwrap_or_default();
+        let (shown, what) = self.subject(e);
+        if of("fstype") == "zfs" {
+            format!("{what} {shown}")
+        } else if shown.is_empty() {
+            format!("{} ({})", of("source"), of("fstype"))
+        } else {
+            format!("{} on {shown}", what.replacen("its ", "the ", 1))
         }
     }
 
-    /// What tells the filesystem that C mounts from others (`fs_of`).
+    /// What tells the filesystem of the cover C from others, as `fs_of` does
+    /// that of an entry of `storage.mounts`.
     pub(super) fn fs_over(&self, c: &Cover) -> String {
         match &c.device {
-            Some(d) if c.fstype != "zfs" => self.fs_on(d),
+            Some(device) if c.fstype != "zfs" => self.fs_on(device),
             _ => format!("{} {}", c.fstype, c.source),
         }
     }

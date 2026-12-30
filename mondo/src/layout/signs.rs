@@ -352,18 +352,21 @@ fn pvs(facts: &Facts) -> BTreeMap<String, String> {
 impl Seen<'_> {
     /// What says by itself that something is encrypted.
     fn luks(&self) -> Result<(), Refusal> {
+        // autorewritten
         let facts = self.facts;
         let no = |what: &str, how: &str| Err(luks(what, how, true));
-        if let Some(c) = facts.crypttab.here().and_then(|c| c.first()) {
-            return no(c, "it is in /etc/crypttab");
+        if let Some(name) = facts.crypttab.here().and_then(|c| c.first()) {
+            return no(name, "it is in /etc/crypttab");
         }
-        // `rd.luks=0` turns it off.
-        let off = |v: Option<&str>| matches!(v, Some("0" | "no"));
-        let word = |k: &str, v: Option<&str>| {
-            let is = k.starts_with("rd.luks") || k.starts_with("luks");
-            (is && !off(v)) || matches!(k, "cryptdevice" | "cryptopts" | "cryptkey")
+        let opens = |k: &str, v: Option<&str>| match k {
+            "cryptdevice" | "cryptopts" | "cryptkey" => true,
+            // `rd.luks=0` turns it off.
+            _ if k.starts_with("rd.luks") || k.starts_with("luks") => {
+                !matches!(v, Some("0" | "no"))
+            }
+            _ => false,
         };
-        if let Some((what, word)) = self.word(word) {
+        if let Some((what, word)) = self.word(opens) {
             return no("a disk", &format!("{word} in {what}"));
         }
         // LVM's `system.devices`, with another line that isn't understood.
@@ -374,26 +377,29 @@ impl Seen<'_> {
         if let Some(u) = self.uses.iter().find(|u| u.format.starts_with("crypto_")) {
             return no(&u.device, &u.format);
         }
-        for (_, device, place) in self.devices() {
+        let named = |device: &str| {
             let name = device.to_ascii_lowercase();
-            let named = name.contains("luks") || name.contains("crypt");
-            let mapped = self.odd(&device).is_some_and(|n| !self.of_group(n));
-            if mapped && named {
-                return no(&format!("{device} {place}"), "by its name");
-            }
+            name.contains("luks") || name.contains("crypt")
+        };
+        let stray = |device: &str| self.odd(device).is_some_and(|n| !self.of_group(n));
+        let mut devices = self.devices().into_iter();
+        if let Some((_, device, place)) = devices.find(|(_, d, _)| stray(d) && named(d)) {
+            return no(&format!("{device} {place}"), "by its name");
         }
         let mut entries = facts.lvm_devices.here().into_iter().flatten();
         if let Some(d) = entries.find(|d| d.kind == "crypt_uuid") {
             let how = "it is a crypt_uuid in /etc/lvm/devices/system.devices";
             return no(&d.device, how);
         }
-        if let Some(p) = self.unused(is_luks) {
-            return no(p, "by its partition type");
+        if let Some(part) = self.unused(is_luks) {
+            return no(part, "by its partition type");
         }
         if let Some(m) = self.module(&["luks", "luks2", "cryptodisk"]) {
             return no("a disk", &format!("grub.cfg loads GRUB's module {m}"));
         }
-        if let Some((file, line)) = self.grub_opens().filter(|_| !self.none_encrypted()) {
+        if !self.none_encrypted()
+            && let Some((file, line)) = self.grub_opens()
+        {
             let how = format!(
                 "{line} in {}, and the backup has neither /etc/crypttab nor the log's lists of \
                  mounts and disks, which would say that nothing was",
@@ -409,28 +415,30 @@ impl Seen<'_> {
         Ok(())
     }
 
+    /// ZFS, and a btrfs that only GRUB tells of.
     fn file_systems(&self) -> Result<(), Refusal> {
-        let on = |what: &str, fs: &str| Err(bad_format(what, fs));
-        let zfs_root = |k: &str, v: Option<&str>| {
+        // autorewritten
+        let zfs = |what: &str| Err(bad_format(what, "zfs"));
+        let root = |k: &str, v: Option<&str>| {
             k == "root" && v.is_some_and(|v| v.to_ascii_lowercase().starts_with("zfs"))
         };
-        if self.word(zfs_root).is_some() {
-            return on("/", "zfs");
+        if self.word(root).is_some() {
+            return zfs("/");
         }
         if self.facts.names.kept.contains_key("etc/zfs/zpool.cache") {
-            return on("a pool (/etc/zfs/zpool.cache is there)", "zfs");
+            return zfs("a pool (/etc/zfs/zpool.cache is there)");
         }
         // A pool is no device, so what is below its mount point counts as files of
         // the file system above.
         if let Some(u) = self.uses.iter().find(|u| u.format == "zfs") {
-            return on(&show(u.mount.as_bytes()), "zfs");
+            return zfs(&show(u.mount.as_bytes()));
         }
         if let Some(m) = self.module(&["zfs"]) {
-            return on(&format!("/boot (grub.cfg loads {m})"), "zfs");
+            return zfs(&format!("/boot (grub.cfg loads {m})"));
         }
         // GRUB reads one that no record has.
         let known = self.uses.iter().any(|u| u.format == btrfs::KIND);
-        if let Some(m) = self.module(&[btrfs::KIND]).filter(|_| !known) {
+        if !known && let Some(m) = self.module(&[btrfs::KIND]) {
             return Err(Refusal::new(
                 btrfs::KIND,
                 format!(
@@ -439,14 +447,15 @@ impl Seen<'_> {
                 ),
             ));
         }
-        let zfs = |k: &PartKind| matches!(k, PartKind::Gpt(n) if n.contains("ZFS"));
-        if let Some(p) = self.unused(zfs) {
-            return on(&format!("{p} (by its partition type)"), "zfs");
+        let kind = |k: &PartKind| matches!(k, PartKind::Gpt(n) if n.contains("ZFS"));
+        if let Some(part) = self.unused(kind) {
+            return zfs(&format!("{part} (by its partition type)"));
         }
         Ok(())
     }
 
     fn md(&self) -> Result<(), Refusal> {
+        // autorewritten
         let facts = self.facts;
         let no = |what: &str| {
             Err(Refusal::new(
@@ -458,25 +467,22 @@ impl Seen<'_> {
             ))
         };
         let arrays = [&facts.raidtab, &facts.mdadm, &facts.mdstat];
-        let mut arrays = arrays.into_iter().filter_map(Found::here);
-        if let Some(a) = arrays.find_map(|a| a.first()) {
-            return no(a);
+        let mut arrays = arrays.into_iter().filter_map(Found::here).flatten();
+        if let Some(array) = arrays.next() {
+            return no(array);
         }
         let lvs = volumes::known(facts);
         let named = |d: &str| d.starts_with("/dev/md") && !volume(&lvs, d);
-        let md = |u: &&Use| u.format == "raid" || named(&u.device);
-        if let Some(u) = self.uses.iter().find(md) {
+        let mut uses = self.uses.iter();
+        if let Some(u) = uses.find(|u| u.format == "raid" || named(&u.device)) {
             return no(&u.device);
         }
-        let rows = facts.mountlist.here().into_iter().flatten();
-        if let Some(r) = rows
-            .into_iter()
-            .find(|r: &&MountRow| r.size == RowSize::Raid)
-        {
+        let array = |r: &&MountRow| r.size == RowSize::Raid;
+        if let Some(r) = facts.mountlist.here().into_iter().flatten().find(array) {
             return no(&r.device);
         }
-        if let Some((_, d, _)) = self.devices().iter().find(|(_, d, _)| named(d)) {
-            return no(d);
+        if let Some((_, device, _)) = self.devices().iter().find(|(_, d, _)| named(d)) {
+            return no(device);
         }
         let mut kernel = facts.partitions.here().into_iter().flatten();
         if let Some((n, _)) = kernel.find(|(n, _)| n.starts_with("md")) {
@@ -492,27 +498,22 @@ impl Seen<'_> {
             PartKind::Mbr(t) => *t == 0xfd,
             PartKind::Gpt(n) => n == "Linux RAID",
         };
-        if let Some(p) = self.unused(raid) {
-            return no(&format!("{p}, by its partition type,"));
+        if let Some(part) = self.unused(raid) {
+            return no(&format!("{part}, by its partition type,"));
         }
         Ok(())
     }
 
     /// Multipath, and the RAID of a BIOS.
     fn mapped(&self) -> Result<(), Refusal> {
-        let uses = self.uses.iter().map(|u| u.device.clone());
-        for device in uses.chain(self.pvs.keys().cloned()) {
-            let Some(name) = mapped(&device) else {
-                continue;
-            };
-            let (code, what) = if self.volumes.contains(name) {
-                continue;
-            } else if multipath(name) {
-                ("multipath", "multipath")
-            } else if dmraid(name) {
-                ("dmraid", "the RAID of a BIOS (dmraid)")
-            } else {
-                continue;
+        // autorewritten
+        let uses = self.uses.iter().map(|u| &u.device);
+        for device in uses.chain(self.pvs.keys()) {
+            let (code, what) = match mapped(device) {
+                Some(name) if self.volumes.contains(name) => continue,
+                Some(name) if multipath(name) => ("multipath", "multipath"),
+                Some(name) if dmraid(name) => ("dmraid", "the RAID of a BIOS (dmraid)"),
+                _ => continue,
             };
             return Err(Refusal::new(
                 code,
@@ -528,18 +529,22 @@ impl Seen<'_> {
     /// A device of device-mapper's that is none of the above and no volume of
     /// LVM's.  Encryption is what is left.
     fn unknown(&self) -> Result<(), Refusal> {
+        // autorewritten
         for (weight, device, place) in self.devices() {
-            let mapped = self.odd(&device).is_some_and(|name| match weight {
-                Weight::Own => true,
-                Weight::There => !self.of_group(name) && !harmless(name),
+            let unexplained = match (self.odd(&device), weight) {
+                (Some(_), Weight::Own) => true,
+                (Some(name), Weight::There) => !self.of_group(name) && !harmless(name),
                 // Any name with a `-` can be a volume that is gone.
-                Weight::Old => volumes::undo(name).is_none() && !harmless(name),
-            });
-            // By number it can be a volume, if there are any; but a physical
-            // one isn't on another.
-            let number = device.starts_with("/dev/dm-") && weight == Weight::Own;
-            let volume = !self.volumes.is_empty() && !self.pvs.contains_key(&device);
-            if mapped || number && !volume {
+                (Some(name), Weight::Old) => volumes::undo(name).is_none() && !harmless(name),
+                // By number it can be a volume, if there are any; but a physical
+                // one isn't on another.
+                (None, Weight::Own) => {
+                    device.starts_with("/dev/dm-")
+                        && (self.volumes.is_empty() || self.pvs.contains_key(&device))
+                }
+                (None, Weight::There | Weight::Old) => false,
+            };
+            if unexplained {
                 let how = "it is a mapped device, but no LVM volume";
                 return Err(luks(&format!("{device} {place}"), how, false));
             }
@@ -551,41 +556,46 @@ impl Seen<'_> {
     /// names every one of them but LVM's private ones: with its list `unknown`
     /// has seen them all, and to count would refuse a thin pool or a snapshot.
     fn numbered(&self) -> Result<(), Refusal> {
+        // autorewritten
         let facts = self.facts;
         if facts.fdisk.here().is_some() {
             return Ok(());
         }
-        let name = |n: &str| n.starts_with("dm-").then(|| n.to_string());
-        let rows = facts.partitions.here().into_iter().flatten();
-        let rows: Vec<String> = rows.filter_map(|(n, _)| name(n)).collect();
-        let mut swaps = facts.swaps.here().into_iter().flatten();
-        let swap = swaps.find_map(|s| name(s.path.strip_prefix("/dev/")?));
+        let by_number = |name: &&str| name.starts_with("dm-");
+        let kernel = facts.partitions.here().into_iter().flatten();
+        let kernel: Vec<&str> = kernel.map(|(n, _)| n.as_str()).filter(by_number).collect();
         // Thin volumes and snapshots have more devices than names, and are
         // refused as such.
         let mut files = facts.lvm_backups.values().filter_map(Found::here);
         let odd = files.any(|t| !t.odd.is_empty());
-        let apart = self.apart().count();
-        let more = rows.len() > self.volumes.len() + apart && !odd;
-        let found = rows.last().filter(|_| more).cloned();
-        let found = found.or(swap.filter(|_| self.volumes.is_empty()));
-        found.map_or(Ok(()), |n| {
+        let more = !odd && kernel.len() > self.volumes.len() + self.apart().count();
+        let swaps = facts.swaps.here().into_iter().flatten();
+        let mut swaps = swaps.filter_map(|s| s.path.strip_prefix("/dev/"));
+        let found = if more {
+            kernel.last().copied()
+        } else if self.volumes.is_empty() {
+            swaps.find(by_number)
+        } else {
+            None
+        };
+        found.map_or(Ok(()), |name| {
             let how = "the log has more mapped devices than there are LVM volumes";
-            Err(luks(&format!("/dev/{n}"), how, false))
+            Err(luks(&format!("/dev/{name}"), how, false))
         })
     }
 }
 
 /// SURE: it says so; else nothing else explains it.
 fn luks(what: &str, how: &str, sure: bool) -> Refusal {
-    let is = if sure {
-        "is encrypted"
-    } else {
-        "is most likely encrypted"
-    };
+    // autorewritten
+    let most_likely = if sure { "" } else { "most likely " };
     let (what, how) = (show(what.as_bytes()), show(how.as_bytes()));
     Refusal::new(
         "luks",
-        format!("{what} {is} ({how}).  The backup doesn't hold what is needed to make that again"),
+        format!(
+            "{what} is {most_likely}encrypted ({how}).  The backup doesn't hold what is needed to \
+             make that again"
+        ),
     )
 }
 

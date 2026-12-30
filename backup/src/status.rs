@@ -1072,8 +1072,7 @@ mod tests {
             };
             let take = || lock::take(&locks, lock::LOCK_FILE).unwrap();
             let held = take().unwrap();
-            // One look at /proc/locks, the whole system's, can miss it.
-            assert!(lock::soon(|| now().is_some()));
+            assert!(now().is_some());
             drop(held);
             assert!(lock::soon(|| now().is_none()));
             assert!(lock::soon(|| take().is_some()));

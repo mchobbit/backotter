@@ -1,7 +1,7 @@
 //! A BSD disklabel as NetBSD's and OpenBSD's disklabel(8) prints it (and
 //! takes it back with -R), and the mount(8) output of those systems.
 
-// A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
+// This reads what a disk's label says: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
@@ -21,7 +21,9 @@ pub struct LabelPart {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Label {
+    /// 0 if the text has no such line, 512 if the line has no plain number.
     pub bytes_per_sector: u64,
+    /// 0 if the text has no plain number for it.
     pub total_sectors: u64,
     /// OpenBSD's disklabel UID.
     pub duid: Option<String>,
@@ -31,48 +33,44 @@ pub struct Label {
 /// `disklabel DISK`'s text.  Sizes and offsets are in sectors (OpenBSD may
 /// print them with a unit when asked; this reads the plain form).
 pub fn parse(text: &str) -> Label {
-    let mut l = Label::default();
+    // autorewritten
+    let mut label = Label::default();
     let mut in_parts = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("bytes/sector:") {
-            l.bytes_per_sector = v.trim().parse().unwrap_or(512);
-        } else if let Some(v) = t.strip_prefix("total sectors:") {
-            l.total_sectors = v.trim().parse().unwrap_or(0);
-        } else if let Some(v) = t.strip_prefix("duid:") {
-            let v = v.trim();
-            if !v.is_empty() && v.bytes().any(|c| c != b'0') {
-                l.duid = Some(v.to_string());
+    for line in text.lines().map(str::trim) {
+        if let Some(bytes) = line.strip_prefix("bytes/sector:") {
+            label.bytes_per_sector = bytes.trim().parse().unwrap_or(512);
+        } else if let Some(sectors) = line.strip_prefix("total sectors:") {
+            label.total_sectors = sectors.trim().parse().unwrap_or(0);
+        } else if let Some(duid) = line.strip_prefix("duid:") {
+            // All zeros, or nothing, stands for no DUID.
+            let duid = duid.trim();
+            if duid.bytes().any(|b| b != b'0') {
+                label.duid = Some(duid.to_string());
             }
-        } else if t.ends_with("partitions:") {
+        } else if line.ends_with("partitions:") {
             in_parts = true;
         } else if in_parts {
-            let Some((letter, rest)) = t.split_once(':') else {
-                continue;
-            };
-            let mut chars = letter.chars();
-            let (Some(c), None) = (chars.next(), chars.next()) else {
-                continue;
-            };
-            if !c.is_ascii_lowercase() {
-                continue;
-            }
-            let f: Vec<&str> = rest.split_whitespace().collect();
-            if f.len() < 3 {
-                continue;
-            }
-            let (Ok(size), Ok(offset)) = (f[0].parse::<u64>(), f[1].parse::<u64>()) else {
-                continue;
-            };
-            l.parts.push(LabelPart {
-                letter: c,
-                size,
-                offset,
-                fstype: f[2].to_string(),
-            });
+            label.parts.extend(partition(line));
         }
     }
-    l
+    label
+}
+
+/// The partition on LINE, "a:  29360064  64  4.2BSD  2048 16384 12960 # /";
+/// None for any other line, such as the columns' heading, and for a size or
+/// offset that is no plain number ("14.0G").
+fn partition(line: &str) -> Option<LabelPart> {
+    // autorewritten
+    let (name, rest) = line.split_once(':')?;
+    // A `char` parses from a single character only.
+    let letter = name.parse::<char>().ok().filter(char::is_ascii_lowercase)?;
+    let mut fields = rest.split_whitespace();
+    Some(LabelPart {
+        letter,
+        size: fields.next()?.parse().ok()?,
+        offset: fields.next()?.parse().ok()?,
+        fstype: fields.next()?.to_string(),
+    })
 }
 
 /// A mount(8) line of NetBSD or OpenBSD: "SPEC on MP type FS (opts)",

@@ -1,7 +1,7 @@
-//! OpenRC's dmcrypt service (sys-fs/cryptsetup's `/etc/init.d/dmcrypt`,
+//! `OpenRC`'s dmcrypt service (sys-fs/cryptsetup's `/etc/init.d/dmcrypt`,
 //! Gentoo's and Alpine's): the volumes /etc/conf.d/dmcrypt opens after the
 //! initramfs, as the dump read them (`storage.dmcrypt`,
-//! docs/design/gentoo-finish.md GF6a).
+//! docs/design/gentoo-finish.md `GF6a`).
 //!
 //! The format and boot stages already treat each entry as a crypttab line
 //! (`Layout::crypttab_entry`): its container is made with a temporary key
@@ -16,15 +16,28 @@
 use super::commands::{Builder, restorable_key_file};
 use crate::json::Value;
 
-fn st(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
 /// Whether PREFIX is P or a directory above it.
 fn under(p: &str, prefix: &str) -> bool {
     prefix == "/"
-        || p == prefix
-        || p.strip_prefix(prefix).is_some_and(|r| r.starts_with('/'))
+        || p.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl Builder<'_> {
+    /// Whether the file P is in the backup: the mount it's on (the
+    /// longest mount point above it) is a backup source; with no mount
+    /// recorded above it, a backup source is above it.
+    fn in_backup(&self, p: &str) -> bool {
+        // autorewritten
+        let storage = |list| self.layout.arr(&["storage", list]).iter();
+        let mut sources = storage("backup_sources").filter_map(|b| b.get_str("path"));
+        let mounts = storage("mounts").filter_map(|m| m.get_str("target"));
+        let above = mounts.filter(|at| under(p, at));
+        match above.max_by_key(|at| at.len()) {
+            Some(mount) => sources.any(|s| s == mount),
+            None => sources.any(|s| under(p, s)),
+        }
+    }
 }
 
 /// Whether E is a `swap=` entry, on which dmcrypt runs mkswap at every start.
@@ -164,31 +177,6 @@ impl Builder<'_> {
             ));
         }
         Ok(())
-    }
-}
-
-impl Builder<'_> {
-    /// Whether the file P is in the backup: the mount it's on (the
-    /// longest mount point above it) is a backup source; with no mounts
-    /// recorded, a backup source above it.
-    fn in_backup(&self, p: &str) -> bool {
-        let sources: Vec<String> = self
-            .layout
-            .arr(&["storage", "backup_sources"])
-            .iter()
-            .filter_map(|b| st(b, "path"))
-            .collect();
-        let on = self
-            .layout
-            .arr(&["storage", "mounts"])
-            .iter()
-            .filter_map(|m| st(m, "target"))
-            .filter(|t| under(p, t))
-            .max_by_key(String::len);
-        match on {
-            Some(t) => sources.contains(&t),
-            None => sources.iter().any(|s| under(p, s)),
-        }
     }
 }
 

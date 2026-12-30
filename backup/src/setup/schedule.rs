@@ -121,12 +121,14 @@ WantedBy=timers.target
     .to_string()
 }
 
-/// The cron file: daily at MINUTE past HOUR (chosen at random by setup,
-/// as the timer's delay spreads runs), as root (`USER_FIELD`: the line
-/// names it, as cronie's and Debian's cron read /etc/cron.d; dcron's
-/// lines have no user field and set no variables), its output to LOGGER
-/// (`logger -t bko-backup`, the journal's or syslog's) when there is one,
-/// else nowhere (the run keeps its own log either way).
+/// The cron file: EXE run daily at MINUTE past HOUR, as root.
+///
+/// With `USER_FIELD` the line names root, as cronie, Debian's cron and Vixie's
+/// want it in /etc/cron.d.  Without, it is for dcron, whose lines there have
+/// no such field, and which knows no lines that set variables.
+///
+/// The output goes to LOGGER (a path; it writes to the journal or syslog), or
+/// nowhere when there is none: the run keeps a log of its own either way.
 pub fn cron_file(
     exe: &str,
     minute: u32,
@@ -134,17 +136,19 @@ pub fn cron_file(
     user_field: bool,
     logger: Option<&str>,
 ) -> String {
-    let out = logger.map_or_else(
-        || ">/dev/null 2>&1".to_string(),
-        |l| format!("2>&1 | {l} -t bko-backup"),
-    );
+    // autorewritten
+    let out = match logger {
+        Some(logger) => format!("2>&1 | {logger} -t bko-backup"),
+        None => ">/dev/null 2>&1".to_string(),
+    };
     let mut s = String::from(
         "# Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).\n",
     );
+    // `schedule_texts` in testvm/test2/tests/test_backup_package_scripts.py finds both lines in
+    // the source, by their `writeln!`: the one with the user comes first.
     if user_field {
-        s.push_str(
-            "SHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n",
-        );
+        s.push_str("SHELL=/bin/sh\n");
+        s.push_str("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n");
         let _ = writeln!(s, "{minute} {hour} * * * root {exe} run {out}");
     } else {
         let _ = writeln!(s, "{minute} {hour} * * * {exe} run {out}");
@@ -152,14 +156,21 @@ pub fn cron_file(
     s
 }
 
-/// The minute and hour of the cron file TEXT's line, as `cron_file`
-/// writes it (with a user field or without).
+/// The minute and the hour, as written, of the line that starts the run in
+/// TEXT, a file that `cron_file` made: its line's first two fields, with a
+/// user field or without.
 pub fn cron_line_time(text: &str) -> Option<(String, String)> {
     let line = text
         .lines()
         .find(|l| !l.starts_with('#') && l.contains(" run ") && l.contains("bko-backup"))?;
-    let mut words = line.split_whitespace();
-    Some((words.next()?.to_string(), words.next()?.to_string()))
+    let mut fields = line.split_whitespace().map(str::to_string);
+    Some((fields.next()?, fields.next()?))
+}
+
+/// The minute and the hour for a cron file, from SEED (random bytes): any time
+/// of the day, to spread the runs of many machines, as the timer's delay does.
+pub fn cron_time(seed: u32) -> (u32, u32) {
+    (seed % 60, (seed / 60) % 24)
 }
 
 /// Whether PROGRAM (a cron daemon's file) is dcron's crond, whose
@@ -168,12 +179,6 @@ pub fn cron_line_time(text: &str) -> Option<(String, String)> {
 pub fn is_dcron(program: &[u8]) -> bool {
     let has = |n: &[u8]| program.windows(n.len()).any(|w| w == n);
     has(b"dillon's cron daemon") || has(b"cron.update")
-}
-
-/// The time of day a cron file's line runs at, from SEED (random bytes):
-/// a minute and an hour.
-pub fn cron_time(seed: u32) -> (u32, u32) {
-    (seed % 60, (seed / 60) % 24)
 }
 
 /// The cron daemon that reads `/etc/cron.d`, among PROCS (each process's

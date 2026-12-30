@@ -361,6 +361,7 @@ fn report_hint() -> String {
 }
 
 fn dump(args: &[String]) -> ExitCode {
+    // autorewritten
     // dump writes JSON already: --json is refused, as a document; beside
     // --help, the help, which is for people.
     if let Some(flag) = jsonout::find_json_flag(args, DUMP_VALUE_FLAGS) {
@@ -378,6 +379,10 @@ fn dump(args: &[String]) -> ExitCode {
         eprintln!("{line}");
         return ExitCode::from(2);
     }
+    let misused = |why: &str| {
+        eprintln!("bko-holt dump: {why}\n\n{DUMP_USAGE}");
+        ExitCode::from(2)
+    };
     // cryptsetup's children hold keys, and a LUKS header's copy is in memory
     // (lukscopy.rs).
     bko_holt::sys::no_core_dumps();
@@ -395,25 +400,19 @@ fn dump(args: &[String]) -> ExitCode {
             "--keyboard-desktop" => keyboard_desktop = true,
             "--disk" => match args.next() {
                 Some(d) => disks.push(d.clone()),
-                None => {
-                    eprintln!("bko-holt dump: --disk needs a device\n\n{DUMP_USAGE}");
-                    return ExitCode::from(2);
-                }
+                None => return misused("--disk needs a device"),
             },
-            "--only-disk" | "--exclude-disk" => match args.next() {
-                Some(d) if a == "--only-disk" => only.push(d.clone()),
+            "--only-disk" => match args.next() {
+                Some(d) => only.push(d.clone()),
+                None => return misused("--only-disk needs a disk"),
+            },
+            "--exclude-disk" => match args.next() {
                 Some(d) => exclude.push(d.clone()),
-                None => {
-                    eprintln!("bko-holt dump: {a} needs a disk\n\n{DUMP_USAGE}");
-                    return ExitCode::from(2);
-                }
+                None => return misused("--exclude-disk needs a disk"),
             },
             "--keep-luks-header" => match args.next() {
                 Some(d) => luks.keep.push(d.clone()),
-                None => {
-                    eprintln!("bko-holt dump: --keep-luks-header needs a device\n\n{DUMP_USAGE}");
-                    return ExitCode::from(2);
-                }
+                None => return misused("--keep-luks-header needs a device"),
             },
             "--luks-header-dir" => match args.next() {
                 Some(d) if d.starts_with('/') => luks.dir = Some(d.clone()),
@@ -435,13 +434,10 @@ fn dump(args: &[String]) -> ExitCode {
                 print!("{DUMP_USAGE}");
                 return ExitCode::SUCCESS;
             }
-            other => {
-                eprintln!("bko-holt dump: unknown argument {other:?}\n\n{DUMP_USAGE}");
-                return ExitCode::from(2);
-            }
+            other => return misused(&format!("unknown argument {other:?}")),
         }
     }
-    let req = bko_holt::DumpRequest {
+    write_layout(&bko_holt::DumpRequest {
         no_sizes: false,
         compact,
         sysroot,
@@ -450,37 +446,20 @@ fn dump(args: &[String]) -> ExitCode {
         exclude,
         luks,
         keyboard_desktop,
-    };
-    // The whole dump but the parsing above and the write below
-    // (bko_holt::dump_layout, which bko-backup runs in-process too).
+    })
+}
+
+/// The whole dump but its arguments: the layout REQ asks for
+/// (`bko_holt::dump_layout`, which bko-backup runs in-process too) on
+/// standard output, and what there is to say on standard error.
+fn write_layout(req: &bko_holt::DumpRequest) -> ExitCode {
+    // autorewritten
     let mut warned = Vec::new();
-    let result = bko_holt::dump_layout_warned(&req, &mut warned);
-    // Also in the layout's "warnings": a person who runs dump sees them here,
-    // and a refused dump has no layout.
-    let warnings = || {
-        for w in &warned {
-            let w: String = bko_holt::redact::scrub_recovery_keys(w)
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            // The layout is written: a closed standard error is no failure.
-            let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {w}");
-        }
-    };
-    let text = match result {
-        Ok(t) => t,
+    let text = match bko_holt::dump_layout_warned(req, &mut warned) {
+        Ok(text) => text,
         Err(e) => {
-            warnings();
-            bko_holt::sys::end_if_stopped(&format!("bko-holt dump: {}", e.message));
-            if e.usage {
-                eprintln!("bko-holt dump: {}\n\n{DUMP_USAGE}", e.message);
-            } else {
-                eprintln!("bko-holt dump: {}", e.message);
-            }
-            if e.report_hint {
-                eprint!("{}", report_hint());
-            }
-            return ExitCode::from(e.code);
+            print_warnings(&warned);
+            return refused(&e);
         }
     };
     let mut out = std::io::stdout().lock();
@@ -488,6 +467,33 @@ fn dump(args: &[String]) -> ExitCode {
         print::keep(e); // told by main
         return ExitCode::from(1);
     }
-    warnings();
+    print_warnings(&warned);
     ExitCode::SUCCESS
+}
+
+/// What the dump warned of, on standard error.  Also in the layout's
+/// "warnings": a person who runs dump sees them here, and a refused dump has
+/// no layout.
+fn print_warnings(warned: &[String]) {
+    for w in warned {
+        let w = bko_holt::redact::scrub_recovery_keys(w).replace(char::is_control, " ");
+        // The layout is written: a closed standard error is no failure.
+        let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {w}");
+    }
+}
+
+/// Why there is no layout; or the end by the signal that stopped the dump.
+fn refused(e: &bko_holt::DumpError) -> ExitCode {
+    // autorewritten
+    let line = format!("bko-holt dump: {}", e.message);
+    bko_holt::sys::end_if_stopped(&line);
+    if e.usage {
+        eprintln!("{line}\n\n{DUMP_USAGE}");
+    } else {
+        eprintln!("{line}");
+    }
+    if e.report_hint {
+        eprint!("{}", report_hint());
+    }
+    ExitCode::from(e.code)
 }

@@ -152,18 +152,29 @@ mod tests {
     #[test]
     fn a_version_starts_with_two_numbers() {
         for (text, want) in [
-            ("6.18.60-1-lts", Some((6, 18))),
+            ("6.18.0-rc1", Some((6, 18))),
             ("5-10", Some((5, 10))),
-            ("4294967295.0x", Some((u32::MAX, 0))),
+            ("1:6.1", Some((1, 6))),
+            ("0.4294967295", Some((0, u32::MAX))),
+            ("4294967295.0a", Some((u32::MAX, 0))),
+            // 99 digits. A 0 before a number does not make it octal.
+            (&format!("{:099}.010", 6), Some((6, 10))),
+            // An Arabic 3 is no digit here.
+            ("6.1٣", Some((6, 1))),
+            // Its low byte is an ASCII 1.
+            ("6.1\u{131}", Some((6, 1))),
+            ("6\u{0}1", Some((6, 1))),
+            ("6.1\n5.4", Some((6, 1))),
             ("4294967296.0", None),
             ("6.4294967296", None),
-            ("6.1²", Some((6, 1))),
-            ("6..1", None),
-            ("6", None),
+            ("6.+1", None),
+            ("+6.1", None),
             ("v6.1", None),
             (" 6.1", None),
+            ("6", None),
+            ("", None),
         ] {
-            assert_eq!(kernel_version(text), want, "{text}");
+            assert_eq!(kernel_version(text), want, "{text:?}");
         }
     }
 }

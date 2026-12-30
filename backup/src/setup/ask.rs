@@ -22,16 +22,18 @@ impl Pw {
     /// # Errors
     ///
     /// It is empty or holds a line break (rustic-bko reads the password
-    /// file's first line).
+    /// file's first line) or a NUL.
     pub fn new(s: String) -> Result<Self, String> {
-        let p = Pw(s);
-        if p.0.is_empty() {
+        // autorewritten
+        // A Pw before it is judged: a refused one is wiped too.
+        let pw = Pw(s);
+        if pw.0.is_empty() {
             return Err("an empty password".into());
         }
-        if p.0.contains(['\n', '\r', '\0']) {
+        if pw.0.contains(['\n', '\r', '\0']) {
             return Err("a password with a line break in it".into());
         }
-        Ok(p)
+        Ok(pw)
     }
 
     pub fn as_str(&self) -> &str {
@@ -58,7 +60,7 @@ pub struct TargetOffer {
     pub uuid: String,
 }
 
-/// Setup's questions.
+/// Setup's questions, by its steps (docs/design/bko-backup.md).
 pub trait Ask {
     /// Whether a person answers (a wrong answer is asked again; from a
     /// file it stops setup).
@@ -67,35 +69,37 @@ pub trait Ask {
     fn show(&mut self, line: &str);
     /// The bundle's folder, when the answers name one.
     fn bundle(&mut self) -> Option<PathBuf>;
-    /// Setup step 3, for an internal disk the system doesn't need.
-    /// EARLIER: config.json leaves its file systems out.
+    /// Step 3: whether D, an internal disk the system doesn't need, is
+    /// recorded or its file systems left out.  EARLIER: config.json leaves
+    /// them out.
     ///
     /// # Errors
     ///
     /// No answer for it.
     fn disk(&mut self, d: &Disk, earlier: bool) -> Result<Choice, Stop>;
-    /// Setup step 3: whether ITEM, on a recorded disk and in no backup, is
-    /// left out.  EARLIER: config.json leaves it out.
+    /// Step 3: whether ITEM, on a recorded disk and in no backup, is left
+    /// out.  EARLIER: config.json leaves it out.
     ///
     /// # Errors
     ///
     /// No answer.
     fn leave_out(&mut self, item: &Item, earlier: bool) -> Result<bool, Stop>;
-    /// After every `disk` and `leave_out`: an answer that named nothing
-    /// setup listed, or two disks.
+    /// Step 3, after every `disk` and `leave_out`: whether each answer
+    /// named something setup listed, and no more than one disk.
     ///
     /// # Errors
     ///
-    /// Such an answer.
+    /// One named nothing setup listed, or two disks.
     fn disks_done(&mut self, disks: &[Disk]) -> Result<(), Stop>;
-    /// Step 4.  SUGGEST: a REST path to suggest (`/<install-id>`).
+    /// Step 4: where the backups go.  SUGGEST: a REST path to suggest
+    /// (`/<install-id>`).
     ///
     /// # Errors
     ///
     /// No answer.
     fn target(&mut self, offers: &[TargetOffer], suggest: &str) -> Result<TargetAnswer, Stop>;
-    /// Step 4, a REST server's login: the password of the user SHOWN, the
-    /// URL without it, names.
+    /// Step 4, a REST server's login: the password of the user whom SHOWN,
+    /// the URL without the password, names.
     ///
     /// # Errors
     ///
@@ -126,20 +130,20 @@ pub trait Ask {
     ///
     /// No answer, or no more tries.
     fn password(&mut self, attempt: u32) -> Result<Pw, Stop>;
-    /// Whether the existing repository SHOWN, with no backup yet, is this
-    /// machine's own.
+    /// Step 5: whether the existing repository SHOWN, with no backup yet,
+    /// is this machine's own.
     ///
     /// # Errors
     ///
     /// No answer.
     fn adopt_empty(&mut self, shown: &str) -> Result<bool, Stop>;
-    /// Step 6.
+    /// Step 6: the keyboard the password was typed on.
     ///
     /// # Errors
     ///
     /// No answer.
     fn keyboard(&mut self, offers: &[KeyboardOffer]) -> Result<Keyboard, Stop>;
-    /// Step 7 (None: no hint).
+    /// Step 7: the password hint (None: no hint).
     ///
     /// # Errors
     ///
@@ -152,8 +156,9 @@ pub trait Ask {
     ///
     /// No answer.
     fn recovery(&mut self, has_one: bool) -> Result<bool, Stop>;
-    /// Where the words are written, when they go to a file (an answers
-    /// file's `recovery_words_file`), for setup to check before it is.
+    /// Where `words` writes the words, when they go to a file (an answers
+    /// file's `recovery_words_file`), for setup to check before it is
+    /// written.
     fn words_file(&self) -> Option<PathBuf> {
         None
     }
@@ -189,7 +194,7 @@ pub trait Ask {
     ///
     /// No answer.
     fn hooks(&mut self, kept: &[Hook], offers: &[Offer]) -> Result<Vec<Hook>, Stop>;
-    /// Step 11: a first run now.
+    /// Step 11: whether to make a first run now.
     ///
     /// # Errors
     ///

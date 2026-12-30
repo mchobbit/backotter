@@ -1,20 +1,31 @@
-//! What load keeps in `RUN_DIR` of a restored tree for the boot stage to put
-//! back (`groups`), and whose it is (`kept.for`, layload.md, "The marks").
-//! There is one place for it, and several restores may be made in a session,
-//! so a boot stage must neither put back another's nor lose its own:
+//! Whose the files are that load keeps in `RUN_DIR` for the boot stage to put
+//! back (`groups`), and when they go (layload.md, "The marks").
 //!
-//! - It is a restore's: of a layout, onto disks, which are told by their size,
-//!   serial number and WWID, for a disk that came loose is back under another
-//!   name.  Where a disk has neither, or another one has the same, its name
-//!   counts too, and one under another name may or may not be the same.
-//! - It goes only when the tree it is of has gone, or another restore needs
-//!   the place: once a partition or format stage has made that one's disks
-//!   anew, or a restore stage's copy has ended, never as they begin, for one
-//!   that fails first has changed nothing.  Until a partition or format stage
-//!   ends, the mark says that it began (`Mark::since`): where it was killed or
+//! There is one place for them, and several restores may be made in a
+//! session.  A boot stage must neither put back another restore's files nor
+//! lose its own, so a mark beside them, `kept.for` (`Mark`), says whose they
+//! are.
+//!
+//! - Whose: a restore is a layout put onto disks (`Restore`).  A disk is told
+//!   by its size, serial number and WWID, not by its name: one that came loose
+//!   is back under another.  Only where it has neither number, or another disk
+//!   has the same, does its name count too, and under another name it may or
+//!   may not be the same one (`Same::Maybe`).
+//! - When they go, but for what a boot stage has put back: once their tree has
+//!   gone, or another restore needs the place.  That is after a partition or
+//!   format stage has made their tree's disks anew (`made_anew`), after a
+//!   restore stage's copy has ended, their own restore's too, or as another
+//!   restore's boot stage begins (`take`).  Never as a partition, format or
+//!   restore stage begins: one that fails first has changed nothing.  The
+//!   atimes also go as their own restore's boot stage begins, where the tree is
+//!   mounted elsewhere by then (`take`).
+//! - In doubt: from the beginning of a partition or format stage to its end the
+//!   mark says that it began (`Mark::since`).  Where the stage was killed, or
 //!   failed part way, nothing tells whether the tree is another one by then.
-//! - What is discarded of another restore is said before it goes, and the mark
-//!   has it (`Mark::lost`), so that one's own boot stage says it too.
+//! - What is said: `take` says that another restore's files are discarded
+//!   before they go, `made_anew` returns what to say once they have gone.  Where
+//!   the tree they are of may still be there and has lost something by it, the
+//!   mark has it too (`Mark::lost`), for that tree's own boot stage to say.
 
 use super::RUN_DIR;
 use super::layout::Layout;
@@ -24,50 +35,48 @@ use crate::sys::Sys;
 use std::fmt;
 use std::fmt::Write as _;
 
+/// The group of load/nolabel.rs.
+const NO_LABEL: &str = "which files of /boot and /etc/kernel had no SELinux label";
+
+/// The group that every boot stage leaves, one that ended too, and the only
+/// one with full paths in it: they begin with where the tree was mounted.
+const ATIMES: &str = "the files' atimes";
+
 /// The mark's file.
 pub(crate) fn marker() -> String {
     format!("{RUN_DIR}/kept.for")
 }
 
-/// The files, each group with what it is for a message, its paths in the
-/// order they have to go in (first what says the rest is whole):
-/// - LVM's devices directory and its parent's mtime (commands.rs, `boot`),
-///   with their .new names while they're made;
-/// - the metadata of the files in GRUB's directory (load/grubmeta.rs);
-/// - which paths of /boot and /etc/kernel had no `SELinux` label (load/nolabel.rs),
-///   with its .new name while it's made, and .done after a boot stage that
-///   ended;
-/// - the times of `EasyOS`'s running flags (load/easyos.rs, `flags_cmd`);
-/// - what Slackware's mkinitrd changes beside its image (commands.rs,
-///   `mkinitrd_wrap`), with its .new name while it's made or removed;
-/// - with --reformat, that the fallback loader was a copy of GRUB before
-///   grub-install ran (commands.rs, `boot`);
-/// - health-checker's state file, while its ID is set (transactional.rs,
-///   `hc_script`), with its .new name while it's made;
-/// - every path's atime (commands.rs, `atimes_script`).
+/// The files in groups, each with its name for a message.  A .new or .part
+/// name is a file's while it is made.  A group's paths are in the order they
+/// have to go in: first what says that the rest is whole, and a directory's
+/// .new name before its own, for which `remove` needs it free.
 ///
-/// A boot stage that stopped or failed leaves them, and a run again keeps
-/// them, not the tree's (audit cmds2-5).  The atimes' list stays after a
-/// boot stage that ended too: run again, it still has the restore's, and the
-/// tree may have those of what read it since.
+/// A boot stage that stopped or failed leaves them, and one run again goes by
+/// them, not by what the tree has now (audit cmds2-5).
 pub(crate) fn groups() -> [(&'static str, Vec<String>); 8] {
-    let at = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
+    // autorewritten
+    let in_run_dir = |names: &[&str]| names.iter().map(|n| format!("{RUN_DIR}/{n}")).collect();
     let grub = super::grubmeta::list_path();
     let no_label = super::nolabel::list_path();
     [
+        // LVM's devices directory, and its parent's mtime (commands.rs,
+        // `boot_stage`).
         (
             "LVM's devices file",
-            at(&[
+            in_run_dir(&[
                 "lvm-devices.parent",
                 "lvm-devices.parent.new",
                 "lvm-devices.new",
                 "lvm-devices",
             ]),
         ),
+        // Of the files in GRUB's directory (load/grubmeta.rs).
         (
             "the metadata of GRUB's files",
             vec![format!("{grub}.new"), grub],
         ),
+        // The list, .done after a boot stage that ended (load/nolabel.rs).
         (
             NO_LABEL,
             vec![
@@ -76,25 +85,34 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 8] {
                 no_label,
             ],
         ),
+        // Of the flags and their directory (load/easyos.rs, `flags_cmd`).
         (
             "the times of EasyOS's running flags",
             super::easyos::flags_refs().into(),
         ),
+        // What mkinitrd changes beside its image (commands.rs, `mkinitrd_wrap`);
+        // under .new while it is removed, too.
         (
             "Slackware's library cache and initrd tree",
-            at(&["slackware-initrd.new", "slackware-initrd"]),
+            in_run_dir(&["slackware-initrd.new", "slackware-initrd"]),
         ),
+        // With --reformat, as it was before grub-install ran (commands.rs,
+        // `boot_stage`).
         (
             "that the fallback loader was a copy of GRUB",
             vec![fallback_is_grub()],
         ),
+        // While the boot stage sets the ID in it (transactional.rs, `hc_script`).
         (
             "health-checker's state file",
             vec![format!("{}.new", health_check()), health_check()],
         ),
+        // Every path's (commands.rs, `atimes_script`).  They stay after a boot
+        // stage that ended, too: for one run again they are the restore's, where
+        // the tree may have those of what read it since.
         (
             ATIMES,
-            at(&[
+            in_run_dir(&[
                 "atimes.before.gz",
                 "atimes.before.gz.part",
                 "atimes.before.dev.gz",
@@ -106,14 +124,14 @@ pub(crate) fn groups() -> [(&'static str, Vec<String>); 8] {
     ]
 }
 
-/// There where the fallback loader was a copy of GRUB before grub-install
-/// ran, and isn't renewed yet.
+/// A file that is there where the fallback loader was a copy of GRUB before
+/// grub-install ran, and isn't renewed yet.
 pub(crate) fn fallback_is_grub() -> String {
     format!("{RUN_DIR}/fallback-is-grub")
 }
 
-/// health-checker's state file as restored, there while the boot stage
-/// changes it.
+/// health-checker's state file as restored, there while the boot stage changes
+/// the one in the tree.
 pub(crate) fn health_check() -> String {
     format!("{RUN_DIR}/health-check.state")
 }
@@ -123,12 +141,6 @@ pub(crate) fn health_check() -> String {
 pub(crate) fn fallback_written(sys: &Sys) -> Result<(), String> {
     remove(sys, &[fallback_is_grub()])
 }
-
-/// The group of load/nolabel.rs.
-const NO_LABEL: &str = "which files of /boot and /etc/kernel had no SELinux label";
-
-/// The group that every boot stage leaves, and the only one with full paths.
-const ATIMES: &str = "the files' atimes";
 
 /// Whether two things are the same one, as far as can be told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

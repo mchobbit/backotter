@@ -610,47 +610,68 @@ fn fat_label(l: &str) -> bool {
 
 /// The UUIDs that neither the mountlist nor fstab has.
 fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
+    // autorewritten
     let facts = work.facts;
-    let without = |work: &Work<'_>| -> Vec<String> {
-        let none = work.contents.iter().filter(|(_, c)| c.uuid.is_empty());
-        none.map(|(n, _)| n.clone()).collect()
-    };
-    let found = |work: &mut Work<'_>, name: &str, uuid: String, source: &str| {
-        let path = format!("{}/content/uuid", work.path(name));
-        work.marks.value(path, Whence::File, source);
-        if let Some(c) = work.contents.get_mut(name) {
-            c.uuid = uuid;
-        }
-    };
-    let root = work.at("/").map(ToString::to_string);
-    if let Some(name) = root.filter(|n| without(work).contains(n)) {
-        let kind = work.contents[&name].kind.clone();
-        let uuid = refs::root(facts, "UUID").and_then(|u| fs_uuid(&kind, &u));
-        if let Some(u) = uuid.filter(|u| !has(work, u)) {
-            found(work, &name, u, "root= in the kernel command line");
+    let nameless = |work: &Work<'_>, name: &str| work.contents[name].uuid.is_empty();
+    let root = work.at("/").filter(|n| nameless(work, n));
+    if let Some(name) = root.map(ToString::to_string) {
+        let uuid = refs::root(facts, "UUID");
+        let uuid = uuid.and_then(|u| fs_uuid(&work.contents[&name].kind, &u));
+        if let Some(uuid) = uuid.filter(|u| !has(work, u)) {
+            found(work, &name, uuid, "root= in the kernel command line");
         }
     }
-    let boot = work.boot_device().map(ToString::to_string);
-    if let Some(name) = boot.filter(|n| without(work).contains(n)) {
-        let kind = work.contents[&name].kind.clone();
-        let all: BTreeSet<String> = refs::grub_uuids(facts)
-            .into_iter()
-            .filter_map(|(_, u)| fs_uuid(&kind, &u))
-            .filter(|u| !has(work, u) && !elsewhere(work, &name, u))
-            .collect();
-        if let (1, Some(u)) = (all.len(), all.into_iter().next()) {
-            found(work, &name, u, "grub.cfg");
+    let boot = work.boot_device().filter(|n| nameless(work, n));
+    if let Some(name) = boot.map(ToString::to_string) {
+        // Of two nothing says which it is.
+        let mut all = only_grubs(work, &name).into_keys();
+        if let (Some(uuid), None) = (all.next(), all.next()) {
+            found(work, &name, uuid, "grub.cfg");
         }
     }
     not_grubs(work);
-    let left = without(work);
+    made_up(work)?;
+    twice(work)
+}
+
+/// The file system on NAME has the UUID that SOURCE names.
+fn found(work: &mut Work<'_>, name: &str, uuid: String, source: &str) {
+    let path = format!("{}/content/uuid", work.path(name));
+    work.marks.value(path, Whence::File, source);
+    if let Some(c) = work.contents.get_mut(name) {
+        c.uuid = uuid;
+    }
+}
+
+/// The UUIDs that GRUB's files look for and nothing has, where the file system on NAME
+/// can be meant, each with a file that has it.
+fn only_grubs(work: &Work<'_>, name: &str) -> BTreeMap<String, String> {
+    let kind = &work.contents[name].kind;
+    refs::grub_uuids(work.facts)
+        .into_iter()
+        .filter_map(|(what, u)| Some((fs_uuid(kind, &u)?, what)))
+        .filter(|(u, _)| !has(work, u) && !elsewhere(work, name, u))
+        .collect()
+}
+
+/// A new UUID for each file system that still has none, if nothing looks for an old one.
+fn made_up(work: &mut Work<'_>) -> Result<(), Refusal> {
+    // autorewritten
+    let facts = work.facts;
+    let left = work.contents.iter().filter(|(_, c)| c.uuid.is_empty());
+    let left: Vec<String> = left.map(|(name, _)| name.clone()).collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let looked_for = refs::uuids(facts);
+    let (mut paths, mut on, mut change) = (Vec::new(), Vec::new(), Vec::new());
     for name in &left {
-        let kind = work.contents[name].kind.clone();
-        // One that some reference has may be this one.
-        let odd = refs::uuids(facts)
-            .into_iter()
-            .find(|(_, u)| fs_uuid(&kind, u).is_some_and(|u| !has(work, &u)));
+        let kind = &work.contents[name].kind;
         let called = work.called(name);
+        // One that some reference has may be this one.
+        let odd = looked_for
+            .iter()
+            .find(|(_, u)| fs_uuid(kind, u).is_some_and(|u| !has(work, &u)));
         if let Some((what, uuid)) = odd {
             let uuid = show(uuid.as_bytes());
             return Err(Refusal::new(
@@ -667,117 +688,101 @@ fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
         } else {
             made_guid(facts, &format!("{called}/fs"))
         };
+        paths.push(format!("{}/content/uuid", work.path(name)));
+        on.push(format!("{called} ({uuid})"));
+        change.push(format!("{called}.fs-uuid={uuid}"));
         if let Some(c) = work.contents.get_mut(name) {
             c.uuid = uuid;
         }
     }
-    if !left.is_empty() {
-        let paths = left
-            .iter()
-            .map(|n| format!("{}/content/uuid", work.path(n)));
-        let paths = paths.collect();
-        let new = |n: &String| (work.called(n), work.contents[n].uuid.clone());
-        let new: Vec<_> = left.iter().map(new).collect();
-        let on: Vec<String> = new.iter().map(|(n, u)| format!("{n} ({u})")).collect();
-        let change = new.iter().map(|(n, u)| format!("{n}.fs-uuid={u}"));
-        let change = change.collect();
-        let words = Words {
-            what: format!("a new UUID for the file system on {}", on.join(", ")),
-            why: "the backup doesn't have the old one".into(),
-            risk: "what names the old one doesn't find it".into(),
-            change,
-            ..Words::default()
-        };
-        work.marks
-            .guess("fs_uuid", paths, (Whence::Derived, MADE_UP), words);
-    }
-    twice(work)
+    let words = Words {
+        what: format!("a new UUID for the file system on {}", on.join(", ")),
+        why: "the backup doesn't have the old one".into(),
+        risk: "what names the old one doesn't find it".into(),
+        change,
+        ..Words::default()
+    };
+    let from = (Whence::Derived, MADE_UP);
+    work.marks.guess("fs_uuid", paths, from, words);
+    Ok(())
 }
 
 /// The file system with `/boot` has a UUID that only the mountlist has, and
 /// GRUB's files look for one that nothing has.  Where fstab has a volume by its
 /// name nothing else would show that one of the two is wrong.
 fn not_grubs(work: &mut Work<'_>) {
-    let Some(name) = work.boot_device().map(ToString::to_string) else {
+    // autorewritten
+    let Some(name) = work.boot_device() else {
         return;
     };
-    let (kind, own) = {
-        let c = &work.contents[&name];
-        (c.kind.clone(), c.uuid.clone())
+    let own = work.contents[name].uuid.as_str();
+    let called = work.called(name);
+    let set = format!("{called}.fs-uuid");
+    let looked_for = || {
+        let all = refs::uuids(work.facts);
+        all.iter().any(|(_, u)| u.eq_ignore_ascii_case(own))
     };
-    let set = format!("{}.fs-uuid", work.called(&name));
-    let facts = work.facts;
-    let same = |u: &str| u.eq_ignore_ascii_case(&own);
-    let named = refs::uuids(facts).iter().any(|(_, u)| same(u));
-    if own.is_empty() || named || work.asked.get(&set).is_some() {
+    if own.is_empty() || work.asked.get(&set).is_some() || looked_for() {
         return;
     }
-    let all: BTreeMap<String, String> = refs::grub_uuids(facts)
-        .into_iter()
-        .filter_map(|(what, u)| Some((fs_uuid(&kind, &u)?, what)))
-        .filter(|(u, _)| !has(work, u) && !elsewhere(work, &name, u))
-        .collect();
-    let Some((other, what)) = all.first_key_value() else {
+    let Some((other, what)) = only_grubs(work, name).pop_first() else {
         return;
     };
     let words = Words {
-        what: format!(
-            "the UUID of the file system on {}: {own}, by {MOUNTLIST}",
-            work.called(&name)
-        ),
+        what: format!("the UUID of the file system on {called}: {own}, by {MOUNTLIST}"),
         why: format!("{what} looks for {other} there, which nothing has"),
         risk: "what names the old one doesn't find it".into(),
         change: vec![format!("{set}={other}")],
         ..Words::default()
     };
-    let path = format!("{}/content/uuid", work.path(&name));
-    work.marks
-        .guess("fs_uuid", vec![path], (Whence::Record, MOUNTLIST), words);
+    let paths = vec![format!("{}/content/uuid", work.path(name))];
+    let from = (Whence::Record, MOUNTLIST);
+    work.marks.guess("fs_uuid", paths, from, words);
 }
 
 /// Whether fstab has UUID at another place than the one NAME was mounted at:
 /// then it may be another file system's, of which the mountlist has nothing,
 /// and isn't taken without asking.
 fn elsewhere(work: &Work<'_>, name: &str, uuid: &str) -> bool {
+    // autorewritten
     let Some(own) = work.contents[name].mount.as_deref() else {
         return false;
     };
-    let lines = work.facts.fstab.here().into_iter().flatten();
-    let mut at = lines.filter(|l| {
+    let is = |l: &&FstabLine| {
         let named = refs::tag(&l.spec, "UUID");
-        named.is_some_and(|u| u.eq_ignore_ascii_case(uuid)) && l.file.starts_with('/')
-    });
-    let first = at.next();
-    first.is_some_and(|l| l.file != own) && at.all(|l| l.file != own)
+        l.file.starts_with('/') && named.is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+    };
+    let lines = work.facts.fstab.here().into_iter().flatten();
+    let mut at = lines.filter(is).peekable();
+    at.peek().is_some() && at.all(|l| l.file != own)
 }
 
+/// Whether a device has UUID already.
 fn has(work: &Work<'_>, uuid: &str) -> bool {
-    work.contents
-        .values()
-        .any(|c| c.uuid.eq_ignore_ascii_case(uuid))
+    let mut all = work.contents.values();
+    all.any(|c| c.uuid.eq_ignore_ascii_case(uuid))
 }
 
 /// Two with one UUID: nothing could tell them apart.
 fn twice(work: &Work<'_>) -> Result<(), Refusal> {
-    let all: Vec<_> = work.contents.iter().collect();
-    for (i, (a, x)) in all.iter().enumerate() {
-        if let Some((b, y)) = all[..i].iter().find(|(_, y)| y.uuid == x.uuid) {
-            if x.kind == btrfs::KIND && y.kind == btrfs::KIND {
-                let why = format!("{} and {} have its UUID", work.called(b), work.called(a));
-                return Err(btrfs::several(&why));
-            }
-            return Err(Refusal::new(
-                "records_disagree",
-                format!(
-                    "{} and {} have the same UUID, {}.  If one has another, give \
-                     `--set {}.fs-uuid=...`",
-                    work.called(b),
-                    work.called(a),
-                    x.uuid,
-                    work.called(a)
-                ),
-            ));
+    // autorewritten
+    let mut all = BTreeMap::new();
+    for (name, c) in &work.contents {
+        let Some((first, other)) = all.insert(&c.uuid, (name, c)) else {
+            continue;
+        };
+        let (a, b) = (work.called(first), work.called(name));
+        if c.kind == btrfs::KIND && other.kind == btrfs::KIND {
+            return Err(btrfs::several(&format!("{a} and {b} have its UUID")));
         }
+        return Err(Refusal::new(
+            "records_disagree",
+            format!(
+                "{a} and {b} have the same UUID, {}.  If one has another, give \
+                 `--set {b}.fs-uuid=...`",
+                c.uuid
+            ),
+        ));
     }
     Ok(())
 }

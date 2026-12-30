@@ -21,6 +21,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   It may log in to the six farm hosts (user, same day) for its own builds and
   code tests: spread them with `testvm/pick-host --reserve`, start `holt-warm`
   tags with `gmkthree-`, and keep to "Farm etiquette". No t2 runs from there.
+  It may ask Bigfoot to run farm tests (user, 2026-12-30), with
+  `testvm/bigfoot` or a Claude session on Bigfoot over SSH; Bigfoot is then the
+  controller, and its rules here hold. It has a full login there (`ssh
+  bigfoot`), for that only: never touch Bigfoot's pools or other services, and
+  leave farm-wide runs and image work to a Claude session on Bigfoot.
 - Push when you think it's appropriate, without asking (user, 2026-12-25), in
   accordance with the best practices at
   https://gitmore.io/resources/checklists/git-workflow-standards-checklist

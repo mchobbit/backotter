@@ -18,9 +18,11 @@
 //!   of files: report leaves the mount out, as load's mount stage does.
 //! - **staging** (`stage`, `bko-holt rawpart-stage LAYOUT DIR`): the online
 //!   backup's step that copies each raw partition sparse to
-//!   `DIR/<PARTUUID>.img`, checking its size and SHA-256 against the dump's;
-//!   the caller bind-mounts DIR at `RAWPART_DIR` of the tree it backs up
-//!   (ht1.sh in GN7, bs1-backup in GN10).
+//!   `DIR/<PARTUUID>.img`, checking its size and SHA-256 against the dump's.
+//!   DIR is its own: another `*.img` in it is refused before anything is
+//!   touched, and an earlier layout's images go last.  The caller
+//!   bind-mounts DIR at `RAWPART_DIR` of the tree it backs up (ht1.sh in
+//!   GN7, bs1-backup in GN10).
 //! - **load**: `load::rawvol` writes each image back (`bko-holt raw-write
 //!   --size --sha256`), zeros an empty slot, and refuses a plan whose raw
 //!   partition changed size; `format` leaves them alone and `--fit-largest`
@@ -517,14 +519,22 @@ fn write_data_blocks(image: &std::fs::File, piece: &[u8], at: u64) -> std::io::R
     Ok(())
 }
 
-/// DIR made if it isn't there, and 0700: a directory, not a symbolic link
-/// to one (DIR has no trailing `/` or `/.`, which would follow it: `stage`
-/// takes them off).  The chmod goes through the open directory, once its
-/// device and inode are seen to be the lstat's.
+/// DIR made if it isn't there, and 0700, by a chmod of the directory
+/// `open_dir` opened.
 fn private_dir(dir: &std::path::Path) -> Result<(), String> {
     // autorewritten
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).map_err(error_at(dir))?;
+    open_dir(dir)?
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(error_at(dir))
+}
+
+/// DIR open: a directory, not a symbolic link to one (DIR has no trailing
+/// `/` or `/.`, which would follow it: `stage` takes them off), its device
+/// and inode seen to be the lstat's.
+fn open_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::MetadataExt;
     let named = std::fs::symlink_metadata(dir).map_err(error_at(dir))?;
     if !named.is_dir() {
         return Err(format!(
@@ -537,8 +547,50 @@ fn private_dir(dir: &std::path::Path) -> Result<(), String> {
     if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
         return Err(format!("{}: changed while it was checked", dir.display()));
     }
-    open.set_permissions(std::fs::Permissions::from_mode(0o700))
-        .map_err(error_at(dir))
+    Ok(open)
+}
+
+/// The images earlier runs left in DIR (none if DIR isn't there), which is
+/// only looked at.  Refused if it is no directory, or has a `*.img` that
+/// `stage` can't have made: DIR may be somebody's folder of disk images,
+/// given by mistake.
+fn earlier_images(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(Vec::new());
+    }
+    open_dir(dir)?;
+    let mut images = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(error_at(dir))? {
+        let entry = entry.map_err(error_at(dir))?;
+        let (name, path) = (entry.file_name(), entry.path());
+        if !name.as_encoded_bytes().ends_with(b".img") {
+            continue;
+        }
+        // A link's own type, not its target's.
+        let is_file = entry.file_type().map_err(error_at(&path))?.is_file();
+        if !is_file || !name.to_str().is_some_and(is_image_name) {
+            return Err(format!(
+                "{}: {name:?} in it isn't an image rawpart-stage made (an ordinary file, PARTUUID.img), so nothing there was touched: give rawpart-stage a directory of its own",
+                dir.display()
+            ));
+        }
+        images.push(path);
+    }
+    Ok(images)
+}
+
+/// Whether NAME is PARTUUID.img as `of_layout` has the PARTUUID, in lower
+/// case: a GPT partition's (8-4-4-4-12 hex digits), which is all dump marks
+/// raw, or an MBR one's (8-2), which `stage` would take from a layout too.
+fn is_image_name(name: &str) -> bool {
+    let Some(uuid) = name.strip_suffix(".img") else {
+        return false;
+    };
+    let groups: Vec<usize> = uuid.split('-').map(str::len).collect();
+    matches!(groups[..], [8, 4, 4, 4, 12] | [8, 2])
+        && uuid
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
 }
 
 /// One image staged: its file, size and SHA-256.
@@ -553,17 +605,19 @@ pub struct Staged {
 /// Stages LAYOUT's raw partitions' images in DIR (made if it isn't there,
 /// and 0700 either way): each read from `DEV_DIR/<PARTUUID>`
 /// (`/dev/disk/by-partuuid` on a running system) and copied sparse to
-/// `DIR/<PARTUUID>.img` (0600).  Other `*.img` files in DIR are removed, so
-/// a reused DIR holds this layout's images only.
+/// `DIR/<PARTUUID>.img` (0600).  Then the images of an earlier layout are
+/// removed, so a reused DIR holds this layout's only.
 ///
 /// # Errors
 ///
-/// Before anything is written: a PARTUUID that isn't one file-name word
-/// (ASCII letters, digits and `-`), or a partition without the dump's
-/// SHA-256 (64 hex digits).  Then a DIR that is a symbolic link, and an
-/// image that can't be made (its device is missing, say), or whose size or
-/// SHA-256 isn't the dump's (the partition changed since: dump again); that
-/// image is removed.
+/// Before anything is touched: a PARTUUID that isn't one file-name word
+/// (ASCII letters, digits and `-`), a partition without the dump's SHA-256
+/// (64 hex digits), a DIR that is a symbolic link or has a `*.img` this
+/// can't have made (`earlier_images`), and a device that can't be opened.
+/// Then an image that can't be made, or whose size or SHA-256 isn't the
+/// dump's (the partition changed since: dump again); that image is removed,
+/// and those of an earlier layout stay.  Last, an earlier image that can't
+/// be removed.
 pub fn stage(
     layout: &Value,
     dir: &std::path::Path,
@@ -579,9 +633,24 @@ pub fn stage(
     // Rebuilt from its components: `link/` and `link/.` are `link`, which
     // lstat doesn't follow.
     let dir: std::path::PathBuf = dir.components().collect();
+    let earlier = earlier_images(&dir)?;
+    for w in &wanted {
+        // Only to see that it opens: `copy_sparse` opens it again.
+        let dev = dev_dir.join(&w.uuid);
+        std::fs::File::open(&dev).map_err(|e| format!("{}: {}", w.name, error_at(&dev)(e)))?;
+    }
     private_dir(&dir)?;
-    remove_other_images(&dir, &wanted)?;
-    wanted.iter().map(|w| w.stage(&dir, dev_dir)).collect()
+    let staged = wanted
+        .iter()
+        .map(|w| w.stage(&dir, dev_dir))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Last, so that a run that fails keeps them.
+    for image in earlier {
+        if !staged.iter().any(|s| s.file == image) {
+            std::fs::remove_file(&image).map_err(error_at(&image))?;
+        }
+    }
+    Ok(staged)
 }
 
 /// An image to stage: its partition's name and PARTUUID, and the size and
@@ -664,26 +733,12 @@ impl Wanted {
     }
 }
 
-/// Removes every `*.img` of DIR that isn't one of WANTED's.
-fn remove_other_images(dir: &std::path::Path, wanted: &[Wanted]) -> Result<(), String> {
-    // autorewritten
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(uuid) = name.strip_suffix(".img")
-            && !wanted.iter().any(|w| w.uuid == uuid)
-        {
-            std::fs::remove_file(entry.path()).map_err(|e| format!("{name}: {e}"))?;
-        }
-    }
-    Ok(())
-}
-
 /// `bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR`: the dump LAYOUT's
 /// raw partitions copied sparse into DIR, a line each on standard output
 /// ("PARTUUID BYTES SHA256"); the caller bind-mounts DIR at
 /// TREE/.bko-holt/rawpart for the backup.  Exit 0, 1 on a failure (a layout
-/// that can't be read, a size or SHA-256 not the dump's), 2 on bad arguments.
+/// that can't be read, a DIR with other `.img` files, a size or SHA-256 not
+/// the dump's), 2 on bad arguments.
 pub fn main(args: &[String]) -> u8 {
     // autorewritten
     const USAGE: &str = "usage: bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR";
@@ -701,7 +756,7 @@ pub fn main(args: &[String]) -> u8 {
         },
         Some(StageArgs::Help) => {
             println!(
-                "{USAGE}\n\nCopies the raw partitions a bko-holt dump lists (storage.disks[].partitions[].raw_partition, not the empty slots) sparse into DIR as PARTUUID.img, each checked against the dump's size and SHA-256, and removes DIR's other .img files.  Bind-mount DIR at TREE{RAWPART_DIR} while backing up TREE."
+                "{USAGE}\n\nCopies the raw partitions a bko-holt dump lists (storage.disks[].partitions[].raw_partition, not the empty slots) sparse into DIR as PARTUUID.img, each checked against the dump's size and SHA-256, and then removes the images an earlier layout left there.  Give it a DIR of its own: one with any other .img file is refused.  Bind-mount DIR at TREE{RAWPART_DIR} while backing up TREE."
             );
             0
         }
@@ -783,6 +838,8 @@ mod tests {
     const A: &str = "aaaaaaaa-2222-4333-8444-555555555555";
     const B: &str = "bbbbbbbb-2222-4333-8444-555555555555";
     const C: &str = "cccccccc-2222-4333-8444-555555555555";
+    /// A PARTUUID of an MBR disk's partition.
+    const MBR: &str = "0a1b2c3d-05";
     const MIB: usize = 1 << 20;
 
     // ---- builders ----
@@ -1906,44 +1963,107 @@ mod tests {
     }
 
     #[test]
-    fn stage_removes_only_other_images_from_dir() {
+    fn stage_removes_only_its_own_other_images_from_dir() {
         // autorewritten
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
         let s = Stage::new("rawpart-stale", &[(A, b"abc")]);
         let others = ["notes", "x.IMG", "x.img.bak", "ximg"];
-        for name in others
-            .iter()
-            .chain(&["old.img", ".img", &format!("{A}.img")])
-        {
+        let own = [A, B, MBR].map(|u| format!("{u}.img"));
+        for name in others.iter().copied().chain(own.iter().map(String::as_str)) {
             s.0.file(&format!("/stage/{name}"), b"stale");
         }
-        fs::write(s.dir().join(OsStr::from_bytes(b"\xff.img")), b"stale").unwrap();
-        // Of a link, the link alone goes.
-        s.0.file("/kept", b"kept")
-            .symlink("/stage/link.img", "../kept");
         chmod(&s.dir(), 0o755);
         s.run(vec![marked("vda3", A, b"abc")]).unwrap();
         let image = format!("{A}.img");
         assert_eq!(names(&s.dir()), [&[image.as_str()], &others[..]].concat());
         assert_eq!(fs::read(s.dir().join(&image)).unwrap(), b"abc");
-        assert_eq!(fs::read(s.0.p("/kept")).unwrap(), b"kept");
         assert_eq!(mode(&s.dir()), 0o700);
         // A layout without raw partitions leaves no image.
         assert_eq!(s.run(vec![]), Ok(vec![]));
         assert_eq!(names(&s.dir()), others);
     }
 
+    /// A folder of somebody's disk images, given by mistake, stays as it is.
     #[test]
-    fn stage_stops_at_an_image_it_cannot_remove() {
-        let s = Stage::new("rawpart-stuck", &[(A, b"abc")]);
-        s.0.dir("/stage/old.img");
-        let e = fs::remove_file(s.dir().join("old.img")).unwrap_err();
-        assert_eq!(
-            s.run(vec![marked("vda3", A, b"abc")]),
-            Err(format!("old.img: {e}"))
-        );
-        assert_eq!(names(&s.dir()), ["old.img"]);
+    fn stage_refuses_a_dir_with_an_image_it_cannot_have_made() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let s = Stage::new("rawpart-foreign", &[(A, b"abc")]);
+        s.0.file("/kept", b"kept");
+        let check = |case: &str, name: &OsStr, make: &dyn Fn(&Path)| {
+            let dir = s.0.p(&format!("/{case}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(format!("{B}.img")), b"old").unwrap();
+            make(&dir.join(name));
+            chmod(&dir, 0o755);
+            let before = fs::read_dir(&dir).unwrap().count();
+            // With a raw partition to stage, and with none.
+            for parts in [vec![marked("vda3", A, b"abc")], vec![]] {
+                assert_eq!(
+                    s.run_in(&dir, parts),
+                    Err(format!(
+                        "{}: {name:?} in it isn't an image rawpart-stage made (an ordinary file, PARTUUID.img), so nothing there was touched: give rawpart-stage a directory of its own",
+                        dir.display()
+                    ))
+                );
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), before, "{name:?}");
+                assert!(fs::symlink_metadata(dir.join(name)).is_ok(), "{name:?}");
+                assert_eq!(mode(&dir), 0o755, "{name:?}");
+            }
+        };
+        let foreign = [
+            "vm.img".to_string(),
+            ".img".to_string(),
+            // An image's name is in lower case.
+            format!("{}.img", A.to_ascii_uppercase()),
+            format!("{A}-1.img"),
+            format!("{}.img", A.replace('-', "")),
+            format!("{}.img", A.replace('a', "g")),
+            "0a1b2c3d.img".to_string(),
+            "0a1b2c3d-001.img".to_string(),
+        ];
+        for (i, name) in foreign.iter().enumerate() {
+            check(&format!("name{i}"), OsStr::new(name), &|p| {
+                fs::write(p, b"vm").unwrap();
+            });
+        }
+        check("bytes", OsStr::from_bytes(b"\xff.img"), &|p| {
+            fs::write(p, b"vm").unwrap();
+        });
+        // Not ordinary files, whether this layout has such an image or not.
+        for (i, uuid) in [A, C].into_iter().enumerate() {
+            let name = format!("{uuid}.img");
+            let name = OsStr::new(&name);
+            check(&format!("link{i}"), name, &|p| {
+                symlink("../kept", p).unwrap();
+            });
+            check(&format!("dir{i}"), name, &|p| fs::create_dir(p).unwrap());
+        }
+        assert_eq!(fs::read(s.0.p("/kept")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn stage_opens_every_device_before_it_touches_dir() {
+        let s = Stage::new("rawpart-missing", &[(A, b"aaa")]);
+        let old = [A, B, C].map(|u| format!("{u}.img"));
+        for name in &old {
+            s.0.file(&format!("/used/{name}"), b"old");
+        }
+        let used = s.0.p("/used");
+        chmod(&used, 0o755);
+        let dev = s.0.p(&format!("/by-partuuid/{B}"));
+        for dir in [&used, &s.0.p("/new/stage")] {
+            let parts = vec![marked("vda1", A, b"aaa"), marked("vda2", B, b"bbb")];
+            assert_eq!(
+                s.run_in(dir, parts),
+                Err(format!("vda2: {}", failed(&dev, &no_such_file())))
+            );
+        }
+        assert!(!s.0.p("/new").exists());
+        assert_eq!(names(&used), old);
+        for name in &old {
+            assert_eq!(fs::read(used.join(name)).unwrap(), b"old", "{name}");
+        }
+        assert_eq!(mode(&used), 0o755);
     }
 
     /// Each refusal comes before DIR is made or touched, for a later
@@ -1996,17 +2116,14 @@ mod tests {
         }
     }
 
-    /// Stages A, B and C, of three bytes each, where B's device holds DEV
-    /// (None: it isn't there): the error, and which images are left of those
-    /// an earlier run made (ext-audit 009).
-    fn check_failed_image(dev: Option<&[u8]>, want: impl Fn(&Path) -> String) {
+    /// Stages A, B and C, of three bytes each, where B's device holds DEV:
+    /// the error, and which images are left of those earlier runs made
+    /// (ext-audit 009).
+    fn check_failed_image(dev: &[u8], want: impl Fn(&Path) -> String) {
         // autorewritten
-        let s = Stage::new("rawpart-failed", &[(A, b"aaa"), (C, b"ccc")]);
         let device = format!("/by-partuuid/{B}");
-        if let Some(dev) = dev {
-            s.0.file(&device, dev);
-        }
-        for uuid in [A, B, C] {
+        let s = Stage::new("rawpart-failed", &[(A, b"aaa"), (B, dev), (C, b"ccc")]);
+        for uuid in [A, B, C, MBR] {
             s.0.file(&format!("/stage/{uuid}.img"), b"old");
         }
         assert_eq!(
@@ -2017,27 +2134,25 @@ mod tests {
             ]),
             Err(want(&s.0.p(&device)))
         );
-        // A's is new, B's is gone, C's turn never came.
-        assert_eq!(names(&s.dir()), [A, C].map(|u| format!("{u}.img")));
+        // A's is new, B's is gone, C's turn never came, and the one of an
+        // earlier layout goes only after them all.
+        assert_eq!(names(&s.dir()), [MBR, A, C].map(|u| format!("{u}.img")));
         let image = |uuid: &str| fs::read(s.dir().join(format!("{uuid}.img"))).unwrap();
-        assert_eq!((image(A), image(C)), (b"aaa".to_vec(), b"old".to_vec()));
+        assert_eq!([A, C, MBR].map(image), [&b"aaa"[..], b"old", b"old"]);
     }
 
     #[test]
     fn stage_leaves_no_image_that_is_not_the_dumps() {
         // autorewritten
-        check_failed_image(Some(b"bxb"), |_| {
+        check_failed_image(b"bxb", |_| {
             format!(
                 "vda2 ({B}): its SHA-256 is {} now, {} in the dump: it changed since, so dump again",
                 sha256_hex(b"bxb"),
                 sha256_hex(b"bbb")
             )
         });
-        check_failed_image(Some(b"bb"), |dev| {
+        check_failed_image(b"bb", |dev| {
             format!("vda2: {}: ended after 2 bytes, not 3", dev.display())
-        });
-        check_failed_image(None, |dev| {
-            format!("vda2: {}", failed(dev, &no_such_file()))
         });
     }
 
@@ -2127,7 +2242,7 @@ mod tests {
     #[test]
     fn help_goes_to_standard_output() {
         let help = format!(
-            "{USAGE}\n\nCopies the raw partitions a bko-holt dump lists (storage.disks[].partitions[].raw_partition, not the empty slots) sparse into DIR as PARTUUID.img, each checked against the dump's size and SHA-256, and removes DIR's other .img files.  Bind-mount DIR at TREE/.bko-holt/rawpart while backing up TREE.\n"
+            "{USAGE}\n\nCopies the raw partitions a bko-holt dump lists (storage.disks[].partitions[].raw_partition, not the empty slots) sparse into DIR as PARTUUID.img, each checked against the dump's size and SHA-256, and then removes the images an earlier layout left there.  Give it a DIR of its own: one with any other .img file is refused.  Bind-mount DIR at TREE/.bko-holt/rawpart while backing up TREE.\n"
         );
         for args in [&["-h"][..], &["--help"], &["l", "-h", "-x"]] {
             let want = (0, help.clone(), String::new());
@@ -2196,9 +2311,9 @@ mod tests {
         check("/big.json", &format!("FILE: {e}"));
         let e = String::from_utf8(b"\"\xe9\"".to_vec()).unwrap_err();
         check("/latin1.json", &format!("FILE: {e}"));
-        assert!(!s.dir().exists());
         // Without --dev-dir the devices are the running system's.
         let dev = format!("/dev/disk/by-partuuid/{A}");
         check("/layout.json", &format!("vda3: {dev}: {}", no_such_file()));
+        assert!(!s.dir().exists());
     }
 }

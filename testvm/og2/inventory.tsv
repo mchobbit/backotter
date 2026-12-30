@@ -230,7 +230,6 @@ rescue/src/app/pending.rs	read_fat_id	plan_stick	a stick's FAT boot sector and r
 rescue/src/app/pending.rs	read_to_put	waiver	a bounded file reader; its bytes are copied to the stick as they are
 rescue/src/app/plan.rs	read_plan	plan_stick	
 rescue/src/app/plan.rs	read_status	plan_stick	
-rescue/src/app/restlogin.rs	decode	repo_restore	a login's password in a rest-server's address, under Address::scrub (arm 4)
 rescue/src/app/restore.rs	read_lock	repo_restore	
 rescue/src/app/restore.rs	scan_tail	repo_restore	
 rescue/src/app/strings.rs	scan_failed	waiver	a screen's text; reads nothing

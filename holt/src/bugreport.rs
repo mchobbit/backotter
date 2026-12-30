@@ -726,25 +726,25 @@ fn os_named(sys: &Sys) -> String {
 /// run.  A flag's value is kept as it is (`--snapshot --json` names a
 /// snapshot).
 fn plan_args(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
+    // autorewritten
+    let mut kept = Vec::new();
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
             "--commit" => {}
-            j if load::jsonout::is_json_flag(j) => {}
             "--through" | "--only" | "--expect-plan" => {
-                it.next();
+                rest.next();
             }
-            f if load::VALUE_FLAGS.contains(&f) => {
-                out.push(a.clone());
-                if let Some(v) = it.next() {
-                    out.push(v.clone());
+            flag if load::jsonout::is_json_flag(flag) => {}
+            other => {
+                kept.push(arg.clone());
+                if load::VALUE_FLAGS.contains(&other) {
+                    kept.extend(rest.next().cloned());
                 }
             }
-            _ => out.push(a.clone()),
         }
     }
-    out
+    kept
 }
 
 /// The most of a --strip-file read: far more than the strings a person
@@ -761,33 +761,33 @@ fn strip_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What an attached file teaches the Collector beyond its text: a
-/// bko-holt document's disks (a plan's candidates and targets, a status's
-/// targets: serials, WWIDs, by-id links and labels of this machine's disks,
-/// which no dump may hold), and each event of an events file.
-fn attached_values(text: &str) -> Vec<Value> {
+/// The documents in an attached file's TEXT that teach the Collector more
+/// than the text does: a bko-holt document (a plan's candidates and targets, a
+/// status's targets: serials, WWIDs, by-id links and labels of this machine's
+/// disks, which no dump may hold), or each event of an events file but the
+/// progress ones, which hold figures only (a long copy has thousands).
+fn attached_documents(text: &str) -> Vec<Value> {
+    // autorewritten
     let ours = |v: &Value| {
-        v.get("format")
-            .and_then(Value::as_str)
+        v.get_str("format")
             .is_some_and(|f| f.starts_with("bko-holt-"))
             || v.get("event").is_some()
     };
-    if let Ok(v) = crate::json::parse(text) {
-        return if ours(&v) { vec![v] } else { Vec::new() };
+    if let Ok(document) = crate::json::parse(text) {
+        return Some(document).filter(ours).into_iter().collect();
     }
-    // Progress events hold figures only, and a long copy has thousands.
     text.lines()
         .filter(|l| l.trim_start().starts_with('{'))
         .filter_map(|l| crate::json::parse(l).ok())
-        .filter(|v| ours(v) && v.get("event").and_then(Value::as_str) != Some("progress"))
+        .filter(|v| ours(v) && v.get_str("event") != Some("progress"))
         .collect()
 }
 
 /// The flags whose value is a repository or a password file (or the file
 /// that holds a rest-server's address, and the variable that names it to an
-/// archiver step: crate::repofile): load's own
-/// (a plan document's `args`) and the archiver's (its argv in a plan's
-/// stages, in `cmd` and `failed` events, in a log's command lines).
+/// archiver step: `crate::repofile`): load's own (a plan document's `args`)
+/// and the archiver's (its argv in a plan's stages, in `cmd` and `failed`
+/// events, in a log's command lines).
 const SECRET_FLAGS: [&str; 5] = [
     "--repo",
     "--repository",
@@ -798,32 +798,46 @@ const SECRET_FLAGS: [&str; 5] = [
 
 /// The flags whose value is a key file's path: --wipe-secret's (the
 /// caller's own key and password files), --ssh-key's and opendal's
-/// `OPENDAL_KEY` (an sftp repository's key, crate::sftp).
+/// `OPENDAL_KEY` (an sftp repository's key, `crate::sftp`).
 const KEY_PATH_FLAGS: [&str; 3] = ["--wipe-secret", "--ssh-key", "OPENDAL_KEY"];
 
-/// The variables an sftp repository's archiver steps run with whose value
-/// says where the repository is (crate::sftp, `env`).
-const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"];
+/// The variables an archiver step runs with whose value `learn_flag` knows:
+/// where an sftp repository is and its key (`crate::sftp`, `env`), and the
+/// file that holds a rest-server's address (`crate::repofile`).
+const STEP_VARIABLES: [&str; 5] = [
+    "OPENDAL_ENDPOINT",
+    "OPENDAL_ROOT",
+    "OPENDAL_USER",
+    "OPENDAL_KEY",
+    crate::repofile::ENV,
+];
 
 /// An sftp repository's folder, learned as a secret (replaced wherever it
 /// appears) when it is this long at least: a shorter one (`/bko`) would
 /// take bko-holt's own paths with it, so it is replaced only where it is
-/// said to be the folder (`short_root`).
+/// said to be the folder (`learn_sftp_folder`).
 const SFTP_ROOT_MIN: usize = 8;
 
-/// A short sftp folder R, replaced only as opendal's `OPENDAL_ROOT`: in a
-/// log's command line (`OPENDAL_ROOT=R`, shell-quoted as `Cmd::shell`
-/// writes it) and in a plan's or an event's `env` pair (`["OPENDAL_ROOT",
-/// "R"]`, compact or pretty).  A log line or plan step that names it so
-/// would otherwise keep a folder named after a person or a machine.
-fn short_root(c: &mut Collector, r: &str) {
-    let j = Value::Str(r.to_string()).compact();
-    let j = j[1..j.len() - 1].to_string();
-    let mut forms = vec![["OPENDAL_ROOT=".to_string(), load::shell_quote(r), String::new()]];
-    for sep in [",", ", "] {
-        forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), "\"".to_string()]);
+/// An sftp repository's FOLDER.  One shorter than `SFTP_ROOT_MIN` is replaced
+/// only as opendal's `OPENDAL_ROOT`: in a log's command line
+/// (`OPENDAL_ROOT=FOLDER`, shell-quoted as `Cmd::shell` writes it) and in a
+/// plan's or an event's `env` pair (`["OPENDAL_ROOT", "FOLDER"]`, compact or
+/// pretty).  A log line or plan step that names it so would otherwise keep a
+/// folder named after a person or a machine.
+fn learn_sftp_folder(c: &mut Collector, folder: &str) {
+    // autorewritten
+    if folder.len() >= SFTP_ROOT_MIN {
+        c.learn_secret(folder);
+        return;
     }
-    c.learn_keyed(r, forms);
+    let quoted = Value::from(folder).compact();
+    let in_json = &quoted[1..quoted.len() - 1];
+    let forms = [
+        ["OPENDAL_ROOT=", &load::shell_quote(folder), ""],
+        ["\"OPENDAL_ROOT\",\"", in_json, "\""],
+        ["\"OPENDAL_ROOT\", \"", in_json, "\""],
+    ];
+    c.learn_keyed(folder, forms.map(|f| f.map(str::to_string)).to_vec());
 }
 
 /// A load run's ARGS as its record and a report show them: the passwords in
@@ -833,9 +847,10 @@ fn shown_args(args: &[String]) -> Vec<String> {
     if is_refused(args) {
         return args.iter().map(|a| address::refused(a)).collect();
     }
-    let args = load::plan::args_shown(args);
-    let url = |a: &String| load::plan::text_repo_redacted(&load::plan::repo_redacted(a)).into_owned();
-    args.iter().map(url).collect()
+    load::plan::args_shown(args)
+        .iter()
+        .map(|a| load::plan::text_repo_redacted(&load::plan::repo_redacted(a)).into_owned())
+        .collect()
 }
 
 /// Whether load refuses ARGS (but for what a report's plan leaves out), or
@@ -844,56 +859,60 @@ fn is_refused(args: &[String]) -> bool {
     load::parse_args(&plan_args(args)).is_err() || args.iter().any(|a| a == "REDACTED")
 }
 
-/// What FLAG's VALUE teaches the Collector: a repository or a password
-/// file (`Kind::Secret`), an sftp repository's server, login name and
-/// folder too (crate::sftp: its archiver steps' `OPENDAL_*` variables say
-/// them apart), or a key file's path: --key-file NAME=FILE's FILE and
-/// `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
-/// value missing.
+/// What FLAG's VALUE teaches the Collector, FLAG a command line's or one of
+/// `STEP_VARIABLES`: a repository or a password file (`learn_repository`), a
+/// key file's path (--key-file NAME=FILE's FILE and `KEY_PATH_FLAGS`'), or the
+/// server, login name or folder of an sftp repository, which its archiver
+/// steps' `OPENDAL_*` variables say apart (`crate::sftp`).  Any other FLAG's
+/// teaches nothing.  A value that is itself a flag is a flag with its value
+/// missing.
 fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
+    // autorewritten
     if value.starts_with("--") || value == "REDACTED" {
         return;
     }
-    let root = |c: &mut Collector, r: &str| {
-        if r.len() >= SFTP_ROOT_MIN {
-            c.learn_secret(r);
-        } else {
-            short_root(c, r);
+    match flag {
+        _ if SECRET_FLAGS.contains(&flag) => learn_repository(c, value),
+        "--key-file" => c.learn_key_file(value.split_once('=').map_or(value, |(_, file)| file)),
+        _ if KEY_PATH_FLAGS.contains(&flag) => c.learn_key_file(value),
+        "OPENDAL_ENDPOINT" => {
+            // ssh://HOST:PORT, an IPv6 HOST in brackets.
+            let server = value.strip_prefix("ssh://").unwrap_or(value);
+            let host = server.rsplit_once(':').map_or(server, |(host, _)| host);
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            c.learn_login(None, Some(host));
         }
-    };
-    if SECRET_FLAGS.contains(&flag) {
-        // As `Redactor::text` leaves it when it replaces the names.
-        let shown = crate::redact::scrub_passwords(&address::shown(value)).into_owned();
-        c.learn_secret(&shown);
-        // The archiver's errors name its server alone too, and a REST
-        // server's address without the `rest:`.
-        c.learn_text(&shown);
-        if let Some(url) = shown.strip_prefix("rest:") {
-            let url = url.trim_end_matches('/');
-            c.learn_secret(url);
-            // rustic-bko's errors leave the login out.
-            if let (Some((scheme, _)), Some((_, rest))) =
-                (url.split_once("://"), url.split_once("REDACTED@"))
-            {
-                c.learn_secret(&format!("{scheme}://{rest}"));
-            }
+        "OPENDAL_USER" => c.learn_login(Some(value), None),
+        "OPENDAL_ROOT" => learn_sftp_folder(c, value),
+        _ => {}
+    }
+}
+
+/// Learns ADDRESS, a repository's (or a password file's path), as a secret
+/// (`Kind::Secret`), and what the archivers' messages name of it alone: its
+/// server, a REST one's URL without the `rest:` and without the login too, and
+/// an sftp one's login name and folder.
+fn learn_repository(c: &mut Collector, address: &str) {
+    // autorewritten
+    // As `Redactor::text` leaves it when it replaces the names.
+    let shown = crate::redact::scrub_passwords(&address::shown(address)).into_owned();
+    c.learn_secret(&shown);
+    // The archiver's errors name its server alone too, and a REST
+    // server's address without the `rest:`.
+    c.learn_text(&shown);
+    if let Some(url) = shown.strip_prefix("rest:") {
+        let url = url.trim_end_matches('/');
+        c.learn_secret(url);
+        // rustic-bko's errors leave the login out.
+        if let Some((scheme, _)) = url.split_once("://")
+            && let Some((_, server)) = url.split_once("REDACTED@")
+        {
+            c.learn_secret(&format!("{scheme}://{server}"));
         }
-        if let Some(Ok(s)) = crate::sftp::parse(value) {
-            c.learn_login(Some(&s.user), Some(&s.host));
-            root(c, &s.root);
-        }
-    } else if flag == "--key-file" {
-        c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
-    } else if KEY_PATH_FLAGS.contains(&flag) {
-        c.learn_key_file(value);
-    } else if flag == "OPENDAL_ENDPOINT" {
-        let hp = value.strip_prefix("ssh://").unwrap_or(value);
-        let host = hp.rsplit_once(':').map_or(hp, |(h, _)| h);
-        c.learn_login(None, Some(host.trim_start_matches('[').trim_end_matches(']')));
-    } else if flag == "OPENDAL_USER" {
-        c.learn_login(Some(value), None);
-    } else if flag == "OPENDAL_ROOT" {
-        root(c, value);
+    }
+    if let Some(Ok(sftp)) = crate::sftp::parse(address) {
+        c.learn_login(Some(&sftp.user), Some(&sftp.host));
+        learn_sftp_folder(c, &sftp.root);
     }
 }
 
@@ -902,55 +921,61 @@ fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
 /// machine holds them, and the recorded run (last-load.json) may be none
 /// or another's: under --json, plan and status runs record nothing.
 fn learn_argv_values(c: &mut Collector, v: &Value) {
+    // autorewritten
     match v {
-        Value::Arr(a) => {
-            for (i, x) in a.iter().enumerate() {
-                match (x.as_str(), a.get(i + 1).and_then(Value::as_str)) {
-                    (Some(f), Some(val)) => learn_flag(c, f, val),
-                    (None, _) => learn_argv_values(c, x),
-                    _ => {}
+        Value::Arr(items) => {
+            for (i, item) in items.iter().enumerate() {
+                if let Some(flag) = item.as_str() {
+                    if let Some(value) = items.get(i + 1).and_then(Value::as_str) {
+                        learn_flag(c, flag, value);
+                    }
+                } else {
+                    learn_argv_values(c, item);
                 }
             }
         }
-        Value::Obj(kv) => kv.iter().for_each(|(_, x)| learn_argv_values(c, x)),
+        Value::Obj(members) => members.iter().for_each(|(_, x)| learn_argv_values(c, x)),
         _ => {}
     }
 }
 
-/// The same in free text (a log's or error output's command lines): each
+/// The same in free text (a log's or error output's command lines): the value
+/// of each step's variable (VAR=VALUE, as `Cmd::shell` writes them), then each
 /// flag's next word, shell quotes and a JSON string's escapes taken off.
-/// A word in capitals is help's placeholder ("--password-file FILE",
-/// "--key-file NAME=FILE"), not a value.
 fn learn_text_flags(c: &mut Collector, text: &str) {
-    let placeholder = |v: &str| {
-        v.bytes()
+    // autorewritten
+    const QUOTES: [char; 2] = ['\'', '"'];
+    const AROUND_A_VALUE: [char; 6] = ['\'', '"', ',', ';', ')', '`'];
+    // A word in capitals is help's placeholder ("--password-file FILE",
+    // "--key-file NAME=FILE"), not a value; nor is an empty one.
+    let placeholder = |word: &str| {
+        word.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-.=".contains(&b))
     };
     let words: Vec<&str> = text.split_whitespace().collect();
-    // A step's variables as `Cmd::shell` writes them: VAR=VALUE.
-    for w in &words {
-        let w = w.trim_start_matches(['\'', '"']);
-        if let Some((k, v)) = w.split_once('=') {
-            if k == "OPENDAL_KEY" || k == crate::repofile::ENV || SFTP_VARS.contains(&k) {
-                let v = v.trim_matches(['\'', '"', ',', ';', ')', '`']);
-                if !v.is_empty() && !placeholder(v) {
-                    learn_flag(c, k, v);
-                }
+    for word in &words {
+        if let Some((name, value)) = word.trim_start_matches(QUOTES).split_once('=')
+            && STEP_VARIABLES.contains(&name)
+        {
+            let value = value.trim_matches(AROUND_A_VALUE);
+            if !placeholder(value) {
+                learn_flag(c, name, value);
             }
         }
     }
-    for w in words.windows(2) {
-        let f = w[0].trim_start_matches(['\'', '"']);
-        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || KEY_PATH_FLAGS.contains(&f)) {
+    for pair in words.windows(2) {
+        let flag = pair[0].trim_start_matches(QUOTES);
+        if flag != "--key-file" && !SECRET_FLAGS.contains(&flag) && !KEY_PATH_FLAGS.contains(&flag)
+        {
             continue;
         }
-        let v = w[1]
-            .split('\\')
-            .next()
-            .unwrap_or("")
-            .trim_matches(['\'', '"', ',', ';', ')', '`']);
-        if !placeholder(v) && !placeholder(v.split_once('=').map_or(v, |(_, x)| x)) {
-            learn_flag(c, f, v);
+        let value = pair[1].split('\\').next().unwrap_or("");
+        let value = value.trim_matches(AROUND_A_VALUE);
+        // Of NAME=FILE the FILE decides: where the whole is a placeholder, so is
+        // its FILE.
+        let file = value.split_once('=').map_or(value, |(_, file)| file);
+        if !placeholder(file) {
+            learn_flag(c, flag, value);
         }
     }
 }
@@ -960,14 +985,15 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
 /// it, its argument lists' too.
 pub fn learn_attachment(c: &mut Collector, text: &str) {
     learn_kept(c, text);
-    for v in attached_values(text) {
+    for v in attached_documents(text) {
         learn_argv_values(c, &v);
         c.learn(&v);
     }
 }
 
 /// Learns the names in TEXT, a file's, and gives the end of it that the
-/// report keeps (`LOG_LINES`).
+/// report keeps (`LOG_LINES`).  Of what is left out only the names are
+/// learned, not the addresses (`Collector::learn_cut`).
 fn learn_kept(c: &mut Collector, text: &str) -> String {
     learn_text_flags(c, text);
     let kept = tail(text, LOG_LINES);
@@ -982,10 +1008,10 @@ fn learn_kept(c: &mut Collector, text: &str) -> String {
 /// have replaced, from `Kind::plural` (its first words, without what a
 /// parenthesis adds), so it can't drift.
 fn not_redacted_line() -> String {
-    let kinds: Vec<&str> = crate::redact::Kind::ALL
-        .iter()
-        .map(|k| k.plural().split(" (").next().unwrap_or(""))
-        .collect();
+    let kinds = crate::redact::Kind::ALL.map(|kind| {
+        let plural = kind.plural();
+        plural.split_once(" (").map_or(plural, |(first, _)| first)
+    });
     format!(
         "NOT redacted: it holds this machine's {}, as they are.\n",
         kinds.join(", ")
@@ -993,29 +1019,30 @@ fn not_redacted_line() -> String {
 }
 
 /// The line for the terminal, never the file, that names the addresses still
-/// in the report's TEXT (`redact::leftovers`): none when there are none.
+/// in the report's TEXT (`redact::leftovers`), the first few: none when there
+/// are none.
 fn left_line(text: &str) -> String {
+    // autorewritten
+    const NAMED_MAX: usize = 8;
     let left = crate::redact::leftovers(text);
     if left.is_empty() {
         return String::new();
     }
+    let named = left[..left.len().min(NAMED_MAX)].join(", ");
+    let more = if left.len() > NAMED_MAX { ", ..." } else { "" };
     format!(
-        "Still in the file: {}{}\n  These look like e-mail or IP addresses: look at them before you post it.\n",
-        left.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
-        if left.len() > 8 { ", ..." } else { "" }
+        "Still in the file: {named}{more}\n  These look like e-mail or IP addresses: look at them before you post it.\n"
     )
 }
 
 /// Options with the names in --key-file NAME=FILE redacted, to run against
 /// the redacted layout (a crypttab name such as luks-UUID changes with it).
 fn redacted_opts(o: &Options, r: &Redactor) -> Options {
-    let mut o = o.clone();
-    o.key_files = o
-        .key_files
-        .iter()
-        .map(|(n, f)| (r.text(n), f.clone()))
-        .collect();
-    o
+    let mut redacted = o.clone();
+    for (name, _) in &mut redacted.key_files {
+        *name = r.text(name);
+    }
+    redacted
 }
 
 pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {

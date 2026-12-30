@@ -1808,6 +1808,8 @@ mod tests {
         AtQuestion,
         /// When the gauge is shown again, which is followed to its end.
         AtGauge,
+        /// After the gauge, which says OK without a look at it.
+        AfterGauge,
         /// By itself, or not at all.
         Never,
     }
@@ -1908,6 +1910,9 @@ mod tests {
                 } else if self.ends == Ends::AtGauge {
                     fs::write(dir.join("gate"), "").unwrap();
                     wait_until("the gauge to see the end", || tick() == Tick::Done);
+                } else if self.ends == Ends::AfterGauge {
+                    fs::write(dir.join("gate"), "").unwrap();
+                    return self.ui.progress(d, &mut || Tick::Done);
                 }
             }
             let ticks = &mut self.ticks;
@@ -2094,8 +2099,9 @@ The fake's restore: not reached.
         // autorewritten
         let long = "x".repeat(cap::LINE + 1);
         let cases = [
-            (Some(true), "a\u{1b}b\nc", Some("done"), "yes", "a?b?c".to_string(), "done"),
-            (Some(false), long.as_str(), None, "no", format!("{}>", "x".repeat(cap::LINE - 1)), "not reached"),
+            (Some(true), "a\u{1b}b\nc", Some("done"), "yes", "a?b?c".to_string(), "done.".to_string()),
+            (None, "", Some(long.as_str()), "unanswered", String::new(), format!("{}>", "x".repeat(cap::LINE - 22))),
+            (Some(false), long.as_str(), None, "no", format!("{}>", "x".repeat(cap::LINE - 1)), "not reached.".to_string()),
         ];
         for (restore, address, run, yes, shown, ended) in cases {
             let mut seen = Seen { machine: Some(2), action: Some(0), restore, password_chars: 9, ..Seen::default() };
@@ -2104,7 +2110,7 @@ The fake's restore: not reached.
             assert_eq!(page(&mut ui, PAGES - 1, &mut seen), Answer::Ok(()));
             let want = format!(
                 "Done: The end of the demo\nMachine 3, action 1, restore {yes}, a password of 9 characters, and the address:\n\
-                 {shown}\nThe fake's restore: {ended}.\n[OK '-' Ok][Back '-' Back]"
+                 {shown}\nThe fake's restore: {ended}\n[OK '-' Ok][Back '-' Back]"
             );
             assert_eq!(ui.shown, [want]);
         }
@@ -2124,7 +2130,7 @@ The fake's restore: not reached.
             // From the menu to the password and the address, and on again.
             Reply::Back,
             Reply::Back,
-            Reply::Text("sftp://y".into()),
+            Reply::Text(" sftp://y ".into()),
             secret("h\u{e9}c"),
             Reply::Pick(4),
             Reply::No,
@@ -2135,7 +2141,10 @@ The fake's restore: not reached.
         ]);
         let mut seen = Seen::default();
         assert_eq!(tour(&mut ui, 0, &mut seen), (PAGES - 1, Answer::Ok(())));
-        assert_eq!((seen.machine, seen.address.as_str(), seen.action, seen.restore), (Some(1), "sftp://y", Some(4), Some(false)));
+        assert_eq!(
+            (seen.machine, seen.address.as_str(), seen.action, seen.restore),
+            (Some(1), " sftp://y ", Some(4), Some(false))
+        );
         assert_eq!((seen.password_chars, seen.password.unwrap().expose()), (3, "h\u{e9}c".as_bytes()));
         assert_eq!(seen.run.as_deref(), Some("not run"));
         let kinds = "radio radio radio input password menu password input password menu yes_no view progress message message";
@@ -2231,7 +2240,9 @@ The fake's restore: not reached.
         let start = |more: &str| format!(r#"{{"event":"start"{more}}}"#);
         let refusal = |more: &str| format!(r#"{{"format":"bko-holt-error"{more}}}"#);
         let refused = refusal(r#","schema":1"#);
+        assert_eq!((STAGES_MAX, TAIL_MAX, MISSING_MAX, CMDS_MAX), (32, 20, 4096, 5000), "the tests use their names");
         for (input, want, events) in [
+            (format!(r#"{{"event":"{}"}}"#, "e".repeat(33)), "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee> before start", 1),
             (r#"{"event":"stage","stage":"x"}"#.to_string(), "stage before start", 1),
             (
                 start(r#","format":"bko-holt-events","schema":2"#),
@@ -2260,7 +2271,9 @@ The fake's restore: not reached.
         }
         let mut f = Follow::new();
         f.feed(b"\xff\n", 0);
+        f.fail("another".to_string());
         assert_eq!(word(&f.error), Some("an event line that isn't UTF-8"));
+        assert_eq!(fed("\"\r\n").error, fed("\"\n").error, "a \\r before the newline goes");
     }
 
     #[test]
@@ -2300,6 +2313,7 @@ The fake's restore: not reached.
         assert_eq!((f.part, f.bytes, f.total, &f.now, &f.doing), (None, None, None, &None, &None));
         let states = |f: &Follow| f.stages.iter().map(|s| (s.state, s.from_ms, s.took_ms)).collect::<Vec<_>>();
         assert_eq!(states(&f), [(State::Done, 1000, None), (State::Waiting, 0, None), (State::Running, 3000, None)]);
+        assert!(f.text(0).as_str().starts_with("  [x] Make partitions\n"), "how long it took isn't known");
         // stage_done: checked or not said is done; a clock gone back is 0.
         f.now = Some(o("x"));
         f.doing = Some(o("x"));
@@ -2328,6 +2342,7 @@ The fake's restore: not reached.
         for (events, all, stage, why) in [
             (vec![would], (1, 0), (1, 0, 0), None),
             (vec![not], (0, 1), (0, 1, 0), Some(NotDry::Ran)),
+            (vec![ran, END], (0, 1), (0, 1, 0), Some(NotDry::Ran)),
             (vec![ran, done], (0, 1), (0, 1, 1), Some(NotDry::Ran)),
             (vec![ran, bad, ran, done], (0, 2), (0, 2, 1), Some(NotDry::Ran)),
             // A command that would run has no cmd_done: it ran after all.
@@ -2341,6 +2356,8 @@ The fake's restore: not reached.
         let f = started(&format!("{would}\n{ran}"));
         assert_eq!(strs(&f.cmds), ["boot 1/2: a b ?", "boot: /sbin/zfs"]);
         assert_eq!((word(&f.doing), word(&f.now)), (Some("making datasets"), Some("making datasets")));
+        let f = started(&format!(r#"{{"event":"cmd","argv":[{}]}}"#, vec!["\"w\""; 65].join(",")));
+        assert_eq!(f.cmds[0].as_str(), format!("?: {}", ["w"; 64].join(" ")));
         // Only the last CMDS_MAX are kept.
         let many: Vec<String> = (0..CMDS_MAX + 2).map(|i| format!(r#"{{"event":"cmd","argv":["{i}"],"would":true}}"#)).collect();
         let f = started(&many.join("\n"));
@@ -2429,7 +2446,9 @@ The fake's restore: not reached.
     fn what_a_restore_would_copy() {
         // autorewritten
         let of = |json: &str| {
-            let f = started(&format!(r#"{{"event":"stage_done","stage":"boot","checked":false,"would_restore":{json}}}"#));
+            // The last stage_done is the one that counts.
+            let mut f = started(r#"{"event":"stage_done","stage":"boot","would_restore":{"files":5}}"#);
+            feed(&mut f, 0, &format!(r#"{{"event":"stage_done","stage":"boot","checked":false,"would_restore":{json}}}"#));
             f.stages[1].would_restore.clone()
         };
         let all = WouldRestore { files: Some(31904), bytes: Some(710_088_947), not_run: 2 };
@@ -2447,7 +2466,10 @@ The fake's restore: not reached.
         // autorewritten
         let f = started(r#"{"event":"keys_done"}"#);
         assert!(f.keys_done && !f.stopping);
-        assert_eq!(word(&started(r#"{"event":"restart_needed","next":"boot"}"#).restart_next), Some("boot"));
+        assert_eq!(
+            word(&started(r#"{"event":"restart_needed","next":"a stage of more than 32 characters"}"#).restart_next),
+            Some("a stage of more than 32 charact>")
+        );
         assert_eq!(word(&started(r#"{"event":"restart_needed"}"#).restart_next), Some("?"));
         let f = started(r#"{"event":"stopping","signal":"SIGTERM"}"#);
         assert!(f.stopping && f.now == f.doing);
@@ -2592,6 +2614,8 @@ The fake's restore: not reached.
             (format!("{{\"event\":\"skip\",\"stage\":\"boot\"}}\n{END}"), exit(0), unclear, "bko-holt ended with exit status 0, but it skipped a stage for a reason this bko-rescue doesn't know, so the disks' status would have to be read first.  SAFE", "unclear: a stage skipped for an unknown reason"),
             (END.to_string(), exit(0), unclear, "bko-holt ended with exit status 0, but stage partition never began, so the disks' status would have to be read first.  SAFE", "unclear: stage partition never began"),
             (format!("{THROUGH}\n{END}"), exit(3), broke, "bko-holt's end event says exit 0, and it ended with exit status 3.  SAFE", "failed (exit status 3)"),
+            (END.to_string(), exit(3), broke, "bko-holt's end event says exit 0, and it ended with exit status 3.  SAFE", "failed (exit status 3)"),
+            (format!("{{\"event\":\"skip\",\"stage\":\"boot\"}}\n{END}"), exit(3), broke, "bko-holt's end event says exit 0, and it ended with exit status 3.  SAFE", "failed (exit status 3)"),
             (end(4), killed(), broke, "bko-holt's end event says exit 4, and it ended with killed by a signal.  SAFE", "failed (killed by a signal)"),
             (THROUGH.to_string(), None, broke, "bko-holt ended with no exit status and without its end event.  SAFE", "failed (no exit status, no end event)"),
             (format!("{failed}\n{END}"), exit(0), broke, "Stage boot failed: it broke:\n    EFI\n\nA command (grub) failed.\n\nbko-holt ended with exit status 0.  SAFE", "failed in boot: cmd_failed (exit status 0)"),
@@ -2652,7 +2676,7 @@ The fake's restore: not reached.
         // A skipped stage's commands (boot has 3) aren't asked for.
         let counted =
             |n: usize| START.replace("\"stages\"", &format!("\"stage_commands\":{{\"partition\":{n},\"boot\":3}},\"stages\""));
-        let (one, two) = (counted(1), counted(2));
+        let (none, one, two) = (counted(0), counted(1), counted(2));
         let through = format!("{THROUGH}\n");
         for (start, body, want) in [
             (START, "", Some(("partition", "never began"))),
@@ -2661,6 +2685,7 @@ The fake's restore: not reached.
             (START, "{\"event\":\"skip\",\"stage\":\"partition\"}\n", Some(("boot", "never began"))),
             (START, through.as_str(), None),
             (two.as_str(), through.as_str(), Some(("partition", "showed 1 of its 2 commands"))),
+            (none.as_str(), through.as_str(), Some(("partition", "showed 1 of its 0 commands"))),
             (one.as_str(), through.as_str(), None),
         ] {
             let f = fed(&format!("{start}\n{body}"));
@@ -2827,8 +2852,11 @@ The fake's restore: not reached.
         let line = format!("{{\"event\":\"progress\",\"bytes\":1}}{}\n", " ".repeat(993));
         let n = 2 * EVENTS_PER_POLL / line.len();
         fs::write(d.join("events.txt"), format!("{START}\n{}{END}\n", line.repeat(n))).unwrap();
-        let fake = sh_fake(&d, &format!("cat '{}'", d.join("events.txt").display()));
+        let fake = sh_fake(&d, &format!("{}\ncat '{}'", wait_for_gate(&d), d.join("events.txt").display()));
         let mut run = start(&fake, &d);
+        // An end read while the fake still runs isn't the events' end.
+        run.poll();
+        fs::write(d.join("gate"), "").unwrap();
         wait_for_exit(&run);
         for look in 1..=2 {
             run.poll();
@@ -2890,9 +2918,9 @@ The fake's restore: not reached.
         fs::write(&err, b"one\x1b[31m\r\n\ntw\xffo").unwrap();
         assert_eq!(strs(&run.stderr_lines()), ["one?[31m", "", "tw?o"]);
         // 64 KiB are 8192 lines of eight bytes: "a" is before them.
-        fs::write(&err, format!("a\n{}{}\n", "1234567\n".repeat(8191), "z".repeat(7))).unwrap();
+        fs::write(&err, format!("a\n{}{}", "1234567\n".repeat(8191), "z".repeat(8))).unwrap();
         let lines = run.stderr_lines();
-        assert_eq!((lines.len(), lines[0].as_str(), lines[8191].as_str()), (8192, "1234567", "zzzzzzz"));
+        assert_eq!((lines.len(), lines[0].as_str(), lines[8191].as_str()), (8192, "1234567", "zzzzzzzz"));
         fs::write(&err, "y".repeat(600)).unwrap();
         assert_eq!(run.stderr_lines()[0].width(), cap::LOG_LINE);
         fs::remove_file(&err).unwrap();
@@ -3036,6 +3064,11 @@ Each key shows as a *.
             assert_eq!(goes_on, when == Ends::AtGauge);
             key_is_gone(&d);
         }
+        // A gauge left too early: the page still waits for the fake's end.
+        let mut ui = Watched::gated(&d, Ends::AfterGauge, [pw(), Reply::Ok, Reply::Ok]);
+        let mut seen = Seen::default();
+        assert_eq!(restore(&mut ui, &sh_fake(&d, &ends), &mut seen), Answer::Ok(()));
+        assert_eq!(seen.run.as_deref(), Some("done"), "{:?}", ui.shown);
         fs::remove_dir_all(&d).unwrap();
     }
 }

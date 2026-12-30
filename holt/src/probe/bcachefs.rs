@@ -125,41 +125,63 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 
 #[cfg(test)]
 pub mod sample {
-    /// A bcachefs superblock at 4 KiB in a 64 KiB image: version 1.13,
-    /// 4 KiB blocks, 256 KiB btree nodes, crc32c, siphash, ACLs.
-    pub fn image(label: &str, compression: u64) -> Vec<u8> {
-        let mut img = vec![0u8; 65536];
-        let s = &mut img[4096..4608];
-        s[16..18].copy_from_slice(&((1u16 << 10) | 13).to_le_bytes());
-        s[18..20].copy_from_slice(&((1u16 << 10) | 13).to_le_bytes());
-        s[24..40].copy_from_slice(&super::MAGICS[1]);
-        for i in 0..16u8 {
-            s[40 + i as usize] = 0x40 + i;
-            s[56 + i as usize] = 0x80 + i;
+    /// A 64 KiB image that is zero but for the superblock at 4 KiB, which is
+    /// zero but for FIELDS: where each starts in it, and its bytes.
+    fn with_superblock(fields: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut img = vec![0; 65536];
+        let sb = &mut img[4096..4608];
+        for &(at, bytes) in fields {
+            sb[at..][..bytes.len()].copy_from_slice(bytes);
         }
-        s[72..72 + label.len()].copy_from_slice(label.as_bytes());
-        s[120..122].copy_from_slice(&8u16.to_le_bytes());
-        s[123] = 1;
-        let f0: u64 = 1 | (512 << 12) | (1 << 40) | (1 << 44) | (1 << 48) | (1 << 52) | (1 << 56);
-        let f1: u64 = 2 | (compression << 4);
-        s[144..152].copy_from_slice(&f0.to_le_bytes());
-        s[152..160].copy_from_slice(&f1.to_le_bytes());
         img
+    }
+
+    /// A bcachefs superblock (`struct bch_sb`) at 4 KiB in a 64 KiB image:
+    /// version 1.13, 4 KiB blocks, 256 KiB btree nodes, crc32c, siphash, ACLs,
+    /// one device, one replica.  COMPRESSION is the option's number (0
+    /// none, 3 zstd).
+    pub fn image(label: &str, compression: u64) -> Vec<u8> {
+        // autorewritten
+        let version = ((1_u16 << 10) + 13).to_le_bytes();
+        let magic = b"\xc6\x85\x73\xf6\x66\xce\x90\xa9\xd9\x6a\x60\xcf\x80\x3d\xf7\xef";
+        let uuid = 0x40414243_4445_4647_4849_4a4b4c4d4e4f_u128.to_be_bytes();
+        let user_uuid = 0x80818283_8485_8687_8889_8a8b8c8d8e8f_u128.to_be_bytes();
+        let flags0 = 1_u64 // initialized
+            | (512 << 12) // btree node size, in sectors
+            | (1 << 40) // metadata checksum
+            | (1 << 44) // data checksum
+            | (1 << 48) // metadata replicas
+            | (1 << 52) // data replicas
+            | (1 << 56); // ACLs
+        let flags1 = 2 | (compression << 4); // 2: siphash
+        with_superblock(&[
+            (16, &version),
+            (18, &version), // version_min
+            (24, magic),
+            (40, &uuid),
+            (56, &user_uuid),
+            (72, label.as_bytes()),
+            (120, &8_u16.to_le_bytes()), // block size, in sectors
+            (123, &[1]),                 // number of devices
+            (144, &flags0.to_le_bytes()),
+            (152, &flags1.to_le_bytes()),
+        ])
     }
 
     /// A bcache superblock (`struct cache_sb_disk`) at 4 KiB in a 64 KiB
     /// image: VERSION 1 a backing device's, 3 a cache device's.  No
     /// checksum: the probe doesn't read it.
     pub fn bcache(version: u64) -> Vec<u8> {
-        let mut img = vec![0u8; 65536];
-        let s = &mut img[4096..4608];
-        s[8..16].copy_from_slice(&8u64.to_le_bytes());
-        s[16..24].copy_from_slice(&version.to_le_bytes());
-        s[24..40].copy_from_slice(&super::MAGICS[0]);
-        s[40..56].fill(0xb1);
-        s[56..72].fill(0x5e);
-        s[192..194].copy_from_slice(&8u16.to_le_bytes());
-        img
+        // autorewritten
+        let magic = b"\xc6\x85\x73\xf6\x4e\x1a\x45\xca\x82\x65\xf5\x7f\x48\xba\x6d\x81";
+        with_superblock(&[
+            (8, &8_u64.to_le_bytes()), // offset: the sector it is at
+            (16, &version.to_le_bytes()),
+            (24, magic),
+            (40, &[0xb1; 16]),           // uuid
+            (56, &[0x5e; 16]),           // set_uuid
+            (192, &8_u16.to_le_bytes()), // block size, in sectors
+        ])
     }
 }
 

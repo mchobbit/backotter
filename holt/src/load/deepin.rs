@@ -51,52 +51,78 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 }
 
 /// The check of a restored deepin at T, as a shell script; D is the dump's
-/// `boot.deepin`.  For every entry of grub.cfg that boots Roota with
-/// deepin's `ostree=`: its kernel and initrds are on the restored `/boot`,
-/// through the link `/boot/boot` that their paths go by.  For every
-/// deployment in status.list: its checkout, its base deployment on Roota
-/// and its layers.  And the two filesystems have the UUIDs the initramfs
-/// looks for.
+/// `boot.deepin`.  The filesystems are the ones deepin looks for
+/// (`CHECK_FILESYSTEMS`), and what each GRUB entry (`CHECK_GRUB`) and each
+/// deployment (`check_deployments`, `CHECK_LAYERS`) needs is there.
 ///
-/// A status.list other than the dump's is a warning (the backup was taken
-/// after a deploy the dump didn't see, and its layers aren't the dump's
-/// then), as are a deployment no entry boots, which only can't be rolled
-/// back to, and a pending merge or cleanup, which deepin's next start does.
-/// The errors come last, ended by a count, so the last lines of a failure
-/// (all the terminal shows of it) name what failed.
+/// The backup may have been taken after a deploy the dump didn't see: a
+/// status.list other than the dump's is a warning, and its layers aren't
+/// the dump's then.  The errors come last, ended by a count, so the last
+/// lines of a failure (all the terminal shows of it) name what failed.
+///
+/// The dump's values are only in the variables set at the script's start
+/// (its first line, or several: the layers have a line each), each through
+/// `shell_quote`; the parts after them are the same for every dump.
 pub fn check_script(t: &str, d: &Value) -> String {
-    use super::shell_quote;
-    let get = |k: &str| shell_quote(d.get(k).and_then(Value::as_str).unwrap_or_default());
+    // autorewritten
+    let q = super::shell_quote;
+    let text = |key| q(d.get_str(key).unwrap_or_default());
     // Each deployment's layers, "ID PATH" a line, from the tree's root.
-    let layers: Vec<String> = d
-        .get("deployments")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|x| {
-            let id = x.str_at(&["id"]).unwrap_or_default().to_string();
-            strs(x.get("layers"))
-                .into_iter()
-                .map(move |l| format!("{id} {l}"))
-        })
-        .collect();
-    format!(
-        r#"set -f; t=$(readlink -f {t}) || exit 1; root={root}; data={data}; want={list}; layers={layers}; errs=; nbad=0
-err() {{ errs="${{errs}}deepin: $*
-"; nbad=$((nbad + 1)); }}
-warn() {{ echo "deepin: warning: $*" >&2; }}
-uuid() {{ findmnt -n -o UUID -M "$1" 2>/dev/null || :; }}
+    let mut layers = Vec::new();
+    for deployment in d.arr_at(&["deployments"]) {
+        let id = deployment.get_str("id").unwrap_or_default();
+        let paths = strs(deployment.get("layers"));
+        layers.extend(paths.iter().map(|path| format!("{id} {path}")));
+    }
+    let vars = format!(
+        "set -f; t=$(readlink -f {}) || exit 1; root={}; data={}; want={}; layers={}; errs=; nbad=0\n",
+        q(t),
+        text("root_uuid"),
+        text("data_uuid"),
+        q(&strs(d.get("status_list")).join(" ")),
+        q(&layers.join("\n")),
+    );
+    [
+        &vars,
+        CHECK_SAYS,
+        CHECK_FILESYSTEMS,
+        CHECK_GRUB,
+        &check_deployments(),
+        CHECK_LAYERS,
+        CHECK_VERDICT,
+    ]
+    .concat()
+}
+
+/// `err` keeps an error for the end, `warn` says a warning at once.
+const CHECK_SAYS: &str = r#"err() { errs="${errs}deepin: $*
+"; nbad=$((nbad + 1)); }
+warn() { echo "deepin: warning: $*" >&2; }
+"#;
+
+/// The two filesystems have the UUIDs GRUB and the initramfs look for
+/// (where findmnt tells none, nothing is said), and `/boot/boot` is the link
+/// that grub.cfg's paths go by.
+const CHECK_FILESYSTEMS: &str = r#"uuid() { findmnt -n -o UUID -M "$1" 2>/dev/null || :; }
 u=$(uuid "$t"); [ -z "$u" ] || [ "$u" = "$root" ] || err "the filesystem at / is $u, not Roota's $root"
 u=$(uuid "$t/persistent"); [ -z "$u" ] || [ "$u" = "$data" ] || err "the filesystem at /persistent is $u, not $data, which the initramfs looks for"
 l=$(readlink "$t/boot/boot") || l=
 [ "$l" = . ] || err "/boot/boot isn't the link to . that grub.cfg's /boot/... paths go by"
-cfg="$t/boot/grub/grub.cfg"; n=0; plain=0; files=
+"#;
+
+/// For every entry of grub.cfg that boots Roota with deepin's `ostree=`: its
+/// kernel and initrds, which `$files` lists, are on the restored `/boot`.
+/// Another system's entry (os-prober's) isn't checked: its files are its own.
+/// One of the entries starts the default deployment, whose kernel, unlike a
+/// rollback's, isn't under `/boot/immutable`.  `$n` counts the kernels,
+/// `$plain` those that aren't under it.
+const CHECK_GRUB: &str = r#"cfg="$t/boot/grub/grub.cfg"; n=0; plain=0; files=
 if [ -f "$cfg" ]; then files=$(awk -v root="root=UUID=$root" '
-  $1 == "menuentry" || $1 == "submenu" {{ ours = 0 }}
-  $1 ~ /^linux(16|efi)?$/ {{ o = 0; r = 0; ours = 0
-    for (i = 3; i <= NF; i++) {{ if ($i ~ /^ostree=/) o = 1; if ($i == root) r = 1 }}
-    if (o && r) {{ ours = 1; print "linux " $2 }} }}
-  $1 ~ /^initrd(16|efi)?$/ && ours {{ for (i = 2; i <= NF; i++) print "initrd " $i }}' "$cfg" | sort -u)
+  $1 == "menuentry" || $1 == "submenu" { ours = 0 }
+  $1 ~ /^linux(16|efi)?$/ { o = 0; r = 0; ours = 0
+    for (i = 3; i <= NF; i++) { if ($i ~ /^ostree=/) o = 1; if ($i == root) r = 1 }
+    if (o && r) { ours = 1; print "linux " $2 } }
+  $1 ~ /^initrd(16|efi)?$/ && ours { for (i = 2; i <= NF; i++) print "initrd " $i }' "$cfg" | sort -u)
 else err "/boot/grub/grub.cfg isn't there"; fi
 while read -r k p; do
   case $p in '') continue ;; /*) ;; *) err "grub.cfg: $k $p isn't a path on /boot"; continue ;; esac
@@ -106,7 +132,16 @@ done <<END
 $files
 END
 [ "$plain" -gt 0 ] || err "grub.cfg has no entry that starts the default deployment from Roota ($root)"
-now=; nd=0
+"#;
+
+/// For every deployment in status.list: its config, its checkout and its
+/// base deployment on Roota.  Two things are only warnings: a deployment
+/// after the first that no entry boots, which only can't be rolled back to,
+/// and a pending merge or cleanup, which deepin's next start does.  `$now`
+/// has the ids found, as `$want` has the dump's, and `$nd` their number.
+fn check_deployments() -> String {
+    format!(
+        r#"now=; nd=0
 for i in $(sed '/:/d' "$t/{MARKER}"); do
   case $i in */* | .. | .) err "status.list names $i, no deployment's id"; continue ;; esac
   c="$t/persistent/ostree/data/$i"; nd=$((nd + 1))
@@ -123,23 +158,24 @@ for i in $(sed '/:/d' "$t/{MARKER}"); do
   done
 done
 [ "$nd" -gt 0 ] || err "status.list names no deployment"
-if [ "$now" = "$want" ]; then
+"#
+    )
+}
+
+/// Each deployment's layers are there, where status.list is the dump's.
+const CHECK_LAYERS: &str = r#"if [ "$now" = "$want" ]; then
   while read -r i p; do
     [ -z "$p" ] || [ -d "$t$p" ] || err "deployment $i: its layer $p isn't there"
   done <<END
 $layers
 END
 else warn "status.list names $now, the dump $want: the backup was taken after a deploy the dump didn't see"; fi
-[ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "deepin: $nbad of the things its start needs aren't in the restored tree" >&2; exit 1; }}
+"#;
+
+/// The errors and their count, or what was found.
+const CHECK_VERDICT: &str = r#"[ -z "$errs" ] || { printf %s "$errs" >&2; echo "deepin: $nbad of the things its start needs aren't in the restored tree" >&2; exit 1; }
 echo "deepin: $n kernels with their initramfs, $nd deployments with their bases"
-"#,
-        t = shell_quote(t),
-        root = get("root_uuid"),
-        data = get("data_uuid"),
-        list = shell_quote(&strs(d.get("status_list")).join(" ")),
-        layers = shell_quote(&layers.join("\n")),
-    )
-}
+"#;
 
 impl Builder<'_> {
     /// The LUKS volumes that crypttab opens with a key file of the restored
@@ -200,7 +236,9 @@ impl Builder<'_> {
             }
         }
     }
+}
 
+impl Builder<'_> {
     /// What isn't restored on deepin (plan problems).  D is `boot.deepin`.
     fn deepin_problems(&mut self, d: &Value) {
         if d.as_object().is_none() {

@@ -899,8 +899,10 @@ impl Ask for Terminal {
             }
             self.show("\nWrite these 12 words down, in order, and keep them as safe as the password.\nThey are shown once and stored nowhere:\n");
             self.put(rows.as_str());
-            self.line("\nPress Enter once they are written down.")?;
+            let enter = self.line("\nPress Enter once they are written down.");
+            // Off the screen before an error ends this.
             self.put(Self::CLEAR);
+            enter?;
             let ok = self.typed_back(w);
             // The words typed back were echoed: off the screen too, before
             // an error ends this.
@@ -1679,6 +1681,7 @@ pub(crate) mod tests {
         let again = "That isn't what was shown; they are shown again.\n";
         let asked = format!("{write_down}{CLEARED}Word N: Word N: {CLEARED}");
         let thrice = [&*asked; 3].join(again);
+        let none_asked = format!("{write_down}{CLEARED}");
         let one_asked = format!("{write_down}{CLEARED}Word N: {CLEARED}");
         let never = failed(
             "recovery_words",
@@ -1696,7 +1699,7 @@ pub(crate) mod tests {
                 Err(never),
                 thrice.clone(),
             ),
-            ("", Err(no_answer()), write_down.clone()),
+            ("", Err(no_answer()), none_asked),
             ("\n", Err(no_answer()), one_asked),
             ("\naction\n", Err(no_answer()), asked.clone()),
         ] {

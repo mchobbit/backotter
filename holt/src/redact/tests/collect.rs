@@ -73,6 +73,100 @@ fn stripped_strings_in_a_key_files_folder() {
     assert_eq!(r.unredact(&out), "--key-file x=/srv/zelda/my.key");
 }
 
+/// The names in a key file's folder are replaced, but not a folder that is
+/// called as the file is.
+#[test]
+fn names_in_a_key_files_path() {
+    // autorewritten
+    for (path, want) in [
+        ("/home/zelda/k", "/home/user1/keyfile1"),
+        ("/home/zelda/key`,", "/home/user1/keyfile1"),
+        ("/home/zo/.ssh/id_epona", "/home/user1/.ssh/keyfile1"),
+        ("/home/zo/my.zo", "/home/user1/keyfile1"),
+        ("/var/home/zelda/my.key", "/var/home/user1/keyfile1.key"),
+        ("/media/zelda/a/my.key", "/media/user1/a/keyfile1.key"),
+        ("/home/zelda/luks/luks", "/home/user1/luks/keyfile1"),
+        ("/etc/luks/luks", "/etc/luks/keyfile1"),
+    ] {
+        let mut c = Collector::new();
+        c.learn_key_file(path);
+        c.learn_text(path);
+        let r = c.seal();
+        let out = r.text(&format!("'{path}'"));
+        assert_eq!(out, format!("'{want}'"));
+        assert_eq!(r.unredact(&out), format!("'{path}'"));
+        assert!(r.summary(true).contains(&format!("{path} -> {want}")));
+    }
+}
+
+/// A key file's ending goes when it is a name learned anywhere, in any case,
+/// or holds a string to strip.
+#[test]
+fn a_name_as_a_key_files_ending() {
+    // autorewritten
+    for (path, want) in [
+        ("/root/key.ada", "/root/keyfile1"),
+        ("/root/key.ADA", "/root/keyfile1"),
+        ("/root/luks.oak", "/root/keyfile1"),
+        ("/root/key.xabc", "/root/keyfile1"),
+        ("/root/ada.key", "/root/keyfile1.key"),
+        ("/root/ada.bin", "/root/keyfile1.bin"),
+        ("/root/ada.pem", "/root/keyfile1.pem"),
+    ] {
+        let mut c = Collector::new();
+        c.learn_key_file(path);
+        c.learn_text("/home/ada/x");
+        c.learn_login(None, Some("oak"));
+        assert!(c.learn_strip("abc"));
+        assert_eq!(c.seal().text(path), want, "{path}");
+    }
+}
+
+/// The home that ZFS's `file://` key is in, which nothing else names.
+#[test]
+fn a_dumps_keylocation_in_a_home() {
+    // autorewritten
+    for (path, want) in [
+        ("/home/zelda/a.key", "/home/user1/keyfile1.key"),
+        ("/media/zelda/a/a.key", "/media/user1/a/keyfile1.key"),
+    ] {
+        for form in [
+            r#"{"keylocation": "file://PATH"}"#,
+            r#"{"keylocation": {"value": "file://PATH"}}"#,
+        ] {
+            let dump = |path| parse(&form.replace("PATH", path)).unwrap();
+            assert_eq!(redact(&dump(path)).0, dump(want));
+        }
+    }
+}
+
+/// In a blob a key file has its own pseudonym too: beside one whose name
+/// differs in case alone, and one that is a password file as well.
+#[test]
+fn key_files_in_blobs() {
+    // autorewritten
+    let mut c = Collector::new();
+    c.learn_secret("/home/zelda/password");
+    for file in ["long-name", "LONG-NAME", "password"] {
+        c.learn_key_file(&format!("/home/zelda/{file}"));
+    }
+    c.learn_text("/home/zelda/");
+    let r = c.seal();
+    for (file, text, blob) in [
+        ("long-name", "/home/user1/keyfile1", "/home/user1/keyfile1x"),
+        ("LONG-NAME", "/home/user1/keyfile2", "/home/user1/keyfile2x"),
+        ("password", "REDACTED1", "redacted1xxxxxxxxxxx"),
+    ] {
+        let path = format!("/home/zelda/{file}");
+        let dump = |s: &str| {
+            let hex = crate::bytes::hex(s.as_bytes());
+            parse(&format!(r#"{{"x_hex": "{hex}"}}"#)).unwrap()
+        };
+        assert_eq!(r.text(&path), text);
+        assert_eq!(r.value(&dump(&path)), dump(blob));
+    }
+}
+
 /// report-bug's --strip-file (RT10i): each string replaced wherever it
 /// is, inside words too, as an other identifier whose original the
 /// terminal's summary never shows; a short one is refused.

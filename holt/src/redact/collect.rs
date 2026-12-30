@@ -20,7 +20,7 @@ use super::tables::{
 use super::{Ident, Kind};
 
 /// Learns what to redact.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Collector {
     pub(super) idents: Vec<Ident>,
     /// UUID-shaped values that name a type (partition types, EFI vendors).
@@ -558,6 +558,8 @@ impl Collector {
             self.key_path(t);
         } else if key == "keylocation" || (key == "value" && parent == "keylocation") {
             if let Some(p) = t.strip_prefix("file://") {
+                // A home is one only where a path starts.
+                self.scan(p);
                 self.key_path(p);
             }
         } else if HEX_KEYS.contains(&key) || (key == "value" && HEX_KEYS.contains(&parent)) {

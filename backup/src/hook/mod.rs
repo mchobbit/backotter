@@ -506,7 +506,8 @@ impl Session {
 
 /// The hooks among HOOKS whose `pre` or `post` command others than root
 /// could change (`exec::unsafe_command`), a line for each command: a run
-/// refuses them before any `pre` runs, as each would run as root.
+/// refuses them before any `pre` runs, as each would run as root.  Each is
+/// looked at again right before it starts (exec.rs).
 pub fn refused(hooks: &[Hook]) -> Vec<String> {
     // autorewritten
     let mut out = Vec::new();
@@ -1216,6 +1217,87 @@ mod tests {
         let mut rep = Report::default();
         s.run_pending(&mut rep).unwrap();
         assert!(rep.said.is_empty() && rep.hooks.is_empty() && !s.file.exists());
+    }
+
+    /// A script that is sound as the run starts, and is open to others once
+    /// the hook `opens` ran.
+    struct Opened {
+        script: String,
+        /// What it writes when it is started.
+        mark: PathBuf,
+        opens: Hook,
+        why: String,
+    }
+
+    fn opened(dir: &TempDir) -> Opened {
+        // autorewritten
+        let path = dir.path().join("cmd");
+        let mark = dir.path().join("mark");
+        std::fs::write(&path, format!("#!/bin/sh\n: > {}\n", mark.display())).unwrap();
+        chmod(&path, 0o755);
+        let script = path.to_str().unwrap().to_string();
+        let mut opens = hook("opens", None, None, OnFail::Fail);
+        opens.pre = Some(strings(&["chmod", "0777", &script]));
+        let why = format!(
+            "couldn't be started ({script} is refused, as it would run as root: {script} can be written by others than its owner (mode 0777)) (0 s)"
+        );
+        Opened {
+            script,
+            mark,
+            opens,
+            why,
+        }
+    }
+
+    #[test]
+    fn a_pre_others_can_change_by_now_isnt_started() {
+        // autorewritten
+        for on_fail in [OnFail::Fail, OnFail::Warn] {
+            let dir = closed_dir();
+            let o = opened(&dir);
+            let hooks = [
+                o.opens.clone(),
+                hook("late", Some(&o.script), Some(NOWHERE), on_fail),
+            ];
+            let mut s = session(&dir, None);
+            let mut rep = Report::default();
+            let done = s.pres(&hooks, &mut rep);
+            let told = format!("hook late pre {}", o.why);
+            assert_eq!(rep.hooks[1].line(), told);
+            if on_fail == OnFail::Fail {
+                assert_stop(done, "hook_failed", &format!("{told}: nothing saved"));
+            } else {
+                done.unwrap();
+                assert!(rep.said[0].starts_with(&told), "{:?}", rep.said);
+            }
+            // As after any pre that couldn't be started.
+            assert_eq!(s.owed, [owed("late", "now")]);
+            assert_eq!(s.covered, ["opens.service"]);
+            assert!(!o.mark.exists());
+        }
+    }
+
+    /// Said and struck, a killed run's too: it is in no later run's way.
+    #[test]
+    fn a_post_others_can_change_by_now_isnt_started() {
+        // autorewritten
+        let dir = closed_dir();
+        let mut o = opened(&dir);
+        o.opens.post = Some(vec![o.script.clone()]);
+        let mut s = session(&dir, None);
+        let mut rep = Report::default();
+        s.pres(&[o.opens], &mut rep).unwrap();
+        let left = s.owed.clone();
+        s.posts(&mut rep);
+        assert_eq!(rep.said, [format!("hook opens post {}", o.why)]);
+        assert!(s.owed.is_empty() && !s.file.exists() && !o.mark.exists());
+
+        pending::write(&s.file, &left).unwrap();
+        let mut rep = Report::default();
+        s.run_pending(&mut rep).unwrap();
+        let told = format!("hook opens post (left by a killed run) {}", o.why);
+        assert_eq!(rep.said[1..], [format!("{told} (struck all the same)")]);
+        assert!(!s.file.exists() && !o.mark.exists());
     }
 
     #[test]

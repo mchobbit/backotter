@@ -2080,10 +2080,14 @@ What was decided where the text above left it open:
   wrapper's pipe), by `close_range(CLOSE_RANGE_CLOEXEC)`, on kernels
   before 5.11 marked one by one up to the soft limit (at most 131072).
 - A hook's commands (`pre` and `post`, resolved, each folder on the way,
-  as named and as its links lead) must be root's (or the run's user's)
-  and writable by no one else (a sticky folder allowed): else the run
-  stops before any `pre` (exit 1 `hook_failed`, nothing saved), a dry run
-  and setup say so.  An answers file others than its owner could write,
+  as named and link by link) must be root's (or the run's user's)
+  and writable by no one else (a sticky folder allowed, but a link in one
+  that others may write to must itself be root's or the run's user's): else
+  the run stops before any `pre` (exit 1 `hook_failed`, nothing saved), a dry run
+  and setup say so.  Each is looked at again right before it starts, a
+  killed run's `post` too: one others could change by then, or that isn't
+  there, isn't started, and counts as any that couldn't be.  An answers
+  file others than its owner could write,
   or not root's (or setup's user's), is refused (exit 2): its hooks run as
   root, its target gets the whole system.
 - Output: a line is filtered whole up to 64 KiB, then cut into 4 KiB
@@ -2282,8 +2286,8 @@ this spec left it open:
 - `bko-holt --repo-file FILE` (load, luks-headers, snapshot-layout) reads
   the address from a 0600 file of its own user as each archiver step
   starts, sets `RUSTIC_REPOSITORY` and `RESTIC_REPOSITORY` in that step's
-  environment only, and takes the password's forms (as typed, encoded,
-  decoded) out of the archiver's stderr and of its stdout as logged.  An
+  environment only, and takes the password (each byte as itself or as
+  `%XX`) out of the archiver's stderr and of its stdout as logged.  An
   address whose login could be read as anything else is refused (a raw
   '/', '?', '#', '\' or '@' in the password, a port that isn't a number:
   rustic-bko would quote it whole in its error); bko-backup checks

@@ -35,9 +35,12 @@
 //! `hooks-pending` recorded it), before the next run's pending `post`s.
 
 use crate::rustic::redact::Redactor;
+use bko_holt::recovery::{zeroize_bytes, zeroize_string};
 use std::collections::VecDeque;
-use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::Metadata;
+use std::io::{ErrorKind, Read, Write};
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -185,33 +188,128 @@ pub fn resolve(argv0: &str) -> Result<PathBuf, String> {
 }
 
 /// Why the command ARGV0 (as `resolve` finds it) mustn't run as root: it,
-/// or a folder on its way (as named and as its links lead), is one another
-/// user could change.  None: it may (or isn't there: its call fails as not
-/// started).
+/// or a folder or link on its way (as named and as its links lead), is one
+/// another user could change.  None: it may (or isn't there: its call fails
+/// as not started).
 pub fn unsafe_command(argv0: &str) -> Option<String> {
-    let named = resolve(argv0).ok()?;
-    let real = std::fs::canonicalize(&named).ok().filter(|r| *r != named);
-    let me = bko_holt::sys::euid();
-    std::iter::once(&named)
-        .chain(&real)
-        .flat_map(|way| way.ancestors())
-        .find_map(|p| others_can_change(p, me))
+    unsafe_path(&resolve(argv0).ok()?).ok()?
 }
 
-/// Why another user could change P, a file or folder: it belongs to one who
-/// is neither root nor ME (the run's own), or others than its owner may
-/// write it (a folder with the sticky bit set excepted: only a file's owner
-/// may replace it there).  None too when P can't be looked at.
-fn others_can_change(p: &Path, me: u32) -> Option<String> {
+/// `unsafe_command` for NAMED, an absolute path.
+///
+/// # Errors
+///
+/// Nothing on its way is unsafe, but it isn't there (or can't be looked at).
+fn unsafe_path(named: &Path) -> std::io::Result<Option<String>> {
+    // autorewritten
+    let real = std::fs::canonicalize(named).ok().filter(|r| r != named);
+    let me = bko_holt::sys::euid();
+    let (seen, end) = way(named);
+    // The two ends' own folders first, each from the command up: what is
+    // told is the nearest to it.
+    let why = std::iter::once(named)
+        .chain(real.as_deref())
+        .flat_map(Path::ancestors)
+        .find_map(|p| others_can_change(p, &std::fs::metadata(p).ok()?, me))
+        .or_else(|| seen.iter().find_map(|(p, m)| others_can_change(p, m, me)));
+    match why {
+        Some(why) => Ok(Some(why)),
+        None => end.map(|()| None),
+    }
+}
+
+/// Whether EXE (as `resolve` gives it) may be started now: the run's start
+/// looked at it, but it may be another by now, or not have been there.
+///
+/// Between this and the exec no other user can put another in its place:
+/// each folder, link and file on its way was there, and is one only root or
+/// the run's user can change or replace.  That holds for none that is
+/// missing (in a sticky folder anybody may make it in that instant), so a
+/// command that isn't there is never tried.
+///
+/// # Errors
+///
+/// Why it may not.
+fn may_start(exe: &Path) -> Result<(), String> {
+    let shown = exe.display();
+    match unsafe_path(exe) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(format!(
+            "{shown} is refused, as it would run as root: {why}"
+        )),
+        Err(e) => Err(format!("{shown}: {e}")),
+    }
+}
+
+/// Every folder and link the kernel goes through from `/` to NAMED (an
+/// absolute path), and the file at its end, in that order.  With an error
+/// they are as far as it gets: one isn't there, or there are too many links.
+fn way(named: &Path) -> (Vec<(PathBuf, Metadata)>, std::io::Result<()>) {
+    // autorewritten
+    /// Linux's limit: one more and the path can't be opened.
+    const MOST_LINKS: usize = 40;
+    let mut seen = Vec::new();
+    let mut links = 0;
+    // No link in it, so its parent is its `..`.
+    let mut at = PathBuf::new();
+    let mut ahead = named.to_path_buf();
+    loop {
+        let mut names = ahead.components();
+        let Some(name) = names.next() else {
+            return (seen, Ok(()));
+        };
+        let rest = names.as_path().to_path_buf();
+        if matches!(name, Component::ParentDir | Component::CurDir) {
+            if name == Component::ParentDir {
+                at.pop();
+            }
+            ahead = rest;
+            continue;
+        }
+        let next = at.join(name);
+        let m = match next.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) => return (seen, Err(e)),
+        };
+        let target = m.is_symlink().then(|| std::fs::read_link(&next));
+        seen.push((next.clone(), m));
+        ahead = match target {
+            None => {
+                at = next;
+                rest
+            }
+            Some(Ok(to)) if links < MOST_LINKS => {
+                links += 1;
+                to.join(rest)
+            }
+            Some(Ok(_)) => return (seen, Err(std::io::Error::other("too many links"))),
+            Some(Err(e)) => return (seen, Err(e)),
+        };
+    }
+}
+
+/// Why another user could change P, a file, folder or link (M is what it
+/// is): it belongs to one who is neither root nor ME (the run's own), or
+/// others than its owner may write it (a folder with the sticky bit set
+/// excepted: only a file's or link's owner may replace it there).
+fn others_can_change(p: &Path, m: &Metadata, me: u32) -> Option<String> {
     // autorewritten
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(p).ok()?;
+    if m.is_symlink() {
+        // Nobody can write to a link, only put another in its place.  Its
+        // owner can where a sticky folder lets others write; in a closed
+        // one a link of any user's is harmless (tar unpacks such).
+        let folder = p.parent().map(std::fs::metadata);
+        if matches!(folder, Some(Ok(f)) if f.mode() & 0o022 == 0) {
+            return None;
+        }
+    }
     let (owner, mode) = (m.uid(), m.mode());
     if owner != 0 && owner != me {
         return Some(format!("{} belongs to user {owner}", p.display()));
     }
     let sticky_folder = m.is_dir() && mode & 0o1000 != 0;
-    if mode & 0o022 != 0 && !sticky_folder {
+    if mode & 0o022 != 0 && !sticky_folder && !m.is_symlink() {
         return Some(format!(
             "{} can be written by others than its owner (mode {:04o})",
             p.display(),
@@ -487,8 +585,15 @@ impl Shared {
     /// RAW, a line read (up to `READ_MAX` bytes), filtered whole, then
     /// kept in pieces of at most `LINE_MAX` bytes.
     fn line(&self, raw: &[u8]) {
-        let text = String::from_utf8_lossy(raw);
+        let mut copy = String::new();
+        let text = if let Ok(text) = std::str::from_utf8(raw) {
+            text
+        } else {
+            copy = lossy(raw);
+            &copy
+        };
         let line = self.redactor.line(text.trim_end_matches(['\n', '\r']));
+        zeroize_string(&mut copy);
         for piece in pieces(&line, LINE_MAX) {
             self.log_piece(piece);
             self.keep_in_tail(piece);
@@ -539,33 +644,107 @@ fn cut_char(raw: &[u8]) -> usize {
     }
 }
 
+/// RAW as `String::from_utf8_lossy` has it, its room taken at once: a
+/// string that grew would leave copies of it in memory.
+fn lossy(raw: &[u8]) -> String {
+    // autorewritten
+    const BAD: char = char::REPLACEMENT_CHARACTER;
+    let mut text = String::with_capacity(raw.len() * BAD.len_utf8());
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            text.push(BAD);
+        }
+    }
+    text
+}
+
+/// Output read and not filtered yet, so it may hold a secret: it is only
+/// here, in room that never grows, and wiped once done with.
+struct Raw {
+    /// `READ_MAX` bytes, all 0 but those of `at`.
+    bytes: Box<[u8]>,
+    at: Range<usize>,
+}
+
+impl Raw {
+    fn new() -> Raw {
+        Raw {
+            bytes: vec![0; READ_MAX].into(),
+            at: 0..0,
+        }
+    }
+
+    fn held(&self) -> &[u8] {
+        &self.bytes[self.at.clone()]
+    }
+
+    /// Reads once from PIPE, to behind what is held (less than `READ_MAX`):
+    /// how many bytes came, 0 at its end.
+    fn fill(&mut self, mut pipe: impl Read) -> std::io::Result<usize> {
+        // autorewritten
+        let Range { start, end } = self.at;
+        let len = end - start;
+        self.bytes.copy_within(start..end, 0);
+        zeroize_bytes(&mut self.bytes[start.max(len)..end]);
+        self.at = 0..len;
+        loop {
+            match pipe.read(&mut self.bytes[len..]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+                Ok(n) => {
+                    self.at.end += n;
+                    return Ok(n);
+                }
+            }
+        }
+    }
+
+    /// Hands the first N bytes held to S, as a line, and wipes them.
+    fn line(&mut self, n: usize, s: &Shared) {
+        let line = &mut self.bytes[self.at.start..][..n];
+        s.line(line);
+        zeroize_bytes(line);
+        self.at.start += n;
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.bytes);
+    }
+}
+
 /// Reads PIPE to its end, a line at a time (at most `READ_MAX` bytes, a
 /// character cut at that edge carried to the next), then says so on DONE.
-fn read(pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
+fn read(mut pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
     // autorewritten
-    let mut pipe = std::io::BufReader::new(pipe);
-    let mut raw = Vec::new();
+    let mut raw = Raw::new();
+    // How many of the bytes held are known to have no line break.
+    let mut seen = 0;
     loop {
-        let room = (READ_MAX - raw.len()) as u64;
-        let got = pipe.by_ref().take(room).read_until(b'\n', &mut raw);
-        if matches!(got, Ok(0) | Err(_)) {
-            break;
-        }
-        // Short of `READ_MAX`, it is the line's end, or the output's.
-        let carried = if raw.len() < READ_MAX {
-            0
-        } else {
-            cut_char(&raw)
+        let held = raw.held();
+        let line = match held[seen..].iter().position(|b| *b == b'\n') {
+            Some(at) => seen + at + 1,
+            None if held.len() == READ_MAX => READ_MAX - cut_char(held),
+            None => {
+                seen = held.len();
+                if matches!(raw.fill(&mut pipe), Ok(0) | Err(_)) {
+                    break;
+                }
+                continue;
+            }
         };
-        let end = raw.len() - carried;
-        s.line(&raw[..end]);
-        raw.drain(..end);
+        raw.line(line, s);
+        seen = 0;
     }
-    // A character never finished, or what came before an error.
-    if !raw.is_empty() {
-        s.line(&raw);
+    // The last line has no break, or an error came.
+    let left = raw.held().len();
+    if left > 0 {
+        raw.line(left, s);
     }
-    raw.fill(0);
+    // Wiped before the call may end.
+    drop(raw);
     let _ = done.send(());
 }
 
@@ -602,6 +781,7 @@ impl Running {
         // autorewritten
         let argv0 = c.argv.first().ok_or("an empty command")?;
         let exe = resolve(argv0)?;
+        may_start(&exe)?;
         let mut child = command(&exe, c)
             .spawn()
             .map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -1032,6 +1212,122 @@ mod tests {
         assert_eq!(unsafe_command(&link), open(&links, "0777"));
     }
 
+    /// Each link's own folder counts, not only the first's and the last's.
+    #[test]
+    fn a_chain_of_links_is_followed_link_by_link() {
+        // autorewritten
+        use std::os::unix::fs::symlink;
+        let desk = Desk::new("chain");
+        let [a, b, c] = ["a", "b", "c"].map(|d| desk.path(d));
+        for d in [&a, &b, &c] {
+            std::fs::create_dir(d).unwrap();
+            chmod(d, 0o755);
+        }
+        std::fs::write(format!("{c}/dump"), "").unwrap();
+        chmod(&format!("{c}/dump"), 0o755);
+        // A file's link, relative, then absolute; and a folder's.
+        symlink("../b/dump", format!("{a}/dump")).unwrap();
+        symlink(format!("{c}/dump"), format!("{b}/dump")).unwrap();
+        symlink("../b/.././c", format!("{a}/dir")).unwrap();
+        for named in [format!("{a}/dump"), format!("{a}/dir/dump")] {
+            assert_eq!(unsafe_command(&named), None);
+            for (mode, why) in [
+                (0o1777, None),
+                (
+                    0o777,
+                    Some(format!(
+                        "{b} can be written by others than its owner (mode 0777)"
+                    )),
+                ),
+            ] {
+                chmod(&b, mode);
+                assert_eq!(unsafe_command(&named), why, "{named}");
+                chmod(&b, 0o755);
+            }
+        }
+    }
+
+    /// In a sticky folder a link's owner may turn it elsewhere, in a closed
+    /// one he can't.
+    #[test]
+    fn a_link_is_its_owner_s_to_change() {
+        // autorewritten
+        let desk = Desk::new("owner");
+        let link = desk.path("sh");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        let (on_the_way, end) = way(Path::new(&link));
+        end.unwrap();
+        let (p, m) = on_the_way
+            .iter()
+            .find(|(p, _)| p.ends_with("sh") && p.is_symlink())
+            .unwrap();
+        let me = std::os::unix::fs::MetadataExt::uid(m);
+        // To another user it is another's, but for root's.
+        let theirs = (me != 0).then(|| format!("{} belongs to user {me}", p.display()));
+        for (mode, why) in [(0o755, None), (0o1777, theirs)] {
+            chmod(&desk.path(""), mode);
+            assert_eq!(others_can_change(p, m, me + 1), why, "{mode:o}");
+            assert_eq!(others_can_change(p, m, me), None, "whatever its mode");
+        }
+    }
+
+    /// The kernel's way, to its end or as far as it gets.
+    #[test]
+    fn the_way_is_the_kernel_s() {
+        // autorewritten
+        use std::os::unix::fs::symlink;
+        let desk = Desk::new("way");
+        // Its own way may have links (a TMPDIR's).
+        let top = desk.dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(top.join("d/e")).unwrap();
+        std::fs::write(top.join("d/f"), "").unwrap();
+        for (link, to) in [
+            ("rel", "d/e"),
+            ("up", "./rel/../f"),
+            ("abs", top.join("up").to_str().unwrap()),
+            ("gone", "d/none/f"),
+            ("loop", "loop"),
+        ] {
+            symlink(to, top.join(link)).unwrap();
+        }
+        let mut from_root: Vec<PathBuf> = top.ancestors().map(PathBuf::from).collect();
+        from_root.reverse();
+        // "" is where an absolute target starts at `/` again.
+        for (named, want) in [
+            ("d/./e/", &["", "d", "d/e"][..]),
+            // `..` is the folder's the link leads to.
+            ("rel/../f", &["", "rel", "d", "d/e", "d/f"]),
+            ("abs", &["", "abs", "", "up", "rel", "d", "d/e", "d/f"]),
+            ("gone", &["", "gone", "d"]),
+            ("none/f", &[""]),
+        ] {
+            let mut stops = Vec::new();
+            for w in want {
+                match *w {
+                    "" => stops.extend_from_slice(&from_root),
+                    w => stops.push(top.join(w)),
+                }
+            }
+            let (got, end) = way(&top.join(named));
+            let got: Vec<PathBuf> = got.into_iter().map(|(p, _)| p).collect();
+            assert_eq!(got, stops, "{named}");
+            assert_eq!(end.is_ok(), top.join(named).exists(), "{named}");
+        }
+        // 40 links are followed, not 41.
+        let mut to = "d/f".to_string();
+        for n in 1..=41 {
+            let link = format!("n{n}");
+            symlink(&to, top.join(&link)).unwrap();
+            to = link;
+        }
+        for (first, opens) in [("n40", true), ("n41", false), ("loop", false)] {
+            let (got, end) = way(&top.join(first));
+            assert_eq!(got.last().unwrap().0 == top.join("d/f"), opens, "{first}");
+            assert_eq!(end.is_ok(), opens, "{first}");
+            assert_eq!(top.join(first).exists(), opens, "{first}");
+        }
+    }
+
     /// A path of another user than root and this one: made by root, else
     /// found, if this machine has one.
     fn another_user_s(desk: &Desk) -> Option<(String, u32)> {
@@ -1424,18 +1720,66 @@ mod tests {
         assert_eq!(lines.last().unwrap(), "\u{fffd}");
     }
 
+    /// A pipe that gives one of these at each read, then its end.  The room
+    /// it is given must hold nothing of what was read before.
+    struct Reads<I>(I);
+
+    impl<I: Iterator<Item = std::io::Result<&'static [u8]>>> Read for Reads<I> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(buf.iter().all(|b| *b == 0), "output left in memory");
+            let got = self.0.next().unwrap_or(Ok(b""))?;
+            buf[..got.len()].copy_from_slice(got);
+            Ok(got.len())
+        }
+    }
+
+    #[test]
+    fn output_done_with_is_wiped() {
+        let reads = ["pw hunter2 horse\nhun", "ter2", " horse\n\nx\ny", "\nend"];
+        let pipe = Reads(reads.into_iter().map(|r| Ok(r.as_bytes())));
+        assert_eq!(lines_of(pipe), ["pw ***", "***", "", "x", "y", "end"]);
+    }
+
+    /// All but what is held is 0 at each step, the stretch a move leaves too.
+    #[test]
+    fn only_what_is_held_is_in_memory() {
+        // autorewritten
+        let desk = Desk::new("raw");
+        let s = desk.shared();
+        let mut raw = Raw::new();
+        let holds = |raw: &Raw, at: Range<usize>, held: &[u8]| {
+            assert_eq!((&raw.at, raw.held()), (&at, held));
+            let rest = [&raw.bytes[..at.start], &raw.bytes[at.end..]].concat();
+            assert!(rest.iter().all(|b| *b == 0), "{at:?}");
+        };
+        assert_eq!(raw.fill(&b"one\nthree and"[..]).unwrap(), 13);
+        raw.line(4, &s);
+        holds(&raw, 4..13, b"three and");
+        assert_eq!(raw.fill(&b" 4\n"[..]).unwrap(), 3);
+        holds(&raw, 0..12, b"three and 4\n");
+        raw.line(12, &s);
+        holds(&raw, 12..12, b"");
+        assert_eq!(desk.lines(), ["P one", "P three and 4"]);
+    }
+
+    /// As std's, in the room first taken.
+    #[test]
+    fn bytes_that_are_no_characters_are_replaced() {
+        for raw in [
+            &b""[..],
+            b"caf\xe9 au lait",
+            b"\xff\xfe\xfd",
+            b"a\xf0\x9f\xa6",
+        ] {
+            let text = lossy(raw);
+            assert_eq!(text, String::from_utf8_lossy(raw));
+            assert!(text.len() <= 3 * raw.len());
+        }
+    }
+
     #[test]
     fn output_that_can_t_be_read_ends_there() {
         // autorewritten
-        /// A pipe that gives one of these at each read, then its end.
-        struct Reads<I>(I);
-        impl<I: Iterator<Item = std::io::Result<&'static [u8]>>> Read for Reads<I> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let got = self.0.next().unwrap_or(Ok(b""))?;
-                buf[..got.len()].copy_from_slice(got);
-                Ok(got.len())
-            }
-        }
         let broken = Err(std::io::Error::other("broken"));
         let pipe = Reads([Ok(&b"a\nb"[..]), broken, Ok(b"c\n")].into_iter());
         // What came before the error is kept, nothing asked for after it.
@@ -1571,6 +1915,48 @@ mod tests {
             );
             assert_eq!(desk.lines(), [format!("hook t pre: $ {}", argv.join(" "))]);
         }
+    }
+
+    /// However it was when the run started.
+    #[test]
+    fn a_command_others_could_change_isnt_started() {
+        // autorewritten
+        let desk = Desk::new("again");
+        let [bin, dump] = ["bin", "bin/dump"].map(|p| desk.path(p));
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(&dump, "#!/bin/sh\necho ran\n").unwrap();
+        let argv = words(&[&dump]);
+        for (bin_mode, mode, open) in [
+            (0o755, 0o755, None),
+            (0o1777, 0o755, None),
+            (0o755, 0o777, Some((&dump, "0777"))),
+            (0o777, 0o755, Some((&bin, "0777"))),
+        ] {
+            chmod(&dump, mode);
+            chmod(&bin, bin_mode);
+            let Some((p, mode)) = open else {
+                // Not run: a file just written may be busy, in a child
+                // another test is starting.
+                assert_eq!(may_start(Path::new(&dump)), Ok(()));
+                continue;
+            };
+            let o = run(&pre(&argv));
+            let why = format!(
+                "{dump} is refused, as it would run as root: {p} can be written by others than its owner (mode {mode})"
+            );
+            assert_eq!((o.end, o.tail), (End::NotStarted(why), vec![]));
+        }
+    }
+
+    /// Another user could make it once it was looked for.
+    #[test]
+    fn a_missing_command_is_never_tried() {
+        let desk = Desk::new("missing");
+        chmod(&desk.path(""), 0o1777);
+        let gone = desk.path("gone");
+        assert_eq!(unsafe_command(&gone), None);
+        let why = format!("{gone}: No such file or directory (os error 2)");
+        assert_eq!(may_start(Path::new(&gone)), Err(why));
     }
 
     /// Run again with stacks no thread can have (the test harness then runs

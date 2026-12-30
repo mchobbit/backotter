@@ -1,43 +1,58 @@
-//! How runs are started (docs/design/bko-backup.md, "CLI" and Setup step
-//! 11): a systemd timer, or a cron file where there is no systemd, each
-//! checked live before setup says it is set up.  The texts and the checks'
-//! readings are here; the host writes the files and runs the commands.
+//! What starts the daily run (docs/design/bko-backup.md, "CLI" and Setup
+//! step 11): a systemd timer, or a cron file where systemd isn't the init.
+//! Only texts here: those setup writes, and the reading of what tells it
+//! that the timer or a cron daemon is live.  live.rs writes the files and
+//! runs the commands.
+//!
+//! `testvm/test2/tests/test_backup_package_scripts.py` takes the service, the
+//! two cron lines, `UNIT_DIR` and `CRON_FILE` out of this source by pattern:
+//! change how they are written here only together with it.
 
 use std::fmt::Write as _;
 
-/// Where the units and the cron file go.
+/// The folder of `TIMER` and `SERVICE`.
 pub const UNIT_DIR: &str = "/etc/systemd/system";
+/// It names no service, so systemd starts the one of the same name, `SERVICE`.
 pub const TIMER: &str = "bko-backup.timer";
 pub const SERVICE: &str = "bko-backup.service";
+/// Without a dot: Debian's cron passes over a name with one.
 pub const CRON_FILE: &str = "/etc/cron.d/bko-backup";
 
 /// What starts runs on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scheduler {
-    /// systemd is the init (`/run/systemd/system`): the timer.
+    /// systemd is the init (`/run/systemd/system` is there): the timer.
     Systemd,
-    /// A cron daemon that reads `/etc/cron.d` is running: how it is shown,
-    /// and whether its lines there name the user (cronie's, Debian's and
-    /// Vixie's do; dcron's run as root and have no such field).
-    Cron { daemon: String, user_field: bool },
+    /// A cron daemon that reads `/etc/cron.d` is running.
+    Cron {
+        /// The daemon as messages name it (`cron_reader`).
+        daemon: String,
+        /// Whether its lines in `/etc/cron.d` name the user: cronie's,
+        /// Debian's and Vixie's do; dcron's have no such field and run as
+        /// root.
+        user_field: bool,
+    },
 }
 
-/// The service: one run, never prompting, at low priority.  Exit 4 (a
-/// drive not plugged in, a busy system) is no failure: the timer tries
-/// again, and the journal says why.  Stopped (`systemctl stop`, a
-/// shutdown) as Run step 0 says: the SIGTERM to bko-backup only
-/// (`KillMode=mixed`; its stop flag stops a `pre`'s group and rustic-bko,
-/// and the `post`s owed then run, a lock still held by its holder), the
-/// SIGKILL to what is left once it ends, or `STOP_S` seconds after the
-/// SIGTERM (`stop_timeout_s`: room for every `post`).
+/// The service: one run of EXE, which never prompts, at low priority.
 ///
-/// EXE is started through env: `SELinux` labels a file in /usr/local/lib
-/// as a library (`lib_t`), and a unit that starts one directly stays in
-/// systemd's own domain (`init_t`), which may not use the disks or the
-/// backup drive.  env has a program's label.  It replaces itself with EXE,
-/// so the main process is bko-backup, as `KillMode=mixed` needs.  Without
-/// `SyslogIdentifier` the journal would name the lines `env`.
+/// - `SuccessExitStatus=4`: a run put off (a drive not plugged in, a busy
+///   system) is no failure.  The journal says why, and the timer's next run,
+///   a day later, tries again.
+/// - `KillMode=mixed`: a stop (`systemctl stop`, a shutdown) sends SIGTERM
+///   to bko-backup only, which stops a running `pre` and rustic-bko and then
+///   runs the `post`s owed: a process that holds a lock for a hook has to
+///   live until then.  What is left when bko-backup ends, or `STOP_S`
+///   seconds after the SIGTERM (`stop_timeout_s`), gets SIGKILL.
+/// - `/usr/bin/env`: `SELinux` labels a file in /usr/local/lib as a library
+///   (`lib_t`), and a program systemd starts from there stays in systemd's
+///   own domain (`init_t`), which may not use the disks or the backup drive.
+///   env has a program's label.  It replaces itself with EXE, so bko-backup
+///   is still the main process, the one `KillMode=mixed` signals.
+/// - `SyslogIdentifier`: without it the journal would name the lines `env`.
+/// - `LimitCORE=0`: no core dump, as the run has passwords in memory.
 pub fn service_unit(exe: &str, stop_s: u64) -> String {
+    // autorewritten
     // DECISION(unit-through-env): the unit starts bko-backup through /usr/bin/env, on every
     // system and from both folders, and sets no SELinux label or rule.
     // Alternative: a label with a policy rule, or another folder for the tarball's bundle.
@@ -66,22 +81,19 @@ LimitCORE=0
     )
 }
 
-/// The way out of a run stopped without its hooks: rustic-bko stopped,
-/// the tree and the snapshots released, the result written (systemd's
-/// default stop timeout).
+/// The seconds a stopped run gets for all but its hooks: to stop rustic-bko,
+/// release the tree and the snapshots and write the result.
 pub const STOP_BASE_S: u64 = 90;
 
-/// The service's stop timeout for HOOKS: `STOP_BASE_S`, a running `pre`'s
-/// stop (`exec::GRACE`), and each `post`'s own timeout and grace (a stopped
-/// run still runs every `post` owed, one after another).  Setup writes it
-/// from config.json's hooks: hooks changed by hand need setup again.
+/// The service's stop timeout for HOOKS, in seconds: `STOP_BASE_S`, the
+/// grace of the one `pre` that may be running, and the timeout and grace of
+/// every `post`, since a stopped run still runs all those owed, one after
+/// another.  Setup writes it from config.json's hooks: after a change there
+/// by hand, setup must run again.
 pub fn stop_timeout_s(hooks: &[crate::config::Hook]) -> u64 {
     let grace = crate::hook::exec::GRACE.as_secs();
-    let pre = if hooks.iter().any(|h| h.pre.is_some()) {
-        grace
-    } else {
-        0
-    };
+    let has_pre = hooks.iter().any(|h| h.pre.is_some());
+    let pre = if has_pre { grace } else { 0 };
     hooks
         .iter()
         .filter(|h| h.post.is_some())
@@ -89,9 +101,10 @@ pub fn stop_timeout_s(hooks: &[crate::config::Hook]) -> u64 {
         .fold(STOP_BASE_S + pre, u64::saturating_add)
 }
 
-/// The timer: daily, caught up after the machine was off, spread over an
-/// hour.
+/// The timer: a run daily, at a random moment of the hour after midnight, or
+/// caught up once the machine is on again.
 pub fn timer_unit() -> String {
+    // autorewritten
     "\
 # Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).
 [Unit]

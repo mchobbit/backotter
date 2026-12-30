@@ -29,56 +29,66 @@ impl Says {
     /// of assemble or format names it.
     pub(crate) fn makes(&self, name: &str) -> bool {
         let path = format!("/dev/{name}");
-        let of = |s: &String| {
-            s.match_indices(&path)
-                .filter_map(|(at, _)| s.get(at + path.len()..))
-                .any(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-        };
-        self.steps.iter().any(of)
+        // (After /dev/sda, a letter or digit is of another's name: sdaa, sda1.)
+        let longer = |rest: &str| rest.starts_with(|c: char| c.is_ascii_alphanumeric());
+        let named = |step: &String| step.split(&path).skip(1).any(|rest| !longer(rest));
+        self.steps.iter().any(named)
     }
 }
 
-/// What load says of a Linux system's dump whose `storage` is STORAGE, given
-/// the option it has for each disk whose table is all it could make of that:
-/// `--leave-out-disk` where it can't make the table either, or `--accept-empty`
-/// where a mount or fstab names the disk.  Not that such a dump has no boot
-/// loader.  None: its plan broke off (a panic), so nothing is known.
+/// What load says of a Linux system's dump whose `storage` is STORAGE, with
+/// the options a user has for it: `--leave-out-disk` for each disk whose table
+/// load can't make, where it can be left out, `--accept-empty` for each device
+/// that a mount or fstab names and that has nothing on it that load knows.
+/// Less what it says of a dump with no storage at all (that it has no boot
+/// loader, say): this one has nothing else either.  None: its plan broke off (a
+/// panic), so nothing is known.
 pub(crate) fn says(storage: Value) -> Option<Says> {
-    let of = |storage| super::caught(|| plan(storage)).ok();
-    let mut says = of(storage)?;
-    let always = of(Obj::new().build())?.refuses;
-    says.refuses.retain(|p| !always.contains(p));
+    let ask = |storage| super::caught(|| plan(storage)).ok();
+    let mut says = ask(storage)?;
+    let always = ask(Obj::new().build())?.refuses;
+    says.refuses.retain(|why| !always.contains(why));
     Some(says)
 }
 
-/// Takes out of STORAGE each content of a partition or a volume with a number
-/// that no device has (`impossible_numbers`).  Load refuses the dump for it,
-/// whatever the disks hold that are asked about (never such a one: a whole
-/// disk or array); or it doesn't look at it, for it makes nothing of it
-/// (sizes.rs `unmade`: a raw volume's, a raw partition's, what crypttab makes
-/// at each boot), which STORAGE alone doesn't say.  Here it would refuse
-/// everything, and each disk would keep its older table for that.
+/// Takes out of STORAGE each content of a disk's or a volume's partition, or a
+/// volume, with a number that no device has (`impossible_numbers`): here load
+/// would refuse everything for it, and each disk would keep its older table for
+/// that.
+///
+/// It says nothing of the disks that are asked about, whose own content is a
+/// whole disk's or array's and stays.  Load refuses the dump for it whatever they
+/// hold; or doesn't look at it, as it makes nothing of it (sizes.rs `unmade`: a
+/// raw volume's, a raw partition's, what crypttab makes at each boot), which
+/// STORAGE alone doesn't say.
 fn without_impossible(storage: &mut Value) {
-    let of = |c: &Value| {
-        let d = Obj::new().set("content", c.clone()).build();
-        let disks = Obj::new().set("disks", vec![d]).build();
-        impossible_numbers(&Obj::new().set("storage", disks).build()).is_some()
+    for disk in entries_mut(storage, "disks") {
+        entries_mut(disk, "partitions").for_each(clear_impossible);
+    }
+    for volume in entries_mut(storage, "dm_devices") {
+        clear_impossible(volume);
+        entries_mut(volume, "partitions").for_each(clear_impossible);
+    }
+}
+
+/// The entries of OF's list KEY, none where it has no such list.
+fn entries_mut<'a>(of: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    let list = of.get_mut(key).and_then(Value::as_array_mut);
+    list.into_iter().flatten()
+}
+
+/// Takes the content of DEVICE out if it has a number that no device has.
+fn clear_impossible(device: &mut Value) {
+    // autorewritten
+    let Some(content) = device.get("content") else {
+        return;
     };
-    let clear = |d: &mut Value| {
-        if d.get("content").is_some_and(of) {
-            d.put("content", Value::Null);
-        }
-    };
-    let list = |d: &mut Value, k: &str, f: &dyn Fn(&mut Value)| {
-        let a = d.get_mut(k).and_then(Value::as_array_mut);
-        a.into_iter().flatten().for_each(f);
-    };
-    let parts = |d: &mut Value| list(d, "partitions", &clear);
-    list(storage, "disks", &parts);
-    list(storage, "dm_devices", &|d| {
-        clear(d);
-        parts(d);
-    });
+    // (`impossible_numbers` takes a layout: one with this content alone.)
+    let disk = Obj::new().set("content", content.clone()).build();
+    let storage = Obj::new().set("disks", vec![disk]).build();
+    if impossible_numbers(&Obj::new().set("storage", storage).build()).is_some() {
+        device.put("content", Value::Null);
+    }
 }
 
 fn plan(mut storage: Value) -> Says {

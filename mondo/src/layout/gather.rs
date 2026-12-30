@@ -1,4 +1,4 @@
-//! All that is known of a backup, unparsed.
+//! All that `layout` needs of a backup, out of its media and unparsed.
 
 use super::left::IMAGE;
 use super::logfile::{self, Log};
@@ -16,13 +16,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufReader, Read};
 use std::sync::Arc;
 
-/// Of the log, unpacked.
+/// The most bytes of the log, unpacked.
 const LOG_MAX: u64 = 1 << 30;
 /// What the filter may keep: names, and their bytes.
 const KEPT_MAX: usize = 64 << 10;
 const KEPT_BYTES_MAX: usize = 16 << 20;
+/// The small files that are read, and their bytes all together.
 const FILES_MAX: usize = 256;
 const FILES_BYTES_MAX: u64 = 32 << 20;
+/// How many of them may be of LVM's volume groups, one for each.
 const GROUPS_MAX: usize = 64;
 
 /// `facts::read` takes it apart; a test can build one from fixtures without
@@ -49,8 +51,9 @@ pub struct Backup {
 ///
 /// # Errors
 ///
-/// A file list that can't be read, or too many names.
+/// A file list that can't be read, or too many names or small files.
 pub fn backup(media: &Media, tools: &Tools) -> Result<Backup, Refusal> {
+    // autorewritten
     let mut b = Backup {
         serial: media.serial.clone(),
         made: media.records.made.clone(),
@@ -58,26 +61,32 @@ pub fn backup(media: &Media, tools: &Tools) -> Result<Backup, Refusal> {
         ..Backup::default()
     };
     match log(media) {
-        Ok(l) => b.log = l,
+        Ok(log) => b.log = log,
         Err(text) => b.notes.push(Note {
             code: "no_log",
             text,
         }),
     }
     b.names.kept = kept(media)?;
-    let files: Vec<_> = small(&b.names)?;
+    let files = small(&b.names)?;
     b.files = media.small_files(tools, &b.names, &files, FILES_BYTES_MAX);
-    // `None` for what can't be a directory with nothing in it.
-    let maybe: Vec<_> = leaves(&b.names).map(|n| (n.to_owned(), 0)).collect();
-    let maybe = media.small_files(tools, &b.names, &maybe, 0).into_iter();
-    let empty = maybe.filter(|(_, s)| *s == Small::Unreadable(IS_DIR.into()));
-    b.dirs = empty.map(|(n, _)| n).collect();
+    b.dirs = empty_dirs(media, tools, &b.names);
     b.loaders = loaders(media, tools, &b.names);
     count(media, mount_points(&b), &mut b.names)?;
     Ok(b)
 }
 
-/// Counts all that NAMES has of the directories DIRS.
+/// Those of the `leaves` that are directories.
+fn empty_dirs(media: &Media, tools: &Tools, names: &Names) -> BTreeSet<String> {
+    // Only what each one is matters: of a file no byte is kept.
+    let leaves: Vec<_> = leaves(names).map(|n| (n.to_owned(), 0)).collect();
+    let found = media.small_files(tools, names, &leaves, 0).into_iter();
+    let dirs = found.filter(|(_, what)| *what == Small::Unreadable(IS_DIR.into()));
+    dirs.map(|(name, _)| name).collect()
+}
+
+/// Counts the names on MEDIA for the directories DIRS, and what room the big
+/// files took: all of NAMES but `kept`.
 ///
 /// # Errors
 ///
@@ -87,9 +96,10 @@ fn count(
     dirs: impl IntoIterator<Item = String>,
     names: &mut Names,
 ) -> Result<(), Refusal> {
+    // autorewritten
     let mut counter = Counter::new(dirs);
-    each_name(media, |n, set| {
-        counter.add(n, set);
+    each_name(media, |name, set| {
+        counter.add(name, set);
         Ok(())
     })?;
     for (name, bytes) in room::bigs(media) {

@@ -141,7 +141,7 @@ done
 prep() { GBT_ROOT=/tmp/g GBT_KERNEL=6.1.2-dist "$HERE/prep-$1.sh"; }
 source_root() {
     rm -rf /tmp/g; mkdir -p /tmp/g/{etc,boot,efi/loader/entries}
-    echo 'ID=gentoo' >/tmp/g/etc/os-release; echo 0123456789abcdef0123456789abcdef >/tmp/g/etc/machine-id
+    echo "ID='gentoo'" >/tmp/g/etc/os-release; echo 0123456789abcdef0123456789abcdef >/tmp/g/etc/machine-id
     m=0123456789abcdef0123456789abcdef; e=/tmp/g/efi/loader/entries/$m-6.1.2-dist.conf
     printf '%s\n' 'title      Gentoo Linux' 'version    6.1.2-dist' "machine-id $m" 'sort-key   gentoo' 'options    root=UUID=1 ro' \
         "linux      /$m/6.1.2-dist/linux" "initrd     /$m/6.1.2-dist/initrd" >"$e"
@@ -158,6 +158,20 @@ for p in token two-entries version link; do
     link) grep -q $'img\tsymlink\t.*\tinitramfs-6.1.2-dist.img.1.old\t' /tmp/probe.txt || no "the probe has no link" ;;
     esac
     is "probe's last line" "END PROBE" "$(tail -n 1 /tmp/probe.txt)"
+done
+# /etc/os-release: Gentoo's own has single quotes.  Each form is let in, a like one isn't.
+for p in token two-entries version link xattr; do
+    for id in "ID=gentoo" 'ID="gentoo"' "ID='gentoo'"; do
+        source_root; printf '%s\n' "NAME='Gentoo'" "$id" "PRETTY_NAME='Gentoo Linux'" >/tmp/g/etc/os-release
+        prep $p >/tmp/prep.txt 2>&1; rc=$?
+        # (xattr fails later on in this box, at the label.)
+        ! grep -q "isn't Gentoo" /tmp/prep.txt && [[ $rc == 0 || $p == xattr ]] && ok "prep-$p.sh takes $id" || no "prep-$p.sh with $id: $(tail -n 1 /tmp/prep.txt)"
+    done
+    for id in "ID=gentoox" "ID='gentoox'" "ID_LIKE=gentoo" "ID_LIKE='gentoo'" "ID='gentoo\"" "ID='gentoo" "ID=gentoo'"; do
+        source_root; printf '%s\n' "NAME='Gentoo'" "$id" >/tmp/g/etc/os-release
+        prep $p >/tmp/prep.txt 2>&1 && no "prep-$p.sh takes $id"
+        [[ $(cat /tmp/prep.txt) == "prep-$p: this isn't Gentoo: refused" ]] && ok "prep-$p.sh refuses $id" || no "prep-$p.sh with $id: $(tail -n 1 /tmp/prep.txt)"
+    done
 done
 source_root; prep xattr >/tmp/prep.txt 2>&1 && no "prep-xattr.sh passed where security.selinux can't be set" || ok "prep-xattr.sh fails where it can't: $(tail -n 1 /tmp/prep.txt)"
 for p in token two-entries version link xattr; do "$HERE/prep-$p.sh" >/dev/null 2>&1 && no "prep-$p.sh ran outside Gentoo"; done

@@ -4,7 +4,7 @@
 # Run as root in the guest's throwaway overlay.  (GBT_ROOT: gbt-test.sh's.)
 set -eu
 r=${GBT_ROOT:-}
-grep -Eqx 'ID="?gentoo"?' "$r/etc/os-release" || { echo "prep-token: this isn't Gentoo: refused" >&2; exit 1; }
+grep -Eqx "ID=(gentoo|\"gentoo\"|'gentoo')" "$r/etc/os-release" || { echo "prep-token: this isn't Gentoo: refused" >&2; exit 1; }
 id=$(cat "$r/etc/machine-id")
 [ "${#id}" = 32 ] || { echo "prep-token: no machine ID" >&2; exit 1; }
 d=$r/etc/kernel t=$r/etc/kernel/entry-token

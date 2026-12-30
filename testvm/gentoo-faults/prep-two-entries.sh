@@ -4,7 +4,7 @@
 # overlay.  (GBT_ROOT: gbt-test.sh's.)
 set -eu
 r=${GBT_ROOT:-}
-grep -Eqx 'ID="?gentoo"?' "$r/etc/os-release" || { echo "prep-two-entries: this isn't Gentoo: refused" >&2; exit 1; }
+grep -Eqx "ID=(gentoo|\"gentoo\"|'gentoo')" "$r/etc/os-release" || { echo "prep-two-entries: this isn't Gentoo: refused" >&2; exit 1; }
 set -- "$r/efi/loader/entries/$(cat "$r/etc/machine-id")"-*.conf
 if [ $# != 1 ] || [ ! -f "$1" ]; then echo "prep-two-entries: not one entry of this machine: $*" >&2; exit 1; fi
 n=${1%.conf}-again.conf

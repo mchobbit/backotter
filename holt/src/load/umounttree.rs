@@ -83,48 +83,54 @@ pub fn run(
     }
 }
 
-/// `bko-holt umount-tree T`.
+/// `bko-holt umount-tree T`, with ARGS what follows the subcommand's name.
+/// Gives back the exit status: 0 also when nothing was mounted, 1 for a
+/// failure, 2 for wrong usage.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     let [t] = args else {
         eprintln!("usage: bko-holt umount-tree TARGET");
         return 2;
     };
-    let read = || {
-        crate::bytes::read_to_string_bounded(std::path::Path::new("/proc/self/mountinfo"), 16 << 20)
-            .map_err(|e| format!("/proc/self/mountinfo: {e}"))
-    };
-    let umount = |p: &str| {
-        println!("umount {}", super::shell_quote(p));
-        let o = std::process::Command::new("umount")
-            .arg(p)
-            .env("LC_ALL", "C")
-            .output()
-            .map_err(|e| format!("umount: {e}"))?;
-        if o.status.success() {
-            return Ok(());
-        }
-        let err = String::from_utf8_lossy(&o.stderr);
-        Err(format!(
-            "umount {p} failed ({}){}",
-            o.status,
-            if err.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", err.trim())
+    match run(t, mountinfo, umount) {
+        Ok(done) => {
+            if done.is_empty() {
+                println!("umount-tree: nothing is mounted at or under {t}");
             }
-        ))
-    };
-    match run(t, read, umount) {
-        Ok(d) if d.is_empty() => {
-            println!("umount-tree: nothing is mounted at or under {t}");
             0
         }
-        Ok(_) => 0,
         Err(e) => {
             eprintln!("bko-holt umount-tree: {e}");
             1
         }
     }
+}
+
+/// The text of this process's mountinfo.
+fn mountinfo() -> Result<String, String> {
+    const MOUNTINFO: &str = "/proc/self/mountinfo";
+    crate::bytes::read_to_string_bounded(std::path::Path::new(MOUNTINFO), 16 << 20)
+        .map_err(|e| format!("{MOUNTINFO}: {e}"))
+}
+
+/// Prints `umount P`, then runs it.  An error has what umount said on stderr, in
+/// English whatever the locale.
+fn umount(p: &str) -> Result<(), String> {
+    // autorewritten
+    println!("umount {}", super::shell_quote(p));
+    let out = std::process::Command::new("umount")
+        .arg(p)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|e| format!("umount: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let failed = format!("umount {p} failed ({})", out.status);
+    Err(match String::from_utf8_lossy(&out.stderr).trim() {
+        "" => failed,
+        why => format!("{failed}: {why}"),
+    })
 }
 
 #[cfg(test)]

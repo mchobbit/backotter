@@ -99,60 +99,43 @@ impl Report {
     }
 }
 
-/// The capture table's last line (Consistency model), e.g. "3 of 4 file
+/// The capture table ROWS in one line (Consistency model), e.g. "3 of 4 file
 /// systems captured at one moment (each its own moment; a btrfs's
 /// subvolumes one after another); /boot/efi was read live and did not
 /// change".
 pub fn capture_line(rows: &[Capture]) -> String {
-    let n = rows.len();
-    let still: Vec<&Capture> = rows
+    // autorewritten
+    let at_one_moment = rows
         .iter()
-        .filter(|c| matches!(c.how, How::Snapshot | How::Quiescent))
-        .collect();
-    let unchanged: Vec<&str> = rows
-        .iter()
-        .filter(|c| c.how == How::LiveUnchanged)
-        .map(|c| c.path.as_str())
-        .collect();
-    let live: Vec<&str> = rows
-        .iter()
-        .filter(|c| c.how == How::Live)
-        .map(|c| c.path.as_str())
-        .collect();
-    let fs = |k: usize| {
-        if k == 1 {
-            "file system"
-        } else {
-            "file systems"
-        }
-    };
-    // No moment spans file systems, nor a btrfs's subvolumes (snapshotted
-    // one after another): said whenever one is counted.
-    let mut s = format!(
-        "{} of {n} {} captured at one moment{}",
-        still.len(),
-        fs(n),
-        if still.is_empty() {
-            ""
-        } else {
-            " (each its own moment; a btrfs's subvolumes one after another)"
-        }
+        .filter(|row| matches!(row.how, How::Snapshot | How::Quiescent))
+        .count();
+    let mut line = format!(
+        "{at_one_moment} of {} file system{} captured at one moment",
+        rows.len(),
+        if rows.len() == 1 { "" } else { "s" }
     );
-    if !unchanged.is_empty() {
-        s = format!(
-            "{s}; {} {} read live and did not change",
-            unchanged.join(", "),
-            if unchanged.len() == 1 { "was" } else { "were" }
-        );
+    if at_one_moment > 0 {
+        // Said even of one: it may be a btrfs, whose subvolumes are
+        // snapshotted one after another.
+        line.push_str(" (each its own moment; a btrfs's subvolumes one after another)");
     }
-    if !live.is_empty() {
-        s = format!(
-            "{s}; {} {} read live (files read at different moments)",
-            live.join(", "),
-            if live.len() == 1 { "was" } else { "were" }
-        );
+    for (how, read) in [
+        (How::LiveUnchanged, "read live and did not change"),
+        (How::Live, "read live (files read at different moments)"),
+    ] {
+        let paths: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.how == how)
+            .map(|row| row.path.as_str())
+            .collect();
+        let were = match paths.len() {
+            0 => continue,
+            1 => "was",
+            _ => "were",
+        };
+        line = format!("{line}; {} {were} {read}", paths.join(", "));
     }
-    s
+    line
 }
 
 /// `run --json`'s document for a run that ended DONE (Ok: checked with

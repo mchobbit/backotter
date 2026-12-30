@@ -849,7 +849,9 @@ efivarfs bound in):
      (a failed run leaves the restored one), with the restored
      `config.toml` as it is, host-only and validated against the restored
      mounts; refused without ugrd installed, with a detached header or a
-     key file missing at the dump.  The `bls` layout with systemd-boot
+     key file missing at the dump.  An image that is a symlink stays one:
+     the file it leads to is remade, or the step fails if that isn't a
+     regular file of the restored system.  The `bls` layout with systemd-boot
      (GF5): dracut remakes the initrd each systemd-boot entry names on the
      ESP, `ESP/TOKEN/KVER/initrd` (plain `DRACUT_ONE_IMAGE`: the ESP is
      vfat), only for entries under this machine's entry token (else its

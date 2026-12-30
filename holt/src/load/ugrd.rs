@@ -36,7 +36,12 @@ use crate::json::Value;
 /// `sh -c UGRD_ONE_IMAGE sh K IMAGE`: IMAGE remade by ugrd for kernel K.
 /// ugrd writes `.bko-holt-ugrd-K` in IMAGE's directory, which is moved over
 /// IMAGE.  When a step fails, or ugrd's file is empty, IMAGE stays as it was,
-/// and the script fails.  An IMAGE that is a symlink is replaced by a file.
+/// and the script fails.  Where IMAGE is a symlink, it stays, and all this is
+/// done to the file it leads to, under the restored system's root as the
+/// script runs in its chroot.  That must be a regular file, and not in one of
+/// the rescue system's file systems that load binds there (/dev, /proc, /sys
+/// and /run): else the script fails and changes nothing.  Where two kernels'
+/// images lead to one file, it ends up as the last one's.
 ///
 /// ugrd builds in `$TMPDIR/initramfs_build` (its `tmpdir`, /tmp by default)
 /// and leaves that there, with a copy of every key file it puts in the image.
@@ -61,6 +66,11 @@ use crate::json::Value;
 /// where it replaces no regular file.
 pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
     "k=$1; i=$2; ",
+    // A link: from here on i is the file it leads to, j.
+    r#"if [ -h "$i" ]; then j=$(readlink -f "$i"); "#,
+    r#"case $j in /dev/* | /proc/* | /sys/* | /run/*) f=; ;; *) f=$j ;; esac; "#,
+    r#"[ -f "$f" ] || { echo "ugrd: $i is a link to ${j:-nothing}, not to a regular file "#,
+    r#"of the restored system: its image isn't remade" >&2; exit 1; }; i=$j; fi; "#,
     // n: ugrd's file, beside the restored one, so that mv only renames it.
     r#"n="${i%/*}/.bko-holt-ugrd-$k"; "#,
     // The clean-up.  d: TMPDIR, once there is one.
@@ -777,13 +787,64 @@ mod tests {
         }
     }
 
-    /// An image that is a symlink is replaced by ugrd's file.
+    /// An image that is a symlink stays one, and the file it leads to, by
+    /// however many links, gets the new image with its own mode, with ugrd's
+    /// file beside it.
     #[test]
     fn one_image_a_link() {
         let b = Bench::with_image();
-        std::fs::rename(b.boot("i.img"), b.boot("real")).unwrap();
-        symlink("real", b.boot("i.img")).unwrap();
-        let made = texts(&["i.img 600: new", "real 640: old"]);
-        assert_eq!(b.run(WRITES), (0, String::new(), made));
+        std::fs::create_dir(b.dir.path().join("real")).unwrap();
+        let real = b.dir.path().join("real/i.img");
+        std::fs::rename(b.boot("i.img"), &real).unwrap();
+        symlink("../real/i.img", b.boot("next")).unwrap();
+        symlink("next", b.boot("i.img")).unwrap();
+        let links = texts(&["i.img -> next", "next -> ../real/i.img"]);
+        let writes = r#"echo "$n" >"$TMPDIR/../../beside"; printf new >"$n""#;
+        assert_eq!(b.run(writes), (0, String::new(), links));
+        let mode = real.metadata().unwrap().mode() & 0o7777;
+        assert_eq!(
+            (std::fs::read_to_string(&real).unwrap(), mode),
+            ("new".into(), 0o640)
+        );
+        let beside = real.parent().unwrap().canonicalize().unwrap();
+        let beside = beside.join(".bko-holt-ugrd-6.1").display().to_string();
+        assert_eq!(b.lines("beside"), [beside]);
+        assert_eq!(real.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    /// A link that leads to no regular file of the restored system is
+    /// refused, and nothing is changed.
+    #[test]
+    fn one_image_a_link_elsewhere() {
+        for to in [
+            "gone",
+            "gone/further",
+            "i.img",
+            ".",
+            "/dev/null",
+            "/proc/self/status",
+        ] {
+            let b = Bench::new();
+            symlink(to, b.boot("i.img")).unwrap();
+            let (status, said, left) = b.run(WRITES);
+            assert_eq!(
+                (status, left),
+                (1, texts(&[&format!("i.img -> {to}")])),
+                "{to}"
+            );
+            let link = b.boot("i.img").display().to_string();
+            let refusal = "of the restored system: its image isn't remade\n";
+            assert!(
+                said.starts_with(&format!("ugrd: {link} is a link to ")),
+                "{said}"
+            );
+            assert!(said.ends_with(refusal), "{said}");
+            assert!(
+                !b.lines("log")
+                    .iter()
+                    .any(|call| !call.starts_with("readlink ")),
+                "{to}"
+            );
+        }
     }
 }

@@ -303,42 +303,94 @@ fn mount_at_target_dir(dev: &str, rdev: u64, dry: bool) -> Result<(), Stop> {
     }
 }
 
+/// The lock, or why not: another run holds it (exit 4), or it can't be
+/// taken (exit 1).
+fn take_lock() -> Result<lock::Lock, Stop> {
+    use lock::{LOCK_DIR, LOCK_FILE};
+    lock::take(Path::new(LOCK_DIR), LOCK_FILE)
+        .map_err(|e| Stop::new(Exit::Failed, "lock_failed", e))?
+        .ok_or_else(|| {
+            let held = format!("another bko-backup run holds {LOCK_DIR}/{LOCK_FILE}");
+            Stop::new(Exit::Deferred, "busy", held)
+        })
+}
+
+fn enter_namespace() -> Result<ns::Namespace, Stop> {
+    ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))
+}
+
+/// Takes a killed run's leftovers away, each said.  One that couldn't be
+/// removed stops the run.
+fn sweep_leftovers(say: &mut dyn FnMut(&str)) -> Result<sweep::Swept, Stop> {
+    // autorewritten
+    let swept = sweep::sweep();
+    for s in &swept.removed {
+        say(&format!("swept a killed run's leftover: {s}"));
+    }
+    for s in &swept.left {
+        say(&format!("sweep: {s}"));
+    }
+    if swept.failed.is_empty() {
+        return Ok(swept);
+    }
+    let failed = swept.failed.join("; ");
+    Err(Stop::new(
+        Exit::Failed,
+        "sweep_failed",
+        format!("a killed run's leftovers couldn't be removed: {failed}"),
+    ))
+}
+
+/// INHIBIT (systemd-inhibit or elogind's) holding sleep, idle and the lid
+/// switch off for as long as the shell it runs lives.  The shell reads its
+/// standard input, a pipe whose write end only this process holds: EOF
+/// ends it (and the inhibitor) however this process ends, a kill -9
+/// included, with no PID to outlive.
+fn start_inhibitor(inhibit: &Path) -> std::io::Result<std::process::Child> {
+    // autorewritten
+    use std::process::Stdio;
+    std::process::Command::new(inhibit)
+        .args([
+            "--what=sleep:idle:handle-lid-switch",
+            "--mode=block",
+            "--who=bko-backup",
+            "--why=a backup is running",
+            "sh",
+            "-c",
+            "while read -r _; do :; done",
+            "bko-backup-awake",
+        ])
+        .env_clear()
+        .env("PATH", tool::PATH)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
 impl Host for System {
     fn paths(&self) -> &Paths {
         &self.paths
     }
 
     fn start(&mut self, how: Start, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        // autorewritten
         if bko_holt::sys::euid() != 0 {
             return Err(Stop::new(Exit::Refused, "not_root", "run it as root"));
         }
+        // Read now, for the calls after `ns::enter`.
         own_path()?;
         if how == Start::Status {
-            let n = ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))?;
-            self.namespace = Some(n);
+            self.namespace = Some(enter_namespace()?);
             return Ok(());
         }
-        let l = match lock::take(Path::new(lock::LOCK_DIR), lock::LOCK_FILE) {
-            Ok(Some(l)) => l,
-            Ok(None) => {
-                return Err(Stop::new(
-                    Exit::Deferred,
-                    "busy",
-                    format!(
-                        "another bko-backup run holds {}/{}",
-                        lock::LOCK_DIR,
-                        lock::LOCK_FILE
-                    ),
-                ));
-            }
-            Err(e) => return Err(Stop::new(Exit::Failed, "lock_failed", e)),
-        };
-        self.lock = Some(l);
-        let run = matches!(how, Start::Run { .. });
-        if run {
+        self.lock = Some(take_lock()?);
+        // Before the namespace, so that what they mount is in it too.
+        if matches!(how, Start::Run { .. }) {
             prepare::walk_automounts(say);
         }
-        let n = ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))?;
+        let n = enter_namespace()?;
         say(&format!(
             "in a private mount namespace ({}; init's {}), {} a tmpfs of its own",
             n.id,
@@ -354,37 +406,22 @@ impl Host for System {
         if dry {
             say("dry run: a killed run's snapshots aren't swept");
         } else {
-            let swept = sweep::sweep();
-            for s in &swept.removed {
-                say(&format!("swept a killed run's leftover: {s}"));
-            }
-            for s in &swept.left {
-                say(&format!("sweep: {s}"));
-            }
-            if !swept.failed.is_empty() {
-                return Err(Stop::new(
-                    Exit::Failed,
-                    "sweep_failed",
-                    format!(
-                        "a killed run's leftovers couldn't be removed: {}",
-                        swept.failed.join("; ")
-                    ),
-                ));
-            }
-            self.swept = swept;
+            self.swept = sweep_leftovers(say)?;
         }
-        prepare::solus_esp(say).map(|_| ())
+        prepare::solus_esp(say)?;
+        Ok(())
     }
 
     fn open_bundle(&mut self, say: &mut dyn FnMut(&str)) -> Result<Programs, Stop> {
+        // autorewritten
         let exe = own_path()?;
         let (dir, own) = Places::default().for_command(&exe)?;
-        let p = bundle::open(&dir, &self.paths.work)?;
+        let programs = bundle::open(&dir, &self.paths.work)?;
         let running = bko_holt::bytes::sha256_file(Path::new(SELF_EXE))
             .map_err(|e| Stop::new(Exit::Failed, "bundle", format!("{SELF_EXE}: {e}")))?;
         if own {
-            bundle::same_round(&p, &running)?;
-        } else if p.backup.as_ref() != Some(&running) {
+            bundle::same_round(&programs, &running)?;
+        } else if programs.backup.as_ref() != Some(&running) {
             say(&format!(
                 "{} is another version than the BackOtter installed in {}, whose bko-holt and rustic-bko it uses",
                 exe.display(),
@@ -392,8 +429,8 @@ impl Host for System {
             ));
         }
         self.paths.bundle = dir;
-        self.programs = Some(p.clone());
-        Ok(p)
+        self.programs = Some(programs.clone());
+        Ok(programs)
     }
 
     fn databases(&mut self) -> Vec<crate::hook::db::Db> {
@@ -405,8 +442,8 @@ impl Host for System {
     }
 
     fn now(&self) -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        std::time::UNIX_EPOCH
+            .elapsed()
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
     }
 
@@ -476,8 +513,7 @@ impl Host for System {
     }
 
     fn pin(&mut self, m: &Machine) -> Result<PathBuf, String> {
-        let at = self.paths.pin.clone();
-        m.pin(&at)
+        m.pin(&self.paths.pin)
     }
 
     fn busy(&mut self) -> Vec<String> {
@@ -485,65 +521,42 @@ impl Host for System {
     }
 
     fn hold_awake(&mut self, say: &mut dyn FnMut(&str)) {
-        let Some(inh) = tool::which("systemd-inhibit").or_else(|| tool::which("elogind-inhibit"))
+        // autorewritten
+        let Some(inhibit) =
+            tool::which("systemd-inhibit").or_else(|| tool::which("elogind-inhibit"))
         else {
             say(
                 "no systemd-inhibit or elogind-inhibit: nothing holds sleep off (an idle desktop's power manager could suspend the machine)",
             );
             return;
         };
-        match tool::run(
-            &inh.as_path().into(),
+        let shown = inhibit.display();
+        let listed = tool::run(
+            &inhibit.as_path().into(),
             &["--list".into()],
             Duration::from_secs(30),
-        ) {
-            Ok(o) if o.ok() => {}
-            _ => {
-                say(&format!(
-                    "{} can't reach logind: nothing holds sleep off",
-                    inh.display()
-                ));
-                return;
-            }
+        );
+        if !listed.is_ok_and(|o| o.ok()) {
+            say(&format!(
+                "{shown} can't reach logind: nothing holds sleep off"
+            ));
+            return;
         }
-        // The shell reads its standard input, a pipe whose write end only
-        // this process holds: EOF ends it (and the inhibitor) however this
-        // process ends, a kill -9 included, with no PID to outlive.
-        let child = std::process::Command::new(&inh)
-            .args([
-                "--what=sleep:idle:handle-lid-switch",
-                "--mode=block",
-                "--who=bko-backup",
-                "--why=a backup is running",
-                "sh",
-                "-c",
-                "while read -r _; do :; done",
-                "bko-backup-awake",
-            ])
-            .env_clear()
-            .env("PATH", tool::PATH)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .process_group(0)
-            .spawn();
-        match child {
-            Ok(mut c) => {
+        match start_inhibitor(&inhibit) {
+            Ok(mut child) => {
                 say(&format!(
-                    "holding sleep, idle and the lid switch off while this runs ({}, pid {})",
-                    inh.display(),
-                    c.id()
+                    "holding sleep, idle and the lid switch off while this runs ({shown}, pid {})",
+                    child.id()
                 ));
-                if let Some(stdin) = c.stdin.take() {
-                    self.awake = Some((c, stdin));
+                if let Some(stdin) = child.stdin.take() {
+                    self.awake = Some((child, stdin));
                 } else {
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
             }
             Err(e) => say(&format!(
-                "{} didn't start ({e}): nothing holds sleep off",
-                inh.display()
+                "{shown} didn't start ({e}): nothing holds sleep off"
             )),
         }
     }

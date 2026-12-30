@@ -612,15 +612,10 @@ impl Job for Done {
 impl RealSys {
     /// `Sys::start_load`.
     fn start_running(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted> {
-        let made = |p: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()));
+        // autorewritten
+        let made = |p: &Path| new_file(p).map_err(|e| format!("{}: {e}", p.display()));
         let out = made(events)?;
-        let err = match made(stderr) {
-            Ok(f) => f,
-            Err(e) => {
-                wipe_file(events);
-                return Err(e.into());
-            }
-        };
+        let err = made(stderr).inspect_err(|_| wipe_file(events))?;
         let ev = Events::open(events, stderr)?;
         if let (How::Detached, Some(unit)) = (how, c.unit.clone()) {
             drop((out, err));
@@ -662,6 +657,7 @@ impl RealSys {
     /// then is gone, or failed, as one's that never ran: but that load
     /// wrote its EVENTS, which say how it ended.
     fn start_unit(&mut self, run: Cmd, ctl: &Path, unit: &str, events: &Path, limit: Duration) -> Result<(), NotStarted> {
+        // autoreviewed: original kept
         let secs = run.timeout_ms / 1000;
         let o = wait(self.start(run));
         if o.code == Some(0) {
@@ -713,7 +709,7 @@ fn use_systemd(scratch: &Path) -> bool {
         && Path::new("/run/systemd/system").is_dir()
         && which("systemd-run").is_some()
         && which("systemctl").is_some()
-        && fs::metadata(scratch).map(|m| m.uid() == 0).unwrap_or(false)
+        && fs::metadata(scratch).is_ok_and(|m| m.uid() == 0)
 }
 
 /// How long systemd is asked whether it started a unit.
@@ -735,15 +731,40 @@ fn ask(ctl: &Path, unit: &str, props: &str, limit: Duration) -> Cmd {
     c
 }
 
+/// `systemctl show`'s PROPS of UNIT, as it prints them (CTL: systemctl).
+fn unit_show(ctl: &Path, unit: &str, props: &str) -> Option<String> {
+    // autoreviewed: original kept
+    let out = Command::new(ctl)
+        .args(["show", props, unit])
+        .env_clear()
+        .envs(small_env(&[]))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// NAME's value in TEXT, what `systemctl show` printed: `NAME=value` lines,
+/// in an order of its own.
+fn property<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The pid in `systemctl show --property=ExecMainPID`'s TEXT (MainPID is 0
+/// once the process ended); none for 0, a unit systemd doesn't know.
+fn main_pid(text: &str) -> Option<u32> {
+    text.trim().strip_prefix("ExecMainPID=")?.parse().ok().filter(|p| *p > 0)
+}
+
 /// Whether systemd started the unit that `systemctl show` says this TEXT
 /// of.  None: it doesn't say, or the unit's start still waits (its job).
 pub fn unit_started(text: &[u8]) -> Option<bool> {
     let text = String::from_utf8_lossy(text);
-    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
-    match (get("LoadState")?, get("ActiveState")?) {
+    match (property(&text, "LoadState")?, property(&text, "ActiveState")?) {
         (_, "active" | "activating" | "reloading" | "refreshing" | "deactivating") => Some(true),
         (_, "failed") | ("not-found", _) => Some(false),
-        (_, "inactive") if matches!(get("Job"), None | Some("" | "0")) => Some(false),
+        (_, "inactive") if matches!(property(&text, "Job"), None | Some("" | "0")) => Some(false),
         _ => None,
     }
 }
@@ -753,24 +774,19 @@ pub fn unit_started(text: &[u8]) -> Option<bool> {
 /// minutes for it to end, no core, its output to the files, and exactly
 /// the small environment.
 pub fn systemd_run_args(unit: &str, c: &Cmd, events: &Path, stderr: &Path) -> Vec<OsString> {
+    // autorewritten
     // Not `--collect`: a unit that failed stays loaded, so its exit
     // status can be read when the events have no `end`.
-    let mut v: Vec<OsString> = ["--quiet", "--no-ask-password"].iter().map(OsString::from).collect();
-    v.push(format!("--unit={unit}").into());
-    for p in ["KillMode=mixed", "TimeoutStopSec=300", "LimitCORE=0", "StandardInput=null"] {
-        v.push("-p".into());
-        v.push(p.into());
-    }
+    let mut v: Vec<OsString> = vec!["--quiet".into(), "--no-ask-password".into(), format!("--unit={unit}").into()];
     let mut out = OsString::from("StandardOutput=file:");
     out.push(events);
     let mut err = OsString::from("StandardError=file:");
     err.push(stderr);
-    v.extend(["-p".into(), out, "-p".into(), err]);
-    for (k, val) in small_env(&c.env) {
-        v.push(format!("--setenv={k}={val}").into());
+    for p in ["KillMode=mixed".into(), "TimeoutStopSec=300".into(), "LimitCORE=0".into(), "StandardInput=null".into(), out, err] {
+        v.extend(["-p".into(), p]);
     }
-    v.push("--".into());
-    v.push(c.prog.as_os_str().to_owned());
+    v.extend(small_env(&c.env).iter().map(|(k, val)| format!("--setenv={k}={val}").into()));
+    v.extend(["--".into(), c.prog.clone().into()]);
     v.extend(c.args.iter().cloned());
     v
 }
@@ -788,6 +804,7 @@ impl Events {
     }
 
     fn read(&mut self, buf: &mut Vec<u8>, max: usize) -> bool {
+        // autoreviewed: original kept
         let Some(f) = self.file.as_mut() else { return true };
         let mut chunk = [0u8; 64 * 1024];
         let mut got = 0;
@@ -815,6 +832,7 @@ impl Events {
 /// in a session of its own where there's no systemd.
 struct ChildLoad {
     ev: Events,
+    /// None once it has ended: `status` says how, then.
     child: Option<Child>,
     pid: u32,
     status: Option<Option<i32>>,
@@ -824,26 +842,25 @@ struct ChildLoad {
     ssh: SshState,
 }
 
+impl ChildLoad {
+    /// It has ended, as ST says when that is known.
+    fn finish(&mut self, st: Option<std::process::ExitStatus>) {
+        self.child = None;
+        self.status = Some(st.and_then(|s| s.code()));
+        self.ssh.end();
+    }
+}
+
 impl Running for ChildLoad {
     fn read(&mut self, buf: &mut Vec<u8>, max: usize) -> bool {
         self.ev.read(buf, max)
     }
     fn ended(&mut self, _pid: Option<u32>) -> Option<Option<i32>> {
-        if self.status.is_none() {
-            if let Some(c) = self.child.as_mut() {
-                match c.try_wait() {
-                    Ok(Some(st)) => {
-                        self.status = Some(st.code());
-                        self.child = None;
-                        self.ssh.end();
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        self.status = Some(None);
-                        self.child = None;
-                        self.ssh.end();
-                    }
-                }
+        if let Some(c) = self.child.as_mut() {
+            match c.try_wait() {
+                Ok(None) => {}
+                Ok(st) => self.finish(st),
+                Err(_) => self.finish(None),
             }
         }
         self.status
@@ -862,6 +879,7 @@ impl Running for ChildLoad {
         self.detached
     }
     fn kill(&mut self) {
+        // autorewritten
         if let Some(mut c) = self.child.take() {
             // setsid made it its group's leader: the group goes.  Under
             // --json bko-holt puts each command in a group of its own (J7),
@@ -870,8 +888,7 @@ impl Running for ChildLoad {
             // 5) runs in load's group, so it goes too.
             crate::term::ffi::kill_group(self.pid, crate::term::ffi::SIGKILL);
             let _ = c.kill();
-            self.status = Some(c.wait().ok().and_then(|s| s.code()));
-            self.ssh.end();
+            self.finish(c.wait().ok());
         }
     }
 }
@@ -901,43 +918,23 @@ struct OtherLoad {
     asked: Option<Instant>,
 }
 
-/// `systemctl show`'s PROPS of UNIT, as it prints them (CTL: systemctl).
-fn unit_show(ctl: &Path, unit: &str, props: &str) -> Option<String> {
-    let out = Command::new(ctl)
-        .args(["show", props, unit])
-        .env_clear()
-        .envs(small_env(&[]))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
-/// The pid in `systemctl show --property=ExecMainPID`'s TEXT (MainPID is 0
-/// once the process ended); none for 0, a unit systemd doesn't know.
-fn main_pid(text: &str) -> Option<u32> {
-    text.trim().strip_prefix("ExecMainPID=")?.parse().ok().filter(|p| *p > 0)
-}
-
 impl OtherLoad {
     /// The unit's state, at most every 2 s: Some(exit status) once it
     /// is inactive or failed.
     fn unit_ended(&mut self) -> Option<Option<i32>> {
+        // autorewritten
         let (ctl, unit) = self.unit.as_ref()?;
         if self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return None;
         }
         self.asked = Some(Instant::now());
         let text = unit_show(ctl, unit, "--property=ActiveState,ExecMainCode,ExecMainStatus")?;
-        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(str::trim).map(str::to_string);
-        match get("ActiveState").as_deref() {
-            Some("inactive" | "failed") => {}
-            _ => return None,
+        let get = |name: &str| property(&text, name).map(str::trim);
+        if !matches!(get("ActiveState"), Some("inactive" | "failed")) {
+            return None;
         }
         // ExecMainCode 1 is CLD_EXITED: the status is an exit code.
-        let code = if get("ExecMainCode").as_deref() == Some("1") { get("ExecMainStatus").and_then(|x| x.parse().ok()) } else { None };
-        Some(code)
+        Some(if get("ExecMainCode") == Some("1") { get("ExecMainStatus").and_then(|x| x.parse().ok()) } else { None })
     }
 }
 

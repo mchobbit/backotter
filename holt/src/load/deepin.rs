@@ -277,76 +277,97 @@ impl Builder<'_> {
 impl Builder<'_> {
     /// What isn't restored on deepin (plan problems).  D is `boot.deepin`.
     fn deepin_problems(&mut self, d: &Value) {
+        // autorewritten
         if d.as_object().is_none() {
-            self.problems.push("deepin: the dump has nothing of its deployments (boot.deepin), so load can't restore it: dump again with this bko-holt".into());
+            self.problems.push(
+                "deepin: the dump has nothing of its deployments (boot.deepin), \
+                 so load can't restore it: dump again with this bko-holt"
+                    .into(),
+            );
             return;
         }
-        for r in strs(d.get("refusals")) {
+        for refusal in strs(d.get("refusals")) {
             self.problems
-                .push(format!("the dump refused this system: {r}"));
+                .push(format!("the dump refused this system: {refusal}"));
         }
         if !self.layout.uefi() {
-            self.problems.push("deepin with BIOS boot isn't restored yet: load knows its UEFI install only (shim and GRUB in EFI/deepin)".into());
+            self.problems.push(
+                "deepin with BIOS boot isn't restored yet: \
+                 load knows its UEFI install only (shim and GRUB in EFI/deepin)"
+                    .into(),
+            );
         }
         if self.opts.new_uuids {
-            self.problems.push("deepin with --new-uuids isn't restored: its initramfs images, its layers and grub.cfg name the filesystems by UUID, and load makes none of them again".into());
+            self.problems.push(
+                "deepin with --new-uuids isn't restored: \
+                 its initramfs images, its layers and grub.cfg name the filesystems by UUID, \
+                 and load makes none of them again"
+                    .into(),
+            );
         }
-        // The filesystems at fstab's mount points are the ones the boot
-        // looks for by UUID.
-        let uuid = |k: &str| d.get(k).and_then(Value::as_str);
+        self.deepin_filesystem_problems(d);
+        self.deepin_deployment_problems(d);
+    }
+
+    /// The boot looks for its two filesystems by UUID.  Load makes those at
+    /// fstab's mount points, with the UUIDs they had, so they have to be the
+    /// ones it looks for.  And the four a deepin has are in the backup.
+    fn deepin_filesystem_problems(&mut self, d: &Value) {
+        // autorewritten
         let layout = self.layout;
-        for (file, want) in [("/", uuid("root_uuid")), ("/persistent", uuid("data_uuid"))] {
-            let entry = layout
-                .arr(&["storage", "fstab"])
-                .iter()
-                .find(|e| e.str_at(&["file"]) == Some(file));
-            let dev = entry.and_then(|e| e.str_at(&["resolves_to"]));
-            let have = dev
-                .and_then(|x| layout.content(x))
-                .and_then(|c| c.str_at(&["uuid"]));
-            if want.is_none() || have != want {
+        for (file, key) in [("/", "root_uuid"), ("/persistent", "data_uuid")] {
+            let want = d.get_str(key);
+            let mut fstab = layout.arr(&["storage", "fstab"]).iter();
+            let entry = fstab.find(|e| e.get_str("file") == Some(file));
+            let device = entry.and_then(|e| e.get_str("resolves_to"));
+            let content = device.and_then(|name| layout.content(name));
+            let have = content.and_then(|c| c.get_str("uuid"));
+            if want.is_some() && have == want {
+                continue;
+            }
+            let found = match (entry, device, have) {
+                (None, ..) => "missing".to_string(),
+                (_, None, _) => "on no device of the dump".to_string(),
+                (_, Some(name), None) => format!("on {name}, which has no UUID"),
+                (_, Some(name), Some(uuid)) => format!("on {name} ({uuid})"),
+            };
+            self.problems.push(format!(
+                "deepin: the dump has {} as the UUID of {file}, and fstab's {file} is {found}: \
+                 which filesystem it starts from can't be told",
+                want.unwrap_or("nothing")
+            ));
+        }
+        let (persistent, data) = (d.get_str("persistent_uuid"), d.get_str("data_uuid"));
+        if persistent != data {
+            self.problems.push(format!(
+                "deepin: its initramfs looks for /persistent by the UUID {}, not {}",
+                persistent.unwrap_or("(none)"),
+                data.unwrap_or("(none)")
+            ));
+        }
+        let sources = layout.arr(&["storage", "backup_sources"]);
+        for path in ["/", "/persistent", "/boot", "/boot/efi"] {
+            if !sources.iter().any(|s| s.get_str("path") == Some(path)) {
                 self.problems.push(format!(
-                    "deepin: the dump has {} as the UUID of {file}, and fstab's {file} is {}: which filesystem it starts from can't be told",
-                    want.unwrap_or("nothing"),
-                    match (entry, dev, have) {
-                        (None, ..) => "missing".to_string(),
-                        (_, None, _) => "on no device of the dump".to_string(),
-                        (_, Some(x), None) => format!("on {x}, which has no UUID"),
-                        (_, Some(x), Some(u)) => format!("on {x} ({u})"),
-                    }
+                    "deepin: {path} isn't among the backup's sources, \
+                     and nothing load does could make what is on it"
                 ));
             }
         }
-        if uuid("persistent_uuid") != uuid("data_uuid") {
-            self.problems.push(format!(
-                "deepin: its initramfs looks for /persistent by the UUID {}, not {}",
-                uuid("persistent_uuid").unwrap_or("(none)"),
-                uuid("data_uuid").unwrap_or("(none)")
-            ));
-        }
-        for f in ["/", "/persistent", "/boot", "/boot/efi"] {
-            if !layout
-                .arr(&["storage", "backup_sources"])
-                .iter()
-                .any(|b| b.str_at(&["path"]) == Some(f))
-            {
-                self.problems.push(format!("deepin: {f} isn't among the backup's sources, and nothing load does could make what is on it"));
-            }
-        }
-        // Each deployment status.list names was read whole.
+    }
+
+    /// Each deployment status.list names was read whole: the dump has its base.
+    fn deepin_deployment_problems(&mut self, d: &Value) {
+        // autorewritten
         let ids = strs(d.get("status_list"));
         if ids.is_empty() {
             self.problems
                 .push("deepin: the dump names no deployment".into());
         }
         for id in &ids {
-            let base = d
-                .get("deployments")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .find(|x| x.str_at(&["id"]) == Some(id))
-                .and_then(|x| x.str_at(&["base"]));
+            let mut deployments = d.arr_at(&["deployments"]).iter();
+            let deployment = deployments.find(|x| x.get_str("id") == Some(id));
+            let base = deployment.and_then(|x| x.get_str("base"));
             if !safe_id(id) || !base.is_some_and(safe_id) {
                 self.problems.push(format!(
                     "deepin: the dump has no base deployment for {}",
@@ -359,22 +380,30 @@ impl Builder<'_> {
     /// The boot stage on deepin (docs/design/deepin.md, "The plan: full
     /// support", 4).
     pub(crate) fn deepin_boot(&mut self, d: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.deepin_problems(d);
         self.deepin_key_files();
-        let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored /persistent, with deepin's deployments"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "deepin: /boot (every GRUB entry, with its kernel and initramfs), the ESP, the deployments and their layers are restored verbatim; no update-initramfs, no update-grub, no grub-install, no chroot";
+        let what = "deepin: /boot (every GRUB entry, with its kernel and initramfs), the ESP, \
+                    the deployments and their layers are restored verbatim; \
+                    no update-initramfs, no update-grub, no grub-install, no chroot";
         self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, d)])
-                .why("the kernel and initramfs of each GRUB entry, and each deployment's checkout, base and layers, are in the restored tree; the filesystems have the UUIDs they're looked for by")
+        let t = &self.opts.target;
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: \
+                 the restored /persistent, with deepin's deployments"
+            )),
+            self.atimes_cmd(t, "if-missing"),
+            Cmd::note(what),
+            Cmd::new(&["sh", "-c", &check_script(t, d)])
+                .why(
+                    "the kernel and initramfs of each GRUB entry, \
+                     and each deployment's checkout, base and layers, are in the restored tree; \
+                     the filesystems have the UUIDs they're looked for by",
+                )
                 .warns()
                 .may_lack(&["findmnt"]),
-        );
+        ];
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }
@@ -382,7 +411,7 @@ impl Builder<'_> {
             log_copy(&format!("{t}/persistent"), &format!("{t}/{LOG}"))
                 .why("this restore's log, on the restored system (its /var/log/bko-holt)"),
         );
-        out.extend(self.boot_tail(&t));
+        out.extend(self.boot_tail(t));
         out
     }
 }

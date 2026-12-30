@@ -67,6 +67,7 @@ impl LocalDrive {
 
 impl Drive for LocalDrive {
     fn fresh(&self) -> Result<(), String> {
+        // Synced first: only pages already on the drive can be dropped.
         File::open(&self.repo)
             .and_then(|d| sync_fs(&d))
             .and_then(|()| drop_under(&self.repo))
@@ -123,6 +124,74 @@ impl Drive for LocalDrive {
     }
 }
 
+/// `drop_pages` of every file under DIR; symbolic links aren't followed.  A
+/// file or folder that can't be opened is left: the check that reads it
+/// next meets the same error.
+fn drop_under(dir: &Path) -> std::io::Result<()> {
+    // autorewritten
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for e in entries.flatten() {
+        let Ok(kind) = e.file_type() else { continue };
+        if kind.is_dir() {
+            drop_under(&e.path())?;
+        } else if kind.is_file()
+            && let Ok(f) = File::open(e.path())
+        {
+            drop_pages(&f)?;
+        }
+    }
+    Ok(())
+}
+
+/// The file system F is on written to its drive.
+#[cfg(target_os = "linux")]
+fn sync_fs(f: &File) -> std::io::Result<()> {
+    // autorewritten
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_int;
+    // SAFETY: syncfs(2) takes an integer and no pointer.
+    unsafe extern "C" {
+        safe fn syncfs(fd: c_int) -> c_int;
+    }
+    match syncfs(f.as_raw_fd()) {
+        0 => Ok(()),
+        _ => Err(Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_fs(f: &File) -> std::io::Result<()> {
+    f.sync_all()
+}
+
+/// The pages the system holds in memory of F dropped, those already
+/// written to the drive, so that the next read of them asks the drive.
+#[cfg(target_os = "linux")]
+fn drop_pages(f: &File) -> std::io::Result<()> {
+    // autoreviewed: original kept
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_int;
+    const POSIX_FADV_DONTNEED: c_int = 4;
+    // SAFETY: posix_fadvise(2) takes integers and no pointer.
+    unsafe extern "C" {
+        safe fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
+    }
+    // From 0 to the end (length 0).  Its result is the error's number, not
+    // errno.
+    match posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) {
+        0 => Ok(()),
+        e => Err(Error::from_raw_os_error(e)),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps, reason = "Linux's")]
+fn drop_pages(_: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// BYTES written as the new file P, synced, and read back from the drive.
 fn written_and_read(p: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -153,71 +222,6 @@ fn written_and_read(p: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
 /// Linux's numbers.
 fn is_loss(e: &Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 61 | 74 | 84 | 117 | 121))
-}
-
-/// `drop_pages` of every file under DIR.  A file or folder that can't be
-/// opened is left: the check that reads it next meets the same error.
-fn drop_under(dir: &Path) -> std::io::Result<()> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for e in rd.flatten() {
-        match e.file_type() {
-            Ok(t) if t.is_dir() => drop_under(&e.path())?,
-            Ok(t) if t.is_file() => {
-                if let Ok(f) = File::open(e.path()) {
-                    drop_pages(&f)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// The file system F is on written to its drive.
-#[cfg(target_os = "linux")]
-fn sync_fs(f: &File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::raw::c_int;
-    // SAFETY: syncfs(2) takes an integer and no pointer.
-    unsafe extern "C" {
-        safe fn syncfs(fd: c_int) -> c_int;
-    }
-    if syncfs(f.as_raw_fd()) == 0 {
-        Ok(())
-    } else {
-        Err(Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn sync_fs(f: &File) -> std::io::Result<()> {
-    f.sync_all()
-}
-
-/// The pages the system holds in memory of F dropped, those already
-/// written to the drive, so that the next read of them asks the drive.
-#[cfg(target_os = "linux")]
-fn drop_pages(f: &File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::raw::c_int;
-    const POSIX_FADV_DONTNEED: c_int = 4;
-    // SAFETY: posix_fadvise(2) takes integers and no pointer.
-    unsafe extern "C" {
-        safe fn posix_fadvise(fd: c_int, offset: i64, len: i64, advice: c_int) -> c_int;
-    }
-    // Its result is the error's number, not errno.
-    match posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) {
-        0 => Ok(()),
-        e => Err(Error::from_raw_os_error(e)),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-#[allow(clippy::unnecessary_wraps, reason = "Linux's")]
-fn drop_pages(_: &File) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

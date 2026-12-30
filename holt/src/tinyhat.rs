@@ -263,33 +263,33 @@ pub fn merge_upper(mut lower: Vec<String>, entries: &[(String, bool)]) -> Vec<St
 
 // ---- finding the disk ---------------------------------------------------
 
+/// The text at PATH in V.
 fn s<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
-    v.at(path).and_then(Value::as_str)
+    v.str_at(path)
 }
 
+/// The partitions of the disk D.
 fn parts(d: &Value) -> impl Iterator<Item = &Value> {
-    d.get("partitions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    d.arr_at(&["partitions"]).iter()
 }
 
+/// Whether P (a partition, or a whole disk) holds an XFS labelled LABEL.
 fn is_xfs_labelled(p: &Value, label: &str) -> bool {
     s(p, &["content", "type"]) == Some("xfs") && s(p, &["content", "label"]) == Some(label)
 }
 
+/// Where the running system has P mounted.
 fn mounted_at(p: &Value) -> Vec<String> {
-    p.get("mounted_at")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    p.arr_at(&["mounted_at"])
+        .iter()
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect()
 }
 
+/// V's kernel name, "" without one.
 fn name(v: &Value) -> String {
-    s(v, &["name"]).unwrap_or("").to_string()
+    s(v, &["name"]).unwrap_or_default().to_string()
 }
 
 /// The node a partition is read through.
@@ -306,7 +306,8 @@ pub struct Found {
     pub data: Option<Value>,
 }
 
-/// Refusals and warnings, each with its code.
+/// Refusals and warnings, each with its code; a message said again is kept
+/// once.
 #[derive(Debug, Clone, Default)]
 pub struct Said {
     pub refusals: Vec<(&'static str, String)>,
@@ -314,18 +315,21 @@ pub struct Said {
 }
 
 impl Said {
+    /// Refuses the dump, for MSG; the same words are kept once.
     fn refuse(&mut self, code: &'static str, msg: impl Into<String>) {
-        let msg = msg.into();
-        if !self.refusals.iter().any(|(_, m)| *m == msg) {
-            self.refusals.push((code, msg));
-        }
+        Self::add(&mut self.refusals, code, msg.into());
     }
 
+    /// Said in the dump's own warnings (SYS's) too.
     fn warn(&mut self, sys: &Sys, code: &'static str, msg: impl Into<String>) {
         let msg = msg.into();
-        sys.warn(msg.clone());
-        if !self.warnings.iter().any(|(_, m)| *m == msg) {
-            self.warnings.push((code, msg));
+        sys.warn(msg.as_str());
+        Self::add(&mut self.warnings, code, msg);
+    }
+
+    fn add(list: &mut Vec<(&'static str, String)>, code: &'static str, msg: String) {
+        if !list.iter().any(|(_, m)| *m == msg) {
+            list.push((code, msg));
         }
     }
 }
@@ -335,74 +339,91 @@ impl Said {
 pub fn is_tinyhat_disk(d: &Value) -> bool {
     s(d, &["partition_table", "type"]) == Some("dos")
         && s(d, &["partition_table", "disk_signature"]) == Some(DISK_ID)
-        && parts(d).any(|p| {
-            p.get("number").and_then(Value::as_u64) == Some(2) && is_xfs_labelled(p, BOOT_LABEL)
-        })
+        && parts(d).any(|p| p.get_u64("number") == Some(2) && is_xfs_labelled(p, BOOT_LABEL))
+}
+
+/// Every XFS labelled LABEL on DISKS, with its disk.  A whole-disk one too
+/// (no table; it is then its own disk): counted, never the system's.
+fn labelled<'a>(disks: &'a [Value], label: &str) -> Vec<(&'a Value, &'a Value)> {
+    disks
+        .iter()
+        .flat_map(|d| std::iter::once(d).chain(parts(d)).map(move |p| (d, p)))
+        .filter(|(_, p)| is_xfs_labelled(p, label))
+        .collect()
+}
+
+/// Whether the partition P is the ESP of an x86 image.
+fn is_esp(p: &Value) -> bool {
+    matches!(s(p, &["type"]), Some("0xef" | "0x0c")) && s(p, &["content", "type"]) == Some("vfat")
 }
 
 /// The Tiny Hat disk among DISKS (a dump's storage.disks): its TINYHAT,
 /// p1 and THDATA.  More than one TINYHAT or THDATA, or a THDATA off that
 /// disk, is said in SAID; None when there's no TINYHAT to go by.
 pub fn find(disks: &[Value], said: &mut Said) -> Option<Found> {
-    let mut boots = Vec::new();
-    let mut datas = Vec::new();
-    for d in disks {
-        // A whole-disk XFS too (no table): counted, never the system's.
-        for (label, into) in [(BOOT_LABEL, &mut boots), (DATA_LABEL, &mut datas)] {
-            if is_xfs_labelled(d, label) {
-                into.push((d.clone(), d.clone()));
-            }
-        }
-        for p in parts(d) {
-            if is_xfs_labelled(p, BOOT_LABEL) {
-                boots.push((d.clone(), p.clone()));
-            }
-            if is_xfs_labelled(p, DATA_LABEL) {
-                datas.push((d.clone(), p.clone()));
-            }
-        }
-    }
-    let names = |v: &[(Value, Value)]| {
-        v.iter()
-            .map(|(_, p)| name(p))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut dup = false;
-    for (label, v) in [(BOOT_LABEL, &boots), (DATA_LABEL, &datas)] {
-        if v.len() > 1 {
-            dup = true;
-            said.refuse(code::DUPLICATE, format!("Tiny Hat: {} XFS file systems are labelled {label} ({}): another Tiny Hat disk is attached (every one has the same labels, XFS UUID and disk id); dump with --only-disk naming the system's own, or detach the other", v.len(), names(v)));
+    // autorewritten
+    let boots = labelled(disks, BOOT_LABEL);
+    let datas = labelled(disks, DATA_LABEL);
+    for (label, found) in [(BOOT_LABEL, &boots), (DATA_LABEL, &datas)] {
+        if found.len() > 1 {
+            let names: Vec<String> = found.iter().map(|(_, p)| name(p)).collect();
+            said.refuse(
+                code::DUPLICATE,
+                format!(
+                    "Tiny Hat: {} XFS file systems are labelled {label} ({}): \
+                     another Tiny Hat disk is attached (every one has the same labels, \
+                     XFS UUID and disk id); dump with --only-disk naming the system's own, \
+                     or detach the other",
+                    found.len(),
+                    names.join(", ")
+                ),
+            );
         }
     }
-    if dup || boots.is_empty() {
+    if boots.len() > 1 || datas.len() > 1 {
         return None;
     }
-    let (disk, boot) = boots.remove(0);
-    if !is_tinyhat_disk(&disk) || boot == disk {
-        said.refuse(code::LAYOUT, format!("Tiny Hat: {} is labelled {BOOT_LABEL}, but isn't partition 2 of an MBR disk with the id 0x{DISK_ID} (the layout every Tiny Hat image has)", name(&boot)));
+    let &(disk, boot) = boots.first()?;
+    if !is_tinyhat_disk(disk) || boot == disk {
+        said.refuse(
+            code::LAYOUT,
+            format!(
+                "Tiny Hat: {} is labelled {BOOT_LABEL}, but isn't partition 2 of an MBR disk \
+                 with the id 0x{DISK_ID} (the layout every Tiny Hat image has)",
+                name(boot)
+            ),
+        );
     }
-    let esp = parts(&disk)
-        .find(|p| p.get("number").and_then(Value::as_u64) == Some(1))
-        .cloned();
-    match &esp {
-        Some(p)
-            if matches!(s(p, &["type"]), Some("0xef" | "0x0c"))
-                && s(p, &["content", "type"]) == Some("vfat") => {}
-        _ => said.refuse(code::LAYOUT, format!("Tiny Hat: partition 1 of {} isn't a FAT ESP (type ef): not the layout of a Tiny Hat image for x86 (an rpi4 image's p1 is the Pi's firmware)", name(&disk))),
+    let esp = parts(disk).find(|p| p.get_u64("number") == Some(1));
+    if !esp.is_some_and(is_esp) {
+        said.refuse(
+            code::LAYOUT,
+            format!(
+                "Tiny Hat: partition 1 of {} isn't a FAT ESP (type ef): not the layout of a \
+                 Tiny Hat image for x86 (an rpi4 image's p1 is the Pi's firmware)",
+                name(disk)
+            ),
+        );
     }
-    let data = match datas.pop() {
-        Some((d, p)) if name(&d) == name(&disk) => Some(p),
-        Some((_, p)) => {
-            said.refuse(code::LAYOUT, format!("Tiny Hat: {DATA_LABEL} is {}, not on the Tiny Hat disk {}: Tiny Hat uses only the THDATA of its own disk", name(&p), name(&disk)));
+    let data = match datas.first() {
+        Some((d, p)) if name(d) != name(disk) => {
+            said.refuse(
+                code::LAYOUT,
+                format!(
+                    "Tiny Hat: {DATA_LABEL} is {}, not on the Tiny Hat disk {}: \
+                     Tiny Hat uses only the THDATA of its own disk",
+                    name(p),
+                    name(disk)
+                ),
+            );
             None
         }
-        None => None,
+        own => own.map(|(_, p)| (*p).clone()),
     };
     Some(Found {
-        disk,
-        boot,
-        esp,
+        disk: disk.clone(),
+        boot: boot.clone(),
+        esp: esp.cloned(),
         data,
     })
 }

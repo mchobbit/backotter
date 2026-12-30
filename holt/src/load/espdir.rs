@@ -85,46 +85,49 @@ impl Builder<'_> {
     /// The ESP copy that stands in for fstab's /boot/efi, whose own disk the
     /// backup lacks: (the dump's device, the target's, fstab's options).
     /// Only where no vfat (or auto) /boot/efi line of fstab resolves to
-    /// anything in the dump, a restored tree ESP has exactly the UUID one
-    /// names, and the mount stage mounts nothing there.  No dump is like that by itself (its fstab line
-    /// would resolve): `bko-stick-stacks heal` makes it so.
+    /// anything in the dump, a restored tree ESP has the UUID one of them
+    /// names, and the mount stage mounts nothing there.  No dump is like
+    /// that by itself (its fstab line would resolve): `bko-stick-stacks
+    /// heal` makes it so.
     pub(crate) fn tree_esp_for_boot_efi(&self) -> Option<(String, String, String)> {
-        if self.fam.is_some()
-            || self
-                .mount_points
-                .contains(&format!("{}/boot/efi", self.opts.target))
-        {
+        // autorewritten
+        let at = format!("{}/boot/efi", self.opts.target);
+        if self.fam.is_some() || self.mount_points.contains(&at) {
             return None;
         }
         let lines: Vec<&Value> = self
             .layout
             .arr(&["storage", "fstab"])
             .iter()
-            .filter(|e| {
-                matches!(s(e, "type").as_deref(), Some("vfat" | "auto"))
-                    && s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot/efi")
+            .filter(|line| matches!(line.get_str("type"), Some("vfat" | "auto")))
+            .filter(|line| {
+                line.get_str("file")
+                    .is_some_and(|file| file.trim_end_matches('/') == "/boot/efi")
             })
             .collect();
-        if lines.iter().any(|e| s(e, "resolves_to").is_some()) {
+        if lines.iter().any(|l| l.get_str("resolves_to").is_some()) {
             return None;
         }
         let copies = self.tree_esp_sources();
-        lines.into_iter().find_map(|e| {
-            let spec = s(e, "spec")?;
+        lines.into_iter().find_map(|line| {
+            let spec = line.get_str("spec")?;
             let uuid = spec
                 .strip_prefix("UUID=")
                 .or_else(|| spec.strip_prefix("/dev/disk/by-uuid/"))?
                 .trim_matches('"');
-            let (_, dev, _) = copies.iter().find(|(_, d, _)| {
-                !self.unmade.contains(d)
-                    && self
-                        .layout
-                        .content(d)
-                        .and_then(|c| s(c, "uuid"))
-                        .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
-            })?;
+            let has_uuid = |dev: &str| {
+                self.layout
+                    .content(dev)
+                    .and_then(|c| c.get_str("uuid"))
+                    .is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+            };
+            // The first copy with that UUID only: where its disk isn't
+            // restored, no other is looked for.
+            let (_, dev, _) = copies
+                .iter()
+                .find(|(_, dev, _)| !self.unmade.contains(dev) && has_uuid(dev))?;
             let to = self.names.dev(dev)?;
-            Some((dev.clone(), to, s(e, "options").unwrap_or_default()))
+            Some((dev.clone(), to, s(line, "options").unwrap_or_default()))
         })
     }
 
@@ -134,23 +137,22 @@ impl Builder<'_> {
     /// the copy's files mustn't change theirs.  A second run of the stage
     /// finds it mounted.
     pub(crate) fn tree_esp_boot_efi_mount(&self) -> Option<Cmd> {
-        let (dev, to, opts) = self.tree_esp_for_boot_efi()?;
-        let d = format!("{}/boot/efi", self.opts.target);
-        let o = format!("{},noatime", mount_options(&opts));
-        let mut m = Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &d]);
-        self.fat_time("/boot/efi", &mut m);
-        let tz = m.why.take().map(|w| format!("; {w}")).unwrap_or_default();
-        let words: Vec<String> = m.argv.iter().map(|a| shell_quote(a)).collect();
+        // autorewritten
+        let (dev, to, options) = self.tree_esp_for_boot_efi()?;
+        let at = format!("{}/boot/efi", self.opts.target);
+        let options = format!("{},noatime", mount_options(&options));
+        let mut mount = Cmd::new(&["mount", "-t", "vfat", "-o", &options, &to, &at]);
+        // Its `why` is then that of the time option added, if one was.
+        self.fat_time("/boot/efi", &mut mount);
+        let time = mount.why.map(|w| format!("; {w}")).unwrap_or_default();
+        let words: Vec<String> = mount.argv.iter().map(|a| shell_quote(a)).collect();
+        let script = format!("mountpoint -q {} || {}", shell_quote(&at), words.join(" "));
         Some(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &format!("mountpoint -q {} || {}", shell_quote(&d), words.join(" ")),
-            ])
-            .may_lack(&["mountpoint"])
-            .why(format!(
-                "{dev}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup{tz}"
-            )),
+            Cmd::new(&["sh", "-c", &script])
+                .may_lack(&["mountpoint"])
+                .why(format!(
+                    "{dev}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup{time}"
+                )),
         )
     }
 

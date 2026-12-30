@@ -298,17 +298,18 @@ pub(crate) struct Image {
 
 impl Image {
     pub(crate) fn json(&self) -> Value {
+        // autorewritten
         Obj::new()
             .set("esp_device", self.esp_device.as_str())
             .set("esp_mount", self.esp_mount.as_str())
             .set("path", self.path.as_str())
             .set("size", self.size)
-            .set("sha256", self.sha256.clone())
+            .set("sha256", self.sha256.as_deref())
             .set("version", self.uki.version())
             .set("osrel", self.uki.osrel_name())
-            .set("kernel", self.uki.kernel.clone())
-            .set("stub", self.uki.stub.clone())
-            .set("cmdline", self.uki.cmdline.clone())
+            .set("kernel", self.uki.kernel.as_deref())
+            .set("stub", self.uki.stub.as_deref())
+            .set("cmdline", self.uki.cmdline.as_deref())
             .set("why", self.why.as_str())
             .build()
     }
@@ -317,106 +318,105 @@ impl Image {
 /// Why the unified image at PATH (on an ESP) is `ZFSBootMenu`'s, if it is
 /// (the module's rules, less the copies).
 fn zbm_why(path: &str, uki: &Uki, root_is_be: bool) -> Option<String> {
+    // autorewritten
     if uki.names_zbm() {
         return Some("its .osrel names ZFSBootMenu".into());
     }
-    let parts: Vec<String> = path.split('/').map(str::to_ascii_lowercase).collect();
-    if let Some(d) = parts[..parts.len().saturating_sub(1)]
-        .iter()
-        .find(|p| *p == "zbm" || *p == "zfsbootmenu")
-    {
-        return Some(format!("it is in a {d} directory"));
+    let path = path.to_ascii_lowercase();
+    let (dirs, file) = path.rsplit_once('/').unwrap_or(("", &path));
+    let zbm_dir = dirs
+        .split('/')
+        .find(|dir| matches!(*dir, "zbm" | "zfsbootmenu"));
+    let has_arg = |start: &str| {
+        let cmdline = uki.cmdline.as_deref().unwrap_or_default();
+        cmdline.split_whitespace().any(|arg| arg.starts_with(start))
+    };
+    if let Some(dir) = zbm_dir {
+        Some(format!("it is in a {dir} directory"))
+    } else if file.starts_with("zfsbootmenu") {
+        Some("its file name is ZFSBootMenu's".into())
+    } else if has_arg("zbm.") {
+        Some("its embedded command line has a zbm. argument".into())
+    } else if root_is_be && !has_arg("root=") {
+        Some("a unified kernel image whose embedded command line names no root=, on a system whose / is a ZFS boot environment".into())
+    } else {
+        None
     }
-    if parts.last().is_some_and(|f| f.starts_with("zfsbootmenu")) {
-        return Some("its file name is ZFSBootMenu's".into());
-    }
-    let words: Vec<&str> = uki
-        .cmdline
-        .as_deref()
-        .unwrap_or("")
-        .split_whitespace()
-        .collect();
-    if words.iter().any(|w| w.starts_with("zbm.")) {
-        return Some("its embedded command line has a zbm. argument".into());
-    }
-    if root_is_be && !words.iter().any(|w| w.starts_with("root=")) {
-        return Some("a unified kernel image whose embedded command line names no root=, on a system whose / is a ZFS boot environment".into());
-    }
-    None
 }
 
 /// The `ZFSBootMenu` images on the mounted ESPs (device, mount point,
-/// `esp_inventory`'s contents), in the ESPs' order and their files'.
+/// `esp_inventory`'s contents), in the ESPs' order and their files': only
+/// `.efi` files under EFI/ are looked at, and the byte copies of those found.
 /// `ROOT_IS_BE`: the running / is a ZFS boot environment.
 pub(crate) fn find_images(
     sys: &Sys,
     esps: &[(String, String, Value)],
     root_is_be: bool,
 ) -> Vec<Image> {
-    let mut out: Vec<Image> = Vec::new();
-    for (dev, mnt, inv) in esps {
-        let files: Vec<&Value> = inv
-            .get("files")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .collect();
-        let path_of = |f: &Value| f.get("path").and_then(Value::as_str).map(str::to_string);
-        let mut found: Vec<(String, u64, Uki, String)> = Vec::new();
-        let efi = |p: &str| {
-            p.to_ascii_lowercase().ends_with(".efi") && p.to_ascii_lowercase().starts_with("efi/")
+    esps.iter()
+        .flat_map(|(dev, mnt, inv)| esp_images(sys, dev, mnt, inv, root_is_be))
+        .collect()
+}
+
+/// `find_images` of one ESP: DEV, mounted at MNT, INV its contents.
+fn esp_images(sys: &Sys, dev: &str, mnt: &str, inv: &Value, root_is_be: bool) -> Vec<Image> {
+    // autorewritten
+    let files = inv.arr_at(&["files"]);
+    let mut found: Vec<Image> = Vec::new();
+    for f in files {
+        let Some(path) = f.get_str("path").filter(|p| is_efi_program(p)) else {
+            continue;
         };
-        for f in &files {
-            let Some(p) = path_of(f).filter(|p| efi(p)) else {
-                continue;
-            };
-            let Some(uki) = read_uki(sys, &format!("{mnt}/{p}")) else {
-                continue;
-            };
-            if let Some(why) = zbm_why(&p, &uki, root_is_be) {
-                found.push((
-                    p,
-                    f.get("size").and_then(Value::as_u64).unwrap_or(0),
-                    uki,
-                    why,
-                ));
-            }
-        }
-        // A byte copy of one (the fallback path's).
-        for f in &files {
-            let (Some(p), Some(of)) = (path_of(f), f.get("same_as").and_then(Value::as_str)) else {
-                continue;
-            };
-            if found.iter().any(|(x, ..)| *x == p) {
-                continue;
-            }
-            if let Some(src) = found.iter().find(|(x, ..)| x == of).cloned() {
-                found.push((p, src.1, src.2, format!("a copy of {of}")));
-            }
-        }
-        let order = |p: &str| {
-            files
-                .iter()
-                .position(|f| path_of(f).as_deref() == Some(p))
-                .unwrap_or(usize::MAX)
+        let Some(uki) = read_uki(sys, &format!("{mnt}/{path}")) else {
+            continue;
         };
-        found.sort_by_key(|(p, ..)| order(p));
-        for (path, size, uki, why) in found {
-            // Streamed, as sysupdate's: a 64 MiB release image isn't held
-            // whole (ext-audit 007).
-            let sha256 = crate::bytes::sha256_file(&sys.p(&format!("{mnt}/{path}"))).ok();
-            out.push(Image {
-                esp_device: dev.clone(),
-                esp_mount: mnt.clone(),
-                path,
-                size,
-                sha256,
+        if let Some(why) = zbm_why(path, &uki, root_is_be) {
+            found.push(Image {
+                esp_device: dev.to_string(),
+                esp_mount: mnt.to_string(),
+                path: path.to_string(),
+                size: f.get_u64("size").unwrap_or(0),
+                sha256: None,
                 uki,
                 why,
             });
         }
     }
-    out
+    // The byte copies of those (the fallback path's), whatever their names.
+    for f in files {
+        let (Some(path), Some(of)) = (f.get_str("path"), f.get_str("same_as")) else {
+            continue;
+        };
+        if found.iter().any(|image| image.path == path) {
+            continue;
+        }
+        if let Some(original) = found.iter().find(|image| image.path == of) {
+            found.push(Image {
+                path: path.to_string(),
+                why: format!("a copy of {of}"),
+                ..original.clone()
+            });
+        }
+    }
+    found.sort_by_key(|image| {
+        files
+            .iter()
+            .position(|f| f.get_str("path") == Some(image.path.as_str()))
+    });
+    for image in &mut found {
+        // Streamed, as sysupdate's: a 64 MiB release image isn't held
+        // whole (ext-audit 007).
+        let file = sys.p(&format!("{mnt}/{}", image.path));
+        image.sha256 = crate::bytes::sha256_file(&file).ok();
+    }
+    found
+}
+
+/// Whether PATH (on an ESP) is a `.efi` file under EFI/, in any case.
+fn is_efi_program(path: &str) -> bool {
+    let is = |part: &str, name: &str| part.eq_ignore_ascii_case(name);
+    path.split_once('/').is_some_and(|(top, _)| is(top, "efi"))
+        && path.rsplit_once('.').is_some_and(|(_, ext)| is(ext, "efi"))
 }
 
 /// The files in a /boot directory `ZFSBootMenu` takes for kernels and

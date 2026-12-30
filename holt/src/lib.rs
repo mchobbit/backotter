@@ -361,6 +361,11 @@ pub fn dump_layout_warned(
         // boot would show; on the running system this is None.
         None => {
             let source = source::chrooted_source();
+            // (A dump not run as root says that it reads little.)
+            if let (Err(why), 0) = (&source, sys::euid()) {
+                return Err(DumpError::new(3, why.clone(), false, false));
+            }
+            let source = source.unwrap_or_default();
             if source.is_some() {
                 if let Err(e) = source::enter_source_view() {
                     return Err(DumpError::new(

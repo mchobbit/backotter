@@ -2018,7 +2018,10 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   closed.  Its document: `action` `close`, `ok`, `nothing_open` (no state
   file: exit 0), `closed`, `close_problems` (`[{"step", "why"}]`, exit 1),
   `left` (the steps still recorded: run close again), `refused`
-  (`state_unreadable`, `busy`).  Closing is idempotent: what is already gone
+  (`state_unreadable`, `busy`, and `state_unwritable` where the lock file is
+  there but can't be taken, so that an open may be running: nothing is closed
+  then).  Without a lock file, where none can be made, the close goes on.  A
+  crash leaves the file unlocked.  Closing is idempotent: what is already gone
   counts as closed.
 - Text mode: one line per mount, degraded layer and unmounted item on
   stdout; refusals on stderr.

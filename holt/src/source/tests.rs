@@ -2888,6 +2888,37 @@ fn an_inactive_boot_environment_is_mounted_on_the_stick_for_the_backup() {
     assert!(off(&var) < off(&old) && off(&old) < off(&dir));
 }
 
+/// The way out that `source_untold` names: a close and an open again, where
+/// the close can read the file; where it can't, it leaves all as it is, and an
+/// open refuses too.
+#[test]
+fn a_state_the_dump_cant_take_is_closed_or_needs_a_restart() {
+    let f = be_fake(&[("run/.k", "")], "available");
+    let o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    let edit = |edit: &dyn Fn(&str) -> String| {
+        let text = f.files.borrow()[STATE].clone();
+        f.files.borrow_mut().insert(STATE.into(), edit(&text));
+    };
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    let taken = || super::state_source(&f.files.borrow()[STATE]).is_ok();
+    assert!(taken());
+    edit(&|text| text.replace("\"/run/bko-be/old\"", "\"/elsewhere\""));
+    assert!(!taken());
+    assert_eq!(super::close(&f, STATE).0, 0);
+    all_closed(&f, &["/dev/vda"]);
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    edit(&|text| text[..text.len() / 2].into());
+    assert!(!taken());
+    let mounted = f.mounted();
+    let (c, v) = super::close(&f, STATE);
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "state_unreadable"));
+    let (c, v) = open(&f, &o);
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "altroot_unsafe"));
+    assert_eq!(f.mounted(), mounted);
+}
+
 /// A ZFS dataset's name can end in a space: the pool's bootfs
 /// `rpool/ROOT/void ` is the root, and the `rpool/ROOT/void` beside it an
 /// inactive boot environment, on `TrueNAS`'s pool too (whose bootfs
@@ -7532,22 +7563,18 @@ fn chrooted_source_is_the_altroot_seen_from_init_never_the_running_system() {
     // State files that name no usable altroot or upper.
     for bad in [
         "{}",
-        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/\"}",
-        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"rel\"}",
-        "{\"format\": \"bko-holt-source-state\", \"altroot\": \"/mnt/../x\"}",
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"/\"}",
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"rel\"}",
+        "{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"/mnt/../x\"}",
         "not json",
     ] {
-        assert_eq!(super::state_source(bad), None, "{bad}");
+        assert!(super::state_source(bad).is_err(), "{bad}");
     }
     for up in ["/abs", "../x", "a/../b", "a//b", ""] {
         let t = format!(
-            "{{\"format\": \"bko-holt-source-state\", \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
+            "{{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
         );
-        assert_eq!(
-            super::state_source(&t),
-            Some((ALT.to_string(), None)),
-            "{up}"
-        );
+        assert!(super::state_source(&t).is_err(), "{up}");
     }
 }
 
@@ -7928,6 +7955,59 @@ fn esp_copies_are_mounted_on_the_stick_and_backed_up_d9() {
     assert!(off(&b) < off(&dir) && off(&cc) < off(&dir));
 }
 
+/// An ESP copy on a disk whose kernel name has a `/`, which the dump can't
+/// take: each open writes it again, so its refusal names the ESP, and the way
+/// out it names, an open without that disk, works.
+#[test]
+fn an_esp_on_a_disk_with_a_slash_in_its_name_is_named() {
+    const AOE: &str = "/dev/etherd/e0.0";
+    let root = [
+        ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"),
+        ("boot/efi/.k", ""),
+        ("run/.k", ""),
+    ];
+    let f = esp_machine(&root, true, "");
+    let (argv, out) = lsblk_s(&format!("{AOE}p1"), AOE);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let named = |disks: &[&str]| {
+        let text = f.exact.borrow()[&lsblk_key(disks)].stdout.replace("/dev/vdc1", &format!("{AOE}p1"));
+        text.replace("/dev/vdc", AOE)
+    };
+    let (all, mine) = (named(&[]), named(&["/dev/vda", "/dev/vdb", "/dev/vdc"]));
+    let mut two = crate::json::parse(&mine).unwrap();
+    two.get_mut("blockdevices").unwrap().as_array_mut().unwrap().pop();
+    let f = f
+        .exact(&lsblk_key(&[]), Out::text(&all))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb", AOE]), Out::text(&mine))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&two.pretty()))
+        .content(&format!("{AOE}p1"), &[("EFI/ubuntu/grubx64.efi", "")])
+        .text(&argv, &out);
+    let dumped = || {
+        let state = f.files.borrow()[STATE].clone();
+        let esp = super::slashed_esp(&state);
+        super::state_in(&state).map(|_| ()).map_err(|why| super::source_untold(&why, esp.as_deref()))
+    };
+    for _ in 0..2 {
+        let (c, v) = open(&f, &opts(&["vda", "vdb", AOE], &[]));
+        ok_or_show(c, &v, &f);
+        let refusal = dumped().unwrap_err();
+        assert!(refusal.contains("/dev/etherd/e0.0p1 is an ESP that"), "{refusal}");
+        assert!(refusal.contains("`bko-holt source open` without that disk"), "{refusal}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+    }
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(dumped(), Ok(()));
+    assert_eq!(super::close(&f, STATE).0, 0);
+
+    // Another entry that can't be taken: the usual way out.
+    for dev in ["../sda", "a//b", "a/b c", "sda 1", "/dev/sda1"] {
+        let state = format!(r#"{{"tree_esps": [{{"dev": "{dev}"}}]}}"#);
+        assert_eq!(super::slashed_esp(&state), None, "{dev}");
+    }
+    assert!(super::source_untold("x", None).contains("then `bko-holt source open` and the dump again"));
+}
+
 /// Cloned disks: the copies on vdb and vdc have one PARTUUID, so neither goes
 /// by it, or the second would hide the first.  Each has a place of its own, in
 /// the document, the state and the mounts alike: by its volume ID, or by its
@@ -7974,6 +8054,23 @@ pub(crate) fn twin_esps(volumes: [&str; 2]) -> Vec<crate::sys::TreeEsp> {
     let (code, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
     ok_or_show(code, &v, &f);
     super::state::State::load(&f, STATE).unwrap().unwrap().tree_esps
+}
+
+/// The dump takes the state of `twin_esps`' two copies, whichever names their
+/// places have.
+#[test]
+fn a_dump_takes_the_places_of_esps_with_one_partuuid() {
+    let root = [("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"), ("boot/efi/.k", ""), ("run/x", "")];
+    for (ids, names) in [(["1A34-ABCD", "1A34-ABCE"], ["1A34-ABCD", "1A34-ABCE"]), (["1A34-ABCD"; 2], ["vdb1", "vdc1"])] {
+        let f = esp_machine_of(&root, Some(ids.map(|id| (PU_B, id))), "");
+        let (code, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+        ok_or_show(code, &v, &f);
+        let state = f.files.borrow()[STATE].clone();
+        let source = super::source_of(Ok(state), (1, 2), Some((3, 4)), |at| (at == ALT).then_some((1, 2)));
+        let esps = source.unwrap().unwrap().tree_esps;
+        let paths: Vec<&str> = esps.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, names.map(|name| format!("/run/bko-esp/{name}")));
+    }
 }
 
 /// A root with no /run directory (the snapshot would get one it never

@@ -396,6 +396,18 @@ fn commands(b: &Built) -> String {
         .join("\n")
 }
 
+/// Without its layers (`crate::source::view`) it has no os-release, and is
+/// refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn deepin_without_its_layers_is_refused() {
+    let t = Tree::new("scn-deepin25-bare");
+    on_disk(&t);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let e = crate::dump_with(&sys, &crate::DiskChoice::default(), &Default::default());
+    assert!(e.unwrap_err().starts_with("no /etc/os-release"));
+}
+
 /// The dump: never taken for Fedora's ostree, whatever `/run/ostree-booted`
 /// and `ostree=auto` say; the four filesystems alone in the backup's tree,
 /// `/` with a note; the deployments with their bases and layers; the LUKS2

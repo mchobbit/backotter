@@ -103,21 +103,90 @@ file keeps it for another close), 2 bad arguments or not root.
 /// altroot, and `/` is that directory as init sees it (`/proc/1/root`
 /// followed by the altroot) but not init's own root.  None on the running
 /// system, whose dump this never changes: there `/` is init's root, open
-/// or not.
-pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
+/// or not.  None without a state file, too.
+///
+/// # Errors
+///
+/// The state file that is there can't be taken, where `/` isn't init's root:
+/// whether the dump runs in a source can't be told (`source_untold`).
+pub fn chrooted_source() -> Result<Option<crate::sys::SourceChroot>, String> {
     // autorewritten
+    use std::io::ErrorKind::{NotADirectory, NotFound};
     use std::os::unix::fs::MetadataExt;
     let id = |p: &str| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let text = std::fs::read_to_string(STATE).ok()?;
+    // (A link to nothing is there.)
+    let none = std::fs::symlink_metadata(STATE)
+        .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory));
+    let Some(me) = id("/").filter(|_| !none) else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(STATE).map_err(|e| e.to_string());
+    let esp = text.as_ref().ok().and_then(|text| slashed_esp(text));
+    source_of(text, me, id("/proc/1/root"), |altroot| {
+        id(&format!("/proc/1/root{altroot}"))
+    })
+    .map_err(|why| source_untold(&why, esp.as_deref()))
+}
+
+/// `chrooted_source` from the state file's TEXT, or why it can't be read, and
+/// what `chroot_source_of` goes by; ALT gives the altroot's as init sees it.
+fn source_of(
+    text: Result<String, String>,
+    me: (u64, u64),
+    init: Option<(u64, u64)>,
+    alt: impl Fn(&str) -> Option<(u64, u64)>,
+) -> Result<Option<crate::sys::SourceChroot>, String> {
+    // (Without init's root, nor is the altroot as init sees it known.)
+    if init.is_none_or(|init| init == me) {
+        return Ok(None);
+    }
+    let text = text?;
     let (altroot, etc_upper) = state_source(&text)?;
-    let me = id("/")?;
-    let init = id("/proc/1/root");
-    let alt = id(&format!("/proc/1/root{altroot}"));
-    let mut source = chroot_source_of(me, init, alt, altroot, etc_upper)?;
-    let state = crate::json::parse(&text).ok()?;
-    source.tree_esps = state::tree_esps_of(&state);
-    source.tree_bes = state::tree_bes_of(&state);
-    Some(source)
+    let state = state_in(&text)?;
+    let alt = alt(&altroot);
+    let source = chroot_source_of(me, init, alt, altroot, etc_upper);
+    Ok(source.map(|source| crate::sys::SourceChroot {
+        tree_esps: state::tree_esps_of(&state),
+        tree_bes: state::tree_bes_of(&state),
+        ..source
+    }))
+}
+
+/// Why the dump is refused where `chrooted_source` can't tell, WHY saying why:
+/// without the state file it would take the rescue system's name, firmware
+/// entries and ZFS mount points for the machine's, and leave out what is
+/// mounted beside the tree (`crate::sys::SourceChroot`).  A close may do with
+/// less of the file than the dump; where it can't, only a restart is left, as
+/// an open refuses what is open already.  With `slashed_esp`'s ESP every open
+/// writes the same again: only one without its disk helps.
+fn source_untold(why: &str, esp: Option<&str>) -> String {
+    let what = format!(
+        "what source open opened can't be told ({STATE}: {why}), and a restore of a backup made now could go wrong"
+    );
+    if let Some(esp) = esp {
+        return format!(
+            "{what}: /dev/{esp} is an ESP that the installed system doesn't mount, on a disk with a `/` in its name, and bko-holt can't back up such a disk: run `bko-holt source close`, then `bko-holt source open` without that disk and the dump with --only-disk for each of the others, and copy the files of /dev/{esp} yourself, as they aren't in the backup; if the installed system has more than that ESP on the disk, bko-holt can't back it up whole"
+        );
+    }
+    format!(
+        "{what}: run `bko-holt source close`, then `bko-holt source open` and the dump again; if the close is refused too, restart the rescue system (that closes everything; the disks are only open for reading) and begin again"
+    )
+}
+
+/// The first ESP in the state file TEXT on a disk whose kernel name has a `/`
+/// (`etherd/e0.0`), as `state::tree_esps_of` leaves out.
+fn slashed_esp(text: &str) -> Option<String> {
+    let plain = |part: &str| {
+        let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        !matches!(part, "" | "." | "..") && part.bytes().all(ok)
+    };
+    let state = crate::json::parse(text).ok()?;
+    let mut devs = state
+        .get_arr("tree_esps")?
+        .iter()
+        .filter_map(|esp| esp.get_str("dev"));
+    devs.find(|dev| dev.contains('/') && dev.split('/').all(plain))
+        .map(str::to_string)
 }
 
 /// What the installed system mounts over its own root (`state::View`: deepin
@@ -127,35 +196,66 @@ pub fn chrooted_source() -> Option<crate::sys::SourceChroot> {
 ///
 /// # Errors
 ///
-/// Why it can't be mounted.
+/// Why it can't be mounted, or the state file can't say what is.
 pub fn enter_source_view() -> Result<(), String> {
-    let view = std::fs::read_to_string(STATE)
-        .ok()
-        .and_then(|text| crate::json::parse(&text).ok())
-        .map(|state| state::view_of(&state))
-        .unwrap_or_default();
-    view::enter(&view)
+    let state = std::fs::read_to_string(STATE)
+        .map_err(|e| e.to_string())
+        .and_then(|text| state_in(&text))
+        .map_err(|e| format!("{STATE}: {e}"))?;
+    view::enter(&state::view_of(&state))
+}
+
+/// The state file TEXT, when a dump can take all of it: an entry that `state`'s
+/// readers leave out, as not a plain one, would be missing without a word.  No
+/// open writes one, but for an ESP on a disk whose kernel name has a `/`
+/// (`etherd/e0.0`).
+fn state_in(text: &str) -> Result<Value, String> {
+    let state = crate::json::parse(text).map_err(|e| format!("it isn't JSON: {}", e.message))?;
+    if state.get_str("format") != Some(state::FORMAT) || state.get_u64("schema") != Some(1) {
+        return Err(format!("it isn't a {} document of schema 1", state::FORMAT));
+    }
+    for (key, taken) in [
+        ("tree_esps", state::tree_esps_of(&state).len()),
+        ("tree_bes", state::tree_bes_of(&state).len()),
+        ("view", state::view_of(&state).len()),
+    ] {
+        let all = |v: &Value| v.as_array().is_some_and(|list| list.len() == taken);
+        if !state.get(key).is_none_or(all) {
+            return Err(format!("its {key} has an entry that can't be taken"));
+        }
+    }
+    Ok(state)
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one
-/// with an absolute altroot other than `/` and without `..`.  An upper that
-/// isn't a plain relative path is left out.
-fn state_source(text: &str) -> Option<(String, Option<String>)> {
+/// with an absolute altroot other than `/` and without `..`, and any upper is
+/// a plain relative path.
+///
+/// # Errors
+///
+/// Why TEXT isn't a state file that this bko-holt reads.
+fn state_source(text: &str) -> Result<(String, Option<String>), String> {
     // autorewritten
-    let state = crate::json::parse(text).ok()?;
-    if state.get_str("format") != Some(state::FORMAT) {
-        return None;
-    }
+    let state = state_in(text)?;
     // (`/` alone is empty by now, and so not absolute.)
-    let altroot = state.get_str("altroot")?.trim_end_matches('/');
-    if !altroot.starts_with('/') || altroot.split('/').any(|c| c == "..") {
-        return None;
-    }
+    let altroot = state
+        .get_str("altroot")
+        .map(|altroot| altroot.trim_end_matches('/'))
+        .filter(|altroot| altroot.starts_with('/') && altroot.split('/').all(|c| c != ".."))
+        .ok_or("it names no altroot")?;
     // (An empty part: an empty path, an absolute one, `//` or a `/` at the end.)
-    let etc_upper = state
-        .get_str("etc_upper")
-        .filter(|u| u.split('/').all(|c| !matches!(c, "" | "." | "..")));
-    Some((altroot.to_string(), etc_upper.map(str::to_string)))
+    let plain = |u: &&str| u.split('/').all(|c| !matches!(c, "" | "." | ".."));
+    let etc_upper = match state.get("etc_upper") {
+        None => None,
+        Some(upper) => Some(
+            upper
+                .as_str()
+                .filter(plain)
+                .ok_or("its etc_upper isn't a plain path")?
+                .to_string(),
+        ),
+    };
+    Ok((altroot.to_string(), etc_upper))
 }
 
 /// The source, from the (device, inode) of `/` (ME), of init's root
@@ -286,12 +386,27 @@ pub fn close(h: &dyn Host, state_path: &str) -> (u8, Value) {
     let mut refused = Vec::new();
     let mut closed = close::Closed::default();
     let mut left = Vec::new();
-    // Held to the end.  One that can't be taken stops nothing: with no lock
-    // file (no run directory), no open made a state file either.
-    let lock = h.lock(&lock_path(state_path));
-    if matches!(lock, Ok(None)) {
-        let text = "a bko-holt source open or close is running: wait for it, then close";
-        refused.push(refusal_json(&refuse("busy", text)));
+    // Held to the end.
+    let lock_file = lock_path(state_path);
+    let lock = h.lock(&lock_file);
+    let not_locked = match &lock {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(refuse(
+            "busy",
+            "a bko-holt source open or close is running: wait for it, then close",
+        )),
+        // None is there and none can be made (no run directory, or a
+        // read-only one): no open runs, as each makes it first.
+        Err(_) if !h.lexists(&lock_file) => None,
+        Err(e) => Some(refuse(
+            "state_unwritable",
+            format!(
+                "the lock can't be taken: {e}: a bko-holt source open may be running; if none is, remove {lock_file} (or make its file system writable), then close again"
+            ),
+        )),
+    };
+    if let Some(r) = not_locked {
+        refused.push(refusal_json(&r));
     } else {
         match State::load(h, state_path) {
             Err(e) => refused.push(refusal_json(&refuse("state_unreadable", e))),
@@ -553,7 +668,8 @@ mod source_mod_tests {
 
     /// A machine with DISKS and one file.
     struct Fake {
-        /// Whether the lock is free, or why it can't be taken.
+        /// Whether the lock is free, or why it can't be taken ("no": there is
+        /// no lock file).
         lock: Result<bool, &'static str>,
         /// The state file /s; empty: there, but not to be read.
         state: Option<String>,
@@ -571,7 +687,9 @@ mod source_mod_tests {
         fn read(&self, _: &str) -> Option<String> { self.state.clone().filter(|s| !s.is_empty()) }
         fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> { None }
         fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> { None }
-        fn lexists(&self, path: &str) -> bool { path == "/s" && self.state.is_some() }
+        fn lexists(&self, path: &str) -> bool {
+            if path == "/s.lock" { self.lock != Err("no") } else { path == "/s" && self.state.is_some() }
+        }
         fn is_real_dir(&self, _: &str) -> bool { true }
         fn readlink(&self, _: &str) -> Option<String> { None }
         fn realpath(&self, _: &str) -> Option<String> { None }
@@ -668,6 +786,7 @@ mod source_mod_tests {
         let b = r#"{"kind":"set_ro","dev":"vdb"}"#;
         let busy = r#"{"code":"busy","text":"a bko-holt source open or close is running: wait for it, then close","dev":null}"#;
         let unread = r#"{"code":"state_unreadable","text":"/s can't be read","dev":null}"#;
+        let held = r#"{"code":"state_unwritable","text":"the lock can't be taken: EIO: a bko-holt source open may be running; if none is, remove /s.lock (or make its file system writable), then close again","dev":null}"#;
         let undid = r#""blockdev --setrw vda""#;
         let problem = r#"{"step":"blockdev --setrw vdb","why":"blockdev --setrw vdb: exit 1: no"}"#;
         let done = "blockdev --setrw vda; rm /s; close: 1 undone, 0 couldn't be";
@@ -680,6 +799,8 @@ mod source_mod_tests {
             (Ok(true), Some(String::new()), 1, (false, unread, "", "", ""), ""),
             (Ok(true), None, 0, (true, "", "", "", ""), ""),
             (Err("no"), state(a), 0, (false, "", undid, "", ""), done),
+            (Err("EIO"), state(a), 1, (false, held, "", "", ""), ""),
+            (Err("EIO"), None, 1, (false, held, "", "", ""), ""),
             (Ok(true), state(&format!("{a}, {b}")), 1, (false, "", undid, problem, b), half),
         ];
         for (lock, file, status, (nothing, refused, closed, problems, left), did) in cases {
@@ -729,18 +850,28 @@ mod source_mod_tests {
 
     #[test]
     fn the_dumps_source() {
-        let state = r#"{"format": "bko-holt-source-state", "altroot": "AT", "etc_upper": "UP"}"#;
+        let state = r#"{"format": "bko-holt-source-state", "schema": 1, "altroot": "AT", "etc_upper": "UP"}"#;
         let of = |at: &str, up: &str| state_source(&state.replace("AT", at).replace("UP", up));
-        assert_eq!(of("/a/..b//", "").unwrap().0, "/a/..b");
+        assert_eq!(of("/a/..b//", "u").unwrap().0, "/a/..b");
         for at in ["/", "", "a", "/a/../b"] {
-            assert_eq!(of(at, "u"), None, "{at}");
+            assert_eq!(of(at, "u"), Err("it names no altroot".into()), "{at}");
         }
-        let other = state.replace("-state", "").replace("AT", "/a");
-        assert_eq!(state_source(&other), None);
-        let kept = Some(("/a".to_string(), Some("var/.a/..b".to_string())));
+        let none = state.replace("altroot", "root");
+        assert_eq!(state_source(&none), Err("it names no altroot".into()));
+        for (one, other) in [
+            ("-state", ""),
+            ("\"schema\": 1", "\"schema\": 2"),
+            ("schema", "s"),
+        ] {
+            let other = state.replace(one, other).replace("AT", "/a");
+            let why = "it isn't a bko-holt-source-state document of schema 1";
+            assert_eq!(state_source(&other), Err(why.into()));
+        }
+        let kept = Ok(("/a".to_string(), Some("var/.a/..b".to_string())));
         assert_eq!(of("/a", "var/.a/..b"), kept);
         for up in ["", "/var", "var/", "a//b", "./a", "a/.."] {
-            assert_eq!(of("/a", up), Some(("/a".to_string(), None)), "{up}");
+            let why = "its etc_upper isn't a plain path";
+            assert_eq!(of("/a", up), Err(why.into()), "{up}");
         }
 
         // `/` is (1, 2).
@@ -762,7 +893,186 @@ mod source_mod_tests {
         ] {
             assert_eq!(of(init, alt, at), None, "{init:?} {alt:?} {at:?}");
         }
+
+        // From the state file: never a word on the running system.
+        let text = state.replace("AT", "/a").replace("UP", "u");
+        let esps = r#""tree_esps": [{"dev": "vda1", "path": "/run/bko-esp/x"}], "etc_upper""#;
+        let text = text.replace("\"etc_upper\"", esps);
+        let of = |text: Result<&str, &str>, init| {
+            let text = text.map(str::to_string).map_err(str::to_string);
+            let source = source_of(text, (1, 2), init, |at| me.filter(|_| at == "/a"));
+            source.map(|s| s.map(|s| (s.altroot, s.etc_upper, s.tree_esps.len())))
+        };
+        let there = Some(("/a".to_string(), Some("u".to_string()), 1));
+        assert_eq!(of(Ok(&text), other), Ok(there));
+        // Another chroot than the source's.
+        assert_eq!(of(Ok(&text.replace("/a", "/b")), other), Ok(None));
+        for (bad, why) in [
+            (Err("denied"), "denied"),
+            (Ok(""), "it isn't JSON: "),
+            (Ok(&text[..text.len() - 1]), "it isn't JSON: "),
+            (Ok("{}"), "it isn't a bko-holt-source-state document"),
+        ] {
+            let e = of(bad, other).unwrap_err();
+            assert!(e.starts_with(why), "{e}");
+            assert_eq!([of(bad, me), of(bad, None)], [Ok(None), Ok(None)]);
+        }
+        assert_eq!(of(Ok(&text), me), Ok(None));
+
+        // Its lists: none is as good as an empty one; one entry of several that
+        // can't be taken is one too many.
+        let head = r#"{"format": "bko-holt-source-state", "schema": 1"#;
+        let of = |key: &str, list: &str| {
+            let state = state_in(&format!(r#"{head}, "{key}": {list}}}"#));
+            state.map(|_| ())
+        };
+        assert!(state_in(&format!("{head}}}")).is_ok());
+        for (key, good, bad) in [
+            (
+                "tree_esps",
+                // (An older open's: without `at`.)
+                r#"{"dev": "vda1", "path": "/run/bko-esp/x"}"#,
+                r#"{"dev": "vda1", "path": "/boot/efi"}"#,
+            ),
+            (
+                "tree_bes",
+                r#"{"dataset": "p/a", "path": "/run/bko-be/a", "at": "/x/a"}"#,
+                r#"{"dataset": "p/a", "path": "/run/bko-be/a"}"#,
+            ),
+            (
+                "view",
+                r#"{"at": "usr", "dirs": ["a"]}"#,
+                r#"{"at": "../usr", "dirs": ["a"]}"#,
+            ),
+        ] {
+            assert_eq!(of(key, "[]"), Ok(()));
+            assert_eq!(of(key, &format!("[{good}, {good}]")), Ok(()));
+            let why = format!("its {key} has an entry that can't be taken");
+            for list in [format!("[{good}, {bad}]"), format!("[{bad}]"), "7".into()] {
+                assert_eq!(of(key, &list), Err(why.clone()), "{list}");
+            }
+        }
+
         let words = shell_words(&["a-Z_0./=:,@+%", "", "it's", "é", "*"]);
         assert_eq!(words, r"a-Z_0./=:,@+% '' 'it'\''s' 'é' '*'");
+    }
+
+    /// Makes a root of its own at /tmp/src, with the host's libraries, no
+    /// device and no /sys, and runs the test program in it by chroot, as the
+    /// stick runs the dump: its standard input, which needs no path.
+    #[cfg(target_os = "linux")]
+    const BOX: &str = r#"
+        set -e
+        mount -t tmpfs -o mode=755 box /tmp
+        mkdir -p /tmp/src/etc /tmp/src/proc /tmp/src/tmp /tmp/src/run/bko-holt
+        cd /tmp/src
+        echo ID=bko-test >etc/os-release
+        for d in /usr/lib /usr/lib[!e]* /lib*; do
+            if [ -L "$d" ]; then mkdir -p usr; cp -P "$d" ".$d"
+            elif [ -d "$d" ]; then mkdir -p ".$d"; mount --rbind "$d" ".$d"; fi
+        done
+        mount -t proc proc proc
+        PATH=$PATH:/usr/sbin:/sbin chroot . /proc/self/fd/0 "$@"
+        exit $?
+    "#;
+
+    /// A dump in a chroot with a state file that can't be taken is refused.
+    /// (The system there is none that bko-holt knows: refused in any case,
+    /// before the dump looks at anything else.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dump_that_cant_tell_its_source_is_refused() {
+        use std::process::Command;
+        const NAME: &str = "a_dump_that_cant_tell_its_source_is_refused";
+        if std::env::var_os("BKO_TEST_BOX").is_none() {
+            let unshared = |what: &[&str]| {
+                let mut c = Command::new("timeout");
+                c.args(["-k5", "60", "unshare", "-Urmpf", "--kill-child"]);
+                c.args(what);
+                c
+            };
+            let probe = unshared(&["mount", "-t", "proc", "proc", "/proc"]).output();
+            if !probe.is_ok_and(|o| o.status.success()) {
+                crate::skip::skip("no namespaces (unshare -Urmpf)");
+                return;
+            }
+            let test = format!("{}::{NAME}", module_path!().split_once("::").unwrap().1);
+            let ran = unshared(&["sh", "-c", BOX, "sh", &test, "--exact", "--test-threads=1"])
+                .env("BKO_TEST_BOX", "1")
+                .stdin(std::fs::File::open("/proc/self/exe").unwrap())
+                .output()
+                .unwrap();
+            let [out, err] = [ran.stdout, ran.stderr].map(|b| String::from_utf8(b).unwrap());
+            assert!(out.contains("1 passed"), "{}\n{out}\n{err}", ran.status);
+            return;
+        }
+        let refused = || {
+            let e = crate::dump_layout(&crate::DumpRequest::default()).unwrap_err();
+            assert_eq!((e.code, e.usage), (3, false), "{e:?}");
+            e.message
+        };
+        let state = state_file("").unwrap().replace("/a", "/tmp/src");
+        assert_eq!(chrooted_source(), Ok(None));
+        assert!(refused().contains("bko-test"));
+        std::fs::write(STATE, &state).unwrap();
+        let source = chrooted_source().unwrap().unwrap();
+        assert_eq!(source.altroot, "/tmp/src");
+        assert!(refused().contains("bko-test"));
+        // Half of it; then a folder and a link to nothing in its place.
+        std::fs::write(STATE, &state[..40]).unwrap();
+        let why = chrooted_source().unwrap_err();
+        assert!(why.contains("source.json: it isn't JSON"), "{why}");
+        assert_eq!(refused(), why);
+        assert!(enter_source_view().is_err());
+        let esp = r#""tree_esps": [{"dev": "etherd/e0.0p1", "path": "/run/bko-esp/x"}], "steps""#;
+        std::fs::write(STATE, state.replace("\"steps\"", esp)).unwrap();
+        assert!(refused().contains("without that disk"));
+        std::fs::remove_file(STATE).unwrap();
+        std::fs::create_dir(STATE).unwrap();
+        assert_eq!(
+            refused(),
+            source_untold("Is a directory (os error 21)", None)
+        );
+        std::fs::remove_dir(STATE).unwrap();
+        std::os::unix::fs::symlink("nothing", STATE).unwrap();
+        let why = "No such file or directory (os error 2)";
+        assert_eq!(refused(), source_untold(why, None));
+    }
+
+    /// On real files: a lock that can't be opened while an open holds it, or
+    /// with a folder in its place, leaves the state file alone; without one
+    /// there, and with one a crash left, the close goes on.
+    #[test]
+    fn a_close_without_the_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = crate::testutil::TempDir::new("source-lock");
+        let at = |name: &str| d.path().join(name).to_str().unwrap().to_string();
+        let (state, lock) = (at("s"), at("s.lock"));
+        let h = host::RealHost {
+            log_path: at("log"),
+        };
+        let closed = || {
+            std::fs::write(&state, state_file("").unwrap()).unwrap();
+            let (status, doc) = close(&h, &state);
+            let refused = doc.get_arr("refused").unwrap().first();
+            let code = refused.map(|r| r.get_str("code").unwrap().to_string());
+            assert_eq!(std::path::Path::new(&state).exists(), status == 1);
+            (status, code)
+        };
+        let open = h.lock(&lock).unwrap().unwrap();
+        assert_eq!(closed(), (1, Some("busy".into())));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // (Root opens it all the same.)
+        let code = ["state_unwritable", "busy"][usize::from(crate::sys::euid() == 0)];
+        assert_eq!(closed(), (1, Some(code.into())));
+        drop(open);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert_eq!(closed(), (1, Some("state_unwritable".into())));
+        std::fs::remove_dir(&lock).unwrap();
+        assert_eq!(closed(), (0, None));
+        // The lock file stays, unlocked.
+        assert!(std::path::Path::new(&lock).exists());
+        assert_eq!(closed(), (0, None));
     }
 }

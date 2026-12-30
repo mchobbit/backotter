@@ -151,16 +151,18 @@ pub enum StickJsonStep {
 pub enum Answer {
     /// The whole system.json (`StickWrite::Whole`).
     Whole,
-    /// The layout left out for room (`StickWrite::WithoutLayout`).
+    /// The system.json without its layout, for want of room
+    /// (`StickWrite::WithoutLayout`).
     WithoutLayout,
     /// Nothing fits: the machine's older copies removed
     /// (`StickWrite::RemoveOld`).
     RemoveOld,
-    /// The stick held this very file already: nothing written.
+    /// Nothing: the stick held this backup's system.json already.
     UpToDate,
 }
 
 impl Answer {
+    /// Its name in the run document.
     pub fn as_str(&self) -> &'static str {
         match self {
             Answer::Whole => "whole",
@@ -170,7 +172,7 @@ impl Answer {
         }
     }
 
-    /// Whether the stick holds this backup's system.json after it.
+    /// Whether the stick now holds this backup's system.json.
     pub fn holds_it(&self) -> bool {
         !matches!(self, Answer::RemoveOld)
     }
@@ -179,13 +181,14 @@ impl Answer {
 /// One stick update's result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    /// The stick as said (`find::Stick::words`).
+    /// The stick in words (`find::Stick::words`).
     pub stick: String,
     pub stick_id: String,
     pub answer: Answer,
     /// The system.json's `sequence`.
     pub sequence: Option<u64>,
-    /// What to say: bko-holt's words for the answer, then each warning.
+    /// What to say: bko-holt's words for the answer, if it has any, then each
+    /// warning.
     pub lines: Vec<String>,
     /// The warnings' codes.
     pub warnings: Vec<String>,
@@ -195,70 +198,59 @@ impl Outcome {
     /// The run document's `stick` member.
     pub fn to_json(&self) -> Value {
         Obj::new()
-            .set("stick", self.stick.as_str())
-            .set("stick_id", self.stick_id.as_str())
+            .set("stick", &self.stick)
+            .set("stick_id", &self.stick_id)
             .set("answer", self.answer.as_str())
             .set("sequence", self.sequence)
-            .set(
-                "warnings",
-                Value::Arr(
-                    self.warnings
-                        .iter()
-                        .map(|w| Value::from(w.as_str()))
-                        .collect(),
-                ),
-            )
+            .set("warnings", self.warnings.clone())
             .build()
     }
 
     /// The line a run or `bko-backup stick` ends with.
     pub fn line(&self) -> String {
-        let seq = self
-            .sequence
-            .map_or_else(String::new, |n| format!(" (sequence {n})"));
-        match self.answer {
-            Answer::Whole => format!("stick {}: system.json written{seq}", self.stick),
-            Answer::WithoutLayout => format!(
-                "stick {}: system.json written without its disk layout{seq}",
-                self.stick
-            ),
-            Answer::RemoveOld => format!(
-                "stick {}: nothing fits; this machine's older copies were removed",
-                self.stick
-            ),
-            Answer::UpToDate => format!(
-                "stick {}: it holds this backup's system.json already{seq}",
-                self.stick
-            ),
-        }
+        // autorewritten
+        let result = match self.answer {
+            Answer::Whole => "system.json written",
+            Answer::WithoutLayout => "system.json written without its disk layout",
+            Answer::RemoveOld => "nothing fits; this machine's older copies were removed",
+            Answer::UpToDate => "it holds this backup's system.json already",
+        };
+        let sequence = match self.sequence {
+            Some(n) if self.answer.holds_it() => format!(" (sequence {n})"),
+            _ => String::new(),
+        };
+        format!("stick {}: {result}{sequence}", self.stick)
     }
 }
 
-/// `sticks.json`'s list once O was written at NOW: its stick's entry
-/// replaced (or added), the others kept.  A stick that holds no copy
-/// after it (`RemoveOld`) keeps its entry as it was.
+/// `sticks.json`'s LIST after the update O, made at NOW: its stick's entry
+/// replaced, or added at the end.  When the stick holds no copy after it
+/// (`RemoveOld`), the list stays as it was, so `status` goes on saying that
+/// the stick is behind.  It stays so too when the copy has no `sequence`.
 pub fn recorded(
     list: &[crate::state::StickWrite],
     o: &Outcome,
     now: &str,
 ) -> Vec<crate::state::StickWrite> {
-    let mut out: Vec<crate::state::StickWrite> = list.to_vec();
-    let (true, Some(seq)) = (o.answer.holds_it(), o.sequence) else {
-        return out;
-    };
-    let entry = crate::state::StickWrite {
-        stick_id: o.stick_id.clone(),
-        written: now.to_string(),
-        sequence: seq,
-    };
-    match out
-        .iter_mut()
-        .find(|x| x.stick_id.eq_ignore_ascii_case(&o.stick_id))
+    // autorewritten
+    let mut list = list.to_vec();
+    if o.answer.holds_it()
+        && let Some(sequence) = o.sequence
     {
-        Some(x) => *x = entry,
-        None => out.push(entry),
+        let entry = crate::state::StickWrite {
+            stick_id: o.stick_id.clone(),
+            written: now.to_string(),
+            sequence,
+        };
+        let listed = list
+            .iter_mut()
+            .find(|e| e.stick_id.eq_ignore_ascii_case(&o.stick_id));
+        match listed {
+            Some(old) => *old = entry,
+            None => list.push(entry),
+        }
     }
-    out
+    list
 }
 
 /// What `update` writes: the machine's system.json as the backup holds

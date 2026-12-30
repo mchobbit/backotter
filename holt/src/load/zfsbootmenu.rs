@@ -369,123 +369,421 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::key_file_check;
+    use crate::json::{Value, parse};
+    use crate::load::commands::{Built, Cmd, build};
+    use crate::load::layout::Layout;
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, Stage, parse_args};
+    use crate::testutil::{TempDir, executable};
+    use std::ops::Range;
+    use std::process::Command;
 
-    /// An image the dump couldn't hash (null, or "" from an older dump):
-    /// its note says the SHA-256 was not recorded (ext-audit 007).
-    #[test]
-    fn unhashed_image_sha256_not_recorded() {
-        use crate::load::layout::Layout;
-        use crate::load::target::Mapping;
-        let h = r#""sha256": "d4c2af93db661730e74d923c712a699c3d9f05681329c4db4d3ca2bfb6cdf84b""#;
-        let src = include_str!("../../tests/corpus/void-zbm/src.json");
-        assert_eq!(src.matches(h).count(), 2);
-        let src = src
-            .replacen(h, r#""sha256": null"#, 1)
-            .replacen(h, r#""sha256": """#, 1);
-        let l = Layout::from_json(crate::json::parse(&src).unwrap()).unwrap();
-        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()])
-        else {
-            unreachable!()
+    /// Void as `ZFSBootMenu`'s guide installs it, from the corpus: two images
+    /// on the ESP, the BE void booted, void-6.18 not; and the same on an
+    /// encrypted pool, its key file in the BE.
+    const VOID: &str = include_str!("../../tests/corpus/void-zbm/src.json");
+    const VOID_ENC: &str = include_str!("../../tests/corpus/void-zbm-enc/src.json");
+
+    const IMAGES: &str = "boot/zfsbootmenu/images";
+    const POOLS: &str = "boot/zfsbootmenu/pools";
+    const DATASETS: &str = "storage/zfs/tools/datasets";
+    const MOUNTS: &str = "storage/mounts";
+    const KEYLOCATION: &str = "storage/zfs/tools/datasets/0/keylocation";
+    const KEYFORMAT: &str = "storage/zfs/tools/datasets/0/keyformat";
+
+    /// A change to a dump: the path of a field, and its new value in JSON.
+    type Change<'a> = (&'a str, &'a str);
+
+    fn changed(dump: &str, changes: &[Change<'_>]) -> Value {
+        let mut dump = parse(dump).unwrap();
+        for (path, json) in changes {
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            let parent: Vec<&str> = parent.split('/').collect();
+            let value = parse(json).unwrap();
+            dump.at_mut(&parent).unwrap().put(field, value);
+        }
+        dump
+    }
+
+    fn plan(dump: &Value, args: &[&str]) -> Built {
+        let args = [&["l.json"], args].concat();
+        let args: Vec<String> = args.into_iter().map(String::from).collect();
+        let Ok(Parsed::Run(opts)) = parse_args(&args) else {
+            panic!("{args:?}")
         };
-        let b = crate::load::commands::build(
-            &l,
-            &o,
-            &Mapping {
-                pairs: vec![("vda".into(), "sdq".into())],
-                ..Mapping::default()
-            },
-        );
-        let zbm: Vec<&String> = b
-            .notes
-            .iter()
-            .filter(|n| n.starts_with("ZFSBootMenu: its image "))
-            .collect();
-        assert_eq!(zbm.len(), 2, "{:?}", b.notes);
-        for n in zbm {
-            assert!(n.contains(", SHA-256 not recorded) comes back"), "{n}");
+        let mut mapping = Mapping::default();
+        mapping.pairs.push(("vda".into(), "sdq".into()));
+        build(&Layout::from_json(dump.clone()).unwrap(), &opts, &mapping)
+    }
+
+    /// What LINES, a plan's notes or problems, say of `ZFSBootMenu`.
+    fn of_zbm(lines: &[String]) -> Vec<&str> {
+        let texts = lines.iter().map(|l| l.strip_prefix("ZFSBootMenu: "));
+        texts.flatten().collect()
+    }
+
+    /// The boot stage's checks of the restored key files.
+    fn checks(b: &Built) -> Vec<&Cmd> {
+        let is_check = |c: &&Cmd| c.argv.iter().any(|word| word.contains("cmp -s"));
+        b.stage(Stage::Boot).iter().filter(is_check).collect()
+    }
+
+    /// A stand-in for bko-holt in DIR.  It leaves its words in a file, then
+    /// names the file $FOUND, or fails with the status $CODE if that isn't 0.
+    fn stand_in(dir: &TempDir) -> String {
+        const SCRIPT: &str = r#"#!/bin/sh
+printf '%s|' "$@" > "$0.asked"
+[ "$CODE" = 0 ] && echo "$FOUND" && exit
+echo why >&2
+exit "$CODE"
+"#;
+        let holt = dir.path().join("bko-holt");
+        std::fs::write(&holt, SCRIPT).unwrap();
+        executable(&holt);
+        holt.to_str().unwrap().to_string()
+    }
+
+    /// STEP, a key file's check, run by sh with bko-holt HOLT ("": the one in
+    /// DIR, by PATH), which names the file FOUND or fails with CODE: its exit
+    /// status, and what it says.
+    fn run(step: &Cmd, dir: &TempDir, holt: &str, code: u8, found: &str) -> (Option<i32>, String) {
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let code = code.to_string();
+        let mut sh = Command::new("/bin/sh");
+        sh.args(&step.argv[1..]).env_clear();
+        sh.env("PATH", path).env("BKO_HOLT", holt);
+        sh.env("CODE", code).env("FOUND", found);
+        let out = sh.output().unwrap();
+        assert_eq!(out.stdout, b"");
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    /// Each image's note, in the dump's order, then the other two notes.  One
+    /// the dump couldn't hash (null, or "" from an older dump) has no SHA-256
+    /// (ext-audit 007).
+    #[test]
+    fn a_note_for_each_image_then_the_others() {
+        const IN_ORDER: &str = r#"[
+            {"path": "EFI/ZBM/A.EFI", "esp_mount": "/boot/efi", "version": "3.1.0", "osrel": "ZFSBootMenu", "kernel": "6.12.63_1", "sha256": "d4c2"},
+            {"path": "EFI/é 'b'.EFI", "esp_mount": "/efi", "version": null, "osrel": "Void Linux", "kernel": "6.18", "sha256": null},
+            {"path": "C.EFI", "esp_mount": "/efi", "version": 3, "osrel": null, "kernel": null, "sha256": ""},
+            {}]"#;
+        let b = plan(&changed(VOID, &[(IMAGES, IN_ORDER)]), &["--no-nvram"]);
+        let expected = [
+            "its image EFI/ZBM/A.EFI on the ESP at /boot/efi (version 3.1.0, kernel 6.12.63_1, SHA-256 d4c2) comes back with the ESP; nothing is installed",
+            "its image EFI/é 'b'.EFI on the ESP at /efi (version not recorded (its .osrel is its build system's, Void Linux), kernel 6.18, SHA-256 not recorded) comes back with the ESP; nothing is installed",
+            "its image C.EFI on the ESP at /efi (version not recorded, SHA-256 not recorded) comes back with the ESP; nothing is installed",
+            "its image  on the ESP at  (version not recorded, SHA-256 not recorded) comes back with the ESP; nothing is installed",
+            "only the booted boot environment's initramfs is remade; void-6.18's /boot stay as restored (each holds the same /etc/hostid, and ZFSBootMenu imports the pool by name)",
+            "--no-nvram: no NVRAM entry is made, and the ESP has no ZFSBootMenu image at EFI/BOOT/BOOTX64.EFI (the source had none), so firmware without the source's NVRAM entries won't boot the copy by itself; add an entry for its image (efibootmgr --create --loader) or copy it to that path",
+        ];
+        assert_eq!(of_zbm(&b.notes), expected);
+    }
+
+    #[test]
+    fn refused_without_its_pool_bootfs_or_image() {
+        const NONE: &str = "no image of it is on an ESP that fstab mounts and this layout makes (the dump lists none), so the restore wouldn't bring it back";
+        const BOTH: &str = "no image of it is on an ESP that fstab mounts and this layout makes (EFI/ZBM/VMLINUZ-BACKUP.EFI on /boot/efi, EFI/ZBM/VMLINUZ.EFI on /boot/efi), so the restore wouldn't bring it back";
+        const ELSEWHERE: &str = "no image of it is on an ESP that fstab mounts and this layout makes ( on , A.EFI on /efi), so the restore wouldn't bring it back";
+        const NO_TANK: &str = "its boot environments' pool tank isn't in the layout, so nothing it boots would be restored";
+        const NO_HOME: &str = "its boot environments' pool zroot/home isn't in the layout, so nothing it boots would be restored";
+        const UNNAMED: &str = "its boot environments' pool  isn't in the layout, so nothing it boots would be restored";
+        const BOOTFS_GONE: &str = "pool zroot's bootfs zroot/ROOT/gone isn't among the layout's datasets, so ZFSBootMenu would have no default boot environment";
+        const BOOTFS_EMPTY: &str = "pool zroot's bootfs  isn't among the layout's datasets, so ZFSBootMenu would have no default boot environment";
+        #[rustfmt::skip]
+        let rows: &[(&[Change<'_>], &[&str])] = &[
+            (&[], &[]),
+            (&[(POOLS, r#"[{"name": "zroot", "bootfs": null}, {"name": "zroot", "bootfs": "zroot/home"}]"#)], &[]),
+            // A pool that isn't there is said without its bootfs.
+            (&[(POOLS, r#"[{"name": "tank", "bootfs": "tank/void"}, {"name": "zroot", "bootfs": "zroot/ROOT/gone"}]"#)], &[NO_TANK, BOOTFS_GONE]),
+            // A dataset's name, or one that begins as the pool's, is no pool's.
+            (&[(POOLS, r#"[{"name": "zroot/home"}]"#)], &[NO_HOME]),
+            (&[(POOLS, r#"[{"bootfs": "zroot/home"}, {"name": "zroot", "bootfs": ""}]"#), (IMAGES, "[]")], &[UNNAMED, BOOTFS_EMPTY, NONE]),
+            (&[("boot/zfsbootmenu", r#""3.1.0""#)], &[NONE]),
+            (&[("storage/fstab/1/file", r#""/boot/efi/""#)], &[BOTH]),
+            (&[("storage/fstab/1/resolves_to", "null")], &[BOTH]),
+            (&[("storage/fstab/1/resolves_to", r#""vdz1""#)], &[BOTH]),
+            (&[(IMAGES, r#"[{}, {"path": "A.EFI", "esp_mount": "/efi"}]"#)], &[ELSEWHERE]),
+            // One image that comes back is enough, by any line of fstab.
+            (&[(IMAGES, r#"[{"path": "A.EFI", "esp_mount": "/efi"}, {"esp_mount": "/boot/efi"}]"#)], &[]),
+            (&[("storage/fstab", r#"[{"file": "/boot/efi", "resolves_to": null}, {"file": "/boot/efi", "resolves_to": "vda1"}]"#)], &[]),
+        ];
+        for (changes, expected) in rows {
+            let b = plan(&changed(VOID, changes), &[]);
+            assert_eq!(of_zbm(&b.problems), *expected, "{changes:?}");
         }
     }
 
-    /// The key file check run by sh on real files: the same key passes, and
-    /// so does one '\n' more at the end of either file (what libzfs drops
-    /// from a passphrase); "\r\n", two newlines more, a different key or a
-    /// missing file fail.  A raw key passes only byte for byte.
+    /// The note on the inactive BEs names those the backup has a source for.
+    #[test]
+    fn the_restored_boot_environments_are_named() {
+        let kept = |dump| {
+            let mut notes = plan(dump, &[]).notes;
+            notes.retain(|n| n.contains("'s /boot stay as restored"));
+            notes.join("\n")
+        };
+        let mut dump = changed(VOID, &[]);
+        for list in [DATASETS, "storage/backup_sources"] {
+            let list: Vec<&str> = list.split('/').collect();
+            let list = dump.at_mut(&list).and_then(Value::as_array_mut).unwrap();
+            let third = list[3].compact().replace("void-6.18", "void-6.12");
+            list.push(parse(&third).unwrap());
+        }
+        let both = kept(&dump);
+        assert!(both.contains("; void-6.12, void-6.18's /boot"), "{both}");
+        let unsaved = changed(VOID, &[("storage/backup_sources/3/path", r#""/gone""#)]);
+        assert_eq!(kept(&unsaved), "");
+    }
+
+    /// Without NVRAM entries the firmware looks at the fallback path of the
+    /// source's machine alone.
+    #[test]
+    fn no_image_at_the_fallback_path_is_noted() {
+        const NO_NVRAM: &str = "--no-nvram: no NVRAM entry is made";
+        const X64: &str = "EFI/BOOT/BOOTX64.EFI";
+        const AA64: &str = "EFI/BOOT/BOOTAA64.EFI";
+        // The options, the source's machine and its path, an image's, and
+        // what the options leave out if that is noted.
+        #[rustfmt::skip]
+        let rows: &[(&[&str], _, _, _, _)] = &[
+            (&[], "x86_64", X64, "B.EFI", None),
+            (&["--no-nvram"], "x86_64", X64, "B.EFI", Some(NO_NVRAM)),
+            (&["--removable"], "x86_64", X64, "B.EFI", Some("--removable: nothing is copied to EFI/BOOT/BOOTX64.EFI")),
+            (&["--no-nvram", "--removable"], "x86_64", X64, "B.EFI", Some(NO_NVRAM)),
+            (&["--no-nvram"], "x86_64", X64, "efi/Boot/bootx64.efi", None),
+            (&["--no-nvram"], "x86_64", X64, "/EFI/BOOT/BOOTX64.EFI", Some(NO_NVRAM)),
+            (&["--removable"], "aarch64", AA64, X64, Some("--removable: nothing is copied to EFI/BOOT/BOOTAA64.EFI")),
+            (&["--no-nvram"], "aarch64", AA64, AA64, None),
+        ];
+        for (args, machine, fallback, path, left_out) in rows {
+            let images = format!(r#"[{{"path": "A.EFI"}}, {{"path": "{path}"}}]"#);
+            let machine = format!(r#""{machine}""#);
+            let dump = changed(VOID, &[(IMAGES, &images), ("os/machine", &machine)]);
+            let b = plan(&dump, args);
+            let mut notes = of_zbm(&b.notes);
+            notes.retain(|n| n.contains("firmware"));
+            let expected = left_out.map(|left_out| format!("{left_out}, and the ESP has no ZFSBootMenu image at {fallback} (the source had none), so firmware without the source's NVRAM entries won't boot the copy by itself; add an entry for its image (efibootmgr --create --loader) or copy it to that path"));
+            assert_eq!(notes, Vec::from_iter(expected), "{args:?} {machine} {path}");
+        }
+    }
+
+    /// Asked for a key, load says where the source keeps it when that is a
+    /// file the restore brings back: on the deepest mount above it, a dataset.
+    #[test]
+    fn the_key_file_the_source_keeps_is_named() {
+        const LOCKED: &str = ", inside the encrypted datasets";
+        const LATER: &str = ", which is restored after the datasets are made";
+        const ROOT: &str = "storage/zfs/tools/datasets/2/encryption";
+        const ZFS: &str = r#""zfs""#;
+        const BTRFS: &str = r#""btrfs""#;
+        // The source's mounts, of datasets the dump doesn't name.
+        let mounts = |list: &[(&str, &str)]| {
+            let list = list
+                .iter()
+                .map(|(target, fstype)| format!(r#"{{"target": "{target}", "fstype": {fstype}}}"#));
+            format!("[{}]", list.collect::<Vec<_>>().join(", "))
+        };
+        #[rustfmt::skip]
+        let rows = [
+            (ROOT, r#""aes-256-gcm""#, Some(LOCKED)),
+            (ROOT, "null", Some(LOCKED)),
+            (ROOT, r#""off""#, Some(LATER)),
+            (ROOT, r#""-""#, Some(LATER)),
+            (KEYLOCATION, "null", None),
+            (KEYLOCATION, r#""prompt""#, None),
+            (KEYLOCATION, r#""https:///etc/zfs/keyfile1.key""#, None),
+            (MOUNTS, "[]", None),
+            (MOUNTS, &mounts(&[("/", ZFS)]), Some(LOCKED)),
+            (MOUNTS, &mounts(&[("/etc/zfs/", BTRFS), ("/etc", ZFS)]), None),
+            (MOUNTS, &mounts(&[("/etc/zfs", ZFS), ("/", BTRFS)]), Some(LOCKED)),
+            // Beside the path, not above it.
+            (MOUNTS, &mounts(&[("/", ZFS), ("/etc/z/", BTRFS), ("/etc/zfs/keyfile1.key", BTRFS)]), Some(LOCKED)),
+            // Of two at one place the last counts; one of no type doesn't.
+            (MOUNTS, &mounts(&[("/etc", ZFS), ("/etc", BTRFS)]), None),
+            (MOUNTS, &mounts(&[("/etc", BTRFS), ("/etc", ZFS)]), Some(LOCKED)),
+            (MOUNTS, &mounts(&[("/", ZFS), ("/etc", "null")]), Some(LOCKED)),
+            (MOUNTS, &mounts(&[("/", ZFS), ("//", BTRFS)]), None),
+        ];
+        for (path, json, kept) in rows {
+            let mut found = plan(&changed(VOID_ENC, &[(path, json)]), &[]).problems;
+            found.retain(|p| p.contains("with --key-file"));
+            let kept = kept.map(|on| format!(" (the source keeps its passphrase in /etc/zfs/keyfile1.key{on}: give that passphrase)")).unwrap_or_default();
+            let asks = "ZFS encryption root zroot: give its new key with --key-file zroot=FILE";
+            assert_eq!(found, [format!("{asks}{kept}")], "{path}: {json}");
+        }
+    }
+
+    /// Each encryption root with a key of --key-file and its key file in the
+    /// restored tree has its check, in the dump's order, against its own key.
+    #[test]
+    fn the_roots_whose_key_file_is_checked() {
+        type Row<'a> = (&'a [Change<'a>], Range<usize>, &'a [(&'a str, &'a str)]);
+        const FIRST: &str = "/etc/zfs/keyfile1.key";
+        let dir = TempDir::new("zbm-roots");
+        let holt = stand_in(&dir);
+        let given = ["zroot", "zroot/ROOT", "zroot/home"].map(|root| {
+            let key = dir.path().join(root.replace('/', " "));
+            std::fs::write(&key, root).unwrap();
+            let key = key.to_str().unwrap().to_string();
+            (root, format!("{root}={key}"), key)
+        });
+        #[rustfmt::skip]
+        let home: &[Change<'_>] = &[
+            ("storage/zfs/tools/datasets/4/encryptionroot", r#""zroot/home""#),
+            ("storage/zfs/tools/datasets/4/keylocation", r#""file:///home/k""#),
+            // Not a root, whatever it says.
+            ("storage/zfs/tools/datasets/1/keylocation", r#""file:///k""#),
+        ];
+        let home_on_ext4 = [home, &[("storage/mounts/1/fstype", r#""ext4""#)]].concat();
+        let zroot_twice = [home, &[("storage/zfs/tools/datasets/1/name", r#""zroot""#)]].concat();
+        // The changes, which of the keys are given, and the checks.
+        #[rustfmt::skip]
+        let rows: [Row<'_>; 6] = [
+            (home, 0..3, &[("zroot", FIRST), ("zroot/home", "/home/k")]),
+            (home, 1..3, &[("zroot/home", "/home/k")]),
+            (home, 0..2, &[("zroot", FIRST)]),
+            (&home_on_ext4, 0..3, &[("zroot", FIRST)]),
+            (&zroot_twice, 0..3, &[("zroot", FIRST), ("zroot", "/k"), ("zroot/home", "/home/k")]),
+            (&[(KEYLOCATION, r#""file://k""#)], 0..3, &[("zroot", "k")]),
+        ];
+        for (changes, keys, expected) in rows {
+            let words = given[keys.clone()].iter().map(|(_, word, _)| &**word);
+            let args: Vec<&str> = words.flat_map(|word| ["--key-file", word]).collect();
+            let b = plan(&changed(VOID_ENC, changes), &args);
+            let steps = checks(&b);
+            let whys: Vec<_> = steps.iter().filter_map(|c| c.why.clone()).collect();
+            let expected_whys = expected.iter().map(|(root, path)| {
+                format!("{root}: the restored key file {path} must be the key it was made with")
+            });
+            let expected_whys: Vec<_> = expected_whys.collect();
+            assert_eq!(whys, expected_whys, "{changes:?} {keys:?}");
+            for (step, (root, _)) in steps.iter().zip(expected) {
+                for (other, _, found) in &given {
+                    let (ended, said) = run(step, &dir, &holt, 0, found);
+                    let status = i32::from(other != root);
+                    assert_eq!(ended, Some(status), "{root}, found {other}'s: {said}");
+                }
+            }
+        }
+    }
+
+    /// The whole step: on Linux it fails when the restored file isn't the key
+    /// or can't be shown to be, elsewhere it only warns.
+    #[test]
+    fn a_key_file_that_isnt_the_key_fails_the_step_on_linux() {
+        const PATH: &str = "/etc/zfs/it's a key";
+        let dir = TempDir::new("zbm-check");
+        let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let [target, key, restored, gone] =
+            ["the target", "it's the $key", "restored", "gone"].map(at);
+        let holt = stand_in(&dir);
+
+        let gave = format!("--key-file zroot={key} gave");
+        // What each says: the file refused, key-path not run, another key.
+        #[rustfmt::skip]
+        let systems = [
+            ("null", [
+                format!("ZFS encryption root zroot: bko-holt key-path refused the restored key file {PATH} (above), so it can't be checked against the key {gave}, and the initramfs may carry no key that opens the pool. Nothing was changed: the pool opens with that key. To go on, put {PATH} (or the file a symbolic link on its path leads to, on a filesystem the restore brings back) back in the restored tree as the source had it, and run the boot stage again\n"),
+                format!("ZFS encryption root zroot: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {PATH} was not checked; exit status"),
+                format!("ZFS encryption root zroot: the restored {PATH} is not the key {gave}, so the initramfs would carry a key that does not open the pool; give the key the source kept there\n"),
+            ]),
+            (r#""freebsd""#, [
+                format!("warning: ZFS encryption root zroot: the restored key file {PATH} can't be checked (above): if it isn't the key {gave}, zroot stays locked\n"),
+                format!("warning: ZFS encryption root zroot: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {PATH} was not checked; exit status"),
+                format!("warning: ZFS encryption root zroot: the restored {PATH}, where the restored system looks for its key, is not the key {gave}: put that key there, or zroot stays locked\n"),
+            ]),
+        ];
+        let location = format!(r#""file://{PATH}""#);
+        let asked = format!("key-path|{target}|{PATH}|");
+        let (same, other) = ("Some words", "Other words");
+        std::fs::write(&key, same).unwrap();
+        let args = ["--target", &target, "--key-file", &format!("zroot={key}")];
+
+        for (family, [refused, not_run, another]) in &systems {
+            // The restored file, BKO_HOLT and its exit status; the step's
+            // on Linux, and what it says.
+            #[rustfmt::skip]
+            let rows = [
+                (same, &holt, 0, 0, ""),
+                (other, &holt, 0, 1, another),
+                (same, &holt, 3, 3, &format!("why\n{refused}")),
+                (same, &holt, 4, 4, &format!("why\n{refused}")),
+                (same, &holt, 2, 2, &format!("why\n{not_run} 2\n")),
+                (same, &gone, 0, 127, &format!("{not_run} 127\n")),
+                // The one on PATH.
+                (other, &String::new(), 0, 1, another),
+            ];
+            for (content, holt, code, status, says) in rows {
+                let row = format!("{family} {content:?} {holt:?} {code}");
+                let changes = [("os/family", *family), (KEYLOCATION, &location)];
+                let b = plan(&changed(VOID_ENC, &changes), &args);
+                let steps = checks(&b);
+                assert_eq!(steps.len(), 1, "{row}: {steps:#?}");
+                let on_linux = *family == "null";
+                assert!(steps[0].key_step && steps[0].warns != on_linux, "{row}");
+                std::fs::write(&restored, content).unwrap();
+                let (ended, said) = run(steps[0], &dir, holt, code, &restored);
+                let status = if on_linux { status } else { 0 };
+                assert_eq!(ended, Some(status), "{row}: {said}");
+                if *holt == gone {
+                    // After sh's own words.
+                    assert!(said.ends_with(&format!("\n{says}")), "{row}: {said}");
+                } else {
+                    assert_eq!(said, says, "{row}");
+                    let words = std::fs::read_to_string(at("bko-holt.asked")).unwrap();
+                    assert_eq!(words, asked, "{row}");
+                }
+            }
+        }
+    }
+
+    /// The comparison: one '\n' more at the end of either file is the same key
+    /// (what libzfs drops from a passphrase), anything else another.  A raw
+    /// key passes only byte for byte.
     #[test]
     fn key_file_check_allows_the_newline_libzfs_drops() {
-        let dir = crate::testutil::TempDir::new("zbm-key");
-        let (k, r) = (
-            dir.path().join("disk passphrase"),
-            dir.path().join("zroot.key"),
-        );
-        let run = |key: &[u8], restored: Option<&[u8]>, raw: bool| -> (bool, String) {
-            std::fs::write(&k, key).unwrap();
-            let _ = std::fs::remove_file(&r);
-            if let Some(b) = restored {
-                std::fs::write(&r, b).unwrap();
+        type Row<'a> = (&'a str, &'a [u8], Option<&'a [u8]>, bool);
+        const PASS: &str = r#""passphrase""#;
+        const RAW: &str = r#""raw""#;
+        let dir = TempDir::new("zbm-key");
+        let holt = stand_in(&dir);
+        let [key, restored] = ["disk passphrase", "zroot.key"]
+            .map(|name| dir.path().join(name).to_str().unwrap().to_string());
+        let args = ["--key-file", &format!("zroot={key}")];
+        let raw_key: Vec<u8> = (0..32).collect();
+        let raw_line = [&raw_key[..], b"\n"].concat();
+        // The key's format, the given key, the restored file, whether the same.
+        let rows: &[Row<'_>] = &[
+            (PASS, b"Some words", Some(b"Some words"), true),
+            (PASS, b"Some words", Some(b"Some words\n"), true),
+            (PASS, b"Some words\n", Some(b"Some words"), true),
+            (PASS, b"Some words\n", Some(b"Some words\n"), true),
+            (PASS, b"Some words", Some(b"Some words\r\n"), false),
+            (PASS, b"Some words", Some(b"Some words\n\n"), false),
+            (PASS, b"Some words\n\n", Some(b"Some words"), false),
+            (PASS, b"Some words", Some(b"Some words "), false),
+            (PASS, b"Some words", Some(b"Some word\n"), false),
+            (PASS, b"Some words", Some(b"\n"), false),
+            (PASS, b"Some words", None, false),
+            (r#""hex""#, b"00ff", Some(b"00ff\n"), true),
+            ("null", b"Some words", Some(b"Some words\n"), true),
+            (RAW, &raw_key, Some(&raw_key), true),
+            (RAW, &raw_key, Some(&raw_line), false),
+            (RAW, &raw_line, Some(&raw_key), false),
+        ];
+        for (format, given, content, same) in rows {
+            let row = format!("{format} {given:?} {content:?}");
+            std::fs::write(&key, given).unwrap();
+            let _ = std::fs::remove_file(&restored);
+            if let Some(content) = content {
+                std::fs::write(&restored, content).unwrap();
             }
-            let o = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(key_file_check(
-                    &crate::load::shell_quote(k.to_str().unwrap()),
-                    &crate::load::shell_quote(r.to_str().unwrap()),
-                    raw,
-                    "zroot: not the key",
-                ))
-                .output()
-                .unwrap();
-            assert_eq!(
-                std::fs::read(&k).unwrap(),
-                key,
-                "the given key is left as it was"
-            );
-            if let Some(b) = restored {
-                assert_eq!(
-                    std::fs::read(&r).unwrap(),
-                    b,
-                    "the restored key file is left as it was"
-                );
-            }
-            (
-                o.status.success(),
-                String::from_utf8_lossy(&o.stderr).into_owned(),
-            )
-        };
-        for (key, restored) in [
-            (&b"SomeKeyphrase"[..], &b"SomeKeyphrase"[..]),
-            (b"SomeKeyphrase", b"SomeKeyphrase\n"),
-            (b"SomeKeyphrase\n", b"SomeKeyphrase"),
-            (b"SomeKeyphrase\n", b"SomeKeyphrase\n"),
-            (b"two words", b"two words\n"),
-        ] {
-            let (ok, err) = run(key, Some(restored), false);
-            assert!(ok && err.is_empty(), "{key:?} {restored:?}: {err}");
+            let b = plan(&changed(VOID_ENC, &[(KEYFORMAT, format)]), &args);
+            let (ended, said) = run(checks(&b)[0], &dir, &holt, 0, &restored);
+            assert_eq!(ended, Some(i32::from(!same)), "{row}: {said}");
+            assert_eq!(said.is_empty(), *same, "{row}: {said}");
+            assert_eq!(std::fs::read(&key).unwrap(), *given, "{row}");
+            assert_eq!(std::fs::read(&restored).ok().as_deref(), *content, "{row}");
         }
-        for (key, restored) in [
-            (&b"SomeKeyphrase"[..], &b"SomeKeyphrase\r\n"[..]),
-            (b"SomeKeyphrase", b"SomeKeyphrase\n\n"),
-            (b"SomeKeyphrase\n\n", b"SomeKeyphrase"),
-            (b"SomeKeyphrase", b"SomeKeyphrase "),
-            (b"SomeKeyphrase", b"SomeKeyphras\n"),
-            (b"SomeKeyphrase", b"OtherKeyphrase"),
-            (b"SomeKeyphrase", b"\nSomeKeyphrase"),
-            (b"SomeKeyphrase", b""),
-            (b"SomeKeyphrase", b"\n"),
-        ] {
-            let (ok, err) = run(key, Some(restored), false);
-            assert!(
-                !ok && err == "zroot: not the key\n",
-                "{key:?} {restored:?}: {err}"
-            );
-        }
-        let (ok, err) = run(b"SomeKeyphrase", None, false);
-        assert!(!ok && err.ends_with("zroot: not the key\n"), "{err}");
-        // Raw: 32 bytes read whole, so a newline more is a different key.
-        let rawkey: Vec<u8> = (0u8..32).collect();
-        assert!(run(&rawkey, Some(&rawkey), true).0);
-        let mut nl = rawkey.clone();
-        nl.push(b'\n');
-        assert!(!run(&rawkey, Some(&nl), true).0);
-        assert!(!run(&nl, Some(&rawkey), true).0);
     }
 }

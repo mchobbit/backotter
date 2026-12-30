@@ -1474,7 +1474,13 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
   needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
   disk whose partition table load can't make and that the system doesn't
-  need; what the backup has of it goes into the filesystem above.  A path of
+  need; what the backup has of it goes into the filesystem above.  Needed is
+  one with /, /boot, /usr or /etc (or a place below those three), /efi, /esp,
+  /var, /nix or /gnu, and since 2026-12-30 NixOS's /nix/store and Guix's
+  /gnu/store, which the initrd mounts by what is built into it.  Not what
+  else is below /var, /nix and /gnu, such as /var/lib or its dpkg: its files
+  are in the filesystem above, and the restored fstab's line is to be taken
+  out, as the note says.  A path of
   the system on a device that the dump has on no disk may be on any of them,
   so none is left out then: FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel,
   or an image file's device, as the file may be there.  Not so FUSE, a CD

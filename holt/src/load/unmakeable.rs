@@ -29,7 +29,7 @@ use super::{trial, unbacked, writetable};
 use crate::json::Value;
 use crate::other::{Family, softraid};
 use crate::report::human;
-use crate::{rawpart, wholedisk};
+use crate::{rawpart, store, wholedisk};
 
 /// The text KEY of V, if it has one.
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -335,10 +335,10 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
     if logs.any(|x| s(x, "log_device").is_some_and(on)) {
         return Some("another filesystem's log is on it".to_string());
     }
-    if let Some(p) = mounted(l, n).iter().find(|p| is_systems(p)) {
+    if let Some(p) = mounted(l, n).iter().find(|p| is_systems(l, p)) {
         return Some(format!("the system's {p} is on it"));
     }
-    if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| is_systems(p)) {
+    if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| is_systems(l, p)) {
         return Some(format!("the system's {p} may be on it ({why})"));
     }
     boots_alone(l, n).then(|| "the boot loader's first sector is on no other disk".to_string())
@@ -399,13 +399,20 @@ fn holds_vdev(l: &Layout, disk: &Disk) -> bool {
         || l.device(&disk.name).is_some_and(on_label)
 }
 
-/// Whether the system can't do without what is mounted at PATH.
-fn is_systems(path: &str) -> bool {
+/// Whether the system of L can't do without what is mounted at PATH.  Of what
+/// is below /var, /nix and /gnu that is only the store of a system that is
+/// one: NixOS's and Guix's initrd mounts it by what is built into the store,
+/// so a change to the restored fstab, as `leave_out` advises, doesn't help.
+/// The rest is whole in the filesystem above, and that change is enough: a
+/// package database in /var/lib, or the store of a Nix on another system.
+fn is_systems(l: &Layout, path: &str) -> bool {
     let in_top = |top: &str| {
         let rest = path.strip_prefix(top);
         rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
     };
+    let store = store::system(l.str_at(&["os", "id"])).map(|s| s.store);
     matches!(path, "/" | "/efi" | "/esp" | "/var" | "/nix" | "/gnu")
+        || store == Some(path)
         || ["/boot", "/usr", "/etc"].into_iter().any(in_top)
 }
 

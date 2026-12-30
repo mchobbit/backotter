@@ -527,6 +527,96 @@ fn checked(v: &Value, on: &[u8], args: &[&str]) -> (Vec<String>, Vec<String>) {
     (refused.collect(), cmds.collect())
 }
 
+/// The Linux dump NAME, a disk "extra" added to it that load can't make the
+/// table of, mounted at AT.
+fn with_empty_mbr_at(name: &str, at: &str) -> Value {
+    let mut v = super::corpus_dump(name);
+    let extra = r#"{"name": "extra", "kind": "disk", "size_bytes": 68719476736, "logical_sector_size": 512, "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1234abcd"}, "boot_code": {"kind": "none"}, "content": null, "partitions": []}"#;
+    let mount = format!(
+        r#"{{"target": "{at}", "path": "{at}", "source": "/dev/extra", "device": "extra", "fstype": "ext4", "options": "rw", "root": "/"}}"#
+    );
+    let line = format!(
+        r#"{{"spec": "/dev/extra", "file": "{at}", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "extra"}}"#
+    );
+    for (list, x) in [
+        ("disks", extra),
+        ("mounts", &mount),
+        ("backup_sources", &mount),
+        ("fstab", &line),
+    ] {
+        // (An older dump has no backup_sources.)
+        if let Some(l) = v.at_mut(&["storage", list]).and_then(Value::as_array_mut) {
+            l.push(parse(x).unwrap());
+        }
+    }
+    v
+}
+
+/// The store of a system that is one can't go with its disk: the initrd (and
+/// Guix's GRUB) looks for it by what is built into the store, not by the
+/// fstab that the note says to change.  What else is mounted below /var, /nix
+/// and /gnu can: the restore still brings its files back, into the filesystem
+/// above.
+#[test]
+fn a_store_systems_store_stays() {
+    for (name, at, stays) in [
+        ("nixos2605", "/nix/store", true),
+        ("nixos2605", "/nix/somebackup", false),
+        ("nixos2605", "/gnu/store", false),
+        ("guix15", "/gnu/store", true),
+        ("guix15", "/var/guix", false),
+        // Nix as another system's package manager.
+        ("debian13", "/nix/store", false),
+        ("debian13", "/gnu/store", false),
+        ("debian13", "/var/lib", false),
+        ("debian13", "/var/lib/dpkg", false),
+        ("debian13", "/var/lib/docker", false),
+        ("debian13", "/var/log", false),
+        ("arch", "/var/lib/pacman", false),
+        ("gentoo", "/var/db/pkg", false),
+    ] {
+        let v = with_empty_mbr_at(name, at);
+        let l = Layout::from_json(v.clone()).unwrap();
+        let left = l.leave_out_disks(&["extra".to_string()]);
+        let (p, _) = checked(&v, &[], &[]);
+        assert_eq!(p.len(), 1, "{name} {at}: {p:?}");
+        if stays {
+            let why = format!("the system's {at} is on it");
+            assert_eq!(
+                left.problems,
+                [format!("--leave-out-disk extra: {why}")],
+                "{name}"
+            );
+            assert!(
+                p[0].contains(&format!("{why}, so it can't be left out: ")),
+                "{p:?}"
+            );
+            continue;
+        }
+        assert_eq!(left.problems, [""; 0], "{name} {at}");
+        let above = format!("what the backup has under {at} is restored into the filesystem above");
+        assert!(
+            left.notes.len() == 1 && left.notes[0].contains(&above),
+            "{name} {at}: {:?}",
+            left.notes
+        );
+        assert!(
+            p[0].contains("give load --leave-out-disk extra to restore without that disk"),
+            "{p:?}"
+        );
+        // No command leaves the files there out, or says anything of them.
+        let (problems, cmds) = checked(&left.layout.v, &[], &[]);
+        assert_eq!(problems, [""; 0], "{name} {at}");
+        let without = checked(&super::corpus_dump(name), &[], &[]).1;
+        let more: Vec<&String> = cmds.iter().filter(|c| !without.contains(c)).collect();
+        let less: Vec<&String> = without.iter().filter(|c| !cmds.contains(c)).collect();
+        assert!(
+            more.is_empty() && less.is_empty(),
+            "{name} {at}: {more:#?} {less:#?}"
+        );
+    }
+}
+
 /// An extended partition on another system's disk, which `write-table`
 /// refuses once the disks before it are wiped (found with QA 28): the dump
 /// warns, the plan refuses, and a disk the system doesn't need can be left

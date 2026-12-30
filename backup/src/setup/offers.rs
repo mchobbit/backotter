@@ -97,106 +97,123 @@ pub struct Luks {
     pub machine: Vec<(String, String)>,
 }
 
-/// Every LUKS volume of LAYOUT with its keyslots, as decision 11 judges
-/// them (run/decide.rs `token_only`): a keyslot a `systemd-tpm2`,
-/// `systemd-fido2`, `systemd-pkcs11` or clevis token holds isn't usable;
-/// a `systemd-recovery` one is.  LUKS1: its active keyslots' count.
+/// Every LUKS volume of LAYOUT with its keyslots, as decision 11 judges them
+/// (`luks2_keyslots`): each disk's, then its partitions', then those on
+/// arrays, mappings, loop and other devices.
 pub fn luks(layout: &Value) -> Vec<Luks> {
-    let mut devs: Vec<&Value> = Vec::new();
-    for disk in layout.arr_at(&["storage", "disks"]) {
-        devs.push(disk);
-        devs.extend(disk.arr_at(&["partitions"]));
+    let devices = |kind: &str| layout.arr_at(&["storage", kind]);
+    let on_disks = devices("disks")
+        .iter()
+        .flat_map(|disk| std::iter::once(disk).chain(disk.arr_at(&["partitions"])));
+    let on_others = ["md_arrays", "dm_devices", "loop_devices", "other_devices"]
+        .into_iter()
+        .flat_map(devices);
+    on_disks.chain(on_others).filter_map(luks_on).collect()
+}
+
+/// The LUKS volume on DEVICE, if that is what it holds.  What the dump
+/// doesn't say of it is `?`.
+fn luks_on(device: &Value) -> Option<Luks> {
+    // autorewritten
+    let content = device.get("content")?;
+    if content.get_str("type") != Some("crypto_LUKS") {
+        return None;
     }
-    for k in ["md_arrays", "dm_devices", "loop_devices", "other_devices"] {
-        devs.extend(layout.arr_at(&["storage", k]));
-    }
-    let word = |v: &Value| {
+    let text = |v: &Value, key: &str| v.get_str(key).unwrap_or("?").to_string();
+    let version = text(content, "version");
+    let (usable, machine) = if version == "1" {
+        // LUKS1 has no tokens, and the dump only counts its keyslots.  A
+        // volume of unknown version is read as LUKS2's.
+        let n = content.get_u64("keyslots_active").unwrap_or(0);
+        let counted = (0..n).map(|i| format!("{i} of {n} active")).collect();
+        (counted, Vec::new())
+    } else {
+        luks2_keyslots(content)
+    };
+    Some(Luks {
+        name: text(device, "name"),
+        version,
+        uuid: text(content, "uuid"),
+        usable,
+        machine,
+    })
+}
+
+/// The keyslots of a LUKS2 volume's CONTENT, as `Luks` has them (`usable`,
+/// `machine`) and as decision 11 judges them (run/decide.rs `token_only`):
+/// one that a `systemd-tpm2`, `systemd-fido2`, `systemd-pkcs11` or clevis
+/// token holds isn't usable; any other is, a `systemd-recovery` one too.
+fn luks2_keyslots(content: &Value) -> (Vec<String>, Vec<(String, String)>) {
+    // autorewritten
+    // A keyslot's number is text in LUKS2's own JSON; a plain number will do.
+    let slot_id = |v: &Value| {
         v.as_str()
             .map(str::to_string)
             .or_else(|| v.as_u64().map(|n| n.to_string()))
     };
-    let mut out = Vec::new();
-    for d in devs {
-        let Some(c) = d.get("content") else { continue };
-        if c.get_str("type") != Some("crypto_LUKS") {
-            continue;
+    let mut held: Vec<(String, &str)> = Vec::new();
+    for token in content.arr_at(&["tokens"]) {
+        let kind = token.get_str("type");
+        if let Some(kind) = kind.filter(|k| bko_holt::source::parse::MACHINE_TOKENS.contains(k)) {
+            let slots = token.arr_at(&["keyslots"]).iter().filter_map(slot_id);
+            held.extend(slots.map(|slot| (slot, kind)));
         }
-        let version = c.get_str("version").unwrap_or("?").to_string();
-        let mut l = Luks {
-            name: d.get_str("name").unwrap_or("?").to_string(),
-            uuid: c.get_str("uuid").unwrap_or("?").to_string(),
-            version: version.clone(),
-            usable: Vec::new(),
-            machine: Vec::new(),
-        };
-        if version == "1" {
-            let n = c.get_u64("keyslots_active").unwrap_or(0);
-            l.usable = (0..n).map(|i| format!("{i} of {n} active")).collect();
-            out.push(l);
-            continue;
-        }
-        let mut machine: Vec<(String, String)> = Vec::new();
-        for t in c.arr_at(&["tokens"]) {
-            let ty = t.get_str("type").unwrap_or("?");
-            if bko_holt::source::parse::MACHINE_TOKENS.contains(&ty) {
-                for k in t.arr_at(&["keyslots"]).iter().filter_map(word) {
-                    machine.push((k, ty.to_string()));
-                }
-            }
-        }
-        for s in c
-            .arr_at(&["keyslots"])
-            .iter()
-            .filter_map(|k| k.get("id").and_then(word))
-        {
-            match machine.iter().find(|(k, _)| *k == s) {
-                Some((_, ty)) => l.machine.push((s, ty.clone())),
-                None => l.usable.push(s),
-            }
-        }
-        out.push(l);
     }
-    out
+
+    let mut usable = Vec::new();
+    let mut machine = Vec::new();
+    for keyslot in content.arr_at(&["keyslots"]) {
+        let Some(slot) = keyslot.get("id").and_then(slot_id) else {
+            continue;
+        };
+        // Held by two tokens, it is listed with the first.
+        match held.iter().find(|(s, _)| *s == slot) {
+            Some((_, kind)) => machine.push((slot, (*kind).to_string())),
+            None => usable.push(slot),
+        }
+    }
+    (usable, machine)
 }
 
 /// Setup's lines for VOLS: each volume's usable keyslots, and what a
 /// restore asks for.
 pub fn luks_lines(vols: &[Luks]) -> Vec<String> {
-    let mut out = Vec::new();
-    for v in vols {
-        let usable = if v.version == "1" {
-            format!("{} active keyslot(s)", v.usable.len())
-        } else if v.usable.is_empty() {
-            "no keyslot a passphrase or recovery key opens".to_string()
-        } else {
-            format!(
-                "keyslot(s) {} open with a passphrase or recovery key",
-                v.usable.join(", ")
-            )
-        };
-        let machine = if v.machine.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; held by machine tokens: {}",
-                v.machine
-                    .iter()
-                    .map(|(k, t)| format!("{k} ({t})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
-        out.push(format!(
-            "LUKS{} volume {} (UUID {}): {usable}{machine}",
-            v.version, v.name, v.uuid
-        ));
-    }
+    let mut lines: Vec<String> = vols.iter().map(luks_line).collect();
     if !vols.is_empty() {
-        out.push(
+        lines.push(
             "A restore opens each volume's kept header with the passphrase it had when that backup was made: change a LUKS passphrase later, and a restore of an older backup asks for the old one".to_string(),
         );
     }
-    out
+    lines
+}
+
+/// VOL and what opens it, on one line.
+fn luks_line(vol: &Luks) -> String {
+    // autorewritten
+    let usable = if vol.version == "1" {
+        format!("{} active keyslot(s)", vol.usable.len())
+    } else if vol.usable.is_empty() {
+        "no keyslot a passphrase or recovery key opens".to_string()
+    } else {
+        format!(
+            "keyslot(s) {} open with a passphrase or recovery key",
+            vol.usable.join(", ")
+        )
+    };
+    let held: Vec<String> = vol
+        .machine
+        .iter()
+        .map(|(slot, kind)| format!("{slot} ({kind})"))
+        .collect();
+    let machine = if held.is_empty() {
+        String::new()
+    } else {
+        format!("; held by machine tokens: {}", held.join(", "))
+    };
+    format!(
+        "LUKS{} volume {} (UUID {}): {usable}{machine}",
+        vol.version, vol.name, vol.uuid
+    )
 }
 
 /// Setup's notes for a backup drive in the LUKS container UUID, as FULL, the

@@ -12,15 +12,17 @@ use std::sync::Arc;
 /// be handed to a decompressor's thread, and passed over, without either
 /// moving the other's place.
 pub trait Source: Send + Sync {
-    /// As `read(2)` at POS: short at the end, 0 past it.
+    /// As `pread(2)` at POS: it can be short, and is 0 past the end.
     ///
     /// # Errors
     ///
     /// What the medium gives.
     fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize>;
+    /// Reads can end before it: a file's size is the one at the open.
     fn size(&self) -> u64;
 }
 
+/// A medium's file, with the size it had when `open_regular` opened it.
 pub struct FileSource {
     file: File,
     size: u64,
@@ -28,7 +30,7 @@ pub struct FileSource {
 
 impl Source for FileSource {
     fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
-        FileExt::read_at(&self.file, buf, pos)
+        self.file.read_at(buf, pos)
     }
     fn size(&self) -> u64 {
         self.size
@@ -37,13 +39,10 @@ impl Source for FileSource {
 
 impl Source for Vec<u8> {
     fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
-        let rest = usize::try_from(pos)
-            .ok()
-            .and_then(|p| self.get(p..))
-            .unwrap_or_default();
-        let n = rest.len().min(buf.len());
-        buf[..n].copy_from_slice(&rest[..n]);
-        Ok(n)
+        // A `Cursor` can stand past the end, and reads nothing there.
+        let mut bytes = io::Cursor::new(self);
+        bytes.set_position(pos);
+        bytes.read(buf)
     }
     fn size(&self) -> u64 {
         self.len() as u64

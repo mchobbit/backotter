@@ -59,17 +59,19 @@ pub mod schedule;
 #[cfg(target_os = "linux")]
 pub mod live;
 
-use crate::config::{self, Config, Keep, Keyboard, LeftOut, Room, Target};
+use crate::config::{self, Config, Hook, Keep, Keyboard, LeftOut, Room, Target};
 use crate::exit::{Exit, Stop};
+use crate::hook;
 use crate::installid::InstallId;
 use crate::program::Program;
 use crate::run::bundle;
 use crate::run::place::{Kind, Places};
-use crate::run::report::Report;
-use crate::run::{Host, Start, Zeroed, decide};
+use crate::run::report::{Report, capture_line};
+use crate::run::{Host, Paths, Start, Zeroed, decide};
 use crate::rustic::{Cache, Dumped, Probe, Repo, Rustic, Snapshot};
 use crate::state;
-use crate::store::Store;
+use crate::store::{self, Store};
+use crate::system::Capture;
 use crate::tree::{self, Setup, others::Facts};
 use answers::TargetAnswer;
 use ask::{Ask, TargetOffer};
@@ -77,6 +79,7 @@ use bko_holt::json::Value;
 use disks::{Choice, Role};
 use install::Links;
 use schedule::Scheduler;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -146,7 +149,7 @@ pub trait SetupHost: Host {
     /// Whether the command NAME is in the hooks' `PATH` (step 10's
     /// examples).
     fn hook_tool(&self, name: &str) -> bool {
-        crate::hook::exec::resolve(name).is_ok()
+        hook::exec::resolve(name).is_ok()
     }
     /// The `postmaster.pid` of the PostgreSQL data folder DATA (step 10's
     /// examples: its port).
@@ -847,6 +850,35 @@ fn password_file(work: &Path, name: &str, pw: &str) -> Result<PathBuf, Stop> {
     Ok(p)
 }
 
+/// How setup starts its rustic-bko.
+struct Driver<'a> {
+    /// The bundle's, as checked.
+    exe: &'a Program,
+    /// The work folder.
+    work: &'a Path,
+    /// What stops it (`Host::stop_flag`).
+    stop: Option<&'static AtomicBool>,
+}
+
+impl Driver<'_> {
+    /// It on REPO, with the password in `PASSWORD_FILE`, and no cache.
+    fn on(&self, password_file: PathBuf, repo: Repo) -> Result<Rustic, Stop> {
+        // autorewritten
+        let mut r = Rustic::new(
+            self.exe.clone(),
+            self.work,
+            password_file,
+            repo,
+            Cache::None,
+        )
+        .map_err(|e| failed("rustic", e))?;
+        if let Some(f) = self.stop {
+            r.stop_on(f);
+        }
+        Ok(r)
+    }
+}
+
 /// A password no one types, for the probe before one is asked: a
 /// repository there doesn't take it (wrong password), and none there
 /// gives no config.
@@ -942,10 +974,180 @@ fn other_dmi(full: &Value, newest: &decide::NewestSystem) -> Option<(String, Str
     (!ours.eq_ignore_ascii_case(&theirs)).then_some((theirs, ours))
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "Setup's steps, one after another, as the spec lists them"
-)]
+/// The program that runs, and which of the two bundles it sets up.
+struct Running {
+    exe: PathBuf,
+    /// EXE's own bytes: the bundle's bko-backup has to be this one.
+    bytes: Vec<u8>,
+    places: Places,
+    kind: Kind,
+}
+
+impl Running {
+    /// Refused as `Places::for_setup` says.
+    fn of(h: &dyn SetupHost) -> Result<Self, Stop> {
+        // autorewritten
+        let (exe, bytes) = h.running()?;
+        let places = h.places();
+        let kind = places.for_setup(&exe)?;
+        Ok(Running {
+            exe,
+            bytes,
+            places,
+            kind,
+        })
+    }
+
+    /// The bundle's folder.
+    fn home(&self) -> &Path {
+        self.places.folder(self.kind)
+    }
+
+    /// ORIGIN's bundle ready to go in place, and its programs, copied as
+    /// checked into WORK.
+    fn stage(
+        &self,
+        origin: Origin,
+        links: Option<&Links>,
+        work: &Path,
+    ) -> Result<(install::Staged, bundle::Programs), Stop> {
+        // autorewritten
+        let staged = match origin {
+            Origin::Tarball(src) => install::stage(&src, self.home(), links, &self.bytes)?,
+            Origin::Package(staged) => staged,
+        };
+        let programs = bundle::open(staged.dir(), work)?;
+        if self.kind == Kind::Package {
+            // (It may have been upgraded since `find_bundle` checked it.)
+            bundle::same_round(&programs, &bko_holt::bytes::sha256_hex(&self.bytes))?;
+        }
+        Ok((staged, programs))
+    }
+}
+
+/// Whose backups these are.
+struct Identity<'a> {
+    id: InstallId,
+    /// The repository an earlier setup made and didn't finish.
+    unfinished: Option<&'a Made>,
+    /// ID was made now: a `root-<uuid>` folder on the store may take its
+    /// place.
+    fresh: bool,
+    /// It did.
+    from_root: bool,
+}
+
+impl Identity<'_> {
+    /// Whether the repository named REPOSITORY is the unfinished one, and
+    /// is this ID's.
+    fn left_unfinished(&self, repository: &str) -> bool {
+        self.unfinished
+            .is_some_and(|m| m.install_id == self.id && m.repository_id == repository)
+    }
+}
+
+/// What the machine has, as setup finds it.
+struct Inventory {
+    /// The dump of all its disks.
+    full: Value,
+    /// Its mounts, fstab and block devices.
+    facts: Facts,
+    /// The disks the system needs, and why.
+    needed: Vec<(String, String)>,
+}
+
+impl Chosen {
+    /// A local target's file system UUID.
+    fn uuid(&self) -> Option<&str> {
+        match self {
+            Chosen::Local { uuid, .. } => Some(uuid),
+            Chosen::Rest { .. } => None,
+        }
+    }
+
+    /// The disks a local target is on.
+    fn disks(&self) -> &[String] {
+        match self {
+            Chosen::Local { disks, .. } => disks,
+            Chosen::Rest { .. } => &[],
+        }
+    }
+
+    /// As config.json names it.
+    fn to_config(&self) -> Target {
+        match self {
+            Chosen::Local { uuid, .. } => Target::Local { uuid: uuid.clone() },
+            Chosen::Rest { url } => Target::Rest { url: url.clone() },
+        }
+    }
+}
+
+/// A rest-server's login: the URL with the user's name, and the password.
+struct Login<'a> {
+    url: &'a str,
+    pw: ask::Pw,
+}
+
+impl Login<'_> {
+    fn repo(&self) -> Result<Repo, Stop> {
+        Repo::rest_with_password(self.url, self.pw.as_str()).map_err(|e| failed("target", e))
+    }
+}
+
+/// What runs will back up.
+struct Covered {
+    recorded: Recorded,
+    /// The dump of the recorded disks, as runs make it.
+    layout: Value,
+    capture: Vec<Capture>,
+}
+
+/// Where the repository is, or goes.
+enum Place {
+    /// Here, if rustic-bko finds one.
+    At(Repo),
+    /// In a folder for this machine that STORE, on the drive mounted at
+    /// TOP, doesn't have: made only with the repository.
+    NoFolder { store: Store, top: PathBuf },
+}
+
+/// The repository, open.
+struct Opened {
+    rustic: Rustic,
+    id: String,
+    /// This setup made it.
+    made: bool,
+}
+
+impl Opened {
+    fn repo(&self) -> &Repo {
+        self.rustic.repo()
+    }
+
+    /// E, with the repository this setup leaves behind, if it made it.
+    fn left_by(&self, e: Stop) -> Stop {
+        let shown = self.repo().shown();
+        with_made(e, self.made.then_some((&shown, &self.id)))
+    }
+}
+
+/// Whether there was a repository to take.
+enum Found {
+    Adopted(Opened),
+    /// None: a new one goes here.
+    New(Place),
+}
+
+/// The passwords typed.
+struct Passwords<'a> {
+    repository: ask::Pw,
+    login: Option<Login<'a>>,
+}
+
+/// Setup's steps in the order they run; their numbers are those of the
+/// spec's list ("Setup"), which this order leaves where a person would
+/// otherwise be asked too late or something written too early.  STARTED is
+/// set once the lock and the work folder are this setup's.
 fn steps(
     h: &mut dyn SetupHost,
     o: Options,
@@ -953,378 +1155,610 @@ fn steps(
     rep: &mut Report,
     started: &mut bool,
 ) -> Result<Done, Stop> {
+    // autorewritten
     // 1. Refused early, before anything is written.
     h.start(Start::Setup, &mut |l| rep.say(l))?;
     *started = true;
     let stop = h.stop_flag();
     // One bundle on a machine: which, before anything else.
-    let (exe, bytes) = h.running()?;
-    let places = h.places();
-    let kind = places.for_setup(&exe)?;
-    let home = places.folder(kind).to_path_buf();
+    let running = Running::of(h)?;
     // A container, among the rest "Refused in v1" names: special::check.
     let sched = h.scheduler()?;
     let paths = h.paths().clone();
     let prev = previous(&paths.state, rep)?;
+    let old = prev.config.as_ref();
     rep.say("reading the layout (bko-holt dump)");
     let full = dump(h, &[])?;
     crate::special::check(&full, &h.special())?;
+    let mut s = Steps {
+        h,
+        ask,
+        rep,
+        stop,
+        paths: &paths,
+    };
+
     // 2. The bundle: found, checked, and where it goes closed to others,
     // now; installed once the repository is judged.  The package's is
     // where it stays.
-    let named = ask.bundle();
-    let from = if kind == Kind::Package {
-        if let Some(b) = named.filter(|b| places.kind_of(&b.join(install::BACKUP)) != Some(kind)) {
-            return Err(bad_answer(format!(
-                "the answers' `bundle` is {}, but this is the package's bko-backup, whose bundle is {}: leave `bundle` out",
-                b.display(),
-                home.display()
-            )));
+    let origin = s.find_bundle(&running)?;
+    let links = s.h.links();
+    // (The package has links of its own.)
+    let link_in = links.as_ref().filter(|_| running.kind == Kind::Local);
+    let mut identity = s.identify(&prev, o.new_id)?;
+
+    // 4 (asked first). The target, and a rest-server's login.
+    let inv = s.take_inventory(full)?;
+    let chosen = s.choose_target(&inv, &identity.id)?;
+    let mut login = s.ask_login(&chosen)?;
+
+    // 3. What is backed up.
+    let covered = s.cover(&inv, &chosen, old.map_or(&[], |c| &c.left_out))?;
+
+    // 2. The bundle written beside the installed one and checked: setup
+    // runs its rustic-bko, a copy as checked here; it goes in place once the
+    // repository is judged and made (dropped before then: removed).
+    let (staged, programs) = running.stage(origin, link_in, &paths.work)?;
+    // (Of its own: its copy is removed before bko-holt's.)
+    let rustic_exe = programs.rustic;
+    let driver = Driver {
+        exe: &rustic_exe,
+        work: &paths.work,
+        stop,
+    };
+
+    // 4. The target reached, the store opened.
+    let layout = &covered.layout;
+    let (top, mut place) = s.reach(&inv, &chosen, login.as_ref(), layout, &mut identity)?;
+    s.rep.say(&format!("install ID {}", identity.id));
+
+    // 5. The password, and an existing repository opened and judged, before
+    // anything else is asked; a new one is made only once every question is
+    // answered and the recovery words are written down.
+    let there = s.find_repository(&driver, &mut place, &mut login)?;
+    let (found, pw) = match place {
+        Place::At(repo) if there => {
+            let (opened, pw) = s.adopt(&driver, &repo, &identity, &inv.full)?;
+            (Found::Adopted(opened), pw)
         }
-        Origin::Package(install::in_place(&home, &bytes)?)
+        place => (Found::New(place), s.ask.new_password()?),
+    };
+    let passwords = Passwords {
+        repository: pw,
+        login,
+    };
+    // 6. The keyboard the password was typed on.
+    let keyboard = s.ask_keyboard(&inv.full)?;
+    // 7. The hint.
+    let hint = s.ask_hint(&passwords)?;
+    // 8 (asked). A recovery key; setup's earlier one on this repository
+    // makes another one no longer the default.
+    let had_key = matches!(&found, Found::Adopted(r) if prev.gave_key(&r.id));
+    let make_key = s.ask_recovery(had_key, top.as_deref())?;
+    // 9. Excludes.
+    let excludes = s.ask_excludes(old.map_or(&[], |c| &c.excludes))?;
+    // 8. The recovery words, shown and typed back (or written to their
+    // file), before a new repository is made: one that fails here leaves
+    // none behind.
+    let words = if make_key {
+        let words = bko_holt::recovery::generate().map_err(|e| failed("recovery_key", e))?;
+        s.ask.words(&words)?;
+        Some(words)
     } else {
+        None
+    };
+    // 5, a new repository: made now; then the recovery key added.
+    let opened = s.open_with_key(&driver, found, &identity, &passwords, words.as_ref());
+    if opened.is_err() {
+        s.ask.words_unused();
+    }
+    let opened = opened?;
+    drop(words);
+    s.say_other_repository(old, &opened.id);
+    // 8. Keys.
+    s.say_keys(&opened, had_key, make_key, layout);
+    // 10. Hooks.
+    let hooks = s.ask_hooks(old.map_or(&[], |c| &c.hooks), &covered, &excludes)?;
+
+    // 11. The state, then what starts runs.
+    let config = Config {
+        target: chosen.to_config(),
+        repository_id: opened.id.clone(),
+        disks: covered.recorded.ids,
+        left_out: covered.recorded.left_out,
+        asked_all: true,
+        excludes,
+        hooks,
+        keyboard_at_setup: Some(keyboard),
+        password_hint: hint,
+        recovery_key: had_key || make_key,
+        keep: old.map_or_else(Keep::default, |c| c.keep),
+        room: old.map_or_else(Room::default, |c| c.room),
+    };
+    let left_by = |e| opened.left_by(e);
+    let text = config.to_json().pretty();
+    // The config as a run reads it.
+    Config::parse(&text).map_err(|e| left_by(failed("config", e)))?;
+    // 2. The bundle in place, now that the repository is judged and made.
+    s.check_place(&running).map_err(left_by)?;
+    for l in staged.commit(link_in).map_err(left_by)? {
+        s.rep.say(&l);
+    }
+    s.write_state(&identity.id, &passwords.repository, opened.repo(), &text)
+        .map_err(left_by)?;
+    s.finish_state(&prev.lvm_live)?;
+    s.start_runs(&running, links.as_ref(), &sched, &config.hooks)?;
+    Ok(Done {
+        install_id: identity.id,
+        repository_id: opened.id,
+        first_run: s.ask_first_run()?,
+    })
+}
+
+impl Previous {
+    /// Whether setup gave the repository named ID a recovery key.
+    fn gave_key(&self, id: &str) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|c| c.repository_id == id && c.recovery_key)
+            || self
+                .made
+                .as_ref()
+                .is_some_and(|m| m.repository_id == id && m.recovery_key)
+    }
+}
+
+/// What each step has to do with: the machine, who answers, and what is
+/// told; whether a signal came (`stopped`); and where setup keeps things.
+struct Steps<'a> {
+    h: &'a mut dyn SetupHost,
+    ask: &'a mut dyn Ask,
+    rep: &'a mut Report,
+    stop: Option<&'static AtomicBool>,
+    paths: &'a Paths,
+}
+
+/// Step 2 up to the bundle's checks, the install ID, and step 4's questions.
+impl Steps<'_> {
+    /// Step 2: the bundle to set up, checked as far as it can be before
+    /// anything is written.
+    fn find_bundle(&mut self, running: &Running) -> Result<Origin, Stop> {
+        // autorewritten
+        let named = self.ask.bundle();
+        let home = running.home();
+        if running.kind == Kind::Package {
+            let its_own =
+                |b: &Path| running.places.kind_of(&b.join(install::BACKUP)) == Some(Kind::Package);
+            if let Some(b) = named.filter(|b| !its_own(b)) {
+                return Err(bad_answer(format!(
+                    "the answers' `bundle` is {}, but this is the package's bko-backup, whose bundle is {}: leave `bundle` out",
+                    b.display(),
+                    home.display()
+                )));
+            }
+            return Ok(Origin::Package(install::in_place(home, &running.bytes)?));
+        }
         let folder = named
-            .or_else(|| exe.parent().map(Path::to_path_buf))
+            .or_else(|| running.exe.parent().map(Path::to_path_buf))
             .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
         let src = install::find(&folder, install::arch())?;
-        install::check_places(&home, h.links().as_ref())?;
-        Origin::Tarball(src)
-    };
-    let links = h.links();
-    let link_in = links.as_ref().filter(|_| kind == Kind::Local);
-    // The install ID: the earlier one, unless --new-id; that of the
-    // repository an earlier setup made and didn't finish; else one made
-    // now (a local store's `root-<uuid>` folder may yet be adopted).
-    let made = prev
-        .made
-        .as_ref()
-        .filter(|m| m.made)
-        .filter(|m| o.new_id || prev.id.as_ref().is_none_or(|p| *p == m.install_id));
-    let mut install_id = match (&prev.id, o.new_id, made) {
-        (p, _, Some(m)) if p.as_ref() != Some(&m.install_id) => {
-            rep.note(format!(
-                "install ID {}: that of the repository ({}) an earlier setup made and didn't finish",
-                m.install_id, m.repository_id
-            ));
-            m.install_id.clone()
-        }
-        (Some(id), false, _) => {
-            rep.say(&format!("install ID {id} (setup's earlier one)"));
-            id.clone()
-        }
-        (Some(old), true, _) => {
-            let id = InstallId::new_random().map_err(|e| failed("install_id", e))?;
-            rep.note(format!("--new-id: install ID {id} replaces {old}"));
-            id
-        }
-        (None, _, _) => InstallId::new_random().map_err(|e| failed("install_id", e))?,
-    };
-    // A machine set up for the first time may be one a stick backed up:
-    // its folder on the store is `root-<uuid>` (open question 18).
-    // --new-id is a machine that isn't the one backed up.
-    let fresh_id = prev.id.is_none() && !o.new_id && made.is_none();
-    let mut from_root = false;
-    // 4 (asked first). The target.
-    let facts = h.facts()?;
-    let all: Vec<String> = facts.disks.keys().cloned().collect();
-    let needed = h.needed(&all);
-    let offers = target_offers(&facts, &needed);
-    let suggest = format!("/{install_id}");
-    let chosen = loop {
-        let answer = ask.target(&offers, &suggest)?;
-        let e = match check_target(&answer, &facts, &needed) {
-            Ok(picked) => {
-                let held = match &picked {
-                    Chosen::Local {
-                        holds: Some(at),
-                        holds_data_ok: false,
-                        ..
-                    } => Some(at.clone()),
-                    _ => None,
-                };
-                let Some(at) = held else {
-                    break picked;
-                };
-                if !ask.interactive() {
-                    return Err(bad_answer(format!(
-                        "the target's file system is {at}: its own files would be in no backup; target.holds_data_ok true takes it all the same"
-                    )));
-                }
-                if ask.confirm(&format!(
-                    "That file system is {at}: as the backup's target, its own files are in no backup. Take it all the same?"
-                ))? {
-                    break picked;
-                }
-                continue;
+        install::check_places(home, self.h.links().as_ref())?;
+        Ok(Origin::Tarball(src))
+    }
+
+    /// The install ID: that of the repository an earlier setup made and
+    /// didn't finish; else the earlier one, unless `--new-id`; else one made
+    /// now.
+    fn identify<'p>(&mut self, prev: &'p Previous, new_id: bool) -> Result<Identity<'p>, Stop> {
+        // autorewritten
+        let random = || InstallId::new_random().map_err(|e| failed("install_id", e));
+        let earlier = prev.id.as_ref();
+        let unfinished = prev
+            .made
+            .as_ref()
+            .filter(|m| m.made)
+            .filter(|m| new_id || earlier.is_none_or(|id| *id == m.install_id));
+        let id = match (earlier, unfinished) {
+            (_, Some(m)) if earlier != Some(&m.install_id) => {
+                self.rep.note(format!(
+                    "install ID {}: that of the repository ({}) an earlier setup made and didn't finish",
+                    m.install_id, m.repository_id
+                ));
+                m.install_id.clone()
             }
-            Err(e) => e,
+            (Some(id), _) if !new_id => {
+                self.rep
+                    .say(&format!("install ID {id} (setup's earlier one)"));
+                id.clone()
+            }
+            (Some(old), _) => {
+                let id = random()?;
+                self.rep
+                    .note(format!("--new-id: install ID {id} replaces {old}"));
+                id
+            }
+            (None, _) => random()?,
         };
-        if ask.interactive() && e.exit != Exit::Failed {
-            ask.show(&e.text);
-        } else {
-            return Err(e);
+        Ok(Identity {
+            id,
+            unfinished,
+            // (--new-id is a machine that isn't the one backed up.)
+            fresh: earlier.is_none() && !new_id && unfinished.is_none(),
+            from_root: false,
+        })
+    }
+
+    /// What the machine has besides FULL, the dump of all its disks.
+    fn take_inventory(&mut self, full: Value) -> Result<Inventory, Stop> {
+        let facts = self.h.facts()?;
+        let all: Vec<String> = facts.disks.keys().cloned().collect();
+        let needed = self.h.needed(&all);
+        Ok(Inventory {
+            full,
+            facts,
+            needed,
+        })
+    }
+
+    /// Step 4's question, asked until the target can be one, and until the
+    /// person agrees that the target's own files are in no backup.
+    fn choose_target(&mut self, inv: &Inventory, id: &InstallId) -> Result<Chosen, Stop> {
+        // autorewritten
+        let offers = target_offers(&inv.facts, &inv.needed);
+        let suggest = format!("/{id}");
+        loop {
+            let answer = self.ask.target(&offers, &suggest)?;
+            let chosen = match check_target(&answer, &inv.facts, &inv.needed) {
+                Ok(chosen) => chosen,
+                Err(e) if self.ask.interactive() => {
+                    self.ask.show(&e.text);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let Chosen::Local {
+                holds: Some(at),
+                holds_data_ok: false,
+                ..
+            } = &chosen
+            else {
+                return Ok(chosen);
+            };
+            if !self.ask.interactive() {
+                return Err(bad_answer(format!(
+                    "the target's file system is {at}: its own files would be in no backup; target.holds_data_ok true takes it all the same"
+                )));
+            }
+            if self.ask.confirm(&format!(
+                "That file system is {at}: as the backup's target, its own files are in no backup. Take it all the same?"
+            ))? {
+                return Ok(chosen);
+            }
         }
-    };
-    // A rest-server's login: its password, asked for apart from the URL.
-    let mut login = match &chosen {
-        Chosen::Rest { url } if state::has_login(url) => Some(ask.login_password(url)?),
-        _ => None,
-    };
-    let (target_uuid, target_disks) = match &chosen {
-        Chosen::Local { uuid, disks, .. } => (Some(uuid.clone()), disks.clone()),
-        Chosen::Rest { .. } => (None, Vec::new()),
-    };
-    if let Chosen::Local {
-        holds: Some(at), ..
-    } = &chosen
-    {
-        rep.note(format!(
-            "the target's file system is {at}: its own files are in no backup"
+    }
+
+    /// A rest-server's login: its password, asked for apart from the URL.
+    fn ask_login<'c>(&mut self, chosen: &'c Chosen) -> Result<Option<Login<'c>>, Stop> {
+        match chosen {
+            Chosen::Rest { url } if state::has_login(url) => Ok(Some(Login {
+                url,
+                pw: self.ask.login_password(url)?,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// That the files of a local target the system uses are in no backup.
+    fn say_held(&mut self, chosen: &Chosen) {
+        if let Chosen::Local {
+            holds: Some(at), ..
+        } = chosen
+        {
+            self.rep.note(format!(
+                "the target's file system is {at}: its own files are in no backup"
+            ));
+        }
+    }
+}
+
+/// Step 3.
+impl Steps<'_> {
+    /// The disks recorded and what is left out, with the dry run's checks
+    /// passed; what a backup captures, shown.  EARLIER: what config.json
+    /// leaves out.
+    fn cover(
+        &mut self,
+        inv: &Inventory,
+        chosen: &Chosen,
+        earlier: &[LeftOut],
+    ) -> Result<Covered, Stop> {
+        // autorewritten
+        let earlier = Setup {
+            left_out: earlier,
+            target_uuid: None,
+        };
+        self.say_held(chosen);
+        let survey = disks::survey(&inv.facts, &inv.needed, chosen.uuid());
+        let mut recorded = choose_disks(&survey, chosen.disks(), &earlier, self.ask, self.rep)?;
+        // The dry run's checks, on the layout as runs dump it.
+        let layout = dump(self.h, &recorded.ids)?;
+        // Decision 11, on the volumes runs will back up.
+        let token_only = decide::token_only(&layout);
+        if !token_only.is_empty() {
+            return Err(decide::token_only_stop(&token_only));
+        }
+        let layout = tree::blank::marked(layout, &mut |dev| self.h.blank(dev));
+        let stays = leave_out_uncovered(
+            &layout,
+            chosen.uuid(),
+            &earlier,
+            &mut recorded.left_out,
+            self.ask,
+        )?;
+        let now = Setup {
+            left_out: &recorded.left_out,
+            target_uuid: chosen.uuid(),
+        };
+        // A pool or array with a removable disk too, which can't be recorded,
+        // is `others`'s to judge: load refuses half of one, and setup only
+        // says so.
+        let in_part = tree::others::in_part(&tree::coverage::recorded_disks(&layout), &inv.facts);
+        let planned = if in_part {
+            tree::plan(&layout, &now)
+        } else {
+            tree::plan_restorable(&layout, &now)
+        };
+        let plan = planned.map_err(|mut e| {
+            if stays && !self.ask.interactive() {
+                e.text.push_str(
+                    "\n(disks.leave_out in the answers takes the UUID, PARTUUID or ZFS dataset)",
+                );
+            }
+            e
+        })?;
+        self.ask.disks_done(&survey)?;
+        for l in earlier.left_out {
+            if !still_left_out(l, &layout, &now) {
+                self.rep.note(format!(
+                    "config.json left out {}: it is no longer left out",
+                    l.shown()
+                ));
+            }
+        }
+        for l in &plan.said {
+            self.rep.note(l);
+        }
+        for l in self.h.others(&layout, &now)? {
+            self.rep.note(l);
+        }
+        let capture = self.show_capture(&layout, &plan);
+        Ok(Covered {
+            recorded,
+            layout,
+            capture,
+        })
+    }
+
+    /// The capture table, as a run would list its snapshots now (a listed
+    /// file system read live shown as it must come out).
+    fn show_capture(&mut self, layout: &Value, plan: &tree::Plan) -> Vec<Capture> {
+        // autorewritten
+        let facts = self.h.snap_facts(layout, plan);
+        let sp = crate::snap::plan(layout, plan, &facts, &Room::default());
+        for l in &sp.said {
+            self.rep.note(l);
+        }
+        let capture = crate::snap::capture(&sp, None, &BTreeSet::new());
+        self.rep.say("what a backup captures, and how:");
+        for c in &capture {
+            self.rep
+                .say(&format!("  {} ({}): {}", c.path, c.fstype, c.how.as_str()));
+        }
+        self.rep.say(&capture_line(&capture));
+        self.rep.say(&format!(
+            "rustic-bko's cache, {}, and the rescue images kept in {} are left out of the backup (the folders kept)",
+            self.paths.cache.display(),
+            crate::run::IMAGES
         ));
+        capture
     }
-    // 3. What is backed up.
-    let survey = disks::survey(&facts, &needed, target_uuid.as_deref());
-    let earlier = Setup {
-        left_out: prev.config.as_ref().map_or(&[], |c| &c.left_out),
-        target_uuid: None,
-    };
-    let mut rec = choose_disks(&survey, &target_disks, &earlier, ask, rep)?;
-    // The dry run's checks, on the layout as runs dump it.
-    let layout = dump(h, &rec.ids)?;
-    // Decision 11, on the volumes runs will back up.
-    let token_only = decide::token_only(&layout);
-    if !token_only.is_empty() {
-        return Err(decide::token_only_stop(&token_only));
+}
+
+/// Step 4, the target reached.
+impl Steps<'_> {
+    /// Where a local target is mounted, and the repository's place on the
+    /// target.  LAYOUT: the dump of the recorded disks.
+    fn reach(
+        &mut self,
+        inv: &Inventory,
+        chosen: &Chosen,
+        login: Option<&Login<'_>>,
+        layout: &Value,
+        identity: &mut Identity<'_>,
+    ) -> Result<(Option<PathBuf>, Place), Stop> {
+        // autorewritten
+        match chosen {
+            Chosen::Local {
+                uuid, dev, disks, ..
+            } => {
+                let top = self.mount_drive(uuid, dev)?;
+                self.say_drive(inv, uuid, dev, disks);
+                let place = self.open_store(&top, layout, identity)?;
+                Ok((Some(top), place))
+            }
+            Chosen::Rest { url } => {
+                let repo = match login {
+                    Some(login) => login.repo()?,
+                    None => Repo::rest(url).map_err(|e| failed("target", e))?,
+                };
+                Ok((None, Place::At(repo)))
+            }
+        }
     }
-    let layout = tree::blank::marked(layout, &mut |dev| h.blank(dev));
-    let stays = leave_out_uncovered(
-        &layout,
-        target_uuid.as_deref(),
-        &earlier,
-        &mut rec.left_out,
-        ask,
-    )?;
-    let setup_view = Setup {
-        left_out: &rec.left_out,
-        target_uuid: target_uuid.as_deref(),
-    };
-    // A pool or array with a removable disk too, which can't be recorded, is
-    // `others`'s to judge: load refuses half of one, and setup only says so.
-    let recorded = tree::coverage::recorded_disks(&layout);
-    let planned = if tree::others::in_part(&recorded, &facts) {
-        tree::plan(&layout, &setup_view)
-    } else {
-        tree::plan_restorable(&layout, &setup_view)
-    };
-    let plan = planned.map_err(|mut e| {
-        if stays && !ask.interactive() {
-            e.text.push_str(
-                "\n(disks.leave_out in the answers takes the UUID, PARTUUID or ZFS dataset)",
+
+    /// The drive with file system UUID (DEV) mounted: where.
+    fn mount_drive(&mut self, uuid: &str, dev: &str) -> Result<PathBuf, Stop> {
+        // autorewritten
+        let mounted = self.h.mount_target(uuid, false, &mut |l| self.rep.say(l))?;
+        let Some(top) = mounted else {
+            return Err(Stop::new(
+                Exit::Deferred,
+                "target_absent",
+                format!("the backup drive (file system UUID {uuid}) isn't plugged in"),
+            ));
+        };
+        let fs_type = self.h.fs_type(&top);
+        if !fs_type
+            .as_deref()
+            .is_some_and(|t| TARGET_TYPES.contains(&t))
+        {
+            return Err(Stop::new(
+                Exit::Refused,
+                "target_type",
+                format!(
+                    "the backup drive's file system ({dev}) is {}: one of {} is needed",
+                    fs_type.as_deref().unwrap_or("of a type that can't be told"),
+                    TARGET_TYPES.join(", ")
+                ),
+            ));
+        }
+        Ok(top)
+    }
+
+    /// How each backup's system.json names the drive (never by where it is
+    /// mounted: BB10's proof, finding 1), and what a restore needs of it.
+    fn say_drive(&mut self, inv: &Inventory, uuid: &str, dev: &str, disks: &[String]) {
+        // autorewritten
+        let drive = crate::system::Drive::new(uuid, self.h.drive_facts(uuid), "");
+        self.rep.say(&format!(
+            "the backup drive is {}: each backup's system.json names it by these, and the rescue stick finds it by them, read-only, wherever it is plugged in{}",
+            drive.words(),
+            if drive.luks_uuid.is_some() { " and unlocked" } else { "" }
+        ));
+        if let Some(luks) = &drive.luks_uuid {
+            for l in offers::drive_luks_lines(&inv.full, luks) {
+                self.rep.note(l);
+            }
+        }
+        if waited_for_at(&inv.facts, dev).next().is_some() && on_internal(&inv.facts, disks) {
+            self.rep.note(format!(
+                "the backup drive's fstab line lacks nofail: the restored system would stop at boot waiting for {dev}: add nofail"
+            ));
+        }
+    }
+
+    /// The store on the drive mounted at TOP, and this machine's place in it.
+    fn open_store(
+        &mut self,
+        top: &Path,
+        layout: &Value,
+        identity: &mut Identity<'_>,
+    ) -> Result<Place, Stop> {
+        // autorewritten
+        let now = bko_holt::report::rfc3339(u64::try_from(self.h.now()).unwrap_or(0));
+        let store = Store::open(top, &now).map_err(|e| failed("store", e))?;
+        if identity.fresh {
+            self.look_for_root_folder(&store, layout, identity)?;
+        }
+        let folder = store
+            .machine_existing(&identity.id)
+            .map_err(|e| failed("store", e))?;
+        if let Some(folder) = folder {
+            return Ok(Place::At(self.repo_in(&folder, &identity.id, top)?));
+        }
+        self.rep.say(&format!(
+            "the store has no folder for {} yet: a new repository goes in it",
+            identity.id
+        ));
+        Ok(Place::NoFolder {
+            store,
+            top: top.to_path_buf(),
+        })
+    }
+
+    /// A machine set up for the first time may be one a stick backed up:
+    /// its folder on the store is `root-<uuid>` (open question 18), and its
+    /// install ID is then that.
+    fn look_for_root_folder(
+        &mut self,
+        store: &Store,
+        layout: &Value,
+        identity: &mut Identity<'_>,
+    ) -> Result<(), Stop> {
+        // autorewritten
+        if let Some(uuid) = root_uuid(layout) {
+            let id =
+                InstallId::parse(&format!("root-{uuid}")).map_err(|e| failed("install_id", e))?;
+            let folder = store
+                .machine_existing(&id)
+                .map_err(|e| failed("store", e))?;
+            if folder.is_some() {
+                self.rep.note(format!(
+                    "the store has a folder for this root file system ({id}, a stick backup's): taken as this machine's install ID"
+                ));
+                identity.id = id;
+                identity.from_root = true;
+            }
+        } else {
+            self.rep.say(
+                "the root file system has no UUID to look for a stick backup's root-<uuid> folder by",
             );
         }
-        e
-    })?;
-    ask.disks_done(&survey)?;
-    for l in earlier.left_out {
-        if !still_left_out(l, &layout, &setup_view) {
-            rep.note(format!(
-                "config.json left out {}: it is no longer left out",
-                l.shown()
-            ));
-        }
+        self.rep.say("a plugged-in stick's root-<uuid> folder isn't looked for (bko-backup.md's open question 18: not built)");
+        Ok(())
     }
-    for l in &plan.said {
-        rep.note(l.clone());
+
+    /// The repository's place in FOLDER, this machine's (ID's) on the drive
+    /// mounted at TOP.
+    fn repo_in(
+        &mut self,
+        folder: &store::Machine,
+        id: &InstallId,
+        top: &Path,
+    ) -> Result<Repo, Stop> {
+        // autorewritten
+        self.rep.say(&format!(
+            "the repository goes in {} on the backup drive (mounted at {} for now)",
+            store::repo_from_top(id),
+            top.display()
+        ));
+        let pinned = self.h.pin(folder).map_err(|e| failed("store", e))?;
+        Repo::local(pinned).map_err(|e| failed("store", e))
     }
-    for l in h.others(&layout, &setup_view)? {
-        rep.note(l);
-    }
-    // As a run would list its snapshots now (a listed file system read
-    // live shown as it must come out).
-    let snap_facts = h.snap_facts(&layout, &plan);
-    let sp = crate::snap::plan(&layout, &plan, &snap_facts, &Room::default());
-    for l in &sp.said {
-        rep.note(l.clone());
-    }
-    let capture = crate::snap::capture(&sp, None, &std::collections::BTreeSet::new());
-    rep.say("what a backup captures, and how:");
-    for c in &capture {
-        rep.say(&format!("  {} ({}): {}", c.path, c.fstype, c.how.as_str()));
-    }
-    rep.say(&crate::run::report::capture_line(&capture));
-    rep.say(&format!(
-        "rustic-bko's cache, {}, and the rescue images kept in {} are left out of the backup (the folders kept)",
-        paths.cache.display(),
-        crate::run::IMAGES
-    ));
-    // 2. The bundle written beside the installed one and checked: setup
-    // runs its rustic-bko; it goes in place once the repository is judged
-    // and made (dropped before then: removed).  Setup runs a copy of its
-    // rustic-bko, as checked here.
-    let staged = match from {
-        Origin::Tarball(src) => install::stage(&src, &home, link_in, &bytes)?,
-        Origin::Package(staged) => staged,
-    };
-    let programs = bundle::open(staged.dir(), &paths.work)?;
-    if kind == Kind::Package {
-        // (It may have been upgraded since it was checked above.)
-        bundle::same_round(&programs, &bko_holt::bytes::sha256_hex(&bytes))?;
-    }
-    let rustic_exe = programs.rustic;
-    // 4. The target reached, the store opened.  This machine's folder on a
-    // store is made only when its repository is.
-    let mut store: Option<Store> = None;
-    let mut top: Option<PathBuf> = None;
-    let mut repo: Option<Repo> = match &chosen {
-        Chosen::Local { uuid, dev, .. } => {
-            let Some(at) = h.mount_target(uuid, false, &mut |l| rep.say(l))? else {
-                return Err(Stop::new(
-                    Exit::Deferred,
-                    "target_absent",
-                    format!("the backup drive (file system UUID {uuid}) isn't plugged in"),
-                ));
-            };
-            match h.fs_type(&at) {
-                Some(t) if TARGET_TYPES.contains(&t.as_str()) => {}
-                t => {
-                    return Err(Stop::new(
-                        Exit::Refused,
-                        "target_type",
-                        format!(
-                            "the backup drive's file system ({dev}) is {}: one of {} is needed",
-                            t.as_deref().unwrap_or("of a type that can't be told"),
-                            TARGET_TYPES.join(", ")
-                        ),
-                    ));
-                }
+}
+
+/// Step 5, and step 8's key.
+impl Steps<'_> {
+    /// Whether there is a repository at PLACE, once rustic-bko is one that
+    /// setup can use.  A login typed again is LOGIN, and PLACE's, from then
+    /// on.
+    fn find_repository(
+        &mut self,
+        driver: &Driver<'_>,
+        place: &mut Place,
+        login: &mut Option<Login<'_>>,
+    ) -> Result<bool, Stop> {
+        // autorewritten
+        let pw = probe_password(self.h);
+        let pw_file = password_file(driver.work, "probe-password", &pw)?;
+        let repo = match place {
+            Place::At(repo) => repo.again(),
+            // (None to look for: rustic-bko is asked its version only.)
+            Place::NoFolder { .. } => {
+                Repo::local(driver.work.join("no-repository")).map_err(|e| failed("rustic", e))?
             }
-            // How each backup's system.json names the drive (never by
-            // where it is mounted: BB10's proof, finding 1).
-            let drive = crate::system::Drive::new(uuid, h.drive_facts(uuid), "");
-            rep.say(&format!(
-                "the backup drive is {}: each backup's system.json names it by these, and the rescue stick finds it by them, read-only, wherever it is plugged in{}",
-                drive.words(),
-                if drive.luks_uuid.is_some() { " and unlocked" } else { "" }
-            ));
-            if let Some(luks) = &drive.luks_uuid {
-                for l in offers::drive_luks_lines(&full, luks) {
-                    rep.note(l);
-                }
-            }
-            if facts
-                .fstab
-                .iter()
-                .any(|e| tree::others::waited_for(e) && facts.resolve.get(&e.spec) == Some(dev))
-                && target_disks.iter().any(|d| {
-                    facts
-                        .disks
-                        .get(d)
-                        .is_some_and(|x| !(x.removable || x.usb || x.sd))
-                })
-            {
-                rep.note(format!(
-                    "the backup drive's fstab line lacks nofail: the restored system would stop at boot waiting for {dev}: add nofail"
-                ));
-            }
-            let now = bko_holt::report::rfc3339(u64::try_from(h.now()).unwrap_or(0));
-            let s = Store::open(&at, &now).map_err(|e| failed("store", e))?;
-            if fresh_id {
-                match root_uuid(&layout) {
-                    Some(u) => {
-                        let rid = InstallId::parse(&format!("root-{u}"))
-                            .map_err(|e| failed("install_id", e))?;
-                        if s.machine_existing(&rid)
-                            .map_err(|e| failed("store", e))?
-                            .is_some()
-                        {
-                            rep.note(format!(
-                                "the store has a folder for this root file system ({rid}, a stick backup's): taken as this machine's install ID"
-                            ));
-                            install_id = rid;
-                            from_root = true;
-                        }
-                    }
-                    None => rep.say("the root file system has no UUID to look for a stick backup's root-<uuid> folder by"),
-                }
-                rep.say("a plugged-in stick's root-<uuid> folder isn't looked for (bko-backup.md's open question 18: not built)");
-            }
-            let existing = s
-                .machine_existing(&install_id)
-                .map_err(|e| failed("store", e))?;
-            let r = if let Some(m) = existing {
-                rep.say(&format!(
-                    "the repository goes in {} on the backup drive (mounted at {} for now)",
-                    crate::store::repo_from_top(&install_id),
-                    at.display()
-                ));
-                let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
-                Some(Repo::local(pinned).map_err(|e| failed("store", e))?)
-            } else {
-                rep.say(&format!(
-                    "the store has no folder for {install_id} yet: a new repository goes in it"
-                ));
-                None
-            };
-            store = Some(s);
-            top = Some(at);
-            r
-        }
-        Chosen::Rest { url } => Some(
-            match &login {
-                Some(pw) => Repo::rest_with_password(url, pw.as_str()),
-                None => Repo::rest(url),
-            }
-            .map_err(|e| failed("target", e))?,
-        ),
-    };
-    let mut shown = repo.as_ref().map(Repo::shown).unwrap_or_default();
-    let rest = matches!(chosen, Chosen::Rest { .. });
-    rep.say(&format!("install ID {install_id}"));
-    // 5. The repository.
-    let rustic = |pwf: PathBuf, repo: Repo| -> Result<Rustic, Stop> {
-        let mut r = Rustic::new(rustic_exe.clone(), &paths.work, pwf, repo, Cache::None)
-            .map_err(|e| failed("rustic", e))?;
-        if let Some(f) = stop {
-            r.stop_on(f);
-        }
-        Ok(r)
-    };
-    let probe_pw = probe_password(h);
-    let probe_file = password_file(&paths.work, "probe-password", &probe_pw)?;
-    let mut probe = rustic(
-        probe_file.clone(),
-        repo.as_ref().map_or_else(
-            || Repo::local(paths.work.join("no-repository")).map_err(|e| failed("rustic", e)),
-            |r| Ok(r.again()),
-        )?,
-    )?;
-    let version = probe.gate().map_err(|e| failed("rustic_version", e))?;
-    rep.say(&format!("rustic-bko: {version}"));
-    let there = repo.is_some()
-        && loop {
-            break match probe.probe() {
-                Probe::WrongPassword | Probe::Opens(_) => true,
-                Probe::NoConfig => {
-                    // rustic-bko can't tell a refused login from no repository:
-                    // a person is asked now, not told by a failed init once
-                    // every question is answered and the words written down.
-                    if let (Some(_), Chosen::Rest { url }) = (&login, &chosen) {
-                        stopped(stop)?;
-                        if ask.interactive() && ask.login_again(&shown)? {
-                            let pw = ask.login_password(url)?;
-                            let again = Repo::rest_with_password(url, pw.as_str())
-                                .map_err(|e| failed("target", e))?;
-                            probe = rustic(probe_file.clone(), again.again())?;
-                            repo = Some(again);
-                            login = Some(pw);
-                            continue;
-                        }
-                        rep.note(format!(
-                        "the server at {shown} has no repository there, or refused the login: a new repository is made there, which fails if it was the login"
-                    ));
-                    }
-                    false
-                }
+        };
+        let mut probe = driver.on(pw_file.clone(), repo)?;
+        let version = probe.gate().map_err(|e| failed("rustic_version", e))?;
+        self.rep.say(&format!("rustic-bko: {version}"));
+        let Place::At(repo) = place else {
+            return Ok(false);
+        };
+        let shown = repo.shown();
+        loop {
+            match probe.probe() {
+                Probe::WrongPassword | Probe::Opens(_) => return Ok(true),
+                Probe::NoConfig => {}
                 Probe::Unreachable(why) => {
                     return Err(Stop::new(
                         Exit::Deferred,
@@ -1333,433 +1767,520 @@ fn steps(
                     ));
                 }
                 Probe::Failed(f) => return Err(failed("repository_failed", f)),
-            };
-        };
-    drop(probe);
-    let rest_url = repo.as_ref().and_then(Repo::rest_url_bytes).map(Zeroed);
-    // The password, and an existing repository opened and judged, before
-    // anything else is asked; a new one is made only once every question
-    // is answered and the recovery words are written down.
-    let (opened, pw) = if let (true, Some(rp)) = (there, repo.as_ref()) {
-        let mut attempt = 0;
-        let (r, pw, id) = loop {
-            let pw = ask.password(attempt)?;
-            let r = rustic(
-                password_file(&paths.work, "setup-password", pw.as_str())?,
-                rp.again(),
-            )?;
-            match r.probe() {
-                Probe::Opens(c) => break (r, pw, c.id),
-                Probe::WrongPassword => attempt += 1,
-                p => {
-                    return Err(decide::probe_result(p, &shown, rest)
-                        .err()
-                        .unwrap_or_else(|| failed("repository_failed", "the repository")));
-                }
             }
-            stopped(stop)?;
-        };
-        stopped(stop)?;
-        let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-        let newest = newest_system(&r, &snaps)?;
-        decide::install_id_check(&newest, &install_id)?;
-        if from_root {
-            if let Some((theirs, ours)) = other_dmi(&full, &newest) {
+            // rustic-bko can't tell a refused login from no repository: a
+            // person is asked now, not told by a failed init once every
+            // question is answered and the words written down.
+            let Some(login) = login else {
+                return Ok(false);
+            };
+            stopped(self.stop)?;
+            if !(self.ask.interactive() && self.ask.login_again(&shown)?) {
+                self.rep.note(format!(
+                    "the server at {shown} has no repository there, or refused the login: a new repository is made there, which fails if it was the login"
+                ));
+                return Ok(false);
+            }
+            login.pw = self.ask.login_password(login.url)?;
+            *repo = login.repo()?;
+            probe = driver.on(pw_file.clone(), repo.again())?;
+        }
+    }
+
+    /// The repository REPO opened with its password, asked for, and judged
+    /// this machine's.
+    fn adopt(
+        &mut self,
+        driver: &Driver<'_>,
+        repo: &Repo,
+        identity: &Identity<'_>,
+        full: &Value,
+    ) -> Result<(Opened, ask::Pw), Stop> {
+        // autorewritten
+        let shown = repo.shown();
+        let (rustic, id, pw) = self.open_with_password(driver, repo)?;
+        stopped(self.stop)?;
+        let snaps = rustic.snapshots().map_err(|e| failed("snapshots", e))?;
+        let newest = newest_system(&rustic, &snaps)?;
+        decide::install_id_check(&newest, &identity.id)?;
+        if identity.from_root {
+            if let Some((theirs, ours)) = other_dmi(full, &newest) {
                 return Err(Stop::new(
                     Exit::Refused,
                     "another_machine",
                     format!(
-                        "the store's folder {install_id} (this root file system's UUID) holds backups of a machine whose DMI system UUID is {theirs}; this one's is {ours}: a copy of that machine (a clone or one VM image)? `bko-backup setup --new-id` gives this one a folder of its own"
+                        "the store's folder {} (this root file system's UUID) holds backups of a machine whose DMI system UUID is {theirs}; this one's is {ours}: a copy of that machine (a clone or one VM image)? `bko-backup setup --new-id` gives this one a folder of its own",
+                        identity.id
                     ),
                 ));
             }
         }
-        if newest == decide::NewestSystem::NoSnapshot {
-            if made.is_some_and(|m| m.install_id == install_id && m.repository_id == id) {
-                rep.note(format!(
-                    "the empty repository at {shown} ({id}) is the one an earlier setup made and didn't finish: taken"
-                ));
-            } else if !ask.adopt_empty(&shown)? {
-                return Err(Stop::new(
-                    Exit::Refused,
-                    "not_adopted",
-                    format!(
-                        "the repository at {shown} has no backup yet and wasn't taken as this machine's: choose another target"
-                    ),
-                ));
-            } else {
-                rep.note(format!("adopted the empty repository at {shown} ({id})"));
-            }
-        } else {
-            rep.note(format!(
+        if newest != decide::NewestSystem::NoSnapshot {
+            self.rep.note(format!(
                 "adopted the repository at {shown} ({id}): its newest backup is this machine's"
             ));
-        }
-        (Some((r, id)), pw)
-    } else {
-        (None, ask.new_password()?)
-    };
-    // 6. The keyboard the password was typed on.
-    let kb_offers = offers::keyboards(&full);
-    let keyboard: Keyboard = ask.keyboard(&kb_offers)?;
-    rep.say(&format!(
-        "the password's keyboard: {}",
-        offers::keyboard_shown(&keyboard)
-    ));
-    // 7. The hint.
-    let hint = loop {
-        let h_ = ask.hint()?;
-        let hint = check_hint(h_.as_deref(), pw.as_str()).and_then(|x| match &login {
-            Some(l) => check_hint(x.as_deref(), l.as_str()),
-            None => Ok(x),
-        });
-        match hint {
-            Ok(h_) => break h_,
-            Err(e) if ask.interactive() => ask.show(&e),
-            Err(e) => return Err(bad_answer(e)),
-        }
-    };
-    if hint.is_some() {
-        rep.say(HINT_WARNING);
-    }
-    // 8 (asked). A recovery key; setup's earlier one on this repository
-    // makes another one no longer the default.
-    let has_key = opened.as_ref().is_some_and(|(_, id)| {
-        prev.config
-            .as_ref()
-            .is_some_and(|c| c.repository_id == *id && c.recovery_key)
-            || prev
-                .made
-                .as_ref()
-                .is_some_and(|m| m.repository_id == *id && m.recovery_key)
-    });
-    let make_key = ask.recovery(has_key)?;
-    if make_key {
-        if let Some(w) = ask.words_file() {
-            check_words_file(&w, paths.work.parent(), top.as_deref())?;
-        }
-    }
-    // 9. Excludes.
-    let kept = prev
-        .config
-        .as_ref()
-        .map(|c| c.excludes.clone())
-        .unwrap_or_default();
-    let excludes = ask.excludes(&kept)?;
-    for e in &excludes {
-        config::exclude_ok(e).map_err(bad_answer)?;
-        rep.note(format!(
-            "{e}'s contents are left out: a restore brings the folder back empty"
-        ));
-    }
-    for k in kept.iter().filter(|k| !excludes.contains(k)) {
-        rep.note(format!("config.json's exclude {k} is no longer kept"));
-    }
-    // 8. The recovery words, shown and typed back (or written to their
-    // file), before a new repository is made: one that fails here leaves
-    // none behind.
-    let words = if make_key {
-        let w = bko_holt::recovery::generate().map_err(|e| failed("recovery_key", e))?;
-        ask.words(&w)?;
-        Some(w)
-    } else {
-        None
-    };
-    // 5, a new repository: made now; then the recovery key added.
-    let keyed = (|| -> Result<(Rustic, String, bool), Stop> {
-        stopped(stop)?;
-        let (r, cfg_id, made_new) = if let Some((r, id)) = opened {
-            (r, id, false)
+        } else if identity.left_unfinished(&id) {
+            self.rep.note(format!(
+                "the empty repository at {shown} ({id}) is the one an earlier setup made and didn't finish: taken"
+            ));
+        } else if self.ask.adopt_empty(&shown)? {
+            self.rep
+                .note(format!("adopted the empty repository at {shown} ({id})"));
         } else {
-            let rp = if let Some(rp) = repo.take() {
-                rp
-            } else {
-                let s = store.as_ref().ok_or_else(|| failed("store", "no store"))?;
-                let m = s.machine(&install_id).map_err(|e| failed("store", e))?;
-                rep.say(&format!(
-                    "the repository goes in {} on the backup drive{}",
-                    crate::store::repo_from_top(&install_id),
-                    top.as_ref()
-                        .map(|t| format!(" (mounted at {} for now)", t.display()))
-                        .unwrap_or_default()
-                ));
-                let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
-                Repo::local(pinned).map_err(|e| failed("store", e))?
-            };
-            shown = rp.shown();
-            let r = rustic(
-                password_file(&paths.work, "setup-password", pw.as_str())?,
-                rp.again(),
-            )?;
-            repo = Some(rp);
-            let c = r.init().map_err(|e| {
-                // rustic-bko's own words name no login (see the probe above).
-                failed(
-                    "init_failed",
-                    if login.is_some() {
-                        format!(
-                            "no repository could be made at {shown}: the server may have refused the login; check the user's name and its password, then run setup again ({e})"
-                        )
-                    } else {
-                        e.to_string()
-                    },
-                )
-            })?;
-            // Setup again takes it, should anything below stop this one.
-            let mark = Made {
-                install_id: install_id.clone(),
-                repository_id: c.id.clone(),
-                recovery_key: false,
-                made: true,
-            };
-            state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
-                .map_err(|e| {
-                    failed(
-                        "state",
-                        format!("{e}; a new repository was made at {shown} ({})", c.id),
-                    )
-                })?;
-            rep.say(&format!("made a new repository at {shown} ({})", c.id));
-            (r, c.id, true)
+            return Err(Stop::new(
+                Exit::Refused,
+                "not_adopted",
+                format!(
+                    "the repository at {shown} has no backup yet and wasn't taken as this machine's: choose another target"
+                ),
+            ));
+        }
+        let opened = Opened {
+            rustic,
+            id,
+            made: false,
         };
-        let made_now = made_new.then_some((shown.as_str(), cfg_id.as_str()));
-        if let (Some(w), Some(rp)) = (&words, repo.as_ref()) {
-            add_recovery_key(&r, &rustic_exe, &paths.work, stop, w, &cfg_id, rp, rep)
-                .map_err(|e| with_made(e, made_now))?;
-            // Setup again knows the key is there, should this one stop.
-            let mark = Made {
-                install_id: install_id.clone(),
-                repository_id: cfg_id.clone(),
-                recovery_key: true,
-                made: made_new
-                    || made
-                        .is_some_and(|m| m.install_id == install_id && m.repository_id == cfg_id),
-            };
-            if let Err(e) =
-                state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
-            {
-                rep.note(format!(
-                    "setup couldn't note that it added a recovery key ({e}): if it stops before its end, the next setup doesn't know of the key and offers to make one; this key's 12 words open the repository all the same"
-                ));
+        Ok((opened, pw))
+    }
+
+    /// REPO's password, asked for until it opens it: rustic-bko on it, and
+    /// its ID.
+    fn open_with_password(
+        &mut self,
+        driver: &Driver<'_>,
+        repo: &Repo,
+    ) -> Result<(Rustic, String, ask::Pw), Stop> {
+        // autorewritten
+        let mut attempt = 0;
+        loop {
+            let pw = self.ask.password(attempt)?;
+            let file = password_file(driver.work, "setup-password", pw.as_str())?;
+            let rustic = driver.on(file, repo.again())?;
+            match rustic.probe() {
+                Probe::WrongPassword => attempt += 1,
+                p => {
+                    let rest = !matches!(repo, Repo::Local(_));
+                    let config = decide::probe_result(p, &repo.shown(), rest)?;
+                    return Ok((rustic, config.id, pw));
+                }
+            }
+            stopped(self.stop)?;
+        }
+    }
+
+    /// The repository to run on: the one found, or a new one; with the
+    /// recovery key of WORDS added.
+    fn open_with_key(
+        &mut self,
+        driver: &Driver<'_>,
+        found: Found,
+        identity: &Identity<'_>,
+        passwords: &Passwords<'_>,
+        words: Option<&bko_holt::recovery::Words>,
+    ) -> Result<Opened, Stop> {
+        // autorewritten
+        stopped(self.stop)?;
+        let opened = match found {
+            Found::Adopted(opened) => opened,
+            Found::New(place) => self.make_repository(driver, place, &identity.id, passwords)?,
+        };
+        if let Some(words) = words {
+            self.add_key(driver, &opened, identity, words)
+                .map_err(|e| opened.left_by(e))?;
+        }
+        Ok(opened)
+    }
+
+    /// A new repository at PLACE.
+    fn make_repository(
+        &mut self,
+        driver: &Driver<'_>,
+        place: Place,
+        id: &InstallId,
+        passwords: &Passwords<'_>,
+    ) -> Result<Opened, Stop> {
+        // autorewritten
+        let repo = match place {
+            Place::At(repo) => repo,
+            Place::NoFolder { store, top } => {
+                let folder = store.machine(id).map_err(|e| failed("store", e))?;
+                self.repo_in(&folder, id, &top)?
+            }
+        };
+        let shown = repo.shown();
+        let file = password_file(driver.work, "setup-password", passwords.repository.as_str())?;
+        let rustic = driver.on(file, repo)?;
+        let made = rustic.init().map_err(|e| {
+            // rustic-bko's own words name no login (see `find_repository`).
+            failed(
+                "init_failed",
+                if passwords.login.is_some() {
+                    format!(
+                        "no repository could be made at {shown}: the server may have refused the login; check the user's name and its password, then run setup again ({e})"
+                    )
+                } else {
+                    e.to_string()
+                },
+            )
+        })?;
+        // Setup again takes it, should anything below stop this one.
+        self.mark(&Made {
+            install_id: id.clone(),
+            repository_id: made.id.clone(),
+            recovery_key: false,
+            made: true,
+        })
+        .map_err(|e| {
+            failed(
+                "state",
+                format!("{e}; a new repository was made at {shown} ({})", made.id),
+            )
+        })?;
+        self.rep
+            .say(&format!("made a new repository at {shown} ({})", made.id));
+        Ok(Opened {
+            rustic,
+            id: made.id,
+            made: true,
+        })
+    }
+
+    /// The recovery key of WORDS added to the repository.
+    fn add_key(
+        &mut self,
+        driver: &Driver<'_>,
+        opened: &Opened,
+        identity: &Identity<'_>,
+        words: &bko_holt::recovery::Words,
+    ) -> Result<(), Stop> {
+        // autorewritten
+        add_recovery_key(
+            &opened.rustic,
+            driver.exe,
+            driver.work,
+            driver.stop,
+            words,
+            &opened.id,
+            opened.repo(),
+            self.rep,
+        )?;
+        // Setup again knows the key is there, should this one stop.
+        let noted = self.mark(&Made {
+            install_id: identity.id.clone(),
+            repository_id: opened.id.clone(),
+            recovery_key: true,
+            made: opened.made || identity.left_unfinished(&opened.id),
+        });
+        if let Err(e) = noted {
+            self.rep.note(format!(
+                "setup couldn't note that it added a recovery key ({e}): if it stops before its end, the next setup doesn't know of the key and offers to make one; this key's 12 words open the repository all the same"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `state::SETUP_MADE` written.
+    fn mark(&self, made: &Made) -> Result<(), String> {
+        state::write_file(
+            &self.paths.state,
+            state::SETUP_MADE,
+            made_json(made).as_bytes(),
+        )
+    }
+}
+
+/// Steps 6 to 10: the rest of the questions.
+impl Steps<'_> {
+    /// Step 6: the keyboard the password was typed on; FULL: the dump of all
+    /// the disks.
+    fn ask_keyboard(&mut self, full: &Value) -> Result<Keyboard, Stop> {
+        let keyboard = self.ask.keyboard(&offers::keyboards(full))?;
+        self.rep.say(&format!(
+            "the password's keyboard: {}",
+            offers::keyboard_shown(&keyboard)
+        ));
+        Ok(keyboard)
+    }
+
+    /// Step 7: the hint, asked until it gives neither password away.
+    fn ask_hint(&mut self, passwords: &Passwords<'_>) -> Result<Option<String>, Stop> {
+        // autorewritten
+        loop {
+            let typed = self.ask.hint()?;
+            let mut hint = check_hint(typed.as_deref(), passwords.repository.as_str());
+            if let Some(login) = &passwords.login {
+                hint = hint.and_then(|h| check_hint(h.as_deref(), login.pw.as_str()));
+            }
+            match hint {
+                Ok(hint) => {
+                    if hint.is_some() {
+                        self.rep.say(HINT_WARNING);
+                    }
+                    return Ok(hint);
+                }
+                Err(e) if self.ask.interactive() => self.ask.show(&e),
+                Err(e) => return Err(bad_answer(e)),
             }
         }
-        Ok((r, cfg_id, made_new))
-    })();
-    let (_r, cfg_id, made_new) = match keyed {
-        Ok(k) => k,
-        Err(e) => {
-            ask.words_unused();
-            return Err(e);
-        }
-    };
-    drop(words);
-    let made_here = made_new.then(|| (shown.clone(), cfg_id.clone()));
-    let made_ref = made_here.as_ref().map(|(s, i)| (s.as_str(), i.as_str()));
-    let same_repo = prev
-        .config
-        .as_ref()
-        .is_some_and(|c| c.repository_id == cfg_id);
-    if let Some(c) = prev.config.as_ref().filter(|_| !same_repo) {
-        rep.note(format!(
-            "the repository is another than setup's earlier one ({}): runs go to {cfg_id} from now on",
-            c.repository_id
-        ));
     }
-    // 8. Keys.
-    let mut recovery_key = has_key;
-    if make_key {
-        if recovery_key {
-            rep.note(
-                "a new recovery key was added; the earlier one's words open the repository too",
-            );
-        }
-        recovery_key = true;
-    } else if recovery_key {
-        rep.say("no new recovery key: the earlier one's words still open the repository");
-    } else if made_new {
-        rep.note("no recovery key: only the password opens the repository");
-    } else {
-        // An earlier setup may have added one and not have noted it.
-        rep.note("no recovery key was made: only the password opens the repository, unless an earlier setup showed you 12 words for it, which then still open it");
-    }
-    for l in offers::luks_lines(&offers::luks(&layout)) {
-        rep.say(&l);
-    }
-    // 10. Hooks: the databases running, an example for each server no
-    // hook covers, the hooks kept and added (none by setup itself).
-    let kept = prev
-        .config
-        .as_ref()
-        .map(|c| c.hooks.clone())
-        .unwrap_or_default();
-    let dbs = h.databases();
-    for d in &dbs {
-        rep.say(&format!(
-            "database running: {} ({}, {})",
-            d.unit,
-            d.kind.as_str(),
-            if d.contained {
-                format!("in a container: {} there", d.path)
-            } else {
-                d.path.clone()
+
+    /// Whether to make a recovery key; the file its words go to checked
+    /// (TOP: where a local target is mounted).
+    fn ask_recovery(&mut self, had_key: bool, top: Option<&Path>) -> Result<bool, Stop> {
+        let make_key = self.ask.recovery(had_key)?;
+        if make_key {
+            if let Some(file) = self.ask.words_file() {
+                check_words_file(&file, self.paths.work.parent(), top)?;
             }
-        ));
+        }
+        Ok(make_key)
     }
-    let have = |t: &str| h.hook_tool(t);
-    let pid_file = |d: &str| h.postmaster_pid(d);
-    let env = crate::hook::ExampleEnv {
-        have: &have,
-        postmaster_pid: &pid_file,
-    };
-    let (hook_offers, no_offers) = crate::hook::offers(&dbs, &kept, &env);
-    for n in no_offers {
-        rep.note(n);
+
+    /// Step 9: the excludes; KEPT, config.json's, offered again.
+    fn ask_excludes(&mut self, kept: &[String]) -> Result<Vec<String>, Stop> {
+        // autorewritten
+        let excludes = self.ask.excludes(kept)?;
+        for e in &excludes {
+            config::exclude_ok(e).map_err(bad_answer)?;
+            self.rep.note(format!(
+                "{e}'s contents are left out: a restore brings the folder back empty"
+            ));
+        }
+        for k in kept.iter().filter(|k| !excludes.contains(k)) {
+            self.rep
+                .note(format!("config.json's exclude {k} is no longer kept"));
+        }
+        Ok(excludes)
     }
-    let dump_kept =
-        crate::hook::backed_up(crate::hook::DUMP_DIR, &capture, &excludes, &rec.left_out);
-    if !hook_offers.is_empty() && !dump_kept {
-        rep.note(format!(
-            "{} isn't backed up on this machine (left out or excluded): the examples' dumps would be in no backup; give them another folder",
-            crate::hook::DUMP_DIR
-        ));
-    }
-    let hooks = ask.hooks(&kept, &hook_offers)?;
-    // Without a terminal, the examples for what the hooks still don't
-    // cover go in the result (an answers file's `hooks` takes them).
-    if !ask.interactive() {
-        for o in crate::hook::offers(&dbs, &hooks, &env).0 {
-            rep.note(format!(
-                "an example hook for {} ({}): it dumps every database into {} before each backup; setup adds none by itself (an answers file's hooks):\n{}",
-                o.db.unit,
-                o.db.kind.as_str(),
-                crate::hook::DUMP_DIR,
-                o.hook.to_json().pretty()
+
+    /// That runs go to the repository NOW, when OLD, the earlier config.json,
+    /// names another.
+    fn say_other_repository(&mut self, old: Option<&Config>, now: &str) {
+        if let Some(c) = old.filter(|c| c.repository_id != now) {
+            self.rep.note(format!(
+                "the repository is another than setup's earlier one ({}): runs go to {now} from now on",
+                c.repository_id
             ));
         }
     }
-    for k in &hooks {
-        rep.say(&format!(
-            "hook {}: pre {}, post {}, covers {} (timeout {} s, on_fail {})",
-            k.name,
-            k.pre
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |a| a.join(" ")),
-            k.post
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |a| a.join(" ")),
-            if k.covers.is_empty() {
-                "nothing".to_string()
-            } else {
-                k.covers.join(", ")
-            },
-            k.timeout_s,
-            match k.on_fail {
-                config::OnFail::Fail => "fail",
-                config::OnFail::Warn => "warn",
-            }
-        ));
-    }
-    for l in crate::hook::refused(&hooks) {
-        rep.note(format!("{l}; a run stops at it"));
-    }
-    for k in kept.iter().filter(|k| !hooks.contains(k)) {
-        rep.note(format!("config.json's hook {} is no longer kept", k.name));
-    }
-    if hooks.is_empty() {
-        rep.say("no hooks");
-    }
-    let would_cover: Vec<String> = hooks.iter().flat_map(|k| k.covers.clone()).collect();
-    for w in crate::hook::warnings(&dbs, &capture, &would_cover, &[], &excludes, &rec.left_out) {
-        rep.note(w);
-    }
-    // 11. The state, then what starts runs.
-    let cfg = Config {
-        target: match &chosen {
-            Chosen::Local { uuid, .. } => Target::Local { uuid: uuid.clone() },
-            Chosen::Rest { url } => Target::Rest { url: url.clone() },
-        },
-        repository_id: cfg_id.clone(),
-        disks: rec.ids.clone(),
-        left_out: rec.left_out.clone(),
-        asked_all: true,
-        excludes,
-        hooks,
-        keyboard_at_setup: Some(keyboard),
-        password_hint: hint,
-        recovery_key,
-        keep: prev.config.as_ref().map_or_else(Keep::default, |c| c.keep),
-        room: prev.config.as_ref().map_or_else(Room::default, |c| c.room),
-    };
-    // The config as a run reads it.
-    Config::parse(&cfg.to_json().pretty()).map_err(|e| with_made(failed("config", e), made_ref))?;
-    // 2. The bundle in place, now that the repository is judged and made.
-    // (A package may have come since setup started.)
-    stopped(stop).map_err(|e| with_made(e, made_ref))?;
-    places.for_setup(&exe).map_err(|e| with_made(e, made_ref))?;
-    for l in staged.commit(link_in).map_err(|e| with_made(e, made_ref))? {
-        rep.say(&l);
-    }
-    // The state as one change: config.json last, an earlier password and
-    // REST URL zeroed once replaced.
-    stopped(stop).map_err(|e| with_made(e, made_ref))?;
-    let sdir = &paths.state;
-    let mut changes = state_changes(
-        &install_id,
-        pw.as_str().as_bytes(),
-        rest_url.as_ref().map(|u| u.as_slice()),
-        &cfg.to_json().pretty(),
-    );
-    let written = state::replace_all(sdir, &changes, &[state::PASSWORD, state::REST_URL]);
-    for (_, c) in &mut changes {
-        if let state::Change::Write(b) = c {
-            b.fill(0);
+
+    /// What opens the repository besides the password, and what opens the
+    /// LUKS volumes of LAYOUT.
+    fn say_keys(&mut self, opened: &Opened, had_key: bool, make_key: bool, layout: &Value) {
+        // autorewritten
+        match (had_key, make_key) {
+            (false, true) => {}
+            (true, true) => self.rep.note(
+                "a new recovery key was added; the earlier one's words open the repository too",
+            ),
+            (true, false) => self
+                .rep
+                .say("no new recovery key: the earlier one's words still open the repository"),
+            (false, false) if opened.made => self
+                .rep
+                .note("no recovery key: only the password opens the repository"),
+            // An earlier setup may have added one and not have noted it.
+            (false, false) => self.rep.note("no recovery key was made: only the password opens the repository, unless an earlier setup showed you 12 words for it, which then still open it"),
+        }
+        for l in offers::luks_lines(&offers::luks(layout)) {
+            self.rep.say(&l);
         }
     }
-    written.map_err(|e| with_made(failed("state", e), made_ref))?;
-    // The mark of a repository made and not finished: this one is.
-    if let Err(e) = state::remove_file(sdir, state::SETUP_MADE) {
-        rep.note(format!("{e} (setup again passes over it)"));
+
+    /// The databases running, an example for each server no hook covers, the
+    /// hooks kept (of KEPT, config.json's) and added: none by setup itself.
+    fn ask_hooks(
+        &mut self,
+        kept: &[Hook],
+        covered: &Covered,
+        excludes: &[String],
+    ) -> Result<Vec<Hook>, Stop> {
+        // autorewritten
+        let (capture, left_out) = (&covered.capture, &covered.recorded.left_out);
+        let dbs = self.h.databases();
+        for d in &dbs {
+            self.rep.say(&format!(
+                "database running: {} ({}, {})",
+                d.unit,
+                d.kind.as_str(),
+                if d.contained {
+                    format!("in a container: {} there", d.path)
+                } else {
+                    d.path.clone()
+                }
+            ));
+        }
+        let h = &*self.h;
+        let env = hook::ExampleEnv {
+            have: &|tool| h.hook_tool(tool),
+            postmaster_pid: &|data| h.postmaster_pid(data),
+        };
+        let (offers, no_offers) = hook::offers(&dbs, kept, &env);
+        for why in no_offers {
+            self.rep.note(why);
+        }
+        if !offers.is_empty() && !hook::backed_up(hook::DUMP_DIR, capture, excludes, left_out) {
+            self.rep.note(format!(
+                "{} isn't backed up on this machine (left out or excluded): the examples' dumps would be in no backup; give them another folder",
+                hook::DUMP_DIR
+            ));
+        }
+        let hooks = self.ask.hooks(kept, &offers)?;
+        // Without a terminal, the examples for what the hooks still don't
+        // cover go in the result (an answers file's `hooks` takes them).
+        if !self.ask.interactive() {
+            for o in hook::offers(&dbs, &hooks, &env).0 {
+                self.rep.note(format!(
+                    "an example hook for {} ({}): it dumps every database into {} before each backup; setup adds none by itself (an answers file's hooks):\n{}",
+                    o.db.unit,
+                    o.db.kind.as_str(),
+                    hook::DUMP_DIR,
+                    o.hook.to_json().pretty()
+                ));
+            }
+        }
+        self.say_hooks(kept, &hooks);
+        let covers: Vec<String> = hooks.iter().flat_map(|k| k.covers.clone()).collect();
+        for w in hook::warnings(&dbs, capture, &covers, &[], excludes, left_out) {
+            self.rep.note(w);
+        }
+        Ok(hooks)
     }
-    state::load(sdir)?;
-    rep.say(&format!("wrote {}", sdir.display()));
-    if !prev.lvm_live.is_empty() {
-        rep.say(&format!(
-            "removed {}: {} snapshotted again from the next run",
-            sdir.join(state::LVM_LIVE).display(),
-            prev.lvm_live
+
+    /// The HOOKS runs will run, those a run refuses, and those of KEPT,
+    /// config.json's, that go.
+    fn say_hooks(&mut self, kept: &[Hook], hooks: &[Hook]) {
+        // autorewritten
+        let command = |argv: Option<&[String]>| argv.map_or("none".to_string(), |a| a.join(" "));
+        for k in hooks {
+            self.rep.say(&format!(
+                "hook {}: pre {}, post {}, covers {} (timeout {} s, on_fail {})",
+                k.name,
+                command(k.pre.as_deref()),
+                command(k.post.as_deref()),
+                if k.covers.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    k.covers.join(", ")
+                },
+                k.timeout_s,
+                match k.on_fail {
+                    config::OnFail::Fail => "fail",
+                    config::OnFail::Warn => "warn",
+                }
+            ));
+        }
+        for l in hook::refused(hooks) {
+            self.rep.note(format!("{l}; a run stops at it"));
+        }
+        for k in kept.iter().filter(|k| !hooks.contains(k)) {
+            self.rep
+                .note(format!("config.json's hook {} is no longer kept", k.name));
+        }
+        if hooks.is_empty() {
+            self.rep.say("no hooks");
+        }
+    }
+}
+
+/// Steps 2 and 11: what setup leaves on the machine.
+impl Steps<'_> {
+    /// That the bundle may still go in its place.
+    fn check_place(&self, running: &Running) -> Result<(), Stop> {
+        stopped(self.stop)?;
+        // (A package may have come since setup started.)
+        running.places.for_setup(&running.exe)?;
+        Ok(())
+    }
+
+    /// The state as one change: config.json, whose text is CONFIG, last; an
+    /// earlier password and REST URL zeroed once replaced.
+    fn write_state(
+        &self,
+        id: &InstallId,
+        pw: &ask::Pw,
+        repo: &Repo,
+        config: &str,
+    ) -> Result<(), Stop> {
+        // autorewritten
+        stopped(self.stop)?;
+        let rest_url = repo.rest_url_bytes().map(Zeroed);
+        let mut changes = state_changes(
+            id,
+            pw.as_str().as_bytes(),
+            rest_url.as_ref().map(|u| u.as_slice()),
+            config,
+        );
+        let secrets = [state::PASSWORD, state::REST_URL];
+        let written = state::replace_all(&self.paths.state, &changes, &secrets);
+        for (_, c) in &mut changes {
+            if let state::Change::Write(b) = c {
+                b.fill(0);
+            }
+        }
+        written.map_err(|e| failed("state", e))
+    }
+
+    /// The state read as a run reads it, once the mark of a repository made
+    /// and not finished is gone: this one is.  HELD: the LVs that an earlier
+    /// `state::LVM_LIVE`, removed with that change, named.
+    fn finish_state(&mut self, held: &[state::HeldLv]) -> Result<(), Stop> {
+        // autorewritten
+        let dir = &self.paths.state;
+        if let Err(e) = state::remove_file(dir, state::SETUP_MADE) {
+            self.rep.note(format!("{e} (setup again passes over it)"));
+        }
+        state::load(dir)?;
+        self.rep.say(&format!("wrote {}", dir.display()));
+        if !held.is_empty() {
+            let lvs: Vec<String> = held
                 .iter()
                 .map(|l| format!("{} ({})", l.lv, l.path))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    // The timer and the cron line run the bundle's own bko-backup, the
-    // file `bundle::verify` checks; the sbin link is for people to type.
-    let run_exe = home.join(install::BACKUP);
-    if kind == Kind::Package {
-        if let Some(l) = links.and_then(|l| install::first_on_path(&l.sbin, &run_exe)) {
-            rep.note(l);
+                .collect();
+            self.rep.say(&format!(
+                "removed {}: {} snapshotted again from the next run",
+                dir.join(state::LVM_LIVE).display(),
+                lvs.join(", ")
+            ));
         }
+        Ok(())
     }
-    let seed = u32::from_le_bytes(h.random());
-    stopped(stop)?;
-    let stop_s = schedule::stop_timeout_s(&cfg.hooks);
-    for l in h.schedule(&sched, &run_exe, seed, stop_s)? {
-        rep.say(&l);
+
+    /// The timer or the cron line: it runs the bundle's own bko-backup, the
+    /// file `bundle::verify` checks; the sbin link is for people to type.
+    fn start_runs(
+        &mut self,
+        running: &Running,
+        links: Option<&Links>,
+        sched: &Scheduler,
+        hooks: &[Hook],
+    ) -> Result<(), Stop> {
+        // autorewritten
+        let exe = running.home().join(install::BACKUP);
+        if running.kind == Kind::Package {
+            if let Some(l) = links.and_then(|l| install::first_on_path(&l.sbin, &exe)) {
+                self.rep.note(l);
+            }
+        }
+        let seed = u32::from_le_bytes(self.h.random());
+        stopped(self.stop)?;
+        let stop_s = schedule::stop_timeout_s(hooks);
+        for l in self.h.schedule(sched, &exe, seed, stop_s)? {
+            self.rep.say(&l);
+        }
+        Ok(())
     }
-    // A signal that came since is no reason to undo setup, but no first
-    // run starts after it.
-    let first_run = if stopped(stop).is_err() {
-        rep.note("a signal came: no first run now");
-        false
-    } else {
-        ask.first_run()?
-    };
-    Ok(Done {
-        install_id,
-        repository_id: cfg_id,
-        first_run,
-    })
+
+    /// Whether the person wants a first run now.  A signal that came since
+    /// the last step is no reason to undo setup, but no first run starts
+    /// after it.
+    fn ask_first_run(&mut self) -> Result<bool, Stop> {
+        if stopped(self.stop).is_err() {
+            self.rep.note("a signal came: no first run now");
+            return Ok(false);
+        }
+        self.ask.first_run()
+    }
 }
 
 /// What setup writes in the state, for `state::replace_all`.  Every name is

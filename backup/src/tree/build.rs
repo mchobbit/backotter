@@ -878,3 +878,517 @@ fn mount_hint(h: &super::Hint, dir: &str, holt: &Program, path: &str) -> Result<
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Hint, View};
+    use bko_holt::mounts::parse_mountinfo;
+    use std::ffi::OsStr;
+    use std::fs::{self, Permissions};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    /// The box's tree and hint folder.
+    const T: &str = "/run/t";
+    const H: &str = "/run/h";
+
+    /// Runs TEST, the body of the test NAME, as root of its own user, mount and
+    /// pid namespace, with an empty, shared tmpfs over /run.  The test program
+    /// is its standard input there, wherever it is.
+    fn boxed(name: &str, test: fn()) {
+        const BOX: &str = r#"umask 022; mount -t tmpfs t /run && mount --make-shared /run &&
+            cd / && exec /proc/self/fd/0 "$@""#;
+        // The variable alone could be set outside too, where TEST would mount
+        // over the machine's own /run; the box's program is its process 1.
+        if std::env::var_os("BKO_TEST_BOX").is_some() && std::process::id() == 1 {
+            return test();
+        }
+        let unshared = |script: &str| {
+            let mut c = Command::new("timeout");
+            c.args(["-k5", "60", "unshare", "-Urmpf", "--kill-child"]);
+            c.args(["--mount-proc", "sh", "-c", script, "sh"]);
+            c
+        };
+        let probe = unshared("mount -t tmpfs t /run").output();
+        if !probe.as_ref().is_ok_and(|o| o.status.success()) {
+            eprintln!("no namespaces: {name} not tested: {probe:?}");
+            return;
+        }
+        let module = module_path!().split_once("::").unwrap().1;
+        let ran = unshared(BOX)
+            .arg(format!("{module}::{name}"))
+            .args(["--exact", "--nocapture", "--test-threads=1"])
+            .env("BKO_TEST_BOX", "1")
+            .stdin(File::open("/proc/self/exe").unwrap())
+            .output()
+            .unwrap();
+        let [out, err] = [ran.stdout, ran.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+        let passed = ran.status.success() && out.contains("1 passed");
+        assert!(passed, "{}\n{out}\n{err}", ran.status);
+    }
+
+    fn sh(script: &str) {
+        let done = Command::new("sh").args(["-ec", script]).status().unwrap();
+        assert!(done.success(), "{script}");
+    }
+
+    /// The box's bko-holt: SCRIPT, $at its last argument; all go to /run/log.
+    fn holt(script: &str) {
+        let text = format!("#!/bin/sh\necho \"$@\" >>/run/log\nfor at; do :; done\n{script}\n");
+        fs::write("/run/holt", text).unwrap();
+        fs::set_permissions("/run/holt", Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `PATH FSTYPE SOURCE live FROM`, `... hint|unmounted OPTIONS [COMMAND]`,
+    /// or a view: `... snapshot|snapshot-lost|view|nested|nested-live AT ROOT`,
+    /// `snapshot-lost` being that of a dataset nothing mounts.
+    fn entry(line: &str) -> Entry {
+        let w: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let [path, fstype, source, kind] = [0, 1, 2, 3].map(|n| w[n].clone());
+        let view = |snapshot| View {
+            at: w[4].clone(),
+            root: w[5].clone(),
+            snapshot,
+            unmounted: kind == "snapshot-lost",
+        };
+        let hint = || Hint {
+            device: "hinted".into(),
+            fstype: fstype.clone(),
+            options: w[4].clone(),
+            command: w.get(5..).filter(|c| !c.is_empty()).map(<[_]>::to_vec),
+        };
+        let origin = match &*kind {
+            "live" => Origin::Live { from: w[4].clone() },
+            "hint" => Origin::Hint(hint()),
+            "unmounted" => Origin::Unmounted(hint()),
+            "snapshot" | "snapshot-lost" => Origin::View(view(true)),
+            "view" => Origin::View(view(false)),
+            "nested" => Origin::Nested(view(true)),
+            "nested-live" => Origin::Nested(view(false)),
+            _ => panic!("{kind}: {line}"),
+        };
+        Entry {
+            path,
+            fstype,
+            source,
+            device: None,
+            subvol: None,
+            origin,
+        }
+    }
+
+    /// Nothing for Ok, else the error.
+    fn error<V>(r: &Result<V, Stop>) -> String {
+        let text = |e: &Stop| format!("{:?} {}: {}", e.exit, e.code, e.text);
+        r.as_ref().err().map_or_else(String::new, text)
+    }
+
+    /// The tree of ENTRIES at DIR.
+    fn build(dir: &Path, entries: &[&str], say: &mut dyn FnMut(&str)) -> Result<Tree, Stop> {
+        let mut o = Options::new(PathBuf::from("/run/holt").into());
+        (o.tree, o.hint_dir) = (dir.into(), H.into());
+        let plan = Plan {
+            entries: entries.iter().map(|line| entry(line)).collect(),
+            said: vec![],
+        };
+        Tree::build(&plan, &o, say)
+    }
+
+    /// The tree of ENTRIES; what was said, and the error, a line each.
+    fn told(entries: &[&str]) -> (Option<Tree>, String) {
+        let mut said = String::new();
+        let mut say = |l: &str| said = format!("{said}{l}\n");
+        let built = build(Path::new(T), entries, &mut say);
+        let why = error(&built);
+        (built.ok(), said + &why)
+    }
+
+    /// The mounts at DIR and below it.
+    fn mounts(dir: &str) -> Vec<Mount> {
+        let mut all = mount_table().unwrap();
+        all.retain(|m| Path::new(&m.target).starts_with(dir));
+        all
+    }
+
+    /// What is left of the tree and the hints' folders.  (With anything still
+    /// mounted on it a folder can't go.)
+    fn left() -> Vec<PathBuf> {
+        let hints = fs::read_dir(H).into_iter().flatten();
+        let all = hints.map(|f| f.unwrap().path()).chain([T.into()]);
+        all.filter(|p| p.exists()).collect()
+    }
+
+    /// The lines `CASE => WANT` of a table.
+    fn cases(table: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let split = |l: &'static str| l.split_once(" =>").unwrap();
+        let lines = table.lines().skip(1).map(split);
+        lines.map(|(case, want)| (case, want.trim_start()))
+    }
+
+    /// A directory's mode and mtime, a link not followed.
+    fn meta(at: &str) -> (u32, i64, i64) {
+        let m = fs::symlink_metadata(at).unwrap();
+        (m.mode(), m.mtime(), m.mtime_nsec())
+    }
+
+    /// Tmpfs named as their folders in /run/s, one on a folder of `home` that
+    /// isn't empty, and `part`, a folder of `other`.
+    const FILE_SYSTEMS: &str = "
+        for n in root home other; do mkdir -p /run/s/$n; mount -t tmpfs $n /run/s/$n; done
+        cd /run/s/root; mkdir -p run/lock run/a/b home opt two view var/log void zfs deep/er
+        ln -s opt link; touch opt/keep two/1 two/2 file deep/er/f
+        chmod 751 run; chmod 1770 run/lock; chmod 700 run/a/b
+        touch -d '2001-02-03 04:05:06.5' run/a/b; touch -d '2002-03-04 05:06:07' run/lock run
+        cd ../home; mkdir -p nest/dir; mount -t tmpfs nest nest; echo home >f
+        cd ../other; mkdir sub; echo sub >sub/f; echo other >f
+        mkdir /run/s/part; mount --bind /run/s/other/sub /run/s/part";
+    const ROOT: &str = "/ tmpfs root live /run/s/root";
+
+    #[test]
+    fn the_whole_way() {
+        boxed("the_whole_way", || {
+            sh(FILE_SYSTEMS);
+            // A name that only begins as the tree's.
+            sh("mkdir /run/t2; mount -t tmpfs t2 /run/t2");
+            holt("mount -t tmpfs one $at; mount -t tmpfs two $at");
+            let plan = [
+                ROOT,
+                "/home tmpfs home live /run/s/home",
+                "/home/nest tmpfs n nested /run/s/part /sub",
+                "/run/be/a tmpfs h hint ro",
+                "/two tmpfs home live /run/s/home",
+                "/var/x/y tmpfs u unmounted - bko-holt ro-mount -x hinted /mnt",
+                "/run/be/b tmpfs home live /run/s/home",
+                "/view tmpfs v snapshot /run/s/part /sub",
+                "/zfs tmpfs z snapshot-lost /run/s/other /",
+                "/var/x/z tmpfs l view /run/s/part /sub",
+                "/void/n tmpfs m nested-live /run/s/other /",
+            ];
+            let (t, said) = told(&plan);
+            let want = "tree: / (tmpfs root) bound from /run/s/root
+tree: /home (tmpfs home) bound from /run/s/home
+tree: /home/nest: 1 entry the file system above has in its own /home/nest, under the mount the running system has there too, isn't in the backup
+tree: /home/nest (tmpfs n) bound from its snapshot (/sub), a nested subvolume's
+tree: /run/be/a (tmpfs h) mounted read-only as the dump's hint says
+tree: /two: 2 entries the file system above has in its own /two, under the mount the running system has there too, aren't in the backup
+tree: /two (tmpfs home) bound from /run/s/home
+tree: /var/x/y (tmpfs u) mounted read-only (nothing mounts it)
+tree: /run/be/b (tmpfs home) bound from /run/s/home
+tree: /view (tmpfs v) bound from its snapshot (/sub)
+tree: /zfs (tmpfs z) bound from its snapshot (other)
+tree: /var/x/z (tmpfs l) bound from its live subvolume (/sub)
+tree: /void/n (tmpfs m) bound from the live subvolume (/), a nested subvolume's
+tree: /run staged (a tmpfs with its metadata and the 3 directories it holds on its source: a, lock, a/b, for the mount points the running system has under it)
+tree: /var staged (a tmpfs with its metadata and the directory it holds on its source: log, for the mount points the running system has under it)
+tree: /void staged (a tmpfs with its metadata, for the mount points the running system has under it)
+";
+            assert_eq!(said, want);
+            let mut t = t.unwrap();
+            assert_eq!((t.dir.as_path(), t.built.len()), (Path::new(T), plan.len()));
+            assert_eq!(t.staged, ["/run", "/var", "/void"]);
+            for (b, line) in t.built.iter().zip(plan) {
+                let start = format!("{} {} {} {}", b.path, b.fstype, b.source, b.how);
+                assert!(line.starts_with(&start), "{start}: {line}");
+            }
+
+            // Each mount, in order, and what it is of; none from below a source.
+            let of = |m: &Mount| format!("{}={}:{}", &m.target[T.len()..], m.source, m.root);
+            let all: Vec<String> = mounts(T).iter().map(of).collect();
+            let want = "=root:/ /home=home:/ /home/nest=other:/sub /run=bko-backup-stage:/ \
+                /run/be/a=hinted:/ /two=home:/ /var=bko-backup-stage:/ /var/x/y=two:/ \
+                /run/be/b=home:/ /view=other:/sub /zfs=other:/ /var/x/z=other:/sub \
+                /void=bko-backup-stage:/ /void/n=other:/";
+            assert_eq!(all.join(" "), want);
+            let table = crate::ns::read_lossy("/proc/thread-self/mountinfo").unwrap();
+            let tree = |l: &&str| l.contains(" /run/t ") || l.contains(" /run/t/");
+            for line in table.lines().filter(tree) {
+                let good = line.contains(" ro,nosuid,nodev,noexec,") && !line.contains("shared:");
+                let sized = line.contains("size=1024k") == line.contains("bko-backup-stage");
+                assert!(good && sized, "{line}");
+            }
+            // The stages: the source's metadata, and nothing made in the source,
+            // which can still be written itself.
+            for at in ["run", "run/a", "run/a/b", "run/lock", "var", "void"] {
+                let [stage, source] = [T, "/run/s/root"].map(|top| meta(&format!("{top}/{at}")));
+                assert_eq!(stage, source, "{at}");
+            }
+            assert_eq!(meta("/run/t/run/be").0, 0o40_755);
+            assert!(fs::create_dir("/run/t/var/new").is_err());
+            assert!(!Path::new("/run/s/root/run/be").exists());
+            fs::write("/run/s/home/new", "").unwrap();
+            // Files of each; the command's words, and its mount made read-only.
+            let read = |f: PathBuf| fs::read_to_string(f).unwrap();
+            assert_eq!(read("/run/log".into()), "ro-mount -x hinted /run/h/5\n");
+            let files = ["run/be/b/f", "home/nest/f", "zfs/f"].map(|f| read(t.dir.join(f)));
+            assert_eq!(files.concat(), "home\nsub\nother\n");
+            let options = &mounts("/run/h/5")[1].options;
+            assert!(has_opt(options, "ro"), "{options}");
+            assert_eq!(meta(H).0, 0o40_700);
+
+            assert_eq!((t.release(), left()), (vec![], vec![]));
+            assert!(t.stages.is_empty());
+            // Once only: what is mounted there later is another's.
+            sh("mkdir /run/t; mount -t tmpfs t /run/t");
+            assert_eq!(t.release(), [""; 0]);
+            drop(t);
+            assert_eq!(mounts(T).len(), 1);
+            // What the folder itself has isn't in the file system above.
+            sh("umount /run/t; mkdir /run/t/x");
+            let (t, again) = told(&plan);
+            assert_eq!(again, said);
+            drop(t);
+            assert_eq!((left(), mounts(T).len()), (vec![T.into()], 0));
+            assert_eq!(mounts("/run/t2").len(), 1);
+        });
+    }
+
+    /// Each entry that comes after /, and the error (`*`: it goes on in the
+    /// system's words).  `bko-holt rm` removes the box's bko-holt.
+    const REFUSED: &str = "
+/link tmpfs home live /run/s/home => Refused tree_link: /link is a symbolic link on the way to /link in the tree: refused, as a link could lead a mount elsewhere
+/link/x tmpfs home live /run/s/home => Refused tree_link: /link is a symbolic link on the way to /link/x in the tree: refused, as a link could lead a mount elsewhere
+/deep/er/f tmpfs home live /run/s/home => Refused tree_link: /deep/er/f isn't a directory, on the way to /deep/er/f in the tree
+/LONG tmpfs home live /run/s/home => Failed tree: /LONG: File name too long (os error 36)
+/var/x/LONG tmpfs home live /run/s/home => Failed tree: /var/x/LONG: File name too long (os error 36)
+/none tmpfs home live /run/s/home => Refused tree_stage: /none isn't in the tree, and /, where it would go, holds more than empty directories on its own file system (under what the running system mounts there: //file isn't a directory): the tree can't place it
+/deep/x tmpfs home live /run/s/home => Refused tree_stage: /deep/x isn't in the tree, and /deep, where it would go, holds more than empty directories on its own file system (under what the running system mounts there: /deep/er/f isn't a directory): the tree can't place it
+/opt tmpfs h hint ro => Refused tree_hidden: /opt (tmpfs h): the running system doesn't mount it, and the file system above has 1 entry in its own /opt, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)
+/two tmpfs u unmounted ro => Refused tree_hidden: /two (tmpfs u): the running system doesn't mount it, and the file system above has 2 entries in its own /two, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)
+/two tmpfs z snapshot-lost /run/s/other / => Refused tree_hidden: /two (tmpfs z): the running system doesn't mount it, and the file system above has 2 entries in its own /two, which the running system shows: mounted there for the backup, it would leave them out (move them, or mount it where the system does)
+/home tmpfs x live /run/s => Failed tree: /home (tmpfs x): nothing is mounted at /run/s now
+/home tmpfs other live /run/s/part => Refused tree_partial: /home (tmpfs other): /run/s/part shows /sub of it, not its root, so the backup would take that directory for the whole file system: mount its root there
+/home tmpfs v snapshot /run/s/part /old => Failed tree: /home: /run/s/part is a tmpfs mount of /sub now, not the tmpfs view of /old the run made
+/home tmpfs x hint mode=x => Failed tree: /home: `mount -t tmpfs -o mode=x -- hinted /run/h/1` exited *
+/home tmpfs x hint - bko-holt ro-mount /mnt => Failed tree: /home: `/run/holt ro-mount /run/h/1` exited 3: no key
+/home tmpfs x hint - bko-holt rm a /mnt => Failed tree: /home: `/run/holt rm a /run/h/1` mounted nothing at /run/h/1
+/home tmpfs x hint - bko-holt x /mnt => Failed tree: /home: /run/holt: /run/holt couldn't be started: No such file or directory (os error 2)";
+
+    #[test]
+    fn refusals() {
+        boxed("refusals", || {
+            const BOUND: &str = "tree: / (tmpfs root) bound from /run/s/root\n";
+            sh(FILE_SYSTEMS);
+            holt("[ $1 != rm ] || exec rm $0; mount -t tmpfs one $at; echo 'no key' >&2; exit 3");
+            for (case, want) in cases(REFUSED) {
+                let [line, want] = [case, want].map(|t| t.replace("LONG", &"x".repeat(256)));
+                let mut got = told(&[ROOT, &line]).1.replacen(BOUND, "", 1);
+                if let Some(start) = want.strip_suffix('*') {
+                    got.replace_range(start.len().min(got.len()).., "*");
+                }
+                assert_eq!((got, left()), (want, vec![]), "{case}");
+            }
+            for plan in [&[][..], &["/home tmpfs home live /run/s/home"]] {
+                let want = "Failed tree: the tree's first entry isn't /";
+                assert_eq!((told(plan).1, left()), (want.into(), vec![]), "{plan:?}");
+            }
+            // A stage that can't be finished: one of its directories goes away.
+            let plan = [ROOT, "/run/be tmpfs home live /run/s/home"];
+            let mut spoil = |_: &str| drop(fs::remove_dir("/run/t/run/lock"));
+            let end = error(&build(Path::new(T), &plan, &mut spoil));
+            let want = "Failed tree: /run/lock: its own metadata can't be put on its stage";
+            assert!(end.starts_with(want), "{end}");
+            assert_eq!(left(), Vec::<PathBuf>::new());
+            // Another's mount at the tree: refused, but taken away (an old
+            // fault); one below it stays, as nothing is mounted at the tree.
+            for (at, left) in [(T, 0), ("/run/t/x", 1)] {
+                sh(&format!("mkdir -p {at}; mount -t tmpfs t {at}"));
+                assert_eq!(told(&[ROOT]).1, "Failed tree: /run/t is mounted already");
+                assert_eq!(mounts(T).len(), left, "{at}");
+            }
+            let odd = Path::new(OsStr::from_bytes(b"/run/\xe9"));
+            let got = error(&build(odd, &[], &mut |_| ()));
+            let want = "Failed tree: /run/\u{fffd} isn't UTF-8";
+            assert_eq!((&*got, odd.exists()), (want, false));
+        });
+    }
+
+    fn empty(dir: &str) -> Tree {
+        Tree {
+            dir: dir.into(),
+            built: vec![],
+            staged: vec![],
+            hints: vec![],
+            stages: vec![],
+            released: false,
+        }
+    }
+
+    /// The tree, and the mount that `bind` is told of: its target, device and
+    /// root (that of /run/s/home is ID, `/`).
+    const BINDS: &str = "
+/run/t /run/s/home ID / =>
+/run/t /run/s/home ID /x => /run/t: the bind is of home (device ID, root /, ro,nosuid,nodev,noexec,relatime), not of home (device ID, root /x)
+/run/t /run/s/home 0:x / => /run/t: the bind is of home (device ID, root /, ro,nosuid,nodev,noexec,relatime), not of home (device 0:x, root /)
+/run/t /run/none ID / => /run/none isn't there
+/run/./t /run/s/home ID / => /run/./t: no mount there after its bind";
+
+    /// What a whole run meets only in a race.
+    #[test]
+    fn a_bind_of_another_mount() {
+        boxed("a_bind_of_another_mount", || {
+            sh(FILE_SYSTEMS);
+            let home = mounts("/run/s/home").remove(0);
+            for (case, want) in cases(BINDS) {
+                sh("mkdir -p /run/t");
+                let [case, want] = [case, want].map(|t| t.replace("ID", &home.devno));
+                let w: Vec<&str> = case.split(' ').collect();
+                let mut src = home.clone();
+                (src.target, src.devno, src.root) = (w[1].into(), w[2].into(), w[3].into());
+                let got = error(&empty(w[0]).bind(&entry(ROOT), &src, w[0]));
+                assert_eq!(got.trim_start_matches("Failed tree: "), want, "{case}");
+            }
+        });
+    }
+
+    /// A stage at PATH with its root at ROOT, its metadata and its directories'
+    /// (owner, an attribute); what is said, `|` for a new line.  The box has no
+    /// owner 5, no tmpfs takes the attributes, and /run/v/x isn't a mount's root.
+    const STAGES: &str = "
+/ /run/v 0,btrfs.x 0,btrfs.x => tree: /sub/in staged: WARNED|tree: /sub staged: WARNED|tree: / staged: WARNED|tree: / staged (a tmpfs with its metadata and the 2 directories it holds on its source: sub, sub/in, for the mount points the running system has under it)|
+/v /run/v 5,bad.x 0,btrfs.x => tree: /v/sub/in staged: WARNED|tree: /v/sub staged: WARNED|Failed tree: /v: CANNOT
+/v /run/v 0,btrfs.x 5,bad.x => Failed tree: /v/sub/in: CANNOT
+/v /run/v/x 0,btrfs.x 0,btrfs.x => tree: /v/sub/in staged: WARNED|tree: /v/sub staged: WARNED|tree: /v staged: WARNED|Failed tree: /v: its stage can't be made read-only: Invalid argument (os error 22)";
+
+    #[test]
+    fn metadata_of_a_stage() {
+        const WARNED: &str = "xattr btrfs.x: the target's file system doesn't take btrfs's properties (Operation not supported (os error 95)), so it isn't set";
+        const CANNOT: &str = "its own metadata can't be put on its stage in the tree: owner 5:0: Invalid argument (os error 22); xattr bad.x: Operation not supported (os error 95)";
+        boxed("metadata_of_a_stage", || {
+            for (case, want) in cases(STAGES) {
+                sh("mkdir -p /run/v; mount -t tmpfs t /run/v; cd /run/v; mkdir -p sub/in x/sub/in");
+                // With the attributes that are there already: a security label stays.
+                let there = crate::rootmeta::root_meta(Path::new("/run/v")).unwrap();
+                let snapshot_root = |owner_xattr: &str| {
+                    let (uid, name) = owner_xattr.split_once(',').unwrap();
+                    let xattrs = format!(r#""xattrs":[{{"name":"{name}","hex":"78"}},"#);
+                    let text = there.compact().replace(r#""xattrs":["#, &xattrs);
+                    let text = text.replace(r#""uid":0"#, &format!(r#""uid":{uid}"#));
+                    bko_holt::json::parse(&text.replace(",]", "]")).unwrap()
+                };
+                let w: Vec<&str> = case.split(' ').collect();
+                let dirs = ["sub", "sub/in"].map(|d| (d.into(), snapshot_root(w[3])));
+                let mut t = empty("/run/none");
+                t.stages.push(Staged {
+                    path: w[0].into(),
+                    root: hold(w[1], O_DIRECTORY).unwrap().unwrap(),
+                    meta: snapshot_root(w[2]),
+                    dirs: dirs.into(),
+                });
+                let mut said = String::new();
+                let end = t.finish_stages(&mut |l| said = format!("{said}{l}\n"));
+                let want = want.replace("WARNED", WARNED).replace("CANNOT", CANNOT);
+                assert_eq!(said + &error(&end), want.replace('|', "\n"), "{case}");
+            }
+        });
+    }
+
+    /// An umount that fails is said, once, and the rest goes on; the last hint
+    /// goes first, with all that is mounted on its folder.
+    #[test]
+    fn what_release_leaves() {
+        boxed("what_release_leaves", || {
+            sh("cd /run; mkdir -p u/x h1/x h10 a c/b s/b; mount -t tmpfs t u/x; mount -t tmpfs t h1/x
+                mount -t tmpfs t h10; mount --bind s a; mount -t tmpfs t a/b; mount -t tmpfs t a/b");
+            let mut t = empty("/run/u");
+            let hints = ["/run/a", "/run/a/b", "/run/c/b", "/run/h1"];
+            t.hints.extend(hints.map(PathBuf::from));
+            let stuck = |p: &str| format!("{p}: Invalid argument (os error 22)");
+            assert_eq!(t.release(), [stuck("/run/u"), stuck("/run/h1")]);
+            for gone in ["/run/a", "/run/s/b", "/run/c/b"] {
+                assert!(!Path::new(gone).exists(), "{gone}");
+            }
+            sh("umount /run/h1/x");
+            assert_eq!(empty("/run/h1").release(), [""; 0]);
+        });
+    }
+
+    /// A folder's mode once `make_dir_700` was asked for it.
+    const FOLDERS: &str = "
+/run/there 755 =>
+/run/new/er 700 =>
+/run/new 700 =>
+/run/link 777 => Failed tree: /run/link isn't a directory
+/run/file 644 => Failed tree: can't make /run/file: File exists (os error 17)";
+
+    /// What is done in a folder of 256; what is wrong with it then.
+    const FOLDERS_REFUSED: &str = r#"
+mkdir c => /k holds more than 256 directories
+rm -r b/*; touch a/x/w/f => /k/a/x/w/f isn't a directory
+mkdir a/$(printf '\351') => /k/a/: "\xE9" isn't UTF-8"#;
+
+    #[test]
+    fn folders() {
+        boxed("folders", || {
+            sh("cd /run; mkdir -m 755 there; ln -s there link; echo >file");
+            for (case, want) in cases(FOLDERS) {
+                let (at, mode) = case.split_once(' ').unwrap();
+                assert_eq!(error(&make_dir_700(Path::new(at))), want);
+                assert_eq!(format!("{:o}", meta(at).0 & 0o7777), mode, "{at}");
+            }
+            // The most directories a stage may hold, then one more; then others.
+            sh("mkdir /run/k; cd /run/k; mkdir -p b/y a/x/w a/v; mkdir b/$(seq -s ' b/' 250)");
+            let names = || {
+                let k = hold("/run/k", O_DIRECTORY).unwrap().unwrap();
+                let all = skeleton(&k, "/k")?;
+                Ok::<Vec<String>, String>(all.into_iter().map(|(r, _)| r).collect())
+            };
+            let all = names().unwrap();
+            assert_eq!((all.len(), STAGE_DIRS_MAX), (256, 256));
+            assert_eq!(all[..6], ["a", "b", "a/v", "a/x", "a/x/w", "b/1"]);
+            for (case, want) in cases(FOLDERS_REFUSED) {
+                sh(&format!("cd /run/k; {case}"));
+                assert_eq!(names().unwrap_err(), want);
+            }
+        });
+    }
+
+    /// An entry; what is mounted at /at: its root, type, source and options;
+    /// the error.  An entry whose source is `@` has the subvolume `/@/`.
+    const SOURCES: &str = "
+/p ext4 dev live /at | / ext4 dev rw =>
+/p ext4 dev live /at | / xfs dev rw => Failed tree: /p: /at is a xfs mount now, not the dump's ext4
+/p ext4 dev live /at | / ext4 new rw => Failed tree: /p: /at is mounted from new now, not the dump's dev
+/p ext4 dev live /at | /d ext4 new rw => Failed tree: /p: /at is mounted from new now, not the dump's dev
+/p ext4 dev live /at | /d ext4 dev rw => PARTIAL
+/p ext4 dev hint ro | / ext4 new rw =>
+/p ext4 dev hint ro | / xfs dev rw => Failed tree: /p: /at is a xfs mount now, not the dump's ext4
+/p zfs dev unmounted ro | /d zfs new rw => PARTIAL
+/p btrfs @ live /at | /@ btrfs @ rw,subvol=/@ =>
+/p btrfs @ live /at | / btrfs @ rw =>
+/p btrfs @ live /at | /@/d btrfs @ rw,subvol=/@ => PARTIAL
+/p btrfs @ live /at | /home btrfs @ rw,subvol=/home => PARTIAL
+/p btrfs dev live /at | /home btrfs dev rw,subvol=/home =>
+/p btrfs dev snapshot /v /s | /s btrfs new rw,subvol=/x =>
+/p btrfs dev nested /v /s | / btrfs dev rw => Failed tree: /p: /v is a btrfs mount of / now, not the btrfs view of /s the run made
+/p zfs dev snapshot-lost /v / | / xfs dev rw => Failed tree: /p: /v is a xfs mount of / now, not the zfs view of / the run made";
+
+    #[test]
+    fn sources() {
+        const PARTIAL: &str = "Refused tree_partial: /p (FS): /at shows ROOT of it, not its root, so the backup would take that directory for the whole file system: mount its root there";
+        for (case, want) in cases(SOURCES) {
+            let (line, mount) = case.split_once(" | ").unwrap();
+            let (root, mount) = mount.split_once(' ').unwrap();
+            let table = parse_mountinfo(&format!("9 1 0:9 {root} /at ro - {mount}"));
+            let mut e = entry(line);
+            // Slashes at its ends don't count.
+            e.subvol = (e.source == "@").then(|| "/@/".into());
+            let how = line.split(' ').nth(3).unwrap();
+            let fs = format!("{} {}", e.fstype, e.source);
+            let partial = PARTIAL.replace("FS", &fs).replace("ROOT", root);
+            let want = want.replace("PARTIAL", &partial);
+            assert_eq!(error(&check_source(&e, &table[0], how)), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn small_parts() {
+        // (Whole options: ext4's `errors=remount-ro` isn't `ro`.)
+        assert!(has_opt("x,ro", "ro") && !has_opt("rw,errors=remount-ro", "ro"));
+        let o = Options::new(PathBuf::from("/b/holt").into());
+        let paths = [&o.tree, &o.hint_dir, o.holt.name()].map(|p| p.to_str().unwrap());
+        assert_eq!(paths, [TREE_DIR, HINT_DIR, "/b/holt"]);
+        assert_eq!(HINT_TIMEOUT.as_secs(), 600);
+    }
+}

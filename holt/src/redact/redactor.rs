@@ -9,6 +9,7 @@ use super::scrub::{
 use super::spans::{hex_bytes, is_hex};
 use super::tables::{is_b64_key, is_hex_blob_key};
 use super::{Edge, Entry, Kind, Sub, kind_key};
+use crate::bytes::{base64, hex, unbase64};
 use crate::load::plan::text_repo_redacted;
 
 /// Rewrites JSON and text with the pseudonyms that a `Sealer` chose for what a
@@ -221,178 +222,176 @@ fn replace_words(s: &str, from: &str, to: &str) -> String {
 }
 
 impl Redactor {
-    /// A redacted copy of a dump (or any JSON).  A dump's `os` section
-    /// (os-release) stays as it is, but for the kernel's (`os`): it
+    /// A redacted copy of a dump (or any JSON). A dump's `os` section
+    /// (os-release) stays as it is, but for the kernel's strings (`os`): it
     /// identifies no one, and `load` checks it.
     #[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
     pub fn value(&self, v: &Value) -> Value {
-        match v {
-            Value::Obj(kv) => Value::Obj(
-                kv.iter()
-                    .map(|(k, x)| {
-                        (
-                            self.key(k),
-                            if k == "os" {
-                                os(x, |s| self.text(s))
-                            } else {
-                                self.val(x, k)
-                            },
-                        )
-                    })
-                    .collect(),
-            ),
-            _ => self.val(v, ""),
-        }
+        // autorewritten
+        let Value::Obj(sections) = v else {
+            return self.val(v, "");
+        };
+        let section = |k: &str, x: &Value| {
+            if k == "os" {
+                os(x, |s| self.text(s))
+            } else {
+                self.val(x, k)
+            }
+        };
+        object(sections, |k| self.key(k), section)
     }
 
     /// `value` undone: for checking that nothing but identifiers changed.
     pub fn unredact_value(&self, v: &Value) -> Value {
-        match v {
-            Value::Obj(kv) => Value::Obj(
-                kv.iter()
-                    .map(|(k, x)| {
-                        (
-                            self.unredact(k),
-                            if k == "os" {
-                                os(x, |s| self.unredact(s))
-                            } else {
-                                self.unval(x, k)
-                            },
-                        )
-                    })
-                    .collect(),
-            ),
-            _ => self.unval(v, ""),
-        }
-    }
-
-    fn unval(&self, v: &Value, key: &str) -> Value {
-        match v {
-            Value::Str(s) if is_hex_blob_key(key) && s.len() % 2 == 0 && s.bytes().all(is_hex) => {
-                let upper = s.bytes().any(|c| c.is_ascii_uppercase());
-                let out =
-                    crate::bytes::hex(&self.unbytes(&hex_bytes(&s.to_ascii_lowercase()), true));
-                Value::Str(if upper { out.to_ascii_uppercase() } else { out })
+        // autorewritten
+        let Value::Obj(sections) = v else {
+            return self.unval(v, "");
+        };
+        let section = |k: &str, x: &Value| {
+            if k == "os" {
+                os(x, |s| self.unredact(s))
+            } else {
+                self.unval(x, k)
             }
-            Value::Str(s) if is_b64_key(key) => match crate::bytes::unbase64(s) {
-                Some(b) if crate::bytes::base64(&b) == *s => {
-                    Value::Str(crate::bytes::base64(&self.unbytes(&b, false)))
-                }
-                _ => Value::Str(s.clone()),
-            },
-            Value::Str(s) => Value::Str(self.unredact(s)),
-            Value::UInt(n) => Value::UInt(
-                self.nums
-                    .iter()
-                    .find(|(_, p)| p == n)
-                    .map_or(*n, |(o, _)| *o),
-            ),
-            Value::Int(n) if *n > 0 => Value::Int(
-                self.nums
-                    .iter()
-                    .find(|(_, p)| *p == *n as u64)
-                    .map_or(*n, |(o, _)| *o as i64),
-            ),
-            Value::Arr(a) => Value::Arr(a.iter().map(|x| self.unval(x, key)).collect()),
-            Value::Obj(kv) => Value::Obj(
-                kv.iter()
-                    .map(|(k, x)| (self.unredact(k), self.unval(x, k)))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
+        };
+        object(sections, |k| self.unredact(k), section)
     }
 
+    /// `v`, which stands under `key`, redacted; an array's items stand under
+    /// the array's key.
     fn val(&self, v: &Value, key: &str) -> Value {
+        // autorewritten
         match v {
-            Value::Str(s) if is_hex_blob_key(key) && s.len() % 2 == 0 && s.bytes().all(is_hex) => {
-                let upper = s.bytes().any(|c| c.is_ascii_uppercase());
-                let out = crate::bytes::hex(&self.bytes(&hex_bytes(&s.to_ascii_lowercase()), true));
-                Value::Str(if upper { out.to_ascii_uppercase() } else { out })
-            }
-            Value::Str(s) if is_b64_key(key) => match crate::bytes::unbase64(s) {
-                Some(b) if crate::bytes::base64(&b) == *s => {
-                    Value::Str(crate::bytes::base64(&self.bytes(&b, false)))
-                }
-                _ => Value::Str(s.clone()),
-            },
-            // A string that is a password= item (boot.lilo's options): its
-            // value is the rest of it, spaces and all.
-            Value::Str(s) => self.str_val(s, key, Values::Whole),
+            // `Whole`: where a string is a password= item (boot.lilo's
+            // options), its value is the rest of it, spaces and all.
+            Value::Str(s) => Value::Str(
+                map_blob(s, key, |b, short| self.bytes(b, short))
+                    .unwrap_or_else(|| self.str_val(s, key, Values::Whole)),
+            ),
             Value::UInt(n) => Value::UInt(self.num(*n)),
-            Value::Int(n) if *n > 0 => Value::Int(self.num(*n as u64) as i64),
-            Value::Arr(a) => Value::Arr(a.iter().map(|x| self.val(x, key)).collect()),
-            Value::Obj(kv) => {
-                // A mount (fstab's line, mountinfo's): a network one's
-                // options are left out whole, another's are scrubbed as
-                // mount options (audit r2bugreport-3).
-                let mount = mount_entry(kv);
-                Value::Obj(
-                    kv.iter()
-                        .map(|(k, x)| {
-                            let v = match (mount, x) {
-                                (Some(net), Value::Str(s))
-                                    if MOUNT_OPTION_KEYS.contains(&k.as_str()) =>
-                                {
-                                    if net {
-                                        Value::Str(MOUNT_OPTIONS_MARK.to_string())
-                                    } else {
-                                        self.str_val(s, k, Values::MountOptions)
-                                    }
-                                }
-                                // A member named by a key: "password": "...".
-                                (_, Value::Str(s)) if is_secret_key(k) && !s.is_empty() => {
-                                    Value::Str(PASSWORD_MARK.to_string())
-                                }
-                                _ => self.val(x, k),
-                            };
-                            (self.key(k), v)
-                        })
-                        .collect(),
-                )
+            Value::Int(n) if *n > 0 => Value::Int(self.num(n.cast_unsigned()).cast_signed()),
+            Value::Arr(items) => Value::Arr(items.iter().map(|x| self.val(x, key)).collect()),
+            Value::Obj(members) => {
+                let network_mount = mount_entry(members);
+                let member = |k: &str, x: &Value| self.member(x, k, network_mount);
+                object(members, |k| self.key(k), member)
             }
-            other => other.clone(),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => v.clone(),
         }
     }
 
-    /// A string under KEY: its whole-value pseudonym, else the text
-    /// redacted, a password's value ended as MODE says.
-    fn str_val(&self, s: &str, key: &str, mode: Values) -> Value {
-        match self
-            .whole
-            .get(s)
-            .and_then(|ts| ts.iter().find(|(k, _)| kind_key(*k, key)))
-        {
-            Some((_, t)) => Value::Str(t.clone()),
-            None => Value::Str(self.text_as(s, false, mode)),
+    /// `val` undone. What was hidden, a password or a mount's options, stays
+    /// hidden.
+    fn unval(&self, v: &Value, key: &str) -> Value {
+        // autorewritten
+        match v {
+            Value::Str(s) => Value::Str(
+                map_blob(s, key, |b, short| self.unbytes(b, short))
+                    .unwrap_or_else(|| self.unredact(s)),
+            ),
+            Value::UInt(n) => Value::UInt(self.unnum(*n)),
+            Value::Int(n) if *n > 0 => Value::Int(self.unnum(n.cast_unsigned()).cast_signed()),
+            Value::Arr(items) => Value::Arr(items.iter().map(|x| self.unval(x, key)).collect()),
+            Value::Obj(members) => object(members, |k| self.unredact(k), |k, x| self.unval(x, k)),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) => v.clone(),
         }
     }
 
+    /// `val` of an object's member. In a mount (fstab's line, mountinfo's;
+    /// `network_mount` is the object's `mount_entry`) a network one's options
+    /// are left out whole, another's are scrubbed as mount options (audit
+    /// r2bugreport-3).
+    fn member(&self, v: &Value, key: &str, network_mount: Option<bool>) -> Value {
+        // autorewritten
+        let Value::Str(s) = v else {
+            return self.val(v, key);
+        };
+        match network_mount {
+            Some(network) if MOUNT_OPTION_KEYS.contains(&key) => Value::Str(if network {
+                MOUNT_OPTIONS_MARK.to_string()
+            } else {
+                self.str_val(s, key, Values::MountOptions)
+            }),
+            // A secret that its key names: "password": "...".
+            _ if is_secret_key(key) && !s.is_empty() => Value::Str(PASSWORD_MARK.to_string()),
+            _ => self.val(v, key),
+        }
+    }
+
+    /// The string `s` under `key`: its pseudonym as a whole value if it has one
+    /// there, else its text redacted, a password's value ended as `mode` says.
+    fn str_val(&self, s: &str, key: &str, mode: Values) -> String {
+        let mut names = self.whole.get(s).into_iter().flatten();
+        match names.find(|(kind, _)| kind_key(*kind, key)) {
+            Some((_, to)) => to.clone(),
+            None => self.text_as(s, false, mode),
+        }
+    }
+
+    /// The pseudonym of the number `n`, or `n` if it has none. One that fits an
+    /// `Int` never gets a pseudonym that doesn't.
     fn num(&self, n: u64) -> u64 {
-        self.nums
-            .iter()
-            .find(|(a, _)| *a == n)
-            .map(|(_, p)| *p)
-            .filter(|p| *p <= i64::MAX as u64 || n > i64::MAX as u64)
-            .unwrap_or(n)
+        let fits_int = |n: u64| i64::try_from(n).is_ok();
+        match self.nums.iter().find(|(from, _)| *from == n) {
+            Some((_, to)) if fits_int(*to) || !fits_int(n) => *to,
+            _ => n,
+        }
+    }
+
+    /// `num` undone.
+    fn unnum(&self, n: u64) -> u64 {
+        let known = self.nums.iter().find(|(_, to)| *to == n);
+        known.map_or(n, |(from, _)| *from)
     }
 }
 
-/// V, a dump's `os` section, with F of its kernel's release and version:
-/// one built by hand names the machine and the user that built it
+/// An object made of `members`: each key as `key` changes it, each value as
+/// `value` does, which also gets the key as it was.
+fn object(
+    members: &[(String, Value)],
+    key: impl Fn(&str) -> String,
+    value: impl Fn(&str, &Value) -> Value,
+) -> Value {
+    let changed = members.iter().map(|(k, x)| (key(k), value(k, x)));
+    Value::Obj(changed.collect())
+}
+
+/// `section`, a dump's `os`, with `change` made to its kernel's release and
+/// version: a kernel built by hand names the machine and the user that built it
 /// (`root@myhost:/usr/obj/...`).
-fn os(v: &Value, f: impl Fn(&str) -> String) -> Value {
-    let Value::Obj(kv) = v else { return v.clone() };
-    Value::Obj(
-        kv.iter()
-            .map(|(k, x)| match x {
-                Value::Str(s) if k == "kernel_version" || k == "kernel_release" => {
-                    (k.clone(), Value::Str(f(s)))
-                }
-                _ => (k.clone(), x.clone()),
-            })
-            .collect(),
-    )
+fn os(section: &Value, change: impl Fn(&str) -> String) -> Value {
+    let Value::Obj(members) = section else {
+        return section.clone();
+    };
+    object(members, str::to_string, |k, x| match x {
+        Value::Str(s) if k == "kernel_version" || k == "kernel_release" => Value::Str(change(s)),
+        _ => x.clone(),
+    })
+}
+
+/// The string `s` under `key` with `change` made to the bytes it stands for.
+/// `change` is also told whether the short patterns count: in hex (EFI load
+/// options), not in base64. None if `s` is to be taken as text: `key` isn't a
+/// blob's, or `s` isn't hex though the key says so.
+fn map_blob(s: &str, key: &str, change: impl Fn(&[u8], bool) -> Vec<u8>) -> Option<String> {
+    // autorewritten
+    if is_hex_blob_key(key) && s.len() % 2 == 0 && s.bytes().all(is_hex) {
+        let digits = hex(&change(&hex_bytes(s), true));
+        // (One capital letter makes them all so.)
+        let upper = s.bytes().any(|c| c.is_ascii_uppercase());
+        return Some(if upper {
+            digits.to_ascii_uppercase()
+        } else {
+            digits
+        });
+    }
+    if is_b64_key(key) {
+        // One that `base64` wouldn't write so (wrapped, damaged) stays as it
+        // is: changed, it wouldn't map back to the same text.
+        let bytes = unbase64(s).filter(|b| base64(b) == s);
+        return Some(bytes.map_or_else(|| s.to_string(), |b| base64(&change(&b, false))));
+    }
+    None
 }
 
 impl Redactor {

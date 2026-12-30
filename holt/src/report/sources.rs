@@ -84,75 +84,76 @@ impl MountHint {
 
 /// `storage.backup_sources`: the filesystems a whole-system backup reads,
 /// laid out as fstab mounts them, one per path, sorted by path (parents
-/// first).  Aliases (`mounts::alias_of`) are left out: their files are in the
-/// mount they're a directory of.  MOUNTS are without those that another hides,
-/// whose files aren't what is read there (`crate::covered::is_source`).
-/// On an ostree system each mount takes the
-/// mount point of the fstab entry it is, matched by (device, subvol=) since
-/// the targets differ (fstab's `/` is the running /sysroot, `/home` is
-/// /var/home), so the tree is the one `load` mounts from fstab
-/// (docs/design/bazzite.md, "One tree convention").  Elsewhere the path is
-/// the mount's own target.  When two mounts share a path, the later one
-/// (the one on top) wins.  `fstab` is each entry with the device it
-/// resolves to.
+/// first).
+///
+/// MOUNTS are without those that another hides, whose files aren't what is
+/// read there (`crate::covered::is_source`).  Aliases (`mounts::alias_of`) are
+/// left out here: their files are in the mount they're a directory of.  When
+/// two mounts share a path, the later one (the one on top) wins.
+///
+/// The path is the mount's own target, but on an ostree system the mount point
+/// of the fstab entry that the mount is, if there is one: the two differ there
+/// (fstab's `/` is the running /sysroot, `/home` is /var/home), and `load`
+/// mounts the tree from fstab (docs/design/bazzite.md, "One tree convention").
+///
+/// DEVICE gives the device a mount is on; FSTAB is each entry with the device
+/// it resolves to.
 pub fn backup_sources(
     mounts: &[&Mount],
     device: &dyn Fn(&Mount) -> Option<String>,
     fstab: &[(&mounts::FstabEntry, Option<String>)],
     ostree: bool,
 ) -> Vec<BackupSource> {
-    let norm = |s: &str| s.trim_matches('/').to_string();
-    let mut out: BTreeMap<String, BackupSource> = BTreeMap::new();
+    // autorewritten
+    let mut by_path = BTreeMap::new();
     for m in mounts {
         if mounts::alias_of(m, mounts).is_some() {
             continue;
         }
-        let dev = device(m);
-        let subvol = (m.fstype == "btrfs").then(|| m.btrfs_subvol()).flatten();
-        let path = if !ostree {
-            m.target.clone()
-        } else {
-            let found = fstab.iter().find(|(e, r)| {
-                if e.vfstype == "swap" || !e.file.starts_with('/') || dev.is_none() || *r != dev {
-                    return false;
-                }
-                if m.fstype != "btrfs" {
-                    return m.root == "/";
-                }
-                let opts = mounts::unescape(&e.options);
-                let opt = |k: &str| mounts::last_value(&opts, k);
-                match (opt("subvol="), opt("subvolid=")) {
-                    (Some(sv), _) => Some(norm(sv)) == subvol.as_deref().map(bare),
-                    (None, Some(id)) => m
-                        .super_options
-                        .split(',')
-                        .any(|o| o.strip_prefix("subvolid=") == Some(id)),
-                    // The default subvolume, the top level unless set.
-                    (None, None) => subvol.as_deref().map(norm).as_deref() == Some(""),
-                }
-            });
-            found.map_or_else(|| m.target.clone(), |(e, _)| e.file.clone())
+        let device = device(m);
+        // Only an ostree system's mounts take their entries' paths.
+        let entry = fstab.iter().find(|(e, resolved)| {
+            ostree && device.is_some() && *resolved == device && is_entry_of(e, m)
+        });
+        let path = without_end_slashes(entry.map_or(&m.target, |(e, _)| &e.file)).to_string();
+        let source = BackupSource {
+            path: path.clone(),
+            from: Some(m.target.clone()),
+            device,
+            fstype: m.fstype.clone(),
+            source: m.source.clone(),
+            subvol: (m.fstype == "btrfs").then(|| m.btrfs_subvol()).flatten(),
+            mount: None,
+            note: None,
         };
-        let path = if path.len() > 1 {
-            path.trim_end_matches('/').to_string()
-        } else {
-            path
-        };
-        out.insert(
-            path.clone(),
-            BackupSource {
-                path,
-                from: Some(m.target.clone()),
-                device: dev,
-                fstype: m.fstype.clone(),
-                source: m.source.clone(),
-                subvol,
-                mount: None,
-                note: None,
-            },
-        );
+        by_path.insert(path, source);
     }
-    out.into_values().collect()
+    by_path.into_values().collect()
+}
+
+/// Whether the fstab entry E, of the device that M is on, mounts what M shows
+/// of it: the same subvolume of a btrfs, the root of any other filesystem.
+fn is_entry_of(e: &mounts::FstabEntry, m: &Mount) -> bool {
+    // autorewritten
+    if e.vfstype == "swap" || !e.file.starts_with('/') {
+        return false;
+    }
+    if m.fstype != "btrfs" {
+        return m.root == "/";
+    }
+    let options = mounts::unescape(&e.options);
+    let mounted = m.btrfs_subvol();
+    // With both options in fstab, the name decides.
+    if let Some(name) = mounts::last_value(&options, "subvol=") {
+        mounted.is_some_and(|subvol| bare(&subvol) == name.trim_matches('/'))
+    } else if let Some(id) = mounts::last_value(&options, "subvolid=") {
+        m.super_options
+            .split(',')
+            .any(|o| o.strip_prefix("subvolid=") == Some(id))
+    } else {
+        // The default subvolume: the top level, unless one was set.
+        mounted.is_some_and(|subvol| subvol.trim_matches('/').is_empty())
+    }
 }
 
 /// The fstab entries `backup_sources` has no path for: each one a running
@@ -164,34 +165,39 @@ pub fn unmatched_fstab(
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
 ) -> Vec<String> {
-    let trim = |p: &str| {
-        if p.len() > 1 {
-            p.trim_end_matches('/').to_string()
-        } else {
-            p.to_string()
-        }
+    // autorewritten
+    let is_mounted_at_boot = |e: &mounts::FstabEntry| {
+        e.file.starts_with('/')
+            && e.vfstype != "swap"
+            && !mounts::PSEUDO.contains(&e.vfstype.as_str())
+            && !e
+                .options
+                .split(',')
+                .any(|o| matches!(o, "noauto" | "bind" | "rbind"))
+    };
+    let has_source = |e: &mounts::FstabEntry| {
+        let path = without_end_slashes(&e.file);
+        sources.iter().any(|s| s.path == path)
     };
     fstab
         .iter()
-        .filter(|(e, _)| {
-            let opts: Vec<&str> = e.options.split(',').collect();
-            e.file.starts_with('/')
-                && e.vfstype != "swap"
-                && !mounts::PSEUDO.contains(&e.vfstype.as_str())
-                && !opts
-                    .iter()
-                    .any(|o| matches!(*o, "noauto" | "bind" | "rbind"))
-                && !sources.iter().any(|s| s.path == trim(&e.file))
-        })
-        .map(|(e, r)| {
-            format!(
-                "{} ({} -> {})",
-                e.file,
-                e.spec,
-                r.as_deref().unwrap_or("unresolved")
-            )
+        .filter(|(e, _)| is_mounted_at_boot(e) && !has_source(e))
+        .map(|(e, resolved)| {
+            let device = resolved.as_deref().unwrap_or("unresolved");
+            format!("{} ({} -> {device})", e.file, e.spec)
         })
         .collect()
+}
+
+/// PATH as `BackupSource::path` has it, without slashes at its end; `/` stays.
+/// (`//` would become empty, but neither the kernel nor `mounts::parse_fstab`
+/// gives such a mount point.)
+fn without_end_slashes(path: &str) -> &str {
+    if path == "/" {
+        path
+    } else {
+        path.trim_end_matches('/')
+    }
 }
 
 /// The mounts that aren't backup sources after all:

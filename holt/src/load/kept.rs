@@ -857,92 +857,1339 @@ pub(crate) fn by_hand(new: &Restore, sys: &Sys) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Disk, Lost, Mark, NO_LABEL, Restore, Same, puts_right};
+    use super::*;
+    use crate::blockdev::BlockDev;
+    use crate::load::target::TargetDisk;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
 
-    fn restore(disks: &[(&str, &str, bool, &str)]) -> Restore {
-        let disks = disks.iter().map(|&(src, name, sure, id)| Disk {
+    // The groups' names, as they are said.
+    const LVM: &str = "LVM's devices file";
+    const GRUB: &str = "the metadata of GRUB's files";
+    const LABELS: &str = "which files of /boot and /etc/kernel had no SELinux label";
+    const EASYOS: &str = "the times of EasyOS's running flags";
+    const SLACKWARE: &str = "Slackware's library cache and initrd tree";
+    const FALLBACK: &str = "that the fallback loader was a copy of GRUB";
+    const HEALTH: &str = "health-checker's state file";
+    const TIMES: &str = "the files' atimes";
+
+    /// What it costs another restore that its files are discarded.
+    const COST: &str = "; if that one's boot stage is run again, \
+         it can't put back what an earlier run of it changed of them";
+    /// What puts it right.
+    const PUTS_RIGHT: &str = "--only restore, then --only boot, puts that right";
+
+    /// no-label's list, without a path and with one.
+    const NO_PATH: &str = "bko-holt no-label 2 0\0";
+    const ONE_PATH: &str = "bko-holt no-label 2 1\0/boot\0";
+
+    // --- restores ------------------------------------------------------------
+
+    /// A disk (source, target, whether its ID is sure, ID).
+    type D<'a> = (&'a str, &'a str, bool, &'a str);
+
+    /// HOST's restore onto DISKS, with its tree at TREE.
+    fn restore(host: &str, disks: &[D<'_>], tree: &str) -> Restore {
+        // autorewritten
+        let disk = |&(src, name, sure, id): &D<'_>| Disk {
             src: src.into(),
             name: name.into(),
             sure,
             id: id.into(),
-        });
+        };
         Restore {
-            layout: "a 2026-01-01T00:00:00Z".into(),
-            disks: disks.collect(),
-            tree: "/mnt/a b".into(),
+            layout: format!("{host} 2026"),
+            disks: disks.iter().map(disk).collect(),
+            tree: tree.into(),
         }
     }
 
-    /// A disk is told by its size, serial number and WWID; by its name too
-    /// where another has the same, or it has none.
+    /// HOST's restore onto vdb, whose serial number is S1.
+    fn by_id(host: &str) -> Restore {
+        restore(host, &[("vda", "vdb", true, "S1")], "/mnt")
+    }
+
+    /// HOST's restore onto the disk NAME, which has no number of its own.
+    fn by_name(host: &str, name: &str) -> Restore {
+        restore(host, &[("vda", name, false, "S0")], "/mnt")
+    }
+
+    /// R with its tree at TREE.
+    fn at(tree: &str, r: Restore) -> Restore {
+        Restore {
+            tree: tree.into(),
+            ..r
+        }
+    }
+
+    // --- marks ---------------------------------------------------------------
+
+    /// The files are OF's.
+    fn mark_of(of: &Restore) -> Mark {
+        Mark {
+            of: Some(of.clone()),
+            ..Mark::default()
+        }
+    }
+
+    /// MARK, and STAGE has begun since.
+    fn since(stage: &str, mark: Mark) -> Mark {
+        Mark {
+            since: Some(stage.into()),
+            ..mark
+        }
+    }
+
+    /// MARK, while the files are being removed.
+    fn clearing(mark: Mark) -> Mark {
+        Mark {
+            clearing: true,
+            ..mark
+        }
+    }
+
+    /// MARK, and what was discarded.
+    fn with_lost(lost: &[Lost], mark: Mark) -> Mark {
+        Mark {
+            lost: lost.to_vec(),
+            ..mark
+        }
+    }
+
+    /// WHAT was discarded of OF; SAID, by a boot stage that may have been its.
+    fn lost(of: &Restore, what: &str, said: bool) -> Lost {
+        Lost {
+            of: of.clone(),
+            what: what.into(),
+            said,
+        }
+    }
+
+    // --- RUN_DIR -------------------------------------------------------------
+
+    /// A `RUN_DIR` of the test's own.
+    struct Place {
+        t: Tree,
+        sys: Sys,
+    }
+
+    /// The path of NAME in `RUN_DIR`.
+    fn path(name: &str) -> String {
+        format!("{RUN_DIR}/{name}")
+    }
+
+    impl Place {
+        /// With MARK, unless it says nothing, and the files NAMES.
+        fn new(mark: &Mark, names: &[&str]) -> Self {
+            // autorewritten
+            let t = Tree::new("load-kept");
+            t.dir(RUN_DIR);
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let place = Self { t, sys };
+            if *mark != Mark::default() {
+                place.put("kept.for", &mark.text());
+            }
+            for name in names {
+                place.put(name, "x");
+            }
+            place
+        }
+
+        /// A file NAME with TEXT in it.
+        fn put(&self, name: &str, text: &str) {
+            self.t.file(&path(name), text);
+        }
+
+        /// The names in `RUN_DIR`, sorted, but the mark's.
+        fn names(&self) -> Vec<String> {
+            let entries = std::fs::read_dir(self.t.p(RUN_DIR)).unwrap();
+            let mut names: Vec<String> = entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != "kept.for")
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// The mark's text as it is.
+        fn mark_text(&self) -> Option<String> {
+            std::fs::read_to_string(self.t.p(&path("kept.for"))).ok()
+        }
+
+        /// The mark is MARK, or no file where that says nothing; beside it are
+        /// NAMES.
+        fn assert_has(&self, mark: &Mark, names: &[&str], case: &str) {
+            let text = (*mark != Mark::default()).then(|| mark.text());
+            assert_eq!(self.mark_text(), text, "{case}: the mark");
+            assert_eq!(self.names(), names, "{case}: the files");
+        }
+
+        /// Puts at NAME a directory that can't be removed, whoever runs this: the
+        /// .new name that it has to get first is taken.  (So NAME is a path whose
+        /// .new name isn't removed before it.)  What a removal says of it.
+        ///
+        /// What is there when it has failed is what a kill there leaves.  Of the
+        /// groups' files, `lvm-devices.parent` is the first to go, and
+        /// `atimes.before.gz` is in the last group.
+        fn jam(&self, name: &str) -> String {
+            self.put(&format!("{name}/of"), "x");
+            self.put(&format!("{name}.new/taken"), "x");
+            let (from, to) = (
+                self.t.p(&path(name)),
+                self.t.p(&path(&format!("{name}.new"))),
+            );
+            let why = std::fs::rename(from, to).unwrap_err();
+            format!("{}: {why}", path(name))
+        }
+
+        /// Puts a directory where a new mark is made, so that none can be written.
+        /// What `Mark::write` says then.
+        fn no_mark(&self) -> String {
+            self.t.dir(&path("kept.for.new"));
+            let at = self.t.p(&path("kept.for.new"));
+            format!("{}: not a regular file", at.display())
+        }
+
+        /// `take`, and all that it says.  Each thing is said before anything at
+        /// all is changed.
+        fn take(&self, new: &Restore, anew: bool) -> (Vec<(String, bool)>, Result<(), String>) {
+            let before = (self.mark_text(), self.names());
+            let mut said = Vec::new();
+            let result = take(new, anew, &self.sys, &mut |text, warns| {
+                assert_eq!((self.mark_text(), self.names()), before, "before: {text}");
+                said.push((text, warns));
+            });
+            (said, result)
+        }
+    }
+
+    // --- A: the files kept ---------------------------------------------------
+
+    /// All paths, in the order in which they are removed: what tells that a copy
+    /// is whole goes before the copy, and a directory's .new name before it.
+    #[test]
+    fn the_groups_and_their_order() {
+        // autorewritten
+        let want: [(&str, &[&str]); 8] = [
+            (
+                LVM,
+                &[
+                    "lvm-devices.parent",
+                    "lvm-devices.parent.new",
+                    "lvm-devices.new",
+                    "lvm-devices",
+                ],
+            ),
+            (GRUB, &["grub-meta.new", "grub-meta"]),
+            (LABELS, &["no-label.new", "no-label.done", "no-label"]),
+            (
+                EASYOS,
+                &[
+                    "easyos-wkgdir-times",
+                    "easyos-xloaded-times",
+                    "easyos-xloaded-times.new",
+                ],
+            ),
+            (SLACKWARE, &["slackware-initrd.new", "slackware-initrd"]),
+            (FALLBACK, &["fallback-is-grub"]),
+            (HEALTH, &["health-check.state.new", "health-check.state"]),
+            (
+                TIMES,
+                &[
+                    "atimes.before.gz",
+                    "atimes.before.gz.part",
+                    "atimes.before.dev.gz",
+                    "atimes.before.dev.gz.part",
+                    "atimes.before.run.gz",
+                    "atimes.before.run.gz.part",
+                ],
+            ),
+        ];
+        let want = want.map(|(what, names)| (what, names.iter().map(|n| path(n)).collect()));
+        assert_eq!(groups(), want);
+        assert_eq!((NO_LABEL, ATIMES), (LABELS, TIMES));
+        assert_eq!(marker(), path("kept.for"));
+        assert_eq!(fallback_is_grub(), path("fallback-is-grub"));
+        assert_eq!(health_check(), path("health-check.state"));
+    }
+
+    #[test]
+    fn a_fallback_written_forgets_only_the_old_one() {
+        let mark = mark_of(&by_id("a"));
+        let place = Place::new(&mark, &["fallback-is-grub", "grub-meta"]);
+        for _ in 0..2 {
+            assert_eq!(fallback_written(&place.sys), Ok(()));
+            place.assert_has(&mark, &["grub-meta"], "");
+        }
+        let why = place.jam("fallback-is-grub");
+        assert_eq!(fallback_written(&place.sys), Err(why));
+    }
+
+    // --- B: whose they are ---------------------------------------------------
+
+    /// A disk is told by its ID; by its name too where another has the same ID,
+    /// or it has none.
+    #[test]
+    fn which_disk_is_the_same() {
+        // autorewritten
+        #[rustfmt::skip]
+        let cases = [
+            ("a number", ("vdb", true, "S1"), ("vdb", true, "S1"), Same::Yes, true),
+            ("another name now", ("vdb", true, "S1"), ("vdc", true, "S1"), Same::Yes, true),
+            ("another number", ("vdb", true, "S1"), ("vdb", true, "S2"), Same::No, false),
+            ("a name alone", ("vdb", false, ""), ("vdb", false, ""), Same::Yes, false),
+            ("two names", ("vdb", false, ""), ("vdc", false, ""), Same::Maybe, false),
+            ("another size", ("vdb", false, "5"), ("vdb", false, "6"), Same::No, false),
+            ("a twin since", ("vdb", true, "S1"), ("vdc", false, "S1"), Same::Maybe, false),
+            ("a twin, one name", ("vdb", false, "S1"), ("vdb", true, "S1"), Same::Yes, false),
+        ];
+        for (case, a, b, same, surely) in cases {
+            let one = |(name, sure, id)| restore("a", &[("vda", name, sure, id)], "/mnt");
+            let (a, b) = (one(a), one(b));
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                assert_eq!(a.disks[0].same(&b.disks[0]), same, "{case}");
+                assert_eq!(a.same(b), same, "{case}: same");
+                assert_eq!(a.shares(b), same, "{case}: shares");
+                assert_eq!(a.surely_shares(b), surely, "{case}: surely_shares");
+            }
+        }
+    }
+
+    /// A restore is the same with all its disks; one shared disk is enough for
+    /// its tree to be harmed.
     #[test]
     fn which_restore_is_the_same() {
-        let one = |name, sure, id| restore(&[("vda", name, sure, id)]);
-        for (a, b, same) in [
-            (("vdb", true, "S1"), ("vdc", true, "S1"), Same::Yes),
-            (("vdb", true, "S1"), ("vdb", true, "S2"), Same::No),
-            (("vdb", false, ""), ("vdb", false, ""), Same::Yes),
-            (("vdb", false, ""), ("vdc", false, ""), Same::Maybe),
-            // Another disk with its serial number has come, or gone.
-            (("vdb", true, "S1"), ("vdc", false, "S1"), Same::Maybe),
-            (("vdb", false, "S1"), ("vdb", true, "S1"), Same::Yes),
-        ] {
-            let (a, b) = (one(a.0, a.1, a.2), one(b.0, b.1, b.2));
-            assert_eq!((a.same(&b), b.same(&a)), (same, same), "{a} / {b}");
+        // autorewritten
+        const X: D<'_> = ("vda", "x", true, "X");
+        const Y: D<'_> = ("vdb", "y", true, "Y");
+        // One known by its name alone, and under another.
+        const Q: D<'_> = ("vdb", "q", false, "");
+        const Q2: D<'_> = ("vdb", "q2", false, "");
+        type Case<'a> = (&'a str, &'a [D<'a>], &'a [D<'a>], Same, Same, bool);
+        let swapped: [D<'_>; 2] = [("vda", "y", true, "Y"), ("vdb", "x", true, "X")];
+        let elsewhere: [D<'_>; 2] = [("vda", "v", true, "V"), ("vdb", "w", true, "W")];
+        let other_src: [D<'_>; 2] = [("vda", "x", true, "X"), ("vdc", "y", true, "Y")];
+        let (yes, maybe, no) = (Same::Yes, Same::Maybe, Same::No);
+        #[rustfmt::skip]
+        let cases: [Case<'_>; 11] = [
+            ("both", &[X, Y], &[X, Y], yes, yes, true),
+            ("in another order", &[X, Y], &[Y, X], yes, yes, true),
+            ("the other way round", &[X, Y], &swapped, no, yes, true),
+            ("the first of two", &[X, Y], &[X], no, yes, true),
+            ("the second of two", &[X, Y], &[Y], no, yes, true),
+            ("another source disk", &[X, Y], &other_src, no, yes, true),
+            ("other disks", &[X, Y], &elsewhere, no, no, false),
+            ("one sure, one maybe", &[X, Q], &[X, Q2], maybe, yes, true),
+            ("one maybe, one not", &[Q, X], &[Q2, ("vda", "x", true, "V")], no, maybe, false),
+            ("maybe before yes", &[Q, X], &[Q2, X], maybe, yes, true),
+            ("no disk", &[], &[], yes, no, false),
+        ];
+        for (case, a, b, same, shares, surely) in cases {
+            let (a, b) = (restore("a", a, "/mnt"), restore("a", b, "/elsewhere"));
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                assert_eq!(a.same(b), same, "{case}: same");
+                assert_eq!(a.shares(b), shares, "{case}: shares");
+                assert_eq!(a.surely_shares(b), surely, "{case}: surely_shares");
+            }
         }
-        let two = |x, y| restore(&[("vda", x, true, x), ("vdb", y, true, y)]);
-        assert_eq!(two("x", "y").same(&two("x", "y")), Same::Yes);
-        // The other way round, or one of two.
-        assert_eq!(two("x", "y").same(&two("y", "x")), Same::No);
-        assert_eq!(two("x", "y").shares(&two("y", "z")), Same::Yes);
-        assert_eq!(two("x", "y").shares(&two("v", "z")), Same::No);
-        assert_eq!(two("x", "y").same(&one("x", true, "x")), Same::No);
-        let other = Restore {
-            layout: "b 2026-01-01T00:00:00Z".into(),
-            ..two("x", "y")
-        };
-        assert_eq!(two("x", "y").same(&other), Same::No);
-        assert_eq!(two("x", "y").shares(&other), Same::Yes);
-        // Told by its number, or by its name alone.
-        assert!(two("x", "y").surely_shares(&other));
-        assert!(!one("vdb", false, "").surely_shares(&one("vdb", false, "")));
+        let (a, b) = (by_id("a"), by_id("b"));
+        assert_eq!((a.same(&b), a.shares(&b)), (Same::No, Same::Yes));
+        assert!(a.surely_shares(&b));
     }
 
-    /// The advice where the list of what had no label is gone: neither archiver
-    /// takes a label off.
+    /// The host and dump time, and each target's size and numbers: sure where it
+    /// has one that no other disk has.
     #[test]
-    fn a_restore_again_takes_no_label_off() {
-        let base = "--only restore, then --only boot, puts that right";
-        assert_eq!(puts_right("the metadata of GRUB's files"), base);
-        let said = puts_right(&format!("the metadata of GRUB's files, {NO_LABEL}"));
-        assert!(said.starts_with(base) && said.contains("SELinux label"), "{said}");
+    fn the_restore_of_a_plan() {
+        // autorewritten
+        let t = Tree::new("load-kept-of");
+        let disk = |name: &str, size_bytes: u64, serial: &str, wwid: &str| {
+            // Linux reads sysfs, the others go by the scan.
+            for (file, text) in [("serial", serial), ("wwid", wwid)] {
+                if !text.is_empty() {
+                    t.file(&format!("/sys/block/{name}/{file}"), format!("{text}\n"));
+                }
+            }
+            let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+            TargetDisk {
+                b: BlockDev {
+                    name: name.into(),
+                    size_bytes,
+                    serial: some(serial),
+                    wwid: some(wwid),
+                    ..BlockDev::default()
+                },
+                parts: vec![],
+                table: None,
+                signatures: vec![],
+                uuids: vec![],
+                in_use: vec![],
+                hard_use: vec![],
+                boot_medium: false,
+                holds_root: false,
+                use_unknown: None,
+                unread: None,
+                mounted: vec![],
+            }
+        };
+        let system = System {
+            disks: vec![
+                disk("sda", 5, "S\n1", "W 1"),
+                disk("sdb", 6, "", ""),
+                disk("sdc", 7, "T", ""),
+                disk("sdd", 7, "T", ""),
+            ],
+            mounts: vec![],
+            pools: vec![],
+            pvs: vec![],
+            devs: vec![],
+            swaps: vec![],
+        };
+        let pairs = [
+            ("vdb", "sda"),
+            ("vda", "sdb"),
+            ("vdc", "sdc"),
+            ("vdd", "gone"),
+        ];
+        let mapping = Mapping {
+            pairs: pairs.map(|(src, tgt)| (src.into(), tgt.into())).into(),
+            ..Mapping::default()
+        };
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let of = |dump: &str| {
+            let layout = Layout {
+                v: crate::json::parse(dump).unwrap(),
+                disks: vec![],
+            };
+            Restore::of(&layout, &mapping, &system, "/mnt/t", &sys)
+        };
+        let want = Restore {
+            layout: "deb13 2026-01-01T00:00:00Z".into(),
+            ..restore(
+                "",
+                &[
+                    ("vdb", "sda", true, "size=5 serial=S 1 wwid=W 1"),
+                    ("vda", "sdb", false, "size=6 serial= wwid="),
+                    ("vdc", "sdc", false, "size=7 serial=T wwid="),
+                    ("vdd", "gone", false, ""),
+                ],
+                "/mnt/t",
+            )
+        };
+        let dump = r#"{"generated": "2026-01-01T00:00:00Z", "host": {"hostname": "deb13"}}"#;
+        assert_eq!(of(dump), want);
+        assert_eq!(of("{}").layout, "? -");
     }
 
-    /// The mark reads back as written; one cut short, or an older bko-holt's,
-    /// is none.
+    #[test]
+    fn a_restore_in_the_mark_and_in_a_message() {
+        // autorewritten
+        let disks = [
+            ("vda", "sdb", true, "size=5 serial=S  1"),
+            ("vdb", "sdc", false, ""),
+        ];
+        let r = restore("a", &disks, "/mnt/a b");
+        assert_eq!(
+            r.text(),
+            "layout a 2026\ntarget vda sdb by-id size=5 serial=S  1\n\
+             target vdb sdc by-name \ntree /mnt/a b\n"
+        );
+        assert_eq!(
+            r.to_string(),
+            "layout a 2026, target vda sdb, target vdb sdc, tree /mnt/a b"
+        );
+    }
+
+    // --- C: the mark ---------------------------------------------------------
+
+    /// A mark that says everything, and its text.
+    fn full_mark() -> (Mark, &'static str) {
+        // autorewritten
+        let (a, b) = (by_id("a"), by_name("b", "vdc"));
+        let lost = [lost(&b, "x, y", false), lost(&a, "z", true)];
+        (
+            clearing(since("format", with_lost(&lost, mark_of(&a)))),
+            "layout a 2026\ntarget vda vdb by-id S1\ntree /mnt\n\
+             since format\n\
+             clearing\n\
+             lost x, y\nlayout b 2026\ntarget vda vdc by-name S0\ntree /mnt\n\
+             lost-said z\nlayout a 2026\ntarget vda vdb by-id S1\ntree /mnt\n\
+             end\n",
+        )
+    }
+
+    /// It reads back as written; one cut short anywhere is none.
     #[test]
     fn the_mark_reads_back() {
-        let id = "size=5 serial=S  1 wwid=t10.ATA     DISK";
-        let r = restore(&[("vda", "sdb", true, id), ("vdb", "sdc", false, "")]);
-        let mark = Mark {
-            of: Some(r.clone()),
-            since: Some("format".into()),
-            clearing: true,
-            lost: [("x, y", false), ("z", true)]
-                .map(|(what, said)| Lost {
-                    of: r.clone(),
-                    what: what.into(),
-                    said,
-                })
-                .into(),
-        };
-        let text = mark.text();
-        assert_eq!(Mark::parse(&text), Some(mark));
-        for n in 0..text.len() {
-            assert_eq!(Mark::parse(&text[..n]), None, "{n}");
+        // autorewritten
+        let (full, text) = full_mark();
+        assert_eq!(full.text(), text);
+        assert_eq!(Mark::default().text(), "end\n");
+        let a = by_id("a");
+        for mark in [
+            full,
+            Mark::default(),
+            mark_of(&a),
+            mark_of(&restore("a", &[("vda", "vdb", false, "")], "/mnt/a b")),
+            mark_of(&restore("a", &[("vda", "vdb", true, "5  S 1")], "/mnt")),
+            since("partition", Mark::default()),
+            clearing(Mark::default()),
+            with_lost(&[lost(&a, "x", true)], Mark::default()),
+        ] {
+            let text = mark.text();
+            for n in 0..text.len() {
+                assert_eq!(Mark::parse(&text[..n]), None, "{n} of {text}");
+            }
+            assert_eq!(Mark::parse(&text), Some(mark), "{text}");
         }
-        let old = "layout a 2026\ntarget vda vdb\ntree /mnt\n";
-        assert_eq!(Mark::parse(old), None);
-        assert_eq!(Mark::parse(&format!("{old}end\n")), None);
+    }
+
+    #[test]
+    fn what_is_no_mark() {
+        // autorewritten
+        const TREE: &str = "tree /mnt\n";
+        #[rustfmt::skip]
+        let cases = [
+            ("another word", "layout a\ntree /mnt\nowner b\n".into()),
+            ("a word alone", "layout a\ntree /mnt\nsince\n".into()),
+            ("an empty line", "\n".into()),
+            ("more after clearing", "clearing now\n".into()),
+            ("ended twice", "end\n".into()),
+            ("no tree", "layout a\n".into()),
+            ("another line in a restore", format!("layout a\nsince format\n{TREE}")),
+            ("a target alone", format!("target vda vdb by-id S1\n{TREE}")),
+            // An older bko-holt's.
+            ("a target without an ID", format!("layout a\ntarget vda vdb\n{TREE}")),
+            ("a target cut short", format!("layout a\ntarget vda vdb by-id\n{TREE}")),
+            ("known another way", format!("layout a\ntarget vda vdb by-luck S1\n{TREE}")),
+            ("lost, of nobody", "lost x\n".into()),
+            ("lost, of no layout", format!("lost x\n{TREE}")),
+        ];
+        for (case, text) in cases {
+            assert_eq!(Mark::parse(&format!("{text}end\n")), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_marks_file() {
+        // autorewritten
+        let (full, text) = full_mark();
+        let place = Place::new(&Mark::default(), &[]);
+        assert_eq!(Mark::read(&place.sys), Mark::default());
+        // Over what a kill left under the .new name, longer than the mark.
+        place.put("kept.for.new", &"x".repeat(2 * text.len()));
+        assert_eq!(full.write(&place.sys), Ok(()));
+        assert_eq!(place.mark_text().as_deref(), Some(text));
+        assert_eq!(place.names(), [""; 0]);
+        assert_eq!(Mark::read(&place.sys), full);
+        // One that says nothing is no file, and needs none to be there.
+        for _ in 0..2 {
+            assert_eq!(Mark::default().write(&place.sys), Ok(()));
+            place.assert_has(&Mark::default(), &[], "nothing to say");
+        }
+        place.put("kept.for", text.strip_suffix("end\n").unwrap());
+        assert_eq!(Mark::read(&place.sys), Mark::default(), "torn");
+    }
+
+    /// The mark is made under another name: where that can't be written, the old
+    /// one is whole.
+    #[test]
+    fn a_mark_that_cant_be_written() {
+        // autorewritten
+        let (old, new) = (mark_of(&by_id("a")), mark_of(&by_id("b")));
+        let place = Place::new(&old, &[]);
+        let why = place.no_mark();
+        assert_eq!(new.write(&place.sys), Err(why));
+        place.assert_has(&old, &["kept.for.new"], "no .new");
+
+        let place = Place::new(&Mark::default(), &["file"]);
+        place.t.dir(&path("kept.for"));
+        let (file, mark) = (place.t.p(&path("file")), place.t.p(&path("kept.for")));
+        let why = std::fs::rename(file, mark).unwrap_err();
+        assert_eq!(
+            new.write(&place.sys),
+            Err(format!("{}: {why}", path("kept.for")))
+        );
+
+        // One that says nothing, where the old one can't go.
+        let t = Tree::new("load-kept-file");
+        t.file(RUN_DIR, "x");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let why = std::fs::remove_file(t.p(&path("kept.for"))).unwrap_err();
+        let gone = Mark::default().write(&sys);
+        assert_eq!(gone, Err(format!("{}: {why}", path("kept.for"))));
+    }
+
+    /// Every file goes, if one of them is to be gone; what of a group isn't made
+    /// yet, alone, stays.
+    #[test]
+    fn a_place_cleared() {
+        // autorewritten
+        let (before, then) = (mark_of(&by_id("a")), mark_of(&by_id("b")));
+        let all: Vec<String> = groups().into_iter().flat_map(|g| g.1).collect();
+        let all: Vec<&str> = all.iter().map(|p| &p[RUN_DIR.len() + 1..]).collect();
+        let unmade = [
+            "health-check.state.new",
+            "no-label.new",
+            "slackware-initrd.new",
+        ];
+        #[rustfmt::skip]
+        let cases: [(&str, &[&str], &[&str]); 5] = [
+            ("all", &all, &[]),
+            ("one and unmade ones", &[&unmade[..], &["grub-meta"]].concat(), &[]),
+            ("a list done and unmade ones", &[&unmade[..], &["no-label.done"]].concat(), &[]),
+            ("unmade ones", &unmade, &unmade),
+            ("none", &[], &[]),
+        ];
+        for (case, names, left) in cases {
+            let place = Place::new(&before, &[names, &["another"]].concat());
+            assert_eq!(Mark::clear(&place.sys, &then), Ok(()), "{case}");
+            place.assert_has(&then, &[&["another"], left].concat(), case);
+        }
+        let place = Place::new(&before, &["no-label.new"]);
+        place.put("no-label", NO_PATH);
+        assert_eq!(Mark::clear(&place.sys, &Mark::default()), Ok(()));
+        place.assert_has(&Mark::default(), &[], "a list without a path");
+    }
+
+    /// Killed while it removes them: the mark says so by then.
+    #[test]
+    fn a_place_half_cleared_is_no_ones() {
+        // autorewritten
+        let then = with_lost(&[lost(&by_id("a"), "x", false)], mark_of(&by_id("b")));
+        let place = Place::new(
+            &mark_of(&by_id("a")),
+            &["lvm-devices", "health-check.state"],
+        );
+        let why = place.jam("atimes.before.gz");
+        assert_eq!(Mark::clear(&place.sys, &then), Err(why));
+        let left = ["atimes.before.gz", "atimes.before.gz.new"];
+        place.assert_has(&clearing(then.clone()), &left, "at the last one");
+
+        let place = Place::new(&mark_of(&by_id("a")), &["grub-meta"]);
+        let why = place.jam("lvm-devices.parent");
+        // (That .new name is a group's too, but goes only after it.)
+        assert_eq!(Mark::clear(&place.sys, &then), Err(why));
+        let left = ["grub-meta", "lvm-devices.parent", "lvm-devices.parent.new"];
+        place.assert_has(&clearing(then.clone()), &left, "at the first one");
+
+        // Nothing goes before the mark says so.
+        let (before, files) = (mark_of(&by_id("a")), ["grub-meta", "kept.for.new"]);
+        let place = Place::new(&before, &files[..1]);
+        let why = place.no_mark();
+        assert_eq!(Mark::clear(&place.sys, &then), Err(why));
+        place.assert_has(&before, &files, "no mark");
+    }
+
+    // --- D: what is there, and the partition and format stages ---------------
+
+    /// Each file alone.  What isn't made yet, or is all put back, is no loss.
+    #[test]
+    fn what_is_there() {
+        // autorewritten
+        for (what, paths) in groups() {
+            for p in paths {
+                let name = &p[RUN_DIR.len() + 1..];
+                let no_loss = [
+                    "slackware-initrd.new",
+                    "health-check.state.new",
+                    "no-label.new",
+                    "no-label.done",
+                ];
+                let place = Place::new(&Mark::default(), &[name]);
+                let want: &[&str] = if no_loss.contains(&name) {
+                    &[]
+                } else {
+                    &[what]
+                };
+                assert_eq!(there(&place.sys), want, "{name}");
+                assert_eq!(
+                    no_label_unsaid(&place.sys),
+                    name == "no-label.done",
+                    "{name}"
+                );
+            }
+        }
+        let place = Place::new(&mark_of(&by_id("a")), &["atimes.before.gz", "another"]);
+        place.t.dir(&path("lvm-devices"));
+        place.t.symlink(&path("grub-meta"), "/nowhere");
+        assert_eq!(there(&place.sys), [LVM, GRUB, TIMES]);
+    }
+
+    /// no-label's list counts, unless it is whole and has no path.
+    #[test]
+    fn what_no_label_has() {
+        // autorewritten
+        for (case, list, counts) in [
+            ("a path", ONE_PATH, true),
+            ("no path", NO_PATH, false),
+            ("cut short", "bko-holt no-label 2 0", true),
+            ("empty", "", true),
+        ] {
+            // The group beside it counts whatever the list has.
+            let place = Place::new(&Mark::default(), &["grub-meta"]);
+            assert!(!no_label_unsaid(&place.sys));
+            place.put("no-label", list);
+            let want: &[&str] = if counts { &[GRUB, LABELS] } else { &[GRUB] };
+            assert_eq!(there(&place.sys), want, "{case}");
+            assert_eq!(no_label_unsaid(&place.sys), !counts, "{case}");
+        }
+        let place = Place::new(&Mark::default(), &[]);
+        place.t.symlink(&path("no-label.done"), "/nowhere");
+        assert!(no_label_unsaid(&place.sys), "a dangling link");
+        // A list with a path beside it counts all the same.
+        place.put("no-label", ONE_PATH);
+        assert_eq!(there(&place.sys), [LABELS]);
+        assert!(no_label_unsaid(&place.sys), "both");
+    }
+
+    /// Files, links (not what they lead to) and directories with all in them.
+    #[test]
+    fn what_is_removed() {
+        // autorewritten
+        let place = Place::new(
+            &Mark::default(),
+            &["file", "stays", "dir/a/b", "made.new/a"],
+        );
+        place.t.symlink(&path("dangling"), "/nowhere");
+        std::os::unix::fs::symlink("elsewhere", place.t.p(&path("link"))).unwrap();
+        place.put("elsewhere/a", "x");
+        let names = ["missing", "file", "dangling", "link", "dir", "made.new"];
+        // One that has a .new name already goes under that: this isn't in its way.
+        place.put("made.new.new/a", "x");
+        assert_eq!(remove(&place.sys, &names.map(path)), Ok(()));
+        assert_eq!(place.names(), ["elsewhere", "made.new.new", "stays"]);
+        assert!(place.t.p(&path("elsewhere/a")).exists());
+    }
+
+    /// A directory gets its .new name before anything in it is removed, and the
+    /// first one that can't go ends it.
+    #[test]
+    fn a_directory_goes_under_its_new_name() {
+        // autorewritten
+        let place = Place::new(&Mark::default(), &["before", "after"]);
+        let why = place.jam("dir");
+        assert_eq!(
+            remove(&place.sys, &["before", "dir", "after"].map(path)),
+            Err(why)
+        );
+        assert_eq!(place.names(), ["after", "dir", "dir.new"]);
+        assert!(place.t.p(&path("dir/of")).exists());
+        // In the order of `groups`.
+        assert_eq!(remove(&place.sys, &["dir.new", "dir"].map(path)), Ok(()));
+        assert_eq!(place.names(), ["after"]);
+    }
+
+    #[test]
+    fn atimes_alone_dont_matter() {
+        // autorewritten
+        for (what, want) in [
+            (&[][..], false),
+            (&[ATIMES], false),
+            (&[LVM], true),
+            (&[LVM, ATIMES], true),
+            (&[ATIMES, LVM], true),
+        ] {
+            assert_eq!(matters(what), want, "{what:?}");
+        }
+    }
+
+    /// A stage that begins on the disks is in the mark, once, where there is
+    /// something of a tree that may be on them.
+    #[test]
+    fn a_stage_that_begins() {
+        // autorewritten
+        let (id, name) = (by_id("a"), by_name("a", "vdb"));
+        let gone = [lost(&by_id("c"), "x", false)];
+        let file = &["grub-meta"][..];
+        #[rustfmt::skip]
+        let cases = [
+            ("the same disk", mark_of(&id), file, by_id("b"), true),
+            ("with something lost", with_lost(&gone, mark_of(&id)), file, by_id("a"), true),
+            ("maybe the same", mark_of(&name), file, by_name("b", "vdc"), true),
+            ("another disk", mark_of(&id), file, by_name("a", "vdb"), false),
+            ("begun before", since("partition", mark_of(&id)), file, by_id("b"), false),
+            ("nothing there", mark_of(&id), &["no-label.done"], by_id("b"), false),
+            ("nobody's", with_lost(&gone, Mark::default()), file, by_id("b"), false),
+            ("no mark", Mark::default(), file, by_id("b"), false),
+        ];
+        for (case, mark, files, new, only_now) in cases {
+            let place = Place::new(&mark, files);
+            assert_eq!(begins("format", &new, &place.sys), Ok(only_now), "{case}");
+            let then = if only_now {
+                since("format", mark)
+            } else {
+                mark
+            };
+            place.assert_has(&then, files, case);
+        }
+        let place = Place::new(&mark_of(&id), &["grub-meta"]);
+        let why = place.no_mark();
+        assert_eq!(begins("format", &id, &place.sys), Err(why));
+    }
+
+    #[test]
+    fn a_stage_that_changed_nothing() {
+        // autorewritten
+        let (full, _) = full_mark();
+        for (case, mark) in [
+            ("all else stays", full),
+            ("nothing else", since("format", Mark::default())),
+        ] {
+            let place = Place::new(&mark, &["grub-meta"]);
+            assert_eq!(not_begun(&place.sys), Ok(()), "{case}");
+            let then = Mark {
+                since: None,
+                ..mark
+            };
+            place.assert_has(&then, &["grub-meta"], case);
+        }
+        // Without one the file isn't touched, whatever is in it.
+        for text in ["clearing\nlayout a\ntree /mnt\nend\n", "torn"] {
+            let place = Place::new(&Mark::default(), &[]);
+            place.put("kept.for", text);
+            assert_eq!(not_begun(&place.sys), Ok(()));
+            assert_eq!(place.mark_text().as_deref(), Some(text));
+        }
+        let mark = since("format", mark_of(&by_id("a")));
+        let place = Place::new(&mark, &[]);
+        let why = place.no_mark();
+        assert_eq!(not_begun(&place.sys), Err(why));
+        place.assert_has(&mark, &["kept.for.new"], "no mark");
+    }
+
+    /// A file of a group that matters, and one of the atimes.
+    const GRUB_AND_TIMES: [&str; 2] = ["atimes.before.gz", "grub-meta"];
+
+    /// What `made_anew` says of GRUB's metadata and the atimes, kept for OF.
+    fn note_of(of: &Restore, why: &str) -> String {
+        format!("note: what {RUN_DIR} had for the boot stage of {of} {why}: {GRUB}, {TIMES}")
+    }
+
+    /// Why they went: the disk is told by its numbers, or by its name alone.
+    const WENT: &str = "went with the tree it was of";
+    const DISCARDED: &str = "is discarded: the disk made anew has that one's name, \
+         and no serial number or WWID of its own to tell whether it is that one";
+
+    /// The disks made anew are the ones that the files' tree was on: they go.
+    #[test]
+    fn disks_made_anew_take_their_trees_files() {
+        // autorewritten
+        let (id, name) = (by_id("a"), by_name("a", "vdb"));
+        let owed = |of| {
+            with_lost(
+                &[lost(of, &format!("{GRUB}, {TIMES}"), false)],
+                Mark::default(),
+            )
+        };
+        let nothing = Mark::default();
+        #[rustfmt::skip]
+        let cases = [
+            ("its disk, partitions", &id, by_id("b"), false, WENT, nothing.clone()),
+            ("its disk, file systems", &id, by_id("a"), true, WENT, nothing.clone()),
+            ("its name", &name, by_name("b", "vdb"), true, DISCARDED, owed(&name)),
+            ("its own name, partitions", &name, name.clone(), false, DISCARDED, owed(&name)),
+            ("its own name, file systems", &name, name.clone(), true, DISCARDED, nothing),
+        ];
+        for (case, of, new, tree, why, then) in cases {
+            let mark = since("format", mark_of(of));
+            let place = Place::new(&mark, &GRUB_AND_TIMES);
+            let said = made_anew(&new, tree, &place.sys);
+            assert_eq!(said, Ok(Some(note_of(of, why))), "{case}");
+            place.assert_has(&then, &[], case);
+        }
+    }
+
+    /// Nothing is said where nothing that matters goes.
+    #[test]
+    fn disks_made_anew_and_nothing_to_say() {
+        // autorewritten
+        let name = by_name("a", "vdb");
+        let begun = since("format", mark_of(&name));
+        let nothing = Mark::default();
+        let times = &["atimes.before.gz"][..];
+        #[rustfmt::skip]
+        let cases = [
+            ("atimes alone", &begun, times, by_name("b", "vdb"), &nothing, &[][..]),
+            ("no file", &begun, &[], by_name("b", "vdb"), &nothing, &[]),
+            ("maybe another disk", &begun, times, by_name("b", "vdc"), &begun, times),
+            ("another disk", &begun, times, by_id("a"), &begun, times),
+            ("no mark", &nothing, times, by_id("a"), &nothing, times),
+        ];
+        for (case, mark, files, new, then, left) in cases {
+            let place = Place::new(mark, files);
+            assert_eq!(made_anew(&new, true, &place.sys), Ok(None), "{case}");
+            place.assert_has(then, left, case);
+        }
+        let place = Place::new(&nothing, times);
+        place.put("kept.for", "torn");
+        assert_eq!(made_anew(&name, true, &place.sys), Ok(None));
+        place.assert_has(&nothing, times, "a torn mark goes");
+    }
+
+    /// What was lost of a tree that is gone, or new, is no matter.
+    #[test]
+    fn disks_made_anew_settle_what_was_lost() {
+        // autorewritten
+        let new = restore(
+            "a",
+            &[("vda", "vdb", true, "S1"), ("vdb", "vdc", false, "S0")],
+            "/mnt",
+        );
+        // The same but for the numbers, and with a disk under another name.
+        let own = |name| {
+            restore(
+                "a",
+                &[("vda", "vdb", false, "S1"), ("vdb", name, false, "S0")],
+                "/mnt",
+            )
+        };
+        let all = [
+            lost(&by_id("b"), "surely on it", false),
+            lost(&own("vdc"), "the same", false),
+            lost(&own("vdd"), "maybe the same", true),
+            lost(&by_name("b", "vdc"), "another's by name", false),
+        ];
+        // Whose the files are: another disk's.
+        let of = mark_of(&restore("c", &[("vda", "vdz", true, "S9")], "/mnt"));
+        for (tree, left) in [(false, &all[1..]), (true, &all[3..])] {
+            let place = Place::new(&with_lost(&all, of.clone()), &["grub-meta"]);
+            assert_eq!(made_anew(&new, tree, &place.sys), Ok(None));
+            place.assert_has(
+                &with_lost(left, of.clone()),
+                &["grub-meta"],
+                &format!("{tree}"),
+            );
+        }
+        // Before what goes now.
+        let name = by_name("b", "vdc");
+        let place = Place::new(&with_lost(&all, mark_of(&name)), &["grub-meta"]);
+        let said = made_anew(&by_name("a", "vdc"), true, &place.sys)
+            .unwrap()
+            .unwrap();
+        assert!(said.contains(DISCARDED), "{said}");
+        let then = [&all[..], &[lost(&name, GRUB, false)]].concat();
+        place.assert_has(&with_lost(&then, Mark::default()), &[], "one more");
+    }
+
+    /// Killed as the files go, or stopped before: they aren't said to have gone.
+    #[test]
+    fn disks_made_anew_and_killed() {
+        // autorewritten
+        let name = by_name("a", "vdb");
+        let place = Place::new(&since("format", mark_of(&name)), &["grub-meta"]);
+        let why = place.jam("atimes.before.gz");
+        assert_eq!(made_anew(&by_name("b", "vdb"), true, &place.sys), Err(why));
+        let gone = [lost(&name, &format!("{GRUB}, {TIMES}"), false)];
+        let left = ["atimes.before.gz", "atimes.before.gz.new"];
+        place.assert_has(&clearing(with_lost(&gone, Mark::default())), &left, "");
+
+        // No mark, no removal; also where only the mark was to change.
+        for (case, of) in [("its disk", by_id("a")), ("another disk", name)] {
+            let place = Place::new(&mark_of(&of), &["grub-meta"]);
+            let why = place.no_mark();
+            assert_eq!(made_anew(&by_id("a"), true, &place.sys), Err(why), "{case}");
+            place.assert_has(&mark_of(&of), &["grub-meta", "kept.for.new"], case);
+        }
+    }
+
+    // --- E: the boot stage and the commands run by hand ----------------------
+
+    /// Whose the files are that are discarded, where no mark tells.
+    const NOBODYS: &str = "a restore that can't be told, maybe this one";
+
+    /// The same, where they are OF's.
+    fn anothers(of: &Restore) -> String {
+        format!("another restore ({of})")
+    }
+
+    /// The same, where OF may be the one that begins.
+    fn maybe_own(of: &Restore) -> String {
+        format!(
+            "a restore that may be this very one, its disk under another name now, \
+             with no serial number or WWID of its own to tell ({of})"
+        )
+    }
+
+    /// What it costs the one that begins, if they were its own.
+    fn maybe_cost() -> String {
+        format!(
+            "; if it was this one, what its earlier boot stage changed of them stays changed in \
+             this tree: {PUTS_RIGHT}"
+        )
+    }
+
+    /// What is said where WHAT, kept for WHOSE, is discarded: a warning, if that
+    /// has a COST.
+    fn discard(whose: &str, what: &str, cost: &str) -> (String, bool) {
+        // autorewritten
+        let warns = !cost.is_empty();
+        let kind = if warns { "warning" } else { "note" };
+        (
+            format!(
+                "{kind}: what {RUN_DIR} had for the boot stage of {whose} is discarded: \
+                 {what}{cost}"
+            ),
+            warns,
+        )
+    }
+
+    /// What `PUTS_RIGHT` doesn't put right, where labels were kept.
+    const LABEL_STAYS: &str = " (but a SELinux label that it gave a file of /boot or /etc/kernel \
+         which had none stays, unless the file systems are made anew first)";
+
+    /// Neither archiver takes a label off.
+    #[test]
+    fn what_puts_it_right() {
+        assert_eq!(puts_right(GRUB), PUTS_RIGHT);
+        let both = format!("{GRUB}, {LABELS}, {TIMES}");
+        assert_eq!(puts_right(&both), format!("{PUTS_RIGHT}{LABEL_STAYS}"));
+    }
+
+    #[test]
+    fn what_is_said_of_a_discard() {
+        // autorewritten
+        let a = by_id("a");
+        let labels_cost = format!("{}{LABEL_STAYS}", maybe_cost());
+        for (of, same, whose, cost) in [
+            (None, Same::Maybe, NOBODYS.to_string(), &*labels_cost),
+            (Some(&a), Same::Maybe, maybe_own(&a), &labels_cost),
+            (Some(&a), Same::No, anothers(&a), COST),
+        ] {
+            let warning = discard(&whose, LABELS, cost).0;
+            assert_eq!(discarded(of, same, LABELS, true), warning);
+            let note = discard(&whose, TIMES, "").0;
+            assert_eq!(discarded(of, same, TIMES, false), note);
+        }
+    }
+
+    /// Its own files stay for the boot stage, wherever the disk's name went; not
+    /// after a restore stage, whose tree is new.
+    #[test]
+    fn its_own_files() {
+        // autorewritten
+        let new = by_id("a");
+        let was = restore("a", &[("vda", "vdq", true, "S1")], "/mnt");
+        let files = ["atimes.before.gz", "grub-meta", "health-check.state.new"];
+        for (anew, left) in [(false, &files[..]), (true, &[])] {
+            let place = Place::new(&mark_of(&was), &files);
+            assert_eq!(place.take(&new, anew), (vec![], Ok(())), "{anew}");
+            place.assert_has(&mark_of(&new), left, &format!("anew: {anew}"));
+        }
+        let place = Place::new(&Mark::default(), &["slackware-initrd.new"]);
+        assert_eq!(place.take(&new, false), (vec![], Ok(())));
+        place.assert_has(&mark_of(&new), &["slackware-initrd.new"], "nothing there");
+    }
+
+    /// A partition or format stage that didn't end: the files are used, and it is
+    /// said, each time.
+    #[test]
+    fn its_own_files_after_a_stage_that_didnt_end() {
+        // autorewritten
+        let a = by_id("a");
+        let mark = since("format", mark_of(&a));
+        let said = |kind: &str, had: &str| {
+            format!(
+                "{kind}: a format stage began on this restore's disks after an earlier boot \
+                 stage had kept {had}, and didn't end: whether the tree is still the one they \
+                 are of can't be told, and they are used; if the tree was made anew since by \
+                 hand, they are the earlier one's"
+            )
+        };
+        let both = said("warning", &format!("{GRUB}, {TIMES}"));
+        #[rustfmt::skip]
+        let cases = [
+            ("both", &GRUB_AND_TIMES[..], vec![(both, true)]),
+            ("atimes", &["atimes.before.gz"], vec![(said("note", TIMES), false)]),
+        ];
+        for (case, files, text) in cases {
+            let place = Place::new(&mark, files);
+            for _ in 0..2 {
+                assert_eq!(place.take(&a, false), (text.clone(), Ok(())), "{case}");
+                place.assert_has(&mark, files, case);
+            }
+        }
+        let place = Place::new(&mark, &[]);
+        assert_eq!(place.take(&a, false), (vec![], Ok(())));
+        place.assert_has(&mark_of(&a), &[], "nothing there");
+        let place = Place::new(&mark, &GRUB_AND_TIMES);
+        assert_eq!(place.take(&a, true), (vec![], Ok(())));
+        place.assert_has(&mark_of(&a), &[], "a new tree");
+    }
+
+    /// The atimes' list has the tree's path in it.
+    #[test]
+    fn its_own_tree_mounted_elsewhere() {
+        // autorewritten
+        let (was, new) = (at("/mnt/a", by_id("a")), at("/mnt/b", by_id("a")));
+        let note = format!(
+            "note: {TIMES} were listed with the tree at /mnt/a: discarded, \
+             and listed again as they are now at /mnt/b"
+        );
+        let times = ["atimes.before.dev.gz.part", "atimes.before.gz"];
+        let others = ["grub-meta", "slackware-initrd.new"];
+        let place = Place::new(&mark_of(&was), &[times, others].concat());
+        assert_eq!(
+            place.take(&new, false),
+            (vec![(note.clone(), false)], Ok(()))
+        );
+        place.assert_has(&mark_of(&new), &others, "atimes");
+        let place = Place::new(&mark_of(&was), &others);
+        assert_eq!(place.take(&new, false), (vec![], Ok(())));
+        place.assert_has(&mark_of(&new), &others, "none");
+
+        // After what is said of the stage that didn't end; and killed there, the
+        // mark is still the old one.
+        let mark = since("partition", mark_of(&was));
+        let place = Place::new(&mark, &["grub-meta"]);
+        let why = place.jam("atimes.before.gz");
+        let (said, result) = place.take(&new, false);
+        assert_eq!(
+            (said.len(), &said[1], result),
+            (2, &(note, false), Err(why))
+        );
+        assert!(said[0].0.starts_with("warning: a partition stage began on"));
+        let left = ["atimes.before.gz", "atimes.before.gz.new", "grub-meta"];
+        place.assert_has(&mark, &left, "killed");
+    }
+
+    /// Another restore's files, or what may be another's, go, with a new tree or
+    /// not.  The mark keeps what matters to the one they were of.
+    #[test]
+    fn another_restores_files() {
+        // autorewritten
+        let new = by_name("a", "vdb");
+        let (other, maybe) = (by_id("b"), by_name("a", "vdc"));
+        let both = format!("{GRUB}, {TIMES}");
+        let (all, times) = (&GRUB_AND_TIMES[..], &["atimes.before.gz"][..]);
+        let (others, own) = (anothers(&other), maybe_own(&maybe));
+        let cost = maybe_cost();
+        let begun = since("format", mark_of(&other));
+        // What the mark has of them then.
+        let (owed, own_owed) = (lost(&other, &both, false), lost(&maybe, &both, true));
+        #[rustfmt::skip]
+        let cases = [
+            ("another", mark_of(&other), all, discard(&others, &both, COST), vec![owed]),
+            ("maybe its own", mark_of(&maybe), all, discard(&own, &both, &cost), vec![own_owed]),
+            ("nobody's", Mark::default(), all, discard(NOBODYS, &both, &cost), vec![]),
+            ("another's atimes", mark_of(&other), times, discard(&others, TIMES, ""), vec![]),
+            ("another's, begun", begun, times, discard(&others, TIMES, ""), vec![]),
+        ];
+        for (case, mark, files, said, left) in cases {
+            for anew in [false, true] {
+                let case = format!("{case}, anew: {anew}");
+                let place = Place::new(&mark, files);
+                let want = vec![said.clone()];
+                assert_eq!(place.take(&new, anew), (want, Ok(())), "{case}");
+                place.assert_has(&with_lost(&left, mark_of(&new)), &[], &case);
+            }
+        }
+        // What is no loss goes unsaid.
+        let place = Place::new(&mark_of(&other), &["no-label.done"]);
+        assert_eq!(place.take(&new, false), (vec![], Ok(())));
+        place.assert_has(&mark_of(&new), &[], "no-label's list, done");
+    }
+
+    /// What is said as a boot stage begins where WHAT, kept for WHOSE, was lost.
+    fn own_lost(whose: &str, what: &str) -> (String, bool) {
+        // autorewritten
+        (
+            format!(
+                "warning: an earlier boot stage of {whose} stopped, \
+                 and what it had kept is gone, discarded for another restore or as the disk was \
+                 made anew: {what}; what it changed of them stays changed in this tree, \
+                 if it is that one's: {PUTS_RIGHT}"
+            ),
+            true,
+        )
+    }
+
+    /// What was lost of a restore is said by its own boot stage, once, and by one
+    /// that may be its own, once; a new tree has lost nothing.
+    #[test]
+    fn what_was_lost_of_it() {
+        // autorewritten
+        let new = restore(
+            "a",
+            &[("vda", "vdb", true, "S1"), ("vdb", "vdc", false, "S0")],
+            "/mnt",
+        );
+        let with = |sure, name| {
+            restore(
+                "a",
+                &[("vda", "vdb", sure, "S1"), ("vdb", name, false, "S0")],
+                "/mnt",
+            )
+        };
+        let (own, by_name, maybe) = (with(true, "vdc"), with(false, "vdc"), with(true, "vdd"));
+        let unsure = with(false, "vdd");
+        let (other, third) = (by_id("b"), by_id("c"));
+        let all = [
+            lost(&other, "1", false),
+            lost(&own, "2", false),
+            lost(&by_name, "3", true),
+            lost(&maybe, "4", false),
+            lost(&maybe, "5", true),
+            lost(&unsure, "6", false),
+            lost(&third, "7", true),
+        ];
+        let mark = with_lost(&all, mark_of(&new));
+        let place = Place::new(&mark, &[]);
+        let said = vec![
+            own_lost("this restore", "2"),
+            own_lost(&format!("what may be this restore ({by_name})"), "3"),
+            own_lost("this restore", "4"),
+            own_lost(&format!("what may be this restore ({unsure})"), "6"),
+        ];
+        assert_eq!(place.take(&new, false), (said, Ok(())));
+        let left = [
+            all[0].clone(),
+            lost(&maybe, "4", true),
+            all[4].clone(),
+            lost(&unsure, "6", true),
+            all[6].clone(),
+        ];
+        let then = with_lost(&left, mark_of(&new));
+        place.assert_has(&then, &[], "said");
+        assert_eq!(place.take(&new, false), (vec![], Ok(())));
+        place.assert_has(&then, &[], "again");
+
+        let place = Place::new(&mark, &[]);
+        assert_eq!(place.take(&new, true), (vec![], Ok(())));
+        let others = [all[0].clone(), all[6].clone()];
+        place.assert_has(&with_lost(&others, mark_of(&new)), &[], "a new tree");
+    }
+
+    /// Killed while another's files were removed: what is left is no one's, not
+    /// even that boot stage's own, and the loss is said again, whoever comes.
+    #[test]
+    fn a_place_half_cleared_before() {
+        // autorewritten
+        let (a, b, c) = (by_id("a"), by_id("b"), by_id("c"));
+        let gone = [lost(&a, GRUB, false)];
+        let mark = clearing(since("format", with_lost(&gone, mark_of(&b))));
+        let again = discard(&anothers(&a), GRUB, COST);
+        #[rustfmt::skip]
+        let cases = [
+            ("the same", &b, false, vec![again.clone()], &gone[..]),
+            ("the same, a new tree", &b, true, vec![again.clone()], &gone),
+            ("a third", &c, false, vec![again], &gone),
+            ("whose they were", &a, false, vec![own_lost("this restore", GRUB)], &[]),
+            ("whose they were, a new tree", &a, true, vec![], &[]),
+        ];
+        for (case, new, anew, said, left) in cases {
+            let place = Place::new(&mark, &GRUB_AND_TIMES);
+            assert_eq!(place.take(new, anew), (said, Ok(())), "{case}");
+            place.assert_has(&with_lost(left, mark_of(new)), &[], case);
+        }
+    }
+
+    /// All is said, and the mark has it, before the first file goes.
+    #[test]
+    fn a_take_that_fails() {
+        // autorewritten
+        let (a, b) = (by_id("a"), by_id("b"));
+        let said = vec![discard(&anothers(&a), &format!("{GRUB}, {TIMES}"), COST)];
+        let place = Place::new(&mark_of(&a), &["grub-meta"]);
+        let why = place.jam("atimes.before.gz");
+        assert_eq!(place.take(&b, false), (said.clone(), Err(why)));
+        let gone = [lost(&a, &format!("{GRUB}, {TIMES}"), false)];
+        let left = ["atimes.before.gz", "atimes.before.gz.new"];
+        place.assert_has(&clearing(with_lost(&gone, mark_of(&b))), &left, "killed");
+
+        // No mark, no removal.
+        let place = Place::new(&mark_of(&a), &GRUB_AND_TIMES);
+        let why = place.no_mark();
+        assert_eq!(place.take(&b, false), (said, Err(why)));
+        let left = [&GRUB_AND_TIMES[..], &["kept.for.new"]].concat();
+        place.assert_has(&mark_of(&a), &left, "no mark");
+
+        // Its own files stay then too, but for the atimes, where the tree was
+        // elsewhere: they go before the mark says where it is now.
+        let elsewhere = at("/mnt/a", a.clone());
+        for (mark, left) in [(mark_of(&a), &left[..]), (mark_of(&elsewhere), &left[1..])] {
+            let place = Place::new(&mark, &GRUB_AND_TIMES);
+            let why = place.no_mark();
+            assert_eq!(place.take(&a, false).1, Err(why));
+            place.assert_has(&mark, left, "its own");
+        }
+    }
+
+    /// Who runs the boot stage's commands by hand is told what to remove first,
+    /// in one command, the whole of it.
+    #[test]
+    fn what_to_remove_by_hand() {
+        // autorewritten
+        let new = by_name("a", "vdb");
+        // (On the same disk.)
+        let other = by_name("b", "vdb");
+        let files = [
+            "atimes.before.gz",
+            "grub-meta",
+            "no-label",
+            "no-label.done",
+            "slackware-initrd.new",
+        ];
+        let paths = [
+            "grub-meta",
+            "no-label.done",
+            "no-label",
+            "slackware-initrd.new",
+            "atimes.before.gz",
+        ];
+        let rm = format!("rm -rf {}", paths.map(path).join(" "));
+        let first = format!(
+            "these commands run by hand would use what an earlier boot stage of another restore \
+             (layout b 2026, target vda vdb, tree /mnt) kept (load --commit removes it): \
+             before their first run, not one after they stopped, run {rm} {RUN_DIR}/kept.for"
+        );
+        let unsure = format!(
+            "{RUN_DIR} has what an earlier boot stage kept, \
+             which these commands run by hand use, and whose it is can't be told: \
+             it may be this restore's own, and the only good copy, which must stay; \
+             only if another system was restored in this session, first run {rm}"
+        );
+        #[rustfmt::skip]
+        let cases = [
+            ("its own", mark_of(&new), None),
+            ("its own, begun", since("format", mark_of(&new)), None),
+            ("another's", mark_of(&other), Some(&first)),
+            ("maybe its own", mark_of(&by_name("a", "vdc")), Some(&unsure)),
+            ("no mark", Mark::default(), Some(&unsure)),
+            ("half cleared for it", clearing(mark_of(&new)), Some(&unsure)),
+            ("half cleared for another", clearing(mark_of(&other)), Some(&unsure)),
+        ];
+        for (case, mark, text) in cases {
+            let place = Place::new(&mark, &files);
+            assert_eq!(by_hand(&new, &place.sys).as_ref(), text, "{case}");
+            place.assert_has(&mark, &files, case);
+            let empty = Place::new(&mark, &["another"]);
+            assert_eq!(by_hand(&new, &empty.sys), None, "{case}, no file");
+        }
+        let place = Place::new(&mark_of(&other), &[]);
+        place.t.symlink(&path("grub-meta"), "/nowhere");
+        assert!(by_hand(&new, &place.sys).is_some(), "a dangling link");
+    }
+
+    /// A's boot stage stops, B's discards its files, and A's says so, once.
+    #[test]
+    fn two_restores_by_turns() {
+        // autorewritten
+        let (a, b) = (by_id("a"), by_id("b"));
+        let place = Place::new(&Mark::default(), &[]);
+        assert_eq!(place.take(&a, true), (vec![], Ok(())));
+        assert_eq!(place.take(&a, false), (vec![], Ok(())));
+        place.put("grub-meta", "A's");
+        let said = format!(
+            "warning: what {RUN_DIR} had for the boot stage of another restore (layout a 2026, \
+             target vda vdb, tree /mnt) is discarded: the metadata of GRUB's files; \
+             if that one's boot stage is run again, it can't put back what an earlier run of it \
+             changed of them"
+        );
+        assert_eq!(place.take(&b, false), (vec![(said, true)], Ok(())));
+        assert_eq!(place.take(&b, false), (vec![], Ok(())));
+        let said = vec![own_lost("this restore", GRUB)];
+        assert_eq!(place.take(&a, false), (said, Ok(())));
+        place.assert_has(&mark_of(&a), &[], "");
     }
 }

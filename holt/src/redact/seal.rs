@@ -525,3 +525,389 @@ fn turn(ident: &Ident) -> u8 {
         _ => 1,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Edge, Entry, Ident, Kind, collect::Collector, redactor::Redactor};
+    use super::{Sealer, utf16le};
+
+    /// A `Sealer` for an input with TEXT, and with BLOB in a blob.
+    fn sealer(text: &str, blob: &[u8]) -> Sealer {
+        let mut c = Collector::new();
+        c.see_text(text);
+        c.blobs.push(blob.to_vec());
+        Sealer::new(c)
+    }
+
+    /// The text subs as "FROM>TO EDGE", and "text only" where TO never maps
+    /// back.
+    fn subs(r: &Redactor) -> Vec<String> {
+        let subs = r.subs.iter().inspect(|s| assert!(s.in_keys));
+        subs.map(|s| {
+            let only = if s.maps_back { "" } else { " text only" };
+            format!("{}>{} {:?}{only}", s.from, s.to, s.edge)
+        })
+        .collect()
+    }
+
+    /// The blob subs as "FROM>TO", then "wide" for UTF-16LE, "short" for
+    /// `bin`'s SHORT, and the edge.  "&" stands for the pair before, in its
+    /// other encoding.
+    fn bins(r: &Redactor) -> String {
+        let (mut out, mut last) = (String::new(), String::new());
+        for (from, to, short) in &r.bin {
+            let wide = to.contains(&0);
+            let text = |b: &[u8]| -> String {
+                if wide {
+                    b.chunks(2).map(|c| char::from(c[0])).collect()
+                } else {
+                    String::from_utf8(b.to_vec()).unwrap()
+                }
+            };
+            let pair = format!("{}>{}", text(from), text(to));
+            if pair == last {
+                out += " &";
+            } else {
+                out += if last.is_empty() { "" } else { ", " };
+                out += &pair;
+            }
+            out += if wide { " wide" } else { "" };
+            out += if *short { " short" } else { "" };
+            if let Some((edge, edge_wide)) = r.bin_edges.get(from) {
+                assert_eq!(*edge_wide, wide, "{pair}");
+                out = format!("{out} {edge:?}");
+            }
+            last = pair;
+        }
+        out
+    }
+
+    #[test]
+    fn next_skips_the_numbers_the_input_has() {
+        for (tag, input, want) in [
+            ("label", "", "0001"),
+            ("label", "a 0001", "0002"),
+            ("label", "x0001y 0002 0004", "0003"),
+            ("label", "00-01 00:02", "0001"),
+            ("hex", "00-01 00:02 0-0-0:3", "0004"),
+            ("hex", "0001", "0002"),
+        ] {
+            let got = sealer(input, b"").next(tag, |n| vec![format!("{n:04}")]);
+            assert_eq!(got, [want], "{tag} in {input:?}");
+        }
+        // Any form counts, in any case, but for one of 1 or 2 characters.
+        let forms = |n| vec![format!("v{n}"), format!("Ab{n}"), format!("cd-{n}")];
+        let mut s = sealer("v1 v3 aB1 CD-2", b"");
+        assert_eq!(s.next("a", forms), ["v3", "Ab3", "cd-3"]);
+        // Each tag counts on its own, and on from its last number.
+        assert_eq!(s.next("a", forms), ["v4", "Ab4", "cd-4"]);
+        assert_eq!(s.next("b", |n| vec![n.to_string()]), ["1"]);
+        assert_eq!(s.next("a", |n| vec![n.to_string()]), ["5"]);
+    }
+
+    #[test]
+    fn a_replacement_is_added_once() {
+        let mut s = sealer("", b"");
+        s.sub("l", "b", Edge::Left);
+        for pair in ["=x", "same=same", "a=b", "a=b", "a=c", "w=v"] {
+            let (from, to) = pair.split_once('=').unwrap();
+            s.sub(from, to, Edge::Word);
+            s.whole(Kind::Label, from, to);
+            s.kept(Kind::Label, from, to);
+        }
+        s.sub("a", "b", Edge::Left);
+        s.sub("l", "b", Edge::Left);
+        // A text form only where the name has no sub of any kind.
+        for (from, to) in [("l", "z"), ("", "z"), ("t", "t"), ("t", "u"), ("t", "z")] {
+            s.text_form(from, to, Edge::Right);
+        }
+        let want = "l>b Left, a>b Word, a>c Word, w>v Word, a>b Left, t>u Right text only";
+        assert_eq!(subs(&s.r).join(", "), want);
+        assert_eq!(["w", "l", "v"].map(|w| s.word_sub(w)), [true, false, false]);
+
+        // Another kind has its own.
+        s.whole(Kind::Serial, "a", "c");
+        s.kept(Kind::Serial, "a", "c");
+        let show = |list: &[(Kind, String, String)]| {
+            let lines = list.iter().map(|(k, f, t)| format!("{k:?} {f}={t}"));
+            lines.collect::<Vec<_>>().join(", ")
+        };
+        let once = "Label a=b, Label w=v, Serial a=c";
+        assert_eq!(show(&s.r.whole_subs), once);
+        let kept = format!("Label =x, Label same=same, {once}");
+        assert_eq!(show(&s.r.kept), kept);
+
+        let mut add = |from: &str, to: &str, short| s.bin(from.into(), to.into(), short);
+        assert!(!add("ab", "ab", true) && add("ab", "cd", true) && !add("ab", "ef", false));
+        assert_eq!(bins(&s.r), "ab>cd short");
+    }
+
+    #[test]
+    fn an_ids_text_in_blobs_has_8_bytes_and_its_pseudonyms_length() {
+        let mut s = sealer("", b"");
+        s.ascii_bin("1234567", "1000001");
+        s.ascii_bin("12345678", "100000001");
+        assert!(s.r.bin.is_empty());
+        s.ascii_bin("12345678", "10000001");
+        assert_eq!(bins(&s.r), "12345678>10000001 & wide");
+        assert_eq!(utf16le("é\u{1f600}"), [0xe9, 0, 0x3d, 0xd8, 0, 0xde]);
+    }
+
+    /// Gives stand-ins to NAMES one after another, each written as
+    /// "PREFIX|NAME|PSEUDONYM|EDGE", and compares the blob subs with WANT.
+    /// A name of digits has one form, not three.
+    fn stand_ins(mut s: Sealer, names: &str, want: &str) {
+        for name in names.split(' ') {
+            let mut parts = name.split('|');
+            let [pre, name, pseudo, edge] = [(); 4].map(|()| parts.next().unwrap());
+            let mut edges = [Edge::Word, Edge::Right].into_iter();
+            let edge = edges.find(|e| format!("{e:?}") == edge);
+            s.name_bin_after(pre, name, pseudo, edge);
+        }
+        assert_eq!(bins(&s.r), want, "{names}");
+        // Text takes each back too, listed once for both encodings.
+        let back = s.r.bin_text.iter().map(|(f, t)| format!("{f}>{t}"));
+        let pairs = want.split([' ', ',']).filter(|w| w.contains('>'));
+        assert_eq!(back.collect::<Vec<_>>(), pairs.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn stand_ins_by_the_name_and_its_pseudonym() {
+        for (names, want) in [
+            // The pseudonym padded, in each form's case.
+            (
+                "|S4EWNX0N|SERIAL1|",
+                "S4EWNX0N>SERIAL1X & wide, s4ewnx0n>serial1x & wide",
+            ),
+            // As long as the pseudonym; under 8 bytes only as a word.
+            (
+                "|Abcdef|label1|",
+                "Abcdef>Label1 short Word & wide, abcdef>label1 short Word & wide, \
+                 ABCDEF>LABEL1 short Word & wide",
+            ),
+            // 8 bytes of UTF-8 are 7 units of UTF-16; M alone is upper case.
+            (
+                "|Mü34567|label1|",
+                "Mü34567>LABEL1XX, Mü34567>LABEL1X wide, mü34567>label1xx, mü34567>label1x wide",
+            ),
+            // One core for all forms; none for under 4 bytes or no name.
+            (
+                "|Abc|label1| LABEL=||label1|",
+                "Abc>Xx1 wide short Word, abc>xx1 wide short Word, ABC>XX1 wide short Word",
+            ),
+            // The same after another prefix, but another for another name of
+            // the same letters.  What has a stand-in keeps it, and its edge,
+            // and uses up no core.
+            (
+                "a/|12|host1|Right b/c/|12|host1|Word /d/|12|user1| a/|12|user2|Word e/|12|user3|",
+                "a/12>a/x1 short Right & wide Right, b/c/12>b/c/x1 short Word & wide Word, \
+                 /d/12>/d/x2 short Word & wide, e/12>e/x3 short Word & wide",
+            ),
+            // No core is another's tail: a number is used at one length.
+            (
+                "|1234|serial1| |12345|serial2|",
+                "1234>xxx1 short Word & wide, 12345>xxxx2 short Word & wide",
+            ),
+            // No pseudonym to pad: one that isn't ASCII, an empty one.
+            (
+                "|12345678|user1é| |87654321||",
+                "12345678>xxxxxxx1 & wide, 87654321>xxxxxxx2 & wide",
+            ),
+            // The first core is the name itself, which stays: as it is, not
+            // as it should be.
+            ("|xxx1|label1|", ""),
+        ] {
+            stand_ins(sealer("", b""), names, want);
+        }
+    }
+
+    #[test]
+    fn stand_ins_that_are_taken() {
+        // By another name, or its stand-in.
+        let want = "serial9x>user1xxx & wide, SERIAL9X>USER1XXX & wide, \
+                    12345678>xxxxxxx1 & wide, 87654321>xxxxxxx2 & wide";
+        let names = "|serial9x|user1| |12345678|serial9| |87654321|user1|";
+        stand_ins(sealer("", b""), names, want);
+        // By the text, in any case; by a blob in UTF-8.
+        let s = sealer("SERIAL1X, XXXXXXX1", b"");
+        stand_ins(s, "|12345678|serial1|", "12345678>xxxxxxx2 & wide");
+        let want = "12345678>xxxxxxx1, 12345678>serial1x wide";
+        stand_ins(sealer("", b"-serial1x"), "|12345678|serial1|", want);
+        // By a blob in UTF-16LE.
+        let want = "12345678>xxxxxxx1, 12345678>xxxxxxx2 wide";
+        let blob = utf16le("-xxxxxxx1");
+        stand_ins(sealer("", &blob), "|12345678|serial100|", want);
+        // By another name's stand-in in the other encoding (`name`, `namex`).
+        let want = "123é>namex short Word, 123é>name wide, 12é>xxx1 short Word, \
+                    12é>xx2 wide short Word, 12345>xxxx3 short Word & wide";
+        stand_ins(sealer("", b""), "|123é|name| |12é|name| |12345|name|", want);
+        // The text has the core, but not after the prefix.
+        let s = sealer("xx1 LABEL=xx2", b"");
+        stand_ins(s, "LABEL=|123|label1|", "LABEL=123>LABEL=xx1 & wide");
+        // Z's next core is itself, so it stays, also when z then gets j: as
+        // it is, not as it should be.
+        let s = sealer("LABEL=x LABEL=q", b"");
+        let want = "/by/Z>/by/X short Word & wide, /by/z>/by/x short Word & wide, \
+                    LABEL=z>LABEL=j short Word & wide";
+        stand_ins(s, "/by/|Z|label1| LABEL=|Z|label1|", want);
+        // x10 is X10 for Bcd and for BCD, which has a core of its own for
+        // where x10 is taken.  The pseudonym's case makes no other name.
+        let s = sealer("xx1 xx2 xx3 xx4 xx5 xx6 xx7 xx8 xx9", b"");
+        let want = "Bcd>X10 wide short Word, bcd>x10 wide short Word, BCD>X11 wide short Word, \
+                    LABEL=Bcd>LABEL=X10 & wide, LABEL=bcd>LABEL=x10 & wide, \
+                    LABEL=BCD>LABEL=X11 & wide, by/BCD>by/X10 short Word & wide, \
+                    by/bcd>by/x10 short Word & wide";
+        stand_ins(s, "|Bcd|label1| LABEL=|Bcd|LABEL1| by/|BCD|label1|", want);
+    }
+
+    /// Longer than a width in `format!` may be.  Not written out where it
+    /// fails.
+    #[test]
+    fn a_name_of_70_000_characters() {
+        let (name, to) = ("7".repeat(70_000), "x".repeat(69_994));
+        let to = format!("label1{to}");
+        let mut s = sealer("", b"");
+        s.name_bin(&name, "label1");
+        let wide = (utf16le(&name), utf16le(&to), false);
+        assert!(s.r.bin == [(name.clone().into(), to.clone().into(), false), wide]);
+        assert!(s.r.bin_text == [(name, to)]);
+    }
+
+    /// The Nth name of a length gets the Nth core, until there is none; the
+    /// names after that stay, and nothing says so: as it is, not as it should
+    /// be.
+    #[test]
+    fn cores_run_out() {
+        for (len, last, nths, cores) in [
+            (1, 8, &[1, 2, 3, 4, 5, 6, 7, 8][..], "x q z j k v w y"),
+            (2, 72, &[1, 9, 10, 72], "x1 x9 q1 y9"),
+            (3, 792, &[1, 10, 99, 100, 792], "xx1 x10 x99 qq1 y99"),
+        ] {
+            let mut s = sealer("", b"");
+            for n in 1..=last + 1 {
+                s.name_bin_after("LABEL=", &format!("{n:0len$}"), &format!("label{n}"), None);
+            }
+            assert_eq!(s.r.bin_text.len(), last);
+            for (n, core) in nths.iter().zip(cores.split(' ')) {
+                let pair = (format!("LABEL={n:0len$}"), format!("LABEL={core}"));
+                assert_eq!(s.r.bin_text[n - 1], pair);
+            }
+            // The first name's is still its own, after another prefix.
+            s.name_bin_after("/home/", &format!("{:0len$}", 1), "label1", None);
+            assert_eq!(s.r.bin_text[last].1[6..], cores[..len]);
+        }
+    }
+
+    #[test]
+    fn run_names_one_kind_before_another() {
+        let name = |kind, s: &str| Ident::Name(kind, s.into());
+        let mut c = Collector::new();
+        c.os_words.insert("frobos".into());
+        let form = ["x=", "/zelda", ""].map(String::from);
+        c.idents = vec![
+            Ident::Strip("s3same".into()),
+            Ident::Keyed(Kind::Secret, "/zelda".into(), vec![form]),
+            Ident::Keyed(Kind::Hostname, "nas".into(), vec![]),
+            name(Kind::Address, "zelda@example.org"),
+            name(Kind::Address, "amy@example.org"),
+            name(Kind::Address, "203.0.113.9"),
+            Ident::Hex("00bab10c".into(), "00bab10c".into(), Kind::Id),
+            Ident::Dec(12_235_020, 8), // 00bab10c is its hex form
+            name(Kind::Label, "deb13.lan:0"),
+            name(Kind::Label, "zelda@example.org"),
+            Ident::Path(Kind::Secret, "/zelda".into()),
+            name(Kind::User, "Frobos"),
+            name(Kind::User, "wilma"),
+            name(Kind::Serial, "s3same"),
+            name(Kind::Id, "plainid"),
+            Ident::Uuid([0x11; 16], Kind::MachineId),
+            Ident::Lvm("Q".repeat(32)),
+        ];
+        let hosts = ["debian", "deb13", "localhost.lan", "deb14", "deb13.lan"];
+        c.idents.extend(hosts.map(|h| name(Kind::Hostname, h)));
+        let r = Sealer::new(c).run();
+        let show = |e: &Entry| format!("{:?} {}>{}", e.kind, e.original, e.pseudonym);
+        assert_eq!(
+            r.entries.iter().map(show).collect::<Vec<_>>().join("\n"),
+            "Hostname deb13.lan>host1\nHostname deb13>host2\nHostname deb14>host3\n\
+             Id 12235020>10000010\nLabel zelda@example.org>label1\nSecret /zelda>REDACTED1\n\
+             User wilma>user1\nSerial s3same>serial1\nId plainid>name1\n\
+             MachineId 11111111111111111111111111111111>bd000000000040008000000000000001\n\
+             Uuid QQQQQQ-QQQQ-QQQQ-QQQQ-QQQQ-QQQQ-QQQQQQ>bkoLVM-0000-0000-0000-0000-0000-000001\n\
+             Address amy@example.org>address1\nAddress 203.0.113.9>address2\n\
+             Hostname nas>host4\nId s3same>stripped1"
+        );
+        let kept = r.kept.iter().map(|(k, w, why)| format!("{k:?} {w}: {why}"));
+        assert_eq!(
+            kept.collect::<Vec<_>>().join("\n"),
+            "Hostname debian: an installer's or the system's default\n\
+             Hostname localhost.lan: an installer's or the system's default\n\
+             User Frobos: the system's own name"
+        );
+        let got = r.text("x=/zelda s3same as3same deb13.lan 203.0.113.9Unable to find");
+        let want = "x=REDACTED1 serial1 astripped1 host1 address2Unable to find";
+        assert_eq!(got, want);
+    }
+
+    /// The folders of key files, learned first, lose the names in them, but
+    /// not a word that is only a key file's name.  Before `run` there are none.
+    #[test]
+    fn run_has_the_names_before_the_key_files() {
+        let mut s = sealer("", b"");
+        s.path(Kind::KeyFile, "/home/wilma/luks");
+        assert_eq!(s.r.entries[0].pseudonym, "/home/wilma/keyfile1");
+
+        let mut s = sealer("", b"");
+        let files = ["/home/wilma/luks", "/etc/luks/luks", "/srv/plum/a.key"];
+        s.c.idents = files.map(|f| Ident::Path(Kind::KeyFile, f.into())).into();
+        let user = Ident::Name(Kind::User, "wilma".into());
+        s.c.idents.extend([user, Ident::Strip("plum".into())]);
+        let made: Vec<_> = s.run().entries.into_iter().map(|e| e.pseudonym).collect();
+        let paths = "/home/user1/keyfile1 /etc/luks/keyfile2 /srv/stripped1/keyfile3.key";
+        assert_eq!(made.join(" "), format!("{paths} user1 stripped1"));
+    }
+
+    #[test]
+    fn run_adds_the_nodes_and_sorts() {
+        let mut s = sealer("", b"");
+        s.entry(Kind::Label, "data", "label1");
+        s.entry(Kind::Label, "music", "label2");
+        s.entry(Kind::Serial, "photos", "serial1");
+        for (from, edge) in [("bb", Edge::Any), ("aa", Edge::Word), ("aa", Edge::Left)] {
+            s.sub(from, "1", edge);
+        }
+        for from in ["ab", "cdef", "gh"] {
+            s.bin(from.into(), "x".repeat(from.len()).into(), false);
+        }
+        s.nodes = [
+            ["gpt/data", "another label's", " data"],
+            ["label/data", "another label's", " data"],
+            ["ufs/music", "another label's", "music "],
+            ["label/music", "n1", "music"], // its own
+            ["gpt/photos", "n2", " photos"],
+            ["gpt/photos", "an earlier label's", "photos "],
+            // As it is, not as it should be: gpt/data is another label's.
+            ["gpt_data", "n3", " data"],
+            ["gpt/gpt/data", "n4", "gpt/data "],
+        ]
+        .map(|node| node.map(String::from).into())
+        .to_vec();
+        let r = s.run();
+        let want = "gpt/gpt/data>n4 Word, label/music>n1 Word, gpt/photos>n2 Word, \
+                    gpt_data>n3 Word, aa>1 Word, aa>1 Left, bb>1 Any";
+        assert_eq!(subs(&r).join(", "), want);
+        assert_eq!(bins(&r), "cdef>xxxx, ab>xx, gh>xx");
+        assert_eq!(r.unredact(&r.text("gpt/photos")), "gpt/photos");
+    }
+
+    #[test]
+    fn default_hostnames() {
+        let mut s = sealer("", b"");
+        s.c.os_words.insert("frobos".into());
+        for h in ["", "(none)", "Localhost4", "Debian", "FrobOS"] {
+            assert!(s.generic_host(h), "{h}");
+        }
+        let own = ["mylocalhost", "debian2", "frobos.lan", "alice"];
+        assert_eq!(own.map(|h| s.generic_host(h)), [false; 4]);
+    }
+}

@@ -43,66 +43,70 @@ pub(super) fn fscrypt(name: &str) -> Option<String> {
     }
 }
 
-/// Where such a file system was mounted by `mount` in the log; else by fstab
-/// and the mountlist, or by what the file lists have.  The second value:
-/// whether it was open for certain.
-fn open_ones(facts: &Facts) -> (BTreeSet<String>, bool) {
-    let is = |t: &str| TYPES.contains(&t);
+/// The directories that were encrypted as a whole, and whether they were open
+/// for certain: only `mount` in the log tells that.  Without it they are those
+/// of fstab, the mountlist and the names in the file lists.
+fn encrypted(facts: &Facts) -> (BTreeSet<String>, bool) {
+    // autorewritten
+    let ours = |kind: &str| TYPES.contains(&kind);
     if let Some(mounts) = facts.mounts.here() {
-        let ours = mounts.iter().filter(|m| is(&m.fstype));
-        return (ours.map(|m| m.target.clone()).collect(), true);
+        let open = mounts.iter().filter(|m| ours(&m.fstype));
+        return (open.map(|m| m.target.clone()).collect(), true);
     }
+    let names = facts.names.kept.keys();
+    let mut all: BTreeSet<String> = names.filter_map(|n| mark(n)).collect();
     let lines = facts.fstab.here().into_iter().flatten();
-    let lines = lines.filter(|l| is(&l.fstype)).map(|l| l.file.clone());
+    all.extend(lines.filter(|l| ours(&l.fstype)).map(|l| l.file.clone()));
     let rows = facts.mountlist.here().into_iter().flatten();
-    let rows = rows.filter(|r| is(&r.format)).map(|r| r.mount.clone());
-    let names = facts.names.kept.keys().filter_map(|n| mark(n));
-    (lines.chain(rows).chain(names).collect(), false)
+    all.extend(rows.filter(|r| ours(&r.format)).map(|r| r.mount.clone()));
+    (all, false)
 }
 
+fn listed(dirs: &BTreeSet<String>) -> String {
+    let dirs: Vec<String> = dirs.iter().map(|d| show(d.as_bytes())).collect();
+    dirs.join(", ")
+}
+
+/// The open point about all that was encrypted and comes back readable.
 pub(super) fn plan(work: &mut Work<'_>) {
+    // autorewritten
     let facts = work.facts;
-    let (open, sure) = open_ones(facts);
-    let of_fs: BTreeSet<String> = facts.names.kept.keys().filter_map(|n| fscrypt(n)).collect();
+    let (whole, sure) = encrypted(facts);
+    let names = facts.names.kept.keys();
+    let in_part: BTreeSet<String> = names.filter_map(|n| fscrypt(n)).collect();
     let mut what = Vec::new();
-    if !open.is_empty() {
-        let all: Vec<String> = open.iter().map(|m| show(m.as_bytes())).collect();
-        let (one, all) = (all.len() == 1, all.join(", "));
-        what.push(match (sure, one) {
-            (true, true) => {
-                format!("{all} was encrypted.  Its files will be readable on the new disk.")
-            }
-            (true, false) => {
-                format!("{all} were encrypted.  Their files will be readable on the new disk.")
-            }
-            (false, _) => format!(
-                "{all} may have been encrypted.  Files that were open during the backup will be \
+    if !whole.is_empty() {
+        let says = match (sure, whole.len()) {
+            (true, 1) => "was encrypted.  Its files will be readable on the new disk.",
+            (true, _) => "were encrypted.  Their files will be readable on the new disk.",
+            (false, _) => {
+                "may have been encrypted.  Files that were open during the backup will be \
                  readable on the new disk."
-            ),
-        });
+            }
+        };
+        what.push(format!("{} {says}", listed(&whole)));
     }
-    if !of_fs.is_empty() {
-        let all: Vec<String> = of_fs.iter().map(|m| show(m.as_bytes())).collect();
+    if !in_part.is_empty() {
         what.push(format!(
             "{} had encrypted directories (.fscrypt is there).  Their files will be readable on \
              the new disk.",
-            all.join(", ")
+            listed(&in_part)
         ));
     }
     if what.is_empty() {
         return;
     }
+    let from = if sure && in_part.is_empty() {
+        (Whence::Log, "mount in Mondo's log")
+    } else {
+        (Whence::File, "the names in the backup")
+    };
     let words = Words {
         what: what.join("  "),
         why: "Mondo saves what it can read, and what was open during the backup it could read"
             .into(),
         risk: "anyone who has the disk can read them; encrypt them again after the restore".into(),
         ..Words::default()
-    };
-    let from = if sure && of_fs.is_empty() {
-        (Whence::Log, "mount in Mondo's log")
-    } else {
-        (Whence::File, "the names in the backup")
     };
     work.marks
         .left_out("encrypted_home", Vec::new(), from, words);

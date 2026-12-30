@@ -149,11 +149,12 @@ pub struct Failed {
     pub late: Late,
     /// The value of `STATE` for the undoing.
     state: Option<&'static str>,
-    /// That is still to come.
+    /// The undoing is still to come.
     is_owed: bool,
     /// What is there of it may go, for one that the live system needs.
     may_go: bool,
-    /// Not begun, for want of room or of the btrfs's top level; or deleted again.
+    /// Not begun, for want of room or of the btrfs's top level; or deleted again, where
+    /// nothing of it had failed.
     pub skipped: bool,
     /// The backup hasn't got it: no failure, if what was made of it is gone.
     pub is_absent: bool,
@@ -167,17 +168,21 @@ pub struct Failed {
 impl Failed {
     /// On one line, for the end of the run.
     pub fn text(&self) -> String {
-        let Self { cause, late: l, .. } = self;
-        let Some(name) = &l.name else {
-            return format!("the btrfs {}, after its snapshots: {cause}", l.fs);
+        // autorewritten
+        let Self { late, cause, .. } = self;
+        let Some(name) = &late.name else {
+            return format!("the btrfs {}, after its snapshots: {cause}", late.fs);
         };
-        let place = l.at.as_deref().unwrap_or_default();
-        let lacks = match l.kind {
-            Kind::Id => return format!("{name}: {cause}"),
-            Kind::ReadOnly => "it isn't read-only".to_string(),
-            Kind::Quota => "its quota isn't as it was".into(),
-            Kind::Mounts => format!("it isn't mounted at {place}"),
-            _ => {
+        let but = |lacks: &str| format!("{name}: restored, but {lacks}: {cause}");
+        match late.kind {
+            Kind::Id => format!("{name}: {cause}"),
+            Kind::ReadOnly => but("it isn't read-only"),
+            Kind::Quota => but("its quota isn't as it was"),
+            Kind::Mounts => {
+                let place = late.at.as_deref().unwrap_or_default();
+                but(&format!("it isn't mounted at {place}"))
+            }
+            Kind::Opens | Kind::Makes | Kind::Other => {
                 let how = if self.is_absent {
                     "the backup hasn't got it".to_string()
                 } else if self.skipped {
@@ -187,62 +192,64 @@ impl Failed {
                 };
                 let mut all = vec![format!("{name}: {how}")];
                 all.extend(self.what_is_left());
-                return all.join("; ");
+                all.join("; ")
             }
-        };
-        format!("{name}: restored, but {lacks}: {cause}")
+        }
     }
 
+    /// What the undoing left, or couldn't do, a sentence for each.
     fn what_is_left(&self) -> Vec<String> {
-        let why = self.stays.iter();
-        let mut out: Vec<String> = why
-            .map(|w| format!("what was made of it may still be there, and is NOT complete ({w})"))
-            .collect();
-        let Some(l) = &self.left else { return out };
-        if let Some(k) = &l.kept {
-            out.push(if l.is_whole {
-                format!("it is complete, but could only be left as {k}")
+        // autorewritten
+        let mut out = Vec::new();
+        if let Some(why) = &self.stays {
+            out.push(format!(
+                "what was made of it may still be there, and is NOT complete ({why})"
+            ));
+        }
+        let Some(left) = &self.left else { return out };
+        if let Some(kept) = &left.kept {
+            out.push(if left.is_whole {
+                format!("it is complete, but could only be left as {kept}")
             } else {
-                format!("what could be restored is in {k}")
+                format!("what could be restored is in {kept}")
             });
         }
-        if l.is_old {
+        if left.is_old {
             out.push(
                 "what an earlier restore left there is still in its place, and may not be complete"
                     .into(),
             );
         }
-        if l.is_empty {
+        if left.is_empty {
             out.push(match &self.late.at {
                 Some(place) if self.late.mounted => format!("{place} is empty"),
                 _ => "an empty subvolume is in its place".into(),
             });
         }
-        if !l.gone.is_empty() {
+        if let Some(first) = left.gone.first() {
             let gone = self.gone().join(", ");
-            out.push(if l.gone[0] == "info.json" {
+            out.push(if first == "info.json" {
                 format!("deleted beside it, so that Timeshift doesn't list it: {gone}")
             } else {
                 format!("deleted beside it, so that snapper doesn't list it: {gone}")
             });
         }
-        if l.is_listed {
+        if left.is_listed {
             out.push("Timeshift still lists that snapshot, for its other subvolume".into());
         }
-        out.extend(l.wrong.iter().cloned());
+        out.extend_from_slice(&left.wrong);
         out
     }
 
-    /// The files beside it that were deleted: by their places in the restored
-    /// tree, where that shows them.
+    /// The files beside it that were deleted: by their places in the backup, where
+    /// `Late::beside` has them, or else by their names.
     fn gone(&self) -> Vec<String> {
-        let names = self.left.iter().flat_map(|l| &l.gone);
-        let place = |n: &String| {
-            let mut all = self.late.beside.iter();
-            all.find(|b| b.rsplit('/').next() == Some(n))
-                .unwrap_or(n)
-                .clone()
+        let place = |name: &String| {
+            let mut beside = self.late.beside.iter();
+            let its = beside.find(|b| b.rsplit('/').next() == Some(name));
+            its.unwrap_or(name).clone()
         };
+        let names = self.left.iter().flat_map(|l| &l.gone);
         names.map(place).collect()
     }
 }

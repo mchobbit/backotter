@@ -1448,6 +1448,7 @@ const SECTOR: u64 = 512;
 /// CLUSTER sectors a cluster, as mkfs.fat 4.2 lays it out: ALIGNED as it does
 /// by itself, or with its `-a`.
 fn fat_total(sectors: u64, bits: u64, cluster: u64, aligned: bool) -> Option<u64> {
+    // autorewritten
     let step = if aligned { cluster } else { 1 };
     // FAT32 has 32 reserved, the others a root directory of 512 entries.
     let (reserved, root): (u64, u64) = if bits == 32 { (32, 0) } else { (1, 32) };
@@ -1456,6 +1457,7 @@ fn fat_total(sectors: u64, bits: u64, cluster: u64, aligned: bool) -> Option<u64
     // The first with room for all clusters and two more.
     let least = left * bits / (8 * cluster * SECTOR + 2 * bits);
     let mut fat = least.max(1).next_multiple_of(step);
+    // `least` is less than two sectors short, so the third at the latest has room.
     for _ in 0..8 {
         let clusters = left.checked_sub(2 * fat)? / cluster;
         if ((clusters + 2) * bits).div_ceil(8 * SECTOR) <= fat {
@@ -1477,80 +1479,79 @@ fn fat_total(sectors: u64, bits: u64, cluster: u64, aligned: bool) -> Option<u64
 /// The total must be right to the KiB, up to which `df` rounds.  FAT32 has nearly that of a FAT16
 /// with clusters half as big, and mkfs.fat makes either at any size.
 fn fat_bits(sectors: u64, total: u64) -> Option<(u64, Option<u64>)> {
+    // autorewritten
     let mut found = BTreeSet::new();
     // mkfs.fat makes whole tracks of it, as long as the disk says they are.
     for whole in [1, 16, 32, 63].map(|track| sectors / track * track) {
-        for (bits, power) in [12, 16, 32]
-            .iter()
-            .flat_map(|b| (0..8).map(move |p| (*b, p)))
-        {
-            let cluster = 1 << power;
-            let own = |aligned| Some(fat_total(whole, bits, cluster, aligned)?.div_ceil(2));
-            if [own(true), own(false)].contains(&Some(total / 1024)) {
-                found.insert((bits, cluster));
+        for bits in [12, 16, 32] {
+            for cluster in (0..8).map(|power| 1 << power) {
+                let shows = |aligned| {
+                    let shown = fat_total(whole, bits, cluster, aligned);
+                    shown.is_some_and(|s| s.div_ceil(2) == total / 1024)
+                };
+                if shows(true) || shows(false) {
+                    found.insert((bits, cluster));
+                }
             }
         }
     }
-    let (bits, cluster) = found.first().copied()?;
-    let one = found.iter().all(|f| f.0 == bits);
-    one.then(|| (bits, Some(cluster).filter(|_| found.len() == 1)))
+    // Sorted by the kind first: these two tell of all between them.
+    let (first, last) = (found.first()?, found.last()?);
+    (first.0 == last.0).then(|| (first.0, (first == last).then_some(first.1)))
 }
 
+/// The kind of each FAT: what the log tells, and on an ESP a guess.  All else is left to
+/// mkfs.fat.
 fn fat(work: &mut Work<'_>, names: &[String]) {
-    let mut guessed = Vec::new();
-    let fat = |n: &&String| work.contents[*n].kind == "vfat";
-    let mine: Vec<&String> = names.iter().filter(fat).collect();
-    for name in mine {
-        let Some((i, _)) = work.part(name) else {
+    // autorewritten
+    let (mut on, mut paths) = (Vec::new(), Vec::new());
+    for name in names {
+        let Some((i, _)) = work
+            .part(name)
+            .filter(|_| work.contents[name].kind == "vfat")
+        else {
             continue;
         };
-        let (device, sector) = (bytes(work, name), work.disks[i].sector);
+        let (device, usual) = (bytes(work, name), work.disks[i].sector == SECTOR);
         let at = format!("{}/content/fat_bits", work.path(name));
         // For smaller ones, and those with bigger sectors, it wasn't tried.
-        let known = (sector == SECTOR && device >= 64 * MIB)
-            .then(|| fat_bits(device / SECTOR, df(work, name)?.0))
-            .flatten();
-        let esp = work.contents[name]
-            .mount
-            .as_ref()
-            .is_some_and(|m| work.uefi && work.facts.esps.iter().any(|e| e.mount == *m));
-        let enough = if sector == SECTOR {
-            64 * MIB
-        } else {
-            260 * MIB
-        };
+        let tried = usual && device >= 64 * MIB;
+        let counted = tried.then(|| df(work, name)).flatten();
+        let known = counted.and_then(|(total, ..)| fat_bits(device / SECTOR, total));
+        // FAT32 has 65525 clusters or more: 256 MiB of them with 4096 bytes.
+        let enough = if usual { 64 * MIB } else { 260 * MIB };
         let (bits, cluster) = match known {
-            Some((b, c)) => {
+            Some((bits, cluster)) => {
                 work.marks.value(at, Whence::Log, DF);
-                (Some(b), c)
+                (Some(bits), cluster)
             }
-            None if esp && device >= enough => {
-                guessed.push((name.clone(), at));
+            None if device >= enough && is_esp(work, name) => {
+                on.push(name.as_str());
+                paths.push(at);
                 (Some(32), None)
             }
             None => (None, None),
         };
         if let Some(c) = work.contents.get_mut(name) {
-            c.fat_bits = bits;
-            c.cluster = cluster;
+            (c.fat_bits, c.cluster) = (bits, cluster);
         }
     }
-    if !guessed.is_empty() {
-        let on: Vec<String> = guessed.iter().map(|g| g.0.clone()).collect();
+    if !on.is_empty() {
         let words = Words {
             what: format!("FAT32 on {}", on.join(", ")),
             why: "the log's `df` doesn't tell whether it was FAT16 or FAT32".into(),
             risk: "some old firmware may not read the EFI system partition".into(),
             ..Words::default()
         };
-        let paths = guessed.into_iter().map(|g| g.1).collect();
-        work.marks.guess(
-            "fat_bits",
-            paths,
-            (Whence::Default, "usual for an ESP"),
-            words,
-        );
+        let from = (Whence::Default, "usual for an ESP");
+        work.marks.guess("fat_bits", paths, from, words);
     }
+}
+
+/// Whether the firmware starts the machine from the file system on NAME.
+fn is_esp(work: &Work<'_>, name: &str) -> bool {
+    let mount = work.contents[name].mount.as_ref();
+    work.uefi && work.facts.esps.iter().any(|e| Some(&e.mount) == mount)
 }
 
 pub(super) const LOST: &str = "what was there is lost: it must come from another backup";
@@ -1593,28 +1594,37 @@ fn unknown(why: &str) -> (String, &'static str) {
 /// no files.  It is only sure that there weren't any where Mondo looked there and
 /// the log shows no more in use than an empty one has.
 fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
+    // autorewritten
     let facts = work.facts;
+    let shown = show(mount.as_bytes());
+    let on = format!("{} ({shown})", work.called(name));
     let used = df_inodes(work, name).and_then(|r| r.used);
-    let on = format!("{} ({})", work.called(name), show(mount.as_bytes()));
-    let own = used.zip(inodes_of_none(kind));
-    let top = flow::on_top(work, name, mount);
-    let excluded = match top.filter(|_| !left::is_excluded(facts, mount)) {
+    let counted = used.zip(inodes_of_none(kind));
+    if let Some((used, (least, _))) = counted
+        && used <= least
+        && left::was_read(facts, mount)
+    {
+        let text = format!(
+            "{on} is made empty, as it was: `df -i` in Mondo's log shows no more inodes in use \
+             there than an empty {kind} has"
+        );
+        work.marks.note("was_empty", text);
+        return;
+    }
+    // Who excluded it knows of it, whatever was on top.
+    let top = if left::is_excluded(facts, mount) {
+        None
+    } else {
+        flow::on_top(work, name, mount)
+    };
+    let excluded = match top {
         Some(top) => format!(
-            "during the backup {} was {}, so the backup has no files of it",
-            show(mount.as_bytes()),
+            "during the backup {shown} was {}, so the backup has no files of it",
             top.shown(mount)
         ),
         None => excluded(facts, mount).into(),
     };
-    let (why, risk) = match own {
-        Some((used, (least, _))) if used <= least && left::was_read(facts, mount) => {
-            let text = format!(
-                "{on} is made empty, as it was: `df -i` in Mondo's log shows no more inodes in \
-                 use there than an empty {kind} has"
-            );
-            work.marks.note("was_empty", text);
-            return;
-        }
+    let (why, risk) = match counted {
         Some((used, (_, most))) if used <= most => {
             let why = format!(
                 "{excluded}.  It may have been empty: `df -i` in Mondo's log shows {used} inodes \
@@ -1644,27 +1654,11 @@ fn without_files(work: &mut Work<'_>, name: &str, mount: &str, kind: &str) {
 
 /// What is made but stays empty.
 fn empty(work: &mut Work<'_>) {
-    let facts = work.facts;
-    let was = |name: &str| {
-        let rows = facts.mountlist.here().into_iter().flatten();
-        let mut rows = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
-        rows.next()
-            .map(|r| format!(" ({})", show(r.format.as_bytes())))
-    };
-    let (mut parts, mut lvs, mut mounts) = (Vec::new(), Vec::new(), Vec::new());
-    for p in work.disks.iter().flat_map(|d| &d.parts) {
-        if !work.contents.contains_key(&p.name) && !p.no_content() {
-            parts.push((p.name.clone(), was(&p.name).unwrap_or_default()));
-        }
-    }
-    for l in &work.volumes.lvs {
-        if !work.contents.contains_key(&l.name) {
-            lvs.push((l.name.clone(), was(&l.name).unwrap_or_default()));
-        }
-    }
+    // autorewritten
+    let mut mounts = Vec::new();
     // `btrfs` has said it of each subvolume.
     for (name, c) in work.contents.iter().filter(|c| c.1.kind != btrfs::KIND) {
-        let empty = |m: &&String| *m != "/" && refuse::files_at(facts, m) == 0;
+        let empty = |m: &&String| *m != "/" && refuse::files_at(work.facts, m) == 0;
         if let Some(m) = c.mount.as_ref().filter(empty) {
             mounts.push((name.clone(), m.clone(), c.kind.clone()));
         }
@@ -1672,16 +1666,21 @@ fn empty(work: &mut Work<'_>) {
     for (name, mount, kind) in mounts {
         without_files(work, &name, &mount, &kind);
     }
-    for (code, all) in [("empty_partition", parts), ("empty_lv", lvs)] {
-        if all.is_empty() {
+    let parts = work.disks.iter().flat_map(|d| &d.parts);
+    let parts = parts.filter(|p| !p.no_content()).map(|p| &p.name);
+    let lvs = work.volumes.lvs.iter().map(|l| &l.name);
+    let without = |n: &&String| !work.contents.contains_key(*n);
+    let all: [(_, Vec<&String>); 2] = [
+        ("empty_partition", parts.filter(without).collect()),
+        ("empty_lv", lvs.filter(without).collect()),
+    ];
+    for (code, names) in all {
+        if names.is_empty() {
             continue;
         }
-        let paths = all.iter().map(|(n, _)| format!("{}/content", work.path(n)));
-        let paths = paths.collect();
-        let list: Vec<String> = all
-            .iter()
-            .map(|(n, w)| format!("{}{w}", work.called(n)))
-            .collect();
+        let path = |n: &&String| format!("{}/content", work.path(n));
+        let paths = names.iter().map(path).collect();
+        let list: Vec<String> = names.iter().map(|n| with_format(work, n)).collect();
         let words = Words {
             what: format!("{} is made, but stays empty", list.join(", ")),
             why: "nothing of it is in the backup".into(),
@@ -1691,6 +1690,14 @@ fn empty(work: &mut Work<'_>) {
         let from = (Whence::Record, MOUNTLIST);
         work.marks.left_out(code, paths, from, words);
     }
+}
+
+/// NAME as the user knows it, and the type that the mountlist has for it.
+fn with_format(work: &Work<'_>, name: &str) -> String {
+    let mut rows = work.facts.mountlist.here().into_iter().flatten();
+    let row = rows.find(|r| work.device(&r.device).as_deref() == Some(name));
+    let format = row.map_or_else(String::new, |r| format!(" ({})", show(r.format.as_bytes())));
+    format!("{}{format}", work.called(name))
 }
 
 #[cfg(test)]

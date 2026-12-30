@@ -530,87 +530,65 @@ impl App {
     }
 }
 
+const STICK_COPY: Writer = Writer { prefix: "bko-holt stick --copy: ", format: "bko-holt-stick-copy", schema: COPY_SCHEMA };
+
 impl App {
-    /// Whether the stick holds a copy of the chosen machine's layout, and
-    /// it is another layout than OWN's (compared as JSON).  No machine, no
-    /// copy, a refusal: false, nothing to say.
+    /// Whether the stick holds a copy of the chosen machine's layout, and it
+    /// is another layout than the one in the file OWN (compared as JSON).
+    /// No machine, no copy, a refusal: false, nothing to say.
     fn differs_from_stick(&mut self, own: &Path) -> bool {
-        let Some(m) = self.chosen().cloned() else { return false };
-        if !install_id_ok(&m.install_id) {
-            return false;
-        }
+        // autorewritten
+        let Some(id) = self.chosen().map(|m| m.install_id.clone()).filter(|id| install_id_ok(id)) else { return false };
         let out = self.session.path(STICK_NAME);
+        let Some((_, answer)) = self.copy_off_stick(&id, &out) else { return false };
+        let theirs = answer.ok().and_then(|_| std::fs::read(&out).ok());
         sys::wipe_file(&out);
-        let Some(cmd) = self.holt_cmd(&HoltCmd::StickCopy { install_id: &m.install_id, out: &out }) else { return false };
-        let x = wait(self.sys.start(cmd), &mut *self.sys);
-        let version = self.version.clone();
-        let doc = document(&x, "bko-holt-stick-copy").and_then(|v| same_version(v, COPY_SCHEMA, version.as_deref()));
-        let size = std::fs::symlink_metadata(&out).ok().filter(|f| f.is_file()).map(|f| f.len());
-        let theirs = match doc {
-            Ok(v) if x.code == Some(0) && v.get_str("install_id").is_some_and(|i| i.eq_ignore_ascii_case(&m.install_id)) && size.is_some() && v.get_u64("bytes") == size => std::fs::read(&out).ok(),
-            _ => None,
-        };
-        sys::wipe_file(&out);
-        let parse = |b: &[u8]| std::str::from_utf8(b).ok().and_then(|t| crate::json::parse(t).ok());
-        match (theirs, std::fs::read(own).ok()) {
-            (Some(a), Some(b)) => match (parse(&a), parse(&b)) {
-                (Some(a), Some(b)) => a != b,
-                _ => a != b,
-            },
-            _ => false,
+        let ours = std::fs::read(own).ok();
+        let (Some(theirs), Some(ours)) = (theirs, ours) else { return false };
+        match (parsed(&theirs), parsed(&ours)) {
+            (Some(theirs), Some(ours)) => theirs != ours,
+            // One isn't JSON: byte by byte.
+            _ => theirs != ours,
         }
     }
 
-    /// The stick's copy of the chosen machine's layout; ASKED: the
-    /// snapshot was asked for its own first, and holds none.  Err is why
-    /// there is none.
+    /// The stick's copy of the chosen machine's layout, as the layout file.
+    /// ASKED: the snapshot was asked for its own first, and holds none.
     fn stick_layout(&mut self, asked: bool) -> Result<PathBuf, NoLayout> {
-        let r = self.stick_copy(asked);
-        r.map_err(|mut n| {
-            n.none_in_backup = asked;
-            n
-        })
-    }
-
-    fn stick_copy(&mut self, asked: bool) -> Result<PathBuf, NoLayout> {
-        let Some(m) = self.chosen().cloned() else {
-            return Err(NoLayout::said(if asked { s::LAYOUT_NONE_TYPED_IN_BACKUP } else { s::LAYOUT_NONE_TYPED }));
+        // autorewritten
+        let none = |what: &str| NoLayout { none_in_backup: asked, ..NoLayout::said(what) };
+        let Some(id) = self.chosen().map(|m| m.install_id.clone()) else {
+            return Err(none(if asked { s::LAYOUT_NONE_TYPED_IN_BACKUP } else { s::LAYOUT_NONE_TYPED }));
         };
-        if !install_id_ok(&m.install_id) {
-            return Err(NoLayout::said(super::strings::LAYOUT_NO_ID));
+        if !install_id_ok(&id) {
+            return Err(none(s::LAYOUT_NO_ID));
         }
         let out = self.session.path(NAME);
-        sys::wipe_file(&out);
-        let Some(cmd) = self.holt_cmd(&HoltCmd::StickCopy { install_id: &m.install_id, out: &out }) else {
-            return Err(NoLayout::said(super::strings::LAYOUT_NO_HOLT));
+        let (run, answer) = self.copy_off_stick(&id, &out).ok_or_else(|| none(s::LAYOUT_NO_HOLT))?;
+        self.raw = raw_lines(&run);
+        let why = match answer {
+            Ok(v) => {
+                self.use_layout(&out, headers_kept(&v), false);
+                return Ok(out);
+            }
+            Err(Unusable::NotAsSaid) => none(s::LAYOUT_NOT_WRITTEN),
+            Err(Unusable::Refused(why)) => {
+                NoLayout { none_on_stick: is_refusal(&run, "no_layout"), ..none(&s::layout_refused(&why)) }
+            }
         };
-        let x = wait(self.sys.start(cmd), &mut *self.sys);
-        self.raw = raw_lines(&x);
-        let version = self.version.clone();
-        let doc = document(&x, "bko-holt-stick-copy").and_then(|v| same_version(v, COPY_SCHEMA, version.as_deref()));
-        let size = std::fs::symlink_metadata(&out).ok().filter(|f| f.is_file()).map(|f| f.len());
-        match doc {
-            // bko-holt's word for it, and the file it says it wrote.
-            Ok(v) if x.code == Some(0) && v.get_str("install_id").is_some_and(|i| i.eq_ignore_ascii_case(&m.install_id)) && size.is_some() && v.get_u64("bytes") == size => {
-                self.layout = Some(out.clone());
-                // A bko-holt from before open question 12 says none: it
-                // refused such a layout.
-                self.layout_headers = v.get_u64("luks_headers").unwrap_or(0);
-                self.layout_for = self.snap.clone();
-                self.layout_own = false;
-                Ok(out)
-            }
-            Ok(_) => {
-                sys::wipe_file(&out);
-                Err(NoLayout::said(super::strings::LAYOUT_NOT_WRITTEN))
-            }
-            Err(why) => {
-                sys::wipe_file(&out);
-                // bko-holt's line names itself; the words before it do too.
-                let why = why.strip_prefix("bko-holt stick --copy: ").unwrap_or(&why);
-                Err(NoLayout { what: super::strings::layout_refused(why), none_on_stick: is_refusal(&x, "no_layout"), none_in_backup: false })
-            }
-        }
+        sys::wipe_file(&out);
+        Err(why)
+    }
+
+    /// Have bko-holt copy the machine ID's layout off the stick to OUT, wiped
+    /// first: the run, and its document if OUT is as that says.  None: there is
+    /// no bko-holt.
+    fn copy_off_stick(&mut self, id: &str, out: &Path) -> Option<(sys::Output, Result<Value, Unusable>)> {
+        sys::wipe_file(out);
+        let cmd = self.holt_cmd(&HoltCmd::StickCopy { install_id: id, out })?;
+        let run = wait(self.sys.start(cmd), &mut *self.sys);
+        let answer = self.layout_answer(&STICK_COPY, &run, out, |v| is_of_machine(v, id));
+        Some((run, answer))
     }
 }
 

@@ -11,18 +11,114 @@ use super::{Level, Whence};
 use crate::report::Refusal;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// mkfs.f2fs makes none on less (1.16.0, run).
-pub(super) const F2FS_LEAST: u64 = 44 << 20;
-/// Nor mkfs.btrfs with its data twice too (7.3, run).
-const BTRFS_DUP_LEAST: u64 = 229 << 20;
-
-/// The same of mkfs.nilfs2: 8 segments for files and 8 that it keeps free, and a block
-/// (2.2.11, run).
-pub(super) const fn nilfs2_least(block: u64, per: u64) -> u64 {
-    16 * block * per + HEAD
+/// Whether the system is one of Ubuntu's family: that gives a release newer kernels
+/// than its programs.
+fn is_ubuntus(work: &Work<'_>) -> bool {
+    let os = work.facts.os_release.here();
+    let codename = os.and_then(|os| os.get("UBUNTU_CODENAME"));
+    work.system.0 == "ubuntu" || codename.is_some_and(|name| !name.is_empty())
 }
 
-const DEFAULT: &str = "mkfs's own values";
+/// Whether a btrfs mounted with OPTIONS has the free space tree, where they say it.  The
+/// last word on it counts.
+fn tree_by(options: &str) -> Option<bool> {
+    options.rsplit(',').find_map(|option| match option {
+        "space_cache=v2" => Some(true),
+        "space_cache" | "space_cache=v1" | "nospace_cache" => Some(false),
+        _ => None,
+    })
+}
+
+/// How the free space of the btrfs NAME was kept, `true` for the tree, and what says so:
+/// `mount`, which shows what was, else the options of the restored system.
+fn space_tree(work: &Work<'_>, name: &str) -> Option<(bool, &'static str)> {
+    // autorewritten
+    let own = |m: &&Mounted| m.fstype == KIND && work.device(&m.source).as_deref() == Some(name);
+    let mounts = work.facts.mounts.here().into_iter().flatten();
+    if let Some(tree) = mounts.filter(own).find_map(|m| tree_by(&m.options)) {
+        return Some((tree, "the options that `mount` shows"));
+    }
+    let content = &work.contents[name];
+    let lines = work.facts.fstab.here().into_iter().flatten();
+    let lines = lines.filter(|l| content.is_at(&l.file));
+    let mut asked: Vec<bool> = lines.filter_map(|l| tree_by(&l.options)).collect();
+    if content.is_at("/") {
+        for (_, line) in command_lines(work.facts) {
+            let flags = line.iter().filter(|(key, _)| key == "rootflags");
+            asked.extend(flags.filter_map(|(_, options)| tree_by(options.as_ref()?)));
+        }
+    }
+    // With an option for the old way the kernel doesn't mount a btrfs that has the tree;
+    // with one for the tree it makes it.  So a single one for the old way decides.
+    let tree = asked.iter().all(|tree| *tree);
+    (!asked.is_empty()).then_some((tree, "the options that the system mounts it with"))
+}
+
+/// What `df` counts on the btrfs NAME, in bytes: all it has, by how often it writes the
+/// data.
+fn df_total(work: &Work<'_>, name: &str) -> Option<u64> {
+    let mut rows = work.facts.df.here()?.iter();
+    let own = rows.find(|r| work.device(&r.device).as_deref() == Some(name))?;
+    own.total.checked_mul(1024)
+}
+
+/// The bytes that the device NAME had, whatever the user says it shall have.
+fn device_had(work: &Work<'_>, name: &str) -> Option<u64> {
+    // autorewritten
+    if !fs::resized(work, name) {
+        return Some(bytes(work, name)).filter(|size| *size > 0);
+    }
+    let device = format!("/dev/{name}");
+    let disks = work.facts.fdisk.here()?.iter();
+    let mut parts = disks.flat_map(|disk| disk.parts.iter().map(move |part| (disk, part)));
+    let (disk, part) = parts.find(|(_, part)| part.device == device)?;
+    let sector = u64::from(disk.sector_size.unwrap_or(512));
+    part.sectors.checked_mul(sector)
+}
+
+/// What `df`'s number says of the btrfs on a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Counted {
+    /// Nothing, or that it fills its device.
+    Whole,
+    /// Its data is there twice.
+    Half,
+    /// It had less room, the first number of bytes on a device of the second: it was
+    /// smaller than its device, or on two of different sizes with everything on both.
+    Less(u64, u64),
+}
+
+/// What `df` says of the btrfs on NAME.
+///
+/// # Errors
+///
+/// It counts more than the device has.
+fn counted(work: &Work<'_>, name: &str) -> Result<Counted, Refusal> {
+    // autorewritten
+    let (Some(total), Some(had)) = (df_total(work, name), device_had(work, name)) else {
+        return Ok(Counted::Whole);
+    };
+    if total > had {
+        return Err(btrfs::several(&format!(
+            "`df` in Mondo's log counts {} KiB on the one on {}, which has only {} KiB",
+            total / 1024,
+            work.called(name),
+            had / 1024
+        )));
+    }
+    // Less than 1 MiB.
+    let rounding = |left: u64| left < 1 << 20;
+    Ok(if rounding(had - total) {
+        Counted::Whole
+    } else if had.checked_sub(total * 2).is_some_and(rounding) {
+        Counted::Half
+    } else {
+        Counted::Less(total, had)
+    })
+}
+
+/// Nor mkfs.btrfs with its data twice too (7.3, run).
+const BTRFS_DUP_LEAST: u64 = 229 << 20;
 
 /// What mkfs.btrfs turns on by itself, by its own release: each is made for the kernel of
 /// its number, and no record has another one.  And whether an older kernel can read the file
@@ -37,102 +133,6 @@ const FEATURES: [((u32, u32), &str, bool); 5] = [
 const NEW_KERNEL: (u32, u32) = (6, 19);
 /// It is written so that `df` counts it once.
 const DUP: &str = "dup";
-
-/// Whether the system is one of Ubuntu's family: that gives a release newer kernels
-/// than its programs.
-fn is_ubuntus(work: &Work<'_>) -> bool {
-    let os = work.facts.os_release.here();
-    let has = |k: &str| os.and_then(|os| os.get(k)).is_some_and(|v| !v.is_empty());
-    work.system.0 == "ubuntu" || has("UBUNTU_CODENAME")
-}
-
-/// How the free space of the btrfs NAME was kept, `Some(true)` for the tree, and what says
-/// so: `mount`, which shows what was, else the options of the restored system.  With one
-/// for the old way the kernel doesn't mount a btrfs that has the tree; with one for the
-/// tree it makes it.
-fn space_tree(work: &Work<'_>, name: &str) -> Option<(bool, &'static str)> {
-    let facts = work.facts;
-    let of = |options: &str| {
-        options.split(',').rev().find_map(|o| match o {
-            "space_cache=v2" => Some(true),
-            "space_cache" | "space_cache=v1" | "nospace_cache" => Some(false),
-            _ => None,
-        })
-    };
-    let all = facts.mounts.here().into_iter().flatten();
-    let own = |m: &&Mounted| m.fstype == KIND && work.device(&m.source).as_deref() == Some(name);
-    if let Some(tree) = all.filter(own).find_map(|m| of(&m.options)) {
-        return Some((tree, "the options that `mount` shows"));
-    }
-    let content = &work.contents[name];
-    let lines = facts.fstab.here().into_iter().flatten();
-    let lines = lines.filter(|l| content.is_at(&l.file));
-    let mut asked: Vec<bool> = lines.filter_map(|l| of(&l.options)).collect();
-    if content.is_at("/") {
-        for (_, c) in command_lines(facts) {
-            let flags = c.iter().filter(|(k, _)| k == "rootflags");
-            asked.extend(flags.filter_map(|(_, v)| of(v.as_ref()?)));
-        }
-    }
-    let tree = !asked.is_empty() && asked.iter().all(|t| *t);
-    (!asked.is_empty()).then_some((tree, "the options that the system mounts it with"))
-}
-
-/// What `df` counts on the btrfs NAME: all it has, by how often it writes the data.
-fn total(work: &Work<'_>, name: &str) -> Option<u64> {
-    let rows = work.facts.df.here()?.iter();
-    let mut own = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
-    own.next()?.total.checked_mul(1024)
-}
-
-/// The size that the device NAME had, whatever the user says it shall have.
-fn had(work: &Work<'_>, name: &str) -> Option<u64> {
-    if !fs::resized(work, name) {
-        return Some(bytes(work, name)).filter(|b| *b > 0);
-    }
-    let device = format!("/dev/{name}");
-    let disks = work.facts.fdisk.here()?.iter();
-    let mut parts = disks.flat_map(|d| d.parts.iter().map(move |p| (d, p)));
-    let (d, p) = parts.find(|(_, p)| p.device == device)?;
-    p.sectors
-        .checked_mul(u64::from(d.sector_size.unwrap_or(512)))
-}
-
-/// What `df`'s number says of the btrfs on a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Counted {
-    /// Nothing, or that it fills its device.
-    Whole,
-    /// Its data is there twice.
-    Half,
-    /// It had less room: it was smaller than its device, or on two of different
-    /// sizes with everything on both.
-    Less(u64, u64),
-}
-
-/// The smallest amount that isn't one of rounding.
-const SOME: u64 = 1 << 20;
-
-fn counted(work: &Work<'_>, name: &str) -> Result<Counted, Refusal> {
-    let (Some(total), Some(had)) = (total(work, name), had(work, name)) else {
-        return Ok(Counted::Whole);
-    };
-    if total > had {
-        return Err(btrfs::several(&format!(
-            "`df` in Mondo's log counts {} KiB on the one on {}, which has only {} KiB",
-            total / 1024,
-            work.called(name),
-            had / 1024
-        )));
-    }
-    Ok(if had - total < SOME {
-        Counted::Whole
-    } else if had.checked_sub(total * 2).is_some_and(|n| n < SOME) {
-        Counted::Half
-    } else {
-        Counted::Less(total, had)
-    })
-}
 
 /// How the btrfs on each of NAMES is made.  Returns what `df` counts there.
 ///
@@ -241,6 +241,11 @@ pub(super) fn btrfs(
     Ok(out)
 }
 
+/// mkfs.f2fs makes none on less (1.16.0, run).
+pub(super) const F2FS_LEAST: u64 = 44 << 20;
+
+const DEFAULT: &str = "mkfs's own values";
+
 /// Those of NAMES that are a KIND.
 fn mine(work: &Work<'_>, names: &[String], kind: &str) -> Vec<String> {
     let all = names.iter().filter(|n| work.contents[*n].kind == kind);
@@ -348,6 +353,12 @@ pub(super) fn f2fs(work: &mut Work<'_>, names: &[String]) {
     };
     let from = (Whence::Default, DEFAULT);
     work.marks.guess("f2fs_features", paths, from, words);
+}
+
+/// The same of mkfs.nilfs2: 8 segments for files and 8 that it keeps free, and a block
+/// (2.2.11, run).
+pub(super) const fn nilfs2_least(block: u64, per: u64) -> u64 {
+    16 * block * per + HEAD
 }
 
 /// What a NILFS2 has before its first segment: from the log of a real one.

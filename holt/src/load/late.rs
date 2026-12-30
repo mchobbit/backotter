@@ -751,3 +751,320 @@ impl Lacks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Kind::{Id, Makes, Mounts, Opens, Other, Quota, ReadOnly};
+
+    fn with<T>(mut x: T, set: impl FnOnce(&mut T)) -> T {
+        set(&mut x);
+        x
+    }
+
+    /// A step for all snapshots of the btrfs FS.
+    fn all_of(fs: &str, kind: Kind) -> Late {
+        with(Late::default(), |l| (l.fs, l.kind) = (fs.into(), kind))
+    }
+
+    /// A step for the snapshot NAME of the btrfs "u".
+    fn of(name: &str, kind: Kind) -> Late {
+        with(all_of("u", kind), |l| l.name = Some(name.into()))
+    }
+
+    /// One that makes it, with an undoing; IDS as in `Late`.
+    fn makes(name: &str, ids: (u64, u64)) -> Late {
+        let mut undo = Cmd::new(&[name]);
+        undo.env.push(("A".into(), "b".into()));
+        let undo = Some(Box::new(undo));
+        with(of(name, Makes), |l| (l.ids, l.undo) = (ids, undo))
+    }
+
+    fn live(l: Late) -> Late {
+        with(l, |l| l.is_live = true)
+    }
+
+    fn on_v(l: Late) -> Late {
+        with(l, |l| l.fs = "v".into())
+    }
+
+    fn failed(l: &Late, status: i32) -> Failed {
+        let mut r = Run::default();
+        r.fail(l, "sh:\n why", Some(status));
+        r.failed.remove(0)
+    }
+
+    #[test]
+    fn what_the_live_system_lacks() {
+        // autorewritten
+        let line = Some(("a/b".to_string(), "/m".to_string()));
+        let l = with(live(of("a", Quota)), |l| l.line = line);
+        let text = "the btrfs snapshot a isn't as it was, and is a part of the live system, as fstab mounts a/b at /m without nofail or noauto";
+        assert_eq!(l.lacks().unwrap(), text);
+        let l = with(l, |l| (l.name, l.kind) = (Some("a/b".into()), Makes));
+        let text = "the btrfs snapshot a/b couldn't be restored, and is a part of the live system, as fstab mounts it at /m without nofail or noauto";
+        assert_eq!(l.lacks().unwrap(), text);
+        assert_eq!(with(l, |l| l.is_live = false).lacks(), None);
+        assert_eq!(live(all_of("u", Makes)).lacks(), None);
+    }
+
+    /// The line for each failure, and what is left in its order.
+    #[test]
+    fn what_is_said_of_one() {
+        // autorewritten
+        let at = |l| with(l, |l: &mut Late| l.at = Some("/s/a".into()));
+        for (kind, text) in [
+            (Id, "a: why"),
+            (ReadOnly, "a: restored, but it isn't read-only: why"),
+            (Quota, "a: restored, but its quota isn't as it was: why"),
+            (Mounts, "a: restored, but it isn't mounted at /s/a: why"),
+            (Other, "a: failed: why"),
+        ] {
+            assert_eq!(failed(&at(of("a", kind)), 1).text(), text);
+        }
+        let of_all = failed(&all_of("u", Makes), 1).text();
+        assert_eq!(of_all, "the btrfs u, after its snapshots: why");
+        let mut f = failed(&at(of("a", Makes)), 1);
+        (f.late.mounted, f.stays) = (true, Some("no".into()));
+        let beside = ["/s/xinfo.xml", "/s/info.xml", "/t/info.xml"];
+        f.late.beside = beside.map(String::from).into();
+        let left = f.left.insert(Left::default());
+        (left.is_empty, left.is_old, left.is_listed) = (true, true, true);
+        (left.kept, left.gone) = (Some("k".into()), vec!["info.xml".into(), "g.cfg".into()]);
+        left.wrong = vec!["w1".into(), "w2".into()];
+        let text = "a: failed: why; what was made of it may still be there, and is NOT complete (no); what could be restored is in k; what an earlier restore left there is still in its place, and may not be complete; /s/a is empty; deleted beside it, so that snapper doesn't list it: /s/info.xml, g.cfg; Timeshift still lists that snapshot, for its other subvolume; w1; w2";
+        assert_eq!(f.text(), text);
+        (f.skipped, f.stays, f.late.mounted) = (true, None, false);
+        let left = f.left.insert(Left::default());
+        (left.is_empty, left.is_whole) = (true, true);
+        (left.kept, left.gone) = (Some("k".into()), vec!["info.json".into(), "x".into()]);
+        let text = "a: skipped, why; it is complete, but could only be left as k; an empty subvolume is in its place; deleted beside it, so that Timeshift doesn't list it: info.json, x";
+        assert_eq!(f.text(), text);
+        (f.is_absent, f.left, f.stays) = (true, None, Some("no".into()));
+        let text = "a: the backup hasn't got it; what was made of it may still be there, and is NOT complete (no)";
+        assert_eq!(f.text(), text);
+    }
+
+    #[test]
+    fn whose_turn_it_is() {
+        // autorewritten
+        let mut r = Run::default();
+        // Its flag only: it is there.
+        r.fail(&of("a", ReadOnly), "x", Some(1));
+        assert_eq!(r.turn(&of("a", Makes)), Turn::Run);
+        r.fail(&all_of("v", Opens), "x", Some(32));
+        r.fail(&of("a", Makes), "x", Some(1));
+        r.fail(&all_of("u", Other), "x", Some(1));
+        let shut = || Turn::Fail("its btrfs's top level couldn't be mounted".into());
+        let turns = [Makes, Quota, Id].map(|kind| r.turn(&of("a", kind)));
+        assert_eq!(turns, [Turn::Skip, Turn::Skip, Turn::Run]);
+        let turns = [Makes, Mounts, Id].map(|kind| r.turn(&on_v(of("a", kind))));
+        assert_eq!(turns, [shut(), shut(), Turn::Skip]);
+        let turns = [of("b", Makes), all_of("u", Other), all_of("v", Other)].map(|l| r.turn(&l));
+        assert_eq!(turns, [Turn::Run, Turn::Run, Turn::Skip]);
+        r.fail(&on_v(makes("b", (1, 1))), "x", None);
+        assert_eq!(r.turn(&on_v(of("b", Makes))), Turn::Skip, "it is said once");
+        let skipped = r.failed.iter().map(|f| f.skipped);
+        assert!(skipped.eq([false, false, false, true]), "{r:?}");
+        assert!(r.owed().is_empty(), "{r:?}");
+    }
+
+    /// Whether there is no room, it is skipped, the backup hasn't got it, and what is there
+    /// of it may go; and the `STATE` for its undoing.
+    #[test]
+    fn what_a_failure_means() {
+        // autorewritten
+        let (no, yes) = (false, true);
+        let (full, quota) = ("x: No space left on device (28)", "Disk quota exceeded");
+        for (kind, why, status, is, state) in [
+            (Makes, "a quota", 1, [no, no, no, yes], None),
+            (Makes, full, 1, [yes, no, no, yes], Some("no-room")),
+            (Makes, quota, 1, [yes, no, no, yes], Some("no-room")),
+            (Makes, "x", 28, [yes, yes, no, no], Some("no-room")),
+            (Makes, "x", 44, [no, no, yes, no], Some("not-there")),
+            (Quota, full, 28, [no, no, no, yes], None),
+            (ReadOnly, "x", 44, [no, no, no, yes], None),
+        ] {
+            let case = format!("{kind:?}, {why}, {status}");
+            let (l, status) = (with(makes("a", (1, 1)), |l| l.kind = kind), Some(status));
+            let mut r = Run::default();
+            r.fail(&l, why, status);
+            let f = &r.failed[0];
+            let was = [l.is_full(why, status), f.skipped, f.is_absent, f.may_go];
+            assert_eq!(was, is, "{case}");
+            assert_eq!(f.cause, if is[0] { "no room" } else { why }, "{case}");
+            let is_missing = r.turn(&of("a", Mounts)) == Turn::Skip;
+            assert_eq!(is_missing, kind == Makes, "{case}");
+            assert!(l.may_fail(status), "{case}");
+            assert_eq!(live(l).may_fail(status), is[2], "a live one: {case}");
+            let next = of("b", Makes);
+            let next = [of("b", Quota), live(next.clone()), on_v(next.clone()), next];
+            let states = next.map(|l| r.state(&l, &[]));
+            let last = is[0].then_some("no-room");
+            assert_eq!(states, [None, None, None, last], "{case}");
+            let mut env = vec![("A".to_string(), "b".to_string())];
+            env.extend(state.map(|s| ("BKO_HOLT_SNAPSHOT".into(), s.into())));
+            assert_eq!(r.owed()[0].1.env, env, "{case}");
+        }
+        assert!(live(of("a", Id)).may_fail(Some(1)));
+        assert_eq!(FREE, "free", "as btrfs-snapshots.md tells the user");
+        assert_eq!(cause("\n sh ended:"), "sh ended");
+        assert_eq!(cause("sh ended:\n\n one \n two \n"), "two");
+        assert_eq!(cause("sh failed (exit status: 1): full: "), "full");
+        assert_eq!(cause("sh failed (1): full:\none\ntwo"), "full: two");
+        assert_eq!(cause("sh (1): full\none"), "one");
+    }
+
+    /// Without room for a live one, L, the others go, the oldest first; but not what L is
+    /// made from ("base", as "lost" isn't there) or clones from.
+    #[test]
+    fn what_goes_for_the_live_system() {
+        // autorewritten
+        let l = with(live(of("l", Makes)), |l| {
+            l.bases = ["lost", "base", "base2"].map(String::from).into();
+            l.clones = Some("clone".into());
+        });
+        // (Those that are made from "b" aren't the live system's, or not made here.)
+        let b = with(l.clone(), |l| l.bases = vec!["b".into()]);
+        let flag = with(b.clone(), |l| l.kind = ReadOnly);
+        let old = with(b.clone(), |l| l.is_live = false);
+        // (The first step to come counts, and the last.)
+        let first = with(l.clone(), |l| l.clones = None);
+        let last = with(l.clone(), |l| l.bases = vec!["other".into()]);
+        let rest = [first, flag, old, on_v(b), last];
+        let rest = rest.map(|l| with(Cmd::default(), |c| c.late = Some(l)));
+        let mut r = Run::default();
+        r.done(&live(makes("root", (0, 0))));
+        r.done(&of("flag", ReadOnly));
+        r.done(&on_v(makes("a", (0, 0))));
+        let made = [("clone", 1), ("base", 2), ("base2", 7), ("whole", 4)];
+        let more = [("b", 6), ("a", 6), ("dropped", 0)];
+        for (name, id) in made.into_iter().chain(more) {
+            r.done(&makes(name, (id, 9 - id)));
+        }
+        r.fail(&live(makes("root", (0, 0))), "why", Some(1));
+        r.fail(&of("flag", ReadOnly), "why", Some(1));
+        r.fail(&makes("absent", (0, 0)), "why", Some(44));
+        r.fail(&makes("kept", (8, 8)), "why", Some(1));
+        r.fail(&makes("dropped", (0, 0)), "why", Some(1));
+        r.dropped();
+        r.fail(&makes("lost", (3, 6)), "why", Some(1));
+        let mut went = Vec::new();
+        while let Some(old) = r.oldest("u", &rest).filter(|_| went.len() < 9) {
+            let name = old.name.clone().unwrap();
+            let ends = [("whole", 45), ("a", 1), ("kept", 45)];
+            let status = ends.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
+            assert_eq!(r.gone(&old, status, &l), status != Some(45), "{name}");
+            went.push(name);
+        }
+        let left = r.oldest("v", &[]).and_then(|l| l.name);
+        assert_eq!(left.as_deref(), Some("a"), "that of the other btrfs");
+        assert_eq!(went, ["lost", "whole", "a", "b", "base2", "kept"]);
+        let texts: Vec<_> = r.failed.iter().skip(5).map(Failed::text).collect();
+        let why = "deleted again, as l, which the live system needs, had no room";
+        let all = format!(
+            "lost: failed: why; {why}\na: skipped, no room: to be {why}, but that failed\nb: skipped, no room: {why}\nbase2: skipped, no room: {why}"
+        );
+        assert_eq!(texts.join("\n"), all);
+        let states = ["new", "base", "clone"].map(|n| r.state(&of(n, Makes), &rest));
+        assert_eq!(states, [Some(NO_ROOM), None, None]);
+        let advice = "it doesn't fit, not even without the snapshots lost, a, b, base2: delete some of the old snapshots that this run didn't make, by hand (whole, kept), and run the restore stage again, or use a bigger disk";
+        assert_eq!(r.advice(&l, "x", Some(28)), advice);
+        let other = r.advice(&on_v(l.clone()), "x", Some(28));
+        assert_eq!(other, "it doesn't fit: use a bigger disk");
+        assert_eq!(r.advice(&l, "x", Some(1)), AGAIN);
+        // The undoing, once: those with an ID of fstab's first.
+        (6..8).for_each(|n| r.failed[n].late.is_by_id = true);
+        let owed: Vec<_> = r.owed().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(owed, [6, 7, 0, 2, 4, 8, 5, 3]);
+        assert!(r.owed().is_empty());
+    }
+
+    /// What the backup hasn't got is a failure where what was made of it stays.
+    #[test]
+    fn what_the_undoing_left() {
+        // autorewritten
+        let wrong = with(Left::default(), |l| l.wrong = vec!["w".into()]);
+        let start = "the btrfs snapshot a couldn't be restored, and is a part of the live system";
+        let (clean, absent) = (Some(Left::default()), "the backup hasn't got it");
+        for (status, left, why, cause) in [
+            (44, clean.clone(), None, "why"),
+            (44, None, None, absent),
+            (44, Some(wrong), None, absent),
+            (44, clean.clone(), Some("sh:\nno"), absent),
+            (1, clean, Some("no"), "why"),
+        ] {
+            let mut r = Run::default();
+            for name in ["first", "a", "last"] {
+                r.fail(&live(of(name, Makes)), "why", Some(status));
+            }
+            let lacks = r.undone(1, left.clone(), why);
+            let (f, is_wrong) = (&r.failed[1], cause == absent);
+            let case = format!("{status}, {why:?}: {f:?}");
+            let text = format!("{start}: {}\n    {AGAIN}", f.text());
+            assert_eq!(lacks, is_wrong.then_some(text), "{case}");
+            assert_eq!(f.is_absent, status == 44 && !is_wrong, "{case}");
+            assert_eq!((&*f.cause, &f.left), (cause, &left), "{case}");
+            assert_eq!(f.stays.as_deref(), why.map(|_| "no"), "{case}");
+            r.failed[2].late.is_live = false;
+            assert_eq!(r.undone(2, None, None), None, "not a live one: {case}");
+        }
+    }
+
+    /// The mark, which read back is what was written; one that can't be read hides nothing.
+    #[test]
+    fn the_mark_of_the_missing() {
+        // autorewritten
+        let a = of("a \"b\"\n", Makes);
+        let mut all =
+            [(a, 1), (of("c", Quota), 1), (of("d", Makes), 44)].map(|(l, s)| failed(&l, s));
+        all[1].late.kept_at = Some("/k".into());
+        let a = &mut all[0];
+        (a.late.at, a.late.kept_at) = (Some("/s/a".into()), Some("/k".into()));
+        a.late.beside = vec!["/s/x".into(), "/s/info.xml".into()];
+        let left = a.left.insert(Left::default());
+        (left.kept, left.gone) = (Some("k".into()), vec!["info.xml".into()]);
+        let m = Missing::of(&all, 5);
+        let mark = r#"{"total":5,"due":false,"missing":[{"path":"a \"b\"\n","state":"incomplete","at":"/s/a","gone":["/s/info.xml"],"kept_as":"k","kept_at":"/k","text":"a \"b\"\n: failed: why; what could be restored is in k; deleted beside it, so that snapper doesn't list it: /s/info.xml"},{"path":"c","state":"inexact","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"c: restored, but its quota isn't as it was: why"},{"path":"d","state":"not-in-backup","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"d: the backup hasn't got it"}]}"#;
+        assert_eq!(m.mark(), format!("{mark}\n"));
+        assert_eq!(Missing::read(&m.mark()), m);
+        let due = with(m, |m| m.due = true);
+        assert_eq!(Missing::read(&due.mark()), due);
+        for bad in ["", "{", "[]", r#"{"total": 5, "missing": []}"#] {
+            let m = Missing::read(bad);
+            assert!(m.due && m.total == 0, "{bad}: {m:?}");
+            assert_eq!(m.text(), "a step after its btrfs snapshots failed", "{bad}");
+            assert_eq!(m.all[0].text, "which ones can't be read any more", "{bad}");
+        }
+        let odd = Missing::read(r#"{"missing":[7,{"path":"a","state":"?","gone":[7,"x"]}]}"#);
+        let a = |x: &mut Lacks| (x.path, x.gone) = (Some("a".into()), vec!["x".into()]);
+        let all = [Lacks::default(), with(Lacks::default(), a)];
+        assert_eq!((odd.total, odd.due, &*odd.all), (0, true, &all[..]));
+        assert_eq!(odd.all[1].state, State::Incomplete);
+    }
+
+    #[test]
+    fn how_many_are_missing() {
+        // autorewritten
+        // The backup hasn't got "c" and "d".
+        let missing = |names: &str, total| {
+            let status = |n| if n < 'c' { 1 } else { 44 };
+            let kind = |n| if n == 'b' { Quota } else { Makes };
+            let one = |n: char| failed(&of(&n.to_string(), kind(n)), status(n));
+            Missing::of(&names.chars().map(one).collect::<Vec<_>>(), total)
+        };
+        let all = [("a", 0), ("ca", 3), ("bab", 3), ("dc", 3)].map(|(n, m)| missing(n, m));
+        let expected = [
+            "its only btrfs snapshot wasn't restored completely: a",
+            "1 of 3 btrfs snapshots wasn't restored completely: a; the backup hasn't got the btrfs snapshot c",
+            "2 of 3 btrfs snapshots weren't restored completely: b, a",
+            "the backup hasn't got the btrfs snapshots d, c",
+        ];
+        assert_eq!(all.each_ref().map(Missing::text), expected);
+        assert!(!all[3].is_failure());
+        let state = |kind| Missing::of(&[failed(&of("a", kind), 1)], 1).all[0].state;
+        assert_eq!([Makes, Other].map(state), [State::Incomplete; 2]);
+        let states = [ReadOnly, Quota, Mounts, Id].map(state);
+        assert_eq!(states, [State::Inexact; 4]);
+    }
+}

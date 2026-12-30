@@ -811,7 +811,10 @@ mod tests {
         let doc = parse(&text).unwrap();
         assert_eq!(doc.get_u64("sequence"), Some(7));
         let of = |key| doc.at(&["machine", key]).and_then(|v| v.as_str());
-        assert_eq!(of("install_id"), Some(LOVELACE));
+        assert_eq!(
+            of("install_id"),
+            Some("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90")
+        );
         assert_eq!(of("hostname"), Some("lovelace"));
     }
 
@@ -997,7 +1000,8 @@ mod tests {
         assert_eq!(fx.marker("/dev/sdx1"), Ok(None));
         assert_eq!(fx.markers_read(), ["/dev/sdc1", "/dev/sdc1", "/dev/sdx1"]);
 
-        assert_eq!((fx.new_uuid(), fx.uuids_made()), (Ok(NEW_ID.into()), 1));
+        let id = "5e1f7a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b";
+        assert_eq!((fx.new_uuid(), fx.uuids_made()), (Ok(id.into()), 1));
 
         // The closure comes after the prompt and before the answer, once.
         fx.at_confirm = Some(Box::new(|fx| fx.yes = fx.asked == ["Sure?"]));

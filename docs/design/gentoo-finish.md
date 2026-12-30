@@ -133,12 +133,10 @@ Open, and why:
     not on the other hosts). `gentoo` has had none. No record says what
     `ping`'s file capability is after a real update.
   - The new guests join BackShot2 once they have corpus rows.
-  - HoltTest1's README still says that 1G hasn't run since GF1 and that the
-    five aren't built; backshot1/README.md still says that GF3's rehearsals
-    haven't run.
+  - backshot1/README.md still says that GF3's rehearsals haven't run.
   - D12's monthly rehearsals aren't in `carpetbeater.batch`.
 
-GF11 is done in the repo, apart from the README lines just named. Memory
+GF11 is done in the repo, apart from the README line just named. Memory
 `gentoo-support.md` is on the Mac and not updated from here.
 
 ## Summary

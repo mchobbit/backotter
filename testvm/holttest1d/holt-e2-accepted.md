@@ -4,11 +4,11 @@ E2's step 2 (holt-e2.sh; docs/design/img-speed.md §8.2) runs holt's tests in a 
 
 A group is a heading `## NAME: SYSTEM...` (freebsd, netbsd, openbsd, dragonfly, illumos), the reason, then a line `- BINARY TEST` for each test; holt_e2.py refuses a list that has another form. A group marked "(suspected defect)" shows a fault of bko-holt's on that system, not of the test's: step 2 counts its failures apart, and it goes when the fault is fixed.
 
-The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 152, 152 and 153 failures, holt at 07e9e26ed), ref-20261218-oi6 (openbsd: 152, 8c2f0dc9a), ref-20261219-oi7 (illumos: 158, bded41f98) and that of 2026-12-29 (holt at c0f084717; the Mac's ~/backotter-work/rust195/logs/e2-fix), under the tests' names of 2026-12-29 (3efd227b4). Only freebsd's of 2026-12-29 is whole: 580 failures. On the other four holt's library tests were cut short, so a line that is newer than 2026-12-19 may not have been seen there yet: it then goes by what freebsd said and by the code, which takes the same way on that system. `simulated` has the tests that no system has run.
+The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 152, 152 and 153 failures, holt at 07e9e26ed), ref-20261218-oi6 (openbsd: 152, 8c2f0dc9a), ref-20261219-oi7 (illumos: 158, bded41f98) and that of 2026-12-29 (holt at c0f084717; the Mac's ~/backotter-work/rust195/logs/e2-fix), under the tests' names of 2026-12-29 (3efd227b4). Only freebsd's of 2026-12-29 is whole: 580 failures. On the other four holt's library tests were cut short, so a line that is newer than 2026-12-19 may not have been seen there yet: it then goes by what freebsd said and by the code, which takes the same way on that system. `simulated` has the tests that no system has run; the `gnu-*` groups (2026-12-30) are by reading.
 
 Bringing it up to date, when a run FAILs here or has notes:
 
-1. For each DIFF line, find out why the test fails on that system: OUT/native/BINARY.log has what it said (OUT of a holt-ref.py run: ~/backotter-work/test2/holt-ref/NAME/e2/SYSTEM on the Mac). Never add a line without that.
+1. For each DIFF line, find out why the test fails on that system: OUT/native/BINARY.log has what it said (OUT of a holt-ref.py run: ~/backotter-work/test2/holt-ref/NAME/e2/SYSTEM on the Mac). Never add a line without that (the `gnu-*` groups are an exception: after the first run on a system, look at what they said there).
 2. Where bko-holt does something wrong there, fix it, or give the test a group of its own marked as a suspected defect. Where only the test assumes Linux, or runs a script that load runs on Linux alone, add its line to the group that has that cause, or to a new one.
 3. For each note, take the line out, or give it the test's new name.
 4. Judge the same results again, which needs no guest: `python3 -I testvm/holttest1d/holt_e2.py tests OUT/native OUT/cross SYSTEM`.
@@ -653,8 +653,54 @@ The test runs a script that load runs on Linux alone, has bash read a command ba
 - lib-bko_holt load::commands::tests::health_checkers_kept_state_is_only_for_its_own_file
 - lib-bko_holt load::commands::tests::odd_names_are_quoted_in_every_script
 - lib-bko_holt load::commands::tests::shell_heredoc_and_hostile_targets_are_quoted
-- lib-bko_holt load::ugrd::tests::ugrd_one_image_keeps_mode_and_the_old_image_on_failure
 - lib-bko_holt scenarios::slackware::slackware_current_thinkpad
+
+## gnu-stat: freebsd netbsd openbsd dragonfly
+
+Not run on these systems yet: by reading the tests and the systems' own stat.c. As `linux-tools`: the script round `bootctl install` on a Gentoo (Linux alone, `load::gentoo_bls::BOOTCTL_KEEP_ETC`) reads an mtime with GNU's `stat -c %.9Y`, fails without it, and says so.
+
+- lib-bko_holt load::gentoo_bls::tests::bootctl_failures
+- lib-bko_holt load::gentoo_bls::tests::bootctl_leaves_etc_as_it_was
+- lib-bko_holt load::gentoo_bls::tests::bootctl_leaves_the_tokens_inode
+- lib-bko_holt load::gentoo_bls::tests::bootctl_ref_that_says_too_little
+- lib-bko_holt load::gentoo_bls::tests::bootctl_steps_in_order
+- lib-bko_holt load::gentoo_bls::tests::bootctl_stopped_anywhere
+- lib-bko_holt load::gentoo_bls::tests::bootctl_stopped_twice
+- lib-bko_holt scenarios::gentoo_bls::bootctl_keep_etc_stopped_keeps_the_sources_token
+- lib-bko_holt scenarios::gentoo_bls::bootctl_keep_etc_undoes_entry_token
+
+## gnu-touch: freebsd netbsd openbsd dragonfly illumos
+
+As `gnu-stat`, by reading touch.c: the script puts the mtime back with `touch -d @SECONDS.NANOSECONDS`, which is GNU's (NetBSD's takes `@SECONDS`, but no fraction). `rmdir --ignore-fail-on-non-empty`, which it runs for a source without /etc/kernel, is GNU's too.
+
+- lib-bko_holt load::gentoo_bls::tests::bootctl_keeps_nothing_anew_after_a_stop
+- lib-bko_holt load::gentoo_bls::tests::bootctl_needs_the_token
+
+## gnu-touch-illumos: illumos
+
+As `gnu-touch`. On the BSDs these fail before that, for `gnu-stat`'s reason.
+
+- lib-bko_holt load::gentoo_bls::tests::bootctl_failures
+- lib-bko_holt load::gentoo_bls::tests::bootctl_leaves_etc_as_it_was
+- lib-bko_holt load::gentoo_bls::tests::bootctl_leaves_the_tokens_inode
+- lib-bko_holt load::gentoo_bls::tests::bootctl_steps_in_order
+- lib-bko_holt load::gentoo_bls::tests::bootctl_stopped_anywhere
+- lib-bko_holt load::gentoo_bls::tests::bootctl_stopped_twice
+- lib-bko_holt scenarios::gentoo_bls::bootctl_keep_etc_stopped_keeps_the_sources_token
+- lib-bko_holt scenarios::gentoo_bls::bootctl_keep_etc_undoes_entry_token
+
+## gnu-env: freebsd netbsd openbsd dragonfly illumos
+
+Not run on these systems yet: by reading the tests and the systems' own env.c. The tests start ugrd's script (Linux alone, `load::ugrd::UGRD_ONE_IMAGE`) by `env --default-signal=...`, which is GNU's; the others' env refuses it, and the script never runs.
+
+- lib-bko_holt load::ugrd::tests::one_image_a_link
+- lib-bko_holt load::ugrd::tests::one_image_any_command_fails
+- lib-bko_holt load::ugrd::tests::one_image_kept_on_failure
+- lib-bko_holt load::ugrd::tests::one_image_killed_anywhere
+- lib-bko_holt load::ugrd::tests::one_image_leaves_no_build
+- lib-bko_holt load::ugrd::tests::one_image_missing
+- lib-bko_holt load::ugrd::tests::one_image_remade
+- lib-bko_holt load::ugrd::tests::one_image_signalled_anywhere
 
 ## readlink: freebsd netbsd dragonfly
 

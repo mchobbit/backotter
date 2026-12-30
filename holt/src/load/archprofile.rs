@@ -52,89 +52,90 @@ pub fn make_at(at: &Path) -> std::io::Result<()> {
     super::exec::write_regular(&at.to_string_lossy(), "", true)
 }
 
-/// An archiver's argv made ready to run in this process
-/// (`luksfetch::run_dump`), its profile made: as root, `path()` itself;
-/// otherwise (`snapshot-layout` and `luks-headers` run as any user, who
-/// can't make `RUN_DIR`) the `-P` names an empty profile in a directory of
-/// its own, new and 0700, in the temporary directory, removed with this.
+/// The argv of an archiver that this process starts itself
+/// (`luksfetch::run_dump`), the profile it names made.  As root that is
+/// `path()` itself, which stays.  `snapshot-layout` and `luks-headers` run as
+/// any user, though, who can't make `RUN_DIR`: the `-P` then names an empty
+/// profile in a new directory of the run's own, in the temporary directory,
+/// removed when this is dropped.  (A relative or empty `TMPDIR` makes a
+/// relative `-P`, which rustic-bko looks for in each of its directories.)
 pub struct Ready {
     pub argv: Vec<String>,
+    /// The run's own directory, if it has one: it holds `NAME` alone, so
+    /// `remove_dir` is enough.
     own_dir: Option<PathBuf>,
 }
 
 impl Drop for Ready {
     fn drop(&mut self) {
-        if let Some(d) = &self.own_dir {
-            let _ = std::fs::remove_file(d.join(NAME));
-            let _ = std::fs::remove_dir(d);
+        if let Some(dir) = &self.own_dir {
+            let _ = std::fs::remove_file(dir.join(NAME));
+            let _ = std::fs::remove_dir(dir);
         }
     }
 }
 
-/// ARGV ready (`Ready`): unchanged when it names no `-P path()`.
+/// ARGV made `Ready`.  Only its first `-P path()` is replaced: a second would
+/// still name the shared file (no caller passes two).  Without any
+/// (restic-bko's) ARGV is left as it is and nothing is made.
 pub fn ready(argv: &[String]) -> Result<Ready, String> {
-    let ours = path();
-    let Some(at) = argv
-        .windows(2)
-        .position(|w| w[0] == "-P" && w[1] == ours)
-        .map(|i| i + 1)
-    else {
-        return Ok(Ready {
-            argv: argv.to_vec(),
-            own_dir: None,
-        });
-    };
-    let said = |p: &Path, e: std::io::Error| {
-        format!(
-            "{}: the archiver's empty profile couldn't be made: {e}",
-            p.display()
-        )
-    };
-    // Tests never write the real RUN_DIR, root or not.
-    if !cfg!(test) && crate::sys::euid() == 0 {
-        let p = PathBuf::from(&ours);
-        make_at(&p).map_err(|e| said(&p, e))?;
-        return Ok(Ready {
-            argv: argv.to_vec(),
-            own_dir: None,
-        });
-    }
-    let dir = own_dir().map_err(|(p, e)| said(&p, e))?;
-    let file = dir.join(NAME);
-    // Made first, so a write that fails removes the directory too.
-    let mut made = Ready {
+    // autorewritten
+    let mut ready = Ready {
         argv: argv.to_vec(),
-        own_dir: Some(dir),
+        own_dir: None,
     };
-    super::exec::write_regular(&file.to_string_lossy(), "", true).map_err(|e| said(&file, e))?;
-    made.argv[at] = file.to_string_lossy().into_owned();
-    Ok(made)
+    let shared = path();
+    let Some(flag) = argv.windows(2).position(|w| w == ["-P", &shared]) else {
+        return Ok(ready);
+    };
+    // The unit tests never write the real RUN_DIR, root or not.
+    if !cfg!(test) && crate::sys::euid() == 0 {
+        make_at(Path::new(&shared)).map_err(|e| not_made(&shared, &e))?;
+        return Ok(ready);
+    }
+    let dir = new_own_dir()?;
+    let own = dir.join(NAME).to_string_lossy().into_owned();
+    // `ready` has the directory before the file is written, so a write that
+    // fails removes it too.
+    ready.own_dir = Some(dir);
+    super::exec::write_regular(&own, "", true).map_err(|e| not_made(&own, &e))?;
+    ready.argv[flag + 1] = own;
+    Ok(ready)
 }
 
-/// A new directory, 0700, in the temporary directory: never one that was
-/// there (`create_dir` fails on any name taken, a link included).
-fn own_dir() -> Result<PathBuf, (PathBuf, std::io::Error)> {
+/// Makes a new directory, 0700, in the temporary directory: never one that
+/// was there (`create` fails on any name taken, a link included; another
+/// name is tried then, 16 in all).
+fn new_own_dir() -> Result<PathBuf, String> {
+    // autorewritten
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
+    use std::time::{SystemTime, UNIX_EPOCH};
+    // Counts this process's tries, so no two of its runs share a name.
+    static COUNT: AtomicU32 = AtomicU32::new(0);
     let tmp = std::env::temp_dir();
-    let mut last = None;
-    for _ in 0..16 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+    let mut tries_left = 16;
+    loop {
+        let pid = std::process::id();
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        // The time too: a run that was killed may have left a directory with
+        // the same process id and count.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let d = tmp.join(format!(
-            "bko-holt-profile.{}.{}.{nanos}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::DirBuilder::new().mode(0o700).create(&d) {
-            Ok(()) => return Ok(d),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some((d, e)),
-            Err(e) => return Err((d, e)),
+        let dir = tmp.join(format!("bko-holt-profile.{pid}.{n}.{nanos}"));
+        tries_left -= 1;
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries_left > 0 => {}
+            Err(e) => return Err(not_made(&dir.to_string_lossy(), &e)),
         }
     }
-    Err(last.unwrap_or_else(|| (tmp, std::io::ErrorKind::AlreadyExists.into())))
+}
+
+/// The error when E kept the profile, or its directory, AT from being made.
+fn not_made(at: &str, e: &std::io::Error) -> String {
+    format!("{at}: the archiver's empty profile couldn't be made: {e}")
 }
 
 #[cfg(test)]

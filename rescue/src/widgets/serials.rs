@@ -8,7 +8,7 @@
 //! - Up and Down move between the fields; Enter and Tab go to the next
 //!   one, and from the last the dialog takes the focus on (to the first
 //!   button for Enter, as Review's Restore).
-//! - More disks than rows scroll, with the list's markers.
+//! - More disks than fit scroll, with the list's markers.
 //! - A row may take several lines (a newline in it): the field is on its
 //!   first, the rest take the row's whole width, so a long serial goes on
 //!   a line of its own and is never cut (`room` says what fits beside the
@@ -23,7 +23,8 @@ use super::list::{items_need, items_window, FRAME_COL, FRAME_W, ROW_COL, ROW_W};
 /// The most characters a field takes.
 pub const VALUE_MAX: usize = 32;
 
-/// A field's cells, as drawn.
+/// The cells drawn for a field asked to be `w` wide: at least the `<` of
+/// a long value, a character and the insertion point.
 fn cells(w: u16) -> u16 {
     w.clamp(3, 24)
 }
@@ -31,27 +32,37 @@ fn cells(w: u16) -> u16 {
 /// The cells a row's first line has beside a field of `w` cells: the
 /// rest goes on lines of its own.
 pub fn room(w: u16) -> usize {
+    // Less the field, its brackets and a blank on either side of them.
     usize::from(ROW_W - 4 - cells(w))
 }
 
 pub struct Serials {
     /// Each row's lines; the field is on the first.
     rows: Vec<Vec<Clean>>,
+    /// Each field's cells, between its brackets.
     widths: Vec<u16>,
+    /// What is typed in each field.
     pub values: Vec<String>,
     /// The field with the focus.
     pub cur: usize,
+    /// The first row shown when the focus was last put on a field.
     top: usize,
-    /// Rows shown, set by the dialog's layout.
+    /// Lines shown, set by the dialog's layout.
     pub window: u16,
 }
 
 impl Serials {
+    /// Rows of (text, field's width), and what was typed before (any
+    /// control character dropped, then cut to VALUE_MAX characters): a
+    /// field without a value starts empty.
     pub fn new(rows: &[(Clean, u16)], values: &[String]) -> Serials {
-        let values = (0..rows.len()).map(|i| values.get(i).map(|v| v.chars().filter(|c| !c.is_control()).take(VALUE_MAX).collect()).unwrap_or_default()).collect();
+        // autorewritten
+        let typable = |v: &String| v.chars().filter(|c| !c.is_control()).take(VALUE_MAX).collect();
+        let mut values: Vec<String> = values.iter().map(typable).collect();
+        values.resize(rows.len(), String::new());
         Serials {
-            rows: rows.iter().map(|(t, _)| t.lines()).collect(),
-            widths: rows.iter().map(|(_, w)| cells(*w)).collect(),
+            rows: rows.iter().map(|(text, _)| text.lines()).collect(),
+            widths: rows.iter().map(|&(_, w)| cells(w)).collect(),
             values,
             cur: 0,
             top: 0,
@@ -72,11 +83,12 @@ impl Serials {
         self.rows.iter().map(Vec::len).sum()
     }
 
+    /// Lines each row takes.
     fn heights(&self) -> Vec<usize> {
         self.rows.iter().map(Vec::len).collect()
     }
 
-    /// Rows that show any one disk whole, its serial too (`items_need`).
+    /// Lines that show any one disk whole, its serial too (`items_need`).
     pub fn need(&self) -> usize {
         items_need(&self.heights())
     }

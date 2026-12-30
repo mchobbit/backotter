@@ -236,12 +236,17 @@ pub fn setup(
     done
 }
 
-/// Each of `WORK_FILES` in WORK zeroed and removed.
+/// Removes each of `WORK_FILES` that is in WORK, a plain file zeroed first.
 fn remove_work_files(work: &Path) {
+    // autorewritten
     for name in WORK_FILES {
         let p = work.join(name);
-        zero_out(&p);
-        let _ = std::fs::remove_file(&p);
+        if let Ok(m) = p.symlink_metadata() {
+            if m.is_file() {
+                crate::run::zero_file(&p, m.len());
+            }
+            let _ = std::fs::remove_file(&p);
+        }
     }
 }
 

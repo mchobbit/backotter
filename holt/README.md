@@ -1103,13 +1103,15 @@ Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
 `/boot/*.eli`) and their folder, and on the top folder of a UFS that had no
 `.snap`.  If it can't set a flag again, a warning names the file and gives the
 command for the restored system.  If the power goes or the step is killed while
-a flag is cleared, run `load` again.  It then sets the flags of the GELI backups
-and their folder, as it noted them first (in `.bko-had` in that folder, gone at the
-end, and in memory).  It can't know the others, as the dump doesn't have them:
-those of `zpool.cache`, of a UFS's top folder, and of the GELI backups' folder if
-the power went just before the note was on the disk.  (That folder's time is lost
-then too, or if the power goes just after the note is deleted.)  Set the flags by
-hand on the restored system, for instance `chflags schg /etc/zfs/zpool.cache`.
+a flag is cleared, run `load` again (for the GELI backups `--only boot` is enough).
+It then sets the flags of the GELI backups and their folder, as it noted them first
+(in `.bko-had` in that folder, gone at the end, and in memory).  It can't know the
+others, as the dump doesn't have them: those of `zpool.cache` and of a UFS's top
+folder.  Nor does it know those of the GELI backups' folder, or that folder's time,
+if the power went just before the note was on the disk, or just after it was
+deleted; it can't say so then.  Set the flags by hand on the restored system, for
+instance `chflags schg /etc/zfs/zpool.cache`.  The backups themselves survive such a
+cut: at every moment the disk has a whole old or a whole new one of each provider.
 Four things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
@@ -1119,7 +1121,10 @@ Four things differ:
   two for one provider, one stays, with the flags of both, and the other is
   deleted.  If the old one can't be renamed, `load` writes a new file with the old
   one's flags and deletes the old one.  A warning says so if old metadata stays
-  anywhere, or flags can't be set.
+  anywhere, or flags can't be set.  If one is a link to another provider's backup, or
+  one file with it, and either gets another name, it becomes a file of its own (mode
+  600), with a warning: else both would hold one provider's metadata.  An empty or
+  damaged file is taken for the backup of the provider whose name it has now.
 - A link that leads out of the restored system while `load` runs is left as it is,
   and a warning says so: an absolute link does, as it leads into the rescue
   system then.  That holds for a GELI backup, and on the way to `/var/backups`,

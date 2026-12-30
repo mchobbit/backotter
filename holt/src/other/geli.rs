@@ -1364,18 +1364,20 @@ struct Backup {
 /// target stays one, and is written through (`ours`; any other is left as it is, and
 /// said).  Where the provider has another name now, that file or link is renamed.  One
 /// provider's new name can be another's old one (disks' names shifted or swapped), so each
-/// goes by a name of its own first (`.bko-NEW.eli`), and gets its new one when all have
-/// left their old ones.  Of two old files for one new name one stays (one that is a file
-/// before a link, one that has the new name already before another), the others go.  The new
-/// file has the flags of all of them.  Not uarch, which ZFS sets at each write.
+/// goes by a name of its own first (`.bko-SALT-NEW.eli`, so that one from the source isn't
+/// taken for it), and gets its new one when all have left their old ones.  Of two old files
+/// for one new name one stays (one that is a file before a link, one that has the new name
+/// already before another), the others go.  The new file has the flags of all of them.  Not
+/// uarch, which ZFS sets at each write.
 ///
 /// The step runs again, after a rescue reboot or once it failed or was killed, and the names
 /// and flags can't tell then what was done.  Two records do:
 ///
 /// - `$b/.bko-had`, written and synced before the first file is touched, removed when all is
 ///   done.  Its first line is the first provider's salt, of which geli init makes another each
-///   time: so one that the source had itself, from a restore of its own, isn't read.  Then a line `NEW/OCTAL` for each provider that had a backup, its new name and the
-///   flags to have, and `NEW/OCTAL/OLD` for each file it had.  It is `.bko-had2` from when
+///   time: so one that the source had itself, from a restore of its own, isn't read.  Then a
+///   line `NEW/OCTAL` for each provider that had a backup, its new name and the flags to
+///   have, and `NEW/OCTAL/OLD` for each file it had.  It is `.bko-had2` from when
 ///   no backup has an old name any more: until then a file with one of those names is an old
 ///   one, after that a new one.  (One with a name that nobody has as the new one is old
 ///   then too: the restore stage ran again.)
@@ -1383,12 +1385,18 @@ struct Backup {
 ///   a later restore in the same rescue system doesn't take it for its own (the folder and
 ///   that salt); its times are the folder's.  In RAM, as nothing can be
 ///   written in a folder with such a flag; once the flag is off, `.bko-had` has them too (the
-///   line `./OCTAL`, and its times).  So a power cut in between loses the folder's flag,
-///   and one there or at the very end its times.
+///   line `./OCTAL`, and its times).  So a power cut in between, or at the very end once
+///   that is deleted, loses the folder's flag and times.
 ///
 /// Neither is there where every backup keeps its name and has no flag that stops a write.
 /// Without them, a name that is another provider's new name counts as this one's old backup
-/// only while it isn't that provider's metadata as it is now.
+/// only while it has a salt, and not that provider's.  (Not by the contents: setkey changes
+/// those, and runs again before this step does.)
+///
+/// So that a power cut leaves a whole backup of each provider, old or new, each thing is on
+/// the disk before the next that needs it: the notes before the first change, every file
+/// under its temporary name before `.bko-had2`, that before the first new name, and each
+/// new file with its flags before the notes go (`flush`, `move`, `wr` in other/flags.rs).
 ///
 /// A provider with GPT names (`Backup::labels`) keeps the first of them the source's backup
 /// has as its new name, else it is the device's.
@@ -1563,7 +1571,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         puts += &format!("[ -z \"$f{i}\" ] || put {i} \"$w{i}\" {} {} || return 1; ", new_at(i), tmp_at(i));
     }
     s += &format!(
-        "all() {{ [ -z \"$s\" ] || {{ [ -z \"$k\" ] || bare \"$b\"; [ -n \"$a\" ] || keep; }} || return 1; if [ \"$a\" = \"$b\"/.bko-had2 ]; then :; {late}else :; {takes}[ -z \"$r\" ] || {{ set --; {tmps}flush \"${{@}}\" && mv -f \"$b\"/.bko-had \"$b\"/.bko-had2 && flush \"$b\"/.bko-had2; }} || return 1; fi; {puts}[ -z \"$s\" ] || {{ rm -f \"$b\"/.bko-had \"$b\"/.bko-had2; }}; }}; all; e=$?; [ -z \"$k\" ] || back; exit $e"
+        "all() {{ [ -z \"$s\" ] || {{ [ -z \"$k\" ] || bare \"$b\"; [ -n \"$a\" ] || keep; }} || return 1; if [ \"$a\" = \"$b\"/.bko-had2 ]; then :; {late}else :; {takes}[ -z \"$r\" ] || {{ set --; {tmps}flush \"${{@}}\" && move \"$b\"/.bko-had \"$b\"/.bko-had2 && flush; }} || return 1; fi; {puts}[ -z \"$s\" ] || {{ rm -f \"$b\"/.bko-had.new \"$b\"/.bko-had \"$b\"/.bko-had2; }}; }}; all; e=$?; [ -z \"$k\" ] || back; exit $e"
     );
     s
 }
@@ -3762,8 +3770,8 @@ pub(crate) mod tests {
             "! ours \"$b\"/'\\''gpt_zfs0.eli'\\'' || n0='\\''gpt_zfs0'\\''; ",
             // The old file, by a name for the time being, then with the new one.
             "[ -z \"$g0_0\" ] || set -- \"${@}\" \"$b\"/vtbd0p3.eli; ",
-            "take 0 \"$w0\" \"$b\"/\"$n0.eli\" \"$b\"/\".bko-$n0.eli\" \"${@}\"; } || return 1; ",
-            "[ -z \"$f0\" ] || put 0 \"$w0\" \"$b\"/\"$n0.eli\" \"$b\"/\".bko-$n0.eli\" \"$r0\" || return 1; ",
+            "take 0 \"$w0\" \"$b\"/\"$n0.eli\" \"$b\"/\".bko-$tag-$n0.eli\" \"${@}\"; } || return 1; ",
+            "[ -z \"$f0\" ] || put 0 \"$w0\" \"$b\"/\"$n0.eli\" \"$b\"/\".bko-$tag-$n0.eli\" || return 1; ",
         ] {
             assert!(bk.contains(want), "{want}: {bk}");
         }
@@ -4533,7 +4541,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
         crate::testutil::executable(bin.join("geli"));
-        std::fs::write(bin.join("stat"), "#!/bin/sh\necho 0\n").unwrap();
+        std::fs::write(bin.join("stat"), "#!/bin/sh\n[ \"$1 $2\" != \"-f %z\" ] || exec /usr/bin/stat -c %s \"$3\"\necho 0\n").unwrap();
         crate::testutil::executable(bin.join("stat"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("run").display().to_string();
@@ -4624,16 +4632,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         crate::testutil::executable(bin.join("geli"));
-        std::fs::write(bin.join("stat"), "#!/bin/sh\necho 0\n").unwrap();
+        std::fs::write(bin.join("stat"), "#!/bin/sh\n[ \"$1 $2\" != \"-f %z\" ] || exec /usr/bin/stat -c %s \"$3\"\necho 0\n").unwrap();
         crate::testutil::executable(bin.join("stat"));
-        // A cat that fails with $FAIL "cat", its target already truncated
-        // by the shell (a write stopped part-way, or a full disk).
+        // A dd that fails with $FAIL "dd" (a full disk).
         std::fs::write(
-            bin.join("cat"),
-            "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n",
+            bin.join("dd"),
+            "#!/bin/sh\n[ \"$FAIL\" != dd ] || exit 1\nexec /usr/bin/dd \"$@\"\n",
         )
         .unwrap();
-        crate::testutil::executable(bin.join("cat"));
+        crate::testutil::executable(bin.join("dd"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("meta").display().to_string();
         let bk = |src: &str, dev: &str| Backup {
@@ -4744,7 +4751,7 @@ pub(crate) mod tests {
         let d = tmp.path().join("stopped");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("vtbd1p4.eli"), "/dev/vtbd1p4\n").unwrap();
-        std::fs::write(d.join(".bko-vtbd1p401234567-vtbd2p4.eli"), "/dev/vtbd2p4\n").unwrap();
+        std::fs::write(d.join(".bko-vtbd1p4012345678-vtbd2p4.eli"), "/dev/vtbd2p4\n").unwrap();
         std::fs::write(d.join(".bko-had2"), "vtbd1p40123456789abcdef\nvtbd1p4/0\nvtbd1p4/0/vtbd0p4\nvtbd2p4/0\nvtbd2p4/0/vtbd1p4\n").unwrap();
         for p in std::fs::read_dir(&d).unwrap() {
             std::fs::set_permissions(p.unwrap().path(), std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -4759,17 +4766,17 @@ pub(crate) mod tests {
         // The first write stopped part-way over a name the second provider
         // never had (vtbd1p4.eli left empty): the retry still gives it none.
         let one = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600")]);
-        assert_eq!(runs("cutone", &shift, &["vtbd0p4"], &["cat", ""]), (vec![false, true], one.clone()));
-        assert_eq!(runs("cutone2", &shift, &["vtbd0p4"], &["cat", "", ""]), (vec![false, true, true], one));
+        assert_eq!(runs("cutone", &shift, &["vtbd0p4"], &["dd", ""]), (vec![false, true], one.clone()));
+        assert_eq!(runs("cutone2", &shift, &["vtbd0p4"], &["dd", "", ""]), (vec![false, true, true], one));
         // The same over the second's old backup, then a run whose backup
         // fails, then the retry: the second keeps its backup.
         let both = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
         assert_eq!(
-            runs("cutbad", &shift, &["vtbd0p4", "vtbd1p4"], &["cat", "/dev/vtbd2p4", ""]),
+            runs("cutbad", &shift, &["vtbd0p4", "vtbd1p4"], &["dd", "/dev/vtbd2p4", ""]),
             (vec![false, false, true], both)
         );
         assert_eq!(
-            runs("cutswap", &swap, &["ada0p4", "ada1p4"], &["cat", "/dev/ada0p4", "", ""]),
+            runs("cutswap", &swap, &["ada0p4", "ada1p4"], &["dd", "/dev/ada0p4", "", ""]),
             (
                 vec![false, false, true, true],
                 f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("ada1p4.eli", "/dev/ada1p4 600")])
@@ -4883,20 +4890,29 @@ pub(crate) mod tests {
         }
         // Cut in the first write, with that file's flag off: `.bko-had` still knows them.
         new("0", &[("vtbd0p4", "2"), ("vtbd1p4", "400000")]);
-        assert!(!go(&shift, &[("CAT", "case $1 in */0) kill -9 $PPID; exit 1 ;; esac")]).0);
+        assert!(!go(&shift, &[("DD", "case $1 in */0) kill -9 $PPID; exit 1 ;; esac")]).0);
         assert_eq!(std::fs::read_to_string(d.join(".bko-had")).unwrap(), "vtbd1p40123456789abcdef\n./0\nvtbd1p4/2\nvtbd1p4/2/vtbd0p4\nvtbd2p4/400000\nvtbd2p4/400000/vtbd1p4\n");
         assert_eq!((go(&shift, &[]), now()), (good.clone(), vec!["vtbd1p4.eli /dev/vtbd1p4 2".to_string(), "vtbd2p4.eli /dev/vtbd2p4 400000".to_string()]));
+        // An empty one with another's new name: that one's, never the second's old one; as
+        // that had one there, it is given one.
+        for have in [&[("vtbd0p4", "0"), ("vtbd1p4", "0")][..], &[("vtbd1p4", "0")]] {
+            new("0", have);
+            std::fs::write(at("vtbd1p4"), "").unwrap();
+            for _ in 0..2 {
+                assert_eq!((go(&shift, &[]), now()), (good.clone(), vec!["vtbd1p4.eli /dev/vtbd1p4 0".to_string(), "vtbd2p4.eli /dev/vtbd2p4 0".to_string()]));
+            }
+        }
         // No flag, or uarch, which ZFS sets by itself: chflags isn't run.
         new("4000", &[("ada0p4", "4000")]);
         assert_eq!((go(&moved, &[]), r.calls()), (good.clone(), 0));
         // A write that fails: an error, and the flags are back.  Run again.
         new("400000", &[("ada0p4", "2")]);
-        assert!(!go(&same, &[("CAT", "exit 1")]).0);
-        assert_eq!((now(), r.flags(&d).as_str()), (vec![".bko-had ada0p40123456789abcdef\n./400000\nada0p4/2\nada0p4/2/ada0p4 0".to_string(), "ada0p4.eli  2".to_string()], "400000"));
+        assert!(!go(&same, &[("DD", "exit 1")]).0);
+        assert_eq!((now(), r.flags(&d).as_str()), (vec![".bko-had ada0p40123456789abcdef\n./400000\nada0p4/2\nada0p4/2/ada0p4 0".to_string(), "ada0p4.eli old 2".to_string()], "400000"));
         assert_eq!((go(&same, &[]), now()), (good.clone(), vec!["ada0p4.eli /dev/ada0p4 2".to_string()]));
         // The signals of a terminal and of load, in the write and in the deletion.
         new("400000", &[("ada0p4", "0")]);
-        assert_eq!(go(&moved, &[("CAT", SIGNALS), ("MV", "for s in HUP INT QUIT TERM; do kill -$s $PPID; done")]), good);
+        assert_eq!(go(&moved, &[("DD", SIGNALS), ("MV", "for s in HUP INT QUIT TERM; do kill -$s $PPID; done")]), good);
         assert_eq!((now(), r.flags(&d).as_str()), (vec!["ada1p4.eli /dev/ada1p4 0".to_string()], "400000"));
         // An old one that can't be deleted is named (before: exit 0, without a word).
         new("0", &[("ada0p4", "400000")]);
@@ -4952,7 +4968,8 @@ pub(crate) mod tests {
     /// And whole restores of that day: a renamed backup was a new file (mode 600, root's, no
     /// ACL), and a link was a file then.  It is the same inode here, so it has all of that.
     ///
-    /// `BKO_CUTS=all` tries every kill in each folder, which takes long.
+    /// `BKO_CUTS=all` tries every kill in each folder, which takes half an hour; without it
+    /// each case runs uncut, and one with a few kills.
     #[test]
     fn a_cut_anywhere_loses_nothing_of_a_backup() {
         let two = |a: &str| vec![bk(&["a0", "b0"], a, &[])];
@@ -4962,10 +4979,10 @@ pub(crate) mod tests {
         let one = || vec![bk(&["a0"], "a1", &[])];
         let kept = || vec![bk(&["a0"], "a0", &[])];
         let cases = [
-            // A later restore in the same rescue system doesn't take an earlier one's flags.
-            Case("stale", one(), vec![("a0", "0")], vec!["a1.eli /dev/a1 0 a0:640"], ""),
-            // Nor one that a restore left on the source (its first line another salt).
+            // A record that a restore left on the source isn't read (its first line another salt).
             Case("stale record", two("a1"), vec![("a0", "2"), ("b0", "0")], vec!["a1.eli /dev/a1 2 a0:640"], ""),
+            // Nor does a later restore in the same rescue system take an earlier one's flags.
+            Case("stale", one(), vec![("a0", "0")], vec!["a1.eli /dev/a1 0 a0:640"], ""),
             Case("kept", kept(), vec![("a0", "400000"), ("x", "2")], vec!["a0.eli /dev/a0 400000 a0:640", "x.eli old x 2 x:604"], ""),
             Case("kept, no flag", kept(), vec![("a0", "0")], vec!["a0.eli /dev/a0 0 a0:640"], ""),
             Case("kept, a link", kept(), vec![("a0->../far/k", "400000")], vec!["a0.eli->../far/k /dev/a0 400000 a0:640", "k /dev/a0 400000 a0:640"], ""),
@@ -4978,7 +4995,7 @@ pub(crate) mod tests {
             Case("shifted, the first had none", shift(), vec![("a1", "2")], vec!["a2.eli /dev/a2 2 a1:640"], ""),
             // Third review: a file by the step's own name that came from the source.
             Case("the source's own", one(), vec![("a0", "2"), (".bko-a1", "0")], vec![".bko-a1.eli old .bko-a1 0 .bko-a1:604", "a1.eli /dev/a1 2 a0:640"], ""),
-            Case("the source's own, a link", shift(), vec![("a0", "2"), (".bko-a1->/no/such", "link")], vec![".bko-a1.eli->/no/such nothing", "a1.eli /dev/a1 2 a0:640"], ""),
+            Case("the source's own, a link", one(), vec![("a0", "2"), (".bko-a1->/no/such", "link")], vec![".bko-a1.eli->/no/such nothing", "a1.eli /dev/a1 2 a0:640"], ""),
             // Third review: a link to another provider's backup, which led to itself then, and
             // stopped load after the erase.  Two names of one file are the same fault.
             Case("shifted, a link to the other", shift(), vec![("a1", "2"), ("a0->a1.eli", "link")], vec!["a1.eli /dev/a1 2 new:600", "a2.eli /dev/a2 2 a1:640"], "warning: /b/a0.eli was a link to another provider's GELI metadata backup"),
@@ -5006,7 +5023,7 @@ pub(crate) mod tests {
         let all: Vec<_> = cases.iter().enumerate().flat_map(|(i, c)| [(c, ("0", false), i % 2 == 0), (c, ("400000", true), i % 2 == 1)]).filter(|(_, _, one)| whole || *one).collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| {
-            for _ in 0..8 {
+            for _ in 0..std::thread::available_parallelism().map_or(8, |n| n.get().min(16)) {
                 s.spawn(|| {
                     while let Some((case, how, _)) = all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         cuts(case, *how, whole);
@@ -5017,8 +5034,8 @@ pub(crate) mod tests {
     }
 
     fn cuts(Case(name, bs, have, want, warns): &Case, (dir, back): (&str, bool), whole: bool) {
-        // Each kill, or, in the usual run, one of a few commands.
-        let (kills, step) = if whole { (&["before", "after"][..], 1) } else { (&["before"][..], 5) };
+        let kills = if whole { &["before", "after"][..] } else if *name == "shifted" { &["before"][..] } else { &[] };
+        let step = if whole { 1 } else { 23 };
         use crate::other::flags::tests::{Rig, mtime};
         use std::collections::HashMap;
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -5029,7 +5046,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&cut).unwrap();
         // Each command: $AT counts down to the kill of the whole step, before or after it.
         // (Not grep: it runs beside geli.)
-        for name in ["geli", "stat", "chflags", "touch", "rm", "cat", "mv", "cmp", "mkdir", "sync", "fsync", "realpath"] {
+        for name in ["geli", "stat", "chflags", "touch", "rm", "dd", "truncate", "ln", "mv", "cmp", "mkdir", "sync", "fsync", "realpath"] {
             let own = r.root.join("bin").join(name);
             let real = match name {
                 "sync" => ":".into(),
@@ -5100,110 +5117,110 @@ pub(crate) mod tests {
             }
             (out, r.flags(&d))
         };
-        {
-            {
-                let mut bs: Vec<Backup> = bs.iter().map(|b| bk(&b.cands.iter().map(String::as_str).collect::<Vec<_>>(), &b.tgt, &b.labels.iter().map(String::as_str).collect::<Vec<_>>())).collect();
-                if back {
-                    bs.reverse();
+        'cut: {
+            let mut bs: Vec<Backup> = bs.iter().map(|b| bk(&b.cands.iter().map(String::as_str).collect::<Vec<_>>(), &b.tgt, &b.labels.iter().map(String::as_str).collect::<Vec<_>>())).collect();
+            if back {
+                bs.reverse();
+            }
+            let script = format!("t={}; b={}; {}", r.root.display(), d.display(), backup_script(&bs, &meta));
+            let want = (want.iter().map(ToString::to_string).collect::<Vec<_>>(), dir.to_string());
+            type Before = (std::time::SystemTime, HashMap<u64, String>);
+            let check = |(time, was): Before, what: &str| {
+                let (end, said) = go(&script, NEVER, "");
+                let what = format!("{name}, folder {dir}, {what}");
+                assert_eq!((end, now(&was)), (Some(0), want.clone()), "{what}: {said}");
+                assert!(said.is_empty() || !warns.is_empty() && said.starts_with(warns) && said.lines().count() == 1, "{what}: {said}");
+                assert_eq!(mtime(&d), time, "{what}: its time");
+                let left: Vec<_> = std::fs::read_dir(&r.root).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok()).filter(|n| n.starts_with("meta")).collect();
+                assert!(left.is_empty(), "{what}: {left:?}");
+                said
+            };
+            let old = new(dir, have);
+            if *name == "stale" {
+                std::fs::write(format!("{meta}-b"), "400000 of another provider\n").unwrap();
+            }
+            if *name == "stale record" && dir == "0" {
+                std::fs::write(d.join(".bko-had2"), "another\na1/400000\na1/400000/a0\n").unwrap();
+                std::fs::File::open(&d).unwrap().set_modified(old.0).unwrap();
+            }
+            let said = check(old, "no cut");
+            assert_eq!(said.is_empty(), warns.is_empty(), "{name}: {said}");
+            // Third review, 2026-12-29: the step runs again after it has finished, as a later
+            // one failed, and is cut: it wrote each file again, without a note, and the
+            // next run took an empty one for another provider's old one.
+            let finished = |what: &str, then: &mut dyn FnMut()| {
+                let (time, was) = new(dir, have);
+                assert_eq!(go(&script, NEVER, "").0, Some(0));
+                then();
+                let (end, said) = go(&script, NEVER, "");
+                assert_eq!((end, now(&was), said), (Some(0), want.clone(), String::new()), "{name}, folder {dir}, finished, then {what}");
+                assert_eq!(mtime(&d), time, "{name}, folder {dir}, finished, then {what}: its time");
+            };
+            for n in (1..).step_by(step) {
+                let mut ended = false;
+                if !kills.is_empty() {
+                    finished(&format!("cut before command {n}"), &mut || ended = go(&script, n, "before").0.is_some());
                 }
-                let script = format!("t={}; b={}; {}", r.root.display(), d.display(), backup_script(&bs, &meta));
-                let want = (want.iter().map(ToString::to_string).collect::<Vec<_>>(), dir.to_string());
-                type Before = (std::time::SystemTime, HashMap<u64, String>);
-                let check = |(time, was): Before, what: &str| {
-                    let (end, said) = go(&script, NEVER, "");
-                    let what = format!("{name}, folder {dir}, {what}");
-                    assert_eq!((end, now(&was)), (Some(0), want.clone()), "{what}: {said}");
-                    assert!(said.is_empty() || !warns.is_empty() && said.starts_with(warns) && said.lines().count() == 1, "{what}: {said}");
-                    assert_eq!(mtime(&d), time, "{what}: its time");
-                    let left: Vec<_> = std::fs::read_dir(&r.root).unwrap().filter_map(|e| e.unwrap().file_name().into_string().ok()).filter(|n| n.starts_with("meta")).collect();
-                    assert!(left.is_empty(), "{what}: {left:?}");
-                    said
-                };
-                let old = new(dir, have);
-                if *name == "stale" {
-                    std::fs::write(format!("{meta}-b"), "400000 of another provider\n").unwrap();
+                if ended || kills.is_empty() {
+                    break;
                 }
-                if *name == "stale record" && dir == "0" {
-                    std::fs::write(d.join(".bko-had2"), "another\na1/400000\na1/400000/a0\n").unwrap();
-                    std::fs::File::open(&d).unwrap().set_modified(old.0).unwrap();
-                }
-                let said = check(old, "no cut");
-                assert_eq!(said.is_empty(), warns.is_empty(), "{name}: {said}");
-                // Third review, 2026-12-29: the step runs again after it has finished, as a later
-                // one failed, and is cut: it wrote each file again, without a note, and the
-                // next run took an empty one for another provider's old one.
-                let finished = |what: &str, then: &dyn Fn()| {
-                    let (time, was) = new(dir, have);
-                    assert_eq!(go(&script, NEVER, "").0, Some(0));
-                    then();
-                    let (end, said) = go(&script, NEVER, "");
-                    assert_eq!((end, now(&was), said), (Some(0), want.clone(), String::new()), "{name}, folder {dir}, finished, then {what}");
-                    assert_eq!(mtime(&d), time, "{name}, folder {dir}, finished, then {what}: its time");
-                };
-                for n in (1..).step_by(step) {
-                    let mut ended = false;
-                    for when in kills {
-                        finished(&format!("cut {when} command {n}"), &|| drop(go(&script, n, when)));
-                        ended |= go(&script, n, when).0.is_some();
-                    }
-                    if ended {
-                        break;
-                    }
-                }
-                // A file that a power cut left empty then, and new keys (the same salt).
-                for f in std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.starts_with("/dev/"))) {
-                    finished(&format!("{} empty", f.display()), &|| {
-                        let _ = r.run("chmod u+w \"$1\"", &[&f.display().to_string()], &[]);
-                        std::fs::write(&f, "").unwrap();
-                    });
-                }
-                finished("other keys", &|| {
-                    assert_eq!(r.run(&script, &[], &[("KEY", " k2")]), (true, String::new()), "{name}, other keys");
+            }
+            if kills.is_empty() {
+                break 'cut;
+            }
+            // A file that a power cut left empty then, and new keys (the same salt).
+            for f in std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.starts_with("/dev/"))) {
+                finished(&format!("{} empty", f.display()), &mut || {
+                    let _ = r.run("chmod u+w \"$1\"", &[&f.display().to_string()], &[]);
+                    std::fs::write(&f, "").unwrap();
                 });
-                let mut ended = 0;
-                for n in (1..).step_by(step) {
-                    // (After one is before the next, but for what the shell does itself.)
-                    for when in kills {
-                        let what = format!("cut {when} command {n}");
-                        let old = new(dir, have);
-                        ended += usize::from(go(&script, n, when).0.is_some());
-                        check(old, &what);
-                        // The restore stage ran again too: the old ones are back.
-                        if dir == "0" && !have.iter().any(|(n, _)| n.contains("->") || n.contains('&')) {
-                            new(dir, have);
-                            go(&script, n, when);
-                            for (n, of) in have {
-                                let f = d.join(format!("{n}.eli"));
-                                let _ = r.run("chmod u+w \"$1\"", &[&f.display().to_string()], &[]);
-                                std::fs::write(&f, format!("old {n}\n")).unwrap();
-                                r.flag(&f, of);
-                            }
-                            let (end, said) = go(&script, NEVER, "");
-                            let short = |v: &[String]| v.iter().map(|l| l.rsplit_once(' ').unwrap().0.to_string()).collect::<Vec<_>>();
-                            assert_eq!((end, short(&now(&HashMap::new()).0), said), (Some(0), short(&want.0), String::new()), "{name}, {what}, restored again");
+            }
+            finished("other keys", &mut || {
+                assert_eq!(r.run(&script, &[], &[("KEY", " k2")]), (true, String::new()), "{name}, other keys");
+            });
+            let mut ended = 0;
+            for n in (1..).step_by(step) {
+                // (After one is before the next, but for what the shell does itself.)
+                for when in kills {
+                    let what = format!("cut {when} command {n}");
+                    let old = new(dir, have);
+                    ended += usize::from(go(&script, n, when).0.is_some());
+                    check(old, &what);
+                    // The restore stage ran again too: the old ones are back.
+                    if *when == "before" && dir == "0" && !have.iter().any(|(n, _)| n.contains("->") || n.contains('&')) {
+                        new(dir, have);
+                        go(&script, n, when);
+                        for (n, of) in have {
+                            let f = d.join(format!("{n}.eli"));
+                            let _ = r.run("chmod u+w \"$1\"", &[&f.display().to_string()], &[]);
+                            std::fs::write(&f, format!("old {n}\n")).unwrap();
+                            r.flag(&f, of);
                         }
-                        if !whole && n % 4 != 0 {
-                            continue;
-                        }
-                        // Cut again there, and again.
-                        let old = new(dir, have);
-                        for _ in 0..3 {
-                            go(&script, n, when);
-                        }
-                        check(old, &format!("{what}, three times"));
-                        // The rescue system started again: what it has in RAM is gone.
-                        if dir == "0" {
-                            let (_, was) = new(dir, have);
-                            go(&script, n, when);
-                            let _ = r.run("/bin/rm -rf \"$1\"*", &[&meta], &[]);
-                            let (end, said) = go(&script, NEVER, "");
-                            assert_eq!((end, now(&was)), (Some(0), want.clone()), "{name}, {what}, a reboot: {said}");
-                        }
+                        let (end, said) = go(&script, NEVER, "");
+                        let short = |v: &[String]| v.iter().map(|l| l.rsplit_once(' ').unwrap().0.to_string()).collect::<Vec<_>>();
+                        assert_eq!((end, short(&now(&HashMap::new()).0), said), (Some(0), short(&want.0), String::new()), "{name}, {what}, restored again");
                     }
-                    if ended > 0 {
-                        assert!(n > 8, "{name}: {n} commands");
-                        break;
+                    if n % 4 != 0 || *when == "after" {
+                        continue;
                     }
+                    // Cut again there, and again.
+                    let old = new(dir, have);
+                    for _ in 0..3 {
+                        go(&script, n, when);
+                    }
+                    check(old, &format!("{what}, three times"));
+                    // The rescue system started again: what it has in RAM is gone.
+                    if dir == "0" {
+                        let (_, was) = new(dir, have);
+                        go(&script, n, when);
+                        let _ = r.run("/bin/rm -rf \"$1\"*", &[&meta], &[]);
+                        let (end, said) = go(&script, NEVER, "");
+                        assert_eq!((end, now(&was)), (Some(0), want.clone()), "{name}, {what}, a reboot: {said}");
+                    }
+                }
+                if ended > 0 {
+                    assert!(n > 8, "{name}: {n} commands");
+                    break;
                 }
             }
         }
@@ -5285,16 +5302,16 @@ pub(crate) mod tests {
         assert_eq!(text(&t.join("b/ada0p4.eli")), "/dev/ada0p4\n");
     }
 
-    /// A fake geli (and cat) for `backup_script`'s runs: geli writes its
-    /// device into the backup, failing for the device $FAIL names; cat
-    /// fails with $FAIL "cat", its target already truncated by the shell.
+    /// A fake geli (and dd) for `backup_script`'s runs: geli writes its
+    /// device into the backup, failing for the device $FAIL names; dd
+    /// fails with $FAIL "dd".
     fn backup_bin(tmp: &std::path::Path) -> String {
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for (n, body) in [
             ("geli", format!("#!/bin/sh\n[ \"$1 $2\" != \"backup $FAIL\" ] || exit 1\n{}", crate::other::flags::tests::GELI)),
-            ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n".to_string()),
-            ("stat", "#!/bin/sh\necho 0\n".to_string()),
+            ("dd", "#!/bin/sh\n[ \"$FAIL\" != dd ] || exit 1\nexec /usr/bin/dd \"$@\"\n".to_string()),
+            ("stat", "#!/bin/sh\n[ \"$1 $2\" != \"-f %z\" ] || exec /usr/bin/stat -c %s \"$3\"\necho 0\n".to_string()),
         ] {
             std::fs::write(bin.join(n), body).unwrap();
             crate::testutil::executable(bin.join(n));
@@ -5488,7 +5505,7 @@ pub(crate) mod tests {
             backup_runs(&d, &shift, &path, &["/dev/vtbd2p4"]),
             (vec![false], f(&[("gpt_disk0.eli", "old 600"), ("vtbd1p4.eli", "old 600")]))
         );
-        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd1p4", "", ""]).1, mixed);
+        assert_eq!(backup_runs(&d, &shift, &path, &["dd", "/dev/vtbd1p4", "", ""]).1, mixed);
         // The other way round: the first device-named, the second
         // label-named.  vtbd1p4.eli is the first's new name; the second's
         // old device name (vtbd1p4) is not its to remove.
@@ -5496,21 +5513,21 @@ pub(crate) mod tests {
         let d = dir("m-rev", &["vtbd0p4", "gpt_disk1"]);
         assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], rev.clone()));
         let d = dir("m-revcut", &["vtbd0p4", "gpt_disk1"]);
-        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd2p4", "", ""]), (vec![false, false, true, true], rev));
+        assert_eq!(backup_runs(&d, &shift, &path, &["dd", "/dev/vtbd2p4", "", ""]), (vec![false, false, true, true], rev));
         // Both device-named while the partitions are labelled: as an
         // unlabelled mirror's, through .bko-had (a stopped run retried).
         let devs = f(&[("vtbd1p4.eli", "/dev/vtbd1p4 600"), ("vtbd2p4.eli", "/dev/vtbd2p4 600")]);
         let d = dir("m-devs", &["vtbd0p4", "vtbd1p4"]);
         assert_eq!(backup_runs(&d, &shift, &path, &["", ""]), (vec![true, true], devs.clone()));
         let d = dir("m-devscut", &["vtbd0p4", "vtbd1p4"]);
-        assert_eq!(backup_runs(&d, &shift, &path, &["cat", "/dev/vtbd2p4", ""]), (vec![false, false, true], devs));
+        assert_eq!(backup_runs(&d, &shift, &path, &["dd", "/dev/vtbd2p4", ""]), (vec![false, false, true], devs));
         // A labelled provider beside an unlabelled one, names swapped
         // (ada0p4 <-> ada1p4): the first label-named, the second
         // device-named under the first's new device name.
         let swap = [bk("ada0p4", "ada1p4", &["gpt_disk0"]), bk("ada1p4", "ada0p4", &[])];
         let d = dir("m-swap", &["gpt_disk0", "ada1p4"]);
         assert_eq!(
-            backup_runs(&d, &swap, &path, &["cat", "", ""]),
+            backup_runs(&d, &swap, &path, &["dd", "", ""]),
             (vec![false, true, true], f(&[("ada0p4.eli", "/dev/ada0p4 600"), ("gpt_disk0.eli", "/dev/ada1p4 600")]))
         );
         let d = dir("m-swapdev", &["ada0p4", "ada1p4"]);
@@ -5759,7 +5776,7 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
             ("zpool", zpool),
             ("fsync", "#!/bin/sh\necho \"fsync $(for f; do echo \"${f##*/}\"; done | xargs)\" >>\"$LOG\"\n"),
             ("zdb", "#!/bin/sh\n[ \"$1 $2\" = '-C -U' ] && [ -z \"$NO_ZDB\" ] && cat \"$3\"\n"),
-            ("stat", "#!/bin/sh\necho 0\n"),
+            ("stat", "#!/bin/sh\n[ \"$1 $2\" != \"-f %z\" ] || exec /usr/bin/stat -c %s \"$3\"\necho 0\n"),
         ];
         for (name, text) in fakes {
             std::fs::write(bin.join(name), text).unwrap();

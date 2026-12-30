@@ -2276,8 +2276,8 @@ this spec left it open:
 - `bko-holt --repo-file FILE` (load, luks-headers, snapshot-layout) reads
   the address from a 0600 file of its own user as each archiver step
   starts, sets `RUSTIC_REPOSITORY` and `RESTIC_REPOSITORY` in that step's
-  environment only, and takes the password's forms (as typed, encoded,
-  decoded) out of the archiver's stderr and of its stdout as logged.  An
+  environment only, and takes the password (each byte as itself or as
+  `%XX`) out of the archiver's stderr and of its stdout as logged.  An
   address whose login could be read as anything else is refused (a raw
   '/', '?', '#', '\' or '@' in the password, a port that isn't a number:
   rustic-bko would quote it whole in its error); bko-backup checks

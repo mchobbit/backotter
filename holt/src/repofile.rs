@@ -14,8 +14,9 @@
 //!   environment (`Address::set`): `RUSTIC_REPOSITORY`, which rustic-bko
 //!   reads, and `RESTIC_REPOSITORY`, restic-bko's.
 //! - Out: what the archiver writes on standard error, and on standard output
-//!   where that is logged, loses the login's password, in every form it
-//!   could have (`Address::scrub`), before a log or a message has it.
+//!   where that is logged, loses the login's password, whichever of its
+//!   characters are percent-encoded (`Address::scrub`), before a log or a
+//!   message has it.
 //!
 //! Only an address whose password `url_password` finds is taken
 //! (`rest_address`): one with a raw '/' in it, say, would be quoted whole by
@@ -75,46 +76,87 @@ impl Address {
     }
 
     /// TEXT, what an archiver wrote, with the login's password as
-    /// `REDACTED`: as the address holds it, decoded, and encoded again.
+    /// `REDACTED`, whichever of its characters are percent-encoded there.
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
-        let mut forms = url_password(&self.0).map(forms).unwrap_or_default();
-        let scrubbed = forms
-            .iter()
-            .fold(text.to_vec(), |text, form| redacted(&text, form.as_bytes()));
-        forms.iter_mut().for_each(crate::recovery::zeroize_string);
-        scrubbed
-    }
-}
-
-/// Each form PASSWORD (not empty), as a URL holds it, may be written in; the
-/// longest first, so that one that holds another goes whole.  None twice:
-/// looked for again, a form could only match in the `REDACTED`s just
-/// written, or across the edge of one (as a different, later form still may).
-fn forms(password: &str) -> Vec<String> {
-    let mut forms = vec![password.to_string()];
-    if let Some(raw) = percent_decode(password) {
-        forms.push(percent_encode(raw.as_bytes()));
-        forms.push(raw);
-    }
-    forms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    forms.dedup();
-    forms
-}
-
-/// TEXT with every SECRET (not empty) as `REDACTED`.
-fn redacted(mut text: &[u8], secret: &[u8]) -> Vec<u8> {
-    // autorewritten
-    let mut out = Vec::with_capacity(text.len());
-    while let Some((&first, rest)) = text.split_first() {
-        if let Some(after) = text.strip_prefix(secret) {
-            out.extend_from_slice(b"REDACTED");
-            text = after;
-        } else {
-            out.push(first);
-            text = rest;
+        match url_password(&self.0) {
+            Some(password) => redacted(text, password.as_bytes()),
+            None => text.to_vec(),
         }
     }
+}
+
+/// TEXT with every PASSWORD (`password_len`) as `REDACTED`, which isn't
+/// looked at again.  One that begins inside another goes with it: what is
+/// left of it would tell how the password ends.
+fn redacted(text: &[u8], password: &[u8]) -> Vec<u8> {
+    // autorewritten
+    let mut out = Vec::with_capacity(text.len());
+    let mut ends = Vec::new();
+    let mut end_of = |from: usize| Some(from + password_len(&text[from..], password, &mut ends)?);
+    let mut at = 0;
+    while at < text.len() {
+        let Some(mut end) = end_of(at) else {
+            out.push(text[at]);
+            at += 1;
+            continue;
+        };
+        out.extend_from_slice(b"REDACTED");
+        // Of those that begin inside, the last mostly ends last, so it is
+        // tried first.  None is longer than all of PASSWORD encoded.
+        while let Some(further) = (at + 1..end)
+            .rev()
+            .take(3 * password.len())
+            .find_map(|from| end_of(from).filter(|&e| e > end))
+        {
+            end = further;
+        }
+        at = end;
+    }
     out
+}
+
+/// How much of the start of TEXT is PASSWORD (not empty, as a URL holds it),
+/// each byte as itself or as `%XX`, in either case of hex: any program may
+/// encode others than the URL does.  The most there can be, as a password
+/// with a '%' in it may end at more than one place: `%25` is a '%' encoded,
+/// or one as itself and "25".  None when TEXT doesn't start with it.
+///
+/// ENDS is room to work in, kept from call to call for speed.
+fn password_len(text: &[u8], mut password: &[u8], ends: &mut Vec<usize>) -> Option<usize> {
+    // autorewritten
+    ends.clear();
+    ends.push(0);
+    while let Some(&first) = password.first() {
+        let (byte, width) = escaped(password).map_or((first, 1), |byte| (byte, 3));
+        password = &password[width..];
+        // From each place the bytes so far may end at, those this one may.
+        // They stay in order, so the same place twice is side by side.
+        let before = ends.len();
+        for i in 0..before {
+            let rest = &text[ends[i]..];
+            if rest.first() == Some(&byte) {
+                ends.push(ends[i] + 1);
+            }
+            if escaped(rest) == Some(byte) {
+                ends.push(ends[i] + 3);
+            }
+        }
+        ends.drain(..before);
+        ends.dedup();
+        if ends.is_empty() {
+            return None;
+        }
+    }
+    ends.last().copied()
+}
+
+/// The byte that a `%XX` at the start of BYTES stands for; None without one.
+fn escaped(bytes: &[u8]) -> Option<u8> {
+    let [b'%', high, low, ..] = bytes else {
+        return None;
+    };
+    let digit = |b: u8| char::from(b).to_digit(16);
+    u8::try_from(digit(*high)? * 16 + digit(*low)?).ok()
 }
 
 /// BYTES percent-encoded for a URL's userinfo: every byte but RFC 3986's
@@ -542,19 +584,57 @@ pub(crate) mod tests {
         for (login, text, scrubbed) in [
             ("u:hush", "", ""),
             ("u:hush", "u hus HUSH ush", "u hus HUSH ush"),
-            ("u:hush", "hushush", "REDACTEDush"),
+            // The one that begins inside another goes with it.
+            (
+                "u:hush",
+                "hushushushu hushhush",
+                "REDACTEDu REDACTEDREDACTED",
+            ),
+            ("u:A@%41", "A%40A@%41", "REDACTED"),
+            // Also one that begins further from the end than PASSWORD is long.
+            ("u:abab", "%61%62%61%62ab", "REDACTED"),
             ("u:a:b@c", "u a:b b@c a:b@c", "u a:b b@c REDACTED"),
-            // The longest form first: "%25" holds "%".
-            ("u:%25", "%25 %", "REDACTED REDACTED"),
+            // Any of it encoded, in either case of hex.
+            (
+                "u:p%21%3bx",
+                "p!%3Bx,p!%3bx,p%21;x,%70!;%78,p!%3x",
+                "REDACTED,REDACTED,REDACTED,REDACTED,p!%3x",
+            ),
             ("u:%61b", "%61b ab %61", "REDACTED REDACTED %61"),
-            // Of two as long, the one with the upper-case hex.
-            ("u:%2F%2f", "%2F%2F%2f", "REDACTED%2f"),
-            // Its forms are all the same: not looked for in "REDACTED".
+            // A '%' in it: the most that can be the password goes.
+            ("u:%25", "%25 %", "REDACTED REDACTED"),
+            (
+                "u:%2525",
+                "%25 %2525 %%325 %255",
+                "REDACTED REDACTED REDACTED REDACTED5",
+            ),
+            (
+                "u:%25%25",
+                "%25%25 %%25 %25% %%",
+                "REDACTED REDACTED REDACTED REDACTED",
+            ),
+            (
+                "u:%2541",
+                "%41 %2541 %25%34%31 A",
+                "REDACTED REDACTED REDACTED A",
+            ),
+            // What was written isn't looked at again, nor what is over its edge.
             ("u:E", "E", "REDACTED"),
-            // Two are the same: not looked for again, over its edge.
+            ("u:%45", "%45 E", "REDACTED REDACTED"),
+            ("u:RED", "RED%52ED", "REDACTEDREDACTED"),
             ("u:D!", "D!!", "REDACTED!"),
-            // It can't be decoded: only as it is.
-            ("u:hush%ff", "hush%ff hush%FF hush", "REDACTED hush%FF hush"),
+            // No text, or not encoded right.
+            (
+                "u:hush%ff",
+                "hush%ff hush%FF hush",
+                "REDACTED REDACTED hush",
+            ),
+            (
+                "u:hush%4",
+                "hush%4 hush%254 hush%",
+                "REDACTED REDACTED hush%",
+            ),
+            ("u:%%41", "%%41 %A %25a", "REDACTED REDACTED %25a"),
             // No password.
             ("u:", "u: nas", "u: nas"),
             ("u", "u nas", "u nas"),

@@ -1433,7 +1433,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         format!("each {i} {} \"$s{i}\" {}{old}{late}; ", q(&b.dev), new(i))
     });
     format!(
-        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; {GELI_WRITE} h=\"$b\"/.bko-had; : > \"$d\"/old; : > \"$d\"/todo; for x in {}; do away \"$x\"; done; {names}{}olds=/{}; news=/{}; keep=/; twin=/; salts=\"  {}\"; k=$(was \".$s0\"); r=; [ ! -e \"$h\" ] || r=1; noted=$k; for pass in hold look; do {looks}done; \
+        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; {GELI_WRITE} h=\"$b\"/.bko-had; : > \"$d\"/old; : > \"$d\"/todo; : > \"$d\"/fresh; for x in {}; do away \"$x\"; done; {names}{}olds=/{}; news=/{}; keep=/; twin=/; salts=\"  {}\"; k=$(was \".$s0\"); r=; [ ! -e \"$h\" ] || r=1; noted=$k; for pass in hold look; do {looks}done; say; \
          trap '' HUP INT QUIT TERM; k=${{k:-$(octal \"$b\")}}; note() {{ [ -n \"$noted\" ] || rm -f \"$h\"; {{ cat \"$d\"/had; sed 's/^/-/' \"$d\"/old; echo \".$s0 $k\"; }} >> \"$h\" && flush \"$h\"; }}; all() {{ [ -z \"$r\" ] || {{ touch -r \"$b\" \"$d\"/times && bare \"$b\" && note || return 1; stops=0x160016; }}; take && drop && put && {{ [ -z \"$r\" ] || rm -f \"$h\"; }}; }}; \
          all; e=$?; [ -z \"$r\" ] || {{ has \"$b\" 0x60006 || touch -r \"$d\"/times \"$b\" || echo \"warning: $(seen \"$b\"): its times aren't the source's\" >&2; same \"$k\" \"$b\"; flush; }}; exit $e",
         q(meta),
@@ -3665,7 +3665,7 @@ pub(crate) mod tests {
             "! ours \"$b\"/'\\''gpt_zfs0.eli'\\'' || n0='\\''gpt_zfs0'\\''; ",
             // Its old names, and its new one, which the source can't have had.
             "; do each 0 /dev/vtbd1p3 \"$s0\" \"$n0\" vtbd0p3 ",
-            " . vtbd1p3; done; trap ",
+            " . vtbd1p3; done; say; trap ",
         ] {
             assert!(bk.contains(want), "{want}: {bk}");
         }
@@ -5492,7 +5492,8 @@ pub(crate) mod tests {
         // One of the two names of one file changes: that provider gets a file of its own.
         source(&["ba0", "ba1+a0"]);
         let said = step(["a0", "c1"], boot);
-        assert!(said.starts_with("warning: /boot/a1.eli, an old provider's GELI metadata backup, has another name too (") && said.lines().count() == 1, "{said}");
+        let c1 = "warning: /boot/c1.eli is a new file (mode 600). Its mode, owner, flags and ACL may not be the source's\nwarning: /boot/a1.eli, an old provider's GELI metadata backup, has another name too (";
+        assert!(said.starts_with(c1) && said.lines().count() == 2, "{said}");
         assert_eq!((there().as_str(), check(["a0", "c1"]).as_str()), ("ba0 s0 its, bc1 s1 new", ""));
         // The name that a link leads to changes: the link becomes a file, and that is said.
         source(&["ba0", "ba1>a0"]);
@@ -5523,6 +5524,67 @@ pub(crate) mod tests {
         assert_eq!(there(), "ba1 s0 its, vc0 s0 new");
         assert_eq!(step(["c0", "a1"], boot), new("/boot/a1.eli", "/boot/c0.eli"));
         assert_eq!((there().as_str(), check(["c0", "a1"]).as_str()), ("ba1 s1 new, bc0 s0 its, vc0 s0 new", ""));
+        // Sixth review and whole restores, 2026-12-30.  Which files are there after the last
+        // run, and what is said: FILE, `>` and what the file that had its name is now, if known.
+        let news = |said: &str| {
+            let short = |f: &str| f.replace("/var/backups/", "v").replace("/boot/", "b").replace("/bootpool", "").replace(".eli", "");
+            let line = |l: &str| {
+                let l = l.strip_prefix("warning: ")?;
+                let (f, why) = l.split_once(" is a new file (mode 600). ")?;
+                let why = why.strip_suffix(" may not be the source's")?;
+                let held = |w: &str| Some(w.strip_prefix("The file that had ")?.split_once(" name held another provider's new metadata").map(|(w, r)| (w.to_string(), r.to_string()))?);
+                Some(match held(why) {
+                    None if why == "Its mode, owner, flags and ACL" => short(f),
+                    None => return None,
+                    Some((which, rest)) if rest == ". The new file's mode, owner, flags and ACL" => format!("{} ({which})", short(f)),
+                    Some((which, rest)) => format!("{} ({which}, {})", short(f), short(rest.strip_prefix(", and is ")?.strip_suffix(" now, so the mode, owner, flags and ACL of these two")?)),
+                })
+            };
+            said.lines().map(|l| line(l).unwrap_or_else(|| l.to_string())).collect::<Vec<_>>().join("; ")
+        };
+        let mut bad = Vec::new();
+        for (what, files, pool, runs, want, says) in [
+            // The other provider has a file of its own there too, so the shared one only loses
+            // this name.  It had lost its flags with it, and the warning named the wrong file.
+            // (Both ways, as one looks before the other.)
+            ("case A", &["va0", "ba1=a0", "ba0!"][..], false, &[kept][..], "ba0 s0 400000, ba1 s1 new, va0 s0 its", "ba1 (this)"),
+            ("case A", &["va1", "ba0=a1", "ba1!"], false, &[kept], "ba0 s0 new, ba1 s1 400000, va1 s1 its", "ba0 (this)"),
+            ("case A, again", &["va1", "ba0=a1", "ba1!"], false, &[kept, kept], "ba0 s0 new, ba1 s1 400000, va1 s1 its", ""),
+            // 1: one file for two, and both names change.
+            ("1, in the other folder", &["va0", "ba1=a0"], false, &[["c0", "c1"]], "bc0 s0 its, bc1 s1 new, vc0 s0 its", "bc1 (its old, bc0)"),
+            ("1, half", &["va0", "ba1=a0"], false, &[["a0", "a2"]], "ba0 s0 its, ba2 s1 new, va0 s0 its", "ba2 (its old, ba0)"),
+            ("1, in one folder", &["va0", "va1+a0"], false, &[["c0", "c1"]], "vc0 s0 its, vc1 s1 new", "vc1"),
+            // 2: a link in the other folder leads there, and the names shift, or are swapped.
+            ("2, shift", &["va1", "ba0~a1"], false, &[kept, ["a1", "a2"]], "ba0>, va2 s1 its", "LINK"),
+            ("2, swap", &["va1", "ba0~a1"], false, &[kept, ["a1", "a0"]], "ba0>, va0 s1 its", "LINK"),
+            // 3: /boot in a pool of its own is one folder with two paths.
+            ("3", &["ba0"], true, &[["a1", "a2"], ["a1", "a2"]], "ba1 s0 its", ""),
+            // One that had none gets one, and that is said, whether its name stays or not.
+            ("none", &["ba0"], false, &[["a1", "a2"], ["c0", "c1"]], "bc0 s0 its, bc1 s1 new", "bc1 (its old, bc0)"),
+            ("none", &["ba0"], false, &[["a1", "a2"], ["a0", "a1"]], "ba0 s0 its, ba1 s1 new", "ba1 (this, ba0)"),
+        ] {
+            source(&files.iter().map(|f| f.trim_end_matches('!')).collect::<Vec<_>>());
+            for f in files.iter().filter_map(|f| f.strip_suffix('!')) {
+                r.flag(&t.join(format!("boot/{}.eli", &f[1..])), "400000");
+            }
+            if pool {
+                std::fs::create_dir(t.join("bootpool")).unwrap();
+                std::fs::rename(t.join("boot"), t.join("bootpool/boot")).unwrap();
+                symlink("bootpool/boot", t.join("boot")).unwrap();
+            }
+            let mut said = String::new();
+            for names in runs {
+                said = step(*names, var) + &step(*names, boot);
+            }
+            let mut got = news(&said);
+            if says == "LINK" && got.split("; ").all(|l| l.contains("/boot/a0.eli is a link that leads out of the restored system while load runs, or to nothing") || l.starts_with("warning: the new GELI metadata backup of /dev/s1 couldn't be written in /boot")) {
+                got = says.to_string();
+            }
+            if (there().as_str(), got.as_str()) != (want, says) {
+                bad.push(format!("{what} {files:?}: {}; said: {got}", there()));
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// Review, 2026-12-29: a backup, or /var/backups, that is a link out of the target led

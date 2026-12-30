@@ -6,8 +6,37 @@ use super::names::{Names, s};
 use crate::json::Value;
 use crate::load::layout::Layout;
 use crate::load::target::Mapping;
+use crate::report::{Now, pool_device_taken};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+/// The path of vdev V, named NAME, or the name where it has none.
+fn path_of<'a>(name: &'a str, v: &'a Value) -> &'a str {
+    v.get_str("path").unwrap_or(name)
+}
+
+/// Whether PATH is a GUID alone: so `zpool status`'s text names a missing
+/// device (`parse_zpool_status_text`), with no state.
+fn is_guid(path: &str) -> bool {
+    path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The vdevs of V, an object of them by name.
+fn kids(v: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let kids = v.as_object().into_iter().flatten();
+    kids.map(|(n, v)| (n.as_str(), v))
+}
+
+/// The names of LAYOUT's devices where nothing is mapped yet: MAPPING is
+/// empty.
+fn source_names<'a>(layout: &'a Layout, mapping: &'a Mapping) -> Names<'a> {
+    Names {
+        layout,
+        mapping,
+        made: BTreeMap::new(),
+        nowhere: RefCell::default(),
+    }
+}
 
 /// The devices a pool's vdev tree names, and its vdev words: the first
 /// run for `zpool create`, each later one for a `zpool add` after it.  A
@@ -24,56 +53,141 @@ pub(super) fn vdev_words(
     problems: &mut Vec<String>,
     aside: &mut Vec<Aside>,
 ) {
-    let Some(kids) = tree.as_object() else { return };
-    if runs.is_empty() {
-        runs.push(Vec::new());
+    // autorewritten
+    let Some(tops) = tree.as_object() else { return };
+    let class: Vec<String> = [class]
+        .into_iter()
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut words = runs.pop().unwrap_or_default();
+    if !tops.is_empty() {
+        words.extend(class.clone());
     }
-    let mut first = true;
+    let mut found = Found {
+        names,
+        leaves,
+        problems,
+        aside,
+    };
     let mut after_group = false;
-    for (name, v) in kids {
-        let ty = v.get("vdev_type").and_then(Value::as_str).unwrap_or("disk");
-        if first && !class.is_empty() {
-            runs.last_mut().unwrap().push(class.to_string());
-        }
-        first = false;
-        if after_group && matches!(ty, "disk" | "file" | "replacing" | "spare") {
-            runs.push(if class.is_empty() {
-                Vec::new()
-            } else {
-                vec![class.to_string()]
-            });
-            after_group = false;
-        }
-        let words = runs.last_mut().unwrap();
-        match ty {
-            "disk" | "file" => leaf(names, v, name, words, leaves, problems),
-            "replacing" | "spare" => one_of(names, v, name, ty, words, leaves, problems, aside),
-            "mirror" | "raidz" => {
-                after_group = true;
-                let word = name.split('-').next().unwrap_or(ty);
-                words.push(if word == "raidz" {
-                    "raidz1".to_string()
-                } else {
-                    word.to_string()
-                });
-                for (cn, c) in v
-                    .get("vdevs")
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                {
-                    match c.get("vdev_type").and_then(Value::as_str) {
-                        Some(cty @ ("replacing" | "spare")) => {
-                            one_of(names, c, cn, cty, words, leaves, problems, aside);
-                        }
-                        _ => leaf(names, c, cn, words, leaves, problems),
-                    }
+    for (name, v) in tops {
+        match v.get_str("vdev_type").unwrap_or("disk") {
+            "disk" | "file" | "replacing" | "spare" => {
+                if after_group {
+                    runs.push(std::mem::replace(&mut words, class.clone()));
+                    after_group = false;
                 }
+                found.device(name, v, &mut words);
             }
-            other => problems.push(format!(
+            ty @ ("mirror" | "raidz") => {
+                after_group = true;
+                words.push(match name.split('-').next().unwrap_or(ty) {
+                    "raidz" => "raidz1".to_string(),
+                    word => word.to_string(),
+                });
+                let members = v.get("vdevs").into_iter().flat_map(kids);
+                members.for_each(|(name, v)| found.device(name, v, &mut words));
+            }
+            other => found.problems.push(format!(
                 "ZFS vdev {name} is {other}; version 1 makes disk, mirror and raidz vdevs only"
             )),
         }
+    }
+    runs.push(words);
+}
+
+/// Where `vdev_words` puts what it finds of a pool's vdevs.
+struct Found<'f, 'n> {
+    names: &'f Names<'n>,
+    leaves: &'f mut Vec<String>,
+    problems: &'f mut Vec<String>,
+    aside: &'f mut Vec<Aside>,
+}
+
+impl Found<'_, '_> {
+    /// The word of vdev V, one device's: a disk or a file, or one of a pair's.
+    fn device(&mut self, name: &str, v: &Value, words: &mut Vec<String>) {
+        match v.get_str("vdev_type") {
+            Some(kind @ ("replacing" | "spare")) => self.one_of(name, kind, v, words),
+            _ => self.leaf(name, v, words),
+        }
+    }
+
+    fn leaf(&mut self, name: &str, v: &Value, words: &mut Vec<String>) {
+        // autorewritten
+        let path = path_of(name, v);
+        match self.names.src_of_path(path) {
+            // (The device of that name now is another, or empty: never made.)
+            Some(_) if vdev_gone(self.names, v, name) => self.problems.push(format!(
+                "{VDEV}{path} {GONE}, and the pool can't be made without it"
+            )),
+            Some(src) => {
+                words.push(self.names.node(&src));
+                self.leaves.push(src);
+            }
+            None => self.problems.push(format!("{VDEV}{path}{UNKNOWN}")),
+        }
+    }
+
+    /// The device of the replacing or spare vdev V that is made (`pick`), and
+    /// what is set aside.  A gone device is never made, nor set aside: its old
+    /// name may be another device's now.
+    fn one_of(&mut self, name: &str, kind: &str, v: &Value, words: &mut Vec<String>) {
+        // autorewritten
+        let names = self.names;
+        let pair: Vec<(&str, &Value)> = v.get("vdevs").into_iter().flat_map(kids).collect();
+        let (picked, gone) = pick(names, kind, &pair);
+        let Some((made, made_v)) = pair.get(picked) else {
+            self.problems
+                .push(format!("ZFS vdev {name} has no devices in the dump"));
+            return;
+        };
+        self.leaf(made, made_v, words);
+        let kept = names.src_of_path(path_of(made, made_v));
+        let mut left: Vec<String> = Vec::new();
+        for (i, (n, v)) in pair.iter().enumerate() {
+            if i == picked || vdev_gone(names, v, n) {
+                continue;
+            }
+            if let Some(d) = names.src_of_path(path_of(n, v)) {
+                if Some(&d) != kept.as_ref() && !left.contains(&d) {
+                    left.push(d);
+                }
+            }
+        }
+        self.aside.push(Aside {
+            vdev: name.to_string(),
+            kind: kind.to_string(),
+            kept,
+            left,
+            gone,
+        });
+    }
+}
+
+/// Which of PAIR, the devices of a vdev of KIND, is made; and the path of the
+/// one that a spare is made in place of (`Aside::gone`).  Of a replace, the
+/// new device (the last that the layout knows), as the pool is once its
+/// resilver is done.  Of a spare in use, the device it stands in for (the
+/// first), the spare staying the pool's spare (its `spares` list has it);
+/// where that one was gone, the spare, as `zpool detach` of the gone device
+/// leaves the pool.
+fn pick(names: &Names<'_>, kind: &str, pair: &[(&str, &Value)]) -> (usize, Option<String>) {
+    // autorewritten
+    let usable = |(n, v): &(&str, &Value)| {
+        !vdev_gone(names, v, n) && names.src_of_path(path_of(n, v)).is_some()
+    };
+    if kind == "replacing" {
+        let last = pair.len().saturating_sub(1);
+        return (pair.iter().rposition(usable).unwrap_or(last), None);
+    }
+    match pair {
+        [(n, v), spares @ ..] if vdev_gone(names, v, n) => match spares.iter().position(usable) {
+            Some(i) => (i + 1, Some(path_of(n, v).to_string())),
+            None => (0, None),
+        },
+        _ => (0, None),
     }
 }
 
@@ -93,124 +207,56 @@ pub(crate) struct Aside {
     pub gone: Option<String>,
 }
 
+impl Aside {
+    /// What the plan says of it, a vdev of pool POOL.
+    fn note(&self, pool: &str) -> String {
+        // autorewritten
+        let vdev = &self.vdev;
+        let kept = self.kept.as_deref().unwrap_or("?");
+        let left = self.left.join(", ");
+        let nothing_on_left = |lead: &str| {
+            if left.is_empty() {
+                String::new()
+            } else {
+                format!("{lead}nothing is made on {left}")
+            }
+        };
+        if self.kind == "replacing" {
+            return format!(
+                "ZFS pool {pool}: {vdev} was a replace in progress when the dump was made; the pool is made with {kept} in its place, as it is once the replace is done{}",
+                nothing_on_left(", and ")
+            );
+        }
+        if let Some(gone) = &self.gone {
+            return format!(
+                "ZFS pool {pool}: hot spare {kept} stood in for {gone} ({vdev}), which was gone when the dump was made; the pool is made with {kept} in its place, as `zpool detach` of the gone device leaves it, and {kept} is no longer a spare{}",
+                nothing_on_left("; ")
+            );
+        }
+        let spare = if left.is_empty() { "?" } else { &left };
+        format!(
+            "ZFS pool {pool}: hot spare {spare} stood in for {kept} ({vdev}) when the dump was made; the pool is made with {kept}, and the spare is its spare again, not in use"
+        )
+    }
+}
+
 /// Whether vdev V (`zpool status -j`) was gone when the dump was made: its
 /// `not_present`, or a path the layout doesn't know on a vdev that wasn't
 /// open.  Its path is the one it had; another device may have that name now.
 fn vdev_gone(names: &Names<'_>, v: &Value, name: &str) -> bool {
-    let flag = v.get("not_present").is_some_and(|x| {
-        x.as_u64().is_some_and(|n| n != 0)
-            || x.as_bool() == Some(true)
-            || x.as_str().is_some_and(|t| t != "0" && !t.is_empty())
-    });
-    let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
-    // `zpool status`'s text names a missing device by its GUID
-    // (`parse_zpool_status_text`), with no state.
-    let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
-    flag || (names.src_of_path(path).is_none()
-        && (guid_only
-            || matches!(
-                v.get("state").and_then(Value::as_str),
-                Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED")
-            )))
-}
-
-/// The device of replacing or spare vdev V (named NAME, of kind TY) that
-/// is made (`Aside`): of a replace, the new device (the last that the
-/// layout knows), as the pool is once its resilver is done; of a spare in
-/// use, the device it stands in for (the first), the spare staying the
-/// pool's spare (its `spares` list has it).  When the device a spare
-/// stands in for was gone (`vdev_gone`), the spare is made in its place,
-/// as `zpool detach` of the gone device leaves the pool.  A gone device is
-/// never made, nor set aside: its old name may be another device's now.
-#[allow(clippy::too_many_arguments)]
-fn one_of(
-    names: &Names<'_>,
-    v: &Value,
-    name: &str,
-    ty: &str,
-    words: &mut Vec<String>,
-    leaves: &mut Vec<String>,
-    problems: &mut Vec<String>,
-    aside: &mut Vec<Aside>,
-) {
-    let kids: Vec<(&String, &Value)> = v
-        .get("vdevs")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .map(|(n, c)| (n, c))
-        .collect();
-    let src = |(n, c): &(&String, &Value)| {
-        names.src_of_path(c.get("path").and_then(Value::as_str).unwrap_or(n))
+    // autorewritten
+    let flagged = match v.get("not_present") {
+        Some(Value::Str(t)) => t != "0" && !t.is_empty(),
+        Some(Value::Bool(flag)) => *flag,
+        Some(n) => n.as_u64().is_some_and(|n| n != 0),
+        None => false,
     };
-    let gone = |(n, c): &(&String, &Value)| vdev_gone(names, c, n);
-    let usable = |k: &(&String, &Value)| !gone(k) && src(k).is_some();
-    let mut instead = None;
-    let pick = if ty == "replacing" {
-        kids.iter()
-            .rposition(usable)
-            .unwrap_or(kids.len().saturating_sub(1))
-    } else {
-        match kids.first() {
-            Some(k0) if gone(k0) => match kids.iter().skip(1).position(usable) {
-                Some(i) => {
-                    instead = Some(
-                        k0.1.get("path")
-                            .and_then(Value::as_str)
-                            .unwrap_or(k0.0)
-                            .to_string(),
-                    );
-                    i + 1
-                }
-                None => 0,
-            },
-            _ => 0,
-        }
+    let path = path_of(name, v);
+    let closed = || {
+        let state = v.get_str("state");
+        is_guid(path) || matches!(state, Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED"))
     };
-    let Some((kn, k)) = kids.get(pick) else {
-        problems.push(format!("ZFS vdev {name} has no devices in the dump"));
-        return;
-    };
-    leaf(names, k, kn, words, leaves, problems);
-    let kept = src(&kids[pick]);
-    let mut left: Vec<String> = Vec::new();
-    for (i, k) in kids.iter().enumerate() {
-        if i == pick || gone(k) {
-            continue;
-        }
-        if let Some(d) = src(k).filter(|d| Some(d) != kept.as_ref() && !left.contains(d)) {
-            left.push(d);
-        }
-    }
-    aside.push(Aside {
-        vdev: name.to_string(),
-        kind: ty.to_string(),
-        kept,
-        left,
-        gone: instead,
-    });
-}
-
-fn leaf(
-    names: &Names<'_>,
-    v: &Value,
-    name: &str,
-    words: &mut Vec<String>,
-    leaves: &mut Vec<String>,
-    problems: &mut Vec<String>,
-) {
-    let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
-    match names.src_of_path(path) {
-        // (The device of that name now is another, or empty: never made.)
-        Some(_) if vdev_gone(names, v, name) => problems.push(format!(
-            "{VDEV}{path} {GONE}, and the pool can't be made without it"
-        )),
-        Some(src) => {
-            leaves.push(src.clone());
-            words.push(names.node(&src));
-        }
-        None => problems.push(format!("{VDEV}{path}{UNKNOWN}")),
-    }
+    flagged || (names.src_of_path(path).is_none() && closed())
 }
 
 /// The imported pool P without the devices that were gone when the dump was
@@ -221,120 +267,159 @@ fn leaf(
 /// restore, and none to refuse it.  Not a raidz's, which `zpool create` makes
 /// only with all of its devices.
 pub(super) fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
-    let pool = s(p, "name").unwrap_or_default();
-    let mut p = p.clone();
+    // autorewritten
+    let mut made = p.clone();
     let mut said = Vec::new();
-    let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
-    let guid = imported_guid(&p);
-    let gone = |n: &str, v: &Value| {
+    let of = PoolOf {
+        names,
+        name: s(p, "name").unwrap_or_default(),
+        guid: imported_guid(p),
+    };
+    // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
+    of.mark_gone(&mut made, &["vdevs", "vdevs"]);
+    of.mark_gone(&mut made, &["vdevs", "logs"]);
+    for (key, word, class) in [
+        ("l2cache", "cache device", "cache"),
+        ("spares", "hot spare", "spare"),
+    ] {
+        if let Some(Value::Obj(kids)) = made.at_mut(&["vdevs", key]) {
+            said.extend(of.without_gone_helpers(kids, word, class));
+        }
+    }
+    if let Some(Value::Obj(root)) = made.at_mut(&["vdevs", "vdevs"]) {
+        if let Some(Value::Obj(tops)) = root.first_mut().and_then(|(_, r)| r.get_mut("vdevs")) {
+            said.extend(of.without_gone_mirrored(tops));
+        }
+    }
+    if let Some(Value::Obj(tops)) = made.at_mut(&["vdevs", "logs"]) {
+        said.extend(of.without_gone_mirrored(tops));
+    }
+    (made, said)
+}
+
+/// An imported pool, as `without_gone` asks of its devices.
+struct PoolOf<'p, 'n> {
+    names: &'p Names<'n>,
+    name: String,
+    guid: Option<String>,
+}
+
+impl PoolOf<'_, '_> {
+    /// Whether vdev V, one device, was gone or holds nothing of the pool now.
+    fn is_gone(&self, name: &str, v: &Value) -> bool {
+        // autorewritten
         if v.get("vdevs").is_some() {
             return false;
         }
-        let src = names.src_of_path(&path(n, v));
-        let empty = |src: &String| names.layout.disk(src).is_some_and(|d| !d.used);
-        if vdev_gone(names, v, n) || src.as_ref().is_some_and(empty) {
+        let layout = self.names.layout;
+        let src = self.names.src_of_path(path_of(name, v));
+        let empty = |src: &String| layout.disk(src).is_some_and(|d| !d.used);
+        if vdev_gone(self.names, v, name) || src.as_ref().is_some_and(empty) {
             return true;
         }
         // One that wasn't in use: its name may be another device's since, so
         // it is the pool's only where the pool's label is on it.
-        let open = matches!(
+        let in_use = matches!(
             v.get_str("state"),
             None | Some("ONLINE" | "DEGRADED" | "AVAIL" | "INUSE")
         );
-        !open && !src.is_some_and(|src| has_label(names.layout, &src, &pool, guid.as_deref()))
-    };
-    // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
-    fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
-        if let Some(Value::Obj(kids)) = v.get_mut("vdevs") {
-            for (n, k) in kids {
-                if gone(n, k) {
-                    k.put("not_present", 1u64);
-                }
-                mark(k, gone);
+        let guid = self.guid.as_deref();
+        !in_use && !src.is_some_and(|src| has_label(layout, &src, &self.name, guid))
+    }
+
+    /// Marks those that are gone among V's vdevs at PATH and under them.
+    fn mark_gone(&self, v: &mut Value, path: &[&str]) {
+        // autorewritten
+        let Some(Value::Obj(kids)) = v.at_mut(path) else {
+            return;
+        };
+        for (name, v) in kids {
+            if self.is_gone(name, v) {
+                v.put("not_present", 1u64);
             }
+            self.mark_gone(v, &["vdevs"]);
         }
     }
-    if let Some(v) = p.get_mut("vdevs") {
-        mark(v, &gone);
-        if let Some(Value::Obj(logs)) = v.get_mut("logs") {
-            for (n, k) in logs {
-                if gone(n, k) {
-                    k.put("not_present", 1u64);
-                }
-                mark(k, &gone);
+
+    /// Takes those that are gone out of KIDS, the pool's cache devices or hot
+    /// spares (WORD; CLASS to `zpool add`), and says so.
+    fn without_gone_helpers(
+        &self,
+        kids: &mut Vec<(String, Value)>,
+        word: &str,
+        class: &str,
+    ) -> Vec<String> {
+        // autorewritten
+        let (mut gone, mut unproven) = (Vec::new(), Vec::new());
+        kids.retain(|(name, v)| {
+            if !self.is_gone(name, v) {
+                return true;
             }
-        }
-    }
-    for (k, word, class) in [
-        ("l2cache", "cache device", "cache"),
-        ("spares", "hot spare", "spare"),
-    ] {
-        if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
-            // (A label of such a device may have no pool's name.)
-            let unproven = |n: &str, v: &Value| {
-                let src = names
-                    .src_of_path(&path(n, v))
-                    .filter(|_| !vdev_gone(names, v, n));
-                src.and_then(|d| names.layout.content(&d))
-                    .is_some_and(|c| c.get_str("type") == Some("zfs_member"))
+            let list = if self.has_a_label(name, v) {
+                &mut unproven
+            } else {
+                &mut gone
             };
-            let mut left = [Vec::new(), Vec::new()];
-            kids.retain(|(n, v)| {
-                let g = gone(n, v);
-                if g {
-                    left[usize::from(unproven(n, v))].push(path(n, v));
-                }
-                !g
-            });
-            for (left, was) in left.iter().zip([
-                GONE,
-                "was not in use when the dump was made and is not proven to be this pool's",
-            ]) {
-                if !left.is_empty() {
-                    said.push(format!("ZFS pool {pool}: its {word} {} {was}, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
-                }
-            }
-        }
+            list.push(path_of(name, v).to_string());
+            false
+        });
+        let pool = &self.name;
+        let not_proven =
+            "was not in use when the dump was made and is not proven to be this pool's";
+        [(gone, GONE), (unproven, not_proven)]
+            .into_iter()
+            .filter(|(paths, _)| !paths.is_empty())
+            .map(|(paths, was)| format!("ZFS pool {pool}: its {word} {} {was}, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", paths.join(", ")))
+            .collect()
     }
-    let mut mirrors = |tops: &mut Vec<(String, Value)>| {
-        for (n, v) in tops {
+
+    /// Whether some pool's label is on the device of vdev V: a cache device's
+    /// or spare's may have no pool's name.
+    fn has_a_label(&self, name: &str, v: &Value) -> bool {
+        !vdev_gone(self.names, v, name)
+            && self
+                .names
+                .src_of_path(path_of(name, v))
+                .and_then(|d| self.names.layout.content(&d))
+                .is_some_and(|c| c.get_str("type") == Some("zfs_member"))
+    }
+
+    /// Takes the devices that are gone out of the mirrors among TOPS that have
+    /// another, and says so.
+    fn without_gone_mirrored(&self, tops: &mut Vec<(String, Value)>) -> Vec<String> {
+        // autorewritten
+        let mut said = Vec::new();
+        for (name, v) in tops {
             if v.get_str("vdev_type") != Some("mirror") {
                 continue;
             }
             let Some(Value::Obj(kids)) = v.get_mut("vdevs") else {
                 continue;
             };
-            let left: Vec<String> = kids
+            let gone: Vec<String> = kids
                 .iter()
-                .filter(|(n, v)| gone(n, v))
-                .map(|(n, v)| path(n, v))
+                .filter(|(n, v)| self.is_gone(n, v))
+                .map(|(n, v)| path_of(n, v).to_string())
                 .collect();
-            if left.is_empty() || left.len() == kids.len() {
+            if gone.is_empty() || gone.len() == kids.len() {
                 continue;
             }
-            kids.retain(|(n, v)| !gone(n, v));
+            kids.retain(|(n, v)| !self.is_gone(n, v));
             let (first, one) = kids[0].clone();
-            let now = if kids.len() == 1 {
-                "one disk, not a mirror"
+            let alone = kids.len() == 1;
+            let (loud, now) = if alone {
+                ("WARNING: ", "one disk, not a mirror")
             } else {
-                "a mirror of those left"
+                ("", "a mirror of those left")
             };
-            let loud = if kids.len() == 1 { "WARNING: " } else { "" };
-            said.push(format!("{loud}ZFS pool {pool}: {} of its {n} was gone or empty when the dump was made: a restore makes {n} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", left.join(", "), path(&first, &one)));
-            if kids.len() == 1 {
-                (*n, *v) = (first, one);
+            let pool = &self.name;
+            said.push(format!("{loud}ZFS pool {pool}: {} of its {name} was gone or empty when the dump was made: a restore makes {name} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", gone.join(", "), path_of(&first, &one)));
+            if alone {
+                (*name, *v) = (first, one);
             }
         }
-    };
-    if let Some(Value::Obj(root)) = p.at_mut(&["vdevs", "vdevs"]) {
-        if let Some(Value::Obj(tops)) = root.first_mut().and_then(|(_, r)| r.get_mut("vdevs")) {
-            mirrors(tops);
-        }
+        said
     }
-    if let Some(Value::Obj(tops)) = p.at_mut(&["vdevs", "logs"]) {
-        mirrors(tops);
-    }
-    (p, said)
 }
 
 /// Whether PROBLEM is `leaf`'s with a device of pool P that has vanished: that
@@ -342,30 +427,29 @@ pub(super) fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>)
 /// is named by its GUID alone).  One in use that the dump left out has other
 /// words (`unbacked`, `rawvol`).
 pub(crate) fn vanished(p: &Value, problem: &str) -> bool {
+    // autorewritten
     fn any(v: &Value, name: &str, of: &dyn Fn(&str) -> bool) -> bool {
-        let path = v.get_str("path").unwrap_or(name);
-        let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+        let path = path_of(name, v);
         let closed = matches!(
             v.get_str("state"),
             Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE")
         );
-        let here = (guid_only || closed || v.get("not_present").is_some()) && of(path);
-        let kids = v.get("vdevs").and_then(Value::as_object);
-        here || kids.into_iter().flatten().any(|(n, k)| any(k, n, of))
+        let unused = is_guid(path) || closed || v.get("not_present").is_some();
+        let mut below = v.get("vdevs").into_iter().flat_map(kids);
+        (unused && of(path)) || below.any(|(n, k)| any(k, n, of))
     }
     let of = |path: &str| problem.contains(&format!("{VDEV}{path}{UNKNOWN}"));
-    let trees = ["vdevs", "logs", "l2cache", "spares"]
-        .map(|k| p.at(&["vdevs", k]).and_then(Value::as_object));
-    trees
-        .into_iter()
-        .flatten()
-        .flatten()
+    ["vdevs", "logs", "l2cache", "spares"]
+        .iter()
+        .filter_map(|k| p.at(&["vdevs", k]))
+        .flat_map(kids)
         .any(|(n, v)| any(v, n, &of))
 }
 
 /// Whether device SRC of layout L, or what GELI on it holds, has a label of
 /// the pool POOL (GUID, where the dump has it).
 fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
+    // autoreviewed: original kept
     let base = l.device(src.strip_suffix(".eli").unwrap_or(src));
     let inner = base.and_then(|d| d.at(&["geli", "content"]));
     l.content(src).into_iter().chain(inner).any(|c| {
@@ -398,45 +482,28 @@ pub(super) fn unmade_classes(name: &str, p: &Value) -> Vec<String> {
 /// What `Builder::pool` refuses the plan for of the imported pool P's vdevs,
 /// whatever the targets: asked of what it asks.
 pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
+    // autorewritten
     let mapping = Mapping::default();
-    let names = Names {
-        layout,
-        mapping: &mapping,
-        made: BTreeMap::new(),
-        nowhere: RefCell::default(),
-    };
-    let mut probs = vec![];
+    let names = source_names(layout, &mapping);
     let (p, _) = &without_gone(&names, p);
     let root = p.at(&["vdevs", "vdevs"]).and_then(Value::as_object);
-    let root = root
+    let tops = root
         .and_then(|o| o.first())
         .and_then(|(_, r)| r.get("vdevs"));
     let more = ["logs", "l2cache", "spares", "special", "dedup"].map(|k| p.at(&["vdevs", k]));
-    for t in root.into_iter().chain(more.into_iter().flatten()) {
-        vdev_words(
-            &names,
-            t,
-            "",
-            &mut vec![],
-            &mut vec![],
-            &mut probs,
-            &mut vec![],
-        );
+    let mut problems = vec![];
+    for tree in tops.into_iter().chain(more.into_iter().flatten()) {
+        let (runs, leaves, aside) = (&mut vec![], &mut vec![], &mut vec![]);
+        vdev_words(&names, tree, "", runs, leaves, &mut problems, aside);
     }
-    probs.extend(unmade_classes(&s(p, "name").unwrap_or_default(), p));
-    probs
+    problems.extend(unmade_classes(p.get_str("name").unwrap_or_default(), p));
+    problems
 }
 
 /// What a restore of LAYOUT makes the imported pool P without (`without_gone`).
 pub(crate) fn made_without(layout: &Layout, p: &Value) -> Vec<String> {
     let mapping = Mapping::default();
-    let names = Names {
-        layout,
-        mapping: &mapping,
-        made: BTreeMap::new(),
-        nowhere: RefCell::default(),
-    };
-    let said = without_gone(&names, p).1;
+    let (_, said) = without_gone(&source_names(layout, &mapping), p);
     said.into_iter()
         .map(|t| t.trim_start_matches("WARNING: ").to_string())
         .collect()
@@ -456,11 +523,11 @@ pub(crate) fn unknown_vdevs(layout: &Layout, p: &Value) -> Vec<String> {
 /// as decimal text; None when it is missing, or no number (`-`): it goes
 /// into zpool's argv.
 pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
-    let g = g?;
-    g.as_str()
-        .map(str::to_string)
-        .or_else(|| g.as_u64().map(|n| n.to_string()))
-        .filter(|t| crate::sys::is_pool_id(t))
+    let text = match g? {
+        Value::Str(t) => t.clone(),
+        n => n.as_u64()?.to_string(),
+    };
+    Some(text).filter(|t| crate::sys::is_pool_id(t))
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
@@ -469,13 +536,13 @@ pub(crate) fn imported_guid(p: &Value) -> Option<String> {
 }
 
 /// Whether label record L (`pools_from_labels`) is a hot spare's or a cache
-/// device's: OpenZFS's `vdev_aux_label_generate` gives them no pool name
+/// device's: `OpenZFS`'s `vdev_aux_label_generate` gives them no pool name
 /// or GUID, only their own, and the state spare (3) or l2cache (4).  They
 /// are a pool's `spares` and `l2cache` vdevs, not a pool (audit zfs-6).
 pub(crate) fn aux_label(l: &Value) -> bool {
-    s(l, "name").is_none_or(|n| n.is_empty())
+    l.get_str("name").is_none_or(str::is_empty)
         && guid_text(l.get("pool_guid")).is_none()
-        && matches!(l.get("state").and_then(Value::as_u64), Some(3 | 4))
+        && matches!(l.get_u64("state"), Some(3 | 4))
 }
 
 /// What label record L (`storage.zfs.pools_from_labels`) is beside POOLS,
@@ -496,14 +563,15 @@ pub(crate) enum LabelPool<'a> {
 /// By GUID where both have one: a stale exported pool of the same name (an
 /// earlier install's rpool) isn't the imported one (audit zfs-3).
 pub(crate) fn label_pool<'a>(l: &'a Value, pools: &'a [Value]) -> LabelPool<'a> {
+    // autorewritten
     if aux_label(l) {
         return LabelPool::Aux;
     }
-    let n = s(l, "name").unwrap_or_default();
-    let named = |q: &Value| s(q, "name").as_deref() == Some(n.as_str());
-    let g = guid_text(l.get("pool_guid"));
-    let is = |q: &Value| match (&g, imported_guid(q)) {
-        (Some(g), Some(qg)) => *g == qg,
+    let name = l.get_str("name").unwrap_or_default();
+    let named = |q: &Value| q.get_str("name") == Some(name);
+    let guid = guid_text(l.get("pool_guid"));
+    let is = |q: &Value| match (&guid, imported_guid(q)) {
+        (Some(g), Some(its)) => *g == its,
         _ => named(q),
     };
     if pools.iter().any(is) {
@@ -533,17 +601,9 @@ pub(crate) fn unimported_pools<'a>(zfs: &'a Value, dm: &[Value]) -> Vec<&'a Valu
 /// those it has none for.  Not one that was gone when the dump was made
 /// (`vdev_gone`).
 pub(crate) fn pool_devices(layout: &Layout, p: &Value) -> (Vec<String>, Vec<String>) {
-    fn kids(v: &Value) -> impl Iterator<Item = (&str, &Value)> {
-        let o = v.as_object().into_iter().flatten();
-        o.map(|(n, x)| (n.as_str(), x))
-    }
+    // autorewritten
     let mapping = Mapping::default();
-    let names = Names {
-        layout,
-        mapping: &mapping,
-        made: BTreeMap::new(),
-        nowhere: RefCell::default(),
-    };
+    let names = source_names(layout, &mapping);
     let (mut known, mut unknown) = (Vec::new(), Vec::new());
     let classes = p.get("vdevs").into_iter().flat_map(kids);
     let mut todo: Vec<(&str, &Value)> = classes.flat_map(|(_, c)| kids(c)).collect();
@@ -552,11 +612,11 @@ pub(crate) fn pool_devices(layout: &Layout, p: &Value) -> (Vec<String>, Vec<Stri
             todo.extend(kids(below));
             continue;
         }
-        let ty = v.get("vdev_type").and_then(Value::as_str).unwrap_or("disk");
-        if !matches!(ty, "disk" | "file") || vdev_gone(&names, v, name) {
+        let device = matches!(v.get_str("vdev_type"), None | Some("disk" | "file"));
+        if !device || vdev_gone(&names, v, name) {
             continue;
         }
-        let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
+        let path = path_of(name, v);
         match names.src_of_path(path) {
             Some(d) => known.push(d),
             None => unknown.push(path.to_string()),
@@ -602,81 +662,118 @@ impl Taken {
 /// label on a device that the dump hasn't is nothing to refuse: no yes is
 /// asked for there.)
 pub fn label_taken(layout: &Layout, l: &Value) -> Option<Taken> {
-    use crate::report::{Now, pool_device_taken};
-    let pools = layout
-        .v
-        .arr_at(&["storage", "zfs", "tools", "imported_pools"]);
-    if crate::load::rawvol::pool_in_raw_volumes(layout.v.arr_at(&["storage", "dm_devices"]), l) {
+    // autorewritten
+    let pools = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+    if crate::load::rawvol::pool_in_raw_volumes(layout.arr(&["storage", "dm_devices"]), l) {
         return None;
     }
     let kind = label_pool(l, pools);
-    let on = l.arr_at(&["member_devices"]).iter();
-    let on: Vec<String> = on.filter_map(Value::as_str).map(str::to_string).collect();
-    let mut skip = Vec::new();
-    if !matches!(kind, LabelPool::NotImported) {
-        for q in pools {
-            let (known, unknown) = pool_devices(layout, q);
-            if !unknown.is_empty() && !matches!(kind, LabelPool::Namesake(_)) {
-                return None;
-            }
-            skip.extend(known);
-        }
-        let parts = |d: &str| {
-            layout
-                .device(d)
-                .map_or(&[][..], |d| d.arr_at(&["partitions"]))
-        };
-        let whole = skip.iter().flat_map(|d| parts(d));
-        let whole: Vec<String> = whole.filter_map(|p| s(p, "name")).collect();
-        skip.extend(whole);
-        let made = |d: &&String| {
-            let zfs = layout
-                .content(d)
-                .is_some_and(|c| c.get_str("type") == Some("zfs_member"));
-            let there = layout.device(d).is_some() || !matches!(kind, LabelPool::Namesake(_));
-            there && (!zfs || !parts(d).is_empty())
-        };
-        skip.extend(on.iter().filter(made).cloned());
-    }
+    let on: Vec<String> = l
+        .arr_at(&["member_devices"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let skip = match kind {
+        LabelPool::NotImported => Vec::new(),
+        _ => accounted_for(layout, pools, &kind, &on)?,
+    };
     let (dev, now) = pool_device_taken(&layout.v, &on, &skip)?;
-    let holds = match &now {
+    let name = l.get_str("name").unwrap_or_default();
+    Some(Taken {
+        why: taken_why(&kind, name, &dev, &now),
+        todo: taken_todo(&kind, &dev, &now),
+        dev,
+    })
+}
+
+/// The devices that `label_taken` has nothing to say of, for a label record
+/// of KIND on the devices ON: those that the imported POOLS have now, and,
+/// among ON, those that load makes as what they are.  None where a pool has a
+/// device that the layout doesn't know, which may be any of them.
+fn accounted_for(
+    layout: &Layout,
+    pools: &[Value],
+    kind: &LabelPool<'_>,
+    on: &[String],
+) -> Option<Vec<String>> {
+    // autorewritten
+    let namesake = matches!(kind, LabelPool::Namesake(_));
+    let parts = |d: &str| {
+        layout
+            .device(d)
+            .map_or(&[][..], |d| d.arr_at(&["partitions"]))
+    };
+    let mut skip = Vec::new();
+    for q in pools {
+        let (known, unknown) = pool_devices(layout, q);
+        if !unknown.is_empty() && !namesake {
+            return None;
+        }
+        skip.extend(known);
+    }
+    let of_whole: Vec<String> = skip
+        .iter()
+        .flat_map(|d| parts(d))
+        .filter_map(|p| s(p, "name"))
+        .collect();
+    skip.extend(of_whole);
+    let made = |d: &&String| {
+        let content = layout.content(d);
+        let zfs = content.is_some_and(|c| c.get_str("type") == Some("zfs_member"));
+        let there = layout.device(d).is_some() || !namesake;
+        there && (!zfs || !parts(d).is_empty())
+    };
+    skip.extend(on.iter().filter(made).cloned());
+    Some(skip)
+}
+
+/// `Taken::why`: DEV has labels of KIND, of a pool NAME, and is NOW something
+/// else's.
+fn taken_why(kind: &LabelPool<'_>, name: &str, dev: &str, now: &Now) -> String {
+    // autorewritten
+    let holds = match now {
         Now::InUse(used) => format!("is in use ({used})"),
         Now::Has(other) => format!("has the signature of {other} too"),
         Now::Gone => "isn't among the dump's devices".to_string(),
     };
-    let n = s(l, "name").unwrap_or_default();
-    let why = match &kind {
-        LabelPool::NotImported => {
-            format!("{}; {dev}, which has its labels, {holds}", not_imported(&n))
-        }
+    match kind {
+        LabelPool::NotImported => format!(
+            "{}; {dev}, which has its labels, {holds}",
+            not_imported(name)
+        ),
         LabelPool::Namesake(_) => format!(
-            "{dev} has the labels of a ZFS pool {n} that wasn't imported when the dump was made (the imported {n} is another), and {holds}"
+            "{dev} has the labels of a ZFS pool {name} that wasn't imported when the dump was made (the imported {name} is another), and {holds}"
         ),
         LabelPool::Imported => format!(
-            "{dev} has the labels of ZFS pool {n}, which was imported without it when the dump was made, and {holds}"
+            "{dev} has the labels of ZFS pool {name}, which was imported without it when the dump was made, and {holds}"
         ),
         LabelPool::Aux => format!(
             "{dev} has the label of a ZFS pool's spare or cache device, but is none of an imported pool, and {holds}"
         ),
-    };
+    }
+}
+
+/// `Taken::todo`, as `taken_why`.
+fn taken_todo(kind: &LabelPool<'_>, dev: &str, now: &Now) -> String {
+    // autorewritten
     let anew = format!(
         "save what {dev} holds, clear those labels (`zpool labelclear -f /dev/{dev}`) and make {dev} anew"
     );
-    let pool = matches!(kind, LabelPool::NotImported | LabelPool::Namesake(_));
-    let todo = match now {
+    let importable = matches!(kind, LabelPool::NotImported | LabelPool::Namesake(_));
+    match now {
         Now::Gone => format!("find out what {dev} is"),
         Now::Has(t) if t == "linux_raid_member" => {
             format!("start the array that {dev} is a member of")
         }
-        Now::InUse(_) if pool => {
+        Now::InUse(_) if importable => {
             format!("don't import that pool, which would destroy what {dev} holds now: {anew}")
         }
-        Now::Has(_) if pool => format!(
+        Now::Has(_) if importable => format!(
             "make sure which of the two {dev} holds; if it is that pool, import it; if not, don't, which would destroy what {dev} holds: {anew}"
         ),
         _ => anew,
-    };
-    Some(Taken { dev, why, todo })
+    }
 }
 
 impl Builder<'_> {
@@ -686,16 +783,15 @@ impl Builder<'_> {
     /// first (audit zfs-3, `fit::one_pool`); by name where the dump has no
     /// GUID for P.
     pub(super) fn pool_labels(&self, p: &Value) -> Option<Value> {
+        // autorewritten
         let labels = self.layout.arr(&["storage", "zfs", "pools_from_labels"]);
         let found = match imported_guid(p) {
             Some(g) => labels
                 .iter()
-                .find(|l| guid_text(l.get("pool_guid")).as_deref() == Some(g.as_str())),
+                .find(|l| guid_text(l.get("pool_guid")).as_ref() == Some(&g)),
             None => {
-                let name = s(p, "name");
-                labels
-                    .iter()
-                    .find(|l| s(l, "name").is_some() && s(l, "name") == name)
+                let name = p.get_str("name")?;
+                labels.iter().find(|l| l.get_str("name") == Some(name))
             }
         };
         found.cloned()
@@ -706,28 +802,19 @@ impl Builder<'_> {
     /// a device no imported pool of POOLS has so, they are said, and nothing
     /// is made there.
     pub(super) fn aux_note(&mut self, l: &Value, pools: &[Value]) {
-        let mut theirs: Vec<String> = Vec::new();
-        for p in pools {
-            for k in ["spares", "l2cache"] {
-                for (n, v) in p
-                    .at(&["vdevs", k])
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                {
-                    let path = v.get("path").and_then(Value::as_str).unwrap_or(n);
-                    theirs.extend(self.names.src_of_path(path));
-                }
-            }
-        }
-        let left: Vec<String> = l
-            .get("member_devices")
-            .and_then(Value::as_array)
-            .into_iter()
+        // autorewritten
+        let theirs: Vec<String> = pools
+            .iter()
+            .flat_map(|p| ["spares", "l2cache"].map(|k| p.at(&["vdevs", k])))
             .flatten()
+            .flat_map(kids)
+            .filter_map(|(n, v)| self.names.src_of_path(path_of(n, v)))
+            .collect();
+        let left: Vec<&str> = l
+            .arr_at(&["member_devices"])
+            .iter()
             .filter_map(Value::as_str)
             .filter(|d| !theirs.iter().any(|t| t == d))
-            .map(str::to_string)
             .collect();
         if !left.is_empty() {
             self.notes.push(format!(
@@ -743,35 +830,7 @@ impl Builder<'_> {
     /// (`Built::zfs_set_aside`).
     pub(super) fn aside_notes(&mut self, name: &str, aside: Vec<Aside>) {
         for a in aside {
-            let kept = a.kept.clone().unwrap_or_else(|| "?".into());
-            let left = a.left.join(", ");
-            self.notes.push(if a.kind == "replacing" {
-                format!(
-                    "ZFS pool {name}: {} was a replace in progress when the dump was made; the pool is made with {kept} in its place, as it is once the replace is done{}",
-                    a.vdev,
-                    if left.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", and nothing is made on {left}")
-                    }
-                )
-            } else if let Some(g) = &a.gone {
-                format!(
-                    "ZFS pool {name}: hot spare {kept} stood in for {g} ({}), which was gone when the dump was made; the pool is made with {kept} in its place, as `zpool detach` of the gone device leaves it, and {kept} is no longer a spare{}",
-                    a.vdev,
-                    if left.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; nothing is made on {left}")
-                    }
-                )
-            } else {
-                format!(
-                    "ZFS pool {name}: hot spare {} stood in for {kept} ({}) when the dump was made; the pool is made with {kept}, and the spare is its spare again, not in use",
-                    if left.is_empty() { "?" } else { left.as_str() },
-                    a.vdev
-                )
-            });
+            self.notes.push(a.note(name));
             for d in a.left {
                 if !self.zfs_set_aside.contains(&d) {
                     self.zfs_set_aside.push(d);
@@ -784,6 +843,7 @@ impl Builder<'_> {
     /// `zpool replace` and `zpool detach` leave the old disk its label.  Said,
     /// and close's check doesn't look for the pool there.
     pub(super) fn left_labels(&mut self, name: &str, p: &Value, leaves: &[String]) {
+        // autorewritten
         let Some(l) = self.pool_labels(p) else { return };
         let Some(guid) = guid_text(l.get("pool_guid")) else {
             return;
@@ -792,20 +852,23 @@ impl Builder<'_> {
         if label_taken(self.layout, &l).is_some() {
             return;
         }
+        let has_its_label = |dev: &str| {
+            self.layout.content(dev).is_some_and(|c| {
+                c.get_str("type") == Some("zfs_member")
+                    && guid_text(c.get("pool_guid")).as_ref() == Some(&guid)
+            })
+        };
         let mut left: Vec<String> = Vec::new();
         for d in &self.layout.disks {
-            for n in std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)) {
-                let c = self
-                    .layout
-                    .content(n)
-                    .filter(|c| c.get_str("type") == Some("zfs_member"));
-                let its = c.and_then(|c| guid_text(c.get("pool_guid"))).as_ref() == Some(&guid);
-                // (A whole disk of Linux's ZFS has it on its partition.)
-                let member = leaves.contains(n) || leaves.contains(&d.name);
-                if its && !member && !self.zfs_set_aside.contains(n) {
-                    left.push(n.clone());
-                }
+            // (A whole disk of Linux's ZFS has it on its partition.)
+            if leaves.contains(&d.name) {
+                continue;
             }
+            let devices = std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name));
+            let old = devices
+                .filter(|n| !leaves.contains(n) && !self.zfs_set_aside.contains(n))
+                .filter(|n| has_its_label(n));
+            left.extend(old.cloned());
         }
         if !left.is_empty() {
             self.notes.push(format!(

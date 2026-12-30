@@ -6,7 +6,7 @@ use super::names::{self, Counter, LOADERS_MAX, esp, is_loader, wanted};
 use super::{Names, Note, Small, mountlist, tables};
 use crate::codec::Tools;
 use crate::gzip::Gunzip;
-use crate::media::{IS_DIR, Media, SetFile};
+use crate::media::{IS_DIR, Media};
 use crate::report::Refusal;
 use crate::room;
 use crate::sha256;
@@ -111,6 +111,7 @@ fn count(
 
 /// The log's sections, or why there are none.
 pub(crate) fn log(media: &Media) -> Result<Log, String> {
+    // autorewritten
     let place = media
         .log
         .as_ref()
@@ -119,36 +120,44 @@ pub(crate) fn log(media: &Media) -> Result<Log, String> {
         let r = Range::whole(Arc::new(media.file(place)?));
         let mut head = [0; 2];
         let packed = r.peek(0, &mut head)? == 2 && head == [0x1f, 0x8b];
-        if packed {
-            logfile::read(&mut BufReader::new(Gunzip::new(r, LOG_MAX)))
+        let text: Box<dyn Read> = if packed {
+            Box::new(Gunzip::new(r, LOG_MAX))
         } else {
-            logfile::read(&mut BufReader::new(r.take(LOG_MAX)))
-        }
+            Box::new(r.take(LOG_MAX))
+        };
+        logfile::read(&mut BufReader::new(text))
     };
     read().map_err(|e| format!("Mondo's log can't be read, so nothing of it is used: {e}"))
 }
 
-/// Every name in the file lists and of the big files, without its first
-/// slash, and its set.
+/// Gives F every name in the file lists, with its set, and then those of the big
+/// files, which have none.  Each is without its first slash; big files below `/dev`,
+/// which are partition images, are left out.
+///
+/// # Errors
+///
+/// A file list that can't be read, or what F gives: nothing comes after it.
 pub(crate) fn each_name(
     media: &Media,
     mut f: impl FnMut(&[u8], Option<u32>) -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
-    let unreadable = |s: &SetFile, e: &str| {
-        let text = format!("the file list of set {} can't be read: {e}", s.number);
-        Refusal::new("unreadable", text)
-    };
+    // autorewritten
+    let mut give = |name: &[u8], set| f(name.strip_prefix(b"/").unwrap_or(name), set);
     for s in &media.sets {
-        // Without it nobody knows what is in the set: not what `Absent` is
-        // to mean anywhere.
-        let names = media.names(s).map_err(|e| unreadable(s, &e))?;
-        for n in names.ok_or_else(|| unreadable(s, "it is missing"))? {
-            f(n.strip_prefix(b"/").unwrap_or(&n), Some(s.number))?;
+        // A set without a list isn't passed over: nobody would know what is in it,
+        // and `Small::Absent` is to mean that the backup doesn't have a file.
+        let names = media.names(s).and_then(|n| n.ok_or("it is missing".into()));
+        let names = names.map_err(|e| {
+            let text = format!("the file list of set {} can't be read: {e}", s.number);
+            Refusal::new("unreadable", text)
+        })?;
+        for name in names {
+            give(&name, Some(s.number))?;
         }
     }
-    for b in media.bigs.iter().filter(|b| !is_device(&b.info.name)) {
-        let n = &b.info.name;
-        f(n.strip_prefix(b"/").unwrap_or(n), None)?;
+    let bigs = media.bigs.iter().map(|b| &b.info.name);
+    for name in bigs.filter(|n| !is_device(n)) {
+        give(name, None)?;
     }
     Ok(())
 }

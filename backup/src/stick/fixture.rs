@@ -1,14 +1,15 @@
 //! A test's machine with rescue sticks plugged in (not cfg(test): the
-//! integration tests use it too).  Its sysfs, `/dev`, mountinfo, swaps and
-//! udev records are a `Tree` that bko-holt's `Sys` reads (privileged, so
-//! that `/dev` files are read as devices); each stick's config partition
-//! is a real FAT16 image there (bko-holt's `testimg`), made again from a
-//! folder of the partition's files whenever they change.  A mount hands
-//! out that folder, and its unmount packs it into the image again: what
-//! find.rs, `copy_of` and bko-holt's `stick` document then read is what
-//! the write left, through the FAT reader.
+//! integration tests use it too).
 //!
-//! The system's own disk is an NVMe with no ISO 9660.
+//! Its sysfs, `/dev`, mount tables, swaps and udev records are a `Tree` that
+//! bko-holt's `Sys` reads (privileged, so that `/dev` files are read as
+//! devices).  The system's own disk is `nvme0n1`, with no ISO 9660.
+//!
+//! Each stick's config partition is a folder of its files, and a real FAT16
+//! image of them in `/dev` (bko-holt's `testimg`), made again whenever the
+//! fixture changes them.  A mount hands out the folder, and the unmount packs
+//! it into the image again: what find.rs, `copy_of` and bko-holt's `stick`
+//! document then read is what the write left, through the FAT reader.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,28 +28,34 @@ use bko_holt::testutil::{TempDir, Tree};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// The image that the marker and each `stick.json` name.
 pub const IMAGE_ID: &str = bko_holt::stick::sample::IMAGE_ID;
+/// The `install_id` of the machine `system` describes.
 pub const LOVELACE: &str = bko_holt::stick::sample::LOVELACE;
+/// Another machine's `install_id`.
 pub const BABBAGE: &str = bko_holt::stick::sample::BABBAGE;
-/// The `stick_id` the fixture's random source gives.
+/// The `stick_id` the fixture's random source gives, every time.
 pub const NEW_ID: &str = "5e1f7a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b";
 /// A second stick's `stick_id`.
 pub const STICK_B: &str = "9d8c7b6a-0000-4000-8000-000000000002";
-/// The config partition's sectors, label and serial (the marker's).
+/// The config partition's size in 512-byte sectors (the marker's).
 pub const SECTORS: u64 = 32768;
+/// The config partition's FAT serial (the marker's).
 pub const SERIAL: u32 = 0x3f2a_9c71;
+/// The config partition's FAT label (the marker's).
 pub const LABEL: &str = "BACKOTTER";
 
 /// The marker, as `sample::marker(3)` with a kernel and an `OpenZFS`.
 pub fn marker() -> String {
-    bko_holt::stick::sample::marker(3).replace(
-        "\"platform\": \"linux\",",
-        "\"platform\": \"linux\",\n  \"kernel\": \"7.0.0-30-generic\",\n  \"zfs\": {\"version\": \"2.4.1\", \"features\": [\"encryption\", \"draid\"]},",
-    )
+    let platform = "\"platform\": \"linux\",";
+    let kernel = "\"kernel\": \"7.0.0-30-generic\",";
+    let zfs = "\"zfs\": {\"version\": \"2.4.1\", \"features\": [\"encryption\", \"draid\"]},";
+    bko_holt::stick::sample::marker(3)
+        .replace(platform, &format!("{platform}\n  {kernel}\n  {zfs}"))
 }
 
 /// lovelace's system.json (bko-holt's sample) as backup SEQ, EXTRA at
-/// its end (a `layout`, say).
+/// its end (`layout_of`'s, say).
 pub fn system(seq: u64, extra: &str) -> String {
     bko_holt::stick::sample::system(LOVELACE, "lovelace", "", extra)
         .replace("\"sequence\": 42", &format!("\"sequence\": {seq}"))
@@ -56,53 +63,61 @@ pub fn system(seq: u64, extra: &str) -> String {
 
 /// system.json's tail carrying a dump of about N bytes as its `layout`.
 pub fn layout_of(n: usize) -> String {
-    format!(
-        ", \"layout\": {{\"format\": \"bko-holt\", \"schema\": 1, \"pad\": \"{}\"}}",
-        "x".repeat(n)
-    )
+    let pad = "x".repeat(n);
+    format!(", \"layout\": {{\"format\": \"bko-holt\", \"schema\": 1, \"pad\": \"{pad}\"}}")
 }
 
-/// How a stick is attached.
+/// How a stick is attached.  Only on USB does udev say that its partition 1
+/// is an ISO 9660; any other's is found by the volume descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StickKind {
-    /// On USB (its sysfs path through a USB host), not removable; udev
-    /// says its partition 1 is an ISO 9660.
+    /// On USB (its sysfs path through a USB host), not removable.
     Usb,
-    /// A card reader's: removable, not on USB; its partition 1's ISO 9660
-    /// found by the volume descriptor.
+    /// A card reader's: removable, not on USB.
     Removable,
     /// A fixed disk (SATA): neither.
     Fixed,
-    /// A loop device: no hardware behind it.
+    /// A loop device: no hardware behind it, so neither model nor serial.
     Loop,
 }
 
 /// How a disk is in use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Busy {
+    /// Its config partition mounted, in the tool's own namespace.
     Mounted,
+    /// Its config partition held by a device-mapper device.
     Holder,
+    /// Its partition 2 swapped to.
     Swap,
+    /// Its partition 2 a ZFS member.
     Zfs,
     /// Mounted by the tool itself, under /run/bko-backup.
     Own,
     /// Mounted in the system's namespace only (`/proc/1/mountinfo`): the
     /// desktop's automount after the tool's namespace was made.
     SystemMounted,
-    /// Claimed (`O_EXCL` fails), though no mount table shows it.
+    /// Claimed (`O_EXCL` fails), though no mount table shows it.  The only
+    /// one that makes `claim` fail.
     Claimed,
 }
 
 /// How a config partition differs from the image's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadFat {
+    /// Another FAT serial.
     Serial,
+    /// The label of a FAT that has none, `NO NAME`.
     Label,
+    /// No `stick.json`.
     NoStickJson,
+    /// A `stick.json` with another `image_id`.
     OtherImage,
+    /// Zeros: no FAT, and not to be mounted.
     NotFat,
 }
 
+/// A config partition: what its image is made of.
 struct Part {
     files: TempDir,
     serial: u32,
@@ -111,40 +126,53 @@ struct Part {
     broken: bool,
 }
 
-/// What a test does while `stick repair`'s prompt waits.
+/// What a test does to the machine in the middle of a call: while `stick
+/// repair`'s prompt waits, or right after an unmount.
 pub type AtConfirm = Box<dyn FnOnce(&mut Fixture)>;
 
+/// The machine: a `Media` whose sticks a test plugs in, damages and looks at.
 pub struct Fixture {
+    /// The machine's files, which `sys` reads.
     pub tree: Tree,
     sys: Sys,
+    /// The marker on each partition 1, by its device; None when it has none.
     markers: BTreeMap<String, Option<String>>,
+    /// The partitions whose marker was asked for.
     read: Vec<String>,
+    /// The config partitions, by their devices.
     parts: BTreeMap<String, Part>,
     mounted: Option<String>,
+    /// The mounts made.
     log: Vec<String>,
-    /// statvfs's free bytes on a mounted config partition.
+    /// statvfs's free bytes on a mounted config partition, whatever is on it.
     pub free: u64,
     /// What `fsck` exits with: with `-a`, then with `-n`.
     pub fsck: (i32, i32),
+    /// Each `fsck` run: "-a DEV" or "-n DEV".
     pub fsck_log: Vec<String>,
+    /// Each `mkfs` asked for: "DEV LABEL SERIAL".
     pub mkfs_log: Vec<String>,
-    /// What `confirm` answers, and the prompts asked.
+    /// What `confirm` answers.
     pub yes: bool,
+    /// The prompts asked.
     pub asked: Vec<String>,
     uuids: usize,
+    /// The next stick's minor device number; its partitions' follow it.
     next_devno: u32,
-    /// Partitions whose `claim` fails, and the claims made.
+    /// Partitions whose `claim` fails.
     pub claimed: Vec<String>,
+    /// The partitions claimed, or tried.
     pub claims: Vec<String>,
-    /// Run once, at the next `confirm` (a stick swapped while the person
-    /// reads the prompt).
+    /// Run once, at the next `confirm`, before it answers (a stick swapped
+    /// while the person reads the prompt).
     pub at_confirm: Option<AtConfirm>,
     /// The `stick.json` write's step that fails (every time), and how.
     pub stick_json_fails: Option<(StickJsonStep, std::io::ErrorKind)>,
     /// Before each step of a `stick.json` write, the partition's files: what
     /// a power cut there leaves.
     pub stick_json_steps: Vec<(StickJsonStep, BTreeMap<String, Vec<u8>>)>,
-    /// `unmount` says it failed (the files written all the same).
+    /// `unmount` says it failed (the files written all the same, and nothing
+    /// mounted any more).
     pub unmount_fails: bool,
     /// Run once, after the next unmount (a sector that doesn't keep what
     /// was written to it).

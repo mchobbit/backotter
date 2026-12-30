@@ -102,3 +102,68 @@ pub fn kernel_version(v: &str) -> Option<(u32, u32)> {
     let mut it = v.split(|c: char| !c.is_ascii_digit());
     Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Those of ORDER's features that are ON.
+    fn in_order(order: &'static str, on: &[&str]) -> Vec<&'static str> {
+        let names = order.split_whitespace();
+        names.filter(|f| on.contains(f)).collect()
+    }
+
+    /// Each profile has all that the one before has, and what its own file in
+    /// xfsprogs sets to 1 and the one before's doesn't.
+    #[test]
+    fn xfs_profiles_only_add() {
+        let superblock = "lazysbcount attr2 projid32bit crc finobt rmapbt reflink inobtcount \
+                          ftype sparse bigtime nrext64";
+        let added: [_; XFS_PROFILES.len()] = [
+            ((4, 19), "crc finobt sparse"),
+            ((5, 4), "reflink"),
+            ((5, 10), ""),
+            ((5, 15), "inobtcount bigtime"),
+            ((6, 1), ""),
+            ((6, 6), "rmapbt nrext64"),
+            ((6, 12), ""),
+        ];
+        // What every v5 superblock has.
+        let mut on = vec!["lazysbcount", "attr2", "projid32bit", "ftype"];
+        for (profile, (kernel, added)) in XFS_PROFILES.into_iter().zip(added) {
+            on.extend(added.split_whitespace());
+            assert_eq!(profile, (kernel, &*in_order(superblock, &on)));
+        }
+    }
+
+    /// `base_features` and ext4's own `features` in e2fsprogs 1.43 to 1.46's
+    /// `mke2fs.conf`.
+    #[test]
+    fn ext4_base_is_mke2fs_confs() {
+        let superblock = "has_journal ext_attr resize_inode dir_index orphan_file \
+                          filetype extent 64bit flex_bg metadata_csum_seed sparse_super \
+                          large_file huge_file dir_nlink extra_isize metadata_csum";
+        let base = "sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr";
+        let ext4 = "has_journal,extent,huge_file,flex_bg,metadata_csum,64bit,dir_nlink,extra_isize";
+        let on: Vec<&str> = base.split(',').chain(ext4.split(',')).collect();
+        assert_eq!(EXT4_BASE, *in_order(superblock, &on));
+    }
+
+    #[test]
+    fn a_version_starts_with_two_numbers() {
+        for (text, want) in [
+            ("6.18.60-1-lts", Some((6, 18))),
+            ("5-10", Some((5, 10))),
+            ("4294967295.0x", Some((u32::MAX, 0))),
+            ("4294967296.0", None),
+            ("6.4294967296", None),
+            ("6.1²", Some((6, 1))),
+            ("6..1", None),
+            ("6", None),
+            ("v6.1", None),
+            (" 6.1", None),
+        ] {
+            assert_eq!(kernel_version(text), want, "{text}");
+        }
+    }
+}

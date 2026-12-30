@@ -169,40 +169,35 @@ fn first_line(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// lvm2's `LVM_APPLICATION_ID`, for `appmachineid`.
-const APP_ID: [u8; 16] = [
-    0xf6, 0x44, 0x06, 0x83, 0x2c, 0x21, 0x40, 0xe8, 0xac, 0x54, 0x22, 0xd1, 0x08, 0x9a, 0xae, 0x03,
-];
-
 /// lvm2's `NAME_LEN`.
 const MAX_ID: usize = 128;
 
 /// `system_id_from_string`: from its first letter or digit on, the
-/// characters an ID may have.
+/// characters an ID may have.  None where that leaves nothing, or a name
+/// that begins with "localhost".
 fn as_id(s: &str) -> Option<String> {
     let id: String = s
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
         .chars()
-        .skip_while(|c| !c.is_ascii_alphanumeric())
         .filter(|c| c.is_ascii_alphanumeric() || "._-+".contains(*c))
         .take(MAX_ID)
         .collect();
     (!id.is_empty() && !id.starts_with("localhost")).then_some(id)
 }
 
+/// lvm2's `LVM_APPLICATION_ID`, for `appmachineid`.
+const APP_ID: [u8; 16] = 0xf644_0683_2c21_40e8_ac54_22d1_089a_ae03_u128.to_be_bytes();
+
 /// `sd_id128_get_machine_app_specific`: the first half of
-/// HMAC-SHA256(machine ID, application ID), marked a version 4 UUID.
+/// HMAC-SHA256(machine ID, application ID), marked a version 4 UUID.  None
+/// where the ID isn't 32 lower-case hex digits.
 fn app_specific(machine_id: &str) -> Option<String> {
-    let id = crate::ovlorigin::unhex(machine_id).filter(|m| m.len() == 16)?;
-    let pad = |x: u8| -> Vec<u8> {
-        (0..64)
-            .map(|i| id.get(i).copied().unwrap_or(0) ^ x)
-            .collect()
-    };
-    let inner = crate::bytes::sha256(&[pad(0x36), APP_ID.to_vec()].concat());
-    let mut h = crate::bytes::sha256(&[pad(0x5c), inner.to_vec()].concat());
-    h[6] = (h[6] & 0x0f) | 0x40;
-    h[8] = (h[8] & 0x3f) | 0x80;
-    Some(crate::bytes::hex(&h[..16]))
+    let key = crate::ovlorigin::unhex(machine_id).filter(|id| id.len() == 16)?;
+    let mut uuid = crate::load::luks1digest::hmac_sha256(&key, &APP_ID);
+    // The version, then the variant.
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    Some(crate::bytes::hex(&uuid[..16]))
 }
 
 #[cfg(test)]

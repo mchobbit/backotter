@@ -280,6 +280,7 @@ pub(super) fn btrfs(
 /// mkfs.f2fs makes none on less (1.16.0, run).
 pub(super) const F2FS_LEAST: u64 = 44 << 20;
 
+/// Where the values of an F2FS and a NILFS2 are from.
 const DEFAULT: &str = "mkfs's own values";
 
 /// Those of NAMES that are a KIND.
@@ -288,96 +289,101 @@ fn mine(work: &Work<'_>, names: &[String], kind: &str) -> Vec<String> {
     all.cloned().collect()
 }
 
-/// Features of an F2FS that an option needs or shows, as `mount` lists and fstab has
-/// them: from the kernel's source (fs/f2fs/super.c).  With `compression` the kernel lists
-/// `compress_algorithm` always.
-const F2FS_OPTIONS: [(&str, &str); 8] = [
-    ("compress_", "compression"),
-    ("nocompress_extension", "compression"),
-    ("prjquota", "project_quota"),
-    ("prjjquota", "project_quota"),
+/// How an option begins, as `mount` lists and fstab has them, and the features of an F2FS
+/// that it needs or shows: from the kernel's source (fs/f2fs/super.c).
+const F2FS_OPTIONS: [(&str, &[&str]); 6] = [
+    ("compress_", &["compression", "extra_attr"]),
+    // With `compression` the kernel lists `compress_algorithm` always, which adds the other.
+    ("nocompress_extension", &["compression"]),
+    ("prjquota", &["project_quota"]),
+    ("prjjquota", &["project_quota"]),
     // Both need this one too.
-    ("compress_", "extra_attr"),
-    ("prj", "extra_attr"),
+    ("prj", &["extra_attr"]),
     // Without the two it isn't mounted.
-    ("inline_xattr_size=", "extra_attr"),
-    ("inline_xattr_size=", "flexible_inline_xattr"),
+    (
+        "inline_xattr_size=",
+        &["extra_attr", "flexible_inline_xattr"],
+    ),
 ];
 
-/// The features that the options of the F2FS on NAME ask for.
+/// The features that the options of the F2FS on NAME ask for, each once and in the order of
+/// the alphabet.
 fn asked(work: &Work<'_>, name: &str) -> Vec<&'static str> {
+    // autorewritten
     let facts = work.facts;
-    let own = |d: &str| work.device(d).as_deref() == Some(name);
     let mounts = facts.mounts.here().into_iter().flatten();
-    let mounts = mounts.filter(|m| own(&m.source)).map(|m| &m.options);
+    let mounts = mounts.filter(|m| work.device(&m.source).as_deref() == Some(name));
     let lines = facts.fstab.here().into_iter().flatten();
     let lines = lines.filter(|l| work.contents[name].is_at(&l.file));
-    let all = mounts.chain(lines.map(|l| &l.options));
-    let words: Vec<&str> = all.flat_map(|o| o.split(',')).collect();
-    let has = |o: &str| words.iter().any(|w| w.starts_with(o));
-    let on = F2FS_OPTIONS.iter().filter(|(o, _)| has(o)).map(|f| f.1);
-    // In one order, each once.
-    let on: BTreeSet<&str> = on.collect();
-    on.into_iter().collect()
+    let all = mounts.map(|m| &m.options).chain(lines.map(|l| &l.options));
+    let options: Vec<&str> = all.flat_map(|o| o.split(',')).collect();
+    let is_there = |start: &str| options.iter().any(|o| o.starts_with(start));
+    let rows = F2FS_OPTIONS.iter().filter(|(start, _)| is_there(start));
+    let features: BTreeSet<&str> = rows.flat_map(|(_, needs)| *needs).copied().collect();
+    features.into_iter().collect()
 }
 
-/// What `df` counts on NAME where that is more than SOME less than its device has: then
-/// the file system was smaller than that, and its size isn't known.
+/// What `df` counts on NAME, in words, where that is more than SOME bytes less than its
+/// device has: then the file system was smaller than that, and its size isn't known.
 fn smaller(work: &Work<'_>, name: &str, some: u64) -> Option<String> {
+    // autorewritten
     let (total, ..) = df(work, name).filter(|_| !fs::resized(work, name))?;
     let device = bytes(work, name);
-    device.checked_sub(total).filter(|n| *n > some)?;
-    let called = work.called(name);
+    device.checked_sub(total).filter(|less| *less > some)?;
     Some(format!(
-        ".  `df` in Mondo's log counts {} KiB on {called}, which has {} KiB: it was smaller than \
-         that, and is made as large",
+        ".  `df` in Mondo's log counts {} KiB on {}, which has {} KiB: it was smaller than that, \
+         and is made as large",
         total / 1024,
+        work.called(name),
         device / 1024
     ))
 }
 
 /// How the F2FS on each of NAMES is made.
 pub(super) fn f2fs(work: &mut Work<'_>, names: &[String]) {
+    // autorewritten
+    /// A page of the kernel's, whatever the disk has.
+    const BLOCK: u64 = 4096;
+    /// Its first segments are no room for `df`: 2 MiB, and up to that before them.
+    const NOT_COUNTED: u64 = 8 << 20;
     let mine = mine(work, names, "f2fs");
     if mine.is_empty() {
         return;
     }
-    // A page of the kernel's, whatever the disk has.
-    let block = 4096;
-    let (mut paths, mut all, mut why) = (Vec::new(), Vec::new(), String::new());
+    let (mut paths, mut made, mut why) = (Vec::new(), Vec::new(), String::new());
     for name in &mine {
         let at = format!("{}/content", work.path(name));
-        let blocks = bytes(work, name) / block;
-        // Its first segments are no room for `df`: 2 MiB, and up to that before them.
-        let less = smaller(work, name, 8 << 20);
-        let size = if less.is_some() {
-            paths.push(format!("{at}/blocks"));
+        let blocks = bytes(work, name) / BLOCK;
+        // The number of them is a guess only where it wasn't that of the whole device.
+        let blocks_at = format!("{at}/blocks");
+        let of_them = if let Some(less) = smaller(work, name, NOT_COUNTED) {
+            why += &less;
+            paths.push(blocks_at);
             format!(", {blocks} of them")
         } else {
             work.marks
-                .value(format!("{at}/blocks"), Whence::Derived, "the device's size");
+                .value(blocks_at, Whence::Derived, "the device's size");
             String::new()
         };
-        why += &less.unwrap_or_default();
-        paths.extend(["features", "block_size"].map(|k| format!("{at}/{k}")));
+        paths.extend(["features", "block_size"].map(|key| format!("{at}/{key}")));
         let features = asked(work, name);
-        let how = if features.is_empty() {
+        let with = if features.is_empty() {
             "none of its extra features".into()
         } else {
             format!("features {}, as its options need", features.join(" "))
         };
-        all.push(format!(
-            "on {}: blocks of {block} bytes{size}, {how}",
+        made.push(format!(
+            "on {}: blocks of {BLOCK} bytes{of_them}, {with}",
             work.called(name)
         ));
-        if let Some(c) = work.contents.get_mut(name) {
-            c.block_size = Some(block);
-            c.blocks = Some(blocks);
-            c.features = features;
+        if let Some(content) = work.contents.get_mut(name) {
+            content.block_size = Some(BLOCK);
+            content.blocks = Some(blocks);
+            content.features = features;
         }
     }
     let words = Words {
-        what: format!("F2FS {}", all.join("; ")),
+        what: format!("F2FS {}", made.join("; ")),
         why: format!(
             "Mondo doesn't record how an F2FS was made; these are what mkfs.f2fs gives it by \
              itself{why}"

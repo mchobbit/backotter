@@ -1,19 +1,22 @@
 //! `bko-rescue --demo` (RT6-RT8): every widget in a row, in full screen
 //! or plain mode as the profile says, for the pty runs and later spikes.
 //!
-//! Back goes a page back; `P` on the first page and `p` on the
-//! too-small notice go on in plain mode at the same page.  Only a
+//! Back goes a page back.  `P` on the first page, and `p` on the
+//! too-small notice, go on in plain mode at the same page.  Only a
 //! password's length is ever shown.
 //!
-//! The last page before the summary runs a fake bko-holt, and only when
-//! one is named with `--holt PATH` (`testvm/rescue/fake-bko-holt`).  It
-//! asks a passphrase, hands it on as a key file (0600, in a new 0700
-//! directory, no newline) and the backup password typed before as a
-//! password file beside it, runs `PATH load ... --json --repo URL
-//! --password-file FILE --key-file NAME=FILE` without `--commit` and with
-//! `BKO_HOLT_NO_COMMIT=1`, and follows its events with the gauge.  Both
-//! files go as soon as the fake has exited.  Without `--holt` nothing is
-//! run: the demo never starts the real bko-holt by itself.
+//! The last page before the summary runs a fake bko-holt, and only one
+//! named with `--holt PATH` (`testvm/rescue/fake-bko-holt`): the demo
+//! never starts the real bko-holt by itself.  The page
+//!
+//! - asks for a passphrase and writes it to a key file (0600, in a new
+//!   0700 directory, no newline), and beside it the backup password typed
+//!   before, as a password file;
+//! - runs `PATH load ... --json --repo URL --password-file FILE
+//!   --key-file NAME=FILE`, never with `--commit`, and with
+//!   `BKO_HOLT_NO_COMMIT=1`;
+//! - follows its events with the gauge, and removes both files as soon as
+//!   the fake has exited.
 //!
 //! While the fake runs, SIGINT is caught, and in plain mode SIGHUP and
 //! SIGTERM too (the full screen's `Term` catches those already).  The
@@ -21,10 +24,10 @@
 //! ends the program.  The fake runs in a process group of its own, so a
 //! Ctrl-C on the terminal reaches only bko-rescue.
 //!
-//! The events are holt-json.md's `bko-holt-events` (RT10h): `Follow`
-//! reads them as a dry run's are read, and stops the fake unless `start`
-//! says it is a dry run that doesn't commit; RT12 writes the real
-//! follower in `app/`.
+//! The events are holt-json.md's `bko-holt-events` (RT10h).  `Follow`
+//! reads them, for the demo and for the real restore (`app/restore.rs`).
+//! The demo stops the fake unless `start` says it is a dry run that
+//! doesn't commit.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -75,170 +78,168 @@ fn o(s: &str) -> Clean {
 
 /// One page.  `Ok` goes on, `Back` goes back.
 pub fn page(ui: &mut dyn Ui, n: usize, seen: &mut Seen) -> Answer<()> {
+    // autorewritten
     match n {
-        0 => {
-            let mut r = Radio::new(
-                Chrome::ours("Machine", "Which machine is this?").first(),
-                o("The stick knows these machines.  None of them was backed up from this computer.  Pick the one you are restoring."),
-                vec![
-                    o("lovelace   Debian 13      newest backup 22 Nov 2026 02:00 CET"),
-                    o("babbage    Fedora 45      newest backup 21 Nov 2026 03:00 EST"),
-                    o("hopper     FreeBSD 15.0   newest backup 18 Nov 2026 01:00 UTC"),
-                ],
-                None,
-            );
-            r.none = o("Pick a machine first: move to it with the arrows.");
-            r.after = o("The one you pick is restored onto this computer, so check the name.");
-            r.buttons = vec![Button::ok(), Button::shell()];
-            match ui.radio(&r) {
-                Answer::Ok(i) => {
-                    seen.machine = Some(i);
-                    Answer::Ok(())
-                }
-                // The first page has no Back.
-                a => a.map(|_| ()),
-            }
-        }
-        1 => {
-            let mut i = Input::new(
-                Chrome::ours("Machine", "Where is the backup?"),
-                o("Type the address of your backup, as written on the sheet from when the backups were set up:"),
-            );
-            i.value = seen.address.clone();
-            i.after = o("For example:  sftp://nas.local/backotter/lovelace");
-            match ui.input(&i) {
-                Answer::Ok(s) => {
-                    seen.address = s;
-                    Answer::Ok(())
-                }
-                a => a.map(|_| ()),
-            }
-        }
-        2 => {
-            let p = Password::new(
-                Chrome::ours("Repository", "The backup password"),
-                o("Type the backup password.  Each key shows as a *."),
-            );
-            match ui.password(&p) {
-                Answer::Ok(s) => {
-                    seen.password_chars = s.chars();
-                    // Kept for the restore page's --password-file; the
-                    // one it replaces is wiped as it goes.
-                    seen.password = Some(s);
-                    Answer::Ok(())
-                }
-                a => a.map(|_| ()),
-            }
-        }
-        3 => {
-            let items = [
-                ("Restore", "put the backup back onto this computer's disks"),
-                ("Check", "read the backup through without writing anything"),
-                ("Keyboard", "change the keyboard layout"),
-                ("Report", "save a bug report on the stick"),
-                ("Shell", "a root shell; leaving it comes back here"),
-            ];
-            let m = Menu::new(
-                Chrome::ours("Menu", "What now?"),
-                o("A menu: the arrows move, Enter picks."),
-                items.iter().map(|(t, d)| (o(t), o(d))).collect(),
-            );
-            match ui.menu(&m) {
-                Answer::Ok(i) => {
-                    seen.action = Some(i);
-                    Answer::Ok(())
-                }
-                a => a.map(|_| ()),
-            }
-        }
-        4 => {
-            let mut q = Question::new(
-                Chrome::ours("Review", "Restore now?"),
-                o("Nothing will be written: this is the demo.  Yes and No both go on."),
-            );
-            q.no_first = true;
-            q.buttons = vec![Button::back()];
-            match ui.yes_no(&q) {
-                Answer::Ok(b) => {
-                    seen.restore = Some(b);
-                    Answer::Ok(())
-                }
-                a => a.map(|_| ()),
-            }
-        }
-        5 => {
-            let mut lines = vec![o("# == partition (2 disks)"), o("# GPT, 4 partitions, as lovelace's sda")];
-            lines.push(o("sfdisk --wipe always --wipe-partitions always /dev/nvme0n1 <<'EOF'"));
-            lines.push(o("/dev/nvme0n1p1 : start=2048, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=0F3A9B21-7C44-4E0D-9F11-2B6E8D0C5A17"));
-            for i in 0..30 {
-                lines.push(Clean::line(&format!("line {i} of the plan \x1b[31m(an escape, cleaned)"), cap::LOG_LINE));
-            }
-            let mut v = TextView::new(Chrome::ours("Review", "Every command, in order"), lines);
-            v.buttons.push(Button::back());
-            ui.view(&v)
-        }
-        6 => {
-            let mut p = Progress::new(Chrome::ours("Restore", "Restoring lovelace"), o("[>] Copy your files back"));
-            p.buttons = vec![Button::back()];
-            let mut step = 0u8;
-            let mut tick = || {
-                step += 1;
-                if step > 20 {
-                    Tick::Done
-                } else {
-                    Tick::At {
-                        text: (step == 20).then(|| o("[x] Copy your files back")),
-                        pct: Some(step * 5),
-                        line: Clean::ours(&format!("{:.1} of 61.2 GB", f32::from(step) * 3.06)),
-                        next_ms: 150,
-                    }
-                }
-            };
-            ui.progress(&p, &mut tick)
-        }
+        0 => machine_page(ui, seen),
+        1 => address_page(ui, seen),
+        2 => password_page(ui, seen),
+        3 => menu_page(ui, seen),
+        4 => question_page(ui, seen),
+        5 => plan_page(ui),
+        6 => gauge_page(ui),
         RESTORE_PAGE => match seen.holt.clone() {
-            Some(h) => restore(ui, &h, seen),
-            None => {
-                let mut m = Message::new(
-                    Chrome::ours("Restore", "Nothing to run"),
-                    o("This page runs a fake bko-holt and follows it with the gauge.  Name one with --holt PATH (testvm/rescue/fake-bko-holt) to see it.  The demo never runs the real bko-holt."),
-                );
-                m.buttons = vec![Button::ok(), Button::back()];
-                let a = ui.message(&m);
-                if a == Answer::Ok(()) {
-                    seen.run = Some("not run".to_string());
-                }
-                a
-            }
+            Some(holt) => restore(ui, &holt, seen),
+            None => no_fake_page(ui, seen),
         },
-        _ => {
-            let pick = |v: Option<usize>| v.map_or("none".to_string(), |i| (i + 1).to_string());
-            let text = format!(
-                "Machine {}, action {}, restore {}, a password of {} characters, and the address:\n",
-                pick(seen.machine),
-                pick(seen.action),
-                match seen.restore {
-                    Some(true) => "yes",
-                    Some(false) => "no",
-                    None => "unanswered",
-                },
-                seen.password_chars,
-            );
-            let run = format!("\nThe fake's restore: {}.", seen.run.as_deref().unwrap_or("not reached"));
-            let t = Clean::text(&text, cap::PROBLEM)
-                .join("", &Clean::line(&seen.address, cap::LINE))
-                .join("", &Clean::text(&run, cap::LINE));
-            let mut m = Message::new(Chrome::ours("Done", "The end of the demo"), t);
-            m.buttons = vec![Button::ok(), Button::back()];
-            ui.message(&m)
-        }
+        _ => summary_page(ui, seen),
     }
+}
+
+/// A radio list.  The first page: it has a Shell button and no Back.
+fn machine_page(ui: &mut dyn Ui, seen: &mut Seen) -> Answer<()> {
+    // autorewritten
+    let mut r = Radio::new(
+        Chrome::ours("Machine", "Which machine is this?").first(),
+        o("The stick knows these machines.  None of them was backed up from this computer.  Pick the one you are restoring."),
+        vec![
+            o("lovelace   Debian 13      newest backup 22 Nov 2026 02:00 CET"),
+            o("babbage    Fedora 45      newest backup 21 Nov 2026 03:00 EST"),
+            o("hopper     FreeBSD 15.0   newest backup 18 Nov 2026 01:00 UTC"),
+        ],
+        None,
+    );
+    r.none = o("Pick a machine first: move to it with the arrows.");
+    r.after = o("The one you pick is restored onto this computer, so check the name.");
+    r.buttons = vec![Button::ok(), Button::shell()];
+    ui.radio(&r).map(|i| seen.machine = Some(i))
+}
+
+/// A field, which starts with what was typed before.
+fn address_page(ui: &mut dyn Ui, seen: &mut Seen) -> Answer<()> {
+    let mut i = Input::new(
+        Chrome::ours("Machine", "Where is the backup?"),
+        o("Type the address of your backup, as written on the sheet from when the backups were set up:"),
+    );
+    i.value = seen.address.clone();
+    i.after = o("For example:  sftp://nas.local/backotter/lovelace");
+    ui.input(&i).map(|s| seen.address = s)
+}
+
+/// The password is kept for the restore page's `--password-file`; one
+/// typed before is wiped as the new one takes its place.
+fn password_page(ui: &mut dyn Ui, seen: &mut Seen) -> Answer<()> {
+    let p =
+        Password::new(Chrome::ours("Repository", "The backup password"), o("Type the backup password.  Each key shows as a *."));
+    ui.password(&p).map(|s| {
+        seen.password_chars = s.chars();
+        seen.password = Some(s);
+    })
+}
+
+fn menu_page(ui: &mut dyn Ui, seen: &mut Seen) -> Answer<()> {
+    // autorewritten
+    let items = [
+        ("Restore", "put the backup back onto this computer's disks"),
+        ("Check", "read the backup through without writing anything"),
+        ("Keyboard", "change the keyboard layout"),
+        ("Report", "save a bug report on the stick"),
+        ("Shell", "a root shell; leaving it comes back here"),
+    ];
+    let m = Menu::new(
+        Chrome::ours("Menu", "What now?"),
+        o("A menu: the arrows move, Enter picks."),
+        items.map(|(name, what)| (o(name), o(what))).to_vec(),
+    );
+    ui.menu(&m).map(|i| seen.action = Some(i))
+}
+
+fn question_page(ui: &mut dyn Ui, seen: &mut Seen) -> Answer<()> {
+    let mut q = Question::new(
+        Chrome::ours("Review", "Restore now?"),
+        o("Nothing will be written: this is the demo.  Yes and No both go on."),
+    );
+    q.no_first = true;
+    q.buttons = vec![Button::back()];
+    ui.yes_no(&q).map(|yes| seen.restore = Some(yes))
+}
+
+/// A text view: lines too long for the screen, more of them than fit on
+/// it, and an escape sequence that must come out cleaned.
+fn plan_page(ui: &mut dyn Ui) -> Answer<()> {
+    // autorewritten
+    let mut lines = vec![
+        o("# == partition (2 disks)"),
+        o("# GPT, 4 partitions, as lovelace's sda"),
+        o("sfdisk --wipe always --wipe-partitions always /dev/nvme0n1 <<'EOF'"),
+        o("/dev/nvme0n1p1 : start=2048, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, uuid=0F3A9B21-7C44-4E0D-9F11-2B6E8D0C5A17"),
+    ];
+    lines.extend((0..30).map(|i| Clean::line(&format!("line {i} of the plan \x1b[31m(an escape, cleaned)"), cap::LOG_LINE)));
+    let mut v = TextView::new(Chrome::ours("Review", "Every command, in order"), lines);
+    v.buttons.push(Button::back());
+    ui.view(&v)
+}
+
+/// A gauge that fills in twenty steps by itself.
+fn gauge_page(ui: &mut dyn Ui) -> Answer<()> {
+    // autorewritten
+    let mut p = Progress::new(Chrome::ours("Restore", "Restoring lovelace"), o("[>] Copy your files back"));
+    p.buttons = vec![Button::back()];
+    let mut step = 0u8;
+    let mut tick = || {
+        step += 1;
+        if step > 20 {
+            return Tick::Done;
+        }
+        Tick::At {
+            text: (step == 20).then(|| o("[x] Copy your files back")),
+            pct: Some(step * 5),
+            line: o(&format!("{:.1} of 61.2 GB", f32::from(step) * 3.06)),
+            next_ms: 150,
+        }
+    };
+    ui.progress(&p, &mut tick)
+}
+
+/// The restore page without `--holt`.
+fn no_fake_page(ui: &mut dyn Ui, seen: &mut Seen) -> Answer<()> {
+    let mut m = Message::new(
+        Chrome::ours("Restore", "Nothing to run"),
+        o("This page runs a fake bko-holt and follows it with the gauge.  Name one with --holt PATH (testvm/rescue/fake-bko-holt) to see it.  The demo never runs the real bko-holt."),
+    );
+    m.buttons = vec![Button::ok(), Button::back()];
+    ui.message(&m).map(|()| seen.run = Some("not run".to_string()))
+}
+
+/// The last page: what the other pages were given.
+fn summary_page(ui: &mut dyn Ui, seen: &Seen) -> Answer<()> {
+    // autorewritten
+    let row = |picked: Option<usize>| picked.map_or("none".to_string(), |i| (i + 1).to_string());
+    let restore = match seen.restore {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unanswered",
+    };
+    let given = format!(
+        "Machine {}, action {}, restore {restore}, a password of {} characters, and the address:\n",
+        row(seen.machine),
+        row(seen.action),
+        seen.password_chars,
+    );
+    let run = format!("\nThe fake's restore: {}.", seen.run.as_deref().unwrap_or("not reached"));
+    // The address is cleaned by itself: it is one line, whatever is in it.
+    let text = Clean::text(&given, cap::PROBLEM)
+        .join("", &Clean::line(&seen.address, cap::LINE))
+        .join("", &Clean::text(&run, cap::LINE));
+    let mut m = Message::new(Chrome::ours("Done", "The end of the demo"), text);
+    m.buttons = vec![Button::ok(), Button::back()];
+    ui.message(&m)
 }
 
 /// Every page in turn on `ui`, from `start`.  Returns the page it
 /// stopped on and the answer that stopped it: Ok after the last page,
 /// Plain, Quit or Shell (which the demo doesn't open).
 pub fn tour(ui: &mut dyn Ui, start: usize, seen: &mut Seen) -> (usize, Answer<()>) {
+    // autoreviewed: original kept
     let mut n = start;
     loop {
         match page(ui, n, seen) {
@@ -254,46 +255,54 @@ pub fn tour(ui: &mut dyn Ui, start: usize, seen: &mut Seen) -> (usize, Answer<()
 /// `--demo`: full screen, or plain mode when the profile says so or the
 /// user asks.  `holt` is `--holt`'s fake.  The exit status.
 pub fn run(p: &Profile, holt: Option<&str>) -> i32 {
+    // autorewritten
     let mut seen = Seen { holt: holt.map(str::to_string), ..Seen::default() };
     let mut at = 0;
     if p.plain.is_none() {
-        let mut fs = match FullScreen::open(p) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("bko-rescue --demo: {e}");
-                return 1;
-            }
-        };
-        loop {
-            let (n, a) = tour(&mut fs, at, &mut seen);
-            at = n;
-            match a {
-                Answer::Shell => continue,
-                Answer::Plain => break,
-                Answer::Quit => {
-                    let code = fs.signal().map_or(if fs.error().is_some() { 1 } else { 0 }, |s| 128 + s);
-                    if let Some(e) = fs.error() {
-                        let e = e.to_string();
-                        drop(fs);
-                        eprintln!("bko-rescue --demo: {e}");
-                    }
-                    return code;
-                }
-                _ => return 0,
-            }
+        match full_screen_tour(p, &mut seen) {
+            Ok(n) => at = n,
+            Err(status) => return status,
         }
-        // The terminal back as it was, then plain mode at the same page.
-        drop(fs);
     }
     seen.plain = true;
-    let mut pl = Plain::new(StdLine::new(), p.lines);
+    let mut plain = Plain::new(StdLine::new(), p.lines);
     loop {
-        let (n, a) = tour(&mut pl, at, &mut seen);
-        at = n;
+        let (n, a) = tour(&mut plain, at, &mut seen);
         match a {
-            Answer::Shell | Answer::Plain => continue,
-            Answer::Quit => return if pl.error().is_some() { 1 } else { 0 },
+            // No shell here, and plain mode already: the same page again.
+            Answer::Shell | Answer::Plain => at = n,
+            Answer::Quit => return i32::from(plain.error().is_some()),
             _ => return 0,
+        }
+    }
+}
+
+/// The tour in full screen.  `Ok` is the page to go on at in plain mode,
+/// `Err` the exit status.  The terminal is back as it was by then.
+fn full_screen_tour(p: &Profile, seen: &mut Seen) -> Result<usize, i32> {
+    // autorewritten
+    let mut screen = FullScreen::open(p).map_err(|e| {
+        eprintln!("bko-rescue --demo: {e}");
+        1
+    })?;
+    let mut at = 0;
+    loop {
+        let (n, a) = tour(&mut screen, at, seen);
+        match a {
+            // The demo opens no shell: the same page again.
+            Answer::Shell => at = n,
+            Answer::Plain => return Ok(n),
+            Answer::Quit => {
+                let error = screen.error().map(ToString::to_string);
+                let status = screen.signal().map_or(i32::from(error.is_some()), |s| 128 + s);
+                // The terminal first, or the error would go with the screen.
+                drop(screen);
+                if let Some(e) = error {
+                    eprintln!("bko-rescue --demo: {e}");
+                }
+                return Err(status);
+            }
+            _ => return Err(0),
         }
     }
 }

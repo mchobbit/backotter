@@ -37,9 +37,10 @@
 use crate::rustic::redact::Redactor;
 use bko_holt::recovery::{zeroize_bytes, zeroize_string};
 use std::collections::VecDeque;
+use std::fs::Metadata;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -187,33 +188,94 @@ pub fn resolve(argv0: &str) -> Result<PathBuf, String> {
 }
 
 /// Why the command ARGV0 (as `resolve` finds it) mustn't run as root: it,
-/// or a folder on its way (as named and as its links lead), is one another
-/// user could change.  None: it may (or isn't there: its call fails as not
-/// started).
+/// or a folder or link on its way (as named and as its links lead), is one
+/// another user could change.  None: it may (or isn't there: its call fails
+/// as not started).
 pub fn unsafe_command(argv0: &str) -> Option<String> {
+    // autorewritten
     let named = resolve(argv0).ok()?;
     let real = std::fs::canonicalize(&named).ok().filter(|r| *r != named);
     let me = bko_holt::sys::euid();
+    // The two ends' own folders first, each from the command up: what is
+    // told is the nearest to it.
     std::iter::once(&named)
         .chain(&real)
-        .flat_map(|way| way.ancestors())
-        .find_map(|p| others_can_change(p, me))
+        .flat_map(|end| end.ancestors())
+        .find_map(|p| others_can_change(p, &std::fs::metadata(p).ok()?, me))
+        .or_else(|| {
+            way(&named)
+                .iter()
+                .find_map(|(p, m)| others_can_change(p, m, me))
+        })
 }
 
-/// Why another user could change P, a file or folder: it belongs to one who
-/// is neither root nor ME (the run's own), or others than its owner may
-/// write it (a folder with the sticky bit set excepted: only a file's owner
-/// may replace it there).  None too when P can't be looked at.
-fn others_can_change(p: &Path, me: u32) -> Option<String> {
+/// Every folder and link the kernel goes through from `/` to NAMED (an
+/// absolute path), and the file at its end, in that order; as far as it
+/// gets, when one isn't there or there are too many links.
+fn way(named: &Path) -> Vec<(PathBuf, Metadata)> {
+    // autorewritten
+    /// Linux's limit: one more and the path can't be opened.
+    const MOST_LINKS: usize = 40;
+    let mut seen = Vec::new();
+    let mut links = 0;
+    // No link in it, so its parent is its `..`.
+    let mut at = PathBuf::new();
+    let mut ahead = named.to_path_buf();
+    loop {
+        let mut names = ahead.components();
+        let Some(name) = names.next() else {
+            return seen;
+        };
+        let rest = names.as_path().to_path_buf();
+        if matches!(name, Component::ParentDir | Component::CurDir) {
+            if name == Component::ParentDir {
+                at.pop();
+            }
+            ahead = rest;
+            continue;
+        }
+        let next = at.join(name);
+        let Ok(m) = next.symlink_metadata() else {
+            return seen;
+        };
+        let target = m.is_symlink().then(|| std::fs::read_link(&next));
+        seen.push((next.clone(), m));
+        ahead = match target {
+            None => {
+                at = next;
+                rest
+            }
+            Some(Ok(to)) if links < MOST_LINKS => {
+                links += 1;
+                to.join(rest)
+            }
+            Some(_) => return seen,
+        };
+    }
+}
+
+/// Why another user could change P, a file, folder or link (M is what it
+/// is): it belongs to one who is neither root nor ME (the run's own), or
+/// others than its owner may write it (a folder with the sticky bit set
+/// excepted: only a file's or link's owner may replace it there).
+fn others_can_change(p: &Path, m: &Metadata, me: u32) -> Option<String> {
     // autorewritten
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(p).ok()?;
+    if m.is_symlink() {
+        // Nobody can write to a link, only put another in its place.  Its
+        // owner can where a sticky folder lets others write; in a closed
+        // one a link of any user's is harmless (tar unpacks such).
+        let folder = p.parent().map(std::fs::metadata);
+        if matches!(folder, Some(Ok(f)) if f.mode() & 0o022 == 0) {
+            return None;
+        }
+    }
     let (owner, mode) = (m.uid(), m.mode());
     if owner != 0 && owner != me {
         return Some(format!("{} belongs to user {owner}", p.display()));
     }
     let sticky_folder = m.is_dir() && mode & 0o1000 != 0;
-    if mode & 0o022 != 0 && !sticky_folder {
+    if mode & 0o022 != 0 && !sticky_folder && !m.is_symlink() {
         return Some(format!(
             "{} can be written by others than its owner (mode {:04o})",
             p.display(),
@@ -1113,6 +1175,118 @@ mod tests {
         assert_eq!(unsafe_command(&link), open(&bin, "0777"));
         chmod(&links, 0o777);
         assert_eq!(unsafe_command(&link), open(&links, "0777"));
+    }
+
+    /// Each link's own folder counts, not only the first's and the last's.
+    #[test]
+    fn a_chain_of_links_is_followed_link_by_link() {
+        // autorewritten
+        use std::os::unix::fs::symlink;
+        let desk = Desk::new("chain");
+        let [a, b, c] = ["a", "b", "c"].map(|d| desk.path(d));
+        for d in [&a, &b, &c] {
+            std::fs::create_dir(d).unwrap();
+            chmod(d, 0o755);
+        }
+        std::fs::write(format!("{c}/dump"), "").unwrap();
+        chmod(&format!("{c}/dump"), 0o755);
+        // A file's link, relative, then absolute; and a folder's.
+        symlink("../b/dump", format!("{a}/dump")).unwrap();
+        symlink(format!("{c}/dump"), format!("{b}/dump")).unwrap();
+        symlink("../b/.././c", format!("{a}/dir")).unwrap();
+        for named in [format!("{a}/dump"), format!("{a}/dir/dump")] {
+            assert_eq!(unsafe_command(&named), None);
+            for (mode, why) in [
+                (0o1777, None),
+                (
+                    0o777,
+                    Some(format!(
+                        "{b} can be written by others than its owner (mode 0777)"
+                    )),
+                ),
+            ] {
+                chmod(&b, mode);
+                assert_eq!(unsafe_command(&named), why, "{named}");
+                chmod(&b, 0o755);
+            }
+        }
+    }
+
+    /// In a sticky folder a link's owner may turn it elsewhere, in a closed
+    /// one he can't.
+    #[test]
+    fn a_link_is_its_owner_s_to_change() {
+        // autorewritten
+        let desk = Desk::new("owner");
+        let link = desk.path("sh");
+        std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+        let on_the_way = way(Path::new(&link));
+        let (p, m) = on_the_way
+            .iter()
+            .find(|(p, _)| p.ends_with("sh") && p.is_symlink())
+            .unwrap();
+        let me = std::os::unix::fs::MetadataExt::uid(m);
+        // To another user it is another's, but for root's.
+        let theirs = (me != 0).then(|| format!("{} belongs to user {me}", p.display()));
+        for (mode, why) in [(0o755, None), (0o1777, theirs)] {
+            chmod(&desk.path(""), mode);
+            assert_eq!(others_can_change(p, m, me + 1), why, "{mode:o}");
+            assert_eq!(others_can_change(p, m, me), None, "whatever its mode");
+        }
+    }
+
+    /// The kernel's way, to its end or as far as it gets.
+    #[test]
+    fn the_way_is_the_kernel_s() {
+        // autorewritten
+        use std::os::unix::fs::symlink;
+        let desk = Desk::new("way");
+        // Its own way may have links (a TMPDIR's).
+        let top = desk.dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(top.join("d/e")).unwrap();
+        std::fs::write(top.join("d/f"), "").unwrap();
+        for (link, to) in [
+            ("rel", "d/e"),
+            ("up", "./rel/../f"),
+            ("abs", top.join("up").to_str().unwrap()),
+            ("gone", "d/none/f"),
+            ("loop", "loop"),
+        ] {
+            symlink(to, top.join(link)).unwrap();
+        }
+        let mut from_root: Vec<PathBuf> = top.ancestors().map(PathBuf::from).collect();
+        from_root.reverse();
+        // "" is where an absolute target starts at `/` again.
+        for (named, want) in [
+            ("d/./e/", &["", "d", "d/e"][..]),
+            // `..` is the folder's the link leads to.
+            ("rel/../f", &["", "rel", "d", "d/e", "d/f"]),
+            ("abs", &["", "abs", "", "up", "rel", "d", "d/e", "d/f"]),
+            ("gone", &["", "gone", "d"]),
+            ("none/f", &[""]),
+        ] {
+            let mut stops = Vec::new();
+            for w in want {
+                match *w {
+                    "" => stops.extend_from_slice(&from_root),
+                    w => stops.push(top.join(w)),
+                }
+            }
+            let got: Vec<PathBuf> = way(&top.join(named)).into_iter().map(|(p, _)| p).collect();
+            assert_eq!(got, stops, "{named}");
+        }
+        // 40 links are followed, not 41.
+        let mut to = "d/f".to_string();
+        for n in 1..=41 {
+            let link = format!("n{n}");
+            symlink(&to, top.join(&link)).unwrap();
+            to = link;
+        }
+        for (first, opens) in [("n40", true), ("n41", false), ("loop", false)] {
+            let end = way(&top.join(first)).pop().unwrap().0;
+            assert_eq!(end == top.join("d/f"), opens, "{first}");
+            assert_eq!(top.join(first).exists(), opens, "{first}");
+        }
     }
 
     /// A path of another user than root and this one: made by root, else

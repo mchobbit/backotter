@@ -786,6 +786,7 @@
     "tree:testvm/telemetry/**",
     "tree:testvm/tinyhat/**",
     "tree:testvm/truenas/**",
+    "tree:testvm/twin-esp/**",
     "tree:testvm/ubuntu/**",
     "tree:testvm/ubuntu-core/**",
     "tree:testvm/update/**",

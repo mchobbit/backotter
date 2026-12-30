@@ -582,6 +582,8 @@ pub struct Listing {
     whole: bool,
 }
 
+/// In the order of its fields: a whole path comes before the loose line that
+/// looks like it.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Line {
     /// As a path below the root, or the line itself where it can't be one.
@@ -595,9 +597,10 @@ struct Line {
 
 impl Listing {
     pub fn new(names: Vec<Vec<u8>>) -> Self {
-        let line = |l: Vec<u8>| Line {
-            key: key(&l),
-            loose: !l.starts_with(b"/"),
+        // autorewritten
+        let line = |name: Vec<u8>| Line {
+            key: key(&name),
+            loose: !name.starts_with(b"/"),
             seen: false,
         };
         let mut lines: Vec<_> = names.into_iter().map(line).collect();
@@ -609,12 +612,16 @@ impl Listing {
 
     /// The set has NAME.
     pub fn see(&mut self, name: &[u8]) {
+        // autorewritten
         let key = key(name);
-        // A whole path sorts before the loose line that looks like it.
-        let i = self.lines.partition_point(|l| l.key < key);
-        if let Some(l) = self.lines.get_mut(i).filter(|l| l.key == key) {
-            // An empty line is never a name.
-            l.seen = !l.loose || !(self.whole || l.key.is_empty());
+        let first = self.lines.partition_point(|l| l.key < key);
+        let Some(line) = self.lines.get_mut(first).filter(|l| l.key == key) else {
+            return;
+        };
+        // Among whole paths a loose line is no path, and an empty line never is one.
+        let may_be_path = !self.whole && !key.is_empty();
+        if !line.loose || may_be_path {
+            line.seen = true;
         }
     }
 
@@ -626,50 +633,70 @@ impl Listing {
         damaged: bool,
         star: Option<&'a Sockets>,
     ) -> impl Iterator<Item = (bool, Item)> + 'a {
-        self.lines.iter().filter(|l| !l.seen).map(move |l| {
-            if l.loose && l.key.is_empty() {
-                let text = "the file list has an empty line, which comes from a name with a \
-                            newline in it: Mondo can't back such a file up, and which one it was \
-                            isn't known";
-                return (true, Item::general(Code::NewlineName, text));
-            }
-            let dev = l.key.starts_with(b"dev/");
-            let socket = !l.loose && star.is_some_and(|s| s.contains(&l.key));
-            let (loss, code, text) = if socket {
-                let text = "it is a socket, which star can't store.  The program that uses it \
-                            normally makes a new one when it starts";
-                (!dev, Code::NotInSet, text)
-            } else if damaged {
-                let text = "it is listed, and wasn't found before the damage";
-                (true, Code::AfterDamage, text)
-            } else if l.loose {
-                let text = "part of a name with a newline in it, which Mondo can't back up";
-                (true, Code::NewlineName, text)
-            } else if dev {
-                let text = match star {
-                    None => "a device that was gone when Mondo came to it",
-                    Some(_) => {
-                        "a device that was gone when Mondo came to it, or a socket, which star \
-                         can't store"
-                    }
-                };
-                (false, Code::DeviceGone, text)
-            } else if star.is_some() {
-                // Nothing in the backup has the file's type.
-                let text = "it is listed, and isn't in the set: it was gone or unreadable when \
-                            Mondo came to it, or it is a socket, which star can't store";
-                (true, Code::NotInSet, text)
-            } else {
-                let text = "it is listed, and isn't in the set: gone or unreadable at the time";
-                (true, Code::NotInSet, text)
-            };
-            (loss, Item::about(code, &l.key, text))
-        })
+        let unseen = self.lines.iter().filter(|l| !l.seen);
+        unseen.map(move |l| l.missing(damaged, star))
     }
 }
 
+impl Line {
+    /// Why the set hasn't it, as `Listing::unseen` gives it.  The surest reason
+    /// comes first.
+    fn missing(&self, damaged: bool, star: Option<&Sockets>) -> (bool, Item) {
+        // autorewritten
+        // An empty line is never a name, not even the root's, which has no key either.
+        if self.loose && self.key.is_empty() {
+            let text = "the file list has an empty line, which comes from a name with a newline \
+                        in it: Mondo can't back such a file up, and which one it was isn't known";
+            return (true, Item::general(Code::NewlineName, text));
+        }
+        let in_dev = self.key.starts_with(b"dev/");
+        let is_socket = !self.loose && star.is_some_and(|sockets| sockets.contains(&self.key));
+        let (is_loss, code, text) = if is_socket {
+            // Known whether the set is damaged or not.
+            let text = "it is a socket, which star can't store.  The program that uses it \
+                        normally makes a new one when it starts";
+            (!in_dev, Code::NotInSet, text)
+        } else if damaged {
+            let text = "it is listed, and wasn't found before the damage";
+            (true, Code::AfterDamage, text)
+        } else if self.loose {
+            let text = "part of a name with a newline in it, which Mondo can't back up";
+            (true, Code::NewlineName, text)
+        } else {
+            // Nothing in the backup has the file's type, so with star it may
+            // have been a socket.
+            let (code, text) = match (in_dev, star.is_some()) {
+                (true, false) => (
+                    Code::DeviceGone,
+                    "a device that was gone when Mondo came to it",
+                ),
+                (true, true) => (
+                    Code::DeviceGone,
+                    "a device that was gone when Mondo came to it, or a socket, which star can't \
+                     store",
+                ),
+                (false, false) => (
+                    Code::NotInSet,
+                    "it is listed, and isn't in the set: gone or unreadable at the time",
+                ),
+                (false, true) => (
+                    Code::NotInSet,
+                    "it is listed, and isn't in the set: it was gone or unreadable when Mondo \
+                     came to it, or it is a socket, which star can't store",
+                ),
+            };
+            (!in_dev, code, text)
+        };
+        (is_loss, Item::about(code, &self.key, text))
+    }
+}
+
+/// NAME as a path below the root, or as it is where it can't be one.
 fn key(name: &[u8]) -> Vec<u8> {
-    RelPath::clean(name).map_or_else(|_| name.to_vec(), |p| p.bytes().to_vec())
+    match RelPath::clean(name) {
+        Ok(path) => path.bytes().to_vec(),
+        Err(_) => name.to_vec(),
+    }
 }
 
 #[cfg(test)]

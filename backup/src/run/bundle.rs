@@ -184,42 +184,50 @@ type Keep<'a> = dyn FnMut(&str, &[u8]) -> Result<(), Stop> + 'a;
 /// by its name and what it holds, one at a time, before the next is read:
 /// the bundle is only good when this returns.  Its sums.
 fn check(dir: &Path, keep: &mut Keep<'_>) -> Result<Vec<(String, String)>, Stop> {
+    // autorewritten
     let again = install_again(dir);
-    let sums = dir.join(SUMS);
-    if !sums.exists() && !dir.is_dir() {
-        return Err(fail(format!(
-            "the bundle's {}: not there: {again}",
-            sums.display()
-        )));
-    }
-    closed_dir(dir).map_err(|e| fail(format!("the bundle: {e}")))?;
-    let text = read_closed(dir, SUMS).map_err(|e| fail(format!("the bundle's {e}: {again}")))?;
-    let text =
-        String::from_utf8(text).map_err(|_| fail(format!("{} isn't text", sums.display())))?;
-    let list = parse(&text).map_err(|e| fail(format!("{}: {e}", sums.display())))?;
-    for need in [RUSTIC, HOLT] {
-        if !list.iter().any(|(n, _)| n == need) {
-            return Err(fail(format!("{} doesn't name {need}", sums.display())));
-        }
-    }
-    let upgrade = "if it is being upgraded now, try again once that has ended; else";
+    let list = closed_sums(dir, again)?;
+    let retry = format!("if it is being upgraded now, try again once that has ended; else {again}");
     for (name, want) in &list {
+        let file = dir.join(name);
         let bytes = read_closed(dir, name).map_err(|e| {
             // (One that is there but open to others: no upgrade's doing.)
-            if dir.join(name).exists() {
+            if file.exists() {
                 fail(format!("the bundle's {e}"))
             } else {
-                fail(format!("the bundle's {e}: {upgrade} {again}"))
+                fail(format!("the bundle's {e}: {retry}"))
             }
         })?;
         let got = bko_holt::bytes::sha256_hex(&bytes);
         if got != *want {
             return Err(fail(format!(
-                "the bundle's {} isn't the one installed (SHA-256 {got}, {SUMS} says {want}): {upgrade} {again}",
-                dir.join(name).display()
+                "the bundle's {} isn't the one installed (SHA-256 {got}, {SUMS} says {want}): {retry}",
+                file.display()
             )));
         }
         keep(name, &bytes)?;
+    }
+    Ok(list)
+}
+
+/// The sums of the bundle in DIR, once DIR is found closed (`closed_dir`);
+/// they name both programs a command runs.  AGAIN: what to do when the
+/// bundle or its sums can't be read.
+fn closed_sums(dir: &Path, again: &str) -> Result<Vec<(String, String)>, Stop> {
+    // autorewritten
+    let path = dir.join(SUMS);
+    let sums = path.display();
+    if !path.exists() && !dir.is_dir() {
+        return Err(fail(format!("the bundle's {sums}: not there: {again}")));
+    }
+    closed_dir(dir).map_err(|e| fail(format!("the bundle: {e}")))?;
+    let bytes = read_closed(dir, SUMS).map_err(|e| fail(format!("the bundle's {e}: {again}")))?;
+    let text = String::from_utf8(bytes).map_err(|_| fail(format!("{sums} isn't text")))?;
+    let list = parse(&text).map_err(|e| fail(format!("{sums}: {e}")))?;
+    for need in [RUSTIC, HOLT] {
+        if !list.iter().any(|(name, _)| name == need) {
+            return Err(fail(format!("{sums} doesn't name {need}")));
+        }
     }
     Ok(list)
 }

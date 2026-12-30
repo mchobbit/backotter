@@ -138,8 +138,8 @@ mod affinity {
     use std::os::raw::{c_int, c_ulong};
 
     /// A `cpu_set_t` of `super::MAX` CPUs, in libc's words.
-    const WORDS: usize = super::MAX as usize / c_ulong::BITS as usize;
     pub(super) type Mask = [c_ulong; WORDS];
+    const WORDS: usize = super::MAX as usize / c_ulong::BITS as usize;
 
     // SAFETY: glibc's and musl's sched_getaffinity(3) and
     // sched_setaffinity(3): (pid_t, size_t, cpu_set_t *), returning 0 or
@@ -152,6 +152,7 @@ mod affinity {
 
     /// MASK with only its first N CPUs, and whether that left any out.
     pub(super) fn first(mask: &Mask, n: u32) -> (Mask, bool) {
+        // autoreviewed: original kept
         let mut out = [0; WORDS];
         let mut left = n;
         for (i, w) in mask.iter().enumerate() {
@@ -173,6 +174,7 @@ mod affinity {
     /// first N CPUs it may run on.  Async-signal-safe: no allocation, no
     /// lock.  A call that fails leaves the mask as it was.
     pub(super) fn limit(n: u32) {
+        // autoreviewed: original kept
         let mut mask: Mask = [0; WORDS];
         let size = size_of::<Mask>();
         // SAFETY: MASK is a writable cpu_set_t of SIZE bytes that lives for

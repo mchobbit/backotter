@@ -602,158 +602,255 @@ pub(crate) fn made_anew(new: &Restore, tree: bool, sys: &Sys) -> Result<Option<S
     Ok(matters(&had).then_some(note))
 }
 
-/// The place is NEW's from here: as its boot stage begins, or, with a new
-/// tree of its own (ANEW), once its restore stage's copy has ended.  What is
-/// there of another restore goes, and what is NEW's own stays for the boot
-/// stage, but the atimes where they were listed with the tree elsewhere.
-/// Each thing there is to say goes to SAY before anything of it is done, and
-/// whether it is a warning.
+/// The place is NEW's from here: as its boot stage begins, or, with a new tree
+/// of its own (ANEW), once its restore stage's copy has ended.  What is there of
+/// another restore goes.  What is NEW's own stays for the boot stage, but not
+/// with ANEW, nor the atimes where the tree was mounted elsewhere.
+///
+/// SAY gets each thing there is to say, and whether it is a warning, before
+/// anything of it is done.
 pub(crate) fn take(
     new: &Restore,
     anew: bool,
     sys: &Sys,
     say: &mut dyn FnMut(String, bool),
 ) -> Result<(), String> {
+    // autorewritten
     let mark = Mark::read(sys);
     let had = there(sys);
+    let same = files_are_of(new, &mark);
     let mut then = Mark {
         of: Some(new.clone()),
+        lost: say_lost(mark.lost, mark.clearing, new, anew, say),
         ..Mark::default()
     };
-    for mut l in mark.lost {
-        let same = l.of.same(new);
-        // Its tree is new: nothing in it is changed.
-        if anew && same != Same::No {
-            continue;
-        }
-        if same == Same::Yes || same == Same::Maybe && !l.said {
-            say(
-                format!(
-                    "warning: an earlier boot stage of {} stopped, and what it had kept is gone, discarded for another restore or as the disk was made anew: {}; what it changed of them stays changed in this tree, if it is that one's: {}",
-                    if l.of.surely_shares(new) {
-                        "this restore".into()
-                    } else {
-                        format!("what may be this restore ({})", l.of)
-                    },
-                    l.what,
-                    puts_right(&l.what)
-                ),
-                true,
-            );
-            l.said = true;
-        }
-        // Killed while it discarded them: said again.
-        if mark.clearing && same == Same::No {
-            say(discarded(Some(&l.of), Same::No, &l.what, true), true);
-        }
-        if same != Same::Yes {
-            then.lost.push(l);
-        }
-    }
-    let same = mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new));
-    if same == Same::Yes && !mark.clearing && !anew {
-        if let Some(stage) = mark.since.as_ref().filter(|_| !had.is_empty()) {
-            let warns = matters(&had);
-            say(
-                format!(
-                    "{}: a {stage} stage began on this restore's disks after an earlier boot stage had kept {}, and didn't end: whether the tree is still the one they are of can't be told, and they are used; if the tree was made anew since by hand, they are the earlier one's",
-                    if warns { "warning" } else { "note" },
-                    had.join(", ")
-                ),
-                warns,
-            );
-            then.since.clone_from(&mark.since);
-        }
-        let was = mark.of.map(|of| of.tree).unwrap_or_default();
-        if was != new.tree && had.contains(&ATIMES) {
-            say(
-                format!(
-                    "note: {ATIMES} were listed with the tree at {was}: discarded, and listed again as they are now at {}",
-                    new.tree
-                ),
-                false,
-            );
-            for (_, paths) in groups().iter().filter(|g| g.0 == ATIMES) {
-                remove(sys, paths)?;
+    match same {
+        // What a kill left of them is no one's; what it cost another restore,
+        // `say_lost` has said again.
+        _ if mark.clearing => {}
+        // They are of its old tree: the new one has no use for them.
+        Same::Yes if anew => {}
+        Same::Yes => {
+            then.since = mark.since.filter(|_| !had.is_empty());
+            if let Some(stage) = &then.since {
+                say_unended(stage, &had, say);
             }
+            let was = mark.of.map(|of| of.tree).unwrap_or_default();
+            if was != new.tree && had.contains(&ATIMES) {
+                drop_atimes(&was, &new.tree, sys, say)?;
+            }
+            return then.write(sys);
         }
-        return then.write(sys);
-    }
-    // (A tree of its own that is new has no use for its old one's.)
-    let own_old = anew && same == Same::Yes;
-    let unsaid = !mark.clearing && !own_old;
-    if unsaid && !had.is_empty() {
-        let (what, warns) = (had.join(", "), matters(&had));
-        say(discarded(mark.of.as_ref(), same, &what, warns), warns);
-        then.lost.extend(mark.of.filter(|_| warns).map(|of| Lost {
-            of,
-            what,
-            said: same == Same::Maybe,
-        }));
+        Same::Maybe | Same::No => then.lost.extend(say_discarded(mark.of, same, &had, say)),
     }
     Mark::clear(sys, &then)
+}
+
+/// Whether the files are NEW's by MARK: they may be, where it doesn't say whose
+/// they are.
+fn files_are_of(new: &Restore, mark: &Mark) -> Same {
+    mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new))
+}
+
+/// Says what of LOST, the mark's, was of NEW or may have been.  With CLEARING, a
+/// run was killed as it discarded files: what was lost of others is said again.
+///
+/// Returned is what the mark still has to keep: all but NEW's own.  With ANEW
+/// what may be NEW's is forgotten too, and neither is said: nothing in its new
+/// tree is changed.
+fn say_lost(
+    lost: Vec<Lost>,
+    clearing: bool,
+    new: &Restore,
+    anew: bool,
+    say: &mut dyn FnMut(String, bool),
+) -> Vec<Lost> {
+    // autorewritten
+    let mut left = Vec::new();
+    for mut entry in lost {
+        match entry.of.same(new) {
+            Same::No => {
+                if clearing {
+                    let again = discarded(Some(&entry.of), Same::No, &entry.what, true);
+                    say(again, true);
+                }
+                left.push(entry);
+            }
+            Same::Yes | Same::Maybe if anew => {}
+            Same::Yes => say(own_lost(&entry, new), true),
+            // It stays for the restore that it may be of instead; here, once is
+            // enough.
+            Same::Maybe => {
+                if !entry.said {
+                    say(own_lost(&entry, new), true);
+                    entry.said = true;
+                }
+                left.push(entry);
+            }
+        }
+    }
+    left
+}
+
+/// What NEW's boot stage says of LOST, which was of NEW or of one that may be it.
+fn own_lost(lost: &Lost, new: &Restore) -> String {
+    // autorewritten
+    let whose = if lost.of.surely_shares(new) {
+        "this restore".to_string()
+    } else {
+        format!("what may be this restore ({})", lost.of)
+    };
+    format!(
+        "warning: an earlier boot stage of {whose} stopped, and what it had kept is gone, \
+         discarded for another restore or as the disk was made anew: {}; \
+         what it changed of them stays changed in this tree, if it is that one's: {}",
+        lost.what,
+        puts_right(&lost.what)
+    )
+}
+
+/// Says that HAD, this restore's own files, are used, though they may be of an
+/// earlier tree: the partition or format stage STAGE began after they were kept,
+/// and didn't end.
+fn say_unended(stage: &str, had: &[&str], say: &mut dyn FnMut(String, bool)) {
+    // autorewritten
+    let warns = matters(had);
+    let text = format!(
+        "{}: a {stage} stage began on this restore's disks \
+         after an earlier boot stage had kept {}, and didn't end: \
+         whether the tree is still the one they are of can't be told, and they are used; \
+         if the tree was made anew since by hand, they are the earlier one's",
+        how_said(warns),
+        had.join(", ")
+    );
+    say(text, warns);
+}
+
+/// Says and discards the atimes, which have full paths: they were listed with
+/// the tree at WAS, and it is at NOW.  The boot stage lists them again.
+fn drop_atimes(
+    was: &str,
+    now: &str,
+    sys: &Sys,
+    say: &mut dyn FnMut(String, bool),
+) -> Result<(), String> {
+    // autorewritten
+    let text = format!(
+        "note: {ATIMES} were listed with the tree at {was}: \
+         discarded, and listed again as they are now at {now}"
+    );
+    say(text, false);
+    for (what, paths) in groups() {
+        if what == ATIMES {
+            remove(sys, &paths)?;
+        }
+    }
+    Ok(())
+}
+
+/// Says that HAD, if anything, is discarded.  It was kept for the restore OF,
+/// which is not the one that begins, or may be (SAME).  Returned is what the mark
+/// keeps of it, where it matters to OF.
+fn say_discarded(
+    of: Option<Restore>,
+    same: Same,
+    had: &[&str],
+    say: &mut dyn FnMut(String, bool),
+) -> Option<Lost> {
+    // autorewritten
+    if had.is_empty() {
+        return None;
+    }
+    let (what, warns) = (had.join(", "), matters(had));
+    say(discarded(of.as_ref(), same, &what, warns), warns);
+    let of = of.filter(|_| warns)?;
+    Some(Lost {
+        of,
+        what,
+        said: same == Same::Maybe,
+    })
+}
+
+/// How a message begins, by whether it WARNS.
+fn how_said(warns: bool) -> &'static str {
+    if warns { "warning" } else { "note" }
 }
 
 /// What puts right in the tree what a boot stage changed of WHAT, whose files
 /// are gone.  Neither archiver takes a `SELinux` label off a file that is there.
 fn puts_right(what: &str) -> String {
     let but = if what.contains(NO_LABEL) {
-        " (but a SELinux label that it gave a file of /boot or /etc/kernel which had none stays, unless the file systems are made anew first)"
+        " (but a SELinux label that it gave a file of /boot or /etc/kernel which had none stays, \
+         unless the file systems are made anew first)"
     } else {
         ""
     };
     format!("--only restore, then --only boot, puts that right{but}")
 }
 
-/// What to say when WHAT is discarded, kept for the restore OF, which is or
-/// may be the one that begins (SAME); WARNS: it matters to that one.
+/// What to say when WHAT is discarded, kept for the restore OF (None: nothing
+/// tells whose), which is not the one that begins, or may be (SAME).  WARNS: it
+/// matters to OF.
 fn discarded(of: Option<&Restore>, same: Same, what: &str, warns: bool) -> String {
-    let whose = match of {
-        None => "a restore that can't be told, maybe this one".to_string(),
-        Some(of) if same == Same::Maybe => format!(
-            "a restore that may be this very one, its disk under another name now, with no serial number or WWID of its own to tell ({of})"
+    // autorewritten
+    let whose = match (of, same) {
+        (None, _) => "a restore that can't be told, maybe this one".to_string(),
+        (Some(of), Same::Maybe) => format!(
+            "a restore that may be this very one, its disk under another name now, \
+             with no serial number or WWID of its own to tell ({of})"
         ),
-        Some(of) => format!("another restore ({of})"),
+        (Some(of), _) => format!("another restore ({of})"),
     };
-    let cost = match (warns, same) {
-        (false, _) => String::new(),
-        (_, Same::Maybe) => format!(
-            "; if it was this one, what its earlier boot stage changed of them stays changed in this tree: {}",
+    let cost = match same {
+        _ if !warns => String::new(),
+        Same::Maybe => format!(
+            "; if it was this one, what its earlier boot stage changed of them \
+             stays changed in this tree: {}",
             puts_right(what)
         ),
-        _ => {
-            "; if that one's boot stage is run again, it can't put back what an earlier run of it changed of them".into()
-        }
+        _ => "; if that one's boot stage is run again, \
+              it can't put back what an earlier run of it changed of them"
+            .to_string(),
     };
     format!(
         "{}: what {RUN_DIR} had for the boot stage of {whose} is discarded: {what}{cost}",
-        if warns { "warning" } else { "note" }
+        how_said(warns)
     )
 }
 
-/// For who runs NEW's printed boot stage by hand, which doesn't ask whose the
-/// files are: what to remove first, or, where they may be NEW's own and the
-/// only good copy, when.
+/// What to tell who runs NEW's printed boot stage by hand, whose commands don't
+/// ask whose the files are.  Where they are another restore's: to remove them
+/// first.  Where nothing tells whose: when to, for they may be NEW's own, and
+/// the only good copy.
 pub(crate) fn by_hand(new: &Restore, sys: &Sys) -> Option<String> {
+    // autorewritten
     let mark = Mark::read(sys);
-    let same = mark.of.as_ref().map_or(Same::Maybe, |of| of.same(new));
+    let same = files_are_of(new, &mark);
     if same == Same::Yes && !mark.clearing {
         return None;
     }
-    let is = |k: &String| std::fs::symlink_metadata(sys.p(k)).is_ok();
-    let paths = groups().into_iter().flat_map(|g| g.1).filter(is);
-    let paths = paths.collect::<Vec<_>>().join(" ");
+    let paths: Vec<String> = groups()
+        .into_iter()
+        .flat_map(|(_, paths)| paths)
+        .filter(|path| std::fs::symlink_metadata(sys.p(path)).is_ok())
+        .collect();
     if paths.is_empty() {
         return None;
     }
+    let paths = paths.join(" ");
     Some(match mark.of {
-        // (The mark too: what is there later may be these commands' own.)
+        // (The mark goes too: what is there later may be these commands' own.)
         Some(of) if same == Same::No && !mark.clearing => format!(
-            "these commands run by hand would use what an earlier boot stage of another restore ({of}) kept (load --commit removes it): before their first run, not one after they stopped, run rm -rf {paths} {}",
+            "these commands run by hand would use what an earlier boot stage of another restore \
+             ({of}) kept (load --commit removes it): \
+             before their first run, not one after they stopped, run rm -rf {paths} {}",
             marker()
         ),
         _ => format!(
-            "{RUN_DIR} has what an earlier boot stage kept, which these commands run by hand use, and whose it is can't be told: it may be this restore's own, and the only good copy, which must stay; only if another system was restored in this session, first run rm -rf {paths}"
+            "{RUN_DIR} has what an earlier boot stage kept, which these commands run by hand use, \
+             and whose it is can't be told: it may be this restore's own, \
+             and the only good copy, which must stay; \
+             only if another system was restored in this session, first run rm -rf {paths}"
         ),
     })
 }

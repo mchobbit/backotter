@@ -87,20 +87,22 @@ pub(crate) fn unless_fatal(
     what: &str,
     e: io::Error,
 ) -> Result<io::Error, Stopped> {
+    // autorewritten
     if is_fatal(&e) {
-        Err(stopped(target, path, &format!("{what}: {e}")))
+        Err(stopped(target, path, &format_args!("{what}: {e}")))
     } else {
         Ok(e)
     }
 }
 
+/// WHY, with the file system PATH is on: it is the one to look at.
 fn stopped(target: &Target, path: &RelPath, why: &dyn Display) -> Stopped {
-    let at = &target.mounts[target.mount_of(path)];
+    let on = &target.mounts[target.mount_of(path)];
     Stopped(format!(
         "{}: {why} (the {} file system mounted at {} in the target)",
         path.show(),
-        at.fstype,
-        at.at.show()
+        on.fstype,
+        on.at.show()
     ))
 }
 
@@ -116,12 +118,21 @@ pub(crate) fn unless_full(
     what: &str,
     e: io::Error,
 ) -> Result<io::Error, Stopped> {
+    // autorewritten
+    /// With so much free it was the value.
     const ROOM: u64 = 1 << 20;
-    let at = &target.mounts[target.mount_of(path)];
-    if e.raw_os_error() == Some(sys::ENOSPC) && sys::free_bytes(&at.dir).is_ok_and(|n| n >= ROOM) {
-        return Ok(e);
+    let on = &target.mounts[target.mount_of(path)];
+    if e.raw_os_error() == Some(sys::ENOSPC) && sys::free_bytes(&on.dir).is_ok_and(|n| n >= ROOM) {
+        Ok(e)
+    } else {
+        unless_fatal(target, path, what, e)
     }
-    unless_fatal(target, path, what, e)
+}
+
+/// The root is a directory or nothing, in both commands.
+pub(crate) fn root_no_dir() -> Item {
+    let text = "the backup has something other than a directory as the root";
+    Item::about(Code::TypeConflict, b"", text)
 }
 
 /// One object being made.
@@ -133,12 +144,6 @@ struct Job<'a> {
     dir: Rc<File>,
     name: &'a [u8],
     earlier: Earlier,
-}
-
-/// The root is a directory or nothing, in both commands.
-pub(crate) fn root_no_dir() -> Item {
-    let text = "the backup has something other than a directory as the root";
-    Item::about(Code::TypeConflict, b"", text)
 }
 
 /// Makes E below TARGET with its data (from FILL, for `Kind::File` only),
@@ -485,7 +490,9 @@ impl Job<'_> {
         self.report.counts.dirs += 1;
         Ok(true)
     }
+}
 
+impl Job<'_> {
     /// TO is only what the report calls the file.  What the target has of it
     /// is LATER's to say: TO can be another file by now, or one an earlier
     /// set left there.
@@ -686,7 +693,9 @@ impl Job<'_> {
         self.note(Code::SplitLink, text);
         Ok(true)
     }
+}
 
+impl Job<'_> {
     fn file(&mut self, holes: Holes, fill: &mut Fill<'_>) -> Result<bool, Stopped> {
         let old = match self.look()? {
             Room::Free => None,

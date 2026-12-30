@@ -324,175 +324,654 @@ pub fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blockdev::{BlockDev, Udev};
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
+    use std::cell::RefCell;
 
-    fn here<'a>(name: &'a str, serial: Option<&'a str>, parts: &[&'a str]) -> Here<'a> {
+    fn system(tree: &Tree) -> Sys {
+        Sys::new(tree.root(), Box::new(FakeRunner::default()), true)
+    }
+
+    fn here<'a>(name: &'a str, serials: &[&str], parts: &[&'a str]) -> Here<'a> {
         Here {
             name,
-            serials: serial.into_iter().map(str::to_string).collect(),
+            serials: serials.iter().map(ToString::to_string).collect(),
             parts: parts.to_vec(),
         }
     }
 
-    fn v(a: &[&str]) -> Vec<String> {
-        a.iter().map(ToString::to_string).collect()
+    /// The words of LIST: kernel names, or what a flag is given.
+    fn words(list: &str) -> Vec<String> {
+        list.split_whitespace().map(str::to_string).collect()
     }
 
-    /// Every form a disk is named by, and every refusal.
-    #[test]
-    fn each_form_and_each_error() {
-        let t = Tree::new("disksel");
-        t.file("/dev/sda", "")
-            .file("/dev/sda1", "")
-            .file("/dev/sdb", "")
-            .file("/dev/sdb4", "")
-            .file("/dev/nvme0n1", "")
-            .file("/dev/nvme0n1p2", "");
-        t.symlink("/dev/disk/by-id/usb-Stick_X-0:0", "../../sdb")
-            .symlink("/dev/disk/by-id/usb-Stick_X-0:0-part4", "../../sdb4")
-            .symlink("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", "../../sda");
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let disks = [
-            here("sda", Some("WD-123"), &["sda1"]),
-            here("sdb", Some("TWIN"), &["sdb4"]),
-            here("nvme0n1", Some("TWIN"), &["nvme0n1p2"]),
-            here("sdc", Some("S3"), &[]),
-        ];
-        let r = |spec: &str| resolve(&s, "--exclude-disk", spec, &disks);
-        // A kernel name, a /dev path, by-id and by-path links, a serial.
-        assert_eq!(r("sdb").as_deref(), Ok("sdb"));
-        assert_eq!(r("/dev/sdb").as_deref(), Ok("sdb"));
-        assert_eq!(r("/dev/disk/by-id/usb-Stick_X-0:0").as_deref(), Ok("sdb"));
-        assert_eq!(
-            r("/dev/disk/by-path/pci-0000:00:1f.2-ata-1").as_deref(),
-            Ok("sda")
-        );
-        assert_eq!(r("WD-123").as_deref(), Ok("sda"));
-        assert_eq!(r("S3").as_deref(), Ok("sdc"));
-        // A partition, by name, path or link; by its name alone where the
-        // caller has no list of partitions (sdc3).
-        for p in ["sdb4", "/dev/sdb4", "/dev/disk/by-id/usb-Stick_X-0:0-part4"] {
-            assert_eq!(
-                r(p).unwrap_err(),
-                format!("--exclude-disk {p}: names partition sdb4; give its disk, sdb")
-            );
-        }
-        assert!(r("nvme0n1p2").unwrap_err().contains("give its disk, nvme0n1"));
-        assert!(r("sdc3").unwrap_err().contains("names partition sdc3; give its disk, sdc"));
-        // A serial two disks have, and one none has.
-        assert_eq!(
-            r("TWIN").unwrap_err(),
-            "--exclude-disk TWIN: 2 disks have that serial (sdb, nvme0n1); give one by its kernel name or a /dev/disk/by-path link"
-        );
-        assert_eq!(
-            r("NOPE").unwrap_err(),
-            "--exclude-disk NOPE: no whole disk here has that name or serial (disks here: sda, sdb, nvme0n1, sdc)"
-        );
-        // A name that is no whole disk here (a device-mapper node, a path
-        // to nothing).
-        assert!(r("dm-0").unwrap_err().contains("no whole disk here"));
-        assert!(
-            r("/dev/disk/by-id/gone")
-                .unwrap_err()
-                .contains("--exclude-disk /dev/disk/by-id/gone: that is no whole disk here")
-        );
-        assert!(r("").is_err());
-        // The two lists: kernel names, once each; the same disk in both is
-        // refused, whatever names it.
-        assert_eq!(
-            resolve_lists(&s, &v(&["sda", "/dev/sda", "WD-123"]), &v(&["sdb"]), &disks),
-            Ok((v(&["sda"]), v(&["sdb"])))
-        );
-        assert_eq!(
-            resolve_lists(&s, &v(&["/dev/disk/by-id/usb-Stick_X-0:0"]), &v(&["sdb"]), &disks)
-                .unwrap_err(),
-            "sdb is named by both --only-disk and --exclude-disk; give it to one of them"
-        );
-        let e = resolve_lists(&s, &v(&["sda"]), &v(&["sdb4"]), &disks).unwrap_err();
-        assert!(e.starts_with("--exclude-disk sdb4: names partition"), "{e}");
+    /// What --only-disk SPEC comes to among DISKS, where no file is there to
+    /// look at.
+    fn resolved(spec: &str, disks: &[Here<'_>]) -> Result<String, String> {
+        resolve(&system(&Tree::new("disksel")), "--only-disk", spec, disks)
     }
 
-    /// An eMMC with its boot partitions as disks of their own; `NVMe`
-    /// namespaces of one controller; a virtio disk's serial, which only its
-    /// own sysfs file and udev's `ID_SERIAL` give.
+    fn refusal(spec: &str, disks: &[Here<'_>]) -> String {
+        resolved(spec, disks).unwrap_err()
+    }
+
+    /// `resolve_lists` where no file is there to look at.
+    fn lists(
+        only: &str,
+        exclude: &str,
+        disks: &[Here<'_>],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let sys = system(&Tree::new("disksel"));
+        resolve_lists(&sys, &words(only), &words(exclude), disks)
+    }
+
+    /// An eMMC with every hardware partition as a disk of its own, listed
+    /// before it, and a second eMMC.
+    fn emmcs() -> [Here<'static>; 6] {
+        [
+            here("mmcblk0boot0", &["0x1234"], &[]),
+            here("mmcblk0boot1", &["0x1234"], &[]),
+            here("mmcblk0rpmb", &["0x1234"], &[]),
+            here("mmcblk0", &["0x1234"], &["mmcblk0p1"]),
+            here("mmcblk1", &["0x5678"], &[]),
+            here("mmcblk1boot0", &["0x5678"], &[]),
+        ]
+    }
+
+    // ----- linux_serials, hidden_path
+
+    /// The serials of a disk sdx whose device/serial, own `serial` file and
+    /// udev record (`ID_SERIAL_SHORT`, `ID_SERIAL`) say this.
+    fn serials_of(device: Option<&str>, own: &str, short: &str, long: &str) -> Vec<String> {
+        // autorewritten
+        let tree = Tree::new("disksel-serials");
+        tree.file("/sys/block/sdx/serial", own);
+        let prop = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let disk = BlockDev {
+            name: "sdx".into(),
+            serial: device.map(str::to_string),
+            udev: Udev {
+                props: vec![prop("ID_SERIAL", long), prop("ID_SERIAL_SHORT", short)],
+                ..Udev::default()
+            },
+            ..BlockDev::default()
+        };
+        linux_serials(&system(&tree), &disk)
+    }
+
     #[test]
-    fn emmc_namespaces_and_virtio_serials() {
-        let t = Tree::new("disksel-emmc");
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let disks = [
-            here("mmcblk0", Some("0x1234"), &["mmcblk0p1"]),
-            here("mmcblk0boot0", Some("0x1234"), &[]),
-            here("mmcblk0boot1", Some("0x1234"), &[]),
-            here("mmcblk0rpmb", Some("0x1234"), &[]),
-            here("nvme0n1", Some("NV1"), &[]),
-            here("nvme0n2", Some("NV1"), &[]),
-            here("sda", None, &[]),
-        ];
-        let r = |spec: &str| resolve(&s, "--exclude-disk", spec, &disks);
-        // The eMMC's serial is the eMMC's, not three disks'.
-        assert_eq!(r("0x1234").as_deref(), Ok("mmcblk0"));
-        assert_eq!(r("mmcblk0boot1").as_deref(), Ok("mmcblk0boot1"));
-        // Its name takes its hardware partitions along, in either list,
-        // unless the other list names one.
+    fn serials_come_in_order_trimmed_and_once_each() {
+        // autorewritten
         assert_eq!(
-            resolve_lists(&s, &[], &v(&["0x1234"]), &disks),
-            Ok((vec![], v(&["mmcblk0", "mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"])))
+            serials_of(Some("DEV"), "OWN\n", "SHORT", "LONG"),
+            ["DEV", "OWN", "SHORT", "LONG"]
         );
         assert_eq!(
-            resolve_lists(&s, &v(&["mmcblk0"]), &v(&["mmcblk0boot0"]), &disks),
-            Ok((v(&["mmcblk0", "mmcblk0boot1", "mmcblk0rpmb"]), v(&["mmcblk0boot0"])))
+            serials_of(Some(" DEV "), " OWN \n", "\tSHORT", "LONG "),
+            ["DEV", "OWN", "SHORT", "LONG"]
         );
-        // Namespaces share the controller's serial: still refused, saying
-        // to give the namespace.
-        assert_eq!(
-            r("NV1").unwrap_err(),
-            "--exclude-disk NV1: that serial is the NVMe controller's, which its namespaces nvme0n1, nvme0n2 all have; give the namespace by its kernel name, such as --exclude-disk nvme0n1"
-        );
-        assert!(all_namespaces(&["nda0", "nda1"]) && !all_namespaces(&["nvme0n1", "sda"]));
-        assert_eq!(companion_of("mmcblk0boot0", &disks), Some("mmcblk0"));
-        assert_eq!(companion_of("sdaboot0", &disks), None);
-        // virtio: the serial is in /sys/block/vdb/serial and udev's
-        // ID_SERIAL, not device/serial or ID_SERIAL_SHORT.  BlockDev takes
-        // the first (holt-json.md open question 43).
-        t.disk("vdb", "254:16", &[0u8; 4096], 512)
+        assert_eq!(serials_of(Some("A"), "B", " A", "B "), ["A", "B"]);
+        assert_eq!(serials_of(Some("A B"), "", "a b", "A"), ["A B", "a b", "A"]);
+    }
+
+    #[test]
+    fn blank_serials_are_none() {
+        assert_eq!(serials_of(None, "\n", "", "LONG"), ["LONG"]);
+        assert_eq!(serials_of(Some(" "), " \n", "\t", "  "), [""; 0]);
+    }
+
+    /// The serials of the disk NAME, as `blockdev::scan` finds it in TREE.
+    fn scanned_serials(tree: &Tree, name: &str) -> Vec<String> {
+        let sys = system(tree);
+        let all = crate::blockdev::scan(&sys);
+        linux_serials(&sys, all.iter().find(|b| b.name == name).unwrap())
+    }
+
+    /// virtio: the serial is in /sys/block/vdb/serial and udev's `ID_SERIAL`,
+    /// not device/serial or `ID_SERIAL_SHORT`.
+    #[test]
+    fn a_virtio_disks_serials() {
+        let tree = Tree::new("disksel-virtio");
+        tree.disk("vdb", "254:16", &[0; 4096], 512)
             .file("/sys/block/vdb/serial", "BKO-STICK\n")
             .file("/run/udev/data/b254:16", "E:ID_SERIAL=BKO-STICK2\n");
-        let b = crate::blockdev::scan(&s)
-            .into_iter()
-            .find(|b| b.name == "vdb")
-            .unwrap();
-        assert_eq!(b.serial.as_deref(), Some("BKO-STICK"));
-        assert_eq!(linux_serials(&s, &b), ["BKO-STICK", "BKO-STICK2"]);
-        // A SAS disk: udev's serials are its WWN, which was all there was
-        // before Linux 7.1 gave it a device/serial, its own.
-        t.disk("sda", "8:0", &[0u8; 4096], 512).file(
+        assert_eq!(scanned_serials(&tree, "vdb"), ["BKO-STICK", "BKO-STICK2"]);
+    }
+
+    /// A SAS disk: udev's serials are its WWN, which was all there was before
+    /// Linux 7.1 gave it a device/serial, its own.  The old ones still name it.
+    #[test]
+    fn a_sas_disks_serials_before_and_since_linux_7_1() {
+        // autorewritten
+        let tree = Tree::new("disksel-sas");
+        tree.disk("sda", "8:0", &[0; 4096], 512).file(
             "/run/udev/data/b8:0",
             "E:ID_SERIAL=35000c500a1b2c3d4\nE:ID_SERIAL_SHORT=5000c500a1b2c3d4\n",
         );
-        let sda = || {
-            let all = crate::blockdev::scan(&s);
-            linux_serials(&s, all.iter().find(|b| b.name == "sda").unwrap())
+        let wwn = ["5000c500a1b2c3d4", "35000c500a1b2c3d4"];
+        assert_eq!(scanned_serials(&tree, "sda"), wwn);
+        tree.file("/sys/block/sda/device/serial", "Z1Z0ABCD\n");
+        assert_eq!(scanned_serials(&tree, "sda"), ["Z1Z0ABCD", wwn[0], wwn[1]]);
+    }
+
+    /// One path to a namespace has no serial of its own to be named by.
+    #[test]
+    fn a_hidden_disk_has_no_serials() {
+        // autorewritten
+        let tree = Tree::new("disksel-hidden");
+        let sys = system(&tree);
+        let disk = BlockDev {
+            name: "nvme0c0n1".into(),
+            serial: Some("NV1".into()),
+            udev: Udev {
+                props: vec![("ID_SERIAL".into(), "Model_NV1".into())],
+                ..Udev::default()
+            },
+            ..BlockDev::default()
         };
-        assert_eq!(sda(), ["5000c500a1b2c3d4", "35000c500a1b2c3d4"]);
-        t.file("/sys/block/sda/device/serial", "Z1Z0ABCD\n");
-        assert_eq!(sda(), ["Z1Z0ABCD", "5000c500a1b2c3d4", "35000c500a1b2c3d4"]);
+        for (file, hidden) in [
+            (None, false),
+            (Some("0\n"), false),
+            (Some("11\n"), false),
+            (Some("1\n"), true),
+        ] {
+            if let Some(text) = file {
+                tree.file("/sys/block/nvme0c0n1/hidden", text);
+            }
+            assert_eq!(hidden_path(&sys, "nvme0c0n1"), hidden, "{file:?}");
+            assert_eq!(linux_serials(&sys, &disk).is_empty(), hidden, "{file:?}");
+        }
+        assert!(!hidden_path(&sys, "nvme0n1"));
+    }
+
+    // ----- names by their shape
+
+    #[test]
+    fn hardware_partitions_belong_to_their_emmc() {
+        // autorewritten
+        let disks = [
+            here("mmcblk0", &[], &[]),
+            here("mmcblk1", &[], &[]),
+            here("mmcblk10", &[], &[]),
+            here("sda", &[], &[]),
+        ];
+        for (name, emmc) in [
+            ("mmcblk0boot0", Some("mmcblk0")),
+            ("mmcblk0boot1", Some("mmcblk0")),
+            ("mmcblk0boot12", Some("mmcblk0")),
+            ("mmcblk0rpmb", Some("mmcblk0")),
+            ("mmcblk10boot0", Some("mmcblk10")),
+            // An eMMC that isn't here.
+            ("mmcblk2boot0", None),
+            ("mmcblk2rpmb", None),
+            // The eMMC itself, its partition, and no hardware partition.
+            ("mmcblk0", None),
+            ("mmcblk0p1", None),
+            ("mmcblk0boot", None),
+            ("mmcblk0boot0p1", None),
+            ("mmcblk0bootx", None),
+            ("mmcblk0rpmb0", None),
+            // Another kind of disk has none.
+            ("sdaboot0", None),
+            ("sdarpmb", None),
+        ] {
+            assert_eq!(companion_of(name, &disks), emmc, "{name}");
+        }
     }
 
     #[test]
-    fn partition_names_by_shape() {
-        assert!(looks_like_partition("sda", "sda1"));
-        assert!(looks_like_partition("nvme0n1", "nvme0n1p12"));
-        assert!(looks_like_partition("mmcblk0", "mmcblk0p1"));
-        assert!(looks_like_partition("da0", "da0p3"));
-        assert!(looks_like_partition("ada0", "ada0s1a"));
-        assert!(looks_like_partition("ada0", "ada0s1"));
-        // Another disk, not a partition: sda10 isn't sda1's, nvme0n10 isn't
-        // nvme0n1's, sdaa isn't sda's.
-        assert!(!looks_like_partition("nvme0n1", "nvme0n10"));
-        assert!(!looks_like_partition("da1", "da10"));
-        assert!(!looks_like_partition("sda", "sdaa"));
-        assert!(!looks_like_partition("sda", "sda"));
-        assert!(!looks_like_partition("sda", "sdb1"));
+    fn namespaces_by_name() {
+        // autorewritten
+        for name in ["nvme0n1", "nvme12n34", "nda0", "nda12", "nvd3"] {
+            assert!(all_namespaces(&[name]), "{name}");
+        }
+        let others = "sda nvme0 nvme0n nvmen1 nvme0n1p1 nvme0c0n1 nda nvd nda0p1 da0";
+        for name in others.split(' ') {
+            assert!(!all_namespaces(&[name]), "{name}");
+            assert!(!all_namespaces(&["nvme0n1", name]), "nvme0n1 and {name}");
+        }
+        assert!(!all_namespaces(&["sda", "nvme0n1"]));
+        assert!(all_namespaces(&["nvme0n1", "nda0", "nvd0"]));
+    }
+
+    #[test]
+    fn partitions_by_name() {
+        // autorewritten
+        for (disk, partitions) in [
+            ("sda", "sda1 sda15"),
+            ("nvme0n1", "nvme0n1p12"),
+            ("mmcblk0", "mmcblk0p1"),
+            ("da0", "da0p3"),
+            ("ada0", "ada0s1 ada0s1a ada0s1h"),
+        ] {
+            for name in partitions.split(' ') {
+                assert!(looks_like_partition(disk, name), "{name} of {disk}");
+            }
+        }
+        for (disk, others) in [
+            // Itself, and other disks.
+            ("sda", "sda sdaa sdaa1 sdb1"),
+            ("da1", "da1 da10"),
+            ("nvme0n1", "nvme0n10"),
+            ("mmcblk0", "mmcblk0boot0"),
+            // No number, or something else about it.
+            ("da0", "da0p da0s da0pa da0ps1"),
+            ("ada0", "ada0s1i ada0s1ab"),
+        ] {
+            for name in others.split(' ') {
+                assert!(!looks_like_partition(disk, name), "{name} of {disk}");
+            }
+        }
+    }
+
+    // ----- resolve
+
+    /// A tree with sda, sdb and a partition in /dev, and links to them.
+    fn dev_tree() -> Tree {
+        // autorewritten
+        let tree = Tree::new("disksel-dev");
+        tree.file("/dev/sda", "")
+            .file("/dev/sdb", "")
+            .file("/dev/sdb4", "")
+            .symlink("/dev/disk/by-id/usb-Stick_X-0:0", "../../sdb")
+            .symlink("/dev/disk/by-id/usb-Stick_X-0:0-part4", "../../sdb4")
+            .symlink("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", "../../sda")
+            .symlink("/run/stick", "../dev/sdb");
+        tree
+    }
+
+    #[test]
+    fn every_form_names_the_disk() {
+        // autorewritten
+        let tree = dev_tree();
+        let sys = system(&tree);
+        let disks = [
+            here("sda", &["WD-123", "5000c500a1b2c3d4"], &["sda1"]),
+            here("sdb", &["STICK"], &["sdb4"]),
+        ];
+        for (spec, name) in [
+            ("sdb", "sdb"),
+            ("/dev/sdb", "sdb"),
+            ("/dev/disk/by-id/usb-Stick_X-0:0", "sdb"),
+            ("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", "sda"),
+            ("/run/stick", "sdb"),
+            ("WD-123", "sda"),
+            ("5000c500a1b2c3d4", "sda"),
+            ("STICK", "sdb"),
+        ] {
+            let got = resolve(&sys, "--only-disk", spec, &disks);
+            assert_eq!(got.as_deref(), Ok(name), "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_partition_is_refused_with_its_disk() {
+        // autorewritten
+        let tree = dev_tree();
+        let sys = system(&tree);
+        // sdc's partitions, and da0's, are told by their names alone.
+        let disks = [
+            here("sdb", &[], &["sdb4", "odd9"]),
+            here("sdc", &[], &[]),
+            here("da0", &[], &[]),
+        ];
+        for (spec, partition, disk) in [
+            ("sdb4", "sdb4", "sdb"),
+            ("/dev/sdb4", "sdb4", "sdb"),
+            ("/dev/disk/by-id/usb-Stick_X-0:0-part4", "sdb4", "sdb"),
+            ("/dev/odd9", "odd9", "sdb"),
+            ("sdc3", "sdc3", "sdc"),
+            ("/dev/sdc3", "sdc3", "sdc"),
+            ("da0s1a", "da0s1a", "da0"),
+        ] {
+            assert_eq!(
+                resolve(&sys, "--exclude-disk", spec, &disks),
+                Err(format!(
+                    "--exclude-disk {spec}: names partition {partition}; give its disk, {disk}"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_spec_that_names_nothing_here() {
+        // autorewritten
+        let sys = system(&Tree::new("disksel"));
+        let disks = [here("sda", &["", "WD-123"], &[]), here("sdb", &[], &[])];
+        let no_name = "no whole disk here has that name or serial (disks here: sda, sdb)";
+        let no_path = "that is no whole disk here (disks here: sda, sdb)";
+        for (spec, why) in [
+            ("dm-0", no_name),
+            // A name counts only as it is, blanks and case too.
+            ("sda ", no_name),
+            (" sda", no_name),
+            ("SDA", no_name),
+            // A serial counts only whole, in its own case.
+            ("WD-12", no_name),
+            ("wd-123", no_name),
+            (" ", no_name),
+            ("/dev/disk/by-id/gone", no_path),
+            ("/", no_path),
+        ] {
+            assert_eq!(
+                resolve(&sys, "--only-disk", spec, &disks),
+                Err(format!("--only-disk {spec}: {why}"))
+            );
+        }
+        // An empty spec isn't the empty serial.
+        assert_eq!(refusal("", &disks), "--only-disk needs a disk");
+        assert_eq!(
+            refusal("sda", &[]),
+            "--only-disk sda: no whole disk here has that name or serial (disks here: )"
+        );
+    }
+
+    /// A name goes before a partition, a listed partition before one told by
+    /// its name, any partition before a serial; and a path is no serial.
+    #[test]
+    fn what_a_spec_is_taken_for_first() {
+        // autorewritten
+        let name_and_serial = [here("sda", &["sdb"], &[]), here("sdb", &["sda"], &[])];
+        assert_eq!(resolved("sda", &name_and_serial).as_deref(), Ok("sda"));
+        assert_eq!(resolved("sdb", &name_and_serial).as_deref(), Ok("sdb"));
+
+        let disk_and_partition = [here("sda", &[], &["sda1"]), here("sda1", &[], &[])];
+        assert_eq!(resolved("sda1", &disk_and_partition).as_deref(), Ok("sda1"));
+
+        let listed_and_by_name = [here("sda", &[], &[]), here("md0", &[], &["sda1"])];
+        assert_eq!(
+            refusal("sda1", &listed_and_by_name),
+            "--only-disk sda1: names partition sda1; give its disk, md0"
+        );
+
+        let partition_and_serial = [here("sda", &[], &[]), here("sdb", &["sda1"], &[])];
+        assert_eq!(
+            refusal("sda1", &partition_and_serial),
+            "--only-disk sda1: names partition sda1; give its disk, sda"
+        );
+
+        let path_as_serial = [here("sda", &["/dev/x", "x"], &[])];
+        assert_eq!(
+            refusal("/dev/x", &path_as_serial),
+            "--only-disk /dev/x: that is no whole disk here (disks here: sda)"
+        );
+    }
+
+    #[test]
+    fn a_serial_several_disks_have() {
+        // autorewritten
+        let twins = [
+            here("nvme0n1", &["X", "TWIN"], &[]),
+            here("sda", &["OTHER"], &[]),
+            here("sdc", &["TWIN"], &[]),
+            here("sdb", &["TWIN"], &[]),
+        ];
+        assert_eq!(
+            refusal("TWIN", &twins),
+            "--only-disk TWIN: 3 disks have that serial (nvme0n1, sdc, sdb); give one by its kernel name or a /dev/disk/by-path link"
+        );
+        assert_eq!(resolved("X", &twins).as_deref(), Ok("nvme0n1"));
+    }
+
+    #[test]
+    fn a_controllers_serial_names_no_one_namespace() {
+        // autorewritten
+        let sys = system(&Tree::new("disksel"));
+        for [a, b, c] in [
+            ["nvme0n2", "nvme0n1", "nvme0n3"],
+            ["nda0", "nda1", "nda2"],
+            ["nvd0", "nvd1", "nvd2"],
+        ] {
+            let disks = [a, b, c].map(|name| here(name, &["NV1"], &[]));
+            for flag in ["--only-disk", "--exclude-disk"] {
+                assert_eq!(
+                    resolve(&sys, flag, "NV1", &disks),
+                    Err(format!(
+                        "{flag} NV1: that serial is the NVMe controller's, which its namespaces {a}, {b}, {c} all have; give the namespace by its kernel name, such as {flag} {a}"
+                    ))
+                );
+            }
+        }
+        let one = [here("nvme0n1", &["NV1"], &[])];
+        assert_eq!(resolved("NV1", &one).as_deref(), Ok("nvme0n1"));
+    }
+
+    #[test]
+    fn an_emmcs_serial_is_the_emmcs() {
+        // autorewritten
+        assert_eq!(resolved("0x1234", &emmcs()).as_deref(), Ok("mmcblk0"));
+        for name in ["mmcblk0boot1", "mmcblk0rpmb"] {
+            assert_eq!(resolved(name, &emmcs()).as_deref(), Ok(name));
+        }
+
+        // With another disk of that serial: the eMMC still counts once.
+        let twin = [
+            here("mmcblk0", &["S"], &[]),
+            here("mmcblk0boot0", &["S"], &[]),
+            here("sda", &["S"], &[]),
+        ];
+        assert_eq!(
+            refusal("S", &twin),
+            "--only-disk S: 2 disks have that serial (mmcblk0, sda); give one by its kernel name or a /dev/disk/by-path link"
+        );
+
+        // An eMMC without that serial doesn't stand for its partitions.
+        let other_serial = [
+            here("mmcblk0", &["S"], &[]),
+            here("mmcblk0boot0", &["B"], &[]),
+        ];
+        assert_eq!(resolved("B", &other_serial).as_deref(), Ok("mmcblk0boot0"));
+    }
+
+    // ----- resolve_lists
+
+    #[test]
+    fn lists_are_kernel_names_in_order_once_each() {
+        // autorewritten
+        let tree = dev_tree();
+        let disks = [
+            here("sda", &["WD-123"], &[]),
+            here("sdb", &[], &[]),
+            here("sdc", &["S3"], &[]),
+        ];
+        let only = words("S3 /dev/sda sdc WD-123 sda");
+        let exclude = words("/dev/disk/by-id/usb-Stick_X-0:0 sdb");
+        assert_eq!(
+            resolve_lists(&system(&tree), &only, &exclude, &disks),
+            Ok((words("sdc sda"), words("sdb")))
+        );
+        for (only, exclude) in [("", ""), ("", "sdb sda"), ("sdb", "sdc sda")] {
+            assert_eq!(
+                lists(only, exclude, &disks),
+                Ok((words(only), words(exclude)))
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_bad_spec_is_the_error() {
+        // autorewritten
+        let disks = [here("sda", &[], &["sda1"]), here("sdb", &[], &[])];
+        for (only, exclude, flag) in [
+            ("sda sda1 dm-0", "dm-1", "--only-disk"),
+            ("sda sda", "sdb sda1 dm-0", "--exclude-disk"),
+            // Also before a disk that both lists name.
+            ("sda sdb", "sda sdb sda1", "--exclude-disk"),
+        ] {
+            assert_eq!(
+                lists(only, exclude, &disks).unwrap_err(),
+                format!("{flag} sda1: names partition sda1; give its disk, sda")
+            );
+        }
+    }
+
+    /// Whatever names it in each; the first of --only-disk's, if several.
+    #[test]
+    fn a_disk_in_both_lists_is_refused() {
+        // autorewritten
+        let disks = [
+            here("sda", &["S1"], &[]),
+            here("sdb", &["S2"], &[]),
+            here("sdc", &[], &[]),
+        ];
+        assert_eq!(
+            lists("sdc S2 sda", "S1 sdb", &disks).unwrap_err(),
+            "sdb is named by both --only-disk and --exclude-disk; give it to one of them"
+        );
+    }
+
+    #[test]
+    fn an_emmc_takes_its_hardware_partitions_along() {
+        // autorewritten
+        let whole = "mmcblk0 mmcblk0boot0 mmcblk0boot1 mmcblk0rpmb";
+        for (only, exclude, want_only, want_exclude) in [
+            ("0x1234", "", whole, ""),
+            ("", "mmcblk0", "", whole),
+            ("mmcblk0", "mmcblk1", whole, "mmcblk1 mmcblk1boot0"),
+            // After all that the list names, and once each.
+            (
+                "mmcblk0 mmcblk0rpmb mmcblk1",
+                "",
+                "mmcblk0 mmcblk0rpmb mmcblk1 mmcblk0boot0 mmcblk0boot1 mmcblk1boot0",
+                "",
+            ),
+            // Not one that the other list names.
+            (
+                "mmcblk0",
+                "mmcblk0boot0",
+                "mmcblk0 mmcblk0boot1 mmcblk0rpmb",
+                "mmcblk0boot0",
+            ),
+            (
+                "mmcblk0boot0",
+                "mmcblk0",
+                "mmcblk0boot0",
+                "mmcblk0 mmcblk0boot1 mmcblk0rpmb",
+            ),
+            // They don't take the eMMC along, nor each other.
+            ("mmcblk0rpmb", "", "mmcblk0rpmb", ""),
+        ] {
+            assert_eq!(
+                lists(only, exclude, &emmcs()),
+                Ok((words(want_only), words(want_exclude))),
+                "--only-disk {only} --exclude-disk {exclude}"
+            );
+        }
+    }
+
+    // ----- choose
+
+    /// The calls of `choose`'s closure, in order, each with its arguments.
+    type Asked = Vec<(Vec<String>, bool)>;
+
+    /// What `choose` gives when the system needs the disks NEEDED, each for
+    /// the reason next to it ("swap" only where `choose` asks with swap), and
+    /// what it asks.
+    fn chosen(
+        only: &str,
+        exclude: &str,
+        disks: &str,
+        needed: &[(&str, &str)],
+    ) -> (Result<Vec<String>, String>, Asked) {
+        // autorewritten
+        let calls = RefCell::new(Vec::new());
+        let kept = choose(
+            &words(only),
+            &words(exclude),
+            &words(disks),
+            |left_out, swap| {
+                calls.borrow_mut().push((left_out.to_vec(), swap));
+                needed
+                    .iter()
+                    .filter(|(disk, why)| {
+                        left_out.iter().any(|d| d == disk) && (swap || *why != "swap")
+                    })
+                    .map(|(disk, why)| (disk.to_string(), why.to_string()))
+                    .collect()
+            },
+        );
+        (kept, calls.into_inner())
+    }
+
+    #[test]
+    fn neither_flag_chooses_nothing_and_asks_nothing() {
+        assert_eq!(
+            chosen("", "", "sda sdb", &[("sda", "/")]),
+            (Ok(vec![]), vec![])
+        );
+    }
+
+    /// The disks kept, and what the system is asked about: the excluded ones
+    /// with swap, then those --only-disk leaves out without, even if none.
+    #[test]
+    fn the_disks_kept_and_those_asked_about() {
+        // autorewritten
+        for (only, exclude, kept, left_out) in [
+            // --only-disk's, in its order; the rest in the disks' order.
+            ("sdc sda", "", "sdc sda", "sdb sdd"),
+            ("sda sdb sdc sdd", "", "sda sdb sdc sdd", ""),
+            // All but --exclude-disk's, in the disks' order.
+            ("", "sdc sda", "sdb sdd", ""),
+            // Both.
+            ("sdd sda", "sdb", "sdd sda", "sdc"),
+            ("sdd sda", "sda", "sdd", "sdb sdc"),
+            // Disks that aren't among those a dump keeps: ZFS volumes.
+            ("zd0", "zd16", "zd0", "sda sdb sdc sdd"),
+        ] {
+            assert_eq!(
+                chosen(only, exclude, "sda sdb sdc sdd", &[]),
+                (
+                    Ok(words(kept)),
+                    vec![(words(exclude), true), (words(left_out), false)]
+                ),
+                "--only-disk {only} --exclude-disk {exclude}"
+            );
+        }
+    }
+
+    /// Refused before the system is asked what it needs.
+    #[test]
+    fn no_disk_left_is_refused() {
+        // autorewritten
+        for (only, disks) in [("", "sda"), ("sda", "sda sdb")] {
+            assert_eq!(
+                chosen(only, "sda", disks, &[("sda", "/")]),
+                (
+                    Err("--exclude-disk leaves no disk here to dump".into()),
+                    vec![]
+                ),
+                "--only-disk {only}, of {disks}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_disk_the_system_needs_cant_be_left_out() {
+        // autorewritten
+        let needed = [
+            ("sda", "/ is on it"),
+            ("sdb", "swap"),
+            ("sdc", "/home is on it"),
+        ];
+        let kept = |only: &str, exclude: &str| chosen(only, exclude, "sda sdb sdc sdd", &needed).0;
+        assert_eq!(
+            kept("", "sda").unwrap_err(),
+            "--exclude-disk sda: the system being dumped needs this disk (/ is on it), so it can't be left out"
+        );
+        assert_eq!(
+            kept("sdb", "").unwrap_err(),
+            "--only-disk leaves out sda, which the system being dumped needs (/ is on it): name it too; \
+             --only-disk leaves out sdc, which the system being dumped needs (/home is on it): name it too"
+        );
+        // Every reason, the excluded disks' first.
+        assert_eq!(
+            kept("sdd", "sdb sdc").unwrap_err(),
+            "--exclude-disk sdb: the system being dumped needs this disk (swap), so it can't be left out; \
+             --exclude-disk sdc: the system being dumped needs this disk (/home is on it), so it can't be left out; \
+             --only-disk leaves out sda, which the system being dumped needs (/ is on it): name it too"
+        );
+        // The rescue stick's swap: --only-disk leaves it out silently.
+        assert_eq!(kept("sda sdc", ""), Ok(words("sda sdc")));
     }
 }

@@ -8,6 +8,8 @@ use super::*;
 use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
 use crate::load::{unbacked, zfslost};
 
+mod rows;
+
 const DISKS: [(&str, &str); 2] = [("sda", "vdc"), ("sdk", "vdd")];
 const VM: &str = "volume tank/data/vm-100-disk-0 (64 MiB, 56 KiB of it used)";
 const IDLE: &str = "dataset tank/data/old (2 MiB)";

@@ -816,41 +816,1102 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Value;
+    use crate::load::Options;
+    use crate::load::codes::{Note, NoteCode};
+    use crate::load::commands::{Builder, HookKey, Names};
+    use crate::load::layout::Layout;
+    use crate::load::target::Mapping;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const UUID: &str = "3f1c8a52-7b0e-4d8e-9a53-0c6d2b7e41f9";
+
+    /// The initramfs's key file for the container, in `boot.initramfs`.
+    const HOOK: &str = "/hook";
+
+    /// Where a dump has what is on vda2.
+    const ON_VDA2: [&str; 6] = ["storage", "disks", "0", "partitions", "0", "content"];
+
+    /// LUKS1 with two keyslots, the passphrase's and a key file's.
+    const TWO: &str = "'version': '1', 'keyslots_active': 2";
+
+    /// JSON written with ' for ", and # for the container's UUID.
+    fn json(text: &str) -> Value {
+        crate::json::parse(&text.replace('\'', "\"").replace('#', UUID)).unwrap()
+    }
+
+    /// A dump whose / is on dm-0, opened as "root" from the LUKS container on
+    /// vda2 with CONTENT's fields; each of MORE is a path and its value.
+    fn dump(content: &str, more: &[(&str, &str)]) -> Value {
+        // autorewritten
+        let mut v = json(
+            "{'os': {'id': 'arch'}, 'boot': {}, 'storage': {
+                'disks': [{'name': 'vda', 'partitions': [{'name': 'vda2'}]}],
+                'dm_devices': [{'name': 'dm-0', 'slaves': ['vda2'],
+                    'dm': {'dm_name': 'root', 'target': 'crypt', 'luks_uuid': '#'}}],
+                'mounts': [{'target': '/', 'device': 'dm-0'}]}}",
+        );
+        let content = format!("{{'uuid': '#', {content}}}");
+        v.at_mut(&ON_VDA2[..5])
+            .unwrap()
+            .put("content", json(&content));
+        for (path, value) in more {
+            let (parent, field) = path.split_once('/').unwrap();
+            v.at_mut(&[parent]).unwrap().put(field, json(value));
+        }
+        v
+    }
+
+    /// What LOOK sees in a Builder of the dump V that has planned nothing.
+    fn on<T>(v: &Value, look: impl FnOnce(&mut Builder<'_>) -> T) -> T {
+        // autorewritten
+        let layout = Layout {
+            v: v.clone(),
+            disks: vec![],
+        };
+        let opts = Options::new("l.json");
+        let mapping = Mapping::default();
+        look(&mut Builder {
+            layout: &layout,
+            dumped: &layout,
+            opts: &opts,
+            names: Names {
+                layout: &layout,
+                mapping: &mapping,
+                made: BTreeMap::new(),
+                nowhere: std::cell::RefCell::default(),
+            },
+            problems: vec![],
+            notes: vec![],
+            codes: vec![],
+            note_codes: vec![],
+            closers: vec![],
+            openers: vec![],
+            undo: vec![],
+            opened: vec![],
+            kept: vec![],
+            pools: vec![],
+            filesystems: vec![],
+            datasets: vec![],
+            mount_points: vec![],
+            mounted_later: vec![],
+            fam: None,
+            btrfs: BTreeMap::new(),
+            not_made: BTreeMap::new(),
+            readonly_later: vec![],
+            rules_later: vec![],
+            zfs_mounted: std::cell::OnceCell::new(),
+            be_mounts: vec![],
+            be_restored: vec![],
+            key_asks: vec![],
+            luks_anew: vec![],
+            key_files_added: BTreeMap::new(),
+            under: BTreeMap::new(),
+            accepted: BTreeSet::new(),
+            luks_unread: vec![],
+            unmade: BTreeSet::new(),
+            lost_said: BTreeSet::new(),
+            own_first: None,
+            unlisted_btrfs_ways: vec![],
+            unlisted_globs: vec![],
+            grub_efi_written: None,
+            zfs_set_aside: vec![],
+            zfs_stale: vec![],
+            md_left_out: vec![],
+            unbacked: vec![],
+            closed: vec![],
+            unmounted: vec![],
+            left_empty_paths: vec![],
+            restore_options: vec![],
+            hidden: crate::covered::Hidden::default(),
+            moved: vec![],
+            moved_globs: vec![],
+            moved_dirs: vec![],
+            last: crate::load::landing::Last::default(),
+        })
+    }
+
+    // A key file's options, and its slot among the others.
 
     #[test]
-    fn slots_around_keeps_the_source_slots() {
-        // Linux Lite: the key file in slot 1.  --key-file's key in 0
-        // (luksFormat's own choice, not said); the temporary key in 7
-        // (LUKS1) or 31 (LUKS2), the passphrase in 0.
-        assert_eq!(slots_around(Some(1), 8, true), (None, None));
-        assert_eq!(slots_around(Some(1), 8, false), (Some(7), Some(0)));
-        assert_eq!(slots_around(Some(1), 32, false), (Some(31), Some(0)));
-        // The key file in slot 0: the passphrase goes to 1.
-        assert_eq!(slots_around(Some(0), 8, true), (Some(1), None));
-        assert_eq!(slots_around(Some(0), 8, false), (Some(7), Some(1)));
-        // The key file in the last slot: the temporary key below it.
-        assert_eq!(slots_around(Some(7), 8, false), (Some(6), Some(0)));
-        // Its slot unknown: the temporary key out of the way still, the
-        // passphrase in 0 (the key file then takes 1, the lowest free).
-        assert_eq!(slots_around(None, 8, false), (Some(7), Some(0)));
-        assert_eq!(slots_around(None, 32, true), (None, None));
+    fn the_other_keys_keep_out_of_the_key_files_slot() {
+        // autorewritten
+        for (n, max, given, want) in [
+            // --key-file's key in 0, luksFormat's own choice and not said, but
+            // where the key file's is 0.
+            (Some(1), 8, true, (None, None)),
+            (Some(0), 8, true, (Some(1), None)),
+            (Some(31), 32, true, (None, None)),
+            (None, 32, true, (None, None)),
+            // The temporary key in the last slot but the key file's, the
+            // passphrase in the first.
+            (Some(1), 8, false, (Some(7), Some(0))),
+            (Some(1), 32, false, (Some(31), Some(0))),
+            (Some(0), 8, false, (Some(7), Some(1))),
+            (Some(7), 8, false, (Some(6), Some(0))),
+            (None, 8, false, (Some(7), Some(0))),
+            // No room for all of them.
+            (Some(0), 2, false, (Some(1), None)),
+            (Some(0), 1, false, (None, None)),
+            (Some(0), 1, true, (None, None)),
+            (None, 1, false, (Some(0), None)),
+            (None, 0, false, (None, None)),
+        ] {
+            assert_eq!(slots_around(n, max, given), want, "{n:?} {max} {given}");
+        }
     }
 
     #[test]
-    fn add_options_quote_and_order() {
-        let k = UntabbedKey {
-            path: "/crypto_keyfile.bin".into(),
-            hook: false,
+    fn a_key_files_options_and_origin() {
+        // autorewritten
+        let key = |hook, slot, cost: &[&str]| UntabbedKey {
+            path: "/k".into(),
+            hook,
             recorded: true,
-            slot: Some(1),
-            cost: vec!["--pbkdf-force-iterations=1000000".into()],
+            slot,
+            cost: cost.iter().map(ToString::to_string).collect(),
         };
-        assert_eq!(k.add_options(), " --key-slot=1 --pbkdf-force-iterations=1000000");
-        let none = UntabbedKey {
+        for (slot, cost, want) in [
+            (None, &[][..], ""),
+            (Some(0), &[], " --key-slot=0"),
+            (None, &["--hash=x"], " --hash=x"),
+            (
+                Some(1),
+                &["--a=1", "--b=2 3"],
+                " --key-slot=1 --a=1 '--b=2 3'",
+            ),
+        ] {
+            let options = key(false, slot, cost).add_options();
+            assert_eq!(options, want, "{slot:?} {cost:?}");
+        }
+
+        let hook = "mkinitcpio's FILES=, which its encrypt hook opens it with";
+        let slot = "which opened the source's key slot 3 though crypttab doesn't name it, as the dump found";
+        let first = "which opened the source's key slot 0 though crypttab doesn't name it, as the dump found";
+        let unknown = "which opened the source's container though crypttab doesn't name it, as the dump found";
+        let dracut = "dracut's install_items, which carries it into the initramfs";
+        for (key, own, on_dracut) in [
+            (key(true, Some(3), &[]), hook, dracut),
+            (key(false, Some(3), &[]), slot, slot),
+            (key(false, Some(0), &[]), first, first),
+            (key(false, None, &[]), unknown, unknown),
+        ] {
+            assert_eq!(key.origin(), own, "{key:?}");
+            for (generator, want) in [("mkinitcpio", own), ("dracut", on_dracut)] {
+                let initramfs = format!("{{'generator': '{generator}'}}");
+                let v = dump("'version': '1'", &[("boot/initramfs", &initramfs)]);
+                let origin = on(&v, |b| b.untabbed_origin(&key));
+                assert_eq!(origin, want, "{generator} {key:?}");
+            }
+        }
+    }
+
+    // The dump's record of key files.
+
+    /// `recorded_key_files` of the dump V, each file as "PATH SLOT
+    /// ITERATIONS" (? where not known), and the notes without "root: ".
+    fn recorded(v: &Value, prefer: Option<&str>) -> (Vec<String>, Vec<String>) {
+        let (files, notes) = on(v, |b| b.recorded_key_files("dm-0", "root", prefer));
+        let shown = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
+        let files = files.iter();
+        let files = files.map(|f| format!("{} {} {}", f.path, shown(f.slot), shown(f.iterations)));
+        let notes = notes.iter();
+        let notes = notes.map(|n| n.strip_prefix("root: ").expect(n).to_string());
+        (files.collect(), notes.collect())
+    }
+
+    #[test]
+    fn each_recorded_key_file_is_checked() {
+        // autorewritten
+        // The entry E of a LUKS VERSION header whose slot 5 a token holds
+        // (one that marks a passphrase's does too), and an entry after it,
+        // which is read whatever becomes of E.
+        let check = |version: &str, e: &str, want: Result<&str, String>| {
+            let content = format!(
+                "'version': {version}, 'tokens': [{{'type': 'luks2-keyring', 'keyslots': ['5']}}],
+                'key_files': [{e}, {{'key_file': '/last', 'slot': 0}}]"
+            );
+            let (files, notes) = recorded(&dump(&content, &[]), None);
+            let last = "/last 0 ?".to_string();
+            let want = match want {
+                Ok(file) => (vec![format!("/k {file}"), last], vec![]),
+                Err(note) => (vec![last], vec![note]),
+            };
+            assert_eq!((files, notes), want, "{version} {e}");
+        };
+        // Its slot, and the iterations cryptsetup takes (others aren't known).
+        for (version, fields, want) in [
+            ("'1'", "", "? ?"),
+            ("'1'", ", 'slot': null", "? ?"),
+            ("'1'", ", 'slot': 7", "7 ?"),
+            ("'2'", ", 'slot': 31", "31 ?"),
+            // Only "1" as text is LUKS1.
+            ("null", ", 'slot': 31", "31 ?"),
+            ("1", ", 'slot': 31", "31 ?"),
+            ("'1'", ", 'slot': 1, 'iterations': 1000", "1 1000"),
+            ("'1'", ", 'iterations': 4294967295", "? 4294967295"),
+            ("'1'", ", 'slot': 1, 'iterations': 999", "1 ?"),
+            ("'1'", ", 'iterations': 4294967296", "? ?"),
+            ("'1'", ", 'iterations': '2000'", "? ?"),
+        ] {
+            check(version, &format!("{{'key_file': '/k'{fields}}}"), Ok(want));
+        }
+        for (version, slot, why) in [
+            ("'1'", "8", "which LUKS1 hasn't"),
+            ("'2'", "32", "which LUKS2 hasn't"),
+            ("null", "32", "which LUKS2 hasn't"),
+            ("'3'", "32", "which LUKS3 hasn't"),
+            ("'2'", "-1", "which LUKS2 hasn't"),
+            ("'2'", "'1'", "which LUKS2 hasn't"),
+            ("'2'", "5", "which a token holds"),
+        ] {
+            let shown = slot.replace('\'', "\"");
+            let note = format!(
+                "the dump found /k opening its key slot {shown}, {why} (a damaged dump): no keyslot of it is added"
+            );
+            check(
+                version,
+                &format!("{{'key_file': '/k', 'slot': {slot}}}"),
+                Err(note),
+            );
+        }
+        for k in ["/dev/sdb", "/k:LABEL=x", "k", "/etc//k", ""] {
+            let note = format!(
+                "the dump found \"{k}\" opening it, which isn't a file the restore brings back (an absolute path in the restored tree, written plainly): no keyslot of it is added"
+            );
+            check("'1'", &format!("{{'key_file': '{k}'}}"), Err(note));
+        }
+        for e in ["{'slot': 1}", "{'key_file': 7}", "null"] {
+            let note = "an entry of the dump's key_files for it names no key file (a damaged dump): left out";
+            check("'1'", e, Err(note.to_string()));
+        }
+    }
+
+    #[test]
+    fn one_recorded_key_file_for_each_slot() {
+        // autorewritten
+        // Each file as "PATH SLOT"; which are left, and "OUT STAYS" for each
+        // left out for having the key of another.
+        for (list, prefer, left, same) in [
+            ("/a 1, /c 2", None, "/a 1, /c 2", &[][..]),
+            ("/a 1, /c 2", Some("/c"), "/a 1, /c 2", &[]),
+            ("/a 1, /b 1, /c 2", None, "/a 1, /c 2", &["/b /a"]),
+            ("/a 1, /b 1, /c 2", Some("/a"), "/a 1, /c 2", &["/b /a"]),
+            ("/a 1, /b 1, /c 2", Some("/c"), "/a 1, /c 2", &["/b /a"]),
+            ("/a 1, /d 1, /b 1", None, "/a 1", &["/d /a", "/b /a"]),
+            // The preferred one takes the other's place.
+            ("/a 1, /c 2, /b 1", Some("/b"), "/b 1, /c 2", &["/a /b"]),
+            ("/c 2, /a 1, /b 1", Some("/b"), "/c 2, /b 1", &["/a /b"]),
+            // Slots that aren't known may be two.
+            ("/a null, /b null", None, "/a ?, /b ?", &[]),
+            // A file's first entry counts, and nothing is said.
+            ("/a 1, /a 3, /c 2", None, "/a 1, /c 2", &[]),
+        ] {
+            let entry = |e: &str| {
+                let (k, slot) = e.split_once(' ').unwrap();
+                format!("{{'key_file': '{k}', 'slot': {slot}}}")
+            };
+            let entries: Vec<String> = list.split(", ").map(entry).collect();
+            let content = format!("'version': '2', 'key_files': [{}]", entries.join(", "));
+            let (files, notes) = recorded(&dump(&content, &[]), prefer);
+            assert_eq!(
+                files.join(", "),
+                format!("{left} ?").replace(", ", " ?, "),
+                "{list} {prefer:?}"
+            );
+            let same = same.iter().map(|same| {
+                let (out, stays) = same.split_once(' ').unwrap();
+                format!("the dump found {out} opening key slot 1, the same key as {stays}: it gets no slot of its own")
+            });
+            assert_eq!(notes, same.collect::<Vec<_>>(), "{list} {prefer:?}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_no_list() {
+        // autorewritten
+        let damaged = "the dump's key_files for it isn't a list (a damaged dump): no key file's slot is added";
+        let unnamed =
+            "an entry of the dump's key_files for it names no key file (a damaged dump): left out";
+        for (field, any, notes) in [
+            ("'x': 0", false, &[][..]),
+            ("'key_files': []", false, &[]),
+            ("'key_files': null", false, &[damaged]),
+            ("'key_files': {'key_file': '/k'}", false, &[damaged]),
+            ("'key_files': [{'key_file': '/k', 'slot': 0}]", true, &[]),
+            // Whether any is recorded doesn't ask what's wrong with it.
+            ("'key_files': [{'slot': 0}]", true, &[unnamed]),
+        ] {
+            let v = dump(field, &[]);
+            assert_eq!(recorded(&v, None).1, notes, "{field}");
+            assert_eq!(on(&v, |b| b.has_recorded_key_files("dm-0")), any, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_container_that_the_dump_knows_nothing_of() {
+        // autorewritten
+        let known = dump("'key_files': [{'key_file': '/k', 'slot': 0}]", &[]);
+        let mut unread = known.clone();
+        *unread.at_mut(&ON_VDA2).unwrap() = Value::Null;
+        for (what, v, name) in [
+            ("not in the dump", &known, "dm-1"),
+            ("its content is null", &unread, "dm-0"),
+        ] {
+            on(v, |b| {
+                let (files, notes) = b.recorded_key_files(name, "root", None);
+                assert!(files.is_empty() && notes.is_empty(), "{what}: {notes:?}");
+                assert!(!b.has_recorded_key_files(name), "{what}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_recorded_slots_cost() {
+        // autorewritten
+        let cost = |content: &str, slot, iterations| {
+            let r = Recorded {
+                path: "/k".into(),
+                slot,
+                iterations,
+            };
+            on(&dump(content, &[]), |b| b.recorded_cost("dm-0", &r)).join(" ")
+        };
+        let luks1 = "'version': '1', 'keyslots': [{'id': '1', 'kdf': 'argon2i'}]";
+        let forced = "--pbkdf-force-iterations=5000";
+        assert_eq!(cost(luks1, Some(1), Some(5000)), forced, "LUKS1");
+        assert_eq!(cost(luks1, Some(1), None), "", "LUKS1, not recorded");
+        assert_eq!(cost(luks1, None, Some(5000)), "", "LUKS1, slot not known");
+
+        // LUKS2's from its keyslot alone, numbers as text or not; an entry
+        // that is no keyslot is passed over.
+        for (keyslot, want) in [
+            (
+                "'kdf': 'pbkdf2', 'kdf_hash': 'sha3-256', 'kdf_iterations': '2000', 'kdf_memory': 1, 'kdf_time': 3",
+                "--pbkdf=pbkdf2 --hash=sha3-256 --pbkdf-force-iterations=2000",
+            ),
+            (
+                "'kdf': 'argon2id', 'kdf_memory': 65536, 'kdf_cpus': 4, 'kdf_time': 6, 'kdf_iterations': 9, 'kdf_hash': 'sha256'",
+                "--pbkdf=argon2id --pbkdf-memory=65536 --pbkdf-parallel=4 --pbkdf-force-iterations=6",
+            ),
+            (
+                "'kdf': 'argon2i', 'kdf_memory': 0, 'kdf_cpus': 0, 'kdf_time': 1",
+                "--pbkdf=argon2i --pbkdf-force-iterations=1",
+            ),
+            (
+                "'kdf': 'pbkdf2', 'kdf_hash': '', 'kdf_iterations': 0",
+                "--pbkdf=pbkdf2",
+            ),
+            ("'kdf': 'pbkdf2', 'kdf_hash': 'sha256 -q'", "--pbkdf=pbkdf2"),
+            ("'kdf': 'scrypt', 'kdf_time': 6", ""),
+            ("'kdf': 'argon2d', 'kdf_time': 6", ""),
+            ("'kdf_time': 6", ""),
+        ] {
+            let content = format!(
+                "'version': '2', 'keyslots': [7, {{'id': '0', 'kdf': 'argon2id'}}, {{'id': '1', {keyslot}}}]"
+            );
+            assert_eq!(cost(&content, Some(1), Some(5000)), want, "{keyslot}");
+            assert_eq!(cost(&content, None, None), "", "slot not known: {keyslot}");
+            let none = cost(&content, Some(2), Some(5000));
+            assert_eq!(none, "", "no such keyslot: {keyslot}");
+        }
+    }
+
+    /// crypttab's key file goes back in its slot at its cost, where the
+    /// record holds; the slot is said only where nothing else says it.
+    #[test]
+    fn crypttabs_key_file_as_the_dump_found_it() {
+        // autorewritten
+        const ONE: &str = "'version': '1', 'keyslots_active': 1";
+        const HELD: &str =
+            "'version': '1', 'tokens': [{'type': 'luks2-keyring', 'keyslots': ['1']}]";
+        const LUKS2: &str = "'version': '2', 'digest_hashes': ['sha256'], 'keyslots': [
+            {'id': '0', 'kdf': 'pbkdf2', 'kdf_iterations': 1000},
+            {'id': '1', 'kdf': 'argon2id', 'kdf_memory': 65536, 'kdf_cpus': 4, 'kdf_time': 6},
+            {'id': '2', 'kdf': 'argon2id', 'kdf_memory': 65536},
+            {'id': '31', 'kdf': 'pbkdf2', 'kdf_iterations': 3000, 'kdf_hash': 'sha512'}]";
+        let forced = "--pbkdf-force-iterations=2000";
+        let least = "--pbkdf-force-iterations=1000";
+        let most = "--pbkdf-force-iterations=4294967295";
+        let argon2 = "--pbkdf=argon2id --pbkdf-memory=65536 --pbkdf-parallel=4 --pbkdf-force-iterations=6 --hash=sha256";
+        let pbkdf2 = "--pbkdf=pbkdf2 --pbkdf-force-iterations=3000 --hash=sha512";
+        // The record's slot and iterations, PIN and GIVEN.
+        for (content, slot, iterations, pin, given, want) in [
+            (TWO, "1", "2000", None, false, Some((Some(1), forced))),
+            (TWO, "7", "2000", None, false, Some((Some(7), forced))),
+            (TWO, "8", "2000", None, false, None),
+            (TWO, "'1'", "2000", None, false, None),
+            (TWO, "null", "2000", None, false, None),
+            (TWO, "1", "null", None, false, None),
+            (TWO, "1", "'2000'", None, false, None),
+            (TWO, "1", "999", None, false, None),
+            (TWO, "1", "1000", None, false, Some((Some(1), least))),
+            (TWO, "1", "4294967295", None, false, Some((Some(1), most))),
+            (TWO, "1", "4294967296", None, false, None),
+            (HELD, "1", "2000", None, false, None),
+            (HELD, "0", "2000", None, false, Some((Some(0), forced))),
+            // crypttab's key-slot= says it, or another.
+            (TWO, "1", "2000", Some(1), false, Some((None, forced))),
+            (TWO, "1", "2000", Some(0), false, None),
+            // --key-file's key has the one slot there was, or may have been.
+            (TWO, "1", "2000", None, true, Some((Some(1), forced))),
+            (ONE, "1", "2000", None, true, Some((None, forced))),
+            (HELD, "0", "2000", None, true, Some((None, forced))),
+            (ONE, "1", "2000", None, false, Some((Some(1), forced))),
+            // LUKS2's cost is its keyslot's, never the record's.
+            (LUKS2, "1", "2000", None, false, Some((Some(1), argon2))),
+            (LUKS2, "31", "null", None, true, Some((Some(31), pbkdf2))),
+            (LUKS2, "2", "2000", None, false, None),
+            (LUKS2, "3", "2000", None, false, None),
+            (LUKS2, "32", "2000", None, false, None),
+        ] {
+            let record =
+                format!("{{'key_file': '/k', 'slot': {slot}, 'iterations': {iterations}}}");
+            let v = dump(&format!("{content}, 'crypttab_key_file': {record}"), &[]);
+            let got = on(&v, |b| b.tabbed_key("dm-0", "/k", pin, given));
+            let got = got.map(|(slot, cost)| (slot, cost.join(" ")));
+            let want = want.map(|(slot, cost)| (slot, cost.to_string()));
+            assert_eq!(got, want, "{content} {record} {pin:?} {given}");
+            let other = on(&v, |b| b.tabbed_key("dm-0", "/other", pin, given));
+            assert_eq!(other, None, "another file: {content} {record}");
+        }
+    }
+
+    #[test]
+    fn the_slot_of_the_key_file_a_line_names() {
+        // autorewritten
+        let content = |k: &str, more: &str| {
+            format!(
+                "'version': '1', 'crypttab_key_file': {{'key_file': '{k}', 'slot': 1, 'iterations': 2000{more}}}"
+            )
+        };
+        let line = |k: &str| format!("[{{'name': 'root', 'device': 'UUID=#', 'key_file': '{k}'}}]");
+        let entries = |k: &str| format!("{{'entries': {}}}", line(k));
+        // By crypttab's line and by dmcrypt's: (dmcrypt_key, crypttab_key).
+        let found = |v: &Value, pin| {
+            on(v, |b| {
+                let by_dmcrypt = b.dmcrypt_key("dm-0", "root", None);
+                // The line is found by the UUID as well.
+                let by_uuid = b.dmcrypt_key("dm-0", "x", Some(UUID));
+                assert_eq!(by_uuid, by_dmcrypt, "dmcrypt's by the UUID");
+                let by_crypttab = b.crypttab_key("dm-0", "root", None, pin);
+                let by_uuid = b.crypttab_key("dm-0", "x", Some(UUID), pin);
+                assert_eq!(by_uuid, by_crypttab, "crypttab's by the UUID");
+                (by_dmcrypt, by_crypttab)
+            })
+        };
+        for (more, other) in [
+            ("", None),
+            (", 'other_iterations': 999", None),
+            (", 'other_iterations': 1000", Some(1000)),
+            (", 'other_iterations': 4294967295", Some(4_294_967_295)),
+            (", 'other_iterations': 4294967296", None),
+            (", 'other_iterations': '3000'", None),
+        ] {
+            let slot = Some((1, other));
+            let v = dump(&content("/k", more), &[("storage/crypttab", &line("/k"))]);
+            assert_eq!(found(&v, None), (None, slot), "crypttab's {more}");
+            let v = dump(&content("/k", more), &[("storage/dmcrypt", &entries("/k"))]);
+            assert_eq!(found(&v, None), (slot, slot), "dmcrypt's {more}");
+        }
+
+        let tab = |k: &str, line: &str| dump(&content(k, ""), &[("storage/crypttab", line)]);
+        for (pin, want) in [(1, Some((1, None))), (0, None)] {
+            let (_, by_crypttab) = found(&tab("/k", &line("/k")), Some(pin));
+            assert_eq!(by_crypttab, want, "key-slot={pin}");
+        }
+        for (what, v) in [
+            ("no line", tab("/k", "[]")),
+            ("another file", tab("/k", &line("/other"))),
+            ("not in the backup", tab("/dev/sdb", &line("/dev/sdb"))),
+            (
+                "a key in the keyring",
+                tab(
+                    "/k",
+                    "[{'name': 'root', 'device': 'UUID=#', 'key_file': '/k', 'options': ['keyscript=decrypt_keyctl']}]",
+                ),
+            ),
+        ] {
+            assert_eq!(found(&v, None), (None, None), "{what}");
+        }
+        let v = dump(
+            &content("/dev/sdb", ""),
+            &[("storage/dmcrypt", &entries("/dev/sdb"))],
+        );
+        assert_eq!(found(&v, None), (None, None), "dmcrypt, not in the backup");
+    }
+
+    // The passphrase's cost.
+
+    /// The ids of the content C's keyslots.
+    fn ids(c: &Value) -> String {
+        let slots = c.arr_at(&["keyslots"]).iter();
+        let ids: Vec<String> = slots
+            .map(|k| k.get("id").map_or("-".into(), Value::compact))
+            .collect();
+        ids.join(" ").replace('"', "")
+    }
+
+    #[test]
+    fn key_files_slots_dont_lend_the_passphrase_their_cost() {
+        // autorewritten
+        // The slots: of `key_files`, of tokens, TAB, DMCRYPT; what is left.
+        for (files, held, tab, dmcrypt, left) in [
+            ("", "", None, None, "0 1 0x2 -"),
+            ("0", "", None, None, "1 0x2 -"),
+            ("0 2", "", None, None, "1 -"),
+            ("", "", Some(0), None, "1 0x2 -"),
+            ("", "", None, Some(2), "0 1 -"),
+            ("1", "", Some(0), None, "0x2 -"),
+            ("5", "", None, None, "0 1 0x2 -"),
+            // None but a token's would be left, or one of no number: all are.
+            ("0", "1 2", None, None, "0 1 0x2 -"),
+            ("0 1 2", "", None, None, "0 1 0x2 -"),
+            ("1 2", "", Some(0), None, "0 1 0x2 -"),
+            ("1", "", None, Some(0), "0x2 -"),
+            // With dmcrypt's: `key_files`' stay then.
+            ("1 2", "", None, Some(0), "1 0x2 -"),
+            ("0 1 2", "", None, Some(1), "0 0x2 -"),
+            ("2", "", Some(0), Some(1), "0x2 -"),
+            ("1", "2", None, Some(0), "1 0x2 -"),
+            ("", "1 2", None, Some(0), "0 1 0x2 -"),
+        ] {
+            let files = files.split_whitespace();
+            let files: Vec<String> = files
+                .map(|n| format!("{{'key_file': '/k{n}', 'slot': {n}}}"))
+                .collect();
+            let held: Vec<String> = held.split_whitespace().map(|n| format!("'{n}'")).collect();
+            let v = dump(
+                &format!(
+                    "'version': '2', 'keyslots': [{{'id': '0'}}, {{'id': 1}}, {{'id': '0x2'}}, {{}}],
+                    'tokens': [{{'type': 'luks2-keyring', 'keyslots': [{}]}}], 'key_files': [{}]",
+                    held.join(", "),
+                    files.join(", ")
+                ),
+                &[],
+            );
+            on(&v, |b| {
+                let c = b.luks_content("dm-0").unwrap();
+                let mut view = b.passphrase_cost_view("dm-0", c, tab, dmcrypt);
+                let case = format!("{files:?} {held:?} {tab:?} {dmcrypt:?}");
+                assert_eq!(ids(&view), left, "{case}");
+                view.put("keyslots", c.get("keyslots").unwrap().clone());
+                assert_eq!(&view, c, "the rest stays: {case}");
+            });
+        }
+        // LUKS1's record has no keyslots.
+        let v = dump("'version': '1', 'keyslots_active': 2", &[]);
+        on(&v, |b| {
+            let c = b.luks_content("dm-0").unwrap();
+            let view = b.passphrase_cost_view("dm-0", c, Some(0), Some(1));
+            assert_eq!(&view, c, "LUKS1");
+        });
+    }
+
+    #[test]
+    fn the_passphrases_slot_after_crypttabs_key_file() {
+        // autorewritten
+        // The keyslots, 0 on, each "KDF ITERATIONS" and its key's bits if not
+        // 512; which are left past the key file's, 0, without GRUB and with
+        // it ("": no view).
+        for (slots, without, with) in [
+            ("pbkdf2 5000000", "", ""),
+            ("pbkdf2 5000000, pbkdf2 1500000", "1", "1"),
+            ("pbkdf2 5000000, argon2id 1000 '512'", "1", "1"),
+            // Too cheap for a passphrase; with GRUB, better than none.
+            ("pbkdf2 5000000, pbkdf2 1000, pbkdf2 1500000", "2", "2"),
+            ("pbkdf2 5000000, pbkdf2 99999", "", "1"),
+            ("pbkdf2 5000000, pbkdf2 '99999'", "", "1"),
+            ("pbkdf2 5000000, pbkdf2 100000", "1", "1"),
+            ("argon2id 9, pbkdf2 99999", "", "1"),
+            ("pbkdf2 5000000, pbkdf2 null", "1", "1"),
+            // Not where the key file's is cheaper still, but for GRUB.
+            ("pbkdf2 1000, pbkdf2 1001, pbkdf2 100000", "1 2", "2"),
+            ("pbkdf2 1000, pbkdf2 1000", "", "1"),
+            // Not of the volume key.
+            ("pbkdf2 5000000, pbkdf2 1500000 256, argon2i 4", "2", "2"),
+            ("pbkdf2 5000000, pbkdf2 1500000 1024, argon2i 4", "2", "2"),
+            ("pbkdf2 5000000, pbkdf2 1500000 256", "", ""),
+            ("pbkdf2 5000000, pbkdf2 1500000 null", "", ""),
+            ("pbkdf2 5000000 null, pbkdf2 1500000 null", "1", "1"),
+            ("pbkdf2 5000000, pbkdf2 1000, pbkdf2 1500000 256", "", "1"),
+        ] {
+            let keyslot = |(id, slot): (usize, &str)| {
+                let mut words = slot.split(' ');
+                let (kdf, iterations) = (words.next().unwrap(), words.next().unwrap());
+                let bits = words.next().unwrap_or("512");
+                format!(
+                    "{{'id': '{id}', 'kdf': '{kdf}', 'kdf_iterations': {iterations}, 'key_bits': {bits}}}"
+                )
+            };
+            let keyslots: Vec<String> = slots.split(", ").enumerate().map(keyslot).collect();
+            let view = json(&format!("{{'keyslots': [{}]}}", keyslots.join(", ")));
+            for (grub, want) in [(false, without), (true, with)] {
+                let past = |n| Builder::past_key_file(&view, n, grub).map(|v| ids(&v));
+                assert_eq!(past(0).unwrap_or_default(), want, "{slots}, GRUB {grub}");
+                // The passphrase's cost isn't read from 1.
+                assert_eq!(past(1), None, "{slots}, GRUB {grub}, past 1");
+            }
+        }
+        // A token's: never the passphrase's, nor what its cost is read from.
+        let held = json(
+            "{'keyslots': [{'id': '0'}, {'id': '1'}, {'id': '2'}],
+            'tokens': [{'type': 'systemd-tpm2', 'keyslots': ['0']}]}",
+        );
+        let past = |n| Builder::past_key_file(&held, n, true).map(|v| ids(&v));
+        assert_eq!(past(0), None, "a token's is first");
+        assert_eq!(past(1).as_deref(), Some("0 2"), "after a token's");
+        let held =
+            json("{'keyslots': [{'id': '0'}, {'id': '1'}], 'tokens': [{'keyslots': ['1']}]}");
+        let past = Builder::past_key_file(&held, 0, true);
+        assert_eq!(past, None, "only a token's after it");
+        let past = Builder::past_key_file(&json("{}"), 0, true);
+        assert_eq!(past, None, "no keyslots");
+    }
+
+    // The key file that crypttab doesn't name.
+
+    /// `boot.initramfs` with mkinitcpio's encrypt hook, the file there or not.
+    fn mkinitcpio(present: bool) -> String {
+        format!(
+            "{{'generator': 'mkinitcpio', 'encrypt_key':
+            {{'file': '{HOOK}', 'present': {present}, 'cryptdevice': ['UUID=#:root']}}}}"
+        )
+    }
+
+    /// The same with dracut's `install_items`, and what OPENS says.
+    fn dracut(opens: &str) -> String {
+        format!(
+            "{{'generator': 'dracut', 'dracut_key':
+            {{'file': '{HOOK}', 'present': true, 'luks_uuid': ['#'], 'opens': {opens}}}}}"
+        )
+    }
+
+    /// What the plan does with a root in LUKS with this HEADER and the recorded
+    /// key FILES, on a system (its ID, and `boot.initramfs`):
+    /// `untabbed_key`'s answer in short, and `recorded_key_notes`' notes.
+    /// "why" stands for `encrypt_hook_key`'s own words.
+    fn untabbed(
+        (os, initramfs): &(&str, String),
+        header: &str,
+        files: &[&str],
+    ) -> (String, Vec<String>) {
+        // autorewritten
+        let files = files.join(", ");
+        let content = format!("{header}, 'key_files': [{files}]");
+        let mut v = dump(&content, &[("boot/initramfs", initramfs)]);
+        v.put("os", json(&format!("{{'id': '{os}'}}")));
+        on(&v, |b| {
+            let why = match b.encrypt_hook_key("dm-0", "root") {
+                Some(HookKey::Note(why) | HookKey::Refused(_, why)) => why,
+                _ => String::new(),
+            };
+            let short = |note: String| if note == why { "why".to_string() } else { note };
+            let (answer, added) = match b.untabbed_key("dm-0", "root") {
+                None => ("none".to_string(), None),
+                Some(Untabbed::Note(note)) => (short(note), None),
+                Some(Untabbed::Add(u)) => {
+                    let by = if u.hook { "hook" } else { "record" };
+                    let recorded = if u.recorded { "" } else { ", not recorded" };
+                    (
+                        format!("{by}: {}{}{recorded}", u.path, u.add_options()),
+                        Some(u.path),
+                    )
+                }
+            };
+            let notes = b.recorded_key_notes("dm-0", "root", added.as_deref());
+            (answer, notes.into_iter().map(short).collect())
+        })
+    }
+
+    const A1: &str = "{'key_file': '/a', 'slot': 1, 'iterations': 2000}";
+    const B2: &str = "{'key_file': '/b', 'slot': 2}";
+    const C: &str = "{'key_file': '/c'}";
+    const HOOK3: &str = "{'key_file': '/hook', 'slot': 3, 'iterations': 4000}";
+    const HOOK1: &str = "{'key_file': '/hook', 'slot': 1}";
+
+    #[test]
+    fn the_key_file_that_gets_its_slot_back() {
+        // autorewritten
+        const A: &str = "record: /a --key-slot=1 --pbkdf-force-iterations=2000";
+        const B: &str = "record: /b --key-slot=2";
+        const BY_HOOK: &str = "hook: /hook --key-slot=3 --pbkdf-force-iterations=4000";
+        const BY_RECORD: &str = "record: /hook --key-slot=3 --pbkdf-force-iterations=4000";
+        const UNRECORDED: &str = "hook: /hook, not recorded";
+        let none = ("arch", "{}".to_string());
+        let hook = ("arch", mkinitcpio(true));
+        let absent = ("arch", mkinitcpio(false));
+        let opens = ("mocaccinoos", dracut("{'#': true}"));
+        let shut = ("mocaccinoos", dracut("{'#': false}"));
+        let unsure = ("mocaccinoos", dracut("{'#': null}"));
+        let untried = ("mocaccinoos", dracut("{}"));
+        // `encrypt_hook_key` leaves dracut's file alone there.
+        let other = ("arch", dracut("{'#': false}"));
+        // The notes: "why", the generator whose file isn't recorded, or the
+        // file to add by hand.
+        for (system, files, want, notes) in [
+            (&none, &[][..], "none", &[][..]),
+            (&none, &[A1], A, &[]),
+            (&none, &[B2, A1, HOOK3], B, &["/a", "/hook"]),
+            (&none, &[C], "record: /c", &[]),
+            // The initramfs's file, recorded or with no record at all.
+            (&hook, &[], UNRECORDED, &[]),
+            (&hook, &[HOOK3], BY_HOOK, &[]),
+            (&hook, &[A1, HOOK3], BY_HOOK, &["/a"]),
+            (&opens, &[], UNRECORDED, &[]),
+            (&opens, &[A1, HOOK3], BY_HOOK, &["/a"]),
+            // The record hasn't it: the record's first.
+            (&hook, &[A1], A, &["mkinitcpio"]),
+            (&opens, &[A1, B2], A, &["/b", "dracut"]),
+            // It is only noted: dracut's goes first still.
+            (&absent, &[], "why", &[]),
+            (&absent, &[A1, HOOK3], A, &["/hook"]),
+            (&untried, &[], "why", &[]),
+            (&untried, &[A1, HOOK3], BY_RECORD, &["/a"]),
+            (&untried, &[A1], A, &[]),
+            (&other, &[A1, HOOK3], BY_RECORD, &["/a"]),
+            (&other, &[], "none", &[]),
+            // The dump's test of dracut's said no, or wasn't sure.
+            (&shut, &[], "why", &[]),
+            (&shut, &[HOOK3], "why", &[]),
+            (&shut, &[HOOK3, A1, B2], A, &["why", "/b"]),
+            (&unsure, &[HOOK3], "why", &[]),
+            (&unsure, &[HOOK3, A1], A, &["why"]),
+        ] {
+            let unfound = |named: &str| {
+                format!(
+                    "root: {named}, but it isn't among the key files the dump found opening it: no keyslot of it is added"
+                )
+            };
+            let in_full = |note: &&str| match *note {
+                "why" => "why".to_string(),
+                "mkinitcpio" => unfound("mkinitcpio's encrypt hook names /hook (FILES=)"),
+                "dracut" => unfound("dracut's install_items carries /hook"),
+                k => format!(
+                    "root: the dump found {k} opening it too, and load gives one key file per container its slot back: add it by hand if it's wanted (cryptsetup luksAddKey DEVICE {k})"
+                ),
+            };
+            let notes: Vec<String> = notes.iter().map(in_full).collect();
+            assert_eq!(
+                untabbed(system, TWO, files),
+                (want.to_string(), notes),
+                "{system:?} {files:?}"
+            );
+        }
+    }
+
+    /// The notes on the entries left out come first; and of two files with
+    /// one key, the initramfs's stays only where it gets a keyslot.
+    #[test]
+    fn the_plans_notes_on_a_damaged_record() {
+        // autorewritten
+        let same = |out: &str, stays: &str| {
+            format!(
+                "root: the dump found {out} opening key slot 1, the same key as {stays}: it gets no slot of its own"
+            )
+        };
+        let unnamed = "root: an entry of the dump's key_files for it names no key file (a damaged dump): left out";
+        let a = "record: /a --key-slot=1 --pbkdf-force-iterations=2000";
+        let hook = ("arch", mkinitcpio(true));
+        let shut = ("mocaccinoos", dracut("{'#': false}"));
+        for (system, files, want, notes) in [
+            (
+                &hook,
+                [A1, HOOK1],
+                "hook: /hook --key-slot=1",
+                vec![same("/a", "/hook")],
+            ),
+            (
+                &shut,
+                [A1, HOOK1],
+                a,
+                vec![same("/hook", "/a"), "why".into()],
+            ),
+            (&shut, [A1, "{}"], a, vec![unnamed.into(), "why".into()]),
+        ] {
+            assert_eq!(
+                untabbed(system, TWO, &files),
+                (want.to_string(), notes),
+                "{system:?} {files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_slot_for_a_recorded_key_file_without_a_passphrases_beside_it() {
+        // autorewritten
+        let active = |n: &str| format!("'version': '1', 'keyslots_active': {n}");
+        // Its passphrase's keyslot is one that a token marks.
+        let marked = "'version': '2', 'keyslots': [{'id': '0'}, {'id': '1'}],
+            'tokens': [{'type': 'luks2-keyring', 'keyslots': ['0']}]";
+        for (header, had) in [
+            (active("0"), "0 keyslots"),
+            (active("1"), "1 keyslot"),
+            (active("null"), "no record of the keyslots"),
+            (marked.to_string(), "1 keyslot"),
+        ] {
+            let want = format!(
+                "root: the dump found /a opening it, but the source's LUKS header had {had} no token holds, so no passphrase's slot was beside the key file's: no keyslot of it is added, and the container gets the new passphrase alone, one keyslot as the source had"
+            );
+            let got = untabbed(&("arch", "{}".to_string()), &header, &[A1, B2]);
+            assert_eq!(got, (want, vec![]), "{header}");
+        }
+        // dracut's own test stands in for the count.
+        let opens = ("mocaccinoos", dracut("{'#': true}"));
+        let (got, _) = untabbed(&opens, &active("1"), &[HOOK3]);
+        assert!(got.starts_with("hook: "), "dracut's: {got}");
+    }
+
+    // The note on lost keyslots.
+
+    /// The container on dm-0, opened again by one passphrase.
+    fn made() -> MadeAnew {
+        // autorewritten
+        MadeAnew {
+            name: "dm-0".into(),
+            open_as: "root".into(),
+            called: "vda2".into(),
+            passphrase: Some("the new passphrase"),
+            grub: false,
+            link_said: false,
+            tabbed: false,
             slot: None,
-            cost: vec![],
-            ..k
+        }
+    }
+
+    /// `lost_keyslot_notes`' notes on ANEW, the boot stage adding FILE to
+    /// dm-0.
+    fn lost(v: &Value, anew: Vec<MadeAnew>, file: Option<&str>) -> Vec<Note> {
+        // autorewritten
+        on(v, |b| {
+            b.luks_anew = anew;
+            b.key_files_added = file
+                .map(|k| ("dm-0".into(), k.into()))
+                .into_iter()
+                .collect();
+            b.lost_keyslot_notes();
+            assert!(b.luks_anew.is_empty(), "each is done once");
+            let texts: Vec<&str> = b.note_codes.iter().map(|n| n.text.as_str()).collect();
+            assert_eq!(b.notes, texts, "the notes and their codes");
+            std::mem::take(&mut b.note_codes)
+        })
+    }
+
+    /// A content with N keyslots that a passphrase or key file opens.
+    fn keyslots(version: &str, n: u64) -> String {
+        if version == "1" {
+            return format!("'version': '1', 'keyslots_active': {n}");
+        }
+        let slots: Vec<String> = (0..n).map(|id| format!("{{'id': '{id}'}}")).collect();
+        format!("'version': '2', 'keyslots': [{}]", slots.join(", "))
+    }
+
+    #[test]
+    fn what_the_note_on_lost_keyslots_says() {
+        // autorewritten
+        const KEEP: &str =
+            ". A backup whose dump used --keep-luks-header vda2 brings them all back";
+        const OPAL: &str = ", 'config_requirements': {'mandatory': ['opal']}";
+        const FUTURE: &str = ", 'config_requirements': {'mandatory': ['future']}";
+        let check = |content: &str,
+                     anew: MadeAnew,
+                     file,
+                     come: &str,
+                     back: u64,
+                     pbkdf: &str,
+                     keep: &str| {
+            let text = format!(
+                "root: the source's LUKS header had 3 keyslots a passphrase or key file opens, and {come}: any other passphrase or key file that opened it on the source won't open it on the restored system until you add it there again (cryptsetup luksAddKey {pbkdf}/dev/disk/by-uuid/{UUID}). A keyslot that doesn't come back may also have held the same passphrase as another: the dump can't tell{keep}"
+            );
+            let want = Note::new(NoteCode::LuksKeyslotsLost, text);
+            let want = want
+                .with("dev", "vda2")
+                .with("keyslots", 3_u64)
+                .with("back", back);
+            let notes = lost(&dump(content, &[]), vec![anew], file);
+            assert_eq!(
+                notes.iter().map(Note::to_json).collect::<Vec<_>>(),
+                [want.to_json()],
+                "{come}, {content}"
+            );
         };
-        assert_eq!(none.add_options(), "");
+        let given = Some("--key-file's key");
+        for (passphrase, file, come, back) in [
+            (given, None, "only 1 comes back (--key-file's key)", 1),
+            (
+                None,
+                Some("/k"),
+                "at most 1 comes back (the key file /k)",
+                1,
+            ),
+            (
+                given,
+                Some("/k"),
+                "at most 2 come back (--key-file's key and the key file /k)",
+                2,
+            ),
+        ] {
+            let anew = MadeAnew {
+                passphrase,
+                ..made()
+            };
+            check(&keyslots("2", 3), anew, file, come, back, "", KEEP);
+        }
+        for (version, more, grub, pbkdf, keep) in [
+            // GRUB opens PBKDF2, all that LUKS1 has.
+            ("2", "", true, "--pbkdf=pbkdf2 ", KEEP),
+            ("1", "", true, "", ""),
+            // No header is kept that load refuses, nor LUKS1's.
+            ("1", "", false, "", ""),
+            ("2", OPAL, false, "", ""),
+            ("2", FUTURE, false, "", KEEP),
+        ] {
+            let content = format!("{}{more}", keyslots(version, 3));
+            let anew = MadeAnew { grub, ..made() };
+            check(
+                &content,
+                anew,
+                None,
+                "only 1 comes back (the new passphrase)",
+                1,
+                pbkdf,
+                keep,
+            );
+        }
+        // A UUID that isn't one goes into no command.
+        for uuid in ["'$(x)'", "null"] {
+            let mut v = dump(&keyslots("1", 2), &[]);
+            v.at_mut(&ON_VDA2).unwrap().put("uuid", json(uuid));
+            let notes = lost(&v, vec![made()], None);
+            assert!(
+                notes[0].text.contains("(cryptsetup luksAddKey DEVICE)"),
+                "{uuid}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyslots_that_a_passphrase_or_key_file_opens() {
+        // autorewritten
+        let luks2 = |tokens: &str| {
+            format!(
+                "'version': '2', 'keyslots': [{{'id': '0'}}, {{'id': 1}}, {{'id': '2'}}, {{'id': '3'}}], 'tokens': [{tokens}]"
+            )
+        };
+        for (content, had) in [
+            ("'version': '1', 'keyslots_active': 3".to_string(), Some(3)),
+            ("'version': '1', 'keyslots_active': '3'".to_string(), Some(3)),
+            ("'version': '1'".to_string(), None),
+            ("'version': '2'".to_string(), None),
+            // No version is LUKS2's.
+            ("'keyslots_active': 3".to_string(), None),
+            (luks2(""), Some(4)),
+            (luks2("{'type': 'systemd-tpm2', 'keyslots': ['1']}"), Some(3)),
+            (luks2("{'type': 'clevis', 'keyslots': [0, 'x', '2']}"), Some(2)),
+            (luks2("{'keyslots': ['1']}"), Some(3)),
+            (luks2("{'type': 'systemd-tpm2', 'keyslots': ['1']}, {'type': 'clevis', 'keyslots': ['2']}"), Some(2)),
+            // These mark a passphrase's.
+            (luks2("{'type': 'usec-full-crypt', 'keyslots': ['1']}"), Some(4)),
+            (luks2("{'type': 'luks2-keyring', 'keyslots': ['1']}"), Some(4)),
+            (luks2("{'type': 'luks2-keyring', 'keyslots': ['1']}, {'type': 'clevis', 'keyslots': ['1']}"), Some(3)),
+            // Whose keyslots aren't known.
+            (luks2("{'type': 'clevis'}"), None),
+            (luks2("{'type': 'luks2-keyring'}"), None),
+            (
+                "'keyslots': [{'id': '0', 'type': 'luks2'}, {'id': '1', 'type': 'reencrypt'}, {'id': '2'}, {}]".to_string(),
+                Some(2),
+            ),
+        ] {
+            let notes = lost(&dump(&content, &[]), vec![made()], None);
+            let said = notes.first().map(|n| n.field("keyslots").and_then(Value::as_u64).unwrap());
+            assert_eq!(said, had, "{content}");
+        }
+    }
+
+    /// How many keyslots other notes account for (SAID).  One comes back, so
+    /// the note is there from SAID + 2 keyslots on, and not with fewer.
+    #[test]
+    fn keyslots_that_other_notes_have() {
+        // autorewritten
+        let tabbed = || MadeAnew {
+            tabbed: true,
+            ..made()
+        };
+        let link = || MadeAnew {
+            link_said: true,
+            ..tabbed()
+        };
+        let slot = |n| MadeAnew {
+            slot: Some(n),
+            ..made()
+        };
+        let line = |k: &str| format!("[{{'name': 'x', 'device': 'UUID=#', 'key_file': '{k}'}}]");
+        let files = "'key_files': [{'key_file': '/a', 'slot': 1}, {'key_file': '/b', 'slot': 7},
+            {'key_file': '/copy', 'slot': 1}, {'key_file': '/c'}, {'key_file': '/d', 'slot': '2'},
+            {'key_file': '/e', 'slot': 8}, {'key_file': '/f', 'slot': 31}, {'key_file': '/g', 'slot': 32}]";
+        let token =
+            |kind: &str| format!("{files}, 'tokens': [{{'type': '{kind}', 'keyslots': ['8']}}]");
+        let (clevis, keyring) = (token("clevis"), token("luks2-keyring"));
+        let (k, stick) = (line("/k"), line("/dev/sdb"));
+        let (k, stick) = (("storage/crypttab", &*k), ("storage/crypttab", &*stick));
+        let named = ("storage/crypttab", "[{'name': 'root', 'key_file': '/k'}]");
+        let deepin = ("boot/deepin", "{}");
+        for (what, version, content, more, anew, said) in [
+            ("nothing", "1", "'x': 0", &[][..], made(), 0),
+            ("LUKS1's slots", "1", files, &[], made(), 2),
+            ("LUKS2's slots", "2", files, &[], made(), 4),
+            ("but the one back", "1", files, &[], slot(7), 1),
+            ("but a token's", "2", &clevis, &[], made(), 3),
+            ("a passphrase's too", "2", &keyring, &[], made(), 4),
+            ("crypttab's", "1", files, &[], tabbed(), 0),
+            ("behind a link", "1", files, &[], link(), 1),
+            ("deepin's", "1", files, &[deepin, k], tabbed(), 1),
+            ("found by name", "1", files, &[deepin, named], tabbed(), 1),
+            ("deepin's, a link", "1", files, &[deepin, k], link(), 1),
+            ("on a stick", "1", files, &[deepin, stick], tabbed(), 0),
+            ("no line", "1", files, &[deepin], tabbed(), 0),
+            ("not deepin", "1", files, &[k], tabbed(), 0),
+        ] {
+            let noted = |n: &u64| {
+                let content = format!("{}, {content}", keyslots(version, *n));
+                !lost(&dump(&content, more), vec![anew.clone()], None).is_empty()
+            };
+            // The least number of keyslots that gets the note.
+            assert_eq!((0..9).find(noted), Some(said + 2), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_note_for_each_container_that_lost_some() {
+        // autorewritten
+        let mut v = dump(&keyslots("2", 2), &[]);
+        // dm-1, whose keyslots an older dump didn't count.
+        for (list, entry) in [
+            ("disks", "{'name': 'vdb', 'content': {'version': '1'}}"),
+            ("dm_devices", "{'name': 'dm-1', 'slaves': ['vdb']}"),
+        ] {
+            let list = v.at_mut(&["storage", list]).unwrap();
+            list.as_array_mut().unwrap().push(json(entry));
+        }
+        let as_name = |open_as: &str| MadeAnew {
+            open_as: open_as.into(),
+            ..made()
+        };
+        let on_dm = |name: &str| MadeAnew {
+            name: name.into(),
+            ..made()
+        };
+        let closed = MadeAnew {
+            passphrase: None,
+            ..made()
+        };
+        // dm-9 isn't in the dump.
+        let (uncounted, unknown) = (on_dm("dm-1"), on_dm("dm-9"));
+        let anew = vec![as_name("a"), uncounted, unknown, closed, as_name("b")];
+        let notes = lost(&v, anew, None);
+        let names: Vec<&str> = notes.iter().map(|n| &n.text[..2]).collect();
+        assert_eq!(names, ["a:", "b:"]);
+        let notes = lost(&v, vec![made()], Some("/k"));
+        assert!(notes.is_empty(), "both come back");
     }
 }

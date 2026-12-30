@@ -485,6 +485,40 @@ impl Job<'_> {
     }
 }
 
+/// What came of making a name a link.
+enum Linked {
+    /// Whether it's there; if not, that is on the report.
+    Done(bool),
+    /// The file is on the target, and no link to it can be made: this is a
+    /// name of it, and what is wrong with that.
+    Refused(RelPath, Vec<Code>),
+    /// No name of the file is known to be there.
+    Nowhere,
+}
+
+/// NAME in DIR: what it is, and its data if it's a file.
+fn open_as_it_is(dir: &File, name: &[u8]) -> io::Result<(Metadata, Kind, Option<File>)> {
+    // autorewritten
+    let there = sys::open_path(dir, name)?;
+    let m = there.metadata()?;
+    let (major, minor) = sys::device_numbers(m.rdev());
+    let kind = match m.mode() & 0o170_000 {
+        0o100_000 => {
+            let data = sys::open_read(dir, name)?;
+            return Ok((m, Kind::File, Some(data)));
+        }
+        0o120_000 => Kind::Symlink {
+            target: sys::read_symlink(dir, name)?,
+        },
+        0o020_000 => Kind::Char { major, minor },
+        0o060_000 => Kind::Block { major, minor },
+        0o010_000 => Kind::Fifo,
+        0o140_000 => Kind::Socket,
+        _ => return Err(io::Error::other("the first name is of an unknown type")),
+    };
+    Ok((m, kind, None))
+}
+
 impl Job<'_> {
     /// TO is only what the report calls the file.  What the target has of it
     /// is LATER's to say: TO can be another file by now, or one an earlier
@@ -495,27 +529,51 @@ impl Job<'_> {
         holes: Holes,
         fill: &mut Fill<'_>,
     ) -> Result<bool, Stopped> {
-        let file = self.e.file;
-        if self.later.links().is_name(&self.e.path, file) {
+        // autorewritten
+        if self.later.links().is_name(&self.e.path, self.e.file) {
             return Ok(true); // removing it to make room would lose it
         }
-        // One it can't be linked to, and what is wrong with that.
-        let mut from: Option<(RelPath, Vec<Code>)> = None;
+        match self.link_to_any(to)? {
+            Linked::Done(made) => return Ok(made),
+            Linked::Refused(one, faults) => return self.copy(&one, &faults),
+            Linked::Nowhere => {}
+        }
+        // Then another name may be there after all.  Asked before this one is
+        // made, which may be one too many itself.
+        let lacks = self.later.links().lacks_some();
+        if !self.e.has_data {
+            if lacks {
+                let text = format!(
+                    "a hard link to {}, and the set has too many names to remember where that file is",
+                    to.show()
+                );
+                self.incomplete(Code::LinkTarget, text);
+            } else {
+                self.no_target(to)?;
+            }
+            return Ok(false);
+        }
+        let made = self.file(holes, fill)?;
+        if made && lacks {
+            let text = format!(
+                "a hard link to {}, and the set has too many names to remember them all: it may \
+                 be a separate file where it should be one with others",
+                to.show()
+            );
+            self.incomplete(Code::LinkTarget, text);
+        }
+        Ok(made)
+    }
+
+    /// The object as one more name of the first of its file's inodes that
+    /// takes one: there is one a file system, where links couldn't be made
+    /// between them.
+    fn link_to_any(&mut self, to: &RelPath) -> Result<Linked, Stopped> {
+        // autorewritten
+        let mut refused = None;
         let mut n = 0;
-        while let Some(one) = self.later.links().name(file, n).cloned() {
-            let there = self.target.parent(&one).and_then(|(dir, name)| {
-                sys::open_path(&dir, name)?;
-                Ok((dir, name))
-            });
-            let (dir, name) = match there {
-                Ok(p) => p,
-                Err(e) => {
-                    unless_fatal(self.target, &one, "opening it", e)?;
-                    self.later.links_mut().not_there(&one);
-                    continue;
-                }
-            };
-            let e = match self.link(&one, &dir, name)? {
+        while let Some((one, dir)) = self.name_of_nth(n)? {
+            let e = match self.link(&one, &dir)? {
                 Ok(made) => {
                     if made && self.later.links().is_copy(&one) {
                         let text = format!(
@@ -526,52 +584,47 @@ impl Job<'_> {
                         );
                         self.note(Code::SplitLink, text);
                     }
-                    return Ok(made);
+                    return Ok(Linked::Done(made));
                 }
                 Err(e) => e,
             };
             let links = self.later.links_mut();
+            // Now: what isn't linkable is forgotten, and they with it.
             let faults = links.faults(&one).to_vec();
             match e.raw_os_error() {
                 Some(sys::EXDEV) => n += 1,
                 // There are no links on that file system (FAT), or no more
                 // to this inode.
                 Some(sys::EPERM | sys::EMLINK | sys::EOPNOTSUPP) => links.not_linkable(&one),
-                _ => return self.not_made(e),
+                _ => return self.not_made(e).map(Linked::Done),
             }
-            from.get_or_insert((one, faults));
+            refused.get_or_insert(Linked::Refused(one, faults));
         }
-        if let Some((one, faults)) = from {
-            return self.copy(&one, &faults);
+        Ok(refused.unwrap_or(Linked::Nowhere))
+    }
+
+    /// A name of the file's Nth inode on the target, and the directory it's
+    /// in.  A name that isn't there any more is forgotten: then the Nth is
+    /// another inode, or the same by another name.
+    fn name_of_nth(&mut self, n: usize) -> Result<Option<(RelPath, Rc<File>)>, Stopped> {
+        // autorewritten
+        while let Some(one) = self.later.links().name(self.e.file, n).cloned() {
+            let there = self.target.parent(&one).and_then(|(dir, name)| {
+                sys::open_path(&dir, name)?;
+                Ok(dir)
+            });
+            match there {
+                Ok(dir) => return Ok(Some((one, dir))),
+                Err(e) => unless_fatal(self.target, &one, "opening it", e)?,
+            };
+            self.later.links_mut().not_there(&one);
         }
-        // Another name may be there after all.
-        let lacks = self.later.links().lacks_some();
-        if self.e.has_data {
-            let made = self.file(holes, fill)?;
-            if made && lacks {
-                let text = format!(
-                    "a hard link to {}, and the set has too many names to remember them all: it may \
-                     be a separate file where it should be one with others",
-                    to.show()
-                );
-                self.incomplete(Code::LinkTarget, text);
-            }
-            return Ok(made);
-        }
-        if lacks {
-            let text = format!(
-                "a hard link to {}, and the set has too many names to remember where that file is",
-                to.show()
-            );
-            self.incomplete(Code::LinkTarget, text);
-        } else {
-            self.no_target(to)?;
-        }
-        Ok(false)
+        Ok(None)
     }
 
     /// Nothing on the target is the file this is a name of.
     fn no_target(&mut self, to: &RelPath) -> Result<(), Stopped> {
+        // autoreviewed: original kept
         let there = self
             .target
             .parent(to)
@@ -589,19 +642,21 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// The object as another name of TO, which is NAME in DIR.  The inner
-    /// result is as `place`'s.
-    fn link(&mut self, to: &RelPath, dir: &File, name: &[u8]) -> Result<io::Result<bool>, Stopped> {
+    /// The object as another name of TO, which is in DIR.  The inner result
+    /// is as `place`'s.
+    fn link(&mut self, to: &RelPath, dir: &File) -> Result<io::Result<bool>, Stopped> {
+        // autorewritten
         let old = match self.look()? {
             Room::Free => None,
             Room::Old(old) => Some(old),
             Room::Dir | Room::Taken => return Ok(Ok(false)),
         };
-        let call = |at: &File, new: &[u8]| sys::make_link(dir, name, at, new);
-        match self.place(old, &call)? {
-            Ok(true) => {}
-            other => return Ok(other),
+        let (_, name) = to.split().unwrap_or_default();
+        let made = self.place(old, &|at, new| sys::make_link(dir, name, at, new))?;
+        if !matches!(made, Ok(true)) {
+            return Ok(made);
         }
+        // The owner, mode and times are that name's, and so is what is wrong.
         self.report.counts.hard_links += 1;
         for &code in self.later.links().faults(to) {
             let item = Item::same_file(code, &self.e.path, to);
@@ -611,7 +666,7 @@ impl Job<'_> {
             let text = "too many names to remember this one until its ACL is set: it may lack it";
             self.incomplete(Code::Acl, text);
         }
-        Ok(Ok(true)) // the owner, mode and times are that name's
+        Ok(made)
     }
 
     /// The object as one of its own, where it can't be linked to the file's
@@ -619,36 +674,13 @@ impl Job<'_> {
     /// and have other file systems.  The data come from TO, one of those
     /// names, which has FAULTS.
     fn copy(&mut self, to: &RelPath, faults: &[Code]) -> Result<bool, Stopped> {
+        // autorewritten
         let (dir, name) = match self.target.parent(to) {
             Ok(p) => p,
             Err(e) => return self.not_made(e),
         };
-        let dir = &*dir;
-        let kind = |m: &Metadata| {
-            let (major, minor) = sys::device_numbers(m.rdev());
-            Ok(match m.mode() & 0o170_000 {
-                0o100_000 => Kind::File,
-                0o120_000 => Kind::Symlink {
-                    target: sys::read_symlink(dir, name)?,
-                },
-                0o020_000 => Kind::Char { major, minor },
-                0o060_000 => Kind::Block { major, minor },
-                0o010_000 => Kind::Fifo,
-                0o140_000 => Kind::Socket,
-                _ => return Err(io::Error::other("the first name is of an unknown type")),
-            })
-        };
-        let first = sys::open_path(dir, name).and_then(|f| {
-            let m = f.metadata()?;
-            let kind = kind(&m)?;
-            let data = match kind {
-                Kind::File => Some(sys::open_read(dir, name)?),
-                _ => None,
-            };
-            Ok((m, kind, data))
-        });
-        let (m, kind, mut data) = match first {
-            Ok(f) => f,
+        let (m, kind, mut data) = match open_as_it_is(&dir, name) {
+            Ok(first) => first,
             Err(e) => return self.not_made(e),
         };
         let holes = if m.blocks().saturating_mul(512) < m.len() {
@@ -659,11 +691,13 @@ impl Job<'_> {
         // Its own header has the rest: owner, mode, times, star's xattrs.
         let e = Entry {
             kind,
-            size: Some(m.len()).filter(|_| data.is_some()),
+            size: data.is_some().then_some(m.len()),
             ..self.e.clone()
         };
         let mut fill = |out: &mut dyn DataSink| {
-            let from = data.as_mut().ok_or(DataError::Bad("no data".into()))?;
+            let from = data
+                .as_mut()
+                .ok_or_else(|| DataError::Bad("no data".into()))?;
             let bytes = push(from, out)?;
             Ok(DataEnd {
                 bytes,
@@ -674,6 +708,7 @@ impl Job<'_> {
             return Ok(false);
         }
         self.later.links_mut().copied(&self.e.path);
+        // Of the faults only this one came along with the data.
         if faults.contains(&Code::DataDamaged) {
             let item = Item::same_file(Code::DataDamaged, &self.e.path, to);
             self.report.incomplete(item);

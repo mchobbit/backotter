@@ -693,36 +693,182 @@ fn run_inner(p: &Profile, end: End) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::term::profile::{decide, Facts};
+    use crate::testkit::{escape, Checker, Rules};
 
-    #[test]
-    fn list_window_scrolls_with_markers() {
-        // Five items in three rows: a marker takes a row when there's more.
-        assert_eq!(list_window(5, 3, 0, 0), (0, 2, false, true));
-        assert_eq!(list_window(5, 3, 1, 0), (0, 2, false, true));
-        assert_eq!(list_window(5, 3, 2, 0), (2, 1, true, true));
-        assert_eq!(list_window(5, 3, 3, 2), (3, 2, true, false));
-        assert_eq!(list_window(5, 3, 4, 3), (3, 2, true, false));
-        assert_eq!(list_window(5, 3, 0, 3), (0, 2, false, true));
-        assert_eq!(list_window(3, 3, 2, 0), (0, 3, false, false));
-        for sel in 0..5 {
-            let (f, c, _, _) = list_window(5, 3, sel, 0);
-            assert!(f <= sel && sel < f + c);
+    // Screens are written as `Console::rows` gives them.  A mark stands
+    // before the first cell of a new look and takes no cell itself: `$` the
+    // background, `#` the dialog, `@` the focus, `=` the gauge's bar, `!`
+    // the shadow, `&` plain, `?` any other.
+
+    const DIALOG: &str = "
+$ BackOtter rescue                                   spike: card 1 of 4, a dialog
+$ lines utf8 | colour on | sgr joined | cursor hide | clear 2J
+$
+$
+$          #┌──────────────────────── a dialog ────────────────────────┐$
+$          #│                                                          │! $
+$          #│ A dialog box with a title, a shadow and two buttons.     │! $
+$          #│ Tab, Left and Right move the focus; Enter presses.       │! $
+$          #│ Esc is Back.                                             │! $
+$          #│                                                          │! $
+$          #│                                                          │! $
+$          #│                                                          │! $
+$          #│                   @<  OK  >#   < Back >                    │! $
+$          #│                                                          │! $
+$          #└──────────────────────────────────────────────────────────┘! $
+$           !                                                            $
+$
+$
+$ keys: x
+$ size 80x24
+$
+$
+$
+$ 1-4 n: card | l: lines | c: colour | j: sgr | h: cursor | e: clear | q: quit  &
+";
+
+    /// A spike, and what its terminal shows: every cell an `x` before the
+    /// first frame.
+    struct Console {
+        s: Spike,
+        c: Checker,
+        /// What the last `draw` sent, as `escape` writes it.
+        sent: String,
+    }
+
+    impl Console {
+        fn new(lines: Lines, colour: bool, caps: Caps, rows: u16, cols: u16) -> Console {
+            // autorewritten
+            // The spike looks at nothing else of a profile.
+            let p = Profile { lines, colour, caps, ..decide(&Facts::gather(true, None, None)) };
+            let mut s = Spike::new(&p);
+            assert_eq!((s.o.lines, s.o.colour, s.o.caps), (lines, colour, caps), "the profile");
+            s.size = Size { rows, cols, assumed: false };
+            let mut c = Checker::new(Rules { lines, colour, caps, rows, cols });
+            c.foreign('x', false);
+            let mut t = Console { s, c, sent: String::new() };
+            t.draw();
+            t
+        }
+
+        /// `update`, with its bytes shown, each one the profile may send.
+        fn draw(&mut self) {
+            self.s.update();
+            let (bytes, o) = (self.s.o.take(), &self.s.o);
+            // `h` still shows the cursor by the profile it leaves.
+            let caps = Caps { hide_cursor: true, ..o.caps };
+            self.c.r = Rules { lines: o.lines, colour: o.colour, caps, ..self.c.r };
+            self.c.feed(&bytes);
+            self.sent = escape(&bytes);
+            assert_eq!(self.c.result(), Ok(()), "sent:\n{}", self.sent);
+        }
+
+        /// Keys by name, each a read of its own, but `Esc+q` came in one.
+        /// The gauge stands still.
+        fn press(&mut self, keys: &str) {
+            // autorewritten
+            use Key::*;
+            let named = [Up, Down, Left, Right, Tab, Enter, Esc, Space, Backspace];
+            for read in keys.split(' ') {
+                let number = self.s.last_read.map_or(1, |n| n + 1);
+                for name in read.split('+') {
+                    let key = named.into_iter().find(|k| k.name() == name);
+                    let key = key.unwrap_or_else(|| Char(name.parse().unwrap()));
+                    assert_eq!(self.s.event(Event::Key(key, number)), None, "{name} of {keys}");
+                }
+                self.s.gauge_start = Instant::now() + Duration::from_secs(3600);
+                self.draw();
+            }
+        }
+
+        /// What `update` sends when the gauge shows `shown` steps, `ms` after
+        /// its start.
+        fn gauge(&mut self, shown: u32, ms: u64) -> &str {
+            // autorewritten
+            loop {
+                self.s.gauge_shown = shown;
+                let start = Instant::now() - Duration::from_millis(ms);
+                self.s.gauge_start = start;
+                self.draw();
+                // Once more if the machine was so slow that the next step fell due.
+                if ms >= 10_000 || start.elapsed() < Duration::from_millis(ms / 500 * 500 + 500) {
+                    return &self.sent;
+                }
+            }
+        }
+
+        /// An empty line, then rows `from` to `to`, less the spaces at their
+        /// ends.
+        fn rows(&self, from: u16, to: u16) -> String {
+            // autorewritten
+            let mono = Attr::PLAIN;
+            let looks = [BG, DLG, DLG.focus(), DLG.reverse(), SHADOW, mono, mono.focus(), mono.reverse()];
+            let mut text = "\n".to_string();
+            for row in from..=to {
+                let mut last = None;
+                for (ch, a) in (1..=self.c.r.cols).filter_map(|col| self.c.shown(row, col)) {
+                    if last != Some(a) {
+                        let look = looks.iter().position(|&look| look == a);
+                        text.push(look.map_or('?', |i| char::from(b"$#@=!&@="[i])));
+                        last = Some(a);
+                    }
+                    text.push(ch);
+                }
+                text = text.trim_end_matches(' ').to_string() + "\n";
+            }
+            text
+        }
+
+        /// `row` in UTF-8, less the spaces around it: what stands after its
+        /// `n`th border, or, where it has none, all of it but its first mark
+        /// and the plain last cell.
+        fn row(&self, row: u16, n: usize) -> String {
+            let text = self.rows(row, row);
+            text.split('│').nth(n).unwrap_or(&text[2..]).trim_matches([' ', '&', '\n']).to_string()
+        }
+
+        /// What `row` shows, in the card's box if it is there, after `keys`.
+        fn after(&mut self, keys: &str, row: u16, want: &str) {
+            self.press(keys);
+            same(&format!("row {row} after {keys}"), &self.row(row, 1), want);
         }
     }
 
-    /// The pass criterion: each gauge update under 40 bytes, in every
-    /// profile, after a frame left the dialog's attributes set.
+    fn console() -> Console {
+        Console::new(Lines::Utf8, true, Caps::ALL, 24, 80)
+    }
+
+    fn same(what: &str, got: &str, want: &str) {
+        assert!(got == want, "{what}\ngot:\n{got}\nwant:\n{want}");
+    }
+
     #[test]
-    fn gauge_updates_are_small() {
+    fn a_whole_screen() {
+        let mut t = console();
+        t.press("x");
+        same("the dialog", &t.rows(1, 24), DIALOG);
+        t.draw();
+        same("nothing more is due", &t.sent, "\n");
+    }
+
+    /// `draw` checks the bytes against the profile.  And the pass criterion:
+    /// each gauge update under 40 bytes, after a frame left the dialog's
+    /// attributes set.
+    #[test]
+    fn every_profile_draws_its_cards_and_small_gauge_updates() {
+        // autorewritten
         for lines in [Lines::Utf8, Lines::Dec, Lines::Ascii] {
             for colour in [true, false] {
                 for caps in [Caps::ALL, Caps::NONE] {
-                    let mut o = Out::new(lines, colour, caps);
-                    o.attr(DLG);
-                    o.take();
+                    let mut t = Console::new(lines, colour, caps, 26, 84);
+                    t.press("1 2 4 3");
+                    same(&format!("above the canvas, {lines:?} {colour} {caps:?}"), &t.rows(1, 1), "\n&\n");
+                    let shadow = if colour { SHADOW } else { Attr::PLAIN };
+                    assert_eq!(t.c.shown(7, 73), Some((' ', shadow)), "right of the box, {lines:?} {caps:?}");
                     for step in 0..GAUGE_STEPS {
-                        gauge_update(&mut o, 0, 0, 10, step, step + 1);
-                        let n = o.take().len();
+                        gauge_update(&mut t.s.o, 1, 2, 10, step, step + 1);
+                        let n = t.s.o.take().len();
                         assert!(n < 40, "{lines:?} colour {colour} {caps:?} step {step}: {n} bytes");
                     }
                 }
@@ -731,13 +877,215 @@ mod tests {
     }
 
     #[test]
-    fn the_last_cell_is_never_written() {
-        let p = Place::new(Size { rows: 24, cols: 80, assumed: false }).unwrap();
-        assert_eq!(p.fit(24, 1, 80), 79);
-        assert_eq!(p.fit(23, 1, 80), 80);
-        let p = Place::new(Size { rows: 30, cols: 100, assumed: false }).unwrap();
-        assert_eq!((p.top, p.left), (3, 10));
-        assert_eq!(p.fit(24, 1, 80), 80);
-        assert!(Place::new(Size { rows: 23, cols: 80, assumed: false }).is_none());
+    fn the_canvas_is_in_the_middle() {
+        // autorewritten
+        let mut s = console().s;
+        // The canvas's first cell, then the cursor on its row 13, column 33.
+        for (rows, cols, first, cursor) in
+            [(33, 103, "5;12", "17;44"), (65535, 65535, "32756;32728", "32768;32760")]
+        {
+            s.event(Event::Resize(Size { rows, cols, assumed: false }));
+            s.update();
+            let sent = escape(&s.o.take());
+            let first = format!("\\e[?25l\\e[0m\\e[2J\n\\e[{first}H\\e[37;44m  ");
+            assert!(sent.starts_with(&first), "{cols}x{rows}: no {first:?} at the start of {sent}");
+            let last = format!("\n\\e[{cursor}H\n");
+            assert!(sent.ends_with(&last), "{cols}x{rows}: no {last:?} at the end of {sent}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_too_small_and_the_end() {
+        // autorewritten
+        for (caps, small, end) in [
+            (Caps::ALL, "\\e[?25l\\e[0m\\e[2J", "\\e[?25h\\e[0m\\e[2J\\e(B\n"),
+            (Caps::NONE, "\\e[0m\n\\e[1;1H   \n\\e[2;1H  ", "\\e[0m\n\\e[1;1H   \n\\e[2;1H  \\e(B\n"),
+        ] {
+            let mut s = Console::new(Lines::Dec, true, caps, 24, 80).s;
+            s.event(Event::Resize(Size { rows: 2, cols: 3, assumed: false }));
+            s.update();
+            let want = "\n\\e[1;1Hbko-rescue --spike needs 80x24; this terminal is 3x2.
+\\e[2;1HMake it bigger, or press q to quit.\n";
+            same(&format!("too small, {caps:?}"), &escape(&s.o.take()), &(small.to_string() + want));
+            s.o.attr(DLG);
+            s.o.glyph(Glyph::Vert);
+            s.o.take();
+            s.close();
+            same(&format!("the end, {caps:?}"), &escape(&s.o.take()), end);
+        }
+        let fits = |rows, cols| Place::new(Size { rows, cols, assumed: false }).is_some();
+        assert_eq!([fits(24, 80), fits(23, 80), fits(24, 79)], [true, false, false], "80x24 is the smallest");
+    }
+
+    #[test]
+    fn put_cuts_or_pads_its_text() {
+        let mut s = console().s;
+        let p = s.place().unwrap();
+        s.put(p, 24, 77, BG, "é\x1bcde", 4);
+        s.put(p, 5, 3, SHADOW, "é", 3);
+        let want = "\\e[24;77H\\e[37;44m\\xc3\\xa9?c\n\\e[5;3H\\e[0;40m\\xc3\\xa9  \n";
+        same("cut before the last cell, ESC as `?`; then padded", &escape(&s.o.take()), want);
+    }
+
+    #[test]
+    fn the_gauge_draws_only_its_new_cells() {
+        // autorewritten
+        let mut t = Console::new(Lines::Utf8, true, Caps::ALL, 28, 82);
+        t.press("3");
+        t.s.gauge_most = 99;
+        let want = r"\e[12;59H 45
+\e[12;23H\e[7m            \e[0;30;47m
+\e[14;14Hlast update 45 bytes, the most 99 bytes                 
+\e[12;17H
+";
+        same("from step 3 to 9", t.gauge(3, 4900), want);
+        t.press("x");
+        let row = "& $          #│    =                  #                         45%        │! $         &";
+        same("the bar, drawn again", t.rows(12, 12).trim(), row);
+        // A frame goes before the update, but only the update's 73 bytes count.
+        (t.s.card_dirty, t.s.gauge_most) = (true, 40);
+        t.gauge(0, 60_000);
+        assert_eq!((t.s.gauge_shown, t.s.gauge_last, t.s.gauge_most), (20, 73, 73), "shown, last, most");
+
+        for (what, shown, ms) in [("the end", 20, 60_000), ("no step", 0, 400), ("step 9", 9, 4900)] {
+            same(&format!("nothing more after {what}"), t.gauge(shown, ms), "\n");
+        }
+        t.press("1");
+        same("nothing on another card", t.gauge(0, 60_000), "\n");
+        t.press("3");
+        t.s.size.rows = 23;
+        same("nothing where the canvas doesn't fit", t.gauge(0, 60_000), "\n");
+        assert_eq!(t.s.gauge_shown, 0, "a step not drawn is still due");
+    }
+
+    #[test]
+    fn the_gauge_waits_for_its_next_step() {
+        // autorewritten
+        let mut s = console().s;
+        assert_eq!(s.gauge_wait(), None, "on the dialog");
+        s.show(2);
+        (s.gauge_shown, s.gauge_last, s.gauge_most) = (2, 31, 38);
+        let third = s.gauge_start + Duration::from_millis(1500);
+        let left = || third.saturating_duration_since(Instant::now());
+        let (most, wait, least) = (left(), s.gauge_wait().unwrap(), left());
+        assert!(least <= wait && wait <= most, "{wait:?} isn't from {least:?} to {most:?}");
+        s.gauge_start -= Duration::from_secs(5);
+        assert_eq!(s.gauge_wait(), Some(Duration::ZERO), "overdue");
+
+        let before = Instant::now();
+        s.event(Event::Key(Key::Space, 1));
+        assert!(s.gauge_start >= before, "Space starts it again");
+        assert_eq!((s.gauge_shown, s.gauge_last, s.gauge_most), (0, 0, 0), "shown, last, most");
+        s.gauge_shown = 20;
+        assert_eq!(s.gauge_wait(), None, "at the end");
+    }
+
+    #[test]
+    fn what_each_card_makes_of_its_keys() {
+        // autorewritten
+        let mut t = console();
+        for (keys, row, want, cursor) in [
+            ("Tab", 13, "<  OK  >   @< Back >#", "13;44"),
+            ("Tab", 13, "@<  OK  >#   < Back >", "13;33"),
+            ("Left Up Down Space BS x Enter", 14, "pressed Back", "13;44"),
+            ("Right Enter", 14, "pressed OK", "13;33"),
+            ("Esc", 14, "Esc: Back", "13;33"),
+            ("1", 14, "", "13;33"),
+            ("2", 7, "Five items in a list three rows high: Up and Down.", "9;17"),
+            ("0", 8, "┌────────────────────────────────────────────────┐", "9;17"),
+            ("5", 12, "└────────────────────────────────────────────────┘", "9;17"),
+            ("Down Enter", 14, "chose item 2", "9;17"),
+            ("3", 7, "0 to 100% over 10 s, twice a second. Space starts again.", "10;16"),
+            ("Enter", 9, "Copying files back", "10;16"),
+            ("Up", 12, "last update 0 bytes, the most 0 bytes", "10;16"),
+            ("4", 7, "Type: one * a key, Backspace removes one.", "10;24"),
+            ("a é", 8, "Enter shows the count; Esc or Tab leaves the field.", "10;26"),
+            ("Space 1 q x BS", 10, "Password: @*****                                   #", "10;29"),
+            ("BS BS BS BS BS BS b Up", 10, "Password: @*                                       #", "10;25"),
+            ("c Esc BS Space", 10, "Password: **______________________________________", "10;26"),
+            ("Tab Enter", 14, "count typed: 2", "10;24"),
+        ] {
+            t.after(keys, row, want);
+            assert_eq!(t.sent.lines().last(), Some(&*format!("\\e[{cursor}H")), "the cursor after {keys}");
+        }
+        t.s.pw_count = 1023;
+        t.after("a a", 10, "Password: @*************************************** #");
+        assert_eq!(t.sent.lines().last(), Some("\\e[10;63H"), "the cursor in the full field");
+        t.after("Enter", 14, "count typed: 1024");
+    }
+
+    #[test]
+    fn the_list_scrolls_with_markers() {
+        // autorewritten
+        let mut t = console();
+        t.press("2 Up");
+        for (keys, want) in [
+            ("Down", ["item 1   the first of five", "@item 2   the second", "v more below"]),
+            ("Down", ["^ more above", "@item 3   the third", "v more below"]),
+            ("Down", ["^ more above", "@item 4   the fourth", "item 5   the last"]),
+            ("Down Down", ["^ more above", "item 4   the fourth", "@item 5   the last"]),
+            ("Up Up Up", ["^ more above", "@item 2   the second", "v more below"]),
+            ("Up Up", ["@item 1   the first of five", "item 2   the second", "v more below"]),
+        ] {
+            t.press(keys);
+            let got = [9, 10, 11].map(|row| t.row(row, 2).trim_end_matches([' ', '#']).to_string());
+            assert_eq!(got, want, "after {keys}");
+        }
+    }
+
+    #[test]
+    fn the_lines_above_the_card() {
+        // autorewritten
+        let mut t = console();
+        t.after("n", 1, "BackOtter rescue                                     spike: card 2 of 4, a list");
+        t.after("N", 1, "BackOtter rescue                                    spike: card 3 of 4, a gauge");
+        t.after("l", 2, "lines dec | colour on | sgr joined | cursor hide | clear 2J");
+        t.after("L c", 2, "lines ascii | colour off | sgr joined | cursor hide | clear 2J");
+        t.after("j h e", 2, "lines ascii | colour off | sgr one-each | cursor park | clear spaces");
+        t.after("l C H E", 2, "lines utf8 | colour on | sgr one-each | cursor hide | clear 2J");
+        t.after("J", 2, "lines utf8 | colour on | sgr joined | cursor hide | clear 2J");
+        t.after("n", 1, "BackOtter rescue                                 spike: card 4 of 4, a password");
+    }
+
+    #[test]
+    fn the_lines_under_the_card() {
+        // autorewritten
+        let mut t = console();
+        t.after("x a é d f g i k m o p r s t u v w Y", 19, "keys: é d f g i k m o p r s t u v w Y");
+        let cut = format!("keys: nter {}é", "Enter ".repeat(11));
+        t.after(&("Enter ".repeat(15) + "é"), 19, &cut);
+        // What comes in one read with the Esc is no command.
+        let log = "keys: 4 * Esc * * Up * Tab * Tab * Esc Enter * Esc n";
+        t.after("4 a+Esc+q+Space+Up+3 Tab n Tab+c Esc+Enter+b Esc n", 19, log);
+        assert_eq!((t.s.card, t.s.pw_count, t.s.o.colour), (0, 3, true), "card, count, colour");
+        t.press("4 Esc 4");
+        t.after("z", 24, "typing: any key | Backspace | Enter: the count | Esc or Tab: leave the field");
+        assert_eq!(t.s.pw_count, 4, "typed in the field again");
+        t.after("Esc", 24, "1-4 n: card | l: lines | c: colour | j: sgr | h: cursor | e: clear | q: quit");
+        t.s.size.assumed = true;
+        t.after("x", 20, "size 0x0 (or unknown), taken as 80x24");
+    }
+
+    /// The bytes not yet sent stay, the cursor is shown while it still can
+    /// be, and nothing is taken as known of the terminal.
+    #[test]
+    fn a_new_profile_goes_on_where_the_old_one_was() {
+        let mut s = Console::new(Lines::Dec, true, Caps::ALL, 24, 80).s;
+        s.o.glyph(Glyph::Vert);
+        s.event(Event::Key(Key::Char('h'), 1));
+        s.update();
+        let (sent, want) = (escape(&s.o.take()), "\\e(0x\\e[?25h\\e(B\\e[0m\\e[2J\n\\e[1;1H\\e[37;44m ");
+        assert!(sent.starts_with(want), "no {want:?} at the start of {sent}");
+    }
+
+    #[test]
+    fn what_ends_it() {
+        let mut s = console().s;
+        for (e, status) in [(Event::Tick, None), (Event::Signal(15), Some(143)), (Event::Hangup, Some(0))] {
+            assert_eq!(s.event(e), status, "{e:?}");
+        }
+        for c in ['q', 'Q'] {
+            assert_eq!(s.event(Event::Key(Key::Char(c), 1)), Some(0), "{c}");
+        }
     }
 }

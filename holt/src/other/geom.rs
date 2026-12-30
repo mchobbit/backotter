@@ -581,25 +581,23 @@ fn as_lost(u: Unmounted) -> (Unbacked, String, bool) {
 
 /// `dump`'s warning of the `unknown` of V, the whole dump.
 pub(super) fn warn_unknown(sys: &Sys, v: &Value) {
-    for (x, is, _) in unknown(v).into_iter().filter(|(.., seen)| *seen) {
-        if x.lack == Lack::Fuse {
-            sys.warn(format!("{}: it holds {is}, and {FUSE}: this may be the only copy of what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", x.dev));
-            continue;
+    for (x, is, seen) in unknown(v) {
+        if seen {
+            let what = format!("it holds {is}");
+            warn_left_empty(sys, &x.dev, &what, x.lack == Lack::Fuse);
         }
-        sys.warn(format!("{}: it holds {is}: a backup made here doesn't have what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", x.dev));
     }
 }
 
 /// `dump`'s warning of the `unmounted` of STORAGE: at the restore it is too
 /// late.
 pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
+    // autorewritten
+    // (Of the covered ones `warn_covered` warns.)
     for u in unmounted(storage).into_iter().filter(|u| !u.covered) {
-        if u.fuse {
-            sys.warn(format!("{}: its {} is another system's, and {FUSE}: this may be the only copy of what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", u.dev, u.is));
-            continue;
-        }
         if u.foreign {
-            sys.warn(format!("{}: its {} is another system's: a backup made here doesn't have what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", u.dev, u.is));
+            let what = format!("its {} is another system's", u.is);
+            warn_left_empty(sys, &u.dev, &what, u.fuse);
             continue;
         }
         let (isnt, then) = if u.shut {
@@ -609,6 +607,17 @@ pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
         };
         sys.warn(format!("{}: its {} isn't {isnt}{}: a backup doesn't have what is on it, and bko-holt load makes it anew, empty. If it holds data, {then}, then dump and back up again (or back it up another way)", u.dev, u.is, u.line_said()));
     }
+}
+
+/// The warning of DEV, on which load makes nothing: WHAT says what is on it.
+/// UNSURE: it may have been mounted, by FUSE.
+fn warn_left_empty(sys: &Sys, dev: &str, what: &str, unsure: bool) {
+    let lacks = if unsure {
+        format!(", and {FUSE}: this may be the only copy of what is on it")
+    } else {
+        ": a backup made here doesn't have what is on it".into()
+    };
+    sys.warn(format!("{dev}: {what}{lacks}, and bko-holt load leaves it empty. If it holds data, back it up from its own system too"));
 }
 
 /// Whether E, a line of fstab, has the option NAME.
@@ -627,13 +636,14 @@ fn at_start(fstab: &[Value], file: &str) -> Option<bool> {
 
 /// `dump`'s warnings of the `unplaced`, with FSTAB as the dump has it.
 pub(super) fn warn_unplaced(sys: &Sys, unplaced: &[Unplaced], fstab: &Value) {
-    let fstab = fstab.as_array().map_or(&[][..], |a| a);
+    // autorewritten
+    let fstab = fstab.as_array().map_or(&[][..], Vec::as_slice);
     for u in unplaced {
         let what = format!("{} is mounted from {}, {}", u.file, u.spec, u.what);
-        let name = u.spec.trim_start_matches("/dev/");
         if u.file == "/" {
             sys.warn_refused(format!("{what}: bko-holt load can't make that again and refuses this layout, so this backup can't bring the system back onto new disks (its files can be restored by hand)"), None);
         } else if at_start(fstab, &u.file).is_some() {
+            let name = u.spec.trim_start_matches("/dev/");
             sys.warn_refused(format!("{what}: bko-holt load can't make that again and refuses this layout unless given --accept-empty {name}, which restores the files of {} into the file system above it", u.file), Some("--accept-empty"));
         } else {
             sys.warn(format!("{what}: bko-holt load doesn't make that again; what the backup has of {} goes into the file system above it", u.file));
@@ -648,10 +658,11 @@ impl crate::load::commands::Builder<'_> {
     /// single-user mode at the line in fstab.  With `--accept-empty` a note.
     /// The names of all of them.
     pub(crate) fn unplaced_problems(&mut self) -> Vec<String> {
-        let fstab = self.layout.arr(&["storage", "fstab"]).to_vec();
-        let mounts = self.layout.arr(&["storage", "mounts"]).to_vec();
+        // autorewritten
+        let layout = self.layout;
+        let fstab = layout.arr(&["storage", "fstab"]);
         let mut names = Vec::new();
-        for m in &mounts {
+        for m in layout.arr(&["storage", "mounts"]) {
             let (Some(file), Some(spec), Some(what)) = (
                 m.get_str("target"),
                 m.get_str("source"),
@@ -661,45 +672,50 @@ impl crate::load::commands::Builder<'_> {
             };
             let name = spec.trim_start_matches("/dev/");
             names.push(name.to_string());
-            let root = file == "/";
-            let stops = at_start(&fstab, file);
-            if !root && stops.is_none() {
-                self.notes.push(format!("WARNING: {file} was mounted from {spec}, {what}: load doesn't make that again, and what the backup has of {file} goes into the file system above it"));
-                continue;
-            }
-            if !root && self.opts.accept_empty.iter().any(|a| a == name) {
-                self.accepted.insert(name.to_string());
-                let otherwise = if stops == Some(true) {
-                    "stops in single-user mode otherwise"
-                } else {
-                    "starts without it otherwise (failok)"
-                };
-                self.notes.push(format!("--accept-empty: {spec} isn't made again: what the backup has under {file} is restored into the filesystem above; the restored fstab still names it, so make it (or take the line out) before booting the restored system, which {otherwise}"));
-                continue;
-            }
-            let way = if root {
-                "; / can't be left out, so no flag allows this".to_string()
-            } else {
-                let then = if stops == Some(true) {
-                    "stop at that line of its fstab"
-                } else {
-                    "start without that mount (failok)"
-                };
-                format!(
-                    "; its files would go into the filesystem above, and the restored system would {then}. Move those files to a filesystem on a partition of a GPT or an MBR, then dump and back up again, or give --accept-empty {name} to restore without that mount"
-                )
+            let accepted = self.opts.accept_empty.iter().any(|a| a == name);
+            let (by, way) = match at_start(fstab, file) {
+                // (/ comes first, whatever fstab says of it.)
+                _ if file == "/" => (
+                    "mounted",
+                    "/ can't be left out, so no flag allows this".to_string(),
+                ),
+                None => {
+                    self.notes.push(format!("WARNING: {file} was mounted from {spec}, {what}: load doesn't make that again, and what the backup has of {file} goes into the file system above it"));
+                    continue;
+                }
+                Some(stops) if accepted => {
+                    self.accepted.insert(name.to_string());
+                    let otherwise = if stops {
+                        "stops in single-user mode otherwise"
+                    } else {
+                        "starts without it otherwise (failok)"
+                    };
+                    self.notes.push(format!("--accept-empty: {spec} isn't made again: what the backup has under {file} is restored into the filesystem above; the restored fstab still names it, so make it (or take the line out) before booting the restored system, which {otherwise}"));
+                    continue;
+                }
+                Some(stops) => {
+                    let then = if stops {
+                        "stop at that line of its fstab"
+                    } else {
+                        "start without that mount (failok)"
+                    };
+                    (
+                        "fstab",
+                        format!(
+                            "its files would go into the filesystem above, and the restored system would {then}. Move those files to a filesystem on a partition of a GPT or an MBR, then dump and back up again, or give --accept-empty {name} to restore without that mount"
+                        ),
+                    )
+                }
             };
+            let text = format!(
+                "{file} was mounted from {spec}, {what}, which load can't make again; {way}"
+            );
             self.coded(
-                Problem::new(
-                    ProblemCode::FsUnrecognised,
-                    format!(
-                        "{file} was mounted from {spec}, {what}, which load can't make again{way}"
-                    ),
-                )
-                .with("dev", name)
-                .with("mount", file)
-                .with("type", m.get_str("fstype").unwrap_or_default())
-                .with("by", if root { "mounted" } else { "fstab" }),
+                Problem::new(ProblemCode::FsUnrecognised, text)
+                    .with("dev", name)
+                    .with("mount", file)
+                    .with("type", m.get_str("fstype").unwrap_or_default())
+                    .with("by", by),
             );
         }
         names

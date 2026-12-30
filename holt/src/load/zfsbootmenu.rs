@@ -19,7 +19,8 @@
 //! Refused in the plan: a BE pool missing from the layout, a pool whose
 //! bootfs isn't among its datasets, and no image on an ESP that fstab
 //! mounts and the layout makes.  Without NVRAM entries (--no-nvram,
-//! --removable) a copy finds `ZFSBootMenu` only at EFI/BOOT/BOOTX64.EFI.
+//! --removable) a copy finds `ZFSBootMenu` only at the firmware's fallback
+//! path (EFI/BOOT/BOOTX64.EFI on x86-64).
 //!
 //! Also here, for any ZFS encryption root, not `ZFSBootMenu`'s only: a key
 //! file inside the restored tree (keylocation=file:///etc/zfs/zroot.key on
@@ -37,18 +38,20 @@ fn s(v: &Value, k: &str) -> Option<String> {
 }
 
 /// The shell test that key file R holds the key in file K (shell words:
-/// quoted already, or a variable, `zfs_key_file_checks`' `"$k"`), else
-/// MSG on stderr and exit 1.  A raw key (RAW) is read whole, 32 bytes, so
-/// it must be the same byte for byte.  A passphrase or hex key is read by
-/// libzfs's `get_key_material_raw` (`lib/libzfs/libzfs_crypto.c`, `OpenZFS`
-/// 2.4.4) with `getline()`, which drops one '\n' at the end and nothing else
-/// ("\r" stays): so the two files may also differ by one '\n' at the end of
-/// either (a key file written by `echo PASSPHRASE >`, as the `ZFSBootMenu`
-/// guide has it).  Any other difference fails.
+/// quoted already, or a variable, `keylink::VAR`), else MSG on stderr and
+/// exit 1.  A raw key (RAW) is read whole, 32 bytes, so it must be the same
+/// byte for byte.  A passphrase or hex key is read by libzfs's
+/// `get_key_material_raw` (`lib/libzfs/libzfs_crypto.c`, `OpenZFS` 2.4.4)
+/// with `getline()`, which drops one '\n' at the end and nothing else ("\r"
+/// stays): so the two files may also differ by one '\n' at the end of either
+/// (a key file written by `echo PASSPHRASE >`, as the `ZFSBootMenu` guide
+/// has it).  Any other difference fails.
 fn key_file_check(k: &str, r: &str, raw: bool, msg: &str) -> String {
+    // autoreviewed: original kept
     let same = if raw {
         format!("cmp -s {k} {r}")
     } else {
+        // The same, or K is R and a newline, or R is K and a newline.
         format!(
             "cmp -s {k} {r} || echo | cat {r} - | cmp -s {k} - || echo | cat {k} - | cmp -s - {r}"
         )
@@ -65,32 +68,54 @@ impl Builder<'_> {
             .filter(|v| v.as_object().is_some())
     }
 
-    /// The path of an encryption root's key file when it lies inside the
+    /// The path of encryption root DS's key file when it lies inside the
     /// restored tree: keylocation=file://PATH and the deepest of the
     /// source's mounts above PATH is a ZFS dataset (not a keystore on
     /// another filesystem, which `keystores()` fills).
     pub(crate) fn key_file_in_tree(&self, ds: &Value) -> Option<String> {
-        self.key_file_and_dataset(ds).map(|(path, _)| path)
+        self.key_file_and_dataset(ds)
+            .map(|(path, _)| path.to_string())
     }
 
-    /// Where `key_file_in_tree` is, to say with it why load can't take the
-    /// key from there: the file is restored after the datasets are made.
+    /// Where DS's `key_file_in_tree` is, to say with it why load can't take
+    /// the key from there: the file is restored after the datasets are made.
     pub(crate) fn key_file_kept(&self, ds: &Value) -> Option<String> {
-        let (path, on) = self.key_file_and_dataset(ds)?;
-        let locked = self.dataset(&on).and_then(|d| s(&d, "encryption")).is_none_or(|e| e != "off" && e != "-");
-        Some(if locked { format!("{path}, inside the encrypted datasets") } else { format!("{path}, which is restored after the datasets are made") })
+        // autorewritten
+        let (path, dataset) = self.key_file_and_dataset(ds)?;
+        // Encrypted, unless the dump says otherwise.
+        let unencrypted = self
+            .dataset(dataset)
+            .is_some_and(|d| matches!(d.get_str("encryption"), Some("off" | "-")));
+        Some(if unencrypted {
+            format!("{path}, which is restored after the datasets are made")
+        } else {
+            format!("{path}, inside the encrypted datasets")
+        })
     }
 
-    fn key_file_and_dataset(&self, ds: &Value) -> Option<(String, String)> {
-        let path = s(ds, "keylocation")?.strip_prefix("file://")?.to_string();
-        let mount = self
+    /// DS's `key_file_in_tree`, and the dataset that holds it.
+    fn key_file_and_dataset<'v>(&'v self, ds: &'v Value) -> Option<(&'v str, &'v str)> {
+        // autorewritten
+        let path = ds.get_str("keylocation")?.strip_prefix("file://")?;
+        let above_path = |dir: &str| {
+            dir == "/"
+                || path
+                    .strip_prefix(dir.trim_end_matches('/'))
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        let (_, fstype, dataset) = self
             .layout
             .arr(&["storage", "mounts"])
             .iter()
-            .filter_map(|m| Some((s(m, "target")?, s(m, "fstype")?, s(m, "source").unwrap_or_default())))
-            .filter(|(t, ..)| t == "/" || path.starts_with(&format!("{}/", t.trim_end_matches('/'))))
-            .max_by_key(|(t, ..)| t.len())?;
-        (mount.1 == "zfs").then_some((path, mount.2))
+            .filter_map(|m| {
+                let source = m.get_str("source").unwrap_or_default();
+                Some((m.get_str("target")?, m.get_str("fstype")?, source))
+            })
+            .filter(|(target, ..)| above_path(target))
+            // The deepest; of two at one place the last, which covers the
+            // other.
+            .max_by_key(|(target, ..)| target.len())?;
+        (fstype == "zfs").then_some((path, dataset))
     }
 
     /// The boot stage's check of each encryption root whose key file is in

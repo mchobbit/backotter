@@ -117,144 +117,163 @@ fn dashed_lvm(id: &str) -> String {
 }
 
 impl Sealer {
+    /// A hex id (a disk signature, a FAT or NTFS serial, a WWID, a MAC): its
+    /// DIGITS, lower case, without separators, and the FORM first seen.  Not
+    /// one that has a pseudonym already, whatever its separators, nor one
+    /// that is a decimal id's hex form (`dec`).
     pub(super) fn hex(&mut self, digits: &str, form: &str, kind: Kind) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.original.to_ascii_lowercase().replace([':', '-'], "") == digits)
+        // autorewritten
+        let is_same = |known: &str| known.to_ascii_lowercase().replace([':', '-'], "") == digits;
+        if self.r.entries.iter().any(|e| is_same(&e.original))
             || self.r.subs.iter().any(|s| s.from == digits)
         {
             return;
         }
-        let l = digits.len();
-        let pd = self.next("hex", |n| {
-            let tail = format!("{n:x}");
-            vec![format!(
-                "bc{}{tail}",
-                "0".repeat(l.saturating_sub(2 + tail.len()))
-            )]
-        })[0]
-            .clone();
-        // The separators where the first form had them.
-        let shape = |d: &str| -> String {
-            let mut out = String::new();
-            let mut it = d.chars();
-            for c in form.chars() {
-                if c.is_ascii_hexdigit() {
-                    out.push(it.next().unwrap_or('0'));
-                } else {
-                    out.push(c);
-                }
-            }
-            out
+        let pseudo = &self.next("hex", |n| {
+            let end = format!("{n:x}");
+            let zeros = digits.len().saturating_sub("bc".len() + end.len());
+            vec![format!("bc{}{end}", "0".repeat(zeros))]
+        })[0];
+        let both = [digits, pseudo.as_str()];
+
+        let mut forms = vec![both.map(str::to_string)];
+        let as_seen = both.map(|digits| in_form(digits, form));
+        let [original, pseudonym] = if form.bytes().any(|c| c.is_ascii_uppercase()) {
+            as_seen.each_ref().map(|s| s.to_ascii_uppercase())
+        } else {
+            as_seen.clone()
         };
-        let (of, pf) = (shape(digits), shape(&pd));
-        let upper_first = form.bytes().any(|c| c.is_ascii_uppercase());
-        self.entry(
-            kind,
-            if upper_first {
-                of.to_ascii_uppercase()
-            } else {
-                of.clone()
-            },
-            if upper_first {
-                pf.to_ascii_uppercase()
-            } else {
-                pf.clone()
-            },
-        );
-        let mut pairs = vec![(digits.to_string(), pd.clone())];
-        if of != digits {
-            pairs.push((of.clone(), pf.clone()));
+        self.entry(kind, original, pseudonym);
+        if as_seen[0] != digits {
+            forms.push(as_seen);
         }
         if kind == Kind::Mac {
-            let sep = |d: &str, s: char| {
-                d.as_bytes()
-                    .chunks(2)
-                    .map(|c| String::from_utf8_lossy(c).into_owned())
-                    .collect::<Vec<_>>()
-                    .join(&s.to_string())
-            };
-            pairs.push((sep(digits, ':'), sep(&pd, ':')));
-            pairs.push((sep(digits, '-'), sep(&pd, '-')));
+            for separator in [":", "-"] {
+                forms.push(both.map(|digits| in_pairs(digits, separator)));
+            }
         }
-        for (f, t) in pairs {
-            self.sub(&f, &t, Edge::Hex);
-            self.sub(f.to_ascii_uppercase(), t.to_ascii_uppercase(), Edge::Hex);
-            self.ascii_bin(&f, &t);
-            self.ascii_bin(&f.to_ascii_uppercase(), &t.to_ascii_uppercase());
+        for lower in forms {
+            let upper = lower.each_ref().map(|s| s.to_ascii_uppercase());
+            for [from, to] in [lower, upper] {
+                self.ascii_bin(&from, &to);
+                self.sub(from, to, Edge::Hex);
+            }
         }
         // A 4-byte ID as printf's octal escapes, little-endian: how load's
         // plan writes a protective MBR's disk signature (`printf '\330...'
         // | dd ... seek=440`, load::commands), which neither the hex subs
         // nor unredact would map (microos, M3, docs/design/aeon.md).
         if digits.len() == 8 && kind == Kind::Id {
-            let oct = |d: &str| {
-                hex_bytes(d)
-                    .iter()
-                    .rev()
-                    .map(|b| format!("\\{b:03o}"))
-                    .collect::<String>()
-            };
-            self.sub(oct(digits), oct(&pd), Edge::Any);
+            let [from, to] = both.map(octal_little_endian);
+            self.sub(from, to, Edge::Any);
         }
+        self.hex_in_blobs(both.map(hex_bytes));
+    }
+
+    /// The bytes of a hex id and of its pseudonym, and of 4 or 8 bytes the
+    /// little-endian ones too.
+    fn hex_in_blobs(&mut self, [from, to]: [Vec<u8>; 2]) {
         // Up to 8 bytes only in EFI load options: in boot code, a run of
         // zeros and one byte matches by chance.
-        let (ob, pb) = (hex_bytes(digits), hex_bytes(&pd));
-        let short = ob.len() <= 8;
-        self.bin(ob.clone(), pb.clone(), short);
-        if ob.len() == 4 || ob.len() == 8 {
-            let rev = |x: &[u8]| x.iter().rev().copied().collect::<Vec<u8>>();
-            self.bin(rev(&ob), rev(&pb), short);
+        let short = from.len() <= 8;
+        self.bin(from.clone(), to.clone(), short);
+        if matches!(from.len(), 4 | 8) {
+            let [from, to] = [from, to].map(|bytes| bytes.into_iter().rev().collect());
+            self.bin(from, to, short);
         }
     }
 
+    /// A decimal id (a ZFS GUID, a hostid) and its hex form of at least W
+    /// digits (8 for a hostid, 16 for a ZFS GUID).
     pub(super) fn dec(&mut self, n: u64, w: usize) {
-        if self.r.nums.iter().any(|(a, _)| *a == n) {
+        // autorewritten
+        if self.r.nums.iter().any(|(known, _)| *known == n) {
             return;
         }
-        let digits = n.to_string();
-        let l = digits.len();
-        let p = if l >= 2 {
-            let base = 10u64.pow((l - 1) as u32);
-            // A hex form without letters (10000001 is 00989681) would be
-            // both case forms' pseudonym, and unredact couldn't tell which
-            // the original was (void-zbm's 0x00bab10c): skip those.
-            let letters = |s: &str| s.bytes().any(|c| c.is_ascii_alphabetic());
-            let needs = {
-                let oh = format!("{n:0w$x}");
-                oh.len() >= 8 && letters(&oh)
-            };
-            let forms = loop {
-                let f = self.next("dec", |k| {
-                    vec![(base + k).to_string(), format!("{:0w$x}", base + k)]
-                });
-                if !needs || letters(&f[1]) {
-                    break f;
-                }
-            };
-            forms[0].parse::<u64>().unwrap_or(n)
-        } else {
-            n
-        };
-        if p == n {
+        let pseudo = self.dec_pseudonym(n, w);
+        // Two digits can be the pseudonym itself (11): `next` looks for no
+        // text that short in the dump.
+        if pseudo == n {
             return;
         }
-        self.r.nums.push((n, p));
-        self.entry(Kind::Id, &digits, p.to_string());
-        if l >= 6 {
-            self.sub(&digits, p.to_string(), Edge::Word);
-        }
+        self.r.nums.push((n, pseudo));
+        let [from, to] = [n, pseudo].map(|n| n.to_string());
+        self.entry(Kind::Id, &from, &to);
         // As decimal text in a blob too (a pool GUID on a kernel command
-        // line in a load option's optional data): the same number of digits.
-        self.ascii_bin(&digits, &p.to_string());
-        let (oh, ph) = (format!("{n:0w$x}"), format!("{p:0w$x}"));
-        if oh.len() >= 8 {
-            self.sub(&oh, &ph, Edge::Hex);
-            self.sub(oh.to_ascii_uppercase(), ph.to_ascii_uppercase(), Edge::Hex);
-            self.ascii_bin(&oh, &ph);
+        // line in a load option's optional data), if it's long enough.
+        self.ascii_bin(&from, &to);
+        // A shorter number in a text may be any other: only as a value.
+        if from.len() >= 6 {
+            self.sub(from, to, Edge::Word);
         }
-        self.bin(n.to_le_bytes().to_vec(), p.to_le_bytes().to_vec(), true);
+        let hex = [n, pseudo].map(|n| zero_padded_hex(n, w));
+        if hex[0].len() >= 8 {
+            let upper = hex.each_ref().map(|s| s.to_ascii_uppercase());
+            self.ascii_bin(&hex[0], &hex[1]);
+            for [from, to] in [hex, upper] {
+                self.sub(from, to, Edge::Hex);
+            }
+        }
+        let [from, to] = [n, pseudo].map(|n| n.to_le_bytes().to_vec());
+        self.bin(from, to, true);
     }
+
+    /// 10...0 plus a number that counts up over all decimal ids: as many
+    /// digits as N has, unless that number needs more.  A one-digit N is its
+    /// own pseudonym, so it is left as it is.
+    fn dec_pseudonym(&mut self, n: u64, w: usize) -> u64 {
+        // autorewritten
+        if n < 10 {
+            return n;
+        }
+        let smallest = 10u64.pow(n.ilog10());
+        // A hex form without letters (10000001 is 00989681) would be both
+        // case forms' pseudonym, and unredact couldn't tell which the
+        // original was (void-zbm's 0x00bab10c): skip those.
+        let has_letters = |hex: &str| hex.bytes().any(|c| c.is_ascii_alphabetic());
+        let hex = zero_padded_hex(n, w);
+        let needs_letters = hex.len() >= 8 && has_letters(&hex);
+        loop {
+            let forms = self.next("dec", |k| {
+                vec![(smallest + k).to_string(), zero_padded_hex(smallest + k, w)]
+            });
+            if !needs_letters || has_letters(&forms[1]) {
+                return forms[0].parse().unwrap_or(n);
+            }
+        }
+    }
+}
+
+/// DIGITS with FORM's separators where FORM has them.
+fn in_form(digits: &str, form: &str) -> String {
+    // autorewritten
+    let mut digits = digits.chars();
+    form.chars()
+        .map(|c| {
+            if c.is_ascii_hexdigit() {
+                digits.next().unwrap_or('0')
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// DIGITS two by two, as a MAC is written.
+fn in_pairs(digits: &str, separator: &str) -> String {
+    let pairs = digits.as_bytes().chunks(2).map(String::from_utf8_lossy);
+    pairs.collect::<Vec<_>>().join(separator)
+}
+
+/// The bytes that DIGITS spell, last one first, as printf's octal escapes.
+fn octal_little_endian(digits: &str) -> String {
+    let bytes = hex_bytes(digits).into_iter().rev();
+    let escapes: Vec<String> = bytes.map(|b| format!("\\{b:03o}")).collect();
+    escapes.concat()
+}
+
+/// N in hex, with zeros before it up to W digits.
+fn zero_padded_hex(n: u64, w: usize) -> String {
+    let hex = format!("{n:x}");
+    "0".repeat(w.saturating_sub(hex.len())) + &hex
 }

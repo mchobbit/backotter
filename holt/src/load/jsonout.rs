@@ -1328,25 +1328,17 @@ pub fn event(name: &str) -> Obj {
 /// SHA-256.
 fn bounded(text: &str, max: usize) -> Value {
     if text.len() <= max {
-        Value::from(text)
-    } else {
-        Obj::new()
-            .set("bytes", text.len())
-            .set("sha256", crate::bytes::sha256_hex(text.as_bytes()))
-            .build()
+        return Value::from(text);
     }
+    Obj::new()
+        .set("bytes", text.len())
+        .set("sha256", crate::bytes::sha256_hex(text.as_bytes()))
+        .build()
 }
 
 /// TEXT cut to at most MAX bytes, on a character's boundary.
 pub(crate) fn clipped(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    text[..text.floor_char_boundary(max)].to_string()
 }
 
 /// Every string in V longer than MAX as `bounded()` gives it, for an event
@@ -1360,24 +1352,21 @@ fn shrink(v: Value, max: usize) -> Value {
     }
 }
 
-/// One event as the stream carries it: one line, scrubbed of recovery keys
-/// as every document is, and within `EVENT_LINE_MAX` (its long strings given
-/// by size and hash, smaller and smaller, until it fits).
-pub fn event_line(v: Value) -> String {
-    let l = line(&v);
-    if l.len() <= EVENT_LINE_MAX {
-        return l;
-    }
-    let mut max = 1024;
-    let mut v = v;
-    loop {
-        v = shrink(v, max);
-        let l = line(&v);
-        if l.len() <= EVENT_LINE_MAX || max <= 64 {
-            return l;
+/// One event as the stream carries it: one line, scrubbed as every document
+/// is (`line`).  Over `EVENT_LINE_MAX`, its long strings are given by size and
+/// hash: those over 1024 bytes, then over 256, then over 64, until it fits.
+/// Shorter ones stay, so a line of very many strings may still be longer.
+pub fn event_line(mut v: Value) -> String {
+    // autorewritten
+    let mut text = line(&v);
+    for max in [1024, 256, 64] {
+        if text.len() <= EVENT_LINE_MAX {
+            break;
         }
-        max /= 4;
+        v = shrink(v, max);
+        text = line(&v);
     }
+    text
 }
 
 /// A step's argv in an event: each element over `EVENT_TEXT_MAX` by size
@@ -1395,13 +1384,18 @@ pub fn start_event(
     stages: &[(&str, usize)],
     plan_sha256: Option<&str>,
 ) -> Value {
+    // autorewritten
+    let names: Vec<&str> = stages.iter().map(|(name, _)| *name).collect();
     let mut counts = Obj::new();
-    for (s, n) in stages {
-        counts.put(s, *n);
+    for (name, steps) in stages {
+        counts.put(name, *steps);
     }
     let log = opts
         .commit
         .then(|| format!("{}/log/load.log", super::RUN_DIR));
+    let source = Obj::new()
+        .set("hostname", layout.str_at(&["host", "hostname"]))
+        .set("generated", layout.str_at(&["generated"]));
     event("start")
         .set("format", "bko-holt-events")
         .set("schema", SCHEMA)
@@ -1410,22 +1404,11 @@ pub fn start_event(
         .set("pid", std::process::id())
         .set("commit", opts.commit)
         .set("dry_run", dry_run())
-        .set(
-            "stages",
-            stages
-                .iter()
-                .map(|(s, _)| s.to_string())
-                .collect::<Vec<_>>(),
-        )
+        .set("stages", names)
         .set("stage_commands", counts)
         .set("plan_sha256", plan_sha256)
         .set("log", log)
-        .set(
-            "layout",
-            Obj::new()
-                .set("hostname", layout.str_at(&["host", "hostname"]))
-                .set("generated", layout.str_at(&["generated"])),
-        )
+        .set("layout", source)
         .build()
 }
 
@@ -1440,6 +1423,8 @@ pub fn cmd_event(
     would: bool,
     part: Option<(usize, usize)>,
 ) -> Value {
+    // autorewritten
+    let archiver = part.map(|(part, parts)| Obj::new().set("part", part).set("parts", parts));
     event("cmd")
         .set("stage", stage)
         .set("n", n)
@@ -1447,15 +1432,12 @@ pub fn cmd_event(
         .set("kind", kind(c))
         .set("argv", argv_json(c))
         .set("env", env_of(c))
-        .set("why", c.why.clone())
-        .set("path", c.write.clone())
-        .set("dev", c.check.as_ref().map(|(d, _)| d.clone()))
+        .set("why", c.why.as_deref())
+        .set("path", c.write.as_deref())
+        .set("dev", checked_dev(c))
         .set("stdin_bytes", c.stdin.as_deref().map(str::len))
         .set("private", c.private)
-        .set(
-            "archiver",
-            part.map(|(p, ps)| Obj::new().set("part", p).set("parts", ps).build()),
-        )
+        .set("archiver", archiver)
         .set("would", would)
         .build()
 }
@@ -1469,10 +1451,13 @@ pub struct FailFacts {
     pub tail: Vec<String>,
 }
 
-/// The `failed` event: CODE in STAGE at step N (none for a failure of the
-/// run's own, a lock or a write after the steps: then `program` and
-/// `argv` are null), C the step, TEXT the
-/// failure as text mode's standard error words it, LOG the log's path.
+/// The longest line of standard error in a `failed` event's `tail`, in bytes.
+const TAIL_LINE_MAX: usize = 4 << 10;
+
+/// The `failed` event: CODE in STAGE at step N, which is C; TEXT the failure
+/// as text mode's standard error words it, LOG the log's path.  A failure of
+/// the run's own (a lock, a write after the steps) has no N and no C: then
+/// `program` and `argv` are null.
 pub fn failed_event(
     stage: Option<&str>,
     n: Option<usize>,
@@ -1482,67 +1467,63 @@ pub fn failed_event(
     text: &str,
     log: Option<&str>,
 ) -> Obj {
-    let program = c.and_then(program_of);
+    // autorewritten
+    let tail = facts.tail.iter().map(|l| clipped(l, TAIL_LINE_MAX));
     event("failed")
         .set("stage", stage)
         .set("n", n)
         .set("code", code.as_str())
-        .set("program", program)
-        .set("argv", c.map_or(Value::Null, argv_json))
+        .set("program", c.and_then(program_of))
+        .set("argv", c.map(argv_json))
         .set("status", facts.status)
         .set("signal", facts.signal)
         .set("text", clipped(text, EVENT_TEXT_MAX))
-        .set(
-            "tail",
-            facts
-                .tail
-                .iter()
-                .map(|l| clipped(l, 4096))
-                .collect::<Vec<_>>(),
-        )
+        .set("tail", tail.collect::<Vec<_>>())
         .set("log", log)
 }
 
-/// The program step C runs, by its file name: past a leading `chroot DIR`
-/// and `env NAME=VALUE...` (`chroot /mnt/bko-target grub-install ...` is
-/// grub-install's), and past `sh -c GRUB_KEEP_FALLBACK sh`, which runs
-/// grub-install as its arguments say; vgcfgrestore's behind its look at the
-/// mappings (load/vgname.rs) is vgcfgrestore's.  None for a step that runs
-/// nothing.
+/// The program step C runs, by its file name; None for a step that runs
+/// nothing.  Past a leading `chroot DIR` and `env NAME=VALUE...` (`chroot
+/// /mnt/bko-target grub-install ...` is grub-install's), and past `sh -c
+/// GRUB_KEEP_FALLBACK sh`, which runs grub-install as its arguments say;
+/// vgcfgrestore's behind its look at the mappings (load/vgname.rs) is
+/// vgcfgrestore's.
 pub fn program_of(c: &Cmd) -> Option<String> {
+    // autorewritten
     if let Some(argv) = super::vgname::vgcfgrestore_of(c) {
         return argv.first().cloned();
     }
-    let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
-    let mut i = 0;
-    while i < c.argv.len() {
-        match base(&c.argv[i]).as_str() {
-            "chroot" => i += 2,
+    let mut argv = c.argv.as_slice();
+    while let [program, args @ ..] = argv {
+        argv = match file_name(program) {
+            "chroot" => args.get(1..).unwrap_or_default(),
             "env" => {
-                i += 1;
-                while c
-                    .argv
-                    .get(i)
-                    .is_some_and(|a| a.contains('=') && !a.starts_with('-'))
-                {
-                    i += 1;
-                }
+                let is_setting = |a: &&String| a.contains('=') && !a.starts_with('-');
+                &args[args.iter().take_while(is_setting).count()..]
             }
-            "sh" if c.argv.get(i + 2).map(String::as_str) == Some(GRUB_KEEP_FALLBACK) => i += 4,
-            p => return Some(p.to_string()),
-        }
+            "sh" if args.get(1).map(String::as_str) == Some(GRUB_KEEP_FALLBACK) => {
+                args.get(3..).unwrap_or_default()
+            }
+            name => return Some(name.to_string()),
+        };
     }
-    c.argv.first().map(|a| base(a))
+    // Nothing behind them: the first is the program.
+    c.argv.first().map(|a| file_name(a).to_string())
 }
 
-/// The `end` event.
-/// The last event; LACKING: how many btrfs snapshots the restored system lacks.
+/// The last part of PATH, a program's.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The `end` event, the last.  LACKING: how many btrfs snapshots the restored
+/// system lacks (`snapshots_missing`, there only when it lacks any).
 pub fn end_event(exit: u8, stopped: bool, secs: f64, lacking: usize) -> Value {
     event("end")
         .set("exit", exit)
         .set("stopped", stopped)
         .set("secs", secs)
-        .set_some("snapshots_missing", Some(lacking).filter(|n| *n > 0))
+        .set_some("snapshots_missing", (lacking > 0).then_some(lacking))
         .build()
 }
 
@@ -1551,23 +1532,19 @@ pub fn secs(d: std::time::Duration) -> f64 {
     (d.as_secs_f64() * 100.0).round() / 100.0
 }
 
-/// LINE without its terminal colour codes (ESC [ ... final byte).
+/// LINE without its terminal colour codes (ESC [ ... final byte), and without
+/// any other ESC.
 pub fn strip_ansi(line: &str) -> String {
+    // autorewritten
     let mut out = String::with_capacity(line.len());
-    let mut it = line.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&d) {
-                        break;
-                    }
-                }
-            }
-            continue;
+    let mut rest = line.chars().peekable();
+    while let Some(c) = rest.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if rest.next_if_eq(&'[').is_some() {
+            // Up to the final byte, that one too.
+            rest.by_ref().find(|c| ('@'..='~').contains(c));
         }
-        out.push(c);
     }
     out
 }
@@ -1577,33 +1554,33 @@ pub fn strip_ansi(line: &str) -> String {
 /// doesn't say; None for any other line (its text output, a line that
 /// isn't JSON or isn't a status).
 pub fn archiver_status(line: &str) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-    let l = line.trim();
-    if !l.starts_with('{') {
+    // autorewritten
+    let line = line.trim();
+    if !line.starts_with('{') {
         return None;
     }
-    let v = crate::json::parse(l).ok()?;
-    if v.get_str("message_type") != Some("status") {
-        return None;
-    }
-    Some((
-        v.get_u64("bytes_done"),
-        v.get_u64("total_bytes"),
-        v.get_u64("seconds_elapsed"),
-    ))
+    let v = crate::json::parse(line).ok()?;
+    (v.get_str("message_type") == Some("status")).then(|| {
+        (
+            v.get_u64("bytes_done"),
+            v.get_u64("total_bytes"),
+            v.get_u64("seconds_elapsed"),
+        )
+    })
 }
 
 /// One of the archiver's warning lines on its standard error, colour codes
 /// stripped: (its text, after `[WARN] `, and the item a restore's names,
 /// `[WARN] restore PATH: ...`'s PATH).  None for any other line.
 pub fn archiver_warning(line: &str) -> Option<(String, Option<String>)> {
-    let l = strip_ansi(line);
-    let (_, rest) = l.split_once("[WARN] ")?;
-    let text = rest.trim_end().to_string();
+    let line = strip_ansi(line);
+    let (_, text) = line.split_once("[WARN] ")?;
+    let text = text.trim_end();
     let item = text
         .strip_prefix("restore ")
-        .and_then(|r| r.split_once(": "))
-        .map(|(p, _)| p.to_string());
-    Some((text, item))
+        .and_then(|rest| rest.split_once(": "))
+        .map(|(path, _)| path.to_string());
+    Some((text.to_string(), item))
 }
 
 #[cfg(test)]

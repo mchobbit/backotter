@@ -1410,325 +1410,279 @@ fn entry_ask(devs: &[Dev<'_>], entry: &Value, container: Option<&Dev<'_>>) -> As
     )
 }
 
-/// A file's lines, its own and its drop-ins', in order (the drop-ins
-/// sorted), for settings whose last one wins.
+/// The text of FILE and then of its drop-ins, the files of DIRS whose names end
+/// in EXT, for settings whose last one wins.
 fn with_dropins(sys: &Sys, file: &str, dirs: &[&str], ext: &str) -> String {
-    let mut t = small(sys, file).unwrap_or_default();
-    for d in dirs {
-        for f in sys.list(d) {
-            if f.ends_with(ext) {
-                t.push('\n');
-                t.push_str(&small(sys, &format!("{d}/{f}")).unwrap_or_default());
-            }
-        }
-    }
-    t
+    let dropins = dirs.iter().flat_map(|dir| files_ending(sys, dir, ext));
+    let texts = std::iter::once(file.to_string())
+        .chain(dropins)
+        .map(|f| small(sys, &f).unwrap_or_default());
+    texts.collect::<Vec<_>>().join("\n")
 }
 
 /// The value of the last `KEY=` in T (shell words joined).
 fn last_assign(t: &str, key: &str) -> Option<String> {
-    crate::boot::parse_shell_assignments(t)
-        .into_iter()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v)
+    // The parser gives only the last one of each key.
+    let mut assignments = crate::boot::parse_shell_assignments(t).into_iter();
+    assignments.find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-/// The last of mkinitramfs's files to set KEYMAP, and to what, in the order
-/// it reads them: initramfs.conf; /usr/share's conf.d, less the names
-/// /etc's has too; /etc's conf.d; then the packages' conf-hooks.d, so
-/// cryptsetup-initramfs's `y` and ZFS's beat initramfs.conf's stock `n`.
-/// A file that is missing or can't be read changes nothing.
+/// What a prompt takes its keys through.
+enum Keymap {
+    /// The kernel's or the firmware's own US: no keymap is loaded.
+    Us,
+    /// The console keymap of this name.
+    Named(String),
+    /// A map without a name that setupcon compiled, and its layout when known.
+    Compiled(Option<Xkb>),
+    /// Not known to bko-holt.
+    Unknown,
+}
+
+impl Prompt {
+    fn new(where_: &'static str, builder: Option<String>, keymap: Keymap, why: String) -> Prompt {
+        // autorewritten
+        let (native, us_fallback, xkb) = match keymap {
+            Keymap::Us => (None, Some(true), us()),
+            Keymap::Named(name) => {
+                let xkb = to_xkb(None, &name).map(|(xkb, _)| xkb);
+                (Some(name), Some(false), xkb)
+            }
+            Keymap::Compiled(xkb) => (None, Some(false), xkb),
+            Keymap::Unknown => (None, None, None),
+        };
+        Prompt {
+            where_,
+            builder,
+            native,
+            us_fallback,
+            why,
+            xkb,
+        }
+    }
+
+    /// No prompt at all.
+    fn none(why: &str) -> Prompt {
+        Prompt::new("none", None, Keymap::Unknown, why.to_string())
+    }
+}
+
+/// The keymap the console loads: the kernel command line's before the file's.
+fn console_keymap(console: &Console) -> Option<Keymap> {
+    let name = console.cmdline.as_ref().or(console.native.as_ref())?;
+    Some(Keymap::Named(name.clone()))
+}
+
+/// The last of mkinitramfs's files to set KEYMAP, and to what, in the order it
+/// reads them: initramfs.conf; /usr/share's conf.d, less the names /etc's has
+/// too; /etc's conf.d; then the packages' conf-hooks.d, so that the `y` of
+/// cryptsetup-initramfs and of ZFS beats initramfs.conf's stock `n`.  A file
+/// that is missing or can't be read changes nothing.
 fn initramfs_tools_keymap(sys: &Sys) -> (String, String) {
+    // autorewritten
     const ETC: &str = "/etc/initramfs-tools";
     const USR: &str = "/usr/share/initramfs-tools";
     // As the shell's `*` gives them.
-    let names = |d: String| {
-        let mut v = sys.list(&d);
-        v.retain(|f| !f.starts_with('.'));
-        v.sort();
-        v
+    let names = |dir: String| {
+        let mut names = sys.list(&dir);
+        names.retain(|f| !f.starts_with('.'));
+        names.sort();
+        names
     };
-    // The names mkinitramfs takes from a conf.d.
-    let takes = |f: &str| {
-        f.starts_with(char::is_alphanumeric)
-            && f.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
-            && !f.contains(".dpkg-")
-    };
-    let own = names(format!("{ETC}/conf.d"));
+    let etc = names(format!("{ETC}/conf.d"));
+    let mut usr = names(format!("{USR}/conf.d"));
+    usr.retain(|f| !etc.contains(f));
+    let hooks = names(format!("{USR}/conf-hooks.d"));
+
+    let conf_d = |f: &String| mkinitramfs_takes(f).then(|| format!("conf.d/{f}"));
     let mut files = vec![(ETC, "initramfs.conf".to_string())];
-    for f in names(format!("{USR}/conf.d")) {
-        if takes(&f) && !own.contains(&f) {
-            files.push((USR, format!("conf.d/{f}")));
-        }
-    }
-    files.extend(own.iter().filter(|f| takes(f)).map(|f| (ETC, format!("conf.d/{f}"))));
-    for f in names(format!("{USR}/conf-hooks.d")) {
-        files.push((USR, format!("conf-hooks.d/{f}")));
-    }
-    let mut last = ("initramfs.conf".to_string(), "n".to_string());
-    for (dir, f) in files {
-        if let Some(k) = small(sys, &format!("{dir}/{f}")).and_then(|t| last_assign(&t, "KEYMAP")) {
-            last = (f, k);
-        }
-    }
-    last
+    files.extend(usr.iter().filter_map(conf_d).map(|f| (USR, f)));
+    files.extend(etc.iter().filter_map(conf_d).map(|f| (ETC, f)));
+    files.extend(hooks.iter().map(|f| (USR, format!("conf-hooks.d/{f}"))));
+    files
+        .into_iter()
+        .filter_map(|(dir, f)| {
+            let keymap = last_assign(&small(sys, &format!("{dir}/{f}"))?, "KEYMAP")?;
+            Some((f, keymap))
+        })
+        .reduce(|_, later| later)
+        .unwrap_or_else(|| ("initramfs.conf".to_string(), "n".to_string()))
+}
+
+/// Whether mkinitramfs reads a conf.d file of this NAME.
+fn mkinitramfs_takes(name: &str) -> bool {
+    name.starts_with(char::is_alphanumeric)
+        && name.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
+        && !name.contains(".dpkg-")
 }
 
 /// The console's map as setupcon (console-setup: Debian's family, Chimera)
-/// loads it.
-enum Setupcon {
-    /// Made from /etc/default/keyboard's layout, the first it names (None:
-    /// not a name of XKB's), whatever X11's own configuration says.
-    Layout(Option<Xkb>),
-    /// The file KMAP names, as it is, in the place of that layout.
-    File,
-    /// No layout is named: US.
-    Unset,
-}
-
-fn setupcon_map(sys: &Sys) -> Setupcon {
+/// loads it, and what a prompt that takes it adds to its `why`: compiled from
+/// /etc/default/keyboard's first layout, whatever X11's own configuration says,
+/// or the file KMAP names in place of that.  None when no layout is named: US.
+fn setupcon_map(sys: &Sys) -> Option<(Keymap, &'static str)> {
+    // autorewritten
     const CONF: &str = "/etc/default/keyboard";
-    // It reads console-setup's file first, and ignores a KMAP that isn't
-    // there.
-    let t = ["/etc/default/console-setup", CONF].map(|f| small(sys, f).unwrap_or_default());
-    if last_assign(&t.join("\n"), "KMAP").is_some_and(|k| !k.is_empty() && sys.is_file(&k)) {
-        return Setupcon::File;
+    // It reads console-setup's file first, and ignores a KMAP that isn't there.
+    let confs = ["/etc/default/console-setup", CONF].map(|f| small(sys, f).unwrap_or_default());
+    if last_assign(&confs.join("\n"), "KMAP").is_some_and(|map| !map.is_empty() && sys.is_file(&map)) {
+        let note = ", but KMAP names another map, whose layout isn't known";
+        return Some((Keymap::Compiled(None), note));
     }
-    shell_xkb(
-        sys,
-        CONF,
-        ["XKBMODEL", "XKBLAYOUT", "XKBVARIANT", "XKBOPTIONS"],
-    )
-    .map_or(Setupcon::Unset, |c| {
-        Setupcon::Layout(c.layout.and_then(|l| first_xkb(&l, c.variant.as_deref())))
-    })
+    let conf = shell_xkb(sys, CONF, XKB_KEYS)?;
+    let xkb = first_xkb(&conf.layout?, conf.variant.as_deref());
+    Some((Keymap::Compiled(xkb), ""))
 }
 
-/// What a prompt says of `Setupcon::File`, after its WHY.
-const KMAP_WHY: &str = ", but KMAP names another map, whose layout isn't known";
-
-/// The initramfs's prompt map, by its builder.
+/// The initramfs's prompt, by the BUILDER that made it.
 fn initramfs_prompt(sys: &Sys, builder: Option<&str>, console: &Console) -> Prompt {
-    let native = console.cmdline.clone().or_else(|| console.native.clone());
-    let to = |n: &Option<String>| n.as_deref().and_then(|n| to_xkb(None, n)).map(|x| x.0);
-    let mk = |native: Option<String>, us_fallback: Option<bool>, why: String, x: Option<Xkb>| Prompt {
-        where_: "initramfs",
-        builder: builder.map(shown),
-        native,
-        us_fallback,
-        why,
-        xkb: x,
+    // autorewritten
+    let (keymap, why) = match builder {
+        Some("initramfs-tools") => initramfs_tools_map(sys),
+        Some("dracut") => dracut_map(sys, console),
+        Some("mkinitcpio") => mkinitcpio_map(sys, console),
+        Some("booster") => booster_map(sys, console),
+        Some("mkinitfs") => mkinitfs_map(sys, console),
+        Some(other) => {
+            let why = format!("{}'s start-up prompt map isn't known to bko-holt", shown(other));
+            (Keymap::Unknown, why)
+        }
+        None => (Keymap::Unknown, "the initramfs builder isn't known".to_string()),
     };
-    let loads = |why: String| {
-        if native.is_some() {
-            let x = to(&native);
-            mk(native.clone(), Some(false), why, x)
-        } else {
-            mk(
-                None,
-                Some(true),
-                format!("{why}, but no console keymap is named"),
-                us(),
-            )
-        }
-    };
-    let fallback = |why: String| mk(None, Some(true), why, us());
-    match builder {
-        Some("initramfs-tools") => {
-            let (file, k) = initramfs_tools_keymap(sys);
-            let why = format!("{} KEYMAP={}", shown(&file), shown(&k));
-            // Debian's hooks/keymap wants y or Y, and has console-setup's
-            // setupcon compile the map from /etc/default/keyboard (us when
-            // that names no layout).  Ubuntu's own hook, in
-            // keyboard-configuration, copies the same map where FRAMEBUFFER
-            // is set: the two conf-hooks.d files set it beside KEYMAP.
-            if k != "y" && k != "Y" {
-                fallback(why)
-            } else if !sys.is_file("/bin/setupcon") {
-                fallback(format!("{why}, but console-setup isn't installed"))
-            } else {
-                match setupcon_map(sys) {
-                    Setupcon::Layout(x) => mk(None, Some(false), why, x),
-                    Setupcon::File => mk(None, Some(false), why + KMAP_WHY, None),
-                    Setupcon::Unset => {
-                        fallback(format!("{why}, but /etc/default/keyboard names no layout"))
-                    }
-                }
-            }
-        }
-        Some("dracut") => {
-            let t = with_dropins(
-                sys,
-                "/etc/dracut.conf",
-                &["/usr/lib/dracut/dracut.conf.d", "/etc/dracut.conf.d"],
-                ".conf",
-            );
-            let omitted = t.lines().any(|l| {
-                let l = l.split('#').next().unwrap_or("");
-                l.contains("omit_dracutmodules") && l.split(['"', ' ', '=', '+']).any(|w| w == "i18n")
-            });
-            if omitted {
-                fallback("dracut.conf omits the i18n module".to_string())
-            } else {
-                loads("dracut's i18n module loads vconsole.conf's KEYMAP".to_string())
-            }
-        }
-        Some("mkinitcpio") => {
-            let t = with_dropins(sys, "/etc/mkinitcpio.conf", &["/etc/mkinitcpio.conf.d"], ".conf");
-            let hooks: Vec<String> = t
-                .lines()
-                .map(|l| l.split('#').next().unwrap_or("").trim())
-                .filter_map(|l| l.strip_prefix("HOOKS="))
-                .last()
-                .map(|h| {
-                    h.trim_matches(|c| c == '(' || c == ')' || c == '"')
-                        .split_whitespace()
-                        .map(|w| w.trim_matches(|c| c == '(' || c == ')' || c == '"').to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let at = |names: &[&str]| hooks.iter().position(|h| names.contains(&h.as_str()));
-            let km = at(&["keymap", "sd-vconsole"]);
-            let enc = at(&["encrypt", "sd-encrypt"]);
-            match (km, enc) {
-                (Some(k), Some(e)) if k > e => fallback(format!(
-                    "mkinitcpio HOOKS has {} after {}",
-                    shown(&hooks[k]),
-                    shown(&hooks[e])
-                )),
-                (Some(k), _) => loads(format!("mkinitcpio HOOKS has {}", shown(&hooks[k]))),
-                (None, _) => fallback("mkinitcpio HOOKS has neither keymap nor sd-vconsole".to_string()),
-            }
-        }
-        Some("booster") => {
-            let on = small(sys, "/etc/booster.yaml").is_some_and(|t| {
-                t.lines().any(|l| {
-                    let l = l.split('#').next().unwrap_or("").trim();
-                    l.strip_prefix("vconsole:")
-                        .is_some_and(|v| v.trim() == "true")
-                })
-            });
-            if on {
-                loads("booster.yaml vconsole: true".to_string())
-            } else {
-                fallback("booster.yaml has no vconsole: true".to_string())
-            }
-        }
-        Some("mkinitfs") => {
-            let f = assignment(sys, "/etc/mkinitfs/mkinitfs.conf", "features").unwrap_or_default();
-            if f.split_whitespace().any(|w| w == "keymap") {
-                loads("mkinitfs.conf features has keymap".to_string())
-            } else {
-                fallback("mkinitfs.conf features has no keymap".to_string())
-            }
-        }
-        Some(b) => mk(
-            None,
-            None,
-            format!("{}'s start-up prompt map isn't known to bko-holt", shown(b)),
-            None,
-        ),
-        None => mk(
-            None,
-            None,
-            "the initramfs builder isn't known".to_string(),
-            None,
-        ),
+    Prompt::new("initramfs", builder.map(shown), keymap, why)
+}
+
+/// The map of an initramfs that loads the console's keymap, by WHY.
+fn as_console(console: &Console, why: &str) -> (Keymap, String) {
+    match console_keymap(console) {
+        Some(keymap) => (keymap, why.to_string()),
+        None => (Keymap::Us, format!("{why}, but no console keymap is named")),
     }
 }
 
-/// GRUB's own prompt (Manjaro's LUKS1 /boot): US unless grub.cfg loads a
-/// keymap (grub-kbdcomp's .gkb) and takes keys through it (`terminal_input
-/// at_keyboard`: GRUB's keymaps work only there).
+/// Debian's hooks/keymap wants KEYMAP to be y or Y, and has console-setup's
+/// setupcon compile the map.  Ubuntu's own hook, in keyboard-configuration,
+/// copies the same map where FRAMEBUFFER is set, which the two packages'
+/// conf-hooks.d files do beside KEYMAP.
+fn initramfs_tools_map(sys: &Sys) -> (Keymap, String) {
+    // autorewritten
+    let (file, value) = initramfs_tools_keymap(sys);
+    let why = format!("{} KEYMAP={}", shown(&file), shown(&value));
+    if !matches!(value.as_str(), "y" | "Y") {
+        return (Keymap::Us, why);
+    }
+    if !sys.is_file("/bin/setupcon") {
+        return (Keymap::Us, format!("{why}, but console-setup isn't installed"));
+    }
+    match setupcon_map(sys) {
+        Some((keymap, note)) => (keymap, why + note),
+        None => (Keymap::Us, why + ", but /etc/default/keyboard names no layout"),
+    }
+}
+
+fn dracut_map(sys: &Sys, console: &Console) -> (Keymap, String) {
+    // autorewritten
+    let dirs = ["/usr/lib/dracut/dracut.conf.d", "/etc/dracut.conf.d"];
+    let conf = with_dropins(sys, "/etc/dracut.conf", &dirs, ".conf");
+    let omits_i18n =
+        |l: &str| l.contains("omit_dracutmodules") && l.split(['"', ' ', '=', '+']).any(|word| word == "i18n");
+    if conf.lines().map(uncommented).any(omits_i18n) {
+        (Keymap::Us, "dracut.conf omits the i18n module".to_string())
+    } else {
+        as_console(console, "dracut's i18n module loads vconsole.conf's KEYMAP")
+    }
+}
+
+/// mkinitcpio runs its HOOKS in order: a keymap loaded after the passphrase was
+/// asked is too late.  A hook in single quotes isn't recognised.
+fn mkinitcpio_map(sys: &Sys, console: &Console) -> (Keymap, String) {
+    // autorewritten
+    let conf = mkinitcpio_conf(sys);
+    let hooks = mkinitcpio_words(&conf, "HOOKS", &['(', ')', '"']).unwrap_or_default();
+    let first_of = |names: [&str; 2]| hooks.iter().position(|hook| names.contains(hook));
+    let Some(loads) = first_of(["keymap", "sd-vconsole"]) else {
+        let why = "mkinitcpio HOOKS has neither keymap nor sd-vconsole";
+        return (Keymap::Us, why.to_string());
+    };
+    let why = format!("mkinitcpio HOOKS has {}", hooks[loads]);
+    match first_of(["encrypt", "sd-encrypt"]) {
+        Some(asks) if asks < loads => (Keymap::Us, format!("{why} after {}", hooks[asks])),
+        _ => as_console(console, &why),
+    }
+}
+
+fn booster_map(sys: &Sys, console: &Console) -> (Keymap, String) {
+    let conf = small(sys, crate::boot::BOOSTER_YAML).unwrap_or_default();
+    let mut vconsole = settings(&conf).filter_map(|l| l.strip_prefix("vconsole:"));
+    if vconsole.any(|v| v.trim() == "true") {
+        as_console(console, "booster.yaml vconsole: true")
+    } else {
+        (Keymap::Us, "booster.yaml has no vconsole: true".to_string())
+    }
+}
+
+/// mkinitfs: Alpine's.
+fn mkinitfs_map(sys: &Sys, console: &Console) -> (Keymap, String) {
+    let features = assignment(sys, "/etc/mkinitfs/mkinitfs.conf", "features").unwrap_or_default();
+    if features.split_whitespace().any(|f| f == "keymap") {
+        as_console(console, "mkinitfs.conf features has keymap")
+    } else {
+        (Keymap::Us, "mkinitfs.conf features has no keymap".to_string())
+    }
+}
+
+/// GRUB's own prompt (Manjaro's LUKS1 /boot), which asks for WHAT: US unless
+/// grub.cfg loads a keymap (grub-kbdcomp's .gkb) and takes keys through it
+/// (`terminal_input at_keyboard`: GRUB's keymaps work only there).
 fn grub_prompt(sys: &Sys, what: &str) -> Prompt {
-    let cfg: Vec<String> = ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"]
-        .iter()
-        .filter_map(|f| small(sys, f))
-        .collect();
-    let lines = || cfg.iter().flat_map(|t| t.lines().map(str::trim));
-    let at_keyboard = lines().any(|l| {
-        l.strip_prefix("terminal_input")
-            .is_some_and(|r| r.split_whitespace().any(|w| w == "at_keyboard"))
-    });
-    let km = lines()
+    // autorewritten
+    let cfg = ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"].map(|f| small(sys, f).unwrap_or_default());
+    let cfg = cfg.join("\n");
+    let commands = || cfg.lines().map(str::trim);
+    let at_keyboard = commands()
+        .filter_map(|l| l.strip_prefix("terminal_input"))
+        .any(|inputs| inputs.split_whitespace().any(|input| input == "at_keyboard"));
+    let named = commands()
         .filter_map(|l| l.strip_prefix("keymap "))
         .find_map(keymap_name);
-    match km {
-        Some(k) if at_keyboard => {
-            let x = to_xkb(None, &k).map(|x| x.0);
-            Prompt {
-                where_: "grub",
-                builder: Some("grub".to_string()),
-                native: Some(k),
-                us_fallback: Some(false),
-                why: format!("GRUB_ENABLE_CRYPTODISK=y ({what}), and grub.cfg loads a keymap for at_keyboard"),
-                xkb: x,
-            }
-        }
-        km => Prompt {
-            where_: "grub",
-            builder: Some("grub".to_string()),
-            native: None,
-            us_fallback: Some(true),
-            why: match km {
-                Some(_) => format!(
-                    "GRUB_ENABLE_CRYPTODISK=y ({what}); grub.cfg loads a keymap but not terminal_input at_keyboard"
-                ),
-                None => format!("GRUB_ENABLE_CRYPTODISK=y ({what}), and grub.cfg loads no keymap"),
-            },
-            xkb: us(),
-        },
-    }
+    let (keymap, how) = match named {
+        Some(name) if at_keyboard => (Keymap::Named(name), ", and grub.cfg loads a keymap for at_keyboard"),
+        Some(_) => (
+            Keymap::Us,
+            "; grub.cfg loads a keymap but not terminal_input at_keyboard",
+        ),
+        None => (Keymap::Us, ", and grub.cfg loads no keymap"),
+    };
+    let why = format!("GRUB_ENABLE_CRYPTODISK=y ({what}){how}");
+    Prompt::new("grub", Some("grub".to_string()), keymap, why)
 }
 
 /// The running system's prompt (systemd-cryptsetup, Debian's cryptdisks,
-/// zfs-load-key), after the console's map is loaded: the console's own
-/// keymap, Debian's setupcon map (`setupcon_map`), else the kernel's US.
+/// zfs-load-key) for WHAT, after the console's map is loaded: the console's own
+/// keymap, else setupcon's map where that has the console's, else the kernel's
+/// US.
 fn system_prompt(sys: &Sys, console: &Console, what: &str) -> Prompt {
-    let native = console.cmdline.clone().or_else(|| console.native.clone());
-    let mk = |native: Option<String>, us_fallback: bool, why: String, x: Option<Xkb>| Prompt {
-        where_: "system",
-        builder: None,
-        native,
-        us_fallback: Some(us_fallback),
-        why,
-        xkb: x,
+    let map = match console_keymap(console) {
+        Some(keymap) => Some((keymap, "")),
+        None if console.source.as_deref() == Some("/etc/default/keyboard") => setupcon_map(sys),
+        None => None,
     };
-    let why = format!("{what}: asked after start-up, with the console's map");
-    if let Some(n) = native {
-        let x = to_xkb(None, &n).map(|x| x.0);
-        return mk(Some(n), false, why, x);
-    }
-    let map = if console.source.as_deref() == Some("/etc/default/keyboard") {
-        setupcon_map(sys)
-    } else {
-        Setupcon::Unset
-    };
-    match map {
-        Setupcon::Layout(x) => mk(None, false, why, x),
-        Setupcon::File => mk(None, false, why + KMAP_WHY, None),
-        Setupcon::Unset => mk(
-            None,
-            true,
-            format!("{why}, and no console keymap is named"),
-            us(),
-        ),
-    }
+    let (keymap, note) = map.unwrap_or((Keymap::Us, ", and no console keymap is named"));
+    let why = format!("{what}: asked after start-up, with the console's map{note}");
+    Prompt::new("system", None, keymap, why)
 }
 
 /// One entry of the `prompts` list: a container, the prompt that asks its
-/// passphrase (`where`) and that prompt's layout (holt-json.md's open
-/// question 34).
+/// passphrase (`where`) and that prompt's layout.
 struct Entry {
     ask: Ask,
     where_: &'static str,
     xkb: Option<Xkb>,
 }
 
-/// The most entries `prompts` lists; with more it is null (the section
-/// stays under the stick's 16 KiB, `stick::SECTION_MAX`; a list that
-/// doesn't fit is null too).
+/// The most entries `prompts` lists; with more it is null (the section stays
+/// under the stick's 16 KiB, `stick::SECTION_MAX`; a list that doesn't fit is
+/// null too).
 const PROMPTS_MAX: usize = 32;
 
 /// The objects in V, at any depth, V itself included; an object comes before
@@ -1819,131 +1773,115 @@ fn softraid_asks(storage: &Value) -> Vec<Ask> {
     volumes.map(ask).collect()
 }
 
-/// The section's `boot_prompt`, and its `prompts` (None: not known, a dump
-/// with no /).
+/// The section's `boot_prompt`, and its `prompts` (None: not known, a dump with
+/// no /).
 fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console) -> (Prompt, Option<Vec<Entry>>) {
-    let none = |why: &str| Prompt {
-        where_: "none",
-        builder: None,
-        native: None,
-        us_fallback: None,
-        why: why.to_string(),
-        xkb: None,
-    };
-    let us_at = |where_: &'static str, builder: &str, why: &str| Prompt {
-        where_,
-        builder: Some(builder.to_string()),
-        native: None,
-        us_fallback: Some(true),
-        why: why.to_string(),
-        xkb: us(),
-    };
-    let entries = |asks: &[Ask], p: &Prompt| -> Vec<Entry> {
-        asks.iter()
-            .map(|a| Entry {
-                ask: a.clone(),
-                where_: a.at.unwrap_or(p.where_),
-                xkb: p.xkb.clone(),
-            })
-            .collect()
-    };
+    // autorewritten
     match inp.fam {
-        None => {
-            let a = linux_asks(inp.storage, initramfs_keyed(sys));
-            let grub = with_dropins(sys, "/etc/default/grub", &["/etc/default/grub.d"], ".cfg");
-            let cryptodisk = last_assign(&grub, "GRUB_ENABLE_CRYPTODISK")
-                .is_some_and(|v| matches!(v.as_str(), "y" | "true"));
-            // GRUB asks first when it must open /boot's container itself.
-            // (Without a / in the dump, as before the review of RT10l: the
-            // setting alone, when anything is encrypted.)
-            let grub_p = (cryptodisk && a.boot_encrypted && (!a.no_root || !a.early.is_empty())).then(|| {
-                let what = if a.no_root {
-                    names(&a.early)
-                } else {
-                    "/boot is in a LUKS container".to_string()
-                };
-                grub_prompt(sys, &what)
-            });
-            let early_p = (!a.early.is_empty()).then(|| {
-                let mut p = initramfs_prompt(sys, inp.generator, console);
-                p.why = format!("{} ({})", p.why, names(&a.early));
-                p
-            });
-            let later = (!a.late.is_empty()).then(|| system_prompt(sys, console, &names(&a.late)));
-            // Each container at each prompt that asks it: GRUB's, then the
-            // initramfs's (a container GRUB opened is asked again there
-            // unless the initramfs has a key for it: crypttab's key file,
-            // `initramfs_keyed`), then the running system's.  Not known
-            // without a /.
-            let list = (!a.no_root).then(|| {
-                let mut v = Vec::new();
-                if let Some(p) = &grub_p {
-                    v.extend(entries(&a.boot, p));
-                }
-                if let Some(p) = &early_p {
-                    v.extend(entries(&a.early, p));
-                }
-                if let Some(p) = &later {
-                    v.extend(entries(&a.late, p));
-                }
-                v
-            });
-            let first = grub_p.or(early_p);
-            let p = match (first, later) {
-                (None, None) => none("no encrypted container asks for a passphrase at start-up"),
-                (Some(p), None) => p,
-                (None, Some(q)) => q,
-                (Some(p), Some(q)) if p.xkb.is_some() && p.xkb == q.xkb => Prompt {
-                    why: format!("{}; {}", p.why, q.why),
-                    ..p
-                },
-                // Two prompts in different layouts (or one not known): one
-                // `boot_prompt` can't say which passphrase takes which, so
-                // it names no layout; `prompts` says (holt-json.md's open
-                // question 34).
-                (Some(p), Some(q)) => {
-                    let l = |x: &Option<Xkb>| x.as_ref().map_or("an unknown layout".to_string(), |x| x.0.clone());
-                    Prompt {
-                        where_: p.where_,
-                        builder: p.builder,
-                        native: None,
-                        us_fallback: None,
-                        why: format!(
-                            "two start-up prompts in different layouts: {} {} ({}), then the running system {} ({})",
-                            p.where_,
-                            l(&p.xkb),
-                            p.why,
-                            l(&q.xkb),
-                            q.why
-                        ),
-                        xkb: None,
-                    }
-                }
-            };
-            (p, list)
+        None => linux_prompts(sys, inp, console),
+        Some(Family::FreeBsd) => us_prompt(
+            geli_asks(inp.storage),
+            "loader",
+            "FreeBSD's loader asks for GELI passphrases with no keymap",
+            "no GELI provider asks for a passphrase",
+        ),
+        Some(Family::OpenBsd) => us_prompt(
+            softraid_asks(inp.storage),
+            "boot",
+            "OpenBSD's boot asks for a softraid CRYPTO or RAID1C passphrase with no keymap",
+            "no softraid CRYPTO or RAID1C volume asks for a passphrase",
+        ),
+        Some(_) => {
+            let why = "bko-holt restores no encrypted start-up on this system";
+            (Prompt::none(why), Some(Vec::new()))
         }
-        Some(Family::FreeBsd) => {
-            let asks = geli_asks(inp.storage);
-            if asks.is_empty() {
-                (none("no GELI provider asks for a passphrase"), Some(Vec::new()))
-            } else {
-                let p = us_at("loader", "loader", "FreeBSD's loader asks for GELI passphrases with no keymap");
-                let v = entries(&asks, &p);
-                (p, Some(v))
-            }
-        }
-        Some(Family::OpenBsd) => {
-            let asks = softraid_asks(inp.storage);
-            if asks.is_empty() {
-                (none("no softraid CRYPTO or RAID1C volume asks for a passphrase"), Some(Vec::new()))
-            } else {
-                let p = us_at("boot", "boot", "OpenBSD's boot asks for a softraid CRYPTO or RAID1C passphrase with no keymap");
-                let v = entries(&asks, &p);
-                (p, Some(v))
-            }
-        }
-        Some(_) => (none("bko-holt restores no encrypted start-up on this system"), Some(Vec::new())),
     }
+}
+
+/// The prompt for ASKS of a boot program, LOADER, that knows no keymap, which WHY
+/// says; no prompt, by `why_none`, when there are none.
+fn us_prompt(asks: Vec<Ask>, loader: &'static str, why: &str, why_none: &str) -> (Prompt, Option<Vec<Entry>>) {
+    if asks.is_empty() {
+        return (Prompt::none(why_none), Some(Vec::new()));
+    }
+    let prompt = Prompt::new(loader, Some(loader.to_string()), Keymap::Us, why.to_string());
+    let list = entries(asks, &prompt);
+    (prompt, Some(list))
+}
+
+/// ASKS, asked at PROMPT where they name no other place.
+fn entries(asks: Vec<Ask>, prompt: &Prompt) -> Vec<Entry> {
+    let entry = |ask: Ask| Entry {
+        where_: ask.at.unwrap_or(prompt.where_),
+        xkb: prompt.xkb.clone(),
+        ask,
+    };
+    asks.into_iter().map(entry).collect()
+}
+
+/// `boot_prompt` for Linux, where GRUB, the initramfs and the running system
+/// may each ask, in this order.
+fn linux_prompts(sys: &Sys, inp: &Input<'_>, console: &Console) -> (Prompt, Option<Vec<Entry>>) {
+    // autorewritten
+    let asks = linux_asks(inp.storage, initramfs_keyed(sys));
+    let cryptodisk = last_assign(&grub_defaults(sys), "GRUB_ENABLE_CRYPTODISK");
+    let cryptodisk = matches!(cryptodisk.as_deref(), Some("y" | "true"));
+    // Where /boot is isn't known without a /: the setting counts alone, when
+    // anything is encrypted.
+    let (boot_encrypted, what) = if asks.no_root {
+        (!asks.early.is_empty(), names(&asks.early))
+    } else {
+        (asks.boot_encrypted, "/boot is in a LUKS container".to_string())
+    };
+    let grub = (cryptodisk && boot_encrypted).then(|| grub_prompt(sys, &what));
+    let initramfs = (!asks.early.is_empty()).then(|| {
+        let mut prompt = initramfs_prompt(sys, inp.generator, console);
+        prompt.why = format!("{} ({})", prompt.why, names(&asks.early));
+        prompt
+    });
+    let system = (!asks.late.is_empty()).then(|| system_prompt(sys, console, &names(&asks.late)));
+
+    // A container GRUB opened is asked for again by the initramfs, unless that has
+    // a key for it: `linux_asks` leaves it out of `early` then.
+    let list = (!asks.no_root).then(|| {
+        [(asks.boot, &grub), (asks.early, &initramfs), (asks.late, &system)]
+            .into_iter()
+            .filter_map(|(asks, prompt)| Some(entries(asks, prompt.as_ref()?)))
+            .flatten()
+            .collect()
+    });
+    let prompt = match (grub.or(initramfs), system) {
+        (Some(first), Some(later)) => both_prompts(first, &later),
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => Prompt::none("no encrypted container asks for a passphrase at start-up"),
+    };
+    (prompt, list)
+}
+
+/// The one `boot_prompt` for FIRST and the running system's LATER: FIRST's when
+/// both take the same layout.  Else (or when one isn't known) it can't say which
+/// passphrase takes which, so it names no layout; `prompts` does.
+fn both_prompts(first: Prompt, later: &Prompt) -> Prompt {
+    // autorewritten
+    if first.xkb.is_some() && first.xkb == later.xkb {
+        return Prompt {
+            why: format!("{}; {}", first.why, later.why),
+            ..first
+        };
+    }
+    let layout = |p: &Prompt| match &p.xkb {
+        Some((layout, _)) => layout.clone(),
+        None => "an unknown layout".to_string(),
+    };
+    let why = format!(
+        "two start-up prompts in different layouts: {} {} ({}), then the running system {} ({})",
+        first.where_,
+        layout(&first),
+        first.why,
+        layout(later),
+        later.why
+    );
+    Prompt::new(first.where_, first.builder, Keymap::Unknown, why)
 }
 
 // ---- the users' desktops (--keyboard-desktop) ---------------------------------

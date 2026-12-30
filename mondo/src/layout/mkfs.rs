@@ -397,35 +397,38 @@ pub(super) fn f2fs(work: &mut Work<'_>, names: &[String]) {
     work.marks.guess("f2fs_features", paths, from, words);
 }
 
-/// The same of mkfs.nilfs2: 8 segments for files and 8 that it keeps free, and a block
-/// (2.2.11, run).
+/// What a NILFS2 has before its first segment: from the log of a real one.
+const HEAD: u64 = 4096;
+
+/// mkfs.nilfs2 makes none on less, with PER blocks of BLOCK bytes in a segment: 8 segments
+/// for files and 8 that it keeps free, and a block (2.2.11, run).
 pub(super) const fn nilfs2_least(block: u64, per: u64) -> u64 {
     16 * block * per + HEAD
 }
 
-/// What a NILFS2 has before its first segment: from the log of a real one.
-const HEAD: u64 = 4096;
-const BLOCKS_PER_SEGMENT: u64 = 2048;
+/// The usual number of blocks in a segment.
+const USUAL_SEGMENT: u64 = 2048;
 
-/// The blocks in a segment of the NILFS2 on NAME, with blocks of BLOCK bytes: the
-/// usual number, unless only another one goes with what `df` counts, which is whole
-/// segments.  And whether that shows it.
-fn segments(work: &Work<'_>, name: &str, block: u64) -> (u64, bool) {
-    let counted = df(work, name).filter(|_| !fs::resized(work, name));
-    let Some((total, ..)) = counted else {
-        return (BLOCKS_PER_SEGMENT, false);
-    };
+/// The blocks in a segment of the NILFS2 on NAME, with blocks of BLOCK bytes, if `df`
+/// shows it: it counts whole segments.  That is the usual number if that one goes with
+/// it, else the only one that does.
+fn shown_segment(work: &Work<'_>, name: &str, block: u64) -> Option<u64> {
+    // autorewritten
+    let (total, ..) = df(work, name).filter(|_| !fs::resized(work, name))?;
     let device = bytes(work, name);
     let fits = |per: &u64| {
-        let one = per * block;
-        let all = device / one * one;
+        let segment = per * block;
+        let all = device / segment * segment;
         all > 0 && total <= all && all - total <= HEAD
     };
-    let others = (4..16).map(|n| 1 << n).filter(|n| *n != BLOCKS_PER_SEGMENT);
+    // Powers of two, from 16 to 32768.
+    let others = (4..16).map(|n| 1 << n).filter(|n| *n != USUAL_SEGMENT);
     let mut others = others.filter(fits);
-    match (fits(&BLOCKS_PER_SEGMENT), others.next(), others.next()) {
-        (false, Some(n), None) => (n, true),
-        (known, ..) => (BLOCKS_PER_SEGMENT, known),
+    match (fits(&USUAL_SEGMENT), others.next(), others.next()) {
+        (true, ..) => Some(USUAL_SEGMENT),
+        // None, or the only one.
+        (false, only, None) => only,
+        (false, ..) => None,
     }
 }
 
@@ -435,53 +438,57 @@ fn segments(work: &Work<'_>, name: &str, block: u64) -> (u64, bool) {
 ///
 /// One is too small for its segments.
 pub(super) fn nilfs2(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
+    // autorewritten
+    /// In percent of the segments.
     const RESERVED: u64 = 5;
     let mine = mine(work, names, "nilfs2");
     if mine.is_empty() {
         return Ok(());
     }
-    let (mut paths, mut all, mut why) = (Vec::new(), Vec::new(), String::new());
+    let (mut paths, mut made, mut why) = (Vec::new(), Vec::new(), String::new());
     for name in &mine {
-        let at = format!("{}/content", work.path(name));
         let block = most(work, name).min(4096).max(sector(work, name)).max(1024);
-        let (per, known) = segments(work, name, block);
-        let size = bytes(work, name);
-        let least = nilfs2_least(block, per);
+        let shown = shown_segment(work, name, block);
+        let per = shown.unwrap_or(USUAL_SEGMENT);
+        let (size, least) = (bytes(work, name), nilfs2_least(block, per));
         if size < least {
             return Err(fs::small(&work.called(name), "nilfs2", size, least));
         }
-        let less = smaller(work, name, per * block + HEAD);
-        let in_all = if less.is_some() {
-            paths.push(format!("{at}/size_bytes"));
+        let at = format!("{}/content", work.path(name));
+        // The size is a guess only where it wasn't that of the whole device.  `df` leaves out
+        // what is no whole segment, and what is before the first.
+        let size_at = format!("{at}/size_bytes");
+        let in_all = if let Some(less) = smaller(work, name, per * block + HEAD) {
+            why += &less;
+            paths.push(size_at);
             format!(", {size} bytes in all")
         } else {
-            let at = format!("{at}/size_bytes");
-            work.marks.value(at, Whence::Derived, "the device's size");
+            work.marks
+                .value(size_at, Whence::Derived, "the device's size");
             String::new()
         };
-        why += &less.unwrap_or_default();
-        let keys = [
+        let guessed = [
             "features",
             "block_size",
             "blocks_per_segment",
             "reserved_segments_percentage",
         ];
-        paths.extend(keys.map(|k| format!("{at}/{k}")));
-        let known = if known { ", as `df` has them" } else { "" };
-        all.push(format!(
-            "on {}: blocks of {block} bytes, {per} in a segment{known}, {RESERVED} % of the \
+        paths.extend(guessed.map(|key| format!("{at}/{key}")));
+        let by_df = shown.map_or("", |_| ", as `df` has them");
+        made.push(format!(
+            "on {}: blocks of {block} bytes, {per} in a segment{by_df}, {RESERVED} % of the \
              segments kept free, no features{in_all}",
             work.called(name)
         ));
-        if let Some(c) = work.contents.get_mut(name) {
-            c.block_size = Some(block);
-            c.blocks_per_segment = Some(per);
-            c.reserved = Some(RESERVED);
-            c.bytes = Some(size);
+        if let Some(content) = work.contents.get_mut(name) {
+            content.block_size = Some(block);
+            content.blocks_per_segment = Some(per);
+            content.reserved = Some(RESERVED);
+            content.bytes = Some(size);
         }
     }
     let words = Words {
-        what: format!("NILFS2 {}", all.join("; ")),
+        what: format!("NILFS2 {}", made.join("; ")),
         why: format!(
             "Mondo doesn't record how a NILFS2 was made; these are what mkfs.nilfs2 gives it by \
              itself{why}"
@@ -491,7 +498,14 @@ pub(super) fn nilfs2(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusa
     };
     let from = (Whence::Default, DEFAULT);
     work.marks.guess("nilfs2_features", paths, from, words);
-    let on: Vec<String> = mine.iter().map(|n| work.called(n)).collect();
+    without_checkpoints(work, &mine);
+    Ok(())
+}
+
+/// That the checkpoints and snapshots of the NILFS2 on each of NAMES are gone.
+fn without_checkpoints(work: &mut Work<'_>, names: &[String]) {
+    // autorewritten
+    let on: Vec<String> = names.iter().map(|n| work.called(n)).collect();
     let words = Words {
         what: format!(
             "the checkpoints and snapshots of the NILFS2 on {}",
@@ -505,7 +519,6 @@ pub(super) fn nilfs2(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusa
     let from = (Whence::Record, NO_RECORD);
     work.marks
         .left_out("nilfs2_checkpoints", Vec::new(), from, words);
-    Ok(())
 }
 
 #[cfg(test)]

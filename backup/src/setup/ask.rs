@@ -999,18 +999,14 @@ pub fn at_prompt() -> AtPrompt {
     AtPrompt(tty::Prompt::start())
 }
 
-/// Echo off on a terminal while a password is typed (Linux's termios),
-/// and which prompt waits, for the signal handler.
+/// Whether a prompt waits, and echo off on the terminal while a password is
+/// typed: what the signal handler must know and put back.
 mod tty {
-    #[cfg(target_os = "linux")]
-    use std::sync::atomic::AtomicI32;
+    pub(super) use echo::Echo;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A prompt waits for the person.
     static AT_PROMPT: AtomicBool = AtomicBool::new(false);
-    /// The terminal whose echo is off (-1: none), its settings in SAVED.
-    #[cfg(target_os = "linux")]
-    static ECHO_FD: AtomicI32 = AtomicI32::new(-1);
 
     /// While held, a prompt waits.
     pub(super) struct Prompt;
@@ -1028,138 +1024,149 @@ mod tty {
         }
     }
 
+    /// `interrupted_at_prompt`, in the signal handler.
     pub(super) fn interrupted() -> bool {
-        if !AT_PROMPT.load(Ordering::SeqCst) {
-            return false;
+        let at_prompt = AT_PROMPT.load(Ordering::SeqCst);
+        if at_prompt {
+            echo::put_back();
         }
-        #[cfg(target_os = "linux")]
-        {
+        at_prompt
+    }
+
+    /// Echo by Linux's termios.
+    #[cfg(target_os = "linux")]
+    mod echo {
+        use std::cell::UnsafeCell;
+        use std::fs::File;
+        use std::os::fd::AsRawFd;
+        use std::os::raw::c_int;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Termios {
+            c_iflag: u32,
+            c_oflag: u32,
+            c_cflag: u32,
+            c_lflag: u32,
+            c_line: u8,
+            c_cc: [u8; 32],
+            c_ispeed: u32,
+            c_ospeed: u32,
+            /// Room to spare, should the C struct be longer.
+            spare: [u8; 64],
+        }
+
+        const ZERO: Termios = Termios {
+            c_iflag: 0,
+            c_oflag: 0,
+            c_cflag: 0,
+            c_lflag: 0,
+            c_line: 0,
+            c_cc: [0; 32],
+            c_ispeed: 0,
+            c_ospeed: 0,
+            spare: [0; 64],
+        };
+        const ECHO: u32 = 0o10;
+        const TCSANOW: c_int = 0;
+
+        // SAFETY: glibc's and musl's prototypes; Termios is laid out as
+        // their struct termios (x86_64 and aarch64 alike), with spare
+        // bytes after it.
+        unsafe extern "C" {
+            fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
+            fn tcsetattr(fd: c_int, when: c_int, t: *const Termios) -> c_int;
+        }
+
+        /// The terminal whose echo is off (-1: none), for the signal
+        /// handler; its settings from before are in SAVED.
+        static ECHO_FD: AtomicI32 = AtomicI32::new(-1);
+
+        /// The settings of the terminal in `ECHO_FD`, from before echo
+        /// went off.
+        struct Saved(UnsafeCell<Termios>);
+
+        // SAFETY: written only while ECHO_FD is -1 (no reader), read only
+        // while it isn't.
+        unsafe impl Sync for Saved {}
+
+        static SAVED: Saved = Saved(UnsafeCell::new(ZERO));
+
+        /// Puts echo back if an `Echo` holds it off (async-signal-safe).
+        pub(super) fn put_back() {
+            // autorewritten
             let fd = ECHO_FD.load(Ordering::SeqCst);
             if fd >= 0 {
                 // SAFETY: SAVED holds the settings tcgetattr gave for FD,
                 // written before FD was stored (and not again while it
                 // is); tcsetattr is async-signal-safe.
                 unsafe {
-                    sys::tcsetattr(fd, sys::TCSANOW, SAVED.0.get());
+                    tcsetattr(fd, TCSANOW, SAVED.0.get());
                 }
             }
         }
-        true
-    }
 
-    /// The settings of the terminal in `ECHO_FD`, from before echo went
-    /// off.
-    #[cfg(target_os = "linux")]
-    struct Saved(std::cell::UnsafeCell<sys::Termios>);
+        /// While held, the terminal doesn't echo: it and its settings from
+        /// before, put back when dropped.  None: it isn't a terminal.
+        pub(crate) struct Echo(Option<(c_int, Termios)>);
 
-    #[cfg(target_os = "linux")]
-    // SAFETY: written only while ECHO_FD is -1 (no reader), read only
-    // while it isn't.
-    unsafe impl Sync for Saved {}
-
-    #[cfg(target_os = "linux")]
-    static SAVED: Saved = Saved(std::cell::UnsafeCell::new(sys::Termios {
-        c_iflag: 0,
-        c_oflag: 0,
-        c_cflag: 0,
-        c_lflag: 0,
-        c_line: 0,
-        c_cc: [0; 32],
-        c_ispeed: 0,
-        c_ospeed: 0,
-        spare: [0; 64],
-    }));
-
-    #[cfg(target_os = "linux")]
-    mod sys {
-        use std::os::raw::c_int;
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        pub(super) struct Termios {
-            pub(super) c_iflag: u32,
-            pub(super) c_oflag: u32,
-            pub(super) c_cflag: u32,
-            pub(super) c_lflag: u32,
-            pub(super) c_line: u8,
-            pub(super) c_cc: [u8; 32],
-            pub(super) c_ispeed: u32,
-            pub(super) c_ospeed: u32,
-            /// Room to spare, should the C struct be longer.
-            pub(super) spare: [u8; 64],
-        }
-        pub(super) const ECHO: u32 = 0o10;
-        pub(super) const TCSANOW: c_int = 0;
-        // SAFETY: glibc's and musl's prototypes; Termios is laid out as
-        // their struct termios (x86_64 and aarch64 alike), with spare
-        // bytes after it.
-        unsafe extern "C" {
-            pub(super) fn tcgetattr(fd: c_int, t: *mut Termios) -> c_int;
-            pub(super) fn tcsetattr(fd: c_int, when: c_int, t: *const Termios) -> c_int;
-        }
-    }
-
-    /// The terminal's settings before echo went off, put back when
-    /// dropped.
-    pub(super) struct Echo {
-        #[cfg(target_os = "linux")]
-        saved: Option<(i32, sys::Termios)>,
-    }
-
-    impl Echo {
-        #[cfg(target_os = "linux")]
-        pub(super) fn off(f: &std::fs::File) -> Echo {
-            use std::os::fd::AsRawFd;
-            let fd = f.as_raw_fd();
-            let mut t = sys::Termios {
-                c_iflag: 0,
-                c_oflag: 0,
-                c_cflag: 0,
-                c_lflag: 0,
-                c_line: 0,
-                c_cc: [0; 32],
-                c_ispeed: 0,
-                c_ospeed: 0,
-                spare: [0; 64],
-            };
-            // SAFETY: T is a valid, writable termios (with spare room).
-            if unsafe { sys::tcgetattr(fd, &raw mut t) } != 0 {
-                return Echo { saved: None };
-            }
-            // SAFETY: ECHO_FD is -1 (no Echo is held: setup is one
-            // thread, one prompt at a time), so the handler doesn't read
-            // SAVED while it is written.
-            unsafe {
-                *SAVED.0.get() = t;
-            }
-            ECHO_FD.store(fd, Ordering::SeqCst);
-            let mut quiet = t;
-            quiet.c_lflag &= !sys::ECHO;
-            // SAFETY: QUIET is the terminal's own settings, echo off.
-            unsafe {
-                sys::tcsetattr(fd, sys::TCSANOW, &raw const quiet);
-            }
-            Echo {
-                saved: Some((fd, t)),
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        pub(super) fn off(_f: &std::fs::File) -> Echo {
-            Echo {}
-        }
-    }
-
-    impl Drop for Echo {
-        fn drop(&mut self) {
-            #[cfg(target_os = "linux")]
-            if let Some((fd, t)) = &self.saved {
-                ECHO_FD.store(-1, Ordering::SeqCst);
-                // SAFETY: T is the settings tcgetattr gave for FD.
+        impl Echo {
+            pub(crate) fn off(f: &File) -> Echo {
+                // autorewritten
+                let fd = f.as_raw_fd();
+                let mut before = ZERO;
+                // SAFETY: BEFORE is a valid, writable termios (with spare
+                // room).
+                if unsafe { tcgetattr(fd, &raw mut before) } != 0 {
+                    return Echo(None);
+                }
+                // SAFETY: ECHO_FD is -1 (no Echo is held: setup is one
+                // thread, one prompt at a time), so the handler doesn't
+                // read SAVED while it is written.
                 unsafe {
-                    sys::tcsetattr(*fd, sys::TCSANOW, t);
+                    *SAVED.0.get() = before;
+                }
+                // Before echo goes off: a signal in between puts back what
+                // is still set.
+                ECHO_FD.store(fd, Ordering::SeqCst);
+                let quiet = Termios {
+                    c_lflag: before.c_lflag & !ECHO,
+                    ..before
+                };
+                // SAFETY: QUIET is the terminal's own settings, echo off.
+                unsafe {
+                    tcsetattr(fd, TCSANOW, &raw const quiet);
+                }
+                Echo(Some((fd, before)))
+            }
+        }
+
+        impl Drop for Echo {
+            fn drop(&mut self) {
+                if let Some((fd, before)) = &self.0 {
+                    ECHO_FD.store(-1, Ordering::SeqCst);
+                    // SAFETY: BEFORE is the settings tcgetattr gave for FD.
+                    unsafe {
+                        tcsetattr(*fd, TCSANOW, before);
+                    }
                 }
             }
         }
+    }
+
+    /// Echo stays on: bko-backup runs on Linux, and is only built elsewhere.
+    #[cfg(not(target_os = "linux"))]
+    mod echo {
+        pub(crate) struct Echo;
+
+        impl Echo {
+            pub(crate) fn off(_f: &std::fs::File) -> Echo {
+                Echo
+            }
+        }
+
+        pub(super) fn put_back() {}
     }
 }
 

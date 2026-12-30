@@ -323,32 +323,304 @@ impl Refusal {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_note_leaves_the_restore_complete_and_a_loss_does_not() {
-        let mut r = Report::default();
-        r.note(Item::general(Code::SplitLink, "x"));
-        assert_eq!(r.exit(), EXIT_OK);
-        r.incomplete(Item::about(Code::Xattr, b"a", "x").in_set(3));
-        assert_eq!(r.exit(), EXIT_INCOMPLETE);
+    fn path(name: &[u8]) -> RelPath {
+        RelPath::clean(name).unwrap()
     }
 
     #[test]
-    fn an_item_that_names_no_set_gets_the_one_at_work() {
-        let mut r = Report {
-            set: Some(4),
-            ..Report::default()
+    fn the_exit_numbers_are_the_documented_ones() {
+        assert_eq!((EXIT_OK, EXIT_FAILED, EXIT_BAD_ARGS), (0, 1, 2));
+        assert_eq!((EXIT_REFUSED, EXIT_INCOMPLETE, EXIT_NO_ROOM), (3, 4, 7));
+    }
+
+    /// Written out, for a published name must not follow a variant's new one.
+    #[test]
+    fn the_codes_keep_their_names_and_their_order() {
+        // autorewritten
+        let all = [
+            (Code::SetDamaged, "set_damaged"),
+            (Code::AfterDamage, "after_damage"),
+            (Code::NotInSet, "not_in_set"),
+            (Code::NewlineName, "newline_name"),
+            (Code::DataDamaged, "data_damaged"),
+            (Code::Mismatch, "mismatch"),
+            (Code::BigFileMissing, "big_file_missing"),
+            (Code::PartitionImage, "partition_image"),
+            (Code::BadName, "bad_name"),
+            (Code::Unsupported, "unsupported"),
+            (Code::NotCreated, "not_created"),
+            (Code::LinkTarget, "link_target"),
+            (Code::TypeConflict, "type_conflict"),
+            (Code::Owner, "owner"),
+            (Code::Mode, "mode"),
+            (Code::Times, "times"),
+            (Code::Xattr, "xattr"),
+            (Code::Acl, "acl"),
+            (Code::UnknownName, "unknown_name"),
+            (Code::NoSuchPath, "no_such_path"),
+            (Code::ListDamaged, "list_damaged"),
+            (Code::SplitLink, "split_link"),
+            (Code::Repeated, "repeated"),
+            (Code::MadeSparse, "made_sparse"),
+            (Code::SwapFile, "swap_file"),
+            (Code::ChangedInBackup, "changed_in_backup"),
+            (Code::DeviceGone, "device_gone"),
+            (Code::ParentMade, "parent_made"),
+            (Code::FileSystemLimit, "file_system_limit"),
+            (Code::OwnerNameDiffers, "owner_name_differs"),
+            (Code::Records, "records"),
+            (Code::NoChecksum, "no_checksum"),
+            (Code::EspTwice, "esp_twice"),
+            (Code::LittleRoom, "little_room"),
+        ];
+        for (place, (code, name)) in all.into_iter().enumerate() {
+            assert_eq!((code as usize, code.name()), (place, name));
+        }
+        assert!(all.is_sorted_by(|(a, _), (b, _)| a < b));
+    }
+
+    #[test]
+    fn an_item_holds_what_it_was_made_of() {
+        // autorewritten
+        let text = " why\nnot ";
+        let general = Item::general(Code::Records, text);
+        let want = Item {
+            code: Code::Records,
+            path: None,
+            text: text.into(),
+            set: None,
         };
-        r.note(Item::general(Code::Records, "x"));
-        r.note(Item::general(Code::Records, "x").in_set(3));
-        let sets: Vec<_> = r.note_list().items().iter().map(|i| i.set).collect();
-        assert_eq!(sets, [Some(4), Some(3)]);
+        assert_eq!(general, want);
+
+        // A path may be longer than the 255 bytes of a name.
+        let path = b"/a\xff".repeat(100);
+        let about = Item::about(Code::Owner, &path, text);
+        let want = Item {
+            code: Code::Owner,
+            path: Some(path),
+            ..want
+        };
+        assert_eq!(about, want);
+        // The root's path is empty, and still a path.
+        assert_eq!(Item::about(Code::Owner, b"", "").path, Some(vec![]));
+
+        let moved = about.in_set(0).in_set(u32::MAX);
+        let want = Item {
+            set: Some(u32::MAX),
+            ..want
+        };
+        assert_eq!(moved, want);
+    }
+
+    #[test]
+    fn another_name_of_a_file_points_to_the_first() {
+        let item = Item::same_file(Code::Acl, &path(b"b\n"), &path(b"d/a\n"));
+        let text = r"it is the same file as /d/a\012, which has this on the report";
+        assert_eq!(item, Item::about(Code::Acl, b"b\n", text));
+    }
+
+    /// The first item leaves room for two bare ones and five bytes.
+    #[test]
+    fn a_list_is_filled_to_the_last_byte() {
+        // autorewritten
+        assert_eq!(LIST_MAX, 134_217_728);
+        let bare = size_of::<Item>();
+        let mut list = List::default();
+        assert!(list.is_empty());
+        let most = "x".repeat(LIST_MAX - 3 * bare - 5);
+        list.push(Item::general(Code::NotInSet, most));
+        assert_eq!((list.items().len(), list.unlisted()), (1, 0));
+        assert!(!list.is_empty());
+
+        // One byte too long, by its path; it takes no room from the next.
+        list.push(Item::about(Code::Mode, &vec![b'p'; bare + 3], "xé"));
+        assert_eq!((list.items().len(), list.unlisted()), (1, 1));
+
+        // The last fills it up: only lengths count, not capacities.
+        let last = [
+            Item::about(Code::Owner, b"abc", "xy"),
+            Item {
+                path: Some(Vec::with_capacity(9)),
+                ..Item::general(Code::Times, String::with_capacity(9))
+            },
+        ];
+        let want = last.clone();
+        for item in last {
+            list.push(item);
+        }
+        list.push(Item::general(Code::Xattr, ""));
+        assert_eq!(list.items()[1..], want);
+        assert_eq!(list.unlisted(), 2);
+
+        // No sum of costs, however big, wraps round to a small one.
+        list.cost = usize::MAX;
+        list.push(Item::general(Code::Xattr, ""));
+        assert_eq!(list.unlisted(), 3);
+    }
+
+    #[test]
+    fn a_list_takes_any_number_of_items_that_fit() {
+        let most = LIST_MAX / size_of::<Item>();
+        let mut list = List::default();
+        for _ in 0..=most {
+            list.push(Item::general(Code::Owner, ""));
+        }
+        assert_eq!((list.items().len(), list.unlisted()), (most, 1));
     }
 
     #[test]
     fn a_loss_that_no_longer_fits_the_list_still_counts() {
-        let mut l = List::default();
-        let big = "x".repeat(LIST_MAX);
-        l.push(Item::general(Code::NotInSet, big));
-        assert_eq!((l.items().len(), l.unlisted(), l.is_empty()), (0, 1, false));
+        let mut r = Report::default();
+        r.incomplete(Item::general(Code::NotInSet, "x".repeat(LIST_MAX)));
+        let list = r.incomplete_list();
+        assert_eq!((list.items(), list.unlisted()), (&[][..], 1));
+        assert!(!list.is_empty());
+        assert_eq!(r.exit(), EXIT_INCOMPLETE);
+    }
+
+    #[test]
+    fn a_note_leaves_the_restore_complete_and_a_loss_does_not() {
+        // autorewritten
+        let mut r = Report::default();
+        assert_eq!(r.exit(), EXIT_OK);
+        r.note(Item::general(Code::SplitLink, "x"));
+        assert_eq!(r.exit(), EXIT_OK);
+        // One that doesn't fit its list is still only a note.
+        r.note(Item::general(Code::SplitLink, "x".repeat(LIST_MAX)));
+        assert_eq!(r.note_list().unlisted(), 1);
+        assert_eq!(r.exit(), EXIT_OK);
+        assert!(r.incomplete_list().is_empty());
+        r.incomplete(Item::general(Code::Xattr, "x"));
+        assert_eq!(r.exit(), EXIT_INCOMPLETE);
+        assert_eq!(r.note_list().items().len(), 1);
+    }
+
+    #[test]
+    fn an_item_that_names_no_set_gets_the_one_at_work() {
+        // autorewritten
+        let item = |text| Item::general(Code::Records, text);
+        let mut r = Report::default();
+        assert_eq!(r.set, None);
+        for set in [None, Some(4), Some(0)] {
+            r.set = set;
+            r.incomplete(item("loss"));
+            r.incomplete(item("loss").in_set(3));
+            r.note(item("note"));
+            r.note(item("note").in_set(0));
+            assert_eq!(r.set, set);
+        }
+        let loss = [None, Some(3), Some(4), Some(3), Some(0), Some(3)].map(|set| Item {
+            set,
+            ..item("loss")
+        });
+        let note = [None, Some(0), Some(4), Some(0), Some(0), Some(0)].map(|set| Item {
+            set,
+            ..item("note")
+        });
+        assert_eq!(r.incomplete_list().items(), loss);
+        assert_eq!(r.note_list().items(), note);
+    }
+
+    #[test]
+    fn the_codes_since_a_place_are_sorted_and_each_there_once() {
+        // autorewritten
+        let mut r = Report::default();
+        for code in [Code::Mode, Code::Xattr, Code::SetDamaged, Code::Xattr] {
+            r.incomplete(Item::general(code, "x"));
+            r.note(Item::general(Code::Records, "x"));
+        }
+        for (before, want) in [
+            (0, &[Code::SetDamaged, Code::Mode, Code::Xattr][..]),
+            (1, &[Code::SetDamaged, Code::Xattr]),
+            (3, &[Code::Xattr]),
+            (4, &[]),
+            (5, &[]),
+            (usize::MAX, &[]),
+        ] {
+            assert_eq!(r.codes_since(before), want, "{before}");
+        }
+    }
+
+    #[test]
+    fn only_data_without_a_checksum_count_as_unsummed() {
+        // autorewritten
+        let mut counts = Counts::default();
+        counts.data(5, false);
+        counts.data(2, true);
+        counts.data(0, true);
+        let mut want = Counts {
+            bytes: 7,
+            unsummed: 2,
+            unsummed_bytes: 2,
+            ..Counts::default()
+        };
+        assert_eq!(counts, want);
+
+        // A sparse file may claim any length.
+        counts.data(u64::MAX - 1, true);
+        want.bytes = u64::MAX;
+        want.unsummed = 3;
+        want.unsummed_bytes = u64::MAX;
+        assert_eq!(counts, want);
+    }
+
+    // The bytes stop at the most a u64 holds; the plain counts are not
+    // expected to get there, and a debug build says so if one does.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn one_file_too_many_for_the_count_is_a_bug() {
+        let mut c = Counts {
+            unsummed: u64::MAX,
+            ..Counts::default()
+        };
+        c.data(0, true);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn one_item_too_many_for_the_count_is_a_bug() {
+        let mut l = List {
+            cost: LIST_MAX,
+            unlisted: u64::MAX,
+            ..List::default()
+        };
+        l.push(Item::general(Code::Owner, ""));
+    }
+
+    #[test]
+    fn a_refusal_holds_its_code_and_text() {
+        let want = Refusal {
+            code: "target",
+            text: "\"why\"\n".into(),
+        };
+        assert_eq!(Refusal::new("target", "\"why\"\n"), want);
+    }
+
+    #[test]
+    fn debug_shows_the_fields_in_their_order() {
+        // autorewritten
+        let mut r = Report {
+            set: Some(4),
+            ..Report::default()
+        };
+        r.incomplete(Item::about(Code::BadName, b"ab", "why"));
+        r.note(Item::general(Code::Records, "odd!"));
+        let (loss, note) = (size_of::<Item>() + 5, size_of::<Item>() + 4);
+        let want = format!(
+            "Report {{ counts: Counts {{ sets: 0, files: 0, big_files: 0, dirs: 0, symlinks: 0, \
+             hard_links: 0, devices: 0, specials: 0, xattrs: 0, acls: 0, bytes: 0, unsummed: 0, \
+             unsummed_bytes: 0 }}, set: Some(4), \
+             incomplete: List {{ items: [Item {{ code: BadName, path: Some([97, 98]), \
+             text: \"why\", set: Some(4) }}], cost: {loss}, unlisted: 0 }}, \
+             notes: List {{ items: [Item {{ code: Records, path: None, \
+             text: \"odd!\", set: Some(4) }}], cost: {note}, unlisted: 0 }} }}"
+        );
+        assert_eq!(format!("{r:?}"), want);
+
+        let refusal = Refusal::new("target", "x");
+        let want = r#"Refusal { code: "target", text: "x" }"#;
+        assert_eq!(format!("{refusal:?}"), want);
     }
 }

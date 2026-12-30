@@ -396,75 +396,81 @@ impl Fixture {
         self.pack(&dev);
     }
 
+    /// The device of DISK's config partition.
     fn config_dev(disk: &str) -> String {
         format!("/dev/{}", part_name(disk, 3))
     }
 
-    /// The config partition's image made again from its folder.
+    /// The image of the config partition DEV made again from its folder.
     fn pack(&self, dev: &str) {
-        let p = &self.parts[dev];
-        let img = if p.broken {
+        // autorewritten
+        let part = &self.parts[dev];
+        let image = if part.broken {
             vec![0u8; 4096]
         } else {
-            fat16(
-                u16::try_from(SECTORS).unwrap(),
-                p.serial,
-                &p.label,
-                &nodes(p.files.path()),
-            )
+            let sectors = u16::try_from(SECTORS).unwrap();
+            let nodes = nodes(part.files.path());
+            fat16(sectors, part.serial, &part.label, &nodes)
         };
-        self.tree.file(dev, img);
+        self.tree.file(dev, image);
+    }
+
+    /// Makes CHANGE to the folder of DISK's config partition, then its image
+    /// again.
+    fn change(&self, disk: &str, change: impl FnOnce(&Path)) {
+        let dev = Self::config_dev(disk);
+        change(self.parts[&dev].files.path());
+        self.pack(&dev);
     }
 
     /// The files on DISK's config partition, read through bko-holt's FAT
-    /// reader: path, bytes.
+    /// reader: path, bytes.  What was written to a partition still mounted
+    /// isn't among them.
     pub fn files(&self, disk: &str) -> BTreeMap<String, Vec<u8>> {
-        let b = std::fs::read(self.tree.p(&Self::config_dev(disk))).unwrap();
-        let src = MemSource(b);
-        let vol = Volume::open(&src).unwrap();
-        let mut out = BTreeMap::new();
-        walk(&vol, None, "", &mut out);
-        out
+        let image = std::fs::read(self.tree.p(&Self::config_dev(disk))).unwrap();
+        let image = MemSource(image);
+        let vol = Volume::open(&image).unwrap();
+        let mut files = BTreeMap::new();
+        walk(&vol, None, "", &mut files);
+        files
     }
 
-    /// A file put on DISK's config partition.
+    /// The file PATH, holding B, put on DISK's config partition, in folders
+    /// made as needed.
     pub fn put(&mut self, disk: &str, path: &str, b: &[u8]) {
-        let dev = Self::config_dev(disk);
-        let p = self.parts[&dev].files.path().join(path);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, b).unwrap();
-        self.pack(&dev);
+        self.change(disk, |folder| {
+            let file = folder.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b).unwrap();
+        });
     }
 
     /// The file or folder PATH taken off DISK's config partition.
     pub fn remove(&mut self, disk: &str, path: &str) {
-        let dev = Self::config_dev(disk);
-        let p = self.parts[&dev].files.path().join(path);
-        if p.is_dir() {
-            std::fs::remove_dir_all(p).unwrap();
-        } else {
-            std::fs::remove_file(p).unwrap();
-        }
-        self.pack(&dev);
+        self.change(disk, |folder| {
+            let gone = folder.join(path);
+            if gone.is_dir() {
+                std::fs::remove_dir_all(gone).unwrap();
+            } else {
+                std::fs::remove_file(gone).unwrap();
+            }
+        });
     }
 
-    /// DISK's config partition made to hold FILES, no other.
+    /// DISK's config partition made to hold FILES, no other.  Its folders
+    /// stay, empty or not.
     pub fn set_files(&mut self, disk: &str, files: &BTreeMap<String, Vec<u8>>) {
-        for (p, b) in files {
-            self.put(disk, p, b);
+        for (path, b) in files {
+            self.put(disk, path, b);
         }
-        for p in self.files(disk).keys().filter(|p| !files.contains_key(*p)) {
-            self.remove(disk, p);
+        for path in self.files(disk).keys().filter(|p| !files.contains_key(*p)) {
+            self.remove(disk, path);
         }
     }
 
     /// The stick find.rs takes, alone and passing.
     pub fn the_stick(&mut self) -> Stick {
-        let f = super::find::find(self, &Ask::default(), Level::Write);
-        match super::find::choose(&f, None) {
-            super::find::Choice::One(s) => s.clone(),
-            other => panic!("no one stick: {other:?} {f:?}"),
-        }
+        self.the_stick_at(Level::Write)
     }
 
     /// The stick find.rs takes at LEVEL, alone and passing.
@@ -476,33 +482,33 @@ impl Fixture {
         }
     }
 
+    /// DISK put in use, as HOW says.  Each use is added to those there are.
     pub fn busy(&mut self, disk: &str, how: Busy) {
+        // autorewritten
         let base = format!("/sys/block/{disk}");
-        let p3 = part_name(disk, 3);
-        let p2 = part_name(disk, 2);
-        let devno = self.sys.read_trim(&format!("{base}/{p3}/dev")).unwrap();
-        let devno2 = self.sys.read_trim(&format!("{base}/{p2}/dev")).unwrap();
-        let mi = self.sys.read("/proc/self/mountinfo").unwrap();
+        let (p2, p3) = (part_name(disk, 2), part_name(disk, 3));
+        let devno = |p: &str| self.sys.read_trim(&format!("{base}/{p}/dev")).unwrap();
+        let (devno3, devno2) = (devno(&p3), devno(&p2));
+        let mounts = self.sys.read("/proc/self/mountinfo").unwrap();
         match how {
-            Busy::Mounted => {
+            Busy::Mounted | Busy::Own => {
+                let at = if how == Busy::Own {
+                    "/run/bko-backup/stick"
+                } else {
+                    "/media/m/BACKOTTER"
+                };
                 self.tree.file(
                     "/proc/self/mountinfo",
-                    format!("{mi}40 22 {devno} / /media/m/BACKOTTER rw - vfat /dev/{p3} rw\n"),
-                );
-            }
-            Busy::Own => {
-                self.tree.file(
-                    "/proc/self/mountinfo",
-                    format!("{mi}40 22 {devno} / /run/bko-backup/stick rw - vfat /dev/{p3} rw\n"),
+                    format!("{mounts}40 22 {devno3} / {at} rw - vfat /dev/{p3} rw\n"),
                 );
             }
             Busy::SystemMounted => {
-                let host = self.sys.read("/proc/1/mountinfo").unwrap_or_default();
+                let table = "/proc/1/mountinfo";
+                let mounts = self.sys.read(table).unwrap_or_default();
+                let (at, options) = ("/media/m/BACKOTTER", "rw,nosuid,nodev");
                 self.tree.file(
-                    "/proc/1/mountinfo",
-                    format!(
-                        "{host}612 29 {devno} / /media/m/BACKOTTER rw,nosuid,nodev - vfat /dev/{p3} rw\n"
-                    ),
+                    table,
+                    format!("{mounts}612 29 {devno3} / {at} {options} - vfat /dev/{p3} rw\n"),
                 );
             }
             Busy::Claimed => self.claimed.push(format!("/dev/{p3}")),
@@ -510,17 +516,15 @@ impl Fixture {
                 self.tree.dir(&format!("{base}/{p3}/holders/dm-3"));
             }
             Busy::Swap => {
-                let s = self.sys.read("/proc/swaps").unwrap();
+                let swaps = self.sys.read("/proc/swaps").unwrap();
                 self.tree.file(
                     "/proc/swaps",
-                    format!("{s}/dev/{p2}\tpartition\t524284\t0\t-2\n"),
+                    format!("{swaps}/dev/{p2}\tpartition\t524284\t0\t-2\n"),
                 );
             }
             Busy::Zfs => {
-                self.tree.file(
-                    &format!("/run/udev/data/b{devno2}"),
-                    "E:ID_FS_TYPE=zfs_member\n",
-                );
+                let record = format!("/run/udev/data/b{devno2}");
+                self.tree.file(&record, "E:ID_FS_TYPE=zfs_member\n");
             }
         }
     }
@@ -528,74 +532,72 @@ impl Fixture {
     /// DISK's serial, as udev has it, made SERIAL (another disk given its
     /// kernel name and device number).
     pub fn set_serial(&mut self, disk: &str, serial: &str) {
-        let devno = self
-            .sys
-            .read_trim(&format!("/sys/block/{disk}/dev"))
-            .unwrap();
+        let devno = self.sys.read_trim(&format!("/sys/block/{disk}/dev"));
         self.tree.file(
-            &format!("/run/udev/data/b{devno}"),
+            &format!("/run/udev/data/b{}", devno.unwrap()),
             format!("E:ID_SERIAL_SHORT={serial}\n"),
         );
     }
 
     /// DISK's config partition's `stick.json` given the `stick_id` ID
-    /// (null: none).
+    /// (null when None).
     pub fn set_stick_id(&mut self, disk: &str, id: Option<&str>) {
-        let dev = Self::config_dev(disk);
-        let sj = self.parts[&dev].files.path().join("backotter/stick.json");
-        let mut v = bko_holt::json::parse(&std::fs::read_to_string(&sj).unwrap()).unwrap();
-        v.put(
-            "stick_id",
-            id.map_or(bko_holt::json::Value::Null, |i| {
-                bko_holt::json::Value::Str(i.into())
-            }),
-        );
-        std::fs::write(&sj, v.pretty()).unwrap();
-        self.pack(&dev);
+        self.change(disk, |folder| {
+            let path = folder.join("backotter/stick.json");
+            let mut doc = bko_holt::json::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            doc.put("stick_id", id);
+            std::fs::write(&path, doc.pretty()).unwrap();
+        });
     }
 
+    /// DISK's config partition gone from sysfs, as on a stick written with a
+    /// file-copying tool.  Its `/dev` file stays, and can be mounted.
     pub fn drop_config_partition(&mut self, disk: &str) {
-        let p = self
-            .tree
-            .p(&format!("/sys/block/{disk}/{}", part_name(disk, 3)));
-        std::fs::remove_dir_all(p).unwrap();
+        let p3 = part_name(disk, 3);
+        let folder = self.tree.p(&format!("/sys/block/{disk}/{p3}"));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// The size sysfs gives for DISK's config partition made SECTORS (of 512
+    /// bytes); its image stays as it is.
     pub fn resize_config_partition(&mut self, disk: &str, sectors: u64) {
+        let p3 = part_name(disk, 3);
         self.tree.file(
-            &format!("/sys/block/{disk}/{}/size", part_name(disk, 3)),
+            &format!("/sys/block/{disk}/{p3}/size"),
             format!("{sectors}\n"),
         );
     }
 
+    /// DISK's config partition made to differ from the image's as BAD says.
     pub fn bad_fat(&mut self, disk: &str, bad: BadFat) {
+        // autorewritten
         let dev = Self::config_dev(disk);
-        {
-            let p = self.parts.get_mut(&dev).unwrap();
-            let sj = p.files.path().join("backotter/stick.json");
-            match bad {
-                BadFat::Serial => p.serial = 0x1234_5678,
-                BadFat::Label => p.label = "NO NAME".into(),
-                BadFat::NoStickJson => std::fs::remove_file(sj).unwrap(),
-                BadFat::OtherImage => {
-                    let t = std::fs::read_to_string(&sj).unwrap();
-                    std::fs::write(&sj, t.replace(IMAGE_ID, BABBAGE)).unwrap();
-                }
-                BadFat::NotFat => p.broken = true,
+        let p = self.parts.get_mut(&dev).unwrap();
+        let stick_json = p.files.path().join("backotter/stick.json");
+        match bad {
+            BadFat::Serial => p.serial = 0x1234_5678,
+            BadFat::Label => p.label = "NO NAME".into(),
+            BadFat::NoStickJson => std::fs::remove_file(stick_json).unwrap(),
+            BadFat::OtherImage => {
+                let text = std::fs::read_to_string(&stick_json).unwrap();
+                std::fs::write(&stick_json, text.replace(IMAGE_ID, BABBAGE)).unwrap();
             }
+            BadFat::NotFat => p.broken = true,
         }
         self.pack(&dev);
     }
 
+    /// The marker on DEV (a stick's partition 1) made TEXT.
     pub fn marker_text(&mut self, dev: &str, text: &str) {
         self.markers.insert(dev.into(), Some(text.into()));
     }
 
+    /// DEV without a marker: some other image's ISO 9660.
     pub fn no_marker(&mut self, dev: &str) {
         self.markers.insert(dev.into(), None);
     }
 
-    /// The partitions whose marker was read.
+    /// The partitions whose marker was read, once for each time.
     pub fn markers_read(&self) -> &[String] {
         &self.read
     }
@@ -610,6 +612,7 @@ impl Fixture {
         self.mounted.as_deref()
     }
 
+    /// How many UUIDs were asked for.
     pub fn uuids_made(&self) -> usize {
         self.uuids
     }

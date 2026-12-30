@@ -228,8 +228,8 @@ const FUSE: &str = "something was mounted by FUSE when the dump was made, and th
 /// that `mount -p` doesn't name: it may be any that holds files and that
 /// `FreeBSD` itself doesn't mount.
 fn by_fuse(storage: &Value) -> bool {
-    let source = |m: &Value| matches!(m.get_str("source"), Some("/dev/fuse" | "fusefs"));
-    storage.arr_at(&["mounts"]).iter().any(source)
+    let is_fuse = |m: &Value| matches!(m.get_str("source"), Some("/dev/fuse" | "fusefs"));
+    storage.arr_at(&["mounts"]).iter().any(is_fuse)
 }
 
 /// Whether the content C, of a dump of the family FAM, is another system's
@@ -241,21 +241,24 @@ pub(crate) fn is_foreign(fam: Option<super::Family>, c: &Value) -> bool {
 /// The type of what another system has on D, a disk or partition of V, a
 /// `FreeBSD` dump; None on any other's.
 pub(crate) fn foreign_on<'a>(v: &Value, d: &'a Value) -> Option<&'a str> {
-    let c = d.get("content")?;
-    let its = is_foreign(super::Family::of_layout(v), c);
-    c.get_str("type").filter(|_| its)
+    let content = d.get("content")?;
+    let ty = content.get_str("type")?;
+    is_foreign(super::Family::of_layout(v), content).then_some(ty)
 }
 
 /// The mount of MOUNTS (a dump's) that is seen at FILE: the last one there.
 fn top<'a>(mounts: &'a [Value], file: &str) -> Option<&'a Value> {
-    let there = |m: &&Value| m.get_str("target") == Some(file);
-    mounts.iter().rev().find(there)
+    mounts.iter().rfind(|m| m.get_str("target") == Some(file))
 }
 
 /// A UFS or FAT that load makes again and that was mounted nowhere when the
 /// dump was made, or was covered by another at its place or above (`warn_covered`
 /// warns of that), or a GELI provider that wasn't attached, or what another
 /// system has beside `FreeBSD`: no backup of files has what is on it.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is asked about by itself, and several may hold"
+)]
 pub(super) struct Unmounted {
     pub dev: String,
     /// Its type, and its label where it has one.
@@ -276,85 +279,115 @@ impl Unmounted {
     fn line_said(&self) -> String {
         self.line
             .as_ref()
-            .map_or_else(String::new, |(f, how)| format!(" (fstab's line for {f}{how})"))
+            .map_or_else(String::new, |(file, noauto)| {
+                format!(" (fstab's line for {file}{noauto})")
+            })
     }
 }
 
 /// The `Unmounted` of STORAGE, a dump's; no file systems where it doesn't
 /// know the mounts.  Not an ESP: the boot stage sees to it.
 pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
+    // autorewritten
     let mounts = storage.arr_at(&["mounts"]);
-    let known = mounts.iter().any(|m| m.get_str("target") == Some("/"));
+    let mounts_known = mounts.iter().any(|m| m.get_str("target") == Some("/"));
     let fuse = by_fuse(storage);
-    let disks = storage.arr_at(&["disks"]);
-    disks
-        .iter()
-        .flat_map(|d| {
-            let disk = d.get_str("name").unwrap_or_default();
-            let parts = std::iter::once(d).chain(d.arr_at(&["partitions"]));
-            parts.map(move |x| (disk, x))
-        })
+    let disks_and_partitions = storage.arr_at(&["disks"]).iter().flat_map(|disk| {
+        let name = disk.get_str("name").unwrap_or_default();
+        let all = std::iter::once(disk).chain(disk.arr_at(&["partitions"]));
+        all.map(move |d| (name, d))
+    });
+    disks_and_partitions
         .filter_map(|(disk, d)| {
             let dev = d.get_str("name")?;
-            let mut c = d.get("content")?;
-            let geli = d.get("geli").filter(|_| c.get_str("type") == Some("geli"));
-            let shut = geli.is_some_and(|g| g.get("attached") == Some(&Value::Bool(false)));
-            if let Some(inside) = geli.and_then(|g| g.get("content")).filter(|_| !shut) {
-                c = inside;
-            }
-            let ty = c.get_str("type")?;
+            let (content, shut) = content_seen(d)?;
+            let ty = content.get_str("type")?;
             // (On a whole disk with partitions: a leftover.)
             let foreign = foreign(ty) && d.arr_at(&["partitions"]).is_empty();
-            let files =
-                ty == "ufs" || foreign || ty == "vfat" && !crate::load::unbacked::is_esp(d);
-            let ours = shut || known && files;
-            // (On a mirror's disk, its UFS is the mirror's: `unplaced`.  A
-            // mirror of whole disks has the table in it: gm0p1 is the p1 of
-            // each.  One of partitions stands on those and on their disks.)
-            let holds = |m: &Value| {
-                let on = m.arr_at(&["stands_on"]).iter().filter_map(Value::as_str);
-                let on: Vec<&str> = on.collect();
-                let part_of = |x: &&str| x.strip_prefix(disk).is_some_and(|p| p.starts_with(['p', 's']));
-                let whole = on.contains(&disk) && !on.iter().any(part_of);
-                let from = m.get_str("source").unwrap_or_default();
-                let part = dev.strip_prefix(disk).unwrap_or_default();
-                on.contains(&dev)
-                    || whole && (!from.starts_with("/dev/mirror/") || from.ends_with(part))
+            let holds_files = match ty {
+                "ufs" => true,
+                "vfat" => !crate::load::unbacked::is_esp(d),
+                _ => foreign,
             };
-            if mounts.iter().any(holds) {
+            let ours = shut || (mounts_known && holds_files);
+            if !ours || mounts.iter().any(|m| stands_on(m, disk, dev)) {
                 return None;
             }
-            let mut its = (0..mounts.len()).filter(|i| mounts[*i].get_str("device") == Some(dev)).peekable();
-            let covered = its.peek().is_some();
-            if !ours || its.any(|i| !super::freebsd::is_covered(mounts, i)) {
+            let is_its = |i: &usize| mounts[*i].get_str("device") == Some(dev);
+            let mut its_mounts = (0..mounts.len()).filter(is_its).peekable();
+            let covered = its_mounts.peek().is_some();
+            if its_mounts.any(|i| !super::freebsd::is_covered(mounts, i)) {
                 return None;
             }
-            let label = c.get_str("label").filter(|l| !l.is_empty());
-            let is = match label {
+            let is = match content.get_str("label") {
                 _ if shut => "GELI provider".to_string(),
-                Some(l) => format!("{ty} \"{l}\""),
-                None => ty.to_string(),
+                None | Some("") => ty.to_string(),
+                Some(label) => format!("{ty} \"{label}\""),
             };
-            let line = storage
-                .arr_at(&["fstab"])
-                .iter()
-                .find(|e| e.get_str("resolves_to") == Some(dev));
+            // (These hold no files themselves.)
+            let container = matches!(ty, "crypto_LUKS" | "LVM2_member" | "linux_raid_member");
             Some(Unmounted {
                 dev: dev.to_string(),
                 is,
                 shut,
                 foreign,
-                // (These hold no files themselves.)
-                fuse: fuse && foreign && !matches!(ty, "crypto_LUKS" | "LVM2_member" | "linux_raid_member"),
+                fuse: fuse && foreign && !container,
                 covered,
-                line: line.and_then(|e| {
-                    let opts = e.get_str("options").unwrap_or_default();
-                    let off = opts.split(',').any(|o| o == "noauto");
-                    Some((e.get_str("file")?.to_string(), if off { ", noauto" } else { "" }))
-                }),
+                line: fstab_line(storage, dev),
             })
         })
         .collect()
+}
+
+/// The content of D, a disk or partition, as far as the dump could see into
+/// it: what is inside a GELI provider, or the provider itself where it wasn't
+/// attached, and then true.
+fn content_seen(d: &Value) -> Option<(&Value, bool)> {
+    // autorewritten
+    let content = d.get("content")?;
+    let Some(geli) = d
+        .get("geli")
+        .filter(|_| content.get_str("type") == Some("geli"))
+    else {
+        return Some((content, false));
+    };
+    if geli.get_bool("attached") == Some(false) {
+        return Some((content, true));
+    }
+    Some((geli.get("content").unwrap_or(content), false))
+}
+
+/// Whether M, a mount of a mirror or the like, is of what is on DEV, the disk DISK or
+/// a partition of it.  (On a mirror's disk, its UFS is the mirror's: `unplaced`.  A
+/// mirror of whole disks has the table in it: gm0p1 is the p1 of each.  One of
+/// partitions stands on those and on their disks.)
+fn stands_on(m: &Value, disk: &str, dev: &str) -> bool {
+    // autorewritten
+    let under = || m.arr_at(&["stands_on"]).iter().filter_map(Value::as_str);
+    if under().any(|x| x == dev) {
+        return true;
+    }
+    let part_of_disk = |x: &str| {
+        x.strip_prefix(disk)
+            .is_some_and(|rest| rest.starts_with(['p', 's']))
+    };
+    let on_whole_disk = under().any(|x| x == disk) && !under().any(part_of_disk);
+    // (Only a mirror's own name shows which partition: a label's doesn't.)
+    let source = m.get_str("source").unwrap_or_default();
+    let part = dev.strip_prefix(disk).unwrap_or_default();
+    on_whole_disk && (!source.starts_with("/dev/mirror/") || source.ends_with(part))
+}
+
+/// `Unmounted`'s `line` for DEV: STORAGE's first line of fstab that is of it.
+fn fstab_line(storage: &Value, dev: &str) -> Option<(String, &'static str)> {
+    let mut fstab = storage.arr_at(&["fstab"]).iter();
+    let line = fstab.find(|e| e.get_str("resolves_to") == Some(dev))?;
+    let noauto = if has_option(line, "noauto") {
+        ", noauto"
+    } else {
+        ""
+    };
+    Some((line.get_str("file")?.to_string(), noauto))
 }
 
 /// Whether a partition of type PTYPE holds no files, whatever is in it: one
@@ -369,16 +402,19 @@ fn no_files(ptype: &str) -> bool {
 /// What HEAD, the start of a partition no probe knows, says it is: Windows'
 /// `BitLocker` and `ReFS`, Apple's APFS and HFS+.
 fn known_by_head(head: &[u8]) -> Option<&'static str> {
-    let at = |o: usize, x: &[u8]| head.get(o..o + x.len()) == Some(x);
-    let (hfs, hfsx) = (at(1024, b"H+\0\x04"), at(1024, b"HX\0\x05"));
-    [
-        (at(3, b"-FVE-FS-"), "BitLocker"),
-        (at(3, b"ReFS\0"), "ReFS"),
-        (at(32, b"NXSB"), "APFS"),
-        (hfs || hfsx, "HFS+"),
-    ]
-    .into_iter()
-    .find_map(|(is, name)| is.then_some(name))
+    // autorewritten
+    let signatures: [(usize, &[u8], &str); 5] = [
+        (3, b"-FVE-FS-", "BitLocker"),
+        (3, b"ReFS\0", "ReFS"),
+        (32, b"NXSB", "APFS"),
+        (1024, b"H+\0\x04", "HFS+"),
+        // (HFSX, its other version.)
+        (1024, b"HX\0\x05", "HFS+"),
+    ];
+    signatures.into_iter().find_map(|(at, signature, name)| {
+        let there = head.get(at..)?.starts_with(signature);
+        there.then_some(name)
+    })
 }
 
 /// The dump's `unrecognised` for a partition of type PTYPE whose bytes SRC are,
@@ -397,101 +433,150 @@ pub(super) fn unrecognised(ptype: &str, src: &dyn crate::bytes::ByteSource) -> O
 /// `only_copy`, with what it is said to hold, and whether the dump saw
 /// something there (an older one doesn't say).
 pub(crate) fn unknown(v: &Value) -> Vec<(Unbacked, String, bool)> {
+    // autorewritten
     if super::Family::of_layout(v) != Some(super::Family::FreeBsd) {
         return vec![];
     }
-    let mounts = v.arr_at(&["storage", "mounts"]);
-    let fuse = v.get("storage").is_some_and(by_fuse);
-    let used = |n: &str| {
-        let on = |m: &Value| m.arr_at(&["stands_on"]).iter().any(|x| x.as_str() == Some(n));
-        mounts.iter().any(|m| m.get_str("device") == Some(n) || on(m))
-            || ["fstab", "swaps"].into_iter().any(|k| {
-                let mut all = v.arr_at(&["storage", k]).iter();
-                all.any(|e| [e.get_str("resolves_to"), e.get_str("device")].contains(&Some(n)))
-            })
+    let (lack, why) = if v.get("storage").is_some_and(by_fuse) {
+        (Lack::Fuse, FUSE)
+    } else {
+        (
+            Lack::Unmounted,
+            "nothing had it mounted when the dump was made, so no backup of files has what is on it",
+        )
     };
-    let set = |p: &Value, k: &str| p.get(k).is_some_and(|x| !x.is_null());
-    let parts = v.arr_at(&["storage", "disks"]).iter();
-    parts
-        .flat_map(|d| d.arr_at(&["partitions"]))
-        .filter(|p| {
-            let ty = p.get_str("type").unwrap_or_default();
-            p.get("content").is_some_and(Value::is_null)
-                && !["boot_code", "esp_image", "raw_partition", "geli", "label_partitions"]
-                    .iter()
-                    .any(|k| set(p, k))
-                && !no_files(ty)
-        })
-        .filter_map(|p| {
-            let dev = p.get_str("name").filter(|n| !used(n))?;
-            let named = p.str_at(&["unrecognised", "type"]);
+    let mut all = Vec::new();
+    for disk in v.arr_at(&["storage", "disks"]) {
+        for p in disk.arr_at(&["partitions"]) {
+            if !unexplained(p) {
+                continue;
+            }
+            let Some(dev) = p.get_str("name").filter(|dev| !in_use(v, dev)) else {
+                continue;
+            };
             let lost = Unbacked {
                 dev: dev.to_string(),
                 mount: String::new(),
-                lack: if fuse { Lack::Fuse } else { Lack::Unmounted },
-                why: if fuse {
-                    FUSE.into()
-                } else {
-                    "nothing had it mounted when the dump was made, so no backup of files has what is on it".into()
-                },
+                lack,
+                why: why.into(),
                 copy: "its only copy",
                 then: "erase it and leave its place EMPTY".into(),
                 way: None,
                 accepted: "with its place left empty",
             };
-            let is = named.unwrap_or("something that bko-holt doesn't recognise");
-            Some((lost, is.to_string(), set(p, "unrecognised")))
-        })
-        .collect()
+            let is = p
+                .str_at(&["unrecognised", "type"])
+                .unwrap_or("something that bko-holt doesn't recognise");
+            all.push((lost, is.to_string(), is_set(p, "unrecognised")));
+        }
+    }
+    all
+}
+
+/// Whether V has the key KEY, and not as null.
+fn is_set(v: &Value, key: &str) -> bool {
+    v.get(key).is_some_and(|x| !x.is_null())
+}
+
+/// Whether the dump looked into the partition P, knew nothing in it and has
+/// nothing else to say of it, though its type is one that may hold files.
+fn unexplained(p: &Value) -> bool {
+    // autorewritten
+    let explained = [
+        "boot_code",
+        "esp_image",
+        "raw_partition",
+        "geli",
+        "label_partitions",
+    ];
+    p.get("content").is_some_and(Value::is_null)
+        && !explained.iter().any(|key| is_set(p, key))
+        && !no_files(p.get_str("type").unwrap_or_default())
+}
+
+/// Whether a mount, a line of fstab or a swap of the dump V is of the device DEV, or
+/// of a mirror or the like that stands on it.
+fn in_use(v: &Value, dev: &str) -> bool {
+    // autorewritten
+    let is_dev = |x: &Value, key: &str| x.get_str(key) == Some(dev);
+    let mounted = |m: &Value| {
+        let mut under = m.arr_at(&["stands_on"]).iter();
+        is_dev(m, "device") || under.any(|x| x.as_str() == Some(dev))
+    };
+    let listed = |e: &Value| is_dev(e, "resolves_to") || is_dev(e, "device");
+    v.arr_at(&["storage", "mounts"]).iter().any(mounted)
+        || v.arr_at(&["storage", "fstab"]).iter().any(listed)
+        || v.arr_at(&["storage", "swaps"]).iter().any(listed)
 }
 
 /// The `unmounted` of V, a `FreeBSD` dump, for `only_copy`: each with what it
 /// is ("ufs \"old\""), and whether it is another system's.  None of any other's.
 pub(crate) fn lost(v: &Value) -> Vec<(Unbacked, String, bool)> {
-    let storage = v.get("storage").filter(|_| {
-        super::Family::of_layout(v) == Some(super::Family::FreeBsd)
-    });
-    let all = storage.map(unmounted).unwrap_or_default().into_iter();
-    all.map(|u| {
-        let (was, way) = if u.foreign {
-            ("it is another system's", None)
-        } else if u.shut {
-            ("it wasn't attached when the dump was made", Some("attach and mount it"))
-        } else if u.covered {
-            ("another mount covered it when the dump was made", Some("unmount what covers it"))
-        } else {
-            ("it was mounted nowhere when the dump was made", Some("mount it"))
-        };
-        let lost = Unbacked {
-            why: if u.fuse {
-                format!("{FUSE}{}", u.line_said())
-            } else {
-                format!("{was}{}, so no backup of files has what is on it", u.line_said())
-            },
-            mount: u.line.map(|(file, _)| file).unwrap_or_default(),
-            dev: u.dev,
-            lack: match (u.fuse, u.covered) {
-                (true, _) => Lack::Fuse,
-                (_, true) => Lack::Hidden,
-                _ => Lack::Unmounted,
-            },
-            copy: "its only copy",
-            then: if u.foreign {
-                "erase it and leave its place EMPTY"
-            } else {
-                "erase it and make it anew, EMPTY"
-            }
-            .into(),
-            way: way.map(str::to_string),
-            accepted: if u.foreign {
-                "with its place left empty"
-            } else {
-                "with it made anew empty"
-            },
-        };
-        (lost, u.is, u.foreign)
-    })
-    .collect()
+    if super::Family::of_layout(v) != Some(super::Family::FreeBsd) {
+        return vec![];
+    }
+    let all = v.get("storage").map(unmounted).unwrap_or_default();
+    all.into_iter().map(as_lost).collect()
+}
+
+/// U as `lost` has it.
+fn as_lost(u: Unmounted) -> (Unbacked, String, bool) {
+    // autorewritten
+    let (was, way) = if u.foreign {
+        ("it is another system's", None)
+    } else if u.shut {
+        (
+            "it wasn't attached when the dump was made",
+            Some("attach and mount it"),
+        )
+    } else if u.covered {
+        (
+            "another mount covered it when the dump was made",
+            Some("unmount what covers it"),
+        )
+    } else {
+        (
+            "it was mounted nowhere when the dump was made",
+            Some("mount it"),
+        )
+    };
+    let line = u.line_said();
+    let why = if u.fuse {
+        // (It may have been mounted, and then a backup may have it.)
+        format!("{FUSE}{line}")
+    } else {
+        format!("{was}{line}, so no backup of files has what is on it")
+    };
+    let lack = if u.fuse {
+        Lack::Fuse
+    } else if u.covered {
+        Lack::Hidden
+    } else {
+        Lack::Unmounted
+    };
+    // (Load makes nothing on another system's.)
+    let (then, accepted) = if u.foreign {
+        (
+            "erase it and leave its place EMPTY",
+            "with its place left empty",
+        )
+    } else {
+        (
+            "erase it and make it anew, EMPTY",
+            "with it made anew empty",
+        )
+    };
+    let lost = Unbacked {
+        dev: u.dev,
+        mount: u.line.map(|(file, _)| file).unwrap_or_default(),
+        lack,
+        why,
+        copy: "its only copy",
+        then: then.into(),
+        way: way.map(str::to_string),
+        accepted,
+    };
+    (lost, u.is, u.foreign)
 }
 
 /// `dump`'s warning of the `unknown` of V, the whole dump.

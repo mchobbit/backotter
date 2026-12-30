@@ -22,10 +22,11 @@ use crate::term::event::{Event, Term};
 use crate::term::keys::Key;
 use crate::term::out::{Attr, Caps, Colour, Glyph, Lines, Out};
 use crate::term::profile::Profile;
-use crate::term::tty::{self, RawMode, Size};
+use crate::term::tty::{self, Size};
 
 const GAUGE_STEP: Duration = Duration::from_millis(500);
 const GAUGE_STEPS: u32 = 20;
+
 const BAR_COL: u16 = 16;
 const BAR_LEN: u16 = 40;
 const PCT_COL: u16 = 58;
@@ -126,6 +127,8 @@ struct Spike {
     /// characters are taken as typed too late (Alt+key, or an ESC in a
     /// fast passphrase), shown as `*` and never run as commands.
     left_field: bool,
+    /// The read the last key came from.
+    last_read: Option<u32>,
     full: bool,
     card_dirty: bool,
 }
@@ -148,6 +151,7 @@ impl Spike {
             pw_count: 0,
             pw_focus: true,
             left_field: false,
+            last_read: None,
             full: true,
             card_dirty: false,
         }
@@ -169,17 +173,16 @@ impl Spike {
         self.o.spaces(usize::from(n) - len);
     }
 
-    fn reprofile(&mut self, lines: Lines, colour: bool, caps: Caps, raw: &RawMode) {
+    fn reprofile(&mut self, lines: Lines, colour: bool, caps: Caps) {
         self.o.end();
         let mut o = Out::new(lines, colour, caps);
         o.buf = self.o.take();
         self.o = o;
-        raw.set_reset(lines, caps);
         self.full = true;
     }
 
     /// One key.  Letters are commands except in the password field.
-    fn key(&mut self, k: Key, raw: &RawMode) -> Next {
+    fn key(&mut self, k: Key) -> Next {
         let in_field = self.card == 3 && self.pw_focus;
         let typed = matches!(k, Key::Char(_) | Key::Space);
         let secret = (in_field || self.left_field) && typed;
@@ -215,15 +218,15 @@ impl Spike {
                 c @ '1'..='4' => self.show(c as usize - '1' as usize),
                 'n' => self.show((self.card + 1) % 4),
                 // Every style, whatever the console draws: the spike tries them.
-                'l' => self.reprofile(lines.next(), colour, caps, raw),
-                'c' => self.reprofile(lines, !colour, caps, raw),
-                'j' => self.reprofile(lines, colour, Caps { joined_sgr: !caps.joined_sgr, ..caps }, raw),
+                'l' => self.reprofile(lines.next(), colour, caps),
+                'c' => self.reprofile(lines, !colour, caps),
+                'j' => self.reprofile(lines, colour, Caps { joined_sgr: !caps.joined_sgr, ..caps }),
                 'h' => {
                     // Show the cursor before giving up hiding it.
                     self.o.show_cursor();
-                    self.reprofile(lines, colour, Caps { hide_cursor: !caps.hide_cursor, ..caps }, raw)
+                    self.reprofile(lines, colour, Caps { hide_cursor: !caps.hide_cursor, ..caps })
                 }
-                'e' => self.reprofile(lines, colour, Caps { clear: !caps.clear, ..caps }, raw),
+                'e' => self.reprofile(lines, colour, Caps { clear: !caps.clear, ..caps }),
                 _ => {}
             }
             return Next::Go;
@@ -259,6 +262,32 @@ impl Spike {
         self.full = true;
     }
 
+    /// One event.  Returns the exit status when it ends the spike.
+    fn event(&mut self, e: Event) -> Option<i32> {
+        match e {
+            Event::Key(k, read) => {
+                // A new read is a new batch of keys.
+                if self.last_read != Some(read) {
+                    self.left_field = false;
+                    self.last_read = Some(read);
+                }
+                if self.key(k) == Next::Quit {
+                    return Some(0);
+                }
+            }
+            Event::Resize(size) => {
+                self.size = size;
+                self.full = true;
+            }
+            Event::Tick => {}
+            Event::Signal(sig) => return Some(128 + sig),
+            Event::Hangup => return Some(0),
+        }
+        None
+    }
+}
+
+impl Spike {
     fn frame(&mut self) {
         let Some(p) = self.place() else {
             self.o.hide_cursor();
@@ -454,7 +483,9 @@ impl Spike {
         self.o.move_to(p.top + row, p.left + col);
         self.o.end();
     }
+}
 
+impl Spike {
     /// The gauge's due step, drawn with only what changed.
     fn gauge_tick(&mut self) {
         if self.card != 2 || self.gauge_shown >= GAUGE_STEPS {
@@ -480,6 +511,24 @@ impl Spike {
             let next = self.gauge_start + GAUGE_STEP * (self.gauge_shown + 1);
             next.saturating_duration_since(Instant::now())
         })
+    }
+
+    /// What is due on the screen once the keys are handled.
+    fn update(&mut self) {
+        if self.full || self.card_dirty {
+            self.frame();
+        }
+        self.gauge_tick();
+    }
+
+    /// The bytes that put the screen back.
+    fn close(&mut self) {
+        self.o.show_cursor();
+        self.o.attr(Attr::PLAIN);
+        if !self.o.clear() {
+            self.blank();
+        }
+        self.o.end();
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -525,48 +574,21 @@ fn run_inner(p: &Profile, end: End) -> io::Result<i32> {
         std::thread::sleep(Duration::from_secs(1));
         panic!("bko-rescue --spike panic: a panic on purpose, to see the terminal come back");
     }
-    let mut code = 0;
-    let mut last_read = None;
-    loop {
+    let code = loop {
         let until = s.gauge_wait().map(|d| term.events.now_ms() + d.as_millis() as u64);
-        match term.events.next(until)? {
-            Event::Key(k, read) => {
-                // A new read is a new batch of keys.
-                if last_read != Some(read) {
-                    s.left_field = false;
-                    last_read = Some(read);
-                }
-                if s.key(k, term.raw()) == Next::Quit {
-                    break;
-                }
-            }
-            Event::Resize(size) => {
-                s.size = size;
-                s.full = true;
-            }
-            Event::Tick => {}
-            Event::Signal(sig) => {
-                code = 128 + sig;
-                break;
-            }
-            Event::Hangup => break,
+        if let Some(code) = s.event(term.events.next(until)?) {
+            break code;
         }
+        // What a signal or a panic resets for.
+        term.raw().set_reset(s.o.lines, s.o.caps);
         // Draw once the keys that came together are all handled.
         if term.events.queued() {
             continue;
         }
-        if s.full || s.card_dirty {
-            s.frame();
-        }
-        s.gauge_tick();
+        s.update();
         s.flush()?;
-    }
-    s.o.show_cursor();
-    s.o.attr(Attr::PLAIN);
-    if !s.o.clear() {
-        s.blank();
-    }
-    s.o.end();
+    };
+    s.close();
     s.flush()?;
     drop(term);
     println!("bko-rescue --spike: done");

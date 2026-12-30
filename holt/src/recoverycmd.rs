@@ -200,103 +200,78 @@ pub fn out_unsafe(out: &str) -> Option<String> {
 /// The document for the words TEXT, writing their password to OUT when
 /// they are a recovery key; and the exit status.
 pub fn verdict(text: &str, out: &std::path::Path) -> (Value, u8) {
+    // autorewritten
     let count = recovery::typed_count(text);
-    let doc = |ok: bool,
-               problem: Option<&str>,
-               unknown: Vec<Value>,
-               checksum_ok: Option<bool>,
-               written: bool,
-               error: Option<String>| {
-        jsonout::header("bko-holt-recovery")
-            .set("ok", ok)
-            .set("words", count)
-            .set("expected", recovery::COUNT)
-            .set("problem", problem)
-            .set("unknown", unknown)
-            .set("checksum_ok", checksum_ok)
-            .set("written", written)
-            .set("error", error)
-            .build()
-    };
-    match recovery::check(text) {
-        Ok(w) => {
-            let mut pw = recovery::password(&w);
-            let r = write_new(out, pw.as_bytes());
-            recovery::zeroize_string(&mut pw);
-            match r {
-                Ok(()) => (doc(true, None, Vec::new(), Some(true), true, None), 0),
-                Err(e) => (
-                    doc(
-                        true,
-                        None,
-                        Vec::new(),
-                        Some(true),
-                        false,
-                        Some(format!("{}: {e}", out.display())),
-                    ),
-                    1,
-                ),
-            }
+    let (problem, unknown, checksum_ok, error) = match recovery::check(text) {
+        Ok(words) => {
+            let wrote = write_password(out, &words);
+            let error = wrote.err().map(|e| format!("{}: {e}", out.display()));
+            (None, Vec::new(), Some(true), error)
         }
         Err(Problem::Unknown { words, .. }) => {
-            let unknown = words
-                .iter()
-                .map(|u| {
-                    Obj::new()
-                        .set("position", u.position)
-                        .set("short", u.short)
-                        .set(
-                            "suggest",
-                            u.suggestions
-                                .iter()
-                                .take(SUGGEST_MAX)
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>(),
-                        )
-                        .build()
-                })
-                .collect();
-            // What was typed is part of the key: never shown, and wiped by
-            // Unknown's Drop.
-            (
-                doc(false, Some("unknown_words"), unknown, None, false, None),
-                1,
-            )
+            let unknown = words.iter().map(unknown_word).collect();
+            (Some("unknown_words"), unknown, None, None)
         }
-        Err(Problem::Count(_)) => (doc(false, Some("count"), Vec::new(), None, false, None), 1),
-        Err(Problem::Checksum) => (
-            doc(
-                false,
-                Some("checksum"),
-                Vec::new(),
-                Some(false),
-                false,
-                None,
-            ),
-            1,
-        ),
-    }
+        Err(Problem::Count(_)) => (Some("count"), Vec::new(), None, None),
+        Err(Problem::Checksum) => (Some("checksum"), Vec::new(), Some(false), None),
+    };
+    let ok = problem.is_none();
+    let written = ok && error.is_none();
+    let doc = jsonout::header("bko-holt-recovery")
+        .set("ok", ok)
+        .set("words", count)
+        .set("expected", recovery::COUNT)
+        .set("problem", problem)
+        .set("unknown", unknown)
+        .set("checksum_ok", checksum_ok)
+        .set("written", written)
+        .set("error", error);
+    (doc.build(), u8::from(!written))
+}
+
+/// The document's row for WORD, one `check` couldn't read: where it is and
+/// what it may be.  What was typed is part of the key: never shown, and
+/// wiped by Unknown's Drop.
+fn unknown_word(word: &recovery::Unknown) -> Value {
+    let suggest: Vec<&str> = word.suggestions.iter().copied().take(SUGGEST_MAX).collect();
+    Obj::new()
+        .set("position", word.position)
+        .set("short", word.short)
+        .set("suggest", suggest)
+        .build()
+}
+
+/// Writes the password WORDS stand for to OUT, a new file, and wipes its
+/// copy here, written or not.
+fn write_password(out: &std::path::Path, words: &recovery::Words) -> std::io::Result<()> {
+    let mut password = recovery::password(words);
+    let wrote = write_new(out, password.as_bytes());
+    recovery::zeroize_string(&mut password);
+    wrote
 }
 
 /// BYTES in OUT, a new file of mode 0600 (`O_CREAT|O_EXCL`, so neither a
 /// file there nor a symbolic link is followed), synced; on a failure after
-/// it was made, overwritten with zeros and removed.  `stick --copy` writes
-/// its OUT so too.
+/// it was made, overwritten with zeros and removed.  Other commands write
+/// their new private files with it too.
 pub(crate) fn write_new(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    // autorewritten
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
-    let mut f = std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out)?;
-    let r = f.write_all(bytes).and_then(|()| f.sync_all());
-    if r.is_err() {
-        let _ = f.write_all_at(&vec![0u8; bytes.len()], 0);
-        let _ = f.sync_all();
-        drop(f);
+    let wrote = file.write_all(bytes).and_then(|()| file.sync_all());
+    if wrote.is_err() {
+        // Part of BYTES, a password perhaps, may be in it.  Should this fail
+        // too, the first error is still the one to tell.
+        let _ = file.write_all_at(&vec![0u8; bytes.len()], 0);
+        let _ = file.sync_all();
+        drop(file);
         let _ = std::fs::remove_file(out);
     }
-    r
+    wrote
 }
 
 #[cfg(test)]

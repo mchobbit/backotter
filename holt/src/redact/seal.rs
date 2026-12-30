@@ -1,3 +1,13 @@
+//! Chooses the pseudonyms.  `Sealer::run` takes what a `Collector` learned,
+//! gives each identifier a pseudonym that the input doesn't have, unless it
+//! stays as it is (`kept`), and fills the `Redactor` with what replaces what:
+//! in text (`subs`, `whole_subs`), in JSON numbers (`nums`) and in blobs
+//! (`bin`).  This file has the numbering, the ways to add a replacement, a
+//! name's stand-ins in blobs and the order of it all; which forms an
+//! identifier has is in `seal_ids` (UUIDs, LVM, hex and decimal ids) and
+//! `seal_names` (names, paths, values known by what is around them, strings
+//! to strip).
+
 use std::collections::{HashMap, HashSet};
 
 use super::collect::Collector;
@@ -7,18 +17,21 @@ use super::{Edge, Entry, Ident, Kind, Sub};
 
 pub(super) struct Sealer {
     pub(super) c: Collector,
+    /// The input's text, in lower case.
     corpus_lc: String,
     /// `corpus_lc` without '-' and ':': the digits of hex identifiers
     /// whatever their separators.
     corpus_hex: String,
     pub(super) r: Redactor,
+    /// The last number `next` tried for each tag.
     counters: HashMap<&'static str, u64>,
     /// (pseudonym, form, length) -> the core of a name's form's stand-in
     /// in blobs (`standin`), lower case, which every prefix, case and
-    /// encoding of that form shares; `bin_used`: the (pad, number) of
-    /// every core so taken, whatever its length, so no core is another's
-    /// tail (`xx1` and `xxx1`), as when one counter numbered them all.
+    /// encoding of that form shares.  The key is lower case too, but for a
+    /// form that had to have a core for its own case.
     bin_cores: HashMap<(String, String, usize), String>,
+    /// The (pad, number) of every core taken so far.  One is used at one
+    /// length only: no core may be another's tail (`xx1` and `xxx1`).
     bin_used: HashSet<(char, u64)>,
     /// A label's FreeBSD GEOM node subs (from, to, the label), added by
     /// `run` after every label: one whose node is another label's plain
@@ -34,6 +47,7 @@ pub(super) struct Sealer {
 
 impl Sealer {
     pub(super) fn new(c: Collector) -> Self {
+        // autoreviewed: original kept
         let corpus_lc = c.corpus.to_ascii_lowercase();
         let corpus_hex = corpus_lc.replace(['-', ':'], "");
         Self {
@@ -49,92 +63,112 @@ impl Sealer {
         }
     }
 
-    /// The next free number for pseudonyms made by `f`: one that appears
-    /// nowhere in the input, so `unredact` can't mistake input for a
-    /// pseudonym.  A hex pseudonym's digits mustn't appear with separators
-    /// either: they would be another hex identifier's digits (a redacted
-    /// dump redacted again, `check_plan` on a corpus dump: microos's FAT
-    /// volume ID BC00-0002 and its protective MBR's bc000001-01, which took
-    /// bc000002 and so came out as the volume ID's original; M3,
-    /// docs/design/aeon.md).
+    /// What FORMS makes of TAG's next free number: one whose forms are
+    /// nowhere in the input, in any case, so `unredact` can't mistake input
+    /// for a pseudonym.  A form of 1 or 2 bytes isn't looked for: it would
+    /// be found by chance.
+    ///
+    /// A hex pseudonym's digits mustn't be there with separators either:
+    /// they would be another hex identifier's.  (A redacted dump redacted
+    /// again, `check_plan` on a corpus dump: microos's FAT volume ID
+    /// BC00-0002 and its protective MBR's bc000001-01, which took bc000002
+    /// and so came out as the volume ID's original; M3,
+    /// docs/design/aeon.md.)
     pub(super) fn next(
         &mut self,
         tag: &'static str,
-        f: impl Fn(u64) -> Vec<String>,
+        forms: impl Fn(u64) -> Vec<String>,
     ) -> Vec<String> {
+        // autorewritten
+        let number = self.counters.entry(tag).or_insert(0);
+        let in_input = |form: &String| {
+            let form = form.to_ascii_lowercase();
+            self.corpus_lc.contains(&form) || (tag == "hex" && self.corpus_hex.contains(&form))
+        };
         loop {
-            let n = self.counters.entry(tag).or_insert(0);
-            *n += 1;
-            let forms = f(*n);
-            let taken = |x: &String| {
-                let l = x.to_ascii_lowercase();
-                self.corpus_lc.contains(&l) || (tag == "hex" && self.corpus_hex.contains(&l))
-            };
-            if forms.iter().all(|x| x.len() < 3 || !taken(x)) {
-                return forms;
+            *number += 1;
+            let made = forms(*number);
+            if !made.iter().any(|form| form.len() >= 3 && in_input(form)) {
+                return made;
             }
         }
     }
 
+    /// Replaces FROM with TO where EDGE fits, in text, values and object
+    /// keys; `unredact` takes TO back to FROM (to the longest, where several
+    /// become TO).  Nothing where FROM is empty or is TO, or the same sub is
+    /// there.
     pub(super) fn sub(&mut self, from: impl Into<String>, to: impl Into<String>, edge: Edge) {
         let (from, to) = (from.into(), to.into());
-        if from.is_empty()
-            || from == to
-            || self
-                .r
-                .subs
-                .iter()
-                .any(|s| s.from == from && s.to == to && s.edge == edge)
-        {
-            return;
+        let same = |s: &Sub| s.from == from && s.to == to && s.edge == edge;
+        if !self.r.subs.iter().any(same) {
+            self.push_sub(from, to, edge, true);
         }
-        self.r.subs.push(Sub {
-            from,
-            to,
-            edge,
-            in_keys: true,
-            maps_back: true,
-        });
     }
 
     /// `sub`, for another form of a name only text holds: one that
-    /// `unredact` never gives back.
+    /// `unredact` never gives back.  Left out where FROM has any sub.
     pub(super) fn text_form(&mut self, from: impl Into<String>, to: impl Into<String>, edge: Edge) {
-        let (from, to) = (from.into(), to.into());
-        if from.is_empty() || from == to || self.r.subs.iter().any(|s| s.from == from) {
-            return;
+        let from = from.into();
+        if !self.r.subs.iter().any(|s| s.from == from) {
+            self.push_sub(from, to.into(), edge, false);
         }
-        self.r.subs.push(Sub {
-            from,
-            to,
-            edge,
-            in_keys: true,
-            maps_back: false,
-        });
     }
 
-    /// Only as the whole value of one of `kind`'s keys (a short label, a
-    /// hostname that is also a word the dump uses).
+    /// Adds a sub, unless it would change nothing.
+    fn push_sub(&mut self, from: String, to: String, edge: Edge, maps_back: bool) {
+        // autorewritten
+        if !from.is_empty() && from != to {
+            self.r.subs.push(Sub {
+                from,
+                to,
+                edge,
+                in_keys: true,
+                maps_back,
+            });
+        }
+    }
+
+    /// Replaces FROM only as the whole value of one of KIND's keys (a short
+    /// label, a hostname that is also a word the dump uses).  The first TO
+    /// stands; `unredact` takes it back.
     pub(super) fn whole(&mut self, kind: Kind, from: &str, to: &str) {
-        if !from.is_empty()
-            && from != to
-            && !self
-                .r
-                .whole_subs
-                .iter()
-                .any(|(k, f, _)| *k == kind && f == from)
-        {
-            self.r
-                .whole_subs
-                .push((kind, from.to_string(), to.to_string()));
+        let subs = &mut self.r.whole_subs;
+        let known = subs.iter().any(|(k, f, _)| *k == kind && f == from);
+        if !known && !from.is_empty() && from != to {
+            subs.push((kind, from.to_string(), to.to_string()));
         }
     }
 
+    /// Whether FROM is replaced wherever it is a word.
     pub(super) fn word_sub(&self, from: &str) -> bool {
         self.r
             .subs
             .iter()
             .any(|s| s.from == from && s.edge == Edge::Word)
+    }
+
+    /// Lists an identifier with its pseudonym: for the summary, and to see
+    /// whether one has a pseudonym already.
+    pub(super) fn entry(
+        &mut self,
+        kind: Kind,
+        original: impl Into<String>,
+        pseudonym: impl Into<String>,
+    ) {
+        // autoreviewed: original kept
+        self.r.entries.push(Entry {
+            kind,
+            original: original.into(),
+            pseudonym: pseudonym.into(),
+        });
+    }
+
+    /// Lists a value that stays as it is, with the first reason given.
+    pub(super) fn kept(&mut self, kind: Kind, what: &str, why: &str) {
+        if !self.r.kept.iter().any(|(k, w, _)| *k == kind && w == what) {
+            self.r.kept.push((kind, what.to_string(), why.to_string()));
+        }
     }
 
     pub(super) fn bin(&mut self, from: Vec<u8>, to: Vec<u8>, short: bool) -> bool {
@@ -313,25 +347,6 @@ impl Sealer {
         if from.len() == to.len() && from.len() >= 8 {
             self.bin(from.as_bytes().to_vec(), to.as_bytes().to_vec(), false);
             self.bin(utf16le(from), utf16le(to), false);
-        }
-    }
-
-    pub(super) fn entry(
-        &mut self,
-        kind: Kind,
-        original: impl Into<String>,
-        pseudonym: impl Into<String>,
-    ) {
-        self.r.entries.push(Entry {
-            kind,
-            original: original.into(),
-            pseudonym: pseudonym.into(),
-        });
-    }
-
-    pub(super) fn kept(&mut self, kind: Kind, what: &str, why: &str) {
-        if !self.r.kept.iter().any(|(k, w, _)| *k == kind && w == what) {
-            self.r.kept.push((kind, what.to_string(), why.to_string()));
         }
     }
 

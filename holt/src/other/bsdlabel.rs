@@ -74,21 +74,21 @@ fn partition(line: &str) -> Option<LabelPart> {
 }
 
 /// A mount(8) line of NetBSD or OpenBSD: "SPEC on MP type FS (opts)",
-/// OpenBSD's SPEC followed by "(DUID.x)".  (spec, mount point, type,
-/// options).
-pub fn parse_mount_line(l: &str) -> Option<(String, String, String, String)> {
-    let (spec, rest) = l.split_once(" on ")?;
-    let spec = spec.split(" (").next()?.trim().to_string();
-    let (mp, rest) = rest.rsplit_once(" type ")?;
-    let (fs, opts) = match rest.split_once(" (") {
-        Some((fs, o)) => (fs.trim(), o.trim_end_matches(')')),
-        None => (rest.trim(), ""),
-    };
+/// OpenBSD's SPEC followed by "(DUID.x)".  As (spec, mount point, type,
+/// options): the spec without the DUID, the options as fstab has them,
+/// "rw,local".
+pub fn parse_mount_line(line: &str) -> Option<(String, String, String, String)> {
+    // autorewritten
+    // Cut at the first " on " and the last " type ": a mount point may have either in its name.
+    let (spec, rest) = line.split_once(" on ")?;
+    let (mount_point, rest) = rest.rsplit_once(" type ")?;
+    let (spec, _duid) = spec.split_once(" (").unwrap_or((spec, ""));
+    let (fstype, options) = rest.split_once(" (").unwrap_or((rest, ""));
     Some((
-        spec,
-        mp.to_string(),
-        fs.to_string(),
-        opts.split(", ").collect::<Vec<_>>().join(","),
+        spec.trim().to_string(),
+        mount_point.to_string(),
+        fstype.trim().to_string(),
+        options.trim_end_matches(')').replace(", ", ","),
     ))
 }
 

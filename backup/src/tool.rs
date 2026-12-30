@@ -13,6 +13,7 @@ use crate::program::Program;
 use crate::rustic::exec::{self, Call, End};
 use crate::rustic::redact::Redactor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Where the system's tools are looked for, in this order.
@@ -64,78 +65,94 @@ impl Out {
     }
 }
 
-/// Runs EXE with ARGS, stopped after TIMEOUT.
+/// Runs EXE with ARGS.  At TIMEOUT it gets a SIGTERM, and a SIGKILL if it is
+/// still there `exec::GRACE` later.
 ///
 /// # Errors
 ///
-/// It couldn't be started.
+/// It couldn't be started, or waited for.  One that failed, or was stopped, is
+/// no error here: see `Out`.
 pub fn run(exe: &Program, args: &[String], timeout: Duration) -> Result<Out, String> {
     run_stoppable(exe, args, &[], timeout, None)
 }
 
-/// `run`, MORE added to its environment, stopped too when STOP is set (the
-/// run's SIGTERM, SIGINT or SIGHUP): the child is stopped as a timeout
-/// stops it.
+/// `run`, with MORE added to the environment (of two values for one name, the
+/// later counts), and stopped as at TIMEOUT once STOP is set (by bko-backup's
+/// own SIGTERM, SIGINT or SIGHUP).  If STOP is set already, it isn't started:
+/// no error either (`End::Stopped`).
 ///
 /// # Errors
 ///
-/// It couldn't be started.
+/// It couldn't be started, or waited for.
 pub fn run_stoppable(
     exe: &Program,
     args: &[String],
     more: &[(&str, &str)],
     timeout: Duration,
-    stop: Option<&std::sync::atomic::AtomicBool>,
+    stop: Option<&AtomicBool>,
 ) -> Result<Out, String> {
     run_with(exe, args, more, timeout, stop, true)
 }
 
-/// `system`, stopped only by a SIGTERM at TIMEOUT and then waited for,
-/// however long it takes: never `SIGKILL`ed (lvcreate and lvremove, which
-/// may hold a device suspended until they end).
+/// Runs the system's tool NAME (`which`) with ARGS, as `run` does.
 ///
 /// # Errors
 ///
-/// It isn't installed, or couldn't be started.
-pub fn system_term_only(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
-    let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
-    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    run_with(&exe.into(), &args, &[], timeout, None, false)
+/// It isn't installed, or couldn't be started or waited for.
+pub fn system(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
+    system_with(name, args, timeout, true)
 }
 
+/// `system`, but never a SIGKILL: after the SIGTERM at TIMEOUT the tool is
+/// waited for, however long it takes.  For lvcreate and lvremove, which may
+/// hold a device suspended until they end.
+///
+/// # Errors
+///
+/// It isn't installed, or couldn't be started or waited for.
+pub fn system_term_only(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
+    system_with(name, args, timeout, false)
+}
+
+/// `system`; KILL is `Call::kill`.
+fn system_with(name: &str, args: &[&str], timeout: Duration, kill: bool) -> Result<Out, String> {
+    let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
+    let args: Vec<String> = args.iter().copied().map(String::from).collect();
+    run_with(&exe.into(), &args, &[], timeout, None, kill)
+}
+
+/// `run_stoppable`; KILL is `Call::kill`.
 fn run_with(
     exe: &Program,
     args: &[String],
     more: &[(&str, &str)],
     timeout: Duration,
-    stop: Option<&std::sync::atomic::AtomicBool>,
+    stop: Option<&AtomicBool>,
     kill: bool,
 ) -> Result<Out, String> {
-    let mut env = vec![
-        ("PATH".to_string(), PATH.to_string()),
-        ("LC_ALL".to_string(), "C".to_string()),
-    ];
-    env.extend(
-        more.iter()
-            .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
-    );
-    let redactor = Redactor::new();
-    let ran = exec::run(
-        &Call {
-            exe,
-            argv: args,
-            env: &env,
-            stdout_max: 64 << 20,
-            timeout: Some(timeout),
-            redactor: &redactor,
-            stop,
-            halt: None,
-            log: None,
-            kill,
-        },
-        &mut |_| {},
-    )
-    .map_err(|e| format!("{}: {e}", exe.name().display()))?;
+    // autorewritten
+    // MORE comes last, so that it can replace one of ours.
+    let env: Vec<(String, String)> = [("PATH", PATH), ("LC_ALL", "C")]
+        .iter()
+        .chain(more)
+        .map(|&(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    let call = Call {
+        exe,
+        argv: args,
+        env: &env,
+        stdout_max: 64 << 20,
+        timeout: Some(timeout),
+        // It knows no secret, as these children are given none.  bko-holt's
+        // own scrubs still see each line of standard error.
+        redactor: &Redactor::new(),
+        stop,
+        halt: None,
+        log: None,
+        kill,
+    };
+    let ran =
+        exec::run(&call, &mut |_| {}).map_err(|e| format!("{}: {e}", exe.name().display()))?;
     Ok(Out {
         end: ran.end,
         stdout: String::from_utf8_lossy(&ran.stdout).into_owned(),
@@ -143,23 +160,12 @@ fn run_with(
     })
 }
 
-/// Runs the system's tool NAME (`which`) with ARGS.
-///
-/// # Errors
-///
-/// It isn't installed, or couldn't be started.
-pub fn system(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
-    let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
-    let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    run(&exe.into(), &args, timeout)
-}
-
-/// The command line as said: `NAME ARG...`.
+/// The command line, for a message: NAME and ARGS with a space between, none
+/// quoted.
 pub fn shown(name: &str, args: &[&str]) -> String {
-    std::iter::once(name)
-        .chain(args.iter().copied())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut words = vec![name];
+    words.extend(args);
+    words.join(" ")
 }
 
 #[cfg(test)]

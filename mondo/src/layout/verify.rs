@@ -13,87 +13,7 @@ use super::volumes;
 use crate::json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Of a PV: its device, how many extents it has, and those in use, each run
-/// with its end.
-type Pv<'a> = (&'a str, u64, Vec<(u64, u64)>);
-
-const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
-const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
 const NIL: &str = "00000000-0000-0000-0000-000000000000";
-const MIB: u64 = 1 << 20;
-/// What GRUB's core gets before a first partition at sector 63.
-const CORE: u64 = 62 * 512;
-
-const EXT: [&str; 16] = [
-    "has_journal",
-    "ext_attr",
-    "resize_inode",
-    "dir_index",
-    "filetype",
-    "extent",
-    "64bit",
-    "flex_bg",
-    "sparse_super",
-    "large_file",
-    "huge_file",
-    "dir_nlink",
-    "extra_isize",
-    "metadata_csum",
-    "metadata_csum_seed",
-    "orphan_file",
-];
-const EXT2: [&str; 6] = [
-    "ext_attr",
-    "resize_inode",
-    "dir_index",
-    "filetype",
-    "sparse_super",
-    "large_file",
-];
-/// A feature that mke2fs or mkfs.xfs refuses without the other.
-const NEEDS: [(&str, &str); 5] = [
-    ("resize_inode", "sparse_super"),
-    ("64bit", "extent"),
-    ("orphan_file", "has_journal"),
-    ("metadata_csum_seed", "metadata_csum"),
-    ("inobtcount", "finobt"),
-];
-const XFS: [&str; 12] = [
-    "lazysbcount",
-    "attr2",
-    "projid32bit",
-    "crc",
-    "finobt",
-    "rmapbt",
-    "reflink",
-    "inobtcount",
-    "ftype",
-    "sparse",
-    "bigtime",
-    "nrext64",
-];
-
-/// Those of a btrfs that `load` passes to mkfs, and those of them that the kernel
-/// can read past.
-const BTRFS: [&str; 3] = ["extended_iref", "skinny_metadata", "no_holes"];
-const BTRFS_RO: [&str; 2] = ["free_space_tree", "block_group_tree"];
-/// What mkfs.f2fs can turn on without a table of its own.
-const F2FS: [&str; 11] = [
-    "encrypt",
-    "extra_attr",
-    "project_quota",
-    "inode_checksum",
-    "flexible_inline_xattr",
-    "quota",
-    "inode_crtime",
-    "lost_found",
-    "verity",
-    "sb_checksum",
-    "compression",
-];
-/// The ID of a btrfs's top level, and of the first subvolume in it.
-const TOP: u64 = 5;
-const FIRST: u64 = 256;
 
 /// All that is wrong with LAYOUT; nothing if it can be used.
 pub fn structure(layout: &Value) -> Vec<Fault> {
@@ -157,36 +77,6 @@ fn lvm_id(text: &str) -> bool {
     parts.iter().map(|p| p.len()).eq([6, 4, 4, 4, 4, 4, 6]) && parts.iter().all(letters)
 }
 
-fn lvm_name(text: &str) -> bool {
-    let letter = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'.' | b'-');
-    (1..=127).contains(&text.len())
-        && !text.starts_with('-')
-        && !matches!(text, "." | "..")
-        && text.bytes().all(letter)
-}
-
-fn disk_name(text: &str) -> bool {
-    let letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    (1..=32).contains(&text.len())
-        && text.starts_with(|c: char| c.is_ascii_lowercase())
-        && text.bytes().all(letter)
-}
-
-fn extended(kind: Option<&str>) -> bool {
-    matches!(kind, Some("0x05" | "0x0f" | "0x85"))
-}
-
-/// The value of SPEC for the tag TAG, as fstab and udev write it.
-fn tagged(spec: &str, tag: &str) -> Option<String> {
-    let dir = format!("/dev/disk/by-{}/", tag.to_ascii_lowercase());
-    if let Some(v) = spec.strip_prefix(&dir) {
-        return Some(unhex(v));
-    }
-    let v = spec.strip_prefix(tag)?.strip_prefix('=')?;
-    let quoted = |q: char| v.strip_prefix(q)?.strip_suffix(q);
-    Some(quoted('"').or_else(|| quoted('\'')).unwrap_or(v).into())
-}
-
 impl<'a> Verify<'a> {
     fn say(&mut self, path: &str, text: impl Into<String>) {
         self.faults.push(Fault {
@@ -229,6 +119,46 @@ impl<'a> Verify<'a> {
         refuse::family(get("id")?, version, codename)
     }
 
+    /// Check 16.
+    fn strings(&mut self, path: &str, v: &Value, depth: u32) {
+        if let Some(s) = v.as_str() {
+            let ok = s.len() < 4096 && !s.chars().any(char::is_control);
+            self.need(ok, path, "has a control character, or is 4 KiB or longer");
+        }
+        // The parser has a limit of its own, but nothing here is deep.
+        if depth > 32 {
+            self.say(path, "is too deep");
+            return;
+        }
+        for (i, v) in v.as_array().into_iter().flatten().enumerate() {
+            self.strings(&format!("{path}/{i}"), v, depth + 1);
+        }
+        for (k, v) in v.as_object().into_iter().flatten() {
+            if k.chars().any(char::is_control) {
+                self.say(path, "has a key with a control character");
+            }
+            self.strings(&format!("{path}/{}", pointer(k)), v, depth + 1);
+        }
+    }
+}
+
+/// KEY in a JSON pointer.
+pub(super) fn pointer(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+fn disk_name(text: &str) -> bool {
+    let letter = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    (1..=32).contains(&text.len())
+        && text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text.bytes().all(letter)
+}
+
+fn extended(kind: Option<&str>) -> bool {
+    matches!(kind, Some("0x05" | "0x0f" | "0x85"))
+}
+
+impl<'a> Verify<'a> {
     /// Checks 2 to 6.
     fn disks(&mut self) {
         let layout = self.layout;
@@ -469,7 +399,21 @@ impl<'a> Verify<'a> {
             end = end.max(b);
         }
     }
+}
 
+/// Of a PV: its device, how many extents it has, and those in use, each run
+/// with its end.
+type Pv<'a> = (&'a str, u64, Vec<(u64, u64)>);
+
+fn lvm_name(text: &str) -> bool {
+    let letter = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'_' | b'.' | b'-');
+    (1..=127).contains(&text.len())
+        && !text.starts_with('-')
+        && !matches!(text, "." | "..")
+        && text.bytes().all(letter)
+}
+
+impl<'a> Verify<'a> {
     /// Checks 2 and 10.
     fn volumes(&mut self) {
         let layout = self.layout;
@@ -718,7 +662,78 @@ impl<'a> Verify<'a> {
         }
         (next, on)
     }
+}
 
+const MIB: u64 = 1 << 20;
+const EXT: [&str; 16] = [
+    "has_journal",
+    "ext_attr",
+    "resize_inode",
+    "dir_index",
+    "filetype",
+    "extent",
+    "64bit",
+    "flex_bg",
+    "sparse_super",
+    "large_file",
+    "huge_file",
+    "dir_nlink",
+    "extra_isize",
+    "metadata_csum",
+    "metadata_csum_seed",
+    "orphan_file",
+];
+const EXT2: [&str; 6] = [
+    "ext_attr",
+    "resize_inode",
+    "dir_index",
+    "filetype",
+    "sparse_super",
+    "large_file",
+];
+/// A feature that mke2fs or mkfs.xfs refuses without the other.
+const NEEDS: [(&str, &str); 5] = [
+    ("resize_inode", "sparse_super"),
+    ("64bit", "extent"),
+    ("orphan_file", "has_journal"),
+    ("metadata_csum_seed", "metadata_csum"),
+    ("inobtcount", "finobt"),
+];
+const XFS: [&str; 12] = [
+    "lazysbcount",
+    "attr2",
+    "projid32bit",
+    "crc",
+    "finobt",
+    "rmapbt",
+    "reflink",
+    "inobtcount",
+    "ftype",
+    "sparse",
+    "bigtime",
+    "nrext64",
+];
+
+/// Those of a btrfs that `load` passes to mkfs, and those of them that the kernel
+/// can read past.
+const BTRFS: [&str; 3] = ["extended_iref", "skinny_metadata", "no_holes"];
+const BTRFS_RO: [&str; 2] = ["free_space_tree", "block_group_tree"];
+/// What mkfs.f2fs can turn on without a table of its own.
+const F2FS: [&str; 11] = [
+    "encrypt",
+    "extra_attr",
+    "project_quota",
+    "inode_checksum",
+    "flexible_inline_xattr",
+    "quota",
+    "inode_crtime",
+    "lost_found",
+    "verity",
+    "sb_checksum",
+    "compression",
+];
+
+impl<'a> Verify<'a> {
     /// Checks 7 to 9.
     fn contents(&mut self) {
         let mut uuids = BTreeSet::new();
@@ -792,430 +807,6 @@ impl<'a> Verify<'a> {
         }
         self.faults.append(&mut faults);
     }
-
-    /// Checks 11 and 12.
-    fn fstab(&mut self) {
-        let lines = self.layout.arr_at(&["storage", "fstab"]);
-        let (mut root, mut files) = (false, BTreeSet::new());
-        let mut faults: Vec<(String, String)> = Vec::new();
-        for (i, l) in lines.iter().enumerate() {
-            let path = format!("/storage/fstab/{i}");
-            let get = |k| l.get_str(k).unwrap_or("");
-            let (spec, file, kind) = (get("spec"), get("file"), get("type"));
-            let mut say = |text: String| faults.push((path.clone(), text));
-            if file.starts_with('/') {
-                if !files.insert(file) {
-                    say(format!("{file} is there twice"));
-                }
-                if file.split('/').any(|p| p == "..") {
-                    say(format!("{file} has a .. in it"));
-                }
-            } else if !matches!(file, "none" | "swap") {
-                say(format!("{file:?} is no mount point"));
-            }
-            let options = get("options");
-            if options.is_empty() || options.contains(char::is_whitespace) {
-                say("has no options, or white space in them".into());
-            }
-            let to = l.get("resolves_to").and_then(Value::as_str);
-            root |= file == "/" && to.is_some();
-            let Some(name) = to else {
-                let named = self.named(spec);
-                if named.is_some_and(|d| d.content.is_some()) {
-                    say(format!("{spec} is in the layout, but resolves_to is null"));
-                }
-                continue;
-            };
-            let Some(d) = self.devices.get(name) else {
-                say(format!("resolves_to is {name}, which isn't in the layout"));
-                continue;
-            };
-            let content = d.content.and_then(|c| c.get_str("type"));
-            if content.is_some_and(|c| !refuse::type_agrees(kind, c)) {
-                say(format!("its type is {kind}, but {name} has another"));
-            }
-            if d.content.is_none() {
-                say(format!("resolves_to is {name}, which has nothing on it"));
-            }
-            // Nothing in the layout says which device a hardware name is.
-            if !hardware(spec) && self.named(spec).is_none_or(|o| o.path != d.path) {
-                say(format!("{spec} isn't {name}"));
-            }
-        }
-        for (path, text) in faults {
-            self.say(&path, text);
-        }
-        let text = "has no line for / with a device of the layout";
-        self.need(root, "/storage/fstab", text);
-    }
-
-    /// Check 17: `storage.btrfs` has each btrfs once, with every subvolume that
-    /// something mounts.
-    fn btrfs(&mut self) {
-        let layout = self.layout;
-        let mut left: BTreeSet<&str> = {
-            let all = self.devices.iter();
-            let own = |d: &Device<'_>| d.content.and_then(|c| c.get_str("type")) == Some("btrfs");
-            all.filter(|(_, d)| own(d)).map(|(n, _)| &n[..]).collect()
-        };
-        let mut faults: Vec<(String, String)> = Vec::new();
-        for (i, b) in layout.arr_at(&["storage", "btrfs"]).iter().enumerate() {
-            let path = format!("/storage/btrfs/{i}");
-            let mut say = |at: String, text: &str| faults.push((at, text.into()));
-            let [name] = b.arr_at(&["devices"]) else {
-                say(format!("{path}/devices"), "isn't one device");
-                continue;
-            };
-            let name = name.as_str().unwrap_or("");
-            if !left.remove(name) {
-                say(
-                    format!("{path}/devices"),
-                    "is no btrfs in the layout, or is there twice",
-                );
-                continue;
-            }
-            let content = self.devices.get(name).and_then(|d| d.content);
-            if content.and_then(|c| c.get_str("uuid")) != b.get_str("uuid") {
-                say(format!("{path}/uuid"), "isn't that of its device");
-            }
-            for of in ["data", "metadata"] {
-                let list = b.arr_at(&["allocation_profiles", of]);
-                if !matches!(list, [p] if matches!(p.as_str(), Some("single" | "dup"))) {
-                    let at = format!("{path}/allocation_profiles/{of}");
-                    say(at, "is neither single nor dup");
-                }
-            }
-            // Path and ID of each, with the top level.
-            let mut all: Vec<(&str, Option<u64>)> = vec![("", Some(TOP))];
-            for (j, s) in b.arr_at(&["subvolumes"]).iter().enumerate() {
-                let at = format!("{path}/subvolumes/{j}");
-                let (sub, id) = (s.get_str("path").unwrap_or(""), s.get("id"));
-                let part = |p: &str| !matches!(p, "" | "." | "..") && p.len() <= 255;
-                if !sub.split('/').all(part) {
-                    say(format!("{at}/path"), "is no path of a subvolume");
-                } else if all.iter().any(|a| a.0 == sub) {
-                    say(format!("{at}/path"), "is there twice");
-                }
-                let id = id.filter(|n| !n.is_null());
-                let number = id.and_then(Value::as_u64).filter(|n| *n >= FIRST);
-                if id.is_some() && number.is_none() {
-                    say(format!("{at}/id"), "is no ID of a subvolume");
-                } else if number.is_some() && all.iter().any(|a| a.1 == number) {
-                    say(format!("{at}/id"), "is there twice");
-                }
-                all.push((sub, number));
-            }
-            let default = b.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
-            if default.is_none() || !all.iter().any(|a| a.1 == default) {
-                let at = format!("{path}/default_subvolume/id");
-                say(at, "is the ID of none of its subvolumes");
-            }
-            let on = |v: &Value, key: &str| v.get_str(key) == Some(name);
-            let lines = layout.arr_at(&["storage", "fstab"]).iter().enumerate();
-            for (k, l) in lines.filter(|(_, l)| on(l, "resolves_to")) {
-                if let Some(fault) = names_one(layout, l, &all) {
-                    say(format!("/storage/fstab/{k}/options"), fault);
-                }
-            }
-            let mounts = layout.arr_at(&["storage", "mounts"]).iter().enumerate();
-            for (k, m) in mounts.filter(|(_, m)| on(m, "device")) {
-                let root = m.get_str("root").map(|r| r.trim_matches('/'));
-                if root.is_some_and(|r| !all.iter().any(|a| a.0 == r)) {
-                    let at = format!("/storage/mounts/{k}/root");
-                    say(at, "is no subvolume of its btrfs");
-                }
-            }
-        }
-        for name in left {
-            let at = self.devices[name].path.clone();
-            faults.push((at, "is a btrfs that isn't in storage.btrfs".into()));
-        }
-        for (path, text) in faults {
-            self.say(&path, text);
-        }
-    }
-
-    /// Check 18: `load` mounts what `storage.backup_sources` has, so each must be one
-    /// of `storage.mounts`, and `/` among them.
-    fn sources(&mut self) {
-        let layout = self.layout;
-        let all = layout.arr_at(&["storage", "backup_sources"]);
-        let mounts = layout.arr_at(&["storage", "mounts"]);
-        let mut seen = BTreeSet::new();
-        for (i, s) in all.iter().enumerate() {
-            let path = format!("/storage/backup_sources/{i}");
-            let same = |m: &Value| {
-                let key = |a: &str, b: &str| s.get_str(a).is_some() && s.get_str(a) == m.get_str(b);
-                let at = key("path", "target") && key("from", "target");
-                at && key("device", "device")
-                    && key("fstype", "fstype")
-                    && s.get_str("subvol") == m.get_str("root")
-            };
-            let there = mounts.iter().any(same);
-            self.need(there, &path, "isn't as storage.mounts has it");
-            let once = seen.insert(s.get_str("path").unwrap_or(""));
-            self.need(once, &path, "is there twice");
-        }
-        let root = all.is_empty() || seen.contains("/");
-        self.need(root, "/storage/backup_sources", "doesn't have /");
-        let own = self.devices.iter();
-        let own = own.filter_map(|(name, d)| Some((name, d.content?)));
-        let own = own.filter(|(_, c)| c.get_str("type") == Some(btrfs::KIND));
-        let not = own.flat_map(|(name, c)| btrfs::not_mounted(layout, name, c));
-        let not: Vec<String> = not.collect();
-        let text = format!("has what `load` doesn't mount: {}", not.join(", "));
-        self.need(not.is_empty(), "/storage/backup_sources", &text);
-    }
-
-    /// The device of the layout that SPEC names.
-    fn named(&self, spec: &str) -> Option<&Device<'a>> {
-        let mut all = self.devices.iter();
-        let content = |d: &Device<'_>, key: &str, value: &str| {
-            let c = d
-                .content
-                .filter(|c| c.get_str("type") != Some("LVM2_member"));
-            c.is_some_and(|c| {
-                let fat = c.get_str("type") == Some("vfat") && key == "uuid";
-                let has = c.get_str(key);
-                has.is_some_and(|h| h == value || (fat && h.eq_ignore_ascii_case(value)))
-            })
-        };
-        let found = if let Some(u) = tagged(spec, "UUID") {
-            all.find(|(_, d)| content(d, "uuid", &u))
-        } else if let Some(l) = tagged(spec, "LABEL") {
-            all.find(|(_, d)| content(d, "label", &l))
-        } else if let Some(u) = tagged(spec, "PARTUUID") {
-            let u = u.to_ascii_lowercase();
-            all.find(|(_, d)| d.partuuid.as_ref() == Some(&u))
-        } else if let Some(l) = tagged(spec, "PARTLABEL") {
-            all.find(|(_, d)| d.partlabel == Some(l.as_str()))
-        } else {
-            let spec = volumes::unlinked(spec);
-            let name = spec.strip_prefix("/dev/")?;
-            all.find(|(n, d)| {
-                *n == name
-                    || d.dm.is_some_and(|(vg, lv)| {
-                        let dm = format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"));
-                        name == format!("mapper/{dm}") || name == format!("{vg}/{lv}")
-                    })
-            })
-        };
-        found.map(|(_, d)| d)
-    }
-
-    /// Checks 13 to 15.
-    fn boot(&mut self) {
-        let layout = self.layout;
-        let uefi = layout.str_at(&["firmware", "mode"]) == Some("uefi");
-        let name = layout.str_at(&["boot", "loader", "name"]);
-        self.need(name == Some("grub"), "/boot/loader/name", "isn't grub");
-        let firmware = layout.str_at(&["boot", "loader", "firmware"]);
-        let same = firmware == layout.str_at(&["firmware", "mode"]);
-        self.need(same, "/boot/loader/firmware", "isn't the firmware's mode");
-        let dir = layout.str_at(&["boot", "grub", "dir"]);
-        let right = match self.family() {
-            Some(Family::Debian) => dir == Some("/boot/grub"),
-            Some(Family::RedHat) => dir == Some("/boot/grub2"),
-            // Said already.
-            None => true,
-        };
-        self.need(right, "/boot/grub/dir", "isn't this system's");
-        let generator = layout.str_at(&["boot", "initramfs", "generator"]);
-        let ok = matches!(generator, Some("initramfs-tools" | "dracut"));
-        let text = "is neither initramfs-tools nor dracut";
-        self.need(ok, "/boot/initramfs/generator", text);
-        let red_hat = matches!(self.family(), Some(Family::RedHat));
-        self.need(
-            !ok || !red_hat || generator == Some("dracut"),
-            "/boot/initramfs/generator",
-            "isn't one that this system has",
-        );
-        let kernels = layout.arr_at(&["boot", "kernels", "installed"]);
-        self.need(
-            !kernels.is_empty(),
-            "/boot/kernels/installed",
-            "there is none",
-        );
-        let disks = layout.arr_at(&["storage", "disks"]);
-        let kind = |d: &Value| d.str_at(&["boot_code", "kind"]).map(ToString::to_string);
-        let grub: Vec<usize> = (0..disks.len())
-            .filter(|i| kind(&disks[*i]).is_some())
-            .collect();
-        if uefi {
-            for i in grub {
-                let path = format!("/storage/disks/{i}/boot_code");
-                self.say(&path, "isn't for a machine that starts by UEFI");
-            }
-            self.uefi();
-            return;
-        }
-        let entry = layout.at(&["boot", "efi"]).is_some_and(|e| !e.is_null());
-        self.need(
-            !entry,
-            "/boot/efi",
-            "isn't for a machine that starts by BIOS",
-        );
-        let [i] = grub[..] else {
-            self.say(
-                "/storage/disks",
-                "not one of them has GRUB's boot code, or several have",
-            );
-            return;
-        };
-        let path = format!("/storage/disks/{i}");
-        let ok = kind(&disks[i]).as_deref() == Some("grub2");
-        self.need(ok, &format!("{path}/boot_code/kind"), "isn't grub2");
-        let parts = disks[i].arr_at(&["partitions"]);
-        if disks[i].str_at(&["partition_table", "type"]) == Some("gpt") {
-            // GRUB takes the first.
-            let bios = |p: &&Value| p.get_str("type") == Some(BIOS_BOOT);
-            let first = parts
-                .iter()
-                .filter(bios)
-                .min_by_key(|p| p.get_u64("number"));
-            let sector = disks[i].get_u64("logical_sector_size").unwrap_or(512);
-            let bytes = first.and_then(|p| p.get_u64("sectors")?.checked_mul(sector));
-            let text = "has no BIOS boot partition with room for GRUB's core";
-            self.need(bytes.is_some_and(|b| b >= CORE), &path, text);
-        } else {
-            let first = parts.iter().filter_map(|p| p.get_u64("start_lba")).min();
-            let ok = first.is_some_and(|f| f >= 63);
-            self.need(
-                ok,
-                &path,
-                "has no room for GRUB's core before its first partition",
-            );
-        }
-    }
-
-    fn uefi(&mut self) {
-        let layout = self.layout;
-        let esps = layout.arr_at(&["boot", "esps"]);
-        self.need(
-            !esps.is_empty(),
-            "/boot/esps",
-            "there is no EFI system partition",
-        );
-        let mut lists: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (k, e) in esps.iter().enumerate() {
-            let path = format!("/boot/esps/{k}");
-            let name = e.get_str("device").unwrap_or("");
-            let at = e.get_str("mounted_at").unwrap_or("");
-            let device = self.devices.get(name);
-            let fat = device.and_then(|d| d.content?.get_str("type")) == Some("vfat");
-            let kind = device.is_some_and(|d| matches!(d.kind, Some(ESP | "0xef")));
-            self.need(
-                fat && kind,
-                &format!("{path}/device"),
-                "isn't FAT of the ESP type",
-            );
-            let mounted = layout
-                .arr_at(&["storage", "fstab"])
-                .iter()
-                .any(|l| l.get_str("resolves_to") == Some(name) && l.get_str("file") == Some(at));
-            self.need(
-                mounted,
-                &format!("{path}/mounted_at"),
-                "isn't what fstab has",
-            );
-            let files = e.arr_at(&["contents", "files"]);
-            let paths: Vec<&str> = files.iter().filter_map(|f| f.get_str("path")).collect();
-            let ok = !files.is_empty() && paths.len() == files.len();
-            self.need(
-                ok,
-                &format!("{path}/contents/files"),
-                "has no file, or one without a path",
-            );
-            for (n, f) in files.iter().enumerate() {
-                let to = f.get_str("same_as");
-                let there = |p: &str| paths.iter().any(|o| o.eq_ignore_ascii_case(p));
-                let ok = to.is_none_or(|t| there(t) && Some(t) != f.get_str("path"));
-                let at = format!("{path}/contents/files/{n}/same_as");
-                self.need(ok, &at, "names no other file of the list");
-            }
-            lists.insert(name, paths);
-        }
-        let has = |device: &str, path: &str| {
-            let list = lists.get(device).into_iter().flatten();
-            list.into_iter().any(|p| p.eq_ignore_ascii_case(path))
-        };
-        let entries = layout.arr_at(&["boot", "efi", "entries"]);
-        if entries.is_empty() {
-            let any = lists.keys().any(|d| has(d, "EFI/BOOT/BOOTX64.EFI"));
-            let text = "there is no entry, and no EFI/BOOT/BOOTX64.EFI either";
-            self.need(any, "/boot/efi", text);
-        }
-        let numbers: Vec<&str> = entries.iter().filter_map(|e| e.get_str("number")).collect();
-        let order = layout.arr_at(&["boot", "efi", "boot_order"]);
-        let ok = order
-            .iter()
-            .all(|n| n.as_str().is_some_and(|n| numbers.contains(&n)));
-        let ok = ok && numbers.len() == entries.len() && order.is_empty() == entries.is_empty();
-        self.need(ok, "/boot/efi/boot_order", "doesn't fit the entries");
-        for (k, e) in entries.iter().enumerate() {
-            let path = format!("/boot/efi/entries/{k}");
-            let part = |k: &str| e.get("partition").and_then(|p| p.get(k));
-            let name = part("device").and_then(Value::as_str).unwrap_or("");
-            let file = e.get_str("file").unwrap_or("").replace('\\', "/");
-            let file = file.strip_prefix('/').unwrap_or("");
-            let ok = has(name, file);
-            self.need(
-                ok,
-                &format!("{path}/file"),
-                "isn't in the list of the ESP's files",
-            );
-            let dot = file.len().checked_sub(4).and_then(|n| file.get(n..));
-            let loader = dot.is_some_and(|d| d.eq_ignore_ascii_case(".efi"));
-            self.need(loader, &format!("{path}/file"), "isn't a .efi file");
-            let text = e.get_str("description").unwrap_or("");
-            let ok = (1..=64).contains(&text.chars().count());
-            self.need(
-                ok,
-                &format!("{path}/description"),
-                "isn't 1 to 64 characters",
-            );
-            let disks = layout.arr_at(&["storage", "disks"]).iter();
-            let mut all = disks.flat_map(|d| d.arr_at(&["partitions"]).iter());
-            let real = all.find(|p| p.get_str("name") == Some(name));
-            let same = |k: &str| {
-                let want = real.and_then(|r| r.get_u64(k));
-                want.is_some() && part(k).and_then(Value::as_u64) == want
-            };
-            let ok = ["number", "start_lba", "sectors"].iter().all(|k| same(k));
-            self.need(
-                ok,
-                &format!("{path}/partition"),
-                "isn't as the partition is",
-            );
-        }
-    }
-
-    /// Check 16.
-    fn strings(&mut self, path: &str, v: &Value, depth: u32) {
-        if let Some(s) = v.as_str() {
-            let ok = s.len() < 4096 && !s.chars().any(char::is_control);
-            self.need(ok, path, "has a control character, or is 4 KiB or longer");
-        }
-        // The parser has a limit of its own, but nothing here is deep.
-        if depth > 32 {
-            self.say(path, "is too deep");
-            return;
-        }
-        for (i, v) in v.as_array().into_iter().flatten().enumerate() {
-            self.strings(&format!("{path}/{i}"), v, depth + 1);
-        }
-        for (k, v) in v.as_object().into_iter().flatten() {
-            if k.chars().any(char::is_control) {
-                self.say(path, "has a key with a control character");
-            }
-            self.strings(&format!("{path}/{}", pointer(k)), v, depth + 1);
-        }
-    }
-}
-
-/// KEY in a JSON pointer.
-pub(super) fn pointer(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
 }
 
 /// Check 8 for ext and XFS.
@@ -1428,6 +1019,233 @@ fn fat_size(c: &Value, d: &Device<'_>, say: &mut dyn FnMut(&str, &str)) {
     }
 }
 
+/// The ID of a btrfs's top level, and of the first subvolume in it.
+const TOP: u64 = 5;
+const FIRST: u64 = 256;
+
+/// The value of SPEC for the tag TAG, as fstab and udev write it.
+fn tagged(spec: &str, tag: &str) -> Option<String> {
+    let dir = format!("/dev/disk/by-{}/", tag.to_ascii_lowercase());
+    if let Some(v) = spec.strip_prefix(&dir) {
+        return Some(unhex(v));
+    }
+    let v = spec.strip_prefix(tag)?.strip_prefix('=')?;
+    let quoted = |q: char| v.strip_prefix(q)?.strip_suffix(q);
+    Some(quoted('"').or_else(|| quoted('\'')).unwrap_or(v).into())
+}
+
+impl<'a> Verify<'a> {
+    /// Checks 11 and 12.
+    fn fstab(&mut self) {
+        let lines = self.layout.arr_at(&["storage", "fstab"]);
+        let (mut root, mut files) = (false, BTreeSet::new());
+        let mut faults: Vec<(String, String)> = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let path = format!("/storage/fstab/{i}");
+            let get = |k| l.get_str(k).unwrap_or("");
+            let (spec, file, kind) = (get("spec"), get("file"), get("type"));
+            let mut say = |text: String| faults.push((path.clone(), text));
+            if file.starts_with('/') {
+                if !files.insert(file) {
+                    say(format!("{file} is there twice"));
+                }
+                if file.split('/').any(|p| p == "..") {
+                    say(format!("{file} has a .. in it"));
+                }
+            } else if !matches!(file, "none" | "swap") {
+                say(format!("{file:?} is no mount point"));
+            }
+            let options = get("options");
+            if options.is_empty() || options.contains(char::is_whitespace) {
+                say("has no options, or white space in them".into());
+            }
+            let to = l.get("resolves_to").and_then(Value::as_str);
+            root |= file == "/" && to.is_some();
+            let Some(name) = to else {
+                let named = self.named(spec);
+                if named.is_some_and(|d| d.content.is_some()) {
+                    say(format!("{spec} is in the layout, but resolves_to is null"));
+                }
+                continue;
+            };
+            let Some(d) = self.devices.get(name) else {
+                say(format!("resolves_to is {name}, which isn't in the layout"));
+                continue;
+            };
+            let content = d.content.and_then(|c| c.get_str("type"));
+            if content.is_some_and(|c| !refuse::type_agrees(kind, c)) {
+                say(format!("its type is {kind}, but {name} has another"));
+            }
+            if d.content.is_none() {
+                say(format!("resolves_to is {name}, which has nothing on it"));
+            }
+            // Nothing in the layout says which device a hardware name is.
+            if !hardware(spec) && self.named(spec).is_none_or(|o| o.path != d.path) {
+                say(format!("{spec} isn't {name}"));
+            }
+        }
+        for (path, text) in faults {
+            self.say(&path, text);
+        }
+        let text = "has no line for / with a device of the layout";
+        self.need(root, "/storage/fstab", text);
+    }
+
+    /// Check 17: `storage.btrfs` has each btrfs once, with every subvolume that
+    /// something mounts.
+    fn btrfs(&mut self) {
+        let layout = self.layout;
+        let mut left: BTreeSet<&str> = {
+            let all = self.devices.iter();
+            let own = |d: &Device<'_>| d.content.and_then(|c| c.get_str("type")) == Some("btrfs");
+            all.filter(|(_, d)| own(d)).map(|(n, _)| &n[..]).collect()
+        };
+        let mut faults: Vec<(String, String)> = Vec::new();
+        for (i, b) in layout.arr_at(&["storage", "btrfs"]).iter().enumerate() {
+            let path = format!("/storage/btrfs/{i}");
+            let mut say = |at: String, text: &str| faults.push((at, text.into()));
+            let [name] = b.arr_at(&["devices"]) else {
+                say(format!("{path}/devices"), "isn't one device");
+                continue;
+            };
+            let name = name.as_str().unwrap_or("");
+            if !left.remove(name) {
+                say(
+                    format!("{path}/devices"),
+                    "is no btrfs in the layout, or is there twice",
+                );
+                continue;
+            }
+            let content = self.devices.get(name).and_then(|d| d.content);
+            if content.and_then(|c| c.get_str("uuid")) != b.get_str("uuid") {
+                say(format!("{path}/uuid"), "isn't that of its device");
+            }
+            for of in ["data", "metadata"] {
+                let list = b.arr_at(&["allocation_profiles", of]);
+                if !matches!(list, [p] if matches!(p.as_str(), Some("single" | "dup"))) {
+                    let at = format!("{path}/allocation_profiles/{of}");
+                    say(at, "is neither single nor dup");
+                }
+            }
+            // Path and ID of each, with the top level.
+            let mut all: Vec<(&str, Option<u64>)> = vec![("", Some(TOP))];
+            for (j, s) in b.arr_at(&["subvolumes"]).iter().enumerate() {
+                let at = format!("{path}/subvolumes/{j}");
+                let (sub, id) = (s.get_str("path").unwrap_or(""), s.get("id"));
+                let part = |p: &str| !matches!(p, "" | "." | "..") && p.len() <= 255;
+                if !sub.split('/').all(part) {
+                    say(format!("{at}/path"), "is no path of a subvolume");
+                } else if all.iter().any(|a| a.0 == sub) {
+                    say(format!("{at}/path"), "is there twice");
+                }
+                let id = id.filter(|n| !n.is_null());
+                let number = id.and_then(Value::as_u64).filter(|n| *n >= FIRST);
+                if id.is_some() && number.is_none() {
+                    say(format!("{at}/id"), "is no ID of a subvolume");
+                } else if number.is_some() && all.iter().any(|a| a.1 == number) {
+                    say(format!("{at}/id"), "is there twice");
+                }
+                all.push((sub, number));
+            }
+            let default = b.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
+            if default.is_none() || !all.iter().any(|a| a.1 == default) {
+                let at = format!("{path}/default_subvolume/id");
+                say(at, "is the ID of none of its subvolumes");
+            }
+            let on = |v: &Value, key: &str| v.get_str(key) == Some(name);
+            let lines = layout.arr_at(&["storage", "fstab"]).iter().enumerate();
+            for (k, l) in lines.filter(|(_, l)| on(l, "resolves_to")) {
+                if let Some(fault) = names_one(layout, l, &all) {
+                    say(format!("/storage/fstab/{k}/options"), fault);
+                }
+            }
+            let mounts = layout.arr_at(&["storage", "mounts"]).iter().enumerate();
+            for (k, m) in mounts.filter(|(_, m)| on(m, "device")) {
+                let root = m.get_str("root").map(|r| r.trim_matches('/'));
+                if root.is_some_and(|r| !all.iter().any(|a| a.0 == r)) {
+                    let at = format!("/storage/mounts/{k}/root");
+                    say(at, "is no subvolume of its btrfs");
+                }
+            }
+        }
+        for name in left {
+            let at = self.devices[name].path.clone();
+            faults.push((at, "is a btrfs that isn't in storage.btrfs".into()));
+        }
+        for (path, text) in faults {
+            self.say(&path, text);
+        }
+    }
+
+    /// Check 18: `load` mounts what `storage.backup_sources` has, so each must be one
+    /// of `storage.mounts`, and `/` among them.
+    fn sources(&mut self) {
+        let layout = self.layout;
+        let all = layout.arr_at(&["storage", "backup_sources"]);
+        let mounts = layout.arr_at(&["storage", "mounts"]);
+        let mut seen = BTreeSet::new();
+        for (i, s) in all.iter().enumerate() {
+            let path = format!("/storage/backup_sources/{i}");
+            let same = |m: &Value| {
+                let key = |a: &str, b: &str| s.get_str(a).is_some() && s.get_str(a) == m.get_str(b);
+                let at = key("path", "target") && key("from", "target");
+                at && key("device", "device")
+                    && key("fstype", "fstype")
+                    && s.get_str("subvol") == m.get_str("root")
+            };
+            let there = mounts.iter().any(same);
+            self.need(there, &path, "isn't as storage.mounts has it");
+            let once = seen.insert(s.get_str("path").unwrap_or(""));
+            self.need(once, &path, "is there twice");
+        }
+        let root = all.is_empty() || seen.contains("/");
+        self.need(root, "/storage/backup_sources", "doesn't have /");
+        let own = self.devices.iter();
+        let own = own.filter_map(|(name, d)| Some((name, d.content?)));
+        let own = own.filter(|(_, c)| c.get_str("type") == Some(btrfs::KIND));
+        let not = own.flat_map(|(name, c)| btrfs::not_mounted(layout, name, c));
+        let not: Vec<String> = not.collect();
+        let text = format!("has what `load` doesn't mount: {}", not.join(", "));
+        self.need(not.is_empty(), "/storage/backup_sources", &text);
+    }
+
+    /// The device of the layout that SPEC names.
+    fn named(&self, spec: &str) -> Option<&Device<'a>> {
+        let mut all = self.devices.iter();
+        let content = |d: &Device<'_>, key: &str, value: &str| {
+            let c = d
+                .content
+                .filter(|c| c.get_str("type") != Some("LVM2_member"));
+            c.is_some_and(|c| {
+                let fat = c.get_str("type") == Some("vfat") && key == "uuid";
+                let has = c.get_str(key);
+                has.is_some_and(|h| h == value || (fat && h.eq_ignore_ascii_case(value)))
+            })
+        };
+        let found = if let Some(u) = tagged(spec, "UUID") {
+            all.find(|(_, d)| content(d, "uuid", &u))
+        } else if let Some(l) = tagged(spec, "LABEL") {
+            all.find(|(_, d)| content(d, "label", &l))
+        } else if let Some(u) = tagged(spec, "PARTUUID") {
+            let u = u.to_ascii_lowercase();
+            all.find(|(_, d)| d.partuuid.as_ref() == Some(&u))
+        } else if let Some(l) = tagged(spec, "PARTLABEL") {
+            all.find(|(_, d)| d.partlabel == Some(l.as_str()))
+        } else {
+            let spec = volumes::unlinked(spec);
+            let name = spec.strip_prefix("/dev/")?;
+            all.find(|(n, d)| {
+                *n == name
+                    || d.dm.is_some_and(|(vg, lv)| {
+                        let dm = format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"));
+                        name == format!("mapper/{dm}") || name == format!("{vg}/{lv}")
+                    })
+            })
+        };
+        found.map(|(_, d)| d)
+    }
+}
+
 /// What is wrong with the subvolume that L, a line of LAYOUT's fstab for a btrfs, names.
 /// ALL are the path and the ID of each that it has.
 fn names_one(layout: &Value, l: &Value, all: &[(&str, Option<u64>)]) -> Option<&'static str> {
@@ -1454,6 +1272,200 @@ fn names_one(layout: &Value, l: &Value, all: &[(&str, Option<u64>)]) -> Option<&
     let some = sub.is_some() || id.is_some();
     (some && !gone && !all.iter().any(fits))
         .then_some("name a subvolume that its btrfs doesn't have")
+}
+
+const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
+/// What GRUB's core gets before a first partition at sector 63.
+const CORE: u64 = 62 * 512;
+
+impl<'a> Verify<'a> {
+    /// Checks 13 to 15.
+    fn boot(&mut self) {
+        let layout = self.layout;
+        let uefi = layout.str_at(&["firmware", "mode"]) == Some("uefi");
+        let name = layout.str_at(&["boot", "loader", "name"]);
+        self.need(name == Some("grub"), "/boot/loader/name", "isn't grub");
+        let firmware = layout.str_at(&["boot", "loader", "firmware"]);
+        let same = firmware == layout.str_at(&["firmware", "mode"]);
+        self.need(same, "/boot/loader/firmware", "isn't the firmware's mode");
+        let dir = layout.str_at(&["boot", "grub", "dir"]);
+        let right = match self.family() {
+            Some(Family::Debian) => dir == Some("/boot/grub"),
+            Some(Family::RedHat) => dir == Some("/boot/grub2"),
+            // Said already.
+            None => true,
+        };
+        self.need(right, "/boot/grub/dir", "isn't this system's");
+        let generator = layout.str_at(&["boot", "initramfs", "generator"]);
+        let ok = matches!(generator, Some("initramfs-tools" | "dracut"));
+        let text = "is neither initramfs-tools nor dracut";
+        self.need(ok, "/boot/initramfs/generator", text);
+        let red_hat = matches!(self.family(), Some(Family::RedHat));
+        self.need(
+            !ok || !red_hat || generator == Some("dracut"),
+            "/boot/initramfs/generator",
+            "isn't one that this system has",
+        );
+        let kernels = layout.arr_at(&["boot", "kernels", "installed"]);
+        self.need(
+            !kernels.is_empty(),
+            "/boot/kernels/installed",
+            "there is none",
+        );
+        let disks = layout.arr_at(&["storage", "disks"]);
+        let kind = |d: &Value| d.str_at(&["boot_code", "kind"]).map(ToString::to_string);
+        let grub: Vec<usize> = (0..disks.len())
+            .filter(|i| kind(&disks[*i]).is_some())
+            .collect();
+        if uefi {
+            for i in grub {
+                let path = format!("/storage/disks/{i}/boot_code");
+                self.say(&path, "isn't for a machine that starts by UEFI");
+            }
+            self.uefi();
+            return;
+        }
+        let entry = layout.at(&["boot", "efi"]).is_some_and(|e| !e.is_null());
+        self.need(
+            !entry,
+            "/boot/efi",
+            "isn't for a machine that starts by BIOS",
+        );
+        let [i] = grub[..] else {
+            self.say(
+                "/storage/disks",
+                "not one of them has GRUB's boot code, or several have",
+            );
+            return;
+        };
+        let path = format!("/storage/disks/{i}");
+        let ok = kind(&disks[i]).as_deref() == Some("grub2");
+        self.need(ok, &format!("{path}/boot_code/kind"), "isn't grub2");
+        let parts = disks[i].arr_at(&["partitions"]);
+        if disks[i].str_at(&["partition_table", "type"]) == Some("gpt") {
+            // GRUB takes the first.
+            let bios = |p: &&Value| p.get_str("type") == Some(BIOS_BOOT);
+            let first = parts
+                .iter()
+                .filter(bios)
+                .min_by_key(|p| p.get_u64("number"));
+            let sector = disks[i].get_u64("logical_sector_size").unwrap_or(512);
+            let bytes = first.and_then(|p| p.get_u64("sectors")?.checked_mul(sector));
+            let text = "has no BIOS boot partition with room for GRUB's core";
+            self.need(bytes.is_some_and(|b| b >= CORE), &path, text);
+        } else {
+            let first = parts.iter().filter_map(|p| p.get_u64("start_lba")).min();
+            let ok = first.is_some_and(|f| f >= 63);
+            self.need(
+                ok,
+                &path,
+                "has no room for GRUB's core before its first partition",
+            );
+        }
+    }
+
+    fn uefi(&mut self) {
+        let layout = self.layout;
+        let esps = layout.arr_at(&["boot", "esps"]);
+        self.need(
+            !esps.is_empty(),
+            "/boot/esps",
+            "there is no EFI system partition",
+        );
+        let mut lists: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (k, e) in esps.iter().enumerate() {
+            let path = format!("/boot/esps/{k}");
+            let name = e.get_str("device").unwrap_or("");
+            let at = e.get_str("mounted_at").unwrap_or("");
+            let device = self.devices.get(name);
+            let fat = device.and_then(|d| d.content?.get_str("type")) == Some("vfat");
+            let kind = device.is_some_and(|d| matches!(d.kind, Some(ESP | "0xef")));
+            self.need(
+                fat && kind,
+                &format!("{path}/device"),
+                "isn't FAT of the ESP type",
+            );
+            let mounted = layout
+                .arr_at(&["storage", "fstab"])
+                .iter()
+                .any(|l| l.get_str("resolves_to") == Some(name) && l.get_str("file") == Some(at));
+            self.need(
+                mounted,
+                &format!("{path}/mounted_at"),
+                "isn't what fstab has",
+            );
+            let files = e.arr_at(&["contents", "files"]);
+            let paths: Vec<&str> = files.iter().filter_map(|f| f.get_str("path")).collect();
+            let ok = !files.is_empty() && paths.len() == files.len();
+            self.need(
+                ok,
+                &format!("{path}/contents/files"),
+                "has no file, or one without a path",
+            );
+            for (n, f) in files.iter().enumerate() {
+                let to = f.get_str("same_as");
+                let there = |p: &str| paths.iter().any(|o| o.eq_ignore_ascii_case(p));
+                let ok = to.is_none_or(|t| there(t) && Some(t) != f.get_str("path"));
+                let at = format!("{path}/contents/files/{n}/same_as");
+                self.need(ok, &at, "names no other file of the list");
+            }
+            lists.insert(name, paths);
+        }
+        let has = |device: &str, path: &str| {
+            let list = lists.get(device).into_iter().flatten();
+            list.into_iter().any(|p| p.eq_ignore_ascii_case(path))
+        };
+        let entries = layout.arr_at(&["boot", "efi", "entries"]);
+        if entries.is_empty() {
+            let any = lists.keys().any(|d| has(d, "EFI/BOOT/BOOTX64.EFI"));
+            let text = "there is no entry, and no EFI/BOOT/BOOTX64.EFI either";
+            self.need(any, "/boot/efi", text);
+        }
+        let numbers: Vec<&str> = entries.iter().filter_map(|e| e.get_str("number")).collect();
+        let order = layout.arr_at(&["boot", "efi", "boot_order"]);
+        let ok = order
+            .iter()
+            .all(|n| n.as_str().is_some_and(|n| numbers.contains(&n)));
+        let ok = ok && numbers.len() == entries.len() && order.is_empty() == entries.is_empty();
+        self.need(ok, "/boot/efi/boot_order", "doesn't fit the entries");
+        for (k, e) in entries.iter().enumerate() {
+            let path = format!("/boot/efi/entries/{k}");
+            let part = |k: &str| e.get("partition").and_then(|p| p.get(k));
+            let name = part("device").and_then(Value::as_str).unwrap_or("");
+            let file = e.get_str("file").unwrap_or("").replace('\\', "/");
+            let file = file.strip_prefix('/').unwrap_or("");
+            let ok = has(name, file);
+            self.need(
+                ok,
+                &format!("{path}/file"),
+                "isn't in the list of the ESP's files",
+            );
+            let dot = file.len().checked_sub(4).and_then(|n| file.get(n..));
+            let loader = dot.is_some_and(|d| d.eq_ignore_ascii_case(".efi"));
+            self.need(loader, &format!("{path}/file"), "isn't a .efi file");
+            let text = e.get_str("description").unwrap_or("");
+            let ok = (1..=64).contains(&text.chars().count());
+            self.need(
+                ok,
+                &format!("{path}/description"),
+                "isn't 1 to 64 characters",
+            );
+            let disks = layout.arr_at(&["storage", "disks"]).iter();
+            let mut all = disks.flat_map(|d| d.arr_at(&["partitions"]).iter());
+            let real = all.find(|p| p.get_str("name") == Some(name));
+            let same = |k: &str| {
+                let want = real.and_then(|r| r.get_u64(k));
+                want.is_some() && part(k).and_then(Value::as_u64) == want
+            };
+            let ok = ["number", "start_lba", "sectors"].iter().all(|k| same(k));
+            self.need(
+                ok,
+                &format!("{path}/partition"),
+                "isn't as the partition is",
+            );
+        }
+    }
 }
 
 #[cfg(test)]

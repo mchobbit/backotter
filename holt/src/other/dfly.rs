@@ -118,209 +118,298 @@ fn resolve(spec: &str, names: &[String]) -> Option<String> {
     names.iter().find(|name| *name == device).cloned()
 }
 
+/// A disk as the report reads it.
+struct DiskSeen {
+    disk: RawDisk,
+    table: Option<crate::parttable::Table>,
+    /// The table's partitions.
+    slices: Vec<Found>,
+    labels: Vec<Label>,
+    /// The partitions of all of its labels.
+    label_parts: Vec<LabelPart>,
+}
+
+impl DiskSeen {
+    /// The device names of the disk and of all that is on it.
+    fn names(&self) -> impl Iterator<Item = &String> {
+        let slices = self.slices.iter().map(|s| &s.name);
+        let label_parts = self.label_parts.iter().map(|p| &p.name);
+        std::iter::once(&self.disk.name)
+            .chain(slices)
+            .chain(label_parts)
+    }
+}
+
+/// A slice's disklabel64.
+struct Label {
+    /// The slice's number.
+    slice: u32,
+    /// The label as disklabel64 -r prints it.
+    text: String,
+}
+
+/// A disklabel64's partition, found on its disk.
+struct LabelPart {
+    /// Its device name (vbd0s1a).
+    name: String,
+    /// The number of the slice its label is in.
+    slice: u32,
+    /// What the label says of it.
+    entry: L64Part,
+    /// In bytes, from the disk's start.
+    start: u64,
+    size: u64,
+    contents: Vec<Content>,
+}
+
+/// A line of `mount -p`, and the disk, slice or partition its spec names.
+struct Mount {
+    entry: mounts::FstabEntry,
+    device: Option<String>,
+}
+
+/// `DragonFly`'s dump of SYS: its disks, mounts, swap, fstab and boot loader,
+/// in the frame every family's has (`super::frame`: FAM, OS, GENERATED).
 pub fn report(
     sys: &Sys,
     fam: Family,
     os: Option<&crate::osrel::OsRelease>,
     generated: &str,
 ) -> Value {
+    // autorewritten
     let hostname = sys.run("hostname", &[]).map(|s| s.trim().to_string());
     let mut raw = disks(sys);
     raw.sort_by(|a, b| crate::sys::natural_cmp(&a.name, &b.name));
-    let mount_list = mounts::parse_mount_p(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
-    #[derive(Debug)]
-    struct Seen {
-        d: RawDisk,
-        found: Vec<Found>,
-        labels: Vec<(u32, String, u64, Vec<L64Part>)>,
-        lcontents: Vec<(String, u64, u64, L64Part, u32, Vec<Content>)>,
-        table: Option<crate::parttable::Table>,
-    }
-    let mut seen: Vec<Seen> = Vec::new();
-    for d in raw {
-        let Some(src) = open(sys, &d) else {
-            sys.warn(format!("{}: can't read the disk", d.path));
-            continue;
-        };
-        let n = d.name.as_str();
-        let (table, found) = read_disk(&src, &d, &|k, _| format!("{n}s{k}"));
-        let mut labels = Vec::new();
-        let mut lcontents = Vec::new();
-        for f in &found {
-            let is_dfly = f.field("type") == Some("0x6c");
-            if !is_dfly {
-                continue;
-            }
-            let Some(text) = sys.run("disklabel64", &["-r", &f.name]) else {
-                continue;
-            };
-            let (base, parts) = parse_disklabel64(&text);
-            for p in &parts {
-                let (Some(start), Some(len)) = (
-                    p.offset_kib
-                        .checked_mul(1024)
-                        .and_then(|o| o.checked_add(base))
-                        .and_then(|o| o.checked_add(f.start)),
-                    p.size_kib.checked_mul(1024),
-                ) else {
-                    sys.warn(format!(
-                        "{}{}: disklabel64's offset or size doesn't fit in 64 bits",
-                        f.name, p.letter
-                    ));
-                    continue;
-                };
-                let c = probe::probe_all(&OffsetSource {
-                    inner: &src,
-                    start,
-                    len,
-                });
-                lcontents.push((
-                    format!("{}{}", f.name, p.letter),
-                    start,
-                    len,
-                    p.clone(),
-                    f.number,
-                    c,
-                ));
-            }
-            labels.push((f.number, text, base, parts));
-        }
-        sys.warn_unread(&d.path, &src);
-        seen.push(Seen {
-            d,
-            found,
-            labels,
-            lcontents,
-            table,
-        });
-    }
-    let all_names: Vec<String> = seen
-        .iter()
-        .flat_map(|s| {
-            std::iter::once(s.d.name.clone())
-                .chain(s.found.iter().map(|f| f.name.clone()))
-                .chain(s.lcontents.iter().map(|l| l.0.clone()))
+    let mount_p = super::listed(sys, "mount", &["-p"], super::NO_MOUNTS);
+
+    let seen: Vec<DiskSeen> = raw.into_iter().filter_map(|d| see_disk(sys, d)).collect();
+    let names: Vec<String> = seen.iter().flat_map(DiskSeen::names).cloned().collect();
+    let mounted: Vec<Mount> = mounts::parse_mount_p(&mount_p)
+        .into_iter()
+        .map(|entry| Mount {
+            device: resolve(&entry.spec, &names),
+            entry,
         })
         .collect();
-    let mounted_at = |name: &str| -> Vec<String> {
-        let mut t: Vec<String> = mount_list
-            .iter()
-            .filter(|m| resolve(&m.spec, &all_names).as_deref() == Some(name))
-            .map(|m| m.file.clone())
-            .collect();
-        t.sort();
-        t
+
+    // In the order the tools are asked in, and so of the warnings; the report
+    // itself has the swaps before fstab.
+    let disk_list: Vec<Value> = seen.iter().map(|d| disk_json(sys, d, &mounted)).collect();
+    let mount_list = mounts_json(sys, &mounted);
+    let fstab = fstab_json(sys, &names);
+    let swap_list = swaps_json(sys, fam, &names);
+    let storage = Obj::new()
+        .set("disks", disk_list)
+        .set("mounts", mount_list)
+        .set("swaps", swap_list)
+        .set("fstab", fstab);
+
+    let loader = Obj::new()
+        .set("name", "dragonfly")
+        .set("firmware", "bios")
+        .set("evidence", vec!["DragonFly's boot0/boot1/boot2"]);
+    let boot = Obj::new()
+        .set("loader", loader)
+        .set("loader_conf", sys.read("/boot/loader.conf"));
+    super::frame(sys, fam, os, generated, hostname, "bios", storage, boot)
+}
+
+/// What is on DISK: its table, slices, disklabel64s and their partitions.
+/// None, with a warning, if it can't be opened.
+fn see_disk(sys: &Sys, disk: RawDisk) -> Option<DiskSeen> {
+    // autorewritten
+    let Some(src) = open(sys, &disk) else {
+        sys.warn(format!("{}: can't read the disk", disk.path));
+        return None;
     };
-    let mut disks_json = Vec::new();
-    for s in &seen {
-        let parts: Vec<Value> = s
-            .found
-            .iter()
-            .map(|f| found_json(f, mounted_at(&f.name), Obj::new()))
-            .collect();
-        let lparts: Vec<Value> = s
-            .lcontents
-            .iter()
-            .map(|(name, start, len, p, slice, c)| {
-                let mut o = Obj::new()
-                    .set("name", name.as_str())
-                    .set("letter", p.letter.to_string())
-                    .set("slice", *slice)
-                    .set("start_bytes", *start)
-                    .set("size_bytes", *len)
-                    .set("fstype", p.fstype.as_str())
-                    .set("content", probe::content_json(c));
-                if c.first().is_some_and(|c| c.kind == "ufs") {
-                    let dev = format!("/dev/{name}");
-                    if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
-                        o.put("newfs", super::freebsd::newfs_of(&t, &dev));
-                    }
-                }
-                if c.first().is_some_and(|c| c.kind == "hammer2") {
-                    // Its PFSs, from where it's mounted.
-                    if let Some(mp) = mounted_at(name).first() {
-                        let pfs: Vec<String> = sys
-                            .run("hammer2", &["pfs-list", mp])
-                            .unwrap_or_default()
-                            .lines()
-                            .skip(1)
-                            .filter_map(|l| l.split_whitespace().nth(2).map(str::to_string))
-                            .collect();
-                        o.put("pfs", pfs);
-                    }
-                }
-                o.put("mounted_at", mounted_at(name));
-                o.build()
-            })
-            .collect();
-        let mut o = super::disk_obj(&s.d, "disk", Obj::new())
-            .set("partition_table", super::table_json(s.table.as_ref(), &s.d))
-            .set("partitions", parts)
-            .set("label_partitions", lparts)
-            .set(
-                "disklabels64",
-                s.labels
-                    .iter()
-                    .map(|(n, t, _, _)| Obj::new().set("slice", *n).set("text", t.as_str()).build())
-                    .collect::<Vec<_>>(),
-            );
-        if let Some(t) = &s.table {
-            o.put("boot_code", super::boot_code_json(t));
+    let (table, slices) = read_disk(&src, &disk, &|n, _| format!("{}s{n}", disk.name));
+    let mut labels = Vec::new();
+    let mut label_parts = Vec::new();
+    // 0x6c is DragonFly's type of slice.
+    for slice in slices.iter().filter(|s| s.field("type") == Some("0x6c")) {
+        let Some(text) = sys.run("disklabel64", &["-r", &slice.name]) else {
+            continue;
+        };
+        let (base, entries) = parse_disklabel64(&text);
+        for entry in entries {
+            label_parts.extend(find_label_part(sys, &src, slice, base, entry));
         }
-        o.put("mounted_at", mounted_at(&s.d.name));
-        disks_json.push(o.build());
+        labels.push(Label {
+            slice: slice.number,
+            text,
+        });
     }
-    let mut mounts_json: Vec<Value> = mount_list
+    sys.warn_unread(&disk.path, &src);
+    Some(DiskSeen {
+        disk,
+        table,
+        slices,
+        labels,
+        label_parts,
+    })
+}
+
+/// The partition ENTRY of the disklabel64 in SLICE, whose data base is BASE,
+/// with what the disk SRC has there.  None, with a warning, if its place in
+/// bytes doesn't fit in 64 bits.
+fn find_label_part(
+    sys: &Sys,
+    src: &dyn crate::bytes::ByteSource,
+    slice: &Found,
+    base: u64,
+    entry: L64Part,
+) -> Option<LabelPart> {
+    // autorewritten
+    let name = format!("{}{}", slice.name, entry.letter);
+    let start = entry
+        .offset_kib
+        .checked_mul(1024)
+        .and_then(|offset| offset.checked_add(base))
+        .and_then(|offset| offset.checked_add(slice.start));
+    let (Some(start), Some(size)) = (start, entry.size_kib.checked_mul(1024)) else {
+        sys.warn(format!(
+            "{name}: disklabel64's offset or size doesn't fit in 64 bits"
+        ));
+        return None;
+    };
+    let contents = probe::probe_all(&OffsetSource {
+        inner: src,
+        start,
+        len: size,
+    });
+    Some(LabelPart {
+        name,
+        slice: slice.number,
+        entry,
+        start,
+        size,
+        contents,
+    })
+}
+
+/// Where the disk, slice or partition NAME is mounted, sorted.
+fn mounted_at(mounted: &[Mount], name: &str) -> Vec<String> {
+    let mut points: Vec<String> = mounted
         .iter()
-        .map(|m| {
+        .filter(|m| m.device.as_deref() == Some(name))
+        .map(|m| m.entry.file.clone())
+        .collect();
+    points.sort();
+    points
+}
+
+/// The report of one disk.
+fn disk_json(sys: &Sys, seen: &DiskSeen, mounted: &[Mount]) -> Value {
+    // autorewritten
+    let slices: Vec<Value> = seen
+        .slices
+        .iter()
+        .map(|s| found_json(s, mounted_at(mounted, &s.name), Obj::new()))
+        .collect();
+    let label_parts: Vec<Value> = seen
+        .label_parts
+        .iter()
+        .map(|p| label_part_json(sys, p, mounted_at(mounted, &p.name)))
+        .collect();
+    let labels: Vec<Obj> = seen
+        .labels
+        .iter()
+        .map(|l| {
             Obj::new()
-                .set("target", m.file.as_str())
-                .set("source", m.spec.as_str())
-                .set("fstype", m.vfstype.as_str())
-                .set("options", m.options.as_str())
-                .set("device", resolve(&m.spec, &all_names))
+                .set("slice", l.slice)
+                .set("text", l.text.as_str())
+        })
+        .collect();
+    let table = seen.table.as_ref();
+    super::disk_obj(&seen.disk, "disk", Obj::new())
+        .set("partition_table", super::table_json(table, &seen.disk))
+        .set("partitions", slices)
+        .set("label_partitions", label_parts)
+        .set("disklabels64", labels)
+        .set_some("boot_code", table.map(super::boot_code_json))
+        .set("mounted_at", mounted_at(mounted, &seen.disk.name))
+        .build()
+}
+
+/// The report of a disklabel64's partition, mounted at POINTS: with the newfs
+/// that makes its UFS, or the names of its HAMMER2's PFSs.
+fn label_part_json(sys: &Sys, part: &LabelPart, points: Vec<String>) -> Value {
+    // autorewritten
+    let mut json = Obj::new()
+        .set("name", part.name.as_str())
+        .set("letter", part.entry.letter.to_string())
+        .set("slice", part.slice)
+        .set("start_bytes", part.start)
+        .set("size_bytes", part.size)
+        .set("fstype", part.entry.fstype.as_str())
+        .set("content", probe::content_json(&part.contents));
+    match part.contents.first().map(|c| c.kind.as_str()) {
+        Some("ufs") => {
+            let dev = format!("/dev/{}", part.name);
+            let text = sys.run("dumpfs", &["-m", &dev]);
+            json.put_some("newfs", text.map(|t| super::freebsd::newfs_of(&t, &dev)));
+        }
+        // hammer2 lists the PFSs of a mount point, not of a device.
+        Some("hammer2") => json.put_some("pfs", points.first().map(|p| pfs_names(sys, p))),
+        _ => {}
+    }
+    json.set("mounted_at", points).build()
+}
+
+/// The names of the PFSs of the HAMMER2 mounted at POINT: the third column
+/// of `hammer2 pfs-list`, below its header.  Empty without its answer.
+fn pfs_names(sys: &Sys, point: &str) -> Vec<String> {
+    sys.run("hammer2", &["pfs-list", point])
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().nth(2).map(str::to_string))
+        .collect()
+}
+
+/// The report's mounts, each with its size and space used (RT10m).
+fn mounts_json(sys: &Sys, mounted: &[Mount]) -> Vec<Value> {
+    // autorewritten
+    let mut json: Vec<Value> = mounted
+        .iter()
+        .map(|Mount { entry, device }| {
+            Obj::new()
+                .set("target", entry.file.as_str())
+                .set("source", entry.spec.as_str())
+                .set("fstype", entry.vfstype.as_str())
+                .set("options", entry.options.as_str())
+                .set("device", device.as_deref())
                 .build()
         })
         .collect();
-    // Each mount's size and space used (RT10m).
-    super::add_usage(&mut mounts_json, |t| sys.df_usage(t));
-    let fstab = match sys.read_or_warn("/etc/fstab", mounts::FSTAB_SAYS) {
-        Some(t) => Value::Arr(
-            mounts::parse_fstab(&t)
-                .iter()
-                .map(|e| e.to_json(resolve(&e.spec, &all_names).as_deref()))
-                .collect(),
-        ),
-        None => Value::Null,
-    };
-    let swaps: Vec<Value> = super::swapctl_list(&super::swaps_listed(fam, sys))
+    super::add_usage(&mut json, |point| sys.df_usage(point));
+    json
+}
+
+/// The report's fstab, each entry with the one of NAMES it is of.  None
+/// without the file.
+fn fstab_json(sys: &Sys, names: &[String]) -> Option<Vec<Value>> {
+    let text = sys.read_or_warn("/etc/fstab", mounts::FSTAB_SAYS)?;
+    let entries = mounts::parse_fstab(&text);
+    let json = entries
+        .iter()
+        .map(|e| e.to_json(resolve(&e.spec, names).as_deref()));
+    Some(json.collect())
+}
+
+/// The report's active swap, each device with the one of NAMES it is.
+fn swaps_json(sys: &Sys, fam: Family, names: &[String]) -> Vec<Value> {
+    // autorewritten
+    super::swapctl_list(&super::swaps_listed(fam, sys))
         .into_iter()
         .map(|(file, size)| {
             Obj::new()
                 .set("file", file)
                 .set("size_bytes", size)
-                .set("device", resolve(file, &all_names))
+                .set("device", resolve(file, names))
                 .build()
         })
-        .collect();
-    let storage = Obj::new()
-        .set("disks", disks_json)
-        .set("mounts", mounts_json)
-        .set("swaps", swaps)
-        .set("fstab", fstab);
-    let boot = Obj::new()
-        .set(
-            "loader",
-            Obj::new()
-                .set("name", "dragonfly")
-                .set("firmware", "bios")
-                .set(
-                    "evidence",
-                    vec!["DragonFly's boot0/boot1/boot2".to_string()],
-                ),
-        )
-        .set("loader_conf", sys.read("/boot/loader.conf"));
-    super::frame(sys, fam, os, generated, hostname, "bios", storage, boot)
+        .collect()
 }
 
 #[cfg(test)]

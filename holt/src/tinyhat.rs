@@ -695,19 +695,22 @@ fn gap_json(src: &dyn crate::bytes::ByteSource, first: u64) -> Result<Value, Str
         .build())
 }
 
+// ---- what is told of them ------------------------------------------------
+
 /// One of the tree's roots in boot.tinyhat.partitions.
 fn part_json(role: &str, disk: &Value, p: &Value, at: &str) -> Value {
-    let g = |k: &str| p.get(k).cloned().unwrap_or(Value::Null);
+    // autorewritten
+    let same = |key: &str| p.get(key).cloned();
     Obj::new()
         .set("role", role)
         .set("device", name(p))
         .set("disk", name(disk))
-        .set("number", g("number"))
-        .set("partuuid", g("uuid"))
-        .set("type", g("type"))
-        .set("bootable", g("bootable"))
-        .set("start_bytes", g("start_bytes"))
-        .set("size_bytes", g("size_bytes"))
+        .set("number", same("number"))
+        .set("partuuid", same("uuid"))
+        .set("type", same("type"))
+        .set("bootable", same("bootable"))
+        .set("start_bytes", same("start_bytes"))
+        .set("size_bytes", same("size_bytes"))
         .set("fstype", s(p, &["content", "type"]))
         .set("fs_label", s(p, &["content", "label"]))
         .set("fs_uuid", s(p, &["content", "uuid"]))
@@ -716,85 +719,90 @@ fn part_json(role: &str, disk: &Value, p: &Value, at: &str) -> Value {
         .build()
 }
 
-/// The source of one root, at AT, with the mount a backup makes for it
-/// when the running system has it nowhere.  ELSEWHERE: a mount of it at
-/// another place is the one read (the ESP, which Tiny Hat's udev rule
-/// 90-tinyhat-automount.rules mounts read-write at /media/NAME, so that a
-/// second, read-only mount of it fails); for TINYHAT and THDATA a mount
-/// elsewhere may be a bind of a directory of it, never the whole.
-/// The mount hint's COMMAND, where there is one: offline, an XFS whose log
-/// wasn't clean as dump read it (`crate::xfslog`), mounted by `bko-holt
-/// xfs-mount` from a throwaway snapshot where its log is replayed; its
-/// `options` then are those of a clean log, which never write the source.
-fn source(
-    p: &Value,
-    at: &str,
-    hint_options: &str,
-    command: Option<Vec<String>>,
-    note: &str,
-    elsewhere: bool,
-) -> BackupSource {
-    let fstype = s(p, &["content", "type"]).unwrap_or("").to_string();
-    let all = mounted_at(p);
-    let from = if all.iter().any(|m| m == at) {
-        Some(at.to_string())
-    } else if elsewhere {
-        all.first().cloned()
-    } else {
-        None
+const BOOT_NOTE: &str = "Tiny Hat: TINYHAT (p2: kernel, initramfs, GRUB's configuration, \
+    tinyhat/root.sfs), at the initramfs's own mount point, which it detaches; back it up read-only \
+    (in a VM it may still be mounted, read-only, behind the squashfs's loop device: mount it ro \
+    again here). Its files keep their owner (uid 1014, gid 984), mode and fixed times as they are";
+const ESP_NOTE: &str = "Tiny Hat: the ESP (p1: shim, GRUB, tinyhat/grubenv), which the system \
+    itself mounts nowhere (its udev rule automounts it read-write at /media/NAME, which is read \
+    when there); else back it up read-only here";
+const DATA_NOTE: &str = "Tiny Hat: THDATA (p3), where tinyhat-persist.service mounts it: every \
+    root-* directory's overlay upper and work, and the state bind-mounted over /home and the rest. \
+    The running system's upper is read here, never through /";
+
+/// The source of one root, at AT: read at FROM, where the running system has
+/// it mounted, else through the read-only mount, with OPTIONS, that a backup
+/// makes for it.
+fn source(p: &Value, at: &str, from: Option<String>, options: &str, note: &str) -> BackupSource {
+    // autorewritten
+    let fstype = s(p, &["content", "type"]).unwrap_or_default();
+    let hint = || MountHint {
+        device: node(p),
+        fstype: fstype.to_string(),
+        options: options.to_string(),
+        command: None,
     };
     BackupSource {
         path: at.to_string(),
-        mount: from.is_none().then(|| MountHint {
-            device: node(p),
-            fstype: fstype.clone(),
-            options: hint_options.to_string(),
-            command,
-        }),
+        mount: from.is_none().then(hint),
         from,
         device: Some(name(p)),
-        fstype,
+        fstype: fstype.to_string(),
         source: node(p),
         subvol: None,
         note: Some(note.to_string()),
     }
 }
 
-/// The backup's sources: the three roots, sorted by path.  Live, TINYHAT's
-/// hint as ever (the running system has it); offline, a clean log's
-/// options, or `bko-holt xfs-mount` for an XFS whose log wasn't clean as
-/// dump read it (LOGS).
-fn sources_of(f: &Found, live: bool, logs: &Logs) -> Vec<BackupSource> {
-    let xfs = |p: &Value, at: &str, note: &str| {
-        if live {
-            return source(p, at, HINT_XFS_OPTIONS, None, note, false);
+/// TINYHAT's or THDATA's source.  Only a mount of it at AT is the one read:
+/// one elsewhere may be a bind of a directory of it, never the whole.
+/// Live, the options are those for an XFS the kernel already has mounted.
+/// Offline, they are a clean log's, which never write the source; and, for
+/// an XFS whose log wasn't clean as dump read it (LOGS), the hint has the
+/// command `bko-holt xfs-mount`, which mounts it from a throwaway snapshot
+/// where its log is replayed (`crate::xfslog`).
+fn xfs_source(p: &Value, at: &str, live: bool, logs: &Logs, note: &str) -> BackupSource {
+    // autorewritten
+    let from = mounted_at(p).into_iter().find(|m| m == at);
+    if live {
+        return source(p, at, from, HINT_XFS_OPTIONS, note);
+    }
+    let mut source = source(p, at, from, OWN_XFS_OPTIONS, note);
+    if let Some(hint) = &mut source.mount {
+        if !logs.of(&hint.device).is_some_and(crate::xfslog::Log::plain) {
+            let command = ["bko-holt", "xfs-mount", &hint.device, at];
+            hint.command = Some(command.map(str::to_string).to_vec());
         }
-        let dev = node(p);
-        let replay = !logs.of(&dev).is_some_and(crate::xfslog::Log::plain);
-        let cmd = ["bko-holt", "xfs-mount", dev.as_str(), at].map(str::to_string);
-        source(
-            p,
-            at,
-            OWN_XFS_OPTIONS,
-            replay.then(|| cmd.to_vec()),
-            note,
-            false,
-        )
-    };
-    let mut sources = vec![xfs(&f.boot, BOOT_AT, BOOT_NOTE)];
-    if let Some(p) = &f.esp {
-        sources.push(source(p, ESP_AT, HINT_VFAT_OPTIONS, None, ESP_NOTE, true));
     }
-    if let Some(p) = &f.data {
-        sources.push(xfs(p, DATA_AT, DATA_NOTE));
-    }
+    source
+}
+
+/// The ESP's source.  A mount of it at another place is read there: Tiny
+/// Hat's udev rule 90-tinyhat-automount.rules mounts it read-write at
+/// /media/NAME, so that a second, read-only mount of it fails.
+fn esp_source(p: &Value) -> BackupSource {
+    let places = mounted_at(p);
+    let here = places.iter().find(|m| *m == ESP_AT);
+    let from = here.or(places.first()).cloned();
+    source(p, ESP_AT, from, HINT_VFAT_OPTIONS, ESP_NOTE)
+}
+
+/// The backup's sources: the three roots, sorted by path.  LOGS: what an
+/// offline dump found of each XFS's log.
+fn sources_of(f: &Found, live: bool, logs: &Logs) -> Vec<BackupSource> {
+    // autorewritten
+    let data = f.data.as_ref();
+    let mut sources: Vec<BackupSource> = [
+        Some(xfs_source(&f.boot, BOOT_AT, live, logs, BOOT_NOTE)),
+        f.esp.as_ref().map(esp_source),
+        data.map(|p| xfs_source(p, DATA_AT, live, logs, DATA_NOTE)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     sources
 }
-
-const BOOT_NOTE: &str = "Tiny Hat: TINYHAT (p2: kernel, initramfs, GRUB's configuration, tinyhat/root.sfs), at the initramfs's own mount point, which it detaches; back it up read-only (in a VM it may still be mounted, read-only, behind the squashfs's loop device: mount it ro again here). Its files keep their owner (uid 1014, gid 984), mode and fixed times as they are";
-const ESP_NOTE: &str = "Tiny Hat: the ESP (p1: shim, GRUB, tinyhat/grubenv), which the system itself mounts nowhere (its udev rule automounts it read-write at /media/NAME, which is read when there); else back it up read-only here";
-const DATA_NOTE: &str = "Tiny Hat: THDATA (p3), where tinyhat-persist.service mounts it: every root-* directory's overlay upper and work, and the state bind-mounted over /home and the rest. The running system's upper is read here, never through /";
 
 /// What the dump read off TINYHAT, at BASE.
 struct BootRead {
@@ -805,6 +813,8 @@ struct BootRead {
     sfs_path: String,
 }
 
+/// TINYHAT read at BASE.  OFFLINE, os-release too, which is the CURRENT
+/// root's of the THDATA at DATA first.
 fn read_boot(
     sys: &Sys,
     base: &str,
@@ -812,170 +822,160 @@ fn read_boot(
     data: Option<&str>,
     current: Option<&str>,
 ) -> BootRead {
+    // autorewritten
     let sfs_path = join(base, ROOT_SFS);
     let size = sys.file_size(&sfs_path);
-    let sb = read_super(sys, &sfs_path);
-    let sha = size.and_then(|_| crate::bytes::sha256_file(&sys.p(&sfs_path)).ok());
-    let arch_text = sys.read(&join(base, ARCH_CFG));
-    let arch = arch_text.as_deref().and_then(parse_arch_cfg);
-    let kernel = sys
-        .read_bytes(&join(base, KERNEL))
-        .as_deref()
-        .and_then(bzimage_version);
-    // os-release: the upper's /etc/os-release (offline, the current root's)
-    // over the squashfs's /etc/os-release, then its usr/lib/os-release.
+    let sfs = read_super(sys, &sfs_path);
+    let sha256 = size.and_then(|_| crate::bytes::sha256_file(&sys.p(&sfs_path)).ok());
+    let arch_cfg = sys.read(&join(base, ARCH_CFG));
+    let arch = arch_cfg.as_deref().and_then(parse_arch_cfg);
+    let kernel = sys.read_bytes(&join(base, KERNEL));
+    let version = kernel.as_deref().and_then(bzimage_version);
     let os_release = offline
-        .then(|| {
-            let upper = data
-                .zip(current)
-                .map(|(d, c)| join(d, &format!("{c}/upper/etc/os-release")))
-                .and_then(|f| {
-                    sys.read(&f)
-                        .map(|t| (format!("THDATA {c}/upper", c = current.unwrap_or("")), t))
-                });
-            let from_sfs = || {
-                ["etc/os-release", "usr/lib/os-release"]
-                    .iter()
-                    .find_map(|f| {
-                        sys.run("unsquashfs", &["-cat", &sfs_path, f])
-                            .filter(|t| t.contains("ID="))
-                            .map(|t| (format!("{ROOT_SFS} {f}"), t))
-                    })
-            };
-            upper.or_else(from_sfs)
-        })
-        .flatten();
-    let os = os_release.as_ref().map(|(_, t)| crate::osrel::parse(t));
-    let g = |k: &str| os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
-    let os_json = os_release.as_ref().map(|(src, _)| {
-        Obj::new()
-            .set("source", src.as_str())
-            .set("id", g("ID"))
-            .set("version_id", g("VERSION_ID"))
-            .set("pretty_name", g("PRETTY_NAME"))
-            .build()
-    });
+        .then(|| offline_os_release(sys, &sfs_path, data.zip(current)))
+        .flatten()
+        .map(|(source, text)| (source, crate::osrel::parse(&text)));
+    let arch_json = Obj::new()
+        .set("present", arch_cfg.is_some())
+        .set("text", arch_cfg.as_deref().map(str::trim))
+        .set("arch", arch.clone());
+    let kernel_json = Obj::new()
+        .set("path", KERNEL)
+        .set("present", sys.is_file(&join(base, KERNEL)))
+        .set("version", version);
+    let files_json = Obj::new()
+        .set("initramfs", sys.is_file(&join(base, INITRAMFS)))
+        .set("grub_cfg", sys.is_file(&join(base, GRUB_CFG)));
     let json = Obj::new()
         .set("read", true)
-        .set(
-            "squashfs",
-            Obj::new()
-                .set("path", ROOT_SFS)
-                .set("size_bytes", size)
-                .set("sha256", sha)
-                .set("superblock", sb.is_some())
-                .set("mkfs_time", sb.as_ref().map(|x| x.mkfs_time))
-                .set(
-                    "created",
-                    sb.as_ref()
-                        .map(|x| crate::report::rfc3339(u64::from(x.mkfs_time))),
-                )
-                .set("inodes", sb.as_ref().map(|x| x.inodes))
-                .set("block_size", sb.as_ref().map(|x| x.block_size))
-                .set(
-                    "compression",
-                    sb.as_ref().map(|x| compression_name(x.compression)),
-                )
-                .set("bytes_used", sb.as_ref().map(|x| x.bytes_used))
-                .set("root_dir", sb.as_ref().map(|x| root_dir_name(x.mkfs_time)))
-                .build(),
+        .set("squashfs", squashfs_json(size, sha256, sfs.as_ref()))
+        .set("arch_cfg", arch_json)
+        .set("kernel", kernel_json)
+        .set("files", files_json)
+        .set_some(
+            "os_release",
+            os_release
+                .as_ref()
+                .map(|(source, os)| os_release_json(source, os)),
         )
-        .set(
-            "arch_cfg",
-            Obj::new()
-                .set("present", arch_text.is_some())
-                .set("text", arch_text.as_deref().map(str::trim))
-                .set("arch", arch.clone())
-                .build(),
-        )
-        .set(
-            "kernel",
-            Obj::new()
-                .set("path", KERNEL)
-                .set("present", sys.is_file(&join(base, KERNEL)))
-                .set("version", kernel)
-                .build(),
-        )
-        .set(
-            "files",
-            Obj::new()
-                .set("initramfs", sys.is_file(&join(base, INITRAMFS)))
-                .set("grub_cfg", sys.is_file(&join(base, GRUB_CFG)))
-                .build(),
-        )
-        .set_some("os_release", os_json)
         .build();
     BootRead {
         json,
         arch,
-        sfs: sb,
-        os_release: os,
+        sfs,
+        os_release: os_release.map(|(_, os)| os),
         sfs_path,
     }
+}
+
+/// The offline system's os-release, and where it was read: the upper's
+/// /etc/os-release (`UPPER_OF`: where THDATA is, and its current root) over
+/// the /etc/os-release of the squashfs at SFS, then its usr/lib/os-release.
+fn offline_os_release(
+    sys: &Sys,
+    sfs: &str,
+    upper_of: Option<(&str, &str)>,
+) -> Option<(String, String)> {
+    // autorewritten
+    let from_upper = || {
+        let (data, root) = upper_of?;
+        let text = sys.read(&join(data, &format!("{root}/upper/etc/os-release")))?;
+        Some((format!("THDATA {root}/upper"), text))
+    };
+    let from_sfs = |file: &str| {
+        let text = sys.run("unsquashfs", &["-cat", sfs, file])?;
+        text.contains("ID=")
+            .then(|| (format!("{ROOT_SFS} {file}"), text))
+    };
+    from_upper()
+        .or_else(|| from_sfs("etc/os-release"))
+        .or_else(|| from_sfs("usr/lib/os-release"))
+}
+
+/// What is told of root.sfs: its SIZE, its SHA256 and its superblock's SB.
+fn squashfs_json(size: Option<u64>, sha256: Option<String>, sb: Option<&SquashfsSuper>) -> Obj {
+    // autorewritten
+    let created = |x: &SquashfsSuper| crate::report::rfc3339(u64::from(x.mkfs_time));
+    Obj::new()
+        .set("path", ROOT_SFS)
+        .set("size_bytes", size)
+        .set("sha256", sha256)
+        .set("superblock", sb.is_some())
+        .set("mkfs_time", sb.map(|x| x.mkfs_time))
+        .set("created", sb.map(created))
+        .set("inodes", sb.map(|x| x.inodes))
+        .set("block_size", sb.map(|x| x.block_size))
+        .set("compression", sb.map(|x| compression_name(x.compression)))
+        .set("bytes_used", sb.map(|x| x.bytes_used))
+        .set("root_dir", sb.map(|x| root_dir_name(x.mkfs_time)))
+}
+
+fn os_release_json(source: &str, os: &crate::osrel::OsRelease) -> Obj {
+    Obj::new()
+        .set("source", source)
+        .set("id", os.get("ID"))
+        .set("version_id", os.get("VERSION_ID"))
+        .set("pretty_name", os.get("PRETTY_NAME"))
 }
 
 /// THDATA's `root-*` directories (at DATA), each with whether it has an
 /// upper and a work directory and whether it is CURRENT.
 fn roots_json(sys: &Sys, data: &str, current: Option<&str>) -> Vec<Value> {
+    // autorewritten
+    let root_json = |root: String| {
+        let has = |dir: &str| sys.is_dir(&join(data, &format!("{root}/{dir}")));
+        Obj::new()
+            .set("name", root.as_str())
+            .set("current", current == Some(root.as_str()))
+            .set("upper", has("upper"))
+            .set("work", has("work"))
+            .build()
+    };
     sys.list(data)
         .into_iter()
         .filter(|n| n.starts_with("root-") && sys.is_dir(&join(data, n)))
-        .map(|n| {
-            Obj::new()
-                .set("name", n.as_str())
-                .set("current", current == Some(n.as_str()))
-                .set("upper", sys.is_dir(&join(data, &format!("{n}/upper"))))
-                .set("work", sys.is_dir(&join(data, &format!("{n}/work"))))
-                .build()
-        })
+        .map(root_json)
         .collect()
 }
 
 /// Whether ABS is an overlay whiteout (a character device 0:0).
 fn whiteout(sys: &Sys, abs: &str) -> bool {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    std::fs::symlink_metadata(sys.p(abs))
-        .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == 0)
+    std::fs::symlink_metadata(sys.p(abs)).is_ok_and(|m| crate::sys::is_whiteout(&m))
 }
 
-/// The installed packages offline: the squashfs's database directories,
-/// with the upper's over them (a directory added, a whiteout removed).
+/// The installed packages offline: the database directories of the squashfs
+/// at SFS, with UPPER's over them (a directory added, a whiteout removed).
 /// An opaque database directory in the upper isn't told (its
 /// `trusted.overlay.opaque` isn't read).
 fn offline_packages(sys: &Sys, sfs: &str, upper: Option<&str>) -> Option<Vec<(String, String)>> {
     let listing = sys.run("unsquashfs", &["-l", sfs, PACMAN_LOCAL])?;
-    let entries: Vec<(String, bool)> = upper
-        .map(|u| {
-            let local = join(u, PACMAN_LOCAL);
-            sys.list(&local)
-                .into_iter()
-                .filter_map(|d| {
-                    let at = join(&local, &d);
-                    if whiteout(sys, &at) {
-                        Some((d, true))
-                    } else {
-                        sys.is_dir(&at).then_some((d, false))
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let dirs = merge_upper(squashfs_pacman_dirs(&listing), &entries);
-    let mut out: Vec<(String, String)> = dirs.iter().filter_map(|d| pacman_dir(d)).collect();
-    out.sort();
-    Some(out)
+    let entries = upper.map(|u| upper_entries(sys, &join(u, PACMAN_LOCAL)));
+    let dirs = merge_upper(squashfs_pacman_dirs(&listing), &entries.unwrap_or_default());
+    let mut packages: Vec<_> = dirs.iter().filter_map(|d| pacman_dir(d)).collect();
+    packages.sort();
+    Some(packages)
 }
 
+/// The directories and the whiteouts (true) in DIR of an overlay's upper.
+fn upper_entries(sys: &Sys, dir: &str) -> Vec<(String, bool)> {
+    sys.list(dir)
+        .into_iter()
+        .filter_map(|entry| {
+            let at = join(dir, &entry);
+            let gone = whiteout(sys, &at);
+            (gone || sys.is_dir(&at)).then_some((entry, gone))
+        })
+        .collect()
+}
+
+/// boot.tinyhat.packages: LIST's names and versions, and the SOURCE they
+/// were read from.
 fn packages_json(source: &str, list: &[(String, String)]) -> Value {
+    let lines: Vec<String> = list.iter().map(|(n, v)| format!("{n} {v}")).collect();
     Obj::new()
         .set("source", source)
         .set("count", list.len())
-        .set(
-            "list",
-            list.iter()
-                .map(|(n, v)| format!("{n} {v}"))
-                .collect::<Vec<_>>(),
-        )
+        .set("list", lines)
         .build()
 }
 

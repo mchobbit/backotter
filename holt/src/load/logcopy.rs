@@ -34,6 +34,9 @@
 
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
+use std::fs::{self, DirBuilder, Metadata, Permissions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Where `log_dir` found DIR.
@@ -50,12 +53,67 @@ enum Dir {
 /// rescue host's own onto for its chroot (`mount --rbind`).
 const HOST_BINDS: [&str; 4] = ["dev", "proc", "sys", "run"];
 
-/// Whether P (under ROOT) is in one of ROOT's `HOST_BINDS`.
+/// Whether P (under ROOT) is in one of ROOT's `HOST_BINDS`, or is one.
 fn in_host_bind(root: &Path, p: &Path) -> bool {
-    p.strip_prefix(root)
-        .ok()
-        .and_then(|r| r.components().next())
-        .is_some_and(|c| matches!(c, Component::Normal(n) if HOST_BINDS.iter().any(|d| n == *d)))
+    HOST_BINDS.iter().any(|d| p.starts_with(root.join(d)))
+}
+
+/// Makes an I/O error at P the text that names it: "P: No such file ...".  (For
+/// `copy` too.)
+fn on(p: &Path) -> impl Fn(io::Error) -> String {
+    move |e| format!("{}: {e}", p.display())
+}
+
+/// What is at P itself, a link not followed; None: nothing.  (For `copy` too.)
+fn look(p: &Path) -> Result<Option<Metadata>, String> {
+    match fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(on(p)(e)),
+    }
+}
+
+/// Refuses a ROOT that isn't a directory, or has a link on its way.
+fn check_root(root: &str) -> Result<(), String> {
+    // autorewritten
+    let top = Path::new(root);
+    let leads_to = fs::canonicalize(top).map_err(on(top))?;
+    if leads_to != top {
+        return Err(format!(
+            "{root}: a symbolic link on its way (it is {}): not the restored system's own directory",
+            leads_to.display()
+        ));
+    }
+    if !leads_to.is_dir() {
+        return Err(format!("{root}: not a directory"));
+    }
+    Ok(())
+}
+
+/// The directory NEXT, on the way to DIR, as a chroot at ROOT would find it; made
+/// if nothing is there.  The one that NEXT is in has been found so already.
+fn enter(root: &str, next: PathBuf, dir: &str) -> Result<Dir, String> {
+    // autorewritten
+    let found = resolve_in_target(root, &next)?;
+    let is_found = found.is_some();
+    let at = found.unwrap_or(next);
+    if in_host_bind(Path::new(root), &at) {
+        return Ok(Dir::HostBind(at));
+    }
+    let wrong = match (is_found, fs::symlink_metadata(&at)) {
+        (true, Ok(m)) if m.is_dir() => return Ok(Dir::Made(at)),
+        (true, _) => "not a directory",
+        // A link that leads nowhere, or through what isn't a directory.
+        (false, Ok(_)) => "leads to no directory",
+        (false, Err(_)) => {
+            fs::create_dir(&at).map_err(on(&at))?;
+            return Ok(Dir::Made(at));
+        }
+    };
+    Err(format!(
+        "{}: {wrong} in the restored system (on the way to {dir})",
+        at.display()
+    ))
 }
 
 /// The directory DIR (an absolute path under ROOT, without `.` or `..`)
@@ -64,88 +122,41 @@ fn in_host_bind(root: &Path, p: &Path) -> bool {
 /// directory (and given MODE when it is one).  ROOT must be a directory
 /// with no link on its way.
 fn log_dir(root: &str, dir: &str, mode: u32) -> Result<Dir, String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    match std::fs::canonicalize(root) {
-        Ok(c) if c == Path::new(root) && c.is_dir() => {}
-        Ok(c) if c == Path::new(root) => return Err(format!("{root}: not a directory")),
-        Ok(c) => {
-            return Err(format!(
-                "{root}: a symbolic link on its way (it is {}): not the restored system's own directory",
-                c.display()
-            ));
-        }
-        Err(e) => return Err(format!("{root}: {e}")),
-    }
-    let Some(rel) = Path::new(dir)
-        .strip_prefix(root)
-        .ok()
-        .filter(|r| !r.as_os_str().is_empty())
-    else {
-        return Err(format!("{dir}: not under {root}"));
-    };
-    let mut names = Vec::new();
-    for c in rel.components() {
-        match c {
-            Component::Normal(n) => names.push(n),
-            _ => return Err(format!("{dir}: not a plain path under {root}")),
+    // autorewritten
+    check_root(root)?;
+    let not_under = || format!("{dir}: not under {root}");
+    let rel = Path::new(dir).strip_prefix(root).map_err(|_| not_under())?;
+    let names: Option<Vec<_>> = rel
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let names = names.ok_or_else(|| format!("{dir}: not a plain path under {root}"))?;
+    let (last, way) = names.split_last().ok_or_else(not_under)?;
+
+    let mut at = PathBuf::from(root);
+    for name in way {
+        match enter(root, at.join(name), dir)? {
+            Dir::Made(next) => at = next,
+            bound @ Dir::HostBind(_) => return Ok(bound),
         }
     }
-    let Some((last, up)) = names.split_last() else {
-        return Err(format!("{dir}: not under {root}"));
-    };
-    let mut real = PathBuf::from(root);
-    for n in up {
-        let next = real.join(n);
-        let found = resolve_in_target(root, &next)?;
-        if let Some(p) = found.as_ref().filter(|p| in_host_bind(Path::new(root), p)) {
-            return Ok(Dir::HostBind(p.clone()));
-        }
-        match found {
-            Some(p) if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) => real = p,
-            Some(p) => {
-                return Err(format!(
-                    "{}: not a directory in the restored system (on the way to {dir})",
-                    p.display()
-                ));
-            }
-            // Not there: made, unless something is (a link that leads
-            // nowhere, or through what isn't a directory).
-            None => {
-                if in_host_bind(Path::new(root), &next) {
-                    return Ok(Dir::HostBind(next));
-                }
-                if std::fs::symlink_metadata(&next).is_ok() {
-                    return Err(format!(
-                        "{}: leads to no directory in the restored system (on the way to {dir})",
-                        next.display()
-                    ));
-                }
-                std::fs::create_dir(&next).map_err(|e| format!("{}: {e}", next.display()))?;
-                real = next;
-            }
-        }
+    at.push(last);
+    if in_host_bind(Path::new(root), &at) {
+        return Ok(Dir::HostBind(at));
     }
-    let d = real.join(last);
-    if in_host_bind(Path::new(root), &d) {
-        return Ok(Dir::HostBind(d));
-    }
-    let err = |e: std::io::Error| format!("{}: {e}", d.display());
-    match std::fs::symlink_metadata(&d) {
-        Ok(m) if m.is_dir() => {
-            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).map_err(err)?;
-            return Ok(Dir::Made(d));
+    let there = look(&at)?;
+    if !there.as_ref().is_some_and(Metadata::is_dir) {
+        if there.is_some() {
+            fs::remove_file(&at).map_err(on(&at))?;
         }
-        Ok(_) => std::fs::remove_file(&d).map_err(err)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(err(e)),
+        DirBuilder::new().mode(mode).create(&at).map_err(on(&at))?;
     }
-    std::fs::DirBuilder::new()
-        .mode(mode)
-        .create(&d)
-        .map_err(err)?;
-    // The umask had its say in mkdir: MODE as it is.
-    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).map_err(err)?;
-    Ok(Dir::Made(d))
+    // For a new one too: the umask had its say in mkdir.
+    fs::set_permissions(&at, Permissions::from_mode(mode)).map_err(on(&at))?;
+    Ok(Dir::Made(at))
 }
 
 /// Each regular file in SRC (load's log directory) copied into DIR under

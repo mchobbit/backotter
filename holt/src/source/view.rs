@@ -77,9 +77,11 @@ fn overlay_options(dirs: &[String]) -> String {
 /// mount(2) and unshare(2).
 #[cfg(target_os = "linux")]
 mod mnt {
-    use std::ffi::{CString, c_char, c_int, c_ulong, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
     use std::io::Error;
+    use std::ptr::null;
 
+    // linux/mount.h and linux/sched.h.
     pub(super) const MS_RDONLY: c_ulong = 1;
     pub(super) const MS_NODEV: c_ulong = 4;
     pub(super) const MS_BIND: c_ulong = 4096;
@@ -104,13 +106,10 @@ mod mnt {
     /// This thread (the only one when the dump starts) in a copy of its
     /// mount namespace.
     pub(super) fn unshare_mounts() -> Result<(), Error> {
-        if unshare(CLONE_NEWNS) == 0 {
-            Ok(())
-        } else {
-            Err(Error::last_os_error())
-        }
+        done(unshare(CLONE_NEWNS))
     }
 
+    /// mount(2).  A text with a NUL in it is an error before the call.
     pub(super) fn mount(
         source: Option<&str>,
         target: &str,
@@ -118,13 +117,27 @@ mod mnt {
         flags: c_ulong,
         data: Option<&str>,
     ) -> Result<(), Error> {
+        // autorewritten
         let c = |s: Option<&str>| s.map(CString::new).transpose().map_err(Error::other);
-        let (src, dst, ty, opts) = (c(source)?, c(Some(target))?, c(fstype)?, c(data)?);
-        let ptr = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let (source, target) = (c(source)?, c(Some(target))?);
+        let (fstype, data) = (c(fstype)?, c(data)?);
+        let ptr = |s: &Option<CString>| s.as_deref().map_or(null(), CStr::as_ptr);
         // SAFETY: each pointer is null, which mount(2) takes for a source,
         // type or data it doesn't need, or a NUL-terminated string that
         // lives to the end of this function.
-        let rc = unsafe { mount_2(ptr(&src), ptr(&dst), ptr(&ty), flags, ptr(&opts).cast()) };
+        done(unsafe {
+            mount_2(
+                ptr(&source),
+                ptr(&target),
+                ptr(&fstype),
+                flags,
+                ptr(&data).cast(),
+            )
+        })
+    }
+
+    /// What a call that returned RC came to: where it isn't 0, errno says why.
+    fn done(rc: c_int) -> Result<(), Error> {
         if rc == 0 {
             Ok(())
         } else {

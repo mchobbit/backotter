@@ -1,8 +1,10 @@
 //! D9 (docs/design/stick-stacks.md, the user 2026-12-08): the filesystems
 //! the installed system never mounts but boots from are mounted read-only
-//! in the tree too, so the backup holds them and load recreates and fills
-//! them, and the restored machine boots from any disk.  After fstab's and
-//! the pools' mounts (`Opener::mount_rest`), before `coverage`:
+//! too, so the backup holds them, load recreates and fills them, and the
+//! restored machine boots from any disk.  After fstab's and the pools'
+//! mounts (`Opener::mount_rest`), before `coverage`.
+//!
+//! In the tree, where the installed system would have them:
 //!
 //! - `ABRoot`'s `init` LV (its label from abroot.json's thinInitVolume) at
 //!   /boot/init, where `ABRoot` mounts it and the dump's boot.abroot and
@@ -14,29 +16,27 @@
 //!   root, not mounted, no XBOOTLDR on the disk for /boot), when fstab
 //!   mounts no ESP, the root has systemd-gpt-auto-generator and the ESP is
 //!   on the root's disk; with the masks the root's systemd uses (its
-//!   generator's or its libsystemd-shared's text, H3);
-//! - every other ESP nothing mounts (the copies of a RAID's ESP that
-//!   grub-multi-install keeps, proxmox-boot-tool's) on the stick, outside
-//!   the tree (E2, the user 2026-12-10): `ESP_COPIES` under the opener's
-//!   work directory, a small tmpfs of our own, one directory per PARTUUID.
-//!   bko-stick-backup backs that directory up as `crate::boot::TREE_ESP_DIR`
-//!   (`--as-path`) into the same snapshot as the tree (rustic-bko's merge),
-//!   so nothing is mounted over the root's /run: whatever it holds is
-//!   backed up as it is, and its own metadata needs no copying.  The
-//!   document's `extra` and the state file (`tree_esps`) name each by its
-//!   path in the backup and where it is (`at`); a dump chrooted into the
-//!   tree lists them from the state.
+//!   generator's or its libsystemd-shared's text, H3).
 //!
-//! - every inactive ZFS boot environment (F6, the user 2026-12-16): the
-//!   ones the dump lists as backup sources at `crate::zfs_be::BE_DIR`
-//!   (`crate::zfs_be::list`, worked out here from the same `zfs list`), each
-//!   dataset of it mounted read-only on the stick, outside the tree,
-//!   `BE_COPIES` under the work directory standing for that directory (a
-//!   tmpfs of ours, as the ESP copies'), and backed up from there as it
-//!   (`--as-path`, merged with the tree's snapshot), so load, which mounts
-//!   the restored BE there, fills it.  The state's `tree_bes` names them,
-//!   so a dump chrooted into the tree takes them for unmounted, as the
-//!   running system has them.
+//! On the stick, outside the tree, so nothing is mounted over the root's
+//! /run: whatever it holds is backed up as it is.  Each kind has a small
+//! tmpfs of our own under the opener's work directory, which
+//! bko-stick-backup backs up as a directory of the root's /run
+//! (`--as-path`), into the same snapshot as the tree (rustic-bko's merge):
+//!
+//! - every other ESP nothing mounts (the copies of a RAID's ESP that
+//!   grub-multi-install keeps, proxmox-boot-tool's; E2, the user
+//!   2026-12-10): `ESP_COPIES`, one directory per PARTUUID, backed up as
+//!   `crate::boot::TREE_ESP_DIR`.  The document's `extra` and the state
+//!   file (`tree_esps`) name each by its path in the backup and where it is
+//!   (`at`); a dump chrooted into the tree lists them from the state;
+//! - every inactive ZFS boot environment (F6, the user 2026-12-16), those
+//!   the dump lists as backup sources (`crate::zfs_be::list`, worked out
+//!   here from the same `zfs list`): `BE_COPIES`, each dataset at its path,
+//!   backed up as `crate::zfs_be::BE_DIR`, where load mounts the restored
+//!   ones to fill them.  The state's `tree_bes` names them, so a dump
+//!   chrooted into the tree takes them for unmounted, as the running
+//!   system has them.
 //!
 //! Every mount is read-only, as fstab's (vfat `ro`, S1).  `ABRoot`'s other
 //! root, D8's subvolumes and swap keep their treatment (`coverage` lists
@@ -47,8 +47,8 @@ use super::{MOUNTABLE, Opener, R, Root, RootAt, refuse_dev};
 use crate::json::{Obj, Value};
 use crate::source::parse::{self, Dev};
 
-/// Our tmpfs for the ESP copies (`ESP_COPIES`): small, it holds
-/// directories only; 0700, as a directory of our own.
+/// Our tmpfs for the mounts on the stick (`ESP_COPIES`, `BE_COPIES`):
+/// small, it holds directories only; 0700, as a directory of our own.
 const COPIES_TMPFS_OPTS: &str = "size=1m,nr_inodes=4096,mode=0700";
 
 /// Where the ESP copies are mounted on the stick, under the opener's work
@@ -81,7 +81,7 @@ pub(in crate::source) const SHARED_NAME_RE: &str = r"libsystemd-shared-[0-9A-Za-
 /// old releases, in the library on Debian's 257).
 pub(in crate::source) const MASK_RE: &str = "fmask=0[0-7]{3},dmask=0[0-7]{3}|umask=0[0-7]{3}";
 
-/// The masks systemd has used for an ESP: preferred when one file holds
+/// The masks systemd has used for an ESP: preferred when the files hold
 /// more than one value of a kind.
 const SYSTEMD_FMASK: &str = "fmask=0177,dmask=0077";
 const SYSTEMD_UMASK: &str = "umask=0077";
@@ -89,20 +89,37 @@ const SYSTEMD_UMASK: &str = "umask=0077";
 /// Options gpt-auto adds to the masks (vfat has nothing to execute).
 const GPT_AUTO_REST: &str = "noexec,nosuid,nodev";
 
+/// clr-boot-manager, where Solus keeps it.
+const CBM: [&str; 2] = ["usr/bin/clr-boot-manager", "usr/sbin/clr-boot-manager"];
+
+/// ITEMS in their order, each once.
+fn distinct(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = Vec::new();
+    for item in items {
+        if !seen.contains(&item) {
+            seen.push(item);
+        }
+    }
+    seen
+}
+
+/// Whether NAME is one a libsystemd-shared has.
+fn is_shared_lib(name: &str) -> bool {
+    name.starts_with("libsystemd-shared-")
+        && std::path::Path::new(name)
+            .extension()
+            .is_some_and(|e| e == "so")
+}
+
 /// The library names in `grep -o` output (`SHARED_NAME_RE`'s), deduplicated,
 /// in order; a name with a slash is no file name and is dropped.
 pub(in crate::source) fn shared_lib_names(grep_out: &str) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
-    for l in grep_out.lines().map(str::trim) {
-        if l.starts_with("libsystemd-shared-")
-            && std::path::Path::new(l).extension().is_some_and(|e| e == "so")
-            && !l.contains('/')
-            && !v.iter().any(|x| x == l)
-        {
-            v.push(l.to_string());
-        }
-    }
-    v
+    let names = grep_out.lines().map(str::trim);
+    distinct(
+        names
+            .filter(|n| is_shared_lib(n) && !n.contains('/'))
+            .map(str::to_string),
+    )
 }
 
 /// The ESP masks in `grep -o` outputs of `MASK_RE`, one per file searched:
@@ -111,77 +128,64 @@ pub(in crate::source) fn shared_lib_names(grep_out: &str) -> Vec<String> {
 /// the kind found, systemd's own, else the only one.  None: no mask, or
 /// several that aren't systemd's (ambiguous).
 pub(in crate::source) fn esp_masks(outs: &[&str]) -> Option<String> {
-    let mut pairs: Vec<&str> = Vec::new();
-    let mut umasks: Vec<&str> = Vec::new();
-    for l in outs.iter().flat_map(|o| o.lines()).map(str::trim) {
-        if !l.is_ascii() {
-            continue;
-        }
-        let pair = l.len() == SYSTEMD_FMASK.len()
-            && l.starts_with("fmask=0")
-            && l[10..].starts_with(",dmask=0")
-            && l[7..10].bytes().chain(l[18..].bytes()).all(|b| (b'0'..=b'7').contains(&b));
-        let umask = l.len() == SYSTEMD_UMASK.len()
-            && l.starts_with("umask=0")
-            && l[7..].bytes().all(|b| (b'0'..=b'7').contains(&b));
-        let v = if pair {
-            &mut pairs
-        } else if umask {
-            &mut umasks
-        } else {
-            continue;
-        };
-        if !v.contains(&l) {
-            v.push(l);
-        }
-    }
-    let pick = |v: &[&str], known: &str| {
-        if v.contains(&known) {
-            Some(known.to_string())
-        } else if v.len() == 1 {
-            Some(v[0].to_string())
-        } else {
-            None
-        }
+    // autorewritten
+    let is_pair = |text: &str| {
+        text.split_once(',')
+            .is_some_and(|(files, dirs)| is_mask(files, "fmask=0") && is_mask(dirs, "dmask=0"))
     };
+    let lines = || outs.iter().flat_map(|out| out.lines()).map(str::trim);
+    let pairs: Vec<&str> = lines().filter(|l| is_pair(l)).collect();
     if pairs.is_empty() {
-        pick(&umasks, SYSTEMD_UMASK)
+        let umasks: Vec<&str> = lines().filter(|l| is_mask(l, "umask=0")).collect();
+        the_mask(&umasks, SYSTEMD_UMASK)
     } else {
-        pick(&pairs, SYSTEMD_FMASK)
+        the_mask(&pairs, SYSTEMD_FMASK)
     }
 }
 
-/// clr-boot-manager, where Solus keeps it.
-const CBM: [&str; 2] = ["usr/bin/clr-boot-manager", "usr/sbin/clr-boot-manager"];
+/// Whether TEXT is KEY and three octal digits.
+fn is_mask(text: &str, key: &str) -> bool {
+    text.strip_prefix(key)
+        .is_some_and(|digits| digits.len() == 3 && digits.bytes().all(|b| matches!(b, b'0'..=b'7')))
+}
+
+/// Of the masks FOUND, SYSTEMDS when it is there, else the only one.
+fn the_mask(found: &[&str], systemds: &str) -> Option<String> {
+    let first = *found.first()?;
+    if found.contains(&systemds) {
+        return Some(systemds.to_string());
+    }
+    found.iter().all(|m| *m == first).then(|| first.to_string())
+}
 
 /// The directory name an ESP gets under `TREE_ESP_DIR`: its PARTUUID
 /// (lower case), else its kernel name.
 pub(super) fn esp_key(d: &Dev) -> String {
-    let u = d.partuuid.to_ascii_lowercase();
-    if !u.is_empty() && u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        u
+    let partuuid = d.partuuid.to_ascii_lowercase();
+    let plain = |b: u8| b.is_ascii_hexdigit() || b == b'-';
+    if !partuuid.is_empty() && partuuid.bytes().all(plain) {
+        partuuid
     } else {
         d.kname.clone()
     }
 }
 
 /// abroot.json's thinInitVolume: the image's file, then /etc's (the later
-/// wins, viper's `MergeInConfig`), keys in any case.
+/// wins, viper's `MergeInConfig`), keys in any case.  An empty one doesn't
+/// count, nor does a file that isn't a JSON object.
 pub(super) fn abroot_init_label(files: &[Option<String>]) -> Option<String> {
-    let mut found = None;
-    for t in files.iter().flatten() {
-        let Ok(Value::Obj(o)) = crate::json::parse(t) else {
-            continue;
-        };
-        for (k, v) in &o {
-            if k.eq_ignore_ascii_case("thinInitVolume") {
-                if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
-                    found = Some(s.to_string());
-                }
-            }
-        }
-    }
-    found
+    // autorewritten
+    files
+        .iter()
+        .flatten()
+        .filter_map(|text| match crate::json::parse(text) {
+            Ok(Value::Obj(members)) => Some(members),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("thinInitVolume"))
+        .filter_map(|(_, label)| label.as_str().map(str::to_string))
+        .rfind(|label| !label.is_empty())
 }
 
 impl Opener<'_> {

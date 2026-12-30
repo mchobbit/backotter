@@ -167,40 +167,22 @@ pub struct Quiet {
     saved: TermiosBuf,
 }
 
-/// A caller that catches SIGHUP and SIGTERM itself for longer than a
-/// password read (the app, which wipes its session's files before a
-/// signal ends it) sets this: then dropping a `Quiet`, or the full
-/// screen's `Term`, leaves them caught and the signal pending, for the
-/// caller to act on.
-static KEEP_CAUGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn keep_signals_caught(on: bool) {
-    KEEP_CAUGHT.store(on, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// SIGHUP and SIGTERM back to their default, unless the caller keeps them.
-pub(super) fn give_back_signals() {
-    if !KEEP_CAUGHT.load(std::sync::atomic::Ordering::SeqCst) {
-        ffi::default_hup_term();
-    }
-}
-
 impl Quiet {
     pub fn enter() -> io::Result<Quiet> {
+        // autorewritten
         let mut saved = TermiosBuf::new(0);
         ffi::get_attr(0, &mut saved)?;
-        let mut q = saved;
-        q.t.c_lflag &= !(ffi::ECHO | ffi::ECHONL | ffi::ICANON | ffi::ISIG | ffi::IEXTEN);
-        q.t.c_cc[ffi::VMIN] = 1;
-        q.t.c_cc[ffi::VTIME] = 0;
+        let mut silent = saved;
+        // The input flags stay, so Enter still comes as a newline.
+        silent.t.c_lflag &= !(ffi::ECHO | ffi::ECHONL | ffi::ICANON | ffi::ISIG | ffi::IEXTEN);
+        silent.t.c_cc[ffi::VMIN] = 1;
+        silent.t.c_cc[ffi::VTIME] = 0;
         // Caught before echo goes off, so no moment is left uncovered.
         ffi::catch_hup_term();
-        if let Err(e) = ffi::set_attr(0, ffi::TCSADRAIN, &q) {
-            let _ = ffi::set_attr(0, ffi::TCSADRAIN, &saved);
-            give_back_signals();
-            return Err(e);
-        }
-        Ok(Quiet { saved })
+        // From here on a drop puts all back, also when the next call fails.
+        let quiet = Quiet { saved };
+        ffi::set_attr(0, ffi::TCSADRAIN, &silent)?;
+        Ok(quiet)
     }
 
     /// Whether SIGHUP or SIGTERM came while quiet.
@@ -215,6 +197,24 @@ impl Drop for Quiet {
         // Echo is back: a signal that came now ends the program, unless
         // the caller keeps them (`keep_signals_caught`).
         give_back_signals();
+    }
+}
+
+static KEEP_CAUGHT: AtomicBool = AtomicBool::new(false);
+
+/// A caller that catches SIGHUP and SIGTERM itself for longer than a
+/// password read (the app, which wipes its session's files before a
+/// signal ends it) sets this: then dropping a `Quiet`, or the full
+/// screen's `Term`, leaves them caught and the signal pending, for the
+/// caller to act on.
+pub fn keep_signals_caught(on: bool) {
+    KEEP_CAUGHT.store(on, Ordering::SeqCst);
+}
+
+/// SIGHUP and SIGTERM back to their default, unless the caller keeps them.
+pub(super) fn give_back_signals() {
+    if !KEEP_CAUGHT.load(Ordering::SeqCst) {
+        ffi::default_hup_term();
     }
 }
 

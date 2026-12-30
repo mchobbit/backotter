@@ -1045,340 +1045,112 @@ fn redacted_opts(o: &Options, r: &Redactor) -> Options {
     redacted
 }
 
+/// The report A asks for, made at NOW on SYS: what the last load run did and
+/// would do now, this system's dump, the logs and the files given, all redacted
+/// (unless A says not to) by one Redactor.
+///
+/// The Redactor needs every name before the first is replaced, so what is
+/// gathered is learned first and the text made last.  The order of the learning
+/// gives the pseudonyms their numbers: this system's dump, the run's layout, its
+/// arguments, its free text, the logs, the --stderr files, the --attach ones,
+/// the strings to strip.  The dumps come before any free text, so that what
+/// they hold keeps the pseudonyms it gets without it (`RustAudit1` H5-01).
 pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
-    let mut notes = Vec::new();
-    let mut parts: Vec<Part> = Vec::new();
+    // autorewritten
     let mut c = Collector::new();
-    let (vers, n) = versions(sys);
-    notes.extend(n);
-    parts.push(Part {
-        title: "versions".into(),
-        body: Body::Text(vers),
-    });
+    let (programs, mut notes) = versions(sys);
+    let mut parts = vec![text_part("versions", programs)];
 
-    // The last load run, its layout, plan and status.
-    let mut layout: Option<(String, Value, String)> = None;
-    let mut run_opts: Option<Options> = None;
-    // The run's free text, learned after the dumps so that what they hold
-    // keeps the pseudonyms it gets without it (RustAudit1 H5-01).
-    let mut run_text: Vec<String> = Vec::new();
     let run = last_run(sys, a);
-    let shown = run.as_ref().map_or_else(Vec::new, |r| shown_args(&r.args));
-    let known = run.as_ref().map_or_else(Known::default, |r| Known::of(&r.args));
-    match &run {
-        None => parts.push(Part {
-            title: "last bko-holt load run".into(),
-            body: Body::Text(format!("none recorded ({RUN_DIR}/{LAST_RUN} isn't there); give load's arguments after -- to report one\n")),
+    let shown = run
+        .as_ref()
+        .map_or_else(Vec::new, |run| shown_args(&run.args));
+    let known = run
+        .as_ref()
+        .map_or_else(Known::default, |run| Known::of(&run.args));
+    // The run's free text, for the Collector.
+    let mut said: Vec<String> = Vec::new();
+    let about_run = match &run {
+        None => format!(
+            "none recorded ({RUN_DIR}/{LAST_RUN} isn't there); give load's arguments after -- to report one\n"
+        ),
+        Some(run) => run_described(run, &shown, &known, &mut said),
+    };
+    parts.push(text_part("last bko-holt load run", about_run));
+    let real = match &run {
+        None => None,
+        Some(run) => run_to_make_again(sys, run, &shown, &mut said).unwrap_or_else(|why| {
+            notes.push(format!("{why}; its plan isn't in the report"));
+            None
         }),
-        Some(r) => {
-            let mut t = format!("from {}{}\n", r.source, r.time.as_ref().map(|t| format!(", {t}")).unwrap_or_default());
-            let command = shown.iter().map(|x| load::shell_quote(x)).collect::<Vec<_>>().join(" ");
-            t += &format!("command: bko-holt load {command}\n");
-            run_text.push(command);
-            if let Some(cwd) = &r.cwd {
-                t += &format!("in: {cwd}\n");
-                run_text.push(cwd.clone());
-            }
-            if let Some(n) = r.env_cap {
-                t += &format!("environment: {}={n}\n", load::archcap::ENV);
-            }
-            if let Some(e) = r.exit {
-                t += &format!("exit status: {e}\n");
-            }
-            if let Some(err) = r.stderr.as_ref().map(|err| known.hide(err)) {
-                t += &format!("---- its error output\n{}", if err.is_empty() { "(none)\n".to_string() } else { err.clone() });
-                run_text.push(err);
-            }
-            parts.push(Part { title: "last bko-holt load run".into(), body: Body::Text(t) });
-            match load::parse_args(&plan_args(&shown)) {
-                _ if is_refused(&r.args) => notes.push("load refuses that run's arguments; its plan isn't in the report".into()),
-                Ok(Parsed::Run(mut o)) => {
-                    // The report's plan and status read as text mode's,
-                    // whatever the run was.
-                    o.json = false;
-                    // The run's thread cap from its own environment, not
-                    // report-bug's (parse_args reads none).
-                    if !o.archiver_threads_given {
-                        o.archiver_threads = r.env_cap;
-                    }
-                    if !o.layout.starts_with('/') {
-                        if let Some(cwd) = &r.cwd {
-                            o.layout = format!("{}/{}", cwd.trim_end_matches('/'), o.layout);
-                        }
-                    }
-                    run_text.push(o.layout.clone());
-                    match read_any(sys, &o.layout) {
-                        Ok(text) => match crate::json::parse(&text) {
-                            Ok(v) => layout = Some((o.layout.clone(), v, text)),
-                            Err(e) => notes.push(format!("{}: not JSON ({}); its plan isn't in the report", o.layout, e.message)),
-                        },
-                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => notes.push(format!("{}: bigger than load reads ({} bytes); its plan isn't in the report", o.layout, crate::LAYOUT_MAX)),
-                        Err(_) => notes.push(format!("{}: can't read it; its plan isn't in the report", o.layout)),
-                    }
-                    run_opts = Some(o);
-                }
-                Ok(Parsed::Help) => {}
-                Err(e) => notes.push(format!("the load run's arguments don't parse ({e}); its plan isn't in the report")),
-            }
-        }
-    }
+    };
 
-    // This system's dump.
     let own = crate::dump(sys);
     match &own {
-        Ok(v) => c.learn(v),
+        Ok(dump) => c.learn(dump),
         Err(e) => {
             crate::sys::end_if_stopped(&format!("bko-holt report-bug: {e}"));
             notes.push(format!("bko-holt dump of this system failed: {e}"));
         }
     }
-    if let Some((_, v, _)) = &layout {
-        c.learn(v);
+    if let Some((_, layout)) = &real {
+        c.learn(layout);
     }
-    // The run's own arguments, whether load takes them or not.
-    for (i, a) in run.iter().flat_map(|r| r.args.iter().enumerate()) {
-        let next = run.as_ref().and_then(|r| r.args.get(i + 1));
-        if let Some((f, v)) = a.split_once('=').or(next.map(|v| (a.as_str(), v.as_str()))) {
-            learn_flag(&mut c, f, v);
-        }
+    if let Some(run) = &run {
+        learn_run_args(&mut c, &run.args);
     }
-    for t in &run_text {
-        c.learn_text(t);
+    for text in &said {
+        c.learn_text(text);
     }
 
-    // Logs.
-    let mut logs: Vec<(String, String)> = Vec::new();
-    let mut log_paths = vec![format!("{RUN_DIR}/log/load.log")];
-    for d in ["/var/log/bko-holt", "/system/var/log/bko-holt"] {
-        let mut names = sys.list(d);
-        names.sort();
-        log_paths.extend(names.into_iter().map(|n| format!("{d}/{n}")));
-    }
-    for p in log_paths {
-        if let Some(t) = sys.read(&p).map(|t| known.hide(&t)) {
-            let kept = learn_kept(&mut c, &t);
-            logs.push((p, kept));
+    let mut files = log_parts(sys, &known, &mut c);
+    for path in &a.stderr {
+        if let Some(text) = given_file("--stderr", path, &known, &mut notes) {
+            c.learn_text(path);
+            let kept = learn_kept(&mut c, &text);
+            files.push(text_part(format!("saved error output: {path}"), kept));
         }
     }
-    let mut saved: Vec<(String, String)> = Vec::new();
-    for p in &a.stderr {
-        match read_tail_lines(p) {
-            Ok(b) => {
-                let t = known.hide(&String::from_utf8_lossy(&b));
-                c.learn_text(p);
-                let kept = learn_kept(&mut c, &t);
-                saved.push((p.clone(), kept));
-            }
-            Err(e) => notes.push(format!("--stderr {p}: {e}")),
+    for path in &a.attach {
+        if let Some(text) = given_file("--attach", path, &known, &mut notes) {
+            c.learn_text(path);
+            learn_attachment(&mut c, &text);
+            let kept = tail(&text, LOG_LINES);
+            files.push(text_part(format!("attached: {path}"), kept));
         }
     }
-    let mut attached: Vec<(String, String)> = Vec::new();
-    for p in &a.attach {
-        match read_tail_lines(p) {
-            Ok(b) => {
-                let t = known.hide(&String::from_utf8_lossy(&b));
-                c.learn_text(p);
-                learn_attachment(&mut c, &t);
-                attached.push((p.clone(), tail(&t, LOG_LINES)));
-            }
-            Err(e) => notes.push(format!("--attach {p}: {e}")),
-        }
-    }
-    if a.no_redact && !a.strip_files.is_empty() {
-        notes.push("--strip-file is ignored with --no-redact: nothing is replaced".into());
-    }
-    for p in a.strip_files.iter().filter(|_| !a.no_redact) {
-        match crate::bytes::read_bounded(std::path::Path::new(p), STRIP_FILE_MAX) {
-            Ok(b) => {
-                let short = strip_lines(&String::from_utf8_lossy(&b))
-                    .iter()
-                    .filter(|l| !c.learn_strip(l))
-                    .count();
-                if short > 0 {
-                    notes.push(format!(
-                        "--strip-file {p}: {short} line(s) under {} characters left as they are",
-                        crate::redact::STRIP_MIN
-                    ));
-                }
-            }
-            // Never the file's text: only that it couldn't be read.
-            Err(e) => notes.push(format!("--strip-file {p}: {e}")),
-        }
-    }
-
     let r = if a.no_redact {
+        if !a.strip_files.is_empty() {
+            notes.push("--strip-file is ignored with --no-redact: nothing is replaced".into());
+        }
         Collector::new().seal()
     } else {
+        learn_strip_files(&mut c, &a.strip_files, &mut notes);
         c.seal()
     };
 
-    // The plan, made of the redacted layout: what a developer gets from the
-    // bundle's own layout.  The plan of the original, mapped through the
-    // pseudonyms, must be the same.  Its exit status is the original's, and
-    // so is the status: load compares the layout's identifiers with those on
-    // the disks here, where no pseudonym is.
-    if let (Some((path, v, text)), Some(o)) = (&layout, &run_opts) {
-        let red = r.value(v);
-        let red_text = red.pretty();
-        let mut ro = redacted_opts(o, &r);
-        // A disk without --map, load matched by WWID or serial, which the
-        // redacted layout's pseudonyms match nowhere: the original's pair as
-        // --map instead.  (Where this panics, the plan has too, and says why.)
-        let (mut pairs, known) = if a.no_redact {
-            (Vec::new(), false)
-        } else {
-            load::caught(|| load::disk_pairs(o, text, sys)).unwrap_or_default()
-        };
-        pairs.retain(|(src, _)| !o.maps.iter().any(|(m, _)| m == src));
-        for (src, _) in &mut pairs {
-            *src = r.text(src);
-        }
-        ro.maps.extend(pairs.iter().cloned());
-        let (code, out, err) = load::run_or_panicked(&ro, &red_text, sys);
-        let shown_args = plan_args(&shown);
-        let (code0, out0, err0) = if a.no_redact {
-            (code, out.clone(), err.clone())
-        } else {
-            load::run_or_panicked(o, text, sys)
-        };
-        let mut body = format!(
-            "bko-holt load {} -- exit {code0}\n",
-            shown_args
-                .iter()
-                .map(|x| load::shell_quote(x))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        if let Some(e) = run.as_ref().and_then(|r| r.exit).filter(|e| *e != u64::from(code0)) {
-            body += &format!(
-                "(the run itself ended with exit {e}; this is its plan made again now, with the disks as they are)\n"
-            );
-        }
-        if !pairs.is_empty() {
-            body += &format!(
-                "(the run matched disks by WWID or serial; for the redacted layout, add {})\n",
-                pairs
-                    .iter()
-                    .map(|(s, t)| format!("--map {s}={t}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-        }
-        if a.no_redact {
-            body += &(out + &err);
-        } else if code0 == code && r.unredact(&out) == out0 && r.unredact(&err) == err0 {
-            body +=
-                "(checked: the plan of the redacted layout is the original's, pseudonyms aside)\n";
-            body += &(out + &err);
-        } else if code0 == code
-            && sorted_lines(&r.unredact(&(out.clone() + &err)))
-                == sorted_lines(&(out0.clone() + &err0))
-        {
-            // load sorts datasets and mount points by name, and pseudonyms
-            // sort differently.
-            body += "(checked: the plan of the redacted layout runs the same commands, in another order because pseudonyms sort\ndifferently; this is the original's, redacted)\n";
-            body += &r.text_beside(&(out0 + &err0), &(out + &err));
-        } else if known {
-            // Nothing to ask the user to say: no redacted layout can have
-            // this plan.
-            body += "(the redacted layout's plan isn't the same: a target disk holds this layout's own partitions, from an earlier\nstage or from the source system, and load knows them only by the real identifiers; this is the original's)\n";
-            body += &r.text_beside(&(out0 + &err0), &(out + &err));
-        } else {
-            // The original's plan, redacted as text: what a developer
-            // reruns from the bundle won't match it exactly.
-            body += "(warning: the plan of the redacted layout differs from the original's beyond the pseudonyms; this is the original's)\n";
-            notes.push("the redacted layout's plan differs from the original's: please say so in the issue".into());
-            body += &r.text_beside(&(out0 + &err0), &(out + &err));
-        }
-        parts.push(Part {
-            title: format!("plan for that run, of {path}"),
-            body: Body::Text(body),
-        });
-        let status = |o: &Options, text: &str| {
-            let mut so = o.clone();
-            so.only = Some(load::Stage::Status);
-            so.through = None;
-            let (code, out, err) = load::run_or_panicked(&so, text, sys);
-            (code, out + &err)
-        };
-        let (code, mut said) = status(o, text);
-        if !a.no_redact {
-            said = r.text_beside(&said, &status(&ro, &red_text).1);
-        }
-        parts.push(Part {
-            title: "status of the target disks (--only status)".into(),
-            body: Body::Text(format!("exit {code}\n{said}")),
-        });
+    if let (Some(run), Some((real, layout))) = (&run, real) {
+        let redacted = RedactedRun::of(&real, &layout, &r, a.no_redact, sys);
+        let plan = plan_text(sys, run, &shown, &real, &redacted, &mut notes);
+        let status = status_text(sys, &real, &redacted);
+        let path = &real.opts.layout;
+        parts.push(text_part(format!("plan for that run, of {path}"), plan));
+        parts.push(text_part(
+            "status of the target disks (--only status)",
+            status,
+        ));
         parts.push(Part {
             title: format!("layout: {path} (the dump that run loaded)"),
-            body: Body::Json(v.clone()),
+            body: Body::Json(layout),
         });
     }
-    match own {
-        Ok(v) => parts.push(Part {
-            title: "dump of this system (bko-holt dump)".into(),
-            body: Body::Json(v),
-        }),
-        Err(e) => parts.push(Part {
-            title: "dump of this system (bko-holt dump)".into(),
-            body: Body::Text(format!("failed: {e}\n")),
-        }),
-    }
-    if logs.is_empty() {
-        parts.push(Part {
-            title: "logs".into(),
-            body: Body::Text(format!(
-                "none: no {RUN_DIR}/log/load.log or /var/log/bko-holt/\n"
-            )),
-        });
-    }
-    for (p, t) in logs {
-        parts.push(Part {
-            title: format!("log: {p}"),
-            body: Body::Text(t),
-        });
-    }
-    for (p, t) in saved {
-        parts.push(Part {
-            title: format!("saved error output: {p}"),
-            body: Body::Text(t),
-        });
-    }
-    for (p, t) in attached {
-        parts.push(Part {
-            title: format!("attached: {p}"),
-            body: Body::Text(t),
-        });
-    }
+    parts.push(Part {
+        title: "dump of this system (bko-holt dump)".into(),
+        body: own.map_or_else(|e| Body::Text(format!("failed: {e}\n")), Body::Json),
+    });
+    parts.extend(files);
 
-    let mut text = format!(
-        "BackOtter bug report, made by bko-holt report-bug {} at {now}\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    if a.no_redact {
-        text += &not_redacted_line();
-    } else {
-        text += "Redacted: identifiers are replaced by pseudonyms (host-1, label2, bc000000-0000-4000-8000-000000000003),\nthe same one everywhere in this file; the last section says what was and wasn't.\n";
-    }
-    text += "Sections start with \"==== \"; a JSON section is one document, for `bko-holt load` to plan (boot-area and\nESP images over 4 KiB are left out, as KEY_omitted with their size and CRC-32, so it won't write them).\n";
-    for p in &parts {
-        text += &format!("\n==== {}\n", r.text(&p.title));
-        match &p.body {
-            Body::Text(t) => {
-                let t = r.text(t);
-                text += &t;
-                if !t.ends_with('\n') {
-                    text.push('\n');
-                }
-            }
-            Body::Json(v) => text += &slim(&r.value(v)).pretty(),
-        }
-    }
-    let summary_file = r.summary(false);
-    if !a.no_redact {
-        text += &format!("\n==== redaction\n{summary_file}");
-    }
-    text += "\n==== end\n";
+    let text = report_text(&parts, &r, a.no_redact, now);
     let terminal = if a.no_redact {
         "Not redacted (--no-redact): don't post this file publicly.\n".to_string()
     } else {
@@ -1391,6 +1163,365 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         terminal,
         notes,
     }
+}
+
+fn text_part(title: impl Into<String>, text: String) -> Part {
+    Part {
+        title: title.into(),
+        body: Body::Text(text),
+    }
+}
+
+/// ARGS as words of a shell command line.
+fn shell_words(args: &[String]) -> String {
+    let words: Vec<String> = args.iter().map(|a| load::shell_quote(a)).collect();
+    words.join(" ")
+}
+
+/// What is known of RUN, its arguments as SHOWN and its error output without
+/// the KNOWN passwords.  SAID gets the free text in it.
+fn run_described(run: &Run, shown: &[String], known: &Known, said: &mut Vec<String>) -> String {
+    // autorewritten
+    let when = run.time.as_ref().map(|time| format!(", {time}"));
+    let command = shell_words(shown);
+    let mut t = format!("from {}{}\n", run.source, when.unwrap_or_default());
+    t += &format!("command: bko-holt load {command}\n");
+    said.push(command);
+    if let Some(cwd) = &run.cwd {
+        t += &format!("in: {cwd}\n");
+        said.push(cwd.clone());
+    }
+    if let Some(cap) = run.env_cap {
+        t += &format!("environment: {}={cap}\n", load::archcap::ENV);
+    }
+    if let Some(exit) = run.exit {
+        t += &format!("exit status: {exit}\n");
+    }
+    if let Some(stderr) = &run.stderr {
+        let stderr = known.hide(stderr);
+        t += "---- its error output\n";
+        t += if stderr.is_empty() {
+            "(none)\n"
+        } else {
+            stderr.as_str()
+        };
+        said.push(stderr);
+    }
+    t
+}
+
+/// A load run to make here: its options, and the layout's text.
+struct RunHere {
+    opts: Options,
+    text: String,
+}
+
+impl RunHere {
+    /// Its exit status, standard output and error output.
+    fn plan(&self, sys: &Sys) -> (u8, String, String) {
+        load::run_or_panicked(&self.opts, &self.text, sys)
+    }
+
+    /// The exit status and all the output of `--only status` for it.
+    fn status(&self, sys: &Sys) -> (u8, String) {
+        let mut opts = self.opts.clone();
+        opts.only = Some(load::Stage::Status);
+        opts.through = None;
+        let (code, out, err) = load::run_or_panicked(&opts, &self.text, sys);
+        (code, out + &err)
+    }
+}
+
+/// RUN, its arguments as SHOWN, to plan again here, and its layout.  None for
+/// a run that asked for load's help.  SAID gets the layout's path.
+///
+/// # Errors
+///
+/// Why it can't be planned again.
+fn run_to_make_again(
+    sys: &Sys,
+    run: &Run,
+    shown: &[String],
+    said: &mut Vec<String>,
+) -> Result<Option<(RunHere, Value)>, String> {
+    // autorewritten
+    if is_refused(&run.args) {
+        return Err("load refuses that run's arguments".into());
+    }
+    let mut opts = match load::parse_args(&plan_args(shown)) {
+        Ok(Parsed::Run(opts)) => opts,
+        Ok(Parsed::Help) => return Ok(None),
+        Err(e) => return Err(format!("the load run's arguments don't parse ({e})")),
+    };
+    // The report's plan and status read as text mode's, whatever the run was.
+    opts.json = false;
+    // The run's thread cap from its own environment, not report-bug's
+    // (parse_args reads none).
+    if !opts.archiver_threads_given {
+        opts.archiver_threads = run.env_cap;
+    }
+    if !opts.layout.starts_with('/')
+        && let Some(cwd) = &run.cwd
+    {
+        opts.layout = format!("{}/{}", cwd.trim_end_matches('/'), opts.layout);
+    }
+    let path = &opts.layout;
+    said.push(path.clone());
+    let text = read_any(sys, path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => format!(
+            "{path}: bigger than load reads ({} bytes)",
+            crate::LAYOUT_MAX
+        ),
+        _ => format!("{path}: can't read it"),
+    })?;
+    let layout =
+        crate::json::parse(&text).map_err(|e| format!("{path}: not JSON ({})", e.message))?;
+    Ok(Some((RunHere { opts, text }, layout)))
+}
+
+/// Learns a run's own ARGS, whether load takes them or not: each
+/// `FLAG=VALUE`, and each other argument as the flag of the one after it.
+fn learn_run_args(c: &mut Collector, args: &[String]) {
+    for (i, arg) in args.iter().enumerate() {
+        let next = args.get(i + 1).map(|next| (arg.as_str(), next.as_str()));
+        if let Some((flag, value)) = arg.split_once('=').or(next) {
+            learn_flag(c, flag, value);
+        }
+    }
+}
+
+/// A section for each of bko-holt's logs, its names learned, or one that says
+/// there are none: load's own in `RUN_DIR`, then those that load left on this
+/// system when it restored it (Haiku's under /system).
+fn log_parts(sys: &Sys, known: &Known, c: &mut Collector) -> Vec<Part> {
+    // autorewritten
+    let mut paths = vec![format!("{RUN_DIR}/log/load.log")];
+    for dir in ["/var/log/bko-holt", "/system/var/log/bko-holt"] {
+        let mut names = sys.list(dir);
+        names.sort();
+        paths.extend(names.iter().map(|name| format!("{dir}/{name}")));
+    }
+    let mut logs = Vec::new();
+    for path in paths {
+        if let Some(text) = sys.read(&path) {
+            let kept = learn_kept(c, &known.hide(&text));
+            logs.push(text_part(format!("log: {path}"), kept));
+        }
+    }
+    if logs.is_empty() {
+        let none = format!("none: no {RUN_DIR}/log/load.log or /var/log/bko-holt/\n");
+        logs.push(text_part("logs", none));
+    }
+    logs
+}
+
+/// The end of the file at PATH, given with FLAG, without the KNOWN passwords;
+/// None, and a note, when it can't be read.
+fn given_file(flag: &str, path: &str, known: &Known, notes: &mut Vec<String>) -> Option<String> {
+    match read_tail_lines(path) {
+        Ok(bytes) => Some(known.hide(&String::from_utf8_lossy(&bytes))),
+        Err(e) => {
+            notes.push(format!("{flag} {path}: {e}"));
+            None
+        }
+    }
+}
+
+/// Learns the strings to strip in the files at PATHS.  A note never has the
+/// file's text: only how many strings are left, or why it couldn't be read.
+fn learn_strip_files(c: &mut Collector, paths: &[String], notes: &mut Vec<String>) {
+    // autorewritten
+    for path in paths {
+        let bytes = match crate::bytes::read_bounded(std::path::Path::new(path), STRIP_FILE_MAX) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                notes.push(format!("--strip-file {path}: {e}"));
+                continue;
+            }
+        };
+        let mut short = 0;
+        for string in strip_lines(&String::from_utf8_lossy(&bytes)) {
+            if !c.learn_strip(&string) {
+                short += 1;
+            }
+        }
+        if short > 0 {
+            notes.push(format!(
+                "--strip-file {path}: {short} line(s) under {} characters left as they are",
+                crate::redact::STRIP_MIN
+            ));
+        }
+    }
+}
+
+/// The run on the layout as R redacts it: what a developer can make of the
+/// report.
+struct RedactedRun<'a> {
+    run: RunHere,
+    r: &'a Redactor,
+    /// R replaces no name, only passwords: RUN's plan is given as the
+    /// original's.
+    no_redact: bool,
+    /// The disk pairs load found by WWID or serial, which it can't by the
+    /// redacted layout's pseudonyms: given to RUN as --map instead.
+    matched: Vec<(String, String)>,
+    /// A target disk holds what load knows by the real identifiers only.
+    by_identifiers: bool,
+}
+
+impl<'a> RedactedRun<'a> {
+    /// REAL, whose layout is LAYOUT, on SYS.
+    fn of(real: &RunHere, layout: &Value, r: &'a Redactor, no_redact: bool, sys: &Sys) -> Self {
+        // autorewritten
+        let (mut matched, by_identifiers) = if no_redact {
+            (Vec::new(), false)
+        } else {
+            // (Where this panics, the plan has too, and says why.)
+            load::caught(|| load::disk_pairs(&real.opts, &real.text, sys)).unwrap_or_default()
+        };
+        matched.retain(|(source, _)| !real.opts.maps.iter().any(|(mapped, _)| mapped == source));
+        for (source, _) in &mut matched {
+            *source = r.text(source);
+        }
+        let mut opts = redacted_opts(&real.opts, r);
+        opts.maps.extend(matched.iter().cloned());
+        let text = r.value(layout).pretty();
+        Self {
+            run: RunHere { opts, text },
+            r,
+            no_redact,
+            matched,
+            by_identifiers,
+        }
+    }
+}
+
+/// The plan of RUN, its arguments as SHOWN, made again now, of the REDACTED
+/// layout or REAL's (`compared_plan`).  The exit status is REAL's always: load
+/// compares the layout's identifiers with those on the disks here, where no
+/// pseudonym is.
+fn plan_text(
+    sys: &Sys,
+    run: &Run,
+    shown: &[String],
+    real: &RunHere,
+    redacted: &RedactedRun<'_>,
+    notes: &mut Vec<String>,
+) -> String {
+    // autorewritten
+    let of_redacted = redacted.run.plan(sys);
+    let (code, plan) = if redacted.no_redact {
+        let (code, out, err) = of_redacted;
+        (code, out + &err)
+    } else {
+        let of_real = real.plan(sys);
+        let code = of_real.0;
+        (code, compared_plan(redacted, of_redacted, of_real, notes))
+    };
+    let command = shell_words(&plan_args(shown));
+    let mut t = format!("bko-holt load {command} -- exit {code}\n");
+    if let Some(exit) = run.exit.filter(|&exit| exit != u64::from(code)) {
+        t += &format!(
+            "(the run itself ended with exit {exit}; this is its plan made again now, with the disks as they are)\n"
+        );
+    }
+    if !redacted.matched.is_empty() {
+        let pairs = redacted.matched.iter();
+        let maps: Vec<String> = pairs
+            .map(|(source, target)| format!("--map {source}={target}"))
+            .collect();
+        t += &format!(
+            "(the run matched disks by WWID or serial; for the redacted layout, add {})\n",
+            maps.join(" ")
+        );
+    }
+    t + &plan
+}
+
+/// The plan to show, after a line that says which it is, of the two that load
+/// made (exit status, standard output, error output): `OF_REDACTED`, the
+/// REDACTED layout's, which is what a developer gets from the report's own
+/// layout.  `OF_REAL`, the original's, mapped through the pseudonyms, must be
+/// the same; where it isn't, it is the one given, redacted as text.
+fn compared_plan(
+    redacted: &RedactedRun<'_>,
+    of_redacted: (u8, String, String),
+    of_real: (u8, String, String),
+    notes: &mut Vec<String>,
+) -> String {
+    // autorewritten
+    let r = redacted.r;
+    let (red_code, red_out, red_err) = of_redacted;
+    let (code, out, err) = of_real;
+    let same = code == red_code && r.unredact(&red_out) == out && r.unredact(&red_err) == err;
+    let (red_said, said) = (red_out + &red_err, out + &err);
+    if same {
+        return format!(
+            "(checked: the plan of the redacted layout is the original's, pseudonyms aside)\n{red_said}"
+        );
+    }
+    let which = if code == red_code && sorted_lines(&r.unredact(&red_said)) == sorted_lines(&said) {
+        // load sorts datasets and mount points by name, and pseudonyms sort
+        // differently.
+        "(checked: the plan of the redacted layout runs the same commands, in another order because pseudonyms sort\ndifferently; this is the original's, redacted)\n"
+    } else if redacted.by_identifiers {
+        // Nothing to ask the user to say: no redacted layout can have this
+        // plan.
+        "(the redacted layout's plan isn't the same: a target disk holds this layout's own partitions, from an earlier\nstage or from the source system, and load knows them only by the real identifiers; this is the original's)\n"
+    } else {
+        // What a developer reruns from the report won't match it exactly.
+        notes.push(
+            "the redacted layout's plan differs from the original's: please say so in the issue"
+                .into(),
+        );
+        "(warning: the plan of the redacted layout differs from the original's beyond the pseudonyms; this is the original's)\n"
+    };
+    format!("{which}{}", r.text_beside(&said, &red_said))
+}
+
+/// The status of the target disks: REAL's, for the reason `plan_text`'s exit
+/// status is.  The REDACTED layout's only tells load's own words from the
+/// names in it (`Redactor::text_beside`).
+fn status_text(sys: &Sys, real: &RunHere, redacted: &RedactedRun<'_>) -> String {
+    let (code, mut said) = real.status(sys);
+    if !redacted.no_redact {
+        let (_, red_said) = redacted.run.status(sys);
+        said = redacted.r.text_beside(&said, &red_said);
+    }
+    format!("exit {code}\n{said}")
+}
+
+/// The report's file: its head, PARTS as R redacts them, and, unless
+/// `NO_REDACT`, what was redacted (never the originals).
+fn report_text(parts: &[Part], r: &Redactor, no_redact: bool, now: &str) -> String {
+    // autorewritten
+    let mut text = format!(
+        "BackOtter bug report, made by bko-holt report-bug {} at {now}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if no_redact {
+        text += &not_redacted_line();
+    } else {
+        text += "Redacted: identifiers are replaced by pseudonyms (host-1, label2, bc000000-0000-4000-8000-000000000003),\nthe same one everywhere in this file; the last section says what was and wasn't.\n";
+    }
+    text += "Sections start with \"==== \"; a JSON section is one document, for `bko-holt load` to plan (boot-area and\nESP images over 4 KiB are left out, as KEY_omitted with their size and CRC-32, so it won't write them).\n";
+    for part in parts {
+        text += &format!("\n==== {}\n", r.text(&part.title));
+        match &part.body {
+            Body::Text(body) => {
+                let body = r.text(body);
+                text += &body;
+                if !body.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            Body::Json(v) => text += &slim(&r.value(v)).pretty(),
+        }
+    }
+    if !no_redact {
+        text += &format!("\n==== redaction\n{}", r.summary(false));
+    }
+    text + "\n==== end\n"
 }
 
 /// What kind of failure check_plan found, for a caller to act on without

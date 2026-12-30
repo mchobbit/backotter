@@ -84,19 +84,16 @@ fn label64_part(line: &str, block: u64) -> Option<L64Part> {
 /// Every whole disk, in kern.disks' order: but CD drives, vnode and memory
 /// disks, and any diskinfo can't size.  Shared by dump and load's scan.
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
+    // autorewritten
     super::sysctl_disks(sys, "kern.disks")
         .split_whitespace()
-        .filter(|n| {
-            !["cd", "acd", "vn", "md"]
-                .iter()
-                .any(|p| n.starts_with(p) && n[p.len()..].chars().all(|c| c.is_ascii_digit()))
-        })
-        .filter_map(|n| {
-            let args = [&*format!("/dev/{n}")];
-            let (sector, size) = parse_diskinfo(&super::diskinfo(sys, &args, n)?)?;
+        .filter(|name| is_whole_disk(name))
+        .filter_map(|name| {
+            let path = format!("/dev/{name}");
+            let (sector, size) = parse_diskinfo(&super::diskinfo(sys, &[&path], name)?)?;
             Some(RawDisk {
-                name: n.to_string(),
-                path: format!("/dev/{n}"),
+                name: name.to_string(),
+                path,
                 size,
                 sector,
                 model: None,
@@ -106,11 +103,19 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
         .collect()
 }
 
-/// The partition a spec names: /dev/vbd0s1a, vbd0s1d@ROOT (a HAMMER2 PFS).
+/// Whether kern.disks' NAME is a real disk's, by its driver: not a CD
+/// drive's (cd0, acd0), a vnode disk's (vn0) or a memory disk's (md0).
+fn is_whole_disk(name: &str) -> bool {
+    let driver = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    !["cd", "acd", "vn", "md"].contains(&driver)
+}
+
+/// Which of NAMES (disks, slices and partitions) a SPEC names: /dev/vbd0s1a,
+/// vbd0s1d@ROOT (a HAMMER2 PFS).
 fn resolve(spec: &str, names: &[String]) -> Option<String> {
-    let s = spec.strip_prefix("/dev/").unwrap_or(spec);
-    let s = s.split('@').next()?;
-    names.iter().any(|n| n == s).then(|| s.to_string())
+    let node = spec.strip_prefix("/dev/").unwrap_or(spec);
+    let device = node.split_once('@').map_or(node, |(device, _pfs)| device);
+    names.iter().find(|name| *name == device).cloned()
 }
 
 pub fn report(

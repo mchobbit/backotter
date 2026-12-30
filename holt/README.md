@@ -567,8 +567,14 @@ hand, then `--only boot`.
   groups and projects and its `allow` (what `zfs allow` lets others do),
   which `zfs get all` doesn't list, by number, and one that isn't mounted
   its `objects`, how many files and directories it holds
-  (`src/report/zfs_rules.rs`); on Linux and illumos they aren't recorded
-  (docs/audit-ledger.md, r2fields-3).
+  (`src/report/zfs_rules.rs`).  `dump` warns and names the datasets it couldn't
+  ask: one whose key isn't loaded, and one on which `zfs` failed.  On Linux and illumos the quotas and `allow`
+  aren't recorded and don't come back: set them by hand after a restore.  On
+  Linux `dump` warns where there are any, and names what it couldn't check: a
+  dataset whose key isn't loaded, one on which `zfs` failed, and what isn't
+  answered after 20 seconds in all.  On illumos nothing says so.
+  A pool's own dataset has `usedbysnapshots`, what its snapshots hold, where
+  that is anything.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,
@@ -804,7 +810,7 @@ hand, then `--only boot`.
   dataset of 256 KiB or less, a clone with next to nothing of its own (a note
   names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty
   (no files, 1 MiB at most; if its snapshots hold more than that, a note says
-  about how much),
+  about how much, though not of a pool's own dataset in an older dump),
   and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
@@ -1073,15 +1079,54 @@ On FreeBSD and MidnightBSD, `load` writes the restored system's `zpool.cache`
 anew, as a start needs it for a pool that `/` isn't on.  FreeBSD can delete that
 file on a UFS and report no error, so ZFS writes it in the rescue system first,
 `load` checks that it names each new pool, and then copies it.  If it isn't right
-`load` tries once more, and then fails (exit 1) and says what to do.  If there is
+`load` tries once more, and then fails (exit 1) and says what to do: run the
+step again, or start the restored system and import the pool there.  Without the
+file, that system stops at its start (single-user mode) if a line of fstab needs
+the pool, and otherwise starts without the pool's files.  If there is
 no such file that it can write, though the source had one (it isn't in the
 backup, or it is a link, or its folder leads outside the restored system), `load`
-warns.  If the file has a flag that stops a write (`schg`, `uchg`, `sappnd` or
-`uappnd`; `ls -lo` shows it), `load` clears it, writes the file, and sets it
-again, also when the write failed.  If the power goes in that moment, the file
-loses the flag: running `load` again writes the file but can't know the flag, as
-the dump doesn't have it.  Then set it by hand on the restored system, for
-instance `chflags schg /etc/zfs/zpool.cache`.
+warns.
+
+On FreeBSD and MidnightBSD, `load` refuses (exit 4, `securelevel`) before it changes
+anything if the rescue system's `kern.securelevel` is above 0; a plan says it too.
+The kernel then loads no modules (GELI's, for instance) and clears no `schg`,
+`sappnd` or `sunlnk` flag, so the restore could stop with the disks erased.  Start
+a rescue system that doesn't raise the level, and run `load` again.  This holds for
+every layout, also one that might not need any of that.  A run of later stages only
+(`mount`, `restore`, `boot`, `close`) isn't refused.  If the level is raised during
+the restore and a step can't clear a flag, the step says how to go on: start a
+rescue system that doesn't raise it, and go on from `--only open`; or, where a key
+file unlocks a disk, volume or dataset, run the whole `load` again, as its temporary
+key was only in memory (unless you gave that key with `--key-file`).
+
+A file or folder of the source can have a flag that stops a write or a deletion
+(`schg`, `uchg`, `sappnd` or `uappnd`), or a deletion alone (`sunlnk` or
+`uunlnk`); `ls -lo` shows it.  On FreeBSD and MidnightBSD `load` clears it for a
+moment where it must, and sets it again, also when the write failed or you press
+Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
+`/boot/*.eli`) and their folder, and on the top folder of a UFS that had no
+`.snap`.  If it can't set a flag again, a warning names the file and gives the
+command for the restored system.  If the power goes or the step is killed while
+a flag is cleared, the flag is lost: running `load` again can't know it, as the
+dump doesn't have it.  Then set it by hand on the restored system, for instance
+`chflags schg /etc/zfs/zpool.cache`.  Four things differ:
+
+- A GELI backup is named after its provider.  If the new provider has another
+  name, `load` deletes the old backup, flags and all; the new one has none, and a
+  warning gives the command.  If the old one can't be deleted, a warning says so.
+- A link that leads out of the restored system while `load` runs is left as it is,
+  and a warning says so: an absolute link does, as it leads into the rescue
+  system then.  That holds for a GELI backup, and on the way to `/var/backups`,
+  `/boot`, a `.snap` or a `zpool.cache`.  Such a link that stays in the restored
+  system is followed.  A `.snap` or `zpool.cache` that is a link itself is always
+  left as it is.
+- `newfs` makes a `.snap` in the top folder of each UFS, and `load` removes it
+  where the dump says that the source had none.  One with something in it (made on
+  the source between the dump and the backup) stays as the backup has it, and a
+  warning says so.
+- `load` clears no flag for the copy of its own log in `/var/log/bko-holt`.  If a
+  flag or anything else stops that copy, `load` warns and goes on.  What is there
+  then can be from an earlier restore, or a part of this one's.
 
 On FreeBSD and MidnightBSD, a backup of the running system has the ZFS
 datasets that are mounted, and `load` mounts each where the source had it:

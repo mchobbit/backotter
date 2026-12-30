@@ -12,18 +12,27 @@ use std::time::{Duration, Instant};
 /// dataset, 5 to 20 ms each.
 const LIMIT: Duration = Duration::from_secs(120);
 
+/// The same on Linux (`warn_not_kept`), where it is for a warning alone.  The README says it.
+const SHORT: Duration = Duration::from_secs(20);
+
+/// How many datasets a warning names.
+const NAMED: usize = 10;
+
 /// The quotas in `zfs userspace -Hpn -t all -o type,name,quota,objquota,objused`
 /// (users and groups, by number) or `zfs projectspace -Hp -o` the same
 /// (projects): each as {"type": "user", "id": 1500, "bytes": 524288000,
 /// "objects": 5}, and a Windows user's or group's with `sid` for `id`.  Also
 /// how many files and directories the users own between them, where ZFS
-/// counts them (not on a pool without `userobj_accounting`).
+/// counts them (not on a pool without `userobj_accounting`).  Lines of type, name and
+/// quota alone do too: ZFS before 0.7 has no more fields.
 fn space(out: &str) -> (Vec<Value>, Option<u64>) {
     let (mut quotas, mut objects) = (Vec::new(), None);
     for l in out.lines() {
         let f: Vec<&str> = l.split('\t').collect();
-        let [ty, name, bytes, objs, used] = f[..] else {
-            continue;
+        let (ty, name, bytes, objs, used) = match f[..] {
+            [ty, name, bytes, objs, used] => (ty, name, bytes, objs, used),
+            [ty, name, bytes] => (ty, name, bytes, "-", "-"),
+            _ => continue,
         };
         let (kind, sid) = match ty {
             "POSIX User" => ("user", false),
@@ -131,46 +140,132 @@ fn number(sys: &Sys, ty: &str, name: &str) -> Option<u64> {
     own.or_else(|| of(&sys.run("getent", &[db, name])?))
 }
 
-/// Gives each file system in ZFS (`zfs_section`'s) its `quotas` and `allow`,
-/// where it has any, and one that isn't mounted its `objects`: how many files
-/// and directories it holds, its own top directory and one of ZFS's own
-/// among them.
-pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
+/// Why `ask` has no answer on a dataset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Why {
+    /// Its key isn't loaded, so ZFS can't say what quotas it has.
+    Locked,
+    /// `zfs` failed, or gave no answer in the time that any command has.
+    Failed,
+    /// LIMIT was over.
+    Late,
+}
+
+/// The datasets that `ask` has no answer on, in its list's order: on quotas (file systems
+/// alone have those), and on what `zfs allow` permits.
+#[derive(Default)]
+struct Unsaid {
+    quotas: Vec<(String, Why)>,
+    allow: Vec<(String, Why)>,
+}
+
+/// What `zfs` said to a question of `ask`.
+enum Said {
+    This(String),
+    /// This ZFS knows no such command or property (its usage: exit status 2), or no such
+    /// field.  For that the status is 255 in every ZFS, as it is for a key that isn't
+    /// loaded and for an I/O error, so its words tell (0.6.5 to 2.4, tried on 2.3 and 2.4).
+    Unknown,
+    Failed,
+    /// LIMIT was over before it, or while it ran.
+    Late,
+    /// A test's runner that hasn't been told.
+    Untold,
+}
+
+/// Gives each file system in LIST (`zfs_section`'s `tools.datasets`) its `quotas`,
+/// `default_quotas` and `allow`, where it has any, and one that isn't mounted its
+/// `objects`: how many files and directories it holds, its own top directory and one of
+/// ZFS's own among them.  No command runs past LIMIT, which is for all of them.
+fn ask(sys: &Sys, list: &mut [Value], limit: Duration) -> Unsaid {
     let began = Instant::now();
-    let Some(list) = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut) else {
-        return;
+    let zfs = |args: &[&str]| {
+        let left = limit.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return Said::Late;
+        }
+        match sys.run_code_within("zfs", args, left) {
+            Ok((out, _, 0)) => Said::This(out),
+            Ok((_, _, 2)) => Said::Unknown,
+            Ok((_, err, _)) if err.contains("invalid type '") => Said::Unknown,
+            Err(false) => Said::Untold,
+            Err(true) if began.elapsed() >= limit => Said::Late,
+            _ => Said::Failed,
+        }
     };
-    let names: Vec<String> = list.iter().filter_map(|d| d.get_str("name")).map(str::to_string).collect();
-    let (mut locked, mut late) = (Vec::new(), false);
+    let names: Vec<String> = list.iter().map(|d| d.get_str("name").unwrap_or_default().to_string()).collect();
+    let fs: Vec<bool> = list.iter().map(|d| d.get_str("type") == Some("filesystem")).collect();
+    let (mut quotas_of, mut allow_of) = (vec![None; names.len()], vec![None; names.len()]);
     let mut of: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for d in list.iter_mut() {
-        let Some(name) = d.get_str("name").map(str::to_string) else {
-            continue;
-        };
-        if began.elapsed() >= LIMIT {
-            late = true;
-            break;
+    // ZFS 2.4's quotas for whoever has none of their own.  First, as one question asks
+    // it of all.
+    const DEFAULTS: &str = "defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
+    let defaults = match zfs(&["get", "-H", "-p", "-t", "filesystem", "-o", "name,property,value", DEFAULTS]) {
+        Said::This(out) => out,
+        Said::Failed | Said::Late => {
+            quotas_of.fill(Some(Why::Failed));
+            String::new()
         }
-        // `zfs allow` prints the datasets above with one, so those with none
-        // below say it of all.
-        if !names.iter().any(|n| n.strip_prefix(&name).is_some_and(|r| r.starts_with('/'))) {
-            if let Some(out) = sys.run("zfs", &["allow", &name]) {
-                of.extend(rules(&out));
-            }
+        Said::Unknown | Said::Untold => String::new(),
+    };
+    // `zfs allow` prints the datasets above with one, so those with none below say it of
+    // all; and where one of these doesn't, those above it aren't known either, unless
+    // another says it.
+    let below = |n: &str, top: &str| n.strip_prefix(top).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    let last: Vec<bool> = names.iter().map(|t| names.iter().filter(|n| below(n, t)).count() == 1).collect();
+    let mut allowed = vec![None; names.len()];
+    // The first dataset that LIMIT leaves out: of the quotas, and of the permissions.
+    let mut late = None;
+    for (at, d) in list.iter_mut().enumerate() {
+        let name = &names[at];
+        if last[at] {
+            allowed[at] = match zfs(&["allow", name]) {
+                Said::This(out) => {
+                    of.extend(rules(&out));
+                    None
+                }
+                Said::Late => {
+                    late = Some((at, at));
+                    break;
+                }
+                Said::Failed => Some(Why::Failed),
+                Said::Unknown | Said::Untold => None,
+            };
         }
-        if d.get_str("type") != Some("filesystem") {
+        if !fs[at] {
             continue;
         }
         const FIELDS: &str = "type,name,quota,objquota,objused";
-        let Some(out) = sys.run("zfs", &["userspace", "-H", "-p", "-n", "-t", "all", "-o", FIELDS, &name]) else {
-            if d.get_str("keystatus") == Some("unavailable") {
-                locked.push(name);
+        let user = |fields: &str| zfs(&["userspace", "-H", "-p", "-n", "-t", "all", "-o", fields, name]);
+        let mut said = user(FIELDS);
+        // (Only then: after a failure that has gone, the answer would lack the quotas on
+        // the number of files, and nothing would say so.)
+        if matches!(said, Said::Unknown) {
+            said = user("type,name,quota");
+        }
+        let out = match said {
+            Said::This(out) => out,
+            Said::Late => {
+                late = Some((at, at + 1));
+                break;
             }
-            continue;
+            _ if d.get_str("keystatus") == Some("unavailable") => {
+                quotas_of[at] = Some(Why::Locked);
+                continue;
+            }
+            Said::Failed | Said::Unknown => {
+                quotas_of[at] = Some(Why::Failed);
+                continue;
+            }
+            Said::Untold => continue,
         };
         let (mut quotas, objects) = space(&out);
-        if let Some(out) = sys.run("zfs", &["projectspace", "-H", "-p", "-o", FIELDS, &name]) {
-            quotas.extend(space(&out).0);
+        // (ZFS before 0.8 has no projects.)
+        match zfs(&["projectspace", "-H", "-p", "-o", FIELDS, name]) {
+            Said::This(out) => quotas.extend(space(&out).0),
+            Said::Late => late = Some((at, at + 1)),
+            Said::Failed => quotas_of[at] = Some(Why::Failed),
+            Said::Unknown | Said::Untold => {}
         }
         let idle = d.get_str("mounted") == Some("no");
         if let Value::Obj(d) = d {
@@ -181,12 +276,21 @@ pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
                 d.push(("objects".into(), n.into()));
             }
         }
+        if late.is_some() {
+            break;
+        }
     }
-    // ZFS 2.4's quotas for whoever has none of their own (an older one knows
-    // no such property, and answers nothing).
-    const DEFAULTS: &str = "defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
-    let defaults = sys.run("zfs", &["get", "-H", "-p", "-t", "filesystem", "-o", "name,property,value", DEFAULTS]);
-    for l in defaults.unwrap_or_default().lines() {
+    if let Some((quotas, allow)) = late {
+        quotas_of[quotas..].fill(Some(Why::Late));
+        allowed[allow..].fill(Some(Why::Late));
+    }
+    for (why, top) in allow_of.iter_mut().zip(&names) {
+        let all = || names.iter().zip(&last).zip(&allowed).filter(|((n, last), _)| **last && below(n, top)).map(|(_, why)| *why);
+        if all().all(|why| why.is_some()) {
+            *why = all().flatten().last();
+        }
+    }
+    for l in defaults.lines() {
         let f: Vec<&str> = l.split('\t').collect();
         let [name, prop, value] = f[..] else { continue };
         let Some(n) = value.parse::<u64>().ok().filter(|n| *n > 0) else { continue };
@@ -199,12 +303,60 @@ pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
             }
         }
     }
+    for d in list {
+        let rules = d.get_str("name").and_then(|n| of.remove(n));
+        if let (Some(rules), Value::Obj(d)) = (rules, d) {
+            d.push(("allow".into(), rules.into()));
+        }
+    }
+    let only = |why: Vec<Option<Why>>, of: &dyn Fn(usize) -> bool| {
+        let all = names.iter().cloned().zip(why).enumerate();
+        all.filter(|(i, _)| of(*i)).filter_map(|(_, (n, why))| Some((n, why?))).collect()
+    };
+    Unsaid { quotas: only(quotas_of, &|i| fs[i]), allow: only(allow_of, &|_| true) }
+}
+
+/// At most `NAMED` of ALL, for a warning.
+fn some(all: &[&str]) -> String {
+    let more = all.len().saturating_sub(NAMED);
+    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+    format!("{}{more}", all[..all.len().min(NAMED)].join(", "))
+}
+
+/// A warning on the datasets that `ask` couldn't say for WHY, in words REASON: which of the
+/// two it is, or both.
+fn warn_unsaid(sys: &Sys, un: &Unsaid, why: Why, reason: &str) {
+    let of = |all: &[(String, Why)]| -> Vec<String> { all.iter().filter(|(_, w)| *w == why).map(|(n, _)| n.clone()).collect() };
+    let (quotas, allow) = (of(&un.quotas), of(&un.allow));
+    let pick = |all: &[String], other: &[String], both: bool| -> Vec<String> { all.iter().filter(|n| other.contains(n) == both).cloned().collect() };
+    for (names, what) in [
+        (pick(&allow, &quotas, true), "quotas for users, groups and projects, or for permissions (`zfs allow`)"),
+        (pick(&quotas, &allow, false), "quotas for users, groups and projects"),
+        (pick(&allow, &quotas, false), "permissions (`zfs allow`)"),
+    ] {
+        if !names.is_empty() {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            sys.warn(format!(
+                "ZFS: the dump couldn't check these for {what}, as {reason}: {}. A restore doesn't bring those back: look for them yourself, and set them by hand after a restore",
+                some(&names)
+            ));
+        }
+    }
+}
+
+const FAILED: &str = "`zfs` failed or gave no answer";
+
+/// `ask` of the datasets in ZFS (`zfs_section`'s), for load, which sets it all again.
+pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
+    let Some(list) = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let count = list.len();
+    let un = ask(sys, list, LIMIT);
+    let locked: Vec<&str> = un.quotas.iter().filter(|(_, why)| *why == Why::Locked).map(|(n, _)| n.as_str()).collect();
     let mut unknown = Vec::new();
     for d in list {
-        let Some(mut rules) = d.get_str("name").and_then(|n| of.remove(n)) else {
-            continue;
-        };
-        for r in &mut rules {
+        for r in d.at_mut(&["allow"]).and_then(Value::as_array_mut).into_iter().flatten() {
             let Some((ty, name)) = r.get_str("type").zip(r.get_str("name")) else {
                 continue;
             };
@@ -214,19 +366,55 @@ pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
                 _ => {}
             }
         }
-        if let Value::Obj(d) = d {
-            d.push(("allow".into(), rules.into()));
-        }
     }
-    if late {
-        sys.warn(format!("ZFS: the quotas for users, groups and projects and what `zfs allow` permits aren't all recorded: the {} datasets took more than {} minutes to ask; set the missing ones by hand after a restore", names.len(), LIMIT.as_secs() / 60));
+    if un.quotas.iter().chain(&un.allow).any(|(_, why)| *why == Why::Late) {
+        sys.warn(format!("ZFS: the quotas for users, groups and projects and what `zfs allow` permits aren't all recorded: the {count} datasets took more than {} minutes to ask; set the missing ones by hand after a restore", LIMIT.as_secs() / 60));
     }
     if !locked.is_empty() {
         sys.warn(format!("ZFS: any quotas for users, groups and projects aren't recorded for {}, whose key isn't loaded: `zfs load-key` and dump again to have them", locked.join(", ")));
     }
+    warn_unsaid(sys, &un, Why::Failed, FAILED);
     if !unknown.is_empty() {
         sys.warn(format!("ZFS: `zfs allow` names {}, whose number this system can't tell: bko-holt load leaves that permission out", unknown.join(", ")));
     }
+}
+
+/// A warning on what ZFS (`zfs_section`'s) has of all that on Linux, where load sets none
+/// of it again (docs/audit-ledger.md, r2fields-3).  The dump doesn't have it either:
+/// load would set what it finds there.
+pub(super) fn warn_not_kept(sys: &Sys, zfs: &Value) {
+    warn_within(sys, zfs, SHORT);
+}
+
+fn warn_within(sys: &Sys, zfs: &Value, limit: Duration) {
+    // DECISION(zfs-user-quotas-linux): on Linux, quotas for users, groups and projects and what
+    // `zfs allow` permits aren't restored, and the dump warns. Alternative: set them again, as on
+    // FreeBSD. Default, not asked.
+    let mut list = zfs.arr_at(&["tools", "datasets"]).to_vec();
+    if list.is_empty() {
+        return;
+    }
+    let un = ask(sys, &mut list, limit);
+    let having = |keys: &[&str]| -> Option<String> {
+        let has = |d: &&Value| keys.iter().any(|k| !d.arr_at(&[*k]).is_empty());
+        let all: Vec<&str> = list.iter().filter(has).filter_map(|d| d.get_str("name")).collect();
+        (!all.is_empty()).then(|| some(&all))
+    };
+    let quotas = having(&["quotas", "default_quotas"]).map(|on| {
+        format!("the quotas for users, groups or projects on {on} (`zfs userspace`, `zfs groupspace`, `zfs projectspace`; ZFS 2.4: `zfs get defaultuserquota`, and the like)")
+    });
+    let allow = having(&["allow"]).map(|on| format!("the permissions on {on} (`zfs allow`)"));
+    let found: Vec<String> = quotas.into_iter().chain(allow).collect();
+    if !found.is_empty() {
+        sys.warn(format!(
+            "ZFS: a restore doesn't bring back {}, and the dump doesn't record them: note them now, and set them by hand after a restore",
+            found.join(", nor ")
+        ));
+    }
+    warn_unsaid(sys, &un, Why::Locked, "their key isn't loaded (`zfs load-key`, then dump again)");
+    warn_unsaid(sys, &un, Why::Failed, FAILED);
+    let secs = format!("asking all {} datasets takes more than {} seconds", list.len(), limit.as_secs());
+    warn_unsaid(sys, &un, Why::Late, &secs);
 }
 
 #[cfg(test)]
@@ -326,5 +514,176 @@ mod tests {
         let w = sys.warnings();
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(w[0].contains(" p/key, whose key isn't loaded") && w[1].contains("names user ghost, whose number"), "{w:?}");
+    }
+
+    /// On Linux load sets none of it again, and nothing said so: the dump warns, names
+    /// what has any, and records nothing that load would set.
+    #[test]
+    fn linux_says_what_a_restore_doesnt_bring_back() {
+        const F: &str = "type,name,quota,objquota,objused";
+        const NONE: &str = "POSIX User\t0\t0\t0\t2\n";
+        let t = crate::testutil::Tree::new("zfs-rules-linux");
+        let said = |r: crate::sys::FakeRunner| {
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = crate::json::parse(
+                r#"{"tools": {"datasets": [{"name": "p", "type": "filesystem"}, {"name": "p/a", "type": "filesystem"},
+                    {"name": "p/b", "type": "filesystem"}, {"name": "p/vm", "type": "volume"}]}}"#,
+            )
+            .unwrap();
+            warn_not_kept(&sys, &v);
+            sys.warnings()
+        };
+        let runner = |of_a: &str, allow: &str, defaults: &str| {
+            crate::sys::FakeRunner::default()
+                .with("zfs allow p/a", allow)
+                .with(&format!("zfs userspace -H -p -n -t all -o {F} p"), NONE)
+                .with(&format!("zfs userspace -H -p -n -t all -o {F} p/a"), of_a)
+                .with("zfs get -H -p -t filesystem -o name,property,value defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota", defaults)
+        };
+        // None there; a ZFS from before default quotas (2.4) and projects (0.8).
+        assert!(said(runner(NONE, "", "")).is_empty());
+        const DEFAULTS: &str = "zfs get -H -p -t filesystem -o name,property,value defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
+        let old = |r: crate::sys::FakeRunner| {
+            let mut r = r.exits(DEFAULTS, 2);
+            r.answers.remove(DEFAULTS);
+            for n in ["p", "p/a", "p/b"] {
+                r = r.exits(&format!("zfs projectspace -H -p -o {F} {n}"), 2);
+            }
+            r
+        };
+        assert!(said(old(runner(NONE, "", ""))).is_empty());
+        assert!(said(crate::sys::FakeRunner::default()).is_empty());
+        let allow = "---- Permissions on p/a ---\nLocal permissions:\n\tuser alice mount\n";
+        let w = said(runner("POSIX User\t1500\t9\t-\t1\n", allow, "p/b\tdefaultuserquota\t700\n"));
+        assert!(w.len() == 1 && w[0].starts_with("ZFS: a restore doesn't bring back the quotas for users, groups or projects on p/a, p/b ("), "{w:?}");
+        assert!(w[0].contains(", nor the permissions on p/a (`zfs allow`), and the dump doesn't record them"), "{w:?}");
+        let w = said(runner(NONE, allow, ""));
+        assert!(w.len() == 1 && w[0].starts_with("ZFS: a restore doesn't bring back the permissions on p/a (`zfs allow`), and"), "{w:?}");
+    }
+    /// Review, 2026-12-29: what ZFS couldn't say (a key that isn't loaded, a failure, no
+    /// time left) was silence, as if there were no quotas; and so was every quota of a ZFS
+    /// before 0.7, which knows no `objquota` and failed for that.
+    #[test]
+    fn linux_says_what_it_couldnt_check() {
+        const F: &str = "type,name,quota,objquota,objused";
+        let user = |f: &str, n: &str| format!("zfs userspace -H -p -n -t all -o {f} {n}");
+        let t = crate::testutil::Tree::new("zfs-rules-unsaid");
+        let said = |r: crate::sys::FakeRunner, limit: Duration| {
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = crate::json::parse(
+                r#"{"tools": {"datasets": [{"name": "p", "type": "filesystem"}, {"name": "p/a", "type": "filesystem"},
+                    {"name": "p/key", "type": "filesystem", "keystatus": "unavailable"}]}}"#,
+            )
+            .unwrap();
+            warn_within(&sys, &v, limit);
+            sys.warnings()
+        };
+        let none = || {
+            let r = crate::sys::FakeRunner::default().with("zfs allow p/a", "").with("zfs allow p/key", "");
+            ["p", "p/a", "p/key"].iter().fold(r, |r, n| r.with(&user(F, n), "POSIX User\t0\t0\t0\t2\n"))
+        };
+        let failing = |cmd: &str, status: i32| {
+            let mut r = none().exits(cmd, status);
+            r.answers.remove(cmd);
+            r
+        };
+        assert!(said(none(), SHORT).is_empty());
+        let w = said(failing(&user(F, "p/key"), 1), SHORT);
+        assert!(w.len() == 1 && w[0].contains("their key isn't loaded (`zfs load-key`, then dump again): p/key. A restore"), "{w:?}");
+        for cmd in [user(F, "p/a"), format!("zfs projectspace -H -p -o {F} p/a")] {
+            let w = said(failing(&cmd, 1).exits(&user("type,name,quota", "p/a"), 1), SHORT);
+            assert!(w.len() == 1 && w[0].contains("as `zfs` failed or gave no answer: p/a. A restore"), "{cmd}: {w:?}");
+        }
+        // ZFS 0.6: asked again without the fields it doesn't know.
+        let mut r = failing(&user(F, "p/a"), 255).with(&user("type,name,quota", "p/a"), "POSIX User\t0\tnone\nPOSIX User\t1500\t524288000\n");
+        r.errs.insert(user(F, "p/a"), "invalid type 'objquota' for '-o' option\n".into());
+        let w = said(r, SHORT);
+        assert!(w.len() == 1 && w[0].starts_with("ZFS: a restore doesn't bring back the quotas for users, groups or projects on p/a ("), "{w:?}");
+        // No time left.
+        let w = said(none(), Duration::ZERO);
+        assert!(w.len() == 1 && w[0].contains("as asking all 3 datasets takes more than 0 seconds: p, p/a, p/key. A restore"), "{w:?}");
+    }
+
+    /// Second review, 2026-12-29, on Linux and on `FreeBSD`: a failure is told from a field
+    /// that ZFS doesn't know, is said once for a dataset, and never for quotas on a volume.
+    #[test]
+    fn a_failure_is_said_once_and_of_what_it_is() {
+        const F: &str = "type,name,quota,objquota,objused";
+        const DEFAULTS: &str = "zfs get -H -p -t filesystem -o name,property,value defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
+        const QUOTAS: &str = "couldn't check these for quotas for users, groups and projects, as `zfs` failed or gave no answer: ";
+        const PERMS: &str = "couldn't check these for permissions (`zfs allow`), as `zfs` failed or gave no answer: ";
+        const BOTH: &str = "couldn't check these for quotas for users, groups and projects, or for permissions (`zfs allow`), as `zfs` failed or gave no answer: ";
+        let user = |f: &str, n: &str| format!("zfs userspace -H -p -n -t all -o {f} {n}");
+        let t = crate::testutil::Tree::new("zfs-rules-failures");
+        // FAILS, each with the status and standard error that ZFS 2.3 gives.
+        let said = |linux: bool, fails: &[&str]| {
+            let mut r = crate::sys::FakeRunner::default().with("zfs allow p/a", "").with("zfs allow p/key", "").with("zfs allow p/vm", "").with(DEFAULTS, "");
+            for n in ["p", "p/a"] {
+                // (Asked again without them, it answers: one failure that has gone.)
+                r = r.with(&user(F, n), "POSIX User\t0\t0\t0\t2\n").with(&user("type,name,quota", n), "POSIX User\t1500\t9\n");
+            }
+            r = r.exits(&user(F, "p/key"), 255);
+            for f in fails {
+                r.answers.remove(*f);
+                r = r.exits(f, 255);
+                r.errs.insert((*f).into(), "cannot open 'p': I/O error\n".into());
+            }
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut v = crate::json::parse(
+                r#"{"tools": {"datasets": [{"name": "p", "type": "filesystem"}, {"name": "p/a", "type": "filesystem"},
+                    {"name": "p/key", "type": "filesystem", "keystatus": "unavailable"}, {"name": "p/vm", "type": "volume"}]}}"#,
+            )
+            .unwrap();
+            if linux { warn_not_kept(&sys, &v) } else { add(&sys, &mut v) }
+            // The locked one is always said, once, in the words of each.
+            let (key, rest): (Vec<_>, Vec<_>) = sys.warnings().into_iter().partition(|w| w.contains("key isn't loaded"));
+            assert!(key.len() == 1 && key[0].contains("p/key") && !key[0].contains("p/a"), "{key:?}");
+            rest
+        };
+        for linux in [true, false] {
+            let one = |fails: &[&str], what: &str, names: &str| {
+                let w = said(linux, fails);
+                assert!(w.len() == 1 && w[0].contains(&format!("{what}{names}. A restore doesn't bring those back: look for them yourself")), "{linux} {fails:?}: {w:?}");
+            };
+            assert_eq!(said(linux, &[]), [""; 0]);
+            // Not asked again: the object quotas would be left out without a word.
+            one(&[&user(F, "p/a")], QUOTAS, "p/a");
+            one(&[&format!("zfs projectspace -H -p -o {F} p/a")], QUOTAS, "p/a");
+            // No volume, and not the locked one, which has been said.
+            one(&[DEFAULTS], QUOTAS, "p, p/a");
+            // `zfs allow` of a dataset says those above it too: p's have been said by another's.
+            one(&["zfs allow p/vm"], PERMS, "p/vm");
+            one(&["zfs allow p/a", "zfs allow p/key", "zfs allow p/vm"], PERMS, "p, p/a, p/key, p/vm");
+            one(&["zfs allow p/a", &user(F, "p/a")], BOTH, "p/a");
+        }
+    }
+
+    /// The limit is for all the commands together: each gets what is left of it.
+    #[test]
+    fn no_question_runs_past_the_limit() {
+        struct Slow(std::rc::Rc<std::cell::RefCell<Vec<Duration>>>);
+        impl crate::sys::Runner for Slow {
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                None
+            }
+            fn run_code_within(&self, _: &str, _: &[&str], limit: Duration) -> Option<(String, String, i32)> {
+                self.0.borrow_mut().push(limit);
+                let all = Duration::from_millis(80);
+                std::thread::sleep(all.min(limit));
+                (limit > all).then(|| (String::new(), String::new(), 0))
+            }
+        }
+        let given = std::rc::Rc::default();
+        let t = crate::testutil::Tree::new("zfs-rules-limit");
+        let sys = Sys::new(t.root(), Box::new(Slow(std::rc::Rc::clone(&given))), true);
+        let mut list: Vec<Value> = (0..50).map(|i| Obj::new().set("name", format!("p{i}")).set("type", "filesystem").build()).collect();
+        let (began, limit) = (Instant::now(), Duration::from_millis(300));
+        let un = ask(&sys, &mut list, limit);
+        assert!(began.elapsed() < limit * 3, "{:?}", began.elapsed());
+        let given = given.borrow();
+        assert!(given.windows(2).all(|w| w[1] < w[0]) && given[0] <= limit && given.len() < 6, "{given:?}");
+        for un in [un.quotas, un.allow] {
+            assert!(un.len() > 45 && un.last().is_some_and(|(n, _)| n == "p49") && un.iter().all(|(_, why)| *why == Why::Late), "{un:?}");
+        }
     }
 }

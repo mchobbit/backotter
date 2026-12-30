@@ -14,6 +14,7 @@
     clippy::unwrap_used
 )]
 
+use super::flags::GELI_WRITE;
 use super::freebsd;
 use super::{Found, RawDisk};
 use crate::bytes::FileSource;
@@ -1297,31 +1298,46 @@ impl Builder<'_> {
             let one = backs.len() == 1;
             let meta = format!("{RUN_DIR}/geli-meta");
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs, &meta))])
+                Cmd::new(&["sh", "-c", &(backup_dir(&t, &["/var", "/var/backups"]) + &backup_script(&backs, &meta))])
                     .why(if one {
                         format!("{srcs}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)")
                     } else {
                         format!("{srcs}: /var/backups' GELI metadata backups, written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
-                    }),
+                    })
+                    .may_lack(&["realpath"])
+                    .warns(),
             );
             // The same for /boot's (geli.md load step 5): bsdinstall's
             // boot-pool layout makes its provider with `geli init -B
             // /boot/PROV.eli`, and its /boot is a link into the boot pool
             // (bootpool/boot), so the directory is the link's, when that
             // stays in the target; never one outside it (the rescuer's).
-            let qt = q(&t);
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs, &meta), bt = q(&format!("{t}/boot")))])
+                Cmd::new(&["sh", "-c", &(backup_dir(&t, &["/boot"]) + &backup_script(&backs, &meta))])
                     .why(if one {
                         format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
                     } else {
                         format!("{srcs}: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
                     })
-                    .may_lack(&["realpath"]),
+                    .may_lack(&["realpath"])
+                    .warns(),
             );
         }
         out
     }
+}
+
+/// `$t`, the target, and `$b`, the folder that the last of WAY is there, by way of any
+/// links: the others of WAY are what is above it.  One that leads out of the target (an
+/// absolute link does here) is the rescue system's, so nothing in it is touched.
+fn backup_dir(target: &str, way: &[&str]) -> String {
+    let dir = way.last().copied().unwrap_or_default();
+    let link: Vec<String> = way.iter().map(|w| format!("[ -L \"$t\"{w} ]")).collect();
+    format!(
+        "out() {{ echo \"warning: {dir} is reached by a link that leads out of the restored system while load runs (to ${{b:-nothing}}), so any GELI metadata backups in it are left as they are. They are the old providers': never give one to geli restore, or the new provider would be lost. Write them again on the restored system: geli backup PROVIDER FILE (if ls -lo shows schg, uchg, sappnd or uappnd on FILE, first run chflags 0 FILE, and set the flags again afterwards)\" >&2; exit 0; }}; t=$(cd -P {} && pwd -P) || exit 1; b=$(cd -P \"$t\"{dir} 2>/dev/null && pwd -P) || {{ {} || exit 0; out; }}; case $b/ in \"$t\"/*) ;; *) out ;; esac; ",
+        crate::load::shell_quote(target),
+        link.join(" || ")
+    )
 }
 
 /// One provider's metadata backup, to be written again (`geli_boot`): the
@@ -1362,6 +1378,12 @@ struct Backup {
 /// and synced before the first name is written over and removed only when
 /// all is done; a run that finds it takes it as it is.  A provider whose
 /// backup can't be read fails the script with every name as it was.
+///
+/// A flag (schg and the like) of a backup or of `$b` that stops a write or a deletion
+/// is off for that moment (`super::flags`).  An old name that can't be deleted is said.
+///
+/// A backup that is a link is written through and counts as one only where it leads to a
+/// place in the target (`ours`).  Any other is left as it is, and said.
 ///
 /// A provider with GPT names (`Backup::labels`) keeps the first of them
 /// the source's backup has as its new name, chosen at the start of every
@@ -1411,13 +1433,22 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
     let maybe = maybe && !shared;
     let had = "\"$b\"/.bko-had";
     let mut s = format!(
-        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; ",
+        "umask 077; d={}; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; {GELI_WRITE} ",
         q(meta)
     );
+    let mut all: Vec<String> = Vec::new();
+    for b in bs {
+        for n in names(b).iter().chain([&b.tgt]).map(|n| at(n)) {
+            if !all.contains(&n) {
+                all.push(n);
+            }
+        }
+    }
+    s += &format!("for x in {}; do away \"$x\"; done; ", all.join(" "));
     for (i, b) in bs.iter().enumerate().filter(|(i, _)| dynamic(*i)) {
         s += &format!("n{i}={}; ", q(&b.tgt));
         for l in b.labels.iter().rev() {
-            s += &format!("[ ! -f {} ] || n{i}={}; ", at(l), q(l));
+            s += &format!("! ours {} || n{i}={}; ", at(l), q(l));
         }
     }
     if maybe {
@@ -1437,7 +1468,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
             match owner(n) {
                 Some(j) if j != i && dynamic(j) => {
                     find += &format!(
-                        "[ ! -f {f} ] || {{ {c} && m {j} {dev} && cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        "! ours {f} || {{ {c} && m {j} {dev} && cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
                         f = at(n),
                         c = chose(j, n),
                         dev = q(&bs[j].dev)
@@ -1445,17 +1476,17 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
                 }
                 Some(j) if j != i => {
                     find += &format!(
-                        "[ ! -f {f} ] || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
+                        "! ours {f} || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || f{i}=1; ",
                         f = at(n),
                         dev = q(&bs[j].dev)
                     );
                 }
-                _ => find += &format!("[ ! -f {} ] || f{i}=1; ", at(n)),
+                _ => find += &format!("! ours {} || f{i}=1; ", at(n)),
             }
         }
         if !b.cands.contains(&b.tgt) {
             find += &format!(
-                "[ ! -f {f} ] || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || f{i}=1; ",
+                "! ours {f} || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || f{i}=1; ",
                 f = at(&b.tgt),
                 dev = q(&b.dev)
             );
@@ -1478,11 +1509,18 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
     } else {
         s += &find;
     }
+    // A new name that is a link out of the target can't be written: that provider's
+    // backups stay.
+    for (i, b) in bs.iter().enumerate() {
+        s += &format!("[ -z \"$f{i}\" ] || inside {} || {{ f{i}=; stay {}; }}; ", new_at(i), q(&b.dev));
+    }
     // Every new backup read before any name is written: one that can't be
     // leaves them all as they were.
     for (i, b) in bs.iter().enumerate() {
         s += &format!("[ -z \"$f{i}\" ] || m {i} {}; ", q(&b.dev));
     }
+    // From here on no signal ends it: a flag may be off for a moment.
+    s += "trap '' HUP INT QUIT TERM; ";
     let when = if maybe { "[ -z \"$s\" ] || " } else { "" };
     if shared || maybe {
         let any: String = (0..bs.len()).map(|i| format!("$f{i}")).collect();
@@ -1490,13 +1528,13 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
             .map(|i| format!("[ -z \"$f{i}\" ] || echo {}; ", name_of(i)))
             .collect();
         s += &format!(
-            "{when}[ -z \"{any}\" ] || [ -f {had} ] || {{ {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }} || exit 1; "
+            "keep() {{ rm -f {had}.new && {{ {lines}}} > {had}.new && mv {had}.new {had} && sync; }}; {when}[ -z \"{any}\" ] || [ -f {had} ] || unheld \"$b\" kept keep || exit 1; "
         );
     }
     // Written over an existing name, a backup keeps that file's inode,
     // owner and mode, as geli backup's own write did.
     for i in 0..bs.len() {
-        s += &format!("[ -z \"$f{i}\" ] || cat \"$d\"/{i} > {} || exit 1; ", new_at(i));
+        s += &format!("[ -z \"$f{i}\" ] || wr {i} {} || exit 1; ", new_at(i));
     }
     for (i, b) in bs.iter().enumerate() {
         let mut rm = String::new();
@@ -1510,13 +1548,14 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
             match owner(n).filter(|j| *j != i) {
                 Some(j) if dynamic(j) => {
                     rm += &format!(
-                        "{mine}{{ [ -n \"$f{j}\" ] && {}; }} || rm -f {}; ",
+                        "{mine}{{ [ -n \"$f{j}\" ] && {}; }} || del {} {}; ",
                         chose(j, n),
-                        at(n)
+                        at(n),
+                        new_at(i)
                     );
                 }
-                Some(j) => rm += &format!("{mine}[ -n \"$f{j}\" ] || rm -f {}; ", at(n)),
-                None => rm += &format!("{mine}rm -f {}; ", at(n)),
+                Some(j) => rm += &format!("{mine}[ -n \"$f{j}\" ] || del {} {}; ", at(n), new_at(i)),
+                None => rm += &format!("{mine}del {} {}; ", at(n), new_at(i)),
             }
         }
         if !rm.is_empty() {
@@ -1524,7 +1563,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         }
     }
     if shared || maybe {
-        s += &format!("{when}rm -f {had} || exit 1; ");
+        s += &format!("{when}[ ! -f {had} ] || unheld \"$b\" kept rm -f {had} || exit 1; ");
     }
     s += "exit 0";
     s
@@ -3716,14 +3755,14 @@ pub(crate) mod tests {
         let bt = stage(&b, Stage::Boot);
         let bk = bt.iter().find(|x| x.contains("geli backup")).unwrap();
         for want in [
-            "b=/mnt/bko-target/var/backups; ",
-            "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
+            "t=$(cd -P /mnt/bko-target && pwd -P) || exit 1; b=$(cd -P \"$t\"/var/backups 2>/dev/null && pwd -P) || ",
+            "f0=; ! ours \"$b\"/vtbd0p3.eli || f0=1; ",
             "[ -z \"$f0\" ] || m 0 /dev/vtbd1p3; ",
             // Its new name the source backup's GPT name, else the device's.
             "n0=vtbd1p3; ",
-            "[ ! -f \"$b\"/'\\''gpt_zfs0.eli'\\'' ] || n0='\\''gpt_zfs0'\\''; ",
-            "[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/\"$n0.eli\" || exit 1; ",
-            "[ -z \"$f0\" ] || { [ \"$n0\" = vtbd0p3 ] || rm -f \"$b\"/vtbd0p3.eli; ",
+            "! ours \"$b\"/'\\''gpt_zfs0.eli'\\'' || n0='\\''gpt_zfs0'\\''; ",
+            "[ -z \"$f0\" ] || wr 0 \"$b\"/\"$n0.eli\" || exit 1; ",
+            "[ -z \"$f0\" ] || { [ \"$n0\" = vtbd0p3 ] || del \"$b\"/vtbd0p3.eli \"$b\"/\"$n0.eli\"; ",
         ] {
             assert!(bk.contains(want), "{want}: {bk}");
         }
@@ -4480,14 +4519,14 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{bt:?}"));
         let boot = bt
             .iter()
-            .position(|x| x.contains("realpath /mnt/bko-target/boot"))
+            .position(|x| x.contains("\"$t\"/boot 2>/dev/null"))
             .unwrap_or_else(|| panic!("{bt:?}"));
         assert!(setkey < var && var < boot, "{bt:?}");
         // The script itself, run with a geli that writes its arguments.
         let script = b
             .stage(Stage::Boot)
             .iter()
-            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("realpath")))
+            .find(|c| c.argv.get(2).is_some_and(|a| a.contains("\"$t\"/boot 2>/dev/null")))
             .map(|c| c.argv[2].clone())
             .unwrap();
         let tmp = crate::testutil::TempDir::new("geli-boot-backup");
@@ -4495,6 +4534,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
         crate::testutil::executable(bin.join("geli"));
+        std::fs::write(bin.join("stat"), "#!/bin/sh\necho 0\n").unwrap();
+        crate::testutil::executable(bin.join("stat"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("run").display().to_string();
         let run = |t: &std::path::Path| {
@@ -4554,7 +4595,7 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
         let o = run(&t3);
         assert!(o.status.success(), "{o:?}");
-        assert!(String::from_utf8_lossy(&o.stderr).contains("/boot leads outside the target"), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("warning: /boot is reached by a link that leads out of the restored system"), "{o:?}");
         assert_eq!(std::fs::read_to_string(outside.join("vtbd0p3.eli")).unwrap(), "rescuer's");
         assert!(!outside.join("vtbd1p3.eli").exists());
     }
@@ -4583,6 +4624,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         crate::testutil::executable(bin.join("geli"));
+        std::fs::write(bin.join("stat"), "#!/bin/sh\necho 0\n").unwrap();
+        crate::testutil::executable(bin.join("stat"));
         // A cat that fails with $FAIL "cat", its target already truncated
         // by the shell (a write stopped part-way, or a full disk).
         std::fs::write(
@@ -4616,7 +4659,7 @@ pub(crate) mod tests {
             for fail in fails {
                 let o = std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                    .arg(format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(bs, &meta)))
                     .env("PATH", &path)
                     .env("FAIL", fail)
                     .output()
@@ -4747,13 +4790,198 @@ pub(crate) mod tests {
         let before = std::fs::metadata(&d).unwrap().modified().unwrap();
         let o = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("b={}; {}", d.display(), backup_script(&same, &meta)))
+            .arg(format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(&same, &meta)))
             .env("PATH", &path)
             .output()
             .unwrap();
         assert!(o.status.success(), "{o:?}");
         assert_eq!(std::fs::read_to_string(d.join("vtbd0p4.eli")).unwrap(), "/dev/vtbd0p4\n");
         assert_eq!(std::fs::metadata(&d).unwrap().modified().unwrap(), before);
+    }
+
+    /// Tester U, 2026-12-29: a backup, or its folder, with the flag schg (or uchg, sappnd,
+    /// uappnd) stopped load after the erase; and an old name that had it stayed, without
+    /// a word.  Now each is written or deleted, and has the source's flags after it.
+    #[test]
+    fn a_flag_on_a_backup_or_its_folder_stops_nothing() {
+        use crate::other::flags::tests::{Rig, SIGNALS, STOPS, mtime};
+        let r = Rig::new("geli-backup-flags");
+        let (d, meta) = (r.root.join("b"), r.root.join("meta").display().to_string());
+        let root = r.root.to_str().unwrap();
+        let bk = |src: &str, dev: &str| Backup {
+            src: src.into(),
+            dev: format!("/dev/{dev}"),
+            tgt: dev.into(),
+            cands: vec![src.into()],
+            labels: vec![],
+        };
+        let at = |n: &str| d.join(format!("{n}.eli"));
+        // The folder with flags DIR and a backup of each of HAVE with its flags: its time.
+        let new = |dir: &str, have: &[(&str, &str)]| {
+            let _ = r.run("chmod -R u+w \"$1\"; /bin/rm -rf \"$1\" \"$FLAGS\"/*", &[&d.display().to_string()], &[]);
+            std::fs::create_dir(&d).unwrap();
+            for (n, of) in have {
+                std::fs::write(at(n), "old\n").unwrap();
+                r.flag(&at(n), of);
+            }
+            let old = std::process::Command::new("touch").args(["-t", "200101010000"]).arg(&d).status().unwrap();
+            assert!(old.success());
+            r.flag(&d, dir);
+            r.calls();
+            mtime(&d)
+        };
+        let go = |bs: &[Backup], env: &[(&str, &str)]| r.run(&format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(bs, &meta)), &[], env);
+        // Each backup's contents and flags.
+        let now = || {
+            let mut all: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).collect();
+            all.sort();
+            let one = |p: &std::path::PathBuf| format!("{} {} {}", p.file_name().unwrap().to_str().unwrap(), std::fs::read_to_string(p).unwrap().trim(), r.flags(p));
+            all.iter().map(one).collect::<Vec<_>>()
+        };
+        let good = (true, String::new());
+        let (same, moved) = ([bk("ada0p4", "ada0p4")], [bk("ada0p4", "ada1p4")]);
+        for of in STOPS {
+            // The same name: written in place.  The folder's flags don't matter to that.
+            let time = new(of, &[("ada0p4", of)]);
+            for _ in 0..2 {
+                assert_eq!((go(&same, &[]), r.calls()), (good.clone(), 2), "{of}");
+                assert_eq!((now(), r.flags(&d).as_str(), mtime(&d)), (vec![format!("ada0p4.eli /dev/ada0p4 {of}")], of, time));
+            }
+            // Another name, in a folder with the flag: the old one goes, and only it.
+            let time = new(of, &[("ada0p4", "0"), ("other", of)]);
+            for _ in 0..2 {
+                assert_eq!(go(&moved, &[]), good, "{of}");
+                assert_eq!(now(), ["ada1p4.eli /dev/ada1p4 0".to_string(), format!("other.eli old {of}")]);
+                assert_eq!((r.flags(&d).as_str(), mtime(&d)), (of, time), "{of}");
+            }
+            // The old one has it: it goes, and a warning says what to run.
+            new("0", &[("ada0p4", of)]);
+            let (ok, said) = go(&moved, &[]);
+            // (With the restored system's paths: load has unmounted the target by then.)
+            assert!(ok && said.starts_with("warning: /b/ada0p4.eli, the old provider's GELI metadata backup, had the flags ") && !said.contains(root), "{said}");
+            assert!(said.contains(" run on the restored system: chflags ") && said.ends_with(" /b/ada1p4.eli\n") && said.lines().count() == 1, "{said}");
+            assert_eq!((now(), go(&moved, &[])), (vec!["ada1p4.eli /dev/ada1p4 0".to_string()], good.clone()));
+        }
+        // Names shared by two (`.bko-had`), all of it immutable.
+        let shift = [bk("vtbd0p4", "vtbd1p4"), bk("vtbd1p4", "vtbd2p4")];
+        let time = new("400000", &[("vtbd0p4", "0"), ("vtbd1p4", "400000")]);
+        for _ in 0..2 {
+            assert_eq!(go(&shift, &[]), good);
+            assert_eq!(now(), ["vtbd1p4.eli /dev/vtbd1p4 400000", "vtbd2p4.eli /dev/vtbd2p4 0"]);
+            assert_eq!((r.flags(&d).as_str(), mtime(&d)), ("400000", time));
+        }
+        // No flag, or none that stops it: chflags isn't run.
+        new("4000", &[("ada0p4", "4000")]);
+        assert_eq!((go(&moved, &[]), r.calls()), (good.clone(), 0));
+        // A write that fails: an error, and the flags are back.  Run again.
+        new("400000", &[("ada0p4", "2")]);
+        assert!(!go(&same, &[("CAT", "exit 1")]).0);
+        assert_eq!((now(), r.flags(&d).as_str()), (vec!["ada0p4.eli  2".to_string()], "400000"));
+        assert_eq!((go(&same, &[]), now()), (good.clone(), vec!["ada0p4.eli /dev/ada0p4 2".to_string()]));
+        // The signals of a terminal and of load, in the write and in the deletion.
+        new("400000", &[("ada0p4", "0")]);
+        assert_eq!(go(&moved, &[("CAT", SIGNALS), ("RM", "[ $# != 2 ] || [ \"$1\" = -rf ] || { for s in HUP INT QUIT TERM; do kill -$s $PPID; done; }")]), good);
+        assert_eq!((now(), r.flags(&d).as_str()), (vec!["ada1p4.eli /dev/ada1p4 0".to_string()], "400000"));
+        // An old one that can't be deleted is named (before: exit 0, without a word).
+        new("0", &[("ada0p4", "400000")]);
+        let (ok, said) = go(&moved, &[("REFUSE", "clear")]);
+        assert!(ok && said.contains("warning: /b/ada0p4.eli is the old provider's GELI metadata backup, and couldn't be deleted (Operation not permitted)."), "{said}");
+        // (rm alone would fail there too.)
+        let off = "chflags noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk";
+        assert!(said.contains(&format!("on the restored system: {off} /b/ada0p4.eli && rm -f /b/ada0p4.eli (in single-user mode, if")), "{said}");
+        assert!(!said.contains("cleared") && !said.contains(&format!("rm -f {root}")), "{said}");
+        // The folder's flag stops it: that goes for the moment, and comes back.
+        new("400000", &[("ada0p4", "0"), ("ada1p4", "0")]);
+        let (ok, said) = go(&moved, &[("REFUSE", "clear")]);
+        assert!(ok && said.contains(&format!(": {off} /b && rm -f /b/ada0p4.eli; chflags schg /b (in single")), "{said}");
+        // By another reason, rm alone will do.
+        new("0", &[("ada0p4", "0")]);
+        let (ok, said) = go(&moved, &[("RM", "case $* in *ada0p4*) echo 'rm: x: Input/output error' >&2; exit 1 ;; esac")]);
+        assert!(ok && said.ends_with("(Input/output error). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: rm -f /b/ada0p4.eli\n"), "{said}");
+        // kern.securelevel is why no flag goes: that is said, and the way out.
+        new("0", &[("ada0p4", "400000")]);
+        let (ok, said) = go(&same, &[("REFUSE", "clear"), ("LEVEL", "1")]);
+        assert!(!ok && said.contains("No flag of /b/ada0p4.eli can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began"), "{said}");
+        // Flags that can't be set again are named.
+        new("0", &[("ada0p4", "400000")]);
+        let (ok, said) = go(&same, &[("REFUSE", "set")]);
+        assert!(ok && said.contains("warning: /b/ada0p4.eli had the flags schg on the source.") && said.ends_with("On the restored system, run: chflags schg /b/ada0p4.eli\n"), "{said}");
+        let _ = r.run("chmod -R u+w \"$1\"", &[&d.display().to_string()], &[]);
+    }
+
+    /// Review, 2026-12-29: a backup, or /var/backups, that is a link out of the target led
+    /// into the rescue system here, and its file was written over or got other flags.
+    #[test]
+    fn a_backups_link_out_of_the_target_is_left_and_said() {
+        use crate::other::flags::tests::Rig;
+        use std::os::unix::fs::symlink;
+        let r = Rig::new("geli-backup-links");
+        let (t, meta) = (r.root.join("t"), r.root.join("meta").display().to_string());
+        let (far, d) = (r.root.join("far.eli"), t.join("var/backups"));
+        let moved = [Backup { src: "ada0p4".into(), dev: "/dev/ada1p4".into(), tgt: "ada1p4".into(), cands: vec!["ada0p4".into()], labels: vec![] }];
+        let same = [Backup { src: "ada0p4".into(), dev: "/dev/ada0p4".into(), tgt: "ada0p4".into(), cands: vec!["ada0p4".into()], labels: vec![] }];
+        let go = |bs: &[Backup]| r.run(&(backup_dir(t.to_str().unwrap(), &["/var", "/var/backups"]) + &backup_script(bs, &meta)), &[], &[]);
+        let new = || {
+            let _ = std::fs::remove_dir_all(&t);
+            std::fs::create_dir_all(&d).unwrap();
+            let _ = std::fs::remove_file(&far);
+            std::fs::write(&far, "far\n").unwrap();
+            r.flag(&far, "400000");
+            r.calls();
+        };
+        let text = |f: &std::path::Path| std::fs::read_to_string(f).unwrap();
+        let link = |f: &std::path::Path| std::fs::read_link(f).is_ok();
+        let away = |f: &str, said: &str| said.contains(&format!("warning: /var/backups/{f} is a link that leads out of the restored system while load runs"));
+        // The backup itself, with its name kept and with another; its file there or not.
+        for bs in [&same, &moved] {
+            for there in [true, false] {
+                new();
+                symlink(if there { &far } else { std::path::Path::new("/no/such.eli") }, d.join("ada0p4.eli")).unwrap();
+                let (ok, said) = go(bs);
+                assert!(ok && away("ada0p4.eli", &said) && said.lines().count() == 1, "{said}");
+                assert!(said.ends_with("write it again: geli backup PROVIDER /var/backups/ada0p4.eli (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)\n"), "{said}");
+                assert_eq!((text(&far).as_str(), r.calls(), std::fs::read_dir(&d).unwrap().count()), ("far\n", 0, 1));
+                assert!(link(&d.join("ada0p4.eli")));
+            }
+        }
+        // The new name is one: nothing is written, and the old one stays.
+        for there in [true, false] {
+            new();
+            std::fs::write(d.join("ada0p4.eli"), "old\n").unwrap();
+            symlink(if there { far.clone() } else { r.root.join("none") }, d.join("ada1p4.eli")).unwrap();
+            let (ok, said) = go(&moved);
+            assert!(ok && away("ada1p4.eli", &said) && said.contains("warning: the new GELI metadata backup of /dev/ada1p4 couldn't be written in /var/backups"), "{said}");
+            assert_eq!((text(&far).as_str(), text(&d.join("ada0p4.eli")).as_str(), r.calls()), ("far\n", "old\n", 0));
+            assert!(!r.root.join("none").exists());
+        }
+        // One that stays in the target is written through, as before.
+        new();
+        std::fs::write(t.join("var/k"), "old\n").unwrap();
+        symlink("../k", d.join("ada0p4.eli")).unwrap();
+        assert_eq!(go(&same), (true, String::new()));
+        assert!(link(&d.join("ada0p4.eli")) && text(&t.join("var/k")) == "/dev/ada0p4\n");
+        // The folder: out of the target, to nothing, in the target, not there.
+        let out = r.root.join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("ada0p4.eli"), "far\n").unwrap();
+        for to in [out.clone(), "/no/such".into()] {
+            new();
+            std::fs::remove_dir(&d).unwrap();
+            symlink(to, &d).unwrap();
+            let (ok, said) = go(&same);
+            assert!(ok && said.starts_with("warning: /var/backups is reached by a link that leads out of the restored system while load runs (to "), "{said}");
+            // From whole restores, 2026-12-29: that command fails where the file has schg.
+            assert!(said.ends_with("geli backup PROVIDER FILE (if ls -lo shows schg, uchg, sappnd or uappnd on FILE, first run chflags 0 FILE, and set the flags again afterwards)\n"), "{said}");
+            assert_eq!(text(&out.join("ada0p4.eli")), "far\n");
+        }
+        new();
+        std::fs::remove_dir(&d).unwrap();
+        assert_eq!(go(&same), (true, String::new()));
+        std::fs::create_dir(t.join("b")).unwrap();
+        std::fs::write(t.join("b/ada0p4.eli"), "old\n").unwrap();
+        symlink("../b", &d).unwrap();
+        assert_eq!(go(&same), (true, String::new()));
+        assert_eq!(text(&t.join("b/ada0p4.eli")), "/dev/ada0p4\n");
     }
 
     /// A fake geli (and cat) for `backup_script`'s runs: geli writes its
@@ -4765,6 +4993,7 @@ pub(crate) mod tests {
         for (n, body) in [
             ("geli", "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n"),
             ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n"),
+            ("stat", "#!/bin/sh\necho 0\n"),
         ] {
             std::fs::write(bin.join(n), body).unwrap();
             crate::testutil::executable(bin.join(n));
@@ -4786,7 +5015,7 @@ pub(crate) mod tests {
         for fail in fails {
             let o = std::process::Command::new("sh")
                 .arg("-c")
-                .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                .arg(format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(bs, &meta)))
                 .env("PATH", path)
                 .env("FAIL", fail)
                 .output()
@@ -5000,10 +5229,10 @@ pub(crate) mod tests {
         let bt = stage(&b, Stage::Boot);
         let bk = bt.iter().find(|x| x.contains("/var/backups")).unwrap();
         assert!(
-            bk.contains("n0=vtbd1p3; [ ! -f \"$b\"/'\\''gptid_bc000000-0000-4000-8000-000000000004.eli'\\'' ] || n0='\\''gptid_bc000000-0000-4000-8000-000000000004'\\''; [ ! -f \"$b\"/'\\''gpt_zfs0.eli'\\'' ] || n0='\\''gpt_zfs0'\\''; "),
+            bk.contains("n0=vtbd1p3; ! ours \"$b\"/'\\''gptid_bc000000-0000-4000-8000-000000000004.eli'\\'' || n0='\\''gptid_bc000000-0000-4000-8000-000000000004'\\''; ! ours \"$b\"/'\\''gpt_zfs0.eli'\\'' || n0='\\''gpt_zfs0'\\''; "),
             "{bk}"
         );
-        assert!(bk.contains("[ -z \"$f0\" ] || cat \"$d\"/0 > \"$b\"/\"$n0.eli\" || exit 1; "), "{bk}");
+        assert!(bk.contains("[ -z \"$f0\" ] || wr 0 \"$b\"/\"$n0.eli\" || exit 1; "), "{bk}");
     }
 
     /// The boot-pool layout's ESP (F11): fstab says /boot/efi, /boot being
@@ -5333,13 +5562,14 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
             ("zpool", "[ \"$1\" = get ] && { echo 11; exit; }; echo new >\"${2#cachefile=}\"\n"),
             ("fsync", ""),
             ("zdb", ""),
+            ("sysctl", "echo \"${LEVEL:--1}\"\n"),
             ("cat", "eval \"$CAT\"; sed '' \"$1\"\n"),
-            ("stat", r#"o=$(sed '' "$FLAGS/$(echo "$3" | tr / _)")
-case $2 in %Of) echo $o ;; %Sf) case $o in 400000) echo schg ;; 2) echo uchg ;; 1000000) echo sappnd ;; 4) echo uappnd ;; 404000) echo schg,uarch ;; esac ;; esac
+            ("stat", r#"o=$(sed '' "$FLAGS/$(echo "$4" | tr / _)")
+case $3 in %Of) echo $o ;; %Sf) case $o in 400000) echo schg ;; 2) echo uchg ;; 1000000) echo sappnd ;; 4) echo uappnd ;; 404000) echo schg,uarch ;; esac ;; esac
 "#),
             ("chflags", r#"n=$FLAGS/$(echo "$2" | tr / _); echo "$1" >>"$FLAGS.log"
 [ "$1" != "$REFUSE" ] || { echo "chflags: $2: Operation not permitted" >&2; exit 1; }
-case $1 in noschg,nouchg,nosappnd,nouappnd) printf '%o\n' $((0$(sed '' "$n") & ~0x60006)) >"$n.new" ;; *) echo "$1" >"$n.new" ;; esac
+case $1 in noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk) printf '%o\n' $((0$(sed '' "$n") & ~0x60006)) >"$n.new" ;; *) echo "$1" >"$n.new" ;; esac
 mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || chmod 444 "$2"
 "#),
         ];
@@ -5398,32 +5628,41 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
                 assert!(said.contains(&x), "{x}: {said}");
             }
         }
-        assert!(said.contains("then run this step again. If it fails again, start the restored system") && !said.contains("warning"), "{said}");
+        let next = "then run this step again. If it fails again, start the restored system: it stops at its start (single-user mode), or starts without the files of a pool. In both cases, run there: mount -u / && zpool import -f POOL,";
+        assert!(said.contains(next) && !said.contains("warning"), "{said}");
         assert_eq!(run(&[]), good);
         assert_eq!(now(), ["new\n404000\n", "new\n404000\n"]);
         // The flags can't be set again: a warning with what to run.
         new("400000");
         let (ok, said) = run(&[("REFUSE", "400000")]);
         let f = files[0].display();
-        let x = format!("warning: {f} had the flags schg, as on the source. This step cleared them to write the file, and couldn't set them again. Set them now: chflags schg {f}\n");
+        let f = f.to_string();
+        let f = f.strip_prefix(&t.display().to_string()).unwrap();
+        let x = format!("warning: {f} had the flags schg on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags schg {f}\n");
         assert!(ok && said.contains(&x), "{said}");
         // The power goes in between: run again, it is written, without the flag (as the
         // README says).
         new("400000");
-        assert!(!run(&[("CAT", "kill -9 $PPID; exit 1")]).0);
+        assert!(!run(&[("CAT", "kill -9 $(ps -o ppid= -p $PPID) $PPID; exit 1")]).0);
         assert_eq!(now(), ["0\n", "old\n400000\n"]);
         assert_eq!(run(&[]), good);
         assert_eq!(now(), ["new\n0\n", "new\n400000\n"]);
-        // Ctrl-C there doesn't stop it.
+        // Ctrl-C and Ctrl-\ there don't stop it.
         new("400000");
-        assert_eq!(run(&[("CAT", "kill -INT $PPID; kill -TERM $PPID")]), good);
+        assert_eq!(run(&[("CAT", crate::other::flags::tests::SIGNALS)]), good);
         assert_eq!(now(), ["new\n400000\n", "new\n400000\n"]);
         // The flags can't be cleared (root can write a file whose mode says no, so the
         // fake holds for others alone).
         new("400000");
-        let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd")]);
+        let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk")]);
         if now()[0].starts_with("old") {
-            assert!(!ok && said.contains("Operation not permitted") && said.contains("sysctl kern.securelevel"), "{said}");
+            assert!(!ok && said.contains("Operation not permitted") && said.contains("then run this step again"), "{said}");
+            // (Nothing was cleared, so nothing is said to have been.)
+            assert!(!said.contains("This step cleared") && !said.contains("kern.securelevel"), "{said}");
+            // kern.securelevel is why: running the step again must fail, so that isn't said.
+            let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk"), ("LEVEL", "1")]);
+            assert!(!ok && said.contains("No flag of /etc/zfs/zpool.cache can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began"), "{said}");
+            assert!(said.contains("Do as said above, or start the restored system: it stops") && !said.contains("run this step again"), "{said}");
             assert_eq!(now(), ["old\n400000\n", "old\n400000\n"]);
         }
     }

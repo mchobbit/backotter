@@ -238,7 +238,7 @@ IGNORED = [
     (r"^storage\.lvm\.volume_groups\.\d+\.physical_volumes\.\d+\.device_hint$", "LVM's hint is the PV's path when the metadata was last written"),
     (r"(^|[.:])(top_guid|vdev_guid|metaslab_array|txg|alloc_space|vdev_zap_leaf|vdev_zap_top|vdev_zap_root)$", "ZFS vdev GUIDs and pool history can't be kept (the design's Identity section)"),
     (r"^storage\.zfs\.(pools_from_labels|tools\.imported_pools)\.\d+\.(top_level_vdevs|vdevs)\..*\.guid$", "ZFS vdev GUIDs can't be kept"),
-    (r"^storage\.zfs\.tools\.datasets\.\d+\.(used|available|referenced)$", "usage changes as the machine runs"),
+    (r"^storage\.zfs\.tools\.datasets\.\d+\.(used|available|referenced|usedbysnapshots)$", "usage changes as the machine runs, and snapshots aren't restored"),
     (r"^storage\.zfs\.tools\.imported_pools\.\d+\.(allocated|free)$", "a pool's space in use changes as the machine runs (its size is compared; RT10m)"),
     (r"^storage\.zfs\.pools_from_labels\.\d+\.top_level_vdevs\..*\.(DTL|whole_disk)$", "a vdev label's DTL object number, and whole_disk=0, which newer OpenZFS leaves out"),
     (r"^storage\.zfs\.zpool_cache\.[^.]+\.vdev_tree\.", "the boot stage writes zpool.cache for the new pool (the source's may be stale); the pool's vdev tree is compared from zpool status"),

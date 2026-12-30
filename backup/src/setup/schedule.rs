@@ -174,23 +174,22 @@ pub fn cron_time(seed: u32) -> (u32, u32) {
 }
 
 /// The first cron daemon that reads `/etc/cron.d` among PROCS (each
-/// process's name, `/proc/PID/comm`, and its program, `/proc/PID/exe`, empty
-/// when that can't be read): how it is shown, and its program.
+/// process's number, its name, `/proc/PID/comm`, and its program,
+/// `/proc/PID/exe`, empty when that can't be read): how it is shown, and its
+/// number.
 ///
 /// Debian's and Vixie's is `cron`; cronie's and dcron's are `crond`, on Void
 /// `cronie-crond` and `dcrond`.  busybox's is `crond` too, but reads only its
 /// crontabs folder: only its program's name tells it.
-pub fn cron_reader(procs: &[(String, String)]) -> Option<(String, String)> {
+pub fn cron_reader(procs: &[(u32, String, String)]) -> Option<(String, u32)> {
     // autorewritten
     let is_cron = |comm: &str| matches!(comm, "cron" | "crond" | "cronie-crond" | "dcrond");
-    let (comm, exe) = procs
-        .iter()
-        .filter(|(comm, _)| is_cron(comm))
-        .find(|(_, exe)| {
-            let file = exe.rsplit('/').next().unwrap_or_default();
-            !file.starts_with("busybox")
-        })?;
-    Some((format!("{comm} ({exe})"), exe.clone()))
+    let mut crons = procs.iter().filter(|(_, comm, _)| is_cron(comm));
+    let (pid, comm, exe) = crons.find(|(.., exe)| {
+        let file = exe.rsplit('/').next().unwrap_or_default();
+        !file.starts_with("busybox")
+    })?;
+    Some((format!("{comm} ({exe})"), *pid))
 }
 
 /// Whether PROGRAM, the bytes of a cron daemon that `cron_reader` found, is
@@ -357,12 +356,14 @@ mod tests {
     #[test]
     fn cron_readers() {
         // autorewritten
+        // The processes are numbered from 1.
         let reader = |procs: &[(&str, &str)]| {
-            let owned = procs.iter().map(|&(comm, exe)| (comm.into(), exe.into()));
+            let owned = (1..).zip(procs);
+            let owned = owned.map(|(pid, &(comm, exe))| (pid, comm.into(), exe.into()));
             cron_reader(&owned.collect::<Vec<_>>())
         };
         for name in ["cron", "crond", "cronie-crond", "dcrond"] {
-            let want = Some((format!("{name} (/sbin/x)"), "/sbin/x".into()));
+            let want = Some((format!("{name} (/sbin/x)"), 2));
             assert_eq!(reader(&[("sh", "/bin/sh"), (name, "/sbin/x")]), want);
         }
         for exe in ["/bin/busybox", "/bin/busybox.static", "busybox"] {
@@ -373,7 +374,14 @@ mod tests {
         }
         // The first that will do; busybox is told by how its file's name begins.
         let two = [("crond", "/busybox/notbusybox"), ("cron", "/sbin/cron")];
-        assert_eq!(reader(&two).unwrap().1, "/busybox/notbusybox");
+        assert_eq!(reader(&two).unwrap().1, 1);
+        // One passed over, or upgraded while it runs, doesn't mislead.
+        let upgraded = [
+            ("crond", "/bin/busybox (deleted)"),
+            ("crond", "/usr/sbin/crond (deleted)"),
+        ];
+        let want = ("crond (/usr/sbin/crond (deleted))".to_string(), 2);
+        assert_eq!(reader(&upgraded), Some(want));
         // One whose program can't be told still counts.
         assert!(reader(&[("cron", "")]).is_some());
     }

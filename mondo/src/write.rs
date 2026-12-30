@@ -7,7 +7,7 @@ use crate::entry::{Entry, Kind, RelPath, Time, show};
 use crate::links::Acls;
 use crate::media::Format;
 use crate::meta::Later;
-use crate::report::{Code, Item, Report};
+use crate::report::{Code, Counts, Item, Report};
 use crate::set::{DataEnd, DataError, DataSink, SinkError, push};
 use crate::slices::BigFile;
 use crate::sys;
@@ -161,6 +161,7 @@ pub fn put(
     later: &mut Later,
     report: &mut Report,
 ) -> Result<bool, Stopped> {
+    // autorewritten
     if e.path.is_root() && e.kind != Kind::Dir {
         report.incomplete(root_no_dir());
         return Ok(false);
@@ -179,19 +180,22 @@ pub fn put(
         earlier: Earlier::None,
     };
     let made = match &e.kind {
-        Kind::File => job.file(holes, fill),
-        Kind::Dir => job.directory(),
-        Kind::HardLink { to } => job.hard_link(to, holes, fill),
+        Kind::File => job.file(holes, fill)?,
+        Kind::Dir => job.directory()?,
+        Kind::HardLink { to } => job.hard_link(to, holes, fill)?,
         Kind::Symlink { target: to } => {
-            let made = job.make(&|dir, name| sys::make_symlink(dir, name, to))?;
-            job.report.counts.symlinks += u64::from(made);
-            Ok(made)
+            let call = |dir: &File, name: &[u8]| sys::make_symlink(dir, name, to);
+            job.counted(|c| &mut c.symlinks, &call)?
         }
-        Kind::Char { major, minor } => job.node(0o020_000, *major, *minor),
-        Kind::Block { major, minor } => job.node(0o060_000, *major, *minor),
-        Kind::Fifo => job.node(0o010_000, 0, 0),
-        Kind::Socket => job.node(0o140_000, 0, 0),
-    }?;
+        Kind::Char { major, minor } => {
+            job.counted(|c| &mut c.devices, &node(0o020_000, *major, *minor))?
+        }
+        Kind::Block { major, minor } => {
+            job.counted(|c| &mut c.devices, &node(0o060_000, *major, *minor))?
+        }
+        Kind::Fifo => job.counted(|c| &mut c.specials, &node(0o010_000, 0, 0))?,
+        Kind::Socket => job.counted(|c| &mut c.specials, &node(0o140_000, 0, 0))?,
+    };
     // Its other names, if there are any, are the same file.
     if made && e.kind != Kind::Dir {
         let mut codes = report.codes_since(before);
@@ -201,6 +205,12 @@ pub fn put(
         }
     }
     Ok(made)
+}
+
+/// Makes a device, FIFO or socket, as the KIND bits of a mode say.  Nobody
+/// else can open it before it has its own mode.
+fn node(kind: u32, major: u32, minor: u32) -> impl Fn(&File, &[u8]) -> io::Result<()> {
+    move |dir, name| sys::make_node(dir, name, kind | 0o600, major, minor)
 }
 
 /// A directory and a name in it.
@@ -214,51 +224,46 @@ fn way_in<'p>(
     later: &mut Later,
     report: &mut Report,
 ) -> Result<Option<Place<'p>>, Stopped> {
-    let e = match target.parent(path) {
-        Ok(p) => return Ok(Some(p)),
-        Err(e) => e,
+    // autorewritten
+    let place = match target.parent(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            make_parents(target, path, later).and_then(|()| target.parent(path))
+        }
+        place => place,
     };
-    let mut failed = |target: &Target, e: io::Error| {
-        let e = unless_fatal(target, path, "opening its directory", e)?;
-        let text = match e.raw_os_error() {
-            Some(sys::ELOOP | sys::ENOTDIR) => {
-                "a directory on its way is a symbolic link or no directory".into()
-            }
-            _ => format!("its directory: {e}"),
-        };
-        report.incomplete(Item::about(Code::NotCreated, path.bytes(), text));
-        Ok(None)
+    let e = match place {
+        Ok(place) => return Ok(Some(place)),
+        Err(e) => unless_fatal(target, path, "opening its directory", e)?,
     };
-    if e.kind() != io::ErrorKind::NotFound {
-        return failed(target, e);
-    }
-    let dir = path.split().map_or(&b""[..], |(dir, _)| dir);
-    let ends = (0..dir.len()).filter(|&i| dir[i] == b'/');
-    for end in ends.chain([dir.len()]) {
-        let Ok(one) = RelPath::clean(&dir[..end]) else {
+    let text = match e.raw_os_error() {
+        Some(sys::ELOOP | sys::ENOTDIR) => {
+            "a directory on its way is a symbolic link or no directory".into()
+        }
+        _ => format!("its directory: {e}"),
+    };
+    report.incomplete(Item::about(Code::NotCreated, path.bytes(), text));
+    Ok(None)
+}
+
+/// Makes the directories above PATH that aren't there, from the top down.
+/// They are root's until the backup turns out to have them.
+fn make_parents(target: &mut Target, path: &RelPath, later: &mut Later) -> io::Result<()> {
+    // autorewritten
+    let path = path.bytes();
+    for end in (0..path.len()).filter(|&i| path[i] == b'/') {
+        let Ok(one) = RelPath::clean(&path[..end]) else {
             continue; // a part of a clean path is one
         };
-        let made = target
-            .parent(&one)
-            .and_then(|(up, name)| match sys::make_dir(&up, name) {
-                Ok(()) => {
-                    sys::chown(&up, name, 0, 0)?;
-                    sys::chmod(&up, name, 0o755)?;
-                    Ok(true)
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(e) => Err(e),
-            });
-        match made {
-            Ok(true) => later.parent_made(one),
-            Ok(false) => {}
-            Err(e) => return failed(target, e),
+        let (up, name) = target.parent(&one)?;
+        match sys::make_dir(&up, name) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            made => made?,
         }
+        sys::chown(&up, name, 0, 0)?;
+        sys::chmod(&up, name, 0o755)?;
+        later.parent_made(one);
     }
-    match target.parent(path) {
-        Ok(p) => Ok(Some(p)),
-        Err(e) => failed(target, e),
-    }
+    Ok(())
 }
 
 /// What is in an object's place.
@@ -317,43 +322,41 @@ impl Job<'_> {
 
     /// Looks at the place, and says why if nothing can be made there.
     fn look(&mut self) -> Result<Room, Stopped> {
+        // autorewritten
         let old = sys::open_path(&self.dir, self.name).and_then(|f| f.metadata());
-        let old = match old {
-            Ok(m) => m,
+        let is_dir = match old {
+            Ok(m) => m.is_dir(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Room::Free),
             Err(e) => {
                 self.not_made(e)?;
                 return Ok(Room::Taken);
             }
         };
-        if self.e.kind == Kind::Dir && old.is_dir() {
+        if is_dir && self.e.kind == Kind::Dir {
             return Ok(Room::Dir);
         }
-        if old.is_dir() && self.target.is_mount(&self.e.path) {
-            self.incomplete(
-                Code::TypeConflict,
-                "a file system is mounted in its place, so it wasn't made",
-            );
+        if is_dir && self.target.is_mount(&self.e.path) {
+            let text = "a file system is mounted in its place, so it wasn't made";
+            self.incomplete(Code::TypeConflict, text);
             return Ok(Room::Taken);
         }
-        let is_dir = old.is_dir();
         Ok(Room::Old(Old { is_dir }))
     }
 
     /// Removes the earlier copy: the later one wins, as in afio, star and
     /// Mondo.  False: it stays, and the report says why.
     fn clear(&mut self, old: Old) -> Result<bool, Stopped> {
+        // autorewritten
         self.earlier = Earlier::Stays;
         if let Err(e) = sys::remove(&self.dir, self.name, old.is_dir) {
-            let full = matches!(
+            let in_use = matches!(
                 e.raw_os_error(),
                 Some(sys::ENOTEMPTY | sys::EEXIST | sys::EBUSY)
             );
-            if old.is_dir && full {
-                self.incomplete(
-                    Code::TypeConflict,
-                    "the backup also has a directory of that name with files in it, so it wasn't made",
-                );
+            if old.is_dir && in_use {
+                let text = "the backup also has a directory of that name with files in it, so it \
+                            wasn't made";
+                self.incomplete(Code::TypeConflict, text);
             } else {
                 self.not_made(e)?;
             }
@@ -373,122 +376,112 @@ impl Job<'_> {
 
     /// The new object is there, and OLD isn't.
     fn replaced(&mut self, old: Option<Old>) {
+        // autorewritten
         let Some(old) = old else { return };
-        let (was, now) = match (old.is_dir, self.e.kind == Kind::Dir) {
-            (true, _) => ("a directory", "something else"),
-            (_, true) => ("something else", "a directory"),
-            _ => {
-                self.note(
-                    Code::Repeated,
-                    "the backup has it more than once; the last one is there",
-                );
-                return;
-            }
+        let (was, now) = if old.is_dir {
+            ("a directory", "something else")
+        } else if self.e.kind == Kind::Dir {
+            ("something else", "a directory")
+        } else {
+            let text = "the backup has it more than once; the last one is there";
+            self.note(Code::Repeated, text);
+            return;
         };
-        self.incomplete(
-            Code::TypeConflict,
-            format!("the backup has it as {was} and later as {now}; the later one is there"),
-        );
+        let text = format!("the backup has it as {was} and later as {now}; the later one is there");
+        self.incomplete(Code::TypeConflict, text);
     }
 
     /// Makes the object with CALL.  One that is to replace another is made
     /// beside it first: where it can't be made at all, the earlier copy is
     /// better than none.  False: something else stays there, which is on
-    /// the report.  The inner error is CALL's.
+    /// the report.  The inner error is CALL's, or the renaming's.
     fn place(
         &mut self,
         old: Option<Old>,
         call: &dyn Fn(&File, &[u8]) -> io::Result<()>,
     ) -> Result<io::Result<bool>, Stopped> {
+        // autorewritten
         let Some(gone) = old else {
             return Ok(call(&self.dir, self.name).map(|()| true));
         };
         self.earlier = Earlier::Stays;
-        match call(&self.dir, BESIDE) {
-            Ok(()) => {
-                let cleared = self.clear(gone)?;
-                let renamed = if cleared {
-                    sys::rename(&self.dir, BESIDE, self.name)
-                } else {
-                    Ok(())
-                };
-                if !cleared || renamed.is_err() {
-                    let is_dir = self.e.kind == Kind::Dir;
-                    if let Err(e) = sys::remove(&self.dir, BESIDE, is_dir) {
-                        let e = unless_fatal(self.target, &self.e.path, "removing it", e)?;
-                        let text = format!("{} was left beside it: {e}", show(BESIDE));
-                        self.incomplete(Code::NotCreated, text);
-                    }
-                }
-                if let Err(e) = renamed {
-                    return Ok(Err(e));
-                }
-                if !cleared {
-                    return Ok(Ok(false));
-                }
-            }
+        let is_beside = match call(&self.dir, BESIDE) {
+            Ok(()) => true,
             // The backup has that very name: the plain way then.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if !self.clear(gone)? {
-                    return Ok(Ok(false));
-                }
-                if let Err(e) = call(&self.dir, self.name) {
-                    return Ok(Err(e));
-                }
-            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
             Err(e) => return Ok(Err(e)),
+        };
+        let made = if !self.clear(gone)? {
+            Ok(false)
+        } else if is_beside {
+            sys::rename(&self.dir, BESIDE, self.name).map(|()| true)
+        } else {
+            call(&self.dir, self.name).map(|()| true)
+        };
+        if matches!(made, Ok(true)) {
+            self.replaced(old);
+        } else if is_beside {
+            self.remove_beside()?;
         }
-        self.replaced(old);
-        Ok(Ok(true))
+        Ok(made)
+    }
+
+    /// The new object didn't get its name, and goes.
+    fn remove_beside(&mut self) -> Result<(), Stopped> {
+        let is_dir = self.e.kind == Kind::Dir;
+        if let Err(e) = sys::remove(&self.dir, BESIDE, is_dir) {
+            let e = unless_fatal(self.target, &self.e.path, "removing it", e)?;
+            let text = format!("{} was left beside it: {e}", show(BESIDE));
+            self.incomplete(Code::NotCreated, text);
+        }
+        Ok(())
     }
 
     /// Makes the object with CALL and dresses it.
     fn make(&mut self, call: &dyn Fn(&File, &[u8]) -> io::Result<()>) -> Result<bool, Stopped> {
+        // autorewritten
         let old = match self.look()? {
             Room::Free => None,
             Room::Old(old) => Some(old),
             Room::Dir | Room::Taken => return Ok(false),
         };
         match self.place(old, call)? {
-            Ok(true) => {
-                if self.e.kind != Kind::Dir {
-                    self.later.is_now(&self.e.path, self.e.file);
-                }
-                self.dress()?;
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(e) => self.not_made(e),
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => return self.not_made(e),
         }
+        if self.e.kind != Kind::Dir {
+            self.later.is_now(&self.e.path, self.e.file);
+        }
+        self.dress()?;
+        Ok(true)
     }
 
-    fn node(&mut self, kind: u32, major: u32, minor: u32) -> Result<bool, Stopped> {
-        let made = self.make(&|dir, name| sys::make_node(dir, name, kind | 0o600, major, minor))?;
-        let counts = &mut self.report.counts;
-        let count = match self.e.kind {
-            Kind::Char { .. } | Kind::Block { .. } => &mut counts.devices,
-            _ => &mut counts.specials,
-        };
-        *count += u64::from(made);
+    /// As `make`, and adds it to its COUNT.
+    fn counted(
+        &mut self,
+        count: fn(&mut Counts) -> &mut u64,
+        call: &dyn Fn(&File, &[u8]) -> io::Result<()>,
+    ) -> Result<bool, Stopped> {
+        let made = self.make(call)?;
+        *count(&mut self.report.counts) += u64::from(made);
         Ok(made)
     }
 
     fn directory(&mut self) -> Result<bool, Stopped> {
-        match self.look()? {
-            Room::Taken => return Ok(false),
+        // autorewritten
+        let is_there = match self.look()? {
+            Room::Taken => false,
             Room::Dir => {
                 // It takes this entry's metadata, the waiting ones too.
                 self.later.forget(&self.e.path);
                 self.dress()?;
+                true
             }
-            Room::Free | Room::Old(_) => {
-                if !self.make(&sys::make_dir)? {
-                    return Ok(false);
-                }
-            }
-        }
-        self.report.counts.dirs += 1;
-        Ok(true)
+            Room::Free | Room::Old(_) => self.make(&sys::make_dir)?,
+        };
+        self.report.counts.dirs += u64::from(is_there);
+        Ok(is_there)
     }
 }
 

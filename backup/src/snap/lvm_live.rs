@@ -50,6 +50,7 @@ use super::Taken;
 use super::lvm::{self, Ceiling, Faults, How, VgPlan};
 use crate::ns::sys;
 use crate::program::Program;
+use crate::rustic::exec::End;
 use crate::tool;
 use crate::tree::View;
 use std::collections::{BTreeMap, BTreeSet};
@@ -383,63 +384,57 @@ fn room_unread(lvs: &[MadeLv], found: &mut Found) -> bool {
     halt
 }
 
-/// VG/NAME's tags: None when there is no such LV; Err when `lvs` can't
-/// tell.
+/// Whether VG/NAME has the run's tag; None when there is no such LV; Err
+/// when `lvs` can't tell.
 fn lv_tagged(vg: &str, name: &str) -> Result<Option<bool>, String> {
+    // autorewritten
     let at = lvm::key(vg, name);
-    let args = ["--noheadings", "-o", "lv_tags", at.as_str()];
+    let args = ["--noheadings", "-o", "lv_tags", &at];
     let o = tool::system("lvs", &args, T)?;
     if o.ok() {
-        return Ok(Some(
-            o.stdout
-                .trim()
-                .split(',')
-                .any(|t| t.trim() == crate::sweep::LV_TAG),
-        ));
+        let mut tags = o.stdout.split(',').map(str::trim);
+        Ok(Some(tags.any(|t| t == crate::sweep::LV_TAG)))
+    } else if o.stderr.contains("Failed to find") || o.stderr.contains("not found") {
+        Ok(None)
+    } else {
+        Err(o.why(&tool::shown("lvs", &args)))
     }
-    if o.stderr.contains("Failed to find") || o.stderr.contains("not found") {
-        return Ok(None);
-    }
-    Err(o.why(&tool::shown("lvs", &args)))
 }
 
 /// `lv_tagged`, asked up to 3 times while `lvs` can't tell (a lock held
 /// a moment).
 fn lv_tagged_retry(vg: &str, name: &str) -> Result<Option<bool>, String> {
-    let mut last = Err(String::new());
-    for n in 0..3 {
-        if n > 0 {
-            std::thread::sleep(Duration::from_secs(1));
+    for _ in 0..2 {
+        if let Ok(tagged) = lv_tagged(vg, name) {
+            return Ok(tagged);
         }
-        last = lv_tagged(vg, name);
-        if last.is_ok() {
-            break;
-        }
+        std::thread::sleep(Duration::from_secs(1));
     }
-    last
+    lv_tagged(vg, name)
 }
 
 /// The device-mapper devices an lvcreate of NAME (a snapshot of VG's LV,
-/// thin in POOL or classic) suspends, lower ones first.
+/// thin in its pool or classic) suspends, lower ones first.
 fn suspended_by(vg: &str, lv: &str, name: &str, how: &How) -> Vec<String> {
-    let mut out = Vec::new();
-    if let How::Thin { pool } = how {
-        let p = pool.split_once('/').map_or(pool.as_str(), |(_, p)| p);
-        out.push(format!("{}-tpool", dm_name(vg, p)));
-        out.push(dm_name(vg, p));
-    } else {
-        out.push(format!("{}-real", dm_name(vg, lv)));
-        out.push(format!("{}-cow", dm_name(vg, name)));
-    }
-    out.push(dm_name(vg, name));
-    out.push(dm_name(vg, lv));
-    out
+    // autorewritten
+    let (origin, snapshot) = (dm_name(vg, lv), dm_name(vg, name));
+    let [lowest, lower] = match how {
+        How::Thin { pool } => {
+            // POOL is `VG/POOL`.
+            let pool = pool.split_once('/').map_or(pool.as_str(), |(_, p)| p);
+            let pool = dm_name(vg, pool);
+            [format!("{pool}-tpool"), pool]
+        }
+        How::Classic { .. } => [format!("{origin}-real"), format!("{snapshot}-cow")],
+    };
+    vec![lowest, lower, snapshot, origin]
 }
 
 /// After an lvcreate that failed or was stopped: any of its devices
 /// (`suspended_by`) left suspended resumed (the origin suspended would
 /// hang every write to it), each said.
 fn resume_left(devices: &[String]) -> Vec<String> {
+    // autorewritten
     let args = [
         "info",
         "-c",
@@ -449,30 +444,53 @@ fn resume_left(devices: &[String]) -> Vec<String> {
         "-o",
         "name,suspended",
     ];
-    let Ok(o) = tool::system("dmsetup", &args, T) else {
+    // However it ended: the devices it did list are looked at.
+    let Ok(info) = tool::system("dmsetup", &args, T) else {
         return vec!["whether lvcreate left a device suspended couldn't be read (dmsetup)".into()];
     };
-    let suspended: Vec<&str> = o
+    let suspended: Vec<&str> = info
         .stdout
         .lines()
-        .filter_map(|l| l.trim().split_once('|'))
-        .filter(|(_, s)| s.trim() == "Suspended")
-        .map(|(n, _)| n.trim())
+        .filter_map(|l| l.split_once('|'))
+        .filter(|(_, state)| state.trim() == "Suspended")
+        .map(|(name, _)| name.trim())
         .collect();
     let mut out = Vec::new();
     for d in devices.iter().filter(|d| suspended.contains(&d.as_str())) {
-        match tool::system("dmsetup", &["resume", d], T) {
-            Ok(r) if r.ok() => out.push(format!("lvcreate left {d} suspended: resumed")),
-            Ok(r) => out.push(format!(
-                "lvcreate left {d} suspended and it couldn't be resumed ({}): writes to it hang until `dmsetup resume {d}`",
-                r.why(&format!("dmsetup resume {d}"))
-            )),
-            Err(e) => out.push(format!(
-                "lvcreate left {d} suspended and it couldn't be resumed ({e}): writes to it hang until `dmsetup resume {d}`"
-            )),
-        }
+        let command = format!("dmsetup resume {d}");
+        out.push(match succeeded(tool::system("dmsetup", &["resume", d], T), &command) {
+            Ok(()) => format!("lvcreate left {d} suspended: resumed"),
+            Err(why) => format!(
+                "lvcreate left {d} suspended and it couldn't be resumed ({why}): writes to it hang until `{command}`"
+            ),
+        });
     }
     out
+}
+
+/// Err: why COMMAND, which gave RAN, couldn't be run or failed.
+fn succeeded(ran: Result<tool::Out, String>, command: &str) -> Result<(), String> {
+    let o = ran?;
+    if o.ok() { Ok(()) } else { Err(o.why(command)) }
+}
+
+/// WHAT, said of the LV that S is a snapshot of, in VG.
+fn about(vg: &str, s: &lvm::Snap, what: &str) -> String {
+    format!("LVM {} ({}): {what}", lvm::key(vg, &s.lv), s.path)
+}
+
+/// Whether M is the view of DEV: its file system, a FSTYPE, whole and
+/// read-only, from DEV or from the throwaway snapshot that `ro-mount` makes
+/// of one with a log to replay.
+fn is_view(m: &bko_holt::mounts::Mount, dev: &str, fstype: &str) -> bool {
+    let throwaway = || {
+        let name = m.source.strip_prefix("/dev/mapper/");
+        name.is_some_and(|n| crate::sweep::holt_pid(n).is_some())
+    };
+    m.fstype == fstype
+        && m.root == "/"
+        && m.options.split(',').any(|o| o == "ro")
+        && (m.source == dev || throwaway())
 }
 
 /// What a run made, until it is released.
@@ -481,6 +499,7 @@ pub struct Made {
     lvs: Vec<MadeLv>,
     /// What the watch reads: each LV as soon as it is made.
     watched: Arc<Mutex<Vec<MadeLv>>>,
+    /// The folders the views are mounted on.
     views: Vec<String>,
     /// The next snapshot's number (`sweep::lv_name`).
     next: usize,
@@ -518,6 +537,7 @@ impl Made {
         taken: &mut Taken,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        // autoreviewed: original kept
         self.snap(p, stamp, say)?;
         self.views(p, holt, taken)
     }
@@ -528,14 +548,15 @@ impl Made {
     /// # Errors
     ///
     /// Why a step failed.
-    #[allow(clippy::too_many_lines, reason = "each LV's steps in turn")]
     pub fn snap(
         &mut self,
         p: &VgPlan,
         stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        // autorewritten
         if self.is_empty() {
+            // Nothing is held yet: an earlier run's watch set it, if any did.
             HALT.store(false, Ordering::SeqCst);
         }
         let fail = |e: String| format!("LVM volume group {}: {e}", p.vg);
@@ -547,110 +568,110 @@ impl Made {
         }
         let names = names_in(&p.vg).map_err(fail)?;
         for s in &p.snaps {
-            let fail = |e: String| format!("LVM {} ({}): {e}", lvm::key(&p.vg, &s.lv), s.path);
-            if !plain(&s.lv) {
-                return Err(fail("its name isn't one lvcreate is given".into()));
-            }
-            if !lvm::FS_TYPES.contains(&s.fstype.as_str()) {
-                return Err(fail(format!("{} isn't snapshotted", s.fstype)));
-            }
-            let name = crate::sweep::lv_name(stamp, self.next);
-            self.next += 1;
-            if names.contains(&name) {
-                return Err(fail(format!(
-                    "{} there already, not made by this run",
-                    lvm::key(&p.vg, &name)
-                )));
-            }
-            // 2. The snapshot.
-            let extents;
-            let origin = lvm::key(&p.vg, &s.lv);
-            let mut args: Vec<&str> = vec!["--snapshot"];
-            if let How::Classic { extents: n } = &s.how {
-                extents = n.to_string();
-                args.extend(["--extents", extents.as_str()]);
-            }
-            args.extend([
-                "--name",
-                name.as_str(),
-                "--addtag",
-                crate::sweep::LV_TAG,
-                "--setactivationskip",
-                "y",
-                "--ignoreactivationskip",
-                "--permission",
-                "r",
-                origin.as_str(),
-            ]);
-            // Never SIGKILLed: lvcreate holds the origin suspended (its file
-            // system frozen) in its critical section.
-            let ran = tool::system_term_only("lvcreate", &args, T);
-            let clean_fail = matches!(&ran, Ok(o) if !o.ok() && matches!(o.end, crate::rustic::exec::End::Exit(_)));
-            if !matches!(&ran, Ok(o) if o.ok()) {
-                for l in resume_left(&suspended_by(&p.vg, &s.lv, &name, &s.how)) {
-                    say(&format!("LVM {origin} ({}): {l}", s.path));
-                }
-            }
-            // Whatever it said (a timeout), one there now with the run's tag
-            // is this run's.  The name was proven free just before and only
-            // the run makes it, so when lvs can't tell, it is the run's
-            // unless lvcreate failed cleanly (it made nothing).
-            let there = lv_tagged_retry(&p.vg, &name);
-            let ours = match &there {
-                Ok(Some(t)) => *t,
-                Ok(None) => false,
-                Err(_) => !clean_fail,
-            };
-            if ours {
-                let l = MadeLv {
-                    vg: p.vg.clone(),
-                    name: name.clone(),
-                    origin: s.lv.clone(),
-                    path: s.path.clone(),
-                    fstype: s.fstype.clone(),
-                    how: s.how.clone(),
-                    viewed: false,
-                };
-                lock_watched(&self.watched).push(l.clone());
-                self.lvs.push(l);
-                self.start_watch();
-            }
-            match ran {
-                Ok(o) if o.ok() => {}
-                Ok(o) => return Err(fail(o.why(&tool::shown("lvcreate", &args)))),
-                Err(e) => return Err(fail(e)),
-            }
-            match there {
-                Ok(Some(true)) => {}
-                Err(e) => {
-                    return Err(fail(format!(
-                        "whether lvcreate made {} couldn't be read ({e})",
-                        lvm::key(&p.vg, &name)
-                    )));
-                }
-                Ok(_) => {
-                    return Err(fail(format!(
-                        "lvcreate made no {} tagged {}",
-                        lvm::key(&p.vg, &name),
-                        crate::sweep::LV_TAG
-                    )));
-                }
-            }
-            say(&match &s.how {
-                How::Classic { extents } => format!(
-                    "LVM {origin} ({}): snapshot {} of {extents} extent{}",
-                    s.path,
-                    lvm::key(&p.vg, &name),
-                    if *extents == 1 { "" } else { "s" }
-                ),
-                How::Thin { pool } => format!(
-                    "LVM {origin} ({}): thin snapshot {} in {pool}",
-                    s.path,
-                    lvm::key(&p.vg, &name)
-                ),
-            });
+            let mut say_of_it = |what: &str| say(&about(&p.vg, s, what));
+            self.snap_lv(&p.vg, s, stamp, &names, &mut say_of_it)
+                .map_err(|e| about(&p.vg, s, &e))?;
         }
         Ok(())
+    }
+
+    /// Steps 1 and 2 for the LV of S in VG, whose LVs were NAMES before the
+    /// run made any there; what SAY is told is about it.  A snapshot that is
+    /// the run's is held for `release` even when this fails.
+    fn snap_lv(
+        &mut self,
+        vg: &str,
+        s: &lvm::Snap,
+        stamp: &str,
+        names: &[String],
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
+        // autorewritten
+        use crate::sweep::LV_TAG;
+        if !plain(&s.lv) {
+            return Err("its name isn't one lvcreate is given".into());
+        }
+        if !lvm::FS_TYPES.contains(&s.fstype.as_str()) {
+            return Err(format!("{} isn't snapshotted", s.fstype));
+        }
+
+        // 1. Its name.
+        let name = crate::sweep::lv_name(stamp, self.next);
+        self.next += 1;
+        let at = lvm::key(vg, &name);
+        if names.contains(&name) {
+            return Err(format!("{at} there already, not made by this run"));
+        }
+
+        // 2. The snapshot.
+        let origin = lvm::key(vg, &s.lv);
+        let extents;
+        let mut args = vec!["--snapshot"];
+        if let How::Classic { extents: n } = &s.how {
+            extents = n.to_string();
+            args.extend(["--extents", &extents]);
+        }
+        args.extend(["--name", &name, "--addtag", LV_TAG]);
+        args.extend(["--setactivationskip", "y", "--ignoreactivationskip"]);
+        args.extend(["--permission", "r", &origin]);
+        // Never SIGKILLed: lvcreate holds the origin suspended (its file
+        // system frozen) in its critical section.
+        let ran = tool::system_term_only("lvcreate", &args, T);
+        let ok = ran.as_ref().is_ok_and(tool::Out::ok);
+        if !ok {
+            for line in resume_left(&suspended_by(vg, &s.lv, &name, &s.how)) {
+                say(&line);
+            }
+        }
+
+        // Whatever it said (a timeout), one there now with the run's tag is
+        // this run's.  The name was proven free just before and only the run
+        // makes it, so when lvs can't tell, it is the run's unless lvcreate
+        // failed cleanly (it made nothing).
+        let tagged = lv_tagged_retry(vg, &name);
+        let failed_cleanly = !ok
+            && matches!(
+                ran,
+                Ok(tool::Out {
+                    end: End::Exit(_),
+                    ..
+                })
+            );
+        let ours = match &tagged {
+            Ok(tagged) => *tagged == Some(true),
+            Err(_) => !failed_cleanly,
+        };
+        if ours {
+            self.hold(MadeLv {
+                vg: vg.to_string(),
+                name: name.clone(),
+                origin: s.lv.clone(),
+                path: s.path.clone(),
+                fstype: s.fstype.clone(),
+                how: s.how.clone(),
+                viewed: false,
+            });
+        }
+
+        succeeded(ran, &tool::shown("lvcreate", &args))?;
+        match tagged {
+            Ok(Some(true)) => {}
+            Ok(_) => return Err(format!("lvcreate made no {at} tagged {LV_TAG}")),
+            Err(e) => return Err(format!("whether lvcreate made {at} couldn't be read ({e})")),
+        }
+        say(&match &s.how {
+            How::Classic { extents: 1 } => format!("snapshot {at} of 1 extent"),
+            How::Classic { extents } => format!("snapshot {at} of {extents} extents"),
+            How::Thin { pool } => format!("thin snapshot {at} in {pool}"),
+        });
+        Ok(())
+    }
+
+    /// L held for `release`, and watched.
+    fn hold(&mut self, l: MadeLv) {
+        lock_watched(&self.watched).push(l.clone());
+        self.lvs.push(l);
+        self.start_watch();
     }
 
     /// Step 3 for volume group P, once `snap` made its snapshots: each
@@ -660,62 +681,54 @@ impl Made {
     ///
     /// Why a step failed.
     pub fn views(&mut self, p: &VgPlan, holt: &Program, taken: &mut Taken) -> Result<(), String> {
+        // autorewritten
         for s in &p.snaps {
-            let fail = |e: String| format!("LVM {} ({}): {e}", lvm::key(&p.vg, &s.lv), s.path);
-            let Some(i) = self
-                .lvs
-                .iter()
-                .position(|l| l.vg == p.vg && l.path == s.path && !l.viewed)
-            else {
-                return Err(fail("its snapshot wasn't made".into()));
+            let at = self
+                .view(&p.vg, &s.path, holt)
+                .map_err(|e| about(&p.vg, s, &e))?;
+            let view = View {
+                at,
+                root: "/".into(),
+                snapshot: true,
+                unmounted: false,
             };
-            self.lvs[i].viewed = true;
-            let (name, fstype) = (self.lvs[i].name.clone(), self.lvs[i].fstype.clone());
-            // 3. Its view.
-            let dm = dm_name(&p.vg, &name);
-            let dev = format!("/dev/mapper/{dm}");
-            wait_device(&dev, &dm).map_err(fail)?;
-            let at = format!("{VIEW_DIR}/{}", self.views.len());
-            make_dir_700(Path::new(&at)).map_err(fail)?;
-            self.views.push(at.clone());
-            let margs: Vec<String> = ["ro-mount", "-t", &fstype, &dev, &at]
-                .iter()
-                .map(|a| (*a).to_string())
-                .collect();
-            let o = tool::run(holt, &margs, MOUNT_T).map_err(fail)?;
-            if !o.ok() {
-                return Err(fail(o.why(&format!(
-                    "{} {}",
-                    holt.name().display(),
-                    margs.join(" ")
-                ))));
-            }
-            sys::mount(None, &at, None, sys::MS_PRIVATE, None)
-                .map_err(|e| fail(format!("{at} can't be made private: {e}")))?;
-            match mount_at(&at).map_err(fail)? {
-                Some(m)
-                    if m.fstype == fstype
-                        && m.root == "/"
-                        && m.options.split(',').any(|o| o == "ro")
-                        && (m.source == dev
-                            || m.source
-                                .strip_prefix("/dev/mapper/")
-                                .is_some_and(|n| crate::sweep::holt_pid(n).is_some())) => {}
-                m => return Err(fail(format!("{at}: the view of {dev} is {m:?}"))),
-            }
-            taken.entries.insert(
-                s.path.clone(),
-                View {
-                    at,
-                    root: "/".into(),
-                    snapshot: true,
-                    unmounted: false,
-                },
-            );
+            taken.entries.insert(s.path.clone(), view);
         }
         Ok(())
     }
 
+    /// Step 3 for the snapshot in VG of what the tree has at PATH: where it
+    /// is mounted.
+    fn view(&mut self, vg: &str, path: &str, holt: &Program) -> Result<String, String> {
+        // autorewritten
+        let l = self
+            .lvs
+            .iter_mut()
+            .find(|l| l.vg == vg && l.path == path && !l.viewed)
+            .ok_or("its snapshot wasn't made")?;
+        l.viewed = true;
+        let dm = dm_name(vg, &l.name);
+        let dev = format!("/dev/mapper/{dm}");
+        wait_device(&dev, &dm)?;
+
+        let at = format!("{VIEW_DIR}/{}", self.views.len());
+        make_dir_700(Path::new(&at))?;
+        // Held for `release` before anything is mounted there.
+        self.views.push(at.clone());
+        let args = ["ro-mount", "-t", &l.fstype, &dev, &at].map(String::from);
+        let command = format!("{} {}", holt.name().display(), args.join(" "));
+        succeeded(tool::run(holt, &args, MOUNT_T), &command)?;
+        sys::mount(None, &at, None, sys::MS_PRIVATE, None)
+            .map_err(|e| format!("{at} can't be made private: {e}"))?;
+
+        match mount_at(&at)? {
+            Some(m) if is_view(&m, &dev, &l.fstype) => Ok(at),
+            m => Err(format!("{at}: the view of {dev} is {m:?}")),
+        }
+    }
+}
+
+impl Made {
     /// The watch asked for: from the first snapshot made on (now, when
     /// there is one), checking every EVERY each snapshot made so far: a
     /// thin pool at `STOP_PCT`, a classic snapshot overflowed.

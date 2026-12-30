@@ -268,6 +268,15 @@ fn bls_dirs(esp: &str, kernels: &[&Value]) -> String {
     dirs.join(", ")
 }
 
+/// KVER of a kernel's path on the ESP as kernel-install makes it,
+/// /TOKEN/KVER/linux.
+fn path_version(linux: &str) -> Option<&str> {
+    match linux.split('/').collect::<Vec<_>>()[..] {
+        ["", _token, version, _linux] => Some(version),
+        _ => None,
+    }
+}
+
 /// The file name of the loader entry that names `kernel`.
 fn bls_entry(kernel: &Value) -> &str {
     kernel.get_str("entry").unwrap_or("?")
@@ -399,18 +408,36 @@ impl Builder<'_> {
     }
 
     /// dracut's step for `kernel`'s image, `initrd` on the ESP; Err is the
-    /// note on a kernel without modules, whose restored image stays.
+    /// note on a kernel whose restored image stays: one without modules, or
+    /// one of an older dump that looked only for the modules of the entry's
+    /// own `version`, where that isn't its directory's name.  (A dump that has
+    /// the entry's because only that has modules says `version_by_entry`.)
     fn bls_image(&self, t: &str, kernel: &Value, esp: &str, initrd: &str) -> Result<Cmd, String> {
         // autorewritten
-        let version = s(kernel, "version").unwrap_or_default();
+        let said = s(kernel, "version").unwrap_or_default();
+        let linux = kernel.get_str("linux").unwrap_or_default();
+        let version = if kernel.get_bool("version_by_entry") == Some(true) {
+            &said
+        } else {
+            path_version(linux).unwrap_or(&said)
+        };
         let image = format!("{esp}{initrd}");
+        if version != said {
+            return Err(format!(
+                "Gentoo: the dump has systemd-boot's entry {} under its own version, {said}, not its \
+                 directory's name, {version}, so it doesn't say whether the kernel's modules are \
+                 there: the restored {image} stays; dump the source again with this bko-holt, \
+                 which looks for them",
+                bls_entry(kernel)
+            ));
+        }
         if kernel.get_bool("modules_installed") != Some(true) {
             return Err(format!(
                 "Gentoo: kernel {version} has no /lib/modules/{version}, so dracut can't remake \
                  its initramfs; the restored {image} stays"
             ));
         }
-        let dracut = self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &version, &image);
+        let dracut = self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, version, &image);
         Ok(dracut.why(format!(
             "kernel {version}'s initramfs on the ESP, where installkernel's bls layout put it and \
              systemd-boot's entry {} names it, with the restored image's modules and resume",
@@ -1796,6 +1823,67 @@ mod tests {
         // Nothing says that an image stays which another entry has remade.
         let last = entries([false, false, true]);
         assert_eq!(last, sd_plan(&[], &remade, of("c.conf")));
+    }
+
+    /// A dump whose version isn't the kernel directory's name looked for the
+    /// modules of another one: the image stays, unless another entry says the
+    /// right one.
+    #[test]
+    fn bls_version_of_the_entry_alone() {
+        let entry = |name: &str, version: &str| {
+            format!(
+                r#"{{"entry": "{name}.conf", "version": "{version}", "token": "mid", "linux": "/mid/6.2/linux", "initrd": "/mid/6.2/initrd", "modules_installed": true}}"#
+            )
+        };
+        let (named, plain) = (entry("named", "My kernel"), entry("plain", "6.2"));
+        let stays = "Gentoo: the dump has systemd-boot's entry named.conf under its own version, My kernel, not its directory's name, 6.2, so it doesn't say whether the kernel's modules are there: the restored /efi/mid/6.2/initrd stays; dump the source again with this bko-holt, which looks for them";
+        let got = bls(&[(KERNELS, &format!("[{named}]"))]);
+        assert_eq!(got, sd_plan(&[], &[stays], vec![]));
+        let cmds = vec![dracut(
+            DRACUT_ONE_IMAGE,
+            "6.2",
+            "/efi/mid/6.2/initrd",
+            "plain.conf",
+        )];
+        let want = sd_plan(&[], &[remakes("/efi/mid/")], cmds);
+        for both in [format!("[{named}, {plain}]"), format!("[{plain}, {named}]")] {
+            assert_eq!(bls(&[(KERNELS, &both)]), want, "{both}");
+        }
+    }
+
+    /// Where the dump says that the version is the entry's own, it is the
+    /// kernel's.
+    #[test]
+    fn bls_version_by_entry() {
+        let with = |key: &str| {
+            let kernel = format!(
+                r#"[{{"entry": "s.conf", "version": "6.6.30-gentoo", "token": "mid", "linux": "/mid/stable/linux", "initrd": "/mid/stable/initrd", "modules_installed": true{key}}}]"#
+            );
+            bls(&[(KERNELS, &kernel)])
+        };
+        let image = "/efi/mid/stable/initrd";
+        let cmds = vec![dracut(DRACUT_ONE_IMAGE, "6.6.30-gentoo", image, "s.conf")];
+        let want = sd_plan(&[], &[remakes("/efi/mid/")], cmds);
+        assert_eq!(with(r#", "version_by_entry": true"#), want);
+        for key in ["", r#", "version_by_entry": false"#] {
+            let got = with(key);
+            assert_eq!((got.cmds, got.notes.len()), (vec![keep_etc()], 1), "{key}");
+            assert!(got.notes[0].contains("not its directory's name, stable,"));
+        }
+    }
+
+    #[test]
+    fn versions_of_kernel_paths() {
+        for (linux, version) in [
+            ("/mid/6.2/linux", Some("6.2")),
+            ("/mid/6.2-x+y/vmlinuz", Some("6.2-x+y")),
+            ("/mid/linux", None),
+            ("/a/mid/6.2/linux", None),
+            ("mid/6.2/linux", None),
+            ("", None),
+        ] {
+            assert_eq!(path_version(linux), version, "{linux}");
+        }
     }
 
     /// Each initrd path that leaves the ESP is refused, whatever makes the

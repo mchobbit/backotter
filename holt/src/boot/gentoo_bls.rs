@@ -60,38 +60,47 @@ pub(crate) fn bls_json(sys: &Sys, mount: &str, sd: &Value) -> Option<Value> {
 /// them, from the root of the ESP, which is mounted at `mount`.
 ///
 /// - `entry`: the entry's file;
-/// - `version`: the entry's, else KVER;
+/// - `version`: KVER, by which kernel-install made the directory and
+///   /lib/modules has the kernel; but in a directory made by hand
+///   (/TOKEN/stable/linux) the entry's own `version`, where only that has
+///   modules (bko-holt before 2026-12-30 had the entry's in every case,
+///   though it is only text for the menu);
 /// - `token`, `linux`: from the entry's `linux`;
 /// - `initrd`: `own_initrd`, null without one, and `initrd_bytes`, its size;
 /// - `modules_installed`: whether the version has its directory in
-///   /lib/modules or /usr/lib/modules.
+///   /lib/modules or /usr/lib/modules;
+/// - `version_by_entry`: true where the version is the entry's own; no such
+///   key otherwise.
 fn kernel_json(sys: &Sys, mount: &str, entry: &Value) -> Option<Value> {
     // autorewritten
     let linux = entry.get_str("linux")?;
     let [token, kver, _] = components(linux)?[..] else {
         return None;
     };
-    let version = entry
-        .get_str("version")
-        .filter(|v| !v.is_empty())
-        .unwrap_or(kver);
     let initrd = own_initrd(entry, &format!("/{token}/{kver}/"));
     let initrd_bytes =
         initrd.and_then(|path| sys.file_size(&format!("{}{path}", mount.trim_end_matches('/'))));
-    let modules_installed = ["/lib/modules", "/usr/lib/modules"]
-        .iter()
-        .any(|modules| sys.is_dir(&format!("{modules}/{version}")));
-    Some(
-        Obj::new()
-            .set("entry", entry.get_str("file"))
-            .set("version", version)
-            .set("token", token)
-            .set("linux", linux)
-            .set("initrd", initrd)
-            .set("initrd_bytes", initrd_bytes)
-            .set("modules_installed", modules_installed)
-            .build(),
-    )
+    let has_modules = |version: &str| {
+        ["/lib/modules", "/usr/lib/modules"]
+            .iter()
+            .any(|modules| sys.is_dir(&format!("{modules}/{version}")))
+    };
+    let own_modules = has_modules(kver);
+    let by_entry = entry
+        .get_str("version")
+        .filter(|version| !own_modules && is_name(version) && has_modules(version));
+    let mut kernel = Obj::new()
+        .set("entry", entry.get_str("file"))
+        .set("version", by_entry.unwrap_or(kver))
+        .set("token", token)
+        .set("linux", linux)
+        .set("initrd", initrd)
+        .set("initrd_bytes", initrd_bytes)
+        .set("modules_installed", own_modules || by_entry.is_some());
+    if by_entry.is_some() {
+        kernel = kernel.set("version_by_entry", true);
+    }
+    Some(kernel.build())
 }
 
 /// The initramfs of the kernel in the ESP's directory `dir` (/TOKEN/KVER/)
@@ -122,6 +131,12 @@ fn components(path: &str) -> Option<Vec<&str>> {
     let parts: Vec<&str> = path.strip_prefix('/')?.split('/').collect();
     let plain = parts.iter().all(|part| !matches!(*part, "" | "." | ".."));
     plain.then_some(parts)
+}
+
+/// Whether `text` is a single name, one that can stand in a path: not empty,
+/// `.` or `..`, and without a slash.
+fn is_name(text: &str) -> bool {
+    !matches!(text, "" | "." | "..") && !text.contains('/')
 }
 
 /// Whether an installed distribution kernel (gentoo-kernel-bin or
@@ -254,8 +269,9 @@ mod tests {
         assert_eq!(dots.len(), 1);
     }
 
-    /// The entry's own version counts, else the directory's; its modules are
-    /// a directory in /lib/modules or /usr/lib/modules.
+    /// The version is the directory's, or the entry's own where only that has
+    /// its modules, a directory in /lib/modules or /usr/lib/modules; then, and
+    /// only then, the dump says so.
     #[test]
     fn versions_and_modules() {
         // autorewritten
@@ -267,10 +283,21 @@ mod tests {
         for (kver, version, want, modules) in [
             ("lib", "null", "lib", true),
             ("usr", r#""""#, "usr", true),
-            ("lib", r#""usr""#, "usr", true),
-            ("lib", r#""none""#, "none", false),
-            ("none", r#""lib""#, "lib", true),
+            ("lib", r#""lib""#, "lib", true),
+            ("lib", r#""usr""#, "lib", true),
+            ("lib", r#""none""#, "lib", true),
+            ("none", r#""gone""#, "none", false),
+            ("none", r#""file""#, "none", false),
+            // Directories all, but no version's.
+            ("none", r#""""#, "none", false),
+            ("none", r#"".""#, "none", false),
+            ("none", r#""..""#, "none", false),
+            ("none", r#""../modules/lib""#, "none", false),
+            ("none", r#""/lib""#, "none", false),
             ("file", "7", "file", false),
+            // By the entry.
+            ("none", r#""lib""#, "lib", true),
+            ("none", r#""usr""#, "usr", true),
         ] {
             let entry = format!(r#"{{"version": {version}, "linux": "/t/{kver}/linux"}}"#);
             let [k] = &kernels(&t, "/efi", &entry)[..] else {
@@ -278,6 +305,8 @@ mod tests {
             };
             let got = (k.get_str("version"), k.get_bool("modules_installed"));
             assert_eq!(got, (Some(want), Some(modules)), "{entry}");
+            let by_entry = (want != kver).then_some(&Value::Bool(true));
+            assert_eq!(k.get("version_by_entry"), by_entry, "{entry}");
         }
     }
 

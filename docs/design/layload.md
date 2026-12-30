@@ -855,7 +855,10 @@ efivarfs bound in):
      vfat), only for entries under this machine's entry token (else its
      machine ID); another system's or a hand-written entry is kept with a
      note, and none under the token while others exist (a reinstalled
-     ESP) is refused.  The `uki` layout (GF8): only the dist-kernel's
+     ESP) is refused.  The kernel's version is KVER, or the entry's
+     own `version` where only that has modules (`version_by_entry` in the
+     dump); where an older dump has the entry's without saying so, the
+     image stays, with a note.  The `uki` layout (GF8): only the dist-kernel's
      prebuilt `generic-uki` with no generator, kept as restored in
      `ESP/EFI/Linux` (each checked against the dump's size, or noted where
      the dump has none), nothing remade.  Refused by name: genkernel, an unknown generator (images in

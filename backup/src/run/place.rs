@@ -251,94 +251,234 @@ pub fn install_again(dir: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bko_holt::testutil::TempDir;
+    use std::ffi::OsStr;
+    use std::fs::{canonicalize, create_dir, create_dir_all, write};
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    /// A new folder, by its real path.
+    fn real_dir() -> (TempDir, PathBuf) {
+        let t = TempDir::new("bkob-place");
+        let d = canonicalize(t.path()).unwrap();
+        (t, d)
+    }
 
     fn put(dir: &Path, name: &str) {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join(name), b"").unwrap();
+        create_dir_all(dir).unwrap();
+        write(dir.join(name), "").unwrap();
+    }
+
+    fn places(local: PathBuf, package: PathBuf) -> Places {
+        Places { local, package }
     }
 
     #[test]
-    fn which_folder() {
-        let t = bko_holt::testutil::TempDir::new("bkob-place");
-        let d = std::fs::canonicalize(t.path()).unwrap();
-        // /usr/local a link, as an ostree system's.
-        std::fs::create_dir_all(d.join("var/usrlocal/lib/backotter")).unwrap();
-        std::os::unix::fs::symlink("var/usrlocal", d.join("local")).unwrap();
-        let p = Places {
-            local: d.join("local/lib/backotter"),
-            package: d.join("libexec/backotter"),
-        };
-        let real = d.join("var/usrlocal/lib/backotter/bko-backup");
-        assert_eq!(p.kind_of(&real), Some(Kind::Local));
-        assert_eq!(p.kind_of(&p.local.join("bko-backup")), Some(Kind::Local));
-        // Replaced, or gone with its folder, since it started.
-        let gone = p.package.join("bko-backup (deleted)");
-        assert_eq!(p.kind_of(&gone), Some(Kind::Package));
-        // The earlier bundle's, which a setup has just replaced.
-        let old = d.join("var/usrlocal/lib/.backotter.new/bko-backup (deleted)");
-        assert_eq!(p.kind_of(&old), Some(Kind::Local));
-        for other in ["", "/", "/bko-backup"] {
-            assert_eq!(p.kind_of(Path::new(other)), None, "{other}");
-        }
-        let elsewhere = d.join("unpacked/linux-amd64/bko-backup");
-        put(elsewhere.parent().unwrap(), "bko-backup");
-        assert_eq!(p.kind_of(&elsewhere), None);
-        assert_eq!(p.kind_of(&d.join("libexec/bko-backup")), None);
+    fn known_folders() {
+        let (local, package) = ("/usr/local/lib/backotter", "/usr/libexec/backotter");
+        assert_eq!([LOCAL, PACKAGE], [local, package]);
+        assert_eq!([SBIN, BIN], ["/usr/local/sbin", "/usr/local/bin"]);
+        let p = Places::default();
+        assert_eq!([p.local, p.package], [local, package].map(PathBuf::from));
+    }
 
-        // None installed: the tarball's folder, for setup too.
-        let local = || (p.local.clone(), false);
-        assert_eq!(p.for_command(&elsewhere).unwrap(), local());
-        assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
-        assert!(p.for_install(&elsewhere, false).unwrap());
-        // The tarball's alone.
-        put(&p.local, SUMS);
-        assert_eq!(p.for_command(&elsewhere).unwrap(), local());
-        assert_eq!(p.for_command(&real).unwrap(), (p.local.clone(), true));
-        assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
-        assert_eq!(p.for_setup(&real).unwrap(), Kind::Local);
-        assert!(!p.for_install(&elsewhere, false).unwrap());
-        // An empty folder a package left is none.
-        std::fs::create_dir_all(&p.package).unwrap();
-        assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
-        // Both, one of them in part.
-        put(&p.package, "bko-holt");
-        let theirs = p.package.join("bko-backup");
-        for exe in [&elsewhere, &real, &theirs] {
-            let e = p.for_setup(exe).unwrap_err();
-            assert_eq!((e.exit, e.code), (Exit::Refused, "two_bundles"));
-            for part in [&p.local, &p.package] {
-                assert!(e.text.contains(&part.display().to_string()), "{e:?}");
+    #[test]
+    fn folder_beside() {
+        let odd = OsStr::from_bytes(b"/lib/b\xff");
+        for (dir, new) in [
+            (OsStr::new(LOCAL), Some("/usr/local/lib/.backotter.new")),
+            (OsStr::new("a.b"), Some(".a.b.new")),
+            (odd, Some("/lib/.b\u{fffd}.new")),
+            (OsStr::new("/"), None),
+        ] {
+            assert_eq!(beside(Path::new(dir)), new.map(PathBuf::from), "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn how_to_install_again() {
+        let package = "install the backotter package again";
+        let tarball = "install the bundle (`bko-backup setup`, run from its unpacked tarball)";
+        for (dir, what) in [
+            (PACKAGE, package),
+            ("/usr/libexec/backotter/", package),
+            (LOCAL, tarball),
+            ("/usr/libexec/backotter/old", tarball),
+        ] {
+            assert_eq!(install_again(Path::new(dir)), what, "{dir}");
+        }
+    }
+
+    /// Most of the programs aren't there: replaced or removed since they
+    /// started.
+    #[test]
+    fn whose_program() {
+        let (_t, d) = real_dir();
+        // /usr/local a link, as an ostree system's.  The package's folder
+        // isn't there, nor is anything named `gone`.
+        put(&d.join("var/lib/backotter"), "bko-backup");
+        create_dir(d.join("libexec")).unwrap();
+        symlink("var", d.join("local")).unwrap();
+        symlink("var/lib/backotter", d.join("alias")).unwrap();
+        symlink("lib/backotter/bko-backup", d.join("var/bko")).unwrap();
+        let at = |local, package| places(d.join(local), d.join(package));
+        let usual = at("local/lib/backotter", "libexec/backotter");
+        let gone = at("local/gone/backotter", "gone/libexec/backotter");
+        let same = at("local/lib/backotter", "alias");
+        let (local, package) = (Some(Kind::Local), Some(Kind::Package));
+        for (p, exe, kind) in [
+            (&usual, "local/lib/backotter/bko-backup", local),
+            (&usual, "var/lib/backotter/bko-backup", local),
+            (&usual, "alias/bko-backup", local),
+            (&usual, "libexec/backotter/bko-backup (deleted)", package),
+            // The earlier bundle's, which a setup has just replaced.
+            (&usual, "var/lib/.backotter.new/bko-backup (deleted)", local),
+            (&usual, "libexec/.backotter.new/bko-backup", None),
+            // Near them, or a link to one's program.
+            (&usual, "var/lib/bko-backup", None),
+            (&usual, "local/lib/backotter/below/bko-backup", None),
+            (&usual, "libexec/bko-backup", None),
+            (&usual, "var/bko", None),
+            // The folder above gone too: only the very same path will do.
+            (&gone, "local/gone/backotter/bko-backup", local),
+            (&gone, "var/gone/backotter/bko-backup", None),
+            (&gone, "gone/libexec/backotter/bko-backup", package),
+            // One folder by two names.
+            (&same, "var/lib/backotter/bko-backup", package),
+        ] {
+            assert_eq!(p.kind_of(&d.join(exe)), kind, "{exe} of {p:?}");
+        }
+        for exe in ["", "/", "/bko-backup"] {
+            assert_eq!(usual.kind_of(Path::new(exe)), None, "{exe:?}");
+        }
+    }
+
+    /// What may be in the place of a folder, the tarball's or the package's.
+    #[test]
+    fn what_counts_as_installed() {
+        let (_t, d) = real_dir();
+        for name in ["bko-backup", "bko-holt", "rustic-bko", "SHA256SUMS"] {
+            put(&d.join("only").join(name), name);
+        }
+        put(&d.join("only/backotter-get"), "backotter-get");
+        create_dir(d.join("dead link in it")).unwrap();
+        symlink("nowhere", d.join("dead link in it/bko-backup")).unwrap();
+        symlink("only/bko-holt", d.join("link")).unwrap();
+        symlink("loop", d.join("loop")).unwrap();
+        create_dir(d.join("empty")).unwrap();
+        write(d.join("file"), "").unwrap();
+        let (elsewhere, none) = (d.join("unpacked/bko-backup"), d.join("none"));
+        for (what, counts) in [
+            ("only/bko-backup", true),
+            ("only/bko-holt", true),
+            ("only/rustic-bko", true),
+            ("only/SHA256SUMS", true),
+            ("only/backotter-get", false),
+            ("dead link in it", true),
+            ("link", true),
+            // (Not even root can look into it.)
+            ("loop", true),
+            ("empty", false),
+            ("file", false),
+            ("not there", false),
+        ] {
+            let dir = d.join(what);
+            let first = places(dir.clone(), none.clone()).for_install(&elsewhere, true);
+            assert_eq!(first, Ok(!counts), "the tarball's: {what}");
+            let used = places(none.clone(), dir.clone()).for_command(&elsewhere);
+            let folder = if counts { dir } else { none.clone() };
+            assert_eq!(used, Ok((folder, false)), "the package's: {what}");
+        }
+    }
+
+    // The refusals, in short.
+    const WHICH: &str = "run which of the two?";
+    const TWICE: &str = "installed twice";
+    const SECOND: &str = "would be a second one";
+    const MANAGED: &str = "the package manager's to install";
+
+    /// Each refusal that EXE may get, word for word.
+    fn refusals(exe: &Path, p: &Places) -> [(&'static str, Stop); 4] {
+        let (exe, local, package) = (exe.display(), p.local.display(), p.package.display());
+        let which = format!(
+            "{exe} isn't an installed bko-backup, and two are: \
+             run {local}/bko-backup or {package}/bko-backup"
+        );
+        let twice = format!(
+            "BackOtter is installed twice: a tarball's in {local}, a package's in {package}. \
+             Keep one. The package's: remove {local} and the links /usr/local/sbin/bko-backup \
+             and /usr/local/bin/backotter-get, then run `{package}/bko-backup setup`. \
+             The tarball's: remove the package with the system's package manager, then run setup \
+             again. Setup keeps the settings, and has the daily runs start the one kept"
+        );
+        let second = format!(
+            "BackOtter's package is installed, in {package}: this would add a second one in \
+             {local}. Run `{package}/bko-backup setup`, or remove the package first"
+        );
+        let managed =
+            format!("{exe} is the package's: the system's package manager puts it in its place");
+        let stop = |code, text| Stop::new(Exit::Refused, code, text);
+        [
+            (WHICH, stop("two_bundles", which)),
+            (TWICE, stop("two_bundles", twice)),
+            (SECOND, stop("package_installed", second)),
+            (MANAGED, stop("package_installed", managed)),
+        ]
+    }
+
+    #[test]
+    fn what_each_program_may_do() {
+        let (_t, d) = real_dir();
+        // What is installed, and the folder the program is in.  Then what the
+        // program gets: as a command, the folder of the bundle it uses; as
+        // setup, a `Kind`; as `install`, without and with `--switch`, whether
+        // its bundle is the first in `local`.  Or one of the refusals above.
+        for (installed, from, command, setup, install, switch) in [
+            ("none", "elsewhere", "local", "Local", "first", "first"),
+            ("none", "local", "its own", "Local", "first", "first"),
+            ("none", "package", "its own", "Package", MANAGED, MANAGED),
+            ("local", "elsewhere", "local", "Local", "again", "again"),
+            ("local", "local", "its own", "Local", "again", "again"),
+            ("local", "package", "its own", "Package", MANAGED, MANAGED),
+            ("package", "elsewhere", "package", SECOND, SECOND, "first"),
+            ("package", "local", "its own", SECOND, SECOND, "first"),
+            ("package", "package", "its own", "Package", MANAGED, MANAGED),
+            ("both", "elsewhere", WHICH, TWICE, TWICE, "again"),
+            ("both", "local", "its own", TWICE, TWICE, "again"),
+            ("both", "package", "its own", TWICE, MANAGED, MANAGED),
+        ] {
+            let row = format!("installed: {installed}; run from: {from}");
+            let at = d.join(&row);
+            let p = places(at.join("local"), at.join("package"));
+            // An empty folder is no bundle, a part of one is.
+            create_dir_all(&p.local).unwrap();
+            create_dir_all(&p.package).unwrap();
+            if ["local", "both"].contains(&installed) {
+                put(&p.local, "SHA256SUMS");
             }
-        }
-        let e = p.for_command(&elsewhere).unwrap_err();
-        assert_eq!((e.exit, e.code), (Exit::Refused, "two_bundles"));
-        // An installed one's own runs go on with its own.
-        assert_eq!(p.for_command(&real).unwrap(), (p.local.clone(), true));
-        assert_eq!(p.for_command(&theirs).unwrap(), (p.package.clone(), true));
-        // `install`: from either tarball's program, once a switch is asked for.
-        for exe in [&elsewhere, &real] {
-            assert_eq!(p.for_install(exe, false).unwrap_err().code, "two_bundles");
-            assert!(!p.for_install(exe, true).unwrap());
-        }
-        for switch in [false, true] {
-            let e = p.for_install(&theirs, switch).unwrap_err();
-            assert_eq!((e.exit, e.code), (Exit::Refused, "package_installed"));
-        }
-        // The package's alone.
-        std::fs::remove_file(p.local.join(SUMS)).unwrap();
-        assert_eq!(p.for_setup(&theirs).unwrap(), Kind::Package);
-        let there = (p.package.clone(), false);
-        assert_eq!(p.for_command(&elsewhere).unwrap(), there);
-        for exe in [&elsewhere, &real] {
-            let e = p.for_setup(exe).unwrap_err();
-            assert_eq!((e.exit, e.code), (Exit::Refused, "package_installed"));
-            let run = format!("`{} setup`", theirs.display());
-            assert!(e.text.contains(&run), "{e:?}");
-            assert_eq!(
-                p.for_install(exe, false).unwrap_err().code,
-                "package_installed"
-            );
-            assert!(p.for_install(exe, true).unwrap(), "the first one there");
+            if ["package", "both"].contains(&installed) {
+                put(&p.package, "bko-holt");
+            }
+            // Any name will do; a refusal shows an odd one as well as it can.
+            let exe = at.join(from).join(OsStr::from_bytes(b"bko\xff"));
+            let refused = |stop: Stop| {
+                let known = refusals(&exe, &p).into_iter().find(|(_, s)| *s == stop);
+                known.map_or_else(|| format!("{stop:?}"), |(short, _)| short.into())
+            };
+            let used = |(dir, own): (PathBuf, bool)| {
+                if own {
+                    assert_eq!(dir, at.join(from), "{row}");
+                    return "its own".into();
+                }
+                dir.strip_prefix(&at).unwrap().display().to_string()
+            };
+            let first = |first| if first { "first" } else { "again" }.into();
+            let got = [
+                p.for_command(&exe).map_or_else(refused, used),
+                p.for_setup(&exe).map_or_else(refused, |k| format!("{k:?}")),
+                p.for_install(&exe, false).map_or_else(refused, first),
+                p.for_install(&exe, true).map_or_else(refused, first),
+            ];
+            assert_eq!(got, [command, setup, install, switch], "{row}");
         }
     }
 }

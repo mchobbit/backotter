@@ -2,7 +2,7 @@
 //! during a backup"; build step DI1).  The bundle's bko-holt and rustic-bko
 //! are read once, their sums checked (run/bundle.rs), and those very bytes
 //! written into the command's private folder (RAM, 0700).  The copy is what
-//! the command starts to its end: a package manager or setup may put
+//! the command starts throughout its run: a package manager or setup may put
 //! another file at the installed path meanwhile, and what was checked is
 //! still what runs.
 //!
@@ -21,13 +21,13 @@ use std::sync::Arc;
 /// A program to start: by its path, or its checked copy.
 #[derive(Debug, Clone)]
 pub struct Program {
-    /// Its path, as messages, logs and its first argument say it.
+    /// Its path, as messages, logs and its `argv[0]` say it.
     name: PathBuf,
     copy: Option<Arc<Copy>>,
 }
 
-/// The copy, in a folder of its own, both removed when the last `Program`
-/// that has it goes.
+/// The copy, alone in a folder of its own.  Both are removed when the last
+/// `Program` that has it goes.
 #[derive(Debug)]
 struct Copy {
     at: PathBuf,
@@ -36,8 +36,8 @@ struct Copy {
 impl Drop for Copy {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.at);
-        if let Some(d) = self.at.parent() {
-            let _ = std::fs::remove_dir(d);
+        if let Some(folder) = self.at.parent() {
+            let _ = std::fs::remove_dir(folder);
         }
     }
 }
@@ -86,31 +86,31 @@ impl Program {
     /// What starts it, for as long as this lives: also what to give
     /// another program that starts it (`--archiver`).
     pub fn start(&self) -> &Path {
-        self.copy.as_ref().map_or(&self.name, |c| &c.at)
+        self.copy.as_ref().map_or(&self.name, |copy| &copy.at)
     }
 }
 
 impl From<PathBuf> for Program {
     fn from(name: PathBuf) -> Self {
-        Program { name, copy: None }
+        Self { name, copy: None }
     }
 }
 
 impl From<&Path> for Program {
     fn from(name: &Path) -> Self {
-        Program::from(name.to_path_buf())
+        name.to_path_buf().into()
     }
 }
 
 impl From<&PathBuf> for Program {
     fn from(name: &PathBuf) -> Self {
-        Program::from(name.clone())
+        name.clone().into()
     }
 }
 
 impl From<&str> for Program {
     fn from(name: &str) -> Self {
-        Program::from(PathBuf::from(name))
+        PathBuf::from(name).into()
     }
 }
 

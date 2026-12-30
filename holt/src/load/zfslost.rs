@@ -56,10 +56,11 @@ struct Set {
     hidden: bool,
     /// It is of a pool that the stick didn't open (`By`), mounted or not.
     beside: bool,
-    /// What it refers to, and a volume's size.
+    /// What it refers to.
     bytes: Option<u64>,
+    /// How big a volume is (None: a dataset, or the dump doesn't say).
     size: Option<u64>,
-    /// What its snapshots hold, about: by our reckoning (`sets`).
+    /// What its snapshots hold, about: by our reckoning (`Dump::snapshots`).
     snapshots: u64,
     kind: Kind,
 }
@@ -68,33 +69,38 @@ struct Set {
 enum Kind {
     /// It may be the only copy of what is in it.
     Lost,
-    /// `SMALL`.
+    /// It holds as good as nothing (`SMALL`).
     Small,
     /// As good as nothing, but its snapshots hold more than `OWN`.
     Snapshots,
-    /// `OWN`.
+    /// A clone with as good as nothing of its own (`OWN`).
     Clone,
 }
 
 impl Set {
-    /// It, in a list.
+    /// It, in a problem's list.
     fn shown(&self) -> String {
-        let used = self.bytes.map(human);
-        let of = match (self.volume, self.size.map(human), used) {
-            (true, Some(size), Some(used)) => {
-                let hid = if self.hidden { ", hidden" } else { "" };
-                format!(" ({size}, {used} of it used{hid})")
-            }
-            (_, _, Some(used)) if self.hidden => format!(" ({used}, hidden)"),
-            (_, _, Some(used)) => format!(" ({used})"),
-            _ => String::new(),
-        };
+        // autorewritten
         let what = if self.volume { "volume" } else { "dataset" };
-        format!("{what} {}{of}", self.name)
+        let Some(used) = self.bytes.map(human) else {
+            return format!("{what} {}", self.name);
+        };
+        let room = match self.size {
+            Some(size) => format!("{}, {used} of it used", human(size)),
+            None => used,
+        };
+        let hidden = if self.hidden { ", hidden" } else { "" };
+        format!("{what} {} ({room}{hidden})", self.name)
     }
 }
 
-/// Who made LAYOUT.  bko-backup's and the rescue stick's have `snapshot_root`; the
+/// Whether the dataset or volume NAME is TOP, or below it.
+fn is_within(name: &str, top: &str) -> bool {
+    let rest = name.strip_prefix(top);
+    rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+}
+
+/// Who made a layout.  bko-backup's and the rescue stick's have `snapshot_root`; the
 /// stick's has the pools that it opened, one at least, under its own root (`altroot`:
 /// `STICK`).
 struct By<'a> {
@@ -110,16 +116,13 @@ struct By<'a> {
 
 impl<'a> By<'a> {
     fn of(layout: &'a Layout) -> Self {
-        let list = layout
-            .v
-            .at(&["storage", "left_out"])
-            .and_then(Value::as_array);
+        // autorewritten
+        let list = layout.v.at(&["storage", "left_out"]);
+        let list = list.and_then(Value::as_array);
         let pools = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
-        let (its, beside): (Vec<_>, Vec<_>) = pools
-            .iter()
-            .partition(|p| p.str_at(&["properties", "altroot"]) == Some(STICK));
-        let stick = !its.is_empty();
-        let beside = beside.into_iter().filter(|_| stick);
+        let opened = |p: &Value| p.str_at(&["properties", "altroot"]) == Some(STICK);
+        let stick = pools.iter().any(opened);
+        let beside = pools.iter().filter(|p| stick && !opened(p));
         Self {
             tool: !stick && (list.is_some() || layout.v.get(rootmeta::KEY).is_some()),
             beside: beside.filter_map(|p| p.get_str("name")).collect(),
@@ -127,8 +130,8 @@ impl<'a> By<'a> {
         }
     }
 
-    /// Whether bko-backup read D, unmounted: it does so where a restore mounts D again,
-    /// and makes no backup where it can't, unless D is left out (in the list).
+    /// Whether bko-backup read dataset D, unmounted: it does so where a restore mounts D
+    /// again, and makes no backup where it can't, unless D is left out (in the list).
     fn read(&self, d: &Value) -> bool {
         let at = d.get_str("mountpoint").unwrap_or_default();
         self.tool
@@ -137,19 +140,22 @@ impl<'a> By<'a> {
             && d.get_str("keystatus") != Some("unavailable")
     }
 
-    /// Whether the list, if there is one, has dataset or volume SET, or it isn't
-    /// there because it is in the backup.  Not what an older version passed over
-    /// (`OLD_SMALL`): the list hasn't that.
+    /// Whether the list, if there is one, settles SET: it has it, so that is asked about, or
+    /// it hasn't, because SET is in the backup.  Not so for what an older version passed
+    /// over in silence (`OLD_SMALL`): that is settled only where the list does name it.
     fn answers(&self, set: &Set) -> bool {
+        // autorewritten
         let Some(list) = &self.list else {
             return false;
         };
-        let named = |x: &&str| {
-            let of = x.strip_prefix("ZFS dataset ");
-            let below = of.and_then(|n| set.name.strip_prefix(n.split(" (").next()?));
-            below.is_some_and(|b| b.is_empty() || b.starts_with('/'))
+        let passed_over = !set.volume && set.bytes.is_some_and(|b| b <= OLD_SMALL);
+        let names_it = |line: &&str| {
+            // ("ZFS dataset tank/x (/its/mountpoint)": all below it is left out too.)
+            let left_out = line.strip_prefix("ZFS dataset ");
+            let left_out = left_out.and_then(|l| l.split(" (").next());
+            left_out.is_some_and(|top| is_within(&set.name, top))
         };
-        set.volume || set.bytes.is_none_or(|b| b > OLD_SMALL) || list.iter().any(named)
+        !passed_over || list.iter().any(names_it)
     }
 }
 

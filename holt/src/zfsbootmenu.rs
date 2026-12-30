@@ -419,82 +419,75 @@ fn is_efi_program(path: &str) -> bool {
         && path.rsplit_once('.').is_some_and(|(_, ext)| is(ext, "efi"))
 }
 
+/// The files of a /boot that `ZFSBootMenu` boots from, by name.
+#[derive(Default)]
+struct BootFiles {
+    kernels: Vec<String>,
+    initramfs: Vec<String>,
+}
+
 /// The files in a /boot directory `ZFSBootMenu` takes for kernels and
 /// initramfs images (its own patterns: vmlinuz*, vmlinux*, linux*,
 /// kernel*; initramfs*, initrd*).
-fn boot_files(sys: &Sys, dir: &str) -> (Vec<String>, Vec<String>) {
-    let mut kernels = Vec::new();
-    let mut initramfs = Vec::new();
-    for f in sys.list(dir) {
-        if !sys.is_file(&format!("{dir}/{f}")) {
+fn boot_files(sys: &Sys, dir: &str) -> BootFiles {
+    // autorewritten
+    let mut files = BootFiles::default();
+    for name in sys.list(dir) {
+        if !sys.is_file(&format!("{dir}/{name}")) {
             continue;
         }
-        if ["vmlinuz", "vmlinux", "linux", "kernel"]
-            .iter()
-            .any(|p| f.starts_with(p))
-        {
-            kernels.push(f);
-        } else if f.starts_with("initramfs") || f.starts_with("initrd") {
-            initramfs.push(f);
+        let starts = |with: &[&str]| with.iter().any(|w| name.starts_with(w));
+        if starts(&["vmlinuz", "vmlinux", "linux", "kernel"]) {
+            files.kernels.push(name);
+        } else if starts(&["initramfs", "initrd"]) {
+            files.initramfs.push(name);
         }
     }
-    (kernels, initramfs)
+    files
 }
 
 /// An inactive BE's /boot listing: its dataset (or the child mounted at
-/// /boot) mounted read-only under dump's run directory, read, unmounted at
-/// once.  None (said) when it can't be.
-fn inactive_boot(sys: &Sys, be: &BootEnv) -> Option<(Vec<String>, Vec<String>)> {
-    if !sys.privileged || !safe_name(&be.name, b"-_.+") {
+/// /boot) mounted read-only under dump's run directory
+/// (`/run/bko-holt/zbm-be-NAME`), read, unmounted at once.  None when it
+/// can't be: said when the mount can't be made, unsaid when dump isn't
+/// privileged, the BE's name isn't safe in a path or no command runs
+/// (--sysroot, `Sys::with_mount`).
+fn inactive_boot(sys: &Sys, be: &BootEnv) -> Option<BootFiles> {
+    // autorewritten
+    let name = &be.name;
+    if !sys.privileged || !safe_name(name, b"-_.+") {
         return None;
     }
-    let (ds, legacy, rel) = match be.children.iter().find(|c| c.mountpoint == "/boot") {
-        Some(c) => (c.dataset.as_str(), c.legacy(), ""),
-        None => (be.dataset.as_str(), be.legacy(), "/boot"),
+    let (ds, legacy, boot) = match be.children.iter().find(|c| c.mountpoint == "/boot") {
+        Some(child) => (&child.dataset, false, ""),
+        None => (&be.dataset, be.legacy(), "/boot"),
     };
-    // Where dump mounts the inactive BE, read-only, to list its /boot:
-    // `/run/bko-holt/zbm-be-NAME`.
-    let at = format!("{RUN_DIR}/zbm-be-{}", be.name);
+    let at = format!("{RUN_DIR}/zbm-be-{name}");
     let words = RoMountWords {
-        cant_make: format!(
-            "ZFSBootMenu: can't make {at} to read boot environment {}'s /boot",
-            be.name
-        ),
+        cant_make: format!("ZFSBootMenu: can't make {at} to read boot environment {name}'s /boot"),
         mount_failed: format!(
-            "ZFSBootMenu: a read-only mount of {ds} at {at} failed, so boot.zfsbootmenu doesn't list boot environment {}'s kernels",
-            be.name
+            "ZFSBootMenu: a read-only mount of {ds} at {at} failed, so boot.zfsbootmenu doesn't list boot environment {name}'s kernels"
         ),
         still_mounted: format!(
             "ZFSBootMenu: {ds} is still mounted read-only at {at}; `umount {at}` when this dump is done"
         ),
     };
-    sys.with_ro_mount(
-        "zfs",
-        &crate::zfs_be::ro_options(legacy),
-        ds,
-        &at,
-        &words,
-        |at| boot_files(sys, &format!("{at}{rel}")),
-    )
+    let options = crate::zfs_be::ro_options(legacy);
+    sys.with_ro_mount("zfs", &options, ds, &at, &words, |at| {
+        boot_files(sys, &format!("{at}{boot}"))
+    })
 }
 
-/// A dataset's local or inherited user property K, from the dump's
-/// tools.datasets (the nearest ancestor that sets it), with where it was
-/// set.
-fn user_prop(tools: &Value, ds: &str, k: &str) -> Option<(String, String)> {
-    let datasets = tools.get("datasets").and_then(Value::as_array)?;
-    let mut name = ds;
-    loop {
-        if let Some(v) = datasets
-            .iter()
-            .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
-            .and_then(|d| d.at(&["properties", k, "value"]))
-            .and_then(Value::as_str)
-        {
-            return Some((v.to_string(), name.to_string()));
-        }
-        name = name.rsplit_once('/')?.0;
-    }
+/// The user property KEY of the dataset DS, its own or inherited: its value
+/// and the dataset that sets it, the nearest of DS and its ancestors in the
+/// dump's tools.datasets (which has a property only where it is set).
+fn user_prop<'a>(tools: &'a Value, ds: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
+    let datasets = tools.arr_at(&["datasets"]);
+    let mut upwards = std::iter::successors(Some(ds), |name| Some(name.rsplit_once('/')?.0));
+    upwards.find_map(|name| {
+        let dataset = datasets.iter().find(|d| d.get_str("name") == Some(name))?;
+        Some((dataset.str_at(&["properties", key, "value"])?, name))
+    })
 }
 
 /// Whether the running / is a ZFS boot environment (`ZFSBootMenu`'s rule).
@@ -505,71 +498,59 @@ pub(crate) fn root_is_be(bes: &[BootEnv]) -> bool {
 /// boot.zfsbootmenu: the images, the pools holding BEs (with their
 /// bootfs), and the BEs (`crate::zfs_be::list` of the dump's `tools`).
 pub(crate) fn json(sys: &Sys, images: &[Image], tools: &Value) -> Value {
-    let bes: Vec<BootEnv> = crate::zfs_be::list(tools)
-        .into_iter()
-        .filter(|b| b.rule == Rule::ZfsBootMenu)
-        .collect();
-    let mut pools: Vec<String> = Vec::new();
-    for b in &bes {
-        if !pools.contains(&b.pool) {
-            pools.push(b.pool.clone());
-        }
-    }
-    let bootfs = |pool: &str| {
-        tools
-            .get("imported_pools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|p| p.get("name").and_then(Value::as_str) == Some(pool))
-            .and_then(|p| p.at(&["properties", "bootfs"]))
-            .and_then(Value::as_str)
-            .filter(|b| *b != "-")
-            .map(str::to_string)
-    };
-    let pools_json: Vec<Value> = pools
-        .iter()
-        .map(|p| {
-            Obj::new()
-                .set("name", p.as_str())
-                .set("bootfs", bootfs(p))
-                .build()
-        })
-        .collect();
-    let mut list = Vec::new();
-    for be in &bes {
-        let files = if be.locked {
-            None
-        } else if !be.inactive() {
-            Some(boot_files(sys, "/boot"))
-        } else {
-            inactive_boot(sys, be)
-        };
-        let cl = user_prop(tools, &be.dataset, COMMANDLINE);
-        list.push(
-            Obj::new()
-                .set("name", be.name.as_str())
-                .set("dataset", be.dataset.as_str())
-                .set("pool", be.pool.as_str())
-                .set("bootfs", be.bootfs)
-                .set("mounted", be.mounted)
-                .set("origin", be.origin.clone())
-                .set("commandline", cl.as_ref().map(|(v, _)| v.clone()))
-                .set("commandline_from", cl.map(|(_, d)| d))
-                .set("locked", be.locked)
-                .set("read", files.is_some())
-                .set(
-                    "kernels",
-                    files.as_ref().map(|f| f.0.clone()).unwrap_or_default(),
-                )
-                .set("initramfs", files.map(|f| f.1).unwrap_or_default())
-                .build(),
-        );
-    }
+    // autorewritten
+    let mut bes = crate::zfs_be::list(tools);
+    bes.retain(|be| be.rule == Rule::ZfsBootMenu);
+    // The BEs come by dataset name, so each pool's are together.
+    let mut pools: Vec<&str> = bes.iter().map(|be| be.pool.as_str()).collect();
+    pools.dedup();
+    let pools: Vec<Value> = pools.iter().map(|name| pool_json(tools, name)).collect();
+    let bes: Vec<Value> = bes.iter().map(|be| be_json(sys, tools, be)).collect();
     Obj::new()
         .set("images", images.iter().map(Image::json).collect::<Vec<_>>())
-        .set("pools", pools_json)
-        .set("bes", list)
+        .set("pools", pools)
+        .set("bes", bes)
+        .build()
+}
+
+/// An entry of boot.zfsbootmenu's `pools`: the pool NAME and its bootfs
+/// (`zpool get` prints "-" for none).
+fn pool_json(tools: &Value, name: &str) -> Value {
+    let bootfs = tools
+        .arr_at(&["imported_pools"])
+        .iter()
+        .find(|p| p.get_str("name") == Some(name))
+        .and_then(|p| p.str_at(&["properties", "bootfs"]))
+        .filter(|bootfs| *bootfs != "-");
+    Obj::new().set("name", name).set("bootfs", bootfs).build()
+}
+
+/// An entry of boot.zfsbootmenu's `bes`.
+fn be_json(sys: &Sys, tools: &Value, be: &BootEnv) -> Value {
+    // autorewritten
+    let files = if be.locked {
+        None
+    } else if be.inactive() {
+        inactive_boot(sys, be)
+    } else {
+        Some(boot_files(sys, "/boot"))
+    };
+    let read = files.is_some();
+    let BootFiles { kernels, initramfs } = files.unwrap_or_default();
+    let (commandline, set_on) = user_prop(tools, &be.dataset, COMMANDLINE).unzip();
+    Obj::new()
+        .set("name", be.name.as_str())
+        .set("dataset", be.dataset.as_str())
+        .set("pool", be.pool.as_str())
+        .set("bootfs", be.bootfs)
+        .set("mounted", be.mounted)
+        .set("origin", be.origin.as_deref())
+        .set("commandline", commandline)
+        .set("commandline_from", set_on)
+        .set("locked", be.locked)
+        .set("read", read)
+        .set("kernels", kernels)
+        .set("initramfs", initramfs)
         .build()
 }
 

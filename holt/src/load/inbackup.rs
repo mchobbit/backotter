@@ -170,146 +170,437 @@ fn up_to_first(text: &str, end: char) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Value;
     use crate::load::{Parsed, parse_args};
     use crate::sys::Runner;
     use crate::testutil::Tree;
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// The archiver's answer, and what it was asked.
-    struct Says(Result<String, String>, Rc<RefCell<Vec<String>>>);
+    const EXE: &str = "/usr/sbin/rustic-bko";
+    /// A run's arguments with a password that can be read again.
+    const PW: &[&str] = &["--repo", "/srv/r", "--password-file", "/k/pw"];
 
-    impl Runner for Says {
-        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
-            None
+    /// The archiver's word for a snapshot without the path asked for.
+    const NOT_THERE: &str = "Node `etc` not found in tree.";
+
+    /// The archiver: what it says to `ls` and to `dump`, and its questions,
+    /// each with the variables it got.
+    struct Archiver {
+        ls: Result<String, String>,
+        dump: Result<String, String>,
+        asked: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Runner for Archiver {
+        fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+            panic!("no question for the archiver: {prog} {args:?}")
         }
 
         fn run_archiver(
             &self,
-            path: &str,
+            _: &str,
             args: &[&str],
             _: &[(String, String)],
-            asks: bool,
+            _: bool,
         ) -> Result<String, String> {
-            assert!(!asks);
-            self.1.borrow_mut().push(format!("{path} {}", args.join(" ")));
-            self.0.clone()
+            panic!("asked without a time limit: {args:?}")
+        }
+
+        fn ask_archiver(
+            &self,
+            path: &str,
+            args: &[&str],
+            env: &[(String, String)],
+        ) -> Result<String, String> {
+            let vars = env.iter().map(|(k, v)| format!("{k}={v}"));
+            let words = [path].into_iter().chain(args.iter().copied());
+            let line: Vec<String> = vars.chain(words.map(str::to_string)).collect();
+            self.asked.borrow_mut().push(line.join(" "));
+            if args.contains(&"dump") {
+                self.dump.clone()
+            } else {
+                self.ls.clone()
+            }
         }
     }
 
-    /// What the archiver is asked for a run with A, and the problems and notes
-    /// of its ANSWER.
-    fn asked(a: &[&str], answer: Result<&str, &str>) -> (Vec<String>, Vec<String>, Vec<String>) {
-        asked_of(true, a, answer)
+    /// What `check` asked, and what it said, as the documents carry it.
+    #[derive(Debug)]
+    struct Checked {
+        asked: Vec<String>,
+        problems: Vec<String>,
+        notes: Vec<String>,
     }
 
-    /// `asked`, of a dump with an fstab, or without.
-    fn asked_of(fstab: bool, a: &[&str], answer: Result<&str, &str>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    impl Checked {
+        /// The end of each question: its command and what it is of.
+        fn questions(&self) -> Vec<&str> {
+            self.asked
+                .iter()
+                .map(|l| l.split_once(" --no-progress ").unwrap().1)
+                .collect()
+        }
+    }
+
+    /// The corpus's dump of SYSTEM, with EDIT done to it.
+    fn layout(system: &str, edit: impl FnOnce(&mut Value)) -> Layout {
+        let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus");
+        let dump = std::fs::read_to_string(format!("{corpus}/{system}/src.json")).unwrap();
+        let mut v = crate::json::parse(&dump).unwrap();
+        edit(&mut v);
+        Layout::from_json(v).unwrap()
+    }
+
+    /// A FreeBSD named host1, with an /etc/fstab.
+    fn freebsd() -> Layout {
+        layout("freebsd15", |_| ())
+    }
+
+    fn options(args: &[&str]) -> Options {
+        let args = ["l.json"].iter().chain(args);
+        match parse_args(&args.map(ToString::to_string).collect::<Vec<_>>()).unwrap() {
+            Parsed::Run(o) => o,
+            Parsed::Help => unreachable!(),
+        }
+    }
+
+    /// `check`, where the archiver answers LS and DUMP.  What was found before
+    /// it stays, and stays first.
+    fn checked(
+        layout: &Layout,
+        opts: &Options,
+        exe: Option<&str>,
+        ls: Result<&str, &str>,
+        dump: Result<&str, &str>,
+    ) -> Checked {
+        let owned = |r: Result<&str, &str>| r.map(str::to_string).map_err(str::to_string);
         let t = Tree::new("load-inbackup");
-        let exe = "/usr/sbin/rustic-bko";
-        t.file(exe, "").file("/k/pw", "pw");
-        let log = Rc::default();
-        let says = Says(answer.map(str::to_string).map_err(str::to_string), Rc::clone(&log));
-        let sys = Sys::new(t.root(), Box::new(says), true);
-        let v: Vec<String> = [&["l.json", "--repo", "/srv/r"], a]
-            .concat()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        let Parsed::Run(o) = parse_args(&v).unwrap() else {
-            unreachable!()
+        t.file(EXE, "").file("/k/pw", "pw");
+        let asked = Rc::default();
+        let archiver = Archiver {
+            ls: owned(ls),
+            dump: owned(dump),
+            asked: Rc::clone(&asked),
         };
-        let dump = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/freebsd15/src.json");
-        let mut v = crate::json::parse(&std::fs::read_to_string(dump).unwrap()).unwrap();
-        if !fstab {
-            v.at_mut(&["storage", "fstab"]).unwrap().as_array_mut().unwrap().clear();
+        let sys = Sys::new(t.root(), Box::new(archiver), true);
+        let mut problems = Problems::from(vec!["a problem before"]);
+        let mut notes = vec![Note::from("a note before")];
+        check(&sys, layout, opts, exe, &mut problems, &mut notes);
+        assert_eq!(problems.0.remove(0).text, "a problem before");
+        assert_eq!(notes.remove(0).text, "a note before");
+        Checked {
+            asked: asked.take(),
+            problems: problems.0.iter().map(|p| p.to_json().compact()).collect(),
+            notes: notes.iter().map(|n| n.to_json().compact()).collect(),
         }
-        let lay = Layout::from_json(v).unwrap();
-        let (mut problems, mut notes) = (Problems::default(), Vec::new());
-        check(&sys, &lay, &o, Some(exe), &mut problems, &mut notes);
-        drop(sys);
-        (
-            Rc::into_inner(log).unwrap().into_inner(),
-            problems.texts(),
-            notes.iter().map(ToString::to_string).collect(),
-        )
     }
 
-    const PW: &[&str] = &["--password-file", "/k/pw"];
+    /// `checked` of the FreeBSD, for a run with PW and ARGS.
+    fn answered(args: &[&str], ls: Result<&str, &str>) -> Checked {
+        let opts = options(&[PW, args].concat());
+        checked(&freebsd(), &opts, Some(EXE), ls, Ok(""))
+    }
+
+    /// Whether a run with OPTS asks anything.
+    fn asks(opts: &Options) -> bool {
+        let c = checked(&freebsd(), opts, Some(EXE), Ok(""), Ok(""));
+        assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+        !c.asked.is_empty()
+    }
 
     #[test]
     fn a_backup_with_the_system_at_its_top_is_no_problem() {
-        fn with<'a>(a: &[&'a str]) -> Vec<&'a str> {
-            [PW, a].concat()
-        }
-        let (q, p, n) = asked(&with(&[]), Ok("fstab\n"));
+        let c = answered(&["--archiver-threads", "2"], Ok("fstab\n"));
+        let both = "BKO_ARCHIVER_THREADS=2 GOMAXPROCS=2 RAYON_NUM_THREADS=2 /usr/sbin/rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/r --password-file /k/pw --no-progress";
         assert_eq!(
-            q[0],
-            "/usr/sbin/rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/r --password-file /k/pw --no-progress ls latest:/etc/fstab"
+            c.asked,
+            [
+                format!("{both} ls latest:/etc/fstab"),
+                format!("{both} dump latest:/etc/rc.conf")
+            ]
         );
-        assert!(q.len() == 2 && q[1].ends_with(" --no-progress dump latest:/etc/rc.conf"), "{q:?}");
-        assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
-        let (q, p, _) = asked(&with(&["--snapshot", "1e2a93c1:/tmp/src"]), Ok("fstab\n"));
-        assert!(q[0].ends_with(" ls 1e2a93c1:/tmp/src/etc/fstab"), "{q:?}");
-        assert!(p.is_empty(), "{p:?}");
+        assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+    }
+
+    #[test]
+    fn a_system_below_the_snapshots_top_is_looked_for_there() {
+        let c = answered(&["--snapshot", "1e2a93c1:/tmp/src"], Ok("fstab\n"));
+        assert_eq!(
+            c.questions(),
+            [
+                "ls 1e2a93c1:/tmp/src/etc/fstab",
+                "dump 1e2a93c1:/tmp/src/etc/rc.conf"
+            ]
+        );
+        assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
     }
 
     /// A FreeBSD that has no /etc/fstab (loader.conf says where / is): its
     /// good backup was refused for want of one.
     #[test]
     fn a_freebsd_without_an_fstab_is_asked_for_etc_rc() {
-        let (q, p, _) = asked_of(false, PW, Ok("rc\n"));
-        assert!(q[0].ends_with(" ls latest:/etc/rc"), "{q:?}");
-        assert!(p.is_empty(), "{p:?}");
+        let bare = layout("freebsd15", |v| {
+            let fstab = v.at_mut(&["storage", "fstab"]).unwrap();
+            fstab.as_array_mut().unwrap().clear();
+        });
+        let c = checked(&bare, &options(PW), Some(EXE), Ok("rc\n"), Ok(""));
+        assert_eq!(
+            c.questions(),
+            ["ls latest:/etc/rc", "dump latest:/etc/rc.conf"]
+        );
+        assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+
+        let c = checked(&bare, &options(PW), Some(EXE), Err(NOT_THERE), Ok(""));
+        assert_eq!(
+            c.problems,
+            [
+                r#"{"code":"backup_unusable","text":"snapshot latest of the backup has no /etc/rc, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR","why":"no_system","snapshot":"latest"}"#
+            ]
+        );
+    }
+
+    /// Each system's own file; and of an image-based one, whose marker isn't
+    /// a plain system's, only that the snapshot can be read.  Only FreeBSD's
+    /// /etc/rc.conf is read.
+    #[test]
+    fn another_system_is_asked_one_question() {
+        let of_family = |family: &str| {
+            layout("freebsd15", |v| {
+                v.at_mut(&["os"]).unwrap().put("family", family);
+            })
+        };
+        for (system, layout, ls) in [
+            ("linux", layout("debian13", |_| ()), "ls latest:/etc/fstab"),
+            ("netbsd", of_family("netbsd"), "ls latest:/etc/fstab"),
+            ("illumos", of_family("illumos"), "ls latest:/etc/vfstab"),
+            ("redox", of_family("redox"), "ls latest:/etc/hostname"),
+            ("haiku", of_family("haiku"), "ls latest:/system"),
+            ("genode", of_family("genode"), "ls latest:/boot"),
+            ("ostree", layout("kinoite44", |_| ()), "ls latest:/"),
+        ] {
+            let renamed = Ok("hostname=other\n");
+            let c = checked(&layout, &options(PW), Some(EXE), Ok("x\n"), renamed);
+            assert_eq!(c.questions(), [ls], "{system}");
+            assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+        }
     }
 
     /// Each would have shown only after the disks were erased.
     #[test]
     fn a_backup_that_cannot_be_restored_is_a_problem() {
-        let none = "snapshot latest of the backup has no /etc/fstab, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR";
-        assert_eq!(asked(PW, Err("Node `etc` not found in tree.")).1, [none]);
-        let wrong = "The password that has been entered, seems to be incorrect.";
+        let c = answered(&["--snapshot", "1e2a93c1"], Err(NOT_THERE));
         assert_eq!(
-            asked(PW, Err(wrong)).1,
-            [format!("snapshot latest of the backup can't be read, so nothing is erased: {wrong}")]
+            c.problems,
+            [
+                r#"{"code":"backup_unusable","text":"snapshot 1e2a93c1 of the backup has no /etc/fstab, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR","why":"no_system","snapshot":"1e2a93c1"}"#
+            ]
         );
+        assert!(c.asked.len() == 1 && c.notes.is_empty(), "{c:?}");
+
+        let wrong = "The password that has been entered, seems to be incorrect.";
+        let c = answered(&[], Err(wrong));
+        assert_eq!(
+            c.problems,
+            [format!(
+                r#"{{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: {wrong}","why":"unread","snapshot":"latest"}}"#
+            )]
+        );
+        assert!(c.asked.len() == 1 && c.notes.is_empty(), "{c:?}");
+
+        // The path's absence is known, whatever else is said.
+        let all = "Node `etc` not found in tree: / is not a directory, and gave no answer in time";
+        let c = answered(&[], Err(all));
+        assert!(c.problems[0].contains(r#""why":"no_system""#), "{c:?}");
+        assert!(c.notes.is_empty(), "{c:?}");
     }
 
     #[test]
-    fn the_backup_of_another_machine_is_warned_of() {
-        let note = |dumps: &str, rc: &str| another_host(dumps, rc, "latest").map(|n| n.text);
-        let rc = "clear_tmp_enable=\"YES\"\nhostname=\"mbsd\" # mine\nsshd_enable=\"YES\"\n";
-        let w = note("fbsd15", rc).unwrap();
-        assert!(w.contains("named fbsd15, and snapshot latest of the backup has one named mbsd:"), "{w}");
-        assert_eq!(note("mbsd", rc), None);
-        assert_eq!(note("MBSD.example.org", rc), None);
-        for (dumps, rc) in [
-            ("fbsd15", ""),
-            ("fbsd15", "hostname=\"\"\n"),
-            ("fbsd15", "hostname=\"$(kenv x)\"\n"),
-            ("fbsd15", "#hostname=\"other\"\n"),
-            ("backotter", rc),
-            ("?", rc),
-        ] {
-            assert_eq!(note(dumps, rc), None, "{dumps} {rc}");
-        }
-        // The last one stands, as sh reads it.
-        assert_eq!(note("b", "hostname=a\nhostname='b'\n"), None);
+    fn the_archivers_words_are_shown_without_a_password() {
+        let c = answered(&[], Err("rest:https://me:pw@nas/r: no such host"));
+        assert_eq!(
+            c.problems,
+            [
+                r#"{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: rest:https://me:REDACTED@nas/r: no such host","why":"unread","snapshot":"latest"}"#
+            ]
+        );
+        let c = answered(
+            &[],
+            Err("rest:https://me:pw@nas/r gave no answer in 20 seconds"),
+        );
+        assert_eq!(
+            c.notes,
+            [
+                r#"{"code":"other","text":"whether the backup can be read wasn't checked: rest:https://me:REDACTED@nas/r gave no answer in 20 seconds"}"#
+            ]
+        );
+        // The password's own words don't count as the archiver's.
+        let c = answered(
+            &[],
+            Err("no route to 'rest:https://me:it gave no answer in 2@nas/r'"),
+        );
+        assert_eq!(
+            c.problems,
+            [
+                r#"{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: no route to 'rest:https://me:REDACTED@nas/r'","why":"unread","snapshot":"latest"}"#
+            ]
+        );
     }
 
     /// No answer in time says nothing of the backup; and where the question
     /// would ask for the password, or nothing is restored, none is put.
     #[test]
     fn when_nothing_is_known_the_run_goes_on() {
-        let (_, p, n) = asked(PW, Err("/usr/sbin/rustic-bko gave no answer in 20 seconds"));
-        assert!(p.is_empty(), "{p:?}");
-        assert_eq!(n, ["whether the backup can be read wasn't checked: /usr/sbin/rustic-bko gave no answer in 20 seconds"]);
-        // An /etc that is a symbolic link.
-        let (_, p, n) = asked(PW, Err("Node `etc` is not a directory."));
-        assert!(p.is_empty(), "{p:?}");
-        assert_eq!(n, ["whether the backup can be read wasn't checked: Node `etc` is not a directory."]);
-        for a in [&[][..], &["--password-file", "/k/pw", "--through", "format"][..]] {
-            assert!(asked(a, Err("no")).0.is_empty(), "{a:?}");
+        for said in [
+            "/usr/sbin/rustic-bko gave no answer in 20 seconds",
+            // An /etc that is a symbolic link.
+            "Node `etc` is not a directory.",
+        ] {
+            let c = answered(&[], Err(said));
+            assert_eq!(
+                c.notes,
+                [format!(
+                    r#"{{"code":"other","text":"whether the backup can be read wasn't checked: {said}"}}"#
+                )]
+            );
+            assert!(c.asked.len() == 1 && c.problems.is_empty(), "{c:?}");
+        }
+
+        let with = |more: &[&'static str]| options(&[PW, more].concat());
+        let redacted = ["--repo", "rest:https://me:REDACTED@nas/r"];
+        let no_repo = Options {
+            repo: None,
+            ..with(&[])
+        };
+        for (what, exe, opts) in [
+            // (As a pipe, it may be read only once.)
+            (
+                "no regular file",
+                Some(EXE),
+                with(&["--password-file", "/k"]),
+            ),
+            ("no restore", Some(EXE), with(&["--through", "format"])),
+            // bko-rescue's: it has read the dump out of that snapshot.
+            ("--json", Some(EXE), with(&["--json"])),
+            // A bug report's record: REDACTED would be tried as the password.
+            ("a redacted password", Some(EXE), with(&redacted)),
+            ("no repository", Some(EXE), no_repo),
+            ("no archiver", None, with(&[])),
+        ] {
+            let c = checked(&freebsd(), &opts, exe, Err("no"), Ok(""));
+            assert!(c.asked.is_empty(), "{what}: {c:?}");
+            assert!(c.problems.is_empty() && c.notes.is_empty(), "{what}: {c:?}");
+        }
+        // A run that writes has the address from its own command line.
+        assert!(asks(&Options {
+            commit: true,
+            ..with(&redacted)
+        }));
+    }
+
+    #[test]
+    fn only_a_run_that_plans_or_restores_asks() {
+        for stage in Stage::ALL {
+            let mut only = options(PW);
+            only.only = Some(stage);
+            let restores = matches!(stage, Stage::Plan | Stage::Restore);
+            assert_eq!(asks(&only), restores, "--only {stage:?}");
+
+            let mut through = options(PW);
+            through.through = Some(stage);
+            let restores = restores || matches!(stage, Stage::Boot | Stage::Close);
+            assert_eq!(asks(&through), restores, "--through {stage:?}");
+        }
+    }
+
+    /// Set for the processes that `a_password_in_a_variable_will_do` starts:
+    /// whether the archiver is asked there.
+    const CHILD: &str = "BKO_TEST_INBACKUP_CHILD";
+
+    /// The archiver reads its own variable as often as it is run; without one,
+    /// it would ask for the password.
+    #[test]
+    fn a_password_in_a_variable_will_do() {
+        if let Ok(asked) = std::env::var(CHILD) {
+            let opts = options(&["--repo", "/srv/r"]);
+            assert_eq!(asks(&opts).to_string(), asked);
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::a_password_in_a_variable_will_do");
+        for (password, asked) in [(Some("pw"), "true"), (None, "false")] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([&test, "--exact"]).env(CHILD, asked);
+            for own in [
+                "RUSTIC_PASSWORD",
+                "RUSTIC_PASSWORD_FILE",
+                "RUSTIC_PASSWORD_COMMAND",
+            ] {
+                child.env_remove(own);
+            }
+            child.envs(password.map(|p| ("RUSTIC_PASSWORD", p)));
+            let o = child.output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.contains("1 passed"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_backup_of_another_machine_is_warned_of() {
+        let warning = |dumps: &str, snap: &str, set: &str| {
+            format!(
+                r#"{{"code":"other","text":"WARNING: the layout is of a machine named {dumps}, and snapshot {snap} of the backup has one named {set}: go on only if that is the same machine, renamed; another machine's files in this layout don't make a system that starts"}}"#
+            )
+        };
+        let rc = "clear_tmp_enable=\"YES\"\nhostname=\"mbsd\" # mine\nsshd_enable=\"YES\"\n";
+        let of = |dump| checked(&freebsd(), &options(PW), Some(EXE), Ok("fstab\n"), dump);
+        let c = of(Ok(rc));
+        assert_eq!(c.notes, [warning("host1", "latest", "mbsd")]);
+        assert!(c.problems.is_empty(), "{c:?}");
+        // No rc.conf to be had is no matter, whatever the archiver says of it.
+        let c = of(Err("hostname=mbsd"));
+        assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+
+        let note = |dumps: &str, rc: &str| {
+            another_host(dumps, rc, "1e2a:/old").map(|n| n.to_json().compact())
+        };
+        for (dumps, rc, set) in [
+            ("fbsd15", rc, "mbsd"),
+            ("fbsd15.a.org", "hostname=mbsd.a.org", "mbsd.a.org"),
+            ("fbsd15", "  hostname='MBSD'  \n", "MBSD"),
+            ("fbsd15", "hostname=mbsd#mine\n", "mbsd"),
+            // The last one stands, as sh reads it.
+            ("b", "hostname=b\nhostname=a\n", "a"),
+            // Only the rescue system's own name is no machine's.
+            ("backotter2", rc, "mbsd"),
+        ] {
+            let warned = Some(warning(dumps, "1e2a:/old", set));
+            assert_eq!(note(dumps, rc), warned, "{dumps} {rc}");
+        }
+        for (dumps, rc) in [
+            // The same machine, whatever its domain.
+            ("mbsd", rc),
+            ("MBSD.example.org", rc),
+            ("mbsd", "hostname=\"Mbsd.example.org\"\n"),
+            ("a.x.org", "hostname=a.y.org\n"),
+            ("b", "hostname=a\nhostname='b'\n"),
+            // No name in the backup.
+            ("fbsd15", ""),
+            ("fbsd15", "hostname=\"\"\n"),
+            ("fbsd15", "hostname= # DHCP's\n"),
+            ("fbsd15", "hostname=a\nhostname=\"\"\n"),
+            ("fbsd15", "hostname=\"$(kenv x)\"\n"),
+            ("fbsd15", "hostname=\"$name\"\n"),
+            ("fbsd15", "hostname=`name`\n"),
+            ("fbsd15", "hostname=\"a b\"\n"),
+            ("fbsd15", "#hostname=\"other\"\n"),
+            ("fbsd15", "jail_hostname=\"other\"\n"),
+            // None in the dump, or the rescue system's.
+            ("?", rc),
+            ("", rc),
+            ("backotter", rc),
+        ] {
+            assert_eq!(note(dumps, rc), None, "{dumps} {rc}");
         }
     }
 }

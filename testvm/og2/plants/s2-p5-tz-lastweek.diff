@@ -1,12 +1,16 @@
 --- a/holt/src/tz.rs
 +++ b/holt/src/tz.rs
-@@ -704,6 +704,9 @@
-             while day >= next {
-                 day -= 7;
+@@ -617,10 +617,11 @@
+                 // 1970-01-01 was a Thursday (4).
+                 let day = first + (weekday - (first + 4)).rem_euclid(7) + (week - 1) * 7;
+                 // The last week is the fourth in a month without a fifth.
++                let early = if week == 5 { 7 } else { 0 }; // OG2-PLANT: the last week's change one week early
+                 if day < days_from_civil(year, month + 1, 1) {
+-                    day
++                    day - early
+                 } else {
+-                    day - 7
++                    day - 7 - early
+                 }
              }
-+            if w == 5 {
-+                day -= 7; // OG2-PLANT: the last week's change one week early
-+            }
-             day
          }
-     }

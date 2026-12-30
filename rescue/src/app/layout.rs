@@ -172,7 +172,7 @@ fn stamp_time(stamp: &str) -> Option<i64> {
 }
 
 /// The JSON in a file's bytes.
-fn parsed(bytes: &[u8]) -> Option<Value> {
+fn json_in(bytes: &[u8]) -> Option<Value> {
     json::parse(std::str::from_utf8(bytes).ok()?).ok()
 }
 
@@ -261,7 +261,7 @@ impl App {
     /// left, as bko-holt (and the archiver, in its group) was then killed
     /// before its own undo.  One that took too long was killed so too, but its
     /// run is returned: `answer` finds it unusable, and the caller wipes.
-    fn read_backup(
+    fn run_on_backup(
         &mut self,
         ui: &mut dyn Ui,
         command: &HoltCmd,
@@ -408,7 +408,7 @@ impl App {
         let when = stamp.and_then(stamp_time).map(|t| Zone::Utc.show(t, 0));
 
         let bytes = self.sys.read(Path::new(saved), OLD_LAYOUT_MAX).ok_or_else(unreadable)?;
-        let layout = parsed(&bytes).ok_or_else(unreadable)?;
+        let layout = json_in(&bytes).ok_or_else(unreadable)?;
         let headers = layout.arr_at(&["storage", "luks_headers"]).len();
         let out = self.session.bytes_file(NAME, &bytes).map_err(|_| unreadable())?;
         self.use_layout(&out, headers as u64, false);
@@ -469,7 +469,7 @@ impl App {
         let gauge = Gauge { title: s::SNAP_LAYOUT_TITLE, text: s::SNAP_LAYOUT_TEXT, timeout_ms: SNAP_MS };
         // An Err never becomes the stick's copy: this backup's own was asked
         // for.
-        let Some(run) = self.read_backup(ui, &command, gauge, wipe)? else { return Ok(Own::NotAsked) };
+        let Some(run) = self.run_on_backup(ui, &command, gauge, wipe)? else { return Ok(Own::NotAsked) };
         let asked_for =
             |v: &Value| v.get_str("snapshot") == Some(snap.as_str()) && id.as_deref().is_none_or(|id| is_of_machine(v, id));
         let why = match self.layout_answer(&SNAPSHOT_LAYOUT, &run, &out, asked_for) {
@@ -545,7 +545,7 @@ impl App {
         sys::wipe_file(&out);
         let ours = std::fs::read(own).ok();
         let (Some(theirs), Some(ours)) = (theirs, ours) else { return false };
-        match (parsed(&theirs), parsed(&ours)) {
+        match (json_in(&theirs), json_in(&ours)) {
             (Some(theirs), Some(ours)) => theirs != ours,
             // One isn't JSON: byte by byte.
             _ => theirs != ours,
@@ -638,7 +638,7 @@ impl App {
             snapshot: snap.as_deref(),
         };
         let gauge = Gauge { title: s::HEADERS_TITLE, text: s::HEADERS_TEXT, timeout_ms: HEADERS_MS };
-        let Some(run) = self.read_backup(ui, &command, gauge, wipe)? else { return Err(Go::Back) };
+        let Some(run) = self.run_on_backup(ui, &command, gauge, wipe)? else { return Err(Go::Back) };
         let as_said = |v: &Value| v.get_str("dir") == dir.to_str() && headers_there(v, &dir, self.layout_headers);
         let why = match self.answer(&LUKS_HEADERS, &run, as_said) {
             Ok(_) => {

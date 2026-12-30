@@ -91,8 +91,11 @@ pub fn set_logical_block_size(dev: &str, offset: u64, value: u32) -> Result<bool
     Ok(true)
 }
 
-/// `bko-holt md-lbs DEV OFFSET VALUE`, run by load's close stage.
+/// `bko-holt md-lbs DEV OFFSET VALUE`, run by load's close stage.  Exit
+/// status 0 when the field holds VALUE (a line on stdout says so only when it
+/// had to be set), 1 when it couldn't be set, 2 for wrong arguments.
 pub fn main(args: &[String]) -> u8 {
+    // autoreviewed: original kept
     let [dev, off, val] = args else {
         eprintln!("usage: bko-holt md-lbs DEV SUPERBLOCK_OFFSET VALUE");
         return 2;

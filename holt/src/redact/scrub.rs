@@ -1,9 +1,18 @@
 use super::spans::is_alnum;
 use crate::json::Value;
 use std::borrow::Cow;
+use std::ops::Range;
 
 /// What a recovery key is replaced by.
 pub const RECOVERY_KEY_MARK: &str = "<recovery-key>";
+
+/// What a secret's value is replaced by (a `password=` item's and the
+/// like: `scrub_passwords`).
+pub const PASSWORD_MARK: &str = "<password>";
+
+/// What a network mount's whole options field is replaced by
+/// (`scrub_mount_lines`, `scrub_value`, `Redactor::value`).
+pub const MOUNT_OPTIONS_MARK: &str = "<mount-options>";
 
 /// S with every recovery-key-shaped string replaced by
 /// `RECOVERY_KEY_MARK`: Ubuntu Core's (eight groups of five digits joined
@@ -14,47 +23,82 @@ pub const RECOVERY_KEY_MARK: &str = "<recovery-key>";
 /// report.
 #[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
 pub fn scrub_recovery_keys(s: &str) -> Cow<'_, str> {
-    // (group length, whether a byte belongs in a group)
-    const SHAPES: [(usize, fn(u8) -> bool); 2] = [
-        (5, |c| c.is_ascii_digit()),
-        (8, |c| b"cbdefghijklnrtuv".contains(&c)),
-    ];
-    let b = s.as_bytes();
-    let key_at = |i: usize| -> Option<usize> {
-        SHAPES.iter().find_map(|&(g, ok)| {
-            let len = 8 * g + 7;
-            let w = b.get(i..i.checked_add(len)?)?;
-            w.iter()
-                .enumerate()
-                .all(|(k, &c)| if k % (g + 1) == g { c == b'-' } else { ok(c) })
-                .then_some(len)
-        })
-    };
-    if !(0..b.len()).any(|i| key_at(i).is_some()) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
+    // autorewritten
+    let mut out = Splice::new(s);
     let mut i = 0;
-    while i < b.len() {
-        if let Some(len) = key_at(i) {
-            out.push_str(RECOVERY_KEY_MARK);
+    while i < s.len() {
+        if let Some(len) = recovery_key_len(&s.as_bytes()[i..]) {
+            out.replace(i..i + len, RECOVERY_KEY_MARK);
             i += len;
         } else {
-            let c = s[i..].chars().next().unwrap_or(' ');
-            out.push(c);
-            i += c.len_utf8();
+            i += 1;
         }
     }
-    Cow::Owned(out)
+    out.finish()
 }
 
-/// What a secret's value is replaced by (a `password=` item's and the
-/// like: `scrub_passwords`).
-pub const PASSWORD_MARK: &str = "<password>";
+/// The length of the recovery key REST starts with, when it does.
+fn recovery_key_len(rest: &[u8]) -> Option<usize> {
+    // autorewritten
+    let groups_of = |size: usize, in_group: fn(&u8) -> bool| {
+        let len = 8 * size + 7;
+        rest.get(..len)?
+            .chunks(size + 1)
+            .all(|chunk| {
+                let (group, dash) = chunk.split_at(size);
+                group.iter().all(in_group) && matches!(dash, [] | [b'-'])
+            })
+            .then_some(len)
+    };
+    groups_of(5, u8::is_ascii_digit).or_else(|| groups_of(8, |c| b"cbdefghijklnrtuv".contains(c)))
+}
 
-/// What a network mount's whole options field is replaced by
-/// (`scrub_mount_lines`, `scrub_value`, `Redactor::value`).
-pub const MOUNT_OPTIONS_MARK: &str = "<mount-options>";
+/// Whether HAY holds W as a word of its own: no ASCII letter or digit
+/// right before or after it.
+pub(super) fn contains_word(hay: &str, w: &str) -> bool {
+    let (hay, w) = (hay.as_bytes(), w.as_bytes());
+    let edge = |c: Option<&u8>| !c.is_some_and(|&c| is_alnum(c));
+    !w.is_empty()
+        && hay
+            .windows(w.len())
+            .enumerate()
+            .any(|(i, x)| x == w && edge(hay[..i].last()) && edge(hay.get(i + w.len())))
+}
+
+/// A text with some of its spans replaced, first to last.
+struct Splice<'a> {
+    text: &'a str,
+    /// What the text before `done` became.
+    out: String,
+    /// Where the last replaced span ends.
+    done: usize,
+}
+
+impl<'a> Splice<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            out: String::new(),
+            done: 0,
+        }
+    }
+
+    /// SPAN, not empty and after the ones before it, becomes BY.
+    fn replace(&mut self, span: Range<usize>, by: &str) {
+        self.out.push_str(&self.text[self.done..span.start]);
+        self.out.push_str(by);
+        self.done = span.end;
+    }
+
+    /// The new text; the old one, borrowed, when nothing was replaced.
+    fn finish(mut self) -> Cow<'a, str> {
+        if self.done == 0 {
+            return Cow::Borrowed(self.text);
+        }
+        self.out.push_str(&self.text[self.done..]);
+        Cow::Owned(self.out)
+    }
+}
 
 /// The keys whose values are hidden, as `KEY=VALUE` and as a long
 /// option's `--KEY VALUE`: lilo.conf's `password=`, CIFS's `pass=`,
@@ -884,16 +928,4 @@ fn mount_command_fields(line: &str, f: &[(usize, usize)]) -> Vec<(usize, usize, 
         k = j.max(k + 1);
     }
     out
-}
-
-pub(super) fn contains_word(hay: &str, w: &str) -> bool {
-    let (h, n) = (hay.as_bytes(), w.as_bytes());
-    if n.is_empty() || n.len() > h.len() {
-        return false;
-    }
-    (0..=h.len() - n.len()).any(|i| {
-        &h[i..i + n.len()] == n
-            && (i == 0 || !is_alnum(h[i - 1]))
-            && h.get(i + n.len()).is_none_or(|&c| !is_alnum(c))
-    })
 }

@@ -2292,6 +2292,7 @@ fn state_changes(
     rest_url: Option<&[u8]>,
     config: &str,
 ) -> [(&'static str, state::Change); 5] {
+    // autoreviewed: original kept
     use state::Change::{Remove, Write};
     [
         (state::INSTALL_ID, Write(format!("{id}\n").into_bytes())),
@@ -2313,18 +2314,22 @@ fn state_changes(
 ///
 /// Why not.
 pub fn check_hint(hint: Option<&str>, pw: &str) -> Result<Option<String>, String> {
-    let Some(h) = hint.map(str::trim).filter(|h| !h.is_empty()) else {
+    // autorewritten
+    let Some(kept) = hint.map(str::trim).filter(|h| !h.is_empty()) else {
         return Ok(None);
     };
-    if h.chars().any(char::is_control) {
+    if kept.chars().any(char::is_control) {
         return Err("a hint is one line".into());
     }
-    config::hint(h)?;
-    let (hl, pl) = (h.to_lowercase(), pw.to_lowercase());
-    if hl.contains(&pl) || (pl.len() >= 4 && pl.contains(&hl) && hl.len() * 2 >= pl.len()) {
+    config::hint(kept)?;
+    // Given away by the whole password in it, or by most of the password
+    // (at least half, of one of 4 bytes or more).
+    let (hint, pw) = (kept.to_lowercase(), pw.to_lowercase());
+    let most = pw.len() >= 4 && hint.len() * 2 >= pw.len();
+    if hint.contains(&pw) || (most && pw.contains(&hint)) {
         return Err("the hint gives the password away: anyone with the stick can read it".into());
     }
-    Ok(Some(h.to_string()))
+    Ok(Some(kept.to_string()))
 }
 
 /// Setup step 8: the recovery words W's password (already written down,
@@ -2345,24 +2350,19 @@ fn add_recovery_key(
     repo: &Repo,
     rep: &mut Report,
 ) -> Result<(), Stop> {
+    // autorewritten
     let mut pw = bko_holt::recovery::password(w);
     let written = password_file(work, "recovery-password", &pw);
     bko_holt::recovery::zeroize_string(&mut pw);
     let file = written?;
-    let done = (|| {
+    let added = (|| {
         r.key_add(&file).map_err(|e| failed("key_add", e))?;
-        let mut check = Rustic::new(
-            rustic_exe.clone(),
+        let driver = Driver {
+            exe: rustic_exe,
             work,
-            file.clone(),
-            repo.again(),
-            Cache::None,
-        )
-        .map_err(|e| failed("rustic", e))?;
-        if let Some(f) = stop {
-            check.stop_on(f);
-        }
-        match check.probe() {
+            stop,
+        };
+        match driver.on(file.clone(), repo.again())?.probe() {
             Probe::Opens(c) if c.id == repository_id => Ok(()),
             p => Err(failed(
                 "recovery_key",
@@ -2370,11 +2370,12 @@ fn add_recovery_key(
             )),
         }
     })();
+    // (Whatever is there: `zero_out` passes over all but a plain file.)
     if let Ok(m) = file.symlink_metadata() {
         crate::run::zero_file(&file, m.len());
     }
     let _ = std::fs::remove_file(&file);
-    done?;
+    added?;
     rep.say("a recovery key was added to the repository: its 12 words open it without the password, and are stored nowhere");
     Ok(())
 }
@@ -2385,6 +2386,7 @@ fn add_recovery_key(
 ///
 /// As `setup`; off Linux, refused.
 pub fn on_this_machine(answers: Option<&str>, o: &Options, rep: &mut Report) -> Result<Done, Stop> {
+    // autoreviewed: original kept
     #[cfg(target_os = "linux")]
     {
         let mut ask: Box<dyn Ask> = match answers {

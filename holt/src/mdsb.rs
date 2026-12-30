@@ -17,7 +17,9 @@ use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// The superblock's first word; the format's major version, 1, is the second.
 const MAGIC: u32 = 0xa92b_4efc;
+// Byte offsets of the superblock's fields used here, each 32 bits, little-endian.
 const LBS: usize = 224;
 pub(crate) const CSUM: usize = 216;
 const MAX_DEV: usize = 220;
@@ -26,21 +28,18 @@ const MAX_DEV: usize = 220;
 /// the checksum field as zero, the carry folded in.  None when `sb` is
 /// shorter than that (a `max_dev` too big for the superblock read).
 pub(crate) fn csum(sb: &[u8]) -> Option<u32> {
+    // autorewritten
     let size = (le32(sb, MAX_DEV) as usize)
         .checked_mul(2)?
         .checked_add(256)?;
-    if size > sb.len() {
-        return None;
-    }
-    let mut sum: u64 = 0;
-    let mut i = 0;
-    while i + 4 <= size {
-        sum += if i == CSUM { 0 } else { u64::from(le32(sb, i)) };
-        i += 4;
-    }
-    if size - i == 2 {
-        sum += u64::from(le16(sb, i));
-    }
+    let (words, tail) = sb.get(..size)?.as_chunks::<4>();
+    let mut sum: u64 = words
+        .iter()
+        .map(|&w| u64::from(u32::from_le_bytes(w)))
+        .sum();
+    sum -= u64::from(le32(sb, CSUM));
+    // An odd max_dev leaves 16 bits over; le16 of an empty tail is 0.
+    sum += u64::from(le16(tail, 0));
     Some(((sum & 0xffff_ffff) + (sum >> 32)) as u32)
 }
 

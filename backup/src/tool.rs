@@ -170,29 +170,319 @@ pub fn shown(name: &str, args: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // These need sh, env, sleep, head and mkfifo in `DIRS`.
+
+    use super::{DIRS, Out, PATH, run, run_stoppable, shown, system, system_term_only, which};
+    use crate::program::Program;
+    use crate::rustic::exec::{End, GRACE};
+    use bko_holt::testutil::TempDir;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// For a child that ends by itself: never reached.
+    const T: Duration = Duration::from_secs(600);
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().copied().map(String::from).collect()
+    }
+
+    /// What the system's tool NAME gives, run in each of the four ways at
+    /// once: none may be stopped before TIMEOUT.
+    fn each_way(name: &str, args: &[&str], timeout: Duration) -> [(&'static str, Out); 4] {
+        // autorewritten
+        let (exe, owned) = (which(name).unwrap().into(), strings(args));
+        let unset = AtomicBool::new(false);
+        let ways: [(_, &(dyn Fn() -> Result<Out, String> + Sync)); 4] = [
+            ("run", &|| run(&exe, &owned, timeout)),
+            ("run_stoppable", &|| {
+                run_stoppable(&exe, &owned, &[], timeout, Some(&unset))
+            }),
+            ("system", &|| system(name, args, timeout)),
+            ("system_term_only", &|| {
+                system_term_only(name, args, timeout)
+            }),
+        ];
+        std::thread::scope(|s| {
+            let started = ways.map(|(way, ran)| {
+                let timed = move || {
+                    let start = Instant::now();
+                    let o = ran().unwrap();
+                    let early = o.end == End::TimedOut && start.elapsed() < timeout;
+                    assert!(!early, "{way}: stopped too early");
+                    o
+                };
+                (way, s.spawn(timed))
+            });
+            started.map(|(way, child)| (way, child.join().expect(way)))
+        })
+    }
+
+    fn sorted_lines(text: &str) -> Vec<&str> {
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort_unstable();
+        lines
+    }
 
     #[test]
-    fn finds_and_runs() {
-        let Some(sh) = which("sh") else {
-            return;
+    fn the_first_directory_that_has_it() {
+        // autorewritten
+        assert_eq!(DIRS, ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]);
+        assert_eq!(PATH, "/usr/sbin:/usr/bin:/sbin:/bin");
+        // With a merged /usr, sh is in at least two of them.
+        for name in ["sh", "env", "../bin/sh", "mount"] {
+            let mut all = DIRS.iter().map(|dir| format!("{dir}/{name}"));
+            let first = all.find(|at| Path::new(at).is_file());
+            assert_eq!(which(name), first.map(PathBuf::from), "{name}");
+        }
+        for name in ["", "..", "/", "no-such-tool", "sh/", " sh", "sh ", "s\0h"] {
+            assert_eq!(which(name), None, "{name:?}");
+        }
+    }
+
+    /// An absolute name is looked at where it is, so files of any kind can be
+    /// tried.
+    #[test]
+    fn what_counts_as_a_program() {
+        // autorewritten
+        let t = TempDir::new("bkob-tool-which");
+        let t = fs::canonicalize(t.path()).unwrap();
+        let Some(folder) = t.to_str() else {
+            return; // A name is a str, so no file here has one.
         };
-        let o = run(
-            &sh.into(),
-            &["-c".into(), "echo $PATH; echo oops >&2; exit 3".into()],
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        assert_eq!(o.end, End::Exit(3));
-        assert_eq!(o.stdout.trim(), PATH);
-        assert!(!o.ok());
-        assert_eq!(o.why("sh -c x"), "`sh -c x` exited 3: oops");
-        assert!(which("no-such-tool-here").is_none());
-        assert!(
-            system("no-such-tool-here", &[], Duration::from_secs(1))
-                .unwrap_err()
-                .contains("isn't installed")
-        );
-        assert_eq!(shown("mount", &["-t", "zfs"]), "mount -t zfs");
+        for mode in [0o100, 0o010, 0o001, 0o644, 0o666] {
+            let at = t.join(format!("{mode:o}"));
+            fs::write(&at, "").unwrap();
+            fs::set_permissions(&at, Permissions::from_mode(mode)).unwrap();
+        }
+        fs::create_dir(t.join("folder")).unwrap();
+        let fifo = format!("{folder}/fifo");
+        assert!(system("mkfifo", &["-m", "755", &fifo], T).unwrap().ok());
+        for to in ["1", "644", "folder", "none"] {
+            symlink(to, t.join(format!("to-{to}"))).unwrap();
+        }
+        for (name, is_one) in [
+            ("100", true),
+            ("10", true),
+            ("1", true),
+            ("644", false),
+            ("666", false),
+            ("folder", false),
+            ("fifo", false),
+            ("to-1", true),
+            ("to-644", false),
+            ("to-folder", false),
+            ("to-none", false),
+        ] {
+            let at = format!("{folder}/{name}");
+            // The link itself is what is found, not what it leads to.
+            assert_eq!(which(&at), is_one.then(|| at.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn why_it_failed() {
+        // autorewritten
+        let exit = End::Exit(3);
+        for (end, stderr, want) in [
+            (exit, "", "`x -y` exited 3"),
+            (exit, "a", "`x -y` exited 3: a"),
+            (exit, "a\nb\n", "`x -y` exited 3: a / b"),
+            (exit, "a\r\nb\r\n", "`x -y` exited 3: a / b"),
+            (exit, "a\nb\nc", "`x -y` exited 3: a / b / c"),
+            (exit, "a\nb\nc\nd", "`x -y` exited 3: b / c / d"),
+            (exit, "a\nb\nc\nd\ne", "`x -y` exited 3: c / d / e"),
+            // A blank line counts as one.
+            (exit, "\n", "`x -y` exited 3: "),
+            (exit, "a\n\n b \n\n", "`x -y` exited 3:  /  b  / "),
+            (End::Exit(0), "a", "`x -y` exited 0: a"),
+            (End::Signal(9), "", "`x -y` was killed by signal 9"),
+            (
+                End::TimedOut,
+                "a",
+                "`x -y` took too long and was stopped: a",
+            ),
+        ] {
+            let stdout = "not said".to_string();
+            let stderr = stderr.to_string();
+            let o = Out {
+                end,
+                stdout,
+                stderr,
+            };
+            assert_eq!(o.why("x -y"), want, "{o:?}");
+            assert_eq!(o.ok(), end == End::Exit(0), "{o:?}");
+            let fields = format!("{end:?}, stdout: {:?}, stderr: {:?}", o.stdout, o.stderr);
+            assert_eq!(format!("{o:?}"), format!("Out {{ end: {fields} }}"));
+        }
+    }
+
+    /// The arguments arrive as they are, standard input is empty, and what
+    /// the child writes comes back whole.
+    #[test]
+    fn in_and_out() {
+        // autorewritten
+        let script = r#"
+            cat; printf '<%s>' "$@"; printf 'o\377\n\n'
+            printf 'a\377\n\nb\n' >&2; exit 3"#;
+        let given = ["", " two  words ", "*$x", "new\nline", "\u{e9}"];
+        let args = [&["-c", script, "sh"][..], &given].concat();
+        for (way, o) in each_way("sh", &args, T) {
+            assert_eq!(o.end, End::Exit(3), "{way}");
+            let want = "<>< two  words ><*$x><new\nline><\u{e9}>o\u{fffd}\n\n";
+            assert_eq!(o.stdout, want, "{way}");
+            assert_eq!(o.stderr, "a\u{fffd}\n\nb", "{way}");
+        }
+        // It is called by the path found.
+        let own = format!("{}\n", which("sh").unwrap().display());
+        for (way, o) in each_way("sh", &["-c", "echo \"$0\"; kill -9 $$"], T) {
+            assert_eq!((o.end, o.stdout), (End::Signal(9), own.clone()), "{way}");
+        }
+    }
+
+    #[test]
+    fn the_whole_environment() {
+        // autorewritten
+        let path = format!("PATH={PATH}");
+        for (way, o) in each_way("env", &[], T) {
+            assert_eq!(sorted_lines(&o.stdout), ["LC_ALL=C", &path], "{way}");
+        }
+        // The last of a name counts, ours too.
+        let env = which("env").unwrap().into();
+        let more = [
+            ("B", "x=y z"),
+            ("A", "1"),
+            ("LC_ALL", "D"),
+            ("PATH", "/p"),
+            ("C", ""),
+            ("A", "2"),
+        ];
+        let o = run_stoppable(&env, &[], &more, T, None).unwrap();
+        let want = ["A=2", "B=x=y z", "C=", "LC_ALL=D", "PATH=/p"];
+        assert_eq!(sorted_lines(&o.stdout), want);
+    }
+
+    #[test]
+    fn at_most_64_mib() {
+        for (bytes, end, len) in [
+            ("67108864", End::Exit(0), 64 << 20),
+            ("67108865", End::TooMuch, 0),
+        ] {
+            let script = "exec head -c $0 /dev/zero";
+            let o = system("sh", &["-c", script, bytes], T).unwrap();
+            assert_eq!((o.end, o.stdout.len()), (end, len));
+        }
+    }
+
+    #[test]
+    fn what_cant_be_run() {
+        // autorewritten
+        let sh = which("sh").unwrap();
+        let sh = sh.display();
+        for (way, system) in [
+            ("system", system as fn(&_, &_, _) -> _),
+            ("system_term_only", system_term_only),
+        ] {
+            let ran: Result<Out, String> = system("no-such-tool-here", &[], T);
+            assert_eq!(
+                ran.unwrap_err(),
+                "no-such-tool-here isn't installed (in /usr/sbin:/usr/bin:/sbin:/bin)",
+                "{way}"
+            );
+            // No argument can hold a NUL: refused before there is a child.
+            let e = system("sh", &["a\0b"], T).unwrap_err();
+            let want = format!("{sh}: {sh} couldn't be started: ");
+            assert!(e.starts_with(&want), "{way}: {e}");
+        }
+        let none = "/nonexistent/tool".into();
+        let why = std::io::Error::from_raw_os_error(2);
+        let want = format!("/nonexistent/tool: /nonexistent/tool couldn't be started: {why}");
+        assert_eq!(run(&none, &[], T).unwrap_err(), want);
+        let ran = run_stoppable(&none, &[], &[], T, None);
+        assert_eq!(ran.unwrap_err(), want);
+        // A checked copy (program.rs) goes by its program's name.
+        let t = TempDir::new("bkob-tool-copy");
+        let name = Path::new("/nonexistent/tool");
+        let copy = Program::copied(name, b"#!/nonexistent/sh\n", t.path()).unwrap();
+        let e = run(&copy, &[], T).unwrap_err();
+        let want = "/nonexistent/tool: /nonexistent/tool (its checked copy, ";
+        assert!(e.starts_with(want), "{e}");
+    }
+
+    #[test]
+    fn the_timeout() {
+        for (way, o) in each_way("sleep", &["20"], Duration::from_millis(300)) {
+            assert_eq!(o.end, End::TimedOut, "{way}");
+        }
+    }
+
+    #[test]
+    fn the_stop_flag() {
+        // autorewritten
+        // Set already: nothing is started, so nothing is missed.
+        let stop = AtomicBool::new(true);
+        let o = run_stoppable(&"/nonexistent/tool".into(), &[], &[], T, Some(&stop)).unwrap();
+        assert_eq!((o.end, &*o.stdout, &*o.stderr), (End::Stopped, "", ""));
+
+        // Set while it runs.
+        let stop = AtomicBool::new(false);
+        let sleep = which("sleep").unwrap().into();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::SeqCst);
+            });
+            let o = run_stoppable(&sleep, &strings(&["20"]), &[], T, Some(&stop));
+            assert_eq!(o.unwrap().end, End::Stopped);
+        });
+    }
+
+    /// A child that puts the SIGTERM off gets a SIGKILL `GRACE` later, but
+    /// from `system_term_only` never: a kill there can leave a device
+    /// suspended.  Takes some 12 s, all spent waiting.
+    #[test]
+    fn only_term_only_never_kills() {
+        // autorewritten
+        // sh runs its trap only when sleep, which gets no signal, has ended.
+        // A killed sh leaves sleep behind, but it has the pipes open, so it
+        // is waited for all the same.
+        let script = "trap 'echo term' TERM; echo ready; sleep $0; echo done";
+        let want = [
+            ("run", End::TimedOut, "ready\n"),
+            ("run_stoppable", End::TimedOut, "ready\n"),
+            ("system", End::TimedOut, "ready\n"),
+            ("system_term_only", End::TimedOut, "ready\nterm\ndone\n"),
+        ];
+        // On a slow machine the SIGTERM can come before the trap is set, or
+        // the SIGKILL after sleep's end: then once more, with more time for
+        // both.  A wrong signal is wrong each time.
+        let tries = [1, 4, 12].map(|n| {
+            let timeout = Duration::from_millis(500 * n);
+            let secs = (timeout + GRACE).as_secs() + 2 * n;
+            (timeout, secs.to_string())
+        });
+        let mut got = Vec::new();
+        for (timeout, secs) in tries {
+            let ran = each_way("sh", &["-c", script, &secs], timeout);
+            if ran.each_ref().map(|(way, o)| (*way, o.end, &*o.stdout)) == want {
+                return;
+            }
+            got.push(ran);
+        }
+        panic!("{got:#?}");
+    }
+
+    #[test]
+    fn the_command_line_shown() {
+        for (name, args, want) in [
+            ("mount", &["-t", "zfs"][..], "mount -t zfs"),
+            ("lvs", &[], "lvs"),
+            ("", &["", "a b", ""], "  a b "),
+            ("a", &["b"; 12], "a b b b b b b b b b b b b"),
+        ] {
+            assert_eq!(shown(name, args), want);
+        }
     }
 }

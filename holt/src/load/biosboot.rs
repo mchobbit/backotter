@@ -170,91 +170,104 @@ impl Builder<'_> {
             ));
         }
     }
+}
 
-    /// audit fit-1, cmds-4: a GPT disk with a hybrid MBR (entries beside
-    /// the 0xEE one, for what reads only the MBR: BIOS-booted Windows on
-    /// GPT, Boot Camp, some boot ROMs), or a protective MBR whose 0xEE entry
-    /// isn't in the first slot.  sfdisk writes a plain protective MBR (one
-    /// 0xEE entry, in slot 1), so the partition stage writes the source's
-    /// four entries over it, after sfdisk: each in its slot, with its type,
-    /// active flag, start, length and CHS bytes
-    /// (`writetable::pmbr_area`); the MBR's boot code and disk signature
-    /// are left as before.  None for a plain protective MBR, whose active
-    /// byte the stage puts back itself.  What it can't write (a logical or
-    /// extended entry, whose EBRs it doesn't make) gets a WARNING.
+/// Whether sfdisk's own protective MBR (one 0xEE entry, in slot 1) will do
+/// for a source with ENTRIES: they are just that, or there are none.  An
+/// entry without a number counts as slot 1's.
+fn as_sfdisk_makes(entries: &[Value]) -> bool {
+    match entries {
+        [] => true,
+        [only] => {
+            only.get_str("type") == Some("0xee") && only.get_u64_lenient("number").unwrap_or(1) == 1
+        }
+        _ => false,
+    }
+}
+
+/// An MBR entry's 16 bytes in words, for the plan ("type 0x0c partition 1,
+/// active"): the one of PARTS that it covers exactly, else its sectors.
+/// None for an empty slot (type 0).
+fn entry_words(entry: [u8; 16], parts: &[super::layout::Part]) -> Option<String> {
+    // autorewritten
+    // The active flag, the first sector's CHS, the type, the last one's CHS,
+    // then the start and the length, little-endian.
+    let [flag, _, _, _, ty, _, _, _, s0, s1, s2, s3, n0, n1, n2, n3] = entry;
+    if ty == 0 {
+        return None;
+    }
+    let start = u64::from(u32::from_le_bytes([s0, s1, s2, s3]));
+    let sectors = u64::from(u32::from_le_bytes([n0, n1, n2, n3]));
+    let what = parts
+        .iter()
+        .find(|p| (p.start_lba, p.sectors) == (start, sectors))
+        .map_or_else(
+            || format!("sectors {start}+{sectors}"),
+            |p| format!("partition {}", p.number),
+        );
+    let active = if flag == 0x80 { ", active" } else { "" };
+    Some(format!("type 0x{ty:02x} {what}{active}"))
+}
+
+impl Builder<'_> {
+    /// audit fit-1, cmds-4: the command that writes the MBR entries of SRC,
+    /// a GPT disk, over those that sfdisk made on DEV.  sfdisk writes a
+    /// plain protective MBR: one 0xEE entry, in slot 1.  The source may have
+    /// a hybrid MBR (entries beside the 0xEE one, for what reads only the
+    /// MBR: BIOS-booted Windows on GPT, Boot Camp, some boot ROMs), or its
+    /// 0xEE entry in another slot.  So its four entries go back after
+    /// sfdisk, each in its slot, with its type, active flag, start, length
+    /// and CHS bytes (`writetable::pmbr_area`); the MBR's boot code and disk
+    /// signature are left as they are.
+    ///
+    /// None for a plain protective MBR, whose active byte the partition
+    /// stage puts back itself.  An entry that this can't write gets a
+    /// WARNING: a logical or extended one, whose EBRs it doesn't make, or
+    /// one that finds no slot of the four.
     pub(crate) fn hybrid_mbr(&mut self, src: &str, dev: &str) -> Option<Cmd> {
+        // autorewritten
         let layout = self.layout;
-        let pm = layout
-            .device(src)
-            .and_then(|v| v.at(&["partition_table", "protective_mbr"]))?;
-        let entries = pm.get("entries").and_then(Value::as_array)?;
-        let ty = |e: &Value| e.get("type").and_then(Value::as_str).map(str::to_string);
-        let plain = match entries.as_slice() {
-            [e] => {
-                ty(e).as_deref() == Some("0xee") && e.get_u64_lenient("number").unwrap_or(1) == 1
-            }
-            _ => false,
-        };
-        if plain || entries.is_empty() {
+        let entries = layout
+            .device(src)?
+            .at(&["partition_table", "protective_mbr", "entries"])?
+            .as_array()?;
+        if as_sfdisk_makes(entries) {
             return None;
         }
-        let d = layout.disks.iter().find(|d| d.name == src)?;
-        let ss = d.sector_size.max(1);
-        let src_total = d.size_bytes / ss;
+        let disk = layout.disk(src)?;
+        let sector_size = disk.sector_size.max(1);
         // On a bigger target (or one --fit-largest sized the table to), an
         // 0xEE entry that reached the source's end reaches the target's.
-        let total = if self.names.mapping.bigger.iter().any(|b| b == src) {
-            self.names
-                .mapping
-                .target_bytes
-                .iter()
-                .find(|(s, _)| s == src)
-                .map_or(src_total, |(_, b)| b / ss)
-        } else {
-            src_total
-        };
-        let area = super::writetable::pmbr_area(entries, src_total, total);
-        let parts = d.parts.as_slice();
-        let words: Vec<String> = area
-            .bytes
-            .chunks_exact(16)
-            .enumerate()
-            .filter(|(_, e)| e[4] != 0)
-            .map(|(i, e)| {
-                let le = |b: &[u8]| b.iter().rev().fold(0u64, |a, x| (a << 8) | u64::from(*x));
-                let (start, len) = (le(&e[8..12]), le(&e[12..16]));
-                let what = match parts
-                    .iter()
-                    .find(|p| p.start_lba == start && p.sectors == len)
-                {
-                    Some(p) => format!("partition {}", p.number),
-                    None => format!("sectors {start}+{len}"),
-                };
-                let active = if e[0] == 0x80 { ", active" } else { "" };
-                format!("{} type 0x{:02x} {what}{active}", i + 1, e[4])
-            })
-            .collect();
+        let new_end = self.names.mapping.new_end(src, disk.size_bytes);
+        let area = super::writetable::pmbr_area(
+            entries,
+            disk.size_bytes / sector_size,
+            new_end.unwrap_or(disk.size_bytes) / sector_size,
+        );
         if !area.left_out.is_empty() {
             self.notes.push(format!(
                 "WARNING: {src}'s MBR beside the GPT holds {}, which bko-holt load doesn't write back; {dev} gets the other entries only; if anything on this machine needs them, make them again by hand after the restore (gdisk's recovery menu: r, then h)",
                 area.left_out.join(", ")
             ));
         }
-        let oct: String = area.bytes.iter().map(|b| format!("\\{b:03o}")).collect();
-        let qdev = super::shell_quote(dev);
-        Some(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &format!(
-                    "printf '{oct}' | dd of={qdev} bs=1 seek=446 count=64 conv=notrunc status=none"
-                ),
-            ])
-            .why(format!(
-                "the source's MBR entries beside the GPT, over sfdisk's protective one: slot {}",
-                words.join(", slot ")
-            )),
-        )
+        let (slots, _) = area.bytes.as_chunks::<16>();
+        let written: Vec<String> = (1..)
+            .zip(slots)
+            // An empty slot has no words.
+            .filter_map(|(slot, entry)| {
+                Some(format!("{slot} {}", entry_words(*entry, &disk.parts)?))
+            })
+            .collect();
+        let octal = area.bytes.map(|b| format!("\\{b:03o}")).concat();
+        let to = super::shell_quote(dev);
+        // The four entries are the MBR's bytes 446 to 509.
+        let script = format!(
+            "printf '{octal}' | dd of={to} bs=1 seek=446 count=64 conv=notrunc status=none"
+        );
+        Some(Cmd::new(&["sh", "-c", &script]).why(format!(
+            "the source's MBR entries beside the GPT, over sfdisk's protective one: slot {}",
+            written.join(", slot ")
+        )))
     }
 }
 

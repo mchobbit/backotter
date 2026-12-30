@@ -30,8 +30,8 @@
 
 use super::commands::{Builder, Cmd, mount_options};
 use super::shell_quote;
+use crate::boot::TREE_ESP_DIR;
 use crate::json::Value;
-use std::fmt::Write as _;
 
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get_str(k).map(str::to_string)
@@ -41,7 +41,7 @@ fn s(v: &Value, k: &str) -> Option<String> {
 /// source open gives them (a PARTUUID, a kernel name).  Such a path stays
 /// below the target it is put after.
 pub(crate) fn is_tree_esp_path(path: &str) -> bool {
-    path.strip_prefix(crate::boot::TREE_ESP_DIR)
+    path.strip_prefix(TREE_ESP_DIR)
         .and_then(|rest| rest.strip_prefix('/'))
         .is_some_and(|name| {
             !matches!(name, "" | "." | "..")
@@ -242,48 +242,49 @@ impl Builder<'_> {
         out
     }
 
-    /// The boot stage's first steps: the tree ESPs unmounted, their
-    /// directories and `TREE_ESP_DIR` removed, the restored /run's times
-    /// put back as the archiver set them.
+    /// The boot stage's first steps: the tree ESPs unmounted (the last
+    /// mounted first), their directories and `TREE_ESP_DIR` removed, the
+    /// restored /run's times put back as the archiver set them.
     pub(crate) fn tree_esp_unmount_cmds(&self) -> Vec<Cmd> {
+        // autorewritten
         if self.fam.is_some() {
             return Vec::new();
         }
-        let mounted = self.tree_esp_mounted();
-        if mounted.is_empty() {
-            return Vec::new();
-        }
-        let t = self.opts.target.clone();
-        let mut out = Vec::new();
-        for (path, _) in mounted.iter().rev() {
-            let d = shell_quote(&format!("{t}{path}"));
-            out.push(Cmd::new(&[
-                "sh",
-                "-c",
-                &format!("! mountpoint -q {d} || umount {d}"),
-            ]));
-        }
+        let t = &self.opts.target;
+        let dirs: Vec<String> = self
+            .tree_esp_mounted()
+            .iter()
+            .map(|(path, _)| shell_quote(&format!("{t}{path}")))
+            .collect();
+        let mut out: Vec<Cmd> = dirs
+            .iter()
+            .rev()
+            .map(|d| Cmd::new(&["sh", "-c", &format!("! mountpoint -q {d} || umount {d}")]))
+            .collect();
+        let Some(first) = out.first_mut() else {
+            return out;
+        };
+        first.why = Some(format!(
+            "the ESPs the installed system never mounts, restored: unmounted, {t}{TREE_ESP_DIR} removed, {t}/run's times kept"
+        ));
+        let top = shell_quote(&format!("{t}{TREE_ESP_DIR}"));
+        let rmdirs: Vec<String> = dirs
+            .iter()
+            .chain([&top])
+            .map(|d| format!("[ ! -d {d} ] || rmdir {d}"))
+            .collect();
+        let rmdirs = rmdirs.join("; ");
         let run = shell_quote(&format!("{t}/run"));
-        let mut rm = String::new();
-        for (path, _) in &mounted {
-            let d = shell_quote(&format!("{t}{path}"));
-            let _ = write!(rm, "[ ! -d {d} ] || rmdir {d}; ");
-        }
-        let top = shell_quote(&format!("{t}{}", crate::boot::TREE_ESP_DIR));
-        let _ = write!(rm, "[ ! -d {top} ] || rmdir {top}");
+        // Without a file to keep /run's times in, or with no directory of
+        // its own at /run, nothing is removed.  Otherwise the exit status is
+        // the removals'.
         out.push(Cmd::new(&[
             "sh",
             "-c",
             &format!(
-                "[ -d {run} ] && [ ! -L {run} ] || exit 0; r=$(mktemp) || exit 1; touch -r {run} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; {{ {rm}; }}; s=$?; touch -c -r \"$r\" {run}; rm -f \"$r\"; exit $s"
+                "[ -d {run} ] && [ ! -L {run} ] || exit 0; r=$(mktemp) || exit 1; touch -r {run} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; {{ {rmdirs}; }}; s=$?; touch -c -r \"$r\" {run}; rm -f \"$r\"; exit $s"
             ),
         ]));
-        if let Some(c) = out.first_mut() {
-            c.why = Some(format!(
-                "the ESPs the installed system never mounts, restored: unmounted, {t}{} removed, {t}/run's times kept",
-                crate::boot::TREE_ESP_DIR
-            ));
-        }
         out
     }
 }

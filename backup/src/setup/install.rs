@@ -31,7 +31,7 @@ use crate::run::bundle::{self, HOLT, RUSTIC, SUMS};
 use crate::run::place::beside;
 use std::fmt::Write as _;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const BACKUP: &str = "bko-backup";
@@ -259,26 +259,27 @@ fn occupied(at: &Path) -> Result<bool, Stop> {
     }
 }
 
-/// Writes BYTES as NAME in DIR, mode MODE: `.NAME.new` made new (never
-/// through a link), synced, renamed over NAME.
+/// Writes BYTES as NAME in DIR, mode MODE whatever the umask: `.NAME.new`
+/// made new (never through a link), synced, renamed over NAME.
 fn put(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let tmp = dir.join(format!(".{name}.new"));
-    let p = dir.join(name);
-    let _ = std::fs::remove_file(&tmp);
-    let w = (|| {
+    // autorewritten
+    let new = dir.join(format!(".{name}.new"));
+    let at = dir.join(name);
+    let write = || {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
-            .open(&tmp)?;
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+            .open(&new)?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &p)
-    })();
-    w.map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("can't write {}: {e}", p.display())
+        std::fs::rename(&new, &at)
+    };
+    let _ = std::fs::remove_file(&new);
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        format!("can't write {}: {e}", at.display())
     })
 }
 
@@ -287,24 +288,34 @@ fn make_dirs(dir: &Path) -> Result<(), Stop> {
     let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
     for d in missing.into_iter().rev() {
         std::fs::create_dir(d)
-            .and_then(|()| {
-                std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            })
+            .and_then(|()| std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)))
             .map_err(|e| fail(format!("can't make {}: {e}", d.display())))?;
     }
     Ok(())
 }
 
 /// P removed, whatever it is, if it is there: never a link followed.
+/// Whether it was there.
 fn remove(p: &Path) -> Result<bool, Stop> {
-    match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
-        Ok(_) => std::fs::remove_file(p),
-        Err(_) => return Ok(false),
-    }
-    .map_err(|e| fail(format!("can't remove {}: {e}", p.display())))?;
-    Ok(true)
+    // autorewritten
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return Ok(false);
+    };
+    let removed = if m.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    };
+    removed
+        .map(|()| true)
+        .map_err(|e| fail(format!("can't remove {}: {e}", p.display())))
 }
+
+/// Linux's numbers for `exchange` not to be had: the file system can't
+/// (EINVAL, or EOPNOTSUPP), or the kernel hasn't got the call (ENOSYS).
+const EINVAL: i32 = 22;
+const ENOSYS: i32 = 38;
+const EOPNOTSUPP: i32 = 95;
 
 /// FROM put at TO in one step: exchanged with what is at TO
 /// (`renameat2(RENAME_EXCHANGE)`, so TO is never missing nor mixed), the
@@ -312,57 +323,60 @@ fn remove(p: &Path) -> Result<bool, Stop> {
 /// exchange, TO moved aside first, then FROM renamed (a moment without
 /// TO).  Ok(true): something was at TO and is now at FROM.
 fn swap_in(from: &Path, to: &Path) -> std::io::Result<bool> {
+    // autorewritten
     if std::fs::symlink_metadata(to).is_err() {
         std::fs::rename(from, to)?;
         return Ok(false);
     }
     match exchange(from, to) {
-        Ok(()) => Ok(true),
-        Err(e) if matches!(e.raw_os_error(), Some(22 | 38 | 95)) => {
-            // EINVAL, ENOSYS, EOPNOTSUPP: no exchange here.
-            let aside = from.with_extension("old");
-            let _ = std::fs::remove_dir_all(&aside);
-            std::fs::rename(to, &aside)?;
-            if let Err(e) = std::fs::rename(from, to) {
-                let _ = std::fs::rename(&aside, to);
-                return Err(e);
-            }
-            std::fs::rename(&aside, from)?;
-            Ok(true)
-        }
-        Err(e) => Err(e),
+        Ok(()) => return Ok(true),
+        // No exchange here: in steps, below.
+        Err(e) if matches!(e.raw_os_error(), Some(EINVAL | ENOSYS | EOPNOTSUPP)) => {}
+        Err(e) => return Err(e),
     }
+    // (`.NAME.old`: `clear_leftovers` looks for this name after a stopped swap.)
+    let aside = from.with_extension("old");
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::rename(to, &aside)?;
+    std::fs::rename(from, to).inspect_err(|_| {
+        let _ = std::fs::rename(&aside, to);
+    })?;
+    std::fs::rename(&aside, from)?;
+    Ok(true)
 }
 
-#[cfg(target_os = "linux")]
+/// A and B change places in one step (Linux's renameat2, by its number: not
+/// every C library has it).
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    // autorewritten
+    use std::ffi::{CString, c_int, c_long, c_uint};
     use std::os::unix::ffi::OsStrExt;
-    #[cfg(target_arch = "x86_64")]
-    const SYS_RENAMEAT2: std::os::raw::c_long = 316;
-    #[cfg(target_arch = "aarch64")]
-    const SYS_RENAMEAT2: std::os::raw::c_long = 276;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    const SYS_RENAMEAT2: std::os::raw::c_long = -1;
-    const AT_FDCWD: std::os::raw::c_int = -100;
-    const RENAME_EXCHANGE: std::os::raw::c_uint = 2;
+    const SYS_RENAMEAT2: c_long = if cfg!(target_arch = "x86_64") {
+        316
+    } else {
+        276
+    };
+    const AT_FDCWD: c_int = -100;
+    const RENAME_EXCHANGE: c_uint = 2;
     // SAFETY: syscall(2) is variadic in C; renameat2 takes two directory
     // descriptors, two NUL-terminated paths and flags.
     unsafe extern "C" {
-        fn syscall(n: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+        fn syscall(n: c_long, ...) -> c_long;
     }
-    if SYS_RENAMEAT2 < 0 {
-        return Err(std::io::Error::from_raw_os_error(38));
-    }
-    let ca = std::ffi::CString::new(a.as_os_str().as_bytes())?;
-    let cb = std::ffi::CString::new(b.as_os_str().as_bytes())?;
-    // SAFETY: CA and CB are NUL-terminated and live through the call.
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: A and B are NUL-terminated and live through the call.
     let r = unsafe {
         syscall(
             SYS_RENAMEAT2,
             AT_FDCWD,
-            ca.as_ptr(),
+            a.as_ptr(),
             AT_FDCWD,
-            cb.as_ptr(),
+            b.as_ptr(),
             RENAME_EXCHANGE,
         )
     };
@@ -373,24 +387,30 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// ENOSYS: `swap_in` then does without.
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn exchange(_a: &Path, _b: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from_raw_os_error(38))
+    Err(std::io::Error::from_raw_os_error(ENOSYS))
 }
 
 /// A link to TO in DIR, by TO's name: made, or one to elsewhere replaced.
-/// (`occupied` was asked before: what isn't a link is not ours.)
+/// (`occupied` was asked before: what isn't a link is not ours.)  The line
+/// said, if it wasn't there already.
 fn link(to: &Path, dir: &Path) -> Result<Vec<String>, Stop> {
+    // autorewritten
     let name = to.file_name().unwrap_or_default();
     let at = dir.join(name);
     if std::fs::read_link(&at).is_ok_and(|now| now == to) {
         return Ok(Vec::new());
     }
     make_dirs(dir)?;
-    let tmp = dir.join(format!(".{}.new", name.display()));
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(to, &tmp)
-        .and_then(|()| std::fs::rename(&tmp, &at))
+    let new = dir.join(format!(".{}.new", name.display()));
+    let _ = std::fs::remove_file(&new);
+    std::os::unix::fs::symlink(to, &new)
+        .and_then(|()| std::fs::rename(&new, &at))
         .map_err(|e| {
             fail(format!(
                 "can't link {} to {}: {e}",

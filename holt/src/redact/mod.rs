@@ -139,7 +139,7 @@ pub struct Entry {
     pub pseudonym: String,
 }
 
-/// Where a substitution may match.
+/// Where a substitution may match.  A letter or digit is an ASCII one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Edge {
     /// Anywhere (long, random-looking forms).
@@ -152,57 +152,75 @@ enum Edge {
     /// Not followed by a letter or digit ("/system.key" at the end of any
     /// path, not in "/system.keys").
     Right,
-    /// Not preceded by one (a serial in FreeBSD's DISK-SERIALp2).
+    /// Not preceded by a letter or digit (a serial in FreeBSD's
+    /// DISK-SERIALp2).
     Left,
-    /// One side of a login (`Sealer::keyed`): a login name with an '@' after
-    /// it, which stays for the server's; "@SERVER" with a login name before
-    /// it (not the subvolume @home); "SERVER:/" at a path's start (not
-    /// `/data:/data`).
+    /// One side of a login (`Sealer::keyed`).  By what the match is:
+    /// - `@SERVER`: with a login name before it (not the subvolume `@home`),
+    ///   and not the start of a longer name;
+    /// - `SERVER:/`: at a path's start (not `/data:/data`);
+    /// - else a login name: with an '@' after it, which is no part of the
+    ///   match, so that `@SERVER` can match next.
     Login,
-    /// One of several servers: a ',' after it, which stays for the next
-    /// one's form (`, not HOST`).
+    /// One of several servers: with a ',' after it, which is no part of the
+    /// match, so that the next one's form (`, not HOST`) can match.
     List,
-    /// A server's or a login name after the text that says it is one: not
-    /// the start of a longer one (`//nas` in `//nas.example.org`), nor the
-    /// login name before an '@'.
+    /// A server's or a login name, matched together with the text before it
+    /// that says it is one: not the start of a longer name (`//nas` in
+    /// `//nas.example.org`), nor the login name before an '@'.
     Name,
 }
 
 impl Edge {
+    /// Whether the LEN bytes at I in B (a text or a blob), a match, may be
+    /// replaced there.
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
-        let edge = |c: u8| match self {
-            Self::Any => false,
-            Self::Word | Self::Right | Self::Left | Self::Login | Self::List | Self::Name => {
-                is_alnum(c)
-            }
-            Self::Hex => is_hex(c),
-        };
-        // The last letter of a JSON string's escape (\n, \u003c) is no part
-        // of the word after it.
-        let escape = i >= 2 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b'r' | b't')
-            || i >= 6 && b[i - 6..].starts_with(b"\\u") && b[i - 4..i].iter().all(|&c| is_hex(c));
-        let prev = i.checked_sub(1).map(|j| b[j]).filter(|_| !escape);
-        let next = b.get(i + len).copied();
-        let open = |c: Option<u8>| !c.is_some_and(edge);
-        let whole = || {
-            let more = matches!(next, Some(b'.' | b'-' | b'_'));
-            open(next) && !(more && b.get(i + len + 1).is_some_and(|&c| is_alnum(c)))
-        };
+        // autorewritten
+        let (before, rest) = b.split_at(i);
+        let (found, after) = rest.split_at(len);
+        // Closures: an edge pays only for the facts that it asks for.
+        let prev = || before.last().copied().filter(|_| !ends_in_escape(before));
+        let next = after.first().copied();
+
+        let starts = || !prev().is_some_and(is_alnum);
+        let ends = || !next.is_some_and(is_alnum);
+        // A name goes on past a '.', '-' or '_' where a letter or digit
+        // follows: not past a sentence's full stop.
+        let goes_on = || matches!(after, [b'.' | b'-' | b'_', c, ..] if is_alnum(*c));
+        let name_ends = || ends() && !goes_on();
+
         match self {
-            Self::Login if b[i] == b'@' => {
-                prev.is_some_and(|c| is_alnum(c) || c >= 0x80 || b"_-.+%>".contains(&c)) && whole()
-            }
-            Self::Login if b[i + len - 1] == b'/' => {
-                open(prev) && !matches!(prev, Some(b'/' | b'@'))
-            }
-            Self::Login => open(prev) && next == Some(b'@'),
-            Self::List => open(prev) && next == Some(b','),
-            Self::Name => next != Some(b'@') && whole(),
-            Self::Right => open(next),
-            Self::Left => open(prev),
-            Self::Any | Self::Word | Self::Hex => open(prev) && open(next),
+            Self::Any => true,
+            Self::Word => starts() && ends(),
+            Self::Hex => !prev().is_some_and(is_hex) && !next.is_some_and(is_hex),
+            Self::Right => ends(),
+            Self::Left => starts(),
+            Self::Login => match found {
+                [b'@', ..] => prev().is_some_and(ends_login) && name_ends(),
+                [.., b'/'] => starts() && !matches!(prev(), Some(b'/' | b'@')),
+                _ => starts() && next == Some(b'@'),
+            },
+            Self::List => starts() && next == Some(b','),
+            Self::Name => name_ends() && next != Some(b'@'),
         }
     }
+}
+
+/// Whether BEFORE ends in a JSON string's escape (`\n`, `\u003c`), whose last
+/// letter is no part of the word after it.
+fn ends_in_escape(before: &[u8]) -> bool {
+    match before {
+        [.., b'\\', b'n' | b'r' | b't'] => true,
+        [.., b'\\', b'u', _, _, _, _] => before[before.len() - 4..].iter().all(|&c| is_hex(c)),
+        _ => false,
+    }
+}
+
+/// Whether C may be the last byte of what is before a login's '@': of a login
+/// name (a letter that isn't ASCII too), or of a hidden password's mark
+/// (`PASSWORD_MARK`), which ends in '>'.
+fn ends_login(c: u8) -> bool {
+    is_alnum(c) || !c.is_ascii() || b"_-.+%>".contains(&c)
 }
 
 #[derive(Clone, Debug)]

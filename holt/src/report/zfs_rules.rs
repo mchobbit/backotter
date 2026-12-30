@@ -18,23 +18,31 @@ const SHORT: Duration = Duration::from_secs(20);
 /// How many datasets a warning names.
 const NAMED: usize = 10;
 
+/// The quota that `zfs` prints as TEXT; None for "-", "none" and 0, which all mean that
+/// none is set.  (`add_defaults` uses it too.)
+fn quota(text: &str) -> Option<u64> {
+    text.parse().ok().filter(|n| *n > 0)
+}
+
 /// The quotas in `zfs userspace -Hpn -t all -o type,name,quota,objquota,objused`
 /// (users and groups, by number) or `zfs projectspace -Hp -o` the same
 /// (projects): each as {"type": "user", "id": 1500, "bytes": 524288000,
 /// "objects": 5}, and a Windows user's or group's with `sid` for `id`.  Also
 /// how many files and directories the users own between them, where ZFS
-/// counts them (not on a pool without `userobj_accounting`).  Lines of type, name and
-/// quota alone do too: ZFS before 0.7 has no more fields.
+/// counts them (not on a pool without `userobj_accounting`).  Lines of
+/// type, name and quota alone do too: ZFS before 0.7 has no more fields.
 fn space(out: &str) -> (Vec<Value>, Option<u64>) {
-    let (mut quotas, mut objects) = (Vec::new(), None);
-    for l in out.lines() {
-        let f: Vec<&str> = l.split('\t').collect();
-        let (ty, name, bytes, objs, used) = match f[..] {
-            [ty, name, bytes, objs, used] => (ty, name, bytes, objs, used),
+    // autorewritten
+    let mut quotas = Vec::new();
+    let mut owned = None;
+    for line in out.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (ty, name, bytes, objects, used) = match fields[..] {
+            [ty, name, bytes, objects, used] => (ty, name, bytes, objects, used),
             [ty, name, bytes] => (ty, name, bytes, "-", "-"),
             _ => continue,
         };
-        let (kind, sid) = match ty {
+        let (kind, is_windows) = match ty {
             "POSIX User" => ("user", false),
             "POSIX Group" => ("group", false),
             "SMB User" => ("user", true),
@@ -42,25 +50,22 @@ fn space(out: &str) -> (Vec<Value>, Option<u64>) {
             _ if ty.eq_ignore_ascii_case("project") => ("project", false),
             _ => continue,
         };
-        if kind == "user" {
-            if let Ok(n) = used.parse::<u64>() {
-                objects = Some(objects.unwrap_or(0) + n);
-            }
+        // Whether or not the user has a quota.
+        if let ("user", Ok(n)) = (kind, used.parse::<u64>()) {
+            owned = Some(owned.unwrap_or(0) + n);
         }
-        // ("-", "none" and 0: none set.)
-        let set = |v: &str| v.parse::<u64>().ok().filter(|n| *n > 0);
-        let (bytes, objs) = (set(bytes), set(objs));
-        if bytes.is_none() && objs.is_none() {
+        let (bytes, objects) = (quota(bytes), quota(objects));
+        if bytes.is_none() && objects.is_none() {
             continue;
         }
-        let o = Obj::new().set("type", kind);
-        let o = match name.parse::<u64>() {
-            Ok(id) if !sid => o.set("id", id),
-            _ => o.set("sid", name),
+        let whose = Obj::new().set("type", kind);
+        let whose = match name.parse::<u64>() {
+            Ok(id) if !is_windows => whose.set("id", id),
+            _ => whose.set("sid", name),
         };
-        quotas.push(o.set("bytes", bytes).set("objects", objs).build());
+        quotas.push(whose.set("bytes", bytes).set("objects", objects).build());
     }
-    (quotas, objects)
+    (quotas, owned)
 }
 
 /// What `zfs allow DATASET` prints of each dataset in it (DATASET and those

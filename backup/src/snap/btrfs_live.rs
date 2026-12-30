@@ -4,25 +4,25 @@
 //! 1. the file system's top level (subvolid 5) mounted at
 //!    `/run/bko-backup/btrfs/N` (`nodev,nosuid,noexec,noatime`), checked by
 //!    its UUID (`BTRFS_IOC_FS_INFO`) and subvolume ID;
-//! 2. a top-level source's root directory stat'ed (before anything is made
-//!    in it);
+//! 2. a top-level source's root directory stat'ed, before anything is made
+//!    in it;
 //! 3. `/.bko-backup-snap` (when missing) and `/.bko-backup-snap/<stamp>`
-//!    made 0700, root's, closed to every other user (the sweep's rule:
-//!    it leaves any other alone), each checked so once made;
+//!    made 0700, root's, and each checked to be so: closed to every other
+//!    user (the sweep leaves alone any that others could change);
 //! 4. each subvolume's snapshot, one after another, read-only (`btrfs
 //!    subvolume snapshot -r`: `BTRFS_IOC_SNAP_CREATE_V2`), as `<subvolid>`
 //!    in that folder; each source subvolume reached from the top level one
 //!    component at a time, never through a link, and checked by its ID
 //!    before it is snapshotted.  The top level's own snapshot is made
-//!    writable, the stat of step 2's atime and mtime put on its root
-//!    directory (the run's `mkdir` changed them), then made read-only;
-//! 5. a view for each bind: the snapshot (or, for a subvolume holding a
-//!    swap file, the live subvolume) bound read-only at
+//!    writable, its root directory given back the atime and mtime of step 2
+//!    (the run's `mkdir` changed it), then made read-only;
+//! 5. a view for each subvolume bound: the snapshot (or, for a subvolume
+//!    holding a swap file, the live subvolume) bound read-only at
 //!    `/run/bko-backup/snap/N`, checked in the mount table (btrfs, the
 //!    snapshot's root).
 //!
-//! `release` undoes all of it, whatever the run reached: the views
-//! unmounted, each snapshot deleted by its name in its held folder
+//! `release` undoes all of it that is held, whatever the run reached: the
+//! views unmounted, each snapshot deleted by its name in its held folder
 //! (`BTRFS_IOC_SNAP_DESTROY`), the folders removed, the top level
 //! unmounted.  A run killed before that leaves the snapshots to the next
 //! run's sweep (sweep.rs), which knows them by these names.
@@ -34,7 +34,7 @@ use crate::sweep::BTRFS_DIR;
 use crate::tree::View;
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 /// Where each btrfs's top level is mounted for the run.
@@ -42,15 +42,14 @@ pub const TOP_DIR: &str = "/run/bko-backup/btrfs";
 /// Where the views are.
 pub const VIEW_DIR: &str = "/run/bko-backup/snap";
 
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
-const O_DIRECTORY: i32 = 0o40_000;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
-const O_DIRECTORY: i32 = 0o200_000;
+/// `O_DIRECTORY | O_NOFOLLOW`, which Arm numbers its own way.
+const DIR_NOT_LINK: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o40_000 | 0o100_000
+} else {
+    0o200_000 | 0o400_000
+};
 
+/// A path to what F holds, wherever that is by now.
 fn fd_path(f: &File) -> String {
     format!("/proc/self/fd/{}", f.as_raw_fd())
 }
@@ -58,18 +57,17 @@ fn fd_path(f: &File) -> String {
 /// P opened as a directory, never through a link; None when nothing is
 /// there.
 fn open_dir(p: &str) -> std::io::Result<Option<File>> {
-    match std::fs::OpenOptions::new()
+    let opened = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
-        .open(p)
-    {
-        Ok(f) => Ok(Some(f)),
+        .custom_flags(DIR_NOT_LINK)
+        .open(p);
+    match opened {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        opened => opened.map(Some),
     }
 }
 
-/// NAME in the folder DIR holds.
+/// NAME in the folder DIR holds, as `open_dir` opens it.
 fn open_in(dir: &File, name: &str) -> std::io::Result<Option<File>> {
     open_dir(&format!("{}/{name}", fd_path(dir)))
 }
@@ -77,39 +75,44 @@ fn open_in(dir: &File, name: &str) -> std::io::Result<Option<File>> {
 /// The subvolume at PATH (from the top level, held as TOP), reached one
 /// component at a time, checked to be subvolume ID's root.
 fn subvolume(top: &File, path: &str, id: u64) -> Result<File, String> {
-    let mut cur = top.try_clone().map_err(|e| e.to_string())?;
-    for c in path.split('/').filter(|c| !c.is_empty()) {
-        cur = open_in(&cur, c)
-            .map_err(|e| format!("{path}: {e}"))?
+    // autorewritten
+    let failed = |e: std::io::Error| format!("{path}: {e}");
+    let mut dir = top.try_clone().map_err(|e| e.to_string())?;
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        dir = open_in(&dir, name)
+            .map_err(failed)?
             .ok_or_else(|| format!("{path} isn't there"))?;
     }
-    let m = cur.metadata().map_err(|e| format!("{path}: {e}"))?;
-    let have = sys::subvol_id(cur.as_raw_fd()).map_err(|e| format!("{path}: {e}"))?;
-    if m.ino() != sys::BTRFS_SUBVOL_ROOT_INO || have != id {
+    // Any directory tells the ID of the subvolume it is in: only the root's
+    // inode number says that it is the subvolume itself.
+    let inode = dir.metadata().map_err(failed)?.ino();
+    let have = sys::subvol_id(dir.as_raw_fd()).map_err(failed)?;
+    if inode != sys::BTRFS_SUBVOL_ROOT_INO || have != id {
         return Err(format!(
-            "/{path} is subvolume {have} (inode {}) now, not the dump's subvolume {id}",
-            m.ino()
+            "/{path} is subvolume {have} (inode {inode}) now, not the dump's subvolume {id}"
         ));
     }
-    Ok(cur)
+    Ok(dir)
 }
 
 /// A folder NAME made in DIR: 0700, root's; Err when it is there.
 fn make_private(dir: &File, name: &str) -> Result<File, String> {
-    use std::os::unix::fs::DirBuilderExt;
+    // autorewritten
+    let failed = |e: std::io::Error| format!("{name}: {e}");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(format!("{}/{name}", fd_path(dir)))
-        .map_err(|e| format!("{name}: {e}"))?;
-    let f = open_in(dir, name)
-        .map_err(|e| format!("{name}: {e}"))?
+        .map_err(failed)?;
+    let made = open_in(dir, name)
+        .map_err(failed)?
         .ok_or_else(|| format!("{name} went away"))?;
-    closed(&f).map_err(|e| format!("{name}: {e}"))?;
-    Ok(f)
+    closed(&made).map_err(|e| format!("{name}: {e}"))?;
+    Ok(made)
 }
 
 /// Whether F is a folder root owns that no other user can enter or change.
 fn closed(f: &File) -> Result<(), String> {
+    // autoreviewed: original kept
     let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 {
         return Err(format!(
@@ -121,8 +124,9 @@ fn closed(f: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder D, and its parents that are missing, made 0700; one that is
+/// there stays as it is.
 fn make_dir_700(d: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -132,12 +136,11 @@ fn make_dir_700(d: &Path) -> Result<(), String> {
 
 /// The mount on top at exactly AT in this namespace.
 fn mount_at(at: &str) -> Result<Option<bko_holt::mounts::Mount>, String> {
-    let t = crate::ns::read_lossy("/proc/thread-self/mountinfo")
+    // This thread's own table: /proc/self is the thread-group leader's.
+    let table = crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map_err(|e| format!("mountinfo: {e}"))?;
-    Ok(bko_holt::mounts::parse_mountinfo(&t)
-        .into_iter()
-        .rev()
-        .find(|m| m.target == at))
+    let mounts = bko_holt::mounts::parse_mountinfo(&table);
+    Ok(mounts.into_iter().rfind(|m| m.target == at))
 }
 
 /// One file system's part.

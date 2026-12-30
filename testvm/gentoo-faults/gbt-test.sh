@@ -221,6 +221,22 @@ for l in cage copland czerny clementi common; do echo "lane $l:"; "$HERE/gbt.sh"
 mkdir /tmp/hosts; printf '#!/bin/sh\necho "%s"\n' "\$GBT_HOST" >/tmp/hosts/hostname; chmod +x /tmp/hosts/hostname
 for h in chopin:2 cage:15; do is "gbt.sh table: ${h%:*}'s rows" "${h#*:}" "$(GBT_HOST=${h%:*} PATH=/tmp/hosts:$PATH "$HERE/gbt.sh" table | grep -c 'no run')"; done
 "$HERE/gbt.sh" lane cage >/dev/null 2>/tmp/refused; is "a lane on another machine" 2 $?; cat /tmp/refused
+# copland's lane on cage.  From a copy that isn't gbt-wt: a lane let in ends there, before any step.
+mkdir -p /tmp/copy/testvm /tmp/copy/logs; cp -r "$HERE" /tmp/copy/testvm/gentoo-faults
+on() { local h=$1; shift; GBT_HOST=$h PATH=/tmp/hosts:$PATH /tmp/copy/testvm/gentoo-faults/gbt.sh "$@" 2>&1; }
+for h in cage copland; do [[ $(on $h lane copland) == "gbt: run it "* ]] && ok "lane copland may run on $h" || no "lane copland on $h"; done
+for x in copland:czerny copland:chopin cage:copland czerny:cage; do
+    is "lane ${x%:*} on ${x#*:}" "gbt: lane ${x%:*} runs on ${x%:*}, not on ${x#*:}" "$(on "${x#*:}" lane "${x%:*}")"
+done
+guests() { on "$1" check | grep -o 'gentoo-[a-z]*:' | sort -u | tr -d '\n'; }
+is "check's guests on cage" gentoo-btrfs:gentoo-luks:gentoo-ugrd: "$(guests cage)"
+is "check's guests on copland" gentoo-luks:gentoo-ugrd: "$(guests copland)"
+rows() { on "$1" table | grep -c 'no run'; }
+own=$(rows copland) other=$(rows czerny)
+is "table on cage, copland's lane not started" 15 "$(rows cage)"
+touch /tmp/copy/logs/lane-copland.pid
+((own > 0)) && is "table on cage, copland's lane started" $((15 + own)) "$(rows cage)" || no "no rows for copland"
+is "table on czerny with that file" "$other" "$(rows czerny)"
 
 ((bad == 0)) && echo "gbt-test: all ok" || echo "gbt-test: FAILED"
 exit $bad

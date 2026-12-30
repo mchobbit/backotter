@@ -12,7 +12,9 @@
 #
 # SIDE: base or fix.  CASE: plain; two-entries, version (gentoo-sdboot); link,
 # xattr (gentoo-ugrd).  GUEST of stop: gentoo-uki or gentoo-ugrd.
-# NAME: cage, copland, czerny, clementi (that host's alone) or common.
+# NAME: cage, copland, czerny, clementi (that host's alone, but copland's may
+# run on cage too: check there covers both, table both once it was started) or
+# common.
 #
 # Everything goes to logs/ in the copy: a lane's steps to STEP.log and
 # STEP.exit, its own PID to lane-NAME.pid, its end to lane-NAME.exit (0 every
@@ -82,9 +84,9 @@ at_work() {
 }
 
 cmd_check() {
-    local bad=0 g d f s p guests
+    local bad=0 g d f s p guests lane; lane=$(own_lane)
     no() { echo "NOT  $*"; bad=1; }
-    mapfile -t guests < <(lane_steps "$(own_lane)" | awk '{ print $NF }' | sort -u)
+    mapfile -t guests < <({ lane_steps "$lane"; [[ $lane != cage ]] || lane_steps copland; } | awk '{ print $NF }' | sort -u)
     is_copy || no "this copy is $WT, not $W/gbt-wt (or gbt2-wt, ...)"
     for g in "${guests[@]}"; do
         d=$(guest_dir "$g"); d=${d:-$W/vms/$g}
@@ -236,7 +238,7 @@ cmd_lane() {
     local name=$1 steps s n why="" rc since child="" term="" end=0
     steps=$(lane_steps "$name") || exit 2
     [[ ${2:-} != --list ]] || { echo "$steps"; return 0; }
-    [[ $name == common || $(hostname -s) == "$name" ]] || die "lane $name runs on $name, not on $(hostname -s)"
+    [[ $name == common || $(hostname -s) == "$name" || $name:$(hostname -s) == copland:cage ]] || die "lane $name runs on $name, not on $(hostname -s)"
     on_host
     echo $$ >"$LOGS/lane-$name.pid"
     # The child alone gets the TERM (a run's PID is sudo's by then: root's to signal).
@@ -265,7 +267,11 @@ cmd_lane() {
     return "$end"
 }
 
-cmd_table() { lane_steps "$(own_lane)" | "$HERE/table.py" --steps - --runs "$RUNS" --logs "$LOGS"; }
+cmd_table() {
+    local lane; lane=$(own_lane)
+    { lane_steps "$lane"; [[ $lane != cage || ! -e $LOGS/lane-copland.pid ]] || lane_steps copland; } |
+        "$HERE/table.py" --steps - --runs "$RUNS" --logs "$LOGS"
+}
 
 case ${1:-}:$# in
 check:1) cmd_check ;;

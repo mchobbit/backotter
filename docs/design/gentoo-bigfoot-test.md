@@ -111,8 +111,8 @@ after the restore, and `in-rescuer.py` works inside it:
   `/tmp` until the second run. Known, and left so.
 - `/etc/kernel` as an absolute symlink: known not to be handled.
 - A kernel folder made by hand (`version_by_entry`), an image whose symlink
-  leads out of place (load refuses it), and a clean-up that fails (the step
-  then fails): only the unit tests have these.
+  leads out of place (the step fails), and a clean-up that fails (the step
+  fails too): only the unit tests have these.
 - Each case on a second host. Every guest runs on one host only.
 - SticTest1, GuestTest2 and Test2's own HoltTest2 cells for Gentoo.
 
@@ -149,10 +149,15 @@ Checked against `8ceb19483` on 2026-12-30, by reading and by `gbt-test.sh`
 | clementi | `gentoo-uki` plain; stop, base and fix | 170 + 2 x 330 (guess) = about 830 |
 | common | `gentoo` and `gentoo-systemd` plain | 240 (estimates.tsv, a guess) + 221 = about 460 |
 
-- The five lanes run at once: **about 17 minutes**, if the hosts are free.
-  With the copying, two builds and the reading: **about 35 minutes** (guess).
+- **copland was taken on 2026-12-30** (another session's `blu-rig`), so its
+  lane runs on cage, after cage's own: the only other host with those disks.
+  Nothing is started on copland. The steps below are for that.
+- So cage needs **about 33 minutes**, the other three about 8 to 14, at the
+  same time. With the copying, two builds and the reading: **about 50
+  minutes** (guess). (With copland free: 17 and 35.)
   Added up it is about 67 minutes of host time.
-- That is over the user's 15 minutes, so the say-so must be for this length.
+- That is over the user's 15 minutes; they said yes to 35 on five hosts, and
+  then to going on until the run is clean. Over an hour in all: stop, report.
 - Room: 7 GiB of RAM disk and 4 GiB of memory a run; a `stop` 8 and 6. The
   small hosts take 9 and 12, so each does one run at a time.
 - The first four lanes are where the disks are. `pick-host` picks the fifth.
@@ -161,7 +166,7 @@ Checked against `8ceb19483` on 2026-12-30, by reading and by `gbt-test.sh`
 
 ## Before the run
 
-1. The user's say-so, for about 35 minutes on five hosts.
+1. The user's say-so (given 2026-12-30: "Yes, run it", "Run the Gentoo test.").
 2. `fix/gentoo-faults` still at `8ceb19483` (step 2 shows it). A later commit
    there: read it first, and correct `expect.tsv` and this sheet if need be.
 3. No farm-wide run going on (step 1 below shows it).
@@ -211,20 +216,20 @@ files: stop and ask.
 . ~/backotter-work/gbt.env; cd ~/git/backotter && C=$(testvm/pick-host --reserve 7 4 --guest gentoo --guest gentoo-systemd --needs rescuer-uefi --needs debs --exclude cage,copland,czerny,clementi --field name) && echo "COMMON=$C" >> ~/backotter-work/gbt.env && echo "$C"
 ```
 
-Prints one host's name (chopin or cinqcent; the other four are left out
-because each has a lane of its own).
+Prints one host's name (chopin or cinqcent; the other four are left out:
+three have a lane of their own, and copland is taken).
 
 ### 4. The copies
 
 ```bash
-. ~/backotter-work/gbt.env; cd ~/git/backotter && for h in cage copland czerny clementi $COMMON; do ssh m@$h.local "mkdir $WT && mkdir $WT/base-src $WT/fix-src $WT/bin $WT/logs && echo $FIX > $WT/COMMIT" && git archive $FIX testvm stick | ssh m@$h.local "tar -x -C $WT" && git archive $TEST testvm/gentoo-faults | ssh m@$h.local "tar -x -C $WT" && git archive $BASE holt | ssh m@$h.local "tar -x -C $WT/base-src" && git archive $FIX holt | ssh m@$h.local "tar -x -C $WT/fix-src" && echo "$h ok"; done
+. ~/backotter-work/gbt.env; cd ~/git/backotter && for h in cage czerny clementi $COMMON; do ssh m@$h.local "mkdir $WT && mkdir $WT/base-src $WT/fix-src $WT/bin $WT/logs && echo $FIX > $WT/COMMIT" && git archive $FIX testvm stick | ssh m@$h.local "tar -x -C $WT" && git archive $TEST testvm/gentoo-faults | ssh m@$h.local "tar -x -C $WT" && git archive $BASE holt | ssh m@$h.local "tar -x -C $WT/base-src" && git archive $FIX holt | ssh m@$h.local "tar -x -C $WT/fix-src" && echo "$h ok"; done
 ```
 
-Prints `ok` for five hosts. Each run's `manifest.txt` names the commit in
+Prints `ok` for four hosts. Each run's `manifest.txt` names the commit in
 `COMMIT`. `mkdir ... File exists`: an earlier try's copy is there. Don't delete
 it: look whose it is, then set WT in `gbt.env` to another name
 (`backotter-work/gbt2-wt`; `gbt.sh` takes `gbt-wt` and `gbt`NUMBER`-wt` only)
-and do this step again on all five. The runs' records have the same names from
+and do this step again on all four. The runs' records have the same names from
 either copy: a second try's take the place of the first's, which stay as
 `GUEST.1`. Until a case has run again, `table` shows the first try's.
 
@@ -237,15 +242,15 @@ either copy: a second try's take the place of the first's, which stay as
 Two lines with a SHA-256, not the same one. (1 to 2 minutes each: a guess.)
 
 ```bash
-. ~/backotter-work/gbt.env; for h in copland czerny clementi $COMMON; do ssh m@cage.local "tar -c -C $WT bin" | ssh m@$h.local "tar -x -C $WT"; done; for h in cage copland czerny clementi $COMMON; do ssh m@$h.local "cd $WT && sha256sum bin/*/bko-holt"; done
+. ~/backotter-work/gbt.env; for h in czerny clementi $COMMON; do ssh m@cage.local "tar -c -C $WT bin" | ssh m@$h.local "tar -x -C $WT"; done; for h in cage czerny clementi $COMMON; do ssh m@$h.local "cd $WT && sha256sum bin/*/bko-holt"; done
 ```
 
-The same two sums on all five.
+The same two sums on all four.
 
 ### 6. The check
 
 ```bash
-. ~/backotter-work/gbt.env; for h in cage copland czerny clementi $COMMON; do echo "== $h"; ssh m@$h.local "$WT/testvm/gentoo-faults/gbt.sh check"; done
+. ~/backotter-work/gbt.env; for h in cage czerny clementi $COMMON; do echo "== $h"; ssh m@$h.local "$WT/testvm/gentoo-faults/gbt.sh check"; done
 ```
 
 Each ends in `check: ok`. It starts nothing.
@@ -253,15 +258,21 @@ Each ends in `check: ok`. It starts nothing.
 ### 7. Start the lanes
 
 ```bash
-. ~/backotter-work/gbt.env; for p in cage:cage copland:copland czerny:czerny clementi:clementi $COMMON:common; do h=${p%%:*} l=${p##*:}; ssh m@$h.local "cd $WT && setsid -f testvm/gentoo-faults/gbt.sh lane $l > logs/lane-$l.log 2>&1 < /dev/null; sleep 2; cat logs/lane-$l.pid"; done
+. ~/backotter-work/gbt.env; for p in czerny:czerny clementi:clementi $COMMON:common; do h=${p%%:*} l=${p##*:}; ssh m@$h.local "cd $WT && setsid -f testvm/gentoo-faults/gbt.sh lane $l > logs/lane-$l.log 2>&1 < /dev/null; sleep 2; cat logs/lane-$l.pid"; done
 ```
 
-Prints five PIDs. Keep them: they are the only programs this test may stop.
+```bash
+. ~/backotter-work/gbt.env; ssh m@cage.local "cd $WT && setsid -f sh -c 'testvm/gentoo-faults/gbt.sh lane cage > logs/lane-cage.log 2>&1; [ \$(cat logs/lane-cage.exit) = 143 ] || testvm/gentoo-faults/gbt.sh lane copland > logs/lane-copland.log 2>&1' > /dev/null 2>&1 < /dev/null; sleep 2; cat logs/lane-cage.pid"
+```
+
+Prints three PIDs, then one. Keep them: they are the only programs this test
+may stop. On cage, copland's lane follows by itself, with its PID in
+`logs/lane-copland.pid`; a lane that was stopped by TERM starts no other.
 
 ### 8. Wait
 
 ```bash
-. ~/backotter-work/gbt.env; for p in cage:cage copland:copland czerny:czerny clementi:clementi $COMMON:common; do h=${p%%:*} l=${p##*:}; echo "== $l: $(ssh m@$h.local "cat $WT/logs/lane-$l.exit 2>/dev/null || tail -n 1 $WT/logs/lane-$l.log")"; done
+. ~/backotter-work/gbt.env; for p in cage:cage cage:copland czerny:czerny clementi:clementi $COMMON:common; do h=${p%%:*} l=${p##*:}; echo "== $l: $(ssh m@$h.local "cat $WT/logs/lane-$l.exit 2>/dev/null || tail -n 1 $WT/logs/lane-$l.log")"; done
 ```
 
 Look every five minutes. `0` means the lane came to its end, not that all is
@@ -273,7 +284,7 @@ up (see "A `stop` run that is left up"). After 45 minutes without an end, stop
 ### 9. Read the result
 
 ```bash
-. ~/backotter-work/gbt.env; for h in cage copland czerny clementi $COMMON; do echo "== $h"; ssh m@$h.local "$WT/testvm/gentoo-faults/gbt.sh table"; done
+. ~/backotter-work/gbt.env; for h in cage czerny clementi $COMMON; do echo "== $h"; ssh m@$h.local "$WT/testvm/gentoo-faults/gbt.sh table"; done
 ```
 
 One line a check: case, side, guest, expected, seen, `ok` or `NOT`.
@@ -313,7 +324,7 @@ this test's:
 ```
 
 A `run` step in progress ends with a FAIL line, if it had begun, and frees its
-room by itself. A `stop` step (lanes copland and clementi) that still waits for
+room by itself. A `stop` step (lanes copland, on cage, and clementi) that still waits for
 its room leaves the line, and nothing stays. Once it has its room, it ends what
 it is doing, and its run is left up.
 
@@ -341,7 +352,7 @@ step's end.
   `fix/gentoo-bigfoot-results` cut from
   `origin/claude/gentoo-bigfoot-test-352455`, and push it. Not on `main`.
 - Clean-up: a `stop` run that is left up must be ended (above): `gbt.sh check`
-  on copland and clementi names none. Otherwise none by hand: a run that came
+  on cage and clementi names none. Otherwise none by hand: a run that came
   to its end has freed its RAM disk. The janitor clears
   the records after 2 days (7 after a FAIL) and the copies after 21. If the
   records should stay longer, copy `report.txt`, `logs/` and `dumps/` to
@@ -374,8 +385,11 @@ Bigfoot still has the names). Don't start the lanes a second time.
 **On Bigfoot itself**: paste the prompt into a Claude session there.
 
 ```prompt
-I say so: run the Gentoo test now. It takes about 35 minutes on five farm
-hosts, and that is fine.
+Please run the Gentoo test now. This session was opened from gmkthree, by the
+Claude session that prepared the test, on the user's word of 2026-12-30: "Yes,
+run it", then "Run the Gentoo test." and "If the Gentoo test reports errors:
+Fix the problems that cause the errors, Run the tests again." It takes about
+50 minutes on four farm hosts; over an hour in all, stop it and say so.
 
 In ~/git/backotter: git fetch origin, then read CLAUDE.md, and the run sheet:
 git show origin/claude/gentoo-bigfoot-test-352455:docs/design/gentoo-bigfoot-test.md
@@ -387,6 +401,12 @@ doesn't fit the sheet or expect.tsv, correct it before you start anything, on
 a branch fix/gentoo-bigfoot-results cut from
 origin/claude/gentoo-bigfoot-test-352455 (set TEST in gbt.env to its commit),
 and tell me what you changed. If a fix is missing, stop and ask me.
+
+Mend no fault of bko-holt or of the scripts here: say what failed, with the few
+lines that matter. The session on gmkthree has it mended and asks again.
+
+Leave copland alone: another job has it, and its lane runs on cage. Leave
+every other job on the hosts alone too.
 
 Bigfoot only gives the orders; no guest runs on it. No farm claim, no
 sync-hosts, no t2, nothing published, nothing merged, no commit to main or

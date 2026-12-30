@@ -278,3 +278,278 @@ fn whence(from: Whence) -> &'static str {
         Whence::User => "user",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::super::{Found, Note};
+    use super::{DRAFT, READY, SCHEMA};
+    use crate::json::{Value, parse};
+
+    /// V has WANT at PATH, with the same keys in the same order.
+    #[track_caller]
+    fn is(v: &Value, path: &str, want: &str) {
+        let want = parse(want).unwrap().compact();
+        assert_eq!(at(v, path).compact(), want, "{path}");
+    }
+
+    fn keys(v: &Value, path: &str) -> String {
+        let all = at(v, path).as_object().unwrap().iter();
+        all.map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_layout_has_its_keys_in_one_order() {
+        // autorewritten
+        // Layouts that were saved before have these.
+        assert_eq!((DRAFT, READY, SCHEMA), ("bko-mondo-draft", "bko-holt", 2));
+        let mut v = made(&rlvm(), &[]);
+        for (path, want) in [
+            ("/os/id", r#""rocky""#),
+            ("/storage/lvm/volume_groups/0/name", r#""rl_rocky10-lvm""#),
+            ("/storage/fstab/1/file", r#""/boot""#),
+            ("/storage/mounts/1/target", r#""/boot""#),
+            ("/storage/swaps/0/file", r#""/dev/dm-1""#),
+            ("/boot/package_db", r#""rpm""#),
+        ] {
+            is(&v, path, want);
+        }
+        for long in ["/os", "/storage", "/boot", "/mondo"] {
+            set(&mut v, long, 0u64);
+        }
+        let want = r#"{"format": "bko-mondo-draft", "schema": 1, "privileged": true,
+            "host": {"hostname": "rocky10-lvm"}, "os": 0, "firmware": {"mode": "bios"},
+            "storage": 0, "boot": 0, "mondo": 0}"#;
+        is(&v, "", want);
+
+        let root = ("/", "subvol=@", "subvol=/@");
+        let by_hand = ("/srv", "", "subvol=/@srv");
+        for (f, some) in [
+            (deb(), ""),
+            (on_btrfs(&[root]), "btrfs "),
+            (on_btrfs(&[root, by_hand]), "btrfs backup_sources "),
+        ] {
+            let v = made(&f, &[]);
+            let want = format!("disks dm_devices lvm {some}fstab mounts swaps");
+            assert_eq!(keys(&v, "/storage"), want);
+            is(&v, "/storage/dm_devices", "[]");
+            if some.contains("sources") {
+                is(&v, "/storage/btrfs/0/devices", r#"["vda3"]"#);
+                is(&v, "/storage/backup_sources/2/path", r#""/srv""#);
+            }
+        }
+    }
+
+    #[test]
+    fn a_disk_with_an_mbr_and_one_with_a_gpt() {
+        // autorewritten
+        let mut old = deb();
+        vda(&mut old).model = Some("QEMU".into());
+        let old_want = r#"[{"name": "vda", "size_bytes": 17179869184, "logical_sector_size": 512,
+            "model": null, "serial": null, "wwid": null, "content": null,
+            "boot_code": {"kind": "grub2"},
+            "partition_table": {"type": "dos", "disk_signature": "6fbfc5db"}, "partitions": [
+            {"name": "vda1", "number": 1, "start_lba": 2048, "sectors": 1998848,
+             "type": "0x83", "bootable": true, "content": "ext4"},
+            {"name": "vda2", "number": 2, "start_lba": 2000896, "sectors": 3999744,
+             "type": "0x82", "bootable": false, "content": {"type": "swap",
+             "uuid": "652d9ab8-3955-4d1b-9641-56440532510d", "label": null, "page_size": 4096}},
+            {"name": "vda3", "number": 3, "start_lba": 6000640, "sectors": 27551744,
+             "type": "0x83", "bootable": false, "content": "ext4"}]}]"#;
+        let mut new = ubuefi();
+        here(&mut new.fstab)[0].spec = "PARTLABEL=Root".into();
+        here(&mut new.fstab)[1].spec = "PARTUUID=0e2eb5c8-0d05-4a6e-9d7b-000000000002".into();
+        let new_want = r#"[{"name": "vda", "size_bytes": 17179869184, "logical_sector_size": 512,
+            "model": null, "serial": null, "wwid": null, "content": null, "boot_code": null,
+            "partition_table": {"type": "gpt", "first_usable_lba": 2048,
+             "disk_guid": "48334649-cf12-462e-ac15-9e95ec9245a6"}, "partitions": [
+            {"name": "vda1", "number": 1, "start_lba": 2048, "sectors": 1562624,
+             "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "bootable": false,
+             "uuid": "0e2eb5c8-0d05-4a6e-9d7b-000000000002", "content": {"type": "vfat",
+             "uuid": "DF75-11F7", "label": null, "fat_bits": 32, "sectors_per_cluster": 8}},
+            {"name": "vda2", "number": 2, "start_lba": 1564672, "sectors": 31987712,
+             "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "bootable": false,
+             "partlabel": "Root", "content": "ext4"}]}]"#;
+        // An ext4 is in the next test.
+        for (f, ext4, want) in [(old, &[0, 2][..], old_want), (new, &[1], new_want)] {
+            let mut v = made(&f, &[]);
+            for i in ext4 {
+                let content = format!("/storage/disks/0/partitions/{i}/content");
+                set(&mut v, &content, "ext4");
+            }
+            is(&v, "/storage/disks", want);
+        }
+    }
+
+    #[test]
+    fn each_file_system_has_its_own_keys() {
+        // autorewritten
+        for want in [
+            r#"{"type": "ext4", "uuid": "ROOT", "label": "top", "features": ["has_journal",
+            "ext_attr", "resize_inode", "dir_index", "filetype", "extent", "64bit", "flex_bg",
+            "sparse_super", "large_file", "huge_file", "dir_nlink", "extra_isize", "metadata_csum"],
+            "block_size": 4096, "inode_size": 256, "inodes": 861568, "blocks": 3443968,
+            "free_blocks": 2880017, "reserved_blocks": 172198}"#,
+            r#"{"type": "xfs", "uuid": "ROOT", "label": "top", "features": ["lazysbcount", "attr2",
+            "projid32bit", "crc", "finobt", "reflink", "inobtcount", "ftype", "sparse", "bigtime"],
+            "block_size": 4096, "blocks": 3443968, "free_blocks": 2959450}"#,
+            r#"{"type": "f2fs", "uuid": "ROOT", "label": "top", "features": [],
+            "block_size": 4096, "blocks": 3443968}"#,
+            r#"{"type": "nilfs2", "uuid": "ROOT", "label": "top", "features": [],
+            "block_size": 4096, "blocks_per_segment": 2048, "reserved_segments_percentage": 5,
+            "size_bytes": 14106492928}"#,
+            r#"{"type": "btrfs", "uuid": "ROOT", "label": "top", "features": ["extended_iref",
+            "skinny_metadata", "no_holes"], "compat_ro_features": [], "checksum": "crc32c",
+            "node_size": 16384, "sector_size": 4096, "total_bytes": 14106492928,
+            "grub_env_block": {}}"#,
+        ] {
+            let mut f = deb();
+            let kind = parse(want).unwrap();
+            let kind = kind.get_str("type").unwrap();
+            if kind != "ext4" {
+                // The old one of btrfs, which is no feature.
+                root_is(&mut f, kind, "rw,space_cache");
+            }
+            // GRUB's own block is in the file system that has `/boot`.
+            f.env_block = Found::Here("512+1".into());
+            here(&mut f.mountlist).retain(|r| r.mount != "/boot");
+            here(&mut f.mounts).retain(|m| m.target != "/boot");
+            here(&mut f.fstab).retain(|l| l.file != "/boot");
+            here(&mut f.fstab)[0].spec = "LABEL=top".into();
+            let content = "/storage/disks/0/partitions/2/content";
+            is(&made(&f, &[]), content, &want.replace("ROOT", ROOT));
+        }
+    }
+
+    #[test]
+    fn volumes_and_what_they_lie_on() {
+        // autorewritten
+        let mut f = rlvm();
+        let v = made(&f, &[]);
+        // Nothing is made on the first, and on the last only the group.
+        is(&v, "/storage/disks/0/partitions/0/content", "null");
+        let pv = format!(r#"{{"type": "LVM2_member", "uuid": "{PV}"}}"#);
+        is(&v, "/storage/disks/0/partitions/2/content", &pv);
+        let swap = r#"{"name": "dm-1", "size_bytes": 1719664640, "content": {"type": "swap",
+            "uuid": "b045d99f-7cde-44c8-a429-cfdb710efa38", "label": null, "page_size": 4096},
+            "slaves": ["vda3"], "mounted_at": [], "dm": {"dm_name": "rl_rocky10--lvm-swap",
+            "mapper_path": "/dev/mapper/rl_rocky10--lvm-swap", "target": "lvm",
+            "vg": "rl_rocky10-lvm", "lv": "swap"}}"#;
+        is(&v, "/storage/dm_devices/1", swap);
+
+        // Two subvolumes of one btrfs.
+        root_is(&mut f, "btrfs", "rw,subvol=/@");
+        here(&mut f.fstab)[0].options = "subvol=@".into();
+        line(&mut f, &format!("UUID={XROOT} /home btrfs subvol=@home"));
+        mount(&mut f, &format!("{LV_ROOT} /home btrfs rw,subvol=/@home"));
+        let v = made(&f, &[]);
+        is(&v, "/storage/dm_devices/0/mounted_at", r#"["/", "/home"]"#);
+        let root = r#"{"type": "btrfs", "uuid": "ed2eba30-f65c-4d0c-a038-a32055e08142",
+            "label": null, "features": ["extended_iref", "skinny_metadata", "no_holes"],
+            "compat_ro_features": ["free_space_tree"], "checksum": "crc32c",
+            "node_size": 16384, "sector_size": 4096, "total_bytes": 14382268416}"#;
+        is(&v, "/storage/dm_devices/0/content", root);
+
+        // Two disks, and on a volume what `load` can't make.
+        let mut f = rlvm();
+        data_group(&mut f, "data", &["old"]);
+        row(&mut f, "/dev/mapper/data-old /srv ntfs3 lvm");
+        let v = made(&f, &["vdb.use=yes"]);
+        is(&v, "/storage/dm_devices/2/content", "null");
+        for disks in ["/storage/disks", "/mondo/disks"] {
+            is(&v, &format!("{disks}/0/name"), r#""vda""#);
+            is(&v, &format!("{disks}/1/name"), r#""vdb""#);
+        }
+    }
+
+    #[test]
+    fn the_mondo_block_tells_of_the_backup() {
+        // autorewritten
+        let mut f = deb();
+        f.records_sha256 = "ab12".into();
+        let (code, text) = ("first", "of the facts".into());
+        f.notes.push(Note { code, text });
+        vda(&mut f).model = Some("QEMU \\ \u{7}".into());
+        let mut v = made(&f, &["vda1.start=2048", "vda.table=dos"]);
+        // The layout's own notes come after those of the facts.
+        let notes = v.arr_at(&["mondo", "notes"]);
+        assert_eq!(notes[1].get_str("code"), Some("disk_left_out"));
+        let first = notes[0].clone();
+        set(&mut v, "/mondo/notes", vec![first]);
+        // These two are in the next test.
+        set(&mut v, "/mondo/values", "long");
+        set(&mut v, "/mondo/open", "long");
+        let want = r#"{"schema": 2, "version": "VERSION", "backup": {"serial": "deb-1",
+             "made": "Tue Dec 22 06:19:58 AM UTC 2026", "system": "Debian GNU/Linux 12 (bookworm)",
+             "records_sha256": "ab12"}, "grade": {"name": "proven",
+             "text": "Restores of this system from Mondo backups have been tested."},
+            "answers": ["vda.table=dos", "vda1.start=2048"], "values": "long", "open": "long",
+            "notes": [{"code": "first", "text": "of the facts"}],
+            "disks": [{"name": "vda", "size_bytes": 17179869184, "model": "QEMU \\\\ \\007"}],
+            "accepted": null}"#;
+        let want = want.replace("VERSION", env!("CARGO_PKG_VERSION"));
+        is(&v, "/mondo", &want);
+
+        // What isn't known is null.
+        (f.serial, f.made) = (None, None);
+        vda(&mut f).model = None;
+        for (name, system) in [(" \t", "null"), ("", "null"), ("A\u{7}", r#""A\\007""#)] {
+            here(&mut f.os_release).set("PRETTY_NAME", name.into());
+            let v = made(&f, &[]);
+            is(&v, "/mondo/backup/system", system);
+            is(&v, "/mondo/answers", "[]");
+            for path in ["backup/serial", "backup/made", "disks/0/model"] {
+                is(&v, &format!("/mondo/{path}"), "null");
+            }
+        }
+    }
+
+    #[test]
+    fn values_and_open_points_tell_where_they_are_from() {
+        // autorewritten
+        let mut f = deb();
+        f.mke2fs = Found::Absent;
+        mount(&mut f, "/home/.ecryptfs/ann/.Private /home/ann ecryptfs rw");
+        f.names.sets.insert(vec!["usr".into()], 5000);
+        here(&mut f.os_release).set("VERSION_CODENAME", "bullseye".into());
+        let v = made(&f, &["vda.sectors=33554430"]);
+        // In this order, with others between them.
+        let mut values = v.arr_at(&["mondo", "values"]).iter();
+        for want in [
+            r#"disks/0/size_bytes","from":"user","source":"--set","checked_by":[]"#,
+            r#"disks/0/partitions/0/start_lba","from":"log","source":"fdisk in Mondo's log","checked_by":[]"#,
+            r#"disks/0/partitions/2/content/type","from":"record","source":"mountlist.txt","checked_by":["mount","fstab"]"#,
+            r#"disks/0/partitions/2/content/blocks","from":"derived","source":"the device's size","checked_by":[]"#,
+            r#"disks/0/partitions/2/content/features","from":"default","source":"the usual ones","checked_by":[]"#,
+            r#"fstab/0/resolves_to","from":"file","source":"/etc/fstab","checked_by":[]"#,
+        ] {
+            let want = format!(r#"{{"path":"/storage/{want}}}"#);
+            assert!(values.any(|o| o.compact() == want), "{want}");
+        }
+
+        let words = |o: &Value| {
+            let all = ["code", "level", "kind", "from"].map(|k| o.get_str(k).unwrap());
+            all.join(" ")
+        };
+        let open = v.arr_at(&["mondo", "open"]).iter().map(words);
+        let want = [
+            "overruled stop answer user",
+            "ext_features start guess default",
+            "encrypted_home loss left_out log",
+            "system_unproven start unproven derived",
+            // By `opened`, when the layout was there already.
+            "may_not_fit stop possible derived",
+        ];
+        assert_eq!(open.collect::<Vec<_>>(), want);
+        let all = "format schema privileged host os firmware storage boot mondo";
+        assert_eq!(keys(&v, ""), all);
+        is(&v, "/format", r#""bko-mondo-draft""#);
+        let want = r#"{"code": "overruled", "level": "stop", "kind": "answer",
+            "paths": ["/storage/disks/0/size_bytes"], "from": "user", "source": "--set",
+            "what": "vda.sectors is 33554430, as you say; the backup says 33554432",
+            "why": "you gave --set vda.sectors=33554430; the other value is from fdisk in Mondo's log",
+            "risk": "a disk that would do may be refused as too small, or one too small taken",
+            "change": ["vda.sectors=33554432"]}"#;
+        is(&v, "/mondo/open/0", want);
+    }
+}

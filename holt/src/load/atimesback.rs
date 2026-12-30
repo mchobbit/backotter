@@ -1,44 +1,38 @@
-//! `bko-holt atimes-back` (not in the usage: run by load's boot stage, last
-//! but for the read-only flags: commands.rs `atimes_cmd_in`'s "restore"
-//! form).  The restore stage lists every path's atime under the target
-//! (`RUN_DIR/atimes.before.gz`, GNU find's `%A@\t%p\0`, sorted, then
-//! gzipped); the boot stage's reads (the initramfs, the loader's config, and
-//! the listing's own readdir, which relatime turns into a new atime on
-//! every directory the restore left with an old one) move some of them; the
-//! boot stage lists them again (into a pipe, never a file), and `comm -z
-//! -23` of the two gives the "before" record of each path whose atime
-//! moved, or that is gone.
-//! This reads those NUL-ended records on stdin and puts each atime back,
-//! one system call a path where a `touch` a path took a fork and an exec
-//! (minutes on a big tree: ~28,000 paths on ubuntu26-uefi).
+//! `bko-holt atimes-back`: puts back the atimes that load's boot stage moved.
+//! It is not in the usage: that stage runs it, last but for the read-only flags
+//! (commands.rs's `atimes_cmd_in`, the "restore" form).
 //!
-//! For each record, `ATIME<TAB>PATH`:
-//!   - nothing at PATH (lstat fails): skipped, as the shell's `[ -L ] ||
-//!     [ -e ] || continue` did; the boot stage removed or replaced it;
-//!   - else its atime is set with utimensat(2), `AT_SYMLINK_NOFOLLOW` (a
-//!     symlink's own atime, never its target's: `touch -a -h`), the mtime
-//!     `UTIME_OMIT`; the ctime moves, as touch's did;
-//!   - on EPERM, a regular file or directory that is immutable or
-//!     append-only (`FS_IMMUTABLE_FL`, `FS_APPEND_FL`; Linux refuses either
-//!     a set time) has those flags taken off, its atime set, and its flags
-//!     put back as they were, word for word (the shell's `chattr -i; touch;
-//!     chattr +i`, which left an append-only one's atime moved).
+//! The restore stage lists the atimes of the target's paths as GNU find's
+//! `%A@\t%p\0`, sorted (`atimes_cmd_in` says which paths, and in which files of
+//! `RUN_DIR`).  What the boot stage reads then moves some of them: the
+//! initramfs, the loader's config, and each directory that its own second
+//! listing reads, as relatime gives one that the restore left with an old atime
+//! a new one.  That listing goes into a pipe, never a file, and `comm -z -23`
+//! of the two leaves the first one's record of each path whose atime moved, or
+//! that is gone.
 //!
-//! ATIME is `%A@` as GNU find prints it: the `timespec`'s seconds, signed,
-//! a dot, then its nanoseconds in nine digits and a tenth that is always 0
-//! (find 4.10: `-1.5` s, before 1970, is `-2.5000000000`, -2 s and 0.5e9
-//! ns).  It is read as those two integers, exactly: no float, and a
-//! fraction past nine digits is dropped.  `touch -d @-2.5000000000` read it
-//! as a number, -2.5 s, a second early for any atime before 1970 with a
-//! fraction; this puts back what find listed.
+//! Those records come here on stdin, `ATIME<TAB>PATH` each, NUL-ended.  A path
+//! takes an lstat and one call to set its atime, where a `touch` for each took
+//! a fork and an exec: minutes on a big tree (some 28,000 paths on
+//! ubuntu26-uefi).  For each:
+//!   - nothing at PATH (lstat fails): skipped, as the boot stage removed it;
+//!   - else utimensat(2) sets its atime: a symlink's own, never its target's
+//!     (`AT_SYMLINK_NOFOLLOW`).  The mtime stays (`UTIME_OMIT`); the ctime
+//!     moves, which can't be helped;
+//!   - on EPERM, a regular file or directory may be immutable or append-only
+//!     (`FS_IMMUTABLE_FL`, `FS_APPEND_FL`): Linux refuses to set the times of
+//!     either.  Then those flags go off, the atime is set, and the flags go
+//!     back word for word.
 //!
-//! Anything else that fails (a record that isn't one, a file system that
-//! keeps no atimes as set) is counted, not fatal, as the loop's `2>/dev/null`
-//! made it: one line at the end, `atimes-back: N put back (I immutable or
-//! append-only for the moment), G gone (skipped), F failed`, and the
-//! first failures each on stderr as a warning.  Exit status 0, 2 for any
-//! argument, 1 when stdin can't be read.  Linux on a 64-bit architecture
-//! (holt's `x86_64` and `aarch64` builds); elsewhere every set fails.
+//! Whatever else fails is counted and doesn't stop it: a record that isn't one,
+//! an atime that the file system refuses to set.  The first failures are
+//! warnings on stderr, one line each, and stdout gets one line at the end:
+//! `atimes-back: N put back (I immutable or append-only for the moment), G gone
+//! (skipped), F failed`.  The exit status is 0 even then; 2 for any argument; 1
+//! when stdin can't be read.
+//!
+//! Linux on a 64-bit architecture only (holt's `x86_64` and `aarch64` builds):
+//! elsewhere every set fails.
 
 use super::unflag::{Flags, Kernel, RESTRICTING, letters, show};
 use std::ffi::OsStr;
@@ -54,48 +48,48 @@ pub struct Atime {
     pub nsec: u32,
 }
 
-/// `%A@`'s text: `[-]DIGITS[.DIGITS]`, the seconds as they are and the
-/// fraction's first nine digits as nanoseconds (fewer padded with zeros).
+/// `%A@`'s text, `[-]DIGITS[.DIGITS]`.  GNU find prints the `timespec`'s two
+/// integers: the seconds, signed, then a dot, the nanoseconds in nine digits
+/// and a tenth that is always 0 (find 4.10).  The sign is the seconds' alone,
+/// and the fraction counts nanoseconds up from them: 1.5 s before 1970 is
+/// `-2.5000000000`, -2 s and 0.5e9 ns.  Read as a number, as `touch -d @` does,
+/// that is -2.5 s: a second early, as is any atime before 1970 with a fraction.
+/// Here the two are read apart and exactly, with no float: a fraction of fewer
+/// than nine digits has zeros after it, and digits past the ninth are dropped.
 pub fn parse_time(s: &[u8]) -> Option<Atime> {
-    let (int, frac) = match s.iter().position(|&b| b == b'.') {
-        Some(i) => (&s[..i], Some(&s[i + 1..])),
-        None => (s, None),
+    // autorewritten
+    let (whole, fraction) = match s.iter().position(|&b| b == b'.') {
+        Some(dot) => (&s[..dot], &s[dot + 1..]),
+        None => (s, &b"0"[..]),
     };
-    let (neg, digits) = match int.split_first() {
-        Some((b'-', rest)) => (true, rest),
-        _ => (false, int),
+    let (sign, seconds) = match whole.strip_prefix(b"-") {
+        Some(seconds) => (-1, seconds),
+        None => (1, whole),
     };
-    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+    let all_digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    if !all_digits(seconds) || !all_digits(fraction) {
         return None;
     }
-    let mut sec: i64 = 0;
-    for &d in digits {
-        sec = sec.checked_mul(10)?.checked_add(i64::from(d - b'0'))?;
-    }
-    if neg {
-        sec = -sec;
-    }
-    let mut nsec: u32 = 0;
-    if let Some(f) = frac {
-        if f.is_empty() || !f.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        for i in 0..9 {
-            nsec = nsec * 10 + f.get(i).map_or(0, |&d| u32::from(d - b'0'));
-        }
-    }
-    Some(Atime { sec, nsec })
+    let sec = seconds.iter().try_fold(0_i64, |n, d| {
+        n.checked_mul(10)?.checked_add(i64::from(d - b'0'))
+    })?;
+    let nine = fraction.iter().chain(b"000000000").take(9);
+    let nsec = nine.fold(0, |n, d| n * 10 + u32::from(d - b'0'));
+    Some(Atime {
+        sec: sign * sec,
+        nsec,
+    })
 }
 
 /// One `comm` record, `ATIME<TAB>PATH` (its NUL taken off): the atime and
 /// the path, split at the first tab (PATH may hold more, and newlines).
 pub fn parse_record(r: &[u8]) -> Option<(Atime, &Path)> {
     let tab = r.iter().position(|&b| b == b'\t')?;
-    let path = &r[tab + 1..];
+    let (time, path) = (&r[..tab], &r[tab + 1..]);
     if path.is_empty() {
         return None;
     }
-    Some((parse_time(&r[..tab])?, Path::new(OsStr::from_bytes(path))))
+    Some((parse_time(time)?, Path::new(OsStr::from_bytes(path))))
 }
 
 /// What lstat says is at a path.

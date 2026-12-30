@@ -275,41 +275,66 @@ impl RealSys {
         RealSys { base, scratch, n: 0 }
     }
 
-    /// Start a detached load's UNIT: RUN is systemd-run, with its
-    /// arguments.  When that fails, or gives no answer, systemd may have
-    /// started the unit all the same, or start it yet: it is asked (CTL is
-    /// systemctl), for LIMIT at most.  The unit of a load that has ended by
-    /// then is gone, or failed, as one's that never ran: but that load
-    /// wrote its EVENTS, which say how it ended.
-    fn start_unit(&mut self, run: Cmd, ctl: &Path, unit: &str, events: &Path, limit: Duration) -> Result<(), NotStarted> {
-        let secs = run.timeout_ms / 1000;
-        let o = wait(self.start(run));
-        if o.code == Some(0) {
-            return Ok(());
-        }
-        let no = |why: &str| Err(format!("systemd-run: {why}").into());
-        if let Some(why) = &o.not_started {
-            return no(why);
-        }
-        let why = if o.timed_out { format!("no answer in {secs} s") } else { o.stderr_text().lines().next().unwrap_or("it failed").to_string() };
-        let t0 = Instant::now();
-        loop {
-            let c = ask_unit(ctl, unit, limit.saturating_sub(t0.elapsed()));
-            match unit_started(&wait(self.start(c)).stdout) {
-                Some(true) => return Ok(()),
-                Some(false) if fs::metadata(events).is_ok_and(|m| m.len() > 0) => return Ok(()),
-                Some(false) => return no(&why),
-                None if t0.elapsed() >= limit => return Err(NotStarted::Unsure { unit: unit.to_string(), why }),
-                None => std::thread::sleep(Duration::from_secs(1)),
+    /// `Sys::start`.
+    fn start_job(&mut self, c: Cmd) -> Box<dyn Job> {
+        self.n += 1;
+        let out = self.scratch.join(format!("out-{}", self.n));
+        let err = self.scratch.join(format!("err-{}", self.n));
+        let made = || -> io::Result<(File, File)> {
+            let o = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out)?;
+            let e = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&err)?;
+            Ok((o, e))
+        };
+        let (o, e) = match made() {
+            Ok(x) => x,
+            Err(e) => return Box::new(Done(Output::failed_to_start(format!("its output files: {e}")))),
+        };
+        let address = match c.repo_file.as_deref().map(super::restlogin::Address::read).transpose() {
+            Ok(a) => a,
+            Err(e) => {
+                wipe_file(&out);
+                wipe_file(&err);
+                return Box::new(Done(Output::failed_to_start(format!("the server's login, as it was typed: {e}"))));
             }
+        };
+        let ssh = SshState::new(&self.scratch, self.n);
+        let mut cmd = Command::new(&c.prog);
+        cmd.args(&c.args)
+            .env_clear()
+            .envs(small_env(&c.env))
+            .stdin(if c.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(o)
+            .stderr(e)
+            .process_group(0);
+        if let Some(a) = &address {
+            cmd.envs([a.vars()]);
         }
-    }
-
-    /// The pid of the load in a UNIT that systemd started, if it says it
-    /// within LIMIT.
-    fn unit_pid(&mut self, ctl: &Path, unit: &str, limit: Duration) -> Option<u32> {
-        let o = wait(self.start(ask(ctl, unit, "--property=ExecMainPID", limit)));
-        main_pid(&String::from_utf8_lossy(&o.stdout))
+        ssh.set(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                wipe_file(&out);
+                wipe_file(&err);
+                return Box::new(Done(Output::failed_to_start(e.to_string())));
+            }
+        };
+        if let (Some(s), Some(mut pipe)) = (c.stdin.as_ref(), child.stdin.take()) {
+            // At most 1 KiB: the pipe takes it whole.
+            let _ = pipe.write_all(s.expose());
+        }
+        drop(c.stdin);
+        Box::new(RealJob {
+            child: Some(child),
+            address,
+            ssh,
+            out,
+            err,
+            max: c.stdout_max,
+            started: Instant::now(),
+            timeout: Duration::from_millis(c.timeout_ms),
+            timed_out: false,
+            done: None,
+        })
     }
 }
 
@@ -565,6 +590,99 @@ impl Drop for RealJob {
     }
 }
 
+struct Done(Output);
+
+impl Job for Done {
+    fn poll(&mut self) -> Option<Output> {
+        Some(self.0.clone())
+    }
+    fn kill(&mut self) {}
+}
+
+impl RealSys {
+    /// `Sys::start_load`.
+    fn start_running(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted> {
+        let made = |p: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()));
+        let out = made(events)?;
+        let err = match made(stderr) {
+            Ok(f) => f,
+            Err(e) => {
+                wipe_file(events);
+                return Err(e.into());
+            }
+        };
+        let ev = Events::open(events, stderr)?;
+        if let (How::Detached, Some(unit)) = (how, c.unit.clone()) {
+            drop((out, err));
+            let prog = which("systemd-run").ok_or("systemd-run isn't here")?;
+            let ctl = which("systemctl").ok_or("systemctl isn't here")?;
+            let mut r = Cmd::new(&prog, systemd_run_args(&unit, &c, events, stderr));
+            r.timeout_ms = 60_000;
+            self.start_unit(r, &ctl, &unit, events, ASK_SYSTEMD)?;
+            let pid = self.unit_pid(&ctl, &unit, ASK_PID);
+            return Ok(Box::new(OtherLoad { ev, unit: Some((ctl, unit)), followed: false, pid, status: None, asked: None }));
+        }
+        let detached = how == How::Detached;
+        let ssh = if detached {
+            SshState(None)
+        } else {
+            self.n += 1;
+            SshState::new(&self.scratch, self.n)
+        };
+        let mut cmd = Command::new(&c.prog);
+        cmd.args(&c.args).env_clear().envs(small_env(&c.env)).stdin(Stdio::null()).stdout(out).stderr(err);
+        ssh.set(&mut cmd);
+        // No terminal, and no one signals it but by its pid.
+        crate::term::ffi::new_session(&mut cmd);
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        let pid = child.id();
+        Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached, ssh }))
+    }
+
+    /// `Sys::attach`.
+    fn follow(&mut self, pid: Option<u32>, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String> {
+        let unit = unit.and_then(|u| Some((which("systemctl")?, u.to_string())));
+        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit, followed: true, pid, status: None, asked: None }))
+    }
+
+    /// Start a detached load's UNIT: RUN is systemd-run, with its
+    /// arguments.  When that fails, or gives no answer, systemd may have
+    /// started the unit all the same, or start it yet: it is asked (CTL is
+    /// systemctl), for LIMIT at most.  The unit of a load that has ended by
+    /// then is gone, or failed, as one's that never ran: but that load
+    /// wrote its EVENTS, which say how it ended.
+    fn start_unit(&mut self, run: Cmd, ctl: &Path, unit: &str, events: &Path, limit: Duration) -> Result<(), NotStarted> {
+        let secs = run.timeout_ms / 1000;
+        let o = wait(self.start(run));
+        if o.code == Some(0) {
+            return Ok(());
+        }
+        let no = |why: &str| Err(format!("systemd-run: {why}").into());
+        if let Some(why) = &o.not_started {
+            return no(why);
+        }
+        let why = if o.timed_out { format!("no answer in {secs} s") } else { o.stderr_text().lines().next().unwrap_or("it failed").to_string() };
+        let t0 = Instant::now();
+        loop {
+            let c = ask_unit(ctl, unit, limit.saturating_sub(t0.elapsed()));
+            match unit_started(&wait(self.start(c)).stdout) {
+                Some(true) => return Ok(()),
+                Some(false) if fs::metadata(events).is_ok_and(|m| m.len() > 0) => return Ok(()),
+                Some(false) => return no(&why),
+                None if t0.elapsed() >= limit => return Err(NotStarted::Unsure { unit: unit.to_string(), why }),
+                None => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    }
+
+    /// The pid of the load in a UNIT that systemd started, if it says it
+    /// within LIMIT.
+    fn unit_pid(&mut self, ctl: &Path, unit: &str, limit: Duration) -> Option<u32> {
+        let o = wait(self.start(ask(ctl, unit, "--property=ExecMainPID", limit)));
+        main_pid(&String::from_utf8_lossy(&o.stdout))
+    }
+}
+
 const UNIT_PREFIX: &str = "bko-rescue-load-";
 
 /// A unit's name for a detached load: ours, and new each time.
@@ -590,6 +708,7 @@ fn use_systemd(scratch: &Path) -> bool {
 
 /// How long systemd is asked whether it started a unit.
 pub const ASK_SYSTEMD: Duration = Duration::from_secs(30);
+
 /// How long it is asked for the pid of a unit it started: without it, the
 /// load's `start` says the pid.
 const ASK_PID: Duration = Duration::from_secs(5);
@@ -840,113 +959,13 @@ impl Running for OtherLoad {
     fn kill(&mut self) {}
 }
 
-struct Done(Output);
-
-impl Job for Done {
-    fn poll(&mut self) -> Option<Output> {
-        Some(self.0.clone())
-    }
-    fn kill(&mut self) {}
-}
-
 impl Sys for RealSys {
     fn start(&mut self, c: Cmd) -> Box<dyn Job> {
-        self.n += 1;
-        let out = self.scratch.join(format!("out-{}", self.n));
-        let err = self.scratch.join(format!("err-{}", self.n));
-        let made = || -> io::Result<(File, File)> {
-            let o = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out)?;
-            let e = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&err)?;
-            Ok((o, e))
-        };
-        let (o, e) = match made() {
-            Ok(x) => x,
-            Err(e) => return Box::new(Done(Output::failed_to_start(format!("its output files: {e}")))),
-        };
-        let address = match c.repo_file.as_deref().map(super::restlogin::Address::read).transpose() {
-            Ok(a) => a,
-            Err(e) => {
-                wipe_file(&out);
-                wipe_file(&err);
-                return Box::new(Done(Output::failed_to_start(format!("the server's login, as it was typed: {e}"))));
-            }
-        };
-        let ssh = SshState::new(&self.scratch, self.n);
-        let mut cmd = Command::new(&c.prog);
-        cmd.args(&c.args)
-            .env_clear()
-            .envs(small_env(&c.env))
-            .stdin(if c.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(o)
-            .stderr(e)
-            .process_group(0);
-        if let Some(a) = &address {
-            cmd.envs([a.vars()]);
-        }
-        ssh.set(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(ch) => ch,
-            Err(e) => {
-                wipe_file(&out);
-                wipe_file(&err);
-                return Box::new(Done(Output::failed_to_start(e.to_string())));
-            }
-        };
-        if let (Some(s), Some(mut pipe)) = (c.stdin.as_ref(), child.stdin.take()) {
-            // At most 1 KiB: the pipe takes it whole.
-            let _ = pipe.write_all(s.expose());
-        }
-        drop(c.stdin);
-        Box::new(RealJob {
-            child: Some(child),
-            address,
-            ssh,
-            out,
-            err,
-            max: c.stdout_max,
-            started: Instant::now(),
-            timeout: Duration::from_millis(c.timeout_ms),
-            timed_out: false,
-            done: None,
-        })
+        self.start_job(c)
     }
 
     fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted> {
-        let made = |p: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()));
-        let out = made(events)?;
-        let err = match made(stderr) {
-            Ok(f) => f,
-            Err(e) => {
-                wipe_file(events);
-                return Err(e.into());
-            }
-        };
-        let ev = Events::open(events, stderr)?;
-        if let (How::Detached, Some(unit)) = (how, c.unit.clone()) {
-            drop((out, err));
-            let prog = which("systemd-run").ok_or("systemd-run isn't here")?;
-            let ctl = which("systemctl").ok_or("systemctl isn't here")?;
-            let mut r = Cmd::new(&prog, systemd_run_args(&unit, &c, events, stderr));
-            r.timeout_ms = 60_000;
-            self.start_unit(r, &ctl, &unit, events, ASK_SYSTEMD)?;
-            let pid = self.unit_pid(&ctl, &unit, ASK_PID);
-            return Ok(Box::new(OtherLoad { ev, unit: Some((ctl, unit)), followed: false, pid, status: None, asked: None }));
-        }
-        let detached = how == How::Detached;
-        let ssh = if detached {
-            SshState(None)
-        } else {
-            self.n += 1;
-            SshState::new(&self.scratch, self.n)
-        };
-        let mut cmd = Command::new(&c.prog);
-        cmd.args(&c.args).env_clear().envs(small_env(&c.env)).stdin(Stdio::null()).stdout(out).stderr(err);
-        ssh.set(&mut cmd);
-        // No terminal, and no one signals it but by its pid.
-        crate::term::ffi::new_session(&mut cmd);
-        let child = cmd.spawn().map_err(|e| e.to_string())?;
-        let pid = child.id();
-        Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached, ssh }))
+        self.start_running(c, how, events, stderr)
     }
 
     fn new_unit(&mut self) -> Option<String> {
@@ -957,8 +976,7 @@ impl Sys for RealSys {
     }
 
     fn attach(&mut self, pid: Option<u32>, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn Running>, String> {
-        let unit = unit.and_then(|u| Some((which("systemctl")?, u.to_string())));
-        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit, followed: true, pid, status: None, asked: None }))
+        self.follow(pid, events, stderr, unit)
     }
 
     fn alive(&self, pid: u32) -> bool {
@@ -1120,6 +1138,15 @@ pub fn reachable(host: &str, port: u16, ms: u64) -> bool {
     });
     // (No thread to be had: not known to answer.)
     looking.is_ok() && rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
+}
+
+/// UID's home in a passwd file's TEXT (`name:pw:uid:gid:gecos:home:shell`),
+/// when it is an absolute path.
+pub fn home_of(text: &str, uid: u32) -> Option<String> {
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7 && f[2].parse::<u32>().ok() == Some(uid) && f[5].starts_with('/')).then(|| f[5].to_string())
+    })
 }
 
 /// Overwrites PATH with zeros to its length, then unlinks it
@@ -1299,15 +1326,6 @@ impl Session {
         }
         Ok(p)
     }
-}
-
-/// UID's home in a passwd file's TEXT (`name:pw:uid:gid:gecos:home:shell`),
-/// when it is an absolute path.
-pub fn home_of(text: &str, uid: u32) -> Option<String> {
-    text.lines().find_map(|l| {
-        let f: Vec<&str> = l.split(':').collect();
-        (f.len() >= 7 && f[2].parse::<u32>().ok() == Some(uid) && f[5].starts_with('/')).then(|| f[5].to_string())
-    })
 }
 
 /// A session's directory at its end: the host keys it added to

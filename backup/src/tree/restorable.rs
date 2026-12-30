@@ -36,31 +36,33 @@ const ANSWERED: &[ProblemCode] = &[
 /// seed device of a btrfs, all of whose files are in the backup.
 pub const ASKED: &str = "load_asks";
 
+/// The way to keep the files that are on something load can't make.
 const MOVE: &str = "move its files to a file system it can make";
 
 /// What the dump warns of, but for the mounts on disks that aren't recorded:
 /// `others::check` says each of those, with its disk.
 pub fn warnings(layout: &Value) -> Vec<String> {
-    layout
-        .arr_at(&["warnings"])
-        .iter()
-        .filter_map(Value::as_str)
+    let all = layout.arr_at(&["warnings"]).iter();
+    all.filter_map(Value::as_str)
         .filter(|w| !warns_of_disks_left_out(w))
         .map(str::to_string)
         .collect()
 }
 
 /// How many problems load finds in kept layout L, but for the `ANSWERED` and
-/// what it only asks about.
+/// what it only asks about: `ASKED`'s, and, once setup has left it out, a
+/// file system it doesn't recognise.
 pub(super) fn refusals(l: &Value) -> usize {
-    let only_asks = |c| {
-        matches!(
-            c,
-            ProblemCode::FsUnrecognised | ProblemCode::LvUnread | ProblemCode::OnlyCopy
-        )
-    };
-    let refused = |p: &&Problem| !ANSWERED.contains(&p.code) && !only_asks(p.code);
-    problems(l).iter().filter(refused).count()
+    // autorewritten
+    let asks_about = [
+        ProblemCode::FsUnrecognised,
+        ProblemCode::LvUnread,
+        ProblemCode::OnlyCopy,
+    ];
+    problems(l)
+        .iter()
+        .filter(|p| !ANSWERED.contains(&p.code) && !asks_about.contains(&p.code))
+        .count()
 }
 
 /// What load would refuse in LAYOUT, whose devices are DEVS, as the backup

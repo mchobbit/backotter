@@ -1,4 +1,5 @@
-//! Tests of the commands, a module for each of the modules they test.
+//! Tests of the commands, a module for each of the modules they test (of
+//! scripts.rs a few, by script).
 //!
 //! What they share: `dumps` (the dumps planned from, and how to change them),
 //! `plans` (a dump's plan, and how to read it) and `shell` (the plan's scripts
@@ -198,6 +199,10 @@ mod plans;
 mod pool;
 mod restore;
 mod scripts;
+mod scripts_crypttab;
+mod scripts_dracut;
+mod scripts_kaos;
+mod scripts_swapsview;
 mod sharing;
 mod shell;
 mod slackware;

@@ -657,10 +657,10 @@ The test runs a script that load runs on Linux alone, has bash read a command ba
 - lib-bko_holt load::commands::tests::btrfs::a_subvolume_nested_in_a_shared_snapshot_finds_its_place
 - lib-bko_holt load::commands::tests::cmd::an_odd_target_is_quoted_in_every_script
 - lib-bko_holt load::commands::tests::cmd::odd_names_are_quoted_in_every_script
-- lib-bko_holt load::commands::tests::scripts::a_remade_image_gets_back_its_mode_and_owner
-- lib-bko_holt load::commands::tests::scripts::an_image_remade_for_its_crypttab_gets_back_its_mode_and_owner
-- lib-bko_holt load::commands::tests::scripts::an_image_that_was_no_file_keeps_dracuts_mode_and_isnt_chowned
-- lib-bko_holt load::commands::tests::scripts::an_image_that_wasnt_there_or_whose_dracut_failed_keeps_dracuts_mode
+- lib-bko_holt load::commands::tests::scripts_crypttab::an_image_remade_for_its_crypttab_gets_back_its_mode_and_owner
+- lib-bko_holt load::commands::tests::scripts_crypttab::an_image_that_was_no_file_keeps_dracuts_mode_and_isnt_chowned
+- lib-bko_holt load::commands::tests::scripts_dracut::a_remade_image_gets_back_its_mode_and_owner
+- lib-bko_holt load::commands::tests::scripts_dracut::an_image_that_wasnt_there_or_whose_dracut_failed_keeps_dracuts_mode
 - lib-bko_holt load::commands::tests::slackware::a_directory_is_told_by_its_inode_and_birth_or_device
 - lib-bko_holt scenarios::slackware::slackware_current_thinkpad
 
@@ -735,19 +735,19 @@ load's script round GRUB on a NILFS2 disk (Linux alone) uses GNU dd's `status=no
 
 The test sets a time with `touch -d` in a form that GNU's touch takes.
 
-- lib-bko_holt load::commands::tests::scripts::a_dracut_conf_d_made_for_the_drop_in_goes_with_it
-- lib-bko_holt load::commands::tests::scripts::a_dracut_conf_d_that_isnt_a_directory_stays
-- lib-bko_holt load::commands::tests::scripts::a_module_name_that_bash_could_run_fails_the_step_first
-- lib-bko_holt load::commands::tests::scripts::a_signal_while_dracut_conf_d_is_made_or_removed_is_ignored
-- lib-bko_holt load::commands::tests::scripts::a_signal_while_kaoss_hook_runs_leaves_no_drop_in
-- lib-bko_holt load::commands::tests::scripts::an_administrators_drop_in_of_that_name_stays
-- lib-bko_holt load::commands::tests::scripts::an_image_that_kaoss_hook_didnt_make_fails_the_step
-- lib-bko_holt load::commands::tests::scripts::an_unreadable_image_gives_no_drop_in
-- lib-bko_holt load::commands::tests::scripts::kaoss_hook_makes_both_images_and_finds_the_drop_in
-- lib-bko_holt load::commands::tests::scripts::kaoss_hooks_failure_is_the_steps
-- lib-bko_holt load::commands::tests::scripts::kaoss_images_are_made_by_dracut_without_the_hook
-- lib-bko_holt load::commands::tests::scripts::without_the_hook_each_of_linuxs_files_must_be_there
-- lib-bko_holt load::commands::tests::scripts::without_the_hook_two_kernels_are_refused
+- lib-bko_holt load::commands::tests::scripts_kaos::a_dracut_conf_d_made_for_the_drop_in_goes_with_it
+- lib-bko_holt load::commands::tests::scripts_kaos::a_dracut_conf_d_that_isnt_a_directory_stays
+- lib-bko_holt load::commands::tests::scripts_kaos::a_module_name_that_bash_could_run_fails_the_step_first
+- lib-bko_holt load::commands::tests::scripts_kaos::a_signal_while_dracut_conf_d_is_made_or_removed_is_ignored
+- lib-bko_holt load::commands::tests::scripts_kaos::a_signal_while_kaoss_hook_runs_leaves_no_drop_in
+- lib-bko_holt load::commands::tests::scripts_kaos::an_administrators_drop_in_of_that_name_stays
+- lib-bko_holt load::commands::tests::scripts_kaos::an_image_that_kaoss_hook_didnt_make_fails_the_step
+- lib-bko_holt load::commands::tests::scripts_kaos::an_unreadable_image_gives_no_drop_in
+- lib-bko_holt load::commands::tests::scripts_kaos::kaoss_hook_makes_both_images_and_finds_the_drop_in
+- lib-bko_holt load::commands::tests::scripts_kaos::kaoss_hooks_failure_is_the_steps
+- lib-bko_holt load::commands::tests::scripts_kaos::kaoss_images_are_made_by_dracut_without_the_hook
+- lib-bko_holt load::commands::tests::scripts_kaos::without_the_hook_each_of_linuxs_files_must_be_there
+- lib-bko_holt load::commands::tests::scripts_kaos::without_the_hook_two_kernels_are_refused
 - lib-bko_holt load::mocaccino::tests::mocaccino_dracut_script
 
 ## sh-interrupt: freebsd dragonfly illumos

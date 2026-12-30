@@ -29,26 +29,29 @@ fn stack<'a>(conftxt: &'a str, name: &str) -> Vec<Provider<'a>> {
 
 /// `stack`, under each of the disks.
 fn stacks<'a>(conftxt: &'a str, name: &str) -> Vec<Vec<Provider<'a>>> {
-    let mut at: Vec<Provider<'a>> = Vec::new();
+    // autorewritten
+    // The providers from the disk up to the line's own.  Each line starts
+    // with its depth, 0 for a disk, and stands on the last one a level up.
+    let mut path: Vec<Provider<'a>> = Vec::new();
     let mut found = Vec::new();
-    for l in conftxt.lines() {
-        let w: Vec<&str> = l.split_whitespace().collect();
-        let (Some(Ok(depth)), Some(class), Some(n)) =
-            (w.first().map(|d| d.parse::<usize>()), w.get(1), w.get(2))
-        else {
+    for line in conftxt.lines() {
+        // Depth, class and name, then what the class has to say, a partition's
+        // scheme after "xs": 2 PART vtbd2s1e 2415886848 512 i 5 ... xs BSD xt 7
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [depth, class, this, ..] = words[..] else {
             continue;
         };
-        at.truncate(depth);
-        at.push(Provider {
+        let Ok(depth) = depth.parse::<usize>() else {
+            continue;
+        };
+        path.truncate(depth);
+        path.push(Provider {
             class,
-            name: n,
-            scheme: w
-                .iter()
-                .position(|x| *x == "xs")
-                .and_then(|i| w.get(i + 1).copied()),
+            name: this,
+            scheme: words.iter().skip_while(|w| **w != "xs").nth(1).copied(),
         });
-        if *n == name {
-            found.push(at.iter().rev().cloned().collect());
+        if this == name {
+            found.push(path.iter().rev().cloned().collect());
         }
     }
     found
@@ -58,9 +61,10 @@ fn stacks<'a>(conftxt: &'a str, name: &str) -> Vec<Vec<Provider<'a>>> {
 /// is of, when that is a GELI one or a whole disk, whose contents the
 /// partitions' names (`freebsd::resolve`) don't show: /dev/ada1p4.eli.
 pub(super) fn labelled(sys: &Sys, spec: &str) -> Option<String> {
+    // autorewritten
     let name = spec.strip_prefix("/dev/")?;
     let of_content = ["ufs/", "ufsid/", "msdosfs/", "ext2fs/"];
-    if !of_content.iter().any(|d| name.starts_with(d)) {
+    if !of_content.iter().any(|dir| name.starts_with(dir)) {
         return None;
     }
     let conftxt = sys.run("sysctl", &["-n", "kern.geom.conftxt"])?;
@@ -72,38 +76,45 @@ pub(super) fn labelled(sys: &Sys, spec: &str) -> Option<String> {
 /// What of STACK (`stack`'s) `load` doesn't make, for a message: "on
 /// mirror/gm0, a gmirror(8) volume".
 fn unmade(stack: &[Provider<'_>]) -> Option<String> {
+    // autorewritten
     stack.iter().enumerate().find_map(|(i, p)| {
-        let tool = match p.class {
-            "MIRROR" => "gmirror(8)",
-            "STRIPE" => "gstripe(8)",
-            "CONCAT" => "gconcat(8)",
-            "RAID" => "graid(8)",
-            "RAID3" => "graid3(8)",
-            "JOURNAL" => "gjournal(8)",
-            "VIRSTOR" => "gvirstor(8)",
-            "SHSEC" => "gshsec(8)",
-            "MULTIPATH" => "gmultipath(8)",
-            "CACHE" => "gcache(8)",
-            "VINUM" => "gvinum(8)",
-            "BDE" => "gbde(8)",
-            "LINUX_LVM" => "geom_linux_lvm(4)",
-            "PART" if p.scheme == Some("BSD") => {
-                let on = stack.get(i + 1).map_or("the disk", |x| x.name);
-                return Some(format!("a partition of the BSD disklabel on {on}"));
-            }
-            // (Tables that load doesn't write: APPLE, BSD64.)
-            "PART" if !matches!(p.scheme, Some("GPT" | "MBR" | "EBR") | None) => {
-                let on = stack.get(i + 1).map_or("the disk", |x| x.name);
-                let table = p.scheme.unwrap_or_default();
-                return Some(format!("a partition of the {table} partition table on {on}"));
-            }
-            _ => return None,
-        };
+        if p.class == "PART" {
+            let table = match p.scheme {
+                None | Some("GPT" | "MBR" | "EBR") => return None,
+                Some("BSD") => "BSD disklabel".to_string(),
+                // (Tables that load doesn't write: APPLE, BSD64.)
+                Some(scheme) => format!("{scheme} partition table"),
+            };
+            let on = stack.get(i + 1).map_or("the disk", |under| under.name);
+            return Some(format!("a partition of the {table} on {on}"));
+        }
+        let tool = tool_of(p.class)?;
         Some(if i == 0 {
             format!("a {tool} volume")
         } else {
             format!("on {}, a {tool} volume", p.name)
         })
+    })
+}
+
+/// What makes the volumes of the GEOM class CLASS, where `load` doesn't.
+fn tool_of(class: &str) -> Option<&'static str> {
+    // autorewritten
+    Some(match class {
+        "MIRROR" => "gmirror(8)",
+        "STRIPE" => "gstripe(8)",
+        "CONCAT" => "gconcat(8)",
+        "RAID" => "graid(8)",
+        "RAID3" => "graid3(8)",
+        "JOURNAL" => "gjournal(8)",
+        "VIRSTOR" => "gvirstor(8)",
+        "SHSEC" => "gshsec(8)",
+        "MULTIPATH" => "gmultipath(8)",
+        "CACHE" => "gcache(8)",
+        "VINUM" => "gvinum(8)",
+        "BDE" => "gbde(8)",
+        "LINUX_LVM" => "geom_linux_lvm(4)",
+        _ => return None,
     })
 }
 
@@ -113,12 +124,14 @@ const CD_TYPES: [&str; 2] = ["cd9660", "udf"];
 /// The /dev name of the device spec SPEC, where a disk may hold it: not a
 /// memory disk's, a CD's or a FUSE file system's.
 fn provider(spec: &str) -> Option<&str> {
-    let n = spec.strip_prefix("/dev/")?;
-    let unit = |p: &str| {
-        n.strip_prefix(p)
-            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    let name = spec.strip_prefix("/dev/")?;
+    // (A unit's number follows md and cd.)
+    let unit_of = |driver: &str| {
+        name.strip_prefix(driver)
+            .is_some_and(|unit| unit.starts_with(|c: char| c.is_ascii_digit()))
     };
-    (!n.starts_with("fuse") && !["md", "cd"].into_iter().any(unit)).then_some(n)
+    let on_no_disk = name.starts_with("fuse") || unit_of("md") || unit_of("cd");
+    (!on_no_disk).then_some(name)
 }
 
 /// What `dump` found of a mount whose device it has on none of its disks:
@@ -140,6 +153,7 @@ pub(super) fn unplaced(
     mounts: &[FstabEntry],
     known: &dyn Fn(&str) -> bool,
 ) -> Vec<Unplaced> {
+    // autorewritten
     let left: Vec<(&FstabEntry, &str)> = mounts
         .iter()
         .filter(|m| !known(&m.spec) && !CD_TYPES.contains(&m.vfstype.as_str()))
@@ -152,25 +166,28 @@ pub(super) fn unplaced(
         .ask("sysctl", &["-n", "kern.geom.conftxt"])
         .unwrap_or_default();
     left.into_iter()
-        .filter_map(|(m, p)| {
-            let on = stack(&conftxt, p);
+        .filter_map(|(m, name)| {
+            let on_each_disk = stacks(&conftxt, name);
+            let on = on_each_disk.first().map_or(&[][..], Vec::as_slice);
             // (A UFS on a ZFS volume itself is the ZFS part's matter.  A volume
             // is GEOM's only with `volmode=geom`.)
-            let volume = m.vfstype == "ufs"
-                && p.starts_with("zvol/")
-                && on.first().is_none_or(|v| v.class == "ZFS::ZVOL");
-            // (A CD by its label too.)
-            let other = |d: &Provider<'_>| d.class == "MD" || provider(&format!("/dev/{}", d.name)).is_none();
-            if volume || on.last().is_some_and(other) {
+            let on_a_volume = m.vfstype == "ufs"
+                && name.starts_with("zvol/")
+                && on.first().is_none_or(|p| p.class == "ZFS::ZVOL");
+            // (A memory disk, or a CD, by its label too.)
+            let on_no_disk = on.last().is_some_and(|bottom| {
+                bottom.class == "MD" || provider(&format!("/dev/{}", bottom.name)).is_none()
+            });
+            if on_a_volume || on_no_disk {
                 return None;
             }
-            let under = stacks(&conftxt, p).into_iter().flat_map(|s| s.into_iter().skip(1));
+            let under = on_each_disk.iter().flat_map(|s| s.iter().skip(1));
             Some(Unplaced {
-                under: under.map(|p| p.name.to_string()).collect(),
                 file: m.file.clone(),
                 spec: m.spec.clone(),
-                what: unmade(&on)
+                what: unmade(on)
                     .unwrap_or_else(|| "which the dump finds on none of its disks".into()),
+                under: under.map(|p| p.name.to_string()).collect(),
             })
         })
         .collect()
@@ -179,9 +196,11 @@ pub(super) fn unplaced(
 /// `dump`'s warning of each file system of MOUNTS (`mount -p`'s, in the order
 /// they were mounted) that a later one covers: no backup of files reads it.
 pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
+    // autorewritten
     for (i, m) in mounts.iter().enumerate() {
+        let restored = matches!(m.vfstype.as_str(), "ufs" | "zfs" | "msdosfs" | "ext2fs");
         // (A mounted snapshot, tank/data@old, is no file system to restore.)
-        if !matches!(m.vfstype.as_str(), "ufs" | "zfs" | "msdosfs" | "ext2fs") || m.spec.contains('@') {
+        if !restored || m.spec.contains('@') {
             continue;
         }
         let under = (m.spec.as_str(), m.file.as_str());

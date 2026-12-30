@@ -66,102 +66,95 @@ pub(crate) fn writes_bios_code(cmds: &[Cmd], dev: &str) -> bool {
 }
 
 impl Builder<'_> {
-    /// Each source disk with a BIOS boot partition that maps to a target:
+    /// Each source disk that has a BIOS boot partition and goes to a target:
     /// its name, the target's kernel name, the BIOS boot partition's name,
-    /// and whether the dump's `boot_code` found GRUB's core in it.
+    /// and whether the dump's `boot_code` found GRUB's core in there.
     pub(crate) fn bios_boot_disks(&self) -> Vec<(String, String, String, bool)> {
-        let mut out = Vec::new();
-        for d in &self.layout.disks {
-            let Some(t) = self.names.mapping.target_of(&d.name) else {
-                continue;
-            };
-            let Some(p) = d
+        // autorewritten
+        let boot_disk = |disk: &super::layout::Disk| {
+            let target = self.names.mapping.target_of(&disk.name)?;
+            let part = disk
                 .parts
                 .iter()
-                .find(|p| p.ptype.eq_ignore_ascii_case(BIOS_BOOT))
-            else {
-                continue;
-            };
-            let code = self.layout.device(&d.name).and_then(|v| v.get("boot_code"));
-            let at = |k: &str| code.and_then(|c| c.get(k));
-            let core = at("kind").and_then(Value::as_str) == Some("grub2")
-                && at("grub_core_in").and_then(Value::as_str) == Some("partition")
-                && at("grub_core_present").and_then(Value::as_bool) == Some(true);
-            out.push((d.name.clone(), t.to_string(), p.name.clone(), core));
-        }
-        out
+                .find(|p| p.ptype.eq_ignore_ascii_case(BIOS_BOOT))?;
+            let device = self.layout.device(&disk.name);
+            let code = device.and_then(|d| d.get("boot_code"));
+            let has_core = code.is_some_and(|c| {
+                c.get_str("kind") == Some("grub2")
+                    && c.get_str("grub_core_in") == Some("partition")
+                    && c.get_bool("grub_core_present") == Some(true)
+            });
+            Some((
+                disk.name.clone(),
+                target.to_string(),
+                part.name.clone(),
+                has_core,
+            ))
+        };
+        self.layout.disks.iter().filter_map(boot_disk).collect()
     }
 
     /// audit cmds2-3: a UEFI source whose disk boots by BIOS too (GRUB's
-    /// core in its BIOS boot partition, as cloud images and "both
-    /// firmwares" installs have), restored by a boot stage (STAGE) that
-    /// writes no BIOS GRUB to that disk.  The partition stage zeroed the
-    /// disk's start and the BIOS boot partition, so the restored disk boots
-    /// by UEFI only.  The arms that do write it (`AnduinOS`'s, the
-    /// transactional one, `TrueNAS`'s) get no note.
+    /// core is in its BIOS boot partition, as on cloud images and installs
+    /// for "both firmwares"), where STAGE, the boot stage, writes no BIOS
+    /// GRUB to that disk.  The partition stage zeroed the disk's start and
+    /// the BIOS boot partition, so the restored disk boots by UEFI only.
+    /// The boot stages that do write it (`AnduinOS`'s, the transactional
+    /// one, `TrueNAS`'s) get no note.
     pub(crate) fn bios_core_note(&mut self, stage: &[Cmd]) {
+        // autorewritten
         if !self.layout.uefi() {
             return;
         }
         let tool = self.grub_tool("install");
-        for (src, t, part, core) in self.bios_boot_disks() {
-            let dev = format!("/dev/{t}");
-            if !core || writes_bios_code(stage, &dev) {
-                continue;
+        for (src, target, part, has_core) in self.bios_boot_disks() {
+            let dev = format!("/dev/{target}");
+            if has_core && !writes_bios_code(stage, &dev) {
+                self.notes.push(format!(
+                    "WARNING: {src} boots by BIOS too (GRUB's core is in its BIOS boot partition, {part}), but this restore writes no BIOS boot code, so {dev} boots by UEFI only; to boot it by BIOS as well, install GRUB for BIOS by hand after the restore: `{tool} --target=i386-pc {dev}` in a chroot of the restored system from the rescue (with /dev, /proc and /sys bound in), or the same on the restored system once it is up, naming the disk as it does"
+                ));
             }
-            self.notes.push(format!(
-                "WARNING: {src} boots by BIOS too (GRUB's core is in its BIOS boot partition, {part}), but this restore writes no BIOS boot code, so {dev} boots by UEFI only; to boot it by BIOS as well, install GRUB for BIOS by hand after the restore: `{tool} --target=i386-pc {dev}` in a chroot of the restored system from the rescue (with /dev, /proc and /sys bound in), or the same on the restored system once it is up, naming the disk as it does"
-            ));
         }
     }
 
-    /// audit r2fields-8: a BIOS source whose MBR holds boot code that isn't
+    /// audit r2fields-8: a BIOS source with boot code in its MBR that isn't
     /// GRUB's (syslinux's mbr.bin, install-mbr, a Windows MBR: code that
-    /// starts the active partition) and a partition holding GRUB's boot
-    /// sector (`grub-install --force` to a partition).  Linux dumps don't
-    /// record the MBR's code, so the restored disk's MBR has none.
+    /// starts the active partition), and GRUB's boot sector in a partition
+    /// (`grub-install --force` to a partition).  Linux dumps don't record
+    /// the MBR's code, so the restored disk's MBR has none.
     pub(crate) fn partition_grub_note(&mut self) {
-        if self.layout.uefi() {
+        // autorewritten
+        let layout = self.layout;
+        if layout.uefi() {
             return;
         }
-        let bios_devs = self.grub_bios_devices();
         let tool = self.grub_tool("install");
-        let layout = self.layout;
-        let mut said = Vec::new();
-        for d in &layout.disks {
-            let Some(t) = self.names.mapping.target_of(&d.name) else {
+        let grub_devs = self.grub_bios_devices();
+        for disk in &layout.disks {
+            let Some(target) = self.names.mapping.target_of(&disk.name) else {
                 continue;
             };
-            let kind = layout
-                .device(&d.name)
-                .and_then(|v| v.at(&["boot_code", "kind"]))
-                .and_then(Value::as_str)
-                .unwrap_or("none");
+            let (src, dev) = (&disk.name, format!("/dev/{target}"));
+            let in_dump = |path: &[&str]| layout.device(src).and_then(|d| d.str_at(path));
+
+            let kind = in_dump(&["boot_code", "kind"]).unwrap_or("none");
             if matches!(kind, "none" | "grub2" | "grub-legacy") {
                 continue;
             }
-            let Some(part) = d.parts.iter().find_map(|p| {
-                layout
-                    .device(&p.name)
-                    .and_then(|v| v.get("boot_code"))
-                    .and_then(Value::as_str)
-                    .filter(|c| c.starts_with("grub"))
-                    .map(|_| p.name.clone())
+            // A partition's `boot_code` is the kind itself, as text.
+            let Some(part) = disk.parts.iter().map(|p| &p.name).find(|&name| {
+                let boot_sector = layout.device(name).and_then(|d| d.get_str("boot_code"));
+                boot_sector.is_some_and(|code| code.starts_with("grub"))
             }) else {
                 continue;
             };
-            let dev = format!("/dev/{t}");
-            let to_part = bios_devs
+
+            let no_force = grub_devs
                 .iter()
-                .find(|x| *x != &dev && x.starts_with(&dev))
-                .map(|x| format!(" (and the boot stage's {tool} to {x} has no --force, which GRUB needs to install to a partition, so that step can fail)"))
+                .find(|to| **to != dev && to.starts_with(&dev))
+                .map(|to| format!(" (and the boot stage's {tool} to {to} has no --force, which GRUB needs to install to a partition, so that step can fail)"))
                 .unwrap_or_default();
-            let generic = if layout
-                .device(&d.name)
-                .and_then(|v| v.at(&["partition_table", "type"]))
-                .and_then(Value::as_str)
-                == Some("gpt")
-            {
+            let generic = if in_dump(&["partition_table", "type"]) == Some("gpt") {
                 format!("`dd if=/usr/lib/syslinux/mbr/gptmbr.bin of={dev} bs=440 count=1`")
             } else {
                 format!(
@@ -171,13 +164,11 @@ impl Builder<'_> {
             // DECISION(bios-boot-code-only-noted): boot code in an MBR that the dump doesn't record
             // is only warned of. Alternative: refuse, or record it and write it back.
             // Default, not asked.
-            said.push(format!(
-                "WARNING: {src}'s MBR holds {}, not GRUB's, which starts the GRUB installed in its partition {part}; Linux dumps don't record the MBR's code, so {dev}'s MBR gets none and the disk won't start by BIOS{to_part}; after the restore, put boot code in {dev}'s MBR by hand from the rescue: a generic MBR again ({generic}), or GRUB itself (`{tool} --target=i386-pc {dev}` in a chroot of the restored system)",
-                mbr_code_words(kind),
-                src = d.name
+            self.notes.push(format!(
+                "WARNING: {src}'s MBR holds {}, not GRUB's, which starts the GRUB installed in its partition {part}; Linux dumps don't record the MBR's code, so {dev}'s MBR gets none and the disk won't start by BIOS{no_force}; after the restore, put boot code in {dev}'s MBR by hand from the rescue: a generic MBR again ({generic}), or GRUB itself (`{tool} --target=i386-pc {dev}` in a chroot of the restored system)",
+                mbr_code_words(kind)
             ));
         }
-        self.notes.extend(said);
     }
 
     /// audit fit-1, cmds-4: a GPT disk with a hybrid MBR (entries beside

@@ -9,6 +9,7 @@ use super::tables::{generic_qube, is_mbr_partuuid, release_label};
 mod address;
 mod binary;
 mod collect;
+mod edges;
 mod forms;
 mod inverse;
 mod kept;

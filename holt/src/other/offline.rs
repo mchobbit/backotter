@@ -581,373 +581,421 @@ mod tests {
     use super::*;
     use crate::fatfs::Kind;
     use crate::fatfs::testimg::{Geometry, Node, dir, fat, file};
-    use crate::load::layout::Layout;
-    use crate::parttable::build::{GptSpec, write_gpt};
-    use crate::sys::{FakeRunner, Runner};
+    use crate::json::parse;
+    use crate::parttable::ESP;
+    use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+    use crate::probe::{ext, redoxfs, xfs};
+    use crate::sys::FakeRunner;
     use crate::testutil::Tree;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    /// A Sculpt disk laid out as its image is (a BIOS boot partition, a
-    /// 2.5 MiB FAT12 ESP holding ESP's nodes, GENODE* with ext2), with MBR
-    /// boot code or none.
-    fn sculpt_disk(mbr: bool, esp: &[u8]) -> Vec<u8> {
-        let mut img = vec![0u8; 8 << 20];
-        let spec = GptSpec {
-            disk_guid: "11111111-2222-3333-4444-555555555555",
-            parts: vec![
-                (
-                    BIOS_BOOT,
-                    "aaaaaaaa-0000-0000-0000-000000000001",
-                    40,
-                    140,
-                    0,
-                    "BIOSBOOT",
-                ),
-                (
-                    crate::parttable::ESP,
-                    "aaaaaaaa-0000-0000-0000-000000000002",
-                    141,
-                    5255,
-                    0,
-                    "GRUB2",
-                ),
-                (
-                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
-                    "aaaaaaaa-0000-0000-0000-000000000003",
-                    5552,
-                    16000,
-                    0,
-                    "GENODE*",
-                ),
-            ],
+    const NOW: &str = "2026-12-03T00:00:00Z";
+    const FAT: Geometry = Geometry {
+        kind: Kind::Fat12,
+        total: 128,
+        spc: 1,
+        reserved: 1,
+        fatsz: 1,
+        root_entries: 32,
+        first: 2,
+    };
+
+    /// The partition WORD: its GPT and MBR types, its GPT name, what it holds.
+    fn part(word: &str) -> (&str, u8, &str, Vec<u8>) {
+        // autorewritten
+        const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        let esp = |nodes: &[Node]| (ESP, 0xef, "ESP", fat(FAT, 1, "GRUB2", nodes));
+        let efi_boot = |node| dir("efi", vec![dir("boot", vec![node])]);
+        let loader = || efi_boot(file("bootx64.efi", "MZ"));
+        let ext = |name, compat, incompat| {
+            let mut img = ext::sample::image(compat, incompat, 0, "TINYHAT");
+            img[1028..1032].copy_from_slice(&16u32.to_le_bytes()); // blocks: 64 KiB
+            (LINUX, 0x83, name, img)
         };
-        write_gpt(&mut img, 512, &spec);
-        if mbr {
-            img[..3].copy_from_slice(&[0xeb, 0x63, 0x90]);
+        let limine = "/x\ncmdline: wkg_uuid=10111213-1415-1617-1819-1a1b1c1d1e1f wkg_dir=easyos\n";
+        match word {
+            "bios" => (BIOS_BOOT, 0x83, "", vec![0xa5; 512]),
+            "esp" => esp(&[loader()]),
+            "esp-empty" => esp(&[]),
+            "esp-dir" => esp(&[efi_boot(dir("bootx64.efi", vec![]))]),
+            "esp-limine" => esp(&[file("limine.conf", limine)]),
+            "fat" => (LINUX, 0x0c, "", fat(FAT, 1, "GRUB2", &[loader()])),
+            "redox" => (LINUX, 0x83, "GENODE", redoxfs::sample::image()),
+            "genode" => ext("GENODE*", 0, 2),
+            _ => match word.split_once('=').unwrap() {
+                ("xfs", name) => (LINUX, 0x83, name, xfs::sample::image(name)),
+                (_, name) => ext(name, 4, 0x40),
+            },
         }
-        img[141 * 512..141 * 512 + esp.len()].copy_from_slice(esp);
-        let ext = crate::probe::ext::sample::image(0, 2, 1, "GENODE");
-        img[5552 * 512..5552 * 512 + ext.len()].copy_from_slice(&ext);
+    }
+
+    /// A disk by SPEC: "gpt" or an MBR's id, "code" for GRUB's in the MBR, and
+    /// the partitions, 128 sectors each, the first at sector 64; "casaos-boot"
+    /// in a GPT has `ZimaOS`'s PARTUUID.
+    fn disk(spec: &str) -> Vec<u8> {
+        // autorewritten
+        let words = spec.split(' ').skip(1).filter(|word| *word != "code");
+        let parts: Vec<_> = words.map(part).collect();
+        let mut img = vec![0u8; (128 + parts.len() * 128) * 512];
+        let mut entries = Vec::new();
+        let zimaos = crate::zimaos::GUIDS[0];
+        let ids = ["11111111-2222-3333-4444-555555555555", zimaos];
+        let starts = (64u32..).step_by(128);
+        for (n, (start, (kind, mbr_kind, name, holds))) in starts.zip(&parts).enumerate() {
+            img[start as usize * 512..][..holds.len()].copy_from_slice(holds);
+            mbr_entry(&mut img, n, 0, *mbr_kind, start, 128);
+            let id = ids[usize::from(*name == "casaos-boot")];
+            let start = u64::from(start);
+            entries.push((*kind, id, start, start + 127, 0, *name));
+        }
+        if spec.starts_with("gpt") {
+            let (disk_guid, parts) = (ids[0], entries);
+            write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+        } else {
+            let id = u32::from_str_radix(&spec[..8], 16).unwrap();
+            img[440..444].copy_from_slice(&id.to_le_bytes());
+        }
+        if spec.contains(" code") {
+            img[..12].copy_from_slice(b"\xeb\x63\x90GRUB Geom");
+        }
         img
     }
 
-    /// The dump of the disk IMG, commands run by R; with SHOWN, sysfs has it
-    /// and its three partitions.
-    fn dump_by(img: &[u8], shown: bool, r: impl FnOnce(&Tree) -> Box<dyn Runner>) -> Value {
+    fn no_files() -> Sys {
+        Sys::new("/nonexistent", Box::new(FakeRunner::default()), true)
+    }
+
+    fn dump_by(t: &Tree, devs: &[&str], runner: FakeRunner) -> Result<Value, String> {
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let devs: Vec<String> = devs.iter().map(ToString::to_string).collect();
+        report(&sys, &devs, NOW)
+    }
+
+    /// The report of IMGS as vdb, vdc and vdd, which sysfs doesn't show.
+    fn dump(imgs: &[Vec<u8>]) -> Result<Value, String> {
         let t = Tree::new("offline");
-        t.file("/dev/vdb", img);
-        for n in (1..=3).filter(|_| shown) {
-            t.file(
-                &format!("/sys/class/block/vdb/vdb{n}/partition"),
-                format!("{n}\n"),
-            )
-            .dir(&format!("/sys/class/block/vdb{n}"));
+        let devs = &["/dev/vdb", "/dev/vdc", "/dev/vdd"][..imgs.len()];
+        for (dev, img) in devs.iter().zip(imgs) {
+            t.file(dev, img);
         }
-        let sys = Sys::new(t.root(), r(&t), true);
-        report(&sys, &["/dev/vdb".to_string()], "2026-12-03T00:00:00Z").unwrap()
+        dump_by(&t, devs, FakeRunner::default())
     }
 
-    /// The dump of `sculpt_disk`.
-    fn sculpt(mbr: bool, esp: &[u8]) -> Value {
-        let r = |_: &Tree| Box::new(FakeRunner::default()) as Box<dyn Runner>;
-        dump_by(&sculpt_disk(mbr, esp), false, r)
+    fn dump_of(specs: &str) -> Result<Value, String> {
+        dump(&specs.split(" | ").map(disk).collect::<Vec<_>>())
     }
 
-    fn esp(nodes: &[Node]) -> Vec<u8> {
-        let g = Geometry {
-            kind: Kind::Fat12,
-            total: 5088,
-            spc: 4,
-            reserved: 1,
-            fatsz: 4,
-            root_entries: 512,
-            first: 2,
-        };
-        fat(g, 1, "GRUB2", nodes)
+    fn has(v: &Value, parts: &[&str]) {
+        let text = v.compact();
+        for part in parts {
+            assert!(text.contains(part), "{part} in {text}");
+        }
     }
 
-    fn loader() -> Vec<u8> {
-        esp(&[dir(
-            "efi",
-            vec![dir("boot", vec![file("bootx64.efi", "MZ")])],
-        )])
+    /// V is the JSON WANT, in the same order.
+    fn same(v: &Value, want: &str) {
+        assert_eq!(v.pretty(), parse(want).expect(want).pretty());
     }
 
-    /// (`firmware.mode`, `firmware.boots`, what the plan calls it); the
-    /// loader's own `firmware` says the same as the mode.
-    fn firmware(v: &Value) -> (String, Vec<String>, String) {
-        let l = Layout::from_json(v.clone()).unwrap();
-        let mode = l.str_at(&["firmware", "mode"]).unwrap().to_string();
-        assert_eq!(l.str_at(&["boot", "loader", "firmware"]), Some(&*mode));
-        let boots = l
-            .arr(&["firmware", "boots"])
-            .iter()
-            .map(|b| b.as_str().unwrap().to_string())
-            .collect();
-        (mode, boots, l.boots())
+    fn warned(v: &Value, starts: &[&str]) {
+        let texts = v.arr_at(&["warnings"]);
+        assert_eq!(texts.len(), starts.len(), "{texts:#?}");
+        for (text, start) in texts.iter().zip(starts) {
+            assert!(text.as_str().unwrap().starts_with(start), "{texts:#?}");
+        }
     }
 
-    /// The ESP was written to (grub.cfg changed, the UEFI loader added) and
-    /// the disk doesn't have that yet: the kernel writes it out when the
-    /// ESP's own node is flushed, so the disk is read only then.
+    fn same_report(v: &Value, rest: &str) {
+        let start = r#"{"format": "bko-holt", "schema": 1, "tool": {"name": "bko-holt", "version": "VERSION"}, "generated": "2026-12-03T00:00:00Z", "privileged": true, "host": {"hostname": null}, "#;
+        let start = start.replace("VERSION", env!("CARGO_PKG_VERSION"));
+        same(v, &(start + rest + "}"));
+    }
+
+    /// Every key of a whole report, in its place.
     #[test]
-    fn an_esp_just_written_to_is_read_as_it_is_now() {
-        struct Kernel {
-            disk: std::path::PathBuf,
-            now: Vec<u8>,
-            calls: Rc<RefCell<Vec<String>>>,
+    fn whole_report_of_sculpt() {
+        // autorewritten
+        let mut v = dump_of("gpt code bios esp genode").unwrap();
+        let vdb = std::mem::replace(v.at_mut(&["storage", "disks"]).unwrap(), Value::Null);
+        let parts = [
+            r#"[{"name":"vdb","path":"/dev/vdb","kind":"disk","size_bytes":262144,"size":"256 KiB","logical_sector_size":512,"partition_table":{"type":"gpt","#,
+            r#"},"partitions":[{"name":"vdb1","number":1,"#,
+            r#","content":null,"boot_code":{"kind":"bios-boot","image_b64":"paWl"#,
+            r#"paU="},"mounted_at":[]},{"name":"vdb2","#,
+            r#""boot_sector_label":"GRUB2"},"esp_image":[{"offset":0,"b64":"6zyQ"#,
+            r#"}],"esp_image_format":{"version":2,"kind":"fat","#,
+            r#"},"mounted_at":[]},{"name":"vdb3","#,
+            r#""last_mounted_on":"/"},"mounted_at":[]}],"boot_code":{"kind":"grub2","first_bytes":"eb6390475255422047656f6d00000000","code_b64":"62OQ"#,
+            r#"=","gap_b64":null},"mounted_at":[]}]"#,
+        ];
+        has(&vdb, &parts);
+        let rest = r#""os": {"family": "genode", "id": "sculpt", "version_id": null, "pretty_name": "Sculpt OS", "read_offline": true, "architecture": "x86_64"}, "firmware": {"mode": "bios", "boots": ["bios", "uefi"]},
+            "storage": {"disks": null, "mounts": [], "swaps": [], "fstab": [{"spec": "/dev/vdb3", "file": "/", "type": "ext2", "options": "", "freq": 0, "passno": 0, "resolves_to": "vdb3", "made_up": true}]},
+            "boot": {"loader": {"name": "sculpt", "firmware": "bios", "evidence": ["read off the disks: their boot areas are kept byte for byte", "vdb2: EFI/BOOT/BOOTX64.EFI", "vdb: MBR boot code (grub2)"]}}, "warnings": []"#;
+        same_report(&v, rest);
+    }
+
+    /// The system of disks: its family, id, root (device and type), firmware's
+    /// mode and what boots; or why none.  Of several roots it is Sculpt's first,
+    /// Redox's last, and Redox's before Sculpt's; both go before the live
+    /// systems but Tiny Hat.  Every disk's boot areas count.  A row that
+    /// ends in a full stop has all that is said, any other its start.
+    #[test]
+    fn systems_in_the_order_looked_for() {
+        // autorewritten
+        let none = "the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), ZimaOS's installer layout (its fixed PARTUUIDs), EasyOS's drive image, a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those";
+        let rows = "gpt esp genode: genode sculpt /dev/vdb2 ext2 uefi uefi.
+            gpt code esp genode: genode sculpt /dev/vdb2 ext2 bios bios uefi.
+            gpt code esp-empty genode: genode sculpt /dev/vdb2 ext2 bios bios.
+            gpt esp-dir genode: genode sculpt /dev/vdb2 ext2 bios.
+            gpt ext4=GENODE: genode sculpt /dev/vdb1 ext4 bios.
+            00000001 esp redox: redox redox /dev/vdb2 redoxfs uefi uefi.
+            00000001 fat redox: redox redox /dev/vdb2 redoxfs bios.
+            gpt ext4=x genode genode: genode sculpt /dev/vdb2 ext2 bios.
+            gpt redox redox ext4=x: redox redox /dev/vdb2 redoxfs bios.
+            gpt genode | gpt redox: redox redox /dev/vdc1 redoxfs bios.
+            gpt redox | gpt genode: redox redox /dev/vdb1 redoxfs bios.
+            gpt code | gpt genode | gpt esp: genode sculpt /dev/vdc1 ext2 bios bios uefi.
+            gpt esp ext4=casaos-boot | gpt genode: genode sculpt /dev/vdc1 ext2 uefi uefi.
+            00000001 esp-limine ext4=x | gpt genode: genode sculpt /dev/vdc1 ext2 bios.
+            gpt esp ext4=x | gpt genode: genode sculpt /dev/vdc1 ext2 uefi uefi.
+            gpt redox | 7417a700 ext4=x xfs=TINYHAT: Tiny Hat:
+            gpt esp ext4=x | 00000001 esp-limine ext4=x | gpt esp ext4=casaos-boot: ZimaOS:
+            gpt esp ext4=x | 00000001 esp-limine ext4=x: while looking for EasyOS's working partition:
+            gpt esp ext4=x: while looking for a Puppy Linux frugal install
+            gpt: NONE.
+            gpt esp xfs=GENODE: NONE.
+            gpt ext4=genode ext4=A-GENODE: NONE.";
+        let keys = "os/family os/id storage/fstab/0/spec storage/fstab/0/type boot/loader/firmware";
+        for (disks, says) in rows.lines().filter_map(|row| row.trim().split_once(": ")) {
+            let said = dump_of(disks).map(|v| {
+                let at = |path: &str| v.str_at(&path.split('/').collect::<Vec<_>>());
+                let boots = v.arr_at(&["firmware", "boots"]).iter();
+                let said = keys.split(' ').filter_map(at);
+                let said: Vec<_> = said.chain(boots.filter_map(Value::as_str)).collect();
+                said.join(" ")
+            });
+            let said = said.unwrap_or_else(|why| why);
+            let says = says.replace("NONE", none);
+            assert!((said.clone() + ".").starts_with(&says), "{disks}: {said}");
         }
-        impl Runner for Kernel {
-            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-                let call = format!("{prog} {}", args.join(" "));
-                if call == "blockdev --flushbufs /dev/vdb2" {
-                    std::fs::write(&self.disk, &self.now).unwrap();
+        let v = dump_of("00000001 code redox").unwrap();
+        let name = r#""pretty_name":"Redox""#;
+        let loader = r#""name":"redox","firmware":"bios","evidence":["read off the disks: their boot areas are kept byte for byte","vdb: MBR boot code (grub2)"]"#;
+        has(&v, &[name, loader]);
+        assert_eq!(dump(&[vec![0; 65536]]), Err(none.into()));
+        let no_node = dump_by(&Tree::new("offline"), &["/dev/x"], FakeRunner::default());
+        assert!(no_node.unwrap_err().starts_with("/dev/x: No such file"));
+    }
+
+    /// The gap after the MBR, and areas that can't be read whole (past the end of
+    /// an image cut short, a bad sector): each says why, and the report warns.
+    #[test]
+    fn boot_areas_whole_or_said() {
+        // autorewritten
+        let full: Vec<u8> = (0..100).flat_map(|n| [n; 512]).collect();
+        let gap = |end: usize| format!("{:?}", crate::bytes::base64(&full[512..end * 512]));
+        let cut = r#"null, "gap_error": "reading stopped at byte 14848 of 31744""#;
+        let same_code = |starts: &[u32], sectors: usize, gap: &str| {
+            let mut img = full[..sectors * 512].to_vec();
+            for (n, start) in starts.iter().enumerate() {
+                mbr_entry(&mut img, n, 0, 0x83, *start, 5);
+            }
+            let v = dump(&[img, disk("gpt genode")]).unwrap();
+            let code = v.at(&["storage", "disks", "0", "boot_code"]).unwrap();
+            let want = r#"{"kind": "none", "first_bytes": "00000000000000000000000000000000", "code_b64": null, "gap_b64": GAP}"#;
+            same(code, &want.replace("GAP", gap));
+        };
+        same_code(&[63, 1], 100, "null");
+        same_code(&[2], 100, &gap(2));
+        same_code(&[80, 40, 63], 100, &gap(40));
+        same_code(&[63], 30, cut);
+        let img = disk("gpt genode bios esp");
+        let (code, no_esp) = ("vdb2: the dump has no", "vdb3: this EFI system");
+        let in_esp = r#"},"esp_image_error":"reading stopped at byte 512 of 65536","mounted_at"#;
+        let unread = r#"{"kind":"unread","image_b64":null,"error":"reading stopped at byte 4096"#;
+        let no_root = "vdb3: the ESP can't be read (the root directory can't be read), so whether UEFI boots it isn't known";
+        let v = dump(&[img[..321 * 512].to_vec()]).unwrap();
+        has(&v, &[r#""boot_code":{"kind":"bios-boot","#, in_esp]);
+        warned(&v, &[no_root, no_esp]);
+        let v = dump(&[img[..200 * 512].to_vec()]).unwrap();
+        has(&v, &[unread]);
+        warned(&v, &["vdb3: the ESP can't be read", code, no_esp]);
+
+        let t = Tree::new("offline-bad");
+        t.file("/dev/vdb", disk("gpt ext4=x genode"));
+        crate::bytes::fail_read(&t.p("/dev/vdb"), 64 * 512);
+        let v = dump_by(&t, &["/dev/vdb"], FakeRunner::default()).unwrap();
+        warned(&v, &["/dev/vdb: can't be read at byte 32768 "]);
+    }
+
+    /// The kernel writes a changed ESP (the UEFI loader added) out only when the
+    /// ESP's own node is flushed.  The report has the name given, not the node's.
+    #[test]
+    fn nodes_are_flushed_before_the_disk_is_read() {
+        // autorewritten
+        for (dev, kernel, esp) in [
+            ("/dev/vdb", "vdb", "vdb1"),
+            ("/dev/nvme0n1", "nvme0n1", "nvme0n1p1"),
+            ("/dev/disk/by-id/x", "sdc", "disk/by-id/x1"),
+        ] {
+            let t = Tree::new("offline-flush");
+            t.symlink(dev, &format!("../../{kernel}"));
+            let node = t.p(&format!("/dev/{kernel}"));
+            let _ = std::fs::remove_file(&node);
+            std::fs::write(&node, disk("gpt esp-empty genode")).unwrap();
+            for entry in ["a1/partition", "a10/partition", "a2/partition", "queue/x"] {
+                t.file(&format!("/sys/class/block/{kernel}/{entry}"), "");
+                t.file(&format!("/sys/class/block/{entry}"), "");
+            }
+            let flushes = [kernel, "a1", "a2", "a10"];
+            let flushes = flushes.map(|n| format!("blockdev --flushbufs /dev/{n}"));
+            let mut runner = FakeRunner::default();
+            let calls = runner.calls.clone();
+            runner.act = Some(std::rc::Rc::new(move |command, _| {
+                if command.ends_with("/a10") {
+                    std::fs::write(&node, disk("gpt esp genode")).unwrap();
                 }
-                self.calls.borrow_mut().push(call);
-                Some(String::new())
-            }
+            }));
+            let v = dump_by(&t, &[dev], runner).unwrap();
+            assert_eq!(*calls.borrow(), flushes);
+            let disk = format!(r#""name":"{}","path":"{dev}","#, &dev[5..]);
+            has(&v, &[&disk, &format!(r#","{esp}: {FALLBACK}"]"#)]);
         }
-        let grub = |cfg: &str| dir("boot", vec![dir("grub", vec![file("grub.cfg", cfg)])]);
-        let old = sculpt_disk(true, &esp(&[grub("set timeout=5")]));
-        let efi = dir("efi", vec![dir("boot", vec![file("bootx64.efi", "MZ")])]);
-        let now = sculpt_disk(true, &esp(&[grub("set timeout=9"), efi]));
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        let v = dump_by(&old, true, |t| {
-            Box::new(Kernel {
-                disk: t.p("/dev/vdb"),
-                now: now.clone(),
-                calls: calls.clone(),
-            })
-        });
-        let r = |_: &Tree| Box::new(FakeRunner::default()) as Box<dyn Runner>;
-        assert_eq!(v.pretty(), dump_by(&now, false, r).pretty());
-        assert_ne!(v.pretty(), dump_by(&old, false, r).pretty());
-        assert_eq!(firmware(&v).1, ["bios", "uefi"]);
-        let node = |n: &str| format!("blockdev --flushbufs /dev/vdb{n}");
-        assert_eq!(*calls.borrow(), ["", "1", "2", "3"].map(node));
-
-        // Without blockdev the dump says what it may lack.
-        let v = dump_by(&old, true, |_| {
-            Box::new(FakeRunner::default().without("blockdev"))
-        });
-        let w = v.get_arr("warnings").unwrap();
-        let before = dump_by(&old, false, r);
-        assert!(
-            w[1..] == before.get_arr("warnings").unwrap()[..]
-                && w[0].as_str().is_some_and(|w| w
-                    .starts_with("blockdev isn't installed, so changes to the disks that weren't")),
-            "{w:?}"
-        );
     }
 
-    /// What the disks boot with is read off them: Sculpt's image (GRUB in
-    /// the MBR and in the ESP) both ways.
+    /// Only the partitions named lose their ESP's image, and nothing else.
     #[test]
-    fn firmware_read_off_the_disk() {
-        let f = |m: &str, b: &[&str], p: &str| {
-            (
-                m.to_string(),
-                b.iter().map(ToString::to_string).collect::<Vec<_>>(),
-                p.to_string(),
-            )
+    fn esp_images_dropped() {
+        // autorewritten
+        let image = r#""esp_image": [], "esp_image_too_big": true, "esp_image_error": "e", "esp_image_format": {},"#;
+        let disks = r#"[{"name": "vdb2", "esp_image": []}, {"partitions": [{KEPT "name": "vdb1", "x": 1}, 5, {LOST "name": "vdb2", "x": 1}, {KEPT "name": "vdb20"}]},
+            {"partitions": [{LOST "name": "vdc1", "esp": 1}, {KEPT "x": 1}]}]"#;
+        let disks = disks.replace("KEPT", image);
+        let all = parse(&disks.replace("LOST", image)).unwrap();
+        let named = ["vdc1", "vdb2", "vdb"].map(String::from);
+        let left = drop_esp_images(all.arr_at(&[]).to_vec(), &named);
+        same(&left.into(), &disks.replace("LOST", ""));
+    }
+
+    /// A Tiny Hat disk is told by its id and its second partition alone.
+    #[test]
+    fn tiny_hat_disk() {
+        // autorewritten
+        let is = |spec: &str| {
+            let vdb = RawDisk {
+                name: "vdb".into(),
+                path: "/dev/vdb".into(),
+                size: 0,
+                sector: 512,
+                model: None,
+                serial: None,
+            };
+            let src = crate::bytes::MemSource(disk(spec));
+            let (table, found) = read_disk(&src, &vdb, &|n, _| format!("vdb{n}"));
+            is_tinyhat(table.as_ref(), &found)
         };
-        let v = sculpt(true, &loader());
-        assert_eq!(firmware(&v), f("bios", &["bios", "uefi"], "BIOS or UEFI"));
-        let ev = v.at(&["boot", "loader", "evidence"]).unwrap().compact();
-        assert!(ev.contains("vdb2: EFI/BOOT/BOOTX64.EFI"), "{ev}");
-        assert!(ev.contains("vdb: MBR boot code"), "{ev}");
-        assert_eq!(
-            firmware(&sculpt(false, &loader())),
-            f("uefi", &["uefi"], "UEFI")
-        );
-        // An ESP with no loader, or one that's a directory, doesn't boot.
-        for e in [
-            esp(&[dir("efi", vec![])]),
-            esp(&[dir(
-                "efi",
-                vec![dir("boot", vec![dir("bootx64.efi", vec![])])],
-            )]),
+        assert!(is("7417a700 ext4=x xfs=TINYHAT"));
+        let others = "7417a701 ext4=x xfs=TINYHAT | 7417a700 ext4=x xfs=THDATA | 7417a700 ext4=x ext4=TINYHAT | 7417a700 xfs=TINYHAT ext4=x | gpt ext4=x xfs=TINYHAT";
+        for other in others.split(" | ") {
+            assert!(!is(other), "{other}");
+        }
+    }
+
+    /// Whole reports, with an os-release and architecture and without.  Puppy's
+    /// shim makes it UEFI's, whatever else is on the disk.
+    #[test]
+    fn live_systems() {
+        // autorewritten
+        let source = |path: &str| crate::report::BackupSource {
+            path: path.into(),
+            from: None,
+            device: None,
+            fstype: "ext4".into(),
+            source: "s".into(),
+            subvol: None,
+            mount: None,
+            note: None,
+        };
+        let rel = "ID=i\nID_LIKE=l\nVERSION_ID=1\nVERSION_CODENAME=c\nVARIANT_ID=v\nPRETTY_NAME=p";
+        macro_rules! live {
+            ($of:ident, $report:ident, $rows:expr) => {
+                $rows.map(|(full, shim, firmware): (bool, bool, _)| {
+                    let dump = crate::$of::Dump {
+                        json: Obj::new().set("esp", Obj::new().set("shim", shim)).build(),
+                        sources: ["/b", "/a"].map(source).into(),
+                        devices: vec![],
+                        os: full.then(|| crate::osrel::parse(rel)),
+                        arch: full.then(|| "i686".into()),
+                        refusals: vec![],
+                    };
+                    let (disks, evidence) = (vec!["vdb".into()], vec!["e".into()]);
+                    $report(&no_files(), &dump, disks, firmware, evidence, NOW)
+                })
+            };
+        }
+        let whole = |[full, bare]: [Value; 2], loader: &str, name: &str, os: &str| {
+            let want = r#""os": {"id": "i", OS, "pretty_name": "p", "read_offline": true, "architecture": "i686", "machine": "i686"}, "firmware": {"mode": "uefi", "boots": ["uefi"]},
+                "storage": {"disks": ["vdb"], "mounts": [], "backup_sources": [{"path": "/b", "from": null, "device": null, "fstype": "ext4", "source": "s", "subvol": null}, {"path": "/a", "from": null, "device": null, "fstype": "ext4", "source": "s", "subvol": null}], "swaps": [], "fstab": []},
+                "boot": {"loader": {"name": "LOADER", "firmware": "uefi", "evidence": ["e"]}, "NAME": {"esp": {"shim": false}}}, "warnings": []"#;
+            let want = want.replace("OS", os).replace("LOADER", loader);
+            let want = want.replace("NAME", name);
+            same_report(&full, &want);
+            let null = |want: String, v| want.replace(&format!(": \"{v}\""), ": null");
+            let want = ["i", "l", "1", "c", "v", "p"].into_iter().fold(want, null);
+            let want = want.replace(r#"["uefi"]"#, r#"["bios", "uefi"]"#);
+            let want = want.replace(r#": "uefi""#, r#": "bios""#);
+            same_report(&bare, &want.replace("i686", "x86_64"));
+        };
+        let rows = [(true, false, (false, true)), (false, false, (true, true))];
+        let os = r#""id_like": "l", "version_id": "1""#;
+        whole(live!(tinyhat, tinyhat_report, rows), "grub", "tinyhat", os);
+        let os = r#""version_id": "1", "version_codename": "c""#;
+        whole(live!(easyos, easyos_report, rows), "limine", "easyos", os);
+        let os = r#""version_id": "1", "variant_id": "v""#;
+        whole(live!(puppy, puppy_report, rows), "grub", "puppy", os);
+        let rows = [(true, true, (true, false)), (true, true, (false, false))];
+        let [both, uefi] = live!(puppy, puppy_report, rows);
+        let shim = r#""firmware":"uefi","evidence":["e","the ESP: EFI/Puppy/bootx64.efi"]}"#;
+        has(&both, &[r#""mode":"uefi","boots":["bios","uefi"]}"#, shim]);
+        has(&uefi, &[r#""mode":"uefi","boots":["uefi"]}"#, shim]);
+    }
+
+    /// In order: a boot area not read, an XFS bigger than its partition or whose
+    /// internal log load refuses, and a disk not in the backup, or a number no
+    /// device has.  A running BSD's dump marks the XFS and the number too.
+    #[test]
+    fn what_load_refuses_is_marked() {
+        // autorewritten
+        let json = r#"{"format": "bko-holt", "schema": 1, "os": {"id": "easyos", "version_id": "7.5.3"}, "boot": {"easyos": {"disk": "vdb", "boot_areas_error": "x"}},
+            "storage": {"backup_sources": [{"device": "vdb"}], "disks": [{"name": "vdb", "partition_table": {"type": "dos"}},
+            {"name": "vdc", "size_bytes": 2147483648, "content": {"type": "x"}, "logical_sector_size": 512, "partitions": [{"name": "vdc1", "number": 1, "type": "0x83", "start_lba": 1,
+            "sectors": SECTORS, "content": {"type": "xfs", "block_size": 4096, "blocks": 262144, "ag_count": 4, "ag_blocks": 65536, "log_blocks": LOG, "log_internal": true}}]}]}}"#;
+        let area = "EasyOS: the dump has no copy of vdb's boot areas";
+        let other = "EasyOS: nothing of the backup's tree is on vdc";
+        let log = "vdc1: the dump's xfs has an internal log of log_blocks 65530";
+        let big = "vdc1: the dump's xfs is 1 GiB (1073741824 bytes), bigger";
+        let number = "vdc1: the layout gives sectors ";
+        let left_out = r#","accept":"--leave-out-disk"}]}"#;
+        let refused = r#"; bko-holt load refuses this layout","accept":null}]}"#;
+        for (log_blocks, sectors, starts, end) in [
+            ("16384", "2097152", &[area, other][..], left_out),
+            ("65530", "2097152", &[area, log, other], left_out),
+            ("16384", "2097151", &[area, big, other], left_out),
+            ("16384", "36028797018963969", &[area, number], refused),
         ] {
-            assert_eq!(firmware(&sculpt(true, &e)), f("bios", &["bios"], "BIOS"));
-        }
-        assert_eq!(firmware(&sculpt(false, &esp(&[]))), f("bios", &[], "BIOS"));
-    }
-
-    /// A boot area with a bad sector (here past the end of an image cut
-    /// short) isn't kept as if whole: the BIOS boot partition, the gap after
-    /// an MBR and the ESP each say why, and the dump warns of each.
-    #[test]
-    fn a_boot_area_read_short_is_said() {
-        let run = |img: &[u8]| {
-            let t = Tree::new("offline-short");
-            t.file("/dev/vdb", img);
-            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-            report(&sys, &["/dev/vdb".to_string()], "2026-12-03T00:00:00Z").unwrap()
-        };
-        let warned = |v: &Value, start: &str| {
-            v.get("warnings")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|w| w.starts_with(start) && w.contains("refuses this layout"))
-                .count()
-        };
-        // GENODE* first, then the two boot partitions.
-        let mut img = vec![0u8; 8 << 20];
-        let id = |n: u8| format!("aaaaaaaa-0000-0000-0000-{n:012}");
-        let (a, b, c) = (id(1), id(2), id(3));
-        write_gpt(
-            &mut img,
-            512,
-            &GptSpec {
-                disk_guid: "11111111-2222-3333-4444-555555555555",
-                parts: vec![
-                    (
-                        "0fc63daf-8483-4772-8e79-3d69d8477de4",
-                        &a,
-                        40,
-                        8000,
-                        0,
-                        "GENODE*",
-                    ),
-                    (BIOS_BOOT, &b, 8001, 8100, 0, "BIOSBOOT"),
-                    (crate::parttable::ESP, &c, 8101, 13188, 0, "GRUB2"),
-                ],
-            },
-        );
-        let ext = crate::probe::ext::sample::image(0, 2, 1, "GENODE");
-        img[40 * 512..40 * 512 + ext.len()].copy_from_slice(&ext);
-        img[8001 * 512..8003 * 512].fill(0xa5);
-        let e = loader();
-        img[8101 * 512..8101 * 512 + e.len()].copy_from_slice(&e);
-        let part = |v: &Value, i: &str| {
-            v.at(&["storage", "disks", "0", "partitions", i])
-                .unwrap()
-                .clone()
-        };
-        let v = run(&img);
-        assert_eq!(
-            part(&v, "1").str_at(&["boot_code", "kind"]),
-            Some("bios-boot")
-        );
-        assert!(part(&v, "2").get("esp_image").is_some());
-        assert_eq!((warned(&v, "vdb2: "), warned(&v, "vdb3: ")), (0, 0));
-        // Cut in the ESP's FAT, then in the BIOS boot partition too.
-        for (sectors, bios) in [(8102, 0), (8050, 1)] {
-            let v = run(&img[..sectors * 512]);
-            let (p, q) = (part(&v, "1"), part(&v, "2"));
-            assert_eq!(
-                p.str_at(&["boot_code", "kind"]),
-                Some(if bios == 1 { "unread" } else { "bios-boot" }),
-                "{sectors}"
-            );
-            assert_eq!(p.at(&["boot_code", "error"]).is_some(), bios == 1);
-            assert!(q.get("esp_image").is_none() && q.get("esp_image_error").is_some());
-            assert_eq!(
-                (warned(&v, "vdb2: "), warned(&v, "vdb3: ")),
-                (bios, 1),
-                "{sectors}"
-            );
-        }
-
-        // An MBR disk beside it, cut in its gap (sectors 1-2047).
-        let mut mbr = vec![0u8; 100 * 512];
-        crate::parttable::build::mbr_entry(&mut mbr[..512], 0, 0x80, 0x83, 2048, 2048);
-        mbr[510] = 0x55;
-        mbr[511] = 0xaa;
-        mbr[512..1024].fill(0xa5);
-        let t = Tree::new("offline-short-gap");
-        t.file("/dev/vdb", &img).file("/dev/vdc", &mbr);
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let v = report(
-            &sys,
-            &["/dev/vdb".to_string(), "/dev/vdc".to_string()],
-            "2026-12-03T00:00:00Z",
-        )
-        .unwrap();
-        let code = v.at(&["storage", "disks", "1", "boot_code"]).unwrap();
-        assert_eq!(code.get("gap_b64"), Some(&Value::Null));
-        assert_eq!(
-            code.str_at(&["gap_error"]),
-            Some("reading stopped at byte 50688 of 1048064")
-        );
-        assert_eq!(warned(&v, "vdc: "), 1, "{:?}", v.get("warnings"));
-    }
-
-    /// An ESP this can't read is said, not taken for one with no loader.
-    #[test]
-    fn unreadable_esp_is_said() {
-        let v = sculpt(true, &[0u8; 512]);
-        assert_eq!(firmware(&v).1, ["bios"]);
-        let w = v.get("warnings").unwrap().compact();
-        assert!(w.contains("vdb2: the ESP can't be read"), "{w}");
-    }
-
-    /// An XFS whose internal log load refuses is marked too, and one bigger
-    /// than its partition (load/sizes.rs `warn`), here and by the frame of a
-    /// running BSD's or illumos's dump.
-    #[test]
-    fn an_xfs_load_refuses_is_marked() {
-        let storage = |log: u64, sectors: u64| {
-            let v = crate::json::parse(&format!(
-                r#"{{"disks": [{{"name": "vda", "logical_sector_size": 512, "partitions": [{{"name": "vda1", "number": 1, "type": "0x83", "start_lba": 1, "sectors": {sectors},
-                    "content": {{"type": "xfs", "block_size": 4096, "blocks": 262144, "ag_count": 4, "ag_blocks": 65536, "log_blocks": {log}, "log_internal": true}}}}]}}]}}"#
-            ));
-            Obj::new().set("disks", v.unwrap().get("disks").cloned())
-        };
-        for (log, sectors, says) in [
-            (16384, 2_097_152, None),
-            (65530, 2_097_152, Some("has an internal log of log_blocks 65530")),
-            (16384, 2_097_151, Some("is 1 GiB (1073741824 bytes), bigger than vda1 itself")),
-        ] {
-            let new = |name: &str| (Tree::new(name), Box::new(FakeRunner::default()));
-            let (t, r) = new("other-offline-xfs-log");
-            let offline = with_warnings(&Sys::new(t.root(), r, true), Obj::new().set("storage", storage(log, sectors)));
-            let (t, r) = new("other-frame-xfs-log");
-            let s = Sys::new(t.root(), r, true);
+            let v = json.replace("SECTORS", sectors).replace("LOG", log_blocks);
+            let v = parse(&v).unwrap();
+            let fields = |v: &Value| Obj(v.as_object().unwrap().clone());
+            let offline = with_warnings(&no_files(), fields(&v));
+            warned(&offline, starts);
+            assert_eq!(offline.arr_at(&["restore_refused"]).len(), starts.len());
+            has(&offline, &[r#","accept":"--accept-empty"},"#, end]);
             // (Beside FreeBSD load makes no XFS, so refuses no log of one.)
-            let running = super::super::frame(&s, super::super::Family::NetBsd, None, "x", None, "bios", storage(log, sectors), Obj::new());
-            for (what, v) in [("offline", offline), ("running", running)] {
-                let marks: Vec<&str> = v
-                    .arr_at(&["restore_refused"])
-                    .iter()
-                    .filter_map(|m| m.get_str("text"))
-                    .filter(|m| m.starts_with("vda1: the dump's xfs "))
-                    .collect();
-                assert!(
-                    marks.len() == usize::from(says.is_some())
-                        && marks.iter().all(|m| says.is_some_and(|s| m.contains(s))),
-                    "{what}, {log}, {sectors}: {}",
-                    v.compact()
-                );
-            }
+            let storage = fields(v.get("storage").unwrap());
+            let (bsd, boot) = (Family::NetBsd, Obj::new());
+            let running = crate::other::frame(&no_files(), bsd, None, NOW, None, "", storage, boot);
+            let own = starts.iter().filter(|start| start.starts_with("vdc1"));
+            warned(&running, &own.copied().collect::<Vec<_>>());
         }
-    }
-
-    /// A layout load refuses for a number no device has gets the same mark
-    /// at the dump's end as the Linux dump gives it (report.rs build_with).
-    #[test]
-    fn impossible_number_marked() {
-        let t = Tree::new("other-offline-impossible");
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let storage = |sectors: u64| {
-            crate::json::parse(&format!(
-                r#"{{"disks": [{{"name": "vda", "logical_sector_size": 512, "partitions": [{{"name": "vda1", "number": 1, "type": "0x83", "start_lba": 1, "sectors": {sectors}}}]}}]}}"#
-            ))
-            .unwrap()
-        };
-        let most = 1u64 << 56;
-        let v = with_warnings(&sys, Obj::new().set("storage", storage(most / 512)));
-        assert!(v.get("restore_refused").is_none(), "{}", v.compact());
-        let v = with_warnings(&sys, Obj::new().set("storage", storage(most / 512 + 1)));
-        let w = v.get("warnings").unwrap().compact();
-        assert!(
-            w.contains("vda1: the layout gives sectors ")
-                && w.contains("bko-holt load refuses this layout"),
-            "{w}"
-        );
-        assert!(v.get("restore_refused").is_some());
     }
 }

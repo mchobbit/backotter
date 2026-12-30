@@ -181,80 +181,37 @@ mod linux {
         Stop::new(Exit::Failed, "proof", e)
     }
 
-    #[allow(clippy::many_single_char_names)]
+    /// The steps, in the order the module's doc gives.  R gets each thing as
+    /// soon as it is known, so a failure's `result.json` has it.
     fn run(a: &Args, r: &mut Outcome) -> Result<(), Stop> {
-        if let Some(o) = &a.out {
-            std::fs::create_dir_all(o).map_err(|e| failed(format!("{}: {e}", o.display())))?;
+        // autorewritten
+        if let Some(out) = &a.out {
+            std::fs::create_dir_all(out).map_err(|e| failed(format!("{}: {e}", out.display())))?;
         }
-        prepare::walk_automounts(&mut |s| say(s));
-        let n = ns::enter().map_err(|e| failed(format!("namespace: {e}")))?;
-        say(&format!("namespace {} (the system's {})", n.id, n.caller));
-        let swept = sweep::sweep();
-        for s in &swept.removed {
-            say(&format!("swept: {s}"));
-        }
-        if !swept.failed.is_empty() {
-            return Err(failed(format!("the sweep: {}", swept.failed.join("; "))));
-        }
-        prepare::solus_esp(&mut |s| say(s))?;
+        enter_clean_namespace()?;
         let root = rootmeta::root_meta(Path::new("/")).map_err(|e| failed(format!("/: {e}")))?;
-        let req = bko_holt::DumpRequest {
-            compact: true,
-            only: a.only.clone(),
-            ..Default::default()
-        };
-        let text = bko_holt::dump_layout(&req).map_err(|e| {
-            Stop::new(
-                if e.code == 3 {
-                    Exit::Refused
-                } else {
-                    Exit::Failed
-                },
-                "dump",
-                format!("bko-holt dump: {}", e.message),
-            )
-        })?;
-        let layout =
-            bko_holt::json::parse(&text).map_err(|e| failed(format!("the dump: {e:?}")))?;
-        if let Some(o) = &a.out {
-            let _ = std::fs::write(o.join("layout.json"), layout.pretty());
+        let layout = dump(&a.only)?;
+        if let Some(out) = &a.out {
+            // For a look afterwards: the backup goes on without it.
+            let _ = std::fs::write(out.join("layout.json"), layout.pretty());
         }
         special::check(&layout, &special::live())?;
         let setup = Setup {
             left_out: &a.left_out,
             target_uuid: a.target_uuid.as_deref(),
         };
-        let plan = tree::plan(&layout, &setup)?;
-        r.said.extend(setup.left_out_lines());
-        r.said.extend(plan.said.iter().cloned());
-        let facts = facts::gather().map_err(failed)?;
-        let (said, refused) = others::check(&coverage::recorded_disks(&layout), &setup, &facts);
-        r.said.extend(said);
-        if !refused.is_empty() {
-            return Err(Stop::new(Exit::Refused, "other_disk", refused.join("\n")));
+        let plan = checked_plan(&layout, &setup, &mut r.said)?;
+        for line in &r.said {
+            say(line);
         }
-        for s in &r.said {
-            say(s);
-        }
+
         let holt = a
             .holt
             .clone()
             .unwrap_or_else(|| Path::new(place::LOCAL).join(bundle::HOLT));
-        let o = build::Options::new(holt.into());
-        let mut t = build::Tree::build(&plan, &o, &mut |s| say(s))?;
+        let mut t = build::Tree::build(&plan, &build::Options::new(holt.into()), &mut say)?;
         r.staged.clone_from(&t.staged);
-        r.entries = t
-            .built
-            .iter()
-            .map(|b| {
-                Obj::new()
-                    .set("path", b.path.as_str())
-                    .set("fstype", b.fstype.as_str())
-                    .set("source", b.source.as_str())
-                    .set("how", b.how)
-                    .build()
-            })
-            .collect();
+        r.entries = t.built.iter().map(entry).collect();
         if a.hold > 0 {
             say(&format!(
                 "the tree is at {} for {} s: nsenter -t {} -m",
@@ -264,17 +221,91 @@ mod linux {
             ));
             std::thread::sleep(std::time::Duration::from_secs(a.hold));
         }
-        let res = match &a.repo {
+        let end = match &a.repo {
             Some(repo) => {
-                let kept = tree::stored::stored(&layout, &setup);
-                backup(a, repo, &kept, root, &plan, &t, r)
+                let stored = tree::stored::stored(&layout, &setup);
+                backup(a, repo, &stored, root, &plan, &t, r)
             }
             None => Ok(()),
         };
-        for l in t.release() {
-            say(&format!("release: {l}"));
+        // After a failed backup too.  Dropping the tree would release it as
+        // well, but not say what couldn't be.
+        for line in t.release() {
+            say(&format!("release: {line}"));
         }
-        res
+        end
+    }
+
+    /// Enters the private namespace, takes away what a killed run left, and
+    /// mounts Solus's ESP there.
+    fn enter_clean_namespace() -> Result<(), Stop> {
+        // autorewritten
+        // First: an automount's daemon mounts in the system's namespace, and
+        // a private one made before that never sees the mount.
+        prepare::walk_automounts(&mut say);
+        let n = ns::enter().map_err(|e| failed(format!("namespace: {e}")))?;
+        say(&format!("namespace {} (the system's {})", n.id, n.caller));
+        let swept = sweep::sweep();
+        for name in &swept.removed {
+            say(&format!("swept: {name}"));
+        }
+        if !swept.failed.is_empty() {
+            return Err(failed(format!("the sweep: {}", swept.failed.join("; "))));
+        }
+        // Not before `ns::enter`: this way the system never sees the mount.
+        prepare::solus_esp(&mut say)?;
+        Ok(())
+    }
+
+    /// bko-holt's dump of the disks ONLY (none: every disk).
+    fn dump(only: &[String]) -> Result<Value, Stop> {
+        // autorewritten
+        let request = bko_holt::DumpRequest {
+            compact: true,
+            only: only.to_vec(),
+            ..Default::default()
+        };
+        let text = bko_holt::dump_layout(&request).map_err(|e| {
+            // bko-holt's own status for a refusal is 3 as well.
+            let exit = if e.code == 3 {
+                Exit::Refused
+            } else {
+                Exit::Failed
+            };
+            Stop::new(exit, "dump", format!("bko-holt dump: {}", e.message))
+        })?;
+        bko_holt::json::parse(&text).map_err(|e| failed(format!("the dump: {e:?}")))
+    }
+
+    /// The tree's plan, once the check of the other disks refuses nothing.
+    /// SAID gets the remarks, those that came before a refusal too.
+    fn checked_plan(
+        layout: &Value,
+        setup: &Setup<'_>,
+        said: &mut Vec<String>,
+    ) -> Result<tree::Plan, Stop> {
+        // autorewritten
+        let plan = tree::plan(layout, setup)?;
+        said.extend(setup.left_out_lines());
+        said.extend_from_slice(&plan.said);
+        let facts = facts::gather().map_err(failed)?;
+        let (seen, refused) = others::check(&coverage::recorded_disks(layout), setup, &facts);
+        said.extend(seen);
+        if refused.is_empty() {
+            Ok(plan)
+        } else {
+            Err(Stop::new(Exit::Refused, "other_disk", refused.join("\n")))
+        }
+    }
+
+    /// B in `result.json`'s `entries`.
+    fn entry(b: &build::Built) -> Value {
+        Obj::new()
+            .set("path", &b.path)
+            .set("fstype", &b.fstype)
+            .set("source", &b.source)
+            .set("how", b.how)
+            .build()
     }
 
     fn backup(

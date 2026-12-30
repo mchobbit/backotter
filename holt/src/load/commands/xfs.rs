@@ -27,24 +27,24 @@ pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHEC
 /// which lift those three refusals and nothing else.  Only then: every
 /// other XFS's command is as before.
 fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
-    let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n * b);
-    let small_log = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
-    let made = xfs_made(c)
-        .zip(num(c, "block_size"))
-        .map(|(m, b)| m.blocks * b);
-    if small_log || made.or(bytes("blocks")).is_some_and(|d| d < XFS_FS_MIN) || xfs_one_group(c) {
-        XFS_TEST_ENV.iter().map(|x| (*x).to_string()).collect()
+    // autorewritten
+    let block_size = num(c, "block_size");
+    let bytes = |k: &str| num(c, k).zip(block_size).map(|(n, b)| n * b);
+    let is_log_small = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
+    let made = xfs_made(c).zip(block_size).map(|(m, b)| m.blocks * b);
+    let is_small = |size: Option<u64>| size.is_some_and(|d| d < XFS_FS_MIN);
+    if is_log_small || is_small(made.or(bytes("blocks"))) || xfs_one_group(c) {
+        XFS_TEST_ENV.map(str::to_string).to_vec()
     } else {
         vec![]
     }
 }
 
 /// Whether the XFS content C has ASCII case-insensitive names (its
-/// version_flags' asciici).
+/// `version_flags`' asciici).
 pub(crate) fn xfs_ascii_ci(c: &Value) -> bool {
-    c.get("version_flags")
-        .and_then(Value::as_array)
-        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("asciici")))
+    let flags = c.arr_at(&["version_flags"]);
+    flags.iter().any(|x| x.as_str() == Some("asciici"))
 }
 
 /// Whether `mkfs_xfs` gives mkfs.xfs one allocation group for the XFS C: a
@@ -81,13 +81,12 @@ pub(crate) const XFS_AG_MAX_BYTES: u64 = 1 << 40;
 /// which no kernel mounts, not a shrunk XFS.  A group within it leaves the
 /// filesystem, smaller still, an agsize mkfs.xfs takes.
 pub(crate) fn xfs_group_past_fs(c: &Value) -> Option<(u64, u64, u64)> {
-    let (n, ag, b) = (
-        num(c, "blocks")?,
-        num(c, "ag_blocks")?,
-        num(c, "block_size")?,
-    );
-    let whole = u128::from(ag) * u128::from(b) <= u128::from(XFS_AG_MAX_BYTES);
-    (num(c, "ag_count") == Some(1) && n > 0 && ag > n && whole).then_some((ag, n, b))
+    let blocks = num(c, "blocks")?;
+    let ag = num(c, "ag_blocks")?;
+    let block_size = num(c, "block_size")?;
+    let is_sane = u128::from(ag) * u128::from(block_size) <= u128::from(XFS_AG_MAX_BYTES);
+    let is_past = num(c, "ag_count") == Some(1) && blocks > 0 && ag > blocks;
+    (is_past && is_sane).then_some((ag, blocks, block_size))
 }
 
 /// The data section mkfs.xfs makes for an XFS from `mkfs_xfs`'s size= and
@@ -117,6 +116,7 @@ pub(crate) struct XfsMade {
 /// gives a group bigger than the filesystem that isn't made its size, which
 /// mkfs.xfs refuses and sizes.rs too.
 pub(crate) fn xfs_made(c: &Value) -> Option<XfsMade> {
+    // autoreviewed: original kept
     let (n, b) = (num(c, "blocks")?, num(c, "block_size")?);
     let ag = if xfs_group_past_fs(c).is_some() {
         n
@@ -152,6 +152,25 @@ pub(crate) fn xfs_one_group_left(c: &Value, logdev: Option<&str>) -> Option<XfsM
     let m = xfs_made(c)?;
     (m.groups == 1 && m.blocks < num(c, "blocks")? && xfs_test_env(c, logdev).is_empty())
         .then_some(m)
+}
+
+/// The XFS C's features, as its superblock names them.
+struct Features<'a>(Vec<&'a str>);
+
+impl<'a> Features<'a> {
+    fn of(c: &'a Value) -> Self {
+        let all = c.arr_at(&["features"]).iter();
+        Self(all.filter_map(Value::as_str).collect())
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.contains(&name)
+    }
+
+    /// `NAME=1`, or 0, as mkfs.xfs takes it.
+    fn option(&self, name: &str) -> String {
+        format!("{name}={}", u8::from(self.has(name)))
+    }
 }
 
 /// Where mkfs.xfs puts an XFS's internal log, and how big it may be there
@@ -203,50 +222,43 @@ pub(crate) struct XfsLogRoom {
 /// would round the group to a whole number of stripe units, so that the
 /// group isn't the one it makes.
 pub(crate) fn xfs_log_room(c: &Value) -> Option<XfsLogRoom> {
+    // autorewritten
     let made = xfs_made(c)?;
-    let b = num(c, "block_size")?;
-    let f: Vec<&str> = c
-        .get("features")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let on = |n: &str| u64::from(f.contains(&n));
-    // The data stripe unit `mkfs_xfs` names (-d sunit=), in blocks.
-    let su = match (num(c, "stripe_unit"), num(c, "stripe_width")) {
-        (Some(su), Some(_)) if su > 0 => su,
-        _ => 0,
-    };
-    if su > 0 && made.ag % su != 0 {
+    let block_size = num(c, "block_size")?;
+    let features = Features::of(c);
+    let stripe = data_stripe(c).map_or(0, |(unit, _)| unit);
+    if stripe > 0 && made.ag % stripe != 0 {
         return None;
     }
-    let sector = num(c, "sector_size").filter(|&s| s > 0).unwrap_or(512);
-    let inode = num(c, "inode_size")
-        .filter(|&i| i > 0)
-        .unwrap_or(if on("crc") == 1 { 512 } else { 256 });
-    let roots = on("finobt") + on("rmapbt") + on("reflink");
+    let sector = num(c, "sector_size").filter(|&n| n > 0).unwrap_or(512);
+    let own_inode = if features.has("crc") { 512 } else { 256 };
+    let inode = num(c, "inode_size").filter(|&n| n > 0).unwrap_or(own_inode);
+    let roots: u64 = ["finobt", "rmapbt", "reflink"]
+        .map(|f| u64::from(features.has(f)))
+        .iter()
+        .sum();
     let group = made.groups / 2;
     // Saturating: a crafted dump's sizes are up to 64 PiB each (layout.rs
     // `impossible_numbers`).
     let root_chunk = if group == 0 {
-        (inode.saturating_mul(64) / b)
+        (inode.saturating_mul(64) / block_size)
             .saturating_mul(4)
-            .max(su.saturating_mul(2))
+            .max(stripe.saturating_mul(2))
     } else {
         0
     };
     let kept = sector
         .saturating_mul(4)
-        .div_ceil(b)
+        .div_ceil(block_size)
         .saturating_add(4 + 3 + roots + 1)
         .saturating_add(root_chunk);
-    let group_blocks = if group + 1 == made.groups {
+    let is_last = group + 1 == made.groups;
+    let group_blocks = if is_last {
         made.blocks - group * made.ag
     } else {
         made.ag
     };
-    let headers = (sector.saturating_mul(3) / b).saturating_add(4 + roots);
+    let headers = (sector.saturating_mul(3) / block_size).saturating_add(4 + roots);
     Some(XfsLogRoom {
         made,
         group,
@@ -256,86 +268,100 @@ pub(crate) fn xfs_log_room(c: &Value) -> Option<XfsLogRoom> {
     })
 }
 
+/// The data stripe unit and width that `mkfs_xfs` names for the XFS C (-d
+/// sunit=, swidth=), in blocks; None where it names none.
+fn data_stripe(c: &Value) -> Option<(u64, u64)> {
+    num(c, "stripe_unit")
+        .zip(num(c, "stripe_width"))
+        .filter(|&(unit, _)| unit > 0)
+}
+
+/// mkfs.xfs of the XFS C on DEV, its log on LOGDEV or internal: the source's
+/// features, sizes and names.
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
-    let f: Vec<&str> = c
-        .get("features")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x.as_str())
-        .collect();
-    let on = |n: &str| if f.contains(&n) { "1" } else { "0" };
-    let mut m = vec![
-        format!("crc={}", on("crc")),
-        format!("finobt={}", on("finobt")),
-        format!("rmapbt={}", on("rmapbt")),
-        format!("reflink={}", on("reflink")),
-    ];
-    m.push(format!("inobtcount={}", on("inobtcount")));
-    m.push(format!("bigtime={}", on("bigtime")));
-    if let Some(u) = s(c, "uuid") {
-        m.push(format!("uuid={u}"));
+    // autorewritten
+    let features = Features::of(c);
+    let mut a = xfs_test_env(c, logdev);
+    a.extend(["mkfs.xfs".into(), "-f".into()]);
+    let size = |k: &str| num(c, k).map(|n| format!("size={n}"));
+    let data = data_options(c);
+    for (flag, value) in [
+        ("-m", Some(metadata_options(c, &features))),
+        ("-i", Some(inode_options(c, &features))),
+        ("-n", Some(naming_options(c, &features))),
+        ("-b", size("block_size")),
+        ("-s", size("sector_size")),
+        ("-d", Some(data).filter(|d| !d.is_empty())),
+        ("-l", Some(log_options(c, &features, logdev))),
+        ("-L", s(c, "label")),
+    ] {
+        a.extend(value.into_iter().flat_map(|v| [flag.to_string(), v]));
     }
-    // exchange, parent and metadir are named off too: xfsprogs 6.18's
-    // defaults turn exchange and parent on (by the running kernel), and an
-    // older distro's kernel or GRUB may not know them.  Every rescuer's
-    // mkfs.xfs takes all three, off or on: the Debian 13 one's 6.13.0 and
-    // the Linux image's 6.18.0 (both tried, 2026-11-14).  An xfsprogs older
-    // than 6.13 would refuse metadir, and one older than 6.10 the other two.
-    m.push(format!("metadir={}", on("metadir")));
-    let mut i = vec![
-        format!("sparse={}", on("sparse")),
-        format!("nrext64={}", on("nrext64")),
+    a.push(dev.to_string());
+    a
+}
+
+/// mkfs.xfs's -m.  metadir is named off too, as exchange (-i) and parent
+/// (-n): xfsprogs 6.18's defaults turn exchange and parent on (by the running
+/// kernel), and an older distro's kernel or GRUB may not know them.  Every
+/// rescuer's mkfs.xfs takes all three, off or on: the Debian 13 one's 6.13.0
+/// and the Linux image's 6.18.0 (both tried, 2026-11-14).  An xfsprogs older
+/// than 6.13 would refuse metadir, and one older than 6.10 the other two.
+fn metadata_options(c: &Value, features: &Features<'_>) -> String {
+    // autorewritten
+    let on_disk = [
+        "crc",
+        "finobt",
+        "rmapbt",
+        "reflink",
+        "inobtcount",
+        "bigtime",
     ];
-    if let Some(sz) = num(c, "inode_size") {
-        i.push(format!("size={sz}"));
-    }
-    i.push(format!("exchange={}", on("exchange")));
+    let mut m = on_disk.map(|f| features.option(f)).to_vec();
+    m.extend(s(c, "uuid").map(|u| format!("uuid={u}")));
+    m.push(features.option("metadir"));
+    m.join(",")
+}
+
+/// mkfs.xfs's -i.
+fn inode_options(c: &Value, features: &Features<'_>) -> String {
+    // autorewritten
+    let mut i = vec![features.option("sparse"), features.option("nrext64")];
+    i.extend(num(c, "inode_size").map(|n| format!("size={n}")));
+    i.push(features.option("exchange"));
     // A V4 XFS (no crc) made before projid32bit was mkfs.xfs's default
     // (xfsprogs 3.2.0; RHEL 6's): mkfs.xfs turns it on unasked, and the
     // read-back would stop the format.  A V5 one always has it (mkfs.xfs
     // refuses projid32bit=0 with crc).
-    if !f.contains(&"crc") && !f.contains(&"projid32bit") {
+    if !features.has("crc") && !features.has("projid32bit") {
         i.push("projid32bit=0".into());
     }
     // The most of the space inodes may take: mkfs.xfs's default depends on
     // the size, which --fit-largest changes.  It's an inode option (-d
     // maxpct is refused).
-    if let Some(p) = num(c, "imax_pct") {
-        i.push(format!("maxpct={p}"));
-    }
-    let mut n = vec![format!("ftype={}", on("ftype"))];
-    if let Some(d) = num(c, "dir_block_size") {
-        n.push(format!("size={d}"));
-    }
-    n.push(format!("parent={}", on("parent")));
+    i.extend(num(c, "imax_pct").map(|p| format!("maxpct={p}")));
+    i.join(",")
+}
+
+/// mkfs.xfs's -n.
+fn naming_options(c: &Value, features: &Features<'_>) -> String {
+    // autorewritten
+    let mut n = vec![features.option("ftype")];
+    n.extend(num(c, "dir_block_size").map(|size| format!("size={size}")));
+    n.push(features.option("parent"));
     // ASCII case-insensitive names (version_flags' asciici, a superblock
-    // version bit, not a feature): mkfs.xfs's -n version=ci.  Only then, so
-    // every other plan is as before.  A kernel built without
-    // CONFIG_XFS_SUPPORT_ASCII_CI can't mount it: kernelfs asks first.
+    // version bit, not a feature).  Only then, so every other plan is as
+    // before.  A kernel built without CONFIG_XFS_SUPPORT_ASCII_CI can't mount
+    // it: kernelfs asks first.
     if xfs_ascii_ci(c) {
         n.push("version=ci".into());
     }
-    let mut a = [
-        xfs_test_env(c, logdev),
-        vec![
-            "mkfs.xfs".to_string(),
-            "-f".into(),
-            "-m".into(),
-            m.join(","),
-            "-i".into(),
-            i.join(","),
-            "-n".into(),
-            n.join(","),
-        ],
-    ]
-    .concat();
-    if let Some(b) = num(c, "block_size") {
-        a.extend(["-b".into(), format!("size={b}")]);
-    }
-    if let Some(sz) = num(c, "sector_size") {
-        a.extend(["-s".into(), format!("size={sz}")]);
-    }
+    n.join(",")
+}
+
+/// mkfs.xfs's -d.
+fn data_options(c: &Value) -> String {
+    // autorewritten
     let mut d = vec![];
     // The source's data size and AG size where the dump has them: with
     // agcount alone, another mkfs.xfs version picks its own AG size (it
@@ -343,55 +369,37 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     // filesystem the source's installer made smaller than its LV changes.
     match (num(c, "blocks"), num(c, "ag_blocks"), num(c, "block_size")) {
         (Some(n), Some(ag), Some(b)) if n > 0 && ag > 0 => {
-            d.push(format!("size={}", n * b));
             // One group bigger than the filesystem: the filesystem's size.
             let ag = if xfs_group_past_fs(c).is_some() {
                 n
             } else {
                 ag
             };
+            d.push(format!("size={}", n * b));
             d.push(format!("agsize={}", ag * b));
         }
-        _ => {
-            if let Some(ag) = num(c, "ag_count") {
-                d.push(format!("agcount={ag}"));
-            }
-        }
+        _ => d.extend(num(c, "ag_count").map(|n| format!("agcount={n}"))),
     }
-    if let (Some(su), Some(sw)) = (num(c, "stripe_unit"), num(c, "stripe_width")) {
-        if su > 0 {
-            d.push(format!(
-                "sunit={}",
-                su * num(c, "block_size").unwrap_or(4096) / 512
-            ));
-            d.push(format!(
-                "swidth={}",
-                sw * num(c, "block_size").unwrap_or(4096) / 512
-            ));
-        }
+    if let Some((unit, width)) = data_stripe(c) {
+        let sectors = |blocks: u64| blocks * num(c, "block_size").unwrap_or(4096) / 512;
+        d.push(format!("sunit={}", sectors(unit)));
+        d.push(format!("swidth={}", sectors(width)));
     }
-    if !d.is_empty() {
-        a.extend(["-d".into(), d.join(",")]);
+    d.join(",")
+}
+
+/// mkfs.xfs's -l, for a log on LOGDEV, or internal.
+fn log_options(c: &Value, features: &Features<'_>, logdev: Option<&str>) -> String {
+    // autorewritten
+    let is_lazy = u8::from(features.has("lazysbcount"));
+    let mut l = vec![format!("lazy-count={is_lazy}")];
+    if let Some(dev) = logdev {
+        l.push(format!("logdev={dev}"));
+    } else if let (Some(n), Some(b)) = (num(c, "log_blocks"), num(c, "block_size")) {
+        l.push(format!("size={}", n * b));
     }
-    let mut l = vec![format!("lazy-count={}", on("lazysbcount"))];
-    match logdev {
-        Some(ld) => l.push(format!("logdev={ld}")),
-        None => {
-            if let (Some(lb), Some(b)) = (num(c, "log_blocks"), num(c, "block_size")) {
-                l.push(format!("size={}", lb * b));
-            }
-        }
-    }
-    if let Some(v) = num(c, "log_version") {
-        l.push(format!("version={v}"));
-    }
-    if let Some(su) = num(c, "log_stripe_unit").filter(|&s| s > 1) {
-        l.push(format!("su={su}"));
-    }
-    a.extend(["-l".into(), l.join(",")]);
-    if let Some(lb) = s(c, "label") {
-        a.extend(["-L".into(), lb]);
-    }
-    a.push(dev.to_string());
-    a
+    l.extend(num(c, "log_version").map(|v| format!("version={v}")));
+    let unit = num(c, "log_stripe_unit").filter(|&n| n > 1);
+    l.extend(unit.map(|n| format!("su={n}")));
+    l.join(",")
 }

@@ -51,39 +51,68 @@ pub fn hex(data: &[u8]) -> String {
     state.map(|word| format!("{word:08x}")).concat()
 }
 
+/// §6.2.2: takes one BLOCK of 64 bytes into the STATE.
+#[allow(clippy::many_single_char_names)]
 fn round(state: &mut [u32; 8], block: &[u8]) {
-    let mut w = [0u32; 64];
-    for (w, c) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *w = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+    // autorewritten
+    // The message schedule: the block's 16 words, and 48 more made from them.
+    let mut w = [0; 64];
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
-    for i in 16..64 {
-        let (x, y) = (w[i - 15], w[i - 2]);
-        let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
-        let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
+    for t in 16..64 {
+        w[t] = add([
+            small_sigma1(w[t - 2]),
+            w[t - 7],
+            small_sigma0(w[t - 15]),
+            w[t - 16],
+        ]);
     }
-    // `v` is the standard's a to h.
-    let mut v = *state;
-    for (k, w) in K.iter().zip(w) {
-        let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
-        let choice = (v[4] & v[5]) ^ (!v[4] & v[6]);
-        let t1 = v[7]
-            .wrapping_add(s1)
-            .wrapping_add(choice)
-            .wrapping_add(*k)
-            .wrapping_add(w);
-        let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
-        let majority = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
-        v.rotate_right(1);
-        v[4] = v[4].wrapping_add(t1);
-        v[0] = t1.wrapping_add(s0).wrapping_add(majority);
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (k, w) in K.into_iter().zip(w) {
+        let t1 = add([h, big_sigma1(e), ch(e, f, g), k, w]);
+        let t2 = add([big_sigma0(a), maj(a, b, c)]);
+        [a, b, c, d, e, f, g, h] = [add([t1, t2]), a, b, c, add([d, t1]), e, f, g];
     }
-    for (h, v) in state.iter_mut().zip(v) {
-        *h = h.wrapping_add(v);
+    for (old, new) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *old = add([*old, new]);
     }
+}
+
+/// The standard's `+`: modulo 2^32.
+fn add<const N: usize>(words: [u32; N]) -> u32 {
+    words.into_iter().fold(0, u32::wrapping_add)
+}
+
+// §4.1.2, the six functions; Σ is `big_sigma` here, and σ `small_sigma`.
+
+/// Each bit of X chooses: Y's bit if it is set, Z's if not.
+fn ch(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (!x & z)
+}
+
+/// Each bit is what at least two of the three have.
+fn maj(x: u32, y: u32, z: u32) -> u32 {
+    (x & y) ^ (x & z) ^ (y & z)
+}
+
+fn big_sigma0(x: u32) -> u32 {
+    x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
+}
+
+fn big_sigma1(x: u32) -> u32 {
+    x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
+}
+
+// In the small ones the last term is a shift, not a rotation.
+
+fn small_sigma0(x: u32) -> u32 {
+    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+}
+
+fn small_sigma1(x: u32) -> u32 {
+    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
 #[cfg(test)]

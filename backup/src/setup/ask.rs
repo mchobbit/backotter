@@ -6,15 +6,16 @@
 use super::answers::{Answers, TargetAnswer};
 use super::disks::{Choice, Disk, Role, names_disk, names_fs};
 use super::offers::{KeyboardOffer, keyboard_shown};
-use crate::config::{Hook, Keyboard};
+use crate::config::{Hook, Keyboard, exclude_ok};
 use crate::exit::{Exit, Stop};
-use crate::hook::Offer;
+use crate::hook::db::Kind;
+use crate::hook::{DUMP_DIR, Offer};
 use crate::tree::Item;
 use bko_holt::recovery::{self, Words};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -553,12 +554,6 @@ pub fn parse_xkb(a: &str) -> Option<Keyboard> {
     })
 }
 
-/// The person at the terminal: `/dev/tty`, read and written.
-pub struct Terminal {
-    out: std::fs::File,
-    input: std::io::BufReader<std::fs::File>,
-}
-
 fn no_answer() -> Stop {
     Stop::new(
         Exit::Failed,
@@ -567,14 +562,24 @@ fn no_answer() -> Stop {
     )
 }
 
+/// The person at the terminal: `/dev/tty`, read and written.
+pub struct Terminal {
+    out: File,
+    input: BufReader<File>,
+}
+
 impl Terminal {
+    /// Clears the screen, scroll-back included.
+    const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
+
     /// The controlling terminal.
     ///
     /// # Errors
     ///
     /// Exit 2: there is none (`--answers FILE` then).
     pub fn open() -> Result<Self, Stop> {
-        let f = std::fs::OpenOptions::new()
+        // autorewritten
+        let f = OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/tty")
@@ -588,68 +593,108 @@ impl Terminal {
         let out = f.try_clone().map_err(|_| no_answer())?;
         Ok(Terminal {
             out,
-            input: std::io::BufReader::new(f),
+            input: BufReader::new(f),
         })
     }
 
+    /// Writes S now.  A terminal that is gone is noticed by the next read.
     fn put(&mut self, s: &str) {
         let _ = self.out.write_all(s.as_bytes());
-        let _ = self.out.flush();
+    }
+
+    /// The next line typed, without its line break.
+    fn typed(&mut self) -> Result<String, Stop> {
+        // autorewritten
+        let mut l = String::new();
+        let read = {
+            let _at = tty::Prompt::start();
+            self.input.read_line(&mut l)
+        };
+        if matches!(read, Ok(0) | Err(_)) {
+            // It may hold the start of a password.
+            recovery::zeroize_string(&mut l);
+            return Err(no_answer());
+        }
+        // Cut in place, not copied.
+        l.truncate(l.trim_end_matches(['\n', '\r']).len());
+        Ok(l)
     }
 
     fn line(&mut self, prompt: &str) -> Result<String, Stop> {
         self.put(prompt);
-        let mut l = String::new();
-        let r = {
-            let _at = tty::Prompt::start();
-            self.input.read_line(&mut l)
-        };
-        match r {
-            Ok(0) | Err(_) => Err(no_answer()),
-            Ok(_) => Ok(l.trim_end_matches(['\n', '\r']).to_string()),
+        self.typed()
+    }
+
+    /// Asks PROMPT until TAKE takes the answer (trimmed), saying AGAIN
+    /// after each one it doesn't.
+    fn answer<T>(
+        &mut self,
+        prompt: &str,
+        again: &str,
+        take: impl Fn(&str) -> Option<T>,
+    ) -> Result<T, Stop> {
+        // autorewritten
+        loop {
+            if let Some(t) = take(self.line(prompt)?.trim()) {
+                return Ok(t);
+            }
+            self.show(again);
         }
     }
 
-    fn yes(&mut self, prompt: &str, default: bool) -> Result<bool, Stop> {
-        loop {
-            let a = self.line(&format!(
-                "{prompt} [{}] ",
-                if default { "Y/n" } else { "y/N" }
-            ))?;
-            match a.trim().to_lowercase().as_str() {
-                "" => return Ok(default),
-                "y" | "yes" => return Ok(true),
-                "n" | "no" => return Ok(false),
-                _ => self.put("Say y or n.\n"),
+    fn yes(&mut self, question: &str, default: bool) -> Result<bool, Stop> {
+        // autorewritten
+        let keys = if default { "Y/n" } else { "y/N" };
+        let prompt = format!("{question} [{keys}] ");
+        self.answer(&prompt, "Say y or n.", |a| {
+            let a = a.to_lowercase();
+            match a.as_str() {
+                "" => Some(default),
+                "y" | "yes" => Some(true),
+                "n" | "no" => Some(false),
+                _ => None,
             }
-        }
+        })
     }
 
     /// A password typed without echo, asked for again while what is typed
     /// can't be one (Enter alone): only the end of the input ends setup.
     fn secret(&mut self, prompt: &str) -> Result<Pw, Stop> {
+        // autorewritten
         loop {
             self.put(prompt);
-            let echo = tty::Echo::off(&self.out);
-            let mut l = String::new();
-            let r = {
-                let _at = tty::Prompt::start();
-                self.input.read_line(&mut l)
+            let typed = {
+                let _quiet = tty::Echo::off(&self.out);
+                self.typed()
             };
-            drop(echo);
+            // The Enter typed wasn't echoed either.
             self.put("\n");
-            if matches!(r, Ok(0) | Err(_)) {
-                recovery::zeroize_string(&mut l);
-                return Err(no_answer());
-            }
-            let s = l.trim_end_matches(['\n', '\r']).to_string();
-            recovery::zeroize_string(&mut l);
-            match Pw::new(s) {
-                Ok(p) => return Ok(p),
+            match Pw::new(typed?) {
+                Ok(pw) => return Ok(pw),
                 Err(e) => self.show(&e),
             }
         }
     }
+
+    /// Whether two of the words of W, at random places, are typed back.
+    fn typed_back(&mut self, w: &Words) -> Result<bool, Stop> {
+        // autorewritten
+        let mut seed = [0u8; 2];
+        let _ = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed));
+        let mut ok = true;
+        // Both are asked for, whatever the first was.
+        for p in two_places(seed) {
+            // In a Pw, to be wiped.
+            let t = Pw(self.line(&format!("Word {}: ", p + 1))?);
+            ok &= typed_word_ok(t.as_str(), w.words()[p]);
+        }
+        Ok(ok)
+    }
+}
+
+/// The one of OFFERS shown as number N, counted from 1.
+fn numbered<T>(offers: &[T], n: usize) -> Option<&T> {
+    offers.get(n.checked_sub(1)?)
 }
 
 impl Ask for Terminal {
@@ -666,6 +711,7 @@ impl Ask for Terminal {
     }
 
     fn disk(&mut self, d: &Disk, earlier: bool) -> Result<Choice, Stop> {
+        // autorewritten
         self.show(&format!(
             "\nDisk {}, an internal disk the system doesn't need:",
             d.shown
@@ -673,74 +719,72 @@ impl Ask for Terminal {
         for f in &d.fss {
             self.show(&format!("  {} ({} {})", f.what, f.fstype, f.source));
         }
-        let still = if earlier {
+        let leave = if earlier {
             "still leave its file systems out of the backup (l, or Enter)"
         } else {
             "leave its file systems out of the backup (l)"
         };
-        loop {
-            let a = self.line(&format!("Record this disk (r), or {still}? "))?;
-            match a.trim() {
-                "r" | "R" => return Ok(Choice::Record),
-                "l" | "L" => return Ok(Choice::LeaveOut),
-                "" if earlier => return Ok(Choice::LeaveOut),
-                _ => self.show("Say r or l."),
-            }
-        }
+        self.answer(
+            &format!("Record this disk (r), or {leave}? "),
+            "Say r or l.",
+            |a| match a {
+                "r" | "R" => Some(Choice::Record),
+                "l" | "L" => Some(Choice::LeaveOut),
+                "" if earlier => Some(Choice::LeaveOut),
+                _ => None,
+            },
+        )
     }
 
     fn leave_out(&mut self, item: &Item, earlier: bool) -> Result<bool, Stop> {
         self.show(&format!("\n{}.", item.why));
-        let ask = if earlier {
-            "Still leave it out?"
+        let question = if earlier {
+            "Still leave it out? (No stops setup.)"
         } else {
-            "Leave it out all the same?"
+            "Leave it out all the same? (No stops setup.)"
         };
-        self.yes(&format!("{ask} (No stops setup.)"), earlier)
+        self.yes(question, earlier)
     }
 
+    /// Only what was listed could be answered.
     fn disks_done(&mut self, _disks: &[Disk]) -> Result<(), Stop> {
         Ok(())
     }
 
     fn target(&mut self, offers: &[TargetOffer], suggest: &str) -> Result<TargetAnswer, Stop> {
+        // autorewritten
         self.show("\nWhere do the backups go?");
-        for (i, o) in offers.iter().enumerate() {
-            self.show(&format!("  {}. {}", i + 1, o.shown));
+        for (n, o) in (1..).zip(offers) {
+            self.show(&format!("  {n}. {}", o.shown));
         }
         self.show(&format!(
             "  or a rest-server URL, rest:http[s]://[USER@]HOST[:PORT]/PATH (PATH this machine's own; {suggest} suggested; USER when the server wants a login, whose password is asked for next)"
         ));
-        loop {
-            let a = self.line("A number, a file system UUID, or a URL: ")?;
-            let a = a.trim();
-            if let Ok(n) = a.parse::<usize>() {
-                if let Some(o) = n.checked_sub(1).and_then(|i| offers.get(i)) {
-                    return Ok(TargetAnswer::Local {
-                        uuid: o.uuid.clone(),
-                        holds_data_ok: false,
-                    });
-                }
-            } else if a.starts_with("rest:") {
-                if crate::state::has_login(a)
-                    && a.split_once("://").is_some_and(|(_, r)| r.contains(':'))
-                {
-                    // A login's password, echoed as it was typed: off the
-                    // screen (the line above, and the prompt's).
-                    self.put("\x1b[1A\x1b[2K\r");
-                }
-                return Ok(TargetAnswer::Rest {
+        let local = |uuid: &str| TargetAnswer::Local {
+            uuid: uuid.to_string(),
+            holds_data_ok: false,
+        };
+        let target = self.answer(
+            "A number, a file system UUID, or a URL: ",
+            "That isn't one of them.",
+            |a| match a.parse() {
+                Ok(n) => numbered(offers, n).map(|o| local(&o.uuid)),
+                Err(_) if a.starts_with("rest:") => Some(TargetAnswer::Rest {
                     url: a.to_string(),
                     login_password_file: None,
-                });
-            } else if !a.is_empty() {
-                return Ok(TargetAnswer::Local {
-                    uuid: a.to_string(),
-                    holds_data_ok: false,
-                });
-            }
-            self.show("That isn't one of them.");
+                }),
+                Err(_) => (!a.is_empty()).then(|| local(a)),
+            },
+        )?;
+        if let TargetAnswer::Rest { url, .. } = &target
+            && crate::state::has_login(url)
+            && url.split_once("://").is_some_and(|(_, r)| r.contains(':'))
+        {
+            // It may hold the login's password, echoed as it was typed: off
+            // the screen (the line above, and the prompt's).
+            self.put("\x1b[1A\x1b[2K\r");
         }
+        Ok(target)
     }
 
     fn login_password(&mut self, shown: &str) -> Result<Pw, Stop> {
@@ -751,45 +795,46 @@ impl Ask for Terminal {
     }
 
     fn login_again(&mut self, shown: &str) -> Result<bool, Stop> {
+        // autorewritten
         self.show(&format!(
             "\nThe server has no repository at {shown}, or it refused the login (it says no more than that)."
         ));
-        loop {
-            let a = self.line(
-                "Type the login's password again (p), or make a new repository there (n)? ",
-            )?;
-            match a.trim() {
-                "p" | "P" => return Ok(true),
-                "n" | "N" => return Ok(false),
-                _ => self.show("Say p or n."),
-            }
-        }
+        self.answer(
+            "Type the login's password again (p), or make a new repository there (n)? ",
+            "Say p or n.",
+            |a| match a {
+                "p" | "P" => Some(true),
+                "n" | "N" => Some(false),
+                _ => None,
+            },
+        )
     }
 
     fn new_password(&mut self) -> Result<Pw, Stop> {
+        // autorewritten
         self.show("\nThe repository's password: a restore asks for it, so keep it safe.");
         loop {
-            let a = self.secret("Password: ")?;
-            let b = self.secret("The same again: ")?;
-            if a.as_str() == b.as_str() {
-                return Ok(a);
+            let pw = self.secret("Password: ")?;
+            let again = self.secret("The same again: ")?;
+            if pw.as_str() == again.as_str() {
+                return Ok(pw);
             }
             self.show("They differ; again.");
         }
     }
 
     fn password(&mut self, attempt: u32) -> Result<Pw, Stop> {
-        if attempt >= 3 {
-            return Err(Stop::new(
-                Exit::Failed,
-                "wrong_password",
-                "the repository took none of the passwords typed",
-            ));
-        }
-        if attempt > 0 {
-            self.show("The repository doesn't take that password.");
-        } else {
-            self.show("\nThe repository is there: its password, to open it.");
+        // autorewritten
+        match attempt {
+            0 => self.show("\nThe repository is there: its password, to open it."),
+            1 | 2 => self.show("The repository doesn't take that password."),
+            _ => {
+                return Err(Stop::new(
+                    Exit::Failed,
+                    "wrong_password",
+                    "the repository took none of the passwords typed",
+                ));
+            }
         }
         self.secret("Password: ")
     }
@@ -802,46 +847,42 @@ impl Ask for Terminal {
     }
 
     fn keyboard(&mut self, offers: &[KeyboardOffer]) -> Result<Keyboard, Stop> {
+        // autorewritten
         self.show("\nThe keyboard you typed the password on (a restore offers it first):");
-        for (i, o) in offers.iter().enumerate() {
+        for (n, o) in (1..).zip(offers) {
             self.show(&format!(
-                "  {}. {} ({})",
-                i + 1,
+                "  {n}. {} ({})",
                 keyboard_shown(&o.keyboard),
                 o.from
             ));
         }
         self.show("  s. over SSH (from another computer's keyboard)");
-        loop {
-            let a = self.line("A number, s, or an XKB layout (de, or de(nodeadkeys)): ")?;
-            let a = a.trim();
-            if a == "s" || a == "S" {
-                return Ok(Keyboard::Ssh);
-            }
-            if let Ok(n) = a.parse::<usize>() {
-                if let Some(o) = n.checked_sub(1).and_then(|i| offers.get(i)) {
-                    return Ok(o.keyboard.clone());
-                }
-            } else if let Some(k) = parse_xkb(a) {
-                return Ok(k);
-            }
-            self.show("That isn't one of them, nor an XKB layout.");
-        }
+        self.answer(
+            "A number, s, or an XKB layout (de, or de(nodeadkeys)): ",
+            "That isn't one of them, nor an XKB layout.",
+            |a| match a.parse() {
+                Ok(n) => numbered(offers, n).map(|o| o.keyboard.clone()),
+                Err(_) if a == "s" || a == "S" => Some(Keyboard::Ssh),
+                Err(_) => parse_xkb(a),
+            },
+        )
     }
 
     fn hint(&mut self) -> Result<Option<String>, Stop> {
         self.show(&format!("\n{}", super::HINT_WARNING));
         let a = self.line("Password hint (Enter for none): ")?;
-        Ok(Some(a.trim().to_string()).filter(|h| !h.is_empty()))
+        let hint = a.trim();
+        Ok((!hint.is_empty()).then(|| hint.to_string()))
     }
 
     fn recovery(&mut self, has_one: bool) -> Result<bool, Stop> {
         self.show("\nA recovery key: 12 words that open the repository without the password.");
         if has_one {
             self.show("This repository has one from setup's earlier run: its words still open it. A new one is added beside it (setup can't take the earlier one away).");
-            return self.yes("Make another?", false);
+            self.yes("Make another?", false)
+        } else {
+            self.yes("Make one?", true)
         }
-        self.yes("Make one?", true)
     }
 
     fn confirm(&mut self, question: &str) -> Result<bool, Stop> {
@@ -849,40 +890,25 @@ impl Ask for Terminal {
     }
 
     fn words(&mut self, w: &Words) -> Result<(), Stop> {
-        let mut rows = words_rows(w);
-        let words = w.words();
+        // autorewritten
+        // As a Pw, wiped whichever way this ends.
+        let rows = Pw(words_rows(w));
         for round in 0..3 {
-            self.show("\nWrite these 12 words down, in order, and keep them as safe as the password.\nThey are shown once and stored nowhere:\n");
-            self.put(&rows);
-            let _ = self.line("\nPress Enter once they are written down.")?;
-            // The words off the screen, scroll-back included.
-            self.put("\x1b[H\x1b[2J\x1b[3J");
-            let mut seed = [0u8; 2];
-            let _ = std::fs::File::open("/dev/urandom")
-                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed));
-            let places = two_places(seed);
-            let mut ok = true;
-            for p in places {
-                let t = self.line(&format!("Word {}: ", p + 1));
-                let Ok(mut t) = t else {
-                    self.put("\x1b[H\x1b[2J\x1b[3J");
-                    recovery::zeroize_string(&mut rows);
-                    return t.map(drop);
-                };
-                ok &= typed_word_ok(&t, words[p]);
-                recovery::zeroize_string(&mut t);
-            }
-            // The words typed back (echoed) off the screen too.
-            self.put("\x1b[H\x1b[2J\x1b[3J");
-            if ok {
-                recovery::zeroize_string(&mut rows);
-                return Ok(());
-            }
-            if round < 2 {
+            if round > 0 {
                 self.show("That isn't what was shown; they are shown again.");
             }
+            self.show("\nWrite these 12 words down, in order, and keep them as safe as the password.\nThey are shown once and stored nowhere:\n");
+            self.put(rows.as_str());
+            self.line("\nPress Enter once they are written down.")?;
+            self.put(Self::CLEAR);
+            let ok = self.typed_back(w);
+            // The words typed back were echoed: off the screen too, before
+            // an error ends this.
+            self.put(Self::CLEAR);
+            if ok? {
+                return Ok(());
+            }
         }
-        recovery::zeroize_string(&mut rows);
         Err(Stop::new(
             Exit::Failed,
             "recovery_words",
@@ -891,11 +917,12 @@ impl Ask for Terminal {
     }
 
     fn excludes(&mut self, kept: &[String]) -> Result<Vec<String>, Stop> {
+        // autorewritten
         self.show("\nFolders whose contents to leave out (the folder itself is kept; a restore brings it back empty).");
         let mut out = Vec::new();
         for k in kept {
             // One an earlier setup took that no backup can leave out.
-            if let Err(e) = crate::config::exclude_ok(k) {
+            if let Err(e) = exclude_ok(k) {
                 self.show(&e);
             } else if self.yes(&format!("Still leave out {k}?"), true)? {
                 out.push(k.clone());
@@ -907,15 +934,16 @@ impl Ask for Terminal {
             if a.is_empty() {
                 return Ok(out);
             }
-            match crate::config::exclude_ok(a) {
+            match exclude_ok(a) {
+                Err(e) => self.show(&e),
                 Ok(()) if out.iter().any(|x| x == a) => self.show("Already given."),
                 Ok(()) => out.push(a.to_string()),
-                Err(e) => self.show(&e),
             }
         }
     }
 
     fn hooks(&mut self, kept: &[Hook], offers: &[Offer]) -> Result<Vec<Hook>, Stop> {
+        // autorewritten
         let mut out = Vec::new();
         for k in kept {
             self.show(&format!(
@@ -927,21 +955,20 @@ impl Ask for Terminal {
                 out.push(k.clone());
             }
         }
-        for o in offers {
+        for Offer { db, hook } in offers {
+            let restore = match db.kind {
+                Kind::PostgreSql => "psql -f",
+                _ => "mysql <",
+            };
             self.show(&format!(
-                "\n{} ({}) is running, its data in {}: read while it writes, a restore may not start it cleanly. This hook dumps every database into {} before each backup (the dump is backed up; restore it with {}):\n{}",
-                o.db.unit,
-                o.db.kind.as_str(),
-                o.db.path,
-                crate::hook::DUMP_DIR,
-                match o.db.kind {
-                    crate::hook::db::Kind::PostgreSql => "psql -f",
-                    _ => "mysql <",
-                },
-                o.hook.to_json().pretty()
+                "\n{} ({}) is running, its data in {}: read while it writes, a restore may not start it cleanly. This hook dumps every database into {DUMP_DIR} before each backup (the dump is backed up; restore it with {restore}):\n{}",
+                db.unit,
+                db.kind.as_str(),
+                db.path,
+                hook.to_json().pretty()
             ));
             if self.yes("Add this hook?", false)? {
-                out.push(o.hook.clone());
+                out.push(hook.clone());
             }
         }
         Ok(out)

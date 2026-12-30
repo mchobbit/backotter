@@ -1,7 +1,15 @@
 use super::*;
+use super::{
+    atimes::*, boot::*, btrfs::*, btrfsplan::*, cmd::*, efistart::*, ext::*, fat::*, keys::*,
+    keyslots::*, lilo::*, luks::*, lvmtext::*, md::*, mkfs::*, mount::*, names::*, partition::*,
+    pool::*, restore::*, scripts::*, sharing::*, slackware::*, vdevs::*, vg::*, xfs::*, zero::*,
+};
+use crate::load::codes::NoteCode;
+use crate::load::layout::{Disk, Part, TableKind};
 use crate::load::layout::{Layout, sample};
 #[cfg(target_os = "linux")]
 use crate::load::shared::mounted_tests::Bench;
+use crate::load::{RUN_DIR, shell_quote, snapshots};
 
 /// Fake programs for the boot stage's scripts run by sh: a directory of
 /// sh scripts under DIR, for PATH.  Each file is written by a child
@@ -14419,8 +14427,8 @@ fn odd_names_are_shown_as_they_are() {
 
 /// How many `sh -c` scripts each source file puts together from values, from
 /// before `Cmd::script`: each value in one is quoted there by hand, or isn't.
-/// A number may fall, never rise (one of commands.rs's is `Cmd::script`
-/// itself, exec.rs's only tells such a step).  commands.rs's two and
+/// A number may fall, never rise (one of commands/cmd.rs's is `Cmd::script`
+/// itself, exec.rs's only tells such a step).  commands/keys.rs's two and
 /// geli.rs's one more since: the restored key file's and GELI setkey's
 /// scripts behind a link (keylink.rs), made beside this list, not after it.
 /// So with open.rs's one more: an md array opened without a member that is
@@ -14428,7 +14436,27 @@ fn odd_names_are_shown_as_they_are() {
 const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
     ("load/abroot.rs", 1),
     ("load/biosboot.rs", 1),
-    ("load/commands.rs", 54),
+    ("load/commands/atimes.rs", 1),
+    ("load/commands/boot.rs", 7),
+    ("load/commands/close.rs", 2),
+    ("load/commands/cmd.rs", 6),
+    ("load/commands/datasets.rs", 2),
+    ("load/commands/efientries.rs", 1),
+    ("load/commands/fat.rs", 1),
+    ("load/commands/grub.rs", 5),
+    ("load/commands/initramfs.rs", 2),
+    ("load/commands/keys.rs", 5),
+    ("load/commands/keyslots.rs", 2),
+    ("load/commands/lilo.rs", 1),
+    ("load/commands/loaders.rs", 2),
+    ("load/commands/mkfs.rs", 1),
+    ("load/commands/mount.rs", 1),
+    ("load/commands/partition.rs", 2),
+    ("load/commands/pool.rs", 4),
+    ("load/commands/restore.rs", 1),
+    ("load/commands/slackware.rs", 4),
+    ("load/commands/vg.rs", 1),
+    ("load/commands/zero.rs", 2),
     ("load/deepin.rs", 1),
     ("load/easyos.rs", 5),
     ("load/espdir.rs", 3),

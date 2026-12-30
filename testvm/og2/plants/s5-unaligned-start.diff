@@ -1,6 +1,6 @@
---- a/holt/src/load/commands.rs
-+++ b/holt/src/load/commands.rs
-@@ -2247,7 +2247,7 @@
+--- a/holt/src/load/commands/partition.rs
++++ b/holt/src/load/commands/partition.rs
+@@ -226,7 +226,7 @@
              ));
          }
          let mut f = vec![

@@ -1,6 +1,6 @@
---- a/holt/src/load/commands.rs
-+++ b/holt/src/load/commands.rs
-@@ -4992,8 +4992,8 @@
+--- a/holt/src/load/commands/ext.rs
++++ b/holt/src/load/commands/ext.rs
+@@ -312,8 +312,8 @@
      if let Some(l) = s(c, "label") {
          a.extend(["-L".into(), l]);
      }

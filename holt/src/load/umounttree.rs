@@ -135,178 +135,280 @@ fn umount(p: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{order, run};
+    use crate::mounts::parse_mountinfo;
     use std::cell::RefCell;
 
-    /// Ubuntu Core's tree after the boot stage: nothing at T, the four
-    /// partitions under T/run/mnt, and a bind under one of them.
-    const UC24: &str = "\
-22 1 0:21 / / rw - tmpfs tmpfs rw
-40 22 252:21 / /mnt/bko-target/run/mnt/data rw - ext4 /dev/vdb5 rw
-41 22 252:19 / /mnt/bko-target/run/mnt/ubuntu-boot rw - ext4 /dev/vdb3 rw
-42 22 252:20 / /mnt/bko-target/run/mnt/ubuntu-save rw - ext4 /dev/vdb4 rw
-43 22 252:18 / /mnt/bko-target/run/mnt/ubuntu-seed rw - vfat /dev/vdb2 rw
-44 40 0:5 / /mnt/bko-target/run/mnt/data/system-data/dev rw - devtmpfs udev rw
-45 22 0:30 / /mnt/bko-target2 rw - tmpfs tmpfs rw
-46 22 0:31 / /mnt/other rw - tmpfs tmpfs rw
-";
+    /// A mount: its ID, its parent's and where it is.
+    type Row = (u32, u32, &'static str);
 
-    /// A fake system: its mountinfo, from which each umount takes the top
-    /// mount at the path (and fails where BUSY says).
-    struct Fake {
-        lines: RefCell<Vec<String>>,
-        busy: Option<&'static str>,
-        calls: RefCell<Vec<String>>,
+    /// The mountinfo of ROWS.
+    fn list(rows: &[Row]) -> String {
+        let line = |(id, on, at): &Row| format!("{id} {on} 0:9 / {at} rw - tmpfs tmpfs rw\n");
+        rows.iter().map(line).collect::<Vec<_>>().concat()
     }
 
-    impl Fake {
-        fn new(text: &str) -> Self {
-            Self {
-                lines: RefCell::new(text.lines().map(str::to_string).collect()),
-                busy: None,
-                calls: RefCell::new(vec![]),
+    /// The IDs of what `order` gives.
+    fn ids(t: &str, rows: &[Row]) -> Vec<u32> {
+        let mounts = parse_mountinfo(&list(rows));
+        order(&mounts, t).iter().map(|m| m.id).collect()
+    }
+
+    #[test]
+    fn each_mount_comes_before_the_one_it_is_on() {
+        // autorewritten
+        // Ubuntu Core's: nothing at T, and a mount on one of the partitions.
+        let core = [
+            (22, 1, "/"),
+            (40, 22, "/t/run/mnt/data"),
+            (44, 40, "/t/run/mnt/data/system-data/dev"),
+            (41, 22, "/t/run/mnt/ubuntu-boot"),
+        ];
+        assert_eq!(ids("/t", &core), [44, 41, 40]);
+        // Two stacked at /t/home, one on the top one.  Neither the list's
+        // order nor the length of a path counts.
+        let stacked = [
+            (34, 33, "/t/home/x"),
+            (33, 31, "/t/home"),
+            (31, 30, "/t/home"),
+            (30, 22, "/t"),
+            (35, 22, "/t/a/b/c/d/e/f"),
+        ];
+        assert_eq!(ids("/t", &stacked), [34, 33, 31, 35, 30]);
+    }
+
+    #[test]
+    fn only_what_is_at_or_under_the_target() {
+        // autorewritten
+        let rows = [
+            (22, 1, "/"),
+            (30, 22, "/t"),
+            (31, 22, "/t2"),
+            (32, 22, "/t/a"),
+            (33, 22, "/mnt/t/a"),
+            (34, 22, "/t//b"),
+        ];
+        assert_eq!(ids("/t", &rows), [34, 32, 30]);
+        assert_eq!(ids("/t/a", &rows), [32]);
+        // An end slash counts.
+        assert_eq!(ids("/t/", &rows), [34]);
+        assert_eq!(ids("/", &rows), [22]);
+        assert_eq!(ids("", &rows), [34, 33, 32, 31, 30, 22]);
+    }
+
+    #[test]
+    fn lists_that_are_no_tree() {
+        assert_eq!(ids("/t", &[(31, 30, "/t"), (30, 99, "/t")]), [31, 30]);
+        // One that is its own parent is less deep than one whose parent isn't
+        // listed.
+        assert_eq!(ids("/t", &[(30, 99, "/t"), (31, 31, "/t")]), [30, 31]);
+        // Of two with one ID the later one's parent counts, for both.
+        let twice = [(3, 9, "/t/a"), (3, 2, "/t/b"), (2, 9, "/t")];
+        assert_eq!(ids("/t", &twice), [3, 3, 2]);
+    }
+
+    /// In a thread of its own, so that a way up without an end is a failure here,
+    /// not a test that hangs.
+    #[test]
+    fn a_circle_counts_as_the_deepest() {
+        let circle = [(4, 3, "/t"), (3, 2, "/t"), (2, 3, "/t"), (1, 9, "/t")];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(ids("/t", &circle)));
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok(vec![2, 3, 4, 1]));
+    }
+
+    /// What `run` gives back for T, and its calls: `read`, and the path of each
+    /// umount.  READ gives one of LISTS after the other and then an error, and
+    /// UMOUNT fails at the path BUSY.
+    fn calls(t: &str, lists: &[&[Row]], busy: &str) -> (Result<Vec<String>, String>, String) {
+        // autorewritten
+        let calls = RefCell::new(Vec::new());
+        let mut lists = lists.iter();
+        let read = || {
+            calls.borrow_mut().push("read".to_string());
+            lists.next().map(|l| list(l)).ok_or("no list".to_string())
+        };
+        let umount = |p: &str| {
+            calls.borrow_mut().push(p.to_string());
+            if p == busy {
+                return Err(format!("{p} is busy"));
+            }
+            Ok(())
+        };
+        let result = run(t, read, umount);
+        (result, calls.into_inner().join(", "))
+    }
+
+    fn done(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_mounts_are_read_again_before_each_umount() {
+        // autorewritten
+        let (t, a, b) = ((30, 22, "/t"), (31, 30, "/t/a"), (32, 31, "/t/my\\040dir"));
+        let (other, new) = ((23, 22, "/t2"), (33, 30, "/t/new"));
+        // /t/a goes with the first umount, and /t/new comes after it.
+        let lists: [&[Row]; 4] = [&[other, t, a, b], &[other, t, new], &[other, t], &[other]];
+        let (result, log) = calls("/t//", &lists, "");
+        assert_eq!(result, Ok(done(&["/t/my dir", "/t/new", "/t"])));
+        assert_eq!(log, "read, /t/my dir, read, /t/new, read, /t, read");
+        let nothing_left = calls("/t", &[&[other]], "");
+        assert_eq!(nothing_left, (Ok(done(&[])), "read".into()));
+    }
+
+    #[test]
+    fn the_first_error_ends_it() {
+        let rows: &[Row] = &[(30, 22, "/t"), (31, 30, "/t/a"), (32, 31, "/t/b")];
+        let (result, log) = calls("/t", &[rows, &rows[..2], &rows[..1]], "/t/a");
+        assert_eq!(result, Err("/t/a is busy".into()));
+        assert_eq!(log, "read, /t/b, read, /t/a");
+        let (result, log) = calls("/t", &[rows], "");
+        assert_eq!(result, Err("no list".into()));
+        assert_eq!(log, "read, /t/b, read");
+    }
+
+    #[test]
+    fn a_umount_that_did_nothing_is_an_error() {
+        // autorewritten
+        let (lower, upper) = ((30, 22, "/t/a"), (31, 30, "/t/a"));
+        let (result, log) = calls("/t", &[&[lower, upper], &[lower, upper]], "");
+        let still = "/t/a is still mounted (mount 31) after umount said it wasn't";
+        assert_eq!(result, Err(still.into()));
+        assert_eq!(log, "read, /t/a, read");
+        // Another mount at the same path is no error, nor is a new one with the
+        // ID of one that went before the last.
+        let (result, _) = calls("/t", &[&[lower, upper], &[lower], &[upper], &[]], "");
+        assert_eq!(result, Ok(done(&["/t/a", "/t/a", "/t/a"])));
+    }
+
+    #[test]
+    fn a_target_that_is_refused() {
+        let refused = "umount-tree: the target is an absolute path other than /";
+        for t in ["", "/", "//", "t", "t/", "./t", " /t"] {
+            let (result, log) = calls(t, &[], "");
+            assert_eq!((result, &*log), (Err(refused.into()), ""), "{t:?}");
+        }
+    }
+
+    /// `main` in a process of its own, whose /proc/self/mountinfo is a file and
+    /// whose PATH holds no program but a stand-in for umount.  It has its own
+    /// mount namespace too: nothing it does could unmount anything outside.
+    #[cfg(target_os = "linux")]
+    mod the_command {
+        use super::super::main;
+        use super::list;
+        use crate::testutil::{TempDir, executable};
+        use std::process::Command;
+
+        const ARGS: &str = "BKO_UMOUNT_TREE_ARGS";
+        const START: &str = "main starts\n";
+        const SETUP: &str = r#"mount -n --bind "$LIST" /proc/$$/mountinfo && echo bound &&
+            PATH=$BIN exec "$0" "$@""#;
+
+        /// A umount that takes the last line out of the list.  First it writes
+        /// how it was started to main's own stdout, so after what main has
+        /// printed by then.  Its own stdout and stderr are not to be seen.
+        const WORKS: &str = r#"
+{ echo "($#: $1, LC_ALL=$LC_ALL)"; read -r x && echo "(stdin: $x)"; } >/proc/$PPID/fd/1
+echo out; echo err >&2
+left= last=
+while IFS= read -r line; do left=$left$last last="$line
+"; done <"$LIST"
+printf %s "$left" >"$LIST"
+"#;
+
+        /// The process that `check` starts; in any other it does nothing.
+        #[test]
+        fn child() {
+            if let Ok(args) = std::env::var(ARGS) {
+                let args: Vec<String> = args.lines().map(Into::into).collect();
+                print!("{START}");
+                std::process::exit(main(&args).into());
             }
         }
-        fn go(&self, t: &str) -> Result<Vec<String>, String> {
-            run(
-                t,
-                || Ok(self.lines.borrow().join("\n")),
-                |p| {
-                    self.calls.borrow_mut().push(p.to_string());
-                    if self.busy == Some(p) {
-                        return Err(format!(
-                            "umount {p} failed (exit status: 32): umount: {p}: target is busy."
-                        ));
-                    }
-                    let mut l = self.lines.borrow_mut();
-                    let ms = parse_mountinfo(&l.join("\n"));
-                    let Some(top) = ms.iter().rposition(|m| m.target == p) else {
-                        return Err(format!("umount: {p}: not mounted"));
-                    };
-                    if ms.iter().any(|m| m.parent == ms[top].id) {
-                        return Err(format!("umount: {p}: target is busy."));
-                    }
-                    l.remove(top);
-                    Ok(())
-                },
-            )
+
+        /// Checks the exit status, stdout and stderr of `main` with ARGS, where
+        /// MOUNTINFO is the list and UMOUNT the script that is umount (none:
+        /// there is no such program).
+        #[track_caller]
+        fn check(args: &[&str], mountinfo: &str, umount: Option<&str>, want: (i32, &str, &str)) {
+            // autorewritten
+            let dir = TempDir::new("umount-tree");
+            let (list, bin) = (dir.path().join("list"), dir.path().join("bin"));
+            std::fs::write(&list, mountinfo).unwrap();
+            std::fs::create_dir(&bin).unwrap();
+            if let Some(script) = umount {
+                std::fs::write(bin.join("umount"), format!("#!/bin/sh\n{script}")).unwrap();
+                executable(bin.join("umount"));
+            }
+            let ran = Command::new("unshare")
+                .args(["-rm", "sh", "-c", SETUP])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "load::umounttree::tests::the_command::child"])
+                .arg("--nocapture")
+                .env("LIST", &list)
+                .env("BIN", &bin)
+                .env(ARGS, args.join("\n"))
+                // main has a locale and a stdin that umount isn't to get.
+                .env("LC_ALL", "POSIX")
+                .stdin(std::fs::File::open(&list).unwrap())
+                .output();
+            let Some(out) = ran.ok().filter(|o| o.stdout.starts_with(b"bound\n")) else {
+                crate::skip::skip("no user namespace with a mountinfo of its own (unshare -rm)");
+                return;
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let (_, stdout) = stdout.split_once(START).expect("main was started");
+            assert_eq!((out.status.code().unwrap(), stdout, &*stderr), want);
         }
-    }
 
-    #[test]
-    fn uc24_tree_without_a_root_mount() {
-        let f = Fake::new(UC24);
-        let d = f.go("/mnt/bko-target").unwrap();
-        assert_eq!(d[0], "/mnt/bko-target/run/mnt/data/system-data/dev");
-        assert_eq!(d.len(), 5, "{d:?}");
-        assert_eq!(
-            d[1..],
-            [
-                "/mnt/bko-target/run/mnt/ubuntu-seed",
-                "/mnt/bko-target/run/mnt/ubuntu-save",
-                "/mnt/bko-target/run/mnt/ubuntu-boot",
-                "/mnt/bko-target/run/mnt/data"
-            ]
-        );
-        // Only T's: not /mnt/bko-target2, not the rest.
-        let left = f.lines.borrow().join("\n");
-        assert!(
-            left.contains("/mnt/bko-target2")
-                && left.contains("/mnt/other")
-                && !left.contains("/mnt/bko-target/"),
-            "{left}"
-        );
-        // Run again (close again): nothing to do, and no umount.
-        f.calls.borrow_mut().clear();
-        assert!(f.go("/mnt/bko-target/").unwrap().is_empty());
-        assert!(f.calls.borrow().is_empty());
-    }
+        #[test]
+        fn unmounts_and_says_so_first() {
+            let mounts = list(&[(22, 1, "/"), (30, 22, "/t"), (31, 30, "/t/my\\040dir")]);
+            let said =
+                "umount '/t/my dir'\n(1: /t/my dir, LC_ALL=C)\numount /t\n(1: /t, LC_ALL=C)\n";
+            check(&["/t"], &mounts, Some(WORKS), (0, said, ""));
+        }
 
-    #[test]
-    fn root_mounted_tree_and_stacked_mounts() {
-        let f = Fake::new(
-            "22 1 0:21 / / rw - tmpfs tmpfs rw
-50 22 253:1 / /mnt/bko-target rw - btrfs /dev/vdb3 rw
-51 50 253:2 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw
-52 51 253:3 / /mnt/bko-target/boot/efi rw - vfat /dev/vdb2 rw
-53 50 0:40 / /mnt/bko-target/home rw - btrfs /dev/vdb3 rw
-54 53 0:41 / /mnt/bko-target/home rw - tmpfs tmpfs rw
-55 50 0:42 / /mnt/bko-target/my\\040dir rw - tmpfs tmpfs rw
-",
-        );
-        let d = f.go("/mnt/bko-target").unwrap();
-        let at = |p: &str| d.iter().position(|x| x == p).unwrap();
-        assert_eq!(d.len(), 6, "{d:?}");
-        assert!(at("/mnt/bko-target/boot/efi") < at("/mnt/bko-target/boot"));
-        assert_eq!(d.iter().filter(|x| *x == "/mnt/bko-target/home").count(), 2);
-        assert!(d.contains(&"/mnt/bko-target/my dir".to_string()));
-        assert_eq!(d.last().unwrap(), "/mnt/bko-target");
-        assert_eq!(f.lines.borrow().len(), 1);
-    }
+        #[test]
+        fn nothing_to_do_and_wrong_arguments() {
+            let other = list(&[(22, 1, "/"), (30, 22, "/t2")]);
+            let nothing = "umount-tree: nothing is mounted at or under /t/\n";
+            check(&["/t/"], &other, Some(WORKS), (0, nothing, ""));
+            let usage = "usage: bko-holt umount-tree TARGET\n";
+            check(&[], &other, Some(WORKS), (2, "", usage));
+            check(&["/t2", "/t2"], &other, Some(WORKS), (2, "", usage));
+        }
 
-    #[test]
-    fn a_busy_mount_fails() {
-        let mut f = Fake::new(UC24);
-        f.busy = Some("/mnt/bko-target/run/mnt/ubuntu-save");
-        let e = f.go("/mnt/bko-target").unwrap_err();
-        assert!(e.contains("target is busy"), "{e}");
-        // It stops there: ubuntu-boot and data stay mounted.
-        assert_eq!(
-            f.calls.borrow().last().unwrap(),
-            "/mnt/bko-target/run/mnt/ubuntu-save"
-        );
-        assert!(
-            f.lines
-                .borrow()
-                .join("\n")
-                .contains("/mnt/bko-target/run/mnt/data rw")
-        );
-    }
+        #[test]
+        fn what_it_says_when_it_fails() {
+            // autorewritten
+            let mounts = list(&[(30, 22, "/t"), (31, 30, "/t/a\\040b")]);
+            let fails = |umount: Option<&str>, why: &str| {
+                let stderr = format!("bko-holt umount-tree: {why}\n");
+                check(&["/t"], &mounts, umount, (1, "umount '/t/a b'\n", &stderr));
+            };
+            let busy = "umount /t/a b failed (exit status: 32): b\u{fffd}sy";
+            fails(Some("printf ' b\\377sy\\n\\n' >&2; exit 32"), busy);
+            let silent = "umount /t/a b failed (exit status: 1)";
+            fails(Some("echo out; echo >&2; exit 1"), silent);
+            let killed = "umount /t/a b failed (signal: 9 (SIGKILL))";
+            fails(Some("kill -9 $$"), killed);
+            fails(None, "umount: No such file or directory (os error 2)");
+        }
 
-    #[test]
-    fn a_umount_that_does_nothing_fails_and_slash_is_refused() {
-        let e = run("/mnt/bko-target", || Ok(UC24.into()), |_| Ok(())).unwrap_err();
-        assert!(e.contains("is still mounted"), "{e}");
-        assert!(run("/", || Ok(UC24.into()), |_| Ok(())).is_err());
-        assert!(run("mnt", || Ok(UC24.into()), |_| Ok(())).is_err());
-        assert!(
-            run(
-                "/mnt/bko-target",
-                || Err("/proc/self/mountinfo: gone".into()),
-                |_| Ok(())
-            )
-            .unwrap_err()
-            .contains("gone")
-        );
-    }
-
-    #[test]
-    fn order_is_children_first() {
-        let ms = parse_mountinfo(UC24);
-        let o: Vec<&str> = order(&ms, "/mnt/bko-target")
-            .iter()
-            .map(|m| m.target.as_str())
-            .collect();
-        assert_eq!(
-            o.first(),
-            Some(&"/mnt/bko-target/run/mnt/data/system-data/dev")
-        );
-        assert_eq!(o.last(), Some(&"/mnt/bko-target/run/mnt/data"));
-        assert!(!o.contains(&"/mnt/bko-target2"));
-    }
-
-    /// The subcommand: its usage, and a TARGET nothing is mounted at or
-    /// under (read from this process's own mountinfo), which it leaves
-    /// alone and says so.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_subcommand_on_a_tree_with_nothing_mounted() {
-        assert_eq!(main(&[]), 2);
-        assert_eq!(main(&["a".into(), "b".into()]), 2);
-        let t = crate::testutil::TempDir::new("umount-tree-none");
-        assert_eq!(
-            main(&[t.path().join("t").to_string_lossy().into_owned()]),
-            0
-        );
+        #[test]
+        fn a_list_of_16_mib_is_the_longest() {
+            let mut list = "-".repeat(16 << 20);
+            let nothing = "umount-tree: nothing is mounted at or under /t\n";
+            check(&["/t"], &list, None, (0, nothing, ""));
+            list.push('-');
+            let stderr = "bko-holt umount-tree: /proc/self/mountinfo: \
+                          /proc/self/mountinfo exceeds 16777216 byte limit\n";
+            check(&["/t"], &list, None, (1, "", stderr));
+        }
     }
 }

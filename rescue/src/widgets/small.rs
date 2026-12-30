@@ -1,48 +1,72 @@
 //! The notice drawn instead of any screen when the terminal is smaller
-//! than 80x24 (D10; rescue-screens.md, "Too small a terminal").  It is
-//! drawn at the terminal's own size.  No focus: `p` goes on in plain
-//! mode, `s` opens a shell, Enter measures the window again, and a
-//! resize to 80x24 or more draws the screen that was due.  Below 40x10,
-//! or when the box doesn't fit, it is three lines with no box.
+//! than 80x24 (D10; rescue-screens.md, "Too small a terminal"), at the
+//! terminal's own size.
+//!
+//! - It has no focus and only shows the keys, which are the runner's: `p`
+//!   goes on in plain mode, `s` opens a shell, Enter measures the window
+//!   again.  A resize to 80x24 or more draws the screen that was due.
+//! - Under 40 columns, or where the box doesn't fit (it never does under
+//!   12 rows), it is three lines with no box.
 
 use crate::screen::{Canvas, BACKGROUND, DIALOG};
 use crate::term::tty::Size;
 use crate::text::{self, Clean};
 
+use super::{BOX_LEFT, BOX_W, TEXT_COL};
+
+/// The box's first row, under the title line and a blank row.
+const BOX_TOP: u16 = 2;
+
 pub fn too_small(size: Size) -> Canvas {
+    // `tty::size` never gives a side of 0; another caller could.
     let (rows, cols) = (size.rows.max(1), size.cols.max(1));
-    let mut c = Canvas::new(rows, cols, BACKGROUND);
-    let o = Clean::ours;
-    let keys = o(" p: plain mode | s: shell | Enter: check again");
-    let body = o(&format!(
+    boxed(rows, cols).unwrap_or_else(|| three_lines(rows, cols))
+}
+
+/// The notice as a dialog, as wide as the terminal lets it be; None where
+/// it doesn't fit.
+fn boxed(rows: u16, cols: u16) -> Option<Canvas> {
+    // autorewritten
+    if cols < 40 {
+        return None;
+    }
+    let w = (cols - 2 * BOX_LEFT).min(BOX_W);
+    let body = Clean::ours(&format!(
         "bko-rescue needs 80 columns and 24 rows.\nThis one has {cols} columns and {rows} rows.\n\n\
          Make the window bigger, or press p for plain mode: the same questions, one line at a time."
     ));
-    let w = cols.saturating_sub(4).min(76);
-    let lines = text::wrap(&body, usize::from(w.saturating_sub(4)).max(1));
+    // A border and a blank on each side of the text, and above and below.
+    let lines = text::wrap(&body, usize::from(w - 4));
     let h = lines.len() as u16 + 4;
-    if rows < 10 || cols < 40 || 2 + h > rows - 1 {
-        let short = [
-            format!("bko-rescue needs 80x24; this is {cols}x{rows}."),
-            "Make it bigger, or press p for plain mode.".to_string(),
-            "p: plain | s: shell | Enter: check again".to_string(),
-        ];
-        for (i, l) in short.iter().enumerate() {
-            c.text(i as u16, 0, &o(l).truncate(usize::from(cols)), BACKGROUND);
-        }
-        return c;
+    let key_row = rows - 1;
+    // The last row is the key line's; the shadow may reach into it.
+    if BOX_TOP + h > key_row {
+        return None;
     }
-    c.text(0, 0, &o(" BackOtter rescue"), BACKGROUND);
-    c.frame(2, 2, h, w, DIALOG);
-    c.shadow(2, 2, h, w);
-    let title = o(" This window is too small ");
-    if title.width() as u16 + 2 <= w {
-        c.text(2, 2 + (w - title.width() as u16) / 2, &title, DIALOG);
+
+    let mut c = Canvas::new(rows, cols, BACKGROUND);
+    c.text(0, 0, &Clean::ours(" BackOtter rescue"), BACKGROUND);
+    c.frame(BOX_TOP, BOX_LEFT, h, w, DIALOG);
+    c.shadow(BOX_TOP, BOX_LEFT, h, w);
+    let title = Clean::ours(" This window is too small ");
+    c.text(BOX_TOP, BOX_LEFT + (w - title.width() as u16) / 2, &title, DIALOG);
+    for (row, line) in (BOX_TOP + 2..).zip(&lines) {
+        c.text(row, TEXT_COL, line, DIALOG);
     }
-    for (i, l) in lines.iter().enumerate() {
-        c.text(4 + i as u16, 4, l, DIALOG);
+    // Cut before the terminal's last cell, which `Screen` never writes: the
+    // `>` would be lost there.
+    let keys = Clean::ours(" p: plain mode | s: shell | Enter: check again");
+    c.text(key_row, 0, &keys.truncate(usize::from(cols - 1)), BACKGROUND);
+    Some(c)
+}
+
+fn three_lines(rows: u16, cols: u16) -> Canvas {
+    let mut c = Canvas::new(rows, cols, BACKGROUND);
+    let size = format!("bko-rescue needs 80x24; this is {cols}x{rows}.");
+    let lines = [size.as_str(), "Make it bigger, or press p for plain mode.", "p: plain | s: shell | Enter: check again"];
+    for (row, line) in (0..).zip(lines) {
+        c.text(row, 0, &Clean::ours(line).truncate(usize::from(cols)), BACKGROUND);
     }
-    c.text(rows - 1, 0, &keys.truncate(usize::from(cols) - 1), BACKGROUND);
     c
 }
 

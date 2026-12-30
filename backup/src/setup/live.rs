@@ -86,10 +86,14 @@ fn put(p: &Path, text: &str) -> Result<(), String> {
     })
 }
 
+/// `systemctl ARGS`, for setting the timer up.  One that ran and failed is no
+/// error here (`tool::Out`).
 fn systemctl(args: &[&str]) -> Result<tool::Out, Stop> {
     tool::system("systemctl", args, Duration::from_secs(120)).map_err(|e| failed("schedule", e))
 }
 
+/// Whether systemd is the init, by the folder that `sd_booted(3)` looks for,
+/// and can be told what to do.
 fn systemd_runs() -> bool {
     Path::new("/run/systemd/system").is_dir() && tool::which("systemctl").is_some()
 }
@@ -135,23 +139,25 @@ impl SetupHost for System {
     }
 
     fn scheduler(&mut self) -> Result<Scheduler, Stop> {
+        // autorewritten
         if systemd_runs() {
             return Ok(Scheduler::Systemd);
         }
-        if let Some((daemon, pid)) = schedule::cron_reader(&processes()) {
-            if Path::new("/etc/cron.d").is_dir() {
-                return Ok(Scheduler::Cron {
-                    daemon,
-                    // dcron's /etc/cron.d lines have no user field.
-                    user_field: !runs_dcron(pid),
-                });
-            }
+        match schedule::cron_reader(&processes()) {
+            Some((daemon, pid)) if Path::new("/etc/cron.d").is_dir() => Ok(Scheduler::Cron {
+                daemon,
+                // dcron's /etc/cron.d lines have no user field.
+                user_field: !runs_dcron(pid),
+            }),
+            _ => Err(Stop::new(
+                Exit::Refused,
+                "no_scheduler",
+                "nothing here would start the daily runs: systemd isn't the init, and no cron \
+                 daemon that reads /etc/cron.d (cron, cronie's or dcron's crond, with /etc/cron.d \
+                 there) is running; start one (busybox's crond reads only its crontabs), then run \
+                 setup again",
+            )),
         }
-        Err(Stop::new(
-            Exit::Refused,
-            "no_scheduler",
-            "nothing here would start the daily runs: systemd isn't the init, and no cron daemon that reads /etc/cron.d (cron, cronie's or dcron's crond, with /etc/cron.d there) is running; start one (busybox's crond reads only its crontabs), then run setup again",
-        ))
     }
 
     fn schedule(
@@ -255,20 +261,16 @@ impl SetupHost for System {
     }
 
     fn next_run(&self) -> Option<String> {
+        // autorewritten
         if systemd_runs() {
-            let o = tool::system(
-                "systemctl",
-                &[
-                    "show",
-                    "-p",
-                    "NextElapseUSecRealtime",
-                    "--value",
-                    schedule::TIMER,
-                ],
-                Duration::from_secs(30),
-            )
-            .ok()?;
-            return o.ok().then(|| schedule::next_elapse(&o.stdout)).flatten();
+            let property = "NextElapseUSecRealtime";
+            let args = ["show", "-p", property, "--value", schedule::TIMER];
+            // Not `systemctl`: `status` asks too, and shouldn't wait as long.
+            let shown = tool::system("systemctl", &args, Duration::from_secs(30)).ok()?;
+            if !shown.ok() {
+                return None;
+            }
+            return schedule::next_elapse(&shown.stdout);
         }
         let text = std::fs::read_to_string(schedule::CRON_FILE).ok()?;
         let (minute, hour) = schedule::cron_line_time(&text)?;

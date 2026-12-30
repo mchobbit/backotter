@@ -11,7 +11,7 @@
 //! service start this one, then removes the package.
 
 use super::{SetupHost, dump, failed, install, stopped};
-use crate::exit::Stop;
+use crate::exit::{Exit, Stop};
 use crate::run::Start;
 use crate::run::place::Kind;
 use crate::run::report::Report;
@@ -73,15 +73,12 @@ pub fn place_only(h: &mut dyn SetupHost, switch: bool, rep: &mut Report) -> Resu
 ///
 /// As `place_only`; not as root, or off Linux, refused.
 pub fn on_this_machine(switch: bool, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     #[cfg(target_os = "linux")]
     {
-        // (Before the folders are looked at: `start` asks it after.)
+        // `start` asks this too, but only after the folders were looked at.
         if bko_holt::sys::euid() != 0 {
-            return Err(Stop::new(
-                crate::exit::Exit::Refused,
-                "not_root",
-                "run it as root",
-            ));
+            return Err(Stop::new(Exit::Refused, "not_root", "run it as root"));
         }
         place_only(&mut crate::run::live::System::default(), switch, rep)
     }
@@ -89,7 +86,7 @@ pub fn on_this_machine(switch: bool, rep: &mut Report) -> Result<(), Stop> {
     {
         let _ = (switch, rep);
         Err(Stop::new(
-            crate::exit::Exit::Refused,
+            Exit::Refused,
             "not_linux",
             "BackOtter is installed on Linux only",
         ))

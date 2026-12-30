@@ -56,6 +56,7 @@ pub(crate) fn csum(sb: &[u8]) -> Option<u32> {
 /// at `offset`, when its `max_dev` runs past the 4 KiB read, and when its
 /// checksum doesn't match (the superblock is then left alone).
 pub fn set_logical_block_size(dev: &str, offset: u64, value: u32) -> Result<bool, String> {
+    // autorewritten
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -68,12 +69,10 @@ pub fn set_logical_block_size(dev: &str, offset: u64, value: u32) -> Result<bool
     if le32(&sb, 0) != MAGIC || le32(&sb, 4) != 1 {
         return Err(format!("{dev}: no md v1 superblock at byte {offset}"));
     }
-    let max_dev = le32(&sb, MAX_DEV);
-    let too_big = || format!("{dev}: max_dev {max_dev} is too big");
-    let Some(sum) = csum(&sb) else {
-        return Err(too_big());
+    let checksum = |sb: &[u8]| {
+        csum(sb).ok_or_else(|| format!("{dev}: max_dev {} is too big", le32(sb, MAX_DEV)))
     };
-    if sum != le32(&sb, CSUM) {
+    if checksum(&sb)? != le32(&sb, CSUM) {
         return Err(format!(
             "{dev}: the superblock's checksum doesn't match; left alone"
         ));
@@ -82,11 +81,9 @@ pub fn set_logical_block_size(dev: &str, offset: u64, value: u32) -> Result<bool
         return Ok(false);
     }
     sb[LBS..LBS + 4].copy_from_slice(&value.to_le_bytes());
-    // max_dev is unchanged, so the size check above still holds.
-    let Some(c) = csum(&sb) else {
-        return Err(too_big());
-    };
-    sb[CSUM..CSUM + 4].copy_from_slice(&c.to_le_bytes());
+    // max_dev is unchanged, so this can't fail where the check above didn't.
+    let sum = checksum(&sb)?;
+    sb[CSUM..CSUM + 4].copy_from_slice(&sum.to_le_bytes());
     f.seek(SeekFrom::Start(offset))
         .and_then(|_| f.write_all(&sb))
         .and_then(|()| f.sync_all())

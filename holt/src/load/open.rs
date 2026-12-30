@@ -411,15 +411,16 @@ impl Builder<'_> {
 }
 
 impl Builder<'_> {
-    /// ZFS: each leaf read back (its pool GUID too, where load gave the
-    /// pool the source's: `keep_guid`), then the pool imported by that GUID
-    /// (else by name) from these devices alone, without mounting (`-N`;
-    /// mount mounts), under --target, unless a pool of its name here is
-    /// imported already; its encryption roots' keys loaded (--key-file's,
-    /// or load's temporary key: boot points keylocation back at the
-    /// source's), its renamed pool's mountpoint as assemble set it, and its
-    /// zvols waited for.  `-f`: a pool a reboot left imported (never
-    /// exported) names the rescue system's earlier hostid.
+    /// ZFS, the steps in their order:
+    ///
+    /// - each leaf read back, its pool GUID too where load gave the pool the
+    ///   source's (illumos can't);
+    /// - the pool imported (`pool_import`), unless one of its name here is;
+    /// - its encryption roots' keys loaded (KEYS: --key-file's, or load's
+    ///   temporary key: boot points keylocation back at the source's);
+    /// - with MOUNTPOINT, a renamed pool's mountpoint as assemble set it;
+    /// - on Linux, its ZVOLS waited for, whose nodes udev links a moment
+    ///   after.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_pool(
         &mut self,
@@ -431,36 +432,46 @@ impl Builder<'_> {
         mountpoint: bool,
         zvols: &[String],
     ) {
+        // autorewritten
         let keep_guid = guid.is_some() && self.fam != Some(crate::other::Family::Illumos);
         for (src, dev) in leaves {
             self.open_check(src, dev, keep_guid);
         }
-        let (c, hostid) = self.pool_import(name, here, guid, leaves);
-        let c = c.why(format!(
-            "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
-            hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
-        ));
-        self.openers.push(c);
-        for (ds, key) in keys {
-            self.openers.push(zfs_load_key(ds, key));
-        }
+
+        let (import, hostid) = self.pool_import(name, here, guid, leaves);
+        let under_hostid = hostid.map_or_else(String::new, |h| {
+            format!(", {}", super::commands::hostid_words(h))
+        });
+        self.openers.push(import.why(format!(
+            "ZFS pool {name}: imported from its own disks, nothing made or mounted \
+             (unless {here} is imported already){under_hostid}"
+        )));
+
+        self.openers
+            .extend(keys.iter().map(|(ds, key)| zfs_load_key(ds, key)));
         if mountpoint {
             self.openers.push(
-                Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), here])
-                    .why(format!("{here} mounts where {name} does, as assemble set it")),
+                Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), here]).why(format!(
+                    "{here} mounts where {name} does, as assemble set it"
+                )),
             );
         }
-        let on_linux = self.fam.is_none_or(crate::other::Family::on_linux);
-        for zv in zvols.iter().filter(|_| on_linux) {
-            self.openers.push(zvol_wait(zv));
+        if self.fam.is_none_or(crate::other::Family::on_linux) {
+            self.openers.extend(zvols.iter().map(|zv| zvol_wait(zv)));
         }
     }
 
     /// The import of pool NAME (HERE on this system) from its LEAVES'
     /// devices alone, by its GUID where load gave the pool the source's
-    /// (else by name), without mounting, under --target, unless a pool
-    /// named HERE is imported already: a `sh -c`, under the source's hostid
-    /// where the dump has one (F6; that hostid given back), with no why.
+    /// (else by name), without mounting (`-N`: the mount stage mounts),
+    /// under --target, unless a pool named HERE is imported already.  `-f`:
+    /// a pool a reboot left imported (never exported) names the rescue
+    /// system's earlier hostid.
+    ///
+    /// A `sh -c` with no why, under the source's hostid where the dump has
+    /// one (F6; that hostid given back): the labels it writes from here on,
+    /// the export's too, carry the source's, as assemble made it.
+    ///
     /// The open stage's, and assemble's import again of a pool whose
     /// source's vdevs record a `devid` or `phys_path` (`pool_rescan`).
     pub(crate) fn pool_import(
@@ -470,61 +481,56 @@ impl Builder<'_> {
         guid: Option<&str>,
         leaves: &[(String, String)],
     ) -> (Cmd, Option<u64>) {
+        // autorewritten
+        use super::commands::{HOSTID_MAY_LACK, under_hostid};
         let illumos = self.fam == Some(crate::other::Family::Illumos);
-        let keep_guid = guid.is_some() && !illumos;
-        let mut a: Vec<String> = ["zpool", "import", "-f", "-N", "-o", "cachefile=none", "-R"]
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        a.push(self.opts.target.clone());
+        let mut import = vec!["zpool", "import", "-f", "-N", "-o", "cachefile=none"];
+        import.extend(["-R", &self.opts.target]);
         if illumos {
-            // illumos' -d takes a directory only.
-            a.extend(["-d".into(), "/dev/dsk".into()]);
+            // Its -d takes a directory only.
+            import.extend(["-d", "/dev/dsk"]);
         } else {
-            for (_, d) in leaves {
-                a.extend(["-d".into(), d.clone()]);
-            }
+            import.extend(leaves.iter().flat_map(|(_, dev)| ["-d", dev]));
         }
-        let id = match guid {
-            Some(g) if keep_guid => g.to_string(),
-            _ => name.to_string(),
-        };
+        // illumos' zpool can't set a GUID: the made pool has another.
+        let id = guid.filter(|_| !illumos).unwrap_or(name);
         if here == name {
-            a.push(id);
+            import.push(id);
         } else {
-            a.extend(["-t".into(), id, here.to_string()]);
+            import.extend(["-t", id, here]);
         }
-        let import = a.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-        let qh = shell_quote(here);
-        // Under the source's hostid, as assemble made it (F6): the labels
-        // it writes from here on, the export's too, carry the source's.
+
+        let import = quoted(&import);
+        let listed = format!(
+            "zpool list -H -o name {} >/dev/null 2>&1",
+            shell_quote(here)
+        );
         let hostid = self.source_hostid(name);
         let script = match hostid {
-            Some(h) => format!(
-                "zpool list -H -o name {qh} >/dev/null 2>&1 && exit 0; {}",
-                super::commands::under_hostid(h, &[], &import, &[])
-            ),
-            None => format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
+            Some(h) => format!("{listed} && exit 0; {}", under_hostid(h, &[], &import, &[])),
+            None => format!("{listed} || {import}"),
         };
-        let mut c = Cmd::new(&["sh", "-c", &script]);
+        let mut cmd = Cmd::new(&["sh", "-c", &script]);
         if hostid.is_some() {
-            c = c.warns().may_lack(super::commands::HOSTID_MAY_LACK);
+            cmd = cmd.warns().may_lack(HOSTID_MAY_LACK);
         }
-        (c, hostid)
+        (cmd, hostid)
     }
 }
 
 /// ZFS encryption root DS's key loaded from the file KEY (the one
 /// assemble made it with), unless it is loaded already.
 pub(crate) fn zfs_load_key(ds: &str, key: &str) -> Cmd {
-    let q = shell_quote(ds);
-    let loc = shell_quote(&format!("file://{key}"));
-    Cmd::new(&[
-        "sh",
-        "-c",
-        &format!("[ \"$(zfs get -H -o value keystatus {q})\" = available ] || zfs load-key -L {loc} {q}"),
-    ])
-    .why(format!("ZFS encryption root {ds}: its key, the one assemble made it with"))
+    // autorewritten
+    let root = shell_quote(ds);
+    let location = shell_quote(&format!("file://{key}"));
+    let script = format!(
+        "[ \"$(zfs get -H -o value keystatus {root})\" = available ] \
+         || zfs load-key -L {location} {root}"
+    );
+    Cmd::new(&["sh", "-c", &script]).why(format!(
+        "ZFS encryption root {ds}: its key, the one assemble made it with"
+    ))
 }
 
 impl Builder<'_> {

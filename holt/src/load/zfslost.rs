@@ -360,58 +360,71 @@ fn is_source(layout: &Layout, name: &str, beside: bool) -> bool {
 /// Whether volume NAME is the system's for swap, or for illumos' crash dumps
 /// (the dump has no word of dumpadm's: by its name, the installer's).
 fn for_system(layout: &Layout, name: &str) -> bool {
-    let is = |spec: &str| is_volume(spec, name);
-    let mut swaps = layout.arr(&["storage", "swaps"]).iter();
-    let mut fstab = layout.arr(&["storage", "fstab"]).iter();
+    // autorewritten
+    let is_it = |spec: &str| is_volume(spec, name);
+    let in_use = |e: &Value| e.get_str("file").is_some_and(is_it);
+    let in_fstab =
+        |e: &Value| e.get_str("type") == Some("swap") && e.get_str("spec").is_some_and(is_it);
+    // (The device, the one to check, the place, the type.)
+    let in_vfstab = |line: &str| {
+        let mut fields = line.split_whitespace();
+        fields.next().is_some_and(is_it) && fields.nth(2) == Some("swap")
+    };
     let vfstab = layout.str_at(&["storage", "vfstab"]).unwrap_or_default();
-    let mut vfstab = vfstab
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>());
-    let dump = name.split_once('/').is_some_and(|(_, x)| x == "dump");
-    swaps.any(|e| e.get_str("file").is_some_and(is))
-        || fstab.any(|e| e.get_str("type") == Some("swap") && e.get_str("spec").is_some_and(is))
-        || vfstab.any(|l| l.get(3) == Some(&"swap") && is(l[0]))
-        || dump && Family::of_layout(&layout.v) == Some(Family::Illumos)
+    let is_dump = name.split_once('/').is_some_and(|(_, x)| x == "dump");
+    layout.arr(&["storage", "swaps"]).iter().any(in_use)
+        || layout.arr(&["storage", "fstab"]).iter().any(in_fstab)
+        || vfstab.lines().any(in_vfstab)
+        || is_dump && Family::of_layout(&layout.v) == Some(Family::Illumos)
 }
 
 /// Whether SPEC is volume NAME's device: `FreeBSD`'s swap may be in GELI, with a key
 /// made anew at each boot.
 fn is_volume(spec: &str, name: &str) -> bool {
-    let of = spec.strip_prefix("/dev/zvol/").unwrap_or_default();
-    let of = of.strip_suffix(".eli").unwrap_or(of);
-    of == name || of.strip_prefix("dsk/") == Some(name)
+    let volume = spec.strip_prefix("/dev/zvol/").unwrap_or_default();
+    let volume = volume.strip_suffix(".eli").unwrap_or(volume);
+    // (illumos has its block devices in dsk/.)
+    volume == name || volume.strip_prefix("dsk/") == Some(name)
 }
 
 /// Whether SPEC is volume NAME's (D's) device, or the label or ID of the UFS on it.
 fn is_on_volume(d: &Value, spec: &str, name: &str) -> bool {
     let mut names = d.arr_at(&["ufs", "names"]).iter();
-    is_volume(spec, name) || names.any(|l| l.as_str() == Some(spec))
+    is_volume(spec, name) || names.any(|n| n.as_str() == Some(spec))
 }
 
 /// Whether the backup has all that is on volume NAME, or load makes it again
 /// (swap, and Ubuntu's rpool/keystore, whose LUKS container was open: its new key
 /// goes there, commands.rs `keystores`).  HIDDEN: the devices of which it hasn't all
 /// (`hidden`).  BESIDE: only a source of the backup counts, no mount (`By`).
-/// (`FreeBSD` and illumos have no device for it in the dump, only the mount, which
-/// may name the label or the ID of the UFS on it: the volume's `ufs.names`.)
 fn volume_read(layout: &Layout, name: &str, hidden: &BTreeSet<String>, beside: bool) -> bool {
-    let pool = name.split('/').next().unwrap_or_default();
-    let mut devs = zvols_of(layout, pool).into_iter();
-    let mut mounts = layout.arr(&["storage", "mounts"]).iter();
-    let lists = &["backup_sources", "mounts"][..if beside { 1 } else { 2 }];
-    let mut sets = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
-    let set = sets.find(|d| d.get_str("name") == Some(name));
-    let its = |x: &str| {
-        let on = set.map_or_else(|| is_volume(x, name), |d| is_on_volume(d, x, name));
-        on && !hidden.contains(x)
+    // autorewritten
+    let lists: &[&str] = if beside {
+        &["backup_sources"]
+    } else {
+        &["backup_sources", "mounts"]
     };
-    devs.any(|(dev, of)| of == name && all_read(layout, &dev, hidden, lists, 0))
-        || Family::of_layout(&layout.v).is_some()
-            && mounts.any(|m| m.get_str("source").is_some_and(its))
+    let devices = zvols_of(layout, pool_of(name)).into_iter();
+    let mut devices = devices.filter(|(_, volume)| volume == name);
+    devices.any(|(dev, _)| all_read(layout, &dev, hidden, lists, 0))
+        || Family::of_layout(&layout.v).is_some() && is_mounted(layout, name, hidden)
 }
 
-/// The same of what is on device DEV: that is in one of LISTS, so it was mounted (what
-/// of it is in no backup was left out on purpose), or in use as swap.
+/// Whether volume NAME was mounted, on `FreeBSD` or illumos, by a device not in HIDDEN.
+/// (They have no device for it in the dump, only the mount, which may name the label or
+/// the ID of the UFS on it: the volume's `ufs.names`.)
+fn is_mounted(layout: &Layout, name: &str, hidden: &BTreeSet<String>) -> bool {
+    let mut datasets = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
+    let volume = datasets.find(|d| d.get_str("name") == Some(name));
+    let volume = volume.unwrap_or(&Value::Null);
+    let mounts = layout.arr(&["storage", "mounts"]).iter();
+    let mut sources = mounts.filter_map(|m| m.get_str("source"));
+    sources.any(|x| is_on_volume(volume, x, name) && !hidden.contains(x))
+}
+
+/// Whether the backup has all that is on device DEV, or load makes it again: it is in one
+/// of LISTS, so it was mounted (what of it is in no backup was left out on purpose), or in
+/// use as swap; or that is so of each partition of it, and of each device made of it.
 fn all_read(
     layout: &Layout,
     dev: &str,
@@ -419,29 +432,27 @@ fn all_read(
     lists: &[&str],
     depth: usize,
 ) -> bool {
-    let Some(d) = layout
-        .device(dev)
-        .filter(|_| depth < 8 && !hidden.contains(dev))
-    else {
+    // autorewritten
+    let Some(d) = layout.device(dev) else {
         return false;
     };
-    let on = |k: &str| {
-        let mut all = layout.arr(&["storage", k]).iter();
-        all.any(|e| e.get_str("device") == Some(dev))
-    };
-    if d.str_at(&["content", "type"]) == Some("swap") || lists.iter().any(|k| on(k)) {
+    // (No real stack is that deep: a dump that has a device on itself ends here.)
+    if depth >= 8 || hidden.contains(dev) {
+        return false;
+    }
+    let storage = |key: &str| layout.arr(&["storage", key]).iter();
+    let is_listed = |key: &&str| storage(key).any(|e| e.get_str("device") == Some(dev));
+    if d.str_at(&["content", "type"]) == Some("swap") || lists.iter().any(is_listed) {
         return true;
     }
-    let parts = d.arr_at(&["partitions"]).iter().map(|p| p.get_str("name"));
-    let over = ["md_arrays", "dm_devices"].into_iter();
-    let over = over.flat_map(|k| layout.arr(&["storage", k]));
-    let over = over.filter_map(|x| x.get_str("name"));
-    let over = over.filter(|x| layout.slaves(x).iter().any(|s| s == dev));
-    let on: Vec<&str> = parts.flatten().chain(over).collect();
-    !on.is_empty()
-        && on
-            .iter()
-            .all(|x| all_read(layout, x, hidden, lists, depth + 1))
+    let parts = d.arr_at(&["partitions"]).iter();
+    let parts = parts.filter_map(|p| p.get_str("name"));
+    let made = storage("md_arrays").chain(storage("dm_devices"));
+    let made = made.filter_map(|x| x.get_str("name"));
+    let made = made.filter(|x| layout.slaves(x).iter().any(|s| s == dev));
+    let mut upper = parts.chain(made).peekable();
+    // (With nothing on it that the dump knows, it was read by nobody.)
+    upper.peek().is_some() && upper.all(|x| all_read(layout, x, hidden, lists, depth + 1))
 }
 
 /// Whether NAME, `--accept-empty`'s, is dataset SET, or what that is under.  Not a

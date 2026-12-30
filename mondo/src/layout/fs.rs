@@ -84,8 +84,9 @@ pub(super) fn format_of<'a>(facts: &'a Facts, row: &'a MountRow) -> &'a str {
         return &row.format;
     }
     let mounts = || facts.mounts.here().into_iter().flatten();
-    let own = mounts().find(|m| volumes::same(&m.source, &row.device));
-    own.or_else(|| mounts().find(|m| m.target == row.mount))
+    mounts()
+        .find(|m| volumes::same(&m.source, &row.device))
+        .or_else(|| mounts().find(|m| m.target == row.mount))
         .map_or(&row.format, |m| &m.fstype)
 }
 
@@ -110,12 +111,13 @@ impl Placed<'_> {
 
 /// Whether L names the device of ROW by what the records have of it.
 pub(super) fn names(l: &FstabLine, row: &MountRow) -> bool {
-    let tagged = |t: &str| {
-        let value = refs::tag(&l.spec, t);
-        value.is_some_and(|v| row.id.as_ref().is_some_and(|i| i.eq_ignore_ascii_case(&v)))
+    let has_id = |id: &String| {
+        ["UUID", "LABEL", "PARTUUID", "PARTLABEL"]
+            .into_iter()
+            .filter_map(|t| refs::tag(&l.spec, t))
+            .any(|value| value.eq_ignore_ascii_case(id))
     };
-    let tags = ["UUID", "LABEL", "PARTUUID", "PARTLABEL"];
-    volumes::same(&l.spec, &row.device) || tags.into_iter().any(tagged)
+    volumes::same(&l.spec, &row.device) || row.id.as_ref().is_some_and(has_id)
 }
 
 /// FACTS with each mount point in the mountlist its own device's.
@@ -125,43 +127,44 @@ pub(super) fn names(l: &FstabLine, row: &MountRow) -> bool {
 /// point of another.  Everything goes by these, which disks are needed too, so
 /// this comes before all else.
 pub(super) fn put_right(facts: &Facts) -> Cow<'_, Facts> {
+    // autorewritten
     let mut on: BTreeMap<_, Vec<&Mounted>> = BTreeMap::new();
     for m in facts.mounts.here().into_iter().flatten() {
         on.entry(volumes::one_name(&m.source)).or_default().push(m);
     }
-    let (mut right, mut firsts) = (Vec::new(), Vec::new());
-    for (i, row) in facts.mountlist.here().into_iter().flatten().enumerate() {
+    let right = |row: &MountRow| {
         if matches!(row.mount.as_str(), "lvm" | "raid" | "image") {
-            continue;
+            return None;
         }
         let on = on.get(&volumes::one_name(&row.device));
-        let on: &[&Mounted] = on.map_or(&[], |o| o);
+        let on = on.map_or(&[][..], |all| all);
         if format_of(facts, row) == btrfs::KIND {
-            if let Some(at) = first_place(facts, row, on) {
-                firsts.push((i, at));
-            }
-            continue;
+            // No other device's line, only another of its own: nothing to tell of.
+            let mount = first_place(facts, row, on)?;
+            return Some(MountRow {
+                mount,
+                ..row.clone()
+            });
         }
-        if let Some((at, kind)) = place(facts, row, on) {
-            // With the line of a swap Mindi has taken its type too.
-            let kind = Some(kind).filter(|_| row.format == "swap");
-            right.push((i, at.to_string(), kind.map(ToString::to_string)));
+        let (at, kind) = place(facts, row, on)?;
+        let mut new = row.clone();
+        new.listed = Some(std::mem::replace(&mut new.mount, at.into()));
+        // With the line of a swap Mindi has taken its type too.
+        if row.format == "swap" {
+            new.format = kind.into();
         }
-    }
-    if right.is_empty() && firsts.is_empty() {
+        Some(new)
+    };
+    // Each by the rows as they were: one that is right already says nothing of another.
+    let rows = facts.mountlist.here().into_iter().flatten().enumerate();
+    let changed: Vec<_> = rows.filter_map(|(i, r)| Some((i, right(r)?))).collect();
+    if changed.is_empty() {
         return Cow::Borrowed(facts);
     }
     let mut facts = facts.clone();
     if let Found::Here(rows) = &mut facts.mountlist {
-        for (i, at) in firsts {
-            rows[i].mount = at;
-        }
-        for (i, at, kind) in right {
-            let row = &mut rows[i];
-            row.listed = Some(std::mem::replace(&mut row.mount, at));
-            if let Some(kind) = kind {
-                row.format = kind;
-            }
+        for (i, row) in changed {
+            rows[i] = row;
         }
     }
     Cow::Owned(facts)
@@ -171,69 +174,67 @@ pub(super) fn put_right(facts: &Facts) -> Cow<'_, Facts> {
 /// ROW has another: Mindi writes that of the first line of fstab into each row.  It
 /// is `/` if that is one, else one that must come back.  ON is where `mount` has it.
 fn first_place(facts: &Facts, row: &MountRow, on: &[&Mounted]) -> Option<String> {
-    let rows = facts.mountlist.here().into_iter().flatten();
+    // autorewritten
     let own = volumes::one_name(&row.device);
+    let rows = facts.mountlist.here().into_iter().flatten();
     let rows: Vec<_> = rows
         .filter(|r| volumes::one_name(&r.device) == own)
         .collect();
-    let lines = facts.fstab.here().into_iter().flatten();
-    let lines = lines.filter(|l| l.file.starts_with('/'));
-    let lines = lines.filter(|l| refuse::type_agrees(&l.fstype, btrfs::KIND));
-    let hardware =
-        |l: &&FstabLine| refs::hardware(&l.spec) && on.iter().any(|m| m.target == l.file);
-    let lines: Vec<&FstabLine> = lines
-        .filter(|l| hardware(l) || rows.iter().any(|r| names(l, r)))
+    let fstab = || facts.fstab.here().into_iter().flatten();
+    // No record has the names of the hardware: there only the place tells.
+    let by_place = |l: &FstabLine| refs::hardware(&l.spec) && on.iter().any(|m| m.target == l.file);
+    let lines: Vec<&FstabLine> = fstab()
+        .filter(|l| l.file.starts_with('/') && refuse::type_agrees(&l.fstype, btrfs::KIND))
+        .filter(|l| by_place(l) || rows.iter().any(|r| names(l, r)))
         .collect();
+
     // One mounted by hand counts by its files, and not by what the system has there.
     let rank = |listed: bool, at: &str| {
-        let files = refuse::files_at(facts, at) > 0;
         let system = listed && refuse::system_dir(at);
-        (at == "/", files || system, listed, system, files)
+        (at == "/", system, refuse::files_at(facts, at) > 0)
     };
     let listed = lines.iter().map(|l| (true, l.file.as_str()));
     // Where fstab has something else, `load` mounts that.
-    let fstab = || facts.fstab.here().into_iter().flatten();
-    let free = |at: &str| !fstab().any(|l| l.file == at);
-    let mounted = on.iter().filter(|m| m.target == "/" || free(&m.target));
-    let mounted = mounted.map(|m| (false, m.target.as_str()));
-    let all = listed.chain(mounted).filter(|(_, at)| at.starts_with('/'));
-    // The first of those that are alike.
-    let mut best: Option<(bool, &str)> = None;
-    for new in all {
-        if best.is_none_or(|b| rank(new.0, new.1) > rank(b.0, b.1)) {
-            best = Some(new);
-        }
-    }
-    let (listed, best) = best.filter(|b| b.1 != row.mount)?;
-    let same = lines.iter().any(|l| l.file == row.mount);
-    let same = same && rank(true, &row.mount) == rank(listed, best);
-    (!same).then(|| best.into())
+    let free = |at: &str| at == "/" || !fstab().any(|l| l.file == at);
+    let by_hand = on.iter().map(|m| (false, m.target.as_str()));
+    let by_hand = by_hand.filter(|(_, at)| at.starts_with('/') && free(at));
+    // From the end, for the first of those that are alike: a listed one if there is one.
+    let all = listed.chain(by_hand).rev();
+    let (is_listed, best) = all.max_by_key(|(listed, at)| rank(*listed, at))?;
+
+    let as_good = || {
+        let same = lines.iter().any(|l| l.file == row.mount);
+        same && rank(true, &row.mount) == rank(is_listed, best)
+    };
+    (best != row.mount && !as_good()).then(|| best.into())
 }
 
 /// Where the file system of ROW was mounted, and its type there, if not where
 /// ROW says.  ON is where `mount` has the device.
 fn place<'a>(facts: &'a Facts, row: &MountRow, on: &[&'a Mounted]) -> Option<(&'a str, &'a str)> {
+    // autorewritten
     if on.iter().any(|m| m.target == row.mount) {
         return None;
     }
-    let lines = facts.fstab.here().into_iter().flatten();
-    let lines: Vec<&FstabLine> = lines.filter(|l| names(l, row)).collect();
-    if lines.iter().any(|l| l.file == row.mount) {
+    let lines = || facts.fstab.here().into_iter().flatten();
+    if lines().any(|l| l.file == row.mount && names(l, row)) {
         return None;
     }
-    let best = on.iter().rev().max_by_key(|m| {
+    // From the end, for the first of those that are alike.
+    let mounted = on.iter().rev().max_by_key(|m| {
         let files = refuse::files_at(facts, &m.target) > 0;
         (refuse::system_dir(&m.target), files)
     });
-    let line = lines.iter().find(|l| l.file.starts_with('/'));
-    match (best, line) {
-        (Some(m), _) => Some((&m.target, &m.fstype)),
-        (None, l) => l.map(|l| (l.file.as_str(), l.fstype.as_str())),
+    if let Some(m) = mounted {
+        return Some((&m.target, &m.fstype));
     }
+    let line = lines().find(|l| l.file.starts_with('/') && names(l, row))?;
+    Some((&line.file, &line.fstype))
 }
 
 /// The rows to make file systems by, one for each device, in their order.
 fn rows<'a>(work: &Work<'a>) -> Result<Vec<(String, Placed<'a>)>, Refusal> {
+    // autorewritten
     let facts = work.facts;
     let mut on: BTreeMap<String, Vec<&Mounted>> = BTreeMap::new();
     for m in facts.mounts.here().into_iter().flatten() {
@@ -242,43 +243,49 @@ fn rows<'a>(work: &Work<'a>) -> Result<Vec<(String, Placed<'a>)>, Refusal> {
         }
     }
     let mut out: Vec<(String, Placed<'a>)> = Vec::new();
+    // Where in OUT each device is.
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
-    for row in refuse::mountlist(facts)? {
-        if row.mount == "lvm" {
-            continue;
-        }
+    let all = refuse::mountlist(facts)?.iter();
+    for row in all.filter(|r| r.mount != "lvm") {
         let Some(name) = work.device(&row.device) else {
             missing(work, row)?;
             continue;
         };
-        let member = work.contents.get(&name);
-        let extended = work
-            .part(&name)
-            .is_some_and(|(i, j)| !work.disks[i].gpt && work.disks[i].parts[j].extended());
-        let other = if extended {
-            Some(("an extended partition", "its type"))
-        } else if facts.fstab.here().is_some() && member.is_some() {
-            Some(("LVM2_member", "the volume group"))
-        } else {
-            None
-        };
-        if let Some(other) = other {
+        if let Some(other) = no_file_system(work, &name) {
             let what = format!("what is on {name}");
             return Err(disagree(&what, (&row.format, MOUNTLIST), other, None));
         }
-        let on = on.get(&name).cloned().unwrap_or_default();
-        let kind = format_of(facts, row);
-        let new = Placed { row, kind, on };
-        match at.get(&name) {
-            None => {
-                at.insert(name.clone(), out.len());
-                out.push((name, new));
+        let new = Placed {
+            row,
+            kind: format_of(facts, row),
+            on: on.get(&name).cloned().unwrap_or_default(),
+        };
+        if let Some(&i) = at.get(&name) {
+            let old = &mut out[i].1;
+            if new.rank(facts) > old.rank(facts) {
+                *old = new;
             }
-            Some(&i) if new.rank(facts) > out[i].1.rank(facts) => out[i].1 = new,
-            Some(_) => {}
+        } else {
+            at.insert(name.clone(), out.len());
+            out.push((name, new));
         }
     }
     Ok(out)
+}
+
+/// What the device NAME is, and by which record, if no file system can be on it.
+fn no_file_system(work: &Work<'_>, name: &str) -> Option<(&'static str, &'static str)> {
+    // autorewritten
+    let extended = work.part(name).is_some_and(|(i, j)| {
+        let disk = &work.disks[i];
+        !disk.gpt && disk.parts[j].extended()
+    });
+    if extended {
+        return Some(("an extended partition", "its type"));
+    }
+    // Only the PVs have a content yet.
+    let member = work.facts.fstab.here().is_some() && work.contents.contains_key(name);
+    member.then_some(("LVM2_member", "the volume group"))
 }
 
 /// The contents of all devices, and what stays empty.
@@ -427,9 +434,6 @@ fn least(kind: &str) -> Option<u64> {
     }
 }
 
-/// mke2fs makes one with fewer blocks only at times.
-const EXT_BLOCKS: u64 = 128;
-
 pub(super) fn small(called: &str, kind: &str, device: u64, least: u64) -> Refusal {
     Refusal::new(
         "fs_small",
@@ -468,6 +472,12 @@ fn longest(kind: &str) -> usize {
         "nilfs2" => 80,
         _ => 16,
     }
+}
+
+/// What mkfs.fat takes for a label, whatever the locale.
+fn fat_label(l: &str) -> bool {
+    let ok = |b: u8| (b' '..=b'~').contains(&b) && !b"*?.,;:/\\|+=<>[]\"".contains(&b);
+    !l.starts_with(' ') && l.bytes().all(ok)
 }
 
 /// UUID and label of ROW's file system, from the mountlist and fstab.
@@ -885,12 +895,6 @@ fn larger_than_blocks(work: &mut Work<'_>) {
     }
 }
 
-/// What mkfs.fat takes for a label, whatever the locale.
-fn fat_label(l: &str) -> bool {
-    let ok = |b: u8| (b' '..=b'~').contains(&b) && !b"*?.,;:/\\|+=<>[]\"".contains(&b);
-    !l.starts_with(' ') && l.bytes().all(ok)
-}
-
 /// Whether V is a kernel's version: a number, a dot, a number.
 pub(super) fn is_kernel(v: &str) -> bool {
     kernel_version(v).is_some()
@@ -904,6 +908,9 @@ pub(super) fn oldest(facts: &Facts) -> Option<(u32, u32)> {
         .filter_map(|v| kernel_version(v))
         .min()
 }
+
+/// mke2fs makes one with fewer blocks only at times.
+const EXT_BLOCKS: u64 = 128;
 
 /// What `mke2fs.conf` says for a file system of KIND and BYTES.
 struct Defaults {

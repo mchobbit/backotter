@@ -105,16 +105,16 @@ pub const LAYOUT_MAX: u64 = 1 << 30;
 /// The report's timestamp: now, or `SOURCE_DATE_EPOCH` when set (for
 /// reproducible output).
 pub fn timestamp() -> String {
-    let secs = std::env::var("SOURCE_DATE_EPOCH")
+    // autorewritten
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let fixed = std::env::var("SOURCE_DATE_EPOCH")
         .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        });
-    report::rfc3339(secs)
+        .and_then(|s| s.trim().parse().ok());
+    report::rfc3339(fixed.unwrap_or_else(now))
 }
 
 /// `bko-holt dump`: the report for `sys`, after checking it's a supported system.
@@ -156,21 +156,20 @@ pub fn choose_disks(
     only: &[String],
     exclude: &[String],
 ) -> Result<DiskChoice, (u8, String)> {
+    // autorewritten
     if only.is_empty() && exclude.is_empty() {
         return Ok(DiskChoice::default());
     }
-    let r = match other::Family::current() {
+    let chosen = match other::Family::current() {
+        None => report::choose_disks(sys, only, exclude),
         Some(other::Family::FreeBsd) => other::freebsd::choose_disks(sys, only, exclude),
         Some(_) => {
-            return Err((
-                3,
-                "--only-disk and --exclude-disk work on Linux and FreeBSD only".to_string(),
-            ));
+            let why = "--only-disk and --exclude-disk work on Linux and FreeBSD only";
+            return Err((3, why.to_string()));
         }
-        None => report::choose_disks(sys, only, exclude),
     };
-    r.map(|(only, exclude)| DiskChoice { only, exclude })
-        .map_err(|e| (2, e))
+    let (only, exclude) = chosen.map_err(|why| (2, why))?;
+    Ok(DiskChoice { only, exclude })
 }
 
 /// `bko-holt dump` of DISKS (`choose_disks`), with --keep-luks-header and
@@ -187,6 +186,7 @@ pub fn dump_with(
     disks: &DiskChoice,
     luks: &luksheader::Options,
 ) -> Result<json::Value, String> {
+    // autorewritten
     let only = disks.only.as_slice();
     if let Some(fam) = other::Family::current() {
         if !only.is_empty() && fam != other::Family::FreeBsd {
@@ -202,16 +202,15 @@ pub fn dump_with(
     let os = easyos::live_os(sys)
         .or_else(|| puppy::live_os(sys))
         .or_else(|| osrel::read(sys));
+    let id = os.as_ref().and_then(|o| o.get("ID"));
     // Tiny Hat 1.0.6 and older have no os-release of their own (the
     // squashfs's usr/lib/os-release is archlinux32's, ID=arch32; a 64-bit
     // one could say arch): refused by their markers, never taken for Arch
     // (docs/design/tinyhat.md, decision 4).
-    if os.as_ref().and_then(|o| o.get("ID")) != Some(tinyhat::OS_ID)
-        && tinyhat::looks_like_tinyhat(sys)
-    {
+    if id != Some(tinyhat::OS_ID) && tinyhat::looks_like_tinyhat(sys) {
         return Err(format!(
             "this is Tiny Hat without an os-release of its own (ID={}): Tiny Hat 1.0.6 and older are refused; bko-holt dump supports Tiny Hat 1 from 1.0.7 (docs/design/tinyhat.md)",
-            os.as_ref().and_then(|o| o.get("ID")).unwrap_or("")
+            id.unwrap_or("")
         ));
     }
     // bootc's composefs backend (crate::ostree): refused by its own signs,

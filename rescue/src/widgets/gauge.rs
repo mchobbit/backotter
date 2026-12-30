@@ -1,24 +1,26 @@
-//! The gauge: a bar of reverse-video cells in brackets with the
-//! percentage in figures beside it, so it needs no block glyphs and no
-//! colour; under it a line of text and the time since it started.  With
-//! no percentage there is no bar, only the line and the timer.
+//! The gauge: a bar with its percentage in figures, and under it a line
+//! of text with the time since the start at its right.  The bar is
+//! reverse-video spaces in brackets, so it needs no block glyphs and no
+//! colour.  With no percentage there is no bar, and its row isn't drawn.
 
 use crate::screen::{Canvas, DIALOG};
 use crate::text::Clean;
 
 use super::{TEXT_COL, TEXT_W};
 
-/// Cells in the bar: 40, as RT5's sample, so a 5 % step is 2 cells and
-/// stays under the 40-byte budget in every profile (62 cells, as wide as
-/// the mock's, took 40 bytes with one SGR parameter each).
+/// Cells in the bar.  No wider: at 40 a step of 5 % is two cells and
+/// takes under 40 bytes in every profile (rescue-tui.md, "Byte budget");
+/// at 62, the mock's width, it took 40.
 pub const BAR: u16 = 40;
 
 pub struct Gauge {
+    /// None while nobody knows how much there is to do.
     pub pct: Option<u8>,
     pub line: Clean,
     pub elapsed_s: u64,
 }
 
+/// At 0 %, not without a bar.
 impl Default for Gauge {
     fn default() -> Self {
         Gauge::new()
@@ -27,38 +29,43 @@ impl Default for Gauge {
 
 /// `m:ss`, or `h:mm:ss` from an hour.
 pub fn clock(s: u64) -> String {
-    if s >= 3600 {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    let (hours, minutes, seconds) = (s / 3600, s / 60 % 60, s % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
-        format!("{}:{:02}", s / 60, s % 60)
+        format!("{minutes}:{seconds:02}")
     }
 }
 
 impl Gauge {
+    /// An empty bar, no text, 0:00.
     pub fn new() -> Gauge {
         Gauge { pct: Some(0), line: Clean::default(), elapsed_s: 0 }
     }
 
+    /// The time is left alone: it runs on between two reports.
     pub fn set(&mut self, pct: Option<u8>, line: Clean) {
         self.pct = pct.map(|p| p.min(100));
         self.line = line;
     }
 
-    /// Two rows from `row`: the bar, then the line and the timer.
+    /// Two rows from `row`: the bar, then the line and the time.
     pub fn draw(&self, c: &mut Canvas, row: u16) {
-        let o = Clean::ours;
-        if let Some(p) = self.pct {
-            let filled = (u32::from(BAR) * u32::from(p) / 100) as u16;
-            c.text(row, TEXT_COL, &o("["), DIALOG);
-            c.fill(row, TEXT_COL + 1, 1, filled, DIALOG.reverse());
-            c.fill(row, TEXT_COL + 1 + filled, 1, BAR - filled, DIALOG);
-            c.text(row, TEXT_COL + 1 + BAR, &o("]"), DIALOG);
-            c.text(row, TEXT_COL + 2 + BAR, &o(&format!("{:4} %", p)), DIALOG);
+        // autorewritten
+        if let Some(pct) = self.pct {
+            let bar = TEXT_COL + 1;
+            // Rounded down: the bar is full at 100 % only.
+            let filled = BAR * u16::from(pct) / 100;
+            c.text(row, TEXT_COL, &Clean::ours("["), DIALOG);
+            c.fill(row, bar, 1, filled, DIALOG.reverse());
+            c.fill(row, bar + filled, 1, BAR - filled, DIALOG);
+            c.text(row, bar + BAR, &Clean::ours(&format!("]{pct:4} %")), DIALOG);
         }
-        let t = o(&clock(self.elapsed_s));
-        let tw = t.width() as u16;
-        c.text_in(row + 1, TEXT_COL, TEXT_W - tw - 1, &self.line, DIALOG);
-        c.text(row + 1, TEXT_COL + TEXT_W - tw, &t, DIALOG);
+        // The time ends where text does; the line is cut a cell before it.
+        let time = Clean::ours(&clock(self.elapsed_s));
+        let room = TEXT_W - time.width() as u16;
+        c.text_in(row + 1, TEXT_COL, room - 1, &self.line, DIALOG);
+        c.text(row + 1, TEXT_COL + room, &time, DIALOG);
     }
 }
 

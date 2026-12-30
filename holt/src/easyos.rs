@@ -785,7 +785,6 @@ struct Collected {
     distro: Value,
     os: Option<OsRelease>,
     arch: Option<String>,
-    read: bool,
 }
 
 /// Nothing read.
@@ -797,7 +796,6 @@ impl Default for Collected {
             distro: Value::Null,
             os: None,
             arch: None,
-            read: false,
         }
     }
 }
@@ -827,7 +825,6 @@ fn collect(sys: &Sys, base: &str, dir: &str, m: &Seen, said: &mut Said) -> Colle
         distro: distro_json(&specs, &source),
         os: Some(os_release(&specs)),
         arch: Some("x86_64".into()),
-        read: true,
     }
 }
 
@@ -1273,6 +1270,8 @@ fn esp_source(p: &Value) -> BackupSource {
     }
 }
 
+// ---- the dump --------------------------------------------------------------
+
 /// boot.easyos and what goes with it in the rest of the dump.
 pub struct Dump {
     pub json: Value,
@@ -1280,193 +1279,205 @@ pub struct Dump {
     pub sources: Vec<BackupSource>,
     /// The tree's devices (kernel names).
     pub devices: Vec<String>,
-    /// os-release made from DISTRO_SPECS, and the architecture.
+    /// os-release made from `DISTRO_SPECS`, and the architecture.
     pub os: Option<OsRelease>,
     pub arch: Option<String>,
     pub refusals: Vec<String>,
 }
 
-fn finish(
-    o: Obj,
-    said: &Said,
-    sources: Vec<BackupSource>,
-    devices: Vec<String>,
-    os: Option<OsRelease>,
-    arch: Option<String>,
-) -> Dump {
-    let refusals: Vec<String> = said.refusals.iter().map(|(_, m)| m.clone()).collect();
+/// The dump of boot.easyos O, with SAID at its end; nothing in the rest.
+fn finish(o: Obj, said: &Said) -> Dump {
+    // autorewritten
+    let codes = |list: &[(&'static str, String)]| list.iter().map(|(c, _)| *c).collect::<Vec<_>>();
+    let refusals: Vec<String> = said.refusals.iter().map(|(_, msg)| msg.clone()).collect();
     let json = o
         .set("refusals", refusals.clone())
-        .set(
-            "refusal_codes",
-            said.refusals.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
-        )
-        .set(
-            "warning_codes",
-            said.warnings.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
-        )
+        .set("refusal_codes", codes(&said.refusals))
+        .set("warning_codes", codes(&said.warnings))
         .build();
     Dump {
         json,
-        sources,
-        devices,
-        os,
-        arch,
+        sources: Vec::new(),
+        devices: Vec::new(),
+        os: None,
+        arch: None,
         refusals,
     }
 }
 
-fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
-    let Some(f) = f else {
-        if said.refusals.is_empty() {
-            said.refuse(code::NOT_EASYOS, "EasyOS: no working partition was found");
-        }
-        return finish(
-            Obj::new().set("live", m.live),
-            &said,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-        );
-    };
-    let disk_name = name(&f.disk);
-    let esp = f
-        .esp
-        .as_ref()
-        .map_or(Value::Null, |p| esp_json(sys, &node(&f.disk), p));
-    let yes = |v: &Value, k: &str| v.get(k).is_some_and(|x| !x.is_null());
-    if f.esp.is_some() {
-        if esp.get("read") != Some(&Value::Bool(true)) {
-            said.refuse(
-                code::FAT,
-                format!(
-                    "EasyOS: the FAT {} couldn't be read, so what boots this install isn't known",
-                    f.esp.as_ref().map(name).unwrap_or_default()
-                ),
-            );
-        } else if !yes(&esp, "limine_conf") || !yes(&esp, "bootx64") {
-            said.refuse(code::FAT, format!("EasyOS: the FAT {} has no {LIMINE_CONF} or no {BOOTX64}: not the Limine the EasyOS image boots by", f.esp.as_ref().map(name).unwrap_or_default()));
-        }
-    }
-    let dir = m.wkg.dir.clone().unwrap_or_default();
-    if !crate::puppy::safe_rel(&dir) {
+/// A dump refused, for what SAID has, with nothing read of the working partition.
+fn refused(live: bool, said: &Said) -> Dump {
+    finish(Obj::new().set("live", live), said)
+}
+
+/// The dump of the partitions F, with what SAID has of them already.
+fn build(sys: &Sys, f: &Found, mut said: Said, m: &Seen) -> Dump {
+    // autorewritten
+    let esp = f.esp.as_ref().map(|p| {
+        let esp = esp_json(sys, &node(&f.disk), p);
+        check_fat(&esp, &name(p), &mut said);
+        esp
+    });
+    let wkg_name = name(&f.wkg);
+    let dir = m.wkg.dir.as_deref().unwrap_or_default();
+    if !crate::puppy::safe_rel(dir) {
         // Refused before anything is read under it.
         said.refuse(
             code::NOT_EASYOS,
             format!("EasyOS: wkg_dir {dir:?} has characters load doesn't put in a glob or a path"),
         );
-        return finish(
-            Obj::new().set("live", m.live),
-            &said,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-        );
+        return refused(m.live, &said);
     }
     let Some(at) = wkg_at(&f.wkg) else {
         said.refuse(
             code::LAYOUT,
             format!(
-                "EasyOS: the working partition's name {:?} isn't one load puts in a path",
-                name(&f.wkg)
+                "EasyOS: the working partition's name {wkg_name:?} isn't one load puts in a path"
             ),
         );
-        return finish(
-            Obj::new().set("live", m.live),
-            &said,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-        );
+        return refused(m.live, &said);
     };
-    let there = mounted_at(&f.wkg).iter().any(|x| *x == at);
-    let mut log = Vec::new();
-    let collected = if m.live && !there {
-        // Refused, and not read: live, a mount of dump's own would be of a
-        // device the running system may be writing, and under RUN_DIR,
-        // which on EasyOS is a directory of the session (no tmpfs).
-        said.refuse(code::WKG_NOT_MOUNTED, format!("EasyOS: {} isn't mounted at {at}, where EasyOS's initrd mounts the working partition: not a running EasyOS as this module knows it", name(&f.wkg)));
-        Collected::default()
-    } else {
-        with_read(
-            sys,
-            &f.wkg,
-            if m.live { &at } else { "" },
-            "wkg",
-            &mut log,
-            |b| match b {
-                Some(base) if crate::puppy::is_installed_root(sys, base) => {
-                    said.refuse(code::INSTALLED_ROOT, format!("EasyOS: {} holds an EasyOS working directory but is itself another system's installed root (/etc/fstab and an os-release): bko-holt backs up that installed system, not EasyOS run from files on it", name(&f.wkg)));
-                    Collected::default()
-                }
-                Some(base) => collect(sys, base, &dir, m, &mut said),
-                None => Collected::default(),
-            },
-        )
-    };
-    for r in log {
-        said.refuse(code::FS_LOG, r);
-    }
-    let said_why = said.refusals.iter().any(|(c, _)| {
-        matches!(
-            *c,
-            code::FS_LOG | code::WKG_NOT_MOUNTED | code::INSTALLED_ROOT
-        )
-    });
-    if !collected.read && !said_why {
-        said.refuse(code::WKG_UNREAD, format!("EasyOS: {} couldn't be read (not mounted at {at}, and a read-only mount failed or dump isn't root)", name(&f.wkg)));
-    }
-    // What names the working partition's UUID: Limine's cmdline.
-    let uuid = fs_uuid(&f.wkg);
-    let other: Vec<String> = esp
-        .get("limine_wkg_uuids")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|u| *u != uuid)
-        .map(str::to_string)
-        .collect();
-    if !other.is_empty() {
-        said.warn(sys, code::UUID_MISMATCH, format!("EasyOS: limine.conf names wkg_uuid={} where the working partition is {uuid}: restored as it is, it finds nothing there", other.join(", ")));
-    }
-    let sources = sources_of(&f, &at, m.live);
-    let devices: Vec<String> = sources.iter().filter_map(|x| x.device.clone()).collect();
+    let collected = collect_at(sys, &f.wkg, &at, dir, m, &mut said);
+    check_limine_uuids(sys, esp.as_ref(), &fs_uuid(&f.wkg), &mut said);
     let mut partitions = Vec::new();
     if let Some(p) = &f.esp {
         partitions.push(part_json("esp", &f.disk, p, ESP_AT));
     }
     partitions.push(part_json("wkg", &f.disk, &f.wkg, &at));
-    let ps = m.pupstate.as_ref().map(|p| {
-        Obj::new()
-            .set("wkg_uuid", p.wkg_uuid.clone())
-            .set("wkg_dev", p.wkg_dev.clone())
-            .set("wkg_fs", p.wkg_fs.clone())
-            .set("wkg_dir", p.wkg_dir.clone())
-            .set("eosmode", p.eosmode)
-            .set("eos_top_level_zram", p.top_level_zram.clone())
-            .set("boot_lock", p.boot_lock.clone())
-            .build()
-    });
-    let areas = crate::tinyhat::boot_areas_of(sys, &f.disk);
-    let o = Obj::new()
+    let (areas, areas_error) = match crate::tinyhat::boot_areas_of(sys, &f.disk) {
+        Ok(areas) => (Some(areas), None),
+        Err(why) => (None, Some(why)),
+    };
+    let json = Obj::new()
         .set("live", m.live)
-        .set("disk", disk_name.as_str())
+        .set("disk", name(&f.disk))
         .set("wkg_uuid", m.wkg.uuid.clone())
-        .set("wkg_dir", dir.as_str())
+        .set("wkg_dir", dir)
         .set("wkg_at", at.as_str())
         .set("partitions", partitions)
-        .set("pupstate", ps)
+        .set("pupstate", m.pupstate.as_ref().map(pupstate_json))
         .set("distro", collected.distro)
         .set("wkg", collected.wkg)
         .set("session", collected.session)
         .set("esp", esp)
-        .set("boot_areas", areas.as_ref().ok().cloned())
-        .set_some("boot_areas_error", areas.err());
-    finish(o, &said, sources, devices, collected.os, collected.arch)
+        .set("boot_areas", areas)
+        .set_some("boot_areas_error", areas_error);
+    let sources = sources_of(f, &at, m.live);
+    Dump {
+        devices: sources.iter().filter_map(|x| x.device.clone()).collect(),
+        sources,
+        os: collected.os,
+        arch: collected.arch,
+        ..finish(json, &said)
+    }
+}
+
+/// Refuses the FAT KNAME that couldn't be read, or hasn't what Limine boots
+/// by, as ESP (`esp_json`) says.
+fn check_fat(esp: &Value, kname: &str, said: &mut Said) {
+    // autorewritten
+    let has = |key: &str| esp.get(key).is_some_and(|file| !file.is_null());
+    if esp.get_bool("read") != Some(true) {
+        said.refuse(
+            code::FAT,
+            format!(
+                "EasyOS: the FAT {kname} couldn't be read, so what boots this install isn't known"
+            ),
+        );
+    } else if !has("limine_conf") || !has("bootx64") {
+        said.refuse(
+            code::FAT,
+            format!(
+                "EasyOS: the FAT {kname} has no {LIMINE_CONF} or no {BOOTX64}: not the Limine the \
+                 EasyOS image boots by"
+            ),
+        );
+    }
+}
+
+/// Warns when Limine's command lines (ESP's, `esp_json`) name another UUID
+/// than the working partition's, UUID.
+fn check_limine_uuids(sys: &Sys, esp: Option<&Value>, uuid: &str, said: &mut Said) {
+    // autorewritten
+    let named = esp.map_or(&[][..], |esp| esp.arr_at(&["limine_wkg_uuids"]));
+    let named = named.iter().filter_map(Value::as_str);
+    let other: Vec<&str> = named.filter(|u| *u != uuid).collect();
+    if !other.is_empty() {
+        said.warn(
+            sys,
+            code::UUID_MISMATCH,
+            format!(
+                "EasyOS: limine.conf names wkg_uuid={} where the working partition is {uuid}: \
+                 restored as it is, it finds nothing there",
+                other.join(", ")
+            ),
+        );
+    }
+}
+
+/// Reads the directory DIR of the working partition WKG, whose place is AT;
+/// refused where it can't be.
+fn collect_at(sys: &Sys, wkg: &Value, at: &str, dir: &str, m: &Seen, said: &mut Said) -> Collected {
+    // autorewritten
+    if m.live && !mounted_at(wkg).iter().any(|x| x == at) {
+        // Refused, and not read: live, a mount of dump's own would be of a
+        // device the running system may be writing, and under RUN_DIR,
+        // which on EasyOS is a directory of the session (no tmpfs).
+        said.refuse(
+            code::WKG_NOT_MOUNTED,
+            format!(
+                "EasyOS: {} isn't mounted at {at}, where EasyOS's initrd mounts the working \
+                 partition: not a running EasyOS as this module knows it",
+                name(wkg)
+            ),
+        );
+        return Collected::default();
+    }
+    let mut log = Vec::new();
+    let place = if m.live { at } else { "" };
+    let collected = with_read(sys, wkg, place, "wkg", &mut log, |base| {
+        let base = base?;
+        if crate::puppy::is_installed_root(sys, base) {
+            said.refuse(
+                code::INSTALLED_ROOT,
+                format!(
+                    "EasyOS: {} holds an EasyOS working directory but is itself another system's \
+                     installed root (/etc/fstab and an os-release): bko-holt backs up that \
+                     installed system, not EasyOS run from files on it",
+                    name(wkg)
+                ),
+            );
+            return Some(Collected::default());
+        }
+        Some(collect(sys, base, dir, m, said))
+    });
+    if collected.is_none() && log.is_empty() {
+        said.refuse(
+            code::WKG_UNREAD,
+            format!(
+                "EasyOS: {} couldn't be read (not mounted at {at}, and a read-only mount failed or \
+                 dump isn't root)",
+                name(wkg)
+            ),
+        );
+    }
+    for why in log {
+        said.refuse(code::FS_LOG, why);
+    }
+    collected.unwrap_or_default()
+}
+
+fn pupstate_json(p: &Pupstate) -> Value {
+    // autorewritten
+    Obj::new()
+        .set("wkg_uuid", p.wkg_uuid.clone())
+        .set("wkg_dev", p.wkg_dev.clone())
+        .set("wkg_fs", p.wkg_fs.clone())
+        .set("wkg_dir", p.wkg_dir.clone())
+        .set("eosmode", p.eosmode)
+        .set("eos_top_level_zram", p.top_level_zram.clone())
+        .set("boot_lock", p.boot_lock.clone())
+        .build()
 }
 
 /// The live input from the report.
@@ -1478,206 +1489,246 @@ pub struct LiveInput<'a> {
     pub own: &'a crate::covered::OwnPlaces<'a>,
 }
 
-/// The overlay mounted at `/`'s upper directory, from its options.
-fn root_upper(mounts: &[Mount]) -> Option<String> {
-    let m = mounts
-        .iter()
-        .rev()
-        .find(|m| m.target == "/" && m.fstype == "overlay")?;
-    m.super_options
-        .split(',')
-        .find_map(|o| o.strip_prefix("upperdir="))
-        .map(str::to_string)
-}
-
-/// boot.easyos of a running EasyOS (`is_easyos`), None for any other
+/// boot.easyos of a running `EasyOS` (`is_easyos`), None for any other
 /// system.
 pub fn live(sys: &Sys, i: &LiveInput<'_>) -> Option<Dump> {
+    // autorewritten
     let specs = parse_specs(&sys.read(DISTRO_SPECS)?);
     if !specs.is_easyos() {
         return None;
     }
     let mut said = Said::default();
-    let cmd = parse_cmdline(&sys.read(CMDLINE).unwrap_or_default());
-    let ps = sys
-        .read(PUPSTATE)
-        .map(|t| parse_pupstate(&t))
-        .unwrap_or_default();
-    if ps.boot_lock.is_some() {
-        said.refuse(code::LOCKDOWN, format!("EasyOS: this boot runs in lockdown (PUPSTATE's BOOT_LOCK={}): the working partition is unmounted and everything is in RAM, so nothing of the running system is on the disk", ps.boot_lock.as_deref().unwrap_or("")));
+    let cmdline = parse_cmdline(&sys.read(CMDLINE).unwrap_or_default());
+    let pupstate = parse_pupstate(&sys.read(PUPSTATE).unwrap_or_default());
+    if let Some(lock) = &pupstate.boot_lock {
+        said.refuse(
+            code::LOCKDOWN,
+            format!(
+                "EasyOS: this boot runs in lockdown (PUPSTATE's BOOT_LOCK={lock}): the working \
+                 partition is unmounted and everything is in RAM, so nothing of the running \
+                 system is on the disk"
+            ),
+        );
     }
-    let uuid = cmd.uuid.clone();
     let wkg = Wkg {
-        uuid: uuid.clone(),
-        dir: cmd.dir.clone().or_else(|| ps.wkg_dir.clone()),
+        uuid: cmdline.uuid,
+        dir: cmdline.dir.or_else(|| pupstate.wkg_dir.clone()),
     };
-    let found = match &uuid {
-        Some(u) => find(i.disks, u, &mut said),
-        None => {
-            said.refuse(code::CMDLINE, format!("EasyOS: the kernel's command line has no wkg_uuid= (or an empty one; Limine's limine.conf of the EasyOS image names the working partition by its UUID): bko-holt reads EasyOS booted from its image's working partition only"));
-            None
-        }
-    };
-    if let (Some(f), Some(dev)) = (&found, ps.wkg_dev.as_deref()) {
-        if name(&f.wkg) != dev {
-            said.warn(
-                sys,
-                code::WKG_DEV,
-                format!(
-                    "EasyOS: PUPSTATE's WKG_DEV is {dev}, but the partition with wkg_uuid= is {}",
-                    name(&f.wkg)
-                ),
-            );
-        }
-    }
-    // Another disk over one of the two: refused before it is read there.
+    let found = find_live(sys, i.disks, &wkg, &pupstate, &mut said);
     if let Some((f, at)) = found.as_ref().and_then(|f| Some((f, wkg_at(&f.wkg)?))) {
+        // Another disk over one of the two: refused before it is read there.
         let sources = sources_of(f, &at, true);
         let hidden = i.own.refusals("EasyOS", &sources);
         if !hidden.is_empty() {
-            for r in hidden {
-                said.refuse(code::COVERED, r);
+            for why in hidden {
+                said.refuse(code::COVERED, why);
             }
-            let o = Obj::new().set("live", true);
-            return Some(finish(o, &said, sources, Vec::new(), None, None));
+            return Some(Dump {
+                sources,
+                ..refused(true, &said)
+            });
         }
+        let dir = join(&at, wkg.dir.as_deref().unwrap_or_default());
+        check_root_upper(i.mounts, &join(&dir, UPPER), &mut said);
     }
-    // The overlay's upper must be the session on the working partition:
-    // in zram mode it is zram's, the session a lower layer.
-    if let Some(f) = &found {
-        if let Some(at) = wkg_at(&f.wkg) {
-            let want = join(&join(&at, wkg.dir.as_deref().unwrap_or("")), UPPER);
-            match root_upper(i.mounts) {
-                Some(u) if u.trim_end_matches('/') == want => {}
-                Some(u) => said.refuse(code::SESSION, format!("EasyOS: the overlay at / has its upper at {u}, not {want}: the session isn't written straight to the disk (zram mode, or a layout bko-holt doesn't know), so the disk isn't the running system")),
-                None => said.refuse(code::SESSION, "EasyOS: / isn't an overlay with an upper layer: not EasyOS running from its working partition".to_string()),
-            }
-        }
-    }
-    let m = Seen {
+    let seen = Seen {
         live: true,
         specs: Some(specs),
-        pupstate: Some(ps),
+        pupstate: Some(pupstate),
         wkg,
     };
-    let mut d = build(sys, found, said, &m);
-    // Every other file system mounted: not in the tree, said now.
-    let others: Vec<&BackupSource> = i
-        .sources
-        .iter()
-        .filter(|x| x.device.as_ref().is_none_or(|dv| !d.devices.contains(dv)))
-        .filter(|x| !i.own.hides(&x.path))
-        .collect();
-    for x in &others {
-        sys.warn(format!("EasyOS: {} ({}) is not in the backup tree, which is the working partition and the FAT only (docs/design/easyos.md); its files are not backed up", x.path, x.device.as_deref().unwrap_or(&x.source)));
-    }
-    if !others.is_empty() {
-        add_warning_code(&mut d.json, code::OTHER_MOUNT);
-    }
-    Some(d)
+    let mut dump = match &found {
+        Some(f) => build(sys, f, said, &seen),
+        None => refused(true, &said),
+    };
+    warn_of_other_mounts(sys, i, &mut dump);
+    Some(dump)
 }
 
-fn add_warning_code(v: &mut Value, c: &str) {
-    if let Some(Value::Arr(a)) = v.get_mut("warning_codes") {
-        if !a.iter().any(|x| x.as_str() == Some(c)) {
-            a.push(Value::from(c));
+/// The partitions of the running `EasyOS`, by the kernel's command line
+/// (WKG); PUPSTATE's other name for the working partition warned of.
+fn find_live(
+    sys: &Sys,
+    disks: &[Value],
+    wkg: &Wkg,
+    pupstate: &Pupstate,
+    said: &mut Said,
+) -> Option<Found> {
+    // autorewritten
+    let Some(uuid) = &wkg.uuid else {
+        said.refuse(
+            code::CMDLINE,
+            "EasyOS: the kernel's command line has no wkg_uuid= (or an empty one; Limine's \
+             limine.conf of the EasyOS image names the working partition by its UUID): bko-holt \
+             reads EasyOS booted from its image's working partition only",
+        );
+        return None;
+    };
+    let found = find(disks, uuid, said)?;
+    let kname = name(&found.wkg);
+    if let Some(dev) = pupstate.wkg_dev.as_ref().filter(|dev| **dev != kname) {
+        said.warn(
+            sys,
+            code::WKG_DEV,
+            format!(
+                "EasyOS: PUPSTATE's WKG_DEV is {dev}, but the partition with wkg_uuid= is {kname}"
+            ),
+        );
+    }
+    Some(found)
+}
+
+/// The upper of the overlay at / must be WANT, the session on the working
+/// partition: in zram mode it is zram's, the session a lower layer.
+fn check_root_upper(mounts: &[Mount], want: &str, said: &mut Said) {
+    // autorewritten
+    match root_upper(mounts) {
+        Some(upper) if upper.trim_end_matches('/') == want => {}
+        Some(upper) => said.refuse(
+            code::SESSION,
+            format!(
+                "EasyOS: the overlay at / has its upper at {upper}, not {want}: the session isn't \
+                 written straight to the disk (zram mode, or a layout bko-holt doesn't know), so \
+                 the disk isn't the running system"
+            ),
+        ),
+        None => said.refuse(
+            code::SESSION,
+            "EasyOS: / isn't an overlay with an upper layer: not EasyOS running from its working \
+             partition",
+        ),
+    }
+}
+
+/// The overlay mounted at `/`'s upper directory, from its options.
+fn root_upper(mounts: &[Mount]) -> Option<&str> {
+    let overlay = |m: &&Mount| m.target == "/" && m.fstype == "overlay";
+    let root = mounts.iter().rev().find(overlay)?;
+    let mut options = root.super_options.split(',');
+    options.find_map(|o| o.strip_prefix("upperdir="))
+}
+
+/// Every other file system mounted: not in DUMP's tree, said now.
+fn warn_of_other_mounts(sys: &Sys, i: &LiveInput<'_>, dump: &mut Dump) {
+    // autorewritten
+    let in_tree = |x: &BackupSource| x.device.as_ref().is_some_and(|d| dump.devices.contains(d));
+    let others = i.sources.iter().filter(|x| !in_tree(x));
+    let others: Vec<_> = others.filter(|x| !i.own.hides(&x.path)).collect();
+    for x in &others {
+        sys.warn(format!(
+            "EasyOS: {} ({}) is not in the backup tree, which is the working partition and the \
+             FAT only (docs/design/easyos.md); its files are not backed up",
+            x.path,
+            x.device.as_deref().unwrap_or(&x.source)
+        ));
+    }
+    if !others.is_empty() {
+        let codes = dump.json.get_mut("warning_codes");
+        if let Some(codes) = codes.and_then(Value::as_array_mut) {
+            codes.push(code::OTHER_MOUNT.into());
+        }
+    }
+}
+
+/// What the FATs' limine.conf name on disks read offline.
+#[derive(Default)]
+struct Looked {
+    /// The working partitions found: the UUID and the directory of each.
+    hits: Vec<(String, String)>,
+    /// Why others weren't read.
+    log: Vec<String>,
+    /// Directories load wouldn't make a path of, so not looked in.
+    unsafe_dirs: Vec<String>,
+}
+
+impl Looked {
+    /// Looks at the working partitions that the FAT of disk D names, each
+    /// mounted read-only for it.
+    fn look(&mut self, sys: &Sys, d: &Value, fat: &Value) {
+        // autorewritten
+        let esp = esp_json(sys, &node(d), fat);
+        let uuids = esp.arr_at(&["limine_wkg_uuids"]).iter();
+        let dir = s(&esp, &["limine_wkg_dirs", "0"]).unwrap_or("easyos");
+        for uuid in uuids.filter_map(Value::as_str) {
+            let Some(p) = parts(d).find(|p| fs_uuid(p) == uuid && fstype(p) == "ext4") else {
+                continue;
+            };
+            if !crate::puppy::safe_rel(dir) {
+                // Not listed: a path load wouldn't make isn't read.
+                if !self.unsafe_dirs.iter().any(|x| x == dir) {
+                    self.unsafe_dirs.push(dir.to_string());
+                }
+                continue;
+            }
+            let tag = format!("probe-{}", name(p));
+            let is_wkg = with_read(sys, p, "", &tag, &mut self.log, |base| {
+                base.is_some_and(|base| is_wkg_dir(&sys.list(&join(base, dir))))
+            });
+            if is_wkg && !self.hits.iter().any(|(x, _)| x == uuid) {
+                self.hits.push((uuid.to_string(), dir.to_string()));
+            }
         }
     }
 }
 
 /// boot.easyos of the disks DISKS read offline (`dump --disk`), None when no
-/// disk holds EasyOS's image.  The FAT's limine.conf says which partition
-/// (wkg_uuid=) and directory (wkg_dir=); the partition is mounted
+/// disk holds `EasyOS`'s image.  The FAT's limine.conf says which partition
+/// (`wkg_uuid=`) and directory (`wkg_dir=`); the partition is mounted
 /// read-only to look (`crate::rolog`).
 pub fn offline(sys: &Sys, disks: &[Value]) -> Option<Dump> {
-    let mut hits: Vec<(String, Wkg)> = Vec::new();
-    let mut log = Vec::new();
-    let mut unsafe_dirs: Vec<String> = Vec::new();
+    // autorewritten
+    let mut looked = Looked::default();
     for d in disks.iter().filter(|d| may_be_easyos_disk(d)) {
-        for e in parts(d).filter(|p| is_fat(p)) {
-            let esp = esp_json(sys, &node(d), e);
-            let uuids: Vec<String> = esp
-                .get("limine_wkg_uuids")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            let dir = esp
-                .get("limine_wkg_dirs")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            for u in uuids {
-                let Some(p) = parts(d).find(|p| fs_uuid(p) == u && fstype(p) == "ext4") else {
-                    continue;
-                };
-                let look = dir.clone().unwrap_or_else(|| "easyos".into());
-                if !crate::puppy::safe_rel(&look) {
-                    // Not listed: a path load wouldn't make isn't read.
-                    if !unsafe_dirs.contains(&look) {
-                        unsafe_dirs.push(look);
-                    }
-                    continue;
-                }
-                let ok = with_read(sys, p, "", &format!("probe-{}", name(p)), &mut log, |b| {
-                    b.is_some_and(|b| is_wkg_dir(&sys.list(&join(b, &look))))
-                });
-                if ok && !hits.iter().any(|(x, _)| *x == u) {
-                    hits.push((
-                        u,
-                        Wkg {
-                            uuid: None,
-                            dir: Some(look),
-                        },
-                    ));
-                }
-            }
+        for fat in parts(d).filter(|p| is_fat(p)) {
+            looked.look(sys, d, fat);
         }
     }
     let mut said = Said::default();
-    let none = Seen {
-        live: false,
-        specs: None,
-        pupstate: None,
-        wkg: Wkg::default(),
-    };
-    let (uuid, w) = match hits.as_slice() {
-        [] => {
-            if log.is_empty() && unsafe_dirs.is_empty() {
-                return None;
-            }
-            for d in unsafe_dirs {
-                said.refuse(code::NOT_EASYOS, format!("EasyOS: limine.conf's wkg_dir {d:?} has characters load doesn't put in a glob or a path; the working partition wasn't read"));
-            }
-            for r in log {
-                let r = r.strip_prefix("EasyOS: ").unwrap_or(&r);
-                said.refuse(
-                    code::FS_LOG,
-                    format!("while looking for EasyOS's working partition: {r}"),
-                );
-            }
-            return Some(build(sys, None, said, &none));
+    if looked.hits.len() > 1 {
+        let uuids: Vec<&str> = looked.hits.iter().map(|(uuid, _)| uuid.as_str()).collect();
+        said.refuse(
+            code::DUPLICATE,
+            format!(
+                "EasyOS: {} EasyOS working partitions on the disks ({}): dump --disk the disk of \
+                 one",
+                uuids.len(),
+                uuids.join(", ")
+            ),
+        );
+        return Some(refused(false, &said));
+    }
+    let Some((uuid, dir)) = looked.hits.pop() else {
+        for dir in looked.unsafe_dirs {
+            said.refuse(
+                code::NOT_EASYOS,
+                format!(
+                    "EasyOS: limine.conf's wkg_dir {dir:?} has characters load doesn't put in a \
+                     glob or a path; the working partition wasn't read"
+                ),
+            );
         }
-        [one] => one.clone(),
-        more => {
-            said.refuse(code::DUPLICATE, format!("EasyOS: {} EasyOS working partitions on the disks ({}): dump --disk the disk of one", more.len(), more.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>().join(", ")));
-            return Some(build(sys, None, said, &none));
+        for why in looked.log {
+            let why = why.strip_prefix("EasyOS: ").unwrap_or(&why);
+            said.refuse(
+                code::FS_LOG,
+                format!("while looking for EasyOS's working partition: {why}"),
+            );
         }
+        return (!said.refusals.is_empty()).then(|| refused(false, &said));
     };
-    let found = find(disks, &uuid, &mut said);
-    let m = Seen {
+    let Some(found) = find(disks, &uuid, &mut said) else {
+        return Some(refused(false, &said));
+    };
+    let seen = Seen {
         live: false,
         specs: None,
         pupstate: None,
         wkg: Wkg {
             uuid: Some(uuid),
-            dir: w.dir,
+            dir: Some(dir),
         },
     };
-    Some(build(sys, found, said, &m))
+    Some(build(sys, &found, said, &seen))
 }
 
 /// BOOT (the dump's boot section) with boot.easyos in it.

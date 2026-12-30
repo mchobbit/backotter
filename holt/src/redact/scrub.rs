@@ -608,22 +608,6 @@ fn mount_value_end(b: &[u8], mut i: usize) -> usize {
     }
 }
 
-/// What a line must hold for `mount_option_fields` to find anything in
-/// it (a quick test): a key, a network filesystem's name, or `mount`.
-const MOUNT_LINE_WORDS: &[&str] = &[
-    "pass",
-    "secret",
-    "user",
-    "cifs",
-    "smb",
-    "ceph",
-    "davfs",
-    "sshfs",
-    "curlftpfs",
-    "ncp",
-    "mount",
-];
-
 /// The network filesystems whose mount options hold, or may hold, a
 /// credential (CIFS's `password=`, Ceph's `secret=`, an sshfs `ssh_command`
 /// or `IdentityFile`, curlftpfs's `user=USER:PASS`, ncpfs's `passwd=`):
@@ -641,32 +625,46 @@ const NETWORK_FS: [&str; 9] = [
     "ncp",
 ];
 
+/// What a line must hold for `mount_options` to find anything to hide in
+/// it (a quick test): a key, a network filesystem's name, or `mount`.
+const MOUNT_LINE_WORDS: &[&str] = &[
+    "pass",
+    "secret",
+    "user",
+    "cifs",
+    "smb",
+    "ceph",
+    "davfs",
+    "sshfs",
+    "curlftpfs",
+    "ncp",
+    "mount",
+];
+
 /// Whether a mount of type FSTYPE from SOURCE is a `NETWORK_FS` one: the
 /// type itself, a FUSE subtype of it (`fuse.sshfs`, `fuse.ceph-fuse`), or
 /// a FUSE mount whose source names it (fstab's old `sshfs#user@host:/`).
 pub(super) fn is_network_mount(fstype: &str, source: &str) -> bool {
-    let net = |t: &str| {
-        let b = t.as_bytes();
-        let b = match b.len().checked_sub(5) {
-            Some(n) if b[n..].eq_ignore_ascii_case(b"-fuse") => &b[..n],
-            _ => b,
-        };
-        NETWORK_FS
-            .iter()
-            .any(|f| b.eq_ignore_ascii_case(f.as_bytes()))
+    // autorewritten
+    let is_fuse = |t: &str| t.eq_ignore_ascii_case("fuse") || t.eq_ignore_ascii_case("fuseblk");
+    let name = match fstype.split_once('.') {
+        Some((fuse, subtype)) if is_fuse(fuse) => subtype,
+        _ if is_fuse(fstype) => source.split_once('#').map_or("", |(name, _)| name),
+        _ => fstype,
     };
-    let fuse = |t: &str| t.eq_ignore_ascii_case("fuse") || t.eq_ignore_ascii_case("fuseblk");
-    match fstype.split_once('.') {
-        Some((f, sub)) if fuse(f) => net(sub),
-        _ if fuse(fstype) => source.split_once('#').is_some_and(|(p, _)| net(p)),
-        _ => net(fstype),
-    }
+    let name = match name.as_bytes().split_last_chunk::<5>() {
+        Some((name, end)) if end.eq_ignore_ascii_case(b"-fuse") => name,
+        _ => name.as_bytes(),
+    };
+    NETWORK_FS
+        .iter()
+        .any(|fs| name.eq_ignore_ascii_case(fs.as_bytes()))
 }
 
 /// S with the options fields of every mount's line hidden: a network
 /// mount's (`is_network_mount`) replaced by `MOUNT_OPTIONS_MARK` whole,
 /// another's scrubbed as mount options (`Values::MountOptions`).  A
-/// mount's line (`mount_option_fields`) is an fstab, /proc/mounts or
+/// mount's line (`mount_options`) is an fstab, /proc/mounts or
 /// findmnt one (a commented-out one, one with a comment after it), a
 /// mountinfo one (its mount options and its super options), mount(8)'s
 /// `SRC on DIR type TYPE (OPTS)`, or a mount command's (`mount -t cifs -o
@@ -676,213 +674,298 @@ pub(super) fn is_network_mount(fstype: &str, source: &str) -> bool {
 /// stay.
 #[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
 pub(super) fn scrub_mount_lines(s: &str) -> Cow<'_, str> {
-    let mut out = String::new();
-    let mut copied = 0;
+    // autorewritten
+    let mut out = Splice::new(s);
     let mut at = 0;
     for line in s.split_inclusive('\n') {
-        if !has_any(line.as_bytes(), MOUNT_LINE_WORDS) {
-            at += line.len();
-            continue;
-        }
-        for (a, e, net) in mount_option_fields(line) {
-            let field = &line[a..e];
-            let to = if net {
-                Cow::Borrowed(MOUNT_OPTIONS_MARK)
-            } else {
-                scrub_keys(field, Values::MountOptions)
-            };
-            if to != field {
-                out.push_str(&s[copied..at + a]);
-                out.push_str(&to);
-                copied = at + e;
+        // One with neither a `=` nor a `,` has nothing to hide (`defaults`).
+        if line.contains(['=', ',']) && has_any(line.as_bytes(), MOUNT_LINE_WORDS) {
+            for Options { field, network } in mount_options(line) {
+                let hidden = if network {
+                    Cow::Borrowed(MOUNT_OPTIONS_MARK)
+                } else {
+                    scrub_keys(field.text, Values::MountOptions)
+                };
+                if hidden != field.text {
+                    let start = at + field.at;
+                    out.replace(start..start + field.text.len(), &hidden);
+                }
             }
         }
         at += line.len();
     }
-    if copied == 0 {
-        return Cow::Borrowed(s);
-    }
-    out.push_str(&s[copied..]);
-    Cow::Owned(out)
+    out.finish()
 }
 
-/// The byte spans of LINE's options fields, in order, each with whether it
-/// is a network mount's, when LINE is a mount's (`scrub_mount_lines`).
-fn mount_option_fields(line: &str) -> Vec<(usize, usize, bool)> {
-    let b = line.as_bytes();
-    if !b.contains(&b'=') && !b.contains(&b',') {
-        return Vec::new();
+/// A word of a line, and where it is there.
+#[derive(Clone, Copy)]
+struct Word<'a> {
+    at: usize,
+    text: &'a str,
+}
+
+/// A mount's options field, and whether it is a network mount's.
+struct Options<'a> {
+    field: Word<'a>,
+    network: bool,
+}
+
+impl<'a> Word<'a> {
+    /// The words of LINE; a commented-out one's are those after its `#`s.
+    fn all(line: &'a str) -> Vec<Self> {
+        // autorewritten
+        let body = line.trim_ascii_start().trim_start_matches('#');
+        let mut next = line.len() - body.len();
+        body.as_bytes()
+            .split(u8::is_ascii_whitespace)
+            .map(|word| {
+                let at = next;
+                next += word.len() + 1;
+                Self {
+                    at,
+                    text: &line[at..at + word.len()],
+                }
+            })
+            .filter(|word| !word.text.is_empty())
+            .collect()
     }
-    let mut f: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let a = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        f.push((a, i));
-    }
-    // A commented-out line: its fields after the `#`s.
-    if let Some(&(a, e)) = f.first() {
-        let hashes = line[a..e].bytes().take_while(|&c| c == b'#').count();
-        if hashes == e - a {
-            f.remove(0);
-        } else {
-            f[0].0 += hashes;
-        }
-    }
-    let w = |f: &[(usize, usize)], k: usize| f.get(k).map_or("", |&(a, e)| &line[a..e]);
-    let num = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit());
-    // fstab, /proc/mounts, findmnt's TARGET SOURCE FSTYPE OPTIONS: SPEC
-    // FILE TYPE OPTIONS [FREQ [PASSNO]] [# COMMENT]; a path among the first
-    // two, no option among the first three (not `mount -t cifs //n/s`).
-    let mut g = f.clone();
-    if let Some(c) = (4..g.len()).find(|&k| w(&g, k).starts_with('#')) {
-        g.truncate(c);
-    }
-    let wg = |k: usize| w(&g, k);
-    if (4..=6).contains(&g.len())
-        && (4..g.len()).all(|k| num(wg(k)))
-        && (0..3).all(|k| !wg(k).starts_with('-'))
-        && (wg(0).starts_with('/') || wg(1).starts_with('/') || matches!(wg(1), "none" | "swap"))
-    {
-        return vec![(g[3].0, g[3].1, is_network_mount(wg(2), wg(0)))];
-    }
-    let wf = |k: usize| w(&f, k);
-    // mount(8): SRC on DIR type TYPE (OPTS).
-    if f.len() == 6 && wf(1) == "on" && wf(3) == "type" && wf(5).starts_with('(') {
-        return vec![(f[5].0, f[5].1, is_network_mount(wf(4), wf(0)))];
-    }
-    // mountinfo: ID PARENT MAJ:MIN ROOT DIR OPTIONS [TAG...] - TYPE SOURCE SUPER.
-    if num(wf(0)) && num(wf(1)) && wf(2).contains(':') {
-        if let Some(d) = (6..f.len()).find(|&k| wf(k) == "-") {
-            if d + 3 < f.len() {
-                let net = is_network_mount(wf(d + 1), wf(d + 2));
-                return vec![(f[5].0, f[5].1, net), (f[d + 3].0, f[d + 3].1, net)];
-            }
+
+    /// The word without the bytes of LEAD at its start and of TAIL at its
+    /// end.
+    fn trimmed(self, lead: &[u8], tail: &[u8]) -> Self {
+        let b = self.text.as_bytes();
+        let start = b.iter().take_while(|c| lead.contains(c)).count();
+        let cut = b[start..].iter().rev().take_while(|c| tail.contains(c));
+        let end = b.len() - cut.count();
+        Self {
+            at: self.at + start,
+            text: &self.text[start..end],
         }
     }
-    let cmd = mount_command_fields(line, &f);
-    if !cmd.is_empty() {
-        return cmd;
+
+    /// A command's word without its quotes and brackets (an argument list's
+    /// `"-o",`).
+    fn argument(self) -> Self {
+        self.trimmed(b"'\"([", b"'\")],;")
     }
-    // A line that names a network filesystem as a word (findmnt with more
-    // columns, a message): its lists of options, whole.
-    let word = |(a, e): (usize, usize), lead: &[u8], tail: &[u8]| trim_span(b, a, e, lead, tail);
-    let named = f.iter().any(|&s| {
-        let (a, e) = word(s, b"'\"([,;:", b"'\")],;:");
-        is_network_mount(&line[a..e], "")
+
+    /// What is after PREFIX in the word, when it starts with it.
+    fn after(self, prefix: &str) -> Option<Self> {
+        let text = self.text.strip_prefix(prefix)?;
+        Some(Self {
+            at: self.at + prefix.len(),
+            text,
+        })
+    }
+
+    fn is_number(&self) -> bool {
+        !self.text.is_empty() && self.text.bytes().all(|c| c.is_ascii_digit())
+    }
+}
+
+/// LINE's options fields, in order, by the first form that fits; none when
+/// it is no mount's (`scrub_mount_lines`).
+fn mount_options(line: &str) -> Vec<Options<'_>> {
+    // autorewritten
+    let words = Word::all(line);
+    if let Some(options) = fstab_options(&words).or_else(|| mounted_options(&words)) {
+        return vec![options];
+    }
+    if let Some(options) = mountinfo_options(&words) {
+        return options.into();
+    }
+    let options = command_options(&words);
+    if options.is_empty() {
+        listed_options(&words)
+    } else {
+        options
+    }
+}
+
+/// fstab's, /proc/mounts' and findmnt's (TARGET SOURCE FSTYPE OPTIONS):
+/// `SPEC FILE TYPE OPTIONS [FREQ [PASSNO]] [# COMMENT]`; a path among the
+/// first two, no option among the first three (not `mount -t cifs //n/s`).
+fn fstab_options<'a>(words: &[Word<'a>]) -> Option<Options<'a>> {
+    // autorewritten
+    let [spec, file, fstype, field, more @ ..] = words else {
+        return None;
+    };
+    let comment = more.iter().position(|word| word.text.starts_with('#'));
+    let numbers = &more[..comment.unwrap_or(more.len())];
+    let is_fstab = numbers.len() <= 2
+        && numbers.iter().all(Word::is_number)
+        && [spec, file, fstype]
+            .iter()
+            .all(|word| !word.text.starts_with('-'))
+        && (spec.text.starts_with('/')
+            || file.text.starts_with('/')
+            || matches!(file.text, "none" | "swap"));
+    is_fstab.then(|| Options {
+        field: *field,
+        network: is_network_mount(fstype.text, spec.text),
+    })
+}
+
+/// mount(8)'s: `SRC on DIR type TYPE (OPTS)`.
+fn mounted_options<'a>(words: &[Word<'a>]) -> Option<Options<'a>> {
+    let [source, on, _, kind, fstype, field] = words else {
+        return None;
+    };
+    (on.text == "on" && kind.text == "type" && field.text.starts_with('(')).then(|| Options {
+        field: *field,
+        network: is_network_mount(fstype.text, source.text),
+    })
+}
+
+/// mountinfo's two: `ID PARENT MAJ:MIN ROOT DIR OPTIONS [TAG...] - TYPE
+/// SOURCE SUPER`.
+fn mountinfo_options<'a>(words: &[Word<'a>]) -> Option<[Options<'a>; 2]> {
+    // autorewritten
+    let [id, parent, device, _, _, field, tags @ ..] = words else {
+        return None;
+    };
+    if !(id.is_number() && parent.is_number() && device.text.contains(':')) {
+        return None;
+    }
+    let dash = tags.iter().position(|word| word.text == "-")?;
+    let [fstype, source, super_field, ..] = &tags[dash + 1..] else {
+        return None;
+    };
+    let network = is_network_mount(fstype.text, source.text);
+    Some([field, super_field].map(|&field| Options { field, network }))
+}
+
+/// The lists of options on a line that names a network filesystem as a
+/// word (findmnt with more columns, a message), whole: words with a `=` and
+/// a `,` that are no path, URL or JSON.
+fn listed_options<'a>(words: &[Word<'a>]) -> Vec<Options<'a>> {
+    // autorewritten
+    let named = words.iter().any(|word| {
+        let name = word.trimmed(b"'\"([,;:", b"'\")],;:");
+        is_network_mount(name.text, "")
     });
     if !named {
         return Vec::new();
     }
-    f.iter()
-        .map(|&s| word(s, b"'\"(", b"'\");"))
-        .filter(|&(a, e)| {
-            let t = &line[a..e];
-            t.contains('=')
-                && t.contains(',')
-                && !t.starts_with('/')
-                && !t.contains("://")
-                && !t.bytes().any(|c| b"\"{}[]".contains(&c))
+    let is_list = |t: &str| {
+        t.contains('=')
+            && t.contains(',')
+            && !t.starts_with('/')
+            && !t.contains("://")
+            && !t.contains(['"', '{', '}', '[', ']'])
+    };
+    words
+        .iter()
+        .map(|word| word.trimmed(b"'\"(", b"'\");"))
+        .filter(|field| is_list(field.text))
+        .map(|field| Options {
+            field,
+            network: true,
         })
-        .map(|(a, e)| (a, e, true))
         .collect()
 }
 
-/// (A, E) without the bytes of LEAD at its start and of TAIL at its end.
-fn trim_span(b: &[u8], mut a: usize, mut e: usize, lead: &[u8], tail: &[u8]) -> (usize, usize) {
-    while a < e && lead.contains(&b[a]) {
-        a += 1;
+/// The options fields of the mount commands among a line's WORDS.
+fn command_options<'a>(words: &[Word<'a>]) -> Vec<Options<'a>> {
+    // autorewritten
+    let mut found = Vec::new();
+    let mut rest = words;
+    while let [word, args @ ..] = rest {
+        rest = args;
+        if let Some(mut command) = MountCommand::named(word.argument().text) {
+            rest = command.take_arguments(args);
+            found.extend(command.options());
+        }
     }
-    while e > a && tail.contains(&b[e - 1]) {
-        e -= 1;
-    }
-    (a, e)
+    found
 }
 
-/// The options fields of the mount commands in LINE (its fields F), each
-/// with whether it is a network mount's: `mount`, `mount.TYPE`, or a
-/// `NETWORK_FS` command (`sshfs`, `curlftpfs`, `ceph-fuse`), then up to a
-/// `;`, `&&`, `||` or `|`: `-t TYPE` (`-tTYPE`, `--types[=]TYPE`), `-o OPTS`
-/// (`-oOPTS`, `--options[=]OPTS`), and the first other word, the source.
-/// Without a type, a source `//HOST/SHARE` is CIFS's.  A word's quotes
-/// and brackets (an argument list's `"-o",`) aren't in it; an options word
-/// with a `"` in it is left to the key rules.
-fn mount_command_fields(line: &str, f: &[(usize, usize)]) -> Vec<(usize, usize, bool)> {
-    let b = line.as_bytes();
-    let span = |k: usize| trim_span(b, f[k].0, f[k].1, b"'\"([", b"'\")],;");
-    let word = |k: usize| {
-        let (a, e) = span(k);
-        &line[a..e]
-    };
-    let mut out = Vec::new();
-    let mut k = 0;
-    while k < f.len() {
-        let name = word(k).rsplit('/').next().unwrap_or("");
-        let mut fstype = if name == "mount" {
+/// What a mount command says of its mount.
+struct MountCommand<'a> {
+    /// `-t TYPE` (`-tTYPE`, `--types[=]TYPE`), or the command's name.
+    fstype: Option<&'a str>,
+    /// The first word that is no option.
+    source: Option<&'a str>,
+    /// `-o OPTS` (`-oOPTS`, `--options[=]OPTS`).
+    fields: Vec<Word<'a>>,
+}
+
+impl<'a> MountCommand<'a> {
+    /// The command PATH, when it is one: `mount`, `mount.TYPE`, or a
+    /// `NETWORK_FS` one (`sshfs`, `curlftpfs`, `ceph-fuse`).
+    fn named(path: &'a str) -> Option<Self> {
+        // autorewritten
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        let fstype = if name == "mount" {
             None
-        } else if let Some(t) = name.strip_prefix("mount.") {
-            Some(t.to_string())
+        } else if let Some(fstype) = name.strip_prefix("mount.") {
+            Some(fstype)
         } else if is_network_mount(name, "") {
-            Some(name.to_string())
+            Some(name)
         } else {
-            k += 1;
-            continue;
+            return None;
         };
-        let mut opts: Vec<(usize, usize)> = Vec::new();
-        let mut source: Option<&str> = None;
-        let mut j = k + 1;
-        while j < f.len() {
-            let raw = &line[f[j].0..f[j].1];
-            if matches!(raw, ";" | "&&" | "||" | "|") {
+        Some(Self {
+            fstype,
+            source: None,
+            fields: Vec::new(),
+        })
+    }
+
+    /// Takes the command's arguments from ARGS, up to a `;`, `&&`, `||` or
+    /// `|`, or a `;` at a word's end (but not at the end of what `-o` or
+    /// `-t` takes: `-o a=b; mount ...` goes on); gives the words after them.
+    fn take_arguments<'w>(&mut self, mut args: &'w [Word<'a>]) -> &'w [Word<'a>] {
+        // autorewritten
+        while let [arg, rest @ ..] = args {
+            if matches!(arg.text, ";" | "&&" | "||" | "|") {
                 break;
             }
-            let w = word(j);
-            let (a, e) = span(j);
-            let next = (j + 1 < f.len()).then(|| span(j + 1));
-            let mut step = 1;
-            if matches!(w, "-t" | "--types") {
-                if let Some((x, y)) = next {
-                    fstype = Some(line[x..y].to_string());
-                    step = 2;
+            args = rest;
+            let word = arg.argument();
+            let next = rest.first().map(|word| word.argument());
+            match word.text {
+                "-t" | "--types" => {
+                    self.fstype = next.map(|word| word.text).or(self.fstype);
+                    args = rest.get(1..).unwrap_or(rest);
                 }
-            } else if let Some(t) = w.strip_prefix("--types=").or_else(|| {
-                w.strip_prefix("-t")
-                    .filter(|t| !t.is_empty() && !w.starts_with("--"))
-            }) {
-                fstype = Some(t.to_string());
-            } else if matches!(w, "-o" | "--options") {
-                if let Some(n) = next {
-                    opts.push(n);
-                    step = 2;
+                "-o" | "--options" => {
+                    self.fields.extend(next);
+                    args = rest.get(1..).unwrap_or(rest);
                 }
-            } else if let Some(o) = w.strip_prefix("--options=") {
-                opts.push((e - o.len(), e));
-            } else if w.starts_with("-o") && !w.starts_with("--") {
-                opts.push((a + 2, e));
-            } else if !w.starts_with('-') && source.is_none() {
-                source = Some(w);
+                _ => self.take_word(word),
             }
-            j += step;
-            if raw.ends_with(';') {
+            if arg.text.ends_with(';') {
                 break;
             }
         }
-        let net = match &fstype {
-            Some(t) => is_network_mount(t, source.unwrap_or("")),
-            None => source.is_some_and(|s| s.starts_with("//")),
-        };
-        out.extend(
-            opts.into_iter()
-                .filter(|&(a, e)| a < e && !line[a..e].contains('"'))
-                .map(|(a, e)| (a, e, net)),
-        );
-        k = j.max(k + 1);
+        args
     }
-    out
+
+    /// Takes WORD, an option with its value in it or the source.
+    fn take_word(&mut self, word: Word<'a>) {
+        if let Some(fstype) = word.after("--types=").or_else(|| word.after("-t")) {
+            self.fstype = Some(fstype.text);
+        } else if let Some(field) = word.after("--options=").or_else(|| word.after("-o")) {
+            self.fields.push(field);
+        } else if !word.text.starts_with('-') {
+            self.source.get_or_insert(word.text);
+        }
+    }
+
+    /// Its options fields, a network mount's (`is_network_mount`) or not.
+    /// Without a type, a source `//HOST/SHARE` is CIFS's.  A field with a
+    /// `"` in it is left to the key rules.
+    fn options(self) -> impl Iterator<Item = Options<'a>> {
+        // autorewritten
+        let source = self.source.unwrap_or("");
+        let network = match self.fstype {
+            Some(fstype) => is_network_mount(fstype, source),
+            None => source.starts_with("//"),
+        };
+        self.fields
+            .into_iter()
+            .filter(|field| !field.text.is_empty() && !field.text.contains('"'))
+            .map(move |field| Options { field, network })
+    }
 }

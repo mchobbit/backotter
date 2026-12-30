@@ -808,7 +808,8 @@ user's instruction, 2026-12-09).
   - gpt-auto's ESP at /boot or /efi;
   - every other ESP that nothing mounts at `/run/bko-esp/PARTUUID`, on a
     tmpfs over the root's /run that carries its mode, owner, xattrs and
-    times.
+    times.  (Those that share a PARTUUID, on cloned disks: at their volume
+    IDs, else their kernel names; holt-json.md, `esp_copy`.)
 
   The document lists them in `extra`, and the state file lists the
   `/run/bko-esp` ones as `tree_esps`.  The dump puts those in boot.esps

@@ -26,7 +26,7 @@
 //!
 //! - every other ESP nothing mounts (the copies of a RAID's ESP that
 //!   grub-multi-install keeps, proxmox-boot-tool's; E2, the user
-//!   2026-12-10): `ESP_COPIES`, one directory per PARTUUID, backed up as
+//!   2026-12-10): `ESP_COPIES`, one directory each (`esp_key`), backed up as
 //!   `crate::boot::TREE_ESP_DIR`.  The document's `extra` and the state
 //!   file (`tree_esps`) name each by its path in the backup and where it is
 //!   (`at`); a dump chrooted into the tree lists them from the state;
@@ -54,7 +54,7 @@ use crate::zfs_be::{self, BootEnv};
 const COPIES_TMPFS_OPTS: &str = "size=1m,nr_inodes=4096,mode=0700";
 
 /// Where the ESP copies are mounted on the stick, under the opener's work
-/// directory (`super::WORK`): one directory per PARTUUID (`esp_key`).
+/// directory (`super::WORK`): one directory each (`esp_key`).
 const ESP_COPIES: &str = "esp";
 
 /// Where the inactive ZFS boot environments are mounted on the stick, under
@@ -160,13 +160,23 @@ fn the_mask(found: &[&str], systemds: &str) -> Option<String> {
     found.iter().all(|m| *m == first).then(|| first.to_string())
 }
 
-/// The directory name an ESP gets under `TREE_ESP_DIR`: its PARTUUID
-/// (lower case), else its kernel name.
-pub(super) fn esp_key(d: &Dev) -> String {
-    let partuuid = d.partuuid.to_ascii_lowercase();
-    let plain = |b: u8| b.is_ascii_hexdigit() || b == b'-';
-    if !partuuid.is_empty() && partuuid.bytes().all(plain) {
+/// The directory name that D, one of the ESPs ESPS, gets under
+/// `TREE_ESP_DIR`: its PARTUUID (lower case), else its kernel name.  Where
+/// another of ESPS has that PARTUUID too (cloned disks), one mounted at it
+/// would hide the other: then its volume ID, if no other has that, else its
+/// kernel name.
+pub(super) fn esp_key(d: &Dev, esps: &[Dev]) -> String {
+    let plain = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let others = || esps.iter().filter(|x| x.kname != d.kname);
+    let partuuid_of_another = |id: &str| others().any(|x| x.partuuid.eq_ignore_ascii_case(id));
+    let volume_of_another = |id: &str| others().any(|x| x.uuid.eq_ignore_ascii_case(id));
+    let (partuuid, volume) = (d.partuuid.to_ascii_lowercase(), &d.uuid);
+    if !plain(&partuuid) {
+        d.kname.clone()
+    } else if !partuuid_of_another(&partuuid) {
         partuuid
+    } else if plain(volume) && !volume_of_another(volume) && !partuuid_of_another(volume) {
+        volume.clone()
     } else {
         d.kname.clone()
     }
@@ -589,7 +599,7 @@ impl Opener<'_> {
         let fstab_options = self.fstab_esp_options();
         let mut made = Vec::new();
         for d in esps {
-            let key = esp_key(d);
+            let key = esp_key(d, esps);
             let path = format!("{in_backup}/{key}");
             let at = format!("{dir}/{key}");
             self.make_dir(&at, Some(&d.name))?;
@@ -1181,7 +1191,47 @@ mod tests {
                 partuuid: partuuid.into(),
                 ..esp("sdb1", "")
             };
-            assert_eq!(esp_key(&d), want, "{partuuid}");
+            assert_eq!(
+                esp_key(&d, &[esp("sda1", ""), d.clone()]),
+                want,
+                "{partuuid}"
+            );
+        }
+    }
+
+    /// The ESPs sda1, sdb1, ... with their PARTUUIDs and volume IDs, and the
+    /// place that each gets.
+    #[test]
+    fn no_two_esps_have_one_key() {
+        for (ids, want) in [
+            // Not alike: the PARTUUID, whatever the volume IDs.
+            ("0a/1F-A 0b/1F-A", "0a 0b"),
+            ("0A/1F-A 0a/1F-B", "1F-A 1F-B"),
+            ("0a/1F-A 0a/1F-A", "sda1 sdb1"),
+            ("0a/1F-A 0a/1f-a", "sda1 sdb1"),
+            ("0a/1F-A 0a/", "1F-A sdb1"),
+            ("0a/x 0a/1F-B", "sda1 1F-B"),
+            ("0a/1F-A 0a/1F-B 0a/1F-B 0b/1F-C", "1F-A sdb1 sdc1 0b"),
+            // Its volume ID is another's too, or another's PARTUUID.
+            ("0a/1F-A 0a/1F-B 0b/1F-A", "sda1 1F-B 0b"),
+            ("0a/0b 0a/1F-B 0b/1F-C", "sda1 1F-B 0b"),
+            // None at all isn't one that they share.
+            ("/1F-A /1F-B", "sda1 sdb1"),
+        ] {
+            let esps: Vec<Dev> = ids
+                .split(' ')
+                .zip('a'..)
+                .map(|(ids, disk)| {
+                    let (partuuid, uuid) = ids.split_once('/').unwrap();
+                    Dev {
+                        partuuid: partuuid.into(),
+                        uuid: uuid.into(),
+                        ..esp(&format!("sd{disk}1"), "")
+                    }
+                })
+                .collect();
+            let keys: Vec<String> = esps.iter().map(|d| esp_key(d, &esps)).collect();
+            assert_eq!(keys.join(" "), want, "{ids}");
         }
     }
 

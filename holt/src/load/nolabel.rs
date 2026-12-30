@@ -80,6 +80,7 @@
 //! line each, and exit status 0. 2 is for bad arguments.
 
 use super::RUN_DIR;
+use super::commands::Cmd;
 use super::rewrite::resolve_in_target;
 use super::rootmeta::{Real, Sys as _, born, get_xattr};
 use std::collections::BTreeSet;
@@ -463,23 +464,18 @@ pub fn main(args: &[String]) -> u8 {
 
 /// `main`, of the attribute ATTR, with its list at LIST and `kept.for` at OWNER.
 fn run(args: &[String], list: &Path, owner: &Path, attr: &str) -> u8 {
-    let warn = |w: &[String]| {
-        for w in w {
-            eprintln!("warning: bko-holt no-label: {w}");
-        }
-    };
+    // autorewritten
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args[..] {
+    let warned = match args[..] {
         ["keep", target, ref dirs @ ..] if !dirs.is_empty() => {
             match keep(list, owner, target, dirs, attr) {
                 Ok((said, warned)) => {
                     println!("no-label: {said}");
-                    warn(&warned);
-                    0
+                    warned
                 }
                 Err(e) => {
                     eprintln!("bko-holt no-label: {e}");
-                    1
+                    return 1;
                 }
             }
         }
@@ -493,43 +489,43 @@ fn run(args: &[String], list: &Path, owner: &Path, attr: &str) -> u8 {
                 done.len(),
                 warned.len()
             );
-            warn(&warned);
-            0
+            warned
         }
         _ => {
             eprintln!("usage: bko-holt no-label keep|back TARGET DIR...");
-            2
+            return 2;
         }
+    };
+    for w in &warned {
+        eprintln!("warning: bko-holt no-label: {w}");
     }
+    0
 }
 
 impl super::commands::Builder<'_> {
     /// OUT, whose last step is setfiles over DIRS of the tree at T, with
     /// `no-label keep` at AT, before anything runs in the chroot, and
     /// `no-label back` last.
-    pub(crate) fn no_label_around(
-        &self,
-        t: &str,
-        dirs: &[&str],
-        at: usize,
-        out: &mut Vec<super::commands::Cmd>,
-    ) {
-        use super::commands::Cmd;
+    pub(crate) fn no_label_around(&self, t: &str, dirs: &[&str], at: usize, out: &mut Vec<Cmd>) {
+        // autorewritten
+        // Where it can't be told (no /proc), its name alone is looked up in PATH.
         let exe = std::env::current_exe()
             .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-        let step = |what: &str| {
-            let args = [exe.as_str(), "no-label", what, t].into_iter();
-            Cmd::new(&args.chain(dirs.iter().copied()).collect::<Vec<_>>()).warns()
+        let all = dirs.join(" and ");
+        let step = |what: &str, why: &str| {
+            let argv = [&[exe.as_str(), "no-label", what, t], dirs].concat();
+            Cmd::new(&argv).warns().why(format!("{all}: {why}"))
         };
-        let dirs = dirs.join(" and ");
         // DECISION(no-selinux-label-stays): what had no SELinux label in /boot and /etc/kernel ends
         // without one again. Alternative: keep the label that setfiles gives it. User, 2026-12-27.
-        out.push(step("back").why(format!(
-            "{dirs}: what was restored without a SELinux label has none again"
-        )));
-        out.insert(at, step("keep").why(format!(
-            "{dirs}: which paths were restored without a SELinux label, kept (an earlier run of this stage's list stays)"
-        )));
+        out.push(step(
+            "back",
+            "what was restored without a SELinux label has none again",
+        ));
+        out.insert(at, step(
+            "keep",
+            "which paths were restored without a SELinux label, kept (an earlier run of this stage's list stays)",
+        ));
     }
 }
 

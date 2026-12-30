@@ -1,55 +1,91 @@
 //! Alpine's mkinitfs on a disk the source didn't have.
 //!
-//! mkinitfs puts a disk driver in the initramfs only if
-//! /etc/mkinitfs/mkinitfs.conf's `features` names it, and setup-disk names
-//! `nvme` or `mmc` only when it installs onto such a disk.  So a system
-//! restored from a SATA or virtio disk onto an NVMe one stopped in its
-//! initramfs, with no root ("Mounting root failed": Q40's alpine324-luks on
-//! NVMe).  Onto such a disk the boot stage adds the one word the features
-//! lack, before it remakes the initramfs (the user's decision, 2026-12-14:
-//! the source's own configuration changes only where the restored system
-//! couldn't boot without it).
+//! mkinitfs puts a disk driver in the initramfs only if `features` in
+//! /etc/mkinitfs/mkinitfs.conf names it, and setup-disk names `nvme` or `mmc`
+//! only when it installs onto such a disk.  So a system restored from a SATA
+//! or virtio disk onto an NVMe one stopped in its initramfs, with no root
+//! ("Mounting root failed": Q40's alpine324-luks on NVMe).  Onto such a disk
+//! the boot stage adds the one word the features lack, then remakes the
+//! initramfs (the user's decision, 2026-12-14: the source's own configuration
+//! changes only where the restored system couldn't boot without it).
 //!
-//! What it keeps: the file is written in place, so its inode, mode, owner,
-//! `SELinux` label, ACLs and other xattrs stay the restore's, and nothing but
-//! the word changes in it.  Its mtime is the edit's, as for every file load
-//! edits (`rewrite.rs`): the source's time would claim the source's content.
-//! With the word there already nothing is written, so a second run changes
-//! nothing.  It edits one `features="..."` or `features='...'` line,
-//! indented, exported or with a comment after it as it may be.  A file it
-//! can't edit safely (no such line, more than one assignment to `features`,
-//! an expansion in it) is left as it is, with a warning, which
-//! bko-stick-restore repeats with its result.
+//! What stays: the file is written in place, so its inode, mode, owner,
+//! `SELinux` label, ACLs and other xattrs are the restore's, and only the word
+//! is new in it.  Its mtime is the edit's, as for every file load edits
+//! (`rewrite.rs`): the source's time would claim the source's content.  A file
+//! that has the word is not written, so a second run changes nothing.
+//!
+//! What it edits: a file with one `features="..."` or `features='...'` line,
+//! which may be indented, exported or followed by a comment.  Any other (no
+//! such line, more than one assignment to `features`, an expansion in it) is
+//! left as it is, with a warning, which bko-stick-restore repeats with its
+//! result.
 //!
 //! The kernel command line (`modules=`) is never changed.
 
 use crate::load::commands::Cmd;
 
-/// Every kernel's initramfs, under the name mkinitfs gives it
+/// Remakes every kernel's initramfs, under the name mkinitfs gives it
 /// (/boot/initramfs-FLAVOR).
 const EACH_KERNEL: &str = "for k in /lib/modules/*; do mkinitfs \"${k##*/}\" || exit; done";
 
-/// `has WORD`: mkinitfs.conf's features, as mkinitfs reads them (it sources
-/// the file), name it.  `add WORD`: named there from now on, or a warning.
-/// The `x` keeps the file's last newlines through `$()`.  `there WORD`: a
-/// directory mkinitfs looks in (the file may set `features_dirs`) has it.
+/// Defines `add WORD`: mkinitfs.conf's features name WORD from now on, or a
+/// warning says why not.
+///
+/// The text is shown in the restore plan and is part of its SHA-256.
+/// `testvm/test2/tests/test_stick_restore_stacks.py` reads the literals from
+/// this file: each stays on a line of its own, indented by four spaces.
 const ADD_FEATURE: &str = concat!(
     "f=/etc/mkinitfs/mkinitfs.conf; ",
-    "has() { case \" $(unset features; . \"$f\" >/dev/null 2>&1; echo $features) \" in *\" $1 \"*) return 0 ;; esac; return 1; }; ",
-    "cant() { echo \"bko-holt: warning: the disk restored onto needs the mkinitfs feature $1, which $f doesn't name, and $2: left as it is; the restored system may not find its root\" >&2; }; ",
-    "there() { (unset features_dir; features_dirs=/etc/mkinitfs/features.d; . \"$f\" >/dev/null 2>&1; for d in $features_dirs; do [ ! -e \"$d/$1.modules\" ] || exit 0; done; exit 1); }; ",
-    "s='[[:space:]]'; p=\"$s*(export$s+)?features=\"; c=\"(($s+#.*)?$s*)\\$\"; ",
-    "dq=\"^($p\\\"[^\\\"\\$\\`\\\\\\\\]*)\\\"$c\"; sq=\"^($p'[^']*)'$c\"; ",
+    // has WORD: the features name it, as mkinitfs reads them: it sources the file.
+    "has() { ",
+    "case \" $(unset features; . \"$f\" >/dev/null 2>&1; echo $features) \" in *\" $1 \"*) return 0 ;; esac; ",
+    "return 1; }; ",
+    // cant WORD WHY: the warning.
+    "cant() { ",
+    "echo \"bko-holt: warning: the disk restored onto needs the mkinitfs feature $1, which $f doesn't name, ",
+    "and $2: left as it is; the restored system may not find its root\" >&2; }; ",
+    // there WORD: a directory mkinitfs looks in has the feature.  The file may set features_dirs.
+    "there() { ",
+    "(unset features_dir; features_dirs=/etc/mkinitfs/features.d; . \"$f\" >/dev/null 2>&1; ",
+    "for d in $features_dirs; do [ ! -e \"$d/$1.modules\" ] || exit 0; done; exit 1); }; ",
+    // The line that can be edited, in double quotes (dq: no expansion or escape in them) or
+    // single ones (sq).  \1 is all before the closing quote, \3 all after it: blanks, a comment.
+    "s='[[:space:]]'; ",
+    "p=\"$s*(export$s+)?features=\"; ",
+    "c=\"(($s+#.*)?$s*)\\$\"; ",
+    "dq=\"^($p\\\"[^\\\"\\$\\`\\\\\\\\]*)\\\"$c\"; ",
+    "sq=\"^($p'[^']*)'$c\"; ",
     "add() { ",
     "[ -f \"$f\" ] || { cant \"$1\" \"that file isn't there\"; return; }; ",
     "has \"$1\" && return; ",
     "there \"$1\" || { cant \"$1\" \"this mkinitfs has no such feature\"; return; }; ",
-    "[ \"$(grep -cE '^([^#]*[^#_[:alnum:]])?features[+]?=' \"$f\")\" = 1 ] && [ \"$(grep -cE -e \"$dq\" -e \"$sq\" \"$f\")\" = 1 ] || { cant \"$1\" \"it has no single features=\\\"...\\\" line to add it to safely\"; return; }; ",
+    // One assignment outside comments, of any form, and one that can be edited.
+    "[ \"$(grep -cE '^([^#]*[^#_[:alnum:]])?features[+]?=' \"$f\")\" = 1 ] && ",
+    "[ \"$(grep -cE -e \"$dq\" -e \"$sq\" \"$f\")\" = 1 ] || ",
+    "{ cant \"$1\" \"it has no single features=\\\"...\\\" line to add it to safely\"; return; }; ",
+    // The x keeps the file's last newlines, which $() would drop.
     "old=$(cat \"$f\"; echo x); ",
     "new=$(sed -E -e \"s/$dq/\\1 $1\\\"\\3/\" -e \"s/$sq/\\1 $1'\\3/\" \"$f\"; echo x); ",
-    "if printf %s \"${new%x}\" >\"$f\" && has \"$1\"; then echo \"bko-holt: warning: $f's features had no $1, which the disk restored onto needs: added\" >&2; ",
+    "if printf %s \"${new%x}\" >\"$f\" && has \"$1\"; then ",
+    "echo \"bko-holt: warning: $f's features had no $1, which the disk restored onto needs: added\" >&2; ",
+    // The word has no effect (the line isn't reached, or something later undoes it), or the
+    // write failed: the old text again.
     "else printf %s \"${old%x}\" >\"$f\"; cant \"$1\" \"adding it failed\"; fi; }; ",
 );
+
+/// The script that names FEATURES in mkinitfs.conf, then remakes every
+/// kernel's initramfs.
+pub(crate) fn script(features: &[&str]) -> String {
+    if features.is_empty() {
+        return EACH_KERNEL.into();
+    }
+    let adds: String = features
+        .iter()
+        .map(|word| ["add ", word, "; "].concat())
+        .collect();
+    format!("{ADD_FEATURE}{adds}{EACH_KERNEL}")
+}
 
 /// The features the disks TARGETS (kernel names) need beyond the ones every
 /// Alpine has (setup-disk's ata, scsi, usb, virtio).
@@ -63,15 +99,6 @@ pub(crate) fn features_of<'a>(targets: impl Iterator<Item = &'a str>) -> Vec<&'s
         .into_iter()
         .filter_map(|(y, w)| y.then_some(w))
         .collect()
-}
-
-/// The script that remakes every kernel's initramfs, FEATURES named first.
-pub(crate) fn script(features: &[&str]) -> String {
-    if features.is_empty() {
-        return EACH_KERNEL.into();
-    }
-    let adds: String = features.iter().map(|w| format!("add {w}; ")).collect();
-    format!("{ADD_FEATURE}{adds}{EACH_KERNEL}")
 }
 
 /// The boot stage's step, in the chroot at T.

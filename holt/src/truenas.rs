@@ -196,3 +196,341 @@ pub(crate) fn add_to_boot(mut boot: Value, t: Option<&TrueNas>) -> Value {
     }
     boot
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+    use crate::zfs_be::BeDataset;
+
+    const AT: &str = "/run/bko-holt/truenas-be-old";
+    const MOUNT: &str = "mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec boot-pool/ROOT/old/etc /run/bko-holt/truenas-be-old";
+    const UMOUNT: &str = "umount /run/bko-holt/truenas-be-old";
+
+    fn dataset(name: &str, mountpoint: &str, origin: Option<&str>) -> BeDataset {
+        BeDataset {
+            dataset: format!("boot-pool/ROOT/{name}"),
+            mountpoint: mountpoint.into(),
+            origin: origin.map(str::to_string),
+            path: None,
+        }
+    }
+
+    /// An inactive BE with an `etc` dataset.
+    fn be(name: &str) -> BootEnv {
+        // autorewritten
+        BootEnv {
+            pool: "boot-pool".into(),
+            name: name.into(),
+            dataset: format!("boot-pool/ROOT/{name}"),
+            mountpoint: "legacy".into(),
+            origin: None,
+            bootfs: false,
+            mounted: false,
+            rule: Rule::TrueNas,
+            locked: false,
+            busy: None,
+            path: format!("/run/bko-be/{name}"),
+            children: vec![
+                dataset(&format!("{name}/usr"), "/usr", None),
+                dataset(&format!("{name}/etc"), "/etc", None),
+            ],
+        }
+    }
+
+    /// The one BE's version that boot.truenas has, the commands run for it,
+    /// and the warnings.
+    fn version_of(
+        be: BootEnv,
+        t: &Tree,
+        runner: FakeRunner,
+        root: bool,
+    ) -> (Option<String>, Vec<String>, Vec<String>) {
+        // autorewritten
+        let calls = runner.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(runner), root);
+        let tn = read(&sys, &Value::Null, &[be], vec![], &|_| None);
+        let version = tn.json.str_at(&["bes", "0", "version"]);
+        let calls = calls.borrow().clone();
+        (version.map(str::to_string), calls, sys.warnings())
+    }
+
+    /// A runner whose mount of `old`'s etc shows a version file with TEXT.
+    fn mounts(t: &Tree, text: &'static str) -> FakeRunner {
+        // autorewritten
+        let file = t.p(&format!("{AT}/version"));
+        let mut runner = FakeRunner::default().with(MOUNT, "").with(UMOUNT, "");
+        runner.act = Some(std::rc::Rc::new(move |cmd, _| {
+            if cmd.starts_with("mount ") {
+                std::fs::write(&file, text).unwrap();
+            } else {
+                std::fs::remove_file(&file).unwrap();
+            }
+        }));
+        runner
+    }
+
+    /// A mark counts by its name alone: here each is a link to nothing.
+    #[test]
+    fn truenas_has_both_marks() {
+        // autorewritten
+        for (marks, want) in [
+            (&[][..], false),
+            (&MARKS[..1], false),
+            (&MARKS[1..], false),
+            (&MARKS[..], true),
+        ] {
+            let t = Tree::new("truenas-marks");
+            for mark in marks {
+                t.symlink(mark, "/gone");
+            }
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            assert_eq!(detect(&sys), want, "{marks:?}");
+        }
+    }
+
+    #[test]
+    fn the_product_is_the_version_files_first_line() {
+        // autorewritten
+        let t = Tree::new("truenas-product");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(product(&sys), None);
+        for (text, want) in [
+            ("25.10.8", Some("TrueNAS 25.10.8")),
+            ("\n 25.10.8 \r\nbuilt today\n", Some("TrueNAS 25.10.8")),
+            (" \n\n", None),
+        ] {
+            t.file("/etc/version", text);
+            assert_eq!(product(&sys).as_deref(), want, "{text:?}");
+        }
+    }
+
+    /// Every key in its order, and each look in its turn: the booted BE's
+    /// version, an inactive one's, the ESPs, then the system's version again.
+    #[test]
+    fn the_whole_record() {
+        // autorewritten
+        let t = Tree::new("truenas-record");
+        t.file(VERSION, "25.10.8\n");
+        let tools = parse(
+            r#"{"datasets": [
+                {"name": "boot-pool/ROOT", "properties": {"zectl:keep": {"value": "the parent's"}}},
+                {"name": "boot-pool/ROOT/new", "properties": {
+                    "truenas:kernel_version": {"value": "6.12"}, "zectl:keep": {"value": "True"}}},
+                {"name": "boot-pool/ROOT/new", "properties": {"zectl:keep": {"value": "a second one's"}}},
+                {"name": "boot-pool/ROOT/old", "properties": {"truenas:kernel_version": {"value": 6}}}]}"#,
+        )
+        .unwrap();
+        let mut booted = be("new");
+        booted.mounted = true;
+        booted.origin = Some("boot-pool/ROOT/old@update".into());
+        booted.children.push(dataset(
+            "new/data",
+            "/data",
+            Some("boot-pool/ROOT/old/data@update"),
+        ));
+        // An update awaiting its reboot, say: the booted BE isn't the bootfs.
+        let mut old = be("old");
+        old.bootfs = true;
+        let mut void = be("void");
+        void.rule = Rule::ZfsBootMenu;
+        let runner = mounts(&t, "25.10.7\n");
+        let calls = runner.calls.clone();
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let esp = |device: &str, label: Option<&str>| {
+            (
+                device.to_string(),
+                format!("disk of {device}"),
+                label.map(|_| "7E57-0001".to_string()),
+                label.map(str::to_string),
+            )
+        };
+        let read_esp = |device: &str| {
+            calls.borrow_mut().push(format!("read {device}"));
+            t.file(VERSION, format!("after {device}\n"));
+            match device {
+                "sda2" => Some(Value::from("its files")),
+                "sdb2" => None,
+                _ => Some(Value::Null),
+            }
+        };
+        let esps = vec![
+            esp("sda2", Some("EFI")),
+            esp("sdb2", None),
+            esp("sdc2", None),
+        ];
+        let tn = read(&sys, &tools, &[booted, void, old], esps, &read_esp);
+        let want = parse(
+            r#"{"pool": "boot-pool", "version": "after sdc2", "bes": [
+                {"name": "new", "dataset": "boot-pool/ROOT/new", "version": "25.10.8", "kernel": "6.12",
+                 "keep": "True", "active": true, "bootfs": false, "origin": "boot-pool/ROOT/old@update",
+                 "clones": [{"dataset": "boot-pool/ROOT/new/data", "origin": "boot-pool/ROOT/old/data@update"}],
+                 "locked": false},
+                {"name": "old", "dataset": "boot-pool/ROOT/old", "version": "25.10.7", "kernel": null,
+                 "keep": null, "active": false, "bootfs": true, "origin": null, "clones": [], "locked": false}],
+             "esps": [
+                {"device": "sda2", "disk": "disk of sda2", "uuid": "7E57-0001", "label": "EFI", "read": true},
+                {"device": "sdb2", "disk": "disk of sdb2", "uuid": null, "label": null, "read": false},
+                {"device": "sdc2", "disk": "disk of sdc2", "uuid": null, "label": null, "read": false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(tn.json.compact(), want.compact());
+        let got: Vec<(&str, &Value)> = tn
+            .esps
+            .iter()
+            .map(|e| (e.device.as_str(), &e.contents))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("sda2", &Value::from("its files")),
+                ("sdb2", &Value::Null),
+                ("sdc2", &Value::Null)
+            ]
+        );
+        assert_eq!(
+            *calls.borrow(),
+            [MOUNT, UMOUNT, "read sda2", "read sdb2", "read sdc2"]
+        );
+        assert!(!t.p(AT).exists());
+        assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
+    }
+
+    /// No mount is tried, and nothing said, where it can't be or needn't be.
+    #[test]
+    fn a_version_not_looked_for() {
+        // autorewritten
+        let locked = BootEnv {
+            locked: true,
+            ..be("old")
+        };
+        let mut without_etc = be("old");
+        without_etc.children.pop();
+        for (what, be, root) in [
+            ("locked", locked, true),
+            ("no etc dataset", without_etc, true),
+            ("not root", be("old"), false),
+            ("a name with a space", be("my old"), true),
+            ("a name with a slash", be("a/b"), true),
+        ] {
+            let t = Tree::new("truenas-not-looked");
+            t.file(VERSION, "25.10.8\n");
+            let got = version_of(be, &t, FakeRunner::default(), root);
+            assert_eq!(got, (None, vec![], vec![]), "{what}");
+            assert!(!t.p("/run").exists(), "{what}");
+        }
+        // The booted BE needs no mount: locked or not, by root or not.
+        let t = Tree::new("truenas-booted");
+        t.file(VERSION, "25.10.8\n");
+        let booted = BootEnv {
+            mounted: true,
+            locked: true,
+            ..be("a b")
+        };
+        let got = version_of(booted, &t, FakeRunner::default(), false);
+        assert_eq!(got, (Some("25.10.8".into()), vec![], vec![]));
+    }
+
+    /// The etc dataset by its mountpoint or by its name, the first that is
+    /// either; mount.zfs refuses `zfsutil` for a legacy one.
+    #[test]
+    fn the_etc_dataset_and_its_options() {
+        // autorewritten
+        let at = "/run/bko-holt/truenas-be-A-1_b.c+d";
+        for (first, second, want) in [
+            (
+                ("conf", "/etc"),
+                ("etc", "legacy"),
+                "ro,zfsutil,nodev,nosuid,noexec boot-pool/ROOT/A-1_b.c+d/conf",
+            ),
+            (
+                ("etc", "legacy"),
+                ("conf", "/etc"),
+                "ro,nodev,nosuid,noexec boot-pool/ROOT/A-1_b.c+d/etc",
+            ),
+        ] {
+            let mut be = be("A-1_b.c+d");
+            be.children = [("var/etc", "/var/etc"), first, second]
+                .map(|(name, mountpoint)| dataset(&format!("A-1_b.c+d/{name}"), mountpoint, None))
+                .to_vec();
+            let (_, calls, _) =
+                version_of(be, &Tree::new("truenas-etc"), FakeRunner::default(), true);
+            assert_eq!(calls, [format!("mount -t zfs -o {want} {at}")]);
+        }
+    }
+
+    #[test]
+    fn a_mount_that_fails_is_said() {
+        // autorewritten
+        // The run directory can't be made: a file is in its place.
+        let t = Tree::new("truenas-cant-make");
+        t.file("/run/bko-holt", "");
+        let (version, calls, warnings) = version_of(be("old"), &t, FakeRunner::default(), true);
+        assert_eq!((version, calls.len(), warnings.len()), (None, 0, 1));
+        let want =
+            format!("TrueNAS: can't make {AT} to read boot environment old's /etc/version: ");
+        assert!(warnings[0].starts_with(&want), "{warnings:?}");
+
+        let t = Tree::new("truenas-mount-fails");
+        let got = version_of(be("old"), &t, FakeRunner::default(), true);
+        let want = format!(
+            "TrueNAS: a read-only mount of boot-pool/ROOT/old/etc at {AT} failed, so boot.truenas doesn't say boot environment old's version"
+        );
+        assert_eq!(got, (None, vec![MOUNT.into()], vec![want]));
+    }
+
+    /// One that stays mounted was read all the same.
+    #[test]
+    fn an_unmount_that_fails_is_said() {
+        // autorewritten
+        let t = Tree::new("truenas-umount-fails");
+        let mut runner = mounts(&t, " 25.10.7\nmore\n");
+        runner.answers.remove(UMOUNT);
+        // `mounts` takes the version file away at the umount.  This umount
+        // fails, so the file must stay.
+        runner.act = runner
+            .act
+            .map(|act| -> std::rc::Rc<dyn Fn(&str, &[(&str, &str)])> {
+                std::rc::Rc::new(move |cmd, env| {
+                    if cmd == MOUNT {
+                        act(cmd, env)
+                    }
+                })
+            });
+        let (version, _, warnings) = version_of(be("old"), &t, runner, true);
+        assert_eq!(version.as_deref(), Some("25.10.7"));
+        let want = format!(
+            "TrueNAS: boot-pool/ROOT/old/etc is still mounted read-only at {AT}; `umount {AT}` when this dump is done"
+        );
+        assert_eq!(warnings, [want]);
+    }
+
+    /// A blank version file is no version, and no warning.
+    #[test]
+    fn a_blank_version_is_none() {
+        let t = Tree::new("truenas-blank");
+        let (version, calls, warnings) = version_of(be("old"), &t, mounts(&t, " \n"), true);
+        assert_eq!((version, calls.len(), warnings.len()), (None, 2, 0));
+    }
+
+    #[test]
+    fn the_boot_section_gets_it_last() {
+        // autorewritten
+        let tn = TrueNas {
+            json: Value::from("T"),
+            esps: vec![],
+        };
+        let boot = parse(r#"{"loader": 1, "esps": []}"#).unwrap();
+        let with = add_to_boot(boot.clone(), Some(&tn));
+        assert_eq!(
+            with.compact(),
+            parse(r#"{"loader": 1, "esps": [], "truenas": "T"}"#)
+                .unwrap()
+                .compact()
+        );
+        assert_eq!(add_to_boot(boot.clone(), None), boot);
+        assert_eq!(add_to_boot(Value::Null, Some(&tn)), Value::Null);
+    }
+}

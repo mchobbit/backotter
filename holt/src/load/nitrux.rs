@@ -35,78 +35,139 @@ pub fn of(layout: &Value) -> Option<&Value> {
 }
 
 /// The check of a restored Nitrux at T, as a shell script; D is the dump's
-/// `boot.nitrux`.
+/// `boot.nitrux`.  It checks three things:
 ///
-/// The filesystems mounted at /, /home and /var/lib have the UUIDs fstab
-/// and the kernel line name and the labels NUTS and the rescue entry find
-/// them by; nothing mounted at one is a failure.  grub.cfg is there, and
-/// has an entry as 10_linux writes it: in the entry, `cryptomount -u` of
-/// the root's container (when it's in one), then a `linux` line with
-/// `root=UUID=<root>` whose last `root=` (initramfs-tools takes the last)
-/// is that or `/dev/mapper/luks-<container>`, with `cryptdevice=UUID=` of
-/// the container when it's the mapper.  The `cryptomount` before every
-/// entry (the font's) and the Intel Xe entry, which opens nothing, don't
-/// count.
+/// - The filesystems mounted at /, /home and /var/lib are the source's
+///   (`CHECK_FUNCTIONS`, `mnt`).
+/// - grub.cfg is there, has an entry as `10_linux` writes it, and what its
+///   entries for this system load is on the restored `/` (`ENTRIES_AWK`
+///   reads them, `CHECK_ENTRIES` judges them).
+/// - GRUB is on the ESP.
 ///
-/// The entries that start this system (a `linux` line naming the root by
-/// its UUID, its label or its container's mapper name, or under a `search`
-/// for the root's UUID or label) are Nitrux's own: their last `root=` is
-/// one of those, and each kernel and initramfs they load is a non-empty
-/// file on the restored `/` (a path under `($root)` is one on it; another
-/// device's, or one with a variable in it, can't be checked: a warning).
-/// Another system's entries (os-prober's, a 40_custom one) are only
-/// warned of: a missing file, a `search` for another filesystem.  GRUB is
-/// on the ESP.  The errors come last, ended by a count, so the last lines
-/// of a failure (all the terminal shows of it) name what failed.
+/// The errors come last, after the warnings, ended by a count, so the last
+/// lines of a failure (all the terminal shows of it) name what failed.  Only
+/// a T that `readlink -f` can't resolve ends the check at once, without a
+/// word.
+///
+/// The constants are fixed text.  The dump's values go through
+/// `shell_quote`; one it lacks is empty.
 pub fn check_script(t: &str, d: &Value) -> String {
+    // autorewritten
     use super::shell_quote;
-    let get = |k: &str| shell_quote(d.get(k).and_then(Value::as_str).unwrap_or_default());
-    format!(
-        r#"set -f; t=$(readlink -f {t}) || exit 1; root={root}; luks={luks}; esp={esp}; label={label}; errs=; nbad=0
-err() {{ errs="${{errs}}Nitrux: $*
-"; nbad=$((nbad + 1)); }}
-warn() {{ echo "Nitrux: warning: $*" >&2; }}
-mnt() {{
+    let value = |key| shell_quote(d.get_str(key).unwrap_or_default());
+    let variables = format!(
+        "set -f; t=$(readlink -f {}) || exit 1; root={}; luks={}; esp={}; label={}; errs=; nbad=0\n",
+        shell_quote(t),
+        value("root_uuid"),
+        value("root_luks_uuid"),
+        value("esp_uuid"),
+        value("root_label"),
+    );
+    let mounts = format!(
+        "mnt / \"$root\" \"$label\"\nmnt /home {} {}\nmnt /var/lib {} {}\n",
+        value("home_uuid"),
+        value("home_label"),
+        value("var_lib_uuid"),
+        value("var_lib_label"),
+    );
+    // Inside the script's single quotes, each of awk's own is '"'"'.
+    let awk = ENTRIES_AWK.replace('\'', r#"'"'"'"#);
+    let entries = format!(
+        r#"cfg="$t/boot/grub/grub.cfg"; n=0; main=0; out=
+if [ -f "$cfg" ]; then
+  out=$(awk -v root="$root" -v luks="$luks" -v label="$label" '{awk}' "$cfg" | sort -u)
+else err "/boot/grub/grub.cfg isn't there"; fi
+"#
+    );
+    let grub = format!(
+        r#"[ -s "$t/boot/efi/{GRUB_EFI}" ] || err "/boot/efi/{GRUB_EFI} (GRUB, which the UEFI entry starts) isn't on the restored ESP"
+"#
+    );
+    [
+        &variables,
+        CHECK_FUNCTIONS,
+        &mounts,
+        &entries,
+        CHECK_ENTRIES,
+        &grub,
+        CHECK_VERDICT,
+    ]
+    .concat()
+}
+
+/// `err TEXT` keeps an error for the end, `warn TEXT` says a warning at
+/// once.  `mnt PLACE UUID LABEL`: the filesystem mounted at PLACE has the UUID
+/// that fstab and the kernel line name, and the label that NUTS and the
+/// rescue entry find it by.  Nothing mounted at PLACE is an error; an empty
+/// UUID is no check at all, an empty LABEL none of the label.
+const CHECK_FUNCTIONS: &str = r#"err() { errs="${errs}Nitrux: $*
+"; nbad=$((nbad + 1)); }
+warn() { echo "Nitrux: warning: $*" >&2; }
+mnt() {
   [ -n "$2" ] || return 0
-  u=$(findmnt -n -o UUID -M "$t${{1%/}}" 2>/dev/null) || u=
+  u=$(findmnt -n -o UUID -M "$t${1%/}" 2>/dev/null) || u=
   if [ -z "$u" ]; then err "nothing is mounted at $1 in the restored tree (it should be the filesystem $2)"; return; fi
   [ "$u" = "$2" ] || err "the filesystem at $1 is $u, not $2, which fstab and the kernel line name"
-  [ -z "$3" ] || {{ l=$(findmnt -n -o LABEL -M "$t${{1%/}}" 2>/dev/null) || l=; [ "$l" = "$3" ] || err "the filesystem at $1 is labelled '$l', not '$3', which NUTS and the rescue entry find it by"; }}
-}}
-mnt / "$root" "$label"
-mnt /home {home} {home_label}
-mnt /var/lib {varlib} {varlib_label}
-cfg="$t/boot/grub/grub.cfg"; n=0; main=0; out=
-if [ -f "$cfg" ]; then
-  out=$(awk -v root="$root" -v luks="$luks" -v label="$label" '
-    function flat(u) {{ gsub("-", "", u); return tolower(u) }}
-    function reset() {{ inent = 0; name = ""; crypt = 0; srch = 0 }}
-    BEGIN {{ reset(); fl = flat(luks); mapper = "/dev/mapper/luks-" luks }}
-    $1 == "menuentry" || $1 == "submenu" {{ reset(); inent = ($1 == "menuentry"); name = $0; if (match($0, /'"'"'[^'"'"']*'"'"'/)) name = substr($0, RSTART + 1, RLENGTH - 2); next }}
-    $1 == "}}" {{ reset(); next }}
-    inent && $1 == "cryptomount" {{ for (i = 2; i <= NF; i++) if ($i != "-u" && flat($i) == fl && fl != "") crypt = 1 }}
-    inent && $1 == "search" {{ f = ""; for (i = 2; i <= NF; i++) {{ if ($i == "--fs-uuid" || $i == "-u") f = "u"; else if ($i == "--label" || $i == "-l") f = "l"; else if ($i !~ /^-/) {{ if ((f == "u" && $i == root) || (f == "l" && $i == label)) srch = 1; break }} }} }}
-    $1 == "search" {{ f = 0; for (i = 2; i <= NF; i++) {{ if ($i == "--fs-uuid" || $i == "-u") f = 1; else if (f && $i !~ /^-/) {{ print "search", $i; break }} }} }}
-    function path(p) {{ gsub(/^["'"'"']|["'"'"']$/, "", p); sub(/^\(\$root\)/, "", p); return p }}
-    inent && $1 ~ /^linux(16|efi)?$/ {{
+  [ -z "$3" ] || { l=$(findmnt -n -o LABEL -M "$t${1%/}" 2>/dev/null) || l=; [ "$l" = "$3" ] || err "the filesystem at $1 is labelled '$l', not '$3', which NUTS and the rescue entry find it by"; }
+}
+"#;
+
+/// The awk program that reads grub.cfg.  An entry is this system's own
+/// (`ours`) when a `linux` line's root= names the root by its UUID, its
+/// label or its container's mapper name, or when a `search` for the root's
+/// UUID or label comes before that line in it.  What it prints, a line each
+/// (`check_script` sorts them and keeps each once, `sort -u`):
+///
+/// - `main TITLE`: an entry as `10_linux` writes it.  In it,
+///   `cryptomount -u` of the root's container (when the root is in one),
+///   its UUID with or without its dashes (hence `flat`), then a `linux`
+///   line with `root=UUID=<root>` whose last root=
+///   (initramfs-tools takes the last) is that or
+///   `/dev/mapper/luks-<container>`, with `cryptdevice=UUID=` of the
+///   container when it's the mapper.  The `cryptomount` before every entry
+///   (the font's) and the Intel Xe entry, which opens nothing, don't count.
+/// - `lastroot ROOT TITLE`: one of ours whose last root= doesn't name the root.
+/// - `file ours|other linux|initrd PATH`: what an entry loads, PATH without
+///   its quotes and `($root)`, which is the restored `/`.
+/// - `search UUID`: a `search` by UUID, in an entry or not.
+const ENTRIES_AWK: &str = r#"
+    function flat(u) { gsub("-", "", u); return tolower(u) }
+    function reset() { inent = 0; name = ""; crypt = 0; srch = 0 }
+    BEGIN { reset(); fl = flat(luks); mapper = "/dev/mapper/luks-" luks }
+    $1 == "menuentry" || $1 == "submenu" { reset(); inent = ($1 == "menuentry"); name = $0; if (match($0, /'[^']*'/)) name = substr($0, RSTART + 1, RLENGTH - 2); next }
+    $1 == "}" { reset(); next }
+    inent && $1 == "cryptomount" { for (i = 2; i <= NF; i++) if ($i != "-u" && flat($i) == fl && fl != "") crypt = 1 }
+    inent && $1 == "search" { f = ""; for (i = 2; i <= NF; i++) { if ($i == "--fs-uuid" || $i == "-u") f = "u"; else if ($i == "--label" || $i == "-l") f = "l"; else if ($i !~ /^-/) { if ((f == "u" && $i == root) || (f == "l" && $i == label)) srch = 1; break } } }
+    $1 == "search" { f = 0; for (i = 2; i <= NF; i++) { if ($i == "--fs-uuid" || $i == "-u") f = 1; else if (f && $i !~ /^-/) { print "search", $i; break } } }
+    function path(p) { gsub(/^["']|["']$/, "", p); sub(/^\(\$root\)/, "", p); return p }
+    inent && $1 ~ /^linux(16|efi)?$/ {
       byuuid = 0; last = ""; cd = 0; ours = srch
-      for (i = 3; i <= NF; i++) {{
-        if ($i ~ /^root=/) {{ last = substr($i, 6); if (last == "UUID=" root || (label != "" && last == "LABEL=" label) || (luks != "" && last == mapper)) ours = 1; if (last == "UUID=" root) byuuid = 1 }}
+      for (i = 3; i <= NF; i++) {
+        if ($i ~ /^root=/) { last = substr($i, 6); if (last == "UUID=" root || (label != "" && last == "LABEL=" label) || (luks != "" && last == mapper)) ours = 1; if (last == "UUID=" root) byuuid = 1 }
         if (luks != "" && index($i, "cryptdevice=UUID=" luks ":") == 1) cd = 1
-      }}
+      }
       cur = ours
       if (ours && !(last == "UUID=" root || (label != "" && last == "LABEL=" label) || (luks != "" && last == mapper))) print "lastroot", (last == "" ? "(none)" : last), name
       if (byuuid && (luks == "" || (crypt && (last == "UUID=" root || (last == mapper && cd))))) print "main", name
       print "file", (ours ? "ours" : "other"), "linux", path($2)
       next
-    }}
-    inent && $1 ~ /^initrd(16|efi)?$/ {{ for (i = 2; i <= NF; i++) print "file", (cur ? "ours" : "other"), "initrd", path($i) }}
-  ' "$cfg" | sort -u)
-else err "/boot/grub/grub.cfg isn't there"; fi
-while read -r w a b c; do
+    }
+    inent && $1 ~ /^initrd(16|efi)?$/ { for (i = 2; i <= NF; i++) print "file", (cur ? "ours" : "other"), "initrd", path($i) }
+  "#;
+
+/// What `ENTRIES_AWK` found, judged.  The entries that start this system are
+/// Nitrux's own: a last root= that doesn't name the root is an error, and so is a
+/// kernel or initramfs that isn't a non-empty file on the restored `/`.
+/// Another system's entries (os-prober's, a `40_custom` one) are only warned
+/// of: a missing file, a `search` for a filesystem that is neither the root
+/// nor the ESP.  A path on another device, or with a variable in it, can't
+/// be checked: a warning, whosever the entry is.  A grub.cfg with no entry
+/// that starts this system, or with none as `10_linux` writes it, is an
+/// error.
+const CHECK_ENTRIES: &str = r#"while read -r w a b c; do
   case $w in
     main) main=$((main + 1)) ;;
-    lastroot) err "grub.cfg: the entry '$b${{c:+ $c}}' starts this system, but its last root= (the one initramfs-tools takes) is '$a'" ;;
+    lastroot) err "grub.cfg: the entry '$b${c:+ $c}' starts this system, but its last root= (the one initramfs-tools takes) is '$a'" ;;
     search) [ "$a" = "$root" ] || [ "$a" = "$esp" ] || warn "grub.cfg searches for the filesystem $a, which is neither the root ($root) nor the ESP ($esp): another system's entry" ;;
     file)
       [ "$a" = ours ] && [ "$b" = linux ] && n=$((n + 1))
@@ -125,21 +186,12 @@ if [ -f "$cfg" ] && [ "$main" = 0 ]; then
   if [ -n "$luks" ]; then err "grub.cfg has no entry as 10_linux writes it: one that opens the root's container ($luks) with cryptomount and starts the root by its UUID ($root), with root=UUID=$root or root=/dev/mapper/luks-$luks (and cryptdevice=UUID=$luks:...) last"
   else err "grub.cfg has no entry as 10_linux writes it: one that starts the root by its UUID ($root)"; fi
 fi
-[ -s "$t/boot/efi/{GRUB_EFI}" ] || err "/boot/efi/{GRUB_EFI} (GRUB, which the UEFI entry starts) isn't on the restored ESP"
-[ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "Nitrux: $nbad of the things its start needs aren't in the restored tree" >&2; exit 1; }}
+"#;
+
+/// The errors and their count, or what was found in place.
+const CHECK_VERDICT: &str = r#"[ -z "$errs" ] || { printf %s "$errs" >&2; echo "Nitrux: $nbad of the things its start needs aren't in the restored tree" >&2; exit 1; }
 echo "Nitrux: $n kernels with their initramfs, grub.cfg and GRUB in place"
-"#,
-        t = shell_quote(t),
-        root = get("root_uuid"),
-        luks = get("root_luks_uuid"),
-        home = get("home_uuid"),
-        varlib = get("var_lib_uuid"),
-        esp = get("esp_uuid"),
-        label = get("root_label"),
-        home_label = get("home_label"),
-        varlib_label = get("var_lib_label"),
-    )
-}
+"#;
 
 impl Builder<'_> {
     /// What isn't restored on Nitrux (plan problems).  D is `boot.nitrux`.

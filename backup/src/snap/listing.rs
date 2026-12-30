@@ -125,7 +125,7 @@ fn failed_at(path: &Path) -> impl FnOnce(std::io::Error) -> String {
 }
 
 /// The package managers' databases (Run step 10: "a live-read root whose
-/// package database moved fails the run"): a file, or a folder whose own
+/// package database moved fails the run"): each a file, or a folder whose own
 /// entries are marked too.  dpkg, rpm (both places), pacman, apk, xbps,
 /// Portage (its merge counter), eopkg, Slackware's pkgtools.
 pub const PACKAGE_DBS: &[&str] = &[
@@ -140,33 +140,48 @@ pub const PACKAGE_DBS: &[&str] = &[
     "/var/lib/pkgtools/packages",
 ];
 
-/// The marks of each of PATHS under ROOT (a path's own, and for a folder
-/// each entry directly in it): `path` and `mode size mtime ctime`.  What
-/// isn't there is left out; no link is followed.
+/// The marks of each of PATHS under ROOT, and for a folder of each entry
+/// directly in it: the path, and its `mode size mtime ctime`.  What isn't
+/// there is left out, and so are a folder's entries that can't be read; no
+/// link is followed.
 pub fn package_marks(root: &Path, paths: &[String]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let show = |m: &std::fs::Metadata| {
-        let k = Marks::of(m);
-        format!(
-            "{:o} {} {}.{:09} {}.{:09}",
-            k.mode, k.size, k.mtime.0, k.mtime.1, k.ctime.0, k.ctime.1
-        )
-    };
-    for p in paths {
-        let at = root.join(p.trim_start_matches('/'));
-        let Ok(m) = std::fs::symlink_metadata(&at) else {
+    // autorewritten
+    let mut marks = BTreeMap::new();
+    for path in paths {
+        // `join` would drop ROOT before an absolute path.
+        let at = root.join(path.trim_start_matches('/'));
+        let Ok(meta) = std::fs::symlink_metadata(&at) else {
             continue;
         };
-        out.insert(p.clone(), show(&m));
-        if m.is_dir() {
-            for e in std::fs::read_dir(&at).into_iter().flatten().flatten() {
-                if let Ok(n) = std::fs::symlink_metadata(e.path()) {
-                    out.insert(format!("{p}/{}", e.file_name().to_string_lossy()), show(&n));
-                }
+        marks.insert(path.clone(), marks_line(&meta));
+        if !meta.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                let name = entry.file_name();
+                let key = format!("{path}/{}", name.to_string_lossy());
+                marks.insert(key, marks_line(&meta));
             }
         }
     }
-    out
+    marks
+}
+
+/// META's marks as `mode size mtime ctime`: the mode octal, the times in
+/// seconds with nine decimals.
+fn marks_line(meta: &std::fs::Metadata) -> String {
+    // autorewritten
+    let Marks {
+        mode,
+        size,
+        mtime,
+        ctime,
+    } = Marks::of(meta);
+    format!(
+        "{mode:o} {size} {}.{:09} {}.{:09}",
+        mtime.0, mtime.1, ctime.0, ctime.1
+    )
 }
 
 /// The most differences said.

@@ -1,6 +1,6 @@
 # Two unmounted ESPs with one PARTUUID: run sheet
 
-Written 2026-12-30, **not run.** It starts only on the user's word.
+Written 2026-12-30, **run the same day (see Results).** It starts only on the user's word.
 
 What it answers: does `fix/holt-twin-esp` bring back each of two such ESPs with its own files, in a real
 stick backup and restore, where bko-holt without it loses the files of one? The fix changes what a
@@ -89,3 +89,15 @@ PID && kill -TERM PID"`. The run frees its room by itself; the janitor clears th
 ## Not tested
 
 Copies on a RAID, an ESP with a real loader, the first boot of the restored system, and real hardware.
+
+## Results
+
+Run on 2026-12-30, 19:38 to 19:49, from gmkthree by plain commands through `ssh bigfoot`: base on chopin,
+fix on cinqcent. **Every line is `ok`.**
+
+| | base | fix |
+|---|---|---|
+| one PARTUUID, two volume IDs | `8.1` came back with no files, `9.1` with its own | both with their own |
+| one PARTUUID, one volume ID | `8.2` came back with no files, `9.2` with its own | both with their own |
+| the restore | exit 0, `RESULT: PASS`: the loss isn't said | exit 0, `RESULT: PASS` |
+| places in the backup | two, for four ESPs | four |

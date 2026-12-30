@@ -93,49 +93,48 @@ fn with_id(b: &mut [u8], id: (u32, u32)) -> Result<(), String> {
 }
 
 /// Where the copy of superblock B in cylinder group CG is, in bytes
-/// (`cgsblock`): an old UFS1's groups each start somewhat further on.
+/// (`cgsblock`): an old UFS1's groups each start somewhat further on.  None:
+/// further than 64 bits go, so B is damaged.
 fn copy_at(b: &[u8], cg: u32) -> Option<u64> {
-    let of = |at: usize| u64::from(le32(b, at));
-    let shift = if le32(b, MAGIC) == UFS1_MAGIC {
-        of(OLD_CGOFFSET).checked_mul(u64::from(cg & !le32(b, OLD_CGMASK)))?
-    } else {
-        0
-    };
-    of(FPG)
-        .checked_mul(u64::from(cg))?
-        .checked_add(shift)?
-        .checked_add(of(SBLKNO))?
-        .checked_mul(of(FSIZE))
+    // autorewritten
+    let field = |at| u64::from(le32(b, at));
+    let mut start = field(FPG).checked_mul(u64::from(cg))?;
+    if le32(b, MAGIC) == UFS1_MAGIC {
+        let steps = u64::from(cg & !le32(b, OLD_CGMASK));
+        let shift = field(OLD_CGOFFSET).checked_mul(steps)?;
+        start = start.checked_add(shift)?;
+    }
+    // In fragments, up to the last step.
+    start.checked_add(field(SBLKNO))?.checked_mul(field(FSIZE))
 }
 
 /// Gives the UFS on F the ID; how many superblocks have it now.
 fn set(f: &File, id: (u32, u32)) -> Result<u32, String> {
-    let mut b = vec![0u8; ROOM];
-    let mut found = None;
-    for (off, magic) in [(65536u64, UFS2_MAGIC), (8192, UFS1_MAGIC)] {
-        if f.read_exact_at(&mut b, off).is_ok() && le32(&b, MAGIC) == magic {
-            found = Some((off, magic));
-            break;
-        }
-    }
-    let (at, magic) = found.ok_or("no UFS on it")?;
-    let main = b.clone();
-    with_id(&mut b, id)?;
+    // autorewritten
+    // The search reads into it, and stops with the superblock there.
+    let mut main = vec![0; ROOM];
+    let (main_at, magic) = [(65536, UFS2_MAGIC), (8192, UFS1_MAGIC)]
+        .into_iter()
+        .find(|&(at, magic)| f.read_exact_at(&mut main, at).is_ok() && le32(&main, MAGIC) == magic)
+        .ok_or("no UFS on it")?;
+    with_id(&mut main, id)?;
     // The copies first: should this stop between, the main one is still the
     // old, and a second run does it all again.
     let mut done = 1u32;
+    let mut copy = vec![0; ROOM];
     for cg in 0..le32(&main, NCG) {
-        let Some(off) = copy_at(&main, cg) else { break };
-        let mut c = vec![0u8; ROOM];
-        if f.read_exact_at(&mut c, off).is_err() {
+        let Some(at) = copy_at(&main, cg) else { break };
+        if f.read_exact_at(&mut copy, at).is_err() {
+            // Past the device's end, most likely, and so would later ones be.
             break;
         }
-        if le32(&c, MAGIC) == magic && with_id(&mut c, id).is_ok() {
-            f.write_all_at(&c, off).map_err(|e| e.to_string())?;
+        // What is no copy, or a damaged one, stays as it is.
+        if le32(&copy, MAGIC) == magic && with_id(&mut copy, id).is_ok() {
+            f.write_all_at(&copy, at).map_err(|e| e.to_string())?;
             done = done.saturating_add(1);
         }
     }
-    f.write_all_at(&b, at).map_err(|e| e.to_string())?;
+    f.write_all_at(&main, main_at).map_err(|e| e.to_string())?;
     match f.sync_all() {
         Err(e) if !super::writetable::sync_unsupported(&e) => Err(e.to_string()),
         _ => Ok(done),

@@ -691,30 +691,44 @@ fn walk_all(
     }
 }
 
-cfg_select! {
-    all(
-        target_os = "linux",
-        target_pointer_width = "64",
-        target_endian = "little",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "riscv64"
-        )
-    ) => {
-        use kernel::give_way;
+// Plain cfgs, not cfg_select!: it needs Rust 1.95, and Haiku's newest is 1.94.1.
+#[cfg(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+))]
+mod running {
+    use super::{Open, kernel};
+    pub(super) use kernel::give_way;
 
-        /// The running system's (`kernel::Mounted`).
-        pub(crate) const RUNNING: Option<Open> =
-            Some(|at| Ok(Box::new(kernel::Mounted::open(at)?)));
-    }
-    _ => {
-        fn give_way() {}
-
-        /// None: `kernel` isn't built for this system.
-        pub(crate) const RUNNING: Option<Open> = None;
-    }
+    /// The running system's (`kernel::Mounted`).
+    pub(crate) const RUNNING: Option<Open> = Some(|at| Ok(Box::new(kernel::Mounted::open(at)?)));
 }
+#[cfg(not(all(
+    target_os = "linux",
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    )
+)))]
+mod running {
+    use super::Open;
+
+    pub(super) fn give_way() {}
+
+    /// None: `kernel` isn't built for this system.
+    pub(crate) const RUNNING: Option<Open> = None;
+}
+pub(crate) use running::RUNNING;
+use running::give_way;
 
 /// The running kernel's: `BTRFS_IOC_TREE_SEARCH_V2` on an open directory of
 /// the btrfs.

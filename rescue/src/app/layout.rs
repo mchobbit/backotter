@@ -72,7 +72,7 @@ use std::path::{Path, PathBuf};
 use super::holt_args::HoltCmd;
 use super::strings as s;
 use super::sys;
-use super::time;
+use super::time::{self, Zone};
 use super::{document, raw_lines, same_version, wait, App, Go, Problem};
 use crate::json::{self, Value};
 use crate::text::{cap, Clean};
@@ -171,6 +171,11 @@ fn stamp_time(stamp: &str) -> Option<i64> {
     is_time.then(|| time::days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
+/// The JSON in a file's bytes.
+fn parsed(bytes: &[u8]) -> Option<Value> {
+    json::parse(std::str::from_utf8(bytes).ok()?).ok()
+}
+
 /// How long the plain file at PATH is.  None: there is nothing, or something
 /// else, a link too.
 fn plain_size(path: &Path) -> Option<u64> {
@@ -196,7 +201,18 @@ fn is_refusal(run: &sys::Output, code: &str) -> bool {
 }
 
 impl App {
-    /// The layout file and its headers' count gone, the file zeroed first.
+    /// FILE is the chosen snapshot's layout from now on, and keeps HEADERS
+    /// LUKS2 headers.  OWN: the snapshot itself held it.
+    fn use_layout(&mut self, file: &Path, headers: u64, own: bool) {
+        self.layout = Some(file.to_path_buf());
+        self.layout_headers = headers;
+        self.layout_for = self.snap.clone();
+        self.layout_own = own;
+    }
+}
+
+impl App {
+    /// The layout file wiped, and all that was known of it forgotten.
     pub(crate) fn forget_layout(&mut self) {
         if let Some(p) = self.layout.take() {
             sys::wipe_file(&p);
@@ -209,72 +225,73 @@ impl App {
     }
 
     /// The layout file for the chosen snapshot: found the first time, then
-    /// the same file.  Err is why there is none.
+    /// the same file.
     pub(crate) fn layout_file(&mut self, ui: &mut dyn Ui) -> Result<PathBuf, LayoutErr> {
-        if let Some(p) = &self.layout {
-            if p.is_file() && self.layout_for == self.snap {
-                return Ok(p.clone());
-            }
+        // autorewritten
+        if let Some(p) = self.layout.as_ref().filter(|p| p.is_file() && self.layout_for == self.snap) {
+            return Ok(p.clone());
         }
         self.forget_headers();
         self.forget_layout();
-        // An old stick's snapshot (in its old folder or one moved to the
-        // one layout): the layout saved with it.
+        // An old stick's snapshot, in its old folder or one moved to the one
+        // layout: the layout saved with it.
         if self.snap_from_old_folder() {
             return self.old_layout().map_err(LayoutErr::None);
         }
-        // The snapshot's own first, then the stick's copy.
-        let asked = match self.snapshot_layout(ui).map_err(LayoutErr::Go)? {
+        match self.snapshot_layout(ui).map_err(LayoutErr::Go)? {
             Own::Written(p) => {
                 if self.differs_from_stick(&p) {
                     self.layout_note = Some(s::LAYOUT_DIFFERS.to_string());
                 }
-                return Ok(p);
+                Ok(p)
             }
-            Own::NoneThere => true,
-            Own::NotAsked => false,
-        };
-        let p = self.stick_layout(asked).map_err(LayoutErr::None)?;
-        if asked {
-            self.layout_none_in_backup = true;
-            if let Some(m) = self.chosen().cloned() {
-                // A bko-holt that doesn't pass layouts_since on (open
-                // question 32): the backup may be one made since then
-                // without its own.  A row with the member, even null, is
-                // from a bko-holt that passes it on (from 26a79e4a).
-                let when = self.machine_when(&m);
-                self.layout_note = Some(if self.holt_since || m.layouts_since_sent {
-                    s::layout_from_stick(&when)
-                } else {
-                    s::layout_from_stick_unsure(&when)
-                });
+            Own::NoneThere => {
+                let p = self.stick_layout(true).map_err(LayoutErr::None)?;
+                self.layout_none_in_backup = true;
+                self.layout_note = self.stick_copy_note();
+                Ok(p)
             }
+            Own::NotAsked => self.stick_layout(false).map_err(LayoutErr::None),
         }
-        Ok(p)
     }
 
-    /// An old stick's folder's layout for the chosen snapshot (scan.rs;
+    /// What Disks says of the stick's copy, used for a backup that holds no
+    /// layout.
+    ///
+    /// The backup may be one made since `layouts_since` that lost its own.
+    /// Only a bko-holt that passes that time on can tell (open question 32):
+    /// one that lists `layouts_since`, or that gave the machine's row the
+    /// member, even null (from 26a79e4a).
+    fn stick_copy_note(&self) -> Option<String> {
+        let m = self.chosen()?;
+        let written = self.machine_when(m);
+        let can_tell = self.holt_since || m.layouts_since_sent;
+        Some(if can_tell { s::layout_from_stick(&written) } else { s::layout_from_stick_unsure(&written) })
+    }
+
+    /// The layout an old stick's folder saved for the chosen snapshot (scan.rs;
     /// bko-stick-restore's choice): the newest of its `layouts/STAMP.json`
     /// saved no later than the snapshot, else its `layout.json`.  Its
     /// snapshots are of `/mnt/bko-src` and carry none of their own, and
     /// their `/mnt/bko-src/.bko-holt/system.json` is the installed
     /// system's, never asked.  Copied into the session's directory: the
-    /// folder is only read.  Err is why there is none.
+    /// folder is only read.
     fn old_layout(&mut self) -> Result<PathBuf, NoLayout> {
-        let f = self.store_found().cloned().ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_NONE))?;
-        let snap = self.snap.as_ref().and_then(|id| self.snaps.iter().find(|x| &x.id == id)).cloned().ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_NONE))?;
-        let stamp = super::time::stamp(snap.time);
-        let src = f.old_layout_for(&stamp).ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_NONE))?.to_string();
-        let saved = f.layouts.iter().find(|l| l.path == src).map(|l| l.stamp.clone());
-        let bytes = self.sys.read(Path::new(&src), OLD_LAYOUT_MAX).ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_UNREADABLE))?;
-        let v = std::str::from_utf8(&bytes).ok().and_then(|t| crate::json::parse(t).ok()).ok_or_else(|| NoLayout::said(s::LAYOUT_OLD_UNREADABLE))?;
-        let headers = v.at(&["storage", "luks_headers"]).and_then(crate::json::Value::as_array).map_or(0, Vec::len);
-        let out = self.session.bytes_file(NAME, &bytes).map_err(|_| NoLayout::said(s::LAYOUT_OLD_UNREADABLE))?;
-        self.layout = Some(out.clone());
-        self.layout_headers = headers as u64;
-        self.layout_for = self.snap.clone();
-        self.layout_own = false;
-        let when = saved.as_deref().and_then(stamp_time).map(|t| super::time::Zone::Utc.show(t, 0));
+        // autorewritten
+        let none = || NoLayout::said(s::LAYOUT_OLD_NONE);
+        let unreadable = || NoLayout::said(s::LAYOUT_OLD_UNREADABLE);
+        let folder = self.store_found().ok_or_else(none)?;
+        let snap = self.snaps.iter().find(|x| Some(&x.id) == self.snap.as_ref()).ok_or_else(none)?;
+        let saved = folder.old_layout_for(&time::stamp(snap.time)).ok_or_else(none)?;
+        // `layout.json` has no stamp: when it was saved isn't known.
+        let stamp = folder.layouts.iter().find(|l| l.path == saved).map(|l| l.stamp.as_str());
+        let when = stamp.and_then(stamp_time).map(|t| Zone::Utc.show(t, 0));
+
+        let bytes = self.sys.read(Path::new(saved), OLD_LAYOUT_MAX).ok_or_else(unreadable)?;
+        let layout = parsed(&bytes).ok_or_else(unreadable)?;
+        let headers = layout.arr_at(&["storage", "luks_headers"]).len();
+        let out = self.session.bytes_file(NAME, &bytes).map_err(|_| unreadable())?;
+        self.use_layout(&out, headers as u64, false);
         self.layout_note = Some(s::layout_from_old(when.as_deref()));
         Ok(out)
     }

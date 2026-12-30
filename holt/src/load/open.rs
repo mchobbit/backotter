@@ -288,69 +288,73 @@ impl Builder<'_> {
     /// LUKS: the container read back, then `cryptsetup open` with the key
     /// it was made or written back with (KEY: --key-file's, or load's
     /// temporary key; None asks on the terminal, text mode only), unless
-    /// /dev/mapper/OPEN_AS (as `dm_escaped` has it) is there.
+    /// its node is there: `/dev/mapper/OPEN_AS`, as device-mapper escapes
+    /// that name (`dm_escaped`).
     pub(crate) fn open_luks(&mut self, under: &str, dev: &str, open_as: &str, key: Option<&str>) {
+        // autorewritten
         self.open_check(under, dev, true);
+        let name = crate::sys::dm_escaped(open_as);
+        let node = format!("/dev/mapper/{name}");
+        let uuid = self.layout.content(under).and_then(|c| c.get_str("uuid"));
+        // (For assemble's vgcfgrestore: LVM can take the mapping's name for an
+        // LV's, load/vgname.rs.)
         self.opened.push(super::vgname::Opened {
-            name: crate::sys::dm_escaped(open_as),
-            uuid: self.layout.content(under).and_then(|c| c.get_str("uuid")).map(str::to_string),
+            name,
+            uuid: uuid.map(str::to_string),
         });
-        let mut o = vec!["cryptsetup".to_string(), "open".into()];
-        if let Some(k) = key {
-            o.push(format!("--key-file={k}"));
-        }
-        o.push(dev.to_string());
-        o.push(open_as.to_string());
-        let open = o.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-        let mapper = format!("/dev/mapper/{}", crate::sys::dm_escaped(open_as));
-        let node = shell_quote(&mapper);
-        self.openers.push(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &format!("[ -e {node} ] || {open} || exit; {}", on_members(&mapper, &[dev])),
-            ])
-            .why(format!(
-                "LUKS on {dev}: opened as {open_as}, nothing made (unless it is open already); then it must be open on {dev}"
-            )),
+
+        let key_option = key.map(|k| format!("--key-file={k}"));
+        let mut open = vec!["cryptsetup", "open"];
+        open.extend(key_option.as_deref());
+        open.extend([dev, open_as]);
+        let script = format!(
+            "[ -e {node_word} ] || {open} || exit; {check}",
+            node_word = shell_quote(&node),
+            open = quoted(&open),
+            check = on_members(&node, &[dev]),
         );
+        let why = format!(
+            "LUKS on {dev}: opened as {open_as}, nothing made (unless it is open already); \
+             then it must be open on {dev}"
+        );
+        self.openers.push(Cmd::new(&["sh", "-c", &script]).why(why));
     }
 
     /// LVM: each physical volume read back, the LVs the source had
     /// read-only made writable again (close made them read-only; the
     /// restore writes into them, and close sets it back), then the group
-    /// activated with `--devices`, its ACTIVATION_SKIP LVs too (close
-    /// set those flags; assemble's run had them active).  `vgchange -ay` of
+    /// activated with `--devices`, its `ACTIVATION_SKIP` LVs too (close
+    /// set those flags; assemble's run had them active).  `vgchange` of
     /// an active group changes nothing.
-    pub(crate) fn open_vg(&mut self, vg: &str, devices: &str, pvs: &[(String, String)], read_only: &[String]) {
+    pub(crate) fn open_vg(
+        &mut self,
+        vg: &str,
+        devices: &str,
+        pvs: &[(String, String)],
+        read_only: &[String],
+    ) {
+        // autorewritten
         for (src, dev) in pvs {
             self.open_check(src, dev, true);
         }
-        for full in read_only {
-            let lvs = lvm_argv("lvs", devices, &["--noheadings", "-o", "lv_permissions", full])
-                .iter()
-                .map(|w| shell_quote(w))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let rw = lvm_argv("lvchange", devices, &["--permission", "rw", full])
-                .iter()
-                .map(|w| shell_quote(w))
-                .collect::<Vec<_>>()
-                .join(" ");
-            self.openers.push(
-                Cmd::new(&["sh", "-c", &format!("p=$({lvs}) || exit; case $p in *read-only*) {rw} ;; esac")])
-                    .why(format!("{full}: writable while the stages write (read-only on the source: close sets it back)")),
+        for lv in read_only {
+            let permissions = ["--noheadings", "-o", "lv_permissions", lv];
+            let script = format!(
+                "p=$({lvs}) || exit; case $p in *read-only*) {lvchange} ;; esac",
+                lvs = quoted(&lvm_argv("lvs", devices, &permissions)),
+                lvchange = quoted(&lvm_argv("lvchange", devices, &["--permission", "rw", lv])),
             );
+            let why = format!(
+                "{lv}: writable while the stages write \
+                 (read-only on the source: close sets it back)"
+            );
+            self.openers.push(Cmd::new(&["sh", "-c", &script]).why(why));
         }
         self.open_lv_size(vg, devices);
-        self.openers.push(
-            Cmd::new(&lvm_argv(
-                "vgchange",
-                devices,
-                &["--activate", "y", "--ignoreactivationskip", vg],
-            ))
-            .why(format!("volume group {vg}: activated as it is, nothing made")),
-        );
+        let activate = ["--activate", "y", "--ignoreactivationskip", vg];
+        let why = format!("volume group {vg}: activated as it is, nothing made");
+        self.openers
+            .push(Cmd::new(&lvm_argv("vgchange", devices, &activate)).why(why));
     }
 
     /// The gate before group VG is activated, where a disk of it is fitted
@@ -358,66 +362,55 @@ impl Builder<'_> {
     /// one LV too"): the one LV fill-lv grows must be this plan's size, by
     /// LVM's metadata on DEVICES (after the unlock, for a PV inside LUKS,
     /// which status can't read before).  Both write the same table, so
-    /// after a reboot lost the record nothing else tells them apart.
+    /// once a reboot has lost the record nothing else tells them apart.
     fn open_lv_size(&mut self, vg: &str, devices: &str) {
-        let fitted: Vec<(String, super::fit::By)> = self
-            .names
-            .mapping
-            .pairs
-            .iter()
-            .filter_map(|(src, _)| Some((src.clone(), self.opts.fit_by(src)?)))
-            .collect();
-        for (src, by) in fitted {
-            if !matches!(by, super::fit::By::Fill | super::fit::By::FillLv) {
-                continue;
-            }
-            let Some(at) = super::fit::fill_lv_at(&self.layout.v, &src).filter(|a| a.vg == vg) else {
+        // autorewritten
+        use super::fit::{By, fill_lv_at};
+        let mapping = self.names.mapping;
+        for (src, _) in &mapping.pairs {
+            // The fit that wrote the table, where this run's didn't.
+            let other = match self.opts.fit_by(src) {
+                Some(By::Fill) => By::FillLv,
+                Some(By::FillLv) => By::Fill,
+                _ => continue,
+            };
+            let Some(at) = fill_lv_at(&self.layout.v, src).filter(|at| at.vg == vg) else {
                 continue;
             };
-            let other = if by == super::fit::By::Fill {
-                super::fit::By::FillLv
-            } else {
-                super::fit::By::Fill
-            };
-            let full = at.full();
-            let tgt = self.names.mapping.target_of(&src).unwrap_or_default().to_string();
-            let lvs = lvm_argv(
-                "lvs",
-                devices,
-                &["--noheadings", "--nosuffix", "--units", "b", "-o", "lv_size", &full],
-            )
-            .iter()
-            .map(|w| shell_quote(w))
-            .collect::<Vec<_>>()
-            .join(" ");
-            // $s is the script's: each value is escaped, not the message.
-            let (esrc, etgt) = (dq_escape(&src), dq_escape(&tgt));
-            let msg = format!(
-                "{esrc} -> /dev/{etgt}: the table there is this layout's, and {} is $s bytes there, this plan makes it {} bytes ({}): {} made it; run the stages with the fit that wrote it, or --erase /dev/{etgt} to start again",
-                dq_escape(&full),
-                at.bytes,
-                crate::report::human(at.bytes),
-                other.flag(&esrc)
+            let tgt = mapping.target_of(src).unwrap_or_default();
+            let (lv, bytes) = (at.full(), at.bytes);
+            let size = crate::report::human(bytes);
+
+            let units = ["--noheadings", "--nosuffix", "--units", "b"];
+            let of_lv = [&units[..], &["-o", "lv_size", &lv]].concat();
+            // The message stands in "...", where $s is the script's: each
+            // value in it is escaped, not the whole.
+            let [src_text, tgt_text, lv_text] = [src, tgt, &lv].map(dq_escape);
+            // (`echo $s`, unquoted, takes off the blanks lvs puts before it.)
+            let script = format!(
+                "s=$({lvs}) || exit; s=$(echo $s); \
+                 [ \"$s\" = {bytes} ] || {{ \
+                     {echo} \"{src_text} -> /dev/{tgt_text}: the table there is this layout's, \
+                     and {lv_text} is $s bytes there, this plan makes it {bytes} bytes ({size}): \
+                     {flag} made it; run the stages with the fit that wrote it, \
+                     or --erase /dev/{tgt_text} to start again\" >&2; \
+                     exit 1; \
+                 }}",
+                lvs = quoted(&lvm_argv("lvs", devices, &of_lv)),
+                echo = echo_for(&[src, tgt, &lv]),
+                flag = other.flag(&src_text),
             );
-            self.openers.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "s=$({lvs}) || exit; s=$(echo $s); [ \"$s\" = {} ] || {{ {} \"{msg}\" >&2; exit 1; }}",
-                        at.bytes,
-                        echo_for(&[&src, &tgt, &full])
-                    ),
-                ])
-                .why(format!(
-                    "{full}: this plan's size ({}) before the group is activated; {} writes the same table with {full} another size",
-                    crate::report::human(at.bytes),
-                    other.flag(&src)
-                )),
+            let why = format!(
+                "{lv}: this plan's size ({size}) before the group is activated; \
+                 {flag} writes the same table with {lv} another size",
+                flag = other.flag(src),
             );
+            self.openers.push(Cmd::new(&["sh", "-c", &script]).why(why));
         }
     }
+}
 
+impl Builder<'_> {
     /// ZFS: each leaf read back (its pool GUID too, where load gave the
     /// pool the source's: `keep_guid`), then the pool imported by that GUID
     /// (else by name) from these devices alone, without mounting (`-N`;

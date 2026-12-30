@@ -2410,46 +2410,202 @@ pub fn on_this_machine(answers: Option<&str>, o: &Options, rep: &mut Report) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LeftOutId;
+    use crate::run::Paths;
+    use crate::{hook, store, tree::tests as layouts};
+    use bko_holt::json::parse as json;
+    use bko_holt::testutil::{TempDir, executable};
+    use std::os::unix::fs::PermissionsExt;
 
     const NOTHING: Setup<'static> = Setup {
         left_out: &[],
         target_uuid: None,
     };
+    const ID: &str = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+    /// The stand-in rustic-bko's repository.
+    const REPO: &str = "5555555555555555555555555555555555555555555555555555555555555555";
 
-    #[test]
-    fn hints() {
-        assert_eq!(check_hint(None, "pw"), Ok(None));
-        assert_eq!(check_hint(Some("  "), "pw"), Ok(None));
-        assert_eq!(
-            check_hint(Some(" the blue notebook "), "correct horse"),
-            Ok(Some("the blue notebook".into()))
-        );
-        assert!(check_hint(Some("it is Correct Horse!"), "correct horse").is_err());
-        assert!(check_hint(Some("correct hor"), "correct horse").is_err());
-        assert!(check_hint(Some("a\tb"), "x").is_err());
-        assert!(check_hint(Some(&"x".repeat(config::HINT_MAX + 1)), "pw").is_err());
-        // A short word the password holds is no giveaway.
-        assert!(check_hint(Some("cor"), "correct horse").is_ok());
+    fn install_id(last: u8) -> InstallId {
+        InstallId::parse(&format!("{}{last}", &ID[..35])).unwrap()
     }
 
-    /// Debian's layout with an ext4 on each of three more partitions, vda21
-    /// to vda23, that nothing mounts; the last two have the same UUID.
-    fn three_more() -> Value {
-        use crate::tree::tests::{add, corpus, part};
-        const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
-        let mut l = corpus("debian13-4kn");
-        let fs = r#"{"type": "ext4", "usage": "filesystem", "uuid": "e-1"}"#;
-        add(
-            &mut l,
-            &["storage", "disks", "0", "partitions"],
-            &format!(
-                "[{},{},{}]",
-                part(21, LINUX, &fs.replace("e-1", "n-1"), ""),
-                part(22, LINUX, fs, ""),
-                part(23, LINUX, fs, "")
-            ),
+    fn read(p: &Path) -> String {
+        std::fs::read_to_string(p).unwrap()
+    }
+
+    fn chmod(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A file at P for its owner alone, in a folder as closed; a second name
+    /// of it, which still shows it once P is another file or gone.
+    fn secret(p: &Path, text: &str) -> PathBuf {
+        let dir = p.parent().unwrap();
+        state::ensure_dir(dir).unwrap();
+        std::fs::write(p, text).unwrap();
+        chmod(p, 0o600);
+        let other = p.with_extension("link");
+        std::fs::hard_link(p, &other).unwrap();
+        other
+    }
+
+    /// What F gives, and the lines it says, in order: `* ` before one that is
+    /// noted (`Report::note`: setup's result carries it too).
+    fn said<T>(f: impl FnOnce(&mut Report) -> T) -> (T, Vec<String>) {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-said");
+        let log = t.path().join("log");
+        let mut rep = Report::default();
+        rep.log_to(std::fs::File::create(&log).unwrap(), t.path().into());
+        let r = f(&mut rep);
+        let lines = read(&log)
+            .lines()
+            .map(|l| {
+                let (_, l) = l.split_once(' ').unwrap();
+                let noted = rep.said.iter().any(|n| n.lines().any(|n| n == l));
+                format!("{}{l}", if noted { "* " } else { "" })
+            })
+            .collect();
+        (r, lines)
+    }
+
+    fn left_out(ids: &[LeftOutId]) -> Vec<LeftOut> {
+        ids.iter()
+            .map(|id| LeftOut {
+                id: id.clone(),
+                path: None,
+            })
+            .collect()
+    }
+
+    fn ids(left_out: Vec<LeftOut>) -> Vec<LeftOutId> {
+        left_out.into_iter().map(|l| l.id).collect()
+    }
+
+    fn uuid(u: &str) -> LeftOutId {
+        LeftOutId::Uuid(u.into())
+    }
+
+    /// A config.json with the rest-server's URL and REST in it.
+    fn config_with(url: &str, rest: &str) -> String {
+        format!(
+            r#"{{"format": "bko-backup-config", "schema": 1, "disks": ["SA"], "repository_id": "{REPO}",
+                "target": {{"kind": "rest", "url": "{url}"}}{rest}}}"#
+        )
+    }
+
+    fn needed() -> Vec<(String, String)> {
+        vec![("vda".into(), "/ is on it".into())]
+    }
+
+    // ---- what an earlier setup left ----
+
+    #[test]
+    fn made_marks() {
+        // autorewritten
+        let m = Made {
+            install_id: install_id(0),
+            repository_id: REPO.into(),
+            recovery_key: true,
+            made: false,
+        };
+        let text = made_json(&m);
+        assert_eq!(
+            json(&text).unwrap(),
+            json(&format!(
+                r#"{{"install_id": "{ID}", "repository_id": "{REPO}", "recovery_key": true, "made": false}}"#
+            ))
+            .unwrap()
         );
-        l
+        assert_eq!(parse_made(&text), Some(m.clone()));
+        // An earlier version's, which marked only what it had made.
+        let old = format!(r#"{{"install_id": "{ID}", "repository_id": "{REPO}"}}"#);
+        let made = Made {
+            recovery_key: false,
+            made: true,
+            ..m
+        };
+        assert_eq!(parse_made(&old), Some(made));
+        for bad in [
+            "{".to_string(),
+            "{}".into(),
+            old.replace(ID, "a b"),
+            old.replace(REPO, "555"),
+            old.replace("repository_id", "id"),
+        ] {
+            assert_eq!(parse_made(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn what_an_earlier_setup_left() {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-previous");
+        let d = t.path().join("state");
+        let look = || said(|rep| previous(&d, rep));
+        let (p, lines) = look();
+        let p = p.unwrap();
+        assert!(p.id.is_none() && p.config.is_none() && p.made.is_none() && p.lvm_live.is_empty());
+        assert_eq!(lines, [""; 0]);
+
+        let config = config_with("rest:http://nas/m", r#", "excludes": ["/srv/a"]"#);
+        let lvm = r#"{"format": "bko-backup-lvm-live", "schema": 1, "lvs":
+            [{"lv": "vg/root", "path": "/", "pool": "vg/pool", "run": "20261201-010203", "why": "95% full"}]}"#;
+        let made = format!(r#"{{"install_id": "{ID}", "repository_id": "{REPO}"}}"#);
+        for (name, text) in [
+            (state::INSTALL_ID, format!("{ID}\n")),
+            (state::CONFIG, config),
+            (state::SETUP_MADE, made),
+            (state::LVM_LIVE, lvm.into()),
+        ] {
+            state::write_file(&d, name, text.as_bytes()).unwrap();
+        }
+        let (p, lines) = look();
+        let p = p.unwrap();
+        assert_eq!(p.id, Some(install_id(0)));
+        assert_eq!(p.config.unwrap().excludes, ["/srv/a"]);
+        assert_eq!(p.made.unwrap().repository_id, REPO);
+        assert_eq!(p.lvm_live[0].lv, "vg/root");
+        assert_eq!(
+            lines,
+            [
+                "* LVM vg/root (/) has been read live since run 20261201-010203 stopped at its thin pool vg/pool's ceiling (95% full): setup ends that, and the next runs snapshot it again while the pool has room"
+            ]
+        );
+
+        // Files that don't parse are said, in turn, and passed over.
+        for name in [state::CONFIG, state::SETUP_MADE, state::LVM_LIVE] {
+            state::write_file(&d, name, b"{}").unwrap();
+        }
+        let (p, lines) = look();
+        let p = p.unwrap();
+        assert!(p.id.is_some() && p.config.is_none() && p.made.is_none() && p.lvm_live.is_empty());
+        let at = d.display();
+        assert!(lines[0].starts_with("the earlier config.json isn't read ("));
+        assert!(lines[0].ends_with("): setup writes a new one"), "{lines:?}");
+        assert_eq!(
+            lines[1],
+            format!("{at}/setup-made isn't read: setup passes over it")
+        );
+        assert!(lines[2].starts_with(&format!("{at}/lvm-live isn't read (")));
+        assert!(lines[2].ends_with("): setup removes it") && lines.len() == 3);
+
+        // An install ID that isn't one, or files others can read: refused.
+        let refused = |why: &str| {
+            let e = look().0.err().unwrap();
+            assert_eq!((e.exit, e.code), (Exit::Usage, "bad_state"));
+            assert!(e.text.contains(why), "{e:?}");
+        };
+        state::write_file(&d, state::INSTALL_ID, b"a b\n").unwrap();
+        refused(&format!("{at}/install-id: "));
+        state::write_file(&d, state::INSTALL_ID, ID.as_bytes()).unwrap();
+        let files = ["config.json", "setup-made", "lvm-live"].map(|name| d.join(name));
+        for p in files.iter().chain([&d]) {
+            let was = std::fs::metadata(p).unwrap().permissions();
+            chmod(p, 0o755);
+            refused(&format!("{} is open to other users", p.display()));
+            std::fs::set_permissions(p, was).unwrap();
+        }
     }
 
     /// An earlier install ID that a stopped setup left as `install-id.old`
@@ -2457,349 +2613,222 @@ mod tests {
     /// that fails doesn't put it over the newer one.
     #[test]
     fn a_left_install_id_goes_at_the_next_setup() {
-        let t = bko_holt::testutil::TempDir::new("bkob-setup-left-id");
+        // autorewritten
+        let t = TempDir::new("bkob-setup-left-id");
         let d = t.path().join("backotter");
-        let id =
-            |n: u8| InstallId::parse(&format!("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f{n}")).unwrap();
-        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
-        let secrets = [state::PASSWORD, state::REST_URL];
+        let write = |changes: &[(&str, state::Change)]| {
+            state::replace_all(&d, changes, &[state::PASSWORD, state::REST_URL])
+        };
         // A setup with a new ID, killed before its password was in place.
-        state::write_install_id(&d, &id(2)).unwrap();
-        for (n, b) in [
-            ("install-id.old", format!("{}\n", id(1))),
+        state::write_install_id(&d, &install_id(2)).unwrap();
+        for (n, text) in [
+            ("install-id.old", format!("{}\n", install_id(1))),
             (state::PASSWORD, "old horse".into()),
             (state::CONFIG, "{}".into()),
             ("config.json.staged", "{}".into()),
         ] {
-            state::write_file(&d, n, b.as_bytes()).unwrap();
+            state::write_file(&d, n, text.as_bytes()).unwrap();
         }
         // The next reads that ID as the earlier one, and keeps it.
-        state::replace_all(
-            &d,
-            &state_changes(&id(2), b"new horse", None, "{}"),
-            &secrets,
-        )
-        .unwrap();
+        write(&state_changes(&install_id(2), b"new horse", None, "{}")).unwrap();
         assert!(!d.join("install-id.old").exists());
         // A later one with another ID fails: config.json's place is a folder.
         std::fs::remove_file(d.join(state::CONFIG)).unwrap();
         std::fs::create_dir(d.join(state::CONFIG)).unwrap();
-        let e = state::replace_all(
-            &d,
-            &state_changes(&id(3), b"third horse", None, "{}"),
-            &secrets,
-        )
-        .unwrap_err();
+        let e = write(&state_changes(&install_id(3), b"third horse", None, "{}")).unwrap_err();
         assert!(e.contains(state::CONFIG), "{e}");
-        assert_eq!(read(state::INSTALL_ID), format!("{}\n", id(2)));
-        assert_eq!(read(state::PASSWORD), "new horse");
+        assert_eq!(
+            read(&d.join(state::INSTALL_ID)),
+            format!("{}\n", install_id(2))
+        );
+        assert_eq!(read(&d.join(state::PASSWORD)), "new horse");
     }
 
-    fn partuuid(n: u32) -> String {
-        format!("bc000000-0000-4000-8000-0000000000{n}")
-    }
-
-    /// What leaves out the ext4 with a UUID that another has too.
-    fn held(partuuid: String) -> config::LeftOutId {
-        config::LeftOutId::Held {
-            partuuid,
-            holds: "ext4 e-1".into(),
+    #[test]
+    fn the_state_written() {
+        // autorewritten
+        use state::Change::{Remove, Write};
+        let text = |c: &state::Change| match c {
+            Write(b) => Some(String::from_utf8(b.clone()).unwrap()),
+            Remove => None,
+        };
+        for url in [None, Some("rest:http://m:pw@nas/m\n")] {
+            let changes = state_changes(&install_id(0), b"horse", url.map(str::as_bytes), "{}");
+            // config.json last: with it the rest is good.
+            assert_eq!(
+                changes.each_ref().map(|(n, c)| (*n, text(c))),
+                [
+                    ("install-id", Some(format!("{ID}\n"))),
+                    ("password", Some("horse".into())),
+                    ("rest-url", url.map(str::to_string)),
+                    ("lvm-live", None),
+                    ("config.json", Some("{}".into())),
+                ]
+            );
         }
     }
 
-    /// QA 22: each thing no backup would have is asked about, and those
-    /// left out go into the config by a name that lasts; one that stays is
-    /// refused.
+    // ---- the target ----
+
     #[test]
-    fn leave_out_asked_about() {
-        use crate::config::LeftOutId;
-        use answers::Answers;
-        use ask::FromFile;
-        let l = three_more();
-        let ask = |leave: &[&str]| {
-            let names: Vec<String> = leave.iter().map(|x| format!("{x:?}")).collect();
-            let a = Answers::parse(&format!(
-                r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "recovery_key": false,
-                    "target": {{"kind": "local", "uuid": "u"}}, "password_file": "/pw",
-                    "disks": {{"leave_out": [{}]}}}}"#,
-                names.join(",")
-            ))
-            .unwrap();
-            let mut lo = Vec::new();
-            let stays =
-                leave_out_uncovered(&l, None, &NOTHING, &mut lo, &mut FromFile::new(a)).unwrap();
-            let r = tree::plan(
-                &l,
-                &Setup {
-                    left_out: &lo,
-                    target_uuid: None,
-                },
-            );
-            assert_eq!(stays, r.is_err());
-            lo.into_iter().map(|l| l.id).collect::<Vec<_>>()
+    fn urls_shown() {
+        // autorewritten
+        for (url, shown) in [
+            ("rest:http://nas:8000/m1", "rest:http://nas:8000/m1"),
+            ("rest:https://m@nas/x", "rest:https://m@nas/x"),
+            ("rest:https://m:pw@nas/x", "rest:https://m@nas/x"),
+            ("rest:https://m:p/w@nas/x", "rest:https://m@nas/x"),
+            ("rest:https://m/p?w#@@nas/x", "rest:https://m@nas/x"),
+            ("rest:https://m:p://w@nas/x", "rest:https://m@nas/x"),
+            ("rest:https://m?pw@nas/x", "rest:https://m@nas/x"),
+            ("rest:https://m#pw@nas/x", "rest:https://m@nas/x"),
+            ("m:pw@nas", "m:pw@nas"),
+        ] {
+            assert_eq!(url_shown(url), shown);
+        }
+    }
+
+    #[test]
+    fn targets_offered() {
+        // autorewritten
+        let mut f = disks::tests::facts();
+        // One on two disks, a second mount, and one on no disk.
+        f.disks_of
+            .insert("vdd1".into(), vec!["vdd".into(), "vde".into()]);
+        for _ in 0..2 {
+            f.mounts
+                .push(disks::tests::mount("/mnt", "ext4", "/dev/sdc1", "8:33"));
+        }
+        f.uuid_of.insert("nbd0".into(), "u-nbd0".into());
+        // (/srv holds data by its mount alone, /data by fstab alone.)
+        f.fstab.retain(|e| e.file != "/srv");
+        let offers = |f: &Facts, needed: &[&str]| -> Vec<(String, String)> {
+            let needed: Vec<_> = needed.iter().map(|d| (d.to_string(), "/".into())).collect();
+            let offers = target_offers(f, &needed).into_iter();
+            offers.map(|o| (o.uuid, o.shown)).collect()
         };
-        assert_eq!(ask(&[]), []);
+        let on_vdb = "vdb1, UUID u-vdb1, on vdb (M, 1 GiB, serial SB), mounted at /srv: its own files are then in no backup";
         assert_eq!(
-            ask(&["N-1", &partuuid(22), &partuuid(23)]),
+            offers(&f, &["vda"]),
             [
-                LeftOutId::Uuid("n-1".into()),
-                held(partuuid(22)),
-                held(partuuid(23))
+                ("u-sdc1", "sdc1, UUID u-sdc1, on sdc (M, 1 GiB, serial SC), mounted at /media/usb, /mnt"),
+                ("u-vdb1", on_vdb),
+                ("u-vdb2", "vdb2, UUID u-vdb2, on vdb (M, 1 GiB, serial SB): its own files are then in no backup"),
+                ("u-vdd1", "vdd1, UUID u-vdd1, on vdd (M, 1 GiB, serial SD), vde (M, 1 GiB)"),
             ]
+            .map(|(u, s)| (u.to_string(), s.to_string()))
         );
-        assert_eq!(ask(&["n-1"]), [LeftOutId::Uuid("n-1".into())]);
-        // Setup again: Enter alone keeps out what config.json leaves out,
-        // and nothing else.
-        let before = [
-            LeftOutId::Uuid("N-1".into()),
-            held(partuuid(22).to_uppercase()),
-        ]
-        .map(|id| LeftOut { id, path: None });
-        let earlier = Setup {
-            left_out: &before,
-            target_uuid: None,
-        };
-        let mut lo = Vec::new();
-        let (stays, _) = ask::tests::at_terminal("\n\n\n", |t| {
-            leave_out_uncovered(&l, None, &earlier, &mut lo, t)
-        });
-        assert!(stays.unwrap());
-        let ids: Vec<LeftOutId> = lo.into_iter().map(|l| l.id).collect();
-        assert_eq!(ids, [LeftOutId::Uuid("n-1".into()), held(partuuid(22))]);
+        assert_eq!(offers(&f, &["vda", "vde", "sdc"])[0].1, on_vdb);
+        assert_eq!(offers(&f, &["vda", "vde", "sdc"]).len(), 2);
     }
 
-    /// QA 22 and 46: what config.json left out on a partition that has
-    /// something else on it now is asked about as new, Enter leaving nothing
-    /// out; and it is still left out by whatever name it goes now.
+    /// Where a target's own files would be backed up from, were it not the
+    /// target.
     #[test]
-    fn a_partition_left_out_before_and_formatted_since() {
-        use crate::config::LeftOutId;
-        let l = three_more();
-        let entry = |id| [LeftOut { id, path: None }];
-        let nothing_on = |n| entry(LeftOutId::Partuuid(partuuid(n)));
-        let earlier = nothing_on(22);
-        let earlier = Setup {
-            left_out: &earlier,
-            target_uuid: None,
-        };
-        let mut lo = entry(LeftOutId::Uuid("n-1".into())).to_vec();
-        let (stays, shown) = ask::tests::at_terminal("\n", |t| {
-            leave_out_uncovered(&l, None, &earlier, &mut lo, t)
-        });
-        assert!(stays.unwrap() && lo.len() == 1, "{shown}");
-        assert!(shown.contains("Leave it out all the same?"), "{shown}");
-        for (n, now, still) in [
-            (22, held(partuuid(22)), true),
-            (22, held(partuuid(23)), false),
-            (21, LeftOutId::Uuid("N-1".into()), true),
-            (21, LeftOutId::Uuid("e-1".into()), false),
-        ] {
-            let left_out = entry(now);
-            let now = Setup {
-                left_out: &left_out,
-                target_uuid: None,
-            };
-            let was = &nothing_on(n)[0];
-            assert_eq!(still_left_out(was, &l, &now), still, "{n} {left_out:?}");
+    fn files_in_no_backup() {
+        // autorewritten
+        use disks::tests::{fstab, mount};
+        let mut f = disks::tests::facts();
+        let holds = |f: &Facts, dev: &str, disk: &str| holds_data(f, dev, &[disk.to_string()]);
+        // (/srv is mounted and in fstab: said once.)
+        assert_eq!(holds(&f, "vdb1", "vdb").as_deref(), Some("/srv"));
+        assert_eq!(holds(&f, "vdb2", "vdb").as_deref(), Some("fstab's /data"));
+        assert_eq!(holds(&f, "vdd1", "vdd"), None);
+        // A removable drive's are in no backup anyway, but where fstab has
+        // the boot wait for it.
+        assert_eq!(holds(&f, "sdc1", "sdc"), None);
+        f.fstab.push(fstab("/dev/sdc1", "/usb", "ext4", "nofail"));
+        assert_eq!(holds(&f, "sdc1", "sdc"), None);
+        for _ in 0..2 {
+            f.fstab.push(fstab("/dev/sdc1", "/usb", "ext4", "defaults"));
         }
-    }
-
-    /// QA 9+22 and 46: Enter keeps out what load can't make, too, which stops
-    /// setup only until it is left out.
-    #[test]
-    fn what_load_can_not_make_left_out_before() {
-        use crate::tree::tests::{add, corpus, leave_all_out, part};
-        for held in [
-            r#"{"type": "geli", "usage": "crypto", "version": 7}"#,
-            r#"{"type": "bcache", "usage": "other", "uuid": "c-1", "role": "backing"}"#,
-            r#"{"type": "xfs", "usage": "filesystem", "uuid": "x-1", "realtime_blocks": 4096}"#,
+        assert_eq!(holds(&f, "sdc1", "sdc").as_deref(), Some("fstab's /usb"));
+        for (removable, usb, sd) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
         ] {
-            let mut l = corpus("debian13-4kn");
-            let p = part(31, "0fc63daf-8483-4772-8e79-3d69d8477de4", held, "");
-            add(
-                &mut l,
-                &["storage", "disks", "0", "partitions"],
-                &format!("[{p}]"),
-            );
-            let before = leave_all_out(&l);
-            let earlier = Setup {
-                left_out: &before,
-                target_uuid: None,
-            };
-            let mut lo = Vec::new();
-            let (stays, shown) = ask::tests::at_terminal("\n", |t| {
-                leave_out_uncovered(&l, None, &earlier, &mut lo, t)
-            });
-            assert!(!stays.unwrap(), "{shown}");
-            assert_eq!((lo.len(), &lo), (1, &before), "{shown}");
-            assert!(shown.contains("Still leave it out?"), "{shown}");
+            let d = f.disks.get_mut("vdb").unwrap();
+            (d.removable, d.usb, d.sd) = (removable, usb, sd);
+            assert_eq!(holds(&f, "vdb1", "vdb").as_deref(), Some("fstab's /srv"));
         }
-    }
-
-    /// QA 22 and 46: a disk whose every file system config.json leaves out
-    /// is offered so again; one with another on it is asked about anew.
-    #[test]
-    fn disks_left_out_before() {
-        use crate::config::LeftOutId;
-        let needed = vec![("vda".to_string(), "/".to_string())];
-        let facts = disks::tests::facts();
-        let survey = disks::survey(&facts, &needed, Some("u-sdc1"));
-        let choose_of = |survey: &[disks::Disk], before: &[LeftOutId], typed: &str| {
-            let before: Vec<LeftOut> = before
-                .iter()
-                .map(|id| LeftOut {
-                    id: id.clone(),
-                    path: None,
-                })
-                .collect();
-            let earlier = Setup {
-                left_out: &before,
-                target_uuid: None,
-            };
-            let mut rep = Report::default();
-            let (r, shown) = ask::tests::at_terminal(typed, |t| {
-                choose_disks(survey, &[], &earlier, t, &mut rep)
-            });
-            let r = r.unwrap();
-            let left: Vec<LeftOutId> = r.left_out.into_iter().map(|l| l.id).collect();
-            (r.ids, left, shown.matches("Say r or l.").count())
-        };
-        let choose = |before: &[LeftOutId], typed: &str| choose_of(&survey, before, typed);
-        let uuid = |u: &str| LeftOutId::Uuid(u.into());
-        let tank = LeftOutId::Dataset("tank".into());
-        // vdb (/srv and /data), the pool on vdd; vde's was recorded.
-        let all = [uuid("U-VDB1"), uuid("u-vdb2"), tank.clone()];
+        // One internal disk of its two is enough.
+        let both = ["vdb".to_string(), "vdd".into()];
+        assert_eq!(holds_data(&f, "vdb1", &both).as_deref(), Some("/srv"));
+        // Setup's own mounts don't count, nor one twice; a mount is known by
+        // its device number too, a block device's.
+        f.resolve.insert("254:81".into(), "vdd1".into());
+        f.resolve.insert("0:81".into(), "vdd1".into());
+        for (at, source, devno) in [
+            ("/run/bko-backup", "/dev/vdd1", "254:81"),
+            ("/run/bko-backup/target", "/dev/vdd1", "254:81"),
+            ("/run/bko-backups", "/dev/vdd1", "254:81"),
+            ("/a", "/dev/root", "254:81"),
+            ("/a", "/dev/root", "254:81"),
+            ("/b", "other", "0:81"),
+        ] {
+            f.mounts.push(mount(at, "ext4", source, devno));
+        }
         assert_eq!(
-            choose(&all, "\n\nr\n"),
-            (
-                vec!["SA".to_string(), "vde".to_string()],
-                vec![uuid("u-vdb1"), uuid("u-vdb2"), tank.clone()],
-                0
-            )
+            holds(&f, "vdd1", "vdd").as_deref(),
+            Some("/run/bko-backups, /a")
         );
-        // /data is new.
-        let (ids, left, again) = choose(&all[..1], "\nr\n\nl\nr\n");
-        assert_eq!(ids, ["SA", "SB", "vde"]);
-        assert_eq!((left, again), (vec![tank.clone()], 2));
-        // The pool by its GUID now: one left out by its name is offered so
-        // again, and stays left out; another pool of its name isn't.
-        let mut by_guid = facts;
-        by_guid.pool_guids.insert("tank".into(), "77".into());
-        let survey = disks::survey(&by_guid, &needed, Some("u-sdc1"));
-        let pool = |guid: &str| LeftOutId::Pool {
-            name: "tank".into(),
-            guid: guid.into(),
-        };
-        for (before, typed, again) in [
-            (tank.clone(), "r\n\nr\n", 0),
-            (pool("77"), "r\n\nr\n", 0),
-            (pool("78"), "r\n\nl\nr\n", 1),
-        ] {
-            let (_, left, n) = choose_of(&survey, std::slice::from_ref(&before), typed);
-            assert_eq!((left, n), (vec![pool("77")], again), "{before:?}");
-        }
-        let now = [LeftOut {
-            id: pool("77"),
-            path: None,
-        }];
-        let now = Setup {
-            left_out: &now,
-            target_uuid: None,
-        };
-        let none = bko_holt::json::parse("{}").unwrap();
-        for (id, still) in [(tank, true), (pool("77"), true), (pool("78"), false)] {
-            let l = LeftOut { id, path: None };
-            assert_eq!(still_left_out(&l, &none, &now), still, "{l:?}");
-        }
     }
 
     #[test]
-    fn root_uuids() {
-        let l = bko_holt::json::parse(
-            r#"{"storage": {"disks": [{"name": "vda", "partitions": [
-                {"name": "vda2", "mounted_at": ["/"], "content": {"type": "ext4", "uuid": "AB-12"}}]}]}}"#,
-        )
-        .unwrap();
-        assert_eq!(root_uuid(&l).as_deref(), Some("AB-12"));
-        let l = bko_holt::json::parse(r#"{"storage": {"disks": []}}"#).unwrap();
-        assert_eq!(root_uuid(&l), None);
-    }
-
-    #[test]
-    fn targets_offered_and_checked() {
-        let f = disks::tests::facts();
-        let needed = vec![("vda".to_string(), "/".to_string())];
-        let o = target_offers(&f, &needed);
-        assert!(o.iter().all(|x| !x.uuid.starts_with("u-vda")), "{o:?}");
-        assert!(o.iter().any(|x| x.uuid == "u-sdc1"));
-        let local = |u: &str| TargetAnswer::Local {
-            uuid: u.into(),
-            holds_data_ok: false,
+    fn targets_checked() {
+        // autorewritten
+        let types = "ext2 ext3 ext4 xfs btrfs f2fs vfat msdos exfat ntfs3";
+        assert_eq!(TARGET_TYPES.join(" "), types);
+        let mut f = disks::tests::facts();
+        // (On two disks, the second one the system's.)
+        f.disks_of
+            .insert("vda2".into(), vec!["vdd".into(), "vda".into()]);
+        let local = |u: &str, holds_data_ok| {
+            let t = TargetAnswer::Local {
+                uuid: u.into(),
+                holds_data_ok,
+            };
+            match check_target(&t, &f, &needed()) {
+                Ok(Chosen::Local {
+                    uuid,
+                    dev,
+                    disks,
+                    holds,
+                    holds_data_ok,
+                }) => Ok((uuid, dev, disks, holds, holds_data_ok)),
+                Ok(Chosen::Rest { url }) => panic!("{url}"),
+                Err(e) => Err((e.exit, e.code, e.text)),
+            }
         };
-        let Ok(Chosen::Local {
-            uuid,
-            dev,
-            disks,
-            holds,
-            ..
-        }) = check_target(&local("U-SDC1"), &f, &needed)
-        else {
-            panic!("U-SDC1 is the USB drive's file system")
+        let chosen = |uuid: &str, dev: &str, disk: &str, holds: Option<&str>, ok| {
+            let holds = holds.map(str::to_string);
+            Ok((uuid.into(), dev.into(), vec![disk.into()], holds, ok))
         };
-        assert_eq!((uuid.as_str(), dev.as_str()), ("u-sdc1", "sdc1"));
-        assert_eq!(disks, ["sdc"]);
-        assert_eq!(holds, None, "a USB drive's files are in no backup anyway");
-        // An internal disk's file system mounted at /srv (fstab names it):
-        // its files would be backed up, as the target they are in none.
-        let Ok(Chosen::Local { holds, .. }) = check_target(&local("u-vdb1"), &f, &needed) else {
-            panic!("u-vdb1")
-        };
-        assert_eq!(holds.as_deref(), Some("/srv"));
-        let Ok(Chosen::Local { holds, .. }) = check_target(&local("u-vdb2"), &f, &needed) else {
-            panic!("u-vdb2")
-        };
-        assert_eq!(holds.as_deref(), Some("fstab's /data"));
-        let vdb1 = o.iter().find(|x| x.uuid == "u-vdb1").unwrap();
-        assert!(
-            vdb1.shown.contains("mounted at /srv") && vdb1.shown.contains("in no backup"),
-            "{vdb1:?}"
+        assert_eq!(
+            local("U-SDC1", false),
+            chosen("u-sdc1", "sdc1", "sdc", None, false)
         );
-        let sdc1 = o.iter().find(|x| x.uuid == "u-sdc1").unwrap();
-        assert!(sdc1.shown.ends_with("mounted at /media/usb"), "{sdc1:?}");
-        let e = check_target(&local("u-vda2"), &f, &needed).err().unwrap();
-        assert_eq!((e.exit, e.code), (Exit::Refused, "target_on_recorded_disk"));
-        let e = check_target(&local("nope"), &f, &needed).err().unwrap();
-        assert_eq!(e.exit, Exit::Usage);
-        assert!(e.text.contains("unlocked if it is encrypted"), "{e:?}");
-        let rest = |u: &str| TargetAnswer::Rest {
-            url: u.into(),
-            login_password_file: None,
-        };
-        assert!(matches!(
-            check_target(&rest("rest:http://nas:8000/m1"), &f, &needed),
-            Ok(Chosen::Rest { .. })
-        ));
-        assert!(matches!(
-            check_target(&rest("rest:http://m@nas:8000/m1"), &f, &needed),
-            Ok(Chosen::Rest { .. })
-        ));
-        let e = check_target(&rest("rest:http://nas:8000/"), &f, &needed)
-            .err()
-            .unwrap();
-        assert_eq!(e.exit, Exit::Usage);
-        // A refused URL's password is never in the refusal.
-        for url in [
-            "rest:https://m:s3cret@nas/x",
-            "rest:https://m:s3/cret@nas/x",
-            "rest:https://m:s3?cret@nas/x",
-            "rest:https://m:s3#cret@nas/x",
-            "rest:https://m:s3\\cret@nas/x",
-            "rest:https://m:s3@cret@nas/x",
-        ] {
-            let e = check_target(&rest(url), &f, &needed).err().unwrap();
-            assert!(!e.text.contains("s3"), "{url}: {}", e.text);
-            assert!(e.text.contains("m@"), "{url}: {}", e.text);
-        }
+        assert_eq!(
+            local("u-vdb1", true),
+            chosen("u-vdb1", "vdb1", "vdb", Some("/srv"), true)
+        );
+        assert_eq!(
+            local("U-vda2", true),
+            Err((
+                Exit::Refused,
+                "target_on_recorded_disk",
+                "the file system with UUID u-vda2 is on vda (M, 1 GiB, serial SA), a disk the system needs (/ is on it): it would be in its own backup; choose a drive of its own".into()
+            ))
+        );
+        assert_eq!(
+            local("Nope", false),
+            Err((
+                Exit::Usage,
+                "bad_answers",
+                "no file system with UUID Nope here (is the backup drive plugged in, and unlocked if it is encrypted?)".into()
+            ))
+        );
     }
 
     /// The rest-server addresses setup takes are those bko-rescue opens (a
@@ -2807,63 +2836,193 @@ mod tests {
     /// another is still read, and goes on backing up.
     #[test]
     fn rest_targets_bko_rescue_opens() {
-        let f = disks::tests::facts();
-        let table = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../holt/tests/rest-addresses.txt"
-        ))
-        .unwrap();
-        for l in table.lines().filter(|l| !l.starts_with('#')) {
-            let (opens, url) = l.split_once(' ').unwrap();
-            let url = url.trim_start();
+        // autorewritten
+        let check = |url: &str| -> Result<String, Stop> {
             let t = TargetAnswer::Rest {
                 url: url.into(),
                 login_password_file: None,
             };
-            assert_eq!(check_target(&t, &f, &[]).is_ok(), opens == "yes", "{l}");
-            let kept = format!(
-                r#"{{"format": "bko-backup-config", "schema": 1, "disks": ["SA"], "repository_id": "{}",
-                    "target": {{"kind": "rest", "url": "{url}"}}}}"#,
-                "0".repeat(64)
-            );
-            assert!(Config::parse(&kept).is_ok(), "{l}");
+            match check_target(&t, &disks::tests::facts(), &[])? {
+                Chosen::Rest { url } => Ok(url),
+                Chosen::Local { .. } => panic!("{url}"),
+            }
+        };
+        let table = read(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../holt/tests/rest-addresses.txt"
+        )));
+        for l in table.lines().filter(|l| !l.starts_with('#')) {
+            let (opens, url) = l.split_once(' ').unwrap();
+            let url = url.trim_start();
+            let expected = (opens == "yes").then(|| url.to_string());
+            assert_eq!(check(url).ok(), expected, "{l}");
+            assert!(Config::parse(&config_with(url, "")).is_ok(), "{l}");
+        }
+        let login = "rest:http://m@nas:8000/m1";
+        assert_eq!(check(login).unwrap(), login);
+        assert!(check("rest:http://nas:8000/").is_err());
+        // A refused URL's password is never in the refusal.
+        for pw in [
+            "s3cret", "s3/cret", "s3?cret", "s3#cret", "s3\\cret", "s3@cret",
+        ] {
+            let e = check(&format!("rest:https://m:{pw}@nas/x")).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"));
+            assert!(e.text.starts_with("rest:https://m@nas/x: "), "{pw}: {e:?}");
+            assert!(!e.text.contains("s3") && !e.text.contains("cret"), "{e:?}");
         }
     }
 
-    #[test]
-    fn urls_shown() {
-        assert_eq!(
-            url_shown("rest:http://nas:8000/m1"),
-            "rest:http://nas:8000/m1"
-        );
-        assert_eq!(url_shown("rest:https://m:pw@nas/x"), "rest:https://m@nas/x");
-        assert_eq!(
-            url_shown("rest:https://m:p/w@nas/x"),
-            "rest:https://m@nas/x"
-        );
-        assert_eq!(url_shown("rest:https://m@nas/x"), "rest:https://m@nas/x");
+    // ---- the disks ----
+
+    /// `choose_disks` for SURVEY with TYPED at the terminal: the IDs
+    /// recorded, what is left out, what is said, what is shown.
+    fn choose(
+        survey: &[disks::Disk],
+        target: &str,
+        before: &[LeftOutId],
+        typed: &str,
+    ) -> (Vec<String>, Vec<LeftOutId>, Vec<String>, String) {
+        // autorewritten
+        let before = left_out(before);
+        let earlier = Setup {
+            left_out: &before,
+            target_uuid: None,
+        };
+        let ((r, shown), lines) = said(|rep| {
+            ask::tests::at_terminal(typed, |t| {
+                // (The target is on two disks.)
+                choose_disks(survey, &["x".into(), target.into()], &earlier, t, rep)
+            })
+        });
+        let r = r.unwrap();
+        (r.ids, ids(r.left_out), lines, shown)
     }
 
     #[test]
-    fn left_out_on_a_needed_disk() {
-        use crate::config::LeftOutId;
-        // A pool across vda (needed) and vdd.
+    fn each_disk_recorded_or_left_out() {
+        // autorewritten
         let mut f = disks::tests::facts();
-        f.pools
-            .insert("tank".into(), vec!["vdd1".into(), "vda1".into()]);
-        let needed = vec![("vda".to_string(), "/".to_string())];
-        let survey = disks::survey(&f, &needed, Some("u-sdc1"));
-        let vdd = survey.iter().find(|d| d.name == "vdd").unwrap();
-        let (lo, _) = disks::leave_out(vdd).unwrap();
-        assert_eq!(lo[0].id, LeftOutId::Dataset("tank".into()));
-        let e = left_out_needed(&lo, &survey, vdd).unwrap();
-        assert!(
-            e.contains("which the system needs") && e.contains("record vdd"),
-            "{e}"
+        // (The USB drive is no target here: listed, removable.  Its file
+        // system has no UUID, nor has vde's: they aren't the same one.)
+        f.uuid_of.remove("sdc1");
+        f.disks_of.insert("sdc2".into(), vec!["sdc".into()]);
+        f.resolve.insert("/dev/sdc2".into(), "sdc2".into());
+        f.uuid_of.insert("sdc2".into(), "u-sdc2".into());
+        f.mounts
+            .push(disks::tests::mount("/usb", "ext4", "/dev/sdc2", "8:34"));
+        let survey = disks::survey(&f, &needed(), None);
+        // vdb holds the target; vde's file system has no UUID.
+        let (recorded, left, lines, shown) = choose(&survey, "vdb", &[], "r\nl\nr\nl\nr\n");
+        assert_eq!(recorded, ["SA", "SD", "vde"]);
+        assert_eq!(left, [uuid("u-vdb1"), uuid("u-vdb2")]);
+        assert_eq!(
+            lines,
+            [
+                "* /media/usb (ext4 /dev/sdc1) on sdc (M, 1 GiB, serial SC) (removable): not in the backup",
+                "* /usb (ext4 /dev/sdc2) on sdc (M, 1 GiB, serial SC) (removable): not in the backup",
+                "recorded: vda (M, 1 GiB, serial SA) (the system needs it: / is on it)",
+                "* /srv (xfs /dev/vdb1) is left out: a restore doesn't bring it back",
+                "* /srv's fstab line lacks nofail: the restored system will stop at boot waiting for it: add nofail",
+                "* fstab's /data (ext4 UUID=u-vdb2) is left out: a restore doesn't bring it back",
+                "* /data's fstab line lacks nofail: the restored system will stop at boot waiting for it: add nofail",
+                "recorded: vdd (M, 1 GiB, serial SD)",
+                "recorded: vde (M, 1 GiB)",
+                "* vde (M, 1 GiB) has no serial: recorded by its kernel name vde, which can change when disks are added or moved (run setup again then)",
+            ]
         );
-        let vdb = survey.iter().find(|d| d.name == "vdb").unwrap();
-        let (lo, _) = disks::leave_out(vdb).unwrap();
-        assert_eq!(left_out_needed(&lo, &survey, vdb), None);
+        for why in [
+            "vdb (M, 1 GiB, serial SB) holds the backup's target: it can't be recorded (it would be in its own backup); leave its file systems out",
+            "/scratch on vde (M, 1 GiB) has no file system UUID to leave it out by: record the disk",
+        ] {
+            assert_eq!(shown.matches(why).count(), 1, "{shown}");
+        }
+
+        // A disk whose every file system is removable is nothing to record.
+        let usb = survey.iter().filter(|d| d.name == "sdc").cloned();
+        let e = ask::tests::at_terminal("", |t| {
+            choose_disks(
+                &usb.collect::<Vec<_>>(),
+                &[],
+                &NOTHING,
+                t,
+                &mut Report::default(),
+            )
+        });
+        let e = e.0.err().unwrap();
+        assert_eq!(
+            (e.exit, e.code, e.text.as_str()),
+            (
+                Exit::Refused,
+                "no_disk",
+                "no disk to record: the root file system is on none of this machine's disks"
+            )
+        );
+    }
+
+    /// QA 22 and 46: a disk whose every file system config.json leaves out
+    /// is offered so again; one with another on it is asked about anew.
+    #[test]
+    fn disks_left_out_before() {
+        // autorewritten
+        let mut f = disks::tests::facts();
+        let survey = disks::survey(&f, &needed(), Some("u-sdc1"));
+        let again = |survey: &[disks::Disk], before: &[LeftOutId], typed: &str| {
+            let (recorded, left, _, shown) = choose(survey, "sdc", before, typed);
+            (recorded, left, shown.matches("Say r or l.").count())
+        };
+        let tank = LeftOutId::Dataset("tank".into());
+        // vdb (/srv and /data), the pool on vdd; vde's was recorded (it has
+        // no UUID, so Enter doesn't leave it out).
+        let all = [uuid("U-VDB1"), uuid("u-vdb2"), tank.clone()];
+        let left = vec![uuid("u-vdb1"), uuid("u-vdb2"), tank.clone()];
+        let vde = vec!["SA".to_string(), "vde".to_string()];
+        assert_eq!(again(&survey, &all, "\n\n\nr\n"), (vde, left, 1));
+        // /data is new.
+        let (recorded, left, n) = again(&survey, &all[..1], "\nr\n\nl\nr\n");
+        assert_eq!(recorded, ["SA", "SB", "vde"]);
+        assert_eq!((left, n), (vec![tank.clone()], 2));
+        // One with nothing on it was never left out.
+        let mut empty = survey.clone();
+        for d in empty.iter_mut().filter(|d| d.name == "vdd") {
+            d.fss.clear();
+        }
+        assert_eq!(again(&empty, &all[..2], "\n\nr\nr\n").2, 1);
+        // The pool by its GUID now: one left out by its name is offered so
+        // again, and stays left out; another pool of its name isn't.
+        f.pool_guids.insert("tank".into(), "77".into());
+        let survey = disks::survey(&f, &needed(), Some("u-sdc1"));
+        let pool = |guid: &str| LeftOutId::Pool {
+            name: "tank".into(),
+            guid: guid.into(),
+        };
+        let now = left_out(&[pool("77")]);
+        let now = Setup {
+            left_out: &now,
+            target_uuid: None,
+        };
+        for (before, typed, asked, still) in [
+            (tank, "r\n\nr\n", 0, true),
+            (pool("77"), "r\n\nr\n", 0, true),
+            (pool("78"), "r\n\nl\nr\n", 1, false),
+        ] {
+            let (_, left, n) = again(&survey, std::slice::from_ref(&before), typed);
+            assert_eq!((left, n), (vec![pool("77")], asked), "{before:?}");
+            let l = &left_out(&[before])[0];
+            assert_eq!(
+                still_left_out(l, &json("{}").unwrap(), &now),
+                still,
+                "{l:?}"
+            );
+        }
+    }
+
+    /// An answers file with REST in it.
+    fn answers(rest: &str) -> ask::FromFile {
+        let text = format!(
+            r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "recovery_key": false,
+                "target": {{"kind": "local", "uuid": "u-sdc1"}}, "password_file": "/pw", "disks": {{{rest}}}}}"#
+        );
+        ask::FromFile::new(answers::Answers::parse(&text).unwrap())
     }
 
     /// QA 8: a btrfs on two disks the system doesn't need is asked about
@@ -2872,8 +3031,7 @@ mod tests {
     /// backup.
     #[test]
     fn a_file_system_on_two_disks() {
-        use answers::Answers;
-        use ask::FromFile;
+        // autorewritten
         let mut f = disks::tests::facts();
         let raid = vec!["vdb1".to_string(), "vde1".to_string()];
         for d in &raid {
@@ -2884,40 +3042,49 @@ mod tests {
         for m in f.mounts.iter_mut().filter(|m| m.target == "/srv") {
             m.fstype = "btrfs".into();
         }
-        let needed = vec![("vda".to_string(), "/".to_string())];
-        let ask = |f: &Facts, record: &str, leave: &str| {
-            let survey = disks::survey(f, &needed, Some("u-sdc1"));
-            let a = Answers::parse(&format!(
-                r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "recovery_key": false,
-                    "target": {{"kind": "local", "uuid": "u-sdc1"}}, "password_file": "/pw",
-                    "disks": {{"record": [{record}], "leave_out": [{leave}]}}}}"#
-            ))
-            .unwrap();
-            let mut rep = Report::default();
-            let r = choose_disks(&survey, &[], &NOTHING, &mut FromFile::new(a), &mut rep);
-            (r.map(|r| r.ids).map_err(|e| e.text), rep.said)
+        let choose = |f: &Facts, rest: &str| {
+            let survey = disks::survey(f, &needed(), Some("u-sdc1"));
+            let (r, lines) =
+                said(|rep| choose_disks(&survey, &[], &NOTHING, &mut answers(rest), rep));
+            (r.map(|r| r.ids).map_err(|e| (e.exit, e.text)), lines)
         };
-        // vde holds nothing else; the pool on vdd left out.
-        let (ids, _) = ask(&f, r#""SB", "vde""#, r#""tank""#);
-        assert_eq!(ids.unwrap(), ["SA", "SB", "vde"]);
-        let (ids, _) = ask(&f, "", r#""/srv", "/data", "tank""#);
-        assert_eq!(ids.unwrap(), ["SA"]);
-        // One of the two.
-        let (e, _) = ask(&f, r#""SB""#, r#""/srv", "tank""#);
-        let e = e.unwrap_err();
-        assert!(
-            e.contains("/srv is on vdb (M, 1 GiB, serial SB) too, which is recorded: record both disks or neither"),
-            "{e}"
-        );
-        let (e, _) = ask(&f, r#""vde""#, r#""/srv", "/data", "tank""#);
-        let e = e.unwrap_err();
-        assert!(
-            e.contains("/srv is on vdb (M, 1 GiB, serial SB) too, whose file systems are left out: record both disks or neither"),
-            "{e}"
-        );
+        // (vde holds nothing else; the pool on vdd is left out.)
+        let both = [
+            (
+                r#""record": ["SB", "vde"], "leave_out": ["tank"]"#,
+                &["SA", "SB", "vde"][..],
+            ),
+            (r#""leave_out": ["/srv", "/data", "tank"]"#, &["SA"]),
+        ];
+        for (rest, recorded) in both {
+            assert_eq!(choose(&f, rest).0.unwrap(), recorded);
+        }
+        for (rest, why) in [
+            (
+                r#""record": ["SB"], "leave_out": ["/srv", "tank"]"#,
+                "/srv is on vdb (M, 1 GiB, serial SB) too, which is recorded: record both disks or neither",
+            ),
+            (
+                r#""record": ["vde"], "leave_out": ["/srv", "/data", "tank"]"#,
+                "/srv is on vdb (M, 1 GiB, serial SB) too, whose file systems are left out: record both disks or neither",
+            ),
+        ] {
+            assert_eq!(choose(&f, rest).0, Err((Exit::Usage, why.into())));
+        }
+        // Found on any of the other disks, and as any of the disk's own; two
+        // without an ID aren't one.  (vda, vdb, vdd, vde.)
+        let mut d = disks::survey(&f, &needed(), Some("u-sdc1"));
+        d[1].fss.reverse();
+        assert!(on_both(&d[3], &[&d[2], &d[1]], "").is_some());
+        assert!(on_both(&d[1], &[&d[3]], "").is_some());
+        for f in d.iter_mut().flat_map(|d| &mut d.fss) {
+            f.id = None;
+        }
+        assert_eq!(on_both(&d[1], &[&d[3]], ""), None);
         // Not named with vde: setup says so.
-        let (e, _) = ask(&f, r#""SB""#, r#""tank""#);
-        let e = e.unwrap_err();
+        let (_, e) = choose(&f, r#""record": ["SB"], "leave_out": ["tank"]"#)
+            .0
+            .unwrap_err();
         assert!(
             e.contains("neither record vde") && e.contains("/srv"),
             "{e}"
@@ -2925,63 +3092,1219 @@ mod tests {
         // vde a USB disk.
         f.disks.get_mut("vde").unwrap().usb = true;
         f.fstab.retain(|e| e.file != "/srv");
-        let (ids, notes) = ask(&f, r#""SB""#, r#""tank""#);
-        assert_eq!(ids.unwrap(), ["SA", "SB"]);
-        assert!(!notes.iter().any(|n| n.contains("/srv")), "{notes:#?}");
+        let (recorded, lines) = choose(&f, r#""record": ["SB"], "leave_out": ["tank"]"#);
+        assert_eq!(recorded.unwrap(), ["SA", "SB"]);
+        assert!(!lines.iter().any(|l| l.contains("/srv")), "{lines:#?}");
+    }
+
+    #[test]
+    fn left_out_on_a_needed_disk() {
+        // autorewritten
+        // A pool across vda (needed) and vdd.
+        let mut f = disks::tests::facts();
+        f.pools
+            .insert("tank".into(), vec!["vdd1".into(), "vda1".into()]);
+        let survey = disks::survey(&f, &needed(), Some("u-sdc1"));
+        let refused = |name: &str| {
+            let d = survey.iter().find(|d| d.name == name).unwrap();
+            let mut lo = left_out(&[uuid("none")]);
+            lo.extend(disks::leave_out(d).unwrap().0);
+            left_out_needed(&lo, &survey, d)
+        };
+        assert_eq!(
+            refused("vdd").as_deref(),
+            Some(
+                "/tank is on vda (M, 1 GiB, serial SA) too, which the system needs: it can't be left out; record vdd (M, 1 GiB, serial SD)"
+            )
+        );
+        assert_eq!(refused("vdb"), None);
+        let r = choose_disks(
+            &survey,
+            &[],
+            &NOTHING,
+            &mut answers(r#""record": ["SB"], "leave_out": ["tank"]"#),
+            &mut Report::default(),
+        );
+        assert_eq!(r.err().unwrap().text, refused("vdd").unwrap());
+    }
+
+    /// Debian's layout with PARTS more partitions (number, content), which
+    /// nothing mounts.
+    fn debian_with(parts: &[(u32, &str)]) -> Value {
+        // autorewritten
+        use layouts::{add, corpus, part};
+        let mut l = corpus("debian13-4kn");
+        for (n, content) in parts {
+            let p = part(*n, "0fc63daf-8483-4772-8e79-3d69d8477de4", content, "");
+            add(
+                &mut l,
+                &["storage", "disks", "0", "partitions"],
+                &format!("[{p}]"),
+            );
+        }
+        l
+    }
+
+    /// An ext4 on each of vda21 to vda23; the last two have the same UUID.
+    fn three_more() -> Value {
+        let fs = r#"{"type": "ext4", "usage": "filesystem", "uuid": "e-1"}"#;
+        debian_with(&[(21, &fs.replace("e-1", "n-1")), (22, fs), (23, fs)])
+    }
+
+    fn partuuid(n: u32) -> String {
+        format!("bc000000-0000-4000-8000-0000000000{n}")
+    }
+
+    /// What leaves out the ext4 with a UUID that another has too.
+    fn held(partuuid: String) -> LeftOutId {
+        LeftOutId::Held {
+            partuuid,
+            holds: "ext4 e-1".into(),
+        }
+    }
+
+    /// `leave_out_uncovered` with BEFORE in config.json and LO left out
+    /// already, TYPED at the terminal: whether one stays, what is left out
+    /// then, what is shown.
+    fn uncovered(
+        l: &Value,
+        before: &[LeftOut],
+        mut lo: Vec<LeftOut>,
+        typed: &str,
+    ) -> (bool, Vec<LeftOut>, String) {
+        // autorewritten
+        let earlier = Setup {
+            left_out: before,
+            target_uuid: None,
+        };
+        let (stays, shown) = ask::tests::at_terminal(typed, |t| {
+            leave_out_uncovered(l, None, &earlier, &mut lo, t)
+        });
+        (stays.unwrap(), lo, shown)
+    }
+
+    /// QA 22: each thing no backup would have is asked about, and those
+    /// left out go into the config by a name that lasts; one that stays is
+    /// refused.
+    #[test]
+    fn leave_out_asked_about() {
+        // autorewritten
+        let l = three_more();
+        let ask = |leave: &[&str]| {
+            let mut lo = Vec::new();
+            let mut a = answers(&format!(r#""leave_out": {leave:?}"#));
+            let stays = leave_out_uncovered(&l, None, &NOTHING, &mut lo, &mut a).unwrap();
+            let now = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            assert_eq!(stays, tree::plan(&l, &now).is_err());
+            ids(lo)
+        };
+        assert_eq!(ask(&[]), []);
+        assert_eq!(ask(&["n-1"]), [uuid("n-1")]);
+        assert_eq!(
+            ask(&["N-1", &partuuid(22), &partuuid(23)]),
+            [uuid("n-1"), held(partuuid(22)), held(partuuid(23))]
+        );
+        // Where fstab has it goes in with it.
+        let mut old = three_more();
+        let line =
+            r#"[{"file": "/old", "type": "ext4", "options": "nofail", "resolves_to": "vda21"}]"#;
+        layouts::add(&mut old, &["storage", "fstab"], line);
+        let (_, lo, shown) = uncovered(&old, &[], Vec::new(), "y\n\n");
+        assert_eq!(
+            (lo.len(), lo[0].path.as_deref()),
+            (1, Some("/old")),
+            "{shown}"
+        );
+        // Setup again: Enter alone keeps out what config.json leaves out,
+        // and nothing else.
+        let before = left_out(&[uuid("N-1"), held(partuuid(22).to_uppercase())]);
+        let (stays, lo, _) = uncovered(&l, &before, Vec::new(), "\n\n\n");
+        assert!(stays);
+        assert_eq!(ids(lo), [uuid("n-1"), held(partuuid(22))]);
+    }
+
+    /// QA 22 and 46: what config.json left out on a partition that has
+    /// something else on it now is asked about as new, Enter leaving nothing
+    /// out; and it is still left out by whatever name it goes now.
+    #[test]
+    fn a_partition_left_out_before_and_formatted_since() {
+        // autorewritten
+        let l = three_more();
+        let nothing_on = |n| left_out(&[LeftOutId::Partuuid(partuuid(n))]);
+        let lo = left_out(&[uuid("n-1")]);
+        let (stays, lo, shown) = uncovered(&l, &nothing_on(22), lo, "\n");
+        assert!(stays && lo.len() == 1, "{shown}");
+        assert!(shown.contains("Leave it out all the same?"), "{shown}");
+        for (n, now, still) in [
+            (22, held(partuuid(22)), true),
+            (22, held(partuuid(23)), false),
+            (21, uuid("N-1"), true),
+            (21, uuid("e-1"), false),
+            // (No such partition any more.)
+            (24, uuid("n-1"), false),
+        ] {
+            let now = left_out(&[now]);
+            let view = Setup {
+                left_out: &now,
+                target_uuid: None,
+            };
+            let was = &nothing_on(n)[0];
+            assert_eq!(still_left_out(was, &l, &view), still, "{n} {now:?}");
+        }
+        // One that names two is left out only with both.
+        for (now, still) in [(&[22][..], false), (&[22, 23], true)] {
+            let now = left_out(&now.iter().map(|n| held(partuuid(*n))).collect::<Vec<_>>());
+            let view = Setup {
+                left_out: &now,
+                target_uuid: None,
+            };
+            let was = &left_out(&[uuid("e-1")])[0];
+            assert_eq!(still_left_out(was, &l, &view), still, "{now:?}");
+        }
+    }
+
+    /// QA 9+22 and 46: Enter keeps out what load can't make, too, which stops
+    /// setup only until it is left out.
+    #[test]
+    fn what_load_can_not_make_left_out_before() {
+        // autorewritten
+        for held in [
+            r#"{"type": "geli", "usage": "crypto", "version": 7}"#,
+            r#"{"type": "bcache", "usage": "other", "uuid": "c-1", "role": "backing"}"#,
+            r#"{"type": "xfs", "usage": "filesystem", "uuid": "x-1", "realtime_blocks": 4096}"#,
+        ] {
+            let l = debian_with(&[(31, held)]);
+            let before = layouts::leave_all_out(&l);
+            let (stays, lo, shown) = uncovered(&l, &before, Vec::new(), "\n");
+            assert!(!stays, "{shown}");
+            assert_eq!((lo.len(), &lo), (1, &before), "{shown}");
+            assert!(shown.contains("Still leave it out?"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn root_uuids() {
+        // autorewritten
+        let root = |uuid: &str, at: &str| {
+            let l = format!(
+                r#"{{"storage": {{"disks": [{{"name": "vda", "partitions": [
+                    {{"name": "vda1", "mounted_at": ["/boot"], "content": {{"type": "vfat", "uuid": "11-22"}}}},
+                    {{"name": "vda2", "mounted_at": {at}, "content": {{"type": "ext4", "uuid": "{uuid}"}}}}]}}]}}}}"#
+            );
+            root_uuid(&json(&l).unwrap())
+        };
+        assert_eq!(root("AB-12", r#"["/srv", "/"]"#).as_deref(), Some("AB-12"));
+        for (uuid, at) in [
+            ("", r#"["/"]"#),
+            ("AB/12", r#"["/"]"#),
+            ("AB-12", r#"["/srv"]"#),
+        ] {
+            assert_eq!(root(uuid, at), None, "{uuid} {at}");
+        }
+    }
+
+    // ---- the repository ----
+
+    /// A stand-in rustic-bko in DIR: its answers are DIR's files (`login`: the
+    /// URL without which its server shows no repository), and it writes its
+    /// arguments, and the passwords it is given, in DIR/log.
+    fn rustic_bko(dir: &Path) -> PathBuf {
+        // autorewritten
+        let exe = dir.join("rustic");
+        let script = format!(
+            r#"#!/bin/sh
+cd '{}' || exit 9
+line="rustic-bko" prev=
+for a; do
+	case $prev in
+	-P | --password-file | --new-password-file) ;;
+	*) case $a in -P | --password-file | --no-progress | --no-cache) ;; *) line="$line $a" ;; esac ;;
+	esac
+	case $prev in *password-file) read -r pw < "$a"; line="$line ($pw)" ;; esac
+	prev=$a
+done
+echo "$line" >> log
+case $line in
+*--version) echo 'rustic 0.12.0+backotter.10' ;;
+*--help) echo '--add-file' ;;
+*" init") echo "$pw" > opens ;;
+*" key add "*) [ -e key-lost ] || echo "$pw" >> opens; ln "$a" given; [ ! -e key-fails ] || exit 1 ;;
+*" snapshots "*) cat snapshots ;;
+*" cat config")
+	[ -e opens ] && {{ [ ! -e login ] || grep -qxF "$RUSTIC_REPOSITORY" login; }} || {{ echo 'No repository config file found' >&2; exit 1; }}
+	grep -qxF "$pw" opens || {{ echo 'No suitable key found for the given password' >&2; exit 1; }}
+	echo '{{"version": 2, "id": "{REPO}"}}' ;;
+*:/.bko-holt/system.json)
+	f=${{a%%:*}}
+	[ -e "$f" ] || {{ read -r why < "$f.fails"; echo "$why" >&2; exit 1; }}
+	exec cat "$f" ;;
+*) exit 1 ;;
+esac
+"#,
+            dir.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        executable(&exe);
+        exe
+    }
+
+    fn driver(exe: &Path, work: &Path, password: &Path) -> Rustic {
+        let repo = Repo::rest("rest:http://nas/m").unwrap();
+        Rustic::new(exe, work, password, repo, Cache::None).unwrap()
+    }
+
+    /// As Run step 1 reads it: newest first, those tagged damaged last; an
+    /// unchecked one that can't be read is passed over, and one whose tree
+    /// is lost.
+    #[test]
+    fn the_newest_system_json() {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-newest");
+        let tp = t.path();
+        let exe = rustic_bko(tp);
+        secret(&tp.join("work/pw"), "horse");
+        let r = driver(&exe, &tp.join("work"), &tp.join("work/pw"));
+        // One snapshot to a letter of LIST, the oldest first; its case says
+        // what its system.json is, TAGS what it is tagged.
+        let newest = |list: &str| {
+            let snaps: Vec<Snapshot> = list
+                .split_whitespace()
+                .enumerate()
+                .map(|(n, s)| {
+                    let id = format!("{n:064x}");
+                    let (tag, holds) = s.split_once(':').unwrap();
+                    let _ = std::fs::remove_file(tp.join(&id));
+                    let (file, text) = match holds {
+                        "none" => (
+                            format!("{id}.fails"),
+                            "Node `system.json` not found in tree.",
+                        ),
+                        "lost" => (format!("{id}.fails"), "blob x not found in index"),
+                        "broken" => (format!("{id}.fails"), "something broke"),
+                        "bytes" => (id.clone(), "\u{0}"),
+                        _ => (id.clone(), "{}"),
+                    };
+                    std::fs::write(tp.join(file), text).unwrap();
+                    if holds == "bytes" {
+                        std::fs::write(tp.join(&id), b"\xff").unwrap();
+                    }
+                    Snapshot {
+                        original: None,
+                        tree: String::new(),
+                        time: String::new(),
+                        utc: (0, 0),
+                        hostname: String::new(),
+                        label: String::new(),
+                        paths: vec![],
+                        tags: vec![format!("bko-{tag}")],
+                        error_count: 0,
+                        id,
+                    }
+                })
+                .collect();
+            let short = |id: &str| usize::from_str_radix(id, 16).unwrap();
+            match newest_system(&r, &snaps) {
+                Ok(decide::NewestSystem::Doc(id, Ok(_))) => format!("{}", short(&id)),
+                Ok(decide::NewestSystem::Doc(id, Err(e))) => format!("{}: {e}", short(&id)),
+                Ok(decide::NewestSystem::Missing(id)) => format!("{} has none", short(&id)),
+                Ok(decide::NewestSystem::NoSnapshot) => "no snapshot".into(),
+                Err(e) => format!("{:?} {} {}", e.exit, e.code, e.text),
+            }
+        };
+        let lost = "its tree is no longer in the repository's index";
+        for (list, found) in [
+            ("", "no snapshot".to_string()),
+            ("backup:ok backup:ok", "1".into()),
+            ("damaged:ok backup:ok damaged:ok damaged:ok", "1".into()),
+            ("damaged:ok damaged:ok backup:lost", "1".into()),
+            ("backup:ok backup:none", "1 has none".into()),
+            ("backup:ok backup:bytes", "1: not UTF-8".into()),
+            // Passed over: the newest such, when nothing better is found.
+            ("backup:ok unchecked:none unchecked:bytes", "0".into()),
+            ("unchecked:bytes unchecked:none", "1 has none".into()),
+            ("unchecked:none backup:lost", "0 has none".into()),
+            ("damaged:none unchecked:bytes", "0 has none".into()),
+            ("backup:lost backup:lost", format!("1: {lost}")),
+        ] {
+            assert_eq!(newest(list), found, "{list}");
+        }
+        let e = newest("backup:ok backup:broken");
+        assert!(e.starts_with("Failed snapshot_read "), "{e}");
+        assert!(e.contains("something broke"), "{e}");
+        // No more than 64 are read.
+        std::fs::remove_file(tp.join("log")).unwrap();
+        let many = format!("backup:ok {}", "unchecked:none ".repeat(64));
+        assert_eq!(newest(&many), "64 has none");
+        assert_eq!(read(&tp.join("log")).lines().count(), 64);
+    }
+
+    /// A password in a work folder: 0600, and the one before it zeroed, not
+    /// only its name gone.
+    #[test]
+    fn password_files() {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-pw");
+        let work = t.path().join("work");
+        let before = secret(&work.join("pw"), "blue hors");
+        let p = password_file(&work, "pw", " blue horse ").unwrap();
+        assert_eq!((&p, read(&p).as_str()), (&work.join("pw"), " blue horse "));
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(before).unwrap(), [0; 9]);
+        // What a link there leads to isn't touched.
+        let other = t.path().join("other");
+        std::fs::write(&other, "other").unwrap();
+        std::os::unix::fs::symlink(&other, work.join("link")).unwrap();
+        password_file(&work, "link", "blue horse").unwrap();
+        assert_eq!(read(&other), "other");
+        std::fs::create_dir(work.join("dir")).unwrap();
+        let e = password_file(&work, "dir", "blue horse").unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Failed, "work"));
+    }
+
+    /// The recovery key opens the repository before setup says it was
+    /// added, and its password is in no file after, whatever happened.
+    #[test]
+    fn recovery_keys() {
+        // autorewritten
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let words = bko_holt::recovery::from_entropy(&[7; 16]);
+        let password = bko_holt::recovery::password(&words);
+        let add = |id: &str, stop, file: &str| {
+            let t = TempDir::new("bkob-setup-key");
+            let tp = t.path();
+            let exe = rustic_bko(tp);
+            let work = tp.join("work");
+            // (A second name of the file setup writes the password in: the
+            // one from before is zeroed too.)
+            let before = secret(&work.join("recovery-password"), "older words");
+            secret(&work.join("pw"), "horse");
+            std::fs::write(tp.join("opens"), "horse\n").unwrap();
+            std::fs::write(tp.join(file), "").unwrap();
+            let r = driver(&exe, &work, &work.join("pw"));
+            let repo = Repo::rest("rest:http://nas/m").unwrap();
+            let program = Program::from(exe.clone());
+            let (done, lines) =
+                said(|rep| add_recovery_key(&r, &program, &work, stop, &words, id, &repo, rep));
+            assert!(!work.join("recovery-password").exists());
+            assert_eq!(std::fs::read(before).unwrap(), [0; 11]);
+            assert_eq!(
+                std::fs::read(tp.join("given")).unwrap(),
+                vec![0; password.len()]
+            );
+            let log = read(&tp.join("log")).replace(&password, "WORDS");
+            (done.map_err(|e| (e.exit, e.code, e.text)), lines, log)
+        };
+        let (done, lines, log) = add(REPO, None, "x");
+        assert_eq!(done, Ok(()));
+        assert_eq!(
+            lines,
+            [
+                "a recovery key was added to the repository: its 12 words open it without the password, and are stored nowhere"
+            ]
+        );
+        assert_eq!(
+            log,
+            "rustic-bko (horse) key add --new-password-file (WORDS)\nrustic-bko (WORDS) cat config\n"
+        );
+        let (done, lines, _) = add("another", None, "x");
+        let (exit, code, text) = done.unwrap_err();
+        assert_eq!((exit, code), (Exit::Failed, "recovery_key"));
+        assert!(
+            text.starts_with("the recovery key was added, but doesn't open the repository (Opens(")
+        );
+        assert_eq!(lines, [""; 0]);
+        for (stop, file, code, calls) in [
+            (None, "key-fails", "key_add", 1),
+            // The repository doesn't take the words, or a signal came.
+            (None, "key-lost", "recovery_key", 2),
+            (Some(&STOP), "x", "recovery_key", 1),
+        ] {
+            let (done, _, log) = add(REPO, stop, file);
+            assert_eq!(done.unwrap_err().1, code, "{file}");
+            assert_eq!(log.lines().count(), calls, "{log}");
+        }
+    }
+
+    #[test]
+    fn what_a_failure_leaves() {
+        // autorewritten
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let stop = || Stop::new(Exit::Refused, "x", "the reason");
+        let e = with_made(stop(), None);
+        assert_eq!(
+            (e.exit, e.code, e.text.as_str()),
+            (Exit::Refused, "x", "the reason")
+        );
+        let e = with_made(stop(), Some(("/drive/repo", REPO)));
+        assert_eq!((e.exit, e.code), (Exit::Refused, "x"));
+        assert_eq!(
+            e.text,
+            format!(
+                "the reason; a new repository was made at /drive/repo ({REPO}): setup again takes it as this machine's"
+            )
+        );
+        assert!(stopped(None).is_ok() && stopped(Some(&STOP)).is_ok());
+        STOP.store(true, Ordering::SeqCst);
+        for _ in 0..2 {
+            let e = stopped(Some(&STOP)).unwrap_err();
+            assert_eq!(
+                (e.exit, e.code, e.text.as_str()),
+                (Exit::Failed, "interrupted", "stopped by a signal")
+            );
+        }
+        assert!(stopped(None).is_ok());
     }
 
     #[test]
     fn words_files() {
-        let t = bko_holt::testutil::TempDir::new("bkob-words");
+        // autorewritten
+        let t = TempDir::new("bkob-setup-words");
         let tp = t.path();
-        let run = tp.join("run");
-        let drive = tp.join("drive");
-        std::fs::create_dir_all(&run).unwrap();
-        std::fs::create_dir_all(&drive).unwrap();
-        check_words_file(&tp.join("words"), Some(&run), Some(&drive)).unwrap();
-        check_words_file(&tp.join("words"), Some(&run), None).unwrap();
-        let e = check_words_file(&run.join("words"), Some(&run), Some(&drive)).unwrap_err();
-        assert!(e.text.contains("setup's own folder"), "{e:?}");
-        let e = check_words_file(&drive.join("words"), Some(&run), Some(&drive)).unwrap_err();
-        assert!(e.text.contains("backup drive"), "{e:?}");
-        let e = check_words_file(&tp.join("none/words"), Some(&run), None).unwrap_err();
-        assert_eq!(e.exit, Exit::Usage);
+        let (run, drive) = (tp.join("run"), tp.join("drive"));
+        for d in [&run.join("work"), &drive.join("a"), &tp.join("runs")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&run, tp.join("link")).unwrap();
+        let check = |words: &str, top: Option<&Path>| {
+            check_words_file(&tp.join(words), Some(&run), top).map_err(|e| {
+                assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"));
+                let e = e.text.replace(&tp.display().to_string(), "");
+                e.strip_prefix(&format!("recovery_words_file /{words}"))
+                    .unwrap()
+                    .to_string()
+            })
+        };
+        for words in ["words", "runs/words"] {
+            assert_eq!(check(words, Some(&drive)), Ok(()));
+        }
+        assert_eq!(check("drive/words", None), Ok(()));
+        // (The run folder's path goes through a link, or the drive's.)
+        let (link, words) = (Some(tp.join("link")), tp.join("run/words"));
+        check_words_file(&words, link.as_deref(), None).unwrap_err();
+        check_words_file(&words, None, link.as_deref()).unwrap_err();
+        for words in ["run/words", "run/work/words", "link/words"] {
+            assert_eq!(
+                check(words, Some(&drive)).unwrap_err(),
+                " is in setup's own folder, which is gone when setup ends: name a file elsewhere"
+            );
+            check_words_file(&tp.join(words), None, Some(&drive)).unwrap();
+        }
+        for words in ["drive/words", "drive/a/words"] {
+            assert_eq!(
+                check(words, Some(&drive)).unwrap_err(),
+                " is on the backup drive: the words would lie in the clear beside the repository they open; name a file elsewhere"
+            );
+        }
+        let e = check("none/words", None).unwrap_err();
+        assert!(e.starts_with(": /none: No such file"), "{e}");
     }
 
+    /// A mount is known by its device, wherever its files are seen.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn made_marks() {
-        let m = Made {
-            install_id: InstallId::parse("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0").unwrap(),
-            repository_id: "a".repeat(64),
-            recovery_key: true,
-            made: false,
-        };
-        assert_eq!(parse_made(&made_json(&m)), Some(m));
-        assert_eq!(parse_made("{}"), None);
-        assert_eq!(
-            parse_made(r#"{"install_id": "x", "repository_id": "y"}"#),
-            None
-        );
+    fn words_files_on_a_mount() {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-mount");
+        let tp = t.path();
+        check_words_file(Path::new("/proc/self/words"), None, Some(tp)).unwrap();
+        check_words_file(
+            Path::new("/proc/self/words"),
+            None,
+            Some(Path::new("/proc")),
+        )
+        .unwrap_err();
+        check_words_file(&tp.join("words"), None, Some(Path::new("/proc"))).unwrap();
+        check_words_file(Path::new("/proc/self/words"), None, Some(Path::new("/"))).unwrap();
     }
 
     #[test]
     fn dmi_compared() {
-        let full = bko_holt::json::parse(r#"{"host": {"dmi": {"product_uuid": "AAAA"}}}"#).unwrap();
-        let doc = |u: &str| {
-            decide::NewestSystem::Doc(
-                "s".into(),
-                Ok(bko_holt::json::parse(&format!(
-                    r#"{{"machine": {{"dmi": {{"system_uuid": "{u}"}}}}}}"#
-                ))
-                .unwrap()),
-            )
+        // autorewritten
+        let full = |u: &str| {
+            json(&format!(
+                r#"{{"host": {{"dmi": {{"product_uuid": "{u}"}}}}}}"#
+            ))
+            .unwrap()
         };
-        assert_eq!(other_dmi(&full, &doc("aaaa")), None);
+        let doc = |u: &str| {
+            let l = format!(r#"{{"machine": {{"dmi": {{"system_uuid": "{u}"}}}}}}"#);
+            decide::NewestSystem::Doc("s".into(), Ok(json(&l).unwrap()))
+        };
         assert_eq!(
-            other_dmi(&full, &doc("BBBB")),
-            Some(("BBBB".into(), "AAAA".into()))
+            other_dmi(&full("AAAA"), &doc("bbbb")),
+            Some(("bbbb".into(), "AAAA".into()))
         );
-        assert_eq!(other_dmi(&full, &doc("")), None);
-        assert_eq!(other_dmi(&full, &decide::NewestSystem::NoSnapshot), None);
+        for (ours, newest) in [
+            ("AAAA", doc("aaaa")),
+            ("AAAA", doc("")),
+            ("", doc("BBBB")),
+            ("AAAA", decide::NewestSystem::NoSnapshot),
+            (
+                "AAAA",
+                decide::NewestSystem::Doc("s".into(), Err("no".into())),
+            ),
+        ] {
+            assert_eq!(other_dmi(&full(ours), &newest), None, "{ours}");
+        }
+        assert_eq!(other_dmi(&json("{}").unwrap(), &doc("BBBB")), None);
+    }
+
+    #[test]
+    fn hints() {
+        // autorewritten
+        let kept = |h: &str, pw: &str| check_hint(Some(h), pw).unwrap();
+        assert_eq!(check_hint(None, "pw"), Ok(None));
+        assert_eq!(kept(" \t ", "pw"), None);
+        assert_eq!(
+            kept(" the Blue notebook\n", "correct horse").as_deref(),
+            Some("the Blue notebook")
+        );
+        let longest = "x".repeat(config::HINT_MAX);
+        assert_eq!(kept(&longest, "pw"), Some(longest.clone()));
+        let e = check_hint(Some(&format!("{longest}x")), "pw").unwrap_err();
+        assert!(e.starts_with("password_hint: over"), "{e}");
+        assert_eq!(
+            check_hint(Some("a\tb"), "pw"),
+            Err("a hint is one line".into())
+        );
+        // The password, or half of it and more; a shorter part of it, or
+        // of a password of three letters, gives nothing away.
+        for (hint, pw, away) in [
+            ("it is Correct Horse!", "correct horse", true),
+            ("it is correct horse", "CORRECT HORSE", true),
+            ("Correct", "correct horse", true),
+            ("correc", "correct horse", false),
+            ("abc", "xABCxx", true),
+            ("ab", "abcd", true),
+            ("ab", "abcde", false),
+            ("ab", "abc", false),
+            ("abc", "abc", true),
+        ] {
+            let e = "the hint gives the password away: anyone with the stick can read it";
+            assert_eq!(
+                check_hint(Some(hint), pw).err().as_deref(),
+                away.then_some(e),
+                "{hint} {pw}"
+            );
+        }
+    }
+
+    // ---- setup, start to end ----
+
+    /// A machine (the Debian layout; `disks::tests::facts`): everything lies
+    /// in TP, and what it is asked to do is in TP/log, between setup's own
+    /// lines and its rustic-bko's.
+    struct Fake {
+        tp: PathBuf,
+        paths: Paths,
+        /// When a signal comes: "databases" (looked for, for the hooks),
+        /// "random" (once config.json is written) or "schedule"; with
+        /// "start", setup is refused there.
+        stop_at: &'static str,
+        stop: &'static AtomicBool,
+        layout: Result<String, bko_holt::DumpError>,
+        /// vdb is there too, with the system's /srv and fstab's /data.
+        vdb: bool,
+    }
+
+    /// The files of the work folder that hold a password at the end.
+    const SECRETS: [&str; 2] = ["setup-password", "probe-password"];
+
+    impl Fake {
+        fn new(tp: &Path, stop_at: &'static str) -> Self {
+            // autorewritten
+            let layout = layouts::corpus("debian13-4kn").compact();
+            let dmi = |to| format!(r#""product_uuid":{to}"#);
+            Fake {
+                tp: tp.into(),
+                paths: Paths {
+                    state: tp.join("state"),
+                    logs: tp.join("logs"),
+                    bundle: tp.join("lib"),
+                    cache: tp.join("cache"),
+                    work: tp.join("run/work"),
+                    pin: tp.join("run/machine"),
+                    hooks_pending: tp.join("run/pending"),
+                },
+                stop_at,
+                stop: Box::leak(Box::new(AtomicBool::new(false))),
+                layout: Ok(layout.replace(&dmi("null"), &dmi(r#""aaaa""#))),
+                vdb: false,
+            }
+        }
+
+        fn log(&self, line: &str) {
+            use std::io::Write;
+            let log = std::fs::File::options()
+                .append(true)
+                .create(true)
+                .open(self.tp.join("log"));
+            writeln!(log.unwrap(), "{line}").unwrap();
+        }
+
+        fn signal(&self, now: &str) {
+            if self.stop_at == now {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Host for Fake {
+        fn paths(&self) -> &Paths {
+            &self.paths
+        }
+        fn start(&mut self, _: Start, _: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+            self.log("= start");
+            if self.stop_at == "start" {
+                return Err(failed("not_root", "not root"));
+            }
+            state::ensure_dir(&self.tp.join("run")).unwrap();
+            state::ensure_dir(&self.paths.work).map_err(|e| failed("work", e))
+        }
+        fn databases(&mut self) -> Vec<hook::db::Db> {
+            // (Second names in TP, to see what is in them after.)
+            for f in SECRETS {
+                let _ = std::fs::remove_file(self.tp.join(f));
+                std::fs::hard_link(self.paths.work.join(f), self.tp.join(f)).unwrap();
+            }
+            self.signal("databases");
+            vec![]
+        }
+        fn stop_flag(&self) -> Option<&'static AtomicBool> {
+            Some(self.stop)
+        }
+        fn now(&self) -> i64 {
+            1_700_000_000
+        }
+        fn mount_target(
+            &mut self,
+            uuid: &str,
+            dry: bool,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<Option<PathBuf>, Stop> {
+            self.log(&format!("= mount {uuid} {dry}"));
+            Ok(Some(self.tp.join("drive")))
+        }
+        fn pin(&mut self, m: &store::Machine) -> Result<PathBuf, String> {
+            self.log("= pin");
+            Ok(m.path().join("repo"))
+        }
+        fn busy(&mut self) -> Vec<String> {
+            unreachable!()
+        }
+        fn hold_awake(&mut self, _: &mut dyn FnMut(&str)) {}
+        fn dump(&mut self, r: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+            assert!(r.compact && r.keyboard_desktop && r.no_sizes);
+            self.log(&format!("= dump {:?}", r.only));
+            self.layout.clone()
+        }
+        fn special(&self) -> crate::special::Live {
+            crate::special::Live::default()
+        }
+        fn others(&mut self, _: &Value, _: &Setup<'_>) -> Result<Vec<String>, Stop> {
+            Ok(vec!["other disks: none".into()])
+        }
+        fn root_meta(&self) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn build_tree(&mut self, _: &tree::Plan, _: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+            unreachable!()
+        }
+        fn release_tree(&mut self) -> Vec<String> {
+            unreachable!()
+        }
+    }
+
+    impl SetupHost for Fake {
+        fn host(&mut self) -> &mut dyn Host {
+            self
+        }
+        fn facts(&mut self) -> Result<Facts, Stop> {
+            let mut f = disks::tests::facts();
+            f.uuid_of.insert("sdc1".into(), ID.into());
+            f.pools.clear();
+            f.fstab.retain(|_| self.vdb);
+            f.mounts
+                .retain(|m| m.source.starts_with("/dev/vda") || (self.vdb && m.target == "/srv"));
+            Ok(f)
+        }
+        fn needed(&self, _: &[String]) -> Vec<(String, String)> {
+            needed()
+        }
+        fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop> {
+            let exe = self.tp.join("bundle/bko-backup");
+            Ok((exe.clone(), std::fs::read(exe).unwrap()))
+        }
+        fn links(&self) -> Option<Links> {
+            None
+        }
+        fn places(&self) -> Places {
+            Places {
+                local: self.tp.join("lib"),
+                package: self.tp.join("libexec"),
+            }
+        }
+        fn fs_type(&self, _: &Path) -> Option<String> {
+            Some("ext4".into())
+        }
+        fn scheduler(&mut self) -> Result<Scheduler, Stop> {
+            Ok(Scheduler::Systemd)
+        }
+        fn schedule(
+            &mut self,
+            _: &Scheduler,
+            exe: &Path,
+            seed: u32,
+            _: u64,
+        ) -> Result<Vec<String>, Stop> {
+            // autorewritten
+            self.log(&format!("= schedule {} {seed}", exe.display()));
+            self.signal("schedule");
+            Ok(vec!["the timer is active".into()])
+        }
+        fn next_run(&self) -> Option<String> {
+            unreachable!()
+        }
+        fn random(&self) -> [u8; 4] {
+            if self.paths.state.join(state::CONFIG).exists() {
+                self.signal("random");
+            }
+            [1, 2, 3, 4]
+        }
+    }
+
+    #[test]
+    fn what_setup_asks_the_machine() {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-host");
+        let mut h = Fake::new(t.path(), "");
+        assert_eq!(probe_password(&h), "bko-backup-probe-040302016553f100");
+        assert!(h.hook_tool("sh") && !h.hook_tool("bko-no-such-tool"));
+        assert_eq!(h.lock_holder(), None);
+        let data = t.path().to_str().unwrap();
+        assert_eq!(h.postmaster_pid(data), None);
+        std::fs::write(t.path().join("postmaster.pid"), "1234\n/data\n").unwrap();
+        assert_eq!(h.postmaster_pid(data).as_deref(), Some("1234\n/data\n"));
+        let layout = json(h.layout.as_ref().unwrap()).unwrap();
+        assert_eq!(dump(&mut h, &["SA".into()]).unwrap(), layout);
+        assert_eq!(read(&t.path().join("log")), "= dump [\"SA\"]\n");
+        h.layout = Ok("{".into());
+        let e = dump(&mut h, &[]).unwrap_err();
+        assert_eq!((e.exit, e.code), (Exit::Failed, "dump_failed"));
+        assert!(e.text.starts_with("the dump: "), "{e:?}");
+        h.layout = Err(bko_holt::DumpError {
+            code: 3,
+            message: "no".into(),
+            usage: false,
+            report_hint: false,
+        });
+        let e = dump(&mut h, &[]).unwrap_err();
+        assert_eq!(
+            (e.exit, e.code, e.text.as_str()),
+            (Exit::Refused, "dump_refused", "bko-holt dump: no")
+        );
+    }
+
+    /// (A local store is Linux's.)
+    #[cfg(target_os = "linux")]
+    mod start_to_end {
+        use super::*;
+        use crate::run::bundle;
+
+        /// A folder, removed with this.
+        struct Folder(PathBuf);
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// What a setup starts from, for the test NAME: an unpacked tarball,
+        /// whose every program is the stand-in, an empty drive and the
+        /// password's file.  In /tmp when the tests' own folder isn't closed to
+        /// others up to /, as a bundle's must be.
+        fn unpacked(name: &str) -> Folder {
+            // autorewritten
+            let own = TempDir::new("bkob-setup-steps");
+            let name = format!("bkob-setup-{name}-{}", std::process::id());
+            let mut dirs = [own.path().parent().unwrap(), Path::new("/tmp")].into_iter();
+            let closed = dirs.find_map(|d| {
+                let d = Folder(d.join(&name));
+                let _ = std::fs::remove_dir_all(&d.0);
+                std::fs::create_dir(&d.0).unwrap();
+                chmod(&d.0, 0o755);
+                bundle::closed_dir(&d.0).is_ok().then_some(d)
+            });
+            let t = closed.unwrap();
+            let tp = t.0.as_path();
+            let rustic = std::fs::read(rustic_bko(tp)).unwrap();
+            for d in ["bundle", "drive"] {
+                std::fs::create_dir(tp.join(d)).unwrap();
+                chmod(&tp.join(d), 0o755);
+            }
+            let mut sums = String::new();
+            for name in ["bko-backup", "bko-holt", "rustic-bko"] {
+                let p = tp.join("bundle").join(name);
+                std::fs::write(&p, &rustic).unwrap();
+                executable(&p);
+                sums.extend([&bko_holt::bytes::sha256_hex(&rustic), "  ", name, "\n"]);
+            }
+            std::fs::write(tp.join("bundle/SHA256SUMS"), sums).unwrap();
+            chmod(&tp.join("bundle/SHA256SUMS"), 0o644);
+            std::fs::write(tp.join("snapshots"), "[]").unwrap();
+            secret(&tp.join("own/pw"), "horse");
+            t
+        }
+
+        const NO_KEY: &str = r#""recovery_key": false"#;
+
+        /// An answers file with the target UUID, TP/own/pw and REST.
+        fn answered(tp: &Path, uuid: &str, holds_data_ok: bool, rest: &str) -> ask::FromFile {
+            let text = format!(
+                r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "password_file": "{}/own/pw",
+                    "target": {{"kind": "local", "uuid": "{uuid}", "holds_data_ok": {holds_data_ok}}}, {rest}}}"#,
+                tp.display()
+            );
+            ask::FromFile::new(answers::Answers::parse(&text).unwrap())
+        }
+
+        /// MADE as the mark of a repository made and not finished.
+        fn mark(tp: &Path, made: &Made) {
+            let text = made_json(made);
+            state::write_file(&tp.join("state"), state::SETUP_MADE, text.as_bytes()).unwrap();
+        }
+
+        /// What a setup of H with ASK gives, and TP/log without the times.  Its
+        /// passwords are gone from the work folder then, zeroed.
+        fn run(h: &mut Fake, ask: &mut dyn Ask) -> (Result<Done, Stop>, String) {
+            // autorewritten
+            let tp = h.tp.clone();
+            std::fs::write(tp.join("log"), "").unwrap();
+            let log = std::fs::File::options().append(true).open(tp.join("log"));
+            let mut rep = Report::default();
+            rep.log_to(log.unwrap(), tp.join("logs"));
+            let done = setup(h, &Options::default(), ask, &mut rep);
+            for f in SECRETS {
+                assert!(!h.paths.work.join(f).exists(), "{f}");
+                let was = std::fs::read(tp.join(f)).unwrap_or_default();
+                assert!(was.iter().all(|b| *b == 0), "{f}");
+            }
+            let mut log = String::new();
+            for l in read(&tp.join("log")).lines() {
+                let timed = l.split_once("Z ").filter(|(time, _)| time.len() == 19);
+                log.extend([timed.map_or(l, |(_, l)| l), "\n"]);
+            }
+            (done, log)
+        }
+
+        /// A setup that a signal stops once it has made its repository, and the
+        /// next one, which takes that repository as this machine's: what each
+        /// says and starts, in order.  Before them one refused at its start, after
+        /// them one with a signal at its end.
+        #[test]
+        fn stopped_and_run_again() {
+            // autorewritten
+            let t = unpacked("steps");
+            let tp = t.0.as_path();
+            // What a setup gives, and its log, without the times and with words
+            // for what differs from one test to the next.
+            let set_up = |stop_at: &'static str| {
+                let first = stop_at == "databases";
+                let words = format!(r#", "recovery_words_file": "{}/words""#, tp.display());
+                let words = if first { words.as_str() } else { "" };
+                let rest = format!(
+                    r#""password_hint": "four legs", "excludes": ["/srv/a"], "recovery_key": {first}{words}, "first_run": true"#
+                );
+                let ask = &mut answered(tp, ID, false, &rest);
+                let (done, log) = run(&mut Fake::new(tp, stop_at), ask);
+                let mut machines = std::fs::read_dir(tp.join("drive/backotter/machines")).unwrap();
+                let id = machines.next().unwrap().unwrap().file_name();
+                let log = log
+                    .replace(tp.to_str().unwrap(), "TP")
+                    .replace(id.to_str().unwrap(), "NEW")
+                    .replace(REPO, "REPO")
+                    .replace(read(&tp.join("words")).trim(), "WORDS");
+                (done.map_err(|e| format!("{:?} {}", e.exit, e.code)), log)
+            };
+
+            // Refused before it started: the work folder isn't this setup's.
+            let work = tp.join("run/work");
+            state::ensure_dir(&tp.join("run")).unwrap();
+            for f in WORK_FILES {
+                state::write_file(&work, f, b"another's").unwrap();
+            }
+            let mut h = Fake::new(tp, "start");
+            let (done, lines) =
+                said(|rep| setup(&mut h, &Options::default(), &mut answers(""), rep));
+            assert_eq!(done, Err(failed("not_root", "not root")));
+            assert_eq!(lines, ["setup stopped: not root"]);
+            assert!(
+                WORK_FILES
+                    .iter()
+                    .all(|f| read(&work.join(f)) == "another's")
+            );
+
+            let (done, log) = set_up("databases");
+            assert_eq!(done, Err("Failed interrupted".into()));
+            let begun = "= start\nreading the layout (bko-holt dump)\n= dump []\nrecorded: vda (M,";
+            assert!(log.starts_with(begun), "{log}");
+            assert_eq!(log.split_once("= mount ").unwrap().1, FIRST_ONCE_COVERED);
+            assert!(!tp.join("state/config.json").exists());
+            let made = parse_made(&read(&tp.join("state/setup-made"))).unwrap();
+            // (The password that is replaced is zeroed.)
+            let old = secret(&tp.join("state/password"), "old horse");
+            let (done, log) = set_up("");
+            assert_eq!(std::fs::read(old).unwrap(), [0; 9]);
+            assert!(done.unwrap().first_run);
+            assert!(log.contains("\ninstall ID NEW: that of the repository (REPO) an earlier setup made and didn't finish\n"));
+            assert_eq!(
+                log.split_once("backotter.10\n").unwrap().1,
+                SECOND_ONCE_PROBED
+            );
+            assert!(!tp.join("state/setup-made").exists());
+            assert_eq!(read(&tp.join("state/password")), "horse");
+            let c = Config::parse(&read(&tp.join("state/config.json"))).unwrap();
+            assert_eq!(
+                (c.disks, c.excludes),
+                (vec!["SA".into()], vec!["/srv/a".into()])
+            );
+            assert_eq!(
+                (c.repository_id.as_str(), c.password_hint.as_deref()),
+                (REPO, Some("four legs"))
+            );
+            assert!(c.recovery_key && c.asked_all && c.keyboard_at_setup == Some(Keyboard::Ssh));
+
+            // A signal at the end undoes nothing, but no first run starts.
+            mark(tp, &made);
+            let (done, log) = set_up("schedule");
+            assert!(!done.unwrap().first_run && !tp.join("state/setup-made").exists());
+            assert!(
+                log.contains("\na signal came: no first run now\nset up: "),
+                "{log}"
+            );
+        }
+
+        /// Whose a repository is: in a stick's folder (`root-<uuid>`) the DMI
+        /// tells, in this machine's own its install ID alone.
+        #[test]
+        fn another_machines_repository() {
+            // autorewritten
+            let t = unpacked("whose");
+            let tp = t.0.as_path();
+            std::fs::write(tp.join("opens"), "horse\n").unwrap();
+            let root = root_uuid(&layouts::corpus("debian13-4kn")).unwrap();
+            let root = InstallId::parse(&format!("root-{root}")).unwrap();
+            let store = Store::open(&tp.join("drive"), "2026-12-30T00:00:00Z").unwrap();
+            for id in [&root, &install_id(0)] {
+                store.machine(id).unwrap();
+            }
+            let snap = "7".repeat(64);
+            let list =
+                r#"[{"id": "ID", "time": "2026-12-16T03:01:04Z", "paths": ["/"], "tags": []}]"#;
+            std::fs::write(tp.join("snapshots"), list.replace("ID", &snap)).unwrap();
+            // Setup on a machine whose DMI UUID is aaaa (`Fake::new`); ID's
+            // machine, whose is bbbb, made the newest backup.
+            let set_up = |id: &InstallId| {
+                let doc = format!(
+                    r#"{{"format": "{}", "machine": {{"install_id": "{}", "dmi": {{"system_uuid": "bbbb"}}}}}}"#,
+                    crate::system::FORMAT,
+                    crate::system::system_id(id)
+                );
+                std::fs::write(tp.join(&snap), doc).unwrap();
+                run(&mut Fake::new(tp, ""), &mut answered(tp, ID, false, NO_KEY))
+            };
+            let refused = |id: &InstallId, why: &str| {
+                let e = set_up(id).0.unwrap_err();
+                assert_eq!((e.exit, e.code), (Exit::Refused, "another_machine"));
+                assert!(e.text.contains(why), "{e:?}");
+            };
+            refused(&root, "DMI system UUID is bbbb; this one's is aaaa");
+            let state = tp.join("state");
+            state::write_install_id(&state, &install_id(0)).unwrap();
+            refused(&install_id(1), "another machine's repository: ");
+            // What an earlier config.json says of keep and room stays; its
+            // recovery key was another repository's.
+            let mut c = Config::parse(&config_with("rest:http://nas/m", "")).unwrap();
+            c.repository_id = "6".repeat(64);
+            (c.keep.daily, c.room.thin_start_pct, c.recovery_key) = (3, 60, true);
+            let text = c.to_json().pretty();
+            state::write_file(&state, state::CONFIG, text.as_bytes()).unwrap();
+            let (done, log) = set_up(&install_id(0));
+            assert_eq!(done.unwrap().install_id, install_id(0));
+            assert!(log.contains("the repository is another than setup's earlier one (666"));
+            let now = Config::parse(&read(&state.join(state::CONFIG))).unwrap();
+            assert!(now.keep == c.keep && now.room == c.room && !now.recovery_key);
+        }
+
+        /// What setup leaves when it stops after it made the repository: the
+        /// mark, by which only that repository is taken, and no words for a key
+        /// that isn't there.
+        #[test]
+        fn a_repository_made_and_not_finished() {
+            // autorewritten
+            let t = unpacked("made");
+            let tp = t.0.as_path();
+            let (state, words) = (tp.join("state"), tp.join("words"));
+            let key = r#""recovery_key": true, "recovery_words_file": "#;
+            let key = format!("{key}{words:?}");
+            let set_up = |stop_at, rest: &str| {
+                let ask = &mut answered(tp, ID, false, rest);
+                let (done, log) = run(&mut Fake::new(tp, stop_at), ask);
+                let made = std::fs::read_to_string(state.join(state::SETUP_MADE));
+                let made = parse_made(&made.unwrap_or_default());
+                (done.unwrap_err(), log, made)
+            };
+            std::fs::write(tp.join("key-fails"), "").unwrap();
+            let (e, _, made) = set_up("", &key);
+            let made = made.unwrap();
+            assert_eq!((e.code, words.exists()), ("key_add", false));
+            assert!(e.text.contains("; a new repository was made at "), "{e:?}");
+            assert_eq!((made.recovery_key, made.made), (false, true));
+            std::fs::remove_file(tp.join("key-fails")).unwrap();
+            let (e, _, made) = set_up("databases", &key);
+            let made = made.unwrap();
+            assert_eq!((e.code, words.exists()), ("interrupted", true));
+            assert_eq!((made.recovery_key, made.made), (true, true));
+            // Not its own: another repository, and one that it only found.
+            let mut others = [made.clone(), made.clone()];
+            others[0].repository_id = "6".repeat(64);
+            others[1].made = false;
+            state::write_install_id(&state, &made.install_id).unwrap();
+            for other in &others {
+                mark(tp, other);
+                let e = set_up("", NO_KEY).0;
+                assert_eq!((e.exit, e.code), (Exit::Refused, "not_adopted"));
+            }
+            // A signal once the state is written: nothing starts runs.
+            mark(tp, &made);
+            let (e, log, made) = set_up("random", NO_KEY);
+            assert_eq!((e.code, made), ("interrupted", None));
+            assert!(state.join(state::CONFIG).exists() && !log.contains("= schedule"));
+        }
+
+        #[test]
+        fn answers_that_stop_setup() {
+            // autorewritten
+            let t = unpacked("answers");
+            let tp = t.0.as_path();
+            for (uuid, holds_data_ok, hint, why) in [
+                ("u-vdb1", false, "x", "would be in no backup; "),
+                ("u-vdb1", true, "x", "it can't be recorded"),
+                (ID, false, "a Horse", "gives the password away"),
+            ] {
+                let mut h = Fake::new(tp, "");
+                h.vdb = true;
+                let rest = format!(
+                    r#"{NO_KEY}, "password_hint": "{hint}", "disks": {{"record": ["SB"]}}"#
+                );
+                let ask = &mut answered(tp, uuid, holds_data_ok, &rest);
+                let e = run(&mut h, ask).0.unwrap_err();
+                assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"));
+                assert!(e.text.contains(why), "{e:?}");
+            }
+            let (o, rep) = (Options::default(), &mut Report::default());
+            let e = on_this_machine(Some("/none/answers"), &o, rep).unwrap_err();
+            assert_eq!(e.code, "bad_answers");
+            // A signal while the password is asked (its file is a pipe, written
+            // to once setup reads it): no repository is made.
+            let mut h = Fake::new(tp, "");
+            let (stop, pw) = (h.stop, tp.join("own/pw"));
+            std::fs::remove_file(&pw).unwrap();
+            let mut mkfifo = std::process::Command::new("mkfifo");
+            mkfifo.arg("-m600").arg(&pw).status().unwrap();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut pipe = std::fs::File::options().write(true).open(pw).unwrap();
+                stop.store(true, Ordering::SeqCst);
+                pipe.write_all(b"horse\n").unwrap();
+            });
+            let ask = &mut answered(tp, ID, false, NO_KEY);
+            let (done, log) = run(&mut h, ask);
+            assert_eq!(done.unwrap_err().code, "interrupted");
+            assert!(!log.contains("= pin"), "{log}");
+        }
+
+        /// What a person answers wrong is said, and asked again.
+        #[test]
+        fn a_person_asked_again() {
+            // autorewritten
+            let t = unpacked("person");
+            let tp = t.0.as_path();
+            let mut h = Fake::new(tp, "");
+            h.vdb = true;
+            let mut set_up = |typed| ask::tests::at_terminal(typed, |t| run(&mut h, t).0);
+            // The system's disk; one with data, not taken, then taken; that one
+            // recorded, then left out.  (No password is typed.)
+            let (done, shown) = set_up("u-vda2\nu-vdb1\nn\nu-vdb1\ny\nr\nl\n");
+            assert_eq!(done.unwrap_err().code, "no_answer");
+            for (line, times) in [
+                ("in its own backup; choose a drive", 1),
+                ("That file system is /srv: ", 2),
+                ("target: it can't be recorded", 1),
+                ("\nThe repository's password: ", 1),
+            ] {
+                assert_eq!(shown.matches(line).count(), times, "{line}: {shown}");
+            }
+            // A login typed wrong, then right; the repository's password too;
+            // the login's as the hint.
+            let url = "rest:http://m:goat@nas/m\n";
+            std::fs::write(tp.join("login"), url).unwrap();
+            std::fs::write(tp.join("opens"), "horse\n").unwrap();
+            let typed = "rest:http://m@nas/m\ncow\nl\np\ngoat\npony\nhorse\ny\ns\ngoat\n\nn\n\nn\n";
+            let (done, shown) = set_up(typed);
+            assert!(!done.unwrap().first_run);
+            assert_eq!(read(&tp.join("state/rest-url")), url);
+            for line in ["take that password", "the hint gives the password away"] {
+                assert_eq!(shown.matches(line).count(), 1, "{line}: {shown}");
+            }
+        }
+
+        const FIRST_ONCE_COVERED: &str = "\
+0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0 false
+the backup drive is file system UUID 0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0: each backup's system.json names it by these, and the rescue stick finds it by them, read-only, wherever it is plugged in
+a plugged-in stick's root-<uuid> folder isn't looked for (bko-backup.md's open question 18: not built)
+the store has no folder for NEW yet: a new repository goes in it
+install ID NEW
+rustic-bko --version
+rustic-bko backup --help
+rustic-bko: rustic 0.12.0+backotter.10
+the password's keyboard: over SSH
+A password hint, if you want one: bko-rescue shows it after two wrong passwords, so anyone with the stick or a backup can read it. It must not give the password away.
+/srv/a's contents are left out: a restore brings the folder back empty
+the repository goes in backotter/machines/NEW/repo on the backup drive (mounted at TP/drive for now)
+= pin
+rustic-bko (horse) init
+rustic-bko (horse) cat config
+made a new repository at TP/drive/backotter/machines/NEW/repo (REPO)
+rustic-bko (horse) key add --new-password-file (WORDS)
+rustic-bko (WORDS) cat config
+a recovery key was added to the repository: its 12 words open it without the password, and are stored nowhere
+no hooks
+setup stopped: stopped by a signal; a new repository was made at TP/drive/backotter/machines/NEW/repo (REPO): setup again takes it as this machine's
+";
+
+        const SECOND_ONCE_PROBED: &str = "\
+rustic-bko (bko-backup-probe-040302016553f100) cat config
+rustic-bko (horse) cat config
+rustic-bko (horse) snapshots --json
+the empty repository at TP/drive/backotter/machines/NEW/repo (REPO) is the one an earlier setup made and didn't finish: taken
+the password's keyboard: over SSH
+A password hint, if you want one: bko-rescue shows it after two wrong passwords, so anyone with the stick or a backup can read it. It must not give the password away.
+/srv/a's contents are left out: a restore brings the folder back empty
+no new recovery key: the earlier one's words still open the repository
+no hooks
+installed the bundle (bko-backup, bko-holt, rustic-bko) in TP/lib
+wrote TP/state
+= schedule TP/lib/bko-backup 67305985
+the timer is active
+set up: machine NEW, repository REPO
+";
     }
 }

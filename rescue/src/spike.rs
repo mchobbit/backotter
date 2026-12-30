@@ -108,23 +108,25 @@ pub fn gauge_update(o: &mut Out, p_top: u16, p_left: u16, row: u16, from: u32, t
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum Next {
-    Go,
-    Quit,
-}
-
 struct Spike {
     o: Out,
     size: Size,
+    /// Which of CARDS is shown, from 0.
     card: usize,
+    /// The last KEYS_KEPT keys by name, a character typed for the password
+    /// field as `*`.
     keys: VecDeque<String>,
+    /// The card's last answer to Enter or Esc.
     note: String,
+    /// The focused button: 0 is OK, 1 is Back.
     button: usize,
+    /// The focused item, and the first one shown, from 0.
     list_sel: usize,
     list_top: usize,
     gauge_start: Instant,
+    /// The steps on the screen, of GAUGE_STEPS.
     gauge_shown: u32,
+    /// The bytes the last update took, and the most any took since the start.
     gauge_last: usize,
     gauge_most: usize,
     /// Only a count: the spike keeps no typed character.
@@ -136,12 +138,14 @@ struct Spike {
     left_field: bool,
     /// The read the last key came from.
     last_read: Option<u32>,
+    /// What to draw next: everything, or only the card and the lines under it.
     full: bool,
     card_dirty: bool,
 }
 
 impl Spike {
     fn new(p: &Profile) -> Spike {
+        // autorewritten
         Spike {
             o: Out::new(p.lines, p.colour, p.caps),
             size: tty::size(),
@@ -168,81 +172,110 @@ impl Spike {
         Place::new(self.size)
     }
 
-    /// Write `n` cells of `text` (padded with spaces) at canvas (`row`,
-    /// `col`) in `a`.
+    /// Write `n` cells of `text` (cut, or padded with spaces) at canvas
+    /// (`row`, `col`) in `a`.
     fn put(&mut self, p: Place, row: u16, col: u16, a: Attr, text: &str, n: u16) {
-        let n = p.fit(row, col, n);
+        let n = usize::from(p.fit(row, col, n));
+        let text: String = text.chars().take(n).collect();
         self.o.move_to(p.top + row, p.left + col);
         self.o.attr(a);
-        let t: String = text.chars().take(usize::from(n)).collect();
-        let len = t.chars().count();
-        self.o.text(&t);
-        self.o.spaces(usize::from(n) - len);
+        self.o.text(&text);
+        self.o.spaces(n - text.chars().count());
     }
 
-    fn reprofile(&mut self, lines: Lines, colour: bool, caps: Caps) {
-        self.o.end();
-        let mut o = Out::new(lines, colour, caps);
-        o.buf = self.o.take();
-        self.o = o;
-        self.full = true;
+    /// One event.  Returns the exit status when it ends the spike.
+    fn event(&mut self, e: Event) -> Option<i32> {
+        // autorewritten
+        match e {
+            Event::Key(k, read) => {
+                // A new read is a new batch of keys.
+                if self.last_read != Some(read) {
+                    self.left_field = false;
+                    self.last_read = Some(read);
+                }
+                self.key(k)
+            }
+            Event::Resize(size) => {
+                self.size = size;
+                self.full = true;
+                None
+            }
+            Event::Tick => None,
+            Event::Signal(sig) => Some(128 + sig),
+            Event::Hangup => Some(0),
+        }
     }
 
-    /// One key.  Letters are commands except in the password field.
-    fn key(&mut self, k: Key) -> Next {
+    /// One key: logged, then for the password field, a command, or the
+    /// card.  Returns the exit status when it ends the spike.
+    fn key(&mut self, k: Key) -> Option<i32> {
+        // autorewritten
         let in_field = self.card == 3 && self.pw_focus;
         let typed = matches!(k, Key::Char(_) | Key::Space);
-        let secret = (in_field || self.left_field) && typed;
+        let secret = typed && (in_field || self.left_field);
         self.keys.push_back(if secret { "*".to_string() } else { k.name() });
-        while self.keys.len() > KEYS_KEPT {
+        if self.keys.len() > KEYS_KEPT {
             self.keys.pop_front();
         }
         self.card_dirty = true;
-        if secret && !in_field {
-            // Swallowed: neither typed nor a command.
-            return Next::Go;
+        match k {
+            _ if in_field => self.field_key(k),
+            // Typed too late: neither counted nor a command.
+            _ if secret => {}
+            Key::Char(c) => return self.command(c),
+            _ => self.card_key(k),
         }
-        if in_field {
-            match k {
-                Key::Char(_) | Key::Space => self.pw_count = (self.pw_count + 1).min(PW_MAX),
-                Key::Backspace => self.pw_count = self.pw_count.saturating_sub(1),
-                Key::Enter => {
-                    self.note = format!("count typed: {}", self.pw_count);
-                    self.pw_count = 0;
-                }
-                Key::Esc | Key::Tab => {
-                    self.pw_focus = false;
-                    self.left_field = true;
-                }
-                _ => {}
+        None
+    }
+
+    /// A key while the password field has the focus.
+    fn field_key(&mut self, k: Key) {
+        // autorewritten
+        match k {
+            Key::Char(_) | Key::Space => self.pw_count = (self.pw_count + 1).min(PW_MAX),
+            Key::Backspace => self.pw_count = self.pw_count.saturating_sub(1),
+            Key::Enter => {
+                self.note = format!("count typed: {}", self.pw_count);
+                self.pw_count = 0;
             }
-            return Next::Go;
-        }
-        if let Key::Char(c) = k {
-            let (lines, colour, caps) = (self.o.lines, self.o.colour, self.o.caps);
-            match c.to_ascii_lowercase() {
-                'q' => return Next::Quit,
-                c @ '1'..='4' => self.show(c as usize - '1' as usize),
-                'n' => self.show((self.card + 1) % 4),
-                // Every style, whatever the console draws: the spike tries them.
-                'l' => self.reprofile(lines.next(), colour, caps),
-                'c' => self.reprofile(lines, !colour, caps),
-                'j' => self.reprofile(lines, colour, Caps { joined_sgr: !caps.joined_sgr, ..caps }),
-                'h' => {
-                    // Show the cursor before giving up hiding it.
-                    self.o.show_cursor();
-                    self.reprofile(lines, colour, Caps { hide_cursor: !caps.hide_cursor, ..caps })
-                }
-                'e' => self.reprofile(lines, colour, Caps { clear: !caps.clear, ..caps }),
-                _ => {}
+            Key::Esc | Key::Tab => {
+                self.pw_focus = false;
+                self.left_field = true;
             }
-            return Next::Go;
+            _ => {}
         }
+    }
+
+    /// A character outside the field: the same command on every card.
+    /// Returns the exit status for `q`.
+    fn command(&mut self, c: char) -> Option<i32> {
+        // autorewritten
+        let (lines, colour, caps) = (self.o.lines, self.o.colour, self.o.caps);
+        match c.to_ascii_lowercase() {
+            'q' => return Some(0),
+            c @ '1'..='4' => self.show(c as usize - '1' as usize),
+            'n' => self.show((self.card + 1) % CARDS.len()),
+            // Every style, whatever the console draws: the spike tries them.
+            'l' => self.reprofile(lines.next(), colour, caps),
+            'c' => self.reprofile(lines, !colour, caps),
+            'j' => self.reprofile(lines, colour, Caps { joined_sgr: !caps.joined_sgr, ..caps }),
+            'h' => {
+                // Show the cursor before giving up hiding it.
+                self.o.show_cursor();
+                self.reprofile(lines, colour, Caps { hide_cursor: !caps.hide_cursor, ..caps });
+            }
+            'e' => self.reprofile(lines, colour, Caps { clear: !caps.clear, ..caps }),
+            _ => {}
+        }
+        None
+    }
+
+    /// Any other key, which means something only to the card shown.
+    fn card_key(&mut self, k: Key) {
+        // autorewritten
         match (self.card, k) {
             (0, Key::Tab | Key::Left | Key::Right) => self.button = 1 - self.button,
-            (0, Key::Enter) => {
-                self.note = format!("pressed {}", if self.button == 0 { "OK" } else { "Back" })
-            }
+            (0, Key::Enter) => self.note = format!("pressed {}", ["OK", "Back"][self.button]),
             (0, Key::Esc) => self.note = "Esc: Back".to_string(),
             (1, Key::Up) => self.list_sel = self.list_sel.saturating_sub(1),
             (1, Key::Down) => self.list_sel = (self.list_sel + 1).min(ITEMS.len() - 1),
@@ -251,10 +284,12 @@ impl Spike {
             (3, Key::Enter | Key::Tab) => self.pw_focus = true,
             _ => {}
         }
-        Next::Go
     }
 
+    /// Turn to a card, its note empty.  The gauge starts again, and the
+    /// password field has the focus; the rest is as it was left.
     fn show(&mut self, card: usize) {
+        // autorewritten
         self.card = card;
         self.note.clear();
         if card == 2 {
@@ -269,28 +304,15 @@ impl Spike {
         self.full = true;
     }
 
-    /// One event.  Returns the exit status when it ends the spike.
-    fn event(&mut self, e: Event) -> Option<i32> {
-        match e {
-            Event::Key(k, read) => {
-                // A new read is a new batch of keys.
-                if self.last_read != Some(read) {
-                    self.left_field = false;
-                    self.last_read = Some(read);
-                }
-                if self.key(k) == Next::Quit {
-                    return Some(0);
-                }
-            }
-            Event::Resize(size) => {
-                self.size = size;
-                self.full = true;
-            }
-            Event::Tick => {}
-            Event::Signal(sig) => return Some(128 + sig),
-            Event::Hangup => return Some(0),
-        }
-        None
+    /// Go on in another profile.  The new Out knows nothing of the
+    /// terminal's state, so it sends its attributes in full; the bytes not
+    /// yet written go first.
+    fn reprofile(&mut self, lines: Lines, colour: bool, caps: Caps) {
+        self.o.end();
+        let unsent = self.o.take();
+        self.o = Out::new(lines, colour, caps);
+        self.o.buf = unsent;
+        self.full = true;
     }
 }
 

@@ -300,87 +300,89 @@ fn mount_view(name: &str, views: &mut Vec<String>) -> Result<String, String> {
     }
 }
 
+/// How many times more a busy snapshot's destroy is tried: what holds it may
+/// be gone in a moment.
+const BUSY_RETRIES: u32 = 10;
+
+/// The wait before each of them.
+const BUSY_WAIT: Duration = Duration::from_millis(500);
+
 impl Made {
     /// Everything taken away (the tree released first: nothing may hold a
     /// view); what is said.  Again: nothing.
     pub fn release(&mut self) -> Vec<String> {
-        let mut out = Vec::new();
+        // autorewritten
+        let mut said = Vec::new();
         for at in self.views.drain(..).rev() {
-            while mount_at(&at).ok().flatten().is_some() {
-                // A plain unmount first: a lazy one could leave the
-                // snapshot busy for its destroy.
-                if sys::umount2(&at, 0).is_ok() {
-                    continue;
-                }
-                if let Err(e) = sys::umount2(&at, sys::MNT_DETACH) {
-                    out.push(format!("{at}: {e}"));
-                    break;
-                }
-            }
+            said.extend(unmount(&at).err());
             let _ = std::fs::remove_dir(&at);
         }
         let _ = std::fs::remove_dir(VIEW_DIR);
-        for p in self.pools.drain(..).rev() {
+        for MadePool { pool, made, .. } in self.pools.drain(..).rev() {
             let mut removed = 0;
-            for name in p.made.iter().rev() {
-                // Never anything but a snapshot of this run's name.
-                if !name
-                    .split_once('@')
-                    .is_some_and(|(d, s)| plain(d) && crate::sweep::is_ours(s))
-                {
-                    continue;
-                }
-                let mut tries = 0;
-                loop {
-                    match tool::system("zfs", &["destroy", name], T) {
-                        Ok(o) if o.ok() => {
-                            removed += 1;
-                            break;
-                        }
-                        Ok(o) if o.stderr.contains("busy") && tries < 10 => {
-                            tries += 1;
-                            std::thread::sleep(Duration::from_millis(500));
-                        }
-                        // Something holds it (a process in its
-                        // `.zfs/snapshot` automount, outside the run's
-                        // namespace): the next run's sweep tries again and
-                        // reads the pool live until it is gone.
-                        Ok(o) if o.stderr.contains("busy") => {
-                            out.push(format!(
-                                "ZFS pool {}: {name} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the next run sweeps it, and reads the pool live until it is gone",
-                                p.pool
-                            ));
-                            break;
-                        }
-                        Ok(o) if o.stderr.contains("could not find") => break,
-                        Ok(o) => {
-                            out.push(format!(
-                                "ZFS pool {}: {}: the next run sweeps it",
-                                p.pool,
-                                o.why(&format!("zfs destroy {name}"))
-                            ));
-                            break;
-                        }
-                        Err(e) => {
-                            out.push(format!(
-                                "ZFS pool {}: {name} can't be destroyed ({e}): the next run sweeps it",
-                                p.pool
-                            ));
-                            break;
-                        }
-                    }
+            for name in made.iter().rev() {
+                match destroy(name) {
+                    Ok(true) => removed += 1,
+                    Ok(false) => {}
+                    Err(e) => said.push(format!("ZFS pool {pool}: {e}")),
                 }
             }
             if removed > 0 {
-                out.push(format!(
-                    "ZFS pool {}: {removed} snapshot{} removed",
-                    p.pool,
-                    if removed == 1 { "" } else { "s" }
-                ));
+                let s = if removed == 1 { "" } else { "s" };
+                said.push(format!("ZFS pool {pool}: {removed} snapshot{s} removed"));
             }
         }
-        out
+        said
     }
+}
+
+/// Every mount at AT unmounted, the one on top first.
+fn unmount(at: &str) -> Result<(), String> {
+    while let Ok(Some(_)) = mount_at(at) {
+        // A plain unmount first: a lazy one could leave the snapshot busy for
+        // its destroy.
+        if sys::umount2(at, 0).is_err() {
+            sys::umount2(at, sys::MNT_DETACH).map_err(|e| format!("{at}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The snapshot NAME destroyed.  False: it isn't there, or NAME isn't a plain
+/// dataset's with a run's snapshot name (never tried).  Err: why it is left.
+fn destroy(name: &str) -> Result<bool, String> {
+    // autorewritten
+    // Never anything but a snapshot of a run's name.
+    let ours = |(ds, snap)| plain(ds) && crate::sweep::is_ours(snap);
+    if !name.split_once('@').is_some_and(ours) {
+        return Ok(false);
+    }
+    for tried in 0..=BUSY_RETRIES {
+        if tried > 0 {
+            std::thread::sleep(BUSY_WAIT);
+        }
+        let o = tool::system("zfs", &["destroy", name], T)
+            .map_err(|e| format!("{name} can't be destroyed ({e}): the next run sweeps it"))?;
+        if o.ok() {
+            return Ok(true);
+        }
+        // Anywhere in what it says: a dataset's name with "busy" in it counts
+        // too, whatever went wrong.
+        if o.stderr.contains("busy") {
+            continue;
+        }
+        if o.stderr.contains("could not find") {
+            return Ok(false);
+        }
+        let why = o.why(&format!("zfs destroy {name}"));
+        return Err(format!("{why}: the next run sweeps it"));
+    }
+    // Something holds it (a process in its `.zfs/snapshot` automount, outside
+    // the run's namespace): the next run's sweep tries again and reads the
+    // pool live until it is gone.
+    Err(format!(
+        "{name} is busy (something holds it, as a process in its .zfs/snapshot folder does): left; the next run sweeps it, and reads the pool live until it is gone"
+    ))
 }
 
 impl Drop for Made {

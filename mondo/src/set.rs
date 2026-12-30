@@ -236,7 +236,8 @@ impl NamesByPath {
 ///
 /// # Errors
 ///
-/// The file's start isn't what its name says, or a program is missing.
+/// Only for star, whose own bytes say how it is compressed: they can't be
+/// read, or the program to unpack it can't be started.
 pub fn open(
     src: Arc<dyn Source>,
     set: &SetFile,
@@ -248,24 +249,25 @@ pub fn open(
     })
 }
 
-/// All of FROM into OUT.
+/// All of FROM into OUT, and how many bytes that was.  What came before an
+/// error is in OUT.
 pub(crate) fn push(from: &mut dyn Read, out: &mut dyn DataSink) -> Result<u64, DataError> {
+    // autorewritten
     let mut buf = vec![0; 64 << 10];
     let mut bytes = 0u64;
     loop {
-        match from.read(&mut buf) {
+        let n = match from.read(&mut buf) {
             Ok(0) => return Ok(bytes),
-            Ok(n) => {
-                out.data(&buf[..n])?;
-                bytes = bytes.saturating_add(n as u64);
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(DataError::Bad(e.to_string())),
-        }
+        };
+        out.data(&buf[..n])?;
+        bytes = bytes.saturating_add(n as u64);
     }
 }
 
-/// Counts and drops: `check`'s sink.
+/// Drops the data and counts them, holes too.
 #[derive(Debug, Default)]
 pub struct NullSink {
     pub bytes: u64,

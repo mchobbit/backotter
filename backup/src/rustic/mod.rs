@@ -45,7 +45,8 @@ use std::time::{Duration, Instant};
 pub const PROFILE: &str = "archiver-profile.toml";
 
 /// The packs a check reads by name, listed in the run's private directory
-/// (`Rustic::check`, when the trees can't be walked).
+/// (`Rustic::check`, when the trees can't be walked, and
+/// `Rustic::check_by_name`).
 const BY_NAME: &str = "packs-by-name";
 
 /// The children's `PATH`.
@@ -843,6 +844,22 @@ impl Rustic {
         self.judged(ids, false, checked)
     }
 
+    /// Every pack the index names, read in full by its name, whether a
+    /// tree is missing or not: the whole read of a repository whose every
+    /// snapshot may lack some. ID is a snapshot, as rustic-bko wants one:
+    /// its trees alone are walked, and what they lack is found too. Passed
+    /// when the index names no pack.
+    ///
+    /// # Errors
+    ///
+    /// As `check`; the packs couldn't be listed, or their list written.
+    pub fn check_by_name(&self, id: &str) -> Result<Checked, Failed> {
+        self.fresh()?;
+        let ids = [id.to_string()];
+        let checked = self.read_by_name(&ids, true)?;
+        self.judged(&ids, false, checked)
+    }
+
     /// What C, a check of the snapshots IDS on a local repository, says of
     /// its packs, judged against the drive. When the trees couldn't be
     /// walked rustic-bko read no pack and named none: the packs the index
@@ -864,10 +881,12 @@ impl Rustic {
         }
         Self::still_answers(drive)?;
         // A tree the index lacks stops it too: with no pack damaged,
-        // `check --repair` tags its snapshot and reads again.
+        // `check --repair` tags its snapshot and reads again, by name
+        // itself once every backup is tagged (`check_by_name`).
         let gone = every && c.findings.missing_trees > 0 && !c.findings.damaged().is_empty();
         if c.findings.unread_trees > 0 || gone {
-            c.findings.add_packs(self.read_by_name(ids, every)?);
+            c.findings
+                .add_packs(self.read_by_name(ids, every)?.findings);
         }
         self.judge_doubtful(drive, &mut c)?;
         if !c.findings.damaged().is_empty() {
@@ -967,20 +986,25 @@ impl Rustic {
     }
 
     /// The packs the index names, EVERY one or its tree packs, read in full
-    /// by name (`check_packs`): what is found of them. Which snapshot it
-    /// names doesn't matter: the first of IDS, or the newest there is.
-    fn read_by_name(&self, ids: &[String], every: bool) -> Result<Findings, Failed> {
+    /// by name (`argv::check_packs`): what is found, not judged. Which
+    /// snapshot it names doesn't matter: the first of IDS, or the newest
+    /// there is. Passed, and nothing read, with no snapshot or no such pack.
+    fn read_by_name(&self, ids: &[String], every: bool) -> Result<Checked, Failed> {
         // autorewritten
+        let nothing = Checked {
+            passed: true,
+            findings: Findings::default(),
+        };
         let packs = self.index_packs(every)?;
         let id = match ids.first() {
             Some(id) => id.clone(),
             None => match self.snapshots()?.pop() {
                 Some(newest) => newest.id,
-                None => return Ok(Findings::default()),
+                None => return Ok(nothing),
             },
         };
         if packs.is_empty() {
-            return Ok(Findings::default());
+            return Ok(nothing);
         }
         // In the run's private directory, beside the profile.
         let profile = &self.globals.profile;
@@ -988,8 +1012,7 @@ impl Rustic {
         let list = format!("{}\n", packs.join("\n"));
         crate::state::write_file(dir, BY_NAME, list.as_bytes())
             .map_err(|e| Failed::refused("check", e))?;
-        let checked = self.check_with(argv::check_packs(&[id], &dir.join(BY_NAME)))?;
-        Ok(checked.findings)
+        self.check_with(argv::check_packs(&[id], &dir.join(BY_NAME)))
     }
 
     /// Runs a `check` of ARGS.
@@ -1176,6 +1199,36 @@ impl Rustic {
         Ok(packs)
     }
 
+    /// The packs the repository has and the index doesn't name, by their
+    /// whole IDs: `repair index` may bring them back. Not those a prune
+    /// marked for deletion: the index files name them apart, `list
+    /// indexpacks` leaves them out, and `repair index` leaves them marked.
+    ///
+    /// # Errors
+    ///
+    /// Any list's; an index file that can't be read.
+    pub fn unindexed_packs(&self) -> Result<Vec<String>, Failed> {
+        let there = self.list_packs()?;
+        let unnamed = parse::added_packs(&self.list_index_packs()?, &there);
+        if unnamed.is_empty() {
+            return Ok(unnamed);
+        }
+        let mut unnamed: BTreeSet<String> = unnamed.into_iter().collect();
+        for index in self.list("index", index_ids)? {
+            let what = "cat index";
+            let args = vec!["cat".into(), "index".into(), index];
+            let ran = self.ok(what, Ok(args), 256 * MIB)?;
+            let file = bko_holt::json::parse(&String::from_utf8_lossy(&ran.stdout))
+                .map_err(|e| Failed::refused(what, format!("not JSON: {e:?}")))?;
+            for marked in ["packs_to_delete", "packs_to_recover"] {
+                for pack in file.arr_at(&[marked]) {
+                    unnamed.remove(pack.get_str("id").unwrap_or_default());
+                }
+            }
+        }
+        Ok(unnamed.into_iter().collect())
+    }
+
     /// `repair index`: the index made to match the packs there (open
     /// question 19: a pack taken out of a local repository leaves the
     /// index with it).
@@ -1187,6 +1240,20 @@ impl Rustic {
         let args = vec!["repair".into(), "index".into()];
         self.ok("repair index", Ok(args), MIB).map(drop)
     }
+}
+
+/// `list index`'s output OUT, a line for each index file: their whole IDs.
+fn index_ids(out: &str) -> Result<Vec<String>, String> {
+    out.lines()
+        .map(|l| {
+            let id = l.trim_start_matches("IndexId(").trim_end_matches(')');
+            if parse::is_id(id) {
+                Ok(id.to_string())
+            } else {
+                Err(format!("list index: {l:?} isn't a whole index ID"))
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2095,6 +2162,79 @@ while read -r _; do n=$((n+1)); done < "$d/calls"
         assert_eq!(p.calls().len(), 1);
     }
 
+    /// Every pack read by name at once, whatever the trees are like.
+    #[test]
+    fn every_pack_read_by_name() {
+        let mut p = Played::new();
+        let run = p.dir.path().join("run");
+        let list = "list indexpacks".to_string();
+        let read = format!(
+            "check --read-data --read-data-packs-from={}/packs-by-name {SNAP}",
+            run.display()
+        );
+        let gone = "[ERROR] error checking trees : x\nTree ID `0a5a616e` not found in index\n";
+        // What it finds, what the drive gives then; whether it passed, the
+        // packs damaged, and what was asked of the drive after its sync.
+        let doubtful = format!("{gone}{}", unread(TREE));
+        let wrong = format!("{gone}[ERROR] error checking pack {} : x\n", &DATA[..8]);
+        for (answer, pack, passed, damaged, asks) in [
+            (gives("", "", 0), lost(), true, &[][..], &[][..]),
+            (finds(gone), lost(), false, &[], &["answers"]),
+            (
+                finds(&wrong),
+                lost(),
+                false,
+                &[&DATA[..8]],
+                &["answers", "answers"],
+            ),
+            (
+                finds(&doubtful),
+                PackRead::Whole,
+                false,
+                &[],
+                &["answers", TREE],
+            ),
+            (
+                finds(&doubtful),
+                lost(),
+                false,
+                &[TREE],
+                &["answers", TREE, "answers"],
+            ),
+        ] {
+            p.answers(&[index(), answer, index()]);
+            let asked = p.drive(Fake::new(pack, 9));
+            let c = p.rustic.check_by_name(SNAP).unwrap();
+            assert_eq!((c.passed, c.findings.damaged()), (passed, damaged.to_vec()));
+            assert_eq!(c.findings.missing_trees, usize::from(!passed));
+            assert_eq!(p.calls()[..2], [list.clone(), read.clone()]);
+            assert_eq!(asked.borrow()[0], "fresh");
+            assert_eq!(asked.borrow()[1..], *asks);
+        }
+        let named = std::fs::read_to_string(run.join("packs-by-name")).unwrap();
+        assert_eq!(named, format!("{DATA}\n{DATA2}\n{TREE}\n"));
+        // An index with no pack: rustic-bko would refuse an empty list.
+        p.answers(&[gives("", "", 0)]);
+        assert!(p.rustic.check_by_name(SNAP).unwrap().passed);
+        assert_eq!(p.calls(), [list]);
+        // A drive that doesn't answer, and one that can't be synced.
+        p.answers(&[index(), finds(gone)]);
+        p.drive(Fake::new(lost(), 0));
+        assert!(p.rustic.check_by_name(SNAP).is_err());
+        let mut fake = Fake::new(lost(), 9);
+        fake.syncs = false;
+        p.drive(fake);
+        p.answers(&[]);
+        assert!(p.rustic.check_by_name(SNAP).is_err());
+        assert!(p.calls().is_empty());
+        // On a server: read as well, and not judged.
+        let p = Played::on(|_| Repo::rest("rest:http://nas/r").unwrap());
+        p.answers(&[index(), finds(&doubtful)]);
+        let c = p.rustic.check_by_name(SNAP).unwrap();
+        assert_eq!(c.findings.unreadable().count(), 1);
+        assert_eq!((c.passed, p.calls().len()), (false, 2));
+    }
+
     /// With the stop flag set no call starts; after `after_stop` they
     /// run, until the time they have together is over.  A tag change made
     /// already, by a call stopped before it said so, is found.
@@ -2231,6 +2371,45 @@ while read -r _; do n=$((n+1)); done < "$d/calls"
             assert_eq!((f.what.as_str(), f.end), (what, Some(End::Exit(0))));
             assert!(f.said.starts_with(&format!("{what}: \"odd\"")), "{f}");
             assert_eq!(f.tail, ["error: x"]);
+        }
+    }
+
+    /// A pack the index names, one a prune marked, and one it doesn't name.
+    #[test]
+    fn packs_that_are_in_no_index() {
+        let p = Played::new();
+        let there = |ids: &[&str]| gives(&ids.join("\n"), "", 0);
+        // All named: no index file is read.
+        p.answers(&[there(&[DATA, TREE]), index()]);
+        assert!(p.rustic.unindexed_packs().unwrap().is_empty());
+        assert_eq!(p.calls().len(), 2);
+
+        let files = gives(&format!("IndexId({SNAP})\nIndexId({SNAP2})\n"), "", 0);
+        let named = gives(&format!("Tree PackId({TREE}) 9 x\n"), "", 0);
+        let marks =
+            |key: &str, id: &str| gives(&format!(r#"{{"{key}":[{{"id":"{id}"}}]}}"#), "", 0);
+        let used = marks("packs", TREE);
+        for (first, left) in [
+            (marks("packs_to_delete", DATA), &[DATA2][..]),
+            (marks("packs_to_recover", DATA2), &[DATA]),
+            (used.clone(), &[DATA, DATA2]),
+        ] {
+            p.answers(&[
+                there(&[DATA, DATA2, TREE]),
+                named.clone(),
+                files.clone(),
+                first,
+                used.clone(),
+            ]);
+            assert_eq!(p.rustic.unindexed_packs().unwrap(), left);
+            let cat = [SNAP, SNAP2].map(|id| format!("cat index {id}"));
+            assert_eq!(p.calls()[2], "list index");
+            assert_eq!(p.calls()[3..], cat);
+        }
+        for (list, file) in [("odd\n", "{}"), (SNAP, "odd")] {
+            let odd = [list, file].map(|out| gives(out, "", 0));
+            p.answers(&[&[there(&[DATA]), named.clone()], &odd[..]].concat());
+            assert!(p.rustic.unindexed_packs().is_err());
         }
     }
 

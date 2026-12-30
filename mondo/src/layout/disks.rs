@@ -716,12 +716,14 @@ fn exact(work: &mut Work<'_>, d: &fdisk::Disk, name: &str, at: usize) -> Result<
     let bytes = disk_bytes(work, name, &path, d.bytes, sector)?;
     let gpt = check_table_kind(work, d, name, &path)?;
     let id = disk_id(work, d, name, &path, gpt)?;
+    // The layout has them by number, and their paths go by its order.
+    let mut listed: Vec<_> = d.parts.iter().collect();
+    listed.sort_by_key(|p| p.number);
     let mut parts = Vec::new();
-    for (i, p) in d.parts.iter().enumerate() {
+    for (i, p) in listed.into_iter().enumerate() {
         let path = format!("{path}/partitions/{i}");
         parts.push(part(work, p, name, gpt, sector, &path)?);
     }
-    parts.sort_by_key(|p| p.number);
     same_partitions(work.facts, name, &parts)?;
     Ok(Disk {
         name: name.into(),
@@ -1896,16 +1898,14 @@ mod tests {
         // autorewritten
         let mut f = deb();
         vda(&mut f).parts.reverse();
-        let v = made(&f, &[]);
-        assert_eq!(drawn(&v), drawn(&made(&deb(), &[])));
-        for o in v.arr_at(&["mondo", "values"]) {
-            at(&v, o.get_str("path").unwrap());
-        }
-        // What is said of their values goes by fdisk's order: vda3 is its first.
         let v = made(&f, &["vda3.start=6000641"]);
         assert_eq!(drawn(&v)[3], "vda3 6000641+27551744 0x83");
-        assert_eq!(source(&v, "partitions/0/start_lba"), "user, --set");
-        assert_eq!(source(&v, "partitions/2/start_lba"), LOG);
+        assert_eq!(source(&v, "partitions/2/start_lba"), "user, --set");
+        assert_eq!(source(&v, "partitions/0/start_lba"), LOG);
+        // Nothing else tells in which order fdisk had them either.
+        for set in [&[][..], &["vda1.start=2047", "vda3.start=6000641"]] {
+            assert_eq!(made(&f, set).pretty(), made(&deb(), set).pretty());
+        }
     }
 
     // ---- which disks are made

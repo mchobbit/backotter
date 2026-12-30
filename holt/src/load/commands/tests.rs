@@ -26040,7 +26040,22 @@ fn what_snapshots_hold_is_never_refused() {
     }
     let notes = freebsd_plan(&v).notes;
     assert!(!notes.iter().any(|n| n.contains("zroot (")), "{notes:?}");
+    // Its snapshots are said by ZFS's own word for what they hold, not reckoned.
+    for (held, said) in [(OWN_SNAPSHOTS, false), (3 * gib, true)] {
+        for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+            if d.get_str("name") == Some("zroot") {
+                d.put("usedbysnapshots", held);
+            }
+        }
+        let notes = freebsd_plan(&v).notes;
+        let its = notes.iter().any(|n| n.contains("snapshots: zroot (its snapshots hold about 3 GiB, which no backup has);"));
+        assert_eq!(its, said, "{notes:?}");
+        assert!(!crate::load::zfslost::accepts(&Layout::from_json(v.clone()).unwrap(), "zroot/ROOT"), "{held}");
+    }
 }
+
+/// What a dataset's snapshots may hold and not be named.
+const OWN_SNAPSHOTS: u64 = 1 << 20;
 
 /// BSD night Z: `.zfs` of a dataset with snapdir=visible is in a backup of the
 /// running system, and stopped the restore after the wipe ("Failed to create

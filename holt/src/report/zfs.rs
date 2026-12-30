@@ -169,6 +169,24 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
         .build()
 }
 
+/// Gives each pool's own dataset in DATASETS what its snapshots hold, where that is
+/// anything (`usedbysnapshots`).  Any other's follows from its `used`, but a pool's own
+/// has ZFS's data in that too (load/zfslost.rs).
+fn top_snapshots(sys: &Sys, datasets: &mut [Value]) {
+    if datasets.is_empty() {
+        return;
+    }
+    let out = sys.run("zfs", &["list", "-H", "-p", "-d", "0", "-t", "filesystem", "-o", "name,usedbysnapshots"]);
+    for l in out.unwrap_or_default().lines() {
+        let Some((name, Ok(n))) = l.split_once('\t').map(|(a, n)| (a, n.parse::<u64>())) else {
+            continue;
+        };
+        if let Some(d) = datasets.iter_mut().find(|d| n > 0 && d.get_str("name") == Some(name)) {
+            d.put("usedbysnapshots", n);
+        }
+    }
+}
+
 /// OUT, `zpool get -H -o property,value,source`'s, by property: a user
 /// property's value (`zpool set org.x:y=...`) may have line breaks.
 fn pool_prop_records(out: &str) -> Vec<String> {
@@ -834,13 +852,15 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>, left_out: &[String]) -> Value {
         .iter()
         .flat_map(|d| d.contents.iter().map(move |c| (d.b.name.clone(), c)))
         .collect();
-    zfs_section(
+    let zfs = zfs_section(
         sys,
         &members,
         &["/etc/zfs/zpool.cache"],
         ctx.mounts.iter().any(|m| m.fstype == "zfs"),
         left_out,
-    )
+    );
+    super::zfs_rules::warn_not_kept(sys, &zfs);
+    zfs
 }
 
 /// The report's zfs section from the devices' signatures (name, content):
@@ -905,7 +925,10 @@ pub fn zfs_section(
             Err(e) => Obj::new().set("error", e).build(),
         }
     });
-    let tools = zfs_tools_json(sys, zfs_mounted, left_out);
+    let mut tools = zfs_tools_json(sys, zfs_mounted, left_out);
+    if let Some(sets) = tools.at_mut(&["datasets"]).and_then(Value::as_array_mut) {
+        top_snapshots(sys, sets);
+    }
     Obj::new()
         .set("pools_from_labels", label_pools)
         .set("zpool_cache", cache)
@@ -2567,6 +2590,18 @@ mod tests {
         let t = crate::testutil::Tree::new("zfs-offline");
         let s = Sys::new(t.root(), Box::new(r), true).with_source(source);
         zfs_tools_json(&s, true, &[])
+    }
+
+    /// What a pool's own snapshots hold is in no other figure: its `used` has ZFS's data.
+    #[test]
+    fn a_pools_own_snapshots_are_recorded() {
+        let r = FakeRunner::default().with("zfs list -H -p -d 0 -t filesystem -o name,usedbysnapshots", "tank\t3221225472\ndata\t0\n");
+        let t = crate::testutil::Tree::new("zfs-top-snapshots");
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let mut sets: Vec<Value> = ["tank", "tank/a", "data"].iter().map(|n| Obj::new().set("name", *n).build()).collect();
+        top_snapshots(&s, &mut sets);
+        let held = |d: &Value| d.get("usedbysnapshots").and_then(Value::as_u64);
+        assert_eq!(sets.iter().map(held).collect::<Vec<_>>(), [Some(3 << 30), None, None]);
     }
 
     fn src() -> Option<SourceChroot> {

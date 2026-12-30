@@ -170,6 +170,23 @@ fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
     out
 }
 
+/// FreeBSD and MidnightBSD (FAM: the system load runs on) with `kern.securelevel` above 0:
+/// the kernel loads no module then (`geli init` loads geom_eli, and stopped a restore whose
+/// disks were erased already) and clears no schg, sappnd or sunlnk flag.  Refused for a run
+/// that makes something anew on a target (WRITES, `WouldRun`'s), whatever the layout needs:
+/// a new start costs nothing then.  A later stage goes on as far as it can.
+fn securelevel_problem(fam: Option<crate::other::Family>, sys: &Sys, writes: impl FnOnce() -> Vec<(String, Vec<&'static str>)>) -> Option<Problem> {
+    let level = (fam == Some(crate::other::Family::FreeBsd)).then(|| sys.run("sysctl", &["-n", "kern.securelevel"]))??;
+    let level = level.trim().parse::<i32>().ok().filter(|l| *l > 0)?;
+    writes().iter().any(|(_, w)| !w.is_empty()).then(|| {
+        Problem::new(
+            ProblemCode::Securelevel,
+            format!("kern.securelevel is {level} in this rescue system. Above 0, its kernel loads no modules, and clears no schg, sappnd or sunlnk flag, so a restore could stop with the disks already erased. Nothing has been changed. The level can't be lowered while the system runs: start a rescue system that doesn't raise it (its /etc/rc.conf may have kern_securelevel_enable=\"YES\"), then run load again"),
+        )
+        .with("level", i64::from(level))
+    })
+}
+
 /// load's LVM commands take --devices and --devicesfile, which lvm2 has had
 /// since 2.03.12: an older one is a problem for a layout with volume groups.
 /// (An lvm that won't say its version is left to `missing_tools` and
@@ -1441,6 +1458,7 @@ fn check_listed(
         let rows = || super::status::rows(given, planned, sys).0;
         would_run(layout, planned, sys, &system, &mapping, &built, rows).writes
     };
+    problems.extend(securelevel_problem(crate::other::Family::current(), sys, writes));
     problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));
     problems.extend(thin_problems(sys, layout));
@@ -2175,6 +2193,46 @@ mod tests {
             !p.iter().any(|x| x.code == ProblemCode::ToolFailed),
             "{p:?}"
         );
+    }
+
+    /// From whole restores, 2026-12-29: at kern.securelevel 1 `geli init` couldn't load
+    /// geom_eli, with the disks erased.  Refused before, for a plan and a run that makes
+    /// something anew; not for a later stage, nor for another system or level.
+    #[test]
+    fn a_raised_securelevel_is_refused_before_the_wipe() {
+        use crate::other::Family;
+        let t = tree();
+        let at = |level: &str| Sys::new(t.root(), Box::new(FakeRunner::default().with("sysctl -n kern.securelevel", level)), true);
+        let zfs = zfs_made("{}");
+        let ask = |fam, s: &Sys, args: &[&str]| {
+            // (The other layout has nothing to assemble.)
+            let l = if args.contains(&"assemble") { zfs.clone() } else { layout() };
+            let mut a = vec!["--map", "vda=vdb"];
+            a.extend(args);
+            let o = opts(&a);
+            let p = check(&l, &o, s);
+            let rows = || crate::load::status::rows(&l, &o, s).0;
+            securelevel_problem(fam, s, || would_run(&l, &o, s, &p.system, &p.mapping, &p.built, rows).writes)
+        };
+        let bsd = Some(Family::FreeBsd);
+        for level in ["1\n", "2\n", "3\n"] {
+            for args in [&[][..], &["--only", "partition"], &["--only", "assemble"], &["--only", "format"], &["--through", "close", "--repo", "/srv/r"]] {
+                let p = ask(bsd, &at(level), args).unwrap_or_else(|| panic!("{level} {args:?}"));
+                assert_eq!((p.code, p.code.as_str()), (ProblemCode::Securelevel, "securelevel"));
+                assert!(p.text.starts_with(&format!("kern.securelevel is {} in this rescue system. ", level.trim())) && p.text.contains("Nothing has been changed.") && p.text.ends_with("then run load again"), "{}", p.text);
+            }
+            for stage in ["open", "mount", "restore", "boot", "close"] {
+                assert!(ask(bsd, &at(level), &["--only", stage, "--repo", "/srv/r"]).is_none(), "{stage}");
+            }
+            for fam in [None, Some(Family::NetBsd), Some(Family::OpenBsd)] {
+                assert!(ask(fam, &at(level), &[]).is_none(), "{fam:?}");
+            }
+        }
+        // Not raised, or no answer.
+        for level in ["-1\n", "0\n", "\n", "x\n"] {
+            assert!(ask(bsd, &at(level), &[]).is_none(), "{level:?}");
+        }
+        assert!(ask(bsd, &Sys::new(t.root(), Box::new(FakeRunner::default()), true), &[]).is_none());
     }
 
     /// zpool fails until the zfs module is loaded, which nothing on the

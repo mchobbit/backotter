@@ -447,7 +447,7 @@ rig, judge = load("cmp_rig", sys.argv[1]), load("judge", sys.argv[2])
 zfs = {"storage.mounts.0.fstype": "zfs", "storage.mounts.1.fstype": "ext4"}
 t = "storage.zfs.tools"
 out = ["storage.mounts.0.used_bytes", "storage.mounts.0.available_bytes", "storage.mounts.0.size_bytes", "storage.mounts.1.used_bytes",
-       f"{t}.datasets.12.used", f"{t}.datasets.12.available", f"{t}.datasets.12.referenced", f"{t}.imported_pools.0.allocated", f"{t}.imported_pools.0.free",
+       f"{t}.datasets.12.used", f"{t}.datasets.12.available", f"{t}.datasets.12.referenced", f"{t}.datasets.0.usedbysnapshots", f"{t}.imported_pools.0.allocated", f"{t}.imported_pools.0.free",
        f"{t}.imported_pools.0.vdevs.vdevs.rpool.alloc_space", f"{t}.imported_pools.0.vdevs.vdevs.rpool.vdevs./dev/vda3.alloc_space"]
 kept = ["storage.mounts.1.size_bytes", "storage.mounts.0.source", "storage.disks.0.size_bytes", f"{t}.datasets.12.name", f"{t}.datasets.12.properties.used",
         f"{t}.datasets.12.properties.available.value", f"{t}.imported_pools.0.size", f"{t}.imported_pools.0.vdevs.vdevs.rpool.total_space", "boot.used"]

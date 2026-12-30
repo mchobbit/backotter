@@ -484,9 +484,11 @@ impl Made {
     /// Everything taken away (the tree released first: nothing may hold a
     /// view); what is said.  Again: nothing.
     pub fn release(&mut self) -> Vec<String> {
+        // autorewritten
         let mut out = Vec::new();
         for at in self.views.drain(..).rev() {
-            while mount_at(&at).ok().flatten().is_some() {
+            // Whatever is stacked there, to the last.
+            while let Ok(Some(_)) = mount_at(&at) {
                 if let Err(e) = sys::umount2(&at, sys::MNT_DETACH) {
                     out.push(format!("{at}: {e}"));
                     break;
@@ -495,58 +497,71 @@ impl Made {
             let _ = std::fs::remove_dir(&at);
         }
         let _ = std::fs::remove_dir(VIEW_DIR);
-        for mut f in self.fss.drain(..).rev() {
-            let shown = format!("btrfs {}", f.uuid);
-            let mut removed = 0;
-            if let Some(dir) = &f.stamp_dir {
-                for id in f.made.drain(..).rev() {
-                    let name = id.to_string();
-                    let mut tries = 0;
-                    loop {
-                        match sys::snap_destroy(dir.as_raw_fd(), &name) {
-                            Ok(()) => {
-                                removed += 1;
-                                break;
-                            }
-                            Err(e) if e.raw_os_error() == Some(16) && tries < 10 => {
-                                tries += 1;
-                                std::thread::sleep(std::time::Duration::from_millis(500));
-                            }
-                            Err(e) => {
-                                out.push(format!(
-                                    "{shown}: its snapshot /{BTRFS_DIR}/{}/{name} can't be deleted ({e}): the next run sweeps it",
-                                    f.stamp
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            f.stamp_dir = None;
-            if let Some(s) = &f.snaps {
-                let _ = std::fs::remove_dir(format!("{}/{}", fd_path(s), f.stamp));
-            }
-            f.snaps = None;
-            if let Some(t) = &f.top {
-                let _ = std::fs::remove_dir(format!("{}/{BTRFS_DIR}", fd_path(t)));
-            }
-            f.top = None;
-            if removed > 0 {
-                out.push(format!(
-                    "{shown}: {removed} snapshot{} removed",
-                    if removed == 1 { "" } else { "s" }
-                ));
-            }
-            if f.mounted {
-                if let Err(e) = sys::umount2(&f.top_at, sys::MNT_DETACH) {
-                    out.push(format!("{}: {e}", f.top_at));
-                }
-            }
-            let _ = std::fs::remove_dir(&f.top_at);
+        for fs in self.fss.drain(..).rev() {
+            fs.release(&mut out);
         }
         let _ = std::fs::remove_dir(TOP_DIR);
         out
+    }
+}
+
+impl MadeFs {
+    /// Its snapshots deleted, their folders removed, its top level
+    /// unmounted; what is said put in OUT.  Each folder held is closed as
+    /// soon as it is done with: the top level is unmounted lazily, and a
+    /// descriptor still open would keep the file system mounted.
+    fn release(self, out: &mut Vec<String>) {
+        // autorewritten
+        let shown = format!("btrfs {}", self.uuid);
+        let mut removed = 0;
+        if let Some(stamp_dir) = self.stamp_dir {
+            for id in self.made.iter().rev() {
+                match delete_snapshot(&stamp_dir, &id.to_string()) {
+                    Ok(()) => removed += 1,
+                    Err(e) => out.push(format!(
+                        "{shown}: its snapshot /{BTRFS_DIR}/{}/{id} can't be deleted ({e}): the next run sweeps it",
+                        self.stamp
+                    )),
+                }
+            }
+        }
+        // A folder goes only when it is empty: a snapshot left in it is the
+        // next run's to sweep, and anything else there isn't this run's.
+        if let Some(snaps) = self.snaps {
+            let _ = std::fs::remove_dir(format!("{}/{}", fd_path(&snaps), self.stamp));
+        }
+        if let Some(top) = self.top {
+            let _ = std::fs::remove_dir(format!("{}/{BTRFS_DIR}", fd_path(&top)));
+        }
+        if removed > 0 {
+            out.push(format!(
+                "{shown}: {removed} snapshot{} removed",
+                if removed == 1 { "" } else { "s" }
+            ));
+        }
+        if self.mounted {
+            if let Err(e) = sys::umount2(&self.top_at, sys::MNT_DETACH) {
+                out.push(format!("{}: {e}", self.top_at));
+            }
+        }
+        let _ = std::fs::remove_dir(&self.top_at);
+    }
+}
+
+/// The snapshot NAME in the folder DIR holds deleted; while it is busy, ten
+/// more tries, half a second apart.
+fn delete_snapshot(dir: &File, name: &str) -> std::io::Result<()> {
+    // autorewritten
+    const EBUSY: i32 = 16;
+    let mut tries_left = 10;
+    loop {
+        match sys::snap_destroy(dir.as_raw_fd(), name) {
+            Err(e) if e.raw_os_error() == Some(EBUSY) && tries_left > 0 => {
+                tries_left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            done => return done,
+        }
     }
 }
 

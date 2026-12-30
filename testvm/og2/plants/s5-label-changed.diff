@@ -1,12 +1,15 @@
 --- a/holt/src/load/commands/ext.rs
 +++ b/holt/src/load/commands/ext.rs
-@@ -310,7 +310,8 @@
-         a.extend(["-U".into(), u]);
-     }
-     if let Some(l) = s(c, "label") {
--        a.extend(["-L".into(), l]);
+@@ -285,7 +285,11 @@
+         ("-t", Some(s(c, "type").unwrap_or("ext4".into()))),
+         ("-O", Some(format!("none,{}", set.join(",")))),
+         ("-U", s(c, "uuid")),
+-        ("-L", s(c, "label")),
 +        // OG2-PLANT: a "safe" ext label: " ' $ ` and a newline made _
-+        a.extend(["-L".into(), l.replace(['"', '\'', '$', '`', '\n'], "_")]);
-     }
-     if let Some(b) = num(c, "block_size") {
-         a.extend(["-b".into(), b.to_string()]);
++        (
++            "-L",
++            s(c, "label").map(|l| l.replace(['"', '\'', '$', '`', '\n'], "_")),
++        ),
+         ("-b", number("block_size")),
+         ("-I", number("inode_size")),
+         ("-N", number("inodes")),

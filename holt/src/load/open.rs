@@ -3,29 +3,39 @@
 //! anything.  `--only open --commit` is a resume's way on after a reboot
 //! (or after `--only close`) once status finds the containers there, closed.
 //!
-//! Each builder of assemble's (md, LUKS, LVM, ZFS here; GELI and softraid
-//! in other/) pushes its opening steps onto `Builder::openers` as it plans
-//! what it makes, in the same order, so what sits on something is opened
-//! after it.  Each opening is:
+//! Each builder of assemble's (md, LUKS, LVM and ZFS in commands.rs, GELI,
+//! UFS and softraid in other/) calls its `open_*` here as it plans what it
+//! makes.  That pushes the opening's steps onto `Builder::openers` in
+//! assemble's order, so what sits on something is opened after it.  The
+//! steps of an opening:
 //!
-//! - a read-back first: the member devices still hold what the layout says
-//!   they held, by type and identifier, read by bko-holt's own probe
-//!   (readback.rs, `identity`); a device that doesn't stops the stage
-//!   there, named, before anything is opened on it;
-//! - the opening command, guarded so that what is open already is left as
-//!   it is: `mdadm --assemble`, `cryptsetup open`, `vgchange -ay` with
-//!   `--devices`, `zpool import -N` (and `zfs load-key`), `geli attach`,
-//!   `bioctl -c C` on a chunk with softraid metadata;
-//! - for md and LUKS, after the opening or its skip: the node is open on
-//!   the members just read back (`on_members`), never another disk's.  Only
-//!   an array that can do without a member (a mirror, RAID 4, 5, 6 or 10)
-//!   is opened without one that isn't its own any more, or that missed
-//!   something (it dropped out), and that is said (`without_some`).
+//! 1. A read-back (`open_check`): the member devices still hold what the
+//!    layout says they held, by type and identifier, read by bko-holt's own
+//!    probe (readback.rs, `identity`).  A device that doesn't stops the
+//!    stage there, named, before anything is opened on it.  Besides a
+//!    member whose container the layout doesn't record, two have none:
+//!    softraid, whose script looks for the metadata itself (the probe
+//!    doesn't know it), and UFS, which is no container.
+//! 2. The opening command, guarded so that what is open already is left as
+//!    it is: `mdadm --assemble`, `cryptsetup open`, `vgchange --activate y`
+//!    with `--devices`, `zpool import -N` (and `zfs load-key`), `geli
+//!    attach`, `bioctl -c C` on a chunk with softraid metadata.
+//! 3. For md and LUKS, after the opening or its skip: the node is open on
+//!    the members just read back (`on_members`), never another disk's.
 //!
-//! Nothing is created, formatted or wiped: no step here takes a `--uuid`,
-//! a `create`, a `-C force` or an `init`.  After its commands the stage's
-//! read-back is assemble's status row (exec.rs): every node assemble makes
-//! is there, and every pool imported.
+//! An md array that can do without a member (a mirror, RAID 4, 5, 6 or 10)
+//! is the exception to 1 and 3: it is opened without a member that isn't
+//! its own any more, or that missed something (it dropped out), and that is
+//! said (`without_some`).
+//!
+//! Nothing is created, formatted or wiped: no step here has a `create`, a
+//! `-C force` or an `init`, and mdadm's `--uuid` only picks the array to
+//! assemble.  What a step does change, a resume needs so: an LV that close
+//! made read-only is writable again, a renamed pool's mountpoint is set, and
+//! a FreeBSD UFS that a power cut stopped is put right (`open_ufs`).
+//!
+//! After its commands the stage's read-back is assemble's status row
+//! (exec.rs): every node assemble makes is there, and every pool imported.
 //!
 //! The stage isn't in the text plan or `plan_sha256` (both are the
 //! `WRITING` stages'): its commands follow from the same layout, mapping and
@@ -35,15 +45,21 @@ use super::commands::{Builder, Cmd, dq_escape, echo_for, lvm_argv, zvol_wait};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 
+/// WORDS as a shell command line: each quoted where it needs to be.
+fn quoted<S: AsRef<str>>(words: &[S]) -> String {
+    let words: Vec<String> = words.iter().map(|w| shell_quote(w.as_ref())).collect();
+    words.join(" ")
+}
+
 /// What `open`'s read-back of a member compares: the source's content as
 /// the layout has it, its `uuid` cleared where load couldn't give the made
 /// one the source's (illumos' pools, a pool whose GUID the dump lacks).
 pub(crate) fn identity_of(content: &Value, keep_uuid: bool) -> Value {
-    let mut c = content.clone();
+    let mut want = content.clone();
     if !keep_uuid {
-        c.put("uuid", Value::Null);
+        want.put("uuid", Value::Null);
     }
-    c
+    want
 }
 
 /// The types `open` reads back before opening (readback.rs, `identity`).
@@ -55,24 +71,47 @@ pub(crate) fn is_container(ty: &str) -> bool {
 }
 
 /// The check after an md or LUKS opening (sh): NODE is open on each of
-/// MEMBERS (sysfs: each member's `holders` names NODE's device).  A node of
-/// the layout's name may be there already, not opened by this stage: an
-/// old disk's array that udev assembled at the same node (load keeps the
-/// md UUID), or a container the user opened by hand under the crypttab
-/// name.  The stages after open would then write into it, so it stops
-/// here, named.
+/// MEMBERS, by sysfs: each member's `holders` names NODE's device.
+///
+/// A node of the layout's name may be there already, not opened by this
+/// stage: an old disk's array that udev assembled at the same node (load
+/// keeps the md UUID), or a container the user opened by hand under the
+/// crypttab name.  The stages after open would then write into it, so it
+/// stops here, named.
 pub(crate) fn on_members(node: &str, members: &[&str]) -> String {
-    let qn = shell_quote(node);
-    let ms = members
-        .iter()
-        .map(|d| shell_quote(d))
-        .collect::<Vec<_>>()
-        .join(" ");
+    // autorewritten
+    // $n is NODE's kernel name (md127, dm-0), $b the member's.
     format!(
-        "n=$(basename \"$(readlink -f {qn})\"); for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ {} \"{} is open, but not on $m (another disk's, or opened without it): left alone; close it, then run open again\" >&2; exit 1; }}; done",
-        echo_for(&[&[node][..], members].concat()),
-        dq_escape(node)
+        "n=$(basename \"$(readlink -f {node_word})\"); \
+         for m in {member_words}; do \
+             b=$(basename \"$(readlink -f \"$m\")\"); \
+             [ -e /sys/class/block/\"$b\"/holders/\"$n\" ] || {{ \
+                 {echo} \"{node_text} is open, but not on $m \
+                 (another disk's, or opened without it): \
+                 left alone; close it, then run open again\" >&2; \
+                 exit 1; \
+             }}; \
+         done",
+        node_word = shell_quote(node),
+        member_words = quoted(members),
+        // The message has NODE in it, and each member by way of $m.
+        echo = echo_for(&[&[node], members].concat()),
+        node_text = dq_escape(node),
     )
+}
+
+impl Builder<'_> {
+    /// The read-back before an opening: DEV, made for the layout's SRC,
+    /// still holds what SRC held (its type and identifier).  Nothing when the
+    /// layout records no container there (the opening command checks it
+    /// itself, as `geli attach` and `mdadm --assemble --uuid` do).
+    pub(crate) fn open_check(&mut self, src: &str, dev: &str, keep_uuid: bool) {
+        let content = self.layout.content(src);
+        if let Some(c) = content.filter(|c| c.get_str("type").is_some_and(is_container)) {
+            let want = identity_of(c, keep_uuid);
+            self.openers.push(Cmd::read_back(dev, &want));
+        }
+    }
 }
 
 /// How many of its MEMBERS an md array of LEVEL runs without for sure.
@@ -124,25 +163,6 @@ fn mdadm_uuid(u: &str) -> Option<String> {
 }
 
 impl Builder<'_> {
-    /// The read-back before an opening: DEV, made for the layout's SRC,
-    /// still holds what SRC held (its type and identifier).  Nothing when the
-    /// layout records no container there (the opening command checks it
-    /// itself, as `geli attach` and `mdadm --assemble --uuid` do).
-    pub(crate) fn open_check(&mut self, src: &str, dev: &str, keep_uuid: bool) {
-        let Some(c) = self.layout.content(src) else {
-            return;
-        };
-        if !c
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(is_container)
-        {
-            return;
-        }
-        let want = identity_of(c, keep_uuid);
-        self.openers.push(Cmd::read_back(dev, &want));
-    }
-
     /// md: the members read back, then `mdadm --assemble` by the array's
     /// UUID onto its node, unless the node is there.  An array the rescue
     /// system assembled by itself from these members (udev's incremental

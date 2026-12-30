@@ -296,6 +296,45 @@ fn is_tinyhat(table: Option<&Table>, found: &[Found]) -> bool {
     format!("{:08x}", mbr.disk_signature) == crate::tinyhat::DISK_ID && found.iter().any(is_boot)
 }
 
+/// The dump's `boot`, with its LOADER, the FIRMWARE that boots it, and the
+/// EVIDENCE for that.
+fn boot_section(loader: &str, firmware: &str, evidence: Vec<String>) -> Value {
+    let loader = Obj::new()
+        .set("name", loader)
+        .set("firmware", firmware)
+        .set("evidence", evidence);
+    Obj::new().set("loader", loader).build()
+}
+
+/// The whole report of a system read offline, whichever it is, from its
+/// sections; MODE and BOOTS are `firmware_of`'s, but for the mode where
+/// Puppy has its shim.
+fn whole_report(
+    sys: &Sys,
+    generated: &str,
+    os: Obj,
+    (mode, boots): (&str, Vec<String>),
+    storage: Obj,
+    boot: Value,
+) -> Value {
+    // autorewritten
+    let tool = Obj::new()
+        .set("name", "bko-holt")
+        .set("version", env!("CARGO_PKG_VERSION"));
+    let out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set("tool", tool)
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    with_warnings(sys, out)
+}
+
 /// OUT, a report read offline, with all that was warned of in `warnings`,
 /// and what load refuses of it in `restore_refused`.  Warned of here: its
 /// boot areas (load/bootarea.rs), the filesystems bigger than their device
@@ -348,10 +387,11 @@ fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
 }
 
 /// The report of a Puppy frugal install read offline: its os-release made
-/// from DISTRO_SPECS, the ext4 and the ESP as the backup's sources (each
+/// from `DISTRO_SPECS`, the ext4 and the ESP as the backup's sources (each
 /// with the read-only mount a backup makes for it), boot.puppy.  No fstab:
-/// Puppy's is empty.  The firmware is UEFI where the ESP has FrugalPup's
-/// shim (`EFI/Puppy/bootx64.efi`), which boots by its NVRAM entry.
+/// Puppy's is empty.  The firmware is UEFI where the ESP has `FrugalPup`'s
+/// shim (`EFI/Puppy/bootx64.efi`), which boots by its NVRAM entry, even
+/// where BIOS can boot the disk too.
 pub(crate) fn puppy_report(
     sys: &Sys,
     p: &crate::puppy::Dump,
@@ -360,72 +400,31 @@ pub(crate) fn puppy_report(
     mut evidence: Vec<String>,
     generated: &str,
 ) -> Value {
-    let g = |k: &str| p.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
-    let arch = p.arch.clone().unwrap_or_else(|| "x86_64".to_string());
-    let os = Obj::new()
-        .set("id", g("ID"))
-        .set("version_id", g("VERSION_ID"))
-        .set("variant_id", g("VARIANT_ID"))
-        .set("pretty_name", g("PRETTY_NAME"))
-        .set("read_offline", true)
-        .set("architecture", arch.as_str())
-        .set("machine", arch.as_str());
-    let shim = p.json.at(&["esp", "shim"]) == Some(&Value::Bool(true));
+    // autorewritten
+    let names = ["ID", "VERSION_ID", "VARIANT_ID", "PRETTY_NAME"];
+    let os = live_os(p.os.as_ref(), names, p.arch.as_deref());
+    let shim = p.json.bool_at(&["esp", "shim"]) == Some(true);
+    let (mut mode, boots) = firmware_of(bios, uefi || shim);
     if shim {
+        mode = "uefi";
         evidence.push(format!("the ESP: {}", crate::puppy::SHIM));
     }
-    let (mode, boots) = if shim {
-        let mut b = firmware_of(bios, true).1;
-        b.sort();
-        ("uefi", b)
-    } else {
-        firmware_of(bios, uefi)
-    };
-    let storage = Obj::new()
-        .set("disks", disks_json)
-        .set("mounts", Vec::<Value>::new())
-        .set(
-            "backup_sources",
-            p.sources
-                .iter()
-                .map(crate::report::BackupSource::to_json)
-                .collect::<Vec<_>>(),
-        )
-        .set("swaps", Vec::<Value>::new())
-        .set("fstab", Vec::<Value>::new());
-    let boot = Obj::new()
-        .set(
-            "loader",
-            Obj::new()
-                .set("name", "grub")
-                .set("firmware", mode)
-                .set("evidence", evidence),
-        )
-        .build();
-    let boot = crate::puppy::add_to_boot(boot, Some(p));
-    let out = Obj::new()
-        .set("format", crate::report::FORMAT)
-        .set("schema", crate::report::SCHEMA)
-        .set(
-            "tool",
-            Obj::new()
-                .set("name", "bko-holt")
-                .set("version", env!("CARGO_PKG_VERSION")),
-        )
-        .set("generated", generated)
-        .set("privileged", sys.privileged)
-        .set("host", Obj::new().set("hostname", Value::Null))
-        .set("os", os)
-        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
-        .set("storage", storage)
-        .set("boot", boot);
-    with_warnings(sys, out)
+    let boot = crate::puppy::add_to_boot(boot_section("grub", mode, evidence), Some(p));
+    live_report(
+        sys,
+        generated,
+        os,
+        (mode, boots),
+        disks_json,
+        &p.sources,
+        boot,
+    )
 }
 
-/// The report of EasyOS read offline: its os-release made from the
-/// initrd's DISTRO_SPECS, the working partition and the FAT as the
+/// The report of `EasyOS` read offline: its os-release made from the
+/// initrd's `DISTRO_SPECS`, the working partition and the FAT as the
 /// backup's sources (each with the read-only mount a backup makes for it),
-/// boot.easyos.  No fstab: EasyOS has none of its own (the merged root's is
+/// boot.easyos.  No fstab: `EasyOS` has none of its own (the merged root's is
 /// easy.sfs's).  The firmware is what the disk boots with: Limine's MBR
 /// code (BIOS) and the FAT's removable path (UEFI).
 pub(crate) fn easyos_report(
@@ -436,66 +435,22 @@ pub(crate) fn easyos_report(
     evidence: Vec<String>,
     generated: &str,
 ) -> Value {
-    let g = |k: &str| e.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
-    let arch = e.arch.clone().unwrap_or_else(|| "x86_64".to_string());
-    let os = Obj::new()
-        .set("id", g("ID"))
-        .set("version_id", g("VERSION_ID"))
-        .set("version_codename", g("VERSION_CODENAME"))
-        .set("pretty_name", g("PRETTY_NAME"))
-        .set("read_offline", true)
-        .set("architecture", arch.as_str())
-        .set("machine", arch.as_str());
-    let (mode, boots) = firmware_of(bios, uefi);
-    let storage = Obj::new()
-        .set("disks", disks_json)
-        .set("mounts", Vec::<Value>::new())
-        .set(
-            "backup_sources",
-            e.sources
-                .iter()
-                .map(crate::report::BackupSource::to_json)
-                .collect::<Vec<_>>(),
-        )
-        .set("swaps", Vec::<Value>::new())
-        .set("fstab", Vec::<Value>::new());
-    let boot = Obj::new()
-        .set(
-            "loader",
-            Obj::new()
-                .set("name", "limine")
-                .set("firmware", mode)
-                .set("evidence", evidence),
-        )
-        .build();
-    let boot = crate::easyos::add_to_boot(boot, Some(e));
-    let out = Obj::new()
-        .set("format", crate::report::FORMAT)
-        .set("schema", crate::report::SCHEMA)
-        .set(
-            "tool",
-            Obj::new()
-                .set("name", "bko-holt")
-                .set("version", env!("CARGO_PKG_VERSION")),
-        )
-        .set("generated", generated)
-        .set("privileged", sys.privileged)
-        .set("host", Obj::new().set("hostname", Value::Null))
-        .set("os", os)
-        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
-        .set("storage", storage)
-        .set("boot", boot);
-    with_warnings(sys, out)
+    // autorewritten
+    let names = ["ID", "VERSION_ID", "VERSION_CODENAME", "PRETTY_NAME"];
+    let os = live_os(e.os.as_ref(), names, e.arch.as_deref());
+    let firmware = firmware_of(bios, uefi);
+    let boot = crate::easyos::add_to_boot(boot_section("limine", firmware.0, evidence), Some(e));
+    live_report(sys, generated, os, firmware, disks_json, &e.sources, boot)
 }
 
-/// The firmware a disk boots with as `report` tells it: "uefi" only where
-/// UEFI is all it boots with.
+/// The firmware a disk boots with, for the dump's `firmware`: its `mode`,
+/// "uefi" only where UEFI is all it boots with, and `boots`, each that can.
 fn firmware_of(bios: bool, uefi: bool) -> (&'static str, Vec<String>) {
     let mode = if uefi && !bios { "uefi" } else { "bios" };
     let boots = [(bios, "bios"), (uefi, "uefi")]
         .into_iter()
-        .filter(|(b, _)| *b)
-        .map(|(_, m)| m.to_string())
+        .filter(|(can, _)| *can)
+        .map(|(_, name)| name.to_string())
         .collect();
     (mode, boots)
 }
@@ -512,56 +467,55 @@ pub(crate) fn tinyhat_report(
     evidence: Vec<String>,
     generated: &str,
 ) -> Value {
-    let g = |k: &str| th.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
-    let arch = th.arch.clone().unwrap_or_else(|| "x86_64".to_string());
-    let os = Obj::new()
-        .set("id", g("ID"))
-        .set("id_like", g("ID_LIKE"))
-        .set("version_id", g("VERSION_ID"))
-        .set("pretty_name", g("PRETTY_NAME"))
-        .set("read_offline", true)
-        .set("architecture", arch.as_str())
-        .set("machine", arch.as_str());
-    let (mode, boots) = firmware_of(bios, uefi);
+    // autorewritten
+    let names = ["ID", "ID_LIKE", "VERSION_ID", "PRETTY_NAME"];
+    let os = live_os(th.os.as_ref(), names, th.arch.as_deref());
+    let firmware = firmware_of(bios, uefi);
+    let boot = crate::tinyhat::add_to_boot(boot_section("grub", firmware.0, evidence), Some(th));
+    live_report(sys, generated, os, firmware, disks_json, &th.sources, boot)
+}
+
+/// The `os` of a live system: what its os-release has under NAMES, each
+/// under the same name in small letters (null where it has none), and its
+/// architecture ARCH, `x86_64` when that isn't known.
+fn live_os(release: Option<&crate::osrel::OsRelease>, names: [&str; 4], arch: Option<&str>) -> Obj {
+    // autorewritten
+    let mut os = Obj::new();
+    for name in names {
+        os.put(
+            &name.to_ascii_lowercase(),
+            release.and_then(|r| r.get(name)),
+        );
+    }
+    let arch = arch.unwrap_or("x86_64");
+    os.set("read_offline", true)
+        .set("architecture", arch)
+        .set("machine", arch)
+}
+
+/// `whole_report` of a live system, whose storage is DISKS and the backup's
+/// SOURCES: nothing of it is mounted, and it has no swap and no fstab.
+fn live_report(
+    sys: &Sys,
+    generated: &str,
+    os: Obj,
+    firmware: (&str, Vec<String>),
+    disks: Vec<Value>,
+    sources: &[crate::report::BackupSource],
+    boot: Value,
+) -> Value {
+    // autorewritten
+    let sources: Vec<Value> = sources
+        .iter()
+        .map(crate::report::BackupSource::to_json)
+        .collect();
     let storage = Obj::new()
-        .set("disks", disks_json)
+        .set("disks", disks)
         .set("mounts", Vec::<Value>::new())
-        .set(
-            "backup_sources",
-            th.sources
-                .iter()
-                .map(crate::report::BackupSource::to_json)
-                .collect::<Vec<_>>(),
-        )
+        .set("backup_sources", sources)
         .set("swaps", Vec::<Value>::new())
         .set("fstab", Vec::<Value>::new());
-    let boot = Obj::new()
-        .set(
-            "loader",
-            Obj::new()
-                .set("name", "grub")
-                .set("firmware", mode)
-                .set("evidence", evidence),
-        )
-        .build();
-    let boot = crate::tinyhat::add_to_boot(boot, Some(th));
-    let out = Obj::new()
-        .set("format", crate::report::FORMAT)
-        .set("schema", crate::report::SCHEMA)
-        .set(
-            "tool",
-            Obj::new()
-                .set("name", "bko-holt")
-                .set("version", env!("CARGO_PKG_VERSION")),
-        )
-        .set("generated", generated)
-        .set("privileged", sys.privileged)
-        .set("host", Obj::new().set("hostname", Value::Null))
-        .set("os", os)
-        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
-        .set("storage", storage)
-        .set("boot", boot);
-    with_warnings(sys, out)
+    whole_report(sys, generated, os, firmware, storage, boot)
 }
 
 #[cfg(test)]

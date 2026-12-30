@@ -1,12 +1,12 @@
 //! The installed system's own view of itself, for a dump chrooted into what
 //! `source open` mounted.  On most systems the opened tree is that view.  On
 //! deepin 25 (`super::open`'s `deepin`) it isn't: `/usr`, `/etc` and `/opt`
-//! are layers on two filesystems, and `/var` is a directory of the second.
-//! The state file lists them (`state::View`), and the dump mounts them here,
-//! read-only, before it reads anything: in a mount namespace of its own, so
-//! that the tree the backup reads keeps what is on disk, and nothing is left
-//! to unmount.  The mounts are made with mount(2) itself: the opened root
-//! has no mount(8) until `/usr` is there.
+//! are layers on two filesystems, and `/var`, `/home` and `/root` are
+//! directories of the second.  The state file lists them (`state::View`), and
+//! the dump mounts them here, read-only, before it reads anything: in a mount
+//! namespace of its own, so that the tree the backup reads keeps what is on
+//! disk, and nothing is left to unmount.  The mounts are made with mount(2)
+//! itself: the opened root has no mount(8) until `/usr` is there.
 
 use super::state::View;
 
@@ -18,35 +18,16 @@ use super::state::View;
 /// Why the view can't be made: the dump then can't read the system.
 #[cfg(target_os = "linux")]
 pub fn enter(view: &[View]) -> Result<(), String> {
-    use mnt::{MS_BIND, MS_NODEV, MS_PRIVATE, MS_RDONLY, MS_REC, mount};
+    // autorewritten
+    use mnt::{MS_PRIVATE, MS_REC};
     if view.is_empty() {
         return Ok(());
     }
     mnt::unshare_mounts().map_err(|e| format!("no mount namespace of its own: {e}"))?;
     // Nothing made below shows anywhere else.
-    mount(None, "/", None, MS_REC | MS_PRIVATE, None)
+    mnt::mount(None, "/", None, MS_REC | MS_PRIVATE, None)
         .map_err(|e| format!("/ can't be made private: {e}"))?;
-    for v in view {
-        let at = format!("/{}", v.at);
-        // A link there would lead the mount elsewhere.
-        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
-            return Err(format!("{at} isn't a directory"));
-        }
-        let done = match v.dirs.as_slice() {
-            [] => Ok(()),
-            // Read-only as what it is on: source open's mounts are.
-            [one] => mount(Some(&format!("/{one}")), &at, None, MS_BIND, None),
-            dirs => mount(
-                Some("overlay"),
-                &at,
-                Some("overlay"),
-                MS_RDONLY | MS_NODEV,
-                Some(&overlay_options(dirs)),
-            ),
-        };
-        done.map_err(|e| format!("{at} from {}: {e}", v.dirs.join(" over ")))?;
-    }
-    Ok(())
+    view.iter().try_for_each(mount_one)
 }
 
 /// There is no opened source off Linux.
@@ -59,13 +40,38 @@ pub fn enter(_view: &[View]) -> Result<(), String> {
     Ok(())
 }
 
+/// Mounts V where the installed system has it.
+#[cfg(target_os = "linux")]
+fn mount_one(v: &View) -> Result<(), String> {
+    // autorewritten
+    use mnt::{MS_BIND, MS_NODEV, MS_RDONLY, mount};
+    let at = format!("/{}", v.at);
+    // A link there would lead the mount elsewhere.
+    if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{at} isn't a directory"));
+    }
+    match v.dirs.as_slice() {
+        [] => Ok(()),
+        // Read-only as what it is on: source open's mounts are.
+        [one] => mount(Some(&format!("/{one}")), &at, None, MS_BIND, None),
+        dirs => mount(
+            Some("overlay"),
+            &at,
+            Some("overlay"),
+            MS_RDONLY | MS_NODEV,
+            Some(&overlay_options(dirs)),
+        ),
+    }
+    .map_err(|e| format!("{at} from {}: {e}", v.dirs.join(" over ")))
+}
+
 /// A read-only overlay of DIRS, the upper first: lower layers alone.  A
 /// directory renamed in an upper layer is followed to its old name, as in
 /// the running system's overlay.
 #[cfg(any(target_os = "linux", test))]
 fn overlay_options(dirs: &[String]) -> String {
-    let l: Vec<String> = dirs.iter().map(|d| format!("/{d}")).collect();
-    format!("lowerdir={},redirect_dir=follow", l.join(":"))
+    let layers: Vec<String> = dirs.iter().map(|d| format!("/{d}")).collect();
+    format!("lowerdir={},redirect_dir=follow", layers.join(":"))
 }
 
 /// mount(2) and unshare(2).

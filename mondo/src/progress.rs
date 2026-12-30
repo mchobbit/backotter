@@ -57,7 +57,7 @@ mod tests {
 
     /// A time that is never `EVERY` ago, however slow the machine is.
     fn just_now() -> Instant {
-        Instant::now() + Duration::from_secs(3600)
+        Instant::now() + Duration::from_hours(1)
     }
 
     #[test]

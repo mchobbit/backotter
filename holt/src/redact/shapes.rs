@@ -918,106 +918,99 @@ fn is_prompt(head: &str, tail: &str) -> bool {
 }
 
 /// The machines and login names in a program's JSON (`restic snapshots
-/// --json`), which isn't a document of bko-holt's.
+/// --json`), which isn't a document of bko-holt's: the machines first, and
+/// an empty `Login` for a value that is no string or empty.
 pub(super) fn json_names(s: &str) -> Vec<Login> {
-    let mut out = Vec::new();
-    for (key, is_host) in [("\"hostname\"", true), ("\"username\"", false)] {
-        for (i, _) in s.match_indices(key) {
-            // A login name's domain as it stands there, CORP\\zelda.
-            let ends: &[char] = if is_host {
-                &['"', '\\', '\n']
-            } else {
-                &['"', '\n', '\t']
-            };
-            let value = s[i + key.len()..]
-                .trim_start()
-                .strip_prefix(':')
-                .and_then(|r| r.trim_start().strip_prefix('"'))
-                .and_then(|r| r.split(ends).next())
-                .map(|v| v.trim_end_matches('\\'))
-                .filter(|v| !v.is_empty())
-                .map(str::to_string);
-            let (user, host) = if is_host {
-                (None, value)
-            } else {
-                (value, None)
-            };
-            out.push(Login {
-                user,
-                host,
-                ..Login::default()
-            });
-        }
-    }
-    out
+    // autorewritten
+    let hosts = json_strings(s, "\"hostname\"", &['"', '\\', '\n']).map(|host| Login {
+        host,
+        ..Login::default()
+    });
+    // A login name's domain as it stands there, CORP\\zelda.
+    let users = json_strings(s, "\"username\"", &['"', '\n', '\t']).map(|user| Login {
+        user,
+        ..Login::default()
+    });
+    hosts.chain(users).collect()
+}
+
+/// The string after each KEY and its ':' in S, up to one of ENDS; none for
+/// `null` or an empty one.
+fn json_strings(s: &str, key: &str, ends: &[char]) -> impl Iterator<Item = Option<String>> {
+    s.match_indices(key).map(move |(i, key)| {
+        let value = s[i + key.len()..].trim_start().strip_prefix(':')?;
+        let string = value.trim_start().strip_prefix('"')?;
+        // A backslash at the end is an escaped quote's.
+        let name = string.split(ends).next()?.trim_end_matches('\\');
+        (!name.is_empty()).then(|| name.to_string())
+    })
 }
 
 /// The login names in udisks' mount points, /run/media/USER/VOLUME (true)
 /// and /media/USER/VOLUME (false: there the folder can be anything else).
 pub(super) fn media_users(s: &str) -> Vec<(&str, bool)> {
-    let mut out = Vec::new();
-    for (i, pre) in s.match_indices("/media/") {
+    // autorewritten
+    let mut users = Vec::new();
+    for (i, media) in s.match_indices("/media/") {
         let head = &s[..i];
         let run = head.ends_with("/run");
-        let path = |c: char| c.is_alphanumeric() || "/_-.".contains(c);
-        if !run && head.ends_with(path) {
+        // Inside another path (/usr/share/media/...).
+        if !run && head.ends_with(|c: char| c.is_alphanumeric() || "/_-.".contains(c)) {
             continue;
         }
-        let rest = &s[i + pre.len()..];
-        let Some((u, volume)) = rest.split_once('/') else {
+        let Some((folder, volume)) = s[i + media.len()..].split_once('/') else {
             continue;
         };
-        // cdrom0, usb1, sda1, xvda1, mmcblk0p1 (SteamOS): a drive's.
-        let name = u.trim_end_matches(|c: char| c.is_ascii_digit());
-        let drive = [
-            "cdrom", "dvd", "floppy", "usb", "sd", "sdcard", "sr", "loop", "dm-",
-        ]
-        .contains(&name)
-            || ["mmcblk", "nvme"].iter().any(|d| u.starts_with(d))
-            || ["sd", "hd", "vd", "xvd"]
-                .iter()
-                .any(|d| name.len() == d.len() + 1 && name.starts_with(d));
-        if user_like(u)
-            && !drive
-            && !generic_login(name)
-            // overlayroot's own (Nitrux's lower and upper).
-            && !["root-ro", "root-rw"].contains(&u)
-            && !volume.is_empty()
-            && !volume.starts_with(|c: char| c.is_whitespace() || "\"'".contains(c))
-        {
-            out.push((u, run));
+        let no_volume = volume.is_empty()
+            || volume.starts_with(|c: char| c.is_whitespace() || "\"'".contains(c));
+        if user_like(folder) && !is_media_folder(folder) && !no_volume {
+            users.push((folder, run));
         }
     }
-    out
+    users
+}
+
+/// Whether FOLDER, in /media, is a drive's or a system's own, not a user's.
+fn is_media_folder(folder: &str) -> bool {
+    // autorewritten
+    const DRIVES: [&str; 9] = [
+        "cdrom", "dvd", "floppy", "usb", "sd", "sdcard", "sr", "loop", "dm-",
+    ];
+    // cdrom0, usb1; root1 is as generic as root.
+    let name = folder.trim_end_matches(|c: char| c.is_ascii_digit());
+    // mmcblk0p1 (SteamOS)
+    let numbered = ["mmcblk", "nvme"].iter().any(|d| folder.starts_with(d));
+    // sda1, xvda1: one letter more.
+    let lettered = ["sd", "hd", "vd", "xvd"]
+        .iter()
+        .any(|d| name.strip_prefix(d).is_some_and(|letter| letter.len() == 1));
+    // overlayroot's own (Nitrux's lower and upper).
+    let overlay = ["root-ro", "root-rw"].contains(&folder);
+    DRIVES.contains(&name) || numbered || lettered || overlay || generic_login(name)
 }
 
 /// The host name in the kernel's `ip=CLIENT:SERVER:GATEWAY:NETMASK:HOST:...`
 /// (an IPv6 address there is in brackets).
 pub(super) fn ip_param_host(word: &str) -> Option<&str> {
-    let v = word.strip_prefix("ip=")?;
-    let (mut depth, mut field, mut st) = (0u32, 0, 0);
-    for (i, c) in v.char_indices() {
+    // autorewritten
+    let mut depth = 0_usize;
+    let ends_field = |c: char| {
         match c {
             '[' => depth += 1,
             ']' => depth = depth.saturating_sub(1),
-            ':' if depth == 0 => {
-                if field == 4 {
-                    return Some(&v[st..i]).filter(|h| !h.is_empty());
-                }
-                field += 1;
-                st = i + 1;
-            }
             _ => {}
         }
-    }
-    (field == 4).then(|| &v[st..]).filter(|h| !h.is_empty())
+        c == ':' && depth == 0
+    };
+    let host = word.strip_prefix("ip=")?.split(ends_field).nth(4)?;
+    (!host.is_empty()).then_some(host)
 }
 
 /// S with the escapes of a JSON string opened, for a text that may be
 /// JSON: `\nzelda@example.org` isn't nzelda's address.
 pub(super) fn opened(s: &str) -> String {
-    let mut out = s.to_string();
-    for (escape, c) in [
+    // autorewritten
+    const ESCAPES: [(&str, &str); 7] = [
         ("\\n", "\n"),
         ("\\r", "\n"),
         ("\\t", "\t"),
@@ -1025,25 +1018,29 @@ pub(super) fn opened(s: &str) -> String {
         ("\\u003c", "<"),
         ("\\u003e", ">"),
         ("\\u0026", "&"),
-    ] {
-        if out.contains(escape) {
-            out = out.replace(escape, c);
+    ];
+    let mut text = s.to_string();
+    for (escape, c) in ESCAPES {
+        if text.contains(escape) {
+            text = text.replace(escape, c);
         }
     }
-    out
+    text
 }
 
 /// What looks like an e-mail or IP address in a finished text, each once:
 /// what is left after redaction, whatever the Collector learned.  Not a
 /// public IP address with nothing beside it, which may be a version.
 pub fn leftovers(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    // autorewritten
+    let mut found: Vec<String> = Vec::new();
     for line in opened(text).lines() {
-        for (a, b) in mail_spans(line).into_iter().chain(ip_spans(line, false)) {
-            if !out.iter().any(|x| x == &line[a..b]) {
-                out.push(line[a..b].to_string());
+        for (start, end) in mail_spans(line).into_iter().chain(ip_spans(line, false)) {
+            let address = &line[start..end];
+            if !found.iter().any(|known| known == address) {
+                found.push(address.to_string());
             }
         }
     }
-    out
+    found
 }

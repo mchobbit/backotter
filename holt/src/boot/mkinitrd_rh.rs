@@ -63,103 +63,110 @@ fn made_by(sys: &Sys, packages: &[Package], path: &str) -> Option<&'static str> 
 /// has: `mkinitrd_rh` (the script; `initrdopts`, installkernel's
 /// INITRDOPTS; `images`, each /boot/initrd-K.img that has a
 /// /boot/vmlinuz-K, with what made it), and `evidence`.  None when it isn't
-/// installed.  With dracut installed beside it (it's in `PCLinuxOS`'s repo),
-/// the images say which of the two makes them: the running kernel's, else
-/// the newest one that could be read; bootloader-config calls mkinitrd by
-/// name, so mkinitrd when none could.
+/// installed.
+///
+/// With dracut installed beside it (it's in `PCLinuxOS`'s repo), the images
+/// say which of the two makes them: the running kernel's, else the newest one
+/// that could be read.  When none could, it's mkinitrd, which bootloader-config
+/// calls by name.
 pub(super) fn mkinitrd_rh(
     sys: &Sys,
     packages: &[Package],
 ) -> Option<(&'static str, Vec<(&'static str, Value)>)> {
+    // autorewritten
     let script = script(sys, packages)?;
-    let mut why = vec![format!(
+    let mut evidence = vec![format!(
         "{script} is Red Hat's mkinitrd, whose images have nash as their init"
     )];
-    if let Some(t) = sys.read(SYSCONFIG_MKINITRD) {
-        let keys: Vec<String> = parse_shell_assignments(&t)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        why.push(if keys.is_empty() {
+
+    if let Some(text) = sys.read(SYSCONFIG_MKINITRD) {
+        let set = parse_shell_assignments(&text);
+        let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
+        evidence.push(if names.is_empty() {
             format!("{SYSCONFIG_MKINITRD} sets nothing")
         } else {
-            format!("{SYSCONFIG_MKINITRD} sets {}", keys.join(", "))
+            format!("{SYSCONFIG_MKINITRD} sets {}", names.join(", "))
         });
     }
-    let initrdopts = sys.read(SYSCONFIG_INSTALLKERNEL).and_then(|t| {
-        parse_shell_assignments(&t)
+
+    let initrdopts = sys.read(SYSCONFIG_INSTALLKERNEL).and_then(|text| {
+        parse_shell_assignments(&text)
             .into_iter()
-            .find(|(k, _)| k == "INITRDOPTS")
-            .map(|(_, v)| v)
+            .find_map(|(name, value)| (name == "INITRDOPTS").then_some(value))
     });
-    why.push(match &initrdopts {
-        Some(o) => format!("{SYSCONFIG_INSTALLKERNEL} has INITRDOPTS={o:?}"),
+    evidence.push(match &initrdopts {
+        Some(opts) => format!("{SYSCONFIG_INSTALLKERNEL} has INITRDOPTS={opts:?}"),
         None => format!("{SYSCONFIG_INSTALLKERNEL} has no INITRDOPTS"),
     });
-    let mut kernels: Vec<String> = sys
-        .list("/boot")
-        .iter()
-        .filter_map(|f| f.strip_prefix("initrd-")?.strip_suffix(".img"))
-        .filter(|k| sys.is_file(&format!("/boot/vmlinuz-{k}")))
-        .map(str::to_string)
-        .collect();
-    kernels.sort_by(|a, b| natural_cmp(a, b));
-    let images: Vec<(String, Option<&str>)> = kernels
-        .into_iter()
-        .map(|k| {
-            let by = made_by(sys, packages, &format!("/boot/initrd-{k}.img"));
-            (k, by)
-        })
-        .collect();
-    for (k, by) in &images {
-        why.push(format!(
-            "/boot/initrd-{k}.img {}",
-            match by {
-                Some("nash") => "has a nash init: mkinitrd made it",
-                Some("dracut") => "is dracut's",
-                Some(_) => "has no nash init: mkinitrd didn't make it",
-                None => "couldn't be read",
-            }
-        ));
-    }
+
+    let images = images(sys, packages);
+    evidence.extend(images.iter().map(|(kernel, made_by)| {
+        let verdict = match made_by {
+            Some("nash") => "has a nash init: mkinitrd made it",
+            Some("dracut") => "is dracut's",
+            Some(_) => "has no nash init: mkinitrd didn't make it",
+            None => "couldn't be read",
+        };
+        format!("/boot/initrd-{kernel}.img {verdict}")
+    }));
+
     let running = sys.read_trim("/proc/sys/kernel/osrelease");
-    let newest = || images.iter().rev().find_map(|(_, by)| *by);
-    let decides = images
+    let of_running = images
         .iter()
-        .find(|(k, _)| running.as_deref() == Some(k))
-        .and_then(|(_, by)| *by)
-        .or_else(newest);
-    let generator = if decides == Some("dracut") {
-        "dracut"
-    } else {
-        MKINITRD_RH
+        .find(|(kernel, _)| running.as_ref() == Some(kernel))
+        .and_then(|(_, made_by)| *made_by);
+    let newest = || images.iter().rev().find_map(|(_, made_by)| *made_by);
+    let (generator, why) = match of_running.or_else(newest) {
+        Some("dracut") => ("dracut", "the images it made are the ones that boot"),
+        Some("nash") => (MKINITRD_RH, "the images that boot are mkinitrd's"),
+        _ => (
+            MKINITRD_RH,
+            "no image says which tool made it, and bootloader-config runs mkinitrd",
+        ),
     };
     if has_package(packages, "dracut") {
-        why.push(format!(
-            "dracut is installed too; {}",
-            match decides {
-                Some("dracut") => "the images it made are the ones that boot",
-                Some("nash") => "the images that boot are mkinitrd's",
-                _ => "no image says which tool made it, and bootloader-config runs mkinitrd",
-            }
-        ));
+        evidence.push(format!("dracut is installed too; {why}"));
     }
+
     let images: Vec<Value> = images
         .into_iter()
-        .map(|(k, by)| Obj::new().set("kernel", k).set("made_by", by).build())
+        .map(|(kernel, made_by)| {
+            Obj::new()
+                .set("kernel", kernel)
+                .set("made_by", made_by)
+                .build()
+        })
         .collect();
+    let found = Obj::new()
+        .set("script", script)
+        .set("initrdopts", initrdopts)
+        .set("images", images)
+        .build();
     Some((
         generator,
-        vec![
-            (
-                "mkinitrd_rh",
-                Obj::new()
-                    .set("script", script)
-                    .set("initrdopts", initrdopts)
-                    .set("images", images)
-                    .build(),
-            ),
-            ("evidence", why.into()),
-        ],
+        vec![("mkinitrd_rh", found), ("evidence", evidence.into())],
     ))
+}
+
+/// The kernels that have both /boot/initrd-K.img and /boot/vmlinuz-K, each with
+/// what made its image (`made_by`).  They are in the natural order of their
+/// versions, whose last counts as the newest.
+fn images(sys: &Sys, packages: &[Package]) -> Vec<(String, Option<&'static str>)> {
+    // autorewritten
+    let names = sys.list("/boot");
+    let mut kernels: Vec<&str> = names
+        .iter()
+        .filter_map(|name| name.strip_prefix("initrd-")?.strip_suffix(".img"))
+        .filter(|kernel| sys.is_file(&format!("/boot/vmlinuz-{kernel}")))
+        .collect();
+    // The list's own order is that of the whole names: 6.1.img is after
+    // 6.1-rc1.img there.
+    kernels.sort_by(|a, b| natural_cmp(a, b));
+    kernels
+        .into_iter()
+        .map(|kernel| {
+            let by = made_by(sys, packages, &format!("/boot/initrd-{kernel}.img"));
+            (kernel.to_string(), by)
+        })
+        .collect()
 }

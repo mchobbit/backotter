@@ -1,6 +1,6 @@
-//! What a block device holds, read from its superblocks: the signatures
-//! blkid knows, for the formats a Debian 13 system can be installed on or
-//! commonly carries.
+//! What a block device holds, read from its superblocks: each prober looks
+//! for one format or a few related ones, and names what it finds as blkid
+//! does, where blkid has a name for it.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -47,7 +47,9 @@ pub struct Content {
 }
 
 impl Content {
+    /// For the device's entry in the report: all but `extra`.
     pub fn to_json(&self) -> Value {
+        // autoreviewed: original kept
         let mut o = Obj::new()
             .set("type", self.kind.as_str())
             .set("usage", self.usage)
@@ -63,9 +65,11 @@ impl Content {
 
 type Prober = fn(&dyn ByteSource) -> Option<Content>;
 
-/// In blkid's spirit: RAID and container signatures first (an md 1.0
-/// member also shows the filesystem inside it at its start), then
-/// crypto, volume managers, filesystems, swap.
+/// Every prober, in the order that `probe_all` gives what they find: the first
+/// is the main one (`content_json`).  So what is around something else goes
+/// before it, in blkid's spirit: RAID (an md 1.0 member shows the filesystem
+/// inside it at its own start), then encryption and volume managers, then
+/// filesystems and swap.
 const PROBERS: &[Prober] = &[
     md::probe,
     luks::probe,
@@ -93,8 +97,10 @@ const PROBERS: &[Prober] = &[
 ];
 
 /// Whether TY, blkid's name (udev's `ID_FS_TYPE`), is of something that a
-/// prober here looks for.
+/// prober here looks for.  (blkid has no name for GELI and `RedoxFS`.  Its
+/// swsuspend, a hibernated system's swap, is `swap` here.)
 fn knows(ty: &str) -> bool {
+    // autoreviewed: original kept
     const TYPES: [&str; 27] = [
         "linux_raid_member",
         "crypto_LUKS",
@@ -127,8 +133,9 @@ fn knows(ty: &str) -> bool {
     TYPES.contains(&ty)
 }
 
-/// TY, udev's `ID_FS_TYPE` of a device, if it names something that no prober
-/// here looks for.  (Not a multipath disk's: what is on that is on the map.)
+/// TY, udev's `ID_FS_TYPE` of a device (blkid's name), if it names something
+/// that no prober here looks for: then only udev can say what is there.  (Not a
+/// multipath disk's: what is on that is on the map.)
 pub(crate) fn only_udevs(ty: Option<&str>) -> Option<&str> {
     ty.filter(|t| !t.is_empty() && !knows(t) && *t != "mpath_member")
 }
@@ -144,21 +151,18 @@ pub fn probe_all(src: &dyn ByteSource) -> Vec<Content> {
 /// The device's content for the report: its main signature, and the names
 /// of any others found (stale signatures, or an md 1.0 member's filesystem).
 pub fn content_json(found: &[Content]) -> Value {
-    match found.split_first() {
-        None => Value::Null,
-        Some((first, rest)) => {
-            let mut v = first.to_json();
-            if !rest.is_empty() {
-                if let Value::Obj(o) = &mut v {
-                    o.push((
-                        "other_signatures".into(),
-                        Value::from(rest.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()),
-                    ));
-                }
-            }
-            v
-        }
+    // autorewritten
+    let Some((main, others)) = found.split_first() else {
+        return Value::Null;
+    };
+    let mut json = main.to_json();
+    if !others.is_empty()
+        && let Value::Obj(fields) = &mut json
+    {
+        let kinds: Vec<&str> = others.iter().map(|c| c.kind.as_str()).collect();
+        fields.push(("other_signatures".into(), kinds.into()));
     }
+    json
 }
 
 #[cfg(test)]

@@ -329,12 +329,27 @@ pub fn close(h: &dyn Host, state_path: &str) -> (u8, Value) {
     let mut refused = Vec::new();
     let mut closed = close::Closed::default();
     let mut left = Vec::new();
-    // Held to the end.  One that can't be taken stops nothing: with no lock
-    // file (no run directory), no open made a state file either.
-    let lock = h.lock(&lock_path(state_path));
-    if matches!(lock, Ok(None)) {
-        let text = "a bko-holt source open or close is running: wait for it, then close";
-        refused.push(refusal_json(&refuse("busy", text)));
+    // Held to the end.
+    let lock_file = lock_path(state_path);
+    let lock = h.lock(&lock_file);
+    let not_locked = match &lock {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(refuse(
+            "busy",
+            "a bko-holt source open or close is running: wait for it, then close",
+        )),
+        // None is there and none can be made (no run directory, or a
+        // read-only one): no open runs, as each makes it first.
+        Err(_) if !h.lexists(&lock_file) => None,
+        Err(e) => Some(refuse(
+            "state_unwritable",
+            format!(
+                "the lock can't be taken: {e}: a bko-holt source open may be running; if none is, remove {lock_file} (or make its file system writable), then close again"
+            ),
+        )),
+    };
+    if let Some(r) = not_locked {
+        refused.push(refusal_json(&r));
     } else {
         match State::load(h, state_path) {
             Err(e) => refused.push(refusal_json(&refuse("state_unreadable", e))),
@@ -596,7 +611,8 @@ mod source_mod_tests {
 
     /// A machine with DISKS and one file.
     struct Fake {
-        /// Whether the lock is free, or why it can't be taken.
+        /// Whether the lock is free, or why it can't be taken ("no": there is
+        /// no lock file).
         lock: Result<bool, &'static str>,
         /// The state file /s; empty: there, but not to be read.
         state: Option<String>,
@@ -614,7 +630,9 @@ mod source_mod_tests {
         fn read(&self, _: &str) -> Option<String> { self.state.clone().filter(|s| !s.is_empty()) }
         fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> { None }
         fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> { None }
-        fn lexists(&self, path: &str) -> bool { path == "/s" && self.state.is_some() }
+        fn lexists(&self, path: &str) -> bool {
+            if path == "/s.lock" { self.lock != Err("no") } else { path == "/s" && self.state.is_some() }
+        }
         fn is_real_dir(&self, _: &str) -> bool { true }
         fn readlink(&self, _: &str) -> Option<String> { None }
         fn realpath(&self, _: &str) -> Option<String> { None }
@@ -711,6 +729,7 @@ mod source_mod_tests {
         let b = r#"{"kind":"set_ro","dev":"vdb"}"#;
         let busy = r#"{"code":"busy","text":"a bko-holt source open or close is running: wait for it, then close","dev":null}"#;
         let unread = r#"{"code":"state_unreadable","text":"/s can't be read","dev":null}"#;
+        let held = r#"{"code":"state_unwritable","text":"the lock can't be taken: EIO: a bko-holt source open may be running; if none is, remove /s.lock (or make its file system writable), then close again","dev":null}"#;
         let undid = r#""blockdev --setrw vda""#;
         let problem = r#"{"step":"blockdev --setrw vdb","why":"blockdev --setrw vdb: exit 1: no"}"#;
         let done = "blockdev --setrw vda; rm /s; close: 1 undone, 0 couldn't be";
@@ -723,6 +742,8 @@ mod source_mod_tests {
             (Ok(true), Some(String::new()), 1, (false, unread, "", "", ""), ""),
             (Ok(true), None, 0, (true, "", "", "", ""), ""),
             (Err("no"), state(a), 0, (false, "", undid, "", ""), done),
+            (Err("EIO"), state(a), 1, (false, held, "", "", ""), ""),
+            (Err("EIO"), None, 1, (false, held, "", "", ""), ""),
             (Ok(true), state(&format!("{a}, {b}")), 1, (false, "", undid, problem, b), half),
         ];
         for (lock, file, status, (nothing, refused, closed, problems, left), did) in cases {
@@ -932,5 +953,42 @@ mod source_mod_tests {
         std::os::unix::fs::symlink("nothing", STATE).unwrap();
         let why = "No such file or directory (os error 2)";
         assert_eq!(warned(), [source_untold(why)]);
+    }
+
+    /// On real files: a lock that can't be opened while an open holds it, or
+    /// with a folder in its place, leaves the state file alone; without one
+    /// there, and with one a crash left, the close goes on.
+    #[test]
+    fn a_close_without_the_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = crate::testutil::TempDir::new("source-lock");
+        let at = |name: &str| d.path().join(name).to_str().unwrap().to_string();
+        let (state, lock) = (at("s"), at("s.lock"));
+        let h = host::RealHost {
+            log_path: at("log"),
+        };
+        let closed = || {
+            std::fs::write(&state, state_file("").unwrap()).unwrap();
+            let (status, doc) = close(&h, &state);
+            let refused = doc.get_arr("refused").unwrap().first();
+            let code = refused.map(|r| r.get_str("code").unwrap().to_string());
+            assert_eq!(std::path::Path::new(&state).exists(), status == 1);
+            (status, code)
+        };
+        let open = h.lock(&lock).unwrap().unwrap();
+        assert_eq!(closed(), (1, Some("busy".into())));
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // (Root opens it all the same.)
+        let code = ["state_unwritable", "busy"][usize::from(crate::sys::euid() == 0)];
+        assert_eq!(closed(), (1, Some(code.into())));
+        drop(open);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert_eq!(closed(), (1, Some("state_unwritable".into())));
+        std::fs::remove_dir(&lock).unwrap();
+        assert_eq!(closed(), (0, None));
+        // The lock file stays, unlocked.
+        assert!(std::path::Path::new(&lock).exists());
+        assert_eq!(closed(), (0, None));
     }
 }

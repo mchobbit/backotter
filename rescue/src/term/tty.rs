@@ -222,11 +222,12 @@ pub(super) fn give_back_signals() {
 pub struct Size {
     pub rows: u16,
     pub cols: u16,
-    /// The terminal said 0x0 (a serial line), or nothing: 80x24 assumed.
+    /// The terminal said a side of 0 (a serial line), or nothing: 80x24
+    /// assumed.
     pub assumed: bool,
 }
 
-/// The window size of fd 0; 0x0 or an error is taken as 80x24.
+/// The window size of fd 0; an error, or a side of 0, is taken as 80x24.
 pub fn size() -> Size {
     match ffi::win_size(0) {
         Ok(ws) if ws.ws_row > 0 && ws.ws_col > 0 => {
@@ -263,6 +264,7 @@ impl Input {
 
     /// Wait up to `timeout_ms` for bytes, and read what is there.
     pub fn read(&mut self, buf: &mut [u8], timeout_ms: i32) -> io::Result<Got> {
+        // autoreviewed: original kept
         match ffi::poll_in(0, timeout_ms) {
             Ok(false) => return Ok(Got::Timeout),
             Ok(true) => {}

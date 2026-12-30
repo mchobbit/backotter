@@ -4,9 +4,10 @@
 //! `root_meta`: the same keys, in the same order, the same values
 //! (`tests/bko_store.rs` compares them on one directory).  Taken from the
 //! live `/` before any snapshot is made (docs/design/bko-backup.md,
-//! "Consistency model").
+//! "Consistency model"); tree/build.rs takes that of each directory it
+//! stages, too.
 //!
-//! Read-only: an lstat, the extended attributes, two ioctls on a
+//! Read-only: an lstat, the extended attributes, two ioctls, each on a
 //! read-only descriptor; nothing moves the directory's atime.
 
 use bko_holt::json::Value;
@@ -19,10 +20,9 @@ pub const SCHEMA: u64 = bko_holt::load::rootmeta::SCHEMA;
 /// (bko-store's rule): 1 to 255 printable ASCII characters, a namespace's
 /// dot in it, not first.
 pub fn name_ok(n: &str) -> bool {
-    (1..=255).contains(&n.len())
-        && n.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        && !n.starts_with('.')
-        && n.contains('.')
+    n.len() <= 255
+        && n.bytes().all(|b| matches!(b, b' '..=b'~'))
+        && n.find('.').is_some_and(|dot| dot > 0)
 }
 
 /// Directory PATH's own metadata as the layout's `snapshot_root` carries
@@ -34,49 +34,29 @@ pub fn name_ok(n: &str) -> bool {
 ///
 /// # Errors
 ///
-/// PATH isn't a directory, an attribute's name can't be carried, or a
-/// read failed.
+/// PATH isn't a directory, an attribute's name or a time can't be carried,
+/// or a read failed.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub fn root_meta(path: &Path) -> Result<Value, String> {
+    // autorewritten
     use bko_holt::json::Obj;
     use bko_holt::load::rootmeta::{INODE_FLAGS, Real, Sys as _};
     use std::os::unix::fs::MetadataExt;
+
     let p = path.display();
-    let m = std::fs::symlink_metadata(path).map_err(|e| format!("{p}: {e}"))?;
+    let m = path.symlink_metadata().map_err(|e| format!("{p}: {e}"))?;
     if !m.is_dir() {
         return Err(format!("{p} isn't a directory"));
     }
-    let names = match Real.xattr_names(path) {
-        Ok(n) => n,
-        // EOPNOTSUPP: a file system that keeps none.
-        Err(e) if e.raw_os_error() == Some(95) => Vec::new(),
-        Err(e) => return Err(format!("{p}: its extended attributes can't be listed: {e}")),
-    };
-    let mut xattrs = Vec::new();
-    for n in names {
-        if !name_ok(&n) {
-            return Err(format!(
-                "{p}'s extended attribute {n:?} has a name system.json can't carry"
-            ));
-        }
-        let v =
-            sys::lgetxattr(path, &n).map_err(|e| format!("{p}: extended attribute {n}: {e}"))?;
-        xattrs.push(
-            Obj::new()
-                .set("name", n.as_str())
-                .set("hex", hex(&v))
-                .build(),
-        );
-    }
+    let xattrs = xattrs(path)?;
     let flags = Real
         .flags(path)
         .map_err(|e| format!("{p}: its inode flags can't be read: {e}"))?;
     let projid = Real
         .projid(path)
         .map_err(|e| format!("{p}: its project ID can't be read: {e}"))?;
-    let ns = |what: &str, s: i64, n: i64| {
+    let ns = |what, s, n| {
         time_ns(s, n)
-            .map(Value::Int)
             .ok_or_else(|| format!("{p}: its {what} is outside what snapshot_root can carry"))
     };
     Ok(Obj::new()
@@ -87,10 +67,39 @@ pub fn root_meta(path: &Path) -> Result<Value, String> {
         .set("atime_ns", ns("atime", m.atime(), m.atime_nsec())?)
         .set("mtime_ns", ns("mtime", m.mtime(), m.mtime_nsec())?)
         .set("ctime_ns", ns("ctime", m.ctime(), m.ctime_nsec())?)
-        .set("xattrs", Value::Arr(xattrs))
+        .set("xattrs", xattrs)
         .set("flags", flags.map(|f| f & INODE_FLAGS))
         .set("projid", projid)
         .build())
+}
+
+/// `root_meta`'s `xattrs`: every extended attribute of PATH, its value read
+/// as soon as its name is found good.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn xattrs(path: &Path) -> Result<Vec<Value>, String> {
+    // autorewritten
+    use bko_holt::json::Obj;
+    use bko_holt::load::rootmeta::{Real, Sys as _};
+    const EOPNOTSUPP: i32 = 95;
+
+    let p = path.display();
+    let names = match Real.xattr_names(path) {
+        Ok(names) => names,
+        // A file system that keeps none.
+        Err(e) if e.raw_os_error() == Some(EOPNOTSUPP) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{p}: its extended attributes can't be listed: {e}")),
+    };
+    let carried = |n: String| {
+        if !name_ok(&n) {
+            return Err(format!(
+                "{p}'s extended attribute {n:?} has a name system.json can't carry"
+            ));
+        }
+        let value =
+            sys::lgetxattr(path, &n).map_err(|e| format!("{p}: extended attribute {n}: {e}"))?;
+        Ok(Obj::new().set("name", n).set("hex", hex(&value)).build())
+    };
+    names.into_iter().map(carried).collect()
 }
 
 /// A time as nanoseconds since the epoch, or None past what an i64 holds

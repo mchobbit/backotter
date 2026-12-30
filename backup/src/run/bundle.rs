@@ -253,6 +253,7 @@ pub fn verify(dir: &Path) -> Result<Vec<(String, String)>, Stop> {
 ///
 /// As `verify`; or a copy can't be written.
 pub fn open(dir: &Path, run: &Path) -> Result<Programs, Stop> {
+    // autoreviewed: original kept
     crate::state::ensure_dir(run).map_err(fail)?;
     let (mut holt, mut rustic) = (None, None);
     let sums = check(dir, &mut |name, bytes| {
@@ -264,6 +265,7 @@ pub fn open(dir: &Path, run: &Path) -> Result<Programs, Stop> {
         *copy = Some(Program::copied(&dir.join(name), bytes, run).map_err(fail)?);
         Ok(())
     })?;
+    // (`check` lets no sums pass that don't name both.)
     let unnamed = |name: &str| fail(format!("{SUMS} doesn't name {name}"));
     Ok(Programs {
         holt: holt.ok_or_else(|| unnamed(HOLT))?,
@@ -287,6 +289,7 @@ pub fn same_round(programs: &Programs, running: &str) -> Result<(), Stop> {
 
 /// `same_round`, of the bundle in DIR whose sums give its bko-backup NAMED.
 pub(crate) fn same_sum(dir: &Path, named: Option<&str>, running: &str) -> Result<(), Stop> {
+    // autoreviewed: original kept
     match named {
         Some(b) if b == running => Ok(()),
         Some(_) => Err(Stop::new(

@@ -162,7 +162,7 @@ enum Why {
     Locked,
     /// `zfs` failed, or gave no answer in the time that any command has.
     Failed,
-    /// LIMIT was over.
+    /// `ask`'s LIMIT was over.
     Late,
 }
 
@@ -182,153 +182,174 @@ enum Said {
     /// loaded and for an I/O error, so its words tell (0.6.5 to 2.4, tried on 2.3 and 2.4).
     Unknown,
     Failed,
-    /// LIMIT was over before it, or while it ran.
+    /// The limit was over before the question, or while it ran.
     Late,
     /// A test's runner that hasn't been told.
     Untold,
 }
+
+impl Said {
+    /// The answer, "" where there is none; and why there is none, unless that is as good
+    /// as an answer: a ZFS that doesn't know a thing has none of it set.
+    fn or_why(self) -> (String, Option<Why>) {
+        match self {
+            Self::This(out) => (out, None),
+            Self::Failed => (String::new(), Some(Why::Failed)),
+            Self::Late => (String::new(), Some(Why::Late)),
+            Self::Unknown | Self::Untold => (String::new(), None),
+        }
+    }
+}
+
+/// `zfs`, for questions that may take LIMIT between them, from BEGAN on.
+struct Zfs<'a> {
+    sys: &'a Sys,
+    began: Instant,
+    limit: Duration,
+}
+
+impl Zfs<'_> {
+    /// What `zfs` says to QUESTION, words with a space between them, and then MORE, each an
+    /// argument as it is, in what is left of the limit.  Once that is over nothing is run:
+    /// each question after a `Late` one is `Late` too.
+    fn says(&self, question: &str, more: &[&str]) -> Said {
+        // autorewritten
+        let left = self.limit.saturating_sub(self.began.elapsed());
+        if left.is_zero() {
+            return Said::Late;
+        }
+        let args: Vec<&str> = question.split(' ').chain(more.iter().copied()).collect();
+        match self.sys.run_code_within("zfs", &args, left) {
+            Ok((out, _, 0)) => Said::This(out),
+            Ok((_, _, 2)) => Said::Unknown,
+            Ok((_, err, _)) if err.contains("invalid type '") => Said::Unknown,
+            Err(false) => Said::Untold,
+            Err(true) if self.began.elapsed() >= self.limit => Said::Late,
+            Ok(_) | Err(true) => Said::Failed,
+        }
+    }
+}
+
+/// ZFS 2.4's quotas for whoever has none of their own.
+const DEFAULTS: &str = "defaultuserquota,defaultgroupquota,defaultprojectquota,\
+                        defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
 
 /// Gives each file system in LIST (`zfs_section`'s `tools.datasets`) its `quotas`,
 /// `default_quotas` and `allow`, where it has any, and one that isn't mounted its
 /// `objects`: how many files and directories it holds, its own top directory and one of
 /// ZFS's own among them.  No command runs past LIMIT, which is for all of them.
 fn ask(sys: &Sys, list: &mut [Value], limit: Duration) -> Unsaid {
+    // autorewritten
     let began = Instant::now();
-    let zfs = |args: &[&str]| {
-        let left = limit.saturating_sub(began.elapsed());
-        if left.is_zero() {
-            return Said::Late;
-        }
-        match sys.run_code_within("zfs", args, left) {
-            Ok((out, _, 0)) => Said::This(out),
-            Ok((_, _, 2)) => Said::Unknown,
-            Ok((_, err, _)) if err.contains("invalid type '") => Said::Unknown,
-            Err(false) => Said::Untold,
-            Err(true) if began.elapsed() >= limit => Said::Late,
-            _ => Said::Failed,
-        }
+    let zfs = Zfs { sys, began, limit };
+    // First, as one question asks it of all.
+    let get = "get -H -p -t filesystem -o name,property,value";
+    let (defaults, no_defaults) = zfs.says(get, &[DEFAULTS]).or_why();
+
+    let name = |d: &Value| d.get_str("name").unwrap_or_default().to_string();
+    let names: Vec<String> = list.iter().map(name).collect();
+    let is_in = |name: &str, top: &str| {
+        name.strip_prefix(top)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    let names: Vec<String> = list.iter().map(|d| d.get_str("name").unwrap_or_default().to_string()).collect();
-    let fs: Vec<bool> = list.iter().map(|d| d.get_str("type") == Some("filesystem")).collect();
-    let (mut quotas_of, mut allow_of) = (vec![None; names.len()], vec![None; names.len()]);
-    let mut of: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    // ZFS 2.4's quotas for whoever has none of their own.  First, as one question asks
-    // it of all.
-    const DEFAULTS: &str = "defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
-    let defaults = match zfs(&["get", "-H", "-p", "-t", "filesystem", "-o", "name,property,value", DEFAULTS]) {
-        Said::This(out) => out,
-        Said::Failed | Said::Late => {
-            quotas_of.fill(Some(Why::Failed));
-            String::new()
-        }
-        Said::Unknown | Said::Untold => String::new(),
-    };
+    let mut unsaid = Unsaid::default();
+    let mut allowed = BTreeMap::new();
     // `zfs allow` prints the datasets above with one, so those with none below say it of
-    // all; and where one of these doesn't, those above it aren't known either, unless
-    // another says it.
-    let below = |n: &str, top: &str| n.strip_prefix(top).is_some_and(|r| r.is_empty() || r.starts_with('/'));
-    let last: Vec<bool> = names.iter().map(|t| names.iter().filter(|n| below(n, t)).count() == 1).collect();
-    let mut allowed = vec![None; names.len()];
-    // The first dataset that LIMIT leaves out: of the quotas, and of the permissions.
-    let mut late = None;
-    for (at, d) in list.iter_mut().enumerate() {
-        let name = &names[at];
-        if last[at] {
-            allowed[at] = match zfs(&["allow", name]) {
-                Said::This(out) => {
-                    of.extend(rules(&out));
-                    None
-                }
-                Said::Late => {
-                    late = Some((at, at));
-                    break;
-                }
-                Said::Failed => Some(Why::Failed),
-                Said::Unknown | Said::Untold => None,
-            };
+    // all.  These, each with why it said nothing.
+    let mut asked: Vec<(&str, Option<Why>)> = Vec::new();
+    for (d, name) in list.iter_mut().zip(&names) {
+        if names.iter().filter(|n| is_in(n, name)).count() == 1 {
+            let (out, why) = zfs.says("allow", &[name]).or_why();
+            allowed.extend(rules(&out));
+            asked.push((name, why));
         }
-        if !fs[at] {
-            continue;
-        }
-        const FIELDS: &str = "type,name,quota,objquota,objused";
-        let user = |fields: &str| zfs(&["userspace", "-H", "-p", "-n", "-t", "all", "-o", fields, name]);
-        let mut said = user(FIELDS);
-        // (Only then: after a failure that has gone, the answer would lack the quotas on
-        // the number of files, and nothing would say so.)
-        if matches!(said, Said::Unknown) {
-            said = user("type,name,quota");
-        }
-        let out = match said {
-            Said::This(out) => out,
-            Said::Late => {
-                late = Some((at, at + 1));
-                break;
-            }
-            _ if d.get_str("keystatus") == Some("unavailable") => {
-                quotas_of[at] = Some(Why::Locked);
-                continue;
-            }
-            Said::Failed | Said::Unknown => {
-                quotas_of[at] = Some(Why::Failed);
-                continue;
-            }
-            Said::Untold => continue,
-        };
-        let (mut quotas, objects) = space(&out);
-        // (ZFS before 0.8 has no projects.)
-        match zfs(&["projectspace", "-H", "-p", "-o", FIELDS, name]) {
-            Said::This(out) => quotas.extend(space(&out).0),
-            Said::Late => late = Some((at, at + 1)),
-            Said::Failed => quotas_of[at] = Some(Why::Failed),
-            Said::Unknown | Said::Untold => {}
-        }
-        let idle = d.get_str("mounted") == Some("no");
-        if let Value::Obj(d) = d {
-            if !quotas.is_empty() {
-                d.push(("quotas".into(), quotas.into()));
-            }
-            if let Some(n) = objects.filter(|_| idle) {
-                d.push(("objects".into(), n.into()));
-            }
-        }
-        if late.is_some() {
-            break;
+        if d.get_str("type") == Some("filesystem") {
+            let why = add_quotas(&zfs, d, name).or(no_defaults);
+            unsaid.quotas.extend(why.map(|why| (name.clone(), why)));
         }
     }
-    if let Some((quotas, allow)) = late {
-        quotas_of[quotas..].fill(Some(Why::Late));
-        allowed[allow..].fill(Some(Why::Late));
-    }
-    for (why, top) in allow_of.iter_mut().zip(&names) {
-        let all = || names.iter().zip(&last).zip(&allowed).filter(|((n, last), _)| **last && below(n, top)).map(|(_, why)| *why);
-        if all().all(|why| why.is_some()) {
-            *why = all().flatten().last();
-        }
-    }
-    for l in defaults.lines() {
-        let f: Vec<&str> = l.split('\t').collect();
-        let [name, prop, value] = f[..] else { continue };
-        let Some(n) = value.parse::<u64>().ok().filter(|n| *n > 0) else { continue };
-        let d = list.iter_mut().find(|d| d.get_str("name") == Some(name));
-        if let Some(Value::Obj(d)) = d {
-            let one = Obj::new().set("property", prop).set("value", n).build();
-            match d.iter_mut().find(|(k, _)| k == "default_quotas") {
-                Some((_, Value::Arr(a))) => a.push(one),
-                _ => d.push(("default_quotas".into(), vec![one].into())),
-            }
-        }
-    }
-    for d in list {
-        let rules = d.get_str("name").and_then(|n| of.remove(n));
-        if let (Some(rules), Value::Obj(d)) = (rules, d) {
-            d.push(("allow".into(), rules.into()));
-        }
-    }
-    let only = |why: Vec<Option<Why>>, of: &dyn Fn(usize) -> bool| {
-        let all = names.iter().cloned().zip(why).enumerate();
-        all.filter(|(i, _)| of(*i)).filter_map(|(_, (n, why))| Some((n, why?))).collect()
+    // Where one of these said nothing, those above it aren't known either, unless another
+    // said it.
+    let no_rules = |top: &String| {
+        let below = asked.iter().filter(|(name, _)| is_in(name, top));
+        let whys: Option<Vec<Why>> = below.map(|(_, why)| *why).collect();
+        // (None as soon as one of them did say it.)
+        Some((top.clone(), *whys?.last()?))
     };
-    Unsaid { quotas: only(quotas_of, &|i| fs[i]), allow: only(allow_of, &|_| true) }
+    unsaid.allow = names.iter().filter_map(no_rules).collect();
+
+    add_defaults(list, &defaults);
+    for (d, name) in list.iter_mut().zip(&names) {
+        if let Some(rules) = allowed.remove(name) {
+            append(d, "allow", rules);
+        }
+    }
+    unsaid
+}
+
+/// Gives the file system D, whose name is NAME, its `quotas` and `objects` as `ask` says.
+/// Returns why ZFS didn't say all its quotas, if it didn't.
+fn add_quotas(zfs: &Zfs<'_>, d: &mut Value, name: &str) -> Option<Why> {
+    // autorewritten
+    const FIELDS: &str = "type,name,quota,objquota,objused";
+    let users = |fields: &str| zfs.says("userspace -H -p -n -t all -o", &[fields, name]);
+    let mut said = users(FIELDS);
+    // (Only then: after a failure that has gone, the answer would lack the quotas on
+    // the number of files, and nothing would say so.)
+    if matches!(said, Said::Unknown) {
+        said = users("type,name,quota");
+    }
+    let out = match said {
+        Said::This(out) => out,
+        Said::Late => return Some(Why::Late),
+        _ if d.get_str("keystatus") == Some("unavailable") => return Some(Why::Locked),
+        Said::Failed | Said::Unknown => return Some(Why::Failed),
+        Said::Untold => return None,
+    };
+    let (mut quotas, objects) = space(&out);
+    // (ZFS before 0.8 has no projects.)
+    let projects = zfs.says("projectspace -H -p -o", &[FIELDS, name]);
+    let (out, why) = projects.or_why();
+    quotas.extend(space(&out).0);
+    if !quotas.is_empty() {
+        append(d, "quotas", quotas);
+    }
+    if let (Some("no"), Some(n)) = (d.get_str("mounted"), objects) {
+        append(d, "objects", n);
+    }
+    why
+}
+
+/// Gives the datasets in LIST the `default_quotas` that OUT, `zfs get`'s answer on
+/// `DEFAULTS`, has for them.
+fn add_defaults(list: &mut [Value], out: &str) {
+    // autorewritten
+    for line in out.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [name, property, value] = fields[..] else {
+            continue;
+        };
+        let Some(value) = quota(value) else {
+            continue;
+        };
+        let Some(d) = list.iter_mut().find(|d| d.get_str("name") == Some(name)) else {
+            continue;
+        };
+        let one = Obj::new().set("property", property).set("value", value);
+        if let Some(Value::Arr(all)) = d.get_mut("default_quotas") {
+            all.push(one.build());
+        } else {
+            append(d, "default_quotas", vec![one]);
+        }
+    }
+}
+
+/// Adds KEY at the end of the object D.  Not `Value::put`: a KEY that D came with stays
+/// as it is, and stays the one that is found.
+fn append(d: &mut Value, key: &str, v: impl Into<Value>) {
+    if let Value::Obj(d) = d {
+        d.push((key.to_string(), v.into()));
+    }
 }
 
 /// At most `NAMED` of ALL, for a warning.

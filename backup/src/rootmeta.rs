@@ -108,8 +108,8 @@ fn xattrs(path: &Path) -> Result<Vec<Value>, String> {
     not(all(target_os = "linux", target_pointer_width = "64")),
     allow(dead_code)
 )]
-fn time_ns(s: i64, n: i64) -> Option<i64> {
-    s.checked_mul(1_000_000_000)?.checked_add(n)
+fn time_ns(sec: i64, nsec: i64) -> Option<i64> {
+    sec.checked_mul(1_000_000_000)?.checked_add(nsec)
 }
 
 /// Off 64-bit Linux there is no live root to read.
@@ -125,66 +125,72 @@ pub fn root_meta(path: &Path) -> Result<Value, String> {
     ))
 }
 
+/// B in hex, two lowercase digits a byte.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn hex(b: &[u8]) -> String {
-    use std::fmt::Write as _;
+    let digit = |d: u8| char::from(b"0123456789abcdef"[usize::from(d)]);
     b.iter()
-        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
-            let _ = write!(s, "{x:02x}");
-            s
-        })
+        .flat_map(|x| [digit(x >> 4), digit(x & 0xf)])
+        .collect()
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod sys {
-    use std::ffi::{CString, c_char, c_void};
+    use std::ffi::{CStr, CString, c_char, c_void};
     use std::io::Error;
+    use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    // SAFETY: lgetxattr(2) has this signature in every Linux libc (glibc,
-    // musl).
-    unsafe extern "C" {
-        #[link_name = "lgetxattr"]
-        fn lgetxattr_2(
-            path: *const c_char,
-            name: *const c_char,
-            value: *mut c_void,
-            size: usize,
-        ) -> isize;
-    }
+    const ERANGE: i32 = 34;
 
     /// Extended attribute NAME of PATH, not followed.
     pub(super) fn lgetxattr(path: &Path, name: &str) -> Result<Vec<u8>, Error> {
-        use std::os::unix::ffi::OsStrExt;
-        let p = CString::new(path.as_os_str().as_bytes()).map_err(Error::other)?;
-        let n = CString::new(name).map_err(Error::other)?;
+        // autorewritten
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(Error::other)?;
+        let name = CString::new(name).map_err(Error::other)?;
         loop {
-            // SAFETY: p and n are NUL-terminated and live for the call; a
-            // null value with size 0 asks the size.
-            let size = unsafe { lgetxattr_2(p.as_ptr(), n.as_ptr(), std::ptr::null_mut(), 0) };
-            let Ok(size) = usize::try_from(size) else {
-                return Err(Error::last_os_error());
-            };
+            let size = read(&path, &name, &mut [])?;
             if size == 0 {
                 return Ok(Vec::new());
             }
-            let mut buf = vec![0u8; size];
-            // SAFETY: buf is writable for its length, which is passed; p
-            // and n as above.
-            let got =
-                unsafe { lgetxattr_2(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-            match usize::try_from(got) {
-                // More than the buffer: a size answer, not a value; ask again.
-                Ok(g) if g > buf.len() => {}
-                Ok(g) => {
-                    buf.truncate(g);
-                    return Ok(buf);
+            let mut value = vec![0; size];
+            match read(&path, &name, &mut value) {
+                Ok(len) if len <= size => {
+                    value.truncate(len);
+                    return Ok(value);
                 }
-                // ERANGE: it grew in between; ask again.
-                Err(_) if Error::last_os_error().raw_os_error() == Some(34) => {}
-                Err(_) => return Err(Error::last_os_error()),
+                // More than the buffer: a size answer, not a value; ask again.
+                Ok(_) => {}
+                // It grew in between; ask again.
+                Err(e) if e.raw_os_error() == Some(ERANGE) => {}
+                Err(e) => return Err(e),
             }
         }
+    }
+
+    /// One lgetxattr(2): the value is put in BUF, and its length returned;
+    /// an empty BUF only asks the length.
+    fn read(path: &CStr, name: &CStr, buf: &mut [u8]) -> Result<usize, Error> {
+        // autorewritten
+        // SAFETY: lgetxattr(2) has this signature in every Linux libc
+        // (glibc, musl).
+        unsafe extern "C" {
+            fn lgetxattr(
+                path: *const c_char,
+                name: *const c_char,
+                value: *mut c_void,
+                size: usize,
+            ) -> isize;
+        }
+        let value = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        // SAFETY: path and name are NUL-terminated and live for the call;
+        // value is writable for buf's length, or null with size 0.
+        let len = unsafe { lgetxattr(path.as_ptr(), name.as_ptr(), value, buf.len()) };
+        usize::try_from(len).map_err(|_| Error::last_os_error())
     }
 }
 

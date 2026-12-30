@@ -156,14 +156,15 @@ impl Builder<'_> {
         )
     }
 
-    /// The mount stage's mounts of the ESPs under `TREE_ESP_DIR`.
+    /// The mount stage's mounts of the ESPs under `TREE_ESP_DIR`, each with
+    /// its path; a note for one whose disk isn't restored.
     pub(crate) fn tree_esp_mounts(&mut self) -> Vec<(String, Cmd)> {
+        // autorewritten
         if self.fam.is_some() {
             return Vec::new();
         }
-        let t = self.opts.target.clone();
         let mut out = Vec::new();
-        for (path, dev, opts) in self.tree_esp_sources() {
+        for (path, dev, options) in self.tree_esp_sources() {
             if self.unmade.contains(&dev) {
                 continue;
             }
@@ -175,80 +176,68 @@ impl Builder<'_> {
             };
             // The options the backup read it with (D11's), less `ro`: the
             // names it writes are the ones it read.
-            let o = mount_options(&opts);
-            out.push((
-                path.clone(),
-                Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &format!("{t}{path}")])
-                    .why(format!(
-                        "{dev}: an ESP the installed system never mounts (a RAID's copy, proxmox-boot-tool's), filled from the backup's {path}; unmounted again before the boot stage"
-                    )),
+            let options = mount_options(&options);
+            let at = format!("{}{path}", self.opts.target);
+            let mount = Cmd::new(&["mount", "-t", "vfat", "-o", &options, &to, &at]).why(format!(
+                "{dev}: an ESP the installed system never mounts (a RAID's copy, proxmox-boot-tool's), filled from the backup's {path}; unmounted again before the boot stage"
             ));
+            out.push((path, mount));
         }
         out
     }
 
     /// The mount stage's mount of an ESP no fstab line mounts at /efi or
     /// /boot (gpt-auto's), when a dump made in an opened source marks it
-    /// `gpt_auto` and the backup has its files there.  HAVE: the mount
-    /// points the stage has already.
+    /// `gpt_auto` and the backup has its files there: of several at one
+    /// place, the first that can be mounted.  HAVE: the mount points the
+    /// stage has already.
     pub(crate) fn gpt_auto_esp_mounts(&mut self, have: &[String]) -> Vec<(String, Cmd)> {
+        // autorewritten
         if self.fam.is_some() {
             return Vec::new();
         }
-        let t = self.opts.target.clone();
-        let fstab_files: Vec<String> = self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .filter_map(|e| s(e, "file"))
-            .map(|f| f.trim_end_matches('/').to_string())
-            .collect();
-        let sources = self.layout.arr(&["storage", "backup_sources"]).to_vec();
-        let esps = self.layout.arr(&["boot", "esps"]).to_vec();
+        let in_fstab = |at: &str| {
+            let lines = self.layout.arr(&["storage", "fstab"]).iter();
+            lines
+                .filter_map(|l| l.get_str("file"))
+                .any(|f| f.trim_end_matches('/') == at)
+        };
+        let backed_up = |dev: &str, at: &str| {
+            let sources = self.layout.arr(&["storage", "backup_sources"]);
+            sources
+                .iter()
+                .any(|b| b.get_str("path") == Some(at) && b.get_str("device") == Some(dev))
+        };
         let mut out: Vec<(String, Cmd)> = Vec::new();
-        for e in &esps {
-            let (Some(at), Some(dev)) = (s(e, "mounted_at"), s(e, "device")) else {
+        for esp in self.layout.arr(&["boot", "esps"]) {
+            let (Some(at), Some(dev)) = (esp.get_str("mounted_at"), esp.get_str("device")) else {
                 continue;
             };
-            if e.get("gpt_auto").and_then(Value::as_bool) != Some(true)
-                || !matches!(at.as_str(), "/efi" | "/boot")
-                || have.contains(&at)
-                || out.iter().any(|(p, _)| *p == at)
-                || fstab_files.contains(&at)
-                || !sources.iter().any(|b| {
-                    s(b, "path").as_deref() == Some(at.as_str())
-                        && s(b, "device").as_deref() == Some(dev.as_str())
-                })
-                || self.unmade.contains(&dev)
+            if esp.get_bool("gpt_auto") != Some(true)
+                || !matches!(at, "/efi" | "/boot")
+                || have.iter().any(|p| p == at)
+                || out.iter().any(|(p, _)| p == at)
+                || in_fstab(at)
+                || !backed_up(dev, at)
+                || self.unmade.contains(dev)
             {
                 continue;
             }
-            let Some(to) = self.names.dev(&dev) else {
+            let Some(to) = self.names.dev(dev) else {
                 continue;
             };
             self.notes.push(format!(
                 "the ESP {dev} is mounted at {at} for the restore, though fstab has no line for it (systemd's gpt-auto mounts it there)"
             ));
-            // The options the source had it mounted with, less `ro`.
-            let o = self
-                .layout
-                .arr(&["storage", "mounts"])
-                .iter()
-                .find(|m| s(m, "target").as_deref() == Some(at.as_str()))
-                .map_or_else(
-                    || "defaults".into(),
-                    |m| {
-                        mount_options(&format!(
-                            "{},{}",
-                            s(m, "options").unwrap_or_default(),
-                            s(m, "super_options").unwrap_or_default()
-                        ))
-                    },
-                );
-            out.push((
-                at.clone(),
-                Cmd::new(&["mount", "-t", "vfat", "-o", &o, &to, &format!("{t}{at}")]),
-            ));
+            // The options the source had it mounted with, less `ro`; the
+            // defaults where the dump doesn't list the mount.
+            let mounts = self.layout.arr(&["storage", "mounts"]);
+            let mounted = mounts.iter().find(|m| m.get_str("target") == Some(at));
+            let had = |k: &str| mounted.and_then(|m| m.get_str(k)).unwrap_or_default();
+            let options = mount_options(&format!("{},{}", had("options"), had("super_options")));
+            let dir = format!("{}{at}", self.opts.target);
+            let mount = Cmd::new(&["mount", "-t", "vfat", "-o", &options, &to, &dir]);
+            out.push((at.to_string(), mount));
         }
         out
     }

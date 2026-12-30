@@ -227,6 +227,9 @@ pub fn main(args: &[String]) -> u8 {
 mod tests {
     use super::*;
 
+    const BE: &str = "rpool/ROOT/oi-2026:11:14";
+    const AT: &str = "/be/oi-2026:11:14";
+
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(ToString::to_string).collect()
     }
@@ -239,100 +242,199 @@ mod tests {
         }
     }
 
-    const BE: &str = "rpool/ROOT/openindiana-2026:11:14";
-    const AT: &str = "/var/run/bko-be/openindiana-2026:11:14";
-
     #[test]
     fn arguments() {
-        assert_eq!(parse_args(&args(&["-r", BE, AT])), Ok(req(true, BE, AT)));
-        assert_eq!(
-            parse_args(&args(&[BE, &format!("{AT}/")])),
-            Ok(req(false, BE, AT))
-        );
-        for bad in [
+        for (a, want) in [
+            (&["-r", BE, AT][..], req(true, BE, AT)),
+            (&[BE, AT], req(false, BE, AT)),
+            (&[BE, "/var/run/"], req(false, BE, "/var/run")),
+            (&["-r", "rpool", "/a//"], req(true, "rpool", "/a")),
+            // Names all the same.
+            (
+                &["a-/b", "/.a/..b/c./@"],
+                req(false, "a-/b", "/.a/..b/c./@"),
+            ),
+            (&["-r", "a b", "/a b/..."], req(true, "a b", "/a b/...")),
+        ] {
+            assert_eq!(parse_args(&args(a)), Ok(want), "{a:?}");
+        }
+
+        let refused = |a: &[&str], want: &str| {
+            assert_eq!(parse_args(&args(a)), Err(want.to_string()), "{a:?}");
+        };
+        // Their number is looked at first.
+        let usage = "usage: bko-holt zfs-mount [-r] DATASET DIR";
+        assert_eq!(USAGE, usage);
+        for a in [
             &[][..],
             &["-r"],
             &["--help"],
             &[BE],
             &["-r", BE],
             &["-r", BE, AT, "x"],
+            &["-r", "-r", BE, AT],
             &["-x", BE, AT],
             &[BE, "-r", AT],
-            &["", AT],
-            &["-r", "-r", AT],
-            &["/rpool", AT],
-            &["rpool/ROOT/be@snap", AT],
-            &[BE, "/"],
-            &[BE, ""],
-            &[BE, "var/run"],
-            &[BE, "/var/../run"],
-            &[BE, "/var//run"],
-            &["rpool\0/x", AT],
-            &[BE, "/var/run\0"],
+            &[BE, AT, "-r"],
+            &["-r", "\0"],
+            &["", "", "\0"],
         ] {
-            let e = parse_args(&args(bad)).unwrap_err();
-            assert!(e.ends_with(USAGE), "{bad:?}: {e}");
+            refused(a, usage);
+        }
+        // Then a NUL, in either.
+        for [dataset, dir] in [["a\0/x", AT], [BE, "/a\0"], ["@\0", ""], ["", "\0"]] {
+            let want = format!("a NUL in an argument\n{usage}");
+            refused(&[dataset, dir], &want);
+            refused(&["-r", dataset, dir], &want);
+        }
+        // Then the dataset.
+        for dataset in ["", "-x", "/rpool", "rpool/ROOT/be@snap", "a\"@"] {
+            let want = format!("{dataset:?} isn't a dataset's name\n{usage}");
+            refused(&["-r", dataset, AT], &want);
+            refused(&[dataset, "/"], &want);
+        }
+        let twice = format!("\"-r\" isn't a dataset's name\n{usage}");
+        refused(&["-r", "-r", AT], &twice);
+        // Then the directory, shown as it was given.
+        for dir in [
+            "/", "//", "", "a/b", " /a", "/a/../b", "/a/./b/", "/a//b", "//a", "/a/..", "/..",
+            "/.\t/./",
+        ] {
+            let want = format!(
+                "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{usage}"
+            );
+            refused(&[BE, dir], &want);
         }
     }
 
-    /// /etc/mnttab of a machine booted from openindiana-1, with a BE
-    /// mounted for a backup, one by beadm and one read-write.
-    fn mnttab() -> String {
-        format!(
-            "rpool/ROOT/openindiana-1\t/\tzfs\tdev=4010002\t0\n\
-             swap\t/var/run\ttmpfs\txattr,dev=8900003\t0\n\
-             {BE}\t{AT}\tzfs\tro,nodevices,nosetuid,nonbmand,noexec,xattr,atime,dev=4010009\t0\n\
-             rpool/ROOT/old\t/mnt/old\tzfs\trw,devices,setuid,dev=401000a\t0\n\
-             rpool/ROOT/rw\t/var/run/bko-be/rw\tzfs\trw,devices,setuid,dev=401000b\t0\n"
-        )
-    }
+    /// /etc/mnttab of a machine booted from openindiana-1, with a BE mounted
+    /// for a backup, one by beadm and one read-write; then a mount on top of
+    /// another, a dataset mounted twice, and options and a type that are
+    /// nearly those looked for.
+    const MNTTAB: &str = "\
+rpool/ROOT/openindiana-1\t/\tzfs\tdev=4010002\t0
+swap\t/var/run\ttmpfs\txattr,dev=8900003\t0
+rpool/ROOT/oi-2026:11:14\t/be/oi-2026:11:14\tzfs\tro,nodevices,nosetuid,noexec,xattr,dev=4010009\t0
+rpool/ROOT/old\t/mnt/old\tzfs\trw,devices,setuid,dev=401000a\t0
+rpool/ROOT/rw\t/be/rw\tzfs\trw,devices,setuid,dev=401000b\t0
+tank/under\t/top\tzfs\trw\t0
+tank/over\t/top\tzfs\txattr,ro\t0
+tank/twice\t/t1\tzfs\trw\t0
+tank/twice\t/t2\tzfs\tro\t0
+tank/near\t/near\tzfs\trox,xrw,xro,rwx,ro=x,rw=x\t0
+tank/lofs\t/lofs\tlofs\trw\t0
+";
 
     #[test]
     fn what_mnttab_says() {
-        let t = mnttab();
-        let at = |r: &Request| already_mounted(&t, r);
-        assert_eq!(
-            at(&req(true, "rpool/ROOT/new", "/var/run/bko-be/new")),
-            Ok(false)
-        );
-        // A second run.
-        assert_eq!(at(&req(true, BE, AT)), Ok(true));
-        let rw = req(false, "rpool/ROOT/rw", "/var/run/bko-be/rw");
-        assert_eq!(at(&rw), Ok(true));
-        for (r, want) in [
-            (
-                req(true, "rpool/ROOT/rw", "/var/run/bko-be/rw"),
-                "rpool/ROOT/rw is mounted at /var/run/bko-be/rw already, but rw: umount it first"
-                    .to_string(),
-            ),
-            (
-                req(false, BE, AT),
-                format!("{BE} is mounted at {AT} already, but ro: umount it first"),
-            ),
-            (
-                req(true, "rpool/ROOT/old", "/var/run/bko-be/old"),
-                "rpool/ROOT/old is mounted at /mnt/old already".to_string(),
-            ),
-            (
-                req(true, "rpool/ROOT/new", AT),
-                format!("{BE} (zfs) is mounted at {AT} already"),
-            ),
-            (
-                req(true, "rpool/ROOT/new", "/var/run"),
-                "swap (tmpfs) is mounted at /var/run already".to_string(),
-            ),
+        // The mount asked for, and what comes of it.
+        for row in [
+            "ro rpool/ROOT/new /be/new: to do",
+            "rw rpool/ROOT/new /be: to do",
+            "ro rpool/ROOT /var/run/new: to do",
+            "ro rpool/ROOT/old/var /mnt/old/var: to do",
+            // A second run.
+            "ro rpool/ROOT/oi-2026:11:14 /be/oi-2026:11:14: done",
+            "rw rpool/ROOT/rw /be/rw: done",
+            "ro tank/over /top: done",
+            "rw tank/twice /t1: done",
+            "ro tank/twice /t2: done",
+            // Its options say neither ro nor rw.
+            "ro tank/near /near: done",
+            "rw tank/near /near: done",
+            // The other kind.
+            "ro rpool/ROOT/rw /be/rw: rpool/ROOT/rw is mounted at /be/rw already, but rw: umount it first",
+            "rw rpool/ROOT/oi-2026:11:14 /be/oi-2026:11:14: rpool/ROOT/oi-2026:11:14 is mounted at /be/oi-2026:11:14 already, but ro: umount it first",
+            "rw tank/over /top: tank/over is mounted at /top already, but ro: umount it first",
+            // Elsewhere: the first place is named, and only zfs counts.
+            "ro rpool/ROOT/old /be/old: rpool/ROOT/old is mounted at /mnt/old already",
+            "rw tank/twice /t3: tank/twice is mounted at /t1 already",
+            "ro tank/lofs /new: to do",
+            // Something else at DIR, which goes before the dataset elsewhere.
+            "ro rpool/ROOT/new /be/oi-2026:11:14: rpool/ROOT/oi-2026:11:14 (zfs) is mounted at /be/oi-2026:11:14 already",
+            "ro rpool/ROOT/new /var/run: swap (tmpfs) is mounted at /var/run already",
+            "ro rpool/ROOT/old /var/run: swap (tmpfs) is mounted at /var/run already",
+            "rw tank/under /top: tank/over (zfs) is mounted at /top already",
+            "rw tank/lofs /lofs: tank/lofs (lofs) is mounted at /lofs already",
         ] {
-            assert_eq!(at(&r), Err(want), "{r:?}");
+            let (mount, want) = row.split_once(": ").unwrap();
+            let [kind, dataset, dir] = mount.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{row}");
+            };
+            let r = req(kind == "ro", dataset, dir);
+            let want = match want {
+                "to do" => Ok(false),
+                "done" => Ok(true),
+                why => Err(why.to_string()),
+            };
+            assert_eq!(already_mounted(MNTTAB, &r), want, "{row}");
         }
+        assert_eq!(already_mounted("", &req(true, BE, AT)), Ok(false));
     }
 
     #[test]
     fn flags_and_options() {
         let (ro, rw) = (req(true, BE, AT), req(false, BE, AT));
+        assert_eq!((MS_RDONLY, MS_OPTIONSTR, OPT_LEN), (0x1, 0x100, 1024));
         assert_eq!((flags(&ro), flags(&rw)), (0x101, 0x100));
-        let b = option_buffer(&ro);
-        assert_eq!(b.len(), 1024);
-        assert!(b.starts_with(b"ro,nodevices,nosetuid,noexec\0"));
-        assert!(option_buffer(&rw).iter().all(|&x| x == 0));
+        assert_eq!(RO_OPTIONS, "ro,nodevices,nosetuid,noexec");
+        let mut want = [0; 1024];
+        assert_eq!(option_buffer(&rw), want);
+        want[..28].copy_from_slice(b"ro,nodevices,nosetuid,noexec");
+        assert_eq!(option_buffer(&ro), want);
+    }
+
+    /// Everything `main` prints, and its exit status, where it stops before
+    /// it looks at mnttab: on illumos nothing here gets as far as that.
+    #[test]
+    fn main_prints_and_exits() {
+        // Set for the processes this starts: main's arguments there, a line each.
+        const CHILD: &str = "BKO_HOLT_TEST_ZFS_MOUNT_MAIN";
+        // Printed first: what stands before it is the test harness's.
+        const MARK: &str = "=== zfs-mount main ===\n";
+        // Not there, so that not even a broken `main` could mount it.
+        const RW: &str = "no-such-pool/be\n/no-such-dir/be";
+        if let Ok(args) = std::env::var(CHILD) {
+            let args: Vec<String> = args.lines().map(String::from).collect();
+            print!("{MARK}");
+            eprint!("{MARK}");
+            std::process::exit(main(&args).into());
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let check = |args: &str, no_commit: Option<&str>, want: &str| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &format!("{module}::main_prints_and_exits")])
+                .args(["--nocapture", "--test-threads", "1"])
+                .env(CHILD, args)
+                .env_remove("BKO_HOLT_NO_COMMIT")
+                .envs(no_commit.map(|v| ("BKO_HOLT_NO_COMMIT", v)));
+            let o = child.output().unwrap();
+            let [out, err] = [o.stdout, o.stderr].map(|text| {
+                let text = String::from_utf8(text).unwrap();
+                text.rsplit_once(MARK).expect("no mark").1.to_string()
+            });
+            let why = format!("{args:?} {no_commit:?}");
+            assert_eq!(o.status.code(), Some(2), "{why}: {err}");
+            let want = format!("bko-holt zfs-mount: {want}\n");
+            assert_eq!([out, err], ["", &want], "{why}");
+        };
+
+        let locked = "BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written";
+        // The arguments come before the lock, and the lock before the system.
+        check("", None, USAGE);
+        check("no-such-pool/be", Some("1"), USAGE);
+        let no_dataset = format!("\"@\" isn't a dataset's name\n{USAGE}");
+        check("@\n/no-such-dir/be", Some("1"), &no_dataset);
+        check(RW, Some("1"), locked);
+        if !cfg!(target_os = "illumos") {
+            let elsewhere =
+                "illumos only (elsewhere mount does this: `mount -t zfs -o zfsutil` on Linux)";
+            check(RW, None, elsewhere);
+            check(RW, Some("0"), elsewhere);
+            let ro = format!("-r\n{RW}");
+            check(&ro, None, elsewhere);
+            check(&ro, Some("1"), elsewhere);
+        }
     }
 }

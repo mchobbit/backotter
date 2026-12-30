@@ -1011,18 +1011,7 @@ pub(crate) fn to_xkb(fam: Option<Family>, native: &str) -> Option<(Xkb, Option<S
 
 // ---- the start-up prompt -------------------------------------------------------
 
-/// Whether any string in V, at any depth, passes `f` (its key and value).
-fn any_str(v: &Value, f: &dyn Fn(&str, &str) -> bool) -> bool {
-    match v {
-        Value::Arr(a) => a.iter().any(|x| any_str(x, f)),
-        Value::Obj(o) => o.iter().any(|(k, x)| match x {
-            Value::Str(s) => f(k, s),
-            _ => any_str(x, f),
-        }),
-        _ => false,
-    }
-}
-
+/// A prompt for a passphrase at start-up: `boot_prompt`'s fields.
 struct Prompt {
     where_: &'static str,
     builder: Option<String>,
@@ -1037,24 +1026,22 @@ fn us() -> Option<Xkb> {
 }
 
 /// A value from a configuration file as safe to put in `why`: printable
-/// ASCII and blanks, at most 64 bytes, else `?` (review of RT10l: `why` once took a
-/// whole line raw).
+/// ASCII and blanks, at most 64 bytes, else `?`.
 fn shown(s: &str) -> String {
     let s = s.trim();
-    if !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
-        s.to_string()
-    } else {
-        "?".to_string()
-    }
+    let safe = !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+    if safe { s } else { "?" }.to_string()
 }
 
-/// Names for `why`: at most four, then how many more.
-fn names(v: &[Ask]) -> String {
-    let mut s = v.iter().take(4).map(|n| shown(&n.label)).collect::<Vec<_>>().join(", ");
-    if v.len() > 4 {
-        s.push_str(&format!(" and {} more", v.len() - 4));
+/// The labels of ASKS for `why`: at most four, then how many more.
+fn names(asks: &[Ask]) -> String {
+    const MOST: usize = 4;
+    let labels: Vec<String> = asks.iter().take(MOST).map(|a| shown(&a.label)).collect();
+    let labels = labels.join(", ");
+    match asks.len().saturating_sub(MOST) {
+        0 => labels,
+        more => format!("{labels} and {more} more"),
     }
-    s
 }
 
 /// A block device in the dump's `storage`: its name, what it sits on, its
@@ -1068,120 +1055,145 @@ struct Dev<'a> {
     luks_uuid: Option<&'a str>,
 }
 
-fn push_dev<'a>(out: &mut Vec<Dev<'a>>, d: &'a Value) {
-    let Some(name) = d.get_str("name") else {
-        return;
-    };
-    let crypt = (d.str_at(&["dm", "target"]) == Some("crypt"))
-        .then(|| d.str_at(&["dm", "dm_name"]))
-        .flatten();
-    out.push(Dev {
-        name,
-        slaves: d.arr_at(&["slaves"]).iter().filter_map(Value::as_str).collect(),
-        content: d.get("content").filter(|c| !c.is_null()),
-        crypt,
-        luks_uuid: crypt.and_then(|_| d.str_at(&["dm", "luks_uuid"])),
-    });
+impl<'a> Dev<'a> {
+    /// The device D describes; None for one with no name.
+    fn new(d: &'a Value) -> Option<Self> {
+        // autorewritten
+        let crypt = d
+            .str_at(&["dm", "dm_name"])
+            .filter(|_| d.str_at(&["dm", "target"]) == Some("crypt"));
+        Some(Dev {
+            name: d.get_str("name")?,
+            slaves: d.arr_at(&["slaves"]).iter().filter_map(Value::as_str).collect(),
+            content: d.get("content").filter(|c| !c.is_null()),
+            crypt,
+            luks_uuid: crypt.and_then(|_| d.str_at(&["dm", "luks_uuid"])),
+        })
+    }
+
+    /// Whether its content is of TYPE, with ID under KEY.
+    fn holds(&self, type_: &str, key: &str, id: &str) -> bool {
+        self.content
+            .is_some_and(|c| c.get_str("type") == Some(type_) && c.get_str(key) == Some(id))
+    }
 }
 
+/// The disks, their partitions, and the devices made of them.
 fn devices(storage: &Value) -> Vec<Dev<'_>> {
-    let mut out = Vec::new();
-    for k in ["disks", "dm_devices", "md_arrays", "loop_devices", "other_devices"] {
-        for d in storage.arr_at(&[k]) {
-            push_dev(&mut out, d);
-            for p in d.arr_at(&["partitions"]) {
-                push_dev(&mut out, p);
-            }
+    let mut devs = Vec::new();
+    for list in ["disks", "dm_devices", "md_arrays", "loop_devices", "other_devices"] {
+        for d in storage.arr_at(&[list]) {
+            devs.extend(Dev::new(d));
+            devs.extend(d.arr_at(&["partitions"]).iter().filter_map(Dev::new));
         }
     }
-    out
+    devs
 }
 
-/// The devices under STARTS (themselves included), by their `slaves`.
-fn chain<'a>(devs: &[Dev<'a>], starts: &[&'a str]) -> Vec<&'a str> {
-    let mut seen: Vec<&'a str> = Vec::new();
-    let mut todo: Vec<&'a str> = starts.to_vec();
-    while let Some(n) = todo.pop() {
-        if seen.contains(&n) || seen.len() >= 512 {
-            continue;
-        }
-        seen.push(n);
-        if let Some(d) = devs.iter().find(|d| d.name == n) {
-            todo.extend(d.slaves.iter().copied());
+fn device_named<'d, 'a>(devs: &'d [Dev<'a>], name: &str) -> Option<&'d Dev<'a>> {
+    devs.iter().find(|d| d.name == name)
+}
+
+/// The container open under the dm-crypt name NAME.
+fn container_named<'d, 'a>(devs: &'d [Dev<'a>], name: &str) -> Option<&'d Dev<'a>> {
+    devs.iter().find(|d| d.crypt == Some(name))
+}
+
+/// The open containers among STARTS and what they sit on (their `slaves`,
+/// all the way down), each with its dm-crypt name.
+fn containers_under<'d, 'a>(devs: &'d [Dev<'a>], starts: Vec<&'a str>) -> Vec<(&'a str, &'d Dev<'a>)> {
+    // autorewritten
+    // Far more than a real stack has: a bound on a damaged dump's.
+    const DEVICES_MAX: usize = 512;
+    let mut under: Vec<&str> = Vec::new();
+    let mut todo = starts;
+    while under.len() < DEVICES_MAX
+        && let Some(name) = todo.pop()
+    {
+        if !under.contains(&name) {
+            under.push(name);
+            todo.extend(device_named(devs, name).iter().flat_map(|d| &d.slaves));
         }
     }
-    seen
+    devs.iter()
+        .filter_map(|d| Some((d.crypt?, d)))
+        .filter(|(_, d)| under.contains(&d.name))
+        .collect()
+}
+
+/// What the dump has mounted at TARGET, the last mount over any others.
+fn mount_at<'a>(storage: &'a Value, target: &str) -> Option<&'a Value> {
+    storage
+        .arr_at(&["mounts"])
+        .iter()
+        .rfind(|m| m.get_str("target") == Some(target))
 }
 
 /// What the file system mounted at TARGET sits on: its device, the other
 /// members of a btrfs or bcachefs file system or a ZFS pool; and a ZFS
 /// dataset's name.  None when nothing is mounted there.
 fn mounted<'a>(storage: &'a Value, devs: &[Dev<'a>], target: &str) -> Option<(Vec<&'a str>, Option<&'a str>)> {
-    let m = storage
-        .arr_at(&["mounts"])
-        .iter()
-        .filter(|m| m.get_str("target") == Some(target))
-        .last()?;
-    let member = |d: &Dev<'a>, ty: &str, key: &str, id: &str| {
-        d.content
-            .is_some_and(|c| c.get_str("type") == Some(ty) && c.get_str(key) == Some(id))
-    };
-    if m.get_str("fstype") == Some("zfs") {
-        let ds = m.get_str("source");
-        let pool = ds.and_then(|s| s.split('/').next()).unwrap_or("");
-        let starts = devs
-            .iter()
-            .filter(|d| member(d, "zfs_member", "pool_name", pool))
+    // autorewritten
+    let mount = mount_at(storage, target)?;
+    let members = |type_: &str, key: &str, id: &str| -> Vec<&'a str> {
+        devs.iter()
+            .filter(|d| d.holds(type_, key, id))
             .map(|d| d.name)
-            .collect();
-        return Some((starts, ds));
+            .collect()
+    };
+    if mount.get_str("fstype") == Some("zfs") {
+        let dataset = mount.get_str("source");
+        let pool = dataset.and_then(|d| d.split('/').next()).unwrap_or("");
+        return Some((members("zfs_member", "pool_name", pool), dataset));
     }
-    let mut starts: Vec<&'a str> = m.get_str("device").into_iter().collect();
-    let own = devs.iter().find(|d| Some(d.name) == m.get_str("device"));
-    if let Some(c) = own.and_then(|d| d.content) {
-        if let (Some(ty @ ("btrfs" | "bcachefs")), Some(uuid)) = (c.get_str("type"), c.get_str("uuid")) {
-            starts.extend(devs.iter().filter(|d| member(d, ty, "uuid", uuid)).map(|d| d.name));
-        }
+    let device = mount.get_str("device");
+    let mut starts: Vec<&str> = device.into_iter().collect();
+    if let Some(content) = device.and_then(|name| device_named(devs, name)?.content)
+        && let (Some(type_ @ ("btrfs" | "bcachefs")), Some(uuid)) = (content.get_str("type"), content.get_str("uuid"))
+    {
+        starts.extend(members(type_, "uuid", uuid));
     }
     Some((starts, None))
 }
 
-/// A ZFS dataset's encryption root and that root's `keylocation`, from
-/// the dump's `zfs.tools.datasets`.
-fn zfs_key<'a>(storage: &'a Value, dataset: &str) -> Option<(&'a str, &'a str)> {
-    let ds = storage.arr_at(&["zfs", "tools", "datasets"]);
-    let d = ds.iter().find(|d| d.get_str("name") == Some(dataset))?;
-    let root = d.get_str("encryptionroot")?;
-    let loc = ds
-        .iter()
-        .find(|d| d.get_str("name") == Some(root))?
-        .get_str("keylocation")?;
-    Some((root, loc))
+/// The ZFS datasets the dump's tools listed.
+fn datasets(storage: &Value) -> &[Value] {
+    storage.arr_at(&["zfs", "tools", "datasets"])
 }
 
-/// One container a start-up prompt asks the passphrase of: `label` in
-/// words for `why`, and what names it for the `prompts` list (holt-json.md's
-/// open question 34): the plan's key `kind` (`luks`, `zfs`, `geli`,
-/// `softraid`), its `name` (the dm-crypt or crypttab name, the ZFS
-/// encryption root, the GELI provider's device, the softraid volume), its
-/// `uuid` (LUKS's, the softraid volume's DUID) and the `device` it sits on.
+/// A ZFS dataset's encryption root and that root's `keylocation`.
+fn zfs_key<'a>(storage: &'a Value, dataset: &str) -> Option<(&'a str, &'a str)> {
+    let named = |name| datasets(storage).iter().find(|d| d.get_str("name") == Some(name));
+    let root = named(dataset)?.get_str("encryptionroot")?;
+    Some((root, named(root)?.get_str("keylocation")?))
+}
+
+/// One container a start-up prompt asks the passphrase of.
 #[derive(Default, Debug, PartialEq, Clone)]
 struct Ask {
+    /// In words, for `why`.
     label: String,
+    /// The plan's key kind: `luks`, `zfs`, `geli`, `softraid`.
     kind: &'static str,
+    /// The dm-crypt or crypttab name, the ZFS encryption root, the GELI
+    /// provider's device, the softraid volume.
     name: Option<String>,
+    /// LUKS's, or the softraid volume's DUID.
     uuid: Option<String>,
+    /// What it sits on.
     device: Option<String>,
-    /// The prompt that asks it, when not the one it is listed under (a
-    /// FreeBSD provider without GELIBOOT: the kernel or rc.d/geli, not
-    /// the loader).
+    /// The prompt that asks it, when not the one it is listed under (a FreeBSD
+    /// provider without GELIBOOT: the kernel or rc.d/geli, not the loader).
     at: Option<&'static str>,
 }
 
 impl Ask {
     /// Named in words only (a dump without a /).
     fn label(label: String) -> Ask {
-        Ask { label, ..Ask::default() }
+        Ask {
+            label,
+            ..Ask::default()
+        }
     }
 
     /// A ZFS encryption root read at a prompt.
@@ -1197,13 +1209,17 @@ impl Ask {
     /// An open LUKS container (its dm-crypt name NAME, or crypttab's).
     fn luks(devs: &[Dev<'_>], d: &Dev<'_>, name: &str) -> Ask {
         let under = d.slaves.first().copied();
-        let uuid = d.luks_uuid.or_else(|| under.and_then(|u| luks_uuid_of(devs, u)));
+        Ask::luks_on(name, under, d.luks_uuid.or_else(|| luks_uuid_of(devs, under?)))
+    }
+
+    /// The LUKS container NAME on DEVICE, as far as they are known.
+    fn luks_on(name: &str, device: Option<&str>, uuid: Option<&str>) -> Ask {
         Ask {
             label: name.to_string(),
             kind: "luks",
             name: word(name),
             uuid: uuid.and_then(word),
-            device: under.and_then(word),
+            device: device.and_then(word),
             at: None,
         }
     }
@@ -1211,8 +1227,10 @@ impl Ask {
 
 /// The LUKS UUID of the device named NAME, from its content.
 fn luks_uuid_of<'a>(devs: &[Dev<'a>], name: &str) -> Option<&'a str> {
-    let c = devs.iter().find(|d| d.name == name)?.content?;
-    (c.get_str("type") == Some("crypto_LUKS")).then(|| c.get_str("uuid")).flatten()
+    let content = device_named(devs, name)?.content?;
+    content
+        .get_str("uuid")
+        .filter(|_| content.get_str("type") == Some("crypto_LUKS"))
 }
 
 /// Who asks for a disk passphrase when the Linux system starts.
@@ -1232,143 +1250,164 @@ struct Asks {
     /// A container is under /boot (or under / with no /boot of its own);
     /// always with no / in the dump.
     boot_encrypted: bool,
-    /// The dump names no file system on /: every container counts as the
-    /// initramfs's, as before the review of RT10l.
+    /// The dump names no file system on /: any container counts as the
+    /// initramfs's.
     no_root: bool,
 }
 
-/// Who asks for which passphrase at start-up (review of RT10l: once any
-/// crypttab entry or LUKS container counted as the initramfs's prompt).
-/// Asks nothing: a crypttab entry with `noauto`, or with a key (a key
-/// file, or random keys for swap and /tmp); a LUKS container no one opens
-/// at start-up (no crypttab entry, not under /).
-/// KEYED: the initramfs has a key for the containers under / that
-/// crypttab doesn't name (`initramfs_keyed`).
+/// Who asks for which passphrase at start-up.  Nobody asks for a crypttab entry
+/// with `noauto` or with a key (a key file, or random keys for swap and /tmp),
+/// nor for a LUKS container that no one opens at start-up (neither in crypttab
+/// nor under / or /usr).  KEYED: the initramfs has a key for the containers under
+/// those that crypttab doesn't name (`initramfs_keyed`).
 fn linux_asks(storage: &Value, keyed: bool) -> Asks {
+    // autorewritten
     let devs = devices(storage);
-    let mut a = Asks::default();
-    let Some((root_starts, root_ds)) = mounted(storage, &devs, "/") else {
-        a.no_root = true;
-        if !storage.arr_at(&["crypttab"]).is_empty() {
-            a.early.push(Ask::label("crypttab's entries".to_string()));
-        } else if any_str(storage, &|k, s| k == "type" && s == "crypto_LUKS") {
-            a.early.push(Ask::label("a LUKS container".to_string()));
-        } else if any_str(storage, &|k, s| k == "keylocation" && s == "prompt") {
-            a.early.push(Ask::label("a ZFS key read at a prompt".to_string()));
-        }
-        a.boot_encrypted = true;
-        return a;
+    let Some((root_devs, root_dataset)) = mounted(storage, &devs, "/") else {
+        return asks_without_root(storage);
     };
-    let mut starts = root_starts.clone();
-    let mut zfs_roots: Vec<&str> = Vec::new();
-    let mut ds_list: Vec<&str> = root_ds.into_iter().collect();
-    if let Some((s, ds)) = mounted(storage, &devs, "/usr") {
-        starts.extend(s);
-        ds_list.extend(ds);
-    }
-    for ds in ds_list {
-        let Some((er, loc)) = zfs_key(storage, ds) else {
-            continue;
-        };
-        zfs_roots.push(er);
-        if loc == "prompt" {
-            a.early.push(Ask::zfs(er));
-        } else if let Some(path) = loc.strip_prefix("file://") {
-            // Ubuntu's keystore: a LUKS volume in the pool the initramfs
-            // opens (asking its passphrase) and mounts at /run/keystore.
-            // Its dm-crypt name is keystore-POOL (Ubuntu's zfs-initramfs).
-            if path.starts_with("/run/keystore/") {
-                let pool = er.split('/').next().unwrap_or(er);
-                let dm = format!("keystore-{pool}");
-                let mut ask = match devs.iter().find(|d| d.crypt == Some(dm.as_str())) {
-                    Some(d) => Ask::luks(&devs, d, &dm),
-                    None => Ask {
-                        kind: "luks",
-                        name: word(&dm),
-                        ..Ask::default()
-                    },
-                };
-                ask.label = format!("the keystore of {pool}");
-                a.early.push(ask);
-            }
-        }
-    }
-    let early_chain = chain(&devs, &starts);
-    let boot_chain = match mounted(storage, &devs, "/boot") {
-        Some((s, _)) => chain(&devs, &s),
-        None => chain(&devs, &root_starts),
-    };
-    a.boot = devs
+    let (usr_devs, usr_dataset) = mounted(storage, &devs, "/usr").unwrap_or_default();
+    let boot_devs = mounted(storage, &devs, "/boot").map_or_else(|| root_devs.clone(), |(on, _)| on);
+    let boot_containers = containers_under(&devs, boot_devs);
+    let containers = containers_under(&devs, [root_devs, usr_devs].concat());
+
+    let their_datasets = [root_dataset, usr_dataset].into_iter().flatten();
+    let zfs_keys: Vec<(&str, &str)> = their_datasets.filter_map(|d| zfs_key(storage, d)).collect();
+    let mut early: Vec<Ask> = zfs_keys
         .iter()
-        .filter(|d| boot_chain.contains(&d.name))
-        .filter_map(|d| Some(Ask::luks(&devs, d, d.crypt?)))
+        .filter_map(|(root, location)| early_zfs_ask(&devs, root, location))
         .collect();
-    a.boot_encrypted = !a.boot.is_empty();
-    // The open containers under / and /usr, by dm name and what they sit on.
-    let early_crypt: Vec<&Dev<'_>> = devs
-        .iter()
-        .filter(|d| d.crypt.is_some() && early_chain.contains(&d.name))
-        .collect();
-    let mut handled: Vec<&str> = Vec::new();
-    for e in storage.arr_at(&["crypttab"]) {
-        let name = e.get_str("name").unwrap_or("?");
-        let opts: Vec<&str> = e.arr_at(&["options"]).iter().filter_map(Value::as_str).collect();
-        let ours = early_crypt.iter().find(|d| {
-            d.crypt == Some(name) || e.get_str("resolves_to").is_some_and(|r| d.slaves.contains(&r))
-        });
-        if let Some(d) = ours {
-            handled.push(d.name);
-        }
-        let keyed = e
-            .get_str("key_file")
-            .is_some_and(|k| !matches!(k.trim(), "" | "-" | "none"));
-        if opts.contains(&"noauto") || keyed {
+    let mut late = Vec::new();
+
+    // The containers crypttab names, also where it gives them a key or `noauto`.
+    let mut listed: Vec<&str> = Vec::new();
+    for entry in storage.arr_at(&["crypttab"]) {
+        let container = entry_container(&containers, entry);
+        listed.extend(container.map(|d| d.name));
+        if !entry_asks(entry) {
             continue;
         }
-        // What names it: the open container's own, else crypttab's (its
-        // device by `resolves_to`, its UUID by that device or `UUID=`).
-        let open = ours.copied().or_else(|| devs.iter().find(|d| d.crypt == Some(name)));
-        let ask = match open {
-            Some(d) => Ask::luks(&devs, d, name),
-            None => {
-                let under = e.get_str("resolves_to");
-                let uuid = under
-                    .and_then(|u| luks_uuid_of(&devs, u))
-                    .or_else(|| e.get_str("device").and_then(|x| x.strip_prefix("UUID=")));
-                Ask {
-                    label: name.to_string(),
-                    kind: "luks",
-                    name: word(name),
-                    uuid: uuid.and_then(word),
-                    device: under.and_then(word),
-                    at: None,
-                }
-            }
-        };
-        if ours.is_some() || opts.contains(&"initramfs") {
-            a.early.push(ask);
+        let ask = entry_ask(&devs, entry, container);
+        if container.is_some() || has_option(entry, "initramfs") {
+            early.push(ask);
         } else {
-            a.late.push(ask);
+            late.push(ask);
         }
     }
-    // Containers under / that crypttab doesn't name: opened by the
-    // initramfs from the kernel command line (Arch's cryptdevice=,
-    // rd.luks.uuid=), asking unless it has a key for them (cryptkey=,
-    // rd.luks.key=, mkinitcpio's /crypto_keyfile.bin).
-    for d in &early_crypt {
-        if !keyed && !handled.contains(&d.name) {
-            a.early.push(Ask::luks(&devs, d, d.crypt.unwrap_or(d.name)));
-        }
+    // Containers under / that crypttab doesn't name, not even to give them a
+    // key: opened by the initramfs from the kernel command line (Arch's
+    // cryptdevice=, rd.luks.uuid=), asking unless it has a key for them.
+    if !keyed {
+        let unlisted = containers.iter().filter(|(_, d)| !listed.contains(&d.name));
+        early.extend(unlisted.map(|(name, d)| Ask::luks(&devs, d, name)));
     }
     // Other ZFS keys read at a prompt: zfs-load-key, after switch-root.
-    for d in storage.arr_at(&["zfs", "tools", "datasets"]) {
-        if let (Some(n), Some("prompt")) = (d.get_str("name"), d.get_str("keylocation")) {
-            if !zfs_roots.contains(&n) {
-                a.late.push(Ask::zfs(n));
-            }
+    for dataset in datasets(storage) {
+        if let (Some(name), Some("prompt")) = (dataset.get_str("name"), dataset.get_str("keylocation"))
+            && zfs_keys.iter().all(|(root, _)| *root != name)
+        {
+            late.push(Ask::zfs(name));
         }
     }
-    a
+
+    Asks {
+        early,
+        late,
+        boot: boot_containers
+            .iter()
+            .map(|(name, d)| Ask::luks(&devs, d, name))
+            .collect(),
+        boot_encrypted: !boot_containers.is_empty(),
+        no_root: false,
+    }
+}
+
+/// With no / in the dump nothing can be placed: anything encrypted is the
+/// initramfs's, named in words only.
+fn asks_without_root(storage: &Value) -> Asks {
+    // autorewritten
+    let encrypted = if !storage.arr_at(&["crypttab"]).is_empty() {
+        Some("crypttab's entries")
+    } else if any_field(storage, "type", "crypto_LUKS") {
+        Some("a LUKS container")
+    } else if any_field(storage, "keylocation", "prompt") {
+        Some("a ZFS key read at a prompt")
+    } else {
+        None
+    };
+    let early = encrypted.map(|what| Ask::label(what.to_string())).into_iter().collect();
+    Asks {
+        early,
+        boot_encrypted: true,
+        no_root: true,
+        ..Asks::default()
+    }
+}
+
+/// What the initramfs asks to load the key of the encryption root ROOT that
+/// / or /usr is under, by its `keylocation`: the passphrase itself, or that
+/// of Ubuntu's keystore, a LUKS volume in the pool which the initramfs opens
+/// as keystore-POOL (Ubuntu's zfs-initramfs) and mounts at /run/keystore.
+fn early_zfs_ask(devs: &[Dev<'_>], root: &str, location: &str) -> Option<Ask> {
+    // autorewritten
+    if location == "prompt" {
+        return Some(Ask::zfs(root));
+    }
+    if !location.starts_with("file:///run/keystore/") {
+        return None;
+    }
+    let pool = root.split('/').next().unwrap_or(root);
+    let name = format!("keystore-{pool}");
+    let ask =
+        container_named(devs, &name).map_or_else(|| Ask::luks_on(&name, None, None), |d| Ask::luks(devs, d, &name));
+    Some(Ask {
+        label: format!("the keystore of {pool}"),
+        ..ask
+    })
+}
+
+fn entry_name(entry: &Value) -> &str {
+    entry.get_str("name").unwrap_or("?")
+}
+
+fn has_option(entry: &Value, option: &str) -> bool {
+    entry.arr_at(&["options"]).iter().any(|o| o.as_str() == Some(option))
+}
+
+/// Whether the crypttab ENTRY is opened at start-up with a passphrase.
+fn entry_asks(entry: &Value) -> bool {
+    let has_key = entry
+        .get_str("key_file")
+        .is_some_and(|k| !matches!(k.trim(), "" | "-" | "none"));
+    !has_key && !has_option(entry, "noauto")
+}
+
+/// Which of CONTAINERS the crypttab ENTRY opens, by its dm-crypt name or the
+/// device it sits on.
+fn entry_container<'d, 'a>(containers: &[(&'a str, &'d Dev<'a>)], entry: &Value) -> Option<&'d Dev<'a>> {
+    let name = entry_name(entry);
+    let device = entry.get_str("resolves_to");
+    let opens = |dm_name: &str, d: &Dev<'_>| dm_name == name || device.is_some_and(|on| d.slaves.contains(&on));
+    let container = containers.iter().find(|(dm_name, d)| opens(dm_name, d));
+    container.map(|(_, d)| *d)
+}
+
+/// The crypttab ENTRY's passphrase, named by the open CONTAINER (else the
+/// one open under its name), else by crypttab: its device by `resolves_to`,
+/// its UUID by that device or `UUID=`.
+fn entry_ask(devs: &[Dev<'_>], entry: &Value, container: Option<&Dev<'_>>) -> Ask {
+    // autorewritten
+    let name = entry_name(entry);
+    if let Some(d) = container.or_else(|| container_named(devs, name)) {
+        return Ask::luks(devs, d, name);
+    }
+    let device = entry.get_str("resolves_to");
+    let uuid = device.and_then(|on| luks_uuid_of(devs, on));
+    Ask::luks_on(
+        name,
+        device,
+        uuid.or_else(|| entry.get_str("device")?.strip_prefix("UUID=")),
+    )
 }
 
 /// A file's lines, its own and its drop-ins', in order (the drop-ins
@@ -1692,97 +1731,92 @@ struct Entry {
 /// doesn't fit is null too).
 const PROMPTS_MAX: usize = 32;
 
-/// The objects in V, at any depth, that pass `f`.
-fn objs<'a>(v: &'a Value, f: &dyn Fn(&Value) -> bool, out: &mut Vec<&'a Value>) {
+/// The objects in V, at any depth, V itself included; an object comes before
+/// those in it.
+fn objects(v: &Value) -> impl Iterator<Item = &Value> {
+    // autorewritten
+    let mut todo = vec![v];
+    std::iter::from_fn(move || {
+        loop {
+            let v = todo.pop()?;
+            match v {
+                Value::Arr(items) => todo.extend(items.iter().rev()),
+                Value::Obj(fields) => {
+                    todo.extend(fields.iter().rev().map(|(_, x)| x));
+                    return Some(v);
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Whether an object in V, at any depth, has the string TEXT as its KEY.
+fn any_field(v: &Value, key: &str, text: &str) -> bool {
     match v {
-        Value::Arr(a) => {
-            for x in a {
-                objs(x, f, out);
-            }
-        }
-        Value::Obj(o) => {
-            if f(v) {
-                out.push(v);
-            }
-            for (_, x) in o {
-                objs(x, f, out);
-            }
-        }
-        _ => {}
+        Value::Arr(items) => items.iter().any(|x| any_field(x, key, text)),
+        Value::Obj(fields) => fields.iter().any(|(k, x)| match x {
+            Value::Str(s) => k == key && s == text,
+            _ => any_field(x, key, text),
+        }),
+        _ => false,
     }
 }
 
-/// FreeBSD's GELI providers a passphrase unlocks (`keyed_by` passphrase or
-/// both; with no `keyed_by`, as a dump before it: any), each by its device.
-/// The loader asks only those with GELIBOOT; the kernel (BOOT) or
-/// rc.d/geli asks the others, in the running system before rc.d/syscons
-/// loads the keymap: US too, but `where` `system` (review of open question
-/// 34).  With no `flags`, as a dump before them: the loader's.
+/// FreeBSD's GELI providers a passphrase unlocks (`keyed_by` `passphrase` or
+/// `both`; any, in a dump that doesn't say).  The loader asks only for those
+/// with GELIBOOT, or in a dump without `flags` for all; the kernel (BOOT) or
+/// rc.d/geli asks for the others, before rc.d/syscons loads the keymap: in US
+/// too, but `where` `system`.
 fn geli_asks(storage: &Value) -> Vec<Ask> {
-    let mut found = Vec::new();
-    objs(storage, &|o| o.str_at(&["content", "type"]) == Some("geli"), &mut found);
-    found
-        .into_iter()
-        .filter(|o| o.str_at(&["geli", "keyed_by"]).is_none_or(|k| k != "keyfile"))
-        .map(|o| {
-            let dev = o.get_str("name").and_then(word);
-            let flags = o.get("geli").and_then(|g| g.get("flags")).and_then(Value::as_array);
-            let later = flags.is_some_and(|f| !f.iter().any(|x| x.as_str() == Some("GELIBOOT")));
-            Ask {
-                label: dev.clone().unwrap_or_else(|| "a GELI provider".to_string()),
-                kind: "geli",
-                name: dev.clone(),
-                uuid: None,
-                device: dev,
-                at: later.then_some("system"),
-            }
-        })
-        .collect()
+    // autorewritten
+    let providers = objects(storage).filter(|o| {
+        o.str_at(&["content", "type"]) == Some("geli") && o.str_at(&["geli", "keyed_by"]) != Some("keyfile")
+    });
+    let ask = |o: &Value| {
+        let device = o.get_str("name").and_then(word);
+        let flags = o.at(&["geli", "flags"]).and_then(Value::as_array);
+        let by_loader = flags.is_none_or(|f| f.iter().any(|x| x.as_str() == Some("GELIBOOT")));
+        Ask {
+            label: device.clone().unwrap_or_else(|| "a GELI provider".to_string()),
+            kind: "geli",
+            name: device.clone(),
+            uuid: None,
+            device,
+            at: (!by_loader).then_some("system"),
+        }
+    };
+    providers.map(ask).collect()
 }
 
-/// OpenBSD's softraid CRYPTO and RAID1C volumes a passphrase unlocks (not
-/// a key disk), each by its volume, DUID and first chunk.  boot asks only
-/// for the volume it starts from, the one holding /; OpenBSD attaches no
-/// other at start-up (bioctl, by hand or from rc.local, later): with / in
-/// the dump, only its volume (review of open question 34).
+/// OpenBSD's softraid CRYPTO and RAID1C volumes a passphrase unlocks (not a key
+/// disk).  boot asks only for the volume it starts from, the one holding /;
+/// OpenBSD attaches no other at start-up (bioctl does, by hand or from
+/// rc.local, later).  A dump that names no / gives them all.
 fn softraid_asks(storage: &Value) -> Vec<Ask> {
+    // autorewritten
     // / on sd1a: the volume sd1.
-    let root = storage
-        .arr_at(&["mounts"])
-        .iter()
-        .filter(|m| m.get_str("target") == Some("/"))
-        .last()
+    let root = mount_at(storage, "/")
         .and_then(|m| m.get_str("device"))
-        .and_then(|d| d.strip_suffix(|c: char| ('a'..='p').contains(&c)));
-    let mut found = Vec::new();
-    objs(
-        storage,
-        &|o| {
-            o.get("softraid").is_some_and(|r| {
-                matches!(r.get_str("level"), Some("CRYPTO" | "RAID1C")) && r.get_str("key") != Some("keydisk")
-            })
-        },
-        &mut found,
-    );
-    found
-        .into_iter()
-        .filter(|o| root.is_none_or(|r| o.get_str("name") == Some(r)))
-        .map(|o| {
-            let name = o.get_str("name").and_then(word);
-            Ask {
-                label: name.clone().unwrap_or_else(|| "a softraid volume".to_string()),
-                kind: "softraid",
-                name,
-                uuid: o.get_str("duid").and_then(word),
-                device: o
-                    .arr_at(&["softraid", "chunks"])
-                    .first()
-                    .and_then(Value::as_str)
-                    .and_then(word),
-                at: None,
-            }
-        })
-        .collect()
+        .and_then(|d| d.strip_suffix(|c| matches!(c, 'a'..='p')));
+    let volumes = objects(storage).filter(|o| {
+        matches!(o.str_at(&["softraid", "level"]), Some("CRYPTO" | "RAID1C"))
+            && o.str_at(&["softraid", "key"]) != Some("keydisk")
+            && root.is_none_or(|r| o.get_str("name") == Some(r))
+    });
+    let ask = |o: &Value| {
+        let name = o.get_str("name").and_then(word);
+        let chunks = o.arr_at(&["softraid", "chunks"]);
+        Ask {
+            label: name.clone().unwrap_or_else(|| "a softraid volume".to_string()),
+            kind: "softraid",
+            name,
+            uuid: o.get_str("duid").and_then(word),
+            device: chunks.first().and_then(Value::as_str).and_then(word),
+            at: None,
+        }
+    };
+    volumes.map(ask).collect()
 }
 
 /// The section's `boot_prompt`, and its `prompts` (None: not known, a dump

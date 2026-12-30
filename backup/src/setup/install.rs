@@ -426,21 +426,29 @@ fn link(to: &Path, dir: &Path) -> Result<Vec<String>, Stop> {
 /// repository is judged and made.  Dropped uncommitted, a new one is
 /// removed: the earlier bundle stays as it was.
 pub struct Staged {
-    /// Where its programs are now: DEST itself (the same bundle is
-    /// there), or `.NAME.new` beside it.
-    dir: PathBuf,
     dest: PathBuf,
-    /// DIR is a new one, to be swapped in.
-    fresh: bool,
-    committed: bool,
-    /// The package's (`in_place`): its sums when it was checked.
-    package: Option<Vec<(String, String)>>,
+    held: Held,
+}
+
+/// Which bundle a `Staged` holds, and so where it is.
+enum Held {
+    /// A new one, still in this folder, `.NAME.new` beside DEST.
+    New(PathBuf),
+    /// The new one, swapped in: at DEST.
+    Installed,
+    /// The one at DEST, which is the same.
+    Same,
+    /// The package's (`in_place`), at DEST: its sums when it was checked.
+    Package(Vec<(String, String)>),
 }
 
 impl Staged {
     /// Where the bundle's programs are until `commit`.
     pub fn dir(&self) -> &Path {
-        &self.dir
+        match &self.held {
+            Held::New(new) => new,
+            Held::Installed | Held::Same | Held::Package(_) => &self.dest,
+        }
     }
 
     /// The bundle put in DEST's place in one step (`swap_in`), the earlier
@@ -453,84 +461,105 @@ impl Staged {
     /// or something else is at the link's place (the earlier one stays).
     /// Exit 3: as `only_ours`.
     pub fn commit(mut self, links: Option<&Links>) -> Result<Vec<String>, Stop> {
-        let mut said = Vec::new();
+        // autorewritten
         if links.is_some() {
             check_places(&self.dest, links)?;
         }
-        if self.fresh {
-            only_ours(&self.dest)?;
-            let parent = self.dest.parent().unwrap_or(Path::new("/"));
-            let had = swap_in(&self.dir, &self.dest)
-                .map_err(|e| fail(format!("can't put {} in place: {e}", self.dest.display())))?;
-            self.committed = true;
-            std::fs::File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| fail(format!("{}: {e}", parent.display())))?;
-            if had {
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-            said.push(format!(
-                "installed the bundle (bko-backup, bko-holt, rustic-bko) in {}",
-                self.dest.display()
-            ));
-        }
-        self.committed = true;
+        self.swap()?;
         let now = bundle::verify(&self.dest)?;
         let dest = self.dest.display();
-        match &self.package {
-            Some(sums) if *sums == now => {
-                said.push(format!("the package's bundle stays in {dest}"));
+        let mut said = vec![match &self.held {
+            Held::New(_) | Held::Installed => {
+                format!("installed the bundle (bko-backup, bko-holt, rustic-bko) in {dest}")
             }
-            Some(_) => said.push(format!(
+            Held::Same => format!("the bundle in {dest} is this one"),
+            Held::Package(sums) if *sums == now => format!("the package's bundle stays in {dest}"),
+            Held::Package(_) => format!(
                 "the package's bundle in {dest} was upgraded while setup ran: the backups from now on use the new one"
-            )),
-            None if !self.fresh => said.push(format!("the bundle in {dest} is this one")),
-            None => {}
-        }
-        if let Some(l) = links {
-            said.extend(link(&self.dest.join(BACKUP), &l.sbin)?);
-            let (get, at) = (self.dest.join(GET), l.bin.join(GET));
-            if !now.iter().any(|(n, _)| n == GET) {
-                // (An earlier bundle's link.)
-                if std::fs::read_link(&at).is_ok_and(|to| to == get) {
-                    std::fs::remove_file(&at)
-                        .map_err(|e| fail(format!("can't remove {}: {e}", at.display())))?;
-                    said.push(format!("removed {}: this bundle has none", at.display()));
-                }
-            } else if occupied(&at)? {
-                // DECISION(own-backotter-get-stays): a file of the user's own at the link's place
-                // stays, and that is said, as BackOtter never starts it from there.
-                // Alternative: refuse, as for bko-backup. Default, not asked.
-                said.push(format!(
-                    "{} isn't a link to the bundle's, and stays as it is: the installed one is {}",
-                    at.display(),
-                    get.display()
-                ));
-            } else if std::fs::read_link(&at).is_ok_and(|to| to == get) {
-                // (There already, in an open folder too.)
-            } else if let Err(e) = bundle::closed_dir(nearest(&l.bin)) {
-                // DECISION(no-link-in-an-open-folder): where others can write in the link's folder,
-                // the link isn't made, and that is said: root never starts anything by it.
-                // Alternative: refuse, as for bko-backup's. Default, not asked.
-                said.push(format!(
-                    "{} isn't made: {e}. The installed one is {}",
-                    at.display(),
-                    get.display()
-                ));
-            } else {
-                said.extend(link(&get, &l.bin)?);
-            }
+            ),
+        }];
+        if let Some(Links { sbin, bin }) = links {
+            said.extend(link(&self.dest.join(BACKUP), sbin)?);
+            let has_get = now.iter().any(|(n, _)| n == GET);
+            said.extend(link_or_unlink_get(&self.dest.join(GET), bin, has_get)?);
         }
         Ok(said)
+    }
+
+    /// A new bundle put in DEST's place and, once that is on the disk, the
+    /// earlier one removed.
+    fn swap(&mut self) -> Result<(), Stop> {
+        // autorewritten
+        let Held::New(new) = &self.held else {
+            return Ok(());
+        };
+        let new = new.clone();
+        only_ours(&self.dest)?;
+        let had = swap_in(&new, &self.dest)
+            .map_err(|e| fail(format!("can't put {} in place: {e}", self.dest.display())))?;
+        // At once: what is at NEW from here on isn't `drop`'s to remove.
+        self.held = Held::Installed;
+        sync_folder(self.dest.parent().unwrap_or(Path::new("/")))?;
+        if had {
+            let _ = std::fs::remove_dir_all(&new);
+        }
+        Ok(())
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if self.fresh && !self.committed {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        if let Held::New(new) = &self.held {
+            let _ = std::fs::remove_dir_all(new);
         }
     }
+}
+
+/// What was made, renamed or removed in DIR is on the disk.
+fn sync_folder(dir: &Path) -> Result<(), Stop> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| fail(format!("{}: {e}", dir.display())))
+}
+
+/// BIN's link to GET, the installed backotter-get: made where it may be if
+/// this bundle has the script, else an earlier bundle's removed.  The line
+/// said, if any.
+fn link_or_unlink_get(get: &Path, bin: &Path, has_get: bool) -> Result<Vec<String>, Stop> {
+    // autorewritten
+    let link_path = bin.join(GET);
+    let at = link_path.display();
+    let linked = || std::fs::read_link(&link_path).is_ok_and(|to| to == get);
+    if !has_get {
+        if !linked() {
+            return Ok(Vec::new());
+        }
+        std::fs::remove_file(&link_path).map_err(|e| fail(format!("can't remove {at}: {e}")))?;
+        return Ok(vec![format!("removed {at}: this bundle has none")]);
+    }
+    if occupied(&link_path)? {
+        // DECISION(own-backotter-get-stays): a file of the user's own at the link's place
+        // stays, and that is said, as BackOtter never starts it from there.
+        // Alternative: refuse, as for bko-backup. Default, not asked.
+        return Ok(vec![format!(
+            "{at} isn't a link to the bundle's, and stays as it is: the installed one is {}",
+            get.display()
+        )]);
+    }
+    if linked() {
+        // (In an open folder too.)
+        return Ok(Vec::new());
+    }
+    if let Err(e) = bundle::closed_dir(nearest(bin)) {
+        // DECISION(no-link-in-an-open-folder): where others can write in the link's folder,
+        // the link isn't made, and that is said: root never starts anything by it.
+        // Alternative: refuse, as for bko-backup's. Default, not asked.
+        return Ok(vec![format!(
+            "{at} isn't made: {e}. The installed one is {}",
+            get.display()
+        )]);
+    }
+    link(get, bin)
 }
 
 /// SRC, RUNNING the running program's bytes, made ready to go to DEST: a
@@ -543,34 +572,29 @@ impl Drop for Staged {
 /// # Errors
 ///
 /// Exit 1: a folder others could write or a file at the link's place
-/// (`check_places`), a source file that isn't the one its sums name, a write that failed, or
-/// a bundle `bundle::verify` refuses.  Exit 3: as `only_ours`.
+/// (`check_places`), a source file that isn't the one its sums name, a
+/// write that failed, or a bundle `bundle::verify` refuses.  Exit 3: as
+/// `only_ours`.
 pub fn stage(
     src: &Source,
     dest: &Path,
     links: Option<&Links>,
     running: &[u8],
 ) -> Result<Staged, Stop> {
+    // autorewritten
     check_places(dest, links)?;
     let files = read_checked(src, running)?;
-    let same_place = src.files.iter().all(|(n, at, _)| {
+    // Setup may run from DEST itself: there is nothing to put right with then,
+    // good or not (`commit` says).  Both are always worked out, so that DEST is
+    // looked at in the same way in either case.
+    let runs_from_dest = src.files.iter().all(|(n, at, _)| {
         std::fs::canonicalize(at).ok() == std::fs::canonicalize(dest.join(n)).ok()
     });
-    let installed: Option<Vec<(String, String)>> = std::fs::read_to_string(dest.join(SUMS))
-        .ok()
-        .and_then(|t| bundle::parse(&t).ok());
-    let same = installed.as_ref().is_some_and(|l| {
-        files
-            .iter()
-            .all(|(n, _, h)| l.iter().any(|(m, g)| m == n && g == h))
-    }) && bundle::verify(dest).is_ok();
-    if same_place || same {
+    let same = holds_already(dest, &files);
+    if runs_from_dest || same {
         return Ok(Staged {
-            dir: dest.to_path_buf(),
             dest: dest.to_path_buf(),
-            fresh: false,
-            committed: false,
-            package: None,
+            held: Held::Same,
         });
     }
     let (Some(parent), Some(new)) = (dest.parent(), beside(dest)) else {
@@ -585,26 +609,44 @@ pub fn stage(
         .map_err(|e| fail(format!("can't make {}: {e}", new.display())))?;
     // From here on, dropped: removed.
     let staged = Staged {
-        dir: new,
         dest: dest.to_path_buf(),
-        fresh: true,
-        committed: false,
-        package: None,
+        held: Held::New(new),
     };
-    let new = &staged.dir;
-    std::fs::set_permissions(new, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .map_err(|e| fail(format!("{}: {e}", new.display())))?;
+    write_bundle(staged.dir(), &files)?;
+    Ok(staged)
+}
+
+/// Whether the bundle in DEST is good and has each of FILES (name, bytes,
+/// sum).
+fn holds_already(dest: &Path, files: &[(String, Vec<u8>, String)]) -> bool {
+    // autorewritten
+    let Ok(text) = std::fs::read_to_string(dest.join(SUMS)) else {
+        return false;
+    };
+    let Ok(named) = bundle::parse(&text) else {
+        return false;
+    };
+    files
+        .iter()
+        .all(|(n, _, h)| named.iter().any(|(m, g)| m == n && g == h))
+        && bundle::verify(dest).is_ok()
+}
+
+/// FILES (name, bytes, sum) and their sums written into DIR, a new folder
+/// (0755 whatever the umask), synced and checked as runs check them.
+fn write_bundle(dir: &Path, files: &[(String, Vec<u8>, String)]) -> Result<(), Stop> {
+    // autorewritten
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
     let mut sums = String::new();
-    for (name, bytes, hash) in &files {
-        put(new, name, bytes, 0o755).map_err(fail)?;
+    for (name, bytes, hash) in files {
+        put(dir, name, bytes, 0o755).map_err(fail)?;
         let _ = writeln!(sums, "{hash}  {name}");
     }
-    put(new, SUMS, sums.as_bytes(), 0o644).map_err(fail)?;
-    std::fs::File::open(new)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| fail(format!("{}: {e}", new.display())))?;
-    bundle::verify(new)?;
-    Ok(staged)
+    put(dir, SUMS, sums.as_bytes(), 0o644).map_err(fail)?;
+    sync_folder(dir)?;
+    bundle::verify(dir)?;
+    Ok(())
 }
 
 /// `stage`, then `commit`: SRC installed into DEST, linked from LINKS.
@@ -628,6 +670,7 @@ pub fn install(
 ///
 /// Exit 1: it can't be removed.
 pub fn clear_leftovers(dest: &Path) -> Result<Vec<String>, Stop> {
+    // autoreviewed: original kept
     let mut said = Vec::new();
     if let Some(new) = beside(dest) {
         for p in [new.with_extension("old"), new] {
@@ -654,11 +697,8 @@ pub fn in_place(dir: &Path, running: &[u8]) -> Result<Staged, Stop> {
     let running = bko_holt::bytes::sha256_hex(running);
     bundle::same_sum(dir, named.map(|(_, h)| h.as_str()), &running)?;
     Ok(Staged {
-        dir: dir.to_path_buf(),
         dest: dir.to_path_buf(),
-        fresh: false,
-        committed: false,
-        package: Some(sums),
+        held: Held::Package(sums),
     })
 }
 
@@ -667,21 +707,22 @@ pub fn in_place(dir: &Path, running: &[u8]) -> Result<Staged, Stop> {
 /// tarball's setup left, a script.  It is said, never removed: the timer
 /// and the cron line name OURS by its path.
 pub fn first_on_path(sbin: &Path, ours: &Path) -> Option<String> {
+    // autorewritten
     let at = sbin.join(BACKUP);
     std::fs::symlink_metadata(&at).ok()?;
-    let real = std::fs::canonicalize(&at).ok();
-    if real.is_none() {
+    let Ok(real) = std::fs::canonicalize(&at) else {
         return Some(format!(
             "{} is a link to a program that is gone (an earlier setup from a tarball leaves one): remove it",
             at.display()
         ));
+    };
+    if std::fs::canonicalize(ours).is_ok_and(|ours| ours == real) {
+        return None;
     }
-    (real != std::fs::canonicalize(ours).ok()).then(|| {
-        format!(
-            "{} is another program, and typing `bko-backup` may start it instead of the package's: remove or rename it",
-            at.display()
-        )
-    })
+    Some(format!(
+        "{} is another program, and typing `bko-backup` may start it instead of the package's: remove or rename it",
+        at.display()
+    ))
 }
 
 #[cfg(test)]

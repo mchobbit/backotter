@@ -17,12 +17,14 @@ const NIL: &str = "00000000-0000-0000-0000-000000000000";
 
 /// All that is wrong with LAYOUT; nothing if it can be used.
 pub fn structure(layout: &Value) -> Vec<Fault> {
+    // autorewritten
     let mut v = Verify {
         layout,
         faults: Vec::new(),
         devices: BTreeMap::new(),
     };
     v.system();
+    // These two find the devices, which the others need.
     v.disks();
     v.volumes();
     v.contents();
@@ -30,8 +32,9 @@ pub fn structure(layout: &Value) -> Vec<Fault> {
     v.btrfs();
     v.sources();
     v.boot();
-    if let Some(all) = layout.as_object() {
-        for (key, value) in all.iter().filter(|(k, _)| k != "mondo") {
+    for (key, value) in layout.as_object().into_iter().flatten() {
+        // That one is this program's own: `load` doesn't read it.
+        if key != "mondo" {
             v.strings(&format!("/{key}"), value, 0);
         }
     }
@@ -49,35 +52,53 @@ struct Device<'a> {
     kind: Option<&'a str>,
     partuuid: Option<String>,
     partlabel: Option<&'a str>,
-    /// Of an LV.
+    /// Of an LV: its group and its name.
     dm: Option<(&'a str, &'a str)>,
 }
 
 struct Verify<'a> {
     layout: &'a Value,
     faults: Vec<Fault>,
+    /// By name, as in `vda1` and `dm-0`.
     devices: BTreeMap<String, Device<'a>>,
 }
 
+/// The value of KEY in V; `None` when it is missing or null.
+fn there<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
+    v.get(key).filter(|value| !value.is_null())
+}
+
+/// Whether TEXT has nothing but hex digits in lower case.
 fn hex(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether TEXT is a GUID in lower case, and not 0.
 fn guid(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('-').collect();
-    let form = parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12]);
-    form && parts.iter().all(|p| hex(p)) && text != NIL
+    let lengths = text.split('-').map(str::len);
+    lengths.eq([8, 4, 4, 4, 12]) && text.split('-').all(hex) && text != NIL
 }
 
+/// Whether TEXT is an id as LVM makes them, of its alphabet of 64.
 fn lvm_id(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('-').collect();
-    // LVM's alphabet has 64.
-    let letter = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#');
-    let letters = |p: &&str| p.bytes().all(letter);
-    parts.iter().map(|p| p.len()).eq([6, 4, 4, 4, 4, 4, 6]) && parts.iter().all(letters)
+    let lengths = text.split('-').map(str::len);
+    let letter = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'-');
+    lengths.eq([6, 4, 4, 4, 4, 4, 6]) && text.bytes().all(letter)
 }
 
-impl<'a> Verify<'a> {
+/// Device mapper's name of the volume LV in the group VG: a `-` in either is
+/// doubled.  It is written out here, since a check of `volumes::dm_name` by itself
+/// would find nothing.
+fn dm_name(vg: &str, lv: &str) -> String {
+    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
+}
+
+/// KEY in a JSON pointer.
+pub(super) fn pointer(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
+}
+
+impl Verify<'_> {
     fn say(&mut self, path: &str, text: impl Into<String>) {
         self.faults.push(Fault {
             path: path.into(),
@@ -85,6 +106,7 @@ impl<'a> Verify<'a> {
         });
     }
 
+    /// Says TEXT of PATH unless OK.
     fn need(&mut self, ok: bool, path: &str, text: &str) {
         if !ok {
             self.say(path, text);
@@ -93,36 +115,35 @@ impl<'a> Verify<'a> {
 
     /// Check 1.
     fn system(&mut self) {
-        let l = self.layout;
-        self.need(
-            matches!(l.get_str("format"), Some(DRAFT | READY)),
-            "/format",
-            "is neither bko-holt nor bko-mondo-draft",
-        );
-        self.need(l.get_u64("schema") == Some(1), "/schema", "isn't 1");
-        let mode = l.str_at(&["firmware", "mode"]);
+        // autorewritten
+        let layout = self.layout;
+        let format = matches!(layout.get_str("format"), Some(DRAFT | READY));
+        let text = "is neither bko-holt nor bko-mondo-draft";
+        self.need(format, "/format", text);
+        let schema = layout.get_u64("schema") == Some(1);
+        self.need(schema, "/schema", "isn't 1");
+        let mode = layout.str_at(&["firmware", "mode"]);
         let mode = matches!(mode, Some("bios" | "uefi"));
         self.need(mode, "/firmware/mode", "is neither bios nor uefi");
-        let family = self.family();
-        self.need(
-            family.is_some(),
-            "/os",
-            "isn't a system that can be restored",
-        );
+        let known = self.family().is_some();
+        self.need(known, "/os", "isn't a system that can be restored");
     }
 
+    /// The system's family, if it is one that can be restored.
     fn family(&self) -> Option<Family> {
         let os = self.layout.get("os")?;
-        let get = |k| os.get_str(k).filter(|v| !v.is_empty());
+        let get = |key| os.get_str(key).filter(|value| !value.is_empty());
         let (version, codename) = (get("version_id"), get("version_codename"));
+        // One of them must be there, also for a system that is taken in any version.
         version.or(codename)?;
         refuse::family(get("id")?, version, codename)
     }
 
-    /// Check 16.
+    /// Check 16, for V at PATH and all that is in it.
     fn strings(&mut self, path: &str, v: &Value, depth: u32) {
-        if let Some(s) = v.as_str() {
-            let ok = s.len() < 4096 && !s.chars().any(char::is_control);
+        // autorewritten
+        if let Value::Str(text) = v {
+            let ok = text.len() < 4096 && !text.contains(char::is_control);
             self.need(ok, path, "has a control character, or is 4 KiB or longer");
         }
         // The parser has a limit of its own, but nothing here is deep.
@@ -130,21 +151,22 @@ impl<'a> Verify<'a> {
             self.say(path, "is too deep");
             return;
         }
-        for (i, v) in v.as_array().into_iter().flatten().enumerate() {
-            self.strings(&format!("{path}/{i}"), v, depth + 1);
-        }
-        for (k, v) in v.as_object().into_iter().flatten() {
-            if k.chars().any(char::is_control) {
-                self.say(path, "has a key with a control character");
+        match v {
+            Value::Arr(all) => {
+                for (i, v) in all.iter().enumerate() {
+                    self.strings(&format!("{path}/{i}"), v, depth + 1);
+                }
             }
-            self.strings(&format!("{path}/{}", pointer(k)), v, depth + 1);
+            Value::Obj(all) => {
+                for (key, v) in all {
+                    let ok = !key.contains(char::is_control);
+                    self.need(ok, path, "has a key with a control character");
+                    self.strings(&format!("{path}/{}", pointer(key)), v, depth + 1);
+                }
+            }
+            _ => {}
         }
     }
-}
-
-/// KEY in a JSON pointer.
-pub(super) fn pointer(key: &str) -> String {
-    key.replace('~', "~0").replace('/', "~1")
 }
 
 fn disk_name(text: &str) -> bool {

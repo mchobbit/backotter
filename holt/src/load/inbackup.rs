@@ -132,26 +132,39 @@ fn unusable(snap: &str, why: &str, text: String) -> Problem {
         .with("snapshot", snap)
 }
 
-/// The backup of another machine than the dump's, by the name that its
-/// /etc/rc.conf (RC) sets.  A machine named by DHCP or by a variable has none
-/// there to compare, and a dump made on the rescue system has the rescue
-/// system's.
+/// The warning that snapshot SNAP is of another machine than the dump's
+/// (DUMPS), by the name that its /etc/rc.conf (RC) sets.  A machine named by
+/// DHCP or by a variable has none there to compare, and a dump made on the
+/// rescue system has the rescue system's.
 fn another_host(dumps: &str, rc: &str, snap: &str) -> Option<Note> {
-    let set = rc.lines().rev().find_map(|l| l.trim().strip_prefix("hostname="))?;
-    let set = set.split('#').next().unwrap_or(set).trim();
-    let set = set.trim_matches(['"', '\'']);
-    let short = |n: &str| n.split('.').next().unwrap_or(n).to_ascii_lowercase();
-    if set.is_empty()
-        || set.contains(['$', '`', ' '])
-        || ["?", "", "backotter"].contains(&dumps)
-        || short(set) == short(dumps)
-    {
+    // autorewritten
+    // The last one stands, as sh reads it.
+    let value = rc
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("hostname="))?;
+    let set = up_to_first(value, '#').trim().trim_matches(['"', '\'']);
+
+    let not_a_name = set.is_empty() || set.contains(['$', '`', ' ']);
+    // (`?`: `Layout::hostname`'s for a dump without one.  `backotter`: the
+    // rescue system.)
+    let not_the_dumps_own = matches!(dumps, "?" | "" | "backotter");
+    // (One of the two may have its domain.)
+    let same = up_to_first(set, '.').eq_ignore_ascii_case(up_to_first(dumps, '.'));
+    if not_a_name || not_the_dumps_own || same {
         return None;
     }
     Some(Note::new(
         NoteCode::Other,
-        format!("WARNING: the layout is of a machine named {dumps}, and snapshot {snap} of the backup has one named {set}: go on only if that is the same machine, renamed; another machine's files in this layout don't make a system that starts"),
+        format!(
+            "WARNING: the layout is of a machine named {dumps}, and snapshot {snap} of the backup has one named {set}: go on only if that is the same machine, renamed; another machine's files in this layout don't make a system that starts"
+        ),
     ))
+}
+
+/// TEXT before its first END, or all of it.
+fn up_to_first(text: &str, end: char) -> &str {
+    text.split_once(end).map_or(text, |(before, _)| before)
 }
 
 #[cfg(test)]

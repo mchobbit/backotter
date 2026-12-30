@@ -44,9 +44,10 @@ use super::report::Report;
 use super::{Host, Opened, Opening, Start, open_repository};
 use crate::exit::{Exit, Stop};
 use crate::rustic::parse::is_id;
-use crate::rustic::{Checked, ReadData, Snapshot, TagChange, UNCHECKED};
+use crate::rustic::{Checked, ReadData, Rustic, Snapshot, TagChange, UNCHECKED};
 use crate::state;
 use crate::store::{self, Machine, TakenOut};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
@@ -331,20 +332,23 @@ fn drop_packs(
     Ok(())
 }
 
-/// Step 4 of the repair: a check without `--read-data` of each snapshot
-/// not tagged `bko-damaged`; those whose blobs or trees are now missing
-/// tagged `bko-unchecked` and `bko-damaged`.  How many were, a backup
-/// counted once (a cut tag change can leave two copies of it).
+/// Step 4 of the repair: each snapshot not tagged `bko-damaged` checked
+/// without `--read-data`, and tagged `bko-unchecked` and `bko-damaged` when
+/// its blobs or trees are missing.  How many were tagged, a backup counted
+/// once (a tag change that was cut short can leave two copies of it).
 ///
 /// # Errors
 ///
-/// A check or tag that failed, or a snapshot whose check failed otherwise
-/// (the mark then stays).
-fn tag_lost(r: &crate::rustic::Rustic, rep: &mut Report) -> Result<usize, Stop> {
-    // The index `repair index` just wrote, from the drive.
+/// A check or a tag change that failed, at once; a snapshot whose check
+/// failed otherwise, once every snapshot was checked.  The repair ends there,
+/// so a damage mark stays.
+fn tag_lost(r: &Rustic, rep: &mut Report) -> Result<usize, Stop> {
+    // autorewritten
+    // The index as the drive has it: `repair index` may just have written it.
     r.fresh().map_err(|e| failed("check_failed", e))?;
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-    let mut tagged_damaged = std::collections::BTreeSet::new();
+    let as_damaged = TagChange::Add(vec![UNCHECKED.into(), DAMAGED_TAG.into()]);
+    let mut tagged = BTreeSet::new();
     let mut other = Vec::new();
     for s in snaps.iter().filter(|s| !s.has_tag(DAMAGED_TAG)) {
         let c = r
@@ -353,72 +357,70 @@ fn tag_lost(r: &crate::rustic::Rustic, rep: &mut Report) -> Result<usize, Stop> 
         match lost(&c) {
             Lost::Nothing => {}
             Lost::Data => {
-                let t = r
-                    .tag(
-                        &s.id,
-                        &TagChange::Add(vec![UNCHECKED.into(), DAMAGED_TAG.into()]),
-                    )
+                let now = r
+                    .tag(&s.id, &as_damaged)
                     .map_err(|e| failed("tag_failed", e))?;
                 rep.say(&format!(
                     "snapshot {} lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now {})",
-                    s.id, t.id
+                    s.id, now.id
                 ));
-                tagged_damaged.insert((s.first_id(), &s.tree));
+                tagged.insert((s.first_id(), &s.tree));
             }
             Lost::Other(lines) => other.push(format!("snapshot {}: {}", s.id, lines.join("; "))),
         }
     }
-    if other.is_empty() {
-        Ok(tagged_damaged.len())
-    } else {
-        Err(failed(
+    if !other.is_empty() {
+        return Err(failed(
             "check_failed",
             format!(
                 "a snapshot's check failed otherwise, so the repository stays marked damaged: {}",
                 other.join(" / ")
             ),
-        ))
+        ));
     }
+    Ok(tagged.len())
 }
 
 /// What a check without `--read-data` of one snapshot says it lost.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Lost {
     Nothing,
-    /// Blobs or trees the index no longer has: tagged `bko-damaged`.
+    /// Blobs or trees the index no longer has.
     Data,
-    /// It failed otherwise (its first lines): not damage this repair can
-    /// tell, so the mark stays.
+    /// The check failed otherwise (its first errors): nothing says that the
+    /// snapshot is damaged, nor that it is whole.
     Other(Vec<String>),
 }
 
+/// What the check C says: anything missing decides, whatever else it found.
 pub(crate) fn lost(c: &Checked) -> Lost {
-    if c.findings.missing_blobs > 0 || c.findings.missing_trees > 0 {
-        Lost::Data
-    } else if c.passed {
-        Lost::Nothing
-    } else {
-        Lost::Other(
-            c.findings
-                .errors
-                .iter()
-                .filter(|e| !e.contains("check found errors"))
-                .take(5)
-                .cloned()
-                .collect(),
-        )
+    // autorewritten
+    let found = &c.findings;
+    if found.missing_blobs > 0 || found.missing_trees > 0 {
+        return Lost::Data;
     }
+    if c.passed {
+        return Lost::Nothing;
+    }
+    // Without rustic-bko's last line, which only says that there were some.
+    let errors = found
+        .errors
+        .iter()
+        .filter(|e| !e.contains("check found errors"));
+    Lost::Other(errors.take(5).cloned().collect())
 }
 
-/// Each pack of IDS taken out of the machine M's repository
-/// (`Machine::take_out_pack`: into `damaged-packs/`, kept), each said; one
+/// The packs IDS (whole IDs) moved out of the repository of the machine M
+/// (`Machine::take_out_pack`: into `damaged-packs/`, kept), each said.  One
 /// that is gone already (lost, or moved by a repair that was stopped) is
-/// said and left to `repair index`.
+/// said too, and left to `repair index`.
 ///
 /// # Errors
 ///
-/// A pack's file couldn't be moved.
+/// A pack's file couldn't be moved; those before it are out by then, and
+/// those after it aren't tried.
 pub fn take_out(m: &Machine, ids: &[String], say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+    // autorewritten
     for id in ids {
         match m.take_out_pack(id).map_err(|e| failed("repair", e))? {
             TakenOut::Moved(to) => say(&format!(

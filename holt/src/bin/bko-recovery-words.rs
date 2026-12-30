@@ -8,7 +8,8 @@
 
 use bko_holt::recovery::{self, Words};
 use bko_holt::{eprint, eprintln, print, println};
-use std::io::{IsTerminal, Read, Write};
+use std::ffi::OsString;
+use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
 const USAGE: &str = "Usage: bko-recovery-words new
@@ -37,146 +38,164 @@ aren't a recovery key (or there's no random source), 2 for bad arguments.
 
 fn main() -> ExitCode {
     let code = command();
-    // Words that didn't get out aren't a new key.
+    // Words that didn't get out aren't a new key.  (Only a command that
+    // succeeds writes to standard output: no other status is lost here.)
     if let Some(e) = print::lost() {
         eprintln!("bko-recovery-words: standard output: {e}");
-        if code == ExitCode::SUCCESS {
-            return ExitCode::from(1);
-        }
+        return ExitCode::from(1);
     }
     code
 }
 
+/// Does what the arguments say, and gives the exit status for it.
 fn command() -> ExitCode {
+    // autorewritten
     // Not std::env::args(), whose panic would echo the argument.
-    let Ok(args) = std::env::args_os()
-        .skip(1)
-        .map(std::ffi::OsString::into_string)
-        .collect::<Result<Vec<String>, _>>()
-    else {
+    let args = std::env::args_os().skip(1).map(OsString::into_string);
+    let Ok(args) = args.collect::<Result<Vec<_>, _>>() else {
         return usage_error("an argument isn't UTF-8 text");
     };
-    match args.first().map(String::as_str) {
-        Some("new") if args.len() == 1 => new(),
-        Some("new" | "check")
-            if matches!(args.get(1).map(String::as_str), Some("-h" | "--help")) =>
-        {
+    let args_str: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args_str[..] {
+        ["-h" | "--help"] | ["new" | "check", "-h" | "--help", ..] => {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("check") => check(&args[1..]),
-        Some("-h" | "--help") if args.len() == 1 => {
-            print!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Some("-V" | "--version") if args.len() == 1 => {
+        ["-V" | "--version"] => {
             println!(
                 "bko-recovery-words (bko-holt {})",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
         }
-        Some("new") => usage_error("new takes no arguments"),
+        ["new"] => new(),
+        ["new", ..] => usage_error("new takes no arguments"),
+        ["check", ..] => check(&args[1..]),
+        [] => usage_error("say new or check"),
         // Not echoed: it may be the words, given without "check".
-        Some(_) => usage_error("unknown arguments: say new or check"),
-        None => usage_error("say new or check"),
+        _ => usage_error("unknown arguments: say new or check"),
     }
 }
 
+/// Says WHY the arguments are bad, then the usage; gives their exit status.
 fn usage_error(why: &str) -> ExitCode {
     eprint!("bko-recovery-words: {why}\n\n{USAGE}");
     ExitCode::from(2)
 }
 
-/// `new`: the words on one line, then numbered, four to a row.
+/// `new`: prints a new recovery key.
 fn new() -> ExitCode {
-    let w = match recovery::generate() {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("bko-recovery-words: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let mut shown = show_new(&w);
-    print!("{shown}");
-    recovery::zeroize_string(&mut shown);
-    ExitCode::SUCCESS
-}
-
-fn show_new(w: &Words) -> String {
-    let words = w.words();
-    let mut pw = recovery::password(w);
-    let mut s = format!("Recovery key: {pw}\n\n");
-    recovery::zeroize_string(&mut pw);
-    for row in words.chunks(4).enumerate() {
-        let mut line: String = row
-            .1
-            .iter()
-            .enumerate()
-            .map(|(i, x)| format!("{:>4} {:<10}", 4 * row.0 + i + 1, x))
-            .collect();
-        s += line.trim_end();
-        s.push('\n');
-        recovery::zeroize_string(&mut line);
-    }
-    s += "\nWrite them down in this order.  Typed back, the first 4 letters of each\nword are enough.  Keep them as safe as the passphrase: they open the\nrepository without it.\n";
-    s
-}
-
-/// `check [WORD...]`: the words from the arguments, or else from standard
-/// input (on a terminal, lines until there are 12 words or one is empty).
-fn check(args: &[String]) -> ExitCode {
-    let mut text = String::new();
-    if !args.is_empty() {
-        text = args.join(" ");
-    } else if std::io::stdin().is_terminal() {
-        eprint!("Recovery key (12 words, on one line or more): ");
-        let _ = std::io::stderr().flush();
-        loop {
-            let mut line = String::new();
-            match std::io::stdin().read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    recovery::zeroize_string(&mut line);
-                    recovery::zeroize_string(&mut text);
-                    eprintln!("bko-recovery-words: couldn't read the words");
-                    return ExitCode::from(1);
-                }
-            }
-            text += &line;
-            let stop = line.trim().is_empty() || recovery::typed_count(&text) >= recovery::COUNT;
-            recovery::zeroize_string(&mut line);
-            if stop {
-                break;
-            }
-        }
-    } else if std::io::stdin()
-        .take(64 * 1024)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        recovery::zeroize_string(&mut text);
-        eprintln!("bko-recovery-words: couldn't read the words from standard input");
-        return ExitCode::from(1);
-    }
-    let res = recovery::check(&text);
-    recovery::zeroize_string(&mut text);
-    match res {
-        Ok(w) => {
-            let mut pw = recovery::password(&w);
-            println!("OK: {pw}");
-            recovery::zeroize_string(&mut pw);
+    // autorewritten
+    match recovery::generate() {
+        Ok(key) => {
+            let mut shown = show_new(&key);
+            print!("{shown}");
+            recovery::zeroize_string(&mut shown);
             ExitCode::SUCCESS
         }
-        Err(p) => {
-            // It shows what was typed: wiped once printed.
-            let mut m = p.to_string();
-            for line in m.lines() {
-                eprintln!("bko-recovery-words: {line}");
-            }
-            recovery::zeroize_string(&mut m);
+        Err(e) => {
+            eprintln!("bko-recovery-words: {e}");
             ExitCode::from(1)
         }
     }
+}
+
+/// KEY as `new` prints it: its words on one line, then numbered, four to a
+/// row, and what to do with them.  The caller wipes it.
+fn show_new(key: &Words) -> String {
+    // autorewritten
+    use std::fmt::Write as _;
+
+    // Room for all of it (under 500 bytes): growing would leave copies of
+    // the words behind, unwiped.
+    let mut shown = String::with_capacity(512);
+    let mut password = recovery::password(key);
+    // Writing to a String can't fail.
+    let _ = write!(shown, "Recovery key: {password}\n\n");
+    recovery::zeroize_string(&mut password);
+    for (n, word) in (1..).zip(key.words()) {
+        let _ = write!(shown, "{n:>4} {word:<10}");
+        if n % 4 == 0 {
+            shown.truncate(shown.trim_end().len());
+            shown.push('\n');
+        }
+    }
+    shown += "\n\
+        Write them down in this order.  Typed back, the first 4 letters of each\n\
+        word are enough.  Keep them as safe as the passphrase: they open the\n\
+        repository without it.\n";
+    shown
+}
+
+/// `check [WORD...]`: whether the words, from the arguments or else from
+/// standard input, are a recovery key: prints them in full, or what's wrong.
+fn check(args: &[String]) -> ExitCode {
+    // autorewritten
+    let typed = if !args.is_empty() {
+        Some(args.join(" "))
+    } else if std::io::stdin().is_terminal() {
+        ask()
+    } else {
+        piped()
+    };
+    let Some(mut text) = typed else {
+        return ExitCode::from(1);
+    };
+    let checked = recovery::check(&text);
+    recovery::zeroize_string(&mut text);
+    match checked {
+        Ok(key) => {
+            let mut password = recovery::password(&key);
+            println!("OK: {password}");
+            recovery::zeroize_string(&mut password);
+            ExitCode::SUCCESS
+        }
+        Err(problem) => {
+            // It shows what was typed: wiped once printed.
+            let mut why = problem.to_string();
+            for line in why.lines() {
+                eprintln!("bko-recovery-words: {line}");
+            }
+            recovery::zeroize_string(&mut why);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// What someone types on the terminal: lines until there are 12 words, or an
+/// empty one, or the end of the input.  None, once it has said so, when it
+/// can't be read.
+fn ask() -> Option<String> {
+    // autorewritten
+    eprint!("Recovery key (12 words, on one line or more): ");
+    // Room for a terminal's longest line: growing leaves copies, unwiped.
+    let mut text = String::with_capacity(4096);
+    while recovery::typed_count(&text) < recovery::COUNT {
+        let start = text.len();
+        if std::io::stdin().read_line(&mut text).is_err() {
+            recovery::zeroize_string(&mut text);
+            eprintln!("bko-recovery-words: couldn't read the words");
+            return None;
+        }
+        // At the end of the input the line is empty too.
+        if text[start..].trim().is_empty() {
+            break;
+        }
+    }
+    Some(text)
+}
+
+/// Standard input's text, its first 64 KiB at most.  None, once it has said
+/// so, when it can't be read or isn't UTF-8.
+fn piped() -> Option<String> {
+    // autorewritten
+    // Room for any key as typed, for the same reason as in `ask`.
+    let mut text = String::with_capacity(4096);
+    let mut input = std::io::stdin().take(64 * 1024);
+    if input.read_to_string(&mut text).is_err() {
+        recovery::zeroize_string(&mut text);
+        eprintln!("bko-recovery-words: couldn't read the words from standard input");
+        return None;
+    }
+    Some(text)
 }

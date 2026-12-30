@@ -8,9 +8,10 @@
 //! lock (`BKO_HOLT_NO_COMMIT`) allows it.
 
 use crate::json::{Obj, Value};
-use crate::load::jsonout;
+use crate::load::jsonout::{self, ErrorCode};
 use crate::recovery::{self, Problem};
 use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsFd;
 
 pub const USAGE: &str = "Usage: bko-holt recovery-words OUT --json
 
@@ -38,93 +39,126 @@ pub const STDIN_MAX: usize = 1024;
 /// The most suggestions a word gets in the document.
 pub const SUGGEST_MAX: usize = 3;
 
+/// Why the words weren't judged at all: the error document's code, and the
+/// line on standard error, without the command's name.  The line never
+/// quotes an argument that may be a word of the key.
+type Refusal = (ErrorCode, String);
+
 /// `bko-holt recovery-words ARGS`: the exit status.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     if jsonout::asks_for_help(args, &[]) {
         print!("{USAGE}");
         return 0;
     }
-    let refuse = |code: jsonout::ErrorCode, line: String, json: bool| -> u8 {
+    let json = jsonout::find_json_flag(args, &[]).is_some();
+    answer(args, json).unwrap_or_else(|(code, why)| {
+        let line = format!("bko-holt recovery-words: {why}");
         if json {
             jsonout::write_stdout(&jsonout::error_doc(2, code, &line));
         }
         eprintln!("{line}");
         2
-    };
-    let json = jsonout::find_json_flag(args, &[]).is_some();
-    if let Some(e) = jsonout::schema_error(args, &[]) {
-        return refuse(
-            jsonout::ErrorCode::SchemaUnknown,
-            format!("bko-holt recovery-words: {e}"),
-            true,
-        );
-    }
-    let rest: Vec<&String> = args.iter().filter(|a| !jsonout::is_json_flag(a)).collect();
-    // Not echoed: a word given as an argument would be in what this prints.
-    let out = match rest.as_slice() {
-        [o] if !o.starts_with('-') => o.as_str(),
-        _ => return refuse(jsonout::ErrorCode::BadArgs, "bko-holt recovery-words: give the file to write, then --json; the words go on standard input".into(), json),
-    };
+    })
+}
+
+/// Judges the words on standard input, as ARGS ask, and writes the document:
+/// the exit status.  JSON is whether --json is among ARGS.
+fn answer(args: &[String], json: bool) -> Result<u8, Refusal> {
+    // autorewritten
+    let out = only_argument(args)?;
     if !json {
+        // Without --json there is no document, so the usage goes with the line.
         eprint!(
             "bko-holt recovery-words: say --json: it writes its verdict as JSON, for bko-rescue\n\n{USAGE}"
         );
-        return 2;
+        return Ok(2);
     }
-    // OUT is echoed only once it's absolute: a word typed in its place
-    // (`recovery-words legal --json`) would be in what this prints.
-    if !std::path::Path::new(out).is_absolute() {
-        return refuse(jsonout::ErrorCode::OutUnsafe, "bko-holt recovery-words: OUT isn't an absolute path (the words go on standard input, never as an argument)".into(), true);
-    }
-    if let Some(why) = out_unsafe(out) {
-        return refuse(
-            jsonout::ErrorCode::OutUnsafe,
-            format!("bko-holt recovery-words: {out}: {why}"),
-            true,
-        );
-    }
+    let out = good_out(out)?;
     // No core dumps: this process holds the words and the password they
     // stand for (Secrets, item 10), whatever limit its parent set.
     crate::sys::no_core_dumps();
-    if std::io::stdin().is_terminal() {
-        return refuse(
-            jsonout::ErrorCode::BadArgs,
-            "bko-holt recovery-words: the words go on standard input, a pipe: it asks nothing"
-                .into(),
-            true,
+    let mut text = typed_words()?;
+    let (doc, status) = verdict(&text, out);
+    recovery::zeroize_string(&mut text);
+    jsonout::write_stdout(&jsonout::line(&doc));
+    Ok(status)
+}
+
+/// The one argument ARGS have beside --json: OUT, not looked at yet.
+fn only_argument(args: &[String]) -> Result<&str, Refusal> {
+    // autorewritten
+    if let Some(why) = jsonout::schema_error(args, &[]) {
+        return refused(ErrorCode::SchemaUnknown, why);
+    }
+    let others: Vec<&String> = args.iter().filter(|a| !jsonout::is_json_flag(a)).collect();
+    match others[..] {
+        [out] if !out.starts_with('-') => Ok(out),
+        // Not echoed: a word given as an argument would be in what this prints.
+        _ => refused(
+            ErrorCode::BadArgs,
+            "give the file to write, then --json; the words go on standard input",
+        ),
+    }
+}
+
+/// OUT's path, when it can be written.
+fn good_out(out: &str) -> Result<&std::path::Path, Refusal> {
+    // autorewritten
+    // It is echoed only once it's absolute: a word typed in its place
+    // (`recovery-words legal --json`) would be in what this prints.
+    let path = std::path::Path::new(out);
+    if !path.is_absolute() {
+        return refused(
+            ErrorCode::OutUnsafe,
+            "OUT isn't an absolute path (the words go on standard input, never as an argument)",
+        );
+    }
+    match out_unsafe(out) {
+        Some(why) => refused(ErrorCode::OutUnsafe, format!("{out}: {why}")),
+        None => Ok(path),
+    }
+}
+
+/// The words as typed, from standard input: at most `STDIN_MAX` bytes.
+/// They are a secret, which the caller wipes.
+fn typed_words() -> Result<String, Refusal> {
+    // autorewritten
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return refused(
+            ErrorCode::BadArgs,
+            "the words go on standard input, a pipe: it asks nothing",
         );
     }
     // Room for all of it at once: a buffer that grows would leave unwiped
     // copies of the words behind in the memory it freed.  Read through a
-    // copy of descriptor 0, not Stdin, whose buffer would keep them.
+    // copy of descriptor 0, not Stdin, whose buffer would keep them.  The
+    // one byte more tells too many from just enough.
     let mut raw = Vec::with_capacity(STDIN_MAX + 1);
-    let read = {
-        use std::os::fd::AsFd;
-        std::io::stdin()
-            .as_fd()
-            .try_clone_to_owned()
-            .map(std::fs::File::from)
-            .and_then(|f| f.take(STDIN_MAX as u64 + 1).read_to_end(&mut raw))
-    };
-    if read.is_err() || raw.len() > STDIN_MAX {
-        recovery::zeroize_bytes(&mut raw);
-        let why = if read.is_err() {
-            "standard input can't be read".to_string()
-        } else {
-            format!("more than {STDIN_MAX} bytes on standard input")
-        };
-        return refuse(
-            jsonout::ErrorCode::BadArgs,
-            format!("bko-holt recovery-words: {why}"),
-            true,
-        );
-    }
-    let mut text = String::from_utf8_lossy(&raw).into_owned();
+    let read = stdin.as_fd().try_clone_to_owned().and_then(|fd| {
+        let mut input = std::fs::File::from(fd).take(STDIN_MAX as u64 + 1);
+        input.read_to_end(&mut raw)
+    });
+    let text = read.map(|len| {
+        let fits = len <= STDIN_MAX;
+        fits.then(|| String::from_utf8_lossy(&raw).into_owned())
+    });
+    // Whatever came of it: a failed read may have left some of the words.
     recovery::zeroize_bytes(&mut raw);
-    let (doc, code) = verdict(&text, std::path::Path::new(out));
-    recovery::zeroize_string(&mut text);
-    jsonout::write_stdout(&jsonout::line(&doc));
-    code
+    match text {
+        Ok(Some(text)) => Ok(text),
+        Ok(None) => refused(
+            ErrorCode::BadArgs,
+            format!("more than {STDIN_MAX} bytes on standard input"),
+        ),
+        Err(_) => refused(ErrorCode::BadArgs, "standard input can't be read"),
+    }
+}
+
+/// The refusal with CODE and WHY.
+fn refused<T>(code: ErrorCode, why: impl Into<String>) -> Result<T, Refusal> {
+    Err((code, why.into()))
 }
 
 /// Why OUT can't be written: not absolute, there already, or in a directory

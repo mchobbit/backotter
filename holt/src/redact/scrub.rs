@@ -100,6 +100,171 @@ impl<'a> Splice<'a> {
     }
 }
 
+/// Where a secret's value ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Values {
+    /// Free text: `"VALUE"`, `'VALUE'`, `\"VALUE\"` (to the next such
+    /// quote, an escaped one too), the rest of a JSON string that starts
+    /// with the item, or a word: to white space, or to a quote or backslash
+    /// that ends it (`text_value_end`); in a list of options (the key after
+    /// a `,`) to its `,` too.
+    Text,
+    /// As `Text`, and S is one item (a JSON string of boot.lilo's options,
+    /// `password=my pass phrase`), whose value at its start runs to its end.
+    Whole,
+    /// S is a mount's options field (fstab's fourth, mountinfo's): a value
+    /// runs to a `,` or white space, quotes and backslashes and all; `,,`
+    /// (mount.cifs's escaped comma) is in it.
+    MountOptions,
+}
+
+/// S with the secrets hidden that have one of the forms below, for anything
+/// bko-holt shows or logs: load's standard output and error, its text plan,
+/// every `--json` document and event, load.log (which the restored system
+/// keeps as /var/log/bko-holt), and every text of a bug report (`Redactor`).
+/// One rule for all of them:
+/// - a network mount's options field (`is_network_mount`) as
+///   `MOUNT_OPTIONS_MARK` whole, in fstab's, /proc/mounts', mountinfo's,
+///   findmnt's and mount(8)'s lines and a mount command's `-o`; another
+///   mount's options scrubbed as mount options (`scrub_mount_lines`);
+/// - a URL's password, `SCHEME://USER:PASS@`, as `REDACTED`
+///   (`load::plan::text_repo_redacted`, ext-audit 006);
+/// - dracut's iSCSI password, `netroot=iscsi:USER:PASS@`, and curlftpfs's,
+///   `curlftpfs#USER:PASS@`, as `PASSWORD_MARK` (`scrub_logins`);
+/// - the value of a `KEYS` item as `PASSWORD_MARK`: `KEY=VALUE`,
+///   `--KEY VALUE`, `"KEY": "VALUE"`, a line's `KEY: VALUE` (`COLON_KEYS`),
+///   and a user name's password in a list of options (`USER_KEYS`).
+///
+/// A key is a word of its own, in any case (or after `_` or `--`, not
+/// inside a word or a path), spaces or tabs around its `=`.  An empty
+/// value (lilo's `password=""`) is no password.  The dump keeps every
+/// such value, and load writes it, as it is; `plan_sha256` is over the
+/// commands, not this text (`RustAudit1` HD1-01, audit P-7).
+#[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
+pub fn scrub_passwords(s: &str) -> Cow<'_, str> {
+    scrub_secrets_as(s, Values::Text)
+}
+
+/// `scrub_passwords`, a value ended as MODE says.
+#[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
+pub(super) fn scrub_secrets_as(s: &str, mode: Values) -> Cow<'_, str> {
+    // An options field is hidden whole before a key in it is seen, and a
+    // URL's password before a login's.
+    let text = scrub_mount_lines(s);
+    let text = scrubbed_by(crate::load::plan::text_repo_redacted, text);
+    let text = scrubbed_by(scrub_logins, text);
+    scrubbed_by(|text| scrub_keys(text, mode), text)
+}
+
+/// What RULE makes of TEXT; TEXT itself, borrowed still if it was, when
+/// RULE finds nothing.
+fn scrubbed_by(rule: impl Fn(&str) -> Cow<'_, str>, text: Cow<'_, str>) -> Cow<'_, str> {
+    let changed = match rule(&text) {
+        Cow::Owned(changed) => Some(changed),
+        Cow::Borrowed(_) => None,
+    };
+    changed.map_or(text, Cow::Owned)
+}
+
+/// S with the password as `PASSWORD_MARK` in the two logins that are no
+/// URL's: an iSCSI root's on a kernel command line,
+/// `netroot=iscsi:USER:PASS[:USER:PASS]@SERVER:...`, in quotes or not, and
+/// fstab's `curlftpfs#USER:PASS@HOST`.
+fn scrub_logins(s: &str) -> Cow<'_, str> {
+    // autorewritten
+    /// What is before a login, and whether a `/` ends it, as a URL's: a
+    /// share's folder is after it (`curlftpfs#ftp://...` is a URL, hidden
+    /// already).
+    const BEFORE: [(&str, bool); 5] = [
+        ("root=iscsi:", false),
+        ("root=\"iscsi:", false),
+        ("root='iscsi:", false),
+        ("root=\\\"iscsi:", false),
+        ("curlftpfs#", true),
+    ];
+    let mut starts: Vec<(usize, bool)> = BEFORE
+        .iter()
+        .flat_map(|&(before, share)| {
+            s.match_indices(before)
+                .map(move |(i, _)| (i + before.len(), share))
+        })
+        .collect();
+    starts.sort_unstable();
+    let mut out = Splice::new(s);
+    for (start, share) in starts {
+        // Inside the password before it.
+        if start < out.done {
+            continue;
+        }
+        let rest = &s[start..];
+        let end = rest.find(|c: char| c.is_whitespace() || c == '"' || share && c == '/');
+        // To the last `@`: a password may have one.
+        let login = rest[..end.unwrap_or(rest.len())].rsplit_once('@');
+        if let Some((user, pass)) = login.and_then(|(login, _)| login.split_once(':'))
+            && !pass.is_empty()
+        {
+            let at = start + user.len() + 1;
+            out.replace(at..at + pass.len(), PASSWORD_MARK);
+        }
+    }
+    out.finish()
+}
+
+/// V with its secrets hidden, for a JSON document load prints or logs
+/// (`load::jsonout::line`): each string as `scrub_passwords` hides it (a
+/// string that is one item, `password=my pass phrase`, to its end); a
+/// mount's options fields (`mount_entry`) as `scrub_mount_lines` hides a
+/// line's; a string named by a key (`"password": "..."`), unless empty, as
+/// `PASSWORD_MARK`.  Object keys stay.
+#[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
+pub fn scrub_value(v: &Value) -> Value {
+    // autorewritten
+    match v {
+        Value::Str(s) => Value::Str(scrub_secrets_as(s, Values::Whole).into_owned()),
+        Value::Arr(a) => Value::Arr(a.iter().map(scrub_value).collect()),
+        Value::Obj(kv) => {
+            let mount = mount_entry(kv);
+            Value::Obj(
+                kv.iter()
+                    .map(|(k, x)| (k.clone(), hidden_member(k, x, mount)))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+/// `scrub_value` of X, the member K of an object that is what MOUNT says
+/// (`mount_entry`).
+fn hidden_member(k: &str, x: &Value, mount: Option<bool>) -> Value {
+    // autorewritten
+    let Value::Str(s) = x else {
+        return scrub_value(x);
+    };
+    match mount.filter(|_| MOUNT_OPTION_KEYS.contains(&k)) {
+        Some(true) => Value::Str(MOUNT_OPTIONS_MARK.to_string()),
+        Some(false) => Value::Str(scrub_keys(s, Values::MountOptions).into_owned()),
+        None if is_secret_key(k) && !s.is_empty() => Value::Str(PASSWORD_MARK.to_string()),
+        None => scrub_value(x),
+    }
+}
+
+/// The keys of a mount's options fields: fstab's and mountinfo's
+/// `options`, mountinfo's `super_options`.
+pub(super) const MOUNT_OPTION_KEYS: [&str; 2] = ["options", "super_options"];
+
+/// Whether the object KV is a mount, and then whether a network one
+/// (`is_network_mount`): an fstab line (`type` with `spec` or `file`) or a
+/// mountinfo one (`fstype`).
+pub(super) fn mount_entry(kv: &[(String, Value)]) -> Option<bool> {
+    let get = |k: &str| kv.iter().find(|(x, _)| x == k).map(|(_, v)| v);
+    let text = |k: &str| get(k).and_then(Value::as_str);
+    let in_fstab = || get("spec").or_else(|| get("file")).is_some();
+    let fstype = text("fstype").or_else(|| text("type").filter(|_| in_fstab()))?;
+    let source = text("source").or_else(|| text("spec")).unwrap_or("");
+    Some(is_network_mount(fstype, source))
+}
+
 /// The keys whose values are hidden, as `KEY=VALUE` and as a long
 /// option's `--KEY VALUE`: lilo.conf's `password=`, CIFS's `pass=`,
 /// `password2=` and `pass2=`, Ceph's `secret=` (audit r2bugreport-3),
@@ -126,177 +291,9 @@ const COLON_KEYS: &[&str] = &["password2", "password", "passphrase", "secret"];
 /// options, where the part after the `%` or `:` is hidden.
 const USER_KEYS: &[&str] = &["username", "user"];
 
-/// Where a secret's value ends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Values {
-    /// Free text: `"VALUE"`, `'VALUE'`, `\"VALUE\"`, the rest of a JSON
-    /// string that starts with the item, or a word: to white space, or to
-    /// a quote or backslash that ends it (`text_value_end`); in a list of
-    /// options (the key after a `,`) to its `,` too.
-    Text,
-    /// As `Text`, and S is one item (a JSON string of boot.lilo's options,
-    /// `password=my pass phrase`), whose value at its start runs to its end.
-    Whole,
-    /// S is a mount's options field (fstab's fourth, mountinfo's): a value
-    /// runs to a `,` or white space, quotes and backslashes and all; `,,`
-    /// (mount.cifs's escaped comma) is in it.
-    MountOptions,
-}
-
-/// S with every secret hidden, for anything bko-holt shows or logs: load's
-/// standard output and error, its text plan, every `--json` document and
-/// event, load.log (which the restored system keeps as /var/log/bko-holt),
-/// and every text of a bug report (`Redactor`).  One rule for all of them:
-/// - a network mount's options field (`is_network_mount`) as
-///   `MOUNT_OPTIONS_MARK` whole, in fstab's, /proc/mounts', mountinfo's,
-///   findmnt's and mount(8)'s lines and a mount command's `-o`; another
-///   mount's options scrubbed as mount options (`scrub_mount_lines`);
-/// - a URL's password, `SCHEME://USER:PASS@`, as `REDACTED`
-///   (`load::plan::text_repo_redacted`, ext-audit 006);
-/// - dracut's iSCSI password, `netroot=iscsi:USER:PASS@`, and curlftpfs's,
-///   `curlftpfs#USER:PASS@`, as `PASSWORD_MARK` (`scrub_logins`);
-/// - the value of a `KEYS` item as `PASSWORD_MARK`: `KEY=VALUE`,
-///   `--KEY VALUE`, `"KEY": "VALUE"`, a line's `KEY: VALUE` (`COLON_KEYS`),
-///   and a user name's password in a list of options (`USER_KEYS`).
-///
-/// A key is a word of its own, in any case (or after `_` or `--`, not
-/// inside a word or a path), spaces or tabs around its `=`.  An empty
-/// value (lilo's `password=""`) is no password.  The dump keeps every
-/// such value, and load writes it, as it is; `plan_sha256` is over the
-/// commands, not this text (`RustAudit1` HD1-01, audit P-7).
-#[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
-pub fn scrub_passwords(s: &str) -> Cow<'_, str> {
-    scrub_secrets_as(s, Values::Text)
-}
-
-/// `scrub_passwords`, a value ended as MODE says.
-#[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
-pub(super) fn scrub_secrets_as(s: &str, mode: Values) -> Cow<'_, str> {
-    let m = scrub_mount_lines(s);
-    let u = crate::load::plan::text_repo_redacted(&m);
-    let logins = scrub_logins(&u);
-    let k = scrub_keys(&logins, mode);
-    if matches!(
-        (&m, &u, &logins, &k),
-        (
-            Cow::Borrowed(_),
-            Cow::Borrowed(_),
-            Cow::Borrowed(_),
-            Cow::Borrowed(_)
-        )
-    ) {
-        return Cow::Borrowed(s);
-    }
-    Cow::Owned(k.into_owned())
-}
-
-/// S with the password as `PASSWORD_MARK` in the two logins that are no
-/// URL's: an iSCSI root's on a kernel command line,
-/// `netroot=iscsi:USER:PASS[:USER:PASS]@SERVER:...`, in quotes or not, and
-/// fstab's `curlftpfs#USER:PASS@HOST`.
-fn scrub_logins(s: &str) -> Cow<'_, str> {
-    const BEFORE: [&str; 5] = [
-        "root=iscsi:",
-        "root=\"iscsi:",
-        "root='iscsi:",
-        "root=\\\"iscsi:",
-        "curlftpfs#",
-    ];
-    let mut starts: Vec<usize> = BEFORE
-        .iter()
-        .flat_map(|pre| s.match_indices(pre).map(|(i, _)| i + pre.len()))
-        .collect();
-    starts.sort_unstable();
-    let mut out = String::new();
-    let mut copied = 0;
-    for st in starts {
-        // curlftpfs's as a URL's: to the folder (`curlftpfs#ftp://...` is
-        // one, hidden already).
-        let share = s[..st].ends_with('#');
-        let word = s[st..]
-            .split(|c: char| c.is_whitespace() || c == '"' || share && c == '/')
-            .next()
-            .unwrap_or("");
-        let Some((login, _)) = word.rsplit_once('@') else {
-            continue;
-        };
-        if let (true, Some((user, pass))) = (st >= copied, login.split_once(':')) {
-            if !pass.is_empty() {
-                out.push_str(&s[copied..=st + user.len()]);
-                out.push_str(PASSWORD_MARK);
-                copied = st + login.len();
-            }
-        }
-    }
-    if copied == 0 {
-        return Cow::Borrowed(s);
-    }
-    out.push_str(&s[copied..]);
-    Cow::Owned(out)
-}
-
-/// V with every secret hidden, for a JSON document load prints or logs
-/// (`load::jsonout::line`): each string as `scrub_passwords` hides it (a
-/// string that is one item, `password=my pass phrase`, to its end); a
-/// mount's options fields (`mount_entry`) as `scrub_mount_lines` hides a
-/// line's; a member named by a key (`"password": "..."`) as
-/// `PASSWORD_MARK`.  Object keys stay.
-#[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
-pub fn scrub_value(v: &Value) -> Value {
-    match v {
-        Value::Str(s) => Value::Str(scrub_secrets_as(s, Values::Whole).into_owned()),
-        Value::Arr(a) => Value::Arr(a.iter().map(scrub_value).collect()),
-        Value::Obj(kv) => {
-            let mount = mount_entry(kv);
-            Value::Obj(
-                kv.iter()
-                    .map(|(k, x)| {
-                        let x = match (mount, x) {
-                            (Some(net), Value::Str(s))
-                                if MOUNT_OPTION_KEYS.contains(&k.as_str()) =>
-                            {
-                                Value::Str(if net {
-                                    MOUNT_OPTIONS_MARK.to_string()
-                                } else {
-                                    scrub_keys(s, Values::MountOptions).into_owned()
-                                })
-                            }
-                            (_, Value::Str(s)) if is_secret_key(k) && !s.is_empty() => {
-                                Value::Str(PASSWORD_MARK.to_string())
-                            }
-                            _ => scrub_value(x),
-                        };
-                        (k.clone(), x)
-                    })
-                    .collect(),
-            )
-        }
-        other => other.clone(),
-    }
-}
-
 /// Whether K, a JSON member's name, is a secret's (`KEYS`, any case).
 pub(super) fn is_secret_key(k: &str) -> bool {
     KEYS.iter().any(|x| k.eq_ignore_ascii_case(x))
-}
-
-/// The keys of a mount's options fields: fstab's and mountinfo's
-/// `options`, mountinfo's `super_options`.
-pub(super) const MOUNT_OPTION_KEYS: [&str; 2] = ["options", "super_options"];
-
-/// Whether the object KV is a mount, and then whether a network one
-/// (`is_network_mount`): an fstab line (`type` with `spec` or `file`) or a
-/// mountinfo one (`fstype`).
-pub(super) fn mount_entry(kv: &[(String, Value)]) -> Option<bool> {
-    let get = |k: &str| {
-        kv.iter()
-            .find(|(x, _)| x == k)
-            .and_then(|(_, v)| v.as_str())
-    };
-    let has = |k: &str| kv.iter().any(|(x, _)| x == k);
-    let fstype = get("fstype").or_else(|| get("type").filter(|_| has("spec") || has("file")))?;
-    let source = get("source").or_else(|| get("spec")).unwrap_or("");
-    Some(is_network_mount(fstype, source))
 }
 
 /// The length of the shortest key (`pass`, `user`).

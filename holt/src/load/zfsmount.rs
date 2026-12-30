@@ -88,27 +88,33 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
     })
 }
 
-/// Whether MNTTAB (/etc/mnttab's text) already has R's mount, so there's
-/// nothing to do; an error when R can't be mounted as things are.
+/// Whether R's mount is there already, going by MNTTAB (/etc/mnttab's text),
+/// so that there's nothing to do; an error when something mounted now stands
+/// in its way.
 fn already_mounted(mnttab: &str, r: &Request) -> Result<bool, String> {
-    let rows = parse_mnttab(mnttab);
-    if let Some((src, _, fstype, options)) = rows.iter().rev().find(|m| m.1 == r.dir) {
-        if fstype != "zfs" || *src != r.dataset {
-            return Err(format!("{src} ({fstype}) is mounted at {} already", r.dir));
+    // autorewritten
+    let mounts = parse_mnttab(mnttab);
+    let is_ours = |special: &str, fstype: &str| fstype == "zfs" && special == r.dataset;
+
+    // Mounts at one directory cover each other: the last is the one in sight.
+    if let Some((special, at, fstype, options)) = mounts.iter().rfind(|m| m.1 == r.dir) {
+        if !is_ours(special, fstype) {
+            return Err(format!("{special} ({fstype}) is mounted at {at} already"));
         }
-        // The mount there is the other kind: a restore into it would fail,
-        // or a backup's wouldn't be read-only.
-        let other = if r.read_only { "rw" } else { "ro" };
-        if options.split(',').any(|o| o == other) {
+        // In a read-only mount a restore would fail; a read-write one doesn't
+        // give a backup the protection it asks for.  (The other options aren't
+        // looked at, and options that name neither ro nor rw pass.)
+        let unwanted = if r.read_only { "rw" } else { "ro" };
+        if options.split(',').any(|option| option == unwanted) {
             return Err(format!(
-                "{src} is mounted at {} already, but {other}: umount it first",
-                r.dir
+                "{special} is mounted at {at} already, but {unwanted}: umount it first"
             ));
         }
         return Ok(true);
     }
-    match rows.iter().find(|m| m.2 == "zfs" && m.0 == r.dataset) {
-        Some(m) => Err(format!("{} is mounted at {} already", r.dataset, m.1)),
+
+    match mounts.iter().find(|m| is_ours(&m.0, &m.2)) {
+        Some((dataset, at, ..)) => Err(format!("{dataset} is mounted at {at} already")),
         None => Ok(false),
     }
 }

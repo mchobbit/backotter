@@ -1,11 +1,13 @@
-//! No memory that app/restlogin.rs frees still holds the password.  A test
-//! program of its own: its allocator looks at what is freed.
+//! No memory that app/restlogin.rs frees, or app/sys.rs with what a job said,
+//! still holds the password.  A test program of its own: its allocator looks
+//! at what is freed.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
 use bko_rescue::app::restlogin::Address;
+use bko_rescue::app::sys::{Cmd, RealSys, Sys as _};
 use bko_rescue::secret::Secret;
 
 struct Watch;
@@ -99,4 +101,29 @@ fn no_freed_memory_holds_the_password() {
         let freed = freed_with_password(|| assert!(!has_password(&address.scrub(said.as_bytes()))));
         assert_eq!(freed, 0, "scrub: {said}");
     }
+}
+
+/// What a job wrote on standard error is wiped once the password is out of it.
+#[test]
+fn no_freed_memory_holds_what_a_job_said_of_it() {
+    // autorewritten
+    let dir = std::env::temp_dir().join(format!("bko-restlogin-job-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("repo-url");
+    std::fs::write(&file, format!("rest:http://m:{}@h/x", "%7C".repeat(40))).unwrap();
+    // More than one read's worth, so a buffer that grows would show too.
+    let script = "for i in 1 2 3 4 5 6 7 8; do echo \"no $RUSTIC_REPOSITORY\"; done >&2";
+    let mut cmd = Cmd::new("/bin/sh".as_ref(), vec!["-c".into(), script.into()]);
+    cmd.repo_file = Some(file);
+    let mut job = RealSys::new(dir.clone(), dir.clone()).start(cmd);
+    let mut said = None;
+    let freed = freed_with_password(|| {
+        while said.is_none() {
+            said = job.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(said.unwrap().stderr_text(), "no rest:http://m:REDACTED@h/x\n".repeat(8));
+    assert_eq!(freed, 0);
 }

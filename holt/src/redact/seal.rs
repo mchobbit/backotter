@@ -26,6 +26,10 @@ pub(super) struct Sealer {
     /// white space and drops byte-order marks, so ` data` is gpt/data),
     /// is left out, so the other label's subs keep its node.
     pub(super) nodes: Vec<(String, String, String)>,
+    /// Replaces every name but the key files', whose folders it is for
+    /// (`path`): it has them all before the first key file's pseudonym is
+    /// made.  A file's own name may be its folder's too (/etc/luks/luks).
+    pub(super) names: Redactor,
 }
 
 impl Sealer {
@@ -41,6 +45,7 @@ impl Sealer {
             bin_cores: HashMap::new(),
             bin_used: HashSet::new(),
             nodes: Vec::new(),
+            names: Redactor::default(),
         }
     }
 
@@ -331,6 +336,12 @@ impl Sealer {
     }
 
     pub(super) fn run(mut self) -> Redactor {
+        let key_file = |i: &Ident| matches!(i, Ident::Path(Kind::KeyFile, _));
+        if self.c.idents.iter().any(key_file) {
+            let mut others = self.c.clone();
+            others.idents.retain(|i| !key_file(i));
+            self.names = Self::new(others).run();
+        }
         let idents = std::mem::take(&mut self.c.idents);
         // Hostnames first: a label or VG name that holds one (md's
         // "host:0", Rocky's "rl_host") is redacted through it.

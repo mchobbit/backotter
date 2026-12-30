@@ -568,7 +568,10 @@ impl Seen<'_> {
         // refused as such.
         let mut files = facts.lvm_backups.values().filter_map(Found::here);
         let odd = files.any(|t| !t.odd.is_empty());
-        let more = !odd && kernel.len() > self.volumes.len() + self.apart().count();
+        // `mount` and `df` both list most of these, and one can be at many places.
+        let apart = self.apart().filter_map(|u| mapped(&u.device));
+        let apart: BTreeSet<&str> = apart.collect();
+        let more = !odd && kernel.len() > self.volumes.len() + apart.len();
         let swaps = facts.swaps.here().into_iter().flatten();
         let mut swaps = swaps.filter_map(|s| s.path.strip_prefix("/dev/"));
         let found = if more {
@@ -677,6 +680,7 @@ mod tests {
     use super::super::facts::{self, Esp, LvmDevice, Unused};
     use super::super::fdisk::TableKind::{Dos, Gpt};
     use super::super::gather::fixture;
+    use super::super::logfile;
     use super::super::lvm::{LvmGroup, LvmVolume, VgText};
     use super::super::silent::without;
     use super::super::tables::Swap;
@@ -1003,6 +1007,10 @@ mod tests {
         rlvm; no-fdisk; partition dm-2 => count /dev/dm-2
         rlvm; no-fdisk; partition dm-2; thin t /dev/vda3 => ok
         rlvm; no-fdisk; partition dm-2; mount /dev/mapper/a /mnt/a ext4 => ok
+        # Each name once, at however many places.
+        rlvm; no-fdisk; partition dm-2; partition dm-3; mount /dev/mapper/a /mnt/a ext4; mount /dev/mapper/a /mnt/b ext4 => count /dev/dm-3
+        rlvm; no-fdisk; partition dm-2; partition dm-3; mount /dev/mapper/a /mnt/a ext4; df /dev/disk/by-id/dm-name-a /mnt/a ext4 => count /dev/dm-3
+        rlvm; no-fdisk; partition dm-2; partition dm-3; mount /dev/mapper/a /mnt/a ext4; mount /dev/mapper/b /mnt/b ext4 => ok
         no-fdisk; partition dm-0; partition dm-1; swap /dev/dm-7 => count /dev/dm-1
         no-fdisk; swap /dev/dm_dm-3; swap dm-1; swap /dev/dm-4; swap /dev/dm-5 => count /dev/dm-4
         # A type counts beside something of the system, and where nothing is in use.
@@ -1064,6 +1072,35 @@ mod tests {
         assert_eq!(apart(&with(changes)), all.into());
         // Nobody has counted the files there.
         assert_eq!(apart(&with(&format!("{changes}; no-mounts"))), [].into());
+    }
+
+    /// Both `mount` and `df` list a disk mounted by hand: that is one device, and explains
+    /// no second one.
+    #[test]
+    fn a_disk_beside_the_system_hides_no_other() {
+        let log = String::from_utf8(fixture::log("rlvm")).unwrap();
+        let with = |numbers: &[u8]| {
+            let mut text = String::new();
+            for l in log.split_inclusive('\n') {
+                text.push_str(l);
+                if l.starts_with("/dev/mapper/rl_rocky10--lvm-root on / ") {
+                    text.push_str("/dev/mapper/usb on /mnt/usb type ext4 (rw,relatime)\n");
+                } else if l.starts_with("/dev/mapper/rl_rocky10--lvm-root xfs ") {
+                    text.push_str("/dev/mapper/usb ext4 100000 40000 60000 40% /mnt/usb\n");
+                } else if l.ends_with(" dm-1\n") {
+                    let one = |n: &u8| format!(" 253 {n} 102400 dm-{n}\n");
+                    text.extend(numbers.iter().map(one));
+                }
+            }
+            let mut b = fixture::load("rlvm");
+            b.log = logfile::read(&mut text.as_bytes()).unwrap();
+            without(&mut b, "missing log fdisk");
+            let f = facts::read(&b);
+            assert_eq!(apart(&f).len(), 1);
+            said(check(&f))
+        };
+        assert_eq!(with(&[2]), "ok");
+        assert_eq!(with(&[2, 3]), whole("count /dev/dm-3"));
     }
 
     #[test]

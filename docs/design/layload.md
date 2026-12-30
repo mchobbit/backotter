@@ -1284,7 +1284,9 @@ restored system.
 `close` takes what is already closed as closed, so it can run again, and
 after a stop or a failure in an earlier stage (bko-rescue's Start again runs
 `--only close` first): with nothing mounted at the target itself it runs
-`bko-holt umount-tree` there instead of `umount --recursive`, and each
+`bko-holt umount-tree` there instead of `umount --recursive` (umount-tree
+first follows the links and `..` on the target's path, which mountinfo has
+without them; until 2026-12-30 it found nothing mounted there), and each
 closer asks first whether its pool is imported (`zpool list`), its mapping
 open (`cryptsetup status`), its group there (`vgs`) or its array's node
 there, and says so and goes on when it isn't.  What is there and won't let
@@ -1364,7 +1366,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--commit` lets the writing stages write.  Without it they print their
   commands.
 - `--map SRC=DST` maps a source disk (its kernel name in the JSON, e.g. `vda`)
-  to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).
+  to a target disk (`/dev/nvme0n1`, or a `/dev/disk/by-id` link).  A path
+  that leads to no device is no disk, even if its last part is a disk's
+  name (`/mnt/backups/sda`).
 - `--erase DEV` allows a target disk that isn't blank to be wiped.  It names
   the whole disk, once per disk, in any form `--map` takes (`/dev/sdb`,
   `sdb`, or a `/dev/disk/by-id` link).  There's no "erase everything" flag.
@@ -1585,8 +1589,10 @@ The tool erases disks.  So:
    counts (in status, as one of the disks the stage is done on or not) only
    by its record, which says the disk was wiped.  The target is named by
    what sysfs says of it, which holds while the disk stays attached: its
-   kernel name, its size, and the serial and WWID its driver gives
-   (`device/serial`, `device/wwid`, empty when there are none); not by
+   kernel name, its size, and its serial and WWID: its driver's
+   (`device/serial`, `device/wwid`), else the block device's own
+   (`/sys/block/NAME/serial`, a virtio disk's; `/sys/block/NAME/wwid`, an
+   NVMe namespace's), empty when there are none; not by
    udev's `ID_SERIAL_SHORT` or `ID_WWN`, which change with udev's database
    and would make a rerun wipe a disk load had restored.  The source's own
    disk as found has the source's table (or, with no table, the source's

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::secret::Secret;
+use crate::secret::{wipe, Secret};
 
 /// The environment's variables a child may get from ours: only those the
 /// pty tests' fakes read (`FAKE_BKO_HOLT_*`), which nothing on a stick
@@ -500,19 +500,14 @@ impl RealJob {
         // autorewritten
         self.ssh.end();
         let (stdout, too_big) = read_capped(&self.files.out, self.max, false);
-        let (stderr, _) = read_capped(&self.files.err, 64 * 1024, true);
+        let (mut stderr, _) = read_capped(&self.files.err, 64 * 1024, true);
+        if let Some(a) = &self.address {
+            let scrubbed = a.scrub(&stderr);
+            wipe(&mut stderr);
+            stderr = scrubbed;
+        }
         self.files.wipe();
-        self.done = Some(Output {
-            code,
-            stdout: if too_big { Vec::new() } else { stdout },
-            stderr: match &self.address {
-                Some(a) => a.scrub(&stderr),
-                None => stderr,
-            },
-            too_big,
-            timed_out: self.timed_out,
-            not_started: None,
-        });
+        self.done = Some(Output { code, stdout: if too_big { Vec::new() } else { stdout }, stderr, too_big, timed_out: self.timed_out, not_started: None });
     }
 }
 
@@ -572,7 +567,9 @@ fn read_capped(path: &Path, max: usize, tail: bool) -> (Vec<u8>, bool) {
         use std::io::{Seek, SeekFrom};
         let _ = f.seek(SeekFrom::Start((len - max) as u64));
     }
-    let mut b = Vec::new();
+    // Room for all of it: growing would leave copies behind, with what a
+    // caller wipes (`RealJob::finish`).
+    let mut b = Vec::with_capacity(len.min(max) + 2);
     let _ = (&mut f).take(max as u64 + 1).read_to_end(&mut b);
     let over = b.len() > max;
     b.truncate(max);

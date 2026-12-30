@@ -445,22 +445,18 @@ fn hashed_target(source: &str, t: &TargetDisk, sys: &Sys) -> Obj {
         .set("wwid", wwid)
 }
 
-/// What the kernel says target T is, for `plan_sha256`: the serial and the
-/// WWID its driver gives in sysfs (NAME/device), empty where it gives none.
-/// Off Linux, the scan's.  `target::kernel_identity`, which the partition
-/// record goes by, takes NAME/serial and NAME/wwid (a virtio disk's) where
-/// the driver gives none, and no serial on OpenBSD and NetBSD.
+/// The serial and the WWID of target T, for `plan_sha256`, empty where it has
+/// none.  On Linux those the partition record goes by
+/// (`target::kernel_identity`).  Off Linux the scan's, OpenBSD's and NetBSD's
+/// serial too, which that leaves out: the partition stage writes it, but
+/// between a plan's review and its run it tells one disk from another.
 fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
     // autorewritten
-    if crate::other::Family::current().is_some() {
-        let or_empty = |id: &Option<String>| id.clone().unwrap_or_default();
-        return (or_empty(&t.b.serial), or_empty(&t.b.wwid));
+    if crate::other::Family::current().is_none() {
+        return target::kernel_identity(sys, t);
     }
-    let attr = |name: &str| {
-        sys.read_trim(&format!("/sys/block/{}/device/{name}", t.b.name))
-            .unwrap_or_default()
-    };
-    (attr("serial"), attr("wwid"))
+    let or_empty = |id: &Option<String>| id.clone().unwrap_or_default();
+    (or_empty(&t.b.serial), or_empty(&t.b.wwid))
 }
 
 /// What a disk here is, as the plan's targets and candidates both say it.
@@ -2160,8 +2156,8 @@ mod tests {
 
     // ---- the plan's hash ---------------------------------------------------
 
-    /// The hash is of this text, whatever wrote it: an older bko-holt's plan
-    /// has the same.
+    /// The hash is of this text, whatever wrote it: a bko-holt that hashes
+    /// another takes every plan reviewed with this one for a changed one.
     #[test]
     fn what_the_plan_hash_is_over() {
         // autorewritten
@@ -2169,8 +2165,14 @@ mod tests {
         on.tree
             .file("/sys/block/vdb/device/serial", " K1\n")
             .file("/sys/block/vdb/device/wwid", "naa.5\n")
-            // (udev's word for vdc isn't the kernel's.)
-            .file("/run/udev/data/b253:32", "E:ID_SERIAL_SHORT=SER2\n");
+            // The driver's come before the block device's own, the only ones
+            // that virtio (a serial) and some NVMe (a WWID) have.
+            .file("/sys/block/vdb/serial", "V1\n")
+            .file("/sys/block/vdb/wwid", "eui.1\n")
+            .file("/sys/block/vdc/serial", " V2\n")
+            .file("/sys/block/vdc/wwid", "eui.2\n")
+            // (udev's word for sda isn't the kernel's.)
+            .file("/run/udev/data/b8:0", "E:ID_SERIAL_SHORT=SER3\n");
         let l = layout(&sample::bios_mbr());
         let (_, mut p) = on.check(&l, "--map vda=vdb");
         let mut kept = Cmd::new(&["header-back", "/here/vda3.hdr"]);
@@ -2183,6 +2185,7 @@ mod tests {
         ];
         p.mapping.pairs.push(("vdy".into(), "gone".into()));
         p.mapping.pairs.push(("vdz".into(), "vdc".into()));
+        p.mapping.pairs.push(("vdx".into(), "sda".into()));
         let text = format!(
             r#"{{"stages": [
                 {{"stage": "format", "commands": [
@@ -2194,7 +2197,8 @@ mod tests {
                     {{"kind": "write", "argv": [], "env": [], "path": "/t/f", "dev": null, "stdin_sha256": "{}"}}]}}],
               "targets": [
                 {{"source": "vda", "node": "vdb", "by_id": "/dev/disk/by-id/virtio-SER1", "size_bytes": 17179869184, "serial": "K1", "wwid": "naa.5"}},
-                {{"source": "vdz", "node": "vdc", "by_id": null, "size_bytes": 8589934592, "serial": "", "wwid": ""}}]}}"#,
+                {{"source": "vdz", "node": "vdc", "by_id": null, "size_bytes": 8589934592, "serial": "V2", "wwid": "eui.2"}},
+                {{"source": "vdx", "node": "sda", "by_id": null, "size_bytes": 15360000000, "serial": "", "wwid": ""}}]}}"#,
             sha256_hex("né".as_bytes()),
             sha256_hex(b"x")
         );
@@ -2202,6 +2206,28 @@ mod tests {
             plan_sha256(&p.built, &p.mapping, &p.system, &on.sys),
             sha256_hex(parsed(&text).compact().as_bytes())
         );
+    }
+
+    /// A disk swapped for one of the same size, under the same name and with
+    /// no by-id link, that only the block device's own serial or WWID tells
+    /// apart (a virtio disk's, an NVMe namespace's): `plan_changed`.
+    #[test]
+    fn plan_hash_of_a_swapped_disk_without_a_link() {
+        let on = Rescue::new("json-hash-swapped");
+        on.tree.file("/run/udev/data/b253:16", "");
+        let dump = sample::bios_mbr();
+        let args = "--map vda=vdb --repo /srv/r";
+        for number in ["serial", "wwid"] {
+            let number = format!("/sys/block/vdb/{number}");
+            on.tree.file(&number, "ONE\n");
+            let doc = on.doc(&dump, args);
+            let reviewed = doc.get_str("plan_sha256").unwrap();
+            let expecting = format!("{args} --expect-plan {reviewed}");
+            let is_refused = || codes(&on.doc(&dump, &expecting)).contains(&"plan_changed");
+            assert!(!is_refused(), "{number}");
+            on.tree.file(&number, "OTHER\n");
+            assert!(is_refused(), "{number}");
+        }
     }
 
     /// The hash binds the run to what was reviewed (J20): the same for the

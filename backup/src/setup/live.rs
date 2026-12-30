@@ -21,30 +21,36 @@ fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, e.to_string())
 }
 
-/// Each process's name and program, from /proc.
-fn processes() -> Vec<(String, String)> {
+/// Each process's number, name and program, from /proc.
+fn processes() -> Vec<(u32, String, String)> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name();
-        let Some(pid) = name
-            .to_str()
-            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        else {
+        let Some(pid) = name.to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        let dir = Path::new("/proc").join(pid);
+        let dir = e.path();
         let Ok(comm) = std::fs::read_to_string(dir.join("comm")) else {
             continue;
         };
         let exe = std::fs::read_link(dir.join("exe"))
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        out.push((comm.trim_end().to_string(), exe));
+        out.push((pid, comm.trim_end().to_string(), exe));
     }
     out
+}
+
+/// Whether the cron daemon PID is dcron, told by the program it runs.  That
+/// is read through the link itself, not at the path the link names: after an
+/// upgrade the daemon still runs the old program, and no file has that path
+/// (`/usr/sbin/crond (deleted)`).  One that can't be read is taken as
+/// cronie's.
+fn runs_dcron(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/exe")).is_ok_and(|b| schedule::is_dcron(&b))
 }
 
 /// Writes TEXT as P (0644): a new file beside it, synced, renamed over.
@@ -124,14 +130,12 @@ impl SetupHost for System {
         if systemd_runs() {
             return Ok(Scheduler::Systemd);
         }
-        if let Some((daemon, exe)) = schedule::cron_reader(&processes()) {
+        if let Some((daemon, pid)) = schedule::cron_reader(&processes()) {
             if Path::new("/etc/cron.d").is_dir() {
-                // dcron's /etc/cron.d lines have no user field: told by
-                // its program (an unreadable one is taken as cronie's).
-                let dcron = std::fs::read(&exe).is_ok_and(|b| schedule::is_dcron(&b));
                 return Ok(Scheduler::Cron {
                     daemon,
-                    user_field: !dcron,
+                    // dcron's /etc/cron.d lines have no user field.
+                    user_field: !runs_dcron(pid),
                 });
             }
         }
@@ -271,5 +275,61 @@ impl SetupHost for System {
         let mut b = [0u8; 4];
         let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
         b
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use bko_holt::testutil::{TempDir, executable};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    /// A process of the test's own, ended with it.
+    struct Running(Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether a process is told as dcron that runs BYTES, those of `sleep`
+    /// with or without more at their end, from a file that is gone since, as
+    /// after an upgrade.
+    fn told_as_dcron(bytes: &[u8]) -> bool {
+        let t = TempDir::new("bkob-setup-deleted");
+        let program = t.path().join("daemon");
+        std::fs::write(&program, bytes).unwrap();
+        executable(&program);
+        // Named `sleep` to itself, for one that is many tools in one file.
+        let child = Command::new(&program).arg0("sleep").arg("60").spawn();
+        let running = Running(child.unwrap());
+        std::fs::remove_file(&program).unwrap();
+
+        let (pid, comm, exe) = processes()
+            .into_iter()
+            .find(|(pid, ..)| *pid == running.0.id())
+            .unwrap();
+        assert_eq!(comm, "daemon");
+        assert!(exe.ends_with("/daemon (deleted)"), "{exe}");
+        // From here on as if it had a cron daemon's name.
+        let found = schedule::cron_reader(&[(pid, "crond".into(), exe.clone())]);
+        let (shown, pid) = found.unwrap();
+        assert_eq!(shown, format!("crond ({exe})"));
+        runs_dcron(pid)
+    }
+
+    #[test]
+    fn dcron_whose_file_is_gone() {
+        let sleep = std::fs::read(tool::which("sleep").unwrap()).unwrap();
+        let marked = [&sleep[..], b"\0dillon's cron daemon\0"].concat();
+        assert!(told_as_dcron(&marked));
+        // Not without the mark, but where `sleep` is busybox, whose own bytes
+        // have one.
+        assert_eq!(told_as_dcron(&sleep), schedule::is_dcron(&sleep));
+        // One that can't be read: there is no process 0.
+        assert!(!runs_dcron(0));
     }
 }

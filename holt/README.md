@@ -86,8 +86,12 @@ Haiku; Redox and Sculpt OS from Linux):
   `/dev/disk/by-partuuid/PARTUUID` to `DIR/PARTUUID.img`, checked against
   the dump's size and SHA-256, a line "PARTUUID BYTES SHA256" each; the
   caller bind-mounts DIR at `TREE/.bko-holt/rawpart` while it backs up
-  TREE.  load writes the images back (`raw-write --size --sha256`), zeros
-  an empty slot, and leaves `/.bko-holt/rawpart` out of the tree.
+  TREE.  DIR is to be its own: one with any other `.img` file is refused
+  before anything is touched, and an earlier layout's images are removed
+  once the new ones are all staged (it needs room for both until then).
+  load writes the images back
+  (`raw-write --size --sha256`), zeros an empty slot, and leaves
+  `/.bko-holt/rawpart` out of the tree.
 - `bko-holt source open --disk DISK... [--key-file NAME=FILE]...
   [--altroot DIR] [--allow-uncovered] [--json]` opens a machine's internal
   disks offline and read-only, layer by layer (md RAID, LUKS, LVM with thin

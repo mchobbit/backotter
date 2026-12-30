@@ -93,9 +93,11 @@ relative one whose `..` climbs past T's root into T's parent.
   boot stage still refuses a bad link, then after `geli init`.
 
 - **ZFS** (`zfs_key_file_checks`): `k=$(... key-path T PATH) || ...;`
-  then the same `cmp` against `"$k"`. A refusal or a failed call fails the
-  step, saying the restored key file can't be checked, that nothing was
-  changed (the pool opens with `--key-file`'s key), and to put the file
+  then the same `cmp` against `"$k"` (a passphrase or hex key may have one
+  newline more or less; since 2026-12-30 only where both files can be read:
+  one that couldn't passed for a key of just a newline). A refusal or a
+  failed call fails the step, saying the restored key file can't be checked,
+  that nothing was changed (the pool opens with `--key-file`'s key), and to put the file
   (or the file the link leads to) back and run the boot stage again.
 
   Not done here: `key_file_in_tree` still decides by the mount of the

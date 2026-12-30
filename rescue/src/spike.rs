@@ -608,9 +608,10 @@ impl Spike {
         self.park(p);
     }
 
-    /// How long until the gauge's next step, while it runs.
+    /// How long until the gauge's next step, while it runs and can be drawn:
+    /// on a terminal too small a due step stays due.
     fn gauge_wait(&self) -> Option<Duration> {
-        (self.card == 2 && self.gauge_shown < GAUGE_STEPS).then(|| {
+        (self.card == 2 && self.gauge_shown < GAUGE_STEPS && self.place().is_some()).then(|| {
             let next = self.gauge_start + GAUGE_STEP * (self.gauge_shown + 1);
             next.saturating_duration_since(Instant::now())
         })
@@ -978,6 +979,16 @@ $ 1-4 n: card | l: lines | c: colour | j: sgr | h: cursor | e: clear | q: quit  
         assert_eq!((s.gauge_shown, s.gauge_last, s.gauge_most), (0, 0, 0), "shown, last, most");
         s.gauge_shown = 20;
         assert_eq!(s.gauge_wait(), None, "at the end");
+
+        // Nothing is drawn on a terminal too small, so nothing is waited for.
+        s.show(2);
+        s.gauge_start -= Duration::from_secs(5);
+        for (rows, wait) in [(23, None), (24, Some(Duration::ZERO))] {
+            s.event(Event::Resize(Size { rows, cols: 80, assumed: false }));
+            assert_eq!(s.gauge_wait(), wait, "overdue, on {rows} rows");
+        }
+        s.update();
+        assert!(s.gauge_shown >= 10, "big again, it goes on: {}", s.gauge_shown);
     }
 
     #[test]

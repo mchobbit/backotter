@@ -4327,6 +4327,36 @@ failed: {why}
         }
     }
 
+    /// The user whose home a key file is in, whom nothing else names: in the
+    /// run's arguments, and in what it said, as text and as an argument list.
+    #[test]
+    fn a_key_files_home_does_not_say_whose_it_is() {
+        for file in ["key`,", "key", ".ssh/id_x"] {
+            let path = format!("/home/zelda/{file}");
+            for flag in ["--wipe-secret", "--ssh-key", "--key-file", "OPENDAL_KEY"] {
+                let value = match flag {
+                    "--key-file" => format!("crypt={path}"),
+                    _ => path.clone(),
+                };
+                let args = s(&["/srv/l/layout.json", flag, &value]);
+                let list = Value::from(args.clone()).compact();
+                for (args, said) in [
+                    (&args[..], String::new()),
+                    (&args[..1], format!("{}\n", shell_words(&args))),
+                    (&args[..1], format!("{flag}=\"{path}\"; {flag} `{path}`.\n")),
+                    (&args[..1], list + "\n"),
+                ] {
+                    let a = Args {
+                        attach: s(&["/root/events.json"]),
+                        ..Args::default()
+                    };
+                    let text = report_as(args, said.as_bytes(), a).text;
+                    assert_gone(&text, &["zelda"]);
+                }
+            }
+        }
+    }
+
     /// Of arguments load refuses the record, the report and load's message
     /// have the flags' names and the layout; the report has no name of the
     /// others either.

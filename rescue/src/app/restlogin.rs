@@ -54,25 +54,6 @@ fn encode(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// BYTES with each `%XX` as the byte it stands for; a '%' without two hex
-/// digits after it is left as it is.
-fn decode(bytes: &[u8]) -> Vec<u8> {
-    // autorewritten
-    let value = |digit: u8| char::from(digit).to_digit(16).map(|v| v as u8);
-    // Never longer than BYTES, so it doesn't grow either.
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    loop {
-        let (byte, after) = match rest {
-            [b'%', h, l, after @ ..] if let (Some(high), Some(low)) = (value(*h), value(*l)) => (high << 4 | low, after),
-            [byte, after @ ..] => (*byte, after),
-            [] => return out,
-        };
-        out.push(byte);
-        rest = after;
-    }
-}
-
 /// An address with its login's password, wiped when dropped.  It can't be
 /// printed.
 pub struct Address(Vec<u8>);
@@ -119,27 +100,13 @@ impl Address {
         ("RUSTIC_REPOSITORY", std::str::from_utf8(&self.0).unwrap_or_default().trim_end())
     }
 
-    /// TEXT with the login's password as `REDACTED`, in each form it may
-    /// have there: as the address holds it, encoded as `new` does, and as it
-    /// was typed.
+    /// TEXT with the login's password as `REDACTED`, whichever of its
+    /// characters are percent-encoded there.
     pub fn scrub(&self, text: &[u8]) -> Vec<u8> {
-        // autorewritten
-        let mut out = text.to_vec();
-        let Some(password) = self.password() else { return out };
-        let mut typed = decode(password);
-        let mut encoded = encode(&typed);
-        let mut forms = [password, &encoded, &typed];
-        // The longest first, so that one that holds another goes whole.
-        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
-        for form in forms {
-            let next = redacted(&out, form);
-            // It may still hold the forms to come.
-            wipe(&mut out);
-            out = next;
+        match self.password() {
+            Some(password) => redacted(text, password),
+            None => text.to_vec(),
         }
-        wipe(&mut typed);
-        wipe(&mut encoded);
-        out
     }
 
     /// The login's password as the address holds it; None without one, or
@@ -153,22 +120,75 @@ impl Address {
     }
 }
 
-/// TEXT with each SECRET (not empty) as `REDACTED`.
-fn redacted(text: &[u8], secret: &[u8]) -> Vec<u8> {
+/// TEXT with every PASSWORD (`password_len`) as `REDACTED`, which isn't
+/// looked at again.  One that begins inside another goes with it: what is
+/// left of it would tell how the password ends.
+///
+/// (As holt/src/repofile.rs does it: that file needs too much else of bko-holt
+/// to be included here, as its json.rs is.)
+fn redacted(text: &[u8], password: &[u8]) -> Vec<u8> {
     // autorewritten
-    const MARK: &[u8] = b"REDACTED";
-    // Room for as many as TEXT can hold: growing would leave a copy behind,
-    // with any other form of the password in it.
-    let most = text.len() / secret.len();
-    let mut out = Vec::with_capacity(text.len() + most * MARK.len().saturating_sub(secret.len()));
-    let mut rest = text;
-    while let Some(at) = rest.windows(secret.len()).position(|here| here == secret) {
-        out.extend_from_slice(&rest[..at]);
-        out.extend_from_slice(MARK);
-        rest = &rest[at + secret.len()..];
+    let mut out = Vec::with_capacity(text.len());
+    let mut ends = Vec::new();
+    let mut end_of = |from: usize| Some(from + password_len(&text[from..], password, &mut ends)?);
+    let mut at = 0;
+    while at < text.len() {
+        let Some(mut end) = end_of(at) else {
+            out.push(text[at]);
+            at += 1;
+            continue;
+        };
+        out.extend_from_slice(b"REDACTED");
+        // Of those that begin inside, the last mostly ends last, so it is
+        // tried first.  None is longer than all of PASSWORD encoded.
+        while let Some(further) = (at + 1..end).rev().take(3 * password.len()).find_map(|from| end_of(from).filter(|&e| e > end)) {
+            end = further;
+        }
+        at = end;
     }
-    out.extend_from_slice(rest);
     out
+}
+
+/// How much of the start of TEXT is PASSWORD (not empty, as a URL holds it),
+/// each byte as itself or as `%XX`, in either case of hex: any program may
+/// encode others than the URL does.  The most there can be, as a password
+/// with a '%' in it may end at more than one place: `%25` is a '%' encoded,
+/// or one as itself and "25".  None when TEXT doesn't start with it.
+///
+/// ENDS is room to work in, kept from call to call for speed.
+fn password_len(text: &[u8], mut password: &[u8], ends: &mut Vec<usize>) -> Option<usize> {
+    // autorewritten
+    ends.clear();
+    ends.push(0);
+    while let Some(&first) = password.first() {
+        let (byte, width) = escaped(password).map_or((first, 1), |byte| (byte, 3));
+        password = &password[width..];
+        // From each place the bytes so far may end at, those this one may.
+        // They stay in order, so the same place twice is side by side.
+        let before = ends.len();
+        for i in 0..before {
+            let rest = &text[ends[i]..];
+            if rest.first() == Some(&byte) {
+                ends.push(ends[i] + 1);
+            }
+            if escaped(rest) == Some(byte) {
+                ends.push(ends[i] + 3);
+            }
+        }
+        ends.drain(..before);
+        ends.dedup();
+        if ends.is_empty() {
+            return None;
+        }
+    }
+    ends.last().copied()
+}
+
+/// The byte that a `%XX` at the start of BYTES stands for; None without one.
+fn escaped(bytes: &[u8]) -> Option<u8> {
+    let [b'%', high, low, ..] = bytes else { return None };
+    let digit = |b: u8| char::from(b).to_digit(16);
+    u8::try_from(digit(*high)? * 16 + digit(*low)?).ok()
 }
 
 #[cfg(test)]
@@ -248,20 +268,20 @@ mod tests {
             let c = char::from(b);
             let want = if plain.contains(c) { c.to_string() } else { format!("%{b:02X}") };
             assert_eq!(encode(&[b]), want.as_bytes(), "{b:#x}");
-            assert_eq!(decode(want.as_bytes()), [b], "{want}");
         }
         assert_eq!(encode(b"a b/"), b"a%20b%2F");
         assert_eq!(encode(b""), b"");
     }
 
     #[test]
-    fn only_a_percent_with_two_hex_digits_is_decoded() {
-        assert_eq!(decode(b"%41b%4a%4Ac%00%fF"), b"AbJJc\0\xff");
-        assert_eq!(decode(b"%%41%2541"), b"%A%41", "once, from the left");
-        for same in [
+    fn only_a_percent_with_two_hex_digits_is_a_byte() {
+        for b in 0..=u8::MAX {
+            assert_eq!([escaped(format!("%{b:02X}").as_bytes()), escaped(format!("%{b:02x}%41").as_bytes())], [Some(b); 2]);
+        }
+        for none in [
             "", "%", "%4", "a%", "41", "x41", "%/0", "%0/", "%:0", "%0:", "%@0", "%0@", "%G0", "%0G", "%`0", "%0`", "%g0", "%0g", "%+1", "% 1", "+41",
         ] {
-            assert_eq!(decode(same.as_bytes()), same.as_bytes(), "{same}");
+            assert_eq!(escaped(none.as_bytes()), None, "{none}");
         }
     }
 
@@ -270,7 +290,6 @@ mod tests {
     #[test]
     fn what_holds_the_password_has_its_room_from_the_start() {
         assert_eq!(encode(&[b'/'; 100]).capacity(), 300);
-        assert_eq!(decode(&[b'x'; 100]).capacity(), 100);
         assert_eq!(read_back("room", &[b'x'; MAX]).unwrap().0.capacity(), MAX + 1);
     }
 
@@ -343,15 +362,17 @@ mod tests {
     }
 
     #[test]
-    fn the_password_comes_out_of_what_is_said_in_each_form() {
+    fn the_password_comes_out_of_what_is_said_however_encoded() {
         // autorewritten
         for (address, said, want) in [
-            // As the address has it, encoded anew, and raw.
+            // As the address has it, encoded anew, raw, and in part.
             (
                 "rest:https://m:%c3%a9%2f%41@nas:80/x\n",
                 "%c3%a9%2f%41,%C3%A9%2FA,\u{e9}/A,%c3%a9%2FA,m@nas",
-                "REDACTED,REDACTED,REDACTED,%c3%a9%2FA,m@nas",
+                "REDACTED,REDACTED,REDACTED,REDACTED,m@nas",
             ),
+            // As the url crate encodes it, too few and in either case of hex.
+            ("a://m:p%21%3Bx@h/x", "p!%3Bx p!%3bx p%21;x %70!;%78 p!%3x", "REDACTED REDACTED REDACTED REDACTED p!%3x"),
             // Where it is in the address.
             ("a://b:c@d:e@f", "c@d:e c@d e", "REDACTED c@d e"),
             ("a://m:pw-one@h/x:pw-two@y", "pw-one pw-two", "REDACTED pw-two"),
@@ -364,16 +385,22 @@ mod tests {
             // One character is a password too.
             ("a://m:#@h/x", "#a%23", "REDACTEDaREDACTED"),
             // Next to each other, overlapping, cut short.
-            ("a://m:abcabcab@h/x", "abcabcababcabcab abcabcabcab abcabca", "REDACTEDREDACTED REDACTEDcab abcabca"),
+            ("a://m:abcabcab@h/x", "abcabcababcabcab abcabcabcab abcabca", "REDACTEDREDACTED REDACTED abcabca"),
             ("a://m:secret-word@h/x", "", ""),
-            // The longest form goes first: raw first would leave `REDACTED5%32`.
+            // The most that can be the password goes: less would leave `REDACTED5%32`.
             ("a://m:%25%32@h/x", "%25%32 %252 %2 %250", "REDACTED REDACTED REDACTED REDACTED50"),
             ("a://m:p%2@h/x", "p%252 p%2", "REDACTED REDACTED"),
-            // Of two as long, the address's own goes first.
-            ("a://m:A@%41@h/x", "A%40A@%41", "A%40REDACTED"),
-            // A pass for each form, the equal ones too, over what the last one wrote.
-            ("a://m:RED@h/x", "RED", "REDACTEDACTEDACTED"),
-            ("a://m:%45@h/x", "E", "RREDACTEDDACTREDACTEDD"),
+            ("a://m:%25%25@h/x", "%25%25 %%25 %25% %%", "REDACTED REDACTED REDACTED REDACTED"),
+            ("a://m:%2541@h/x", "%41 %2541 %25%34%31 A", "REDACTED REDACTED REDACTED A"),
+            ("a://m:%%41@h/x", "%%41 %A %25a", "REDACTED REDACTED %25a"),
+            // One that begins inside another goes with it.
+            ("a://m:A@%41@h/x", "A%40A@%41", "REDACTED"),
+            ("a://m:hush@h/x", "hushushushu", "REDACTEDu"),
+            // Also one that begins further from the end than PASSWORD is long.
+            ("a://m:abab@h/x", "%61%62%61%62ab", "REDACTED"),
+            // What was written isn't looked at again.
+            ("a://m:RED@h/x", "RED", "REDACTED"),
+            ("a://m:%45@h/x", "E", "REDACTED"),
         ] {
             let out = Address(address.as_bytes().to_vec()).scrub(said.as_bytes());
             assert_eq!(String::from_utf8(out).unwrap(), want, "{address}: {said}");

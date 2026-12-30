@@ -46,9 +46,8 @@ pub struct RawMode(());
 
 impl RawMode {
     /// Raw mode on fd 0.  `lines` and `caps` say how to reset the screen
-    /// when putting it back (`Out::reset_bytes`).  After an error some of
-    /// raw mode may be set, with nothing to drop: it takes a call of
-    /// `restore` to put that back.
+    /// when putting it back (`Out::reset_bytes`).  An error may come with
+    /// some of raw mode set: `restore` has been called by then.
     pub fn enter(lines: Lines, caps: Caps) -> io::Result<RawMode> {
         // autorewritten
         let now = settings(0)?;
@@ -58,13 +57,14 @@ impl RawMode {
         restore_on_panic();
         // Said before it is done, so a panic at any moment puts it back.
         RAW_ON.store(true, Ordering::SeqCst);
+        // From here on a drop puts it back, also when the next calls fail.
+        let mode = RawMode(());
         ffi::set_attr(0, ffi::TCSADRAIN, &raw)?;
         // tcsetattr succeeds even if it could make only some of the changes.
         if !is_raw(&settings(0)?.t) {
-            restore();
             return Err(io::Error::other("the terminal didn't take raw mode"));
         }
-        Ok(RawMode(()))
+        Ok(mode)
     }
 
     /// The profile to reset for, after it changed.
@@ -156,7 +156,8 @@ pub fn drain_if_leader() {
 /// fd 0 (read-modify-write, as raw mode), so the bytes come one at a
 /// time, straight into a `Secret`, and are never shown.  Ctrl-C then
 /// comes as a byte, which plain mode takes as quitting.  Put back when
-/// dropped, a panic's unwinding included.
+/// dropped, a panic's unwinding included.  Inside raw mode, which has all
+/// this set already, it changes nothing and puts nothing back.
 ///
 /// While quiet, SIGHUP and SIGTERM only set the flag (`signalled`), so
 /// they can't end the program with echo off.  The reader gives up when
@@ -165,6 +166,8 @@ pub fn drain_if_leader() {
 /// mode only: the full screen's `Term` has its own handlers.
 pub struct Quiet {
     saved: TermiosBuf,
+    /// Whether raw mode was on already.
+    in_raw: bool,
 }
 
 impl Quiet {
@@ -180,7 +183,7 @@ impl Quiet {
         // Caught before echo goes off, so no moment is left uncovered.
         ffi::catch_hup_term();
         // From here on a drop puts all back, also when the next call fails.
-        let quiet = Quiet { saved };
+        let quiet = Quiet { saved, in_raw: RAW_ON.load(Ordering::SeqCst) };
         ffi::set_attr(0, ffi::TCSADRAIN, &silent)?;
         Ok(quiet)
     }
@@ -193,7 +196,11 @@ impl Quiet {
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        let _ = ffi::set_attr(0, ffi::TCSADRAIN, &self.saved);
+        // In raw mode these settings were on already, and it may have been
+        // put back since (by the panic hook, before the unwinding).
+        if !self.in_raw {
+            let _ = ffi::set_attr(0, ffi::TCSADRAIN, &self.saved);
+        }
         // Echo is back: a signal that came now ends the program, unless
         // the caller keeps them (`keep_signals_caught`).
         give_back_signals();
@@ -517,6 +524,7 @@ mod tests {
             match part.as_str() {
                 "raw" => play_raw(),
                 "quiet" => play_quiet(),
+                "quiet in raw" => play_quiet_in_raw(),
                 "input" => play_input(),
                 "look" => play_look(),
                 "refused" => play_refused(),
@@ -762,6 +770,43 @@ mod tests {
             say("alive");
         }
 
+        /// A password read inside raw mode, put back before the read ends.
+        #[test]
+        fn quiet_does_not_bring_raw_mode_back() {
+            let Some(out) = play("quiet in raw", COOKED, "") else { return };
+            assert!(out.contains("oops"), "{out:?}");
+        }
+
+        fn play_quiet_in_raw() {
+            let before = now();
+            let mode = RawMode::enter(Lines::Utf8, Caps::ALL).unwrap();
+            let raw = now();
+            assert!(is_raw(&raw.t));
+            drop(Quiet::enter().unwrap());
+            assert_now(&raw);
+
+            let quiet = Quiet::enter().unwrap();
+            restore();
+            assert_now(&before);
+            assert_eq!(caught(), BOTH);
+            drop(quiet);
+            assert_now(&before);
+            assert_eq!(caught(), 0);
+
+            // The hook puts the terminal back, then the unwinding drops
+            // the `Quiet`.
+            let again = RawMode::enter(Lines::Utf8, Caps::ALL).unwrap();
+            let read = || {
+                let _quiet = Quiet::enter().unwrap();
+                panic!("oops");
+            };
+            std::panic::catch_unwind(read).unwrap_err();
+            assert_now(&before);
+            assert_eq!(caught(), 0);
+            drop((again, mode));
+            assert_now(&before);
+        }
+
         #[test]
         fn input_is_read_as_it_comes() {
             let Some(out) = play("input", COOKED, "ab\rdef") else { return };
@@ -822,7 +867,7 @@ mod tests {
         fn a_terminal_that_refuses() {
             let Some(out) = play("refused", "sane rows 30 cols 100", "line\n") else { return };
             let reset = Out::reset_bytes(Lines::Utf8, Caps::ALL, 30, 100);
-            let want = format!("eof|{}", String::from_utf8(reset).unwrap());
+            let want = format!("eof|{}|", String::from_utf8(reset).unwrap());
             assert!(out.ends_with(&want), "{out:?}");
         }
 
@@ -847,8 +892,9 @@ mod tests {
                 .map(|what| format!("check-tty: FAIL: {what}: {eio}"));
             assert_eq!(check_tty(), (lines.to_vec(), false));
             say(&read(&mut Input::new(), 5000));
-            // Part of it may have been taken, so there is something to put
-            // back.
+            // Part of it may have been taken, so `enter` puts it back before
+            // it returns, and nothing is left for `restore`.
+            say("|");
             let refused = RawMode::enter(Lines::Utf8, Caps::ALL);
             assert_eq!(refused.err().unwrap().raw_os_error(), Some(EIO));
             say("|");

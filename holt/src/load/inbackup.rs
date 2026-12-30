@@ -325,15 +325,17 @@ mod tests {
 
     #[test]
     fn a_system_below_the_snapshots_top_is_looked_for_there() {
-        let c = answered(&["--snapshot", "1e2a93c1:/tmp/src"], Ok("fstab\n"));
-        assert_eq!(
-            c.questions(),
-            [
-                "ls 1e2a93c1:/tmp/src/etc/fstab",
-                "dump 1e2a93c1:/tmp/src/etc/rc.conf"
-            ]
-        );
-        assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+        for snapshot in ["1e2a93c1:/tmp/src", "1e2a93c1:/tmp/src//"] {
+            let c = answered(&["--snapshot", snapshot], Ok("fstab\n"));
+            assert_eq!(
+                c.questions(),
+                [
+                    "ls 1e2a93c1:/tmp/src/etc/fstab",
+                    "dump 1e2a93c1:/tmp/src/etc/rc.conf"
+                ]
+            );
+            assert!(c.problems.is_empty() && c.notes.is_empty(), "{c:?}");
+        }
     }
 
     /// A FreeBSD that has no /etc/fstab (loader.conf says where / is): its
@@ -373,11 +375,14 @@ mod tests {
         for (system, layout, ls) in [
             ("linux", layout("debian13", |_| ()), "ls latest:/etc/fstab"),
             ("netbsd", of_family("netbsd"), "ls latest:/etc/fstab"),
+            ("openbsd", of_family("openbsd"), "ls latest:/etc/fstab"),
+            ("dragonfly", of_family("dragonfly"), "ls latest:/etc/fstab"),
             ("illumos", of_family("illumos"), "ls latest:/etc/vfstab"),
             ("redox", of_family("redox"), "ls latest:/etc/hostname"),
             ("haiku", of_family("haiku"), "ls latest:/system"),
             ("genode", of_family("genode"), "ls latest:/boot"),
             ("ostree", layout("kinoite44", |_| ()), "ls latest:/"),
+            ("gnomeos", layout("gnomeos51", |_| ()), "ls latest:/"),
         ] {
             let renamed = Ok("hostname=other\n");
             let c = checked(&layout, &options(PW), Some(EXE), Ok("x\n"), renamed);
@@ -389,39 +394,59 @@ mod tests {
     /// Each would have shown only after the disks were erased.
     #[test]
     fn a_backup_that_cannot_be_restored_is_a_problem() {
-        let c = answered(&["--snapshot", "1e2a93c1"], Err(NOT_THERE));
+        let c = answered(&["--snapshot", "1e2a93c1:/old"], Err(NOT_THERE));
         assert_eq!(
             c.problems,
             [
-                r#"{"code":"backup_unusable","text":"snapshot 1e2a93c1 of the backup has no /etc/fstab, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR","why":"no_system","snapshot":"1e2a93c1"}"#
+                r#"{"code":"backup_unusable","text":"snapshot 1e2a93c1:/old of the backup has no /etc/fstab, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR","why":"no_system","snapshot":"1e2a93c1:/old"}"#
             ]
         );
         assert!(c.asked.len() == 1 && c.notes.is_empty(), "{c:?}");
 
-        let wrong = "The password that has been entered, seems to be incorrect.";
-        let c = answered(&[], Err(wrong));
-        assert_eq!(
-            c.problems,
-            [format!(
-                r#"{{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: {wrong}","why":"unread","snapshot":"latest"}}"#
-            )]
-        );
-        assert!(c.asked.len() == 1 && c.notes.is_empty(), "{c:?}");
-
         // The path's absence is known, whatever else is said.
-        let all = "Node `etc` not found in tree: / is not a directory, and gave no answer in time";
-        let c = answered(&[], Err(all));
-        assert!(c.problems[0].contains(r#""why":"no_system""#), "{c:?}");
-        assert!(c.notes.is_empty(), "{c:?}");
+        for said in [
+            "not found in tree",
+            "error: no such path\nNode `etc` not found in tree.",
+            "Node `etc` not found in tree: / is not a directory, and gave no answer in time",
+        ] {
+            let c = answered(&[], Err(said));
+            assert!(c.problems[0].contains(r#""why":"no_system""#), "{c:?}");
+            assert!(c.notes.is_empty(), "{c:?}");
+        }
+
+        for said in [
+            "The password that has been entered, seems to be incorrect.",
+            "error: wrong password\nhint: try another\n",
+            // Nearly what is looked for.
+            "Node `etc` not found in snapshot.",
+            "No `etc` was found in tree.",
+            "Node `etc`: not a directory.",
+            "gave no answer in 20 seconds",
+            "/usr/sbin/rustic-bko gave no answer inside 20 seconds",
+            "NOT FOUND IN TREE: / IS NOT A DIRECTORY, AND GAVE NO ANSWER IN TIME",
+        ] {
+            let c = answered(&["--snapshot", "1e2a93c1:/old"], Err(said));
+            let shown = said.replace('\n', r"\n");
+            assert_eq!(
+                c.problems,
+                [format!(
+                    r#"{{"code":"backup_unusable","text":"snapshot 1e2a93c1:/old of the backup can't be read, so nothing is erased: {shown}","why":"unread","snapshot":"1e2a93c1:/old"}}"#
+                )]
+            );
+            assert!(c.asked.len() == 1 && c.notes.is_empty(), "{c:?}");
+        }
     }
 
     #[test]
     fn the_archivers_words_are_shown_without_a_password() {
-        let c = answered(&[], Err("rest:https://me:pw@nas/r: no such host"));
+        let repo = "rest:https://me:pw@nas/r";
+        let refused = "rest:https://me:pw@nas/r: error for url (https://me:pw@nas/r/config)";
+        let c = answered(&["--repo", repo], Err(refused));
+        assert!(c.asked[0].contains(repo), "{c:?}");
         assert_eq!(
             c.problems,
             [
-                r#"{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: rest:https://me:REDACTED@nas/r: no such host","why":"unread","snapshot":"latest"}"#
+                r#"{"code":"backup_unusable","text":"snapshot latest of the backup can't be read, so nothing is erased: rest:https://me:REDACTED@nas/r: error for url (https://me:REDACTED@nas/r/config)","why":"unread","snapshot":"latest"}"#
             ]
         );
         let c = answered(
@@ -453,8 +478,10 @@ mod tests {
     fn when_nothing_is_known_the_run_goes_on() {
         for said in [
             "/usr/sbin/rustic-bko gave no answer in 20 seconds",
+            "/usr/sbin/rustic-bko gave no answer in 20 seconds: stopped",
             // An /etc that is a symbolic link.
             "Node `etc` is not a directory.",
+            "Node `etc` is not a directory: a symbolic link",
         ] {
             let c = answered(&[], Err(said));
             assert_eq!(
@@ -468,6 +495,7 @@ mod tests {
 
         let with = |more: &[&'static str]| options(&[PW, more].concat());
         let redacted = ["--repo", "rest:https://me:REDACTED@nas/r"];
+        let json_commit = ["--json", "--through", "restore", "--commit"];
         let no_repo = Options {
             repo: None,
             ..with(&[])
@@ -482,6 +510,7 @@ mod tests {
             ("no restore", Some(EXE), with(&["--through", "format"])),
             // bko-rescue's: it has read the dump out of that snapshot.
             ("--json", Some(EXE), with(&["--json"])),
+            ("--json --commit", Some(EXE), with(&json_commit)),
             // A bug report's record: REDACTED would be tried as the password.
             ("a redacted password", Some(EXE), with(&redacted)),
             ("no repository", Some(EXE), no_repo),
@@ -496,6 +525,7 @@ mod tests {
             commit: true,
             ..with(&redacted)
         }));
+        assert!(asks(&with(&["--repo", "/srv/REDACTED"])));
     }
 
     #[test]
@@ -569,10 +599,21 @@ mod tests {
             ("fbsd15.a.org", "hostname=mbsd.a.org", "mbsd.a.org"),
             ("fbsd15", "  hostname='MBSD'  \n", "MBSD"),
             ("fbsd15", "hostname=mbsd#mine\n", "mbsd"),
+            ("fbsd15", "hostname=mbsd # a # b\n", "mbsd"),
+            ("fbsd15", "hostname= \"mbsd\"\n", "mbsd"),
+            ("fbsd15", "hostname=\"mbsd\n", "mbsd"),
+            ("fbsd15", "hostname=\"mbsd'\n", "mbsd"),
+            ("fbsd15", "hostname=a\tb\n", r"a\tb"),
+            ("fbsd15", "hostname=hostname=x\n", "hostname=x"),
+            // One name is the start of the other.
+            ("mbsd", "hostname=mbsd2\n", "mbsd2"),
+            ("mbsd2", rc, "mbsd"),
             // The last one stands, as sh reads it.
             ("b", "hostname=b\nhostname=a\n", "a"),
             // Only the rescue system's own name is no machine's.
             ("backotter2", rc, "mbsd"),
+            ("backotter.a.org", rc, "mbsd"),
+            ("localhost", rc, "mbsd"),
         ] {
             let warned = Some(warning(dumps, "1e2a:/old", set));
             assert_eq!(note(dumps, rc), warned, "{dumps} {rc}");
@@ -593,8 +634,12 @@ mod tests {
             ("fbsd15", "hostname=\"$name\"\n"),
             ("fbsd15", "hostname=`name`\n"),
             ("fbsd15", "hostname=\"a b\"\n"),
+            ("fbsd15", "hostname=\"mbsd \"\n"),
             ("fbsd15", "#hostname=\"other\"\n"),
             ("fbsd15", "jail_hostname=\"other\"\n"),
+            ("fbsd15", "export hostname=other\n"),
+            ("fbsd15", "hostname =other\n"),
+            ("fbsd15", "HOSTNAME=other\n"),
             // None in the dump, or the rescue system's.
             ("?", rc),
             ("", rc),

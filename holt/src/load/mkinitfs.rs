@@ -87,29 +87,29 @@ pub(crate) fn script(features: &[&str]) -> String {
     format!("{ADD_FEATURE}{adds}{EACH_KERNEL}")
 }
 
-/// The features the disks TARGETS (kernel names) need beyond the ones every
-/// Alpine has (setup-disk's ata, scsi, usb, virtio).
+/// The features that the disks TARGETS (kernel names) need beyond the ones
+/// every Alpine has (setup-disk's ata, scsi, usb, virtio).
 pub(crate) fn features_of<'a>(targets: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
-    let (mut nvme, mut mmc) = (false, false);
-    for t in targets {
-        nvme |= t.starts_with("nvme");
-        mmc |= t.starts_with("mmcblk");
-    }
-    [(nvme, "nvme"), (mmc, "mmc")]
+    let targets: Vec<&str> = targets.collect();
+    [("nvme", "nvme"), ("mmcblk", "mmc")]
         .into_iter()
-        .filter_map(|(y, w)| y.then_some(w))
+        .filter(|(disk, _)| targets.iter().any(|t| t.starts_with(disk)))
+        .map(|(_, feature)| feature)
         .collect()
 }
 
-/// The boot stage's step, in the chroot at T.
+/// The boot stage's step, in the chroot at T: every initramfs remade, with
+/// FEATURES.  It warns of each word that it adds to mkinitfs.conf, and of each
+/// that it can't add.
 pub(crate) fn initramfs(t: &str, features: &[&str]) -> Cmd {
-    let c = Cmd::new(&["chroot", t, "sh", "-c", &script(features)]);
+    // autorewritten
+    let step = Cmd::new(&["chroot", t, "sh", "-c", &script(features)]);
     if features.is_empty() {
-        return c;
+        return step;
     }
-    c.why(format!(
-        "{} added to /etc/mkinitfs/mkinitfs.conf's features if it isn't there: a disk restored onto needs it",
-        features.join(" and ")
+    let words = features.join(" and ");
+    step.why(format!(
+        "{words} added to /etc/mkinitfs/mkinitfs.conf's features if it isn't there: a disk restored onto needs it"
     ))
     .warns()
 }

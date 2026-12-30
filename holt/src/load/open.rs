@@ -533,20 +533,37 @@ pub(crate) fn zfs_load_key(ds: &str, key: &str) -> Cmd {
     ))
 }
 
+/// `open_ufs`'s script; $1 is the device.
+const REPAIR_UFS: &str = concat!(
+    r#"[ -e "$1" ] || { "#,
+    r#"echo "$1 isn't there: the restore was to another disk, "#,
+    r#"or that disk has another name now (disks are numbered anew at each start)" >&2; "#,
+    r#"exit 1; }; "#,
+    // Mounted already, it needs nothing.
+    r#"! mount -p | awk '{ print $1 }' | grep -qxF "$1" || exit 0; "#,
+    // Repaired until a look (-n changes nothing) finds no file that no
+    // directory names; 20 times at most.
+    r#"n=0; while [ $n -lt 20 ] && fsck_ffs -fp "$1"; do "#,
+    r#"fsck_ffs -fn "$1" | grep -q '^UNREF' || exit 0; "#,
+    r#"n=$((n + 1)); done; "#,
+    r#"echo "$1: its file system was cut off in the middle of a write, "#,
+    r#"and fsck_ffs -fp can't put it right: start again "#,
+    r#"(bko-rescue's Start again, or --only partition with --erase and the disk's name)" >&2; "#,
+    r#"exit 1"#,
+);
+
 impl Builder<'_> {
     /// GELI: the provider read back, then `geli attach` with the key it was
     /// made with (ATTACH: assemble's own key arguments; empty asks on the
     /// terminal, text mode only), unless its .eli node is there.
     pub(crate) fn open_geli(&mut self, src: &str, dev: &str, eli: &str, attach: &[String]) {
         self.open_check(src, dev, true);
-        let mut a = vec!["geli".to_string(), "attach".into()];
-        a.extend(attach.iter().cloned());
-        a.push(dev.to_string());
-        let at = a.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-        self.openers.push(
-            Cmd::new(&["sh", "-c", &format!("[ -e {} ] || {at}", shell_quote(eli))])
-                .why(format!("GELI on {dev}: attached, nothing made (unless {eli} is there already)")),
-        );
+        let mut geli = vec!["geli", "attach"];
+        geli.extend(attach.iter().map(String::as_str));
+        geli.push(dev);
+        let script = format!("[ -e {} ] || {}", shell_quote(eli), quoted(&geli));
+        let why = format!("GELI on {dev}: attached, nothing made (unless {eli} is there already)");
+        self.openers.push(Cmd::new(&["sh", "-c", &script]).why(why));
     }
 
     /// A UFS of a run that a power cut stopped: FreeBSD's kernel mounts none
@@ -559,60 +576,56 @@ impl Builder<'_> {
     /// others in lost+found, which the source hadn't: the stage ends there
     /// and says to start again.
     pub(crate) fn open_ufs(&mut self, src: &str, dev: &str) {
-        self.openers.push(
-            Cmd::script(
-                "[ -e \"$1\" ] || { echo \"$1 isn't there: the restore was to another disk, or that disk has another name now (disks are numbered anew at each start)\" >&2; exit 1; }; ! mount -p | awk '{ print $1 }' | grep -qxF \"$1\" || exit 0; n=0; while [ $n -lt 20 ] && fsck_ffs -fp \"$1\"; do fsck_ffs -fn \"$1\" | grep -q '^UNREF' || exit 0; n=$((n + 1)); done; echo \"$1: its file system was cut off in the middle of a write, and fsck_ffs -fp can't put it right: start again (bko-rescue's Start again, or --only partition with --erase and the disk's name)\" >&2; exit 1",
-                &[dev],
-            )
-            .why(format!(
-                "{src}: UFS on {dev} put right, if it wasn't unmounted (unless it is mounted already)"
-            )),
+        let why = format!(
+            "{src}: UFS on {dev} put right, if it wasn't unmounted (unless it is mounted already)"
         );
+        self.openers.push(Cmd::script(REPAIR_UFS, &[dev]).why(why));
     }
 
     /// OpenBSD softraid CRYPTO: unless a volume on the chunk is attached
     /// already, `bioctl -c C` on it, only when the chunk holds softraid
     /// metadata (its magic at block 16): on a chunk without, bioctl would
-    /// make a new volume.  PASS: the passphrase file bioctl -p takes (the
-    /// copy of --key-file's that assemble makes the same way), or None
-    /// (bioctl asks, text mode only).
+    /// make a new volume.  PASS: --key-file's file, and the copy of it that
+    /// bioctl -p takes, made here as assemble makes it and removed again
+    /// whether bioctl took it or not; or None (bioctl asks, text mode only).
     pub(crate) fn open_softraid(&mut self, name: &str, chunk: &str, pass: Option<(&str, &str)>) {
+        // autorewritten
+        let attach = if let Some((from, copy)) = pass {
+            let keys = format!("{RUN_DIR}/keys");
+            self.openers
+                .push(Cmd::new(&["mkdir", "-p", "-m", "700", &keys]));
+            format!(
+                "{copied} && {bioctl}; s=$?; rm -f {copy}; exit $s",
+                copied = crate::other::softraid::pass_copy(from, copy),
+                bioctl = quoted(&["bioctl", "-c", "C", "-l", chunk, "-p", copy, "softraid0"]),
+                copy = shell_quote(copy),
+            )
+        } else {
+            quoted(&["bioctl", "-c", "C", "-l", chunk, "softraid0"])
+        };
+
+        // bioctl lists a volume's chunk as <sd0a>; dd reads its raw device.
         let at = chunk.trim_start_matches("/dev/");
-        let raw = shell_quote(&format!("/dev/r{at}"));
-        let tag = shell_quote(&format!("<{at}>"));
-        let mut cmd = format!(
-            "[ \"$(dd if={raw} bs=512 skip=16 count=1 2>/dev/null | dd bs=8 count=1 2>/dev/null)\" = marcCRAM ] || {{ echo {} >&2; exit 1; }}; ",
-            shell_quote(&format!(
-                "{chunk}: no softraid metadata on it, so there is no volume to attach; left alone"
-            ))
-        );
-        let mut b = vec!["bioctl".to_string(), "-c".into(), "C".into(), "-l".into(), chunk.to_string()];
-        let mut after = String::new();
-        if let Some((from, p)) = pass {
-            self.openers.push(Cmd::new(&[
-                "mkdir",
-                "-p",
-                "-m",
-                "700",
-                &format!("{RUN_DIR}/keys"),
-            ]));
-            cmd += &format!("{} && ", crate::other::softraid::pass_copy(from, p));
-            b.extend(["-p".into(), p.to_string()]);
-            after = format!("; s=$?; rm -f {}; exit $s", shell_quote(p));
-        }
-        b.push("softraid0".into());
-        cmd += &b.iter().map(|w| shell_quote(w)).collect::<Vec<_>>().join(" ");
-        cmd += &after;
-        self.openers.push(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &format!("if bioctl softraid0 2>/dev/null | grep -qF {tag}; then :; else {cmd}; fi"),
-            ])
-            .why(format!(
-                "{name}: the softraid CRYPTO volume on {chunk} attached, nothing made (unless it is attached already)"
+        let script = format!(
+            "if bioctl softraid0 2>/dev/null | grep -qF {listed}; then :; else \
+                 [ \"$(dd if={raw} bs=512 skip=16 count=1 2>/dev/null \
+                 | dd bs=8 count=1 2>/dev/null)\" = marcCRAM ] || {{ \
+                     echo {no_metadata} >&2; exit 1; \
+                 }}; \
+                 {attach}; \
+             fi",
+            listed = shell_quote(&format!("<{at}>")),
+            raw = shell_quote(&format!("/dev/r{at}")),
+            no_metadata = shell_quote(&format!(
+                "{chunk}: no softraid metadata on it, \
+                 so there is no volume to attach; left alone"
             )),
         );
+        let why = format!(
+            "{name}: the softraid CRYPTO volume on {chunk} attached, nothing made \
+             (unless it is attached already)"
+        );
+        self.openers.push(Cmd::new(&["sh", "-c", &script]).why(why));
     }
 }
 

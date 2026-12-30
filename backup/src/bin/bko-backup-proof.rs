@@ -308,6 +308,8 @@ mod linux {
             .build()
     }
 
+    /// The tree T, built from PLAN, into the repository REPO.  LAYOUT is what
+    /// system.json keeps of the dump, ROOT the metadata of `/`.
     fn backup(
         a: &Args,
         repo: &Path,
@@ -317,47 +319,89 @@ mod linux {
         t: &build::Tree,
         r: &mut Outcome,
     ) -> Result<(), Stop> {
-        let (Some(exe), Some(pw)) = (&a.rustic, &a.password_file) else {
+        // autorewritten
+        let (Some(exe), Some(password_file)) = (&a.rustic, &a.password_file) else {
             return Err(failed("--repo needs --rustic and --password-file"));
         };
+        // In the namespace's tmpfs: gone when the process ends.
         let work = Path::new(ns::RUN_DIR).join("work");
-        let rr = Rustic::new(
-            exe,
-            &work,
-            pw,
-            rustic::Repo::local(repo).map_err(failed)?,
-            Cache::None,
-        )
-        .map_err(failed)?;
-        let cfg =
-            if a.init { rr.init() } else { rr.cat_config() }.map_err(|e| failed(e.to_string()))?;
-        let id = installid::InstallId::new_random().map_err(failed)?;
-        let capture: Vec<Capture> = plan
+        let local = rustic::Repo::local(repo).map_err(failed)?;
+        let archiver =
+            Rustic::new(exe, &work, password_file, local, Cache::None).map_err(failed)?;
+        let config = if a.init {
+            archiver.init()
+        } else {
+            archiver.cat_config()
+        }
+        .map_err(|e| failed(e.to_string()))?;
+
+        let text = system_json(layout, root, plan, repo, config.id)?;
+        let file = work.join("system.json");
+        std::fs::write(&file, &text).map_err(|e| failed(format!("{}: {e}", file.display())))?;
+        if let Some(out) = &a.out {
+            // For a look afterwards: the snapshot gets the one in WORK.
+            let _ = std::fs::write(out.join("system.json"), &text);
+        }
+
+        let host = layout
+            .str_at(&["host", "hostname"])
+            .filter(|h| !h.is_empty())
+            .unwrap_or("bko-proof");
+        let saved = archiver
+            .backup(&Backup {
+                tree: t.dir.clone(),
+                host: host.to_string(),
+                tags: Vec::new(),
+                globs: Vec::new(),
+                add_files: vec![AddFile {
+                    at: "/.bko-holt/system.json".into(),
+                    file,
+                }],
+            })
+            .map_err(|e| failed(e.to_string()))?;
+        for warning in &saved.warnings {
+            say(&format!("rustic-bko: {warning}"));
+        }
+        say(&format!("snapshot {}", saved.snapshot.id));
+        r.snapshot = Some(saved.snapshot.id);
+        r.partial = saved.partial;
+        Ok(())
+    }
+
+    /// The text of system.json, as for the first backup of a machine just set
+    /// up: a new install ID, and neither setup's keyboard nor its password
+    /// hint.
+    fn system_json(
+        layout: &Value,
+        root: Value,
+        plan: &tree::Plan,
+        repo: &Path,
+        repository_id: String,
+    ) -> Result<String, Stop> {
+        // autorewritten
+        let install_id = installid::InstallId::new_random().map_err(failed)?;
+        let capture = plan
             .entries
             .iter()
             .map(|e| Capture {
                 path: e.path.clone(),
                 fstype: e.fstype.clone(),
-                how: match e.origin {
-                    Origin::Live { .. } | Origin::Nested(_) => How::Live,
-                    Origin::View(_) => How::Snapshot,
-                    Origin::Hint(_) | Origin::Unmounted(_) => How::Quiescent,
-                },
+                how: how(&e.origin),
             })
             .collect();
-        let now = std::time::SystemTime::now()
+        let written = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let doc = system::build(&system::Inputs {
             layout,
-            install_id: &id,
+            install_id: &install_id,
             sequence: 1,
-            written: now,
+            written,
             written_by: system::written_by(),
             repository: system::Repository::Local {
                 url: repo.display().to_string(),
             },
-            repository_id: cfg.id.clone(),
+            repository_id,
             snapshot_root: Some(root),
             capture,
             at_setup: None,
@@ -366,35 +410,18 @@ mod linux {
             password_hint: None,
         })
         .map_err(failed)?;
-        let text = system::render(&doc).map_err(failed)?;
-        let sj = work.join("system.json");
-        std::fs::write(&sj, &text).map_err(|e| failed(format!("{}: {e}", sj.display())))?;
-        if let Some(o) = &a.out {
-            let _ = std::fs::write(o.join("system.json"), &text);
+        system::render(&doc).map_err(failed)
+    }
+
+    /// How the files of an entry from ORIGIN were captured.
+    fn how(origin: &Origin) -> How {
+        match origin {
+            // `snap::apply` alone makes the views, `Nested` and `View`: the
+            // proof doesn't call it, and reads every mounted source live.
+            Origin::Live { .. } | Origin::Nested(_) => How::Live,
+            Origin::View(_) => How::Snapshot,
+            // Not mounted by the system: nothing wrote it.
+            Origin::Hint(_) | Origin::Unmounted(_) => How::Quiescent,
         }
-        let host = layout
-            .str_at(&["host", "hostname"])
-            .filter(|h| !h.is_empty())
-            .unwrap_or("bko-proof")
-            .to_string();
-        let saved = rr
-            .backup(&Backup {
-                tree: t.dir.clone(),
-                host,
-                tags: Vec::new(),
-                globs: Vec::new(),
-                add_files: vec![AddFile {
-                    at: "/.bko-holt/system.json".into(),
-                    file: sj,
-                }],
-            })
-            .map_err(|e| failed(e.to_string()))?;
-        for w in &saved.warnings {
-            say(&format!("rustic-bko: {w}"));
-        }
-        say(&format!("snapshot {}", saved.snapshot.id));
-        r.snapshot = Some(saved.snapshot.id.clone());
-        r.partial = saved.partial;
-        Ok(())
     }
 }

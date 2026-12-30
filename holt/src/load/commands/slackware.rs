@@ -2,9 +2,13 @@
 
 use super::Builder;
 use super::cmd::Cmd;
-use super::names::{part_path, s};
+use super::names::part_path;
+use crate::boot::{
+    GENINITRD_SETUP, INITRD_TREE, MKINITRD_COMMAND_LINE, MKINITRD_CONF, MKINITRD_GENERATOR,
+};
 use crate::json::Value;
 use crate::load::{RUN_DIR, shell_quote};
+use std::collections::BTreeSet;
 
 /// A plain kernel device path (/dev/vda2, /dev/nvme0n1p2, /dev/md0): what
 /// Slackware's lilo.conf, elilo.conf and fstab name, and what changes with
@@ -30,59 +34,53 @@ pub(super) fn md_name(p: &str) -> String {
 /// place is the controller's), mmcblk0 ("mmcblk", 0, "").  None for a
 /// name the kernel doesn't hand out by place (md0, dm-0, loop0).
 pub(super) fn disk_class(name: &str) -> Option<(&'static str, u32, String)> {
+    // autorewritten
+    let is_number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
     if let Some(rest) = name.strip_prefix("nvme") {
-        let (c, ns) = rest.split_once('n')?;
-        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-        if !digits(c) || !digits(ns) {
+        let (controller, namespace) = rest.split_once('n')?;
+        if !is_number(controller) || !is_number(namespace) {
             return None;
         }
-        return Some(("nvme", c.parse().ok()?, format!("n{ns}")));
+        return Some(("nvme", controller.parse().ok()?, format!("n{namespace}")));
     }
-    if let Some(n) = name.strip_prefix("mmcblk") {
-        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        return Some(("mmcblk", n.parse().ok()?, String::new()));
+    if let Some(host) = name.strip_prefix("mmcblk") {
+        let place = is_number(host).then(|| host.parse().ok())??;
+        return Some(("mmcblk", place, String::new()));
     }
-    for class in ["xvd", "vd", "sd", "hd"] {
-        if let Some(l) = name
-            .strip_prefix(class)
-            .filter(|l| !l.is_empty() && l.len() <= 4 && l.bytes().all(|b| b.is_ascii_lowercase()))
-        {
-            // The kernel's letters count a, ..., z, aa, ...: base 26 with
-            // no zero digit.
-            let place = l
-                .bytes()
-                .fold(0u32, |n, b| n * 26 + u32::from(b - b'a') + 1)
-                - 1;
-            return Some((class, place, String::new()));
-        }
-    }
-    None
+    let is_place =
+        |l: &&str| (1..=4).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_lowercase());
+    let (class, letters) = ["xvd", "vd", "sd", "hd"]
+        .into_iter()
+        .find_map(|class| Some((class, name.strip_prefix(class).filter(is_place)?)))?;
+    // The kernel's letters count a, ..., z, aa, ...: base 26 with
+    // no zero digit.
+    let letters = letters.bytes().map(|b| u32::from(b - b'a') + 1);
+    let place = letters.fold(0, |n, digit| n * 26 + digit) - 1;
+    Some((class, place, String::new()))
 }
 
 /// `disk_class`'s inverse: the kernel's name for the disk of CLASS at PLACE.
 pub(super) fn class_disk(class: &str, place: u32, rest: &str) -> String {
-    match class {
-        "nvme" | "mmcblk" => format!("{class}{place}{rest}"),
-        _ => {
-            let (mut n, mut l) = (place + 1, Vec::new());
-            while n > 0 {
-                l.push(b'a' + ((n - 1) % 26) as u8);
-                n = (n - 1) / 26;
-            }
-            l.reverse();
-            format!("{class}{}{rest}", String::from_utf8_lossy(&l))
-        }
+    // autorewritten
+    if matches!(class, "nvme" | "mmcblk") {
+        return format!("{class}{place}{rest}");
     }
+    let (mut n, mut letters) = (place + 1, Vec::new());
+    while n > 0 {
+        letters.push(char::from(b'a' + ((n - 1) % 26) as u8));
+        n = (n - 1) / 26;
+    }
+    let letters: String = letters.iter().rev().collect();
+    format!("{class}{letters}{rest}")
 }
 
 /// "first", "second", ... for a place among a class's disks (0 the first).
 fn place_word(place: u32) -> String {
-    const W: [&str; 8] = [
+    const WORDS: [&str; 8] = [
         "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
     ];
-    W.get(place as usize)
+    WORDS
+        .get(place as usize)
         .map_or_else(|| format!("{}th", place + 1), ToString::to_string)
 }
 
@@ -104,19 +102,242 @@ fn fixed_class(class: &str) -> bool {
 /// isn't a target are left out, as gone by then.  A `fixed_class` disk keeps
 /// the name it has here.  None when the name isn't one `disk_class` knows.
 pub(super) fn boot_name_of(target: &str, targets: &[&str]) -> Option<String> {
+    // autorewritten
     let (class, place, rest) = disk_class(target)?;
     if fixed_class(class) {
         return Some(target.to_string());
     }
-    let mut before: Vec<u32> = targets
+    let before: BTreeSet<u32> = targets
         .iter()
         .filter_map(|t| disk_class(t))
         .filter(|(c, p, _)| *c == class && *p < place)
         .map(|(_, p, _)| p)
         .collect();
-    before.sort_unstable();
-    before.dedup();
     Some(class_disk(class, before.len() as u32, &rest))
+}
+
+/// A source device on a disk that the kernel names by its class and place.
+struct Placed<'a> {
+    disk: &'a str,
+    /// Its number, for a partition.
+    part: Option<u32>,
+    class: &'static str,
+    place: u32,
+    /// The class of the disk's target.
+    target_class: &'static str,
+    /// That target's name when the restored machine boots (`boot_name_of`).
+    boot: String,
+}
+
+/// / as fstab names it, a plain kernel name, and the name that its target
+/// has here in the rescue, which is another.
+struct RenamedRoot {
+    fstabs: String,
+    here: String,
+}
+
+/// The files that mkinitrd's bare `ldconfig` rewrites, and their
+/// directories, in the target, each quoted for a script.
+struct LdFiles {
+    cache: String,
+    aux: String,
+    etc: String,
+    ldconfig: String,
+    var: String,
+}
+
+/// Where `Builder::mkinitrd_wrap` keeps them meanwhile.
+fn ld_kept() -> String {
+    format!("{RUN_DIR}/slackware-initrd")
+}
+
+/// PATH of the target at T, quoted for a script.
+fn quoted_in(t: &str, path: &str) -> String {
+    shell_quote(&format!("{t}{path}"))
+}
+
+impl LdFiles {
+    fn of(t: &str) -> Self {
+        Self {
+            cache: quoted_in(t, "/etc/ld.so.cache"),
+            aux: quoted_in(t, "/var/cache/ldconfig/aux-cache"),
+            etc: quoted_in(t, "/etc"),
+            ldconfig: quoted_in(t, "/var/cache/ldconfig"),
+            var: quoted_in(t, "/var/cache"),
+        }
+    }
+
+    /// The script that keeps them, and with `WITH_TREE` the /dev of the initrd
+    /// tree in the target at T.
+    fn keep_script(&self, t: &str, with_tree: bool) -> String {
+        // autorewritten
+        let Self {
+            cache,
+            aux,
+            etc,
+            ldconfig,
+            var,
+        } = self;
+        let kept = ld_kept();
+        // Added to a copy that is there, each whole under its name.
+        let add = |has: &str, make: &str, name: &str| {
+            format!(
+                "{{ [ -e {kept}/{name} ] || [ ! {has} ] || {{ {make} {kept}.new && mv {kept}.new {kept}/{name}; }}; }}"
+            )
+        };
+        let if_another = |dir: &str, id: &str, adds: &str| {
+            format!(
+                "[ \"$(w {dir})\" = \"$(cat {kept}/{id})\" ] || {{ {adds} && w {dir} > {kept}.new && mv {kept}.new {kept}/{id}; }} || exit; "
+            )
+        };
+        let add_aux = add(&format!("-e {aux}"), &format!("cp -a {aux}"), "aux-cache");
+        let add_time = add(
+            &format!("-d {ldconfig}"),
+            &format!("touch -r {ldconfig}"),
+            "ldconfig.time",
+        );
+        let mut again = if_another(var, "var.id", &format!("{add_aux} && {add_time}"));
+        let mut keep = format!(
+            "rm -rf {kept}.new && mkdir -p {kept}.new && w {var} > {kept}.new/var.id && {{ [ ! -e {cache} ] || cp -a {cache} {kept}.new/ld.so.cache; }} && {{ [ ! -e {aux} ] || cp -a {aux} {kept}.new/aux-cache; }} && touch -r {etc} {kept}.new/etc.time && {{ [ ! -d {ldconfig} ] || touch -r {ldconfig} {kept}.new/ldconfig.time; }}"
+        );
+        if with_tree {
+            let boot = quoted_in(t, "/boot");
+            let dev = quoted_in(t, &format!("{INITRD_TREE}/dev"));
+            keep += &format!(
+                " && w {boot} > {kept}.new/boot.id && {{ [ ! -d {dev} ] || cp -a {dev} {kept}.new/dev; }}"
+            );
+            let add_dev = add(&format!("-d {dev}"), &format!("cp -a {dev}"), "dev");
+            again += &if_another(&boot, "boot.id", &add_dev);
+        }
+        format!(
+            "{WHICH_DIR}if [ -d {kept} ]; then rm -rf {kept}.new; {again}exit 0; fi; {keep} && mv {kept}.new {kept}"
+        )
+    }
+
+    fn put_back_script(&self) -> String {
+        // autorewritten
+        let Self {
+            cache,
+            aux,
+            etc,
+            ldconfig,
+            var,
+        } = self;
+        let kept = ld_kept();
+        format!(
+            "{WHICH_DIR}[ ! -d {kept} ] || {{ if [ \"$(w {var})\" = \"$(cat {kept}/var.id)\" ]; then v=1; else v=; fi; {{ if [ -e {kept}/ld.so.cache ]; then cp -a {kept}/ld.so.cache {cache}; else rm -f {cache}; fi; }} && {{ if [ -e {kept}/aux-cache ]; then cp -a {kept}/aux-cache {aux}; elif [ -n \"$v\" ]; then rm -f {aux}; fi; }} && touch -r {kept}/etc.time {etc} && {{ if [ -e {kept}/ldconfig.time ]; then touch -r {kept}/ldconfig.time {ldconfig}; elif [ -n \"$v\" ]; then rm -rf {ldconfig}; fi; }} && mv {kept} {kept}.new && rm -rf {kept}.new; }}"
+        )
+    }
+}
+
+/// The script that puts the source's /dev back in the initrd tree of the
+/// target at T, and packs IMAGE from the tree as mkinitrd packs it
+/// (`build_initrd_image`).
+fn repack_script(t: &str, image: &str) -> String {
+    // autorewritten
+    let kept = ld_kept();
+    let dev = quoted_in(t, &format!("{INITRD_TREE}/dev"));
+    let (root, image) = (shell_quote(t), shell_quote(image));
+    let pack = shell_quote(&format!(
+        "cd {INITRD_TREE} && rm -f {image} && find . | cpio -o -H newc | gzip -9c > {image}"
+    ));
+    format!(
+        "[ ! -d {kept}/dev ] || {{ rm -rf {dev} && cp -a {kept}/dev {dev} && chroot {root} /bin/sh -c {pack}; }}"
+    )
+}
+
+/// Whether a note of `geninitrd_steps` is for an image that can't be booted:
+/// /boot no longer has its kernel.
+fn has_no_kernel(note: &str) -> bool {
+    note.contains(", which has no /boot/vmlinuz-")
+}
+
+/// Why IMG, one of the images that the dump lists for geninitrd, FILE for
+/// kernel V, isn't made again.
+fn geninitrd_image_stays(img: &Value, file: &str, v: &str) -> Option<String> {
+    // autorewritten
+    if !crate::boot::kernel_version_word(v) || file != format!("/boot/initrd-{v}.img") {
+        return Some(format!(
+            "{file} isn't named as geninitrd names its images (/boot/initrd-VERSION.img), so it stays as restored"
+        ));
+    }
+    let missing = if img.get_str("kernel").is_none() {
+        format!("/boot/vmlinuz-{v}")
+    } else if img.get_bool("modules_installed") != Some(true) {
+        format!("/lib/modules/{v}")
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{file} is for kernel {v}, which has no {missing}, so it stays as restored"
+    ))
+}
+
+/// The step that makes FILE for kernel V again in the target at T as
+/// geninitrd does with the command generator, given ROOT where the rescue
+/// names it otherwise.
+fn mkinitrd_generated(t: &str, file: &str, v: &str, root: Option<&RenamedRoot>) -> Cmd {
+    // autorewritten
+    // FILE is /boot/initrd-V.img with V a kernel_version_word: no
+    // quote or $ to escape.
+    let (script, probed) = match root {
+        None => (
+            format!("set -o pipefail; {MKINITRD_GENERATOR} -k {v} -a \"-L -R -o {file}\" | bash"),
+            String::new(),
+        ),
+        Some(RenamedRoot { fstabs, here }) => (
+            format!(
+                "set -o pipefail; c=$({MKINITRD_GENERATOR} -k {v} --rootdev {here} -a \"-L -R -o {file}\") || exit; grep -Eq -- ' -r {here}( |$)' <<<\"$c\" || {{ echo '{MKINITRD_GENERATOR} printed no mkinitrd -r {here}' >&2; exit 1; }}; sed -E 's# -r {here}( |$)# -r {fstabs}\\1#' <<<\"$c\" | bash"
+            ),
+            format!(
+                "; given --rootdev {here}, the target's / as the rescue names it, so it probes that device and not what {fstabs} is here, and mkinitrd's -r given back as {fstabs}, the name fstab and the restored kernel have"
+            ),
+        ),
+    };
+    Cmd::new(&["chroot", t, "/bin/bash", "-c", &script]).why(format!(
+        "the initrd for kernel {v}, as geninitrd makes it ({GENINITRD_SETUP}: the mkinitrd command {MKINITRD_GENERATOR} prints for this machine's root and storage drivers, with -L -R -o {file}, run{probed})"
+    ))
+}
+
+/// The devices that C, the source's lilo.conf or elilo.conf CONF, names by
+/// path, each with what names it.
+fn conf_devices<'a>(conf: &str, c: &'a Value) -> Vec<(String, &'a str)> {
+    // autorewritten
+    let mut out = Vec::new();
+    let images = c.arr_at(&["images"]);
+    let sections = || std::iter::once(c).chain(images);
+    for section in sections() {
+        // An other= section's device, the boot sector lilo
+        // chain-loads.
+        if section.get_str("kind") == Some("other") {
+            let path = section.get_str("path");
+            out.extend(path.map(|p| (format!("{conf}'s other="), p)));
+        }
+        for key in ["boot", "root"] {
+            let path = section.get_str(key);
+            out.extend(path.map(|p| (format!("{conf}'s {key}="), p)));
+        }
+        for key in ["append", "addappend"] {
+            let words = section.get_str(key).unwrap_or_default().split_whitespace();
+            let roots = words.filter_map(|w| w.strip_prefix("root="));
+            out.extend(roots.map(|p| (format!("{conf}'s root= in {key}="), p)));
+        }
+    }
+    let options = sections().flat_map(|section| section.arr_at(&["options"]));
+    for option in options.filter_map(Value::as_str) {
+        let Some((key, value)) = option.split_once('=') else {
+            continue;
+        };
+        let what = format!("{conf}'s {key}=");
+        match key {
+            "disk" | "table" => out.push((what, value)),
+            "raid-extra-boot" => {
+                out.extend(value.split(',').map(|p| (what.clone(), p.trim())));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Shell for `mkinitrd_wrap`: `w DIR` says which directory DIR is, in one
@@ -136,33 +357,30 @@ impl Builder<'_> {
     /// the rescue (lilo, `mkinitrd_command_generator.sh`) must open for the
     /// device the restored system calls P at boot.
     pub(super) fn rescue_name(&self, p: &str) -> Option<String> {
-        let src = self
-            .names
+        let here = self.names.dev(&self.source_of(p)?)?;
+        (md_name(&here) != md_name(p)).then_some(here)
+    }
+
+    /// The source device that the restored system calls P.
+    fn source_of(&self, p: &str) -> Option<String> {
+        self.names
             .src_of_path(&md_name(p))
-            .or_else(|| self.names.src_of_path(p))?;
-        self.names.dev(&src).filter(|t| md_name(t) != md_name(p))
+            .or_else(|| self.names.src_of_path(p))
     }
 
     /// Every disk's and partition's name and major:minor in the dump
     /// (storage.disks' devno), those with a devno that reads.
     pub(super) fn dump_devnos(&self) -> Vec<(String, (u64, u64))> {
-        self.layout
-            .arr(&["storage", "disks"])
-            .iter()
-            .flat_map(|d| {
-                std::iter::once(d).chain(
-                    d.get("partitions")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten(),
-                )
-            })
-            .filter_map(|d| {
-                let devno = s(d, "devno")?;
-                let (ma, mi) = devno.split_once(':')?;
-                Some((s(d, "name")?, (ma.parse().ok()?, mi.parse().ok()?)))
-            })
-            .collect()
+        // autorewritten
+        let disks = self.layout.arr(&["storage", "disks"]).iter();
+        let devices =
+            disks.flat_map(|disk| std::iter::once(disk).chain(disk.arr_at(&["partitions"])));
+        let named = devices.filter_map(|d| {
+            let (major, minor) = d.get_str("devno")?.split_once(':')?;
+            let number = (major.parse().ok()?, minor.parse().ok()?);
+            Some((d.get_str("name")?.to_string(), number))
+        });
+        named.collect()
     }
 
     /// Whether source device P (a kernel name) is the name its target has
@@ -170,128 +388,132 @@ impl Builder<'_> {
     /// same class, in the same place among the target's disks of that
     /// class; a device on no such disk by its name here).
     fn boot_name_holds(&self, p: &str) -> bool {
-        let src = self
-            .names
-            .src_of_path(&md_name(p))
-            .or_else(|| self.names.src_of_path(p));
-        let Some(here) = src.as_deref().and_then(|x| self.names.dev(x)) else {
+        // autorewritten
+        let Some(src) = self.source_of(p) else {
             return false;
         };
-        let targets: Vec<&str> = self
-            .names
-            .mapping
-            .pairs
-            .iter()
-            .map(|(_, t)| t.as_str())
-            .collect();
-        let disk = src.as_deref().and_then(|x| {
-            self.layout
-                .disks
-                .iter()
-                .find(|d| d.name == x || d.parts.iter().any(|q| q.name == x))
-        });
-        let boot = disk.and_then(|d| {
-            let t = self.names.mapping.target_of(&d.name)?;
-            disk_class(&d.name)?;
-            disk_class(t)?;
-            boot_name_of(t, &targets).map(|b| (b, d.name.clone()))
-        });
-        match boot {
-            Some((b, d)) => b == d,
+        let Some(here) = self.names.dev(&src) else {
+            return false;
+        };
+        match self.boot_place(&src) {
+            Some(placed) => placed.boot == placed.disk,
             None => md_name(&here) == md_name(p),
         }
+    }
+
+    /// Where the source device SRC is.  None: it, or its target, is on no
+    /// disk that the kernel names by its place.
+    fn boot_place(&self, src: &str) -> Option<Placed<'_>> {
+        // autorewritten
+        let (disk, part) = self.layout.disks.iter().find_map(|d| {
+            if d.name == src {
+                return Some((&d.name, None));
+            }
+            let part = d.parts.iter().find(|p| p.name == src)?;
+            Some((&d.name, Some(part.number)))
+        })?;
+        let target = self.names.mapping.target_of(disk)?;
+        let targets = self.names.mapping.pairs.iter();
+        let targets: Vec<&str> = targets.map(|(_, t)| t.as_str()).collect();
+        let (class, place, _) = disk_class(disk)?;
+        let (target_class, ..) = disk_class(target)?;
+        Some(Placed {
+            disk,
+            part,
+            class,
+            place,
+            target_class,
+            boot: boot_name_of(target, &targets)?,
+        })
+    }
+
+    /// fstab's line for /.
+    fn fstab_root(&self) -> Option<&Value> {
+        let mut lines = self.layout.arr(&["storage", "fstab"]).iter();
+        lines.find(|e| e.get_str("file") == Some("/"))
+    }
+
+    /// The type --reformat gives /, if it does.
+    fn new_root_type(&self) -> Option<&str> {
+        let mut reformats = self.opts.reformats.iter();
+        let (_, ty) = reformats.find(|(dir, _)| dir == "/")?;
+        Some(ty)
     }
 
     /// The source's / when --reformat makes it again: (its old type, its
     /// new type), from the edited layout (fstab's / and the device it
     /// resolves to, whose content `reformat::apply` marked).
     fn root_reformat(&self) -> Option<(String, String)> {
-        if !self.opts.reformats.iter().any(|(m, _)| m == "/") {
-            return None;
-        }
-        let e = self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .find(|e| s(e, "file").as_deref() == Some("/"))?;
-        let d = crate::load::layout::find_device(&self.layout.v, &s(e, "resolves_to")?)?;
-        let from = d
-            .at(&["content", "reformatted_from"])
-            .and_then(Value::as_str)?;
-        let to = d.at(&["content", "type"]).and_then(Value::as_str)?;
+        self.new_root_type()?;
+        let device = self.fstab_root()?.get_str("resolves_to")?;
+        let device = crate::load::layout::find_device(&self.layout.v, device)?;
+        let from = device.str_at(&["content", "reformatted_from"])?;
+        let to = device.str_at(&["content", "type"])?;
         Some((from.to_string(), to.to_string()))
     }
 
-    /// Slackware's mkinitrd step, as the dump read it
-    /// (boot.initramfs.mkinitrd): the source's own command
+    /// What the dump says for KEY of mkinitrd (boot.initramfs.mkinitrd).
+    fn mkinitrd(&self, key: &str) -> Option<&str> {
+        self.layout.str_at(&["boot", "initramfs", "mkinitrd", key])
+    }
+
+    /// And of geninitrd (boot.initramfs.geninitrd).
+    fn geninitrd(&self, key: &str) -> Option<&str> {
+        self.layout.str_at(&["boot", "initramfs", "geninitrd", key])
+    }
+
+    /// The image that the source's mkinitrd makes.
+    fn mkinitrd_output(&self) -> &str {
+        self.mkinitrd("output")
+            .unwrap_or(crate::boot::MKINITRD_OUTPUT)
+    }
+
+    /// The kernels that the dump found with modules.
+    fn mkinitrd_kernels(&self) -> Vec<String> {
+        let kernels = self
+            .layout
+            .arr(&["boot", "initramfs", "mkinitrd", "kernels"]);
+        let kernels = kernels.iter().filter_map(Value::as_str);
+        kernels.map(str::to_string).collect()
+    }
+
+    /// Slackware's mkinitrd step, as the dump read it: the source's own command
     /// (/boot/initrd-tree/command_line) with -k for its kernels, else
     /// `mkinitrd -F` from /etc/mkinitrd.conf; Err with why neither can run.
     fn mkinitrd_cmd(&self, t: &str) -> Result<Cmd, String> {
-        let m = self
-            .layout
-            .v
-            .at(&["boot", "initramfs", "mkinitrd"])
-            .cloned()
-            .unwrap_or(Value::Null);
-        let kernels: Vec<String> = m
-            .get("kernels")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|k| k.as_str().map(str::to_string))
-            .collect();
-        let output = s(&m, "output").unwrap_or_else(|| crate::boot::MKINITRD_OUTPUT.into());
+        // autorewritten
+        let (kernels, output) = (self.mkinitrd_kernels(), self.mkinitrd_output());
         if kernels.is_empty() {
             return Err(format!(
                 "no kernel in /lib/modules to make it for, so the restored {output} stays"
             ));
         }
-        let k = kernels.join(", ");
-        let mut argv = vec!["chroot".to_string(), t.to_string()];
+        let listed = kernels.join(", ");
+        let in_chroot = |command: Vec<String>| {
+            Cmd::new(&[vec!["chroot".to_string(), t.to_string()], command].concat())
+        };
         let root = self.root_reformat();
-        if let Some(r) = s(&m, "command_line").and_then(|c| {
-            crate::boot::mkinitrd_replay(
-                &c,
-                &kernels,
-                &output,
-                root.as_ref().map(|(f, t)| (f.as_str(), t.as_str())),
-            )
-        }) {
-            argv.extend(r);
-            let fs = root
-                .map(|(f, t)| {
-                    format!(", with --reformat's / as {t}: -f {t}, and {t} for {f} in -m")
-                })
-                .unwrap_or_default();
-            return Ok(Cmd {
-                argv,
-                ..Cmd::default()
-            }
-            .why(format!(
-                "the initrd, by the source's own mkinitrd command ({}), for kernel {k}{fs}",
-                crate::boot::MKINITRD_COMMAND_LINE
+        let types = root.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
+        let replay = self
+            .mkinitrd("command_line")
+            .and_then(|c| crate::boot::mkinitrd_replay(c, &kernels, output, types));
+        if let Some(command) = replay {
+            let reformat = types.map(|(from, to)| {
+                format!(", with --reformat's / as {to}: -f {to}, and {to} for {from} in -m")
+            });
+            return Ok(in_chroot(command).why(format!(
+                "the initrd, by the source's own mkinitrd command ({MKINITRD_COMMAND_LINE}), for kernel {listed}{}",
+                reformat.unwrap_or_default()
             )));
         }
-        if s(&m, "conf").is_some() {
-            argv.extend([
-                "mkinitrd".to_string(),
-                "-F".into(),
-                "-k".into(),
-                kernels.join(":"),
-            ]);
-            return Ok(Cmd {
-                argv,
-                ..Cmd::default()
-            }
-            .why(format!(
-                "the initrd, as {} says (mkinitrd -F), for kernel {k}",
-                crate::boot::MKINITRD_CONF
+        if self.mkinitrd("conf").is_some() {
+            let command = ["mkinitrd", "-F", "-k", &kernels.join(":")].map(str::to_string);
+            return Ok(in_chroot(command.to_vec()).why(format!(
+                "the initrd, as {MKINITRD_CONF} says (mkinitrd -F), for kernel {listed}"
             )));
         }
         Err(format!(
-            "mkinitrd's command can't be found (no {} or {}), so the restored {output} stays",
-            crate::boot::MKINITRD_COMMAND_LINE,
-            crate::boot::MKINITRD_CONF
+            "mkinitrd's command can't be found (no {MKINITRD_COMMAND_LINE} or {MKINITRD_CONF}), so the restored {output} stays"
         ))
     }
 
@@ -312,120 +534,94 @@ impl Builder<'_> {
     /// for each remade, notes on the images that stay), or Err(why) when
     /// every restored image stays.
     fn geninitrd_steps(&self, t: &str) -> Result<GeninitrdSteps, String> {
-        let g = self
-            .layout
-            .v
-            .at(&["boot", "initramfs", "geninitrd"])
-            .cloned()
-            .unwrap_or(Value::Null);
-        let runs = s(&g, "runs").unwrap_or_default();
-        let setup = crate::boot::GENINITRD_SETUP;
-        match runs.as_str() {
-            "mkinitrd" | "mkinitrd_command_generator.sh" => {}
+        // autorewritten
+        let runs_mkinitrd = match self.geninitrd("runs").unwrap_or_default() {
+            "mkinitrd" => true,
+            "mkinitrd_command_generator.sh" => false,
             "override" => {
                 return Err(format!(
-                    "geninitrd runs GENINITRD_OVERRIDE_SCRIPT={} in place of {setup}, which bko-holt load doesn't run, so the restored initrd images stay",
-                    s(&g, "override_script").unwrap_or_default()
+                    "geninitrd runs GENINITRD_OVERRIDE_SCRIPT={} in place of {GENINITRD_SETUP}, which bko-holt load doesn't run, so the restored initrd images stay",
+                    self.geninitrd("override_script").unwrap_or_default()
                 ));
             }
             other => {
                 return Err(format!(
-                    "geninitrd's GENERATOR={} ({setup} runs {other}) isn't one bko-holt load runs (only mkinitrd), so the restored initrd images stay",
-                    s(&g, "generator").unwrap_or_default()
+                    "geninitrd's GENERATOR={} ({GENINITRD_SETUP} runs {other}) isn't one bko-holt load runs (only mkinitrd), so the restored initrd images stay",
+                    self.geninitrd("generator").unwrap_or_default()
                 ));
             }
-        }
+        };
+        let root = if runs_mkinitrd {
+            None
+        } else {
+            self.renamed_root()?
+        };
         // A dump before these were read: setup.01.mkinitrd's default, and
         // no tree on the source (geninitrd's default leaves none).
-        let remove_tree = g.get("auto_remove_initrd_tree").and_then(Value::as_bool) != Some(false)
-            && g.get("initrd_tree").and_then(Value::as_bool) != Some(true);
-        // The command generator takes / from fstab (the source's name, the
-        // one it has at boot) and probes that device here in the rescue
-        // (blkid for -f, lvdisplay and cryptsetup for -L and -C), where it
-        // may be another disk's (the rescue's own): when the rescue names
-        // the target's root otherwise, the generator is given it
-        // (--rootdev), and its command mkinitrd's -r given back as fstab's,
-        // or it fails.
-        let fstab_root = self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .find(|e| s(e, "file").as_deref() == Some("/"))
-            .and_then(|e| s(e, "spec"));
-        let probe = fstab_root
-            .filter(|r| runs != "mkinitrd" && kernel_dev_path(r))
-            .and_then(|r| self.rescue_name(&r).map(|h| (r, h)));
-        let plain = |d: &str| {
-            d.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
+        let said = |key| {
+            let path = ["boot", "initramfs", "geninitrd", key];
+            self.layout.v.bool_at(&path)
         };
-        if let Some((r, h)) = probe.as_ref().filter(|(r, h)| !plain(r) || !plain(h)) {
-            return Err(format!(
-                "fstab's / is {r}, which the rescue names {h}, a name bko-holt doesn't pass to {} and back (letters, digits, /, _ and - only), so the restored initrd images stay",
-                crate::boot::MKINITRD_GENERATOR
-            ));
-        }
-        let mut steps = Vec::new();
-        let mut notes = Vec::new();
-        for img in g
-            .get("images")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        let remove_tree =
+            said("auto_remove_initrd_tree") != Some(false) && said("initrd_tree") != Some(true);
+        let (mut steps, mut notes) = (Vec::new(), Vec::new());
+        for img in self
+            .layout
+            .arr(&["boot", "initramfs", "geninitrd", "images"])
         {
-            let (Some(file), Some(v)) = (s(img, "file"), s(img, "version")) else {
+            let (Some(file), Some(v)) = (img.get_str("file"), img.get_str("version")) else {
                 continue;
             };
-            if !crate::boot::kernel_version_word(&v) || file != format!("/boot/initrd-{v}.img") {
-                notes.push(format!("{file} isn't named as geninitrd names its images (/boot/initrd-VERSION.img), so it stays as restored"));
+            if let Some(why) = geninitrd_image_stays(img, file, v) {
+                notes.push(why);
                 continue;
             }
-            if s(img, "kernel").is_none() {
-                notes.push(format!("{file} is for kernel {v}, which has no /boot/vmlinuz-{v}, so it stays as restored"));
-                continue;
-            }
-            if img.get("modules_installed").and_then(Value::as_bool) != Some(true) {
-                notes.push(format!("{file} is for kernel {v}, which has no /lib/modules/{v}, so it stays as restored"));
-                continue;
-            }
-            let cmd = if runs == "mkinitrd" {
-                Cmd::new(&["chroot", t, "/sbin/mkinitrd", "-F", crate::boot::MKINITRD_CONF, "-k", &v, "-o", &file])
-                    .why(format!("the initrd for kernel {v}, as geninitrd makes it ({setup}: GENERATOR=mkinitrd with {})", crate::boot::MKINITRD_CONF))
+            let mut cmds = vec![if runs_mkinitrd {
+                Cmd::new(&["chroot", t, "/sbin/mkinitrd", "-F", MKINITRD_CONF, "-k", v, "-o", file])
+                    .why(format!("the initrd for kernel {v}, as geninitrd makes it ({GENINITRD_SETUP}: GENERATOR=mkinitrd with {MKINITRD_CONF})"))
             } else {
-                let generator = crate::boot::MKINITRD_GENERATOR;
-                // `file` is /boot/initrd-V.img with V a kernel_version_word: no
-                // quote or $ to escape.
-                let (line, probed) = match &probe {
-                    None => (
-                        format!(
-                            "set -o pipefail; {generator} -k {v} -a \"-L -R -o {file}\" | bash"
-                        ),
-                        String::new(),
-                    ),
-                    Some((r, h)) => (
-                        format!(
-                            "set -o pipefail; c=$({generator} -k {v} --rootdev {h} -a \"-L -R -o {file}\") || exit; grep -Eq -- ' -r {h}( |$)' <<<\"$c\" || {{ echo '{generator} printed no mkinitrd -r {h}' >&2; exit 1; }}; sed -E 's# -r {h}( |$)# -r {r}\\1#' <<<\"$c\" | bash"
-                        ),
-                        format!(
-                            "; given --rootdev {h}, the target's / as the rescue names it, so it probes that device and not what {r} is here, and mkinitrd's -r given back as {r}, the name fstab and the restored kernel have"
-                        ),
-                    ),
-                };
-                Cmd::new(&["chroot", t, "/bin/bash", "-c", &line]).why(format!(
-                    "the initrd for kernel {v}, as geninitrd makes it ({setup}: the mkinitrd command {generator} prints for this machine's root and storage drivers, with -L -R -o {file}, run{probed})"
-                ))
-            };
-            let mut cmds = vec![cmd];
+                mkinitrd_generated(t, file, v, root.as_ref())
+            }];
             if remove_tree {
-                let tree = crate::boot::INITRD_TREE;
-                cmds.push(Cmd::new(&["rm", "-rf", &format!("{t}{tree}")]).why(format!("{tree}, which mkinitrd built, removed as {setup} removes it (AUTO_REMOVE_INITRD_TREE=true; the source had none)")));
+                cmds.push(Cmd::new(&["rm", "-rf", &format!("{t}{INITRD_TREE}")]).why(format!("{INITRD_TREE}, which mkinitrd built, removed as {GENINITRD_SETUP} removes it (AUTO_REMOVE_INITRD_TREE=true; the source had none)")));
             }
-            steps.push((file, cmds));
+            steps.push((file.to_string(), cmds));
         }
         if steps.is_empty() && notes.is_empty() {
             return Err("geninitrd's dump lists no image, so nothing is made again".into());
         }
         Ok((steps, notes))
+    }
+
+    /// The command generator takes / from fstab (the source's name, the
+    /// one it has at boot) and probes that device here in the rescue
+    /// (blkid for -f, lvdisplay and cryptsetup for -L and -C), where it
+    /// may be another disk's (the rescue's own): when the rescue names
+    /// the target's root otherwise, the generator is given it
+    /// (--rootdev), and its command mkinitrd's -r given back as fstab's,
+    /// or it fails.
+    fn renamed_root(&self) -> Result<Option<RenamedRoot>, String> {
+        // autorewritten
+        let spec = self.fstab_root().and_then(|e| e.get_str("spec"));
+        let Some(fstabs) = spec.filter(|spec| kernel_dev_path(spec)) else {
+            return Ok(None);
+        };
+        let Some(here) = self.rescue_name(fstabs) else {
+            return Ok(None);
+        };
+        let is_plain = |path: &str| {
+            path.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
+        };
+        if !is_plain(fstabs) || !is_plain(&here) {
+            return Err(format!(
+                "fstab's / is {fstabs}, which the rescue names {here}, a name bko-holt doesn't pass to {MKINITRD_GENERATOR} and back (letters, digits, /, _ and - only), so the restored initrd images stay"
+            ));
+        }
+        Ok(Some(RenamedRoot {
+            fstabs: fstabs.to_string(),
+            here,
+        }))
     }
 
     /// Why the source's / is on dm-crypt, or None: a crypt target anywhere
@@ -435,56 +631,40 @@ impl Builder<'_> {
     /// (Slackware's `README_CRYPT` LVM on LUKS, /dev/cryptvg/root, among
     /// them); or, when neither names a device, fstab's / on /dev/mapper.
     fn slackware_root_crypt(&self) -> Option<String> {
-        let fstab = self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .find(|e| s(e, "file").as_deref() == Some("/"));
-        let spec = fstab.and_then(|e| s(e, "spec")).unwrap_or_default();
-        let dev = fstab.and_then(|e| s(e, "resolves_to")).or_else(|| {
-            self.layout
-                .arr(&["storage", "mounts"])
-                .iter()
-                .find(|m| s(m, "target").as_deref() == Some("/"))
-                .and_then(|m| s(m, "device"))
-        });
-        let Some(dev) = dev else {
+        // autorewritten
+        let layout = self.layout;
+        let line = self.fstab_root();
+        let spec = line.and_then(|e| e.get_str("spec")).unwrap_or_default();
+        let mounted = || {
+            let mut mounts = layout.arr(&["storage", "mounts"]).iter();
+            let mount = mounts.find(|m| m.get_str("target") == Some("/"))?;
+            mount.get_str("device")
+        };
+        let device = line.and_then(|e| e.get_str("resolves_to"));
+        let Some(device) = device.or_else(mounted) else {
             return spec
                 .starts_with("/dev/mapper/")
                 .then(|| format!("fstab's / is {spec}, on /dev/mapper"));
         };
-        let stack: Vec<&Value> = self
-            .layout
-            .arr(&["storage", "dm_devices"])
-            .iter()
-            .chain(self.layout.arr(&["storage", "md_arrays"]))
-            .collect();
-        let (mut todo, mut seen) = (vec![dev.clone()], Vec::new());
-        while let Some(n) = todo.pop() {
-            if seen.contains(&n) {
+        let find = |name: &str| {
+            let dms = layout.arr(&["storage", "dm_devices"]).iter();
+            let mut stack = dms.chain(layout.arr(&["storage", "md_arrays"]));
+            stack.find(|d| d.get_str("name") == Some(name))
+        };
+        let (mut todo, mut seen) = (vec![device], Vec::new());
+        while let Some(name) = todo.pop() {
+            if seen.contains(&name) {
                 continue;
             }
-            seen.push(n.clone());
-            let Some(d) = stack
-                .iter()
-                .find(|d| s(d, "name").as_deref() == Some(n.as_str()))
-            else {
+            seen.push(name);
+            let Some(d) = find(name) else {
                 continue;
             };
-            if d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt") {
-                let name = d
-                    .at(&["dm", "dm_name"])
-                    .and_then(Value::as_str)
-                    .unwrap_or(&n);
+            if d.str_at(&["dm", "target"]) == Some("crypt") {
+                let name = d.str_at(&["dm", "dm_name"]).unwrap_or(name);
                 return Some(format!("fstab's / ({spec}) is on dm-crypt {name}"));
             }
-            todo.extend(
-                d.get("slaves")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_string)),
-            );
+            todo.extend(d.arr_at(&["slaves"]).iter().filter_map(Value::as_str));
         }
         None
     }
@@ -504,15 +684,11 @@ impl Builder<'_> {
     /// rescue's /dev nodes in its tree and rewrite the system's
     /// ld.so.cache, and its image could be no closer to the source's.
     fn mkinitrd_kept(&self) -> Result<String, String> {
-        let m = |k: &str| {
-            self.layout
-                .str_at(&["boot", "initramfs", "mkinitrd", k])
-                .map(str::to_string)
-        };
-        let output = m("output").unwrap_or_else(|| crate::boot::MKINITRD_OUTPUT.into());
+        // autorewritten
+        let output = self.mkinitrd_output();
         // Only / is the initrd's (its init mounts nothing else): another
         // mount --reformat makes again leaves it as it was.
-        if self.opts.reformats.iter().any(|(m, _)| m == "/") {
+        if self.new_root_type().is_some() {
             return Err(match self.root_reformat() {
                 Some((from, to)) => format!(
                     "--reformat makes / {to}, and the initrd mounts it as {from} (its -f) with {from}'s module"
@@ -520,68 +696,53 @@ impl Builder<'_> {
                 None => "--reformat makes / again, of another type than the initrd mounts".into(),
             });
         }
-        let Some(cmd) = m("command_line") else {
+        let Some(command) = self.mkinitrd("command_line") else {
             return Err(format!(
-                "the dump has no {} to say what it was made with",
-                crate::boot::MKINITRD_COMMAND_LINE
+                "the dump has no {MKINITRD_COMMAND_LINE} to say what it was made with"
             ));
         };
         let there = format!("{output} exists");
-        if !self
-            .layout
-            .arr(&["boot", "initramfs", "evidence"])
-            .iter()
-            .any(|e| e.as_str() == Some(there.as_str()))
-        {
+        let mut evidence = self.layout.arr(&["boot", "initramfs", "evidence"]).iter();
+        if !evidence.any(|e| e.as_str() == Some(&there)) {
             return Err(format!(
                 "the dump doesn't say {output} was there on the source"
             ));
         }
-        let words: Vec<&str> = cmd.split_whitespace().collect();
-        let word = |f: &str| {
-            words
-                .iter()
-                .position(|w| *w == f)
-                .and_then(|i| words.get(i + 1))
-                .copied()
-        };
-        let mut was: Vec<&str> = word("-k")
-            .unwrap_or_default()
-            .split(':')
-            .filter(|k| !k.is_empty())
-            .collect();
-        let mut now: Vec<String> = self
-            .layout
-            .arr(&["boot", "initramfs", "mkinitrd", "kernels"])
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
+        let mut words = command.split_whitespace().skip_while(|w| *w != "-k");
+        let made_for = words.nth(1);
+        let mut was: Vec<&str> = made_for.unwrap_or_default().split(':').collect();
+        was.retain(|kernel| !kernel.is_empty());
         was.sort_unstable();
+        let mut now = self.mkinitrd_kernels();
         now.sort_unstable();
         if was.is_empty() || was != now {
             return Err(format!(
                 "its command's -k ({}) isn't the kernels the dump found with modules ({})",
-                word("-k").unwrap_or("none"),
+                made_for.unwrap_or("none"),
                 now.join(":")
             ));
         }
-        if m("luksdev").is_some() {
+        if self.mkinitrd("luksdev").is_some() {
             return Err("it unlocks LUKS (-C)".into());
         }
-        let Some(root) = m("rootdev") else {
+        let Some(root) = self.mkinitrd("rootdev") else {
             return Err("the dump doesn't say which root it mounts (-r)".into());
         };
-        for (f, p) in [("-r", Some(root.clone())), ("-h", m("resumedev"))] {
-            if let Some(p) = p.filter(|p| kernel_dev_path(p) && !self.boot_name_holds(p)) {
-                return Err(format!("its {f} {p} won't be that device's name at boot"));
+        for (flag, device) in [("-r", Some(root)), ("-h", self.mkinitrd("resumedev"))] {
+            if let Some(p) = device.filter(|p| kernel_dev_path(p) && !self.boot_name_holds(p)) {
+                return Err(format!(
+                    "its {flag} {p} won't be that device's name at boot"
+                ));
             }
         }
+        let (plural, their) = if now.len() == 1 {
+            ("", "its")
+        } else {
+            ("s", "their")
+        };
         Ok(format!(
-            "mkinitrd's {output} came back as the source made it ({cmd}), and nothing it was made from changes: the root it mounts, {root}, has that name at boot, its filesystem keeps its type, the kernel{} {} kept {} modules, and LVM, RAID and filesystem UUIDs and names are kept; it isn't made again (mkinitrd would put the rescue's /dev nodes in it and rewrite the system's ld.so.cache)",
-            if now.len() == 1 { "" } else { "s" },
-            now.join(", "),
-            if now.len() == 1 { "its" } else { "their" }
+            "mkinitrd's {output} came back as the source made it ({command}), and nothing it was made from changes: the root it mounts, {root}, has that name at boot, its filesystem keeps its type, the kernel{plural} {} kept {their} modules, and LVM, RAID and filesystem UUIDs and names are kept; it isn't made again (mkinitrd would put the rescue's /dev nodes in it and rewrite the system's ld.so.cache)",
+            now.join(", ")
         ))
     }
 
@@ -605,84 +766,28 @@ impl Builder<'_> {
     /// not when the source had no tree, or with -P (a microcode image in
     /// front).
     fn mkinitrd_wrap(&self, t: &str, inner: Vec<Cmd>, tree: Option<&str>) -> Vec<Cmd> {
-        let d = format!("{RUN_DIR}/slackware-initrd");
-        let q = |p: &str| shell_quote(&format!("{t}{p}"));
-        let (cache, aux, etc, ldc) = (
-            q("/etc/ld.so.cache"),
-            q("/var/cache/ldconfig/aux-cache"),
-            q("/etc"),
-            q("/var/cache/ldconfig"),
-        );
-        let (var, boot) = (q("/var/cache"), q("/boot"));
-        // Added to a copy that is there, each whole under its name.
-        let add = |has: &str, make: &str, name: &str| {
+        // autorewritten
+        let files = LdFiles::of(t);
+        let trees = if tree.is_some() {
             format!(
-                "{{ [ -e {d}/{name} ] || [ ! {has} ] || {{ {make} {d}.new && mv {d}.new {d}/{name}; }}; }}"
+                ", and its tree's /dev ({INITRD_TREE}/dev), which mkinitrd fills from the rescue's disks"
             )
+        } else {
+            String::new()
         };
-        let other = |dir: &str, id: &str, adds: &str| {
-            format!(
-                "[ \"$(w {dir})\" = \"$(cat {d}/{id})\" ] || {{ {adds} && w {dir} > {d}.new && mv {d}.new {d}/{id}; }} || exit; "
-            )
-        };
-        let mut again = other(
-            &var,
-            "var.id",
-            &format!(
-                "{} && {}",
-                add(&format!("-e {aux}"), &format!("cp -a {aux}"), "aux-cache"),
-                add(
-                    &format!("-d {ldc}"),
-                    &format!("touch -r {ldc}"),
-                    "ldconfig.time"
-                )
-            ),
-        );
-        let tdev = q(&format!("{}/dev", crate::boot::INITRD_TREE));
-        let mut keep = format!(
-            "rm -rf {d}.new && mkdir -p {d}.new && w {var} > {d}.new/var.id && {{ [ ! -e {cache} ] || cp -a {cache} {d}.new/ld.so.cache; }} && {{ [ ! -e {aux} ] || cp -a {aux} {d}.new/aux-cache; }} && touch -r {etc} {d}.new/etc.time && {{ [ ! -d {ldc} ] || touch -r {ldc} {d}.new/ldconfig.time; }}"
-        );
-        let mut what = "the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache, and their directories' times, kept: mkinitrd's ldconfig rewrites them".to_string();
-        if tree.is_some() {
-            keep += &format!(
-                " && w {boot} > {d}.new/boot.id && {{ [ ! -d {tdev} ] || cp -a {tdev} {d}.new/dev; }}"
-            );
-            again += &other(
-                &boot,
-                "boot.id",
-                &add(&format!("-d {tdev}"), &format!("cp -a {tdev}"), "dev"),
-            );
-            what += &format!(
-                ", and its tree's /dev ({}/dev), which mkinitrd fills from the rescue's disks",
-                crate::boot::INITRD_TREE
-            );
-        }
-        keep = format!(
-            "{WHICH_DIR}if [ -d {d} ]; then rm -rf {d}.new; {again}exit 0; fi; {keep} && mv {d}.new {d}"
-        );
-        what += " (unless a boot stage that didn't end kept them)";
-        let mut out = vec![Cmd::new(&["sh", "-c", &keep]).why(what)];
+        let keep = files.keep_script(t, tree.is_some());
+        let mut out = vec![Cmd::new(&["sh", "-c", &keep]).why(format!(
+            "the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache, and their directories' times, kept: mkinitrd's ldconfig rewrites them{trees} (unless a boot stage that didn't end kept them)"
+        ))];
         out.extend(inner);
         if let Some(image) = tree {
-            let tree = crate::boot::INITRD_TREE;
-            let pack = format!(
-                "cd {tree} && rm -f {} && find . | cpio -o -H newc | gzip -9c > {}",
-                shell_quote(image),
-                shell_quote(image)
-            );
-            out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {d}/dev ] || {{ rm -rf {tdev} && cp -a {d}/dev {tdev} && chroot {} /bin/sh -c {}; }}", shell_quote(t), shell_quote(&pack))]).why(format!(
-                "{tree}/dev as the source's tree had it (the source's devices by the source's numbers, not the rescue's), and {image} packed from the tree again, as mkinitrd packs it"
+            out.push(Cmd::new(&["sh", "-c", &repack_script(t, image)]).why(format!(
+                "{INITRD_TREE}/dev as the source's tree had it (the source's devices by the source's numbers, not the rescue's), and {image} packed from the tree again, as mkinitrd packs it"
             )));
         }
         out.push(
-            Cmd::new(&[
-                "sh",
-                "-c",
-                &format!(
-                    "{WHICH_DIR}[ ! -d {d} ] || {{ if [ \"$(w {var})\" = \"$(cat {d}/var.id)\" ]; then v=1; else v=; fi; {{ if [ -e {d}/ld.so.cache ]; then cp -a {d}/ld.so.cache {cache}; else rm -f {cache}; fi; }} && {{ if [ -e {d}/aux-cache ]; then cp -a {d}/aux-cache {aux}; elif [ -n \"$v\" ]; then rm -f {aux}; fi; }} && touch -r {d}/etc.time {etc} && {{ if [ -e {d}/ldconfig.time ]; then touch -r {d}/ldconfig.time {ldc}; elif [ -n \"$v\" ]; then rm -rf {ldc}; fi; }} && mv {d} {d}.new && rm -rf {d}.new; }}"
-                ),
-            ])
-            .why("the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache put back as they were, with their directories' times"),
+            Cmd::new(&["sh", "-c", &files.put_back_script()])
+                .why("the restored /etc/ld.so.cache and /var/cache/ldconfig/aux-cache put back as they were, with their directories' times"),
         );
         out
     }
@@ -690,19 +795,15 @@ impl Builder<'_> {
     /// The initrd images the Slackware initrd step makes again (mkinitrd's
     /// output, or geninitrd's images), for ELILO's copies on the ESP.
     pub(super) fn slackware_remade(&self, t: &str) -> Vec<String> {
+        // autorewritten
         match self.layout.str_at(&["boot", "initramfs", "generator"]) {
             Some("mkinitrd") if self.mkinitrd_cmd(t).is_ok() && self.mkinitrd_kept().is_err() => {
-                vec![
-                    self.layout
-                        .str_at(&["boot", "initramfs", "mkinitrd", "output"])
-                        .unwrap_or(crate::boot::MKINITRD_OUTPUT)
-                        .to_string(),
-                ]
+                vec![self.mkinitrd_output().to_string()]
             }
-            Some("geninitrd") => self
-                .geninitrd_steps(t)
-                .map(|(st, _)| st.into_iter().map(|(f, _)| f).collect())
-                .unwrap_or_default(),
+            Some("geninitrd") => {
+                let (steps, _) = self.geninitrd_steps(t).unwrap_or_default();
+                steps.into_iter().map(|(image, _)| image).collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -712,75 +813,168 @@ impl Builder<'_> {
     /// (`geninitrd_steps`), or nothing when there is none (the huge kernel);
     /// any other generator is refused.
     pub(super) fn slackware_initramfs(&mut self, t: &str) -> Vec<Cmd> {
-        let generator = self
-            .layout
-            .str_at(&["boot", "initramfs", "generator"])
-            .unwrap_or("unknown")
-            .to_string();
-        let root_crypt = self.slackware_root_crypt();
-        let root_new = self
-            .opts
-            .reformats
-            .iter()
-            .find(|(m, _)| m == "/")
-            .map(|(_, t)| t.clone());
-        match generator.as_str() {
-            "none" => self.notes.push("Slackware: no initrd (no loader configuration names one, and there is no /boot/initrd.gz): nothing is made, and the kernel boots without one, as on the source".into()),
-            // LUKS (mkinitrd -C, or a root on /dev/mapper) is out of
-            // scope (docs/design/slackware.md): refused, not replayed.
-            "mkinitrd" if self.layout.str_at(&["boot", "initramfs", "mkinitrd", "luksdev"]).is_some() || self.layout.str_at(&["boot", "initramfs", "mkinitrd", "rootdev"]).is_some_and(|r| r.starts_with("/dev/mapper/")) || root_crypt.is_some() => {
-                let m = |k: &str| self.layout.str_at(&["boot", "initramfs", "mkinitrd", k]).map(str::to_string);
-                let why = match (m("luksdev"), m("rootdev")) {
-                    (Some(l), r) => format!("-C {l}, root {}", r.unwrap_or_default()),
-                    (None, Some(r)) if r.starts_with("/dev/mapper/") => format!("root {r}"),
-                    _ => root_crypt.clone().unwrap_or_default(),
-                };
-                self.problems.push(format!("Slackware: mkinitrd's initrd unlocks LUKS ({why}); bko-holt load doesn't support Slackware on LUKS in this release"));
-            }
-            // --reformat of /: the restored initrd mounts the old type, so
-            // it must be made again for the new one, or load stops here
-            // (reformat.rs refuses what it knows can't be: this is for
-            // what it didn't see).
-            "mkinitrd" if root_new.is_some() && (self.mkinitrd_cmd(t).is_err() || self.root_reformat().is_none()) => {
-                let why = self.mkinitrd_cmd(t).err().unwrap_or_else(|| "the reformatted root's old and new types aren't in the layout".into());
-                self.problems.push(format!("Slackware: --reformat makes / {}, but mkinitrd's initrd, which mounts it as the source's type, can't be made again: {why}", root_new.unwrap_or_default()));
-            }
-            "mkinitrd" => match (self.mkinitrd_cmd(t), self.mkinitrd_kept()) {
-                (Ok(_), Ok(why)) => self.notes.push(format!("Slackware: {why}")),
-                (Ok(c), Err(change)) => {
-                    let c = Cmd { why: c.why.map(|w| format!("{w}; made again because {change}")), ..c };
-                    let output = self.layout.str_at(&["boot", "initramfs", "mkinitrd", "output"]).unwrap_or(crate::boot::MKINITRD_OUTPUT).to_string();
-                    let words = self.layout.str_at(&["boot", "initramfs", "mkinitrd", "command_line"]).unwrap_or_default().to_string();
-                    let microcode = words.split_whitespace().any(|w| w == "-P");
-                    let tree = (!words.is_empty() && !microcode).then_some(output.as_str());
-                    return self.mkinitrd_wrap(t, vec![c], tree);
-                }
-                (Err(why), _) => self.notes.push(format!("Slackware: {why}")),
-            },
-            // LUKS again: mkinitrd.conf's LUKSDEV, or a root that the
-            // command generator would find on dm-crypt.
-            "geninitrd" if self.layout.str_at(&["boot", "initramfs", "geninitrd", "luksdev"]).is_some() || root_crypt.is_some() => {
-                let luks = self.layout.str_at(&["boot", "initramfs", "geninitrd", "luksdev"]).map(|l| format!("{} has LUKSDEV={l}", crate::boot::MKINITRD_CONF)).or(root_crypt).unwrap_or_default();
-                self.problems.push(format!("Slackware: geninitrd's initrd unlocks LUKS ({luks}); bko-holt load doesn't support Slackware on LUKS in this release"));
-            }
-            "geninitrd" => match self.geninitrd_steps(t) {
-                // --reformat of /: an image that stays mounts the old type
-                // (one for a kernel /boot no longer has can't be booted).
-                Ok((_, notes)) if root_new.is_some() && notes.iter().any(|n| !n.contains(", which has no /boot/vmlinuz-")) => {
-                    let stay: Vec<&str> = notes.iter().map(String::as_str).filter(|n| !n.contains(", which has no /boot/vmlinuz-")).collect();
-                    self.problems.push(format!("Slackware: --reformat makes / {}, but geninitrd's restored images that stay mount it as the source's type: {}", root_new.unwrap_or_default(), stay.join("; ")));
-                }
-                Err(why) if root_new.is_some() => self.problems.push(format!("Slackware: --reformat makes / {}, but geninitrd's images, which mount it as the source's type, can't be made again: {why}", root_new.unwrap_or_default())),
-                Ok((steps, notes)) => {
-                    self.notes.extend(notes.into_iter().map(|n| format!("Slackware: {n}")));
-                    let cmds: Vec<Cmd> = steps.into_iter().flat_map(|(_, c)| c).collect();
-                    return if cmds.is_empty() { cmds } else { self.mkinitrd_wrap(t, cmds, None) };
-                }
-                Err(why) => self.notes.push(format!("Slackware: {why}")),
-            },
-            other => self.problems.push(format!("Slackware: initramfs generator {other} isn't one bko-holt load can run (only mkinitrd, geninitrd, or none)")),
+        match self.layout.str_at(&["boot", "initramfs", "generator"]) {
+            Some("mkinitrd") => return self.mkinitrd_step(t),
+            Some("geninitrd") => return self.geninitrd_step(t),
+            Some("none") => self.notes.push("Slackware: no initrd (no loader configuration names one, and there is no /boot/initrd.gz): nothing is made, and the kernel boots without one, as on the source".into()),
+            other => self.problems.push(format!("Slackware: initramfs generator {} isn't one bko-holt load can run (only mkinitrd, geninitrd, or none)", other.unwrap_or("unknown"))),
         }
         Vec::new()
+    }
+
+    /// 15.0's: mkinitrd's one image.
+    fn mkinitrd_step(&mut self, t: &str) -> Vec<Cmd> {
+        // autorewritten
+        // LUKS (mkinitrd -C, or a root on /dev/mapper) is out of
+        // scope (docs/design/slackware.md): refused, not replayed.
+        let root = self.mkinitrd("rootdev");
+        let mapped = root.filter(|r| r.starts_with("/dev/mapper/"));
+        let luks = match (self.mkinitrd("luksdev"), mapped) {
+            (Some(l), _) => Some(format!("-C {l}, root {}", root.unwrap_or_default())),
+            (None, Some(root)) => Some(format!("root {root}")),
+            (None, None) => self.slackware_root_crypt(),
+        };
+        if let Some(why) = luks {
+            self.problems.push(format!("Slackware: mkinitrd's initrd unlocks LUKS ({why}); bko-holt load doesn't support Slackware on LUKS in this release"));
+            return Vec::new();
+        }
+        let cmd = self.mkinitrd_cmd(t);
+        // --reformat of /: the restored initrd mounts the old type, so
+        // it must be made again for the new one, or load stops here
+        // (reformat.rs refuses what it knows can't be: this is for
+        // what it didn't see).
+        if let Some(new) = self.new_root_type() {
+            let why = match &cmd {
+                Err(why) => Some(why.as_str()),
+                Ok(_) if self.root_reformat().is_none() => {
+                    Some("the reformatted root's old and new types aren't in the layout")
+                }
+                Ok(_) => None,
+            };
+            if let Some(why) = why {
+                self.problems.push(format!("Slackware: --reformat makes / {new}, but mkinitrd's initrd, which mounts it as the source's type, can't be made again: {why}"));
+                return Vec::new();
+            }
+        }
+        let (mut cmd, change) = match (cmd, self.mkinitrd_kept()) {
+            (Ok(cmd), Err(change)) => (cmd, change),
+            (Ok(_), Ok(why)) | (Err(why), _) => {
+                self.notes.push(format!("Slackware: {why}"));
+                return Vec::new();
+            }
+        };
+        if let Some(why) = &mut cmd.why {
+            *why += &format!("; made again because {change}");
+        }
+        let command = self.mkinitrd("command_line").unwrap_or_default();
+        let microcode = command.split_whitespace().any(|w| w == "-P");
+        let tree = (!command.is_empty() && !microcode).then(|| self.mkinitrd_output());
+        self.mkinitrd_wrap(t, vec![cmd], tree)
+    }
+
+    /// -current's: geninitrd's images.
+    fn geninitrd_step(&mut self, t: &str) -> Vec<Cmd> {
+        // autorewritten
+        // LUKS again: mkinitrd.conf's LUKSDEV, or a root that the
+        // command generator would find on dm-crypt.
+        let luks = self
+            .geninitrd("luksdev")
+            .map(|l| format!("{MKINITRD_CONF} has LUKSDEV={l}"));
+        if let Some(why) = luks.or_else(|| self.slackware_root_crypt()) {
+            self.problems.push(format!("Slackware: geninitrd's initrd unlocks LUKS ({why}); bko-holt load doesn't support Slackware on LUKS in this release"));
+            return Vec::new();
+        }
+        let steps = self.geninitrd_steps(t);
+        // --reformat of /: an image that stays mounts the old type
+        // (one for a kernel /boot no longer has can't be booted).
+        if let Some(new) = self.new_root_type() {
+            let why = match &steps {
+                Err(why) => Some(format!(
+                    "geninitrd's images, which mount it as the source's type, can't be made again: {why}"
+                )),
+                Ok((_, notes)) => {
+                    let stay = notes.iter().filter(|note| !has_no_kernel(note));
+                    let stay: Vec<&str> = stay.map(String::as_str).collect();
+                    (!stay.is_empty()).then(|| format!("geninitrd's restored images that stay mount it as the source's type: {}", stay.join("; ")))
+                }
+            };
+            if let Some(why) = why {
+                self.problems
+                    .push(format!("Slackware: --reformat makes / {new}, but {why}"));
+                return Vec::new();
+            }
+        }
+        let (steps, notes) = steps.unwrap_or_else(|why| (Vec::new(), vec![why]));
+        let notes = notes.iter().map(|note| format!("Slackware: {note}"));
+        self.notes.extend(notes);
+        let cmds: Vec<Cmd> = steps.into_iter().flat_map(|(_, cmds)| cmds).collect();
+        if cmds.is_empty() {
+            return cmds;
+        }
+        self.mkinitrd_wrap(t, cmds, None)
+    }
+
+    /// The kernel device names that the restored system goes by, each once
+    /// for what names it.
+    fn slackware_device_refs(&self) -> Vec<(String, &str)> {
+        // autorewritten
+        let layout = self.layout;
+        let mut refs: Vec<(String, &str)> = Vec::new();
+        if let Some(lilo) = layout.v.at(&["boot", "lilo"]) {
+            let conf = lilo.get_str("conf").unwrap_or(crate::boot::LILO_CONF);
+            refs.extend(conf_devices(conf, lilo));
+        }
+        for elilo in layout.arr(&["boot", "elilo", "configs"]) {
+            refs.extend(conf_devices(
+                elilo.get_str("conf").unwrap_or_default(),
+                elilo,
+            ));
+        }
+        // The root the initrd mounts (mkinitrd's -r) and the swap it
+        // resumes from (-h): made again with them.  And -current's
+        // mkinitrd.conf, when geninitrd runs mkinitrd -F with it.
+        let initrds = [
+            (
+                self.mkinitrd("rootdev"),
+                "mkinitrd's -r (the initrd's root)".to_string(),
+            ),
+            (
+                self.mkinitrd("resumedev"),
+                "mkinitrd's -h (the initrd's resume device)".to_string(),
+            ),
+            (
+                self.geninitrd("rootdev"),
+                format!("{MKINITRD_CONF}'s ROOTDEV (the initrd's root)"),
+            ),
+            (
+                self.geninitrd("resumedev"),
+                format!("{MKINITRD_CONF}'s RESUMEDEV (the initrd's resume device)"),
+            ),
+        ];
+        refs.extend(initrds.into_iter().filter_map(|(p, what)| Some((what, p?))));
+        for line in layout.arr(&["storage", "fstab"]) {
+            let (Some(spec), Some(_)) = (line.get_str("spec"), line.get_str("resolves_to")) else {
+                continue;
+            };
+            // A noauto line on a device that isn't one of the source's disks
+            // or partitions (Slackware's stock /dev/fd0 /mnt/floppy, a CD
+            // drive) isn't mounted at boot and isn't restored: the line is kept
+            // as it is, and the mount stage notes it.  A nofail line still
+            // mounts at boot, so it is checked like any other.
+            let mut options = line.get_str("options").unwrap_or_default().split(',');
+            if options.any(|o| o == "noauto") && self.source_of(spec).is_none() {
+                continue;
+            }
+            let file = line.get_str("file").unwrap_or_default();
+            refs.push((format!("fstab's {file}"), spec));
+        }
+        let mut once = Vec::new();
+        for named in refs {
+            if kernel_dev_path(named.1) && !once.contains(&named) {
+                once.push(named);
+            }
+        }
+        once
     }
 
     /// Decision 5, option (d): Slackware's kernel finds / by the root= its
@@ -799,144 +993,35 @@ impl Builder<'_> {
     /// changes, since load doesn't rewrite them.  A device that isn't on a
     /// disk (an md array) must have its name here.
     pub(super) fn slackware_device_names(&mut self) {
-        let mut refs: Vec<(String, String)> = Vec::new();
-        let mut push = |what: String, p: &str| {
-            if kernel_dev_path(p) && !refs.iter().any(|(w, q)| q == p && *w == what) {
-                refs.push((what, p.to_string()));
+        // autorewritten
+        let mut same: Vec<&str> = Vec::new();
+        let mut problems = Vec::new();
+        for (what, p) in self.slackware_device_refs() {
+            match self.name_not_kept(&what, p) {
+                Some(problem) => problems.push(problem),
+                None if same.contains(&p) => {}
+                None => same.push(p),
             }
-        };
-        let mut confs: Vec<(String, Value)> = Vec::new();
-        if let Some(l) = self.layout.v.at(&["boot", "lilo"]).filter(|v| !v.is_null()) {
-            confs.push((
-                s(l, "conf").unwrap_or_else(|| crate::boot::LILO_CONF.into()),
-                l.clone(),
+        }
+        let note = (!same.is_empty()).then(|| format!(
+            "Slackware: lilo.conf, elilo.conf and fstab name devices by their kernel names ({}), which the target's disks have at boot (the same kind of disk in the same place among the target's, the rescue's own disk left out); they are restored as they are",
+            same.join(", ")
+        ));
+        self.problems.extend(problems);
+        self.notes.extend(note);
+    }
+
+    /// The problem where the restored system won't have the device that WHAT
+    /// names by its kernel name P.
+    fn name_not_kept(&self, what: &str, p: &str) -> Option<String> {
+        // autorewritten
+        let source = self.source_of(p);
+        let here = source.and_then(|src| Some((self.names.dev(&src)?, self.boot_place(&src))));
+        let Some((here, placed)) = here else {
+            return Some(format!(
+                "Slackware: {what} names {p}, which isn't on the layout's disks, so the restored system couldn't find it at boot"
             ));
-        }
-        for c in self.layout.arr(&["boot", "elilo", "configs"]) {
-            confs.push((s(c, "conf").unwrap_or_default(), c.clone()));
-        }
-        for (conf, c) in &confs {
-            let mut words = |v: &Value| {
-                // An other= section's device, the boot sector lilo
-                // chain-loads.
-                if let Some(p) = s(v, "path").filter(|_| s(v, "kind").as_deref() == Some("other")) {
-                    push(format!("{conf}'s other="), &p);
-                }
-                for k in ["boot", "root"] {
-                    if let Some(p) = s(v, k) {
-                        push(format!("{conf}'s {k}="), &p);
-                    }
-                }
-                for k in ["append", "addappend"] {
-                    for w in s(v, k).unwrap_or_default().split_whitespace() {
-                        if let Some(p) = w.strip_prefix("root=") {
-                            push(format!("{conf}'s root= in {k}="), p);
-                        }
-                    }
-                }
-            };
-            words(c);
-            for img in c
-                .get("images")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                words(img);
-            }
-            let sections = c
-                .get("images")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten();
-            for o in c
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .chain(sections.filter_map(|i| i.get("options").and_then(Value::as_array)))
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if let Some(p) = o.strip_prefix("disk=") {
-                    push(format!("{conf}'s disk="), p);
-                }
-                if let Some(p) = o.strip_prefix("table=") {
-                    push(format!("{conf}'s table="), p);
-                }
-                for p in o
-                    .strip_prefix("raid-extra-boot=")
-                    .into_iter()
-                    .flat_map(|l| l.split(','))
-                {
-                    push(format!("{conf}'s raid-extra-boot="), p.trim());
-                }
-            }
-        }
-        // The root the initrd mounts (mkinitrd's -r) and the swap it
-        // resumes from (-h): made again with them.
-        if let Some(p) = self
-            .layout
-            .str_at(&["boot", "initramfs", "mkinitrd", "rootdev"])
-        {
-            push("mkinitrd's -r (the initrd's root)".into(), p);
-        }
-        if let Some(p) = self
-            .layout
-            .str_at(&["boot", "initramfs", "mkinitrd", "resumedev"])
-        {
-            push("mkinitrd's -h (the initrd's resume device)".into(), p);
-        }
-        // -current's mkinitrd.conf, when geninitrd runs mkinitrd -F with it.
-        if let Some(p) = self
-            .layout
-            .str_at(&["boot", "initramfs", "geninitrd", "rootdev"])
-        {
-            push(
-                format!(
-                    "{}'s ROOTDEV (the initrd's root)",
-                    crate::boot::MKINITRD_CONF
-                ),
-                p,
-            );
-        }
-        if let Some(p) = self
-            .layout
-            .str_at(&["boot", "initramfs", "geninitrd", "resumedev"])
-        {
-            push(
-                format!(
-                    "{}'s RESUMEDEV (the initrd's resume device)",
-                    crate::boot::MKINITRD_CONF
-                ),
-                p,
-            );
-        }
-        // A noauto line on a device that isn't one of the source's disks
-        // or partitions (Slackware's stock /dev/fd0 /mnt/floppy, a CD
-        // drive) isn't mounted at boot and isn't restored: the line is kept
-        // as it is, and the mount stage notes it.  A nofail line still
-        // mounts at boot, so it is checked like any other.
-        for e in self.layout.arr(&["storage", "fstab"]) {
-            if let (Some(spec), Some(_)) = (s(e, "spec"), s(e, "resolves_to")) {
-                let noauto = s(e, "options")
-                    .unwrap_or_default()
-                    .split(',')
-                    .any(|o| o == "noauto");
-                if noauto
-                    && self
-                        .names
-                        .src_of_path(&md_name(&spec))
-                        .or_else(|| self.names.src_of_path(&spec))
-                        .is_none()
-                {
-                    continue;
-                }
-                push(
-                    format!("fstab's {}", s(e, "file").unwrap_or_default()),
-                    &spec,
-                );
-            }
-        }
+        };
         // How the restored system finds / by a name: the huge kernel by
         // root= alone; mkinitrd's initrd (15.0's or geninitrd's) mounts the
         // root it was made with (-r, ROOTDEV) unless root= says another.
@@ -951,88 +1036,39 @@ impl Builder<'_> {
         let tail = format!(
             "{finds} and fstab mounts by device names, which bko-holt load restores as the source had them"
         );
-        let targets: Vec<&str> = self
-            .names
-            .mapping
-            .pairs
-            .iter()
-            .map(|(_, t)| t.as_str())
-            .collect();
-        let mut same: Vec<String> = Vec::new();
-        for (what, p) in refs {
-            let src = self
-                .names
-                .src_of_path(&md_name(&p))
-                .or_else(|| self.names.src_of_path(&p));
-            let Some(here) = src.as_deref().and_then(|x| self.names.dev(x)) else {
-                self.problems.push(format!("Slackware: {what} names {p}, which isn't on the layout's disks, so the restored system couldn't find it at boot"));
-                continue;
-            };
-            // The source disk it is on (and its partition's number), and
-            // the target disk that disk goes to.
-            let on_disk = src.as_deref().and_then(|x| {
-                self.layout.disks.iter().find_map(|d| {
-                    if d.name == x {
-                        Some((d.name.as_str(), None))
-                    } else {
-                        d.parts
-                            .iter()
-                            .find(|q| q.name == x)
-                            .map(|q| (d.name.as_str(), Some(q.number)))
-                    }
-                })
-            });
-            let by_place = on_disk.and_then(|(d, n)| {
-                let t = self.names.mapping.target_of(d)?;
-                Some((
-                    disk_class(d)?,
-                    disk_class(t)?,
-                    boot_name_of(t, &targets)?,
-                    n,
-                    d,
-                ))
-            });
-            let Some(((sc, sp, _), (tc, _, _), boot, n, disk)) = by_place else {
-                // Not on a disk the kernel names by place: its name here.
-                if md_name(&here) == md_name(&p) {
-                    if !same.contains(&p) {
-                        same.push(p);
-                    }
-                } else {
-                    self.problems.push(format!("Slackware: {what} names {p}, which is {here} here; {tail}: restore onto disks that keep the source's names (a future opt-in to rewrite them, --rename-devices, isn't built)"));
-                }
-                continue;
-            };
-            let at_boot = n.map_or_else(|| format!("/dev/{boot}"), |n| part_path(&boot, n));
-            if boot == disk {
-                if !same.contains(&p) {
-                    same.push(p);
-                }
-                continue;
-            }
-            let why = if sc != tc {
-                format!("on a disk of the {tc} class, where the source's was of the {sc} class")
-            } else if fixed_class(tc) {
-                format!(
-                    "and the kernel names {tc} disks by where they are attached (the controller's number, the slot), not by the order it finds them"
-                )
-            } else {
-                let tp = disk_class(&boot).map_or(0, |(_, p, _)| p);
-                format!(
-                    "on the {} of the target's {tc} disks (the rescue's own disk and any that isn't a target left out), where the source's was the {}",
-                    place_word(tp),
-                    place_word(sp)
-                )
-            };
-            self.problems.push(format!(
-                "Slackware: {what} names {p}, which is {here} here, {why}, so the restored kernel will call it {at_boot}, not {p}; {tail}: restore onto {sc} disks in the source's order (a future opt-in to rewrite them, --rename-devices, isn't built)"
-            ));
+        let Some(placed) = placed else {
+            // Not on a disk the kernel names by place: its name here.
+            return (md_name(&here) != md_name(p)).then(|| format!("Slackware: {what} names {p}, which is {here} here; {tail}: restore onto disks that keep the source's names (a future opt-in to rewrite them, --rename-devices, isn't built)"));
+        };
+        let Placed {
+            class,
+            target_class: target,
+            boot,
+            ..
+        } = &placed;
+        if boot == placed.disk {
+            return None;
         }
-        if !same.is_empty() {
-            self.notes.push(format!(
-                "Slackware: lilo.conf, elilo.conf and fstab name devices by their kernel names ({}), which the target's disks have at boot (the same kind of disk in the same place among the target's, the rescue's own disk left out); they are restored as they are",
-                same.join(", ")
-            ));
-        }
+        let why = if class != target {
+            format!("on a disk of the {target} class, where the source's was of the {class} class")
+        } else if fixed_class(target) {
+            format!(
+                "and the kernel names {target} disks by where they are attached (the controller's number, the slot), not by the order it finds them"
+            )
+        } else {
+            let place = disk_class(boot).map_or(0, |(_, place, _)| place);
+            format!(
+                "on the {} of the target's {target} disks (the rescue's own disk and any that isn't a target left out), where the source's was the {}",
+                place_word(place),
+                place_word(placed.place)
+            )
+        };
+        let at_boot = match placed.part {
+            Some(number) => part_path(boot, number),
+            None => format!("/dev/{boot}"),
+        };
+        Some(format!(
+            "Slackware: {what} names {p}, which is {here} here, {why}, so the restored kernel will call it {at_boot}, not {p}; {tail}: restore onto {class} disks in the source's order (a future opt-in to rewrite them, --rename-devices, isn't built)"
+        ))
     }
 }

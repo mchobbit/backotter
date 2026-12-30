@@ -497,163 +497,198 @@ pub(super) struct Login {
     pub(super) host: Option<String>,
     /// Whether one of restic's messages names them, as words of a sentence.
     pub(super) said: bool,
-    /// Whether it is one of a mount's several servers (Ceph's monitors).
+    /// Whether it is one of a mount's several servers (Ceph's monitors) or
+    /// of a certificate's.
     pub(super) list: bool,
+}
+
+/// S up to its first STOP, all of it where there is none.
+fn up_to(s: &str, stop: char) -> &str {
+    s.split_once(stop).map_or(s, |(start, _)| start)
 }
 
 /// `[USER[:PASSWORD]@]HOST[:PORT]`'s user and host, an IPv6 address
 /// without its brackets.
 fn authority(a: &str) -> Login {
-    let (user, host) = a
-        .rsplit_once('@')
-        .map_or((None, a), |(u, h)| (u.split(':').next(), h));
-    let host = match host.strip_prefix('[') {
-        Some(h) => h.split(']').next().unwrap_or(""),
-        None if host.matches(':').count() > 1 => host,
-        None => host.split(':').next().unwrap_or(""),
+    // autorewritten
+    let (login, server) = a.rsplit_once('@').unwrap_or(("", a));
+    let user = up_to(login, ':');
+    let host = if let Some(ipv6) = server.strip_prefix('[') {
+        up_to(ipv6, ']')
+    } else if server.matches(':').count() > 1 {
+        // An IPv6 address without brackets.
+        server
+    } else {
+        up_to(server, ':')
     };
-    let named = |x: &str| !x.is_empty() && x.chars().all(|c| local_char(c) || c == ':');
+    let is_name = |x: &str| !x.is_empty() && x.chars().all(|c| local_char(c) || c == ':');
     Login {
-        user: user
-            .filter(|u| named(u) && *u != HIDDEN)
-            .map(str::to_string),
-        host: Some(host).filter(|h| named(h)).map(str::to_string),
+        user: (is_name(user) && user != HIDDEN).then(|| user.to_string()),
+        host: is_name(host).then(|| host.to_string()),
         ..Login::default()
     }
 }
 
-/// The servers in a mount's source: `HOST:/PATH` (NFS, sshfs), Ceph's
-/// `HOST:PORT,HOST:PORT:/PATH`, `//HOST/SHARE` (CIFS) and a URL (davfs),
-/// each with a login name before it or not, after FUSE's `sshfs#` or not;
-/// for a network mount (NET) sshfs's folder under the home directory too
-/// (`USER@HOST:`, `USER@HOST:FOLDER`; elsewhere that is a ZFS snapshot) and
-/// the login name of Ceph's `USER@FSID.NAME=/`.  None for a source that is a device, a dataset or a word.
+/// The servers in a mount's source and the login names before them, after
+/// FUSE's `sshfs#` or not (`mount_authorities` has the forms).  None for a
+/// source that is a device, a dataset or a word.
 pub(super) fn mount_logins(source: &str, net: bool) -> Vec<Login> {
-    let s = source
-        .split_once('#')
-        .filter(|(p, _)| p.bytes().all(|c| c.is_ascii_alphanumeric()))
-        .map_or(source, |(_, r)| r);
-    let end = |r: &str| r.split('/').next().unwrap_or("").to_string();
-    let heads: Vec<String> = if let Some(r) = s.strip_prefix("//") {
-        vec![end(r)]
-    } else if let Some((_, r)) = s.split_once("://") {
-        vec![end(r)]
-    } else if let Some(r) = source.strip_prefix("curlftpfs#") {
-        // USER:PASSWORD@HOST/FOLDER, without the password by now.
-        vec![end(r)]
-    } else {
-        match s.split_once(":/") {
-            Some((h, _)) if !h.contains(['/', '=', ' ']) => {
-                h.split(',').map(str::to_string).collect()
-            }
-            _ if net && s.contains("=/") => {
-                let user = s.split_once('@').map(|(u, _)| format!("{u}@"));
-                user.into_iter().collect()
-            }
-            _ if net => {
-                let end = s.find("]:").map(|i| i + 1).or_else(|| s.find(':'));
-                end.map(|e| &s[..e])
-                    .filter(|h| h.contains('@') && !h.contains(['/', '=', ' ', ',']))
-                    .map(str::to_string)
-                    .into_iter()
-                    .collect()
-            }
-            _ => Vec::new(),
-        }
-    };
-    let list = heads.len() > 1;
-    heads
-        .iter()
-        .map(|h| Login {
+    // autorewritten
+    let servers = mount_authorities(source, net);
+    let list = servers.len() > 1;
+    servers
+        .into_iter()
+        .map(|server| Login {
             list,
-            ..authority(h)
+            ..authority(server)
         })
-        .filter(|l| l.user.is_some() || l.host.is_some())
+        .filter(|login| login.user.is_some() || login.host.is_some())
         .collect()
 }
 
-/// The login names and servers that S names as USER@HOST:/PATH, as
-/// restic's `sftp:USER@HOST:PATH` or as USER@HOST:POOL/DATASET (syncoid,
-/// znapzend's properties; a ZFS snapshot's name has no '/'): a kernel built
-/// elsewhere (`root@oldbox:/usr/obj`), where a dataset is sent.
-pub(super) fn path_logins(s: &str) -> Vec<Login> {
-    let mut out = Vec::new();
-    for (at, _) in s.match_indices('@') {
-        let st = run_back(s, at, local_char);
-        let en = run_on(s, at + 1, host_char);
-        let (user, host) = (&s[st..at], &s[at + 1..en]);
-        let path = &s[en..run_on(s, en, |c| !c.is_whitespace() && !"\"'".contains(c))];
-        // Not a URL's password and port (https://zelda:pw@nas:8000/).
-        let dataset = path.starts_with(':')
-            && path.contains('/')
-            && !path[1..].starts_with(|c: char| c.is_ascii_digit())
-            && (host.starts_with(char::is_alphabetic) || host.parse::<Ipv4Addr>().is_ok())
-            && !s[..st].ends_with(|c: char| !c.is_whitespace() && !"\"'=,([<".contains(c));
-        let remote = path.starts_with(":/")
-            || path.starts_with(':') && s[..st].ends_with("sftp:")
-            || dataset;
-        if !user.is_empty() && remote && !builder(host) {
-            out.push(authority(&s[st..en]));
-        }
+/// The parts of a mount's source that `authority` knows, USER@ before each or
+/// not.  Two forms are only a network mount's (NET): elsewhere `USER@HOST:x`
+/// is a ZFS snapshot.
+fn mount_authorities(source: &str, net: bool) -> Vec<&str> {
+    // autorewritten
+    let (fuse, s) = source
+        .split_once('#')
+        .filter(|(kind, _)| kind.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or(("", source));
+    // `//HOST/SHARE` (CIFS), a URL (davfs).
+    let url = s
+        .strip_prefix("//")
+        .or_else(|| s.split_once("://").map(|(_, rest)| rest));
+    if let Some(rest) = url {
+        return vec![up_to(rest, '/')];
     }
-    out
+    // USER:PASSWORD@HOST/FOLDER, without the password by now.
+    if fuse == "curlftpfs" {
+        return vec![up_to(s, '/')];
+    }
+    // `HOST:/PATH` (NFS, sshfs), Ceph's `HOST:PORT,HOST:PORT:/PATH`; not a
+    // bind mount's `/data:/data`.
+    if let Some((servers, _)) = s.split_once(":/")
+        && !servers.contains(['/', '=', ' '])
+    {
+        return servers.split(',').collect();
+    }
+    if !net {
+        return Vec::new();
+    }
+    let part = if s.contains("=/") {
+        // Ceph's `USER@FSID.NAME=/` names no server.
+        s.find('@').map(|at| &s[..=at])
+    } else {
+        // sshfs's folder under the home directory: `USER@HOST:`,
+        // `USER@HOST:FOLDER`, `USER@[2001:db8::5]:FOLDER`.
+        let end = s.find("]:").map(|i| i + 1).or_else(|| s.find(':'));
+        end.map(|end| &s[..end])
+            .filter(|server| server.contains('@') && !server.contains(['/', '=', ' ', ',']))
+    };
+    part.into_iter().collect()
 }
 
+/// The login names and servers that S names as USER@HOST:/PATH, as
+/// restic's `sftp:USER@HOST:PATH` or as USER@HOST:POOL/DATASET: a kernel
+/// built elsewhere (`root@oldbox:/usr/obj`), where a dataset is sent.
+pub(super) fn path_logins(s: &str) -> Vec<Login> {
+    // autorewritten
+    let mut logins = Vec::new();
+    for (at, _) in s.match_indices('@') {
+        let start = run_back(s, at, local_char);
+        let end = run_on(s, at + 1, host_char);
+        let (head, user, host) = (&s[..start], &s[start..at], &s[at + 1..end]);
+        let Some(path) = s[end..].strip_prefix(':') else {
+            continue;
+        };
+        let remote =
+            path.starts_with('/') || head.ends_with("sftp:") || is_dataset(head, host, path);
+        if remote && !user.is_empty() && !builder(host) {
+            logins.push(authority(&s[start..end]));
+        }
+    }
+    logins
+}
+
+/// Whether HOST and PATH, what follows its ':', are where syncoid or
+/// znapzend's properties send a dataset (`zelda@tower:tank/b`).  HEAD is the
+/// text before the login name.
+fn is_dataset(head: &str, host: &str, path: &str) -> bool {
+    // autorewritten
+    let starts_word = !head.ends_with(|c: char| !c.is_whitespace() && !"\"'=,([<".contains(c));
+    // Not a number, as in a device's path (`disk@0:a/x`).
+    let is_host = host.starts_with(char::is_alphabetic) || host.parse::<Ipv4Addr>().is_ok();
+    // Not a URL's password and port (https://zelda:pw@nas:8000/).
+    let is_port = path.starts_with(|c: char| c.is_ascii_digit());
+    // A ZFS snapshot's name has no '/' (`rpool@zfs-auto-snap:daily`).
+    let word = run_on(path, 0, |c| !c.is_whitespace() && !"\"'".contains(c));
+    starts_word && is_host && !is_port && path[..word].contains('/')
+}
+
+/// Before a mount's source on a kernel command line, dracut's and the
+/// kernel's own forms.
+const MOUNT_ROOTS: [&str; 6] = [
+    "nfsroot=",
+    "root=nfs:",
+    "root=nfs4:",
+    "netroot=nfs:",
+    "netroot=nfs4:",
+    "cifsroot=",
+];
+/// Before an iSCSI or NBD server there; in quotes (`netroot="iscsi:..."`)
+/// it stands without the key.
+const BLOCK_ROOTS: [&str; 6] = [
+    "netroot=iscsi:",
+    "root=iscsi:",
+    "iscsi:",
+    "netroot=nbd:",
+    "root=nbd:",
+    "nbd:",
+];
+/// Before a login name there.
+const LOGIN_KEYS: [&str; 3] = ["rd.iscsi.username=", "rd.iscsi.in.username=", "cifsuser="];
+
 /// The login names and servers in one word of a kernel command line: an NFS,
-/// CIFS, NBD or iSCSI root (dracut's and the kernel's own forms) and
-/// `KEY=URL`.  A URL
-/// alone is a mirror's (sysupdate's sources), unless it has a login name.
+/// CIFS, NBD or iSCSI root and `KEY=URL`.
 pub(super) fn word_logins(w: &str) -> Vec<Login> {
-    let mut out = Vec::new();
-    if let Some((k, _)) = w.split_once("://") {
-        out = text_logins(w);
-        out.retain(|l| k.contains('=') || l.user.is_some());
+    // autorewritten
+    let mut logins = Vec::new();
+    if let Some((key, _)) = w.split_once("://") {
+        // A URL alone is a mirror's (sysupdate's sources), unless it has a
+        // login name.
+        logins = text_logins(w);
+        logins.retain(|login| key.contains('=') || login.user.is_some());
     }
-    for pre in [
-        "nfsroot=",
-        "root=nfs:",
-        "root=nfs4:",
-        "netroot=nfs:",
-        "netroot=nfs4:",
-        "cifsroot=",
-    ] {
-        if let Some(source) = w.strip_prefix(pre) {
-            out.extend(mount_logins(source, false));
-        }
+    // No word starts with two of a table's.
+    let after = |starts: &[&str]| starts.iter().find_map(|start| w.strip_prefix(start));
+    if let Some(source) = after(&MOUNT_ROOTS) {
+        logins.extend(mount_logins(source, false));
     }
-    for pre in [
-        "netroot=iscsi:",
-        "root=iscsi:",
-        "iscsi:",
-        "netroot=nbd:",
-        "root=nbd:",
-        "nbd:",
-    ] {
-        // [USER:PASSWORD@]SERVER:PROTOCOL:PORT:LUN:TARGET, SERVER:PORT; in
-        // quotes without the key.
-        if let Some(r) = w.strip_prefix(pre) {
-            let (user, target) = r.rsplit_once('@').map_or(("", r), |(u, t)| (u, t));
-            let user = user.split(':').next().unwrap_or("");
-            let host = if target.starts_with('[') {
-                target
-            } else {
-                target.split(':').next().unwrap_or("")
-            };
-            out.push(authority(&format!("{user}@{host}")));
-        }
+    if let Some(target) = after(&BLOCK_ROOTS) {
+        logins.push(block_login(target));
     }
-    let own = ["rd.iscsi.username=", "rd.iscsi.in.username=", "cifsuser="];
     // cifsroot=//SERVER/SHARE,username=USER
-    let share = w.strip_prefix("cifsroot=").unwrap_or("").split(',');
-    let users = own
-        .iter()
-        .filter_map(|pre| w.strip_prefix(pre))
-        .chain(share.filter_map(|o| {
-            o.strip_prefix("username=")
-                .or_else(|| o.strip_prefix("user="))
-        }));
-    out.extend(users.map(|u| authority(&format!("{u}@"))));
-    out
+    let options = w.strip_prefix("cifsroot=").unwrap_or("").split(',');
+    let share_users = options.filter_map(|option| {
+        option
+            .strip_prefix("username=")
+            .or_else(|| option.strip_prefix("user="))
+    });
+    let users = after(&LOGIN_KEYS).into_iter().chain(share_users);
+    logins.extend(users.map(|user| authority(&format!("{user}@"))));
+    logins
+}
+
+/// The login of `[USER:PASSWORD@]SERVER:PROTOCOL:PORT:LUN:TARGET` (iSCSI) or
+/// `SERVER:PORT` (NBD), an IPv6 address in brackets.
+fn block_login(target: &str) -> Login {
+    let server = target.rfind('@').map_or(0, |at| at + 1);
+    if target[server..].starts_with('[') {
+        return authority(target);
+    }
+    // Several colons would be an IPv6 address to `authority`.
+    authority(&target[..run_on(target, server, |c| c != ':')])
 }
 
 /// The login names and servers in a program's output that may hold a

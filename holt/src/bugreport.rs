@@ -274,6 +274,7 @@ pub struct Bundle {
     pub notes: Vec<String>,
 }
 
+/// A section of the report, not redacted yet.
 struct Part {
     title: String,
     body: Body,
@@ -284,8 +285,11 @@ enum Body {
     Json(Value),
 }
 
-/// The last load run, from load's record or from `--`.
+/// The last load run, from load's record or from `--`: of the latter only the
+/// arguments are known.
+#[derive(Default)]
 struct Run {
+    /// Where the run is known from, as the report says it.
     source: String,
     args: Vec<String>,
     cwd: Option<String>,
@@ -300,17 +304,17 @@ struct Run {
 
 /// The layout at PATH: under SYS's root when it's absolute, else from here.
 fn read_any(sys: &Sys, path: &str) -> std::io::Result<String> {
-    let p = if path.starts_with('/') {
+    let file = if path.starts_with('/') {
         sys.p(path)
     } else {
-        std::path::PathBuf::from(path)
+        path.into()
     };
-    crate::bytes::read_bounded(&p, crate::LAYOUT_MAX)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    let bytes = crate::bytes::read_bounded(&file, crate::LAYOUT_MAX)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// How much of the end of a --stderr file is read: far more than its last
-/// `LOG_LINES` lines, which are what the report keeps.
+/// How much of the end of a --stderr or --attach file is read: far more than
+/// its last `LOG_LINES` lines, which are what the report keeps.
 const STDERR_TAIL_MAX: u64 = 16 << 20;
 
 /// The end of the file at PATH, its last `STDERR_TAIL_MAX` bytes at most,
@@ -318,59 +322,57 @@ const STDERR_TAIL_MAX: u64 = 16 << 20;
 /// be a repository URL's password without the `SCHEME://` the report's
 /// redaction looks for (ext-audit 006).
 fn read_tail_lines(path: &str) -> std::io::Result<Vec<u8>> {
-    let p = std::path::Path::new(path);
-    let len = std::fs::metadata(p)?.len();
+    // autorewritten
+    let path = std::path::Path::new(path);
+    let len = std::fs::metadata(path)?.len();
     // One byte more: the one before the cut, a newline when it split none.
-    let mut b = crate::bytes::read_tail(p, STDERR_TAIL_MAX + 1)?;
+    let mut end = crate::bytes::read_tail(path, STDERR_TAIL_MAX + 1)?;
     if len > STDERR_TAIL_MAX {
-        let start = b.iter().position(|&x| x == b'\n').map_or(b.len(), |i| i + 1);
-        b.drain(..start);
+        let newline = end.iter().position(|&b| b == b'\n');
+        end.drain(..newline.map_or(end.len(), |i| i + 1));
     }
-    Ok(b)
+    Ok(end)
 }
 
+/// The last N lines of TEXT, after a line that says how many were left out;
+/// a TEXT of no more than N lines as it is.
 fn tail(text: &str, n: usize) -> String {
+    // autorewritten
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= n {
+    let cut = lines.len().saturating_sub(n);
+    if cut == 0 {
         return text.to_string();
     }
     format!(
-        "[... {} earlier lines left out ...]\n{}\n",
-        lines.len() - n,
-        lines[lines.len() - n..].join("\n")
+        "[... {cut} earlier lines left out ...]\n{}\n",
+        lines[cut..].join("\n")
     )
 }
 
+/// The load run to report: the one given after `--`, else the one load
+/// recorded last.  None when there is no record, or none that can be used.
 fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
+    // autorewritten
     if let Some(args) = &a.load_args {
         return Some(Run {
             source: "given after --".into(),
             args: args.clone(),
-            cwd: None,
-            exit: None,
-            stderr: None,
-            time: None,
-            env_cap: None,
+            ..Run::default()
         });
     }
     let path = format!("{RUN_DIR}/{LAST_RUN}");
-    let v = crate::json::parse(&sys.read(&path)?).ok()?;
-    let args = v
-        .get("args")?
-        .as_array()?
-        .iter()
-        .filter_map(|x| x.as_str().map(str::to_string))
-        .collect();
+    let record = crate::json::parse(&sys.read(&path)?).ok()?;
+    let args = record.get_arr("args")?.iter().filter_map(Value::as_str);
+    let text = |key: &str| record.get_str(key).map(str::to_string);
     Some(Run {
         source: path,
-        args,
-        cwd: v.get("cwd").and_then(Value::as_str).map(str::to_string),
-        exit: v.get("exit").and_then(Value::as_u64),
-        stderr: v.get("stderr").and_then(Value::as_str).map(str::to_string),
-        time: v.get("time").and_then(Value::as_str).map(str::to_string),
-        env_cap: v
-            .get("archiver_threads_env")
-            .and_then(Value::as_u64)
+        args: args.map(str::to_string).collect(),
+        cwd: text("cwd"),
+        exit: record.get_u64("exit"),
+        stderr: text("stderr"),
+        time: text("time"),
+        env_cap: record
+            .get_u64("archiver_threads_env")
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| (1..=load::archcap::MAX).contains(n)),
     })
@@ -379,16 +381,15 @@ fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
 /// The last MAX bytes of TEXT at most, starting at a character boundary
 /// (error output may hold multibyte UTF-8).
 fn tail_bytes(text: &str, max: usize) -> &str {
-    let mut i = text.len().saturating_sub(max);
-    while !text.is_char_boundary(i) {
-        i += 1;
-    }
-    &text[i..]
+    let start = text.ceil_char_boundary(text.len().saturating_sub(max));
+    &text[start..]
 }
 
 /// `bko-holt load` records each run (but not --sysroot ones or --help)
 /// for `report-bug`.  It's in RAM, and failing to write it changes nothing.
 pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
+    // autorewritten
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if args
         .iter()
         .any(|a| a == "--sysroot" || a == "-h" || a == "--help")
@@ -401,28 +402,32 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
     // The cap the run took from its environment, if any (an invalid one
     // ended it with exit 2 before it ran anything).
     let env_cap = load::archcap::from_env().ok().flatten();
-    let v = load_run_record(args, exit, stderr, &cwd, env_cap);
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let _ = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(RUN_DIR);
-        let _ = std::fs::set_permissions(RUN_DIR, std::fs::Permissions::from_mode(0o700));
-    }
-    let _ = write_private_file(&format!("{RUN_DIR}/{LAST_RUN}"), &v.pretty());
+    let record = load_run_record(args, exit, stderr, &cwd, env_cap);
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(RUN_DIR);
+    // One that was there may have another mode.
+    let _ = std::fs::set_permissions(RUN_DIR, std::fs::Permissions::from_mode(0o700));
+    let _ = write_private_file(&format!("{RUN_DIR}/{LAST_RUN}"), &record.pretty());
 }
 
+/// How much of the end of a run's error output its record keeps, in bytes.
+const RECORDED_STDERR_MAX: usize = 64 << 10;
+
 /// `record_load_run`'s document for a run of ARGS in CWD that exited EXIT
-/// and wrote STDERR: ARGS as a report shows them (`shown_args`), and the
-/// password of every repository URL in STDERR as `REDACTED` (`Known`,
-/// `load::plan::text_repo_redacted`: text mode takes `--repo
-/// rest:https://user:pass@host/`, and its failure may quote the archiver's
-/// words), before it is cut to its last 64 KiB, as a cut could leave a
-/// password's start the redaction no longer sees.  ENV_CAP: the archiver
-/// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
-/// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
-/// of the run has it whatever report-bug's own environment says.
+/// and wrote STDERR.
+///
+/// - ARGS are there as a report shows them (`shown_args`).
+/// - STDERR has the password of every repository URL as `REDACTED` (`Known`,
+///   `load::plan::text_repo_redacted`): text mode takes `--repo
+///   rest:https://user:pass@host/`, and its failure may quote the archiver's
+///   words.  The passwords are hidden before STDERR is cut to its end: the cut
+///   could leave the end of one without what the redaction knows it by.
+/// - `ENV_CAP`, the archiver thread cap `BKO_ARCHIVER_THREADS` named in the
+///   run's environment (load/archcap.rs), is `archiver_threads_env`:
+///   report-bug's plan of the run has it, whatever report-bug's own
+///   environment says.
 pub(crate) fn load_run_record(
     args: &[String],
     exit: u8,
@@ -430,120 +435,143 @@ pub(crate) fn load_run_record(
     cwd: &str,
     env_cap: Option<u32>,
 ) -> Value {
-    let err = Known::of(args).hide(stderr);
-    let err = load::plan::text_repo_redacted(&err);
-    let err = tail_bytes(&err, 65536);
+    // autorewritten
+    let hidden = Known::of(args).hide(stderr);
+    let hidden = load::plan::text_repo_redacted(&hidden);
     Obj::new()
         .set("format", "bko-holt-last-load")
         .set("time", crate::timestamp())
         .set("version", env!("CARGO_PKG_VERSION"))
         .set("cwd", cwd)
-        .set(
-            "args",
-            Value::Arr(shown_args(args).into_iter().map(Value::Str).collect()),
-        )
-        .set("exit", u64::from(exit))
-        .set("stderr", err)
-        .set_some("archiver_threads_env", env_cap.map(u64::from))
+        .set("args", shown_args(args))
+        .set("exit", exit)
+        .set("stderr", tail_bytes(&hidden, RECORDED_STDERR_MAX))
+        .set_some("archiver_threads_env", env_cap)
         .build()
 }
 
 /// TEXT in the file at PATH, 0600; a PATH that isn't a regular file (a
 /// device) keeps its mode.
 fn write_private_file(path: &str, text: &str) -> std::io::Result<()> {
+    // autorewritten
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
-    if f.metadata()?.is_file() {
+    make_regular_private(&f)?;
+    f.write_all(text.as_bytes())
+}
+
+/// Makes F 0600 if it is a regular file, and says whether it is: a device or
+/// a pipe keeps its mode.
+fn make_regular_private(f: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let regular = f.metadata()?.is_file();
+    if regular {
         let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(regular)
+}
+
+/// The report's TEXT in the file at PATH.
+///
+/// - A file this makes is 0600 and, when root runs it under sudo, the
+///   invoking user's (`report_owner`), so they can attach it and no one else
+///   can read it.
+/// - A regular file already there is written over and made 0600 (the report
+///   may hold what redaction would hide), but keeps its owner: handing root's
+///   existing files to the sudo user (--output /etc/passwd) would be a way
+///   past sudo's rules.
+/// - A PATH that isn't a regular file (a device, a FIFO, or a link to one) is
+///   written to as it is.
+/// - `open_existing` says which files are refused.
+///
+/// `NEW_ONLY` (a dry run): only a file this run makes is written, never one
+/// that was there.
+fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
+    // autorewritten
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_EXCL first, which never follows a link in PATH's last place:
+    // whether this run made the file decides whether it may be chowned.
+    let new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path);
+    let (mut f, created) = match new {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !new_only => {
+            (open_existing(path)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    if make_regular_private(&f)? {
+        give_report_to_sudo_user(&f, path, created);
     }
     f.write_all(text.as_bytes())
 }
 
-/// The report's TEXT in the file at PATH.  A file this makes is 0600 and,
-/// when root runs it under sudo, the invoking user's (`SUDO_UID` and
-/// `SUDO_GID`), so they can attach it and no one else can read it.  A
-/// regular file already there is made 0600 but keeps its owner: handing
-/// root's existing files to the sudo user (--output /etc/passwd) would be
-/// a way past sudo's rules.  A PATH that isn't a regular file (a device,
-/// a FIFO, or a link to one) is written to as it is; a symbolic link to a
-/// regular file is refused (HD4-03), and so is a descriptor of our own on
-/// one (/dev/stdout redirected to a file: on Linux a link to it), and a
-/// regular file with other hard links (the user's decision, 2026-12-06:
-/// another name for it could be anyone's, and would read the report).
-/// `NEW_ONLY` (a dry run): only a file this run makes is written, never one
-/// that was there.
-fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    // O_EXCL first, which never follows a link in PATH's last place:
-    // whether this run made the file decides whether it may be chowned.
-    let (mut f, created) = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
+/// Hands F, the report's file at PATH, to its `report_owner`, if it has one.
+/// When that fails it is said on standard error, and the report is written all
+/// the same.
+fn give_report_to_sudo_user(f: &std::fs::File, path: &str, created: bool) {
+    // autorewritten
+    let sudo_uid = std::env::var("SUDO_UID").ok();
+    let sudo_gid = std::env::var("SUDO_GID").ok();
+    let euid = crate::sys::euid();
+    let owner = report_owner(created, euid, sudo_uid.as_deref(), sudo_gid.as_deref());
+    if let Some((uid, gid)) = owner
+        && let Err(e) = std::os::unix::fs::fchown(f, Some(uid), gid)
     {
-        Ok(f) => (f, true),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !new_only => {
-            // Something is there.  A link to a regular file (a name planted
-            // in a shared directory, or a link to a shared file) is refused,
-            // never truncated or made 0600 (HD4-03); a link to a device or
-            // pipe (/dev/stdout -> /proc/self/fd/1, /dev/null) is written to
-            // as before.  Opened without O_TRUNC: what was opened is checked
-            // first, so a swap between the two looks is refused untouched.
-            let l = std::fs::symlink_metadata(path)?;
-            if link_to_file(path) {
-                return Err(link_refusal());
-            }
-            let f = std::fs::OpenOptions::new().write(true).open(path)?;
-            let m = f.metadata()?;
-            // Only a regular file is held to what was looked at: opening
-            // /dev/stdout or /dev/fd/N on the BSDs and illumos gives a copy
-            // of the descriptor, whose (dev, ino) is the pipe's or the
-            // terminal's, never the /dev node's; a device or pipe is
-            // written as it is anyway.
-            if m.is_file() {
-                // A regular file only as PATH itself, never through a link
-                // or a name swapped while it was opened.
-                if l.file_type().is_symlink() || (m.dev(), m.ino()) != (l.dev(), l.ino()) {
-                    return Err(not_itself());
-                }
-                // Its link count from the descriptor: not truncated, not
-                // made 0600.
-                if m.nlink() > 1 {
-                    return Err(std::io::Error::other(crate::snapcore::HARD_LINKED));
-                }
-                f.set_len(0)?;
-            }
-            (f, false)
-        }
-        Err(e) => return Err(e),
-    };
-    if f.metadata()?.is_file() {
-        // Made by this run or PATH's own regular file: 0600 either way (the
-        // report may hold what redaction would hide).  A device keeps its mode.
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-        let (uid, gid) = (
-            std::env::var("SUDO_UID").ok(),
-            std::env::var("SUDO_GID").ok(),
-        );
-        if let Some((u, g)) =
-            report_owner(created, crate::sys::euid(), uid.as_deref(), gid.as_deref())
-        {
-            if let Err(e) = std::os::unix::fs::fchown(&f, Some(u), g) {
-                eprintln!(
-                    "bko-holt report-bug: {path}: can't give it to uid {u} ({e}): it stays root's"
-                );
-            }
-        }
+        eprintln!("bko-holt report-bug: {path}: can't give it to uid {uid} ({e}): it stays root's");
     }
-    f.write_all(text.as_bytes())
+}
+
+/// The file already at PATH, opened for the report, a regular one emptied.
+/// Refused, neither emptied nor made 0600:
+///
+/// - a symbolic link to a regular file: a name planted in a shared directory,
+///   or a link to a shared file (HD4-03);
+/// - a regular file that isn't PATH's own: a name swapped between the look and
+///   the open, or a descriptor of our own on a file (/dev/stdout redirected to
+///   one: on Linux a link to it, on the BSDs and illumos not);
+/// - a regular file with other hard links (the user's decision, 2026-12-06:
+///   another name for it could be anyone's, and would read the report).
+///
+/// A link to a device or a pipe (/dev/stdout -> /proc/self/fd/1) is followed.
+fn open_existing(path: &str) -> std::io::Result<std::fs::File> {
+    // autorewritten
+    use std::os::unix::fs::MetadataExt;
+    let named = std::fs::symlink_metadata(path)?;
+    if link_to_file(path) {
+        return Err(link_refusal());
+    }
+    // Without O_TRUNC: what was opened is checked first, from its descriptor,
+    // so that a file swapped in after the look is refused untouched.
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    let opened = f.metadata()?;
+    // Only a regular file is held to what was looked at: opening /dev/stdout
+    // or /dev/fd/N on the BSDs and illumos gives a copy of the descriptor,
+    // whose (dev, ino) is the pipe's or the terminal's, never the /dev node's.
+    if !opened.is_file() {
+        return Ok(f);
+    }
+    if named.file_type().is_symlink() || (opened.dev(), opened.ino()) != (named.dev(), named.ino())
+    {
+        return Err(std::io::Error::other(
+            "it opened a regular file that isn't this name's own (a link, a name swapped while being opened, or a descriptor redirected to a file): not written",
+        ));
+    }
+    if opened.nlink() > 1 {
+        return Err(std::io::Error::other(crate::snapcore::HARD_LINKED));
+    }
+    f.set_len(0)?;
+    Ok(f)
 }
 
 /// PATH is a symbolic link to a regular file (HD4-03).
@@ -552,19 +580,10 @@ fn link_to_file(path: &str) -> bool {
         && std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-/// `write_report`'s refusal of a symbolic link to a regular file.
+/// The refusal of a symbolic link to a regular file.
 fn link_refusal() -> std::io::Error {
     std::io::Error::other(
         "a symbolic link to a regular file: not written through (give the file itself, or a new name)",
-    )
-}
-
-/// `write_report`'s refusal of a regular file opened that isn't PATH
-/// itself: a name swapped between the look and the open, or (on the BSDs
-/// and illumos) /dev/stdout or /dev/fd/N with that descriptor on a file.
-fn not_itself() -> std::io::Error {
-    std::io::Error::other(
-        "it opened a regular file that isn't this name's own (a link, a name swapped while being opened, or a descriptor redirected to a file): not written",
     )
 }
 
@@ -577,11 +596,13 @@ fn report_owner(
     sudo_uid: Option<&str>,
     sudo_gid: Option<&str>,
 ) -> Option<(u32, Option<u32>)> {
+    // autorewritten
     if !created || euid != 0 {
         return None;
     }
-    let uid: u32 = sudo_uid?.trim().parse().ok().filter(|&u| u != 0)?;
-    Some((uid, sudo_gid.and_then(|g| g.trim().parse().ok())))
+    let id = |text: &str| text.trim().parse::<u32>().ok();
+    let uid = sudo_uid.and_then(id).filter(|&uid| uid != 0)?;
+    Some((uid, sudo_gid.and_then(id)))
 }
 
 /// Above this many base64 characters, a dump's boot-area or ESP image is
@@ -591,77 +612,94 @@ fn report_owner(
 const BLOB_MAX: usize = 4096;
 
 /// V with every base64 image longer than `BLOB_MAX` replaced: KEY becomes
-/// `KEY_omitted`, {"bytes", "crc32"}.  `load` refuses a layout that has one.
+/// `KEY_omitted`, {"bytes", "crc32"}.  `load` refuses to write a layout that
+/// has one.
 fn slim(v: &Value) -> Value {
+    // autorewritten
+    let member = |(key, x): &(String, Value)| match x {
+        Value::Str(b64) if crate::redact::is_b64_key(key) && b64.len() > BLOB_MAX => {
+            let image = crate::bytes::unbase64(b64).unwrap_or_default();
+            let facts = Obj::new()
+                .set("bytes", image.len())
+                .set("crc32", format!("{:08x}", crate::bytes::crc32(&image)));
+            (format!("{key}{}", load::OMITTED), facts.build())
+        }
+        _ => (key.clone(), slim(x)),
+    };
     match v {
-        Value::Obj(kv) => Value::Obj(
-            kv.iter()
-                .map(|(k, x)| match x {
-                    Value::Str(b) if crate::redact::is_b64_key(k) && b.len() > BLOB_MAX => {
-                        let raw = crate::bytes::unbase64(b).unwrap_or_default();
-                        let crc = format!("{:08x}", crate::bytes::crc32(&raw));
-                        (
-                            format!("{k}{}", load::OMITTED),
-                            Obj::new()
-                                .set("bytes", raw.len() as u64)
-                                .set("crc32", crc)
-                                .build(),
-                        )
-                    }
-                    _ => (k.clone(), slim(x)),
-                })
-                .collect(),
-        ),
-        Value::Arr(a) => Value::Arr(a.iter().map(slim).collect()),
+        Value::Obj(members) => Value::Obj(members.iter().map(member).collect()),
+        Value::Arr(items) => Value::Arr(items.iter().map(slim).collect()),
         _ => v.clone(),
     }
 }
 
-/// Where a `BackOtter` rescue image keeps its marker (stick/marker.py).
+/// The report's first section, a line for each program and for the system it
+/// runs on, and the notes of what couldn't be found out.
+fn versions(sys: &Sys) -> (String, Vec<String>) {
+    // autorewritten
+    let mut text = String::new();
+    let mut line = |what: &str, version: &str| text += &format!("{what:<13} {version}\n");
+    line("bko-holt", env!("CARGO_PKG_VERSION"));
+    for (prog, arg) in [("restic-bko", "version"), ("rustic-bko", "--version")] {
+        line(prog, &archiver_version(sys, prog, arg));
+    }
+    line("image", &image_marker(sys));
+    line("os", &os_named(sys));
+    let kernel = sys.run("uname", &["-s", "-r", "-v", "-m"]);
+    line("kernel", kernel.as_deref().map_or("?", str::trim));
+    let notes = match kernel {
+        Some(_) => Vec::new(),
+        None => vec!["uname -srvm failed; the kernel isn't in the report".into()],
+    };
+    (text, notes)
+}
+
+/// What the archiver PROG says to ARG, its way to ask for the version, and
+/// where it is installed.
+fn archiver_version(sys: &Sys, prog: &str, arg: &str) -> String {
+    let Some(exe) = load::plan::find(sys, prog) else {
+        return "not installed here".into();
+    };
+    match sys.run_file(&exe, &[arg]) {
+        Some(said) => format!("{} ({exe})", said.trim()),
+        None => format!("{exe} {arg} failed"),
+    }
+}
+
+/// Where a `BackOtter` rescue image keeps its marker (stick/marker.py): the
+/// image's root on the BSDs and illumos; Haiku's boot volume; the Linux
+/// image's medium, which casper mounts on /cdrom.
 const MARKERS: [&str; 3] = [
     "/.disk/backotter.json",
     "/boot/.disk/backotter.json",
     "/cdrom/.disk/backotter.json",
 ];
 
-fn versions(sys: &Sys) -> (String, Vec<String>) {
-    let mut s = format!("bko-holt      {}\n", env!("CARGO_PKG_VERSION"));
-    let mut notes = Vec::new();
-    for (prog, arg) in [("restic-bko", "version"), ("rustic-bko", "--version")] {
-        let v = match load::plan::find(sys, prog) {
-            Some(exe) => sys.run_file(&exe, &[arg]).map_or_else(
-                || format!("{exe} {arg} failed"),
-                |o| format!("{} ({exe})", o.trim()),
-            ),
-            None => "not installed here".to_string(),
-        };
-        s += &format!("{prog:<13} {v}\n");
+/// The rescue image this runs from, by its marker: what identifies it, not
+/// the marker's list of ZFS features.
+fn image_marker(sys: &Sys) -> String {
+    // autorewritten
+    let found = MARKERS
+        .iter()
+        .find_map(|path| Some((path, sys.read(path)?)));
+    let Some((path, text)) = found else {
+        return "none: not running from a BackOtter rescue image (no .disk/backotter.json)".into();
+    };
+    let Ok(marker) = crate::json::parse(&text) else {
+        return format!("{path} isn't JSON");
+    };
+    let mut short = Obj::new();
+    for key in ["image_id", "built", "platform", "base", "kernel"] {
+        short.put(key, marker.get(key).cloned());
     }
-    // The image's root on the BSDs and illumos; Haiku's boot volume; the
-    // Linux image's medium, which casper mounts on /cdrom.
-    let marker = MARKERS.iter().find_map(|p| sys.read(p).map(|t| (p, t)));
-    match marker {
-        Some((p, t)) => match crate::json::parse(&t) {
-            Ok(m) => {
-                let pick = |k: &str| m.get(k).cloned().unwrap_or(Value::Null);
-                let zfs = m.at(&["zfs", "version"]).cloned().unwrap_or(Value::Null);
-                let short = Obj::new()
-                    .set("image_id", pick("image_id"))
-                    .set("built", pick("built"))
-                    .set("platform", pick("platform"))
-                    .set("base", pick("base"))
-                    .set("kernel", pick("kernel"))
-                    .set("zfs", zfs)
-                    .build();
-                s += &format!("image         {} ({p})\n", short.compact());
-            }
-            Err(_) => s += &format!("image         {p} isn't JSON\n"),
-        },
-        None => {
-            s += "image         none: not running from a BackOtter rescue image (no .disk/backotter.json)\n";
-        }
-    }
-    // As dump reads it: NetBSD, OpenBSD and Haiku have no os-release.
+    short.put("zfs", marker.at(&["zfs", "version"]).cloned());
+    format!("{} ({path})", short.build().compact())
+}
+
+/// The running system, from the os-release that dump reads: `NetBSD`,
+/// `OpenBSD` and Haiku have none, and `EasyOS` and Puppy another file.
+fn os_named(sys: &Sys) -> String {
+    // autorewritten
     let os = if crate::other::Family::current().is_some() {
         crate::other::os_release(sys)
     } else {
@@ -669,26 +707,16 @@ fn versions(sys: &Sys) -> (String, Vec<String>) {
             .or_else(|| crate::puppy::live_os(sys))
             .or_else(|| crate::osrel::read(sys))
     };
-    let osline = os.as_ref().map(|o| {
-        format!(
-            "{} ({} {})",
-            o.get("PRETTY_NAME").unwrap_or("?"),
-            o.get("ID").unwrap_or("?"),
-            o.get("VERSION_ID").unwrap_or("?")
-        )
-    });
-    s += &format!(
-        "os            {}\n",
-        osline.unwrap_or_else(|| "no os-release".into())
-    );
-    let un = sys
-        .run("uname", &["-s", "-r", "-v", "-m"])
-        .map(|o| o.trim().to_string());
-    if un.is_none() {
-        notes.push("uname -srvm failed; the kernel isn't in the report".into());
-    }
-    s += &format!("kernel        {}\n", un.unwrap_or_else(|| "?".into()));
-    (s, notes)
+    let Some(os) = os else {
+        return "no os-release".into();
+    };
+    let field = |key: &str| os.get(key).unwrap_or("?");
+    format!(
+        "{} ({} {})",
+        field("PRETTY_NAME"),
+        field("ID"),
+        field("VERSION_ID")
+    )
 }
 
 /// The plan stage of a load run's arguments (whatever stage it ran), in

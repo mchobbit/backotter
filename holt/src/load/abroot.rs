@@ -1,16 +1,18 @@
 //! `load` for an `ABRoot` system (Vanilla OS: docs/design/vanillaos.md).
-//! The mount stage builds `ABRoot`'s own tree: fstab's (the present root at
-//! `/`, /boot, the ESP), then the init LV at `boot/init`, the other root at
-//! `part-future`, and /var, which `ABRoot`'s mount-sys mounts by label and
-//! drops from fstab.  Its boot stage regenerates nothing: the master
-//! grub.cfg on /boot, each root's abroot.cfg, kernels and initramfs in the
-//! init LV, shim and GRUB on the ESP all come back as they were, every
-//! UUID, label and LV name they name kept; Vanilla's update-grub is a stub
-//! that fails, its initramfs is `ABRoot`'s (made in a chroot of the root
-//! during an upgrade), and the restored roots are read-only images.  It
-//! checks that the restored GRUB configs lead to kernels and roots that
-//! exist, makes the UEFI entries, writes its log, and ends as every Linux
-//! boot stage does.
+//! The mount stage builds the tree `ABRoot` itself uses: what fstab mounts
+//! (the present root at `/`, /boot and the ESP), and what it doesn't: the
+//! init LV at /boot/init, the other root at /part-future, and /var, which
+//! `ABRoot`'s mount-sys mounts by label and drops from fstab.
+//!
+//! The boot stage regenerates nothing: the master grub.cfg on /boot, each
+//! root's abroot.cfg, kernels and initramfs in the init LV, and shim and
+//! GRUB on the ESP come back as they were, and every UUID, label and LV name
+//! they name is kept.  The restored system couldn't make them anyway:
+//! Vanilla's update-grub is a stub that fails, its initramfs is `ABRoot`'s
+//! (made in a chroot of the root during an upgrade), and the restored roots
+//! are read-only images.  It checks that the restored GRUB configs lead to
+//! kernels and roots that exist (`check_script`), makes the UEFI entries,
+//! writes its log, and ends as every Linux boot stage does.
 
 use super::commands::{Builder, Cmd, log_copy};
 use crate::json::Value;
@@ -26,33 +28,40 @@ pub const MARKER_NO_IMAGE: &str = "var/lib/abroot";
 pub fn of(layout: &Value) -> Option<&Value> {
     layout
         .at(&["boot", "abroot"])
-        .filter(|v| v.as_object().is_some())
+        .filter(|a| a.as_object().is_some())
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+/// The text at KEY; an empty one is a value too.
+fn s(v: &Value, key: &str) -> Option<String> {
+    v.get_str(key).map(str::to_string)
 }
 
-/// boot.abroot's root of label L.
-fn root<'a>(a: &'a Value, l: &str) -> Option<&'a Value> {
-    a.get("roots")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|r| r.get("label").and_then(Value::as_str) == Some(l))
+/// Whether KEY says true: false, null, missing and any other value don't.
+fn yes(v: &Value, key: &str) -> bool {
+    v.get_bool(key) == Some(true)
 }
 
+/// boot.abroot's root of this label.
+fn root<'a>(a: &'a Value, label: &str) -> Option<&'a Value> {
+    let mut roots = a.arr_at(&["roots"]).iter();
+    roots.find(|r| r.get_str("label") == Some(label))
+}
+
+/// boot.abroot's root that the source was running, mounted at `/`.
 fn present(a: &Value) -> Option<&Value> {
-    a.get("roots")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|r| r.get("present") == Some(&Value::Bool(true)))
+    let mut roots = a.arr_at(&["roots"]).iter();
+    roots.find(|r| yes(r, "present"))
 }
 
-/// The restore gate's file (`crate::other::restored_marker`).
+/// The restore gate's file (`crate::other::restored_marker`).  Only a null
+/// `abimage` says that the present root had none: a dump without the key, or
+/// without a present root, gets `MARKER`.
 pub fn marker(layout: &Value) -> &'static str {
-    match of(layout).and_then(present) {
-        Some(r) if r.get("abimage").is_some_and(Value::is_null) => MARKER_NO_IMAGE,
-        _ => MARKER,
+    let abimage = of(layout).and_then(present).and_then(|r| r.get("abimage"));
+    if abimage.is_some_and(Value::is_null) {
+        MARKER_NO_IMAGE
+    } else {
+        MARKER
     }
 }
 

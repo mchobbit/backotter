@@ -693,156 +693,228 @@ fn block_login(target: &str) -> Login {
 
 /// The login names and servers in a program's output that may hold a
 /// backslash, from the text as it is (`opened` takes the \n of `CORP\nancy`
-/// for a line's end): restic's `... on HOST by USER (UID 1000, GID 1000)` (a
-/// lock) and `snapshot ... at TIME by CORP\zelda@HOST`, and the kernel's
-/// `\\HOST has not responded`.
+/// for a line's end): those of restic's locks and snapshots, and the
+/// kernel's `\\HOST has not responded`.
 pub(super) fn raw_logins(s: &str) -> Vec<Login> {
-    let mut out = Vec::new();
-    let line = |i: usize| s[..i].rsplit('\n').next().unwrap_or("");
-    // In a quoted string a domain's backslash is doubled, and one alone an
-    // escape's ("reset by peer\nzelda@tower").
-    let escape = |st: usize, name: &str| {
-        name.replace(r"\\", "").contains('\\') && line(st).matches('"').count() % 2 == 1
-    };
-    for (i, _) in s.match_indices(" (UID ") {
-        let Some((before, user)) = line(i).rsplit_once(" by ") else {
-            continue;
-        };
-        if escape(i - user.len(), user) {
-            continue;
-        }
-        let mut before = before.rsplit(' ');
-        let host = before.next().unwrap_or("");
-        let on = before.next() == Some("on");
-        out.push(Login {
-            user: user.split('@').next().map(str::to_string),
-            host: authority(host).host.filter(|_| on),
-            said: true,
-            list: false,
-        });
+    let locks = s.match_indices(" (UID ");
+    let snapshots = s.match_indices(" by ");
+    let silent = s.match_indices(" has not responded");
+    locks
+        .filter_map(|(end, _)| lock_login(s, end))
+        .chain(snapshots.filter_map(|(i, by)| domain_login(s, i + by.len())))
+        .chain(silent.filter_map(|(end, _)| cifs_server(s, end)))
+        .collect()
+}
+
+/// The line that END is in, up to END.
+fn line_to(s: &str, end: usize) -> &str {
+    s[..end].rsplit('\n').next().unwrap_or("")
+}
+
+/// Whether a backslash in NAME, which starts at START, is a JSON escape's
+/// ("reset by peer\nzelda@tower"): one alone in a quoted string, where a
+/// domain's is doubled.
+fn has_escape(s: &str, start: usize, name: &str) -> bool {
+    let quoted = || line_to(s, start).matches('"').count() % 2 == 1;
+    name.replace(r"\\", "").contains('\\') && quoted()
+}
+
+/// restic's lock, `... on HOST by USER (UID 1000, GID 1000)`, USER ending at
+/// END.
+fn lock_login(s: &str, end: usize) -> Option<Login> {
+    // autorewritten
+    let (before, user) = line_to(s, end).rsplit_once(" by ")?;
+    if has_escape(s, end - user.len(), user) {
+        return None;
     }
-    for (i, by) in s.match_indices(" by ") {
-        let st = i + by.len();
-        // NT AUTHORITY\SYSTEM and TOWER\Zelda Smith have a space.
-        let nt = if s[st..].starts_with("NT ") { 3 } else { 0 };
-        let domain = run_on(s, st + nt, local_char);
-        let en = run_on(s, domain, |c| local_char(c) || "\\ ".contains(c));
-        if s[domain..].starts_with('\\') && s[en..].starts_with('@') && !escape(st, &s[st..en]) {
-            out.push(Login {
-                user: Some(s[st..en].to_string()),
-                ..authority(&s[en + 1..run_on(s, en + 1, host_char)])
-            });
-        }
+    let mut words = before.rsplit(' ');
+    let host = words.next().unwrap_or("");
+    let is_host = words.next() == Some("on");
+    Some(Login {
+        // Without a domain after it (zelda@corp.example.com).
+        user: user.split('@').next().map(str::to_string),
+        host: authority(host).host.filter(|_| is_host),
+        said: true,
+        list: false,
+    })
+}
+
+/// restic's `snapshot ... at TIME by CORP\zelda@HOST`, the login name from
+/// START on.  One without a domain is `text_logins`'.
+fn domain_login(s: &str, start: usize) -> Option<Login> {
+    // autorewritten
+    // NT AUTHORITY\SYSTEM and TOWER\Zelda Smith have a space.
+    let nt = if s[start..].starts_with("NT ") { 3 } else { 0 };
+    let domain_end = run_on(s, start + nt, local_char);
+    if !s[domain_end..].starts_with('\\') {
+        return None;
     }
-    for (i, _) in s.match_indices(" has not responded") {
-        let st = run_back(s, i, host_char);
-        if s[..st].ends_with(r"\\") {
-            out.push(authority(&s[st..i]));
-        }
+    let end = run_on(s, domain_end, |c| local_char(c) || "\\ ".contains(c));
+    let user = &s[start..end];
+    let host = s[end..].strip_prefix('@')?;
+    if has_escape(s, start, user) {
+        return None;
     }
-    out
+    Some(Login {
+        user: Some(user.to_string()),
+        ..authority(&host[..run_on(host, 0, host_char)])
+    })
+}
+
+/// The kernel's `CIFS: VFS: \\HOST has not responded in 180 seconds`, HOST
+/// ending at END.
+fn cifs_server(s: &str, end: usize) -> Option<Login> {
+    let start = run_back(s, end, host_char);
+    s[..start]
+        .ends_with(r"\\")
+        .then(|| authority(&s[start..end]))
 }
 
 /// The login names and servers in a program's output: a URL's, those of
 /// restic's own messages, `snapshot ... at TIME by USER@HOST` and
-/// `sftp:HOST:FOLDER`, and those of ssh's, the kernel's, mount(8)'s and
-/// curl's (`SAID_BEFORE`).  A lock's: `raw_logins`.
+/// `sftp:HOST:FOLDER`, and those of ssh's, the kernel's, mount(8)'s, curl's
+/// and Go's (`SAID_BEFORE`).  A lock's: `raw_logins`.
 pub(super) fn text_logins(s: &str) -> Vec<Login> {
-    let mut out = Vec::new();
-    for (i, _) in s.match_indices("://") {
-        let st = i + 3;
-        let end = run_on(s, st, |c| !c.is_whitespace() && !"/\"'`<>()|\\".contains(c));
-        let l = authority(&s[st..end]);
-        if l.user.is_some() || l.host.as_deref().is_some_and(private_host) {
-            out.push(l);
+    // autorewritten
+    let said = SAID_BEFORE
+        .into_iter()
+        .flat_map(|before| rests(s, before).filter_map(|rest| said_server(before, rest)));
+    let logins = s.match_indices('@');
+    rests(s, "://")
+        .filter_map(url_login)
+        .chain(rests(s, " by ").filter_map(snapshot_login))
+        .chain(said)
+        .chain(rests(s, "certificate is valid for ").flat_map(certificate_names))
+        .chain(rests(s, "Connection to ").filter_map(connection_server))
+        .chain(rests(s, "sftp:").filter_map(sftp_server))
+        .chain(logins.filter_map(|(at, _)| login_at(s, at)))
+        .collect()
+}
+
+/// What follows each BEFORE in S, to the end of S.
+fn rests<'a>(s: &'a str, before: &'a str) -> impl Iterator<Item = &'a str> {
+    s.match_indices(before)
+        .map(|(i, before)| &s[i + before.len()..])
+}
+
+/// The word that REST starts with, without the punctuation of a message.
+fn first_word(rest: &str) -> &str {
+    &rest[..run_on(rest, 0, |c| !c.is_whitespace() && !"\"'(),;\\]".contains(c))]
+}
+
+/// A URL's login, from after its `://`: only with a login name, or where the
+/// server is someone's own.
+fn url_login(rest: &str) -> Option<Login> {
+    let ends = |c: char| c.is_whitespace() || "/\"'`<>()|\\".contains(c);
+    let login = authority(&rest[..run_on(rest, 0, |c| !ends(c))]);
+    let own = login.user.is_some() || login.host.as_deref().is_some_and(private_host);
+    own.then_some(login)
+}
+
+/// restic's `snapshot ... at TIME by USER@HOST`; not `by getty@tty1.service`.
+fn snapshot_login(rest: &str) -> Option<Login> {
+    let word = first_word(rest);
+    let (user, host) = word.rsplit_once('@')?;
+    (!user.is_empty() && !host.is_empty() && !file_name(host)).then(|| authority(word))
+}
+
+/// The server after BEFORE, one of `SAID_BEFORE`.
+fn said_server(before: &str, rest: &str) -> Option<Login> {
+    let host = first_word(rest).trim_end_matches(':');
+    // A help text's `--host HOST` or `--host host`, dockerd's
+    // `--host=unix:///run/docker.sock`.
+    let no_host =
+        host == "host" || host.chars().all(|c| c.is_ascii_uppercase()) || host.contains("://");
+    (!before.starts_with("--host") || !no_host).then(|| authority(host))
+}
+
+/// Go's `certificate is valid for A, *.B, not C`, from A on: C is the last.
+fn certificate_names(rest: &str) -> Vec<Login> {
+    // autorewritten
+    let mut names = Vec::new();
+    for item in rest.lines().next().unwrap_or("").split(", ") {
+        let wanted = item.strip_prefix("not ");
+        let host = wanted.unwrap_or(item).trim_start_matches("*.");
+        let name = &host[..run_on(host, 0, |c| host_char(c) || c == ':')];
+        // An item that is more than a name is the text's ("valid for 101
+        // names"), but C has the rest of the message after it.
+        if name == host || wanted.is_some() {
+            names.push(Login {
+                list: true,
+                ..authority(name)
+            });
+        }
+        if wanted.is_some() {
+            break;
         }
     }
-    let word = |i: usize| &s[i..run_on(s, i, |c| !c.is_whitespace() && !"\"'(),;\\]".contains(c))];
-    for (i, by) in s.match_indices(" by ") {
-        let st = i + by.len();
-        let w = word(st);
-        if let Some((u, h)) = w.rsplit_once('@') {
-            if !u.is_empty() && !h.is_empty() && !file_name(h) {
-                out.push(authority(w));
-            }
-        }
+    names
+}
+
+/// ssh's `Connection to HOST closed by remote host.` and `Connection to HOST
+/// port 22 timed out`; not `Connection to the server was lost`.
+fn connection_server(rest: &str) -> Option<Login> {
+    let host = first_word(rest);
+    let after = &rest[host.len()..];
+    (after.starts_with(" closed") || after.starts_with(" port ")).then(|| authority(host))
+}
+
+/// restic's `sftp:HOST:FOLDER`.  One with a login name is `path_logins`', and
+/// a URL's `sftp://HOST` is `url_login`'s.
+fn sftp_server(rest: &str) -> Option<Login> {
+    let (host, _) = first_word(rest).split_once(':')?;
+    (!host.contains(['@', '/'])).then(|| authority(host))
+}
+
+/// USER@HOST with its '@' at AT, where what stands beside it says that it is
+/// a login: ssh's own messages, a prompt, a command, mdadm.conf's line and a
+/// kernel someone built themself.
+fn login_at(s: &str, at: usize) -> Option<Login> {
+    // autorewritten
+    let start = run_back(s, at, local_char);
+    let end = run_on(s, at + 1, host_char);
+    let (head, tail) = (&s[..start], &s[end..]);
+    let (user, name) = (&s[start..at], &s[at + 1..end]);
+    // Without a sentence's full stop.
+    let host = name.trim_end_matches('.');
+    // A subvolume (/mnt/@home) or a file (/etc/x@y).
+    if user.is_empty() || head.ends_with('/') {
+        return None;
     }
-    for pre in SAID_BEFORE {
-        for (i, _) in s.match_indices(pre) {
-            let h = word(i + pre.len()).trim_end_matches(':');
-            // Not a help text's `--host HOST` or `--host host`, nor
-            // dockerd's `--host=unix:///run/docker.sock`.
-            let help = h == "host" || h.chars().all(|c| c.is_ascii_uppercase());
-            if !pre.starts_with("--host") || !(help || h.contains("://")) {
-                out.push(authority(h));
-            }
-        }
-    }
-    // Go's `certificate is valid for A, *.B, not C`.
-    for (i, pre) in s.match_indices("certificate is valid for ") {
-        let line = s[i + pre.len()..].lines().next().unwrap_or("");
-        for h in line.split(", ") {
-            let not = h.strip_prefix("not ");
-            let h = not.unwrap_or(h).trim_start_matches("*.");
-            let name = &h[..run_on(h, 0, |c| host_char(c) || c == ':')];
-            if name == h || not.is_some() {
-                out.push(Login {
-                    list: true,
-                    ..authority(name)
-                });
-            }
-            if not.is_some() {
-                break;
-            }
-        }
-    }
-    for (i, pre) in s.match_indices("Connection to ") {
-        let h = word(i + pre.len());
-        let rest = &s[i + pre.len() + h.len()..];
-        if rest.starts_with(" closed") || rest.starts_with(" port ") {
-            out.push(authority(h));
-        }
-    }
-    for (i, pre) in s.match_indices("sftp:") {
-        let w = word(i + pre.len());
-        if let Some((h, _)) = w.split_once(':').filter(|(h, _)| !h.contains(['@', '/'])) {
-            out.push(authority(h));
-        }
-    }
-    // ssh's own messages, a prompt, a command, mdadm.conf's line and a kernel
-    // someone built themself.
-    for (at, _) in s.match_indices('@') {
-        let (st, en) = (run_back(s, at, local_char), run_on(s, at + 1, host_char));
-        let (head, tail) = (&s[..st], &s[en..]);
-        let user = &s[st..at];
-        let host = s[at + 1..en].trim_end_matches('.');
-        let built = || {
-            let mut w = head.rsplit(' ');
-            tail.starts_with(')')
-                && w.next() == Some("(")
-                && w.nth(1) == Some("version")
-                && !(KERNEL_BUILDERS.contains(&user) || user.starts_with("linux-"))
-                && private_host(host)
-        };
-        // [zelda@tower backup]$
-        let prompt = || {
-            let line = || tail.lines().next().and_then(|l| l.split_once(']'));
-            head.ends_with('[')
-                && tail.starts_with(' ')
-                && line().is_some_and(|(_, t)| t.starts_with(['$', '#']))
-        };
-        let login = [": Permission denied", "'s password", ":~"]
-            .iter()
-            .any(|t| tail.starts_with(t))
-            || head.ends_with("ssh ")
-            || head.ends_with("MAILADDR ") && !s[at..en].contains('.')
-            || built()
-            || prompt();
-        if login && !user.is_empty() && !head.ends_with('/') && !file_name(host) && !builder(host) {
-            out.push(authority(&format!("{user}@{host}")));
-        }
-    }
-    out
+    let is_login = [": Permission denied", "'s password", ":~"]
+        .iter()
+        .any(|said| tail.starts_with(said))
+        || head.ends_with("ssh ")
+        // With a dot it is an e-mail address.
+        || head.ends_with("MAILADDR ") && !name.contains('.')
+        || is_own_kernel(head, user, host, tail)
+        || is_prompt(head, tail);
+    (is_login && !file_name(host) && !builder(host))
+        .then(|| authority(&s[start..at + 1 + host.len()]))
+}
+
+/// `Linux version 6.12.0 (zelda@tower) (gcc...`, but not a system's own
+/// kernel.
+fn is_own_kernel(head: &str, user: &str, host: &str, tail: &str) -> bool {
+    // autorewritten
+    let after_version = || {
+        let mut words = head.rsplit(' ');
+        words.next() == Some("(") && words.nth(1) == Some("version")
+    };
+    tail.starts_with(')')
+        && after_version()
+        && !KERNEL_BUILDERS.contains(&user)
+        && !user.starts_with("linux-")
+        && private_host(host)
+}
+
+/// `[zelda@tower backup]$ restic...`: the end of a shell's prompt is on the
+/// same line.
+fn is_prompt(head: &str, tail: &str) -> bool {
+    let line = || tail.lines().next().and_then(|line| line.split_once(']'));
+    head.ends_with('[')
+        && tail.starts_with(' ')
+        && line().is_some_and(|(_, typed)| typed.starts_with(['$', '#']))
 }
 
 /// The machines and login names in a program's JSON (`restic snapshots

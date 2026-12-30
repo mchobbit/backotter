@@ -224,31 +224,19 @@ fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Runs the command ARGS names: its exit status.
 fn command(args: &[String]) -> ExitCode {
-    if let Some(h) = args
-        .first()
-        .filter(|a| WRITING_HELPERS.contains(&a.as_str()))
+    // autorewritten
+    if let Some(verb) = args.first()
+        && WRITING_HELPERS.contains(&verb.as_str())
+        && jsonout::no_commit().is_some()
     {
-        if jsonout::no_commit().is_some() {
-            eprintln!("{}", jsonout::helper_refusal(h));
-            return ExitCode::from(2);
-        }
+        eprintln!("{}", jsonout::helper_refusal(verb));
+        return ExitCode::from(2);
     }
     match args.first().map(String::as_str) {
         Some("dump") => dump(&args[1..]),
-        Some("load") => {
-            let code = bko_holt::load::main(&args[1..]);
-            if matches!(
-                code,
-                bko_holt::load::EXIT_FAILED
-                    | bko_holt::load::EXIT_SNAPSHOTS
-                    | bko_holt::load::EXIT_UNSUPPORTED
-                    | bko_holt::load::EXIT_PANIC
-            ) {
-                eprint!("{}", report_hint());
-            }
-            ExitCode::from(code)
-        }
+        Some("load") => load(&args[1..]),
         Some("report-bug") => bko_holt::bugreport::main(&args[1..]),
         Some("recovery-key-file") => {
             ExitCode::from(bko_holt::snapcore::recovery_key_main(&args[1..]))
@@ -314,32 +302,7 @@ fn command(args: &[String]) -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        // `--version --json` (or -V --json): which documents and schemas
-        // this bko-holt speaks (J1).  An older one prints its text line to
-        // this too, which bko-rescue reads as "too old".
-        Some("-V" | "--version") if args.get(1).is_some_and(|a| jsonout::is_json_flag(a)) => {
-            let flag = &args[1];
-            match jsonout::check_schema(flag) {
-                Ok(()) => {
-                    jsonout::write_stdout(&jsonout::api_doc());
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    let line = format!("bko-holt: {e}");
-                    jsonout::write_stdout(&jsonout::error_doc(
-                        2,
-                        jsonout::ErrorCode::SchemaUnknown,
-                        &line,
-                    ));
-                    eprintln!("{line}");
-                    ExitCode::from(2)
-                }
-            }
-        }
-        Some("-V" | "--version") => {
-            println!("bko-holt {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
+        Some("-V" | "--version") => version(&args[1..]),
         Some("--license") => {
             print!("{LICENSE}");
             ExitCode::SUCCESS
@@ -353,6 +316,40 @@ fn command(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// `load`, and after a failure that may be a bug, how to report it.
+fn load(args: &[String]) -> ExitCode {
+    // autorewritten
+    use bko_holt::load::{EXIT_FAILED, EXIT_PANIC, EXIT_SNAPSHOTS, EXIT_UNSUPPORTED};
+    let code = bko_holt::load::main(args);
+    if matches!(
+        code,
+        EXIT_FAILED | EXIT_SNAPSHOTS | EXIT_UNSUPPORTED | EXIT_PANIC
+    ) {
+        eprint!("{}", report_hint());
+    }
+    ExitCode::from(code)
+}
+
+/// `--version`, and `--version --json` (or -V --json): which documents and
+/// schemas this bko-holt speaks (J1).  An older one prints its text line to
+/// this too, which bko-rescue reads as "too old".
+fn version(args: &[String]) -> ExitCode {
+    // autorewritten
+    let Some(flag) = args.first().filter(|a| jsonout::is_json_flag(a)) else {
+        println!("bko-holt {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    };
+    if let Err(e) = jsonout::check_schema(flag) {
+        let line = format!("bko-holt: {e}");
+        let code = jsonout::ErrorCode::SchemaUnknown;
+        jsonout::write_stdout(&jsonout::error_doc(2, code, &line));
+        eprintln!("{line}");
+        return ExitCode::from(2);
+    }
+    jsonout::write_stdout(&jsonout::api_doc());
+    ExitCode::SUCCESS
 }
 
 /// After a fatal error: how to report it, if it's a bug.

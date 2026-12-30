@@ -221,111 +221,175 @@ pub fn next_elapse(out: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Hook, OnFail};
+    use crate::hook::exec::GRACE;
+
+    const EXE: &str = "/opt/b/bko-backup";
+    /// What each file begins with, for the person who opens it.
+    const NOTE: &str =
+        "# Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).\n";
+
+    /// The settings of the unit TEXT, each after its section's name.
+    fn settings(text: &str) -> Vec<String> {
+        // autorewritten
+        assert!(text.starts_with(NOTE) && text.ends_with('\n'), "{text}");
+        let (mut section, mut before, mut out) = ("", "", Vec::new());
+        for line in text.lines() {
+            if line.starts_with('[') {
+                assert!(section.is_empty() || before.is_empty(), "{text}");
+                section = line;
+            } else if !line.is_empty() && !line.starts_with('#') {
+                out.push(format!("{section} {line}"));
+            }
+            before = line;
+        }
+        out
+    }
 
     #[test]
     fn units() {
-        let s = service_unit("/usr/local/sbin/bko-backup", 700);
-        for want in [
-            "\nExecStart=/usr/bin/env /usr/local/sbin/bko-backup run\n",
-            "\nSyslogIdentifier=bko-backup\n",
-            "Type=oneshot",
-            "Nice=10",
-            "IOSchedulingClass=idle",
-            "SuccessExitStatus=4",
-            "\nKillMode=mixed\n",
-            "\nTimeoutStopSec=700\n",
-            "\nLimitCORE=0\n",
-        ] {
-            assert!(s.contains(want), "{want}");
-        }
-        let starts = |s: &str| s.lines().filter(|l| l.starts_with("ExecStart=")).count();
-        assert_eq!(starts(&s), 1);
-        let p = service_unit("/usr/libexec/backotter/bko-backup", 90);
-        assert!(p.contains("\nExecStart=/usr/bin/env /usr/libexec/backotter/bko-backup run\n"));
-        assert_eq!(starts(&p), 1);
-        let hook = |pre: bool, post: bool, t: u64| crate::config::Hook {
+        // autorewritten
+        let text = service_unit(EXE, 700);
+        let want = [
+            "[Unit] Description=BackOtter backup of this system (bko-backup run)",
+            "[Unit] Wants=network-online.target",
+            "[Unit] After=network-online.target local-fs.target", // a repository on a server
+            "[Service] Type=oneshot",
+            "[Service] ExecStart=/usr/bin/env /opt/b/bko-backup run",
+            "[Service] SyslogIdentifier=bko-backup", // else the journal says `env`
+            "[Service] Nice=10",
+            "[Service] IOSchedulingClass=idle",
+            "[Service] SuccessExitStatus=4", // no drive plugged in, or a busy system
+            "[Service] KillMode=mixed",      // a lock's holder lives until its `post`
+            "[Service] TimeoutStopSec=700",
+            "[Service] LimitCORE=0", // passwords are in memory
+        ];
+        assert_eq!(settings(&text), want);
+        // The reason for env stands above it.
+        let (above, _) = text.split_once("ExecStart=").unwrap();
+        assert!(above.contains("SELinux") && above.contains("init_t"));
+        let want = [
+            "[Unit] Description=Daily BackOtter backup of this system",
+            "[Timer] OnCalendar=daily",
+            "[Timer] Persistent=true",
+            "[Timer] RandomizedDelaySec=1h",
+            "[Install] WantedBy=timers.target",
+        ];
+        assert_eq!(settings(&timer_unit()), want);
+        assert_eq!(UNIT_DIR, "/etc/systemd/system");
+        // The timer has no `Unit=`: its name says what it starts.
+        assert_eq!((TIMER, SERVICE), ("bko-backup.timer", "bko-backup.service"));
+    }
+
+    #[test]
+    fn stop_timeout() {
+        // autorewritten
+        let hook = |pre: bool, post: bool, timeout_s| Hook {
             name: "h".into(),
-            pre: pre.then(|| vec!["/bin/true".to_string()]),
-            post: post.then(|| vec!["/bin/true".to_string()]),
+            pre: pre.then(|| vec!["/bin/true".into()]),
+            post: post.then(|| vec!["/bin/true".into()]),
             covers: Vec::new(),
-            timeout_s: t,
-            on_fail: crate::config::OnFail::Fail,
+            timeout_s,
+            on_fail: OnFail::Fail,
         };
-        assert_eq!(stop_timeout_s(&[]), STOP_BASE_S);
-        assert_eq!(stop_timeout_s(&[hook(true, false, 3600)]), STOP_BASE_S + 10);
-        assert_eq!(
-            stop_timeout_s(&[hook(true, true, 600), hook(false, true, 3600)]),
-            STOP_BASE_S + 10 + 610 + 3610
-        );
-        let t = timer_unit();
-        for want in [
-            "OnCalendar=daily",
-            "Persistent=true",
-            "RandomizedDelaySec=1h",
-            "WantedBy=timers.target",
-        ] {
-            assert!(t.contains(want), "{want}");
+        let grace = GRACE.as_secs();
+        assert_eq!((STOP_BASE_S, stop_timeout_s(&[])), (90, 90));
+        // A stopped `pre` gets no more than the grace, and only one runs.
+        let pres = [hook(true, false, 3600), hook(true, false, 60)];
+        assert_eq!(stop_timeout_s(&pres), 90 + grace);
+        assert_eq!(stop_timeout_s(&[hook(false, true, 7)]), 90 + 7 + grace);
+        let all = [hook(false, true, 7), hook(true, true, 600)];
+        assert_eq!(stop_timeout_s(&all), 90 + 7 + 600 + 3 * grace);
+        let endless = hook(false, true, u64::MAX - grace);
+        assert_eq!(stop_timeout_s(&[endless.clone(), endless]), u64::MAX);
+    }
+
+    #[test]
+    fn cron_files() {
+        // autorewritten
+        assert_eq!(CRON_FILE, "/etc/cron.d/bko-backup");
+        let body = |user_field, logger| {
+            let text = cron_file(EXE, 7, 23, user_field, logger);
+            assert_eq!(cron_line_time(&text), Some(("7".into(), "23".into())));
+            // cron wants an end on the last line too.
+            assert!(text.ends_with('\n'), "{text}");
+            text.strip_prefix(NOTE).expect("the note").to_string()
+        };
+        // Variables count for the lines after them.
+        let variables =
+            "SHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n";
+        // dcron knows none, and would take the user for the command.
+        for (user_field, before, user) in [(true, variables, "root "), (false, "", "")] {
+            let job = format!("{before}7 23 * * * {user}{EXE} run");
+            let quiet = body(user_field, None);
+            assert_eq!(quiet, format!("{job} >/dev/null 2>&1\n"));
+            let logged = body(user_field, Some("/bin/logger"));
+            assert_eq!(logged, format!("{job} 2>&1 | /bin/logger -t bko-backup\n"));
         }
     }
 
     #[test]
-    fn cron() {
-        let exe = "/usr/local/lib/backotter/bko-backup";
-        let c = cron_file(exe, 7, 3, true, None);
-        assert!(
-            c.contains(&format!("\n7 3 * * * root {exe} run >/dev/null 2>&1\n")),
-            "{c}"
-        );
-        assert!(c.contains("\nSHELL=/bin/sh\n"));
-        assert_eq!(cron_line_time(&c), Some(("7".into(), "3".into())));
-        let c = cron_file(exe, 59, 23, false, Some("/usr/bin/logger"));
-        assert!(
-            c.contains(&format!(
-                "\n59 23 * * * {exe} run 2>&1 | /usr/bin/logger -t bko-backup\n"
-            )),
-            "{c}"
-        );
-        assert!(!c.contains("SHELL=") && !c.contains(" root "), "{c}");
-        assert_eq!(cron_line_time(&c), Some(("59".into(), "23".into())));
-        assert!(is_dcron(b"..crond 4.5 dillon's cron daemon, started.."));
-        assert!(is_dcron(b"..cron.update.."));
-        assert!(!is_dcron(b"..cronie /etc/cron.d SYSCRONTAB.."));
-        assert_eq!(cron_time(0), (0, 0));
-        assert_eq!(cron_time(61), (1, 1));
-        let (m, h) = cron_time(u32::MAX);
-        assert!(m < 60 && h < 24);
-        let p = |c: &str, e: &str| (c.to_string(), e.to_string());
-        assert_eq!(
-            cron_reader(&[p("sshd", "/usr/sbin/sshd"), p("crond", "/usr/sbin/crond")]),
-            Some(("crond (/usr/sbin/crond)".into(), "/usr/sbin/crond".into()))
-        );
-        assert_eq!(
-            cron_reader(&[p("cron", "/usr/sbin/cron")]).map(|c| c.0),
-            Some("cron (/usr/sbin/cron)".into())
-        );
-        for void in ["cronie-crond", "dcrond"] {
-            assert_eq!(
-                cron_reader(&[p(void, &format!("/usr/bin/{void}"))]).map(|c| c.0),
-                Some(format!("{void} (/usr/bin/{void})"))
-            );
+    fn cron_line_times() {
+        let time = |text: &str| cron_line_time(text).map(|(m, h)| format!("{m} {h}"));
+        let others =
+            "# 1 1 * * * bko-backup run x\n2 2 * * * bko-backup rerun x\n3 3 * * * my run x\n";
+        let runs = "\t04  5\t* * * bko-backup run x\r\n6 6 * * * bko-backup run x";
+        assert_eq!(time(&format!("{others}{runs}")).as_deref(), Some("04 5"));
+        assert_eq!((time(others), time("")), (None, None));
+    }
+
+    #[test]
+    fn cron_times() {
+        let times: std::collections::BTreeSet<_> = (0..1440).map(cron_time).collect();
+        assert_eq!(times.len(), 1440);
+        assert_eq!(times.last(), Some(&(59, 23)));
+        assert_eq!((cron_time(61), cron_time(u32::MAX)), ((1, 1), (15, 4)));
+    }
+
+    #[test]
+    fn dcron() {
+        assert!(is_dcron(b"\0crond 4.5 dillon's cron daemon, started\0"));
+        assert!(is_dcron(b"cron.update"));
+        let near = b"dillon's cron daemo, a cron daemon, cron.updat, cron-update";
+        assert!(!is_dcron(near) && !is_dcron(b""));
+    }
+
+    #[test]
+    fn cron_readers() {
+        // autorewritten
+        let reader = |procs: &[(&str, &str)]| {
+            let owned = procs.iter().map(|&(comm, exe)| (comm.into(), exe.into()));
+            cron_reader(&owned.collect::<Vec<_>>())
+        };
+        for name in ["cron", "crond", "cronie-crond", "dcrond"] {
+            let want = Some((format!("{name} (/sbin/x)"), "/sbin/x".into()));
+            assert_eq!(reader(&[("sh", "/bin/sh"), (name, "/sbin/x")]), want);
         }
-        assert_eq!(cron_reader(&[p("crond", "/bin/busybox")]), None);
-        assert_eq!(cron_reader(&[p("crond", "/bin/busybox.static")]), None);
-        assert_eq!(cron_reader(&[]), None);
+        for exe in ["/bin/busybox", "/bin/busybox.static", "busybox"] {
+            assert_eq!(reader(&[("crond", exe)]), None, "{exe}");
+        }
+        for comm in ["crontab", "anacron", ""] {
+            assert_eq!(reader(&[(comm, "/sbin/crond")]), None, "{comm}");
+        }
+        // The first that will do; busybox is told by how its file's name begins.
+        let two = [("crond", "/busybox/notbusybox"), ("cron", "/sbin/cron")];
+        assert_eq!(reader(&two).unwrap().1, "/busybox/notbusybox");
+        // One whose program can't be told still counts.
+        assert!(reader(&[("cron", "")]).is_some());
     }
 
     #[test]
     fn systemctl_readings() {
-        assert!(timer_listed(
-            "Mon 2026-12-21 00:23:11 UTC 5h left - - bko-backup.timer bko-backup.service\n"
-        ));
-        assert!(!timer_listed("0 timers listed.\n"));
-        assert!(!timer_listed(""));
-        assert_eq!(next_elapse("n/a\n"), None);
-        assert_eq!(next_elapse("\n"), None);
-        assert_eq!(
-            next_elapse("Tue 2026-12-22 00:41:07 UTC\n").as_deref(),
-            Some("Tue 2026-12-22 00:41:07 UTC")
-        );
+        // autorewritten
+        let next = "Tue 2026-12-22 00:41:07 UTC";
+        let line = |timer| format!("{next} 5h left - - {timer} bko-backup.service\n");
+        assert!(timer_listed(&(line("x.timer") + &line("bko-backup.timer"))));
+        for other in ["my-bko-backup.timer", "bko-backup.timer.old", "-"] {
+            assert!(!timer_listed(&line(other)), "{other}");
+        }
+        for none in ["", "\n", "n/a\n", " 0 \n"] {
+            assert_eq!(next_elapse(none), None, "{none:?}");
+        }
+        assert_eq!(next_elapse(&format!(" {next}\n")).as_deref(), Some(next));
     }
 }

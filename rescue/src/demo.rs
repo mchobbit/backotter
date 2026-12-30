@@ -514,28 +514,34 @@ pub struct Outcome {
     pub raw: Vec<Clean>,
 }
 
-/// Overwrites PATH with zeros to its length, then unlinks it (holt-json.md,
+/// Overwrite PATH with zeros to its length, then unlink it (holt-json.md,
 /// Secrets 6).  Only a regular file (lstat) is overwritten: anything else
 /// in its place is only unlinked.
 fn wipe_file(path: &Path) {
-    use std::io::Write as _;
-    if let Ok(m) = fs::symlink_metadata(path) {
-        if m.is_file() {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
-                let zeros = [0u8; 4096];
-                let mut left = m.len();
-                while left > 0 {
-                    let n = left.min(zeros.len() as u64) as usize;
-                    if f.write_all(&zeros[..n]).is_err() {
-                        break;
-                    }
-                    left -= n as u64;
-                }
-                let _ = f.sync_data();
-            }
-        }
-    }
+    // Unlinked even when it can't be overwritten.
+    let _ = overwrite(path);
     let _ = fs::remove_file(path);
+}
+
+fn overwrite(path: &Path) -> io::Result<()> {
+    // autorewritten
+    use std::io::Write as _;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let mut f = OpenOptions::new().write(true).open(path)?;
+    let zeros = [0u8; 4096];
+    let mut left = meta.len();
+    while left > 0 {
+        let n = left.min(zeros.len() as u64) as usize;
+        if f.write_all(&zeros[..n]).is_err() {
+            break;
+        }
+        left -= n as u64;
+    }
+    // Even after an error: the zeros that were written must reach the disk.
+    f.sync_data()
 }
 
 /// The fake bko-holt running, its key file, events and stderr, all in
@@ -562,6 +568,7 @@ pub struct Run {
 /// mode 0700, never one that was there already (someone else's could be
 /// read by them).
 fn private_dir(base: &Path) -> io::Result<PathBuf> {
+    // autoreviewed: original kept
     let pid = std::process::id();
     for i in 0..100 {
         let d = base.join(format!("bko-rescue-demo-{pid}-{i}"));
@@ -586,11 +593,11 @@ fn new_file(path: &Path) -> io::Result<File> {
 impl Run {
     /// Write the key file and the password file and start `holt`.
     pub fn start(holt: &str, secret: &Secret, password: &Secret, base: &Path) -> io::Result<Run> {
-        let dir = private_dir(base)?;
-        // From here the Run owns the directory: an error drops it, and
-        // Drop removes what was made.
+        // autorewritten
+        // The Run owns the directory from the start: an error drops it,
+        // and Drop removes what was made.
         let mut run = Run {
-            dir,
+            dir: private_dir(base)?,
             key: None,
             password: None,
             events: None,
@@ -602,28 +609,27 @@ impl Run {
             started: Instant::now(),
             follow: Follow::new(),
         };
-        run.key = Some(secret.write_file(&run.dir, KEY_NAME)?);
-        run.password = Some(password.write_file(&run.dir, PASSWORD_NAME)?);
-        let ev = run.dir.join("events");
-        let out = new_file(&ev)?;
-        run.events = Some(File::open(&ev)?);
-        let err_path = run.dir.join("stderr");
-        let err = new_file(&err_path)?;
-        run.stderr = Some(err_path);
-        let mut kf = OsString::from(format!("{KEY_NAME}="));
-        if let Some(k) = &run.key {
-            kf.push(k);
-        }
+        let key = run.key.insert(secret.write_file(&run.dir, KEY_NAME)?);
+        let password = run.password.insert(password.write_file(&run.dir, PASSWORD_NAME)?);
+        let events = run.dir.join("events");
+        let stdout = new_file(&events)?;
+        run.events = Some(File::open(&events)?);
+        let stderr_path = run.dir.join("stderr");
+        let stderr = new_file(&stderr_path)?;
+        run.stderr = Some(stderr_path);
+        // NAME=FILE as bytes: the path needn't be UTF-8.
+        let mut key_arg = OsString::from(format!("{KEY_NAME}="));
+        key_arg.push(key);
         let child = Command::new(holt)
             .args(ARGS)
             .arg("--password-file")
-            .arg(run.password.as_deref().unwrap_or(Path::new("")))
+            .arg(password)
             .arg("--key-file")
-            .arg(kf)
+            .arg(key_arg)
             .env("BKO_HOLT_NO_COMMIT", "1")
             .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
+            .stdout(stdout)
+            .stderr(stderr)
             // A group of its own: a Ctrl-C on the terminal is ours.
             .process_group(0)
             .spawn()?;
@@ -641,20 +647,17 @@ impl Run {
     /// most EVENTS_PER_POLL.  True when it read to the end, or the events
     /// stopped making sense.
     fn read_events(&mut self) -> bool {
+        // autorewritten
         let ms = self.ms();
-        let Some(f) = self.events.as_mut() else { return true };
-        let buf = &mut self.buf;
+        let Some(f) = &mut self.events else { return true };
         let mut got = 0;
-        while got < EVENTS_PER_POLL {
-            if self.follow.error.is_some() {
-                return true;
-            }
+        while got < EVENTS_PER_POLL && self.follow.error.is_none() {
             // A regular file: this never blocks.
-            match f.read(buf) {
+            match f.read(&mut self.buf) {
                 Ok(0) => return true,
                 Ok(n) => {
                     got += n;
-                    self.follow.feed(&buf[..n], ms);
+                    self.follow.feed(&self.buf[..n], ms);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return true,
@@ -671,29 +674,31 @@ impl Run {
         self.remove_key();
     }
 
+    /// Wipe and remove the key file and the password file, if they are
+    /// still there.
     fn remove_key(&mut self) {
-        for k in [self.key.take(), self.password.take()].into_iter().flatten() {
-            wipe_file(&k);
+        for path in [self.key.take(), self.password.take()].into_iter().flatten() {
+            wipe_file(&path);
         }
     }
 
     /// One look: whether the fake has exited, then new events.  Events
     /// that make no sense, or a run that says it commits, stop it.
     pub fn poll(&mut self) {
-        if let Some(c) = &mut self.child {
-            match c.try_wait() {
+        // autorewritten
+        if let Some(child) = &mut self.child {
+            match child.try_wait() {
                 Ok(Some(st)) => self.exited(st),
                 Ok(None) => {}
                 Err(_) => return self.stop(),
             }
         }
-        // Read after the exit is seen, so a read to the end after it
-        // has every event.
+        // Read after the look at the child: once it has exited, a read to
+        // the end has every event.
         let at_end = self.read_events();
         if self.follow.error.is_some() || self.follow.not_dry().is_some() {
-            return self.stop();
-        }
-        if self.child.is_none() && at_end {
+            self.stop();
+        } else if self.child.is_none() && at_end {
             self.drained = true;
         }
     }
@@ -705,34 +710,30 @@ impl Run {
 
     /// Reap the fake, blocking.
     fn reap(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            match c.wait() {
-                Ok(st) => self.exited(st),
-                Err(_) => {
-                    let _ = c.kill();
-                    self.remove_key();
-                }
-            }
+        let Some(mut child) = self.child.take() else { return };
+        if let Ok(st) = child.wait() {
+            self.exited(st);
+        } else {
+            let _ = child.kill();
+            self.remove_key();
         }
     }
 
     /// Wait for the fake to exit, still reading its events, so events
     /// that make no sense stop it as they do while the gauge runs.
     pub fn wait(&mut self) {
-        loop {
-            self.poll();
-            if self.finished() {
-                return;
-            }
+        self.poll();
+        while !self.finished() {
             std::thread::sleep(std::time::Duration::from_millis(20));
+            self.poll();
         }
     }
 
     /// Stop the fake (SIGKILL) and reap it.  Events it left unread
     /// don't count then.
     pub fn stop(&mut self) {
-        if let Some(c) = &mut self.child {
-            let _ = c.kill();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
         }
         self.reap();
         self.drained = true;
@@ -740,19 +741,30 @@ impl Run {
 
     /// The last 64 KiB of the fake's stderr, a line each.
     fn stderr_lines(&self) -> Vec<Clean> {
-        let Some(p) = &self.stderr else { return Vec::new() };
-        let Ok(mut f) = File::open(p) else { return Vec::new() };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let Some(mut f) = self.stderr.as_ref().and_then(|p| File::open(p).ok()) else { return Vec::new() };
+        let len = f.metadata().map_or(0, |m| m.len());
         let _ = f.seek(SeekFrom::Start(len.saturating_sub(STDERR_MAX)));
-        let mut b = Vec::new();
-        let _ = f.take(STDERR_MAX).read_to_end(&mut b);
-        let s = String::from_utf8_lossy(&b);
-        s.lines().map(|l| Clean::line(l, cap::LOG_LINE)).collect()
+        let mut tail = Vec::new();
+        // No more than that, should something still write to it.
+        let _ = f.take(STDERR_MAX).read_to_end(&mut tail);
+        String::from_utf8_lossy(&tail).lines().map(|l| Clean::line(l, cap::LOG_LINE)).collect()
     }
 
     /// How it ended, once it has.
     pub fn outcome(&self, stopped: bool) -> Outcome {
         judge(&self.follow, self.status, self.stderr_lines(), stopped)
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.stop();
+        // Gone already, unless the fake was never started.
+        self.remove_key();
+        self.events = None;
+        let _ = fs::remove_file(self.dir.join("events"));
+        let _ = fs::remove_file(self.dir.join("stderr"));
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
@@ -897,17 +909,6 @@ fn failure_help(x: &Failure) -> String {
         "efi_vars" => format!("This computer's firmware took no boot entry{program}: the system can be installed without one."),
         "lock_held" => "Another bko-holt load is running here.".to_string(),
         _ => "Something in this stage went wrong: the log has the whole story.".to_string(),
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        self.stop();
-        self.remove_key();
-        self.events = None;
-        let _ = fs::remove_file(self.dir.join("events"));
-        let _ = fs::remove_file(self.dir.join("stderr"));
-        let _ = fs::remove_dir(&self.dir);
     }
 }
 

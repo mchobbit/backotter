@@ -80,7 +80,7 @@ pub(crate) const SYSTEMS: &[StoreSystem] = &[
             "NixOS: systemd-boot, its loader entries and every generation's kernel and initrd came back with the ESP; only the boot entry is made",
         ),
         efi_prefix_by_number: false,
-        without_a_disk: "start a NixOS installer, mount the restored system on /mnt, take the disk out of its configuration inside `nixos-enter`, and run `nixos-rebuild boot` there",
+        without_a_disk: "start a NixOS installer with a network, mount the restored root on /mnt and its /boot (and ESP) below it, take the disk out of its configuration inside `nixos-enter`, and run `nixos-rebuild boot` there (with a flake: `--flake DIR#NAME`)",
     },
     StoreSystem {
         id: "guix",
@@ -101,7 +101,7 @@ pub(crate) const SYSTEMS: &[StoreSystem] = &[
         ),
         systemd_boot: None,
         efi_prefix_by_number: true,
-        without_a_disk: "start a Guix System installer, mount the restored system on /mnt, go into it with `chroot` (its manual's \"Chrooting into an existing system\"), take the disk out of its configuration, and run `guix system reconfigure` on that there",
+        without_a_disk: "start a Guix System installer with a network, mount the restored root on /mnt and its /boot (and ESP) below it, go into it with `chroot` (its manual's \"Chrooting into an existing system\"), take the disk out of its configuration, and run `guix system reconfigure` on that there",
     },
 ];
 

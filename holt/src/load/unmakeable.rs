@@ -446,7 +446,7 @@ fn start_without(l: &Layout, n: &str) -> Option<String> {
     }
     let (name, how) = (system.name, system.without_a_disk);
     Some(format!(
-        "without that disk the restored {name} won't start by itself until its configuration is changed (with the old disk still attached it does), as its initrd mounts {} by what was built into it: {how}; editing /etc/fstab doesn't help, as {name} makes it anew",
+        "without that disk the restored {name} won't start by itself until its configuration is changed (with the old disk still attached it may), as its initrd mounts {} by what was built into it: {how}; editing /etc/fstab doesn't help, as {name} makes it anew",
         at.join(", ")
     ))
 }

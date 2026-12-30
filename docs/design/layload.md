@@ -1481,7 +1481,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   out all the same (2026-12-30), for the files are all restored and the old
   disk may be there still; the dump's warning, the plan's problem and the
   note say that without it the system won't start by itself until its
-  configuration is changed, and how (NixOS: `nixos-enter` and
+  configuration is changed (with the old disk attached it may: the store
+  there can lack the backup's generation), and how (from an installer, with
+  /boot and the ESP mounted too; NixOS: `nixos-enter` and
   `nixos-rebuild boot`; Guix: `chroot` and `guix system reconfigure`), as
   fstab, which the note else says to edit, is made anew there.  A path of
   the system on a device that the dump has on no disk may be on any of them,

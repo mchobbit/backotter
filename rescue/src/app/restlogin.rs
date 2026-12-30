@@ -84,40 +84,37 @@ impl Drop for Address {
 }
 
 impl Address {
-    /// URL (a login's: `login`) with the password PW; None when URL names
-    /// no login, or the whole is longer than bko-holt reads.
+    /// URL with the password PW in its login; None when it names no login
+    /// (`login`), or the whole is more than bko-holt reads.
     pub fn new(url: &str, pw: &Secret) -> Option<Address> {
         login(url)?;
-        let at = url.trim();
-        let (head, tail) = at.split_at(at.find("://")? + 3);
-        let (user, rest) = tail.split_at(tail.split('/').next()?.rfind('@')?);
-        let mut enc = encode(pw.expose());
-        let mut v = Vec::with_capacity(at.len() + 1 + enc.len());
-        for p in [head.as_bytes(), user.as_bytes(), b":", enc.as_slice(), rest.as_bytes()] {
-            v.extend_from_slice(p);
-        }
-        wipe(&mut enc);
-        let a = Address(v);
-        (a.0.len() < MAX).then_some(a)
+        // The first '@' ends the user's name, which can't hold one raw.
+        let (user, server) = url.trim().split_once('@')?;
+        let mut password = encode(pw.expose());
+        // `concat` takes its room once, so it leaves no copy behind.
+        let address = Address([user.as_bytes(), b":", &password, b"@", server.as_bytes()].concat());
+        wipe(&mut password);
+        (address.0.len() < MAX).then_some(address)
     }
 
     /// The address in the session's file PATH.
     pub fn read(path: &Path) -> std::io::Result<Address> {
-        use std::io::Read as _;
-        // Its room taken once: no copy of a shorter buffer left behind.
-        let mut a = Address(Vec::with_capacity(MAX + 1));
-        std::fs::File::open(path)?.take(MAX as u64).read_to_end(&mut a.0)?;
-        if std::str::from_utf8(&a.0).is_err() {
-            return Err(std::io::Error::other("not an address"));
-        }
-        Ok(a)
+        use std::io::{Error, Read as _};
+        let file = std::fs::File::open(path)?;
+        // In an `Address` from the start, so a failed read is wiped too.  Its
+        // room is taken once: one byte more than is read, so it is never full.
+        let mut address = Address(Vec::with_capacity(MAX + 1));
+        file.take(MAX as u64).read_to_end(&mut address.0)?;
+        std::str::from_utf8(&address.0).map_err(|_| Error::other("not an address"))?;
+        Ok(address)
     }
 
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
 
-    /// The variable rustic-bko reads its repository from, and its value.
+    /// The variable rustic-bko reads its repository from, and its value: the
+    /// address, less any white space after it (a line end in the file).
     pub fn vars(&self) -> (&'static str, &str) {
         ("RUSTIC_REPOSITORY", std::str::from_utf8(&self.0).unwrap_or_default().trim_end())
     }

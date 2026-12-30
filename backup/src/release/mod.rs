@@ -23,9 +23,10 @@ use crate::exit::{Exit, Stop};
 use crate::run::bundle::{closed_dir, open_closed};
 use crate::{lock, state};
 use manifest::{Entry, Manifest, Wrong};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Held while the number kept is read, compared and written.  Two at once
@@ -239,44 +240,51 @@ fn signed(manifest: &Path, keys: &keys::Keys) -> Result<(Manifest, &'static str)
     }
 }
 
-/// PATH, a file downloaded and then copied by root, is the one the release
-/// lists under its name.  What the list says it is: a caller that needs a
-/// file of one kind, platform or architecture goes by that.
+/// The entry in RELEASE of the file PATH, once PATH is found to be that
+/// released file.  PATH is root's own copy of a download, under its released
+/// name.  A caller that needs a file of one kind, platform or architecture
+/// goes by the entry, never by the name.
 ///
 /// # Errors
 ///
-/// It isn't, or it isn't root's alone: it may not be used.
+/// It isn't that file, or others could change it: it may not be used.
 pub fn check_file<'a>(release: &'a Checked, path: &Path) -> Result<&'a Entry, Stop> {
+    // autorewritten
     let bad = |text: String| failed("bad_file", text);
-    let named = |f: &&Entry| path.file_name().is_some_and(|n| n == f.name.as_str());
-    let Some(want) = release.manifest.files.iter().find(named) else {
-        return Err(bad(format!("{} isn't in this release", path.display())));
-    };
+    let want = release
+        .manifest
+        .files
+        .iter()
+        .find(|f| path.file_name() == Some(OsStr::new(&f.name)))
+        .ok_or_else(|| bad(format!("{} isn't in this release", path.display())))?;
     let (dir, name) = place(path, "bad_file")?;
     let (mut file, size) = opened(&dir, name, "bad_file")?;
-    let wrong_size = |n: u64| {
-        let says = want.size;
-        bad(format!(
-            "{name} is {n} bytes, the release says {says}: cut short, or another file"
-        ))
+    let right_size = |n: u64| {
+        if n == want.size {
+            Ok(())
+        } else {
+            Err(bad(format!(
+                "{name} is {n} bytes, the release says {}: cut short, or another file",
+                want.size
+            )))
+        }
     };
+
     // Its size first: a huge or cut file isn't read.
-    if size != want.size {
-        return Err(wrong_size(size));
-    }
+    right_size(size)?;
     let mut hash = bko_holt::bytes::Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
+    // One that grows meanwhile is given up once it is too long.
     while hash.len() <= want.size {
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hash.update(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(bad(format!("{name}: {e}"))),
         }
     }
-    if hash.len() != want.size {
-        return Err(wrong_size(hash.len()));
-    }
+    // Again, by what was read: the file may have changed since.
+    right_size(hash.len())?;
     let got = hash.hex();
     if got != want.sha256 {
         return Err(bad(format!(

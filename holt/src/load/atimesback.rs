@@ -104,7 +104,7 @@ pub enum Kind {
 
 /// The calls a record takes, by path.
 pub trait Sys {
-    /// None when nothing is at P (lstat fails); a symlink isn't followed.
+    /// What is at P, itself if it's a symlink; None when lstat fails.
     fn kind(&mut self, p: &Path) -> Option<Kind>;
     /// P's atime set to T, P itself if it's a symlink, the mtime left.
     fn set_atime(&mut self, p: &Path, t: Atime) -> io::Result<()>;
@@ -124,7 +124,8 @@ pub struct Tally {
     pub unflagged: u64,
     /// Paths no longer there.
     pub gone: u64,
-    /// Each failure, as said.
+    /// Each failure, as said.  A path has two if neither its atime nor its
+    /// flags could be put back.
     pub failed: Vec<String>,
 }
 
@@ -133,67 +134,61 @@ const EPERM: i32 = 1;
 
 /// One record (its NUL taken off) through SYS into T.
 pub fn one(rec: &[u8], sys: &mut impl Sys, t: &mut Tally) {
+    // autorewritten
     let Some((at, p)) = parse_record(rec) else {
+        let rec = show(rec);
         t.failed
-            .push(format!("not a record of find's %A@\\t%p: {}", show(rec)));
+            .push(format!("not a record of find's %A@\\t%p: {rec}"));
         return;
     };
     let Some(kind) = sys.kind(p) else {
         t.gone += 1;
         return;
     };
-    let err = match sys.set_atime(p, at) {
-        Ok(()) => {
-            t.back += 1;
-            return;
-        }
-        Err(e) => e,
+    let Err(refused) = sys.set_atime(p, at) else {
+        t.back += 1;
+        return;
     };
+    let failures = if refused.raw_os_error() == Some(EPERM) && kind == Kind::FileOrDir {
+        set_unflagged(p, at, &refused, sys)
+    } else {
+        vec![refused.to_string()]
+    };
+    if failures.is_empty() {
+        t.back += 1;
+        t.unflagged += 1;
+        return;
+    }
     let name = show(p.as_os_str().as_bytes());
-    if err.raw_os_error() != Some(EPERM) || kind != Kind::FileOrDir {
-        t.failed.push(format!("{name}: {err}"));
-        return;
-    }
-    let fl = match sys.flags(p) {
-        Ok(Some(fl)) if fl & RESTRICTING != 0 => fl,
-        // Not immutable or append-only: the EPERM stands.
-        Ok(_) => {
-            t.failed.push(format!("{name}: {err}"));
-            return;
-        }
-        Err(e) => {
-            t.failed
-                .push(format!("{name}: {err} (and its flags not read: {e})"));
-            return;
-        }
+    let named = failures.iter().map(|why| format!("{name}: {why}"));
+    t.failed.extend(named);
+}
+
+/// Sets the atime of P, a regular file or directory, to AT with its immutable
+/// and append-only flags off for the moment, if it has either: they may be why
+/// the first try was REFUSED.  Gives what failed, nothing when all went well.
+fn set_unflagged(p: &Path, at: Atime, refused: &io::Error, sys: &mut impl Sys) -> Vec<String> {
+    // autorewritten
+    let had = match sys.flags(p) {
+        Ok(Some(flags)) if flags & RESTRICTING != 0 => flags,
+        // Neither immutable nor append-only: the EPERM stands.
+        Ok(_) => return vec![refused.to_string()],
+        Err(e) => return vec![format!("{refused} (and its flags not read: {e})")],
     };
-    if let Err(e) = sys.set_flags(p, fl & !RESTRICTING) {
-        t.failed.push(format!(
-            "{name}: {err} (it is {}, and that wasn't taken off: {e})",
-            letters(fl)
-        ));
-        return;
+    let which = letters(had);
+    if let Err(e) = sys.set_flags(p, had & !RESTRICTING) {
+        return vec![format!(
+            "{refused} (it is {which}, and that wasn't taken off: {e})"
+        )];
     }
-    let set = sys.set_atime(p, at);
-    let back = sys.set_flags(p, fl);
-    match (set, back) {
-        (Ok(()), Ok(())) => {
-            t.back += 1;
-            t.unflagged += 1;
-        }
-        (set, back) => {
-            if let Err(e) = set {
-                t.failed
-                    .push(format!("{name}: {e} (with its {} taken off)", letters(fl)));
-            }
-            if let Err(e) = back {
-                t.failed.push(format!(
-                    "{name}: its flags ({}) NOT put back after its atime: {e}",
-                    letters(fl)
-                ));
-            }
-        }
-    }
+    let set = sys
+        .set_atime(p, at)
+        .map_err(|e| format!("{e} (with its {which} taken off)"));
+    // Whether or not the atime was set.
+    let flagged = sys
+        .set_flags(p, had)
+        .map_err(|e| format!("its flags ({which}) NOT put back after its atime: {e}"));
+    [set, flagged].into_iter().filter_map(Result::err).collect()
 }
 
 /// The kernel's calls: lstat, utimensat, and the inode flags' ioctls on

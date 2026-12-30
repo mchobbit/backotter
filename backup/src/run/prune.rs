@@ -241,38 +241,40 @@ fn prune_failed(e: &Failed, snaps: &[Snapshot], host: &str, left: &str) -> Stop 
 
 /// What the prunes that SAID so did on a REST server.
 fn marked(said: &[Option<PruneSaid>]) -> String {
+    // autorewritten
     let gone: u64 = said.iter().flatten().map(|s| s.due).sum();
+    // The last one counts what those before it marked, as `young`.  An idle
+    // one marked nothing, not even what it calls unused.
     let waits = match said.last() {
         Some(Some(s)) if s.idle => s.young,
         Some(Some(s)) => s.young + s.unused,
         _ => 0,
     };
-    let mut line = Vec::new();
-    if gone > 0 {
-        line.push(format!("deleted {} an earlier prune marked", human(gone)));
+    let deleted = format!("deleted {} an earlier prune marked", human(gone));
+    let waiting = format!(
+        "marked {}: `bko-backup prune` 23 hours from now deletes it",
+        human(waits)
+    );
+    match (gone > 0, waits > 0) {
+        (true, true) => format!("{deleted}; {waiting}"),
+        (true, false) => deleted,
+        (false, true) => waiting,
+        (false, false) => "nothing to free".into(),
     }
-    if waits > 0 {
-        line.push(format!(
-            "marked {}: `bko-backup prune` 23 hours from now deletes it",
-            human(waits)
-        ));
-    }
-    if line.is_empty() {
-        line.push("nothing to free".into());
-    }
-    line.join("; ")
 }
 
 /// How many more snapshots of HOST's a smaller keep policy could drop.
 fn more(snaps: &[Snapshot], host: &str, st: &State, now: i64) -> String {
-    let none = Keep {
+    // autorewritten
+    let keep = st.config.keep;
+    let smallest = Keep {
         daily: 0,
         weekly: 0,
         monthly: 0,
-        ..st.config.keep
+        ..keep
     };
-    let of = |k: &Keep| forget::select(snaps, host, None, k, now).forget.len();
-    match of(&none).saturating_sub(of(&st.config.keep)) {
+    let dropped = |keep: &Keep| forget::select(snaps, host, None, keep, now).forget.len();
+    match dropped(&smallest).saturating_sub(dropped(&keep)) {
         0 => "no smaller keep policy drops more".into(),
         n => format!(
             "a smaller `keep` in {} drops up to {n} more snapshot(s)",
@@ -283,6 +285,7 @@ fn more(snaps: &[Snapshot], host: &str, st: &State, now: i64) -> String {
 
 /// `--dry-run`: what `prune` would do now.
 fn would(o: &Opened, st: &State, host: &str, now: i64, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     let owed = owed::load(&st.dir).map_err(|e| failed("state", e))?;
     if let Some(why) = forget::prune_blocked(&o.snaps, &owed, host) {
         rep.say(why);
@@ -292,20 +295,22 @@ fn would(o: &Opened, st: &State, host: &str, now: i64, rep: &mut Report) -> Resu
         rep.say("would forget nothing");
     }
     forget::each("would forget", &o.snaps, &sel, &mut |l| rep.say(l));
+
     let said = least(o, None, &o.snaps, host, true, "nothing would be dropped")?;
-    let and = if sel.forget.is_empty() {
+    // It counts those snapshots as kept: what only they use is in no size.
+    let theirs = if sel.forget.is_empty() {
         ""
     } else {
         ", and what only the snapshots above use"
     };
-    let line = match (said, o.fs_uuid.is_some()) {
-        (None, _) => format!("would free what no snapshot uses{and}"),
-        (Some(s), true) => format!(
-            "would free about {} that no snapshot uses{and}",
+    let line = match said {
+        None => format!("would free what no snapshot uses{theirs}"),
+        Some(s) if o.fs_uuid.is_some() => format!(
+            "would free about {} that no snapshot uses{theirs}",
             human(s.unused + s.due + s.young)
         ),
-        (Some(s), false) => format!(
-            "would delete about {} that an earlier prune marked, and mark about {} that no snapshot uses{and}",
+        Some(s) => format!(
+            "would delete about {} that an earlier prune marked, and mark about {} that no snapshot uses{theirs}",
             human(s.due),
             human(s.unused)
         ),

@@ -225,177 +225,269 @@ pub(super) fn private_host(host: &str) -> bool {
     host.len() > 1 && !public && !builder(&host)
 }
 
-/// The e-mail addresses in S, as byte ranges: LOCAL@DOMAIN, the domain with
-/// a dot in it and ending as a top-level domain does; in a URL the '@' may
-/// be `%40`.  Not a public mailing list's (a kernel's build signature).
+/// The e-mail addresses in S, as byte ranges: LOCAL@DOMAIN, where the '@' may
+/// be a URL's `%40`.  Not a unit, a file, a sysupdate pattern or a ZFS
+/// snapshot, which only look like one, nor an address that names no one: a
+/// public mailing list's or a BSD project's build machine's.
 pub(super) fn mail_spans(s: &str) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for (at, _) in s.match_indices(['@', '%']) {
-        let after = match &s[at..] {
-            t if t.starts_with('@') => at + 1,
-            t if t.starts_with("%40") => at + 3,
+    // autorewritten
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (at, sign) in s.match_indices(['@', '%']) {
+        let after = match sign {
+            "@" => at + 1,
+            _ if s[at..].starts_with("%40") => at + 3,
             _ => continue,
         };
         // Not back into the address before it ("a@b.org@c.org").
-        let st = run_back(s, at, local_char).max(out.last().map_or(0, |x| x.1));
+        let previous = spans.last().map_or(0, |&(_, end)| end);
+        let start = run_back(s, at, local_char).max(previous);
         // Without a sentence's full stop.
         let domain = s[after..run_on(s, after, host_char)].trim_end_matches(['.', '-']);
-        let labels: Vec<&str> = domain.split('.').collect();
-        let last = labels.last().map(|l| l.to_lowercase()).unwrap_or_default();
-        let is_domain = labels.len() > 1
-            && labels.iter().all(|l| !l.is_empty())
-            && last.chars().count() > 1
-            && (last.starts_with("xn--") || last.chars().all(char::is_alphabetic));
-        let is_file =
-            file_name(domain) || last == "mo" && labels.len() == 2 && LOCALES.contains(&labels[0]);
-        let list = ["lists", "vger"].contains(&labels[0]) && !private_host(domain);
-        // A sysupdate pattern's @v, @u...: one letter, after a separator
-        // (kde-linux_@v.erofs.caibx).
-        let specifier = s[..at].ends_with(['_', '-', '.'])
-            && labels[0].len() == 1
-            && "vufagrtmsdlh".contains(labels[0]);
-        // A ZFS snapshot (rpool/ROOT/debian@before.upgrade): a name after a
-        // '/' in a word that doesn't start with one, as a path does
-        // (/home/alice@corp.example, a domain's home directory; tar writes
-        // home/...), and the word's end; a subvolume's (@home/...) has an
-        // '@' before it.
-        let word = run_back(s, st, |c| !apart(c));
-        let snapshot = s[..st].ends_with('/')
-            && !s[word..].starts_with('/')
-            && !s[word..].starts_with("home/")
-            && !s[word..st].contains('@')
-            && !s[after + domain.len()..].starts_with('/');
-        if st < at
-            && is_domain
-            && !(is_file || list || specifier || snapshot || builder(domain))
-            && &s[st..at] != HIDDEN
+        let end = after + domain.len();
+        let local = &s[start..at];
+        if !local.is_empty()
+            && local != HIDDEN
+            && is_mail_domain(domain)
+            && !file_name(domain)
+            && !is_locale(domain)
+            && !is_public_list(domain)
+            && !is_specifier(local, domain)
+            && !is_snapshot(&s[..start], &s[end..])
+            && !builder(domain)
         {
-            out.push((st, after + domain.len()));
+            spans.push((start, end));
         }
     }
-    out
+    spans
 }
 
-/// The IP addresses in S, as byte ranges: none that every machine has (a
-/// loopback or multicast address, 0.0.0.0, a netmask).  Four numbers can be
-/// a version too (cryptsetup 2.8.6.2): they are an address in a private
-/// range, or where something beside them says so (a port, a mask, `=`,
-/// `//`, `@`, a field of the kernel's `ip=`), or in FREE text, such as a
-/// log, where one of them is larger than a version's are.
+/// Whether DOMAIN has a dot and ends as a top-level domain does: in letters,
+/// more than one, or in one written as `xn--p1ai`.
+fn is_mail_domain(domain: &str) -> bool {
+    let Some((_, last)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    let last = last.to_lowercase();
+    domain.split('.').all(|label| !label.is_empty())
+        && last.chars().count() > 1
+        && (last.starts_with("xn--") || last.chars().all(char::is_alphabetic))
+}
+
+/// GRUB's `en@quot.mo`, but not `zelda@umac.mo`.
+fn is_locale(domain: &str) -> bool {
+    domain
+        .rsplit_once('.')
+        .is_some_and(|(name, last)| last.eq_ignore_ascii_case("mo") && LOCALES.contains(&name))
+}
+
+/// A public mailing list's, as in a kernel's build signature
+/// (`debian-kernel@lists.debian.org`), but not `zelda@lists.corp.example`.
+fn is_public_list(domain: &str) -> bool {
+    let list = ["lists.", "vger."].iter().any(|l| domain.starts_with(l));
+    list && !private_host(domain)
+}
+
+/// A sysupdate pattern's @v, @u...: one letter, after a separator
+/// (`kde-linux_@v.erofs.caibx`).
+fn is_specifier(local: &str, domain: &str) -> bool {
+    let one_letter = domain
+        .split_once('.')
+        .is_some_and(|(first, _)| first.len() == 1 && "vufagrtmsdlh".contains(first));
+    one_letter && local.ends_with(['_', '-', '.'])
+}
+
+/// Whether what stands between HEAD and TAIL is a ZFS snapshot
+/// (`rpool/ROOT/debian@before.upgrade`): a name after a '/', at the end of
+/// its word.
+fn is_snapshot(head: &str, tail: &str) -> bool {
+    let folder = &head[run_back(head, head.len(), |c| !apart(c))..];
+    // A path may hold an address, a domain's home directory
+    // (/home/alice@corp.example; tar writes home/...).
+    let path = folder.starts_with('/') || folder.starts_with("home/");
+    // So may a subvolume's name (@home/...).
+    let subvolume = folder.contains('@');
+    folder.ends_with('/') && !path && !subvolume && !tail.starts_with('/')
+}
+
+/// The IP addresses in S, as byte ranges, IPv4's first: none that every
+/// machine has (a loopback or multicast address, 0.0.0.0, a netmask).  Four
+/// numbers can be a version too (cryptsetup 2.8.6.2): they are an address in
+/// a private range, or where something beside them says so
+/// (`is_said_address`), or in FREE text, such as a log, where one of them is
+/// larger than a version's are.
 pub(super) fn ip_spans(s: &str, free: bool) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let glued = |c: char| c.is_alphanumeric() || "_+~-".contains(c);
-    let digits = |t: &str| t.bytes().take_while(u8::is_ascii_digit).count();
-    let num = |c: char| c.is_ascii_digit() || c == '.';
-    let v4 = |t: &str| t.trim_end_matches('.').parse::<Ipv4Addr>().is_ok();
-    let mut i = 0;
-    while let Some(d) = s[i..].find(num) {
-        let st = i + d;
-        i = run_on(s, st, num);
+    let mut spans = ipv4_spans(s, free);
+    spans.extend(ipv6_spans(s));
+    spans
+}
+
+/// The runs of OK characters in S, as byte ranges.
+fn runs(s: &str, ok: impl Fn(char) -> bool + Copy) -> impl Iterator<Item = (usize, usize)> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + s[from..].find(ok)?;
+        from = run_on(s, start, ok);
+        Some((start, from))
+    })
+}
+
+/// The characters of an IPv4 address.
+fn ipv4_char(c: char) -> bool {
+    c.is_ascii_digit() || c == '.'
+}
+
+/// `ip_spans`, IPv4's.
+fn ipv4_spans(s: &str, free: bool) -> Vec<(usize, usize)> {
+    // autorewritten
+    let mut spans = Vec::new();
+    for (start, end) in runs(s, ipv4_char) {
         // Without a sentence's full stop.
-        let ip = s[st..i].trim_end_matches('.');
-        let (head, tail) = (&s[..st], &s[st + ip.len()..]);
-        let Ok(a) = ip.parse::<Ipv4Addr>() else {
+        let numbers = s[start..end].trim_end_matches('.');
+        let Ok(ip) = numbers.parse::<Ipv4Addr>() else {
             continue;
         };
-        let o = a.octets();
-        if o[0] == 0 || o[0] == 255 || a.is_loopback() || a.is_multicast() {
-            continue;
-        }
-        // udev's /dev/disk/by-path/ip-ADDRESS:3260-iscsi-..., and a range's
-        // two ends (192.168.1.5-192.168.1.9).
-        let by_path = head
-            .strip_suffix("ip-")
-            .is_some_and(|h| !h.ends_with(char::is_alphanumeric));
-        let from = head
-            .strip_suffix('-')
-            .is_some_and(|h| v4(&h[run_back(h, h.len(), num)..]));
-        let to = tail
-            .strip_prefix('-')
-            .is_some_and(|t| v4(&t[..run_on(t, 0, num)]));
-        // mount.cifs prints no space there.
-        let to = to || tail.starts_with(UNABLE);
-        if !by_path && !from && head.ends_with(glued) || !to && tail.starts_with(glued) {
-            continue;
-        }
-        let word = run_back(s, st, |c| !c.is_whitespace() && !"\"'".contains(c));
-        let says = by_path
-            || head.ends_with(['=', '@', '['])
-            || head.ends_with("//")
-            || head.ends_with(':') && s[word..st].contains('=')
-            || tail
-                .strip_prefix(':')
-                .is_some_and(|t| t.starts_with('/') || digits(t) > 0)
-            || tail
-                .strip_prefix('/')
-                .is_some_and(|t| (1..=2).contains(&digits(t)) && !head.ends_with('/'));
-        // 100.64.0.0/10: a provider's own.
-        let private = a.is_private() || a.is_link_local() || o[0] == 100 && o[1] & 0xc0 == 64;
-        if says || private || free && o.iter().any(|&n| n > 31) {
-            out.push((st, st + ip.len()));
+        let end = start + numbers.len();
+        let (head, tail) = (&s[..start], &s[end..]);
+        let no_version = || free && ip.octets().iter().any(|&n| n > 31);
+        if !is_common(ip)
+            && stands_alone(head, tail)
+            && (is_private(ip) || no_version() || is_said_address(head, tail))
+        {
+            spans.push((start, end));
         }
     }
-    // IPv6: hex digits and colons, a digit among them ("add::dec" is none).
-    let six = |c: char| c.is_ascii_hexdigit() || c == ':';
+    spans
+}
+
+/// Whether every machine has IP (loopback, multicast, 0.x), or it is a netmask.
+fn is_common(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets()[0], 0 | 255) || ip.is_loopback() || ip.is_multicast()
+}
+
+/// Whether IP is in a private range, 100.64.0.0/10 (a provider's own) among
+/// them.
+fn is_private(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || a == 100 && b & 0xc0 == 64
+}
+
+/// Whether the four numbers between HEAD and TAIL are a word of their own,
+/// not a part of one (`v10.0.2.6`, `unzip-6.0.0.1`, `10.0.2.6-1`).
+fn stands_alone(head: &str, tail: &str) -> bool {
+    // autorewritten
+    let glued = |c: char| c.is_alphanumeric() || "_+~-".contains(c);
+    // A range's two ends (192.168.1.5-192.168.1.9).
+    let is_ipv4 = |t: &str| t.trim_end_matches('.').parse::<Ipv4Addr>().is_ok();
+    let ends_range = head
+        .strip_suffix('-')
+        .is_some_and(|h| is_ipv4(&h[run_back(h, h.len(), ipv4_char)..]));
+    let starts_range = tail
+        .strip_prefix('-')
+        .is_some_and(|t| is_ipv4(&t[..run_on(t, 0, ipv4_char)]));
+    let starts = !head.ends_with(glued) || ends_range || is_after_by_path(head);
+    // mount.cifs prints no space there.
+    let ends = !tail.starts_with(glued) || starts_range || tail.starts_with(UNABLE);
+    starts && ends
+}
+
+/// Whether HEAD ends as udev's /dev/disk/by-path/ip-ADDRESS:3260-iscsi-...
+/// does before the address.
+fn is_after_by_path(head: &str) -> bool {
+    head.strip_suffix("ip-")
+        .is_some_and(|h| !h.ends_with(char::is_alphanumeric))
+}
+
+/// Whether something beside the four numbers between HEAD and TAIL says that
+/// they are an address, not a version.
+fn is_said_address(head: &str, tail: &str) -> bool {
+    // autorewritten
+    let ends_word = |c: char| c.is_whitespace() || "\"'".contains(c);
+    // addr=203.0.113.5, rw=@203.0.113.0, zelda@[203.0.113.5], //203.0.113.5
+    let before = head.ends_with(['=', '@', '[']) || head.ends_with("//") || is_after_by_path(head);
+    // ip=203.0.113.10::203.0.113.1:255.255.255.192:..., a field of the same
+    // word; not `1:2.8.6.2`, a package's epoch.
+    let word = || &head[run_back(head, head.len(), |c| !ends_word(c))..];
+    let is_field = || head.ends_with(':') && word().contains('=');
+    // 203.0.113.5:/export, 203.0.113.5:6789
+    let path_or_port = tail
+        .strip_prefix(':')
+        .is_some_and(|t| t.starts_with(|c: char| c == '/' || c.is_ascii_digit()));
+    // 203.0.113.0/24, not a folder's /usr/lib/1.2.3.4/64.
+    let mask = tail.strip_prefix('/').is_some_and(|t| {
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=2).contains(&digits) && !head.ends_with('/')
+    });
+    before || path_or_port || mask || is_field()
+}
+
+/// `ip_spans`, IPv6's: hex digits and colons, a digit among them (`add::dec`
+/// is none).
+fn ipv6_spans(s: &str) -> Vec<(usize, usize)> {
+    // autorewritten
+    // No '-': a range's ("2001:db8::5-2001:db8::9").
     let glued = |c: char| c.is_alphanumeric() || "_+~".contains(c);
-    let mut i = 0;
-    while let Some(d) = s[i..].find(six) {
-        let mut st = i + d;
-        i = run_on(s, st, six);
+    let mut spans = Vec::new();
+    for (mut start, end) in runs(s, |c| c.is_ascii_hexdigit() || c == ':') {
         // What belongs to the word before it ("via:fe80::1").
-        if s[..st].ends_with(glued) {
-            st += s[st..i].find(':').unwrap_or(i - st);
+        if s[..start].ends_with(glued) {
+            start = run_on(s, start, |c| c.is_ascii_hexdigit());
         }
         // One colon at either end is the text's ("addr:fe80::1: refused").
-        let mut ip = &s[st..i];
-        if ip.starts_with(':') && !ip.starts_with("::") {
-            st += 1;
-            ip = &ip[1..];
+        let run = &s[start..end];
+        let run = run
+            .strip_prefix(':')
+            .filter(|r| !r.starts_with(':'))
+            .unwrap_or(run);
+        let start = end - run.len();
+        let run = run
+            .strip_suffix(':')
+            .filter(|r| !r.ends_with(':'))
+            .unwrap_or(run);
+        let end = start + run.len();
+        if run.len() < 4 || !run.contains(|c: char| c.is_ascii_digit()) {
+            continue;
         }
-        if ip.ends_with(':') && !ip.ends_with("::") {
-            ip = &ip[..ip.len() - 1];
-        }
-        let Ok(a) = ip.parse::<Ipv6Addr>() else {
+        let Ok(ip) = run.parse::<Ipv6Addr>() else {
             continue;
         };
-        let (head, tail) = (&s[..st], &s[st + ip.len()..]);
+        let (head, tail) = (&s[..start], &s[end..]);
         // A sentence's full stop may follow it, not the rest of a name.
-        let more = tail.starts_with(glued)
+        let goes_on = tail.starts_with(glued)
             || tail
                 .strip_prefix('.')
                 .is_some_and(|t| t.starts_with(char::is_alphanumeric));
         // passwd's `1000:1000::/home/amy`; 2001:db8::/32 is a prefix.
-        let ids = ip.ends_with("::")
+        let ids = run.ends_with("::")
             && tail
                 .strip_prefix('/')
                 .is_some_and(|t| !t.starts_with(|c: char| c.is_ascii_digit()));
-        if ip.len() >= 4
-            && ip.contains(|c: char| c.is_ascii_digit())
-            && !(a.is_loopback() || a.is_unspecified() || a.is_multicast())
-            && !head.ends_with(glued)
-            && !head.ends_with('.')
-            && !(more || ids)
-        {
-            out.push((st, st + ip.len()));
+        let common = ip.is_loopback() || ip.is_unspecified() || ip.is_multicast();
+        let in_word = head.ends_with(glued) || head.ends_with('.');
+        if !common && !in_word && !goes_on && !ids {
+            spans.push((start, end));
         }
     }
-    out
+    spans
 }
 
 /// The iSCSI names in S, as byte ranges (`iqn.2003-01.org.example.nas:sn.1`):
 /// they hold a server's name, a domain or a serial number.
 pub(super) fn iqn_spans(s: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for (i, pre) in s.match_indices("iqn.") {
-        let word = !s[..i].ends_with(char::is_alphanumeric);
-        if word && s[i + pre.len()..].starts_with(|c: char| c.is_ascii_digit()) {
-            let end = run_on(s, i, |c| !c.is_whitespace() && !"\"',\\/()".contains(c));
+    // autorewritten
+    let ends_name = |c: char| c.is_whitespace() || "\"',\\/()".contains(c);
+    let mut spans = Vec::new();
+    for (start, iqn) in s.match_indices("iqn.") {
+        let starts_word = !s[..start].ends_with(char::is_alphanumeric);
+        // 2003-01: when the domain was the maker's.
+        let has_date = s[start + iqn.len()..].starts_with(|c: char| c.is_ascii_digit());
+        if starts_word && has_date {
+            let name = &s[start..run_on(s, start, |c| !ends_name(c))];
             // udev's link: ...-iscsi-IQN-lun-0-part1.
-            let name = s[i..end].split("-lun-").next().unwrap_or("");
-            out.push((i, i + name.trim_end_matches(['.', ':']).len()));
+            let name = name.split_once("-lun-").map_or(name, |(iqn, _)| iqn);
+            spans.push((start, start + name.trim_end_matches(['.', ':']).len()));
         }
     }
-    out
+    spans
 }
 
 /// A login name and a server, as one place names them.

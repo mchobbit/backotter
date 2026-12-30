@@ -1,5 +1,6 @@
-//! bko-rescue's command line: the restore screens (`app/`, RT11; RT12's
-//! Disks onwards to come), and the hidden options for tests and checks.
+//! bko-rescue's command line: the restore on this terminal's screens (`app/`)
+//! or over a pipe for bko-rescue-gui (`pipe/`), and the hidden options for
+//! tests and checks.
 
 use bko_rescue::app;
 use bko_rescue::demo;
@@ -29,8 +30,10 @@ usage: bko-rescue [--plain] [--lines utf8|dec|ascii] [--colour on|off]
                    bko-rescue-gui (docs/design/ui.md)
 ";
 
+/// What the program is to do.
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
+    /// The restore: no mode option was given.
     App,
     Abi,
     CheckTty,
@@ -43,6 +46,7 @@ enum Mode {
     SavePending,
 }
 
+/// The command line, understood.
 #[derive(Debug, PartialEq, Eq)]
 struct Opts {
     mode: Mode,
@@ -57,11 +61,11 @@ struct Opts {
     pipe: bool,
 }
 
-/// The options that take no value: `--plain=no` is an error, not plain.
-const NO_VALUE: &[&str] =
-    &["--plain", "--dry-run", "--abi", "--check-tty", "--profile", "--demo", "--version", "--help", "--save-pending"];
-
+/// The options in `args`, or what is wrong with them: the first bad one,
+/// and only then what doesn't go together.  An option given twice counts as
+/// given last, but there can be only one mode.
 fn parse(args: &[String]) -> Result<Opts, String> {
+    // autorewritten
     let mut o = Opts {
         mode: Mode::App,
         plain: false,
@@ -72,72 +76,67 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         dry_run: false,
         pipe: false,
     };
-    let mut modes = 0;
-    let mut it = args.iter().peekable();
-    while let Some(a) = it.next() {
-        let (name, inline) = match a.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
-            _ => (a.as_str(), None),
+    // Every mode option given, repeats too: more than one is an error.
+    let mut modes = Vec::new();
+    let mut rest = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = rest.next() {
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            _ => (arg, None),
         };
-        let mut value = |what: &str| -> Result<String, String> {
-            match inline.clone() {
-                Some(v) => Ok(v),
-                None => it.next().cloned().ok_or_else(|| format!("{name} needs {what}")),
-            }
-        };
-        if inline.is_some() && NO_VALUE.contains(&name) {
-            return Err(format!("{name} takes no value"));
-        }
-        let mut mode = |m: Mode, o: &mut Opts| {
-            o.mode = m;
-            modes += 1;
-        };
+        // What follows the `=`, else the next argument, whatever it looks like.
+        let mut value = |what: &str| inline.or_else(|| rest.next()).ok_or_else(|| format!("{name} needs {what}"));
         match name {
-            "--plain" => o.plain = true,
-            "--dry-run" => o.dry_run = true,
             "--lines" => {
                 let v = value("utf8, dec or ascii")?;
-                o.lines = Some(Lines::parse(&v).ok_or_else(|| format!("--lines {v}: utf8, dec or ascii"))?);
+                o.lines = Some(Lines::parse(v).ok_or_else(|| format!("--lines {v}: utf8, dec or ascii"))?);
             }
             "--colour" | "--color" => {
                 let v = value("on or off")?;
-                o.colour = Some(profile::parse_colour(&v).ok_or_else(|| format!("--colour {v}: on or off"))?);
+                o.colour = Some(profile::parse_colour(v).ok_or_else(|| format!("--colour {v}: on or off"))?);
             }
-            "--holt" => o.holt = Some(value("a path")?),
-            "--rustic" => o.rustic = value("a path")?,
+            "--holt" => o.holt = Some(value("a path")?.to_string()),
+            "--rustic" => o.rustic = value("a path")?.to_string(),
             "--ui" => {
-                let v = value("tui or pipe")?;
-                o.pipe = match v.as_str() {
+                o.pipe = match value("tui or pipe")? {
                     "tui" => false,
                     "pipe" => true,
-                    _ => return Err(format!("--ui {v}: tui or pipe")),
-                };
+                    v => return Err(format!("--ui {v}: tui or pipe")),
+                }
             }
-            "--abi" => mode(Mode::Abi, &mut o),
-            "--check-tty" => mode(Mode::CheckTty, &mut o),
-            "--profile" => mode(Mode::Profile, &mut o),
-            "--demo" => mode(Mode::Demo, &mut o),
-            "--version" => mode(Mode::Version, &mut o),
-            "--help" | "-h" => mode(Mode::Help, &mut o),
-            "--save-pending" => mode(Mode::SavePending, &mut o),
             "--spike" => {
-                let word = |w: &str| match w {
-                    "panic" => Some(spike::End::Panic),
-                    "linger" => Some(spike::End::Linger),
-                    _ => None,
+                let end = match inline {
+                    Some(v) => spike_end(v).ok_or_else(|| format!("--spike={v}: only 'panic' or 'linger'"))?,
+                    // Its word may be left out, so another argument is left alone.
+                    None => rest.next_if_map(|next| spike_end(next).ok_or(next)).unwrap_or(spike::End::Quit),
                 };
-                let end = match inline.as_deref() {
-                    Some(v) => word(v).ok_or_else(|| format!("--spike={v}: only 'panic' or 'linger'"))?,
-                    None => it.next_if(|n| word(n).is_some()).and_then(|n| word(n)).unwrap_or(spike::End::Quit),
-                };
-                mode(Mode::Spike(end), &mut o);
+                modes.push(Mode::Spike(end));
             }
-            _ => return Err(format!("unknown option {a}")),
+            // The options that take no value.
+            _ => {
+                match name {
+                    "--plain" => o.plain = true,
+                    "--dry-run" => o.dry_run = true,
+                    "--abi" => modes.push(Mode::Abi),
+                    "--check-tty" => modes.push(Mode::CheckTty),
+                    "--profile" => modes.push(Mode::Profile),
+                    "--demo" => modes.push(Mode::Demo),
+                    "--version" => modes.push(Mode::Version),
+                    "--help" | "-h" => modes.push(Mode::Help),
+                    "--save-pending" => modes.push(Mode::SavePending),
+                    _ => return Err(format!("unknown option {arg}")),
+                }
+                // `--plain=no` is an error, not plain: `o` is dropped.
+                if inline.is_some() {
+                    return Err(format!("{name} takes no value"));
+                }
+            }
         }
     }
-    if modes > 1 {
+    if modes.len() > 1 {
         return Err("give one of --abi, --check-tty, --profile, --spike, --demo".to_string());
     }
+    o.mode = modes.pop().unwrap_or(Mode::App);
     if o.pipe {
         if o.plain || o.lines.is_some() || o.colour.is_some() || o.mode != Mode::App {
             return Err("--ui=pipe takes only --holt, --rustic and --dry-run".to_string());
@@ -149,6 +148,15 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
     }
     Ok(o)
+}
+
+/// The end that `--spike`'s word asks for.
+fn spike_end(word: &str) -> Option<spike::End> {
+    match word {
+        "panic" => Some(spike::End::Panic),
+        "linger" => Some(spike::End::Linger),
+        _ => None,
+    }
 }
 
 /// The arguments as text; std::env::args() would panic on one that isn't.

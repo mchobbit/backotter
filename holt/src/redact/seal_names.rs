@@ -128,257 +128,297 @@ impl Sealer {
 }
 
 impl Sealer {
-    /// A name: hostname, label, user or serial.  As a word where it's long
-    /// enough to be safe and isn't a word the dump uses for itself; else
-    /// only as a whole value and in the places such names go (LABEL=,
-    /// by-label/, /home/).
+    /// A name: hostname, label, login name, serial or address; its pseudonym
+    /// is TAG and a number (`numbered_like`).  Where it is safe as a word
+    /// (`is_safe_word`) it is replaced as one, everywhere, and in the forms
+    /// other programs give it; else only as a whole value and in the places
+    /// such names go (LABEL=, by-label/, /home/).
     pub(super) fn name(&mut self, kind: Kind, orig: &str, tag: &'static str) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.kind == kind && e.original == orig)
-        {
+        // autorewritten
+        let is_known = |e: &Entry| e.kind == kind && e.original == orig;
+        if self.r.entries.iter().any(is_known) {
             return;
         }
         if kind == Kind::Serial && orig.trim().len() < 4 {
             self.kept(kind, orig, "too short to identify anything");
             return;
         }
-        let upper = !orig.bytes().any(|c| c.is_ascii_lowercase())
-            && orig.bytes().any(|c| c.is_ascii_uppercase());
-        let dash = orig.contains('-');
-        // A label with a double quote or a backslash keeps a double quote
-        // in its pseudonym: as a GPT name, load sets it after the sfdisk
-        // script, which can't hold it (OG4 H-1), and the redacted dump's
-        // plan must be the original's (bugreport::check_plan).
-        let quote = kind == Kind::Label && orig.contains(['"', '\\']);
-        // So does a label's text that isn't ASCII, or was read with U+FFFD
-        // for bytes that aren't UTF-8: load refuses such a FAT label, and
-        // such a label that fstab names (load/misread.rs), so the redacted
-        // dump's plan must have one too.
-        let odd = match kind {
-            Kind::Label if orig.contains('\u{fffd}') => Some('\u{fffd}'),
-            Kind::Label if !orig.is_ascii() => Some('\u{e9}'),
-            _ => None,
-        };
-        let p = self.next(tag, |n| {
-            let base = if dash {
-                format!("{tag}-{n}")
-            } else {
-                format!("{tag}{n}")
-            };
-            let base = if upper {
-                base.to_ascii_uppercase()
-            } else {
-                base
-            };
-            let base = match odd {
-                Some(c) => format!("{base}{c}"),
-                None => base,
-            };
-            vec![if quote { format!("{base}\"") } else { base }]
-        });
-        let pseudo = p[0].clone();
-        self.entry(kind, orig, &pseudo);
-        let min = if kind == Kind::Hostname { 3 } else { 4 };
-        let wordy = orig.len() >= min
-            && !self.c.vocab.contains(orig)
-            && !self.c.os_words.contains(&orig.to_ascii_lowercase());
-        if wordy {
-            self.sub(orig, &pseudo, Edge::Word);
-            self.name_bin(orig, &pseudo);
+        let pseudo = &self.next(tag, |n| vec![numbered_like(kind, orig, tag, n)])[0];
+        self.entry(kind, orig, pseudo);
+
+        let word = self.is_safe_word(kind, orig);
+        if word {
+            self.sub(orig, pseudo, Edge::Word);
+            self.name_bin(orig, pseudo);
+            if kind == Kind::Serial {
+                self.serial_forms(orig, pseudo);
+            }
+            if orig.contains('-') {
+                // device-mapper doubles a name's dashes: vg-data is vg--data.
+                // In a blob: a kernel command line's /dev/mapper/ path in a
+                // load option.
+                let (from, to) = (orig.replace('-', "--"), pseudo.replace('-', "--"));
+                self.name_bin(&from, &to);
+                self.sub(from, to, Edge::Word);
+            }
         } else {
-            self.whole(kind, orig, &pseudo);
-        }
-        if kind == Kind::Serial && wordy {
-            let trimmed = orig.trim();
-            self.sub(trimmed, &pseudo, Edge::Word);
-            self.sub(trimmed, &pseudo, Edge::Left);
-            let collapsed = trimmed
-                .split(' ')
-                .filter(|w| !w.is_empty())
-                .collect::<Vec<_>>();
-            // In a blob as a firmware writes it: trimmed, its runs of
-            // spaces as one (EDK2's BmEliminateExtraSpaces, in the
-            // description of a disk's own boot entry), and as udev's
-            // by-id link has it (a kernel command line in optional data).
-            for f in [
-                trimmed.to_string(),
-                collapsed.join(" "),
-                collapsed.join("_"),
-                trimmed.replace(' ', "_"),
-            ] {
-                if f != orig {
-                    self.name_bin(&f, &pseudo);
-                }
-            }
-            if orig.contains(' ') {
-                // In text as udev's by-id link has it: each run of spaces
-                // as one _ (udev_replace_whitespace), and each space as
-                // one; and with each run as one space, as a firmware's
-                // boot entry has it (the dump's `description` of the
-                // entry, beside its UTF-16 in the load option).  As its
-                // stand-in in a blob (`name_bin` above), not the
-                // pseudonym: that maps back to the serial with its
-                // spaces, so the redacted dump wouldn't map back to the
-                // form (`bugreport::check_plan`).
-                let mut text_forms = vec![collapsed.join("_"), trimmed.replace(' ', "_")];
-                if collapsed.join(" ") != trimmed {
-                    text_forms.push(collapsed.join(" "));
-                }
-                for f in text_forms {
-                    let t = self
-                        .r
-                        .bin_text
-                        .iter()
-                        .find(|(x, _)| *x == f)
-                        .map_or_else(|| pseudo.replace(' ', "_"), |(_, t)| t.clone());
-                    self.sub(f, t, Edge::Word);
-                }
-            }
-        }
-        if dash && wordy {
-            // device-mapper doubles a name's dashes: vg-name--x becomes vg--name--x.
-            self.sub(
-                orig.replace('-', "--"),
-                pseudo.replace('-', "--"),
-                Edge::Word,
-            );
-            // A kernel command line's /dev/mapper/ path in a load option.
-            self.name_bin(&orig.replace('-', "--"), &pseudo.replace('-', "--"));
+            self.whole(kind, orig, pseudo);
         }
         match kind {
             Kind::Label => {
-                // A /dev/disk/by-label or by-partlabel link's name: udev's
-                // encoding first (where unredact takes a link back to), then
-                // the space, slash and backslash alone, as before.
-                let esc = |s: &str| {
-                    s.replace('\\', "\\x5c")
-                        .replace(' ', "\\x20")
-                        .replace('/', "\\x2f")
-                };
-                for pre in [
-                    "LABEL=",
-                    "PARTLABEL=",
-                    "by-label/",
-                    "by-partlabel/",
-                    "label=",
-                    "partlabel=",
-                ] {
-                    let forms = if pre.starts_with("by-") {
-                        vec![
-                            (udev_encode(orig), udev_encode(&pseudo)),
-                            (esc(orig), esc(&pseudo)),
-                        ]
-                    } else {
-                        vec![(orig.to_string(), pseudo.clone())]
-                    };
-                    for (f, t) in forms {
-                        self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
-                        self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
-                        // In a blob (root=LABEL= in a load option's
-                        // optional data): a wordy name's own forms have
-                        // it there (`name_bin`, and the udev form below),
-                        // a short one has it only here.
-                        if !wordy {
-                            self.name_bin_after(pre, &f, &t, Some(Edge::Word));
-                            self.name_bin_after(&format!("{pre}\""), &f, &t, Some(Edge::Right));
-                        }
-                    }
+                self.label_places(orig, pseudo, word);
+                if word {
+                    self.label_encodings(orig, pseudo);
                 }
-                if wordy && udev_encode(orig) != orig {
-                    self.name_bin(&udev_encode(orig), &udev_encode(&pseudo));
-                }
-                // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
-                // it, as GEOM mangles it (my%20disk): fstab's specs and
-                // geli's names hold that form, which isn't the name.  Also
-                // where only the pseudonym's node isn't the plain name
-                // (`Quuxly\data` is gpt/Quuxly\data, its pseudonym
-                // `label2"` gpt/label2%22).  `run` adds them once every
-                // label is known (`Sealer::nodes`).
-                let gpt = crate::other::freebsd::gpt_node;
-                let geom = crate::other::freebsd::glabel_node;
-                for pre in ["gpt/", "label/", "ufs/"] {
-                    let node = |n: &str| {
-                        if pre == "gpt/" {
-                            gpt(n)
-                        } else {
-                            geom(pre, n.as_bytes())
-                        }
-                    };
-                    if let (Some(f), Some(t)) = (node(orig), node(&pseudo)) {
-                        if f != format!("{pre}{orig}") || t != format!("{pre}{pseudo}") {
-                            // A GELI metadata backup's name of a gpt/
-                            // node (geli init -B's gpt_NODE.eli), as load's
-                            // boot stage names it.
-                            if pre == "gpt/" {
-                                self.nodes.push((
-                                    f.replace('/', "_"),
-                                    t.replace('/', "_"),
-                                    orig.to_string(),
-                                ));
-                            }
-                            self.nodes.push((f, t, orig.to_string()));
-                        }
-                    }
-                }
-                // Report-bug's free text names a label in other forms too:
-                // in a JSON string, shell-quoted (a plan's or a log's
-                // command), as fstab and mountinfo escape it, as udev
-                // encodes it.  Only where the form is another string.
-                // Each becomes the pseudonym in the same form (the
-                // pseudonym itself, unless it has a double quote).
-                if wordy {
-                    let json = |s: &str| {
-                        let mut j = String::new();
-                        crate::json::escape(s, &mut j);
-                        j[1..j.len() - 1].to_string()
-                    };
-                    let forms: [fn(&str) -> String; 3] =
-                        [crate::load::shell_quote, octal_escape, udev_encode];
-                    let pairs: Vec<(String, String)> = std::iter::once((json(orig), json(&pseudo)))
-                        .chain(forms.iter().map(|f| (f(orig), f(&pseudo))))
-                        .collect();
-                    for (f, t) in pairs {
-                        if f != orig {
-                            self.text_form(f, t, Edge::Word);
-                        }
-                    }
-                }
+                self.geom_nodes(orig, pseudo);
             }
-            Kind::User => {
-                // Edge::Right: a home directory inside another path too (a
-                // ZFS dataset rpool/home/USER or zroot/home/USER, FreeBSD's
-                // /usr/home/USER), where a name too short to be wordy has
-                // no other sub (RustAudit1 H5-02).
-                self.sub(
-                    format!("/home/{orig}"),
-                    format!("/home/{pseudo}"),
-                    Edge::Right,
-                );
-                // The same in a btrfs subvolume's path and in udisks' mount
-                // points.
-                for pre in ["@home/", "/media/"] {
-                    self.sub(
-                        format!("{pre}{orig}"),
-                        format!("{pre}{pseudo}"),
-                        Edge::Right,
-                    );
-                }
-                if !wordy {
-                    self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
-                }
-                self.sub(
-                    format!("USERDATA/{orig}_"),
-                    format!("USERDATA/{pseudo}_"),
-                    Edge::Any,
-                );
-            }
+            Kind::User => self.user_places(orig, pseudo, word),
             _ => {}
         }
     }
 
+    /// Whether ORIG can be replaced wherever it is a word: long enough, and
+    /// no word the dump uses for itself (its keys, its system's name).
+    fn is_safe_word(&self, kind: Kind, orig: &str) -> bool {
+        let shortest = if kind == Kind::Hostname { 3 } else { 4 };
+        orig.len() >= shortest
+            && !self.c.vocab.contains(orig)
+            && !self.c.os_words.contains(&orig.to_ascii_lowercase())
+    }
+
+    /// The other forms of a serial that is replaced as a word: trimmed, and
+    /// with its spaces as firmware and udev write them.
+    fn serial_forms(&mut self, orig: &str, pseudo: &str) {
+        // autorewritten
+        let trimmed = orig.trim();
+        self.sub(trimmed, pseudo, Edge::Word);
+        // FreeBSD's DISK-SERIALp2.
+        self.sub(trimmed, pseudo, Edge::Left);
+
+        let words: Vec<&str> = trimmed.split(' ').filter(|w| !w.is_empty()).collect();
+        // A firmware's boot entry: runs of spaces as one (EDK2's
+        // BmEliminateExtraSpaces, in the description of a disk's own entry).
+        let firmware = words.join(" ");
+        // udev's by-id link: each run of spaces as one _
+        // (udev_replace_whitespace), and each space as one.
+        let link = words.join("_");
+        let link_each = trimmed.replace(' ', "_");
+
+        // In a blob: the description itself, and the link on a kernel command
+        // line in a load option's optional data.
+        for form in [trimmed, &firmware, &link, &link_each] {
+            if form != orig {
+                self.name_bin(form, pseudo);
+            }
+        }
+        if !orig.contains(' ') {
+            return;
+        }
+        // In text: links, and the dump's `description` of a boot entry, beside
+        // its UTF-16 in the load option.  As the form's stand-in in a blob, not
+        // the pseudonym: that maps back to the serial with its spaces, so the
+        // redacted dump wouldn't map back to the form
+        // (`bugreport::check_plan`).
+        let mut in_text = vec![link, link_each];
+        if firmware != trimmed {
+            in_text.push(firmware);
+        }
+        for form in in_text {
+            let mut standins = self.r.bin_text.iter();
+            let to = standins
+                .find(|(from, _)| *from == form)
+                .map_or(pseudo, |(_, to)| to)
+                .to_string();
+            self.sub(form, to, Edge::Word);
+        }
+    }
+
+    /// A label where something before it says it is one: in a spec, bare or in
+    /// double quotes, and as a /dev/disk/by-label or by-partlabel link's name.
+    fn label_places(&mut self, orig: &str, pseudo: &str, word: bool) {
+        // autorewritten
+        let places = [
+            "LABEL=",
+            "PARTLABEL=",
+            "by-label/",
+            "by-partlabel/",
+            "label=",
+            "partlabel=",
+        ];
+        for before in places {
+            // A link's name in udev's encoding first (where unredact takes a
+            // link back to), then with only its space, slash and backslash
+            // escaped.
+            let written: &[fn(&str) -> String] = if before.starts_with("by-") {
+                &[udev_encode, link_escape]
+            } else {
+                &[str::to_string]
+            };
+            let quoted = format!("{before}\"");
+            for write in written {
+                let (from, to) = (&write(orig), &write(pseudo));
+                self.sub_between(before, [from, to], "", Edge::Word);
+                self.sub_between(&quoted, [from, to], "\"", Edge::Any);
+                // In a blob (root=LABEL= in a load option's optional data) a
+                // word is replaced wherever it is (`name`,
+                // `label_encodings`), any other label only here.
+                if !word {
+                    self.name_bin_after(before, from, to, Some(Edge::Word));
+                    self.name_bin_after(&quoted, from, to, Some(Edge::Right));
+                }
+            }
+        }
+    }
+
+    /// A label that is replaced as a word, in the other forms report-bug's
+    /// free text has it in: in a JSON string, shell-quoted (a plan's or a
+    /// log's command), as fstab and mountinfo escape it, as udev encodes it
+    /// (in a blob too).  Only where the form is another string.  Each becomes
+    /// the pseudonym in the same form (the pseudonym itself, unless it has a
+    /// double quote or isn't ASCII).
+    fn label_encodings(&mut self, orig: &str, pseudo: &str) {
+        // autorewritten
+        let link = udev_encode(orig);
+        if link != orig {
+            self.name_bin(&link, &udev_encode(pseudo));
+        }
+        let encodings: [fn(&str) -> String; 4] = [
+            json_escape,
+            crate::load::shell_quote,
+            octal_escape,
+            udev_encode,
+        ];
+        for encode in encodings {
+            let from = encode(orig);
+            if from != orig {
+                self.text_form(from, encode(pseudo), Edge::Word);
+            }
+        }
+    }
+
+    /// FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of a label, as
+    /// GEOM mangles it (my%20disk): fstab's specs and geli's names hold that
+    /// form, which isn't the name.  Also where only the pseudonym's node isn't
+    /// the plain name (`Quuxly\data` is gpt/Quuxly\data, its pseudonym
+    /// `label2"` gpt/label2%22).  `run` adds them once every label is known
+    /// (`Sealer::nodes`).
+    fn geom_nodes(&mut self, orig: &str, pseudo: &str) {
+        // autorewritten
+        use crate::other::freebsd::{glabel_node, gpt_node};
+        for before in ["gpt/", "label/", "ufs/"] {
+            let gpt = before == "gpt/";
+            let node = |name: &str| {
+                if gpt {
+                    gpt_node(name)
+                } else {
+                    glabel_node(before, name.as_bytes())
+                }
+            };
+            let (Some(from), Some(to)) = (node(orig), node(pseudo)) else {
+                continue;
+            };
+            if from == format!("{before}{orig}") && to == format!("{before}{pseudo}") {
+                continue;
+            }
+            if gpt {
+                // A GELI metadata backup's name of a gpt/ node (geli init
+                // -B's gpt_NODE.eli), as load's boot stage names it.
+                let backup = |node: &str| node.replace('/', "_");
+                self.nodes
+                    .push((backup(&from), backup(&to), orig.to_string()));
+            }
+            self.nodes.push((from, to, orig.to_string()));
+        }
+    }
+
+    /// A login name where a path or a dataset is named after it: one that
+    /// isn't safe as a word has no other sub in text (`RustAudit1` H5-02).
+    fn user_places(&mut self, orig: &str, pseudo: &str, word: bool) {
+        // autorewritten
+        let places = [
+            // Edge::Right: inside another path too (a ZFS dataset
+            // rpool/home/USER or zroot/home/USER, FreeBSD's /usr/home/USER).
+            ("/home/", "", Edge::Right),
+            // A btrfs subvolume's path.
+            ("@home/", "", Edge::Right),
+            // udisks' mount points.
+            ("/media/", "", Edge::Right),
+            // Ubuntu's dataset for a home, USERDATA/USER_ID.
+            ("USERDATA/", "_", Edge::Any),
+        ];
+        for (before, after, edge) in places {
+            self.sub_between(before, [orig, pseudo], after, edge);
+        }
+        if !word {
+            self.name_bin_after("/home/", orig, pseudo, Some(Edge::Right));
+        }
+    }
+
+    /// `sub` of FROM by TO, only between BEFORE and AFTER, which stay.
+    fn sub_between(&mut self, before: &str, [from, to]: [&str; 2], after: &str, edge: Edge) {
+        self.sub(
+            format!("{before}{from}{after}"),
+            format!("{before}{to}{after}"),
+            edge,
+        );
+    }
+}
+
+/// The Nth pseudonym for ORIG: TAG and N, with a dash between them where ORIG
+/// has one, in upper case where ORIG is.  A label's keeps what load refuses or
+/// treats apart, so that the redacted dump's plan is the original's
+/// (`bugreport::check_plan`).
+fn numbered_like(kind: Kind, orig: &str, tag: &str, n: u64) -> String {
+    // autorewritten
+    let dash = if orig.contains('-') { "-" } else { "" };
+    let mut p = format!("{tag}{dash}{n}");
+    let lower = orig.bytes().any(|c| c.is_ascii_lowercase());
+    let upper = orig.bytes().any(|c| c.is_ascii_uppercase());
+    if upper && !lower {
+        p.make_ascii_uppercase();
+    }
+    if kind == Kind::Label {
+        // load refuses a FAT label that isn't ASCII, and a label that fstab
+        // names and that was read with U+FFFD for bytes that aren't UTF-8
+        // (load/misread.rs).
+        if orig.contains('\u{fffd}') {
+            p.push('\u{fffd}');
+        } else if !orig.is_ascii() {
+            p.push('\u{e9}');
+        }
+        // load sets a GPT name with a double quote or a backslash after the
+        // sfdisk script, which can't hold it (OG4 H-1).
+        if orig.contains(['"', '\\']) {
+            p.push('"');
+        }
+    }
+    p
+}
+
+/// A link's name with only the space, slash and backslash as udev has them.
+fn link_escape(s: &str) -> String {
+    s.replace('\\', "\\x5c")
+        .replace(' ', "\\x20")
+        .replace('/', "\\x2f")
+}
+
+/// A name as it is inside a JSON string.
+fn json_escape(s: &str) -> String {
+    let mut quoted = String::new();
+    crate::json::escape(s, &mut quoted);
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+/// A name as fstab and the kernel's mountinfo escape it: space, tab,
+/// newline and backslash as octal.
+fn octal_escape(s: &str) -> String {
+    s.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012")
+}
+
+impl Sealer {
     pub(super) fn path(&mut self, kind: Kind, orig: &str) {
         if self
             .r
@@ -529,13 +569,4 @@ impl Sealer {
             });
         }
     }
-}
-
-/// A name as fstab and the kernel's mountinfo escape it: space, tab,
-/// newline and backslash as octal.
-fn octal_escape(s: &str) -> String {
-    s.replace('\\', "\\134")
-        .replace(' ', "\\040")
-        .replace('\t', "\\011")
-        .replace('\n', "\\012")
 }

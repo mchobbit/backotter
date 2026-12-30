@@ -312,15 +312,31 @@ impl SetupHost for System {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
+    // These need /proc, and `cat` and `true`.  They write in folders of their
+    // own, and only read the rest of the machine, but for a `System`'s end: it
+    // removes its folders in /run/bko-backup, if they are there and empty.
+
     use super::*;
     use bko_holt::testutil::{TempDir, executable};
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::process::CommandExt;
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, Stdio};
 
     /// A process of the test's own, ended with it.
     struct Running(Child);
+
+    impl Running {
+        /// It as `processes` lists it: its number, its name and its program.
+        fn listed(&self) -> (u32, String, String) {
+            let mut all = processes().into_iter();
+            all.find(|(pid, ..)| *pid == self.0.id()).unwrap()
+        }
+    }
 
     impl Drop for Running {
         fn drop(&mut self) {
@@ -329,41 +345,156 @@ mod tests {
         }
     }
 
-    /// Whether a process is told as dcron that runs BYTES, those of `sleep`
-    /// with or without more at their end, from a file that is gone since, as
-    /// after an upgrade.
-    fn told_as_dcron(bytes: &[u8]) -> bool {
+    /// Whether a daemon is told as dcron that runs PROGRAM, the bytes of
+    /// `cat` with or without more at their end, from a file that is gone
+    /// since, as after an upgrade.
+    fn told_as_dcron(program: &[u8]) -> bool {
+        // autorewritten
         let t = TempDir::new("bkob-setup-deleted");
-        let program = t.path().join("daemon");
-        std::fs::write(&program, bytes).unwrap();
-        executable(&program);
-        // Named `sleep` to itself, for one that is many tools in one file.
-        let child = Command::new(&program).arg0("sleep").arg("60").spawn();
-        let running = Running(child.unwrap());
-        std::fs::remove_file(&program).unwrap();
+        let file = t.path().join("daemon");
+        fs::write(&file, program).unwrap();
+        executable(&file);
+        // Named `cat` to itself, for one that is many tools in one file.
+        let mut cat = Command::new(&file);
+        cat.arg0("cat").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut running = Running(cat.spawn().unwrap());
+        fs::remove_file(&file).unwrap();
+        // A program just started can still have its parent's name.  Once it
+        // gives back what it is given, it has its own.
+        let Child { stdin, stdout, .. } = &mut running.0;
+        stdin.as_mut().unwrap().write_all(b".").unwrap();
+        stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
 
-        let (pid, comm, exe) = processes()
-            .into_iter()
-            .find(|(pid, ..)| *pid == running.0.id())
-            .unwrap();
+        let (pid, comm, exe) = running.listed();
         assert_eq!(comm, "daemon");
         assert!(exe.ends_with("/daemon (deleted)"), "{exe}");
         // From here on as if it had a cron daemon's name.
-        let found = schedule::cron_reader(&[(pid, "crond".into(), exe.clone())]);
-        let (shown, pid) = found.unwrap();
-        assert_eq!(shown, format!("crond ({exe})"));
+        let shown = format!("crond ({exe})");
+        let found = schedule::cron_reader(&[(pid, "crond".into(), exe)]);
+        assert_eq!(found, Some((shown, pid)));
         runs_dcron(pid)
     }
 
     #[test]
     fn dcron_whose_file_is_gone() {
-        let sleep = std::fs::read(tool::which("sleep").unwrap()).unwrap();
-        let marked = [&sleep[..], b"\0dillon's cron daemon\0"].concat();
+        let cat = fs::read(tool::which("cat").unwrap()).unwrap();
+        let marked = [&cat[..], b"\0dillon's cron daemon\0"].concat();
         assert!(told_as_dcron(&marked));
-        // Not without the mark, but where `sleep` is busybox, whose own bytes
+        // Not without the mark, but where `cat` is busybox, whose own bytes
         // have one.
-        assert_eq!(told_as_dcron(&sleep), schedule::is_dcron(&sleep));
+        assert_eq!(told_as_dcron(&cat), schedule::is_dcron(&cat));
         // One that can't be read: there is no process 0.
         assert!(!runs_dcron(0));
+    }
+
+    /// One whose program can't be told, here as it has ended and only its
+    /// parent hasn't asked yet, is listed all the same.
+    #[test]
+    fn a_process_without_a_program() {
+        let child = Command::new("true").stdout(Stdio::piped()).spawn();
+        let mut ended = Running(child.unwrap());
+        // Its output is closed after its program is let go.
+        let mut out = ended.0.stdout.take().unwrap();
+        out.read_to_end(&mut Vec::new()).unwrap();
+        assert_eq!(ended.listed().2, "");
+    }
+
+    #[test]
+    fn files_put() {
+        // autorewritten
+        let t = TempDir::new("bkob-setup-put");
+        let at = |name: &str| t.path().join(name);
+        let (job, new, other) = (at("job"), at(".job.bko-new"), at("other"));
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        fs::write(&other, "another's").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o400)).unwrap();
+        let put_there = || {
+            put(&job, "ours\n").unwrap();
+            assert!(!job.is_symlink());
+            assert_eq!(fs::read_to_string(&job).unwrap(), "ours\n");
+            assert_eq!(fs::read_to_string(&other).unwrap(), "another's");
+            assert_eq!((mode(&job), mode(&other)), (0o644, 0o400));
+        };
+        put_there();
+        // Another's file at both names, by a link, then as a second name of
+        // it: replaced, not written through.
+        let links: [fn(&Path, &Path) -> std::io::Result<()>; 2] =
+            [|to, p| symlink(to, p), |to, p| fs::hard_link(to, p)];
+        for link in links {
+            fs::remove_file(&job).unwrap();
+            for p in [&job, &new] {
+                link(&other, p).unwrap();
+            }
+            put_there();
+        }
+
+        // A folder in the file's place, no folder to put it in, no name for it.
+        fs::create_dir(at("folder")).unwrap();
+        for p in [at("folder"), at("none/job")] {
+            let why = put(&p, "ours\n").unwrap_err();
+            let start = format!("can't write {}: ", p.display());
+            assert!(why.starts_with(&start), "{why}");
+        }
+        assert_eq!(put(Path::new(""), "").unwrap_err(), " has no folder");
+        let unnamed = t.path().join(std::ffi::OsStr::from_bytes(b"\xff"));
+        let why = put(&unnamed, "").unwrap_err();
+        assert_eq!(why, format!("{} names no file", unnamed.display()));
+
+        // Nothing half made is left, whatever happened.
+        let left = fs::read_dir(t.path()).unwrap();
+        let mut left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["folder", "job", "other"]);
+    }
+
+    #[test]
+    fn this_machine() {
+        // autorewritten
+        let mut h = System::default();
+        let (exe, bytes) = h.running().unwrap();
+        assert_eq!(exe, std::env::current_exe().unwrap());
+        assert!(bytes == fs::read(SELF_EXE).unwrap());
+
+        let links = h.links().unwrap();
+        assert_eq!(links.sbin, Path::new("/usr/local/sbin"));
+        assert_eq!(links.bin, Path::new("/usr/local/bin"));
+
+        // Three alike: once in 2^64 times.
+        let drawn = [(); 3].map(|()| h.random());
+        assert!(drawn.iter().any(|bytes| *bytes != drawn[0]), "{drawn:?}");
+
+        // systemd's timer comes first, whatever cron daemon runs.
+        let found = h.scheduler();
+        assert_eq!(matches!(found, Ok(Scheduler::Systemd)), systemd_runs());
+        if let Err(stop) = found {
+            assert_eq!((stop.exit, stop.code), (Exit::Refused, "no_scheduler"));
+        }
+    }
+
+    #[test]
+    fn types_at_mounts() {
+        // autorewritten
+        let h = System::default();
+        assert_eq!(h.fs_type(Path::new("/proc")).as_deref(), Some("proc"));
+        // Only what is mounted itself has a type, not what lies in it.
+        assert_eq!(h.fs_type(Path::new("/proc/self")), None);
+
+        // Where this machine has them: a mount of only a part of a file system
+        // has none, and of two whole ones at a place the last counts.
+        let table = || crate::ns::read_lossy("/proc/thread-self/mountinfo").unwrap();
+        let before = table();
+        let mounts = bko_holt::mounts::parse_mountinfo(&before);
+        let counts = |at: &str| {
+            let last = mounts.iter().rfind(|m| m.target == at && m.root == "/");
+            last.map(|m| m.fstype.clone())
+        };
+        for m in &mounts {
+            let want = counts(&m.target);
+            if want.as_ref() != Some(&m.fstype) {
+                let told = h.fs_type(Path::new(&m.target));
+                // Unless something was mounted or unmounted meanwhile.
+                assert!(told == want || table() != before, "{m:?}: {told:?}");
+            }
+        }
     }
 }

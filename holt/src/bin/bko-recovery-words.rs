@@ -9,7 +9,7 @@
 use bko_holt::recovery::{self, Words};
 use bko_holt::{eprint, eprintln, print, println};
 use std::ffi::OsString;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
 
 const USAGE: &str = "Usage: bko-recovery-words new
@@ -127,60 +127,75 @@ fn show_new(key: &Words) -> String {
     shown
 }
 
-/// `check [WORD...]`: the words from the arguments, or else from standard
-/// input (on a terminal, lines until there are 12 words or one is empty).
+/// `check [WORD...]`: whether the words, from the arguments or else from
+/// standard input, are a recovery key: prints them in full, or what's wrong.
 fn check(args: &[String]) -> ExitCode {
-    let mut text = String::new();
-    if !args.is_empty() {
-        text = args.join(" ");
+    // autorewritten
+    let typed = if !args.is_empty() {
+        Some(args.join(" "))
     } else if std::io::stdin().is_terminal() {
-        eprint!("Recovery key (12 words, on one line or more): ");
-        let _ = std::io::stderr().flush();
-        loop {
-            let mut line = String::new();
-            match std::io::stdin().read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(_) => {
-                    recovery::zeroize_string(&mut line);
-                    recovery::zeroize_string(&mut text);
-                    eprintln!("bko-recovery-words: couldn't read the words");
-                    return ExitCode::from(1);
-                }
-            }
-            text += &line;
-            let stop = line.trim().is_empty() || recovery::typed_count(&text) >= recovery::COUNT;
-            recovery::zeroize_string(&mut line);
-            if stop {
-                break;
-            }
-        }
-    } else if std::io::stdin()
-        .take(64 * 1024)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        recovery::zeroize_string(&mut text);
-        eprintln!("bko-recovery-words: couldn't read the words from standard input");
+        ask()
+    } else {
+        piped()
+    };
+    let Some(mut text) = typed else {
         return ExitCode::from(1);
-    }
-    let res = recovery::check(&text);
+    };
+    let checked = recovery::check(&text);
     recovery::zeroize_string(&mut text);
-    match res {
-        Ok(w) => {
-            let mut pw = recovery::password(&w);
-            println!("OK: {pw}");
-            recovery::zeroize_string(&mut pw);
+    match checked {
+        Ok(key) => {
+            let mut password = recovery::password(&key);
+            println!("OK: {password}");
+            recovery::zeroize_string(&mut password);
             ExitCode::SUCCESS
         }
-        Err(p) => {
+        Err(problem) => {
             // It shows what was typed: wiped once printed.
-            let mut m = p.to_string();
-            for line in m.lines() {
+            let mut why = problem.to_string();
+            for line in why.lines() {
                 eprintln!("bko-recovery-words: {line}");
             }
-            recovery::zeroize_string(&mut m);
+            recovery::zeroize_string(&mut why);
             ExitCode::from(1)
         }
     }
+}
+
+/// What someone types on the terminal: lines until there are 12 words, or an
+/// empty one, or the end of the input.  None, once it has said so, when it
+/// can't be read.
+fn ask() -> Option<String> {
+    // autorewritten
+    eprint!("Recovery key (12 words, on one line or more): ");
+    // Room for a terminal's longest line: growing leaves copies, unwiped.
+    let mut text = String::with_capacity(4096);
+    while recovery::typed_count(&text) < recovery::COUNT {
+        let start = text.len();
+        if std::io::stdin().read_line(&mut text).is_err() {
+            recovery::zeroize_string(&mut text);
+            eprintln!("bko-recovery-words: couldn't read the words");
+            return None;
+        }
+        // At the end of the input the line is empty too.
+        if text[start..].trim().is_empty() {
+            break;
+        }
+    }
+    Some(text)
+}
+
+/// Standard input's text, its first 64 KiB at most.  None, once it has said
+/// so, when it can't be read or isn't UTF-8.
+fn piped() -> Option<String> {
+    // autorewritten
+    // Room for any key as typed, for the same reason as in `ask`.
+    let mut text = String::with_capacity(4096);
+    let mut input = std::io::stdin().take(64 * 1024);
+    if input.read_to_string(&mut text).is_err() {
+        recovery::zeroize_string(&mut text);
+        eprintln!("bko-recovery-words: couldn't read the words from standard input");
+        return None;
+    }
+    Some(text)
 }

@@ -415,3 +415,369 @@ impl Builder<'_> {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::Stage;
+    use crate::load::commands::Built;
+    use crate::testutil::Tree;
+
+    /// JSON written with ' for ".
+    fn json(text: &str) -> Value {
+        crate::json::parse(&text.replace('\'', "\"")).unwrap()
+    }
+
+    /// A real dump, its LUKS2 header kept; ID0 is its first deployment.  EDITS
+    /// ("PATH JSON; PATH JSON") change it: a path is from boot.deepin, or with a
+    /// slash first from the top; one without JSON goes, one past a list is new.
+    fn dump(edits: &str) -> Value {
+        // autorewritten
+        let id0 = "ac13540ac842dbfea4cb2e79f732fabadb230ef792a3ecfd78e2ac55d71a1696.0";
+        let real = include_str!("../../tests/corpus/deepin25/src.json").replace(id0, "ID0");
+        let mut v = crate::json::parse(&real).unwrap();
+        for edit in edits.split("; ").filter(|e| !e.is_empty()) {
+            let (path, new) = edit.split_once(' ').unwrap_or((edit, ""));
+            let deepin = format!("/boot/deepin/{path}");
+            let path = if path.starts_with('/') { path } else { &deepin };
+            let steps: Vec<&str> = path[1..].split('/').collect();
+            let (key, parent) = steps.split_last().unwrap();
+            match v.at_mut(parent).unwrap() {
+                Value::Arr(list) => {
+                    let at = key.parse().unwrap();
+                    list.splice(at..list.len().min(at + 1), [json(new)]);
+                }
+                Value::Obj(keys) if new.is_empty() => keys.retain(|(k, _)| k != key),
+                object => object.put(key, json(new)),
+            }
+        }
+        v
+    }
+
+    /// The plan of the edited dump onto /x, its disk going to vdb.
+    fn plan(edits: &str, options: &str) -> Built {
+        // autorewritten
+        use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+        let args = format!("l.json --target /x {options}");
+        let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            panic!("{options}")
+        };
+        let mut to_vdb = Mapping::default();
+        to_vdb.pairs.push(("nvme0n1".into(), "vdb".into()));
+        commands::build(&Layout::from_json(dump(edits)).unwrap(), &o, &to_vdb)
+    }
+
+    /// The cases in TEXT: what comes after "= " on a line, and as the lines
+    /// after that, all that is to be said ("//": a comment).
+    fn cases(text: &str) -> impl Iterator<Item = (&str, Vec<&str>)> {
+        text.split("\n= ").skip(1).map(|case| {
+            let lines = case.lines().map(str::trim);
+            let lines = lines.filter(|l| !l.is_empty() && !l.starts_with("//"));
+            let mut lines: Vec<&str> = lines.collect();
+            (lines.remove(0), lines)
+        })
+    }
+
+    const RESTORED: &str = "deepin: /boot (every GRUB entry, with its kernel and initramfs), the ESP, the deployments and their layers are restored verbatim; no update-initramfs, no update-grub, no grub-install, no chroot";
+
+    /// For each case, "EDITS | OPTIONS" of a plan, deepin's own problems, then
+    /// its notes.  The dump's UUIDs are #09 (/) and #0b (/persistent) here.
+    fn plans_say(text: &str) {
+        // autorewritten
+        for (case, want) in cases(text) {
+            let (edits, options) = case.split_once('|').unwrap_or((case, ""));
+            let b = plan(edits.trim(), options);
+            let own = |list: &[String]| -> Vec<String> {
+                let is_own = |x: &&String| x.starts_with("deepin") || x.starts_with("the dump ");
+                let short = |x: &String| x.replace("bc000000-0000-4000-8000-0000000000", "#");
+                list.iter().filter(is_own).map(short).collect()
+            };
+            let mut said = own(&b.problems);
+            said.extend(own(&b.notes).iter().map(|n| format!("note: {n}")));
+            assert_eq!(said.pop().unwrap(), format!("note: {RESTORED}"), "{case}");
+            assert_eq!(said, want, "{case}");
+        }
+    }
+
+    #[test]
+    fn told_by_its_deployments_or_its_id() {
+        // autorewritten
+        for (layout, want) in [
+            ("{'boot':{'deepin':{'a':1}}}", Some("{'a':1}")),
+            ("{'boot':{'deepin':[1]},'os':{'id':'deepin'}}", Some("null")),
+            ("{'os':{'id':'deepin'}}", Some("null")),
+            ("{'boot':{'deepin':null},'os':{'id':'debian'}}", None),
+            ("null", None),
+        ] {
+            assert_eq!(of(&json(layout)).cloned(), want.map(json), "{layout}");
+        }
+    }
+
+    #[test]
+    fn problems_in_order() {
+        // autorewritten
+        let text = r"
+  // Nothing: the boot loader says UEFI still, and the first line of just that
+  // mount point and the first deployment of just that id count.
+= /firmware/mode 'bios'; /storage/fstab/7 {'file':'/persistent','resolves_to':'dm-2'}; deployments/2 {'id':'ID0'}
+= /firmware/mode 'bios'; /boot/loader/firmware 'bios'; /boot/deepin null | --new-uuids
+  deepin: the dump has nothing of its deployments (boot.deepin), so load can't restore it: dump again with this bko-holt
+  // All at once.
+= /firmware/mode 'bios'; /boot/loader/firmware 'bios'; /storage/backup_sources; refusals ['b',7,'a']; root_uuid 'x'; data_uuid 'y'; status_list [] | --new-uuids
+  the dump refused this system: b
+  the dump refused this system: a
+  deepin with BIOS boot isn't restored yet: load knows its UEFI install only (shim and GRUB in EFI/deepin)
+  deepin with --new-uuids isn't restored: its initramfs images, its layers and grub.cfg name the filesystems by UUID, and load makes none of them again
+  deepin: the dump has x as the UUID of /, and fstab's / is on dm-2 (#09): which filesystem it starts from can't be told
+  deepin: the dump has y as the UUID of /persistent, and fstab's /persistent is on dm-3 (#0b): which filesystem it starts from can't be told
+  deepin: its initramfs looks for /persistent by the UUID #0b, not y
+  deepin: / isn't among the backup's sources, and nothing load does could make what is on it
+  deepin: /persistent isn't among the backup's sources, and nothing load does could make what is on it
+  deepin: /boot isn't among the backup's sources, and nothing load does could make what is on it
+  deepin: /boot/efi isn't among the backup's sources, and nothing load does could make what is on it
+  deepin: the dump names no deployment
+= /storage/fstab/0/file '/x'; /storage/fstab/1/resolves_to null; persistent_uuid
+  deepin: the dump has #09 as the UUID of /, and fstab's / is missing: which filesystem it starts from can't be told
+  deepin: the dump has #0b as the UUID of /persistent, and fstab's /persistent is on no device of the dump: which filesystem it starts from can't be told
+  deepin: its initramfs looks for /persistent by the UUID (none), not #0b
+= persistent_uuid 'bc000000-0000-4000-8000-000000000009'
+  deepin: its initramfs looks for /persistent by the UUID #09, not #0b
+  // No UUID on either side is no match.
+= /storage/fstab/0/resolves_to 'dm-9'; root_uuid; data_uuid 5; /storage/backup_sources/1/path '/boot/'; status_list [7]
+  deepin: the dump has nothing as the UUID of /, and fstab's / is on dm-9, which has no UUID: which filesystem it starts from can't be told
+  deepin: the dump has nothing as the UUID of /persistent, and fstab's /persistent is on dm-3 (#0b): which filesystem it starts from can't be told
+  deepin: its initramfs looks for /persistent by the UUID #0b, not (none)
+  deepin: /boot isn't among the backup's sources, and nothing load does could make what is on it
+  deepin: the dump names no deployment
+= status_list ['ID0','gone','a/b','ü','d']; deployments [{'id':'gone1','base':'c'},{'id':'gon','base':'c'},{'id':'ID0','base':7},{'id':'ID0','base':'c'},{'id':'a/b','base':'c'},{'id':'ü','base':'c'},{'id':'d','base':'..'}]
+  deepin: the dump has no base deployment for ID0
+  deepin: the dump has no base deployment for gone
+  deepin: the dump has no base deployment for a/b
+  deepin: the dump has no base deployment for \u{fc}
+  deepin: the dump has no base deployment for d";
+        plans_say(text);
+        // A kept header's own message says what opens it.
+        let key = "give --key-file System=FILE (deepin: the disk passphrase it asks for at its start, in FILE with no newline at its end, as bash's `read -rs P; printf %s \"$P\" > FILE` writes it)";
+        assert!(plan("", "").problems.iter().any(|p| p.ends_with(key)));
+    }
+
+    /// A new container's key file: a problem without --key-file, a note with it.
+    #[test]
+    fn key_files() {
+        // autorewritten
+        let anew = "/storage/luks_headers; /storage/crypttab/0/key_file '/k'";
+        // One more, found by its name; one by its UUID; and both again.
+        let b = " /storage/crypttab/1 {'name':'b','key_file':'/b'}; /storage/dm_devices/4 {'name':'dm-4','slaves':['sdb1'],'dm':{'target':'crypt','dm_name':'b'}};";
+        let c = " /storage/crypttab/2 {'device':'uuid=U-C','key_file':'/c'}; /storage/dm_devices/5 {'name':'dm-5','slaves':['sdc1','sdb1'],'dm':{'target':'crypt','dm_name':'c','luks_uuid':'u-c'}};";
+        let again = " /storage/dm_devices/6 {'name':'b','dm':{'target':'crypt'}}; /storage/dm_devices/7 {'name':'c','dm':{'target':'crypt','luks_uuid':'u-c'}}";
+        let mut text = r"
+  // A --key-file by another name of it isn't enough.
+= ANEW | --key-file nvme0n1p3=/f
+  PROBLEM luks_crypt0, or dump again with --keep-luks-header nvme0n1p3, which keeps the keyslots it has
+  // The name is crypttab's, not the mapping's.
+= ANEW; /storage/crypttab/0/name 'kk' | --key-file kk=/f
+  NOTE kk
+  // It comes after the dump's own problems, and after a volume without one.
+= /storage/luks_headers; B; /boot/deepin null
+  deepin: the dump has nothing of its deployments (boot.deepin), so load can't restore it: dump again with this bko-holt
+  PROBLEM b
+  // Only a LUKS2 header can be kept.
+= ANEW; /storage/disks/0/partitions/2/content/version '1'
+  PROBLEM luks_crypt0
+  // A volume that is there twice is one problem, but two notes.
+= ANEW; B; C; AGAIN | --key-file luks_crypt0=/f --key-file b=/f
+  PROBLEM c
+  NOTE luks_crypt0
+  NOTE b
+  NOTE b
+  // Those whose header is kept, by the first device under them.
+= /storage/crypttab/0/key_file '/k'
+= ANEW; B; C; /storage/luks_headers [{'device':'sdb1'},{'device':'nvme0n1p3'}]
+  PROBLEM c
+  // No key file, or none of the restored system's; no such line; not LUKS.
+= /storage/luks_headers
+= /storage/luks_headers; /storage/crypttab/0/key_file '/dev/sdz'; B; /storage/crypttab/1/name 'x'
+= /storage/luks_headers; B; /storage/dm_devices/4/dm/target 'linear'
+"
+        .replace("ANEW", anew)
+        .replace(" B;", b)
+        .replace(" C;", c)
+        .replace(" AGAIN", again);
+        for (name, key) in [
+            ("luks_crypt0", "/k"),
+            ("kk", "/k"),
+            ("b", "/b"),
+            ("c", "/c"),
+        ] {
+            let start = format!(
+                "deepin: {name}: crypttab opens it with the key file {key}, which load makes no keyslot for (the file is in one of /etc's layers)"
+            );
+            text = text
+                .replace(&format!("PROBLEM {name}"), &format!("{start}, so the new container would have no key that lasts: give --key-file {name}=FILE, FILE a copy of {key} (the backup has it, under /persistent)"))
+                .replace(&format!("NOTE {name}"), &format!("note: {start}: unless --key-file's FILE has that key, the restored system can't open {name} by itself until you add it there: cryptsetup luksAddKey DEVICE {key}"));
+        }
+        plans_say(&text);
+
+        let b = plan(&format!("{anew}; /storage/crypttab/0/name 'kk'"), "");
+        let coded = |p: &&Problem| p.text.starts_with("deepin: kk");
+        let coded = b.codes.iter().find(coded).unwrap();
+        let bare = Problem::new(ProblemCode::KeyFileUnrestorable, coded.text.as_str());
+        let with_pairs = bare.with("name", "kk").with("key_file", "/k");
+        assert_eq!(*coded, with_pairs);
+        for options in ["", "--key-file luks_crypt0=/f"] {
+            assert_eq!(plan(anew, options).keys[0].unlock, "key_file_elsewhere");
+        }
+    }
+
+    #[test]
+    fn boot_stage() {
+        // autorewritten
+        let b = plan("", "");
+        let boot = b.stage(Stage::Boot);
+        let is = |c: &Cmd, why: &str| c.why.as_deref().is_some_and(|w| w.starts_with(why));
+        let check = "the kernel and initramfs of each GRUB entry, and each deployment's checkout, base and layers, are in the restored tree; the filesystems have the UUIDs they're looked for by";
+        let nvram = "NVRAM's entries for this partition and loader";
+        let log = "this restore's log, on the restored system (its /var/log/bko-holt)";
+        let mut steps = boot.iter();
+        for why in [
+            "refuses to start unless /x/persistent/ostree/data/status.list is there: the restored /persistent, with deepin's deployments",
+            "the restored atimes (the restore stage lists them), to put back",
+            RESTORED,
+            check,
+            nvram,
+            log,
+            "the atimes this stage's reads changed, put back",
+        ] {
+            assert!(steps.any(|c| is(c, why)), "{why}");
+        }
+        let step = |why| boot.iter().find(|c| is(c, why)).unwrap();
+        let script = check_script("/x", of(&dump("")).unwrap());
+        assert_eq!(step(check).argv, ["sh", "-c", &script]);
+        assert!(step(check).warns && step(check).may_lack == ["findmnt"]);
+        let log_copy = "log-copy /x/persistent /x/persistent/var/log/bko-holt";
+        assert_eq!(step(log).argv[1..].join(" "), log_copy);
+        let bios = "/firmware/mode null; /boot/loader/firmware null";
+        for b in [plan("", "--no-nvram"), plan(bios, "")] {
+            assert!(!b.stage(Stage::Boot).iter().any(|c| is(c, nvram)));
+        }
+    }
+
+    // The check, run by sh on a made-up restored tree.
+
+    /// The deployments A and B, made and changed in the target's directory.
+    const TREE: &str = r#"set -e
+D=persistent/ostree/data P=checkout/usr/share/deepin-immutable-ctl/state/ostree-parent G=boot/grub/grub.cfg R='root=UUID=r ostree=auto'
+mkdir -p boot/grub boot/immutable/B ostree/deploy/deepin/deploy/base.1/usr ostree/deploy/deepin/deploy/base.2/usr
+mkdir -p $D/A/${P%/*} $D/B/${P%/*} persistent/overlay/data/layer-1/usr persistent/overlay/data/B; ln -s . boot/boot
+for f in boot/k boot/i boot/ucode boot/immutable/B/k boot/immutable/B/i $D/A/config $D/B/config; do echo x > $f; done
+echo base.1 > $D/A/$P; echo base.2 > $D/B/$P; printf 'A\nexpired:C\nnote:D\nB\n' > $D/status.list
+printf "menuentry 'deepin' {\n linux /boot/k $R quiet\n initrd /boot/i\n}\nsubmenu 'more' {\nmenuentry 'B' {\n" > $G
+printf ' linux /boot/immutable/B/k ro ostree=auto root=UUID=r\n initrd /boot/ucode /boot/immutable/B/i\n}\n' >> $G
+findmnt() { echo unknown >&2; return 127; }"#;
+
+    /// What the check of AT in `TREE`, with CHANGES to it, says, its errors
+    /// first.  The target is one that the script must quote.
+    fn check(at: &str, changes: &str) -> Vec<String> {
+        // autorewritten
+        let t = Tree::new("deepin-check");
+        t.dir("/it's");
+        let d = "{'root_uuid':'r','data_uuid':'p','status_list':['A','B'],'deployments':[{'id':'A','layers':['/persistent/overlay/data/layer-1/usr']}]}";
+        let script = check_script(t.p(at).to_str().unwrap(), &json(d));
+        let script = format!("{TREE}\n{changes}\nset +e\n{script}");
+        let mut sh = std::process::Command::new("sh");
+        let sh = sh.args(["-c", &script]).env("LC_ALL", "C");
+        let o = sh.current_dir(t.p("/it's")).output().unwrap();
+        // It fails exactly when it doesn't say what it found.
+        assert_eq!(o.status.success(), !o.stdout.is_empty(), "{changes}");
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        let said = text(o.stderr) + &text(o.stdout).replace("deepin: ", "deepin: found: ");
+        let lines = said.lines().map(|l| l.strip_prefix("deepin: ").unwrap());
+        lines.map(str::to_string).collect()
+    }
+
+    #[test]
+    fn check_of_a_tree() {
+        // autorewritten
+        let text = r#"
+= ln -sfn ../boot boot/boot; findmnt() { echo x; }
+  the filesystem at / is x, not Roota's r
+  the filesystem at /persistent is x, not p, which the initramfs looks for
+  /boot/boot isn't the link to . that grub.cfg's /boot/... paths go by
+  3 of the things its start needs aren't in the restored tree
+  // The right UUIDs; the commands' other names, and a kernel twice, which is
+  // one, or by its own path on /boot; lines that don't boot this Roota with
+  // ostree=, and initrds of theirs.
+= findmnt() { case $* in '-n -o UUID -M '*/persistent) echo p ;; '-n -o UUID -M '*) echo r ;; *) echo x ;; esac; }; printf "linux16 /boot/ucode ostree= root=UUID=r\ninitrd16 /boot/i\nlinux /boot/k $R\nlinux /ucode $R\nlinux /boot/x root=UUID=r noostree=auto\ninitrd /boot/x\nlinux /boot/x root=UUID=r2 ostree=auto\nlinux ostree=auto root=UUID=r\ninitrd /boot/x\n# linux /boot/x $R\nlinuxes /boot/x $R\nlinux /boot/k $R\nmenuentry x {\ninitrd /boot/x\nlinux /boot/k $R\nsubmenu x {\ninitrd /boot/x\n" >> $G
+  found: 4 kernels with their initramfs, 2 deployments with their bases
+  // Files that aren't there, or have nothing in them, and what is no path.
+= : > boot/none; printf "linuxefi /boot/x $R\n}\ninitrdefi /boot/i /boot/y\nlinux k $R\ninitrd (hd0)/i\nlinux /boot/none $R\n" >> $G
+  grub.cfg: initrd (hd0)/i isn't a path on /boot
+  grub.cfg: initrd /boot/y isn't on the restored /boot
+  grub.cfg: linux /boot/none isn't on the restored /boot
+  grub.cfg: linux /boot/x isn't on the restored /boot
+  grub.cfg: linux k isn't a path on /boot
+  5 of the things its start needs aren't in the restored tree
+  // The default's entry alone, the rollback's alone, and no grub.cfg.
+= cp -r boot/immutable/B boot/immutable/B2; printf "linux /boot/k $R\nlinux /boot/immutable/B2/k $R\n" > $G
+  warning: grub.cfg has no entry for the rollback deployment B
+  found: 2 kernels with their initramfs, 2 deployments with their bases
+= cp -r boot/immutable/B boot/immutable/B2; printf "linux /boot/immutable/B/k $R\nlinux /boot/immutable/B2/k $R\nlinux k $R\n" > $G
+  grub.cfg: linux k isn't a path on /boot
+  grub.cfg has no entry that starts the default deployment from Roota (r)
+  2 of the things its start needs aren't in the restored tree
+= rm $G
+  warning: grub.cfg has no entry for the rollback deployment B
+  /boot/grub/grub.cfg isn't there
+  grub.cfg has no entry that starts the default deployment from Roota (r)
+  2 of the things its start needs aren't in the restored tree
+= rm -r $D/A/config $D/B/checkout/usr; echo ../x > $D/A/$P
+  deployment A: its config isn't there
+  deployment A: its checkout names no base deployment
+  deployment B: its checkout isn't there
+  deployment B: its checkout names no base deployment
+  4 of the things its start needs aren't in the restored tree
+= echo .. > $D/A/$P; rmdir ostree/deploy/deepin/deploy/base.2/usr persistent/overlay/data/layer-1/usr
+  deployment A: its checkout names no base deployment
+  deployment B: its base deployment base.2 isn't on the restored /
+  deployment A: its layer /persistent/overlay/data/layer-1/usr isn't there
+  3 of the things its start needs aren't in the restored tree
+  // Another list than the dump's, whose layers don't count then, and changes
+  // under way are no errors.
+= printf 'B\nA\n' > $D/status.list; rmdir persistent/overlay/data/layer-1/usr; touch $D/A/merge_modification_flag $D/B/pending_clean_flag persistent/overlay/data/B/var_upper_confirm_rollback_flag
+  warning: /persistent/ostree/data/B/pending_clean_flag is there: the backup was taken before deepin finished a change, which its next start goes on with
+  warning: /persistent/overlay/data/B/var_upper_confirm_rollback_flag is there: the backup was taken before deepin finished a change, which its next start goes on with
+  warning: grub.cfg has no entry for the rollback deployment A
+  warning: /persistent/ostree/data/A/merge_modification_flag is there: the backup was taken before deepin finished a change, which its next start goes on with
+  warning: status.list names B A, the dump A B: the backup was taken after a deploy the dump didn't see
+  found: 2 kernels with their initramfs, 2 deployments with their bases
+= echo expired:A > $D/status.list
+  warning: status.list names , the dump A B: the backup was taken after a deploy the dump didn't see
+  status.list names no deployment
+  1 of the things its start needs aren't in the restored tree
+  // No ids; and no file's name takes the place of a pattern.
+= printf 'A\nx/y\n..\nB\n.\n*\n' > $D/status.list
+  warning: grub.cfg has no entry for the rollback deployment *
+  warning: status.list names A B *, the dump A B: the backup was taken after a deploy the dump didn't see
+  status.list names x/y, no deployment's id
+  status.list names .., no deployment's id
+  status.list names ., no deployment's id
+  deployment *: its config isn't there
+  deployment *: its checkout isn't there
+  deployment *: its checkout names no base deployment
+  6 of the things its start needs aren't in the restored tree"#;
+        for (case, want) in cases(text) {
+            assert_eq!(check("/it's", case), want, "{case}");
+        }
+        // No target ends the check: it would else read the rescue system's files.
+        assert_eq!(check("/none/such", ""), [""; 0]);
+        // The dump's values, the target's too, are words for the shell.
+        let d = "{'root_uuid':'r','data_uuid':'$(p)','status_list':['a',7,'b\\u0027'],'deployments':[{'id':'a','layers':['/1','','/2 3',null]},{'layers':['/4']},{'id':'c','layers':'/5'},8]}";
+        let told = "'/it'\\''s') || exit 1; root=r; data='$(p)'; want='a b'\\'''; layers='a /1\na \na /2 3\n /4'";
+        let nothing = "/x) || exit 1; root=''; data=''; want=''; layers=''";
+        for (t, d, want) in [("/it's", d, told), ("/x", "null", nothing)] {
+            let start = format!("set -f; t=$(readlink -f {want}; errs=; nbad=0\n");
+            assert!(check_script(t, &json(d)).starts_with(&start), "{d}");
+        }
+    }
+}

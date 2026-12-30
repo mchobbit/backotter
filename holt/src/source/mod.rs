@@ -528,3 +528,241 @@ pub fn main(args: &[String]) -> u8 {
     eprint!("{err}");
     code
 }
+
+#[cfg(test)]
+mod source_mod_tests {
+    use super::host::Out;
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Journal = Rc<RefCell<Vec<String>>>;
+
+    /// The lock: its end is in the journal.
+    struct Guard(Journal);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("unlock".into());
+        }
+    }
+
+    /// Two disks: vda is a rescue stick, and no command on vdb succeeds.
+    const DISKS: &str = r#"{"blockdevices": [
+        {"name": "/dev/vda", "kname": "/dev/vda", "type": "disk", "label": "BACKOTTER"},
+        {"name": "/dev/vdb", "kname": "/dev/vdb", "type": "disk", "size": 1048576}]}"#;
+
+    /// A machine with DISKS and one file.
+    struct Fake {
+        /// Whether the lock is free, or why it can't be taken.
+        lock: Result<bool, &'static str>,
+        /// The state file /s; empty: there, but not to be read.
+        state: Option<String>,
+        /// What was done, in order.
+        journal: Journal,
+    }
+
+    #[rustfmt::skip]
+    impl Host for Fake {
+        fn run(&self, argv: &[&str]) -> Out {
+            if argv[0] == "lsblk" { return Out::text(DISKS); }
+            self.log(&argv.join(" "));
+            if argv.iter().any(|a| a.ends_with("vdb")) { Out::fail(1, "no") } else { Out::text("") }
+        }
+        fn read(&self, _: &str) -> Option<String> { self.state.clone().filter(|s| !s.is_empty()) }
+        fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> { None }
+        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> { None }
+        fn lexists(&self, path: &str) -> bool { path == "/s" && self.state.is_some() }
+        fn is_real_dir(&self, _: &str) -> bool { true }
+        fn readlink(&self, _: &str) -> Option<String> { None }
+        fn realpath(&self, _: &str) -> Option<String> { None }
+        fn list(&self, _: &str) -> Vec<String> { Vec::new() }
+        fn mkdir(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn write_private(&self, _: &str, _: &str, _: bool) -> Result<(), String> { Ok(()) }
+        fn remove(&self, path: &str) { self.log(&format!("rm {path}")); }
+        fn lock(&self, path: &str) -> Result<Option<Box<dyn std::any::Any>>, String> {
+            self.log(&format!("lock {path}"));
+            Ok(self.lock?.then(|| Box::new(Guard(self.journal.clone())) as _))
+        }
+        fn key_problem(&self, _: &str) -> Option<String> { None }
+        fn sleep(&self, _: u64) {}
+        fn log(&self, line: &str) { self.journal.borrow_mut().push(line.into()); }
+    }
+
+    /// A step that is undone.
+    const STEP: &str = r#"{"kind":"set_ro","dev":"vda"}"#;
+
+    /// A good state file with STEPS.
+    fn state_file(steps: &str) -> Option<String> {
+        let head = r#""format": "bko-holt-source-state", "schema": 1, "altroot": "/a""#;
+        Some(format!(r#"{{{head}, "steps": [{steps}]}}"#))
+    }
+
+    /// What RUN made of the Fake with LOCK and STATE: its status, its document
+    /// from "action" on, and what was done under the lock.
+    fn told(
+        lock: Result<bool, &'static str>,
+        state: Option<String>,
+        run: impl Fn(&Fake) -> (u8, Value),
+    ) -> (u8, String, String) {
+        let journal = Journal::default();
+        let h = Fake {
+            lock,
+            state,
+            journal: journal.clone(),
+        };
+        let (status, doc) = run(&h);
+        let text = doc.compact();
+        assert!(
+            text.starts_with(r#"{"format":"bko-holt-source","#),
+            "{text}"
+        );
+        let from = text.find(r#""action""#).unwrap();
+        let mut did = journal.borrow().clone();
+        assert_eq!(did.remove(0), "lock /s.lock");
+        // Held to the end, where it was got.
+        let unlocked = did.pop_if(|last| last == "unlock").is_some();
+        assert_eq!(unlocked, lock == Ok(true), "{did:?}");
+        (status, text[from..].to_string(), did.join("; "))
+    }
+
+    /// Before an open's state file is made, a refusal closes nothing (the
+    /// file there is another open's); after it, the close runs, here with no
+    /// step left to undo (source/tests.rs has those with some), and the state
+    /// file goes.
+    #[test]
+    fn a_refused_open() {
+        let stick = "/dev/vda holds /dev/vda (label BACKOTTER): it is the rescue stick, never an internal disk";
+        let busy = "another bko-holt source open or close is running";
+        let guard = "blockdev --setro /dev/vdb: exit 1: no; if that disk doesn't answer (dmesg says), leave it out: give --disk for the others only";
+        let theirs = state_file(STEP);
+        #[rustfmt::skip]
+        let cases = [
+            (Ok(false), &theirs, "vda", "busy", busy, "null", ""),
+            (Err("no"), &theirs, "vda", "state_unwritable", "the lock can't be taken: no", "null", ""),
+            (Ok(true), &theirs, "vda", "is_stick", stick, r#""/dev/vda""#, ""),
+            (Ok(true), &None, "vdb", "guard_failed", guard, r#""/dev/vdb""#, "; rm /s"),
+        ];
+        for (lock, state, disk, code, why, dev, then) in cases {
+            let o = Opts {
+                disks: vec![disk.into()],
+                altroot: "/a".into(),
+                state_path: "/s".into(),
+                ..Opts::default()
+            };
+            let (status, doc, did) = told(lock, state.clone(), |h| open(h, &o));
+            let start = r#""action":"open","ok":false,"altroot":"/a","state_file":"/s","disks":["#;
+            let end = format!(
+                r#""refused":[{{"code":"{code}","text":"{why}","dev":{dev}}}],"closed":[],"close_problems":[]}}"#
+            );
+            assert_eq!(status, 1);
+            assert!(doc.starts_with(start) && doc.ends_with(&end), "{doc}");
+            let last = format!("refused ({code}): {why}{then}");
+            assert!(did.ends_with(&last), "{did}");
+            assert_eq!(did == last, state.is_some(), "{did}");
+        }
+    }
+
+    #[test]
+    fn every_end_of_a_close() {
+        let (state, a) = (state_file, STEP);
+        let b = r#"{"kind":"set_ro","dev":"vdb"}"#;
+        let busy = r#"{"code":"busy","text":"a bko-holt source open or close is running: wait for it, then close","dev":null}"#;
+        let unread = r#"{"code":"state_unreadable","text":"/s can't be read","dev":null}"#;
+        let undid = r#""blockdev --setrw vda""#;
+        let problem = r#"{"step":"blockdev --setrw vdb","why":"blockdev --setrw vdb: exit 1: no"}"#;
+        let done = "blockdev --setrw vda; rm /s; close: 1 undone, 0 couldn't be";
+        let half = "blockdev --setrw vdb; blockdev --setrw vda; close: 1 undone, 1 couldn't be";
+        // The last ones: nothing_open, refused, closed, close_problems, left;
+        // what was done.
+        #[rustfmt::skip]
+        let cases = [
+            (Ok(false), state(a), 1, (false, busy, "", "", ""), ""),
+            (Ok(true), Some(String::new()), 1, (false, unread, "", "", ""), ""),
+            (Ok(true), None, 0, (true, "", "", "", ""), ""),
+            (Err("no"), state(a), 0, (false, "", undid, "", ""), done),
+            (Ok(true), state(&format!("{a}, {b}")), 1, (false, "", undid, problem, b), half),
+        ];
+        for (lock, file, status, (nothing, refused, closed, problems, left), did) in cases {
+            let ok = status == 0;
+            let doc = format!(
+                r#""action":"close","state_file":"/s","ok":{ok},"nothing_open":{nothing},"refused":[{refused}],"closed":[{closed}],"close_problems":[{problems}],"left":[{left}]}}"#
+            );
+            let got = told(lock, file, |h| close(h, "/s"));
+            assert_eq!(got, (status, doc, did.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_documents_text() {
+        const ALL: &str = r#""refused": [{"text": "R"}], "close_problems": [{"step": "S", "why": "W"}],
+            "closed": ["C"], "altroot": "/a", "notes": ["n"],
+            "mounts": [{"target": "/t", "source": "s", "fstype": "f", "options": "o"}],
+            "degraded": [{"kind": "md", "name": "m"}],
+            "unmounted": [{"kind": "part", "name": "p", "why": "w"}]"#;
+        const REST: &str = "  mounted /t from s (f, o)\n  WARNING: degraded md m\n  not backed up: part p: w\n  note: n\n";
+        let opened = |root: &str| {
+            let first = "bko-holt source: the installed system is open read-only at /a\n";
+            format!("{first}{root}{REST}")
+        };
+        let device =
+            r#""ok": true, "root": {"dev": "D", "dataset": "T", "os": {"pretty_name": "N"}}"#;
+        let closed = "bko-holt source: closed\n".to_string();
+        let nothing = "bko-holt source: nothing is open\n".to_string();
+        #[rustfmt::skip]
+        let cases = [
+            ("open", device, opened("  root: D (N)\n"), false),
+            ("open", r#""ok": true, "root": {"dataset": "T"}"#, opened("  root: T (?)\n"), false),
+            ("open", r#""ok": false"#, String::new(), true),
+            ("close", r#""no": 1"#, String::new(), true),
+            ("close", r#""ok": true"#, closed, false),
+            ("close", r#""ok": true, "nothing_open": true"#, nothing, false),
+        ];
+        for (action, more, out, undid) in cases {
+            let doc = format!(r#"{{"action": "{action}", {more}, {ALL}}}"#);
+            let who = format!("bko-holt source {action}");
+            let undid = format!("{who}: undid `C`\n").repeat(undid.into());
+            let err = format!("{who}: R\n{who}: couldn't undo `S`: W\n{undid}");
+            let got = text_of(&crate::json::parse(&doc).unwrap());
+            assert_eq!(got, (out, err), "{doc}");
+        }
+    }
+
+    #[test]
+    fn the_dumps_source() {
+        let state = r#"{"format": "bko-holt-source-state", "altroot": "AT", "etc_upper": "UP"}"#;
+        let of = |at: &str, up: &str| state_source(&state.replace("AT", at).replace("UP", up));
+        assert_eq!(of("/a/..b//", "").unwrap().0, "/a/..b");
+        for at in ["/", "", "a", "/a/../b"] {
+            assert_eq!(of(at, "u"), None, "{at}");
+        }
+        let other = state.replace("-state", "").replace("AT", "/a");
+        assert_eq!(state_source(&other), None);
+        let kept = Some(("/a".to_string(), Some("var/.a/..b".to_string())));
+        assert_eq!(of("/a", "var/.a/..b"), kept);
+        for up in ["", "/var", "var/", "a//b", "./a", "a/.."] {
+            assert_eq!(of("/a", up), Some(("/a".to_string(), None)), "{up}");
+        }
+
+        // `/` is (1, 2).
+        let of = |init, alt, at: &str| {
+            let source = chroot_source_of((1, 2), init, alt, at.into(), Some("u".into()));
+            source.map(|s| (s.altroot, s.etc_upper))
+        };
+        let (me, other) = (Some((1, 2)), Some((1, 3)));
+        let there = Some(("/a".to_string(), Some("u".to_string())));
+        assert_eq!(
+            [of(other, me, "/a"), of(None, me, "/a")],
+            [there.clone(), there]
+        );
+        for (init, alt, at) in [
+            (me, me, "/a"),
+            (other, other, "/a"),
+            (other, None, "/a"),
+            (other, me, ""),
+        ] {
+            assert_eq!(of(init, alt, at), None, "{init:?} {alt:?} {at:?}");
+        }
+        let words = shell_words(&["a-Z_0./=:,@+%", "", "it's", "é", "*"]);
+        assert_eq!(words, r"a-Z_0./=:,@+% '' 'it'\''s' 'é' '*'");
+    }
+}

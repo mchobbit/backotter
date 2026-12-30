@@ -692,8 +692,8 @@ fn swap_files(sys: &Sys, loops: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// GNOME OS's part, when this is GNOME OS (os-release's ID) or its usr
-/// transfer is here.
+/// GNOME OS's part of the dump: None unless os-release says GNOME OS or its
+/// usr transfer is here.
 pub(super) fn read(
     sys: &Sys,
     inp: &Input<'_>,
@@ -701,61 +701,71 @@ pub(super) fn read(
     ukis: &[UkiFile],
     booted: Option<&str>,
 ) -> Option<GnomeOs> {
-    let id = inp.os.and_then(|o| o.get("ID"));
-    let has = |pat: &str| {
+    // autorewritten
+    let partition_transfer = |pattern: &str| {
         reads.iter().find(|r| {
-            r.t.target_type() == "partition" && r.t.target_patterns().iter().any(|p| p == pat)
+            r.t.target_type() == "partition" && r.t.target_patterns().iter().any(|p| p == pattern)
         })
     };
-    let usr_t = has(USR_PATTERN);
-    let ver_t = has(VERITY_PATTERN);
-    if id != Some(OS_ID) && usr_t.is_none() {
-        return None;
-    }
-    let f = &inp.gnome;
+    let usr_transfer = partition_transfer(USR_PATTERN);
+    let verity_transfer = partition_transfer(VERITY_PATTERN);
     let mut told = Told::default();
+    let id = inp.os.and_then(|o| o.get("ID"));
     if id != Some(OS_ID) {
+        // Not GNOME OS at all, unless its usr transfer is here: `?` returns.
+        let path = &usr_transfer?.t.path;
         told.refusals.push(format!(
-            "GNOME OS's usr transfer ({}) is here but os-release says ID={}: a layout bko-holt hasn't seen",
-            usr_t.map_or("", |r| r.t.path.as_str()),
+            "GNOME OS's usr transfer ({path}) is here but os-release says ID={}: a layout \
+             bko-holt hasn't seen",
             id.unwrap_or("")
         ));
     }
-    for (pat, r) in [(USR_PATTERN, usr_t), (VERITY_PATTERN, ver_t)] {
-        if r.is_none() {
-            told.refusals.push(format!("this is GNOME OS, but no sysupdate partition transfer has MatchPattern={pat}: a layout bko-holt hasn't seen"));
+    for (pattern, transfer) in [
+        (USR_PATTERN, usr_transfer),
+        (VERITY_PATTERN, verity_transfer),
+    ] {
+        if transfer.is_none() {
+            told.refusals.push(format!(
+                "this is GNOME OS, but no sysupdate partition transfer has \
+                 MatchPattern={pattern}: a layout bko-holt hasn't seen"
+            ));
         }
     }
-    let slots = slots(usr_t, ver_t, &mut told);
+
+    // Each step adds its refusals and warnings: this is their order too.
+    let slots = slots(usr_transfer, verity_transfer, &mut told);
     let usr = usr(inp, &mut told);
     let cmdline = sys.read("/proc/cmdline").unwrap_or_default();
     let usrhash = cmdline_arg(&cmdline, "usrhash");
-    let booted_idx = booted_slot(&usr, &slots, booted, usrhash.as_deref(), &mut told);
-    let uki_json: Vec<Value> = ukis
+    let booted_slot = booted_slot(&usr, &slots, booted, usrhash.as_deref(), &mut told);
+    let ukis: Vec<Value> = ukis
         .iter()
         .map(|u| uki_json(u, &slots, booted, &mut told))
         .collect();
     let pending = pending(&inp.parts, &mut told);
     running(sys, &mut told);
-    open_homes(f.loops, &mut told);
-    let parts = partitions(f.disks);
+    open_homes(inp.gnome.loops, &mut told);
+    let parts = partitions(inp.gnome.disks);
     let disk = os_disk(&parts, &mut told);
     let root = root(&parts, disk, inp.mounts, &mut told);
     let esp = esp(sys, inp, &mut told);
-    let swap_files = swap_files(sys, f.loops);
-    let slots_json: Vec<Value> = slots
+    let swap_files = swap_files(sys, inp.gnome.loops);
+
+    let slots: Vec<Value> = slots
         .iter()
         .enumerate()
-        .map(|(k, sl)| sl.json(booted_idx == Some(k)))
+        .map(|(k, slot)| slot.json(booted_slot == Some(k)))
         .collect();
     let Told { refusals, warnings } = told;
     let json = Obj::new()
+        // The name of the one layout that load restores; null when it is
+        // refused.
         .set("layout", refusals.is_empty().then_some("gnomeos-usr-ab"))
         .set("booted_version", booted)
         .set("usrhash", usrhash)
         .set("usr", usr.json())
-        .set("slots", slots_json)
-        .set("ukis", uki_json)
+        .set("slots", slots)
+        .set("ukis", ukis)
         .set("pending", pending)
         .set("root", root.json(sys))
         .set("esp", esp.as_ref().map(|e| e.json(sys)))

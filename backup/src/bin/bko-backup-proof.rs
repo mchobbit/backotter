@@ -1,6 +1,7 @@
 //! A test-only entry point (Cargo feature `proof`, never shipped): BB5's
-//! live tree through a real backup, for the QEMU proof before BB6's run
-//! exists.  As root, on the machine to back up:
+//! live tree through a real backup, for the QEMU proof of the tree without
+//! the rest of a run (testvm/bko-backup-proof/bb5-live.sh).  As root, on the
+//! machine to back up:
 //!
 //! ```text
 //! bko-backup-proof [--only-disk DISK]... [--left-out-uuid U]...
@@ -9,17 +10,26 @@
 //!     [--rustic PATH --repo DIR --password-file FILE [--init]]
 //! ```
 //!
-//! In order: the automounts walked into; the private namespace; the
-//! sweep; Solus's ESP; the dump (`--only-disk` each DISK; none: every
-//! disk); the systems refused in v1; the tree's plan and the other-disks
-//! check; the tree built (`--hold`: kept that long, for a look from
-//! another shell through `nsenter -t PID -m`); with `--repo`, rustic-bko's
-//! backup of it (`--as-path /`, system.json added at
-//! `/.bko-holt/system.json`, the layout in it with `snapshot_root`); the
-//! tree released.  Every step said on standard error; `--out DIR` gets
-//! `layout.json`, `system.json` and `result.json` (`{"exit", "code",
-//! "text", "snapshot", "entries", "said", "staged"}`).  Exits as a run
-//! would (0, 1, 3, 5 partial).
+//! In order:
+//!
+//! 1. the automounts walked into;
+//! 2. the private namespace, the sweep in it, Solus's ESP;
+//! 3. the dump (`--only-disk`: each DISK; none: every disk);
+//! 4. the systems refused in v1, the tree's plan, the other-disks check;
+//! 5. the tree built (`--hold`: kept that long, for a look from another
+//!    shell through `nsenter -t PID -m`);
+//! 6. with `--repo`, rustic-bko's backup of it (`--as-path /`), system.json
+//!    added at `/.bko-holt/system.json`, the layout in it with
+//!    `snapshot_root`;
+//! 7. the tree released.
+//!
+//! What it does and finds is said on standard error, though not every step.
+//!
+//! `--out DIR` gets `layout.json` (the dump) and, with `--repo`, `system.json`,
+//! each once it is known; and at the end, failed or not, `result.json`
+//! (`{"exit", "code", "text", "snapshot", "entries", "said", "staged"}`).
+//! Exits with a run's exit statuses (0, 1, 3, 5 partial); 2, with no
+//! `result.json`, for bad options or when not root.
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -45,51 +55,55 @@ mod linux {
 
     #[derive(Default)]
     struct Args {
+        /// The disks to dump; none: every disk.
         only: Vec<String>,
         left_out: Vec<LeftOut>,
         target_uuid: Option<String>,
+        /// None: bko-holt where setup installs the tarball's bundle.
         holt: Option<PathBuf>,
+        /// Seconds.
         hold: u64,
         out: Option<PathBuf>,
         rustic: Option<PathBuf>,
+        /// None: the tree is built and released, nothing is backed up.  Only
+        /// with `rustic` and `password_file`.
         repo: Option<PathBuf>,
         password_file: Option<PathBuf>,
         init: bool,
     }
 
-    fn args() -> Result<Args, String> {
+    /// The options in WORDS, which are taken one by one: `std::env::args`
+    /// panics at a word that isn't UTF-8, and an error before it is said
+    /// instead.
+    fn args(mut words: impl Iterator<Item = String>) -> Result<Args, String> {
+        // autorewritten
+        let left_out = |id| LeftOut { id, path: None };
         let mut a = Args::default();
-        let mut it = std::env::args().skip(1);
-        while let Some(k) = it.next() {
-            if k == "--init" {
+        while let Some(option) = words.next() {
+            if option == "--init" {
                 a.init = true;
                 continue;
             }
-            let v = it
+            let value = words
                 .next()
-                .ok_or_else(|| format!("{k}: a value is missing"))?;
-            match k.as_str() {
-                "--only-disk" => a.only.push(v),
-                "--left-out-uuid" => a.left_out.push(LeftOut {
-                    id: LeftOutId::Uuid(v),
-                    path: None,
-                }),
-                "--left-out-partuuid" => a.left_out.push(LeftOut {
-                    id: LeftOutId::Partuuid(v),
-                    path: None,
-                }),
-                "--left-out-dataset" => a.left_out.push(LeftOut {
-                    id: LeftOutId::Dataset(v),
-                    path: None,
-                }),
-                "--target-uuid" => a.target_uuid = Some(v),
-                "--holt" => a.holt = Some(v.into()),
-                "--hold" => a.hold = v.parse().map_err(|_| format!("--hold {v}: not seconds"))?,
-                "--out" => a.out = Some(v.into()),
-                "--rustic" => a.rustic = Some(v.into()),
-                "--repo" => a.repo = Some(v.into()),
-                "--password-file" => a.password_file = Some(v.into()),
-                _ => return Err(format!("{k}: no such option")),
+                .ok_or_else(|| format!("{option}: a value is missing"))?;
+            match option.as_str() {
+                "--only-disk" => a.only.push(value),
+                "--left-out-uuid" => a.left_out.push(left_out(LeftOutId::Uuid(value))),
+                "--left-out-partuuid" => a.left_out.push(left_out(LeftOutId::Partuuid(value))),
+                "--left-out-dataset" => a.left_out.push(left_out(LeftOutId::Dataset(value))),
+                "--target-uuid" => a.target_uuid = Some(value),
+                "--holt" => a.holt = Some(value.into()),
+                "--hold" => {
+                    a.hold = value
+                        .parse()
+                        .map_err(|_| format!("--hold {value}: not seconds"))?;
+                }
+                "--out" => a.out = Some(value.into()),
+                "--rustic" => a.rustic = Some(value.into()),
+                "--repo" => a.repo = Some(value.into()),
+                "--password-file" => a.password_file = Some(value.into()),
+                _ => return Err(format!("{option}: no such option")),
             }
         }
         if a.repo.is_some() && (a.rustic.is_none() || a.password_file.is_none()) {
@@ -112,7 +126,7 @@ mod linux {
     }
 
     pub(super) fn main() -> i32 {
-        let a = match args() {
+        let a = match args(std::env::args().skip(1)) {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("bko-backup-proof: {e}");

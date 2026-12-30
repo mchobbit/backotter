@@ -644,189 +644,418 @@ pub(super) fn stop_md(array: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{on_members, without_some};
+    use super::{can_miss, identity_of, mdadm_uuid, on_members, without_some};
+    use crate::json::{Value, parse};
+    use crate::load::commands::tests::fakes;
+    use crate::load::commands::{Built, Cmd, build};
+    use crate::load::layout::{Layout, sample};
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, Stage, parse_args, shell_quote};
     use std::path::Path;
     use std::process::Command;
 
-    /// `on_members` run by sh over a tree standing for /dev and sysfs:
-    /// whether it passes, and what it says.
-    fn check(root: &Path, node: &str, members: &[&str]) -> (bool, String) {
-        let node = format!("{}{node}", root.display());
-        let ms: Vec<String> = members.iter().map(|m| format!("{}{m}", root.display())).collect();
-        let refs: Vec<&str> = ms.iter().map(String::as_str).collect();
-        let script = on_members(&node, &refs).replace(
-            "/sys/class/block/",
-            &format!("{}/sys/class/block/", root.display()),
-        );
-        let out = Command::new("sh").args(["-c", &script]).output().unwrap();
-        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    /// A name with all that sh reads something into, bare, in '...' or in
+    /// "...", and `\c`, which ends what dash's echo says.
+    const ODD: &str = "o'd \"$x`y\\cz";
+
+    /// The changes to a dump that make its LVs read-only or its mirrors
+    /// stripes, or take out its pool's GUID or its array md0's UUID.
+    const READ_ONLY: (&str, &str) = (r#""READ", "WRITE", "VISIBLE""#, r#""READ", "VISIBLE""#);
+    const STRIPED: (&str, &str) = ("raid1", "raid0");
+    const NO_GUID: (&str, &str) = (r#""pool_guid""#, r#""no_guid""#);
+    const NO_UUID: (&str, &str) = (
+        r#""uuid": "bc000000:00004000:80000000:00000004""#,
+        r#""uuid": null"#,
+    );
+
+    /// The dump TEXT with each OLD in it made NEW.
+    fn changed(text: &str, changes: &[(&str, &str)]) -> String {
+        changes.iter().fold(text.to_string(), |text, (old, new)| {
+            assert!(text.contains(old), "{old}");
+            text.replace(old, new)
+        })
     }
 
-    /// An md node that is there already must be the array on the members
-    /// open just read back: another disk's array at the same node (udev's
-    /// assembly of an old disk, same md UUID) stops open, named; and so
-    /// does an array started without one of them.  The same for LUKS.
+    /// The corpus's dump of GUEST, changed.
+    fn dump(guest: &str, changes: &[(&str, &str)]) -> String {
+        let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus");
+        let text = std::fs::read_to_string(format!("{corpus}/{guest}/src.json")).unwrap();
+        changed(&text, changes)
+    }
+
+    /// TEXT with OLD, a name in it, made ODD.
+    fn odd(text: &str, old: &str) -> String {
+        let odd = ODD.replace('\\', "\\\\").replace('"', "\\\"");
+        changed(text, &[(old, &odd)])
+    }
+
+    /// openbsd8's dump with softraid CRYPTO volumes: sd2 on its sd0b, then
+    /// sd1 on its sd0a.
+    fn softraid() -> String {
+        let mounts = r#""mounts": ["#;
+        let sd1 = r#"{"name": "sd1", "duid": "739d98841b65e745", "disklabel": "",
+            "softraid": {"level": "CRYPTO", "key": "passphrase", "chunks": ["sd0a"]}}"#;
+        let sd2 = sd1.replace("sd1", "sd2").replace("sd0a", "sd0b");
+        let volumes = format!(r#""softraid_volumes": [{sd2}, {sd1}], {mounts}"#);
+        dump("openbsd8", &[(mounts, &volumes)])
+    }
+
+    /// The plan of DUMP with load's ARGS, its first disk going to DISK and
+    /// its second to sdr, its pool rpool named HERE meanwhile.
+    fn plan(dump: &str, args: &[&str], disk: &str, here: &str) -> Built {
+        let layout = Layout::from_json(parse(dump).unwrap()).unwrap();
+        let mut words = vec!["l.json".to_string()];
+        words.extend(args.iter().map(ToString::to_string));
+        let Parsed::Run(opts) = parse_args(&words).unwrap() else {
+            unreachable!()
+        };
+        let disks = layout.disks.iter().map(|d| d.name.clone());
+        let mapping = Mapping {
+            pairs: disks.zip([disk.to_string(), "sdr".into()]).collect(),
+            pool_names: vec![("rpool".into(), here.into())],
+            ..Mapping::default()
+        };
+        build(&layout, &opts, &mapping)
+    }
+
+    /// Its open stage.
+    fn open(dump: &str, args: &[&str], disk: &str) -> Vec<Cmd> {
+        plan(dump, args, disk, "rpool").open
+    }
+
+    /// The one of STEPS whose reason begins with WHY.
+    #[track_caller]
+    fn step<'a>(steps: &'a [Cmd], why: &str) -> &'a Cmd {
+        let says = |c: &&Cmd| c.why.as_ref().is_some_and(|w| w.starts_with(why));
+        let found: Vec<&Cmd> = steps.iter().filter(says).collect();
+        assert_eq!(found.len(), 1, "{why}");
+        found[0]
+    }
+
+    /// The tools that the stage's scripts run: none of this system's own is.
+    const TOOLS: &str = "bioctl cryptsetup flock fsck_ffs geli lvchange lvs mdadm modprobe mount udevadm vgchange zfs zpool";
+
+    /// What the stand-ins for them and a story read first (sh; $R is the
+    /// rescue system's root).  A device's node is a directory here, as its
+    /// `holders` are: like a block device, it is there but no file (-f).
+    const STAND_IN: &str = r#"
+        # did TEXT: a line of what was done.
+        did() { printf '%s\n' "$*" >>"$R/did"; }
+        # does TOOL SCRIPT: what that tool does from here on, with its arguments.
+        does() { printf '%s\n' "$2" >"$R/does-$1"; }
+        # opened KERNEL NODE MEMBER...: NODE is open now, as KERNEL on the MEMBERs.
+        opened() {
+            k=$1; mkdir -p "$R/dev/$k" "$R/sys/class/block/$k/slaves"
+            ln -sfn "$R/dev/$k" "$2"; shift 2
+            for m; do
+                m=${m##*/}
+                mkdir -p "$R/sys/class/block/$m/holders/$k" "$R/sys/class/block/$k/slaves/$m"
+            done
+        }
+        # closed: nothing is open any more.
+        closed() { rm -rf "$R"/sys/class/block/* "$R"/dev/md/* "$R"/dev/mapper/*; }"#;
+
+    /// A rescue system: its /dev, /sys and /run are in a folder of the
+    /// test's, and its tools only tell how they were run, and do as told.
+    struct Rescue {
+        dir: crate::testutil::TempDir,
+        bin: String,
+    }
+
+    impl Rescue {
+        fn new() -> Self {
+            let dir = crate::testutil::TempDir::new("open");
+            std::fs::write(dir.path().join("stand-in"), STAND_IN).unwrap();
+            let tool = r#". "$R/stand-in"; t=${0##*/}; did "$(IFS='|'; printf %s "$t|$*")"
+                [ ! -e "$R/does-$t" ] || . "$R/does-$t""#;
+            let bin = fakes(dir.path(), &[("tool", tool.into())]);
+            for tool in TOOLS.split(' ') {
+                std::os::unix::fs::symlink("tool", format!("{bin}/{tool}")).unwrap();
+            }
+            for d in ["dev/md", "dev/mapper", "sys/class/block", "run"] {
+                std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            }
+            Self { dir, bin }
+        }
+
+        /// What ARGV does here, a line each, in order: the tools it runs, as
+        /// `mdadm|--stop|/dev/md127`; what it and they say on standard
+        /// error (and never on the other); and its exit code, if not 0.
+        fn did(&self, argv: &[String]) -> String {
+            let root = self.dir.path().to_str().unwrap();
+            let here = |word: &String| {
+                let dirs = ["/dev/", "/sys/", "/run/"].iter();
+                let marked = dirs.fold(word.clone(), |w, d| w.replace(d, &format!("\0{d}")));
+                marked.replace('\0', root)
+            };
+            let file = self.dir.path().join("did");
+            std::fs::write(&file, "").unwrap();
+            let said = std::fs::File::options().append(true).open(&file).unwrap();
+            let mut run = Command::new(&argv[0]);
+            run.args(argv[1..].iter().map(here));
+            run.env("PATH", format!("{}:/usr/bin:/bin", self.bin))
+                .env("R", root);
+            let ran = run.stderr(said).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&ran.stdout), "", "{argv:?}");
+            let did = std::fs::read_to_string(&file).unwrap().replace(root, "");
+            match ran.status.code().unwrap() {
+                0 => did,
+                code => format!("{did}exit {code}\n"),
+            }
+        }
+
+        fn sh(&self, text: &str) -> String {
+            let script = format!(". \"$R/stand-in\"; {text}");
+            self.did(&["sh", "-c", &script].map(String::from))
+        }
+
+        /// STEP run again and again: each `$ ` line of STORY makes the system
+        /// so (sh), and the lines after it are what the step does then.
+        #[track_caller]
+        fn story(&self, step: &Cmd, story: &str) {
+            let lines = story.lines().map(str::trim_start).filter(|l| !l.is_empty());
+            let mut told = String::new();
+            for line in lines.clone().filter(|l| l.starts_with("$ ")) {
+                told.extend([line, "\n", &self.sh(&line[2..]), &self.did(&step.argv)]);
+            }
+            let story = lines.collect::<Vec<_>>().join("\n") + "\n";
+            assert!(told == story, "it did\n{told}\nnot\n{story}");
+        }
+    }
+
+    /// Each container's members are read back before it is opened (here a
+    /// device, its type and its identifier or name), and what sits on it
+    /// comes after.  A `~` is before each step that may only warn, and a
+    /// reason that ends in ... goes on as the one above it.
+    #[test]
+    fn the_steps_of_the_stage() {
+        for (dump, args, want) in [
+            (dump("debian13-stack", &[]), &[][..], "\
+~/dev/sdq2 linux_raid_member bc000000-0000-4000-8000-000000000004
+~/dev/sdr2 linux_raid_member bc000000-0000-4000-8000-000000000004
+~md array md0: assembled from its members as they are, nothing made (unless /dev/md/0 is there already, on all of them); one that is behind the others, or isn't its own any more, is left out and named
+~/dev/sdq3 linux_raid_member bc000000-0000-4000-8000-000000000007
+~/dev/sdr3 linux_raid_member bc000000-0000-4000-8000-000000000007
+~md array md1: ...
+/dev/md/1 crypto_LUKS bc000000-0000-4000-8000-000000000011
+LUKS on /dev/md/1: opened as md1_crypt, nothing made (unless it is open already); then it must be open on /dev/md/1
+/dev/mapper/md1_crypt LVM2_member bkoLVM-0000-0000-0000-0000-0000-000001
+volume group host-1-vg: activated as it is, nothing made"),
+            // No container there by the layout: opened all the same.
+            (dump("debian13-stack", &[STRIPED, ("\"linux_raid_member\"", "\"x\""), ("\"LVM2_member\"", "null")]), &[], "\
+md array md0: assembled from its members as they are, nothing made (unless /dev/md/0 is there already); then each member must be in it
+md array md1: ...
+/dev/md/1 crypto_LUKS bc000000-0000-4000-8000-000000000011
+LUKS on /dev/md/1: ...
+volume group host-1-vg: ..."),
+            (changed(&sample::fittable_lvm(false), &[READ_ONLY]), &["--fit", "vda=fill"], "\
+/dev/sdq3 LVM2_member bkoLVM-0000-0000-0000-0000-0000-000001
+vg0/root: writable while the stages write (read-only on the source: close sets it back)
+vg0/swap: writable while the stages write (read-only on the source: close sets it back)
+vg0/root: this plan's size (12.7 GiB) before the group is activated; --fit vda=fill-lv writes the same table with vg0/root another size
+volume group vg0: activated as it is, nothing made"),
+            (dump("ubuntu26-zfsmirror", &[]), &[], "\
+~/dev/sdq1 linux_raid_member bc000000-0000-4000-8000-000000000001
+~/dev/sdr1 linux_raid_member bc000000-0000-4000-8000-000000000001
+~md array md0: ...
+/dev/sdq3 zfs_member 10000000000000000001
+/dev/sdr3 zfs_member 10000000000000000001
+~ZFS pool rpool: imported from its own disks, nothing made or mounted (unless rpool is imported already), under the source's hostid 0x05f5e104 (its pool label's), so that the labels carry it, as the source's did, not this system's
+ZFS encryption root rpool: its key, the one assemble made it with
+udev links /dev/zvol/rpool/keystore a moment after zfs create
+/dev/zvol/rpool/keystore crypto_LUKS bc000000-0000-4000-8000-000000000006
+LUKS on /dev/zvol/rpool/keystore: ..."),
+            // illumos gives its pools GUIDs of their own: known by name.
+            (dump("omnios58-mirror", &[]), &[], "\
+/dev/dsk/sdqs1 zfs_member rpool
+/dev/dsk/sdrs1 zfs_member rpool
+ZFS pool rpool: imported from its own disks, nothing made or mounted (unless rpool is imported already)"),
+            (dump("freebsd15-geli-ufs", &[(r#""type": "geli""#, r#""type": "geli", "uuid": "g""#)]), &[], "\
+/dev/sdqp4 geli g
+GELI on /dev/sdqp4: attached, nothing made (unless /dev/sdqp4.eli is there already)
+vtbd0p3.eli: UFS on /dev/sdqp3.eli put right, if it wasn't unmounted (unless it is mounted already)
+vtbd0p4.eli: UFS on /dev/sdqp4.eli put right, if it wasn't unmounted (unless it is mounted already)"),
+            (softraid(), &[], "\
+sd2: the softraid CRYPTO volume on /dev/sdqb attached, nothing made (unless it is attached already)
+sd1: the softraid CRYPTO volume on /dev/sdqa ..."),
+        ] {
+            let line = |c: &Cmd| {
+                let read_back = c.check.as_ref().map(|(dev, content)| {
+                    let is = |key| content.get_str(key);
+                    let id = is("uuid").or(is("label")).unwrap_or("-");
+                    format!("{dev} {} {id}", is("type").unwrap())
+                });
+                let text = read_back.or_else(|| c.why.clone()).unwrap();
+                format!("{}{text}", if c.warns { "~" } else { "" })
+            };
+            let steps: Vec<String> = open(&dump, args, "sdq").iter().map(line).collect();
+            assert_eq!(steps.len(), want.lines().count(), "{steps:#?}");
+            for (step, want) in steps.iter().zip(want.lines()) {
+                match want.strip_suffix("...") {
+                    Some(begins) => assert!(step.starts_with(begins), "{step}\n{want}"),
+                    None => assert_eq!(step, want),
+                }
+            }
+        }
+    }
+
+    /// All that the source held but an identifier that load can't give the
+    /// made one, as the GUID of a pool whose dump lacks it.
+    #[test]
+    fn what_a_read_back_compares() {
+        let pool = parse(r#"{"type":"zfs_member","uuid":"17","label":"tank"}"#).unwrap();
+        assert_eq!(identity_of(&pool, true), pool);
+        let named = r#"{"type":"zfs_member","uuid":null,"label":"tank"}"#;
+        assert_eq!(identity_of(&pool, false).compact(), named);
+
+        let steps = open(&dump("ubuntu26-zfsmirror", &[NO_GUID]), &[], "sdq");
+        let checks = steps.iter().filter_map(|c| c.check.as_ref());
+        let leaves = checks.filter(|(dev, _)| dev.ends_with('3'));
+        let uuids = leaves.map(|(_, content)| content.get("uuid"));
+        assert!(uuids.eq([Some(&Value::Null); 2]));
+    }
+
+    /// What a script says of NODE, open but not on MEMBER.
+    fn not_on(node: &str, member: &str) -> String {
+        format!(
+            "{node} is open, but not on {member} (another disk's, or opened without it): left alone; close it, then run open again\nexit 1"
+        )
+    }
+
+    /// A node that is there already must be on the members just read back:
+    /// another disk's array at the same node (udev's assembly of an old
+    /// disk, same md UUID) stops open, named; and so does an array started
+    /// without one of them.  (LUKS has the same check: below.)
     #[test]
     fn a_node_there_already_must_be_on_the_members() {
-        let root = std::env::temp_dir().join(format!("bko-open-members-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let mk = |p: &str| {
-            let f = root.join(p.trim_start_matches('/'));
-            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, "").unwrap();
+        let sys = Rescue::new();
+        let story = |node: &str, members: &[&str], story: &str| {
+            sys.story(&Cmd::new(&["sh", "-c", &on_members(node, members)]), story);
         };
-        for d in ["/dev/md127", "/dev/vdb1", "/dev/vdc1", "/dev/sda1", "/dev/vdb3", "/dev/dm-0"] {
-            mk(d);
-        }
-        std::fs::create_dir_all(root.join("dev/md")).unwrap();
-        std::os::unix::fs::symlink("../md127", root.join("dev/md/root")).unwrap();
-        std::fs::create_dir_all(root.join("dev/mapper")).unwrap();
-        std::os::unix::fs::symlink("../dm-0", root.join("dev/mapper/cryptroot")).unwrap();
-        // The old disk's array at the layout's node: on sda1, not on the targets.
-        mk("/sys/class/block/sda1/holders/md127");
-        let (ok, err) = check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]);
-        assert!(!ok && err.contains("/dev/md/root is open, but not on ") && err.contains("/dev/vdb1"), "{err}");
-        // One member in it, the other not.
-        mk("/sys/class/block/vdb1/holders/md127");
-        let (ok, err) = check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]);
-        assert!(!ok && err.contains("/dev/vdc1"), "{err}");
-        mk("/sys/class/block/vdc1/holders/md127");
-        assert_eq!(check(&root, "/dev/md/root", &["/dev/vdb1", "/dev/vdc1"]), (true, String::new()));
-        // LUKS: /dev/mapper/NAME open on another device, then on the target's.
-        let (ok, err) = check(&root, "/dev/mapper/cryptroot", &["/dev/vdb3"]);
-        assert!(!ok && err.contains("not on ") && err.contains("/dev/vdb3"), "{err}");
-        mk("/sys/class/block/vdb3/holders/dm-0");
-        assert_eq!(check(&root, "/dev/mapper/cryptroot", &["/dev/vdb3"]), (true, String::new()));
-        // A name device-mapper escapes is named as its node is.
-        std::os::unix::fs::symlink("../dm-1", root.join(r"dev/mapper/data\x281\x29")).unwrap();
-        let (ok, err) = check(&root, r"/dev/mapper/data\x281\x29", &["/dev/vdb3"]);
-        assert!(
-            !ok && err.contains(r"/dev/mapper/data\x281\x29 is open, but not on "),
-            "{err}"
+        let (md, vdb1, vdc1) = ("/dev/md/root", "/dev/vdb1", "/dev/vdc1");
+        let (not_b, not_c) = (not_on(md, vdb1), not_on(md, vdc1));
+        let both = format!(
+            "$ opened md127 {md} /dev/sda1 # the old disk's\n{not_b}
+             $ opened md127 {md} {vdb1}\n{not_c}
+             $ opened md127 {md} {vdc1}"
         );
-        // Named as it is, whatever sh reads into its name.
-        let odd = "/dev/mapper/o'd \"$x`y\\cz";
-        let (ok, err) = check(&root, odd, &["/dev/vdb3"]);
-        assert!(!ok && err.contains(&format!("{odd} is open, but not on ")), "{err}");
-        let _ = std::fs::remove_dir_all(&root);
+        story(md, &[vdb1, vdc1], &both);
+        // A member by a link to it, a node by its kernel's name.
+        let by_link = "$ mkdir /dev/vg; ln -s ../vdb3 /dev/vg/lv; opened dm-0 /dev/x /dev/vdb3";
+        story("/dev/dm-0", &["/dev/vg/lv"], by_link);
+        // Named as its node is, whatever sh or its echo reads into that.
+        for node in [r"/dev/mapper/a\x28b\x29", &format!("/dev/mapper/{ODD}")] {
+            let said = not_on(node, "/dev/vdb3");
+            story(node, &["/dev/vdb3"], &format!("$ :\n{said}"));
+        }
+    }
+
+    /// Which arrays go without a member: those whose level can, with a UUID
+    /// that each member can be asked for.  Their read-backs only warn.
+    #[test]
+    fn arrays_that_go_without_a_member() {
+        for (levels, of_0_to_5) in [
+            ("raid1", [0, 0, 1, 2, 3, 4]),
+            ("raid4 raid5 raid10", [0, 0, 1, 1, 1, 1]),
+            ("raid6", [0, 0, 1, 2, 2, 2]),
+            ("raid0 linear ", [0; 6]),
+        ] {
+            for level in levels.split(' ') {
+                let miss = [0, 1, 2, 3, 4, 5].map(|members| can_miss(level, members));
+                assert_eq!(miss, of_0_to_5, "{level}");
+            }
+        }
+        let mdadms = "bc000000:00004000:80000000:0000000a";
+        let dashed = "BC000000-0000-4000-8000-00000000000A";
+        assert_eq!(mdadm_uuid(dashed).as_deref(), Some(mdadms));
+        for uuid in ["", &mdadms[1..], &format!("{mdadms}0")] {
+            assert_eq!(mdadm_uuid(uuid), None, "{uuid}");
+        }
+        // (The UUID is md0's: md1 after it can go without one all the same.)
+        for (change, md0, md1) in [
+            (("raid1", "raid5"), true, true),
+            (STRIPED, false, false),
+            (NO_UUID, false, true),
+            ((NO_UUID.0, r#""uuid": "4""#), false, true),
+        ] {
+            let steps = open(&dump("debian13-stack", &[change]), &[], "sdq");
+            let warns = [0, 1, 2, 3, 4, 5].map(|i| steps[i].warns);
+            assert_eq!(warns, [md0, md0, md0, md1, md1, md1], "{change:?}");
+        }
     }
 
     const U: &str = "a1a1a1a1:00004000:80000000:0000beef";
 
-    /// mdadm, of members that are files in DEV: the array's UUID and how many
-    /// changes they were told of.  It takes those told of the most.
-    const MDADM: &str = r#"mdadm() { case $1 in
-        --examine) set -- $(cat "$3"); echo "MD_UUID=$1" ;;
-        --stop) [ ! -e "$R/busy" ] || { echo "mdadm: Cannot get exclusive access to $2" >&2; return 1; }
-            rm -f "$R"/sys/class/block/*/holders/"${2##*/}" "$R"/dev/md/0; rm -rf "$R/sys/class/block/${2##*/}" ;;
-        --assemble) shift 4; most=$(cat "$@" | cut -d' ' -f2 | sort -n | tail -n1)
-            ln -s ../md127 "$R/dev/md/0"
-            for x; do set -- $(cat "$x"); [ "$2" -ne "$most" ] || holds "${x##*/}"; done ;;
-        esac; }
-        holds() { mkdir -p "$R/sys/class/block/$1/holders" "$R/sys/class/block/md127/slaves"; : >"$R/sys/class/block/$1/holders/md127"; : >"$R/sys/class/block/md127/slaves/$1"; }"#;
+    /// mdadm, of members that are files in /dev: the array's UUID, and how
+    /// many changes they were told of.  It takes those told of the most.
+    const MDADM: &str = r#"case $1 in
+        --examine) read -r uuid _ <"$3"
+            [ "$uuid" ] && echo "MD_UUID=$uuid" || echo "mdadm: No md superblock detected on $3." >&2 ;;
+        --stop) [ ! -e /dev/busy ] || { echo "mdadm: $2 is busy" >&2; exit 1; }; closed ;;
+        --assemble)
+            node=$2; shift 4; most=$(cat "$@" | cut -d' ' -f2 | sort -n | tail -n1)
+            for m; do shift; read -r _ told <"$m"; [ "$told" != "$most" ] || set -- "$@" "$m"; done
+            opened md127 "$node" "$@"; did "from" $(ls /sys/class/block/md127/slaves) ;;
+        esac"#;
 
-    /// An array of vdb3 and vdc3 is opened from the members that have it all.
-    /// So is one that is there already without one of them, as somebody may
-    /// have started the wrong one; but not while it's in use, nor another
-    /// disk's of that name.
+    /// An array of sdq2 and sdr2 is opened from the members that have it
+    /// all.  So is one that is there already without one of them, as
+    /// somebody may have started the wrong one; but not while it's in use,
+    /// nor another disk's of that name.
     #[test]
     fn an_array_opens_without_a_member_that_is_behind() {
-        let t = crate::testutil::TempDir::new("open-without");
-        let root = t.path().to_str().unwrap();
-        for d in ["dev/md", "sys/class/block"] {
-            std::fs::create_dir_all(t.path().join(d)).unwrap();
-        }
-        std::fs::write(t.path().join("dev/md127"), "").unwrap();
-        let node = format!("{root}/dev/md/0");
-        let ms = ["vdb3", "vdc3"].map(|x| format!("{root}/dev/{x}"));
-        let script = without_some(
-            &node,
-            U,
-            &ms.each_ref().map(String::as_str),
-            &format!("mdadm --assemble {node} --run --uuid={U}"),
-        )
-        .replace("/sys/class/block/", &format!("{root}/sys/class/block/"));
-        let sh = |script: &str| {
-            let all = format!("R={root}\n{MDADM}\n{script}");
-            let o = Command::new("sh").args(["-c", &all]).output().unwrap();
-            let err = String::from_utf8(o.stderr).unwrap().replace(root, "");
-            (o.status.code().unwrap(), err)
-        };
-        let holds = || {
-            ["sda3", "vdb3", "vdc3"]
-                .into_iter()
-                .filter(|m| {
-                    t.path()
-                        .join(format!("sys/class/block/{m}/holders/md127"))
-                        .exists()
-                })
-                .collect::<Vec<_>>()
-        };
-        let member = |m: &str, says: &str| {
-            std::fs::write(t.path().join("dev").join(m), format!("{says}\n")).unwrap()
-        };
+        let node = (r#""devname": "0""#, r#""devname": "a'b $x""#);
+        let uuid = ("bc000000:00004000:80000000:00000004", U);
+        let dump = dump("debian13-stack", &[uuid, node]);
+        let steps = open(&dump, &[], "sdq");
+        // The node's name: to sh, to mdadm, and in the messages, without the $.
+        let (word, md, named) = (r"'/dev/md/a'\''b $x'", "/dev/md/a'b $x", "/dev/md/a'b x");
+        let looks = "mdadm|--examine|--export|/dev/sdq2\nmdadm|--examine|--export|/dev/sdr2";
+        let alone = format!("{looks}\nmdadm|--assemble|{md}|--run|--uuid={U}|/dev/sdq2");
+        let again = format!("{looks}\nmdadm|--stop|/dev/md127");
+        let both = format!("mdadm|--assemble|{md}|--run|--uuid={U}|/dev/sdq2|/dev/sdr2");
         let without = |m: &str| {
             format!(
-                "warning: /dev/md/0 runs without /dev/{m}, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock /dev/{m}, then mdadm /dev/md/0 --add /dev/{m}, copies it all there again\n"
+                "warning: {named} runs without /dev/{m}, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock /dev/{m}, then mdadm {named} --add /dev/{m}, copies it all there again"
             )
         };
-        let stop = "mdadm --stop /dev/md127";
-        member("vdb3", &format!("{U} 17"));
-        for (second, holding, said) in [
-            (format!("{U} 17"), &["vdb3", "vdc3"][..], String::new()),
-            (format!("{U} 9"), &["vdb3"], without("vdc3")),
-            (format!("{U} 21"), &["vdc3"], without("vdb3")),
-            ("0:0:0:0 40".into(), &["vdb3"], without("vdc3")),
-            (String::new(), &["vdb3"], without("vdc3")),
-        ] {
-            member("vdc3", &second);
-            // Not there yet; there as it left it; then by hand, from vdc3 alone.
-            assert_eq!(sh(&script), (0, said.clone()), "{second}");
-            assert_eq!(sh(&script), (0, said.clone()), "{second}: again");
-            assert_eq!(holds(), holding, "{second}");
-            sh(&format!("{stop}; ln -s ../md127 {node}; holds vdc3"));
-            if second.starts_with(U) {
-                assert_eq!(sh(&script), (0, said), "{second}: by hand");
-                assert_eq!(holds(), holding, "{second}: by hand");
-            }
-            sh(stop);
-        }
-        // In use, it is as it was.
-        member("vdc3", &format!("{U} 21"));
-        sh(&format!(
-            "ln -s ../md127 {node}; holds vdb3; : >{root}/busy"
-        ));
-        let (code, err) = sh(&script);
-        assert!(
-            code == 1 && err.ends_with("close what is on /dev/md127, then run open again\n"),
-            "{err}"
+        let (no_q, no_r) = (without("sdq2"), without("sdr2"));
+        let old = "(another disk's): left alone; close it, then run open again\nexit 1";
+        let in_use = "mdadm: /dev/md127 is busy
+            close what is on /dev/md127, then run open again\nexit 1";
+        let sys = Rescue::new();
+        assert_eq!(sys.sh(&format!("does mdadm {}", shell_quote(MDADM))), "");
+        // A member's name that sh reads something into.
+        let member = format!("/dev/{ODD}2");
+        let [odd_looks, odd_both] = [looks, &both].map(|did| did.replace("/dev/sdq2", &member));
+        let member = shell_quote(&member);
+        let story = format!(
+            "$ echo {U} 17 >{member}; echo {U} 17 >/dev/sdr2\n{odd_looks}\n{odd_both}\nfrom {ODD}2 sdr2
+             $ :\n{odd_looks}"
         );
-        assert_eq!(holds(), ["vdb3"]);
-        // On an old disk, alone or with one of ours.
-        for (ours, said) in [
-            (
-                "true",
-                "/dev/md/0 is open, but not on /dev/vdb3 /dev/vdc3 (another disk's)",
-            ),
-            ("holds vdc3", "close what is on /dev/md127"),
-        ] {
-            sh(&format!(
-                "rm -f {root}/busy; {stop}; ln -s ../md127 {node}; holds sda3; {ours}; : >{root}/busy"
-            ));
-            let (code, err) = sh(&script);
-            assert!(code == 1 && err.contains(said), "{err}");
-        }
-        // Neither is there.
-        sh(&format!("rm -f {root}/busy; {stop}"));
-        member("vdb3", "");
-        member("vdc3", "");
-        assert_eq!(
-            sh(&script),
-            (
-                1,
-                "/dev/md/0: none of its members is there: nothing opened\n".into()
-            )
+        sys.story(step(&open(&dump, &[], ODD), "md array md0"), &story);
+        let story = format!(
+            "$ closed; echo {U} 17 >/dev/sdq2; echo {U} 17 >/dev/sdr2\n{looks}\n{both}\nfrom sdq2 sdr2
+             $ : # there, whole\n{looks}
+             $ closed; opened md127 {word} /dev/sdr2 # by hand\n{again}\n{both}\nfrom sdq2 sdr2
+             $ closed; opened md127 /dev/md127_0 /dev/sdq2 # by udev\n{again}\n{both}\nfrom sdq2 sdr2
+             $ closed; echo {U} 9 >/dev/sdr2 # behind\n{looks}\n{both}\nfrom sdq2\n{no_r}
+             $ : # there without it: mdadm chooses again\n{again}\n{both}\nfrom sdq2\n{no_r}
+             $ closed; opened md127 {word} /dev/sdr2 # the wrong half\n{again}\n{both}\nfrom sdq2\n{no_r}
+             $ closed; echo {U} 21 >/dev/sdr2 # sdq2 is behind\n{looks}\n{both}\nfrom sdr2\n{no_q}
+             $ closed; opened md127 {word} /dev/sdq2\n{again}\n{both}\nfrom sdr2\n{no_q}
+             $ closed; echo {U}0 40 >/dev/sdr2 # another array's\n{alone}\nfrom sdq2\n{no_r}
+             $ : # there, on all that are its own\n{looks}\n{no_r}
+             $ closed; echo >/dev/sdr2 # blank\n{alone}\nfrom sdq2\n{no_r}
+             $ closed; opened md127 {word} /dev/sdq2 /dev/sda2 # sda2: an old disk's\n{looks}\n{named} is open, but not on /dev/sdr2 {old}
+             $ echo {U} 17 >/dev/sdr2; closed; opened md127 {word} /dev/sda2\n{looks}\n{named} is open, but not on /dev/sdq2 /dev/sdr2 {old}
+             $ closed; opened md127 {word} /dev/sda2 /dev/sdq2 /dev/sdr2 # one was added since\n{looks}
+             $ closed; opened md127 {word} /dev/sdr2; : >/dev/busy\n{again}\n{in_use}
+             $ closed; echo >/dev/sdq2; echo >/dev/sdr2\n{looks}\n{named}: none of its members is there: nothing opened\nexit 1
+             $ echo {U} 17 >/dev/sdr2; does mdadm 'case $1 in --examine) echo MD_UUID={U} ;; *) exit 3 ;; esac'\n{looks}\n{both}\nexit 3
+             $ mkdir -p /sys/class/block/sdq2/holders; rmdir /dev/md; does mdadm '[ $1 != --examine ] || echo MD_UUID={U}' # no node, though it ends well\n{looks}\n{both}\n{named} is open, but not on /dev/sdq2 /dev/sdr2 {old}"
         );
+        sys.story(step(&steps, "md array md0"), &story);
     }
 
     /// The same with mdadm's own arrays, of each kind that can do without a
@@ -989,5 +1218,314 @@ mod tests {
             }
             ok(&format!("mdadm --zero-superblock {all}"));
         }
+    }
+
+    /// Any other array is assembled from all its members, after what holds
+    /// one of them is stopped, unless its node is there; then it must be on
+    /// all of them.
+    #[test]
+    fn an_array_opens_with_all_its_members() {
+        let node = (r#""devname": "0""#, r#""devname": "@""#);
+        let dump = odd(&dump("debian13-stack", &[STRIPED, node]), "@");
+        let steps = open(&dump, &[], ODD);
+        let (md, member) = (format!("/dev/md/{ODD}"), format!("/dev/{ODD}2"));
+        let assemble = format!(
+            "mdadm|--assemble|{md}|--run|--uuid=bc000000:00004000:80000000:00000004|{member}|/dev/sdr2"
+        );
+        let (no_first, no_second) = (not_on(&md, &member), not_on(&md, "/dev/sdr2"));
+        // Its UUID unknown, by its members alone.
+        let steps_by_members = open(&changed(&dump, &[NO_UUID]), &[], ODD);
+        let story = format!("$ :\nmdadm|--assemble|{md}|--run|{member}|/dev/sdr2\n{no_first}");
+        Rescue::new().story(step(&steps_by_members, "md array md0"), &story);
+        let (md, member) = (shell_quote(&md), shell_quote(&member));
+        let story = format!(
+            "$ does mdadm '[ $1 = --stop ] || opened md127 \"$2\" \"$5\" \"$6\"'\n{assemble}
+             $ : # there
+             $ closed; opened md126 /dev/x {member}; opened md125 /dev/y /dev/sdr2; opened dm-3 /dev/z /dev/sdr2; ln -s gone /sys/class/block/sdr2/holders/md1 # by udev; an LV; one just gone\nmdadm|--stop|/dev/md126\nmdadm|--stop|/dev/md125\n{assemble}
+             $ closed; opened md127 {md} {member} /dev/sda2\n{no_second}
+             $ closed; opened md127 {md} /dev/sda2 /dev/sdr2\n{no_first}
+             $ closed; does mdadm 'opened md127 \"$2\" \"$5\"' # it leaves one out\n{assemble}\n{no_second}
+             $ closed; does mdadm 'exit 2'\n{assemble}\nexit 2
+             $ opened md126 /dev/x /dev/sdr2 # in use\nmdadm|--stop|/dev/md126\nclose what is on /dev/md126, then run open again\nexit 1"
+        );
+        Rescue::new().story(step(&steps, "md array md0"), &story);
+    }
+
+    /// cryptsetup is given the key load has, or asks; an open mapping is
+    /// left as it is, if it is on this container.
+    #[test]
+    fn a_container_is_opened_unless_it_is_open() {
+        let dump = odd(&sample::fittable_lvm(true), "cryptroot");
+        let asked = changed(&dump, &[(r#""/etc/keys/root.key""#, "null")]);
+        let node = r"/dev/mapper/o\x27d\x20\x22\x24x\x60y\x5ccz";
+        let part = format!("/dev/{ODD}3");
+        let (no, word) = (not_on(node, &part), shell_quote(&part));
+        let given = format!("{ODD}=/k/{ODD}");
+        let given = &["--key-file", &given][..];
+        for (dump, args, key) in [
+            (&dump, given, &*format!("--key-file=/k/{ODD}|")),
+            (&dump, &[], &format!("--key-file=/run/bko-holt/keys/{ODD}|")),
+            (&asked, &[], ""),
+        ] {
+            let opens = format!("cryptsetup|open|{key}{part}|{ODD}");
+            // (Its exit code stays its own: 2 is a wrong key, to exec.rs.)
+            let story = format!(
+                "$ does cryptsetup 'exit 2'\n{opens}\nexit 2
+                 $ does cryptsetup '' # it opens nothing, and doesn't say so\n{opens}\n{no}
+                 $ opened dm-0 '{node}' {word}
+                 $ closed; opened dm-0 '{node}' /dev/sda3\n{no}"
+            );
+            Rescue::new().story(step(&open(dump, args, ODD), "LUKS on "), &story);
+        }
+    }
+
+    /// Assemble's vgcfgrestore of a group that an open mapping is called
+    /// like knows it by its name, as device-mapper has it, and its
+    /// container's UUID (load/vgname.rs).
+    #[test]
+    fn an_opened_container_is_on_record() {
+        // A second one beside it, on what is the swap partition.
+        let swap = r#""swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002""#;
+        let luks = swap.replace("swap", "crypto_LUKS");
+        let dms = r#""dm_devices": ["#;
+        let two = r#""dm_devices": [{"name": "dm-3", "kind": "dm", "slaves": ["vda2"], "dm": {"dm_name": "vg0-b", "target": "crypt"}}, "#;
+        let changes = [(swap, &*luks), (dms, two), ("cryptroot", "vg0-(1)")];
+        let dump = changed(&sample::fittable_lvm(true), &changes);
+        let built = plan(&dump, &[], "sdq", "rpool");
+        let words = built.stage(Stage::Assemble).iter().flat_map(|c| &c.argv);
+        let mappings: Vec<&String> = words.filter(|w| w.contains("/CRYPT-LUKS2-")).collect();
+        let want = [
+            "vg0-b/CRYPT-LUKS2-5e5e5e5e000040008000000000000002-",
+            r"vg0-\x281\x29/CRYPT-LUKS2-a3a3a3a3000040008000000000000003-",
+        ];
+        assert_eq!(mappings, want);
+    }
+
+    /// The group is activated on its own devices alone, its skipped LVs too,
+    /// after each LV that close made read-only is writable again.
+    #[test]
+    fn a_group_is_activated_with_its_lvs_writable() {
+        let dump = changed(&sample::fittable_lvm(false), &[READ_ONLY]);
+        let steps = open(&dump, &[], ODD);
+        let only = format!("--devicesfile||--devices|/dev/{ODD}3");
+        let asks = format!("lvs|{only}|--noheadings|-o|lv_permissions|vg0/root");
+        let sets = format!("{asks}\nlvchange|{only}|--permission|rw|vg0/root");
+        let story = format!(
+            "$ does lvs 'echo \"  writeable\"'\n{asks}
+             $ does lvs 'echo \"  read-only\"'\n{sets}
+             $ does lvchange 'exit 5'\n{sets}\nexit 5
+             $ does lvs 'echo \"  read-only\"; exit 4'\n{asks}\nexit 4"
+        );
+        Rescue::new().story(step(&steps, "vg0/root: writable"), &story);
+        let activate = step(&steps, "volume group vg0").argv.join("|");
+        let words = format!("vgchange|{only}|--activate|y|--ignoreactivationskip|vg0");
+        assert_eq!(activate, words);
+    }
+
+    /// Where the fit is fill or fill-lv, the LV that only one of them grows
+    /// must be this plan's size, or its group isn't activated.
+    #[test]
+    fn a_group_of_the_other_fit_is_not_activated() {
+        let two_groups = dump("vanilla3", &[]);
+        let dump = odd(&sample::fittable_lvm(false), "vda");
+        let disk = format!("b{ODD}");
+        let asks = format!(
+            "lvs|--devicesfile||--devices|/dev/{disk}3|--noheadings|--nosuffix|--units|b|-o|lv_size|vg0/root"
+        );
+        for (fit, other) in [("fill", "fill-lv"), ("fill-lv", "fill")] {
+            let steps = open(&dump, &["--fit", &format!("{ODD}={fit}")], &disk);
+            let [five, none] = ["5", ""].map(|bytes| format!(
+                "{asks}\n{ODD} -> /dev/{disk}: the table there is this layout's, and vg0/root is {bytes} bytes there, this plan makes it 13639876608 bytes (12.7 GiB): --fit {ODD}={other} made it; run the stages with the fit that wrote it, or --erase /dev/{disk} to start again\nexit 1"
+            ));
+            let story = format!(
+                "$ does lvs 'echo \"  13639876608\"'\n{asks}
+                 $ does lvs 'echo \"  13639876608\"; exit 5'\n{asks}\nexit 5
+                 $ does lvs 'echo \"  5\"'\n{five}
+                 $ does lvs '' # it says nothing\n{none}"
+            );
+            Rescue::new().story(step(&steps, "vg0/root: this plan's size"), &story);
+        }
+        // Any other fit writes a table of its own; another group has no such LV.
+        for (fit, gates) in [("vda=50", 0), ("vda=fill", 1)] {
+            let steps = open(&two_groups, &["--fit", fit], "sdq");
+            let words = steps.iter().flat_map(|c| &c.argv);
+            let asks = words.filter(|w| w.contains("lv_size")).count();
+            assert_eq!(asks, gates, "{fit}");
+        }
+    }
+
+    /// The pool comes from its own devices alone, by its GUID where it has
+    /// the source's, else by name, under the name it has here; and with the
+    /// source's hostid in spl meanwhile, one load at a time.
+    #[test]
+    fn a_pool_is_imported_unless_it_is() {
+        let linux = dump("ubuntu26-zfsmirror", &[]);
+        let no_hostid = changed(&linux, &[(r#""hostid": 100000004"#, r#""hostid": null"#)]);
+        let no_guid = changed(&no_hostid, &[NO_GUID]);
+        let illumos = dump("omnios58-mirror", &[]);
+        let sys = Rescue::new();
+        let spl = "/sys/module/spl/parameters/spl_hostid";
+        let none = "{ echo no such pool >&2; exit 1; }";
+        let finds = format!("does zpool '[ $1 = import ] || {none}; did finds $(cat {spl})'");
+        let loaded = format!("mkdir -p $(dirname {spl}); echo 7 >{spl}; {finds}");
+        assert_eq!(sys.sh(&loaded), "");
+        let import = |dump: &str, here: &str| {
+            let steps = plan(dump, &["--target", &format!("/t/{ODD}")], ODD, here).open;
+            let pool = step(&steps, "ZFS pool rpool");
+            (pool.clone(), sys.did(&pool.argv))
+        };
+        let asks = "zpool|list|-H|-o|name|";
+        let words = format!("zpool|import|-f|-N|-o|cachefile=none|-R|/t/{ODD}|-d|");
+        let devs = format!("{words}/dev/{ODD}3|-d|/dev/sdr3");
+        let dsk = format!("{words}/dev/dsk");
+        let id = "10000000000000000001";
+        for (dump, here, want) in [
+            (&no_hostid, "rpool", format!("rpool\n{devs}|{id}")),
+            (&no_hostid, ODD, format!("{ODD}\n{devs}|-t|{id}|{ODD}")),
+            (&no_guid, "rpool", format!("rpool\n{devs}|rpool")),
+            // Its -d takes a directory only.
+            (&illumos, "rpool", format!("rpool\n{dsk}|rpool")),
+            (&illumos, ODD, format!("{ODD}\n{dsk}|-t|rpool|{ODD}")),
+        ] {
+            let (pool, did) = import(dump, here);
+            assert_eq!(did, format!("{asks}{want}\nfinds 7\n"));
+            assert_eq!((pool.warns, pool.may_lack), (false, &[][..]));
+        }
+        let (pool, did) = import(&linux, "rpool");
+        assert!(pool.warns && pool.may_lack == ["flock", "modprobe", "cat"]);
+        let imports = format!("{asks}rpool\nflock|9\n{devs}|{id}\n");
+        assert_eq!(did, format!("{imports}finds 100000004\n"));
+        let kept = format!("$ grep -qx 7 {spl} || did it is not given back; does zpool");
+        let story = format!("{kept} 'exit 6'\n{imports}exit 6\n{kept} 'echo rpool'\n{asks}rpool");
+        sys.story(&pool, &story);
+    }
+
+    /// What comes after the import: each encryption root's key, the
+    /// mountpoint of a pool that has another name here, and the zvols'
+    /// nodes, which are udev's.
+    #[test]
+    fn a_pools_keys_mountpoint_and_volumes() {
+        let by_default = (r#""source": "local""#, r#""source": "default""#);
+        let zvol = r#""/dev/zvol/rpool/keystore""#;
+        let two = format!("{zvol}, \"/dev/zvol/rpool/a\"");
+        let linux = dump("ubuntu26-zfsmirror", &[by_default, (zvol, &two)]);
+        let freebsd = changed(&linux, &[(r#""os": {"#, r#""os": { "family": "freebsd","#)]);
+        let key = format!("rpool=/k/{ODD}");
+        let after_import = |dump: &str, here: &str| {
+            let mut steps = plan(dump, &["--key-file", &key], "sdq", here).open;
+            let imports = |c: &Cmd| c.argv.concat().contains("zpool import");
+            steps.split_off(steps.iter().position(imports).unwrap() + 1)
+        };
+        let renamed = after_import(&linux, ODD);
+        let asks = format!("zfs|get|-H|-o|value|keystatus|{ODD}");
+        let loads = format!("{asks}\nzfs|load-key|-L|file:///k/{ODD}|{ODD}");
+        let story = format!(
+            "$ does zfs '[ $1 != get ] || echo unavailable'\n{loads}
+             $ does zfs 'exit 255'\n{loads}\nexit 255
+             $ does zfs 'echo available'\n{asks}"
+        );
+        Rescue::new().story(&renamed[0], &story);
+        assert_eq!(renamed[1].argv, ["zfs", "set", "mountpoint=/rpool", ODD]);
+        let why = format!("{ODD} mounts where rpool does, as assemble set it");
+        assert_eq!(renamed[1].why, Some(why));
+        // Not set where the pool has its own name, not waited for off Linux.
+        assert_eq!(renamed[2].may_lack, ["udevadm"]);
+        let own_name = after_import(&linux, "rpool");
+        step(&own_name[1..2], "udev links /dev/zvol/rpool/keystore ");
+        step(&own_name[2..3], "udev links /dev/zvol/rpool/a ");
+        let freebsd = after_import(&freebsd, "rpool");
+        assert!(freebsd.iter().all(|c| c.may_lack.is_empty()));
+    }
+
+    /// A disk's name that sh and grep read something into, but its echo
+    /// nothing and `mount -p` as one word.
+    const DISK: &str = "a\"b$x'*";
+
+    /// `geli attach` with assemble's key, or asking, unless it's attached.
+    #[test]
+    fn a_provider_is_attached_unless_it_is() {
+        let dump = dump("freebsd15-geli", &[]);
+        let file = format!("vtbd0p3=/k/{ODD}");
+        let eli = shell_quote(&format!("/dev/{DISK}p3.eli"));
+        for (args, key) in [
+            (&[][..], String::new()),
+            (&["--key-file", &file], format!("-j|/k/{ODD}|")),
+        ] {
+            let attach = format!("geli|attach|{key}/dev/{DISK}p3");
+            let fails = format!("$ does geli 'exit 1'\n{attach}\nexit 1");
+            let story = format!("$ :\n{attach}\n{fails}\n$ mkdir {eli}");
+            Rescue::new().story(step(&open(&dump, args, DISK), "GELI on "), &story);
+        }
+    }
+
+    /// A UFS is checked whole, again until no file is without a name.
+    #[test]
+    fn a_ufs_cut_off_is_put_right() {
+        let steps = open(&dump("freebsd15-geli-ufs", &[]), &[], DISK);
+        let dev = format!("/dev/{DISK}p3.eli");
+        // (There is another node that its name, bare, means too.)
+        let (word, like) = (shell_quote(&dev), shell_quote(&dev.replace('*', "_")));
+        let repair = format!("fsck_ffs|-fp|{dev}");
+        let round = format!("{repair}\nfsck_ffs|-fn|{dev}\n");
+        let (three, twenty) = (round.repeat(3), round.repeat(20));
+        let bad = format!(
+            "{dev}: its file system was cut off in the middle of a write, and fsck_ffs -fp can't put it right: start again (bko-rescue's Start again, or --only partition with --erase and the disk's name)\nexit 1"
+        );
+        // -fn finds such a file until -fp ($n times by now) has run $last times.
+        let fsck = "n=$(grep -c -e -fp \"$R/did\"); [ $1 = -fp ] || [ $n -ge $last ] || echo UNREF FILE I=5";
+        let story = format!(
+            "$ : # it isn't there
+             {dev} isn't there: the restore was to another disk, or that disk has another name now (disks are numbered anew at each start)\nexit 1
+             $ mkdir {word} {like}; does fsck_ffs 'last=1; {fsck}'\nmount|-p\n{round}
+             $ does fsck_ffs 'last=3; {fsck}'\nmount|-p\n{three}
+             $ does fsck_ffs 'last=21; {fsck}'\nmount|-p\n{twenty}{bad}
+             $ does fsck_ffs 'last=9; {fsck}; [ $1$n != -fp2 ] || exit 8'\nmount|-p\n{round}{repair}\n{bad}
+             $ does fsck_ffs ''; does mount 'cat /run/mounts'; echo {word}s /x ufs rw >/run/mounts\nmount|-p\n{round}
+             $ echo {word} / ufs rw 1 1 >>/run/mounts\nmount|-p"
+        );
+        Rescue::new().story(step(&steps, "vtbd0p3.eli: UFS on "), &story);
+    }
+
+    /// bioctl attaches the volume, unless it's attached, and only on a chunk
+    /// with softraid metadata: on any other it would make a new one.  It
+    /// gets the passphrase as assemble's did: in a copy, mode 600 and with a
+    /// newline, gone however bioctl ends.
+    #[test]
+    fn a_softraid_volume_is_attached_unless_it_is() {
+        let file = format!("sd1=/run/{ODD}");
+        let asked = open(&softraid(), &[], DISK);
+        let given = open(&softraid(), &["--key-file", &file], DISK);
+        assert_eq!((asked.len(), given.len()), (2, 3));
+        let keys = "/run/bko-holt/keys";
+        assert_eq!(given[1].argv.join("|"), format!("mkdir|-p|-m|700|{keys}"));
+
+        let bioctl = format!("bioctl|softraid0\nbioctl|-c|C|-l|/dev/{DISK}a");
+        let with_copy = format!("{bioctl}|-p|{keys}/sd1.pass|softraid0");
+        let none = format!(
+            "bioctl|softraid0\n/dev/{DISK}a: no softraid metadata on it, so there is no volume to attach; left alone\nexit 1"
+        );
+        let raw = shell_quote(&format!("/dev/r{DISK}a"));
+        let file = shell_quote(&format!("/run/{ODD}"));
+        let sys = Rescue::new();
+        let story = format!(
+            "$ : # there is no such chunk\n{none}
+             $ echo marcCRAM >{raw} # not at block 16\n{none}
+             $ printf '%08192dmarcCRAMx' 0 >{raw}\n{bioctl}|softraid0
+             $ does bioctl 'exit 7'\n{bioctl}|softraid0\nexit 7
+             $ printf '0:0.0 noencl <%s0>' {raw} | sed 's|/dev/r||' >/run/listed; does bioctl '[ $# != 1 ] || cat /run/listed'\n{bioctl}|softraid0
+             $ printf '0:1.0 noencl <%s>' {raw} | sed 's|/dev/r||' >>/run/listed\nbioctl|softraid0"
+        );
+        sys.story(&asked[1], &story);
+        let story = format!(
+            "$ mkdir -p {keys}; printf 'a pass' >{file}; does bioctl ''\n{with_copy}
+             $ does bioctl '[ $# = 1 ] || {{ did $(stat -c %a $6; wc -l <$6; cat $6); exit 9; }}'\n{with_copy}\n600 1 a pass\nexit 9
+             $ [ -z \"$(ls {keys})\" ] || did the copy is there; does bioctl '[ $# = 1 ] || rm \"$6\"' # so bioctl did\n{with_copy}"
+        );
+        sys.story(&given[2], &story);
+        // Without the passphrase's file bioctl isn't asked.  (What cat says of
+        // it is cat's own.)
+        let quiet = format!("({}) 2>/dev/null", given[2].argv[2]);
+        let story = format!("$ rm {file}\nbioctl|softraid0\nexit 1");
+        sys.story(&Cmd::new(&["sh", "-c", &quiet]), &story);
     }
 }

@@ -176,29 +176,6 @@ fn read_checked(src: &Source, running: &[u8]) -> Result<Vec<(String, Vec<u8>, St
     Ok(out)
 }
 
-/// Writes BYTES as NAME in DIR, mode MODE: `.NAME.new` made new (never
-/// through a link), synced, renamed over NAME.
-fn put(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let tmp = dir.join(format!(".{name}.new"));
-    let p = dir.join(name);
-    let _ = std::fs::remove_file(&tmp);
-    let w = (|| {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &p)
-    })();
-    w.map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("can't write {}: {e}", p.display())
-    })
-}
-
 /// The nearest of P and the folders above it that is there.
 fn nearest(p: &Path) -> &Path {
     let mut at = p;
@@ -290,6 +267,29 @@ fn occupied(at: &Path) -> Result<bool, Stop> {
     }
 }
 
+/// Writes BYTES as NAME in DIR, mode MODE: `.NAME.new` made new (never
+/// through a link), synced, renamed over NAME.
+fn put(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let tmp = dir.join(format!(".{name}.new"));
+    let p = dir.join(name);
+    let _ = std::fs::remove_file(&tmp);
+    let w = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &p)
+    })();
+    w.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("can't write {}: {e}", p.display())
+    })
+}
+
 /// DIR and each missing folder above it made, 0755 whatever the umask.
 fn make_dirs(dir: &Path) -> Result<(), Stop> {
     let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
@@ -301,6 +301,17 @@ fn make_dirs(dir: &Path) -> Result<(), Stop> {
             .map_err(|e| fail(format!("can't make {}: {e}", d.display())))?;
     }
     Ok(())
+}
+
+/// P removed, whatever it is, if it is there: never a link followed.
+fn remove(p: &Path) -> Result<bool, Stop> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(_) => return Ok(false),
+    }
+    .map_err(|e| fail(format!("can't remove {}: {e}", p.display())))?;
+    Ok(true)
 }
 
 /// FROM put at TO in one step: exchanged with what is at TO
@@ -373,6 +384,29 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn exchange(_a: &Path, _b: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from_raw_os_error(38))
+}
+
+/// A link to TO in DIR, by TO's name: made, or one to elsewhere replaced.
+/// (`occupied` was asked before: what isn't a link is not ours.)
+fn link(to: &Path, dir: &Path) -> Result<Vec<String>, Stop> {
+    let name = to.file_name().unwrap_or_default();
+    let at = dir.join(name);
+    if std::fs::read_link(&at).is_ok_and(|now| now == to) {
+        return Ok(Vec::new());
+    }
+    make_dirs(dir)?;
+    let tmp = dir.join(format!(".{}.new", name.display()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(to, &tmp)
+        .and_then(|()| std::fs::rename(&tmp, &at))
+        .map_err(|e| {
+            fail(format!(
+                "can't link {} to {}: {e}",
+                at.display(),
+                to.display()
+            ))
+        })?;
+    Ok(vec![format!("{} links to {}", at.display(), to.display())])
 }
 
 /// A bundle written and checked, not yet in its place (`stage`): setup
@@ -561,15 +595,18 @@ pub fn stage(
     Ok(staged)
 }
 
-/// P removed, whatever it is, if it is there: never a link followed.
-fn remove(p: &Path) -> Result<bool, Stop> {
-    match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
-        Ok(_) => std::fs::remove_file(p),
-        Err(_) => return Ok(false),
-    }
-    .map_err(|e| fail(format!("can't remove {}: {e}", p.display())))?;
-    Ok(true)
+/// `stage`, then `commit`: SRC installed into DEST, linked from LINKS.
+///
+/// # Errors
+///
+/// As theirs.
+pub fn install(
+    src: &Source,
+    dest: &Path,
+    links: Option<&Links>,
+    running: &[u8],
+) -> Result<Vec<String>, Stop> {
+    stage(src, dest, links, running)?.commit(links)
 }
 
 /// What a killed install left beside DEST removed: the bundle it was
@@ -633,43 +670,6 @@ pub fn first_on_path(sbin: &Path, ours: &Path) -> Option<String> {
             at.display()
         )
     })
-}
-
-/// `stage`, then `commit`: SRC installed into DEST, linked from LINKS.
-///
-/// # Errors
-///
-/// As theirs.
-pub fn install(
-    src: &Source,
-    dest: &Path,
-    links: Option<&Links>,
-    running: &[u8],
-) -> Result<Vec<String>, Stop> {
-    stage(src, dest, links, running)?.commit(links)
-}
-
-/// A link to TO in DIR, by TO's name: made, or one to elsewhere replaced.
-/// (`occupied` was asked before: what isn't a link is not ours.)
-fn link(to: &Path, dir: &Path) -> Result<Vec<String>, Stop> {
-    let name = to.file_name().unwrap_or_default();
-    let at = dir.join(name);
-    if std::fs::read_link(&at).is_ok_and(|now| now == to) {
-        return Ok(Vec::new());
-    }
-    make_dirs(dir)?;
-    let tmp = dir.join(format!(".{}.new", name.display()));
-    let _ = std::fs::remove_file(&tmp);
-    std::os::unix::fs::symlink(to, &tmp)
-        .and_then(|()| std::fs::rename(&tmp, &at))
-        .map_err(|e| {
-            fail(format!(
-                "can't link {} to {}: {e}",
-                at.display(),
-                to.display()
-            ))
-        })?;
-    Ok(vec![format!("{} links to {}", at.display(), to.display())])
 }
 
 #[cfg(test)]

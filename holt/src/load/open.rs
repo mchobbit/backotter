@@ -116,48 +116,110 @@ impl Builder<'_> {
 
 /// How many of its MEMBERS an md array of LEVEL runs without for sure.
 pub(crate) fn can_miss(level: &str, members: usize) -> usize {
-    let most = match level {
-        "raid1" => members,
-        "raid4" | "raid5" | "raid10" => 1,
-        "raid6" => 2,
+    let all_but_one = members.saturating_sub(1);
+    match level {
+        "raid1" => all_but_one,
+        "raid4" | "raid5" | "raid10" => all_but_one.min(1),
+        "raid6" => all_but_one.min(2),
         _ => 0,
-    };
-    most.min(members.saturating_sub(1))
+    }
 }
 
 /// The opening (sh) of an array that can do without some of MEMBERS: those
-/// that are there with its UUID are put together, by ASSEMBLE and their
-/// names, and mdadm leaves out what missed something of the others'.  One
-/// that is there already without one of them is stopped first, for mdadm to
-/// choose: somebody may have started the wrong half.  Never another disk's
-/// (`on_members`), nor one that has another disk's member too.
+/// that are there with its UUID (as mdadm prints it) are put together, by
+/// ASSEMBLE and their names, and mdadm leaves out what missed something of
+/// the others'.  One that is there already without one of them is stopped
+/// first, for mdadm to choose: somebody may have started the wrong half.
+/// Never another disk's (`on_members`), nor one that has another disk's
+/// member too.
 fn without_some(node: &str, uuid: &str, members: &[&str], assemble: &str) -> String {
-    let qn = shell_quote(node);
-    let ms: Vec<String> = members.iter().map(|d| shell_quote(d)).collect();
-    let ms = ms.join(" ");
+    // autorewritten
+    let (node_word, member_words) = (shell_quote(node), quoted(members));
+    let stop = stop_holders("\"$@\"");
+    // For the messages' "...": without what sh would read there.
     let named = node.replace(['"', '\\', '$', '`'], "");
     [
-        // What of MEMBERS it is on ($k of them), and what it is without.
-        format!("held() {{ n=$(basename \"$(readlink -f {qn})\"); k=0; out=; for m in {ms}; do b=$(basename \"$(readlink -f \"$m\")\"); if [ -e /sys/class/block/\"$b\"/holders/\"${{n:--}}\" ]; then k=$((k + 1)); else out=\"$out $m\"; fi; done; }}"),
-        format!("set --; for m in {ms}; do mdadm --examine --export \"$m\" 2>/dev/null | grep -qx MD_UUID={uuid} && set -- \"$@\" \"$m\"; done"),
-        format!("[ $# -gt 0 ] || {{ echo \"{named}: none of its members is there: nothing opened\" >&2; exit 1; }}"),
-        format!("held; if [ ! -e {qn} ] || {{ [ $k -gt 0 ] && [ $k -lt $# ]; }}; then {}; {assemble} \"$@\" || exit; held; fi", stop_holders("\"$@\"")),
-        format!("[ $k -gt 0 ] && {{ [ -z \"$out\" ] || [ \"$(ls /sys/class/block/\"$n\"/slaves | wc -l)\" -eq $k ]; }} || {{ echo \"{named} is open, but not on$out (another disk's): left alone; close it, then run open again\" >&2; exit 1; }}"),
-        format!("for m in $out; do echo \"warning: {named} runs without $m, which isn't one of its members any more, or missed what was written to the others: mdadm --zero-superblock $m, then mdadm {named} --add $m, copies it all there again\" >&2; done"),
+        // held looks at the array as it is now: $n its kernel name, $k how
+        // many of MEMBERS it is on, $out the others.  (Where NODE's directory
+        // isn't there either, readlink says nothing and $n is empty: the -
+        // then keeps `holders/` itself from counting.)
+        format!(
+            "held() {{ \
+                 n=$(basename \"$(readlink -f {node_word})\"); k=0; out=; \
+                 for m in {member_words}; do \
+                     b=$(basename \"$(readlink -f \"$m\")\"); \
+                     if [ -e /sys/class/block/\"$b\"/holders/\"${{n:--}}\" ]; \
+                     then k=$((k + 1)); \
+                     else out=\"$out $m\"; \
+                     fi; \
+                 done; \
+             }}"
+        ),
+        // "$@": those of MEMBERS that are there with the array's UUID.
+        format!(
+            "set --; \
+             for m in {member_words}; do \
+                 mdadm --examine --export \"$m\" 2>/dev/null | grep -qx MD_UUID={uuid} \
+                 && set -- \"$@\" \"$m\"; \
+             done"
+        ),
+        format!(
+            "[ $# -gt 0 ] || {{ \
+                 echo \"{named}: none of its members is there: nothing opened\" >&2; exit 1; \
+             }}"
+        ),
+        // Assembled where it isn't there, or is there on only some of "$@".
+        // (On none of them, it is another disk's: the next step ends there.)
+        format!(
+            "held; \
+             if [ ! -e {node_word} ] || {{ [ $k -gt 0 ] && [ $k -lt $# ]; }}; then \
+                 {stop}; \
+                 {assemble} \"$@\" || exit; \
+                 held; \
+             fi"
+        ),
+        // It is on some of MEMBERS now, and if not on all, on nothing else.
+        format!(
+            "[ $k -gt 0 ] && {{ \
+                 [ -z \"$out\" ] || [ \"$(ls /sys/class/block/\"$n\"/slaves | wc -l)\" -eq $k ]; \
+             }} || {{ \
+                 echo \"{named} is open, but not on$out (another disk's): \
+                 left alone; close it, then run open again\" >&2; exit 1; \
+             }}"
+        ),
+        format!(
+            "for m in $out; do \
+                 echo \"warning: {named} runs without $m, \
+                 which isn't one of its members any more, \
+                 or missed what was written to the others: \
+                 mdadm --zero-superblock $m, then mdadm {named} --add $m, \
+                 copies it all there again\" >&2; \
+             done"
+        ),
     ]
     .join("; ")
 }
 
 /// Stops (sh) the arrays that MEMBERS, words of a shell, are in.
 fn stop_holders(members: &str) -> String {
+    // autorewritten
     format!(
-        "for m in {members}; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${{h##*/}}\" || {{ echo \"close what is on /dev/${{h##*/}}, then run open again\" >&2; exit 1; }}; done; done"
+        "for m in {members}; do \
+             b=$(basename \"$(readlink -f \"$m\")\"); \
+             for h in /sys/class/block/\"$b\"/holders/md*; do \
+                 [ -e \"$h\" ] || continue; \
+                 mdadm --stop \"/dev/${{h##*/}}\" || {{ \
+                     echo \"close what is on /dev/${{h##*/}}, then run open again\" >&2; exit 1; \
+                 }}; \
+             done; \
+         done"
     )
 }
 
-/// The md UUID U as mdadm prints it.
-fn mdadm_uuid(u: &str) -> Option<String> {
-    let hex: String = u.chars().filter(char::is_ascii_hexdigit).collect();
+/// The md UUID as mdadm prints it: four colon-separated groups of eight
+/// lower-case digits, however UUID groups its 32.  None where UUID hasn't 32.
+fn mdadm_uuid(uuid: &str) -> Option<String> {
+    let hex = uuid.replace(|c: char| !c.is_ascii_hexdigit(), "");
     let hex = hex.to_ascii_lowercase();
     (hex.len() == 32).then(|| [&hex[..8], &hex[8..16], &hex[16..24], &hex[24..]].join(":"))
 }
@@ -167,9 +229,11 @@ impl Builder<'_> {
     /// UUID onto its node, unless the node is there.  An array the rescue
     /// system assembled by itself from these members (udev's incremental
     /// assembly, under another name, `/dev/md127`) is stopped first: it's
-    /// this array, its members just read back as the layout's.  One of a
-    /// LEVEL that can do without a member goes without one that isn't its
-    /// own any more, or that is behind the others (`without_some`).
+    /// this array, its members just read back as the layout's.
+    ///
+    /// One of a LEVEL that can do without a member goes without one that
+    /// isn't its own any more, or that is behind the others
+    /// (`without_some`): there a failed read-back is only a warning.
     pub(crate) fn open_md(
         &mut self,
         name: &str,
@@ -178,62 +242,49 @@ impl Builder<'_> {
         level: &str,
         members: &[(String, String)],
     ) {
-        let can = can_miss(level, members.len()) > 0;
-        let without = uuid.and_then(mdadm_uuid).filter(|_| can);
-        let checks = self.openers.len();
+        // autorewritten
+        let first_check = self.openers.len();
         for (src, dev) in members {
             self.open_check(src, dev, true);
         }
-        for c in &mut self.openers[checks..] {
-            c.warns = without.is_some();
-        }
-        let devs: Vec<&str> = members.iter().map(|(_, d)| d.as_str()).collect();
-        let mut a = vec![
-            "mdadm".to_string(),
-            "--assemble".into(),
-            node.to_string(),
-            "--run".into(),
-        ];
-        if let Some(u) = uuid {
-            a.push(format!("--uuid={u}"));
-        }
-        let words = |a: &[String]| {
-            a.iter()
-                .map(|w| shell_quote(w))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        if let Some(u) = without {
-            let script = without_some(node, &u, &devs, &words(&a));
-            self.openers.push(
-                Cmd::new(&["sh", "-c", &script])
-                    .warns()
-                    .why(format!(
-                        "md array {name}: assembled from its members as they are, nothing made (unless {node} is there already, on all of them); one that is behind the others, or isn't its own any more, is left out and named"
-                    )),
-            );
-            return;
-        }
-        a.extend(devs.iter().map(|d| (*d).to_string()));
-        let assemble = words(&a);
-        let qn = shell_quote(node);
-        let ms = devs
-            .iter()
-            .map(|d| shell_quote(d))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "[ -e {qn} ] || {{ {}; {assemble} || exit; }}; {}",
-            stop_holders(&ms),
-            on_members(node, &devs)
-        );
-        self.openers.push(
-            Cmd::new(&["sh", "-c", &script]).why(format!(
-                "md array {name}: assembled from its members as they are, nothing made (unless {node} is there already); then each member must be in it"
-            )),
-        );
-    }
+        let devs: Vec<&str> = members.iter().map(|(_, dev)| dev.as_str()).collect();
+        let uuid_option = uuid.map(|u| format!("--uuid={u}"));
+        let mut assemble = vec!["mdadm", "--assemble", node, "--run"];
+        assemble.extend(uuid_option.as_deref());
 
+        let step = if can_miss(level, members.len()) > 0
+            && let Some(uuid) = uuid.and_then(mdadm_uuid)
+        {
+            // The script looks at each member's UUID itself, and says which
+            // it leaves out: no read-back of one ends the stage.
+            for check in &mut self.openers[first_check..] {
+                check.warns = true;
+            }
+            let script = without_some(node, &uuid, &devs, &quoted(&assemble));
+            Cmd::new(&["sh", "-c", &script]).warns().why(format!(
+                "md array {name}: assembled from its members as they are, nothing made \
+                 (unless {node} is there already, on all of them); \
+                 one that is behind the others, or isn't its own any more, is left out and named"
+            ))
+        } else {
+            assemble.extend(&devs);
+            let script = format!(
+                "[ -e {node_word} ] || {{ {stop}; {assemble} || exit; }}; {check}",
+                node_word = shell_quote(node),
+                stop = stop_holders(&quoted(&devs)),
+                assemble = quoted(&assemble),
+                check = on_members(node, &devs),
+            );
+            Cmd::new(&["sh", "-c", &script]).why(format!(
+                "md array {name}: assembled from its members as they are, nothing made \
+                 (unless {node} is there already); then each member must be in it"
+            ))
+        };
+        self.openers.push(step);
+    }
+}
+
+impl Builder<'_> {
     /// LUKS: the container read back, then `cryptsetup open` with the key
     /// it was made or written back with (KEY: --key-file's, or load's
     /// temporary key; None asks on the terminal, text mode only), unless

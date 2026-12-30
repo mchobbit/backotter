@@ -373,44 +373,27 @@ impl Opener<'_> {
     /// distribution patched, would be a table to keep; the binaries' text
     /// is what runs.  Nothing found: `umask=0077`, as before, with a note.
     fn gpt_auto_options(&mut self, d: &Dev) -> String {
-        let alt = self.o.altroot.clone();
-        let gens: Vec<String> = GPT_AUTO
+        // autorewritten
+        let mut files = distinct(GPT_AUTO.iter().filter_map(|rel| self.root_file(rel)));
+        files.extend(self.systemd_shared(&files));
+        let texts: Vec<String> = files.iter().map(|f| self.grep(MASK_RE, f)).collect();
+        let found = esp_masks(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        let alt = self.o.altroot.as_str();
+        let searched = files
             .iter()
-            .filter_map(|rel| self.in_root(&alt, rel))
-            .filter(|p| self.h.lexists(p))
-            .fold(Vec::new(), |mut v, p| {
-                if !v.contains(&p) {
-                    v.push(p);
-                }
-                v
-            });
-        let mut files = gens.clone();
-        if let Some(lib) = self.systemd_shared(&gens) {
-            files.push(lib);
-        }
-        let outs: Vec<String> = files
-            .iter()
-            .map(|p| self.cmd(&["grep", "-a", "-o", "-E", MASK_RE, p]).stdout)
-            .collect();
-        let refs: Vec<&str> = outs.iter().map(String::as_str).collect();
-        let shown = |f: &[String]| {
-            f.iter()
-                .map(|p| p.strip_prefix(&alt).unwrap_or(p))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let masks = if let Some(m) = esp_masks(&refs) {
+            .map(|f| f.strip_prefix(alt).unwrap_or(f))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let masks = if let Some(masks) = found {
             self.note(format!(
-                "{}: gpt-auto's options {m} (from the installed systemd's {})",
-                d.name,
-                shown(&files)
+                "{}: gpt-auto's options {masks} (from the installed systemd's {searched})",
+                d.name
             ));
-            m
+            masks
         } else {
             self.note(format!(
-                "{}: no ESP mask found in the installed systemd's {} (or several that aren't systemd's); {SYSTEMD_UMASK} assumed, an older gpt-auto's: the backed-up ESP's modes may differ from the running system's",
-                d.name,
-                shown(&files)
+                "{}: no ESP mask found in the installed systemd's {searched} (or several that aren't systemd's); {SYSTEMD_UMASK} assumed, an older gpt-auto's: the backed-up ESP's modes may differ from the running system's",
+                d.name
             ));
             SYSTEMD_UMASK.to_string()
         };
@@ -418,60 +401,66 @@ impl Opener<'_> {
     }
 
     /// The root's libsystemd-shared that the generators GENS link: the
-    /// file of the name they hold (`DT_NEEDED`) in one of `SHARED_DIRS` or a
-    /// usr/lib/TRIPLET/systemd; with no name found, the one such library
-    /// there is (none when there are several).
+    /// file of the name they hold (`DT_NEEDED`) in one of `shared_dirs`;
+    /// with no name found, the one such library there is (none when there
+    /// are several).
     fn systemd_shared(&self, gens: &[String]) -> Option<String> {
-        let alt = self.o.altroot.clone();
-        let mut names: Vec<String> = Vec::new();
-        for g in gens {
-            let o = self.cmd(&["grep", "-a", "-o", "-E", SHARED_NAME_RE, g]);
-            for n in shared_lib_names(&o.stdout) {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
-            }
-        }
-        let mut dirs: Vec<String> = SHARED_DIRS.iter().map(ToString::to_string).collect();
-        if let Some(ul) = self.in_root(&alt, "usr/lib") {
-            for e in self.h.list(&ul) {
-                if e.contains("-linux-") && !e.contains('/') {
-                    dirs.push(format!("usr/lib/{e}/systemd"));
-                }
-            }
-        }
-        let mut found: Vec<String> = Vec::new();
-        for dir in &dirs {
-            let Some(dp) = self.in_root(&alt, dir) else {
-                continue;
-            };
-            if !self.h.is_real_dir(&dp) {
-                continue;
-            }
-            for n in self.h.list(&dp) {
-                let want = if names.is_empty() {
-                    n.starts_with("libsystemd-shared-")
-                        && std::path::Path::new(&n).extension().is_some_and(|e| e == "so")
-                } else {
-                    names.contains(&n)
-                };
-                if !want {
-                    continue;
-                }
-                if let Some(p) = self
-                    .in_root(&alt, &format!("{dir}/{n}"))
-                    .filter(|p| self.h.lexists(p))
-                {
-                    if !found.contains(&p) {
-                        found.push(p);
-                    }
-                }
-            }
-        }
-        if names.is_empty() && found.len() != 1 {
+        // autorewritten
+        let names = distinct(
+            gens.iter()
+                .flat_map(|g| shared_lib_names(&self.grep(SHARED_NAME_RE, g))),
+        );
+        let libs = self.shared_libs(&names);
+        if names.is_empty() && libs.len() != 1 {
             return None;
         }
-        found.into_iter().next()
+        libs.into_iter().next()
+    }
+
+    /// The root's libsystemd-shared files that have one of NAMES (every
+    /// one with no NAMES), each once whatever links lead to it.
+    fn shared_libs(&self, names: &[String]) -> Vec<String> {
+        // autorewritten
+        let wanted = |name: &String| {
+            if names.is_empty() {
+                is_shared_lib(name)
+            } else {
+                names.contains(name)
+            }
+        };
+        let mut libs = Vec::new();
+        for dir in self.shared_dirs() {
+            let path = self.in_root(&self.o.altroot, &dir);
+            let Some(path) = path.filter(|p| self.h.is_real_dir(p)) else {
+                continue;
+            };
+            for name in self.h.list(&path).iter().filter(|n| wanted(n)) {
+                libs.extend(self.root_file(&format!("{dir}/{name}")));
+            }
+        }
+        distinct(libs)
+    }
+
+    /// `SHARED_DIRS`, then each usr/lib/TRIPLET/systemd there may be.
+    fn shared_dirs(&self) -> Vec<String> {
+        // autorewritten
+        let in_lib = self
+            .in_root(&self.o.altroot, "usr/lib")
+            .map_or_else(Vec::new, |lib| self.h.list(&lib));
+        let multiarch = in_lib
+            .iter()
+            .filter(|name| name.contains("-linux-") && !name.contains('/'))
+            .map(|triplet| format!("usr/lib/{triplet}/systemd"));
+        SHARED_DIRS
+            .iter()
+            .map(ToString::to_string)
+            .chain(multiarch)
+            .collect()
+    }
+
+    /// What the regular expression RE matches in FILE, a line each.
+    fn grep(&self, re: &str, file: &str) -> String {
+        self.cmd(&["grep", "-a", "-o", "-E", re, file]).stdout
     }
 
     /// D mounted read-only at AT (a path in the tree, a real directory),

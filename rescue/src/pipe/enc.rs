@@ -1,10 +1,21 @@
 //! bko-rescue's messages to the GUI, one JSON object each (docs/design/
-//! ui.md, "bko-rescue-gui: the pipe protocol and the skin", "Dialogs:
-//! what bko-rescue sends" and "bko-rescue's other messages").  Every
-//! dialog has `type`, `id`, `chrome` and `buttons`, then its struct's
-//! fields by their names; plain mode's fields are never sent.  json.rs
-//! writes them: a `Clean` has no controls, so its only escapes are `\"`,
-//! `\\` and `\n`.
+//! ui.md, "bko-rescue-gui: the pipe protocol and the skin", "The
+//! handshake", "Dialogs: what bko-rescue sends" and "bko-rescue's other
+//! messages").
+//!
+//! A message's fields have the names and the order of ui.md's tables,
+//! which for a dialog are its struct's own names; ui.rs says what each can
+//! hold.  The comments here give only what the protocol adds, and the
+//! fields that aren't sent because only plain mode uses them.
+//!
+//! A field that is None is sent as `null`.  Only a button's `n` and a
+//! bye's `want` are left out instead.
+//!
+//! json.rs does the escaping.  A `Clean` has no controls, so it needs only
+//! `\"`, `\\` and `\n`.
+//!
+//! `rescue/tests/pipe-samples.jsonl` has an example of every message; the
+//! GUI's tests read it too.
 
 use crate::bip39;
 use crate::json::{Obj, Value};
@@ -13,59 +24,66 @@ use crate::ui::{self, Act, Button, Chrome, Tick, INPUT_MAX};
 
 use super::wire::OUT_MAX;
 
-/// The protocol's version (`bko_rescue_ui`).
+/// The protocol's version (`bko_rescue_ui`).  A new optional field keeps
+/// it; a new message type, a new answer or a changed meaning bumps it.
 pub const VERSION: u64 = 1;
 
-fn s(c: &Clean) -> Value {
-    Value::Str(c.as_str().to_string())
+fn text(c: &Clean) -> Value {
+    Value::from(c.as_str())
 }
 
-fn opt(c: &Option<Clean>) -> Value {
-    c.as_ref().map_or(Value::Null, s)
+fn text_or_null(c: &Option<Clean>) -> Value {
+    c.as_ref().map_or(Value::Null, text)
 }
 
-fn strs(v: &[Clean]) -> Value {
-    Value::Arr(v.iter().map(s).collect())
+/// An array of each item's value.
+fn list<T>(items: &[T], value: impl Fn(&T) -> Value) -> Value {
+    Value::Arr(items.iter().map(value).collect())
 }
 
+fn texts(lines: &[Clean]) -> Value {
+    list(lines, text)
+}
+
+/// With `keys` null the GUI makes the key line itself.  `first` is sent,
+/// but the GUI has no `L`, `C` or `P`.
 fn chrome(c: &Chrome) -> Value {
     Obj::new()
-        .set("screen", s(&c.screen))
-        .set("title", s(&c.title))
-        .set("keys", opt(&c.keys))
+        .set("screen", text(&c.screen))
+        .set("title", text(&c.title))
+        .set("keys", text_or_null(&c.keys))
         .set("first", c.first)
-        .set("banner", s(&c.banner))
+        .set("banner", text(&c.banner))
         .build()
 }
 
-fn act(a: Act) -> &'static str {
-    match a {
-        Act::Ok => "ok",
-        Act::Back => "back",
-        Act::Shell => "shell",
-        Act::Other(_) => "other",
-    }
+/// `n` is there only for `other`: the GUI's `button` answer gives it back.
+fn button(b: &Button) -> Value {
+    // autorewritten
+    let (act, n) = match b.act {
+        Act::Ok => ("ok", None),
+        Act::Back => ("back", None),
+        Act::Shell => ("shell", None),
+        Act::Other(n) => ("other", Some(n)),
+    };
+    Obj::new()
+        .set("label", text(&b.label))
+        .set("key", b.key.map(String::from))
+        .set("act", act)
+        .set_some("n", n)
+        .build()
 }
 
-fn buttons(b: &[Button]) -> Value {
-    Value::Arr(
-        b.iter()
-            .map(|b| {
-                let mut o = Obj::new().set("label", s(&b.label)).set("key", b.key.map(|k| k.to_string())).set("act", act(b.act));
-                if let Act::Other(n) = b.act {
-                    o.put("n", n);
-                }
-                o.build()
-            })
-            .collect(),
-    )
-}
-
+/// What every dialog starts with; its own fields come after.
 fn dialog(kind: &str, id: u64, c: &Chrome, b: &[Button]) -> Obj {
-    Obj::new().set("type", kind).set("id", id).set("chrome", chrome(c)).set("buttons", buttons(b))
+    Obj::new()
+        .set("type", kind)
+        .set("id", id)
+        .set("chrome", chrome(c))
+        .set("buttons", list(b, button))
 }
 
-/// One line: the object and its newline.
+/// A message as it is sent: its object on one line, and the newline.
 pub fn line(o: Obj) -> String {
     let mut l = o.build().compact();
     l.push('\n');
@@ -83,60 +101,60 @@ pub fn hello(dry_run: bool, version: &str, os: &str) -> Obj {
 }
 
 pub fn menu(id: u64, d: &ui::Menu) -> Obj {
-    let items: Vec<Value> = d.items.iter().map(|(t, x)| Value::Arr(vec![s(t), s(x)])).collect();
+    let items: Vec<Value> = d.items.iter().map(|(t, x)| Value::Arr(vec![text(t), text(x)])).collect();
     dialog("menu", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
+        .set("text", text(&d.text))
         .set("items", Value::Arr(items))
         .set("start", d.start)
         .set("focus_button", d.focus_button)
-        .set("after", s(&d.after))
-        .set("notice", opt(&d.notice))
+        .set("after", text(&d.after))
+        .set("notice", text_or_null(&d.notice))
 }
 
 pub fn radio(id: u64, d: &ui::Radio, live: bool) -> Obj {
-    let blocked: Vec<Value> = d.blocked.iter().map(|(i, why)| Value::Arr(vec![Value::from(*i), s(why)])).collect();
+    let blocked: Vec<Value> = d.blocked.iter().map(|(i, why)| Value::Arr(vec![Value::from(*i), text(why)])).collect();
     dialog("radio", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
-        .set("items", strs(&d.items))
+        .set("text", text(&d.text))
+        .set("items", texts(&d.items))
         .set("chosen", d.chosen)
-        .set("none", s(&d.none))
-        .set("after", s(&d.after))
-        .set("try_it", opt(&d.try_it))
+        .set("none", text(&d.none))
+        .set("after", text(&d.after))
+        .set("try_it", text_or_null(&d.try_it))
         .set("blocked", Value::Arr(blocked))
         .set("live", live)
 }
 
 pub fn choose(id: u64, d: &ui::Choose) -> Obj {
     dialog("choose", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
-        .set("items", strs(&d.items))
+        .set("text", text(&d.text))
+        .set("items", texts(&d.items))
         .set("chosen", d.chosen)
-        .set("none", s(&d.none))
-        .set("between", s(&d.between))
+        .set("none", text(&d.none))
+        .set("between", text(&d.between))
         .set("value", d.value.as_str())
         .set("focus_field", d.focus_field)
-        .set("after", s(&d.after))
+        .set("after", text(&d.after))
 }
 
 pub fn input(id: u64, d: &ui::Input) -> Obj {
-    let label = d.label.as_ref().map_or(Value::Null, |(w, n)| Value::Arr(vec![s(w), Value::from(*n)]));
+    let label = d.label.as_ref().map_or(Value::Null, |(w, n)| Value::Arr(vec![text(w), Value::from(*n)]));
     dialog("input", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
+        .set("text", text(&d.text))
         .set("value", d.value.as_str())
         .set("max", d.max.min(INPUT_MAX))
         .set("label", label)
-        .set("after", s(&d.after))
-        .set("notice", opt(&d.notice))
+        .set("after", text(&d.after))
+        .set("notice", text_or_null(&d.notice))
 }
 
 pub fn password(id: u64, d: &ui::Password) -> Obj {
-    dialog("password", id, &d.chrome, &d.buttons).set("text", s(&d.text)).set("after", s(&d.after))
+    dialog("password", id, &d.chrome, &d.buttons).set("text", text(&d.text)).set("after", text(&d.after))
 }
 
 pub fn words(id: u64, d: &ui::Words) -> Obj {
     dialog("words", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
-        .set("after", s(&d.after))
+        .set("text", text(&d.text))
+        .set("after", text(&d.after))
         .set("count", bip39::COUNT)
         .set("unique", bip39::UNIQUE)
         .set("word_max", bip39::WORD_MAX)
@@ -145,29 +163,29 @@ pub fn words(id: u64, d: &ui::Words) -> Obj {
 
 pub fn passphrase(id: u64, d: &ui::Passphrase) -> Obj {
     dialog("passphrase", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
-        .set("labels", strs(&d.labels))
-        .set("after", s(&d.after))
-        .set("notice", opt(&d.notice))
+        .set("text", text(&d.text))
+        .set("labels", texts(&d.labels))
+        .set("after", text(&d.after))
+        .set("notice", text_or_null(&d.notice))
 }
 
 pub fn question(id: u64, d: &ui::Question) -> Obj {
     dialog("question", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
-        .set("yes", s(&d.yes))
-        .set("no", s(&d.no))
+        .set("text", text(&d.text))
+        .set("yes", text(&d.yes))
+        .set("no", text(&d.no))
         .set("no_first", d.no_first)
         .set("esc_no", d.esc_no)
 }
 
 pub fn message(id: u64, d: &ui::Message) -> Obj {
-    dialog("message", id, &d.chrome, &d.buttons).set("text", s(&d.text)).set("focus", d.focus).set("esc_back", d.esc_back)
+    dialog("message", id, &d.chrome, &d.buttons).set("text", text(&d.text)).set("focus", d.focus).set("esc_back", d.esc_back)
 }
 
 /// A view's lines; when the line would pass OUT_MAX, its last lines that
 /// fit, after a first line saying how many were left out.
 pub fn view(id: u64, d: &ui::TextView) -> Obj {
-    let all = dialog("view", id, &d.chrome, &d.buttons).set("lines", strs(&d.lines));
+    let all = dialog("view", id, &d.chrome, &d.buttons).set("lines", texts(&d.lines));
     if line(all.clone()).len() <= OUT_MAX {
         return all;
     }
@@ -188,25 +206,25 @@ pub fn view(id: u64, d: &ui::TextView) -> Obj {
     let left = d.lines.len() - keep;
     let mut lines = vec![Clean::ours(&format!("({left} earlier lines left out: too many to send)"))];
     lines.extend(d.lines[left..].iter().cloned());
-    dialog("view", id, &d.chrome, &d.buttons).set("lines", strs(&lines))
+    dialog("view", id, &d.chrome, &d.buttons).set("lines", texts(&lines))
 }
 
 pub fn progress(id: u64, d: &ui::Progress) -> Obj {
-    dialog("progress", id, &d.chrome, &d.buttons).set("text", s(&d.text)).set("after", s(&d.after)).set("hidden", buttons(&d.hidden))
+    dialog("progress", id, &d.chrome, &d.buttons).set("text", text(&d.text)).set("after", text(&d.after)).set("hidden", list(&d.hidden, button))
 }
 
 pub fn review(id: u64, d: &ui::Review, typed: &[String]) -> Obj {
     let rows: Vec<Value> = d
         .rows
         .iter()
-        .map(|r| Obj::new().set("text", s(&r.text)).set("expect", r.expect.as_str()).set("width", r.width).set("wrong", s(&r.wrong)).build())
+        .map(|r| Obj::new().set("text", text(&r.text)).set("expect", r.expect.as_str()).set("width", r.width).set("wrong", text(&r.wrong)).build())
         .collect();
     dialog("review", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
+        .set("text", text(&d.text))
         .set("rows", Value::Arr(rows))
-        .set("after", s(&d.after))
-        .set("blocked", opt(&d.blocked))
-        .set("notice", opt(&d.notice))
+        .set("after", text(&d.after))
+        .set("blocked", text_or_null(&d.blocked))
+        .set("notice", text_or_null(&d.notice))
         .set("typed", Value::Arr(typed.iter().map(Value::from).collect()))
 }
 
@@ -214,25 +232,25 @@ pub fn cycle(id: u64, d: &ui::Cycle) -> Obj {
     let rows: Vec<Value> = d
         .rows
         .iter()
-        .map(|r| Obj::new().set("label", s(&r.label)).set("choices", strs(&r.choices)).set("start", r.start).set("note", s(&r.note)).build())
+        .map(|r| Obj::new().set("label", text(&r.label)).set("choices", texts(&r.choices)).set("start", r.start).set("note", text(&r.note)).build())
         .collect();
     dialog("cycle", id, &d.chrome, &d.buttons)
-        .set("text", s(&d.text))
+        .set("text", text(&d.text))
         .set("rows", Value::Arr(rows))
-        .set("after", s(&d.after))
-        .set("as_was", s(&d.as_was))
-        .set("changed", s(&d.changed))
-        .set("cant", s(&d.cant))
+        .set("after", text(&d.after))
+        .set("as_was", text(&d.as_was))
+        .set("changed", text(&d.changed))
+        .set("cant", text(&d.cant))
 }
 
 /// A tick: `text` None keeps the shown text.
-pub fn tick(id: u64, text: Option<&Clean>, pct: Option<u8>, line: &Clean) -> Obj {
+pub fn tick(id: u64, new_text: Option<&Clean>, pct: Option<u8>, line: &Clean) -> Obj {
     Obj::new()
         .set("type", "tick")
         .set("id", id)
-        .set("text", text.map_or(Value::Null, s))
+        .set("text", new_text.map_or(Value::Null, text))
         .set("pct", pct)
-        .set("line", s(line))
+        .set("line", text(line))
 }
 
 pub fn tick_done(id: u64) -> Obj {
@@ -248,7 +266,7 @@ pub fn tick_of(id: u64, t: &Tick) -> Obj {
 }
 
 pub fn refused(id: u64, notice: &Clean) -> Obj {
-    Obj::new().set("type", "refused").set("id", id).set("notice", s(notice))
+    Obj::new().set("type", "refused").set("id", id).set("notice", text(notice))
 }
 
 pub fn error(id: Option<u64>, why: &str) -> Obj {

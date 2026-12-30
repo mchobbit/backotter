@@ -133,56 +133,63 @@ impl Serials {
 
     /// The frame at `row`, the rows inside it.
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
+        // autorewritten
         c.frame(row, FRAME_COL, self.window + 2, FRAME_W, DIALOG);
         let (first, count, above, below) = items_window(&self.heights(), usize::from(self.window), self.cur, self.top);
-        let mut r = row + 1;
-        let end = row + 1 + self.window;
+        let start = row + 1;
+        let end = start + self.window - u16::from(below);
         if above {
-            c.text_in(r, ROW_COL, ROW_W, &Clean::ours("^ more above"), DIALOG);
-            r += 1;
+            c.text_in(start, ROW_COL, ROW_W, &Clean::ours("^ more above"), DIALOG);
         }
-        for i in (first..self.rows.len()).take(count) {
-            let w = self.widths[i];
-            // `[`, the field, `]`, one cell before the row's end.
-            let right = ROW_COL + ROW_W - 2;
-            let left = right - w - 1;
-            for (k, line) in self.rows[i].iter().enumerate() {
-                if r >= end - u16::from(below) {
-                    break;
-                }
+        // The canvas's rows left for the disks, between the markers.
+        let mut free = start + u16::from(above)..end;
+        for (i, disk) in self.rows.iter().enumerate().skip(first).take(count) {
+            // A disk taller than the window is cut where the free rows end.
+            for (k, (line, r)) in disk.iter().zip(&mut free).enumerate() {
                 if k == 0 {
-                    c.text_in(r, ROW_COL, left - ROW_COL - 1, line, DIALOG);
+                    c.text_in(r, ROW_COL, room(self.widths[i]) as u16, line, DIALOG);
+                    self.draw_field(c, r, i, focused && i == self.cur);
                 } else {
                     c.text_in(r, ROW_COL, ROW_W, line, DIALOG);
-                    r += 1;
-                    continue;
                 }
-                c.text(r, left, &Clean::ours("["), DIALOG);
-                c.text(r, right, &Clean::ours("]"), DIALOG);
-                let here = focused && self.cur == i;
-                let a = if here { DIALOG.focus() } else { DIALOG };
-                c.fill(r, left + 1, 1, w, a);
-                let shown = Clean::line(&self.values[i], cap::LINE);
-                // Its end shows when it is longer than the field.
-                let room = usize::from(w) - usize::from(here);
-                let shown = if shown.width() > room {
-                    let tail: String = shown.chars().skip(shown.width() + 1 - room).collect();
-                    Clean::ours("<").join("", &Clean::line(&tail, room))
-                } else {
-                    shown
-                };
-                let at = c.text(r, left + 1, &shown, a);
-                if here {
-                    c.fill(r, left + 1 + at, 1, 1, DIALOG);
-                    c.cursor = Some((r, left + 1 + at));
-                }
-                r += 1;
             }
         }
         if below {
-            c.text_in(end - 1, ROW_COL, ROW_W, &Clean::ours("v more below"), DIALOG);
+            c.text_in(end, ROW_COL, ROW_W, &Clean::ours("v more below"), DIALOG);
         }
     }
+
+    /// Field `i` in its brackets, the `]` one cell before row `r`'s end.
+    /// With the focus it is lit but for the cell of the insertion point,
+    /// where the cursor is.
+    fn draw_field(&self, c: &mut Canvas, r: u16, i: usize, focused: bool) {
+        // autorewritten
+        let width = self.widths[i];
+        let right = ROW_COL + ROW_W - 2;
+        let inside = right - width;
+        c.text(r, inside - 1, &Clean::ours("["), DIALOG);
+        c.text(r, right, &Clean::ours("]"), DIALOG);
+
+        let attr = if focused { DIALOG.focus() } else { DIALOG };
+        c.fill(r, inside, 1, width, attr);
+        let value = Clean::line(&self.values[i], cap::LINE);
+        let shown = tail(value, usize::from(width - u16::from(focused)));
+        let next = inside + c.text(r, inside, &shown, attr);
+        if focused {
+            c.fill(r, next, 1, 1, DIALOG);
+            c.cursor = Some((r, next));
+        }
+    }
+}
+
+/// `value` in at most `w` cells: all of it, or `<` and its end.
+fn tail(value: Clean, w: usize) -> Clean {
+    let len = value.width();
+    if len <= w {
+        return value;
+    }
+    let end: String = value.chars().skip(len - (w - 1)).collect();
+    Clean::line(&format!("<{end}"), w)
 }
 
 #[cfg(test)]

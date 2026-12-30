@@ -125,16 +125,21 @@ impl Read for Range {
     }
 }
 
-/// The regular file REL below TOP (a medium's directory).  REL is ours,
-/// never a name from the medium.
+/// The regular file REL below TOP, a medium's directory.  REL is one of our
+/// own, or `archives/` and a name found there that has a form Mondo uses.
+/// TOP itself can be a symbolic link: the user named it.
+///
+/// Anything else is only looked at, never opened: to open a device could
+/// start something.
 ///
 /// # Errors
 ///
-/// It isn't there (`NotFound`), it or a directory on the way is a symbolic
-/// link, or it isn't a regular file.
+/// TOP or REL isn't there (`NotFound`), or there is no permission; TOP isn't
+/// a directory; REL or a directory on the way is a symbolic link; or REL
+/// isn't a regular file.
 pub fn open_regular(top: &Path, rel: &str) -> io::Result<FileSource> {
-    let top = sys::open_top(top)?;
     let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let top = sys::open_top(top)?;
     let dir = sys::open_dir_beneath(&top, dir.as_bytes())?;
     let file = sys::open_read(&dir, name.as_bytes())?;
     let size = file.metadata()?.len();

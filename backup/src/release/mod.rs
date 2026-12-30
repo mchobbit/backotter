@@ -295,15 +295,16 @@ pub fn check_file<'a>(release: &'a Checked, path: &Path) -> Result<&'a Entry, St
     Ok(want)
 }
 
-/// `verify-release`: the checks, then what it prints.
+/// `verify-release`: the checks, then the text to print.
 ///
 /// # Errors
 ///
 /// As `checked` and `check_file`: the first check that fails.
 pub fn verify(ask: &Ask, here: &Here<'_>) -> Result<String, Stop> {
+    // autorewritten
     let release = checked(&ask.manifest, ask.older, here)?;
-    for f in &ask.files {
-        check_file(&release, f)?;
+    for file in &ask.files {
+        check_file(&release, file)?;
     }
     Ok(if ask.list {
         for_scripts(&release.manifest)
@@ -312,26 +313,29 @@ pub fn verify(ask: &Ask, here: &Here<'_>) -> Result<String, Stop> {
     })
 }
 
-/// Writes TEXT, `verify`'s, to OUT.
+/// Writes TEXT, the answer of `verify`, to OUT.
 ///
 /// # Errors
 ///
-/// It couldn't, whole: a script must not take a part of the list for it.
+/// Not all of it could be written: a script must not take a part of the list
+/// for the whole.
 pub fn answer(out: &mut impl std::io::Write, text: &str) -> Result<(), Stop> {
     crate::api::write_whole(out, text)
         .map_err(|e| failed("stdout", format!("can't write the answer: {e}")))
 }
 
+/// What RELEASE is, then a line for each of FILES, all of them checked.
 fn for_people(release: &Checked, files: &[PathBuf]) -> String {
+    // autorewritten
     let m = &release.manifest;
     let mut out = format!(
         "BackOtter release {}, version {}, of {}: signed with the {} key.",
         m.number, m.version, m.date, release.key
     );
     if release.first {
-        out.push_str(" No earlier release was checked on this computer.");
+        out += " No earlier release was checked on this computer.";
     }
-    out.push('\n');
+    out += "\n";
     if let Some(than) = &release.older {
         let _ = writeln!(
             out,
@@ -344,9 +348,12 @@ fn for_people(release: &Checked, files: &[PathBuf]) -> String {
     out
 }
 
-/// One line a thing, its fields apart by one space.  A script skips a line
-/// whose first word it doesn't know.
+/// A line for the release, for each file, and for each architecture that has
+/// no Linux image.  One space parts a line's fields: none is empty or holds
+/// one.  A script skips a line whose first word it doesn't know, so later
+/// versions can add some.
 fn for_scripts(m: &Manifest) -> String {
+    // autoreviewed: original kept
     let mut out = format!("release {} {} {}\n", m.number, m.version, m.date);
     for f in &m.files {
         let _ = writeln!(

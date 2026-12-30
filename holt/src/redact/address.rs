@@ -136,58 +136,90 @@ pub(crate) fn refused(a: &str) -> String {
     if is_layout { a } else { "REDACTED" }.to_string()
 }
 
-/// The passwords of a load run's arguments, to hide in what the run said:
-/// each only where it stands as in its address (`:PASSWORD@`), never as a
-/// word, which would name it where a server or a folder is the same word.
+/// The passwords of a load run's arguments, to hide in what the run said: each
+/// as it may be written there, and what to write instead, in the order to
+/// replace them.  A password is replaced only where it stands as in its address
+/// (`:PASSWORD@`), never as a mere word: where a server or a folder has the
+/// same name, the gap there would tell the password.
 #[derive(Default)]
 pub(crate) struct Known(Vec<(String, String)>);
 
 impl Known {
     pub(crate) fn of(args: &[String]) -> Self {
-        let json = |s: &str| {
-            let mut j = String::new();
-            crate::json::escape(s, &mut j);
-            j[1..j.len() - 1].to_string()
-        };
-        let mut all = Vec::new();
-        for (i, a) in args.iter().enumerate() {
+        let mut known = Self::default();
+        for (i, arg) in args.iter().enumerate() {
             // `--key-file secret=/FILE` has no password.
-            if i > 0 && args[i - 1] == "--key-file" {
-                continue;
-            }
-            // A flag's value: `--repo=ADDRESS`, `-rADDRESS`.
-            let value = a.split_once('=').map(|(_, v)| v).or(a.get(2..));
-            let mut rest = value.filter(|_| a.starts_with('-')).unwrap_or(a);
-            // On from each `:`, as an archiver leaves out the kind.
-            while let Some((k, from, to)) = password(rest) {
-                let (key, password) = (&rest[k..from], &rest[from..to]);
-                let end = if to < rest.len() { "@" } else { "" };
-                // Go quotes a URL to its `#` only.
-                let cut = password.split_once('#').map(|(start, _)| (start, "\""));
-                for (password, end) in [(password, end)].into_iter().chain(cut) {
-                    if password.is_empty() {
-                        continue;
-                    }
-                    let said = format!("{key}{password}{end}");
-                    let hidden = format!("{key}REDACTED{end}");
-                    let shell = said.replace('\'', "'\\''");
-                    for mut form in [(said, hidden.clone()), (shell, hidden)] {
-                        // An error's `{:?}` in an event in an attached file.
-                        for _ in 0..4 {
-                            all.push(form.clone());
-                            form = (json(&form.0), json(&form.1));
-                        }
-                    }
-                }
-                rest = &rest[from..];
+            if i == 0 || args[i - 1] != "--key-file" {
+                known.learn(argument_value(arg));
             }
         }
-        Self(all)
+        known
     }
 
-    /// TEXT without them.
-    pub(crate) fn hide(&self, text: &str) -> String {
-        let hide = |t: String, (said, hidden): &(String, String)| t.replace(said, hidden);
-        self.0.iter().fold(text.to_string(), hide)
+    /// Adds ADDRESS's password, then that of the rest from where it began, and
+    /// so on: after a kind that load doesn't know, a whole address was taken
+    /// for the password, and an archiver leaves out the kind.
+    fn learn(&mut self, address: &str) {
+        // autorewritten
+        let mut rest = address;
+        while let Some((key_at, from, to)) = password(rest) {
+            let (key, password) = (&rest[key_at..from], &rest[from..to]);
+            let end = if to < rest.len() { "@" } else { "" };
+            self.add(key, password, end);
+            // Go quotes a URL to its `#` only.
+            if let Some((start, _)) = password.split_once('#') {
+                self.add(key, start, "\"");
+            }
+            rest = &rest[from..];
+        }
     }
+
+    /// Adds PASSWORD where it is between KEY and END, in each way that a run
+    /// may quote it.
+    fn add(&mut self, key: &str, password: &str, end: &str) {
+        // autorewritten
+        if password.is_empty() {
+            return;
+        }
+        let said = format!("{key}{password}{end}");
+        let hidden = format!("{key}REDACTED{end}");
+        let in_shell = said.replace('\'', r"'\''");
+        for said in [said, in_shell] {
+            let mut form = (said, hidden.clone());
+            // As it is, and in up to three strings, one in the other: an
+            // error's `{:?}` in an event in an attached file.
+            for _ in 0..4 {
+                let in_string = (in_json(&form.0), in_json(&form.1));
+                self.0.push(form);
+                form = in_string;
+            }
+        }
+    }
+
+    /// TEXT with `REDACTED` for each of them.
+    pub(crate) fn hide(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        for (said, hidden) in &self.0 {
+            text = text.replace(said, hidden);
+        }
+        text
+    }
+}
+
+/// The value in ARG: a flag's (`--repo=ADDRESS`, `-rADDRESS`), else all of it.
+fn argument_value(arg: &str) -> &str {
+    if !arg.starts_with('-') {
+        return arg;
+    }
+    match arg.split_once('=') {
+        Some((_, value)) => value,
+        None => arg.get(2..).unwrap_or(arg),
+    }
+}
+
+/// S as it is inside a JSON string's quotes.
+fn in_json(s: &str) -> String {
+    let mut quoted = String::new();
+    crate::json::escape(s, &mut quoted);
+    quoted[1..quoted.len() - 1].to_string()
 }

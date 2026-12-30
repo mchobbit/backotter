@@ -1084,6 +1084,15 @@ this spec left it open, and what later steps fill in:
   machine's `damaged-packs/ID` (kept), then `repair index`, inside
   step 14's items 1-6.  A whole read whose only errors are blobs the
   index lacks (a repair stopped after its move) continues to item 5.
+  When the index lacks a tree, rustic-bko's check stops there and reads
+  no pack: that snapshot is tagged first, and the read made again
+  without it; once every backup is tagged `bko-damaged`, every pack
+  the index names is read by its name instead, and missing trees are
+  then no bar either, so such a repair can still be finished.  Not when
+  the repository has packs the index doesn't name (index files lost;
+  those a prune marked for deletion are named): the trees may be in
+  them, so the repair stops (exit 1, `packs_not_indexed`), the mark as
+  it is, and says that `rustic-bko repair index` may bring them back.
   With damaged packs and others that couldn't be read (Run step 13:
   neither whole nor damaged), nothing is taken out: the mark is written
   and stays, exit 1 with the unread packs' names.

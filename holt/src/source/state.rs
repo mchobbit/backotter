@@ -152,12 +152,6 @@ pub struct View {
 /// it isn't a plain one of the bytes deepin's names have (an overlay's
 /// options are a list by `,` and `:`).
 pub fn view_of(v: &Value) -> Vec<View> {
-    whole_view(v).unwrap_or_default()
-}
-
-/// `view_of`, but None where there is a view that can't be taken: what a dump
-/// can't do without.
-pub fn whole_view(v: &Value) -> Option<Vec<View>> {
     let ok = |p: &str| {
         p.split('/').all(|c| {
             !matches!(c, "" | "." | "..")
@@ -165,10 +159,9 @@ pub fn whole_view(v: &Value) -> Option<Vec<View>> {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         })
     };
-    if v.get("view").is_none_or(Value::is_null) {
-        return Some(Vec::new());
-    }
-    v.get_arr("view")?
+    v.get_arr("view")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
         .iter()
         .map(|x| {
             let at = x.get_str("at").filter(|p| ok(p))?.to_string();
@@ -179,7 +172,8 @@ pub fn whole_view(v: &Value) -> Option<Vec<View>> {
                 .collect::<Option<Vec<String>>>()?;
             (!dirs.is_empty()).then_some(View { at, dirs })
         })
-        .collect()
+        .collect::<Option<Vec<View>>>()
+        .unwrap_or_default()
 }
 
 /// The state's `tree_esps` as JSON.

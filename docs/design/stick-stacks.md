@@ -137,7 +137,7 @@ with a dump made on the running guest; the only differences allowed are
 the running-system fields (kernel, command line, NVRAM order).
 
 A state file that is there but can't be taken (not readable, no JSON, another
-schema) isn't "no source": a dump by root in another root than init's is then
+schema, an entry no open writes) isn't "no source": a dump by root in another root than init's is then
 refused (exit 3), as its layout could lack boot environments and carry the
 altroot in ZFS mount points.  The way out is `source close`, `source open` and
 the dump again.  Where the close refuses the file too (`state_unreadable`), so

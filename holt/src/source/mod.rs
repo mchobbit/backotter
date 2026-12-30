@@ -140,7 +140,7 @@ fn source_of(
     }
     let text = text?;
     let (altroot, etc_upper) = state_source(&text)?;
-    let state = crate::json::parse(&text).map_err(|e| e.message.to_string())?;
+    let state = state_in(&text)?;
     let alt = alt(&altroot);
     let source = chroot_source_of(me, init, alt, altroot, etc_upper);
     Ok(source.map(|source| crate::sys::SourceChroot {
@@ -171,29 +171,45 @@ pub fn source_untold(why: &str) -> String {
 ///
 /// Why it can't be mounted, or the state file can't say what is.
 pub fn enter_source_view() -> Result<(), String> {
-    let text = std::fs::read_to_string(STATE).map_err(|e| format!("{STATE}: {e}"))?;
-    view::enter(&view_in(&text)?)
+    let state = std::fs::read_to_string(STATE)
+        .map_err(|e| e.to_string())
+        .and_then(|text| state_in(&text))
+        .map_err(|e| format!("{STATE}: {e}"))?;
+    view::enter(&state::view_of(&state))
 }
 
-/// The view that the state file TEXT has.
-fn view_in(text: &str) -> Result<Vec<state::View>, String> {
-    let state = crate::json::parse(text).map_err(|e| format!("{STATE}: {}", e.message))?;
-    state::whole_view(&state).ok_or_else(|| format!("{STATE} has a view that can't be taken"))
+/// The state file TEXT, when a dump can take all of it: an entry that `state`'s
+/// readers leave out, as not a plain one, would be missing without a word.  No
+/// open writes one, but for an ESP on a disk whose kernel name has a `/`
+/// (`etherd/e0.0`).
+fn state_in(text: &str) -> Result<Value, String> {
+    let state = crate::json::parse(text).map_err(|e| format!("it isn't JSON: {}", e.message))?;
+    if state.get_str("format") != Some(state::FORMAT) || state.get_u64("schema") != Some(1) {
+        return Err(format!("it isn't a {} document of schema 1", state::FORMAT));
+    }
+    for (key, taken) in [
+        ("tree_esps", state::tree_esps_of(&state).len()),
+        ("tree_bes", state::tree_bes_of(&state).len()),
+        ("view", state::view_of(&state).len()),
+    ] {
+        let all = |v: &Value| v.as_array().is_some_and(|list| list.len() == taken);
+        if !state.get(key).is_none_or(all) {
+            return Err(format!("its {key} has an entry that can't be taken"));
+        }
+    }
+    Ok(state)
 }
 
 /// The state file TEXT's altroot and /etc overlay upper, when it is one
-/// with an absolute altroot other than `/` and without `..`.  An upper that
-/// isn't a plain relative path is left out.
+/// with an absolute altroot other than `/` and without `..`, and any upper is
+/// a plain relative path.
 ///
 /// # Errors
 ///
 /// Why TEXT isn't a state file that this bko-holt reads.
 fn state_source(text: &str) -> Result<(String, Option<String>), String> {
     // autorewritten
-    let state = crate::json::parse(text).map_err(|e| format!("it isn't JSON: {}", e.message))?;
-    if state.get_str("format") != Some(state::FORMAT) || state.get_u64("schema") != Some(1) {
-        return Err(format!("it isn't a {} document of schema 1", state::FORMAT));
-    }
+    let state = state_in(text)?;
     // (`/` alone is empty by now, and so not absolute.)
     let altroot = state
         .get_str("altroot")
@@ -201,10 +217,18 @@ fn state_source(text: &str) -> Result<(String, Option<String>), String> {
         .filter(|altroot| altroot.starts_with('/') && altroot.split('/').all(|c| c != ".."))
         .ok_or("it names no altroot")?;
     // (An empty part: an empty path, an absolute one, `//` or a `/` at the end.)
-    let etc_upper = state
-        .get_str("etc_upper")
-        .filter(|u| u.split('/').all(|c| !matches!(c, "" | "." | "..")));
-    Ok((altroot.to_string(), etc_upper.map(str::to_string)))
+    let plain = |u: &&str| u.split('/').all(|c| !matches!(c, "" | "." | ".."));
+    let etc_upper = match state.get("etc_upper") {
+        None => None,
+        Some(upper) => Some(
+            upper
+                .as_str()
+                .filter(plain)
+                .ok_or("its etc_upper isn't a plain path")?
+                .to_string(),
+        ),
+    };
+    Ok((altroot.to_string(), etc_upper))
 }
 
 /// The source, from the (device, inode) of `/` (ME), of init's root
@@ -801,7 +825,7 @@ mod source_mod_tests {
     fn the_dumps_source() {
         let state = r#"{"format": "bko-holt-source-state", "schema": 1, "altroot": "AT", "etc_upper": "UP"}"#;
         let of = |at: &str, up: &str| state_source(&state.replace("AT", at).replace("UP", up));
-        assert_eq!(of("/a/..b//", "").unwrap().0, "/a/..b");
+        assert_eq!(of("/a/..b//", "u").unwrap().0, "/a/..b");
         for at in ["/", "", "a", "/a/../b"] {
             assert_eq!(of(at, "u"), Err("it names no altroot".into()), "{at}");
         }
@@ -819,7 +843,8 @@ mod source_mod_tests {
         let kept = Ok(("/a".to_string(), Some("var/.a/..b".to_string())));
         assert_eq!(of("/a", "var/.a/..b"), kept);
         for up in ["", "/var", "var/", "a//b", "./a", "a/.."] {
-            assert_eq!(of("/a", up), Ok(("/a".to_string(), None)), "{up}");
+            let why = "its etc_upper isn't a plain path";
+            assert_eq!(of("/a", up), Err(why.into()), "{up}");
         }
 
         // `/` is (1, 2).
@@ -867,19 +892,39 @@ mod source_mod_tests {
         }
         assert_eq!(of(Ok(&text), me), Ok(None));
 
-        // The view in it: none is as good as one, one that can't be taken isn't.
-        let view = |v: &str| view_in(&format!(r#"{{"view": {v}}}"#)).map(|v| v.len());
-        assert_eq!([view_in("{}").map(|v| v.len()), view("[]")], [Ok(0), Ok(0)]);
-        assert_eq!(view(r#"[{"at": "usr", "dirs": ["a"]}]"#), Ok(1));
-        let why = format!("{STATE} has a view that can't be taken");
-        for bad in [
-            "7",
-            r#"[{"at": "usr"}]"#,
-            r#"[{"at": "../usr", "dirs": ["a"]}]"#,
+        // Its lists: none is as good as an empty one; one entry of several that
+        // can't be taken is one too many.
+        let head = r#"{"format": "bko-holt-source-state", "schema": 1"#;
+        let of = |key: &str, list: &str| {
+            let state = state_in(&format!(r#"{head}, "{key}": {list}}}"#));
+            state.map(|_| ())
+        };
+        assert!(state_in(&format!("{head}}}")).is_ok());
+        for (key, good, bad) in [
+            (
+                "tree_esps",
+                // (An older open's: without `at`.)
+                r#"{"dev": "vda1", "path": "/run/bko-esp/x"}"#,
+                r#"{"dev": "vda1", "path": "/boot/efi"}"#,
+            ),
+            (
+                "tree_bes",
+                r#"{"dataset": "p/a", "path": "/run/bko-be/a", "at": "/x/a"}"#,
+                r#"{"dataset": "p/a", "path": "/run/bko-be/a"}"#,
+            ),
+            (
+                "view",
+                r#"{"at": "usr", "dirs": ["a"]}"#,
+                r#"{"at": "../usr", "dirs": ["a"]}"#,
+            ),
         ] {
-            assert_eq!(view(bad), Err(why.clone()));
+            assert_eq!(of(key, "[]"), Ok(()));
+            assert_eq!(of(key, &format!("[{good}, {good}]")), Ok(()));
+            let why = format!("its {key} has an entry that can't be taken");
+            for list in [format!("[{good}, {bad}]"), format!("[{bad}]"), "7".into()] {
+                assert_eq!(of(key, &list), Err(why.clone()), "{list}");
+            }
         }
-        assert!(view_in("").is_err());
 
         let words = shell_words(&["a-Z_0./=:,@+%", "", "it's", "é", "*"]);
         assert_eq!(words, r"a-Z_0./=:,@+% '' 'it'\''s' 'é' '*'");

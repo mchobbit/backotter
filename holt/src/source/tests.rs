@@ -2901,12 +2901,16 @@ fn a_state_the_dump_cant_take_is_closed_or_needs_a_restart() {
     };
     let (c, v) = open(&f, &o);
     ok_or_show(c, &v, &f);
+    let taken = || super::state_source(&f.files.borrow()[STATE]).is_ok();
+    assert!(taken());
     edit(&|text| text.replace("\"/run/bko-be/old\"", "\"/elsewhere\""));
+    assert!(!taken());
     assert_eq!(super::close(&f, STATE).0, 0);
     all_closed(&f, &["/dev/vda"]);
     let (c, v) = open(&f, &o);
     ok_or_show(c, &v, &f);
     edit(&|text| text[..text.len() / 2].into());
+    assert!(!taken());
     let mounted = f.mounted();
     let (c, v) = super::close(&f, STATE);
     assert_eq!((c, refusal(&v).0.as_str()), (1, "state_unreadable"));
@@ -7570,11 +7574,7 @@ fn chrooted_source_is_the_altroot_seen_from_init_never_the_running_system() {
         let t = format!(
             "{{\"format\": \"bko-holt-source-state\", \"schema\": 1, \"altroot\": \"{ALT}\", \"etc_upper\": \"{up}\"}}"
         );
-        assert_eq!(
-            super::state_source(&t),
-            Ok((ALT.to_string(), None)),
-            "{up}"
-        );
+        assert!(super::state_source(&t).is_err(), "{up}");
     }
 }
 

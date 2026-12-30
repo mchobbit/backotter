@@ -238,6 +238,7 @@ fn a_replace_in_progress_is_made_with_the_new_device() {
 /// aside.
 #[test]
 fn a_replace_of_a_gone_device_sets_nothing_aside() {
+    // autorewritten
     let replacing = vdev("replacing", &[&leaf3("sdz"), &leaf3("vdb")]);
     let b = pool_plan(&[replacing, leaf3("vda")], &[]);
     assert_empty!(b.problems);
@@ -254,6 +255,7 @@ fn a_replace_of_a_gone_device_sets_nothing_aside() {
 /// In a mirror, which was refused before.
 #[test]
 fn a_replace_in_a_mirror_is_made_with_the_new_device() {
+    // autorewritten
     let replacing = vdev("replacing", &[&leaf3("vdb"), &leaf3("vdc")]);
     let b = pool_plan(&[vdev("mirror", &[&leaf3("vda"), &replacing])], &[]);
     assert_empty!(b.problems);

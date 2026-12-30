@@ -120,19 +120,20 @@ impl Told {
 /// What the media themselves say isn't there: all that can be told before
 /// the sets are read, so a dry run says it too.
 pub fn known(media: &Media, report: &mut Report) -> Told {
-    for n in &media.notes {
-        report.note(n.clone());
+    // autorewritten
+    for note in &media.notes {
+        report.note(note.clone());
     }
     for name in &media.missing_bigs {
         let text = "it was gone or unreadable when Mondo came to it";
         report.incomplete(Item::about(Code::BigFileMissing, no_slash(name), text));
     }
-    for b in media.bigs.iter().filter(|b| b.info.is_image()) {
+    for image in media.bigs.iter().filter(|b| b.info.is_image()) {
         let text = "a partition image: bko-mondo never writes to a device";
-        let path = no_slash(&b.info.name);
+        let path = no_slash(&image.info.name);
         report.incomplete(Item::about(Code::PartitionImage, path, text));
     }
-    if media.sets.iter().any(|s| s.format == Format::Star) {
+    if has_star(media) {
         let text = "a star set doesn't say how many names a file had: hard links whose names \
                     are in different sets come back as separate files, and can't be listed";
         report.note(Item::general(Code::SplitLink, text));
@@ -140,71 +141,76 @@ pub fn known(media: &Media, report: &mut Report) -> Told {
     known_lists(media, report);
     // `layout` has a note where there is no log.
     let log = gather::log(media).unwrap_or_default();
-    for s in twice::of_media(media, &log) {
-        let path = no_slash(s.at.as_bytes());
-        report.note(Item::about(Code::EspTwice, path, s.text()));
+    for second in twice::of_media(media, &log) {
+        let path = no_slash(second.at.as_bytes());
+        report.note(Item::about(Code::EspTwice, path, second.text()));
     }
     Told {
-        sockets: log.sockets.iter().map(|n| key(n)).collect(),
+        sockets: log.sockets.iter().map(|name| key(name)).collect(),
     }
 }
 
-/// Attribute lists that should be there.  The xattr lists have the ACLs too
-/// (`system.posix_acl_*`), so an ACL list counts only where there should be
-/// no xattr lists.
+fn has_star(media: &Media) -> bool {
+    media.sets.iter().any(|s| s.format == Format::Star)
+}
+
+/// Attribute lists that should be there.  Where the backup has some, each set
+/// and the big files should have one.
 fn known_lists(media: &Media, report: &mut Report) {
-    let any = |has: fn(&SetFile) -> bool| media.sets.iter().any(has);
-    let xattrs = any(|s| s.xattrs.is_some()) || media.big_xattrs.is_some();
-    let acls = any(|s| s.acls.is_some()) || media.big_acls.is_some();
-    let made = &media.records;
-    if !xattrs && !acls {
-        if made.xattr || made.acl {
-            let text = "the backup was made with attribute lists, and none is on the media: \
-                        xattrs, ACLs, capabilities and SELinux labels are missing";
-            report.incomplete(Item::general(Code::ListDamaged, text));
-        } else {
-            let mut text = "the backup was made without Mondo's -z: it has no lists of xattrs, \
-                            ACLs, file capabilities or SELinux labels"
-                .to_owned();
-            if any(|s| s.format == Format::Star) {
-                // archive_this_fileset takes -acl out of star's arguments.
-                text.push_str(
-                    ".  star's sets have their own, but no ACLs where Mondo ran star a second \
-                     time, as it does when a file was gone or has a name in another set",
-                );
-            }
-            report.note(Item::general(Code::Records, text));
-        }
-        return;
+    // autorewritten
+    let has_xattrs = media.big_xattrs.is_some() || media.sets.iter().any(|s| s.xattrs.is_some());
+    let has_acls = media.big_acls.is_some() || media.sets.iter().any(|s| s.acls.is_some());
+    if !has_xattrs && !has_acls {
+        return no_lists(media, report);
     }
-    if !xattrs && !made.xattr {
+    // The xattr lists have the ACLs too (`system.posix_acl_*`), so an ACL list
+    // is missed only where there should be no xattr lists.
+    let by_xattrs = has_xattrs || media.records.xattr;
+    let (kind, of_bigs) = if by_xattrs {
+        ("xattr", &media.big_xattrs)
+    } else {
         // -z makes each kind only where the source had the program for it.
         let text = "the backup was made with lists of ACLs only: it has no lists of xattrs, file \
                     capabilities or SELinux labels";
         report.note(Item::general(Code::Records, text));
-    }
-    let (what, x) = if xattrs || made.xattr {
-        ("xattr", true)
-    } else {
-        ("ACL", false)
+        ("ACL", &media.big_acls)
     };
-    let missing = |xattrs: Option<&Place>, acls: Option<&Place>| {
-        if x { xattrs.is_none() } else { acls.is_none() }
+    let missing = |whose: &str| {
+        let text = format!("{whose} {kind} list is missing, and the backup was made with them");
+        Item::general(Code::ListDamaged, text)
     };
     for s in &media.sets {
-        if missing(s.xattrs.as_ref(), s.acls.as_ref()) {
-            let text =
-                format!("the set's {what} list is missing, and the backup was made with them");
-            report.incomplete(Item::general(Code::ListDamaged, text).in_set(s.number));
+        let of_set = if by_xattrs { &s.xattrs } else { &s.acls };
+        if of_set.is_none() {
+            report.incomplete(missing("the set's").in_set(s.number));
         }
     }
-    if missing(media.big_xattrs.as_ref(), media.big_acls.as_ref())
-        && media.bigs.iter().any(|b| !b.info.is_image())
-    {
-        let text =
-            format!("the big files' {what} list is missing, and the backup was made with them");
-        report.incomplete(Item::general(Code::ListDamaged, text));
+    if of_bigs.is_none() && media.bigs.iter().any(|b| !b.info.is_image()) {
+        report.incomplete(missing("the big files'"));
     }
+}
+
+/// The media have no attribute list at all: a loss only if the backup was made
+/// with some.
+fn no_lists(media: &Media, report: &mut Report) {
+    // autorewritten
+    if media.records.xattr || media.records.acl {
+        let text = "the backup was made with attribute lists, and none is on the media: \
+                    xattrs, ACLs, capabilities and SELinux labels are missing";
+        report.incomplete(Item::general(Code::ListDamaged, text));
+        return;
+    }
+    let mut text = "the backup was made without Mondo's -z: it has no lists of xattrs, \
+                    ACLs, file capabilities or SELinux labels"
+        .to_owned();
+    if has_star(media) {
+        // Mondo's archive_this_fileset takes -acl out of star's arguments.
+        text.push_str(
+            ".  star's sets have their own, but no ACLs where Mondo ran star a second \
+             time, as it does when a file was gone or has a name in another set",
+        );
+    }
+    report.note(Item::general(Code::Records, text));
 }
 
 fn set(

@@ -90,29 +90,30 @@ pub fn line(o: Obj) -> String {
     l
 }
 
-pub fn hello(dry_run: bool, version: &str, os: &str) -> Obj {
-    Obj::new()
-        .set("bko_rescue_ui", VERSION)
-        .set("type", "hello")
-        .set("program", "bko-rescue")
-        .set("version", version)
-        .set("dry_run", dry_run)
-        .set("os", os)
-}
-
+/// `items` is `[[tag, description]]`.  Not sent: `plain_text`,
+/// `plain_items`.
 pub fn menu(id: u64, d: &ui::Menu) -> Obj {
-    let items: Vec<Value> = d.items.iter().map(|(t, x)| Value::Arr(vec![text(t), text(x)])).collect();
+    // autorewritten
+    let items = list(&d.items, |(tag, description)| {
+        Value::Arr(vec![text(tag), text(description)])
+    });
     dialog("menu", id, &d.chrome, &d.buttons)
         .set("text", text(&d.text))
-        .set("items", Value::Arr(items))
+        .set("items", items)
         .set("start", d.start)
         .set("focus_button", d.focus_button)
         .set("after", text(&d.after))
         .set("notice", text_or_null(&d.notice))
 }
 
+/// `blocked` is `[[row, why]]`.  `live` (from `Ui::radio_live`) asks the
+/// GUI to send `moved` for each row the focus moves to.  Not sent:
+/// `plain_items`, `empty_takes`.
 pub fn radio(id: u64, d: &ui::Radio, live: bool) -> Obj {
-    let blocked: Vec<Value> = d.blocked.iter().map(|(i, why)| Value::Arr(vec![Value::from(*i), text(why)])).collect();
+    // autorewritten
+    let blocked = list(&d.blocked, |(row, why)| {
+        Value::Arr(vec![Value::from(*row), text(why)])
+    });
     dialog("radio", id, &d.chrome, &d.buttons)
         .set("text", text(&d.text))
         .set("items", texts(&d.items))
@@ -120,11 +121,12 @@ pub fn radio(id: u64, d: &ui::Radio, live: bool) -> Obj {
         .set("none", text(&d.none))
         .set("after", text(&d.after))
         .set("try_it", text_or_null(&d.try_it))
-        .set("blocked", Value::Arr(blocked))
+        .set("blocked", blocked)
         .set("live", live)
 }
 
 pub fn choose(id: u64, d: &ui::Choose) -> Obj {
+    // autorewritten
     dialog("choose", id, &d.chrome, &d.buttons)
         .set("text", text(&d.text))
         .set("items", texts(&d.items))
@@ -136,8 +138,14 @@ pub fn choose(id: u64, d: &ui::Choose) -> Obj {
         .set("after", text(&d.after))
 }
 
+/// `max` is the limit the answer is held to, so never over INPUT_MAX;
+/// `label` is null or `[words, cells]`.
 pub fn input(id: u64, d: &ui::Input) -> Obj {
-    let label = d.label.as_ref().map_or(Value::Null, |(w, n)| Value::Arr(vec![text(w), Value::from(*n)]));
+    // autorewritten
+    let label = d
+        .label
+        .as_ref()
+        .map(|(words, cells)| Value::Arr(vec![text(words), Value::from(*cells)]));
     dialog("input", id, &d.chrome, &d.buttons)
         .set("text", text(&d.text))
         .set("value", d.value.as_str())
@@ -148,9 +156,13 @@ pub fn input(id: u64, d: &ui::Input) -> Obj {
 }
 
 pub fn password(id: u64, d: &ui::Password) -> Obj {
-    dialog("password", id, &d.chrome, &d.buttons).set("text", text(&d.text)).set("after", text(&d.after))
+    dialog("password", id, &d.chrome, &d.buttons)
+        .set("text", text(&d.text))
+        .set("after", text(&d.after))
 }
 
+/// With BIP39's list and numbers, so the GUI can complete a word itself.
+/// Not sent: `plain`.
 pub fn words(id: u64, d: &ui::Words) -> Obj {
     dialog("words", id, &d.chrome, &d.buttons)
         .set("text", text(&d.text))
@@ -158,7 +170,7 @@ pub fn words(id: u64, d: &ui::Words) -> Obj {
         .set("count", bip39::COUNT)
         .set("unique", bip39::UNIQUE)
         .set("word_max", bip39::WORD_MAX)
-        .set("list", Value::Arr(bip39::list().iter().map(|w| Value::from(*w)).collect()))
+        .set("list", bip39::list().to_vec())
 }
 
 pub fn passphrase(id: u64, d: &ui::Passphrase) -> Obj {
@@ -169,6 +181,7 @@ pub fn passphrase(id: u64, d: &ui::Passphrase) -> Obj {
         .set("notice", text_or_null(&d.notice))
 }
 
+/// For `Ui::yes_no`.  `buttons` has only those after Yes and No.
 pub fn question(id: u64, d: &ui::Question) -> Obj {
     dialog("question", id, &d.chrome, &d.buttons)
         .set("text", text(&d.text))
@@ -179,7 +192,71 @@ pub fn question(id: u64, d: &ui::Question) -> Obj {
 }
 
 pub fn message(id: u64, d: &ui::Message) -> Obj {
-    dialog("message", id, &d.chrome, &d.buttons).set("text", text(&d.text)).set("focus", d.focus).set("esc_back", d.esc_back)
+    dialog("message", id, &d.chrome, &d.buttons)
+        .set("text", text(&d.text))
+        .set("focus", d.focus)
+        .set("esc_back", d.esc_back)
+}
+
+/// `hidden` has the form of `buttons`.  The gauge itself comes in ticks
+/// with this `id`.
+pub fn progress(id: u64, d: &ui::Progress) -> Obj {
+    dialog("progress", id, &d.chrome, &d.buttons)
+        .set("text", text(&d.text))
+        .set("after", text(&d.after))
+        .set("hidden", list(&d.hidden, button))
+}
+
+/// `typed` is what the rows' fields start with, one string a row.  The
+/// GUI gets `expect` to tick a row that matches; it is on the screen in
+/// the row's `text` already.  Not sent: `plain`, and each row's `ask` and
+/// `confirmed`.
+pub fn review(id: u64, d: &ui::Review, typed: &[String]) -> Obj {
+    // autorewritten
+    let rows = list(&d.rows, |r| {
+        Obj::new()
+            .set("text", text(&r.text))
+            .set("expect", r.expect.as_str())
+            .set("width", r.width)
+            .set("wrong", text(&r.wrong))
+            .build()
+    });
+    dialog("review", id, &d.chrome, &d.buttons)
+        .set("text", text(&d.text))
+        .set("rows", rows)
+        .set("after", text(&d.after))
+        .set("blocked", text_or_null(&d.blocked))
+        .set("notice", text_or_null(&d.notice))
+        .set("typed", typed.to_vec())
+}
+
+pub fn cycle(id: u64, d: &ui::Cycle) -> Obj {
+    // autorewritten
+    let rows = list(&d.rows, |r| {
+        Obj::new()
+            .set("label", text(&r.label))
+            .set("choices", texts(&r.choices))
+            .set("start", r.start)
+            .set("note", text(&r.note))
+            .build()
+    });
+    dialog("cycle", id, &d.chrome, &d.buttons)
+        .set("text", text(&d.text))
+        .set("rows", rows)
+        .set("after", text(&d.after))
+        .set("as_was", text(&d.as_was))
+        .set("changed", text(&d.changed))
+        .set("cant", text(&d.cant))
+}
+
+pub fn hello(dry_run: bool, version: &str, os: &str) -> Obj {
+    Obj::new()
+        .set("bko_rescue_ui", VERSION)
+        .set("type", "hello")
+        .set("program", "bko-rescue")
+        .set("version", version)
+        .set("dry_run", dry_run)
+        .set("os", os)
 }
 
 /// A view's lines; when the line would pass OUT_MAX, its last lines that
@@ -207,40 +284,6 @@ pub fn view(id: u64, d: &ui::TextView) -> Obj {
     let mut lines = vec![Clean::ours(&format!("({left} earlier lines left out: too many to send)"))];
     lines.extend(d.lines[left..].iter().cloned());
     dialog("view", id, &d.chrome, &d.buttons).set("lines", texts(&lines))
-}
-
-pub fn progress(id: u64, d: &ui::Progress) -> Obj {
-    dialog("progress", id, &d.chrome, &d.buttons).set("text", text(&d.text)).set("after", text(&d.after)).set("hidden", list(&d.hidden, button))
-}
-
-pub fn review(id: u64, d: &ui::Review, typed: &[String]) -> Obj {
-    let rows: Vec<Value> = d
-        .rows
-        .iter()
-        .map(|r| Obj::new().set("text", text(&r.text)).set("expect", r.expect.as_str()).set("width", r.width).set("wrong", text(&r.wrong)).build())
-        .collect();
-    dialog("review", id, &d.chrome, &d.buttons)
-        .set("text", text(&d.text))
-        .set("rows", Value::Arr(rows))
-        .set("after", text(&d.after))
-        .set("blocked", text_or_null(&d.blocked))
-        .set("notice", text_or_null(&d.notice))
-        .set("typed", Value::Arr(typed.iter().map(Value::from).collect()))
-}
-
-pub fn cycle(id: u64, d: &ui::Cycle) -> Obj {
-    let rows: Vec<Value> = d
-        .rows
-        .iter()
-        .map(|r| Obj::new().set("label", text(&r.label)).set("choices", texts(&r.choices)).set("start", r.start).set("note", text(&r.note)).build())
-        .collect();
-    dialog("cycle", id, &d.chrome, &d.buttons)
-        .set("text", text(&d.text))
-        .set("rows", Value::Arr(rows))
-        .set("after", text(&d.after))
-        .set("as_was", text(&d.as_was))
-        .set("changed", text(&d.changed))
-        .set("cant", text(&d.cant))
 }
 
 /// A tick: `text` None keeps the shown text.

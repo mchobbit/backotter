@@ -414,152 +414,568 @@ pub fn sort_parents_first(entries: &mut [Entry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bko_holt::json::parse as json;
 
+    /// TABLE's lines, each `IN => OUT`.
+    fn cases(table: &str) -> impl Iterator<Item = (&str, &str)> {
+        let lines = table.trim().lines();
+        lines.map(|l| l.trim().split_once(" => ").expect(l))
+    }
+
+    fn json(text: &str) -> Value {
+        bko_holt::json::parse(text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
+    }
+
+    /// A layout with SOURCES, whose disks have the pool zroot.
     fn layout(sources: &str) -> Value {
         json(&format!(
             r#"{{"storage": {{"backup_sources": [{sources}], "zfs": {{"pools_from_labels": [{{"name": "zroot"}}]}}}}}}"#
         ))
-        .unwrap()
     }
+
+    fn read(sources: &str) -> Result<Vec<Source>, String> {
+        parse(&layout(sources))
+    }
+
+    /// A source with every key; CHANGES, `"KEY": VALUE, ...`, go over it.
+    fn changed(changes: &str) -> String {
+        let mut s = json(
+            r#"{"path": "/a", "from": null, "device": "vda1", "fstype": "ext4", "source": "/dev/vda1", "subvol": null,
+                "mount": {"device": "/dev/vda1", "fstype": "ext4", "options": "ro"}}"#,
+        );
+        for (key, value) in json(&format!("{{{changes}}}")).as_object().unwrap() {
+            s.put(key, value.clone());
+        }
+        s.compact()
+    }
+
+    /// What `parse` says of ENTRY, alone in the list.
+    fn refused(entry: &str) -> String {
+        let e = read(entry).expect_err(entry);
+        let why = e.strip_prefix("storage.backup_sources[0]: ");
+        why.unwrap_or_else(|| panic!("{e}")).to_string()
+    }
+
+    /// What `parse` says of the mount hint HINT.
+    fn hint_refused(hint: &str) -> String {
+        let e = refused(&changed(&format!(r#""mount": {hint}"#)));
+        let why = e.strip_prefix("/a: its mount hint: ");
+        why.unwrap_or_else(|| panic!("{e}")).to_string()
+    }
+
+    /// A source of no device, mounted nowhere, without a hint.
+    fn source(path: &str, fstype: &str, source: &str) -> Source {
+        // autorewritten
+        Source {
+            path: path.into(),
+            from: None,
+            device: None,
+            fstype: fstype.into(),
+            source: source.into(),
+            subvol: None,
+            hint: None,
+        }
+    }
+
+    fn mount(device: &str, fstype: &str, options: &str) -> Hint {
+        Hint {
+            device: device.into(),
+            fstype: fstype.into(),
+            options: options.into(),
+            command: None,
+        }
+    }
+
+    fn live(from: &str) -> Origin {
+        Origin::Live { from: from.into() }
+    }
+
+    fn entry(path: &str, fstype: &str, source: &str, dev: Option<&str>, origin: Origin) -> Entry {
+        Entry {
+            path: path.into(),
+            fstype: fstype.into(),
+            source: source.into(),
+            device: dev.map(Into::into),
+            subvol: None,
+            origin,
+        }
+    }
+
+    fn names(list: &[&str]) -> BTreeSet<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    // ---- the list
 
     #[test]
     fn read_strictly() {
-        let ok = layout(
-            r#"{"path": "/", "from": "/", "device": "vda2", "fstype": "ext4", "source": "/dev/vda2", "subvol": null},
-               {"path": "/run/bko-be/b", "from": null, "device": null, "fstype": "zfs", "source": "zroot/ROOT/b", "subvol": null,
-                "mount": {"device": "zroot/ROOT/b", "fstype": "zfs", "options": "ro,zfsutil,nodev,nosuid,noexec"}},
-               {"path": "/part-future", "from": null, "device": "dm-6", "fstype": "btrfs", "source": "/dev/mapper/r",
-                "mount": {"device": "/dev/mapper/r", "fstype": "btrfs", "options": "ro,nodev",
+        // autorewritten
+        let got = read(
+            r#"{"path": "/", "from": "/live", "device": "vda2", "fstype": "btrfs", "source": "/dev/vda2", "subvol": "/@"},
+               {"path": "/run/bko-be/my be", "from": "/my be", "fstype": "zfs", "source": "zroot/ROOT/x",
+                "mount": {"device": "zroot/ROOT/my be", "fstype": "zfs", "options": "ro,zfsutil,nodev,nosuid,noexec"}},
+               {"path": "/part-future", "device": "dm-6", "fstype": "btrfs", "source": "/dev/mapper/r",
+                "mount": {"device": "/dev/mapper/s", "fstype": "auto", "options": "nodev,ro",
                           "command": ["bko-holt", "ro-mount", "/dev/mapper/r", "/part-future"]}},
-               {"path": "/run/bko-be/my be", "from": null, "device": null, "fstype": "zfs", "source": "zroot/ROOT/my be",
-                "mount": {"device": "zroot/ROOT/my be", "fstype": "zfs", "options": "ro,zfsutil,nodev,nosuid,noexec"}}"#,
+               {"path": "/b", "from": null, "device": null, "fstype": "xfs", "source": "/dev/x", "subvol": null, "mount": null}"#,
         );
-        let s = parse(&ok).unwrap();
-        assert_eq!(s.len(), 4);
-        assert_eq!(s[1].hint.as_ref().unwrap().device, "zroot/ROOT/b");
-        assert_eq!(
-            s[2].hint.as_ref().unwrap().command.as_ref().unwrap().len(),
-            4
-        );
-        assert_eq!(s[3].hint.as_ref().unwrap().device, "zroot/ROOT/my be");
-        for (bad, why) in [
-            (
-                r#"{"path": "rel", "from": "/", "fstype": "ext4", "source": "/dev/x"}"#,
-                "plain absolute",
-            ),
-            (
-                r#"{"path": "/a/../b", "from": "/", "fstype": "ext4", "source": "/dev/x"}"#,
-                "plain absolute",
-            ),
-            (
-                r#"{"path": "/a/", "from": "/", "fstype": "ext4", "source": "/dev/x"}"#,
-                "plain absolute",
-            ),
-            (
-                r#"{"path": "/a", "from": "/a", "device": "../x", "fstype": "ext4", "source": "/dev/x"}"#,
-                "kernel name",
-            ),
-            (
-                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "/dev/x", "fstype": "ext4", "options": "rw"}}"#,
-                "read-only",
-            ),
-            (
-                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "-o", "fstype": "ext4", "options": "ro"}}"#,
-                "can't be given",
-            ),
-            (
-                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "/dev/x y", "fstype": "ext4", "options": "ro"}}"#,
-                "can't be given",
-            ),
-            (
-                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "/dev/x", "fstype": "ext 4", "options": "ro"}}"#,
-                "type's name",
-            ),
-            (
-                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "/dev/x", "fstype": "ext4", "options": "ro", "command": ["sh", "-c", "x", "/a"]}}"#,
-                "isn't `bko-holt",
-            ),
-            (
-                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "/dev/x", "fstype": "ext4", "options": "ro", "command": ["bko-holt", "zfs-mount", "-r", "d", "/a"]}}"#,
-                "runs only",
-            ),
-        ] {
-            let e = parse(&layout(bad)).unwrap_err();
-            assert!(e.contains(why), "{bad}: {e}");
-        }
-        let twice = layout(
-            r#"{"path": "/", "from": "/", "fstype": "ext4", "source": "/dev/x"}, {"path": "/", "from": "/", "fstype": "ext4", "source": "/dev/x"}"#,
-        );
-        assert!(parse(&twice).unwrap_err().contains("twice"));
-        assert!(parse(&json("{}").unwrap()).is_err());
+        let command = ["bko-holt", "ro-mount", "/dev/mapper/r", "/part-future"];
+        let my_be = mount("zroot/ROOT/my be", "zfs", "ro,zfsutil,nodev,nosuid,noexec");
+        let want = [
+            Source {
+                from: Some("/live".into()),
+                device: Some("vda2".into()),
+                subvol: Some("/@".into()),
+                ..source("/", "btrfs", "/dev/vda2")
+            },
+            Source {
+                from: Some("/my be".into()),
+                hint: Some(my_be),
+                ..source("/run/bko-be/my be", "zfs", "zroot/ROOT/x")
+            },
+            Source {
+                device: Some("dm-6".into()),
+                hint: Some(Hint {
+                    command: Some(command.map(Into::into).into()),
+                    ..mount("/dev/mapper/s", "auto", "nodev,ro")
+                }),
+                ..source("/part-future", "btrfs", "/dev/mapper/r")
+            },
+            source("/b", "xfs", "/dev/x"),
+        ];
+        assert_eq!(got.unwrap(), want);
     }
 
     #[test]
-    #[allow(clippy::many_single_char_names)]
-    fn chosen_for_the_tree() {
-        let l = layout(
-            r#"{"path": "/", "from": "/", "device": null, "fstype": "zfs", "source": "zroot/ROOT/void"},
-               {"path": "/a-b", "from": "/a-b", "device": "vdb1", "fstype": "xfs", "source": "/dev/vdb1"},
-               {"path": "/a/b", "from": "/a/b", "device": "vdb2", "fstype": "ext4", "source": "/dev/vdb2"},
-               {"path": "/a", "from": "/a", "device": "vdb3", "fstype": "ext4", "source": "/dev/vdb3"},
-               {"path": "/nfs", "from": "/nfs", "device": null, "fstype": "nfs4", "source": "host:/x"},
-               {"path": "/tank", "from": "/tank", "device": null, "fstype": "zfs", "source": "tank"},
-               {"path": "/run/bko-be/b", "from": null, "device": null, "fstype": "zfs", "source": "zroot/ROOT/b",
-                "mount": {"device": "zroot/ROOT/b", "fstype": "zfs", "options": "ro,zfsutil"}},
-               {"path": "/gone", "from": null, "device": "vdb4", "fstype": "ext4", "source": "/dev/vdb4"},
-               {"path": "/.bko-holt/rawpart/x.img", "from": null, "device": "vda3", "fstype": "raw", "source": "/dev/vda3"}"#,
-        );
-        let s = parse(&l).unwrap();
-        let mut r = Refusals::default();
-        let (e, said) = select(&s, &layout_pools(&l), &mut r);
-        let paths: Vec<&str> = e.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, ["/", "/a", "/a/b", "/a-b", "/run/bko-be/b"]);
-        assert!(matches!(&e[4].origin, Origin::Hint(h) if h.fstype == "zfs"));
-        assert!(matches!(&e[1].origin, Origin::Live { from } if from == "/a"));
-        assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said[0].starts_with("/nfs (nfs4 host:/x)"), "{said:?}");
-        assert!(said[1].starts_with("/tank (zfs tank)"), "{said:?}");
-        let codes: Vec<&str> = r.list.iter().map(|(c, _)| *c).collect();
-        assert_eq!(codes, ["unhinted", "raw_source"]);
-        assert!(r.list[0].1.starts_with("/gone (ext4 /dev/vdb4)"));
+    fn the_list_itself() {
+        // autorewritten
+        assert_eq!(read(""), Ok(vec![]));
+        for none in [
+            "{}",
+            r#"{"storage": {}}"#,
+            r#"{"backup_sources": []}"#,
+            r#"{"storage": {"backup_sources": null}}"#,
+            r#"{"storage": {"backup_sources": {}}}"#,
+        ] {
+            let e = parse(&json(none)).unwrap_err();
+            assert_eq!(e, "the dump has no storage.backup_sources", "{none}");
+        }
+        // Two of one path, whatever else they have; the first fault is said.
+        let (a, b) = (changed(""), changed(r#""path": "/b""#));
+        let other_a = r#"{"path": "/a", "fstype": "xfs", "source": "x"}"#;
+        for (list, want) in [
+            (format!("{a}, {b}, {other_a}, {{}}"), ": /a is there twice"),
+            (format!("{a}, {b}, {{}}, {a}"), "[2]: no path"),
+            (format!("{a}, null"), "[1]: no path"),
+        ] {
+            let want = format!("storage.backup_sources{want}");
+            assert_eq!(read(&list), Err(want), "{list}");
+        }
+    }
+
+    /// The first fault is said: what comes after it is wrong too, or missing.
+    #[test]
+    fn a_source_that_can_not_be_followed() {
+        // autorewritten
+        for (bad, want) in cases(
+            r#"
+            7 => no path
+            {"from": 1} => no path
+            {"path": "rel", "from": 1} => path "rel" isn't a plain absolute path
+            {"path": "/a/../b", "from": 1} => path "/a/../b" isn't a plain absolute path
+            {"path": "/a/", "from": 1} => path "/a/" isn't a plain absolute path
+            {"path": "/a", "from": 1, "device": 1} => from isn't a string of one or more characters
+            {"path": "/a", "from": "/b/.", "device": 1} => /a: from "/b/." isn't a plain absolute path
+            {"path": "/a", "from": "b", "device": "a/b"} => /a: from "b" isn't a plain absolute path
+            {"path": "/a", "device": 1, "fstype": 1} => device isn't a string of one or more characters
+            {"path": "/a", "device": "../x", "fstype": 1} => /a: device Some("../x") isn't a kernel name
+            {"path": "/a", "source": 1} => no fstype
+            {"path": "/a", "fstype": "", "source": 1} => fstype isn't a string of one or more characters
+            {"path": "/a", "fstype": "ext4", "subvol": 1} => no source
+            {"path": "/a", "fstype": "ext4", "source": 1, "subvol": 1} => source isn't a string of one or more characters
+            {"path": "/a", "fstype": "ext4", "source": "x", "subvol": 1, "mount": 1} => subvol isn't a string of one or more characters
+            {"path": "/a", "fstype": "ext4", "source": "x", "mount": {}} => /a: its mount hint: no device
+            {"path": "/a", "fstype": "ext4", "source": "x", "mount": "ro"} => /a: its mount hint: no device"#,
+        ) {
+            assert_eq!(refused(bad), want, "{bad}");
+        }
+    }
+
+    /// Text is a string with something in it, and no NUL; and what every
+    /// source has isn't null.
+    #[test]
+    fn what_is_no_text() {
+        // autorewritten
+        let needed = ["path", "fstype", "source"];
+        for key in ["path", "from", "device", "fstype", "source", "subvol"] {
+            let null = needed.contains(&key).then_some("null");
+            let bad = [r#""""#, r#""/a\u0000b""#, "7", r#"["/a"]"#, "false"];
+            for value in bad.into_iter().chain(null) {
+                assert_eq!(
+                    refused(&changed(&format!(r#""{key}": {value}"#))),
+                    format!("{key} isn't a string of one or more characters"),
+                    "{value}"
+                );
+            }
+        }
+        let space = read(&changed(r#""source": " ""#)).unwrap();
+        assert_eq!(space[0].source, " ");
+    }
+
+    // ---- hints
+
+    /// The first fault is said: what comes after it is wrong too, or missing.
+    #[test]
+    fn a_hint_that_can_not_be_followed() {
+        // autorewritten
+        for (bad, want) in cases(
+            r#"
+            {"fstype": 1} => no device
+            {"device": 1} => device isn't a string of one or more characters
+            {"device": "-o", "options": 1} => no fstype
+            {"device": "-o", "fstype": 1} => fstype isn't a string of one or more characters
+            {"device": "-o", "fstype": "ext 4"} => device "-o" can't be given to mount
+            {"device": "/dev/x y", "fstype": "ext 4"} => device "/dev/x y" can't be given to mount
+            {"device": "/dev/x\u00a0y", "fstype": "ext 4"} => device "/dev/x\u{a0}y" can't be given to mount
+            {"device": "/dev/x\u0007", "fstype": "ext 4"} => device "/dev/x\u{7}" can't be given to mount
+            {"device": "/dev/x\u0080", "fstype": "ext 4"} => device "/dev/x\u{80}" can't be given to mount
+            {"device": "/dev/x\u0085", "fstype": "ext 4"} => device "/dev/x\u{85}" can't be given to mount
+            {"device": "z/a\tb", "fstype": "zfs"} => device "z/a\tb" can't be given to mount
+            {"device": "-z/a b", "fstype": "zfs"} => device "-z/a b" can't be given to mount
+            {"device": "x", "fstype": "ext 4", "options": 1} => fstype "ext 4" isn't a file system type's name
+            {"device": "x", "fstype": "-ext4", "options": 1} => fstype "-ext4" isn't a file system type's name
+            {"device": "x", "fstype": "ext4,xfs"} => fstype "ext4,xfs" isn't a file system type's name
+            {"device": "x", "fstype": "éxt4"} => fstype "éxt4" isn't a file system type's name
+            {"device": "x", "fstype": "ext4", "command": 1} => no options
+            {"device": "x", "fstype": "ext4", "options": 1, "command": 1} => options isn't a string of one or more characters"#,
+        ) {
+            assert_eq!(hint_refused(bad), want, "{bad}");
+        }
+        for options in ["rw", "nodev,erofs,ro=1", "-o,ro", "ro,x y"] {
+            let bad = format!(
+                r#"{{"device": "x", "fstype": "ext4", "options": "{options}", "command": 1}}"#
+            );
+            let want =
+                format!(r#"options "{options}": a read-only mount's ("ro" among them) are needed"#);
+            assert_eq!(hint_refused(&bad), want);
+        }
+    }
+
+    #[test]
+    fn a_hint_that_can_be_followed() {
+        // autorewritten
+        for (device, fstype, options) in [
+            ("zroot/ROOT/my own be", "zfs", "zfsutil,ro"),
+            (" zroot", "zfs", "ro"),
+            ("/dev/disk/by-id/a-b", "fuse.x_y-2", "nodev,ro,noexec"),
+            ("UUID=1-2", "Ext4", "ro"),
+        ] {
+            let got = hint(&json(&format!(
+                r#"{{"device": "{device}", "fstype": "{fstype}", "options": "{options}"}}"#
+            )));
+            assert_eq!(got, Ok(mount(device, fstype, options)));
+        }
+    }
+
+    #[test]
+    fn a_command_of_a_hint() {
+        // autorewritten
+        assert_eq!(HINT_COMMANDS, ["ro-mount", "xfs-mount"]);
+        let with = |command: &str| {
+            format!(r#"{{"device": "x", "fstype": "xfs", "options": "ro", "command": {command}}}"#)
+        };
+        for good in [
+            "null",
+            r#"["bko-holt","ro-mount","/dev/x","/a"]"#,
+            r#"["bko-holt","xfs-mount","-t","my type","/dev/x","-"]"#,
+        ] {
+            let words = hint(&json(&with(good))).unwrap().command;
+            assert_eq!(words.map_or(Value::Null, Value::from), json(good));
+        }
+        for (bad, want) in cases(
+            r#"
+            "ro-mount" => command isn't a list of words
+            {} => command isn't a list of words
+            ["sh", 1, "x", "/a"] => command holds something other than words
+            [] => command [] isn't `bko-holt SUBCOMMAND ARGS... MOUNTPOINT`
+            ["sh", "ro-mount", "x", "/a"] => command ["sh", "ro-mount", "x", "/a"] isn't `bko-holt SUBCOMMAND ARGS... MOUNTPOINT`
+            ["/usr/bin/bko-holt", "ro-mount", "x", "/a"] => command ["/usr/bin/bko-holt", "ro-mount", "x", "/a"] isn't `bko-holt SUBCOMMAND ARGS... MOUNTPOINT`
+            ["bko-holt", "zfs-mount", "/a"] => command ["bko-holt", "zfs-mount", "/a"] isn't `bko-holt SUBCOMMAND ARGS... MOUNTPOINT`
+            ["bko-holt", "zfs-mount", "", "/a"] => command `bko-holt zfs-mount`: this bko-backup runs only bko-holt ro-mount and xfs-mount
+            ["bko-holt", "", "-r", "d", "/a"] => command `bko-holt `: this bko-backup runs only bko-holt ro-mount and xfs-mount
+            ["bko-holt", "ro-mount", "", "\n", "/a"] => command word ""
+            ["bko-holt", "ro-mount", "x\u0085", "/a"] => command word "x\u{85}"
+            ["bko-holt", "ro-mount", "x", "/a\n"] => command word "/a\n""#,
+        ) {
+            assert_eq!(hint_refused(&with(bad)), want, "{bad}");
+        }
+    }
+
+    // ---- pools
+
+    #[test]
+    fn the_pool_of_a_dataset() {
+        // autorewritten
+        for (dataset, pool) in [
+            ("tank", "tank"),
+            ("tank/a/b", "tank"),
+            ("tank@s", "tank"),
+            ("tank/a@s", "tank"),
+            ("tank@s/x", "tank"),
+            ("my pool/a", "my pool"),
+            ("/a", ""),
+            ("", ""),
+        ] {
+            assert_eq!(pool_of(dataset), pool, "{dataset:?}");
+        }
+    }
+
+    /// A layout that `bko-holt load` takes, with LABELS.  Four pools are
+    /// imported: one without a name (GUID 9), rpool (GUID 1), `now` (GUID 5,
+    /// a number) and `bare`, without a GUID.  Of the devices, a1 and a2 are
+    /// a pool's, `both` too, with something else on it; m1 to m4 are md
+    /// members, each in another part of the layout; one has no name.
+    fn labelled(labels: &str) -> Value {
+        // autorewritten
+        json(&format!(
+            r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {{
+                "disks": [{{"name": "a", "partitions": [
+                    {{"name": "a1", "content": {{"type": "zfs_member"}}}},
+                    {{"name": "a2", "content": {{"type": "zfs_member"}}}},
+                    {{"name": "m1", "content": {{"type": "linux_raid_member"}}}}]}}],
+                "md_arrays": [{{"name": "m2", "content": {{"type": "linux_raid_member"}}}}],
+                "dm_devices": [{{"name": "both", "content": {{"type": "zfs_member", "other_signatures": ["xfs"]}}}},
+                    {{"content": {{"type": "linux_raid_member"}}}},
+                    {{"name": "m3", "content": {{"type": "linux_raid_member"}}}}],
+                "other_devices": [{{"name": "m4", "content": {{"type": "linux_raid_member"}}}}],
+                "zfs": {{"pools_from_labels": [{labels}], "tools": {{"imported_pools": [
+                    {{"properties": {{"guid": "9"}}}},
+                    {{"name": "rpool", "properties": {{"guid": "1"}}}},
+                    {{"name": "now", "properties": {{"guid": 5}}}},
+                    {{"name": "bare", "properties": {{"guid": "-"}}}}]}}}}}}}}"#
+        ))
+    }
+
+    /// The pool of LABEL, the only one of `labelled`.
+    fn pool(label: &str) -> LabelPool {
+        let mut all = label_pools(&labelled(label));
+        assert_eq!(all.len(), 1, "{label}");
+        all.remove(0)
     }
 
     /// QA 2: which pool is imported goes by its GUID: the imported pool of
     /// an old one's name may be on another disk.
     #[test]
     fn pools_by_guid() {
-        let l = json(
-            r#"{"storage": {"zfs": {
-                "pools_from_labels": [
-                    {"name": "rpool", "pool_guid": "1", "state": 0, "member_devices": ["vda3"]},
-                    {"name": "was", "pool_guid": 5, "state": 0, "member_devices": ["vda4"]},
-                    {"name": "tank", "pool_guid": "3", "state": 1, "member_devices": ["vda5"]},
-                    {"name": "old", "pool_guid": "4", "state": 2, "member_devices": ["vda6", "vda7"]},
-                    {"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda8"]}],
-                "tools": {"imported_pools": [
-                    {"name": "rpool", "properties": {"guid": "1"}},
-                    {"name": "now", "properties": {"guid": "5"}},
-                    {"name": "tank", "properties": {"guid": "2"}}]}}}}"#,
-        )
-        .unwrap();
-        let got: Vec<(String, Option<String>, bool)> = label_pools(&l)
-            .into_iter()
-            .map(|p| (p.name, p.imported, p.namesake))
-            .collect();
-        let s = |x: &str| x.to_string();
-        assert_eq!(
-            got,
-            [
-                (s("rpool"), Some(s("rpool")), false),
-                (s("was"), Some(s("now")), false),
-                (s("tank"), None, true),
-                (s("old"), None, false),
-            ]
+        // autorewritten
+        for (name, label, guid, imported, namesake) in [
+            ("rpool", r#""1""#, "1", Some("rpool"), false),
+            ("was", "5", "5", Some("now"), false),
+            ("was", r#""5""#, "5", Some("now"), false),
+            ("rpool", r#""2""#, "2", None, true),
+            // (Its GUID, though another has its name.)
+            ("rpool", r#""5""#, "5", Some("now"), false),
+            ("old", r#""4""#, "4", None, false),
+            ("old", r#""9""#, "9", None, false),
+            // By name, where one of the two has no GUID.
+            ("rpool", "null", "", Some("rpool"), false),
+            ("rpool", r#""""#, "", Some("rpool"), false),
+            ("rpool", r#""-""#, "", Some("rpool"), false),
+            ("rpool", "-1", "", Some("rpool"), false),
+            ("bare", r#""4""#, "4", Some("bare"), false),
+            // (The first that can be it.)
+            ("bare", r#""5""#, "5", Some("now"), false),
+            ("old", "null", "", None, false),
+        ] {
+            let want = LabelPool {
+                name: name.into(),
+                guid: guid.into(),
+                on: vec![],
+                imported: imported.map(Into::into),
+                namesake,
+                taken: None,
+            };
+            let label = format!(r#"{{"name": "{name}", "pool_guid": {label}}}"#);
+            assert_eq!(pool(&label), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn pools_of_a_layout() {
+        // autorewritten
+        let l = labelled(
+            r#"{"name": "rpool", "pool_guid": "2"}, {"name": "was", "pool_guid": "5"}, {"name": null, "state": 3},
+               {"name": "", "state": 4}, {"pool_guid": "1"}, {"name": "old", "pool_guid": "4"}"#,
         );
-        assert_eq!(
-            layout_pools(&l).into_iter().collect::<Vec<_>>(),
-            ["now", "old", "rpool"]
+        let got = label_pools(&l).into_iter().map(|p| p.name);
+        assert_eq!(got.collect::<Vec<_>>(), ["rpool", "was", "old"]);
+        assert_eq!(layout_pools(&l), names(&["now", "old"]));
+        assert_eq!(label_pools(&json("{}")), []);
+        assert_eq!(layout_pools(&json("{}")), names(&[]));
+    }
+
+    /// An md member is no device of the pool on the array, unless the pool
+    /// isn't imported and is on nothing else.
+    #[test]
+    fn the_devices_of_a_pool() {
+        // autorewritten
+        for (name, devices, want) in [
+            ("old", r#""a2", "a1""#, "a2 a1"),
+            ("old", r#""m1", "a2", "m2", "a1""#, "a2 a1"),
+            ("old", r#""m4", "m3", "m2", "m1""#, "m4 m3 m2 m1"),
+            ("rpool", r#""a1", "m1", "m2", "m3", "m4""#, "a1"),
+            ("rpool", r#""m1""#, ""),
+            ("old", r#"7, "gone", null"#, "gone"),
+        ] {
+            let label = format!(r#"{{"name": "{name}", "member_devices": [{devices}]}}"#);
+            assert_eq!(pool(&label).on.join(" "), want, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_device_with_something_else_on_it() {
+        // autorewritten
+        let mut l = labelled(
+            r#"{"name": null, "state": 3, "member_devices": ["both"]},
+               {"name": "fine", "pool_guid": "6", "member_devices": ["a1"]},
+               {"name": "tank", "pool_guid": "7", "member_devices": ["a2", "both"]}"#,
         );
+        let taken = labels_taken(&l);
+        let [Some(spare), None, Some(tank)] = &taken[..] else {
+            panic!("{taken:?}")
+        };
+        assert_eq!((&*spare.dev, &*tank.dev), ("both", "both"));
+        assert!(spare.why.contains("spare"), "{spare:?}");
+        assert!(tank.why.contains("tank"), "{tank:?}");
+        // Each pool has its own, though the spare's label is none's.
+        let got = label_pools(&l).into_iter().map(|p| (p.name, p.taken));
+        assert_eq!(
+            got.collect::<Vec<_>>(),
+            [("fine".into(), None), ("tank".into(), Some(tank.clone()))]
+        );
+
+        // A layout that load wouldn't take: nothing is known of any.
+        l.put("schema", 0u64);
+        assert_eq!(labels_taken(&l), [None, None, None]);
+        assert_eq!(label_pools(&l).len(), 2);
+        assert_eq!(labels_taken(&labelled("")), []);
+    }
+
+    // ---- the choice
+
+    #[test]
+    fn on_the_recorded_disks() {
+        // autorewritten
+        let pools = names(&["rpool", "tank2", "ext4"]);
+        for (device, fstype, dataset, hinted, want) in [
+            (Some("vda1"), "ext4", "/dev/vda1", None, true),
+            (Some("zd0"), "zfs", "tank", None, true),
+            (None, "ext4", "/dev/vda1", Some("/dev/vda1"), false),
+            (None, "ext4", "rpool", None, false),
+            (None, "zfs", "rpool/a", None, true),
+            (None, "zfs", "rpool@s", None, true),
+            // (A pool's name that begins with another's.)
+            (None, "zfs", "rpool2/a", None, false),
+            (None, "zfs", "tank/a", None, false),
+            (None, "zfs", "rpool/a", Some("rpool/b"), true),
+            (None, "zfs", "rpool/a", Some("tank/a"), false),
+            (None, "zfs", "tank/a", Some("rpool/a"), false),
+            (None, "zfs", "rpool/a", Some("rpool2/a"), false),
+            (None, "zfs", "rpool2/a", Some("rpool/a"), false),
+        ] {
+            let s = Source {
+                device: device.map(Into::into),
+                hint: hinted.map(|d| mount(d, fstype, "ro")),
+                ..source("/a", fstype, dataset)
+            };
+            assert_eq!(on_recorded(&s, &pools), want, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn chosen_for_the_tree() {
+        // autorewritten
+        let l = layout(
+            r#"{"path": "/", "from": "/", "device": null, "fstype": "zfs", "source": "zroot/ROOT/void"},
+               {"path": "/a-b", "from": "/a-b", "device": "vdb1", "fstype": "xfs", "source": "/dev/vdb1"},
+               {"path": "/a/b", "from": "/a/b", "device": "vdb2", "fstype": "ext4", "source": "/dev/vdb2"},
+               {"path": "/a", "from": "/live/a", "device": "vdb3", "fstype": "btrfs", "source": "/dev/vdb3", "subvol": "/@a",
+                "mount": {"device": "/dev/vdb3", "fstype": "btrfs", "options": "ro"}},
+               {"path": "/nfs", "from": "/nfs", "device": null, "fstype": "nfs4", "source": "host:/x"},
+               {"path": "/tank", "from": null, "device": null, "fstype": "zfs", "source": "tank"},
+               {"path": "/run/bko-be/b", "from": null, "device": null, "fstype": "zfs", "source": "zroot/ROOT/b",
+                "mount": {"device": "zroot/ROOT/b", "fstype": "zfs", "options": "ro,zfsutil"}},
+               {"path": "/gone", "from": null, "device": "vdb4", "fstype": "ext4", "source": "/dev/vdb4"},
+               {"path": "/.bko-holt/rawpart/x.img", "from": null, "device": "vda3", "fstype": "raw", "source": "/dev/vda3"},
+               {"path": "/y.img", "from": "/y", "device": null, "fstype": "raw", "source": "/dev/vdz"},
+               {"path": "/z", "from": "/z", "device": "vdb5", "fstype": "ext4", "source": "/dev/vdb5"}"#,
+        );
+        let mut r = Refusals::default();
+        let (entries, said) = select(&parse(&l).unwrap(), &layout_pools(&l), &mut r);
+
+        let hint = Origin::Hint(mount("zroot/ROOT/b", "zfs", "ro,zfsutil"));
+        let want = [
+            entry("/", "zfs", "zroot/ROOT/void", None, live("/")),
+            Entry {
+                subvol: Some("/@a".into()),
+                ..entry("/a", "btrfs", "/dev/vdb3", Some("vdb3"), live("/live/a"))
+            },
+            entry("/a/b", "ext4", "/dev/vdb2", Some("vdb2"), live("/a/b")),
+            entry("/a-b", "xfs", "/dev/vdb1", Some("vdb1"), live("/a-b")),
+            entry("/run/bko-be/b", "zfs", "zroot/ROOT/b", None, hint),
+            entry("/z", "ext4", "/dev/vdb5", Some("vdb5"), live("/z")),
+        ];
+        assert_eq!(entries, want);
+        let want = [
+            "/nfs (nfs4 host:/x) isn't on the recorded disks: not in the backup",
+            "/tank (zfs tank) isn't on the recorded disks: not in the backup",
+        ];
+        assert_eq!(said, want);
+        let want = [
+            (
+                "unhinted",
+                "/gone (ext4 /dev/vdb4): the running system doesn't mount it and the dump says no way to mount it for the backup, so a restore would make it empty",
+            ),
+            (
+                "raw_source",
+                "/.bko-holt/rawpart/x.img: a raw partition or volume (/dev/vda3), which this bko-backup doesn't back up (a system with them is refused in v1)",
+            ),
+            // (Also one that isn't on the recorded disks.)
+            (
+                "raw_source",
+                "/y.img: a raw partition or volume (/dev/vdz), which this bko-backup doesn't back up (a system with them is refused in v1)",
+            ),
+        ];
+        assert_eq!(r.list, want.map(|(code, why)| (code, why.to_string())));
+        assert_eq!(r.items, []);
+    }
+
+    #[test]
+    fn parents_first() {
+        // autorewritten
+        // Each has a source of its own, which tells those of one path apart.
+        let entries = |paths: &[&str]| -> Vec<Entry> {
+            let numbered = paths.iter().zip(0..);
+            let entry = |(path, i): (&&str, i32)| entry(path, "", &i.to_string(), None, live("/"));
+            numbered.map(entry).collect()
+        };
+        let sorted = [
+            "/", "/a", "/a/b", "/a/b/c", "/a/c", "/a-b", "/a-b/a", "/b", "/ba",
+        ];
+        let mut paths = sorted;
+        paths.reverse();
+        for _ in 0..2 {
+            let mut got = entries(&paths);
+            sort_parents_first(&mut got);
+            let got: Vec<&str> = got.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(got, sorted);
+            paths.rotate_left(4);
+        }
+        // The same place, however written, stays in its order. (So many, since
+        // an unstable sort keeps the order of a few.)
+        let mut got = entries(&[&["/b/", "/b"].repeat(50)[..], &["/a"]].concat());
+        let mut want = got.clone();
+        want.rotate_right(1);
+        sort_parents_first(&mut got);
+        assert_eq!(got, want);
     }
 }

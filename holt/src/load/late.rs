@@ -5,9 +5,10 @@
 //! system start.  The run names each such snapshot as it fails and again at its
 //! end, and ends with exit status 7 (`EXIT_SNAPSHOTS`).  Where the snapshot is a
 //! part of the live system (`Late::is_live`), or the step has no such mark
-//! (`Cmd::late`), its failure ends the stage, as any other's.  Only that the
-//! backup hasn't got the snapshot never does: that is said, and a live one is left
-//! empty.
+//! (`Cmd::late`), its failure ends the stage, as any other's.  Not so where the
+//! backup hasn't got the snapshot: that is said, and a live one is left empty (only
+//! if that fails does the stage end).  Nor where its ID isn't the one that a line of
+//! fstab goes by (`Kind::Id`).
 //!
 //! Without room for one, no other is made on that btrfs: the boot stage needs
 //! some, and what is there of a snapshot that lacks files is of no use.  Without
@@ -39,8 +40,8 @@ pub enum Kind {
     Other,
 }
 
-/// Whose a step after the live system's restore is, of the btrfs's with the
-/// UUID `fs`.
+/// What a step after the live system's restore is for: a snapshot of the btrfs with
+/// the UUID `fs`, or all of them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Late {
     pub fs: String,
@@ -72,7 +73,7 @@ pub struct Late {
     pub kind: Kind,
     /// Run when it failed (`Kind::Makes`), once all are made: puts what is there of
     /// the snapshot aside, or deletes it where `STATE` is set (load/snapshots.rs).
-    /// With `FREE`, run at once: it only gives the room back.
+    /// With `DROP` or `FREE`, run at once: it only gives the room back.
     pub undo: Option<Box<Cmd>>,
 }
 
@@ -86,6 +87,7 @@ impl Late {
         !self.is_live || is_absent || self.kind == Kind::Id
     }
 
+    /// Whether the step makes the snapshot NAME of the btrfs FS.
     fn is_of(&self, fs: &str, name: &str) -> bool {
         self.kind == Kind::Makes && self.fs == fs && self.name.as_deref() == Some(name)
     }
@@ -96,41 +98,47 @@ impl Late {
         self.kind == Kind::Makes && (status == Some(EXIT_NO_ROOM) || no_space(why).is_some())
     }
 
-    /// What failed with the step, where that ends the stage: what the live system
-    /// lacks then.
+    /// What the live system lacks where the step's failure ends the stage; None: the
+    /// step isn't for a snapshot that is a part of it.
     pub fn lacks(&self) -> Option<String> {
+        // autorewritten
         let name = self.name.as_ref().filter(|_| self.is_live)?;
-        let line = self.line.as_ref().map(|(sub, at)| {
-            let what = if sub == name { "it" } else { sub };
-            format!(", as fstab mounts {what} at {at} without nofail or noauto")
-        });
         let how = if self.kind == Kind::Makes {
             "couldn't be restored"
         } else {
             "isn't as it was"
         };
+        let line = match &self.line {
+            Some((sub, at)) => {
+                let what = if sub == name { "it" } else { sub };
+                format!(", as fstab mounts {what} at {at} without nofail or noauto")
+            }
+            None => String::new(),
+        };
         Some(format!(
-            "the btrfs snapshot {name} {how}, and is a part of the live system{}",
-            line.unwrap_or_default()
+            "the btrfs snapshot {name} {how}, and is a part of the live system{line}"
         ))
     }
 }
 
-/// The variable that tells a snapshot's steps, and the undoing, that there is no
-/// room (`NO_ROOM`) or that the backup hasn't got the snapshot (`NOT_THERE`); and
-/// the undoing that only its room is wanted now, if it isn't whole (`DROP`) or even
-/// if it is (`FREE`).
+/// The variable that tells a snapshot's steps and the undoing how things stand: one
+/// of the four values below.
 pub const STATE: &str = "BKO_HOLT_SNAPSHOT";
+/// For a step that makes its snapshot, and for the undoing: there is no room.
 pub const NO_ROOM: &str = "no-room";
+/// For the undoing: the backup hasn't got the snapshot.
 pub const NOT_THERE: &str = "not-there";
+/// For the undoing: only the snapshot's room is wanted now, if it isn't whole.
 pub const DROP: &str = "drop";
+/// The same, even if it is whole.
 pub const FREE: &str = "free";
 
-/// The exit status of a step that `NO_ROOM` kept from making its snapshot, of one
-/// that found that the backup hasn't got it, and of the undoing with `DROP` or `FREE`
-/// where it stays, as it is whole, or as this run didn't make it.
+/// The exit status of a step that `NO_ROOM` kept from making its snapshot.
 pub const EXIT_NO_ROOM: i32 = 28;
+/// Of a step that found that the backup hasn't got the snapshot.
 pub const EXIT_NOT_THERE: i32 = 44;
+/// Of the undoing with `DROP` or `FREE` where the snapshot stays, as it is whole, or
+/// as this run didn't make it.
 pub const EXIT_STAYS: i32 = 45;
 
 /// A snapshot that a run didn't make, or didn't finish, or deleted again; without a

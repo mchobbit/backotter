@@ -270,6 +270,7 @@ pub struct RealSys {
     pub base: PathBuf,
     /// Where each job's output files go: the session's directory.
     pub scratch: PathBuf,
+    /// The number in the last name made: a job's or a load's files, a unit.
     n: u32,
 }
 
@@ -280,58 +281,46 @@ impl RealSys {
 
     /// `Sys::start`.
     fn start_job(&mut self, c: Cmd) -> Box<dyn Job> {
+        match self.try_start(c) {
+            Ok(job) => Box::new(job),
+            Err(why) => Box::new(Done(Output::failed_to_start(why))),
+        }
+    }
+
+    /// C as a job, or why it couldn't be started.
+    fn try_start(&mut self, c: Cmd) -> Result<RealJob, String> {
+        // autorewritten
         self.n += 1;
-        let out = self.scratch.join(format!("out-{}", self.n));
-        let err = self.scratch.join(format!("err-{}", self.n));
-        let made = || -> io::Result<(File, File)> {
-            let o = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out)?;
-            let e = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&err)?;
-            Ok((o, e))
+        let files = OutFiles { out: self.scratch.join(format!("out-{}", self.n)), err: self.scratch.join(format!("err-{}", self.n)) };
+        let (out, err) = files.make().map_err(|e| format!("its output files: {e}"))?;
+        let not_started = |why: String| {
+            files.wipe();
+            why
         };
-        let (o, e) = match made() {
-            Ok(x) => x,
-            Err(e) => return Box::new(Done(Output::failed_to_start(format!("its output files: {e}")))),
-        };
-        let address = match c.repo_file.as_deref().map(super::restlogin::Address::read).transpose() {
-            Ok(a) => a,
-            Err(e) => {
-                wipe_file(&out);
-                wipe_file(&err);
-                return Box::new(Done(Output::failed_to_start(format!("the server's login, as it was typed: {e}"))));
-            }
-        };
+        let address = c.repo_file.as_deref().map(super::restlogin::Address::read).transpose();
+        let address = address.map_err(|e| not_started(format!("the server's login, as it was typed: {e}")))?;
         let ssh = SshState::new(&self.scratch, self.n);
         let mut cmd = Command::new(&c.prog);
         cmd.args(&c.args)
             .env_clear()
             .envs(small_env(&c.env))
+            .envs(address.as_ref().map(|a| a.vars()))
             .stdin(if c.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(o)
-            .stderr(e)
+            .stdout(out)
+            .stderr(err)
             .process_group(0);
-        if let Some(a) = &address {
-            cmd.envs([a.vars()]);
-        }
         ssh.set(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(ch) => ch,
-            Err(e) => {
-                wipe_file(&out);
-                wipe_file(&err);
-                return Box::new(Done(Output::failed_to_start(e.to_string())));
-            }
-        };
+        let mut child = cmd.spawn().map_err(|e| not_started(e.to_string()))?;
         if let (Some(s), Some(mut pipe)) = (c.stdin.as_ref(), child.stdin.take()) {
             // At most 1 KiB: the pipe takes it whole.
             let _ = pipe.write_all(s.expose());
         }
         drop(c.stdin);
-        Box::new(RealJob {
+        Ok(RealJob {
             child: Some(child),
             address,
             ssh,
-            out,
-            err,
+            files,
             max: c.stdout_max,
             started: Instant::now(),
             timeout: Duration::from_millis(c.timeout_ms),
@@ -351,11 +340,15 @@ fn wait(mut j: Box<dyn Job>) -> Output {
     }
 }
 
-/// The small environment: PATH (ours, or DEFAULT_PATH), LC_ALL=C, the
-/// fakes' variables, then the command's own.
+/// Our PATH, or DEFAULT_PATH when it is unset, empty or not UTF-8.
+fn our_path() -> String {
+    std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string())
+}
+
+/// The small environment: PATH (`our_path`), LC_ALL=C, the fakes'
+/// variables, then the command's own.
 pub fn small_env(extra: &[(String, String)]) -> Vec<(String, String)> {
-    let path = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string());
-    let mut v = vec![("PATH".to_string(), path), ("LC_ALL".to_string(), "C".to_string())];
+    let mut v = vec![("PATH".to_string(), our_path()), ("LC_ALL".to_string(), "C".to_string())];
     v.extend(passed_on(std::env::vars_os()));
     v.extend(extra.iter().cloned());
     v
@@ -388,10 +381,8 @@ impl SshState {
     /// as before).  Short: a socket's path must fit in 108 bytes.
     fn new(scratch: &Path, n: u32) -> SshState {
         let d = scratch.join(format!("x{n}"));
-        match fs::DirBuilder::new().mode(0o700).create(&d) {
-            Ok(()) => SshState(Some(d)),
-            Err(_) => SshState(None),
-        }
+        let made = fs::DirBuilder::new().mode(0o700).create(&d).is_ok();
+        SshState(made.then_some(d))
     }
 
     fn set(&self, cmd: &mut Command) {
@@ -421,8 +412,10 @@ impl Drop for SshState {
 /// three levels down (a bko-holt run's own directory is one), links never
 /// followed.
 pub fn ssh_master_sockets(dir: &Path) -> Vec<PathBuf> {
+    // autoreviewed: original kept
     use std::os::unix::fs::FileTypeExt as _;
     fn walk(d: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        // autoreviewed: original kept
         let Ok(rd) = fs::read_dir(d) else { return };
         for e in rd.flatten() {
             if !e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -447,6 +440,7 @@ pub fn ssh_master_sockets(dir: &Path) -> Vec<PathBuf> {
 
 /// `SSH -S SOCKET -O exit` for each master's socket in DIR, 5 s each.
 pub fn end_ssh_masters(dir: &Path, ssh: &Path) {
+    // autorewritten
     for s in ssh_master_sockets(dir) {
         let Ok(mut child) = Command::new(ssh)
             .arg("-S")
@@ -461,25 +455,37 @@ pub fn end_ssh_masters(dir: &Path, ssh: &Path) {
         else {
             continue;
         };
-        let t0 = Instant::now();
-        while matches!(child.try_wait(), Ok(None)) {
-            if t0.elapsed() >= Duration::from_secs(5) {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        if let Ok(None) = end_within(&mut child, Duration::from_secs(5)) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
 
+/// Where a job's standard output and error go until it ends.
+struct OutFiles {
+    out: PathBuf,
+    err: PathBuf,
+}
+
+impl OutFiles {
+    fn make(&self) -> io::Result<(File, File)> {
+        Ok((new_file(&self.out)?, new_file(&self.err)?))
+    }
+
+    fn wipe(&self) {
+        wipe_file(&self.out);
+        wipe_file(&self.err);
+    }
+}
+
 struct RealJob {
+    /// None once it has ended: `done` says how, then.
     child: Option<Child>,
     /// What its standard error must not say (`Cmd::repo_file`).
     address: Option<super::restlogin::Address>,
     ssh: SshState,
-    out: PathBuf,
-    err: PathBuf,
+    files: OutFiles,
     max: usize,
     started: Instant,
     timeout: Duration,
@@ -487,9 +493,79 @@ struct RealJob {
     done: Option<Output>,
 }
 
+impl RealJob {
+    /// It has ended, with CODE: its ssh masters go, and `done` gets what it
+    /// said, out of its files, which go too.
+    fn finish(&mut self, code: Option<i32>) {
+        // autorewritten
+        self.ssh.end();
+        let (stdout, too_big) = read_capped(&self.files.out, self.max, false);
+        let (stderr, _) = read_capped(&self.files.err, 64 * 1024, true);
+        self.files.wipe();
+        self.done = Some(Output {
+            code,
+            stdout: if too_big { Vec::new() } else { stdout },
+            stderr: match &self.address {
+                Some(a) => a.scrub(&stderr),
+                None => stderr,
+            },
+            too_big,
+            timed_out: self.timed_out,
+            not_started: None,
+        });
+    }
+}
+
+impl Job for RealJob {
+    fn poll(&mut self) -> Option<Output> {
+        // autorewritten
+        if let Some(c) = self.child.as_mut() {
+            match c.try_wait() {
+                Ok(Some(st)) => {
+                    self.child = None;
+                    self.finish(st.code());
+                }
+                Ok(None) if self.started.elapsed() < self.timeout => {}
+                Ok(None) => {
+                    self.timed_out = true;
+                    self.kill();
+                }
+                Err(_) => self.kill(),
+            }
+        }
+        self.done.clone()
+    }
+
+    fn kill(&mut self) {
+        // autorewritten
+        if let Some(mut c) = self.child.take() {
+            // The whole group it leads (`process_group(0)` in `try_start`),
+            // so what it started (rustic-bko's ssh, report-bug's dump) goes
+            // too; before the wait, so the group's id can't have been
+            // reused.
+            crate::term::ffi::kill_group(c.id(), crate::term::ffi::SIGKILL);
+            let _ = c.kill();
+            // Not wait(): a child in uninterruptible sleep (a mount, a read
+            // of a failing disk) never ends, SIGKILL or not, and a wait for
+            // it would hang the console for good (rescue-tui.md, "What RT13
+            // built").  It is left behind after KILL_WAIT, its status unknown.
+            let st = reap(&mut c, KILL_WAIT);
+            self.finish(st.and_then(|s| if s.signal().is_some() { None } else { s.code() }));
+        }
+    }
+}
+
+impl Drop for RealJob {
+    fn drop(&mut self) {
+        self.kill();
+        self.files.wipe();
+    }
+}
+
 /// The last `max` bytes of a file, or the first `max` and whether there
 /// was more.
 fn read_capped(path: &Path, max: usize, tail: bool) -> (Vec<u8>, bool) {
+    // autoreviewed: original kept
     let Ok(mut f) = File::open(path) else { return (Vec::new(), false) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
     if tail && len > max {
@@ -503,92 +579,23 @@ fn read_capped(path: &Path, max: usize, tail: bool) -> (Vec<u8>, bool) {
     (b, over)
 }
 
-impl RealJob {
-    fn finish(&mut self, code: Option<i32>) -> Output {
-        let (stdout, over) = read_capped(&self.out, self.max, false);
-        let (stderr, _) = read_capped(&self.err, 64 * 1024, true);
-        for p in [&self.out, &self.err] {
-            wipe_file(p);
-        }
-        Output {
-            code,
-            stdout: if over { Vec::new() } else { stdout },
-            stderr: self.address.as_ref().map_or_else(|| stderr.clone(), |a| a.scrub(&stderr)),
-            too_big: over,
-            timed_out: self.timed_out,
-            not_started: None,
-        }
-    }
-}
-
-impl Job for RealJob {
-    fn poll(&mut self) -> Option<Output> {
-        if let Some(o) = &self.done {
-            return Some(o.clone());
-        }
-        let c = self.child.as_mut()?;
-        match c.try_wait() {
-            Ok(Some(st)) => {
-                self.child = None;
-                self.ssh.end();
-                let o = self.finish(st.code());
-                self.done = Some(o.clone());
-                Some(o)
-            }
-            Ok(None) if self.started.elapsed() >= self.timeout => {
-                self.timed_out = true;
-                self.kill();
-                self.done.clone()
-            }
-            Ok(None) => None,
-            Err(_) => {
-                self.kill();
-                self.done.clone()
-            }
-        }
-    }
-
-    fn kill(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            // The whole group it leads (`process_group(0)` below), so what
-            // it started (rustic-bko's ssh, report-bug's dump) goes too;
-            // before the wait, so the group's id can't have been reused.
-            crate::term::ffi::kill_group(c.id(), crate::term::ffi::SIGKILL);
-            let _ = c.kill();
-            // Not wait(): a child in uninterruptible sleep (a mount, a read
-            // of a failing disk) never ends, SIGKILL or not, and a wait for
-            // it would hang the console for good (rescue-tui.md, "What RT13
-            // built").  It is left behind after KILL_WAIT, its status unknown.
-            let st = reap(&mut c, KILL_WAIT);
-            self.ssh.end();
-            let code = st.and_then(|s| if s.signal().is_some() { None } else { s.code() });
-            let o = self.finish(code);
-            self.done = Some(o);
-        }
-    }
-}
-
 /// How long a killed job's child gets to end before it is left behind.
 const KILL_WAIT: Duration = Duration::from_secs(5);
 
 /// C's exit status once it has ended, waiting at most LIMIT; None if it
 /// hasn't (or can't be asked).
 fn reap(c: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    end_within(c, limit).ok().flatten()
+}
+
+/// What `try_wait` says of C once it has ended, or after LIMIT (Ok(None):
+/// it still runs), or when it can't be asked.
+fn end_within(c: &mut Child, limit: Duration) -> io::Result<Option<std::process::ExitStatus>> {
     let t0 = Instant::now();
     loop {
         match c.try_wait() {
-            Ok(Some(st)) => return Some(st),
             Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
-            _ => return None,
-        }
-    }
-}
-
-impl Drop for RealJob {
-    fn drop(&mut self) {
-        self.kill();
-        for p in [&self.out, &self.err] {
-            wipe_file(p);
+            end => return end,
         }
     }
 }

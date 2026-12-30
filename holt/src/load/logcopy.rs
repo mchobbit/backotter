@@ -215,8 +215,11 @@ fn mode_of(m: &Metadata) -> u32 {
     m.permissions().mode() & 0o7777
 }
 
-/// `bko-holt log-copy ROOT DIR`.
+/// `bko-holt log-copy ROOT DIR`, with ARGS what follows the subcommand's name.
+/// Gives back the exit status: 0 also when DIR leads into a host bind and
+/// nothing is copied, 2 for wrong usage, `not_copied`'s for a failure.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     let [root, dir] = args else {
         eprintln!("usage: bko-holt log-copy ROOT DIR");
         return 2;
@@ -225,38 +228,39 @@ pub fn main(args: &[String]) -> u8 {
     // DECISION(restore-log-on-system): the restore's log is left in the restored system's
     // /var/log/bko-holt. Alternative: leave no trace there. Default, not asked.
     match copy(Path::new(&src), root, dir) {
-        Ok(Dir::Made(d)) => {
-            println!("log-copy: {src} into {}", d.display());
-            0
-        }
-        Ok(Dir::HostBind(p)) => {
-            println!(
-                "log-copy: {dir} leads to {}, where the rescue host's own /dev, /proc, /sys or /run is bound in for the chroot: nothing copied there (the restored system fills those at boot); this restore's log stays in {src}",
-                p.display()
-            );
-            0
-        }
+        Ok(Dir::Made(d)) => println!("log-copy: {src} into {}", d.display()),
+        Ok(Dir::HostBind(p)) => println!(
+            "log-copy: {dir} leads to {}, where the rescue host's own /dev, /proc, /sys or /run \
+             is bound in for the chroot: nothing copied there \
+             (the restored system fills those at boot); this restore's log stays in {src}",
+            p.display()
+        ),
         Err(e) => {
             let (said, code) = not_copied(&e, root, dir, &src, cfg!(target_os = "freebsd"));
             eprintln!("bko-holt log-copy: {said}");
-            code
+            return code;
         }
     }
+    0
 }
 
 /// What `main` says when E kept the log SRC out of ROOT's DIR, and its exit status.  FREEBSD
 /// (`MidnightBSD` too): a warning, as all is restored by then, and a flag of the
 /// source's (`schg` on /var/log) must not fail the restore.  The flag stays: it guards
-/// that system's logs, and this one is only ours.  Elsewhere
-/// an error, as before: a step after it may need the copy (ostree.rs's label).
+/// that system's logs, and this one is only ours.  Elsewhere an error: a step after it
+/// may need the copy (ostree.rs's label).
 fn not_copied(e: &str, root: &str, dir: &str, src: &str, freebsd: bool) -> (String, u8) {
+    // autorewritten
     if !freebsd {
         return (e.to_string(), 1);
     }
     // (The restored system's own path: load has unmounted ROOT when this is read.)
     let dir = dir.strip_prefix(root).unwrap_or(dir);
     let said = format!(
-        "warning: this restore's log couldn't be copied whole to the restored system's {dir}: {e}. The restore doesn't need it there. What is there can be from an earlier restore, or a part of this one's. To keep this log, copy {src} from the rescue system before you stop that"
+        "warning: this restore's log couldn't be copied whole to the restored system's {dir}: {e}. \
+         The restore doesn't need it there. \
+         What is there can be from an earlier restore, or a part of this one's. \
+         To keep this log, copy {src} from the rescue system before you stop that"
     );
     (said, 0)
 }

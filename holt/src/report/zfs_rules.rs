@@ -75,16 +75,23 @@ fn space(out: &str) -> (Vec<Value>, Option<u64>) {
 /// below it), `local`, `descendent` or `both`; `type` is `user`, `group` or
 /// `everyone`.  One it has given up naming, "(unknown: 1500)", has `id`.
 fn rules(out: &str) -> BTreeMap<String, Vec<Value>> {
+    // autorewritten
     let mut all: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let (mut ds, mut scope) = (String::new(), "");
-    for l in out.lines() {
-        if let Some(r) = l.strip_prefix("---- Permissions on ") {
-            ds = r.trim_end_matches('-').trim_end().to_string();
+    // Under which headings the line is; "" for none that is known.
+    let (mut dataset, mut scope) = ("", "");
+    for line in out.lines() {
+        if let Some(heading) = line.strip_prefix("---- Permissions on ") {
+            dataset = heading.trim_end_matches('-').trim_end();
             scope = "";
-            continue;
-        }
-        let Some(rule) = l.strip_prefix('\t') else {
-            scope = match l.trim() {
+        } else if let Some(text) = line.strip_prefix('\t') {
+            if dataset.is_empty() || scope.is_empty() {
+                continue;
+            }
+            if let Some(rule) = rule(scope, text) {
+                all.entry(dataset.to_string()).or_default().push(rule);
+            }
+        } else {
+            scope = match line.trim() {
                 "Permission sets:" => "set",
                 "Create time permissions:" => "create",
                 "Local permissions:" => "local",
@@ -92,57 +99,60 @@ fn rules(out: &str) -> BTreeMap<String, Vec<Value>> {
                 "Local+Descendent permissions:" => "both",
                 _ => "",
             };
-            continue;
-        };
-        if scope.is_empty() || ds.is_empty() {
-            continue;
         }
-        let o = Obj::new().set("scope", scope);
-        let o = match scope {
-            "create" => o.set("permissions", rule.trim()),
-            "set" => {
-                let Some((name, perms)) = rule.trim().split_once(' ') else {
-                    continue;
-                };
-                o.set("name", name).set("permissions", perms.trim())
-            }
-            _ => {
-                // (A name may have spaces; permissions can't.)
-                let Some((who, perms)) = rule.trim_end().rsplit_once(' ') else {
-                    continue;
-                };
-                let o = match who.split_once(' ') {
-                    None if who == "everyone" => o.set("type", who),
-                    Some((t @ ("user" | "group"), name)) => {
-                        let id = name.strip_prefix("(unknown: ").and_then(|n| n.strip_suffix(')'));
-                        match id.and_then(|n| n.parse::<u64>().ok()) {
-                            Some(id) => o.set("type", t).set("id", id),
-                            None => o.set("type", t).set("name", name),
-                        }
-                    }
-                    _ => continue,
-                };
-                o.set("permissions", perms)
-            }
-        };
-        all.entry(ds.clone()).or_default().push(o.build());
     }
     all
 }
 
-/// The number of the user or group NAME (TYPE says which) on this system,
+/// The rule that `zfs allow` prints as TEXT under the heading SCOPE, in the form that
+/// `rules` says; None: a line of no known kind.
+fn rule(scope: &str, text: &str) -> Option<Value> {
+    // autorewritten
+    let rule = Obj::new().set("scope", scope);
+    let (rule, permissions) = match scope {
+        "create" => (rule, text.trim()),
+        "set" => {
+            let (name, permissions) = text.trim().split_once(' ')?;
+            (rule.set("name", name), permissions.trim())
+        }
+        _ => {
+            // (A name may have spaces; permissions can't.)
+            let (who, permissions) = text.trim_end().rsplit_once(' ')?;
+            let rule = match who.split_once(' ') {
+                None if who == "everyone" => rule.set("type", who),
+                Some((ty @ ("user" | "group"), name)) => {
+                    let id = name
+                        .strip_prefix("(unknown: ")
+                        .and_then(|rest| rest.strip_suffix(')')?.parse::<u64>().ok());
+                    let rule = rule.set("type", ty);
+                    match id {
+                        Some(id) => rule.set("id", id),
+                        None => rule.set("name", name),
+                    }
+                }
+                _ => return None,
+            };
+            (rule, permissions)
+        }
+    };
+    Some(rule.set("permissions", permissions).build())
+}
+
+/// The number of the user or group NAME (TY says which) on this system,
 /// which load gives to `zfs allow`: the system it runs on has no such name.
 fn number(sys: &Sys, ty: &str, name: &str) -> Option<u64> {
-    let (file, db) = if ty == "user" { ("/etc/passwd", "passwd") } else { ("/etc/group", "group") };
-    let of = |text: &str| {
-        text.lines().find_map(|l| {
-            let mut f = l.split(':');
-            (f.next() == Some(name)).then(|| f.nth(1)?.parse().ok()).flatten()
-        })
+    // autorewritten
+    let db = if ty == "user" { "passwd" } else { "group" };
+    let find = |text: &str| {
+        text.lines()
+            .find_map(|line| match line.split(':').collect::<Vec<_>>()[..] {
+                [n, _, id, ..] if n == name => id.parse().ok(),
+                _ => None,
+            })
     };
-    let own = sys.read(file).and_then(|t| of(&t));
+    let own = sys.read(&format!("/etc/{db}")).and_then(|t| find(&t));
     // (NIS, LDAP.)
-    own.or_else(|| of(&sys.run("getent", &[db, name])?))
+    own.or_else(|| find(&sys.run("getent", &[db, name])?))
 }
 
 /// Why `ask` has no answer on a dataset.

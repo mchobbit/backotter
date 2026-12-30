@@ -2832,6 +2832,19 @@ no 1 => .: doesn't have /
   or {"spec": "/dev/vda3", "file": "/t", "type": "btrfs", "resolves_to": "vda3",
   "options": "noauto,subvol=@gone"} or {"spec": "/dev/vda3", "file": "/t", "type": "btrfs", "resolves_to": "vda3",
   "options": "noauto,subvolid=301"} => /storage/fstab/6/options: name a subvolume that its btrfs doesn't have
+# What isn't the path of a subvolume is mounted by its ID, around and beside others mounted by hand.
+. += {"path": "/z", "from": "/z", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/"}
+  or {"path": "/z", "from": "/z", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "subvol": "/éa"}
+  & /storage/mounts += {"target": "/z", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "root": "/"}
+  & /storage/mounts += {"target": "/z", "device": "vda3", "fstype": "btrfs", "source": "/dev/vda3", "root": "/éa"}
+  & /storage/btrfs/0/subvolumes += {"id": 299, "path": "éa"}
+  & /storage/btrfs/0/subvolumes += {"id": 300, "path": "/"} or {"id": 300, "path": "//"} or {"id": 300, "path": "/a"}
+  or {"id": 300, "path": "a/"} or {"id": 300, "path": "é/"} or {"id": 300, "path": "/éa"} or {"id": 300, "path": "é//a"}
+  & /storage/fstab += {"spec": "/dev/vda3", "file": "/t", "type": "btrfs", "resolves_to": "vda3",
+  "options": "subvolid=300"}
+  or {"spec": "/dev/vda3", "file": "/t", "type": "btrfs", "resolves_to": "vda3", "options": "defaults"}
+  & /storage/btrfs/0/default_subvolume/id = 300
+  => /storage/btrfs/0/subvolumes/4/path: is no path of a subvolume
 "#;
 
     #[test]

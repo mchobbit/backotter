@@ -218,7 +218,10 @@ After the metadata, one `fstat` compares owner, mode and mtime with what was
 asked, since a file system can accept a value and store another.
 
 A file whose owner can't be set loses its setuid and setgid bits, and the
-report says so: with them it would be setuid for the wrong user.
+report says so: with them it would be setuid for the wrong user.  Where the file
+system took the owner without an error and gave another, they are taken off
+again.  If that fails, the report has a `mode` item too, which says that the file
+still has its mode.
 
 ## Staying inside the target
 

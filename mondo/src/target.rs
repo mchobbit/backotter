@@ -477,9 +477,11 @@ pub(crate) mod testing {
     //! What the target side's tests stand on: a directory of their own, and
     //! root in a user namespace.
 
-    use super::{RelPath, Target};
+    use super::{Mount, RelPath, Target};
+    use std::fs::File;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::rc::Rc;
 
     /// Set for the copy of a test that `as_root` runs: the directory to use.
     const INSIDE: &str = "BKO_MONDO_TEST_INSIDE";
@@ -578,23 +580,10 @@ pub(crate) mod testing {
         mount_tmpfs(&top, "size=16m,mode=755");
         Target::open(&top, &[]).unwrap()
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::testing::{Tmp, as_root, mount_tmpfs, rel, run};
-    use super::*;
-    use std::ffi::OsStr;
-    use std::fs::{
-        create_dir, create_dir_all, read_dir, read_link, remove_dir, remove_file, write,
-    };
-    use std::os::unix::fs::symlink;
-    use std::process::{Child, Command};
-    use std::time::{Duration, Instant};
 
     /// DIR as a target of one file system, with no look at what is there: it
     /// takes no root and no mount.
-    fn unchecked(dir: &Path) -> Target {
+    pub(crate) fn unchecked(dir: &Path) -> Target {
         Target {
             path: dir.into(),
             root: Rc::new(File::open(dir).unwrap()),
@@ -605,7 +594,7 @@ mod tests {
 
     /// A mount for `Target::mounts`.  `/proc` stands in for its directory:
     /// syncing a real disk can be slow.
-    fn mount(at: &str) -> Mount {
+    pub(crate) fn mount(at: &str) -> Mount {
         // autorewritten
         Mount {
             at: rel(at),
@@ -617,6 +606,19 @@ mod tests {
             noted: false,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{Tmp, as_root, mount, mount_tmpfs, rel, run, unchecked};
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs::{
+        create_dir, create_dir_all, read_dir, read_link, remove_dir, remove_file, write,
+    };
+    use std::os::unix::fs::symlink;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
 
     // Opening.
 

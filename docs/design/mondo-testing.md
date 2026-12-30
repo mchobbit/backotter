@@ -485,10 +485,11 @@ Two more count only where a better source is missing:
   one says `n`, which can stand in an `if` that wasn't true; so does a value that
   only the shell knows, and a file that can't be used but has the word in it.  The
   layout itself has the last value, as `grub-mkconfig` does.
-- More `dm-` devices in `/proc/partitions` than volumes, if fdisk's list is
-  missing.  That list has each mapped device by its name (seen in `rlvm`), but
-  for LVM's private ones (knowledge); the kernel's has those too, so a thin
-  pool or a snapshot would look like encryption.
+- More `dm-` devices in `/proc/partitions` than volumes and mapped devices
+  mounted by hand (each counted once), if fdisk's list is missing.  That list
+  has each mapped device by its name (seen in `rlvm`), but for LVM's private
+  ones (knowledge); the kernel's has those too, so a thin pool or a snapshot
+  would look like encryption.
 
 Not refused, only noted: a device that was mounted by hand, isn't in fstab and
 has no files in the backup, such as an encrypted stick.  Without the log's list

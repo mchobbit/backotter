@@ -1,8 +1,8 @@
 //! What a live read is checked by (docs/design/bko-backup.md, "Consistency
-//! model", Run steps 6 and 10): a file system's listing (names, sizes,
-//! mtimes, ctimes) before the snapshots and after the backup, the same
-//! both times for `live-unchanged`; and the package managers' databases,
-//! which must not move while a root is read live.
+//! model", Run steps 6 and 10).  A file system's listing (names, sizes,
+//! mtimes, ctimes), taken before the snapshots and again after the backup:
+//! `live-unchanged` needs both the same.  And the marks of the package
+//! managers' databases, which must not move while a root is read live.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -13,10 +13,8 @@ use std::path::{Path, PathBuf};
 /// The most entries a listing holds: a file system with more is never
 /// `live-unchanged` (a boot file system has a few hundred).
 pub const LISTING_MAX: usize = 100_000;
-/// The most differences said.
-pub const SAID_MAX: usize = 10;
 
-/// One entry's marks.
+/// What is compared of one entry; the times are seconds and nanoseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Marks {
     /// The file type and permission bits.
@@ -27,124 +25,103 @@ pub struct Marks {
 }
 
 impl Marks {
-    fn of(m: &std::fs::Metadata) -> Self {
+    fn of(meta: &std::fs::Metadata) -> Self {
         Marks {
-            mode: m.mode(),
-            size: m.size(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
+            mode: meta.mode(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
         }
     }
 }
 
-/// A file system's listing: each entry by its path under its root (`.`
-/// the root itself), that file system's only: a mount point under it is
-/// left out (what is mounted there is its own), a btrfs subvolume under it
-/// (its own device number, no mount) is in.
+/// A file system's listing: each entry by its path under the root, which is
+/// itself `.`.  Only that file system's: a mount point under it is left out
+/// (what is mounted there is its own), a btrfs subvolume (its own device
+/// number, but no mount) is in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listing {
     pub entries: BTreeMap<String, Marks>,
 }
 
-/// ROOT's listing, no link followed and no other file system entered (the
-/// mount points under it in this namespace's mount table left out).
+/// ROOT's listing.  No link is followed and no other file system entered:
+/// the mount points under ROOT in this thread's mount table are left out.
 ///
 /// # Errors
 ///
-/// ROOT or a directory under it can't be read, the mount table can't, or
-/// it has more than MAX entries.
+/// The mount table, ROOT or a directory or entry under it can't be read, or
+/// there are more than MAX entries.
 pub fn list(root: &Path, max: usize) -> Result<Listing, String> {
-    let t = std::fs::read("/proc/thread-self/mountinfo").map_err(|e| format!("mountinfo: {e}"))?;
-    let mounts: BTreeSet<PathBuf> = mount_points(&t)
-        .filter(|p| p.starts_with(root) && p != root)
+    let table =
+        std::fs::read("/proc/thread-self/mountinfo").map_err(|e| format!("mountinfo: {e}"))?;
+    let mounts = mount_points(&table)
+        .filter(|at| at.starts_with(root))
         .collect();
     list_in(root, max, &mounts)
 }
 
-/// The mount points in INFO (mountinfo), whatever their bytes: each byte
-/// goes through the parser as the character of its number.
+/// The mount points in INFO (mountinfo), whatever their bytes.  The parser
+/// takes text, so each byte goes through it as the character of its number.
 fn mount_points(info: &[u8]) -> impl Iterator<Item = PathBuf> {
-    let text: String = info.iter().map(|b| char::from(*b)).collect();
+    let text: String = info.iter().copied().map(char::from).collect();
     bko_holt::mounts::parse_mountinfo(&text)
         .into_iter()
-        .map(|m| {
-            let bytes = m.target.chars().filter_map(|c| u8::try_from(c).ok());
+        .map(|mount| {
+            let bytes = mount.target.chars().filter_map(|c| u8::try_from(c).ok());
             PathBuf::from(OsString::from_vec(bytes.collect()))
         })
 }
 
-/// `list`, MOUNTS the mount points to leave out.  An entry on another
-/// device that isn't one is a btrfs subvolume (each has its own device
-/// number), part of the file system: listed, and what is under it.
+/// `list`, with MOUNTS the mount points to leave out.  An entry on another
+/// device that isn't one of them is a btrfs subvolume, part of the file
+/// system: it is listed, and so is what is under it.
 ///
 /// # Errors
 ///
-/// As `list`.
+/// As `list`, but for the mount table.
 pub fn list_in(root: &Path, max: usize, mounts: &BTreeSet<PathBuf>) -> Result<Listing, String> {
-    let top = std::fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    // autorewritten
+    let top = std::fs::symlink_metadata(root).map_err(failed_at(root))?;
     if !top.is_dir() {
         return Err(format!("{} isn't a directory", root.display()));
     }
-    let mut out = Listing::default();
-    out.entries.insert(".".into(), Marks::of(&top));
+    let mut entries = BTreeMap::from([(".".to_string(), Marks::of(&top))]);
+    // The directories still to read, each with what its entries' keys begin with.
     let mut todo = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = todo.pop() {
-        let read = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        for ent in read {
-            let ent = ent.map_err(|e| format!("{}: {e}", dir.display()))?;
-            // One that isn't UTF-8 quoted, each such byte as `\xNN`.
-            let name = ent
-                .file_name()
-                .into_string()
-                .unwrap_or_else(|n| format!("{n:?}"));
-            let path = ent.path();
-            let meta =
-                std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    while let Some((dir, prefix)) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(failed_at(&dir))? {
+            let entry = entry.map_err(failed_at(&dir))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(failed_at(&path))?;
             if mounts.contains(&path) {
                 continue;
             }
-            let key = format!("{rel}{name}");
-            if out.entries.len() >= max {
+            if entries.len() >= max {
                 return Err(format!(
                     "{} has more than {max} entries: not listed",
                     root.display()
                 ));
             }
-            out.entries.insert(key.clone(), Marks::of(&meta));
+            let key = format!("{prefix}{}", utf8_or_quoted(entry.file_name()));
             if meta.is_dir() {
                 todo.push((path, format!("{key}/")));
             }
+            entries.insert(key, Marks::of(&meta));
         }
     }
-    Ok(out)
+    Ok(Listing { entries })
 }
 
-/// What changed from A to B, one line each (at most `SAID_MAX`, then how
-/// many more).
-pub fn changes(a: &Listing, b: &Listing) -> Vec<String> {
-    let mut out = Vec::new();
-    for (k, m) in &a.entries {
-        match b.entries.get(k) {
-            None => out.push(format!("{k} went away")),
-            Some(n) if n != m => out.push(format!("{k} changed")),
-            Some(_) => {}
-        }
-    }
-    for k in b.entries.keys() {
-        if !a.entries.contains_key(k) {
-            out.push(format!("{k} was made"));
-        }
-    }
-    cap(out)
+/// NAME as text.  One that isn't UTF-8 is quoted, each such byte as `\xNN`,
+/// so that two names that differ only there stay apart.
+fn utf8_or_quoted(name: OsString) -> String {
+    name.into_string()
+        .unwrap_or_else(|name| format!("{name:?}"))
 }
 
-fn cap(mut out: Vec<String>) -> Vec<String> {
-    if out.len() > SAID_MAX {
-        let more = out.len() - SAID_MAX;
-        out.truncate(SAID_MAX);
-        out.push(format!("and {more} more"));
-    }
-    out
+/// An error's text, PATH before it.
+fn failed_at(path: &Path) -> impl FnOnce(std::io::Error) -> String {
+    move |e| format!("{}: {e}", path.display())
 }
 
 /// The package managers' databases (Run step 10: "a live-read root whose
@@ -188,6 +165,37 @@ pub fn package_marks(root: &Path, paths: &[String]) -> BTreeMap<String, String> 
                 }
             }
         }
+    }
+    out
+}
+
+/// The most differences said.
+pub const SAID_MAX: usize = 10;
+
+/// What changed from A to B, one line each (at most `SAID_MAX`, then how
+/// many more).
+pub fn changes(a: &Listing, b: &Listing) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, m) in &a.entries {
+        match b.entries.get(k) {
+            None => out.push(format!("{k} went away")),
+            Some(n) if n != m => out.push(format!("{k} changed")),
+            Some(_) => {}
+        }
+    }
+    for k in b.entries.keys() {
+        if !a.entries.contains_key(k) {
+            out.push(format!("{k} was made"));
+        }
+    }
+    cap(out)
+}
+
+fn cap(mut out: Vec<String>) -> Vec<String> {
+    if out.len() > SAID_MAX {
+        let more = out.len() - SAID_MAX;
+        out.truncate(SAID_MAX);
+        out.push(format!("and {more} more"));
     }
     out
 }

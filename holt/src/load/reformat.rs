@@ -52,12 +52,14 @@ const GENERIC_OPTIONS: [&str; 20] = [
     "sync",
 ];
 
+/// What --reformat makes of one filesystem.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     /// The mount point it was named by, which stays a mount.
     pub mount: String,
     /// Its source device (nvme0n1p2).
     pub src: String,
+    /// Its UUID, which the new filesystem keeps.
     pub uuid: String,
     pub from: String,
     pub to: String,
@@ -107,22 +109,25 @@ pub struct Change {
     pub covering: Vec<[String; 4]>,
 }
 
+/// What `work_out` found: the changes, and what the plan says of them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Reformat {
+    /// Those that can be made, in the order they were asked for.
     pub changes: Vec<Change>,
     /// Every mount point the backup read (`shared::backup_mount_points`):
     /// one below an alias is let through again (`restore_globs`).
     pub mount_points: Vec<String>,
+    /// Why the others can't be.
     pub problems: Problems,
     pub notes: Notes,
 }
 
 /// `reformat_refused` for REASON (`codes::REFORMAT_REASONS`; `other` where
-/// the table has none), about MOUNT made as TYPE, each null when the
+/// the table has none), about MOUNT made as TO, each null when the
 /// refusal isn't about one (holt-json.md: a field not known is null).
 fn refused(reason: &str, mount: Option<&str>, to: Option<&str>, text: String) -> Problem {
     debug_assert!(
-        crate::load::codes::REFORMAT_REASONS.contains(&reason),
+        super::codes::REFORMAT_REASONS.contains(&reason),
         "{reason}: not in codes::REFORMAT_REASONS"
     );
     Problem::new(ProblemCode::ReformatRefused, text)
@@ -131,55 +136,55 @@ fn refused(reason: &str, mount: Option<&str>, to: Option<&str>, text: String) ->
         .with("reason", reason)
 }
 
+/// V's string K.
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
+/// The array at PATH in V, empty where there is none.
 fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
-    v.at(path)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    v.arr_at(path)
 }
 
-/// "1.47.4-1" -> (1, 47).
+/// "1:1.47.4-1" -> (1, 47): a package's version, without its epoch.
 pub(crate) fn package_version(v: &str) -> Option<(u32, u32)> {
-    let v = v.split_once(':').map_or(v, |(_, r)| r);
-    kernel_version(v)
+    let without_epoch = v.split_once(':').map_or(v, |(_, rest)| rest);
+    kernel_version(without_epoch)
 }
 
 /// The oldest kernel the source has: those installed, and the one it ran
 /// (`os.kernel_release`), which is all an Arch dump has (vmlinuz-linux names
 /// no version).
 fn oldest_kernel(v: &Value) -> Option<(u32, u32)> {
-    let mut all: Vec<String> = arr(v, &["boot", "kernels", "installed"])
+    let installed = arr(v, &["boot", "kernels", "installed"]);
+    installed
         .iter()
-        .filter_map(|k| s(k, "version"))
-        .collect();
-    all.extend(
-        v.at(&["os", "kernel_release"])
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    );
-    all.iter().filter_map(|k| kernel_version(k)).min()
+        .filter_map(|k| k.get_str("version"))
+        .chain(v.str_at(&["os", "kernel_release"]))
+        .filter_map(kernel_version)
+        .min()
 }
 
+/// Whether PATH is the directory TOP or below it.
 fn under(path: &str, top: &str) -> bool {
-    top == "/" || path == top || path.starts_with(&format!("{top}/"))
+    top == "/"
+        || path
+            .strip_prefix(top)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// GRUB's environment block that C's btrfs had in its reserved first MiB
 /// (probe/btrfs.rs's `grub_env_block`: grubenv's `env_block=512+1`).  The
 /// new type has no such area, so mkfs leaves nothing there for GRUB to
 /// read: boot's rewrite moves the block's variables into grubenv itself
-/// and takes its `env_block`= out (`rewrite::grubenv_unblock`).
+/// and takes its `env_block=` out (`rewrite::grubenv_unblock`).
 pub fn grub_env_block(v: &Value, c: &Change) -> Option<Value> {
     if c.from != "btrfs" {
         return None;
     }
     find_device(v, &c.src)?
-        .get("content")?
-        .get("grub_env_block")
-        .filter(|b| b.as_object().is_some())
+        .at(&["content", "grub_env_block"])
+        .filter(|block| block.as_object().is_some())
         .cloned()
 }
 
@@ -187,37 +192,37 @@ pub fn grub_env_block(v: &Value, c: &Change) -> Option<Value> {
 /// fstab mount holding it, the longest one above it, is C's mount or one
 /// it folds.
 pub fn holds(v: &Value, c: &Change, path: &str) -> bool {
-    let owner = arr(v, &["storage", "fstab"])
+    arr(v, &["storage", "fstab"])
         .iter()
-        .filter_map(|e| s(e, "file"))
-        .filter(|f| f.starts_with('/') && under(path, f))
-        .max_by_key(String::len);
-    owner.is_some_and(|o| o == c.mount || c.folded.contains(&o))
+        .filter_map(|e| e.get_str("file"))
+        .filter(|file| file.starts_with('/') && under(path, file))
+        .max_by_key(|file| file.len())
+        .is_some_and(|file| file == c.mount || c.folded.iter().any(|f| f == file))
 }
 
 /// The swap files on C's filesystem (`holds`): those swapped on when the
 /// dump was made (`storage.swaps`), then fstab's swap entries that name a
 /// file (not a device), each once.
 pub fn swap_files(v: &Value, c: &Change) -> Vec<String> {
-    let on = arr(v, &["storage", "swaps"])
+    // autorewritten
+    let swapped_on = arr(v, &["storage", "swaps"])
         .iter()
-        .filter(|sw| s(sw, "type").as_deref() == Some("file"))
-        .filter_map(|sw| s(sw, "file"));
-    let listed = arr(v, &["storage", "fstab"])
+        .filter(|swap| swap.get_str("type") == Some("file"))
+        .filter_map(|swap| swap.get_str("file"));
+    let in_fstab = arr(v, &["storage", "fstab"])
         .iter()
-        .filter(|e| {
-            s(e, "type").as_deref() == Some("swap")
-                && e.get("resolves_to").is_none_or(Value::is_null)
-        })
-        .filter_map(|e| s(e, "spec"))
-        .filter(|p| p.starts_with('/') && !p.starts_with("/dev/"));
-    let mut out: Vec<String> = Vec::new();
-    for f in on.chain(listed) {
-        if holds(v, c, &f) && !out.contains(&f) {
-            out.push(f);
+        .filter(|e| e.get_str("type") == Some("swap"))
+        .filter(|e| e.get("resolves_to").is_none_or(Value::is_null))
+        .filter_map(|e| e.get_str("spec"))
+        .filter(|spec| spec.starts_with('/') && !spec.starts_with("/dev/"));
+
+    let mut files: Vec<String> = Vec::new();
+    for file in swapped_on.chain(in_fstab) {
+        if !files.iter().any(|f| f == file) && holds(v, c, file) {
+            files.push(file.to_string());
         }
     }
-    out
+    files
 }
 
 /// Whether --reformat's C makes its swap files again (`swap_files`;
@@ -412,17 +417,6 @@ fn mounted_subvolume(options: &str, fs: &Value) -> String {
                 .to_string()
         })
         .unwrap_or_default()
-}
-
-fn cut_label(label: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in label.chars() {
-        if out.len() + c.len_utf8() > max {
-            break;
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Whether the source's boot loader reads the filesystem on SRC: GRUB, with
@@ -1002,6 +996,17 @@ fn classify_subvolumes(
         }
     }
     (unmounted, nested, snapshots)
+}
+
+fn cut_label(label: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in label.chars() {
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The features a new TO filesystem gets, and where they came from, for

@@ -162,7 +162,9 @@ pub(crate) fn each_name(
     Ok(())
 }
 
+/// The names that the filter wants, for `Names::kept`.
 fn kept(media: &Media) -> Result<BTreeMap<String, Option<u32>>, Refusal> {
+    // autoreviewed: original kept
     let mut kept = BTreeMap::new();
     let mut bytes = 0;
     each_name(media, |n, set| {
@@ -183,22 +185,23 @@ fn kept(media: &Media) -> Result<BTreeMap<String, Option<u32>>, Refusal> {
 
 /// The files to read, and the most of each.
 fn small(names: &Names) -> Result<Vec<(String, u64)>, Refusal> {
-    let sized = |n: &String| Some((n.clone(), names::small(n)?));
+    // autorewritten
+    let sized = |n: &String| names::small(n).map(|max| (n.clone(), max));
     let files: Vec<_> = names.kept.keys().filter_map(sized).collect();
-    let groups = files
-        .iter()
-        .filter(|(n, _)| n.starts_with("etc/lvm/backup/"));
-    if files.len() > FILES_MAX || groups.count() > GROUPS_MAX {
+    let group = |n: &str| n.starts_with("etc/lvm/backup/");
+    let groups = files.iter().filter(|(n, _)| group(n)).count();
+    if files.len() > FILES_MAX || groups > GROUPS_MAX {
         let text = "the system has more loader entries or volume groups than can be read";
         return Err(Refusal::new("not_understood", text));
     }
     Ok(files)
 }
 
-/// The names on an ESP that nothing is below and that have no suffix.
+/// The names on an ESP that nothing is below and that have no suffix: any of them
+/// can be an empty directory.
 fn leaves(names: &Names) -> impl Iterator<Item = &str> {
+    let bare = |n: &str| n.rsplit('/').next().is_some_and(|file| !file.contains('.'));
     let all = names.kept.keys().map(String::as_str);
-    let bare = |n: &str| !n.rsplit('/').next().unwrap_or_default().contains('.');
     all.filter(move |n| esp(n).is_some() && bare(n) && !has_children(names, n))
 }
 
@@ -209,14 +212,14 @@ pub(super) fn has_children(names: &Names, name: &str) -> bool {
     next.is_some_and(|(n, _)| n.starts_with(&below))
 }
 
+/// Size and SHA-256 of the loaders on an ESP, without those that can't be read.
 fn loaders(media: &Media, tools: &Tools, names: &Names) -> BTreeMap<String, (u64, String)> {
-    let on_esp = names
-        .kept
-        .keys()
-        .filter(|n| esp(n).is_some_and(|(_, path)| is_loader(path)));
-    let wanted: Vec<_> = on_esp.map(|n| (n.clone(), LOADERS_MAX)).collect();
+    // autorewritten
+    let compared = |n: &&String| esp(n).is_some_and(|(_, path)| is_loader(path));
+    let loaders = names.kept.keys().filter(compared);
+    let wanted: Vec<_> = loaders.map(|n| (n.clone(), LOADERS_MAX)).collect();
     let files = media.small_files(tools, names, &wanted, LOADERS_MAX);
-    let sum = |(n, s)| match s {
+    let sum = |(n, file)| match file {
         Small::Bytes(b) => Some((n, (b.len() as u64, sha256::hex(&b)))),
         Small::Absent | Small::Unreadable(_) => None,
     };

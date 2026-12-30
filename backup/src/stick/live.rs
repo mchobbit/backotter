@@ -1,10 +1,10 @@
-//! The machine's `Media`: its own `/sys`, `/dev` and `/proc` as bko-holt
-//! reads them (as root, so that a partition is read as a device), `mount`
-//! and `umount` at the tool's own folders in its namespace
-//! (`/run/bko-backup/stick-iso` for partition 1's ISO 9660, read-only;
-//! `/run/bko-backup/stick` for the config partition), statvfs, `fsck.vfat`
-//! and `mkfs.vfat` (dosfstools), and the terminal for `stick repair`'s
-//! YES.
+//! The machine's `Media`, as root in the tool's own mount namespace:
+//! - `/sys`, `/dev` and `/proc` as bko-holt reads them (a partition is read
+//!   as a device), and statvfs for the free space;
+//! - `mount` and `umount`, at the tool's own folders only: `ISO_DIR` for
+//!   partition 1's ISO 9660, `CONFIG_DIR` for the config partition;
+//! - `fsck.vfat` and `mkfs.vfat` (dosfstools);
+//! - the terminal, for `stick repair`'s YES.
 
 use super::{Media, SMALL_MAX};
 use bko_holt::sys::Sys;
@@ -28,15 +28,19 @@ pub const CONFIG_DIR: &str = "/run/bko-backup/stick";
 /// The marker's path on the ISO 9660.
 pub const MARKER: &str = ".disk/backotter.json";
 
-/// bko-holt's options for the config partition (holt/src/stick/boot.rs).
+/// bko-holt's options to write the config partition (holt/src/stick/boot.rs).
 pub const RW_OPTIONS: &str = "flush,nosuid,nodev,noexec";
+/// The options to read it, and for the ISO 9660.
 pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
 
+/// The longest a `mount` or `umount` may take.
 const MOUNT_TIME: Duration = Duration::from_secs(60);
+/// The longest an `fsck.vfat` or `mkfs.vfat` may take.
 const FSCK_TIME: Duration = Duration::from_secs(600);
 
 pub struct Live {
     sys: Sys,
+    /// Where the config partition is mounted, while it is.
     mounted: Option<PathBuf>,
 }
 
@@ -49,43 +53,42 @@ impl Default for Live {
     }
 }
 
-/// A device path as given to a tool: `/dev/` and a kernel name, no more.
+/// Whether DEV may be given to a tool: `/dev/` and a kernel name, no more.
 fn dev_ok(dev: &str) -> Result<(), String> {
-    let name = dev.strip_prefix("/dev/").unwrap_or("");
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Err(format!("{dev:?} isn't a device's path"));
+    let in_name = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    match dev.strip_prefix("/dev/") {
+        Some(name) if !name.is_empty() && name.bytes().all(in_name) => Ok(()),
+        _ => Err(format!("{dev:?} isn't a device's path")),
     }
-    Ok(())
 }
 
+/// DEV mounted at AT, a folder of the tool's own (made when missing).
 fn mount(dev: &str, fstype: &str, opts: &str, at: &str) -> Result<(), String> {
+    // autorewritten
     dev_ok(dev)?;
     ensure_dir(Path::new(at))?;
-    let o = system(
-        "mount",
-        &["-t", fstype, "-o", opts, "--", dev, at],
-        MOUNT_TIME,
-    )?;
+    let args = ["-t", fstype, "-o", opts, "--", dev, at];
+    let o = system("mount", &args, MOUNT_TIME)?;
     if o.ok() {
         Ok(())
     } else {
-        Err(o.why(&format!("mount -t {fstype} -o {opts} -- {dev} {at}")))
+        Err(o.why(&crate::tool::shown("mount", &args)))
     }
 }
 
+/// The mount at AT taken away. When `umount` ran and failed, the mount is
+/// detached lazily, and the error still given.
 fn umount(at: &str) -> Result<(), String> {
-    let o = system("umount", &["--", at], MOUNT_TIME)?;
+    // autorewritten
+    let args = ["--", at];
+    let o = system("umount", &args, MOUNT_TIME)?;
     if o.ok() {
         return Ok(());
     }
     // Detached, so that the folder is free for the next: the mount is in
     // the tool's namespace and goes with it.
     let _ = system("umount", &["-l", "--", at], MOUNT_TIME);
-    Err(o.why(&format!("umount -- {at}")))
+    Err(o.why(&crate::tool::shown("umount", &args)))
 }
 
 /// The first of NAMES installed.
@@ -93,7 +96,7 @@ fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
     names
         .iter()
         .copied()
-        .find(|n| which(n).is_some())
+        .find(|name| which(name).is_some())
         .ok_or_else(|| format!("{} isn't installed (dosfstools)", names.join(" or ")))
 }
 

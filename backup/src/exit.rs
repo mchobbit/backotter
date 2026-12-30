@@ -72,19 +72,42 @@ impl Stop {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Exit, Stop};
 
+    /// The statuses that the timer's unit, scripts and people go by.
     #[test]
-    fn codes_are_the_spec_s() {
-        let codes: Vec<u8> = Exit::ALL.iter().map(|e| e.code()).collect();
-        assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6]);
+    fn each_status_has_its_number() {
+        // autorewritten
+        let documented = [
+            (Exit::Checked, 0),
+            (Exit::Failed, 1),
+            (Exit::Usage, 2),
+            (Exit::Refused, 3),
+            (Exit::Deferred, 4),
+            (Exit::Partial, 5),
+            (Exit::Damaged, 6),
+        ];
+        assert_eq!(Exit::ALL.map(|exit| (exit, exit.code())), documented);
     }
 
     #[test]
-    fn not_built_fails() {
-        let s = Stop::not_built("bko-backup setup", "BB7");
-        assert_eq!(s.exit, Exit::Failed);
-        assert_eq!(s.code, "not_built");
-        assert!(s.text.contains("BB7"), "{}", s.text);
+    fn a_stop_keeps_what_it_is_given() {
+        let text = "no drive\nplug it in\n";
+        let want = Stop {
+            exit: Exit::Deferred,
+            code: "target_absent",
+            text: text.to_string(),
+        };
+        assert_eq!(Stop::new(Exit::Deferred, "target_absent", text), want);
+    }
+
+    #[test]
+    fn what_is_not_built_fails() {
+        let text = "bko-backup setup is not built yet \
+                    (build step BB7 of docs/design/bko-backup.md); nothing was done";
+        assert_eq!(
+            Stop::not_built("bko-backup setup", "BB7"),
+            Stop::new(Exit::Failed, "not_built", text)
+        );
     }
 }

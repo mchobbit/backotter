@@ -530,11 +530,15 @@ mod tests {
     }
 
     /// A program still open for writing is tried again, for about a second.
-    /// Some kernels start such a one at once: there this proves nothing.
+    /// The end is judged by the number of tries: on a busy machine each can
+    /// take 0.1 s.  Some kernels start such a one at once: there this proves
+    /// nothing.
     #[test]
     fn busy_program_is_tried_again() {
         // autorewritten
+        use std::io::Seek;
         use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
         let t = TempDir::new("bkob-exec-busy");
         let p = t.path().join("busy");
         let mut writer = std::fs::OpenOptions::new()
@@ -549,11 +553,28 @@ mod tests {
         if std::process::Command::new(&p).status().is_ok() {
             return;
         }
-        let t = Instant::now();
-        let e = spawn(command(&s.call())).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::ExecutableFileBusy);
-        assert!(t.elapsed() >= Duration::from_secs(1));
-        assert!(t.elapsed() < GRACE);
+        // Each try writes a byte; the 300th ends them with another error.
+        let mut tries = std::fs::File::create(t.path().join("tries")).unwrap();
+        let mut file = tries.try_clone().unwrap();
+        let count = move || {
+            file.write_all(b".")?;
+            if file.stream_position()? < 300 {
+                Ok(())
+            } else {
+                Err(ErrorKind::Other.into())
+            }
+        };
+        let mut cmd = command(&s.call());
+        // SAFETY: COUNT makes only async-signal-safe calls (write, lseek),
+        // allocating nothing.
+        unsafe { cmd.pre_exec(count) };
+        let start = Instant::now();
+        let e = spawn(cmd).unwrap_err();
+        let tries = tries.stream_position().unwrap();
+        assert_eq!(e.kind(), ErrorKind::ExecutableFileBusy, "{tries} tries");
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        // One before each wait of 10 ms, and a last one.
+        assert!(tries > 100, "only {tries} tries");
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 std::thread::sleep(Duration::from_millis(50));

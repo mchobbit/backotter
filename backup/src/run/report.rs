@@ -1,25 +1,30 @@
 //! What a run tells (docs/design/bko-backup.md, "CLI" and "Consistency
-//! model"): each step said on standard error and in the run's log, the
-//! lines every result carries (left out, read live, not built yet), the
-//! capture table's last line, and `run --json`'s one document,
-//! `bko-backup-run`.
+//! model"): each step, said on standard error and in the run's log; the
+//! lines its result carries; the line on what was captured at one moment;
+//! the run's last line; and the document, `bko-backup-run`, that
+//! `run --json` prints and the log folder's result.json holds.
 
 use crate::exit::{Exit, Stop};
+use crate::hook::Ran;
 use crate::system::{Capture, How};
 use bko_holt::json::{Obj, Value};
+use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// The longest list of unreadable entries the result document carries
-/// (all are in the log).
+/// The most unreadable entries the result document lists (the log has them
+/// all).
 pub const UNREADABLE_LISTED: usize = 100;
 
 /// Everything a run found worth telling, built as it goes.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// Lines every result carries: what is left out, read live, mounted for
-    /// the run, and what later build steps would have done.
+    /// The lines the result carries (`note`), each once: what was left out
+    /// or read live, what went wrong without failing the run, what was
+    /// forgotten.
     pub said: Vec<String>,
+    /// The capture table, a row for each file system.  Until step 10 has
+    /// checked how each was captured: how the run means to.
     pub capture: Vec<Capture>,
     /// The snapshot the backup saved, by the ID it was saved with.
     pub first_id: Option<String>,
@@ -28,44 +33,51 @@ pub struct Report {
     /// Its read-back passed and `bko-unchecked` was removed, the drive
     /// synced after it.
     pub checked: bool,
-    /// Entries it couldn't read (`partial:N`).
+    /// How many entries couldn't be read (`partial:N`).
     pub partial: usize,
+    /// The backup's warnings about them.
     pub unreadable: Vec<String>,
     /// The run's log folder.
     pub log: Option<PathBuf>,
     pub dry_run: bool,
     /// Each hook command run (BB9), in order.
-    pub hooks: Vec<crate::hook::Ran>,
+    pub hooks: Vec<Ran>,
     /// Step 16's stick write (`stick::Outcome::to_json`), when one was made.
     pub stick: Option<Value>,
-    log_file: Option<std::fs::File>,
+    /// The run's `run.log`, once there is one.
+    log_file: Option<File>,
 }
 
 impl Report {
-    /// Every later line also goes to FILE (the run's `run.log`).
-    pub fn log_to(&mut self, file: std::fs::File, dir: PathBuf) {
+    /// From now on, what is said also goes to FILE, the `run.log` in the
+    /// run's log folder DIR.
+    pub fn log_to(&mut self, file: File, dir: PathBuf) {
         self.log_file = Some(file);
         self.log = Some(dir);
     }
 
     /// Another handle on the run's log (hooks write their output to it).
-    pub fn log_file(&self) -> Option<std::fs::File> {
-        self.log_file.as_ref().and_then(|f| f.try_clone().ok())
+    pub fn log_file(&self) -> Option<File> {
+        self.log_file.as_ref()?.try_clone().ok()
     }
 
-    /// Says LINE on standard error and in the log.
+    /// Says LINE on standard error and, with the time, in the log.  A text
+    /// of several lines is said line by line.  A write that fails is let
+    /// go: the run matters more than what it says.
     pub fn say(&mut self, line: &str) {
-        for l in line.lines() {
-            crate::api::write_stderr(&format!("bko-backup: {l}\n"));
-            if let Some(f) = &mut self.log_file {
-                // One write: a hook's output, read on threads of its own,
-                // never lands inside the line.
-                let _ = f.write_all(format!("{} {l}\n", bko_holt::timestamp()).as_bytes());
+        // autorewritten
+        for one in line.lines() {
+            crate::api::write_stderr(&format!("bko-backup: {one}\n"));
+            if let Some(log) = &mut self.log_file {
+                // Made whole first, so that it is one write: threads that
+                // copy a hook's output to the log can't get inside the line.
+                let stamped = format!("{} {one}\n", bko_holt::timestamp());
+                let _ = log.write_all(stamped.as_bytes());
             }
         }
     }
 
-    /// Says LINE and keeps it for the result.
+    /// Says LINE, and keeps it for the result unless it is there already.
     pub fn note(&mut self, line: impl Into<String>) {
         let line = line.into();
         self.say(&line);
@@ -74,15 +86,14 @@ impl Report {
         }
     }
 
-    /// The snapshot as it is said in a failure: its ID now and the one it
-    /// was saved with.
+    /// The snapshot as the last line and a failure name it: by its ID now,
+    /// and by the one it was saved with if that was another.
     pub fn snapshot_words(&self) -> String {
         match (&self.id, &self.first_id) {
             (Some(now), Some(first)) if now != first => {
                 format!("snapshot {now} (saved as {first})")
             }
-            (Some(now), _) => format!("snapshot {now}"),
-            (None, Some(first)) => format!("snapshot {first}"),
+            (Some(id), _) | (None, Some(id)) => format!("snapshot {id}"),
             (None, None) => "no snapshot".into(),
         }
     }
@@ -186,7 +197,7 @@ pub fn run_doc(r: &Report, done: &Result<usize, Stop>) -> Value {
         .set("said", strs(&r.said))
         .set(
             "hooks",
-            Value::Arr(r.hooks.iter().map(crate::hook::Ran::to_json).collect()),
+            Value::Arr(r.hooks.iter().map(Ran::to_json).collect()),
         )
         .set("stick", r.stick.clone().unwrap_or(Value::Null))
         .set(

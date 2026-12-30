@@ -1,19 +1,21 @@
 //! bko-holt's JSON protocol for bko-rescue (docs/design/holt-json.md): the
 //! documents `--json` writes, and the dry-run lock (`BKO_HOLT_NO_COMMIT`).
-//!
-//! Built so far: finding `--json` in an argument list by each command's
-//! own table of the flags that take a value, the `bko-holt-error` document,
-//! `bko-holt --version --json`'s `bko-holt-api` document, the dry-run lock,
-//! and writing a document on standard output without ever panicking
-//! (`RT10a`); the plan document and its hash (`RT10c`), with the size verdicts
-//! of each candidate (`RT10d`).  The status document is status.rs's
-//! (`RT10e`), made with header and line here.  The writing stages' events
-//! (`RT10f`, `RT10g`) are made here and written by exec.rs as they happen.
-//! `bko-holt stick --json`'s document is stick.rs's (`RT10k`), as is `stick
-//! --copy`'s (open question 8), and `recovery-words`' recoverycmd.rs's
-//! (`RT10p`).
 //! Text mode never comes here: everything is behind `--json` or the
 //! variable.
+//!
+//! Made here:
+//!   - finding `--json` in an argument list, by each command's own table of
+//!     the flags that take a value; the dry-run lock; the `bko-holt-error`
+//!     document, and `bko-holt --version --json`'s `bko-holt-api`; writing
+//!     a document on standard output without ever panicking (`RT10a`);
+//!   - the plan document and its hash (`RT10c`), with the size verdicts of
+//!     each candidate (`RT10d`);
+//!   - the writing stages' events (`RT10f`, `RT10g`), which exec.rs writes
+//!     as they happen.
+//!
+//! Made elsewhere, with `header` and `line` from here: status.rs's status
+//! (`RT10e`), stick.rs's `bko-holt stick --json` (`RT10k`) and `stick
+//! --copy` (open question 8), recoverycmd.rs's `recovery-words` (`RT10p`).
 
 use super::Options;
 use super::commands::{Cmd, GRUB_KEEP_FALLBACK, KeyAsk, LabelPool, label_pool};
@@ -33,23 +35,31 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 
 /// What `features` in the api document names: the parts of the protocol
 /// this bko-holt has, so a screen needing a later one can say "not on this
-/// stick".  Grows with RT10's steps (`fit_per_disk`: `--fit SRC=PCT|fill`
-/// and the verdicts' `fill` and `grow`, RT10n; `open_stage`: `--only open`
-/// and status's `resume.stages`, RT10o; `layouts_since`: `stick --json`
-/// passes each machine's `layouts_since` on, holt-json.md's open questions
-/// 22 and 32; `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv`
-/// and the plan's `fit[].lv`, open question 37; `stick_boot_default`:
-/// `stick --boot-default`, boot-menu.md's B4).  And the flags bko-rescue
-/// passes that an older bko-holt refuses as unknown arguments, so a newer
-/// bko-rescue refuses early instead (holt-json.md's open question 50):
-/// `only_disk`: load's `--only-disk` (3997e3e5; any bko-holt listing
-/// `open_stage` or `fit_per_disk` has it too); `wipe_secret`: load's
-/// `--wipe-secret` (e6ad44ee; any listing `stick_boot_default` has it);
-/// `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and an
-/// sftp repository through rustic-bko's opendal:sftp (open question 49);
-/// `repo_file`: `--repo-file` on the same three (docs/design/bko-backup.md,
-/// BB12).  And `loop_mounts`, which the image build asks for: a disk whose
-/// file system bko-store mounted through a loop device counts as mounted.
+/// stick".  It grows with RT10's steps, among them:
+///   - `open_stage`: `--only open` and status's `resume.stages` (`RT10o`);
+///   - `fit_per_disk`: `--fit SRC=PCT|fill` and the verdicts' `fill` and
+///     `grow` (`RT10n`);
+///   - `fit_fill_lv`: `--fit SRC=fill-lv`, the verdicts' `grow.lv` and the
+///     plan's `fit[].lv` (holt-json.md's open question 37);
+///   - `layouts_since`: `stick --json` passes each machine's
+///     `layouts_since` on (open questions 22 and 32);
+///   - `stick_boot_default`: `stick --boot-default` (boot-menu.md's B4).
+///
+/// Then the flags bko-rescue passes that an older bko-holt refuses as
+/// unknown arguments, so that a newer bko-rescue refuses early instead (open
+/// question 50):
+///   - `only_disk`: load's `--only-disk` (3997e3e5; any bko-holt listing
+///     `open_stage` or `fit_per_disk` has it too);
+///   - `wipe_secret`: load's `--wipe-secret` (e6ad44ee; any listing
+///     `stick_boot_default` has it);
+///   - `ssh_key`: `--ssh-key` on load, luks-headers and snapshot-layout, and
+///     an sftp repository through rustic-bko's opendal:sftp (open question
+///     49);
+///   - `repo_file`: `--repo-file` on the same three
+///     (docs/design/bko-backup.md, BB12).
+///
+/// And `loop_mounts`, which the image build asks for: a disk whose file
+/// system bko-store mounted through a loop device counts as mounted.
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -93,118 +103,88 @@ pub const DOCUMENTS: &[(&str, &[u64])] = &[
     ("error", &[SCHEMA]),
 ];
 
-/// `bko-holt-error`'s codes (holt-json.md, "bko-holt-error").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
-    BadArgs,
-    NoCommit,
-    LayoutUnreadable,
-    LayoutNotJson,
-    LayoutRefused,
-    ArchMismatch,
-    SchemaUnknown,
-    JsonNotHere,
-    /// recovery-words' OUT isn't a new file in a private directory (`RT10p`).
-    OutUnsafe,
-    /// `stick --copy`'s refusals (exit 1, open question 8): the config
-    /// partition isn't `ok`; no machine of that install ID; two directories
-    /// named by it, case aside; the machine's row isn't `ok`; its
-    /// system.json carries no layout; OUT couldn't be written (removed).
-    ConfigNotOk,
-    NoSuchMachine,
-    TwoMachines,
-    MachineNotOk,
-    NoLayout,
-    CopyFailed,
-    /// `luks-headers`' refusals (exit 1, open question 12): the archiver
-    /// couldn't read a header from the backup; one it read isn't the
-    /// header the dump kept (its size or SHA-256).
-    HeaderFetchFailed,
-    HeaderMismatch,
-    /// `snapshot-layout`'s refusals (exit 1, open question 15): the
-    /// snapshot holds no system.json (a backup from before the backup tool
-    /// kept one in each); the archiver couldn't read it; what it read isn't
-    /// a system.json of the machine this bko-holt reads.
-    NoSystemJson,
-    SystemFetchFailed,
-    SystemRefused,
-    /// `source open` and `close` run as another user than root (exit 2).
-    NotRoot,
-    /// `stick --boot-default`: the stick's `backotter/boot.env` couldn't be
-    /// written or removed, or what was read back isn't what was written
-    /// (exit 1; boot-menu.md).
-    BootWriteFailed,
-    /// `stick --boot-default ID`: the stick's image has a boot menu from
-    /// before it read `backotter/boot.env`, so nothing is written (exit 1;
-    /// boot-menu.md).
-    BootEnvUnread,
+/// `ErrorCode`, from its one table: each code and how the document spells
+/// it.  A new code is a line there: `ALL` and `as_str` follow.
+macro_rules! error_codes {
+    ($($(#[$doc:meta])* $code:ident => $text:literal,)*) => {
+        /// `bko-holt-error`'s codes (holt-json.md, "bko-holt-error").
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ErrorCode {
+            $($(#[$doc])* $code,)*
+        }
+
+        impl ErrorCode {
+            pub const ALL: [Self; [$($text),*].len()] = [$(Self::$code),*];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$code => $text,)*
+                }
+            }
+        }
+    };
 }
 
-impl ErrorCode {
-    pub const ALL: [Self; 23] = [
-        Self::BadArgs,
-        Self::NoCommit,
-        Self::LayoutUnreadable,
-        Self::LayoutNotJson,
-        Self::LayoutRefused,
-        Self::ArchMismatch,
-        Self::SchemaUnknown,
-        Self::JsonNotHere,
-        Self::OutUnsafe,
-        Self::ConfigNotOk,
-        Self::NoSuchMachine,
-        Self::TwoMachines,
-        Self::MachineNotOk,
-        Self::NoLayout,
-        Self::CopyFailed,
-        Self::HeaderFetchFailed,
-        Self::HeaderMismatch,
-        Self::NoSystemJson,
-        Self::SystemFetchFailed,
-        Self::SystemRefused,
-        Self::NotRoot,
-        Self::BootWriteFailed,
-        Self::BootEnvUnread,
-    ];
+error_codes! {
+    BadArgs => "bad_args",
+    NoCommit => "no_commit",
+    LayoutUnreadable => "layout_unreadable",
+    LayoutNotJson => "layout_not_json",
+    LayoutRefused => "layout_refused",
+    ArchMismatch => "arch_mismatch",
+    SchemaUnknown => "schema_unknown",
+    JsonNotHere => "json_not_here",
+    /// `recovery-words`: OUT isn't a new file in a private directory
+    /// (`RT10p`).
+    OutUnsafe => "out_unsafe",
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::BadArgs => "bad_args",
-            Self::NoCommit => "no_commit",
-            Self::LayoutUnreadable => "layout_unreadable",
-            Self::LayoutNotJson => "layout_not_json",
-            Self::LayoutRefused => "layout_refused",
-            Self::ArchMismatch => "arch_mismatch",
-            Self::SchemaUnknown => "schema_unknown",
-            Self::JsonNotHere => "json_not_here",
-            Self::OutUnsafe => "out_unsafe",
-            Self::ConfigNotOk => "config_not_ok",
-            Self::NoSuchMachine => "no_such_machine",
-            Self::TwoMachines => "two_machines",
-            Self::MachineNotOk => "machine_not_ok",
-            Self::NoLayout => "no_layout",
-            Self::CopyFailed => "copy_failed",
-            Self::HeaderFetchFailed => "header_fetch_failed",
-            Self::HeaderMismatch => "header_mismatch",
-            Self::NoSystemJson => "no_system_json",
-            Self::SystemFetchFailed => "system_fetch_failed",
-            Self::SystemRefused => "system_refused",
-            Self::NotRoot => "not_root",
-            Self::BootWriteFailed => "boot_write_failed",
-            Self::BootEnvUnread => "boot_env_unread",
-        }
-    }
+    // `stick --copy`'s refusals (exit 1, open question 8).
+    /// The config partition isn't `ok`.
+    ConfigNotOk => "config_not_ok",
+    /// No machine of that install ID.
+    NoSuchMachine => "no_such_machine",
+    /// Two directories named by it, case aside.
+    TwoMachines => "two_machines",
+    /// The machine's row isn't `ok`.
+    MachineNotOk => "machine_not_ok",
+    /// Its system.json carries no layout.
+    NoLayout => "no_layout",
+    /// OUT couldn't be written (removed).
+    CopyFailed => "copy_failed",
+
+    // `luks-headers`' refusals (exit 1, open question 12).
+    /// The archiver couldn't read a header from the backup.
+    HeaderFetchFailed => "header_fetch_failed",
+    /// One it read isn't the header the dump kept (its size or SHA-256).
+    HeaderMismatch => "header_mismatch",
+
+    // `snapshot-layout`'s refusals (exit 1, open question 15).
+    /// The snapshot holds no system.json: a backup from before the backup
+    /// tool kept one in each.
+    NoSystemJson => "no_system_json",
+    /// The archiver couldn't read it.
+    SystemFetchFailed => "system_fetch_failed",
+    /// What it read isn't a system.json of the machine this bko-holt reads.
+    SystemRefused => "system_refused",
+
+    /// `source open` and `close` run as another user than root (exit 2).
+    NotRoot => "not_root",
+
+    // `stick --boot-default`'s (exit 1; boot-menu.md).
+    /// The stick's `backotter/boot.env` couldn't be written or removed, or
+    /// what was read back isn't what was written.
+    BootWriteFailed => "boot_write_failed",
+    /// With an ID: the stick's image has a boot menu from before it read
+    /// `backotter/boot.env`, so nothing is written.
+    BootEnvUnread => "boot_env_unread",
 }
 
 /// `BKO_HOLT_NO_COMMIT`'s value when it is in force: set, not empty and not
 /// `0`; any other value counts, so a typo can't turn the lock off (J12).
 /// A value that isn't UTF-8 counts too, shown lossily.
 pub fn no_commit_value(v: Option<&std::ffi::OsStr>) -> Option<String> {
-    let v = v?;
-    if v.is_empty() || v == "0" {
-        return None;
-    }
-    Some(v.to_string_lossy().into_owned())
+    v.filter(|v| !v.is_empty() && *v != "0")
+        .map(|v| v.to_string_lossy().into_owned())
 }
 
 /// `BKO_HOLT_NO_COMMIT`'s value, when it is in force for this process.
@@ -238,23 +218,34 @@ pub fn exists_refusal(command: &str, path: &str) -> String {
     )
 }
 
-/// The first `--json` or `--json=N` in ARGS that stands in a flag's place:
-/// an argument that is the value of one of `VALUE_FLAGS` (`--snapshot
-/// --json` names a snapshot) isn't one.  The walk ends at `--`, after
-/// which the arguments are another command's (report-bug's load
+/// The arguments of ARGS that stand in a flag's place: not the value of one
+/// of `VALUE_FLAGS` (`--snapshot --json` names a snapshot).  They end at
+/// `--`, after which the arguments are another command's (report-bug's load
 /// arguments).
-pub fn find_json_flag<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
-    in_flag_place(args, value_flags)
-        .into_iter()
-        .find(|a| is_json_flag(a))
+fn in_flags_place<'a>(args: &'a [String], value_flags: &[&str]) -> impl Iterator<Item = &'a str> {
+    // autorewritten
+    let mut args = args.iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        let arg = args.next().filter(|a| *a != "--")?;
+        if value_flags.contains(&arg) {
+            args.next();
+        }
+        Some(arg)
+    })
+    .fuse()
 }
 
-/// The first `--json=N` in a flag's place (as `find_json_flag` finds them)
-/// that asks for a schema this bko-holt doesn't write, as `check_schema`
-/// says it: wherever it stands, beside a good `--json` too.
+/// The first `--json` or `--json=N` in ARGS that stands in a flag's place,
+/// `VALUE_FLAGS` being the flags that take a value.
+pub fn find_json_flag<'a>(args: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    in_flags_place(args, value_flags).find(|a| is_json_flag(a))
+}
+
+/// What `check_schema` says of the first `--json=N` in a flag's place that
+/// asks for a schema this bko-holt doesn't write: wherever it stands, beside
+/// a good `--json` too.
 pub fn schema_error(args: &[String], value_flags: &[&str]) -> Option<String> {
-    in_flag_place(args, value_flags)
-        .into_iter()
+    in_flags_place(args, value_flags)
         .filter(|a| is_json_flag(a))
         .find_map(|a| check_schema(a).err())
 }
@@ -262,27 +253,7 @@ pub fn schema_error(args: &[String], value_flags: &[&str]) -> Option<String> {
 /// Whether ARGS ask for the help (`-h` or `--help` in a flag's place): it
 /// is for people, so `--json` beside it, wherever, prints the text help.
 pub fn asks_for_help(args: &[String], value_flags: &[&str]) -> bool {
-    in_flag_place(args, value_flags)
-        .into_iter()
-        .any(|a| a == "-h" || a == "--help")
-}
-
-/// Every argument of ARGS in a flag's place, up to `--`: an argument that
-/// is the value of one of `VALUE_FLAGS` isn't one.
-fn in_flag_place<'a>(args: &'a [String], value_flags: &[&str]) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let a = a.as_str();
-        if a == "--" {
-            break;
-        }
-        if value_flags.contains(&a) {
-            it.next();
-        }
-        out.push(a);
-    }
-    out
+    in_flags_place(args, value_flags).any(|a| a == "-h" || a == "--help")
 }
 
 /// Whether A is `--json` or `--json=N`.
@@ -296,11 +267,10 @@ pub fn is_json_flag(a: &str) -> bool {
 /// name.
 pub fn check_schema(flag: &str) -> Result<(), String> {
     match flag.strip_prefix("--json=") {
-        None => Ok(()),
-        Some(n) if n.parse::<u64>().ok() == Some(SCHEMA) => Ok(()),
-        Some(_) => Err(format!(
+        Some(n) if n.parse() != Ok(SCHEMA) => Err(format!(
             "{flag}: this bko-holt writes schema {SCHEMA} of its JSON documents only"
         )),
+        _ => Ok(()),
     }
 }
 
@@ -314,50 +284,48 @@ pub fn header(format: &str) -> Obj {
         .set("dry_run", dry_run())
 }
 
-/// One document as standard output carries it: one line, scrubbed of
-/// recovery keys and secrets as text plans are (`redact::scrub_value`
-/// over each string, so a heredoc's network mount line is seen as a line,
-/// then `scrub_passwords` over the line), and of every repository URL's
-/// password (`plan::text_repo_redacted`; each event's own text and tail
-/// are redacted before their cut already, so this is a last net, ext-audit
-/// 006).  `plan_sha256` is over the commands, not this text.
+/// One document as standard output carries it: one line, scrubbed as text
+/// plans are.  `plan_sha256` is over the commands, not this text.
 pub fn line(v: &Value) -> String {
-    let v = crate::redact::scrub_value(v);
-    let c = crate::redact::scrub_recovery_keys(&v.compact()).into_owned();
-    let c = super::plan::text_repo_redacted(&c);
-    crate::redact::scrub_passwords(&c).into_owned() + "\n"
+    // Each string by itself, so that a heredoc's network mount line is seen
+    // as a line; then the whole: recovery keys, every repository URL's
+    // password (a last net: each event's own text and tail are redacted
+    // before their cut already, ext-audit 006), and secrets.
+    let text = crate::redact::scrub_value(v).compact();
+    let text = crate::redact::scrub_recovery_keys(&text);
+    let text = super::plan::text_repo_redacted(&text);
+    crate::redact::scrub_passwords(&text).into_owned() + "\n"
 }
 
 /// The `bko-holt-error` document: the whole of standard output when a run
 /// can't produce its own.  TEXT is the line text mode prints on standard
 /// error, without the usage after it (a trailing newline is dropped).
 pub fn error_doc(exit: u8, code: ErrorCode, text: &str) -> String {
-    let v = header("bko-holt-error")
+    let doc = header("bko-holt-error")
         .set("exit", exit)
         .set("code", code.as_str())
-        .set("text", text.trim_end_matches('\n'))
-        .build();
-    line(&v)
+        .set("text", text.trim_end_matches('\n'));
+    line(&doc.build())
 }
 
 /// The `bko-holt-api` document, `bko-holt --version --json`'s (J1).
 pub fn api_doc() -> String {
-    let mut docs = Obj::new();
+    // autorewritten
+    let mut documents = Obj::new();
     for (name, schemas) in DOCUMENTS {
-        docs.put(name, schemas.to_vec());
+        documents.put(name, schemas.to_vec());
     }
     let platform = Obj::new()
         .set("os", std::env::consts::OS)
         .set("arch", std::env::consts::ARCH);
-    let v = header("bko-holt-api")
-        .set("documents", docs)
+    let doc = header("bko-holt-api")
+        .set("documents", documents)
         .set("dump_schemas", super::layout::DUMP_SCHEMAS.to_vec())
         .set("features", FEATURES.to_vec())
         .set("platform", platform)
         .set("run_dir", super::RUN_DIR)
-        .set("no_commit", dry_run())
-        .build();
-    line(&v)
+        .set("no_commit", dry_run());
+    line(&doc.build())
 }
 
 // ---- the plan document (RT10c, RT10d) ------------------------------------

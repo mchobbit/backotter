@@ -2,145 +2,261 @@
 //! (docs/design/gentoo-finish.md GF5 and GF8; the dump's side is
 //! boot/gentoo_bls.rs).
 //!
-//! installkernel's `bls` layout: each kernel's dracut image is remade where
-//! the systemd-boot entry names it, ESP/TOKEN/KVER/initrd, by the same
-//! `DRACUT_ONE_IMAGE` as the compat layout's (not its `_KEEP_MODE`: the
-//! ESP is vfat, whose files have the mount's mode and owner), or its `_TAB`
-//! for a source with a crypttab, as everywhere.  Only the
-//! entries under the token kernel-install names the directory by on the
-//! restored system (its entry token, else /etc/machine-id) are remade;
-//! another system's or a hand-written entry is kept as it was.  A source
-//! with none under it but others there (a reinstalled ESP) is refused, not
-//! given a new directory.
+//! installkernel's `bls` layout: kernel-install puts each kernel and its
+//! dracut image on the ESP, as ESP/TOKEN/KVER/linux and initrd, and a
+//! systemd-boot entry names them.  Each image is remade there, by
+//! `DRACUT_ONE_IMAGE` (or its `_TAB` for a source with a crypttab, as
+//! everywhere); not by its `_KEEP_MODE`, since on the vfat ESP every file has
+//! the mount's mode and owner.  Only the kernels in this machine's own
+//! TOKEN directory are remade, the one kernel-install will use on the
+//! restored system: named by its entry token, else by /etc/machine-id.
+//! Another system's entry, or a hand-written one, stays as it was.  A source
+//! whose entries are all of other directories (a reinstalled ESP) is refused,
+//! not given a new directory.
 //!
-//! installkernel's `uki` layout, only with the dist-kernel's prebuilt
-//! `generic-uki` and nothing made on the machine (D7): the restored
-//! ESP/EFI/Linux/*.efi are kept as they were, checked for their sizes (a
-//! missing or short one fails the step: it is what boots), and systemd-boot
-//! finds them there.  UKIs dracut or ukify make stay refused.  The
-//! package's install also leaves the UKI's initramfs at
-//! /lib/modules/KVER/initrd: it comes back from the backup, and only an
-//! image there that the dump can't tie to a kept generic UKI is refused
+//! installkernel's `uki` layout: only the distribution kernel's prebuilt
+//! `generic-uki`, with nothing made on the machine (D7); UKIs that dracut or
+//! ukify made are refused.  The restored ESP/EFI/Linux/*.efi, where
+//! systemd-boot finds them, are kept as they were, and only their sizes are
+//! checked: they are what boots, so one missing or of another size
+//! fails the step.  The package's install also leaves the UKI's initramfs at
+//! /lib/modules/KVER/initrd.  It comes back from the backup; an image there
+//! that the dump can't tie to a kept generic UKI is refused
 //! (`gentoo_uki_initrd_kept`).
 //!
-//! The boot stage's systemd-boot arm and the NVRAM entry follow, as for any
-//! systemd-boot, except that for these two layouts bootctl install runs in
-//! `BOOTCTL_KEEP_ETC`, which keeps /etc/kernel/entry-token as the source
-//! had it.
+//! The boot stage then installs systemd-boot and makes its NVRAM entry, as
+//! for any source with systemd-boot, except that for these two layouts
+//! `bootctl install` runs in `BOOTCTL_KEEP_ETC`, which keeps
+//! /etc/kernel/entry-token as the source had it.
 
 use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB};
 use crate::boot::split_pf;
 use crate::json::Value;
 
+/// The text at key `k` of the dump's object `v`.
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
-/// A path from the ESP's root as the dump has it: absolute, with no empty,
-/// `.` or `..` component.
+/// Whether `p` is a path as the dump has them, from the ESP's root or the
+/// system's: absolute, with no empty, `.` or `..` component.
 fn plain(p: &str) -> bool {
     p.strip_prefix('/')
-        .is_some_and(|r| r.split('/').all(|c| !c.is_empty() && c != "." && c != ".."))
+        .is_some_and(|rest| rest.split('/').all(|c| !matches!(c, "" | "." | "..")))
 }
 
-/// Whether the distribution kernel package `pf` (gentoo-kernel-bin-6.18.70_p1-r1)
-/// is kernel `k`'s: the ebuilds' KV_FULL is the version without its
-/// revision, `_p` as `-p`, then -gentoo-dist (and -bin, or what the owner's
-/// configuration adds).
+/// Whether kernel `k` is the distribution kernel package `pf`'s
+/// (gentoo-kernel-bin-6.18.70_p1-r1).  The ebuilds' KV_FULL is the version
+/// without its revision, `_p` as `-p`, then `-gentoo-dist`, then perhaps
+/// `-bin` or what the owner's configuration adds.
 fn dist_kernel_is(pf: &str, k: &str) -> bool {
-    split_pf(pf).is_some_and(|(_, v)| {
-        let pv = match v.rsplit_once("-r") {
-            Some((pv, r)) if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) => pv,
-            _ => v,
-        };
-        k.strip_prefix(&pv.replacen("_p", "-p", 1))
-            .and_then(|r| r.strip_prefix("-gentoo-dist"))
-            .is_some_and(|r| r.is_empty() || r.starts_with(['-', '+']))
-    })
+    let Some((_, version)) = split_pf(pf) else {
+        return false;
+    };
+    let (release, _revision) = version.split_once("-r").unwrap_or((version, ""));
+    k.strip_prefix(&release.replacen("_p", "-p", 1))
+        .and_then(|rest| rest.strip_prefix("-gentoo-dist"))
+        .is_some_and(|added| added.is_empty() || added.starts_with(['-', '+']))
 }
 
-/// Whether the UKI at `path` is kernel `k`'s by its name, as kernel-install
+/// Whether the UKI at `path` is kernel `k`'s, by the name kernel-install
 /// gives it: TOKEN-K.efi, or TOKEN-K+LEFT[-DONE].efi with boot counting
-/// (90-uki-copy.install, systemd-boot).  vfat keeps no case.
+/// (systemd's 90-uki-copy.install and systemd-boot).  In any case of
+/// letters, as vfat compares names.
 fn uki_is_for(path: &str, k: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
-    let k = format!("-{}", k.to_ascii_lowercase());
-    let Some(stem) = name.strip_suffix(".efi") else { return false };
-    let uncounted = stem.rsplit_once('+').filter(|(_, c)| {
-        c.splitn(2, '-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    });
-    stem.ends_with(&k) || uncounted.is_some_and(|(s, _)| s.ends_with(&k))
+    // autorewritten
+    let name = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some(stem) = name.strip_suffix(".efi") else {
+        return false;
+    };
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let uncounted = match stem.rsplit_once('+') {
+        Some((start, tries)) if tries.splitn(2, '-').all(number) => start,
+        _ => stem,
+    };
+    // As it is too: K itself may end in what looks like a counter.
+    let end = format!("-{}", k.to_ascii_lowercase());
+    stem.ends_with(&end) || uncounted.ends_with(&end)
 }
 
-/// The restored UKIs' check: each `PATH SIZE` pair's file there with that
-/// many bytes (ls, so no image is read).  Run outside the chroot, on the
-/// target's paths; a mismatch fails it, after naming every one.
-pub(crate) const UKI_SIZES: &str = "r=0; while [ $# -ge 2 ]; do \
-n=$(set -- $(ls -ln \"$1\" 2>/dev/null); echo \"${5:-}\"); \
-[ \"$n\" = \"$2\" ] || { echo \"gentoo: $1 is ${n:-missing}, the dump's UKI had $2 bytes\" >&2; r=1; }; \
-shift 2; done; exit \"$r\"";
+/// `sh -c UKI_SIZES sh [PATH SIZE]...`: checks that each restored UKI is
+/// there with as many bytes as the dump's.  Names every one that isn't, then
+/// fails.  Only `ls` looks at them, so no image is read.  Runs outside the
+/// chroot, on the target's paths.
+pub(crate) const UKI_SIZES: &str = concat!(
+    "r=0; while [ $# -ge 2 ]; do ",
+    // ls -l's fifth word is the size; without the file there is none.
+    r#"n=$(set -- $(ls -ln "$1" 2>/dev/null); echo "${5:-}"); "#,
+    r#"[ "$n" = "$2" ] || "#,
+    r#"{ echo "gentoo: $1 is ${n:-missing}, the dump's UKI had $2 bytes" >&2; r=1; }; "#,
+    r#"shift 2; done; exit "$r""#,
+);
 
-/// `bootctl install --no-variables` in the target (`sh -c BOOTCTL_KEEP_ETC
-/// sh TARGET`), with /etc/kernel/entry-token as the source had it.
-/// bootctl (systemd's bootctl-install.c, install_entry_token) writes the
-/// entry token there whenever it isn't the machine ID or the entry
-/// directory is made: with installkernel's bls layout (BLS type #1) the
-/// automatic --make-entry-directory is on whenever /etc/machine-id isn't on
-/// a tmpfs, so a source without the file would gain one; and a token read
-/// from the file (or /usr/lib/kernel's) is written again, atomically, as a
-/// new inode.  So: the source's file is kept by a hard link and renamed
-/// back (its inode, mode, owner, times and xattrs), one the source lacked
-/// is removed, /etc/kernel made by bootctl removed, and the mtime of the
-/// directory touched (/etc/kernel, else /etc) put back.  bootctl's status
-/// is the step's.
+/// `sh -c BOOTCTL_KEEP_ETC sh TARGET`: `bootctl install --no-variables` in
+/// TARGET, with /etc/kernel/entry-token left as the source had it.  Its
+/// status is bootctl's, or 1 when the token or the mtime can't be kept
+/// (bootctl isn't run then) or the token can't be put back.
 ///
-/// That directory's mtime is kept in it, as `.bko-entry-token.ref` (made in
-/// /tmp, then renamed in, after the link), and taken out again last: a step
-/// stopped while bootctl runs (no trap here) or a power cut leaves the link
-/// and the .ref (audit mut-8).  With a .ref there (/etc/kernel's first,
-/// /etc's) a run again is a rerun: the first run's link (or none, for a
-/// source without the file) and mtime are the source's, and nothing is
-/// kept again.
-pub(crate) const BOOTCTL_KEEP_ETC: &str = "t=$1; d=$t/etc/kernel; f=$d/entry-token; k=$d/.bko-entry-token; n=.bko-entry-token.ref; \
-if [ -e \"$d/$n\" ]; then p=$d; elif [ -e \"$t/etc/$n\" ]; then p=$t/etc; else \
-p=$d; [ -d \"$d\" ] || p=$t/etc; ref=$(mktemp) || exit 1; touch -r \"$p\" \"$ref\" || { rm -f \"$ref\"; exit 1; }; \
-rm -f \"$k\"; if [ -e \"$f\" ] || [ -L \"$f\" ]; then ln \"$f\" \"$k\" || { rm -f \"$ref\"; exit 1; }; fi; \
-mv -f \"$ref\" \"$p/$n\" || { rm -f \"$ref\"; exit 1; }; fi; \
-had=0; [ ! -e \"$k\" ] && [ ! -L \"$k\" ] || had=1; \
-chroot \"$t\" bootctl install --no-variables; r=$?; \
-if [ \"$had\" = 1 ]; then if [ \"$f\" -ef \"$k\" ]; then rm -f \"$k\"; else mv -f \"$k\" \"$f\" || r=1; fi; \
-else rm -f \"$f\"; [ \"$p\" = \"$d\" ] || rmdir \"$d\" 2>/dev/null; fi; \
-ref=$(mktemp) && mv -f \"$p/$n\" \"$ref\" && touch -r \"$ref\" \"$p\"; rm -f \"$ref\"; exit \"$r\"";
+/// bootctl writes the entry token to that file (systemd's bootctl-install.c,
+/// install_entry_token) whenever the token isn't the machine ID or the entry
+/// directory is made.  With installkernel's bls layout (BLS type #1) the
+/// automatic --make-entry-directory is on unless /etc/machine-id is on a
+/// tmpfs, so a source without the file would gain one.  A token that bootctl
+/// read from the file, or from /usr/lib/kernel's, is written again,
+/// atomically, as a new inode.
+///
+/// So the source's file is kept by a hard link and renamed back: its inode,
+/// mode, owner, times and xattrs stay.  A file the source lacked is removed,
+/// and so is an /etc/kernel that bootctl made.  The directory that changes
+/// (/etc/kernel, or /etc without one) gets its mtime back.
+///
+/// A step stopped while bootctl runs (there is no trap) or by a power cut
+/// can be run again (audit mut-8).  The directory's mtime is kept in the
+/// directory itself, by the file `.bko-entry-token.ref`, which is put there
+/// after the link and taken away last.  So where a .ref is found, the link
+/// beside /etc/kernel/entry-token (or its absence, for a source without the
+/// file) and the .ref's mtime are the source's, kept by the first run, and
+/// nothing is kept anew.  One case isn't covered: the source's file is back
+/// and the link gone, but the .ref is still there, by a stop just then or
+/// because the second `mktemp` or the `mv` after it failed.  A run again finds
+/// no link then, takes the file for bootctl's and removes it.
+pub(crate) const BOOTCTL_KEEP_ETC: &str = concat!(
+    // f: the token; k: the link that keeps the source's; p: the directory
+    // whose mtime is kept, in p/n.
+    "t=$1; d=$t/etc/kernel; f=$d/entry-token; ",
+    "k=$d/.bko-entry-token; n=.bko-entry-token.ref; ",
+    // Where an earlier run left its .ref, that directory is p.
+    r#"if [ -e "$d/$n" ]; then p=$d; elif [ -e "$t/etc/$n" ]; then p=$t/etc; else "#,
+    // The first run: keep the mtime, then the file, then put the .ref there.
+    // It is made in /tmp: a new file in p would move the mtime to keep.
+    r#"p=$d; [ -d "$d" ] || p=$t/etc; "#,
+    r#"ref=$(mktemp) || exit 1; touch -r "$p" "$ref" || { rm -f "$ref"; exit 1; }; "#,
+    r#"rm -f "$k"; if [ -e "$f" ] || [ -L "$f" ]; then ln "$f" "$k" || { rm -f "$ref"; exit 1; }; fi; "#,
+    r#"mv -f "$ref" "$p/$n" || { rm -f "$ref"; exit 1; }; fi; "#,
+    r#"had=0; [ ! -e "$k" ] && [ ! -L "$k" ] || had=1; "#,
+    r#"chroot "$t" bootctl install --no-variables; r=$?; "#,
+    // If bootctl wrote nothing, both names are one file, and rename(2) would
+    // keep both: only the link goes.
+    r#"if [ "$had" = 1 ]; then "#,
+    r#"if [ "$f" -ef "$k" ]; then rm -f "$k"; else mv -f "$k" "$f" || r=1; fi; "#,
+    r#"else rm -f "$f"; [ "$p" = "$d" ] || rmdir "$d" 2>/dev/null; fi; "#,
+    // The .ref leaves the directory before the mtime is put back.
+    r#"ref=$(mktemp) && mv -f "$p/$n" "$ref" && touch -r "$ref" "$p"; rm -f "$ref"; exit "$r""#,
+);
 
 impl Builder<'_> {
     /// The boot stage's systemd-boot install for Gentoo's bls and uki
-    /// layouts (`BOOTCTL_KEEP_ETC`): None for any other system, whose
-    /// plain `bootctl install --no-variables` stays as it is.
+    /// layouts, `BOOTCTL_KEEP_ETC` on the target `t`.  None for any other
+    /// source, which gets the plain `bootctl install --no-variables`.
     pub(super) fn gentoo_bootctl(&self, t: &str) -> Option<Cmd> {
-        if self.layout.str_at(&["os", "id"]) != Some("gentoo")
-            || !matches!(
-                self.layout.str_at(&["boot", "initramfs", "installkernel", "layout"]),
-                Some("bls" | "uki")
+        // autorewritten
+        let gentoo = self.layout.str_at(&["os", "id"]) == Some("gentoo");
+        let layout = self
+            .layout
+            .str_at(&["boot", "initramfs", "installkernel", "layout"]);
+        (gentoo && matches!(layout, Some("bls" | "uki"))).then(|| {
+            Cmd::script(BOOTCTL_KEEP_ETC, &[t]).why(
+                "bootctl install, with /etc/kernel/entry-token as the source had it (bootctl \
+                 writes the entry token there)",
             )
-        {
-            return None;
-        }
-        Some(
-            Cmd::script(BOOTCTL_KEEP_ETC, &[t])
-                .why("bootctl install, with /etc/kernel/entry-token as the source had it (bootctl writes the entry token there)"),
-        )
+        })
     }
+}
 
-    /// installkernel's `bls` or `uki` layout (`layout`), with the dump's
-    /// generator (boot.initramfs.generator).
+/// The bls layout's kernels, as `boot.gentoo.bls` has them.
+struct BlsKernels<'a> {
+    /// The ESP's mount point, without a slash at its end.
+    esp: &'a str,
+    /// The name of this machine's directory on the ESP.
+    token: &'a str,
+    /// The kernels in that directory: at least one.
+    own: Vec<&'a Value>,
+    /// Another system's on a shared ESP (/OTHER-TOKEN/KVER/linux), or a
+    /// hand-written entry's (/EFI/gentoo/vmlinuz).
+    others: Vec<&'a Value>,
+}
+
+/// `bls` (`boot.gentoo.bls`) sorted into this machine's kernels and others;
+/// Err is the refusal of a dump that doesn't say which are the machine's, or
+/// has none of them.
+fn bls_kernels(bls: &Value) -> Result<BlsKernels<'_>, String> {
+    // autorewritten
+    let text = |key: &str| bls.get_str(key).filter(|text| !text.is_empty());
+    let esp = text("esp").unwrap_or_default().trim_end_matches('/');
+    if !esp.is_empty() && !plain(esp) {
+        return Err(format!(
+            "Gentoo: the dump's systemd-boot ESP {esp:?} isn't a plain path"
+        ));
+    }
+    // As kernel-install on the restored system will choose.
+    let (token, source) = match (text("entry_token"), text("machine_id")) {
+        (Some(token), _) => (token, "entry token"),
+        (None, Some(id)) => (id, "/etc/machine-id"),
+        (None, None) => {
+            return Err(
+                "Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor \
+                 an entry token in /etc/kernel or /usr/lib/kernel): kernel-install on the \
+                 restored system couldn't name the ESP's kernel directories; bko-holt load \
+                 refuses it"
+                    .into(),
+            );
+        }
+    };
+    let (own, others): (Vec<&Value>, Vec<&Value>) = bls
+        .arr_at(&["kernels"])
+        .iter()
+        .partition(|kernel| kernel.get_str("token") == Some(token));
+    if own.is_empty() {
+        return Err(format!(
+            "Gentoo: no systemd-boot entry keeps a kernel under {esp}/{token}/, the directory the \
+             source's {source} ({token}) names; the entries' kernels are under {}: kernel-install \
+             would put the next kernel in another directory (a reinstalled ESP?); bko-holt load \
+             refuses an ESP whose kernel directory isn't the machine's",
+            bls_dirs(esp, &others)
+        ));
+    }
+    Ok(BlsKernels {
+        esp,
+        token,
+        own,
+        others,
+    })
+}
+
+/// The directories `kernels` are in, each once.
+fn bls_dirs(esp: &str, kernels: &[&Value]) -> String {
+    let mut dirs: Vec<String> = kernels
+        .iter()
+        .map(|kernel| format!("{esp}/{}/", s(kernel, "token").unwrap_or_default()))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs.join(", ")
+}
+
+/// The file name of the loader entry that names `kernel`.
+fn bls_entry(kernel: &Value) -> &str {
+    kernel.get_str("entry").unwrap_or("?")
+}
+
+impl Builder<'_> {
+    /// installkernel's `bls` or `uki` layout (`layout`), which bko-holt takes
+    /// only with systemd-boot on UEFI.
     pub(super) fn gentoo_sd_layouts(&mut self, t: &str, layout: &str) -> Vec<Cmd> {
+        // autorewritten
         let loader = self
             .layout
             .str_at(&["boot", "loader", "name"])
-            .unwrap_or("unknown")
-            .to_string();
+            .unwrap_or("unknown");
         if loader != "systemd-boot" || !self.layout.uefi() {
-            self.problems.push(format!("Gentoo: installkernel's layout={layout} with boot loader {loader}: bko-holt load supports that layout only with systemd-boot on UEFI"));
+            self.problems.push(format!(
+                "Gentoo: installkernel's layout={layout} with boot loader {loader}: bko-holt load \
+                 supports that layout only with systemd-boot on UEFI"
+            ));
             return Vec::new();
         }
         if layout == "uki" {
@@ -150,194 +266,276 @@ impl Builder<'_> {
         }
     }
 
-    /// `layout=bls`: boot.gentoo.bls's kernels.
+    /// `layout=bls`: dracut's image of each of the machine's own kernels,
+    /// remade on the ESP.
     fn gentoo_bls(&mut self, t: &str) -> Vec<Cmd> {
-        let mut out = Vec::new();
-        let Some(bls) = self
-            .layout
-            .v
-            .at(&["boot", "gentoo", "bls"])
-            .filter(|v| !v.is_null())
-            .cloned()
-        else {
-            self.problems.push("Gentoo: installkernel's layout=bls, but the dump found no systemd-boot entry naming a kernel under /TOKEN/KVER/ on the ESP (no boot.gentoo.bls): bko-holt load can't tell which images to remake; dump the source again with this bko-holt".into());
-            return out;
-        };
-        let esp = s(&bls, "esp").unwrap_or_default();
-        let esp = esp.trim_end_matches('/');
-        if !esp.is_empty() && !plain(esp) {
-            self.problems.push(format!("Gentoo: the dump's systemd-boot ESP {esp:?} isn't a plain path"));
-            return out;
-        }
-        // What kernel-install names the directory by on the restored
-        // system: its entry token, else its machine ID.
-        let (want, by) = match (s(&bls, "entry_token"), s(&bls, "machine_id")) {
-            (Some(e), _) if !e.is_empty() => (e, "entry token"),
-            (_, Some(m)) if !m.is_empty() => (m, "/etc/machine-id"),
-            _ => {
-                self.problems.push("Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor an entry token in /etc/kernel or /usr/lib/kernel): kernel-install on the restored system couldn't name the ESP's kernel directories; bko-holt load refuses it".into());
-                return out;
-            }
-        };
-        let generator = self
-            .layout
-            .str_at(&["boot", "initramfs", "generator"])
-            .map(str::to_string);
-        // Only the entries under this machine's own directory are its
-        // kernels: another system's on a shared ESP (its kernel-install's
-        // /OTHER-TOKEN/KVER/linux) or a hand-written one (/EFI/gentoo/
-        // vmlinuz) come back with the ESP as they were.  None under it
-        // while others are there is a reinstalled ESP (or machine ID): refused.
-        let all = bls.get("kernels").and_then(Value::as_array).cloned().unwrap_or_default();
-        let (own, other): (Vec<Value>, Vec<Value>) =
-            all.into_iter().partition(|k| s(k, "token").as_deref() == Some(want.as_str()));
-        if own.is_empty() {
-            let mut dirs: Vec<String> = other
-                .iter()
-                .map(|k| format!("{esp}/{}/", s(k, "token").unwrap_or_default()))
-                .collect();
-            dirs.sort();
-            dirs.dedup();
-            self.problems.push(format!("Gentoo: no systemd-boot entry keeps a kernel under {esp}/{want}/, the directory the source's {by} ({want}) names; the entries' kernels are under {}: kernel-install would put the next kernel in another directory (a reinstalled ESP?); bko-holt load refuses an ESP whose kernel directory isn't the machine's", dirs.join(", ")));
-            return out;
-        }
-        for k in &other {
-            let entry = s(k, "entry").unwrap_or_else(|| "?".into());
-            let linux = s(k, "linux").unwrap_or_default();
-            self.notes.push(format!("Gentoo: systemd-boot's entry {entry} (linux {linux}) isn't under this machine's {esp}/{want}/ (another system's, or hand-written): it comes back with the ESP as it was, and nothing of it is remade"));
-        }
-        let mut with_image = 0;
-        let mut refused = false;
-        for k in own {
-            let v = s(&k, "version").unwrap_or_default();
-            let entry = s(&k, "entry").unwrap_or_else(|| "?".into());
-            let Some(initrd) = s(&k, "initrd") else {
-                continue;
-            };
-            if !plain(&initrd) {
-                self.problems.push(format!("Gentoo: systemd-boot's entry {entry} names initrd {initrd:?}, not a plain path on the ESP"));
-                refused = true;
-                continue;
-            }
-            with_image += 1;
-            if generator.as_deref() != Some("dracut") {
-                continue;
-            }
-            if k.get("modules_installed").and_then(Value::as_bool) != Some(true) {
-                self.notes.push(format!("Gentoo: kernel {v} has no /lib/modules/{v}, so dracut can't remake its initramfs; the restored {esp}{initrd} stays"));
-                continue;
-            }
-            let image = format!("{esp}{initrd}");
-            out.push(
-                self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &v, &image)
-                    .why(format!("kernel {v}'s initramfs on the ESP, where installkernel's bls layout put it and systemd-boot's entry {entry} names it, with the restored image's modules and resume")),
+        // autorewritten
+        let bls = self.layout.v.at(&["boot", "gentoo", "bls"]);
+        let Some(bls) = bls.filter(|bls| !bls.is_null()) else {
+            self.problems.push(
+                "Gentoo: installkernel's layout=bls, but the dump found no systemd-boot entry \
+                 naming a kernel under /TOKEN/KVER/ on the ESP (no boot.gentoo.bls): bko-holt \
+                 load can't tell which images to remake; dump the source again with this bko-holt"
+                    .into(),
             );
-        }
-        if refused {
             return Vec::new();
-        }
-        match generator.as_deref() {
-            Some("dracut") if with_image == 0 => self.problems.push("Gentoo: the initramfs generator is dracut, but no systemd-boot entry names an initramfs on the ESP to remake".into()),
-            Some("dracut") => {}
-            Some("none") if with_image == 0 => self.notes.push("Gentoo: no initramfs generator (installkernel's initrd_generator=none): nothing is made, and the kernels boot from the ESP without one, as on the source".into()),
-            Some("none") => self.notes.push("Gentoo: installkernel's initrd_generator=none, but systemd-boot's entries still name an initramfs on the ESP: nothing is made, and the restored images stay as they were".into()),
-            None => self.problems.push("Gentoo: the dump records no initramfs generator (no boot.initramfs.generator); dump the source again with this bko-holt".into()),
-            Some(g) => self.problems.push(format!("Gentoo: with installkernel's bls layout, bko-holt load remakes only dracut's initramfs (or none), not {g}'s")),
-        }
-        if !out.is_empty() {
-            self.notes.push(format!("Gentoo: installkernel's bls layout: the kernels and their entries on the ESP ({esp}/{want}/) came back as they were; dracut remakes each initramfs there"));
-        }
-        out
+        };
+        let kernels = match bls_kernels(bls) {
+            Ok(kernels) => kernels,
+            Err(refusal) => {
+                self.problems.push(refusal);
+                return Vec::new();
+            }
+        };
+        self.bls_others_kept(&kernels);
+        self.bls_images(t, &kernels)
     }
 
-    /// The UKIs in the mounted ESPs' EFI/Linux, as the dump lists them:
-    /// each path in the restored system and size.  Err is the refusal of an
-    /// ESP whose mount point isn't a plain path.
-    fn esp_ukis(&self) -> Result<Vec<(String, u64)>, String> {
-        let mut out = Vec::new();
-        for e in self.layout.arr(&["boot", "esps"]) {
-            let Some(m) = s(e, "mounted_at") else { continue };
-            let m = m.trim_end_matches('/');
-            if !m.is_empty() && !plain(m) {
-                return Err(format!("Gentoo: the dump's ESP mount point {m:?} isn't a plain path"));
-            }
-            for f in e.at(&["contents", "files"]).and_then(Value::as_array).into_iter().flatten() {
-                let Some(p) = s(f, "path") else { continue };
-                let l = p.to_ascii_lowercase();
-                let Some(name) = l.strip_prefix("efi/linux/") else { continue };
-                if name.contains('/') || !name.ends_with(".efi") || !plain(&format!("/{p}")) {
-                    continue;
-                }
-                let Some(size) = f.get("size").and_then(Value::as_u64) else { continue };
-                out.push((format!("{m}/{p}"), size));
+    /// A note for each entry whose kernel isn't this machine's.
+    fn bls_others_kept(&mut self, kernels: &BlsKernels<'_>) {
+        // autorewritten
+        let BlsKernels { esp, token, .. } = kernels;
+        for kernel in &kernels.others {
+            let entry = bls_entry(kernel);
+            let linux = s(kernel, "linux").unwrap_or_default();
+            self.notes.push(format!(
+                "Gentoo: systemd-boot's entry {entry} (linux {linux}) isn't under this machine's \
+                 {esp}/{token}/ (another system's, or hand-written): it comes back with the ESP \
+                 as it was, and nothing of it is remade"
+            ));
+        }
+    }
+
+    /// The steps that remake the images of the machine's own kernels; none
+    /// when an entry names an initrd whose path isn't a plain one.
+    fn bls_images(&mut self, t: &str, kernels: &BlsKernels<'_>) -> Vec<Cmd> {
+        // autorewritten
+        let BlsKernels { esp, token, .. } = kernels;
+        let (images, unplain): (Vec<_>, Vec<_>) = kernels
+            .own
+            .iter()
+            .filter_map(|kernel| Some((*kernel, kernel.get_str("initrd")?)))
+            .partition(|(_, initrd)| plain(initrd));
+        for (kernel, initrd) in &unplain {
+            self.problems.push(format!(
+                "Gentoo: systemd-boot's entry {} names initrd {initrd:?}, not a plain path on the \
+                 ESP",
+                bls_entry(kernel)
+            ));
+        }
+        let generator = self.layout.str_at(&["boot", "initramfs", "generator"]);
+        // Made even when a path above is refused, and only then dropped: the
+        // notes on kernels without modules are wanted all the same.
+        let mut cmds = Vec::new();
+        if generator == Some("dracut") {
+            for (kernel, initrd) in &images {
+                cmds.extend(self.bls_image(t, kernel, esp, initrd));
             }
         }
-        Ok(out)
+        if !unplain.is_empty() {
+            return Vec::new();
+        }
+        self.bls_generator(generator, !images.is_empty());
+        if !cmds.is_empty() {
+            self.notes.push(format!(
+                "Gentoo: installkernel's bls layout: the kernels and their entries on the ESP \
+                 ({esp}/{token}/) came back as they were; dracut remakes each initramfs there"
+            ));
+        }
+        cmds
+    }
+
+    /// dracut's step for `kernel`'s image, `initrd` on the ESP; None, with a
+    /// note, for a kernel without modules, whose restored image stays.
+    fn bls_image(&mut self, t: &str, kernel: &Value, esp: &str, initrd: &str) -> Option<Cmd> {
+        // autorewritten
+        let version = s(kernel, "version").unwrap_or_default();
+        let image = format!("{esp}{initrd}");
+        if kernel.get_bool("modules_installed") != Some(true) {
+            self.notes.push(format!(
+                "Gentoo: kernel {version} has no /lib/modules/{version}, so dracut can't remake \
+                 its initramfs; the restored {image} stays"
+            ));
+            return None;
+        }
+        let dracut = self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &version, &image);
+        Some(dracut.why(format!(
+            "kernel {version}'s initramfs on the ESP, where installkernel's bls layout put it and \
+             systemd-boot's entry {} names it, with the restored image's modules and resume",
+            bls_entry(kernel)
+        )))
+    }
+
+    /// What there is to say of the initramfs generator (none for dracut with
+    /// images to remake).  `images`: whether the machine's own entries name
+    /// any on the ESP.
+    fn bls_generator(&mut self, generator: Option<&str>, images: bool) {
+        // autorewritten
+        match (generator, images) {
+            (Some("dracut"), true) => {}
+            (Some("dracut"), false) => self.problems.push(
+                "Gentoo: the initramfs generator is dracut, but no systemd-boot entry names an \
+                 initramfs on the ESP to remake"
+                    .into(),
+            ),
+            (Some("none"), true) => self.notes.push(
+                "Gentoo: installkernel's initrd_generator=none, but systemd-boot's entries still \
+                 name an initramfs on the ESP: nothing is made, and the restored images stay as \
+                 they were"
+                    .into(),
+            ),
+            (Some("none"), false) => self.notes.push(
+                "Gentoo: no initramfs generator (installkernel's initrd_generator=none): nothing \
+                 is made, and the kernels boot from the ESP without one, as on the source"
+                    .into(),
+            ),
+            (Some(other), _) => self.problems.push(format!(
+                "Gentoo: with installkernel's bls layout, bko-holt load remakes only dracut's \
+                 initramfs (or none), not {other}'s"
+            )),
+            (None, _) => self.problems.push(
+                "Gentoo: the dump records no initramfs generator (no boot.initramfs.generator); \
+                 dump the source again with this bko-holt"
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// A UKI in an ESP's EFI/Linux, as the dump has it: its path in the restored
+/// system and its size.
+type Uki = (String, u64);
+
+/// Whether `path`, from an ESP's root, is EFI/Linux/NAME.efi, in any case of
+/// letters (vfat): what systemd-boot takes for a UKI.
+fn is_uki_path(path: &str) -> bool {
+    path.to_ascii_lowercase()
+        .strip_prefix("efi/linux/")
+        .and_then(|name| name.strip_suffix(".efi"))
+        .is_some_and(|stem| !stem.contains('/'))
+}
+
+impl Builder<'_> {
+    /// The UKIs of the ESPs that were mounted.  Err is the refusal of an ESP
+    /// whose mount point isn't a plain path.
+    fn esp_ukis(&self) -> Result<Vec<Uki>, String> {
+        // autorewritten
+        let mut ukis = Vec::new();
+        for esp in self.layout.arr(&["boot", "esps"]) {
+            let Some(mount) = esp.get_str("mounted_at") else {
+                continue;
+            };
+            let mount = mount.trim_end_matches('/');
+            if !mount.is_empty() && !plain(mount) {
+                return Err(format!(
+                    "Gentoo: the dump's ESP mount point {mount:?} isn't a plain path"
+                ));
+            }
+            let files = esp.arr_at(&["contents", "files"]).iter();
+            ukis.extend(files.filter_map(|file| {
+                let path = file.get_str("path").filter(|path| is_uki_path(path))?;
+                Some((format!("{mount}/{path}"), file.get_u64("size")?))
+            }));
+        }
+        Ok(ukis)
+    }
+
+    /// Whether the source's UKIs are kept, and an ESP has one named for kernel
+    /// `k`.  No ESP has one when `esp_ukis` refuses.
+    fn keeps_uki_of(&self, k: &str) -> bool {
+        self.gentoo_keeps_ukis()
+            && self
+                .esp_ukis()
+                .is_ok_and(|ukis| ukis.iter().any(|(path, _)| uki_is_for(path, k)))
     }
 
     /// Whether /lib/modules/`k`/initrd is the initramfs of `k`'s prebuilt
-    /// generic UKI, and that UKI is one `gentoo_generic_uki` keeps.
-    /// Portage's kernel-install.eclass (kernel-install_install_all, on
-    /// every install and `emerge --config`) takes the UKI's .initrd section
-    /// out into /usr/src/linux-K and links /lib/modules/K/initrd to it, so
-    /// the file in the backup is right as it is and nothing makes it.
+    /// generic UKI, and that UKI is one that `gentoo_generic_uki` keeps.
+    /// Then the file in the backup is right as it is, and nothing need make it:
+    /// Portage's kernel-install.eclass (kernel-install_install_all, on every
+    /// install and `emerge --config`) takes the UKI's .initrd section out
+    /// into /usr/src/linux-K and links /lib/modules/K/initrd to it.
     ///
-    /// `boot.gentoo.generic_uki` says only that some distribution kernel
-    /// is built so.  It is `k`'s when just one is installed (each has its
-    /// USE=initramfs line in `boot.initramfs.evidence`) and `k` is its
-    /// version.  With several, the dump can't tell whose it is: false.
+    /// The dump's `boot.gentoo.generic_uki` says only that some distribution
+    /// kernel is built so.  It is `k` when just one is installed and `k` is
+    /// its version; with several, the dump can't tell which it is: false.
     pub(super) fn gentoo_uki_initrd_kept(&self, k: &str) -> bool {
-        let [pf] = self.gentoo_dist_kernels()[..] else { return false };
-        self.gentoo_keeps_ukis() && dist_kernel_is(pf, k) && self.esp_has_uki_for(k)
+        self.only_dist_kernel()
+            .is_some_and(|pf| dist_kernel_is(pf, k))
+            && self.keeps_uki_of(k)
     }
 
-    /// The refusal of /lib/modules/`k`/initrd when it stands only because
-    /// several distribution kernels are installed: `k` is one of them, with
-    /// its UKI on the ESP, but the dump doesn't say which has the generic
-    /// UKI.  None: refused for another reason.
+    /// The refusal of /lib/modules/`k`/initrd when the only reason for it is
+    /// that several distribution kernels are installed: `k` is one of them
+    /// and has its UKI on the ESP, but the dump doesn't say which of them has
+    /// the generic UKI.  None when it is refused for another reason.
     pub(super) fn gentoo_uki_initrd_unclear(&self, k: &str) -> Option<String> {
-        let dist = self.gentoo_dist_kernels();
-        (dist.len() > 1
-            && self.gentoo_keeps_ukis()
-            && dist.iter().any(|pf| dist_kernel_is(pf, k))
-            && self.esp_has_uki_for(k))
-        .then(|| format!("Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, and {} distribution kernels are installed ({}): the dump doesn't say which of them has the prebuilt generic UKI, so bko-holt load can't tell whether that initramfs belongs to it; remove the older kernel on the source (emerge --depclean) and dump again, or dump again with a bko-holt whose dump tells them apart (this one's doesn't)", dist.len(), dist.join(", ")))
+        // autorewritten
+        let dist = self.dist_kernels();
+        let is_one_of_several = dist.len() > 1 && dist.iter().any(|pf| dist_kernel_is(pf, k));
+        (is_one_of_several && self.keeps_uki_of(k)).then(|| {
+            format!(
+                "Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, and {} \
+                 distribution kernels are installed ({}): the dump doesn't say which of them has \
+                 the prebuilt generic UKI, so bko-holt load can't tell whether that initramfs \
+                 belongs to it; remove the older kernel on the source (emerge --depclean) and \
+                 dump again, or dump again with a bko-holt whose dump tells them apart (this \
+                 one's doesn't)",
+                dist.len(),
+                dist.join(", ")
+            )
+        })
     }
 
-    fn esp_has_uki_for(&self, k: &str) -> bool {
-        self.esp_ukis().is_ok_and(|u| u.iter().any(|(p, _)| uki_is_for(p, k)))
-    }
-
-    /// The installed distribution kernels' packages (PF), from their
-    /// USE=initramfs lines in the dump's evidence.
-    fn gentoo_dist_kernels(&self) -> Vec<&str> {
+    /// The packages (PF) of the installed distribution kernels: the dump's
+    /// evidence has a line on each one's USE=initramfs.
+    fn dist_kernels(&self) -> Vec<&str> {
+        // autorewritten
         self.layout
             .arr(&["boot", "initramfs", "evidence"])
             .iter()
             .filter_map(Value::as_str)
-            .filter_map(|e| {
-                e.strip_suffix(" is built with USE=initramfs")
-                    .or_else(|| e.strip_suffix(" is built without USE=initramfs"))
+            .filter_map(|line| {
+                line.strip_suffix(" is built with USE=initramfs")
+                    .or_else(|| line.strip_suffix(" is built without USE=initramfs"))
             })
             .collect()
     }
 
-    /// Whether the source is one whose UKIs `gentoo_generic_uki` keeps.
+    /// The installed distribution kernel's package, when there is just one.
+    fn only_dist_kernel(&self) -> Option<&str> {
+        match self.dist_kernels()[..] {
+            [pf] => Some(pf),
+            _ => None,
+        }
+    }
+
+    /// Whether some distribution kernel is built with USE=generic-uki.
+    fn has_generic_uki(&self) -> bool {
+        self.layout.v.bool_at(&["boot", "gentoo", "generic_uki"]) == Some(true)
+    }
+
+    /// Whether the source is one whose UKIs are kept: the uki layout, on
+    /// systemd-boot, with the generic UKI and nothing made on the machine.
     fn gentoo_keeps_ukis(&self) -> bool {
-        let at = |p: &[&str]| self.layout.str_at(p);
-        at(&["boot", "initramfs", "installkernel", "layout"]) == Some("uki")
-            && matches!(at(&["boot", "initramfs", "installkernel", "uki_generator"]), None | Some("" | "none"))
-            && at(&["boot", "initramfs", "generator"]) == Some("none")
-            && self.layout.v.at(&["boot", "gentoo", "generic_uki"]).and_then(Value::as_bool) == Some(true)
-            && at(&["boot", "loader", "name"]) == Some("systemd-boot")
+        let text = |path: &[&str]| self.layout.str_at(path);
+        let uki_generator = text(&["boot", "initramfs", "installkernel", "uki_generator"]);
+        text(&["boot", "initramfs", "installkernel", "layout"]) == Some("uki")
+            && matches!(uki_generator, None | Some("" | "none"))
+            && text(&["boot", "initramfs", "generator"]) == Some("none")
+            && self.has_generic_uki()
+            && text(&["boot", "loader", "name"]) == Some("systemd-boot")
             && self.layout.uefi()
     }
 
-    /// Whether the UKI at `path` is the one installed distribution
-    /// kernel's, by a kernel the dump names (with an initramfs in
-    /// /lib/modules, or running).
-    fn is_the_generic_uki(&self, path: &str) -> bool {
-        let [pf] = self.gentoo_dist_kernels()[..] else { return false };
+    /// Whether the UKI at `path` is named for the one installed distribution
+    /// kernel, by a version the dump has of it: that of an initramfs in
+    /// /lib/modules, or the running kernel's.
+    fn is_named_generic(&self, path: &str) -> bool {
+        // autorewritten
+        let Some(pf) = self.only_dist_kernel() else {
+            return false;
+        };
         self.layout
             .arr(&["boot", "initramfs", "lib_modules_initrd"])
             .iter()
@@ -346,68 +544,1355 @@ impl Builder<'_> {
             .any(|k| dist_kernel_is(pf, k) && uki_is_for(path, k))
     }
 
-    /// The notes on what the uki layout keeps (`ukis`: all of EFI/Linux's):
-    /// the generic UKI, if just one is named for the one installed
-    /// distribution kernel; then every other UKI and the kernels an earlier
-    /// bls layout left on the ESP, whose maker the dump doesn't tell.
-    fn gentoo_kept_notes(&mut self, ukis: &[&str]) {
-        let (mut generic, mut other): (Vec<&str>, Vec<&str>) = ukis.iter().partition(|p| self.is_the_generic_uki(p));
-        if generic.len() > 1 {
-            generic.clear();
-            other = ukis.to_vec();
-        }
-        let bls = self.layout.v.at(&["boot", "gentoo", "bls"]);
-        let esp = bls.and_then(|b| s(b, "esp")).unwrap_or_default();
-        let left: Vec<String> = bls
-            .and_then(|b| b.get("kernels"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|k| s(k, "linux"))
-            .map(|l| format!("{}{l}", esp.trim_end_matches('/')))
-            .collect();
-        let mut notes = Vec::new();
-        if let [p] = generic[..] {
-            notes.push(format!("Gentoo: the prebuilt generic UKI ({p}) came back with the ESP as it was; nothing is remade, and systemd-boot finds it in EFI/Linux"));
-        }
-        let unknown = "came back with the ESP as they were, and nothing is remade; bko-holt can't tell what made them, and one made on the source machine may hold only that machine's drivers, so it may not boot on other hardware";
-        if !other.is_empty() {
-            let the = if generic.is_empty() { "the UKIs" } else { "the other UKIs" };
-            notes.push(format!("Gentoo: {the} in EFI/Linux ({}) {unknown}", other.join(", ")));
-        }
-        if !left.is_empty() {
-            notes.push(format!("Gentoo: the kernels systemd-boot's own entries name ({}), with any initramfs of theirs, {unknown}", left.join(", ")));
-        }
-        self.notes.extend(notes);
+    /// The kernels an earlier bls layout left on the ESP, as systemd-boot's
+    /// entries name them: their paths in the restored system.
+    fn bls_kernels_left(&self) -> Vec<String> {
+        // autorewritten
+        let Some(bls) = self.layout.v.at(&["boot", "gentoo", "bls"]) else {
+            return Vec::new();
+        };
+        let esp = bls.get_str("esp").unwrap_or_default().trim_end_matches('/');
+        bls.arr_at(&["kernels"])
+            .iter()
+            .filter_map(|kernel| kernel.get_str("linux"))
+            .map(|linux| format!("{esp}{linux}"))
+            .collect()
     }
 
-    /// `layout=uki` with the prebuilt `generic-uki` (D7).
-    fn gentoo_generic_uki(&mut self, t: &str) -> Vec<Cmd> {
-        let generator = self.layout.str_at(&["boot", "initramfs", "generator"]).unwrap_or("");
+    /// The notes on what the uki layout keeps: the generic UKI, where just
+    /// one of `ukis` is named as it; then the other UKIs and the kernels of
+    /// an earlier bls layout, whose maker the dump doesn't tell.
+    fn kept_notes(&self, ukis: &[Uki]) -> Vec<String> {
+        // autorewritten
+        const UNKNOWN: &str = "came back with the ESP as they were, and nothing is remade; \
+            bko-holt can't tell what made them, and one made on the source machine may hold only \
+            that machine's drivers, so it may not boot on other hardware";
+        let paths: Vec<&str> = ukis.iter().map(|(path, _)| path.as_str()).collect();
+        let (named, unnamed): (Vec<&str>, Vec<&str>) =
+            paths.iter().partition(|path| self.is_named_generic(path));
+        let mut notes = Vec::new();
+        let (the, others) = if let [generic] = named[..] {
+            notes.push(format!(
+                "Gentoo: the prebuilt generic UKI ({generic}) came back with the ESP as it was; \
+                 nothing is remade, and systemd-boot finds it in EFI/Linux"
+            ));
+            ("the other UKIs", unnamed)
+        } else {
+            ("the UKIs", paths)
+        };
+        if !others.is_empty() {
+            notes.push(format!(
+                "Gentoo: {the} in EFI/Linux ({}) {UNKNOWN}",
+                others.join(", ")
+            ));
+        }
+        let left = self.bls_kernels_left();
+        if !left.is_empty() {
+            notes.push(format!(
+                "Gentoo: the kernels systemd-boot's own entries name ({}), with any initramfs of \
+                 theirs, {UNKNOWN}",
+                left.join(", ")
+            ));
+        }
+        notes
+    }
+
+    /// The UKIs that `layout=uki` keeps, at least one.  Err is the refusal of
+    /// a source without the prebuilt generic UKI.
+    fn kept_ukis(&self) -> Result<Vec<Uki>, String> {
+        // autorewritten
+        let generator = self
+            .layout
+            .str_at(&["boot", "initramfs", "generator"])
+            .unwrap_or_default();
         if generator != "none" {
-            self.problems.push(format!("Gentoo: installkernel's uki layout with initrd_generator={generator}: a UKI made on the machine is host-only, and bko-holt load keeps only the dist-kernel's prebuilt generic-uki"));
-            return Vec::new();
+            return Err(format!(
+                "Gentoo: installkernel's uki layout with initrd_generator={generator}: a UKI made \
+                 on the machine is host-only, and bko-holt load keeps only the dist-kernel's \
+                 prebuilt generic-uki"
+            ));
         }
-        if self.layout.v.at(&["boot", "gentoo", "generic_uki"]).and_then(Value::as_bool) != Some(true) {
-            self.problems.push("Gentoo: installkernel's uki layout, but no distribution kernel is built with USE=generic-uki: bko-holt load keeps only the prebuilt generic UKI".into());
-            return Vec::new();
+        if !self.has_generic_uki() {
+            return Err(
+                "Gentoo: installkernel's uki layout, but no distribution kernel is built with \
+                 USE=generic-uki: bko-holt load keeps only the prebuilt generic UKI"
+                    .into(),
+            );
         }
-        let ukis = match self.esp_ukis() {
-            Ok(u) => u,
-            Err(p) => {
-                self.problems.push(p);
+        let ukis = self.esp_ukis()?;
+        if ukis.is_empty() {
+            return Err(
+                "Gentoo: installkernel's uki layout, but the dump found no UKI in an ESP's \
+                 EFI/Linux"
+                    .into(),
+            );
+        }
+        Ok(ukis)
+    }
+
+    /// `layout=uki` with the prebuilt `generic-uki` (D7): the check of the
+    /// restored UKIs' sizes.
+    fn gentoo_generic_uki(&mut self, t: &str) -> Vec<Cmd> {
+        // autorewritten
+        let ukis = match self.kept_ukis() {
+            Ok(ukis) => ukis,
+            Err(refusal) => {
+                self.problems.push(refusal);
                 return Vec::new();
             }
         };
-        let names: Vec<&str> = ukis.iter().map(|(p, _)| p.as_str()).collect();
-        let args: Vec<String> = ukis.iter().flat_map(|(p, size)| [format!("{t}{p}"), size.to_string()]).collect();
-        if names.is_empty() {
-            self.problems.push("Gentoo: installkernel's uki layout, but the dump found no UKI in an ESP's EFI/Linux".into());
-            return Vec::new();
+        self.notes.extend(self.kept_notes(&ukis));
+        let args: Vec<String> = ukis
+            .iter()
+            .flat_map(|(path, size)| [format!("{t}{path}"), size.to_string()])
+            .collect();
+        vec![Cmd::script(UKI_SIZES, &args).why("the restored UKIs, each with the dump's size")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::commands::build;
+    use crate::load::layout::Layout;
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, Stage, parse_args};
+    use crate::testutil::{TempDir, executable};
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::time::{Duration, SystemTime};
+
+    const TARGET: &str = "/mnt/t";
+
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap_or_else(|e| panic!("{e}: {text}"))
+    }
+
+    /// The `base` dump with each value at PATH (its keys joined by `/`) set.
+    fn changed(base: &str, changes: &[(&str, &str)]) -> Value {
+        // autorewritten
+        let mut dump = json(base);
+        dump.put("format", crate::report::FORMAT);
+        dump.put("schema", 1);
+        for (path, value) in changes {
+            let keys: Vec<&str> = path.split('/').collect();
+            let (key, parents) = keys.split_last().unwrap();
+            dump.at_mut(parents).expect(path).put(key, json(value));
         }
-        self.gentoo_kept_notes(&names);
-        let mut argv: Vec<&str> = vec!["sh", "-c", UKI_SIZES, "sh"];
-        argv.extend(args.iter().map(String::as_str));
+        dump
+    }
+
+    /// Gentoo's part of the plan: its problems, its notes, and the boot
+    /// stage's commands from the initramfs step to the boot loader's.
+    #[derive(Debug, PartialEq)]
+    struct Plan {
+        problems: Vec<String>,
+        notes: Vec<String>,
+        cmds: Vec<Cmd>,
+    }
+
+    /// The plan to load `dump` on `TARGET`.
+    fn plan(dump: Value) -> Plan {
+        // autorewritten
+        let layout = Layout::from_json(dump).unwrap();
+        let args = ["l.json", "--target", TARGET].map(String::from);
+        let Ok(Parsed::Run(options)) = parse_args(&args) else {
+            panic!("{args:?}");
+        };
+        let built = build(&layout, &options, &Mapping::default());
+        let gentoo = |texts: &[String]| {
+            let of_it = texts.iter().filter(|text| text.starts_with("Gentoo"));
+            of_it.cloned().collect()
+        };
+        let stage = built.stage(Stage::Boot);
+        let has = |c: &Cmd, word: &str| c.argv.iter().any(|a| a == word);
+        let start = stage.iter().rposition(|c| has(c, "--rbind")).unwrap() + 1;
+        let len = stage[start..].iter().position(|c| has(c, "log-copy"));
+        Plan {
+            problems: gentoo(&built.problems),
+            notes: gentoo(&built.notes),
+            cmds: stage[start..start + len.unwrap()].to_vec(),
+        }
+    }
+
+    fn keep_etc() -> Cmd {
+        Cmd::new(&["sh", "-c", BOOTCTL_KEEP_ETC, "sh", TARGET])
+            .why("bootctl install, with /etc/kernel/entry-token as the source had it (bootctl writes the entry token there)")
+    }
+
+    /// The plan with these problems, notes and commands of the initramfs
+    /// step, and systemd-boot's install after them.
+    fn sd_plan<S: ToString>(problems: &[S], notes: &[S], mut cmds: Vec<Cmd>) -> Plan {
+        cmds.push(keep_etc());
+        Plan {
+            problems: problems.iter().map(S::to_string).collect(),
+            notes: notes.iter().map(S::to_string).collect(),
+            cmds,
+        }
+    }
+
+    // ---- names
+
+    #[test]
+    fn s_is_the_text_of_a_string() {
+        let v = json(r#"{"a":"x","empty":"","n":1,"null":null}"#);
+        assert_eq!(s(&v, "a").as_deref(), Some("x"));
+        assert_eq!(s(&v, "empty").as_deref(), Some(""));
+        for none in ["n", "null", "missing"] {
+            assert_eq!(s(&v, none), None, "{none}");
+        }
+        assert_eq!(s(&json("[]"), "a"), None);
+    }
+
+    #[test]
+    fn plain_paths() {
+        for p in ["/efi", "/a/b.c/d", "/...", "/.a/a..", "/a b"] {
+            assert!(plain(p), "{p}");
+        }
+        for p in [
+            "", "/", "efi", "a/b", "//a", "/a/", "/a//b", "/.", "/a/./b", "/..", "/a/../b",
+        ] {
+            assert!(!plain(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn dist_kernels_versions() {
+        // autorewritten
+        for (pf, k) in [
+            ("gentoo-kernel-6.18.7", "6.18.7-gentoo-dist"),
+            ("gentoo-kernel-bin-6.18.7", "6.18.7-gentoo-dist-bin"),
+            ("gentoo-kernel-6.18.7", "6.18.7-gentoo-dist+mine"),
+            ("gentoo-kernel-6.18.7-r12", "6.18.7-gentoo-dist"),
+            ("gentoo-kernel-bin-6.18.7_p1-r1", "6.18.7-p1-gentoo-dist"),
+            ("gentoo-kernel-6.18_rc2_p3", "6.18_rc2-p3-gentoo-dist"),
+        ] {
+            assert!(dist_kernel_is(pf, k), "{pf} {k}");
+        }
+        for (pf, k) in [
+            ("gentoo-kernel-6.18.7", "6.18.70-gentoo-dist"),
+            ("gentoo-kernel-6.18.70", "6.18.7-gentoo-dist"),
+            ("gentoo-kernel-6.18.7", "6.18.7-gentoo"),
+            ("gentoo-kernel-6.18.7", "6.18.7-gentoo-distant"),
+            ("gentoo-kernel-6.18.7", "x6.18.7-gentoo-dist"),
+            ("gentoo-kernel-6.18.7-r1", "6.18.7-r1-gentoo-dist"),
+            ("gentoo-kernel-6.18.7_p1", "6.18.7_p1-gentoo-dist"),
+            ("gentoo-kernel-6.18.7_p1", "6.18.7-gentoo-dist"),
+            ("gentoo-kernel-6.18_p1_p2", "6.18-p1-p2-gentoo-dist"),
+            ("gentoo-kernel", "-gentoo-dist"),
+            // Not a version that Portage has.
+            ("gentoo-kernel-bin-6.18.70-rc1", "6.18.70-gentoo-dist"),
+        ] {
+            assert!(!dist_kernel_is(pf, k), "{pf} {k}");
+        }
+    }
+
+    #[test]
+    fn ukis_names() {
+        // autorewritten
+        for (path, k) in [
+            ("/efi/EFI/Linux/mid-6.1.efi", "6.1"),
+            ("mid-6.1.efi", "6.1"),
+            ("/efi/MID-6.1-RC1.EFI", "6.1-rc1"),
+            ("/efi/mid-6.1-rc1.efi", "6.1-RC1"),
+            ("/efi/mid-6.1+3.efi", "6.1"),
+            ("/efi/mid-6.1+10-12.efi", "6.1"),
+            ("/efi/mid-6.1+3.efi", "6.1+3"),
+            ("/efi/mid-6.1+3+2.efi", "6.1+3"),
+            ("/efi/mid-6.1+mine.efi", "6.1+mine"),
+        ] {
+            assert!(uki_is_for(path, k), "{path} {k}");
+        }
+        for (path, k) in [
+            ("/efi/mid-6.1", "6.1"),
+            ("/efi/mid-6.1.efi.old", "6.1"),
+            ("/efi/mid-6.1.efi", "6.2"),
+            ("/efi/mid-16.1.efi", "6.1"),
+            ("/efi/6.1.efi", "6.1"),
+            ("/efi/mid-6.1.efi/other.efi", "6.1"),
+            ("/efi/mid-6.1+.efi", "6.1"),
+            ("/efi/mid-6.1+3-.efi", "6.1"),
+            ("/efi/mid-6.1+-3.efi", "6.1"),
+            ("/efi/mid-6.1+3-2-1.efi", "6.1"),
+            ("/efi/mid-6.1+x.efi", "6.1"),
+            ("/efi/mid-6.1+3-x.efi", "6.1"),
+            ("/efi/mid-6.1+3+2.efi", "6.1"),
+            ("/efi/a-b/c.efi", "b/c"),
+        ] {
+            assert!(!uki_is_for(path, k), "{path} {k}");
+        }
+    }
+
+    /// `BOOTCTL_KEEP_ETC` is for Gentoo's bls and uki layouts alone.
+    #[test]
+    fn bootctl_keeps_etc_for_the_sd_layouts() {
+        // autorewritten
+        let bootctl = |os: &str, layout: &str| {
+            let to = [
+                ("os/id", os),
+                ("boot/initramfs/installkernel/layout", layout),
+            ];
+            let cmds = plan(changed(BLS, &to)).cmds;
+            let install = |c: &Cmd| c.argv.iter().any(|a| a.contains("bootctl"));
+            cmds.into_iter().filter(install).collect::<Vec<Cmd>>()
+        };
+        let plain = [Cmd::new(&[
+            "chroot",
+            TARGET,
+            "bootctl",
+            "install",
+            "--no-variables",
+        ])];
+        assert_eq!(bootctl(r#""gentoo""#, r#""bls""#), [keep_etc()]);
+        assert_eq!(bootctl(r#""gentoo""#, r#""uki""#), [keep_etc()]);
+        for (os, layout) in [
+            (r#""gentoo""#, r#""grub""#),
+            (r#""gentoo""#, "null"),
+            (r#""arch""#, r#""bls""#),
+            (r#""arch""#, r#""uki""#),
+        ] {
+            assert_eq!(bootctl(os, layout), plain, "{os} {layout}");
+        }
+    }
+
+    // ---- the scripts
+
+    /// A folder with a target (a space in its name), a `$TMPDIR` and
+    /// stand-ins for programs, which note their calls in `log`.
+    struct Bench {
+        dir: TempDir,
+    }
+
+    impl Bench {
+        /// `tools` do what the real ones do, but the call that `$FAIL` names
+        /// (`mv:2`, the second mv) fails.  chroot runs `$BOOTCTL` instead,
+        /// on the target `$t`.
+        fn new(tools: &[&str]) -> Self {
+            // autorewritten
+            const STAND_IN: &str = r#"#!/bin/sh
+                log=${0%/*}/../log; name=${0##*/}; echo "$name $*" >>"$log"; PATH=/usr/bin:/bin
+                [ "$FAIL" != "$name:$(grep -c "^$name " "$log")" ] || exit 9
+                [ "$name" = chroot ] || exec "$name" "$@"
+                t=$1; eval "$BOOTCTL""#;
+            let dir = TempDir::new("load-gentoo-bls");
+            let bin = dir.path().join("bin");
+            for d in ["bin", "a tmp", "the target/etc"] {
+                std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            }
+            std::fs::write(bin.join("stand-in"), STAND_IN).unwrap();
+            executable(bin.join("stand-in"));
+            for tool in tools {
+                symlink("stand-in", bin.join(tool)).unwrap();
+            }
+            Self { dir }
+        }
+
+        fn target(&self) -> PathBuf {
+            self.dir.path().join("the target")
+        }
+
+        fn etc(&self, name: &str) -> PathBuf {
+            self.target().join("etc").join(name)
+        }
+
+        fn sh(&self, script: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+            // autorewritten
+            Command::new("sh")
+                .args(["-c", script, "sh"])
+                .args(args)
+                .env(
+                    "PATH",
+                    format!("{}/bin:/usr/bin:/bin", self.dir.path().display()),
+                )
+                .env("TMPDIR", self.dir.path().join("a tmp"))
+                .envs(env.iter().copied())
+                .output()
+                .unwrap()
+        }
+
+        /// The stand-ins' calls, one a line, the target as T and any file of
+        /// `$TMPDIR` as TMP.
+        fn log(&self) -> Vec<String> {
+            // autorewritten
+            let log = std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default();
+            let tmp = format!("{}/", self.dir.path().join("a tmp").display());
+            let short = |line: &str| {
+                let line = line.replace(self.target().to_str().unwrap(), "T");
+                let mut parts = line.split(&tmp);
+                let first = parts.next().unwrap().to_string();
+                parts.fold(first, |line, part| {
+                    let name = part.find(' ').unwrap_or(part.len());
+                    line + "TMP" + &part[name..]
+                })
+            };
+            log.lines().map(|line| short(line.trim_end())).collect()
+        }
+    }
+
+    /// What is below `dir`: `NAME/`, `NAME -> LINK` or `NAME: TEXT`.
+    fn listing(dir: &Path) -> Vec<String> {
+        // autorewritten
+        let mut found = Vec::new();
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        names.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in names {
+            let (path, name) = (entry.path(), entry.file_name().into_string().unwrap());
+            if let Ok(to) = std::fs::read_link(&path) {
+                found.push(format!("{name} -> {}", to.display()));
+            } else if path.is_dir() {
+                found.push(format!("{name}/"));
+                found.extend(listing(&path).iter().map(|below| format!("{name}/{below}")));
+            } else {
+                found.push(format!(
+                    "{name}: {}",
+                    std::fs::read_to_string(&path).unwrap()
+                ));
+            }
+        }
+        found
+    }
+
+    /// The mtimes `keep` gives the target: its directories', and that of a
+    /// .ref, a stopped run's copy of the source's.
+    const OLD: u64 = 1_600_000_000;
+    const KEPT: u64 = 1_500_000_000;
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let to = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        std::fs::File::open(path).unwrap().set_modified(to).unwrap();
+    }
+
+    /// `dir`'s mtime, by name; "-" for no directory.
+    fn mtime(dir: &Path) -> &'static str {
+        let Ok(found) = std::fs::metadata(dir) else {
+            return "-";
+        };
+        match u64::try_from(found.mtime()).unwrap() {
+            OLD => "old",
+            KEPT => "kept",
+            _ => "new",
+        }
+    }
+
+    /// bootctl's own way: the token in a new file, renamed into place.
+    const WRITES: &str = r#"mkdir -p "$t/etc/kernel" && printf new >"$t/etc/kernel/.new" && mv "$t/etc/kernel/.new" "$t/etc/kernel/entry-token""#;
+
+    /// A target whose /etc has `items` (as `listing` says them).
+    fn keep_bench(items: &[&str]) -> Bench {
+        // autorewritten
+        let b = Bench::new(&["chroot", "ln", "mktemp", "mv", "rmdir", "touch"]);
+        for item in items {
+            if let Some((name, text)) = item.split_once(": ") {
+                std::fs::write(b.etc(name), text).unwrap();
+                set_mtime(&b.etc(name), KEPT);
+            } else if let Some((name, to)) = item.split_once(" -> ") {
+                symlink(to, b.etc(name)).unwrap();
+            } else {
+                std::fs::create_dir(b.etc(item)).unwrap();
+            }
+        }
+        for dir in ["kernel", ""].map(|name| b.etc(name)) {
+            if dir.is_dir() {
+                set_mtime(&dir, OLD);
+            }
+        }
+        b
+    }
+
+    /// Runs `BOOTCTL_KEEP_ETC` there: its status, the mtimes of /etc and
+    /// /etc/kernel, and what /etc has then.
+    fn keep(b: &Bench, bootctl: &str, fail: &str) -> (i32, [&'static str; 2], Vec<String>) {
+        let target = b.target();
+        let env = [("BOOTCTL", bootctl), ("FAIL", fail)];
+        let out = b.sh(BOOTCTL_KEEP_ETC, &[target.to_str().unwrap()], &env);
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(listing(&b.dir.path().join("a tmp")), [""; 0], "{out:?}");
+        let mtimes = ["", "kernel"].map(|dir| mtime(&b.etc(dir)));
+        (out.status.code().unwrap(), mtimes, listing(&b.etc("")))
+    }
+
+    /// The source's entry token, or its absence, outlasts what bootctl
+    /// writes, and so does the mtime of the directory that bootctl changes.
+    #[test]
+    fn bootctl_leaves_etc_as_it_was() {
+        // autorewritten
+        type Items = &'static [&'static str];
+        const OWN: Items = &["kernel/", "kernel/cmdline: ro", "kernel/entry-token: mine"];
+        const LACKING: Items = &["kernel/", "kernel/cmdline: ro"];
+        const STALE: Items = &[
+            "kernel/",
+            "kernel/.bko-entry-token: stale",
+            "kernel/entry-token: mine",
+        ];
+        const LINK: Items = &["kernel/", "kernel/entry-token -> gone"];
+        let write_and_fail = format!("{WRITES}; exit 4");
+        let makes_more = r#"mkdir "$t/etc/kernel" && printf x >"$t/etc/kernel/more""#;
+        let same = ["old", "old"];
+        for (before, bootctl, status, mtimes, after) in [
+            (OWN, WRITES, 0, same, OWN),
+            (OWN, "exit 3", 3, same, OWN),
+            (OWN, &write_and_fail, 4, same, OWN),
+            (OWN, r#"rm "$t/etc/kernel/entry-token""#, 0, same, OWN),
+            (LINK, WRITES, 0, same, LINK),
+            (LACKING, WRITES, 0, same, LACKING),
+            (LACKING, &write_and_fail, 4, same, LACKING),
+            (&["kernel/"], WRITES, 0, same, &["kernel/"]),
+            (&[], WRITES, 0, ["old", "-"], &[]),
+            (&[], &write_and_fail, 4, ["old", "-"], &[]),
+            (&["x: y"], "", 0, ["old", "-"], &["x: y"]),
+            // A file by the directory's name stays.
+            (&["kernel: x"], "", 0, ["old", "kept"], &["kernel: x"]),
+            (
+                &[],
+                makes_more,
+                0,
+                ["old", "new"],
+                &["kernel/", "kernel/more: x"],
+            ),
+            // A link without a .ref is of a run that didn't get to bootctl.
+            (
+                STALE,
+                WRITES,
+                0,
+                same,
+                &["kernel/", "kernel/entry-token: mine"],
+            ),
+            (&STALE[..2], WRITES, 0, same, &["kernel/"]),
+        ] {
+            let b = keep_bench(before);
+            let got = keep(&b, bootctl, "");
+            let want = (
+                status,
+                mtimes,
+                after.iter().map(ToString::to_string).collect(),
+            );
+            assert_eq!(got, want, "{before:?} {bootctl}: {:#?}", b.log());
+        }
+    }
+
+    /// The token stays the same file, with no link of it left, whether
+    /// bootctl replaced it or not.
+    #[test]
+    fn bootctl_leaves_the_tokens_inode() {
+        for bootctl in [WRITES, "", "exit 1"] {
+            let b = keep_bench(&["kernel/", "kernel/entry-token: mine"]);
+            let file = || std::fs::metadata(b.etc("kernel/entry-token")).unwrap();
+            let inode = file().ino();
+            keep(&b, bootctl, "");
+            assert_eq!((file().ino(), file().nlink()), (inode, 1), "{bootctl}");
+        }
+    }
+
+    /// Run again after a stop: what the first run kept is the source's, not
+    /// what is there now, and /etc/kernel's .ref counts before /etc's.
+    #[test]
+    fn bootctl_keeps_nothing_anew_after_a_stop() {
+        // autorewritten
+        const LINK: &str = "kernel/.bko-entry-token: mine";
+        const NEW: &str = "kernel/entry-token: new";
+        const MINE: &str = "kernel/entry-token: mine";
+        const KERNEL_REF: &str = "kernel/.bko-entry-token.ref: ";
+        const ETC_REF: &str = ".bko-entry-token.ref: ";
+        let to_gone = [
+            "kernel/.bko-entry-token -> gone",
+            "kernel/entry-token -> gone",
+        ];
+        let (in_kernel, in_etc) = (["old", "kept"], ["kept", "-"]);
+        for (before, mtimes, after) in [
+            (
+                &["kernel/", LINK, KERNEL_REF, NEW][..],
+                in_kernel,
+                &["kernel/", MINE][..],
+            ),
+            (
+                &["kernel/", LINK, KERNEL_REF],
+                in_kernel,
+                &["kernel/", MINE],
+            ),
+            (
+                &["kernel/", to_gone[0], KERNEL_REF, NEW],
+                in_kernel,
+                &["kernel/", to_gone[1]],
+            ),
+            (&["kernel/", KERNEL_REF, NEW], in_kernel, &["kernel/"]),
+            (&[ETC_REF, "kernel/", NEW], in_etc, &[]),
+            (&[ETC_REF], in_etc, &[]),
+            (
+                &[ETC_REF, "kernel/", KERNEL_REF, NEW],
+                in_kernel,
+                &[ETC_REF, "kernel/"],
+            ),
+        ] {
+            let b = keep_bench(before);
+            let want = (0, mtimes, after.iter().map(ToString::to_string).collect());
+            assert_eq!(keep(&b, WRITES, ""), want, "{before:?} {:#?}", b.log());
+        }
+    }
+
+    /// The .ref is there only once the link is, so that a run again finds
+    /// both or starts anew, and it goes last.
+    #[test]
+    fn bootctl_steps_in_order() {
+        // autorewritten
+        let calls = |items: &[&str]| {
+            let b = keep_bench(items);
+            keep(&b, WRITES, "");
+            b.log()
+        };
+        let own = [
+            "mktemp",
+            "touch -r T/etc/kernel TMP",
+            "ln T/etc/kernel/entry-token T/etc/kernel/.bko-entry-token",
+            "mv -f TMP T/etc/kernel/.bko-entry-token.ref",
+            "chroot T bootctl install --no-variables",
+            "mv -f T/etc/kernel/.bko-entry-token T/etc/kernel/entry-token",
+            "mktemp",
+            "mv -f T/etc/kernel/.bko-entry-token.ref TMP",
+            "touch -r TMP T/etc/kernel",
+        ];
+        assert_eq!(calls(&["kernel/", "kernel/entry-token: mine"]), own);
+        let lacking = [&own[..2], &own[3..5], &own[6..]].concat();
+        assert_eq!(calls(&["kernel/"]), lacking);
+        let no_directory = [
+            "mktemp",
+            "touch -r T/etc TMP",
+            "mv -f TMP T/etc/.bko-entry-token.ref",
+            "chroot T bootctl install --no-variables",
+            "rmdir T/etc/kernel",
+            "mktemp",
+            "mv -f T/etc/.bko-entry-token.ref TMP",
+            "touch -r TMP T/etc",
+        ];
+        assert_eq!(calls(&[]), no_directory);
+    }
+
+    /// What can't be kept stops the step before bootctl; what can't be put
+    /// back fails it, but for the mtime.
+    #[test]
+    fn bootctl_failures() {
+        // autorewritten
+        const LINK: &str = "kernel/.bko-entry-token: mine";
+        const REF: &str = "kernel/.bko-entry-token.ref: ";
+        const MINE: &str = "kernel/entry-token: mine";
+        for (fail, status, calls, after) in [
+            ("mktemp:1", 1, 1, &["kernel/", MINE][..]),
+            ("touch:1", 1, 2, &["kernel/", MINE]),
+            ("ln:1", 1, 3, &["kernel/", MINE]),
+            ("mv:1", 1, 4, &["kernel/", LINK, MINE]),
+            ("mv:2", 1, 9, &["kernel/", LINK, "kernel/entry-token: new"]),
+            ("mktemp:2", 0, 7, &["kernel/", REF, MINE]),
+            ("mv:3", 0, 8, &["kernel/", REF, MINE]),
+            ("touch:2", 0, 9, &["kernel/", MINE]),
+        ] {
+            let b = keep_bench(&["kernel/", MINE]);
+            let (got, _, left) = keep(&b, WRITES, fail);
+            assert_eq!(
+                (got, b.log().len()),
+                (status, calls),
+                "{fail} {:#?}",
+                b.log()
+            );
+            assert_eq!(left, after, "{fail}");
+        }
+    }
+
+    /// `UKI_SIZES` names every file that is missing or has another size, and
+    /// then fails.
+    #[test]
+    fn uki_sizes_are_checked() {
+        // autorewritten
+        let b = Bench::new(&[]);
+        for (name, size) in [("a.efi", 10), ("b c.efi", 200), ("empty.efi", 0)] {
+            std::fs::write(b.etc(name), vec![0; size]).unwrap();
+        }
+        let path = |name: &str| b.etc(name).to_str().unwrap().to_string();
+        let (a, bc, empty, gone) = (
+            path("a.efi"),
+            path("b c.efi"),
+            path("empty.efi"),
+            path("gone.efi"),
+        );
+        let says = |file: &str, is: &str, was: &str| {
+            format!("gentoo: {file} is {is}, the dump's UKI had {was} bytes\n")
+        };
+        for (args, said) in [
+            (vec![], String::new()),
+            (vec![&*a, "10", &bc, "200", &empty, "0"], String::new()),
+            (vec![&a, "9"], says(&a, "10", "9")),
+            (vec![&a, "11", &bc, "200"], says(&a, "10", "11")),
+            // Only pairs are looked at.
+            (vec![&a, "10", &gone], String::new()),
+            (
+                vec![&a, "10", &gone, "0", &bc, "20"],
+                says(&gone, "missing", "0") + &says(&bc, "200", "20"),
+            ),
+        ] {
+            let out = b.sh(UKI_SIZES, &args, &[]);
+            assert_eq!(String::from_utf8_lossy(&out.stderr), said, "{args:?}");
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(!said.is_empty())),
+                "{args:?}"
+            );
+            assert!(out.stdout.is_empty(), "{args:?}");
+        }
+    }
+
+    // ---- bls
+
+    /// Gentoo on systemd-boot with the bls layout and dracut: two kernels of
+    /// its own on the ESP at /efi.
+    const BLS: &str = r#"{
+        "os": {"id": "gentoo"},
+        "boot": {
+            "loader": {"name": "systemd-boot", "firmware": "uefi"},
+            "initramfs": {"generator": "dracut", "installkernel": {"layout": "bls"}},
+            "gentoo": {"bls": {"esp": "/efi", "machine_id": "mid", "entry_token": null, "kernels": [
+                {"entry": "new.conf", "version": "6.2", "token": "mid", "linux": "/mid/6.2/linux",
+                 "initrd": "/mid/6.2/initrd", "modules_installed": true},
+                {"entry": "old.conf", "version": "6.1", "token": "mid", "linux": "/mid/6.1/linux",
+                 "initrd": "/mid/6.1/initrd", "modules_installed": true}
+            ]}}
+        }
+    }"#;
+    const KERNELS: &str = "boot/gentoo/bls/kernels";
+    const GENERATOR: &str = "boot/initramfs/generator";
+    const LOADER: &str = "boot/loader/name";
+
+    /// The dracut command for `version`'s `image`, by systemd-boot's `entry`.
+    fn dracut(script: &str, version: &str, image: &str, entry: &str) -> Cmd {
+        Cmd::new(&["chroot", TARGET, "sh", "-c", script, "sh", version, image])
+            .why(format!("kernel {version}'s initramfs on the ESP, where installkernel's bls layout put it and systemd-boot's entry {entry} names it, with the restored image's modules and resume"))
+    }
+
+    fn both_images(esp: &str) -> Vec<Cmd> {
+        [("6.2", "new.conf"), ("6.1", "old.conf")]
+            .map(|(k, entry)| dracut(DRACUT_ONE_IMAGE, k, &format!("{esp}/mid/{k}/initrd"), entry))
+            .to_vec()
+    }
+
+    fn remakes(dir: &str) -> String {
+        format!(
+            "Gentoo: installkernel's bls layout: the kernels and their entries on the ESP ({dir}) came back as they were; dracut remakes each initramfs there"
+        )
+    }
+
+    fn no_modules(version: &str, image: &str) -> String {
+        format!(
+            "Gentoo: kernel {version} has no /lib/modules/{version}, so dracut can't remake its initramfs; the restored {image} stays"
+        )
+    }
+
+    fn not_own(entry: &str, linux: &str, dir: &str) -> String {
+        format!(
+            "Gentoo: systemd-boot's entry {entry} (linux {linux}) isn't under this machine's {dir} (another system's, or hand-written): it comes back with the ESP as it was, and nothing of it is remade"
+        )
+    }
+
+    fn no_own(dir: &str, by: &str, dirs: &str) -> String {
+        format!(
+            "Gentoo: no systemd-boot entry keeps a kernel under {dir}, the directory the source's {by} names; the entries' kernels are under {dirs}: kernel-install would put the next kernel in another directory (a reinstalled ESP?); bko-holt load refuses an ESP whose kernel directory isn't the machine's"
+        )
+    }
+
+    const NO_ID: &str = "Gentoo: installkernel's layout=bls, but the source has no /etc/machine-id (nor an entry token in /etc/kernel or /usr/lib/kernel): kernel-install on the restored system couldn't name the ESP's kernel directories; bko-holt load refuses it";
+
+    fn bls(changes: &[(&str, &str)]) -> Plan {
+        plan(changed(BLS, changes))
+    }
+
+    /// dracut remakes each image where the entry names it, with a crypttab
+    /// by the script for one, whose warnings are shown.
+    #[test]
+    fn bls_remakes_each_image() {
+        // autorewritten
+        let none: [String; 0] = [];
+        let want = sd_plan(&none, &[remakes("/efi/mid/")], both_images("/efi"));
+        assert_eq!(bls(&[]), want);
+        let tab = [("new.conf", "6.2"), ("old.conf", "6.1")].map(|(entry, k)| {
+            dracut(
+                DRACUT_ONE_IMAGE_TAB,
+                k,
+                &format!("/efi/mid/{k}/initrd"),
+                entry,
+            )
+            .warns()
+        });
+        let crypttab = r#"{"crypttab": [{"name": "swap", "device": "UUID=1", "key_file": "none", "options": []}]}"#;
+        let got = bls(&[("storage", crypttab)]);
+        assert_eq!(got, sd_plan(&none, &[remakes("/efi/mid/")], tab.to_vec()));
+    }
+
+    #[test]
+    fn bls_mount_point() {
+        // autorewritten
+        for (esp, at) in [
+            (r#""/efi//""#, "/efi"),
+            (r#""/boot/efi""#, "/boot/efi"),
+            (r#""/""#, ""),
+            (r#""""#, ""),
+            ("null", ""),
+        ] {
+            let want = sd_plan(
+                &[""; 0],
+                &[&remakes(&format!("{at}/mid/"))],
+                both_images(at),
+            );
+            assert_eq!(bls(&[("boot/gentoo/bls/esp", esp)]), want, "{esp}");
+        }
+        for (esp, shown) in [
+            ("efi/", "efi"),
+            ("/efi/../x", "/efi/../x"),
+            ("//efi", "//efi"),
+        ] {
+            let problem =
+                format!("Gentoo: the dump's systemd-boot ESP {shown:?} isn't a plain path");
+            let got = bls(&[("boot/gentoo/bls/esp", &format!("{esp:?}"))]);
+            assert_eq!(got, sd_plan(&[problem], &[], vec![]), "{esp}");
+        }
+    }
+
+    /// The entry token names this machine's directory, else the machine ID.
+    #[test]
+    fn bls_directory_is_the_machines() {
+        // autorewritten
+        const ID: &str = "boot/gentoo/bls/machine_id";
+        const TOKEN: &str = "boot/gentoo/bls/entry_token";
+        let good = sd_plan(&[""; 0], &[&*remakes("/efi/mid/")], both_images("/efi"));
+        for changes in [
+            [(ID, r#""other""#), (TOKEN, r#""mid""#)],
+            [(ID, "null"), (TOKEN, r#""mid""#)],
+            [(ID, r#""mid""#), (TOKEN, r#""""#)],
+        ] {
+            assert_eq!(bls(&changes), good, "{changes:?}");
+        }
+        for (id, token, problem) in [
+            ("null", "null", NO_ID.to_string()),
+            (r#""""#, r#""""#, NO_ID.to_string()),
+            (
+                r#""x""#,
+                "null",
+                no_own("/efi/x/", "/etc/machine-id (x)", "/efi/mid/"),
+            ),
+            (
+                r#""mid""#,
+                r#""x""#,
+                no_own("/efi/x/", "entry token (x)", "/efi/mid/"),
+            ),
+        ] {
+            let got = bls(&[(ID, id), (TOKEN, token)]);
+            assert_eq!(got, sd_plan(&[problem], &[], vec![]), "{id} {token}");
+        }
+    }
+
+    /// Kernels in other directories are noted and left alone; with none in
+    /// the machine's own, their directories are named once each, in order.
+    #[test]
+    fn bls_other_kernels() {
+        // autorewritten
+        let own = r#"{"entry": "new.conf", "version": "6.2", "token": "mid", "initrd": "/mid/6.2/initrd", "modules_installed": true}"#;
+        let others = r#"{"entry": "z.conf", "version": "1", "token": "z", "linux": "/z/1/linux", "initrd": "/../bad", "modules_installed": true},
+            {"version": "2", "token": "EFI", "initrd": "/EFI/2/initrd"},
+            {"entry": "z2.conf", "token": "z", "linux": "/z/2/linux"},
+            {"entry": "none.conf", "linux": "/l"}"#;
+        let notes = [
+            not_own("z.conf", "/z/1/linux", "/efi/mid/"),
+            not_own("?", "", "/efi/mid/"),
+            not_own("z2.conf", "/z/2/linux", "/efi/mid/"),
+            not_own("none.conf", "/l", "/efi/mid/"),
+            remakes("/efi/mid/"),
+        ];
+        let got = bls(&[(KERNELS, &format!("[{others}, {own}]"))]);
+        let cmds = both_images("/efi")[..1].to_vec();
+        assert_eq!(got, sd_plan(&[], &notes, cmds));
+        let id = "/etc/machine-id (mid)";
+        let got = bls(&[(KERNELS, &format!("[{others}]"))]);
+        let dirs = "/efi//, /efi/EFI/, /efi/z/";
+        assert_eq!(got, sd_plan(&[no_own("/efi/mid/", id, dirs)], &[], vec![]));
+        for none in ["[]", "null"] {
+            let got = bls(&[(KERNELS, none)]);
+            assert_eq!(
+                got,
+                sd_plan(&[no_own("/efi/mid/", id, "")], &[], vec![]),
+                "{none}"
+            );
+        }
+    }
+
+    /// Without its modules a kernel keeps its image; without an image there
+    /// is nothing to say of it.
+    #[test]
+    fn bls_kernels_not_remade() {
+        // autorewritten
+        let new = |key: &str| format!("{KERNELS}/0/{key}");
+        for modules in ["false", "null", r#""true""#] {
+            let notes = [
+                no_modules("6.2", "/efi/mid/6.2/initrd"),
+                remakes("/efi/mid/"),
+            ];
+            let want = sd_plan(&[], &notes, both_images("/efi")[1..].to_vec());
+            assert_eq!(
+                bls(&[(&new("modules_installed"), modules)]),
+                want,
+                "{modules}"
+            );
+        }
+        let want = sd_plan(
+            &[],
+            &[remakes("/efi/mid/")],
+            both_images("/efi")[1..].to_vec(),
+        );
+        assert_eq!(bls(&[(&new("initrd"), "null")]), want);
+        // None remade: nothing is said of dracut.
+        let gone = format!("{KERNELS}/1/modules_installed");
+        let got = bls(&[(&new("modules_installed"), "false"), (&gone, "false")]);
+        let notes = ["6.2", "6.1"].map(|k| no_modules(k, &format!("/efi/mid/{k}/initrd")));
+        assert_eq!(got, sd_plan(&[], &notes, vec![]));
+        // What the dump lacks: the version and the entry's file.
+        let bare = r#"[{"token": "mid", "initrd": "/i", "modules_installed": true}]"#;
+        let want = sd_plan(
+            &[],
+            &[remakes("/efi/mid/")],
+            vec![dracut(DRACUT_ONE_IMAGE, "", "/efi/i", "?")],
+        );
+        assert_eq!(bls(&[(KERNELS, bare)]), want);
+    }
+
+    /// Each initrd path that leaves the ESP is refused, whatever makes the
+    /// images, and then none is remade.
+    #[test]
+    fn bls_unplain_images() {
+        // autorewritten
+        let kernels = r#"[
+            {"entry": "a.conf", "version": "1", "token": "mid", "initrd": "/mid/../x", "modules_installed": true},
+            {"entry": "b.conf", "version": "2", "token": "mid", "initrd": "/mid/2/initrd", "modules_installed": false},
+            {"version": "3", "token": "mid", "initrd": "initrd"},
+            {"entry": "c.conf", "version": "4", "token": "mid", "initrd": "/mid/4/initrd", "modules_installed": true}
+        ]"#;
+        let problems = [("a.conf", "/mid/../x"), ("?", "initrd")].map(|(entry, initrd)| {
+            format!("Gentoo: systemd-boot's entry {entry} names initrd {initrd:?}, not a plain path on the ESP")
+        });
+        let notes = [no_modules("2", "/efi/mid/2/initrd")];
+        assert_eq!(
+            bls(&[(KERNELS, kernels)]),
+            sd_plan(&problems, &notes, vec![])
+        );
+        for generator in [r#""none""#, r#""ugrd""#, "null"] {
+            let got = bls(&[(KERNELS, kernels), (GENERATOR, generator)]);
+            assert_eq!(got, sd_plan(&problems, &[], vec![]), "{generator}");
+        }
+    }
+
+    /// Only dracut's images are remade; none is a generator too.
+    #[test]
+    fn bls_generators() {
+        // autorewritten
+        let bare = r#"[{"token": "mid", "version": "6.2", "modules_installed": true}]"#;
+        let with = |generator: &str, bare_kernel: bool| {
+            let mut changes = vec![(GENERATOR, generator)];
+            changes.extend(bare_kernel.then_some((KERNELS, bare)));
+            bls(&changes)
+        };
+        let problem = |text: &str| sd_plan(&[text], &[], vec![]);
+        let note = |text: &str| sd_plan(&[], &[text], vec![]);
+        assert_eq!(
+            with(r#""dracut""#, true),
+            problem(
+                "Gentoo: the initramfs generator is dracut, but no systemd-boot entry names an initramfs on the ESP to remake"
+            )
+        );
+        assert_eq!(
+            with(r#""none""#, true),
+            note(
+                "Gentoo: no initramfs generator (installkernel's initrd_generator=none): nothing is made, and the kernels boot from the ESP without one, as on the source"
+            )
+        );
+        assert_eq!(
+            with(r#""none""#, false),
+            note(
+                "Gentoo: installkernel's initrd_generator=none, but systemd-boot's entries still name an initramfs on the ESP: nothing is made, and the restored images stay as they were"
+            )
+        );
+        for bare_kernel in [false, true] {
+            assert_eq!(
+                with("null", bare_kernel),
+                problem(
+                    "Gentoo: the dump records no initramfs generator (no boot.initramfs.generator); dump the source again with this bko-holt"
+                )
+            );
+            assert_eq!(
+                with(r#""ugrd""#, bare_kernel),
+                problem(
+                    "Gentoo: with installkernel's bls layout, bko-holt load remakes only dracut's initramfs (or none), not ugrd's"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn bls_missing_from_the_dump() {
+        // autorewritten
+        let problem = "Gentoo: installkernel's layout=bls, but the dump found no systemd-boot entry naming a kernel under /TOKEN/KVER/ on the ESP (no boot.gentoo.bls): bko-holt load can't tell which images to remake; dump the source again with this bko-holt";
+        for change in [("boot/gentoo/bls", "null"), ("boot/gentoo", "{}")] {
+            assert_eq!(
+                bls(&[change]),
+                sd_plan(&[problem], &[], vec![]),
+                "{change:?}"
+            );
+        }
+        assert_eq!(
+            bls(&[("boot/gentoo/bls", "{}")]),
+            sd_plan(&[NO_ID], &[], vec![])
+        );
+    }
+
+    /// Both layouts are for systemd-boot on UEFI alone.
+    #[test]
+    fn sd_layouts_need_systemd_boot() {
+        // autorewritten
+        for (base, layout) in [(BLS, "bls"), (UKI, "uki")] {
+            for (change, loader) in [
+                ((LOADER, r#""grub""#), "grub"),
+                ((LOADER, "null"), "unknown"),
+                (("boot/loader/firmware", r#""bios""#), "systemd-boot"),
+            ] {
+                let got = plan(changed(base, &[change]));
+                let problem = format!(
+                    "Gentoo: installkernel's layout={layout} with boot loader {loader}: bko-holt load supports that layout only with systemd-boot on UEFI"
+                );
+                let initrd = (layout == "uki").then(|| initrd_refused(K));
+                let problems: Vec<String> = initrd.into_iter().chain([problem]).collect();
+                assert_eq!(got.problems, problems, "{change:?}");
+                assert_eq!(got.notes, [""; 0], "{change:?}");
+                let ours = [DRACUT_ONE_IMAGE, UKI_SIZES];
+                let made = |c: &Cmd| c.argv.iter().any(|a| ours.contains(&a.as_str()));
+                assert!(!got.cmds.iter().any(made), "{got:?}");
+            }
+        }
+    }
+
+    // ---- uki
+
+    /// Gentoo on systemd-boot with the uki layout and one distribution
+    /// kernel, whose generic UKI is on the ESP at /efi and whose initramfs
+    /// is in /lib/modules.
+    const UKI: &str = r#"{
+        "os": {"id": "gentoo"},
+        "boot": {
+            "loader": {"name": "systemd-boot", "firmware": "uefi"},
+            "initramfs": {
+                "generator": "none",
+                "installkernel": {"layout": "uki", "uki_generator": "none"},
+                "evidence": ["install.conf says x", "gentoo-kernel-bin-6.2 is built without USE=initramfs", 7],
+                "lib_modules_initrd": ["6.2-gentoo-dist"]
+            },
+            "gentoo": {"generic_uki": true},
+            "esps": [{"mounted_at": "/efi", "contents": {"files": [
+                {"path": "EFI/Linux/mid-6.2-gentoo-dist.efi", "size": 4096}
+            ]}}]
+        }
+    }"#;
+    const K: &str = "6.2-gentoo-dist";
+    const EVIDENCE: &str = "boot/initramfs/evidence";
+    const FILES: &str = "boot/esps/0/contents/files";
+    const GENERIC: &str = "/efi/EFI/Linux/mid-6.2-gentoo-dist.efi";
+    const TWO_KERNELS: &str = r#"["gentoo-kernel-bin-6.2 is built without USE=initramfs", "gentoo-kernel-6.1-r1 is built with USE=initramfs"]"#;
+
+    fn uki(changes: &[(&str, &str)]) -> Plan {
+        plan(changed(UKI, changes))
+    }
+
+    /// What the plan says of /lib/modules/`k`/initrd.
+    fn initrd_kept(k: &str) -> String {
+        format!(
+            "Gentoo: kernel {k}'s initramfs at /lib/modules/{k}/initrd is what Gentoo's kernel install puts there with a prebuilt generic UKI: it came back from the backup as it was, and nothing is remade"
+        )
+    }
+
+    fn initrd_refused(k: &str) -> String {
+        format!(
+            "Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, where bko-holt load doesn't make one"
+        )
+    }
+
+    fn initrd_unclear(k: &str, count: usize, kernels: &str) -> String {
+        format!(
+            "Gentoo: kernel {k} has its initramfs at /lib/modules/{k}/initrd, and {count} distribution kernels are installed ({kernels}): the dump doesn't say which of them has the prebuilt generic UKI, so bko-holt load can't tell whether that initramfs belongs to it; remove the older kernel on the source (emerge --depclean) and dump again, or dump again with a bko-holt whose dump tells them apart (this one's doesn't)"
+        )
+    }
+
+    fn generic_note(path: &str) -> String {
+        format!(
+            "Gentoo: the prebuilt generic UKI ({path}) came back with the ESP as it was; nothing is remade, and systemd-boot finds it in EFI/Linux"
+        )
+    }
+
+    /// The note on `what`, kept without knowing what made it.
+    fn unknown(what: &str) -> String {
+        format!(
+            "Gentoo: {what} came back with the ESP as they were, and nothing is remade; bko-holt can't tell what made them, and one made on the source machine may hold only that machine's drivers, so it may not boot on other hardware"
+        )
+    }
+
+    fn sizes(ukis: &[(&str, &str)]) -> Vec<Cmd> {
+        // autorewritten
+        let paths: Vec<String> = ukis
+            .iter()
+            .map(|(path, _)| format!("{TARGET}{path}"))
+            .collect();
+        let mut argv = vec!["sh", "-c", UKI_SIZES, "sh"];
+        for (path, (_, size)) in paths.iter().zip(ukis) {
+            argv.extend([path.as_str(), size]);
+        }
         vec![Cmd::new(&argv).why("the restored UKIs, each with the dump's size")]
+    }
+
+    #[test]
+    fn uki_generic_is_kept() {
+        // autorewritten
+        let want = sd_plan(
+            &[],
+            &[initrd_kept(K), generic_note(GENERIC)],
+            sizes(&[(GENERIC, "4096")]),
+        );
+        assert_eq!(uki(&[]), want);
+        for change in [
+            ("boot/initramfs/installkernel/uki_generator", "null"),
+            ("boot/initramfs/installkernel/uki_generator", r#""""#),
+            (
+                EVIDENCE,
+                r#"["gentoo-kernel-bin-6.2 is built with USE=initramfs"]"#,
+            ),
+        ] {
+            assert_eq!(uki(&[change]), want, "{change:?}");
+        }
+    }
+
+    /// Every EFI/Linux/*.efi of every mounted ESP is checked, in the dump's
+    /// order, and nothing else.
+    #[test]
+    fn uki_finds_those_of_every_esp() {
+        // autorewritten
+        let esps = r#"[
+            {"mounted_at": "/", "contents": {"files": [
+                {"path": "efi/LINUX/B.EFI", "size": 1},
+                {"path": "EFI/Linux/a.efi", "size": 0},
+                {"path": "EFI/Linux/sub/c.efi", "size": 2},
+                {"path": "EFI/Linux/a.efi.extra.d", "size": 2},
+                {"path": "EFI/Linux/nosize.efi"},
+                {"path": "EFI/Linux/negative.efi", "size": -1},
+                {"path": "/EFI/Linux/absolute.efi", "size": 2},
+                {"path": "EFI/BOOT/BOOTX64.EFI", "size": 2},
+                {"path": "x/EFI/Linux/deep.efi", "size": 2},
+                {"size": 2}
+            ]}},
+            {"mounted_at": null, "contents": {"files": [{"path": "EFI/Linux/unmounted.efi", "size": 3}]}},
+            {"contents": {"files": [{"path": "EFI/Linux/unmounted.efi", "size": 3}]}},
+            {"mounted_at": "/no/contents"},
+            {"mounted_at": "/boot/efi//", "contents": {"files": [{"path": "EFI/Linux/a.efi", "size": 18446744073709551615}]}}
+        ]"#;
+        let found = [
+            ("/efi/LINUX/B.EFI", "1"),
+            ("/EFI/Linux/a.efi", "0"),
+            ("/boot/efi/EFI/Linux/a.efi", "18446744073709551615"),
+        ];
+        let note = unknown(
+            "the UKIs in EFI/Linux (/efi/LINUX/B.EFI, /EFI/Linux/a.efi, /boot/efi/EFI/Linux/a.efi)",
+        );
+        let got = uki(&[("boot/esps", esps)]);
+        assert_eq!(got, sd_plan(&[initrd_refused(K)], &[note], sizes(&found)));
+    }
+
+    /// Why the uki layout is refused, the first reason alone; the initramfs
+    /// in /lib/modules is refused then too.
+    #[test]
+    fn uki_refusals() {
+        // autorewritten
+        let made = |generator: &str| {
+            format!(
+                "Gentoo: installkernel's uki layout with initrd_generator={generator}: a UKI made on the machine is host-only, and bko-holt load keeps only the dist-kernel's prebuilt generic-uki"
+            )
+        };
+        let not_generic = "Gentoo: installkernel's uki layout, but no distribution kernel is built with USE=generic-uki: bko-holt load keeps only the prebuilt generic UKI".to_string();
+        let no_uki =
+            "Gentoo: installkernel's uki layout, but the dump found no UKI in an ESP's EFI/Linux"
+                .to_string();
+        let unplain = |mount: &str| {
+            format!("Gentoo: the dump's ESP mount point {mount:?} isn't a plain path")
+        };
+        let generic = "boot/gentoo/generic_uki";
+        let mount = "boot/esps/0/mounted_at";
+        for (changes, problem) in [
+            (
+                &[(GENERATOR, r#""dracut""#), (generic, "false")][..],
+                made("dracut"),
+            ),
+            (&[(GENERATOR, "null")], made("")),
+            (
+                &[(generic, "false"), (mount, r#""efi""#)],
+                not_generic.clone(),
+            ),
+            (&[(generic, "null")], not_generic.clone()),
+            (&[(generic, r#""true""#)], not_generic),
+            (&[(mount, r#""efi/""#)], unplain("efi")),
+            (
+                &[(mount, r#""/efi/../x""#), (FILES, "[]")],
+                unplain("/efi/../x"),
+            ),
+            (&[(FILES, "[]")], no_uki.clone()),
+            (&[("boot/esps", "null")], no_uki),
+        ] {
+            let got = uki(changes);
+            assert_eq!(
+                got,
+                sd_plan(&[initrd_refused(K), problem], &[], vec![]),
+                "{changes:?}"
+            );
+        }
+    }
+
+    /// One UKI named for the one distribution kernel is the generic one;
+    /// what made any other, or a kernel of a bls layout, isn't known.
+    #[test]
+    fn uki_notes_on_what_is_kept() {
+        // autorewritten
+        let files = r#"[{"path": "EFI/Linux/mine.efi", "size": 1}, {"path": "EFI/Linux/mid-6.2-gentoo-dist.efi", "size": 4096}, {"path": "EFI/Linux/b.efi", "size": 2}]"#;
+        let (mine, b) = ("/efi/EFI/Linux/mine.efi", "/efi/EFI/Linux/b.efi");
+        let checks = sizes(&[(mine, "1"), (GENERIC, "4096"), (b, "2")]);
+        let others = unknown(&format!("the other UKIs in EFI/Linux ({mine}, {b})"));
+        let notes = [initrd_kept(K), generic_note(GENERIC), others];
+        assert_eq!(uki(&[(FILES, files)]), sd_plan(&[], &notes, checks.clone()));
+
+        // Two of that name: neither is said to be it.
+        let twice = files.replace("mine", "x-6.2-gentoo-dist");
+        let x = "/efi/EFI/Linux/x-6.2-gentoo-dist.efi";
+        let all = unknown(&format!("the UKIs in EFI/Linux ({x}, {GENERIC}, {b})"));
+        let checks_twice = sizes(&[(x, "1"), (GENERIC, "4096"), (b, "2")]);
+        assert_eq!(
+            uki(&[(FILES, &twice)]),
+            sd_plan(&[], &[initrd_kept(K), all], checks_twice)
+        );
+
+        // Two distribution kernels: whose the generic UKI is isn't known.
+        let all = unknown(&format!("the UKIs in EFI/Linux ({mine}, {GENERIC}, {b})"));
+        let unclear = initrd_unclear(K, 2, "gentoo-kernel-bin-6.2, gentoo-kernel-6.1-r1");
+        let got = uki(&[(FILES, files), (EVIDENCE, TWO_KERNELS)]);
+        assert_eq!(got, sd_plan(&[unclear], &[all], checks));
+
+        // Kernels of an earlier bls layout, on that layout's ESP.
+        for (esp, at) in [(r#""/boot/""#, "/boot"), ("null", "")] {
+            let kernels = format!(
+                r#"{{"esp": {esp}, "kernels": [{{"linux": "/mid/6.1/linux"}}, {{"entry": "e"}}, {{"linux": "/l"}}]}}"#
+            );
+            let left = unknown(&format!(
+                "the kernels systemd-boot's own entries name ({at}/mid/6.1/linux, {at}/l), with any initramfs of theirs,"
+            ));
+            let notes = [initrd_kept(K), generic_note(GENERIC), left];
+            let got = uki(&[("boot/gentoo/bls", &kernels)]);
+            assert_eq!(
+                got,
+                sd_plan(&[], &notes, sizes(&[(GENERIC, "4096")])),
+                "{esp}"
+            );
+        }
+    }
+
+    /// The generic UKI's kernel is one with an initramfs in /lib/modules, or
+    /// the running one, and of the installed package's version.
+    #[test]
+    fn uki_generic_by_the_kernels_named() {
+        // autorewritten
+        const INITRDS: &str = "boot/initramfs/lib_modules_initrd";
+        let running = |k: &str| format!(r#"{{"id": "gentoo", "kernel_release": "{k}"}}"#);
+        let is_generic = |os: &str, evidence: &str| {
+            let got = uki(&[(INITRDS, "[]"), ("os", os), (EVIDENCE, evidence)]);
+            assert_eq!(got.problems, [""; 0]);
+            assert_eq!(
+                got.cmds,
+                sd_plan(&[""; 0], &[], sizes(&[(GENERIC, "4096")])).cmds
+            );
+            let all = unknown(&format!("the UKIs in EFI/Linux ({GENERIC})"));
+            let generic = got.notes == [generic_note(GENERIC)];
+            assert!(generic || got.notes == [all], "{got:?}");
+            generic
+        };
+        // Any of the list in /lib/modules, not just the first.
+        let got = uki(&[(INITRDS, &format!(r#"[7, "6.1-mine", "{K}"]"#))]);
+        let notes = [initrd_kept(K), generic_note(GENERIC)];
+        let checks = sizes(&[(GENERIC, "4096")]);
+        let refused = ["", "6.1-mine"].map(initrd_refused);
+        assert_eq!(got, sd_plan(&refused, &notes, checks));
+
+        let one = r#"["gentoo-kernel-bin-6.2 is built without USE=initramfs"]"#;
+        assert!(is_generic(&running(K), one));
+        assert!(!is_generic(r#"{"id": "gentoo"}"#, one));
+        assert!(!is_generic(&running("6.2-gentoo-dist-other"), one));
+        assert!(!is_generic(&running(K), &one.replace("6.2", "6.1")));
+        assert!(!is_generic(&running(K), TWO_KERNELS));
+        assert!(!is_generic(&running(K), "[]"));
+        assert!(!is_generic(
+            &running(K),
+            &one.replace("=initramfs", "=initramfs!")
+        ));
+    }
+
+    /// /lib/modules/K/initrd is let through only for the one distribution
+    /// kernel with its UKI on the ESP; with several, for a kernel that is one
+    /// of them, the refusal says why.  In any other case it is refused as an
+    /// initramfs that load doesn't make.
+    #[test]
+    fn uki_initrd_in_lib_modules() {
+        // autorewritten
+        // What the plan says of K's.
+        let said = |changes: &[(&str, &str)]| {
+            let got = uki(changes);
+            let of_it = |text: &&String| text.contains("/lib/modules/");
+            let kept: Vec<&String> = got.notes.iter().filter(of_it).collect();
+            let refused: Vec<&String> = got.problems.iter().filter(of_it).collect();
+            assert_eq!(kept.len() + refused.len(), 1, "{got:?}");
+            if kept == [&initrd_kept(K)] {
+                "kept"
+            } else if refused == [&initrd_refused(K)] {
+                "refused"
+            } else {
+                let unclear = initrd_unclear(K, 2, "gentoo-kernel-bin-6.2, gentoo-kernel-6.1-r1");
+                assert_eq!(refused, [&unclear]);
+                "unclear"
+            }
+        };
+        let two = (EVIDENCE, TWO_KERNELS);
+        assert_eq!(said(&[]), "kept");
+        assert_eq!(said(&[two]), "unclear");
+        // One reason each, with one kernel or two.
+        for change in [
+            ("boot/initramfs/installkernel/layout", r#""bls""#),
+            ("boot/initramfs/installkernel/layout", "null"),
+            ("boot/initramfs/installkernel/uki_generator", r#""ukify""#),
+            (GENERATOR, r#""dracut""#),
+            ("boot/gentoo/generic_uki", "false"),
+            (LOADER, r#""grub""#),
+            ("boot/loader/firmware", r#""bios""#),
+            (
+                FILES,
+                r#"[{"path": "EFI/Linux/mid-6.1-gentoo-dist.efi", "size": 1}]"#,
+            ),
+            ("boot/esps/0/mounted_at", r#""efi""#),
+        ] {
+            assert_eq!(said(&[change]), "refused", "{change:?}");
+            assert_eq!(said(&[change, two]), "refused", "{change:?} of two");
+        }
+        // K isn't of a package's version, or no package is known.
+        for evidence in [
+            r#"["gentoo-kernel-6.1 is built with USE=initramfs"]"#,
+            r#"["gentoo-kernel-6.1 is built with USE=initramfs", "gentoo-kernel-bin-6.0 is built with USE=initramfs"]"#,
+            "[]",
+            "null",
+        ] {
+            assert_eq!(said(&[(EVIDENCE, evidence)]), "refused", "{evidence}");
+        }
     }
 }

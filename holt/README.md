@@ -1451,6 +1451,7 @@ filesystem).  The root-only ones, for a throwaway guest (`--ignored
 | `ovlorigin::tests::open_tree_sees_beneath` | the same |
 | `ovlorigin::tests::restored_btrfs_end_to_end` | btrfs-progs, e2fsprogs; btrfs, overlay; 384 MiB in `$TMPDIR` |
 | `scenarios::zimaos::zimaos_check_past_the_disks_cache` | blockdev |
+| `source::view::tests::mounted::layers_are_one_read_only_directory` | unshare; overlay |
 
 `BKO_HOLT_TEST_TMP` moves the tests' scratch files (default `$TMPDIR`);
 `SOURCE_DATE_EPOCH` fixes the report's timestamp.

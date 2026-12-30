@@ -116,16 +116,22 @@ mod linux {
         eprintln!("proof: {s}");
     }
 
+    /// What a run leaves for `result.json`; one that fails, what it had by
+    /// then.
     #[derive(Default)]
     struct Outcome {
         snapshot: Option<String>,
         entries: Vec<Value>,
         said: Vec<String>,
+        /// The directories that are a tmpfs in the tree, for the mount points
+        /// they lack.
         staged: Vec<String>,
+        /// The snapshot is saved, less what rustic-bko couldn't read.
         partial: bool,
     }
 
     pub(super) fn main() -> i32 {
+        // autorewritten
         let a = match args(std::env::args().skip(1)) {
             Ok(a) => a,
             Err(e) => {
@@ -135,46 +141,42 @@ mod linux {
         };
         if bko_holt::sys::euid() != 0 {
             eprintln!("bko-backup-proof: run it as root");
-            return 2;
+            return i32::from(Exit::Usage.code());
         }
         let mut r = Outcome::default();
-        let end = run(&a, &mut r);
-        let (exit, code, text) = match &end {
-            Ok(()) if r.partial => (Exit::Partial.code(), "partial", String::new()),
-            Ok(()) => (0, "ok", String::new()),
-            Err(s) => (s.exit.code(), s.code, s.text.clone()),
+        let (exit, code, text) = match run(&a, &mut r) {
+            Ok(()) if r.partial => (Exit::Partial, "partial", String::new()),
+            Ok(()) => (Exit::Checked, "ok", String::new()),
+            Err(stop) => (stop.exit, stop.code, stop.text),
         };
-        if !text.is_empty() {
-            for l in text.lines() {
-                eprintln!("bko-backup-proof: {code}: {l}");
-            }
+        for line in text.lines() {
+            eprintln!("bko-backup-proof: {code}: {line}");
         }
         if let Some(out) = &a.out {
-            let doc = Obj::new()
-                .set("exit", Value::Int(i64::from(exit)))
-                .set("code", code)
-                .set("text", text.as_str())
-                .set(
-                    "snapshot",
-                    r.snapshot.clone().map_or(Value::Null, Value::Str),
-                )
-                .set("entries", Value::Arr(r.entries.clone()))
-                .set(
-                    "said",
-                    Value::Arr(r.said.iter().map(|s| Value::Str(s.clone())).collect()),
-                )
-                .set(
-                    "staged",
-                    Value::Arr(r.staged.iter().map(|s| Value::Str(s.clone())).collect()),
-                )
-                .build();
-            if let Err(e) = std::fs::write(out.join("result.json"), doc.pretty()) {
+            let result = document(exit.code(), code, &text, &r).pretty();
+            if let Err(e) = std::fs::write(out.join("result.json"), result) {
                 eprintln!("bko-backup-proof: {}: {e}", out.display());
             }
         }
-        i32::from(exit)
+        i32::from(exit.code())
     }
 
+    /// `result.json`.
+    fn document(exit: u8, code: &str, text: &str, r: &Outcome) -> Value {
+        // autorewritten
+        Obj::new()
+            .set("exit", exit)
+            .set("code", code)
+            .set("text", text)
+            .set("snapshot", r.snapshot.clone())
+            .set("entries", r.entries.clone())
+            .set("said", r.said.clone())
+            .set("staged", r.staged.clone())
+            .build()
+    }
+
+    /// A failure (exit 1) of the proof's own, or of a library function that
+    /// gives no `Stop`.
     fn failed(e: impl Into<String>) -> Stop {
         Stop::new(Exit::Failed, "proof", e)
     }

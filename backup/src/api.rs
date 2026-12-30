@@ -133,40 +133,266 @@ pub fn write_stderr(text: &str) {
 mod tests {
     use super::*;
     use crate::exit::Exit;
+    use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+    use std::process::{Command, Stdio};
 
-    #[test]
-    fn api() {
-        let t = api_doc();
-        assert!(t.ends_with('\n') && t.matches('\n').count() == 1, "{t}");
-        let v = bko_holt::json::parse(&t).unwrap();
-        assert_eq!(v.get_str("format"), Some("bko-backup-api"));
-        assert_eq!(v.get_u64("schema"), Some(1));
-        assert_eq!(v.get_str("version"), Some(VERSION));
-        assert_eq!(v.arr_at(&["documents", "error"]).len(), 1);
-        assert!(
-            v.get_arr("built")
-                .unwrap()
-                .contains(&Value::from("version"))
-        );
-        assert_eq!(v.str_at(&["platform", "os"]), Some(std::env::consts::OS));
+    /// The line of a document made at GENERATED, MEMBERS after its header.
+    fn document(format: &str, generated: &str, members: &str) -> String {
+        format!(
+            r#"{{"format":"{format}","schema":1,"version":"{}","generated":"{generated}",{members}}}"#,
+            env!("CARGO_PKG_VERSION")
+        ) + "\n"
+    }
+
+    /// DOC is the line of a FORMAT document with MEMBERS, whenever made
+    /// (`document_from_child` has the time).
+    fn assert_document(doc: &str, format: &str, members: &str) {
+        let v = bko_holt::json::parse(doc).unwrap();
+        let generated = v.get_str("generated").unwrap();
+        assert_eq!(doc, document(format, generated, members));
     }
 
     #[test]
-    fn error() {
-        let s = Stop::new(Exit::Deferred, "busy", "another run holds the lock\n");
-        let v = bko_holt::json::parse(&error_doc(&s)).unwrap();
-        assert_eq!(v.get_str("format"), Some("bko-backup-error"));
-        assert_eq!(v.get_u64("exit"), Some(4));
-        assert_eq!(v.get_str("code"), Some("busy"));
-        assert_eq!(v.get_str("text"), Some("another run holds the lock"));
+    fn api() {
+        // autorewritten
+        let platform = format!(
+            r#""platform":{{"os":"{}","arch":"{}"}}"#,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let members = [
+            r#""documents":{"error":[1],"run":[1],"status":[1]}"#,
+            r#""built":["version","help","setup","run","status","check","stick","prune","verify-release","install"]"#,
+            &platform,
+        ];
+        assert_document(&api_doc(), "bko-backup-api", &members.join(","));
+    }
+
+    #[test]
+    fn errors() {
+        // autorewritten
+        let is = |exit, text: &str, status: u8, given: &str| {
+            let doc = error_doc(&Stop::new(exit, "busy", text));
+            let members = format!(r#""exit":{status},"code":"busy","text":"{given}""#);
+            assert_document(&doc, "bko-backup-error", &members);
+        };
+        for (exit, status) in Exit::ALL.into_iter().zip(0..) {
+            is(exit, "held", status, "held");
+        }
+        // Only the line ends after the text go.
+        for (text, given) in [
+            ("", ""),
+            ("held\n", "held"),
+            ("\n two\nlines \n\n", r"\n two\nlines "),
+            ("held\r\n", r"held\r"),
+            (r#"no "a\b""#, r#"no \"a\\b\""#),
+            ("password=hunter2\n", "password=<password>"),
+        ] {
+            is(Exit::Deferred, text, 4, given);
+        }
+    }
+
+    #[test]
+    fn lines() {
+        // autorewritten
+        let digits = ["01234"; 8].join("-");
+        let letters = ["cbdefghi"; 8].join("-");
+        for (text, carried) in [
+            ("two\nlines\n", r"two\nlines\n"),
+            (&format!("key {digits}."), "key <recovery-key>."),
+            (&format!("key {letters}."), "key <recovery-key>."),
+            ("http://me:hunter2@nas/", "http://me:REDACTED@nas/"),
+            ("passphrase=hunter2", "passphrase=<password>"),
+        ] {
+            let v = Obj::new().set("b", text).set("a", 1_u64).build();
+            assert_eq!(line(&v), format!("{{\"b\":\"{carried}\",\"a\":1}}\n"));
+        }
+    }
+
+    #[test]
+    fn json_flags() {
+        // autorewritten
+        for (flag, is) in [
+            ("--json", true),
+            ("--json=", true),
+            ("--json=7", true),
+            ("--json=x", true),
+            ("--jsonx", false),
+            ("--json1", false),
+            ("--json ", false),
+            ("--JSON", false),
+            ("-json=1", false),
+            ("x--json", false),
+            ("x--json=1", false),
+            ("", false),
+        ] {
+            assert_eq!(is_json_flag(flag), is, "{flag:?}");
+        }
     }
 
     #[test]
     fn schemas() {
-        assert!(check_schema("--json").is_ok());
-        assert!(check_schema("--json=1").is_ok());
-        assert!(check_schema("--json=2").is_err());
-        assert!(check_schema("--json=").is_err());
-        assert!(is_json_flag("--json=7") && !is_json_flag("--jsonx"));
+        // autorewritten
+        // N as u64's `parse` takes it: a plus sign and zeros before it too.
+        // What doesn't start with `--json=` asks for no schema.
+        for flag in ["--json", "--json=1", "--json=01", "--json=+1", "x--json=2"] {
+            assert_eq!(check_schema(flag), Ok(()), "{flag}");
+        }
+        let past_u64 = (u128::from(u64::MAX) + 2).to_string(); // 1, if it wrapped
+        for n in [
+            "", "0", "2", "11", "-1", " 1", "1 ", "1.0", "1=1", "=1", "one", &past_u64,
+        ] {
+            let flag = format!("--json={n}");
+            let why = format!("{flag}: this bko-backup writes schema 1 of its JSON documents only");
+            assert_eq!(check_schema(&flag), Err(why));
+        }
+    }
+
+    /// Takes STEP bytes at a time and ROOM in all, and keeps what it was
+    /// asked: the text of each write, and `FLUSH`.
+    struct Slow {
+        step: usize,
+        room: usize,
+        flushes: bool,
+        asked: Vec<String>,
+    }
+
+    const FLUSH: &str = "(flush)";
+
+    impl Write for Slow {
+        fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+            self.asked.push(String::from_utf8(text.to_vec()).unwrap());
+            let taken = text.len().min(self.step).min(self.room);
+            self.room -= taken;
+            if taken == 0 {
+                return Err(ErrorKind::StorageFull.into());
+            }
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.asked.push(FLUSH.into());
+            if self.flushes {
+                Ok(())
+            } else {
+                Err(ErrorKind::BrokenPipe.into())
+            }
+        }
+    }
+
+    #[test]
+    fn whole_or_an_error() {
+        // autorewritten
+        let (full, gone) = (Err(ErrorKind::StorageFull), Err(ErrorKind::BrokenPipe));
+        for (text, step, room, flushes, asked, want) in [
+            ("", 9, 9, true, &[FLUSH][..], Ok(())),
+            ("a\nbc", 9, 9, true, &["a\nbc", FLUSH], Ok(())),
+            ("a\nbc", 2, 9, true, &["a\nbc", "bc", FLUSH], Ok(())),
+            ("a\nbc", 9, 9, false, &["a\nbc", FLUSH], gone),
+            // Full before the end: no flush.
+            ("a\nbc", 9, 3, true, &["a\nbc", "c"], full),
+        ] {
+            let mut out = Slow {
+                step,
+                room,
+                flushes,
+                asked: Vec::new(),
+            };
+            let done = write_whole(&mut out, text).map_err(|e| e.kind());
+            assert_eq!(done, want, "{asked:?}");
+            assert_eq!(out.asked, asked);
+        }
+    }
+
+    /// Set in the process of `child`.
+    const CHILD: &str = "BKO_BACKUP_TEST_API_CHILD";
+    /// `child` writes this twice: on standard output, before all else it
+    /// writes; on standard error, when its reader may go.
+    const MARK: &str = "\u{2}";
+    /// `child`'s exit status when it got to its end.
+    const ENDED: i32 = 7;
+
+    /// More than standard output's buffer takes, no line end after it.
+    fn long() -> String {
+        "a line\n".to_string() + &"and more ".repeat(1000)
+    }
+
+    /// Writes on the process's own streams, before and after the end of its
+    /// standard input.
+    #[test]
+    #[ignore = "a helper: the process of child_process"]
+    fn child() {
+        // autorewritten
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        // The marks and "held" don't go through the functions under test.
+        let mut out = io::stdout();
+        write!(out, "{MARK}").unwrap();
+        out.flush().unwrap();
+        write!(out, "held, ").unwrap();
+        write_stdout("");
+        write_stderr("told\n");
+        write_stdout(&long());
+        write_stderr("told more\n");
+        write_stdout(&error_doc(&Stop::new(Exit::Damaged, "damaged", "a pack")));
+        write!(io::stderr(), "{MARK}").unwrap();
+        io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        write_stdout("last\n");
+        write_stderr("last\n");
+        std::process::exit(ENDED);
+    }
+
+    /// This test program again, for `child` alone, on the second day of 1970.
+    fn child_process() -> Command {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", &format!("{module}::child"), "--ignored"])
+            .args(["--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .env("SOURCE_DATE_EPOCH", "86400");
+        c
+    }
+
+    /// The document `child` writes.
+    fn document_from_child() -> String {
+        let members = r#""exit":6,"code":"damaged","text":"a pack""#;
+        document("bko-backup-error", "1970-01-02T00:00:00Z", members)
+    }
+
+    #[test]
+    fn each_stream_gets_its_own() {
+        // autorewritten
+        let done = child_process().output().unwrap();
+        let out = String::from_utf8(done.stdout).unwrap();
+        // The test runner's own lines come before the mark.
+        let (_, out) = out.split_once(MARK).unwrap();
+        let (long, document) = (long(), document_from_child());
+        assert_eq!(out, format!("held, {long}{document}last\n"));
+        let err = String::from_utf8(done.stderr).unwrap();
+        assert_eq!(err, format!("told\ntold more\n{MARK}last\n"));
+        assert_eq!(done.status.code(), Some(ENDED));
+    }
+
+    /// With one pipe for both streams: each text is in it before the next is
+    /// written, and when its reader is gone nothing panics.
+    #[test]
+    fn at_once_and_without_a_reader() {
+        // autorewritten
+        let (reader, writer) = io::pipe().unwrap();
+        let mut child = child_process()
+            .stdin(Stdio::piped())
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer)
+            .spawn()
+            .unwrap();
+        let mut parts = BufReader::new(reader).split(MARK.as_bytes()[0]).skip(1);
+        let read = String::from_utf8(parts.next().unwrap().unwrap()).unwrap();
+        let (long, document) = (long(), document_from_child());
+        assert_eq!(read, format!("held, told\n{long}told more\n{document}"));
+
+        drop(parts);
+        // `wait` ends the child's standard input first.
+        assert_eq!(child.wait().unwrap().code(), Some(ENDED));
     }
 }

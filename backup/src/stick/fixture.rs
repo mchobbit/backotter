@@ -179,53 +179,60 @@ pub struct Fixture {
     pub after_unmount: Option<AtConfirm>,
 }
 
+/// The name of DISK's partition N: `sdc3`, but `loop7p3` after a digit.
 fn part_name(disk: &str, n: u32) -> String {
-    if disk.ends_with(|c: char| c.is_ascii_digit()) {
-        format!("{disk}p{n}")
+    let after_digit = disk.ends_with(|c: char| c.is_ascii_digit());
+    let p = if after_digit { "p" } else { "" };
+    format!("{disk}{p}{n}")
+}
+
+/// What is in the folder P, for an image: in the order of the names, so that
+/// the same files always give the same image.
+fn nodes(p: &Path) -> Vec<Node> {
+    // autorewritten
+    let mut entries: Vec<_> = std::fs::read_dir(p).unwrap().flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    let node = |e: &std::fs::DirEntry| {
+        let (path, name) = (e.path(), e.file_name());
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            dir(&name, nodes(&path))
+        } else {
+            file(&name, std::fs::read(path).unwrap())
+        }
+    };
+    entries.iter().map(node).collect()
+}
+
+/// NAME in the folder AT, itself a path from the partition's root ("").
+fn path_in(at: &str, name: &str) -> String {
+    if at.is_empty() {
+        name.to_string()
     } else {
-        format!("{disk}{n}")
+        format!("{at}/{name}")
     }
 }
 
-fn nodes(p: &Path) -> Vec<Node> {
-    let mut v: Vec<_> = std::fs::read_dir(p).unwrap().flatten().collect();
-    v.sort_by_key(std::fs::DirEntry::file_name);
-    v.into_iter()
-        .map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if e.path().is_dir() {
-                dir(&name, nodes(&e.path()))
-            } else {
-                file(&name, std::fs::read(e.path()).unwrap())
-            }
-        })
-        .collect()
-}
-
+/// Adds to OUT the files in VOL's folder AT (None: the root) and below:
+/// path, bytes.  PATH is AT's own path.
 fn walk(vol: &Volume<'_>, at: Option<&Entry>, path: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+    // autorewritten
     for e in vol.read_dir(at).unwrap() {
-        let p = if path.is_empty() {
-            e.name.clone()
-        } else {
-            format!("{path}/{}", e.name)
-        };
+        let path = path_in(path, &e.name);
         if e.dir {
-            walk(vol, Some(&e), &p, out);
+            walk(vol, Some(&e), &path, out);
         } else {
-            out.insert(p, vol.read_file(&e, 1 << 30).unwrap());
+            // Any size: the whole partition is far smaller.
+            out.insert(path, vol.read_file(&e, 1 << 30).unwrap());
         }
     }
 }
 
-/// The files under P: path from it, bytes.
+/// Adds to OUT the files in the folder P and below: path, bytes.  AT is P's
+/// own path on the partition.
 fn folder_files(p: &Path, at: &str, out: &mut BTreeMap<String, Vec<u8>>) {
     for e in std::fs::read_dir(p).unwrap().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let path = if at.is_empty() {
-            name
-        } else {
-            format!("{at}/{name}")
-        };
+        let path = path_in(at, &e.file_name().to_string_lossy());
         if e.path().is_dir() {
             folder_files(&e.path(), &path, out);
         } else {
@@ -234,15 +241,55 @@ fn folder_files(p: &Path, at: &str, out: &mut BTreeMap<String, Vec<u8>>) {
     }
 }
 
+/// Puts the system's own disk in TREE, its partition 1 mounted at `/`, and
+/// an empty table of swaps.
+fn add_system_disk(tree: &Tree) {
+    // autorewritten
+    let base = "/sys/block/nvme0n1";
+    let p1 = format!("{base}/nvme0n1p1");
+    tree.disk("nvme0n1", "259:0", &[0u8; 4096], 512)
+        .file(&format!("{base}/device/model"), "Samsung SSD 990 PRO 1TB\n")
+        .file(&format!("{p1}/dev"), "259:1\n")
+        .file(&format!("{p1}/partition"), "1\n")
+        .file(&format!("{p1}/size"), "4\n")
+        .dir(&format!("{p1}/holders"))
+        .file("/dev/nvme0n1p1", [0u8; 2048])
+        .file(
+            "/proc/self/mountinfo",
+            "22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
+        )
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+}
+
+/// The files of a config partition with no machine's folder, its
+/// `stick.json`'s `stick_id` ID (null when None).
+fn new_config_files(id: Option<&str>) -> TempDir {
+    // autorewritten
+    let files = TempDir::new("bko-backup-stick-config");
+    let stick_id = id.map_or_else(|| "null".to_string(), |id| format!("\"{id}\""));
+    let stick_json = bko_holt::stick::sample::stick_json()
+        .replace("\"9d8c7b6a-0000-4000-8000-000000000001\"", &stick_id);
+    let settings = bko_holt::stick::sample::SETTINGS_SHIPPED;
+
+    let own = files.path().join("backotter");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("stick.json"), stick_json).unwrap();
+    std::fs::write(own.join("settings.json"), settings).unwrap();
+    std::fs::write(files.path().join("README.txt"), "BackOtter\n").unwrap();
+    std::fs::create_dir(own.join("machines")).unwrap();
+    files
+}
+
 impl Fixture {
     /// A machine with one stick, DISK, attached as KIND, its `stick.json`'s
     /// `stick_id` null (never written).
     pub fn with_stick(disk: &str, kind: StickKind) -> Self {
+        // autorewritten
         let tree = Tree::new("bko-backup-stick");
-        let sys = Sys::sysroot(tree.root(), true);
+        add_system_disk(&tree);
         let mut fx = Fixture {
+            sys: Sys::sysroot(tree.root(), true),
             tree,
-            sys,
             markers: BTreeMap::new(),
             read: Vec::new(),
             parts: BTreeMap::new(),
@@ -264,125 +311,88 @@ impl Fixture {
             unmount_fails: false,
             after_unmount: None,
         };
-        fx.tree
-            .disk("nvme0n1", "259:0", &[0u8; 4096], 512)
-            .dir("/sys/block/nvme0n1/device")
-            .file(
-                "/sys/block/nvme0n1/device/model",
-                "Samsung SSD 990 PRO 1TB\n",
-            )
-            .file("/sys/block/nvme0n1/nvme0n1p1/dev", "259:1\n")
-            .file("/sys/block/nvme0n1/nvme0n1p1/partition", "1\n")
-            .file("/sys/block/nvme0n1/nvme0n1p1/size", "4\n")
-            .dir("/sys/block/nvme0n1/nvme0n1p1/holders")
-            .file("/dev/nvme0n1p1", [0u8; 2048])
-            .file(
-                "/proc/self/mountinfo",
-                "22 1 259:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n",
-            )
-            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
         fx.add_stick(disk, kind, None);
         fx
     }
 
-    /// Another stick, DISK, attached as KIND, with `stick_id` ID.
+    /// Another stick, DISK, attached as KIND, with `stick_id` ID (null when
+    /// None).  The first stick's serial is AA0001, every later one's BB0001;
+    /// a loop device has none.
     pub fn add_stick(&mut self, disk: &str, kind: StickKind, id: Option<&str>) {
-        let (major, minor) = if kind == StickKind::Loop {
-            (7, self.next_devno)
-        } else {
-            (8, self.next_devno)
-        };
+        // autorewritten
+        let major = if kind == StickKind::Loop { 7 } else { 8 };
+        let minor = self.next_devno;
+        // Room for its partitions' numbers, as sd disks have it.
         self.next_devno += 16;
         let base = format!("/sys/block/{disk}");
+        let tree = &self.tree;
+
         if kind == StickKind::Usb {
-            let real = format!(
-                "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-{minor}/2-{minor}:1.0/host6/target6:0:0/6:0:0:0/block/{disk}"
+            // As in a real sysfs, a link to the disk's place below its bus:
+            // find.rs sees by it that the disk is on USB.
+            let place = format!(
+                "devices/pci0000:00/0000:00:14.0/usb2/2-{minor}/2-{minor}:1.0/\
+                 host6/target6:0:0/6:0:0:0/block/{disk}"
             );
-            self.tree.dir(&real).symlink(
-                &base,
-                &format!(
-                    "../devices/pci0000:00/0000:00:14.0/usb2/2-{minor}/2-{minor}:1.0/host6/target6:0:0/6:0:0:0/block/{disk}"
-                ),
-            );
+            tree.dir(&format!("/sys/{place}"))
+                .symlink(&base, &format!("../{place}"));
         }
-        let total = 64 + 2048 + SECTORS + 2048;
-        self.tree
-            .file(&format!("{base}/dev"), format!("{major}:{minor}\n"))
-            .file(&format!("{base}/size"), format!("{total}\n"))
-            .file(
-                &format!("{base}/removable"),
-                if kind == StickKind::Removable {
-                    "1\n"
-                } else {
-                    "0\n"
-                },
-            )
+        let sectors = 64 + 2048 + SECTORS + 2048;
+        let removable = u8::from(kind == StickKind::Removable);
+        tree.file(&format!("{base}/dev"), format!("{major}:{minor}\n"))
+            .file(&format!("{base}/size"), format!("{sectors}\n"))
+            .file(&format!("{base}/removable"), format!("{removable}\n"))
             .dir(&format!("{base}/holders"))
             .file(&format!("/dev/{disk}"), "");
         if kind != StickKind::Loop {
-            let serial = if self.next_devno == 48 {
+            let serial = if self.parts.is_empty() {
                 "AA0001"
             } else {
                 "BB0001"
             };
-            self.tree
-                .dir(&format!("{base}/device"))
-                .file(&format!("{base}/device/model"), "Cruzer Blade    \n")
+            tree.file(&format!("{base}/device/model"), "Cruzer Blade    \n")
                 .file(
                     &format!("/run/udev/data/b{major}:{minor}"),
                     format!("E:ID_SERIAL_SHORT={serial}\n"),
                 );
         }
-        for (n, sectors) in [(1u32, 2048u64), (2, 1024), (3, SECTORS)] {
-            let p = part_name(disk, n);
+
+        // Puts partition N in sysfs, and gives its device number.
+        let partition = |n: u32, sectors: u64| {
+            let at = format!("{base}/{}", part_name(disk, n));
             let devno = format!("{major}:{}", minor + n);
-            self.tree
-                .file(&format!("{base}/{p}/dev"), format!("{devno}\n"))
-                .file(&format!("{base}/{p}/partition"), format!("{n}\n"))
-                .file(&format!("{base}/{p}/size"), format!("{sectors}\n"))
-                .dir(&format!("{base}/{p}/holders"));
-            if n == 1 {
-                let mut iso = vec![0u8; 34816];
-                if kind == StickKind::Usb {
-                    self.tree.file(
-                        &format!("/run/udev/data/b{devno}"),
-                        "E:ID_FS_TYPE=iso9660\n",
-                    );
-                } else {
-                    iso[32769..32774].copy_from_slice(b"CD001");
-                }
-                self.tree.file(&format!("/dev/{p}"), &iso);
-                self.markers.insert(format!("/dev/{p}"), Some(marker()));
-            }
+            tree.file(&format!("{at}/dev"), format!("{devno}\n"))
+                .file(&format!("{at}/partition"), format!("{n}\n"))
+                .file(&format!("{at}/size"), format!("{sectors}\n"))
+                .dir(&format!("{at}/holders"));
+            devno
+        };
+        let devno = partition(1, 2048);
+        // An ISO 9660 to udev, or by its volume descriptor (sector 16, of
+        // 2048 bytes): never both, so that each way is tried alone.
+        let mut iso = vec![0u8; 17 * 2048];
+        if kind == StickKind::Usb {
+            tree.file(
+                &format!("/run/udev/data/b{devno}"),
+                "E:ID_FS_TYPE=iso9660\n",
+            );
+        } else {
+            iso[16 * 2048 + 1..][..5].copy_from_slice(b"CD001");
         }
-        let files = TempDir::new("bko-backup-stick-config");
-        let sj = bko_holt::stick::sample::stick_json().replace(
-            "\"9d8c7b6a-0000-4000-8000-000000000001\"",
-            &id.map_or_else(|| "null".to_string(), |i| format!("\"{i}\"")),
-        );
-        for (p, b) in [
-            ("backotter/stick.json", sj.as_str()),
-            (
-                "backotter/settings.json",
-                bko_holt::stick::sample::SETTINGS_SHIPPED,
-            ),
-            ("README.txt", "BackOtter\n"),
-        ] {
-            let p = files.path().join(p);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, b).unwrap();
-        }
-        std::fs::create_dir_all(files.path().join("backotter/machines")).unwrap();
-        let dev = format!("/dev/{}", part_name(disk, 3));
-        self.parts.insert(
-            dev.clone(),
-            Part {
-                files,
-                serial: SERIAL,
-                label: LABEL.into(),
-                broken: false,
-            },
-        );
+        let p1 = format!("/dev/{}", part_name(disk, 1));
+        tree.file(&p1, iso);
+        self.markers.insert(p1, Some(marker()));
+        partition(2, 1024);
+        partition(3, SECTORS);
+
+        let config = Part {
+            files: new_config_files(id),
+            serial: SERIAL,
+            label: LABEL.into(),
+            broken: false,
+        };
+        let dev = Self::config_dev(disk);
+        self.parts.insert(dev.clone(), config);
         self.pack(&dev);
     }
 

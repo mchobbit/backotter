@@ -1,34 +1,36 @@
-//! BIOS boot code a Linux restore doesn't write back, said as WARNING
-//! notes in the plan (audit B5, option 3): nothing is refused, and no stage
-//! writes anything else because of them; and a hybrid MBR's entries, which
-//! the partition stage writes back (`hybrid_mbr`, audit fit-1, cmds-4).
+//! BIOS boot code that a restore of a Linux system doesn't write back, told
+//! of in WARNING notes in the plan (audit B5, option 3).  They are only
+//! notes: nothing is refused for them, and no stage writes anything else
+//! because of them.  Also here: a hybrid MBR's entries, which the partition
+//! stage does write back (`hybrid_mbr`, audit fit-1, cmds-4).
 //!
-//! The partition stage writes a new table with sfdisk and puts back the
-//! protective MBR's entries (a hybrid MBR's too), active byte and disk
-//! signature, but not its boot code; BIOS boot code comes back only where
-//! a boot-stage arm installs it (GRUB for BIOS).  Each shape below is found
-//! from the dump alone:
+//! The partition stage writes a new table with sfdisk.  Then it puts back
+//! the protective MBR's entries (a hybrid MBR's too), its active byte and
+//! its disk signature, but not its boot code.  BIOS boot code comes back
+//! only where an arm of the boot stage installs it (GRUB for BIOS).  Each
+//! case below is found from the dump alone:
 //!
-//! - a UEFI source whose disk boots by BIOS too: GRUB's core in a BIOS boot
-//!   partition, where the boot stage writes no BIOS GRUB to that disk
+//! - a UEFI source whose disk boots by BIOS too: GRUB's core is in a BIOS
+//!   boot partition, and the boot stage writes no BIOS GRUB to that disk
 //!   (`bios_core_note`, audit cmds2-3);
 //! - a BIOS source whose MBR holds generic boot code (syslinux's mbr.bin,
-//!   install-mbr, a Windows MBR) that starts GRUB installed to a partition:
-//!   Linux dumps don't record the MBR's 440 bytes (`partition_grub_note`,
-//!   audit r2fields-8);
-//! - a hybrid MBR's entries the partition stage can't write back: a
-//!   logical or extended one (`hybrid_mbr`, audit fit-1 and cmds-4, which
-//!   writes the others);
+//!   install-mbr, a Windows MBR), which starts a GRUB installed to a
+//!   partition: Linux dumps don't record the MBR's 440 bytes of code
+//!   (`partition_grub_note`, audit r2fields-8);
+//! - a hybrid MBR's entries that the partition stage can't write back, such
+//!   as a logical or extended one (`hybrid_mbr`, audit fit-1 and cmds-4,
+//!   which writes the others);
 //! - a Puppy booted by BIOS (load/puppy.rs, `puppy_bios_note`, audit niche-2).
 //!
-//! dump warns of those hybrid MBR entries, the partition's GRUB and the
-//! BIOS-booted Puppy too (report.rs, `warn_boot_code`).
+//! dump itself warns of the partition's GRUB, a hybrid MBR's logical and
+//! extended entries and the BIOS-booted Puppy too (report.rs,
+//! `warn_boot_code`).
 
 use super::commands::{Builder, Cmd};
 use crate::json::Value;
 
 /// The GPT type of a BIOS boot partition (GRUB's core goes there).
-pub(crate) const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
+pub(crate) const BIOS_BOOT: &str = crate::parttable::BIOS_BOOT;
 
 /// The dump's `boot_code.kind` of an MBR, in words.
 pub(crate) fn mbr_code_words(kind: &str) -> String {
@@ -36,31 +38,28 @@ pub(crate) fn mbr_code_words(kind: &str) -> String {
         "unknown" => "unrecognised boot code".into(),
         "windows" => "a Windows MBR's boot code".into(),
         "syslinux" => "generic boot code (syslinux's MBR or the like)".into(),
-        "isohybrid" => "isohybrid boot code".into(),
-        k => format!("{k} boot code"),
+        // "isohybrid", say.
+        other => format!("{other} boot code"),
     }
 }
 
-/// Whether TEXT names DEV (`/dev/vda`) as a whole: not as the start of a
-/// longer name (`/dev/vda1`, `/dev/nvme0n1p2`).
+/// Whether TEXT names the disk DEV (`/dev/vda`) itself, not only something
+/// whose longer name starts the same (`/dev/vda1`, `/dev/nvme0n1p2`).
 fn names_dev(text: &str, dev: &str) -> bool {
-    text.match_indices(dev).any(|(i, _)| {
-        !text[i + dev.len()..]
-            .chars()
-            .next()
-            .is_some_and(char::is_alphanumeric)
-    })
+    text.match_indices(dev)
+        .any(|(at, _)| !text[at + dev.len()..].starts_with(char::is_alphanumeric))
 }
 
-/// Whether one of CMDS writes BIOS boot code to DEV: GRUB's i386-pc target
-/// (`grub-install --target=i386-pc DEV`, or `grub-bios-setup` of the
-/// restored `i386-pc` images) with DEV named.
+/// Whether one of CMDS writes BIOS boot code to the disk DEV: its arguments
+/// or its stdin name DEV, and GRUB's i386-pc target (`grub-install
+/// --target=i386-pc DEV`) or the program that writes the restored `i386-pc`
+/// images (`grub-bios-setup`).
 pub(crate) fn writes_bios_code(cmds: &[Cmd], dev: &str) -> bool {
     cmds.iter().any(|c| {
         let mut text = c.argv.join(" ");
-        if let Some(i) = &c.stdin {
+        if let Some(input) = &c.stdin {
             text.push('\n');
-            text.push_str(i);
+            text.push_str(input);
         }
         (text.contains("i386-pc") || text.contains("bios-setup")) && names_dev(&text, dev)
     })

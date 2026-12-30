@@ -1094,255 +1094,300 @@ impl<'c> ContentCheck<'c> {
 const TOP: u64 = 5;
 const FIRST: u64 = 256;
 
+/// A subvolume that `storage.btrfs` has, or the top level.
+struct ListedSubvolume<'a> {
+    /// From the top level, whose own is empty.
+    path: &'a str,
+    /// `None` where the layout has none, or one that can't be.
+    id: Option<u64>,
+}
+
+/// The content of DEVICE if it is a btrfs.
+fn btrfs_on<'a>(device: &Device<'a>) -> Option<&'a Value> {
+    let is = |c: &&Value| c.get_str("type") == Some(btrfs::KIND);
+    device.content.filter(is)
+}
+
 /// The value of SPEC for the tag TAG, as fstab and udev write it.
 fn tagged(spec: &str, tag: &str) -> Option<String> {
-    let dir = format!("/dev/disk/by-{}/", tag.to_ascii_lowercase());
-    if let Some(v) = spec.strip_prefix(&dir) {
-        return Some(unhex(v));
+    let links = format!("/dev/disk/by-{}/", tag.to_ascii_lowercase());
+    if let Some(link) = spec.strip_prefix(&links) {
+        return Some(unhex(link));
     }
-    let v = spec.strip_prefix(tag)?.strip_prefix('=')?;
-    let quoted = |q: char| v.strip_prefix(q)?.strip_suffix(q);
-    Some(quoted('"').or_else(|| quoted('\'')).unwrap_or(v).into())
+    let value = spec.strip_prefix(tag)?.strip_prefix('=')?;
+    let within = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
+    let bare = within('"').or_else(|| within('\''));
+    Some(bare.unwrap_or(value).into())
+}
+
+/// Whether fstab can name CONTENT, that of a device, by VALUE, its KEY (`uuid` or `label`).
+fn answers_to(content: &Value, key: &str, value: &str) -> bool {
+    let kind = content.get_str("type");
+    // A FAT's UUID may be written in lower case.
+    let any_case = kind == Some("vfat") && key == "uuid";
+    let is = |own: &str| own == value || (any_case && own.eq_ignore_ascii_case(value));
+    // The id of a PV is LVM's own, and no tag.
+    kind != Some("LVM2_member") && content.get_str(key).is_some_and(is)
 }
 
 impl<'a> Verify<'a> {
     /// Checks 11 and 12.
     fn fstab(&mut self) {
+        // autorewritten
+        let mut files = BTreeSet::new();
+        let mut root = false;
         let lines = self.layout.arr_at(&["storage", "fstab"]);
-        let (mut root, mut files) = (false, BTreeSet::new());
-        let mut faults: Vec<(String, String)> = Vec::new();
         for (i, l) in lines.iter().enumerate() {
             let path = format!("/storage/fstab/{i}");
-            let get = |k| l.get_str(k).unwrap_or("");
-            let (spec, file, kind) = (get("spec"), get("file"), get("type"));
-            let mut say = |text: String| faults.push((path.clone(), text));
+            let file = l.get_str("file").unwrap_or("");
             if file.starts_with('/') {
                 if !files.insert(file) {
-                    say(format!("{file} is there twice"));
+                    self.say(&path, format!("{file} is there twice"));
                 }
-                if file.split('/').any(|p| p == "..") {
-                    say(format!("{file} has a .. in it"));
+                if file.split('/').any(|part| part == "..") {
+                    self.say(&path, format!("{file} has a .. in it"));
                 }
             } else if !matches!(file, "none" | "swap") {
-                say(format!("{file:?} is no mount point"));
+                self.say(&path, format!("{file:?} is no mount point"));
             }
-            let options = get("options");
-            if options.is_empty() || options.contains(char::is_whitespace) {
-                say("has no options, or white space in them".into());
+            let options = l.get_str("options").unwrap_or("");
+            let ok = !options.is_empty() && !options.contains(char::is_whitespace);
+            self.need(ok, &path, "has no options, or white space in them");
+            for text in self.odd_device(l) {
+                self.say(&path, text);
             }
-            let to = l.get("resolves_to").and_then(Value::as_str);
-            root |= file == "/" && to.is_some();
-            let Some(name) = to else {
-                let named = self.named(spec);
-                if named.is_some_and(|d| d.content.is_some()) {
-                    say(format!("{spec} is in the layout, but resolves_to is null"));
-                }
-                continue;
-            };
-            let Some(d) = self.devices.get(name) else {
-                say(format!("resolves_to is {name}, which isn't in the layout"));
-                continue;
-            };
-            let content = d.content.and_then(|c| c.get_str("type"));
-            if content.is_some_and(|c| !refuse::type_agrees(kind, c)) {
-                say(format!("its type is {kind}, but {name} has another"));
-            }
-            if d.content.is_none() {
-                say(format!("resolves_to is {name}, which has nothing on it"));
-            }
-            // Nothing in the layout says which device a hardware name is.
-            if !hardware(spec) && self.named(spec).is_none_or(|o| o.path != d.path) {
-                say(format!("{spec} isn't {name}"));
-            }
-        }
-        for (path, text) in faults {
-            self.say(&path, text);
+            root |= file == "/" && l.get_str("resolves_to").is_some();
         }
         let text = "has no line for / with a device of the layout";
         self.need(root, "/storage/fstab", text);
     }
 
+    /// What is wrong with the device that L, a line of fstab, resolves to.
+    fn odd_device(&self, l: &Value) -> Vec<String> {
+        // autorewritten
+        let spec = l.get_str("spec").unwrap_or("");
+        let Some(name) = l.get_str("resolves_to") else {
+            if self.named(spec).is_some_and(|d| d.content.is_some()) {
+                return vec![format!("{spec} is in the layout, but resolves_to is null")];
+            }
+            return Vec::new();
+        };
+        let Some(device) = self.devices.get(name) else {
+            return vec![format!("resolves_to is {name}, which isn't in the layout")];
+        };
+        let mut odd = Vec::new();
+        if let Some(content) = device.content {
+            let kind = l.get_str("type").unwrap_or("");
+            let own = content.get_str("type");
+            if own.is_some_and(|own| !refuse::type_agrees(kind, own)) {
+                odd.push(format!("its type is {kind}, but {name} has another"));
+            }
+        } else {
+            odd.push(format!("resolves_to is {name}, which has nothing on it"));
+        }
+        // Nothing in the layout says which device a hardware name is.
+        let same = |d: &Device<'_>| d.path == device.path;
+        if !hardware(spec) && !self.named(spec).is_some_and(same) {
+            odd.push(format!("{spec} isn't {name}"));
+        }
+        odd
+    }
+
+    /// The device of the layout that SPEC names.
+    fn named(&self, spec: &str) -> Option<&Device<'a>> {
+        // autorewritten
+        let mut all = self.devices.values();
+        if let Some(uuid) = tagged(spec, "UUID") {
+            return all.find(|d| d.content.is_some_and(|c| answers_to(c, "uuid", &uuid)));
+        }
+        if let Some(label) = tagged(spec, "LABEL") {
+            return all.find(|d| d.content.is_some_and(|c| answers_to(c, "label", &label)));
+        }
+        if let Some(uuid) = tagged(spec, "PARTUUID") {
+            let uuid = uuid.to_ascii_lowercase();
+            return all.find(|d| d.partuuid.as_ref() == Some(&uuid));
+        }
+        if let Some(label) = tagged(spec, "PARTLABEL") {
+            return all.find(|d| d.partlabel == Some(&label));
+        }
+        let spec = volumes::unlinked(spec);
+        let name = spec.strip_prefix("/dev/")?;
+        let is_lv = |(vg, lv): (&str, &str)| {
+            name.strip_prefix("mapper/") == Some(&dm_name(vg, lv)) || name == format!("{vg}/{lv}")
+        };
+        let mut all = self.devices.iter();
+        let found = all.find(|(own, d)| *own == name || d.dm.is_some_and(is_lv));
+        found.map(|(_, d)| d)
+    }
+
     /// Check 17: `storage.btrfs` has each btrfs once, with every subvolume that
     /// something mounts.
     fn btrfs(&mut self) {
-        let layout = self.layout;
-        let mut left: BTreeSet<&str> = {
-            let all = self.devices.iter();
-            let own = |d: &Device<'_>| d.content.and_then(|c| c.get_str("type")) == Some("btrfs");
-            all.filter(|(_, d)| own(d)).map(|(n, _)| &n[..]).collect()
-        };
-        let mut faults: Vec<(String, String)> = Vec::new();
-        for (i, b) in layout.arr_at(&["storage", "btrfs"]).iter().enumerate() {
+        // autorewritten
+        // The btrfs that it hasn't had yet: device and content.
+        let own = self.devices.iter();
+        let own = own.filter_map(|(name, d)| Some((name.clone(), btrfs_on(d)?)));
+        let mut left: BTreeMap<String, &Value> = own.collect();
+        let all = self.layout.arr_at(&["storage", "btrfs"]);
+        for (i, b) in all.iter().enumerate() {
             let path = format!("/storage/btrfs/{i}");
-            let mut say = |at: String, text: &str| faults.push((at, text.into()));
-            let [name] = b.arr_at(&["devices"]) else {
-                say(format!("{path}/devices"), "isn't one device");
+            let at = |key: &str| format!("{path}/{key}");
+            let [device] = b.arr_at(&["devices"]) else {
+                self.say(&at("devices"), "isn't one device");
                 continue;
             };
-            let name = name.as_str().unwrap_or("");
-            if !left.remove(name) {
-                say(
-                    format!("{path}/devices"),
-                    "is no btrfs in the layout, or is there twice",
-                );
+            let device = device.as_str().unwrap_or("");
+            let Some(content) = left.remove(device) else {
+                let text = "is no btrfs in the layout, or is there twice";
+                self.say(&at("devices"), text);
                 continue;
-            }
-            let content = self.devices.get(name).and_then(|d| d.content);
-            if content.and_then(|c| c.get_str("uuid")) != b.get_str("uuid") {
-                say(format!("{path}/uuid"), "isn't that of its device");
-            }
+            };
+            let same = content.get_str("uuid") == b.get_str("uuid");
+            self.need(same, &at("uuid"), "isn't that of its device");
             for of in ["data", "metadata"] {
-                let list = b.arr_at(&["allocation_profiles", of]);
-                if !matches!(list, [p] if matches!(p.as_str(), Some("single" | "dup"))) {
-                    let at = format!("{path}/allocation_profiles/{of}");
-                    say(at, "is neither single nor dup");
-                }
+                let profile = match b.arr_at(&["allocation_profiles", of]) {
+                    [one] => one.as_str(),
+                    _ => None,
+                };
+                let ok = matches!(profile, Some("single" | "dup"));
+                let at = at(&format!("allocation_profiles/{of}"));
+                self.need(ok, &at, "is neither single nor dup");
             }
-            // Path and ID of each, with the top level.
-            let mut all: Vec<(&str, Option<u64>)> = vec![("", Some(TOP))];
-            for (j, s) in b.arr_at(&["subvolumes"]).iter().enumerate() {
-                let at = format!("{path}/subvolumes/{j}");
-                let (sub, id) = (s.get_str("path").unwrap_or(""), s.get("id"));
-                let part = |p: &str| !matches!(p, "" | "." | "..") && p.len() <= 255;
-                if !sub.split('/').all(part) {
-                    say(format!("{at}/path"), "is no path of a subvolume");
-                } else if all.iter().any(|a| a.0 == sub) {
-                    say(format!("{at}/path"), "is there twice");
-                }
-                let id = id.filter(|n| !n.is_null());
-                let number = id.and_then(Value::as_u64).filter(|n| *n >= FIRST);
-                if id.is_some() && number.is_none() {
-                    say(format!("{at}/id"), "is no ID of a subvolume");
-                } else if number.is_some() && all.iter().any(|a| a.1 == number) {
-                    say(format!("{at}/id"), "is there twice");
-                }
-                all.push((sub, number));
+            let subvolumes = self.subvolumes(b, &path);
+            let default = b.u64_at(&["default_subvolume", "id"]);
+            let ok = default.is_some() && subvolumes.iter().any(|s| s.id == default);
+            let text = "is the ID of none of its subvolumes";
+            self.need(ok, &at("default_subvolume/id"), text);
+            self.mounted_subvolumes(device, &subvolumes);
+        }
+        for name in left.into_keys() {
+            let path = self.devices[&name].path.clone();
+            self.say(&path, "is a btrfs that isn't in storage.btrfs");
+        }
+    }
+
+    /// The top level and the subvolumes of B, the entry of `storage.btrfs` at PLACE.
+    fn subvolumes(&mut self, b: &'a Value, place: &str) -> Vec<ListedSubvolume<'a>> {
+        // autorewritten
+        let top = ListedSubvolume {
+            path: "",
+            id: Some(TOP),
+        };
+        let mut all = vec![top];
+        for (i, s) in b.arr_at(&["subvolumes"]).iter().enumerate() {
+            let at = format!("{place}/subvolumes/{i}/path");
+            let path = s.get_str("path").unwrap_or("");
+            let name = |n: &str| !matches!(n, "" | "." | "..") && n.len() <= 255;
+            if !path.split('/').all(name) {
+                self.say(&at, "is no path of a subvolume");
+            } else if all.iter().any(|a| a.path == path) {
+                self.say(&at, "is there twice");
             }
-            let default = b.at(&["default_subvolume", "id"]).and_then(Value::as_u64);
-            if default.is_none() || !all.iter().any(|a| a.1 == default) {
-                let at = format!("{path}/default_subvolume/id");
-                say(at, "is the ID of none of its subvolumes");
+            let at = format!("{place}/subvolumes/{i}/id");
+            let listed = there(s, "id");
+            let id = listed.and_then(Value::as_u64).filter(|n| *n >= FIRST);
+            if listed.is_some() && id.is_none() {
+                self.say(&at, "is no ID of a subvolume");
+            } else if id.is_some() && all.iter().any(|a| a.id == id) {
+                self.say(&at, "is there twice");
             }
-            let on = |v: &Value, key: &str| v.get_str(key) == Some(name);
-            let lines = layout.arr_at(&["storage", "fstab"]).iter().enumerate();
-            for (k, l) in lines.filter(|(_, l)| on(l, "resolves_to")) {
-                if let Some(fault) = names_one(layout, l, &all) {
-                    say(format!("/storage/fstab/{k}/options"), fault);
-                }
+            all.push(ListedSubvolume { path, id });
+        }
+        all
+    }
+
+    /// Whether ALL, the subvolumes of the btrfs on DEVICE, have those that fstab names and
+    /// those that were mounted.
+    fn mounted_subvolumes(&mut self, device: &str, all: &[ListedSubvolume<'_>]) {
+        // autorewritten
+        let layout = self.layout;
+        for (i, l) in layout.arr_at(&["storage", "fstab"]).iter().enumerate() {
+            if l.get_str("resolves_to") == Some(device)
+                && let Some(text) = odd_subvolume(layout, l, all)
+            {
+                self.say(&format!("/storage/fstab/{i}/options"), text);
             }
-            let mounts = layout.arr_at(&["storage", "mounts"]).iter().enumerate();
-            for (k, m) in mounts.filter(|(_, m)| on(m, "device")) {
+        }
+        for (i, m) in layout.arr_at(&["storage", "mounts"]).iter().enumerate() {
+            if m.get_str("device") == Some(device) {
                 let root = m.get_str("root").map(|r| r.trim_matches('/'));
-                if root.is_some_and(|r| !all.iter().any(|a| a.0 == r)) {
-                    let at = format!("/storage/mounts/{k}/root");
-                    say(at, "is no subvolume of its btrfs");
-                }
+                let ok = root.is_none_or(|r| all.iter().any(|s| s.path == r));
+                let at = format!("/storage/mounts/{i}/root");
+                self.need(ok, &at, "is no subvolume of its btrfs");
             }
-        }
-        for name in left {
-            let at = self.devices[name].path.clone();
-            faults.push((at, "is a btrfs that isn't in storage.btrfs".into()));
-        }
-        for (path, text) in faults {
-            self.say(&path, text);
         }
     }
 
     /// Check 18: `load` mounts what `storage.backup_sources` has, so each must be one
     /// of `storage.mounts`, and `/` among them.
     fn sources(&mut self) {
+        // autorewritten
+        const AT: &str = "/storage/backup_sources";
+        /// A key of a source, and that of a mount that must have the same text.
+        const SAME: [(&str, &str); 4] = [
+            ("path", "target"),
+            ("from", "target"),
+            ("device", "device"),
+            ("fstype", "fstype"),
+        ];
         let layout = self.layout;
         let all = layout.arr_at(&["storage", "backup_sources"]);
         let mounts = layout.arr_at(&["storage", "mounts"]);
         let mut seen = BTreeSet::new();
         for (i, s) in all.iter().enumerate() {
-            let path = format!("/storage/backup_sources/{i}");
-            let same = |m: &Value| {
-                let key = |a: &str, b: &str| s.get_str(a).is_some() && s.get_str(a) == m.get_str(b);
-                let at = key("path", "target") && key("from", "target");
-                at && key("device", "device")
-                    && key("fstype", "fstype")
-                    && s.get_str("subvol") == m.get_str("root")
+            let path = format!("{AT}/{i}");
+            let is_it = |m: &Value| {
+                let same = |(own, its): &(&str, &str)| {
+                    let text = s.get_str(own);
+                    text.is_some() && text == m.get_str(its)
+                };
+                // This one can be missing in both.
+                SAME.iter().all(same) && s.get_str("subvol") == m.get_str("root")
             };
-            let there = mounts.iter().any(same);
-            self.need(there, &path, "isn't as storage.mounts has it");
+            let mounted = mounts.iter().any(is_it);
+            self.need(mounted, &path, "isn't as storage.mounts has it");
             let once = seen.insert(s.get_str("path").unwrap_or(""));
             self.need(once, &path, "is there twice");
         }
         let root = all.is_empty() || seen.contains("/");
-        self.need(root, "/storage/backup_sources", "doesn't have /");
-        let own = self.devices.iter();
-        let own = own.filter_map(|(name, d)| Some((name, d.content?)));
-        let own = own.filter(|(_, c)| c.get_str("type") == Some(btrfs::KIND));
-        let not = own.flat_map(|(name, c)| btrfs::not_mounted(layout, name, c));
-        let not: Vec<String> = not.collect();
-        let text = format!("has what `load` doesn't mount: {}", not.join(", "));
-        self.need(not.is_empty(), "/storage/backup_sources", &text);
-    }
+        self.need(root, AT, "doesn't have /");
 
-    /// The device of the layout that SPEC names.
-    fn named(&self, spec: &str) -> Option<&Device<'a>> {
-        let mut all = self.devices.iter();
-        let content = |d: &Device<'_>, key: &str, value: &str| {
-            let c = d
-                .content
-                .filter(|c| c.get_str("type") != Some("LVM2_member"));
-            c.is_some_and(|c| {
-                let fat = c.get_str("type") == Some("vfat") && key == "uuid";
-                let has = c.get_str(key);
-                has.is_some_and(|h| h == value || (fat && h.eq_ignore_ascii_case(value)))
-            })
-        };
-        let found = if let Some(u) = tagged(spec, "UUID") {
-            all.find(|(_, d)| content(d, "uuid", &u))
-        } else if let Some(l) = tagged(spec, "LABEL") {
-            all.find(|(_, d)| content(d, "label", &l))
-        } else if let Some(u) = tagged(spec, "PARTUUID") {
-            let u = u.to_ascii_lowercase();
-            all.find(|(_, d)| d.partuuid.as_ref() == Some(&u))
-        } else if let Some(l) = tagged(spec, "PARTLABEL") {
-            all.find(|(_, d)| d.partlabel == Some(l.as_str()))
-        } else {
-            let spec = volumes::unlinked(spec);
-            let name = spec.strip_prefix("/dev/")?;
-            all.find(|(n, d)| {
-                *n == name
-                    || d.dm.is_some_and(|(vg, lv)| {
-                        let dm = format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"));
-                        name == format!("mapper/{dm}") || name == format!("{vg}/{lv}")
-                    })
-            })
-        };
-        found.map(|(_, d)| d)
+        let mut missed = Vec::new();
+        for (name, d) in &self.devices {
+            if let Some(content) = btrfs_on(d) {
+                missed.extend(btrfs::not_mounted(layout, name, content));
+            }
+        }
+        let text = format!("has what `load` doesn't mount: {}", missed.join(", "));
+        self.need(missed.is_empty(), AT, &text);
     }
 }
 
 /// What is wrong with the subvolume that L, a line of LAYOUT's fstab for a btrfs, names.
-/// ALL are the path and the ID of each that it has.
-fn names_one(layout: &Value, l: &Value, all: &[(&str, Option<u64>)]) -> Option<&'static str> {
+/// ALL are those that the btrfs has.
+fn odd_subvolume(layout: &Value, l: &Value, all: &[ListedSubvolume<'_>]) -> Option<&'static str> {
+    // autorewritten
     let options = l.get_str("options").unwrap_or("");
     if btrfs::for_load(options).is_some() {
         return Some("name a subvolume in a way that `load` reads as another");
     }
-    let last = |key: &str| {
-        let mut own = options.split(',').filter_map(|o| o.strip_prefix(key));
-        own.next_back()
-    };
-    let sub = last("subvol=").and_then(unescape);
-    let sub = sub.map(|s| s.trim_matches('/').to_string());
-    let id = last("subvolid=").map(|n| match n.parse() {
-        Ok(0) => Some(TOP),
-        n => n.ok(),
-    });
-    let fits = |a: &(&str, Option<u64>)| {
-        sub.as_ref().is_none_or(|s| s == a.0) && id.is_none_or(|n| n == a.1)
+    let last = |key| options.split(',').rev().find_map(|o| o.strip_prefix(key));
+    let path = last("subvol=").and_then(unescape);
+    let path = path.as_deref().map(|p| p.trim_matches('/'));
+    // One that is no number is that of a subvolume without an ID.  It isn't 0, which the
+    // kernel takes for the top level: `for_load` has seen to that.
+    let id = last("subvolid=").map(|n| n.parse::<u64>().ok());
+    if path.is_none() && id.is_none() {
+        return None;
+    }
+    let named = |s: &ListedSubvolume<'_>| {
+        let same = path.is_none_or(|p| p == s.path);
+        same && id.is_none_or(|n| n == s.id)
     };
     // A line that `load` passes over can name one that it doesn't make.
-    let gone = sub.as_ref().is_some_and(|s| btrfs::timeshift(s));
-    let gone = gone && btrfs::passed_over(layout, l);
-    let some = sub.is_some() || id.is_some();
-    (some && !gone && !all.iter().any(fits))
-        .then_some("name a subvolume that its btrfs doesn't have")
+    let gone = || path.is_some_and(btrfs::timeshift) && btrfs::passed_over(layout, l);
+    let ok = all.iter().any(named) || gone();
+    (!ok).then_some("name a subvolume that its btrfs doesn't have")
 }
 
 const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";

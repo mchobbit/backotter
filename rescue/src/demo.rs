@@ -377,6 +377,7 @@ impl Drop for Caught {
 
 /// The restore page: the passphrase, the run, then how it ended.
 fn restore(ui: &mut dyn Ui, holt: &str, seen: &mut Seen) -> Answer<()> {
+    // autorewritten
     let mut p = Password::new(
         Chrome::ours("Passphrases", "Unlock sda3_crypt"),
         o("The demo's disk is encrypted.  Type a passphrase for sda3_crypt: any will do.  The fake bko-holt checks only how it was handed on: as a file only bko-rescue can read, with no newline, gone once the fake has exited."),
@@ -388,23 +389,29 @@ fn restore(ui: &mut dyn Ui, holt: &str, seen: &mut Seen) -> Answer<()> {
     };
     // Before the key file is written, and dropped only after the Run.
     let caught = Caught::new(seen.plain);
-    let out = follow(ui, holt, secret, seen);
+    let ended = follow(ui, holt, secret, seen);
     drop(caught);
-    let out = match out {
-        Ok(o) => o,
-        Err(a) => return a,
-    };
-    seen.run = Some(out.short.clone());
-    let mut m = Message::new(Chrome::new(o("Restore"), out.title.clone()), out.text.clone());
+    match ended {
+        Ok(out) => show_outcome(ui, out, seen),
+        Err(a) => a,
+    }
+}
+
+/// How the run ended, with the fake's stderr behind a button if it wrote
+/// any.
+fn show_outcome(ui: &mut dyn Ui, out: Outcome, seen: &mut Seen) -> Answer<()> {
+    // autorewritten
+    seen.run = Some(out.short);
+    let mut m = Message::new(Chrome::new(o("Restore"), out.title), out.text);
     if !out.raw.is_empty() {
         m.buttons.push(Button::other("Raw output", Some('o'), RAW));
     }
+    let mut raw = TextView::new(Chrome::ours("Restore", "What the fake bko-holt wrote to stderr"), out.raw);
+    raw.buttons.push(Button::back());
     loop {
         match ui.message(&m) {
             Answer::Button(RAW) => {
-                let mut v = TextView::new(Chrome::ours("Restore", "What the fake bko-holt wrote to stderr"), out.raw.clone());
-                v.buttons.push(Button::back());
-                if ui.view(&v) == Answer::Quit {
+                if ui.view(&raw) == Answer::Quit {
                     return Answer::Quit;
                 }
             }
@@ -413,18 +420,12 @@ fn restore(ui: &mut dyn Ui, holt: &str, seen: &mut Seen) -> Answer<()> {
     }
 }
 
-/// Start the fake and follow it with the gauge, Cancel asking first.
-/// How it ended, or the answer that left the page (a signal, `p` on the
-/// too-small notice): the Run is dropped by then, so the fake is stopped
-/// and the key file gone.
+/// Start the fake and follow it to its end.  `Err` is the answer that
+/// left the page: the Run is dropped by then, so the fake is stopped and
+/// the key file gone.
 fn follow(ui: &mut dyn Ui, holt: &str, secret: Secret, seen: &mut Seen) -> Result<Outcome, Answer<()>> {
-    let typed = seen.password.as_ref().filter(|p| !p.is_empty());
-    let fallback = Secret::from_bytes(DEMO_PASSWORD);
-    let started = Run::start(holt, &secret, typed.unwrap_or(&fallback), std::env::temp_dir().as_path());
-    // The key file has it now: wiped.
-    drop(secret);
-    drop(fallback);
-    let mut run = match started {
+    // autorewritten
+    let mut run = match start_fake(holt, secret, seen.password.as_ref()) {
         Ok(r) => r,
         Err(e) => {
             let t = Clean::text(&format!("The fake bko-holt couldn't be started: {e}."), cap::PROBLEM);
@@ -432,55 +433,75 @@ fn follow(ui: &mut dyn Ui, holt: &str, secret: Secret, seen: &mut Seen) -> Resul
             return Err(ui.message(&Message::new(Chrome::ours("Restore", "Problem: nothing ran"), t)));
         }
     };
-    let mut prog = Progress::new(Chrome::ours("Restore", "Restoring lovelace"), run.follow.text(0));
-    prog.buttons = vec![Button::other("Cancel", None, CANCEL)];
-    let stopped = loop {
-        let mut tick = || {
-            run.poll();
-            if run.finished() {
-                Tick::Done
-            } else {
-                let ms = run.ms();
-                Tick::At { text: Some(run.follow.text(ms)), pct: run.follow.pct(), line: run.follow.figures(), next_ms: 100 }
-            }
-        };
-        match ui.progress(&prog, &mut tick) {
-            Answer::Ok(()) => break false,
-            Answer::Button(CANCEL) => {
-                let mut q = Question::new(
-                    Chrome::ours("Restore", "Stop the restore?"),
-                    o("Stopping now leaves the disks half made.  It's the fake, so nothing is lost."),
-                );
-                q.yes = o("Stop");
-                q.no = o("Keep going");
-                q.no_first = true;
-                q.esc_no = true;
-                match ui.yes_no(&q) {
-                    Answer::Ok(true) => {
-                        // It may have ended while the question was up:
-                        // then it wasn't stopped, and says how it ended.
-                        run.poll();
-                        if run.finished() {
-                            break false;
-                        }
-                        break true;
-                    }
-                    Answer::Ok(false) | Answer::Back | Answer::Button(_) => prog.text = run.follow.text(run.ms()),
-                    a => return Err(a.map(|_| ())),
-                }
-            }
-            // A signal, or `p` on the too-small notice (plain mode
-            // starts this page again): the fake is stopped as the Run
-            // goes.
-            a => return Err(a),
-        }
-    };
+    let stopped = show_gauge(ui, &mut run)?;
     if stopped {
         run.stop();
     } else {
         run.wait();
     }
     Ok(run.outcome(stopped))
+}
+
+/// Start the fake with the passphrase and the backup password `typed`
+/// (the demo's own when it is missing or empty).  Our copy of the
+/// passphrase is wiped once the key file has it.
+fn start_fake(holt: &str, secret: Secret, typed: Option<&Secret>) -> io::Result<Run> {
+    let fallback = Secret::from_bytes(DEMO_PASSWORD);
+    let password = typed.filter(|p| !p.is_empty()).unwrap_or(&fallback);
+    let run = Run::start(holt, &secret, password, &std::env::temp_dir());
+    drop(secret);
+    run
+}
+
+/// The gauge while the fake runs.  True when Cancel is to stop it, false
+/// when it ended by itself.  `Err` is an answer that leaves the page: a
+/// signal, or `p` on the too-small notice (plain mode starts this page
+/// again).
+fn show_gauge(ui: &mut dyn Ui, run: &mut Run) -> Result<bool, Answer<()>> {
+    // autorewritten
+    let mut p = Progress::new(Chrome::ours("Restore", "Restoring lovelace"), run.follow.text(0));
+    p.buttons = vec![Button::other("Cancel", None, CANCEL)];
+    loop {
+        match ui.progress(&p, &mut || tick(run)) {
+            Answer::Ok(()) => return Ok(false),
+            Answer::Button(CANCEL) => match ui.yes_no(&stop_question()) {
+                Answer::Ok(true) => {
+                    // It may have ended while the question was up: then it
+                    // wasn't stopped, and says how it ended.
+                    run.poll();
+                    return Ok(!run.finished());
+                }
+                Answer::Ok(false) | Answer::Back | Answer::Button(_) => p.text = run.follow.text(run.ms()),
+                a => return Err(a.map(|_| ())),
+            },
+            a => return Err(a),
+        }
+    }
+}
+
+/// One look at the run, for the gauge.
+fn tick(run: &mut Run) -> Tick {
+    run.poll();
+    if run.finished() {
+        return Tick::Done;
+    }
+    let f = &run.follow;
+    Tick::At { text: Some(f.text(run.ms())), pct: f.pct(), line: f.figures(), next_ms: 100 }
+}
+
+/// Cancel's question.  In full screen, Enter at first and Esc both give
+/// Keep going.
+fn stop_question() -> Question {
+    // autorewritten
+    let mut q = Question::new(
+        Chrome::ours("Restore", "Stop the restore?"),
+        o("Stopping now leaves the disks half made.  It's the fake, so nothing is lost."),
+    );
+    q.yes = o("Stop");
+    q.no = o("Keep going");
+    q.no_first = true;
+    q.esc_no = true;
+    q
 }
 
 /// How a run ended, for its message.

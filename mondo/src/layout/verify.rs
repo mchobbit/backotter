@@ -1395,192 +1395,189 @@ const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
 /// What GRUB's core gets before a first partition at sector 63.
 const CORE: u64 = 62 * 512;
 
+/// The paths of the files on each ESP, by its device.
+type EspFiles<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+
+/// Whether LIST has PATH, in any case, as a FAT finds it.
+fn on_fat(list: &[&str], path: &str) -> bool {
+    list.iter().any(|p| p.eq_ignore_ascii_case(path))
+}
+
 impl<'a> Verify<'a> {
     /// Checks 13 to 15.
     fn boot(&mut self) {
+        // autorewritten
         let layout = self.layout;
-        let uefi = layout.str_at(&["firmware", "mode"]) == Some("uefi");
         let name = layout.str_at(&["boot", "loader", "name"]);
         self.need(name == Some("grub"), "/boot/loader/name", "isn't grub");
-        let firmware = layout.str_at(&["boot", "loader", "firmware"]);
-        let same = firmware == layout.str_at(&["firmware", "mode"]);
+        let mode = layout.str_at(&["firmware", "mode"]);
+        let same = layout.str_at(&["boot", "loader", "firmware"]) == mode;
         self.need(same, "/boot/loader/firmware", "isn't the firmware's mode");
+
+        // Without a family that is said already.
+        let family = self.family();
         let dir = layout.str_at(&["boot", "grub", "dir"]);
-        let right = match self.family() {
-            Some(Family::Debian) => dir == Some("/boot/grub"),
-            Some(Family::RedHat) => dir == Some("/boot/grub2"),
-            // Said already.
-            None => true,
-        };
+        let right = family.is_none_or(|f| match f {
+            Family::Debian => dir == Some("/boot/grub"),
+            Family::RedHat => dir == Some("/boot/grub2"),
+        });
         self.need(right, "/boot/grub/dir", "isn't this system's");
+        let at = "/boot/initramfs/generator";
         let generator = layout.str_at(&["boot", "initramfs", "generator"]);
-        let ok = matches!(generator, Some("initramfs-tools" | "dracut"));
-        let text = "is neither initramfs-tools nor dracut";
-        self.need(ok, "/boot/initramfs/generator", text);
-        let red_hat = matches!(self.family(), Some(Family::RedHat));
-        self.need(
-            !ok || !red_hat || generator == Some("dracut"),
-            "/boot/initramfs/generator",
-            "isn't one that this system has",
-        );
+        let known = matches!(generator, Some("initramfs-tools" | "dracut"));
+        self.need(known, at, "is neither initramfs-tools nor dracut");
+        let odd = family == Some(Family::RedHat) && generator == Some("initramfs-tools");
+        self.need(!odd, at, "isn't one that this system has");
         let kernels = layout.arr_at(&["boot", "kernels", "installed"]);
-        self.need(
-            !kernels.is_empty(),
-            "/boot/kernels/installed",
-            "there is none",
-        );
-        let disks = layout.arr_at(&["storage", "disks"]);
-        let kind = |d: &Value| d.str_at(&["boot_code", "kind"]).map(ToString::to_string);
-        let grub: Vec<usize> = (0..disks.len())
-            .filter(|i| kind(&disks[*i]).is_some())
-            .collect();
-        if uefi {
-            for i in grub {
-                let path = format!("/storage/disks/{i}/boot_code");
-                self.say(&path, "isn't for a machine that starts by UEFI");
-            }
+        let at = "/boot/kernels/installed";
+        self.need(!kernels.is_empty(), at, "there is none");
+
+        if mode == Some("uefi") {
             self.uefi();
-            return;
-        }
-        let entry = layout.at(&["boot", "efi"]).is_some_and(|e| !e.is_null());
-        self.need(
-            !entry,
-            "/boot/efi",
-            "isn't for a machine that starts by BIOS",
-        );
-        let [i] = grub[..] else {
-            self.say(
-                "/storage/disks",
-                "not one of them has GRUB's boot code, or several have",
-            );
-            return;
-        };
-        let path = format!("/storage/disks/{i}");
-        let ok = kind(&disks[i]).as_deref() == Some("grub2");
-        self.need(ok, &format!("{path}/boot_code/kind"), "isn't grub2");
-        let parts = disks[i].arr_at(&["partitions"]);
-        if disks[i].str_at(&["partition_table", "type"]) == Some("gpt") {
-            // GRUB takes the first.
-            let bios = |p: &&Value| p.get_str("type") == Some(BIOS_BOOT);
-            let first = parts
-                .iter()
-                .filter(bios)
-                .min_by_key(|p| p.get_u64("number"));
-            let sector = disks[i].get_u64("logical_sector_size").unwrap_or(512);
-            let bytes = first.and_then(|p| p.get_u64("sectors")?.checked_mul(sector));
-            let text = "has no BIOS boot partition with room for GRUB's core";
-            self.need(bytes.is_some_and(|b| b >= CORE), &path, text);
         } else {
-            let first = parts.iter().filter_map(|p| p.get_u64("start_lba")).min();
-            let ok = first.is_some_and(|f| f >= 63);
-            self.need(
-                ok,
-                &path,
-                "has no room for GRUB's core before its first partition",
-            );
+            self.bios();
         }
     }
 
+    /// The disks that have boot code, each with its path and the kind of the code.
+    fn boot_code(&self) -> Vec<(String, &'a Value, &'a str)> {
+        let disks = self.layout.arr_at(&["storage", "disks"]).iter().enumerate();
+        let own = |(i, d): (usize, &'a Value)| {
+            let kind = d.str_at(&["boot_code", "kind"])?;
+            Some((format!("/storage/disks/{i}"), d, kind))
+        };
+        disks.filter_map(own).collect()
+    }
+
+    /// Check 14 for a machine that starts by BIOS.
+    fn bios(&mut self) {
+        // autorewritten
+        let boot = self.layout.get("boot");
+        let efi = boot.and_then(|b| there(b, "efi"));
+        let text = "isn't for a machine that starts by BIOS";
+        self.need(efi.is_none(), "/boot/efi", text);
+        let [(path, disk, kind)] = &self.boot_code()[..] else {
+            let text = "not one of them has GRUB's boot code, or several have";
+            self.say("/storage/disks", text);
+            return;
+        };
+        let at = format!("{path}/boot_code/kind");
+        self.need(*kind == "grub2", &at, "isn't grub2");
+        let parts = disk.arr_at(&["partitions"]).iter();
+        if disk.str_at(&["partition_table", "type"]) == Some("gpt") {
+            // GRUB takes the first.
+            let own = parts.filter(|p| p.get_str("type") == Some(BIOS_BOOT));
+            let first = own.min_by_key(|p| p.get_u64("number"));
+            let sectors = first.and_then(|p| p.get_u64("sectors"));
+            let sector = disk.get_u64("logical_sector_size").unwrap_or(512);
+            let bytes = sectors.and_then(|n| n.checked_mul(sector));
+            let text = "has no BIOS boot partition with room for GRUB's core";
+            self.need(bytes.is_some_and(|b| b >= CORE), path, text);
+        } else {
+            let first = parts.filter_map(|p| p.get_u64("start_lba")).min();
+            let text = "has no room for GRUB's core before its first partition";
+            self.need(first.is_some_and(|f| f >= 63), path, text);
+        }
+    }
+
+    /// Check 13, and 14 for a machine that starts by UEFI.
     fn uefi(&mut self) {
+        // autorewritten
+        for (path, ..) in self.boot_code() {
+            let text = "isn't for a machine that starts by UEFI";
+            self.say(&format!("{path}/boot_code"), text);
+        }
+        let files = self.esps();
+        let boot = |key| self.layout.arr_at(&["boot", "efi", key]);
+        let (entries, order) = (boot("entries"), boot("boot_order"));
+        if entries.is_empty() {
+            let mut lists = files.values();
+            let fallback = lists.any(|list| on_fat(list, "EFI/BOOT/BOOTX64.EFI"));
+            let text = "there is no entry, and no EFI/BOOT/BOOTX64.EFI either";
+            self.need(fallback, "/boot/efi", text);
+        }
+        let numbers = entries.iter().filter_map(|e| e.get_str("number"));
+        let numbers: Vec<&str> = numbers.collect();
+        let known = |n: &Value| n.as_str().is_some_and(|n| numbers.contains(&n));
+        let ok = order.iter().all(known)
+            && numbers.len() == entries.len()
+            && order.is_empty() == entries.is_empty();
+        self.need(ok, "/boot/efi/boot_order", "doesn't fit the entries");
+        for (i, e) in entries.iter().enumerate() {
+            self.efi_entry(e, &format!("/boot/efi/entries/{i}"), &files);
+        }
+    }
+
+    /// The ESPs, and what is on them.
+    fn esps(&mut self) -> EspFiles<'a> {
+        // autorewritten
         let layout = self.layout;
         let esps = layout.arr_at(&["boot", "esps"]);
-        self.need(
-            !esps.is_empty(),
-            "/boot/esps",
-            "there is no EFI system partition",
-        );
-        let mut lists: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (k, e) in esps.iter().enumerate() {
-            let path = format!("/boot/esps/{k}");
+        let text = "there is no EFI system partition";
+        self.need(!esps.is_empty(), "/boot/esps", text);
+        let mut lists = EspFiles::new();
+        for (i, e) in esps.iter().enumerate() {
+            let path = format!("/boot/esps/{i}");
             let name = e.get_str("device").unwrap_or("");
-            let at = e.get_str("mounted_at").unwrap_or("");
-            let device = self.devices.get(name);
-            let fat = device.and_then(|d| d.content?.get_str("type")) == Some("vfat");
-            let kind = device.is_some_and(|d| matches!(d.kind, Some(ESP | "0xef")));
-            self.need(
-                fat && kind,
-                &format!("{path}/device"),
-                "isn't FAT of the ESP type",
-            );
-            let mounted = layout
-                .arr_at(&["storage", "fstab"])
-                .iter()
-                .any(|l| l.get_str("resolves_to") == Some(name) && l.get_str("file") == Some(at));
-            self.need(
-                mounted,
-                &format!("{path}/mounted_at"),
-                "isn't what fstab has",
-            );
+            let ok = self.devices.get(name).is_some_and(|d| {
+                let fat = d.content.and_then(|c| c.get_str("type")) == Some("vfat");
+                fat && matches!(d.kind, Some(ESP | "0xef"))
+            });
+            self.need(ok, &format!("{path}/device"), "isn't FAT of the ESP type");
+            let place = e.get_str("mounted_at").unwrap_or("");
+            let mut lines = layout.arr_at(&["storage", "fstab"]).iter();
+            let mounted = lines.any(|l| {
+                l.get_str("resolves_to") == Some(name) && l.get_str("file") == Some(place)
+            });
+            let at = format!("{path}/mounted_at");
+            self.need(mounted, &at, "isn't what fstab has");
+
             let files = e.arr_at(&["contents", "files"]);
-            let paths: Vec<&str> = files.iter().filter_map(|f| f.get_str("path")).collect();
+            let paths = files.iter().filter_map(|f| f.get_str("path"));
+            let paths: Vec<&str> = paths.collect();
+            let at = format!("{path}/contents/files");
             let ok = !files.is_empty() && paths.len() == files.len();
-            self.need(
-                ok,
-                &format!("{path}/contents/files"),
-                "has no file, or one without a path",
-            );
-            for (n, f) in files.iter().enumerate() {
-                let to = f.get_str("same_as");
-                let there = |p: &str| paths.iter().any(|o| o.eq_ignore_ascii_case(p));
-                let ok = to.is_none_or(|t| there(t) && Some(t) != f.get_str("path"));
-                let at = format!("{path}/contents/files/{n}/same_as");
+            self.need(ok, &at, "has no file, or one without a path");
+            for (j, f) in files.iter().enumerate() {
+                let own = f.get_str("path");
+                let other = |to: &str| on_fat(&paths, to) && own != Some(to);
+                let ok = f.get_str("same_as").is_none_or(other);
+                let at = format!("{at}/{j}/same_as");
                 self.need(ok, &at, "names no other file of the list");
             }
             lists.insert(name, paths);
         }
-        let has = |device: &str, path: &str| {
-            let list = lists.get(device).into_iter().flatten();
-            list.into_iter().any(|p| p.eq_ignore_ascii_case(path))
+        lists
+    }
+
+    /// E, an entry of the firmware's at PATH.  FILES are those on the ESPs.
+    fn efi_entry(&mut self, e: &Value, path: &str, files: &EspFiles<'_>) {
+        // autorewritten
+        let of_part = |key: &str| e.get("partition").and_then(|p| p.get(key));
+        let name = of_part("device").and_then(Value::as_str).unwrap_or("");
+        // As `\EFI\debian\shimx64.efi`, from the ESP's root.
+        let file = e.get_str("file").unwrap_or("").replace('\\', "/");
+        let file = file.strip_prefix('/').unwrap_or("");
+        let at = format!("{path}/file");
+        let listed = files.get(name).is_some_and(|list| on_fat(list, file));
+        self.need(listed, &at, "isn't in the list of the ESP's files");
+        let loader = file.to_ascii_lowercase().ends_with(".efi");
+        self.need(loader, &at, "isn't a .efi file");
+        let text = e.get_str("description").unwrap_or("");
+        let ok = (1..=64).contains(&text.chars().count());
+        let at = format!("{path}/description");
+        self.need(ok, &at, "isn't 1 to 64 characters");
+
+        let disks = self.layout.arr_at(&["storage", "disks"]).iter();
+        let mut parts = disks.flat_map(|d| d.arr_at(&["partitions"]));
+        let real = parts.find(|p| p.get_str("name") == Some(name));
+        let same = |key| {
+            let number = real.and_then(|p| p.get_u64(key));
+            number.is_some() && of_part(key).and_then(Value::as_u64) == number
         };
-        let entries = layout.arr_at(&["boot", "efi", "entries"]);
-        if entries.is_empty() {
-            let any = lists.keys().any(|d| has(d, "EFI/BOOT/BOOTX64.EFI"));
-            let text = "there is no entry, and no EFI/BOOT/BOOTX64.EFI either";
-            self.need(any, "/boot/efi", text);
-        }
-        let numbers: Vec<&str> = entries.iter().filter_map(|e| e.get_str("number")).collect();
-        let order = layout.arr_at(&["boot", "efi", "boot_order"]);
-        let ok = order
-            .iter()
-            .all(|n| n.as_str().is_some_and(|n| numbers.contains(&n)));
-        let ok = ok && numbers.len() == entries.len() && order.is_empty() == entries.is_empty();
-        self.need(ok, "/boot/efi/boot_order", "doesn't fit the entries");
-        for (k, e) in entries.iter().enumerate() {
-            let path = format!("/boot/efi/entries/{k}");
-            let part = |k: &str| e.get("partition").and_then(|p| p.get(k));
-            let name = part("device").and_then(Value::as_str).unwrap_or("");
-            let file = e.get_str("file").unwrap_or("").replace('\\', "/");
-            let file = file.strip_prefix('/').unwrap_or("");
-            let ok = has(name, file);
-            self.need(
-                ok,
-                &format!("{path}/file"),
-                "isn't in the list of the ESP's files",
-            );
-            let dot = file.len().checked_sub(4).and_then(|n| file.get(n..));
-            let loader = dot.is_some_and(|d| d.eq_ignore_ascii_case(".efi"));
-            self.need(loader, &format!("{path}/file"), "isn't a .efi file");
-            let text = e.get_str("description").unwrap_or("");
-            let ok = (1..=64).contains(&text.chars().count());
-            self.need(
-                ok,
-                &format!("{path}/description"),
-                "isn't 1 to 64 characters",
-            );
-            let disks = layout.arr_at(&["storage", "disks"]).iter();
-            let mut all = disks.flat_map(|d| d.arr_at(&["partitions"]).iter());
-            let real = all.find(|p| p.get_str("name") == Some(name));
-            let same = |k: &str| {
-                let want = real.and_then(|r| r.get_u64(k));
-                want.is_some() && part(k).and_then(Value::as_u64) == want
-            };
-            let ok = ["number", "start_lba", "sectors"].iter().all(|k| same(k));
-            self.need(
-                ok,
-                &format!("{path}/partition"),
-                "isn't as the partition is",
-            );
-        }
+        let ok = ["number", "start_lba", "sectors"].into_iter().all(same);
+        let at = format!("{path}/partition");
+        self.need(ok, &at, "isn't as the partition is");
     }
 }
 

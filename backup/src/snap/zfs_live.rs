@@ -1,12 +1,13 @@
 //! ZFS snapshots made and removed (Linux, as root, in the run's mount
 //! namespace: `ns::enter` first), as zfs.rs listed them, per pool:
 //!
-//! 1. none of the names there yet (`zfs list -t snapshot -d 1 DS...`): a snapshot of
-//!    this run's name that this run didn't make is never taken for its;
+//! 1. none of the names there yet (`zfs list -t snapshot -d 1 DS...`): a
+//!    snapshot of this run's name that this run didn't make is never taken
+//!    for its own;
 //! 2. one `zfs snapshot DS@bko-backup-<stamp> ...` naming every dataset
 //!    (atomic across them);
 //! 3. each snapshot mounted read-only at `/run/bko-backup/zfs/N` (`mount
-//!    -n -t zfs -o ro,nodev,nosuid,noexec DS@SNAP`: the system's mount
+//!    -n -t zfs -o ro,nodev,nosuid,noexec -- DS@SNAP AT`: the system's mount
 //!    helper, as the system mounts its datasets, so a dataset's `SELinux`
 //!    `context` properties apply as they do to its live mount; snapshots
 //!    mount as legacy datasets do, without `zfsutil`), made private, and
@@ -28,11 +29,30 @@ use std::time::Duration;
 /// Where the snapshots are mounted.
 pub const VIEW_DIR: &str = "/run/bko-backup/zfs";
 
+/// How long one command may take.
 const T: Duration = Duration::from_secs(300);
 
 /// The mount options of a snapshot's view.
 pub const VIEW_OPTIONS: &str = "ro,nodev,nosuid,noexec";
 
+/// A command's arguments: FIRST, then NAMES.
+fn with_names<'a>(first: &[&'a str], names: &'a [String]) -> Vec<&'a str> {
+    let names = names.iter().map(String::as_str);
+    first.iter().copied().chain(names).collect()
+}
+
+/// What the system's tool NAME prints, run with ARGS; Err: why it failed.
+fn must_run(name: &str, args: &[&str]) -> Result<String, String> {
+    let o = tool::system(name, args, T)?;
+    if o.ok() {
+        Ok(o.stdout)
+    } else {
+        Err(o.why(&tool::shown(name, args)))
+    }
+}
+
+/// D made, and what is missing above it, closed to every other user (what is
+/// there already stays as it is).
 fn make_dir_700(d: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
@@ -44,56 +64,51 @@ fn make_dir_700(d: &Path) -> Result<(), String> {
 
 /// The mount on top at exactly AT in this namespace.
 fn mount_at(at: &str) -> Result<Option<bko_holt::mounts::Mount>, String> {
-    let t = crate::ns::read_lossy("/proc/thread-self/mountinfo")
+    let table = crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map_err(|e| format!("mountinfo: {e}"))?;
-    Ok(bko_holt::mounts::parse_mountinfo(&t)
+    // The last one listed is on top.
+    Ok(bko_holt::mounts::parse_mountinfo(&table)
         .into_iter()
-        .rev()
-        .find(|m| m.target == at))
+        .rfind(|m| m.target == at))
 }
 
-/// Which of NAMES (`DS@SNAP`, of the datasets DATASETS) are there: the
-/// datasets' snapshots (`zfs list -H -t snapshot -o name -d 1 DS...`).
+/// Which of NAMES (`DS@SNAP`, of the datasets DATASETS) are there, by the
+/// list of the datasets' own snapshots (`-d 1`: none of a dataset below).
 fn existing(datasets: &[String], names: &[String]) -> Result<Vec<String>, String> {
-    let mut args = vec!["list", "-H", "-t", "snapshot", "-o", "name", "-d", "1"];
-    args.extend(datasets.iter().map(String::as_str));
-    let o = tool::system("zfs", &args, T)?;
-    if !o.ok() {
-        return Err(o.why(&tool::shown("zfs", &args)));
-    }
-    Ok(o.stdout
+    let list = ["list", "-H", "-t", "snapshot", "-o", "name", "-d", "1"];
+    Ok(must_run("zfs", &with_names(&list, datasets))?
         .lines()
-        .filter(|l| names.iter().any(|n| n == l))
+        .filter(|line| names.iter().any(|name| name == line))
         .map(str::to_string)
         .collect())
 }
 
 /// The facts zfs.rs plans from, for the datasets DATASETS (zfs.rs's
-/// `wanted`): their pools' room and each dataset's `used`, `quota` and
-/// `keystatus`.  What can't be read is left out (read live, said).
+/// `wanted`): their pools' room and what `GET_PROPS` tells of each dataset.
+/// What can't be read is left out (read live, said).
 pub fn facts(datasets: &[String]) -> super::zfs::Facts {
-    let mut f = super::zfs::Facts::default();
+    // autorewritten
     if datasets.is_empty() || tool::which("zfs").is_none() {
-        return f;
+        return super::zfs::Facts::default();
     }
-    let pools = super::zfs::pools(datasets);
-    let mut args = vec!["list", "-Hp", "-o", "name,size,free"];
-    args.extend(pools.iter().map(String::as_str));
-    if let Ok(o) = tool::system("zpool", &args, T) {
-        f.pools = super::zfs::parse_pools(&o.stdout);
-    }
-    let mut args = vec![
+    // One that fails over one name has still printed the others'.
+    let printed =
+        |name, args: &[&str]| tool::system(name, args, T).map_or(String::new(), |o| o.stdout);
+    let list = ["list", "-Hp", "-o", "name,size,free"];
+    let room = printed("zpool", &with_names(&list, &super::zfs::pools(datasets)));
+    let get = [
         "get",
         "-Hp",
         "-o",
         "name,property,value",
         super::zfs::GET_PROPS,
     ];
-    args.extend(datasets.iter().map(String::as_str));
-    if let Ok(o) = tool::system("zfs", &args, T) {
-        f.datasets = super::zfs::parse_get(&o.stdout);
+    let properties = printed("zfs", &with_names(&get, datasets));
+    super::zfs::Facts {
+        pools: super::zfs::parse_pools(&room),
+        datasets: super::zfs::parse_get(&properties),
+        ..Default::default()
     }
-    f
 }
 
 /// One pool's part.

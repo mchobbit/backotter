@@ -295,6 +295,7 @@ fn no_file_system(work: &Work<'_>, name: &str) -> Option<(&'static str, &'static
 /// Records that disagree, a file system that can't be made, or a UUID that
 /// is missing where something names it.
 pub(super) fn plan(work: &mut Work<'_>) -> Result<(), Refusal> {
+    // autoreviewed: original kept
     members(work);
     for (name, row) in rows(work)? {
         one(work, name, &row)?;
@@ -315,85 +316,68 @@ pub(super) fn plan(work: &mut Work<'_>) -> Result<(), Refusal> {
 
 /// The partitions that are PVs of a group in the layout.
 fn members(work: &mut Work<'_>) {
-    let mut all = Vec::new();
-    for g in &work.volumes.groups {
-        for p in g.arr_at(&["physical_volumes"]) {
-            if let (Some(d), Some(id)) = (p.get_str("device"), p.get_str("id")) {
-                all.push((d.to_string(), id.to_string()));
-            }
-        }
-    }
+    // autorewritten
+    let groups = work.volumes.groups.iter();
+    let all: Vec<(String, String)> = groups
+        .flat_map(|g| g.arr_at(&["physical_volumes"]))
+        .filter_map(|p| Some((p.get_str("device")?.into(), p.get_str("id")?.into())))
+        .collect();
     for (device, uuid) in all {
         let path = format!("{}/content/uuid", work.path(&device));
+        work.marks.value(path, Whence::Derived, "the volume group");
         let content = Content {
             kind: "LVM2_member".into(),
             uuid,
             ..Content::default()
         };
-        work.marks.value(path, Whence::Derived, "the volume group");
         work.contents.insert(device, content);
     }
 }
 
+/// WHAT is one thing by one record, but another by another: A and B are the value and its
+/// source.  SET is the answer that would settle it.
 pub(super) fn disagree(what: &str, a: (&str, &str), b: (&str, &str), set: Option<&str>) -> Refusal {
-    let set = set.map_or_else(String::new, |s| {
-        format!(".  If one is right, give `--set {s}=...`")
-    });
-    Refusal::new(
-        "records_disagree",
-        format!(
-            "{what} is {} by {}, but {} by {}{set}",
-            show(a.0.as_bytes()),
-            a.1,
-            show(b.0.as_bytes()),
-            b.1
-        ),
-    )
+    let [a, b] = [a, b].map(|(value, source)| format!("{} by {source}", show(value.as_bytes())));
+    let set = set.map(|s| format!(".  If one is right, give `--set {s}=...`"));
+    let set = set.unwrap_or_default();
+    Refusal::new("records_disagree", format!("{what} is {a}, but {b}{set}"))
 }
 
 /// The content of the device NAME, by its row in the mountlist.
 fn one(work: &mut Work<'_>, name: String, of: &Placed<'_>) -> Result<(), Refusal> {
-    let facts = work.facts;
+    // autorewritten
     let (row, mount, kind) = (of.row, of.row.mount.as_str(), of.kind);
-    let path = mount.starts_with('/');
+    let is_path = mount.starts_with('/');
     if let Some(listed) = &row.listed {
-        work.marks.note(
-            "mount_point",
-            format!(
-                "mountlist.txt has {} for {}, which was at {}: Mondo took another line of \
-                 /etc/fstab for it",
-                show(listed.as_bytes()),
-                work.called(&name),
-                show(mount.as_bytes())
-            ),
+        let text = format!(
+            "mountlist.txt has {} for {}, which was at {}: Mondo took another line of /etc/fstab \
+             for it",
+            show(listed.as_bytes()),
+            work.called(&name),
+            show(mount.as_bytes())
         );
+        work.marks.note("mount_point", text);
     }
+
     let mut by: Vec<&'static str> = Vec::new();
     if let Some(m) = of.on.first() {
         if m.fstype != kind {
             let what = format!("the file system of {}", work.called(&name));
-            return Err(disagree(
-                &what,
-                (kind, MOUNTLIST),
-                (&m.fstype, "mount"),
-                None,
-            ));
+            let mount = (m.fstype.as_str(), "mount");
+            return Err(disagree(&what, (kind, MOUNTLIST), mount, None));
         }
         by.push("mount");
     }
-    let mut lines = facts.fstab.here().into_iter().flatten();
-    if let Some(l) = lines.find(|l| l.file == mount && path) {
+    let mut lines = work.facts.fstab.here().into_iter().flatten();
+    if let Some(l) = lines.find(|l| is_path && l.file == mount) {
         if !refuse::type_agrees(&l.fstype, kind) {
             let what = format!("the file system at {}", show(mount.as_bytes()));
-            return Err(disagree(
-                &what,
-                (kind, MOUNTLIST),
-                (&l.fstype, "/etc/fstab"),
-                None,
-            ));
+            let fstab = (l.fstype.as_str(), "/etc/fstab");
+            return Err(disagree(&what, (kind, MOUNTLIST), fstab, None));
         }
         by.push("fstab");
     }
+
     if !refuse::can_make(kind) {
         // One with files has been refused; this one is made empty.
         return Ok(());
@@ -407,9 +391,10 @@ fn one(work: &mut Work<'_>, name: String, of: &Placed<'_>) -> Result<(), Refusal
     let (uuid, label) = names_of(work, row, mount, &name, kind)?;
     let content = Content {
         kind: kind.into(),
+        // `uuids` finds the others.
         uuid: uuid.unwrap_or_default(),
         label,
-        mount: path.then(|| mount.into()),
+        mount: is_path.then(|| mount.into()),
         ..Content::default()
     };
     work.contents.insert(name, content);
@@ -419,13 +404,14 @@ fn one(work: &mut Work<'_>, name: String, of: &Placed<'_>) -> Result<(), Refusal
 /// The fewest bytes a file system of KIND can be made in, where that is the
 /// same whatever is in it.
 fn least(kind: &str) -> Option<u64> {
+    // autorewritten
     match kind {
         "xfs" => Some(16 * MIB),
         // mkswap: 10 pages.
         "swap" => Some(40 << 10),
         "vfat" => Some(64 << 10),
         // `EXT_BLOCKS` of the smallest.
-        "ext2" | "ext3" | "ext4" => Some(EXT_BLOCKS << 10),
+        "ext2" | "ext3" | "ext4" => Some(EXT_BLOCKS * EXT_LEAST),
         "btrfs" => Some(btrfs::LEAST),
         "f2fs" => Some(mkfs::F2FS_LEAST),
         // By its segments, which come later.
@@ -434,25 +420,22 @@ fn least(kind: &str) -> Option<u64> {
     }
 }
 
+/// The device CALLED so has DEVICE bytes, and a KIND needs LEAST.
 pub(super) fn small(called: &str, kind: &str, device: u64, least: u64) -> Refusal {
-    Refusal::new(
-        "fs_small",
-        format!(
-            "{called} is {kind} on {} KiB; it can't be made on less than {} KiB",
-            device / 1024,
-            least / 1024
-        ),
-    )
+    let (device, least) = (device / 1024, least / 1024);
+    let text =
+        format!("{called} is {kind} on {device} KiB; it can't be made on less than {least} KiB");
+    Refusal::new("fs_small", text)
 }
 
-/// ROW's device isn't in the layout.  That is right for a disk left out.
+/// ROW's device isn't in the layout.  That is right for a disk left out, and for an LV:
+/// its group is made whole or not at all.
 fn missing(work: &Work<'_>, row: &MountRow) -> Result<(), Refusal> {
-    let name = row.device.strip_prefix("/dev/").unwrap_or("");
-    let Some((disk, _)) = super::disks::split(name) else {
-        // An LV: its group is made whole or not at all.
-        return Ok(());
-    };
-    if !work.disks.iter().any(|d| d.name == disk) {
+    // autorewritten
+    let name = row.device.strip_prefix("/dev/").unwrap_or_default();
+    let disk = super::disks::split(name).map(|(disk, _)| disk);
+    let made = disk.is_some_and(|disk| work.disks.iter().any(|d| d.name == disk));
+    if !made {
         return Ok(());
     }
     Err(Refusal::new(
@@ -463,6 +446,7 @@ fn missing(work: &Work<'_>, row: &MountRow) -> Result<(), Refusal> {
 
 /// The bytes that the label of a KIND has room for.
 fn longest(kind: &str) -> usize {
+    // autoreviewed: original kept
     match kind {
         "xfs" => 12,
         "vfat" => 11,
@@ -474,12 +458,6 @@ fn longest(kind: &str) -> usize {
     }
 }
 
-/// What mkfs.fat takes for a label, whatever the locale.
-fn fat_label(l: &str) -> bool {
-    let ok = |b: u8| (b' '..=b'~').contains(&b) && !b"*?.,;:/\\|+=<>[]\"".contains(&b);
-    !l.starts_with(' ') && l.bytes().all(ok)
-}
-
 /// UUID and label of ROW's file system, from the mountlist and fstab.
 fn names_of(
     work: &mut Work<'_>,
@@ -488,106 +466,146 @@ fn names_of(
     name: &str,
     kind: &str,
 ) -> Result<(Option<String>, Option<String>), Refusal> {
-    let facts = work.facts;
-    let at = work.path(name);
-    let called = work.called(name);
-    let id = row.id.as_deref();
-    // The last column has what fstab goes by.
-    let lines = facts.fstab.here().into_iter().flatten();
-    let all: Vec<_> = lines
-        .filter(|l| {
-            if mount.starts_with('/') {
-                l.file == mount
-            } else {
-                l.fstype == "swap"
-            }
-        })
-        .collect();
-    let own = all.iter().find(|l| names(l, row));
+    // autorewritten
+    let line = line_of(work, row, mount, name, kind);
+    let label = label_of(work, line, mount, name, kind)?;
+
+    // The last column of the mountlist has what fstab goes by.  Mindi takes the value of
+    // `PARTUUID=` and `PARTLABEL=` for a UUID or a label too.
+    let of_partition = |id: &str| {
+        let tags = ["PARTUUID", "PARTLABEL"].into_iter();
+        let mut values = tags.filter_map(|t| refs::tag(&line?.spec, t));
+        values.any(|v| v.eq_ignore_ascii_case(id))
+    };
+    let id = row.id.as_deref().filter(|i| Some(*i) != label.as_deref());
+    let recorded = id.filter(|i| !of_partition(i));
+    let recorded = recorded.and_then(|i| fs_uuid(kind, i));
+    let listed = named(work, line, "UUID", name, kind).and_then(|u| fs_uuid(kind, &u));
+
+    let uuid = uuid_of(work, name, kind, recorded, listed)?;
+    Ok((uuid, label))
+}
+
+/// The line of fstab for ROW, a KIND on the device NAME that was at MOUNT.
+fn line_of<'a>(
+    work: &Work<'a>,
+    row: &MountRow,
+    mount: &str,
+    name: &str,
+    kind: &str,
+) -> Option<&'a FstabLine> {
+    // autorewritten
+    let is_path = mount.starts_with('/');
+    let lines = work.facts.fstab.here().into_iter().flatten();
+    let all: Vec<_> = if is_path {
+        lines.filter(|l| l.file == mount).collect()
+    } else {
+        lines.filter(|l| l.fstype == "swap").collect()
+    };
+    if let Some(own) = all.iter().find(|l| names(l, row)) {
+        return Some(own);
+    }
     // One line for the mount point is this row's, whatever it says; of two
     // only the one that says so.
-    let one = all
-        .first()
-        .filter(|_| all.len() == 1 && mount.starts_with('/'))
-        .filter(|l| kind != btrfs::KIND || !btrfs::others(work, name, l));
-    let line = own.or(one).copied();
-    let spec = |tag| line.and_then(|l| refs::tag(&l.spec, tag));
-    // Each line of a btrfs can name it another way.
-    let other = |tag| {
-        let btrfs = kind == btrfs::KIND;
-        btrfs.then(|| btrfs::named_by(work, name, tag)).flatten()
-    };
-    let (other_label, other_uuid) = (other("LABEL"), other("UUID"));
-    let mut label = spec("LABEL").or(other_label).map(|l| (l, "/etc/fstab"));
-    if mount == "/" && label.is_none() {
-        label = refs::root(facts, "LABEL").map(|l| (l, "the kernel command line"));
+    match all[..] {
+        [one] if is_path && !(kind == btrfs::KIND && btrfs::others(work, name, one)) => Some(one),
+        _ => None,
     }
-    if let Some((l, source)) = &label {
-        if l.is_empty() || l.len() > longest(kind) {
-            return Err(NotUnderstood {
-                what: (*source).into(),
-                line: line.map_or(0, |l| l.line),
-                text: format!("a label of {} bytes, on {kind}", l.len()),
-            }
-            .into());
-        }
-        if kind == "vfat" && !fat_label(l) {
-            return Err(NotUnderstood {
-                what: (*source).into(),
-                line: line.map_or(0, |l| l.line),
-                text: format!("the label {l}, which mkfs.fat doesn't take"),
-            }
-            .into());
-        }
-        work.marks
-            .value(format!("{at}/content/label"), Whence::File, source);
-    }
-    let label = label.map(|l| l.0);
+}
 
-    let recorded = id.filter(|i| Some(*i) != label.as_deref());
-    // Mindi takes the value of `PARTUUID=` and `PARTLABEL=` for one of these.
-    let parts = [spec("PARTUUID"), spec("PARTLABEL")];
-    let mut parts = parts.iter().flatten();
-    let recorded = recorded.filter(|i| !parts.any(|p| p.eq_ignore_ascii_case(i)));
-    let recorded = recorded.and_then(|i| fs_uuid(kind, i));
-    let listed = spec("UUID").or(other_uuid);
-    let listed = listed.and_then(|u| fs_uuid(kind, &u));
+/// What fstab has after TAG for the KIND on the device NAME, whose line is LINE.  Each line
+/// of a btrfs can name it another way.
+fn named(
+    work: &Work<'_>,
+    line: Option<&FstabLine>,
+    tag: &str,
+    name: &str,
+    kind: &str,
+) -> Option<String> {
+    // autorewritten
+    let own = line.and_then(|l| refs::tag(&l.spec, tag));
+    if own.is_none() && kind == btrfs::KIND {
+        return btrfs::named_by(work, name, tag);
+    }
+    own
+}
+
+/// The label of the KIND on the device NAME, which was at MOUNT and has LINE in fstab.
+fn label_of(
+    work: &mut Work<'_>,
+    line: Option<&FstabLine>,
+    mount: &str,
+    name: &str,
+    kind: &str,
+) -> Result<Option<String>, Refusal> {
+    // autorewritten
+    let mut found = named(work, line, "LABEL", name, kind).map(|l| (l, "/etc/fstab"));
+    if found.is_none() && mount == "/" {
+        let label = refs::root(work.facts, "LABEL");
+        found = label.map(|l| (l, "the kernel command line"));
+    }
+    let Some((label, source)) = found else {
+        return Ok(None);
+    };
+    let odd = if label.is_empty() || label.len() > longest(kind) {
+        Some(format!("a label of {} bytes, on {kind}", label.len()))
+    } else if kind == "vfat" && !fat_label(&label) {
+        Some(format!("the label {label}, which mkfs.fat doesn't take"))
+    } else {
+        None
+    };
+    if let Some(text) = odd {
+        let (what, line) = (source.into(), line.map_or(0, |l| l.line));
+        return Err(NotUnderstood { what, line, text }.into());
+    }
+    let path = format!("{}/content/label", work.path(name));
+    work.marks.value(path, Whence::File, source);
+    Ok(Some(label))
+}
+
+/// The UUID of the KIND on the device NAME: the user's, else the one that the mountlist
+/// has RECORDED and fstab has LISTED, if they agree.
+fn uuid_of(
+    work: &mut Work<'_>,
+    name: &str,
+    kind: &str,
+    recorded: Option<String>,
+    listed: Option<String>,
+) -> Result<Option<String>, Refusal> {
+    // autorewritten
+    let called = work.called(name);
     let set = format!("{called}.fs-uuid");
-    let path = format!("{at}/content/uuid");
+    let path = format!("{}/content/uuid", work.path(name));
     if let Some(given) = work.asked.get(&set) {
         let Some(given) = fs_uuid(kind, given) else {
             let text = format!("--set {set}={given}: that isn't the UUID of a {kind}");
             return Err(Refusal::new(USAGE, text));
         };
-        let backup = recorded
-            .map(|r| (r, MOUNTLIST))
-            .or(listed.map(|l| (l, "/etc/fstab")));
-        let backup = backup.as_ref().map(|(b, s)| (b.as_str(), *s));
+        let listed = || Some((listed.as_deref()?, "/etc/fstab"));
+        let backup = recorded.as_deref().map(|r| (r, MOUNTLIST)).or_else(listed);
         work.marks.answered(&set, path, &given, backup);
-        return Ok((Some(given), label));
+        return Ok(Some(given));
     }
-    let uuid = match (recorded, listed) {
+    match (&recorded, &listed) {
         (Some(r), Some(l)) if r != l => {
             let what = format!("the UUID of {called}");
-            return Err(disagree(
-                &what,
-                (&r, MOUNTLIST),
-                (&l, "/etc/fstab"),
-                Some(&set),
-            ));
+            let (r, l) = ((r.as_str(), MOUNTLIST), (l.as_str(), "/etc/fstab"));
+            return Err(disagree(&what, r, l, Some(&set)));
         }
-        (Some(r), l) => {
+        (Some(_), l) => {
             let by: &[&str] = if l.is_some() { &["fstab"] } else { &[] };
             work.marks.checked(path, Whence::Record, MOUNTLIST, by);
-            Some(r)
         }
-        (None, Some(l)) => {
-            work.marks.value(path, Whence::File, "/etc/fstab");
-            Some(l)
-        }
-        (None, None) => None,
-    };
-    Ok((uuid, label))
+        (None, Some(_)) => work.marks.value(path, Whence::File, "/etc/fstab"),
+        (None, None) => {}
+    }
+    Ok(recorded.or(listed))
+}
+
+/// What mkfs.fat takes for a label, whatever the locale.
+fn fat_label(l: &str) -> bool {
+    let ok = |b: u8| matches!(b, b' '..=b'~') && !b"*?.,;:/\\|+=<>[]\"".contains(&b);
+    !l.starts_with(' ') && l.bytes().all(ok)
 }
 
 /// The UUIDs that neither the mountlist nor fstab has.

@@ -292,18 +292,208 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::parse as json;
+    use crate::load::layout::{Layout, sample};
+    use crate::load::{Parsed, Stage, commands, parse_args, target::Mapping};
 
     #[test]
     fn tree_esp_paths() {
-        assert!(is_tree_esp_path(
-            "/run/bko-esp/0b0b0b0b-0000-4000-8000-000000000001"
-        ));
-        assert!(is_tree_esp_path("/run/bko-esp/sdb1"));
-        assert!(!is_tree_esp_path("/run/bko-esp"));
-        assert!(!is_tree_esp_path("/run/bko-esp/"));
-        assert!(!is_tree_esp_path("/run/bko-esp/.."));
-        assert!(!is_tree_esp_path("/run/bko-esp/a/b"));
-        assert!(!is_tree_esp_path("/run/bko-espx/a"));
-        assert!(!is_tree_esp_path("/boot/efi"));
+        for name in ["0b0b0b0b-0000-4000-8000-000000000001", "sd_B.1", "..."] {
+            assert!(is_tree_esp_path(&format!("/run/bko-esp/{name}")), "{name}");
+        }
+        for rest in ["", "/", "/.", "/..", "/a/b", "//a", "/a b", "/é", "x"] {
+            assert!(!is_tree_esp_path(&format!("/run/bko-esp{rest}")), "{rest}");
+        }
+        assert!(!is_tree_esp_path("/mnt/run/bko-esp/a"));
+    }
+
+    /// V with CHANGES made, each `PATH = JSON`, one a line.
+    fn with(v: &Value, changes: &str) -> Value {
+        let mut v = v.clone();
+        for (path, to) in changes.lines().filter_map(|c| c.split_once(" = ")) {
+            let path: Vec<&str> = path.split_whitespace().collect();
+            let (key, parent) = path.split_last().unwrap();
+            v.at_mut(parent).expect(to).put(key, json(to).expect(to));
+        }
+        v
+    }
+
+    /// Two disks with ESPs, for `small`.
+    const DISKS: [&str; 2] = [
+        r#"{"name": "vdc", "kind": "disk", "size_bytes": 1073741824, "logical_sector_size": 512, "content": null,
+            "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1f2e3d4d"}, "partitions": [
+              {"name": "vdc1", "number": 1, "start_lba": 2048, "sectors": 204800, "type": "0xef", "content": {"type": "vfat", "uuid": "c1c1-c1c1"}},
+              {"name": "vdc2", "number": 2, "start_lba": 206848, "sectors": 204800, "type": "0xef", "content": {"type": "vfat", "uuid": "c2c2-c2c2"}}]}"#,
+        r#"{"name": "vdd", "kind": "disk", "size_bytes": 1073741824, "logical_sector_size": 512, "content": null,
+            "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1f2e3d4e"}, "partitions": [
+              {"name": "vdd1", "number": 1, "start_lba": 2048, "sectors": 204800, "type": "0xef", "content": {"type": "vfat", "uuid": "d1d1-d1d1"}}]}"#,
+    ];
+
+    /// `bios_mbr` with vdc, restored onto vdy, and vdd, which isn't.  The
+    /// backup has their ESPs under `TREE_ESP_DIR`, in no order: vdd1 at a,
+    /// vdc1 at b, vdc2 at c.
+    fn small() -> Value {
+        let mut v = json(&sample::bios_mbr()).unwrap();
+        let disks = v.at_mut(&["storage", "disks"]);
+        let disks = disks.and_then(Value::as_array_mut).unwrap();
+        disks.extend(DISKS.map(|d| json(d).unwrap()));
+        with(
+            &v,
+            r#"storage backup_sources = [{"path": "/run/bko-esp/b", "device": "vdc1", "fstype": "vfat", "from": null, "mount": {"options": "ro,umask=0077"}}, {"path": "/run/bko-esp/c", "device": "vdc2", "fstype": "vfat"}, {"path": "/run/bko-esp/a", "device": "vdd1", "fstype": "vfat"}]"#,
+        )
+    }
+
+    /// What the plan of V has of its ESPs: the steps that mount a vfat, ask
+    /// for a mount point or remove a directory, each with a `#`, the tools it
+    /// may lack and its `why`; then the notes.
+    fn planned(v: &Value, args: &[&str]) -> Vec<String> {
+        // autorewritten
+        let layout = Layout::from_json(v.clone()).unwrap();
+        let args = [&["l.json"], args].concat();
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let Ok(Parsed::Run(opts)) = parse_args(&args) else {
+            panic!("{args:?}")
+        };
+        let pairs = vec![("vda".into(), "vdx".into()), ("vdc".into(), "vdy".into())];
+        let mapping = Mapping {
+            pairs,
+            ..Mapping::default()
+        };
+        let mut plan = commands::build(&layout, &opts, &mapping);
+        let mut got = Vec::new();
+        for c in [Stage::Mount, Stage::Boot].map(|s| plan.stage(s)).concat() {
+            let step = c.argv.join(" ");
+            let words = ["mount -t vfat ", "mountpoint -q ", "rmdir "];
+            if words.iter().any(|w| step.contains(w)) {
+                let (lacks, why) = (c.may_lack.concat(), c.why.unwrap_or_default());
+                got.push(format!("{step} #{lacks} {why}"));
+            }
+        }
+        plan.notes.retain(|n| n.starts_with("the ESP "));
+        got.extend(plan.notes);
+        got
+    }
+
+    #[test]
+    fn tree_esps_are_filled_and_taken_away() {
+        // autorewritten
+        let want = r#"mount -t vfat -o umask=0077 /dev/vdy1 /mnt/x y/run/bko-esp/b # vdc1: an ESP the installed system never mounts (a RAID's copy, proxmox-boot-tool's), filled from the backup's /run/bko-esp/b; unmounted again before the boot stage
+mount -t vfat -o defaults /dev/vdy2 /mnt/x y/run/bko-esp/c # vdc2: an ESP the installed system never mounts (a RAID's copy, proxmox-boot-tool's), filled from the backup's /run/bko-esp/c; unmounted again before the boot stage
+sh -c ! mountpoint -q '/mnt/x y/run/bko-esp/c' || umount '/mnt/x y/run/bko-esp/c' # the ESPs the installed system never mounts, restored: unmounted, /mnt/x y/run/bko-esp removed, /mnt/x y/run's times kept
+sh -c ! mountpoint -q '/mnt/x y/run/bko-esp/b' || umount '/mnt/x y/run/bko-esp/b' # 
+sh -c [ -d '/mnt/x y/run' ] && [ ! -L '/mnt/x y/run' ] || exit 0; r=$(mktemp) || exit 1; touch -r '/mnt/x y/run' "$r" || { rm -f "$r"; exit 1; }; { [ ! -d '/mnt/x y/run/bko-esp/b' ] || rmdir '/mnt/x y/run/bko-esp/b'; [ ! -d '/mnt/x y/run/bko-esp/c' ] || rmdir '/mnt/x y/run/bko-esp/c'; [ ! -d '/mnt/x y/run/bko-esp' ] || rmdir '/mnt/x y/run/bko-esp'; }; s=$?; touch -c -r "$r" '/mnt/x y/run'; rm -f "$r"; exit $s # 
+the ESP vdd1 the backup has at /run/bko-esp/a (one the installed system never mounts) isn't restored: its files aren't either"#;
+        let got = planned(&small(), &["--target", "/mnt/x y"]);
+        assert_eq!(got, want.lines().collect::<Vec<_>>());
+        let other = planned(&with(&small(), r#"os family = "freebsd""#), &[]).concat();
+        assert!(!other.contains("bko-esp"), "{other}");
+    }
+
+    #[test]
+    fn which_sources_are_tree_esps() {
+        // autorewritten
+        let unread = "storage disks 1 partitions 0 content = null";
+        for (change, args, steps) in [
+            ("", &[][..], 3),
+            (r#"storage backup_sources 0 path = "/bko-esp/b""#, &[], 0),
+            (r#"storage backup_sources 0 from = "/x""#, &[], 0),
+            (r#"storage backup_sources 0 fstype = "msdos""#, &[], 0),
+            ("storage backup_sources 0 fstype = null", &[], 0),
+            ("storage backup_sources 0 device = null", &[], 0),
+            // Nothing recognised on it, and restored without: `unmade`.
+            (unread, &["--accept-empty", "vdc1"], 0),
+        ] {
+            let got = planned(&with(&small(), change), args);
+            // (Elsewhere, unlisted.rs mounts it, where it was.)
+            for (at, steps) in [("bko-esp/b", steps), ("bko-esp/c", 3)] {
+                let its = |l: &&String| l.contains(at) && !l.contains("by no fstab line");
+                let n = got.iter().filter(its).count();
+                assert_eq!(n, steps, "{at}, {change}: {got:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_with_fstabs_uuid_stands_in_for_boot_efi() {
+        // autorewritten
+        let v = with(
+            &small(),
+            r#"storage fstab = [{"spec": "UUID=D1D1-D1D1", "file": "/boot/efi", "type": "vfat"}, {"spec": "UUID=\"C1C1-C1C1\"", "file": "/boot/efi//", "type": "vfat", "options": "umask=0022,ro", "resolves_to": null}, {"spec": "/dev/vda1", "file": "/srv", "type": "ext4", "options": "defaults", "resolves_to": "vda1"}]"#,
+        );
+        let usual = Some(("umask=0022,noatime", 1));
+        let by_id = r#"storage fstab 1 spec = "/dev/disk/by-uuid/c1c1-c1c1""#;
+        let bare = "storage fstab 1 options = null";
+        let vdc2 = r#"storage fstab 0 spec = "UUID=c2c2-c2c2""#;
+        // vdd1, not restored, is now the first copy with the UUID.
+        let hidden = r#"storage disks 2 partitions 0 content uuid = "c1c1-c1c1""#;
+        for (change, want) in [
+            ("", usual),
+            (by_id, usual),
+            (r#"storage fstab 1 type = "auto""#, usual),
+            (bare, Some(("defaults,noatime", 1))),
+            (vdc2, Some(("defaults,noatime", 2))),
+            (r#"storage fstab 1 spec = "PARTUUID=c1c1-c1c1""#, None),
+            (r#"storage fstab 1 spec = "UUID=c1c1""#, None),
+            (r#"storage fstab 1 type = "ext4""#, None),
+            (r#"storage fstab 1 file = "/boot/efi2""#, None),
+            (r#"storage fstab 0 resolves_to = "vdd1""#, None),
+            (r#"storage fstab 1 resolves_to = "vdd1""#, None),
+            // Something else is mounted there.
+            (r#"storage fstab 2 file = "/boot/efi""#, None),
+            (hidden, None),
+            (r#"os family = "freebsd""#, None),
+        ] {
+            let mut got = planned(&with(&v, change), &["--target", "/mnt/x y"]);
+            got.retain(|l| l.contains("mountpoint -q '/mnt/x y/boot/efi' "));
+            let want = want.map(|(options, n)| format!("sh -c mountpoint -q '/mnt/x y/boot/efi' || mount -t vfat -o {options} /dev/vdy{n} '/mnt/x y/boot/efi' #mountpoint vdc{n}, an ESP copy the backup has, with the UUID fstab names for /boot/efi: the ESP that had it was on a disk missing from the backup"));
+            assert_eq!(got, Vec::from_iter(want), "{change}");
+        }
+        // The time option, and why.
+        let got = planned(&with(&v, "storage sys_tz_minuteswest = -60"), &[]);
+        let got = got.join("\n");
+        for timed in [
+            ",noatime,time_offset=60 ",
+            "backup; time_offset=60: ",
+            " kept /boot/efi's FAT ",
+        ] {
+            assert!(got.contains(timed), "{timed}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_gpt_auto_esp_is_mounted_where_it_was() {
+        // autorewritten
+        let v = with(
+            &small(),
+            r#"storage backup_sources = [{"path": "/efi", "device": "vdc1"}, {"path": "/efi", "device": "vdc2"}, {"path": "/efi", "device": "vdd1"}, {"path": "/boot/efi", "device": "vdc1"}]
+               storage mounts = [{"target": "/srv", "options": "no"}, {"target": "/efi", "options": "ro,umask=0077", "super_options": "ro,utf8"}, {"target": "/efi", "options": "no"}]
+               boot esps = [{"mounted_at": "/efi", "device": "vdc1", "gpt_auto": true}, {"mounted_at": "/efi", "device": "vdc2", "gpt_auto": true}]"#,
+        );
+        let first = Some(("umask=0077,utf8", 1));
+        let second = Some(("umask=0077,utf8", 2));
+        let unread = "storage disks 1 partitions 0 content = null\nstorage backup_sources 0 fstype = \"vfat\"";
+        for (change, want) in [
+            ("", first),
+            ("storage mounts = []", Some(("defaults", 1))),
+            ("boot esps 0 gpt_auto = false", second),
+            (r#"boot esps 0 device = "vdd1""#, second),
+            (r#"boot esps 0 mounted_at = "/boot/efi""#, second),
+            ("boot esps 0 mounted_at = null", second),
+            (r#"storage backup_sources 0 path = "/boot""#, second),
+            // Nothing recognised on it, and restored without: `unmade`.
+            (unread, second),
+            (r#"storage fstab 1 file = "/efi/""#, None),
+            (r#"os family = "freebsd""#, None),
+        ] {
+            let want = want.map(|(options, n)| format!("mount -t vfat -o {options} /dev/vdy{n} /mnt/bko-target/efi # \nthe ESP vdc{n} is mounted at /efi for the restore, though fstab has no line for it (systemd's gpt-auto mounts it there)"));
+            let got = planned(&with(&v, change), &["--accept-empty", "vdc1"]).join("\n");
+            assert_eq!(got, want.unwrap_or_default(), "{change}");
+        }
+        // At /boot too, where fstab has no line for it.
+        let boot = "storage fstab 1 file = \"/x\"\nboot esps 0 mounted_at = \"/boot\"\nstorage backup_sources 0 path = \"/boot\"";
+        let got = planned(&with(&v, boot), &[]).join("\n");
+        for at in ["vdc1 is mounted at /boot", "vdc2 is mounted at /efi"] {
+            assert!(got.contains(at), "{at}: {got}");
+        }
     }
 }

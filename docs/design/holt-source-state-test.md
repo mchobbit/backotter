@@ -1,6 +1,6 @@
 # A source open whose state file or lock can't be used: run sheet
 
-Written 2026-12-30, **not run.** It starts only on the user's word.
+Written 2026-12-30, **run the same day (see Results).** It starts only on the user's word.
 
 What it answers: on the real stick, with a real ZFS system opened, does `fix/holt-source-state` refuse
 a dump that can't read source open's state file, and a close that can't take the lock, and do both work
@@ -72,3 +72,14 @@ Prints `pid PID`. To stop, after `ps -o pid,args -p PID` shows that it is this s
 
 Afterwards, once `both.log` says `end`: `. ~/backotter-work/holtstate.env; ssh -n m@$H.local "rm -rf ~/backotter-work/holtstate-wt"`,
 and the lines of step 4 go here, under "Results". Not tested: a restart as the way out, deepin's layers.
+
+## Results
+
+Run on 2026-12-30 on chopin at a149bac72, from gmkthree by plain commands through `ssh bigfoot`; the two runs took
+under three minutes. **Pass**, as "Pass or fail" says it:
+
+- **base**: `exit 1` with exactly the three `NOT` lines: a dump with no boot environment, a close without
+  its lock, the disks read-write.
+- **fix**: `exit 0`, nine `ok` lines: the dump refused, the close refused with the reason on the screen,
+  the disks still read-only; with the file and the lock put right, dump and close work.
+- Both: `all_same: true`, `clean_poweroff: true`.

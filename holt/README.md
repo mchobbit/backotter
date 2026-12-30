@@ -1165,7 +1165,11 @@ Four things differ:
       `/boot` after that, so none at all if it had only that one.  Nothing says so.
   - If two providers' backups in one folder are one file by a second name, and at least
     one of the names changes, the second provider gets a new file (mode 600).  A warning
-    says so.
+    says so.  If the names change again in a third run, the shared file can lose its
+    flags, and nothing says so.
+  - If a run is cut, two providers' backups are linked (by a link or a hard link), and the
+    next run has other names, a file can lose its flags, or be a new one (mode 600),
+    without a warning.
   - Two providers' backups can be one file: by a link that stays, or by a second name in
     the same folder.  Then, where both names stay, one of them has the other's metadata.
     After `/var/backups` and `/boot` are both done, `load` reads each backup that has a

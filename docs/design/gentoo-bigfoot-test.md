@@ -10,8 +10,8 @@ What it answers:
 2. Does each of the nine fixes of `fix/gentoo-faults` do what it says, in a
    real restore, beside a restore by the bko-holt from before the fixes?
 
-The user's OK for the fixes that change what a restore writes (probably 5, 6
-and 7) rests on the second answer. This test merges nothing.
+The user's OK for the fixes that change what a restore writes (5, 6 and 7)
+rests on the second answer; the other six are merged without it. This test merges nothing.
 
 ## Rules it keeps
 
@@ -104,26 +104,40 @@ after the restore, and `in-rescuer.py` works inside it:
 - A real power cut: the programs are killed, the machine isn't.
 - SELinux itself: the guests have none. The label is only an attribute here.
 - Secure Boot, and real hardware (BackShot1 on the A100).
+- Today's `main` with the fixes: both sides are on `abd001100`. The usual
+  HoltTest2 runs after the merge cover that.
+- A stop of bko-holt alone while ugrd goes on (here all is killed at once). If
+  ugrd then needs over 10 seconds to end, its folder with the key stays in
+  `/tmp` until the second run. Known, and left so.
+- `/etc/kernel` as an absolute symlink: known not to be handled.
+- A kernel folder made by hand (`version_by_entry`), an image whose symlink
+  leads out of place (load refuses it), and a clean-up that fails (the step
+  then fails): only the unit tests have these.
 - Each case on a second host. Every guest runs on one host only.
 - SticTest1, GuestTest2 and Test2's own HoltTest2 cells for Gentoo.
 
-## Look at this again when the branch is finished
+## The two commits, and what was checked
 
-On 2026-12-30, 14:56, the local `fix/gentoo-faults` (9162b6fb8) had all nine.
-GitHub's copy still was an older state, 159cb6dd6: the branch must be pushed
-first. `testvm/gentoo-faults/expect.tsv` holds what 9162b6fb8 does by its
-text; no real restore has shown it. Look at:
+- **fix = `8ceb19483`**, the finished and reviewed `fix/gentoo-faults`: one
+  commit a fault, in the order 1, 2, 3, 4, 8, 9, 5, 6, 7.
+- **base = `abd001100`**, the commit that the first of them stands on. Not a
+  newer `main`: `48a7e040b`, for one, has rewrites of `lib.rs`, `main.rs`,
+  `source/`, `probe/`, `load/trial.rs` and `other/offline.rs` that the branch
+  doesn't have. The two sides would then differ in more than the fixes, and a
+  difference in a restore wouldn't say whose it is.
 
-- Did a later commit change any of the nine? Then its rows, too.
+Checked against `8ceb19483` on 2026-12-30, by reading and by `gbt-test.sh`
+(all ok, no guest): `expect.tsv` holds as it is, and the branch doesn't touch
+`testvm/`. To know when reading the results:
+
 - **5** is mended in the dump and in load, so the two sides' dumps differ
   there (`boot.gentoo.bls.kernels[].version`, `modules_installed`). That is
-  right: each side restores from its own dump.
+  right: each side restores from its own dump. The `version` case must have no
+  `version_by_entry` in its dump: that key is for a kernel folder made by hand.
 - **7** copies all attributes but the times, for ugrd's images only, not for
   dracut's. It does so with the `cp` of the restored Gentoo, and a `cp` built
   without xattr support leaves them out and says nothing. If `xattr` on fix
   shows `lost`, look at that first.
-- Does the branch change `testvm/` (judge.py)? At 9162b6fb8 it doesn't. The
-  copy takes `testvm/` from the branch, so a change would be used: read it.
 
 ## Hosts, room, time
 
@@ -148,8 +162,8 @@ text; no real restore has shown it. Look at:
 ## Before the run
 
 1. The user's say-so, for about 35 minutes on five hosts.
-2. `fix/gentoo-faults` finished and pushed, and "Look at this again" done:
-   `expect.tsv`, and this sheet where it is wrong, corrected and committed.
+2. `fix/gentoo-faults` still at `8ceb19483` (step 2 shows it). A later commit
+   there: read it first, and correct `expect.tsv` and this sheet if need be.
 3. No farm-wide run going on (step 1 below shows it).
 
 ## The run
@@ -171,7 +185,7 @@ This changes nothing in the checkout.
 ```bash
 cat > ~/backotter-work/gbt.env <<EOF
 BASE=abd001100
-FIX=$(git -C ~/git/backotter rev-parse --verify origin/fix/gentoo-faults)
+FIX=$(git -C ~/git/backotter rev-parse --verify 8ceb19483^{commit})
 TEST=$(git -C ~/git/backotter rev-parse --verify origin/claude/gentoo-bigfoot-test-352455)
 WT=backotter-work/gbt-wt
 EOF
@@ -179,17 +193,17 @@ cat ~/backotter-work/gbt.env
 ```
 
 FIX and TEST must each show a full hash. They are fixed from here on, whatever
-is fetched later. An empty one: that branch is gone, so stop and ask.
+is fetched later. An empty one: that commit or branch is gone, so stop and ask.
 
 ```bash
-. ~/backotter-work/gbt.env; cd ~/git/backotter && git log --oneline $BASE..$FIX && git diff --stat $BASE $FIX -- holt testvm
+. ~/backotter-work/gbt.env; cd ~/git/backotter && git log --oneline $BASE..$FIX && git diff --stat $BASE $FIX -- holt testvm; echo "since then:"; git log --oneline $FIX..origin/fix/gentoo-faults
 ```
 
-Shows the nine fixes' commits, and changes only in the Gentoo files and their
-tests. BASE stays abd001100 even when `main` has some of the fixes already: it
-is the last `main` before them. If the branch has taken in newer work from
-`main`, other files show up as well: then a difference between the sides may
-be theirs, so say it in the report.
+Shows nine commits; changes in six files, all of them `gentoo_bls.rs`,
+`ugrd.rs` or `holt/README.md`; and nothing after "since then:". If something
+is there, or the branch is gone from GitHub because it was merged, FIX stays
+as it is, but say it in the report; a new commit on one of the three Gentoo
+files: stop and ask.
 
 ### 3. The hosts
 
@@ -322,7 +336,7 @@ step's end.
 ## Afterwards
 
 - Report: the tables, the comparison of step 9, what wasn't tested. Say
-  plainly which of 5, 6 and 7 need the user's OK, with what changes.
+  plainly for each of 5, 6 and 7, which need the user's OK, what changes.
 - Write the result under "Results" below, on a new branch
   `fix/gentoo-bigfoot-results` cut from
   `origin/claude/gentoo-bigfoot-test-352455`, and push it. Not on `main`.
@@ -367,12 +381,12 @@ In ~/git/backotter: git fetch origin, then read CLAUDE.md, and the run sheet:
 git show origin/claude/gentoo-bigfoot-test-352455:docs/design/gentoo-bigfoot-test.md
 Follow it from top to bottom.
 
-First check that origin/fix/gentoo-faults is finished (nine faults, each with
-its commit) and go through "Look at this again". If something there doesn't
-fit the sheet or expect.tsv, correct it before you start anything, on a branch
-fix/gentoo-bigfoot-results cut from origin/claude/gentoo-bigfoot-test-352455
-(set TEST in gbt.env to its commit), and tell me what you changed. If a fix is
-missing, stop and ask me.
+The two sides are fixed commits: abd001100 before the fixes, 8ceb19483 with
+them. Don't take a newer main for either; the sheet says why. If something
+doesn't fit the sheet or expect.tsv, correct it before you start anything, on
+a branch fix/gentoo-bigfoot-results cut from
+origin/claude/gentoo-bigfoot-test-352455 (set TEST in gbt.env to its commit),
+and tell me what you changed. If a fix is missing, stop and ask me.
 
 Bigfoot only gives the orders; no guest runs on it. No farm claim, no
 sync-hosts, no t2, nothing published, nothing merged, no commit to main or

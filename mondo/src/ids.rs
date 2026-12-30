@@ -61,27 +61,32 @@ fn text(target: &mut Target, path: &str) -> Result<Vec<u8>, String> {
     Ok(text.unwrap_or_default())
 }
 
-/// Name and number, the first and third field in both files.  NIS's `+` and
-/// `-` lines and those without a number give nobody.
+/// Name and number, the first and third field in both files.  Of two lines
+/// with one name the first counts.  A line without a name or a number gives
+/// nobody, nor does one of NIS's (`+` and `-`) or a comment.
 fn parse(text: &[u8]) -> HashMap<Vec<u8>, u32> {
+    // autorewritten
     let mut out = HashMap::new();
     for line in text.split(|&b| b == b'\n') {
         let mut fields = line.split(|&b| b == b':');
-        let (Some(name), Some(id)) = (fields.next(), fields.nth(1).and_then(number)) else {
+        let name = fields.next().unwrap_or_default();
+        if matches!(name.first(), None | Some(b'+' | b'-' | b'#')) {
             continue;
-        };
-        if !matches!(name.first(), None | Some(b'+' | b'-' | b'#')) {
+        }
+        if let Some(id) = fields.nth(1).and_then(number) {
             out.entry(name.to_vec()).or_insert(id);
         }
     }
     out
 }
 
-fn number(name: &[u8]) -> Option<u32> {
-    if !name.iter().all(u8::is_ascii_digit) {
-        return None; // parse() would take a leading '+'
+/// The number that TEXT is, if it is digits only and fits.
+fn number(text: &[u8]) -> Option<u32> {
+    // `str::parse` takes a `+` in front too.
+    if !text.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    std::str::from_utf8(name).ok()?.parse().ok()
+    std::str::from_utf8(text).ok()?.parse().ok()
 }
 
 #[cfg(test)]

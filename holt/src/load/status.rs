@@ -984,6 +984,28 @@ fn in_be_dir(p: &str, target: &str, be_dir: Option<&str>) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// The mounts of TREE (--target) as the mount row counts them: the places that
+/// have one, no other disk's and not hidden; and those of PLACES, the tree's
+/// mount points, where the mount that is seen is another disk's: (place, disk).
+fn tree_mounts<'a>(
+    sys: &Sys,
+    system: &'a target::System,
+    targets: &[String],
+    tree: &str,
+    places: &[String],
+) -> (Vec<&'a str>, Vec<(String, String)>) {
+    let all = &system.mounts;
+    let mut foreign = target::foreign_tree(sys, system, targets, tree, places);
+    foreign.retain(|(p, _)| all.iter().any(|m| m.target == *p));
+    let mounted = all
+        .iter()
+        .filter(|m| !foreign.iter().any(|(p, _)| *p == m.target))
+        .filter(|m| !target::hidden_in(all, m))
+        .map(|m| m.target.as_str())
+        .collect();
+    (mounted, foreign)
+}
+
 pub fn rows(
     layout: &Layout,
     opts: &Options,
@@ -1254,20 +1276,11 @@ pub(crate) fn read_as<'a>(
     // is one that another mount hides: theirs with another restore's tree
     // mounted over it since (audit exec-2-only).
     let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
-    let mut mounted: Vec<&str> = Vec::new();
-    let mut foreign: Vec<String> = Vec::new();
-    for m in &system.mounts {
-        if built.mount_points.contains(&m.target) {
-            if crate::mounts::hidden(&system.mounts, m) {
-                continue;
-            }
-            if let Some(d) = target::foreign_disk(sys, &system, &targets, m) {
-                foreign.push(format!("{} is {d}'s", m.target));
-                continue;
-            }
-        }
-        mounted.push(m.target.as_str());
-    }
+    let (mounted, foreign) = tree_mounts(sys, &system, &targets, &opts.target, &built.mount_points);
+    let foreign: Vec<String> = foreign
+        .iter()
+        .map(|(p, d)| format!("{p} is {d}'s"))
+        .collect();
     let unmounted_all: Vec<String> = built
         .mount_points
         .iter()
@@ -4832,6 +4845,98 @@ mod tests {
             .find(|r| r.0 == Stage::Close)
             .unwrap();
         assert_ne!(close.2, "still open", "{close:?}");
+        // A pool of vdc's there is vdc's too (2026-12-29); one of the target's isn't.
+        let zfs = "40 35 0:50 / /mnt/bko-target rw - zfs rpool/ROOT rw\n41 40 0:51 / /mnt/bko-target/boot rw - zfs rpool/boot rw\n";
+        t.file("/proc/self/mountinfo", zfs);
+        for (vdev, state) in [("vdc3", State::NotDone), ("vdb3", State::Done)] {
+            let status = format!(
+                "  pool: rpool\nconfig:\n\n\tNAME STATE\n\trpool ONLINE\n\t  /dev/{vdev} ONLINE\n\n"
+            );
+            let r = FakeRunner::default()
+                .with("zpool list -H -o name,altroot", "rpool\t/mnt/bko-target\n")
+                .with("zpool status -P", &status);
+            let r = rows(&lay, &opts_j(&["--map", "vda=vdb"]), &sys_j(&t, r)).0;
+            let r = r.into_iter().find(|r| r.0 == Stage::Mount).unwrap();
+            assert_eq!(r.1, state, "{r:?}");
+        }
+    }
+
+    /// Off Linux a mount list has no IDs, so a later mount over a place hides
+    /// what was mounted there or below: the target's own root over another tree
+    /// (another disk's or an older one) isn't the stage done, though /boot is
+    /// still in the list.  `--through restore` skipped the stage, and /boot's
+    /// files went into the root file system.
+    #[test]
+    fn a_covered_mount_is_not_the_targets_mounted_off_linux() {
+        let t = Tree::new("status-covered-off-linux");
+        let tree = "/mnt/bko-target";
+        let places = [tree.to_string(), format!("{tree}/boot")];
+        let o = opts_j(&["--map", "da0=da1"]);
+        // The row's state, the places not mounted, and those of another disk.
+        let row = |mounts: &[(&str, &str)]| {
+            let lines = mounts.iter().map(|(dev, at)| {
+                let kind = if dev.starts_with('/') { "ufs" } else { "zfs" };
+                let at = if *at == ".." { "/mnt".into() } else { format!("{tree}{at}") };
+                format!("{dev}\t{at}\t{kind}\trw\t0 0\n")
+            });
+            let list = format!("/dev/md0\t/\tufs\trw\t0 0\n{}", lines.collect::<String>());
+            let vdev = |n: &str, dev: &str| {
+                format!("  pool: {n}\nconfig:\n\n\tNAME STATE\n\t{n} ONLINE\n\t  {dev} ONLINE\n\n")
+            };
+            let pools = vdev("own", "/dev/da1p4") + &vdev("other", "/dev/da2p4");
+            let mut r = FakeRunner::default()
+                .with("sysctl -n kern.disks", "da1 da2")
+                .with("mount -p", &list)
+                .with("swapctl -l", "")
+                .with("zpool list -H -o name,altroot", "own\t/mnt/bko-target\nother\t/mnt/bko-target\n")
+                .with("zpool status -P", &pools);
+            for n in ["da1", "da2"] {
+                let size = "512\t# sectorsize\n\t1048576\t# mediasize in bytes (1.0M)";
+                r = r.with(&format!("diskinfo -v {n}"), &format!("{n}\n\t{size}\n"));
+            }
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let system = crate::other::load::scan(&s, Family::FreeBsd, &o, &[]);
+            let (up, foreign) = tree_mounts(&s, &system, &["da1".into()], tree, &places);
+            let down: Vec<&str> = places
+                .iter()
+                .filter(|p| !up.contains(&p.as_str()))
+                .map(|p| &p[tree.len()..])
+                .collect();
+            let foreign: Vec<String> = foreign
+                .iter()
+                .map(|(p, d)| format!("{}={d}", &p[tree.len()..]))
+                .collect();
+            let st = tally(places.len() - down.len(), places.len());
+            (st, down.join(" "), foreign.join(" "))
+        };
+        let own = [("/dev/da1p2", ""), ("/dev/da1p3", "/boot")];
+        let other = [("/dev/da2p2", ""), ("/dev/da2p3", "/boot")];
+        let is = |st, down: &str, foreign: &str| (st, down.to_string(), foreign.to_string());
+        let done = is(State::Done, "", "");
+        let partly = is(State::Partly, "/boot", "");
+        assert_eq!(row(&own), done);
+        assert_eq!(row(&own[..1]), partly);
+        assert_eq!(row(&other), is(State::NotDone, " /boot", "=da2 /boot=da2"));
+        // The report's: the target's root alone over the other disk's tree.
+        assert_eq!(row(&[other[0], other[1], own[0]]), partly);
+        // Its whole tree over that.
+        assert_eq!(row(&[other[0], other[1], own[0], own[1]]), done);
+        // The other's over the target's, all of it or /boot alone.
+        assert_eq!(row(&[own[0], own[1], other[0]]).0, State::NotDone);
+        assert_eq!(row(&[own[0], own[1], other[1]]), is(State::Partly, "/boot", "/boot=da2"));
+        // Its own older mounts, hidden, count no more than another's do.
+        assert_eq!(row(&[own[0], own[1], own[0]]), partly);
+        // Pools' datasets.
+        let (mine, its) = ([("own/ROOT", ""), ("own/boot", "/boot")], [("other/ROOT", ""), ("other/boot", "/boot")]);
+        assert_eq!(row(&mine), done);
+        assert_eq!(row(&its).0, State::NotDone);
+        assert_eq!(row(&[its[0], its[1], mine[0]]), partly);
+        // A disk mounted above --target since hides the tree; one there before doesn't.
+        let above = ("/dev/da2p1", "..");
+        assert_eq!(row(&[own[0], own[1], above]), is(State::NotDone, " /boot", ""));
+        assert_eq!(row(&[above, own[0], own[1]]), done);
+        // What isn't known (a memory disk) hides too, and is no disk's.
+        assert_eq!(row(&[own[0], own[1], ("/dev/md1", "")]), partly);
     }
 
     /// BSD night Z: a pool on a glabel was restored, and load ended with

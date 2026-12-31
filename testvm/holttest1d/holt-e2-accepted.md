@@ -150,7 +150,9 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 - lib-bko_holt load::exec::tests::a_text_resume_with_no_map_beside_an_earlier_restores_disk_is_refused
 - lib-bko_holt load::exec::tests::a_top_left_mounted_and_in_use_stops_the_stage
 - lib-bko_holt load::exec::tests::a_top_that_stays_is_a_failed_event_of_no_step
+- lib-bko_holt load::exec::tests::a_tree_mounted_in_part_says_to_close_first
 - lib-bko_holt load::exec::tests::an_imported_pool_leaves_close_not_done
+- lib-bko_holt load::exec::tests::another_disks_tree_over_the_targets_is_not_theirs
 - lib-bko_holt load::exec::tests::assemble_and_restore_forget_the_key_steps
 - lib-bko_holt load::exec::tests::audit_b5_text_commit_says_the_plans_notes
 - lib-bko_holt load::exec::tests::audit_b6_recheck_exec1_a_stop_in_format_is_next_with_close_done
@@ -231,6 +233,7 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 - lib-bko_holt load::status::tests::a_zfs_encryption_roots_temporary_key
 - lib-bko_holt load::status::tests::an_lv_of_another_size_is_not_assembled
 - lib-bko_holt load::status::tests::another_backups_complete_mark_is_not_this_ones
+- lib-bko_holt load::status::tests::another_disks_tree_is_not_the_targets_mounted
 - lib-bko_holt load::status::tests::audit_la1_a_closed_tree_after_an_unfinished_restore_is_not_all_done
 - lib-bko_holt load::status::tests::audit_la1_a_failed_boot_stage_leaves_its_start_mark_for_this_layout
 - lib-bko_holt load::status::tests::audit_p2_text_next_opens_a_closed_tree_first
@@ -270,6 +273,7 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 - lib-bko_holt load::target::tests::a_zero_mbr_signature_does_not_make_a_disk_ours
 - lib-bko_holt load::target::tests::a_zvol_is_its_pools
 - lib-bko_holt load::target::tests::an_empty_device_number_holds_nothing
+- lib-bko_holt load::target::tests::another_disks_tree_a_zfs_one_or_one_over_a_place
 - lib-bko_holt load::target::tests::bystanders_are_never_targets
 - lib-bko_holt load::target::tests::disk_choice_resolves_every_form
 - lib-bko_holt load::target::tests::erase_by_a_link_is_the_disk_it_resolves_to
@@ -801,14 +805,6 @@ Scripts of another system's restore, with illumos's tools: its sed ends the last
 The test's disks aren't seen (`disks`), and behind that is a fault of load's off Linux. Where a pool's data disk is new and blank, and only its log device is still there, load refuses the restore in place: it takes the log for the pool's only copy. `load::unbacked`'s search passes over a disk that had such a device itself (`twin`), but where it finds nothing, off Linux, the scan's word (`scanned`) is taken for every target. It should leave those disks out there too, as `scanned_on` does. Nothing is lost by it, and --accept-empty goes on.
 
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_kept_cache_or_log_of_a_pool_is_not_its_data
-
-## other-tree: freebsd netbsd openbsd dragonfly illumos (suspected defect)
-
-The test's disks aren't seen (`disks`), and behind that is a fault of load's off Linux. Another disk's tree that is mounted at --target (an earlier restore's, left there) is taken for the target's own, as `load::target::foreign_disk` and `foreign_pool` look on Linux alone: the mount stage counts as done, and restore and boot write into the other disk's tree. Seen in a build that takes itself for FreeBSD but finds the disks as on Linux; not tried on a real system.
-
-- lib-bko_holt load::exec::tests::another_disks_tree_over_the_targets_is_not_theirs
-- lib-bko_holt load::status::tests::another_disks_tree_is_not_the_targets_mounted
-- lib-bko_holt load::target::tests::another_disks_tree_a_zfs_one_or_one_over_a_place
 
 ## read-directory: netbsd (suspected defect)
 

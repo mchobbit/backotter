@@ -752,10 +752,21 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 || (n.starts_with(&d.name)
                     && n[d.name.len()..].starts_with(|c: char| !c.is_ascii_digit()))
         };
+        // Where GEOM (FreeBSD) lists the device, that alone says whether it is
+        // on this disk: two disks can have a partition of the same label, and
+        // /dev/gpt/LABEL is one's.
+        let listed = |spec: &str| {
+            let n = spec.strip_prefix("/dev/")?;
+            let (_, on) = stacked.geom.iter().find(|(p, _)| *p == n)?;
+            Some(on.contains(&d.name))
+        };
         // A /dev path on this disk through what's stacked on it (`Stacked`),
         // a GEOM label or GELI provider of one of its partitions (a pool's
         // vdev), or a link to one of its names (DragonFly's /dev/serno/).
         let deep = |spec: &str| {
+            if let Some(here) = listed(spec) {
+                return here;
+            }
             stacked.on(&d.name, &mine, spec)
                 || (spec.starts_with("/dev/")
                     && freebsd::resolve(spec, &rseen).is_some_and(|p| mine(&p)))
@@ -764,9 +775,10 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         let mut in_use = Vec::new();
         let mut holds_root = false;
         let mut mounted = Vec::new();
-        for m in &mount_list
+        for (spec, m) in &mount_list
             .iter()
             .map(|m| {
+                let spec = m.spec.clone();
                 // DragonFly's HAMMER2 PFS (vbd0s1d@ROOT) is its device's; Haiku
                 // boots from the volume at /boot.
                 let mut m = m.clone();
@@ -776,7 +788,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 if fam == Family::Haiku && m.file == "/boot" {
                     m.file = "/".into();
                 }
-                m
+                (spec, m)
             })
             .collect::<Vec<_>>()
         {
@@ -799,13 +811,13 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                     (!m.spec.contains('/') && m.spec.starts_with(&d.name)).then(|| m.spec.clone())
                 });
             let Some(dev) = dev
-                .filter(|x| mine(x))
+                .filter(|x| mine(x) && listed(&m.spec) != Some(false))
                 .or_else(|| deep(&m.spec).then(|| m.spec.trim_start_matches("/dev/").to_string()))
             else {
                 continue;
             };
             placed.push(m.spec.clone());
-            mounted.push(m.file.clone());
+            mounted.push((spec.clone(), m.file.clone()));
             if m.file == "/" {
                 holds_root = true;
             }
@@ -820,7 +832,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                         .or_else(|| sw.strip_prefix("/dev/"))
                         .map(str::to_string)
                 })
-                .filter(|x| mine(x))
+                .filter(|x| mine(x) && listed(sw) != Some(false))
                 .or_else(|| deep(sw).then(|| sw.trim_start_matches("/dev/").to_string()))
             {
                 placed.push(sw.clone());
@@ -852,7 +864,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 if m.file == "/" {
                     holds_root = true;
                 }
-                mounted.push(m.file.clone());
+                mounted.push((m.spec.clone(), m.file.clone()));
             }
         }
         // The stick: its config partition's label, on every system (illumos'
@@ -4613,6 +4625,269 @@ mod tests {
         assert_eq!(u, ["serno/USB1.s1d is mounted at /mnt/usb"]);
         assert_eq!(code_of(&got, "vbd0").0, Some("running_root"), "{got:?}");
         assert_eq!(code_of(&got, "da2").0, None, "{got:?}");
+    }
+
+    /// Another disk's tree at --target (an earlier restore's, left mounted) is that
+    /// disk's off Linux too, not the target's own: on a FreeBSD guest `--through restore`
+    /// found the mount stage done and left the target empty, and `--only restore` wrote
+    /// into the other disk (2026-12-29).  The target's own mounts are never another's:
+    /// not over the other's tree, through what's stacked on the disk, nor where a listing
+    /// gives no answer.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn another_disks_tree_is_told_off_linux() {
+        use crate::other::labelled::tests as fix;
+        use crate::parttable::build::{GptSpec, write_gpt};
+        // What the scan of FAM has for the places /t and /t/var where /t's disk is ON.
+        let told = |t: &Tree, r: FakeRunner, fam: Family, on: &str| {
+            let s = Sys::new(t.root(), Box::new(r.with("swapctl -l", "")), true);
+            let sy = scan(
+                &s,
+                fam,
+                &Options {
+                    target: "/t".into(),
+                    ..opts()
+                },
+                &[],
+            );
+            assert!(sy.disk(on).is_some(), "{fam:?}: no {on}");
+            let places = ["/t".to_string(), "/t/var".to_string()];
+            let all = target::foreign_tree(&s, &sy, &[on.to_string()], "/t", &places);
+            let all: Vec<String> = all.iter().map(|(p, d)| format!("{p}={d}")).collect();
+            all.join(" ")
+        };
+
+        // FreeBSD: da1 is the target.  UFS, a GPT label, GELI, and da2's pool.
+        let t = Tree::new("other-load-foreign");
+        let freebsd = |mounts: &str| {
+            let mut r = FakeRunner::default().with("sysctl -n kern.disks", "da0 da1 da2 da10");
+            for n in ["da0", "da1", "da2", "da10"] {
+                let size = "512\t# sectorsize\n\t1048576\t# mediasize in bytes (1.0M)";
+                r = r.with(&format!("diskinfo -v {n}"), &format!("{n}\n\t{size}\n"));
+            }
+            let vdev = |n: &str, dev: &str| {
+                format!("  pool: {n}\nconfig:\n\n\tNAME STATE\n\t{n} ONLINE\n\t  {dev} ONLINE\n\n")
+            };
+            let geom = "0 DISK da1 1048576 512 hd 16 sc 63\n1 PART da1p3 1000000 512 i 3 o 20480 ty freebsd-ufs xs GPT\n2 LABEL gpt/var 1000000 512 i 0 o 0\n3 ELI gpt/var.eli 1000000 4096\n0 DISK da2 1048576 512 hd 16 sc 63\n1 PART da2p4 1000000 512 i 4 o 20480 ty freebsd-zfs xs GPT\n2 LABEL gpt/pool 1000000 512 i 0 o 0\n";
+            let pools = vdev("own", "/dev/da1p4") + &vdev("other", "/dev/gpt/pool");
+            let r = r
+                .with("mount -p", &format!("/dev/md0\t/\tufs\trw\t0 0\n{mounts}"))
+                .with("zpool list -H -o name,altroot", "own\t/t\nother\t/t\n")
+                .with("zpool status -P", &pools)
+                .with("sysctl -n kern.geom.conftxt", geom);
+            told(&t, r, Family::FreeBsd, "da1")
+        };
+        let line = |dev: &str, at: &str| {
+            let kind = if dev.starts_with('/') { "ufs" } else { "zfs" };
+            format!("{dev}\t{at}\t{kind}\trw\t0 0\n")
+        };
+        let own = line("/dev/da1p2", "/t") + &line("/dev/gpt/var.eli", "/t/var");
+        let other = line("/dev/da2p2", "/t") + &line("/dev/da2p3", "/t/var");
+        let both = "/t=da2 /t/var=da2";
+        assert_eq!(freebsd(""), "", "nothing mounted");
+        assert_eq!(freebsd(&own), "");
+        assert_eq!(freebsd(&other), both);
+        assert_eq!(freebsd(&line("/dev/da10p2", "/t")), "/t=da10 /t/var=da10");
+        // Over the target's own, which are listed still; and under them, after the mount
+        // stage, also where the target has nothing mounted at /t/var.
+        assert_eq!(freebsd(&(own.clone() + &line("/dev/da2p2", "/t"))), both);
+        assert_eq!(
+            freebsd(&(own.clone() + &line("/dev/da2p3", "/t/var"))),
+            "/t/var=da2"
+        );
+        assert_eq!(freebsd(&(other.clone() + &own)), "");
+        assert_eq!(freebsd(&(other + &line("/dev/da1p2", "/t"))), "");
+        // Pools by their vdevs.
+        let set = |pool: &str| {
+            line(&format!("{pool}/ROOT"), "/t") + &line(&format!("{pool}/var"), "/t/var")
+        };
+        assert_eq!(freebsd(&set("own")), "");
+        assert_eq!(freebsd(&set("other")), both);
+        // What no disk here is known to have is taken as before.
+        for dev in [
+            "/dev/md1",
+            "/dev/gone0p2",
+            "/usr/t",
+            "unknown/ROOT",
+            "host:/t",
+        ] {
+            assert_eq!(freebsd(&line(dev, "/t")), "", "{dev}");
+        }
+        // A label that both disks have is the one's that GEOM lists it on; without
+        // that listing, the first disk's.
+        for n in ["da1", "da2"] {
+            let disk_guid = "11111111-2222-4333-8444-555555555555";
+            let ufs = "516e7cb6-6ecf-11d6-8ff8-00022d09712b";
+            let parts = vec![(ufs, disk_guid, 64, 1023, 0, "rootfs")];
+            let mut img = vec![0u8; 2048 * 512];
+            write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+            t.file(&format!("/dev/{n}"), img);
+        }
+        let label = |on: &str| {
+            let r = "2 LABEL gpt/rootfs 1000000 512 i 0 o 0\n";
+            let geom = ["da1", "da2"].map(|n| {
+                let has = if n == on { r } else { "" };
+                format!("0 DISK {n} 1048576 512 hd 16 sc 63\n1 PART {n}p1 491520 512 i 1 o 32768 ty freebsd-ufs xs GPT\n{has}")
+            });
+            let geom = if on.is_empty() { String::new() } else { geom.concat() };
+            let mounts = line("/dev/md0", "/") + &line("/dev/gpt/rootfs", "/t");
+            let mut r = FakeRunner::default()
+                .with("sysctl -n kern.disks", "da1 da2")
+                .with("mount -p", &mounts)
+                .with("sysctl -n kern.geom.conftxt", &geom);
+            for n in ["da1", "da2"] {
+                let size = "512\t# sectorsize\n\t1048576\t# mediasize in bytes (1.0M)";
+                r = r.with(&format!("diskinfo -v {n}"), &format!("{n}\n\t{size}\n"));
+            }
+            r
+        };
+        let das = "/t=da1 /t/var=da1";
+        for (on, first, second) in [("da1", "", das), ("da2", both, ""), ("", "", das)] {
+            assert_eq!(told(&t, label(on), Family::FreeBsd, "da1"), first, "{on}");
+            assert_eq!(told(&t, label(on), Family::FreeBsd, "da2"), second, "{on}");
+        }
+
+        // DragonFly: HAMMER2's PFSs.
+        let dfly = |mounts: &str| {
+            let mut r = FakeRunner::default().with("sysctl -n kern.disks", "vbd0 vbd1 vbd2");
+            for n in ["vbd0", "vbd1", "vbd2"] {
+                let size = "blksize=512  offset=0x000000000000 size=0x000000100000 1.00 MB";
+                r = r.with(
+                    &format!("diskinfo /dev/{n}"),
+                    &format!("/dev/{n}  {size}\n"),
+                );
+            }
+            let mounts = format!("/dev/vbd0s1a\t/\tufs\trw\t0 0\n{mounts}");
+            told(&t, r.with("mount -p", &mounts), Family::DragonFly, "vbd1")
+        };
+        let pfs = |disk: &str| line(&format!("/dev/{disk}s1d@ROOT"), "/t");
+        assert_eq!(dfly(&pfs("vbd1")), "");
+        assert_eq!(dfly(&pfs("vbd2")), "/t=vbd2 /t/var=vbd2");
+        assert_eq!(dfly(&(pfs("vbd1") + &pfs("vbd2"))), "/t=vbd2 /t/var=vbd2");
+
+        // OpenBSD: sd1's softraid volume is sd3, a disk itself.
+        let openbsd = |dev: &str, bioctl: bool| {
+            let mut r = FakeRunner::default().with("sysctl -n hw.disknames", "sd0:,sd1:,sd2:,sd3:");
+            for (n, kind) in [
+                ("sd0", "4.2BSD"),
+                ("sd1", "RAID"),
+                ("sd2", "4.2BSD"),
+                ("sd3", "4.2BSD"),
+            ] {
+                let parts = [('a', 16320, 64, kind), ('c', 16384, 0, "unused")];
+                r = r.with(
+                    &format!("disklabel {n}"),
+                    &fix::disklabel(16384, None, &parts),
+                );
+            }
+            if bioctl {
+                r = r.with("bioctl softraid0", "Volume      Status               Size Device  \nsoftraid0 0 Online        17179566080 sd3     CRYPTO\n          0 Online        17179566080 0:0.0   noencl <sd1a>\n");
+            }
+            let mounts =
+                format!("/dev/sd0a on / type ffs (local)\n/dev/{dev} on /t type ffs (local)\n");
+            told(&t, r.with("mount", &mounts), Family::OpenBsd, "sd1")
+        };
+        assert_eq!(openbsd("sd2a", true), "/t=sd2 /t/var=sd2");
+        for (dev, bioctl) in [("sd1d", true), ("sd3a", true), ("sd3a", false)] {
+            assert_eq!(openbsd(dev, bioctl), "", "{dev} {bioctl}");
+        }
+
+        // NetBSD: a wedge, and a cgd on one.
+        let netbsd = |dev: &str| {
+            let label = fix::disklabel(16384, None, &[('d', 16384, 0, "unused")]);
+            let mut r = FakeRunner::default()
+                .with("sysctl -n hw.disknames", "ld0 ld1 ld2 cgd0 dk0 dk1 dk2 dk3")
+                .with("cgdconfig -l", "cgd0: dk2\n");
+            for (n, dks) in [
+                ("ld0", &["dk0"][..]),
+                ("ld1", &["dk1", "dk2"]),
+                ("ld2", &["dk3"]),
+            ] {
+                let dks = dks
+                    .iter()
+                    .map(|d| format!("{d}: n{d}, 16000 blocks at 64, type: ffs\n"));
+                let list = format!("/dev/r{n}: wedges:\n{}", dks.collect::<String>());
+                r = r.with(&format!("disklabel {n}"), &label);
+                r = r.with(&format!("dkctl {n} listwedges"), &list);
+            }
+            let mounts =
+                format!("/dev/dk0 on / type ffs (local)\n/dev/{dev} on /t type ffs (local)\n");
+            told(&t, r.with("mount", &mounts), Family::NetBsd, "ld1")
+        };
+        assert_eq!(netbsd("dk3"), "/t=ld2 /t/var=ld2");
+        for dev in ["dk1", "cgd0a", "ld1a"] {
+            assert_eq!(netbsd(dev), "", "{dev}");
+        }
+
+        // illumos: a pool's datasets, and a UFS on a slice.
+        let t = Tree::new("other-load-foreign-illumos");
+        let illumos = |mounts: &str| {
+            t.file(
+                "/etc/mnttab",
+                format!("/devices/ramdisk:a\t/\tufs\trw\t0\n{mounts}"),
+            );
+            let disks = ["c1t0d0", "c1t1d0"].map(|d| {
+                t.file(&format!("/dev/rdsk/{d}p0"), vec![0u8; 2048 * 512]);
+                format!("SCSI\t{d}\tQEMU\tHARDDISK\t1048576\tno\tno\n")
+            });
+            let vdev = |n: &str, dev: &str| {
+                format!("  pool: {n}\nconfig:\n\n\tNAME STATE\n\t{n} ONLINE\n\t  {dev} ONLINE\n\n")
+            };
+            let r = FakeRunner::default()
+                .with("diskinfo -Hp", &disks.concat())
+                .with("zpool list -H -o name,altroot", "own\t/t\nother\t/t\n")
+                .with(
+                    "zpool status -P",
+                    &(vdev("own", "c1t0d0s0") + &vdev("other", "c1t1d0s0")),
+                )
+                .exits("swap -l", 1);
+            told(&t, r, Family::Illumos, "c1t0d0")
+        };
+        for (dev, kind, want) in [
+            ("own/ROOT/omnios", "zfs", ""),
+            ("other/ROOT/omnios", "zfs", "/t=c1t1d0 /t/var=c1t1d0"),
+            ("/dev/dsk/c1t0d0s3", "ufs", ""),
+            ("/dev/dsk/c1t1d0s3", "ufs", "/t=c1t1d0 /t/var=c1t1d0"),
+        ] {
+            assert_eq!(
+                illumos(&format!("{dev}\t/t\t{kind}\trw\t0\n")),
+                want,
+                "{dev}"
+            );
+        }
+
+        // Haiku: df's names.
+        let t = Tree::new("other-load-foreign-haiku");
+        for n in 0..3 {
+            t.file(
+                &format!("/dev/disk/virtual/virtio_block/{n}/raw"),
+                vec![0u8; 2048 * 512],
+            );
+        }
+        let haiku = |dev: &str| {
+            let dir = "/dev/disk/virtual/virtio_block";
+            let row = |at: &str, dev: &str| {
+                format!("{at}\n   bfs      1.0 GiB   1.0 GiB  QAM-P-W {dir}/{dev}\n")
+            };
+            let df = " Type  Total  Free  Flags  Device\n".to_string()
+                + &row("/boot", "0/0")
+                + &row("/t", dev);
+            told(
+                &t,
+                FakeRunner::default().with("df", &df),
+                Family::Haiku,
+                "virtual_virtio_block_1",
+            )
+        };
+        let other = "virtual_virtio_block_2";
+        for (dev, want) in [
+            ("1/0", String::new()),
+            ("1/raw", String::new()),
+            ("2/0", format!("/t={other} /t/var={other}")),
+            ("2/raw", format!("/t={other} /t/var={other}")),
+        ] {
+            assert_eq!(haiku(dev), want, "{dev}");
+        }
     }
 
     /// A listing without an answer isn't "nothing is in use" (audit

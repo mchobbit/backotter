@@ -715,6 +715,14 @@ JSON's fstab, with btrfs subvolumes and ZFS datasets, ordered by mount point.
 Swap isn't activated.  The ESP and `/boot` are mounted, because the archiver
 restores their files like any others.
 
+The stage is done when each of the tree's mount points has a mount of the
+targets' that can be reached.  Another disk's there doesn't count (by its
+device, or its pool's), nor does one that a later mount hides, on every
+system (off Linux by the order of the mount list, which has no IDs).
+Where only a part is mounted, the stage can't add the rest: a file system
+that is mounted already is refused a second time.  It then fails and says to
+run `--only close`, then `--only open` and `--only mount`.
+
 An fstab line whose spec the dump couldn't resolve (`resolves_to` null: a
 dump made before bko-holt read the quotes in a tag value as libblkid and
 systemd do) is mounted from the device the dump's mounts show at its mount

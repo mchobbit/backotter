@@ -47,12 +47,12 @@ pub struct TargetDisk {
     /// 0 (Input/output error (os error 5))").  None when not root, where
     /// nothing is read (`not_root`).
     pub unread: Option<String>,
-    /// The mount points of what is on it, through what's stacked on it, as
-    /// the scan of the other systems finds them (other/load.rs: softraid,
-    /// cgd, RAIDframe, GEOM, a pool's datasets): there no device numbers or
-    /// device tree say so, for `holds_mount`.  Empty on Linux, whose
-    /// `holds` reads its device tree.
-    pub mounted: Vec<String>,
+    /// The mounts (device, mount point) of what is on it, through what's
+    /// stacked on it, as the scan of the other systems finds them
+    /// (other/load.rs: softraid, cgd, `RAIDframe`, GEOM, a pool's datasets):
+    /// there no device numbers or device tree say so, for `holds_mount` and
+    /// `foreign_disk`.  Empty on Linux, whose `holds` reads its device tree.
+    pub mounted: Vec<(String, String)>,
 }
 
 /// A partition table's identifier as the dump writes it: the disk GUID, or
@@ -2296,7 +2296,7 @@ fn holds_mount(
     t: &TargetDisk,
     mount_point: &str,
 ) -> bool {
-    t.mounted.iter().any(|m| m == mount_point)
+    t.mounted.iter().any(|(_, at)| at == mount_point)
         || system
             .mounts
             .iter()
@@ -2357,28 +2357,30 @@ fn haiku_node_of(disk: &str, spec: &str) -> bool {
 /// left mounted under --target, a disk mounted there by hand (audit
 /// exec-2).  None when a target holds it, when there are no targets, and
 /// when nothing here can be named for it (a ZFS dataset, a device that
-/// isn't here, a tmpfs): taken as the run's own, as before.  Linux only
-/// (`devs` is empty elsewhere).
-pub(crate) fn foreign_disk(
-    sys: &Sys,
-    system: &System,
-    targets: &[String],
-    m: &Mount,
-) -> Option<String> {
-    if targets.is_empty() || crate::other::Family::current().is_some() {
+/// isn't here, a tmpfs): taken as the run's own, as before.  Off Linux the
+/// scan says what is on a disk (`TargetDisk::mounted`), a pool's datasets
+/// too; not where a listing that would say so gave no answer
+/// (`use_unknown`: an `OpenBSD` softraid volume whose chunk is a target's).
+fn foreign_disk(sys: &Sys, system: &System, targets: &[String], m: &Mount) -> Option<String> {
+    if targets.is_empty() {
         return None;
     }
     let (ours, others): (Vec<&TargetDisk>, Vec<&TargetDisk>) = system
         .disks
         .iter()
         .partition(|d| targets.contains(&d.b.name));
-    if ours.iter().any(|t| holds(sys, system, t, m)) {
+    let seen = |t: &TargetDisk| {
+        let mut all = t.mounted.iter();
+        all.any(|(dev, at)| *dev == m.source && *at == m.target)
+    };
+    let on = |t: &TargetDisk| seen(t) || holds(sys, system, t, m);
+    // (Only the other systems' scan gives a mount no ID.)
+    let unknown = |t: &TargetDisk| m.id == 0 && t.use_unknown.is_some();
+    if ours.iter().any(|t| on(t) || unknown(t)) {
         return None;
     }
-    others
-        .into_iter()
-        .find(|t| holds(sys, system, t, m))
-        .map(|t| t.b.name.clone())
+    let other = others.into_iter().find(|t| on(t));
+    other.map(|t| t.b.name.clone())
 }
 
 /// The disk scanned here that the ZFS dataset M's pool sits on, when none
@@ -2387,7 +2389,7 @@ pub(crate) fn foreign_disk(
 /// None for a mount that isn't ZFS, a pool not imported here (`zpool
 /// status` unread), one with a vdev on a target (the run's own: a ZFS
 /// layout's pool, whatever its name or altroot), and one whose vdevs are
-/// on no disk here.  Linux only, as `foreign_disk`.
+/// on no disk here.  Linux only: elsewhere `foreign_disk` tells it.
 fn foreign_pool(system: &System, targets: &[String], m: &Mount) -> Option<String> {
     if m.fstype != "zfs" || targets.is_empty() || crate::other::Family::current().is_some() {
         return None;
@@ -2420,10 +2422,26 @@ fn foreign_pool(system: &System, targets: &[String], m: &Mount) -> Option<String
     others.into_iter().find(|t| on(t)).map(|t| t.b.name.clone())
 }
 
+/// Whether M, one of ALL, can't be reached: `mounts::hidden`; or, in a list
+/// with no mount IDs (the other systems', in the order they were mounted), a
+/// later one is at its place or above it, above --target too (a disk mounted
+/// at /mnt since).
+pub(crate) fn hidden_in(all: &[Mount], m: &Mount) -> bool {
+    let over = |n: &Mount| at_or_below(&n.target, &m.target);
+    let mut later = all.iter().rev().take_while(|n| !std::ptr::eq(*n, m));
+    mounts::hidden(all, m) || (m.id == 0 && later.any(over))
+}
+
+/// Whether PATH is DIR or below it.
+fn at_or_below(dir: &str, path: &str) -> bool {
+    let rest = path.strip_prefix(dir.trim_end_matches('/'));
+    path == dir || rest.is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The places among PLACES (--target and the tree's mount points) where
 /// the mount a write there goes to is on a disk here that none of TARGETS
 /// is: (place, that disk).  That mount is the deepest reachable one (not
-/// `mounts::hidden`) at the place or above it, within TREE (--target): a
+/// `hidden_in`) at the place or above it, within TREE (--target): a
 /// mount above --target (the rescue system's own /) isn't the tree's.  It
 /// is another restore's tree mounted there, over the targets' or with none
 /// of theirs mounted (audit exec-2-only): on a disk (`foreign_disk`), or
@@ -2438,13 +2456,6 @@ pub(crate) fn foreign_tree(
     tree: &str,
     places: &[String],
 ) -> Vec<(String, String)> {
-    // PATH at DIR or below it.
-    let at_or_below = |dir: &str, path: &str| {
-        path == dir
-            || path
-                .strip_prefix(dir.trim_end_matches('/'))
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
     let mut out: Vec<(String, String)> = Vec::new();
     for p in places {
         if out.iter().any(|(q, _)| q == p) {
@@ -2457,7 +2468,7 @@ pub(crate) fn foreign_tree(
             .filter(|m| {
                 at_or_below(tree, &m.target)
                     && at_or_below(&m.target, p)
-                    && !mounts::hidden(&system.mounts, m)
+                    && !hidden_in(&system.mounts, m)
             })
             .fold(None::<&Mount>, |best, m| match best {
                 Some(b) if b.target.len() > m.target.len() => Some(b),

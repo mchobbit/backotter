@@ -1555,6 +1555,20 @@ const CHECK_REPO: &str = "\n    To find what is damaged in the repository, run `
 /// out, the network down): nothing says it is damaged.
 const REPO_GONE: &str = "\n    The repository didn't answer any more: its drive was pulled out, or the network is down. Once it is back (mounted again where it was), run the restore stage again: it copies only what is missing.";
 
+/// The way to a whole tree where a part of it is mounted: a file system that is
+/// mounted already is refused a second time (every BSD, illumos; Linux at the
+/// same place).
+const MOUNT_ANEW: &str = "--only close, then --only open (where the disks are encrypted, or hold LVM, RAID or a pool) and --only mount";
+
+/// What a mount stage that failed with something mounted in the tree before
+/// it says to do.  (Close may fail there: off Linux it unmounts by path, and
+/// what a later mount hides has none.)
+fn mounted_before(target: &str) -> String {
+    format!(
+        "\n    Something was mounted under {target} before this run. If the mount failed because of that (\"busy\", \"already mounted\"), run {MOUNT_ANEW}. If close fails too, first unmount by hand what is mounted there or over it, the last mounted first."
+    )
+}
+
 /// After a copy that failed: the plan's mount points (status's mount row;
 /// on some systems --target itself is none) aren't all mounted any more,
 /// though they were as the copy began.  FreeBSD unmounts a UFS whose disk stops
@@ -2176,7 +2190,7 @@ fn run_core(
                 // system started again since) would go into this system's own
                 // memory or disk.
                 if again.is_empty() {
-                    if let (State::NotDone | State::Partly, why) =
+                    if let (st @ (State::NotDone | State::Partly), why) =
                         state_of(layout, opts, sys, Stage::Mount)
                     {
                         again.push(
@@ -2188,7 +2202,11 @@ fn run_core(
                             )
                             .with("target", opts.target.as_str()),
                         );
-                        way = "--only mount first".into();
+                        way = if st == State::Partly {
+                            MOUNT_ANEW.into()
+                        } else {
+                            "--only mount first".into()
+                        };
                     }
                 }
                 "copied"
@@ -2842,6 +2860,9 @@ fn run_core(
                             f.text = f.text.replace(CHECK_REPO, "");
                             f.text.push_str(&gone);
                         }
+                    }
+                    if s == Stage::Mount && mounted {
+                        f.text.push_str(&mounted_before(&opts.target));
                     }
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
@@ -7843,6 +7864,44 @@ mod tests {
                 && err.ends_with("nothing was copied; run --only mount first\n"),
             "{err}"
         );
+    }
+
+    /// Only a part of the tree is mounted: the mount stage can't mount the rest,
+    /// as the root is refused a second time, so load says to close first.
+    #[test]
+    fn a_tree_mounted_in_part_says_to_close_first() {
+        let root = "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n";
+        let anew = "--only close, then --only open (where the disks are encrypted, or hold LVM, RAID or a pool) and --only mount";
+        for (name, mounts, says) in [("part", root, true), ("none", "", false)] {
+            let (t, s, l) = restored(&format!("load-exec-mounted-{name}"), "/usr/sbin/rustic-bko");
+            t.file("/usr/sbin/rustic-bko", "").file("/proc/self/mountinfo", mounts);
+            let lay = layout_of(&l);
+            for n in [1, 3] {
+                mkfs_leaves(&t, &lay, &Cmd::new(&["mkfs", &format!("/dev/vdb{n}")]));
+            }
+            let run = |stage: Stage, how: &str| {
+                let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", how, stage.name(), "--commit"];
+                let o = opts_of(&a);
+                run_with(&lay, &o, &s, &[stage], &|c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    assert!(!c.archiver, "{name}: nothing is copied");
+                    match c.argv.first().map(String::as_str) {
+                        Some("mount") => Err("mount: /dev/vdb3: Device busy".to_string()),
+                        _ => Ok(Vec::new()),
+                    }
+                })
+            };
+            for how in ["--only", "--through"] {
+                let (code, out, err) = run(Stage::Mount, how);
+                assert_eq!(code, EXIT_FAILED, "{name} {how}: {out}{err}");
+                assert!(err.contains("mount: mount: /dev/vdb3: Device busy"), "{name} {how}: {err}");
+                let said = err.contains(&format!("Something was mounted under /mnt/bko-target before this run. If the mount failed because of that (\"busy\", \"already mounted\"), run {anew}. If close fails too, first unmount by hand what is mounted there or over it, the last mounted first."));
+                assert_eq!(said, says, "{name} {how}: {err}");
+            }
+            let (code, _, err) = run(Stage::Restore, "--only");
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{name}: {err}");
+            let way = if says { anew } else { "--only mount first" };
+            assert!(err.ends_with(&format!("nothing was copied; run {way}\n")), "{name}: {err}");
+        }
     }
 
     /// The checks asked again as a stage's turn comes give `problems` too,

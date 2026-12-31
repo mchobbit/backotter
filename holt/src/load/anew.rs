@@ -1285,7 +1285,7 @@ fn a_file(system: &System, sys: &Sys, target: &str, built: &Built) -> Option<Str
     };
     let mut under = system.mounts.iter().filter(|m| {
         under_target(&m.target)
-            && !crate::mounts::hidden(&system.mounts, m)
+            && !target::hidden_in(&system.mounts, m)
             && (built.datasets.contains(&m.source) || made.contains(&real(&m.source)))
     });
     let file = under.find_map(|m| first_file(&sys.p(&m.target), &mounts, true))?;
@@ -2576,6 +2576,28 @@ mod tests {
                 Vec::from_iter(want.as_deref()),
                 "{files:?} {mounts:?}"
             );
+        }
+    }
+
+    /// In a list without mount IDs (the other systems') too, a file in what is
+    /// mounted over the target's file system isn't one in it.
+    #[test]
+    fn a_file_over_the_targets_is_not_in_them_off_linux() {
+        const ROOT: &str = "/dev/md127";
+        let mut r = Run::new("load-anew-over");
+        r.put(ROOT, "a");
+        r.t.file(&format!("{TARGET}/x"), "x");
+        for (over, want) in [(&[][..], true), (&["/dev/vdz1"], false), (&["/dev/vdz1", ROOT], true)] {
+            r.sy.mounts = std::iter::once(&ROOT)
+                .chain(over)
+                .map(|source| crate::mounts::Mount {
+                    source: (*source).into(),
+                    target: TARGET.into(),
+                    ..Default::default()
+                })
+                .collect();
+            let file = a_file(&r.sy, &r.s, TARGET, &r.b);
+            assert_eq!(file, want.then(|| format!("{TARGET}/x")), "{over:?}");
         }
     }
 

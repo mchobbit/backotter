@@ -1109,13 +1109,98 @@ Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
 `/boot/*.eli`) and their folder, and on the top folder of a UFS that had no
 `.snap`.  If it can't set a flag again, a warning names the file and gives the
 command for the restored system.  If the power goes or the step is killed while
-a flag is cleared, the flag is lost: running `load` again can't know it, as the
-dump doesn't have it.  Then set it by hand on the restored system, for instance
-`chflags schg /etc/zfs/zpool.cache`.  Four things differ:
+a flag is cleared, run `load` again (for the GELI backups `--only boot` is enough).
+It then sets the flags of the GELI backups and their folder, as it noted them first
+(in `.bko-had` in that folder, gone at the end).  If a value in that note is damaged, a
+warning says that the flags may not be the source's.  Missing lines aren't noticed: the
+flags they had stay off, and nothing says so (no power cut in our tests did that).
+`load` can't know the other flags, as the dump doesn't have them: those of
+`zpool.cache` and of a UFS's top folder. Nor does it know the flags of the GELI
+backups' folder if the cut came just before the note was on the disk, or just after
+it was deleted; it can't say so then. Set the flags by hand on the restored system,
+for instance `chflags schg /etc/zfs/zpool.cache`. The time of the GELI backups'
+folder isn't the source's after a cut.
+Four things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
-  name, `load` deletes the old backup, flags and all; the new one has none, and a
-  warning gives the command.  If the old one can't be deleted, a warning says so.
+  name, `load` renames the restored file and writes the new metadata into it.  So it
+  keeps its mode, owner, ACL, extended attributes, flags and other names, and the
+  folder its flags and times.  If the file can't be renamed, `load` writes a new
+  one with its flags, and deletes the old one.  If the source had two for one provider, one stays, with
+  its own flags, and the other is deleted.
+  - If the backup is a link and its name changes, the new one is a plain file (mode
+    600), and the link is deleted.  A warning names the file that it led to, if that
+    still has old metadata.  A link whose name stays is written through.  But if it led
+    to a backup in the same folder that gets another name, it becomes a plain file too, and
+    a warning says so.  After a cut it can stay and lead to nothing, and then a warning
+    says that.
+  - `load` does `/var/backups` first, and `/boot` last.  This matters for a link to a backup
+    in the other folder, if that backup gets another name:
+    - A link in `/boot`: `load` finds the backup by its new name.  The link's provider gets
+      a plain file of its own in `/boot`, and the link is deleted.  It doesn't matter whose
+      backup it led to.  A warning names the link, and that backup by its new name.  But if
+      another provider's backup has the old name now, nothing is said.
+    - A link in `/boot` with an absolute path (such as `/var/backups/ada0p4.eli`) leads out
+      of the restored system while `load` runs.  So it stays, and its provider gets no new
+      backup in `/boot`.  A warning names the link, but not that provider.
+    - A link in `/var/backups` whose name stays: the backup in `/boot` still has its old name
+      when `load` does the link, so the link stays, and leads to nothing in the end.  Its
+      provider has no backup in `/var/backups`.  A warning names the link and the provider.
+  - Each provider that had a backup of its own always has a whole old or a whole new one
+    on the disk, also if the power goes.  Run the boot stage again after that.  But if
+    another provider's link leads to that backup, it can hold the other's metadata, as
+    `load` writes through the link.  With a link in `/var/backups` to one in `/boot`, that
+    is so until `/boot` is done.  With a link in `/boot` to one in `/var/backups`, it stays
+    so after each whole run, and a warning says it.
+  - The disks can have other names when you run the boot stage again (after a restart of
+    the rescue system, with another `--map`).  `load` finds the backups that the earlier
+    run wrote by what is in them, and renames them.  None stays under an earlier name,
+    with two exceptions.  If the source's backup had a second name in that folder,
+    `load` can't tell that from the earlier one: it keeps both, and a warning names them
+    (but not if one of them is the provider's name now).  And if the second run was cut
+    and the third has other names again, a name of the second can stay, which isn't
+    said.
+  - In a second run, a provider that had no backup can get one, if an earlier run gave
+    another's backup its old name.  That needs other names than before, or a backup of
+    the other that is one file with the same name in both folders.  A warning says that
+    this is a new file.
+  - A backup keeps its file on each run, and with it the mode, owner, flags and ACL,
+    whether its name stays or changes.  There are two exceptions, where the folder looks
+    just as it does after a run with other names.  Then what is in the backup comes
+    first: the file goes to the provider whose metadata it has (or only loses the name, if
+    that one has another file there), and the other one gets a new file (mode 600).  A
+    warning names each file whose mode, owner, flags and ACL may not be the source's.
+    - The first: the source had one file for two providers, by a second name (a hard
+      link) in the other folder, for instance `/var/backups/ada1p4.eli` and
+      `/boot/ada0p4.eli`.  This happens in the first run too, with no name changed.
+      Then each of the two has a right backup, unless a link leads to that file as well.
+      If the power goes just while the name in `/boot` is deleted, the file can lose its
+      flags in `/var/backups`, and that isn't said.
+    - The second: a link in `/var/backups` led to another provider's backup in `/boot`, a
+      run was cut between the two folders, and the next run gives the link's provider
+      another name.  If that is the other provider's old name (`ada0p4` and `ada1p4`
+      become `ada1p4` and `ada2p4`, or are swapped), the other provider has no backup in
+      `/boot` after that, so none at all if it had only that one.  Nothing says so.
+  - If two providers' backups in one folder are one file by a second name, and at least
+    one of the names changes, the second provider gets a new file (mode 600).  A warning
+    says so.  If the names change again in a third run, the shared file can lose its
+    flags, and nothing says so.
+  - If a run is cut, and a backup has a link or a hard link to it (also the provider's own,
+    from the other folder), a file can lose its flags after the next run, have another
+    provider's mode, owner and ACL, or be a new one (mode 600).  A warning doesn't always
+    say so.  What is in it is right, except where another provider's link leads to it.
+  - Two providers' backups can be one file: by a link that stays, or by a second name in
+    the same folder.  Then, where both names stay, one of them has the other's metadata.
+    After `/var/backups` and `/boot` are both done, `load` reads each backup that has a
+    new provider's name, and warns of each that isn't that provider's.  The next run leaves
+    that as it is, and warns again: write the backup again as the warning says.  Nothing
+    can be deleted in a folder that has the flag `schg`, `uchg`, `sappnd` or `uappnd`
+    (`ls -ldo` shows it).  The warnings say so: first run `chflags 0 FOLDER`, and set the
+    flags again afterwards.
+  - `load` doesn't warn where a provider has no backup at all, as it can't know whether
+    the source had one.
+  - An empty or damaged file counts too: the provider that has its name, before or
+    now, gets a new backup.
 - A link that leads out of the restored system while `load` runs is left as it is,
   and a warning says so: an absolute link does, as it leads into the rescue
   system then.  That holds for a GELI backup, and on the way to `/var/backups`,

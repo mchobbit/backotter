@@ -332,7 +332,7 @@ class TestDryRun(Base):
         self.assertIn("B.cycle: backshot1 --on x13 cycle <RUN of phase1> 1 --erase-serial 214532A60C34 --hold --load-wipes", out)
         self.assertIn("label: backshot1 --on x13 drive-label mybig512", out)
         self.assertIn("backshot1 --on <RUN>/confs/x13-mybig512.conf put-run --if-missing m-1", out)
-        self.assertIn("BS1_WAIT_HOST=5400 backshot1 --on a100 wait-host", out)
+        self.assertIn("BS1_WAIT_HOST=2700 backshot1 --on a100 wait-host", out)
         self.assertIn("I.bootstrap: backshot1 --on a100 bootstrap bs-k kubuntu-bootstrap.sh --erase-serial S7XMNF0Y787118", out)
         self.assertIn("bs-w (a100): waiting: its OS branch", out)
         self.assertRegex(out, r"lane a100 .*: 2 rows, est. 30 min")
@@ -380,7 +380,7 @@ class TestDryRun(Base):
             i, = [n for n, l in enumerate(lines) if l.startswith("I.bootstrap:")]
             self.assertIn(f" --ok BKO-{os_}-KEXEC --kexec --limit 90 -- {words}{{SERIAL}} ", lines[i])
             self.assertEqual(lines[i + 1], f"I.wait-install: backshot1 --on g3 wait-install {rid} --result BKO-{os_}-INSTALL-OK "
-                                           f"--limit 180   # typed boot: NEED-PASSPHRASE after 360 s")
+                                           f"--limit 135   # typed boot: NEED-PASSPHRASE after 360 s")
             self.assertTrue(lines[i + 2].startswith("I.stage:"), lines)
 
     def test_kexec_result_goes_with_a_script_that_kexecs(self):
@@ -662,7 +662,7 @@ class TestRun(Base):
         self.assertIn("passed=1", self.wait_done())
         waits = self.calls("a100", "wait-host")
         self.assertEqual(len(waits), 2)                      # A's and B's restored boots
-        self.assertTrue(all(c["wait"] == "5400" for c in waits))
+        self.assertTrue(all(c["wait"] == "2700" for c in waits))
         self.assertTrue(all(c["wait"] is None for c in self.calls("a100") if c["step"] != "wait-host"))
         need = [l for l in self.jlines() if l[3] == "NEED-PASSPHRASE"]
         self.assertEqual([l[2] for l in need], ["A.wait-host", "B.wait-host"])
@@ -790,7 +790,7 @@ class TestRun(Base):
         self.assertNotIn("to-stick", steps[:steps.index("bootstrap")])
         i = steps.index("bootstrap")
         self.assertEqual(steps[i:i + 7], ["bootstrap", "reboot", "wait-host", "stage", "adopt", "restart", "unlock"])
-        self.assertEqual(calls[i + 2]["wait"], "5400")          # the first boot is typed
+        self.assertEqual(calls[i + 2]["wait"], "2700")          # the first boot is typed
         self.assertIsNone(calls[i + 5]["wait"])                  # the drive opens the next
         need = [l for l in self.jlines() if l[3] == "NEED-PASSPHRASE"]
         self.assertIn("g3's own keys/disk-passphrase", need[0][4])
@@ -827,7 +827,7 @@ class TestRun(Base):
         self.assertNotIn("wait-host", steps)
         self.assertEqual(calls[i]["args"][-10:], ["--ok", "BKO-K-KEXEC", "--kexec", "--limit", "30", "--",
                                                   "{SERIAL}", "{INPUT:k.iso}", "{KEYS}", "{HOST}"])
-        self.assertEqual(calls[i + 1]["args"], ["bs-c", "--result", "BKO-K-INSTALL-OK", "--limit", "120"])
+        self.assertEqual(calls[i + 1]["args"], ["bs-c", "--result", "BKO-K-INSTALL-OK", "--limit", "75"])
         lines = self.jlines()
         need, = [l for l in lines if l[3] == "NEED-PASSPHRASE"]
         self.assertEqual(need[2], "I.wait-install")
@@ -845,7 +845,7 @@ class TestRun(Base):
         self.start(rows)
         self.assertIn("passed=2", self.wait_done())
         self.assertFalse([l for l in self.jlines() if l[3] == "NEED-PASSPHRASE"])
-        self.assertEqual([c["args"][-1] for c in self.calls("g3", "wait-install")], ["120", "40"])
+        self.assertEqual([c["args"][-1] for c in self.calls("g3", "wait-install")], ["75", "40"])
 
     def test_kexec_row_failures_park(self):
         rows = self.rows([kboot("bs-c", "g3"), kboot("bs-d", "g3"), lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))

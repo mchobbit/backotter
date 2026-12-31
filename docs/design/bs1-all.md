@@ -850,10 +850,10 @@ The loop:
      lib-gnomeos-x13's case (2026-12-23).
    - After every `reboot`/`restart` into a system whose boot is typed (an
      attended row's restored boot, a bootstrap's first boot), the driver runs
-     `wait-host` with `BS1_WAIT_HOST=5400` and, if the system hasn't
+     `wait-host` with `BS1_WAIT_HOST=2700` and, if the system hasn't
      answered 90 s after the reboot, writes `NEED-PASSPHRASE` ("type
      keys/disk-passphrase at LANE: N prompts"). `wait-install` gets the
-     row's `limit_min` plus those 90 min (plus 10 when nobody types), and
+     row's `limit_min` plus those 45 min (plus 10 when nobody types), and
      its line comes after 360 s (`BS1ALL_KEXEC_GRACE`; the installers took
      about 6 min in QEMU). It says that the installer runs first and that
      the screen will ask: the driver can't see which of the two it is.

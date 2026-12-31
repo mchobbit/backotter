@@ -322,7 +322,7 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 | `luks-uuid` | every LUKS device of `layout.json` has its UUID and LUKS version |
 | `zpool` | `zpool status -x` healthy; pool names as `layout.json`'s (not `rpool_bko`) |
 | `zfs-keystore` | the keystore zvol and the encryption root as the baseline's |
-| `selinux` | Enforcing where the baseline was, and no AVC denial this boot |
+| `selinux` | Enforcing where the baseline was, and no AVC denial this boot but the OS's own at every boot (`OWN_DENIALS` in bs1-xcheck: Ultramarine's two) |
 | `plan-fresh` | (B) the attempt's `plan.txt`: the partition stage runs, nothing to release |
 | `plan-rlm` | (B, Rocky) as `plan-fresh`, but releasing VG `rlm` is allowed |
 | `check-boot` | `bs1-verify --boot RUN` passes (ostree's or deepin's default deployment, ABRoot's root, SteamOS's default slot) |

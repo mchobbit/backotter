@@ -330,7 +330,7 @@ whether `--only mount` leaves a system alone that was used since; whether any pr
 ## Choices for the user
 
 Status, 2026-12-31:
-- **1** is put to the user; slices 4 and 8 wait for the answer.
+- **1**: yes, live first. User, 2026-12-31. It replaces their choice of 2026-12-26.
 - **2**: only when the figures say that not all fit. That is the design's own rule (its mode 1 and mode 2, agreed 2026-12-25).
 - **3**: the values that load's warning uses. Default, not asked.
 - **4**: built, as the user decided on 2026-12-25 (backup-all-snapshots.md, "Who calls load"): slice 11, about 200 lines, after slice 8.

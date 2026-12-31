@@ -1875,6 +1875,7 @@ finish() {
         PASS | PARTIAL)
             say "RESULT: $RESULT${REASON:+: $REASON}"
             [[ $RESULT == PASS ]] || lacking_words
+            later_words
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
             [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without some of their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
@@ -2439,7 +2440,8 @@ fi
 LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAPARG" --archiver "$BIN/rustic-bko")
 # The password typed here: wiped by load's boot stage, after its key steps
 # and before anything runs from the restored system (holt-json.md's open
-# question 25); nothing after the restore stage reads it.  A given
+# question 25); for the btrfs snapshots that it makes after boot, load reads it
+# before that, and nothing else does after the comparison.  A given
 # --password-file stays.
 [[ $PW_OURS != yes ]] || LOAD+=(--wipe-secret "$PW")
 [[ -z $HDRS ]] || LOAD+=(--luks-header-dir "$HDRS")

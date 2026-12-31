@@ -336,7 +336,7 @@ def status_done(stdout):
             continue
         if isinstance(d, dict) and "all_done" in d:
             st = {s.get("name"): s.get("state") for s in d.get("stages") or [] if isinstance(s, dict)}
-            return bool(d["all_done"]) or st.get("restore") == "done" and st.get("close") == "done"
+            return bool(d["all_done"]) or st.get("restore") == st.get("snapshots", "done") == st.get("close") == "done"
     return None
 
 

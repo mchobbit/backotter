@@ -45,6 +45,7 @@ check (to write its entry).  Exit 0: no errors (reports allowed); 1: errors;
 
 import argparse
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -726,9 +727,23 @@ def only_errors(items, name, path):
 
 # The "# t2-only: NAME" blocks no Test2 cell runs, so none keys: HoltTest1's runs by hand, with a
 # setting or a guest of their own (holttest1d/README.md), and BackShot2's cases (bs2lib/ledger.py).
-BY_HAND = {"answer-prompt", "bootunread", "bs2", "bsd-hook", "espfmt", "guest-dir", "guest-key", "key-file-from", "luksunread",
-           "midnightbsd", "mx254luks", "new-passphrase", "no-t2-row", "probe", "redump", "source-disks", "uc24-fde",
+BY_HAND = {"answer-prompt", "bootunread", "bs2", "bsd-hook", "espfmt", "guest-dir", "guest-key", "key-file-from", "late",
+           "luksunread", "midnightbsd", "mx254luks", "new-passphrase", "no-t2-row", "probe", "redump", "source-disks", "uc24-fde",
            "whole-disks"}
+
+
+@functools.lru_cache(maxsize=None)
+def by_hand_lines(path):
+    """The numbers of the lines of PATH in a "# t2-only: NAME" block of BY_HAND's: no cell keys
+    them, so what only they use isn't an input."""
+    out, on = set(), False
+    with open(os.path.join(REPO, path), "rb") as f:
+        for n, line in enumerate(f.read().splitlines(), 1):
+            m = _keys.ONLY_RE.match(line)
+            on = m.group(1).decode("utf-8", "replace") in BY_HAND if m else on and not _keys.ONLY_END_RE.match(line)
+            if on:
+                out.add(n)
+    return frozenset(out)
 
 
 def block_errors(texts, variants, named):
@@ -874,6 +889,8 @@ def check_spec(path, files):
                     continue
                 if guest_exempt(name, p) or (fam in ("guest", "img") and any(r.match(p) for r in ignore)):
                     continue    # (D2: what decides no need, and the family's own runner, aren't keyed)
+                if fam == "holt" and all(n in by_hand_lines(f) for f, n, _how in where):
+                    continue
                 key = (name, p)
                 if p not in fileset:
                     if key not in done:

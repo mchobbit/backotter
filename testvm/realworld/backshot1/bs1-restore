@@ -940,13 +940,13 @@ if [[ -d $bedir && ! -L $bedir ]] &&
 fi
 # What the tree lacks for a btrfs snapshot that load couldn't restore: the run
 # fails for it, but only at its end, once the system can start.  Or for one that
-# the backup hasn't got: no failure.
+# the backup hasn't got, or that load makes only after boot: no failure.
 left=$(lacking_removed "$ATTEMPT/lacking.json" "$ATTEMPT/diff.txt")
 if [[ ${#LACKING[@]} -gt 0 || $left -gt 0 ]]; then
     changes=$((changes > left ? changes - left : 0))
-    say "$left of the differences are the btrfs snapshots that load couldn't restore, or that the backup hasn't got"
+    say "$left of the differences are the btrfs snapshots that load couldn't restore or makes later, or that the backup hasn't got"
     while IFS= read -r -d '' x; do
-        strict_left+=(--without "${x#/}" "a btrfs snapshot that load couldn't restore, or a file beside it")
+        strict_left+=(--without "${x#/}" "a btrfs snapshot that load couldn't restore or makes later, or a file beside it")
     done < <(lacking "$ATTEMPT/lacking.json" places)
 fi
 say "differences: $changes (the list is in diff.txt)"
@@ -974,8 +974,8 @@ if [[ -n $strict_skip ]]; then
 elif [[ ! -s $ATTEMPT/manifest-restored.tsv ]]; then
     strict_rc=2 strict_out="couldn't be made: no manifest of the restored tree"
 else
-    # (timeout: a repository on the network can go away now, and nothing
-    # after this reads it.)
+    # (timeout: a repository on the network can go away now, and only the
+    # btrfs snapshots that load makes after boot are read from it after this.)
     timeout 600 "${RUSTIC[@]}" ls --json --long --recursive "latest:$SNAP" </dev/null 2>>"$ATTEMPT/strict.err" |
         python3 "$HERE/bs1-manifest" --strict "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-restored.tsv" --layout "$RUN/layout.json" \
             ${strict_left[@]+"${strict_left[@]}"} >"$ATTEMPT/strict.txt" 2>>"$ATTEMPT/strict.err"
@@ -990,6 +990,7 @@ else
         *) strict_rc=2 strict_out="couldn't be made (strict.err)" ;;
     esac
 fi
+[[ $LATER -eq 0 ]] || strict_out+="; without $LATER btrfs snapshot(s) that load makes after it, and checks itself"
 strict_out="the strict comparison, before the first boot: $strict_out"
 if [[ $strict_rc -ne 0 ]]; then
     [[ $STRICT != check || $UNNAMED == yes ]] || { strict_stops; die "$strict_out"; }
@@ -1010,6 +1011,7 @@ rc=$?
 tee -a "$LOG" <"$ATTEMPT/status.txt"
 [[ $rc -eq 0 ]] && load_ended "$ATTEMPT/status.txt" ||
     die "the disk doesn't match the layout (status.txt)"
+later_words
 [[ ${#LACKING[@]} -eq 0 ]] ||
     die "the system is restored, but not all its btrfs snapshots are: $(printf '%s; ' "${LACKING[@]}")"
 

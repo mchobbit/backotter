@@ -1523,7 +1523,9 @@ disk: status must still offer Go on with `open` first, every target
 `resumable` and `all_done` false (`logs/rebuild-reboot-status.json`);
 `--only open --json --commit` must exit 0
 (`logs/rebuild-reboot-open.json`), and the stages status listed after open
-run, tagged `-3` (mount, restore again over the copy, boot, close).
+run, tagged `-3` (mount, restore again over the copy, boot, close).  Where
+status says `ask_again` (it can't tell more while a container is closed), it
+is asked once more after open (`logs/rebuild-again-status.json`).
 ht1-bsd.sh is unchanged and still expects the refusal (its rescuers'
 targets get no serial distinct from the source's: illumos' carry the
 source's own, for its devids), so status must refuse Go on, every target
@@ -1819,6 +1821,38 @@ opens the container offline, and the source is dumped again:
 dumps/src-read.json is what judge.py holds the restored system to, the data
 offset, sector size, UUID and label included.  B's new container gets the
 guest's old passphrase, so it doesn't show that the old one is lost.
+
+## Late snapshots
+
+The plan of a system with btrfs snapshots that it needn't have to start has a
+stage `snapshots` after `boot` (docs/design/live-first.md).  The drivers read
+the plan first (`logs/rebuild-plan.txt`) and run the stage only where it is
+there, so an older bko-holt gets the stages it always had.
+
+For the guest tests in section 6 of that document, on `tumbleweed`.  Such a run
+writes no ledger row, and its lines are `# t2-only: late` blocks, which key no
+Test2 cell (`testvm/test2/tests/test_ht1_late.py` tests them).
+`HT_SOURCE_PREP=prep/late-snaps.sh` makes four snapshots, each with 128 MiB
+that nothing else has (`prep/late-big.sh`: 1 GiB).  Its LATE lines in
+`logs/source-prep.txt` have each one's path in the btrfs, and its own file.  So
+run `source backup` first, read them, then run `rebuild verify` with the same
+settings and these:
+
+- **A damaged backup**: `HT_LACKS=PATH HT_LATE_DAMAGE=FILE`, both of one LATE
+  line.  Before the rebuild, `late-pack.py` cuts a pack short that holds only
+  contents of FILE.  The stage must end with 7, and `status --json` name PATH
+  and no other.  Then the pack is put back, and the stage run again must end
+  with 0 and nothing missing.  Verify is then as ever.
+- **A power cut**: `HT_LATE_CUT=3`, for `source` too (its disks need serials).
+  `late-cut.sh` resets the rescuer, nothing synced, while the stage fills its
+  third snapshot.  `status --json` must go on by opening, without restore or
+  boot, and those stages finish the rebuild.
+- **A small disk**: `prep/late-big.sh` with `HT_VARIANT=smaller`,
+  `HT_DELTA_GIB=N`, `HT_FIT=PCT`, for every phase.  Take N so that 2 to 3 GiB
+  stay free beside the live system: the prep's first `df` in
+  `logs/source-prep.txt` says how much the source has.  `HT_LACKS="PATH ..."`
+  names those that must be missing.  Verify then still reports them as FAILs:
+  its judges don't know this setting.
 
 ## Comparison runs
 

@@ -329,11 +329,12 @@ changes=$(awk '
     /^T[[:space:]]/ { n++ }
     END { print n + 0 }' "$DIFF")
 # What the tree lacks for a btrfs snapshot that load couldn't restore, named at
-# the end, or that the backup hasn't got: no difference of the live system's.
+# the end, or that the backup hasn't got, or for one that load makes only after
+# boot: no difference of the live system's.
 left=$(lacking_removed "$LOGDIR/lacking.json" "$DIFF")
 if [[ ${#LACKING[@]} -gt 0 || $left -gt 0 ]]; then
     changes=$((changes > left ? changes - left : 0))
-    say "$left of the differences are the btrfs snapshots that load couldn't restore, or that the backup hasn't got"
+    say "$left of the differences are the btrfs snapshots that load couldn't restore or makes later, or that the backup hasn't got"
 fi
 say "differences: $changes (the list is in diff.txt)"
 # (Unnamed, theirs can't be told from others: the run fails for them at its end.)
@@ -358,6 +359,7 @@ must umount --recursive "$SRC"
 release_src
 run efibootmgr -v
 
+later_words
 [[ ${#LACKING[@]} -eq 0 ]] || die "not all btrfs snapshots are restored: $(printf '%s; ' "${LACKING[@]}")"
 STEP=done RESULT=PASS REASON=
 exit 0

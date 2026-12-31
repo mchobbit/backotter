@@ -328,6 +328,15 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         self.assertEqual(r.returncode, 0, self.log[-3000:])
         self.assertIn("differences: 0 ", self.log)
 
+    def test_snapshots_that_load_makes_after_boot_fail_nothing(self):
+        (self.t / "lacks").write_text(json.dumps({"snapshots_missing": [
+            {"path": "@old", "state": "not-made-yet", "at": "/old", "gone": [], "text": "@old: not made yet"}]}))
+        (self.t / "diff").write_text('-    "old/a"\nFiles   : 9 =, 0 +, 1 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 0 -, 0 M, 0 U\n')
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 0, self.log[-3000:])
+        self.assertIn("differences: 0 ", self.log)
+        self.assertIn("1 btrfs snapshot(s) were left for load to make after the comparison", self.log)
+
     def test_missing_snapshots_that_status_cant_name(self):
         """The boot loader is set up all the same: what the diff has may be theirs."""
         (self.t / "commit.rc").write_text("7\n")

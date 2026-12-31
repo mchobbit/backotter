@@ -114,6 +114,11 @@ class Reading(unittest.TestCase):
         self.assertFalse(l5.status_done(json.dumps(st)))
         self.assertTrue(l5.status_done(json.dumps({"all_done": True, "stages": []})))
         self.assertIsNone(l5.status_done("no json here"))
+        # Every stage done, as an older bko-holt says it and with the stage snapshots, which must be done too.
+        for late, want in ((None, True), ("done", True), ("not_done", False)):
+            stages = {"restore": "done", "close": "done", **({"snapshots": late} if late else {})}
+            doc = {"all_done": False, "stages": [{"name": k, "state": v} for k, v in stages.items()]}
+            self.assertEqual(l5.status_done(json.dumps(doc)), want, late)
 
 
 class Faults(unittest.TestCase):

@@ -112,7 +112,11 @@ if problems:
     sys.exit(4)
 # Snapshots the restore stage couldn't make (exit 7), as load has them.
 lacks = json.load(open(T + "/lacks")) if os.path.exists(T + "/lacks") else []
-failed = [x for x in lacks if x.get("state") != "not-in-backup"]
+if os.path.exists(T + "/lacks-after") and (through == "close" or not d["mounted"]):
+    lacks = json.load(open(T + "/lacks-after"))
+failed = [x for x in lacks if x.get("state") not in ("not-in-backup", "not-made-yet")]
+if through == "close" or not d["mounted"]:
+    failed = [x for x in lacks if x.get("state") != "not-in-backup"]
 if only == "status" and "--json" in a:
     print(json.dumps({"format": "bko-holt-status", "snapshots_missing": [] if os.path.exists(T + "/unnamed") else lacks}))
 elif only == "status":
@@ -304,13 +308,13 @@ class Stick(Base):
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words", "left_out_words",
                                                      "accept_empty_screen", "accept_empty_confirm", "luks_defaults_confirm", "lacking_words"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
-        own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word", "load_through", "lacking", "load_ended"))
+        own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word", "load_through", "later_words", "lacking", "load_ended"))
         return self.bash(f"""set -uo pipefail
 WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks TGT=/mnt/bko-target CFG={t}/cfg BK={t}/bk PROBE={t}/probe PWF={t}/pw
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no LATER=0 nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}
@@ -378,6 +382,30 @@ trap finish EXIT
         r, _ = self.go()
         self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
         self.assertNotIn(self.ABSENT["text"], (self.t / "work" / "RESULT").read_text())
+
+    # Two that load makes after boot, as its status has them before it.
+    LATE = [{"path": f"@s/{n}", "state": "not-made-yet", "at": f"/s/{n}", "gone": [], "text": f"@s/{n}: not made yet"} for n in (8, 9)]
+
+    def test_snapshots_that_load_makes_after_boot(self):
+        """They aren't there when the tree is compared: the comparison is told, and the result says so."""
+        self.lacks(self.LATE)
+        (self.t / "lacks-after").write_text("[]")
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (0, self.FIRST), r.stdout + r.stderr)
+        self.assertIn("RESULT: PASS", r.stdout)
+        self.assertIn("2 btrfs snapshot(s) were left for load to make after the comparison", r.stdout)
+        self.assertNotIn("not made yet", r.stdout)
+        self.assertEqual(json.loads((self.t / "compared-without").read_text())["snapshots_missing"], self.LATE)
+
+    def test_a_snapshot_that_load_could_not_make_after_boot(self):
+        """Named, one that load never came to as well."""
+        self.lacks(self.LATE)
+        (self.t / "lacks-after").write_text(json.dumps([dict(self.LATE[0], state="incomplete", text="@s/8: failed"), self.LATE[1]]))
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (5, [PLAN, RESTORE_W, self.ASKS, CLOSE_W, self.ASKS, STATUS]), r.stdout + r.stderr)
+        for x in ("@s/8: failed", "@s/9: not made yet"):
+            self.assertIn("missing snapshot: " + x, (self.t / "work" / "RESULT").read_text())
+        self.assertIn("2 btrfs snapshot(s) were left for load to make after the comparison", r.stdout)
 
     def test_missing_snapshots_that_status_cant_name(self):
         """What the comparison finds then may be theirs: no failed check, but said."""
@@ -515,7 +543,7 @@ class Bs1(Base):
         return self.bash(f"""set -uo pipefail
 ATTEMPT={t}/work LOG={t}/work/restore.log RUN={t}/run BIN={t}/holt HERE={t} STEP=starting
 FREEBSD= FIT= REFORMAT=() ONLY_DISK=yes PLAN_ONLY={'yes' if plan_only else 'no'} WIPED=no ERASE=SER1
-LACKING=() UNNAMED=no LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
+LACKING=() UNNAMED=no LATER=0 LOAD_WIPES={'yes' if load_wipes else 'no'} RUNDIR={t}/rundir HOLT_RUN={t}/holt-run
 REPO=/r SNAP=/ disk=vdb drive=sdz stick=sdz bystanders=
 layout_is_uefi() {{ return 1; }}
 layout_keys() {{ :; }}
@@ -781,7 +809,7 @@ class Words(Base):
 
     def test_one_function(self):
         self.assertEqual(function(STICK, "kept_refusal"), function(BS1_RESTORE, "kept_refusal"))
-        for n in ("load_through", "lacking", "load_ended", "lacking_removed"):
+        for n in ("load_through", "later_words", "lacking", "load_ended", "lacking_removed"):
             self.assertEqual(function(LIB, n), function(BS1_COMMON, n))
 
     def test_lacking_removed(self):

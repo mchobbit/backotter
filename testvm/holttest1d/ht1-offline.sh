@@ -630,11 +630,13 @@ PY
 )
     fi
     local repo=(--repo /mnt/share/repo --password-file /mnt/share/repo-password --archiver /mnt/share/rustic-bko --snapshot "latest:$SRC_MP")
-    local stages=(partition assemble format mount restore boot close)
-    [[ $VARIANT == oneshot ]] && stages=(oneshot)
-    for s in "${stages[@]}"; do
+    local stages=oneshot
+    [[ $VARIANT == oneshot ]] ||
+        stages=$(ht_load_stages "$R/logs/rebuild-plan.txt" sshk "/mnt/share/bko-holt load /mnt/share/layout.json ${map[*]} ${repo[*]} --only plan") ||
+        { harness "load's plan couldn't be read: ssh got no answer (logs/rebuild-plan.txt)"; r_down; return; }
+    for s in $stages; do
         local how=(--only "$s") extra=()
-        [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
+        [[ $s == restore || $s == snapshots || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
         TMO=3600 load_step 0 "$s" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
             sshk 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"

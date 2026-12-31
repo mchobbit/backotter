@@ -641,7 +641,7 @@ def record(out, logdir, guest):
         shutil.rmtree(out)
     os.makedirs(out)
     order = {"version": 0, "refuse-commit": 1, "refuse-decoy": 2, "plan": 3, "dry": 4}
-    stages = ["partition", "assemble", "format", "mount", "restore", "boot", "close"]
+    stages = ["partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close"]
 
     def rank(c):
         n = c[len("json-"):]

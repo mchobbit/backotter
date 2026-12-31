@@ -114,13 +114,30 @@ class Inputs(unittest.TestCase):
                 self.assertTrue(self.keyed(q), f"{p} compiles in {q}")
             for m in re.finditer(r'"(?:\{\})?/?(\.\./[A-Za-z][^"{]*)["{]', text):
                 q = os.path.normpath(os.path.join("rescue", m.group(1)))
-                hits = [f for f in files if f == q or f.startswith(q + "/")]
-                self.assertTrue(hits or not os.path.exists(os.path.join(REPO, q)), f"{p} reads {q}, in no private copy")
-                read.append(q)
-                self.assertEqual([f for f in hits if not self.keyed(f)], [], f"{p} reads {q}")
+                for q in self.asked_for(p, text, m, q) or [q]:
+                    hits = [f for f in files if f == q or f.startswith(q + "/")]
+                    self.assertTrue(hits or not os.path.exists(os.path.join(REPO, q)), f"{p} reads {q}, in no private copy")
+                    read.append(q)
+                    self.assertEqual([f for f in hits if not self.keyed(f)], [], f"{p} reads {q}")
         self.assertIn("holt/src/json.rs", compiled)
-        for q in ("holt/src/bip39-english.txt", "testvm/rescue", "testvm/rescue/scenarios"):
+        for q in ("holt/src/bip39-english.txt", "holt/src/stick.rs", "holt/src/report/zfs.rs", "testvm/rescue", "testvm/rescue/scenarios"):
             self.assertIn(q, read)
+        self.assertNotIn("holt/src", read)
+
+    def asked_for(self, p, text, m, q):
+        """The files that P's helper reads, where M, a path of its TEXT, is Q and then the helper's
+        only argument (report.rs's holt_source: "../holt/src/{rel}"): Q/X for each call of it, which
+        must give X as a literal.  None: M is no such path, and all of Q counts."""
+        rest = re.match(r'(\w+)\}"', text[m.end():])
+        fns = rest and re.findall(r"\bfn (\w+)\((\w+): &str\)", text[:m.start()])
+        if not fns or fns[-1][1] != rest.group(1):
+            return None
+        name = fns[-1][0]
+        calls = re.findall(r"(?<!fn )\b%s\(([^)]*)\)" % name, text)
+        self.assertTrue(calls, f"{p}: nothing calls {name}")
+        for c in calls:
+            self.assertRegex(c, r'\A"[^"{}]+"\Z', f"{p}: {name}'s argument isn't a literal, so what it reads isn't known")
+        return [os.path.normpath(os.path.join(q, c.strip('"'))) for c in calls]
 
     def test_every_file_the_schema_check_reads_is_keyed(self):
         """demo-test.py's holt_schema.py: every document of holt/tests it knows the name of, and

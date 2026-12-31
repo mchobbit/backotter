@@ -1738,6 +1738,14 @@ case $G in
     # ("invoke-run: ERROR 170 in network-manager"), which then has no SSH.
     peppermint*) FLAKY_UNITS="avahi-daemon bluetooth elogind lightdm network-manager" ;;
 esac
+# t2-only: mdmonitor
+# Mageia's mdmonitor.service is Type=forking with a PID file, and `mdadm
+# --monitor --scan` ends at once where there is no array.  Whether systemd
+# still finds the file is a race: "Started", or "Can't open PID file ... (yet?)
+# after start" and failed.  Both are in one guest's own journal (mageia10-luks:
+# failed 2026-12-03, started 2026-12-31).
+case $G in mageia*) FLAKY_UNITS="mdmonitor.service" ;; esac
+# t2-only-end
 # TrueNAS (docs/design/truenas.md): its middleware wants more than vm-run's
 # 2 GiB, so the source's and the restored boots get 4 GiB (the spec's T6;
 # the rescuer has its own --memory); and the mirror guest's data pool is

@@ -858,6 +858,40 @@ def boot_stage_holds(kind, p, before, after, copies):
     return True
 
 
+# pacman's keyring where the boot stage runs pacman: limine-mkinitcpio-hook
+# asks `pacman -Q` which kernels there are, pacman checks its databases'
+# signatures, and gpg, once the trust database's "next check" date has passed
+# (the day a key or signature in it expires), checks every key again: it writes
+# trustdb.gpg, and pubring.gpg once more with the same bytes, the old one kept
+# as pubring.gpg~.  The first pacman of the source itself would do the same.
+# (cachyos-zfs, 2026-12-31: due 09:34 UTC that day in the guest of 2026-11-13;
+# a newer guest image passed, so it looked like a flake.)
+PACMAN_GPG = "etc/pacman.d/gnupg"
+
+
+def pacman_gpg_why(kind, p, before, after):
+    """Why P's difference KIND is gpg's own check of pacman's trust database
+    in the boot stage, or None.  Only with all it leaves: a newer trustdb.gpg
+    of whole records (40 bytes each), no shorter than the source's, and
+    pubring.gpg with the source's bytes; a pubring.gpg~ that isn't the
+    source's has the bytes and time of the source's pubring.gpg.  A mode or an
+    owner is never excused."""
+    ring, old, trust = (f"{PACMAN_GPG}/{n}" for n in ("pubring.gpg", "pubring.gpg~", "trustdb.gpg"))
+    if kind not in {PACMAN_GPG: {"mtime (dirs)"}, ring: {"mtime"}, old: {"content", "mtime"}, trust: {"content", "mtime"}}.get(p, ()) \
+            or "usr/bin/limine-mkinitcpio" not in before:
+        return None
+    (rb, ra), (ob, oa), (tb, ta) = ((before.get(x) or {}, after.get(x) or {}) for x in (ring, old, trust))
+    if not all(e.get("type") == "file" and e.get("sha256") for e in (rb, ra, tb, ta)):
+        return None
+    if ra["sha256"] != rb["sha256"] or ta["sha256"] == tb["sha256"] or ta["mtime"] <= tb["mtime"] \
+            or ta["size"] < tb["size"] or ta["size"] % 40:
+        return None
+    kept = [(e.get("sha256"), e.get("mtime")) for e in (ob, oa)]
+    if kept[0] != kept[1] and kept[1] != (rb["sha256"], rb["mtime"]):
+        return None
+    return "gpg checks pacman's trust database again once its date has passed, as limine-mkinitcpio-hook runs pacman"
+
+
 # A rEFInd source (PikaOS: EFI/refind, or "BOOTX64 mode"'s EFI/BOOT alone),
 # and what load must leave as the restore made it there.
 REFIND_SOURCE = r"(?i)^boot/(refind_linux\.conf|efi/EFI/[^/]+/refind(_x64\.efi|\.conf))$"
@@ -3660,6 +3694,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 lw = live and not is_kept(kind, live) and stage_why(kind, live)
                 if lw:
                     why = f"the booted root again at {p[:-len(live) - 1]}, its snapper slot (the same subvolume as /): {lw}"
+            if not why and not kept and not own_only:
+                why = pacman_gpg_why(kind, p, before, after)
             if not why and sos:
                 why = steamos_flags_why(kind, p, before, after)
             if not why and kind == "trusted-xattr" and p in sos_ok:
@@ -5713,6 +5749,57 @@ def zfs_left_out(src, dst):
     return notes
 
 
+# t2-only: btrfs-left-out
+# The dump's warning that names the btrfs subvolumes with files that no mount
+# showed (holt/src/covered.rs, subvolume_warnings).  One that names only the
+# first five (" and N more") isn't matched: it says too little.
+BTRFS_LEFT_OUT = re.compile(
+    r"btrfs (\S+): its subvolumes? (.+) (?:was|were) mounted nowhere: no backup of files has what is in (?:it|them), "
+    r"and a restore makes (?:it|them) empty; .*", re.S)
+
+
+def btrfs_left_out(src, dst, reforms):
+    """A btrfs subvolume the source's dump itself names as not in the backup
+    (it has files, and no mount shows it) comes back with none, so the
+    restored dump has no such warning.  openSUSE's @: its installer leaves
+    etc/snapper/configs/root there, below the snapshot that / is.  The
+    warning is taken out of SRC, and a note given, if each subvolume it names
+    is in both dumps, mounted nowhere, with files in SRC (has_files) and none
+    in DST; or if --reformat made the filesystem one without subvolumes.
+    Any other warning that is missing still counts."""
+    def subvolumes(d, uuid):
+        for fs in (d.get("storage") or {}).get("btrfs") or []:
+            if fs.get("uuid") == uuid:
+                return {str(x.get("path")).removeprefix("<FS_TREE>/"): x for x in fs.get("subvolumes") or []}
+        return None
+
+    def files(x):
+        return (x.get("space") or {}).get("has_files") if x and x.get("properties", 0) is None else None
+
+    notes = []
+    for w in list(src.get("warnings") or []):
+        m = BTRFS_LEFT_OUT.fullmatch(w) if isinstance(w, str) else None
+        if not m or w in (dst.get("warnings") or []):
+            continue
+        uuid, names = m[1], m[2].split(", ")
+        old, new = subvolumes(src, uuid) or {}, subvolumes(dst, uuid)
+        if not all(files(old.get(n)) is True for n in names):
+            continue
+        if new is None:
+            made = {c.get("type") for c in (d.get("content") for d in _dicts(dst.get("storage") or {})) if isinstance(c, dict) and c.get("uuid") == uuid}
+            if len(made) != 1 or not made <= {to for _, to in reforms if to != "btrfs"}:
+                continue
+            why = f"its filesystem being {made.pop()} now (--reformat)"
+        elif all(files(new.get(n)) is False for n in names):
+            why = "every subvolume it names having no files now"
+        else:
+            continue
+        src["warnings"] = [x for x in src["warnings"] if x != w]
+        notes.append(f"a warning the restored dump has no more, {why}: {w}")
+    return notes
+
+
+# t2-only-end
 def cmdline_newline(src, dst):
     """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
     boot.cmdline.words's last word, the storage value picked from it
@@ -6317,6 +6404,10 @@ def main():
     illumos_clones(src, dst)
     for x in zfs_left_out(src, dst):
         print(x)
+# t2-only: btrfs-left-out
+    for x in btrfs_left_out(src, dst, reforms):
+        print(x)
+# t2-only-end
     nl = cmdline_newline(src, dst)
     if nl:
         print(nl)

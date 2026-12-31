@@ -301,6 +301,13 @@ i=0; c=0; n=$(S); while [ $c -lt 2 ] && [ $i -lt 24 ]; do i=$((i + 1)); c=$((c +
         EXTRA_BOOT_RE='\./system/var/log(/bko-holt(/.*)?)?$' ;;
     *) echo "ht1-bsd: no rescuer for $G yet" >&2; exit 2 ;;
 esac
+# t2-only: haiku-sshd
+# The guest's sshd is started twice at boot (haiku/install.sh): by net_server,
+# "/boot/system/bin/sshd -D", and, where that isn't up yet when it looks, by
+# the UserBootscript, "/bin/sshd", which then has the port.  Either is the
+# listener: named as net_server's.
+[[ $PLAT != haiku ]] || BOOTSTATE=${BOOTSTATE/'*\$//; '/'*\$//; s/^\/bin\/sshd\$/\/boot\/system\/bin\/sshd -D/; '}
+# t2-only-end
 GUSER=${GUSER:-root}
 # Where the rescuer keeps the repository and the tools: root's home.
 RH=/root; [[ $PLAT == haiku ]] && RH=/boot/home

@@ -93,7 +93,15 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   Ubuntu's keystore: each is named in `unmounted` with its size, and an
   fstab line on one stops the run.  The root dataset is the pool's `bootfs`,
   or ZFSBootMenu's `org.zfsbootmenu` properties, else the one dataset
-  with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).  A DEGRADED pool is
+  with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).
+  Where one pool has a `bootfs` and another has none, the other's datasets
+  at `/` are looked into only if no root is found elsewhere.
+  Each is looked into at the altroot, whatever its mountpoint.  One with
+  another mountpoint than `/` or `legacy` isn't taken for the root, as
+  load couldn't mount it at `/`: it is mounted with the other datasets,
+  or, if no other root is found, the run stops (`zfs_unhandled`).  A
+  dataset that something else has mounted already stops the run too.  A
+  DEGRADED pool is
   imported the same way and backed up (D2); no resilver, scrub, `clear`
   or `replace` runs.  A pool that won't import read-only stops the run.
 - **btrfs:** `btrfs device scan` of internal devices only, then mounts by

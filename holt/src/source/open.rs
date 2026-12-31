@@ -3421,10 +3421,13 @@ impl<'a> Opener<'a> {
 
     /// The datasets to look for the root in: each pool's bootfs, else those
     /// mounted at /.  And the pools whose bootfs can't be read, with why:
-    /// each dataset of theirs that it may name is among the first.
-    fn zfs_root_candidates(&self) -> R<(Vec<String>, Unread)> {
+    /// each dataset of theirs that it may name is among the first.  And,
+    /// where some pool has a bootfs, those mounted at / in the pools without
+    /// one: to look into when no root is found elsewhere.
+    fn zfs_root_candidates(&self) -> R<(Vec<String>, Unread, Vec<String>)> {
         let mut c = Vec::new();
         let mut unread = Vec::new();
+        let mut bare = Vec::new();
         for p in &self.pools {
             let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
             if !o.ok() {
@@ -3432,15 +3435,17 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let b = o.stdout.trim_end_matches('\n').to_string();
-            if !b.is_empty() && b != "-" {
+            if b.is_empty() || b == "-" {
+                bare.push(p.as_str());
+            } else {
                 c.push(b);
             }
         }
-        if self.pools.is_empty() || (!c.is_empty() && unread.is_empty()) {
-            return Ok((c, unread));
+        if bare.is_empty() && unread.is_empty() {
+            return Ok((c, unread, Vec::new()));
         }
-        let named = !c.is_empty();
         let rows = self.zfs_rows(&["canmount"], &["mountpoint", crate::zfs_be::ZBM_ACTIVE])?;
+        let mut at = Vec::new();
         let mut on = Vec::new();
         let mut maybe = Vec::new();
         for r in &rows {
@@ -3453,8 +3458,8 @@ impl<'a> Opener<'a> {
                 if (at_root || mp == "legacy") && cm != "off" {
                     maybe.push(ds.clone());
                 }
-            } else if !named && at_root && cm != "off" && act != "off" {
-                c.push(ds.clone());
+            } else if bare.contains(&pool) && at_root && cm != "off" && act != "off" {
+                at.push(ds.clone());
                 if cm == "on" {
                     on.push(ds.clone());
                 }
@@ -3462,9 +3467,12 @@ impl<'a> Opener<'a> {
         }
         // Several boot environments and no bootfs: the one that mounts at
         // boot (canmount=on), the others being noauto.
-        let mut c = if on.is_empty() { c } else { on };
+        let mut later = if on.is_empty() { at } else { on };
+        if c.is_empty() {
+            c = std::mem::take(&mut later);
+        }
         c.extend(maybe);
-        Ok((c, unread))
+        Ok((c, unread, later))
     }
 
     fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
@@ -3475,14 +3483,18 @@ impl<'a> Opener<'a> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn find_root(&mut self) -> R<Root> {
-        let mut cands: Vec<(Root, String)> = Vec::new();
+    /// Looks into DATASETS for the root: those that hold an installed system
+    /// go into CANDS, but the first that load wouldn't mount at / into
+    /// ELSEWHERE, with why.
+    fn zfs_roots(
+        &mut self,
+        datasets: Vec<String>,
+        cands: &mut Vec<(Root, String)>,
+        elsewhere: &mut Option<(String, String)>,
+    ) -> R<()> {
         let alt = self.o.altroot.clone();
-        let (datasets, unread) = self.zfs_root_candidates()?;
         for ds in datasets {
-            let got = self.cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds]);
-            let mp = got.stdout.trim();
+            let mp = crate::mounts::mount_point(&self.zfs_value("mountpoint", &ds)?);
             // zfs mount would leave the altroot (`safe_target` sees to the
             // other datasets).
             if mp.split('/').any(|c| c == "..") {
@@ -3492,12 +3504,26 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let legacy = mp == "legacy";
-            let argv: Vec<String> = Self::zfs_mount_argv(&ds, legacy, &alt)
-                .iter()
-                .map(ToString::to_string)
-                .collect();
-            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let at_root = legacy || mp == "/" || mp == alt;
+            // A bootfs may have any mount point (an old root in a data
+            // pool): `zfs mount` would mount it there, where the probe
+            // neither looks nor unmounts.
+            let a = if at_root {
+                Self::zfs_mount_argv(&ds, legacy, &alt)
+            } else {
+                vec!["mount", "-t", "zfs", "-o", "ro,zfsutil", &ds, &alt]
+            };
             match self.probe(&a, &alt, |s| s.is_root(&alt))? {
+                // load mounts a root dataset by its own mount point, so
+                // the restored tree would have no /.
+                Some(true) if !at_root => {
+                    let mp = mp.strip_prefix(&alt).unwrap_or(&mp);
+                    let text = format!(
+                        "ZFS {ds} holds an installed system, but its mountpoint is {mp}, not /"
+                    );
+                    self.note(format!("{text}: not taken for the root"));
+                    elsewhere.get_or_insert((ds, text));
+                }
                 Some(true) => cands.push((
                     Root {
                         at: RootAt::Zfs {
@@ -3515,6 +3541,16 @@ impl<'a> Opener<'a> {
                 None => self.note(format!("ZFS {ds} won't mount to look")),
             }
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn find_root(&mut self) -> R<Root> {
+        let mut cands: Vec<(Root, String)> = Vec::new();
+        // An installed system on a dataset that load wouldn't mount at /.
+        let mut elsewhere: Option<(String, String)> = None;
+        let (datasets, unread, later) = self.zfs_root_candidates()?;
+        self.zfs_roots(datasets, &mut cands, &mut elsewhere)?;
         for (pool, why) in unread {
             let roots: Vec<&str> = cands
                 .iter()
@@ -3690,6 +3726,9 @@ impl<'a> Opener<'a> {
                 None => self.note(format!("{} ({}) won't mount to look", d.name, d.fstype)),
             }
         }
+        if cands.is_empty() {
+            self.zfs_roots(later, &mut cands, &mut elsewhere)?;
+        }
         let labels: Vec<&str> = cands.iter().map(|c| c.1.as_str()).collect();
         if cands.len() == 2 && labels.contains(&"vos-a") && labels.contains(&"vos-b") {
             let present = self.abroot_present()?;
@@ -3748,6 +3787,14 @@ impl<'a> Opener<'a> {
         }
         match cands.len() {
             1 => Ok(cands.remove(0).0),
+            0 if elsewhere.is_some() => {
+                let (ds, text) = elsewhere.unwrap_or_default();
+                refuse_dev(
+                    "zfs_unhandled",
+                    &ds,
+                    format!("{text}: a restore can't mount such a root, and no other installed system was found"),
+                )
+            }
             0 if !unlisted.is_empty() => refuse(
                 "command_failed",
                 format!(
@@ -4892,7 +4939,26 @@ impl<'a> Opener<'a> {
                 }
                 continue;
             }
+            // Nothing of the pools' but the root is mounted by now, and they
+            // are imported with -N: something else mounted it since.
             if mounted == "yes" {
+                let text = format!(
+                    "ZFS {ds} is mounted already, but not by this command, so it can't be mounted at {mp}"
+                );
+                if !self.o.allow_uncovered {
+                    return refuse_dev(
+                        "zfs_unhandled",
+                        ds,
+                        format!("{text}: it wouldn't be backed up; stop what mounts it, then try again"),
+                    );
+                }
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "dataset")
+                        .set("name", ds.as_str())
+                        .set("why", format!("{text}: not backed up"))
+                        .build(),
+                );
                 continue;
             }
             if ks == "unavailable" {
@@ -5071,9 +5137,16 @@ impl<'a> Opener<'a> {
     /// its parents are.
     fn mount_dataset(&mut self, ds: &str, mp: &str, rel: &str) -> R<()> {
         if is_mounted(self.h, mp) {
-            self.note(format!(
-                "ZFS {ds}: {rel} is mounted already, not mounted again"
-            ));
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "dataset")
+                    .set("name", ds)
+                    .set(
+                        "why",
+                        format!("something else is mounted at its mount point {rel} already: not mounted, not backed up"),
+                    )
+                    .build(),
+            );
             return Ok(());
         }
         if !self.safe_target(rel) {

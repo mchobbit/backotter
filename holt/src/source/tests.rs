@@ -6508,7 +6508,10 @@ fn a_zfs_bootfs_not_read_stops_the_run_where_it_decides_the_root() {
     };
     let o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
     // One dataset holds a system: bootfs can name no other.
-    let f = bootfs(zfs_fake("ONLINE"));
+    let f = bootfs(zfs_fake("ONLINE")).text(
+        &["zfs", "get", "-H", "-o", "value", "mountpoint", "rpool/ROOT/old"],
+        "/\n",
+    );
     let (c, v) = open(&f, &o);
     ok_or_show(c, &v, &f);
     assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
@@ -9487,4 +9490,288 @@ fn a_root_line_by_kernel_name_on_another_device_is_refused() {
         assert_eq!(c, 0);
         all_closed(&f, &["/dev/sda", "/dev/sdb"]);
     }
+}
+
+/// A machine with an ext4 root (vda2) and the data pool rpool (vda3), whose
+/// dataset rpool/ROOT/old has the mount point MP and canmount=on, and is the
+/// pool's bootfs where BOOTFS.  Its `mounted` column follows the mounts.
+fn data_pool(mp: &str, bootfs: bool) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+        .kid(n("/dev/vda2", "part", "ext4").uuid("R1"))
+        .kid(n("/dev/vda3", "part", "zfs_member"))]);
+    let old = "rpool/ROOT/old";
+    let mut f = zfs_fake("ONLINE")
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(
+            &["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"],
+            &format!("{}\n", if bootfs { old } else { "-" }),
+        )
+        .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", old], &format!("{mp}\n"))
+        .zfs_list(
+            "name,mountpoint,canmount,org.zfsbootmenu:active",
+            &format!("rpool\tnone\toff\t-\nrpool/ROOT\tnone\toff\t-\n{old}\t{mp}\ton\t-\n"),
+        )
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
+            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT\toff\tnone\tavailable\tno\n{old}\ton\t{mp}\tavailable\tno\n"),
+        )
+        .text(ZFS_VOLUMES, "")
+        .content(old, &[("films/x", "")])
+        .content(
+            "/dev/vda2",
+            &[
+                ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=EF /boot/efi vfat defaults 0 0\n"),
+                ("etc/os-release", "ID=debian\n"),
+                ("boot/efi/.k", ""),
+                ("data/.k", ""),
+            ],
+        );
+    if mp.starts_with('/') {
+        f.zfs_mp.insert(old.into(), mp.into());
+    }
+    let rows = key(&zfs_list_argv("name,canmount,keystatus,mounted"));
+    assert!(f.exact.borrow().contains_key(&rows));
+    let turns = |a: &str, b: &str| {
+        let row = |m: &str| format!("{old}\ton\tavailable\t{m}\n");
+        vec![Effect::Edit(rows.clone(), row(a), row(b))]
+    };
+    f = f
+        .on(&["zfs", "mount", old], turns("no", "yes"))
+        .on(&["mount", "-t", "zfs", old], turns("no", "yes"))
+        .on(&["umount", mp], turns("yes", "no"))
+        .on(&["umount", ALT], turns("yes", "no"));
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    clean_ext(f, &["/dev/vda2"])
+}
+
+/// What V lists in `unmounted` of the dataset DS: why.
+fn why_unmounted(v: &Value, ds: &str) -> Option<String> {
+    let un = v.get_arr("unmounted").unwrap();
+    let it = un.iter().find(|u| u.get_str("name") == Some(ds))?;
+    assert_eq!(it.get_str("kind"), Some("dataset"));
+    it.get_str("why").map(str::to_string)
+}
+
+/// A data pool's bootfs with another mount point than /: looked into at the
+/// altroot and unmounted there, then mounted at its own mount point over the
+/// root's directory, as when it is no bootfs.  An old root in it with
+/// /etc/fstab and os-release is no second root.
+#[test]
+fn a_data_pools_bootfs_is_mounted_at_its_own_mount_point() {
+    let data = format!("{ALT}/data");
+    for (bootfs, old_root) in [(false, false), (true, false), (true, true)] {
+        let mut f = data_pool(&data, bootfs);
+        if old_root {
+            f = f.content("rpool/ROOT/old", &[("etc/fstab", ""), ("etc/os-release", "ID=void\n")]);
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda2"));
+        let efi = format!("{ALT}/boot/efi");
+        assert_eq!(f.mounted(), [ALT, &efi, &data], "bootfs {bootfs}, old root {old_root}");
+        assert_eq!(why_unmounted(&v, "rpool/ROOT/old"), None);
+        let look = format!("mount -t zfs -o ro,zfsutil rpool/ROOT/old {ALT}");
+        assert_eq!(f.called(&look), bootfs);
+        let note = "ZFS rpool/ROOT/old holds an installed system, but its mountpoint is /data, not /: not taken for the root";
+        assert_eq!(v.compact().contains(note), old_root, "{}", v.pretty());
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// A data pool's bootfs that nothing mounts (mountpoint=none) is named.
+#[test]
+fn a_data_pools_bootfs_with_no_mount_point_is_listed() {
+    let f = data_pool("none", true);
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let why = why_unmounted(&v, "rpool/ROOT/old").unwrap();
+    assert!(why.contains("mountpoint=none") && why.contains("it holds files"), "{why}");
+}
+
+/// `zfs_fake`'s machine (rpool has no bootfs, its root is at /) with a second
+/// pool, tank on vda4, whose bootfs tank/ROOT/old has the mount point MP.
+fn two_pools(mp: &str) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "vfat").uuid("EF"))
+        .kid(n("/dev/vda3", "part", "zfs_member"))
+        .kid(n("/dev/vda4", "part", "zfs_member"))]);
+    let mut f = zfs_fake("ONLINE")
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(
+            &["zpool", "import", "-d", "/dev/vda3", "-d", "/dev/vda4"],
+            "   pool: rpool\n     id: 777\n  state: ONLINE\n\n   pool: tank\n     id: 888\n  state: ONLINE\n",
+        )
+        .text(&["zpool", "list", "-H", "-o", "name", "tank"], "tank\n")
+        .text(&["zpool", "list", "-H", "-o", "guid", "tank"], "888\n")
+        .text(&["zpool", "list", "-H", "-o", "health", "tank"], "ONLINE\n")
+        .text(&["zpool", "get", "-H", "-o", "value", "readonly", "tank"], "on\n")
+        .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "tank"], "tank/ROOT/old\n")
+        .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", "tank/ROOT/old"], &format!("{mp}\n"))
+        .content("tank/ROOT/old", &[("films/x", "")])
+        .content("rpool/ROOT/void", &[("data/.k", "")]);
+    for id in ["777", "888"] {
+        f = f.text(
+            &["zpool", "import", "-f", "-N", "-o", "readonly=on", "-R", ALT, "-d", "/dev/vda3", "-d", "/dev/vda4", id],
+            "",
+        );
+    }
+    // What is asked of all the pools at once: rpool's answer, then tank's.
+    let rows = [
+        (key(&zfs_list_argv("name,mountpoint,org.zfsbootmenu:active")), format!("tank/ROOT/old\t{mp}\t-\n")),
+        (key(&zfs_list_argv("name,canmount")), "tank/ROOT/old\ton\n".into()),
+        (key(&zfs_list_argv("name,mountpoint")), format!("tank/ROOT/old\t{mp}\n")),
+        (key(&zfs_list_argv("name,canmount,keystatus,mounted")), "tank/ROOT/old\ton\t-\tno\n".into()),
+        (
+            "zfs get -r -H -p -o name,property,value encryptionroot,keystatus -t filesystem,volume rpool".into(),
+            "tank/ROOT/old\tencryptionroot\t-\n".into(),
+        ),
+    ];
+    for (k, tank) in rows {
+        let both = f.exact.borrow()[&k].stdout.clone() + &tank;
+        f = f.exact(&format!("{k} tank"), Out::text(&both));
+    }
+    f.zfs_mp.insert("tank/ROOT/old".into(), mp.into());
+    let cfg = r#"{"version":5000,"name":"tank","state":0,"txg":4,"pool_guid":888,"guid":45}"#;
+    f.dev_bytes.insert("/dev/vda4".into(), zfs_label(cfg));
+    f
+}
+
+/// Another pool's bootfs gives no root: the one in the pool without a bootfs
+/// is found, and the bootfs is mounted at its own mount point.
+#[test]
+fn a_root_in_a_pool_without_a_bootfs_is_found_beside_a_data_pools_bootfs() {
+    let data = format!("{ALT}/data");
+    let o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    let system = [("etc/fstab", ""), ("etc/os-release", "ID=void\n")];
+    for old_root in [false, true] {
+        let mut f = two_pools(&data);
+        if old_root {
+            f = f.content("tank/ROOT/old", &system);
+        }
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+        assert!(f.mounted().contains(&data), "{:?}", f.mounted());
+        assert_eq!(why_unmounted(&v, "tank/ROOT/old"), None);
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // No system in rpool either.
+    for (old_root, want) in [(false, "no_root"), (true, "zfs_unhandled")] {
+        let mut f = two_pools(&data);
+        f.content.remove("rpool/ROOT/void");
+        if old_root {
+            f = f.content("tank/ROOT/old", &system);
+        }
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, want), "{text}");
+        assert!(f.called("zfs mount rpool/ROOT/void"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // A bootfs that is a root at / decides it, as before.
+    let f = two_pools(ALT).content(
+        "tank/ROOT/old",
+        &[
+            ("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\n"),
+            ("etc/os-release", "ID=void\n"),
+            ("boot/efi/.k", ""),
+            ("home/.k", ""),
+        ],
+    );
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some("tank/ROOT/old"));
+    assert!(!f.called("zfs mount rpool/ROOT/void"));
+}
+
+/// The only installed system is on a bootfs that load couldn't mount at /:
+/// refused, and the refusal says so.
+#[test]
+fn a_bootfs_root_with_another_mount_point_is_refused_with_the_reason() {
+    for (mp, said) in [(format!("{ALT}/sysroot"), "/sysroot"), ("none".into(), "none")] {
+        let mut f = zfs_fake("ONLINE")
+            .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "rpool/ROOT/void\n")
+            .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", "rpool/ROOT/void"], &format!("{mp}\n"));
+        f.zfs_mp.insert("rpool/ROOT/void".into(), mp);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "zfs_unhandled"), "{text}");
+        assert_eq!(
+            text,
+            format!("ZFS rpool/ROOT/void holds an installed system, but its mountpoint is {said}, not /: a restore can't mount such a root, and no other installed system was found")
+        );
+        assert!(!v.compact().contains("has no /etc/fstab and os-release"), "{}", v.pretty());
+        assert!(!f.called("zfs mount"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// A dataset that is mounted before its turn, so by something else, is
+/// refused, or listed with --allow-uncovered; never passed over unsaid.
+#[test]
+fn a_dataset_that_something_else_mounted_isnt_passed_over() {
+    let data = format!("{ALT}/data");
+    let fake = || {
+        let f = data_pool(&data, false);
+        let rows = key(&zfs_list_argv("name,canmount,keystatus,mounted"));
+        let row = |m: &str| format!("rpool/ROOT/old\ton\tavailable\t{m}\n");
+        f.on(&["mount", "-t", "ext4", "/dev/vda2", ALT], vec![Effect::Edit(rows, row("no"), row("yes"))])
+    };
+    let mut o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    let f = fake();
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "zfs_unhandled"), "{text}");
+    assert!(text.contains("ZFS rpool/ROOT/old is mounted already, but not by this command"), "{text}");
+    // bko-stick-backup prints it whole, and has no such option.
+    assert!(text.ends_with("stop what mounts it, then try again") && !text.contains("--allow"), "{text}");
+    all_closed(&f, &["/dev/vda"]);
+    o.allow_uncovered = true;
+    let f = fake();
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    let why = why_unmounted(&v, "rpool/ROOT/old").unwrap();
+    assert!(why.ends_with("not backed up"), "{why}");
+}
+
+/// A bootfs whose mount point can't be read isn't mounted anywhere: refused.
+#[test]
+fn a_bootfs_whose_mount_point_cant_be_read_stops_the_run() {
+    let f = data_pool(&format!("{ALT}/data"), true).exact(
+        "zfs get -H -o value mountpoint rpool/ROOT/old",
+        Out::fail(1, "I/O error"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "zfs_failed"), "{text}");
+    assert!(!f.called("mount -t") && !f.called("zfs mount"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// Of two datasets with one mount point the second isn't mounted: listed.
+#[test]
+fn a_second_dataset_at_one_mount_point_is_listed() {
+    let home = format!("{ALT}/home");
+    let mut f = zfs_fake("ONLINE").zfs_list(
+        "name,canmount,mountpoint,keystatus,mounted",
+        &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/home\ton\t{home}\tavailable\tno\nrpool/home2\ton\t{home}\tavailable\tno\n"),
+    );
+    f.zfs_mp.insert("rpool/home2".into(), home);
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("zfs mount rpool/home") && !f.called("zfs mount rpool/home2"));
+    assert_eq!(why_unmounted(&v, "rpool/home"), None);
+    let why = why_unmounted(&v, "rpool/home2").unwrap();
+    assert!(why.contains("mounted at its mount point /home already"), "{why}");
 }

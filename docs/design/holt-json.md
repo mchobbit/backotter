@@ -1799,7 +1799,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   --forget`, then the internal devices only).  The one root: the
   filesystem with `/etc/fstab` and an os-release (a pool's `bootfs`, ZFS
   Boot Menu's active one or the dataset at `/`, the canmount=on one when
-  several are; ABRoot's present root by `vos-boot`'s grub.cfg; on btrfs
+  several are; where a pool has a `bootfs`, those of the pools without one
+  only if no other root is found; ABRoot's present root by `vos-boot`'s grub.cfg; on btrfs
   the subvolume the kernel command lines' `rootflags=subvol=` or
   `subvolid=` name (grub.cfg, loader entries, /etc/kernel/cmdline,
   grub's defaults, in the root and on its /boot, /efi and /boot/efi; a
@@ -1908,7 +1909,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   (canmount off or noauto, other boot environments and their children,
   less those `extra`'s `zfs_be` mounted; mountpoint `legacy` with no
   fstab line or `none`, holding files, its key not loaded or not
-  mountable to look),
+  mountable to look; something else mounted at its mount point, such as
+  another dataset with the same one),
   `volume` (a ZFS volume, such as a VM's disk or a swap, with its size in
   `why`; not a keystore, which is opened),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
@@ -1969,8 +1971,12 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `pool_import_failed` (also a pool here already that has the name of the
   disks' pool; it is left alone),
   `keystore_missing`, `zfs_failed`, `zfs_unhandled` (an fstab line on a
-  ZFS volume, or on a LUKS volume there: volumes aren't opened;
-  `--allow-uncovered` lists it in `unmounted` instead), `command_failed`,
+  ZFS volume, or on a LUKS volume there: volumes aren't opened; or a
+  dataset that is mounted already, but not by this command;
+  `--allow-uncovered` lists either in `unmounted` instead.  Also, with no
+  way past, the only installed system found is on a pool's `bootfs` whose
+  mountpoint isn't `/` or `legacy`: load couldn't mount it at `/`),
+  `command_failed`,
   `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `btrfs_unhandled` (built on a

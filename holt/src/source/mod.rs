@@ -1042,9 +1042,29 @@ mod source_mod_tests {
     /// On real files: a lock that can't be opened while an open holds it, or
     /// with a folder in its place, leaves the state file alone; without one
     /// there, and with one a crash left, the close goes on.
+    ///
+    /// In a process of its own, where no other test runs: a program that
+    /// another test starts meanwhile has a copy of this process's open files
+    /// until its exec closes them, and with it the lock, so the close after
+    /// one that has just let it go would be told `busy`.  (bko-holt itself
+    /// starts its commands one at a time, and waits for each.)
     #[test]
     fn a_close_without_the_lock() {
         use std::os::unix::fs::PermissionsExt as _;
+        const ALONE: &str = "BKO_TEST_SOURCE_LOCK";
+        if std::env::var_os(ALONE).is_none() {
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{module}::a_close_without_the_lock"))
+                .args(["--exact", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let [out, err] = [&ran.stdout, &ran.stderr].map(|b| String::from_utf8_lossy(b));
+            let passed = ran.status.success() && out.contains(" 1 passed");
+            assert!(passed, "{}\n{out}\n{err}", ran.status);
+            return;
+        }
         let d = crate::testutil::TempDir::new("source-lock");
         let at = |name: &str| d.path().join(name).to_str().unwrap().to_string();
         let (state, lock) = (at("s"), at("s.lock"));

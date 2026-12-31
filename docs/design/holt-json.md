@@ -2427,9 +2427,9 @@ load/seeds.rs), `live_may_not_fit` (`fstype`, `id`, `needed_bytes`,
 the dump's figures, and the restore goes on; load/space.rs, 2026-12-26),
 `snapshots_may_not_fit` (`fstype`, `id`, `snapshots`: the paths of the btrfs
 snapshots that by those figures will or may be missing at the end;
-`needed_bytes` with all of them, `most_bytes`: the restore goes on, makes them
-in the source's order till the disk is full, and deletes the oldest again for one
-that the live system needs; docs/design/btrfs-snapshots.md), and `other` (among them, audit B5's
+`needed_bytes` with all of them, `most_bytes`: the restore goes on, makes those
+that the live system needs, then the others in the source's order till the disk is
+full; docs/design/btrfs-snapshots.md), and `other` (among them, audit B5's
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
@@ -3501,6 +3501,7 @@ files (those are metadata).
 | `has_files` | whether it holds anything but directories, inline files and links too, which `full_bytes` doesn't count (2026-12-28) |
 | `adds_bytes`, `adds_disk_bytes` | not of a live one: of each file the blocks that neither the live system nor a subvolume measured before it has.  Files of one subvolume that share blocks count each, as load doesn't keep that.  They are measured in the order in which load makes them, then the rest |
 | `adds_most_bytes`, `adds_most_disk_bytes` | the same, of whole files: each but those that load doesn't write, which have the inode and the extents of one in the subvolume that it makes this from, or the extents of any in the live one that it clones from |
+| `made_from` | not of a live one: the ID of the subvolume that the dump takes load to make this from, for `adds_most_bytes`; null where there is none.  Load may make it from another; it then counts more (2026-12-31; an older dump doesn't have it, and went by the source's order) |
 
 `storage.zfs.tools.datasets[].space` (every platform): `logical_referenced_bytes`
 (ZFS's `logicalreferenced`).  `storage.zfs.tools.space_why` says why one is

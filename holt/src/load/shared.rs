@@ -42,6 +42,8 @@ pub struct Shared {
     pub backup: String,
     /// The subvolume it is snapshotted from, restored before it.
     pub base: String,
+    /// The one it would be made from if all were made in the source's order.
+    pub source_base: String,
     pub readonly: bool,
     /// What its restore may clone from: the backup path of a mounted
     /// subvolume of its family and that subvolume's path.
@@ -92,6 +94,19 @@ pub struct Facts<'a> {
     pub needs_id: &'a dyn Fn(&Own) -> Option<String>,
     /// The IDs that a line of fstab goes by.
     pub line_ids: &'a BTreeSet<u64>,
+    pub is_live: LiveRule<'a>,
+}
+
+/// Whether the snapshot with this path, read-only or not, is a part of the live
+/// system (`is_live`).
+pub type LiveRule<'a> = &'a dyn Fn(&str, bool) -> bool;
+
+/// Whether the subvolume PATH, which isn't mounted, is the live system's: what it
+/// may start, STARTED, or has something of that nested in it; or a writable copy
+/// that no tool for snapshots made.
+pub(crate) fn is_live(started: &BTreeSet<String>, path: &str, readonly: bool) -> bool {
+    let is_old = readonly || is_snappers(path) || timeshift_name(path).is_some();
+    !is_old || started.iter().any(|s| under(s, path))
 }
 
 /// A subvolume nested in a shared snapshot that is a snapper slot.  Its
@@ -125,9 +140,10 @@ pub struct Plan {
     /// mounted there.  One below an alias is let through again after the
     /// alias's exclusion (`globs`).
     pub mount_points: Vec<String>,
-    /// In the order they are made: each family's in its contents' (`gen`),
-    /// which is the source's ID order but after a rollback, the families
-    /// interleaved by source ID, each after its base.
+    /// In the order they are made: the live system's first, then the others.  Of
+    /// each group, each family's in its contents' (`gen`), which is the source's ID
+    /// order but after a rollback, the families interleaved by source ID, each after
+    /// its base.
     pub shared: Vec<Shared>,
     /// The mounted snapshots that, made again as snapshots, would lose an ID
     /// something goes by: made by format and mounted by the mount stage, as
@@ -641,7 +657,7 @@ pub(crate) fn slot_child(path: &str) -> Option<(&str, &str)> {
 /// and the IDs everything gets, with no other mount point (tests).
 #[cfg(test)]
 pub fn plan(subs: &[Sub], mounts: &[Mount]) -> Plan {
-    plan_among(subs, mounts, &[], &BTreeSet::new())
+    plan_among(subs, mounts, &[], &BTreeSet::new(), &|_, _| false)
 }
 
 /// The shared snapshots of a filesystem with these subvolumes and mounts,
@@ -654,18 +670,20 @@ pub fn plan_among(
     mounts: &[Mount],
     others: &[String],
     line_ids: &BTreeSet<u64>,
+    is_live: LiveRule<'_>,
 ) -> Plan {
-    plan_making(subs, mounts, others, &[], line_ids)
+    plan_making(subs, mounts, others, (&[], &[]), line_ids, is_live)
 }
 
 /// `plan_among`, with the mounted snapshots OWN made after the main restore
-/// too, each from its live subvolume.
+/// too, each from its live subvolume; FILLED are filled in place.
 fn plan_making(
     subs: &[Sub],
     mounts: &[Mount],
     others: &[String],
-    own: &[Own],
+    (own, filled): (&[Own], &[Own]),
     line_ids: &BTreeSet<u64>,
+    is_live: LiveRule<'_>,
 ) -> Plan {
     let mount_points: BTreeSet<String> = mounts
         .iter()
@@ -788,9 +806,8 @@ fn plan_making(
             ));
             continue;
         };
-        // Its children, parents first: each a snapshot of the base's own
-        // subvolume at the same place, if the base has one made before it
-        // (mounted, so made by format, or a child of an earlier shared one).
+        // Its children, parents first.  (`base`: once it is known what this one is
+        // made from.)
         let mut kids = inner.clone();
         kids.sort_by_key(|k| {
             (
@@ -801,22 +818,13 @@ fn plan_making(
         });
         let children = kids
             .iter()
-            .map(|k| {
-                let rest = rest_of(&k.path, &s.path).to_string();
-                let cand = format!("{base}/{rest}");
-                let made = subs.iter().any(|o| o.path == cand)
-                    && (mounted.contains(base.as_str()) && !cand_paths.contains(&cand)
-                        || accepted
-                            .iter()
-                            .any(|(_, a)| a.children.iter().any(|c| c.path == cand)));
-                Child {
-                    path: k.path.clone(),
-                    rest,
-                    id: k.id,
-                    new_id: 0,
-                    base: made.then_some(cand),
-                    readonly: k.readonly,
-                }
+            .map(|k| Child {
+                path: k.path.clone(),
+                rest: rest_of(&k.path, &s.path).to_string(),
+                id: k.id,
+                new_id: 0,
+                base: None,
+                readonly: k.readonly,
             })
             .collect();
         accepted.push((
@@ -826,6 +834,7 @@ fn plan_making(
                 id: s.id,
                 new_id: 0,
                 backup,
+                source_base: base.clone(),
                 base,
                 readonly: s.readonly,
                 clone_from: anchor,
@@ -849,16 +858,56 @@ fn plan_making(
         .max()
         .map_or(256, |m| m.saturating_add(1))
         .max(256);
-    let accepted = interleave(accepted, next);
+    let kids = accepted.iter().flat_map(|(_, a)| &a.children);
+    let kids: BTreeSet<String> = kids.map(|c| c.path.clone()).collect();
+    let all = accepted.iter().map(|(_, a)| a);
+    let ids: BTreeSet<u64> = all.flat_map(ids_of).flatten().collect();
+    let origin = |p: &str| {
+        let s = subs.iter().find(|s| s.path == p)?;
+        Some(by_uuid.get(s.parent_uuid.as_deref()?)?.path.as_str())
+    };
+    let mut free = next;
+    let mut in_order = Vec::new();
+    let groups = live_first(accepted, filled, is_live, origin);
+    let bases = groups.iter().flatten();
+    let bases = bases.map(|(_, a)| (a.path.clone(), a.base.clone()));
+    let bases: BTreeMap<String, String> = bases.collect();
+    for mut group in groups {
+        for (_, a) in &mut group {
+            // A child is a snapshot of the subvolume at the same place in the first
+            // of the bases (`Plan::bases`) that has one made before it (mounted, so
+            // made by format, or a child of an earlier shared one).
+            for c in &mut a.children {
+                let mut its = std::iter::successors(Some(&a.base), |b| bases.get(*b));
+                c.base = its.find_map(|b| {
+                    let cand = format!("{b}/{}", c.rest);
+                    let is_mounted = mounted.contains(b.as_str());
+                    let made = subs.iter().any(|o| o.path == cand)
+                        && (is_mounted && !cand_paths.contains(&cand) || kids.contains(&cand));
+                    made.then_some(cand)
+                });
+            }
+        }
+        let group = interleave(group, free, &ids);
+        free = group.iter().fold(free, |n, (_, a)| step(a, n, &ids).0);
+        in_order.extend(group);
+    }
     let mut assign = |path: &str, id: Option<u64>, notes: &mut Vec<String>| -> u64 {
-        let keeps_its = id.filter(|id| keeps(*id, next));
+        let keeps_its = id.filter(|id| keeps(*id, next, &ids));
         while keeps_its.is_none() && line_ids.contains(&next) {
             next += 1;
         }
         let new = match id {
             Some(id) if keeps_its.is_some() => id,
             Some(id) => {
-                notes.push(format!("{path}: ID {id} on the source, {next} here (a subvolume made after it on the source is made first here)"));
+                let why = if id < next {
+                    "a subvolume made after it on the source is made first here"
+                } else {
+                    "too many IDs before it are no subvolume's here"
+                };
+                notes.push(format!(
+                    "{path}: ID {id} on the source, {next} here ({why})"
+                ));
                 next
             }
             None => next,
@@ -866,7 +915,7 @@ fn plan_making(
         next = new + 1;
         new
     };
-    for (_, mut a) in accepted {
+    for (_, mut a) in in_order {
         a.new_id = assign(&a.path, a.id, &mut plan.notes);
         for c in &mut a.children {
             c.new_id = assign(&c.path, c.id, &mut plan.notes);
@@ -874,6 +923,43 @@ fn plan_making(
         plan.shared.push(a);
     }
     plan
+}
+
+/// ACCEPTED, each made from what is before it in the source's order, as two groups:
+/// the live system's, and the others, which are made after those.  So a live one is
+/// made from the first in its chain that isn't one of the others, nor one of FILLED
+/// that is filled after it.  And one that a live one is a copy of (ORIGIN) is made from
+/// that copy, so that the two still share.
+fn live_first<'a>(
+    accepted: Vec<(String, Shared)>,
+    filled: &[Own],
+    is_live: LiveRule<'_>,
+    origin: impl Fn(&str) -> Option<&'a str>,
+) -> [Vec<(String, Shared)>; 2] {
+    // DECISION(live-snapshots-first): the btrfs snapshots that the live system needs are made
+    // first, then the others. Alternative: all in the source's order, which can take less room,
+    // but then a live one may wait for an old one. User, 2026-12-31.
+    let (mut live, mut late): (Vec<_>, Vec<_>) = accepted
+        .into_iter()
+        .partition(|(_, a)| is_live(&a.path, a.readonly));
+    let in_place = filled
+        .iter()
+        .filter(|o| !o.is_part && !is_live(&o.path, o.readonly))
+        .map(|o| (o.path.clone(), o.live.1.clone()));
+    let bases = late.iter().map(|(_, a)| (a.path.clone(), a.base.clone()));
+    let bases: BTreeMap<String, String> = bases.chain(in_place).collect();
+    for (_, a) in &mut live {
+        while let Some(b) = bases.get(&a.base) {
+            a.base.clone_from(b);
+        }
+    }
+    for (_, a) in &mut late {
+        let mut copies = live.iter().map(|(_, l)| &l.path);
+        if let Some(copy) = copies.find(|l| origin(l) == Some(&a.path)) {
+            a.base.clone_from(copy);
+        }
+    }
+    [live, late]
 }
 
 /// The mounted snapshot O as one the restore stage makes, from its live
@@ -885,6 +971,7 @@ fn of_own(o: &Own) -> Shared {
         new_id: 0,
         backup: o.at.clone(),
         base: o.live.1.clone(),
+        source_base: o.live.1.clone(),
         readonly: o.readonly,
         clone_from: Some(o.live.clone()),
         children: vec![],
@@ -902,9 +989,16 @@ pub fn plan_mounted(subs: &[Sub], mounts: &[Mount], others: &[String], f: &Facts
     let mut kept: BTreeMap<String, String> =
         parts.map(|o| (o.path.clone(), String::new())).collect();
     let mut plan = loop {
-        let make = own.iter().filter(|o| !kept.contains_key(&o.path));
-        let make: Vec<Own> = make.cloned().collect();
-        let plan = plan_making(subs, mounts, others, &make, f.line_ids);
+        let all = own.iter().cloned();
+        let (filled, make): (Vec<_>, Vec<_>) = all.partition(|o| kept.contains_key(&o.path));
+        let plan = plan_making(
+            subs,
+            mounts,
+            others,
+            (&make, &filled),
+            f.line_ids,
+            f.is_live,
+        );
         // One filled in place is made by format, which can cost another its
         // ID: all over again.
         let moved = |o: &&Own| plan.get(&o.path).is_some_and(|x| x.id != Some(x.new_id));
@@ -1077,21 +1171,28 @@ fn nearest<T>(s: &Sub, all: &[Sub], is: impl Fn(&Sub) -> Option<T>) -> Option<T>
 }
 
 /// A subvolume with the source's ID ID gets it here when NEXT is the next
-/// free ID: the restore stage burns the gap, up to 4096 of them.
-fn keeps(id: u64, next: u64) -> bool {
-    id >= next && id - next <= 4096
+/// free ID: the restore stage burns the gap, up to 4096 of them from one of IDS, the
+/// source's of all that it makes, to the next.  (In the source's order those would be
+/// made one by one, and as many IDs burnt.)
+fn keeps(id: u64, next: u64, ids: &BTreeSet<u64>) -> bool {
+    let mut last = next;
+    let mut is_near = |i: u64| i - std::mem::replace(&mut last, i) <= 4096;
+    id >= next && ids.range(next..id).all(|i| is_near(*i)) && is_near(id)
+}
+
+/// The source's IDs of A and its children.
+fn ids_of(a: &Shared) -> impl Iterator<Item = Option<u64>> {
+    std::iter::once(a.id).chain(a.children.iter().map(|c| c.id))
 }
 
 /// The next free ID after A and its children are made from NEXT, and how
 /// many of them don't get the source's ID (plan's assign).
-fn step(a: &Shared, next: u64) -> (u64, usize) {
-    std::iter::once(a.id)
-        .chain(a.children.iter().map(|c| c.id))
-        .fold((next, 0), |(n, moved), id| match id {
-            Some(id) if keeps(id, n) => (id + 1, moved),
-            Some(_) => (n + 1, moved + 1),
-            None => (n + 1, moved),
-        })
+fn step(a: &Shared, next: u64, ids: &BTreeSet<u64>) -> (u64, usize) {
+    ids_of(a).fold((next, 0), |(n, moved), id| match id {
+        Some(id) if keeps(id, n, ids) => (id + 1, moved),
+        Some(_) => (n + 1, moved + 1),
+        None => (n + 1, moved),
+    })
 }
 
 /// The shared snapshots in the order they are made, and so numbered, from
@@ -1106,17 +1207,24 @@ fn step(a: &Shared, next: u64) -> (u64, usize) {
 /// rollback), taking that one first can cost another family's; then the
 /// merge that takes the members that keep their IDs first, or ACCEPTED's
 /// order, if one of those keeps more.
-fn interleave(accepted: Vec<(String, Shared)>, next: u64) -> Vec<(String, Shared)> {
+fn interleave(
+    accepted: Vec<(String, Shared)>,
+    next: u64,
+    ids: &BTreeSet<u64>,
+) -> Vec<(String, Shared)> {
     let moved = |o: &[usize]| {
         o.iter()
             .fold((next, 0), |(n, m), &i| {
-                let (n, k) = step(&accepted[i].1, n);
+                let (n, k) = step(&accepted[i].1, n, ids);
                 (n, m + k)
             })
             .1
     };
-    let mut best = merge(&accepted, next, false);
-    for o in [merge(&accepted, next, true), (0..accepted.len()).collect()] {
+    let mut best = merge(&accepted, next, ids, false);
+    for o in [
+        merge(&accepted, next, ids, true),
+        (0..accepted.len()).collect(),
+    ] {
         if moved(&o) < moved(&best) {
             best = o;
         }
@@ -1131,7 +1239,12 @@ fn interleave(accepted: Vec<(String, Shared)>, next: u64) -> Vec<(String, Shared
 /// their IDs first.  ACCEPTED's own order has every base before what is
 /// made from it, so its earliest member left is always ready; that is
 /// taken if no other is (it can't arise).
-fn merge(accepted: &[(String, Shared)], mut next: u64, keeping_first: bool) -> Vec<usize> {
+fn merge(
+    accepted: &[(String, Shared)],
+    mut next: u64,
+    ids: &BTreeSet<u64>,
+    keeping_first: bool,
+) -> Vec<usize> {
     let mut families: Vec<(&str, std::collections::VecDeque<usize>)> = Vec::new();
     for (i, (f, _)) in accepted.iter().enumerate() {
         match families.iter_mut().find(|(g, _)| g == f) {
@@ -1163,7 +1276,7 @@ fn merge(accepted: &[(String, Shared)], mut next: u64, keeping_first: bool) -> V
         let key = |i: usize| {
             let a = &accepted[i].1;
             (
-                keeping_first && !a.id.is_some_and(|id| keeps(id, next)),
+                keeping_first && !a.id.is_some_and(|id| keeps(id, next, ids)),
                 a.id.unwrap_or(u64::MAX),
                 i,
             )
@@ -1183,7 +1296,7 @@ fn merge(accepted: &[(String, Shared)], mut next: u64, keeping_first: bool) -> V
         for c in &a.children {
             pending.remove(c.path.as_str());
         }
-        next = step(a, next).0;
+        next = step(a, next, ids).0;
         out.push(pick);
     }
     out
@@ -1301,6 +1414,45 @@ mod tests {
         );
     }
 
+    /// A live one that is made first takes up the IDs before its own in one go, where
+    /// the source's order would have done so from one snapshot to the next.
+    #[test]
+    fn a_live_one_keeps_its_id_past_the_others() {
+        let mut subs = vec![
+            sub("@", 256, "r", None, false),
+            sub("@home", 264, "h", None, false),
+            sub("@s/2", 7000, "b", Some("h"), true),
+            sub("@next", 9000, "n", Some("r"), false),
+        ];
+        let ids = |subs: &[Sub]| {
+            let ms = [m("/", "@"), m("/home", "@home"), m("/mnt/top", "")];
+            let p = plan_among(subs, &ms, &[], &BTreeSet::new(), &|_, ro| !ro);
+            let its: Vec<_> = p
+                .shared
+                .iter()
+                .map(|x| (x.path.clone(), x.new_id))
+                .collect();
+            (its, p.notes)
+        };
+        let of = |l: &[(&str, u64)]| -> Vec<(String, u64)> {
+            l.iter().map(|(p, id)| (p.to_string(), *id)).collect()
+        };
+        // No order takes up as many as before 7000.
+        let (its, notes) = ids(&subs);
+        assert_eq!(its, of(&[("@next", 265), ("@s/2", 266)]));
+        assert!(
+            notes[0].ends_with("(too many IDs before it are no subvolume's here)"),
+            "{notes:?}"
+        );
+        subs.push(sub("@s/1", 4000, "a", Some("h"), true));
+        let (its, notes) = ids(&subs);
+        assert_eq!(its, of(&[("@next", 9000), ("@s/1", 9001), ("@s/2", 9002)]));
+        assert!(
+            notes[0].ends_with("(a subvolume made after it on the source is made first here)"),
+            "{notes:?}"
+        );
+    }
+
     #[test]
     fn after_a_rollback() {
         // snapper rollback 2: 3 is the old root's read-only copy, 4 the new
@@ -1398,7 +1550,9 @@ mod tests {
             subvol: s.into(),
         });
         let ids = |of: &[u64]| -> Vec<u64> {
-            let p = plan_among(&subs, &ms, &[], &of.iter().copied().collect());
+            let p = plan_among(&subs, &ms, &[], &of.iter().copied().collect(), &|_, _| {
+                false
+            });
             p.shared.iter().map(|x| x.new_id).collect()
         };
         assert_eq!(ids(&[]), [300, 301, 302]);
@@ -2077,6 +2231,23 @@ mod tests {
         assert!(p.notes.iter().any(|n| n == "@/.snapshots/3/snapshot: @/.snapshots/3/snapshot/etc is nested in it, so it is restored as a full copy, not as a snapshot sharing its extents"), "{:?}", p.notes);
     }
 
+    /// A slot that is made from its writable copy, which has no /etc of its own, still
+    /// has its /etc from another slot's.
+    #[test]
+    fn a_slots_etc_where_its_copy_has_none() {
+        let subs = microos(&[sub("@test", 280, "t", Some("u258"), false)]);
+        let mut ms = microos_mounts("@/.snapshots/2/snapshot");
+        ms.push(m("/mnt/top", ""));
+        let p = plan_among(&subs, &ms, &[], &BTreeSet::new(), &|p, _| p == "@test");
+        let s = p.get("@/.snapshots/1/snapshot").unwrap();
+        let etc = s.children[0].base.as_deref();
+        assert_eq!(
+            (&*s.base, etc),
+            ("@test", Some("@/.snapshots/2/snapshot/etc")),
+            "{p:?}"
+        );
+    }
+
     /// A child keeps the source's ID where the IDs below it are free.
     #[test]
     fn a_child_keeps_its_id() {
@@ -2173,13 +2344,13 @@ mod tests {
         let ms = [m("/", ""), m("/mnt/oldhome", "home")];
         let others = |o: &[&str]| -> Vec<String> { o.iter().map(|x| x.to_string()).collect() };
         // Nothing else: /home is the alias.
-        let p = plan_among(&subs, &ms, &[], &BTreeSet::new());
+        let p = plan_among(&subs, &ms, &[], &BTreeSet::new(), &|_, _| false);
         assert_eq!(p.aliases, ["/home"]);
         assert_eq!(p.globs(), ["!/home/**"]);
         assert!(!p.lets_through());
         // An ext4 at /home: no alias, nothing left out.
         for o in [others(&["/", "/home", "/mnt/oldhome"]), others(&["/home"])] {
-            let p = plan_among(&subs, &ms, &o, &BTreeSet::new());
+            let p = plan_among(&subs, &ms, &o, &BTreeSet::new(), &|_, _| false);
             assert!(p.aliases.is_empty(), "{o:?}: {:?}", p.aliases);
             assert!(p.globs().is_empty(), "{o:?}");
         }
@@ -2187,13 +2358,19 @@ mod tests {
         assert!(aliases(&[m("/", ""), m("/mnt/oldhome", "srv/home")], &others(&["/srv"])).is_empty());
         // Below it: the alias stays, the mount point is let through, the
         // later glob winning.
-        let p = plan_among(&subs, &ms, &others(&["/home/data"]), &BTreeSet::new());
+        let p = plan_among(
+            &subs,
+            &ms,
+            &others(&["/home/data"]),
+            &BTreeSet::new(),
+            &|_, _| false,
+        );
         assert_eq!(p.aliases, ["/home"]);
         assert_eq!(p.globs(), ["!/home/**", "/home/data/**", "/home/data"]);
         assert!(p.lets_through());
         // A subvolume of this filesystem mounted below the alias: the same.
         let ms2 = [m("/", ""), m("/mnt/oldhome", "home"), m("/home/data", "data")];
-        let p = plan_among(&subs, &ms2, &[], &BTreeSet::new());
+        let p = plan_among(&subs, &ms2, &[], &BTreeSet::new(), &|_, _| false);
         assert_eq!(p.aliases, ["/data", "/home"]);
         assert_eq!(
             p.globs(),

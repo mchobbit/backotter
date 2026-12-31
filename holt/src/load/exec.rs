@@ -2663,9 +2663,6 @@ fn run_core(
         // own files ready.
         let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
         let mut late = Run::default();
-        if s == Stage::Restore {
-            let _ = std::fs::remove_file(sys.p(&format!("{RUN_DIR}/{}", snapshots::MADE)));
-        }
         let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
         let copies = |c: &Cmd| c.archiver && !asks_restore_help(c);
         // The live system's: a snapshot's may be skipped, and what the boot stage puts
@@ -2719,7 +2716,7 @@ fn run_core(
                         continue;
                     }
                 }
-                with_state = late::in_state(c, late.state(l, &cmds[i..]));
+                with_state = late::in_state(c, late.state(l));
                 &with_state
             } else {
                 c
@@ -2809,27 +2806,6 @@ fn run_core(
             let is_stopped = |f: &StepFail, ev: &mut Events<'_>| {
                 f.stopped || ev.stop_asked() || crate::sys::term_taken().is_some()
             };
-            // No room for a snapshot that the live system needs: the oldest of the
-            // others goes, and it is tried again, until none is left that may go.
-            while let (Err(f), Some(l)) = (&ran, &c.late) {
-                if !l.is_full(&f.text, f.exit())
-                    || is_stopped(f, ev)
-                    || !late.is_needed(l, &cmds[i..])
-                {
-                    break;
-                }
-                let Some(old) = late.oldest(&l.fs, &cmds[i..]) else {
-                    break;
-                };
-                log_line(&mut log, &format!("FAILED: {}", f.text));
-                let free = old.undo.as_deref().map(|u| late::in_state(u, Some(late::FREE)));
-                let freed = free.map_or(Ok(Vec::new()), |c| step(&c, &mut log, sys, ev, &at));
-                let status = freed.err().map(|f| f.exit().unwrap_or(1));
-                if late.gone(&old, status, l) {
-                    err += &snapshot_failed(&late, &mut log, ev, &at);
-                    ran = step(c, &mut log, sys, ev, &at);
-                }
-            }
             // A snapshot's, with the live system there: the rest goes on.
             let mut goes_on = false;
             if let (Err(f), Some(l)) = (&ran, &c.late) {
@@ -2842,14 +2818,9 @@ fn run_core(
                     // (The next ones need its room.)
                     if let Some(u) = l.undo.as_deref().filter(|_| l.is_full(&f.text, status)) {
                         let drop = late::in_state(u, Some(late::DROP));
-                        if step(&drop, &mut log, sys, ev, &at).is_ok() {
-                            late.dropped();
-                        }
+                        let _ = step(&drop, &mut log, sys, ev, &at);
                     }
                 }
-            }
-            if let (Ok(_), Some(l)) = (&ran, &c.late) {
-                late.done(l);
             }
             match ran {
                 Ok(warnings) => {
@@ -2902,7 +2873,7 @@ fn run_core(
                 Err(mut f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
                     if let Some((l, lacks)) = c.late.as_ref().and_then(|l| Some((l, l.lacks()?))) {
-                        let advice = late.advice(l, &f.text, f.exit());
+                        let advice = Run::advice(l, &f.text, f.exit(), &cmds[i..]);
                         f.text = format!("{lacks}: {}\n    {advice}", f.text);
                     }
                     if s == Stage::Restore && c.archiver && !asks_restore_help(c) {

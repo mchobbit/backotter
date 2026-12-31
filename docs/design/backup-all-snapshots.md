@@ -546,10 +546,13 @@ foreseen to fit.  ZFS counts what a dataset's files refer to, cloned and
 deduplicated blocks each time, so its figures don't have this fault.
 
 **Why in the order of making** (2026-12-26; it was newest first).  Load makes
-them in the source's order, so that they get their IDs, and makes no more once
-the disk is full.  So each figure is what is written when its turn comes.  The
-oldest carries what all the others share: if it is deleted again for a live one,
-it frees less than its figure, and more may be missing than the warning names.
+those that the live system needs first, then the others in the source's order, and
+makes no more once the disk is full.  So each figure is what is written when its turn
+comes.  The dump knows no lines of fstab or boot entries that make a snapshot live, so
+load's order can differ there.  So each has `made_from`, what the dump took it to be made
+from.  Where load makes it from another, it counts the figures of those in between too, but
+no more than all its files.  A dump from before 2026-12-31 has no such field, and its
+order was the source's.
 
 The higher one can still be too low: a directory that was renamed, in snapshots only (the clone source is the live
 system); any renamed directory, with an archiver that has no clone check.  The
@@ -670,8 +673,8 @@ have it; what is built now is under "By itself"):
 **By itself**: this stage brings load's `--fs-snapshots none` for the
 snapshots saved today, so that the option exists.  The order and the reserve
 are stage 1's; alone, stage 1 has no figures and goes by "Without figures".
-Until then load makes them in the source's order (btrfs-snapshots.md), and the
-warning says so:
+Until then load makes the live ones first, then the others in the source's order
+(btrfs-snapshots.md), and the warning says so:
 
 > btrfs UUID: WARNING: not all 14 snapshots may fit: the file system made here can
 > hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB should stay

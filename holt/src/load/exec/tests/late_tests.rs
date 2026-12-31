@@ -946,7 +946,8 @@ fn a_failed_one_takes_no_others_id() {
     let subs = [(258, "@a", 257, true), (259, "@b", 257, true)];
     for (a, b) in [
         ("nofail,subvol=@a", "nofail,subvolid=259"),
-        ("nofail,subvolid=258", "subvolid=259"),
+        ("nofail,subvolid=258", "nofail,subvolid=259"),
+        ("nofail,subvol=@a", "subvolid=259"),
         ("nofail,subvol=@a", "subvol=@b"),
     ] {
         for why in ["error: connection lost", "error: No space left on device"] {
@@ -1005,7 +1006,7 @@ fn an_id_that_is_lost_is_said() {
 }
 
 /// The same where the plan knows it already (@s/a, with the higher ID, was written
-/// first): a line without `nofail` would stop the start, so the run ends with 7 and
+/// first, and is live if @s/b is): a line without `nofail` would stop the start, so the run ends with 7 and
 /// says what to change before that, and where.  To try again wouldn't help.
 #[test]
 fn an_id_that_was_never_to_be_had_is_said() {
@@ -1020,7 +1021,8 @@ fn an_id_that_was_never_to_be_had_is_said() {
             "in the restored system, put subvol=@s/b there, in place of subvolid=258",
         ),
     ] {
-        let mut v = with_lines(&subs, &[("/mnt/b", opts)]);
+        let of_a = opts.replace("subvolid=258", "subvol=@s/a");
+        let mut v = with_lines(&subs, &[("/mnt/b", opts), ("/mnt/a", &of_a)]);
         let all = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
         for x in all.as_array_mut().unwrap() {
             if x.get("id").and_then(Value::as_u64) == Some(258) {
@@ -1044,194 +1046,79 @@ fn an_id_that_was_never_to_be_had_is_said() {
     }
 }
 
-/// Three old snapshots of @home and then @work, a writable copy: the live system's.
-fn old_and_live(work_of: u64) -> Value {
-    let subs = [
-        (258, "@s/1", 257, true),
-        (259, "@s/2", 257, true),
-        (260, "@s/3", 257, true),
-        (261, "@work", work_of, false),
-    ];
-    with_lines(&subs, &[("/mnt/old", "noauto,subvolid=259")])
-}
-
-/// Without room for one of the live system's, the others that this run made go, the
-/// oldest first, one at a time, until it fits; each is named, and they are tried again
-/// at the next run.  What an ID is needed of stays, empty.
+/// The live system's are made first, so an old one takes none of their room, not even one
+/// that a live one is a copy of.  Where an earlier run made the old ones, load deletes
+/// none: the stage fails, and says which may go.
 #[test]
-fn a_live_one_without_room() {
-    let r = Restore::new("live-room", old_and_live(257));
-    let work = "1a2b3c4d:/mnt/top/@work";
-    r.b.write("full-with", &format!("{work} @s/1\n{work} @s/2\n"));
-    let (code, _, err) = r.load(&["--through", "restore"]);
-    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-    assert_eq!(r.b.from("@work"), work, "{err}");
-    let ids = ["@s/1", "@s/2", "@s/3", "@work"].map(|p| r.b.id(p));
-    assert_eq!(ids, [None, Some(259), Some(260), Some(261)], "{err}");
-    assert_eq!(
-        (&*r.b.from("@s/2"), r.b.from("@s/3").is_empty()),
-        ("", false)
-    );
-    let why = "skipped, no room: deleted again, as @work, which the live system needs, had no room";
-    let end = err.find("2 of 3 btrfs snapshots weren't").unwrap();
-    for (now, n) in [(&err[..end], 1), (&err[end..], 1)] {
-        for sv in ["@s/1", "@s/2"] {
-            assert_eq!(
-                now.matches(&format!("{sv}: {why}")).count(),
-                n,
-                "{sv}: {err}"
-            );
-        }
-        assert!(
-            now.find("@s/1: ") < now.find("@s/2: ") && !now.contains("@s/3"),
-            "{err}"
-        );
-    }
-    // Room again: only those two are made.
-    r.b.write("full-with", "");
-    let (code, _, err) = r.load(&["--only", "restore"]);
-    assert_eq!(code, EXIT_OK, "{err}");
-    let made = ["1a2b3c4d:/mnt/top/@s/1", "1a2b3c4d:/mnt/top/@s/2"];
-    assert_eq!(
-        (r.restored(), r.b.id("@s/2")),
-        (made.map(String::from).to_vec(), Some(259))
-    );
-}
-
-/// What doesn't go for it: what it is a copy of, what an earlier run made, and what is
-/// only maybe that.  Where it still has no room, the stage fails and says so.
-#[test]
-fn what_stays_though_a_live_one_has_no_room() {
-    let work = "1a2b3c4d:/mnt/top/@work";
-    let all = ["@s/1", "@s/2", "@s/3"];
-    let full = |svs: &[&str]| {
-        svs.iter()
-            .map(|sv| format!("{work} {sv}\n"))
-            .collect::<String>()
-    };
-    // Its base.
-    let r = Restore::new("live-base", old_and_live(258));
-    r.b.write("full-with", &full(&["@s/3"]));
-    let (code, _, err) = r.load(&["--through", "restore"]);
-    assert_eq!(
-        (code, r.b.from("@work")),
-        (EXIT_SNAPSHOTS, work.into()),
-        "{err}"
-    );
-    assert!(
-        r.b.id("@s/1") == Some(258) && r.b.id("@s/3").is_none(),
-        "{err}"
-    );
-    let r = Restore::new("live-never", old_and_live(258));
-    r.b.write("full-with", &full(&["@s/1"]));
-    let (code, _, err) = r.load(&["--through", "restore"]);
-    assert_eq!((code, r.b.id("@s/1")), (EXIT_FAILED, Some(258)), "{err}");
-    let said = "the btrfs snapshot @work couldn't be restored, and is a part of the live system: ";
-    let advice = "it doesn't fit, not even without the snapshots @s/2, @s/3: use a bigger disk";
-    assert!(err.contains(said) && err.contains(advice), "{err}");
-    assert!(!r.t.p(&status::restore_done_marker()).exists());
-    // One that can't be deleted isn't said to be gone.
-    let r = Restore::new("live-stuck", old_and_live(257));
-    r.b.write("full-with", &full(&["@s/3"]));
-    r.b.write("no-delete", "");
-    let (code, _, err) = r.load(&["--through", "restore"]);
-    assert_eq!((code, r.b.id("@s/1")), (EXIT_FAILED, Some(258)), "{err}");
-    let said = "@s/1: skipped, no room: to be deleted again, as @work, which the live system needs, had no room, but that failed";
-    assert!(err.contains(said) && !err.contains("@s/1: skipped, no room: deleted"), "{err}");
-    // Those of an earlier run: with its list, and without, as after a restart.
-    for list in [true, false] {
-        let r = Restore::new("live-earlier", old_and_live(257));
-        r.b.write("bad", &format!("{work}\n"));
+fn an_old_one_takes_no_room_of_a_live_one() {
+    let at = |sv: &str| format!("1a2b3c4d:/mnt/top/{sv}");
+    let old = ["@s/1", "@s/2", "@s/3"];
+    for work_of in [257, 258] {
+        let subs = [
+            (258, old[0], 257, true),
+            (259, old[1], 257, true),
+            (260, old[2], 257, true),
+            (261, "@work", work_of, false),
+        ];
+        let r = Restore::new("live-room", with_lines(&subs, &[]));
+        let full = old.map(|sv| format!("{} {sv}\n", at("@work"))).concat();
+        r.b.write("full-with", &full);
+        r.b.write("bad", &format!("{}\n", at("@s/2")));
+        r.b.write("why", "error: No space left on device");
         let (code, _, err) = r.load(&["--through", "restore"]);
-        assert_eq!(code, EXIT_FAILED, "{err}");
-        assert!(
-            err.contains("run the restore stage again: it goes on from there"),
-            "{err}"
-        );
-        let ids = all.map(|p| r.b.id(p));
-        r.b.write("bad", "");
-        r.b.write("full-with", &full(&all));
-        if !list {
-            r.b.write(WHOLE, "");
-        }
+        assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+        assert_eq!(r.restored(), ["@work", "@s/1", "@s/2"].map(at), "{err}");
+        let ids = || ["@work", "@s/1", "@s/2", "@s/3"].map(|p| r.b.id(p));
+        assert_eq!(ids(), [Some(261), Some(262), None, None], "{err}");
+        assert!(err.contains("2 of 3 btrfs snapshots weren't"), "{err}");
+        // As after a restart, which loses the list of the whole ones.
+        r.b.write(WHOLE, "");
         let (code, _, err) = r.load(&["--only", "restore"]);
         assert_eq!(code, EXIT_FAILED, "{err}");
-        let advice = "it doesn't fit: delete some of the old snapshots that this run didn't make, by hand (@s/1, @s/2), and run the restore stage again, or use a bigger disk";
-        assert!(err.contains(advice), "{err}");
-        assert_eq!(all.map(|p| r.b.id(p)), ids, "{err}");
-        assert!(all.iter().all(|p| !r.b.from(p).is_empty()));
+        let said =
+            "the btrfs snapshot @work couldn't be restored, and is a part of the live system: ";
+        let advice = "it doesn't fit: use a bigger disk; or, if an earlier run made any of the other snapshots (@s/1, @s/2, @s/3), delete some of those by hand, and run the restore stage again";
+        assert!(err.contains(said) && err.contains(advice), "{err}");
+        assert_eq!((ids()[1], r.b.from("@s/1")), (Some(262), at("@s/1")));
     }
 }
 
-/// What failed for another reason goes too, and one that keeps its place is emptied;
-/// and what a live one is made from is made though the disk was full before.
+/// One that is filled in its place isn't among those that may go: only the format stage
+/// makes it.  If it is gone all the same, each run says so.
 #[test]
-fn what_else_makes_room_for_a_live_one() {
-    let work = "1a2b3c4d:/mnt/top/@work";
-    let r = Restore::new("room-of-failed", old_and_live(257));
-    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/1\n");
-    r.b.write("full-with", &format!("{work} .bko-holt-unfinished-258\n"));
-    r.b.write(&format!("{TOP}/@home/a"), "live");
-    let (code, _, err) = r.load(&["--through", "restore"]);
-    assert_eq!(
-        (code, r.b.from("@work")),
-        (EXIT_SNAPSHOTS, work.into()),
-        "{err}"
-    );
-    assert_eq!(r.b.names(), ["@home", "@s", "@work"], "{err}");
-    assert!(
-        err.contains("@s/1: failed: error: connection lost; deleted again"),
-        "{err}"
-    );
+fn one_that_is_filled_in_place_may_not_go() {
     let v = layout(
         &[
             (257, "@home", 0, false),
             (258, "@old", 257, true),
             (259, "@work", 257, false),
-            (262, "@var", 0, false),
         ],
-        &[
-            ("/home", "@home"),
-            ("/mnt/old", "@old"),
-            ("/var", "@var"),
-            ("/mnt/top", ""),
-        ],
+        &[("/home", "@home"), ("/mnt/top", ""), ("/srv/www", "@old")],
         &[
             ("/home", "subvol=@home"),
-            ("/mnt/old", "nofail,subvolid=258"),
-            ("/var", "subvol=@var"),
+            ("/srv/www", "nofail,subvolid=258"),
         ],
     );
-    let r = Restore::new("room-in-place", v);
+    let r = Restore::new("in-place", v);
     r.b.subvolume("@old");
-    let at = |n: u32, p: &str| {
-        format!("{n} 36 253:19 / /mnt/bko-target{p} rw,relatime - btrfs /dev/vdb3 rw\n")
-    };
-    r.t.file(
-        MOUNTINFO,
-        &[MOUNTS, &at(41, "/var"), &at(42, "/mnt/old")].concat(),
-    );
-    r.b.write("full-with", &format!("{work} @old\n"));
-    let (code, _, err) = r.load(&["--only", "restore"]);
-    assert_eq!(
-        (code, r.b.from("@work")),
-        (EXIT_SNAPSHOTS, work.into()),
-        "{err}"
-    );
-    assert_eq!(
-        (r.b.id("@old"), &*r.b.from("@old")),
-        (Some(258), ""),
-        "{err}"
-    );
-    assert!(err.contains("/mnt/old is empty"), "{err}");
-    // @s/1 finds no room; @s/2 isn't tried, but @s/3 is, as @work is a copy of it.
-    let r = Restore::new("room-base", old_and_live(260));
-    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/1\n");
-    r.b.write("why", "error: No space left on device");
     let (code, _, err) = r.load(&["--through", "restore"]);
-    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-    assert!(!r.restored().iter().any(|x| x.ends_with("@s/2")), "{err}");
-    assert_eq!(r.b.from("@s/3"), "1a2b3c4d:/mnt/top/@s/3", "{err}");
+    assert_eq!((code, r.b.id("@old")), (EXIT_OK, Some(258)), "{err}");
+    r.b.write(WHOLE, "");
+    r.b.write("bad", "1a2b3c4d:/mnt/top/@work\n");
+    r.b.write("why", "error: No space left on device");
+    let (code, _, err) = r.load(&["--only", "restore"]);
+    assert_eq!(code, EXIT_FAILED, "{err}");
+    assert!(err.contains("it doesn't fit: use a bigger disk\n"), "{err}");
+    std::fs::remove_dir_all(r.b.top("@old")).unwrap();
+    r.b.write("bad", "");
+    for _ in 0..2 {
+        let (code, _, err) = r.load(&["--only", "restore"]);
+        assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+        let said = "@old: failed: ";
+        let why = "it isn't there, and only the format stage makes it";
+        assert!(err.contains(said) && err.contains(why), "{err}");
+        assert_eq!(r.b.names(), ["@home", "@work"]);
+    }
 }
 
 /// Timeshift keeps one record for the @ and the @home of a snapshot, and deletes

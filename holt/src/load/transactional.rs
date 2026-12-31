@@ -1616,7 +1616,7 @@ mod tests {
 
     /// A pending update: slot 3 the default, 2 booted.  / is still 2 (what
     /// the backup's / holds); 3 is made after the restore, from 2, before the
-    /// old 1, and made the default then; the plan says
+    /// old 1, as it starts next, and made the default then; the plan says
     /// the restored machine boots 3.
     #[test]
     fn microos_pending_update() {
@@ -1642,14 +1642,13 @@ mod tests {
         let r = stage(&b, Stage::Restore);
         holds(
             &r,
-            "!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n!/.snapshots/3/snapshot/**\n",
+            "!/.snapshots/2/snapshot/**\n!/.snapshots/3/snapshot/**\n!/.snapshots/1/snapshot/**\n",
         );
-        // (What starts next too is made in the source's order.)
         in_order(
             &r,
             &[
-                &format!("# {S1}: a snapshot of "),
-                &format!("# {S3}: a snapshot of {S1} (ID "),
+                &format!("# {S3}: a snapshot of {S2} (ID 273, as on the source)"),
+                &format!("# {S1}: a snapshot of {S2} (ID 27"),
                 &format!("btrfs property set -ts {t}/{S3} ro true\n"),
                 &format!("btrfs subvolume set-default {t}/{S3}\n"),
             ],

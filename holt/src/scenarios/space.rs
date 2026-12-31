@@ -441,10 +441,7 @@ fn snapshots_that_dont_fit_are_named_in_the_sources_order() {
         )),
         "{t}"
     );
-    assert!(
-        !t.contains("root/old") && !t.contains("deleted again"),
-        "{t}"
-    );
+    assert!(!t.contains("root/old"), "{t}");
     assert!(t.contains("ends with exit status 7"), "{t}");
     assert!(!t.contains("before the system can start"), "{t}");
     let paths: Vec<&str> = {
@@ -572,11 +569,11 @@ fn a_mounted_snapshot_counts_by_what_it_adds() {
     assert!(d[0].globs.contains(&"!/mnt/old/**".to_string()), "{d:?}");
 }
 
-/// What the live system needs comes after an old snapshot that takes its room: that
-/// is deleted for it, and named.
+/// What the live system needs is made before an older snapshot: so that is what may be
+/// missing, and is named.
 #[cfg(target_os = "linux")]
 #[test]
-fn an_old_snapshot_goes_for_a_live_one() {
+fn an_old_snapshot_takes_no_live_ones_room() {
     use crate::load::shared::mounted_tests::layout;
     let v = |old: u64, work: u64| {
         let v = layout(
@@ -607,17 +604,54 @@ fn an_old_snapshot_goes_for_a_live_one() {
     assert!(said(&v(GIB / 2, 2 * GIB)).is_empty());
     let n = said(&v(5 * GIB / 2, 2 * GIB));
     let t = &n[0].text;
-    assert!(
-        t.contains("the oldest of the others are deleted again for it"),
-        "{t}"
-    );
-    assert!(
-        t.contains("@s/1 (") && t.contains("@s/2 (") && !t.contains("@work ("),
-        "{t}"
-    );
+    let is_named = ["@s/1", "@s/2", "@work"].map(|s| t.contains(&format!("{s} (")));
+    assert_eq!(is_named, [true, true, false], "{t}");
     // The live one alone is too much: no other can help.
     let b = built(&v(0, 4 * GIB), &REPO);
     assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
+}
+
+/// What the dump took a live snapshot to be made from may be made after it here: then
+/// that one's files are its own to write, but no more than it holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_snapshot_counts_by_what_it_is_made_from_here() {
+    use crate::load::shared::mounted_tests::layout;
+    let need = |full: u64, made_from: Option<u64>| {
+        let v = layout(
+            &[
+                (257, "@home", 0, false),
+                (258, "@s/1", 257, true),
+                (259, "@s/2", 258, true),
+                (260, "@work", 259, false),
+            ],
+            &[("/home", "@home"), ("/mnt/top", "")],
+            &[("/home", "subvol=@home")],
+        );
+        let size = size(&v);
+        let subs = [
+            ("@s/1", false, 5 * GIB, 2 * GIB, 2 * GIB),
+            ("@s/2", false, 5 * GIB, GIB, GIB),
+            ("@work", false, full, 0, MIB),
+        ];
+        let mut v = held(v, size - size / 10 - GIB, 0, &subs);
+        if let Some(id) = made_from {
+            let all = btrfs(&mut v).get_mut("subvolumes").unwrap();
+            let mut all = all.as_array_mut().unwrap().iter_mut();
+            let work = all.find(|s| s.get_u64("id") == Some(260)).unwrap();
+            set_at(work, &["space", "made_from"], Value::from(id));
+        }
+        let n = notes(&built(&v, &REPO), NoteCode::LiveMayNotFit);
+        n.first().map(|n| n.text.clone())
+    };
+    // An older dump doesn't say, and had it made from @s/2.
+    for from in [None, Some(259)] {
+        let t = need(5 * GIB, from).unwrap();
+        assert!(t.contains("restored with it 3 GiB more"), "{t}");
+    }
+    let t = need(2 * GIB, None).unwrap();
+    assert!(t.contains("restored with it 2 GiB more"), "{t}");
+    assert_eq!(need(5 * GIB, Some(257)), None);
 }
 
 /// The corpus's Debian on ZFS, the pool uncompressed, with LOGICAL bytes in
@@ -852,7 +886,8 @@ fn the_dump_records_what_each_subvolume_holds() {
 }
 
 /// Snapshots are measured in the order in which load makes them, a mounted one too,
-/// each by what it hasn't from the one it is made from.
+/// each by what it hasn't from the one it is made from.  So a live one comes first: the
+/// default subvolume, here a copy of an older snapshot, and a writable copy.
 #[test]
 fn the_dump_measures_in_the_order_that_load_makes_them_in() {
     fn trees(_: &Path) -> std::io::Result<Box<dyn Trees>> {
@@ -866,7 +901,11 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
             .file(261, 302, 0, &[X::Plain(3 * A, 2048)])
             .file(262, 301, 0, &[X::Plain(2 * A, 1024)])
             .file(262, 303, 0, &[X::Plain(4 * A, 4096)])
-            .file(263, 304, 0, &[X::Plain(5 * A, 8192)]);
+            .file(263, 304, 0, &[X::Plain(5 * A, 8192)])
+            .file(264, 300, 0, &[X::Plain(A, 1024)])
+            .file(264, 301, 0, &[X::Plain(2 * A, 1024)])
+            .file(265, 300, 0, &[X::Plain(A, 1024)])
+            .file(265, 302, 0, &[X::Plain(3 * A, 2048)]);
         Ok(Box::new(f))
     }
     let line = |id: u32, parent: u32, of: &str, path: &str| {
@@ -881,10 +920,21 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
         line(261, 256, root, "@rootfs/s2"),
         line(262, 5, root, "<FS_TREE>/@old"),
         line(263, 5, "-", "<FS_TREE>/@lone"),
+        line(265, 256, root, "@rootfs/next"),
+        line(
+            264,
+            256,
+            "6c8a1b2c-0000-4000-8000-000000000260",
+            "@rootfs/work",
+        ),
     ];
     let r = super::bios_btrfs_runner()
         .with("btrfs subvolume list -a -p -u -q /", &l.concat())
-        .with("btrfs subvolume list -a -r /", &l[1..].concat());
+        .with("btrfs subvolume list -a -r /", &l[1..6].concat())
+        .with(
+            "btrfs subvolume get-default /",
+            "ID 265 gen 99 top level 256 path @rootfs/next\n",
+        );
     let t = super::bios_btrfs();
     let mounted = "26 1 0:25 /@rootfs / rw,relatime shared:1 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=256,subvol=/@rootfs\n27 26 0:25 /@old /mnt/old rw,relatime shared:2 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=262,subvol=/@old\n28 26 0:25 /@lone /mnt/lone ro,relatime shared:3 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=263,subvol=/@lone\n";
     t.file("/proc/self/mountinfo", mounted);
@@ -903,9 +953,31 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
         let v = l.find(|v| s(v, &["path"]).ends_with(name)).unwrap();
         ["adds_bytes", "adds_most_bytes"].map(|x| u(v, &["space", x]) / k)
     };
-    assert_eq!([adds("s1"), adds("s2")], [[1024, 1024], [2048, 2048]]);
+    assert_eq!([adds("work"), adds("next")], [[1024, 1024], [2048, 2048]]);
+    assert_eq!([adds("s1"), adds("s2")], [[0, 0], [0, 2048]]);
     // (Made from the live system, which hasn't what s1 has.)
     assert_eq!(adds("@old"), [4096, 5120]);
+    let from = |name: &str| {
+        let mut l = arr(fs, &["subvolumes"]).iter();
+        let v = l.find(|v| s(v, &["path"]).ends_with(name)).unwrap();
+        v.at(&["space", "made_from"]).and_then(Value::as_u64)
+    };
+    let all = ["work", "next", "s1", "s2", "@old", "@lone"].map(from);
+    assert_eq!(
+        all,
+        [256, 256, 264, 260, 256, 0].map(|id| Some(id).filter(|id| *id > 0))
+    );
+    // Load's own order.  (@old, which no line of fstab mounts, may be mounted by its ID,
+    // which it can't have here: so that is filled in place.)
+    let b = built(&v, &REPO);
+    let all = b.stage(crate::load::Stage::Restore).iter();
+    let all = all.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
+    let all: Vec<&str> = all.map(|c| &*c.argv[4]).collect();
+    let made = ["work", "next", "s1", "s2"].map(|s| format!("@rootfs/{s}"));
+    assert_eq!(
+        (all[2], [&all[..2], &all[3..]].concat()),
+        ("@old", made.each_ref().map(|s| &**s).to_vec())
+    );
 }
 
 /// Reflinks, which a restore writes as files of their own (a real Fedora, 2026-12-26):

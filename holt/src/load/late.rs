@@ -11,9 +11,8 @@
 //! fstab goes by (`Kind::Id`).
 //!
 //! Without room for one, no other is made on that btrfs: the boot stage needs
-//! some, and what is there of a snapshot that lacks files is of no use.  Without
-//! room for one of the live system's, the others that this run made go again, the
-//! oldest first, until it fits (`Run::oldest`).
+//! some, and what is there of a snapshot that lacks files is of no use.  The live
+//! system's are made before all others, so none of those takes their room.
 //!
 //! Until all are made, nothing else that takes an ID is: no copy of what failed,
 //! no empty subvolume in its place (`Run::owed`).  It would take the ID of the next
@@ -52,10 +51,8 @@ pub struct Late {
     pub ids: (u64, u64),
     /// A line of fstab goes by its ID.
     pub is_by_id: bool,
-    /// What it may be made from: the first of these that is there.
-    pub bases: Vec<String>,
-    /// The subvolume that it may clone from.
-    pub clones: Option<String>,
+    /// The format stage made it, and it is filled in its place.
+    pub in_place: bool,
     /// Its place in the restored tree, as in the backup, for a step that puts
     /// its files there.
     pub at: Option<String>,
@@ -73,7 +70,7 @@ pub struct Late {
     pub kind: Kind,
     /// Run when it failed (`Kind::Makes`), once all are made: puts what is there of
     /// the snapshot aside, or deletes it where `STATE` is set (load/snapshots.rs).
-    /// With `DROP` or `FREE`, run at once: it only gives the room back.
+    /// With `DROP`, run at once: it only gives the room back.
     pub undo: Option<Box<Cmd>>,
 }
 
@@ -130,19 +127,13 @@ pub const NO_ROOM: &str = "no-room";
 pub const NOT_THERE: &str = "not-there";
 /// For the undoing: only the snapshot's room is wanted now, if it isn't whole.
 pub const DROP: &str = "drop";
-/// The same, even if it is whole.
-pub const FREE: &str = "free";
 
 /// The exit status of a step that `NO_ROOM` kept from making its snapshot.
 pub const EXIT_NO_ROOM: i32 = 28;
 /// Of a step that found that the backup hasn't got the snapshot.
 pub const EXIT_NOT_THERE: i32 = 44;
-/// Of the undoing with `DROP` or `FREE` where the snapshot stays, as it is whole, or
-/// as this run didn't make it.
-pub const EXIT_STAYS: i32 = 45;
 
-/// A snapshot that a run didn't make, or didn't finish, or deleted again; without a
-/// name, something of all of them.
+/// A snapshot that a run didn't make, or didn't finish; without a name, something of all of them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Failed {
     /// Of the step that failed.
@@ -151,10 +142,7 @@ pub struct Failed {
     state: Option<&'static str>,
     /// The undoing is still to come.
     is_owed: bool,
-    /// What is there of it may go, for one that the live system needs.
-    may_go: bool,
-    /// Not begun, for want of room or of the btrfs's top level; or deleted again, where
-    /// nothing of it had failed.
+    /// Not begun, for want of room or of the btrfs's top level.
     pub skipped: bool,
     /// The backup hasn't got it: no failure, if what was made of it is gone.
     pub is_absent: bool,
@@ -258,10 +246,6 @@ impl Failed {
 #[derive(Debug, Default)]
 pub struct Run {
     pub failed: Vec<Failed>,
-    /// Those that this run made, but the live system's.
-    made: Vec<Late>,
-    /// Those that were to go, but that this run didn't make.
-    stayed: Vec<Late>,
     /// The btrfs's where one found no room.
     full: BTreeSet<String>,
     /// The btrfs's whose top level isn't mounted.
@@ -278,14 +262,8 @@ pub enum Turn {
     Fail(String),
 }
 
-/// Whether the steps A and B are for the same snapshot.
-fn is_same(a: &Late, b: &Late) -> bool {
-    a.fs == b.fs && a.name == b.name
-}
-
 impl Run {
-    /// Whether the snapshot NAME of the btrfs FS isn't there: a step that makes it
-    /// failed, or it was deleted again.
+    /// Whether a step that makes the snapshot NAME of the btrfs FS failed.
     fn is_missing(&self, fs: &str, name: &str) -> bool {
         self.failed.iter().any(|f| f.late.is_of(fs, name))
     }
@@ -303,110 +281,14 @@ impl Run {
         }
     }
 
-    /// Of the btrfs FS, what the live system's snapshots that REST makes, the steps from
-    /// the one on whose turn it is, are made from and clone from.  (Load makes no
-    /// snapshot that has another nested in it: shared.rs.)
-    fn needed<'a>(&self, fs: &str, rest: &'a [Cmd]) -> BTreeSet<&'a String> {
-        let mut needed = BTreeSet::new();
-        for l in rest.iter().filter_map(|c| c.late.as_ref()) {
-            if l.kind == Kind::Makes && l.fs == fs && l.is_live {
-                needed.extend(l.bases.iter().find(|b| !self.is_missing(fs, b)));
-                needed.extend(&l.clones);
-            }
-        }
-        needed
-    }
-
-    /// Whether the live system needs the snapshot of L, the first step of REST.
-    pub fn is_needed(&self, l: &Late, rest: &[Cmd]) -> bool {
-        let is_base = |name| self.needed(&l.fs, rest).contains(name);
-        l.is_live || l.name.as_ref().is_some_and(is_base)
-    }
-
-    /// The value of `STATE` for the step L, the first of REST, that makes its
-    /// snapshot, where the btrfs has no room for another: what is whole already
-    /// stays, and the rest ends with `EXIT_NO_ROOM`.  (The reserve that boot needs
-    /// goes in here, docs/design/backup-all-snapshots.md, "The reserve": a btrfs
-    /// below it is full before an archiver says so.)
-    pub fn state(&self, l: &Late, rest: &[Cmd]) -> Option<&'static str> {
+    /// The value of `STATE` for the step L that makes its snapshot, where the btrfs has
+    /// no room for another: what is whole already stays, and the rest ends with
+    /// `EXIT_NO_ROOM`.  (The reserve that boot needs goes in here,
+    /// docs/design/backup-all-snapshots.md, "The reserve": a btrfs below it is full
+    /// before an archiver says so.)
+    pub fn state(&self, l: &Late) -> Option<&'static str> {
         let is_full = l.kind == Kind::Makes && self.full.contains(&l.fs);
-        (is_full && !self.is_needed(l, rest)).then_some(NO_ROOM)
-    }
-
-    /// The step L ended well.
-    pub fn done(&mut self, l: &Late) {
-        if l.kind == Kind::Makes && !l.is_live {
-            self.made.retain(|m| !is_same(m, l));
-            self.made.push(l.clone());
-        }
-    }
-
-    /// The oldest on the source of the snapshots that can make room for that of the
-    /// first of REST, on the btrfs FS: one that this run made or tried, not the live
-    /// system's, nor what that needs.
-    pub fn oldest(&self, fs: &str, rest: &[Cmd]) -> Option<Late> {
-        // autorewritten
-        let needed = self.needed(fs, rest);
-        // (A step that makes one can fail after another ended well: then it is among the tried.)
-        let is_there = |l: &&Late| l.name.as_ref().is_some_and(|n| !self.is_missing(fs, n));
-        let made = self.made.iter().filter(is_there);
-        let tried = self.failed.iter().filter(|f| f.may_go).map(|f| &f.late);
-        let tried = tried.filter(|l| l.kind == Kind::Makes);
-        let is_free = |l: &&Late| {
-            let name = l.name.as_ref();
-            l.fs == fs && !l.is_live && name.is_some_and(|n| !needed.contains(n))
-        };
-        // DECISION(oldest-snapshots-go-first): snapshots are made in the source's order, and the
-        // oldest go again if a live one has no room. Alternative: make the live ones first, which
-        // can take three times the room. User, 2026-12-26.
-        let all = made.chain(tried).filter(is_free);
-        all.min_by_key(|l| (l.ids.0, &l.name)).cloned()
-    }
-
-    /// OLD (`oldest`) was to go, for NEEDS, and that ended with the exit status STATUS
-    /// (None: well).  Whether anything of it went.
-    pub fn gone(&mut self, old: &Late, status: Option<i32>, needs: &Late) -> bool {
-        // autorewritten
-        self.full.insert(old.fs.clone());
-        self.made.retain(|m| !is_same(m, old));
-        let tried = self.failed.iter_mut().find(|f| is_same(&f.late, old));
-        if status == Some(EXIT_STAYS) {
-            if let Some(f) = tried {
-                f.may_go = false;
-            }
-            self.stayed.push(old.clone());
-            return false;
-        }
-        let (how, but) = match status {
-            None => ("deleted again", ""),
-            Some(_) => ("to be deleted again", ", but that failed"),
-        };
-        let name = needs.name.as_deref().unwrap_or_default();
-        let why = format!("{how}, as {name}, which the live system needs, had no room{but}");
-        let mut f = tried.cloned().unwrap_or_default();
-        if f.cause.is_empty() {
-            f.skipped = true;
-            f.cause = format!("no room: {why}");
-        } else {
-            f.cause = format!("{}; {why}", f.cause);
-        }
-        // (The caller tells of the last that failed.)
-        self.failed.retain(|f| !is_same(&f.late, old));
-        self.failed.push(Failed {
-            late: old.clone(),
-            state: Some(NO_ROOM),
-            is_owed: true,
-            may_go: false,
-            ..f
-        });
-        true
-    }
-
-    /// What there was of the last that failed is deleted.
-    pub fn dropped(&mut self) {
-        if let Some(f) = self.failed.last_mut() {
-            f.may_go = false;
-        }
+        (is_full && !l.is_live).then_some(NO_ROOM)
     }
 
     /// The step L failed with the text WHY and the exit status STATUS.
@@ -431,7 +313,6 @@ impl Run {
                 is_full.then_some(NO_ROOM)
             },
             is_owed: l.undo.is_some() && !is_shut,
-            may_go: !is_absent && !skipped,
             skipped,
             is_absent,
             cause: if is_full {
@@ -479,37 +360,30 @@ impl Run {
         Some(format!("{}: {}\n    {AGAIN}", f.late.lacks()?, f.text()))
     }
 
-    /// What to do where the live system lacks the snapshot of L, whose step ended with
-    /// STATUS and said WHY.
-    pub fn advice(&self, l: &Late, why: &str, status: Option<i32>) -> String {
+    /// What to do where the live system lacks the snapshot of FULL, whose step, the first
+    /// of REST, ended with STATUS and said WHY.
+    pub fn advice(full: &Late, why: &str, status: Option<i32>, rest: &[Cmd]) -> String {
         // autorewritten
-        if !l.is_full(why, status) {
+        if !full.is_full(why, status) {
             return AGAIN.into();
         }
-        let gone = self.failed.iter().filter(|f| f.state == Some(NO_ROOM));
-        let gone = names_on(&l.fs, gone.map(|f| &f.late));
-        let without = if gone.is_empty() {
-            String::new()
-        } else {
-            format!(", not even without the snapshots {}", gone.join(", "))
-        };
-        let stayed = names_on(&l.fs, self.stayed.iter());
-        let what = if stayed.is_empty() {
-            "use a bigger disk".to_string()
-        } else {
-            format!(
-                "delete some of the old snapshots that this run didn't make, by hand ({}), and run the restore stage again, or use a bigger disk",
-                stayed.join(", ")
-            )
-        };
-        format!("it doesn't fit{without}: {what}")
+        // (Only those that the next run makes again as they were.)
+        let mut old = Vec::new();
+        for l in rest.iter().filter_map(|c| c.late.as_ref()) {
+            let name = l.name.as_deref().filter(|n| !old.contains(n));
+            let comes_back = !l.is_live && !l.in_place && !l.is_by_id;
+            if l.kind == Kind::Makes && comes_back && l.fs == full.fs {
+                old.extend(name);
+            }
+        }
+        if old.is_empty() {
+            return "it doesn't fit: use a bigger disk".into();
+        }
+        format!(
+            "it doesn't fit: use a bigger disk; or, if an earlier run made any of the other snapshots ({}), delete some of those by hand, and run the restore stage again",
+            old.join(", ")
+        )
     }
-}
-
-/// The names of those of ALL that are on the btrfs FS.
-fn names_on<'a>(fs: &str, all: impl Iterator<Item = &'a Late>) -> Vec<&'a str> {
-    let its = all.filter(|l| l.fs == fs);
-    its.filter_map(|l| l.name.as_deref()).collect()
 }
 
 const AGAIN: &str =
@@ -869,28 +743,28 @@ mod tests {
         assert!(r.owed().is_empty(), "{r:?}");
     }
 
-    /// Whether there is no room, it is skipped, the backup hasn't got it, and what is there
-    /// of it may go; and the `STATE` for its undoing.
+    /// Whether there is no room, it is skipped, and the backup hasn't got it; and the
+    /// `STATE` for its undoing.
     #[test]
     fn what_a_failure_means() {
         // autorewritten
         let (no, yes) = (false, true);
         let (full, quota) = ("x: No space left on device (28)", "Disk quota exceeded");
         for (kind, why, status, is, state) in [
-            (Makes, "a quota", 1, [no, no, no, yes], None),
-            (Makes, full, 1, [yes, no, no, yes], Some("no-room")),
-            (Makes, quota, 1, [yes, no, no, yes], Some("no-room")),
-            (Makes, "x", 28, [yes, yes, no, no], Some("no-room")),
-            (Makes, "x", 44, [no, no, yes, no], Some("not-there")),
-            (Quota, full, 28, [no, no, no, yes], None),
-            (ReadOnly, "x", 44, [no, no, no, yes], None),
+            (Makes, "a quota", 1, [no, no, no], None),
+            (Makes, full, 1, [yes, no, no], Some("no-room")),
+            (Makes, quota, 1, [yes, no, no], Some("no-room")),
+            (Makes, "x", 28, [yes, yes, no], Some("no-room")),
+            (Makes, "x", 44, [no, no, yes], Some("not-there")),
+            (Quota, full, 28, [no, no, no], None),
+            (ReadOnly, "x", 44, [no, no, no], None),
         ] {
             let case = format!("{kind:?}, {why}, {status}");
             let (l, status) = (with(makes("a", (1, 1)), |l| l.kind = kind), Some(status));
             let mut r = Run::default();
             r.fail(&l, why, status);
             let f = &r.failed[0];
-            let was = [l.is_full(why, status), f.skipped, f.is_absent, f.may_go];
+            let was = [l.is_full(why, status), f.skipped, f.is_absent];
             assert_eq!(was, is, "{case}");
             assert_eq!(f.cause, if is[0] { "no room" } else { why }, "{case}");
             let is_missing = r.turn(&of("a", Mounts)) == Turn::Skip;
@@ -899,7 +773,7 @@ mod tests {
             assert_eq!(live(l).may_fail(status), is[2], "a live one: {case}");
             let next = of("b", Makes);
             let next = [of("b", Quota), live(next.clone()), on_v(next.clone()), next];
-            let states = next.map(|l| r.state(&l, &[]));
+            let states = next.map(|l| r.state(&l));
             let last = is[0].then_some("no-room");
             assert_eq!(states, [None, None, None, last], "{case}");
             let mut env = vec![("A".to_string(), "b".to_string())];
@@ -907,7 +781,6 @@ mod tests {
             assert_eq!(r.owed()[0].1.env, env, "{case}");
         }
         assert!(live(of("a", Id)).may_fail(Some(1)));
-        assert_eq!(FREE, "free", "as btrfs-snapshots.md tells the user");
         assert_eq!(cause("\n sh ended:"), "sh ended");
         assert_eq!(cause("sh ended:\n\n one \n two \n"), "two");
         assert_eq!(cause("sh failed (exit status: 1): full: "), "full");
@@ -915,68 +788,37 @@ mod tests {
         assert_eq!(cause("sh (1): full\none"), "one");
     }
 
-    /// Without room for a live one, L, the others go, the oldest first; but not what L is
-    /// made from ("base", as "lost" isn't there) or clones from.
+    /// What to do without room for a live one: which others of its btrfs an earlier run may
+    /// have made, each once.
     #[test]
-    fn what_goes_for_the_live_system() {
-        // autorewritten
-        let l = with(live(of("l", Makes)), |l| {
-            l.bases = ["lost", "base", "base2"].map(String::from).into();
-            l.clones = Some("clone".into());
-        });
-        // (Those that are made from "b" aren't the live system's, or not made here.)
-        let b = with(l.clone(), |l| l.bases = vec!["b".into()]);
-        let flag = with(b.clone(), |l| l.kind = ReadOnly);
-        let old = with(b.clone(), |l| l.is_live = false);
-        // (The first step to come counts, and the last.)
-        let first = with(l.clone(), |l| l.clones = None);
-        let last = with(l.clone(), |l| l.bases = vec!["other".into()]);
-        let rest = [first, flag, old, on_v(b), last];
-        let rest = rest.map(|l| with(Cmd::default(), |c| c.late = Some(l)));
+    fn what_to_do_without_room() {
+        let steps = |all: Vec<Late>| -> Vec<Cmd> {
+            let step = |l| with(Cmd::default(), |c| c.late = Some(l));
+            all.into_iter().map(step).collect()
+        };
+        let l = live(of("l", Makes));
+        let a = of("a", Makes);
+        let rest = [l.clone(), a.clone(), a, of("b", Makes), of("c", ReadOnly)];
+        let rest = steps([&rest[..], &[on_v(of("d", Makes))]].concat());
+        let advice = |l: &Late, status| Run::advice(l, "x", Some(status), &rest);
+        let text = "it doesn't fit: use a bigger disk; or, if an earlier run made any of the other snapshots (a, b), delete some of those by hand, and run the restore stage again";
+        assert_eq!(advice(&l, 28), text);
+        let other = with(l.clone(), |l| l.fs = "w".into());
+        assert_eq!(advice(&other, 28), "it doesn't fit: use a bigger disk");
+        assert_eq!(advice(&l, 1), AGAIN);
+    }
+
+    /// Each is undone once, those with an ID of fstab's first.
+    #[test]
+    fn in_which_order_they_are_undone() {
         let mut r = Run::default();
-        r.done(&live(makes("root", (0, 0))));
-        r.done(&of("flag", ReadOnly));
-        r.done(&on_v(makes("a", (0, 0))));
-        let made = [("clone", 1), ("base", 2), ("base2", 7), ("whole", 4)];
-        let more = [("b", 6), ("a", 6), ("dropped", 0)];
-        for (name, id) in made.into_iter().chain(more) {
-            r.done(&makes(name, (id, 9 - id)));
+        for (name, id) in [("a", 5), ("b", 4), ("c", 3), ("d", 2)] {
+            r.fail(&makes(name, (1, id)), "why", Some(1));
         }
-        r.fail(&live(makes("root", (0, 0))), "why", Some(1));
         r.fail(&of("flag", ReadOnly), "why", Some(1));
-        r.fail(&makes("absent", (0, 0)), "why", Some(44));
-        r.fail(&makes("kept", (8, 8)), "why", Some(1));
-        r.fail(&makes("dropped", (0, 0)), "why", Some(1));
-        r.dropped();
-        r.fail(&makes("lost", (3, 6)), "why", Some(1));
-        let mut went = Vec::new();
-        while let Some(old) = r.oldest("u", &rest).filter(|_| went.len() < 9) {
-            let name = old.name.clone().unwrap();
-            let ends = [("whole", 45), ("a", 1), ("kept", 45)];
-            let status = ends.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
-            assert_eq!(r.gone(&old, status, &l), status != Some(45), "{name}");
-            went.push(name);
-        }
-        let left = r.oldest("v", &[]).and_then(|l| l.name);
-        assert_eq!(left.as_deref(), Some("a"), "that of the other btrfs");
-        assert_eq!(went, ["lost", "whole", "a", "b", "base2", "kept"]);
-        let texts: Vec<_> = r.failed.iter().skip(5).map(Failed::text).collect();
-        let why = "deleted again, as l, which the live system needs, had no room";
-        let all = format!(
-            "lost: failed: why; {why}\na: skipped, no room: to be {why}, but that failed\nb: skipped, no room: {why}\nbase2: skipped, no room: {why}"
-        );
-        assert_eq!(texts.join("\n"), all);
-        let states = ["new", "base", "clone"].map(|n| r.state(&of(n, Makes), &rest));
-        assert_eq!(states, [Some(NO_ROOM), None, None]);
-        let advice = "it doesn't fit, not even without the snapshots lost, a, b, base2: delete some of the old snapshots that this run didn't make, by hand (whole, kept), and run the restore stage again, or use a bigger disk";
-        assert_eq!(r.advice(&l, "x", Some(28)), advice);
-        let other = r.advice(&on_v(l.clone()), "x", Some(28));
-        assert_eq!(other, "it doesn't fit: use a bigger disk");
-        assert_eq!(r.advice(&l, "x", Some(1)), AGAIN);
-        // The undoing, once: those with an ID of fstab's first.
-        (6..8).for_each(|n| r.failed[n].late.is_by_id = true);
+        (0..2).for_each(|n| r.failed[n].late.is_by_id = true);
         let owed: Vec<_> = r.owed().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(owed, [6, 7, 0, 2, 4, 8, 5, 3]);
+        assert_eq!(owed, [1, 0, 3, 2]);
         assert!(r.owed().is_empty());
     }
 

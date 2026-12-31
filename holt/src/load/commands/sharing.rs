@@ -6,19 +6,10 @@ use super::btrfs::btrfs_top;
 use super::cmd::Cmd;
 use crate::json::Value;
 use crate::load::late::{EXIT_NOT_THERE, Kind, Late, NOT_THERE, STATE};
-use crate::load::shared::{Plan, Shared};
+use crate::load::shared::{Plan, Shared, is_live};
 use crate::load::shtools::RUN;
 use crate::load::{RUN_DIR, shell_quote, snapshots};
-use std::collections::BTreeSet;
-
-/// Whether the subvolume PATH, which isn't mounted, is the live system's: what it
-/// may start, STARTED, or has something of that nested in it; or a writable copy
-/// that no tool for snapshots made.
-fn is_live(started: &BTreeSet<String>, path: &str, readonly: bool) -> bool {
-    use crate::load::shared::{is_snappers, timeshift_name};
-    let is_old = readonly || is_snappers(path) || timeshift_name(path).is_some();
-    !is_old || started.iter().any(|s| is_in(s, path))
-}
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether the subvolume P is the subvolume PATH, or below it.
 fn is_in(p: &str, path: &str) -> bool {
@@ -114,7 +105,9 @@ impl<'a> Making<'a> {
         // autorewritten
         let mut args = self.step("aside", top);
         args.extend(["--new-id".to_string(), self.new_id.to_string()]);
-        let stays = self.is_mounted || self.is_live || self.is_by_id;
+        // (Nor one for what `format` made: an empty one would have another ID, and the
+        // next run would take it for that.)
+        let stays = !self.in_place && (self.is_mounted || self.is_live || self.is_by_id);
         let flags = [
             ("--by-id", self.is_by_id),
             ("--stays", stays),
@@ -203,7 +196,6 @@ impl LateMarks<'_> {
         }
         self.set(cmds, Some((x.path, Some(x.at))), Kind::Makes);
         let plan = self.plan;
-        let bases = plan.get(x.path).map(|s| plan.bases(s));
         let beside = plan.beside.get(x.path).cloned();
         let top_at = plan.top_at.as_ref();
         let kept_at = top_at.map(|t| format!("{t}{}", snapshots::unfinished(x.prefix, x.id)));
@@ -211,8 +203,7 @@ impl LateMarks<'_> {
             late.mounted = x.is_mounted;
             late.ids = (x.id, x.new_id);
             late.is_by_id = x.is_by_id;
-            late.bases = bases.clone().unwrap_or_default();
-            late.clones = x.live.map(|(_, sub)| sub.clone());
+            late.in_place = x.in_place;
             late.beside = beside.clone().unwrap_or_default();
             late.kept_at.clone_from(&kept_at);
             late.undo = Some(Box::new(undo.clone()));
@@ -245,9 +236,9 @@ struct Snapshots<'a> {
     /// Where its top level is mounted.
     top: &'a str,
     plan: &'a Plan,
-    /// In the order they are filled: the mounted ones that keep their place
-    /// (`Plan::filled`), which others may be made from, then the shared ones,
-    /// in the source's order.
+    /// In the order they are filled: the live system's, then the others.  Of each
+    /// group first the mounted ones that keep their place (`Plan::filled`), which
+    /// others may be made from, then the shared ones, in the plan's order.
     all: Vec<Making<'a>>,
     mark: LateMarks<'a>,
 }
@@ -269,12 +260,14 @@ impl<'a> Snapshots<'a> {
             prefix: &plan.unfinished,
             ..x
         });
+        let mut all: Vec<_> = all.collect();
+        all.sort_by_key(|x| !x.is_live);
         Self {
             fs,
             uuid,
             top,
             plan,
-            all: all.collect(),
+            all,
             mark: LateMarks {
                 fs: uuid,
                 live,
@@ -477,9 +470,8 @@ impl Builder<'_> {
         step
     }
 
-    /// Each btrfs's snapshots, once the main restore is done: the mounted ones that
-    /// keep their place (`Plan::filled`), which others may be made from, then the
-    /// shared ones, in the source's order.  A shared one is made as a snapshot of
+    /// Each btrfs's snapshots, once the main restore is done, the live system's first
+    /// (`Snapshots::all`).  A shared one is made as a snapshot of
     /// its base in the top level, under a temporary name, with what is nested in
     /// it, then made exact from the backup (rustic-bko restore --exact), and only
     /// then put in its place, so that nothing takes one that isn't whole for a
@@ -619,7 +611,7 @@ impl Builder<'_> {
             let mut how = "made empty".to_string();
             if let Some(b) = &c.base {
                 let nested = bases.iter().map(|b| format!("{b}/{}", c.rest));
-                args.extend(nested.flat_map(base));
+                args.extend(nested.skip_while(|n| n != b).flat_map(base));
                 how = format!("a snapshot of {b}");
             }
             let why = format!(
@@ -632,14 +624,23 @@ impl Builder<'_> {
     }
 
     /// The subvolumes of the btrfs FS that the system may start next or go back to
-    /// (`transactional::started_slots`), its default subvolume among them.
-    fn started(&self, fs: &Value) -> BTreeSet<String> {
+    /// (`transactional::started_slots`), its default subvolume among them, and those
+    /// that it can't start without: NEEDED (`Plan::needed`).
+    pub(super) fn started(
+        &self,
+        fs: &Value,
+        needed: &BTreeMap<String, String>,
+    ) -> BTreeSet<String> {
         let mut started = crate::load::transactional::started_slots(&self.layout.v);
         let default = Some(default_subvolume(fs));
         let mut subs = fs.arr_at(&["subvolumes"]).iter();
         let path = subs.find(|v| v.get_u64("id") == default);
         let path = path.and_then(|v| v.get_str("path"));
         started.extend(path.map(|p| p.trim_start_matches("<FS_TREE>/").to_string()));
+        // DECISION(fstab-snapshot-is-live): a snapshot that fstab mounts without nofail or noauto
+        // is part of the live system wherever that is, below /mnt too. Alternative: not below /mnt
+        // or /media. User, 2026-12-26.
+        started.extend(needed.keys().cloned());
         started
     }
 
@@ -652,11 +653,7 @@ impl Builder<'_> {
     /// snapshots made.
     pub(crate) fn live_shared(&self, fs: &Value, plan: &Plan) -> BTreeSet<String> {
         // autorewritten
-        let mut started = self.started(fs);
-        // DECISION(fstab-snapshot-is-live): a snapshot that fstab mounts without nofail or noauto
-        // is part of the live system wherever that is, below /mnt too. Alternative: not below /mnt
-        // or /media. User, 2026-12-26.
-        started.extend(plan.needed.keys().cloned());
+        let started = self.started(fs, &plan.needed);
         let shared = plan.shared.iter();
         let shared = shared.filter(|x| is_live(&started, &x.path, x.readonly));
         let filled = plan.filled.iter();

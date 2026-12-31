@@ -52,7 +52,7 @@ is there. Load prints "The live system is complete. Now the other snapshots." as
 - Room: today's worst example (two old snapshots, a writable copy of each) takes 150 MiB now, 450 with live first alone, **300 with the addition**
   (worked out from shared/mounted_tests.rs:983-1042, not run). The map says 150 is possible with "the nearest relative in either
   direction"; I don't get that, since `nearest` finds `@home` first (shared.rs:1056-1077).
-- The dump works out the same order to measure sizes (holt/src/report/btrfs.rs:862-872), but knows no fstab lines there. It uses what it has of the live rule; where that differs from load's, only the estimate is off.
+- The dump works out the same order to measure sizes (holt/src/report/btrfs.rs:862-872), but knows no fstab lines there. It uses what it has of the live rule; where that differs from load's, only the estimate is off, and load then counts more (`made_from`).
 - `--read-back` for every late one: boot has changed live files by then. Today only live and mounted ones have it (commands/sharing.rs:459-465).
   An archiver that compares by itself isn't slowed down (`compares`, snapshots.rs:678-682).
 
@@ -245,6 +245,7 @@ Tests: rows with and without the stage; boot ahead is one run; an encrypted disk
 
 **Slice 8.** `commands/sharing.rs` splits `shared_snapshots` by live and late; `restore.rs`'s profile, help and environment steps become callable twice; `boot.rs` `read_only_subvolumes` (those filled in place); the parents' flags off and on; each late one's flag after `place`; quotas; `exec.rs`: accounting, exit 7, `unmount_leftovers` (2325 [M]), the end line; the secrets' hook is reached; `space()` gets the stage; `mount.rs:1126-1151` texts; the "due" mark goes, in this slice: before it, it offers the second try; after it, it would send Try again through restore and boot. If it grows past 650 lines, split off the quotas or the texts.
 From slice 2, left for this one: `snapshots` run without boot wipes the `--wipe-secret` files afterwards, also on failure, and sends `keys_done` with its own stage name; the notice in the plan when text mode has no `--password-file`; the secrets aren't read when the stage is already done; every archiver step after boot that names a password file sets `password_at`.
+From slice 4, left for this one: `--read-back` for every late one, since the live tree has changed by then.
 Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 and close done; a failed live one still ends restore; a stop in the stage, then `--through close`, makes only the rest; no step of it lacks the late mark; a scenario with a late one in a read-only live subvolume, and one with a read-only top level; two btrfs's, stopped in the second: both lists are there; plans of all systems without late snapshots are the same bytes.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 

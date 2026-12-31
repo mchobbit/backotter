@@ -815,12 +815,12 @@ fn what_is_mounted_as_a_part_is_live() {
         assert_eq!(b.mounted_later.len(), 2, "{place}{opts:?}");
     }
     // Where people look at an old state it is live too, if fstab needs it (the user,
-    // 2026-12-26); but still a snapshot, in its turn.
+    // 2026-12-26); but still a snapshot, made before those that aren't live.
     for place in ["/media/b", "/mnt/b", "/run/b"] {
         let b = repo_plan(&by(place, Some(""), true));
         let r = b.stage(Stage::Restore);
         let (its, a) = (filled_at(&b, "@b"), filled_at(&b, "@a"));
-        assert!(a < its && !r[its].is_late() && r[a].is_late(), "{place}");
+        assert!(its < a && !r[its].is_late() && r[a].is_late(), "{place}");
         assert_eq!(b.mounted_later.len(), 2, "{place}");
         at(&b, &made("@b", "@home"));
     }
@@ -873,6 +873,7 @@ fn an_id_that_cant_be_given_is_said() {
     let two = [
         ("/mnt/b", "nofail,subvolid=258"),
         ("/mnt/c", "subvolid=258"),
+        ("/mnt/a", "subvol=@s/a"),
     ];
     let b = plan_with(&two, "");
     assert!(said(&b, "fstab's line for /mnt/c"), "{:?}", b.notes);
@@ -882,6 +883,15 @@ fn an_id_that_cant_be_given_is_said() {
     );
     let b = plan_with(&[], entry);
     assert!(said(&b, "a boot entry"), "{:?}", b.notes);
+    // One that isn't live loses its ID to a newer one that is, which is made first.
+    let lines = [
+        ("/home", "subvol=@home"),
+        ("/mnt/a", "subvol=@s/a"),
+        ("/mnt/b", "nofail,subvolid=258"),
+    ];
+    let v = layout(&subs, &[("/home", "@home"), ("/mnt/top", "")], &lines);
+    let b = repo_plan(&v);
+    assert!(said(&b, "fstab's line for /mnt/b"), "{:?}", b.notes);
     for other in ["", "rootflags=subvolid=2580", "rootflags=subvolid=25"] {
         assert!(!said(&plan_with(&[], other), "a boot entry"));
     }
@@ -914,8 +924,9 @@ fn a_bind_mount_needs_its_snapshot() {
     assert!(is_late("/home/x", "bind") && is_late("/.snapshots/1", "bind"));
 }
 
-/// The snapshots in the order they are filled: the source's, whatever is live, but
-/// first those that keep their places, as others may be made from them.
+/// The snapshots in the order they are filled: the live system's, then the others, each
+/// in the source's order, but first those that keep their places, as others may be made
+/// from them.
 #[test]
 fn in_which_order_they_are_made() {
     let order = |b: &Built| -> Vec<String> {
@@ -949,12 +960,16 @@ fn in_which_order_they_are_made() {
     );
     default(&mut v, 264);
     let b = repo_plan(&v);
-    assert_eq!(order(&b), ["@old", "@s/9"], "{:?}", b.notes);
+    assert_eq!(order(&b), ["@s/9", "@old"], "{:?}", b.notes);
     let mut v = chain();
     default(&mut v, 260);
     let b = repo_plan(&v);
-    assert_eq!(order(&b), ["@s/1", "@s/2", "@s/3"]);
-    // A live copy of one that keeps its place shares with it.
+    assert_eq!(order(&b), ["@s/3", "@s/1", "@s/2"]);
+    // (Not from @s/2, which it is a copy of, as that isn't there yet; so the other way
+    // round.)
+    at(&b, &made("@s/3", "@home"));
+    at(&b, &made("@s/2", "@s/3"));
+    // A live copy of one that keeps its place is made before that is filled.
     let v = layout(
         &[
             (257, "@home", 0, false),
@@ -975,22 +990,32 @@ fn in_which_order_they_are_made() {
         ],
     );
     let b = repo_plan(&v);
-    assert_eq!(order(&b), ["@old", "@work"], "{:?}", b.notes);
-    at(&b, &made("@work", "@old"));
+    assert_eq!(order(&b), ["@work", "@old"], "{:?}", b.notes);
+    at(&b, &made("@work", "@home"));
 }
 
 /// How many blocks B's snapshots take, where each has those that HAS gives it and a
-/// new one starts with those of the first of its bases that is there.
+/// new one starts with those of its base.
 fn room(b: &Built, has: &dyn Fn(&str) -> BTreeSet<u32>) -> usize {
     let mut there: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut taken = 0;
+    let mut base = BTreeSet::new();
     let steps = b.stage(Stage::Restore).iter();
-    for l in steps.filter(|c| c.archiver).filter_map(|c| c.late.as_ref()) {
-        let of = |p: &String| there.get(p).cloned().unwrap_or_else(|| has(p));
+    for c in steps.filter(|c| c.argv.get(1).is_some_and(|a| a == snapshots::VERB)) {
         // (What isn't made here is there from the start.)
-        let base = l.bases.first().map(of).unwrap_or_default();
-        let clones = l.clones.as_ref().map(of).unwrap_or_default();
-        let name = l.name.clone().unwrap();
+        let of = |flag: &str| {
+            let at = c.argv.iter().position(|a| a == flag)?;
+            let p = &c.argv[at + 1];
+            Some(there.get(p).cloned().unwrap_or_else(|| has(p)))
+        };
+        if c.argv[2] == "make" {
+            base = of("--base").unwrap();
+        }
+        if c.argv[2] != "fill" {
+            continue;
+        }
+        let clones = of("--clone-from").unwrap_or_default();
+        let name = c.argv[4].clone();
         let its = has(&name);
         taken += its
             .iter()
@@ -1001,9 +1026,10 @@ fn room(b: &Built, has: &dyn Fn(&str) -> BTreeSet<u32>) -> usize {
     taken
 }
 
-/// What is live doesn't cost room: two old snapshots and a writable copy of each, all
-/// with the same big file, need that once (450 MiB instead of 150, when the live ones
-/// were made first).
+/// A live copy of an old snapshot is made before that, and that from the copy, so the two
+/// share.  Two old ones and a writable copy of each, all with the same big file, need that
+/// twice: 300 MiB.  (In the source's order it was once, and without the copies as bases
+/// it would be three times.)
 #[test]
 fn a_live_copy_shares_with_the_old_one() {
     let v = layout(
@@ -1025,8 +1051,16 @@ fn a_live_copy_shares_with_the_old_one() {
             BTreeSet::new()
         }
     };
-    assert_eq!(room(&b, &has), 150);
-    // A copy of an old slot whose own origin is gone can be made of that alone.
+    assert_eq!(room(&b, &has), 300);
+    for (sub, base) in [
+        ("@w/1", "@home"),
+        ("@w/2", "@home"),
+        ("@s/1", "@w/1"),
+        ("@s/2", "@w/2"),
+    ] {
+        at(&b, &made(sub, base));
+    }
+    // A copy of an old slot whose own origin is gone: what the slot was to be made from.
     let slots = [3, 4].map(|n| format!("@rootfs/.snapshots/{n}/snapshot"));
     let v = layout(
         &[
@@ -1038,7 +1072,8 @@ fn a_live_copy_shares_with_the_old_one() {
         &[("/home", "@home"), ("/mnt/top", "")],
         &[("/home", "subvol=@home")],
     );
-    at(&repo_plan(&v), &made("@work", &slots[0]));
+    at(&repo_plan(&v), &made("@work", "@rootfs"));
+    at(&repo_plan(&v), &made(&slots[0], "@work"));
 }
 
 /// Where the step that fills SUB is.
@@ -1150,7 +1185,7 @@ fn which_slots_are_live() {
     for (os, live, late) in [
         (
             "kdelinux",
-            vec![mstack, "@system/.etc.1795820164"],
+            vec!["@system/.etc.1795820164", mstack],
             vec!["@system/home/tester/.snapshots/1/snapshot"],
         ),
         (
@@ -1177,6 +1212,18 @@ fn which_slots_are_live() {
         };
         assert_eq!(its(false), live, "{os}");
         assert_eq!(its(true), late, "{os}");
+        // The live ones come first, and none is to be made from one that isn't there yet.
+        let mut to_come = [live.clone(), late.clone()].concat();
+        let r = b.stage(Stage::Restore).iter();
+        for c in r.filter(|c| c.argv.get(2).is_some_and(|v| v == "make")) {
+            assert_eq!(c.argv[4], to_come[0], "{os}");
+            let bases = c.argv.windows(2).filter(|w| w[0] == "--base");
+            for w in bases {
+                assert!(!to_come.contains(&&*w[1]), "{os}: {}", c.shell());
+            }
+            to_come.remove(0);
+        }
+        assert!(to_come.is_empty(), "{os}: {to_come:?}");
     }
     // The one health-checker goes back to.
     let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/microos/src.json");
@@ -1256,7 +1303,6 @@ case "$1 $2" in
   [ "$ro" != -r ] || /usr/bin/stat -c %i "$4" >>"$B/ro"
   inner "$3" | while IFS= read -r d; do d=$4${d#"$3"}; rm -rf "$d"; mkdir "$d"; done ;;
 "subvolume delete")
-  [ ! -e "$B/no-delete" ] || { echo "ERROR: Could not destroy subvolume" >&2; exit 1; }
   [ -n "$(id "$p")" ] && [ -z "$(inner "$p")" ] || { echo "ERROR: Directory not empty" >&2; exit 1; }
   n=$(/usr/bin/stat -c %i "$p"); sed -i "/^$n /d" "$B/subvolumes"; sed -i "/^$n$/d" "$B/ro"; rm -rf "$p" ;;
 "subvolume show") printf '%s\n\tName: \t\t\tx\n\tUUID: \t\t\tu%s\n\tParent UUID: \t\t-\n' "$p" "$(id "$p")" ;;

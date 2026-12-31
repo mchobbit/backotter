@@ -452,9 +452,9 @@ too: somebody works in it.
 - `restore`:
   1. The main restore leaves out `MP` and `MP/**`, so nothing is written into
      the directory below the mount.
-  2. The filled ones come first, as others may be made from them.  Then all other
-     snapshots in the source's ID order, mounted or not, live or not, by the same
-     steps.
+  2. The live system's come first, then the others.  In each group the filled ones
+     come first, as others may be made from them; then the rest in the source's ID
+     order, mounted or not, by the same steps.
   3. The read-only property, the default subvolume and quotas, as for
      unmounted ones.
   4. Each is mounted where the source had it.  `boot` and `close` find it
@@ -487,46 +487,40 @@ There is no option for it.
 The live system must be complete.  A snapshot that isn't a part of it, and fails,
 must not cost it.
 
-All snapshots are made in the source's order, live or not.  So each is made from
-what it was taken of, shares the most, and keeps its ID where that is possible.
-(For two days load made the live ones first.  That could need three times the room,
-450 MiB instead of 150: a live copy of an old snapshot shares with that, not with
-`@home`.  The user chose the simpler way on 2026-12-26.)
+**The live ones are made first**, then the others, each group in the source's order
+(user, 2026-12-31).  So an old snapshot never takes room that the live system needs, and
+a run that stops half-way has the live system's first.
 
-**A live one that finds no room.**  Load then deletes other snapshots, and tries the
-live one again after each:
-- *Only those that aren't live and that this run made*, or tried and couldn't finish.
-- *The oldest first*, by the ID on the source: the newer ones are worth more.  One
-  after the other, with `btrfs subvolume sync` after each, until the live one fits.
-  One that shares nearly all its files frees next to nothing.  That is expected, and
-  the next one goes.
-- *Never* one that a live one still to be made, or this one, is made from or
-  clones from.  That is mostly the newest one before it.  So a live one may still not
-  fit though the disk has old files that it could do without.  (Load makes no
-  snapshot that has another nested in it: that one is a full copy.)
-- One whose ID a line of fstab goes by, or that is filled in place, is emptied, not
-  deleted.
-- Each is named as it goes and again at the end, as skipped for want of room.  The
-  run ends with 7.  They are still in the backup.
-- After that no other snapshot is made on that btrfs, but for those that a live one
-  is made from.  If one of these finds no room, others go for it in the same way: a
-  live copy would need that room itself.
-- If nothing is left to delete, the stage fails.  It names what it deleted, and says
-  to use a bigger disk, or, where an earlier run made some, to delete those by hand.
+- *What a live one is made from.*  The first in its chain that is there by then: never
+  one of the others, which come later.
+- *A live one that is a copy of an old one* (`parent_uuid`).  The old one is then made
+  from the copy, not from what it was itself taken of.  So the two still share.
+- *The others* are made from each other as before, or from a live one.
 
-*What counts as made by this run.*  Each snapshot that this run of the `restore`
-stage made whole is in `RUN_DIR/btrfs.made`.  The stage starts without that file.  A
-snapshot that was whole before the stage began isn't in it.  Nor is one that was
-found in its place with files, after a restart for example.  Neither is ever deleted.
-A second run on a disk that is too small can therefore fail where the first, had it
-got that far, would have deleted old ones.  Then delete some of them by hand, or take
-a bigger disk.
+**A live one that finds no room.**  The stage fails.  Load deletes nothing for it.  The
+message says to use a bigger disk.  If the same btrfs has other snapshots still to be
+made or checked, an earlier run may have made some of them.  The message then names them,
+and says to delete some by hand and to run the restore stage again.  It doesn't name those
+that the next run couldn't make again as they were: one that is filled in place, which
+only `format` makes, and one whose ID a line goes by.
 
 **What this gives up:**
-- On a disk that is nearly full, old snapshots may be written and then deleted again.
-  That costs time and wear.
-- A run that is interrupted may have made old snapshots, but not yet every live one.
-  The system may not start then.  Run the stage again: it goes on from there.
+- *Room.*  Two old snapshots and a writable copy of each, all with the same big file of
+  150 MiB, take 300 MiB: each pair shares, but not one pair with the other.  In the
+  source's order it was 150 MiB.
+- *IDs.*  A live one made before an old one with a lower ID takes that ID's turn: the old
+  one gets a new ID, and the plan says which.  If a line of fstab with `nofail` or
+  `noauto`, or an old boot entry, goes by that ID, the plan and the end of the run say
+  what to change (see "IDs that fstab goes by").  The live one itself keeps its ID: it
+  takes up all the IDs before it that the others would have taken up in the source's
+  order.
+- *A slot's own `/etc`.*  Where the slot is made from a writable copy, which has no `/etc`
+  subvolume, its `/etc` is made from that of the slot which the copy is made from.  That is
+  mostly the running one, so it may share less than with the slot before it.
+
+*History.*  For two days load made the live ones first, but without the second rule above,
+so that example took 450 MiB.  From 2026-12-26 to 2026-12-31 it made all in the source's
+order, and deleted the oldest for a live one that found no room.
 
 Live is:
 - what is mounted where the system needs it to start, whatever its record says;
@@ -623,8 +617,7 @@ over the free space: the user hasn't settled their values yet.  Their place is
   warning says so, and the snapshot is complete all the same.  The same for the
   copy (`...-copy`) that a stopped `aside` left.
 - *By hand*, from the plan's text: the note of a snapshot's first step has the
-  `aside` command.  If one of its steps fails, run that once all are made.  With
-  `BKO_HOLT_SNAPSHOT=free` it makes room for a live one, at any time.
+  `aside` command.  If one of its steps fails, run that once all are made.
 - *Each step makes sure* that the btrfs with the right UUID is mounted where it
   works.  If the source's old disk, with the same UUID, is mounted too, the kernel
   gives the new one another UUID for the moment.  The step then goes by the one on
@@ -667,12 +660,9 @@ Limits:
   switching quotas on.
 - An empty subvolume takes up the IDs before its own only if a line of fstab goes by
   it.
-- Each deletion for a live one starts its restore again.  With many small snapshots
-  that can take hours.
 - Old snapshots may leave the boot stage too little room: there is no reserve yet.
-- What a live one is made from is never deleted for it, though that could be once the
-  live one is begun.
-- By hand, `aside` with `BKO_HOLT_SNAPSHOT=free` may fail on a read-only snapshot.
+- Where an earlier run made old snapshots, a live one may find no room.  Load doesn't
+  delete them; the message says which may go.
 
 **If the snapshots move to a stage after `boot`** (stage 1b), the steps can move
 as they are, but the live tree has changed by then: `boot` writes fstab,
@@ -844,7 +834,7 @@ read-only snapshots and one that the backup hasn't got, and a Snapper one with
 - With the simpler order (Cinqcent, 2026-12-26; the steps, not load's executor): two
   old snapshots and a writable copy of each, with one file of 150 MB in all four, took
   150 MB.  On a full disk the oldest was deleted, and the live one then had room for
-  its files.  A full btrfs may refuse to rename a subvolume, so nothing is moved
+  its files (load no longer does this since 2026-12-31).  A full btrfs may refuse to rename a subvolume, so nothing is moved
   before it is deleted.  One that a line goes by was emptied and kept its ID.  A
   failed one took no ID of the next one.  25 rounds in which 53 steps were killed at
   random, some while they made room: all right after the last try.

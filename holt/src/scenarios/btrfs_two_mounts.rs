@@ -2405,8 +2405,9 @@ fn a_snapshot_at_two_places_is_made_once() {
     }
 }
 
-/// Each of a chain is made of the one before it, but the one that fstab needs of the
-/// live subvolume, first; and filled from its own place, whatever is in the names.
+/// Of a chain the one that fstab needs is made first, of the live subvolume, and the one
+/// that it is a copy of from that; and each is filled from its own place, whatever is in
+/// the names.
 #[test]
 fn a_chain_of_names_with_spaces_and_commas() {
     let (one, two, three) = ("@s/a, b", "@s/a", "@s/a b,ro");
@@ -2420,7 +2421,7 @@ fn a_chain_of_names_with_spaces_and_commas() {
     let its = [
         (three, "@da ta,x", "/mnt/th ree"),
         (one, "@da ta,x", "/mnt/top/@s/a, b"),
-        (two, one, "/mnt/top/@s/a"),
+        (two, three, "/mnt/top/@s/a"),
     ];
     let mut got = snapshots_made(&b);
     got.sort();

@@ -12,8 +12,8 @@
 //!   - `place`: whole now, so in its place;
 //!   - `aside`: it failed, or the backup hasn't got it.  What is left of it goes,
 //!     or can't be taken for the snapshot, and `Left` says what is there now.  Only
-//!     once all others are made: what it makes takes IDs.  With `DROP` or `FREE` in
-//!     `STATE`, at any time: only its room is wanted, and nothing is made;
+//!     once all others are made: what it makes takes IDs.  With `DROP` in `STATE`, at
+//!     any time: only its room is wanted, and nothing is made;
 //!   - `ensure TOP PATH ID WHERE...`: what fstab mounts at WHERE, without `nofail`
 //!     or `noauto`: a subvolume is there, an empty one if need be, or else the
 //!     system would stop as it starts.  ID is the one in the plan here;
@@ -23,14 +23,13 @@
 //!
 //! Only what these made, and didn't finish, is ever deleted or emptied: what has
 //! the temporary name and isn't known to be whole (`WHOLE`); and in its own place
-//! what a `fill` began when it was empty (`BEGUN`); but with `FREE` also what this
-//! run made whole (`MADE`).  Any other subvolume that has
+//! what a `fill` began when it was empty (`BEGUN`).  Any other subvolume that has
 //! files stays, whatever fails: it may be whole, made before a restart that lost
 //! the lists.  One without files in the snapshot's place is what `aside` left
 //! there for fstab's line, and gives way to the snapshot.
 
 use super::RUN_DIR;
-use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, EXIT_STAYS, FREE, NO_ROOM, STATE, no_space};
+use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, STATE, no_space};
 use super::unflag::{Kernel, Walked, clear_tree};
 use crate::json::{Obj, Value};
 use std::fs;
@@ -46,9 +45,6 @@ pub const VERB: &str = "btrfs-snapshot";
 /// these targets made exact, and of those it began in their places.
 pub const WHOLE: &str = "btrfs.whole";
 const BEGUN: &str = "btrfs.begun";
-/// Of the whole ones, those that this run of the restore stage made: the stage starts
-/// without this list.
-pub const MADE: &str = "btrfs.made";
 /// In the text of what only the user can put right: to make the snapshot again doesn't
 /// help.
 pub const BEFORE_RESTART: &str = "BEFORE you restart";
@@ -331,15 +327,6 @@ impl Snap<'_> {
             .map_err(of(&file))
     }
 
-    /// P isn't on LIST any more.
-    fn unlist(&self, p: &Path, list: &str) -> Done {
-        let its = self.uuid(p)?;
-        let file = self.host.run_dir().join(list);
-        let all = fs::read_to_string(&file).map_err(of(&file))?;
-        let rest = all.lines().filter(|u| *u != its);
-        fs::write(&file, rest.map(|u| format!("{u}\n")).collect::<String>()).map_err(of(&file))
-    }
-
     fn is_whole(&self, p: &Path) -> Done<bool> {
         Ok(self.host.is_sub(p) && self.is_listed(p, WHOLE)?)
     }
@@ -610,6 +597,12 @@ impl Snap<'_> {
             self.now()?
         };
         let Some(d) = d.filter(|d| self.host.is_sub(d)) else {
+            if f.in_place {
+                return Err(format!(
+                    "{}: it isn't there, and only the format stage makes it",
+                    self.path
+                ));
+            }
             return Ok(0);
         };
         if self.is_whole(&d)? {
@@ -656,9 +649,6 @@ impl Snap<'_> {
         };
         if code == 0 {
             self.list(&d, WHOLE)?;
-            if d != place || self.is_listed(&d, BEGUN)? {
-                self.list(&d, MADE)?;
-            }
             // What an earlier try kept of it.
             if d == place {
                 self.drop_old(&self.temp());
@@ -774,45 +764,27 @@ impl Snap<'_> {
         left.kept = self.host.is_sub(&temp).then(|| self.temp.clone());
     }
 
-    /// Gives back the room of what this run made of it, also if that is whole and IS
-    /// wanted, and makes nothing.  Where something goes `BY_ID`, or `format` made it in
-    /// its place, what has the ID stays, empty.
-    fn free(&self, by_id: bool, is: bool) -> Done<u8> {
+    /// Gives back the room of what load made of it, if that isn't whole, and makes
+    /// nothing.  Where something goes `BY_ID`, or `format` made it in its place, what
+    /// has the ID stays, empty.
+    fn free(&self, by_id: bool) -> Done<u8> {
         let (temp, place) = (self.temp(), self.place());
         let is_there = |p: &Path| self.host.is_sub(p);
         let is_begun = is_there(&place) && self.is_listed(&place, BEGUN)?;
         for d in [&temp, &place].into_iter().filter(|d| is_there(d)) {
-            let is_whole = self.is_whole(d)?;
-            if is_whole && !(is && self.is_listed(d, MADE)?)
-                || !is_whole && d == &place && !is_begun
-            {
+            if self.is_whole(d)? || d == &place && !is_begun {
                 if is_empty(d) {
                     continue;
                 }
-                self.host.say(&format!(
-                    "{}: it stays, as {}",
-                    self.path,
-                    if is {
-                        "this run didn't make it"
-                    } else {
-                        "it may be whole"
-                    }
-                ));
-                return Ok(u8::try_from(EXIT_STAYS).unwrap_or(1));
+                self.host
+                    .say(&format!("{}: it stays, as it may be whole", self.path));
+                return Ok(0);
             }
-            // (From here on it isn't whole, whatever stops this.  It isn't moved first:
-            // a full btrfs may refuse that.)
-            if is_whole {
-                self.unlist(d, WHOLE)?;
-            }
-            if !by_id && !(d == &place && is_begun) {
+            if by_id || d == &place {
+                self.empty(d)?;
+            } else {
                 self.delete_all(d)?;
-                continue;
             }
-            if d == &place && !is_begun {
-                self.list(d, BEGUN)?;
-            }
-            self.empty(d)?;
         }
         self.cleaned();
         Ok(0)
@@ -1109,9 +1081,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         }),
         "place" => s.put_in_place(),
         "id" => s.has_id(new_id, inner, one("--fstab")).map(|()| 0),
-        "aside" if [DROP, FREE].map(Some).contains(&host.state().as_deref()) => {
-            s.free(is("--by-id"), host.state().as_deref() == Some(FREE))
-        }
+        "aside" if host.state().as_deref() == Some(DROP) => s.free(is("--by-id")),
         "aside" => {
             let left = s.aside(&Aside {
                 new_id,

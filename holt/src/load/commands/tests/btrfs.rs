@@ -711,11 +711,19 @@ impl snapshots::Host for ShBtrfs<'_> {
         Ok([its.clone(), its])
     }
 
+    fn sync(&self, _: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn run_dir(&self) -> PathBuf {
         self.dir.join("run")
     }
 
     fn state(&self) -> Option<String> {
+        None
+    }
+
+    fn backup(&self) -> Option<String> {
         None
     }
 

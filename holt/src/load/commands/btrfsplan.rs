@@ -3,7 +3,7 @@
 
 use super::Builder;
 use super::names::{num, s};
-use super::sharing::{beside, default_subvolume};
+use super::sharing::default_subvolume;
 use crate::json::Value;
 use crate::load::layout::may_mount_btrfs;
 use crate::load::shared::{self, Mount, Own, Plan, Sub};
@@ -203,7 +203,7 @@ impl Planned<'_> {
         let all = shared.chain(plan.filled.iter().map(|f| &f.path));
         all.map(|p| {
             let dir = p.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let files = beside(p).split_whitespace();
+            let files = shared::beside(p).split_whitespace();
             let files = files
                 .filter_map(|f| shared::backup_path(mounts, self.others, &format!("{dir}/{f}")));
             (p.clone(), files.collect())

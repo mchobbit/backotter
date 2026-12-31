@@ -6,7 +6,7 @@ use super::btrfs::btrfs_top;
 use super::cmd::Cmd;
 use crate::json::Value;
 use crate::load::late::{EXIT_NOT_THERE, Kind, Late, NOT_THERE, STATE};
-use crate::load::shared::{Plan, Shared, is_live};
+use crate::load::shared::{Plan, Shared, beside, is_live};
 use crate::load::shtools::RUN;
 use crate::load::{RUN_DIR, shell_quote, snapshots};
 use std::collections::{BTreeMap, BTreeSet};
@@ -127,18 +127,6 @@ impl<'a> Making<'a> {
             }
         }
         Cmd::new(&args)
-    }
-}
-
-/// The files beside the snapshot PATH that tell the tool that made it that it is
-/// there.
-pub(super) fn beside(path: &str) -> &'static str {
-    if crate::load::shared::is_snappers(path) {
-        "info.xml grub-snapshot.cfg"
-    } else if crate::load::shared::timeshift_name(path).is_some() {
-        "info.json"
-    } else {
-        ""
     }
 }
 

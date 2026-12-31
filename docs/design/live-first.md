@@ -84,16 +84,20 @@ Then once, for the whole stage: zero the secrets; the boot menu again, where gru
 
 ### 3.3 The list on the btrfs
 
-`TOP/.bko-holt-state`, mode 0600, plain text, on each btrfs with late snapshots. A first line for the reader, the backup's ID (resolved, never `latest`), then:
+**Built in slice 5** (`load/state.rs`, and `load/snapshots.rs` with `--late`), but no plan has its steps yet. What slice 8 has to add for it is with that slice.
+
+`TOP/.bko-holt-state`, mode 0600, plain text, on each btrfs with late snapshots. A first line for the reader, `backup "ID"` (resolved, never `latest`, unless the archiver doesn't say), then:
 
 | Line | Means | Written |
 |---|---|---|
 | `booted` | the live system is complete | by the stage's start, on all btrfs's at once |
 | `ours UUID` | restore may fill or replace this subvolume | see below |
-| `whole UUID PATH` | this late snapshot is exact (the path escaped) | by `fill` |
+| `begun UUID` | it had no files when it was first filled in its place, so `aside` may empty it | by `fill` |
+| `whole UUID "PATH"` | this late snapshot is exact (the path as in JSON) | by `fill` |
 
 - **Restore's start** makes the list, or takes `booted` out of the one there, before its first write. Each subvolume that stands in a late one's place then is `ours`: `format`'s empty ones, those filled in place,
   and an earlier restore's. So a second restore over a finished system makes them exact, as today (snapshots.rs:506-513). `whole` lines stay under today's rule: the same backup, by its ID (exec.rs:2382-2387).
+  One thing more: not if the list said `booted`. The system may have been used since, and a writable snapshot changed; it is made exact again then. (Today a restart loses the marks, with the same outcome.)
 - **Boot's start** takes `booted` out too. Without this, a cut in a second restore or boot would pass for a complete system.
 - The empty ones that load itself leaves in a place (`aside --stays`) are `ours` too.
 - **`make` looks first**: a subvolume in the place that is neither `whole` nor `ours`, with files or not, is a failure of its own, "something else is there". `aside` then touches nothing there. (Today `make` clears it,
@@ -246,6 +250,12 @@ Tests: rows with and without the stage; boot ahead is one run; an encrypted disk
 **Slice 8.** `commands/sharing.rs` splits `shared_snapshots` by live and late; `restore.rs`'s profile, help and environment steps become callable twice; `boot.rs` `read_only_subvolumes` (those filled in place); the parents' flags off and on; each late one's flag after `place`; quotas; `exec.rs`: accounting, exit 7, `unmount_leftovers` (2325 [M]), the end line; the secrets' hook is reached; `space()` gets the stage; `mount.rs:1126-1151` texts; the "due" mark goes, in this slice: before it, it offers the second try; after it, it would send Try again through restore and boot. If it grows past 650 lines, split off the quotas or the texts.
 From slice 2, left for this one: `snapshots` run without boot wipes the `--wipe-secret` files afterwards, also on failure, and sends `keys_done` with its own stage name; the notice in the plan when text mode has no `--password-file`; the secrets aren't read when the stage is already done; every archiver step after boot that names a password file sets `password_at`.
 From slice 4, left for this one: `--read-back` for every late one, since the live tree has changed by then.
+From slice 5's first half, left for this one:
+- `--late` on every step of a late one, `aside` and `id` too; the steps `list-begin`, `list-boot`, `list-booted`, `list-end` and `beside`. Exec sets `BKO_HOLT_BACKUP` (the name that `snapid::named` gives) for `list-begin` and `list-booted`, writes `snapshots.done`, and removes it as restore starts.
+- The main restore leaves out `.bko-holt-state` and `.bko-holt-state.new` in the top level where that is mounted: a backup of an unfinished system has a list of its own, which would replace this one.
+- A read-only flag, a quota or a mount for one that was deleted since: these steps are plain `btrfs` commands and would fail. They must look first whether the subvolume is there.
+- `list-booted` goes by `boot.done` alone, not by whose it is: exec checks that it is these targets' before the stage begins.
+- A top level that is itself read-only: its flag has to be off before `list-begin`, not only in the stage.
 Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 and close done; a failed live one still ends restore; a stop in the stage, then `--through close`, makes only the rest; no step of it lacks the late mark; a scenario with a late one in a read-only live subvolume, and one with a read-only top level; two btrfs's, stopped in the second: both lists are there; plans of all systems without late snapshots are the same bytes.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 

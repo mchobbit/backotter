@@ -19,7 +19,7 @@
 //! one, which a line of fstab may go by.
 
 use super::commands::Cmd;
-use super::snapshots::Left;
+use super::snapshots::{HIDDEN, Left};
 use crate::json::{Obj, Value};
 use std::collections::BTreeSet;
 
@@ -216,11 +216,19 @@ impl Failed {
         }
         if let Some(first) = left.gone.first() {
             let gone = self.gone().join(", ");
-            out.push(if first == "info.json" {
-                format!("deleted beside it, so that Timeshift doesn't list it: {gone}")
+            let how = if left.is_hidden {
+                format!("renamed ({HIDDEN}...)")
             } else {
-                format!("deleted beside it, so that snapper doesn't list it: {gone}")
-            });
+                "deleted".into()
+            };
+            let tool = if first == "info.json" {
+                "Timeshift"
+            } else {
+                "snapper"
+            };
+            out.push(format!(
+                "{how} beside it, so that {tool} doesn't list it: {gone}"
+            ));
         }
         if left.is_listed {
             out.push("Timeshift still lists that snapshot, for its other subvolume".into());

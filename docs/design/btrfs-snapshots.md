@@ -616,6 +616,13 @@ over the free space: the user hasn't settled their values yet.  Their place is
   is filled in place deletes what an earlier try had kept of it; if it can't, a
   warning says so, and the snapshot is complete all the same.  The same for the
   copy (`...-copy`) that a stopped `aside` left.
+- *After boot* (docs/design/live-first.md; the code is there, no plan uses it yet):
+  with `--late` these steps go by a list in the btrfs itself, `.bko-holt-state`
+  (`load/state.rs`), not by the marks in `RUN_DIR`.  A subvolume in the snapshot's
+  place that isn't on the list is left alone, and the snapshot fails.  One that was
+  whole and has been deleted isn't made again.  `info.xml` and the like are renamed
+  to `.bko-holt-NAME`, not deleted, and get their names back once the snapshot is
+  in its place.
 - *By hand*, from the plan's text: the note of a snapshot's first step has the
   `aside` command.  If one of its steps fails, run that once all are made.
 - *Each step makes sure* that the btrfs with the right UUID is mounted where it

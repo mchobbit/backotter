@@ -21,6 +21,21 @@
 //!     goes by.  With `--fstab FILE` the system can't start without what that line
 //!     mounts, and FILE has it.
 //!
+//! With `--late`, for a snapshot that is made only after boot, `make`, `nest`, `fill`,
+//! `place`, `aside` and `id` go by the list in the btrfs (load/state.rs) in place of
+//! `WHOLE` and `BEGUN`.  A subvolume in its place that isn't on the list is somebody
+//! else's: nothing touches it.  One that was whole and has gone from its place was
+//! deleted since: it isn't made again.  (No plan has these yet:
+//! docs/design/live-first.md, slice 8.)  Only then:
+//!
+//!   - `beside`: once it is in its place, the files beside it that `aside` renamed
+//!     (`HIDDEN`) get their names back;
+//!   - `list-begin TOP BACKUP PATH...`, as restore starts: a new list, by which it may
+//!     fill or replace what is at the PATHs, the late snapshots' places;
+//!   - `list-boot TOP...`, as boot starts: the live system isn't complete now;
+//!   - `list-booted TOP...`, before the first late snapshot: it is, if boot has ended;
+//!   - `list-end TOP...`, in close: the lists go, if nothing is missing.
+//!
 //! Only what these made, and didn't finish, is ever deleted or emptied: what has
 //! the temporary name and isn't known to be whole (`WHOLE`); and in its own place
 //! what a `fill` began when it was empty (`BEGUN`).  Any other subvolume that has
@@ -30,6 +45,11 @@
 
 use super::RUN_DIR;
 use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, STATE, no_space};
+use super::settle::Flush;
+use super::shared::beside;
+use super::snapid;
+use super::state::{self, State};
+use super::status::boot_marker;
 use super::unflag::{Kernel, Walked, clear_tree};
 use crate::json::{Obj, Value};
 use std::fs;
@@ -54,6 +74,9 @@ pub const LEFT: &str = "btrfs.left";
 /// What the temporary names start with, but where the source has such a name
 /// (`free_prefix`).
 pub const UNFINISHED: &str = ".bko-holt-unfinished-";
+
+/// What the files beside a late snapshot that failed have before their names.
+pub const HIDDEN: &str = ".bko-holt-";
 
 /// The name in the btrfs's top level of a snapshot that isn't whole, by its ID on
 /// the source; PREFIX is the plan's (`free_prefix`).
@@ -83,6 +106,8 @@ pub struct Left {
     pub is_old: bool,
     /// The files beside it that were deleted, by their names.
     pub gone: Vec<String>,
+    /// They were only renamed (`HIDDEN`).
+    pub is_hidden: bool,
     /// They stayed, as they tell of another one too.
     pub is_listed: bool,
     /// What couldn't be done.
@@ -97,6 +122,7 @@ impl Left {
             .set("is_empty", self.is_empty)
             .set("is_old", self.is_old)
             .set("gone", self.gone.clone())
+            .set("is_hidden", self.is_hidden)
             .set("is_listed", self.is_listed)
             .set("wrong", self.wrong.clone())
             .build()
@@ -116,6 +142,7 @@ impl Left {
             is_empty: is("is_empty"),
             is_old: is("is_old"),
             gone: list("gone"),
+            is_hidden: is("is_hidden"),
             is_listed: is("is_listed"),
             wrong: list("wrong"),
         })
@@ -138,14 +165,18 @@ pub(crate) trait Host {
     fn clear(&self, p: &Path) -> Result<Walked, String> {
         clear_tree(p, &mut Kernel)
     }
+    /// What was written on the file system of P is on its disks.
+    fn sync(&self, p: &Path) -> io::Result<()>;
     fn run_dir(&self) -> PathBuf;
     /// `late::STATE`.
     fn state(&self) -> Option<String>;
+    /// `state::BACKUP`.
+    fn backup(&self) -> Option<String>;
     fn say(&self, text: &str);
     fn warn(&self, text: &str);
 }
 
-struct Real;
+pub(crate) struct Real;
 
 impl Host for Real {
     fn run(&self, argv: &[&str]) -> Result<u8, String> {
@@ -179,12 +210,20 @@ impl Host for Real {
         crate::ovlorigin::btrfs_uuids(p).map(|all| all.map(|u| crate::bytes::uuid(&u)))
     }
 
+    fn sync(&self, p: &Path) -> io::Result<()> {
+        super::settle::Real.syncfs(p)
+    }
+
     fn run_dir(&self) -> PathBuf {
         RUN_DIR.into()
     }
 
     fn state(&self) -> Option<String> {
         std::env::var(STATE).ok()
+    }
+
+    fn backup(&self) -> Option<String> {
+        std::env::var(state::BACKUP).ok()
     }
 
     fn say(&self, text: &str) {
@@ -213,10 +252,10 @@ fn of(p: &Path) -> impl Fn(io::Error) -> String + '_ {
 }
 
 /// A directory's times, put back once what is in it has changed.
-struct Times<'a>(&'a Path, Option<fs::FileTimes>);
+pub(super) struct Times<'a>(&'a Path, Option<fs::FileTimes>);
 
 impl<'a> Times<'a> {
-    fn of(dir: &'a Path) -> Self {
+    pub(super) fn of(dir: &'a Path) -> Self {
         let m = fs::metadata(dir).ok();
         let t = m.and_then(|m| {
             let t = fs::FileTimes::new();
@@ -228,7 +267,7 @@ impl<'a> Times<'a> {
         Self(dir, t)
     }
 
-    fn put_back(self) -> Done {
+    pub(super) fn put_back(self) -> Done {
         let Some(t) = self.1 else { return Ok(()) };
         let set = fs::File::open(self.0).and_then(|f| f.set_times(t));
         set.map_err(of(self.0))
@@ -242,6 +281,8 @@ struct Snap<'a> {
     path: &'a str,
     /// Its temporary name.
     temp: String,
+    /// It is made after boot, and the list in the btrfs has it.
+    is_late: bool,
 }
 
 impl Snap<'_> {
@@ -308,7 +349,76 @@ impl Snap<'_> {
             .ok_or_else(|| format!("{}: its UUID can't be read", p.display()))
     }
 
+    /// The list in the btrfs, which a late one can't do without.
+    fn on_disk(&self) -> Done<State> {
+        read_list(&self.top)?.ok_or_else(|| no_list(&self.top))
+    }
+
+    /// Whether the subvolume at P is the late snapshot itself, exact.
+    fn is_whole_late(&self, p: &Path) -> Done<bool> {
+        let its = self.uuid(p)?;
+        Ok(self.on_disk()?.whole.get(&its).map(String::as_str) == Some(self.path))
+    }
+
+    /// Whether the late snapshot was whole once, and isn't where load had it.
+    fn is_deleted(&self) -> Done<bool> {
+        let was_whole = self.on_disk()?.whole.values().any(|p| p == self.path);
+        Ok(was_whole && !self.is_whole(&self.place())? && !self.is_whole(&self.temp())?)
+    }
+
+    /// Whether a subvolume that load didn't make, and that wasn't there when restore
+    /// began, is in the late snapshot's place.
+    fn is_strangers(&self) -> Done<bool> {
+        let place = self.place();
+        if !self.host.is_sub(&place) || self.is_whole(&place)? {
+            return Ok(false);
+        }
+        Ok(!self.on_disk()?.ours.contains(&self.uuid(&place)?))
+    }
+
+    /// Whether VERB has something to do for the late one.
+    fn is_to_do(&self, verb: &str, in_place: bool) -> Done<bool> {
+        if self.is_deleted()? {
+            if verb == "make" || in_place {
+                self.host.say(&format!(
+                    "{}: deleted since it was made, so not made again",
+                    self.path
+                ));
+            }
+            return Ok(false);
+        }
+        if verb != "id" && self.is_strangers()? {
+            return Err(format!(
+                "{}: something else is there, a subvolume that load didn't make and doesn't touch; to have the snapshot, move that away first",
+                self.path
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Load made the empty subvolume P, and may replace it.
+    fn own(&self, p: &Path) -> Done {
+        let mut all = self.on_disk()?;
+        all.ours.insert(self.uuid(p)?);
+        save(self.host, &self.top, &all)
+    }
+
+    /// The late one at P is exact.  Its files are on the disk before the list says so,
+    /// and the list before anything puts it in its place.
+    fn list_whole(&self, p: &Path) -> Done {
+        self.host.sync(&self.top).map_err(of(&self.top))?;
+        let (its, old) = (self.uuid(p)?, self.on_disk()?);
+        let mut all = old.clone();
+        all.whole.insert(its, self.path.to_string());
+        save(self.host, &self.top, &all).inspect_err(|_| {
+            let _ = old.write(&self.top);
+        })
+    }
+
     fn is_listed(&self, p: &Path, list: &str) -> Done<bool> {
+        if self.is_late && list == BEGUN {
+            return Ok(self.on_disk()?.begun.contains(&self.uuid(p)?));
+        }
         let all = fs::read_to_string(self.host.run_dir().join(list)).unwrap_or_default();
         if all.is_empty() {
             return Ok(false);
@@ -319,6 +429,14 @@ impl Snap<'_> {
 
     fn list(&self, p: &Path, list: &str) -> Done {
         use io::Write;
+        if self.is_late && list == WHOLE {
+            return self.list_whole(p);
+        }
+        if self.is_late {
+            let mut all = self.on_disk()?;
+            all.begun.insert(self.uuid(p)?);
+            return save(self.host, &self.top, &all);
+        }
         let its = self.uuid(p)?;
         let file = self.host.run_dir().join(list);
         let mut o = fs::OpenOptions::new();
@@ -328,7 +446,12 @@ impl Snap<'_> {
     }
 
     fn is_whole(&self, p: &Path) -> Done<bool> {
-        Ok(self.host.is_sub(p) && self.is_listed(p, WHOLE)?)
+        Ok(self.host.is_sub(p)
+            && if self.is_late {
+                self.is_whole_late(p)?
+            } else {
+                self.is_listed(p, WHOLE)?
+            })
     }
 
     /// Whether a subvolume with files is at P.
@@ -381,8 +504,9 @@ impl Snap<'_> {
     /// whole.
     fn delete_nested(&self, p: &Path) -> Done {
         let inner = self.nested(p)?;
+        let late = read_list(&self.top)?.unwrap_or_default().whole;
         for d in &inner {
-            if self.is_listed(d, WHOLE)? {
+            if self.is_listed(d, WHOLE)? || late.contains_key(&self.uuid(d)?) {
                 let its = d.strip_prefix(&self.top).unwrap_or(d);
                 return Err(format!("keep {}, in it: that is whole", its.display()));
             }
@@ -728,7 +852,15 @@ impl Snap<'_> {
         if fs::symlink_metadata(&place).is_ok() {
             fs::remove_dir(&place).map_err(of(&place))?;
         }
-        self.create(self.path, &place, id, &[])?;
+        if self.is_late {
+            // (In its place only once it is on the list, or it would be a stranger's.)
+            let new = self.copy();
+            self.create(self.path, &new, id, &[])?;
+            self.own(&new)?;
+            self.host.rename(&new, &place).map_err(of(&new))?;
+        } else {
+            self.create(self.path, &place, id, &[])?;
+        }
         times.put_back()
     }
 
@@ -746,10 +878,12 @@ impl Snap<'_> {
         }
         let emptied = self.empty(d).and_then(|()| {
             if d == place {
-                Ok(())
-            } else {
-                self.rename(d, &place)
+                return Ok(());
             }
+            if self.is_late {
+                self.own(d)?;
+            }
+            self.rename(d, &place)
         });
         if let Err(e) = emptied {
             left.wrong.push(format!(
@@ -823,6 +957,10 @@ impl Snap<'_> {
             self.read_only(&temp, true)?;
             left.kept = Some(self.temp.clone());
         }
+        if self.is_late && self.is_strangers()? {
+            self.cleaned();
+            return Ok(left);
+        }
         if self.has_files(&place) {
             if self.is_listed(&place, BEGUN)? && !self.is_whole(&place)? {
                 self.empty_out(&place, &mut left);
@@ -865,6 +1003,19 @@ impl Snap<'_> {
             left.is_listed = !a.beside.is_empty();
             return;
         }
+        if self.is_late {
+            left.is_hidden = true;
+            for name in &a.beside {
+                let hidden = above.join(format!("{HIDDEN}{name}"));
+                if let Err(e) = self.rename_new(&above.join(name), &hidden) {
+                    left.wrong
+                        .push(format!("{name} beside it couldn't be renamed ({e})"));
+                } else if hidden.exists() {
+                    left.gone.push((*name).to_string());
+                }
+            }
+            return;
+        }
         for name in &a.beside {
             match fs::remove_file(above.join(name)) {
                 Ok(()) => left.gone.push((*name).to_string()),
@@ -874,6 +1025,32 @@ impl Snap<'_> {
                     .push(format!("{name} beside it couldn't be deleted ({e})")),
             }
         }
+    }
+
+    /// FROM as TO, if it is there, and nothing is at TO.
+    fn rename_new(&self, from: &Path, to: &Path) -> Done {
+        let is_there = |p: &Path| fs::symlink_metadata(p).is_ok();
+        if !is_there(from) {
+            return Ok(());
+        }
+        if is_there(to) {
+            return Err(format!("{} is there already", to.display()));
+        }
+        self.host.rename(from, to).map_err(of(from))
+    }
+
+    /// The files BESIDE it, which `tidy` renamed, get their names back.
+    fn show(&self, beside: &[&str]) -> Done {
+        let place = self.place();
+        if !self.is_whole(&place)? {
+            return Err(format!("{} isn't whole", self.path));
+        }
+        let above = place.parent().unwrap_or(&self.top);
+        let times = Times::of(above);
+        let done = beside.iter().try_for_each(|name| {
+            self.rename_new(&above.join(format!("{HIDDEN}{name}")), &above.join(name))
+        });
+        done.and(times.put_back())
     }
 
     /// Whether it has ID, by which WHAT goes; FSTAB: `by_name`'s.
@@ -969,7 +1146,7 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
     let mut rest = args.iter().map(String::as_str);
     while let Some(f) = rest.next() {
         let value = match f {
-            "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" => "",
+            "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" | "--late" => "",
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
             | "--beside" | "--sibling" | "--later" | "--fstab" => {
                 rest.next().ok_or_else(|| format!("{f} needs a value"))?
@@ -997,6 +1174,121 @@ fn is_its_btrfs(top: &Path, host: &dyn Host) -> Done {
     Ok(())
 }
 
+fn no_list(top: &Path) -> String {
+    let at = top.join(state::NAME);
+    format!("{}: the restore stage made no such list", at.display())
+}
+
+fn read_list(top: &Path) -> Done<Option<State>> {
+    State::read(top).map_err(of(&top.join(state::NAME)))
+}
+
+/// LIST is on the disks of the btrfs at TOP.
+fn save(host: &dyn Host, top: &Path, list: &State) -> Done {
+    let done = list.write(top).and_then(|()| host.sync(top));
+    done.map_err(of(&top.join(state::NAME)))
+}
+
+/// The list for a restore of BACKUP that begins on the btrfs at TOP, where the late
+/// snapshots' places are PATHS.  What an earlier restore of the same backup made whole
+/// stays so, but not once the system was complete: it may have been used since.
+fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
+    let old = read_list(top).unwrap_or_else(|e| {
+        host.warn(&format!("warning: {e}; so a new one is made"));
+        None
+    });
+    let old = old.unwrap_or_default();
+    let is_known = snapid::is_id(backup.split(':').next().unwrap_or_default());
+    let stays = is_known && !old.booted && !snapid::differ(&old.backup, backup);
+    let mut new = State {
+        backup: backup.into(),
+        ..State::default()
+    };
+    for path in paths {
+        let s = Snap {
+            host,
+            top: top.into(),
+            path,
+            temp: String::new(),
+            is_late: true,
+        };
+        let place = s.place();
+        // (The main restore brings them back.)
+        for name in beside(path).split_whitespace() {
+            let _ = fs::remove_file(place.with_file_name(format!("{HIDDEN}{name}")));
+        }
+        if !host.is_sub(&place) {
+            continue;
+        }
+        let its = s.uuid(&place)?;
+        if stays && old.whole.get(&its) == Some(path) {
+            new.whole.insert(its, path.clone());
+            continue;
+        }
+        if old.begun.contains(&its) {
+            new.begun.insert(its.clone());
+        }
+        new.ours.insert(its);
+    }
+    save(host, top, &new)
+}
+
+/// The live system is complete: the lists at TOPS say so, all or none.
+fn booted(host: &dyn Host, tops: &[&Path]) -> Done {
+    let mut lists = Vec::new();
+    let marker = boot_marker();
+    let marker = Path::new(&marker).file_name().unwrap_or_default();
+    for top in tops {
+        let mut list = read_list(top)?.ok_or_else(|| no_list(top))?;
+        if let Some(now) = host.backup().filter(|b| snapid::differ(&list.backup, b)) {
+            return Err(format!(
+                "{}: it is of the restore of another backup, {}, not {now}",
+                top.join(state::NAME).display(),
+                list.backup
+            ));
+        }
+        if !list.booted && !host.run_dir().join(marker).exists() {
+            return Err("the boot stage hasn't ended well: run that first".into());
+        }
+        if !list.booted {
+            list.booted = true;
+            lists.push((top, list));
+        }
+    }
+    lists
+        .iter()
+        .try_for_each(|(top, list)| save(host, top, list))
+}
+
+/// VERB, one that is for the lists of the btrfs's at TOPS.
+fn all_lists(verb: &str, host: &dyn Host, tops: &[&Path]) -> Done {
+    for top in tops {
+        is_its_btrfs(top, host)?;
+    }
+    if verb == "list-booted" {
+        return booted(host, tops);
+    }
+    let is_done = host.run_dir().join(state::DONE).exists();
+    // Each of them, whatever becomes of the others.
+    let wrong = tops.iter().map(|top| match verb {
+        "list-end" if is_done => State::delete(top).map_err(of(&top.join(state::NAME))),
+        "list-boot" => match read_list(top)? {
+            Some(list) if list.booted => {
+                let booted = false;
+                save(host, top, &State { booted, ..list })
+            }
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    });
+    let wrong: Vec<String> = wrong.filter_map(Result::err).collect();
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
 /// ARGS, after the verb's word, done on HOST: the exit status.
 pub(crate) fn run(args: &[String], host: &dyn Host) -> u8 {
     match steps(args, host) {
@@ -1021,8 +1313,21 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         top: top.into(),
         path,
         temp,
+        is_late: false,
     };
+    if ["list-boot", "list-booted", "list-end"].contains(&verb.as_str()) {
+        let tops: Vec<&Path> = args[1..].iter().map(Path::new).collect();
+        return all_lists(verb, host, &tops).map(|()| 0);
+    }
     is_its_btrfs(Path::new(top), host)?;
+    if verb == "list-begin" {
+        let [backup, paths @ ..] = rest else {
+            return Err(format!("bko-holt {VERB} {verb}: no BACKUP"));
+        };
+        // (By hand there is only what the plan has.)
+        let backup = host.backup().unwrap_or_else(|| backup.clone());
+        return begin(host, Path::new(top), &backup, paths).map(|()| 0);
+    }
     if verb == "ensure" {
         // Each of them, whatever becomes of the others.
         let wrong = rest.chunks(3).map(|x| match x {
@@ -1059,7 +1364,10 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
     let is = |f: &str| one(f).is_some();
     let new_id = number(one("--new-id").unwrap_or(id))?;
     let prefix = one("--unfinished").unwrap_or(UNFINISHED);
-    let s = snap(path, unfinished(prefix, number(id)?));
+    let s = Snap {
+        is_late: is("--late"),
+        ..snap(path, unfinished(prefix, number(id)?))
+    };
     // What has the temporary name may be deleted, or renamed.
     if [s.temp(), s.copy()]
         .iter()
@@ -1069,7 +1377,11 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             "{path}: a name that load gives a snapshot that isn't whole"
         ));
     }
+    if s.is_late && verb != "aside" && !s.is_to_do(verb, is("--in-place"))? {
+        return Ok(0);
+    }
     match verb.as_str() {
+        "beside" => s.show(&all("--beside")).map(|()| 0),
         "make" => s.make(new_id, is("--by-id"), &all("--base")),
         "nest" => s.nest(inner, new_id, &all("--base")),
         "fill" => s.fill(&Fill {

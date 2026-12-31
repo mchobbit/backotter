@@ -82,6 +82,7 @@ pub mod snapcore;
 pub(crate) mod snapid;
 pub(crate) mod space;
 pub mod snapshots;
+pub mod state;
 pub mod status;
 pub mod steamos;
 pub mod target;

@@ -68,6 +68,13 @@ pub(crate) fn same(there: &str, opts: &Options, sys: &Sys) -> Same {
     }
 }
 
+/// Whether A and B, each as `named` gives them, are known to be two snapshots.
+pub(crate) fn differ(a: &str, b: &str) -> bool {
+    let ((a, a_path), (b, b_path)) = (parts(a), parts(b));
+    let is_one = a.starts_with(b) || b.starts_with(a);
+    a_path != b_path || is_id(a) && is_id(b) && !is_one
+}
+
 /// OPTS's snapshot by its ID, with the path as given, or why it isn't known.
 pub(crate) fn named(opts: &Options, sys: &Sys) -> Result<String, String> {
     let (word, _) = parts(&opts.snapshot);

@@ -639,6 +639,18 @@ pub(crate) fn is_snappers(path: &str) -> bool {
     at.is_some_and(|(_, n)| n.parse::<u64>().is_ok())
 }
 
+/// The files beside the snapshot PATH that tell the tool that made it that it is
+/// there.
+pub(crate) fn beside(path: &str) -> &'static str {
+    if is_snappers(path) {
+        "info.xml grub-snapshot.cfg"
+    } else if timeshift_name(path).is_some() {
+        "info.json"
+    } else {
+        ""
+    }
+}
+
 /// A subvolume nested in a snapper slot: `(X/.snapshots/N/snapshot, REST)`
 /// for `X/.snapshots/N/snapshot/REST` (transactional-update's `/etc`).
 pub(crate) fn slot_child(path: &str) -> Option<(&str, &str)> {

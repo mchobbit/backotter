@@ -1569,8 +1569,21 @@ impl snapshots::Host for On<'_> {
         Ok([now, on_disk].map(String::from))
     }
 
+    fn sync(&self, _: &std::path::Path) -> std::io::Result<()> {
+        if self.b.path("no-sync").exists() {
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    }
+
     fn run_dir(&self) -> std::path::PathBuf {
         self.b.path("run/bko-holt")
+    }
+
+    fn backup(&self) -> Option<String> {
+        let mut env = self.env.iter();
+        let its = env.find(|(k, _)| k == crate::load::state::BACKUP);
+        its.map(|(_, v)| v.clone())
     }
 
     fn state(&self) -> Option<String> {

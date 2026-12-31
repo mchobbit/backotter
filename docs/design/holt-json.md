@@ -2178,11 +2178,12 @@ in the environment, in a document or in an event.  Only their paths do.
    layout only: any other may be a password.
    The plan text mode prints has it `REDACTED` too: whoever runs its
    commands by hand puts it back.
-10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
-    itself and its children (cryptsetup and the archiver hold keys), and
+10. **Core dumps:** under `--json`, and in text mode for every load but
+    `plan` and `status` alone, bko-holt sets `RLIMIT_CORE` to 0 for itself
+    and its children (cryptsetup and the archiver hold keys), and
     bko-rescue's unit has `-p LimitCORE=0`.  The `luks1-digest` helper,
-    which reads a LUKS1 volume key, sets it in either mode, and wipes the
-    key and its HMAC states when done (ext-audit 006).
+    which reads a LUKS1 volume key, sets it itself too, and wipes the key
+    and its HMAC states when done (ext-audit 006).
 11. **Files written where they're told** (`recovery-key-file OUT`,
     `report-bug -o OUT`): bko-rescue always names a new file in its `k/`
     or its run directory; under `BKO_HOLT_NO_COMMIT` both refuse an OUT

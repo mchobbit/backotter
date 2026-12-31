@@ -227,6 +227,23 @@ fn plain_dm_crypt_swap_with_a_random_key_is_left_to_crypttab() {
     );
 }
 
+/// Whether the dump has crypttab's options as a list or, edited by hand, as the
+/// line does.
+#[test]
+fn a_plain_swap_is_known_by_a_line_of_options_too() {
+    let listed = crypttab_swap("/dev/urandom", "PLAIN");
+    let mut as_line = listed.clone();
+    set(
+        &mut as_line,
+        "storage.crypttab.0.options",
+        "plain, size=256,swap",
+    );
+    let (listed, as_line) = (built_from(&listed, &[]), built_from(&as_line, &[]));
+    assert_empty!(as_line.problems);
+    assert_eq!(as_line.notes, listed.notes);
+    assert_eq!(every_step(&as_line), every_step(&listed));
+}
+
 /// A name that device-mapper escapes: crypttab's line as it is written, the
 /// mapping's name as the kernel has it.
 #[test]

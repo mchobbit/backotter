@@ -2201,6 +2201,24 @@ mod tests {
         assert_eq!(dump_notes(&v), [""; 0]);
     }
 
+    /// What crypttab opens on one is in use, but not the swap or /tmp that it
+    /// makes afresh at each boot, however the dump has its options.
+    #[test]
+    fn a_partition_of_an_array_that_crypttab_opens() {
+        for (options, is_used) in [
+            (r#"["luks"]"#, true),
+            (r#""luks,discard""#, true),
+            (r#"["plain", "swap"]"#, false),
+            (r#""plain,swap""#, false),
+            (r#""plain, tmp""#, false),
+        ] {
+            let mut v = partitioned_array();
+            let entry = format!(r#"{{"name": "x", "resolves_to": "md9p1", "options": {options}}}"#);
+            v.at_mut(&["storage"]).unwrap().put("crypttab", vec![j(&entry)]);
+            assert_eq!(md_warnings(&v).len(), usize::from(is_used), "{options}");
+        }
+    }
+
     /// `named`'s, then `unmakeable`'s, then the arrays'.
     #[test]
     fn the_order_of_dumps_warnings() {

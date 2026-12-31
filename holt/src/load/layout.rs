@@ -1333,12 +1333,8 @@ impl Layout {
         let key = s(e, "key_file")
             .or_else(|| (by != "crypttab").then(|| dmcrypt_swap_key(e)).flatten())
             .filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
-        let opt = e
-            .get("options")
-            .and_then(Value::as_array)
+        let opt = crypttab_options(e)
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
             .find(|o| *o == "swap" || *o == "tmp" || o.starts_with("tmp="))?;
         Some((
             s(e, "name").unwrap_or_else(|| dm_name.to_string()),
@@ -1355,11 +1351,7 @@ impl Layout {
         let on = |v: &Value, k: &str| s(v, k).as_deref() == Some(dev);
         let crypttab = self.arr(&["storage", "crypttab"]).iter().any(|e| {
             // Swap or /tmp crypttab makes afresh at each boot.
-            on(e, "resolves_to")
-                && !e
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .is_some_and(|o| o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp"))))
+            on(e, "resolves_to") && !crypttab_options(e).iter().any(|o| matches!(*o, "swap" | "tmp"))
         });
         let under = self.arr(&["storage", "dm_devices"]).iter().any(|d| {
             d.get("slaves")
@@ -1469,6 +1461,17 @@ pub(crate) fn crypttab_line<'a>(entries: &'a [Value], dm_name: &str, luks_uuid: 
 /// load's key steps read it (`crate::load::commands`' `tab_key`).
 pub(crate) fn crypttab_gives_key(e: &Value) -> bool {
     s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
+}
+
+/// The options of the crypttab line E: a list, as the dump writes them, or,
+/// edited by hand, as the line has them.
+pub(crate) fn crypttab_options(e: &Value) -> Vec<&str> {
+    let options: Vec<&str> = match e.get("options") {
+        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Str(o)) => o.split(',').collect(),
+        _ => Vec::new(),
+    };
+    options.into_iter().map(str::trim).collect()
 }
 
 /// What `--pools` makes of a layout (`Layout::only_pools`).

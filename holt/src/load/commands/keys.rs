@@ -9,6 +9,7 @@ use super::names::{num, s};
 use crate::json::Value;
 use crate::keylink;
 use crate::load::codes::{Problem, ProblemCode};
+use crate::load::layout::crypttab_options;
 use crate::load::lukskeys::{Untabbed, UntabbedKey};
 use crate::load::{RUN_DIR, shell_quote};
 use std::collections::BTreeSet;
@@ -271,26 +272,56 @@ fn key_test(slot: Option<u64>, key: &str, u: &str, opens: &str, not: &str) -> St
     )
 }
 
-/// The options of crypttab's line E, a list or as the line has them.
-fn crypttab_options(e: &Value) -> Vec<&str> {
-    match e.get("options") {
-        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
-        Some(Value::Str(o)) => o.split(',').collect(),
-        _ => Vec::new(),
+/// The options of the crypttab line E that have a value, as (name, value).  With
+/// them, for an entry of `OpenRC`'s dmcrypt, what its options= (cryptsetup's own)
+/// say of the key, by crypttab's names.
+fn key_options(e: &Value) -> Vec<(&str, &str)> {
+    let options = crypttab_options(e).into_iter();
+    let cryptsetups = e.get_str("cryptsetup_options").unwrap_or_default();
+    options
+        .filter_map(|o| o.split_once('='))
+        .chain(cryptsetup_key_options(cryptsetups))
+        .collect()
+}
+
+/// The key's keyslot and the bytes of its file in OPTIONS, cryptsetup's command
+/// line options, by crypttab's names for them.
+fn cryptsetup_key_options(options: &str) -> Vec<(&'static str, &str)> {
+    // autorewritten
+    const NAMES: [(&str, &str); 5] = [
+        ("-l", "keyfile-size"),
+        ("--keyfile-size", "keyfile-size"),
+        ("--keyfile-offset", "keyfile-offset"),
+        ("-S", "key-slot"),
+        ("--key-slot", "key-slot"),
+    ];
+    let mut found = Vec::new();
+    let mut words = options.split_whitespace();
+    while let Some(word) = words.next() {
+        let known = |(option, name)| Some((name, word.strip_prefix(option)?));
+        let Some((name, rest)) = NAMES.into_iter().find_map(known) else {
+            continue;
+        };
+        // `-l32`, `--keyfile-size=32`, or the next word.
+        let value = match rest {
+            "" => words.next(),
+            _ => Some(rest.trim_start_matches('=')),
+        };
+        found.extend(value.map(|v| (name, v)));
     }
+    found
 }
 
 /// crypttab's `key-slot=N` (or Debian's spelling, `keyslot=N`) in the line
-/// E: cryptsetup then tries keyslot N alone at boot, so the key crypttab
-/// opens the container with must be made in that keyslot (crypto-5).
-/// Ok(None) when E has none; Err(N) when N isn't a keyslot a LUKS VERSION
-/// header has (8 in LUKS1, 32 in LUKS2), which load leaves as it was.
+/// E, or dmcrypt's (`key_options`): cryptsetup then tries keyslot N alone at
+/// boot, so the key crypttab opens the container with must be made in that
+/// keyslot (crypto-5).  Ok(None) when E has none; Err(N) when N isn't a
+/// keyslot a LUKS VERSION header has (8 in LUKS1, 32 in LUKS2), which load
+/// leaves as it was.
 pub(crate) fn crypttab_key_slot(e: &Value, version: &str) -> Result<Option<u64>, String> {
     // autorewritten
-    let options = crypttab_options(e);
-    let slot = options
-        .iter()
-        .filter_map(|o| o.trim().split_once('='))
+    let slot = key_options(e)
+        .into_iter()
         .find(|(name, _)| matches!(*name, "key-slot" | "keyslot"));
     let Some((_, n)) = slot else {
         return Ok(None);
@@ -362,8 +393,8 @@ struct KeyFile<'a> {
     /// made there, and tested there alone, since one in another keyslot
     /// doesn't open the container at boot.
     pin: Option<u64>,
-    /// crypttab's keyfile-offset= and keyfile-size=, which say what bytes of
-    /// the file are the key, as cryptsetup's options for a test.
+    /// crypttab's keyfile-offset= and keyfile-size= (`key_options`), which say
+    /// what bytes of the file are the key, as cryptsetup's options for a test.
     slice: String,
     /// luksAddKey's options: the keyslot's cost, that slice, its number.
     add_options: String,
@@ -909,8 +940,7 @@ impl Builder<'_> {
     /// (the name the key is kept under at boot), else None.
     pub(crate) fn keyctl_key(e: &Value) -> Option<String> {
         crypttab_options(e)
-            .iter()
-            .any(|o| o.trim() == "keyscript=decrypt_keyctl")
+            .contains(&"keyscript=decrypt_keyctl")
             .then(|| s(e, "key_file").unwrap_or_default())
     }
 
@@ -1077,8 +1107,7 @@ impl Builder<'_> {
             key.add_options += " ";
             key.add_options += &shell_quote(option);
         }
-        let options = key.tab.arr_at(&["options"]).iter();
-        for (name, value) in options.filter_map(|o| o.as_str()?.split_once('=')) {
+        for (name, value) in key_options(&key.tab) {
             if matches!(name, "keyfile-offset" | "keyfile-size") {
                 let value = shell_quote(value);
                 key.slice.extend([" --", name, "=", &value]);

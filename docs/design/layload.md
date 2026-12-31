@@ -1268,6 +1268,10 @@ and keep working.  So `boot` changes NVRAM as little as it can:
    still exists, leave it; if not, create it (`efibootmgr --create` with the
    recorded description, disk, partition and file, and its optional data:
    UCS-2 text as `--unicode`, anything else by `--append-binary-args`).
+   Optional data that the dump doesn't hold whole (a wrong digit in it, a
+   `load_option_hex` that lost or gained digits, or none at all) isn't
+   guessed at: the entry is made without it, and a note says so.  A wrong
+   digit before it does no harm.
 2. Restore the recorded `BootOrder` for these entries, keeping every other
    entry where the firmware has it.
 3. Never delete or change entries that don't point at a restored partition:
@@ -2673,9 +2677,12 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
   load refuses a dmcrypt entry whose device the layout doesn't restore,
   whose key file wasn't there or isn't in the backup, and a detached
-  header or loop file.  Where the dump recorded which slot dmcrypt's key
-  file opens (`content.crypttab_key_file`; 2026-12-26), that slot comes back
-  as crypttab's does, above, and the new passphrase never takes its cost:
+  header or loop file.  What dmcrypt's `options=` tell cryptsetup of the key
+  (`-l`/`--keyfile-size`, `--keyfile-offset`, `-S`/`--key-slot`) makes its
+  keyslot as crypttab's `keyfile-size=`, `keyfile-offset=` and `key-slot=`
+  do.  Where the dump recorded which slot dmcrypt's key file opens
+  (`content.crypttab_key_file`; 2026-12-26), that slot comes back as
+  crypttab's does, above, and the new passphrase never takes its cost:
   LUKS2, the first keyslot's that no token holds and no recorded key file
   opened, or, when `key_files` has all the others, the first of those (such
   a file holds the passphrase itself: `gentoo-luks`); LUKS1, the first

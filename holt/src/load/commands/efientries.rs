@@ -52,19 +52,32 @@ pub(crate) enum OptionalData {
 }
 
 /// The dumped entry E's optional data, from the tail of its load option
-/// (`optional_data_bytes` of `load_option_hex)`: None when it has none.
+/// (`optional_data_bytes` of `load_option_hex`): None when it has none, or the
+/// dump doesn't hold it whole (`lost_optional_data`): a digit of it is wrong,
+/// or it doesn't start where the load option has it.  A wrong digit before it
+/// does no harm.
 pub(crate) fn efi_optional_data(e: &Value) -> Option<OptionalData> {
     // autorewritten
     let len = num(e, "optional_data_bytes").filter(|&n| n > 0)? as usize;
-    let hex = e.get_str("load_option_hex")?;
-    let option: Vec<u8> = (0..hex.len() / 2)
-        .filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok())
-        .collect();
-    let data = option.get(option.len().checked_sub(len)?..)?;
-    Some(match ucs2_text(data) {
+    let hex = e.get_str("load_option_hex")?.to_ascii_lowercase();
+    let bytes: Vec<Option<u8>> = hex.as_bytes().chunks(2).map(hex_byte).collect();
+    // (0xff for an unread byte: it ends no description.)
+    let option: Vec<u8> = bytes.iter().map(|b| b.unwrap_or(0xff)).collect();
+    if crate::efi::parse_load_option(&option)?.optional_data != len {
+        return None;
+    }
+    let tail = bytes[bytes.len() - len..].iter().copied();
+    let data = tail.collect::<Option<Vec<u8>>>()?;
+    Some(match ucs2_text(&data) {
         Some(text) => OptionalData::Text(text),
-        None => OptionalData::Bytes(data.to_vec()),
+        None => OptionalData::Bytes(data),
     })
+}
+
+/// The byte that DIGITS, two hex digits, are.
+fn hex_byte(digits: &[u8]) -> Option<u8> {
+    let digits = std::str::from_utf8(digits).ok()?;
+    crate::ovlorigin::unhex(digits)?.first().copied()
 }
 
 /// DATA as UCS-2 text without its final NULs; None when it isn't text.
@@ -194,6 +207,7 @@ impl<'a> Builder<'a> {
                 out.push(efi_dedupe(&new.disk, new.number, &new.file));
                 deduped.push(key);
             }
+            self.notes.extend(lost_optional_data(e, &new));
             let (write_data, data_args) = optional_data_args(e, &new.label);
             out.extend(write_data);
             let mut argv: Vec<String> = [
@@ -405,6 +419,20 @@ impl<'a> Builder<'a> {
         let is_shim = *with_shim && name.eq_ignore_ascii_case(names.shim);
         !matches!(dir, "boot" | "microsoft") && dir.eq_ignore_ascii_case(id) && (is_grub || is_shim)
     }
+}
+
+/// The note that the source's entry E had optional data which the dump doesn't
+/// hold whole, so that NEW, the entry made for it, has none.
+fn lost_optional_data(e: &Value, new: &NewEntry) -> Option<String> {
+    // autorewritten
+    let bytes = num(e, "optional_data_bytes").filter(|&n| n > 0)?;
+    if efi_optional_data(e).is_some() {
+        return None;
+    }
+    let NewEntry { label, file, .. } = new;
+    Some(format!(
+        "UEFI entry {label:?} ({file}): the source's had {bytes} bytes of optional data (its loader's arguments), which the dump doesn't hold whole (it is damaged, or was made before bko-holt recorded them): made without them. If the loader needs them, as a kernel that the firmware starts itself needs its command line, make the entry again by hand after the restore (efibootmgr --create, with --unicode)"
+    ))
 }
 
 /// efibootmgr's arguments for the optional data of the source's entry E (the

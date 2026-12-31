@@ -91,6 +91,19 @@ struct RawGlobs {
     has_partitions: bool,
 }
 
+impl RawGlobs {
+    /// What is said of them.
+    fn why(&self) -> &'static str {
+        match (self.has_volumes, self.has_partitions) {
+            (true, false) => "the raw volumes' images, written to their LVs after it",
+            (true, true) => {
+                "the raw volumes' and raw partitions' images, written to their LVs and partitions after it"
+            }
+            (false, _) => "the raw partitions' images, written to their partitions after it",
+        }
+    }
+}
+
 /// What the main restore leaves out, and lets through again: globs, by reason.
 struct Globs {
     /// Boot environments that aren't mounted here.
@@ -185,41 +198,19 @@ impl Globs {
             && self.easyos.is_empty()
     }
 
-    /// Whether only the pools' files, or those under NTFS and exFAT mount points,
-    /// which are like them (a path whose filesystem isn't restored), are left out
-    /// of what fstab mounts.
-    fn are_only_pools(&self) -> bool {
-        let has_any = !self.pools.is_empty() || !self.windows.is_empty();
-        has_any && self.btrfs.is_empty() && self.reformat.is_empty()
-    }
-
-    /// Whether what is left out is only at second mount points, or where a
-    /// filesystem was hidden.
-    fn are_only_twice(&self) -> bool {
-        self.btrfs.is_empty()
-            && self.pools.is_empty()
-            && self.windows.is_empty()
-            && self.reformat.is_empty()
-            && self.raw.globs.is_empty()
-            && self.puppy.is_empty()
-            && self.easyos.is_empty()
-    }
-
     /// What the plan says of the file of globs.
     fn why(&self) -> String {
         // autorewritten
-        let mut why = format!("left out of the restore{}", self.main_why());
-        if self.has_mounts_below {
-            why += "; what is mounted below an alias (another filesystem, another subvolume) restored all the same, the backup holding it there";
-        }
-        if !self.windows.is_empty() && !self.are_only_pools() {
-            why += "; the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty";
-        }
-        let has_twice = !self.unlisted.is_empty() || !self.moved.is_empty();
-        if has_twice && !self.are_only_twice() {
-            why += "; and ";
-            why += &self.twice_why();
-        }
+        let is_reformat_first = self.btrfs.is_empty() && !self.reformat.is_empty();
+        let mut why = format!(
+            "left out of the restore{}: {}",
+            if is_reformat_first {
+                " (--reformat)"
+            } else {
+                ""
+            },
+            self.reasons().join("; ")
+        );
         why += "; and the backup tool's own files: the machine's system.json and the disk opener's document (a stick's backup of stacked disks), records of the backup, not of the system, and any copies of LUKS2 headers a dump kept, which `bko-holt luks-headers` fetches for load to write back: key material, kept out of the tree, their directory with them";
         let others = [
             (
@@ -247,55 +238,79 @@ impl Globs {
         why
     }
 
-    /// The first reason, after "left out of the restore".
-    fn main_why(&self) -> String {
+    /// The reasons why `are_few` isn't so, each kind of path that is left out
+    /// with its own.
+    fn reasons(&self) -> Vec<String> {
         // autorewritten
-        if self.are_only_twice() {
-            return if self.moved.is_empty() && !lets_some_through(&self.unlisted) {
-                ": what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)".into()
-            } else {
-                format!(": {}", self.twice_why())
-            };
+        let kinds = [
+            (!self.btrfs.is_empty(), self.btrfs_why()),
+            (!self.reformat.is_empty(), self.reformat_why()),
+            (
+                self.has_mounts_below,
+                "what is mounted below an alias (another filesystem, another subvolume) restored all the same, the backup holding it there",
+            ),
+            (
+                !self.pools.is_empty() || !self.windows.is_empty(),
+                self.not_restored_why(),
+            ),
+            (!self.raw.globs.is_empty(), self.raw.why()),
+            (
+                !self.puppy.is_empty(),
+                "what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)",
+            ),
+            (
+                !self.easyos.is_empty(),
+                "what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)",
+            ),
+        ];
+        let kinds = kinds.iter().filter(|(is, _)| *is);
+        let mut reasons: Vec<String> = kinds.map(|(_, why)| (*why).to_string()).collect();
+        if !self.unlisted.is_empty() || !self.moved.is_empty() {
+            let alone = reasons.is_empty();
+            reasons.push(self.twice_why(alone));
         }
-        if self.are_only_pools() {
-            return match (self.pools.is_empty(), self.windows.is_empty()) {
-                (_, true) => ": the files of the pools --pools leaves untouched",
-                (true, false) => ": the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty",
-                (false, false) => ": the files of the pools --pools leaves untouched, and those under the NTFS and exFAT mount points, whose partitions the format stage leaves empty",
-            }
-            .into();
-        }
-        let has_pools = !self.pools.is_empty() || !self.windows.is_empty();
-        if !self.btrfs.is_empty() || has_pools {
-            return if self.has_alias_points {
-                ": btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show, with what those hold under the mounts (which the backup holds only there), and the contents of the shared snapshots, made after it"
-            } else {
-                ": btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
-            }
-            .into();
-        }
-        if !self.reformat.is_empty() {
-            return " (--reformat): btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots".into();
-        }
-        if !self.raw.globs.is_empty() {
-            return match (self.raw.has_volumes, self.raw.has_partitions) {
-                (true, false) => ": the raw volumes' images, written to their LVs after it",
-                (true, true) => ": the raw volumes' and raw partitions' images, written to their LVs and partitions after it",
-                (false, _) => ": the raw partitions' images, written to their partitions after it",
-            }
-            .into();
-        }
-        if self.easyos.is_empty() {
-            ": what Puppy's save folder has in work/ (overlayfs's scratch, which it wants empty at mount; the directory itself restored)"
-        } else {
-            ": what EasyOS's .session/tempwork has (overlayfs's work directory, which it wants empty at mount; the directory itself restored)"
-        }
-        .into()
+        reasons
     }
 
-    /// What is said of `unlisted` and `moved`.
-    fn twice_why(&self) -> String {
+    /// What is said of `btrfs`.
+    fn btrfs_why(&self) -> &'static str {
+        if self.has_alias_points {
+            "btrfs subvolumes mounted elsewhere, seen again (aliases), but for the mount-point directories they show, with what those hold under the mounts (which the backup holds only there), and the contents of the shared snapshots, made after it"
+        } else {
+            "btrfs subvolumes mounted elsewhere, seen again (aliases), and the contents of the shared snapshots, made after it"
+        }
+    }
+
+    /// What is said of `reformat`; beside `btrfs`, that it is another btrfs's.
+    fn reformat_why(&self) -> &'static str {
+        if self.btrfs.is_empty() {
+            "btrfs subvolumes mounted elsewhere, seen again (aliases), and btrfs snapshots, which the new type can't hold as snapshots"
+        } else {
+            "of a btrfs that --reformat makes another type, its subvolumes mounted elsewhere, seen again (aliases), and its snapshots, which the new type can't hold as snapshots"
+        }
+    }
+
+    /// What is said of `pools` and `windows`, paths whose filesystem isn't
+    /// restored.
+    fn not_restored_why(&self) -> &'static str {
+        match (self.pools.is_empty(), self.windows.is_empty()) {
+            (_, true) => "the files of the pools --pools leaves untouched",
+            (true, false) => {
+                "the files under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
+            }
+            (false, false) => {
+                "the files of the pools --pools leaves untouched, and those under the NTFS and exFAT mount points, whose partitions the format stage leaves empty"
+            }
+        }
+    }
+
+    /// What is said of `unlisted` and `moved`; ALONE, with no other reason
+    /// before it.
+    fn twice_why(&self, alone: bool) -> String {
         // autorewritten
+        if alone && self.moved.is_empty() && !lets_some_through(&self.unlisted) {
+            return "what a filesystem mounted at two paths has at the one that doesn't hold its files (restored at the other; this one stays an empty directory)".into();
+        }
         let mut whys = Vec::new();
         if !self.unlisted.is_empty() {
             let but = if lets_some_through(&self.unlisted) {
@@ -313,7 +328,8 @@ impl Globs {
             };
             whys.push(format!("what the backup has where another mount hid a filesystem, whose files are restored at its other place{but}"));
         }
-        whys.join("; and ")
+        let and = if alone { "" } else { "and " };
+        and.to_string() + &whys.join("; and ")
     }
 }
 

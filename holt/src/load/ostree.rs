@@ -12,7 +12,7 @@
 //! UEFI entries, writes its log, and ends as every Linux boot stage does.
 
 use super::commands::{Builder, Cmd, log_copy};
-use super::layout::{Layout, all_devices};
+use super::layout::{Layout, all_devices, crypttab_options};
 use crate::json::Value;
 
 /// What a restored ostree tree has once the restore is done: the
@@ -527,8 +527,7 @@ impl Builder<'_> {
             let word = option.split('=').next();
             matches!(word, Some("tpm2-device" | "fido2-device" | "pkcs11-uri"))
         };
-        let mut options = entry.arr_at(&["options"]).iter().filter_map(Value::as_str);
-        if let Some(option) = options.find(is_token) {
+        if let Some(option) = crypttab_options(entry).into_iter().find(is_token) {
             self.problems.push(format!(
                 "ostree: crypttab's {name} has {option}; a token's unlocking on ostree is untested"
             ));
@@ -1300,6 +1299,13 @@ mod tests {
             assert_said(&b.problems, &[]);
             assert_said(&b.notes, &[made_again, "restored verbatim"]);
         }
+        // A token, in options that aren't a list but as the line has them.
+        let as_line =
+            r#"[{"name": "r", "device": "UUID=u-1", "options": "luks,tpm2-device=auto"}]"#;
+        assert_said(
+            &plan(&crypttab(as_line), &[]).problems,
+            &["crypttab's r has tpm2-device=auto;"],
+        );
         let pv = plan(&with_content(&v, r#"{"type": "LVM2_member"}"#), &[]);
         assert_said(&pv.problems, &[]);
         assert_said(

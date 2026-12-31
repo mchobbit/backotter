@@ -16,6 +16,7 @@ use super::{Builder, KeyAsk};
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
+use crate::load::layout::crypttab_options;
 use crate::load::lukskeys::{MadeAnew, Untabbed, UntabbedKey};
 
 /// LUKS2's persistent activation flags (the header's `config.flags`, as
@@ -741,6 +742,15 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The file with container CT's crypttab line: `OpenRC`'s dmcrypt has its
+    /// own.
+    fn tab_called(&self, ct: &Container<'_>) -> &'static str {
+        match self.layout.dmcrypt_entry(&ct.open_as, ct.uuid) {
+            Some(_) => "/etc/conf.d/dmcrypt",
+            None => "crypttab",
+        }
+    }
+
     /// The note that the restored key file of KEYS is the one keyslot that
     /// container CT gets: it is made with the temporary key, which the boot
     /// stage swaps for it.  The source's header had more (the install's
@@ -755,13 +765,9 @@ impl<'a> Builder<'a> {
             return;
         };
         let (open_as, dev) = (&ct.open_as, &ct.dev);
-        let whose = if self.layout.dmcrypt_entry(open_as, ct.uuid).is_some() {
-            "/etc/conf.d/dmcrypt's"
-        } else {
-            "crypttab's"
-        };
+        let tab = self.tab_called(ct);
         self.notes.push(format!(
-            "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only {whose} key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
+            "{open_as}: the source's LUKS header had {n} keyslots a passphrase or key file opens, but only {tab}'s key file {} gets one again (the boot stage adds it, then removes the temporary key {dev} is made with): any other way in, such as a passphrase typed when the key file isn't at hand, doesn't come back; to keep a passphrase beside the key file, give it with --key-file {open_as}=FILE",
             keys.tab_file()
         ));
         keys.keyslots_said = true;
@@ -921,13 +927,13 @@ impl<'a> Builder<'a> {
     /// temporary key.
     fn luks_slots(&mut self, ct: &Container<'_>, keys: &Keys, has_key: bool) -> Slots {
         // autorewritten
-        let open_as = &ct.open_as;
+        let (open_as, tab) = (&ct.open_as, self.tab_called(ct));
         let mut slots = self.slots_around_key_file(ct, keys, has_key);
         let n = match ct.tab.map(|e| crypttab_key_slot(e, ct.version)) {
             Some(Ok(Some(n))) => n,
             Some(Err(v)) => {
                 self.notes.push(format!(
-                    "{open_as}: crypttab's key-slot={v} isn't a keyslot a LUKS{} header has: left as it is, and keys take the keyslots cryptsetup gives them",
+                    "{open_as}: {tab}'s key-slot={v} isn't a keyslot a LUKS{} header has: left as it is, and keys take the keyslots cryptsetup gives them",
                     ct.version
                 ));
                 return slots;
@@ -942,7 +948,7 @@ impl<'a> Builder<'a> {
         let recorded_slot = recorded.and_then(|u| u.slot);
         if let Some(u) = recorded.filter(|u| u.slot == Some(n)) {
             self.notes.push(format!(
-                "{open_as}: crypttab's key-slot={n} names the keyslot the dump found {} opening: the key file goes back in it, and the other keys take the keyslots they'd take without key-slot=",
+                "{open_as}: {tab}'s key-slot={n} names the keyslot the dump found {} opening: the key file goes back in it, and the other keys take the keyslots they'd take without key-slot=",
                 u.path
             ));
             return slots;
@@ -953,7 +959,7 @@ impl<'a> Builder<'a> {
             slots.format = others.next();
             slots.ask = others.next();
             slots.said = format!(
-                "; keyslot {n} is left for the restored key file {}, as crypttab's key-slot={n} asks",
+                "; keyslot {n} is left for the restored key file {}, as {tab}'s key-slot={n} asks",
                 keys.tab_file()
             );
         } else if keys.untabbed.is_some() && !given {
@@ -961,7 +967,7 @@ impl<'a> Builder<'a> {
             slots.ask = Some(n);
         } else {
             slots.format = Some(n);
-            slots.said = format!(", in keyslot {n}, as crypttab's key-slot={n} asks");
+            slots.said = format!(", in keyslot {n}, as {tab}'s key-slot={n} asks");
         }
         slots
     }
@@ -1231,8 +1237,8 @@ impl Builder<'_> {
                 .iter()
                 .any(|k| o.starts_with(k))
         };
-        let options = ct.tab.map_or(&[][..], |e| e.arr_at(&["options"])).iter();
-        let tokens: Vec<&str> = options.filter_map(Value::as_str).filter(is_token).collect();
+        let options = ct.tab.map(crypttab_options).unwrap_or_default();
+        let tokens: Vec<&str> = options.into_iter().filter(is_token).collect();
         let tab = if tokens.is_empty() {
             String::new()
         } else {

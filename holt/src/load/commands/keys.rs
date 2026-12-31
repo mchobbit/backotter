@@ -9,6 +9,7 @@ use super::names::{num, s};
 use crate::json::Value;
 use crate::keylink;
 use crate::load::codes::{Problem, ProblemCode};
+use crate::load::layout::crypttab_options;
 use crate::load::lukskeys::{Untabbed, UntabbedKey};
 use crate::load::{RUN_DIR, shell_quote};
 use std::collections::BTreeSet;
@@ -271,15 +272,6 @@ fn key_test(slot: Option<u64>, key: &str, u: &str, opens: &str, not: &str) -> St
     )
 }
 
-/// The options of crypttab's line E, a list or as the line has them.
-fn crypttab_options(e: &Value) -> Vec<&str> {
-    match e.get("options") {
-        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
-        Some(Value::Str(o)) => o.split(',').collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// crypttab's `key-slot=N` (or Debian's spelling, `keyslot=N`) in the line
 /// E: cryptsetup then tries keyslot N alone at boot, so the key crypttab
 /// opens the container with must be made in that keyslot (crypto-5).
@@ -290,7 +282,7 @@ pub(crate) fn crypttab_key_slot(e: &Value, version: &str) -> Result<Option<u64>,
     let options = crypttab_options(e);
     let slot = options
         .iter()
-        .filter_map(|o| o.trim().split_once('='))
+        .filter_map(|o| o.split_once('='))
         .find(|(name, _)| matches!(*name, "key-slot" | "keyslot"));
     let Some((_, n)) = slot else {
         return Ok(None);
@@ -909,8 +901,7 @@ impl Builder<'_> {
     /// (the name the key is kept under at boot), else None.
     pub(crate) fn keyctl_key(e: &Value) -> Option<String> {
         crypttab_options(e)
-            .iter()
-            .any(|o| o.trim() == "keyscript=decrypt_keyctl")
+            .contains(&"keyscript=decrypt_keyctl")
             .then(|| s(e, "key_file").unwrap_or_default())
     }
 
@@ -1078,7 +1069,7 @@ impl Builder<'_> {
             key.add_options += &shell_quote(option);
         }
         let options = crypttab_options(&key.tab);
-        for (name, value) in options.iter().filter_map(|o| o.trim().split_once('=')) {
+        for (name, value) in options.iter().filter_map(|o| o.split_once('=')) {
             if matches!(name, "keyfile-offset" | "keyfile-size") {
                 let value = shell_quote(value);
                 key.slice.extend([" --", name, "=", &value]);

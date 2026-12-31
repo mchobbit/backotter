@@ -16,6 +16,7 @@ use super::{Builder, KeyAsk};
 use crate::json::Value;
 use crate::load::RUN_DIR;
 use crate::load::codes::{Note, NoteCode, Problem, ProblemCode};
+use crate::load::layout::crypttab_options;
 use crate::load::lukskeys::{MadeAnew, Untabbed, UntabbedKey};
 
 /// LUKS2's persistent activation flags (the header's `config.flags`, as
@@ -1231,8 +1232,8 @@ impl Builder<'_> {
                 .iter()
                 .any(|k| o.starts_with(k))
         };
-        let options = ct.tab.map_or(&[][..], |e| e.arr_at(&["options"])).iter();
-        let tokens: Vec<&str> = options.filter_map(Value::as_str).filter(is_token).collect();
+        let options = ct.tab.map(crypttab_options).unwrap_or_default();
+        let tokens: Vec<&str> = options.into_iter().filter(is_token).collect();
         let tab = if tokens.is_empty() {
             String::new()
         } else {

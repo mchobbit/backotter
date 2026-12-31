@@ -522,6 +522,11 @@ fn luks2_with_unread_metadata_is_made_where_the_defaults_are_accepted() {
     let note = defaults_note(&built_from(&tpm, ACCEPTED), "tpm");
     let end = "; crypttab's tpm2-device=auto finds no token on it until then";
     assert!(note.ends_with(end), "{note}");
+    // So too with crypttab's options as its line has them.
+    let mut as_line = json(&tpm);
+    let options = "luks,tpm2-device=auto";
+    set(&mut as_line, "storage.crypttab.0.options", options);
+    assert_eq!(defaults_note(&built_from(&as_line, ACCEPTED), "line"), note);
 }
 
 /// A header size cryptsetup makes no header of ("implausible header size"):

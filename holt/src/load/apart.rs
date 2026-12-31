@@ -30,7 +30,7 @@
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, ZERO_HEAD, ZERO_TAIL};
-use super::layout::{Disk, Layout, Part};
+use super::layout::{Disk, Layout, Part, crypttab_options};
 use super::target::TargetDisk;
 use super::unbacked::{self, FILLED, LEFT_EMPTY, Unbacked};
 use crate::bytes::ByteSource;
@@ -180,9 +180,8 @@ fn for_swap(layout: &Layout, n: &str, quiet: bool) -> bool {
             f.get_str("type") == Some("swap")
                 && (spec == at || (quiet && f.get_str("resolves_to").is_none() && tag(spec)))
         };
-        let mut options = e.arr_at(&["options"]).iter().filter_map(Value::as_str);
         e.get_str("resolves_to") == Some(n)
-            && (options.any(|o| o == "swap") || layout.arr(&["storage", "fstab"]).iter().any(line))
+            && (crypttab_options(e).contains(&"swap") || layout.arr(&["storage", "fstab"]).iter().any(line))
     })
 }
 

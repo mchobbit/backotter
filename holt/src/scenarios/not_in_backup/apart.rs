@@ -510,6 +510,13 @@ fn swap_beside_an_own_tree_is_not_said_in_luks_either() {
             let v = dump_of_os(os, &t);
             assert_eq!(warned(&v, &dev), Vec::<String>::new(), "{os} {what}");
             assert!(!v.compact().contains("unrecognised"), "{os} {what}");
+            // (So too with crypttab's options as its line has them.)
+            let mut as_line = v.clone();
+            if let Some(e) = as_line.at_mut(&["storage", "crypttab", "0"]) {
+                e.put("options", tab.split_whitespace().last().unwrap());
+            }
+            let apart = |v: &Value| crate::load::apart::all(&Layout::from_json(v.clone()).unwrap());
+            assert_eq!(apart(&as_line), apart(&v), "{os} {what}");
             let disks = [(disk, "vdc")];
             let (it, args) = (itself(&t, &disks), in_place(&disks));
             let p = only_copies(&v, &it, &args, &[]);

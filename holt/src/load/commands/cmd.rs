@@ -222,6 +222,10 @@ pub struct Cmd {
     /// The repository's address, if it may hold a password: no line or
     /// document shows that where the step has it (`shown_argv`).
     pub repo: Option<String>,
+    /// Where in `argv` the repository's password file is named: after the
+    /// boot stage's wipe that file is one in RAM (load/reposecrets.rs).
+    /// Only on a step that may run after boot, and not part of the plan.
+    pub password_at: Option<usize>,
     /// One of the boot stage's key steps (holt-json.md's open question 25:
     /// the restored key files' keyslots, GELI's setkey, the ZFS key file
     /// checks): they come first in the stage, before `wipes_keys`, and a

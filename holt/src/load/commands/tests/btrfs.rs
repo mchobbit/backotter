@@ -947,6 +947,23 @@ fn in_slots(made: &str) -> String {
     made.collect::<Vec<_>>().join(" ")
 }
 
+/// The step that fills a snapshot, and no other, says where its password file is named.
+#[test]
+fn a_fill_step_marks_its_password_file() {
+    let subs = subvolumes("@ @/.snapshots @/.snapshots/5/snapshot=@");
+    let given = ["--repo", "/srv/repo", "--password-file", "/k/pw"];
+    for (args, marked) in [(&given[..], 1), (&given[..2], 0)] {
+        let b = subvolume_plan(&subs, "@", args);
+        let steps = b.stage(Stage::Restore).iter();
+        let steps: Vec<_> = steps.filter(|c| c.password_at.is_some()).collect();
+        assert_eq!(steps.len(), marked);
+        for c in steps {
+            assert_eq!(c.argv[2], "fill");
+            assert_eq!(c.argv[c.password_at.unwrap()], "/k/pw");
+        }
+    }
+}
+
 /// @ with one shared snapshot, whose backup has the file w/d/e/f and nothing else, w/d/e
 /// being a subvolume nested in it: on a btrfs of plain directories (`sh_btrfs`).
 struct NestedInShared {

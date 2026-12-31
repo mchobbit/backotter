@@ -48,6 +48,7 @@ pub(crate) mod lukskeys;
 pub(crate) mod lvmtext;
 pub mod lzma;
 pub mod mdsb;
+pub(crate) mod memfile;
 pub mod mounts;
 pub(crate) mod nitrux;
 pub mod osrel;

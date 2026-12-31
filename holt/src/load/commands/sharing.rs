@@ -466,11 +466,14 @@ impl Builder<'_> {
         }
         args.extend(x.in_place.then(|| "--in-place".to_string()));
         args.push(RUN.to_string());
+        let password = prefix.iter().rposition(|a| a == "--password-file");
+        let password_at = password.map(|at| args.len() + at + 1);
         args.extend(prefix.iter().cloned());
         let why = format!("{}: made exact from the backup's {}{how}", x.path, x.at);
         let mut step = Cmd::new(&args).why(why).archiver().warns();
         let strict = ("RUSTIC_STRICT_EXIT".to_string(), "true".to_string());
         step.env.push(strict);
+        step.password_at = password_at;
         step
     }
 

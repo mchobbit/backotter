@@ -2177,6 +2177,7 @@ mod tests {
         let (_, mut p) = on.check(&l, "--map vda=vdb");
         let mut kept = Cmd::new(&["header-back", "/here/vda3.hdr"]);
         kept.planned_argv = Some(strings(&["header-back", "SHA"]));
+        kept.password_at = Some(1);
         let check = Cmd::read_back("/dev/vdb1", &Value::Null);
         let write = Cmd::write_file("/t/f", "x".into()).private().why("why");
         p.built.stages = vec![

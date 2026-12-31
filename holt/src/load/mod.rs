@@ -70,6 +70,7 @@ pub mod rawvol;
 pub mod readback;
 pub mod reformat;
 pub mod release;
+pub(crate) mod reposecrets;
 pub mod rewrite;
 pub mod rootmeta;
 pub(crate) mod seeds;

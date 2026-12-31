@@ -145,6 +145,9 @@ fn address_parts(rest: &str) -> Result<Sftp, &'static str> {
     })
 }
 
+/// The variable of an archiver step that names the key file.
+pub const KEY_VAR: &str = "OPENDAL_KEY";
+
 /// The variables opendal's sftp service reads (`OPENDAL_` and the option's
 /// name) for S and the key file KEY, as bko-rescue's `sftp_env` gives them.
 /// The endpoint always has its port: opendal's ssh takes `ssh://HOST:PORT`,
@@ -158,7 +161,7 @@ pub fn env(s: &Sftp, key: Option<&str>) -> Vec<(String, String)> {
         ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict".to_string()),
         ("OPENDAL_USER", s.user.clone()),
     ];
-    vars.extend(key.map(|k| ("OPENDAL_KEY", k.to_string())));
+    vars.extend(key.map(|k| (KEY_VAR, k.to_string())));
     vars.into_iter()
         .map(|(name, value)| (name.to_string(), value))
         .collect()

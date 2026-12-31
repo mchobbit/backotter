@@ -20,12 +20,13 @@
 use super::anew;
 use super::asmade;
 use super::codes::{FailureCode, Problem, ProblemCode, Problems};
-use super::commands::Cmd;
+use super::commands::{Built, Cmd};
 use super::jsonout::{self, FailFacts};
 use super::kept;
 use super::keptwipe;
 use super::late::{self, Kind, Lacks, Missing, Run, Turn};
 use super::layout::Layout;
+use super::reposecrets::{Given, RepoSecrets};
 use super::snapid;
 use super::snapshots::{self, Left};
 use super::status::{self, State};
@@ -124,12 +125,14 @@ fn no_repo_vars(c: &Cmd, cmd: &mut Command) {
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
 /// for the terminal.  A read-back runs here, with SYS's probe.
-/// Meanwhile DISKS, the run's targets, are watched (`Watched`).
+/// Meanwhile DISKS, the run's targets, are watched (`Watched`).  KEPT: the
+/// repository's secrets, once their files are wiped.
 fn run_cmd_on(
     c: &Cmd,
     log: &mut Option<std::fs::File>,
     sys: &Sys,
     disks: &[String],
+    kept: Option<&RepoSecrets>,
 ) -> Result<Vec<String>, String> {
     log_line(log, &c.shell());
     if c.is_note() {
@@ -143,8 +146,8 @@ fn run_cmd_on(
     }
     // --repo-file's address, read now (crate::repofile), for the archiver's
     // environment alone; its password in none of what it writes, as the log
-    // and a failure quote it.
-    let address = crate::repofile::for_env(&c.env)?;
+    // and a failure quote it.  After boot's wipe, all the secrets, from KEPT.
+    let given = Given::to(c, kept)?;
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let no_thread = |e| no_thread(&c.argv[0], &e);
     let (feeder, out_r, err_r) = (
@@ -162,15 +165,13 @@ fn run_cmd_on(
     let mut cmd = Command::new(&c.argv[0]);
     no_repo_vars(c, &mut cmd);
     masters.set(&mut cmd);
-    cmd.args(&c.argv[1..])
+    cmd.args(given.args(c))
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     key_step_env(c, &mut cmd);
-    if let Some(a) = &address {
-        a.set(&mut cmd);
-    }
+    given.set(&mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
@@ -243,10 +244,8 @@ fn run_cmd_on(
         stdout,
         stderr,
     };
-    if let Some(a) = &address {
-        out.stdout = a.scrub(&out.stdout);
-        out.stderr = a.scrub(&out.stderr);
-    }
+    out.stdout = given.scrub(out.stdout);
+    out.stderr = given.scrub(out.stderr);
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
     log_line(log, &String::from_utf8_lossy(&out.stderr));
@@ -272,7 +271,7 @@ fn run_cmd_on(
 /// `run_cmd_on`, with no target disk to watch.
 #[cfg(test)]
 fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<String>, String> {
-    run_cmd_on(c, log, sys, &[])
+    run_cmd_on(c, log, sys, &[], None)
 }
 
 /// The read-back C, and its warning, where a failure of C is only that.
@@ -523,7 +522,7 @@ fn run_text(
     at: &At,
 ) -> Result<Vec<String>, StepFail> {
     crate::sys::catch_interrupt(at.stage.makes());
-    run_cmd_on(c, log, sys, &ev.targets).map_err(StepFail::of_text)
+    run_cmd_on(c, log, sys, &ev.targets, ev.secrets.as_ref()).map_err(StepFail::of_text)
 }
 
 /// A command's standard error ERR as its failure, its warnings and their
@@ -712,6 +711,9 @@ pub struct Events<'a> {
     clock_boot: Option<std::time::SystemTime>,
     /// The run's target disks, by their kernel names (`Watched`).
     targets: Vec<String>,
+    /// The repository's secrets, from boot's wipe of their files to the last
+    /// step after it that runs the archiver (load/reposecrets.rs).
+    secrets: Option<RepoSecrets>,
     stopping: bool,
     /// How many snapshots the restored system lacks, for `end`.
     lacking: usize,
@@ -731,6 +733,7 @@ impl<'a> Events<'a> {
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
             targets: Vec::new(),
+            secrets: None,
             stopping: false,
             lacking: 0,
             lock: None,
@@ -747,6 +750,7 @@ impl<'a> Events<'a> {
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
             targets: Vec::new(),
+            secrets: None,
             stopping: false,
             lacking: 0,
             lock: None,
@@ -1020,8 +1024,8 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
-    // --repo-file's address, as in `run_cmd`.
-    let address = crate::repofile::for_env(&c.env).map_err(StepFail::of_text)?;
+    // The repository's secrets, as in `run_cmd_on`.
+    let given = Given::to(c, ev.secrets.as_ref()).map_err(StepFail::of_text)?;
     let no_thread = |e| StepFail::of_text(no_thread(prog, &e));
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let feeder = feed(c).map_err(no_thread)?;
@@ -1033,15 +1037,13 @@ fn run_cmd_json_out(
     let mut cmd = Command::new(prog);
     no_repo_vars(c, &mut cmd);
     masters.set(&mut cmd);
-    cmd.args(&c.argv[1..])
+    cmd.args(given.args(c))
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     key_step_env(c, &mut cmd);
-    if let Some(a) = &address {
-        a.set(&mut cmd);
-    }
+    given.set(&mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
@@ -1118,10 +1120,8 @@ fn run_cmd_json_out(
             Ok((is_err, p)) => {
                 silence.broken();
                 open -= usize::from(p.is_none());
-                line_of(&mut rest[usize::from(is_err)], p).map(|l| match &address {
-                    Some(a) if is_err => (is_err, a.scrub(&l)),
-                    _ => (is_err, l),
-                })
+                line_of(&mut rest[usize::from(is_err)], p)
+                    .map(|l| (is_err, if is_err { given.scrub(l) } else { l }))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1220,10 +1220,7 @@ fn run_cmd_json_out(
     }
     let [out_rest, err_rest] = rest;
     stdout.push((out_rest, false));
-    stderr.extend(match &address {
-        Some(a) => a.scrub(&err_rest),
-        None => err_rest,
-    });
+    stderr.extend(given.scrub(err_rest));
     let waited = child.wait();
     hook::note(|h| h.child = None);
     let status = waited.map_err(|e| StepFail::of_text(format!("{prog}: {e}")))?;
@@ -1240,10 +1237,7 @@ fn run_cmd_json_out(
         }
     }
     // As logged only: the figures are read from it as it came.
-    match &address {
-        Some(a) => log_line(log, &String::from_utf8_lossy(&a.scrub(&kept))),
-        None => log_line(log, &String::from_utf8_lossy(&kept)),
-    }
+    log_line(log, &String::from_utf8_lossy(&given.scrub(kept.clone())));
     let kept = String::from_utf8_lossy(&kept).into_owned();
     log_line(log, &String::from_utf8_lossy(&stderr));
     let err = err_redacted(&stderr);
@@ -1780,6 +1774,14 @@ fn wipe_secret_files(sys: &Sys, files: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether the archiver runs in stage S from its step FROM on, or in one of
+/// the run's STAGES after S.
+fn archiver_ahead(built: &Built, stages: &[Stage], s: Stage, from: usize) -> bool {
+    let later = stages.iter().skip_while(|t| **t != s).skip(1);
+    let mut later = later.flat_map(|t| built.stage(*t));
+    built.stage(s)[from..].iter().any(|c| c.archiver) || later.any(|c| c.archiver)
 }
 
 /// What `run_core` returns where it fails with TEXT: after ERR, which has the
@@ -2671,6 +2673,9 @@ fn run_core(
         let is_systems = |c: &Cmd| copies(c) && c.late.is_none();
         let last_copy = cmds.iter().rposition(is_systems).filter(|_| s == Stage::Restore);
         for (i, c) in cmds.iter().enumerate() {
+            if ev.secrets.is_some() && !archiver_ahead(&p.built, stages, s, i) {
+                ev.secrets = None;
+            }
             // A stop is taken between commands.
             if ev.stop_asked() {
                 if !copied {
@@ -2769,9 +2774,22 @@ fn run_core(
                 for f in &opts.wipe_secrets {
                     log_line(&mut log, &format!("wipe {f} (--wipe-secret)"));
                 }
+                // (The last moment that the archiver's own are there.)
+                let mut warnings = Vec::new();
+                if archiver_ahead(&p.built, stages, s, i) {
+                    match RepoSecrets::read(opts, sys) {
+                        Ok(kept) => ev.secrets = Some(kept),
+                        Err(why) => warnings.push(format!(
+                            "warning: {why}; without it the archiver can't open the repository after this stage"
+                        )),
+                    }
+                }
+                for w in &warnings {
+                    log_line(&mut log, w);
+                }
                 wipe_run_keys(sys)
                     .and_then(|()| wipe_secret_files(sys, &opts.wipe_secrets))
-                    .map(|()| Vec::new())
+                    .map(|()| warnings)
                     .map_err(StepFail::of_text)
             } else {
                 step(c, &mut log, sys, ev, &at)
@@ -4153,7 +4171,7 @@ fn said_of_kept(
 /// one won't come down or load is to stop, the rest: the command that makes
 /// that anew says so.  The signal that stopped it, if one did (text mode).
 fn undo_assemble(
-    built: &super::commands::Built,
+    built: &Built,
     was: &[String],
     is_open: &dyn Fn(&str) -> bool,
     step: Step<'_>,
@@ -8768,6 +8786,151 @@ mod tests {
         let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
         assert_eq!(e, format!("--repo-file {at}: it isn't there"));
         assert!(stream(&t, &c, &|_| false).0.is_err() && !got.exists());
+    }
+
+    // ---- the repository's secrets after boot (load/reposecrets.rs) --------
+
+    /// `restored`'s machine and what its boot stage needs.
+    fn bootable(name: &str) -> (Tree, Sys, Layout) {
+        let (t, s, l) = restored(name, "/usr/sbin/rustic-bko");
+        for p in ["rustic-bko", "grub-install", "update-grub", "update-initramfs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        (t, s, layout_of(&l))
+    }
+
+    /// Boot, then a stage whose steps run the archiver, as the snapshots' stage will be
+    /// (restore stands for it).  RUN runs those in the place of the archiver.  The
+    /// password is 2 bytes, the sftp key 3.
+    #[cfg(target_os = "linux")]
+    fn boot_then_archiver(t: &Tree, s: &Sys, lay: &Layout, run: Step<'_>) -> (u8, Vec<Value>, String) {
+        let a = [
+            "--map", "vda=vdb", "--only", "boot", "--commit", "--json",
+            "--repo", "sftp://bko@nas.local/srv/r", "--password-file", "/k/pw", "--ssh-key", "/k/key",
+            "--wipe-secret", "/k/pw", "--wipe-secret", "/k/key",
+        ];
+        for (f, text) in [("/k/pw", "pw"), ("/k/key", "key")] {
+            use std::os::unix::fs::PermissionsExt;
+            t.file(f, text);
+            std::fs::set_permissions(t.p(f), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let is_wiped = || !t.p("/k/pw").exists() && !t.p("/k/key").exists();
+        // The archiver's steps to come.
+        let steps = plan::check(lay, &opts_of(&a), s).built.stage(Stage::Restore).to_vec();
+        let left = Cell::new(steps.iter().filter(|c| c.archiver).count());
+        assert!(left.get() > 0);
+        let never = || false;
+        events_with(lay, &a, s, &[Stage::Boot, Stage::Restore], &|c, log, sys, ev, at| {
+            // Kept from the wipe to the archiver's last step.
+            assert_eq!(ev.secrets.is_some(), left.get() > 0 && is_wiped(), "{c:?}");
+            if !c.archiver {
+                return Ok(Vec::new());
+            }
+            assert!(is_wiped() && at.stage == Stage::Restore, "{c:?}");
+            left.set(left.get() - 1);
+            run(c, log, sys, ev, at)
+        }, &never)
+    }
+
+    /// The archiver's steps after boot's wipe get the password and the key from memory,
+    /// in text mode and under --json; what they say names the wiped files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_archiver_after_boot_gets_its_secrets_from_memory() {
+        let (t, s, lay) = bootable("load-exec-secrets");
+        let out = t.p("/got").display().to_string();
+        let script = "{ cat \"$2\"; stat -L -c ' %a ' \"$2\"; cat \"$OPENDAL_KEY\"; stat -L -c ' %a' \"$OPENDAL_KEY\"; ls -l /proc/self/fd | grep -c bko-repo-secret; } > \"$3\"; echo \"[WARN] at $2 and $OPENDAL_KEY\" >&2";
+        for text in [false, true] {
+            crate::load::reposecrets::tests::zeroed();
+            let ran = Cell::new(0);
+            let (code, evs, err) = boot_then_archiver(&t, &s, &lay, &|c, log, sys, ev, at| {
+                let mut fake = Cmd::new(&["sh", "-c", script, "sh", "--password-file", "/k/pw", &out]).archiver();
+                fake.password_at = Some(5);
+                fake.env.clone_from(&c.env);
+                let step: Step<'_> = if text { &run_text } else { &run_cmd_json };
+                let r = step(&fake, log, sys, ev, at);
+                assert_eq!(std::fs::read_to_string(&out).unwrap(), "pw 600 \nkey 600\n0\n");
+                ran.set(ran.get() + 1);
+                r
+            });
+            assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+            assert!(ran.get() > 0);
+            assert_eq!(crate::load::reposecrets::tests::zeroed(), [2, 3]);
+            let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+            assert!(log.contains("[WARN] at /k/pw (kept in memory) and /k/key (kept in memory)\n"), "{log}");
+            assert!(!log.contains(&format!("/proc/{}/fd/", std::process::id())), "{log}");
+            std::fs::remove_file(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+        }
+    }
+
+    /// They are zeroed when such a step fails, and when load panics in one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kept_secrets_are_zeroed_however_load_ends() {
+        use crate::load::reposecrets::tests::zeroed;
+        let (t, s, lay) = bootable("load-exec-secrets-end");
+        zeroed();
+        let fails = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+            assert_eq!(zeroed(), [0; 0]);
+            Err(StepFail::of_text("no".into()))
+        };
+        let (code, evs, err) = boot_then_archiver(&t, &s, &lay, &fails);
+        assert_eq!((code, zeroed()), (EXIT_FAILED, vec![2, 3]), "{err}{evs:?}");
+        let panics = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| panic!("a test's");
+        let run = || boot_then_archiver(&t, &s, &lay, &panics);
+        assert_eq!(crate::load::caught(run).unwrap_err(), "a test's");
+        assert_eq!(zeroed(), [2, 3]);
+    }
+
+    /// One that can't be read as the wipe comes is a warning: boot goes on, and nothing is
+    /// kept.
+    #[test]
+    fn a_secret_that_cannot_be_kept_is_a_warning() {
+        let (t, s, lay) = bootable("load-exec-secrets-gone");
+        let a = [
+            "--map", "vda=vdb", "--only", "boot", "--commit", "--json",
+            "--repo", "/srv/r", "--password-file", "/k/pw", "--wipe-secret", "/k/pw",
+        ];
+        // (Asked for a stop first when the plan has been checked.)
+        let gone = || {
+            let _ = std::fs::remove_file(t.p("/k/pw"));
+            false
+        };
+        let ran = Cell::new(false);
+        let (code, evs, err) = events_with(&lay, &a, &s, &[Stage::Boot, Stage::Restore], &|c, _, _, ev, _| {
+            assert!(ev.secrets.is_none());
+            ran.set(ran.get() || c.archiver);
+            Ok(Vec::new())
+        }, &gone);
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert!(ran.get());
+        let warned = of_kind(&evs, "warning");
+        assert_eq!(warned.len(), 1, "{evs:?}");
+        let text = warned[0].get_str("text").unwrap();
+        assert!(
+            text.starts_with("warning: /k/pw: No such file")
+                && text.ends_with("; without it the archiver can't open the repository after this stage"),
+            "{text}"
+        );
+        assert!(err.contains(text), "{err}");
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+    }
+
+    /// Nothing is read where no later step runs the archiver: a restore, then boot.
+    #[test]
+    fn no_secret_is_kept_without_a_later_archiver() {
+        let (_t, s, l) = restored("load-exec-secrets-none", "/usr/sbin/rustic-bko");
+        let lay = layout_of(&l);
+        let o = opts_of(&["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--through", "close"]);
+        let b = plan::check(&lay, &o, &s).built;
+        let n = b.stage(Stage::Restore).iter().rposition(|c| c.archiver).unwrap();
+        let all = Stage::WRITING;
+        assert!(archiver_ahead(&b, &all, Stage::Mount, 0));
+        assert!(archiver_ahead(&b, &all, Stage::Restore, n));
+        assert!(!archiver_ahead(&b, &all, Stage::Restore, n + 1));
+        assert!(!archiver_ahead(&b, &all, Stage::Boot, 0));
+        assert!(archiver_ahead(&b, &[Stage::Boot, Stage::Restore], Stage::Boot, 0));
     }
 
     /// Under --json the `failed` event's text and tail and a `warning`

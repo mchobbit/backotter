@@ -4,7 +4,7 @@ E2's step 2 (holt-e2.sh; docs/design/img-speed.md §8.2) runs holt's tests in a 
 
 A group is a heading `## NAME: SYSTEM...` (freebsd, netbsd, openbsd, dragonfly, illumos), the reason, then a line `- BINARY TEST` for each test; holt_e2.py refuses a list that has another form. A group marked "(suspected defect)" shows a fault of bko-holt's on that system, not of the test's: step 2 counts its failures apart, and it goes when the fault is fixed.
 
-The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 152, 152 and 153 failures, holt at 07e9e26ed), ref-20261218-oi6 (openbsd: 152, 8c2f0dc9a), ref-20261219-oi7 (illumos: 158, bded41f98) and that of 2026-12-29 (holt at c0f084717; the Mac's ~/backotter-work/rust195/logs/e2-fix), under the tests' names of 2026-12-29 (3efd227b4). Only freebsd's of 2026-12-29 is whole: 580 failures. On the other four holt's library tests were cut short, so a line that is newer than 2026-12-19 may not have been seen there yet: it then goes by what freebsd said and by the code, which takes the same way on that system. `simulated` has the tests that no system has run; the `gnu-*` groups (2026-12-30) are by reading. The lines of `load::commands::tests` have the names of that module's rewrite (2026-12-30): each new test does a part of what an old line's test did, and none has run on these systems yet, so some may pass there.
+The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 152, 152 and 153 failures, holt at 07e9e26ed), ref-20261218-oi6 (openbsd: 152, 8c2f0dc9a), ref-20261219-oi7 (illumos: 158, bded41f98) and that of 2026-12-29 (holt at c0f084717; the Mac's ~/backotter-work/rust195/logs/e2-fix), under the tests' names of 2026-12-29 (3efd227b4). Only freebsd's of 2026-12-29 is whole: 580 failures. On the other four holt's library tests were cut short, so a line that is newer than 2026-12-19 may not have been seen there yet: it then goes by what freebsd said and by the code, which takes the same way on that system. `simulated` has the tests that no system has run; the `gnu-*` groups (2026-12-30) are by reading. The lines of `load::commands::tests` have the names of that module's rewrite (2026-12-30): each new test does a part of what an old line's test did. None has run on these systems yet: on 2026-12-31 they ran on Linux, in a build that takes itself for FreeBSD, with stand-ins for `stat`, `touch` and `dd` that refuse GNU's options, and without bash; the lines are those that failed so, but for `sh-fd`'s and `gnu-find`'s, which are by reading.
 
 Bringing it up to date, when a run FAILs here or has notes:
 
@@ -489,7 +489,6 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 The test names /run/bko-holt, where bko-holt keeps its files on Linux, in a command it expects or in its tree. Elsewhere that is /var/run/bko-holt (`load::RUN_DIR`). `openkylin_absent_mount_point_steps_run` stops earlier where `touch -d @SECONDS` is refused (`touch`).
 
 - lib-bko_holt load::commands::tests::close::the_boot_stage_puts_the_atimes_back_that_it_moved
-- lib-bko_holt load::commands::tests::datasets::a_keystore_the_backup_leaves_out_gets_the_new_key
 - lib-bko_holt load::commands::tests::keyslots::a_given_passphrase_and_its_key_file_beside_argon2
 - lib-bko_holt load::snapid::tests::what_the_archiver_is_asked
 - lib-bko_holt load::unlisted::tests::mounted_twice_is_restored_once
@@ -645,23 +644,20 @@ The test has error 95 as Linux's (EOPNOTSUPP, "Operation not supported"); there 
 
 ## linux-tools: freebsd netbsd openbsd dragonfly
 
-The test runs a script that load runs on Linux alone, has bash read a command back, or has a stand-in for a Linux tool that needs GNU's: GNU `stat -c` (the initramfs scripts) and bash aren't there.
+The test runs a script that load runs on Linux alone, has bash read a command back, or has a stand-in for a Linux tool that needs GNU's: GNU `stat -c` (the initramfs scripts, and the btrfs that `sh_btrfs` stands in for) and bash aren't there.
 
-- lib-bko_holt load::commands::tests::boot::health_checkers_copy_and_another_vars_file_both_stay
-- lib-bko_holt load::commands::tests::boot::health_checkers_copy_serves_the_file_restored_again
-- lib-bko_holt load::commands::tests::boot::health_checkers_copy_stays_while_var_isnt_mounted
-- lib-bko_holt load::commands::tests::boot::health_checkers_copy_that_isnt_whole_or_no_file_is_never_used
-- lib-bko_holt load::commands::tests::boot::health_checkers_half_a_copy_goes_when_the_id_is_right
-- lib-bko_holt load::commands::tests::boot::health_checkers_state_changed_since_stays_until_the_copy_is_removed
-- lib-bko_holt load::commands::tests::boot::health_checkers_state_missing_with_var_fails_and_keeps_nothing
+- lib-bko_holt load::commands::tests::btrfs::a_file_in_a_snapshot_in_its_place_stays
+- lib-bko_holt load::commands::tests::btrfs::a_nested_subvolume_in_the_wrong_place_is_made_in_the_right_one
+- lib-bko_holt load::commands::tests::btrfs::a_nested_subvolume_isnt_made_through_a_symlink
 - lib-bko_holt load::commands::tests::btrfs::a_subvolume_nested_in_a_shared_snapshot_finds_its_place
+- lib-bko_holt load::commands::tests::btrfs::a_symlink_in_a_snapshot_in_its_place_gets_no_nested_subvolume
+- lib-bko_holt load::commands::tests::btrfs::a_whole_snapshot_in_its_place_keeps_the_subvolume_it_has
 - lib-bko_holt load::commands::tests::cmd::an_odd_target_is_quoted_in_every_script
 - lib-bko_holt load::commands::tests::cmd::odd_names_are_quoted_in_every_script
 - lib-bko_holt load::commands::tests::scripts_crypttab::an_image_remade_for_its_crypttab_gets_back_its_mode_and_owner
-- lib-bko_holt load::commands::tests::scripts_crypttab::an_image_that_was_no_file_keeps_dracuts_mode_and_isnt_chowned
 - lib-bko_holt load::commands::tests::scripts_dracut::a_remade_image_gets_back_its_mode_and_owner
 - lib-bko_holt load::commands::tests::scripts_dracut::an_image_that_wasnt_there_or_whose_dracut_failed_keeps_dracuts_mode
-- lib-bko_holt load::commands::tests::slackware::a_directory_is_told_by_its_inode_and_birth_or_device
+- lib-bko_holt load::commands::tests::slackware::a_directory_is_told_apart_whatever_the_time_zone
 - lib-bko_holt scenarios::slackware::slackware_current_thinkpad
 
 ## gnu-stat: freebsd netbsd openbsd dragonfly
@@ -697,6 +693,15 @@ As `gnu-touch`. On the BSDs these fail before that, for `gnu-stat`'s reason.
 - lib-bko_holt load::gentoo_bls::tests::bootctl_stopped_twice
 - lib-bko_holt scenarios::gentoo_bls::bootctl_keep_etc_stopped_keeps_the_sources_token
 - lib-bko_holt scenarios::gentoo_bls::bootctl_keep_etc_undoes_entry_token
+
+## gnu-find: illumos
+
+Not run there yet: by reading the tests and illumos's find.c. The tests list what a restore made with GNU's `find -printf`, which illumos's find hasn't got. On the BSDs these fail before that, for `linux-tools`' reason.
+
+- lib-bko_holt load::commands::tests::btrfs::a_nested_subvolume_in_the_wrong_place_is_made_in_the_right_one
+- lib-bko_holt load::commands::tests::btrfs::a_nested_subvolume_isnt_made_through_a_symlink
+- lib-bko_holt load::commands::tests::btrfs::a_symlink_in_a_snapshot_in_its_place_gets_no_nested_subvolume
+- lib-bko_holt load::commands::tests::btrfs::a_whole_snapshot_in_its_place_keeps_the_subvolume_it_has
 
 ## gnu-env: freebsd netbsd openbsd dragonfly illumos
 

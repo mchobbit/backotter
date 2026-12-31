@@ -885,6 +885,15 @@ pub(super) fn plan(work: &mut Work<'_>) -> Result<(), Refusal> {
         .map(|o| std::mem::take(&mut o.tree))
         .collect();
     by_hand(work, &mut trees);
+    // Only now: a gap is wider without a snapshot in it that `load` doesn't make.
+    let most = format!("{GAP} IDs in a row");
+    for (o, t) in all.iter().zip(&trees) {
+        let on = work.called(&t.device);
+        let mut other = other_ids(&t.subvolumes).iter();
+        if let Some(why) = other.find_map(|s| by_id(&o.seen, s, &on, &most)) {
+            return Err(why);
+        }
+    }
     commas(work, &trees)?;
     let flows = flow::all(work, &trees);
     trees.iter_mut().zip(flows).for_each(|(t, f)| t.flows = f);
@@ -915,29 +924,28 @@ struct One<'a> {
     new_id: bool,
 }
 
-/// Takes the IDs from those of ALL, in the order of their IDs, that `load` can't give them
-/// again.  Refuses that where something goes by one, and for DEFAULT.
+/// Why S can't be made with another ID than its old one: something goes by that.  MOST is
+/// what `load` passes over.
+fn by_id(seen: &Seen<'_>, s: &Subvolume, on: &str, most: &str) -> Option<Refusal> {
+    let id = s.id?;
+    let all = seen.all().into_iter();
+    let mut all = all.filter(|(by, w)| by != LOG && by != RUNNING && w.id == s.id);
+    let (by, _) = all.next()?;
+    let text = format!(
+        "{by} names {} of the btrfs on {on} by its ID, {id}, and that can't be given to a new \
+         one: bko-holt passes over {most} at most",
+        the(&s.path)
+    );
+    Some(Refusal::new("btrfs", text))
+}
+
+/// Takes the IDs from those of ALL, in the order of their IDs, for which `load` would have
+/// to pass over too many.  Refuses that where something goes by one, and for DEFAULT.
 fn ids(seen: &Seen<'_>, all: &mut [Subvolume], default: u64, on: &str) -> Result<(), Refusal> {
-    let by_id = |s: &Subvolume, most: &str| {
-        s.id?;
-        let all = seen.all().into_iter();
-        let mut all = all.filter(|(by, w)| by != LOG && by != RUNNING && w.id == s.id);
-        let (by, _) = all.next()?;
-        let text = format!(
-            "{by} names {} of the btrfs on {on} by its ID, {}, and that can't be given to a new \
-             one: bko-holt passes over {most} at most",
-            the(&s.path),
-            s.id.unwrap_or_default()
-        );
-        Some(Refusal::new("btrfs", text))
-    };
-    if let Some(why) = other_id(all).and_then(|s| by_id(s, &format!("{GAP} IDs in a row"))) {
-        return Err(why);
-    }
     let first = too_many(all);
     for s in &mut all[first..] {
         let most = format!("{BURNT} IDs in all here");
-        if let Some(why) = by_id(s, &most) {
+        if let Some(why) = by_id(seen, s, on, &most) {
             return Err(why);
         }
         if s.id == Some(default) {
@@ -1064,16 +1072,18 @@ fn say(work: &mut Work<'_>, i: usize, one: &One<'_>) {
     say_empty(work, i, &tree, &one.lines, &moved);
 }
 
-/// The first of ALL that doesn't get its ID from `load`: it numbers them from 256 on,
-/// and makes and deletes one for each ID that it passes over.
-fn other_id(all: &[Subvolume]) -> Option<&Subvolume> {
+/// Those of ALL from the first on that doesn't get its ID from `load`: it numbers them from
+/// 256 on, and makes and deletes one for each ID that it passes over.  Behind a gap that is
+/// too wide for that each one gets another ID.
+fn other_ids(all: &[Subvolume]) -> &[Subvolume] {
     let mut next = FIRST;
-    all.iter().find(|s| {
+    let first = all.iter().position(|s| {
         let Some(id) = s.id else { return false };
         let far = id < next || id - next > GAP;
         next = id.saturating_add(1);
         far
-    })
+    });
+    &all[first.unwrap_or(all.len())..]
 }
 
 /// How many of ALL get their old IDs before `load` had to pass over too many for the next
@@ -2067,11 +2077,9 @@ fn lost(work: &mut Work<'_>) {
         };
         let new = t.subvolumes.iter().filter(|s| s.id.is_none());
         let mut new: Vec<String> = new.map(|s| called(&s.path)).collect();
-        if let Some(first) = other_id(&t.subvolumes) {
-            let from = t.subvolumes.iter().skip_while(|s| *s != first);
-            let from = from.filter(|s| s.id.is_some());
-            new.extend(from.map(|s| called(&s.path)));
-        }
+        let other = other_ids(&t.subvolumes).iter();
+        let other = other.filter(|s| s.id.is_some());
+        new.extend(other.map(|s| called(&s.path)));
         if !new.is_empty() {
             text = format!("{text}, with new IDs for {}", new.join(", "));
         }
@@ -4165,11 +4173,71 @@ pub(super) mod tests {
                 path: n.to_string(),
             };
             let all: Vec<_> = all.iter().map(one).collect();
-            other_id(&all).and_then(|s| s.id)
+            other_ids(&all).first().and_then(|s| s.id)
         };
         assert_eq!(of(&[256, 257, 256 + 2 + GAP]), None);
         assert_eq!(of(&[256, 257, 256 + 3 + GAP]), Some(259 + GAP));
         assert_eq!(of(&[255]), Some(255));
+    }
+
+    /// Behind a gap that is too wide each one gets another ID, not only the first.
+    #[test]
+    fn each_id_behind_a_wide_gap_is_said_or_refused() {
+        const A: &str = "subvolid=9000,subvol=/@a";
+        const B: &str = "subvolid=9001,subvol=/@b";
+        // After a gap that `load` does pass over.
+        const C: &str = "subvolid=9005,subvol=/@c";
+        let with = |home, a, b, c| {
+            on_btrfs(&[
+                ROOTFS,
+                ("/home", home, HOME.2),
+                ("/srv", a, A),
+                ("/opt", b, B),
+                ("/var/c", c, C),
+            ])
+        };
+        let [a, b, c] = ["subvol=@a", "subvol=@b", "subvol=@c"];
+        // One before the gap keeps its ID.
+        for home in ["subvol=@home", "subvolid=257"] {
+            let v = made(&with(home, a, b, c), &[]);
+            let what = told(&v, "btrfs_lost", "what");
+            assert!(what.contains("with new IDs for @a, @b, @c"), "{what}");
+        }
+        for (a, b, c, (path, id)) in [
+            ("subvolid=9000", b, c, ("@a", 9000)),
+            (a, "subvolid=9001", c, ("@b", 9001)),
+            (a, B, c, ("@b", 9001)),
+            (a, b, "subvolid=9005", ("@c", 9005)),
+        ] {
+            let text = format!(
+                "{FSTAB} names the subvolume {path} of the btrfs on vda3 by its ID, {id}, and that"
+            );
+            refused(&with("subvol=@home", a, b, c), &[], "btrfs", &text);
+        }
+        // A loader's file goes by one.
+        let mut f = on_btrfs(&[("/", b, B), ("/srv", a, A)]);
+        flags(&mut f, "rootflags=subvol=@b");
+        let what = told(&made(&f, &[]), "btrfs_lost", "what").to_string();
+        assert!(what.contains("with new IDs for @a, @b"), "{what}");
+        flags(&mut f, "rootflags=subvolid=9001");
+        let text = "names the subvolume @b of the btrfs on vda3 by its ID, 9001, and that";
+        refused(&f, &[], "btrfs", text);
+    }
+
+    /// A gap can be too wide only once a snapshot in it is left out, which `load` doesn't make.
+    #[test]
+    fn a_gap_counts_without_a_snapshot_that_is_not_made() {
+        let with = |a| {
+            let slot = "subvolid=4000,subvol=/@rootfs/.snapshots/1/snapshot";
+            let a = ("/srv", a, "subvolid=8000,subvol=/@a");
+            on_btrfs(&[ROOTFS, ("/mnt/one", "", slot), a])
+        };
+        let v = made(&with("subvol=@a"), &[]);
+        assert_eq!(tree(&v).0, ids(&[(256, "@rootfs"), (8000, "@a")]));
+        let what = told(&v, "btrfs_lost", "what");
+        assert!(what.contains("with new IDs for @a"), "{what}");
+        let text = "names the subvolume @a of the btrfs on vda3 by its ID, 8000, and that";
+        refused(&with("subvolid=8000"), &[], "btrfs", text);
     }
 
     #[test]

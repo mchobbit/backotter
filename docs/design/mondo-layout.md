@@ -884,8 +884,10 @@ stays as it is.
 `load` numbers subvolumes from 256 on, and makes and deletes one for each ID that it
 passes over, 4096 in a row at most.  Not more than 65,536 in all are asked of it here: from
 the first one that would need more, the layout has no IDs.  One that can't get its ID gets
-another, and `btrfs_lost` names it.  If fstab or a loader's file goes by that ID, or it has
-to be the default subvolume, it is refused, `btrfs`.
+another, and so does each one after a gap of more than 4096, counted without the snapshots
+that `load` doesn't make; `btrfs_lost` names them all.  If fstab or a loader's file goes by
+the ID of any of them, it is refused, `btrfs`; and so it is if one for which the layout has no
+ID has to be the default subvolume.
 
 **The default subvolume** is what a mount without `subvol=` shows.  Mondo doesn't record it
 at all, so it is always an open point, [`btrfs_default`], with the ID that is set:

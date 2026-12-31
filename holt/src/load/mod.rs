@@ -1265,17 +1265,17 @@ fn main_inner(args: &[String]) -> (u8, String) {
         Some(d) => Sys::new(d, Box::new(FakeRunner::default()), crate::sys::euid() == 0),
         None => Sys::host(),
     };
-    if opts.json {
-        // No core dumps (cryptsetup and the archiver hold keys), and for a
-        // writing run, the stop signals' handler and the panic hook
-        // (exec::arm).
+    let writes = !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]);
+    if opts.json || writes {
+        // cryptsetup and the archiver hold keys.
         crate::sys::no_core_dumps();
-        if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
-            exec::arm();
-        }
-    } else if !matches!(opts.stages().as_slice(), [Stage::Plan | Stage::Status]) {
-        // A writing run in text mode: a SIGTERM or SIGHUP to bko-holt alone
-        // ends the command it runs and its ssh masters before bko-holt.
+    }
+    if writes && opts.json {
+        // The stop signals' handler and the panic hook.
+        exec::arm();
+    } else if writes {
+        // Text mode: a SIGTERM or SIGHUP to bko-holt alone ends the command
+        // it runs and its ssh masters before bko-holt.
         crate::sys::catch_term_signals();
     }
     let (code, out, err) = run(&opts, &text, &sys);

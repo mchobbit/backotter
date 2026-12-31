@@ -72,6 +72,54 @@ fn key_step_env(c: &Cmd, cmd: &mut Command) {
     }
 }
 
+/// How the names begin of the variables that tell the archivers where the
+/// repository is and give them its secrets.  Known by its beginning, since
+/// several have no end of names (`RUSTIC_REPO_OPT_*`, `RCLONE_CONFIG_*`).
+const REPO_VARS: [&str; 20] = [
+    // The archivers' own (rustic src/commands.rs and src/config; restic
+    // internal/global).
+    "RUSTIC_",
+    "RESTIC_",
+    "OPENDAL_",
+    "OPENDALHOT_",
+    "OPENDALCOLD_",
+    // rclone, which both start.
+    "RCLONE_",
+    // The storage services', which restic (internal/backend) or rustic's
+    // OpenDAL (its reqsign crates) reads: S3, Backblaze, Azure, Google,
+    // Swift (the last two), Alibaba, Huawei, Tencent.
+    "AWS_",
+    "MINIO_",
+    "B2_",
+    "AZURE_",
+    "AZBLOB_",
+    "GOOGLE_",
+    "ST_",
+    "OS_",
+    "ALIBABA_CLOUD_",
+    "OSS_",
+    "HUAWEI_CLOUD_",
+    "TENCENTCLOUD_",
+    "TKE_",
+    "QCLOUD_",
+];
+
+/// CMD, which runs the step C, without the repository's variables that
+/// bko-holt itself was given (`REPO_VARS`), unless C runs the archiver: the
+/// boot stage's programs are the restored system's own, and none needs them.
+/// Before C's own variables are set, which it keeps.
+fn no_repo_vars(c: &Cmd, cmd: &mut Command) {
+    if c.archiver {
+        return;
+    }
+    for (name, _) in std::env::vars_os() {
+        let bytes = name.as_encoded_bytes();
+        if REPO_VARS.iter().any(|v| bytes.starts_with(v.as_bytes())) {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
 /// Runs one step for real.  A command's output goes to the log (and, for
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
@@ -112,6 +160,7 @@ fn run_cmd_on(
     // (crate::sftp::Masters).
     let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(&c.argv[0]);
+    no_repo_vars(c, &mut cmd);
     masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
@@ -982,6 +1031,7 @@ fn run_cmd_json_out(
     // (crate::sftp::Masters): dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(prog);
+    no_repo_vars(c, &mut cmd);
     masters.set(&mut cmd);
     cmd.args(&c.argv[1..])
         .env("LC_ALL", "C")
@@ -5050,6 +5100,71 @@ mod tests {
         let log = std::fs::read_to_string(short.join("log")).unwrap();
         assert!(log.contains("STOPPED: SIGTERM"), "{log}");
         let _ = std::fs::remove_dir_all(&short);
+    }
+
+    /// Set in `repo_vars_child`'s process: the file its steps write to.
+    const REPO_VARS_CHILD: &str = "BKO_HOLT_TEST_REPO_VARS_CHILD";
+
+    /// In a process of its own (`only_the_archivers_steps_get_the_repositorys_variables`'s),
+    /// which has the variables: what a step sees of them, one that runs the
+    /// archiver and one that doesn't, in text mode and under --json.
+    #[test]
+    fn repo_vars_child() {
+        let Some(to) = std::env::var_os(REPO_VARS_CHILD) else {
+            return;
+        };
+        let t = Tree::new("load-exec-repo-vars");
+        let script = "env | sed -n 's/=bko-test$//p' | sort | tr '\\n' ' ' > \"$0\"";
+        let mut plain = Cmd::new(&["sh", "-c", script, to.to_str().unwrap()]);
+        // A step's own variable stays, whatever its name.
+        plain.env.push(("RUSTIC_OWN".into(), "bko-test".into()));
+        for c in [plain.clone(), plain.archiver()] {
+            let seen = || std::fs::read_to_string(&to).unwrap();
+            assert_eq!(run_cmd(&c, &mut None, &Sys::host()), Ok(Vec::new()));
+            println!("SEEN {} text: {}", c.archiver, seen());
+            assert_eq!(stream(&t, &c, &|_| false).0, Ok(Vec::new()));
+            println!("SEEN {} json: {}", c.archiver, seen());
+        }
+    }
+
+    /// `repo_vars_child`, run in a new process of this test binary: a step
+    /// that doesn't run the archiver (every one of the boot stage's) gets
+    /// none of the repository's variables, the archiver's gets them all.
+    #[test]
+    fn only_the_archivers_steps_get_the_repositorys_variables() {
+        let t = Tree::new("load-exec-repo-vars-out");
+        // Not the repository's, though alike.
+        let others = ["AWSOME", "MY_AWS_KEY", "aws_key"];
+        let given = REPO_VARS.map(|v| format!("{v}X"));
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "load::exec::tests::repo_vars_child",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(REPO_VARS_CHILD, t.p("/seen"))
+            .env("LC_ALL", "C")
+            .envs(others.iter().map(|v| (*v, "bko-test")))
+            .envs(given.iter().map(|v| (v.as_str(), "bko-test")))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        let mut few: Vec<&str> = others.to_vec();
+        few.push("RUSTIC_OWN");
+        let mut all = few.clone();
+        all.extend(given.iter().map(String::as_str));
+        for (archiver, want) in [(false, &mut few), (true, &mut all)] {
+            want.sort_unstable();
+            for mode in ["text", "json"] {
+                let seen = text.split(&format!("SEEN {archiver} {mode}: ")).nth(1);
+                let seen: Vec<&str> = seen.unwrap().lines().next().unwrap().split(' ').collect();
+                assert_eq!(seen[..seen.len() - 1], want[..], "{archiver} {mode}");
+            }
+        }
     }
 
     /// The crypttab lines dracut's step names as lost reach the terminal

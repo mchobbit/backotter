@@ -2131,8 +2131,10 @@ in the environment, in a document or in an event.  Only their paths do.
    dry-running), never its own, so a `RUSTIC_PASSWORD` set somewhere can't
    reach the archiver.  Through `systemd-run` that means `--setenv` for
    each (a unit doesn't inherit the caller's environment).  bko-holt
-   itself doesn't scrub the environment (an administrator may rely on it
-   in text mode).
+   itself leaves its environment as it is (an administrator may rely on it
+   in text mode), but only the steps that run the archiver get the
+   repository's variables of it (`RUSTIC_*`, `RESTIC_*`, `AWS_*`...:
+   exec.rs `REPO_VARS`); the boot stage's programs get none.
 9. **The repository URL:** a `--repo` with a password in it
    (`rest:https://user:pass@…`, `sftp://user:pass@…`) is refused under
    `--json`, `repo_has_password`: the password goes in the password file.

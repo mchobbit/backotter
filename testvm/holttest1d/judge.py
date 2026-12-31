@@ -5713,6 +5713,57 @@ def zfs_left_out(src, dst):
     return notes
 
 
+# t2-only: btrfs-left-out
+# The dump's warning that names the btrfs subvolumes with files that no mount
+# showed (holt/src/covered.rs, subvolume_warnings).  One that names only the
+# first five (" and N more") isn't matched: it says too little.
+BTRFS_LEFT_OUT = re.compile(
+    r"btrfs (\S+): its subvolumes? (.+) (?:was|were) mounted nowhere: no backup of files has what is in (?:it|them), "
+    r"and a restore makes (?:it|them) empty; .*", re.S)
+
+
+def btrfs_left_out(src, dst, reforms):
+    """A btrfs subvolume the source's dump itself names as not in the backup
+    (it has files, and no mount shows it) comes back with none, so the
+    restored dump has no such warning.  openSUSE's @: its installer leaves
+    etc/snapper/configs/root there, below the snapshot that / is.  The
+    warning is taken out of SRC, and a note given, if each subvolume it names
+    is in both dumps, mounted nowhere, with files in SRC (has_files) and none
+    in DST; or if --reformat made the filesystem one without subvolumes.
+    Any other warning that is missing still counts."""
+    def subvolumes(d, uuid):
+        for fs in (d.get("storage") or {}).get("btrfs") or []:
+            if fs.get("uuid") == uuid:
+                return {str(x.get("path")).removeprefix("<FS_TREE>/"): x for x in fs.get("subvolumes") or []}
+        return None
+
+    def files(x):
+        return (x.get("space") or {}).get("has_files") if x and x.get("properties", 0) is None else None
+
+    notes = []
+    for w in list(src.get("warnings") or []):
+        m = BTRFS_LEFT_OUT.fullmatch(w) if isinstance(w, str) else None
+        if not m or w in (dst.get("warnings") or []):
+            continue
+        uuid, names = m[1], m[2].split(", ")
+        old, new = subvolumes(src, uuid) or {}, subvolumes(dst, uuid)
+        if not all(files(old.get(n)) is True for n in names):
+            continue
+        if new is None:
+            made = {c.get("type") for c in (d.get("content") for d in _dicts(dst.get("storage") or {})) if isinstance(c, dict) and c.get("uuid") == uuid}
+            if len(made) != 1 or not made <= {to for _, to in reforms if to != "btrfs"}:
+                continue
+            why = f"its filesystem being {made.pop()} now (--reformat)"
+        elif all(files(new.get(n)) is False for n in names):
+            why = "every subvolume it names having no files now"
+        else:
+            continue
+        src["warnings"] = [x for x in src["warnings"] if x != w]
+        notes.append(f"a warning the restored dump has no more, {why}: {w}")
+    return notes
+
+
+# t2-only-end
 def cmdline_newline(src, dst):
     """bko-holt before 6b752c0d kept /proc/cmdline's trailing newline: on
     boot.cmdline.words's last word, the storage value picked from it
@@ -6317,6 +6368,10 @@ def main():
     illumos_clones(src, dst)
     for x in zfs_left_out(src, dst):
         print(x)
+# t2-only: btrfs-left-out
+    for x in btrfs_left_out(src, dst, reforms):
+        print(x)
+# t2-only-end
     nl = cmdline_newline(src, dst)
     if nl:
         print(nl)

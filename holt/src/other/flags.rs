@@ -70,7 +70,9 @@ pub(crate) use salt;
 ///
 /// Small ones: `is` (there is something, a link to nothing too), `octal` (a file's flags),
 /// `same OCTAL FILE` (gives it those), `bare FILE` (takes off those that are in the way),
-/// `was KEY` (the flags that the note has for it), `flush FILE...` (waits until they and
+/// `rest KEY FILE` (what follows KEY and a space in the first such line; KEY is no pattern, and
+/// a last line that was cut off doesn't count), `was KEY` (the flags that the note has for it;
+/// it fails, and says so, where that can't be flags), `flush FILE...` (waits until they and
 /// the folder are on the disk: on UFS `sync` only starts that), `wr I FILE` (writes backup
 /// I there without emptying the file first, so that a cut leaves the old or the new one).
 ///
@@ -88,7 +90,8 @@ pub(crate) const GELI_WRITE: &str = concat!(
     r#" octal() { stat -L -f %Of "$1" 2>/dev/null; };"#,
     r#" same() { [ $(((0$1 ^ 0$(octal "$2")) & ~0x800)) = 0 ] || chflags "$1" "$2" || echo "warning: $(seen "$2") couldn't be given its flags from the source. On the restored system, run: chflags $1 $(seen "$2")" >&2; };"#,
     r#" bare() { ! has "$1" $stops || chflags $off "$1" 2>/dev/null || unheld "$1" true; };"#,
-    r#" was() { sed -n "/^$1 /{s///p;q;}" "$h" 2>/dev/null; };"#,
+    r#" rest() { [ ! -f "$2" ] || while IFS= read -r l; do case $l in "$1 "*) printf %s "${l#"$1 "}"; break ;; esac; done < "$2"; };"#,
+    r#" was() { x=$(rest "$1" "$h"); case $x in *[!0-7]*|?????????*) echo "warning: $(seen "$h") is damaged, so the flags of $(seen "$b"), or of a GELI metadata backup in it, may not be the source's" >&2; return 1 ;; esac; printf %s "$x"; };"#,
     r#" flush() { fsync "${@}" "$b" || sync; };"#,
     r#" wr() { ! is "$2" || bare "$2"; dd if="$d/$1" of="$2" conv=notrunc status=none && truncate -s "$(stat -f %z "$d/$1")" "$2" && flush "$2"; };"#,
     r#" inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; };"#,
@@ -107,13 +110,13 @@ pub(crate) const GELI_WRITE: &str = concat!(
     // names wrote this one.  (`to`: its link by the new name leads there, so that isn't its
     // own.)  A second name in the other folder (`twin`) tells nothing: the contents come first,
     // and the file goes to the provider that they are of.
-    r#" hold() { s=$3; new=$4; shift 4; echo "$s $new" >> "$d"/who; for n; do [ "$n" != . ] || break; printf '%s\n' "$s/$n" >> "$d"/names; f="$b/$n.eli"; ours "$f" || continue; x=$(salt "$f"); if [ -z "$x" ]; then [ "$n" = "$new" ] || continue; else case $x/$salts in "$s"/*) continue ;; *" $x "*) ;; *) continue ;; esac; [ -L "$f" ] || { ! own && via; } || continue; fi; keep="$keep$n/"; done; };"#,
+    r#" hold() { s=$3; new=$4; shift 4; printf '%s\n' "$s $new" >> "$d"/who; for n; do [ "$n" != . ] || break; printf '%s\n' "$s/$n" >> "$d"/names; f="$b/$n.eli"; ours "$f" || continue; x=$(salt "$f"); if [ -z "$x" ]; then [ "$n" = "$new" ] || continue; else case $x/$salts in "$s"/*) continue ;; *" $x "*) ;; *) continue ;; esac; [ -L "$f" ] || { ! own && via; } || continue; fi; keep="$keep$n/"; done; };"#,
     r#" own() { for q in "$b"/*.eli "$b/.bko-$s.eli"; do [ -L "$q" ] || [ "$(salt "$q")" != "$s" ] || to "$t/var/backups" || to "$t/boot" || return 0; done; return 1; };"#,
     r#" to() { [ -L "$1/$new.eli" ] && [ "$1/$new.eli" -ef "$q" ]; };"#,
     r#" via() { for q in "$t"/var/backups/*.eli "$t"/boot/*.eli "$b"/*.eli; do [ "$q" -ef "$f" ] || continue; [ ! -L "$q" ] || return 0; m=${q##*/}; case $q/$olds in "$f"/*) ;; "$b"/*"/${m%.eli}/"*) return 0 ;; "$b"/*) ;; *) [ "${q%/*}" -ef "$b" ] || twin="$twin$n/" ;; esac; done; return 1; };"#,
     // `y` is the file that stays, `$d/mine` has those that go, and `w` is the flags.
-    r#" held() { g=$n; led=; a=$(sed -n "s/^$x //p" "$d"/who); };"#,
-    r#" look() { i=$1; dev=$2; s=$3; new=$4; shift 4; y=; e=; late=; to=; c=$(was "!$s"); a=; g=; led=; w=$(was "$s"); had=$w; : > "$d"/mine; for n; do [ "$n" != . ] || { late=1; continue; };"#,
+    r#" held() { g=$n; led=; a=$(rest "$x" "$d"/who); };"#,
+    r#" look() { i=$1; dev=$2; s=$3; new=$4; shift 4; y=; e=; late=; to=; c=$(was "!$s"); a=; g=; led=; w=$(was "$s") && had=$w || had=1; : > "$d"/mine; for n; do [ "$n" != . ] || { late=1; continue; };"#,
     // A link by a new name that the source can't have had isn't its backup.
     // `led`: its name that is a link to a backup which has another name by now (`gone`).
     r#" f="$b/$n.eli"; if [ -z "$late" ] && x=$(gone "$f"); then had=1; g=$n; a=; led=$x; [ "$n" = "$new" ] || printf '%s\n' "$n" >> "$d"/mine; continue; fi; ours "$f" || continue; [ -z "$late" ] || [ ! -L "$f" ] || continue; x=$(salt "$f"); u=;"#,
@@ -135,7 +138,7 @@ pub(crate) const GELI_WRITE: &str = concat!(
     r#" y=${y:-$e}; [ -n "$had" ] || return 0; [ -n "$y" ] || [ -z "$g" ] || c=1; [ "$y" = "$n" ] || inside "$b/$new.eli" || gone "$b/$new.eli" > /dev/null || { stay "$dev"; return 0; }; [ -n "$s" ] || geli dump "$dev" || exit 1; geli backup "$dev" "$d/$i" || exit 1;"#,
     r#" case $c$y in 1|1.bko-*) printf '%s\n' "$new/$a/$g/$led" >> "$d"/fresh; echo "!$s 1" >> "$d"/had ;; esac;"#,
     // `r`: more than a write in place.  (A link by the new name goes with the old ones.)
-    r#" w=${w:-$(octal "$b/$y.eli")}; [ "$y" = "$new" ] && [ ! -s "$d"/mine ] && [ $((0$w & $stops)) = 0 ] || r=1; [ "$y" = "$new" ] || [ ! -L "$b/$new.eli" ] || echo "$new" >> "$d"/mine; cat "$d"/mine >> "$d"/old; printf '%s\n' "$s ${w:-0}" "-$new" >> "$d"/had; printf '%s\n' "$i/${w:-0}/$new/$y/$b/$n.eli" >> "$d"/todo; };"#,
+    r#" w=${w:-$(octal "$b/$y.eli")}; [ "$y" = "$new" ] && [ ! -s "$d"/mine ] && [ $((0$w & $stops)) = 0 ] || r=1; [ "$y" = "$new" ] || [ ! -L "$b/$new.eli" ] || printf '%s\n' "$new" >> "$d"/mine; cat "$d"/mine >> "$d"/old; printf '%s\n' "$s ${w:-0}" "-$new" >> "$d"/had; printf '%s\n' "$i/${w:-0}/$new/$y/$b/$n.eli" >> "$d"/todo; };"#,
     // Which file is new: said after each `look`, as only then it is known whether the one that
     // had the name goes to `a`, or only loses the name (`a` has another file here).
     r#" say() { while IFS=/ read -r m a o x; do w="Its mode, owner, flags and ACL"; if [ -n "$x" ]; then w="$(seen "$b/$o.eli") was a link to a backup that is $(seen "$x") now. The new file's mode, owner, flags and ACL"; elif [ -n "$a" ]; then x="its old"; [ "$o" != "$m" ] || x=this; x="The file that had $x name held another provider's new metadata"; w="$x. The new file's mode, owner, flags and ACL"; while IFS=/ read -r _ _ n y _; do [ "$n" != "$a" ] || [ ! "$b/$y.eli" -ef "$b/$o.eli" ] || w="$x, and is $(seen "$b/$a.eli") now, so the mode, owner, flags and ACL of these two"; done < "$d"/todo; fi; fresh "$m" "$w"; done < "$d"/fresh; };"#,
@@ -150,7 +153,7 @@ pub(crate) const GELI_WRITE: &str = concat!(
     // Its second name in the other folder, or NAME: `unheld` puts the flags of a path back that
     // is still there, and a provider's file would lose them there.
     r#" other() ( for q in "$t"/var/backups "$t"/boot; do [ "$q" -ef "$b" ] || for f in "$q"/*.eli; do [ -L "$f" ] || [ ! "$f" -ef "$1" ] || { printf %s "$f"; exit; }; done; done; printf %s "$1" );"#,
-    r#" del() ( x=$(salt "$1"); o=; q=$(other "$1"); case $salts$1 in *" $x "*|*/.bko-*) ;; *) if [ -L "$1" ]; then o="was a link to $(seen "$(realpath "$1")"), and the new one is a file of its own"; elif [ "$(stat -f %l "$1")" -gt 1 ]; then o="has another name too (inode $(stat -f %i "$1"), flags $(octal "$1")), which stays"; [ "$q" != "$1" ] || o="$o without those flags"; fi ;; esac; [ -z "$o" ] || echo "warning: $(seen "$1"), an old provider's GELI metadata backup, $o. Unless load writes that file again too, never give it to geli restore: the new provider would be lost" >&2; if [ -L "$1" ]; then rmold "$1"; else unheld "$q" rmold "$1"; fi; ! is "$1" || left "$1" >&2 );"#,
+    r#" del() ( x=$(salt "$1"); o=; q=$(other "$1"); case $1/$salts in "$b"/.bko-*|"$1"/*" $x "*) ;; *) if [ -L "$1" ]; then o="was a link to $(seen "$(realpath "$1")"), and the new one is a file of its own"; elif [ "$(stat -f %l "$1")" -gt 1 ]; then o="has another name too (inode $(stat -f %i "$1"), flags $(octal "$1")), which stays"; [ "$q" != "$1" ] || o="$o without those flags"; fi ;; esac; [ -z "$o" ] || echo "warning: $(seen "$1"), an old provider's GELI metadata backup, $o. Unless load writes that file again too, never give it to geli restore: the new provider would be lost" >&2; if [ -L "$1" ]; then rmold "$1"; else unheld "$q" rmold "$1"; fi; ! is "$1" || left "$1" >&2 );"#,
     r#" left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); x="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { x="chflags $off $n && $x"; w=1; }; [ $((0$k & 0x60006)) = 0 ] || { x="chflags $off $(seen "$b") && $x; chflags $k $(seen "$b")"; w=1; }; [ -z "$w" ] || x="$x (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $x"; };"#,
 );
 
@@ -283,6 +286,50 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
     /// Each signal that a terminal or load can send, to the step's shell and to the one
     /// that runs the command.
     pub(crate) const SIGNALS: &str = "for s in HUP INT QUIT TERM; do kill -$s $PPID; done";
+
+    /// Whole restores, 2026-12-31: `was .SALT` found the line `!SALT 1`, as `.` was any
+    /// character: /boot got the flags 1 in place of schg, and nothing said so.
+    #[test]
+    fn the_notes_keys_are_plain_text() {
+        let r = Rig::new("geli-note");
+        let h = r.root.join(".bko-had");
+        let (b, h) = (r.root.display().to_string(), h.display().to_string());
+        let was = |note: &str, key: &str| {
+            std::fs::write(&h, note).unwrap();
+            let (ok, said) = r.run(&format!("t=/none; b=$1; h=$2; {GELI_WRITE} x=$(was \"$3\"); echo \"$? $x\" >&2"), &[&b, &h, key], &[]);
+            assert!(ok, "{said}");
+            said
+        };
+        for (note, key, want) in [
+            // The case itself, and the other two kinds of line.
+            ("!S 1\nS 2\n-n\n.S 400000\n", ".S", "400000"),
+            ("!S 1\nS 2\n-n\n.S 400000\n", "!S", "1"),
+            (".S 400000\n-S 7\n!S 1\nS 2\n", "S", "2"),
+            // One key is the start or the end of another; the first of two lines counts.
+            ("SS 1\nS1 3\nxS 4\nS 2\nS 5\n", "S", "2"),
+            // What a pattern would take for something else.
+            ("ab 1\na.b 2\n", "a.b", "2"),
+            ("a 1\n* 2\n", "*", "2"),
+            ("a 1\n[a] 2\n", "[a]", "2"),
+            ("a 1\n? 2\n", "?", "2"),
+            ("a/b 2\n", "a/b", "2"),
+            ("ab 1\na\\b 2\n", "a\\b", "2"),
+            ("a 1\n-a b 2\n", "-a b", "2"),
+            ("a 1\n", ".*", ""),
+            // None, no note's line, and a line that a power cut left without its end.
+            ("", "S", ""),
+            ("-S\n", "-S", ""),
+            ("S 2\n.S 4000", ".S", ""),
+        ] {
+            assert_eq!(was(note, key), format!("0 {want}\n"), "{note:?} {key}");
+        }
+        // What can't be flags isn't used.
+        for bad in ["8", "4x0", "schg", "-1", "0x20000", "400000 1", "400000400000", "$(touch x)", " 2"] {
+            let said = was(&format!(".S {bad}\n"), ".S");
+            assert!(said.starts_with("warning: ") && said.contains(".bko-had is damaged, so the flags of ") && said.ends_with(" may not be the source's\n1 \n"), "{bad}: {said}");
+        }
+        assert_eq!(was(".S 37777777\n", ".S"), "0 37777777\n");
+    }
 
     /// A UFS whose top folder has schg (tester U, 2026-12-29), or whose .snap has it:
     /// `rmdir` failed there, and load stopped after the erase.

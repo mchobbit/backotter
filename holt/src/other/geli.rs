@@ -1457,12 +1457,12 @@ fn quoted(bs: &[Backup], n: &str) -> String {
 
 /// After both folders' `backup_script`: whether each backup there that has a new provider's
 /// name is that one's.  It isn't where one is a link to another, in the other folder too.
-/// One that leads out of the target was said before.  Its arguments are TARGET, then
+/// One that leads out of the target was said before (also where nothing is there).  Its arguments are TARGET, then
 /// "DEVICE NAME" for each name (`backup_check`).
 const BACKUP_CHECK: &str = concat!(
     crate::other::flags::seen!(),
     crate::other::flags::salt!(),
-    r#" is() { for n; do dev=${n%% *}; f="$b/${n#* }.eli"; [ -e "$f" ] || [ -L "$f" ] || continue; x=$(realpath "$f" 2>/dev/null) && case $x in "$t"/*) ;; *) continue ;; esac; [ "$(salt "$f")" = "$(salt "$dev")" ] || echo "warning: $(seen "$f") isn't a backup of the GELI metadata that $dev has now, though its name says so. Never give it to geli restore: the provider would be lost. On the restored system, delete it (if ls -ldo shows schg, uchg, sappnd or uappnd on its folder, first run chflags 0 on that, and set the flags again afterwards), then write it again: geli backup PROVIDER $(seen "$f")" >&2; done; };"#,
+    r#" is() { for n; do dev=${n%% *}; f="$b/${n#* }.eli"; [ -e "$f" ] || [ -L "$f" ] || continue; x=$(realpath "$f" 2>/dev/null) || x=$(readlink "$f"); case $x in "$t"/*) ;; /*) continue ;; esac; [ "$(salt "$f")" = "$(salt "$dev")" ] || echo "warning: $(seen "$f") isn't a backup of the GELI metadata that $dev has now, though its name says so. Never give it to geli restore: the provider would be lost. On the restored system, delete it (if ls -ldo shows schg, uchg, sappnd or uappnd on its folder, first run chflags 0 on that, and set the flags again afterwards), then write it again: geli backup PROVIDER $(seen "$f")" >&2; done; };"#,
     r#" t=$(cd -P "$1" && pwd -P) || exit 1; shift; for b in /var/backups /boot; do b=$(cd -P "$t$b" 2>/dev/null && pwd -P) || continue; case $b/ in "$t"/*) is "${@}" ;; esac; done; exit 0"#
 );
 
@@ -5008,7 +5008,14 @@ pub(crate) mod tests {
             format!("t={}; b={}; {}", r.root.display(), d.display(), backup_script(&bs, &meta))
         };
         let (modes, flags) = ([0o640, 0o604], ["400000", "4"]);
+        // The folder's flags: they came back as those of another line of the note, where the first
+        // provider got a new file (whole restores, 2026-12-31).
+        let dir = if has.len() == 1 || cands[0] == "a0" { "400000" } else { "0" };
+        let open = || {
+            let _ = r.run("chmod u+w \"$1\"", &[d.to_str().unwrap()], &[]);
+        };
         let restore = || {
+            open();
             for &i in has {
                 let f = d.join(format!("{}.eli", cands[i]));
                 let _ = std::fs::remove_file(&f);
@@ -5016,8 +5023,10 @@ pub(crate) mod tests {
                 std::fs::set_permissions(&f, std::fs::Permissions::from_mode(modes[i])).unwrap();
                 r.flag(&f, flags[i]);
             }
+            r.flag(&d, dir);
         };
         let new = || {
+            open();
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir(&d).unwrap();
             restore();
@@ -5029,8 +5038,12 @@ pub(crate) mod tests {
                 assert!(there.iter().any(|(t, _)| *t == format!("old {i}\n") || *t == format!("/dev/s{i}\n")), "{cands:?} {m1:?} {m2:?} {has:?}, {what}: none of {i}: {there:?}");
             }
         };
-        let good = |what: &str, (end, said): (Option<i32>, String)| {
+        let good = |what: &str| {
+            // (Lost only where the cut came before the note was there, or after it went.)
+            let lost = r.flags(&d) == "0" && !read(".bko-had").lines().any(|l| l.starts_with('.') && l.ends_with(&format!(" {dir}")));
+            let (end, said) = go(&script(m2), NEVER, "");
             all(what);
+            assert_eq!(r.flags(&d), if lost { "0" } else { dir }, "{cands:?} {m1:?} {m2:?} {has:?}, {what}: the folder's flags");
             // (One that had none can get one: a new file, which is said if its name stays.)
             let none = [0, 1].iter().find(|i| !has.contains(i)).map(|&i| format!("warning: /b/{}.eli is a new file (mode 600). ", m2[i]));
             let fine = said.lines().all(|l| none.as_ref().is_some_and(|n| l.starts_with(n)));
@@ -5055,7 +5068,7 @@ pub(crate) mod tests {
                 if again {
                     restore();
                 }
-                good(&what, go(&script(m2), NEVER, ""));
+                good(&what);
             }
         }
         for n in [28, 36, 44, 50, 55, 60, 66].into_iter().step_by(step) {
@@ -5064,8 +5077,9 @@ pub(crate) mod tests {
             go(&script(m2), n, "before");
             let what = format!("second run cut at {n}");
             all(&what);
-            good(&what, go(&script(m2), NEVER, ""));
+            good(&what);
         }
+        open();
     }
 
     fn cuts(Case(name, bs, have, want, warns): &Case, (dir, back): (&str, bool), whole: bool) {
@@ -5312,7 +5326,10 @@ pub(crate) mod tests {
         let run = killing(&r);
         let (t, meta) = (r.root.join("t"), r.root.join("meta").display().to_string());
         // /boot as a folder or as a link to a boot pool's, and /var/backups as one or a link.
+        // Both folders have the flags DIR.
+        let dir = if how.is_none_or(|((pool, _), _, m, _)| (m[0] == "a1") != pool) { "400000" } else { "0" };
         let fresh = |pool: bool, vlink: bool, files: &[(&str, &str)]| {
+            let _ = r.run("chmod -R u+w \"$1\"", &[t.to_str().unwrap()], &[]);
             let _ = std::fs::remove_dir_all(&t);
             let _ = std::fs::remove_dir_all(&meta);
             std::fs::create_dir_all(t.join("var")).unwrap();
@@ -5329,7 +5346,17 @@ pub(crate) mod tests {
                     None => std::fs::write(f, what).unwrap(),
                 }
             }
+            for d in ["var/backups", "boot"] {
+                r.flag(&t.join(d), dir);
+            }
         };
+        // Each folder's flags; they are lost only where a cut came before the note was there, or
+        // after it went.
+        let folders = || ["var/backups", "boot"].map(|d| r.flags(&t.join(d)));
+        let kept = || ["var/backups", "boot"].map(|d| {
+            let note = std::fs::read_to_string(t.join(d).join(".bko-had")).unwrap_or_default();
+            if note.lines().any(|l| l.starts_with('.') && l.ends_with(&format!(" {dir}"))) { dir.to_string() } else { r.flags(&t.join(d)) }
+        });
         let step = |bs: &[Backup], way: &[&str], n: usize, when: &str| run(&(backup_dir(t.to_str().unwrap(), way) + &backup_script(bs, &meta)), n, when);
         const WAYS: [&[&str]; 2] = [&["/var", "/var/backups"], &["/boot"]];
         let go = |bs: &[Backup]| {
@@ -5377,6 +5404,7 @@ pub(crate) mod tests {
             fresh(pool, vlink, files);
             let said = go(&bs);
             right(&bs, &what);
+            assert_eq!(folders(), [dir; 2], "{what}: the folders' flags");
             assert!(!said.contains("it is left as it is") && !said.contains("couldn't be written"), "{what}: {said}");
             if name == "own" && m == ["c0", "c1"] {
                 let new = |i: usize| led(&format!("{b}/c{i}.eli"), &format!("{b}/a{i}.eli"), &format!("{v}/c{i}.eli"));
@@ -5388,6 +5416,7 @@ pub(crate) mod tests {
             for m2 in [["a2", "c1"], ["a0", "a1"], ["a1", "a0"]] {
                 go(&two(m2));
                 right(&two(m2), &format!("{what}, then {m2:?}"));
+                assert_eq!(folders(), [dir; 2], "{what}, then {m2:?}: the folders' flags");
             }
             // Cut in either step, then both again, with the same names or others.
             for (i, m2) in [(0, m), (1, m), (0, ["c1", "a2"]), (1, ["c1", "a2"])] {
@@ -5400,13 +5429,16 @@ pub(crate) mod tests {
                         assert_eq!(step(&bs, WAYS[0], NEVER, "").0, Some(0));
                     }
                     let ended = step(&bs, WAYS[i], n, "before").0.is_some();
+                    let want = kept();
                     let said = go(&two(m2));
+                    assert_eq!(folders(), want, "{what}, step {i} cut before {n}, then {m2:?}: the folders' flags");
                     right(&two(m2), &format!("{what}, step {i} cut before {n}, then {m2:?}: {said}"));
                     if ended {
                         break;
                     }
                 }
             }
+            let _ = r.run("chmod -R u+w \"$1\"", &[t.to_str().unwrap()], &[]);
             return;
         }
         for (pool, vlink) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -5442,6 +5474,7 @@ pub(crate) mod tests {
         fresh(false, false, &[own[1], ("boot/a1", "-> ../var/backups/a0.eli")]);
         assert!(go(&two(["a1", "a2"])).contains("warning: /boot/a1.eli is a link that leads out"));
         assert_eq!(there(), ["boot/a1.eli->../var/backups/a0.eli nothing", "var/backups/a2.eli /dev/s1"]);
+        let _ = r.run("chmod -R u+w \"$1\"", &[t.to_str().unwrap()], &[]);
     }
 
     /// Fourth review, 2026-12-30: `/var/backups/a0.eli` a link to `/boot/a0.eli` led to nothing
@@ -5566,6 +5599,10 @@ pub(crate) mod tests {
         let (said, last, _) = go(&kept, &[("boot/a0", &format!("-> {}", far.display()))]);
         assert!(said.contains("is a link that leads out of the restored system") && last.is_empty(), "{said}{last}");
         assert_eq!(std::fs::read_to_string(&far).unwrap(), "far\n");
+        // (Whole restores, 2026-12-31: also where nothing is there.  The last command said that
+        // it isn't that provider's backup, though it is, on the restored system.)
+        let (said, last, _) = go(&kept, &[("var/backups/a0", "old\n"), ("boot/a0", "-> /var/backups/a0.eli")]);
+        assert!(said.contains("warning: /boot/a0.eli is a link that leads out of the restored system") && last.is_empty(), "{said}{last}");
     }
 
     /// Whole restores, 2026-12-30: `/var/backups/a0.eli` a link to `/boot/a1.eli`, no name

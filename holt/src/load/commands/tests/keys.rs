@@ -1002,6 +1002,29 @@ fn crypttabs_key_file_gets_its_recorded_slot_back() {
     assert_has!(add, format!("{FIVE} --key-slot=1 /dev/vdb2 "));
 }
 
+/// The keyslot is made of the bytes that crypttab's line reads, whether the
+/// dump has its options as a list or, edited by hand, as the line does.
+#[test]
+fn a_key_files_slice_is_read_from_a_list_or_a_line_of_options() {
+    // autorewritten
+    let listed = ["luks", "keyfile-offset=512", "keyfile-size=4096"];
+    let as_list = json(&data_luks("", DATA_KEY, &listed));
+    let mut as_line = as_list.clone();
+    let options = "luks, keyfile-offset=512,keyfile-size=4096";
+    set(&mut as_line, "storage.crypttab.0.options", options);
+    for args in [&[], DATA_KEY_GIVEN] {
+        let (format, add) = format_and_add(&as_list, args);
+        assert_has!(add, " --keyfile-offset=512 --keyfile-size=4096 /dev/vdb2 ");
+        assert_has!(
+            add,
+            " --new-keyfile-offset=512 --new-keyfile-size=4096 /dev/vdb2 "
+        );
+        assert_eq!(format_and_add(&as_line, args), (format, add), "{args:?}");
+    }
+    let (_, whole) = luks2_format_and_add("", &["luks"], &[]);
+    assert_lacks!(whole, "keyfile-");
+}
+
 /// --key-file's key goes in slot 1 then; but if 0 is the source's only slot,
 /// its key has it, and the key file cryptsetup's choice.
 #[test]

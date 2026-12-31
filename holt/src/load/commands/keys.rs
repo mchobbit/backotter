@@ -1077,8 +1077,8 @@ impl Builder<'_> {
             key.add_options += " ";
             key.add_options += &shell_quote(option);
         }
-        let options = key.tab.arr_at(&["options"]).iter();
-        for (name, value) in options.filter_map(|o| o.as_str()?.split_once('=')) {
+        let options = crypttab_options(&key.tab);
+        for (name, value) in options.iter().filter_map(|o| o.trim().split_once('=')) {
             if matches!(name, "keyfile-offset" | "keyfile-size") {
                 let value = shell_quote(value);
                 key.slice.extend([" --", name, "=", &value]);

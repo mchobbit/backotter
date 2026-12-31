@@ -169,6 +169,9 @@ fi
 # t2-only: key-file-from
 [[ -z ${HT_KEY_FILE_FROM:-} ]] || { echo "HT_KEY_FILE_FROM: ht1.sh's alone (a Linux source's LUKS key files)" >&2; exit 2; }
 # t2-only-end
+# t2-only: late
+[[ -z ${HT_LACKS:-}${HT_LATE_DAMAGE:-}${HT_LATE_CUT:-} ]] || { echo "HT_LACKS, HT_LATE_DAMAGE and HT_LATE_CUT: ht1.sh's alone (load's btrfs snapshots after boot)" >&2; exit 2; }
+# t2-only-end
 # t2-only: new-passphrase
 [[ -z ${HT_NEW_PASSPHRASE:-} ]] || { echo "HT_NEW_PASSPHRASE: ht1.sh's alone (a Linux source's LUKS containers)" >&2; exit 2; }
 # t2-only-end

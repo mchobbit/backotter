@@ -47,7 +47,7 @@ load_step() {
     local want=$1 name=$2; shift 2
     echo "$*" >> "$T/args"; echo "load $name -> $want"; echo "$name" > "$T/last"
 }
-vm_reboot() { echo "reboot ${2:+with: $2}"; echo booted > "$T/last"; }
+vm_reboot() { echo "reboot ${REBOOT_SECS:-} ${2:+with: $2}"; echo booted > "$T/last"; }
 sshk() {
     case $* in
         *"--only plan"*) cat "$T/plan" ;;
@@ -153,12 +153,23 @@ class Loop(unittest.TestCase):
         self.assertEqual(ran[-3:], ["snapshots -> 7", "snapshots-again -> 0", "close -> 0"], out)
         self.assertIn(f"note: repair {self.t}/r/share/repo {self.t}/r/late-pack {self.t}/rustic {self.t}/r/share/repo-password /src/f\n", out)
 
+    def test_the_next_rebuild_starts_from_a_whole_backup(self):
+        self.doc("here/late-pack.py", "import sys\nprint(sys.argv[1])\n")
+        block = next(b for b in re.findall(r"^# t2-only: late\n(.*?)^# t2-only-end\n", HT1.read_text(), re.M | re.S) if "late_pack damage ||" in b)
+        script = STUBS + function(HT1, "late_pack") + "rebuild() {\n" + block + "}\nrebuild\n"
+        for kept, env, said in ((False, {}, ""), (False, {"HT_LATE_DAMAGE": "/f"}, "note: damage\n"),
+                                (True, {"HT_LATE_DAMAGE": "/f"}, "note: damage\n"), (True, {}, "note: repair\n")):
+            if kept:
+                (self.t / "r/late-pack").mkdir(exist_ok=True)
+            r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"], "T": str(self.t)}, **env))
+            self.assertEqual((r.stdout, r.stderr), (said, ""), (kept, env))
+
     def test_cut(self):
         self.goes_on("booted", ["open"], ask_again=True)
         self.goes_on("open", ["mount", "snapshots", "close"])
         ran, out = self.run_loop(HT_LATE_CUT="3")
         self.assertEqual(ran[-4:], ["boot -> 0", "mount-2 -> 0", "snapshots-2 -> 0", "close-2 -> 0"], out)
-        self.assertRegex(out, r"reboot with: setsid -f sh /root/late-cut.sh 3 bko-holt load .* --only snapshots --commit <")
+        self.assertRegex(out, r"reboot 3600 with: setsid -f sh /root/late-cut.sh 3 bko-holt load .* --only snapshots --commit <")
         self.assertNotIn("FAIL", out)
         for stages in (["mount", "restore", "boot", "snapshots", "close"], ["mount", "close"]):
             self.goes_on("booted", ["open"] + stages)
@@ -183,6 +194,13 @@ class Settings(unittest.TestCase):
             else:
                 self.assertEqual((r.returncode, r.stdout), (0, "row\n" if said else ""), (env, r.stderr))
                 self.assertEqual("no Test2 ledger row" in r.stderr, said is None, env)
+
+    def test_the_other_drivers_refuse_them(self):
+        for name in ("ht1-bsd.sh", "ht1-offline.sh"):
+            [block] = re.findall(r"^# t2-only: late\n(.*?)^# t2-only-end\n", (HOLT / name).read_text(), re.M | re.S)
+            for env in ({}, {"HT_LACKS": "a"}, {"HT_LATE_DAMAGE": "/f"}, {"HT_LATE_CUT": "3"}):
+                r = subprocess.run(["bash", "-c", "set -uo pipefail\n" + block], capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"]}, **env))
+                self.assertEqual((r.returncode, "ht1.sh's alone" in r.stderr), (2, True) if env else (0, False), (name, env, r.stderr))
 
     def test_no_cell_keys_them(self):
         for word in (b"HT_LACKS", b"HT_LATE_DAMAGE", b"late_stage", b"late_pack"):
@@ -239,7 +257,7 @@ class Pack(unittest.TestCase):
     def packs(self):
         return [(self.t / "repo/data" / p / p).stat().st_size for p in ("11", "22", "33")]
 
-    def test_damage_and_repair(self):
+    def setUp(self):
         t = tempfile.TemporaryDirectory(prefix="ht1-pack-")
         self.addCleanup(t.cleanup)
         self.t = Path(t.name)
@@ -250,6 +268,8 @@ class Pack(unittest.TestCase):
         (self.t / "repo/index/i").write_text("")
         (self.t / "rustic").write_text(FAKE_RUSTIC)
         (self.t / "rustic").chmod(0o755)
+
+    def test_damage_and_repair(self):
         # The biggest of those with nothing else in them; a second run starts from a whole backup.
         for _ in range(2):
             r = self.go("damage")
@@ -258,6 +278,17 @@ class Pack(unittest.TestCase):
         r = self.go("damage", "/src/s/3/x")
         self.assertEqual((r.returncode, self.packs()), (1, [900, 100, 300]))
         self.assertIn("no pack holds only contents of /src/s/3/x", r.stderr)
+
+    def test_a_run_that_was_stopped(self):
+        # As it copied the pack: the half copy is never put back.
+        (self.t / "kept.new").mkdir()
+        (self.t / "kept.new/33").write_bytes(b"x")
+        self.assertEqual((self.go("repair").returncode, self.packs()), (0, [900, 100, 300]))
+        self.assertEqual((self.go("damage").returncode, self.packs()), (0, [900, 100, 150]))
+        self.assertEqual((self.go("repair").returncode, self.packs()), (0, [900, 100, 300]))
+        # As it took the folder away, its pack put back.
+        (self.t / "kept").mkdir()
+        self.assertEqual((self.go("damage").returncode, self.packs()), (0, [900, 100, 150]))
 
 
 if __name__ == "__main__":

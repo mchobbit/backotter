@@ -1548,13 +1548,13 @@ EOF
 # Reboot the guest over SSH and wait for its next boot (a new boot ID: its
 # SSH answers for a while after `systemctl reboot`, so vm_wait can't tell).
 # CMD, when given, is what reboots it (SteamOS's --reboot-other), its output
-# in LOG.
+# in LOG.  REBOOT_SECS: how long it waits.
 vm_reboot() { local key=$1 cmd=${2:-} log=${3:-/dev/null} id now
     id=$(TMO=20 sshk "$key" cat /proc/sys/kernel/random/boot_id) && [[ -n $id ]] || return 1
     # Guix System (Shepherd) has no systemctl: its own reboot.
     [[ -n $cmd ]] || cmd='if command -v systemctl >/dev/null; then systemctl reboot; else reboot; fi'
     TMO=20 sshk "$key" "$cmd" >"$log" 2>&1
-    local end=$((SECONDS + 600))
+    local end=$((SECONDS + ${REBOOT_SECS:-600}))
     while ((SECONDS < end)); do
         now=$(TMO=8 sshk "$key" cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [[ -n $now && $now != "$id" ]] && return 0
         sleep 1
@@ -5058,6 +5058,9 @@ phase_backup() {
 # t2-only: mx254luks
     mx_env || return
 # t2-only-end
+# t2-only: late
+    rm -rf "$R/late-pack"   # (the old backup's)
+# t2-only-end
     rm -rf "$S/repo"; head -c 24 /dev/urandom | base64 > "$S/repo-password"
     mkdir -p "$SRC_MP"
     local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
@@ -5461,7 +5464,9 @@ phase_rebuild() {
     [[ -z ${UCFDE:-} ]] || ucfde_key || return
 # t2-only-end
 # t2-only: late
-    [[ -z ${HT_LATE_DAMAGE:-} ]] || late_pack damage || return
+    # (Without it, a pack that an earlier rebuild cut short, and ended before its repair.)
+    if [[ -n ${HT_LATE_DAMAGE:-} ]]; then late_pack damage || return
+    elif [[ -d $R/late-pack ]]; then late_pack repair || return; fi
 # t2-only-end
     # (bs2: the preparation's repository bound again for a run from here on, and
     # the chmod kept out of it: read-only, the preparation's; ht1-bs2.sh.)
@@ -5870,7 +5875,7 @@ PY
 # late_pack damage|repair: HT_LATE_DAMAGE's pack.
 late_pack() {
     local said
-    if ! said=$(python3 -I "$HERE/late-pack.py" "$1" "$S/repo" "$R/late-pack" "$RUSTIC" "$S/repo-password" "$SRC_MP$HT_LATE_DAMAGE" 2>&1); then
+    if ! said=$(python3 -I "$HERE/late-pack.py" "$1" "$S/repo" "$R/late-pack" "$RUSTIC" "$S/repo-password" "$SRC_MP${HT_LATE_DAMAGE:-}" 2>&1); then
         harness "late-pack.py $1: $(tail -n 1 <<<"$said")"; return 1
     fi
     say "note: $(tail -n 1 <<<"$said")"
@@ -5898,7 +5903,8 @@ late_stage() {
     GOON=()
     if [[ -n ${HT_LATE_CUT:-} ]]; then
         gput "$rkey" "$HERE/late-cut.sh" /root/late-cut.sh || { harness "late-cut.sh didn't get into the rescuer"; return 1; }
-        vm_reboot "$rkey" "setsid -f sh /root/late-cut.sh $HT_LATE_CUT $RHOLT load /mnt/share/layout.json $* ${repo[*]} --only snapshots --commit </dev/null >/run/late-cut.log 2>&1" ||
+        # (As long as the whole stage may take: the snapshots before the Nth are made in full.)
+        REBOOT_SECS=3600 vm_reboot "$rkey" "setsid -f sh /root/late-cut.sh $HT_LATE_CUT $RHOLT load /mnt/share/layout.json $* ${repo[*]} --only snapshots --commit </dev/null >/run/late-cut.log 2>&1" ||
             { bad "the cut in snapshot $HT_LATE_CUT never came: $(sshk "$rkey" 'tail -n 2 /run/late-cut.log' | tr '\n' ' ')"; return 1; }
         HT_LATE_CUT=
         resume_rebooted "$@" || return 1

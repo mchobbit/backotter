@@ -113,7 +113,11 @@ yet. Code references are to local `main` at 1edb4b5.
 - **Loader:** `detect_loader` finds GRUB, systemd-boot, rEFInd, Limine and
   syslinux, by BootCurrent's file or by boot code in the MBR. New:
   - `lilo`, from the MBR's boot code (bootcode.rs already names boot code;
-    LILO's signature `LILO` at offset 6, *check*) and `/etc/lilo.conf`;
+    LILO's signature `LILO` at offset 6, *check*) and `/etc/lilo.conf`.
+    The MBRs of the disks under / and /boot count before the other disks',
+    so GRUB's code on a data disk doesn't hide LILO. `dump` warns where the
+    two differ, and says if `load` will refuse the loader it takes; `load`
+    warns of a disk whose MBR held a loader that it doesn't write back;
   - `elilo`, from BootCurrent's `\EFI\Slackware\elilo.efi` or the ESP's
     `EFI/*/elilo.efi`.
   - `boot.lilo` records `lilo.conf` parsed (boot=, each image=, root=,

@@ -167,6 +167,7 @@ impl Builder<'_> {
         // doesn't write (load/biosboot.rs): a WARNING.
         if self.fam.is_none() {
             self.bios_core_note(&stage);
+            self.other_loader_note(&stage);
         }
         let (mut first, mut out): (Vec<Cmd>, Vec<Cmd>) =
             stage.into_iter().partition(|c| c.key_step);

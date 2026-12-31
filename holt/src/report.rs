@@ -4707,6 +4707,23 @@ pub fn build_with(
                 .map(|bc| (d.b.name.clone(), bc.kind.to_string()))
         })
         .collect();
+    let boot_disks = {
+        let all: Vec<BlockDev> = devs.iter().map(|d| d.b.clone()).collect();
+        let mut out: Vec<String> = Vec::new();
+        for at in ["/", "/boot"] {
+            // The mount on top, where there are more.
+            let Some(m) = layout_mounts.iter().rev().find(|m| m.target == at) else {
+                continue;
+            };
+            let on = devices_of(sys, &all, m);
+            for disk in on.iter().flat_map(|d| crate::load::release::bases(&all, d)) {
+                if !out.contains(&disk) {
+                    out.push(disk);
+                }
+            }
+        }
+        out
+    };
     // How the machine boots: on the running system, how it booted; in a
     // source the stick opened, what its disks say (efi::machine_is_uefi),
     // and a BIOS machine's dump then has no boot entries, the stick's.
@@ -4873,6 +4890,7 @@ pub fn build_with(
         &esps,
         efi_boot,
         mbr_codes,
+        boot_disks,
         ostree_json,
         proxmox,
         &unmounted,

@@ -17,6 +17,9 @@
 //!   install-mbr, a Windows MBR), which starts a GRUB installed to a
 //!   partition: Linux dumps don't record the MBR's 440 bytes of code
 //!   (`partition_grub_note`, audit r2fields-8);
+//! - a BIOS source with a disk whose MBR holds LILO, GRUB Legacy or GRUB 2,
+//!   which the boot stage doesn't write there, as the dump found the system
+//!   to boot by another loader or from another disk (`other_loader_note`);
 //! - a hybrid MBR's entries that the partition stage can't write back, such
 //!   as a logical or extended one (`hybrid_mbr`, audit fit-1 and cmds-4,
 //!   which writes the others);
@@ -114,6 +117,46 @@ impl Builder<'_> {
                     "WARNING: {src} boots by BIOS too (GRUB's core is in its BIOS boot partition, {part}), but this restore writes no BIOS boot code, so {dev} boots by UEFI only; to boot it by BIOS as well, install GRUB for BIOS by hand after the restore: `{tool} --target=i386-pc {dev}` in a chroot of the restored system from the rescue (with /dev, /proc and /sys bound in), or the same on the restored system once it is up, naming the disk as it does"
                 ));
             }
+        }
+    }
+
+    /// A BIOS source with a disk whose MBR held a loader that STAGE, the boot
+    /// stage, doesn't write there: another system's, or the system's own where
+    /// the dump named the wrong one (before it went by the disks under / and
+    /// /boot).  The partition stage writes no boot code, so the restored disk
+    /// has none.  GRUB 2 that debconf leaves out has a note of its own
+    /// (`grub_mbr_left_out`).
+    pub(crate) fn other_loader_note(&mut self, stage: &[Cmd]) {
+        let layout = self.layout;
+        if layout.uefi() {
+            return;
+        }
+        let loader = layout.str_at(&["boot", "loader", "name"]);
+        let lilo_to = layout
+            .str_at(&["boot", "lilo", "boot"])
+            .filter(|_| loader == Some("lilo"))
+            .and_then(|to| self.names.src_of_path(to));
+        for disk in &layout.disks {
+            let Some(target) = self.names.mapping.target_of(&disk.name) else {
+                continue;
+            };
+            let (src, dev) = (&disk.name, format!("/dev/{target}"));
+            let device = layout.device(src);
+            let held = device.and_then(|d| d.str_at(&["boot_code", "kind"]));
+            let (held, installed) = match (held, loader) {
+                (Some("lilo"), Some("grub")) => ("LILO", "GRUB 2"),
+                (Some("grub-legacy"), Some("grub")) => ("GRUB Legacy", "GRUB 2"),
+                (Some("lilo"), Some("lilo")) => ("LILO", "LILO"),
+                (Some("grub-legacy"), Some("lilo")) => ("GRUB Legacy", "LILO"),
+                (Some("grub2"), Some("lilo")) => ("GRUB 2", "LILO"),
+                _ => continue,
+            };
+            if lilo_to.as_ref() == Some(src) || writes_bios_code(stage, &dev) {
+                continue;
+            }
+            self.notes.push(format!(
+                "WARNING: {src}'s MBR held {held}'s boot code on the source, but this restore installs {installed} elsewhere and writes no boot code to {dev}'s MBR, so {dev} won't start by BIOS; if this system, or another one on {src}, starts from there, install {held} on {dev} by hand after the restore"
+            ));
         }
     }
 

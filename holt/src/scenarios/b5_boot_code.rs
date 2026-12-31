@@ -3,11 +3,13 @@
 //! (load/biosboot.rs), and nothing a stage runs changes; a hybrid MBR's
 //! entries are written back (audit fit-1, cmds-4).
 
-use super::{bios_btrfs, bios_btrfs_runner, run, uefi_shim};
+use super::slackware::slackware15;
+use super::{bios_btrfs, bios_btrfs_runner, luks_lvm_tree, refusals, run, uefi_shim};
 use crate::bootcode::samples as grub;
 use crate::json::Value;
 use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
 use crate::parttable::build::mbr_entry;
+use crate::probe::ext;
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
 
@@ -253,4 +255,99 @@ fn b5_hybrid_mbr_is_written_back() {
     // The stock disk: no warning at dump.
     let v = run(&uefi_shim(), true, FakeRunner::default());
     assert!(!warnings(&v).iter().any(|x| x.contains("hybrid MBR")));
+}
+
+/// The dump of T: its disks' boot code, its loader, and what it says of the
+/// other disk's loader, (as a warning, as a refusal of load's).
+fn loader_of(t: &Tree, runner: FakeRunner) -> (Vec<String>, String, [Vec<String>; 2]) {
+    let v = run(t, true, runner);
+    let disks = v.arr_at(&["storage", "disks"]);
+    let kinds = disks
+        .iter()
+        .filter_map(|d| d.str_at(&["boot_code", "kind"]))
+        .map(String::from)
+        .collect();
+    let of_mbrs = |said: Vec<String>| said.into_iter().filter(|w| w.contains("in its MBR, and"));
+    let refused = refusals(&v).into_iter().map(|(text, _)| text).collect();
+    let said = [warnings(&v), refused].map(|said| of_mbrs(said).collect());
+    let name = v.str_at(&["boot", "loader", "name"]).unwrap();
+    (kinds, name.to_string(), said)
+}
+
+/// A BIOS system with LILO on vda, where / (btrfs) and /boot are, and GRUB 2
+/// in the MBR of a data disk: the dump's loader is LILO, and it says that
+/// load refuses that on Debian.  With / and /boot on a disk that holds no
+/// loader's code, it is the other disk's, and nothing is said.
+#[test]
+fn the_dumps_loader_is_the_system_disks() {
+    let dumped = |mbr: &[u8]| {
+        let t = bios_btrfs();
+        patch(&t, "/dev/vda", 0, &mbr[..440]);
+        t.disk("vdb", "254:16", &grub::grub2_boot_img(1), 512);
+        loader_of(&t, bios_btrfs_runner())
+    };
+    let (kinds, name, [warned, refused]) = dumped(&grub::lilo_first_stage());
+    assert_eq!(kinds, ["lilo", "grub2"]);
+    assert_eq!(name, "lilo");
+    assert_eq!(refused, ["vda, a disk under / or /boot, has LILO's boot code in its MBR, and vdb has GRUB 2's: this dump takes LILO for the loader that starts this system, and bko-holt load can't install LILO here (it does so only on Slackware, by /etc/lilo.conf), so it refuses this dump; if GRUB 2 starts it, install GRUB 2 on vda too, and dump again"]);
+    assert_eq!(warned, refused);
+    let (kinds, name, said) = dumped(&[0; 440]);
+    assert_eq!(kinds, ["none", "grub2"]);
+    assert_eq!((name.as_str(), said), ("grub", [vec![], vec![]]));
+}
+
+/// The same with / on LVM in LUKS on sda, and GRUB Legacy there: the disk is
+/// found through both.
+#[test]
+fn the_dumps_loader_is_that_of_the_disk_under_lvm_and_luks() {
+    let t = luks_lvm_tree();
+    // Only / counts: /boot is a directory of it.
+    t.file(
+        "/proc/self/mountinfo",
+        "26 1 253:1 / / rw,relatime - ext4 /dev/mapper/vg0-root rw\n",
+    );
+    patch(&t, "/dev/sda", 0, &grub::grub_legacy_stage1()[..440]);
+    t.disk("sdb", "8:16", &grub::grub2_boot_img(1), 512);
+    let (kinds, name, [warned, refused]) = loader_of(&t, FakeRunner::default());
+    assert_eq!(kinds, ["grub-legacy", "grub2"]);
+    assert_eq!(name, "grub-legacy");
+    assert_eq!(refused, ["sda, a disk under / or /boot, has GRUB Legacy's boot code in its MBR, and sdb has GRUB 2's: this dump takes GRUB Legacy for the loader that starts this system, and bko-holt load can't install GRUB Legacy, so it refuses this dump; if GRUB 2 starts it, install GRUB 2 on sda too, and dump again"]);
+    assert_eq!(warned, refused);
+}
+
+/// / on vda, which holds no loader's code, and /boot on vdc, which holds
+/// LILO's: that counts before GRUB 2's on vdb, which holds neither.
+#[test]
+fn the_dumps_loader_is_that_of_boots_own_disk() {
+    let t = bios_btrfs();
+    patch(&t, "/dev/vda", 0, &[0; 440]);
+    t.disk("vdb", "254:16", &grub::grub2_boot_img(1), 512);
+    let mut img = vec![0u8; 16 << 20];
+    img[..512].copy_from_slice(&grub::lilo_first_stage());
+    mbr_entry(&mut img[..512], 0, 0x80, 0x83, 2048, 16384);
+    let fs = ext::sample::image(0x4, 0x2 | 0x40, 0x1, "boot");
+    img[2048 * 512..][..fs.len()].copy_from_slice(&fs);
+    t.disk("vdc", "254:32", &img, 512)
+        .partition("vdc", "vdc1", "254:33", 1, 2048, 16384, &img)
+        .file("/proc/self/mountinfo", "26 1 0:25 /@rootfs / rw,relatime shared:1 - btrfs /dev/vda6 rw,space_cache=v2,subvolid=256,subvol=/@rootfs\n27 26 254:33 / /boot rw,relatime shared:2 - ext4 /dev/vdc1 rw\n");
+    let (kinds, name, [_, refused]) = loader_of(&t, bios_btrfs_runner());
+    assert_eq!(kinds, ["none", "grub2", "lilo"]);
+    assert_eq!(name, "lilo");
+    assert!(
+        matches!(&refused[..], [r] if r.starts_with("vdc, a disk under / or /boot, has LILO's")),
+        "{refused:#?}"
+    );
+}
+
+/// Slackware by LILO, which load installs: a warning, and no refusal.
+#[test]
+fn slackwares_lilo_beside_another_disks_grub_is_only_warned_of() {
+    let t = slackware15();
+    let alone = loader_of(&t, FakeRunner::default());
+    assert_eq!((alone.1.as_str(), alone.2), ("lilo", [vec![], vec![]]));
+    t.disk("vdb", "254:16", &grub::grub2_boot_img(1), 512);
+    let (_, name, [warned, refused]) = loader_of(&t, FakeRunner::default());
+    assert_eq!(name, "lilo");
+    assert_eq!(warned, ["vda, a disk under / or /boot, has LILO's boot code in its MBR, and vdb has GRUB 2's: this dump takes LILO for the loader that starts this system, and bko-holt load will install LILO, not GRUB 2; if GRUB 2 starts it, install GRUB 2 on vda too, and dump again"]);
+    assert_eq!(refused, [""; 0]);
 }

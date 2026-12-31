@@ -1558,6 +1558,8 @@ pub(crate) struct Evidence<'a> {
     pub shim_variables: bool,
     /// (disk, boot code kind) for every disk.
     pub mbr_codes: Vec<(String, String)>,
+    /// The disks under / and /boot, whose MBRs count before the others'.
+    pub boot_disks: Vec<String>,
     pub packages: &'a [Package],
     pub esp_files: Vec<String>,
     /// The ESP file the fallback path (EFI/BOOT/BOOTX64.EFI, or ARM64's
@@ -1573,6 +1575,98 @@ pub(crate) struct Evidence<'a> {
     /// `loader_info` and `shim_variables` are left unset; a loader found on
     /// an ESP with shim beside it is taken as loaded by shim.
     pub offline: bool,
+}
+
+/// A loader whose boot code an MBR holds.
+#[derive(Clone, Copy)]
+struct MbrLoader<'e> {
+    disk: &'e str,
+    /// As boot.loader.name has it.
+    name: &'static str,
+    /// The loader in words, and its code.
+    called: &'static str,
+    code: &'static str,
+}
+
+/// The loader of DISK's MBR, by its boot code's KIND (`crate::bootcode`);
+/// None for no loader's.
+fn mbr_loader<'e>(disk: &'e str, kind: &str) -> Option<MbrLoader<'e>> {
+    let (name, called, code) = match kind {
+        "grub2" => ("grub", "GRUB 2", "boot.img"),
+        "syslinux" => ("syslinux", "syslinux", "mbr.bin"),
+        "grub-legacy" => ("grub-legacy", "GRUB Legacy", "stage1"),
+        "lilo" => ("lilo", "LILO", "first stage"),
+        _ => return None,
+    };
+    Some(MbrLoader {
+        disk,
+        name,
+        called,
+        code,
+    })
+}
+
+/// The loader that a BIOS system starts by, from the MBRs: that of the disks
+/// under / and /boot, and that of every disk alike.  The first counts where
+/// there is one: another disk's MBR may hold the loader of another system, or
+/// of one long gone.  In each, GRUB 2 comes before the others, else the first
+/// disk's.
+fn mbr_loaders<'e>(e: &'e Evidence<'_>) -> (Option<MbrLoader<'e>>, Option<MbrLoader<'e>>) {
+    let first = |found: Vec<MbrLoader<'e>>| {
+        let grub = found.iter().find(|l| l.name == "grub");
+        grub.or(found.first()).copied()
+    };
+    let all: Vec<MbrLoader<'e>> = e
+        .mbr_codes
+        .iter()
+        .filter_map(|(disk, kind)| mbr_loader(disk, kind))
+        .collect();
+    // Syslinux's mbr.bin is also what others use as a generic MBR, so on the
+    // system's own disks it counts only where syslinux is installed.
+    let syslinux = ["extlinux", "syslinux"]
+        .iter()
+        .any(|p| has_package(e.packages, p));
+    let own = all
+        .iter()
+        .filter(|l| e.boot_disks.iter().any(|d| d == l.disk))
+        .filter(|l| l.name != "syslinux" || syslinux)
+        .copied()
+        .collect();
+    (first(own), first(all))
+}
+
+/// A warning where the MBRs of a BIOS system's own disks hold another loader
+/// than one that would come first among all the disks (`mbr_loaders`): old
+/// code may be left there, and the source is still here to put it right.
+/// LILO_CONF: the dump has boot.lilo, without which load can't run lilo.
+fn warn_other_mbr(sys: &Sys, e: &Evidence<'_>, lilo_conf: bool) {
+    let (Some(own), Some(any)) = mbr_loaders(e) else {
+        return;
+    };
+    if e.uefi || own.name == any.name {
+        return;
+    }
+    let (disk, loader, other) = (own.disk, own.called, any.called);
+    let found = format!(
+        "{disk}, a disk under / or /boot, has {loader}'s boot code in its MBR, and {} has {other}'s: this dump takes {loader} for the loader that starts this system",
+        any.disk
+    );
+    let way = format!("if {other} starts it, install {other} on {disk} too, and dump again");
+    if own.name == "lilo" && lilo_conf {
+        sys.warn(format!(
+            "{found}, and bko-holt load will install LILO, not {other}; {way}"
+        ));
+    } else {
+        let only = if own.name == "lilo" {
+            " here (it does so only on Slackware, by /etc/lilo.conf)"
+        } else {
+            ""
+        };
+        sys.warn_refused(
+            format!("{found}, and bko-holt load can't install {loader}{only}, so it refuses this dump; {way}"),
+            None,
+        );
+    }
 }
 
 /// The loader on `x86_64` (`crate::arch::X86_64`'s names), for the tests.
@@ -1756,26 +1850,19 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
         }
     } else {
         for (disk, kind) in &e.mbr_codes {
-            match kind.as_str() {
-                "grub2" => {
-                    why.push(format!("{disk}'s MBR holds GRUB 2's boot.img"));
-                    name = Some("grub");
-                }
-                "syslinux" => {
-                    why.push(format!("{disk}'s MBR holds syslinux's mbr.bin"));
-                    name = name.or(Some("syslinux"));
-                }
-                "grub-legacy" => {
-                    why.push(format!("{disk}'s MBR holds GRUB Legacy's stage1"));
-                    name = name.or(Some("grub-legacy"));
-                }
-                "lilo" => {
-                    why.push(format!("{disk}'s MBR holds LILO's first stage"));
-                    name = name.or(Some("lilo"));
-                }
-                _ => {}
+            if let Some(l) = mbr_loader(disk, kind) {
+                why.push(format!("{disk}'s MBR holds {}'s {}", l.called, l.code));
             }
         }
+        let (own, any) = mbr_loaders(e);
+        let (own, any) = (own.map(|l| l.name), any.map(|l| l.name));
+        if own.is_some() && own != any {
+            why.push(format!(
+                "/ and /boot are on {}, whose MBR counts before another disk's",
+                e.boot_disks.join(", ")
+            ));
+        }
+        name = own.or(any);
     }
     let package = match (name, e.uefi) {
         // Chimera's (and Void's) GRUB for each platform is grub-PLATFORM;
@@ -1987,6 +2074,7 @@ pub(crate) fn boot_json(
     esps: &[(String, String)],
     efi_boot: Value,
     mbr_codes: Vec<(String, String)>,
+    boot_disks: Vec<String>,
     ostree: Option<Value>,
     proxmox: Option<ProxmoxBoot>,
     unmounted: &[(String, Option<String>, Value)],
@@ -2120,6 +2208,7 @@ pub(crate) fn boot_json(
                         .any(|v| v.as_str().is_some_and(|s| s.starts_with("Mok")))
                 }),
         mbr_codes,
+        boot_disks,
         packages,
         esp_files,
         fallback_copy_of,
@@ -2204,8 +2293,11 @@ pub(crate) fn boot_json(
     }
     // Slackware's LILO, ELILO and rc.d: on Slackware only, so no other
     // system's dump changes.
-    if is_slackware(sys) {
-        o.put_some("lilo", lilo_json(sys));
+    let slackware = is_slackware(sys);
+    let lilo = slackware.then(|| lilo_json(sys)).flatten();
+    warn_other_mbr(sys, &ev, lilo.is_some());
+    if slackware {
+        o.put_some("lilo", lilo);
         o.put_some("elilo", elilo_json(sys, esps));
         o.put_some("slackware", slackware_json(sys, packages));
     }
@@ -2527,6 +2619,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: Some("GRUB 2.12-9+deb13u2".into()),
             shim_variables: true,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: vec![],
             fallback_copy_of: None,
@@ -2572,6 +2665,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 loader_info: None,
                 shim_variables: false,
                 mbr_codes: vec![],
+                boot_disks: vec![],
                 packages: &packages,
                 esp_files: esp_files.iter().map(ToString::to_string).collect(),
                 fallback_copy_of: None,
@@ -2611,6 +2705,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &none,
             esp_files: vec![],
             fallback_copy_of: None,
@@ -2785,6 +2880,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: files.iter().map(ToString::to_string).collect(),
             fallback_copy_of: None,
@@ -3717,6 +3813,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: vec![],
             fallback_copy_of: None,
@@ -3740,6 +3837,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: vec![],
             fallback_copy_of: None,
@@ -3794,6 +3892,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             &[],
             Value::Null,
             vec![],
+            vec![],
             Some(Obj::new().set("booted", true).build()),
             None,
             &[],
@@ -3808,6 +3907,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             None,
             &[],
             Value::Null,
+            vec![],
             vec![],
             None,
             None,
@@ -3860,6 +3960,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             &[],
             Value::Null,
             vec![("vda".into(), "grub2".into())],
+            vec![],
             None,
             None,
             &[],
@@ -3932,6 +4033,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: vec!["EFI/chimera/grubx64.efi".into()],
             fallback_copy_of: None,
@@ -3968,6 +4070,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: files(),
             fallback_copy_of: copy.map(str::to_string),
@@ -4044,6 +4147,53 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         );
     }
 
+    /// Another disk's MBR hides no loader of the disks under / and /boot; it
+    /// counts where those hold none.
+    #[test]
+    fn the_loader_is_that_of_the_disks_under_root_and_boot() {
+        let (none, syslinux) = (pk(&["lilo", "grub"]), pk(&["extlinux"]));
+        let found = |codes: &[(&str, &str)], boot_disks: &[&str], packages: &[Package]| {
+            let owned = |(d, k): &(&str, &str)| ((*d).to_string(), (*k).to_string());
+            let v = detect_loader(&Evidence {
+                uefi: false,
+                current_file: None,
+                loader_info: None,
+                shim_variables: false,
+                mbr_codes: codes.iter().map(owned).collect(),
+                boot_disks: boot_disks.iter().map(|d| (*d).to_string()).collect(),
+                packages,
+                esp_files: vec![],
+                fallback_copy_of: None,
+                zbm_images: vec![],
+                offline: false,
+            });
+            let said = v.get("evidence").unwrap().compact();
+            let is_own = said.contains("counts before another disk's");
+            (v.get_str("name").unwrap().to_string(), is_own)
+        };
+        for (codes, boot_disks, packages, loader, is_own) in [
+            // GRUB on a data disk, after and before the system's.
+            (vec![("sda", "lilo"), ("sdb", "grub2")], vec!["sda"], &none, "lilo", true),
+            (vec![("sda", "grub2"), ("sdb", "lilo")], vec!["sdb"], &none, "lilo", true),
+            (vec![("sda", "grub-legacy"), ("sdb", "grub2")], vec!["sda"], &none, "grub-legacy", true),
+            (vec![("sda", "syslinux"), ("sdb", "grub2")], vec!["sda"], &syslinux, "syslinux", true),
+            // Another disk's that isn't GRUB 2, and comes first.
+            (vec![("sda", "lilo"), ("sdb", "grub-legacy")], vec!["sdb"], &none, "grub-legacy", true),
+            (vec![("sda", "lilo"), ("sdb", "grub2")], vec!["sdb"], &none, "grub", false),
+            // Two disks under / and /boot: GRUB 2 first, as before.
+            (vec![("sda", "lilo"), ("sdb", "grub2")], vec!["sda", "sdb"], &none, "grub", false),
+            // No loader's code there, or not known where / is: every disk's.
+            (vec![("sda", "unknown"), ("sdb", "grub2")], vec!["sda"], &none, "grub", false),
+            (vec![("sda", "none"), ("sdb", "lilo")], vec!["sda"], &none, "lilo", false),
+            (vec![("sda", "syslinux"), ("sdb", "grub2")], vec!["sda"], &none, "grub", false),
+            (vec![("sda", "syslinux")], vec!["sda"], &none, "syslinux", false),
+            (vec![("sda", "lilo"), ("sdb", "grub2")], vec![], &none, "grub", false),
+        ] {
+            let got = found(&codes, &boot_disks, packages);
+            assert_eq!(got, (loader.to_string(), is_own), "{codes:?} {boot_disks:?}");
+        }
+    }
+
     #[test]
     fn loader_lilo_and_elilo() {
         let p = pk(&["lilo", "elilo"]);
@@ -4053,6 +4203,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             loader_info: None,
             shim_variables: false,
             mbr_codes: vec![],
+            boot_disks: vec![],
             packages: &p,
             esp_files: vec![],
             fallback_copy_of: None,
@@ -4264,6 +4415,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 loader_info: None,
                 shim_variables: false,
                 mbr_codes: vec![],
+                boot_disks: vec![],
                 packages: p,
                 esp_files: esp.iter().map(ToString::to_string).collect(),
                 fallback_copy_of: None,

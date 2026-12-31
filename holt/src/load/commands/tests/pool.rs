@@ -657,8 +657,8 @@ fn renamed_plan(v: &Value) -> Built {
 }
 
 /// The rescan imports it as `-t GUID HERE` and loads its root's key under
-/// HERE, both before the `zfs set mountpoint=/NAME HERE` of a pool whose own
-/// mountpoint isn't local.
+/// HERE, both before the `zfs set mountpoint=/NAME HERE` of a pool with no
+/// mountpoint of its own (neither local nor received).
 #[test]
 fn a_renamed_pools_rescan_is_by_its_name_here() {
     // autorewritten
@@ -710,6 +710,26 @@ fn close_exports_a_renamed_pool_with_its_own_mountpoint() {
             "sh -c zpool list -H -o name rpool_bko >/dev/null 2>&1 || { echo 'rpool_bko: not imported, nothing to export'; exit 0; }; i=0; until udevadm settle; zpool export rpool_bko; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done",
         ]
     );
+}
+
+/// A mountpoint of the pool's own, local or received, is the one it is made
+/// with: nothing sets another, nor inherits it at close.
+#[test]
+fn a_renamed_pool_keeps_its_own_mountpoint() {
+    for source in ["local", "received"] {
+        let mut v = corpus("ubuntu26-zfsmirror");
+        let root = dataset_mut(&mut v, "rpool");
+        let own = format!(r#"{{"value": "/", "source": "{source}"}}"#);
+        set(root, "properties.mountpoint", json(&own));
+        let b = renamed_plan(&v);
+        assert_empty!(b.problems, "{source}");
+        let assemble = assemble(&b);
+        let create = line_of(&assemble, "zpool create ");
+        assert_has!(create, "mountpoint=/ ", "{source}");
+        assert_lacks!(assemble, "zfs set mountpoint=/rpool rpool_bko", "{source}");
+        let close = text(b.stage(Stage::Close));
+        assert_lacks!(close, "zfs inherit mountpoint rpool_bko", "{source}");
+    }
 }
 
 /// The boot stage's `zfs set keylocation` and `zpool set cachefile` name the

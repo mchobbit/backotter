@@ -1,8 +1,8 @@
 //! Tests of commands/lilo.rs: the copy of lilo.conf that the boot stage has
 //! lilo run on.
 
-use super::{boot_text, built_from, corpus, set};
-use crate::boot::{LiloConf, LiloItem, lilo_get};
+use super::{at_mut, boot_text, built_from, built_on, corpus, disk_mut, json, set};
+use crate::boot::{Evidence, LiloConf, LiloItem, detect_loader, lilo_get};
 use crate::json::{Obj, Value};
 use crate::load::commands::lilo::{LiloCopy, lilo_hex_is, lilo_root_copy};
 
@@ -535,4 +535,97 @@ fn a_lilo_that_isnt_in_a_disks_mbr_is_refused() {
         set(&mut v, "boot.lilo.boot", boot);
         assert_one_is!(built_from(&v, &[]).problems, refused);
     }
+}
+
+/// The slackware15 dump with a second disk, vdb, whose MBR holds KIND.
+fn slackware_and_a_disk_with(kind: &str) -> Value {
+    let mut v = corpus("slackware15");
+    let vdb = disk_mut(&mut v, "vda")
+        .compact()
+        .replace("vda", "vdb")
+        .replace("bc000000-", "bd000000-")
+        .replace("bc000001", "bd000001")
+        .replace("\"253:", "\"254:");
+    let mut vdb = json(&vdb);
+    set(&mut vdb, "boot_code.kind", kind);
+    let disks = at_mut(&mut v, "storage.disks").as_array_mut().unwrap();
+    disks.push(vdb);
+    v
+}
+
+/// The loader that the dump finds from the MBRs of V, with / on vda.
+fn found_loader(v: &Value) -> Value {
+    let code = |d: &Value| {
+        let kind = d.str_at(&["boot_code", "kind"])?;
+        Some((d.get_str("name")?.to_string(), kind.to_string()))
+    };
+    detect_loader(&Evidence {
+        uefi: false,
+        current_file: None,
+        loader_info: None,
+        shim_variables: false,
+        mbr_codes: v
+            .arr_at(&["storage", "disks"])
+            .iter()
+            .filter_map(code)
+            .collect(),
+        boot_disks: vec!["vda".into()],
+        packages: &[],
+        esp_files: vec![],
+        fallback_copy_of: None,
+        zbm_images: vec![],
+        offline: false,
+    })
+}
+
+/// Slackware on vda by LILO, with another loader in a second disk's MBR: lilo
+/// runs, GRUB doesn't, and the second disk is told of.
+#[test]
+fn lilo_runs_with_another_loader_on_a_second_disk() {
+    for (kind, name) in [
+        ("grub2", "GRUB 2"),
+        ("grub-legacy", "GRUB Legacy"),
+        ("lilo", "LILO"),
+    ] {
+        let mut v = slackware_and_a_disk_with(kind);
+        let loader = found_loader(&v);
+        assert_eq!(loader.get_str("name"), Some("lilo"), "{kind}");
+        set(&mut v, "boot.loader", loader);
+        let b = built_on(&v, &[("vda", "vdc"), ("vdb", "vdd")], &[]);
+        assert_empty!(b.problems, "{kind}");
+        assert_has!(boot_text(&b), " lilo ", "{kind}");
+        assert_lacks!(boot_text(&b), "grub-install", "{kind}");
+        let told: Vec<&String> = b
+            .notes
+            .iter()
+            .filter(|n| n.contains("'s MBR held"))
+            .collect();
+        let want = format!(
+            "WARNING: vdb's MBR held {name}'s boot code on the source, but this restore installs LILO elsewhere and writes no boot code to /dev/vdd's MBR, so /dev/vdd won't start by BIOS; if this system, or another one on vdb, starts from there, install {name} on /dev/vdd by hand after the restore"
+        );
+        assert_eq!(told, [&want], "{kind}");
+    }
+}
+
+/// A dump whose loader is GRUB for the second disk's MBR, as an older
+/// bko-holt made it: LILO's disk is told of.
+#[test]
+fn a_lilo_disk_that_gets_no_boot_code_is_told_of() {
+    let mut v = slackware_and_a_disk_with("grub2");
+    set(&mut v, "boot.loader.name", "grub");
+    let onto = [("vda", "vdc"), ("vdb", "vdd")];
+    let b = built_on(&v, &onto, &[]);
+    assert_has!(boot_text(&b), "grub-install --target=i386-pc /dev/vdd");
+    let told: Vec<&String> = b
+        .notes
+        .iter()
+        .filter(|n| n.contains("'s MBR held"))
+        .collect();
+    let [told] = told[..] else {
+        panic!("{told:#?}")
+    };
+    assert!(told.starts_with("WARNING: vda's MBR held LILO's boot code on the source, but this restore installs GRUB 2 elsewhere and writes no boot code to /dev/vdc's MBR,"), "{told}");
+    // Not where each disk gets its loader's.
+    let one = built_from(&corpus("slackware15"), &[]);
+    assert_lacks!(one.notes.join("\n"), "'s MBR held");
 }

@@ -519,7 +519,9 @@ impl Builder<'_> {
         let NewPool { p, name, here, .. } = pool;
         let its_own = p.at(&["local_properties", "mountpoint"]).is_some()
             || self.dataset(name).is_some_and(|d| {
-                d.str_at(&["properties", "mountpoint", "source"]) == Some("local")
+                // Received (`zfs recv`): its own too, set at the create.
+                let source = d.str_at(&["properties", "mountpoint", "source"]);
+                matches!(source, Some("local" | "received"))
             });
         if here == name || its_own {
             return false;

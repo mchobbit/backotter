@@ -236,6 +236,15 @@ pub(crate) mod samples {
         ])
     }
 
+    /// GRUB Legacy's stage1: its jump, its version and its messages.
+    pub(crate) fn grub_legacy_stage1() -> Vec<u8> {
+        sector(&[
+            (0, &[0xeb, 0x48, 0x90]),
+            (0x3e, &[3, 2]),
+            (0x17e, b"GRUB \0Geom\0Hard Disk\0Read\0 Error\0"),
+        ])
+    }
+
     /// A sector shaped like GRUB 2's diskboot.img, the first of core.img.
     pub(crate) fn grub2_diskboot_img() -> Vec<u8> {
         sector(&[
@@ -285,15 +294,6 @@ mod tests {
 
     fn kind(parts: &[(usize, &[u8])]) -> BootKind {
         identify(&sector(parts)).kind
-    }
-
-    /// GRUB Legacy's stage1: its jump, its version and its messages.
-    fn grub_legacy_stage1() -> Vec<u8> {
-        sector(&[
-            (0, &[0xeb, 0x48, 0x90]),
-            (0x3e, &[3, 2]),
-            (0x17e, b"GRUB \0Geom\0Hard Disk\0Read\0 Error\0"),
-        ])
     }
 
     #[test]

@@ -289,3 +289,37 @@ fn dmcrypt_removable_key_and_bad_mode() {
         "{problems:?}"
     );
 }
+
+/// The options= that dmcrypt gives cryptsetup may say what bytes of the key
+/// file are the key, and its keyslot: the boot stage makes that keyslot, as it
+/// does for crypttab's keyfile-size=, keyfile-offset= and key-slot=.
+#[test]
+fn dmcrypts_options_say_what_the_key_files_keyslot_is() {
+    // autorewritten
+    let entry = conf(&format!("UUID={UUID}"), "/etc/keys/data.key");
+    // options=; the test's options before the key file and after it; luksAddKey's.
+    for (options, slot, slice, add) in [
+        ("--allow-discards", "", "", ""),
+        ("--keyfile-size=32", "", " --keyfile-size=32", " --new-keyfile-size=32"),
+        ("--allow-discards -l 32", "", " --keyfile-size=32", " --new-keyfile-size=32"),
+        (
+            "--keyfile-offset 512 -l32",
+            "",
+            " --keyfile-offset=512 --keyfile-size=32",
+            " --new-keyfile-offset=512 --new-keyfile-size=32",
+        ),
+        ("-S 1", " --key-slot=1", "", " --key-slot=1"),
+        ("--key-slot=1 --readonly", " --key-slot=1", "", " --key-slot=1"),
+    ] {
+        let (_, problems, _, asm, bt) = plan(&format!("{entry}options='{options}'\n"), true, &[]);
+        assert!(problems.is_empty(), "{options}: {problems:?}");
+        let test = format!("--test-passphrase{slot} --key-file=\"$k\"{slice} /dev/vdb3 ");
+        assert!(bt.contains(&test), "{options}: {bt}");
+        let add = format!("luksAddKey --key-file={RUN_DIR}/keys/cryptdata{add} /dev/vdb3 ");
+        assert!(bt.contains(&add), "{options}: {bt}");
+        // The temporary key keeps out of that keyslot.
+        let said = "keyslot 1 is left for the restored key file /etc/keys/data.key, as /etc/conf.d/dmcrypt's key-slot=1 asks";
+        assert_eq!(asm.contains(said), !slot.is_empty(), "{options}: {asm}");
+        assert_eq!(asm.contains(" --key-slot=0 "), !slot.is_empty(), "{options}: {asm}");
+    }
+}

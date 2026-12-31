@@ -2676,9 +2676,12 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   key and its keyslot in `boot` (Gentoo, gentoo-finish.md GF6a and GF7).
   load refuses a dmcrypt entry whose device the layout doesn't restore,
   whose key file wasn't there or isn't in the backup, and a detached
-  header or loop file.  Where the dump recorded which slot dmcrypt's key
-  file opens (`content.crypttab_key_file`; 2026-12-26), that slot comes back
-  as crypttab's does, above, and the new passphrase never takes its cost:
+  header or loop file.  What dmcrypt's `options=` tell cryptsetup of the key
+  (`-l`/`--keyfile-size`, `--keyfile-offset`, `-S`/`--key-slot`) makes its
+  keyslot as crypttab's `keyfile-size=`, `keyfile-offset=` and `key-slot=`
+  do.  Where the dump recorded which slot dmcrypt's key file opens
+  (`content.crypttab_key_file`; 2026-12-26), that slot comes back as
+  crypttab's does, above, and the new passphrase never takes its cost:
   LUKS2, the first keyslot's that no token holds and no recorded key file
   opened, or, when `key_files` has all the others, the first of those (such
   a file holds the passphrase itself: `gentoo-luks`); LUKS1, the first

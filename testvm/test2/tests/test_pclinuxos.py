@@ -258,6 +258,25 @@ class Judge(unittest.TestCase):
         self.assertEqual(J.newest_kernel_lines(["running 6.18.66-pclos1"] + two[:1], "K-pclos"), [J.NO_MODULES])
 
 
+class DracutsMounts(unittest.TestCase):
+    """after:shadow over the update of 2026-12-31, which put dracut's initramfs in mkinitrd's place."""
+    # pclinuxos's mount points in mount order, before and after (t2v-20261231T1624-089d-r2)
+    BEFORE = "/ /dev /proc /sys /sys/kernel/debug /run /dev/pts /sys/firmware/efi/efivars /dev/shm /proc /boot/EFI /proc/sys/fs/binfmt_misc /proc/sys/fs/binfmt_misc"
+    AFTER = "/proc /sys /dev /dev/pts /dev/shm /run / /sys/kernel/debug /run /dev/pts /sys/firmware/efi/efivars /dev/shm /boot/EFI /proc/sys/fs/binfmt_misc /proc/sys/fs/binfmt_misc"
+
+    def shadow(self, after, classed):
+        mounts = lambda s: sec(("cmd mounts", "\n".join(["format mount-p"] + [f"x {t} fs rw 0 0" for t in s.split()])))  # noqa: E731
+        return J.judge_after(mounts(self.BEFORE), mounts(after), Judge.CHECKS, classed)["after:shadow"]
+
+    def test_the_second_mounts_are_classed(self):
+        limits = json.loads((TESTVM / "test2" / "guest" / "limits.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.shadow(self.AFTER, None).new,
+                         [f"{p} is shadowed by a later mount on {p}" for p in ("/dev/pts", "/dev/shm", "/run")])
+        for g in ("pclinuxos", "pclinuxos-bios"):
+            self.assertEqual(self.shadow(self.AFTER, limits[g]).v, "LIMIT")
+            self.assertEqual(self.shadow(self.AFTER + " /boot", limits[g]).new, ["/boot/EFI is shadowed by a later mount on /boot"])
+
+
 class Hooks(unittest.TestCase):
     """check-image.sh's K-pclos arm on a made /boot."""
 
@@ -373,8 +392,10 @@ class RealHooks(unittest.TestCase):
             self.assertEqual({n: v.v for n, v in after.items()},
                              {"after:boot-state": "PASS", "after:failed-units": "PASS", "after:fstab": "PASS",
                               "after:shadow": "LIMIT", "after:newest-kernel": "PASS"}, g)
-            self.assertEqual({"after:shadow": after["after:shadow"].lines},
-                             {n: e["lines"] for n, e in limits[g].items()}, g)
+            # (limits.json's other three lines came with dracut: DracutsMounts)
+            self.assertEqual(after["after:shadow"].lines,
+                             [f"{p} is shadowed by a later mount on {p}" for p in ("/proc", "/proc/sys/fs/binfmt_misc")], g)
+            self.assertLessEqual(set(after["after:shadow"].lines), set(limits[g]["after:shadow"]["lines"]), g)
             self.assertEqual((sec.cmd("boot-state") or [])[:2], ["init rc.d-chkconfig", "state running"], g)
 
 

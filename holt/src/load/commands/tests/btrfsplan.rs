@@ -54,6 +54,38 @@ fn with_quotas(v: &Value, other: &str) -> Value {
     changed(v, &quotas)
 }
 
+/// On once the placeholders are gone (257's), then the higher groups, each
+/// group's place in them and its limits, and the counting.
+#[test]
+fn quotas_come_back_with_their_groups_and_limits() {
+    // autorewritten
+    let subvolumes = [(256, "@rootfs"), (258, "@home")].map(|(id, p)| subvolume(id, p, 0, false));
+    let mut v = with_quotas(&with_subvolumes(&subvolumes), "0/258");
+    set(&mut v, "storage.btrfs.0.qgroups.1.max_exclusive", 500u64);
+    let format = format_text(&built_from(&v, &[]));
+    let quotas = format
+        .lines()
+        .skip_while(|l| !l.starts_with("btrfs subvolume delete "))
+        .filter(|l| l.starts_with("btrfs "))
+        .collect::<Vec<_>>();
+    let top = btrfs_top_dir();
+    assert_eq!(
+        quotas,
+        [
+            format!("btrfs subvolume delete --commit-after {top}/.bko-holt-placeholder-257"),
+            format!("btrfs subvolume sync {top}"),
+            format!("btrfs quota enable {top}"),
+            format!("btrfs quota rescan -w {top}"),
+            format!("btrfs qgroup create 1/0 {top}"),
+            format!("btrfs qgroup assign --no-rescan 0/256 1/0 {top}"),
+            format!("btrfs qgroup assign --no-rescan 0/258 1/0 {top}"),
+            format!("btrfs qgroup limit 1000 0/258 {top}"),
+            format!("btrfs qgroup limit -e 500 0/258 {top}"),
+            format!("btrfs quota rescan -w {top}"),
+        ]
+    );
+}
+
 const DEFAULT_SUBVOLUME: &str = "storage.btrfs.0.default_subvolume.id";
 
 // Timeshift's snapshots (Decision 3 of docs/design/biglinux.md).

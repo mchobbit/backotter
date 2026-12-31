@@ -360,6 +360,25 @@ fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
 
 // Keys.
 
+/// 32 bytes, as they are or as 64 hex digits and no line end.
+#[test]
+fn a_datasets_new_key_is_as_long_as_its_format_wants() {
+    // autorewritten
+    let (keys, key) = (
+        format!("mkdir -p -m 700 {RUN_DIR}/keys"),
+        format!("{RUN_DIR}/keys/zroot_lock"),
+    );
+    for (format, make) in [
+        ("raw", "head -c 32 /dev/urandom"),
+        ("hex", "od -An -tx1 -N32 /dev/urandom | tr -d ' \\n'"),
+    ] {
+        let b = freebsd_plan(&with_locked(format, "file:///root/key"));
+        let made = steps(&b, Stage::Format);
+        let at = made.iter().position(|c| *c == keys).unwrap();
+        assert_eq!(made[at + 1], format!("sh -c umask 077; {make} > {key}"));
+    }
+}
+
 /// `keystores()` writes a random raw key only into a mount the dump left
 /// out of the backup (report.rs `not_backed_up()`: not in fstab, at /run
 /// or under it): Ubuntu's /run/keystore/rpool gets rpool's new key.
@@ -367,13 +386,19 @@ fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
 fn a_keystore_the_backup_leaves_out_gets_the_new_key() {
     // autorewritten
     let b = built_on(&corpus("bs1-ubuntu2610-zfsenc"), &[("nvme0n1", "sdq")], &[]);
-    let format = text(b.stage(Stage::Format));
-    for step in [
-        "mount /dev/mapper/keystore-rpool /run/bko-holt/keystore\n",
-        "install -m 400 /run/bko-holt/keys/rpool /run/bko-holt/keystore/system.key\n",
-    ] {
-        assert_has!(format, step);
-    }
+    let mut format = steps(&b, Stage::Format);
+    let first = format.iter().position(|c| c.starts_with("mount ")).unwrap() - 1;
+    let store = format!("{RUN_DIR}/keystore");
+    assert_eq!(
+        format.drain(first..first + 5).collect::<Vec<_>>(),
+        [
+            format!("mkdir -p {store}"),
+            format!("mount /dev/mapper/keystore-rpool {store}"),
+            format!("mkdir -p {store}"),
+            format!("install -m 400 {RUN_DIR}/keys/rpool {store}/system.key"),
+            format!("umount {store}"),
+        ]
+    );
     assert_lacks!(b.problems, "--key-file");
 }
 
@@ -449,6 +474,21 @@ fn a_freebsd_zfs_key_is_looked_for_where_the_source_had_it() {
     }
 }
 
+// Where `zfs create` has no -u (illumos): the mount stage mounts them.
+
+#[test]
+fn a_dataset_that_zfs_mounts_at_once_is_unmounted_again() {
+    // autorewritten
+    let b = built_on(&corpus("omnios58"), &[("c3t0d0", "sdq")], &[]);
+    let (assemble, format) = (steps(&b, Stage::Assemble), steps(&b, Stage::Format));
+    for (steps, dataset) in [(assemble, "rpool"), (format, "rpool/home")] {
+        let unmount = format!(
+            "sh -c [ \"$(zfs get -H -o value mounted {dataset})\" != yes ] || zfs unmount {dataset}"
+        );
+        assert_one_is!(steps, unmount);
+    }
+}
+
 // Volumes.
 
 /// ZFS allows spaces in a volume's name; udev's link to it has `+` for
@@ -491,9 +531,10 @@ const VM_DISK: &str = "rpool/data/vm-100-disk-0";
 #[test]
 fn a_thick_zvol_is_made_with_its_reservation() {
     let b = built_from(&corpus("proxmox9"), &[]);
-    let argv = making(&b, VM_DISK);
-    assert!(has_o(argv, "refreservation=70254592"), "{argv:?}");
-    assert!(!argv.contains(&"-s".into()), "{argv:?}");
+    assert_eq!(
+        making(&b, VM_DISK).join(" "),
+        "zfs create -V 67108864 -o refreservation=70254592 -o volblocksize=16384 rpool/data/vm-100-disk-0"
+    );
 }
 
 /// A sparse volume (`zfs create -s -V`, Proxmox VE's local-zfs) has
@@ -509,11 +550,11 @@ fn audit_zfs4_a_sparse_zvol_stays_sparse() {
     let size = json(r#"{"volsize": {"value": "214748364800", "source": "local"}}"#);
     disk.put("properties", size);
     disk.put("volsize", 214_748_364_800_u64);
-    for v in [v, bigger] {
-        let b = built_from(&v, &[]);
-        let argv = making(&b, VM_DISK);
-        assert!(argv.contains(&"-s".into()), "{argv:?}");
-        assert!(!argv.join(" ").contains("refreservation"), "{argv:?}");
+    for (v, size) in [(v, 67_108_864_u64), (bigger, 214_748_364_800)] {
+        assert_eq!(
+            making(&built_from(&v, &[]), VM_DISK).join(" "),
+            format!("zfs create -s -V {size} -o volblocksize=16384 rpool/data/vm-100-disk-0")
+        );
     }
 }
 

@@ -4,8 +4,8 @@
 use super::{
     ARGON2_SLOT0, BIOS_SWAP, BIOS_SWAP_FSTAB, DATA_UUID, Dump, LUKS2_UNREAD, at_mut, built_from,
     built_on, closed_data_luks, corpus, corpus_json, data_content, data_crypttab, data_luks,
-    data_luks1, every_command, every_step, json, luks_format_of, notes_of, notes_with, options,
-    pbkdf_notes, problems_with, renamed_all, set, swapped, swapped_all, text, told,
+    data_luks1, every_command, every_step, json, line_of, luks_format_of, notes_of, notes_with,
+    options, pbkdf_notes, problems_with, renamed_all, set, swapped, swapped_all, text, told,
 };
 use crate::bytes::sha256_hex;
 use crate::json::Value;
@@ -106,6 +106,7 @@ fn luks1_keeps_cipher_uuid_and_the_iterations() {
     assert_order!(
         assemble_text(&b),
         [
+            format!("mkdir -p -m 700 {RUN_DIR}/keys\n"),
             format!("dd if=/dev/urandom of={key} bs=64 count=1 status=none\n"),
             format!(
                 "cryptsetup luksFormat --batch-mode --type=luks1 --volume-key-file={key} --cipher=aes-xts-plain64 --key-size=512 --hash=sha256 --offset=4096 --pbkdf-force-iterations=6297752 --uuid=a8aa9f20-5064-4dfd-b286-07e35e0767b0 --key-file=/root/k /dev/vdb2\n"
@@ -575,6 +576,43 @@ fn luks2_with_unread_metadata_on_an_lv_is_named_as_the_lv() {
         defaults_note(&b, name);
         assert_lacks!(b.problems, "--accept-luks-defaults", "{name}");
     }
+}
+
+// LUKS2, its header read.
+
+/// The whole commands.
+#[test]
+fn luks2_keeps_all_that_its_header_says() {
+    // autorewritten
+    let header = format!(
+        r#", "subsystem": "sub", "header_size": 16384, "keyslots_size": 16744448, "segments": [{{"id": "0", "type": "crypt", "offset": "16777216", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 4096}}], "keyslots": [{ARGON2_SLOT0}], "config_flags": ["allow-discards"]"#
+    );
+    let mut v = json(&data_luks(&header, None, &["luks"]));
+    set(&mut v, "storage.disks.0.partitions.1.content.label", "data");
+    let assemble = assemble_text(&built_from(&v, KEYED));
+    let commands = assemble.lines().filter(|l| l.starts_with("cryptsetup "));
+    assert_eq!(
+        commands.collect::<Vec<_>>(),
+        [
+            &format!(
+                "cryptsetup luksFormat --batch-mode --type=luks2 --cipher=aes-xts-plain64 --key-size=512 --sector-size=4096 --offset=32768 --pbkdf=argon2id --pbkdf-memory=1048576 --pbkdf-parallel=4 --pbkdf-force-iterations=4 --luks2-metadata-size=16384 --luks2-keyslots-size=16744448 --subsystem=sub --label=data --uuid={DATA_UUID} --key-file=/k/pw /dev/vdb2"
+            ),
+            "cryptsetup open --key-file=/k/pw --persistent --allow-discards /dev/vdb2 data",
+        ]
+    );
+}
+
+/// At the cost of the key file's.
+#[test]
+fn a_passphrase_is_added_beside_the_key_file() {
+    let b = built_from(&corpus("debian13-hostile"), &[]);
+    let key = format!("{RUN_DIR}/keys/vda2_crypt");
+    assert_eq!(
+        line_of(&assemble_text(&b), "luksAddKey"),
+        format!(
+            "cryptsetup luksAddKey --key-file={key} --pbkdf-force-iterations=1075462 /dev/vdb2"
+        )
+    );
 }
 
 /// What the refusal leaves alone: there the flag names nothing, and says so.

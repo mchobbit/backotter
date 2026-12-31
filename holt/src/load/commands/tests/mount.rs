@@ -2,15 +2,14 @@
 //! a note says of the rest.
 
 use super::{
-    SrcMount, add_fstab, at_mut, bios_mbr_unlisted, built_from, corpus, json, partition_content,
-    set, subvolume, text,
+    SrcMount, add_fstab, at_mut, bios_mbr_unlisted, built_from, built_on, corpus, json,
+    partition_content, set, steps, subvolume, text, with_subvolumes,
 };
 use crate::json::Value;
-use crate::load::Stage;
 use crate::load::commands::Built;
 use crate::load::commands::mount::{mount_options, view_options};
 use crate::load::layout::sample;
-use crate::load::reformat;
+use crate::load::{RUN_DIR, Stage, reformat};
 
 /// B's mount stage.
 fn mounts(b: &Built) -> String {
@@ -595,5 +594,85 @@ fn view_options_are_those_that_change_what_a_mount_shows() {
         ),
     ] {
         assert_eq!(view_options(options), want, "{options}");
+    }
+}
+
+/// The whole stage: each on a directory made for it, the root first.
+#[test]
+fn the_samples_file_systems_are_mounted() {
+    // autorewritten
+    let b = built_from(&sample::bios_mbr(), &[]);
+    assert_eq!(
+        steps(&b, Stage::Mount),
+        [
+            "mkdir -p /mnt/bko-target",
+            "mount -t btrfs -o subvol=@rootfs /dev/vdb3 /mnt/bko-target",
+            "mkdir -p /mnt/bko-target/boot",
+            "mount -t ext4 -o defaults /dev/vdb1 /mnt/bko-target/boot",
+        ]
+    );
+}
+
+/// Nothing that the restore sees says how its files came to be compressed.
+#[test]
+fn a_compressed_btrfs_is_mounted_so_for_the_restore() {
+    let mut v = with_subvolumes(&[subvolume(256, "@rootfs", 0, false)]);
+    let features = vec!["compress_zstd"];
+    set(partition_content(&mut v, "vda3"), "features", features);
+    assert_one_is!(
+        steps(&built_from(&v, &[]), Stage::Mount),
+        "mount -t btrfs -o subvol=@rootfs,compress-force=zstd /dev/vdb3 /mnt/bko-target"
+    );
+}
+
+/// The whole command that mounts the root, word for word, each system's or file
+/// system's own.
+#[test]
+fn a_root_is_mounted_by_its_systems_own_command() {
+    // autorewritten
+    let redoxfs = format!(
+        "sh -c redoxfs /dev/sdq3 /mnt/bko-target >{RUN_DIR}/redoxfs.log 2>&1 </dev/null; i=0; until mountpoint -q /mnt/bko-target; do i=$((i + 1)); [ $i -lt 60 ] || {{ cat {RUN_DIR}/redoxfs.log; exit 1; }}; sleep 1; done"
+    );
+    for (guest, disk, want) in [
+        ("redox", "vdb", redoxfs.as_str()),
+        (
+            "haiku6",
+            "scsi_2_0_0",
+            "mount -t bfs /dev/disk/sdq/0 /mnt/bko-target",
+        ),
+        (
+            "dragonfly6",
+            "vbd0",
+            "mount -t hammer2 -o rw /dev/sdqs1d@ROOT /mnt/bko-target",
+        ),
+        (
+            "omnios58",
+            "c3t0d0",
+            "zfs mount -O rpool/ROOT/omnios-r151058y",
+        ),
+        (
+            "omnios60",
+            "c3t0d0",
+            "mount -F zfs rpool/ROOT/omnios-r151060 /mnt/bko-target",
+        ),
+        (
+            "truenas25",
+            "vda",
+            "mount -t zfs boot-pool/ROOT/25.10.8 /mnt/bko-target",
+        ),
+        // The slot that was booted, not the default subvolume.
+        (
+            "microos",
+            "vda",
+            "mount -t btrfs -o subvol=@/.snapshots/3/snapshot /dev/sdq3 /mnt/bko-target",
+        ),
+        (
+            "steamos3",
+            "nvme0n1",
+            "mount -t btrfs -o compress-force=zstd /dev/sdq5 /mnt/bko-target",
+        ),
+    ] {
+        let b = built_on(&corpus(guest), &[(disk, "sdq")], &[]);
+        assert_one_is!(steps(&b, Stage::Mount), want, "{guest}");
     }
 }

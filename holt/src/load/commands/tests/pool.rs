@@ -30,6 +30,27 @@ fn zpool_create(v: &Value) -> String {
     line_of(&assemble, "zpool create ").to_string()
 }
 
+/// The whole command, word for word: the pool's own properties and its features
+/// by -o, its root dataset's by -O; and under another name here (-t).
+#[test]
+fn a_pool_is_made_with_the_sources_properties_and_features() {
+    // autorewritten
+    let mut v = corpus("debian13-zfs");
+    without_label_hostid(&mut v);
+    let features =
+        json(r#"{"lz4_compress": "active", "longname": "enabled", "draid": "disabled"}"#);
+    set(&mut v, &format!("{DEBIANS_POOL}.features"), features);
+    let made = "-o ashift=12 -o autotrim=on -o feature@lz4_compress=enabled -o feature@longname=enabled -O mountpoint=/ -O compression=lz4 -O canmount=off -O xattr=on -O dnodesize=auto -O acltype=posix -O relatime=on -O normalization=formD -O utf8only=on -R /mnt/bko-target rpool";
+    assert_eq!(
+        zpool_create(&v),
+        format!("zpool create -f -d -o cachefile=none {made} /dev/vdb3")
+    );
+    assert_eq!(
+        line_of(&assemble(&renamed_plan(&v)), "zpool create "),
+        format!("zpool create -f -d -o cachefile=none -t rpool_bko {made} /dev/sdq3")
+    );
+}
+
 /// A legacy pool (version 28) is made at its version, named once, with no
 /// feature@ words, though its features are listed (as zpool get lists them)
 /// and its version is set locally too.
@@ -669,6 +690,26 @@ fn a_renamed_pools_rescan_is_by_its_name_here() {
     assert_eq!(assemble.matches("zfs load-key -L ").count(), 1);
     assert_lacks!(assemble, "zpool export rpool;");
     assert_lacks!(assemble, " rpool'\n");
+}
+
+/// Its mountpoint is inherited again, and then it is exported; neither where it
+/// isn't imported.
+#[test]
+fn close_exports_a_renamed_pool_with_its_own_mountpoint() {
+    // autorewritten
+    let mut v = corpus("ubuntu26-zfsmirror");
+    let root = dataset_mut(&mut v, "rpool");
+    set(root, "properties.mountpoint.source", "default");
+    let b = renamed_plan(&v);
+    let closers = b.stage(Stage::Close).iter().map(|c| c.argv.join(" "));
+    let of_pool = closers.filter(|c| c.contains("zfs inherit") || c.contains("zpool export"));
+    assert_eq!(
+        of_pool.collect::<Vec<_>>(),
+        [
+            "sh -c zpool list -H -o name rpool_bko >/dev/null 2>&1 || exit 0; zfs inherit mountpoint rpool_bko",
+            "sh -c zpool list -H -o name rpool_bko >/dev/null 2>&1 || { echo 'rpool_bko: not imported, nothing to export'; exit 0; }; i=0; until udevadm settle; zpool export rpool_bko; do i=$((i + 1)); [ $i -lt 5 ] || exit 1; sleep 1; done",
+        ]
+    );
 }
 
 /// The boot stage's `zfs set keylocation` and `zpool set cachefile` name the

@@ -72,6 +72,25 @@ fn mkfs_xfs_keeps_the_size_the_groups_and_the_stripe() {
     assert_lacks!(command, "agcount");
 }
 
+/// The whole command of an old one (V4), with a label, names whose case doesn't
+/// count, stripes, and its log on another device.
+#[test]
+fn mkfs_xfs_is_told_all_that_the_superblock_says() {
+    // autorewritten
+    let c = json(
+        r#"{"uuid":"u1","label":"data","block_size":4096,"sector_size":512,"inode_size":256,"dir_block_size":8192,"imax_pct":25,
+            "blocks":1048576,"ag_blocks":262144,"stripe_unit":16,"stripe_width":48,"log_blocks":16384,"log_version":2,"log_stripe_unit":65536,
+            "version_flags":["asciici"],"features":["lazysbcount","ftype"]}"#,
+    );
+    let start = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,uuid=u1,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,projid32bit=0,maxpct=25 -n ftype=1,size=8192,parent=0,version=ci -b size=4096 -s size=512 -d size=4294967296,agsize=1073741824,sunit=128,swidth=384 -l lazy-count=1";
+    let end = "version=2,su=65536 -L data /dev/x";
+    assert_eq!(
+        command(&c, Some("/dev/log")),
+        format!("{start},logdev=/dev/log,{end}")
+    );
+    assert_eq!(command(&c, None), format!("{start},size=67108864,{end}"));
+}
+
 /// As --reformat's XFS is, and the kernel check's scratch image.
 #[test]
 fn mkfs_xfs_keeps_the_number_of_groups_where_the_sizes_arent_known() {

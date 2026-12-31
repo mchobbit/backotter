@@ -7,8 +7,8 @@ use crate::load::Stage;
 use crate::load::commands::Built;
 use crate::load::commands::cmd::Cmd;
 use crate::load::commands::mkfs::{
-    bcachefs_version, grub_env_block, jfs_tune, jfs_version1, mkfs_bcachefs, mkfs_f2fs, mkfs_jfs,
-    mkfs_nilfs2, nilfs_tune,
+    bcachefs_version, grub_env_block, jfs_tune, jfs_version1, mkfs_bcachefs, mkfs_btrfs, mkfs_f2fs,
+    mkfs_jfs, mkfs_nilfs2, mkswap, nilfs_tune,
 };
 use crate::load::layout::sample;
 
@@ -26,6 +26,15 @@ fn nilfs2_is_made_with_the_sources_geometry_and_uuid() {
     assert_eq!(
         nilfs_tune("/dev/vdb3", &content).unwrap().join(" "),
         "nilfs-tune -U 64962903-fd78-434b-9633-b73fd5eba5e8 /dev/vdb3"
+    );
+}
+
+#[test]
+fn nilfs2_is_made_with_the_sources_label_and_features() {
+    let content = json(r#"{"type": "nilfs2", "label": "data", "features": ["block_count"]}"#);
+    assert_eq!(
+        mkfs_nilfs2("/dev/vdb3", &content).join(" "),
+        "mkfs.nilfs2 -f -q -L data -O block_count /dev/vdb3"
     );
 }
 
@@ -58,6 +67,16 @@ fn bcachefs_is_made_as_the_sources() {
     assert_eq!(
         mkfs_bcachefs("/dev/vdb3", &content).join(" "),
         "bcachefs format --force --no_initialize --version=1037 --uuid=c9cbba71-4054-4849-a19c-e7d40fb5b1e4 --block_size=4096 --btree_node_size=262144 --metadata_checksum=crc32c --data_checksum=crc32c --str_hash=siphash /dev/vdb3"
+    );
+}
+
+#[test]
+fn bcachefs_is_made_with_the_sources_label_compression_and_acls() {
+    let content =
+        json(r#"{"type": "bcachefs", "label": "data", "compression": "lz4", "acl": true}"#);
+    assert_eq!(
+        mkfs_bcachefs("/dev/vdb3", &content).join(" "),
+        "bcachefs format --force --no_initialize --fs_label=data --compression=lz4 --acl /dev/vdb3"
     );
 }
 
@@ -114,6 +133,50 @@ fn f2fs_is_made_with_the_sources_encoding() {
     assert_eq!(
         mkfs_f2fs("/dev/vdb3", &content).join(" "),
         "mkfs.f2fs -f -q -O casefold -C utf8 /dev/vdb3"
+    );
+}
+
+#[test]
+fn f2fs_is_made_with_the_sources_label_and_geometry() {
+    let content = json(
+        r#"{"type": "f2fs", "uuid": "u1", "label": "data", "features": [], "segments_per_section": 2, "sections_per_zone": 4}"#,
+    );
+    assert_eq!(
+        mkfs_f2fs("/dev/vdb3", &content).join(" "),
+        "mkfs.f2fs -f -q -U u1 -l data -s 2 -z 4 /dev/vdb3"
+    );
+}
+
+/// The device's own UUID can be set for a single device only.
+#[test]
+fn btrfs_is_made_as_the_sources() {
+    // autorewritten
+    let content = json(
+        r#"{"uuid": "u1", "label": "data", "features": ["mixed_groups", "extended_iref", "no_holes"], "compat_ro_features": ["free_space_tree"],
+            "checksum": "xxhash", "node_size": 4096, "sector_size": 4096, "device": {"uuid": "d1"}}"#,
+    );
+    let fs = json(r#"{"allocation_profiles": {"data": ["single"], "metadata": ["dup"]}}"#);
+    let command = |devs: &[&str]| {
+        let devs: Vec<String> = devs.iter().map(ToString::to_string).collect();
+        mkfs_btrfs(&devs, &content, &fs).join(" ")
+    };
+    let made = "mkfs.btrfs -f -O extref,^skinny-metadata,no-holes,^raid56,^raid1c34,^zoned,^squota,free-space-tree,^block-group-tree -U u1 -L data --csum xxhash -n 4096 -s 4096 --mixed -d single -m dup";
+    assert_eq!(
+        command(&["/dev/x1"]),
+        format!("{made} --device-uuid d1 /dev/x1")
+    );
+    assert_eq!(
+        command(&["/dev/x1", "/dev/x2"]),
+        format!("{made} /dev/x1 /dev/x2")
+    );
+}
+
+#[test]
+fn swap_is_made_with_the_sources_label_and_page_size() {
+    let content = json(r#"{"uuid": "u1", "label": "SWAP", "page_size": 16384}"#);
+    assert_eq!(
+        mkswap("/dev/vdb2", &content).join(" "),
+        "mkswap -U u1 -L SWAP --pagesize 16384 /dev/vdb2"
     );
 }
 

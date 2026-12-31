@@ -1,14 +1,38 @@
-//! Tests of commands/vg.rs: a volume group's seqno.
+//! Tests of commands/vg.rs: a volume group's commands, and its seqno.
 
 use super::{
-    at_mut, err_of, fakes, lv_mut, run_script_in, set, shells, vg_plan, vg_plan_fitted, vg0,
-    vg0_read_only,
+    at_mut, built_from, corpus, err_of, fakes, lv_mut, run_script_in, set, shells, steps, unset,
+    vg_plan, vg_plan_fitted, vg0, vg0_read_only,
 };
 use crate::json::Value;
 use crate::load::commands::lvmtext::{vg_metadata, vg_metadata_at};
 use crate::load::commands::vg::{restore_seqno, seqno_check};
+use crate::load::{RUN_DIR, Stage};
 use crate::probe::lvm::sample::thin_vg;
 use crate::testutil::TempDir;
+
+/// The whole commands, word for word.
+#[test]
+fn a_group_is_made_with_the_sources_uuids_and_metadata() {
+    // autorewritten
+    let mut assemble = steps(&built_from(&corpus("rocky10-lvm"), &[]), Stage::Assemble);
+    assemble.retain(|c| !c.is_empty()); // (The metadata file has no words.)
+    let (lvm, file) = (
+        "--devicesfile  --devices /dev/vdb3",
+        format!("{RUN_DIR}/lvm/rl_host-1.vg"),
+    );
+    assert_eq!(
+        assemble,
+        [
+            format!("mkdir -p -m 700 {RUN_DIR}/lvm"),
+            format!(
+                "pvcreate {lvm} --uuid bkoLVM-0000-0000-0000-0000-0000-000001 --restorefile {file} /dev/vdb3"
+            ),
+            format!("vgcfgrestore {lvm} --file {file} rl_host-1"),
+            format!("vgchange {lvm} --activate y rl_host-1"),
+        ]
+    );
+}
 
 /// The metadata file that the plan for the group VG writes, where the fit
 /// changed the groups FITTED.
@@ -139,7 +163,7 @@ fn a_thin_pool_is_made_with_the_sources_geometry_and_flags() {
     set(striped, "segments.0.stripe_count", 2u64);
     set(striped, "segments.0.stripe_size", 128u64);
     let root = lv_mut(&mut vg, "root");
-    set(root, "segments.0.zero_new_blocks", Value::Null);
+    unset(root, "segments.0.zero_new_blocks");
     set(
         root,
         "status",
@@ -155,6 +179,30 @@ fn a_thin_pool_is_made_with_the_sources_geometry_and_flags() {
     let when_full = format!("lvchange {lvm} --errorwhenfull y vos-root/root");
     assert_eq!(steps[1], when_full);
     assert_eq!(steps[2..], thin_lvs);
+}
+
+/// lvcreate doesn't take --setautoactivation for them.
+#[test]
+fn a_thin_lv_is_made_with_its_tags_and_then_without_autoactivation() {
+    // autorewritten
+    let mut vg = thin_vg();
+    let a = lv_mut(&mut vg, "root-a");
+    set(a, "tags", vec!["one", "two"]);
+    set(
+        a,
+        "status",
+        vec!["READ", "WRITE", "VISIBLE", "NOAUTOACTIVATE"],
+    );
+    let lvm = "--devicesfile  --devices <>";
+    assert_eq!(
+        thin_steps(&vg)[1..3],
+        [
+            format!(
+                "lvcreate {lvm} --type thin -V 19456m -n root-a --thinpool root --addtag one --addtag two vos-root"
+            ),
+            format!("lvchange {lvm} --setautoactivation n vos-root/root-a"),
+        ]
+    );
 }
 
 /// Close's seqno check, run by sh with a fake vgs: silent at the source's

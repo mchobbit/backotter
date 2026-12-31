@@ -3,7 +3,7 @@
 
 use super::{
     at_mut, built_from, corpus, every_step, json, lv_mut, renamed_all, set, swapped_all, text,
-    vg_plan, vg0, vg0_read_only,
+    unset, vg_plan, vg0, vg0_read_only,
 };
 use crate::json::Value;
 use crate::load::commands::lvmtext::{LvAttrs, Thin, ThinLv, ThinPool, thin_of, vg_metadata};
@@ -348,7 +348,7 @@ fn thin_lvs_are_in_device_id_order() {
 fn a_thin_pools_flags_are_kept() {
     // autorewritten
     // lvm2 writes zero_new_blocks only when it is on.
-    let vg = with_segment("root", "zero_new_blocks", Value::Null);
+    let vg = edited(|vg| unset(lv_mut(vg, "root"), "segments.0.zero_new_blocks"));
     assert!(!pool_of(&vg).zero);
 
     let full = vec!["READ", "WRITE", "VISIBLE", "ERROR_WHEN_FULL"];

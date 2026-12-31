@@ -335,6 +335,30 @@ fn mkfs_fat_on_a_whole_disk_has_the_sources_count() {
     );
 }
 
+/// The whole command of a FAT16 in a partition, and of a FAT32 on a whole
+/// disk, each with a label.
+#[test]
+fn mkfs_fat_is_told_all_that_the_boot_sector_says() {
+    // autorewritten
+    let in_a_partition = json(
+        r#"{"fat_bits": 16, "uuid": "BC00-0001", "label": "ESP", "bytes_per_sector": 512, "sectors_per_cluster": 16, "fats": 2, "fat_sectors": 256,
+            "reserved_sectors": 16, "root_entries": 512, "hidden_sectors": 2048, "media": "0xf8"}"#,
+    );
+    assert_eq!(
+        mkfs_fat("/dev/x1", &in_a_partition).join(" "),
+        "mkfs.fat -F 16 -i BC000001 -n ESP -S 512 -s 16 -f 2 -R 16 -r 512 -h 2048 -M 0xf8 /dev/x1"
+    );
+    let on_a_disk = json(
+        r#"{"fat_bits": 32, "uuid": "BC00-0002", "label": "STICK", "bytes_per_sector": 512, "sectors_per_cluster": 8, "fats": 2, "fat_sectors": 1023,
+            "reserved_sectors": 32, "root_entries": 0, "hidden_sectors": 0, "backup_boot_sector": 6, "media": "0xf8", "total_sectors": 1000004,
+            "heads": 16, "sectors_per_track": 63, "mbr": {"disk_signature": "5a3cf017", "entries": []}}"#,
+    );
+    assert_eq!(
+        mkfs_fat("/dev/x", &on_a_disk).join(" "),
+        "mkfs.fat -I -a -F 32 -i BC000002 -n STICK -S 512 -s 8 -f 2 -R 32 -h 0 -g 16/63 -M 0xf8 -b 6 /dev/x 500002"
+    );
+}
+
 #[test]
 fn a_fat_in_a_partition_is_told_no_size() {
     let c = json(

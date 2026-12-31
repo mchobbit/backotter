@@ -22,6 +22,22 @@ fn mke2fs_of(fields: &str) -> String {
     mke2fs("/dev/x", &ext4).join(" ")
 }
 
+/// The whole command, word for word.
+#[test]
+fn mke2fs_is_told_all_that_the_superblock_says() {
+    // autorewritten
+    let command = mke2fs_of(
+        r#""uuid": "u1", "label": "data", "features": ["extent", "64bit", "flex_bg", "bigalloc", "resize_inode", "orphan_file"],
+            "block_size": 4096, "blocks": 1048576, "inode_size": 256, "inodes": 65536, "cluster_size": 65536,
+            "blocks_per_group": 524288, "flex_bg_size": 16, "errors_behavior": "remount-ro", "hash_seed": "s1",
+            "raid_stride": 128, "raid_stripe_width": 256, "descriptor_size": 64, "reserved_gdt_blocks": 1, "orphan_file_blocks": 32"#,
+    );
+    assert_eq!(
+        command,
+        "mke2fs -F -q -t ext4 -O none,extent,64bit,flex_bg,bigalloc,resize_inode,orphan_file -U u1 -L data -b 4096 -I 256 -N 65536 -C 65536 -g 32768 -G 16 -e remount-ro -E hash_seed=s1,stride=128,stripe_width=256,desc_size=64,resize=4194304,orphan_file_size=32 /dev/x 4194304k"
+    );
+}
+
 /// -E resize= gives the source's reserved GDT blocks to the block: each case
 /// was made by mke2fs 1.47.2 with this resize= and read back (cinqcent,
 /// 2026-11-17).  With 1 KiB blocks the old + first data block asked for one

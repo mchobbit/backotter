@@ -113,6 +113,11 @@ fn a_single_disk_beside_a_group_stays_its_own_vdev() {
         made_of(&[vdev("raidz1", &[&a, &b, &c]), d.clone()], &[]),
         ["raidz1 /dev/vda3 /dev/vdb3 /dev/vdc3", "/dev/vdd3"]
     );
+    // Named without its parity.
+    assert_eq!(
+        made_of(&[vdev("raidz", &[&a, &b, &c])], &[]),
+        ["raidz1 /dev/vda3 /dev/vdb3 /dev/vdc3"]
+    );
 
     let mut v = mirror_with(&[a, b.clone(), c.clone(), d.clone()], &[]);
     without_label_hostid(&mut v);

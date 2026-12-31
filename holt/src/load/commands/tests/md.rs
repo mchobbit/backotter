@@ -45,6 +45,41 @@ fn create_of(b: &Built) -> (Vec<&str>, Vec<&str>) {
 
 const FOUR: [&str; 4] = ["/dev/vda2", "/dev/vdb2", "/dev/vdc2", "/dev/vdd2"];
 
+/// The whole command, word for word.
+#[test]
+fn md_create_is_told_all_that_the_superblock_says() {
+    let b = plan_onto_itself(&with_members(&[]));
+    let create = step_of(&b, Stage::Assemble, &["mdadm", "--create"]);
+    assert_eq!(
+        create.argv.join(" "),
+        "mdadm --create /dev/md/0 --run --assume-clean --metadata=1.2 --level=raid10 --raid-devices=4 --chunk=512K --layout=n2 --uuid=bc000000:00004000:80000000:00000004 --homehost=ubuntu-server --name=0 --data-offset=9216K --bitmap=none /dev/vda2 /dev/vdb2 /dev/vdc2 /dev/vdd2"
+    );
+}
+
+/// mdadm makes an array of one device only with --force.
+#[test]
+fn a_mirror_of_one_disk_is_made_with_force() {
+    // autorewritten
+    let mut v = corpus("ubuntu26-raid");
+    let array = at_mut(&mut v, "storage.md_arrays.0");
+    for one in ["slaves", "md.members"] {
+        at_mut(array, one).as_array_mut().unwrap().truncate(1);
+    }
+    set(array, "md.level", "raid1");
+    set(array, "md.raid_disks", 1u64);
+    set(
+        partition_content(&mut v, "vda2"),
+        "write_intent_bitmap",
+        true,
+    );
+    let b = plan_onto_itself(&v);
+    let create = step_of(&b, Stage::Assemble, &["mdadm", "--create"]);
+    assert_eq!(
+        create.argv.join(" "),
+        "mdadm --create /dev/md/0 --run --assume-clean --metadata=1.2 --level=raid1 --force --raid-devices=1 --uuid=bc000000:00004000:80000000:00000004 --homehost=ubuntu-server --name=0 --data-offset=9216K --bitmap=internal /dev/vda2"
+    );
+}
+
 /// A hot spare is one of the devices `mdadm --create` is given, so it must
 /// be counted (--spare-devices): mdadm otherwise refuses ("You have listed
 /// more devices (5) than are in the array(4)!"), after the partition stage
@@ -216,9 +251,15 @@ fn audit_r2fields5_md_keeps_its_write_journal() {
 fn md_layouts_have_mdadms_names() {
     // autorewritten
     for (level, layout, name) in [
+        ("raid5", 0, Some("left-asymmetric")),
+        ("raid5", 1, Some("right-asymmetric")),
         ("raid5", 2, Some("left-symmetric")),
+        ("raid5", 3, Some("right-symmetric")),
+        ("raid4", 4, Some("parity-first")),
+        ("raid4", 5, Some("parity-last")),
         ("raid10", 0x102, Some("n2")),
         ("raid10", 0x201, Some("f2")),
+        ("raid10", 0x10201, Some("o2")),
         ("raid1", 0, None),
     ] {
         let is = md_layout_name(level, layout);

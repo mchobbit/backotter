@@ -29,9 +29,11 @@
 //!   still finds blobs or trees missing: those are what make rustic-bko's
 //!   prune refuse the repository ("Blob ID ... is missing in index
 //!   files").  One whose blobs a later backup wrote again is whole and
-//!   kept.  The run's own is made after every snapshot `check --repair`
-//!   tagged (the tag was there before the run began), whatever the clocks
-//!   stamped; no snapshot's time decides it.  That rests on one
+//!   kept; so is any while the repository has a pack that the index doesn't
+//!   name (index files lost), as its blobs may be there.  The run's own is
+//!   made after every snapshot `check --repair` tagged (the tag was there
+//!   before the run began), whatever the clocks stamped; no
+//!   snapshot's time decides it.  That rests on one
 //!   repository per machine (the store's layout: a folder per install
 //!   ID; the run's lock, `/run/backotter/bko-backup.lock`, is the
 //!   machine's) and the group being the host name with no label.  When
@@ -755,7 +757,7 @@ fn hold(snaps: &[Snapshot], sel: &Selection, why: &str, say: &mut dyn FnMut(&str
     };
     let ids: Vec<String> = sel.damaged.iter().map(with_time).collect();
     say(&format!(
-        "{} bko-damaged snapshot(s) kept until the next due prune ({why}): {}; then each is forgotten if a check still finds its blobs missing",
+        "{} bko-damaged snapshot(s) kept until the next due prune ({why}): {}; then each is forgotten if a check still finds its blobs missing and the index names every pack in the repository",
         ids.len(),
         ids.join("; ")
     ));
@@ -980,9 +982,10 @@ impl Work<'_> {
     }
 
     /// Each of SEL's `damaged` still in SNAPS checked without
-    /// `--read-data`: in `go` when it still misses blobs or trees, else in
-    /// `stay`, which has SEL's `PARTIAL_RUN` ones from the start.  An ID listed
-    /// twice can come to be in both.
+    /// `--read-data`: in `go` when it still misses blobs or trees and the index
+    /// names every pack in the repository, else in `stay`, which has SEL's
+    /// `PARTIAL_RUN` ones from the start.  An ID listed twice can come to be in
+    /// both.
     fn check_damaged(self, snaps: &[Snapshot], sel: &Selection) -> Result<Checks, Stop> {
         // autorewritten
         let mut go: Vec<Doomed> = Vec::new();
@@ -992,6 +995,8 @@ impl Work<'_> {
             .filter(|(_, why)| why.contains(&PARTIAL_RUN))
             .map(|(id, _)| (id.clone(), PARTIAL_WHY.to_string()))
             .collect();
+        // Asked once a snapshot misses something: why it stays, or None.
+        let mut left: Option<Option<String>> = None;
         for id in &sel.damaged {
             let Some(s) = snaps.iter().find(|s| &s.id == id) else {
                 continue;
@@ -1007,7 +1012,19 @@ impl Work<'_> {
                     continue;
                 }
             };
-            match lost(&checked) {
+            let found = lost(&checked);
+            if found == Lost::Data {
+                let why = match left.take() {
+                    Some(why) => why,
+                    None => self.packs_left_out()?,
+                };
+                if let Some(why) = left.insert(why) {
+                    let missing = missing_said(&checked);
+                    stay.push((id.clone(), format!("bko-damaged, {missing}, {why}")));
+                    continue;
+                }
+            }
+            match found {
                 // DECISION(damaged-backup-forgotten): a damaged backup goes once a later one is
                 // checked and a prune is due. Alternative: keep it until the user deletes it, as
                 // its other files can still be read. User, 2026-12-22.
@@ -1028,6 +1045,23 @@ impl Work<'_> {
             }
         }
         Ok(Checks { go, stay })
+    }
+
+    /// Why a snapshot that misses blobs or trees stays all the same: they may be
+    /// in packs that the index doesn't name (index files lost).  None: the
+    /// index names every pack.
+    fn packs_left_out(self) -> Result<Option<String>, Stop> {
+        match self.r.unindexed_packs() {
+            Ok(packs) if packs.is_empty() => Ok(None),
+            Ok(packs) => Ok(Some(format!(
+                "which may be in {} pack(s) that the index doesn't name: kept; `bko-backup check --repair` takes in those it can read (move one that it can't out of the repository's data folder, and keep it)",
+                packs.len()
+            ))),
+            Err(e) if e.interrupted() => Err(interrupted("list packs", &e)),
+            Err(e) => Ok(Some(format!(
+                "and whether the index names every pack couldn't be told ({e}): kept this run"
+            ))),
+        }
     }
 
     /// DOOMED forgotten.  Each one's record in run.log is a line before the
@@ -1272,7 +1306,7 @@ fn preview_forget(
     each("would forget", snaps, &sel, say);
     for s in &damaged_going {
         say(&format!(
-            "would forget snapshot {} ({}, bko-damaged) at the next due prune after a checked run, if a check then still finds its blobs missing: it can't be restored whole while they are (its other files could, and go with it), and kept it makes the prune refuse; kept if a later backup wrote them again, or if that run is partial:N and it is stamped at or after the newest complete checked one",
+            "would forget snapshot {} ({}, bko-damaged) at the next due prune after a checked run, if a check then still finds its blobs missing and the index names every pack in the repository: it can't be restored whole while they are (its other files could, and go with it), and kept it makes the prune refuse; kept if a later backup wrote them again, or if that run is partial:N and it is stamped at or after the newest complete checked one",
             s.id, s.time
         ));
     }
@@ -1299,7 +1333,7 @@ fn preview_forget(
 mod tests {
     use super::*;
     use crate::rustic::{Cache, Checked, Repo, Rustic, parse};
-    use bko_holt::testutil::TempDir;
+    use bko_holt::testutil::{TempDir, executable};
     use std::sync::atomic::AtomicBool;
 
     /// The tags of a snapshot `check --repair` found damaged.
@@ -2443,13 +2477,96 @@ mod tests {
         assert_eq!(
             said(|say| hold(&snaps, &sel, "the prune isn't due", say)),
             [format!(
-                "2 bko-damaged snapshot(s) kept until the next due prune (the prune isn't due): {} (2026-12-01T02:00:00Z); {} (?); then each is forgotten if a check still finds its blobs missing",
+                "2 bko-damaged snapshot(s) kept until the next due prune (the prune isn't due): {} (2026-12-01T02:00:00Z); {} (?); then each is forgotten if a check still finds its blobs missing and the index names every pack in the repository",
                 id(1),
                 id(2)
             )]
         );
         sel.damaged.clear();
         assert!(said(|say| hold(&snaps, &sel, "why", say)).is_empty());
+    }
+
+    /// A damaged snapshot that misses a blob, just before a due prune: it goes
+    /// only when the index names every pack in the repository.
+    #[test]
+    fn a_damaged_one_stays_while_a_pack_is_in_no_index() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let t = TempDir::new("bkob-forget-packs");
+        // The stand-in for rustic-bko lists what `packs` and `index` have.
+        let exe = t.path().join("rustic-bko");
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+case "$*" in
+*check*)
+    echo '[ERROR] file "f" blob a189d4ee is missing in index' >&2
+    echo '[ERROR] check found errors!' >&2
+    exit 1 ;;
+*"list packs") cat packs ;;
+*"list indexpacks") sed 's/.*/Data & 9 x/' index ;;
+esac
+"#;
+        std::fs::write(&exe, script).unwrap();
+        executable(&exe);
+        let repo = Repo::rest("rest:http://nas/r").unwrap();
+        let mut r = Rustic::new(&exe, &t.path().join("run"), "/pw", repo, Cache::None).unwrap();
+        let snaps = [dec(1, 1, 2, &DAMAGED), dec(2, 2, 2, &DAMAGED)];
+        let sel = Selection {
+            damaged: ids([1, 2]),
+            ..Selection::default()
+        };
+        // The IDs that go; then those that stay, each with why.
+        let checked = |r: &Rustic| {
+            let work = Work {
+                r,
+                dir: t.path(),
+                repository_id: "r",
+                host: "h",
+                keep: &POLICY,
+                now: 0,
+            };
+            let Checks { go, stay } = work.check_damaged(&snaps, &sel)?;
+            let go: Vec<String> = go.into_iter().map(|d| d.id).collect();
+            Ok::<_, Stop>((go, stay))
+        };
+        let put = |name: &str, packs: &[&str]| {
+            let lines: String = packs.iter().map(|p| p.repeat(64) + "\n").collect();
+            std::fs::write(t.path().join(name), lines).unwrap();
+        };
+
+        put("packs", &["a", "b"]);
+        put("index", &["a"]);
+        let (go, stay) = checked(&r).unwrap();
+        assert!(go.is_empty(), "{go:?}");
+        assert_eq!(
+            stay.iter().map(|s| s.0.clone()).collect::<Vec<_>>(),
+            ids([1, 2])
+        );
+        let why = "bko-damaged, still missing 1 blob(s), which may be in 1 pack(s) that the index doesn't name: kept; ";
+        assert!(stay.iter().all(|s| s.1.starts_with(why)), "{stay:?}");
+
+        put("index", &["a", "b"]);
+        assert_eq!(checked(&r).unwrap(), (ids([1, 2]), Vec::new()));
+
+        // The packs can't be listed: not taken for none left out.
+        std::fs::remove_file(t.path().join("packs")).unwrap();
+        let (go, stay) = checked(&r).unwrap();
+        assert!(go.is_empty(), "{go:?}");
+        let why = "bko-damaged, still missing 1 blob(s), and whether the index names every pack couldn't be told (";
+        assert_eq!(stay.len(), 2);
+        assert!(stay.iter().all(|s| s.1.starts_with(why)), "{stay:?}");
+
+        // A signal while they are listed ends the run.
+        r.stop_on(&STOP);
+        let work = Work {
+            r: &r,
+            dir: t.path(),
+            repository_id: "r",
+            host: "h",
+            keep: &POLICY,
+            now: 0,
+        };
+        let stop = work.packs_left_out().unwrap_err();
+        assert_eq!((stop.exit, stop.code), (Exit::Failed, "interrupted"));
     }
 
     /// A rustic-bko that can't be started: step 14 can't list the

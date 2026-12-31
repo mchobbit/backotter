@@ -13,11 +13,14 @@
 //! 1. The whole repository is read, and the damage found marked at once.
 //!    When every backup is tagged `bko-damaged` and the index lacks a tree
 //!    of one, each pack the index names is read by its name, or a repair
-//!    stopped after step 4 could never be finished.  When the index lacks a
-//!    tree and the repository has a pack that the index doesn't name (index
-//!    files lost), `repair index` comes before all else, as the tree may be
-//!    in it.  A pack it can't take in stops a repair whose every backup is
-//!    tagged, the mark as it is.
+//!    stopped after step 4 could never be finished.  When no pack is damaged,
+//!    the index lacks a blob or a tree (or a snapshot is tagged
+//!    `bko-damaged`) and the repository has a pack that the index doesn't
+//!    name (index files lost), `repair index` comes before all else, as what
+//!    is missing may be in it.  A pack it can't take in stops the repair
+//!    before a snapshot is tagged, the mark as it is; but not when the mark
+//!    names a pack that is gone from the repository, as a repair that was
+//!    stopped leaves it: what is missing went with that one.
 //! 2. That read stands for any read owed: `bko-read-owed` is removed, then
 //!    `read-all` and `read-packs`.
 //! 3. The packs that failed it are taken out of the index, inside Run step
@@ -32,7 +35,8 @@
 //! The next backup uploads again the missing blobs of files still on the
 //! machine.  The first due prune after a checked backup forgets this tool's
 //! damaged snapshots of its group that still miss blobs or trees (open
-//! question 19, changed 2026-12-22), and keeps those whole again.  Never
+//! question 19, changed 2026-12-22), and keeps those whole again, and all of
+//! them while the repository has a pack the index doesn't name.  Never
 //! `repair snapshots`.
 //!
 //! Taking a pack out: on a local repository its file is moved out of `repo/`
@@ -174,7 +178,7 @@ fn repair(
         c,
         by_name,
         mut tagged,
-    } = read_whole(o, rep)?;
+    } = read_whole(o, dir, rep)?;
     let damaged = mark_found(o, dir, &c, by_name, rep)?;
     all_were_read(&c)?;
 
@@ -209,7 +213,7 @@ fn repair(
     }
     owed::clear_damage(dir).map_err(|e| failed("state", e))?;
     rep.say(&format!(
-        "repaired: {} pack(s) taken out of the index, {} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",
+        "repaired: {} pack(s) taken out of the index, {} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again, and all of them while the repository has a pack that the index doesn't name",
         damaged.len(),
         tagged.len()
     ));
@@ -231,41 +235,61 @@ struct WholeRead {
 
 /// Step 1's read made.
 ///
-/// A tree the index lacks may be in a pack that the index doesn't name (index
-/// files lost): `repair index` takes those in, and all is read again, before
-/// any snapshot is tagged for what only the index had lost.  It writes no pack,
-/// so no read is owed for it.
+/// A blob or a tree the index lacks may be in a pack that the index doesn't
+/// name (index files lost): `repair index` takes those in, and all is read
+/// again, before any snapshot is tagged for what only the index had lost.  It
+/// takes them in for a snapshot tagged before too (this read names none of
+/// those): step 14 keeps them all while there is such a pack.  All is read
+/// again then as well, once it took one in: the read before it didn't cover
+/// that pack, and the index may now name it for a good backup's blobs.
 ///
 /// A snapshot whose tree is gone from the index (a repair was stopped after
 /// its `repair index`) ends rustic-bko's check before it reads any data.
 /// Such a check stands for nothing: step 4 comes first then, and the read
 /// is made again without that snapshot.  When every backup is tagged by
 /// then no snapshot is left to name, and a check of them all would stop at
-/// that tree again: the packs are read by name (once `all_indexed`).  Not
-/// when the first check names damaged packs all the same (`Rustic::check`
-/// then read the packs by name): those go first.
+/// that tree again: the packs are read by name.  Not when
+/// the first check names damaged packs all the same (`Rustic::check` then
+/// read the packs by name): those go first.
 ///
 /// # Errors
 ///
-/// A check, `repair index` or a tag change failed; or packs that aren't in
-/// the index even then.
-fn read_whole(o: &Opened, rep: &mut Report) -> Result<WholeRead, Stop> {
+/// A check, `repair index` or a tag change failed; or `none_left_out`'s.
+fn read_whole(o: &Opened, dir: &Path, rep: &mut Report) -> Result<WholeRead, Stop> {
     // autorewritten
     let read =
         |snaps: &[Snapshot]| owed::whole_read(&o.r, snaps).map_err(|e| failed("check_failed", e));
     rep.say("reading the whole repository");
     let mut c = read(&o.snaps)?;
     let mut index_repaired = false;
-    if c.findings.missing_trees > 0 && c.findings.damaged().is_empty() {
-        let packs = unindexed(&o.r)?;
-        if !packs.is_empty() {
-            rep.say(&format!(
-                "a snapshot's trees aren't in the index, and nor are {} pack(s) in the repository: `repair index` first, then the whole repository read again",
-                packs.len()
-            ));
+    let tagged_before = o.snaps.iter().any(|s| s.has_tag(DAMAGED_TAG));
+    if index_lacks(&c) || (tagged_before && c.findings.damaged().is_empty()) {
+        let mut left = unindexed(&o.r)?;
+        if !left.is_empty() {
+            let lacking = index_lacks(&c);
+            rep.say(&if lacking {
+                format!(
+                    "a snapshot's blobs or trees aren't in the index, and nor are {} pack(s) in the repository: `repair index` first, then the whole repository read again",
+                    left.len()
+                )
+            } else {
+                format!(
+                    "{} pack(s) in the repository aren't in the index, and may have what a snapshot tagged bko-damaged is missing: `repair index` takes in those it can read, and if there are any the whole repository is read again",
+                    left.len()
+                )
+            });
             o.r.repair_index().map_err(|e| failed("repair_index", e))?;
-            c = read(&o.snaps)?;
             index_repaired = true;
+            let before = left.len();
+            left = unindexed(&o.r)?;
+            if lacking || left.len() < before {
+                c = read(&o.snaps)?;
+            }
+        }
+        // Blobs that only tagged snapshots miss are no bar: none is left to tag.
+        let to_tag = !owed::whole_read_ids(&o.snaps).is_empty();
+        if index_lacks(&c) && (to_tag || c.findings.missing_trees > 0) {
+            none_left_out(o, dir, &left, rep)?;
         }
     }
     if c.findings.missing_trees == 0 || !c.findings.damaged().is_empty() {
@@ -287,7 +311,6 @@ fn read_whole(o: &Opened, rep: &mut Report) -> Result<WholeRead, Stop> {
     let snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
     let (c, by_name) = match snaps.last() {
         Some(newest) if owed::whole_read_ids(&snaps).is_empty() => {
-            all_indexed(o)?;
             rep.say(
                 "every backup is tagged bko-damaged, and trees of one are no longer in the index: every pack in the index is read by its name",
             );
@@ -318,28 +341,62 @@ fn unindexed(r: &Rustic) -> Result<Vec<String>, Stop> {
     r.unindexed_packs().map_err(|e| failed("list_packs", e))
 }
 
-/// Ok when the index, once `repair index` has run, names every pack the
-/// repository has.
+/// Whether the check C found blobs or trees that the index lacks, and no
+/// damaged pack: the index may be all that lost them.
+fn index_lacks(c: &Checked) -> bool {
+    let found = &c.findings;
+    (found.missing_blobs > 0 || found.missing_trees > 0) && found.damaged().is_empty()
+}
+
+/// Ok when LEFT, the packs the repository has that the index doesn't name once
+/// `repair index` has run, is empty; or when the mark in DIR says where the
+/// missing blobs or trees went (`taken_out_before`), or a leftover of a backup
+/// cut short would stop such a repair for good.
 ///
 /// # Errors
 ///
-/// It doesn't: the trees it lacks may be in the others.  Were the mark to go
-/// now, the next due prune would forget snapshots that those packs, mended,
-/// could make whole.
-fn all_indexed(o: &Opened) -> Result<(), Stop> {
-    let packs = unindexed(&o.r)?;
-    if packs.is_empty() {
+/// Neither: what is missing may be in LEFT.  Were the snapshots tagged and the
+/// mark to go now, backups that those packs, mended, could make whole would
+/// count as damaged.
+fn none_left_out(o: &Opened, dir: &Path, left: &[String], rep: &mut Report) -> Result<(), Stop> {
+    if left.is_empty() {
+        return Ok(());
+    }
+    let what = format!(
+        "{} pack(s) in the repository aren't in the index even after `repair index` ({})",
+        left.len(),
+        some_of(left)
+    );
+    if taken_out_before(o, dir)? {
+        rep.say(&format!(
+            "{what}; the repair goes on, as a damaged pack is gone from the repository already"
+        ));
         return Ok(());
     }
     Err(failed(
         "packs_not_indexed",
         format!(
-            "{} pack(s) in the repository aren't in the index even after `repair index` ({}), so the missing trees may be in them: the repair stops here, and no pack was taken out; `repair index` says why it can't read them: run it with the rustic-bko that bko-backup uses ({}), this repository and its password",
-            packs.len(),
-            some_of(&packs),
+            "{what}, so the missing blobs or trees may be in them: the repair stops here, no snapshot was tagged and no pack was taken out; `repair index` says why it can't read them: run it with the rustic-bko that bko-backup uses ({}), this repository and its password; if they can't be mended, move these pack files out of the repository's data folder (keep them) and run `bko-backup check --repair` again",
             o.programs.rustic.name().display()
         ),
     ))
+}
+
+/// Whether the damage mark in DIR names a pack that the repository no longer
+/// has: a repair that was stopped took it out, or the drive lost it.  A mark
+/// that can't be read names none.
+///
+/// # Errors
+///
+/// The packs couldn't be listed.
+fn taken_out_before(o: &Opened, dir: &Path) -> Result<bool, Stop> {
+    let Ok(Some(mark)) = owed::damage(dir, &o.repository_id) else {
+        return Ok(false);
+    };
+    let there = o.r.list_packs().map_err(|e| failed("list_packs", e))?;
+    // A pack may be marked by its first digits alone.
+    let gone = |named: &String| !there.iter().any(|p| p.starts_with(named.as_str()));
+    Ok(mark.packs.iter().any(gone))
 }
 
 /// The packs that failed the whole read C (`BY_NAME`: as `WholeRead` has
@@ -494,7 +551,7 @@ fn tag_lost(r: &Rustic, rep: &mut Report) -> Result<BTreeSet<Backup>, Stop> {
                     .tag(&s.id, &as_damaged)
                     .map_err(|e| failed("tag_failed", e))?;
                 rep.say(&format!(
-                    "snapshot {} lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now {})",
+                    "snapshot {} lost blobs or trees (no pack in the index has them): tagged bko-unchecked and bko-damaged (now {})",
                     s.id, now.id
                 ));
                 tagged.insert((s.first_id().to_string(), s.tree.clone()));
@@ -585,8 +642,9 @@ mod tests {
     use crate::tree::{Plan, Setup};
     use bko_holt::testutil::{TempDir, executable};
     use bko_holt::{DumpError, DumpRequest, json::Value};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::{fs, process::Command, sync::atomic::AtomicBool};
+    use std::{fs, fs::Permissions, process::Command, sync::atomic::AtomicBool};
 
     /// The stand-in for rustic-bko.  Its folder has `snaps`, a snapshot a
     /// line; `index`, a pack ID a line; and the packs in `repo/data`.
@@ -844,13 +902,14 @@ esac
 pack ffff isn't in the repository any more: the index only drops it
 pack dddd moved out of the repository to AT/damaged-packs/dddd
 no pack was written: nothing more to read
-snapshot 2222 lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now 222a)
-snapshot 4444 lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now 444a)
-snapshot 33aa lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now 3aaa)
+snapshot 2222 lost blobs or trees (no pack in the index has them): tagged bko-unchecked and bko-damaged (now 222a)
+snapshot 4444 lost blobs or trees (no pack in the index has them): tagged bko-unchecked and bko-damaged (now 444a)
+snapshot 33aa lost blobs or trees (no pack in the index has them): tagged bko-unchecked and bko-damaged (now 3aaa)
 repaired: 2 pack(s) taken out of the index, 2 snapshot(s) tagged bko-damaged (each can't be restored \
 whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files \
 still on the machine, and the first due prune after a checked backup forgets this machine's damaged \
-snapshots still missing blobs (their other files go with them), keeping those whole again
+snapshots still missing blobs (their other files go with them), keeping those whole again, and all of them while \
+the repository has a pack that the index doesn't name
 Ok"
         );
         assert_eq!(
@@ -979,7 +1038,7 @@ no pack failed its read"
                 calls,
                 "
 [dddd eeee damaged read-all read-packs] Check; snapshots --json; check --read-data; list packs; \
-list indexpacks; snapshots --json; snapshots --json; list packs; list indexpacks; \
+list indexpacks; snapshots --json; snapshots --json; \
 list indexpacks; check --read-data --read-data-packs-from=AT/work/packs-by-name 2222;
 [dddd eeee damaged] snapshots --json; sync;
 [dddd eeee] end;"
@@ -1000,8 +1059,8 @@ list indexpacks; check --read-data --read-data-packs-from=AT/work/packs-by-name 
         assert_eq!(
             steps,
             "reading the whole repository
-a snapshot's trees aren't in the index, and nor are 1 pack(s) in the repository: `repair index` first, then the \
-whole repository read again
+a snapshot's blobs or trees aren't in the index, and nor are 1 pack(s) in the repository: `repair index` first, \
+then the whole repository read again
 no pack failed its read"
         );
         assert!(last.starts_with("0 pack(s) taken out of the index, 0 snapshot(s) tagged"));
@@ -1009,39 +1068,160 @@ no pack failed its read"
             calls,
             "
 [dddd eeee damaged read-all read-packs] Check; fresh; snapshots --json; fresh; check --read-data 1111 2222; \
-list packs; list indexpacks; list index; repair index; fresh; check --read-data 1111 2222;
+list packs; list indexpacks; list index; repair index; list packs; list indexpacks; fresh; \
+check --read-data 1111 2222;
 [dddd eeee damaged] fresh; snapshots --json; check 1111; check 2222; sync;
 [dddd eeee] end;"
         );
         assert_eq!(fs::read_to_string(b.at.join("snaps")).unwrap(), before);
     }
 
-    /// A pack that `repair index` can't take in, b: the trees may be in it, so
-    /// all stays as it is, but for the tags and the index.
+    /// Index files lost that named data packs alone (d): made anew as well.
+    #[test]
+    fn a_repair_that_mends_the_index_of_data_packs() {
+        let mut b = Bench::new(LOCAL, "1 1 x, 2 2 x");
+        // A check finds a blob missing for as long as the index lacks the pack d.
+        let lacking = format!(
+            "check*)\n    grep -q dddd index || {{ echo '{}'; echo '[ERROR] check found errors!'; exit 1; }} >&2\n",
+            BLOB.trim_end()
+        );
+        let script = SCRIPT.replacen("check*)\n", &lacking, 1);
+        assert_ne!(script, SCRIPT);
+        put(&b.at, "rustic-bko", &script);
+        executable(b.at.join("rustic-bko"));
+        let index = ["a", "e", "f"].map(|d| d.repeat(64)).join("\n");
+        put(&b.at, "index", &(index + "\n"));
+        let before = fs::read_to_string(b.at.join("snaps")).unwrap();
+        let [said, calls] = b.run("--repair", &[], "no call");
+        assert!(said.contains("\nrepaired: 0 pack(s) taken out"), "{said}");
+        assert!(said.contains(" index, 0 snapshot(s) tagged"), "{said}");
+        assert!(said.ends_with("\nOk"), "{said}");
+        let steps =
+            " repair index; list packs; list indexpacks; fresh; check --read-data 1111 2222;";
+        assert!(calls.contains(steps), "{calls}");
+        assert_eq!(fs::read_to_string(b.at.join("snaps")).unwrap(), before);
+    }
+
+    /// The pack b, which `repair index` can't take in, put in the repository.
+    fn put_unreadable(b: &Bench) {
+        put(&b.at, &format!("repo/data/bb/{}", "b".repeat(64)), "");
+    }
+
+    /// A pack that `repair index` can't take in, b: what is missing may be in
+    /// it, so all stays as it is, but for the index.
     #[test]
     fn a_repair_with_a_pack_in_no_index() {
-        for snaps in ["1 1 bko-damaged, 2 2 bko-damaged", "1 1 x"] {
+        let all_tagged = "1 1 bko-damaged, 2 2 bko-damaged";
+        for (snaps, found) in [(all_tagged, TREE), ("1 1 x", TREE), ("1 1 x", BLOB)] {
             let mut b = Bench::new(LOCAL, snaps);
             put(&b.at, "state/damaged", "as it was");
-            put(&b.at, &format!("repo/data/bb/{}", "b".repeat(64)), "");
-            let [said, calls] = b.run("--repair", &[TREE; 3], "no call");
-            let (_, end) = said.rsplit_once('\n').unwrap();
+            put_unreadable(&b);
+            let before = fs::read_to_string(b.at.join("snaps")).unwrap();
+            let [said, calls] = b.run("--repair", &[found; 3], "no call");
             assert_eq!(
-                end,
-                "Failed packs_not_indexed: 1 pack(s) in the repository aren't in the index even after `repair index` \
-(bbbb), so the missing trees may be in them: the repair stops here, and no pack was taken out; `repair index` says \
-why it can't read them: run it with the rustic-bko that bko-backup uses (AT/rustic-bko), this repository and its \
-password"
+                said,
+                "reading the whole repository
+a snapshot's blobs or trees aren't in the index, and nor are 1 pack(s) in the repository: `repair index` first, \
+then the whole repository read again
+Failed packs_not_indexed: 1 pack(s) in the repository aren't in the index even after `repair index` \
+(bbbb), so the missing blobs or trees may be in them: the repair stops here, no snapshot was tagged and no pack was \
+taken out; `repair index` says why it can't read them: run it with the rustic-bko that bko-backup uses \
+(AT/rustic-bko), this repository and its password; if they can't be mended, move these pack files out of the \
+repository's data folder (keep them) and run `bko-backup check --repair` again"
             );
-            let first = "\na snapshot's trees still aren't in the index: it is tagged first, then the whole";
-            assert_eq!(said.contains(first), snaps == "1 1 x", "{said}");
-            assert!(!said.contains("a repair stopped after"), "{said}");
-            assert!(calls.ends_with(" list index; end;"), "{calls}");
+            assert!(!calls.contains(" tag "), "{calls}");
             assert!(calls.contains("\n[bbbb dddd eeee damaged read-all read-packs] Check;"));
             assert_eq!(calls.lines().count(), 2, "{calls}");
             let mark = fs::read_to_string(b.at.join("state/damaged")).unwrap();
             assert_eq!(mark, "as it was");
+            assert_eq!(fs::read_to_string(b.at.join("snaps")).unwrap(), before);
+
+            // Its file moved out, as that says: the repair ends.
+            fs::remove_dir_all(b.at.join("repo/data/bb")).unwrap();
+            let [said, _] = b.run("--repair", &[found; 4], "no call");
+            assert!(said.ends_with("\nOk"), "{said}");
         }
+    }
+
+    /// The same pack b beside a pack that is damaged (d): the repair ends, also
+    /// when one was stopped once d was out of the index.
+    #[test]
+    fn a_damaged_pack_beside_one_in_no_index() {
+        // Stopped at its first check without `--read-data`, or not.
+        for stopped in [false, true] {
+            let mut b = Bench::new(LOCAL, "1 1 x, 2 2 x");
+            put_unreadable(&b);
+            if stopped {
+                let [said, _] = b.run("--repair", &[DAMAGED], "every check 1");
+                assert!(said.contains("\nFailed check_failed: "), "{said}");
+                assert!(b.at.join("state/damaged").exists());
+            }
+            // The check that read the packs, again after `repair index` when
+            // the first repair was stopped; then each snapshot's.
+            let found = [if stopped { BLOB } else { DAMAGED }, BLOB, BLOB, BLOB];
+            let [said, calls] = b.run("--repair", &found, "no call");
+            let on = "(bbbb); the repair goes on, as a damaged pack is gone";
+            assert_eq!(said.contains(on), stopped, "{said}");
+            assert!(said.contains(" 2 snapshot(s) tagged bko-damaged"), "{said}");
+            assert!(said.ends_with("\nOk"), "{said}");
+            assert!(calls.ends_with(" sync;\n[bbbb eeee] end;"), "{calls}");
+        }
+        // Stopped after its tags: only the read by name is left.
+        let mut b = Bench::new(LOCAL, "1 1 bko-damaged, 2 2 bko-damaged");
+        put_unreadable(&b);
+        let (repo, gone) = ("c".repeat(64), "0123abcd");
+        let mark = format!(r#"{{"repository_id":"{repo}","packs":["{gone}"],"found":"x"}}"#);
+        put(&b.at, "state/damaged", &mark);
+        fs::set_permissions(b.at.join("state/damaged"), Permissions::from_mode(0o600)).unwrap();
+        let [said, calls] = b.run("--repair", &[TREE; 3], "no call");
+        assert!(said.contains(" read by its name\n"), "{said}");
+        assert!(calls.ends_with(" sync;\n[bbbb dddd eeee] end;"), "{calls}");
+        // A mark that names only packs still there says nothing of the kind.
+        let there = mark.replace(gone, "dddddddd");
+        put(&b.at, "state/damaged", &there);
+        fs::set_permissions(b.at.join("state/damaged"), Permissions::from_mode(0o600)).unwrap();
+        let [said, _] = b.run("--repair", &[TREE; 3], "no call");
+        assert!(said.contains("\nFailed packs_not_indexed: "), "{said}");
+    }
+
+    /// Every backup tagged, and packs the index doesn't name: taken in, and
+    /// one that can't be is no bar, as no snapshot is left to tag.
+    #[test]
+    fn a_repair_for_the_snapshots_tagged_before() {
+        let all = "1 1 bko-damaged, 2 2 bko-damaged";
+        for (snaps, found) in [
+            (all, &[BLOB, BLOB][..]),
+            (all, &[]),
+            ("1 1 bko-damaged, 2 2 x", &[]),
+        ] {
+            let mut b = Bench::new(LOCAL, snaps);
+            put_unreadable(&b);
+            put(&b.at, "index", &("e".repeat(64) + "\n"));
+            let [said, calls] = b.run("--repair", found, "no call");
+            assert!(said.ends_with("\nOk"), "{said}");
+            assert!(said.contains(" index, 0 snapshot(s) tagged"), "{said}");
+            // Read again, as the pack d was in no index at the first read.
+            assert_eq!(calls.matches(" check --read-data").count(), 2);
+            assert_eq!(calls.matches(" repair index;").count(), 1, "{calls}");
+            let index = fs::read_to_string(b.at.join("index")).unwrap();
+            assert!(index.contains("dddd"), "{index}");
+        }
+
+        // None taken in: one read is enough.
+        let mut b = Bench::new(LOCAL, "1 1 bko-damaged, 2 2 x");
+        put_unreadable(&b);
+        let [said, calls] = b.run("--repair", &[], "no call");
+        assert!(said.ends_with("\nOk"), "{said}");
+        assert_eq!(calls.matches(" check --read-data").count(), 1, "{calls}");
+
+        // The one taken in is damaged: the second read finds it, and it goes.
+        let mut b = Bench::new(LOCAL, "1 1 bko-damaged, 2 2 x");
+        put(&b.at, "index", &("e".repeat(64) + "\n"));
+        let bad = "[ERROR] error checking pack dddddddd : Hash mismatch\n";
+        let [said, calls] = b.run("--repair", &["", bad], "no call");
+        assert!(said.contains("\npack dddd moved out of"), "{said}");
+        assert!(said.contains("\nrepaired: 1 pack(s) taken out"), "{said}");
+        assert!(calls.ends_with(" sync;\n[eeee] end;"), "{calls}");
     }
 
     /// A copy of a tagged backup without its tag, as a tag change that was cut
@@ -1070,7 +1250,7 @@ password"
             "reading the whole repository
 a snapshot's trees are no longer in the index (a repair stopped after `repair index`): it is tagged first, then \
 the whole repository read
-snapshot 1111 lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now 111a)
+snapshot 1111 lost blobs or trees (no pack in the index has them): tagged bko-unchecked and bko-damaged (now 111a)
 every backup is tagged bko-damaged, and trees of one are no longer in the index: every pack in the index is \
 read by its name
 no pack failed its read"

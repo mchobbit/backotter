@@ -539,7 +539,7 @@ fn backups_lines(b: &Backups) -> Vec<String> {
             "{} snapshot(s) tagged bko-damaged by `check --repair` (\
              each can't be restored whole while its blobs are missing, its other files can; \
              a later backup may write them again; \
-             the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them; \
+             the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them, unless the repository has a pack that the index doesn't name; \
              while one missing blobs is kept a prune refuses)",
             b.damaged_tagged
         ));
@@ -1399,7 +1399,7 @@ last runs, newest first:
 newest checked backup: s3 (day3), partial: 2 files missing
 newest complete backup: s1 (day1)
 2 bko-unchecked snapshot(s) kept (a read-back failed or didn't finish; bko-rescue offers them last), newest u2 (day2)
-1 snapshot(s) tagged bko-damaged by `check --repair` (each can't be restored whole while its blobs are missing, its other files can; a later backup may write them again; the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them; while one missing blobs is kept a prune refuses)
+1 snapshot(s) tagged bko-damaged by `check --repair` (each can't be restored whole while its blobs are missing, its other files can; a later backup may write them again; the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them, unless the repository has a pack that the index doesn't name; while one missing blobs is kept a prune refuses)
 the repository is marked damaged: runs stop until `bko-backup check --repair`
 LVM vg/srv (/srv) is read live since run 20261221-101500 stopped at its thin pool vg/pool's ceiling (its data is 90.12% full): `bko-backup setup` again once the pool has room
 stick ab: written 2026-12-20T03:00:00Z (sequence 6), behind the newest checked backup: `bko-backup stick`

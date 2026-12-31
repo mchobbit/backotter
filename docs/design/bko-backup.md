@@ -310,7 +310,8 @@ bko-backup --version [--json]
   `bko-unchecked` snapshots are kept and why, how many are tagged
   `bko-damaged` (each can't be restored whole while its blobs are
   missing, its other files can; the first due prune after a checked run
-  forgets this tool's of this host still missing blobs, open question
+  forgets this tool's of this host still missing blobs, unless the
+  repository has a pack that the index doesn't name, open question
   19), whether the
   repository is marked damaged, the stick last written (when, which
   `sequence`) against
@@ -1088,13 +1089,22 @@ this spec left it open, and what later steps fill in:
   no pack: that snapshot is tagged first, and the read made again
   without it; once every backup is tagged `bko-damaged`, every pack
   the index names is read by its name instead, and missing trees are
-  then no bar either, so such a repair can still be finished.  When
-  the repository also has packs the index doesn't name (index files
-  lost; those a prune marked for deletion are named), the trees may be
-  in them: `repair index` runs before any snapshot is tagged, and the
-  whole repository is read again.  Packs it can't take in stop the
-  repair instead of that read by name (exit 1, `packs_not_indexed`),
-  the mark as it is.
+  then no bar either, so such a repair can still be finished.  When no
+  pack is damaged, the index lacks blobs or trees and the repository
+  also has packs the index doesn't name (index files lost; those a prune
+  marked for deletion are named), what is missing may be in them:
+  `repair index` runs before any snapshot is tagged, and the whole
+  repository is read again.  Packs it can't take in stop the repair
+  before it tags a snapshot (exit 1, `packs_not_indexed`), the mark as it
+  is.  Two things keep such a pack, as a backup cut short leaves one, from
+  stopping the repair of a damaged pack for good: a repair that takes a
+  damaged pack out goes on, and so does one whose mark names a pack that
+  is gone from the repository (a repair stopped after its move).  A
+  snapshot tagged `bko-damaged` before, with packs in no index, is reason
+  enough for the `repair index`, and the whole repository is read again if
+  it took any in.  The stop's text says the way out for packs that can't
+  be mended: move their files out of the data folder, keep them, and
+  repair again.
   With damaged packs and others that couldn't be read (Run step 13:
   neither whole nor damaged), nothing is taken out: the mark is written
   and stays, exit 1 with the unread packs' names.
@@ -1239,7 +1249,13 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   is due and not blocked, just before the prune (after the keep
   policy's forget and the prune's checks), and only when a check
   without `--read-data` of it still finds blobs or trees missing, so
-  the prune then passes.  On any other run it is kept ("N bko-damaged
+  the prune then passes; never while the repository has packs that the
+  index doesn't name (index files lost), as its blobs may be there: it is
+  kept, said with why, and `check --repair` takes in those it can read
+  (2026-12-31).  A pack that can't be read keeps it until the user moves
+  that pack's file out of the data folder or forgets the snapshot; the
+  prune refuses till then.  On any other run
+  it is kept ("N bko-damaged
   snapshot(s) kept until the next due prune (WHY): ID (TIME); ..."):
   forgetting it there would win nothing, and the days until the prune
   leave the user time to read the repair's result and salvage from
@@ -1284,7 +1300,8 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   them, forgetting those the user's call.  A dry run lists each one a
   real run may forget ("would forget snapshot ID (TIME, bko-damaged) at
   the next due prune after a checked run, if a check then still finds
-  its blobs missing: ...") and each kept with why; it doesn't check
+  its blobs missing and the index names every pack in the repository:
+  ...") and each kept with why; it doesn't check
   them.  The whole read (step 11) and `check --full` still name every
   snapshot not `bko-damaged`; `check --repair`'s tagging is unchanged.
 - Review of open question 19's forget (2026-12-22): its first build
@@ -3661,7 +3678,8 @@ the same sets go out with that round's images.
     prune is due and not blocked, just before the prune, once a checked
     snapshot of its group is made after it (the run's own: "BB11" in Run
     sequence's Built notes), and only while a check without
-    `--read-data` still finds blobs or trees of it missing.  One whose
+    `--read-data` still finds blobs or trees of it missing (and, since
+    2026-12-31, while the index names every pack there is).  One whose
     blobs a later backup wrote again is whole again: restorable, no bar
     to the prune, and kept.  The trade-off: a forgotten one can't be
     restored whole (its missing blobs are gone, and its own system.json

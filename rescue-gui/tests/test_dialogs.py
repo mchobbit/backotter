@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 from harness import CANARY, Gui, hello, sample  # noqa: E402
 from harness import QPointF, Qt, QTest, QTimer  # noqa: E402
+from harness import gui_main  # noqa: E402
+from bko_rescue_gui import screen  # noqa: E402
 
 K = Qt.Key
 SHIFT = Qt.KeyboardModifier.ShiftModifier
@@ -271,6 +273,223 @@ sys.exit(M.main(sys.argv[2:]))
 
     def test_closed_0(self):
         self.assertEqual(self.run_main("close"), 0)
+
+
+class FakeScreen:
+    """A QScreen's geometry(), and the QRect it gives."""
+
+    def __init__(self, x, y, w, h):
+        self.g = (x, y, w, h)
+
+    def geometry(self):
+        return self
+
+    def x(self):
+        return self.g[0]
+
+    def y(self):
+        return self.g[1]
+
+    def width(self):
+        return self.g[2]
+
+    def height(self):
+        return self.g[3]
+
+
+class FakeWindow:
+    """The calls show() makes, in order."""
+
+    def __init__(self, ratio=1.0):
+        self.ratio, self.calls = ratio, []
+
+    def devicePixelRatio(self):
+        return self.ratio
+
+    def __getattr__(self, name):
+        return lambda *a: self.calls.append((name,) + a)
+
+
+class ScreenSize(unittest.TestCase):
+    """main.show() and screen.py: under X the window takes the screen's
+    size and asks for the focus itself, since there may be no window
+    manager to do either (ui.md, "The skin's size")."""
+
+    def show(self, platform, primary, size=None, ratio=1.0, root=None):
+        """(show()'s answer, the window's calls, stderr); root: what X says."""
+        from unittest import mock
+        w, err = FakeWindow(ratio), io.StringIO()
+        with mock.patch.object(screen, "x_root_size", return_value=root) as x, redirect_stderr(err):
+            r = gui_main.show(w, size, platform, primary)
+        self.asked_x = x.called
+        return r, w.calls, err.getvalue()
+
+    def test_xcb_sets_geometry_then_full_screen_then_focus(self):
+        r = self.show("xcb", FakeScreen(0, 0, 1280, 800))
+        self.assertEqual(r, (None, [("setGeometry", 0, 0, 1280, 800), ("showFullScreen",), ("requestActivate",)], ""))
+        self.assertFalse(self.asked_x)
+        r = self.show("xcb", FakeScreen(1920, 0, 1920, 1080))
+        self.assertEqual(r[1][0], ("setGeometry", 1920, 0, 1920, 1080))
+
+    def test_any_other_platform_is_as_before(self):
+        for platform in ("wayland", "offscreen", "eglfs"):
+            for s in (FakeScreen(0, 0, 1280, 800), FakeScreen(0, 0, 640, 480), FakeScreen(0, 0, 0, 0), None):
+                self.assertEqual(self.show(platform, s), (None, [("showFullScreen",)], ""))
+                self.assertFalse(self.asked_x)
+
+    def test_size_comes_first(self):
+        for platform in ("xcb", "wayland"):
+            r = self.show(platform, FakeScreen(0, 0, 640, 480), size=(700, 500))
+            self.assertEqual(r, (None, [("setWidth", 700), ("setHeight", 500), ("show",)], ""))
+
+    def test_a_0x0_screen_takes_x_root_size(self):
+        for s in (FakeScreen(0, 0, 0, 0), FakeScreen(0, 0, 1280, 0), None):
+            r, calls, err = self.show("xcb", s, root=(1366, 768))
+            self.assertEqual((r, err), (None, ""))
+            self.assertEqual(calls, [("setGeometry", 0, 0, 1366, 768), ("showFullScreen",), ("requestActivate",)])
+        # X counts its own pixels, Qt its scaled ones.
+        r, calls, _ = self.show("xcb", FakeScreen(0, 0, 0, 0), ratio=2.0, root=(3840, 2160))
+        self.assertEqual(calls[0], ("setGeometry", 0, 0, 1920, 1080))
+
+    def test_a_0x0_screen_x_does_not_know_either(self):
+        r, calls, err = self.show("xcb", FakeScreen(0, 0, 0, 0))
+        self.assertIsNone(r)
+        self.assertEqual(calls, [("showFullScreen",), ("requestActivate",)])
+        self.assertEqual(err, "bko-rescue-gui: warning: Qt and X give no screen size; the window stays 1024x768\n")
+
+    def test_the_smallest_screen(self):
+        self.assertIsNone(self.show("xcb", FakeScreen(0, 0, 800, 600))[0])
+        for w, h in ((640, 480), (799, 600), (800, 599), (1024, 480)):
+            r, calls, _ = self.show("xcb", FakeScreen(0, 0, w, h))
+            self.assertEqual((r, calls), ("the screen is %dx%d, smaller than 800x600" % (w, h), []))
+        r, calls, _ = self.show("xcb", FakeScreen(0, 0, 0, 0), root=(640, 480))
+        self.assertEqual((r, calls), ("the screen is 640x480, smaller than 800x600", []))
+
+    def test_x_root_size(self):
+        import ctypes
+        from unittest import mock
+
+        def lib(display=77, size=(1280, 800)):
+            x = mock.Mock()
+            x.XOpenDisplay.return_value = display
+            x.XDefaultScreen.return_value = 0
+            x.XDisplayWidth.return_value, x.XDisplayHeight.return_value = size
+            return x
+        for x, want in ((lib(), (1280, 800)), (lib(size=(0, 0)), None), (lib(display=None), None)):
+            with mock.patch.object(ctypes, "CDLL", return_value=x):
+                self.assertEqual(screen.x_root_size(), want)
+            # What was opened is closed: a connection left open holds X up.
+            self.assertEqual(x.XCloseDisplay.called, bool(x.XOpenDisplay.return_value))
+        with mock.patch.object(ctypes, "CDLL", side_effect=OSError("no libX11")):
+            self.assertIsNone(screen.x_root_size())
+
+    def test_x_root_size_with_no_server(self):
+        # The real libX11, where there is one, and a display nobody serves.
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, DISPLAY="unix:/nonexistent/bko-no-x:0"):
+            self.assertIsNone(screen.x_root_size())
+
+
+class FirstFrame(Case):
+    """--ready-file's signal, under the software renderer."""
+
+    def test_once_and_only_when_drawn(self):
+        import tempfile
+        harness.app()
+        d = Path(tempfile.mkdtemp(prefix="rescue-gui-ready-"))
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        ready, failed = d / "ready", []
+        w = harness.QQuickWindow()
+        self.addCleanup(w.deleteLater)
+        self.addCleanup(w.hide)
+        gui_main.on_first_frame(w, str(ready), lambda: failed.append(1))
+        harness.pump(100)
+        self.assertFalse(ready.exists())
+        w.show()
+        harness.wait(ready.exists, what="the ready file")
+        self.assertEqual(ready.read_bytes(), b"")
+        # A later frame doesn't make it again.
+        ready.unlink()
+        frames = []
+        w.frameSwapped.connect(lambda: frames.append(1))
+        w.update()
+        harness.wait(lambda: frames, what="another frame")
+        self.assertFalse(ready.exists())
+        self.assertEqual(failed, [])
+
+
+class MainFullScreen(unittest.TestCase):
+    """main.main() with no --size, in its own process, on an offscreen
+    screen of a given size, told it is `xcb` and with a full-screen
+    request that does nothing, as without a window manager."""
+
+    DRIVER = """import sys
+from bko_rescue_gui import bridge as B, main as M
+from bko_rescue_gui.qtcompat import QGuiApplication, QTimer
+QGuiApplication.platformName = staticmethod(lambda: "xcb")
+make = M.make_engine
+def make_engine(app, bridge):
+    engine, w = make(app, bridge)
+    w.showFullScreen = w.show
+    def report():
+        # framePosition(): offscreen draws a pretend frame, 2 pixels wide,
+        # and moves a window at 0,0 in by it; X without a window manager
+        # has none.
+        p = w.framePosition()
+        print("window %d,%d %dx%d active %s" % (p.x(), p.y(), w.width(), w.height(), w.isActive()), flush=True)
+        bridge.close()
+    def once():
+        bridge.dialogChanged.disconnect(once)
+        QTimer.singleShot(200, report)
+    bridge.dialogChanged.connect(once)
+    return engine, w
+M.make_engine = make_engine
+sys.exit(M.main(sys.argv[1:]))
+"""
+
+    def run_main(self, size, *options):
+        """(the process, what the fake got: None if it never started)"""
+        import json
+        import os
+        import subprocess
+        import tempfile
+        from bko_rescue_gui import qtcompat
+        self.dir = d = Path(tempfile.mkdtemp(prefix="rescue-gui-full-"))
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        script, log, conf = d / "script.jsonl", d / "fake.log", d / "screen.json"
+        script.write_text("".join(json.dumps(s) + "\n" for s in hello() + [send(sample("menu"))]),
+                          encoding="utf-8")
+        conf.write_text(json.dumps({"screens": [{"name": "S", "x": 0, "y": 0, "width": size[0], "height": size[1],
+                                                 "logicalDpi": 96, "logicalBaseDpi": 96, "dpr": 1}]}),
+                        encoding="utf-8")
+        env = dict(os.environ, BKO_QT_BINDING=qtcompat.BINDING, QT_QPA_PLATFORM="offscreen:configfile=%s" % conf)
+        r = subprocess.run([sys.executable, "-B", "-c", self.DRIVER, "--rescue", str(harness.FAKE)]
+                           + [o.replace("DIR", str(d)) for o in options]
+                           + ["--", "--script", str(script), "--log", str(log)],
+                           cwd=str(QML.parent.parent), env=env, capture_output=True, text=True, timeout=60)
+        if not log.exists():
+            return r, None
+        return r, [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    def test_fills_the_screen_and_is_active(self):
+        for w, h in ((1280, 800), (1920, 1080), (800, 600)):
+            r, got = self.run_main((w, h), "--ready-file", "DIR/ready")
+            self.assertEqual((r.returncode, r.stdout), (0, "window 0,0 %dx%d active True\n" % (w, h)), r.stderr[-2000:])
+            self.assertEqual(got[-1]["answer"], "quit")
+            self.assertEqual((self.dir / "ready").read_bytes(), b"")
+
+    def test_a_screen_too_small_starts_nothing(self):
+        r, got = self.run_main((640, 480), "--ready-file", "DIR/ready")
+        self.assertEqual((r.returncode, r.stdout, got), (1, "", None), r.stderr[-2000:])
+        self.assertEqual([l for l in r.stderr.splitlines() if l.startswith("bko-rescue-gui: the")],
+                         ["bko-rescue-gui: the screen is 640x480, smaller than 800x600"])
+        self.assertFalse((self.dir / "ready").exists())
+
+    def test_a_ready_file_that_cannot_be_made(self):
+        r, _ = self.run_main((1024, 768), "--ready-file", "DIR/none/ready")
+        self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr[-2000:])
+        self.assertIn("bko-rescue-gui: --ready-file: ", r.stderr)
 
 
 class Plain(unittest.TestCase):
@@ -609,13 +828,22 @@ class Message(Case):
 
 class View(Case):
     def test_scroll_and_close(self):
-        g = self.gui([send(sample("view")), expect(id=12, answer="ok")], size=(800, 600))
+        m = dict(sample("view"), lines=sample("view")["lines"] * 4)    # several pages
+        g = self.gui([send(m), expect(id=12, answer="ok")], size=(800, 600))
         g.wait_dialog(12)
         view = g.find("view")
         self.assertEqual(g.focus().objectName(), "view")
         flick = g.find("viewLines")
+        g.key(K.Key_PageDown)
+        row = flick.property("rowH")
+        self.assertGreater(flick.property("contentY"), 0)
+        self.assertEqual(flick.property("contentY") % row, 0, "a page starts with a whole line")
         g.key(K.Key_End)
         self.assertGreater(flick.property("contentY"), 0)
+        bar = g.find("viewSideways").property("height")
+        self.assertGreater(bar, 0)
+        self.assertGreaterEqual(flick.property("contentY") + flick.property("height") - bar + 0.01,
+                                flick.property("count") * row, "the bar lies on the last line")
         g.key(K.Key_Home)
         self.assertEqual(flick.property("contentY"), 0)
         g.key(K.Key_Right)

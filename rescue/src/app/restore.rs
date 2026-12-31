@@ -975,6 +975,9 @@ fn would_words(r: &Row) -> String {
 /// The stages, a row each, as the Restore mock draws them.
 fn rows_text(rows: &[Row], assemble: &[String]) -> String {
     let mut t = String::new();
+    // Two spaces at least after the longest: "Set up RAID and encryption"
+    // is 26 long itself.
+    let wide = rows.iter().map(|r| label(&r.name, assemble).chars().count() + 2).max().unwrap_or(0).max(26);
     for r in rows {
         let after = match r.mark {
             Mark::Waiting => String::new(),
@@ -985,7 +988,7 @@ fn rows_text(rows: &[Row], assemble: &[String]) -> String {
             Mark::Failed => s::FAILED_WORD.to_string(),
             Mark::Stopped => s::STOPPED_WORD.to_string(),
         };
-        let row = format!("  {} {:<26}{after}", mark_word(r.mark), label(&r.name, assemble));
+        let row = format!("  {} {:<wide$}{after}", mark_word(r.mark), label(&r.name, assemble));
         t.push_str(row.trim_end());
         t.push('\n');
     }
@@ -1014,12 +1017,13 @@ fn rows_plain(rows: &[Row], assemble: &[String]) -> String {
 /// Done's and Failure's stages, two a row (rescue-screens.md, 10a, 10b).
 fn rows_two(rows: &[Row], assemble: &[String], took: Option<&str>) -> String {
     let cells: Vec<String> = rows.iter().map(|r| format!("{} {}", mark_word(r.mark), label(&r.name, assemble))).collect();
+    let wide = cells.iter().step_by(2).map(|c| c.chars().count() + 2).max().unwrap_or(0).max(30);
     let mut t = String::new();
     let mut i = 0;
     while i < cells.len() {
         let last = i + 2 >= cells.len();
         let mut line = match cells.get(i + 1) {
-            Some(b) => format!("  {:<30}{b}", cells[i]),
+            Some(b) => format!("  {:<wide$}{b}", cells[i]),
             None => format!("  {}", cells[i]),
         };
         if let (true, Some(d)) = (last, took) {
@@ -3086,7 +3090,13 @@ mod tests {
         assert_eq!(dur(3 * 3_600_000 + 5 * 60_000), "3 h 5 min");
         assert_eq!(label("assemble", &["cryptsetup".into()]), "Set up encryption");
         assert_eq!(label("assemble", &["mdadm".into(), "pvcreate".into()]), "Set up RAID and volumes");
-        assert_eq!(label("assemble", &["mdadm".into(), "cryptsetup".into()]), "Set up RAID and encryption");
+        let both: Vec<String> = vec!["mdadm".into(), "cryptsetup".into()];
+        assert_eq!(label("assemble", &both), "Set up RAID and encryption");
+        // The longest label never runs into what comes after it.
+        let row = |name: &str, mark, took_ms| Row { name: name.into(), mark, took_ms, would: 9, would_restore: None };
+        let rows = [row("assemble", Mark::Done, Some(12_000)), row("format", Mark::Would, None)];
+        assert_eq!(rows_text(&rows, &both), "  [x] Set up RAID and encryption  12 s\n  [~] Make filesystems            would run 9 commands\n");
+        assert_eq!(rows_two(&rows, &both, None), "  [x] Set up RAID and encryption  [~] Make filesystems\n");
         assert_eq!(label("restore", &[]), "Copy your files back");
     }
 

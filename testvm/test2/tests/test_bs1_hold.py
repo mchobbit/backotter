@@ -6,9 +6,10 @@ systemd, nothing at all.  It must never hold what bs1-backup and bs1-verify
 hold and judge themselves (bs1-common's UPDATERS, SNAPSHOTTERS,
 UPDATER_DAEMONS, SYSUPDATE_MASK).
 
-No root, no systemd: fakes for id, systemctl and systemd-run, whose units
-are files under T/u (loaded, active, masked), and BS1_HOLD_ROOT in front of
-/run and of /proc/1 (PID 1's comm and exe: systemd or not)."""
+No root, no systemd: fakes for id, systemctl, runuser and systemd-run, whose
+units are files under T/u (loaded, active, masked), and BS1_HOLD_ROOT in front
+of /run, of /proc/1 (PID 1's comm and exe: systemd or not) and of the user
+units' directories."""
 
 import os
 import re
@@ -39,6 +40,12 @@ mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd
 SYSTEMCTL = r"""#!/bin/sh
 echo "systemctl $*" >>"$T/log"
 U=$T/u
+case "$1 $2 $3" in
+"--global mask --runtime") [ ! -e "$U/fail-mask/$4" ] || exit 1
+    mkdir -p "$BS1_HOLD_ROOT/run/systemd/user" && ln -s /dev/null "$BS1_HOLD_ROOT/run/systemd/user/$4"; exit ;;
+"--global unmask --runtime") [ ! -e "$U/fail-unmask/$4" ] || exit 1; rm "$BS1_HOLD_ROOT/run/systemd/user/$4"; exit ;;
+"--user daemon-reload "|"--user stop "*) [ ! -e "$U/fail-user" ]; exit ;;
+esac
 case $1 in
 show) eval "u=\${$#}"; shift
     while [ $# -gt 1 ]; do
@@ -138,7 +145,8 @@ class Case(unittest.TestCase):
         self.root = self.t / "root"
         (self.root / "run").mkdir(parents=True)
         self.pid1("systemd")
-        exe(self.t / "bin/id", '#!/bin/sh\n[ "$1" = -u ] || exit 9\ncat "$T/uid"\n')
+        exe(self.t / "bin/id", '#!/bin/sh\ncase $1:$2 in -u:) cat "$T/uid" ;; -nu:1000) echo m ;; -nu:*) exit 1 ;; *) exit 9 ;; esac\n')
+        exe(self.t / "bin/runuser", '#!/bin/sh\n[ "$1 $3" = "-u --" ] || exit 9\necho "runuser $2 ${5#XDG_RUNTIME_DIR=$BS1_HOLD_ROOT}" >>"$T/log"\nshift 3\nexec "$@"\n')
         (self.t / "uid").write_text("0\n")
         exe(self.t / "bin/systemctl", SYSTEMCTL)
         exe(self.t / "bin/systemd-run", SYSTEMD_RUN)
@@ -365,6 +373,69 @@ class Hold(Case):
         self.assertTrue(all("--runtime" in ln for ln in log if " unmask " in ln))
         self.assertLess(max(i for i, ln in enumerate(log) if " unmask " in ln),
                         min(i for i, ln in enumerate(log) if " start " in ln))
+
+    def user_unit(self, *uids, name="gnome-software.service", to=None):
+        """A user unit, and the users UIDS' systemd running."""
+        p = self.root / "usr/lib/systemd/user" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.symlink_to(to) if to else p.touch()
+        for uid in uids:
+            d = self.root / f"run/user/{uid}/systemd"
+            d.mkdir(parents=True)
+            (d / "private").touch()
+
+    def test_gnome_software(self):
+        """A user's own updater (Vanilla OS on x13, 2026-12-31): masked for
+        every user, then stopped for each whose systemd runs; a greeter's
+        user without a name is passed over; off only unmasks it."""
+        self.user_unit(1000, 60578)
+        mask = self.root / "run/systemd/user/gnome-software.service"
+        r, log = self.go("on")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual(self.state[-1], "usermasked gnome-software.service")
+        self.assertEqual(os.readlink(mask), "/dev/null")
+        want = ["systemctl --global mask --runtime gnome-software.service",
+                "runuser m /run/user/1000", "systemctl --user daemon-reload",
+                "runuser m /run/user/1000", "systemctl --user stop gnome-software.service"]
+        self.assertEqual([ln for ln in log if "--user" in ln or "--global" in ln or "runuser" in ln], want)
+        # Again: no second mask or line of the state.
+        state = self.state
+        r, log = self.go("on")
+        self.assertEqual((r.returncode, r.stderr, self.state), (0, "", state))
+        self.assertFalse([ln for ln in log if "--global" in ln])
+        (self.t / "u/fail-unmask/gnome-software.service").touch()
+        r, _ = self.go("off")
+        self.assertEqual((r.returncode, self.state), (1, ["usermasked gnome-software.service"]))
+        (self.t / "u/fail-unmask/gnome-software.service").unlink()
+        r, log = self.go("off")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertFalse(mask.is_symlink())
+        self.assertIsNone(self.state)
+        self.assertIn("systemctl --user daemon-reload", log)
+        self.assertFalse([ln for ln in log if " start gnome" in ln])
+
+    def test_gnome_software_before_the_login(self):
+        self.user_unit()
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usermasked gnome-software.service", self.state)
+        self.assertFalse([ln for ln in log if "runuser" in ln])
+
+    def test_gnome_software_masked_by_someone(self):
+        self.user_unit(1000, to="/dev/null")
+        r, log = self.go("on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse([ln for ln in (*log, *self.state) if "gnome" in ln])
+
+    def test_gnome_software_not_held_is_a_failure(self):
+        self.user_unit(1000)
+        for f, said in (("fail-mask/gnome-software.service", "couldn't mask the users' gnome"), ("fail-user", "couldn't stop a user's gnome")):
+            with self.subTest(f):
+                (self.t / "u" / f).touch()
+                r, _ = self.go("on")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(said, r.stderr)
+                (self.t / "u" / f).unlink()
 
     def test_off_without_state(self):
         r, log = self.go("off")

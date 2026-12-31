@@ -543,9 +543,16 @@ testbed's lock unless named read-only.
      mintupdate-automation-upgrade.timer
      mintupdate-automation-autoremove.timer snapd.service snapd.socket`.
      None of bs1-common's `UPDATERS`, `SNAPSHOTTERS`, `UPDATER_DAEMONS`,
-     `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks).
+     `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks);
+  4. each user unit of `USER_UNITS` (`gnome-software.service`) that the
+     system has and nobody masked: `systemctl --global mask --runtime`, then
+     each running user systemd reloads and stops it. GNOME Software updates a
+     user's Flatpaks by itself about a minute after the login: Vanilla OS,
+     which logs its user in at the boot, failed its verify on x13 so on
+     2026-12-31.
   It records each change, as it makes it, in `/run/bs1-hold/state` (lines
-  `inhibit`, `masked UNIT`, `stopped UNIT`; written by temp and rename), one
+  `inhibit`, `masked UNIT`, `stopped UNIT`, `usermasked UNIT`; written by temp
+  and rename), one
   line per action on stdout, then `HOLD=on`. Exit 0; 1 if any action failed
   (what was done stays recorded, so `off` undoes it); 3 not root.
 - **`off`:** from the state file alone: unmask what it masked, start again

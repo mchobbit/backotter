@@ -18,7 +18,7 @@ The user's order (2026-12-31): 11 issues at a time, the most serious first, on t
 
 | Batch | Issues | Severity | State |
 |---|---|---|---|
-| 1 | 1-11 | high | waiting |
+| 1 | 1-11 | high | done 2026-12-31 |
 | 2 | 12-22 | medium | waiting |
 | 3 | 23-33 | medium | waiting |
 | 4 | 34-44 | medium | waiting |
@@ -197,6 +197,8 @@ The user's order (2026-12-31): 11 issues at a time, the most serious first, on t
 
 `holt/src/boot.rs:1760` · edge-case · older than the rewrite · review id 06-2
 
+**State:** fixed in batch 1, commit 01d186bf3.
+
 **Problem:** The BIOS half of detect_loader_on looks at the MBR of every disk in the dump. "grub2" sets the name whatever was found before, while lilo, syslinux and grub-legacy only fill an empty one. Nothing asks which disk holds / or /boot, or which disk lilo.conf's boot= names.
 
 **Why it matters:** State: Slackware boots by LILO from sda, and sdb is a data disk or another system's disk whose MBR still has GRUB 2's boot.img. mbr_codes is [(sda, lilo), (sdb, grub2)], so loader.name is "grub". On load, loader_steps takes ("grub", false): bios_grub plans grub-install for sdb's target only, and lilo_cmds never runs. The partition stage doesn't write back an MBR's code, and the restored /boot/map has the old sector numbers, so the restored Slackware disk can't boot. The plan has no note about the LILO disk: grub_mbr_left_out looks only at GRUB disks and needs debconf.
@@ -218,6 +220,8 @@ Not tested: a real boot. That the disk then can't start follows from the missing
 
 `holt/src/load/commands/md.rs:77` · correctness · older than the rewrite · review id 11-2
 
+**State:** fixed in batch 1, commit bf90c714a.
+
 **Problem:** `md_create` always gives `--assume-clean`. docs/design/layload.md gives the reason: "the members are blank, so there's nothing to resync". They are not blank: the partition stage zeroes only the first 4 MiB and last 1 MiB of each disk and partition (zero.rs `ZERO_HEAD`, `ZERO_TAIL`). stick-stacks.md lists this as deferred, but says only that "parity of never-written stripes stays wrong". The effect is wider than that.
 
 **Why it matters:** Restore a three-disk RAID5 onto disks that held other data. The old bytes don't satisfy the parity rule, and md is told that they do. When the restore or the running system later writes part of a stripe, md can update parity from the old parity and old data (read-modify-write), so the parity of stripes that hold real files is wrong too. Nothing shows until a disk fails: md then rebuilds the missing blocks from wrong parity, and files come back silently corrupted. RAID1 and RAID10 don't lose data this way.
@@ -237,6 +241,8 @@ Not tested: that md's read-modify-write then leaves wrong parity under real file
 
 `holt/src/load/commands/mount.rs:700` · correctness · older than the rewrite · review id 11-1
 
+**State:** fixed in batch 1, commit bf90c714a.
+
 **Problem:** `mount_line` passes fstab's options through `mount_options`, which leaves `logdev=` as the source wrote it. The device being mounted is translated to its node here (`line.dev`), but the log device inside the options is not. The other two places do translate it: `format_xfs` makes the filesystem with `-l logdev=` on the target's node, and `unlisted_options` (load/unlisted.rs) writes `logdev=` from `unlisted_xfs_log`. Only the fstab path was missed.
 
 **Why it matters:** Source fstab: `/dev/vda3 /srv xfs logdev=/dev/vda2 0 0`; the target disk is /dev/vdb in the rescue system. The plan makes the XFS on /dev/vdb3 with its log on /dev/vdb2, then runs `mount -t xfs -o logdev=/dev/vda2 /dev/vdb3 ...`. If /dev/vda2 doesn't exist or holds something else, the mount stage fails after the disks were wiped and formatted. If the source's own disk is still attached as /dev/vda, that is its real log, with the same filesystem UUID (load keeps UUIDs), so the kernel can accept it and write the new filesystem's log onto a disk that is not the target. An XFS with an external log must have `logdev=` in fstab, so every such line is affected unless the disks have the same names or the option uses a link by partition UUID.
@@ -254,6 +260,8 @@ Not tested: what the kernel does with it (the mount fails, or it accepts the sou
 #### 4. A renamed pool whose root dataset has a received mountpoint loses that mountpoint
 
 `holt/src/load/commands/pool.rs:520` · correctness · older than the rewrite · review id 12-1
+
+**State:** fixed in batch 1, commit 01d186bf3.
 
 **Problem:** pool_mountpoint decides whether the pool's own dataset has a mountpoint of its own by testing properties.mountpoint.source == "local" only. The dump records properties whose source is "local" or "received" (report/zfs.rs zfs_get_names and own_properties), and listed_props passes both to zpool create as -O. So a received mountpoint is set at the create, then overwritten by `zfs set mountpoint=/NAME HERE`, and at close `zfs inherit mountpoint HERE` removes it.
 
@@ -274,6 +282,8 @@ Not tested: the effect on a real pool, which needs ZFS and a guest.
 
 `holt/src/load/status.rs:1261` · correctness · older than the rewrite · review id saved-2
 
+**State:** fixed in batch 1, commit 6f9e5509e.
+
 **Problem:** Judged: this is a real fault off Linux, and accept.diff does not cure it. The mount row leaves out a covered mount only through `mounts::hidden`. That function always says "reachable" for a list without mount IDs, which is what the BSDs, illumos and Haiku have. The old /boot under the new root is still in the list, so its mount point counts as mounted. accept.diff adds `hidden_in` for such lists, but uses it only in `foreign_tree`; its new loop in status.rs still calls `mounts::hidden`.
 
 **Why it matters:** State: da2's / and /boot are mounted at the target, then only da1's own / is mounted over them. The row says Done; out1.txt shows this with accept.diff applied ("other whole, own root over it: Done"). `--through restore` then skips the mount stage, and the restore stage's own check passes too. /boot's files go into the /boot directory of da1's root file system, not into da2. da1's own /boot partition stays empty, load reports success, and the restored system may not start. Linux is right: the old /boot is hidden there, the row says Partly, and the mount stage runs.
@@ -289,6 +299,8 @@ Not tested: the effect on a real pool, which needs ZFS and a guest.
 
 `holt/src/load/target.rs:2368` · correctness · older than the rewrite · review id saved-1
 
+**State:** fixed in batch 1, commit 6f9e5509e.
+
 **Problem:** `foreign_disk` and `foreign_pool` return None on every system but Linux. So the mount row and the `--only restore`/`--only boot` check cannot see that the tree at --target is on another disk. On Linux the mount row (status.rs:1264) asks only `foreign_disk`, not `foreign_pool`, so another disk's ZFS pool mounted there also counts as done.
 
 **Why it matters:** FreeBSD: da2's old tree is mounted at /mnt/bko-target and the target is da1. `--through restore` finds the mount stage done, copies into da2, says success, and da1 stays empty. `--only restore` or `--only boot` writes into da2 without a refusal. Linux: with vdc's rpool datasets mounted at the target's places, `--through` skips the mount stage in the same way. The saved README says the FreeBSD case was proven on a guest; the Linux case is from the code.
@@ -303,6 +315,8 @@ Not tested: the effect on a real pool, which needs ZFS and a guest.
 #### 7. The dump misses GELI key files set in loader.conf.local, loader.conf.d or rc.conf.d
 
 `holt/src/other/geli.rs:246` · correctness · older than the rewrite · review id 22-1
+
+**State:** fixed in batch 1, commit f116eb042.
 
 **Problem:** Source::read takes the GELI key-file settings from /boot/loader.conf, /etc/rc.conf and /etc/rc.conf.local only. FreeBSD's loader also reads /boot/loader.conf.local and /boot/loader.conf.d/*.conf, and rc.d/geli also reads /etc/rc.conf.d/geli. The same dump already reads the first two of these elsewhere (other/geom.rs disk_settings, lines 1173-1177), so the two readers disagree.
 
@@ -321,6 +335,8 @@ Not tested: the effect on a real pool, which needs ZFS and a guest.
 
 `holt/src/source/open.rs:3500` · correctness · older than the rewrite · review id 27-1
 
+**State:** fixed in batch 1, commit 827bf7c44.
+
 **Problem:** find_root looks into each pool's bootfs with `zfs mount DS`, which mounts at the dataset's own mountpoint under the altroot. It then checks and undoes only the altroot itself (`self.probe(&a, &alt, ...)`). When the dataset's mountpoint isn't `/` or `legacy`, is_root(alt) is false. The undo then finds nothing mounted at the altroot and returns Ok, and the step is dropped while the dataset stays mounted. The only check on the mountpoint before this is for `..`. Later mount_root mounts the real root over the altroot, and dataset_plan passes over the dataset at `if mounted == "yes" { continue; }` (line 4895) with no mount, note or `unmounted` entry.
 
 **Why it matters:** Input: the root is ext4, and a data pool `tank` (once a root pool) still has bootfs=tank/ROOT/old with mountpoint=/data and canmount=on. `zfs mount tank/ROOT/old` mounts it at /mnt/bko-src/data on the stick's own directory. The ext4 root is then mounted over /mnt/bko-src and hides it. dataset_plan sees mounted=yes and skips it. coverage() skips zfs_member devices as containers. The open says ok, the backup has nothing of /data, and only a note says the dataset is `not the installed system`. A system whose own bootfs has another mountpoint (the initramfs mounts it at / all the same) is refused with the false reason that it has no /etc/fstab and os-release.
@@ -337,6 +353,8 @@ Not tested: the effect on a real pool, which needs ZFS and a guest.
 #### 9. A TrueNAS bootfs mounted by hand passes the check that should refuse the dump
 
 `holt/src/zfs_be.rs:512` · edge-case · older than the rewrite · review id 30-1
+
+**State:** fixed in batch 1, commit f116eb042.
 
 **Problem:** bootfs_not_booted takes BootEnv.mounted to mean booted. On Linux that field is only the `mounted` column of `zfs list` (build(), line 388). It says yes for a boot environment (BE) that is mounted anywhere, for example at /mnt. mounted_root's own comment (lines 214-218) says so, and list_beadm corrects it for illumos from the mount table. The TrueNAS check was never corrected.
 
@@ -356,6 +374,8 @@ Not tested: the effect on a real pool, which needs ZFS and a guest.
 #### 10. check --repair tags good backups as damaged when only data packs are missing from the index
 
 `backup/src/run/check.rs:259` · correctness · older than the rewrite · review id flow-backup-1
+
+**State:** fixed in batch 1, commit ccceb7058.
 
 **Problem:** read_whole runs `repair index` first only when the check misses TREES (`c.findings.missing_trees > 0`). When a lost index file named only data packs, the check reports `file ... blob ... is missing in index` (missing_blobs > 0, missing_trees == 0). The function then returns at once, mark_found accepts it through only_missing, and no pack is damaged, so drop_packs (the only other place that runs `repair index`) is skipped. tag_lost then tags every snapshot that uses those blobs bko-unchecked and bko-damaged, although their packs are whole in repo/data. The message even says that they were lost 'with the damaged pack(s)'.
 
@@ -384,6 +404,8 @@ Not tested: the later prune that deletes the packs' files themselves, and the tw
 #### 11. Only the first subvolume after a large ID gap is checked for being named by ID in fstab
 
 `mondo/src/layout/btrfs.rs:934` · correctness · older than the rewrite · review id 31-2
+
+**State:** fixed in batch 1, commit 6fc7711a6.
 
 **Problem:** `ids` must refuse a layout when fstab or a loader's file names a subvolume by an ID that `load` can't give again. For a gap of over 4096 it checks only the one subvolume that `other_id` returns. Every subvolume after that one gets another ID too. `lost` (lines 2070-2074) knows this and lists all of them as having new IDs.
 

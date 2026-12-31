@@ -924,7 +924,9 @@ small, origin missing, btrfs root, 4.2), `qubes_inactive_lvs`,
 `inactive_lvs_read`, `unmounted_lv_is_said_to_stay_empty`,
 `inner_volume_group_comes_with_its_raw_volume` and
 `qubes_thin_usage_from_one_dmsetup`; unit tests in both `qubes.rs` files,
-`rawvol.rs`, `osrel.rs`, `fit.rs` and `commands.rs` (`thin_refusals`).
+`rawvol.rs`, `osrel.rs`, `fit.rs` and
+`holt/src/load/commands/tests/lvmtext.rs`
+(`thin_pools_that_load_cant_make_are_refused`).
 `scenarios/rawvol.rs` (2026-12-03): `closed_lv_is_said_to_stay_empty`,
 `guest_vg_straight_on_an_lv`, `autoactivation_off_comes_back`,
 `raw_images_are_looked_for_first`, `raw_images_not_looked_for`,

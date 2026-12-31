@@ -213,7 +213,7 @@ class Run(Case):
         return self.sh(self.ENV, "mx_env", **kw)
 
     def test_the_esps_option_is_loads(self):
-        # holt/src/load/commands/tests.rs, fat_time_options: the same cases.
+        # holt/src/load/commands/tests/fat.rs, fat_time_options: the same cases.
         for d, want in ((dump(), "time_offset=60"), (dump(tz=0), "tz=UTC"), (dump(tz=300), "time_offset=-300"),
                         (dump(super_options="rw,fmask=0022,tz=UTC,errors=remount-ro"), "tz=UTC"),
                         (dump(tz=None, options="rw,time_offset=-120"), "time_offset=-120")):

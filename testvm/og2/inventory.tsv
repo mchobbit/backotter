@@ -49,7 +49,7 @@ holt/src/load/atimesback.rs	parse_record	atimes
 holt/src/load/atimesback.rs	parse_time	atimes	
 holt/src/load/codes.rs	from_json	jsonin	arm 4: Problem/Note::from_json, round trip
 holt/src/load/codes.rs	parse	jsonin	a code's name, through from_json (arm 4)
-holt/src/load/commands.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
+holt/src/load/commands/cmd.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
 holt/src/load/covered.rs	read_as_cover	waiver	a predicate on the layout's mounts and backup sources; reads nothing
 holt/src/load/covered.rs	read_at	waiver	looks up the backup's sources among the mounts of the layout already read; no parsing
 holt/src/load/efidedupe.rs	parse_verbose	text	

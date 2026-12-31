@@ -128,7 +128,7 @@ this one.
   `initramfs-linux-garuda.img` (the one grub.cfg boots) stale. The change is
   one condition: `eos-dracut` **or** `garuda-dracut-support` → `chroot T
   dracut-rebuild`, plus a unit test beside EndeavourOS's in
-  `arch_and_fedora_boot_tools`.
+  `endeavouros_and_garuda_have_dracut_rebuild`.
   - *Check* that Garuda's command really is `dracut-rebuild` on the
     installed system.
   - *Check* that it makes both images in the chroot. Host-only from the

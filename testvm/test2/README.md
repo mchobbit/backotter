@@ -242,7 +242,7 @@ release build then compiles the same program, except for the line numbers in pan
 messages.  `t2lib/rustcode.py` says what of a file it leaves out; whatever it can't read
 for sure counts, and so do the usage texts, by which the stick's scripts and BackShot1's
 choose options.  Beside a change of the program such files decide nothing.  A change only
-to `holt.plan_visible` (commands.rs, commands/tests.rs, scenarios.rs, scenarios/*.rs) runs the
+to `holt.plan_visible` (commands.rs and commands/, scenarios.rs, scenarios/*.rs) runs the
 guests whose golden plan changed, their variants when the diff touches partition,
 assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`; their
 rows wait for gate:holt's PASS at this bko-holt);

@@ -1168,7 +1168,7 @@ class RehearsalRestoreRound(unittest.TestCase):
         self.assertIn("needs DISK_DIR", r.stderr)
         # The refusal reads what os/mocaccino's binary has: its step's text.
         self.assertIn('"mocaccino-dracut --rebuild-all </dev/null; s=$?; "',
-                      (TESTVM.parent / "holt" / "src" / "load" / "commands.rs").read_text())
+                      (TESTVM.parent / "holt" / "src" / "load" / "commands" / "scripts.rs").read_text())
 
     def test_bs1_qemu_call(self):
         self.assertIn('python3 "$HERE/backshot1/bs1-qemu.py" "$IMG" "$G" "$TOOLS" "$RD" --port "$BS1_PORT" --luks-typed --luks-monitor --luks-grub \\\n'

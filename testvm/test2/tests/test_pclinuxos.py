@@ -236,7 +236,7 @@ class Judge(unittest.TestCase):
         self.assertEqual((ok.v, ok.why), ("PASS", "2 kernels"))
         self.assertEqual(self.kernels(a, b, "/boot/vmlinuz-6.12.120-pclos1").lines, ["more kernels than the updater keeps"])
         self.assertEqual(self.kernels(a, b + " no-initrd").lines, [J.PCLOS_NO_INITRD])
-        self.assertEqual(self.kernels(a + " not-nash", b + " no-initrd").lines, [J.PCLOS_NO_INITRD, J.PCLOS_NOT_NASH])
+        self.assertEqual(self.kernels(a + " unknown-maker", b + " no-initrd").lines, [J.PCLOS_NO_INITRD, J.PCLOS_UNKNOWN_MAKER])
         self.assertEqual(self.kernels().lines, ["no kernel found"])
 
     def grub(self, saved):
@@ -303,7 +303,7 @@ class Hooks(unittest.TestCase):
             self.skipTest("no GNU cpio")
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(f"{d}/boot")
-            for k in ("1-ok", "2-sh", "3-none", "4-empty", "5-noinit"):
+            for k in ("1-ok", "2-sh", "3-none", "4-empty", "5-noinit", "6-dracut"):
                 Path(d, "boot", f"vmlinuz-{k}").write_text("k")
             os.symlink("vmlinuz-1-ok", f"{d}/boot/vmlinuz-link")
             os.symlink("vmlinuz-1-ok", f"{d}/boot/vmlinuz")
@@ -311,11 +311,16 @@ class Hooks(unittest.TestCase):
             self.cpio(d, "initrd-2-sh.img", "#!/bin/sh\n")
             self.cpio(d, "initrd-5-noinit.img", None)
             Path(d, "boot", "initrd-4-empty.img").write_text("")
-            code = 'has_rule() { [ "$1" = K-pclos ]; }\n' + self.arm().replace("/boot/", f"{d}/boot/")
+            Path(d, "boot", "initrd-6-dracut.img").write_text("not gzip\n")
+            # dracut's lsinitrd, which lists any cpio but names modules only of its own images
+            os.mkdir(f"{d}/bin")
+            Path(d, "bin", "lsinitrd").write_text('#!/bin/sh\necho "Image: $1: 30M"\ncase $1 in *-dracut.img) printf "dracut modules:\\nbase\\n" ;; esac\n')
+            os.chmod(f"{d}/bin/lsinitrd", 0o755)
+            code = f'PATH={d}/bin:$PATH\nhas_rule() {{ [ "$1" = K-pclos ]; }}\n' + self.arm().replace("/boot/", f"{d}/boot/")
             r = subprocess.run(["sh", "-c", code], capture_output=True, text=True)
             self.assertEqual(r.stdout.replace(f"{d}/boot/", "").splitlines(),
-                             ["vmlinuz-1-ok", "vmlinuz-2-sh not-nash", "vmlinuz-3-none no-initrd", "vmlinuz-4-empty no-initrd",
-                              "vmlinuz-5-noinit not-nash"], r.stderr)
+                             ["vmlinuz-1-ok", "vmlinuz-2-sh unknown-maker", "vmlinuz-3-none no-initrd", "vmlinuz-4-empty no-initrd",
+                              "vmlinuz-5-noinit unknown-maker", "vmlinuz-6-dracut"], r.stderr)
 
     def test_the_rules_are_emitted(self):
         t = (TESTVM / "test2" / "guest" / "check-image.sh").read_text(encoding="utf-8")

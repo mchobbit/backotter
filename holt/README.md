@@ -1109,13 +1109,15 @@ Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
 command for the restored system.  If the power goes or the step is killed while
 a flag is cleared, run `load` again (for the GELI backups `--only boot` is enough).
 It then sets the flags of the GELI backups and their folder, as it noted them first
-(in `.bko-had` in that folder, gone at the end).  If that note is damaged, a warning
-says that the flags may not be the source's.  It can't know the others, as the
-dump doesn't have them: those of `zpool.cache` and of a UFS's top folder.  Nor does it
-know the flags of the GELI backups' folder if the cut came just before the note was
-on the disk, or just after it was deleted; it can't say so then.  Set the flags by
-hand on the restored system, for instance `chflags schg /etc/zfs/zpool.cache`.  The
-time of the GELI backups' folder isn't the source's after a cut.
+(in `.bko-had` in that folder, gone at the end).  If a value in that note is damaged, a
+warning says that the flags may not be the source's.  Missing lines aren't noticed: the
+flags they had stay off, and nothing says so (no power cut in our tests did that).
+`load` can't know the other flags, as the dump doesn't have them: those of
+`zpool.cache` and of a UFS's top folder. Nor does it know the flags of the GELI
+backups' folder if the cut came just before the note was on the disk, or just after
+it was deleted; it can't say so then. Set the flags by hand on the restored system,
+for instance `chflags schg /etc/zfs/zpool.cache`. The time of the GELI backups'
+folder isn't the source's after a cut.
 Four things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another

@@ -625,20 +625,31 @@ fn boot_stage_dedupes_a_loader_once_for_its_entries() {
     assert_eq!(boot.matches(create).count(), 2, "{boot}");
 }
 
+/// The plan of ubuntu24-uefi with an entry "Extra" more, which had BYTES of
+/// optional data at the end of its load option OPTION.
+fn with_optional_data(bytes: u64, option: Option<&str>) -> Built {
+    // autorewritten
+    let mut v = ubuntu_with(&[("0007", "Extra", true, r"\\EFI\\ubuntu\\extra.efi")]);
+    let last = v.arr_at(&["boot", "efi", "entries"]).len() - 1;
+    let entry = at_mut(&mut v, &format!("boot.efi.entries.{last}"));
+    set(entry, "optional_data_bytes", bytes);
+    if let Some(option) = option {
+        set(entry, "load_option_hex", option);
+    }
+    let order = at_mut(&mut v, "boot.efi.boot_order").as_array_mut();
+    order.unwrap().push("0007".into());
+    built_from(&v, &[])
+}
+
 /// The loader's arguments, after the entry's device path: text as efibootmgr
 /// writes it, less the last NUL; anything else by its bytes, from a file.
 #[test]
 fn a_boot_entry_keeps_its_optional_data() {
     // autorewritten
     let steps_with = |bytes: u64, hex: &str| {
-        let mut v = ubuntu_with(&[("0007", "Extra", true, r"\\EFI\\ubuntu\\extra.efi")]);
-        let last = v.arr_at(&["boot", "efi", "entries"]).len() - 1;
-        let entry = at_mut(&mut v, &format!("boot.efi.entries.{last}"));
-        set(entry, "optional_data_bytes", bytes);
-        set(entry, "load_option_hex", format!("01000000{hex}"));
-        let order = at_mut(&mut v, "boot.efi.boot_order").as_array_mut();
-        order.unwrap().push("0007".into());
-        boot_text(&built_from(&v, &[]))
+        let b = with_optional_data(bytes, Some(&format!("01000000{hex}")));
+        assert_lacks!(b.notes, "optional data");
+        boot_text(&b)
     };
     // "ro" in UCS-2 and its NUL.
     let create = r" --loader '\EFI\ubuntu\extra.efi'";
@@ -656,4 +667,37 @@ fn a_boot_entry_keeps_its_optional_data() {
         boot,
         "# UEFI entry \"Extra\": its optional data, 3 bytes, as the source had it"
     );
+}
+
+#[test]
+fn optional_data_in_capital_digits_is_kept() {
+    let b = with_optional_data(3, Some("0100000000FF41"));
+    assert_has!(boot_text(&b), r"\000\377\101");
+    assert_lacks!(b.notes, "optional data");
+}
+
+/// A load option with a wrong digit, a sign, a digit too few, or too short, or
+/// none at all (a dump of bko-laydump's first hours): the entry is made
+/// without arguments, never with wrong ones, and the plan says so.
+#[test]
+fn optional_data_that_the_dump_doesnt_hold_whole_is_said() {
+    // autorewritten
+    let note = r#"UEFI entry "Extra" (\EFI\ubuntu\extra.efi): the source's had 6 bytes of optional data (its loader's arguments), which the dump doesn't hold whole (it is damaged, or was made before bko-holt recorded them): made without them. If the loader needs them, as a kernel that the firmware starts itself needs its command line, make the entry again by hand after the restore (efibootmgr --create, with --unicode)"#;
+    for option in [
+        Some("0100000072006x000000"),
+        Some("0100000072006f0000+0"),
+        Some("0100000072006f00000"),
+        Some("72006f00"),
+        None,
+    ] {
+        let b = with_optional_data(6, option);
+        assert_empty!(b.problems, "{option:?}");
+        assert_one_is!(b.notes, note, "{option:?}");
+        let boot = boot_text(&b);
+        let create = " --label Extra --loader '\\EFI\\ubuntu\\extra.efi'\n";
+        assert_has!(boot, create, "{option:?}");
+        assert_lacks!(boot, "efi-optional-data", "{option:?}");
+    }
+    let none = with_optional_data(0, None);
+    assert_lacks!(none.notes, "optional data");
 }

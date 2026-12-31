@@ -146,6 +146,12 @@ plus:
   FreeBSD keeps it: `loader.conf`'s `geli_PROV_keyfileN_load/_type/_name`
   (key files the loader loads for a boot provider) and `rc.conf`'s
   `geli_devices` and `geli_PROV_flags` (`-p`, `-k FILE` for rc.d/geli).
+  Since 2026-12-31 it also reads the files that the loader and rc.d/geli read
+  after those, the last setting of a name winning: `loader.conf.d/*.conf`, then
+  `loader.conf.local`; `rc.conf.local`, then `rc.conf.d/geli` in `/etc` and in
+  `/usr/local/etc` (a file, or a directory of them). The loader has no fixed
+  order within `loader.conf.d`, so where two files there set one name, the last
+  by name is a guess. `boot.disk_settings` goes by the same lists.
   `keyed_by` is `passphrase`, `keyfile` or `both`, and `keyfiles` lists their
   paths. The paths are configuration, not secrets (as crypttab's key field
   is), and `redact.rs` already treats key-file paths as identifying.

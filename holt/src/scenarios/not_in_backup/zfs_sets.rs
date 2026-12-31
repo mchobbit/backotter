@@ -618,7 +618,7 @@ fn a_pool_that_the_stick_did_not_open_is_not_in_its_backup() {
     let tools = ["storage", "zfs", "tools"];
     let sets = bes.at_mut(&[&tools[..], &["datasets"]].concat());
     sets.and_then(Value::as_array_mut).unwrap().push(old);
-    let (_, sources, said) = crate::zfs_be::dump_sources(None, bes.at(&tools).unwrap());
+    let (_, sources, said) = crate::zfs_be::dump_sources(None, bes.at(&tools).unwrap(), None);
     let paths: Vec<_> = sources.iter().map(|b| b.path.as_str()).collect();
     assert_eq!((paths, said.len()), (vec!["/run/bko-be/old"], 0));
     for b in &sources {

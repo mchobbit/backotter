@@ -1163,6 +1163,46 @@ fn names_disk(text: &str, disk: &str) -> bool {
     })
 }
 
+/// The files that the loader reads its settings from, in its order, so that the
+/// last one with a setting wins (loader.conf(5): `loader_conf_files`,
+/// `loader_conf_dirs`, then `local_loader_conf_files`, as they are by default).
+/// Within loader.conf.d it has no fixed order: it takes the files as the
+/// directory gives them.  Theirs here, by name, is only a steady one.
+pub(super) fn loader_conf_files(sys: &Sys) -> Vec<String> {
+    let mut files = vec!["/boot/loader.conf".to_string()];
+    let of_dir = files_in(sys, "/boot/loader.conf.d").into_iter();
+    files.extend(of_dir.filter(|file| file.ends_with(".conf")));
+    files.push("/boot/loader.conf.local".into());
+    files
+}
+
+/// The files that rc.d/geli reads its settings from, in rc.subr's order, as
+/// `loader_conf_files`: /etc's, then those beside `local_startup`'s default.
+/// An rc.conf.d/geli can be a directory of them, less the hidden ones.
+pub(super) fn rc_conf_files(sys: &Sys) -> Vec<String> {
+    let mut files = ["/etc/rc.conf", "/etc/rc.conf.local"]
+        .map(String::from)
+        .to_vec();
+    for own in ["/etc/rc.conf.d/geli", "/usr/local/etc/rc.conf.d/geli"] {
+        if sys.is_dir(own) {
+            let hidden = format!("{own}/.");
+            let of_dir = files_in(sys, own).into_iter();
+            files.extend(of_dir.filter(|file| !file.starts_with(&hidden)));
+        } else {
+            files.push(own.into());
+        }
+    }
+    files
+}
+
+/// The paths in the directory DIR, in the order of their bytes (`Sys::list` has
+/// 2 before 10).
+fn files_in(sys: &Sys, dir: &str) -> Vec<String> {
+    let mut names = sys.list(dir);
+    names.sort();
+    names.iter().map(|name| format!("{dir}/{name}")).collect()
+}
+
 /// The settings of loader.conf and rc.conf that name one of DISKS, for `load`
 /// to warn where a new disk has another name; None where there are none.
 pub(super) fn disk_settings<'a>(
@@ -1170,13 +1210,8 @@ pub(super) fn disk_settings<'a>(
     disks: impl Iterator<Item = &'a str>,
 ) -> Option<Vec<Value>> {
     // autorewritten
-    let mut paths: Vec<String> = Vec::new();
-    paths.extend(["/boot/loader.conf", "/boot/loader.conf.local"].map(String::from));
-    let of_dir = sys.list("/boot/loader.conf.d").into_iter();
-    let of_dir = of_dir.filter(|name| name.ends_with(".conf"));
-    paths.extend(of_dir.map(|name| format!("/boot/loader.conf.d/{name}")));
-    paths.extend(["/etc/rc.conf", "/etc/rc.conf.local"].map(String::from));
-    let texts = paths.into_iter().filter_map(|path| {
+    let paths = loader_conf_files(sys).into_iter().chain(rc_conf_files(sys));
+    let texts = paths.filter_map(|path| {
         let text = sys.read(&path)?;
         Some((path, text))
     });
@@ -3335,6 +3370,7 @@ devfs /dev devfs rw 0 0
         t.file("/boot/loader.conf.local", "b=ada0=x\n");
         t.file("/boot/loader.conf.d/my.conf", "a=\"ada0s1\"\nz=\"ada1\"\n");
         t.file("/boot/loader.conf.d/my.conf.old", "a=\"ada0s1\"\n");
+        t.file("/etc/rc.conf.d/geli", "geli_devices=\"ada1p2\"\n");
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let found = |disks: &[&str]| disk_settings(&sys, disks.iter().copied());
         // Disk by disk, and in the order that the system reads the files in.
@@ -3342,15 +3378,41 @@ devfs /dev devfs rw 0 0
             r#"[{"disk": "ada1", "file": "/boot/loader.conf.d/my.conf", "settings": ["z"]},
             {"disk": "ada1", "file": "/etc/rc.conf", "settings": ["geli_devices", "geli_ada1p1_flags"]},
             {"disk": "ada1", "file": "/etc/rc.conf.local", "settings": ["a", "b", "c", "d"]},
+            {"disk": "ada1", "file": "/etc/rc.conf.d/geli", "settings": ["geli_devices"]},
             {"disk": "ada0", "file": "/boot/loader.conf", "settings": ["vfs.root.mountfrom"]},
-            {"disk": "ada0", "file": "/boot/loader.conf.local", "settings": ["b"]},
-            {"disk": "ada0", "file": "/boot/loader.conf.d/my.conf", "settings": ["a"]}]"#,
+            {"disk": "ada0", "file": "/boot/loader.conf.d/my.conf", "settings": ["a"]},
+            {"disk": "ada0", "file": "/boot/loader.conf.local", "settings": ["b"]}]"#,
         );
         let all = found(&["ada1", "ada0", "ada2"]);
         assert_eq!(all.map(Value::Arr), Some(want));
         // (da1 is in ada1's name.)
         assert_eq!(found(&["ada2", "da1"]), None);
         assert_eq!(found(&[]), None);
+    }
+
+    /// The loader's files and rc.d/geli's, in the order they are read in.  A
+    /// hidden file counts for the loader, and not for rc.d/geli.
+    #[test]
+    fn conf_files_in_their_order() {
+        let t = Tree::new("fbsd-conf-files");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let (loader, local) = ("/boot/loader.conf", "/boot/loader.conf.local");
+        let (rc, rc_local) = ("/etc/rc.conf", "/etc/rc.conf.local");
+        let (own, ports) = ("/etc/rc.conf.d/geli", "/usr/local/etc/rc.conf.d/geli");
+        assert_eq!(loader_conf_files(&sys), [loader, local]);
+        assert_eq!(rc_conf_files(&sys), [rc, rc_local, own, ports]);
+        for name in ["2.conf", "10.conf", "x.conf.old", ".h.conf"] {
+            t.file(&format!("/boot/loader.conf.d/{name}"), "");
+        }
+        for name in ["b", "a", ".h"] {
+            t.file(&format!("{own}/{name}"), "");
+        }
+        t.file(&format!("{ports}/c"), "");
+        let [h, ten, two] = [".h", "10", "2"].map(|n| format!("/boot/loader.conf.d/{n}.conf"));
+        assert_eq!(loader_conf_files(&sys), [loader, &h, &ten, &two, local]);
+        let [a, b] = ["a", "b"].map(|n| format!("{own}/{n}"));
+        let c = format!("{ports}/c");
+        assert_eq!(rc_conf_files(&sys), [rc, rc_local, &a, &b, &c]);
     }
 
     #[test]

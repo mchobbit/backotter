@@ -107,9 +107,9 @@ pub(crate) fn read(
 /// BE's entry in boot.truenas's bes list.
 fn be_json(sys: &Sys, tools: &Value, be: &BootEnv) -> Value {
     // autorewritten
-    // The mounted BE is the booted one.  Where the bootfs is another one,
-    // `crate::zfs_be::backup_sources` warns and load refuses.
-    let active = be.mounted;
+    // Where the bootfs isn't the booted BE, `crate::zfs_be::backup_sources`
+    // warns and load refuses.
+    let active = be.booted;
     let version = if active {
         version_in(sys, VERSION)
     } else if be.locked {
@@ -229,6 +229,7 @@ mod tests {
             origin: None,
             bootfs: false,
             mounted: false,
+            booted: false,
             rule: Rule::TrueNas,
             locked: false,
             busy: None,
@@ -329,16 +330,18 @@ mod tests {
         )
         .unwrap();
         let mut booted = be("new");
-        booted.mounted = true;
+        booted.booted = true;
         booted.origin = Some("boot-pool/ROOT/old@update".into());
         booted.children.push(dataset(
             "new/data",
             "/data",
             Some("boot-pool/ROOT/old/data@update"),
         ));
-        // An update awaiting its reboot, say: the booted BE isn't the bootfs.
+        // An update awaiting its reboot, say: the booted BE isn't the bootfs,
+        // which someone has mounted to look at it.
         let mut old = be("old");
         old.bootfs = true;
+        old.mounted = true;
         let mut void = be("void");
         void.rule = Rule::ZfsBootMenu;
         let runner = mounts(&t, "25.10.7\n", true);
@@ -430,7 +433,7 @@ mod tests {
         let t = Tree::new("truenas-booted");
         t.file(VERSION, "25.10.8\n");
         let booted = BootEnv {
-            mounted: true,
+            booted: true,
             locked: true,
             ..be("a b")
         };

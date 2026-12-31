@@ -4077,8 +4077,14 @@ pub fn build_with(
     let with_btrfs = mountinfo.iter().any(|m| m.fstype == "btrfs");
     add_zfs_sizes(sys, &mut zfs, with_btrfs);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
-    let (bes, be_sources, be_warnings) =
-        crate::zfs_be::dump_sources(crate::other::Family::current(), &zfs_tools);
+    // (From the mounts as the dump has them, where load looks for it.)
+    let zfs_root =
+        crate::zfs_be::mounted_root(&Obj::new().set("mounts", mounts_json.clone()).build());
+    let (bes, be_sources, be_warnings) = crate::zfs_be::dump_sources(
+        crate::other::Family::current(),
+        &zfs_tools,
+        zfs_root.as_deref(),
+    );
     for w in crate::zfs_be::bootfs_refusals(&bes) {
         sys.warn_refused(w, None);
     }
@@ -4106,13 +4112,8 @@ pub fn build_with(
     // A bootfs that isn't the booted root and has no source: load makes
     // the booted root the bootfs (audit zfs-1).
     if crate::other::Family::current().is_none() {
-        let root = layout_mounts
-            .iter()
-            .rev()
-            .find(|m| m.target == "/" && m.fstype == "zfs")
-            .map(|m| m.source.clone());
         if let Some(w) =
-            root.and_then(|r| crate::zfs_be::bootfs_warning(&zfs_tools, &r, &sources))
+            zfs_root.and_then(|r| crate::zfs_be::bootfs_warning(&zfs_tools, &r, &sources))
         {
             sys.warn(w);
         }
@@ -5176,7 +5177,7 @@ mod tests {
             ..Default::default()
         };
         let dump = |tools: Value| {
-            let (_, bs, _) = crate::zfs_be::dump_sources(None, &tools);
+            let (_, bs, _) = crate::zfs_be::dump_sources(None, &tools, None);
             Obj::new()
                 .set(
                     "storage",

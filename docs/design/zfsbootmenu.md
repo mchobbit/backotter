@@ -700,7 +700,9 @@ for (no source of its own: its key wasn't loaded, ZFSBootMenu hides it,
 it was mounted elsewhere at dump time, an older dump), load makes the
 booted root the bootfs, with a note, and a Linux dump warns (a FreeBSD
 dump doesn't; its inactive BEs never have a source). A bootfs that has
-its own source stays the bootfs. `TrueNAS`'s pool keeps its refusal.
+its own source stays the bootfs. `TrueNAS`'s pool keeps its refusal, and
+"booted" there means the mount table's `/` too: a bootfs that someone has
+mounted elsewhere (`mount -t zfs boot-pool/ROOT/B /mnt`) is refused as well.
 
 ## Test2 registration
 

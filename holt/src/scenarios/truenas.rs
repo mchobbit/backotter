@@ -1242,3 +1242,51 @@ fn a_pools_disk_left_out_has_no_enrolment_and_no_pair() {
         assert_eq!(crate::load::disk_pairs(&o, &text, &sys).0, pairs, "{extra:?}");
     }
 }
+
+/// `truenas_bootfs_and_targets`' case with the bootfs's root also mounted by
+/// hand, at /mnt/look: dump and load refuse it all the same, and boot.truenas
+/// has the booted one alone as active.
+#[test]
+fn a_bootfs_mounted_by_hand_is_refused() {
+    for by_hand in [false, true] {
+        let (t, mut runner) = truenas(false);
+        runner = runner.with(
+            "zpool get -H -p -o property,value,source all boot-pool",
+            "size\t31138512896\t-\nashift\t12\tlocal\ncachefile\tnone\tlocal\ncompatibility\tgrub2\tlocal\nbootfs\tboot-pool/ROOT/25.10.7\tlocal\nfeature@async_destroy\tenabled\tlocal\n",
+        );
+        if by_hand {
+            let list = runner.answers.iter_mut().find(|(k, _)| k.starts_with("zfs list -H -p ")).unwrap().1;
+            let row = |mounted: &str| format!("boot-pool/ROOT/25.10.7\tfilesystem\t900\t2000\t96\tlegacy\ton\t{mounted}\t");
+            assert!(list.contains(&row("no")), "{list}");
+            *list = list.replace(&row("no"), &row("yes"));
+            let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap()
+                + "90 26 0:90 / /mnt/look ro,relatime shared:90 - zfs boot-pool/ROOT/25.10.7 ro,xattr,noacl\n";
+            t.file("/proc/self/mountinfo", on_the_nearest(&mounts)).dir("/mnt/look");
+        }
+        let v = run(&t, true, runner);
+        let refused = arr(&v, &["restore_refused"]);
+        assert!(
+            refused.len() == 1 && s(&refused[0], &["text"]).starts_with("ZFS pool boot-pool: its bootfs is boot-pool/ROOT/25.10.7, but the booted boot environment is boot-pool/ROOT/25.10.8"),
+            "{by_hand}: {refused:?}"
+        );
+        let active: Vec<&str> = arr(&v, &["boot", "truenas", "bes"])
+            .iter()
+            .filter(|be| be.get_bool("active") == Some(true))
+            .map(|be| s(be, &["name"]))
+            .collect();
+        assert_eq!(active, ["25.10.8"], "{by_hand}");
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let b = crate::load::commands::build(
+            &l,
+            &o,
+            &crate::load::target::Mapping {
+                pairs: vec![("vda".into(), "sda".into())],
+                ..Default::default()
+            },
+        );
+        assert!(b.problems.iter().any(|p| p.starts_with("ZFS: the pool's bootfs is boot-pool/ROOT/25.10.7, but the dump was made on boot environment boot-pool/ROOT/25.10.8")), "{by_hand}: {:?}", b.problems);
+    }
+}

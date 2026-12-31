@@ -434,8 +434,11 @@ below):
   /.sujournal`; rustic: `--glob '!/.sujournal'`).
 - GELI, glabel and UFS may be on a partition or on a whole disk (`geli init
   /dev/da1`, then `newfs /dev/da1.eli`), and fstab may name what is inside by
-  its label.  The key files are those that loader.conf and rc.conf name for a
-  provider in `geli_devices` or in fstab.
+  its label.  The key files are those that the loader's settings name
+  (`/boot/loader.conf`, `loader.conf.d/*.conf`, `loader.conf.local`), and those
+  that rc's name (`/etc/rc.conf`, `rc.conf.local`, `rc.conf.d/geli`, and
+  `/usr/local/etc/rc.conf.d/geli`) for a provider in `geli_devices` or in fstab.
+  `dump` doesn't see one that is set in another file.
 - A UFS or a FAT that was mounted when the dump was made, though fstab has no
   line for it, is mounted at that place for the restore too, with a note.
 - A file system that a later mount covers isn't in a backup: `dump` warns.  Nor

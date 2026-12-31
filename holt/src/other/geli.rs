@@ -242,13 +242,12 @@ pub struct Source {
 
 impl Source {
     pub fn read(sys: &Sys) -> Self {
-        let mut rc = Vec::new();
-        for f in ["/etc/rc.conf", "/etc/rc.conf.local"] {
-            for (k, v) in parse_conf(&sys.read(f).unwrap_or_default()) {
-                rc.retain(|(x, _): &(String, String)| *x != k);
-                rc.push((k, v));
-            }
-        }
+        // As one text: `parse_conf` takes the last of a name, as they do.
+        let conf = |files: Vec<String>| {
+            let texts: Vec<String> = files.iter().filter_map(|f| sys.read(f)).collect();
+            parse_conf(&texts.join("\n"))
+        };
+        let mut rc = conf(super::geom::rc_conf_files(sys));
         // rc.subr's geli_make_list: the providers fstab mounts at each start,
         // then geli_devices.  (Not the root's, which the loader opens.)
         let fstab = crate::mounts::parse_fstab(&sys.read("/etc/fstab").unwrap_or_default());
@@ -265,7 +264,7 @@ impl Source {
         }
         Self {
             attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
-            loader: parse_conf(&sys.read("/boot/loader.conf").unwrap_or_default()),
+            loader: conf(super::geom::loader_conf_files(sys)),
             rc,
         }
     }
@@ -6817,6 +6816,70 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
                 "{bad}: {:?}",
                 b.problems
             );
+        }
+    }
+
+    /// A root keyed by a passphrase and a key file is dumped as `both`, with the
+    /// file, and planned with `geli setkey`, whichever of the loader's or
+    /// rc.d/geli's files names it.  Where several do, the last one read wins.
+    #[test]
+    fn key_files_of_every_conf_file() {
+        let loader = |key: &str| {
+            format!(
+                "geli_vtbd0p3_keyfile0_load=\"YES\"\ngeli_vtbd0p3_keyfile0_type=\"vtbd0p3:geli_keyfile0\"\ngeli_vtbd0p3_keyfile0_name=\"/boot/keys/{key}.key\"\n"
+            )
+        };
+        let rc = |key: &str| {
+            format!("geli_devices=\"vtbd0p3\"\ngeli_vtbd0p3_flags=\"-k /boot/keys/{key}.key\"\n")
+        };
+        let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+        let check = |files: &[(&str, String)]| {
+            let what: Vec<&str> = files.iter().map(|(file, _)| *file).collect();
+            let (t, r) = freebsd_ufs_on_geli();
+            t.file("/boot/keys/root.key", "k");
+            for (file, text) in files {
+                t.file(file, text);
+            }
+            let v = freebsd::report(
+                &Sys::new(t.root(), Box::new(r), true),
+                super::super::Family::FreeBsd,
+                Some(&os),
+                "x",
+            );
+            let g = v
+                .at(&["storage", "disks", "0", "partitions", "2", "geli"])
+                .unwrap();
+            assert_eq!(g.get_str("keyed_by"), Some("both"), "{what:?}");
+            let key = Value::from(vec!["/boot/keys/root.key"]);
+            assert_eq!(g.get("keyfiles"), Some(&key), "{what:?}");
+            let b = plan(v, &["--key-file", "vtbd0p3=/media/k/pass"]);
+            let boot = stage(&b, crate::load::Stage::Boot);
+            let set = |c: &String| c.contains("geli setkey") && c.contains("/boot/keys/root.key");
+            assert!(boot.iter().any(set), "{what:?}: {boot:?}");
+        };
+        let by_loader = [
+            "/boot/loader.conf",
+            "/boot/loader.conf.d/keys.conf",
+            "/boot/loader.conf.local",
+        ];
+        let by_rc = [
+            "/etc/rc.conf",
+            "/etc/rc.conf.local",
+            "/etc/rc.conf.d/geli",
+            "/usr/local/etc/rc.conf.d/geli",
+        ];
+        for file in by_loader.into_iter().chain(["/boot/loader.conf.d/.k.conf"]) {
+            check(&[(file, loader("root"))]);
+        }
+        let of_dirs = ["/etc/rc.conf.d/geli/keys", "/usr/local/etc/rc.conf.d/geli/keys"];
+        for file in by_rc.into_iter().chain(of_dirs) {
+            check(&[(file, rc("root"))]);
+        }
+        for two in by_loader.windows(2) {
+            check(&[(two[0], loader("old")), (two[1], loader("root"))]);
+        }
+        for two in by_rc.windows(2) {
+            check(&[(two[0], rc("old")), (two[1], rc("root"))]);
         }
     }
 }

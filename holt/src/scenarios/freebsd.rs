@@ -12,10 +12,10 @@ fn freebsd_bes_stay_empty() {
     use crate::load::{Stage, commands::Cmd};
     let mut v = corpus_dump("freebsd14");
     let tools = v.at(&["storage", "zfs", "tools"]).unwrap().clone();
-    let (bes, src, w) = crate::zfs_be::dump_sources(Some(crate::other::Family::FreeBsd), &tools);
+    let (bes, src, w) = crate::zfs_be::dump_sources(Some(crate::other::Family::FreeBsd), &tools, None);
     assert!(bes.is_empty() && src.is_empty() && w.is_empty());
     // (On Linux the same pool would have one: the gate is what keeps it out.)
-    let (_, src, _) = crate::zfs_be::dump_sources(None, &tools);
+    let (_, src, _) = crate::zfs_be::dump_sources(None, &tools, None);
     assert_eq!(src.len(), 1);
     assert_eq!(src[0].path, "/run/bko-be/14.5-RELEASE_2026-11-06_085140");
     let hinted = src[0].to_json();

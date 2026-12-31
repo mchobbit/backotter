@@ -407,7 +407,7 @@ impl Builder<'_> {
         if self.fam.is_some() {
             return;
         }
-        for (bootfs, booted) in zfs_be::bootfs_not_booted(&zfs_be::list(&self.zfs_tools())) {
+        for (bootfs, booted) in zfs_be::bootfs_not_booted(&self.source_bes()) {
             self.problems.push(format!(
                 "ZFS: the pool's bootfs is {bootfs}, but the dump was made on boot environment {booted}: the backup has no source for {bootfs}, and the restore would put {booted}'s files under {bootfs}'s name; boot {bootfs} (or make {booted} the bootfs) and dump again"
             ));

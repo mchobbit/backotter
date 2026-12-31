@@ -1845,18 +1845,8 @@ impl Builder<'_> {
     /// The external log the format stage makes U's XFS with, here
     /// (`storage.xfs_external_logs`, as `mkfs_xfs` is given it).
     fn unlisted_xfs_log(&self, u: &Unlisted) -> Option<String> {
-        let uuid = self
-            .layout
-            .device(&u.device)
-            .and_then(|d| d.get("content"))
-            .and_then(|c| s(c, "uuid"))?;
-        let ld = self
-            .layout
-            .arr(&["storage", "xfs_external_logs"])
-            .iter()
-            .find(|l| s(l, "filesystem_uuid").as_deref() == Some(uuid.as_str()))
-            .and_then(|l| s(l, "log_device"))?;
-        self.names.dev(&ld)
+        let uuid = self.layout.content(&u.device)?.get_str("uuid")?;
+        self.names.dev(self.xfs_log(uuid)?)
     }
 }
 

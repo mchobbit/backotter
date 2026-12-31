@@ -93,6 +93,7 @@ pub(crate) use keyslots::{
 pub(crate) use keyslots::{cipher_probes, non_aes_ciphers};
 pub use lvmtext::{LvAttrs, Thin, ThinLv, ThinPool, thin_forest, thin_of, vg_metadata};
 pub use md::md_layout_name;
+pub(crate) use md::md_parity;
 pub(crate) use mkfs::{BTRFS_FEATURES, F2FS_MOST, F2FS_SETTABLE, bcachefs_version};
 pub use mkfs::{
     grub_env_block, jfs_tune, jfs_version1, mkfs_bcachefs, mkfs_btrfs, mkfs_f2fs, mkfs_jfs,

@@ -1632,8 +1632,9 @@ fn fstab_line(layout: &Layout, src: &str) -> (String, String) {
 /// disk or partition (it zeroes their first `ZERO_HEAD` bytes; metadata
 /// 0.90 and 1.0 have no data offset): what sits at the array's start (a
 /// LUKS header) goes with it.  Assemble makes the array again with the
-/// source's data offset and --assume-clean, so what begins past that is
-/// still there afterwards.  A figure the dump lacks counts as zeroed.
+/// source's data offset, and md writes no more than parity, so what begins
+/// past that is still there afterwards.  A figure the dump lacks counts as
+/// zeroed.
 fn md_front_zeroed(layout: &Layout, members: &[String]) -> bool {
     use super::commands::ZERO_HEAD;
     let disks: Vec<&String> = members.iter().filter(|m| is_leaf(layout, m)).collect();
@@ -3037,10 +3038,10 @@ fn leaves(layout: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
 /// member that is a disk or partition, the array's data begins in the
 /// member's first `ZERO_HEAD` bytes (labels 0 and 1; metadata 0.90 and 1.0
 /// have no data offset) and ends in its last `ZERO_TAIL` (labels 2 and 3).
-/// Assemble makes the array again with the source's data offset and
-/// --assume-clean, so a pool whose labels the stage leaves (a data offset
-/// past 4 MiB, mdadm's for bigger members) is still there after the
-/// restore.  Figures the dump lacks count as zeroed.
+/// Assemble makes the array again with the source's data offset, and md
+/// writes no more than parity, so a pool whose labels the stage leaves (a
+/// data offset past 4 MiB, mdadm's for bigger members) is still there after
+/// the restore.  Figures the dump lacks count as zeroed.
 fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
     use super::commands::{ZERO_HEAD, ZERO_TAIL};
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64);

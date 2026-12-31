@@ -991,7 +991,7 @@ Open, for the farm runs to show:
 - A clone's swap gets a new UUID, which an fstab naming the missing disk's
   swap by UUID won't find.
 - The healthy md layout is built `--assume-clean`, as every load-built
-  array is.
+  array without parity is.
 - The restored guests boot on NVMe disks (the stick sees them so).
   Not the Alpine guests (HN2, 2026-12-10): their mkinitfs features
   (testvm/bootstrap/alpine.sh) have no nvme and load's rebuild keeps
@@ -1032,8 +1032,13 @@ What is built:
   checks every old passphrase (typed, `--passphrase-file` or `--key-file`,
   all in RAM) against its header before ERASE, and lists what to enrol
   again (TPM2/FIDO2/clevis tokens, LUKS1's other keyslots).
-- Deferred, pre-existing: load creates every md array `--assume-clean`,
-  RAID5/6 included (parity of never-written stripes stays wrong).
+- Done 2026-12-31 (it was deferred here as "parity of never-written stripes
+  stays wrong", which said too little): load made every md array
+  `--assume-clean`, RAID4/5/6 included.  On disks with old data the parity
+  could be wrong under restored files too, in a RAID4/5 of five disks or
+  more or a RAID6 of about seven or more, and a disk's later failure would
+  then have damaged them.  These levels are now made with a resync due
+  (docs/design/layload.md, `assemble`).
 - Open, needs your decision (farm run 2026-12-10, Q35/Q38/Q40
   rocky10-raid5): an md array with an internal write-intent bitmap is
   written when it starts and when it stops, read-only or not.  The kernel's

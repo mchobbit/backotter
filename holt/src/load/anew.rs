@@ -10,7 +10,7 @@
 //! wiped or made anew only while it holds just that.
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{Built, Cmd, Names, lv_ends, md_layout_name};
+use super::commands::{Built, Cmd, Names, lv_ends, md_layout_name, md_parity};
 use super::layout::{Disk, Layout};
 use super::plan::WouldRun;
 use super::status::{self, disk_says};
@@ -385,6 +385,54 @@ fn md_row(c: &Value, n: u64) -> Option<u64> {
     }
 }
 
+/// Whether the member at PLACE of an array with the content C has parity in
+/// ROW, not data.  None: the array has none, or in places load doesn't know.
+fn is_parity(c: &Value, place: u64, row: u64) -> Option<bool> {
+    let parity = md_parity(c.get_str("level")?) as u64;
+    let disks = c.get_u64("raid_disks").filter(|n| *n > parity)?;
+    let turn = row % disks;
+    // The first one's place (a RAID6's second is the next).
+    let first = match c.get_u64("layout")? {
+        _ if parity == 0 => return None,
+        _ if c.get_str("level") == Some("raid4") => disks - 1,
+        0 | 2 => disks - 1 - turn,
+        1 | 3 => turn,
+        4 => 0,
+        5 => disks - parity,
+        _ => return None,
+    };
+    Some((0..parity).any(|n| place == (first + n) % disks))
+}
+
+/// PARTS of DEV, a member of an array with the content C, without the parity
+/// in them: md writes that anew in a resync, whatever the array holds.
+fn without_parity(dev: &dyn ByteSource, c: &Value, parts: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let place = md::state(dev).and_then(|s| s.place());
+    // (md's chunks are of a page at least.)
+    let chunk = c.get_u64("chunk_size").filter(|n| *n >= 4096);
+    let (Some(place), Some(chunk)) = (place, chunk) else {
+        return parts;
+    };
+    let start = data_offset(c);
+    if is_parity(c, place as u64, 0).is_none() || start >= dev.size() {
+        return parts;
+    }
+    let mut out = Vec::new();
+    for (from, len) in parts {
+        let end = from.saturating_add(len).min(dev.size());
+        let mut at = from;
+        while at < end {
+            let row = at.checked_sub(start).map(|n| n / chunk);
+            let next = row.map_or(start, |n| start + (n + 1) * chunk).min(end);
+            if row.and_then(|n| is_parity(c, place as u64, n)) != Some(true) {
+                out.push((at, next - at));
+            }
+            at = next;
+        }
+    }
+    out
+}
+
 /// Whether the command C has NODE among its words, or in a script, or
 /// OpenBSD's or NetBSD's raw device of it.
 fn names_node(c: &Cmd, node: &str) -> bool {
@@ -526,7 +574,7 @@ fn held_by(
     let parts = match kind.as_str() {
         // What is in the array: md writes to the superblock before it
         // whenever the array is started or stopped.
-        "linux_raid_member" => container(data_offset(&content)),
+        "linux_raid_member" => without_parity(dev, &content, container(data_offset(&content))),
         "crypto_LUKS" | "LVM2_member" => container(0),
         // Their first use need not show in the head: only in an F2FS's
         // checkpoints, and in a FAT12's or FAT16's behind its reserved
@@ -542,7 +590,12 @@ fn held_by(
         }
         _ => vec![head],
     };
-    let sha = sha_of(dev, &parts);
+    // (A RAID4's last member is all parity: what it is says enough.)
+    let sha = if parts.is_empty() {
+        Some(Sha256::new().hex())
+    } else {
+        sha_of(dev, &parts)
+    };
     Some((kind, content, sha))
 }
 
@@ -885,6 +938,10 @@ fn stuck(
 /// where one dropped out, or was put in since, it would read from that one
 /// too.  They agree as well after an assemble stage did so (`HELD`, or it
 /// was killed): then only those are that were as that stage began.
+/// With parity to compute they don't agree: a resync is due, or a member is
+/// being rebuilt.  Once that is done, one made again is resynced from its data,
+/// which stays; but in a RAID6 with one place empty mdadm rebuilds a member
+/// from the others, over what it holds, so that is none of these.
 fn whole_arrays(
     layout: &Layout,
     mapping: &Mapping,
@@ -914,6 +971,13 @@ fn whole_arrays(
             .filter_map(|m| Some((m.get_str("device")?, m)))
             .filter(|(dev, _)| !built.md_left_out.iter().any(|x| x == dev))
             .collect();
+        let level = array.str_at(&["md", "level"]);
+        let places = members.iter().filter_map(|(_, m)| m.get_str("slot"));
+        let places = places.filter(|slot| slot.parse::<u64>().is_ok()).count() as u64;
+        let disks = array.at(&["md", "raid_disks"]).and_then(Value::as_u64);
+        if level == Some("raid6") && disks == Some(places + 1) {
+            continue;
+        }
         // (None as soon as one isn't there.)
         let states: Option<Vec<&State>> = members.iter().map(|(dev, m)| state(dev, m)).collect();
         if states.is_some_and(|all| State::agree(&all)) {
@@ -2392,6 +2456,200 @@ mod tests {
                 assert_eq!(made_again(&r), want, "{name} {is}");
             }
             r.lay = dump;
+        }
+    }
+
+    /// An array with parity is made again only once that is all computed: until
+    /// then a resync is due.  Never a RAID6 with one place empty, one of whose
+    /// members mdadm would rebuild.
+    #[test]
+    fn an_array_with_parity_that_holds_what_it_held() {
+        let mut r = Run::new("load-anew-parity");
+        for (level, name, disks, due, want) in [
+            (5i32, "raid5", 1u64, false, true),
+            (5, "raid5", 1, true, false),
+            (5, "raid5", 2, false, true),
+            (6, "raid6", 1, false, true),
+            (6, "raid6", 2, false, false),
+            (6, "raid6", 3, false, true),
+        ] {
+            let mut img = member("a");
+            img[4096 + 72..][..4].copy_from_slice(&level.to_le_bytes());
+            if due {
+                img[4096 + 208..][..8].copy_from_slice(&2048u64.to_le_bytes());
+            }
+            r.t.file("/dev/vdb3", &img);
+            let content = &crate::probe::probe_all(&crate::bytes::MemSource(img))[0].to_json();
+            for key in ["level", "raid_disks", "chunk_size", "layout"] {
+                r.lay = r.dump_with(key, content.get(key));
+            }
+            let mut v = r.lay.v.clone();
+            let md = v.at_mut(&["storage", "md_arrays", "0", "md"]).unwrap();
+            md.put("level", name);
+            md.put("raid_disks", disks);
+            r.lay = Layout::from_json(v).unwrap();
+            let refused = r.refused(ASSEMBLE, &[]);
+            assert_eq!(
+                refused.is_empty(),
+                want,
+                "{name} {disks} {due}: {refused:?}"
+            );
+        }
+    }
+
+    /// Where the parity is: as md's `raid5_compute_sector` has it, and as a
+    /// resync of mdadm's own arrays showed.
+    #[test]
+    fn where_the_parity_is() {
+        // (The places of the first rows.)
+        for (level, layout, want) in [
+            ("raid4", 0, ["3", "3", "3", "3", "3"]),
+            ("raid5", 0, ["3", "2", "1", "0", "3"]),
+            ("raid5", 1, ["0", "1", "2", "3", "0"]),
+            ("raid5", 2, ["3", "2", "1", "0", "3"]),
+            ("raid5", 3, ["0", "1", "2", "3", "0"]),
+            ("raid5", 4, ["0"; 5]),
+            ("raid5", 5, ["3"; 5]),
+            ("raid6", 0, ["03", "23", "12", "01", "03"]),
+            ("raid6", 1, ["01", "12", "23", "03", "01"]),
+            ("raid6", 2, ["03", "23", "12", "01", "03"]),
+            ("raid6", 3, ["01", "12", "23", "03", "01"]),
+            ("raid6", 4, ["01"; 5]),
+            ("raid6", 5, ["23"; 5]),
+        ] {
+            let c = format!(r#"{{"level": "{level}", "raid_disks": 4, "layout": {layout}}}"#);
+            let c = crate::json::parse(&c).unwrap();
+            for (row, want) in (0..).zip(want) {
+                let there = (0..4).filter(|place| is_parity(&c, *place, row) == Some(true));
+                let there: String = there.map(|place| place.to_string()).collect();
+                assert_eq!(there, want, "{level} {layout} {row}");
+            }
+        }
+        for (level, disks, layout) in [
+            ("raid10", 4, 258),
+            ("raid1", 2, 0),
+            ("raid6", 4, 8),
+            ("raid5", 1, 2),
+            ("raid6", 0, 2),
+        ] {
+            let c = format!(r#"{{"level": "{level}", "raid_disks": {disks}, "layout": {layout}}}"#);
+            assert_eq!(
+                is_parity(&crate::json::parse(&c).unwrap(), 0, 0),
+                None,
+                "{c}"
+            );
+        }
+    }
+
+    /// A resync changes no member for the marks: its parity isn't looked at, all
+    /// of the data is.
+    #[test]
+    fn a_members_parity_is_not_looked_at() {
+        use crate::bytes::MemSource;
+        use crate::probe::md::sample;
+        const CHUNK: usize = 4096;
+        // The second of three, in the layout left-symmetric: parity in the rows
+        // 1, 4 and so on.
+        let mut img = sample::v1(DATA, 4096, "deb13:0", 5, 1, 1);
+        sample::v1_of(&mut img, 4096, 17, &[0, 1, 2]);
+        for (at, n) in [(76, 2u32), (88, CHUNK as u32 / 512), (92, 3)] {
+            img[4096 + at..][..4].copy_from_slice(&n.to_le_bytes());
+        }
+        img[4096 + 128..][..8].copy_from_slice(&(DATA as u64 / 512).to_le_bytes());
+        img.resize(DATA + 7 * CHUNK + 100, 3);
+        // (A volume from the end of the fifth row on, beyond the head.)
+        SHORT_HEAD.set(Some(3 * CHUNK as u64 + 10));
+        let volume = [((DATA + 5 * CHUNK - 9) as u64, 2 * CHUNK as u64)];
+        let sha = |img: &[u8]| {
+            held_by(&MemSource(img.to_vec()), &volume)
+                .unwrap()
+                .2
+                .unwrap()
+        };
+        for (at, seen) in [
+            (0, true),
+            (CHUNK - 1, true),
+            (CHUNK, false),
+            (2 * CHUNK - 1, false),
+            (2 * CHUNK, true),
+            (3 * CHUNK + 9, true),
+            (3 * CHUNK + 10, false), // past the head
+            (5 * CHUNK - 9, false),  // parity
+            (5 * CHUNK, true),
+            (7 * CHUNK - 10, true),
+            (7 * CHUNK - 9, false),
+        ] {
+            let mut changed = img.clone();
+            changed[DATA + at] ^= 1;
+            assert_eq!(sha(&changed) != sha(&img), seen, "{at}");
+        }
+        // A RAID4's last is all parity, and is known as well.
+        img[4096 + 72..][..4].copy_from_slice(&4u32.to_le_bytes());
+        img[4096 + 76..][..4].copy_from_slice(&0u32.to_le_bytes());
+        let last = |mut img: Vec<u8>| {
+            img[4096 + 160..][..4].copy_from_slice(&2u32.to_le_bytes());
+            sha(&img)
+        };
+        let mut changed = img.clone();
+        changed[DATA + 5] ^= 1;
+        assert_eq!(last(changed.clone()), last(img.clone()));
+        assert_ne!(sha(&changed), sha(&img));
+        SHORT_HEAD.set(None);
+    }
+
+    /// The same in mdadm's own arrays, made of members that don't agree: the
+    /// resync writes to them, and what the marks know them by stays.
+    #[test]
+    #[ignore = "root only: loop devices and mdadm"]
+    fn a_real_resync_changes_no_member_for_the_marks() {
+        use crate::bytes::MemSource;
+        let sh = |a: &str| {
+            let o = std::process::Command::new("sh").args(["-c", a]).output();
+            let o = o.unwrap();
+            assert!(o.status.success(), "{a}: {o:?}");
+        };
+        let node = format!("/dev/md/bkotest{}", std::process::id());
+        let layouts = ["la", "ra", "ls", "rs", "parity-first", "parity-last"];
+        let of = |level: &'static str| layouts.map(|l| format!("{level} --layout={l}"));
+        let all = [
+            vec!["raid4 --force".to_string()],
+            of("raid5 --force").into(),
+            of("raid6").into(),
+        ];
+        for how in all.concat() {
+            let dir = crate::testutil::TempDir::new("anew-resync");
+            let loops = [0, 1, 2, 3, 4].map(|i| {
+                let img = dir.path().join(format!("{i}.img"));
+                sh(&format!("head -c 24M /dev/urandom >{}", img.display()));
+                crate::testutil::Loop::new(&img)
+            });
+            let devs = loops.each_ref().map(|l| l.0.as_str());
+            let read = |d| {
+                let dev = FileSource::open_direct(Path::new(d)).unwrap();
+                dev.read_at(0, dev.size() as usize)
+            };
+            let before = devs.map(read);
+            sh(&format!(
+                "mdadm --create {node} --run --metadata=1.2 --bitmap=none --chunk=64K --raid-devices=5 --level={how} {}",
+                devs.join(" ")
+            ));
+            // (It may be over before the first look, so what was in the array is
+            // put together: the superblock of now, and the data from before.)
+            sh(&format!(
+                "cd /sys/class/block/$(basename $(readlink -f {node}))/md; for i in $(seq 600); do [ \"$(cat resync_start)\" = none ] && [ \"$(cat sync_action)\" = idle ] && exit; sleep 0.1; done; exit 1"
+            ));
+            let after = devs.map(read);
+            sh(&crate::load::open::stop_md(&node));
+            let mut written = 0;
+            for (d, (mut was, is)) in devs.iter().zip(before.into_iter().zip(after)) {
+                let probed = crate::probe::probe_all(&MemSource(is.clone()));
+                let start = data_offset(&probed[0].to_json()) as usize;
+                written += usize::from(was[start..] != is[start..]);
+                was[..start].copy_from_slice(&is[..start]);
+                let sha = |img| held_by(&MemSource(img), &[]).unwrap().2.unwrap();
+                assert_eq!(sha(was), sha(is), "{how} {d}");
+            }
+            assert!(written > 0, "{how}: no parity written");
         }
     }
 

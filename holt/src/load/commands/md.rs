@@ -36,6 +36,15 @@ pub fn md_layout_name(level: &str, n: u64) -> Option<String> {
     }
 }
 
+/// How many of an array's members of LEVEL hold parity, in each row.
+pub(crate) fn md_parity(level: &str) -> usize {
+    match level {
+        "raid4" | "raid5" => 1,
+        "raid6" => 2,
+        _ => 0,
+    }
+}
+
 /// An array's members by what they are to it: their nodes here.
 struct Members {
     /// One for each slot, `missing` where the dump has none.
@@ -60,6 +69,17 @@ impl Members {
         let first = self.all.first().map(|(dev, _)| dev);
         self.first_active.as_ref().or(first).map(String::as_str)
     }
+
+    /// How many slots have no member.
+    fn missing(&self) -> usize {
+        self.slots.iter().filter(|x| *x == "missing").count()
+    }
+
+    /// Whether an array of LEVEL made of these has parity to compute: with as
+    /// many missing as it has of that, there is none.
+    fn parity_due(&self, level: &str) -> bool {
+        self.missing() < md_parity(level)
+    }
 }
 
 /// `mdadm --create` of NODE from the dump's MD facts, a member's SUPERBLOCK
@@ -74,15 +94,32 @@ fn md_create(
     // autorewritten
     let level = md.get_str("level").unwrap_or_default();
     let n = members.slots.len();
-    let mut argv: Vec<String> = ["mdadm", "--create", node, "--run", "--assume-clean"]
+    let due = members.parity_due(level);
+    let mut argv: Vec<String> = ["mdadm", "--create", node, "--run"]
         .map(str::to_string)
         .to_vec();
+    // The partition stage zeroes only the ends of the members: what is
+    // between them needn't agree.  Of the copies of a mirror it doesn't
+    // matter, as nothing reads what wasn't written; but md may go by old
+    // parity as it writes, and a rebuild after a disk's failure does.
+    // DECISION(parity-resync): RAID4, 5 and 6 are made with a resync due, which their superblocks
+    // record: md computes the parity from the data, and goes on by itself after a restart.
+    // Alternative: --assume-clean, and a note to start a repair. Default, not asked.
+    // (Where no parity is due it's given too: mdadm sees that by itself, but
+    // not always where there is a write journal, and md doesn't start such an
+    // array unless it's clean.)
+    if !due {
+        argv.push("--assume-clean".into());
+    }
     argv.push(format!("--metadata={metadata}"));
     argv.push(format!("--level={level}"));
     // An array of one device (a mirror shrunk to one disk, or made to
     // be grown later): mdadm creates it only with --force, given
     // before the number ("'1' is an unusual number of drives").
-    if n == 1 {
+    // A RAID4 or RAID5: without it mdadm takes the last member for a
+    // spare, and rebuilds that from the others, over what it held.  (Not
+    // a RAID6: with one member missing, md then doesn't start it.)
+    if n == 1 || (due && md_parity(level) == 1) {
         argv.push("--force".into());
     }
     argv.push(format!("--raid-devices={n}"));
@@ -95,7 +132,9 @@ fn md_create(
     if let Some(bytes) = num(md, "chunk_size").filter(|&c| c > 0 && level != "raid1") {
         argv.push(format!("--chunk={}K", bytes / 1024));
     }
-    if let Some(layout) = num(md, "layout").and_then(|l| md_layout_name(level, l)) {
+    // (mdadm refuses a layout for a RAID4, which has one: "not meaningful".)
+    let layout = num(md, "layout").filter(|_| level != "raid4");
+    if let Some(layout) = layout.and_then(|l| md_layout_name(level, l)) {
         argv.push(format!("--layout={layout}"));
     }
     if let Some(uuid) = md.get_str("uuid") {
@@ -304,6 +343,25 @@ impl Builder<'_> {
             Cmd::new(&md_create(node, md, superblock, metadata, &members))
                 .why(format!("md array {name} ({level})")),
         );
+        if members.parity_due(level) && members.missing() > 0 {
+            // A RAID6 with one missing.  mdadm counts the journal as a device
+            // before the slots, so it overlooks that the last one is missing,
+            // and md refuses what it makes, after the targets were wiped.
+            if !members.journals.is_empty() && members.slots.last().is_some_and(|x| x == "missing")
+            {
+                self.problems.push(format!(
+                    "md array {name}: it is a RAID6 with a write journal, and the member in its last slot ({}) is missing: mdadm can't make such an array; on the source, add a disk in its place and let md rebuild it, then dump and back up again",
+                    n - 1
+                ));
+            }
+            self.notes.push(format!(
+                "md array {name} ({level}): one of its members is missing, and its disks may hold old data, so md rebuilds another member from the rest in the background, during the restore and after a restart; until that is done (see /proc/mdstat), the array can't lose a disk"
+            ));
+        } else if members.parity_due(level) {
+            self.notes.push(format!(
+                "md array {name} ({level}): its disks may hold old data, so md computes its parity anew in the background, during the restore and after a restart; until that is done (see /proc/mdstat), a disk that fails can cost data"
+            ));
+        }
         self.closers.push(settled_unless_gone(
             &["test", "-e", node],
             &format!("{node}: not there, nothing to stop"),

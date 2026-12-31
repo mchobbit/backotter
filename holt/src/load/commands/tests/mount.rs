@@ -676,3 +676,98 @@ fn a_root_is_mounted_by_its_systems_own_command() {
         assert_one_is!(steps(&b, Stage::Mount), want, "{guest}");
     }
 }
+
+const XFS_UUID: &str = "0b0e2c6e-1111-4222-8333-444455556666";
+
+/// The sample with /boot on an XFS on vda1, whose log is INTERNAL or on
+/// another device: LOG_DEVICE (JSON), where that is given.  Its fstab line has
+/// OPTIONS.
+fn boot_on_xfs(internal: bool, log_device: Option<&str>, options: &str) -> Value {
+    let mut v = json(&sample::bios_mbr());
+    *partition_content(&mut v, "vda1") = json(&format!(
+        r#"{{"type": "xfs", "usage": "filesystem", "uuid": "{XFS_UUID}", "label": null,
+             "block_size": 4096, "blocks": 244224, "size_bytes": 1000341504, "ag_blocks": 61056, "ag_count": 4,
+             "log_blocks": 2560, "log_internal": {internal}, "free_blocks": 200000, "features": ["crc", "finobt"]}}"#
+    ));
+    *partition_content(&mut v, "vda2") = json(r#"{"type": "xfs_external_log", "usage": "other"}"#);
+    if let Some(device) = log_device {
+        let logs = format!(r#"[{{"filesystem_uuid": "{XFS_UUID}", "log_device": {device}}}]"#);
+        set(&mut v, "storage.xfs_external_logs", json(&logs));
+    }
+    let fstab = at_mut(&mut v, "storage.fstab").as_array_mut().unwrap();
+    fstab.truncate(2);
+    set(&mut v, "storage.fstab.1.type", "xfs");
+    set(&mut v, "storage.fstab.1.options", options);
+    v
+}
+
+/// An fstab line of an XFS with an external log is mounted with the log's node
+/// here, the one that format made it with, never the source's name: that may be
+/// the source's own disk, with a log of the same UUID.
+#[test]
+fn fstabs_xfs_log_is_the_targets() {
+    for (internal, log, options, want) in [
+        (
+            false,
+            Some("\"vda2\""),
+            "defaults,logdev=/dev/vda2",
+            "logdev=/dev/vdb2",
+        ),
+        (
+            false,
+            Some("\"vda2\""),
+            "logdev=/dev/disk/by-partuuid/x,noatime",
+            "noatime,logdev=/dev/vdb2",
+        ),
+        (
+            false,
+            Some("\"vda2\""),
+            "logbufs=8",
+            "logbufs=8,logdev=/dev/vdb2",
+        ),
+        // mkfs.xfs makes the log inside.
+        (true, None, "noatime,logdev=/dev/vda2", "noatime"),
+        (true, None, "logdev=/dev/vda2,rtdev=/dev/vda4", "defaults"),
+        (true, None, "defaults", "defaults"),
+    ] {
+        let b = built_from(&boot_on_xfs(internal, log, options), &[]);
+        assert_empty!(b.problems, "{options}");
+        let format = text(b.stage(Stage::Format));
+        assert_eq!(
+            format.contains("logdev=/dev/vdb2"),
+            log.is_some(),
+            "{format}"
+        );
+        let line = format!("mount -t xfs -o {want} /dev/vdb1 /mnt/bko-target/boot");
+        assert_one_is!(steps(&b, Stage::Mount), line, "{options}");
+    }
+}
+
+/// Where the log isn't restored, or the dump doesn't say where it is, the plan
+/// is refused before anything is wiped.
+#[test]
+fn an_xfs_whose_log_is_nowhere_is_refused() {
+    for (log, named) in [
+        (Some("\"vdz1\""), "vdz1"),
+        (Some("null"), "the dump doesn't say which"),
+        (None, "the dump doesn't say which"),
+    ] {
+        let b = built_from(&boot_on_xfs(false, log, "logdev=/dev/vda2"), &[]);
+        let refused = format!(
+            "fstab's /boot is an XFS on vda1 with its log on another device ({named}), which isn't restored: it can't be mounted without its log"
+        );
+        assert_one_is!(b.problems, refused);
+        assert_lacks!(mounts(&b), "/dev/vda2");
+    }
+}
+
+/// Nor is a btrfs mounted with its devices as the source named them.
+#[test]
+fn fstabs_btrfs_devices_are_not_the_sources() {
+    let mut v = json(&sample::bios_mbr());
+    let options = "device=/dev/vda3,noatime,device=/dev/vdc1,subvol=@rootfs";
+    set(&mut v, "storage.fstab.0.options", options);
+    let mounts = mounts(&built_from(&v, &[]));
+    assert_has!(mounts, "mount -t btrfs -o noatime,subvol=@rootfs");
+    assert_lacks!(mounts, "device=");
+}

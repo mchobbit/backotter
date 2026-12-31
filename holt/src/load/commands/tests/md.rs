@@ -291,3 +291,103 @@ fn a_second_write_journal_is_refused() {
         "md array md0: the dump gives it 2 write journals (/dev/vdj2, /dev/vdk2); md takes one";
     assert_one_is!(plan_onto_itself(&v).problems, refused);
 }
+
+/// The partition stage leaves what is between the ends of the members, so an
+/// array with parity is made with a resync due, which goes on after a restart,
+/// and the plan says so.  Without --force mdadm makes a RAID4 or RAID5 with a
+/// spare, and with it, it makes no RAID6 with one member missing: of that it
+/// rebuilds a member.  With as many missing as there is parity, there is none to
+/// compute, and the array is made as clean.
+#[test]
+fn parity_is_computed_anew() {
+    let more = ["vde2", "vdf2", "vdg2"];
+    for (level, disks, missing, clean, force, said) in [
+        ("raid4", 5usize, 0, false, true, true),
+        ("raid5", 4, 0, false, true, true),
+        ("raid5", 5, 0, false, true, true),
+        ("raid4", 5, 1, true, false, false),
+        ("raid5", 5, 1, true, false, false),
+        ("raid6", 7, 0, false, false, true),
+        ("raid6", 7, 1, false, false, true),
+        ("raid6", 7, 2, true, false, false),
+        ("raid10", 5, 0, true, false, false),
+        ("raid1", 5, 0, true, false, false),
+        ("raid0", 5, 0, true, false, false),
+    ] {
+        let case = format!("{level} of {disks}, {missing} missing");
+        let there = disks - missing;
+        let slots: Vec<String> = (4..there).map(|i| i.to_string()).collect();
+        let members = more.iter().zip(&slots);
+        let members: Vec<_> = members.map(|(m, i)| (*m, i.as_str(), "in_sync")).collect();
+        let mut v = with_members(&members);
+        let md = at_mut(&mut v, "storage.md_arrays.0.md");
+        set(md, "level", level);
+        set(md, "layout", if level == "raid10" { "258" } else { "0" });
+        set(md, "raid_disks", disks as u64);
+        let b = plan_onto_itself(&v);
+        assert_empty!(b.problems, "{case}");
+        let (options, devices) = create_of(&b);
+        let has = |option: &str| options.contains(&option);
+        assert_eq!(has("--assume-clean"), clean, "{case}: {options:?}");
+        assert_eq!(has("--force"), force, "{case}: {options:?}");
+        assert_eq!(devices.len(), disks, "{case}");
+        let is_missing = devices.iter().filter(|d| **d == "missing").count();
+        assert_eq!(is_missing, missing, "{case}");
+        let does = if missing == 0 {
+            "its disks may hold old data, so md computes its parity anew in the background, during the restore and after a restart; until that is done (see /proc/mdstat), a disk that fails can cost data"
+        } else {
+            "one of its members is missing, and its disks may hold old data, so md rebuilds another member from the rest in the background, during the restore and after a restart; until that is done (see /proc/mdstat), the array can't lose a disk"
+        };
+        let note = format!("md array md0 ({level}): {does}");
+        let notes = b.notes.iter().filter(|n| n.contains("/proc/mdstat"));
+        assert_eq!(
+            notes.collect::<Vec<_>>(),
+            Vec::from_iter(said.then_some(&note)),
+            "{case}"
+        );
+        // mdadm: "layout not meaningful for raid4 arrays".
+        let has_layout = options.iter().any(|o| o.starts_with("--layout="));
+        let takes_one = matches!(level, "raid5" | "raid6" | "raid10");
+        assert_eq!(has_layout, takes_one, "{case}: {options:?}");
+    }
+}
+
+/// mdadm counts a write journal as a device before the slots, and so overlooks
+/// that the last one is missing: an array with no parity to compute is said to
+/// be clean, and a RAID6 with one missing there is refused before the wipe.
+#[test]
+fn a_write_journal_and_a_missing_member() {
+    for (level, disks, missing, clean, refused) in [
+        ("raid5", 4usize, None, false, false),
+        ("raid5", 5, Some(4), true, false),
+        ("raid5", 4, Some(1), true, false),
+        ("raid6", 6, Some(4), true, false), // and the last
+        ("raid6", 5, Some(4), false, true),
+        ("raid6", 4, Some(1), false, false),
+        ("raid6", 4, None, false, false),
+    ] {
+        let case = format!("{level} of {disks}, {missing:?} missing");
+        let mut v = with_members(&[("vdj2", "journal", "journal")]);
+        let md = at_mut(&mut v, "storage.md_arrays.0.md");
+        set(md, "level", level);
+        set(md, "layout", "2");
+        set(md, "raid_disks", disks as u64);
+        if let Some(slot) = missing.filter(|slot| *slot < 4) {
+            // (As one that is out of the array, and left out.)
+            set(md, &format!("members.{slot}.slot"), "none");
+            set(md, &format!("members.{slot}.state"), "faulty");
+        }
+        let b = plan_onto_itself(&v);
+        let (options, devices) = create_of(&b);
+        assert!(options.contains(&"--write-journal=/dev/vdj2"), "{case}");
+        let has = options.contains(&"--assume-clean");
+        assert_eq!(has, clean, "{case}: {options:?}");
+        assert_eq!(devices.contains(&"missing"), missing.is_some(), "{case}");
+        let why = format!(
+            "md array md0: it is a RAID6 with a write journal, and the member in its last slot ({}) is missing: mdadm can't make such an array; on the source, add a disk in its place and let md rebuild it, then dump and back up again",
+            disks - 1
+        );
+        let want = Vec::from_iter(refused.then_some(why));
+        assert_eq!(b.problems, want, "{case}");
+    }
+}

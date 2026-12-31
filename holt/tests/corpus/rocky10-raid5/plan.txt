@@ -5,6 +5,9 @@
 #   vda (16 GiB) -> /dev/sdq
 #   vdb (16 GiB) -> /dev/sdr
 #   vdc (16 GiB) -> /dev/sds
+#
+# Notes:
+#   - md array md127 (raid5): its disks may hold old data, so md computes its parity anew in the background, during the restore and after a restart; until that is done (see /proc/mdstat), a disk that fails can cost data
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures
@@ -82,7 +85,7 @@ udevadm settle
 # md array md126 (raid1)
 mdadm --create /dev/md/boot --run --assume-clean --metadata=1.2 --level=raid1 --raid-devices=3 --uuid=bc000000:00004000:80000000:00000001 --homehost=localhost.localdomain --name=boot --data-offset=2048K --bitmap=internal /dev/sdq1 /dev/sdr1 /dev/sds1
 # md array md127 (raid5)
-mdadm --create /dev/md/label1 --run --assume-clean --metadata=1.2 --level=raid5 --raid-devices=3 --chunk=512K --layout=left-symmetric --uuid=bc000000:00004000:80000000:00000003 --homehost=localhost.localdomain --name=label1 --data-offset=9216K --bitmap=internal /dev/sdq2 /dev/sdr2 /dev/sds2
+mdadm --create /dev/md/label1 --run --metadata=1.2 --level=raid5 --force --raid-devices=3 --chunk=512K --layout=left-symmetric --uuid=bc000000:00004000:80000000:00000003 --homehost=localhost.localdomain --name=label1 --data-offset=9216K --bitmap=internal /dev/sdq2 /dev/sdr2 /dev/sds2
 mkdir -p -m 700 /run/bko-holt/lvm
 # volume group rl_host-1: its metadata, for pvcreate and vgcfgrestore
 cat > /run/bko-holt/lvm/rl_host-1.vg <<'EOF'

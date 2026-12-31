@@ -579,15 +579,19 @@ impl Builder<'_> {
         out.push(leaf.read_back());
     }
 
+    /// The source's device with the external log of the XFS UUID.
+    pub(crate) fn xfs_log(&self, uuid: &str) -> Option<&str> {
+        let logs = self.layout.arr(&["storage", "xfs_external_logs"]);
+        logs.iter()
+            .find(|l| l.get_str("filesystem_uuid") == Some(uuid))
+            .and_then(|l| l.get_str("log_device"))
+    }
+
     fn format_xfs(&mut self, leaf: &Leaf, on: &mut OnMark, out: &mut Vec<Cmd>) {
         // autorewritten
         let Leaf { src, dev, c, .. } = leaf;
         let uuid = c.get_str("uuid").unwrap_or_default();
-        let logs = self.layout.arr(&["storage", "xfs_external_logs"]);
-        let log = logs
-            .iter()
-            .find(|l| l.get_str("filesystem_uuid") == Some(uuid))
-            .and_then(|l| l.get_str("log_device"));
+        let log = self.xfs_log(uuid);
         if let Some(log) = log {
             on.add(self.disks_under(log));
         }

@@ -333,7 +333,11 @@ restore too) and on the disk itself: the first 8 MiB, or a container's first
 dump has them, the first 8 MiB of what is in a container or an array inside
 it and of each logical volume there (as much more as a container in one goes
 in), and that one's last; on the members of an array of stripes, all of the
-rows that are part of it.  The first use of any file system shows there (each
+rows that are part of it.  The parity in a member of a RAID4, 5 or 6 is left
+out, as md may still be writing it (of one that is all parity, a RAID4's last,
+nothing is looked at).  In a RAID6 with one member missing md also writes the
+data of the member it rebuilds: until that is done load may not know its own
+array again, and asks for `--erase` though a restore made it.  The first use of any file system shows there (each
 kind made with load's options, mounted and given one file, 2026-12-24), but
 for an F2FS, whose checkpoints big zones put further in, and a FAT12 or FAT16
 behind many reserved sectors: of an F2FS it is its checkpoints too, and of a
@@ -365,6 +369,14 @@ and nobody else in one, nothing to resync, rebuild or reshape and no bad
 blocks.  `mdadm --create --assume-clean` takes them all for the same, so md
 would read from one that dropped out, or was replaced, too.  `--only open`,
 which the refusal names, starts the array from the others.
+
+So a RAID4, 5 or 6 isn't made again by a repeated `--only assemble` while its
+parity is still being computed (see `assemble`): that is refused, and `--only
+open` starts it and lets md go on.  Once that is done it is made again as any
+other: md then computes the parity a second time, from the data, which stays.
+Not so a RAID6 with one place empty: mdadm rebuilds one of its members from
+the others then, over what it holds, so making it again is refused without
+`--erase`, as over any array that may hold a restore.
 
 It's asked for the plan, and again as each stage's turn comes, as what is in
 an array or a container shows only once that is open: the stages before it
@@ -538,9 +550,26 @@ live on.
 
 - md: `mdadm --create` with the level, member count, metadata version,
   layout, chunk size, data offset, bitmap, name, homehost and UUID, and the
-  members in their recorded roles.  It runs with `--assume-clean` (the members
-  are blank, so there's nothing to resync); a resync would only slow the
-  restore down.
+  members in their recorded roles.  RAID1, RAID10 and the levels without
+  redundancy get `--assume-clean`: the members aren't blank (the partition
+  stage zeroes only their ends), but nothing reads what wasn't written, and a
+  resync would only slow the restore down.  RAID4, 5 and 6 don't get it.
+  Their parity must be right: md may update it from the old parity as it
+  writes (RAID4 and 5 of five disks or more, RAID6 of about seven or more),
+  and once a disk fails it rebuilds files from it.  Made so, the superblocks
+  say that a resync is due.  It starts at once, goes on during the restore,
+  and stays due when `close` stops the array or the machine restarts: the
+  restored system goes on with it at the first write.  RAID4 and 5 also get
+  `--force`, else mdadm takes the last member for a spare and rebuilds that.
+  A RAID4 or 5 with one member missing, or a RAID6 with two, has nothing to
+  compute, and is made with `--assume-clean` as the other levels are.  In a
+  RAID6 with one missing mdadm takes a good member for a spare, and md
+  rebuilds that from the others into the first empty slot (`--force` would
+  stop that, so it gets none).  So there a member can come back in another
+  role than the recorded one, and until the rebuild is done the array can't
+  lose a disk.  With a write journal and the last slot missing mdadm can't
+  make it: a problem of the plan, before anything is wiped.  A note in the
+  plan says what md is at work on.  (Tried with mdadm 4.4 and Linux 7.3.)
 - LUKS: see "Encryption".  Opened under the name crypttab gives it, so the
   restored system's crypttab matches what's open.
 - LVM: from metadata, not from `lvcreate`.  load writes a VG metadata file
@@ -778,6 +807,15 @@ were; SteamOS's two rootfs always are, whatever their property says
 partitioned, for a btrfs whose top level's files can't fit as the restore
 writes them: uncompressed (dump's `top_level.uncompressed_bytes`) where
 nothing compresses them, else at the source's ratio.
+
+An option that names another device of the file system is the source's name for
+it, which here is none, or some other disk's (the source's own maybe).  So an
+XFS's `logdev=` becomes the node here of the log that `format` made it with,
+and is added where the line lacks it; where the dump has no external log for
+that XFS, it is left out.  A line with `logdev=` whose log is external but
+isn't restored, or isn't known, is a problem of the plan, before anything is
+wiped.  `rtdev=`, and a btrfs's `device=`, are left out.  The restored fstab
+stays the source's.
 
 It ends by printing the mount tree and the archiver's target directory.  The
 restore's job is to fill exactly that tree.

@@ -697,7 +697,8 @@ impl Builder<'_> {
         if line.ty == "redoxfs" {
             tree.mkdir.push(self.place(&line.file));
         }
-        let mount = self.line_mount(&line, mount_options(&options));
+        let options = self.with_own_devices(&line, mount_options(&options));
+        let mount = self.line_mount(&line, options);
         tree.mounts.push((line.file, mount));
     }
 
@@ -792,6 +793,46 @@ impl Builder<'_> {
     fn place(&self, p: &str) -> String {
         let below = if p == "/" { "" } else { p };
         format!("{}{below}", self.opts.target)
+    }
+
+    /// OPTS (`mount_options`) of LINE, without those that name another device of
+    /// its filesystem's as the source did: here that is none, or some other
+    /// disk's, the source's own maybe.  An XFS's external log is named by its
+    /// node here, on which format made it; one without a node is a problem.
+    /// The others aren't needed: mkfs.xfs makes the log inside where the dump
+    /// has no external one, load makes no realtime section, and the kernel
+    /// knows a btrfs's devices.  (The restored fstab stays the source's.)
+    fn with_own_devices(&mut self, line: &Line<'_>, opts: String) -> String {
+        let Some(content) = self.layout.content(&line.src) else {
+            return opts;
+        };
+        let naming: &[&str] = match content.get_str("type") {
+            Some("xfs") => &["logdev=", "rtdev="],
+            Some("btrfs") => &["device="],
+            _ => return opts,
+        };
+        let (mut keep, _) = split_options(&opts);
+        let names_log = keep.iter().any(|o| o.starts_with("logdev="));
+        keep.retain(|o| *o != "defaults" && !naming.iter().any(|n| o.starts_with(n)));
+        let log = content.get_str("uuid").and_then(|u| self.xfs_log(u));
+        let node = log.and_then(|l| self.names.dev(l));
+        let is_external =
+            log.is_some() || content.get("log_internal").and_then(Value::as_bool) == Some(false);
+        if naming.contains(&"logdev=") && node.is_none() && names_log && is_external {
+            self.problems.push(format!(
+                "fstab's {} is an XFS on {} with its log on another device ({}), which isn't restored: it can't be mounted without its log",
+                line.file,
+                line.src,
+                log.unwrap_or("the dump doesn't say which")
+            ));
+        }
+        let node = node.map(|n| format!("logdev={n}"));
+        keep.extend(node.as_deref());
+        if keep.is_empty() {
+            "defaults".into()
+        } else {
+            keep.join(",")
+        }
     }
 
     /// The command that mounts LINE, with the options OPTS (`mount_options`).

@@ -1405,6 +1405,78 @@ class ZfsLeftOut(unittest.TestCase):
             self.assertIn('"' + w.replace("%s", "{}") + '"', text)
 
 
+class BtrfsLeftOut(unittest.TestCase):
+    """2026-12-31 (leap16, tumbleweed): a btrfs subvolume that the source's
+    dump names as not in the backup comes back with no files, so the warning
+    naming it goes.  No other warning may."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+    UUID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    ONE = ("btrfs %s: its subvolume %s was mounted nowhere: no backup of files has what is in it, and a restore makes it empty; "
+           "if there are files in it, mount it, then dump and back up again, or back it up another way")
+    MANY = ("btrfs %s: its subvolumes %s were mounted nowhere: no backup of files has what is in them, and a restore makes them empty; "
+            "if there are files in them, mount them, then dump and back up again, or back them up another way")
+
+    def source(self, warning=None, **subvolumes):
+        """btrfs_root_guest with SUBVOLUMES that no mount shows (whether each has files)."""
+        d = btrfs_root_guest()
+        fs = d["storage"]["btrfs"][0]
+        for i, (name, files) in enumerate(subvolumes.items()):
+            fs["subvolumes"].append({"id": 300 + i, "path": f"<FS_TREE>/{name}", "parent_uuid": None, "readonly": False, "properties": None,
+                                     "space": {"live": False, "seen": False, "full_bytes": 0, "has_files": files}})
+        d["warnings"] = ["another", warning or self.ONE % (self.UUID, "top")]
+        return d
+
+    def restored(self, src, *warnings, files=False):
+        d = copy.deepcopy(src)
+        for s in d["storage"]["btrfs"][0]["subvolumes"]:
+            if "space" in s:
+                s["space"]["has_files"] = files
+        d["warnings"] = ["another", *warnings]
+        return d
+
+    def test_a_named_one_comes_back_empty(self):
+        src = self.source(top=True)
+        self.assertIn("having no files now: btrfs", self.good(src, self.restored(src)))
+        src = self.source(self.MANY % (self.UUID, "top, two"), top=True, two=True)
+        self.assertIn("having no files now: btrfs", self.good(src, self.restored(src)))
+
+    def test_the_same_warning_on_both_sides(self):
+        src = self.source(top=True)
+        self.assertNotIn("has no more", self.good(src, copy.deepcopy(src)))
+
+    def test_one_that_still_has_files(self):
+        src = self.source(top=True)
+        for files in (True, None):
+            self.assertIn("DIFF warnings", self.bad(src, self.restored(src, files=files)))
+
+    def test_one_the_restored_dump_lacks(self):
+        src = self.source(top=True)
+        dst = self.restored(src)
+        dst["storage"]["btrfs"][0]["subvolumes"].pop()
+        self.assertIn("DIFF warnings", self.bad(src, dst))
+
+    def test_one_the_source_doesnt_bear_out(self):
+        for src in (self.source(top=False), self.source(self.ONE % (self.UUID, "other"), top=True), self.source(self.ONE % ("another-uuid", "top"), top=True)):
+            self.assertIn("DIFF warnings", self.bad(src, self.restored(src)))
+
+    def test_other_warnings_count(self):
+        src = self.source(top=True)
+        dst = self.restored(src)
+        dst["warnings"] = []
+        self.assertIn('DIFF warnings.0: "another"', self.bad(src, dst))
+        self.assertIn("DIFF warnings", self.bad(src, self.restored(src, "a new one")))
+        src = self.source(self.MANY % (self.UUID, "top, two, three, four, five and 1 more"), top=True, two=True, three=True, four=True, five=True, six=True)
+        self.assertIn("DIFF warnings", self.bad(src, self.restored(src)))
+
+    def test_reformatted(self):
+        src = self.source(top=True)
+        dst = reformatted(src)
+        dst["warnings"] = ["another"]
+        self.assertIn("being ext4 now (--reformat)", self.good(src, dst, "--reformat", "/=ext4"))
+        self.assertIn("DIFF warnings", self.bad(src, dst))
+
+
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
 

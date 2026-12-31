@@ -355,13 +355,15 @@ class Blocks(unittest.TestCase):
 
     def test_openkylins_cell_keys_them(self):
         """holt/spec.json's openkylin entry names every one of them (keys.py's only: items), and the two
-        files they run; no other entry names any (kinoite45's one only: item is of its own ro-boot blocks)."""
+        files they run; no other entry names any (the other guests' only: items are of blocks of their own)."""
         specs = json.loads((TESTVM / "test2" / "holt" / "spec.json").read_text())
         want = {f"only:testvm/{f.relative_to(TESTVM)}#" + ",".join(sorted({g for g, _ in self.blocks(f.read_text())} & self.GLOBS))
                 for f in (MOUNT, UMOUNT, HT1)}
         want |= {"testvm/vm-luks-vm", "testvm/vm-luks-nbd.py"}
         self.assertNotIn("ro-boot", self.GLOBS)
-        each = {"openkylin": want, "kinoite45": {"only:testvm/holttest1d/ht1.sh#ro-boot"}}
+        mageia = {"only:testvm/holttest1d/ht1.sh#mdmonitor"}
+        each = {"openkylin": want, "kinoite45": {"only:testvm/holttest1d/ht1.sh#ro-boot"}, "mageia10": mageia, "mageia10-luks": mageia,
+                "haiku6": {"only:testvm/holttest1d/ht1-bsd.sh#haiku-sshd"}}
         for guest, e in specs["entries"].items():
             own = {x for x in e.get("harness") or () if x.startswith("only:") or "vm-luks" in x}
             self.assertEqual(own, each.get(guest, set()), guest)

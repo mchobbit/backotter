@@ -1135,7 +1135,9 @@ Each run also checks, as the plan asks:
   (`logs/bootstate-raw.txt` has each boot as it was): `peppermint`'s five
   services that give up when they start before dbus's supervisor
   (avahi-daemon, bluetooth, elogind, lightdm, network-manager), `vanilla3`'s
-  `systemd-networkd-wait-online.service`, and `shadow.service` on
+  `systemd-networkd-wait-online.service`, `mdmonitor.service` on `mageia10`
+  and `mageia10-luks` (with no array its monitor ends at once, sometimes
+  before systemd has read its PID file), and `shadow.service` on
   `endeavouros` and `endeavouros-grub`.  EndeavourOS's installer leaves
   six groups out of /etc/gshadow, so `grpck -r` exits 2 in the guests' own
   images and the unit fails whenever its daily timer starts it: on the

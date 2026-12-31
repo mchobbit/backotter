@@ -24,6 +24,8 @@
 //! (by partlabel: an installer install's filesystem labels repeat), removed
 //! at once, as `crate::abroot` does.
 
+use std::time::Duration;
+
 use crate::abroot::Coded;
 use crate::json::{Obj, Value};
 use crate::ovlorigin::{self, Paired, Unpaired, UpperWalk};
@@ -608,17 +610,6 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
                 .build()
         })
         .collect();
-    let compsize = sys
-        .run("compsize", &["-b", "-x", base])
-        .and_then(|out| parse_compsize(&out))
-        .map(|(percent, disk, uncompressed, referenced)| {
-            Obj::new()
-                .set("percent", percent)
-                .set("disk_bytes", disk)
-                .set("uncompressed_bytes", uncompressed)
-                .set("referenced_bytes", referenced)
-        });
-
     o.put("rootfs_rw_marker", sys.exists(&at(RW_MARKER)));
     // The rootfs's own /etc's file handle (`TYPE:HEX`), not the overlay's
     // over it on the booted slot: what the slot's var's /etc upper root's
@@ -628,8 +619,24 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
     o.put_some("etc_handle", sys.tree_handle(base, "etc").map(|h| h.text()));
     o.put("vmlinuz", vmlinuz);
     o.put("initramfs", named("initramfs-"));
-    o.put("compsize", compsize);
+    o.put("compsize", compsize_json(sys, base));
     kernels
+}
+
+/// How long `compsize` may take: it reads every extent of a rootfs of 6 GiB,
+/// which took more than the usual 30 seconds on a busy machine just started.
+const COMPSIZE_LIMIT: Duration = Duration::from_secs(120);
+
+/// `compsize`'s totals of the rootfs at BASE; None: it isn't there, or gave none.
+fn compsize_json(sys: &Sys, base: &str) -> Option<Obj> {
+    let out = sys.run_within("compsize", &["-b", "-x", base], COMPSIZE_LIMIT)?;
+    let (percent, disk, uncompressed, referenced) = parse_compsize(&out)?;
+    let totals = Obj::new()
+        .set("percent", percent)
+        .set("disk_bytes", disk)
+        .set("uncompressed_bytes", uncompressed)
+        .set("referenced_bytes", referenced);
+    Some(totals)
 }
 
 /// The image's identity: the manifest's strings, integers and booleans.
@@ -1421,6 +1428,25 @@ mod tests {
             let found = embedded_search(image).map(|(_, value)| value);
             assert_eq!(found.as_deref(), value, "{}", image.escape_ascii());
         }
+    }
+
+    /// A `compsize` that is still reading when the usual time limit is over.
+    #[test]
+    fn a_slow_compsize_is_waited_for() {
+        struct Slow;
+        impl crate::sys::Runner for Slow {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                self.run_within(prog, args, crate::sys::TIME_LIMIT)
+            }
+            fn run_within(&self, _: &str, _: &[&str], limit: Duration) -> Option<String> {
+                (limit > Duration::from_secs(45)).then(|| "TOTAL 53% 1 2 3\n".into())
+            }
+        }
+        let sys = Sys::new("/nowhere", Box::new(Slow), true);
+        assert_eq!(sys.run("compsize", &[]), None);
+        let said = compsize_json(&sys, "/b/root").map(|o| o.build().compact());
+        let totals = r#"{"percent":53,"disk_bytes":1,"uncompressed_bytes":2,"referenced_bytes":3}"#;
+        assert_eq!(said.as_deref(), Some(totals));
     }
 
     #[test]

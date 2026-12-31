@@ -858,6 +858,40 @@ def boot_stage_holds(kind, p, before, after, copies):
     return True
 
 
+# pacman's keyring where the boot stage runs pacman: limine-mkinitcpio-hook
+# asks `pacman -Q` which kernels there are, pacman checks its databases'
+# signatures, and gpg, once the trust database's "next check" date has passed
+# (the day a key or signature in it expires), checks every key again: it writes
+# trustdb.gpg, and pubring.gpg once more with the same bytes, the old one kept
+# as pubring.gpg~.  The first pacman of the source itself would do the same.
+# (cachyos-zfs, 2026-12-31: due 09:34 UTC that day in the guest of 2026-11-13;
+# a newer guest image passed, so it looked like a flake.)
+PACMAN_GPG = "etc/pacman.d/gnupg"
+
+
+def pacman_gpg_why(kind, p, before, after):
+    """Why P's difference KIND is gpg's own check of pacman's trust database
+    in the boot stage, or None.  Only with all it leaves: a newer trustdb.gpg
+    of whole records (40 bytes each), no shorter than the source's, and
+    pubring.gpg with the source's bytes; a pubring.gpg~ that isn't the
+    source's has the bytes and time of the source's pubring.gpg.  A mode or an
+    owner is never excused."""
+    ring, old, trust = (f"{PACMAN_GPG}/{n}" for n in ("pubring.gpg", "pubring.gpg~", "trustdb.gpg"))
+    if kind not in {PACMAN_GPG: {"mtime (dirs)"}, ring: {"mtime"}, old: {"content", "mtime"}, trust: {"content", "mtime"}}.get(p, ()) \
+            or "usr/bin/limine-mkinitcpio" not in before:
+        return None
+    (rb, ra), (ob, oa), (tb, ta) = ((before.get(x) or {}, after.get(x) or {}) for x in (ring, old, trust))
+    if not all(e.get("type") == "file" and e.get("sha256") for e in (rb, ra, tb, ta)):
+        return None
+    if ra["sha256"] != rb["sha256"] or ta["sha256"] == tb["sha256"] or ta["mtime"] <= tb["mtime"] \
+            or ta["size"] < tb["size"] or ta["size"] % 40:
+        return None
+    kept = [(e.get("sha256"), e.get("mtime")) for e in (ob, oa)]
+    if kept[0] != kept[1] and kept[1] != (rb["sha256"], rb["mtime"]):
+        return None
+    return "gpg checks pacman's trust database again once its date has passed, as limine-mkinitcpio-hook runs pacman"
+
+
 # A rEFInd source (PikaOS: EFI/refind, or "BOOTX64 mode"'s EFI/BOOT alone),
 # and what load must leave as the restore made it there.
 REFIND_SOURCE = r"(?i)^boot/(refind_linux\.conf|efi/EFI/[^/]+/refind(_x64\.efi|\.conf))$"
@@ -3660,6 +3694,8 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
                 lw = live and not is_kept(kind, live) and stage_why(kind, live)
                 if lw:
                     why = f"the booted root again at {p[:-len(live) - 1]}, its snapper slot (the same subvolume as /): {lw}"
+            if not why and not kept and not own_only:
+                why = pacman_gpg_why(kind, p, before, after)
             if not why and sos:
                 why = steamos_flags_why(kind, p, before, after)
             if not why and kind == "trusted-xattr" and p in sos_ok:

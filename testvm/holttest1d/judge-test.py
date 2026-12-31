@@ -1829,6 +1829,68 @@ class FsLimine(unittest.TestCase):
         self.assertIn(f"DIFF missing: 1: boot/{self.M}/linux-cachyos/initramfs", out)
 
 
+class FsPacmanKeyring(unittest.TestCase):
+    """judge.py fs over a keyring of pacman's whose trust database came due
+    (cachyos-zfs, t2h-20261231T1208-8ccf): limine-mkinitcpio-hook's pacman in
+    load's boot stage has gpg write trustdb.gpg and pubring.gpg again."""
+
+    G = "etc/pacman.d/gnupg"
+    SRC = {"usr/bin/limine-mkinitcpio": meta("file"), G: meta("dir"),
+           f"{G}/pubring.gpg": meta("file", sha256="a1", mtime=20), f"{G}/pubring.gpg~": meta("file", sha256="a0", mtime=10),
+           f"{G}/trustdb.gpg": meta("file", sha256="b1", mtime=21, size=13440), f"{G}/gpg.conf": meta("file")}
+    CHECKED = {G: {"mtime": 91}, f"{G}/pubring.gpg": {"mtime": 90}, f"{G}/pubring.gpg~": {"sha256": "a1", "mtime": 20},
+               f"{G}/trustdb.gpg": {"sha256": "b2", "mtime": 91}}
+
+    judge = Fs.judge
+
+    def changed(self, changes, src=None):
+        src = src or self.SRC
+        a = copy.deepcopy(src)
+        for p, kw in changes.items():
+            a[p].update(kw)
+        return self.judge(src, a)
+
+    def but(self, name, **kw):
+        """CHECKED, with the file NAME of the keyring changed by KW too."""
+        p = f"{self.G}/{name}"
+        return self.changed({**self.CHECKED, p: {**self.CHECKED.get(p, {}), **kw}})
+
+    def test_gpgs_own_check_is_the_boot_stages(self):
+        rc, out = self.changed(self.CHECKED)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn("boot stage (gpg checks pacman's trust database again once its date has passed, as limine-mkinitcpio-hook runs pacman): 6: ", out)
+
+    def test_the_trust_database_alone(self):
+        rc, out = self.changed({p: kw for p, kw in self.CHECKED.items() if "pubring" not in p})
+        self.assertEqual(rc, 0, out)
+
+    def test_other_bytes_still_count(self):
+        for name, kw in (("pubring.gpg", {"sha256": "ff"}), ("pubring.gpg~", {"sha256": "ff"}), ("pubring.gpg~", {"mtime": 5}),
+                         ("trustdb.gpg", {"size": 13400}), ("trustdb.gpg", {"size": 13441}), ("trustdb.gpg", {"mtime": 3}),
+                         ("trustdb.gpg", {"sha256": "b1"})):
+            with self.subTest(name=name, **kw):
+                rc, out = self.but(name, **kw)
+                self.assertEqual(rc, 1, out)
+                self.assertRegex(out, rf"DIFF (content|mtime): .*{self.G}/{re.escape(name)}")
+
+    def test_modes_owners_and_the_other_files_still_count(self):
+        rc, out = self.but("trustdb.gpg", mode=0o600)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF mode: 1: {self.G}/trustdb.gpg", out)
+        rc, out = self.but("pubring.gpg", uid=1000)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF owner: 1: {self.G}/pubring.gpg", out)
+        rc, out = self.but("gpg.conf", sha256="ff")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: {self.G}/gpg.conf", out)
+
+    def test_only_where_the_boot_stage_runs_pacman(self):
+        rc, out = self.changed(self.CHECKED, {p: e for p, e in self.SRC.items() if not p.startswith("usr/")})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 2: {self.G}/pubring.gpg~, {self.G}/trustdb.gpg", out)
+
+
 class FsObarun(unittest.TestCase):
     """judge.py fs over what load's boot stage does on Obarun (HoltTest1
     obarun1): the ESP is /boot; grub-install --bootloader-id=obarun writes

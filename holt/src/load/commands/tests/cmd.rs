@@ -208,10 +208,11 @@ impl HostidBench {
         sh.spawn().unwrap()
     }
 
-    /// A command that runs until `let_end` NAME.
+    /// A command that runs until `let_end` NAME, or until a failed test's
+    /// directory goes.
     fn until_let_end(&self, name: &str) -> String {
-        let end = self.t.path().join(name);
-        format!("while ! [ -e {} ]; do sleep 0.02; done", end.display())
+        let dir = self.t.path().display();
+        format!("while [ -d {dir} ] && ! [ -e {dir}/{name} ]; do sleep 0.02; done")
     }
 
     fn let_end(&self, name: &str) {

@@ -53,17 +53,31 @@ pub(crate) enum OptionalData {
 
 /// The dumped entry E's optional data, from the tail of its load option
 /// (`optional_data_bytes` of `load_option_hex`): None when it has none, or the
-/// dump doesn't hold it whole (`lost_optional_data`).
+/// dump doesn't hold it whole (`lost_optional_data`): a digit of it is wrong,
+/// or it doesn't start where the load option has it.  A wrong digit before it
+/// does no harm.
 pub(crate) fn efi_optional_data(e: &Value) -> Option<OptionalData> {
     // autorewritten
     let len = num(e, "optional_data_bytes").filter(|&n| n > 0)? as usize;
     let hex = e.get_str("load_option_hex")?.to_ascii_lowercase();
-    let option = crate::ovlorigin::unhex(&hex)?;
-    let data = option.get(option.len().checked_sub(len)?..)?;
-    Some(match ucs2_text(data) {
+    let bytes: Vec<Option<u8>> = hex.as_bytes().chunks(2).map(hex_byte).collect();
+    // (0xff for an unread byte: it ends no description.)
+    let option: Vec<u8> = bytes.iter().map(|b| b.unwrap_or(0xff)).collect();
+    if crate::efi::parse_load_option(&option)?.optional_data != len {
+        return None;
+    }
+    let tail = bytes[bytes.len() - len..].iter().copied();
+    let data = tail.collect::<Option<Vec<u8>>>()?;
+    Some(match ucs2_text(&data) {
         Some(text) => OptionalData::Text(text),
-        None => OptionalData::Bytes(data.to_vec()),
+        None => OptionalData::Bytes(data),
     })
+}
+
+/// The byte that DIGITS, two hex digits, are.
+fn hex_byte(digits: &[u8]) -> Option<u8> {
+    let digits = std::str::from_utf8(digits).ok()?;
+    crate::ovlorigin::unhex(digits)?.first().copied()
 }
 
 /// DATA as UCS-2 text without its final NULs; None when it isn't text.

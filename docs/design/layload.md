@@ -1268,9 +1268,10 @@ and keep working.  So `boot` changes NVRAM as little as it can:
    still exists, leave it; if not, create it (`efibootmgr --create` with the
    recorded description, disk, partition and file, and its optional data:
    UCS-2 text as `--unicode`, anything else by `--append-binary-args`).
-   Optional data that the dump doesn't hold whole (a wrong digit in
-   `load_option_hex`, one too few, or none at all) isn't guessed at: the
-   entry is made without it, and a note says so.
+   Optional data that the dump doesn't hold whole (a wrong digit in it, a
+   `load_option_hex` that lost or gained digits, or none at all) isn't
+   guessed at: the entry is made without it, and a note says so.  A wrong
+   digit before it does no harm.
 2. Restore the recorded `BootOrder` for these entries, keeping every other
    entry where the firmware has it.
 3. Never delete or change entries that don't point at a restored partition:

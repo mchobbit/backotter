@@ -625,6 +625,10 @@ fn boot_stage_dedupes_a_loader_once_for_its_entries() {
     assert_eq!(boot.matches(create).count(), 2, "{boot}");
 }
 
+/// A load option up to its optional data: its attributes, the length of its
+/// device path, its description ("A") and that path (its end alone).
+const BEFORE_OPTIONAL_DATA: &str = "010000000400410000007fff0400";
+
 /// The plan of ubuntu24-uefi with an entry "Extra" more, which had BYTES of
 /// optional data at the end of its load option OPTION.
 fn with_optional_data(bytes: u64, option: Option<&str>) -> Built {
@@ -647,7 +651,7 @@ fn with_optional_data(bytes: u64, option: Option<&str>) -> Built {
 fn a_boot_entry_keeps_its_optional_data() {
     // autorewritten
     let steps_with = |bytes: u64, hex: &str| {
-        let b = with_optional_data(bytes, Some(&format!("01000000{hex}")));
+        let b = with_optional_data(bytes, Some(&format!("{BEFORE_OPTIONAL_DATA}{hex}")));
         assert_lacks!(b.notes, "optional data");
         boot_text(&b)
     };
@@ -671,26 +675,50 @@ fn a_boot_entry_keeps_its_optional_data() {
 
 #[test]
 fn optional_data_in_capital_digits_is_kept() {
-    let b = with_optional_data(3, Some("0100000000FF41"));
+    let option = format!("{BEFORE_OPTIONAL_DATA}00FF41").to_uppercase();
+    let b = with_optional_data(3, Some(&option));
     assert_has!(boot_text(&b), r"\000\377\101");
     assert_lacks!(b.notes, "optional data");
 }
 
-/// A load option with a wrong digit, a sign, a digit too few, or too short, or
-/// none at all (a dump of bko-laydump's first hours): the entry is made
-/// without arguments, never with wrong ones, and the plan says so.
+/// A wrong digit in the attributes, the description or the device path moves
+/// nothing: the optional data after them is whole.
+#[test]
+fn optional_data_after_a_wrong_digit_is_kept() {
+    for before in [
+        "0100000x0400410000007fff0400",
+        "0100000004004x0000007fff0400",
+        "010000000400410000007fff04+0",
+    ] {
+        let b = with_optional_data(6, Some(&format!("{before}72006f000000")));
+        assert_has!(boot_text(&b), " --unicode ro\n", "{before}");
+        assert_lacks!(b.notes, "optional data", "{before}");
+    }
+}
+
+/// Optional data with a wrong digit or a sign in it, a load option that lost or
+/// gained digits, or none at all (a dump of bko-laydump's first hours): the
+/// entry is made without arguments, never with bytes that aren't where the load
+/// option has its optional data, and the plan says so.
 #[test]
 fn optional_data_that_the_dump_doesnt_hold_whole_is_said() {
     // autorewritten
     let note = r#"UEFI entry "Extra" (\EFI\ubuntu\extra.efi): the source's had 6 bytes of optional data (its loader's arguments), which the dump doesn't hold whole (it is damaged, or was made before bko-holt recorded them): made without them. If the loader needs them, as a kernel that the firmware starts itself needs its command line, make the entry again by hand after the restore (efibootmgr --create, with --unicode)"#;
+    let with = |data: &str| Some(format!("{BEFORE_OPTIONAL_DATA}{data}"));
     for option in [
-        Some("0100000072006x000000"),
-        Some("0100000072006f0000+0"),
-        Some("0100000072006f00000"),
-        Some("72006f00"),
+        with("72006x000000"),
+        with("72006f0000+0"),
+        // One digit less, two, four; two more.
+        with("72006f00000"),
+        with("72006f0000"),
+        with("72006f00"),
+        with("72006f00000000"),
+        // The start of the option lost, and the end of its description.
+        Some("72006f000000".into()),
+        Some("01000000040041007fff040072006f000000".into()),
         None,
     ] {
-        let b = with_optional_data(6, option);
+        let b = with_optional_data(6, option.as_deref());
         assert_empty!(b.problems, "{option:?}");
         assert_one_is!(b.notes, note, "{option:?}");
         let boot = boot_text(&b);

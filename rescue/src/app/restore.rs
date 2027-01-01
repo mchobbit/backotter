@@ -2464,6 +2464,10 @@ impl App {
         if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "mount" | "boot" | "close")) {
             let missing = !self.warned.missing.is_empty();
             let snapshots = st.ask_again || stages.iter().any(|x| x == SNAPSHOTS);
+            // DECISION(password-again-before-boot): boot failed after the wipe, and snapshots are still
+            // to be made: the backup's password is asked for again at once. Alternative: run boot
+            // first, and ask only for the snapshots, as no_entry does; or keep the password in
+            // memory. User, 2027-01-01.
             if st.go_on && (missing || snapshots) {
                 // (Done has said so.)
                 if !self.restore.as_ref().is_some_and(|r| matches!(r.end, Some(End::Done))) {

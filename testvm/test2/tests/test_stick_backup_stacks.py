@@ -477,7 +477,7 @@ sync() { :; }
 
     def test_warnings_come_before_the_first_write(self):
         t = SCRIPT.read_text()
-        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("confirm_screen | tee")
+        read, shown = t.index('"$STOREPY" warnings "$WORK/layout.json"'), t.index("\nshow_confirm\n")
         self.assertLess(read, shown)
         self.assertLess(shown, t.index("STEP=done RESULT=DRY"))
         self.assertIn('for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg")', t)

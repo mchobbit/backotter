@@ -559,7 +559,9 @@ leave_ask() {
             continue
         fi
         if [[ -t 0 ]]; then
-            read -r -p "Leave $name out?  A restore gives it back EMPTY.  y: leave it out   Enter: stop: " a || die "no answer"
+            tell "Leave $name out?  A restore gives it back EMPTY."
+            drop_typed
+            read -r -p "y: leave it out   Enter: stop: " a || die "no answer"
             say "answer: $a"
             [[ $a != [yY] ]] || { leave_out "$name" "$bytes"; continue; }
         fi
@@ -873,13 +875,57 @@ listed() {
     printf '  %s\n' "$@"
 }
 
-# confirm_screen: what is read, what is written and what is left out, before
-# the YES, in the order and the words of the FreeBSD stick's.
-confirm_screen() {
-    local d p b w kind text refused=() asks=() more=() l=()
-    printf '\n%s\n' "==================== Back up this PC to the stick ===================="
+# show_confirm: confirm_screen on the screen and in the log.  Where it is
+# higher than the terminal it stops at each page, and the disks and the stick
+# come once more at the end: what the YES is about stands above it.
+show_confirm() {
+    local text rows cols lines=() at=0 end n i short=
+    text=$(confirm_screen)
+    printf '%s\n' "$text" | to_log
+    { read -r rows cols < <(term_size); } 3>&1
+    mapfile -t lines < <(printf '%s\n' "$text" | fold_to "$cols")
+    if [[ ! -t 0 || ! -t 1 || $rows -lt 10 || ${#lines[@]} -lt $rows ]]; then
+        printf '%s\n' "$text" | to_screen
+        return
+    fi
+    n=${#lines[@]}
+    while [[ $at -lt $n ]]; do
+        # (To the last blank line of a page, if that isn't a short one.)
+        end=$((at + rows - 2))
+        [[ $end -lt $n ]] || end=$n
+        for ((i = end; end < n && i > at + rows / 2; i--)); do
+            [[ -n ${lines[i]} ]] || { end=$i; break; }
+        done
+        printf '%s\n' "${lines[@]:at:end - at}"
+        at=$end
+        [[ $at -lt $n || $DRY == no ]] || return 0
+        drop_typed
+        read -r -p "-- Enter: go on --" _ || echo
+    done
+    for short in no yes; do
+        text=$(confirm_again "$short")
+        mapfile -t lines < <(printf '%s\n' "$text" | fold_to "$cols")
+        [[ ${#lines[@]} -ge $rows ]] || break
+    done
+    printf '%s\n' "${lines[@]}"
+}
+
+# confirm_again SHORT: a long confirm screen's last page.  SHORT, yes: the
+# disks by name alone.
+confirm_again() {
+    printf '\n%s\n' "============ Once more, before you type YES: what this does ============"
+    confirm_main "$1"
+    [[ -z $(RESTORE=; lacks) ]] || printf '\n%s\n' "This backup will be PARTIAL.  What is NOT saved is named above."
+    [[ $RESTORE != refused ]] || echo "WARNING: a restore will REFUSE this backup as it is.  Why is said above."
+    echo "======================================================================"
+}
+
+# confirm_main [SHORT]: this PC, what is read and what is written.
+confirm_main() {
+    local d b w l=()
     echo "This PC: ${host:-no hostname}, $os"
     for d in "${INTERNAL[@]}"; do l+=("$(disk_words "/dev/$d")"); done
+    [[ ${1:-no} == no ]] || { w=$(printf ', /dev/%s' "${INTERNAL[@]}"); l=("${w#, }"); }
     listed "Its disks, which are only read, never written:" "${l[@]}"
     l=()
     for d in "${EXTERNALS[@]}"; do l+=("$(disk_words "/dev/$d"): on USB, or an SD card"); done
@@ -905,6 +951,14 @@ confirm_screen() {
     [[ $OLD_KEPT == no ]] || l+=("The folder backups/machines/$mid is left as it is: $OLD_WHY.")
     [[ -n $STICK_ID ]] || l+=("The stick gets a number of its own (stick_id), kept on its BACKOTTER partition.")
     listed "" "${l[@]}"
+}
+
+# confirm_screen: what is read, what is written and what is left out, before
+# the YES, in the order and the words of the FreeBSD stick's.
+confirm_screen() {
+    local d p b w kind text refused=() asks=() more=() l=()
+    printf '\n%s\n' "==================== Back up this PC to the stick ===================="
+    confirm_main
 
     l=("This PC has backups on the stick.  This one is added to them.")
     [[ $NEW_REPO == no ]] || l=("This is this PC's first backup on this stick.")
@@ -1556,7 +1610,7 @@ finish() {
     ! stick_gone || unconfirmed "the stick was taken out before it said that it has all that was written to it"
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
-    printf '%s\n' "$last"
+    printf '%s\n' "$last" | to_screen
     case $RESULT in
         PASS | PARTIAL)
             echo "You can turn this PC off now, and then take the stick out."
@@ -1964,6 +2018,7 @@ fit_text() {
 choose() {
     local i a
     for ((i = 1; i <= $#; i++)); do tell "  $i. ${!i}"; done
+    drop_typed
     read -r -p "Choose 1-$#: " a || a=
     say "answer: $a"
     [[ $a =~ ^[1-9][0-9]{0,3}$ && $a -le $# ]] || die "no number of the list was typed"
@@ -2192,13 +2247,16 @@ fi
 # ---- 4. Confirm ---------------------------------------------------------------------
 
 STEP="waiting for confirmation"
-confirm_screen | tee -a "$LOG"
+whole "${!CAND[@]}" "${PREV[@]}"
+for e in ${GAPS[@]+"${GAPS[@]}"} ${AWAY[@]+"${AWAY[@]}"}; do whole "${e%%$'\t'*}" "${e#*$'\t'}"; done
+show_confirm
 while IFS=$'\t' read -r _ why; do say "dump: $why"; done <"$WORK/warnings.txt"
 if [[ $DRY == yes ]]; then
     STEP=done RESULT=DRY REASON=
     exit 0
 fi
 # Always, whatever was asked before, and nothing else starts the writing.
+drop_typed
 read -r -p "Type YES to start: " answer || answer=
 say "answer: $answer"
 [[ $answer == YES ]] || die "YES wasn't typed"

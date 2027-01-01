@@ -2,12 +2,20 @@
 """bko-stick-backup's screens (docs/design/stick-backup.md, "What the screen says"): one plain
 line a step, the rest in the log; the confirm screen; the password questions; how a run ends.
 The same words as the FreeBSD stick's, with Linux's own facts."""
-import io
+import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
+import os
+import pty
 import re
+import select
 import shlex
+import struct
+import subprocess
+import termios
+import time
 import unittest
 
 import test_stick_backup_stacks as stacks
@@ -84,13 +92,13 @@ class Split(stacks.LibBase):
                     self.assertTrue(known, f"{name} line {i} is in the log alone: {line.strip()}")
                     found.update(known)
         self.assertEqual(found, set(elsewhere))
-        self.assertNotRegex(TEXT[TEXT.index("PLAIN=yes"):].replace('confirm_screen | tee -a "$LOG"', ""), r'tee -a "\$LOG"')
+        self.assertNotRegex(TEXT[TEXT.index("PLAIN=yes"):], r'tee -a "\$LOG"')
 
 
 @unittest.skipUnless(BASH, "needs bash")
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
-           "restore_whys", "excl_text", "listed", "confirm_screen", "holt_kept", "why_in", "failed_words", "far_run", "time_words",
+           "restore_whys", "excl_text", "listed", "show_confirm", "confirm_again", "confirm_main", "confirm_screen", "holt_kept", "choose", "why_in", "failed_words", "far_run", "time_words",
            "how_long", "reopen", "part_held", "unconfirmed", "excl_bytes", "stopped", "stop_traps",
            "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
@@ -181,7 +189,7 @@ Never saved""", out)
                       "Noted about the disks:\n  n0\n", out)
         self.assertIn("  n7\n  ... and 2 more, in the log\n====", out)
         # The log has them all, whatever the screen leaves out.
-        self.assertIn('''do say "dump: $why"; done <"$WORK/warnings.txt"''', between("confirm_screen | tee", "if [[ $DRY == yes ]]"))
+        self.assertIn('''do say "dump: $why"; done <"$WORK/warnings.txt"''', between("\nshow_confirm\n", "if [[ $DRY == yes ]]"))
 
     def test_an_opened_source(self):
         (self.t / "doc").write_text("")
@@ -466,6 +474,142 @@ printf 'Message:\\nThe password that has been entered, seems to be incorrect. No
         # A file's (a test bench's) is tried once.
         (self.t / "pw").write_text("wrong")
         self.assertNotIn("Try again", self.ask("no", [], f"PW={shlex.quote(str(self.t / 'pw'))}").stdout)
+
+
+class OnTerminal(Base):
+    """The same on a terminal: folded lines, pages, and keys typed ahead."""
+
+    def tty(self, snippet, rows=25, cols=80, keys=(), state="", typed=""):
+        """What the screen gets, its lines ended by \\n.  KEYS: (what it shows, what is typed
+        then).  TYPED is typed before anything runs.  A page is gone on from with Enter."""
+        exe(self.t / "s.sh", f"""set -uo pipefail
+export LC_ALL=C.UTF-8 PATH={self.t}/bin:$PATH
+. {stacks.LIB}
+RUN={self.t}/run WORK={self.t}/work LOG={self.t}/work/run.log LOGDIR={self.t}/work BIN={self.t}/bin SRC={self.t}/src THIS=bko-stick-backup
+STEP=test REASON=
+{"".join(function(TEXT, n) for n in self.FNS)}
+{self.STATE}{state}
+{snippet}
+""")
+        main, side = pty.openpty()
+        if rows:
+            fcntl.ioctl(side, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.write(main, typed.encode())
+        p = subprocess.Popen([BASH, str(self.t / "s.sh")], stdin=side, stdout=side, stderr=side, start_new_session=True)
+        os.close(side)
+        out, keys, at, pages, end = b"", list(keys), 0, 0, time.monotonic() + 40
+        while time.monotonic() < end:
+            if select.select([main], [], [], 0.2)[0]:
+                try:
+                    data = os.read(main, 65536)
+                except OSError:     # the other side is closed
+                    break
+                out += data
+            elif p.poll() is not None:
+                break
+            if out.count(b"-- Enter: go on --") > pages:
+                pages += 1
+                time.sleep(0.4)
+                os.write(main, b"\n")
+            if keys and keys[0][0].encode() in out[at:]:
+                at = out.index(keys[0][0].encode(), at) + len(keys[0][0])
+                time.sleep(0.4)
+                os.write(main, keys.pop(0)[1].encode())
+        p.kill()
+        p.wait()
+        os.close(main)
+        out = out.decode().replace("\r\n", "\n")
+        self.assertNotRegex(out, "unbound|not found|syntax error")
+        return out
+
+    def test_lines_are_folded_at_words(self):
+        full = ("RESULT: FAIL.  Don't rely on this backup: the stick is full.  Use a larger stick, or leave a folder out: "
+                "type this in the stick's Shell (menu item 1): bko-stick-backup --exclude FOLDER.")
+        self.assertEqual(self.tty(f'tell "{full}"'), """\
+RESULT: FAIL.  Don't rely on this backup: the stick is full.  Use a larger
+stick, or leave a folder out: type this in the stick's Shell (menu item 1):
+bko-stick-backup --exclude FOLDER.
+""")
+        # A terminal that doesn't say how wide it is, and a wide one.
+        self.assertEqual(self.tty(f'tell "{full}"', rows=0), self.tty(f'tell "{full}"'))
+        self.assertEqual(self.tty(f'tell "{full}"', cols=250), full + "\n")
+        # The log has it whole, and so has a file.
+        self.assertIn(full + "\n", (self.t / "work" / "run.log").read_text())
+        self.assertIn(full + "\n", self.go(f'tell "{full}"').stdout)
+
+    def test_a_list_and_what_isnt_broken(self):
+        out = self.tty("""tell "  Partition 4 will be added to the stick for the backups (50.0 GiB).  Partitions 1 to 3 stay as they are."
+tell "      /srv/a folder with a very long name/and a file in it that is long.txt: I/O error (os error 5), and more words"
+whole "/home/My own data"; tell "1234567890 1234567890 1234567890 1234567890 1234567890 12345 in /home/My own data, and so on"
+tell "what helps, say on the PC itself, where it was made, by its name alone: lvchange --setactivationskip n pve/vm-1"
+tell "  /dev/nvme0n1 (Samsung SSD 990 PRO with Heatsink 2TB, 1.8T, serial S7KHNJ0W123456X): on USB, or an SD card" """)
+        self.assertEqual(out, """\
+  Partition 4 will be added to the stick for the backups (50.0 GiB).  Partitions
+    1 to 3 stay as they are.
+      /srv/a folder with a very long name/and a file in it that is long.txt: I/O
+        error (os error 5), and more words
+1234567890 1234567890 1234567890 1234567890 1234567890 12345 in
+/home/My own data, and so on
+what helps, say on the PC itself, where it was made, by its name alone:
+lvchange --setactivationskip n pve/vm-1
+  /dev/nvme0n1 (Samsung SSD 990 PRO with Heatsink 2TB, 1.8T, serial
+    S7KHNJ0W123456X): on USB, or an SD card
+""")
+        self.assertIn("  /mnt/My big old disk", self.tty("""EXCL=("/mnt/My big old disk, the one that has all of the pictures and films") STICK=sdb
+whole "${EXCL[@]}"; confirm_screen | to_screen""").replace("what is in ", ""))
+
+    SIX = "STICK=sdg DRY=no INTERNAL=(nvme0n1 nvme1n1 sda sdb sdc sdd) NEW_PART=yes NEW_REPO=yes STICK_ID= EXCL=(/home) NEVER=(a b c d e f g h)\n"
+
+    def yes_screen(self, out, rows):
+        """What is on a screen of ROWS lines when YES is asked."""
+        return "\n".join(out[:out.index("Type YES")].split("\n")[-rows:])
+
+    ASK = between("\nshow_confirm\n", '[[ ${#EXCL[@]} -eq 0 ]] || say "LEAVING')
+
+    def test_a_long_confirm_screen(self):
+        out = self.tty("trap finish EXIT\n" + self.ASK + "\necho WENT ON", state=self.SIX, keys=[("Type YES to start: ", "YES\n")])
+        self.assertIn("WENT ON", out)
+        self.assertEqual(out.count("-- Enter: go on --"), 2)
+        # No page is higher than the terminal.
+        for page in out.split("-- Enter: go on --")[:2]:
+            self.assertLessEqual(page.count("\n"), 25)
+        seen = self.yes_screen(out, 25)
+        for want in ("Its disks, which are only read", "/dev/nvme0n1 (", "/dev/sdd (", "The stick: /dev/sdg", "Partition 4 will be added",
+                     "This backup will be PARTIAL."):
+            self.assertIn(want, seen)
+        # The log has it once, and no pages.
+        log = (self.t / "work" / "run.log").read_text()
+        self.assertEqual((log.count("Its disks,"), log.count("go on"), log.count("Once more")), (1, 0, 0))
+        # So many disks that even that is too long: by name.
+        many = "INTERNAL=(" + " ".join(f"sda{c}" for c in "abcdefghijklmnopqrstuvwxyz") + ")"
+        seen = self.yes_screen(self.tty(self.ASK, state=self.SIX + many, keys=[("Type YES to start: ", "no\n")]), 25)
+        for want in ("/dev/sdaa, /dev/sdab", "/dev/sdaz", "The stick: /dev/sdg"):
+            self.assertIn(want, seen)
+
+    def test_one_that_fits_is_shown_as_it_is(self):
+        for rows in (40, 0):
+            out = self.tty(self.ASK, rows=rows, state="STICK=sdb DRY=no", keys=[("Type YES to start: ", "no\n")])
+            self.assertNotIn("go on", out)
+            self.assertEqual(out.count("Its disks,"), 1)
+        self.assertEqual(self.go(self.ASK, state=self.SIX, stdin="YES\n").stdout.count("Its disks,"), 1, "piped: no pages")
+        # A dry run asks nothing at its end.
+        out = self.tty(self.ASK, state=self.SIX + "DRY=yes")
+        self.assertEqual((out.count("go on"), out.count("Its disks,")), (1, 1), out)
+
+    def test_keys_typed_ahead_answer_nothing(self):
+        out = self.tty("sleep 0.5; " + self.ASK + "\necho WENT ON", rows=40, state="STICK=sdb DRY=no", typed="YES\nYES\nYE",
+                       keys=[("Type YES to start: ", "S\n")])
+        self.assertNotIn("WENT ON", out)
+        out = self.tty("sleep 0.5; " + self.ASK + "\necho WENT ON", rows=40, state="STICK=sdb DRY=no", typed="no\n",
+                       keys=[("Type YES to start: ", "YES\n")])
+        self.assertIn("WENT ON", out)
+        out = self.tty("sleep 0.5; choose a b c; echo PICKED $PICK", typed="1\n1\n", keys=[("Choose 1-3: ", "3\n")])
+        self.assertIn("PICKED 2\n", out)
+        # Piped answers keep working.
+        self.assertIn("WENT ON", self.go("DRY=no STICK=sdb\n" + self.ASK + "\necho WENT ON", stdin="YES\n").stdout)
+        for q in ("Leave $name out?", "Choose 1-$#", "Type YES to start"):
+            i = TEXT.index(q)
+            self.assertIn("drop_typed\n", TEXT[i - 80:i + 120], q)
 
 
 class Terminal(io.StringIO):

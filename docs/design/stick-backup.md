@@ -187,6 +187,17 @@ added.  The FreeBSD stick's program is `bko-holt`'s `stick::backup`.
   Only Linux has the lines about LUKS2 headers, raw volumes, ESPs that the
   system doesn't mount, and a folder in the old layout.
   Swap is named whether or not the PC has any.
+- **A confirm screen longer than the terminal** stops at each page ("Enter: go
+  on").  Then the disks, the stick and its partition 4 come once more, so that
+  they are on the screen with the question; so many disks that even that is too
+  long are named without their models.  Six disks fit at 80x25.  A terminal that
+  doesn't say how high it is (a serial line) gets no pages.
+- **Long lines are folded at words**, to the terminal's width, or 80 columns
+  where it doesn't say; never within the name of a device, a path or a command
+  to type.  The log, a file and a pipe get them whole.
+- **Keys typed ahead answer no question**: on a terminal they are dropped
+  before the YES and before each numbered or y/Enter question.  Answers that
+  come through a pipe count as before.
 - **How long it takes.** Before the backup it writes 64 MiB to partition 4,
   each MiB flushed (`bko-store write-speed`), and says the speed, how much
   there is to save at most, and how long that takes; under 10 MB a second it

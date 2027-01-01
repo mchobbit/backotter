@@ -79,10 +79,77 @@ to_log() {
     fi
 }
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | to_log; }
-# tell TEXT: for the person: on the screen as it is; in the log with the time.
+# tell TEXT: for the person: on the screen, folded; in the log with the time.
 tell() {
-    printf '%s\n' "${1:-}"
+    printf '%s\n' "${1:-}" | to_screen
     [[ -z ${1:-} ]] || printf '%s %s\n' "$(date -u +%H:%M:%S)" "$1" | PLAIN=yes to_log
+}
+# to_screen: standard input on the screen, folded where that is a terminal.
+to_screen() {
+    local cols
+    if [[ -t 1 ]]; then
+        { read -r _ cols < <(term_size); } 3>&1
+        fold_to "$cols"
+    else
+        cat
+    fi
+}
+# term_size: the terminal's "ROWS COLUMNS": 0 rows and 80 columns where it
+# doesn't say (a serial line), or file descriptor 3 is none.
+term_size() {
+    local rows=0 cols=0
+    [[ ! -t 3 ]] || read -r rows cols < <(stty size 2>/dev/null <&3)
+    echo "${rows:-0} $([[ ${cols:-0} -ge 20 ]] && echo "$cols" || echo 80)"
+}
+# WHOLE: names with a blank in them, which fold_to doesn't break.
+WHOLE=()
+whole() {
+    local n
+    for n in "$@"; do [[ $n != *" "* ]] || WHOLE+=("$n"); done
+}
+# fold_to WIDTH: standard input, its longer lines folded at blanks, those of a
+# list two columns further in.  Never within a name (no name of a device has a
+# blank; for a path see WHOLE, and a list's "  /a path: why") or a command: one
+# that is longer than a line has a line of its own.
+fold_to() {
+    local l in out t n b=$'\x1f' path='^( +)(/[^:]*): ' word='^( *)([^ ]+)(.*)$'
+    local cmd='bko-[a-z-]+( --[a-z-]+( [^ -][^ ]*)?)+|--(exclude|leave-out|leave-empty|key-file|password-file) [^ ]+'
+    cmd+='|bko-holt source (open|close)|dd( [a-z]+=[^ ]+)+|lvchange --setactivationskip n [^ ]+|lvremove [^ ]+|blockdev --[a-z]+|zpool [a-z]+'
+    while IFS= read -r l || [[ -n $l ]]; do
+        if [[ ${#l} -gt $1 ]]; then
+            for n in ${WHOLE[@]+"${WHOLE[@]}"}; do l=${l//"$n"/"${n// /$b}"}; done
+            if [[ ${l#"${l%%[! ]*}"} != /dev/* && $l =~ $path ]]; then
+                n=${BASH_REMATCH[2]}
+                l=${BASH_REMATCH[1]}${n// /$b}${l:$((${#BASH_REMATCH[1]} + ${#n}))}
+            fi
+            t=
+            while [[ $l =~ $cmd ]]; do
+                n=${BASH_REMATCH[0]}
+                t+=${l%%"$n"*}${n// /$b} l=${l#*"$n"}
+            done
+            l=$t$l in=
+            [[ $l != " "* ]] || { in=${l%%[! ]*} in+="  "; }
+            out=
+            while [[ $l =~ $word ]]; do
+                if [[ -n $out && $((${#out} + ${#BASH_REMATCH[1]} + ${#BASH_REMATCH[2]})) -gt $1 ]]; then
+                    printf '%s\n' "${out//$b/ }"
+                    out=$in${BASH_REMATCH[2]}
+                else
+                    out+=${BASH_REMATCH[1]}${BASH_REMATCH[2]}
+                fi
+                l=${BASH_REMATCH[3]}
+            done
+            l=${out//$b/ }
+        fi
+        printf '%s\n' "$l"
+    done
+}
+# drop_typed: what was typed before a question doesn't answer it: whole lines
+# and half ones, on a terminal.  (The console menu has the same.)
+drop_typed() {
+    local typed
+    [[ ! -t 0 ]] || read -rs -t 0.2 -N 65536 typed 2>/dev/null
+    return 0
 }
 # warn TEXT: a problem or a question's words: on the screen in every program.
 warn() { if [[ $PLAIN == yes ]]; then tell "$1"; else say "$1"; fi; }

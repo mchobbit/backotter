@@ -70,10 +70,13 @@ LATER=0         # how many load makes after boot: they aren't there yet when the
 # where only snapshots are missing: LACKING.  Load's status is in
 # DIR/lacking.json: it names those that the backup hasn't got too, which are no
 # failure (exit status 0), but for which load may have left out files; and after
-# the restore stage those that load makes after boot (LATER).
+# the restore stage those that load makes after boot (LATER).  Where there are any, the
+# stage snapshots has a run of its own before close (late_compare), and close then runs
+# alone: it would try those that failed once more, and nothing would compare them.
 load_through() {
-    local rc x
-    run "${LOAD[@]}" --through "$1" --commit
+    local rc x how=--through
+    [[ $1 != close || $LATER -eq 0 ]] || how=--only
+    run "${LOAD[@]}" "$how" "$1" --commit
     rc=$?
     [[ $rc -eq 7 || $rc -eq 0 && $1 == restore ]] || return "$rc"
     "${LOAD[@]}" --only status --json >"$2/lacking.json" 2>>"$LOG"

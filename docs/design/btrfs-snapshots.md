@@ -674,7 +674,7 @@ over the free space: the user hasn't settled their values yet.  Their place is
   the restored files with the backup after `restore`, so before these snapshots are made.
   They leave out the places that status names (`snapshots_missing`: `at`, `gone`,
   `kept_at`; and `own_files`, the list itself where the top level is in the tree).
-  Those made later they compare after load's end, by metadata, with a list of them that they
+  Those made later they compare before load's stage `close`, by metadata, with a list of them that they
   took from the backup before `boot` (live-first.md, slice 11), and they name which were
   compared and which are missing.  After 7 from `--through close`
   `bko-stick-restore` says `RESULT: PARTIAL` with the names and

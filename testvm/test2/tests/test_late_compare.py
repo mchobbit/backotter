@@ -1,5 +1,5 @@
-"""The btrfs snapshots that load makes after boot, compared with the backup after
-load's end: late_snapshots of bko-stick-lib and bs1-restore (one function; the
+"""The btrfs snapshots that load makes after boot, compared with the backup once they
+are made: late_snapshots of bko-stick-lib and bs1-restore (one function; the
 scripts' own order is test_restore_retry.py's).
 
 The fakes: rustic-bko lists trees from a JSON file (the backup's snapshots, and the
@@ -25,8 +25,12 @@ T = os.environ["FAKE_T"]
 what, deep = sys.argv[-1], "--recursive" in sys.argv
 trees = json.load(open(T + "/trees.json"))
 out = []
-if what.startswith("latest:"):
-    top = what[len("latest:"):].rstrip("/")
+where, what = what.split(":", 1)        # (At the first colon, as rustic-bko does.)
+if trees["hangs"] and trees["hangs"] in what:
+    open(T + "/hung", "a").write("x")
+    sys.exit(124)       # timeout's
+if where == "latest":
+    top = what.rstrip("/")
     assert os.path.exists(T + "/pw")
     all = {k: v for k, v in trees["backup"].items() if k.startswith(top + "/")}
     if not all:
@@ -36,6 +40,7 @@ if what.startswith("latest:"):
         if deep or "/" not in rel:
             out.append(dict(v, path=rel))
 else:
+    assert where == "local", where
     for k, v in trees["disk"].items():
         p = what[: what.index("/top")] + "/top0/" + k
         if p == what or p.startswith(what + "/"):
@@ -102,12 +107,14 @@ class Late(unittest.TestCase):
         return {"snapshots_missing": [{"path": f"@snaps/{n}/snapshot", "state": s, "at": f"/.snapshots/{n}/snapshot", "gone": [],
                                        "kept_at": None, "text": f"@snaps/{n}/snapshot: {s}"} for n, s in enumerate(states, 1) if s]}
 
-    def run_it(self, *args, lacking=0):
-        (self.t / "trees.json").write_text(json.dumps({"backup": self.backup, "disk": self.disk, "breaks": getattr(self, "breaks", None)}))
+    def run_it(self, *args, lacking=0, unnamed="no"):
+        (self.t / "trees.json").write_text(json.dumps({"backup": self.backup, "disk": self.disk, "breaks": getattr(self, "breaks", None),
+                                                       "hangs": getattr(self, "hangs", None)}))
         rustic = [str(self.t / "bin" / "rustic"), "--password-file", str(self.t / "pw")]
         r = subprocess.run([BASH, "-c", function(LIB, "late_snapshots") + 'late_snapshots "$@"', "sh", args[0], str(self.out), *args[1:], *rustic],
                            capture_output=True, text=True, timeout=60,
-                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "FAKE_T": str(self.t), "LATE_LACKING": str(lacking), "PYTHONUTF8": "1"})
+                           env={"PATH": f"{self.t}/bin:{os.environ['PATH']}", "FAKE_T": str(self.t), "LATE_LACKING": str(lacking),
+                                "LATE_UNNAMED": unnamed, "PYTHONUTF8": "1"})
         self.assertNotIn("Traceback", r.stderr)
         return r
 
@@ -117,10 +124,10 @@ class Late(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         (self.t / "pw").unlink()        # load's boot stage wipes it
 
-    def compare(self, rc, *states, lacking=0):
+    def compare(self, rc, *states, **kw):
         """Each verdict's line, without the first line; the differences are in self.log."""
         (self.out / "status.json").write_text(json.dumps(self.said(*states)))
-        r = self.run_it("compare", lacking=lacking)
+        r = self.run_it("compare", **kw)
         self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
         self.log = (self.out / "differences.txt").read_text()
         self.head, *lines = r.stdout.splitlines()
@@ -128,7 +135,6 @@ class Late(unittest.TestCase):
 
     def test_all_the_same(self):
         self.list()
-        self.assertEqual((self.out / "devices").read_text(), "/dev/vdb2\n")
         self.assertEqual(self.compare(0), [f"  the same as in the backup: @snaps/{n}/snapshot (8 entries)" for n in (1, 2)])
         self.assertIn("Of 2 btrfs snapshot(s) that load makes after boot, 2 were compared", self.head)
         self.assertEqual((self.log, list(self.out.glob("*.gz"))), ("", []))
@@ -173,7 +179,30 @@ class Late(unittest.TestCase):
         self.assertIn("1 were compared", self.head)
         (self.t / "pw").write_text("pw")
         self.list()
-        self.assertEqual(self.compare(1)[1:], ["  MISSING: @snaps/2/snapshot: it isn't there"])
+        silent = ["  MISSING: @snaps/2/snapshot: it isn't there"]
+        self.assertEqual(self.compare(1)[1:], silent)
+        # Also beside one that load names; but not if load can't name those that it says are missing.
+        self.assertEqual(self.compare(1, "incomplete", lacking=1), ["  MISSING: @snaps/1/snapshot: incomplete"] + silent)
+        (self.t / "pw").write_text("pw")
+        self.list()
+        self.assertEqual(self.compare(0, lacking=1, unnamed="yes")[1:], silent)
+
+    def test_a_colon_in_the_path(self):
+        """apt-btrfs-snapshot has the time in its names."""
+        at = "@apt-snapshot-2026-12-01_10:00:00"
+        self.backup = {f"/old/{at}": entry("dir"), f"/old/{at}/f": entry()}
+        self.disk = {at: entry("dir"), f"{at}/f": entry()}
+        self.said = lambda *states: {"snapshots_missing": [{"path": at, "state": s, "at": f"/old/{at}", "text": at} for s in states]}
+        self.list("not-made-yet")
+        self.assertEqual(self.compare(0), [f"  the same as in the backup: {at} (2 entries)"])
+
+    def test_a_repository_that_no_longer_answers(self):
+        """The first one's time is up: the others aren't asked for."""
+        self.hangs = "/.snapshots/"
+        self.list()
+        self.assertEqual((self.t / "hung").read_text(), "x")
+        why = "rustic-bko ls latest:/.snapshots/1: it took too long, and was stopped"
+        self.assertEqual(self.compare(2), [f"  NOT COMPARED: @snaps/{n}/snapshot: {why}" for n in (1, 2)])
 
     def test_one_that_only_lacks_its_flag_is_compared(self):
         self.list()

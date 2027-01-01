@@ -343,7 +343,9 @@ say "differences: $changes (the list is in diff.txt)"
 late_list "$RUN/late" "$LOGDIR/lacking.json" "$TGT" "latest:$SRC" "${RUSTIC[@]}"
 
 step "redoing the boot loader"
-load_through close "$LOGDIR" || die "bko-holt load --through close failed (exit $?)"
+[[ $LATER -eq 0 ]] || load_through snapshots "$LOGDIR" || die "bko-holt load --through snapshots failed (exit $?)"
+late_compare "$RUN/late" "${RUSTIC[@]}"
+load_through close "$LOGDIR" || die "bko-holt load's close stage failed (exit $?)"
 
 step "checking the rebuilt disks against the layout"
 "${LOAD[@]}" --only status >"$LOGDIR/status.txt" 2>&1
@@ -351,8 +353,6 @@ rc=$?
 tee -a "$LOG" <"$LOGDIR/status.txt"
 [[ $rc -eq 0 ]] && load_ended "$LOGDIR/status.txt" ||
     die "the disks don't match the layout (status.txt)"
-
-late_compare "$RUN/late" "${RUSTIC[@]}"
 
 step "reading the restored system's layout"
 find_roots

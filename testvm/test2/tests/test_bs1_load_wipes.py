@@ -81,7 +81,7 @@ exit 0
     # log line, so the runs took 30 s and timed out under t2 self-test.
     "sync": "#!/bin/sh\nexit 0\n",
 }
-FAKES["unshare"] = '#!/bin/sh\nshift\nexec "$@"\n'
+FAKES["unshare"] = FAKES["timeout"] = '#!/bin/sh\nshift\nexec "$@"\n'
 for _n in ("wipefs", "blockdev", "vgchange", "pvs", "mdadm", "zpool", "udevadm", "mount", "umount",
            "efibootmgr", "dmesg", "journalctl"):
     FAKES[_n] = LOGGED + "exit 0\n"
@@ -110,6 +110,8 @@ case " $* " in
   *" --through restore --commit "*)
     mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
     cat "$T/commit.out"; exit "$(cat "$T/commit.rc")" ;;
+  *" --through snapshots --commit "*) printf '# ---- boot ----\n# ---- snapshots ----\n'; exit "$(cat "$T/commit.rc")" ;;
+  *" --only close --commit "*) printf '# ---- close ----\n'; exit 0 ;;
   *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; exit "$(cat "$T/commit.rc")" ;;
   *" --only status "*)
     [ "$(cat "$T/commit.rc")" != 7 ] || { echo "close      done"; echo "next: mount"; exit 0; }
@@ -127,6 +129,7 @@ case " $* " in
   *" ls "*" latest:"*/" ") echo '[{"path":"old","type":"dir","mode":493}]' ;;
   *" ls "*" latest:"*/old" ") echo '[{"path":"a","type":"file","mode":420}]' ;;
   *" ls "*) for top; do :; done
+    top=${top#local:}
     echo "[{\"path\":\"$top\",\"type\":\"dir\",\"mode\":493},{\"path\":\"$top/a\",\"type\":\"file\",\"mode\":$(cat "$T/late-mode")}]" ;;
 esac
 exit 0
@@ -354,6 +357,7 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         self.assertIn("differences: 0 ", self.log)
         self.assertIn("Of 1 btrfs snapshot(s) that load makes after boot, 1 were compared", self.log)
         self.assertIn("the same as in the backup: @old (2 entries)", self.log)
+        self.assertLess(self.log.index("the same as in the backup: @old"), self.log.index("# ---- close ----"))
 
     def test_a_late_snapshot_that_differs_fails_the_run(self):
         self.late(384)

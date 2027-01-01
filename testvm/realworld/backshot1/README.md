@@ -4354,7 +4354,7 @@ lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
 The btrfs snapshots that load makes only after its boot stage aren't there yet.
-`bs1-restore` compares them with the backup after load's end (names, types, sizes,
+`bs1-restore` compares them with the backup before load's stage `close` (names, types, sizes,
 owners, modes, times, extended attributes), and its log names each one as the
 same, different, missing or not compared.  Any but the first fails the restore,
 unless the backup hasn't got it.  The record is `restores/STAMP/late/`: `words` and

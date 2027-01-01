@@ -208,7 +208,7 @@ sys.exit(0 if ok else 1)' "$1" "$2"
 # (stick/layer/usr/local/bin/bko-stick-lib has the same.)
 # They aren't there yet when the restored tree is compared, and are in none of
 # its mounts afterwards (docs/design/live-first.md).  So the backup's list of
-# them is kept while its password is there, and after load's end their btrfs's
+# them is kept while its password is there, and once they are made their btrfs's
 # are mounted once more, read-only, and compared with that list.
 LATE_RC=0       # late_compare's: 1 where one differs, 2 where one couldn't be compared
 LATE_WORDS=     # the file with its words
@@ -220,26 +220,24 @@ late_list() {
     [[ $LATER -gt 0 ]] || return 0
     step "keeping the backup's list of the $LATER btrfs snapshot(s) that load makes after boot"
     mkdir -p -m 700 "$1"
-    late_snapshots list "$@" 2>>"$LOG" || say "WARNING: that didn't work: they can't be compared after they are made"
+    late_snapshots list "$@" </dev/null 2>>"$LOG" || say "WARNING: that didn't work: they can't be compared after they are made"
 }
 
-# late_compare DIR RUSTIC...: after load's end, those of late_list with that list:
-# late_words, and LATE_RC.
+# late_compare DIR RUSTIC...: those of late_list with that list: late_words, and
+# LATE_RC.  Between load's stages snapshots and close, while all is still open: what
+# was opened with a passphrase typed here, or with a key of load's own, couldn't be
+# opened again, as boot has wiped those.
 late_compare() {
-    local d opened=no
     [[ $LATER -gt 0 ]] || return 0
     step "comparing the btrfs snapshots that load made after boot with the backup"
-    while IFS= read -r d; do [[ -e $d ]] || opened=yes; done < <(cat "$1/devices" 2>/dev/null)
-    # (Close shut it: LUKS, LVM, an array.)
-    [[ $opened == no ]] || run "${LOAD[@]}" --only open --commit || say "WARNING: what load closed couldn't be opened again"
     "${LOAD[@]}" --only status --json >"$1/status.json" 2>>"$LOG"
-    # (In mounts of its own, which go with it.)
-    LATE_LACKING=${#LACKING[@]} late_snapshots compare "$@" >"$1/words" 2>>"$LOG"
+    # (In mounts of its own, which go with it.  In a subshell, as what a signal's trap says would go to the file.)
+    (LATE_LACKING=${#LACKING[@]} LATE_UNNAMED=$UNNAMED late_snapshots compare "$@") >"$1/words" 2>>"$LOG"
     LATE_RC=$?
     [[ -s $1/words ]] || { LATE_RC=2; echo "The $LATER btrfs snapshot(s) that load made after boot weren't compared with the backup: that failed (see the log)." >"$1/words"; }
-    [[ $opened == no ]] || run "${LOAD[@]}" --only close --commit || say "WARNING: load's close stage ended with an error"
     LATE_WORDS=$1/words
     late_words
+    step "closing the restored system"
 }
 
 # late_words: which of them were compared, and which are missing.
@@ -284,7 +282,9 @@ def entries(*args):
         *whole, rest = (rest + chunk).split(sep)
         yield from (json.loads(sep[1:] + x) for x in whole if x)
     rest = rest.rstrip()
-    if p.wait() != 0 or not rest.endswith(b"]"):
+    if p.wait() == 124:
+        raise TimeoutError("rustic-bko ls %s: it took too long, and was stopped" % args[-1])
+    if p.returncode != 0 or not rest.endswith(b"]"):
         raise RuntimeError("rustic-bko ls %s: exit status %d" % (args[-1], p.returncode))
     if rest != b",]":
         yield json.loads(sep[1:] + rest[:-1])
@@ -312,7 +312,7 @@ def keep(snap, at, path):
 def make_lists(status, tree, snap):
     found = subprocess.run(["findmnt", "-R", "-l", "-v", "-J", "-o", "TARGET,SOURCE,FSTYPE,FSROOT", tree], stdout=subprocess.PIPE)
     mounts = [(m["target"][len(tree):], m["source"], m["fstype"], m["fsroot"].rstrip("/")) for m in json.loads(found.stdout)["filesystems"]]
-    index = []
+    index, slow = [], None
     for x in json.load(open(status)).get("snapshots_missing") or []:
         if x.get("state") != "not-made-yet":
             continue
@@ -322,15 +322,16 @@ def make_lists(status, tree, snap):
         new = {"path": path, "at": at, "devs": [dev] if is_it else sorted({m[1] for m in mounts if m[2] == "btrfs"})}
         new["list"] = "%s/%d.gz" % (out, len(index))
         try:
+            if slow:        # (Each of the others would take as long.)
+                raise slow
             new["absent"] = not keep(snap.rstrip("/"), at, new["list"])
         except (OSError, RuntimeError, ValueError) as e:
             new["why"] = str(e)
+            slow = e if isinstance(e, TimeoutError) else slow
             if os.path.exists(new["list"]):
                 os.unlink(new["list"])
         index.append(new)
     json.dump(index, open(out + "/index.json", "w"))
-    with open(out + "/devices", "w") as f:
-        f.writelines(sorted({d + "\n" for x in index for d in x["devs"]}))
 
 def differences(was, now):
     """What of the rows WAS and NOW differs, None for one that is not there."""
@@ -348,8 +349,8 @@ def differences(was, now):
 def compare(x, top, left, log):
     """How many entries the snapshot X has, in the btrfs mounted at TOP, and how many
     differ, but for what is at LEFT: other snapshots, which are missing."""
-    base = top + "/" + x["path"]
-    there = (row(dict(e, path=e["path"][len(base) + 1:])) for e in entries(base))
+    base = top + "/" + x["path"]        # (local: as what is before a colon in it would be a snapshot\x27s ID.)
+    there = (row(dict(e, path=e["path"][len(base) + 1:])) for e in entries("local:" + base))
     wait, n, bad = ({}, {}), 0, 0       # a side each: what the other one has not had yet
     def differ(was, now):
         nonlocal n, bad
@@ -383,7 +384,7 @@ def compare_all():
         said = []
     said = [x for x in said if x.get("state") != "inexact"]     # (Those have their files.)
     left = [p for x in said for p in [x.get("at"), x.get("kept_at")] + (x.get("gone") or []) if p]
-    tops, why_not = {}, {}
+    tops, why_not, unsaid = {}, {}, False
     for i, dev in enumerate(sorted({d for x in index for d in x["devs"]})):
         top = "%s/top%d" % (out, i)
         os.makedirs(top, exist_ok=True)
@@ -409,6 +410,7 @@ def compare_all():
             verdict, text = "not compared", "%s: %s" % (name, closed[0])
         elif not on:
             verdict, text = "missing", name + ": it isn\x27t there"
+            unsaid = os.environ["LATE_UNNAMED"] == "no"
         elif len(on) > 1:
             verdict, text = "not compared", name + ": more than one btrfs has one of that name"
         else:
@@ -424,13 +426,13 @@ def compare_all():
     for top in tops.values():
         subprocess.run(["umount", top])
     same, differs = verdicts["same"], verdicts["differs"]
-    print("Of %d btrfs snapshot(s) that load makes after boot, %d were compared with the backup after its end (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), len(same) + len(differs)))
+    print("Of %d btrfs snapshot(s) that load makes after boot, %d were compared with the backup (names, types, sizes, owners, modes, times and extended attributes; the contents load checks itself):" % (len(index), len(same) + len(differs)))
     for key, words in (("same", "the same as in the backup"), ("differs", "DIFFERS from the backup"), ("missing", "MISSING"),
                        ("absent", "missing, as the backup hasn\x27t got it"), ("not compared", "NOT COMPARED")):
         for text in verdicts[key]:
             print("  %s: %s" % (words, text))
-    # (Of one that load itself names as missing, its caller says so.)
-    wrong = differs or verdicts["missing"] and os.environ["LATE_LACKING"] == "0"
+    # (Of one that load itself names as missing, or can\x27t name, its caller says so.)
+    wrong = differs or unsaid or verdicts["missing"] and os.environ["LATE_LACKING"] == "0"
     return 1 if wrong else 2 if verdicts["not compared"] else 0
 
 if mode == "list":
@@ -1228,7 +1230,7 @@ else
         *) strict_rc=2 strict_out="couldn't be made (strict.err)" ;;
     esac
 fi
-[[ $LATER -eq 0 ]] || strict_out+="; without $LATER btrfs snapshot(s) that load makes after it, compared after load's end"
+[[ $LATER -eq 0 ]] || strict_out+="; without $LATER btrfs snapshot(s) that load makes after it, compared once they are made"
 strict_out="the strict comparison, before the first boot: $strict_out"
 if [[ $strict_rc -ne 0 ]]; then
     [[ $STRICT != check || $UNNAMED == yes ]] || { strict_stops; die "$strict_out"; }
@@ -1237,10 +1239,13 @@ fi
 say "$strict_out"
 echo "$strict_out" >>"$ATTEMPT/strict.txt"      # bs1-verify's to read
 
-late_list "$ATTEMPT/late" "$ATTEMPT/lacking.json" /mnt/bko-target "latest:$SNAP" "${RUSTIC[@]}"
+# (timeout: as above; the system can't start yet.)
+late_list "$ATTEMPT/late" "$ATTEMPT/lacking.json" /mnt/bko-target "latest:$SNAP" timeout 600 "${RUSTIC[@]}"
 
 step "redoing the boot loader"
-load_through close "$ATTEMPT" || die "this failed: bko-holt load --through close (exit $?)"
+[[ $LATER -eq 0 ]] || load_through snapshots "$ATTEMPT" || die "this failed: bko-holt load --through snapshots (exit $?)"
+late_compare "$ATTEMPT/late" "${RUSTIC[@]}"
+load_through close "$ATTEMPT" || die "this failed: bko-holt load's close stage (exit $?)"
 # A restored system still boots here if the stage is skipped, from the boot files
 # in its backup and the firmware's old entry.  It wouldn't on another disk.
 ! grep -q '^# ---- boot: done already' "$LOG" || die "bko-holt skipped the boot stage"
@@ -1251,7 +1256,6 @@ rc=$?
 tee -a "$LOG" <"$ATTEMPT/status.txt"
 [[ $rc -eq 0 ]] && load_ended "$ATTEMPT/status.txt" ||
     die "the disk doesn't match the layout (status.txt)"
-late_compare "$ATTEMPT/late" "${RUSTIC[@]}"
 [[ ${#LACKING[@]} -eq 0 ]] ||
     die "the system is restored, but not all its btrfs snapshots are: $(printf '%s; ' "${LACKING[@]}")"
 [[ $LATE_RC -eq 0 ]] ||

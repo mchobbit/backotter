@@ -237,7 +237,7 @@ Lines are changed lines with tests, my estimate; golden plans not counted. Each 
 | 8 | The late snapshots move behind boot | 650 | 1-7 |
 | 9 | The reserve, watched while an archiver writes | 200 | 8, **Choice 3** |
 | 10 | Which come first when not all fit | 350 | 9, **Choice 2** |
-| 11 | The three scripts compare the late snapshots after load's end | 200 | 8 |
+| 11 | The three scripts compare the late snapshots once load has made them | 200 | 8 |
 
 About 4,350 in all. Slice 5 may be merged in two parts: the list and R6 (450), then the stage's name and status (350).
 A decision of the user's gets its `DECISION(...)` marker in the slice that builds it.
@@ -309,12 +309,15 @@ Left: the guest tests of section 6, and the comparison.
 
 **Slice 11.** Built: `late_list`, `late_compare` and `late_snapshots`, the same text in `bko-stick-lib` and `bs1-restore`.
 - *Before load's boot stage*, while the password is there: the backup's list of each late snapshot goes to a private directory, packed (about 10 bytes an entry). It isn't made with under 1 GiB of memory free.
-- *After load's end*: what close shut (LUKS, LVM, an array) is opened with `--only open`. Each btrfs is mounted read-only with `rescue=nologreplay`, in mounts that only the comparison sees, so nothing is written to it. Then `--only close`.
+  `bs1-restore`, whose repository may be on a network, gives each listing 10 minutes. After one that takes longer it asks for no more: the system can't start yet.
+- *Between load's stages `snapshots` and `close`*: where there are late snapshots, load runs `--through snapshots`, then comes the comparison, then `--only close`. Each btrfs is mounted once more, read-only with `rescue=nologreplay`, in mounts that only the comparison sees, so the comparison writes nothing to it.
+  Not after load's end, as first built: a container whose passphrase was typed at the stick can't be opened again, as boot wipes the key's file, and one with a temporary key stopped the opening of all.
 - Compared: names, types, sizes, owners, modes, times and extended attributes (so labels and ACLs too), and the snapshot's own directory. Not the contents, which load reads back.
 - The result names each one: the same, different, missing, not in the backup, or not compared and why.
-- A difference, or one that isn't there though load said nothing of it: FAIL in all three. One that couldn't be compared: FAIL in the two tests, only said by `bko-stick-restore`, as the restore may be fine (a container that had only a temporary key can't be opened again).
+- A difference, or one that isn't there though load said nothing of it: FAIL in all three. One that couldn't be compared: FAIL in the two tests, only said by `bko-stick-restore`, as the restore may be fine.
+- A stop (SIGTERM) in the comparison: `bko-stick-restore` still runs close. `bs1-restore` leaves the tree mounted, as at every stop.
 - `bko-realworld-1a` refuses every system with btrfs, so there it never has anything to do.
-- Tried on a real btrfs in LUKS2 with rustic-bko, as root, with a stand-in for load: not yet in a guest with load itself.
+- Tried on a real btrfs in LUKS2 with rustic-bko, as root, with a stand-in for load: beside the same btrfs mounted read-write, with the key's file gone, and a snapshot with a colon in its name. Not yet in a guest with load itself.
 
 ## 5. What changes in the restored system
 
@@ -343,7 +346,7 @@ Smaller risks, each to be looked at in the comparison:
 2. For each: `fsmeta-compare.txt`, `fsjudge.txt`, `snaps-judge.txt`, `report.txt` side by side: every line that only one has.
 3. A table of all subvolume IDs: source, old, new. The space used, old and new.
 4. MicroOS: labels of all mount points in every slot. Garuda: `grub.cfg` and `grub-btrfs.cfg`, old against new.
-The three scripts (bko-stick-restore, bs1-restore, bko-realworld-1a) compare the rest before boot, as before, and the late snapshots after load's end (slice 11). `ht1.sh` compares everything, as before.
+The three scripts (bko-stick-restore, bs1-restore, bko-realworld-1a) compare the rest before boot, as before, and the late snapshots before load's stage `close` (slice 11). `ht1.sh` compares everything, as before.
 
 ## 6. The tests that prove the promise (guests, after slice 8)
 
@@ -373,7 +376,7 @@ Kept risk, as the user accepted: programs of the restored system run as root in 
 | `mlock`; zeroing at a text-mode signal | drop | 3.5 |
 | Bases in either direction (D 201) | one case only | 3.1 |
 | Compression option on TOP's mount (D 197) | put off | not needed for the promise. [NV: whether late snapshots are written uncompressed today] |
-| Comparing the late ones in the three scripts after load's end (D 443-446) | built, slice 11 | **Choice 4** |
+| Comparing the late ones in the three scripts after load's end (D 443-446) | built, slice 11; before `close`, not after it | **Choice 4** |
 | `snapshots_skipped` in the plan's JSON | put off | the note names them |
 | Unreached subvolumes | the design's stage 3 | |
 | `fit.rs` | nothing to do | done already [M] |

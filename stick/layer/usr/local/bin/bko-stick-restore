@@ -2727,8 +2727,10 @@ fi
 late_list "$WORK/late" "$WORK/lacking.json" "$TGT" "$SNAPARG" "$BIN/rustic-bko" --no-progress --no-cache -r "$REPO" --password-file "$PW"
 
 step "setting up the boot loader"
-load_through close "$WORK" || die "bko-holt load --through close failed (exit $?)"
 # Restored, boot loader and all: a failure from here on is a check's (exit 3).
+[[ $LATER -eq 0 ]] || { load_through snapshots "$WORK" && LOADED=yes; } || die "bko-holt load --through snapshots failed (exit $?)"
+late_compare "$WORK/late" "$BIN/rustic-bko" --no-progress --no-cache -r "$REPO" --password-file "$PW"
+load_through close "$WORK" || die "bko-holt load's close stage failed (exit $?)"
 LOADED=yes
 # A degraded build's ESP copy: the boot entry load's boot stage didn't make.
 [[ ${#ESPENTRY[@]} -eq 0 ]] || espentry_make
@@ -2739,8 +2741,6 @@ rc=$?
 tee -p -a "$LOG" <"$WORK/status.txt"
 [[ $rc -eq 0 ]] && load_ended "$WORK/status.txt" ||
     die "the disks don't match the layout (bko-holt load --only status, exit $rc: status.txt)"
-
-late_compare "$WORK/late" "$BIN/rustic-bko" --no-progress --no-cache -r "$REPO" --password-file "$PW"
 
 # D8's verdict, now that the boot loader is set up as well.
 UNSURE=

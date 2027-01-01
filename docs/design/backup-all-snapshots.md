@@ -444,7 +444,8 @@ Each has to know the stage, exit 7, or both:
 (`bko-stick-restore` 2536, `bs1-restore` 733, `bko-realworld-1a` 318).  The
 snapshots aren't there yet then.  So they leave those paths out, save the
 backup's listing of them while the password is still there, and compare the
-snapshots with that listing after load's end.  (Built: live-first.md, slice 11.)
+snapshots with that listing after load's end.  (Built: live-first.md, slice 11;
+but before load's stage `close`, while the containers are still open.)
 
 ### What replaces `NotMade`
 

@@ -49,6 +49,7 @@ PART = "--only partition"
 PART_W = "--only partition --commit"
 RESTORE_W = "--through restore --commit"
 CLOSE_W = "--through close --commit"
+SNAPS_W = "--through snapshots --commit"
 LET_GO = "--only close --commit"
 STATUS = "--only status"
 
@@ -67,7 +68,7 @@ assert erased == ["/dev/vdb"], a
 said = " ".join(x for x in ("--only " + only if only else "", "--through " + through if through else "",
                             "--commit" if commit else "", "--json" if "--json" in a else "") if x)
 open(T + "/calls", "a").write("load " + said + "\n")
-STAGES = ["partition", "assemble", "format", "mount", "restore", "boot", "close"]
+STAGES = ["partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close"]
 todo = [only] if only else STAGES[: STAGES.index(through) + 1] if through else STAGES
 partition = only == "partition" or (not only and not (d["table"] and d["recorded"]))
 remakes = "assemble" in todo and not d["open"]
@@ -112,10 +113,11 @@ if problems:
     sys.exit(4)
 # Snapshots the restore stage couldn't make (exit 7), as load has them.
 lacks = json.load(open(T + "/lacks")) if os.path.exists(T + "/lacks") else []
-if os.path.exists(T + "/lacks-after") and (through == "close" or not d["mounted"]):
+d["ended"] = through in ("snapshots", "close") or bool(d.get("ended")) and "restore" not in todo
+if os.path.exists(T + "/lacks-after") and d["ended"]:
     lacks = json.load(open(T + "/lacks-after"))
 failed = [x for x in lacks if x.get("state") not in ("not-in-backup", "not-made-yet")]
-if through == "close" or not d["mounted"]:
+if d["ended"]:
     failed = [x for x in lacks if x.get("state") != "not-in-backup"]
 if only == "status" and "--json" in a:
     print(json.dumps({"format": "bko-holt-status", "snapshots_missing": [] if os.path.exists(T + "/unnamed") else lacks}))
@@ -160,9 +162,11 @@ for s in todo:
             break
         d["holds"] = "a whole restore"
         rc = 7 if failed else 0
+    elif s == "snapshots":
+        rc = 7 if failed else 0
     elif s == "close":
         d.update(open=False, mounted=False)
-        rc = 7 if through and failed and not os.path.exists(T + "/close-fails") else 1 if os.path.exists(T + "/close-fails") else 0
+        rc = 1 if os.path.exists(T + "/close-fails") else 7 if through and failed else 0
 json.dump(d, open(P, "w"))
 sys.exit(rc)
 '''
@@ -322,7 +326,10 @@ os_of() {{ return 1; }}
 meta_compare() {{ cp "$7" {t}/compared-without 2>/dev/null; [[ ! -e {t}/differs ]]; }}
 late_snapshots() {{
     echo "late $1" >>{t}/calls
-    if [[ $1 == list ]]; then echo /dev/vdb2 >"$2/devices"; else cat {t}/late-words; return "$(cat {t}/late-rc)"; fi
+    [[ $1 != list ]] || return 0
+    [[ ! -e {t}/late-term ]] || kill -TERM $$
+    cat {t}/late-words
+    return "$(cat {t}/late-rc)"
 }}
 trap finish EXIT
 {lines(STICK, 'step "planning the restore"')}""", answer + "\n" if answer else "")
@@ -390,9 +397,8 @@ trap finish EXIT
     # Two that load makes after boot, as its status has them before it.
     LATE = [{"path": f"@s/{n}", "state": "not-made-yet", "at": f"/s/{n}", "gone": [], "text": f"@s/{n}: not made yet"} for n in (8, 9)]
 
-    # Load opens once more what it closed, for the comparison after its end.
-    OPEN = "--only open --commit"
-    AFTER = [OPEN, ASKS, LET_GO]
+    # The comparison comes between load's stages snapshots and close.
+    WITH_LATE = [PLAN, RESTORE_W, ASKS, SNAPS_W, ASKS, LET_GO, STATUS]
 
     def late(self, after=(), rc=0, words="Of 2 btrfs snapshot(s)"):
         self.lacks(self.LATE)
@@ -401,12 +407,13 @@ trap finish EXIT
 
     def test_snapshots_that_load_makes_after_boot(self):
         """They aren't there when the tree is compared: the comparison is told.  The backup's list of
-        them is kept before the boot stage, which wipes the password, and compared after load's end."""
+        them is kept before the boot stage, which wipes the password, and compared before close: what
+        a passphrase typed here opened couldn't be opened again."""
         self.late()
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (0, self.FIRST + self.AFTER), r.stdout + r.stderr)
-        self.assertLess(self.calls.index("late list"), self.calls.index("load " + CLOSE_W))
-        self.assertEqual(self.calls[-4:], ["load " + self.OPEN, "load " + self.ASKS, "late compare", "load " + LET_GO])
+        self.assertEqual((r.returncode, load), (0, self.WITH_LATE), r.stdout + r.stderr)
+        self.assertLess(self.calls.index("late list"), self.calls.index("load " + SNAPS_W))
+        self.assertEqual(self.calls[-4:], ["load " + self.ASKS, "late compare", "load " + LET_GO, "load " + STATUS])
         self.assertIn("Of 2 btrfs snapshot(s)", r.stdout.split("RESULT: PASS")[1])
         self.assertNotIn("not made yet", r.stdout)
         self.assertEqual(json.loads((self.t / "compared-without").read_text())["snapshots_missing"], self.LATE)
@@ -420,6 +427,15 @@ trap finish EXIT
             self.assertIn(result, r.stdout)
             self.assertIn("what was found", r.stdout)
 
+    def test_a_stop_during_their_comparison(self):
+        """Nothing stays open, and the system is said to be restored."""
+        self.late()
+        (self.t / "late-term").write_text("")
+        r, load = self.go()
+        self.assertEqual((r.returncode, load), (3, self.WITH_LATE[:-1]), r.stdout + r.stderr)
+        self.assertFalse(self.disk()["open"] or self.disk()["mounted"])
+        self.assertIn("were erased and restored, and their boot loader set up", r.stdout)
+
     def test_no_late_snapshots(self):
         r, load = self.go()
         self.assertEqual((r.returncode, load), (0, self.FIRST), r.stdout + r.stderr)
@@ -430,7 +446,7 @@ trap finish EXIT
         """Named, one that load never came to as well."""
         self.late([dict(self.LATE[0], state="incomplete", text="@s/8: failed"), self.LATE[1]])
         r, load = self.go()
-        self.assertEqual((r.returncode, load), (5, [PLAN, RESTORE_W, self.ASKS, CLOSE_W, self.ASKS, STATUS] + self.AFTER), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, load), (5, [PLAN, RESTORE_W, self.ASKS, SNAPS_W, self.ASKS, self.ASKS, LET_GO, STATUS]), r.stdout + r.stderr)
         for x in ("@s/8: failed", "@s/9: not made yet"):
             self.assertIn("missing snapshot: " + x, (self.t / "work" / "RESULT").read_text())
         self.assertIn("Of 2 btrfs snapshot(s)", r.stdout)
@@ -489,7 +505,7 @@ trap finish EXIT
         (self.t / "close-fails").write_text("")
         r, _ = self.go()
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("RESULT: FAIL: bko-holt load --through close failed (exit 1)", r.stdout)
+        self.assertIn("RESULT: FAIL: bko-holt load's close stage failed (exit 1)", r.stdout)
 
     def test_dry_run_writes_nothing(self):
         self.go()
@@ -871,8 +887,8 @@ class Words(Base):
             self.assertRegex(text, r'load_through restore "\$\w+"')
             self.assertRegex(text, r'load_through close "\$\w+" \|\| die ')
             self.assertRegex(text, r'&& load_ended "\$\w+/status.txt" \|\|\n    die ')
-            # The snapshots that come after boot: listed before it, compared after load's end.
-            order = [text.index(x) for x in ("\nlate_list ", "\nload_through close ", "\n[[ $rc -eq 0 ]] && load_ended ", "\nlate_compare ")]
+            # The snapshots that come after boot: listed before it, compared before close.
+            order = [text.index(x) for x in ("\nlate_list ", " load_through snapshots ", "\nlate_compare ", "\nload_through close ")]
             self.assertEqual(order, sorted(order), path)
             self.assertRegex(text, r"\n\[\[ \$LATE_RC -(eq 0|ne 1) \]\] \|\|\s+die ")
             self.assertRegex(text, r"\[\[ \$\{#LACKING\[@\]\} -eq 0 \]\] \|\| *\n? *(die |\{ RESULT=PARTIAL .*exit 5; \})")

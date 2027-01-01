@@ -2819,8 +2819,8 @@ display block size: 1024
         let t = Tree::new("dfly-late-ee");
         let mut img = gpt_disk(crate::parttable::DRAGONFLY_LABEL64);
         img[446..510].fill(0);
-        crate::parttable::build::mbr_entry(&mut img[..512], 0, 0, 0xa5, 20480, 8192);
-        crate::parttable::build::mbr_entry(&mut img[..512], 1, 0, 0xee, 1, 39);
+        mbr_entry(&mut img[..512], 0, 0, 0xa5, 20480, 8192);
+        mbr_entry(&mut img[..512], 1, 0, 0xee, 1, 39);
         let mounts = "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\nvbd1s1@BIG\t/data\thammer2\trw\t2 2\n";
         let runner = dfly_runner(&t, FakeRunner::default())
             .with("sysctl -n kern.disks", "vbd0 vbd1\n")

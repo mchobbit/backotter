@@ -2402,7 +2402,7 @@ fn run_core(
         let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
             if s == Stage::Format {
                 // (One that stays is logged, and the next mkfs says so.)
-                let _ = unmount_leftovers(s, layout, sys, log);
+                let _ = unmount_leftovers(s, layout, opts, sys, log);
             }
             // It left nothing half done where its first command failed and
             // changed nothing, nor opened anything (else, or after an earlier
@@ -2457,12 +2457,13 @@ fn run_core(
         }
         log_line(&mut log, &format!("==== stage {}", s.name()));
         // A run killed in one of these, or in format, left its btrfs top
-        // level (format: or its keystore) mounted.  Before any mark changes:
-        // where it stays, this stage hasn't begun.  Close takes it off before
+        // level (format: or its keystore) mounted; a boot stage that failed or
+        // was killed, true over the restored os-prober.  Before any mark changes:
+        // where one stays, this stage hasn't begun.  Close takes it off before
         // its own commands, as what is under it can't be closed before that,
         // and Start again's partition stage can't wipe it (audit r2rerun-3).
         if matches!(s, Stage::Restore | Stage::Boot | Stage::Snapshots | Stage::Close) {
-            if let Err(e) = unmount_leftovers(s, layout, sys, &mut log) {
+            if let Err(e) = unmount_leftovers(s, layout, opts, sys, &mut log) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -2567,7 +2568,7 @@ fn run_core(
         let again = unfinishing
             && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
         if s == Stage::Format && again {
-            let _ = unmount_leftovers(s, layout, sys, &mut log);
+            let _ = unmount_leftovers(s, layout, opts, sys, &mut log);
         }
         if unfinishing {
             // What it makes anew isn't as the last one left it.
@@ -4362,15 +4363,19 @@ fn undo_assemble(
     None
 }
 
-/// What an earlier run that didn't end may have left mounted in `RUN_DIR`
-/// comes off before stage S goes on, the last mounted first
-/// (`commands::run_mounts`): the btrfs top levels, which the format, restore
-/// and boot stages mount and unmount, and, for format and close, format's
-/// keystore.  mkfs refuses a mounted device (audit exec-1), so does the
-/// partition stage (audit r2rerun-3), and the kernel to mount a file system
-/// twice at one place.  Only load's own mount points for this layout's
-/// filesystems, whatever is mounted there, and never lazily.  Err: why one
-/// won't come off.
+/// What an earlier run that didn't end, or whose boot stage failed, may have
+/// left mounted comes off before stage S goes on, the last mounted first.
+/// In `RUN_DIR` (`commands::run_mounts`): the btrfs top levels, which the
+/// format, restore and boot stages mount and unmount, and, for format and
+/// close, format's keystore.  mkfs refuses a mounted device (audit exec-1),
+/// so does the partition stage (audit r2rerun-3), and the kernel to mount a
+/// file system twice at one place.  In OPTS's target: the restored system's
+/// true over its os-prober (`qubes::os_prober_off`), once for each boot stage
+/// that ended while it remade grub.cfg.  Under it, boot run again would give
+/// true the access time of os-prober, and the archiver write os-prober's
+/// contents into true.  Only load's own mount points for this layout and
+/// target, whatever is mounted there, and never lazily.  Err: why one won't
+/// come off.
 ///
 /// But for format nothing comes off while a command of a killed run may
 /// still write below it (`names_a_path`): umount itself sees only open files
@@ -4379,10 +4384,12 @@ fn undo_assemble(
 fn unmount_leftovers(
     s: Stage,
     layout: &Layout,
+    opts: &Options,
     sys: &Sys,
     log: &mut Option<std::fs::File>,
 ) -> Result<(), String> {
     let mut ours = super::commands::run_mounts(layout);
+    ours.push(super::qubes::os_prober_at(&opts.target));
     if !matches!(s, Stage::Format | Stage::Close) {
         let keystore = format!("{RUN_DIR}/{}", super::commands::KEYSTORE);
         ours.retain(|at| *at != keystore);
@@ -10792,6 +10799,7 @@ mod tests {
 
     const TOP: &str = "/run/bko-holt/btrfs/b7b7b7b7-0000-4000-8000-000000000003";
     const KEYS: &str = "/run/bko-holt/keystore";
+    const PROBER: &str = "/mnt/bko-target/usr/bin/os-prober";
     const MOUNTS: &str = "/proc/self/mountinfo";
 
     impl Tops {
@@ -10836,6 +10844,7 @@ mod tests {
             let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
                 let at = c.argv.last().cloned().unwrap_or_default();
                 self.ran.borrow_mut().push(c.argv.join(" "));
+                assert!(!self.mounted().iter().any(|a| a == PROBER), "{c:?}");
                 match c.argv.first().map_or("", String::as_str) {
                     "mount" if at == TOP => {
                         let mut now = std::fs::read_to_string(&info).unwrap();
@@ -10867,9 +10876,15 @@ mod tests {
 
         /// What is mounted under `RUN_DIR`.
         fn left(&self) -> Vec<String> {
+            let mut all = self.mounted();
+            all.retain(|a| a.starts_with(RUN_DIR));
+            all
+        }
+
+        fn mounted(&self) -> Vec<String> {
             let now = std::fs::read_to_string(self.t.p(MOUNTS)).unwrap();
             let at = now.lines().filter_map(|l| l.split(' ').nth(4));
-            at.filter(|a| a.starts_with(RUN_DIR)).map(str::to_string).collect()
+            at.map(str::to_string).collect()
         }
 
         fn umounts(&self) -> Vec<String> {
@@ -10892,35 +10907,47 @@ mod tests {
     /// microos, killed in `transactional::hc_script`): run again, it takes
     /// that off before its first command, mounted twice or from another
     /// device too, and mounts its own.  Another layout's stays, and a run
-    /// with nothing left there unmounts nothing first.
+    /// with nothing left there unmounts nothing first.  So with true over
+    /// os-prober, which a boot stage leaves that failed in grub-mkconfig
+    /// (`HoltTest1`'s t7: true came out with os-prober's access time).
     #[test]
     fn a_boot_stage_run_again_takes_off_the_top_it_left_mounted() {
         let other = "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004";
+        let beside = "/mnt/bko-target/usr/bin/os-prober.old";
         let own = format!("umount {TOP}");
-        for (name, left, first) in [
-            ("none", &[][..], 0),
-            ("once", &[("/dev/vdb3", TOP)][..], 1),
-            ("twice", &[("/dev/vdc1", TOP), ("/dev/vdb3", other), ("/dev/vdb3", TOP)], 2),
+        for (name, left, off) in [
+            ("none", &[][..], &[][..]),
+            ("once", &[("/dev/vdb3", TOP)][..], &[TOP][..]),
+            ("twice", &[("/dev/vdc1", TOP), ("/dev/vdb3", other), ("/dev/vdb3", TOP)], &[TOP, TOP]),
+            ("prober", &[("/dev/vdb3", PROBER), ("/dev/vdb3", beside)], &[PROBER]),
+            ("prober-twice", &[("/dev/vdb3", PROBER), ("/dev/vdb3", TOP), ("/dev/vdb3", PROBER)], &[PROBER, TOP, PROBER]),
         ] {
             let r = Tops::new(&format!("load-exec-boot-top-{name}"), left, "");
             let (code, out, err) = r.run(Stage::Boot);
             assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
-            assert_eq!(r.umounts(), vec![own.clone(); first], "{name}");
+            let want: Vec<String> = off.iter().map(|at| format!("umount {at}")).collect();
+            assert_eq!(r.umounts(), want, "{name}");
             assert!(r.ran.borrow().contains(&own), "{name}: {:?}", r.ran);
-            let stays = left.iter().filter(|(_, at)| *at == other).count();
-            assert_eq!(r.left(), vec![other; stays], "{name}");
+            for at in [other, beside] {
+                let is_at = |a: &&String| *a == at;
+                let stays = left.iter().filter(|(_, x)| *x == at).count();
+                assert_eq!(r.mounted().iter().filter(is_at).count(), stays, "{name}: {at}");
+            }
+            assert!(!r.mounted().iter().any(|a| a == TOP || a == PROBER), "{name}");
         }
     }
 
     /// The restore stage too takes off a top level that is there as it
-    /// begins.  (This layout has no shared snapshots, for which it mounts one
-    /// itself.)
+    /// begins, and true over os-prober: the archiver would write os-prober's
+    /// contents into it.  (This layout has no shared snapshots, for which it
+    /// mounts a top level itself.)
     #[test]
     fn a_restore_stage_run_again_takes_off_the_top_it_left_mounted() {
-        let r = Tops::new("load-exec-restore-top", &[("/dev/vdb3", TOP)], "");
+        let left = [("/dev/vdb3", PROBER), ("/dev/vdb3", TOP)];
+        let r = Tops::new("load-exec-restore-top", &left, "");
         let (code, out, err) = r.run(Stage::Restore);
         assert_eq!(code, EXIT_OK, "{out}{err}");
-        assert_eq!(r.umounts(), [format!("umount {TOP}")]);
+        assert_eq!(r.umounts(), [format!("umount {TOP}"), format!("umount {PROBER}")]);
         assert!(r.left().is_empty());
     }
 
@@ -10945,10 +10972,12 @@ mod tests {
             ("top", &[("/dev/vdb3", TOP)][..], &[TOP][..]),
             ("keys", &[("/dev/vdb1", KEYS)][..], &[KEYS][..]),
             ("both", &[("/dev/vdb3", TOP), ("/dev/vdb3", other), ("/dev/vdb1", KEYS), ("/dev/vdb3", TOP)][..], &[TOP, KEYS, TOP][..]),
+            ("prober", &[("/dev/vdb3", PROBER)][..], &[PROBER][..]),
         ] {
             let r = Tops::new(&format!("load-exec-close-{name}"), left, "");
             let info = r.s.read(MOUNTS);
             let mut open: Vec<&str> = off.to_vec();
+            open.retain(|at| *at != PROBER);
             open.sort_unstable();
             open.dedup();
             assert_eq!(tops(&r), open, "{name}");

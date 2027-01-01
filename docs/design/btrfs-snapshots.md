@@ -590,9 +590,8 @@ live subvolume takes its place.
 
 `Cmd::late` marks the steps of each snapshot, and `Late::is_live` the live ones
 (`load/late.rs`).  What follows is of those that aren't live.  This is stage
-1a of docs/design/backup-all-snapshots.md, without the reserve and the watch
-over the free space: the user hasn't settled their values yet.  Their place is
-`late::Run::state`.
+1a of docs/design/backup-all-snapshots.md.  The space that stays free for the system, and
+how load watches it: live-first.md, 3.9.
 
 - The stage goes on with the next snapshot, and `close` still runs.  `boot` has run by
   then: the system is complete, whatever happens here.
@@ -636,7 +635,7 @@ over the free space: the user hasn't settled their values yet.  Their place is
   next time it makes one (its source: `SnapshotRepo.remove_invalid`,
   `restore_execute_btrfs`).
 - *A full disk ends the snapshots of that file system.*  "No space left" and a
-  full quota count.  Those not begun are skipped, and named.  Snapshots of
+  full quota count, and that only the space is left that stays free for the system.  Those not begun are skipped, and named.  Snapshots of
   another btrfs go on.
 - *It is named* as it fails and again at the end of the run, with the cause and
   the temporary name.  The names and causes are kept in `RUN_DIR/snapshots.failed` until
@@ -707,8 +706,8 @@ Limits:
   cut.  If the system was used in between, the top level gets that older time back.
 - An empty subvolume takes up the IDs before its own only if a line of fstab goes by
   it.
-- Old snapshots may leave a btrfs full, for the system that starts from it: there is no
-  reserve yet (live-first.md, slice 9).
+- While a late snapshot is written, half of the space that stays free for the system may be
+  used for a moment, and a little more by a fast archiver (live-first.md, 3.9).
 - Where an earlier run made old snapshots, a live one may find no room.  Load doesn't
   delete them; the message says which may go.
 
@@ -907,6 +906,9 @@ and the live subvolume that holds one of them are read-only, and quotas are on.
 - This found two faults, both put right.  After a cut between the deletion of two lists
   the stage failed for good.  After a stop or a cut the next run left the top level with a
   new time.
+- One was written without end (2027-01-01): the archiver was stopped, the snapshot was
+  deleted with all its room back, the later one of that btrfs was skipped, and the other
+  btrfs's were made.  The next run, where it fitted, made both (live-first.md, 3.9).
 
 ### What is still to be checked
 

@@ -291,17 +291,30 @@ fn closed_or_let_go_out_of_turn() {
 
 /// On a full disk the one that found it full is deleted, and no other is begun;
 /// what is whole stays.  The space is the reason, not the archiver's words
-/// before it.
+/// before it.  The same where only what stays free for the system is left.
 ///
 /// The live system's files are new all the same, though the archiver doesn't run for
 /// the last snapshot: what an earlier boot stage kept of the old ones is gone.
 #[test]
 fn a_full_disk_ends_the_snapshots() {
+    for is_low in [false, true] {
+        a_full_disk(is_low);
+    }
+}
+
+fn a_full_disk(is_low: bool) {
     let r = Restore::new("late-full", chain());
     let kept = format!("{RUN_DIR}/lvm-devices.parent");
     r.t.file(&kept, "");
-    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
-    r.b.write("why", "error: writing /x: No space left on device (os error 28)\nerror: gave up");
+    let mut but = "";
+    if is_low {
+        // (Four looks at the first, which is read back, and one at the second.)
+        r.b.write("free", &("9999999999\n".repeat(4) + "1000\n"));
+        but = ", but for what stays free for the system";
+    } else {
+        r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
+        r.b.write("why", "error: writing /x: No space left on device (os error 28)\nerror: gave up");
+    }
     let (code, _, err) = r.load(&["--through", "snapshots"]);
     assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
     assert_eq!(r.b.names(), ["@home", "@s"], "{err}");
@@ -310,7 +323,7 @@ fn a_full_disk_ends_the_snapshots() {
     assert!(!restored.iter().any(|x| x.ends_with("@s/3")), "{restored:?}");
     let end = err.rfind("the system is restored and complete, but 2 of 3").unwrap();
     let end = &err[end..];
-    assert!(end.contains("  @s/2: failed: no room\n") && end.contains("  @s/3: skipped, no room\n"), "{end}");
+    assert!(end.contains(&format!("  @s/2: failed: no room{but}\n")) && end.contains("  @s/3: skipped, no room\n"), "{end}");
     assert!(r.t.p(&status::restore_done_marker()).exists());
     let whose = r.s.read(&kept::marker()).unwrap_or_default();
     assert!(!r.t.p(&kept).exists() && whose.starts_with("layout "), "{whose}");

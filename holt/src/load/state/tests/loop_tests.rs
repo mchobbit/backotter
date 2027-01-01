@@ -131,6 +131,10 @@ impl Host for Disk {
         Ok(0)
     }
 
+    fn run_watched(&self, argv: &[&str], _: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+        Host::run(self, argv).map(Some)
+    }
+
     fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
         if argv[0] == "archiver" {
             return Ok((true, String::new()));

@@ -182,9 +182,8 @@ fn assert_shares(
     for step in [
         format!("# {path}: a snapshot of {base} (ID {id}, as on the source), under a temporary name until it is made exact\n"),
         format!(" btrfs-snapshot make {top} {path} {id} --late --new-id {id} --base {base}"),
-        format!(
-            " btrfs-snapshot fill {top} {path} {id} --late --from latest:{at} --clone-at {from} --clone-from {live} "
-        ),
+        format!(" btrfs-snapshot fill {top} {path} {id} --late "),
+        format!("--from latest:{at} --clone-at {from} --clone-from {live} "),
         format!(" btrfs-snapshot place {top} {path} {id} --late\n"),
         format!("btrfs property set -ts {top}/{path} ro true\n"),
     ] {

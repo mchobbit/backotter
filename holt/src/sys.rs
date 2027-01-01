@@ -2343,7 +2343,7 @@ fn kernel_sys_tz() -> Option<i32> {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
+pub(crate) fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
@@ -2384,6 +2384,12 @@ fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
     // statvfs succeeded.
     let s = unsafe { buf.assume_init() };
     usage_bytes(s.f_blocks, s.f_bfree, s.f_bavail, s.f_frsize)
+}
+
+/// (`df_usage` has it there.)
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub(crate) fn statvfs(_: &Path) -> Option<(u64, u64, u64)> {
+    None
 }
 
 /// Size, free and available bytes from statvfs's block counts, or None

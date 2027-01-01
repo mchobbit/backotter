@@ -611,6 +611,47 @@ fn an_old_snapshot_takes_no_live_ones_room() {
     assert_eq!(notes(&b, NoteCode::LiveMayNotFit).len(), 1);
 }
 
+/// The plan tells the step that fills a snapshot how much stays free.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_snapshots_step_has_what_stays_free() {
+    use crate::load::shared::mounted_tests::layout;
+    let v = layout(
+        &[(257, "@home", 0, false), (258, "@s/1", 257, true)],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let size = size(&v);
+    let keep = |used: Option<u64>, available: Option<u64>| {
+        let mut v = v.clone();
+        if let Some(used) = used {
+            let at = ["storage", "disks", "0", "partitions", "2", "content"];
+            let sb = v.at_mut(&at).unwrap();
+            set_at(sb, &["bytes_used"], Value::from(used));
+            set_at(sb, &["total_bytes"], Value::from(size));
+        }
+        let mounts = v.at_mut(&["storage", "mounts"]).unwrap();
+        for m in mounts.as_array_mut().unwrap() {
+            match available {
+                Some(n) => set_at(m, &["available_bytes"], Value::from(n)),
+                None => set_at(m, &["available_bytes"], Value::Null),
+            }
+        }
+        let b = built(&v, &REPO);
+        let all = b.stage(crate::load::Stage::Snapshots).iter();
+        let mut all = all.flat_map(|c| c.argv.windows(2));
+        let said = all.find(|w| w[0] == "--keep-free");
+        said.map(|w| w[1].parse::<u64>().unwrap())
+    };
+    let tenth = Some(size / 10);
+    assert_eq!(keep(Some(0), None), tenth);
+    assert_eq!(keep(Some(0), Some(size / 2)), tenth);
+    // Half of what was free on the source, by whichever figure is less.
+    assert_eq!(keep(Some(size - GIB), None), Some(GIB / 2));
+    assert_eq!(keep(Some(size - GIB), Some(GIB / 2)), Some(GIB / 4));
+    assert_eq!(keep(Some(size - GIB), Some(2 * GIB)), Some(GIB / 2));
+}
+
 /// What the dump took a live snapshot to be made from may be made after it here: then
 /// that one's files are its own to write, but no more than it holds.
 #[cfg(target_os = "linux")]

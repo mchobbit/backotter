@@ -328,7 +328,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let restore = b.restore();
     let boot = b.boot();
     b.lost_keyslot_notes();
-    let snapshots = b.snapshots_stage();
+    let snapshots = b.snapshots_stage(&format);
     let close = b.close();
 
     let thin_snapshots = b.thin_snapshots();

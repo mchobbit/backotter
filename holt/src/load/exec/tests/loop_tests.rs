@@ -39,6 +39,7 @@ echo "restore $*" >>"$B/log"
 for a do from=$to; to=$a; done
 case " $* " in *" restore "*:*) ;; *) exit 0 ;; esac
 find "$to" -mindepth 1 -delete || exit
+! grep -qsxF -e "$from" "$B/fat" || while head -c 1000000 /dev/zero; do sleep .02; done >"$to/one"
 ! grep -qsxF -e "$from" "$B/bad" || { echo half >"$to/one"; cat "$B/why" >&2; exit 1; }
 cp -a "$B/backup${from#*:}/." "$to"
 "#;
@@ -136,6 +137,13 @@ fn both() -> Value {
         now.retain(|x| x.get_str("type") != Some("swap"));
         now.push(its);
         v.at_mut(&["storage"]).unwrap().put(key, Value::Arr(now));
+    }
+    // (40 MiB were free on each, so 20 stay free.)
+    for part in ["1", "2"] {
+        let at = ["storage", "disks", "0", "partitions", part, "content"];
+        let c = v.at_mut(&at).unwrap();
+        c.put("total_bytes", 1u64 << 30);
+        c.put("bytes_used", (1u64 << 30) - (40 << 20));
     }
     v
 }
@@ -380,6 +388,39 @@ fn the_stage_on_two_real_btrfs() {
     m.is_finished("at the end");
     assert_eq!(m.ids(FIRST), first);
     assert_eq!(m.on(SECOND, "cat @srv/one"), "live\n");
+}
+
+/// One of the first btrfs's would fill it: the archiver is stopped while some is free for
+/// the system, the snapshot is deleted, and the next isn't begun.  The other btrfs's are
+/// made.
+#[test]
+#[ignore = "root only: loop devices, btrfs"]
+fn some_space_stays_free_on_a_real_btrfs() {
+    let m = Machine::new("stage-low");
+    m.r.b.write("fat", "1a2b3c4d:/mnt/top/@s/2\n");
+    let free = |m: &Machine| -> u64 {
+        let said = m.on(FIRST, "stat -f -c '%a %S' .");
+        let n = said.trim().split(' ').map(|n| n.parse::<u64>().unwrap());
+        n.product::<u64>() >> 20
+    };
+    let before = free(&m);
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
+    for said in [
+        "@s/2: failed: no room, but for what stays free for the system",
+        "@s/3: skipped, no room",
+    ] {
+        assert!(err.contains(said), "{err}");
+    }
+    assert!([0, 3, 4].iter().all(|i| m.is_exact(LATE[*i])));
+    let there = "256 @rootfs\n257 @home\n258 @home/s/1\n";
+    assert_eq!(m.ids(FIRST), there);
+    assert!(before - free(&m) < 3, "its room is there again");
+
+    m.r.b.write("fat", "");
+    let (code, _, err) = m.r.load(&["--through", "close"]);
+    assert_eq!(code, EXIT_OK, "{err}");
+    m.is_finished("once it fits");
 }
 
 /// The power fails before any command of the stage and of close.  After the restart

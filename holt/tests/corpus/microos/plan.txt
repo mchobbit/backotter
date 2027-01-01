@@ -389,7 +389,7 @@ bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-0000000
 # @/.snapshots/1/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/3/snapshot/etc, ID 288; 268 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 etc --late --new-id 288 --base @/.snapshots/3/snapshot/etc
 # @/.snapshots/1/snapshot: made exact from the backup's /.snapshots/1/snapshot, cloning the files that @/.snapshots/3/snapshot has, then read back, unless the archiver compares them itself
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 --late --from latest:/.snapshots/1/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 --late --keep-free 2574566963 --from latest:/.snapshots/1/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/1/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 --late
 bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/1/snapshot 258 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005/@/.snapshots/1/snapshot ro true
@@ -401,7 +401,7 @@ bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-0000000
 # @/.snapshots/2/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/1/snapshot/etc, ID 290; 270 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 etc --late --new-id 290 --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc
 # @/.snapshots/2/snapshot: made exact from the backup's /.snapshots/2/snapshot, cloning the files that @/.snapshots/3/snapshot has, then read back, unless the archiver compares them itself
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 --late --from latest:/.snapshots/2/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 --late --keep-free 2574566963 --from latest:/.snapshots/2/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/2/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 --late
 bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/2/snapshot 269 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005/@/.snapshots/2/snapshot ro true
@@ -415,7 +415,7 @@ bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-0000000
 # @/.snapshots/4/snapshot/etc/etc.syncpoint: nested in it before the restore (made empty, ID 293; 278 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 etc/etc.syncpoint --late --new-id 293
 # @/.snapshots/4/snapshot: made exact from the backup's /.snapshots/4/snapshot, cloning the files that @/.snapshots/3/snapshot has, then read back, unless the archiver compares them itself
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 --late --from latest:/.snapshots/4/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 --late --keep-free 2574566963 --from latest:/.snapshots/4/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/4/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 --late
 bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/4/snapshot 276 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005/@/.snapshots/4/snapshot ro true
@@ -427,7 +427,7 @@ bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-0000000
 # @/.snapshots/5/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/4/snapshot/etc, ID 295; 280 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 etc --late --new-id 295 --base @/.snapshots/4/snapshot/etc --base @/.snapshots/2/snapshot/etc --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc
 # @/.snapshots/5/snapshot: made exact from the backup's /.snapshots/5/snapshot, cloning the files that @/.snapshots/3/snapshot has, then read back, unless the archiver compares them itself
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 --late --from latest:/.snapshots/5/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 --late --keep-free 2574566963 --from latest:/.snapshots/5/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/5/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 --late
 bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/5/snapshot 279 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005/@/.snapshots/5/snapshot ro true
@@ -439,7 +439,7 @@ bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-0000000
 # @/.snapshots/6/snapshot/etc: nested in it before the restore (a snapshot of @/.snapshots/5/snapshot/etc, ID 297; 283 on the source)
 bko-holt btrfs-snapshot nest /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 etc --late --new-id 297 --base @/.snapshots/5/snapshot/etc --base @/.snapshots/4/snapshot/etc --base @/.snapshots/2/snapshot/etc --base @/.snapshots/1/snapshot/etc --base @/.snapshots/3/snapshot/etc
 # @/.snapshots/6/snapshot: made exact from the backup's /.snapshots/6/snapshot, cloning the files that @/.snapshots/3/snapshot has, then read back, unless the archiver compares them itself
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 --late --from latest:/.snapshots/6/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 --late --keep-free 2574566963 --from latest:/.snapshots/6/snapshot --clone-at / --clone-from @/.snapshots/3/snapshot --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
 # @/.snapshots/6/snapshot: whole, so in its place
 bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 --late
 bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005 @/.snapshots/6/snapshot 282 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000005/@/.snapshots/6/snapshot ro true

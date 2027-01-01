@@ -474,7 +474,7 @@ fn the_keys_go_after_the_last_snapshot() {
         let all = of_kind(evs, "keys_done");
         all.iter().map(|e| e.get_str("stage").unwrap().to_string()).collect::<Vec<_>>()
     };
-    for stops in [None, Some(" @s/2 259 --late --from ")] {
+    for stops in [None, Some(" @s/2 259 --late ")] {
         let mut r = Restore::new("stage-keys", chain());
         assert_eq!(r.load(&["--through", "boot"]).0, EXIT_OK);
         r.stops = stops;

@@ -21,6 +21,9 @@
 //!     goes by.  With `--fstab FILE` the system can't start without what that line
 //!     mounts, and FILE has it.
 //!
+//! With `--keep-free BYTES`, `fill` looks at the btrfs's free space while the archiver
+//! writes, and stops it where less than that is left (`Room`): `EXIT_LOW`.
+//!
 //! With `--late`, for a snapshot that is made only after boot, `make`, `nest`, `fill`,
 //! `place`, `aside` and `id` go by the list in the btrfs (load/state.rs) in place of
 //! `WHOLE` and `BEGUN`.  A subvolume in its place that isn't on the list is somebody
@@ -45,7 +48,9 @@
 //! there for fstab's line, and gives way to the snapshot.
 
 use super::RUN_DIR;
-use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, NOT_THERE, STATE, no_space};
+use super::late::{
+    DROP, EXIT_LOW, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, NOT_THERE, STATE, no_space,
+};
 use super::settle::Flush;
 use super::shared::beside;
 use super::snapid;
@@ -53,6 +58,7 @@ use super::state::{self, State};
 use super::status::boot_marker;
 use super::unflag::{Kernel, Walked, clear_tree};
 use crate::json::{Obj, Value};
+use crate::report::human;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -153,10 +159,69 @@ impl Left {
     }
 }
 
+/// How often a btrfs's free space is looked at while an archiver writes.  (A look takes
+/// 60 microseconds, and an archiver may write 1.3 GiB a second.)
+const LOOK: Duration = Duration::from_millis(100);
+
+/// The room on a btrfs, in bytes: what is free by statvfs, which has all but what is
+/// written and not on the disk yet; and how much that is, by btrfs's own counters.
+/// (docs/design/live-first.md, 3.9: what was measured.)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Room {
+    pub free: u64,
+    pub unwritten: u64,
+}
+
+impl Room {
+    pub(crate) fn of(top: &Path, fsid: &str) -> Option<Self> {
+        let (_, _, free) = crate::sys::statvfs(top)?;
+        let count = |what: &str| -> Option<u64> {
+            let file = format!("/sys/fs/btrfs/{fsid}/allocation/data/{what}");
+            fs::read_to_string(file).ok()?.trim().parse().ok()
+        };
+        // (A btrfs that keeps data and metadata together has none.)
+        let all = ["bytes_may_use", "bytes_reserved"].map(|what| count(what).unwrap_or(0));
+        let unwritten = all[0].saturating_add(all[1]);
+        Some(Self { free, unwritten })
+    }
+
+    /// Whether less than KEEP is free.  What isn't on the disk yet may take half of that:
+    /// it counts there as it is before it is compressed.
+    pub(crate) fn is_low(&self, keep: u64) -> bool {
+        self.free < keep || self.free.saturating_sub(self.unwritten) < keep / 2
+    }
+}
+
+/// Runs C: its exit status, as a shell has it; None: `IS_LOW` said so, and it was killed.
+pub(crate) fn watched(c: &mut Command, is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+    let name = c.get_program().to_string_lossy().into_owned();
+    let wrong = |e| format!("{name}: {e}");
+    let mut child = c.spawn().map_err(wrong)?;
+    loop {
+        if let Some(s) = child.try_wait().map_err(wrong)? {
+            return Ok(Some(exit_of(s)));
+        }
+        if is_low() {
+            // (It leaves nothing to clean up: its snapshot is deleted.)
+            child.kill().and_then(|()| child.wait()).map_err(wrong)?;
+            return Ok(None);
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
+fn exit_of(s: std::process::ExitStatus) -> u8 {
+    use std::os::unix::process::ExitStatusExt;
+    let code = s.code().or_else(|| s.signal().map(|n| 128 + n));
+    code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1)
+}
+
 /// The system below, or a test's (`mounted_tests::Bench`).
 pub(crate) trait Host {
     /// Runs ARGV, with this process's output: its exit status, as a shell has it.
     fn run(&self, argv: &[&str]) -> Result<u8, String>;
+    /// The same, as `watched`.
+    fn run_watched(&self, argv: &[&str], is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String>;
     /// Runs ARGV: whether it ended well, and what it printed.
     fn ask(&self, argv: &[&str]) -> Result<(bool, String), String>;
     /// Whether P is a subvolume's root.
@@ -165,6 +230,10 @@ pub(crate) trait Host {
     /// The UUIDs of the btrfs that P is on: that by which the kernel has it, and that
     /// on its disks, which is another while a second one with the same is mounted.
     fn fs_uuids(&self, p: &Path) -> io::Result<[String; 2]>;
+    /// None: it can't be told.
+    fn room(&self, top: &Path) -> Option<Room> {
+        Room::of(top, &self.fs_uuids(top).ok()?[0])
+    }
     /// What would refuse the exact restore of P goes (load/unflag.rs).
     fn clear(&self, p: &Path) -> Result<Walked, String> {
         clear_tree(p, &mut Kernel)
@@ -184,12 +253,13 @@ pub(crate) struct Real;
 
 impl Host for Real {
     fn run(&self, argv: &[&str]) -> Result<u8, String> {
-        use std::os::unix::process::ExitStatusExt;
         let mut c = Command::new(argv[0]);
         let s = c.args(&argv[1..]).status();
-        let s = s.map_err(|e| format!("{}: {e}", argv[0]))?;
-        let code = s.code().or_else(|| s.signal().map(|n| 128 + n));
-        Ok(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+        s.map(exit_of).map_err(|e| format!("{}: {e}", argv[0]))
+    }
+
+    fn run_watched(&self, argv: &[&str], is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+        watched(Command::new(argv[0]).args(&argv[1..]), is_low)
     }
 
     fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
@@ -605,6 +675,11 @@ impl Snap<'_> {
         u8::try_from(EXIT_NO_ROOM).unwrap_or(1)
     }
 
+    /// Whether the btrfs has less room than KEEP.
+    fn is_low(&self, keep: u64) -> bool {
+        self.host.room(&self.top).is_some_and(|r| r.is_low(keep))
+    }
+
     fn is_full(&self) -> bool {
         self.host.state().as_deref() == Some(NO_ROOM)
     }
@@ -756,12 +831,22 @@ impl Snap<'_> {
             }
             self.clear(&d)?;
         }
+        let low = u8::try_from(EXIT_LOW).unwrap_or(1);
         let restore = |from: Option<&str>| {
             let mut a = f.archiver.clone();
             a.extend(["restore", "--numeric-id", "--exact"]);
             a.extend(from.map(|x| ["--clone-from", x]).into_iter().flatten());
             a.extend([f.from, text_of(&d)]);
-            self.host.run(&a)
+            let Some(keep) = f.keep_free else {
+                return self.host.run(&a);
+            };
+            let code = self.host.run_watched(&a, &|| self.is_low(keep))?;
+            if code == Some(0) {
+                // (Now what it wrote is known to the byte.)
+                self.host.sync(&self.top).map_err(of(&self.top))?;
+            }
+            let code = code.filter(|c| *c != 0 || !self.is_low(keep));
+            Ok(code.unwrap_or(low))
         };
         let code = match &f.live {
             None => restore(None)?,
@@ -773,7 +858,10 @@ impl Snap<'_> {
                     // (The first gave the directories their sticky bits.)
                     self.clear(&d)?;
                     restore(None)?
-                } else if code != 0 && self.has(f, f.from) && !self.has(f, &format!("{id}:{at}")) {
+                } else if ![0, low].contains(&code)
+                    && self.has(f, f.from)
+                    && !self.has(f, &format!("{id}:{at}"))
+                {
                     self.host.say(&format!(
                         "{}: restored without cloning: the backup hasn't got {at}",
                         self.path
@@ -790,6 +878,12 @@ impl Snap<'_> {
             if d == place {
                 self.drop_old(&self.temp());
             }
+        } else if code == low {
+            self.host.warn(&format!(
+                "{}: stopped, as less than {} was left free, which the system needs",
+                self.path,
+                human(f.keep_free.unwrap_or_default())
+            ));
         } else if !self.has(f, f.from) {
             return Ok(u8::try_from(EXIT_NOT_THERE).unwrap_or(1));
         }
@@ -938,9 +1032,10 @@ impl Snap<'_> {
         Ok(0)
     }
 
-    /// Waits until the room of what was deleted is there.
+    /// Waits until the room of what was deleted is there.  (The last of it comes with the
+    /// commit after the cleaning.)
     fn cleaned(&self) {
-        for verb in ["filesystem", "subvolume"] {
+        for verb in ["filesystem", "subvolume", "filesystem"] {
             let _ = self.btrfs(&[verb, "sync", text_of(&self.top)]);
         }
     }
@@ -1135,6 +1230,8 @@ struct Fill<'a> {
     /// one's path.
     live: Option<(&'a str, &'a str)>,
     reads_back: bool,
+    /// So many bytes stay free on the btrfs.
+    keep_free: Option<u64>,
     archiver: Vec<&'a str>,
 }
 
@@ -1174,7 +1271,7 @@ fn flags<'a>(args: &'a [String]) -> Done<Vec<(&'a str, &'a str)>> {
         let value = match f {
             "--in-place" | "--read-back" | "--by-id" | "--stays" | "--ro" | "--late" => "",
             "--new-id" | "--unfinished" | "--base" | "--from" | "--clone-at" | "--clone-from"
-            | "--beside" | "--sibling" | "--later" | "--fstab" => {
+            | "--beside" | "--sibling" | "--later" | "--fstab" | "--keep-free" => {
                 rest.next().ok_or_else(|| format!("{f} needs a value"))?
             }
             _ => return Err(format!("unknown option {f}")),
@@ -1443,6 +1540,7 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             from: one("--from").ok_or("fill: no --from")?,
             live: one("--clone-at").zip(one("--clone-from")),
             reads_back: is("--read-back"),
+            keep_free: one("--keep-free").map(number).transpose()?,
             archiver: archiver.iter().map(String::as_str).collect(),
         }),
         "place" => s.put_in_place(),

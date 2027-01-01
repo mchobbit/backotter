@@ -1507,24 +1507,31 @@ impl Bench {
         if !argv.iter().any(|a| ["show", "rootid"].contains(&a.as_ref())) {
             self.disks.iter().for_each(|d| (d.before)());
         }
+        let o = self.command(argv, env).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
+        )
+    }
+
+    fn command<T: AsRef<str>>(
+        &self,
+        argv: &[T],
+        env: &[(String, String)],
+    ) -> std::process::Command {
         let path = format!(
             "{}/bin:{}",
             self.dir.display(),
             std::env::var("PATH").unwrap()
         );
-        let path_is = std::process::Command::new("sh")
-            .args(["-c", "exec \"$@\"", "sh"])
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "exec \"$@\"", "sh"])
             .args(argv.iter().map(AsRef::as_ref))
             .env("PATH", path)
             .env("B", &self.dir)
             .env("BTRFS", TOP.trim_start_matches('/'))
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .output();
-        let o = path_is.unwrap();
-        (
-            o.status.code(),
-            String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
-        )
+            .envs(env.iter().map(|(k, v)| (k, v)));
+        c
     }
 
     /// Whether the file LIST has the inode of P.
@@ -1557,6 +1564,32 @@ impl snapshots::Host for On<'_> {
         let (code, said) = self.b.output(argv, self.env);
         *self.out.borrow_mut() += &said;
         Ok(code.unwrap().try_into().unwrap())
+    }
+
+    fn run_watched(&self, argv: &[&str], is_low: &dyn Fn() -> bool) -> Result<Option<u8>, String> {
+        if let Some(d) = &self.b.disks {
+            (d.before)();
+            let said = std::fs::File::create(self.b.path("said")).unwrap();
+            let mut c = self.b.command(argv, self.env);
+            c.stdout(said.try_clone().unwrap()).stderr(said);
+            let code = snapshots::watched(&mut c, is_low);
+            *self.out.borrow_mut() += &self.b.read("said");
+            return code;
+        }
+        let code = self.run(argv)?;
+        Ok(Some(code).filter(|_| !is_low()))
+    }
+
+    /// What is free by the next line of the file `free`.
+    fn room(&self, top: &std::path::Path) -> Option<snapshots::Room> {
+        if self.b.disks.is_some() {
+            return snapshots::Room::of(top, &self.fs_uuids(top).ok()?[0]);
+        }
+        let all = self.b.read("free");
+        let (free, rest) = all.split_once('\n')?;
+        self.b.write("free", rest);
+        let (free, unwritten) = (free.parse().unwrap(), 0);
+        Some(snapshots::Room { free, unwritten })
     }
 
     fn ask(&self, argv: &[&str]) -> Result<(bool, String), String> {
@@ -1680,6 +1713,58 @@ fn undo(c: &Cmd) -> &Cmd {
 /// @home_old (ID 258), and where it is made: an empty place, as the main
 /// restore left it.
 const PART: &str = ".bko-holt-unfinished-258";
+
+/// Of a snapshot that the system starts without, the archiver is stopped where less than
+/// the plan says is left, and what it made then isn't whole.  Nor is it if that shows only
+/// once it has ended.
+#[test]
+fn some_space_stays_free_for_the_system() {
+    let (plan, b) = (repo_plan(&by_hand()), Bench::new("low"));
+    let c = &steps(&plan)[filled_at(&plan, "@home_old")];
+    // (A tenth of the partition.)
+    let keep = 27_693_056_u64 * 512 / 10;
+    let said = c.argv.windows(2).find(|w| w[0] == "--keep-free");
+    assert_eq!(said.unwrap()[1], keep.to_string());
+    b.subvolume(PART);
+    b.write("run/bko-holt/restore.help", "compared");
+    assert_eq!(b.run(step(&plan, " list-begin ")).0, Some(0));
+    let (enough, low) = (keep.to_string(), (keep - 1).to_string());
+    for (free, code) in [
+        ([&*low, &*low], 29),
+        ([&*enough, &*low], 29),
+        ([&*enough, &*enough], 0),
+    ] {
+        b.write("free", &format!("{}\n", free.join("\n")));
+        let (got, out) = b.run(c);
+        assert_eq!(got, Some(code), "{free:?}: {out}");
+        assert_eq!(b.log("restore").len(), 1, "{free:?}");
+        let is_told = out.contains("stopped, as less than 1.3 GiB was left free");
+        assert_eq!(is_told, code == 29, "{free:?}: {out}");
+        let list = b.read(&format!("{TOP}/{}", crate::load::state::NAME));
+        assert_eq!(list.contains("@home_old"), code == 0, "{free:?}: {list}");
+    }
+    // The live system needs all of its own.
+    let plan = repo_plan(&timeshift());
+    assert!(!text(steps(&plan)).contains("--keep-free"));
+}
+
+/// What is written but not on the disk yet counts, though it may use half of what stays
+/// free: compressed it is less.
+#[test]
+fn when_a_btrfs_is_low() {
+    for (free, unwritten, is_low) in [
+        (100, 0, false),
+        (99, 0, true),
+        (500, 450, false),
+        (500, 451, true),
+        (500, 501, true),
+    ] {
+        let room = snapshots::Room { free, unwritten };
+        assert_eq!(room.is_low(100), is_low, "{room:?}");
+    }
+    let (free, unwritten) = (0, 9);
+    assert!(!snapshots::Room { free, unwritten }.is_low(0));
+}
 
 /// The archiver runs a second time, cloning nothing, as a wrong file may have
 /// been cloned: not one that compares what it clones, which its help says, nor

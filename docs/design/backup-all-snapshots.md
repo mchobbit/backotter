@@ -678,10 +678,10 @@ Until then load makes the live ones first, then the others in the source's order
 (btrfs-snapshots.md), and the warning says so:
 
 > btrfs UUID: WARNING: not all 14 snapshots may fit: the file system made here can
-> hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB should stay
+> hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB stay
 > free.  That leaves 45.9 GiB, and the snapshots need 81.4 GiB to 96.0 GiB.  Load
 > restores the live system first, then the snapshots in the order in which the
-> source made them, till the disk is full.  By the estimate these will or may be
+> source made them, till there is no more room.  By the estimate these will or may be
 > missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  The restore
 > goes on without them, names them at its end and ends with exit status 7; they
 > stay in the backup.  Restore to a bigger disk to have them all
@@ -797,7 +797,7 @@ and an fsmeta comparison.
 ### Stage 1a: the small first part
 
 **As built** (btrfs-snapshots.md, "When a snapshot fails"): all but the reserve
-and the watch over the free space, whose values are still open (choice 6).
+and the watch over the free space.  Those came with stage 1b (live-first.md, 3.9).
 
 The snapshots stay in the restore stage, in today's order.  A failure is noted
 instead of ending the stage; the other live steps, boot and close follow.

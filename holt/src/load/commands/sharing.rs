@@ -316,6 +316,8 @@ pub(super) struct Snapshots<'a> {
     top: &'a str,
     plan: &'a Plan,
     is_late: bool,
+    /// So many bytes stay free, whatever becomes of them.
+    keep_free: Option<u64>,
     /// In the order they are filled: the live system's, then the others.  Of each
     /// group first the mounted ones that keep their place (`Plan::filled`), which
     /// others may be made from, then the shared ones, in the plan's order.
@@ -347,6 +349,7 @@ impl<'a> Snapshots<'a> {
             top: &of.top,
             plan,
             is_late,
+            keep_free: None,
             all,
             mark: LateMarks {
                 fs: of.uuid,
@@ -761,12 +764,15 @@ impl<'a> Builder<'a> {
     }
 
     /// The step that makes the contents of the snapshot X exact from the backup.
-    fn fill(&mut self, prefix: &[String], top: &str, x: &Making<'_>) -> Cmd {
+    fn fill(&mut self, prefix: &[String], of: &Snapshots<'_>, x: &Making<'_>) -> Cmd {
         // autorewritten
         let restore = ["restore", "--numeric-id", "--exact"];
         self.note_restore_options(&restore.map(str::to_string));
         let (id, src) = snapshot_path(&self.opts.snapshot, x.at);
-        let mut args = x.step("fill", top);
+        let mut args = x.step("fill", of.top);
+        if let Some(keep) = of.keep_free {
+            args.extend(["--keep-free".to_string(), keep.to_string()]);
+        }
         args.extend(["--from".into(), format!("{id}:{src}")]);
         let mut how = String::new();
         if let Some((at, sub)) = x.live {
@@ -824,8 +830,9 @@ impl<'a> Builder<'a> {
 
     /// The snapshots stage: each btrfs's snapshots that the system starts without, made
     /// as in `shared_snapshots`, when that can start (docs/design/live-first.md, 3.2).
-    /// It may run alone, in a later session, and none of its steps ends it.
-    pub(super) fn snapshots_stage(&mut self) -> Vec<Cmd> {
+    /// It may run alone, in a later session, and none of its steps ends it.  FORMAT: that
+    /// stage's commands.
+    pub(super) fn snapshots_stage(&mut self, format: &[Cmd]) -> Vec<Cmd> {
         let all = self.sharing_late();
         let opts = self.opts;
         let Some(repo) = opts.repo.as_ref().filter(|_| !all.is_empty()) else {
@@ -836,7 +843,12 @@ impl<'a> Builder<'a> {
         }
         let (archiver, repo_env) = self.archiver_args(repo);
         let prefix = self.restore_prefix(&archiver);
-        let all: Vec<_> = all.iter().map(|of| Snapshots::of(of, true)).collect();
+        let all: Vec<_> = { all.iter() }
+            .map(|of| Snapshots {
+                keep_free: self.keeps_free(of.fs, format),
+                ..Snapshots::of(of, true)
+            })
+            .collect();
         let mut out: Vec<Cmd> = all.iter().flat_map(Snapshots::opening).collect();
         let mut args = Making::helper("list-booted", all[0].top);
         args.extend(all[1..].iter().map(|s| s.top.to_string()));
@@ -863,6 +875,7 @@ impl<'a> Builder<'a> {
             is_late,
             all,
             mark,
+            ..
         } = snapshots;
         let mut out = Vec::new();
         for (i, x) in snapshots.its() {
@@ -870,7 +883,7 @@ impl<'a> Builder<'a> {
             if let Some(shared) = plan.get(x.path) {
                 self.shared_snapshot(top, plan, x, shared, &mut steps);
             }
-            steps.push(self.fill(prefix, top, x));
+            steps.push(self.fill(prefix, snapshots, x));
             if !x.in_place {
                 let why = format!("{}: whole, so in its place", x.path);
                 steps.push(Cmd::new(&x.step("place", top)).why(why));

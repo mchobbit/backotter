@@ -108,7 +108,7 @@ fn scaled(n: u64, (a, b): (u64, u64)) -> u64 {
     u64::try_from(x).unwrap_or(u64::MAX)
 }
 
-/// What should stay free on a file system of SIZE bytes for the live system: a
+/// What stays free on a file system of SIZE bytes for the live system: a
 /// tenth, at most 50 GiB; where the source's was no bigger (WAS: its size, and
 /// what was free on it), at most half of that, or a disk of the same size would
 /// hold less than the source's did; on a smaller one at least 1 GiB, as the boot
@@ -120,6 +120,20 @@ fn reserve(size: u64, was: Option<(u64, u64)>) -> u64 {
         Some(_) => tenth.max(1 << 30),
         None => tenth,
     }
+}
+
+/// How much a btrfs holds as the plan makes it.
+struct Holds {
+    /// For data.
+    size: u64,
+    /// How many copies of data and of metadata it keeps (`copies`).
+    data: (u64, u64),
+    meta: (u64, u64),
+    /// The source's: its size, and how much was in use, one copy of the metadata with it.
+    old: Option<u64>,
+    used: Option<u64>,
+    /// What stays free on it here (`reserve`).
+    kept: u64,
 }
 
 /// A snapshot that load makes after the main restore, and what it adds: in blocks
@@ -327,10 +341,9 @@ impl Builder<'_> {
             })
     }
 
-    /// `space` of the btrfs FS, which FORMAT makes.
-    fn btrfs_space(&mut self, fs: &Value, format: &[Cmd]) -> Option<Doubt> {
-        let uuid = fs.get_str("uuid")?.to_string();
-        // (None: made another type, or nothing is made on it.)
+    /// How much the btrfs FS holds, which FORMAT makes.  (None: made another type, or
+    /// nothing is made on it.)
+    fn btrfs_holds(&self, fs: &Value, format: &[Cmd]) -> Option<Holds> {
         let sb = self.btrfs_super(fs)?;
         let devices: Vec<&str> = fs
             .arr_at(&["devices"])
@@ -353,17 +366,11 @@ impl Builder<'_> {
             let i = mkfs.iter().position(|a| a == flag)?;
             mkfs.get(i + 1).map(String::as_str)
         };
-        let data = copies(profile("-d"), n);
-        let size = scaled(raw, (data.1, data.0));
         // (mkfs.btrfs makes none so small: its own error to give.)
         if raw < super::seeds::LEAST {
             return None;
         }
-        let compressed = self.btrfs_compresses(fs);
-        let space = Space { fs };
-        let first = self.fs_on(devices[0]);
-        let (mounts, places) = self.placed(&|f: &str| f == first);
-        let used = sb.get("bytes_used").and_then(Value::as_u64);
+        let data = copies(profile("-d"), n);
         // What the source's could hold.  (fit.rs gives the whole's size anew, but
         // not its device's.)
         let had = sb.get_u64_lenient("num_devices").unwrap_or(n);
@@ -374,6 +381,49 @@ impl Builder<'_> {
             let (a, b) = copies(first.and_then(Value::as_str), had);
             scaled(t, (b, a))
         });
+        let (size, used) = (
+            scaled(raw, (data.1, data.0)),
+            sb.get("bytes_used").and_then(Value::as_u64),
+        );
+        // (What it said itself has all copies of the metadata, and is less.)
+        let mut mounts = self.layout.arr(&["storage", "mounts"]).iter();
+        let its = mounts.find(|m| m.get_str("device").is_some_and(|d| devices.contains(&d)));
+        let said = its.and_then(|m| m.get_u64("available_bytes"));
+        let free = |(t, u): (u64, u64)| t.saturating_sub(u).min(said.unwrap_or(u64::MAX));
+        Some(Holds {
+            size,
+            data,
+            meta: copies(profile("-m"), n),
+            old,
+            used,
+            kept: reserve(size, old.zip(used).map(|was| (was.0, free(was)))),
+        })
+    }
+
+    /// What stays free on the btrfs FS, which FORMAT makes, whatever becomes of the
+    /// snapshots that the system starts without.
+    pub(crate) fn keeps_free(&self, fs: &Value, format: &[Cmd]) -> Option<u64> {
+        // DECISION(free-space-kept): where not all btrfs snapshots fit, some space stays free for
+        // the system, and a snapshot that would use it is left out. Alternative: fill the disk.
+        // User, 2026-12-25.
+        self.btrfs_holds(fs, format).map(|h| h.kept)
+    }
+
+    /// `space` of the btrfs FS, which FORMAT makes.
+    fn btrfs_space(&mut self, fs: &Value, format: &[Cmd]) -> Option<Doubt> {
+        let uuid = fs.get_str("uuid")?.to_string();
+        let Holds {
+            size,
+            data,
+            meta,
+            old,
+            used,
+            kept,
+        } = self.btrfs_holds(fs, format)?;
+        let compressed = self.btrfs_compresses(fs);
+        let space = Space { fs };
+        let first = self.fs_on(fs.arr_at(&["devices"]).first()?.as_str()?);
+        let (mounts, places) = self.placed(&|f: &str| f == first);
         let Some(live) = space.of(if compressed {
             "live_disk_bytes"
         } else {
@@ -409,11 +459,8 @@ impl Builder<'_> {
         // (The files that didn't compress there are in LIVE in full.)
         let loose = space.of("live_bytes").unwrap_or(live).max(live);
         // The metadata, in what the data's profile makes of its copies.
-        let meta = copies(profile("-m"), n);
         let metadata = space.of("metadata_bytes").unwrap_or(0);
         let metadata = scaled(metadata, (meta.0 * data.1, meta.1 * data.0));
-        let was = old.zip(used).map(|(t, u)| (t, t.saturating_sub(u)));
-        let kept = reserve(size, was);
         let how = if compressed {
             ", compressed as it was on the source or not at all"
         } else {
@@ -572,8 +619,7 @@ impl Builder<'_> {
         // (NEED has the live ones already, by their most.)
         let own = after.made.iter().filter(|s| s.is_live);
         let all_room = own.fold(room, |n, s| n.saturating_add(s.most));
-        // (Load keeps nothing free yet.)
-        let never = missing(&after.made, all_room.saturating_add(kept), |s| s.least);
+        let never = missing(&after.made, all_room, |s| s.least);
         let maybe = missing(&after.made, all_room, |s| s.most);
         let over: Vec<&Snapshot> = others
             .iter()
@@ -602,7 +648,7 @@ impl Builder<'_> {
             format!("not all {} snapshots may fit", others.len())
         };
         let text = format!(
-            "btrfs {uuid}: WARNING: {what}: the file system made here can hold {}; the live system takes about {}, and {} should stay free.  That leaves {}, and the snapshots need {}.  Load restores the live system first, then the snapshots in the order in which the source made them, till the disk is full.  By the estimate these will or may be missing: {shown}{more}{unknown}.  The restore goes on without them, names them at its end and ends with exit status 7; they stay in the backup.  Restore to a bigger disk to have them all",
+            "btrfs {uuid}: WARNING: {what}: the file system made here can hold {}; the live system takes about {}, and {} stay free.  That leaves {}, and the snapshots need {}.  Load restores the live system first, then the snapshots in the order in which the source made them, till there is no more room.  By the estimate these will or may be missing: {shown}{more}{unknown}.  The restore goes on without them, names them at its end and ends with exit status 7; they stay in the backup.  Restore to a bigger disk to have them all",
             human(size),
             range(need, need_all),
             human(kept),

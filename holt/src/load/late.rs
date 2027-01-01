@@ -93,7 +93,8 @@ impl Late {
     /// Whether the step, which ended with the exit status STATUS and said WHY, found
     /// no room for its snapshot.
     pub fn is_full(&self, why: &str, status: Option<i32>) -> bool {
-        self.kind == Kind::Makes && (status == Some(EXIT_NO_ROOM) || no_space(why).is_some())
+        let is_said = [EXIT_NO_ROOM, EXIT_LOW].map(Some).contains(&status);
+        self.kind == Kind::Makes && (is_said || no_space(why).is_some())
     }
 
     /// What the live system lacks where the step's failure ends the stage; None: the
@@ -131,6 +132,8 @@ pub const DROP: &str = "drop";
 
 /// The exit status of a step that `NO_ROOM` kept from making its snapshot.
 pub const EXIT_NO_ROOM: i32 = 28;
+/// Of one that was stopped while it made it: only what stays free for the system is left.
+pub const EXIT_LOW: i32 = 29;
 /// Of a step that found that the backup hasn't got the snapshot.
 pub const EXIT_NOT_THERE: i32 = 44;
 
@@ -293,9 +296,7 @@ impl Run {
 
     /// The value of `STATE` for the step L that makes its snapshot, where the btrfs has
     /// no room for another: what is whole already stays, and the rest ends with
-    /// `EXIT_NO_ROOM`.  (The reserve that boot needs goes in here,
-    /// docs/design/backup-all-snapshots.md, "The reserve": a btrfs below it is full
-    /// before an archiver says so.)
+    /// `EXIT_NO_ROOM`.
     pub fn state(&self, l: &Late) -> Option<&'static str> {
         let is_full = l.kind == Kind::Makes && self.full.contains(&l.fs);
         (is_full && !l.is_live).then_some(NO_ROOM)
@@ -329,7 +330,9 @@ impl Run {
             is_owed: l.undo.is_some() && !is_shut,
             skipped,
             is_absent,
-            cause: if is_full {
+            cause: if is_full && status == Some(EXIT_LOW) {
+                "no room, but for what stays free for the system".into()
+            } else if is_full {
                 "no room".into()
             } else {
                 cause(why)
@@ -786,6 +789,7 @@ mod tests {
             (Makes, full, 1, [yes, no, no], Some("no-room")),
             (Makes, quota, 1, [yes, no, no], Some("no-room")),
             (Makes, "x", 28, [yes, yes, no], Some("no-room")),
+            (Makes, "x", 29, [yes, no, no], Some("no-room")),
             (Makes, "x", 44, [no, no, yes], Some("not-there")),
             (Quota, full, 28, [no, no, no], None),
             (ReadOnly, "x", 44, [no, no, no], None),
@@ -797,7 +801,12 @@ mod tests {
             let f = &r.failed[0];
             let was = [l.is_full(why, status), f.skipped, f.is_absent];
             assert_eq!(was, is, "{case}");
-            assert_eq!(f.cause, if is[0] { "no room" } else { why }, "{case}");
+            let cause = match status {
+                Some(29) => "no room, but for what stays free for the system",
+                _ if is[0] => "no room",
+                _ => why,
+            };
+            assert_eq!(f.cause, cause, "{case}");
             let is_missing = r.turn(&of("a", Mounts)) == Turn::Skip;
             assert_eq!(is_missing, kind == Makes, "{case}");
             assert!(l.may_fail(status), "{case}");

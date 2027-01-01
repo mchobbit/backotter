@@ -14,7 +14,7 @@ No mark: I read that code myself. **[M]**: taken from one of the four map files 
 ## 1. What 1b promises
 
 1. Once boot has ended, a power cut, a full disk or a hanging archiver among the late snapshots leaves a machine that starts.
-   Not covered until slice 9: a cut or a stop at the moment when the disk is full. The machine then starts with nothing free, and may not get to a login [NV].
+   Since slice 9 also a cut or a stop while a snapshot fills the disk: some space stays free (3.9). Not tried yet: whether a machine then gets to a login (section 6, 2).
 2. The missing ones can be made later, also after a restart, without running restore or boot again.
 
 What is cut serves neither promise (section 7).
@@ -213,13 +213,33 @@ The user's decision stands: go on, keep some space free, skip what would use it,
 
 - The plan chooses the order once. If the figures say that all fit beside the reserve: today's order. Else newest first, by today's order reversed (not by Snapper's number, D 286: after a rollback its number 1 is the newest state).
 - "Fits": the sum of `adds_most_bytes`. Without figures: the source's `bytes_used` and the reserve.
-- **The reserve is watched while an archiver writes** (D 301): `Host::run` (snapshots.rs:155-162), which waits for it anyway, looks at the free space once a second and stops it below the reserve. (By btrfs's own counters in /sys, as the design has it, or `statvfs`: to be tried on a loop device.) Slice 9.
+- **The reserve is watched while an archiver writes** (D 301): `Host::run` (snapshots.rs:155-162), which waits for it anyway, looks at the free space ten times a second and stops it below the reserve. **Built in slice 9**, as the next part says.
 - One that reaches the reserve, or finds no room, is deleted, and **the next is tried**. Today all later ones are skipped (late.rs:327-334). Slice 10.
 - Every one is tried. (The design leaves out one whose `adds_bytes` are over the room already. Those are the source's figures, so that could leave out one that fits here. It costs time only.)
 - Newest first, a late one is made from the nearest one of its family already made.
 - **What can't be kept as decided.** If the figures were wrong in today's order, the newest may still be the one missing. The design's switch in mid-run would repair that; I propose not to build it. **Choice 2.**
 - The order fixes IDs, and `format` needs those, so the size must be worked out before `format` (commands.rs:338, 579). `space.rs`'s note and `missing()` follow the same rule.
 - Until slice 10 is built, the newest may be the missing ones, as today.
+
+**How the reserve is watched** (slice 9; `Room` and `watched` in load/snapshots.rs). The plan has the figure: `fill` of a late snapshot has `--keep-free BYTES`. A live one has none, as it must be made.
+- *Too little is left* if `statvfs` has less than the reserve; or if it has less than half of it once what is written but not on the disk yet is taken off (`bytes_may_use` and `bytes_reserved` of the data, in /sys/fs/btrfs/UUID/allocation).
+- Then the archiver is killed, the step ends with 29, the snapshot is deleted, and no other is begun on that btrfs (until slice 10).
+- When the archiver has ended well, load syncs and looks once more: with less than the reserve free, the snapshot doesn't count as whole.
+- Where /sys has no such counters (a btrfs that keeps data and metadata together), `statvfs` alone counts.
+
+Measured by hand on Cinqcent, 2027-01-01 (kernel 7.3.4; btrfs's of 1 to 8 GiB in files, metadata twice, in RAM and on an SSD; `dd`, small files, and rustic-bko from a local repository):
+
+| | Result |
+|---|---|
+| `statvfs` alone | wrong by all that is not on the disk yet: 1 to 2.5 GiB here. With eight fast writers it still said "4.5 GiB free" when the disk was full, so a watch by it never stopped them |
+| `statvfs` less the two counters | right to 1 MiB for data that doesn't compress. The design's sum (unallocated and free in data chunks) gives the same, with more to read |
+| the same, with zstd and data that compresses to half | 0.2 to 1.1 GiB too low, as the counters have it uncompressed. Stopped by that alone, rustic-bko left 1317 and 1453 MiB free where 1024 were to stay |
+| so what isn't written may take half of the reserve | compressed: 1074 and 1079 MiB were left of 1024, which is right. Not compressed: 458 and 470 MiB, until the snapshot is deleted |
+| how fast rustic-bko writes | up to 1.4 GiB a second. Looking once a second it was 590 MiB past the limit, ten times a second 8 to 110 MiB. A look takes about 60 microseconds |
+| the disk, copied as rustic-bko was stopped | 2 to 3 GiB free, as little of the snapshot was on it. It could be mounted, and took 300 MB of new files |
+| after `btrfs subvolume delete`, `filesystem sync` and `subvolume sync` | not all room was back in 2 of 3 tries with 60,000 files; after one more `filesystem sync` it was. Load now does that too |
+
+*The reserve's figure.* "What was free there" was the size less `bytes_used`, which counts the metadata once. In the corpus that is 0.4 to 1.9 GiB more than was free. On a disk of the same size, a nearly full source would so have lost a snapshot that fits. Now it is at most what the source's own `statvfs` said (`available_bytes` of its mount), if the dump has that.
 
 ## 4. The slices
 
@@ -303,7 +323,7 @@ Different from the plan, or added to it:
 Left: the guest tests of section 6, and the comparison.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 
-**Slice 9.** `space.rs` `reserve` for exec, `Host::run` with the watch, `Run::state`. After a stop at the reserve all later ones are still skipped, until slice 10. Tests: with a small reserve on a loop device the archiver is stopped, the snapshot deleted, exit 7; no reserve known: no watch.
+**Slice 9.** *Built:* 3.9, "How the reserve is watched". The test on a real btrfs (`some_space_stays_free_on_a_real_btrfs`) has a stand-in for the archiver. The built steps were also run by hand with the real one (Cinqcent, 2027-01-01; a btrfs of 4 GiB in RAM, a snapshot of 2.9 GiB that doesn't compress). To keep 1500 MiB free, rustic-bko was stopped with 733 MiB left, as what isn't written counts by half, and the step ended with 29. Once it was deleted, the same with 200 MiB to keep ended well with 564 MiB left. The plan was: `space.rs` `reserve` for exec, `Host::run` with the watch, `Run::state`. After a stop at the reserve all later ones are still skipped, until slice 10. Tests: with a small reserve on a loop device the archiver is stopped, the snapshot deleted, exit 7; no reserve known: no watch.
 
 **Slice 10.** `space.rs` (early figures, `missing`), `shared.rs` (reversed order, its bases), `late.rs` (the next one is tried). Tests: both orders against every subset of a small set; one big one in the middle; no figures; the note's names are the ones skipped; `a_full_disk_ends_the_snapshots` changes. `testvm/holttest1d/judge.py:2967` must accept reversed IDs [M].
 
@@ -385,7 +405,7 @@ Kept risk, as the user accepted: programs of the restored system run as root in 
 
 - Boot's checks warn, they don't fail (3.6). Quota groups already go by the ID here, not the planned one (commands/btrfs.rs:433 [M]).
 - The reserve: D 256 has no least amount; `reserve()` has 1 GiB on a smaller disk (space.rs:111-124).
-- "No room" is told by the archiver's words or exit 28 (late.rs:97-99 [M]), not by the space measured. Slice 9 adds the measuring.
+- "No room" is told by the archiver's words or exit 28 (late.rs:97-99 [M]), not by the space measured. Slice 9 added the measuring.
 - The record's one mark isn't enough: a second restore or boot must take back that the system is complete (3.3).
 - Its line numbers for the callers are old; map-callers.md section 2 has today's.
 - The live rule in the code has a point the design lacks: a writable copy that no snapshot tool made is live. The code's stands.

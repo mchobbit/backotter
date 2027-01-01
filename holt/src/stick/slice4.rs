@@ -835,13 +835,14 @@ fn or_none(names: &[String]) -> String {
     }
 }
 
-/// "da0 (`SanDisk` Ultra, 57.3 GiB)".
+/// "/dev/da0 (`SanDisk` Ultra, 57.3 GiB, serial 4C53)": as the PC's disks.
 fn disk_words(d: &RawDisk) -> String {
-    let model = d
-        .model
-        .as_deref()
-        .map(|m| format!("{}, ", m.split_whitespace().collect::<Vec<_>>().join(" ")));
-    format!("{} ({}{})", d.name, model.unwrap_or_default(), gib(d.size))
+    super::backup::named(
+        &format!("/dev/{}", d.name),
+        d.model.as_deref(),
+        Some(d.size),
+        d.serial.as_deref(),
+    )
 }
 
 fn open(sys: &Sys, d: &RawDisk) -> Result<FileSource, Refusal> {

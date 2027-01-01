@@ -733,7 +733,7 @@ fn the_first_run_adds_partition_4_and_a_second_uses_it() {
         "{says}"
     );
     assert!(
-        says.contains("da0 (QEMU QEMU HARDDISK, 16.0 GiB)"),
+        says.contains("The stick: /dev/da0 (QEMU QEMU HARDDISK, 16 GiB, serial STICK0)."),
         "{says}"
     );
     lab.nothing_written();

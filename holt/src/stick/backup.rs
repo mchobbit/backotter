@@ -1862,14 +1862,36 @@ fn strings(v: &Value, k: &str) -> Vec<String> {
     l.filter_map(|s| s.as_str().map(str::to_string)).collect()
 }
 
+fn disk_name(d: &Value) -> &str {
+    let s = |k: &str| d.get_str(k).map(str::trim).filter(|s| !s.is_empty());
+    s("dev").or(s("name")).unwrap_or("?")
+}
+
 /// A disk as the person tells it apart.
 fn disk_words(d: &Value) -> String {
-    let s = |k: &str| d.get_str(k).map(str::trim).filter(|s| !s.is_empty());
-    let mut t = vec![s("model").unwrap_or("no model name").to_string()];
-    t.extend(d.get_u64("size_bytes").map(size));
-    t.extend(s("serial").map(|s| format!("serial {s}")));
-    let name = s("dev").or(s("name")).unwrap_or("?");
-    format!("{name} ({})", t.join(", "))
+    named(
+        disk_name(d),
+        d.get_str("model"),
+        d.get_u64("size_bytes"),
+        d.get_str("serial"),
+    )
+}
+
+/// The disk DEV in words, the stick's too.
+pub(super) fn named(
+    dev: &str,
+    model: Option<&str>,
+    bytes: Option<u64>,
+    serial: Option<&str>,
+) -> String {
+    let s = |t: Option<&str>| {
+        t.map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|t| !t.is_empty())
+    };
+    let mut t = vec![s(model).unwrap_or("no model name".into())];
+    t.extend(bytes.map(size));
+    t.extend(s(serial).map(|s| format!("serial {s}")));
+    format!("{dev} ({})", t.join(", "))
 }
 
 /// A pool's device that isn't in order.

@@ -1,11 +1,12 @@
 """The BSD images' bash, nano and rsync: stick/bsd_pkgs.py (the fetch, offline here: made-up
-indexes, and a key made for the test) and stick/bsd/tools.sh (the install, on a made-up root
+indexes, a key made for the test, and a server on this machine) and stick/bsd/tools.sh (the install, on a made-up root
 with stand-ins for chroot, mount and chown).  The real packages run only on the BSDs."""
 import base64
 import bz2
 import contextlib
 import gzip
 import hashlib
+import http.server
 import importlib.machinery
 import importlib.util
 import io
@@ -15,8 +16,12 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import unittest
+import unittest.mock
+import urllib.request
 
+from test_console_launcher import BASH
 from test_img_inputs import STICK
 
 SH = shutil.which("dash") or shutil.which("sh")
@@ -61,6 +66,69 @@ def keypair(d):
                                check=True, capture_output=True).stdout[-32:]
 
 
+class Get(unittest.TestCase):
+    """get() itself, from a server on this machine."""
+
+    def setUp(self):
+        self.asked = asked = []
+        # {path: [(status, body, {header: value})]}, one for each try; the last one stays.
+        self.answers = answers = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                a = answers[self.path]
+                status, body, headers = a.pop(0) if len(a) > 1 else a[0]
+                self.send_response(status)
+                for k, v in {"Content-Length": str(len(body)), **headers}.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        for p in (unittest.mock.patch.object(B.time, "sleep"),
+                  unittest.mock.patch.dict(os.environ, {"no_proxy": "127.0.0.1"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    CUT = (200, b"only this", {"Content-Length": "1000"})
+
+    def fails(self, path, kind, tries):
+        with self.assertRaises(B.Refused) as e:
+            B.get(self.url + path)
+        self.assertIs(type(e.exception), kind)
+        self.assertEqual(self.asked, [path] * tries)
+        self.asked.clear()
+        return str(e.exception)
+
+    def test_tries_again(self):
+        """After a download that was cut short, and after a server's error."""
+        self.answers["/a"] = [self.CUT, (503, b"", {}), (200, b"whole", {})]
+        self.assertEqual(B.get(self.url + "/a"), b"whole")
+        self.assertEqual(self.asked, ["/a"] * 3)
+
+    def test_gives_up(self):
+        self.answers.update({"/cut": [self.CUT], "/503": [(503, b"", {})], "/403": [(403, b"", {})], "/404": [(404, b"", {})]})
+        self.assertIn("couldn't download " + self.url + "/cut: IncompleteRead", self.fails("/cut", B.Unreachable, 3))
+        self.fails("/503", B.Unreachable, 3)
+        self.fails("/403", B.Unreachable, 1)
+        self.fails("/404", B.Refused, 1)        # the one that says the file isn't there
+
+    def test_no_redirect_to_clear_text(self):
+        self.answers.update({"/a": [(302, b"", {"Location": self.url + "/b"})], "/b": [(200, b"clear text", {})]})
+        self.assertIn("isn't https", self.fails("/a", B.Unreachable, 1))       # and /b wasn't asked for
+        req = urllib.request.Request("https://x.example/a")
+        for to, ok in (("https://y.example/b", True), ("http://x.example/b", False), ("ftp://x.example/b", False)):
+            with self.subTest(to), contextlib.nullcontext() if ok else self.assertRaises(B.Unreachable):
+                self.assertEqual(B.HttpsOnly().redirect_request(req, None, 302, "Found", {}, to).full_url, to)
+
+
 class Fetch(unittest.TestCase):
     """fetch() with self.web for the network."""
 
@@ -77,6 +145,8 @@ class Fetch(unittest.TestCase):
             self.asked.append(url)
             if url not in self.web:
                 raise B.Refused(f"couldn't download {url}: 404")
+            if isinstance(self.web[url], Exception):
+                raise self.web[url]
             return self.web[url]
         B.get = from_web
 
@@ -252,6 +322,15 @@ class Pkgsrc(Fetch):
             _, lines = self.run_it()
             self.assertEqual({x[4].split("/")[4] for x in lines}, {"11.0_2026Q3"}, change)
 
+    def test_a_server_that_fails_gives_no_older_quarter(self):
+        for path in ("All/pkg_summary.gz", "SHA512.bz2", "All/rsync-3.5.2.tgz"):
+            for q in ("11.0_2026Q3", "11.0_2026Q4"):
+                self.quarter(q, {"bash-5.3.20": [], "rsync-3.5.2": []})
+            self.web[f"{self.U}/11.0_2026Q4/{path}"] = B.Unreachable("timed out")
+            self.asked.clear()
+            self.refused("timed out")
+            self.assertFalse([u for u in self.asked if "2026Q3" in u], path)
+
     def test_none(self):
         self.quarter("11.0_2026Q4", {"bash-5.3": []})
         self.refused("has no package rsync")
@@ -341,6 +420,60 @@ class Words(unittest.TestCase):
         for p in ("illumos", "haiku"):
             self.assertNotIn("bsd_pkgs", rd(os.path.join(STICK, p, "platform.conf")))
 
+    def test_the_tables_releases(self):
+        """The packages are for the release that platform.conf names: raise both together."""
+        rel = {p: subprocess.run(["bash", "-euc", '. "$0"; echo "$BASE_RELEASE"', os.path.join(STICK, p, "platform.conf")],
+                                 check=True, capture_output=True, text=True).stdout.strip() for p in B.TABLE}
+        major = {p: r.split(".")[0] for p, r in rel.items()}
+        self.assertIn(f"/FreeBSD:{major['freebsd']}:", B.TABLE["freebsd"]["url"])
+        # The major number alone: 11.1 rightly uses 11.0's packages.
+        self.assertEqual(B.TABLE["netbsd"]["release"].split(".")[0], major["netbsd"])
+        for url in B.TABLE["openbsd"]["urls"]:
+            self.assertIn(f"/{rel['openbsd']}/", url)
+        self.assertIn(f"/dragonfly:{'.'.join(rel['dragonfly'].split('.')[:2])}:", B.TABLE["dragonfly"]["url"])
+
+
+@unittest.skipUnless(BASH, "no bash 4.2 or later here")
+class NetbsdFetch(unittest.TestCase):
+    """stick/netbsd/platform.conf's two callers, offline: the image's fetch, and build-rustic.sh's fetch_sets."""
+
+    def run_it(self, call, pkgs):
+        """(exit status, MEDIA, the sets in the folder, stderr); PKGS: what bsd_pkgs.py's stand-in does."""
+        with tempfile.TemporaryDirectory() as d:
+            media = os.path.join(d, "media")
+            wr(os.path.join(media, "netbsd-key.gpg"), "key")
+            stubs = {"wget": 'while [ "$1" != -O ]; do shift; done; echo x >"$2"',
+                     "sha512sum": 'echo "5um  $1"',
+                     "gpgv": "for s in base etc kern-GENERIC misc modules rescue comp; do\n"
+                             'echo "SHA512 (NetBSD-$R/amd64/binary/sets/$s.tar.xz) = 5um"; done',
+                     "python3": pkgs}
+            for n, text in stubs.items():
+                wr(os.path.join(d, "stub", n), f"#!/bin/sh\n{text}\n", 0o755)
+            r = subprocess.run([BASH, "-euo", "pipefail", "-c",
+                                'die() { echo "$*" >&2; exit 1; }; . "$1"; export R=$BASE_RELEASE; '
+                                f'{call} "$2" >&2; printf "%s\\n" "${{MEDIA[@]}}"', "x",
+                                os.path.join(STICK, "netbsd", "platform.conf"), media],
+                               capture_output=True, text=True,
+                               env={"PATH": os.path.join(d, "stub") + ":" + os.environ["PATH"]})
+            sets = {n[:-len(".tar.xz")] for _, _, names in os.walk(media) for n in names if n.endswith(".tar.xz")}
+            return r.returncode, [x.split("/", 1)[1] for x in r.stdout.splitlines()], sets, r.stderr
+
+    SETS = ["base", "etc", "kern-GENERIC", "misc", "modules", "rescue"]
+    FILES = [s + ".tar.xz" for s in SETS]
+
+    def test_the_images(self):
+        rc, media, sets, err = self.run_it("fetch", 'echo tools/tools.list; echo tools/bash-5.tgz')
+        self.assertEqual((rc, media, sets), (0, self.FILES + ["tools.list", "bash-5.tgz"], set(self.SETS)), err)
+        rc, media, _, err = self.run_it("fetch", "exit 1")
+        self.assertEqual((rc, media), (1, []))
+        self.assertIn("couldn't fetch the tools' packages", err)
+
+    def test_build_rustics(self):
+        """comp too, which isn't the image's, and no packages."""
+        rc, media, sets, err = self.run_it("EXTRA_SETS=comp fetch_sets", "exit 1")
+        self.assertEqual((rc, media, sets), (0, self.FILES, {*self.SETS, "comp"}), err)
+        self.assertIn('EXTRA_SETS=comp fetch_sets "$media_dir"', rd(os.path.join(STICK, "netbsd", "build-rustic.sh")))
+
 
 class Tools(unittest.TestCase):
     """tools.sh on its own, on Linux: what it unpacks, moves and leaves."""
@@ -361,8 +494,10 @@ class Tools(unittest.TestCase):
         for c in ("chown", "mount", "umount", "mount_mfs"):
             self.stub(c, log)
         # What the chroot runs writes the hints, as ldconfig does, and answers.
+        # rc.conf is read by a real sh.
         self.stub("chroot", log + 'case "$*" in\n'
                   '*"$FAKE_FAIL"*) echo "no library"; exit 1 ;;\n'
+                  '*/etc/defaults/rc.conf*) exec /bin/sh -c "$(echo "$4" | sed "s|/etc/defaults|$1&|")" ;;\n'
                   '*ldconfig*) echo made >"$1/var/run/$FAKE_HINTS" ;;\n'
                   '*--version*) echo "x 1" ;;\n*-ic*) echo 7 ;;\nesac\n')
         self.pkgs = []
@@ -413,6 +548,20 @@ class Tools(unittest.TestCase):
         self.assertIn(f"chroot {self.root} /sbin/ldconfig /usr/local/lib\n", log)
         self.assertEqual(log.splitlines()[-1], f"umount {self.root}/dev")
         self.assertEqual(sorted(os.listdir(self.d)), ["in", "log", "root", "stub"])     # no stage left
+
+    def test_freebsd_15s_ldconfig_paths(self):
+        """They name a variable, as in its /etc/defaults/rc.conf."""
+        conf = os.path.join(self.root, "etc", "defaults", "rc.conf")
+        text = ('_localbase="%s"\n'
+                'ldconfig_paths="/usr/lib/compat ${_localbase}/lib ${_localbase}/lib/compat/pkg"\n\t\t\t# shared library search paths\n')
+        wr(conf, text % "/usr/local")
+        self.pkg("a", {"/usr/local/bin/a": "x"})
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"chroot {self.root} /sbin/ldconfig /usr/local/lib\n", rd(self.log))
+        os.unlink(os.path.join(self.root, "root/.bashrc"))
+        wr(conf, text % "/opt")
+        self.assertIn("ldconfig at boot doesn't look in /usr/local/lib (/usr/lib/compat /opt/lib", self.run_it().stderr)
 
     def test_netbsd_and_openbsd(self):
         """Names under the prefix, in xz or gzip; NetBSD's tar makes files of extended headers."""

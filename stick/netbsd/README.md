@@ -14,11 +14,12 @@ stick/boot-test.py IMG {bios,uefi} --platform netbsd
 
 ## What goes in
 
-`platform.conf`'s `fetch` downloads the sets `base etc kern-GENERIC misc modules
+`platform.conf`'s `fetch_sets` downloads the sets `base etc kern-GENERIC misc modules
 rescue` from cdn.netbsd.org into `~/backotter-work/img-media/netbsd/RELEASE/` and checks
 each against the release's hash list signed by the NetBSD Security Officer (the key
 fetched by full fingerprint, as `testvm/make-netbsd.sh` does).  `EXTRA_SETS=comp`
-fetches more, e.g. for a build VM.  Not included: comp, games, man, tests, text, X.
+fetches more: `build-rustic.sh` does that for its build VM.  The image's `fetch` calls
+it, then gets the tools' packages (below).  Not included: comp, games, man, tests, text, X.
 
 `restic-bko` and `rustic-bko` come from `~/backotter-work/bko-bin/netbsd/`,
 and `bko-holt` from `~/backotter-work/holt-bin/netbsd/` (`BKO_HOLT_BIN`, a pinned set of holt's builds).

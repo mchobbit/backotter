@@ -9,7 +9,8 @@ Usage: bsd_pkgs.py PLATFORM MEDIA_DIR      (freebsd, netbsd, openbsd or dragonfl
 It reads the system's own package index, afresh every time, so an image gets today's versions
 with their security fixes; finds what the wanted packages depend on; and downloads each into
 MEDIA_DIR/tools/, unless the file there is already the index's.  Every file is checked by the
-index's checksum.  Who vouches for the index:
+index's checksum.  A server that can't be reached, or is in trouble, ends the run: no older
+version is taken in its place.  Who vouches for the index:
   freebsd    FreeBSD's package key (its fingerprint is below)
   openbsd    OpenBSD's package key for the release (below)
   netbsd     nobody: NetBSD signs its sets, but not its packages.  HTTPS only.
@@ -28,6 +29,7 @@ import base64
 import bz2
 import gzip
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -37,7 +39,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -91,20 +92,37 @@ class Refused(Exception):
     pass
 
 
+class Unreachable(Refused):
+    """A download that failed, but not because the file isn't there: it says nothing about the
+    packages, so nothing else is tried in its place."""
+
+
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect to https alone: for NetBSD and DragonFly, HTTPS is all the protection there is."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.startswith("https://"):
+            raise Unreachable(f"{req.full_url} sends us to {newurl}, which isn't https")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def say(*words):
     print(*words, file=sys.stderr, flush=True)
 
 
 def get(url):
-    """URL's bytes."""
+    """URL's bytes.  Refused when it isn't there (404), Unreachable when it can't be had."""
+    opener = urllib.request.build_opener(HttpsOnly)
     for left in (2, 1, 0):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "bsd_pkgs"}),
-                                        timeout=120) as r:
+            with opener.open(urllib.request.Request(url, headers={"User-Agent": "bsd_pkgs"}), timeout=120) as r:
                 return r.read()
-        except (OSError, urllib.error.URLError) as e:
-            if left == 0 or getattr(e, "code", 0) in (403, 404):
-                raise Refused(f"couldn't download {url}: {e}") from None
+        except (OSError, http.client.HTTPException) as e:      # the second: one cut short, for one
+            code, why = getattr(e, "code", 0), f"couldn't download {url}: {e}"
+            if code == 404:
+                raise Refused(why) from None
+            if left == 0 or code == 403:
+                raise Unreachable(why) from None
             time.sleep(3)
 
 
@@ -300,13 +318,16 @@ def fetch_pkg(t, out):
 
 def fetch_pkgsrc(t, out):
     """From the newest quarter's set that has them all: a new quarter's fills up over some days,
-    and a package rebuilt since the set's list of checksums was made has none there."""
+    and a package rebuilt since the set's list of checksums was made has none there.  Not when the
+    server fails: an older quarter lacks the newest fixes."""
     page = get(t["url"] + "/").decode("utf-8", "replace")
     quarters = sorted(set(re.findall(r'href="(%s_\d{4}Q[1-4])/"' % re.escape(t["release"]), page)), reverse=True)
     why = []
     for q in quarters:
         try:
             return fetch_quarter(t, f"{t['url']}/{q}", out)
+        except Unreachable:
+            raise
         except Refused as e:
             why.append(str(e))
             say(f"{q}: {e}")

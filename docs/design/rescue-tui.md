@@ -3003,9 +3003,15 @@ where no other is named):
   `ENV=~/.shrc`, whose `bind` lines are its sh's and errors in bash
   (`test_another_env_file_is_left_alone`).
 - On DragonFly's screen (`cons25`) bracketed paste is off: syscons doesn't
-  know `ESC [ ? 2004 h` and would show its `2004h` before each prompt
-  (from its source, `scterm-sc.c`; not seen on a screen).  Elsewhere it is
-  bash's default, on (`test_no_bracketed_paste_on_dragonflys_screen_alone`).
+  know `ESC [ ? 2004 h` and would show its `2004h` before each prompt.
+  Elsewhere it is bash's default, on
+  (`test_no_bracketed_paste_on_dragonflys_screen_alone`).  Known fault, in
+  looks only: nano sends such a code itself, so a stray `2004l` stands before
+  the first prompt after nano there.
+- On DragonFly's serial line the shell's `TERM` is `vt100`, not getty's
+  `dialup`, a terminal that can't move the cursor: nano and less don't work
+  with that (`test_dragonflys_serial_line_gets_a_terminal_with_a_cursor`).
+  The `/bin/sh` it falls back to keeps `dialup`.
 - The BSD console's PATH has NetBSD's `/usr/pkg/sbin` and `/usr/pkg/bin`,
   last, and only there: `test_path_has_netbsds_packages_last_and_only_there`.
 
@@ -3020,8 +3026,35 @@ drivers needed no change.
 Tried 2027-01-01 in the i20261231 Linux image's own userland (bash 5.3.9,
 bwrap on cinqcent, no boot), with the new bko-rescue, console and
 start-up file: the shell, TAB, `menu` there and back, item 1 and back; the
-same with the BSD console, dash as its sh; and the fall back to sh.  Not
-yet on a booted image, nor with the BSDs' own bash.
+same with the BSD console, dash as its sh; and the fall back to sh.
+
+Tried the same day, with the i20261231 images' own files:
+
+- The BSDs, in test guests, each in a chroot of its image's root (FreeBSD
+  15.1, NetBSD 11.1, OpenBSD 8.0, DragonFly 6.4): `stick/bsd/tools.sh`, then
+  the menu's shell with its TAB completion and `menu`, nano, and rsync (also
+  over SSH).  This found two faults: `tools.sh` stopped on FreeBSD 15, and
+  nano and less didn't work with DragonFly's `TERM=dialup`.  Both are mended,
+  and the mended files passed on those two systems.
+- Linux, in a chroot on cinqcent (no guest, no boot), on the two published
+  layers: the package step and its checks.
+
+**No image with these tools has been built or booted yet.**
+
+What they add: 768 KiB to the Linux image (worked out from the new layer's
+size); and to the BSDs' roots, on the images' own file systems (UFS, FFS),
+FreeBSD 11.9 MiB, NetBSD 10.8 MiB, OpenBSD 8.3 MiB, DragonFly 14.1 MiB.
+
+Where the images differ:
+
+- Linux: less is now the pager that `systemctl` and `journalctl` open (it was
+  `more`); `q` leaves it.
+- OpenBSD and DragonFly: rsync has no `-A` (ACLs) and no `-X` (extended
+  attributes).  OpenBSD's, the package's minimal flavour, has no zstd
+  compression either.
+- NetBSD and DragonFly: nobody signs their packages.  The check is HTTPS and
+  the checksums on the same server.  FreeBSD's, OpenBSD's and Ubuntu's are
+  signed.
 
 **The menu stays.**  bko-rescue restores from a repository; the old menu's
 other items are the stick's.  What the menu offers that bko-rescue doesn't:

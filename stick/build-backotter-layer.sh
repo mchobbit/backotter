@@ -861,9 +861,8 @@ in_root dpkg --audit | grep . && die "dpkg --audit reports problems"
 for c in wpa_supplicant efibootmgr zpool zfs sshd mkfs.vfat mkfs.jfs mkfs.nilfs2 mkfs.f2fs mkfs.bcachefs; do
     in_root sh -c "command -v $c" >/dev/null || die "missing $c after install"
 done
-# For whoever sits at the console: the tools run, none is setuid (ping's package
-# makes it so when it can't give it its capability), and the bash that
-# bko-rescue's shell starts has completion.  In a session of its own: an
+# For whoever sits at the console: the tools run, none is setuid, and the bash
+# that bko-rescue's shell starts has completion.  In a session of its own: an
 # interactive bash would take this terminal.
 for c in "bash --version" "nano --version" "rsync --version" "less --version" "ping -V" "ifconfig lo"; do
     # shellcheck disable=SC2086

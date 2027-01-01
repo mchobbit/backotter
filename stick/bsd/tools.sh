@@ -158,7 +158,10 @@ tools_hints() {
     case $TOOLS_OS in
         NetBSD) return 0 ;;
         OpenBSD) all="/usr/local/lib" ;;
-        *) all=$(sed -n 's/^ldconfig_paths="\([^"]*\)".*/\1/p' "$1/etc/defaults/rc.conf") ;;
+        *)
+            # Evaluated, not read as text: FreeBSD 15 says ${_localbase}/lib.
+            # shellcheck disable=SC2016
+            all=$(chroot "$1" /bin/sh -c '. /etc/defaults/rc.conf && echo "$ldconfig_paths"') ;;
     esac
     dirs=
     for d in $all; do [ ! -d "$1$d" ] || dirs="$dirs $d"; done

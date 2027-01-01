@@ -935,6 +935,12 @@ class Bashrc(BashrcDir):
             out, err = self.bash("--rcfile", self.rc, "-ic", "bind -v | grep enable-bracketed-paste", TERM=term, ENV=None)
             self.assertEqual((out, err), (f"set enable-bracketed-paste {want}\n", ""), term)
 
+    def test_dragonflys_serial_line_gets_a_terminal_with_a_cursor(self):
+        for term, want in (("dialup", "vt100"), ("cons25", "cons25"), ("vt220", "vt220"), ("dumb", "dumb")):
+            # As a program that the shell starts sees it.
+            out, err = self.bash("--rcfile", self.rc, "-ic", "env | grep ^TERM=", TERM=term, ENV=None)
+            self.assertEqual((out, err), (f"TERM={want}\n", ""), term)
+
     def test_with_this_machines_bash_completion(self):
         if not os.path.exists("/usr/share/bash-completion/bash_completion"):
             self.skipTest("no bash-completion here")
@@ -983,7 +989,9 @@ class BsdMenuShell(BashrcDir):
         con.expect(bt.OLD_MENU, timeout=30)
         con.send("1\n")
         con.expect(bt.PROMPT, timeout=30)
-        con.send('echo BKO-$((6 * 7))-END "${BASH_VERSION:+bash}"\n')
+        # bko_bashrc, which the start-up file sets and doesn't export, tells our bash from the
+        # system's sh.  BASH_VERSION doesn't: the Mac's /bin/sh is a bash too.
+        con.send('echo BKO-$((6 * 7))-END "${bko_bashrc:+bash}"\n')
         con.expect(re.compile(rb"BKO-42-END " + (b"bash" if bashrc else b"") + rb"\r?\n"), timeout=30)
         con.expect(bt.PROMPT, timeout=30)
         if bashrc:
@@ -996,7 +1004,7 @@ class BsdMenuShell(BashrcDir):
         bt.to_sh(con, system.lower())
         con.send("export TERM=dumb; stty -echo\n")
         con.expect(bt.PROMPT, timeout=30)
-        con.send(f"echo BKO-$((6 * 7))-END \"${{BASH_VERSION:-sh}}\" {'x' * 300}\n")
+        con.send(f"echo BKO-$((6 * 7))-END \"${{bko_bashrc:-sh}}\" {'x' * 300}\n")
         con.expect(re.compile(rb"BKO-42-END sh x{300}\r?\n"), timeout=30)
         con.expect(bt.PROMPT, timeout=30)
         con.send("exit\n")

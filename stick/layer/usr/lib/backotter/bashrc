@@ -16,6 +16,10 @@ if [[ $OSTYPE == linux* && -r ~/.bashrc ]]; then
     . ~/.bashrc
 fi
 
+# DragonFly's serial line has TERM=dialup (/etc/ttys), a terminal that can't
+# move the cursor: nano and less don't work there.
+[[ ${TERM:-} != dialup ]] || TERM=vt100
+
 # DragonFly's screen (syscons, cons25) doesn't know ESC [ ? 2004 h, and would
 # show its "2004h" before every prompt.
 [[ ${TERM:-} != cons25* ]] || bind 'set enable-bracketed-paste off' 2>/dev/null

@@ -272,7 +272,7 @@ fn past_the_end(v: &mut Value) {
 }
 
 const EXPORTED: &str = "volume group debvg was exported (vgexport) when the dump was made, and LVM activates no volume of such a group: the restore would stop there with the disks wiped; import it on the source (vgimport debvg, then vgchange --activate y debvg), then dump and back up again";
-const TWICE: &str = "the source has 2 volume groups named debvg (UUID bkoLVM-0000-0000-0000-0000-0000-000012 on vda2; UUID bkoLVM-0000-0000-0000-0000-0000-000022 on vda2), and LVM won't make one while another of its name is active: the restore would stop there with the disks wiped; on the source, give the one that the system doesn't start from another name (vgrename UUID NEWNAME), then dump and back up again";
+const TWICE: &str = "the source has 2 volume groups named debvg (UUID bkoLVM-0000-0000-0000-0000-0000-000012 on vda2; UUID bkoLVM-0000-0000-0000-0000-0000-000022 on vda2), and LVM won't make one while another of its name is active: the restore would stop there with the disks wiped; on the source, rename one of them (vgrename UUID NEWNAME), not the one that the system starts from, then dump and back up again";
 const PAST_THE_END: &str = "volume group debvg: its physical volume on vda2 takes 1.9 GiB (2001731584 bytes), and vda2 has 1.9 GiB (1999634432 bytes), so LVM won't make it again: the restore would stop there with the disks wiped; on the source, make the physical volume fit (pvresize) or vda2 bigger, then dump and back up again";
 
 type Change = fn(&mut Value);

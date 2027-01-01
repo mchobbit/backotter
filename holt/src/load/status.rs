@@ -4839,7 +4839,9 @@ mod tests {
         );
         // Made, and open.
         t.file("/dev/vdb2", crate::probe::lvm::sample::pv(512, 1 << 20));
-        nodes.iter().for_each(|n| _ = t.file(n, ""));
+        for n in nodes {
+            t.file(n, "");
+        }
         assert_eq!(
             look(),
             (
@@ -4862,9 +4864,9 @@ mod tests {
             ]
         );
         // Closed again.
-        nodes
-            .iter()
-            .for_each(|n| std::fs::remove_file(s.p(n)).unwrap());
+        for n in nodes {
+            std::fs::remove_file(s.p(n)).unwrap();
+        }
         assert_eq!(
             look(),
             (

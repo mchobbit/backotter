@@ -6430,7 +6430,9 @@ mod tests {
                 if c.argv.first().is_some_and(|w| w == "vgchange")
                     && c.argv.iter().any(|w| w == "y")
                 {
-                    up.iter().for_each(|n| _ = t.file(n, ""));
+                    for n in up {
+                        t.file(n, "");
+                    }
                 }
                 Ok(Vec::new())
             };

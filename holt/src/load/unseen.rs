@@ -245,7 +245,7 @@ fn namesakes(name: &str, same: &[&Value]) -> String {
     });
     let called: Vec<String> = called.collect();
     format!(
-        "the source has {} volume groups named {name} ({}), and LVM won't make one while another of its name is active: the restore would stop there with the disks wiped; on the source, give the one that the system doesn't start from another name (vgrename UUID NEWNAME), then dump and back up again",
+        "the source has {} volume groups named {name} ({}), and LVM won't make one while another of its name is active: the restore would stop there with the disks wiped; on the source, rename one of them (vgrename UUID NEWNAME), not the one that the system starts from, then dump and back up again",
         same.len(),
         called.join("; ")
     )

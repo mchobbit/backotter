@@ -110,15 +110,19 @@ class Confirm(Base):
         self.assertEqual(self.screen(f"NEW_PART=yes NEW_REPO=yes STICK_ID="), """
 ==================== Back up this PC to the stick ====================
 This PC: love, Ubuntu 26.04
+
 Its disks, which are only read, never written:
   /dev/vda (MODEL, 1G, serial S)
   /dev/nvme0n1 (MODEL, 1G, serial S)
+
   The stick: /dev/sdb (MODEL, 1G, serial S).  The backup goes onto it.
   Partition 4 will be added to the stick for the backups (50.0 GiB).  Partitions 1 to 3 stay as they are.
   The stick gets a number of its own (stick_id), kept on its BACKOTTER partition.
+
   This is this PC's first backup on this stick.
   This PC's files take 10.0 GiB; the stick has room for 50.0 GiB.
   How long it takes depends on the stick: that is measured first, and said.
+
 Never saved, and that is no fault:
   what is in swap
 ======================================================================
@@ -126,7 +130,7 @@ Never saved, and that is no fault:
 
     def test_a_later_one_keeps_the_backups(self):
         out = self.screen()
-        self.assertIn("  Partition 4 (100.0 GiB) is this stick's.  The backups on it are kept.\n"
+        self.assertIn("  Partition 4 (100.0 GiB) is this stick's.  The backups on it are kept.\n\n"
                       "  This PC has backups on the stick.  This one is added to them.\n", out)
         self.assertNotIn("PARTIAL", out)
 
@@ -148,6 +152,7 @@ Never saved, and that is no fault:
   the volume v/a (4.0 GiB): you left it out, and a restore gives it back EMPTY
   what is in /home (2.0 GiB): you left it out
   what is in /data (/dev/sdb1, ext4): it isn't open here, and a restore gives it back EMPTY
+
 Never saved""", out)
 
     def warned(self, lines):
@@ -157,8 +162,8 @@ Never saved""", out)
     def test_warnings_about_the_restore(self):
         self.assertNotIn("keep it", self.warned([("kept", "keep it")]))
         out = self.warned([("refused", "no pools"), ("ask", "empty LV")] + [("warning", f"n{i}") for i in range(10)])
-        self.assertIn("WARNING: a restore will REFUSE this backup as it is:\n  no pools\n"
-                      "A restore will need a decision from you:\n  empty LV\n"
+        self.assertIn("WARNING: a restore will REFUSE this backup as it is:\n  no pools\n\n"
+                      "A restore will need a decision from you:\n  empty LV\n\n"
                       "Noted about the disks:\n  n0\n", out)
         self.assertIn("  n7\n  ... and 2 more, in the log\n====", out)
         # The log has them all, whatever the screen leaves out.

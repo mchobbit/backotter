@@ -866,6 +866,7 @@ restore_whys() { sed -n $'s/^refused\t/it will refuse: /p; s/^ask\t/it will need
 # listed HEAD LINE...: a part of the confirm screen; nothing without a LINE.
 listed() {
     [[ $# -gt 1 ]] || return 0
+    echo
     [[ -z $1 ]] || echo "$1"
     shift
     printf '  %s\n' "$@"

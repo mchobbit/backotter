@@ -26,6 +26,7 @@ debian13-zfs	cinqcent	r4all	PASS	2026-11-08T02:36:52Z	2026-11-08T02:34:17Z	0.2.4
 deepin25	cinqcent	t2h-20261215T0027-33f7	PASS	2026-12-15T01:02:11Z	2026-12-15T00:34:25Z	0.2.6	-	same	29	ok:29:256	0	0	0	same	ok:29	-
 devuan6	chopin	r4all	PASS	2026-11-08T02:40:03Z	2026-11-08T02:37:51Z	0.2.4	38ad968a09162abcad3ae83ce7a3aadd395425f64ecfaece9d81f2b16f6a3c88	changed	8	ok:8:88	0	0	0	same	ok:8	-
 dragonfly6	cinqcent	r4all	PASS	2026-11-08T02:55:47Z	2026-11-08T02:42:45Z	0.2.4	c49b7388dc01e18ddb975bd40b4efa7d90478cbaf33877baab1eb9ae54e71cf5	changed	7	ok:7:77	1	1	440	same	ok:7	storage.disks.0.boot_code.code_b64=440/1ec39679
+dragonfly6-uefi	czerny	dflygpt2	PASS	2027-01-01T12:29:43Z	2027-01-01T12:13:49Z	0.2.6	-	same	11	ok:11:87	1	8	27136	same	ok:11	storage.disks.0.partitions.0.esp_image.0.b64=2048/0f694f2c storage.disks.0.partitions.0.esp_image.1.b64=512/e3b2868f storage.disks.0.partitions.0.esp_image.2.b64=512/e3b2868f storage.disks.0.partitions.0.esp_image.3.b64=512/d63864fb storage.disks.0.partitions.0.esp_image.4.b64=512/f9a1bfa3 storage.disks.0.partitions.0.esp_image.5.b64=512/61cebbff storage.disks.0.partitions.0.esp_image.6.b64=16896/8017ad64 storage.disks.0.partitions.0.esp_image.7.b64=5632/ca570692
 elementary8	chopin	e4	dump	-	2026-11-15T03:04:56Z	0.2.6	-	same	18	ok:18:171	8	0	0	same	ok:18	-
 elementary8-luks	chopin	e4	dump	-	2026-11-15T03:06:38Z	0.2.6	-	same	22	ok:22:185	8	0	0	same	ok:22	-
 endeavouros	chopin	eosmj3	PASS	2026-11-09T13:50:06Z	2026-11-09T13:45:25Z	0.2.4	-	same	12	ok:12:81	0	0	0	same	ok:12	-

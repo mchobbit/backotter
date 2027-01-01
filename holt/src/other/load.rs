@@ -1396,6 +1396,21 @@ impl Builder<'_> {
             if let Some(i) = words.iter().position(|w| w == "-s") {
                 words.drain(i..(i + 2).min(words.len()));
             }
+            // (Nor does it print the inodes' density.)
+            let disks = self.layout.disks.iter().filter(|d| src.starts_with(&d.name));
+            let sector = disks.max_by_key(|d| d.name.len()).map_or(512, |d| d.sector_size);
+            let content = p.get("content").unwrap_or(&Value::Null);
+            let bytes = p.get_u64("size_bytes").unwrap_or(0);
+            let (more, note) = super::dflynewfs::density_words(&words, content, bytes, sector);
+            if !more.is_empty() {
+                why += match note {
+                    None => "; as many cylinder groups and inodes as the source's, which dumpfs -m leaves out",
+                    Some(_) => "; options for its cylinder groups and inodes, which dumpfs -m leaves out: see the plan's note",
+                };
+            }
+            let last = words.len() - 1;
+            words.splice(last..last, more);
+            self.notes.extend(note.map(|n| format!("{src}: {n}")));
         } else if self.fam == Some(Family::FreeBsd) {
             if let Some(said) =
                 newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, p))
@@ -3902,6 +3917,43 @@ mod tests {
         );
         assert!(b.problems.is_empty(), "{:?}", b.problems);
         assert!(b.notes.iter().any(|n| n == "scsi_2_0_0_1: the new FAT holds nothing of the backup (a Haiku restore puts back the boot volume only)"), "{:?}", b.notes);
+    }
+
+    /// The word on `DragonFly`'s newfs is true: the source's groups and inodes
+    /// only where no note says that they differ, or may.
+    #[test]
+    fn dragonfly_newfs_says_what_its_options_do() {
+        use crate::load::target::Mapping;
+        let src = include_str!("../../tests/corpus/dragonfly6/src.json");
+        for (count, inodes, options, said) in [
+            (6, 21632, "", ""),
+            (5, 3328, "-i 65536 ", "; as many cylinder groups and inodes as the source's, which dumpfs -m leaves out"),
+            (11, 11776, "-i 8192 -c 47 ", "; options for its cylinder groups and inodes, which dumpfs -m leaves out: see the plan's note"),
+            (3, 20608, "-i 17357 ", "; options for its cylinder groups and inodes, which dumpfs -m leaves out: see the plan's note"),
+        ] {
+            let mut v = crate::json::parse(src).unwrap();
+            let content = v
+                .at_mut(&["storage", "disks", "0", "label_partitions", "0", "content"])
+                .unwrap();
+            content.put("cylinder_groups", count);
+            content.put("inodes_per_group", inodes);
+            let l = Layout::from_json(v).unwrap();
+            let mapping = Mapping {
+                pairs: vec![("vbd0".into(), "vbd1".into())],
+                ..Mapping::default()
+            };
+            let b = crate::load::commands::build(&l, &opts(), &mapping);
+            let mut all = b.stages.iter().flat_map(|(_, c)| c);
+            let newfs = all.find(|c| c.argv.first().is_some_and(|w| w == "newfs")).unwrap();
+            let line = newfs.argv.join(" ");
+            assert!(line.ends_with(&format!(" -o time {options}/dev/vbd1s1a")), "{line}");
+            assert_eq!(
+                newfs.why.as_deref(),
+                Some(format!("vbd0s1a: UFS as the source's (dumpfs -m){said}").as_str())
+            );
+            let noted = b.notes.iter().any(|n| n.starts_with("vbd0s1a: this "));
+            assert_eq!(noted, said.contains("note"), "{:?}", b.notes);
+        }
     }
 
     #[test]

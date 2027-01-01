@@ -403,6 +403,13 @@ mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
 (installboot, makebootable), and restores with rustic-bko built for that
 system.
 
+DragonFly's `dumpfs -m` prints neither the bytes per inode (`-i`) nor the
+cylinders per group (`-c`) of a UFS.  Where newfs's defaults would give other
+cylinder groups than the source's, `load` works those options out from the
+groups and inodes in the dump (`src/other/dflynewfs.rs`), and `plan` has a
+note where they can't be the same: the new UFS then gets at least as many
+inodes, if newfs can make so many.
+
 On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
 firmware, as it does on Linux.  A PC without an entry for the restored EFI
 partition starts its `EFI/BOOT/BOOTX64.EFI`, which their installers write; if

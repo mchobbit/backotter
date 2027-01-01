@@ -757,15 +757,8 @@ fn a_dataset_under_a_later_mount_is_refused_off_linux_too() {
 
 /// What a rescue system of `FreeBSD` on T says of the pools of V.
 fn off_linux(v: &Value, t: &Tree, args: &[String]) -> Vec<Problem> {
-    let args: Vec<String> = [&["l.json".to_string()][..], args].concat();
-    let Ok(Parsed::Run(o)) = parse_args(&args) else {
-        unreachable!()
-    };
-    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    let l = Layout::from_json(v.clone()).unwrap();
-    let mut p = crate::load::target::prepare(&l, &o, &sys);
     // (The scan's word, as a kernel's that reads the metadata gives it.)
-    for d in &mut p.system.disks {
+    off_linux_as(v, t, args, |d| {
         let name = d.b.name.clone();
         let sector = |n: &str| {
             let b = std::fs::read(t.p(&format!("/dev/{n}"))).unwrap_or_default();
@@ -774,13 +767,32 @@ fn off_linux(v: &Value, t: &Tree, args: &[String]) -> Vec<Problem> {
         let parts = ["1", "2"].map(|n| format!("{name}{n}")).into_iter();
         let geli = parts.filter(|p| sector(p));
         d.signatures = geli.map(|p| format!("{p}: geli")).collect();
-    }
+    })
+}
+
+/// `off_linux` where the scan's word of each disk is as SCANNED leaves it.
+fn off_linux_as(
+    v: &Value,
+    t: &Tree,
+    args: &[String],
+    scanned: impl Fn(&mut crate::load::target::TargetDisk),
+) -> Vec<Problem> {
+    let args: Vec<String> = [&["l.json".to_string()][..], args].concat();
+    let Ok(Parsed::Run(opts)) = parse_args(&args) else {
+        unreachable!()
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut p = crate::load::target::prepare(&l, &opts, &sys);
+    p.system.disks.iter_mut().for_each(scanned);
     let family = Some(crate::other::Family::FreeBsd);
-    zfslost::problems(family, &p.layout, &o, &sys, &p.system, &p.mapping)
+    zfslost::problems(family, &p.layout, &opts, &sys, &p.system, &p.mapping)
 }
 
 /// A pool's data is on its data devices: a cache, a spare or a log that is still there,
-/// beside a new data disk, holds none of it.
+/// beside a new data disk, holds none of it.  Off Linux too, where the scan's word counts
+/// (it was taken for the only copy there, 2026-12-29); but the old data disk where the
+/// log's was is asked about, if it shows: by its serial number, or by what is on it.
 #[test]
 fn a_kept_cache_or_log_of_a_pool_is_not_its_data() {
     const THREE: [(&str, &str); 3] = [("sda", "vdc"), ("sdk", "vdd"), ("sdl", "vde")];
@@ -810,8 +822,41 @@ fn a_kept_cache_or_log_of_a_pool_is_not_its_data() {
         assert_eq!(p.len(), 1, "{class}: {p:?}");
         let names = p[0].field("names").map(Value::compact);
         assert_eq!(names.as_deref(), Some(r#"["sdk1"]"#), "{class}");
-        let p = only_copies(&v, &itself(&on(&zeroes), &THREE), &args, &[]);
+        let kept = itself(&on(&zeroes), &THREE);
+        let p = only_copies(&v, &kept, &args, &[]);
         assert!(p.is_empty(), "{class}: {p:?}");
+        assert_eq!(
+            off_linux_as(&v, &itself(&t, &THREE), &args, |_| ()).len(),
+            1,
+            "{class}"
+        );
+        let p = off_linux_as(&v, &kept, &args, |_| ());
+        assert!(p.is_empty(), "{class}: {p:?}");
+        if class == "logs" {
+            let of_another_size = off_linux_as(&v, &kept, &args, |disk| {
+                let parts = disk.parts.iter_mut().filter(|part| part.name == "vde1");
+                parts.for_each(|part| part.size_bytes += 512);
+            });
+            assert_eq!(of_another_size.len(), 1);
+            let beside_the_log = off_linux_as(&v, &kept, &args, |disk| {
+                if disk.b.name == "vde" {
+                    disk.signatures.push("vde2: zfs_member UUID=777".into());
+                }
+            });
+            assert_eq!(beside_the_log.len(), 1);
+            let disks = v
+                .at_mut(&["storage", "disks"])
+                .and_then(Value::as_array_mut);
+            for disk in disks.unwrap() {
+                let name = disk.get_str("name").unwrap().to_string();
+                disk.put("serial", format!("OF-{name}"));
+            }
+            for (serial, asked) in [("OF-sdl", 0), ("OF-sdk", 1)] {
+                kept.file("/sys/block/vde/serial", format!("{serial}\n"));
+                let p = off_linux_as(&v, &kept, &args, |_| ());
+                assert_eq!(p.len(), asked, "{serial}: {p:?}");
+            }
+        }
     }
 }
 

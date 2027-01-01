@@ -296,7 +296,9 @@ Chopin; the qcow2 copied to Cinqcent has the same SHA-256.
   its own. By default it is outside the boot-drive restore. dump records it
   as today. load, given `--pools boot-pool`, plans only the boot pool's
   disks, says the data pool's disks are left untouched, and refuses a target
-  that would overwrite them. *Check* what selection flag load has today
+  that would overwrite them. It also refuses where a disk that stays holds
+  an XFS whose external log is on a data pool's disk. *Check* what selection
+  flag load has today
   (`--disks`, `--only`). If none, this piece is +0.3 d. On the restored
   system, the middleware imports the data pool from its DB entry by GUID, as
   after a reinstall plus a config restore.

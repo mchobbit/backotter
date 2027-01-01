@@ -8,7 +8,7 @@ use super::{
 use crate::json::Value;
 use crate::load::commands::Built;
 use crate::load::commands::mount::{mount_options, view_options};
-use crate::load::layout::sample;
+use crate::load::layout::{Layout, sample};
 use crate::load::{RUN_DIR, Stage, reformat};
 
 /// B's mount stage.
@@ -771,6 +771,47 @@ fn an_xfs_whose_log_is_nowhere_is_refused() {
         );
         assert_one_is!(b.problems, refused);
         assert_lacks!(mounts(&b), "/dev/vda2");
+    }
+}
+
+/// Where `--pools` leaves out the disk that holds the log, the plan is refused,
+/// even if fstab doesn't name the log, where nothing else would say that load
+/// makes it inside.  A text on the fstab line says where the log is.
+#[test]
+fn an_xfs_whose_log_is_on_a_left_out_pools_disk_is_refused() {
+    for (options, of_the_line) in [("defaults,logdev=/dev/vdc2", 1), ("defaults", 0)] {
+        let mut v = boot_on_xfs(false, Some("\"vdc2\""), options);
+        let logs = at_mut(&mut v, "storage.xfs_external_logs.0");
+        logs.put("filesystem_device", "vda1");
+        let part = |n: u32, content: &str| {
+            let start = 2048 * n;
+            format!(
+                r#"{{"name": "vdc{n}", "number": {n}, "start_lba": {start}, "sectors": 2048, "type": "0x83", "bootable": false, "content": {content}}}"#
+            )
+        };
+        let vdc = format!(
+            r#"{{"name": "vdc", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512, "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "2f2e3d4c"}}, "partitions": [{}, {}], "content": null}}"#,
+            part(1, r#"{"type": "zfs_member", "pool_name": "tank"}"#),
+            part(2, r#"{"type": "xfs_external_log", "usage": "other"}"#)
+        );
+        let disks = at_mut(&mut v, "storage.disks").as_array_mut().unwrap();
+        disks.push(json(&vdc));
+        let pools = r#"[{"name": "rpool", "pool_guid": "1"}, {"name": "tank", "pool_guid": "2"}]"#;
+        set(&mut v, "storage.zfs.pools_from_labels", json(pools));
+
+        let only = Layout::from_json(v)
+            .unwrap()
+            .only_pools(&["rpool".to_string()]);
+        assert_one_is!(
+            only.problems,
+            "--pools: XFS filesystem vda1 (its log is on vdc2) spans kept and left-out disks; bko-holt load can't do half of it"
+        );
+        let b = built_from(&only.layout.v, &[]);
+        let said: Vec<_> = b.problems.iter().filter(|p| p.contains("XFS")).collect();
+        assert_eq!(said.len(), of_the_line, "{said:?}");
+        let names_it = |p: &&String| p.contains("its log on another device (vdc2), which");
+        assert!(said.iter().all(names_it), "{said:?}");
+        assert_lacks!(text(b.stage(Stage::Format)), "logdev=");
     }
 }
 

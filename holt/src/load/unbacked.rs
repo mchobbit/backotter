@@ -1277,6 +1277,21 @@ fn had(layout: &Layout, o: &Disk, c: &Value) -> bool {
     names.any(|n| super::reformat::dumped_content(layout, n).is_some_and(|x| id(x) == id(c)))
 }
 
+/// Whether AT, a device of target T, may be the one of source disk O itself that `had`
+/// C: T isn't known to be another disk, and AT is where O's was, and of its size.
+fn had_there(layout: &Layout, o: &Disk, c: &Value, t: &TargetDisk, at: &str) -> bool {
+    let id = |x: &Value| (s(x, "type"), s(x, "uuid"));
+    let has = |n: &str| super::reformat::dumped_content(layout, n).is_some_and(|x| id(x) == id(c));
+    let whole = at == t.b.name && t.b.size_bytes == o.size_bytes && has(&o.name);
+    let mut parts = o.parts.iter().filter(|p| has(&p.name));
+    let part = parts.any(|p| {
+        let size = p.sectors.saturating_mul(o.sector_size);
+        let there = same_start((o, &p.name), t);
+        there.is_some_and(|b| b.name == at && b.size_bytes == size)
+    });
+    (whole || part) && !super::target::other_disk(o, &t.b)
+}
+
 /// The targets of MAPPING this run wipes, each with its source disk: not
 /// those this session's partition stage wrote.
 pub(super) fn wiped<'a>(
@@ -2006,14 +2021,21 @@ pub(super) fn pool_now<'a>(
         let found = held.len();
         let held = held.into_iter();
         all.extend(held.filter_map(|(t, n, is)| Some((t, Ok((format!("/dev/{n}"), is?))))));
+        // (As `scanned_on`, but for a disk's own device alone, where it was: disks may have
+        // changed places, and of a log or a cache nobody asks on its own account.)
         let mut there = wiped.iter().filter(|_| fam.is_some() && found == 0);
+        let there = there.find_map(|(o, t)| {
+            let mut at = all_scanned(t, &ty, &uuid);
+            let at = at.find(|at| o.name == d.name || !had_there(layout, o, shows, t, at))?;
+            Some((*t, at.to_string()))
+        });
         // (illumos' zpool can't give a pool a GUID: it is the source's.)
         let is = if fam == Some(Family::Illumos) {
             FOUND
         } else {
             UNSURE
         };
-        match there.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?))) {
+        match there {
             Some((t, at)) => all.push((t, Ok((at, is)))),
             None => all.extend(unread.map(|(t, why)| (t, Err(why)))),
         }
@@ -2985,11 +3007,16 @@ pub(crate) fn stale_pool_problems(
 /// isn't one in /dev, nor NetBSD's name of a whole disk, and only the scan
 /// has read it.
 fn scanned(t: &TargetDisk, ty: &str, uuid: &str) -> Option<String> {
-    t.signatures.iter().find_map(|x| {
+    all_scanned(t, ty, uuid).next().map(str::to_string)
+}
+
+/// The same, every such device of T.
+fn all_scanned<'t>(t: &'t TargetDisk, ty: &str, uuid: &str) -> impl Iterator<Item = &'t str> {
+    t.signatures.iter().filter_map(move |x| {
         let (name, rest) = x.split_once(": ")?;
         let id = rest.strip_prefix(ty)?.strip_prefix(" UUID=")?;
         let id = id.split(' ').next()?;
-        id.eq_ignore_ascii_case(uuid).then(|| name.to_string())
+        id.eq_ignore_ascii_case(uuid).then_some(name)
     })
 }
 

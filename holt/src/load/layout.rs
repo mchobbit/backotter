@@ -1577,6 +1577,9 @@ impl Layout {
     /// volume groups, device-mapper devices and btrfs filesystems on them;
     /// one that is on a kept disk too is a problem of FLAG's
     /// (`tied_disks` goes by the same four, and by `drop_pools`' pools).
+    /// So is a kept XFS with its external log on one of them: load would make
+    /// the log inside without a word, and what names the log on the restored
+    /// system (its fstab, a mount unit) would fail.
     fn drop_disks(
         &self,
         v: &mut Value,
@@ -1665,7 +1668,21 @@ impl Layout {
             });
         }
         if let Some(Value::Arr(a)) = v.at_mut(&["storage", "xfs_external_logs"]) {
-            a.retain(|l| !s(l, "log_device").is_some_and(|ld| self.on_disks(&ld, out_disks, 0)));
+            a.retain(|l| {
+                let (fs, log) = (s(l, "filesystem_device"), s(l, "log_device"));
+                let on = |dev: &Option<String>, disks: &[String]| {
+                    dev.as_ref().is_some_and(|d| self.on_disks(d, disks, 0))
+                };
+                let log_out = on(&log, out_disks);
+                // (Not the other way round: a left-out XFS's log may stay unused.)
+                if log_out && on(&fs, &kept_disks) {
+                    let (fs, log) = (fs.unwrap_or_default(), log.unwrap_or_default());
+                    problems.push(format!("{flag}: XFS filesystem {fs} (its log is on {log}) spans kept and left-out disks; bko-holt load can't do half of it"));
+                    // (It stays, for what the plan says of the fstab line: where the log is.)
+                    return true;
+                }
+                !log_out && !on(&fs, out_disks)
+            });
         }
         if let Some(Value::Arr(a)) = v.at_mut(&["storage", "disks"]) {
             a.retain(|d| !s(d, "name").is_some_and(|n| out_disks.contains(&n)));
@@ -2639,8 +2656,9 @@ mod tests {
     /// `--pools`): the md arrays, volume groups (and their LVs),
     /// device-mapper devices (on them through md too), btrfs filesystems
     /// and XFS external logs on them; one on a kept disk as well is a
-    /// problem (the plan is refused), and goes too.  What is on the kept
-    /// disks alone stays.
+    /// problem (the plan is refused), and goes too.  So is a kept XFS's log
+    /// on them, whose record stays, but not a kept log of an XFS on them.
+    /// What is on the kept disks alone stays.
     #[test]
     fn what_goes_with_the_disks_left_out() {
         let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
@@ -2683,7 +2701,10 @@ mod tests {
             ),
             storage(
                 "xfs_external_logs",
-                r#"[{"log_device": "vdb6"}, {"log_device": "vda4"}]"#,
+                r#"[{"filesystem_device": "vda4", "log_device": "vdb6"},
+                    {"filesystem_device": "vdb5", "log_device": "vda4"},
+                    {"filesystem_device": "vdb5", "log_device": "vdb6"},
+                    {"filesystem_device": "vda3", "log_device": "vda4"}]"#,
             ),
         ] {
             v.at_mut(&["storage"]).unwrap().put(&k, x);
@@ -2718,8 +2739,8 @@ mod tests {
             ["b7b7b7b7-0000-4000-8000-000000000003"]
         );
         assert_eq!(
-            names(&["storage", "xfs_external_logs"], "log_device"),
-            ["vda4"]
+            names(&["storage", "xfs_external_logs"], "filesystem_device"),
+            ["vda4", "vda3"]
         );
         let spans = |what: &str| {
             format!(
@@ -2731,7 +2752,8 @@ mod tests {
             [
                 spans("md array md0"),
                 spans("device-mapper device crypt3"),
-                spans("btrfs filesystem b-split")
+                spans("btrfs filesystem b-split"),
+                spans("XFS filesystem vda4 (its log is on vdb6)")
             ]
         );
     }

@@ -413,6 +413,7 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_dataset_that_is_empty_or_a_clone_or_the_systems_is_not_refused
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_dataset_under_a_later_mount_is_refused_off_linux_too
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_hidden_dataset_is_refused_as_any_filesystem_is
+- lib-bko_holt scenarios::not_in_backup::zfs_sets::a_kept_cache_or_log_of_a_pool_is_not_its_data
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_pool_in_geli_is_looked_for_on_its_partition
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_pool_in_luks_or_on_lvm_goes_by_what_is_under_it
 - lib-bko_holt scenarios::not_in_backup::zfs_sets::a_pool_is_known_by_its_device_or_may_be_a_restores
@@ -799,12 +800,6 @@ Scripts of another system's restore, with illumos's tools: its sed ends the last
 
 - lib-bko_holt load::transactional::tests::health_check_rewrite_runs
 - lib-bko_holt other::geli::tests::boot_pool_layouts_boot_backup_is_written_again_after_setkey
-
-## pool-log: freebsd netbsd openbsd dragonfly illumos (suspected defect)
-
-The test's disks aren't seen (`disks`), and behind that is a fault of load's off Linux. Where a pool's data disk is new and blank, and only its log device is still there, load refuses the restore in place: it takes the log for the pool's only copy. `load::unbacked`'s search passes over a disk that had such a device itself (`twin`), but where it finds nothing, off Linux, the scan's word (`scanned`) is taken for every target. It should leave those disks out there too, as `scanned_on` does. Nothing is lost by it, and --accept-empty goes on.
-
-- lib-bko_holt scenarios::not_in_backup::zfs_sets::a_kept_cache_or_log_of_a_pool_is_not_its_data
 
 ## read-directory: netbsd (suspected defect)
 

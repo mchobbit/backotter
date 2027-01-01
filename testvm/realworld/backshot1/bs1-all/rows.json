@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "updated": "2026-12-27",
+ "updated": "2026-12-31",
  "about": "BackShot1All's queue (docs/design/bs1-all.md, 'rows.json'). Order within a lane is run order. Rows with 'waiting' are skipped.",
  "lanes": {
   "x13": {
@@ -1287,7 +1287,8 @@
     "R",
     "B"
    ],
-   "first_boot_typed": true
+   "first_boot_typed": true,
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-centos",
@@ -1332,7 +1333,8 @@
     "R",
     "B"
    ],
-   "first_boot_typed": true
+   "first_boot_typed": true,
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-ultramarine",
@@ -1374,7 +1376,8 @@
     "R",
     "B"
    ],
-   "first_boot_typed": true
+   "first_boot_typed": true,
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-nobara",
@@ -1416,7 +1419,8 @@
     "R",
     "B"
    ],
-   "first_boot_typed": true
+   "first_boot_typed": true,
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-peppermint",
@@ -1457,7 +1461,8 @@
     "R"
    ],
    "first_boot_typed": true,
-   "prompts": 1
+   "prompts": 1,
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-sparky",
@@ -1498,7 +1503,8 @@
     "R"
    ],
    "first_boot_typed": true,
-   "prompts": 1
+   "prompts": 1,
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "lib-linuxlite-g3",
@@ -1521,7 +1527,8 @@
     "B"
    ],
    "prompts": 3,
-   "import": "none"
+   "import": "none",
+   "waiting": "needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows; its backup came from g3's disk, so there it may need a fresh install first"
   },
   {
    "id": "lib-tuxedo-g3",
@@ -1959,7 +1966,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "os/mocaccino is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
+   "waiting": "os/mocaccino is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.); also needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-antix",
@@ -2102,7 +2109,7 @@
     "B"
    ],
    "first_boot_typed": false,
-   "waiting": "os/openmandriva is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
+   "waiting": "os/openmandriva is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.); also needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-openmamba",
@@ -2131,7 +2138,7 @@
    ],
    "prompts": 2,
    "first_boot_typed": false,
-   "waiting": "os/openmamba is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.)"
+   "waiting": "os/openmamba is merged early (2026-12-25), before its gate (docs/os-branches.md): its run on a testbed waits for the user's go; the row isn't filled in yet (script args, inputs, ok marker, est.); also needs a passphrase typed, and g3 is for hands-free rows only (user, 2026-12-31: its screen can't be relied on): waits for the laptop that replaces g3 for typed rows"
   },
   {
    "id": "bs-parrot",

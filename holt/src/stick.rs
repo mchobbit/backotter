@@ -3327,7 +3327,10 @@ fn part_dev(
             "/dev/{}",
             crate::other::freebsd::part_name(&d.name, n, t)
         )),
-        Family::DragonFly => Some(format!("/dev/{}s{n}", d.name)),
+        Family::DragonFly => Some(format!(
+            "/dev/{}",
+            crate::other::dfly::slice_name(&d.name, n, crate::other::dfly::is_gpt(t))
+        )),
         Family::Haiku => crate::other::haiku::part_path(d, n, t),
         Family::Illumos => Some(format!(
             "/dev/dsk/{}",
@@ -6783,6 +6786,10 @@ mod tests {
         assert_eq!(
             pd(&quiet, Family::DragonFly, "da8", 2, &mbr_t).as_deref(),
             Some("/dev/da8s2")
+        );
+        assert_eq!(
+            pd(&quiet, Family::DragonFly, "da8", 1, &gpt_t).as_deref(),
+            Some("/dev/da8s0")
         );
         assert_eq!(
             pd(&quiet, Family::Haiku, "usb_0_0", 1, &mbr_t).as_deref(),

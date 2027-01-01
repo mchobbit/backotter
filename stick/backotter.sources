@@ -1,0 +1,6 @@
+# BackOtter's updates. Removing the package backotter also removes this file. To stop the updates: Enabled: no
+Types: deb
+URIs: https://kotter.dev/deb/
+Suites: stable
+Components: main
+Signed-By: /usr/share/backotter/backotter-packages.asc

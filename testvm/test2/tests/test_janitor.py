@@ -292,6 +292,16 @@ class Janitor(unittest.TestCase):
         self.assertTrue(os.path.isdir(fresh))
         self.assertTrue(os.path.isdir(warm))
 
+    def test_shipped_rules_keep_the_releases(self):
+        """The shipped table: release.sh's state and worktree stay, however old; another *-wt goes."""
+        home = self.env["BKO_JANITOR_HOME"]
+        for n in ("releases", "release-wt", "other-wt"):
+            mk(f"{home}/backotter-work/{n}")
+            age(f"{home}/backotter-work/{n}", time.time() - 90 * 86400)
+        p = self.plan(env=dict(self.env, BKO_JANITOR_RULES=RULES))
+        self.assertEqual({os.path.basename(u): (v["action"], v["keep"] is None) for u, v in p.items() if u.startswith(home)},
+                         {"releases": ("keep", False), "release-wt": ("keep", False), "other-wt": ("archive-then-delete", True)})
+
     # ---- actions
 
     def test_delete_cache(self):

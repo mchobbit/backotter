@@ -57,6 +57,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "gzip",
     "head",
     "installboot",
+    "kldload",
     "ln",
     "ls",
     "lvchange",

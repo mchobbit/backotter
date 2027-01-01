@@ -63,6 +63,13 @@ else
     left "$cron"
 fi
 
+# What backotter-get wrote so that the system's updates bring BackOtter's: without the key, which
+# goes with this package, it would only make them complain.  Known by the key's path: zypper
+# writes the file anew without its comment, and the path with one slash after "file:".
+for file in /etc/apt/sources.list.d/backotter.sources /etc/zypp/repos.d/backotter.repo /etc/yum.repos.d/backotter.repo; do
+    ! grep -qsF /usr/share/backotter/backotter-packages.asc "$file" || rm -f "$file"
+done
+
 [ -z "$stopped" ] || echo "BackOtter: this package's daily backups are stopped."
 # DECISION(removal-keeps-logs): logs and cache stay, as the settings and the password do, and
 # no purge step exists. Alternative: a purge deletes the logs and the cache. Default, not asked.

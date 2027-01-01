@@ -38,12 +38,14 @@ usage() {
 From the site: curl -fsSL https://kotter.dev/sh | sh -s -- install
 
   install   installs BackOtter, or upgrades it
-  image     downloads the rescue image, which starts a computer from a USB stick
+  image     downloads the rescue image, which starts a computer from a USB stick,
+            and offers to write the stick
   try       shows how BackOtter sees this computer, without installing it
   remove    removes BackOtter; your backups, settings and password stay
 
-  --yes         go on without asking. It never starts setup, never changes between
-                package and tarball, and gets no image after an install
+  --yes         go on without asking. It never starts setup, never writes a stick,
+                never changes between package and tarball, and gets no image after
+                an install
   --package     install the .deb or .rpm         --tarball   install the plain programs
   --version V   this version (X.Y.Z), also an older one
   --to FOLDER   put the image there, as a plain file
@@ -63,6 +65,7 @@ TARBALL=/usr/local/lib/backotter     # the folder of the tarball's copy; users r
 CACHE=/var/cache/backotter/images    # the rescue images, and root's work folder
 SERVICE=/etc/systemd/system/bko-backup.service
 CRON=/etc/cron.d/bko-backup
+KEY_FILE=/usr/share/backotter/backotter-packages.asc   # the package's: the key of the system's updates
 SITE='curl -fsSL https://kotter.dev/sh | sh'
 
 say() { printf '%s\n' "$@" >&2; }
@@ -197,6 +200,53 @@ package_good() {
     esac
 }
 
+# source_file KIND: the file by which the package manager finds BackOtter's new versions.
+source_file() {
+    if [ "$1" = deb ]; then echo /etc/apt/sources.list.d/backotter.sources
+    elif command -v zypper >/dev/null 2>&1; then echo /etc/zypp/repos.d/backotter.repo
+    else echo /etc/yum.repos.d/backotter.repo
+    fi
+}
+
+# source_state KIND: on, off (the user turned it off), none (it isn't there), or - (the plain programs, or
+# no folder for it).
+source_state() {
+    s_file=$(source_file "$1")
+    if [ "$1" = tar ] || [ ! -d "${s_file%/*}" ]; then echo -
+    elif [ ! -e "$s_file" ]; then echo none
+    # (`dnf config-manager setopt` writes to a file of dnf5's own, which is read last.)
+    elif turned_off "$1" "$s_file" /etc/dnf/repos.override.d/*.repo; then echo off
+    else echo on
+    fi
+}
+
+# turned_off KIND FILE...: the last word in these files turns BackOtter's updates off, or the first file has
+# only comments.
+turned_off() {
+    t_kind=$1
+    shift
+    grep -q '^[^#]' "$1" || return 0
+    case $(
+        if [ "$t_kind" = deb ]; then sed -n 's/^[Ee][Nn][Aa][Bb][Ll][Ee][Dd]:[[:space:]]*//p' "$1"
+        else cat "$@" |
+            sed -n '/^\[/h;/^enabled[[:space:]]*[=:]/{G;s/^enabled[[:space:]]*[=:][[:space:]]*\(.*\)\n\[backotter].*/\1/p;}'
+        fi 2>/dev/null | sed -n '$p'
+    ) in
+        0* | [Nn]* | [Ff]* | [Oo][Ff]* | [Dd][Ii][Ss]* | [Ww][Ii][Tt][Hh][Oo]*) return 0 ;;
+    esac
+    return 1
+}
+
+# rpm_ours: BackOtter's keys in rpm, by their exact name, as VERSION-RELEASE.
+rpm_ours() {
+    rpm -q --qf '%{VERSION}-%{RELEASE} %{PACKAGER}\n' gpg-pubkey 2>/dev/null | sed -n 's/^\([^ ]*\) BackOtter packages$/\1/p'
+}
+
+# key_fits KIND: the package's key file is there, or nothing asks for it.  (Without it no update comes.)
+key_fits() {
+    [ "$1" = tar ] || [ -s "$KEY_FILE" ] || { [ ! -e "$KEY_FILE" ] && [ "$(source_state "$1")" != on ]; }
+}
+
 # starts FILE: the bko-backup that a service or cron file starts.
 starts() { sed -n 's|^.*[[:space:]=]\(/[^[:space:]]*/bko-backup\) run.*|\1|p' "$1" 2>/dev/null | sed -n 1p; }
 
@@ -303,7 +353,7 @@ END_SHARED
 root_code() {
     shared_code
     cat <<'END_ROOT'
-# root_main SUDO ACTION ARG...: ends with 9 for "failed", so that a 1 is sudo's own.
+# root_main SUDO ADDRESS ACTION ARG...: ends with 9 for "failed", so that a 1 is sudo's own.
 root_main() {
     FAILED=9
     PATH=/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin:/run/current-system/profile/bin
@@ -313,8 +363,11 @@ root_main() {
     unset CDPATH
     umask 077
     SUDO=${1:+$1 }
-    ACTION=$2
-    shift 2
+    ADDRESS=$2
+    ACTION=$3
+    shift 3
+    # (It goes into a file that root's package manager reads.)
+    case $ADDRESS in *[!A-Za-z0-9:/._-]*) fail "backotter-get: not an address: $ADDRESS" ;; esac
     ARCH=$(this_arch)
     trap 'exit 130' INT TERM HUP
 
@@ -339,6 +392,7 @@ root_main() {
         release) root_release "$@" ;;
         install) root_install "$@" ;;
         finish) root_finish "$@" ;;
+        updates) root_updates "$@" ;;
         image) root_image "$@" ;;
         image-kept) root_image_kept "$@" ;;
         try-start) root_try "$@" ;;
@@ -358,7 +412,7 @@ leave() {
     exit "$l_status"
 }
 
-# clear FOLDER: the only way a folder is removed here, and only these two kinds.  rm would empty a
+# clear FOLDER: the only way a folder of BackOtter's is removed here, and only these kinds.  rm would empty a
 # drive that is mounted in it, so that is looked at first.
 clear() {
     case $1 in
@@ -555,12 +609,17 @@ put_rpm() {
     elif [ "$p_version" = "$VERSION" ]; then p_word=reinstall
     else p_word=downgrade
     fi
+    # Some systems take a package only when they know its key, so rpm gets it out of this checked file first.
+    # Where that gives none (no cpio), only such a system then refuses the package.
+    rpm2cpio "$1" 2>/dev/null | cpio -i --quiet --to-stdout "*$KEY_FILE" >key.asc 2>/dev/null
+    [ ! -s key.asc ] || rpm_keys "$PWD/key.asc" || :   # (add_source says what came of it)
     if command -v zypper >/dev/null 2>&1; then
         case $p_word in
             reinstall) set -- -f "$1" ;;
             downgrade) set -- --oldpackage "$1" ;;
         esac
-        outside zypper --non-interactive --no-refresh --no-remote install --allow-unsigned-rpm "$@" >&2 || manager_failed zypper
+        # (--no-gpg-checks is for this one file, which root has checked.)
+        outside zypper --non-interactive --no-gpg-checks --no-refresh --no-remote install "$@" >&2 || manager_failed zypper
     else
         outside dnf -y '--disablerepo=*' $p_word "$1" >&2 || manager_failed dnf
     fi
@@ -572,9 +631,22 @@ put_rpm() {
 # those of the package's files (stick/backup-package.sh).
 rpm_left() {
     for r_file in "$PACKAGE/bko-backup" "$PACKAGE/bko-holt" "$PACKAGE/rustic-bko" "$PACKAGE/SHA256SUMS" "$PACKAGE/backotter-get" \
-        /usr/bin/backotter-get /usr/sbin/bko-backup /usr/share/licenses/backotter/LICENSE; do
+        /usr/bin/backotter-get /usr/sbin/bko-backup /usr/share/licenses/backotter/LICENSE "$KEY_FILE"; do
         rm -f "${r_file:?};"[0-9a-f]*
     done
+}
+
+# rpm_keys [FILE]: each key of BackOtter's goes out of rpm, and FILE's come in.
+# DECISION(rpm-key-goes): rpm never forgets a key by itself, and a stolen one would be trusted for ever. So
+# every install takes the old ones out, and a removal takes all. Alternative: they stay. Default, not asked.
+rpm_keys() {
+    for r_key in $(rpm_ours); do
+        # (rpm 6 calls the first way old, so its words are shown only when both fail.)
+        r_said=$(outside rpm -e --allmatches "gpg-pubkey-$r_key" 2>&1) ||
+            r_said=$(outside rpmkeys --delete "${r_key%-*}" 2>&1) || { say "$r_said"; return 1; }
+    done
+    [ -z "${1-}" ] || outside rpm --import "$1" >&2 || return 1
+    rm -rf /var/cache/dnf/backotter-* /var/cache/libdnf5/backotter-*   # (dnf's own copies)
 }
 
 put_tar() {
@@ -636,7 +708,68 @@ finish() {
             "Remove the older one: ${SUDO}rpm -e backotter-ITS_VERSION"
         fail "BackOtter $VERSION is in $KEPT, but its install isn't finished. Run this again."
     fi
+    [ ! -e "$KEY_FILE" ] || add_source
     [ ! -e /var/lib/backotter/config.json ] || echo settings
+}
+
+# updates KIND: a package that is up to date, perhaps by the package manager alone.  That one takes no old key
+# out of rpm, and dnf 4 doesn't take the new one for the list by itself.
+root_updates() {
+    set_kind "$1"
+    busy
+    VERSION=$(version_of "$KEPT")
+    add_source
+}
+
+# add_source: from now on the system's own updates bring new versions.  A source file that is there stays
+# as it is: it may have the user's changes.
+# DECISION(repo-file-by-script): this script adds the source file, and the package owns the key; the
+# package's removal takes both away. So installing a package by hand starts nothing. Alternative: the
+# package adds both. Default, not asked.
+add_source() {
+    a_file=$(source_file "$KIND")
+    a_state=$(source_state "$KIND")
+    [ "$a_state" != - ] || return 0
+    a_later="BackOtter $VERSION is installed, but your system doesn't get its updates yet. Run this again."
+    [ "$KIND" = deb ] || rpm_keys "$KEY_FILE" || fail "$a_later"
+    if [ "$a_state" = none ]; then
+        a_new=${a_file%/*}/.${a_file##*/}.bko-new   # (apt says nothing about a name with a dot first)
+        source_text >"$a_new" && chmod 644 "$a_new" && sync && mv "$a_new" "$a_file" && sync || fail "$a_later"
+    fi
+    [ "$KIND" = rpm ] && [ "$(source_state rpm)" = on ] || return 0
+    # dnf 4 takes the key for the list only here.  Without it, its automatic updates pass over this source.
+    # (With skip_if_unavailable it would say nothing of a list that it can't get.)
+    if command -v zypper >/dev/null 2>&1; then outside zypper --non-interactive refresh backotter
+    else outside dnf -y '--disablerepo=*' --enablerepo=backotter --setopt=backotter.skip_if_unavailable=0 makecache
+    fi >&2 || say "BackOtter's package list couldn't be loaded now (the reason is above). Your system tries it again at its next update."
+}
+
+# source_text: the source file, as stick/backotter.sources and stick/backotter.repo have it.
+source_text() {
+    if [ "$KIND" = deb ]; then
+        cat <<END_SOURCE
+# BackOtter's updates. Removing the package backotter also removes this file. To stop the updates: Enabled: no
+Types: deb
+URIs: $ADDRESS/deb/
+Suites: stable
+Components: main
+Signed-By: $KEY_FILE
+END_SOURCE
+    else
+        cat <<END_SOURCE
+# BackOtter's updates. Removing the package backotter also removes this file. To stop the updates: enabled=0
+[backotter]
+name=BackOtter
+baseurl=$ADDRESS/rpm/\$basearch/
+enabled=1
+autorefresh=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=file://$KEY_FILE
+metadata_expire=6h
+skip_if_unavailable=1
+END_SOURCE
+    fi
 }
 
 timer_state() {
@@ -668,9 +801,13 @@ remove_package() {
         *) fail "BackOtter's package is here, but not the package manager that this script would use. Remove it with the one that installed it." ;;
     esac >&2 || fail "The package couldn't be removed (the package manager's words are above)."
     ! part_of "$PACKAGE" || fail "$PACKAGE still has BackOtter's files."
-    [ "$1" != rpm ] || { rpm_left; rmdir "$PACKAGE" /usr/share/licenses/backotter 2>/dev/null; }
-    return 0
+    [ "$1" = rpm ] || return 0
+    rpm_left
+    rmdir "$PACKAGE" /usr/share/licenses/backotter "${KEY_FILE%/*}" 2>/dev/null
+    no_keys
 }
+
+no_keys() { rpm_keys || say "rpm still has BackOtter's key (the reason is above)."; }
 
 # units_off PROGRAM: what setup wrote to start the daily backups, if it starts PROGRAM.  In this order
 # for the reason that stick/backup-package-remove.sh gives: the timer's file first, the service's last.
@@ -723,7 +860,9 @@ root_remove() {
     if [ "$1" != none ]; then remove_package "$1"; fi
     remove_copy
     units_off "$PACKAGE/bko-backup"   # (left by a package whose files were deleted by hand)
-    if [ "$1" = none ]; then   # (the package's own script says all this)
+    if [ "$1" = none ]; then
+        no_keys   # (a package manager alone leaves them)
+        # (The package's own script says all this.)
         for r_file in $SERVICE $CRON; do
             [ ! -e "$r_file" ] || say "BackOtter: $r_file wasn't written for this copy and is left as it is." \
                 "Check that it still works: it may start nothing now."
@@ -751,7 +890,7 @@ root_remove() {
 # ---- Root: the rescue image ----
 
 # image FROM NAME VERSION OLDER: from the user's folder to CACHE/VERSION, with the release's list and
-# signature beside it, by which it can be checked later (DI5 finds it by these names).
+# signature beside it, by which it can be checked later (bko-backup stick write finds it by these names).
 root_image() {
     signed_list "$1" "$4"
     listed image "$2" "$3"
@@ -865,7 +1004,7 @@ as_root() {
     say "As root: $1."
     shift
     # shellcheck disable=SC2086 # ROOT_BY: one word or none
-    root_code | $ROOT_BY /bin/sh -s -- "$ROOT_BY" "$@"
+    root_code | $ROOT_BY /bin/sh -s -- "$ROOT_BY" "$ADDRESS" "$@"
     a_status=$?
     case $a_status in
         0 | 3 | 4 | 130) return "$a_status" ;;
@@ -1100,6 +1239,7 @@ not_more() { # FILE BYTES
 
 # fetch URL NAME SIZE SUM FOLDER TIMES: the file, whole and right, in FOLDER.  TIMES: how often root
 # will need its size in CACHE.
+# (A test's files are at BASE, each in its version's folder as on the site.)
 fetch() {
     f_file=${5:?}/${2:?}
     own "$f_file"
@@ -1109,7 +1249,7 @@ fetch() {
         return 0
     fi
     rm -f "${f_file:?}"
-    [ -z "$BASE" ] || set -- "$BASE/$2" "$2" "$3" "$4" "$5" "$6"
+    [ -z "$BASE" ] || set -- "$BASE/$F_VERSION/$2" "$2" "$3" "$4" "$5" "$6"
     f_again=''
     while :; do
         f_have=$(size_of "$f_file.part")
@@ -1185,10 +1325,15 @@ do_install() {
     need_root
     get_list
     pick "$KIND" linux "$ARCH" || fail "BackOtter $R_VERSION has no .$KIND file for $ARCH. Nothing was changed."
-    i_new=$F_VERSION i_whole='' i_there=$T_VERSION
+    i_new=$F_VERSION i_whole='' i_no_source='' i_there=$T_VERSION
     [ "$KIND" = tar ] || i_there=$P_VERSION
-    if [ "$i_there" = "$i_new" ] && whole "$FOLDER"; then
-        if in_place "$KIND" "$i_new" && ! other_left "$KIND" && works "$SERVICE" && works "$CRON"; then
+    if [ "$i_there" = "$i_new" ] && whole "$FOLDER" && key_fits "$KIND"; then
+        if ! in_place "$KIND" "$i_new" || other_left "$KIND" || ! works "$SERVICE" || ! works "$CRON"; then :
+        elif [ -e "$KEY_FILE" ] && [ "$(source_state "$KIND")" = none ]; then i_no_source=yes
+        else
+            case $KIND:$(source_state "$KIND") in
+                rpm:o*) [ ! -e "$KEY_FILE" ] || as_root "putting the key of BackOtter's updates in place" updates rpm || exit $? ;;
+            esac
             say "BackOtter $i_new of $R_DATE is up to date."
             downloaded_done
             offer_image
@@ -1201,7 +1346,11 @@ do_install() {
     say "This computer: $NAME, $ARCH."
     i_question='Go on? [Y/n]' i_default=y i_older=no
     [ -z "$VERSION" ] || i_older=yes
-    if [ -n "$i_whole" ]; then
+    i_why="finishing the install of BackOtter $i_new"
+    if [ -n "$i_no_source" ]; then
+        say "BackOtter $i_new is here, but your system doesn't get its new versions yet."
+        i_question="Add them to your system's updates? [Y/n]" i_why="adding BackOtter to your system's updates"
+    elif [ -n "$i_whole" ]; then
         say "BackOtter $i_new is here, but its install didn't finish."
         i_question='Finish it? [Y/n]'
     elif [ -n "$HERE" ] && [ -n "$VERSION" ] && lower "$i_new" "$HERE"; then
@@ -1210,12 +1359,14 @@ do_install() {
     fi
     if [ -n "$i_whole" ] && { [ "$KIND" = tar ] || package_good "$KIND" "$i_new"; }; then
         [ -n "$c_asked" ] || go_on "$i_question" y
-        i_said=$(as_root "finishing the install of BackOtter $i_new" finish "$KIND") || exit $?
+        i_said=$(as_root "$i_why" finish "$KIND") || exit $?
         downloaded_done
     else
         [ "$HAVE" = none ] || say "BackOtter: $(what_is_here)."
         i_how="in $TARBALL" i_what="the plain programs"
         if [ "$KIND" = tar ]; then need_tar; else i_how="with $c_manager" i_what="a .$KIND package"; fi
+        [ "$(source_state "$KIND")" != none ] ||
+            i_how="$i_how, and adds BackOtter to your system's updates ($(source_file "$KIND"))"
         say "BackOtter $i_new of $R_DATE, $i_what, $(mb "$F_SIZE") MB. You download it, it is checked, then root installs it $i_how."
         go_on "$i_question" "$i_default"
         open_downloads
@@ -1235,6 +1386,7 @@ do_install() {
     else
         say "BackOtter $i_new is installed."
     fi
+    [ "$HAVE" = none ] || package_note
     [ "$i_default" = y ] ||
         say "Run now: ${SUDO}bko-backup status. If it stops with an error about config.json, run setup again."
     offer_image
@@ -1248,8 +1400,8 @@ need_tar() {
 
 # choose_kind: KIND (deb, rpm or tar) and its FOLDER; c_manager; c_asked, when "which one" was asked.
 # DECISION(get-keeps-the-kind): the tarball's copy stays one unless the user says so, also where a
-# package fits; at a terminal it is asked, and the default is no until packages bring the system's
-# own updates (DI6). Alternative: always change to the package. Default, not asked.
+# package fits; at a terminal it is asked, and the default is yes: a package's new versions come with
+# the system's updates. Alternative: default no. Default, not asked.
 choose_kind() {
     c_kind=$KIND c_fits=$MANAGER c_asked=''
     ! immutable || c_fits=none
@@ -1257,7 +1409,7 @@ choose_kind() {
         package) c_kind=package ;;
         tarball)
             if [ -z "$c_kind" ] && [ "$c_fits" != none ] && [ -n "$TTY" ] && [ -z "$YES" ] &&
-                ask "A package for this system exists too. Switch to it? [y/N]" n; then
+                ask "A package for this system exists too. New versions then come with your system's updates. Switch to it? [Y/n]" y; then
                 c_kind=package
             else
                 c_kind=tarball
@@ -1286,7 +1438,7 @@ first_words() {
     f_yet=' Nothing is backed up yet.'
     [ "$i_said" != settings ] || f_yet=''   # (there may be backups from before a removal)
     say "BackOtter $i_new is installed.$f_yet"
-    [ "$KIND" = tar ] || package_note
+    package_note
     f_offer='Set up backups of this computer now? You need a drive or a server for them. [Y/n]'
     [ "$i_said" != settings ] || f_offer='Start the daily backups again? Setup asks for the same drive or server. [Y/n]'
     if [ -n "$TTY" ] && [ -z "$YES" ] && ask "$f_offer" y; then
@@ -1301,9 +1453,23 @@ first_words() {
     fi
 }
 
-# DI6: once the repositories exist, a package brings the system's own updates; then say that.
+# package_note: how a package's new versions come.
+# DECISION(older-version-not-held): an older version that was asked for lasts until the system's next
+# update, and this says how to stop that. Alternative: hold it (apt-mark hold, zypper addlock; dnf 4 needs a
+# plugin for it). Default, not asked.
 package_note() {
-    say "New versions don't come with your system's updates yet. To upgrade, run: backotter-get install"
+    [ "$KIND" != tar ] || return 0
+    p_file=$(source_file "$KIND") p_off=enabled=0
+    [ "$KIND" != deb ] || p_off='Enabled: no'
+    case $(source_state "$KIND"):$VERSION in
+        on:) say "New versions come when you update your system. The rescue image doesn't: then run backotter-get image." ;;
+        on:*) say "Your system's next update brings the newest version again. To stay with $i_new, write \"$p_off\" in $p_file." ;;
+        off:*)
+            turned_off "$KIND" "$p_file" || p_file=$(grep -ls '^\[backotter]' /etc/dnf/repos.override.d/*.repo | sed -n '$p')
+            say "BackOtter's updates are turned off in $p_file. To upgrade, run backotter-get install."
+            ;;
+        *) say "New versions don't come with your system's updates. To upgrade, run backotter-get install." ;;
+    esac
 }
 
 # ---- The rescue image ----
@@ -1356,13 +1522,29 @@ kept $F_VERSION $F_NAME"*)
     write_stick
 }
 
-# DI5: `bko-backup stick write IMAGE` comes here, with a question.  Until then this says what can't be done.
+# write_stick: the image kept here, on a USB stick.  bko-backup asks for the word ERASE itself.
+# DECISION(get-stick-asks): with a terminal and without --yes it asks, default no; else it prints the
+# command. Alternative: --yes starts it. Default, not asked.
 write_stick() {
-    say "The rescue image is in $CACHE/$F_VERSION/$F_NAME." \
-        "Kept only here, it is no help when this computer's disk fails: write it to a USB stick." \
-        "BackOtter can't write the stick yet. Until it can:" \
-        "  1. The image's folder is root's, so get a copy: ${SUDO}cp $CACHE/$F_VERSION/$F_NAME ." \
-        "  2. Write the copy with a tool you know, such as GNOME Disks (\"Restore Disk Image\"). That erases the stick."
+    w_image=$CACHE/$F_VERSION/$F_NAME w_in=$TARBALL
+    ! whole "$PACKAGE" || w_in=$PACKAGE
+    say "Kept only here, the image is no help when this computer's disk fails: it belongs on a USB stick."
+    if ! "$w_in/bko-backup" --help 2>/dev/null | grep -q 'stick write'; then
+        say "The BackOtter here can't write a stick yet. Upgrade it, then run this again: backotter-get install"
+        return 0
+    fi
+    w_later="To write a stick later: ${SUDO}bko-backup stick write $w_image"
+    if [ -z "$TTY" ] || [ -n "$YES" ] ||
+        ! ask "Write it to a USB stick now? That erases the stick. Plug it in first. [y/N]" n; then
+        say "$w_later"
+        return 0
+    fi
+    trap : INT   # (it is bko-backup's own meanwhile)
+    as_root_here "writing the USB stick" "$w_in/bko-backup" stick write "$w_image"
+    w_status=$?
+    trap 'exit 130' INT
+    case $w_status in 0) return 0 ;; 5) exit 1 ;; esac   # (5: the stick is good, and it said what to do)
+    stop "$w_status" "$w_later"
 }
 
 do_image() {
@@ -1408,6 +1590,8 @@ plain_image() {
     fi
     case $F_NAME in *.xz) say "Unpack it with: xz -d $F_NAME" ;; esac
     say "It is no help on the disk of the computer that fails: write it to a USB stick, with a tool you know. That erases the stick."
+    [ "$d_platform $d_arch" != "linux $ARCH" ] ||
+        say "BackOtter can write the stick itself once it is installed: backotter-get image"
 }
 
 # ---- Try it ----
@@ -1472,6 +1656,7 @@ do_remove() {
             for r_file in "$SERVICE" "$CRON"; do
                 case $(starts "$r_file") in "$TARBALL"/* | "$PACKAGE"/*) r_what=left ;; esac
             done
+            [ -z "$(rpm_ours)" ] || r_what=left
             [ -n "$r_what" ] || other_left deb || stop 0 "BackOtter isn't installed here."
             r_what="what is left of it here"
             ;;
@@ -1498,7 +1683,7 @@ do_menu() {
     fi
     say "BackOtter backs up this computer, so that an empty disk can become it again." \
         "This computer: $NAME, ${ARCH:-$(uname -m)}. BackOtter: $(what_is_here)." '' \
-        "  1  $m_install" "  2  Get the rescue image" "  3  Try it without installing$m_try" \
+        "  1  $m_install" "  2  Get the rescue image, and write it to a USB stick" "  3  Try it without installing$m_try" \
         "  4  Remove BackOtter$m_remove" "  q  Quit"
     while [ -z "$WORD" ]; do
         printf 'Choice: ' >&2
@@ -1598,6 +1783,8 @@ main() {
     read_words "$@"
     BASE=${BACKOTTER_BASE-}
     BASE=${BASE%/}
+    ADDRESS=https://kotter.dev   # the package lists are beside BASE
+    [ -z "$BASE" ] || ADDRESS=${BASE%/release}
     [ -z "$BASE" ] || say "Test setting: files come from $BASE. The checks are the same."
     TTY=''
     # shellcheck disable=SC2188 # only whether it opens

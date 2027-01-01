@@ -7,6 +7,8 @@ scratch_mode and ssd_floor_gib).  What can run on the Mac:
   ssd; and --reserve-ssd's refusals;
 - ht1-queue.sh's place() and place_lines(), cut out the same way: which lines take a RAM slot,
   which an SSD slot and which wait (the slot model; RAM first, no size cutoff);
+- its move_waiting(), under run_loop: a job that has waited long in cmp-run.sh's line for the
+  RAM disk goes to the SSD when there is room for it there;
 - wear.py: a job whose wear line says scratch=ssd is left out of the write stop rule, whole.
 
 The table's own values and the planner's placement are in test_host_limits.py and
@@ -18,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +28,9 @@ T2 = os.path.dirname(HERE)
 TESTVM = os.path.dirname(T2)
 sys.path.insert(0, T2)
 
+sys.path.insert(0, HERE)
+
+from test_runner_hosts import shell_funcs, shell_line  # noqa: E402
 from t2lib import run, wear  # noqa: E402
 from t2lib import hosts as H  # noqa: E402
 
@@ -370,6 +376,169 @@ class Place(Fakes):
         self.assertEqual(cli("cage", scratch_mode="overflow", holt_ram_slots=0), "ssd 0 3", "with 0 RAM slots ssd")
         self.assertEqual(cli("cage", scratch_mode="ram", holt_ram_slots=1, holt_ssd_slots=1), "ram 1 1")
         self.assertEqual(cli("nosuch"), "ram 3 3")
+
+
+def bash4():
+    p = BASH and subprocess.run([BASH, "-c", "echo ${BASH_VERSINFO[0]}"], capture_output=True, text=True, timeout=10)
+    return bool(p) and int(p.stdout) >= 4
+
+
+@unittest.skipUnless(bash4(), "needs bash 4 or newer")
+class LineWait(Fakes):
+    """ht1-queue.sh's run_loop over one job in cmp-run.sh's line (a sleep, with its row there),
+    two ticks of it: clementi's ubuntu24-luks (t2h-20261231T1624-089d), --reserve 9 4 under a
+    ceiling of 9.0, waited 8 h for a RAM disk with room for 8.9, beside a free SSD slot, and the
+    run with it.  The functions are the script's, with the RAM disk's path, /proc and
+    flock stood in for; cmp-run.sh is a fake with the real after_line, whose --free says what the real one
+    would (its "after" has the job's own row off)."""
+
+    FUNCS = ("pop_here", "putback_here", "in_ledger", "rdir", "waiting", "stop_why", "in_line", "slots_now", "ram_room", "place_lines",
+             "place", "unline", "give_back", "done_row", "reap", "admitted", "abort_jobs", "move_waiting", "run_loop")
+
+    def go(self, line="ubuntu24-luks", waited=31, free="8.9 20.0", after="0.0 7.0", ssd="120.0", mode="overflow", sslots=1,
+           ahead="", behind="", ledger="", admit="", files=(), stopped="", env="", ticks=2, jr=1, d="9", m="4"):
+        """(the log's lines, the todo's, done's rows, whether the job was left alone) after TICKS."""
+        ram, q = os.path.join(self.t, "ram"), os.path.join(self.t, "q")
+        for x in (ram, q):
+            shutil.rmtree(x, True)
+            os.makedirs(x)
+        for n in files:
+            open(os.path.join(q, n), "w").close()
+        for p, text in ((os.path.join(q, "todo"), "debian13\n"), (os.path.join(q, "todo.taken"), line + " cage\n"),
+                        (os.path.join(q, "todo.stopped"), stopped), (os.path.join(ram, ".reserve"), ledger)):
+            with open(p, "w") as f:
+                f.write(text)
+        fake = os.path.join(self.t, "cmp-run.sh")
+        with open(CMP_RUN) as f:
+            text = f.read()
+        with open(fake, "w") as f:      # ADMIT: the job gets its ledger row while its place is worked out
+            f.write("#!/bin/sh\ncase $1 in\n" f"--ssd-free) echo {ssd} ;;\n"
+                    f"--free) echo FREE >>{self.t}/asked; echo '{free}'; echo 'waiting 1'\n"
+                    f"   if [ -s {ram}/.reserve.wait ]; then echo 'after {after}'; else echo 'after {free}'; fi\n"
+                    f"   {admit and f'cat {ram}/row >>{ram}/.reserve'} ;;\nesac\nexit\n"
+                    + text[text.index("\nafter_line() {"):text.index("\nqueue_up() {")] + "\n")
+        os.chmod(fake, 0o755)
+        open(os.path.join(self.t, "asked"), "w").close()
+        with open(QUEUE) as f:
+            src = f.read()
+        has = [n for n in self.FUNCS if f"\n{n}() {{" in src]   # (one from before move_waiting runs too, and fails)
+        gv = line.split("=")[0].replace("+", "-")
+        script = ("set -uo pipefail\n" + shell_line(QUEUE, "LINE_RE=") + shell_line(QUEUE, "NUM_RE=")
+                  + f"Q={q} L={self.t} H=cage QHOST= RUN=r1 WORK={ram}/w RECS={self.t}/r CMP_RUN={fake} MODE={mode} RAM=1 DISK_OVER=1\n"
+                  + f"CEIL='9.0 10.1' RSLOTS=1 SSLOTS={sslots} MAX=2 MINFREE_GB=80 LINEWAIT_MIN=30 LOOKED=-60 BASE=2600 DONEWHY=\n"
+                  + "BINSUM=x binfile=x changed=0 paused=0 newbig=0 BIGNAMES= WHY= BROKE= CANTWHY= CANTSAID= QUICK= NQUICK=2\n"
+                  + "RSFREE=1 SSFREE=1 IDLE=0 NEWLK= IDLE_AT= POPFAILS=0 POPFAIL_T0=0 REFUSED=() CANT=() TEMP=50\n"
+                  + "declare -A JOB=() GVS=() BASEG=() PORT_OF=() PLK=() JD=() JM=() T0=() TA=() WARN=() SIG=() LINE_OF=() JR=()\n"
+                  + shell_funcs(QUEUE, *has).replace("/mnt/bko-ram", ram)
+                  .replace("[[ -e /proc/${JOB[$s]} ]]", 'kill -0 "${JOB[$s]}" 2>/dev/null')   # (a Mac has no /proc)
+                  + 'say() { echo "SAY $*"; }; flock() { :; }; sweep() { :; }; hold() { :; }; idle_done() { return 1; }; host_runs() { :; }\n'
+                  + 'bignames() { :; }; binsum() { echo x; }; close_locks() { :; }; nobig() { echo 0; }; cant_scan() { :; }; alive() { return 1; }\n'
+                  + 'temp() { echo "$TEMP"; }; freegb() { echo 200; }; free_port() { exec {NEWLK}>/dev/null; }\n'
+                  + 'pop() { pop_here "$Q" "$H" 0 13 "" ""; }\n'
+                  + f'launch() {{ slots_now; echo "LAUNCH $1: $(place {d} {m} "")"; exit 0; }}\n'
+                  + 'tick=0; sleep() { if [[ -n ${SIG[0]:-} ]]; then while kill -0 "$J" 2>/dev/null; do command sleep 0.05; done; '
+                  + f': >{ram}/.reserve.wait; fi\n'
+                  + f'    ((SECONDS += 15)); ((++tick < {ticks})) || exit 0; }}\n'
+                  + "trap 'kill -0 \"$J\" 2>/dev/null && { echo ALIVE; kill \"$J\"; }; echo \"END refused=${#REFUSED[@]} cant=${#CANT[@]} nquick=$NQUICK\"' EXIT\n"
+                  + "command sleep 300 >/dev/null 2>&1 & J=$!; exec {x}>/dev/null\n"
+                  + f"JOB[0]=$J GVS[0]={gv} BASEG[0]=g PORT_OF[0]=2600 PLK[0]=$x JD[0]={d} JM[0]={m} TA[0]= WARN[0]= SIG[0]= LINE_OF[0]={line} JR[0]={jr}\n"
+                  + f"T0[0]=$(($(date +%s) - {waited} * 60))\n"
+                  + f"echo \"$J {d} {m} - reserve x\" >{ram}/row\n"
+                  + f"printf '%s' '{ahead}' >{ram}/.reserve.wait; echo \"$J {d} {m} 95 ${{T0[0]}} reserve x\" >>{ram}/.reserve.wait\n"
+                  + f"printf '%s' '{behind}' >>{ram}/.reserve.wait\n"
+                  + env + "\nrun_loop\n")
+        p = subprocess.run([BASH, "-c", script], capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual((p.stderr, p.returncode), ("", 0), p.stdout)
+        with open(os.path.join(q, "todo")) as f:
+            todo = f.read().splitlines()
+        done = []
+        if os.path.exists(os.path.join(q, "done")):
+            with open(os.path.join(q, "done")) as f:
+                done = [x.split("\t") for x in f.read().splitlines()[1:]]
+        with open(os.path.join(self.t, "asked")) as f:
+            self.asked = len(f.read().split())
+        out = p.stdout.splitlines()
+        return out, todo, done, "ALIVE" in out
+
+    def stays(self, why, **kw):
+        out, todo, done, alive = self.go(**kw)
+        self.assertTrue(alive, (why, out))
+        self.assertEqual((todo, done), (["debian13"], []), why)
+        self.assertFalse([x for x in out if "moved" in x or "LAUNCH" in x], (why, out))
+        return out
+
+    def test_it_waited_30_min_and_the_ssd_has_room(self):
+        out, todo, done, alive = self.go()
+        self.assertFalse(alive, out)
+        self.assertEqual([x for x in out if "moved" in x],
+                         ["SAY moved to the SSD after 31 min in line for --reserve 9 4 (overflow: the RAM disk has room for 8.9 GiB "
+                          "now, not its 9): slot 0's ubuntu24-luks leaves cmp-run.sh's line (its line is in "
+                          f"{self.t}/q/todo.taken)"])
+        self.assertIn("LAUNCH ubuntu24-luks: ssd overflow: the RAM disk has room for 8.9 GiB now, not its 9", out,
+                      "the next line taken is the same one, and its place the SSD")
+        self.assertEqual((todo, done), (["debian13"], []), "given back (and taken again): no done row")
+        self.assertIn("END refused=0 cant=0 nquick=2", out, "no quick failure, and not left for other hosts")
+
+    def test_it_stays_taken(self):
+        """Its system's lines were stopped meanwhile (todo.stopped): a done row, still no quick failure."""
+        out, todo, done, alive = self.go(stopped="ubuntu24-luks\n")
+        self.assertFalse(alive)
+        self.assertEqual([x[2] for x in done], ["ubuntu24-luks"])
+        self.assertIn("nquick=2", out[-1])
+
+    def test_it_waited_less(self):
+        self.stays("29 min", waited=29)
+        self.assertEqual(self.asked, 0)
+
+    def test_looked_at_once_a_minute(self):
+        self.stays("no room on the SSD", ssd="5.0", ticks=8)
+        self.assertEqual(self.asked, 2, "8 ticks of 15 s")
+
+    def test_the_ram_disk_fits_it_but_for_its_own_row(self):
+        self.stays("9.0 free, 0.0 after its own row: it waits for heat, say", free="9.0 20.0", after="0.0 7.0")
+
+    def test_the_others_in_line(self):
+        now = int(time.time())
+        old = f"95 {now - 7200} reserve w\n"
+        out, _, _, alive = self.go(free="9.0 20.0", ahead="999999 3.0 2.0 " + old)
+        self.assertFalse(alive, "one before it has 3 of the 9.0 first: 6.0 for it")
+        self.assertTrue([x for x in out if "has room for 6.0 GiB now" in x], out)
+        # (8.9 - 2 and 20 - 2 - 15 for a line come last: its memory would be short on the SSD too)
+        self.stays("it would only lose its turn to the one behind it", behind="999999 2.0 15.0 " + old)
+
+    def test_img_and_rescue_stay(self):
+        for v in ("img", "rescue"):
+            self.stays(v, line="ubuntu24-luks+" + v)
+
+    def test_nowhere_to_go(self):
+        self.stays("no room on the SSD", ssd="8.9")
+        self.stays("its memory is short on the SSD too", free="8.9 3.0", after="0.0 0.0")
+        # (its one SSD slot: another job of ours, running)
+        self.stays("no SSD slot free", env="JOB[1]=$J GVS[1]=mint22 JR[1]=0 TA[1]=1 T0[1]=1 PORT_OF[1]=2601 BASEG[1]=m SIG[1]= MAX=3")
+
+    def test_its_row_came_at_the_last_moment(self):
+        out, todo, done, alive = self.go(admit="yes")
+        self.assertTrue(alive, out)
+        self.assertEqual(([x for x in out if "moved" in x], done), ([], []))
+        self.assertTrue([x for x in out if x.startswith("SAY slot 0: ubuntu24-luks has its room, after")], out)
+        self.assertTrue([x for x in out if x.startswith("LAUNCH debian13: ")], "and the runner goes on")
+
+    def test_not_while_the_runner_starts_nothing(self):
+        self.stays("stop", files=["stop"])
+        for why, env in (("paused", "paused=1 TEMP=90"), ("broken", "BROKE=x"), ("max 0", "MAX=0"), ("hot", "TEMP=91"),
+                         ("under MINFREE_GB", "MINFREE_GB=300")):
+            self.stays(why, env=env)
+        for kw, why in ((dict(files=["abort"]), "abort"), (dict(env="BINSUM=y"), "the binaries changed")):   # as before: it leaves the line
+            out, todo, done, alive = self.go(**kw)
+            self.assertFalse(alive, why)
+            self.assertEqual((todo, [x[2] for x in done]), (["debian13"], ["ubuntu24-luks"]), why)
+            self.assertFalse([x for x in out if "moved" in x], why)
+            self.assertTrue([x for x in out if x.startswith(f"SAY {why}: slot 0's ubuntu24-luks leaves cmp-run.sh's line")], out)
+
+    def test_the_other_modes(self):
+        self.stays("mode ram", mode="ram")
+        self.stays("mode ssd", mode="ssd")
+        self.stays("an SSD job, waiting for its memory", jr=0, d="0")
 
 
 class Wear(unittest.TestCase):

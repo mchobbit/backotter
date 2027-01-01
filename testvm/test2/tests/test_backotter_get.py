@@ -49,6 +49,10 @@ RUN_LOCK = "/run/backotter/bko-backup.lock"
 D = "/home/u/.cache/backotter"
 OFF = "daily backups are OFF"
 CURL = "curl -fsSL https://kotter.dev/sh | sh"
+KEY_FILE = "/usr/share/backotter/backotter-packages.asc"
+SOURCES = {"deb": "/etc/apt/sources.list.d/backotter.sources", "dnf": "/etc/yum.repos.d/backotter.repo",
+           "zypper": "/etc/zypp/repos.d/backotter.repo"}
+KEY = "aaaa1111-10 BackOtter packages\n"   # a key as the stand-in of rpm lists it, and as KEY_FILE has it
 
 
 def rd(path, mode="r"):
@@ -119,7 +123,7 @@ AS_ROOT = LOG + ('log "NAME $1"\n[ ! -e /world/refuse ] || { echo "NAME: you may
                  'export ROOTED=1\nexec "$@"\n')
 
 # The packages' database: /world/db/versions (a line for each that rpm lists) and /world/db/status (dpkg's word).
-DB = LOG + 'V=/world/db/versions S=/world/db/status\n'
+DB = LOG + 'V=/world/db/versions S=/world/db/status K=/world/db/keys\n'
 PACKAGE_TOOLS = {
     "deb": {
         "dpkg": DB + 'cat /world/dpkg-arch\n',
@@ -132,17 +136,29 @@ PACKAGE_TOOLS = {
                         '*) echo "apt-get: not these options" >&2; exit 100 ;; esac\n',
     },
     "rpm": {
-        "rpm": DB + 'case $* in "-q rpm") exit 0 ;; esac\n[ -s $V ] || { echo "package backotter is not installed"; exit 1; }\n'
+        # It lists, takes out and takes in keys.  /world/rpm-e-fails: as an rpm that no longer has that way.
+        "rpm": DB + 'case $* in "-q rpm") exit 0 ;;\n'
+                    '*PACKAGER*gpg-pubkey) [ -s $K ] || { echo "package gpg-pubkey is not installed"; exit 1; }; cat $K; exit ;;\n'
+                    '"-e --allmatches gpg-pubkey-"*) log "rpm $*"; echo "rpm: an old way" >&2; [ ! -e /world/rpm-e-fails ] || exit 1\n'
+                    '    grep -v "^${3#gpg-pubkey-} " $K >/world/keys.new; mv /world/keys.new $K; exit 0 ;;\n'
+                    '"--import /"*) log "rpm umask=$(umask) $*"; [ ! -e /world/no-import ] || { echo "rpm: no import" >&2; exit 1; }\n'
+                    '    grep "^[0-9a-f]*-" "$2" | sort -u - $K >/world/keys.new; mv /world/keys.new $K; exit ;;\nesac\n[ -s $V ] || { echo "package backotter is not installed"; exit 1; }\n'
                     'case $* in *--qf*) cat $V ;; *) sed "s/^/backotter-/" $V ;; esac\n',
+        "rpmkeys": DB + 'log "rpmkeys $*"\n[ "$1" = --delete ] && [ ! -e /world/no-delete ] || { echo "rpmkeys: it stays" >&2; exit 1; }\n'
+                        'grep -v "^$2-" $K >/world/keys.new; mv /world/keys.new $K\n',
+        "rpm2cpio": 'exec tar -xOf "$1" key\n',
+        "cpio": f'[ "$*" = "-i --quiet --to-stdout *{KEY_FILE}" ] && exec cat\nexit 1\n',
         # As the real ones: a wrong word for the version that is there changes nothing or fails.
         "dnf": DB + 'log "dnf umask=$(umask) $*"\nhave=$(sort -V $V | tail -n 1)\nfor f; do :; done\ncase $* in\n'
+                    '"-y --disablerepo=* --enablerepo=backotter --setopt=backotter.skip_if_unavailable=0 makecache") exit "$(cat /world/refresh-status)" ;;\n'
                     '"-y --disablerepo=* install /"*) new=$(tar -xOf "$f" version)\n'
                     '    [ "$(printf "%s\\n" "$have" "$new" | sort -V | tail -n 1)" = "$new" ] && [ "$new" != "$have" ] || { echo "Nothing to do."; exit 0; }; . /world/put ;;\n'
                     '"-y --disablerepo=* reinstall /"*) [ "$(tar -xOf "$f" version)" = "$have" ] || exit 1; . /world/put ;;\n'
                     '"-y --disablerepo=* downgrade /"*) [ -n "$have" ] || exit 1; . /world/put ;;\n'
                     '"-y remove backotter") . /world/drop ;;\n*) echo "dnf: not these options" >&2; exit 1 ;; esac\n',
         "zypper": DB + 'log "zypper umask=$(umask) $*"\nhave=$(sort -V $V | tail -n 1)\nfor f; do :; done\n'
-                       'i="--non-interactive --no-refresh --no-remote install --allow-unsigned-rpm"\ncase $* in\n'
+                       'i="--non-interactive --no-gpg-checks --no-refresh --no-remote install"\ncase $* in\n'
+                       '"--non-interactive refresh backotter") exit "$(cat /world/refresh-status)" ;;\n'
                        '"$i /"*) new=$(tar -xOf "$f" version)\n'
                        '    [ "$(printf "%s\\n" "$have" "$new" | sort -V | tail -n 1)" = "$new" ] && [ "$new" != "$have" ] || { echo "Nothing to do."; exit 0; }; . /world/put ;;\n'
                        '"$i -f /"*) [ "$(tar -xOf "$f" version)" = "$have" ] || exit 1; . /world/put ;;\n'
@@ -152,21 +168,25 @@ PACKAGE_TOOLS = {
 }
 # The package's files, one by one as dpkg and rpm put them; then its script, which is DI2's own.
 PUT = r"""new=$(tar -xOf "$f" version) old=$(sort -V $V | tail -n 1)
+if [ -e /world/strict ] && ! grep -qxF "$(tar -xOf "$f" key | sed 1d)" $K; then echo "its key isn't known" >&2; exit 1; fi
 rm -rf /world/unpacked; mkdir /world/unpacked; tar -C /world/unpacked -xf "$f" || exit 1
-if [ -e /world/rpm ]; then [ "$old" = "$new" ] || echo "$new" >>$V; else echo half-installed >$S; echo "$new" >$V; fi
+[ -e /world/rpm ] || { echo half-installed >$S; echo "$new" >$V; }
 mkdir -p /usr/libexec/backotter
 for n in bko-backup bko-holt rustic-bko SHA256SUMS backotter-get; do
     cp /world/unpacked/$n /usr/libexec/backotter/$n.new && mv /usr/libexec/backotter/$n.new /usr/libexec/backotter/$n || exit 1
 done
 ln -sfn ../libexec/backotter/bko-backup /usr/sbin/bko-backup
 ln -sfn ../libexec/backotter/backotter-get /usr/bin/backotter-get
-if [ -e /world/rpm ]; then echo "$new" >$V; [ -n "$old" ] && n=2 || n=1; sh /world/postinst $n
+mkdir -p /usr/share/backotter; cp /world/unpacked/key /usr/share/backotter/backotter-packages.asc
+if [ -e /world/rpm ]; then   # (it lists a package once its files are there, and the old one until the end)
+    [ "$old" = "$new" ] || echo "$new" >>$V; [ -n "$old" ] && n=2 || n=1; sh /world/postinst $n; echo "$new" >$V
 else echo unpacked >$S; sh /world/postinst configure "$old"; echo installed >$S; fi
 rm -rf /world/unpacked
 """
 DROP = r"""if [ -e /world/rpm ]; then sh /world/prerm 0 || exit 1; else sh /world/prerm remove || exit 100; echo half-installed >$S; fi
 (cd /usr/libexec/backotter && rm -f bko-backup bko-holt rustic-bko SHA256SUMS backotter-get; rmdir /usr/libexec/backotter) 2>/dev/null
-rm -f /usr/sbin/bko-backup /usr/bin/backotter-get
+rm -f /usr/sbin/bko-backup /usr/bin/backotter-get /usr/share/backotter/backotter-packages.asc
+rmdir /usr/share/backotter 2>/dev/null
 : >$V; : >$S
 """
 
@@ -178,6 +198,16 @@ BKO_BACKUP = LOG + r"""V=@V@
 older='' list=''
 case $1 in
 --version) echo "bko-backup $V" ;;
+--help)
+    echo "usage: bko-backup stick"
+    [ -e /world/no-stick-write ] || echo "       bko-backup stick write IMAGE"
+    ;;
+stick)
+    log "$0 umask=$(umask) $*"
+    [ -t 0 ] && echo "STICK HAS THE TERMINAL"
+    [ ! -e /world/stick-waits ] || { trap : INT; echo "Type ERASE"; sleep 60; echo "the stick stopped"; exit 1; }
+    exit "$(cat /world/stick-status)"
+    ;;
 verify-release)
     log "$0 umask=$(umask) $*"
     shift
@@ -251,21 +281,22 @@ def tar_of(files):
         for name, data in files.items():
             data = data if isinstance(data, bytes) else data.encode()
             i = tarfile.TarInfo(name)
-            i.size, i.mode = len(data), 0o644 if name.endswith(("SHA256SUMS", "version")) else 0o755
+            i.size, i.mode = len(data), 0o644 if name.endswith(("SHA256SUMS", "version", "key")) else 0o755
             t.addfile(i, io.BytesIO(data))
     return out.getvalue()
 
 
 class Release:
-    """Release NUMBER, version V, in FOLDER (flat) and FOLDER/V; `lines` are its list's."""
+    """Release NUMBER, version V, on the site in FOLDER: its files in release/V, an image of an earlier version in that
+    version's folder, and its list also in release/, as the newest; `lines` are the list's.  GPG: the packages' key."""
 
-    def __init__(self, folder, v, number, key="key1", image=None, image_size=300_000):
+    def __init__(self, folder, v, number, key="key1", image=None, image_size=300_000, gpg=KEY):
         self.v, self.number, self.folder = v, number, folder
         image = image or v
         files = bundle(v)
         top = f"backotter-backup-{v}-linux-amd64"
         inside = {f"{top}/linux-amd64/{n}": t for n, t in files.items()}
-        flat = {**files, "SHA256SUMS": sums(files), "version": v}
+        flat = {**files, "SHA256SUMS": sums(files), "version": v, "key": "the key file\n" + gpg}
         self.tar, self.deb, self.rpm = f"{top}.tar", f"backotter_{v}_amd64.deb", f"backotter-{v}-1.x86_64.rpm"
         self.image, self.xz = f"backotter-live-linux-{image}-amd64.img", f"backotter-live-freebsd-{image}-amd64.img.xz"
         self.image_version = image
@@ -280,17 +311,20 @@ class Release:
         self.lines = f"release {number} {v} 2026-12-29\n" + "".join(
             f"file {k} {p} amd64 {ver} {len(self.data[n])} {sha(self.data[n])} {n} https://files.invalid/{n}\n"
             for k, p, ver, n in rows) + "no-image arm64\n"
-        os.makedirs(os.path.join(folder, v), exist_ok=True)
         for n, data in self.data.items():
-            with open(os.path.join(folder, n), "wb") as f:
+            os.makedirs(os.path.dirname(self.at(n)), exist_ok=True)
+            with open(self.at(n), "wb") as f:
                 f.write(data)
         self.sign(key)
+
+    def at(self, name):
+        return os.path.join(self.folder, "release", self.image_version if name in (self.image, self.xz) else self.v, name)
 
     def signature(self, key):
         return f"{key} {sha(self.lines.encode())}  -\n"
 
     def sign(self, key):
-        for folder in (self.folder, os.path.join(self.folder, self.v)):
+        for folder in (os.path.join(self.folder, "release"), os.path.join(self.folder, "release", self.v)):
             for name, text in (("latest.json", self.lines), ("latest.json.minisig", self.signature(key))):
                 with open(os.path.join(folder, name), "w") as f:
                     f.write(text)
@@ -404,12 +438,15 @@ class World:
         for n in sudo:
             self.standin(n, AS_ROOT.replace("NAME", n))
         for n, v in (("uid", 1000), ("uname-s", "Linux"), ("uname-m", "x86_64"), ("virt", "none"), ("enabled", "enabled"),
-                     ("keys", "key1"), ("setup-status", 0), ("dpkg-arch", "amd64"), ("count", 0), ("kill-at", -1)):
+                     ("keys", "key1"), ("setup-status", 0), ("stick-status", 0), ("refresh-status", 0), ("dpkg-arch", "amd64"), ("count", 0), ("kill-at", -1)):
             self.write(f"/world/{n}", f"{v}\n")
         self.write("/world/calls", "")
         self.write("/world/put", PUT)
         self.write("/world/drop", DROP)
-        self.write("/world/db/versions", "")
+        for n in ("versions", "keys"):
+            self.write(f"/world/db/{n}", "")
+        if pkg in SOURCES:
+            os.makedirs(self.dir + os.path.dirname(SOURCES[pkg]))
         self.write("/world/db/status", "")
         for n, script in (("postinst", "install"), ("prerm", "remove")):
             shutil.copy(os.path.join(WT, "stick", f"backup-package-{script}.sh"), f"{self.dir}/world/{n}")
@@ -461,7 +498,7 @@ class World:
     def state(self):
         """Everything that the script may change: path to kind, mode and content.  (Not the scratch of the stand-ins.)"""
         out = {}
-        for top in ("usr/local", "usr/libexec", "usr/sbin", "etc", "var", "home", "root", "run", "world/db"):
+        for top in ("usr/local", "usr/libexec", "usr/sbin", "usr/share", "etc", "var", "home", "root", "run", "world/db"):
             for d, dirs, files in os.walk(f"{self.dir}/{top}"):
                 for n in dirs + files:
                     at = os.path.join(d, n)
@@ -489,6 +526,11 @@ class World:
         os.symlink("../libexec/backotter/backotter-get", self.dir + "/usr/bin/backotter-get")
         self.write("/world/db/versions", v + "\n")
         self.write("/world/db/status", "installed\n")
+        self.write(KEY_FILE, "the key file\n" + KEY)
+        if self.pkg in SOURCES:
+            self.write(SOURCES[self.pkg], rd(os.path.join(WT, "stick", os.path.basename(SOURCES[self.pkg]))))
+        if self.pkg in ("dnf", "zypper"):
+            self.write("/world/db/keys", KEY)
         return self
 
     def has_settings(self, folder=None, cron=False):
@@ -511,7 +553,8 @@ class World:
         words = " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
         run = {"pipe": f"cat /world/script | sh -s -- {words}", "file": f"sh /world/script {words}",
                "installed": f"backotter-get {words}"}[how]
-        self.write("/world/run", f"umask 022\ncd /home/u\n{run}\n")
+        # (The trap: else a Ctrl-C ends this shell too, and the status is its own.)
+        self.write("/world/run", f"umask 022\ntrap : INT\ncd /home/u\n{run}\n")
         self.write("/world/start", ("setsid -w /bin/sh /world/run\n" if killed else ". /world/run\n") +
                    's=$?\n[ -z "$LINGER" ] || while [ ! -e "$LINGER" ]; do sleep 0.05; done\nexit $s\n')
         dev = "".join(f"mount --bind /dev/{n} {self.dir}/dev/{n} && " for n in ("null", "zero", "full", "urandom", "tty"))
@@ -606,7 +649,7 @@ def tearDownModule():
 
 @contextlib.contextmanager
 def site(release=None, **options):
-    """A server for RELEASE's folder; its address, with .lines (what was asked)."""
+    """A server for RELEASE's folder; the address for BACKOTTER_BASE, with .lines (what was asked)."""
     s = server.Server((release or R2).folder, **options)
     threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
 
@@ -614,7 +657,7 @@ def site(release=None, **options):
         lines = s.lines
 
     try:
-        yield Address(f"http://127.0.0.1:{s.server_address[1]}")
+        yield Address(f"http://127.0.0.1:{s.server_address[1]}/release")
     finally:
         s.shutdown()
         s.server_close()
@@ -718,6 +761,13 @@ class Form(Case):
                                text=True, capture_output=True)
             self.assertEqual((r.stdout.splitlines(), r.stderr), (rows, ""), shell)
 
+    def test_the_source_files_are_those_of_the_site(self):
+        """What root writes, with the site's address, is stick/backotter.sources and stick/backotter.repo."""
+        for kind, name in (("deb", "backotter.sources"), ("rpm", "backotter.repo")):
+            text = root_text().rsplit("\n", 2)[0] + f"\nKIND={kind} ADDRESS=https://kotter.dev\nsource_text\n"
+            r = subprocess.run(["/bin/sh"], input=text, text=True, capture_output=True)
+            self.assertEqual((r.stdout, r.stderr), (rd(os.path.join(WT, "stick", name)), ""))
+
     def test_every_code_of_special_rs_is_known(self):
         src = rd(os.path.join(WT, "backup", "src", "special.rs"))
         codes = set(re.findall(r'Some\(\(\s*"([a-z_]+)",', src.split("mod tests")[0]))
@@ -774,7 +824,8 @@ class Words(LinuxCase):
         def one(shell):
             with World(shell) as w, site() as base:
                 r = self.ok(w.run(script=R2.script, base=base, tty=[("Choice:", "7"), ("Choice:", "q")]), 0,
-                            "Test Linux 1, amd64. BackOtter: not installed.", "1  Install BackOtter", "4  Remove BackOtter   (not installed)")
+                            "Test Linux 1, amd64. BackOtter: not installed.", "1  Install BackOtter",
+                            "2  Get the rescue image, and write it to a USB stick", "4  Remove BackOtter   (not installed)")
                 self.assertEqual(r.err.count("Choice:"), 2)
                 self.ok(w.run(script=R2.script, base=base, tty=[("Choice:", "EOF")]), 0)
                 self.ok(w.run(script=R2.script, base=base, tty=[("Choice:", "INT")]), 130)
@@ -809,7 +860,8 @@ class Words(LinuxCase):
     def test_image_after_a_first_install(self):
         with World() as w, site() as base:
             self.ok(w.run("install", script=R2.script, base=base,
-                          tty=[("Go on?", "y"), ("Set up backups", "n"), ("Download it?", "y")]), 0, "write it to a USB stick")
+                          tty=[("Go on?", "y"), ("Set up backups", "n"), ("Download it?", "y"), ("Write it to a USB stick now?", "")]), 0,
+                    "To write a stick later:")
             self.assertEqual(w.names(f"{CACHE}/1.2.0"), [R2.image, "latest.json", "latest.json.minisig"])
 
 
@@ -1125,8 +1177,8 @@ class Install(LinuxCase):
         return w.has_tarball(v) if kind == "none" else w.has_package(v)
 
     def manager(self, w, kind):
-        """The call of the package manager, without the file's folder; its umask is 022 and its path root's own."""
-        calls = w.calls(KINDS[kind][1] + " umask=")
+        """The package manager's one call with a file, without that file's folder; its umask is 022 and its path root's own."""
+        calls = [c for c in w.calls(KINDS[kind][1] + " umask=") if " /" in c]
         self.assertEqual(len(calls), 1, calls)
         self.assertIn("umask=0022", calls[0])
         self.assertIn(f" {CACHE}/.work/backotter", calls[0])
@@ -1139,7 +1191,7 @@ class Install(LinuxCase):
                     os.rmdir(f"{w.dir}/usr/local/{d}")
                 r = self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, "BackOtter 1.2.0 is installed. Nothing is backed up yet.",
                             "To set up backups: sudo bko-backup setup", "The rescue image: backotter-get image", no=(OFF,))
-                self.assertEqual("backotter-get install" in r.err, kind != "none")   # (no updates come by themselves yet)
+                self.assertEqual("New versions come when you update your system. The rescue image doesn't: then run backotter-get image." in r.err, kind != "none")
                 self.assertEqual(r.out, "")
                 self.is_whole(w, KINDS[kind][0], "1.2.0")
                 if kind == "none":
@@ -1153,7 +1205,7 @@ class Install(LinuxCase):
                 self.assertEqual(len(base.lines), 1)
                 # Again, now by its name: the installed copy has no list, and asks the signed one.
                 self.ok(w.run("install", "--yes", how="installed", base=base), 0, "BackOtter 1.2.0 of 2026-12-29 is up to date.")
-                self.assertEqual([x.split()[0] for x in base.lines[1:]], ["/latest.json", "/latest.json.minisig"])
+                self.assertEqual([x.split()[0] for x in base.lines[1:]], ["/release/latest.json", "/release/latest.json.minisig"])
 
         self.everywhere(one)
 
@@ -1278,11 +1330,11 @@ class Install(LinuxCase):
                 self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, "BackOtter 1.2.0 is installed.")
                 self.assertFalse(w.there("/world/started"))
                 self.is_whole(w, folder, "1.2.0")
-                self.assertEqual([x.split()[0] for x in base.lines], ["/" + {"deb": R2.deb, "rpm": R2.rpm, "tar": R2.tar}[KINDS[kind][2]]])
+                self.assertEqual([x.split()[0] for x in base.lines], ["/release/1.2.0/" + {"deb": R2.deb, "rpm": R2.rpm, "tar": R2.tar}[KINDS[kind][2]]])
                 if kind in ("dnf", "zypper"):
                     word = {"1.0.0": "install", "1.2.0": "reinstall"}[old]
                     call = self.manager(w, kind)
-                    self.assertIn({"zypper": "--allow-unsigned-rpm -f " if word == "reinstall" else "--allow-unsigned-rpm back",
+                    self.assertIn({"zypper": " install -f " if word == "reinstall" else " install back",
                                    "dnf": f" {word} "}[kind], call)
 
         both([(s, k, f, v) for s in SHELLS for k in KINDS for f in ("missing", "short", "folder", "sums") for v in ("1.0.0", "1.2.0")], one)
@@ -1311,7 +1363,7 @@ class Install(LinuxCase):
                 self.is_whole(w, folder, "1.2.0")
                 self.ok(w.run("install", "--version", "1.0.0", "--yes", base=base), 0, "Run now: sudo bko-backup status", "BackOtter 1.0.0 is installed.")
                 self.is_whole(w, folder, "1.0.0")
-                self.assertIn("/1.0.0/latest.json", base.lines[-3])
+                self.assertIn("/release/1.0.0/latest.json", base.lines[-3])
                 if kind in ("dnf", "zypper"):
                     self.assertIn({"dnf": " downgrade ", "zypper": " --oldpackage "}[kind], self.manager(w, kind))
                 self.ok(w.run("install", "--version", "1.1.1", "--yes", base=base), 1, "The list of BackOtter 1.1.1 couldn't be downloaded")
@@ -1321,7 +1373,7 @@ class Install(LinuxCase):
         self.everywhere(one)
 
     def test_another_version_than_asked_for(self):
-        with World() as w, site(swap=[(n, os.path.join(R2.folder, n)) for n in ("latest.json", "latest.json.minisig")]) as base:
+        with World() as w, site(swap=[(n, R2.at(n)) for n in ("latest.json", "latest.json.minisig")]) as base:
             w.has_package("1.1.0")
             self.ok(w.run("install", "--version", "1.0.0", "--yes", base=base), 1, "The site gave version 1.2.0 where 1.0.0 was asked for")
             self.is_whole(w, P, "1.1.0")
@@ -1390,9 +1442,10 @@ class Install(LinuxCase):
                 w.has_tarball("1.0.0")
                 r = self.ok(w.run("install", "--yes", base=base), 0)   # --yes never switches
                 self.assertFalse(w.there(P), r)
-                self.ok(w.run("install", base=base, tty=[("Switch to it? [y/N]", ""), ("Download it?", "n")]), 0, "up to date")
+                asked = "A package for this system exists too. New versions then come with your system's updates. Switch to it? [Y/n]"
+                self.ok(w.run("install", base=base, tty=[(asked, "n"), ("Download it?", "n")]), 0, "up to date")
                 self.assertFalse(w.there(P))
-                self.ok(w.run("install", base=base, tty=[("Switch to it? [y/N]", "y"), ("Go on?", "y"), ("Download it?", "n")]), 0)
+                self.ok(w.run("install", base=base, tty=[(asked, ""), ("Go on?", "y"), ("Download it?", "n")]), 0)
                 self.assertFalse(w.there(T))
                 self.is_whole(w, P, "1.2.0")
 
@@ -1435,6 +1488,261 @@ class Install(LinuxCase):
             w.write("/world/db/versions", "1.0.0\n1.2.0\n")
             w.write("/world/put", "exit 0\n")
             self.ok(w.run("install", "--yes", base=base), 1, "more than once", "sudo rpm -e backotter-")
+
+
+# ---- The system's own updates ----
+
+class Updates(LinuxCase):
+    """The source file, rpm's keys, and what is said about new versions."""
+
+    COMES = "New versions come when you update your system. The rescue image doesn't: then run backotter-get image."
+    NOT_YET = "BackOtter 1.2.0 is installed, but your system doesn't get its updates yet. Run this again."
+    ASKED = "Add them to your system's updates? [Y/n]"
+    FETCH = {"dnf": "dnf umask=0022 -y --disablerepo=* --enablerepo=backotter --setopt=backotter.skip_if_unavailable=0 makecache",
+             "zypper": "zypper umask=0022 --non-interactive refresh backotter"}
+
+    def everywhere(self, work, kinds=tuple(SOURCES)):
+        both([(s, k) for s in SHELLS for k in kinds], lambda j: work(*j))
+
+    def source(self, kind, address):
+        return rd(os.path.join(WT, "stick", os.path.basename(SOURCES[kind]))).replace("https://kotter.dev", address)
+
+    def test_added_by_the_first_install(self):
+        def one(shell, kind):
+            with World(shell, pkg=kind) as w, site() as base:
+                file = SOURCES[kind]
+                manager = {"deb": "apt-get"}.get(kind, kind)
+                self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, self.COMES,
+                        f"then root installs it with {manager}, and adds BackOtter to your system's updates ({file}).")
+                self.assertEqual(w.read(file), self.source(kind, base.removesuffix("/release")))
+                self.assertEqual(os.stat(w.dir + file).st_mode & 0o7777, 0o644)
+                self.assertEqual(w.names(os.path.dirname(file)), [os.path.basename(file)])
+                self.assertEqual(w.read("/world/db/keys"), "" if kind == "deb" else KEY)
+                self.assertEqual([c for c in w.calls() if c in self.FETCH.values()], [self.FETCH[kind]] if kind in self.FETCH else [])
+                # An upgrade adds nothing, and doesn't say that it does.
+                with site(R3) as new:
+                    self.ok(w.run("install", "--yes", base=new), 0, "BackOtter 1.10.0 is installed.", self.COMES, no=("adds BackOtter",))
+                self.assertEqual(w.read(file), self.source(kind, base.removesuffix("/release")))
+
+        self.everywhere(one)
+
+    def test_added_again(self):
+        """The same version is here, and no source file, perhaps with a killed script's unfinished one."""
+        def one(shell, kind):
+            with World(shell, pkg=kind) as w, site() as base:
+                file = SOURCES[kind]
+                w.has_package("1.2.0").has_settings(P)
+                os.unlink(w.dir + file)
+                w.write(f"{os.path.dirname(file)}/.{os.path.basename(file)}.bko-new", "half")
+                here = "BackOtter 1.2.0 is here, but your system doesn't get its new versions yet."
+                before = {p: v for p, v in w.state().items() if p.startswith("/etc")}
+                self.ok(w.run("install", base=base), 2, here, "--yes")
+                self.ok(w.run("install", base=base, tty=[(self.ASKED, "n")]), 0, here, "Nothing was changed.")
+                self.assertEqual({p: v for p, v in w.state().items() if p.startswith("/etc")}, before)
+                self.ok(w.run("install", base=base, tty=[(self.ASKED, ""), ("Download it?", "n")]), 0,
+                        "As root: adding BackOtter to your system's updates.", "Your settings and daily backups go on.", self.COMES)
+                self.assertEqual((w.names(os.path.dirname(file)), w.read(file)),
+                                 ([os.path.basename(file)], self.source(kind, base.removesuffix("/release"))))
+                self.ok(w.run("install", "--yes", base=base), 0, "is up to date")
+                os.unlink(w.dir + file)
+                self.ok(w.run("install", "--yes", base=base), 0, self.COMES, no=("[Y/n]",))
+                self.assertTrue(w.there(file))
+                self.assertEqual([c for c in w.calls() if " /" in c and c.startswith(("apt-get", "dnf", "zypper"))], [])   # (no package)
+
+        self.everywhere(one)
+
+    def test_the_users_changes_stay(self):
+        """Turned off in the file, or for dnf 5 in its own: nothing is asked or fetched, and the note says where."""
+        over = "/etc/dnf/repos.override.d/99-config_manager.repo"
+        table = [  # (kind, was and now in the source file, another file, whether it is on, the file that is named)
+            ("deb", "Types:", "Enabled: no\nTypes:", None, False), ("deb", "Types:", "enabled:  False\nTypes:", None, False),
+            ("deb", "Types:", "ENABLED: disable\nTypes:", None, False), ("deb", "Types:", "Enabled: without\nTypes:", None, False),
+            ("deb", "\n", "\n#", None, False), ("dnf", "\n", "\n#", None, False),   # (each line a comment)
+            ("deb", "Types:", "Enabled: yes\nTypes:", None, True), ("dnf", "enabled=1", "enabled=0", None, False),
+            ("dnf", "enabled=1", "enabled = False", None, False), ("zypper", "enabled=1", "enabled=0", None, False),
+            ("zypper", "gpgcheck=1\nrepo", "priority=90\ngpgcheck=1\nrepo", None, True),
+            ("dnf", "", "", "[fedora]\nenabled=0\n[backotter]\npriority=3\nenabled=0\n[x]\nenabled=1\n", False),
+            ("dnf", "", "", "[fedora]\nenabled=0\n\n[backotter]\npriority=3\n[x]\nenabled=0\n", True),
+            ("dnf", "enabled=1", "enabled=0", "[backotter]\nenabled=1\n", True),
+            ("dnf", "enabled=1", "enabled=0", "[backotter]\npriority=10\n", "the source file"),
+        ]
+
+        def one(job):
+            shell, (kind, was, now, other, on) = job
+            with World(shell, pkg=kind) as w, site() as base:
+                file = SOURCES[kind]
+                w.has_package("1.0.0")
+                text = w.read(file).replace(was, now, -1 if was == "\n" else 1) if was else w.read(file)
+                w.write(file, text)
+                if other:
+                    w.write(over, other)
+                named, on = over if other and not on else file, on is True
+                off = f"BackOtter's updates are turned off in {named}. To upgrade, run backotter-get install."
+                self.ok(w.run("install", "--yes", base=base), 0, self.COMES if on else off, no=("adds BackOtter", off if on else self.COMES))
+                self.assertEqual(w.read(file), text)
+                self.assertEqual([c for c in w.calls() if c in self.FETCH.values()], [self.FETCH[kind]] if on and kind in self.FETCH else [])
+                self.ok(w.run("install", "--yes", base=base), 0, "is up to date")
+
+        both([(s, t) for s in SHELLS for t in table], one)
+
+    def test_an_older_version(self):
+        def one(shell, kind):
+            with World(shell, pkg=kind) as w, site() as base:
+                w.has_package("1.2.0")
+                stop = {"deb": "Enabled: no"}.get(kind, "enabled=0")
+                self.ok(w.run("install", "--yes", "--version", "1.0.0", base=base), 0, "Your system's next update brings the newest version again. "
+                        f'To stay with 1.0.0, write "{stop}" in {SOURCES[kind]}.', no=(self.COMES,))
+
+        self.everywhere(one)
+
+    def test_where_none_fits(self):
+        """No folder for the source file, or a package that has no key: the install is good, and adds nothing."""
+        def one(shell, kind):
+            folder = os.path.dirname(SOURCES[kind])
+            with World(shell, pkg=kind) as w, site() as base:
+                os.rmdir(w.dir + folder)
+                self.ok(w.run("install", "--yes", script=R2.script, base=base), 0,
+                        "New versions don't come with your system's updates. To upgrade, run backotter-get install.", no=("adds BackOtter",))
+                self.assertFalse(w.there(folder))
+                self.ok(w.run("install", "--yes", base=base), 0, "is up to date")
+            with World(shell, pkg=kind) as w, site() as base:
+                w.write("/world/put", PUT + f"rm {KEY_FILE}\n")
+                self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, "New versions don't come with")
+                self.assertEqual(w.names(folder), [])
+                self.ok(w.run("install", "--yes", base=base), 0, "is up to date")
+
+        self.everywhere(one)
+
+    def test_rpms_keys(self):
+        """Every install leaves the package's keys alone in rpm, of those with our name; a removal leaves none."""
+        others = "bbbb2222-10 BackOtter packages 2\ncccc3333-10 Another <a@b>\ndddd4444-10 My BackOtter packages\n"
+        old = "eeee5555-10 BackOtter packages\nffff6666-10 BackOtter packages\n"
+        caches = [f"/var/cache/{d}/backotter-1a2b" for d in ("dnf", "libdnf5")]
+
+        def one(job):
+            shell, kind, fails = job
+            with World(shell, pkg=kind) as w, site() as base:
+                w.has_package("1.0.0")
+                w.write("/world/db/keys", old + others)
+                for d in caches:
+                    w.write(f"{d}/pubring/x", "x")
+                w.write("/var/cache/dnf/fedora-1a2b/x", "x")
+                if fails:
+                    w.write("/world/rpm-e-fails", "")
+                r = self.ok(w.run("install", "--yes", base=base), 0, self.COMES, no=("an old way",))
+                self.assertEqual(sorted(w.read("/world/db/keys").splitlines()), sorted((KEY + others).splitlines()), r)
+                self.assertEqual(bool(w.calls("rpmkeys")), fails)
+                self.assertEqual([d for d in caches if w.there(d)], [])
+                self.assertTrue(w.there("/var/cache/dnf/fedora-1a2b/x"))
+                self.ok(w.run("remove", "--yes"), 0, "BackOtter is removed.")
+                self.assertEqual(sorted(w.read("/world/db/keys").splitlines()), sorted(others.splitlines()))
+
+        both([(s, k, f) for s in SHELLS for k in ("dnf", "zypper") for f in (False, True)], one)
+
+    def test_rpm_keeps_or_takes_no_key(self):
+        def one(shell, kind):
+            with World(shell, pkg=kind) as w, site() as base:
+                w.write("/world/no-import", "")
+                self.ok(w.run("install", "--yes", script=R2.script, base=base), 1, "rpm: no import", self.NOT_YET)
+                self.is_whole(w, P, "1.2.0")
+                self.assertFalse(w.there(SOURCES[kind]))
+                os.unlink(w.dir + "/world/no-import")
+                self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, self.COMES)
+                for n in ("rpm-e-fails", "no-delete"):
+                    w.write("/world/" + n, "")
+                with site(R3) as new:
+                    self.ok(w.run("install", "--yes", base=new), 1, "rpmkeys: it stays", self.NOT_YET.replace("1.2.0", "1.10.0"))
+                    self.is_whole(w, P, "1.10.0")
+                self.ok(w.run("remove", "--yes"), 0, "rpm still has BackOtter's key", "BackOtter is removed.")
+            # Where the source file is there already, the next run also finds that rpm lacks the key.
+            with World(shell, pkg=kind) as w, site() as base:
+                w.has_package("1.0.0")
+                w.write("/world/no-import", "")
+                self.ok(w.run("install", "--yes", base=base), 1, self.NOT_YET)
+                os.unlink(w.dir + "/world/no-import")
+                self.ok(w.run("install", "--yes", base=base), 0, "is up to date", no=("doesn't get",))
+                self.assertEqual(w.read("/world/db/keys"), KEY)
+
+        self.everywhere(one, ("dnf", "zypper"))
+
+    def test_an_old_key_beside_an_up_to_date_package(self):
+        """The package manager alone brought the new version: the old key, perhaps a stolen one, goes all the same."""
+        old = "eeee5555-10 BackOtter packages\n"
+
+        def one(job):
+            shell, kind, keys, off = job
+            with World(shell, pkg=kind) as w, site() as base:
+                w.has_package("1.2.0").has_settings(P)
+                w.write("/world/db/keys", keys)
+                if off:
+                    w.write(SOURCES[kind], w.read(SOURCES[kind]).replace("enabled=1", "enabled=0"))
+                before = {p: v for p, v in w.state().items() if p.startswith(("/etc", "/usr"))}
+                with open(w.dir + RUN_LOCK) as f:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                    self.ok(w.run("install", "--yes", base=base), 4, "is running now")
+                self.assertEqual(w.read("/world/db/keys"), keys)
+                self.ok(w.run("install", base=base), 0, "BackOtter 1.2.0 of 2026-12-29 is up to date.", no=("doesn't get", "[Y/n]"))
+                self.assertEqual(w.read("/world/db/keys"), KEY)
+                self.assertEqual({p: v for p, v in w.state().items() if p.startswith(("/etc", "/usr"))}, before)
+                self.assertEqual([c for c in w.calls() if c.startswith((kind, "apt-get"))], [] if off else [self.FETCH[kind]])
+                w.write("/world/no-import", "")
+                self.ok(w.run("install", "--yes", base=base), 1, "rpm: no import", self.NOT_YET, no=("is up to date",))
+
+        both([(s, k, x, o) for s in SHELLS for k in ("dnf", "zypper") for x in (old, old + KEY) for o in (False, True)], one)
+
+    def test_the_key_file_is_gone(self):
+        """The same version is put in again, which brings the key file back."""
+        def one(job):
+            shell, kind, data = job
+            with World(shell, pkg=kind) as w, site() as base:
+                w.has_package("1.2.0").has_settings(P)
+                os.unlink(w.dir + KEY_FILE)
+                if data is not None:
+                    w.write(KEY_FILE, data)
+                self.ok(w.run("install", "--yes", base=base), 0, "BackOtter 1.2.0 is installed.", self.COMES, no=("is up to date",))
+                self.assertIn(KEY, w.read(KEY_FILE))
+                self.ok(w.run("install", "--yes", base=base), 0, "is up to date")
+
+        both([(s, k, d) for s in SHELLS for k in SOURCES for d in (None, "")], one)
+
+    def test_a_system_that_takes_only_known_keys(self):
+        """rpm has the key before the package comes.  Without cpio the manager refuses; elsewhere nothing is lost."""
+        def one(shell, kind):
+            for strict, cpio in ((True, True), (True, False), (False, False)):
+                with World(shell, pkg=kind) as w, site() as base:
+                    if strict:
+                        w.write("/world/strict", "")
+                    if not cpio:
+                        os.unlink(w.dir + "/usr/bin/cpio")
+                    r = w.run("install", "--yes", script=R2.script, base=base)
+                    if strict and not cpio:
+                        self.ok(r, 1, "its key isn't known", f"{kind} failed")
+                    else:
+                        self.ok(r, 0, self.COMES, no=("cpio",))
+                        self.assertEqual(w.read("/world/db/keys"), KEY)
+
+        self.everywhere(one, ("dnf", "zypper"))
+
+    def test_the_list_cannot_be_loaded(self):
+        def one(shell, kind):
+            with World(shell, pkg=kind) as w, site() as base:
+                w.write("/world/refresh-status", "1\n")
+                self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, "BackOtter's package list couldn't be loaded now", self.COMES)
+                self.assertTrue(w.there(SOURCES[kind]))
+
+        self.everywhere(one, ("dnf", "zypper"))
+
+    def test_the_plain_programs(self):
+        """To them the source file goes, and rpm's key; back to the package both come."""
+        def one(shell, kind):
+            with World(shell, pkg=kind) as w, site() as base:
+                w.has_package("1.2.0")
+                self.ok(w.run("install", "--yes", "--tarball", base=base), 0, no=(self.COMES, "your system's updates"))
+                self.assertEqual((w.names(os.path.dirname(SOURCES[kind])), w.there(KEY_FILE), w.read("/world/db/keys")), ([], False, ""))
+                self.ok(w.run("install", "--yes", "--package", base=base), 0, self.COMES)
+                self.assertEqual((w.there(SOURCES[kind]), w.there(KEY_FILE)), (True, True))
+
+        self.everywhere(one)
 
 
 # ---- 6. What root trusts ----
@@ -1505,7 +1813,7 @@ class Root(LinuxCase):
                 folder = "/home/u/from"
                 os.mkdir(w.dir + folder)
                 for n in (R2.deb, R2.tar, R2.image, "latest.json", "latest.json.minisig"):
-                    shutil.copy(os.path.join(R2.folder, n), w.dir + folder)
+                    shutil.copy(R2.at(n), w.dir + folder)
                 for words, said in (
                     (["install", "deb", folder, R2.image, "1.2.0", "no", "signed"], f"The release doesn't list {R2.image}"),
                     (["install", "deb", folder, R2.deb, "1.3.0", "no", "signed"], f"The release doesn't list {R2.deb}"),
@@ -1514,8 +1822,10 @@ class Root(LinuxCase):
                     (["image-kept", folder, "../../x", "1.2.0", "no"], "The release doesn't list ../../x"),
                     (["other"], "no such action"),
                 ):
-                    self.ok(w.run("", *words, script=root_text()), 9, said)
+                    self.ok(w.run("", "https://kotter.dev", *words, script=root_text()), 9, said)
                     self.is_whole(w, P, "1.0.0")
+                for address in ("http://x\nSigned-By: /tmp/k", "http://x y", "http://x/$y", "http://x%0a"):
+                    self.ok(w.run("", address, "finish", "deb", script=root_text()), 9, "not an address")
                 self.assertFalse([c for c in w.calls() if c.startswith("apt-get")])
 
         self.in_shells(one)
@@ -1614,8 +1924,8 @@ class Root(LinuxCase):
 # ---- The image ----
 
 class Image(LinuxCase):
-    def get(self, w, base, *words, status=0, args=(), **kw):
-        return self.ok(w.run("image", "--yes", *args, base=base, **kw), status, *words)
+    def get(self, w, base, *words, status=0, args=(), no=(), **kw):
+        return self.ok(w.run("image", "--yes", *args, base=base, **kw), status, *words, no=no)
 
     def is_kept(self, w, r):
         v = r.image_version
@@ -1630,7 +1940,7 @@ class Image(LinuxCase):
             shell, kind = job
             with World(shell, pkg=kind) as w, site() as base:
                 (w.has_tarball if kind == "none" else w.has_package)("1.2.0")
-                self.get(w, base, f"sudo cp {CACHE}/1.2.0/{R2.image} .", "BackOtter can't write the stick yet")
+                self.get(w, base, "it belongs on a USB stick", f"To write a stick later: sudo bko-backup stick write {CACHE}/1.2.0/{R2.image}\n")
                 self.is_kept(w, R2)
                 self.assertEqual((w.names(CACHE), w.names(D)), ([".lock", "1.2.0"], [".lock", "latest.json", "latest.json.minisig"]))
                 n = len(base.lines)
@@ -1690,6 +2000,24 @@ class Image(LinuxCase):
 
         self.in_shells(one)
 
+    def test_one_of_an_earlier_version(self):
+        """A release may offer an earlier one's image: it is fetched from that version's folder, and kept under it."""
+        r = Release(os.path.join(TMP, "earlier"), "1.2.0", 5, image="1.0.0")
+
+        def one(job):
+            shell, installed = job
+            with World(shell) as w, site(r) as base:
+                if installed:
+                    w.has_package("1.2.0")
+                    self.get(w, base)
+                    self.is_kept(w, r)
+                else:
+                    self.get(w, base, script=r.script)
+                    self.assertEqual(rd(f"{w.dir}/home/u/{r.image}", "rb"), r.data[r.image])
+                self.assertEqual(base.lines[-1].split()[0], f"/release/1.0.0/{r.image}")
+
+        both([(s, i) for s in SHELLS for i in (True, False)], one)
+
     def test_two_are_kept(self):
         def one(shell):
             with World(shell) as w:
@@ -1738,6 +2066,67 @@ class Image(LinuxCase):
             self.is_kept(w, R2)
             self.assertEqual(w.names(CACHE), [".lock", "1.2.0"])
 
+    # The stick: asked for at a terminal only, and bko-backup's own answer is the script's.
+    ASKED = "Write it to a USB stick now? That erases the stick. Plug it in first. [y/N]"
+    LATER = "To write a stick later: sudo bko-backup stick write "
+
+    def test_the_stick_is_offered(self):
+        def one(job):
+            shell, kind = job
+            with World(shell, pkg=kind) as w, site() as base:
+                (w.has_tarball if kind == "none" else w.has_package)("1.2.0")
+                image = f"{CACHE}/1.2.0/{R2.image}"
+                first = [("Download it?", "y")]
+                for answer in ("", "n", "what", "EOF"):
+                    asked = [*first, (self.ASKED, answer)] + ([(self.ASKED, "no")] if answer == "what" else [])
+                    self.ok(w.run("image", base=base, tty=asked), 0, f"{self.LATER}{image}\n")
+                    first = []
+                self.get(w, base, f"{self.LATER}{image}\n", no=("[y/N]",))
+                self.get(w, base, f"{self.LATER}{image}\n", no=("[y/N]",), tty=[])
+                self.assertEqual(w.calls(" stick "), [])
+                w.has_settings()
+                self.ok(w.run("image", base=base, tty=[(self.ASKED, "y")]), 0, "As root: writing the USB stick.", "STICK HAS THE TERMINAL",
+                        no=(self.LATER,))
+                self.assertEqual(w.calls(" stick "), [f"{T if kind == 'none' else P}/bko-backup umask=0022 stick write {image}"])
+
+        both([(s, k) for s in SHELLS for k in ("deb", "none")], one)
+
+    def test_what_became_of_the_stick(self):
+        def one(job):
+            shell, status = job
+            with World(shell) as w, site() as base:
+                w.has_package("1.2.0")
+                w.write("/world/stick-status", f"{status}\n")
+                r = w.run("image", base=base, tty=[("Download it?", "y"), (self.ASKED, "yes")])
+                self.ok(r, 1 if status == 5 else status)
+                self.assertEqual(self.LATER in r.err, status not in (0, 5), r)
+                self.is_kept(w, R2)
+
+        both([(s, n) for s in SHELLS for n in (0, 1, 2, 3, 4, 5)], one)
+
+    def test_ctrl_c_at_the_stick_is_bko_backups(self):
+        def one(shell):
+            with World(shell) as w, site() as base:
+                w.has_package("1.2.0")
+                w.write("/world/stick-waits", "")
+                self.ok(w.run("image", base=base, tty=[("Download it?", "y"), (self.ASKED, "y"), ("Type ERASE", "INT")]), 1,
+                        "the stick stopped", self.LATER)
+                self.ok(w.run("image", base=base, tty=[(self.ASKED, "INT")]), 130, no=(self.LATER,))
+
+        self.in_shells(one)
+
+    def test_a_bko_backup_that_cannot_write_sticks(self):
+        def one(shell):
+            with World(shell) as w, site() as base:
+                w.has_package("1.2.0")
+                w.write("/world/no-stick-write", "")
+                self.ok(w.run("image", base=base, tty=[("Download it?", "y")]), 0,
+                        "can't write a stick yet. Upgrade it, then run this again: backotter-get install", no=("[y/N]", self.LATER))
+                self.assertEqual(w.calls(" stick "), [])
+                self.is_kept(w, R2)
+
+        self.in_shells(one)
+
     def test_to_a_folder(self):
         def one(shell):
             with World(shell) as w, site() as base:
@@ -1745,7 +2134,9 @@ class Image(LinuxCase):
                 os.makedirs(w.dir + "/home/u/a b")
                 self.get(w, base, "is /home/u/a b/" + R2.image, args=("--to", "a b"))
                 self.assertEqual(w.names("/home/u/a b"), [R2.image])
-                self.get(w, base, "xz -d", args=("--platform", "freebsd"))
+                itself = "can write the stick itself once it is installed: backotter-get image"
+                self.get(w, base, "is here already", itself, args=("--to", "a b"))
+                self.get(w, base, "xz -d", args=("--platform", "freebsd"), no=(itself,))
                 self.get(w, base, "no rescue image for haiku on amd64 yet", args=("--platform", "haiku"))
                 self.assertEqual((w.names(CACHE), w.names("/home/u")), ([".lock"], [".cache", "a b", R2.xz]))
 
@@ -1823,7 +2214,7 @@ class Remove(LinuxCase):
     def test_what_a_cut_rpm_left(self):
         """rpm writes NAME;NUMBER first; a killed one's stays, until the script has worked with rpm again."""
         left = [f"{P}/bko-holt;5f1c2d3e", f"{P}/SHA256SUMS;0a0b0c0d", "/usr/bin/backotter-get;5f1c2d3e", "/usr/sbin/bko-backup;5f1c2d3e",
-                "/usr/share/licenses/backotter/LICENSE;5f1c2d3e"]
+                "/usr/share/licenses/backotter/LICENSE;5f1c2d3e", KEY_FILE + ";5f1c2d3e"]
         for pkg in ("dnf", "zypper"):
             with self.subTest(pkg=pkg), World(pkg=pkg) as w, site() as base:
                 w.has_package("1.0.0")
@@ -1836,7 +2227,7 @@ class Remove(LinuxCase):
                 for p in left:
                     w.write(p, "x")
                 self.ok(w.run("remove", "--yes"), 0, "BackOtter is removed.")
-                self.assertEqual([p for p in [*left, P, "/usr/share/licenses/backotter"] if w.there(p)], [])
+                self.assertEqual([p for p in [*left, P, "/usr/share/licenses/backotter", "/usr/share/backotter"] if w.there(p)], [])
 
     def test_what_goes_and_what_stays(self):
         def one(job):
@@ -1890,6 +2281,20 @@ class Remove(LinuxCase):
                     self.assertFalse(w.there(SERVICE))
                     self.assertEqual((w.names("/usr/local/lib"), w.names("/usr/local/sbin")), ([], []))
                     self.ok(w.run("remove", "--yes"), 0, "isn't installed here")
+
+        self.in_shells(one)
+
+    def test_a_key_that_the_package_manager_left(self):
+        def one(shell):
+            with World(shell, pkg="dnf") as w:
+                w.write("/world/db/keys", KEY + "cccc3333-10 Another <a@b>\n")
+                self.ok(w.run("remove", "--yes"), 0, "what is left of it here", "BackOtter is removed.")
+                self.assertEqual(w.read("/world/db/keys"), "cccc3333-10 Another <a@b>\n")
+                self.ok(w.run("remove", "--yes"), 0, "isn't installed here")
+                w.write("/world/db/keys", KEY)
+                for n in ("rpm-e-fails", "no-delete"):
+                    w.write("/world/" + n, "")
+                self.ok(w.run("remove", "--yes"), 0, "rpm still has BackOtter's key")
 
         self.in_shells(one)
 
@@ -2061,7 +2466,7 @@ class BecomingRoot(LinuxCase):
             with World(shell, sudo=(tool,)) as w, site() as base:
                 self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, f"To set up backups: {tool} bko-backup setup")
                 self.assertEqual(w.calls(tool + " "), [f"{tool} /bin/sh"])
-                self.ok(w.run("image", "--yes", base=base), 0, f"get a copy: {tool} cp")
+                self.ok(w.run("image", "--yes", base=base), 0, f"later: {tool} bko-backup stick write")
 
         both([(s, t) for s in SHELLS for t in ("sudo", "doas", "run0")], one)
 
@@ -2107,6 +2512,9 @@ class Killed(LinuxCase):
     CASES = {
         "first deb": ("deb", lambda w: w, ["install"], "R2"),
         "first tarball": ("none", lambda w: w, ["install"], "R2"),
+        "first rpm": ("zypper", lambda w: w, ["install"], "R2"),
+        "its source file": ("dnf", lambda w: Killed.no_source(w.has_package("1.2.0")), ["install"], "R2"),
+        "an old key": ("dnf", lambda w: Killed.old_key(w.has_package("1.2.0")), ["install"], "R2"),
         "upgrade deb": ("deb", lambda w: w.has_package("1.0.0").has_settings(P), ["install"], "R2"),
         "upgrade rpm": ("dnf", lambda w: w.has_package("1.0.0").has_settings(P), ["install"], "R2"),
         "upgrade tarball": ("none", lambda w: w.has_tarball("1.0.0").has_settings(T), ["install"], "R2"),
@@ -2114,12 +2522,23 @@ class Killed(LinuxCase):
         "to the tarball": ("deb", lambda w: w.has_package("1.0.0").has_settings(P), ["install", "--tarball"], "R2"),
         "cron, to the package": ("deb", lambda w: w.has_tarball("1.2.0").has_settings(T, True), ["install", "--package"], "R2"),
         "remove deb": ("deb", lambda w: w.has_package("1.2.0").has_settings(P), ["remove"], "R2"),
+        "remove rpm": ("dnf", lambda w: w.has_package("1.2.0").has_settings(P), ["remove"], "R2"),
         "remove tarball": ("none", lambda w: w.has_tarball("1.2.0").has_settings(T), ["remove"], "R2"),
         "remove both": ("deb", lambda w: w.has_tarball("1.2.0").has_package("1.2.0").has_settings(T), ["remove"], "R2"),
         "image": ("deb", lambda w: Killed.images(w.has_package("1.2.0")), ["image"], "R2"),
         "image renewed": ("deb", lambda w: Killed.old_signature(w.has_package("1.2.0")), ["image"], "R2"),
         "try": ("deb", lambda w: w, ["try"], "R2"),
     }
+
+    @staticmethod
+    def no_source(w):
+        os.unlink(w.dir + SOURCES[w.pkg])
+        return w
+
+    @staticmethod
+    def old_key(w):
+        w.write("/world/db/keys", "eeee5555-10 BackOtter packages\n")
+        return w
 
     @staticmethod
     def images(w):
@@ -2143,6 +2562,9 @@ class Killed(LinuxCase):
         state = {p: v for p, v in w.state().items() if not p.startswith(D + "/latest.json") and p != f"{STATE}/release-seen"}
         if STATE + "/config.json" not in state:
             state.pop(STATE, None)
+        for p in SOURCES.values():   # (each run's server has another port)
+            if p in state:
+                state[p] = state[p][0], re.sub(r":\d+/", ":PORT/", w.read(p))
         # A removal that was killed at its very end leaves root's empty folder: the next one finds nothing to remove.
         if w.names(CACHE) in ([], [".lock"]) or w.names("/var/cache/backotter") == []:
             state = {p: v for p, v in state.items() if not p.startswith("/var/cache/backotter")}

@@ -34,6 +34,8 @@ STAMP = "var/lib/systemd/timers/stamp-bko-backup.timer"
 CRON = "etc/cron.d/bko-backup"
 LOCK = "run/backotter/bko-backup.lock"
 STATE = "var/lib/backotter"
+SOURCES = {"etc/apt/sources.list.d/backotter.sources": "backotter.sources", "etc/zypp/repos.d/backotter.repo": "backotter.repo",
+           "etc/yum.repos.d/backotter.repo": "backotter.repo"}
 UNITS = {SERVICE, TIMER, WANTS, STAMP}
 
 CALLS = ["--quiet stop bko-backup.timer", "daemon-reload", "--quiet reset-failed bko-backup.service"]
@@ -247,6 +249,20 @@ class Remove(Case):
     def test_never_set_up(self):
         for shell, args in self.each("remove", "0"):
             self.gone(World(self), shell, args, "", [], set())
+
+    def test_the_source_file(self):
+        """It goes without a word, and another one stays.  (None: every other test.)"""
+        for path, ours in SOURCES.items():
+            ours = rd(os.path.join(WT, "stick", ours))
+            # As `zypper mr -d` writes it: no comment, and one slash.
+            zypper = re.sub(r"(?m)^#.*\n", "", ours).replace("enabled=1", "enabled=0").replace("file:///", "file:/")
+            own = ours.replace("/usr/share/backotter/backotter-packages.asc", "/etc/keys/own.asc")
+            for text, gone in ((ours, {path}), (zypper, {path}), (own, set())):
+                for shell, args in self.each("remove", "0", "upgrade 0.2.1", "1"):
+                    w = World(self)
+                    w.put(path, text)
+                    w.put(os.path.join(os.path.dirname(path), "other.repo"), "[other]\n")
+                    self.gone(w, shell, args, "", [], gone if args[0] in ("remove", "0") else set())
 
     def test_what_stays_is_said(self):
         """run() holds the state folder to be as it was; the text names all that stays."""

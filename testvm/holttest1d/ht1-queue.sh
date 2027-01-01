@@ -64,7 +64,15 @@
 # say how many work there at once.
 # Nothing new starts while a job of ours waits for its room, so ours wait in
 # cmp-run.sh's line one at a time (every 30 min of it is logged, with the
-# ledger).  BASEPORT is 2600: a job's port is a free one in 2600-2689
+# ledger).  In mode overflow one that has waited LINEWAIT_MIN minutes (default
+# 30) there for the RAM disk has its place worked out again, once a minute
+# (move_waiting): with an SSD slot and room for it on the SSD by now, and still
+# none in the RAM disk, it leaves the line and goes back on top of the todo, no
+# failure and with no done row, to be started on the SSD; else it keeps its
+# place in line (a +img line always does).  Until 2027-01-01 a place was for
+# good: clementi's ubuntu24-luks (D 9, its ceiling) waited 8 h, and the whole
+# run with it, for a RAM disk that 9 MB of leftovers kept at 8.9, beside a free
+# SSD slot.  BASEPORT is 2600: a job's port is a free one in 2600-2689
 # (2690-2699 are for runs by hand).
 # Nothing new starts while the CPU (k10temp Tctl, or coretemp's) is at 90 C or more, or less
 # than MINFREE_GB (default 80; a failed run is moved there) is free on
@@ -288,6 +296,9 @@ RSLOTS=${HOLT_RAM_SLOTS:-${tram:-}} SSLOTS=${HOLT_SSD_SLOTS:-${tssd:-}}
 RSLOTS=$((10#$RSLOTS)) SSLOTS=$((10#$SSLOTS))
 [[ $MINFREE_GB =~ ^[0-9]+$ ]] || die "MINFREE_GB: a number of GB"
 MINFREE_GB=$((10#$MINFREE_GB))
+LINEWAIT_MIN=${LINEWAIT_MIN:-30}
+[[ $LINEWAIT_MIN =~ ^[0-9]+$ ]] || die "LINEWAIT_MIN: whole minutes in cmp-run.sh's line before a job's place is worked out again"
+LINEWAIT_MIN=$((10#$LINEWAIT_MIN))
 [[ $BIG_GIB =~ $NUM_RE ]] || die "BIG_GIB: a number of GiB"
 [[ $RAM == [01] ]] || die "HT_RAM: 1 (in RAM, the default) or 0 (on /bkoscratch)"
 # Any other HT_ setting (debugging, a test hook) would change every job's run
@@ -609,7 +620,7 @@ where="in RAM"; ((RAM)) || where="on /bkoscratch (HT_RAM=0)"
 ((RAM)) && where+=", scratch_mode $MODE$MODE_WHY"
 ((RAM)) && [[ $MODE == overflow ]] && where+=" ($RSLOTS RAM slots, $SSLOTS SSD slots: a line in a free RAM slot when its D fits the RAM disk now, else in a free SSD slot, else not now)"
 say "start: run $RUN, ports $BASE-$((BASE + 89)), at most $MAX, queue ${QHOST:-here}, $HERE/ht1.sh, $where"
-say "env: $(env | grep -E '^(HT_[A-Za-z0-9_]*|T2_[A-Za-z0-9_]*|BIG_GIB|MINFREE_GB|ONLY_ELSEWHERE|NEEDS_ZFS|CMP_RUN|DISK_OVER|SCRATCH_MODE|HOLT_RAM_SLOTS|HOLT_SSD_SLOTS)=' | sort | tr '\n' ' ')"
+say "env: $(env | grep -E '^(HT_[A-Za-z0-9_]*|T2_[A-Za-z0-9_]*|BIG_GIB|MINFREE_GB|LINEWAIT_MIN|ONLY_ELSEWHERE|NEEDS_ZFS|CMP_RUN|DISK_OVER|SCRATCH_MODE|HOLT_RAM_SLOTS|HOLT_SSD_SLOTS)=' | sort | tr '\n' ' ')"
 say "binaries: $bins (sha256 ${BINSUM:0:12} of $binfile${hsums:+ and $hsums}); bko-holt $HOLT12 ($HOLTP)"
 echo "ht1-queue: bko-holt $HOLT12 ($HOLTP); log $LOG"
 if [[ $MODE == overflow ]]; then say "big (D >= $BIG_GIB GiB): no turns in mode overflow (a line starts in the RAM disk only when its D fits it now)"
@@ -637,6 +648,7 @@ hr=$(host_runs)
 declare -A JOB=() GVS=() BASEG=() PORT_OF=() PLK=() JD=() JM=() T0=() TA=() WARN=() SIG=() LINE_OF=() JR=()   # per slot
 NEWPORT="" NEWLK="" WHY="" paused=0 newbig=0 changed=0 BROKE="" QUICK="" NQUICK=0
 IDLE_AT="" POPFAILS=0 POPFAIL_T0=0   # idle_done's last read (SECONDS); the pops failed in a row with no job of ours, since
+LOOKED=-60   # move_waiting's last look (SECONDS)
 POPFAIL_S=600   # a pop failing for this long (s) with no job of ours ends the runner
 # A runner that ends (TERM, INT, HUP, or its own exit) resumes the jobs it
 # paused: stopped, they would hold their reservations forever.  (A kill -9
@@ -682,11 +694,24 @@ pop() {  # NOBIG RUNS -> a todo line, @SKIPPED or @EMPTY; anything else is a fai
 }
 # cmp-run.sh --free's "after" figures, "DISK MEM": the room a new --reserve
 # would be offered right now (the RAM disk's and the memory's, those in its
-# line counted); rc 1 when it can't say.
-ram_room() {
-    local fr ad am
+# line counted); rc 1 when it can't say.  With PID, a waiter in that line:
+# the room at its own place there, those before it counted and not itself nor
+# those behind; with -PID, the room a new --reserve would have with PID gone
+# from the line (both by cmp-run.sh's own after_line, cut out of it as drive.py
+# does, on --free's first figures; rc 1 too when PID has no row in the line).
+ram_room() {  # [PID|-PID]
+    local fr ad am w me=${1:-} p; p=${me#-}
     fr=$("$CMP_RUN" --free 2>/dev/null) || return 1
-    read -r _ ad am < <(sed -n '3p' <<<"$fr")
+    if [[ -z $me ]]; then read -r _ ad am < <(sed -n '3p' <<<"$fr")
+    else
+        w=$(cat /mnt/bko-ram/.reserve.wait 2>/dev/null) && grep -q "^$p " <<<"$w" || return 1
+        [[ $me != -* ]] || { me=0; w=$(sed "/^$p /d" <<<"$w"); }
+        read -r ad am < <(sed -n '1p' <<<"$fr")
+        read -r ad am _ < <(eval "$(sed -n '/^after_line()/,/^}/p' "$CMP_RUN")"
+                            after_line "$me" "$ad" "$am" "$(cat /mnt/bko-ram/.reserve 2>/dev/null)" "$w" 2>/dev/null)
+        [[ ${ad:-} != -* ]] || ad=0.0   # (held back for: under 0, as --free floors it)
+        [[ ${am:-} != -* ]] || am=0.0
+    fi
     [[ ${ad:-} =~ $NUM_RE && ${am:-} =~ $NUM_RE ]] || return 1
     echo "$ad $am"
 }
@@ -758,13 +783,14 @@ place_lines() {
         NF >= 4 { print $1, place($2 + 0, $3 + 0, $4 + 0) }'
 }
 # One line's place (place_lines' answer), with the room read now.  RAM first:
-# on /bkoscratch only a line that can't be in the RAM disk now.
-place() {  # D M VARIANT
+# on /bkoscratch only a line that can't be in the RAM disk now.  PID or -PID:
+# of a job already in cmp-run.sh's line (ram_room's).
+place() {  # D M VARIANT [PID|-PID]
     local RAMROOM="" SSDROOM="" INLINE=1 img=0 a
     [[ $3 != img && $3 != rescue ]] || img=1
     if ((RAM)) && [[ $MODE != ram ]]; then
         SSDROOM=$("$CMP_RUN" --ssd-free 2>/dev/null) && [[ $SSDROOM =~ $NUM_RE ]] || SSDROOM=""
-        [[ $MODE != overflow ]] || RAMROOM=$(ram_room) || RAMROOM=""
+        [[ $MODE != overflow ]] || RAMROOM=$(ram_room "${4:-}") || RAMROOM=""
     fi
     a=$(echo "0 $1 $2 $img" | place_lines) && [[ $a == "0 "?* ]] || { echo ram; return 0; }
     echo "${a#0 }"
@@ -839,19 +865,26 @@ done_row() {  # GV RC D M PORT WAIT RUN: a row of queue/RUN/done (its header fir
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$H" "$@" >> "$Q/done"
 }
 reap() {  # a job whose PID is gone: its exit status to done, its port freed
-    local s rc end w r fd refused
+    local s rc end w r fd refused back
     for s in "${!JOB[@]}"; do
         [[ -e /proc/${JOB[$s]} ]] && continue
         wait "${JOB[$s]}"; rc=$? refused=0
         end=$(date +%s)
         if [[ -n ${TA[$s]} ]]; then w=$(( ${TA[$s]} - ${T0[$s]} )) r=$(( end - ${TA[$s]} )); else w=$(( end - ${T0[$s]} )) r=-; fi
         fd=${PLK[$s]}; exec {fd}>&-
-        # cmp-run.sh refused its --reserve as one that can never fit here (the
-        # ceiling moved since cant_why): not a job that ran, nor a failure.
-        # Back to the todo, never again here; its done row only when it stays taken.
-        if ((rc == 1)) && [[ -z ${TA[$s]} ]] && grep -qE -- '^--reserve(-ssd)? .* can never fit here' "$L/$RUN-${GVS[$s]}.log" 2>/dev/null; then
+        # Two that are no job that ran, nor a failure: back to the todo, with a
+        # done row only when it stays taken.  One move_waiting took out of the
+        # line, to be started again on the SSD; and one whose --reserve
+        # cmp-run.sh refused as one that can never fit here (the ceiling moved
+        # since cant_why), never again here.
+        back=""
+        if [[ ${SIG[$s]:-} == moved ]]; then back="slot $s: left cmp-run.sh's line to work on the SSD (not a failure)"
+        elif ((rc == 1)) && [[ -z ${TA[$s]} ]] && grep -qE -- '^--reserve(-ssd)? .* can never fit here' "$L/$RUN-${GVS[$s]}.log" 2>/dev/null; then
             REFUSED+=("=${LINE_OF[$s]}")
-            if give_back "${LINE_OF[$s]}" "slot $s: cmp-run.sh refused --reserve ${JD[$s]} ${JM[$s]} here (can never fit; not a failure)"; then
+            back="slot $s: cmp-run.sh refused --reserve ${JD[$s]} ${JM[$s]} here (can never fit; not a failure)"
+        fi
+        if [[ -n $back ]]; then
+            if give_back "${LINE_OF[$s]}" "$back"; then
                 unset "JOB[$s]" "GVS[$s]" "BASEG[$s]" "PORT_OF[$s]" "PLK[$s]" "JD[$s]" "JM[$s]" "T0[$s]" "TA[$s]" "WARN[$s]" "SIG[$s]" "LINE_OF[$s]" "JR[$s]"
                 newbig=1; continue
             fi
@@ -859,7 +892,7 @@ reap() {  # a job whose PID is gone: its exit status to done, its port freed
         fi
         done_row "${GVS[$s]}" "$rc" "${JD[$s]}" "${JM[$s]}" "${PORT_OF[$s]}" "$w" "$r"
         say "slot $s: ${GVS[$s]} done, exit $rc (waited $w s, ran $r s)"
-        if ((refused)); then :   # a refused --reserve: no change to the quick failures
+        if ((refused)); then :   # a refused --reserve, or a moved job: no change to the quick failures
         elif ((rc && end - ${T0[$s]} < 60)); then QUICK+=" ${GVS[$s]} (exit $rc)"; ((++NQUICK)); else QUICK="" NQUICK=0; fi
         if ((NQUICK >= 3)) && [[ -z $BROKE ]]; then
             BROKE="$NQUICK jobs in a row failed within 60 s:$QUICK (see $L/$RUN-GV.log)"; say "$BROKE; starting nothing more"
@@ -883,6 +916,26 @@ admitted() {  # a job whose PID has a ledger row has its room; one still in line
             say "  $(df -h /mnt/bko-ram | tail -1)"
         fi
     done 2>/dev/null
+}
+# A job of ours that has waited LINEWAIT_MIN for the RAM disk leaves cmp-run.sh's
+# line for the SSD when place says so now (the header); reap then gives its
+# line back.  Asked twice, its own RAM slot counted as free: at its place in
+# line (its own row there is no reason to find no room), and as launch will ask
+# once it has left, with those now behind it before it, or it could lose its
+# turn and only join the line again.  A +img line's place is never the SSD.
+move_waiting() {
+    local s nm v="" who pl RSFREE SSFREE IDLE
+    [[ $MODE == overflow ]] && s=$(in_line) && [[ -z ${SIG[$s]} ]] && ((${JR[$s]:-$RAM})) || return 0
+    (($(date +%s) - ${T0[$s]} >= LINEWAIT_MIN * 60 && SECONDS - LOOKED >= 60)) || return 0
+    LOOKED=$SECONDS
+    (($(freegb) >= MINFREE_GB)) || return 0   # (nothing starts now: run_loop)
+    nm=${LINE_OF[$s]%%[=%]*}; [[ $nm == *+* ]] && v=${nm#*+}
+    slots_now; RSFREE=1
+    for who in "${JOB[$s]}" "-${JOB[$s]}"; do
+        pl=$(place "${JD[$s]}" "${JM[$s]}" "$v" "$who"); [[ $pl == "ssd "* ]] || return 0
+    done
+    unline "$s" "moved to the SSD after $((($(date +%s) - ${T0[$s]}) / 60)) min in line for --reserve ${JD[$s]} ${JM[$s]} (${pl#ssd })" || return 0
+    SIG[$s]=moved
 }
 # Abort, once per job: one still in line just leaves it (unline); a
 # running one gets SIGTERM to its driver (R/.ht/pid) and the driver's
@@ -969,6 +1022,8 @@ while :; do
     elif (( paused == 1 && t < 85 )); then
         hold CONT; paused=0; say "resumed at ${t} C"
     fi
+    # (Only while this runner starts jobs: a line put back then would not be started again.)
+    if ((${#JOB[@]} && MAX && !paused && !changed && t < 90)) && [[ -z $BROKE && ! -e $Q/abort && ! -e $Q/stop ]]; then move_waiting; fi
     if ((paused)); then waiting paused ""
     elif [[ -e $Q/abort ]]; then waiting abort "abort: ending ${#JOB[@]} jobs, starting none"
     elif [[ -e $Q/stop ]]; then waiting stop "stop: starting nothing more$(stop_why), ${#JOB[@]} running"

@@ -380,7 +380,15 @@ class TestDryRun(Base):
             self.assertIn(f"{h}.verify: backshot1 --on x13 verify {r}", lines)
 
     def test_dry_run_of_the_two_kexec_rows(self):
-        out = self.bs1all("dry-run", "--lanes", "g3", "--only", "bs-alma", "bs-centos", check=0).stdout
+        # Both wait for the laptop that replaces g3 for typed rows, and dry-run skips a waiting row: so a copy of
+        # the committed rows.json where these two don't wait.
+        doc = json.loads(REAL_ROWS.read_text())
+        for r in doc["rows"]:
+            if r["id"] in ("bs-alma", "bs-centos"):
+                r.pop("waiting", None)
+        rows = self.tmp / "rows.json"
+        rows.write_text(json.dumps(doc))
+        out = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "g3", "--only", "bs-alma", "bs-centos", check=0).stdout
         self.assertRegex(out, r"lane g3 .*: 2 rows, est. 125 min")
         self.assertIn("== skipped (0)", out)
         for rid, os_, words in (("bs-alma", "ALMA", ""), ("bs-centos", "CENTOS", "--keep-screen-on HDMI-A-1,HDMI-A-2 ")):
@@ -439,7 +447,8 @@ class TestDryRun(Base):
 
     def test_real_rows_need_a_person_first(self):
         """The committed rows.json: every lane's queue starts with all its rows that need a person, in
-        rows.json's order, and the rest keep theirs (the Aeon canary right after Guix)."""
+        rows.json's order, and the rest keep theirs (the Aeon canary right after Guix).  g3 has none that
+        need a person: it is for hands-free rows only (user, 2026-12-31: its screen can't be relied on)."""
         sys.path.insert(0, str(DRIVER.parent))
         try:
             from importlib.machinery import SourceFileLoader
@@ -456,7 +465,8 @@ class TestDryRun(Base):
             with self.subTest(lane=l):
                 flags = [mod.needs_person(byid[i]) for i in q]
                 self.assertEqual(flags, sorted(flags, reverse=True), q)
-                self.assertTrue(any(flags) and not flags[-1], q)
+                self.assertEqual(any(flags), l != "g3", q)
+                self.assertFalse(flags[-1], q)
                 file_order = [r["id"] for r in doc["rows"] if r["id"] in q]
                 for want in (True, False):
                     self.assertEqual([i for i in q if mod.needs_person(byid[i]) == want],

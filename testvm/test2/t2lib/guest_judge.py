@@ -127,13 +127,13 @@ SLACK_MAP_STALE = "LILO's /boot/map is older than the newest kernel: lilo wasn't
 SLACK_ESP_STALE = "ELILO's EFI/Slackware kernel isn't the newest /boot kernel"
 SLACK_ESP_MISSING = "an image= of EFI/Slackware/elilo.conf isn't on the ESP"
 SLACK_NO_LOADER = "neither LILO's /boot/map nor an ELILO kernel on the ESP"
-# K-pclos (PCLinuxOS, pclinuxos.md): /boot/vmlinuz-K, each with mkinitrd's /boot/initrd-K.img whose
-# init nash runs; check-image.sh marks one without (no-initrd, not-nash).  Each kernel version is a
-# package of its own name, so in-guest.sh removes those beyond the newest two.  That GRUB's default
-# is the newest one's is L-grub's (GRUB_DEFAULT=saved: grubenv's saved_entry).
-NOT_NASH_MARK = "not-nash"
-PCLOS_NO_INITRD = "a kernel without its mkinitrd image /boot/initrd-K.img"
-PCLOS_NOT_NASH = "a kernel whose /boot/initrd-K.img has no nash init"
+# K-pclos (PCLinuxOS, pclinuxos.md): /boot/vmlinuz-K, each with the /boot/initrd-K.img that mkinitrd
+# (its init nash runs) or dracut made; check-image.sh marks one without (no-initrd, unknown-maker).
+# Each kernel version is a package of its own name, so in-guest.sh removes those beyond the newest
+# two.  That GRUB's default is the newest one's is L-grub's (GRUB_DEFAULT=saved: grubenv's saved_entry).
+UNKNOWN_MAKER_MARK = "unknown-maker"
+PCLOS_NO_INITRD = "a kernel without its image /boot/initrd-K.img"
+PCLOS_UNKNOWN_MAKER = "a kernel whose /boot/initrd-K.img is neither mkinitrd's nor dracut's"
 U0 = "not updated yet (u0): frozen by its builder"
 
 
@@ -1454,7 +1454,7 @@ def judge_kernels(sec, checks):
         if lines:
             return Need("FAIL", None, lines)
     if rule == "K-pclos":
-        lines = [why for mark, why in ((NO_INITRD_MARK, PCLOS_NO_INITRD), (NOT_NASH_MARK, PCLOS_NOT_NASH))
+        lines = [why for mark, why in ((NO_INITRD_MARK, PCLOS_NO_INITRD), (UNKNOWN_MAKER_MARK, PCLOS_UNKNOWN_MAKER))
                  if any(x.endswith(" " + mark) for x in ks)]
         if lines:
             return Need("FAIL", None, lines)

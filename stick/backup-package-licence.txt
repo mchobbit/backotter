@@ -1,6 +1,6 @@
 BackOtter: https://kotter.dev/
 
-Three programs are in this package, in /usr/libexec/backotter:
+Its three programs for Linux, and their licences:
 
 bko-backup and bko-holt
     Copyright (C) BackOtter <https://kotter.dev/>
@@ -21,8 +21,9 @@ minisign-verify, a Rust library built into bko-backup
     Copyright (c) 2009-2013 Mozilla Foundation
     Licence: MIT, for both.  Its text is the second one below.
 
-The other Rust libraries built into the three programs have licences of their
-own.  They aren't listed here yet.
+What else is built into the three programs comes after the two texts below,
+with its licences: first what the compilers add, then the Rust libraries in
+rustic-bko.
 
 ------------------------------------------------------------------------------
 

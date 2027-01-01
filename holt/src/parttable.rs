@@ -973,6 +973,8 @@ pub const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
 pub const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
 /// Extended boot loader partition: /boot, next to an ESP.
 pub const XBOOTLDR: &str = "bc13c2ff-59e6-4262-a352-b275fd6f7172";
+/// `DragonFly`'s slice with a disklabel64.
+pub const DRAGONFLY_LABEL64: &str = "3d48ce54-1d16-11dc-8696-01301bb8a9f5";
 pub const MS_BASIC_DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
 
 /// GPT and MBR types of partitions that hold nothing to back up, so nothing
@@ -986,13 +988,14 @@ pub const NOTHING_TO_BACK_UP: &[&str] = &[
     "e3c9e316-0b5c-4db8-817d-f92df00215ae",
     // The small one ZFS puts last on a disk it is given whole.
     "6a945a3b-1dd2-11b2-99a6-080020736631",
-    // Swap: Linux's (GPT, MBR), FreeBSD's, MidnightBSD's, NetBSD's and
-    // Solaris's.
+    // Swap: Linux's (GPT, MBR), FreeBSD's, MidnightBSD's, NetBSD's,
+    // DragonFly's and Solaris's.
     "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
     "0x82",
     "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
     "85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7",
     "49f48d32-b10e-11dc-b99b-0019d1879648",
+    "9d58fdbd-1ca5-11dc-8817-01301bb8a9f5",
     "6a87c46f-1dd2-11b2-99a6-080020736631",
     // An MBR's extended partitions.
     "0x05",
@@ -1046,6 +1049,16 @@ const GPT_TYPES: &[(&str, &str)] = &[
     ("516e7cb4-6ecf-11d6-8ff8-00022d09712b", "FreeBSD data"),
     ("516e7cb5-6ecf-11d6-8ff8-00022d09712b", "FreeBSD swap"),
     ("516e7cb6-6ecf-11d6-8ff8-00022d09712b", "FreeBSD UFS"),
+    // DragonFly's (sys/gpt.h).
+    ("9d087404-1ca5-11dc-8817-01301bb8a9f5", "DragonFly Label32"),
+    ("9d58fdbd-1ca5-11dc-8817-01301bb8a9f5", "DragonFly Swap"),
+    ("9d94ce7c-1ca5-11dc-8817-01301bb8a9f5", "DragonFly UFS1"),
+    ("9dd4478f-1ca5-11dc-8817-01301bb8a9f5", "DragonFly Vinum"),
+    ("dbd5211b-1ca5-11dc-8817-01301bb8a9f5", "DragonFly CCD"),
+    (DRAGONFLY_LABEL64, "DragonFly Label64"),
+    ("bd215ab2-1d16-11dc-8696-01301bb8a9f5", "DragonFly Legacy"),
+    ("61dc63ac-6e38-11dc-8513-01301bb8a9f5", "DragonFly HAMMER"),
+    ("5cbb9ad1-862d-11dc-a94d-01301bb8a9f5", "DragonFly HAMMER2"),
     ("516e7cba-6ecf-11d6-8ff8-00022d09712b", "FreeBSD ZFS"),
     ("85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD boot"),
     ("85d5e45a-237c-11e1-b4b3-e89a8f7fc3a7", "MidnightBSD data"),
@@ -2366,6 +2379,11 @@ mod tests {
             ("426f6f74", "Apple boot"), ("83bd6b9d", "FreeBSD boot"),
             ("516e7cb4", "FreeBSD data"), ("516e7cb5", "FreeBSD swap"),
             ("516e7cb6", "FreeBSD UFS"), ("516e7cba", "FreeBSD ZFS"),
+            ("9d087404", "DragonFly Label32"), ("9d58fdbd", "DragonFly Swap"),
+            ("9d94ce7c", "DragonFly UFS1"), ("9dd4478f", "DragonFly Vinum"),
+            ("dbd5211b", "DragonFly CCD"), ("3d48ce54", "DragonFly Label64"),
+            ("bd215ab2", "DragonFly Legacy"), ("61dc63ac", "DragonFly HAMMER"),
+            ("5cbb9ad1", "DragonFly HAMMER2"),
             ("85d5e45e", "MidnightBSD boot"), ("85d5e45a", "MidnightBSD data"),
             ("85d5e45b", "MidnightBSD swap"), ("0394ef8b", "MidnightBSD UFS"),
             ("85d5e45d", "MidnightBSD ZFS"),
@@ -2443,6 +2461,7 @@ mod tests {
             "FreeBSD swap",
             "MidnightBSD swap",
             "49f48d32-b10e-11dc-b99b-0019d1879648", // NetBSD's swap
+            "DragonFly Swap",
             "Solaris swap",
             "Extended",
             "W95 Ext'd (LBA)",

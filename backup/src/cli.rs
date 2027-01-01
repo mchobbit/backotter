@@ -11,6 +11,8 @@ usage:
   bko-backup status [--json]
   bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
   bko-backup stick repair [--stick ID]
+  bko-backup stick write [--manifest FILE] [--device /dev/X] IMAGE   erase a USB stick and
+                                  write the rescue image to it (asks first)
   bko-backup check [--full] [--repair]
   bko-backup prune [--dry-run]   drop old backups now, free their room
   bko-backup verify-release [--older] [--list] MANIFEST [FILE...]   check a release's signature and files
@@ -50,6 +52,11 @@ pub enum Command {
     },
     StickRepair {
         stick: Option<String>,
+    },
+    StickWrite {
+        image: String,
+        manifest: Option<String>,
+        device: Option<String>,
     },
     Check {
         full: bool,
@@ -110,13 +117,28 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 let ([stick], []) = read_flags("stick repair", after, ["--stick"], [])?;
                 Ok(Command::StickRepair { stick })
             }
+            [word, after @ ..] if word == "write" => {
+                let Some((image, options)) =
+                    after.split_last().filter(|(i, _)| !i.starts_with('-'))
+                else {
+                    return Err("stick write: name the image last".into());
+                };
+                let ([manifest, device], []) =
+                    read_flags("stick write", options, ["--manifest", "--device"], [])?;
+                if let Some(d) = device.as_deref().filter(|d| !below_dev(d)) {
+                    return Err(format!("--device {d}: a disk's /dev path"));
+                }
+                Ok(Command::StickWrite {
+                    image: image.clone(),
+                    manifest,
+                    device,
+                })
+            }
             _ => {
                 let ([stick, allow_fixed_disk], []) =
                     read_flags(cmd, rest, ["--stick", "--allow-fixed-disk"], [])?;
-                if let Some(d) = &allow_fixed_disk {
-                    if !d.starts_with("/dev/") || d == "/dev/" {
-                        return Err(format!("--allow-fixed-disk {d}: a disk's /dev path"));
-                    }
+                if let Some(d) = allow_fixed_disk.as_deref().filter(|d| !below_dev(d)) {
+                    return Err(format!("--allow-fixed-disk {d}: a disk's /dev path"));
                 }
                 Ok(Command::Stick {
                     stick,
@@ -154,6 +176,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         other => Err(format!("unknown command {other:?}")),
     }
+}
+
+/// Whether D can be a disk's path.
+fn below_dev(d: &str) -> bool {
+    d.strip_prefix("/dev/").is_some_and(|name| !name.is_empty())
 }
 
 /// Reads ARGS, which may hold only flags of CMD: those that take a value,
@@ -278,6 +305,30 @@ mod tests {
     }
 
     #[test]
+    fn stick_write() {
+        for (line, manifest, device) in [
+            ("stick write a.img", None, None),
+            (
+                "stick write --device /dev/sdb a.img",
+                None,
+                Some("/dev/sdb"),
+            ),
+            (
+                "stick write --device /dev/sdb --manifest /m/latest.json a.img",
+                Some("/m/latest.json"),
+                Some("/dev/sdb"),
+            ),
+        ] {
+            let command = Command::StickWrite {
+                image: "a.img".into(),
+                manifest: manifest.map(str::to_string),
+                device: device.map(str::to_string),
+            };
+            assert_eq!(p(line), Ok(command), "{line}");
+        }
+    }
+
+    #[test]
     fn stick_and_stick_repair() {
         // autorewritten
         for (line, stick, disk) in [
@@ -364,11 +415,18 @@ mod tests {
             ("stick", "--stick"),
             ("stick", "--allow-fixed-disk"),
             ("stick repair", "--stick"),
+            ("stick write", "--manifest"),
+            ("stick write", "--device"),
         ] {
+            // The image stands last, so after the value.
+            let image: &[&str] = if cmd == "stick write" { &["i"] } else { &[] };
             let needed = Err(format!("{cmd}: {flag} needs a value"));
-            assert_eq!(p(&format!("{cmd} {flag}")), needed, "{cmd} {flag}");
+            if image.is_empty() {
+                assert_eq!(p(&format!("{cmd} {flag}")), needed, "{cmd} {flag}");
+            }
             for value in ["", "-", "--", "-x", "--new-id", flag] {
-                let args: Vec<&str> = cmd.split(' ').chain([flag, value]).collect();
+                let args = cmd.split(' ').chain([flag, value]);
+                let args: Vec<&str> = args.chain(image.iter().copied()).collect();
                 assert_eq!(parse_args(&args), needed, "{args:?}");
             }
         }
@@ -423,6 +481,13 @@ mod tests {
             stick repairs => stick: unknown argument "repairs"
             stick --stick a repair => stick: unknown argument "repair"
             stick repair repair => stick repair: unknown argument "repair"
+            stick --stick a write i => stick: unknown argument "write"
+            stick write => stick write: name the image last
+            stick write i --device => stick write: name the image last
+            stick write i --device /dev/sdb => stick write: unknown argument "i"
+            stick write i j => stick write: unknown argument "i"
+            stick write --yes i => stick write: unknown argument "--yes"
+            stick write --json i => stick write: unknown argument "--json"
             install /usr/local => install: unknown argument "/usr/local"
             verify-release l.json - => verify-release: unknown argument "-"
             verify-release -- l.json => verify-release: unknown argument "--"
@@ -445,6 +510,8 @@ mod tests {
             stick --allow-fixed-disk /DEV/sdb => --allow-fixed-disk /DEV/sdb: a disk's /dev path
             stick --allow-fixed-disk /dev => --allow-fixed-disk /dev: a disk's /dev path
             stick --allow-fixed-disk /dev/ => --allow-fixed-disk /dev/: a disk's /dev path
+            stick write --device sdb i => --device sdb: a disk's /dev path
+            stick write --device /dev/ i => --device /dev/: a disk's /dev path
             verify-release => verify-release: name the release's list, latest.json
             verify-release --older => verify-release: name the release's list, latest.json
             ",
@@ -569,6 +636,7 @@ mod tests {
                 "status",
                 "stick",
                 "stick repair",
+                "stick write IMAGE",
                 "check",
                 "prune",
                 "verify-release MANIFEST",
@@ -602,6 +670,8 @@ Exit status: 0 checked; 1 failed; 2 bad arguments or config; 3 refused;
             "--no-stick",
             "--stick ID",
             "--allow-fixed-disk /dev/X",
+            "--manifest FILE",
+            "--device /dev/X",
             "--full",
             "--repair",
             "--older",
@@ -609,18 +679,24 @@ Exit status: 0 checked; 1 failed; 2 bad arguments or config; 3 refused;
             "--switch",
         ];
         for (cmd, must, may) in usage_commands() {
-            let bare = p(&format!("{cmd}{must}"));
+            let with = |flags: &str| match cmd {
+                // Its image stands last.
+                "stick write" => format!("{cmd} {flags}{must}"),
+                _ => format!("{cmd}{must} {flags}"),
+            };
+            let bare = p(&with(""));
             assert!(bare.is_ok(), "{cmd}{must}: {bare:?}");
-            let all = format!("{cmd}{must} {}", may.join(" "));
+            let all = with(&may.join(" "));
             assert!(p(&all).is_ok(), "{all}");
             for flag in flags {
                 let name = flag.split(' ').next().unwrap();
-                let line = format!("{cmd}{must} {flag}");
+                let line = with(flag);
                 let got = p(&line);
                 if may.contains(&flag) {
                     assert!(got.is_ok() && got != bare, "{line}: {got:?}");
                     let why = format!("{cmd}: {name} given twice");
-                    assert_eq!(p(&format!("{line} {flag}")), Err(why), "{line} {flag}");
+                    let twice = with(&format!("{flag} {flag}"));
+                    assert_eq!(p(&twice), Err(why), "{twice}");
                 } else {
                     let what = if cmd == "--help" {
                         "unexpected"

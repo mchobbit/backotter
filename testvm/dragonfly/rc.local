@@ -9,10 +9,20 @@
 #
 # The disk: MBR with one DragonFly slice, its disklabel64 holding /boot (a,
 # 1 GiB UFS), swap (b, 2 GiB) and / (d, HAMMER2, the rest, in the PFS ROOT).
+#
+# FIRMWARE uefi (make-dragonfly.sh --uefi): GPT, made by the commands of
+# DragonFly's own installer (usr.sbin/installer/dfuibe_installer/fn_disk.c's
+# fn_format_disk_uefi; fn_subpart_hammer.c for the label and /boot): the ESP
+# is slice 0 (vbd0s0, 128 MiB, FAT32) and the DragonFly slice, slice 1, is
+# vbd0s1 as on the MBR disk.  As the installer does, no fstab line for the
+# ESP, nor a mount point.  Unlike it, as on the MBR guest: 2 GiB of swap (it
+# goes by the RAM), fstab names the PFS (@ROOT), and has neither its tmpfs on
+# /tmp nor its null mounts from /build.
 
 GUEST_NAME='@HOSTNAME@'
 ROOT_PASSWORD='@ROOT_PASSWORD@'
 AUTHORIZED_KEY='@AUTHORIZED_KEY@'
+FIRMWARE='@FIRMWARE@'                    # bios or uefi
 DISK=vbd0                              # virtio-blk
 NIC=vtnet0                             # virtio-net
 
@@ -21,7 +31,21 @@ run() { "$@" || fail "$*"; }
 echo "BACKOTTER-INSTALL-START (dragonfly)"
 
 run dd if=/dev/zero of=/dev/$DISK bs=32k count=16
-run fdisk -IB $DISK
+newfs_boot=
+if [ "$FIRMWARE" = uefi ]; then
+    run gpt create -f $DISK
+    run gpt add -i 0 -s 262144 -t efi $DISK
+    run gpt add -i 1 -t dragonfly $DISK
+    # (-c 2: 128 MiB has too few clusters for FAT32 at the default size.)
+    run newfs_msdos -F 32 -c 2 -L EFI -m 0xf8 ${DISK}s0
+    run mount_msdos /dev/${DISK}s0 /mnt
+    run mkdir -p /mnt/EFI/BOOT
+    run cp /boot/boot1.efi /mnt/EFI/BOOT/BOOTX64.EFI
+    run umount /mnt
+    newfs_boot="-i 65536"
+else
+    run fdisk -IB $DISK
+fi
 run disklabel64 -r -w ${DISK}s1 auto
 run disklabel64 -B ${DISK}s1
 disklabel64 ${DISK}s1 >/tmp/label || fail "disklabel64"
@@ -31,7 +55,7 @@ cat >>/tmp/label <<'EOF'
   d: * * HAMMER2
 EOF
 run disklabel64 -R ${DISK}s1 /tmp/label
-run newfs /dev/${DISK}s1a
+run newfs $newfs_boot /dev/${DISK}s1a
 run newfs_hammer2 -L ROOT /dev/${DISK}s1d
 run mount -t hammer2 /dev/${DISK}s1d@ROOT /mnt
 mkdir /mnt/boot

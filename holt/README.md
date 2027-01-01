@@ -292,7 +292,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   (`src/other/freebsd.rs`; MidnightBSD runs FreeBSD's bko-holt; dump
   and restore PASS on 4.1 guests, UFS and ZFS: docs/design/midnightbsd.md),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
-  (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
+  (`dfly.rs`; on MBR and GPT disks: below), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
   OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku
   (`haiku.rs`): built for and run on each system itself.  FreeBSD 14 and
   later call an NVMe disk `nda0`, and an fstab from FreeBSD 13 may still
@@ -394,7 +394,7 @@ boot areas that no file holds byte for byte (the MBR's code, FreeBSD's
 freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  One it can't
 read whole (a bad sector), or an ESP too big to keep, is left out with a
 warning, and `load` refuses unless `--accept-empty` names it (an ESP too big
-only on FreeBSD, Haiku, Redox and Sculpt OS, whose restore puts no loader on
+only on FreeBSD, DragonFly, Haiku, Redox and Sculpt OS, whose restore puts no loader on
 it; elsewhere `plan` has a note).  `load` writes
 the partition table itself (`bko-holt write-table`: GUIDs, names and
 attributes exactly, and those boot areas), then gives each system's tools
@@ -892,6 +892,87 @@ hand, then `--only boot`.
   and bootc's image; on openKylin, the backup sources' mount points the
   physical root lacks (`mount_points_absent`: /data, which the installer
   makes in the deployment only).
+
+### DragonFly on a GPT disk
+
+DragonFly numbers a GPT's slices from 0, by their entries: entry 1 is
+`vbd0s0`, entry 2 `vbd0s1`.  (An MBR's are `s1` to `s4`.)  `dump` and `load`
+use those names; `number` in the dump is the table's, from 1.  On a GPT disk
+bko-holt looks for a disklabel64 on every slice, whatever its type, as the
+kernel does.  A UFS or HAMMER2 with no disklabel64, on the slice itself, is
+restored too.
+
+- **UEFI or BIOS:** `sysctl machdep.efi_map` tells.  Both start from a GPT
+  disk; BIOS needs the hybrid MBR and boot0 that gpt(8) describes, which come
+  back with the table.  `disklabel64 -B` writes boot1 and boot2.
+- **The ESP:** one that wasn't mounted is kept in the dump and written back
+  as it was, its `EFI/BOOT/BOOTX64.EFI` too.  A mounted one that fstab has a
+  line for, at that mount point, is made anew and gets its files from the
+  backup; one mounted by hand is refused (see "What is mounted" below).
+  Unmount it before you dump and back up:
+  DragonFly 6.4.2 often misreads files on a mounted FAT filesystem (zeros in
+  place of some of their data), so the backup may have damaged ones.  `dump`
+  and the plan warn of a mounted one.
+- **The firmware's boot entries:** `dump` has them (`boot.efibootmgr`) when
+  the kernel module `efirt` is loaded.  `load`'s boot stage makes those for a
+  loader on a restored ESP again, but not for `EFI/BOOT`, which needs none.
+  A rescue system started by BIOS can't: the stage then prints a warning with
+  the command to run later.  `--no-nvram` leaves them out.  Without `efirt`
+  the dump has none: `dump` and the plan say so, unless an ESP has
+  `EFI/BOOT/BOOTX64.EFI` (`boot.efi_fallback`).
+- **Names by serial number** (`/dev/serno/...`) in fstab or loader.conf are
+  restored as they were.  Another disk has another serial number, so the plan
+  warns that they must be changed.
+- **An older dump:** one by a bko-holt that couldn't read such a disk yet
+  (before 2027) lacks the disklabel64 and has the wrong names.  `load` refuses it: dump and back up
+  again.  If the system has nothing in use on that disk, you can leave it out
+  (`--leave-out-disk`).
+- **A hybrid MBR** must have its 0xEE entry first.  If it doesn't, DragonFly
+  uses the MBR's partitions and not the GPT's, and `dump` and `load` refuse
+  the disk.
+- **Another disk size:** as on an MBR disk, `--fit` and `--fit-largest`
+  change nothing here.  A bigger target keeps the source's sizes; a smaller
+  one is refused.
+
+### What is mounted on DragonFly
+
+On any DragonFly disk, MBR or GPT, a filesystem that is mounted when you dump
+has its files in the backup.  `load` must be able to make it again and mount
+it, or those files would go into the filesystem above it.  So `dump` warns,
+and `load` refuses the layout, when a filesystem is mounted:
+
+- from anything but a partition in the dump: a whole disk, a
+  `/dev/mapper`, vinum, ccd or LVM volume, a disklabel32, or a HAMMER1; or
+- from a partition that no line of `/etc/fstab` mounts at that place, such as
+  an ESP mounted by hand.  Unmount it, or give it a line, then dump and back
+  up again; or
+- from another HAMMER2 PFS than fstab's line for that place names.  A name
+  without a label means `BOOT` for a partition `a`, `ROOT` for `d`, and `DATA`
+  for any other.
+
+**A backup drive** that was mounted for the dump is refused by the same rule.
+Unmount it for the dump, or leave it out at the restore with
+`--leave-out-disk DISK`.  `load` accepts that only for a disk that the system
+itself isn't on, and that doesn't have the only EFI system partition of a
+system that starts by UEFI.  If the backup has files from it, they go into the
+filesystem above, and the plan says so.
+
+A backup drive on an opened volume (LUKS, LVM) can be left out only if the dump
+has that volume as a disk, such as `mapper/NAME`; `dump`'s warning then gives
+the flag.  One that was mounted by another name, such as `/dev/VG/LV`, can't be
+left out: unmount it for the dump.
+
+CDs, null mounts, and network and memory filesystems don't count.  For an
+image file's device (`vn`), a FUSE filesystem, and swap that can't be made
+again, `dump` and the plan only tell you.  A FUSE filesystem may be on a disk
+(ntfs-3g), but its mount doesn't show that.
+
+**When you restore on DragonFly,** `load` finds the disks under an opened
+`/dev/mapper` volume (LUKS, LVM) with `dmsetup`, and those under a HAMMER2 on
+several volumes, and never writes to them.  If it can't tell which disk
+something in use is on, it refuses every target.  That is so for a mounted
+HAMMER1, for anything on a ccd or vinum volume, and for a HAMMER2 mounted by its
+label alone (`@DATA`): mount that one by its device's full name.
 
 ## What load does
 

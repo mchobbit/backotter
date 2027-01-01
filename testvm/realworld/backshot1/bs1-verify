@@ -723,6 +723,16 @@ if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
     printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
     other=$(luks_rec label) || other=
     [[ $other != "$BACKUP_LABEL" ]] || other=
+    # So too a system that mounts the drive by a type it isn't: an old run from
+    # mybig512, which was XFS, on a lane's ext4 drive relabelled mybig512
+    # (2027-01-01: Void, PikaOS and Devuan asked).  Only the families whose
+    # unlock knows the recorded type alone (bs1-unlock-key's mount -t; NixOS's
+    # initrd), and only with no such file system under that label here.
+    wrongfs=
+    if [[ -z $FREEBSD && $(luks_rec family) == [DEPZN] ]]; then
+        wrongfs=$(luks_rec fstype) || wrongfs=
+        if [[ -n $wrongfs ]] && lsblk -nrpo LABEL,FSTYPE 2>/dev/null | grep -qxF "$(luks_rec label) $wrongfs"; then wrongfs=; fi
+    fi
     # FreeBSD family F (D7): the loader's local.lua says in kenv bs1.unlock
     # that it found the drive's key.
     vol=LUKS
@@ -739,6 +749,10 @@ if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
         [[ $how == drive ]] || continue
         if [[ -n $other ]]; then
             not_applicable "$vol $name was opened by the backup drive's key: the restored system looks for it on LABEL=$other, the drive it was adopted from, and this one is $BACKUP_LABEL (bs1-adopt, after this, moves it)"
+            continue
+        fi
+        if [[ -n $wrongfs ]] && ! grep -qx "  $name drive" "$ATTEMPT/unlock-after.txt"; then
+            not_applicable "$vol $name was opened by the backup drive's key: the restored system mounts LABEL=$(luks_rec label) as $wrongfs, and no such drive is here, so its passphrase was typed"
             continue
         fi
         check "$vol $name was opened by the backup drive's key, not typed" grep -qx "  $name drive" "$ATTEMPT/unlock-after.txt"

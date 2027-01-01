@@ -61,10 +61,10 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       (Q21's stick): a snapshot added; "m" on the result screen returns to the
       menu; then a --dry-run on tty3 (a VT): the keyboard note is the line
       right before its password prompt (on ttyS0, in Q21, Q22 and Q24, none)
-  Q23 Q6's 4 GiB stick booted from the backup entry: "the stick hasn't room",
-      the password, Stop at its menu; the result screen, Enter shows the menu;
+  Q23 Q6's 4 GiB stick booted from the backup entry: "It may not fit", Stop on
+      its list, before any password; the result screen, Enter shows the menu;
       nothing written
-  Q24 "no" at the confirm screen of the run at boot: "nothing was changed",
+  Q24 "no" at the confirm screen of the run at boot: "YES wasn't typed",
       Enter shows the menu; the console ended (^D) and started again by
       systemd starts no second run; nothing written
 
@@ -1224,7 +1224,7 @@ def main() -> int:
     # Each case's files go as it ends (jan.done), each base after its last case.
     if case("Q6"):
         refused_case(a, res, "Q6", overlay(f"{w}/q6-stick.qcow2", f"{w}/small-base.qcow2"),
-                     overlay(f"{w}/q6-internal.qcow2", guest), r"the stick hasn't room")
+                     overlay(f"{w}/q6-internal.qcow2", guest), r"it may not fit: ")
         jan.done(("Q6",), "q6-*.qcow2")
     if case("Q23"):
         q23(a, res, guest)
@@ -1295,7 +1295,7 @@ def main() -> int:
             res.check("Q1", rc == 0 and "Dry run: nothing was written." in out and "will be CREATED" in out,
                       f"--dry-run says what it would do, exit {rc}")
             rc, out = vm.tool("Q1", "--password-file /run/sbk-pw", answer="no")
-            res.check("Q1", rc == 1 and "not confirmed" in out, f"answering no stops, exit {rc}")
+            res.check("Q1", rc == 1 and "YES wasn't typed" in out, f"answering no stops, exit {rc}")
             res.check("Q1", vm.root(FINGERPRINT).stdout == before, "--dry-run and no wrote nothing (sha256)")
             rc, out = vm.tool("Q1", "--password-file /run/sbk-pw")
             res.check("Q1", rc == 0 and "RESULT: PASS" in out, f"first run PASS, exit {rc}")
@@ -1459,7 +1459,7 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
         vm.wait_ssh()
         vm.inject()
         rc, out = vm.tool("Q10", "--password-file /run/sbk-pw", answer="")
-        res.check("Q10", rc == 1 and "hasn't room" in out and "/home" in out, f"without --exclude: refused, /home offered, exit {rc}")
+        res.check("Q10", rc == 1 and "it may not fit: " in out and "/home" in out, f"without --exclude: refused, /home offered, exit {rc}")
         rc, out = vm.tool("Q10", "--password-file /run/sbk-pw --exclude /home")
         res.check("Q10", rc == 0 and "RESULT: PASS" in out, f"--exclude /home: PASS, exit {rc}")
         res.check("Q10", re.search(r"Done, but /home \([^)]*\) was NOT backed up\.  Back it up separately\.", out) is not None,
@@ -1951,7 +1951,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
             return
         vm.seen = 0     # type_password waits for that prompt itself
         type_password(vm, twice=True)
-        vm.expect(r"Type YES to go ahead: ", timeout=600)
+        vm.expect(r"Type YES to start: ", timeout=600)
         vm.type("YES\n")
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=3600)
         out = vm.since(0)
@@ -2022,7 +2022,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         mark = vm.seen
         vm.type("5\n")
         type_password(vm, twice=False)
-        vm.expect(r"Type YES to go ahead: ", timeout=600)
+        vm.expect(r"Type YES to start: ", timeout=600)
         vm.type("YES\n")
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=3600)
         out = vm.since(mark)
@@ -2050,23 +2050,22 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
 
 def q23(a: argparse.Namespace, res: Results, guest: str) -> None:
     """Q6's 4 GiB stick from the backup entry: the room refusal, at a terminal (where
-    bko-stick-backup offers its folder menu: Stop), then the menu; nothing written."""
+    bko-stick-backup asks what to leave out: Stop), then the menu; nothing written."""
     w = a.work
     internal = overlay(f"{w}/q23-internal.qcow2", guest)
     vm, stick = serial_vm(a, "Q23", "Q23", f"{w}/q23-base.qcow2", f"{w}/small-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
     try:
-        i, _ = vm.expect(r"the stick hasn't room", MENU, FAIL_SCREEN, timeout=900)
-        if not res.check("Q23", i == 0, "started at boot, it finds the stick hasn't room"):
+        i, _ = vm.expect(r"It may not fit: ", MENU, FAIL_SCREEN, timeout=900)
+        if not res.check("Q23", i == 0, "started at boot, it finds the stick hasn't room, and asks before anything else"):
             save_out(a, "Q23", "the serial console", vm.since(0))
             return
-        type_password(vm, twice=True)
         _, m = vm.expect(r"  (\d+)\. Stop\r?\n", timeout=600)
         vm.expect(r"Choose 1-\d+: ", timeout=60)
         vm.type(m.group(1).decode() + "\n")
         i, _ = vm.expect(FAIL_SCREEN, PASS_SCREEN, MENU, timeout=600)
         out = vm.since(0)
         save_out(a, "Q23", "the serial console, boot to the result screen", out)
-        res.check("Q23", i == 0 and "RESULT: FAIL: stopped; nothing was changed" in out
+        res.check("Q23", i == 0 and "STOPPED: you chose to stop" in out
                   and "Nothing was written: the stick and the internal disks are as they were." in out,
                   "the reason, \"nothing was written\", then \"Enter: menu   r: reboot   p: power off\"")
         vm.type("\n")
@@ -2086,13 +2085,13 @@ def q24(a: argparse.Namespace, res: Results, guest: str) -> None:
     vm, stick = serial_vm(a, "Q24", "Q24", f"{w}/q24-base.qcow2", f"{w}/stick-base.qcow2", ENTRY_BACKUP_SERIAL, internal)
     try:
         type_password(vm, twice=True)
-        vm.expect(r"Type YES to go ahead: ", timeout=600)
+        vm.expect(r"Type YES to start: ", timeout=600)
         vm.type("no\n")
         i, _ = vm.expect(FAIL_SCREEN, PASS_SCREEN, MENU, timeout=600)
         out = vm.since(0)
         save_out(a, "Q24", "the serial console, boot to the result screen", out)
-        res.check("Q24", i == 0 and "not confirmed; nothing was changed" in out,
-                  "\"not confirmed; nothing was changed\", then the failure's result screen")
+        res.check("Q24", i == 0 and "YES wasn't typed" in out,
+                  "\"YES wasn't typed\", then the failure's result screen")
         res.check("Q24", KEYBOARD not in out, "no keyboard note on ttyS0")
         vm.type("\n")
         i, m = vm.expect(MENU, r"New password: ", timeout=60)
@@ -2885,7 +2884,7 @@ def q15(a: argparse.Namespace, res: Results, guest: str) -> None:
         free = int(r.stdout.split()[0]) if r.stdout.split() else 0
         res.check("Q15", used * 2 > free > 0, f"the system uses {used >> 20} MiB, over half the {free >> 20} MiB free")
         out = first_run(vm, res, "Q15", "the second run")
-        res.check("Q15", "hasn't room" not in out and "estimate: 4 GiB + what grew" in out, "no menu, the later-run estimate in the log")
+        res.check("Q15", "may not fit" not in out and "estimate: 4 GiB + what grew" in out, "no menu, the later-run estimate in the log")
     finally:
         vm.stop()
 
@@ -3683,7 +3682,7 @@ def q39(a: argparse.Namespace, res: Results) -> None:
         res.check(case, KEYBOARD not in vm.since(mark), "no keyboard note on ttyS0")
         vm.type(t[1] + "\n")
         type_password(vm, twice=True)
-        vm.expect(r"Type YES to go ahead: ", timeout=1800)
+        vm.expect(r"Type YES to start: ", timeout=1800)
         vm.type("YES\n")
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=7200)
         out = vm.since(mark)

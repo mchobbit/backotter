@@ -312,9 +312,9 @@ class Shell(Base):
         t, x = self.t, self.TEXT
         funcs = between(x, "# vol_size BYTES", "# partial_words: what a PARTIAL")
         funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "excl_bytes", "excl_text"))
-        funcs += between(x, "MENU= FITS=()\n", "# A new repository's estimate needs no password")
+        funcs += between(x, "FITS=()\n", "# A new repository's estimate needs no password")
         if tty:
-            funcs = funcs.replace("[[ -t 0 ]]", "true").replace("[[ ! -t 0 ]]", "false")
+            funcs = funcs.replace("[[ -t 0 ]]", "true").replace("! -t 0 ]]", "1 == 2 ]]")
         exe(t / "s.sh", f"""set -uo pipefail
 export LC_ALL=C PATH={t}/bin:$PATH FAKE_T={t}
 . {LIB}
@@ -491,13 +491,102 @@ candidates() {{ :; }}
     def test_what_would_make_it_fit_is_named(self):
         body = f"used={10 * GIB} room={20 * GIB}; raw_room STORED; check_room"
         why = self.reason(self.room([("small", GIB, GIB), ("big", 8 * GIB, 8 * GIB)], body))
-        self.assertIn("(the estimate counts 9216 MiB of raw volumes)", why)
-        self.assertIn("would make it fit: the volume v/big (8.0 GiB).", why)
-        self.assertIn("with --leave-out VG/LV", why)
+        self.assertIn("(it counts 9216 MiB of raw volumes)", why)
+        self.assertIn("Leaving out one of these would be enough: the volume v/big (8.0 GiB).", why)
+        self.assertIn("NOT saved), --leave-out VG/LV (", why)
         why = self.reason(self.room([], f"used={16 * GIB} room={20 * GIB}; raw_room STORED; check_room"))
-        self.assertIn("would make it fit: /home (3.0 GiB).", why)
+        self.assertIn("Leaving out one of these would be enough: /home (3.0 GiB).", why)
         self.assertNotIn("raw volumes", why)
         self.assertNotIn("--leave-out", why)
+
+    FOLDERS = ((3 * GIB, "/home"), (2 * GIB, "/srv"), (2 * GIB, "/var/www"))
+
+    def asked(self, answers, body, rows=(), folders=FOLDERS, tty=True):
+        """ask_prev and check_room, as they come before the confirm screen, with ANSWERS
+        typed: the run, EXCL and LEFT in its output."""
+        self.file("work/raw.tsv", "".join(f"volume\tv/{n}\t/.bko-holt/raw/v/{n}.img\t/d\t{b}\t{r}\t-\tno\tw\n" for n, b, r in rows))
+        self.file("work/candidates.txt", "".join(f"{b}\t{p}\n" for b, p in folders))
+        cand = "".join(f"CAND[{p}]={b}\n" for b, p in folders)
+        return self.sh(f'mapfile -t RAWS <"$WORK/raw.tsv"; {cand}raw_room /dev/null\n{body}\nask_prev\ncheck_room\n'
+                       'echo "EXCL ${EXCL[*]}"; echo "WENT ON"' + self.SHOW, answers, tty=tty)
+
+    def test_enter_alone_never_answers(self):
+        # Until 2027 "Leave out /home again" was the default, and started the backup.
+        for body in ("PREV=(/home)", f"used={14 * GIB} room={16 * GIB}"):
+            for typed in ("\n", "", "9\n", "x\n", "0\n", "01\n"):
+                r = self.asked(typed, body if "used" in body else f"used={GIB} room={100 * GIB} {body}")
+                self.assertEqual(self.reason(r), "no number of the list was typed", (body, typed))
+                self.assertNotIn("WENT ON", r.stdout)
+        self.assertNotIn("[1]", r.stdout + r.stderr)
+
+    def test_the_last_backups_folders_are_asked_about_before_the_confirm_screen(self):
+        fits = f"used={GIB} room={100 * GIB} PREV=(/home /gone /srv)"
+        r = self.asked("1\n", fits)
+        self.assertIn("EXCL /home /srv\nWENT ON\n", r.stdout, r.stderr)
+        self.assertIn("The last backup left out /home, /srv.\n  1. Leave out /home, /srv again\n  2. Save everything\n  3. Stop\n", r.stdout)
+        self.assertIn("EXCL \nWENT ON\n", self.asked("2\n", fits).stdout)
+        self.assertEqual(self.reason(self.asked("3\n", fits)), "you chose to stop")
+        # Nothing to ask: told otherwise (--exclude), or no terminal.
+        self.assertIn("EXCL /srv\nWENT ON\n", self.asked("", fits + " EXCL=(/srv)").stdout)
+        r = self.asked("", fits, tty=False)
+        self.assertIn("This one saves everything, unless you use --exclude.", r.stdout)
+        self.assertIn("EXCL \nWENT ON\n", r.stdout)
+
+    def test_room_is_asked_about_until_it_fits(self):
+        # 15 GiB + 10% + 4 GiB = 20.5: /home alone (16.7 left) isn't enough for 16 GiB,
+        # /home and /srv (15) are.
+        short = f"used={15 * GIB} room={16 * GIB}"
+        r = self.asked("1\n1\n", short)
+        self.assertIn("EXCL /home /srv\nWENT ON\n", r.stdout, r.stderr)
+        first, second = r.stdout.split("It may not fit: ")[1:]
+        self.assertIn("No one folder is enough.", first)
+        self.assertIn("  1. Leave out what is in /home (3.0 GiB): it is then NOT saved\n", first)
+        self.assertIn("  5. Stop\n", first)
+        self.assertNotIn("No one folder is enough.", second)
+        self.assertNotIn("in /home", second)
+        self.assertIn("  1. Leave out what is in /srv (2.0 GiB): it is then NOT saved\n", second)
+        # One isn't enough, and that is all that was answered.
+        self.assertEqual(self.reason(self.asked("1\n", short)), "no number of the list was typed")
+        self.assertEqual(self.reason(self.asked("5\n", short)), "you chose to stop")
+        self.assertIn("EXCL \nWENT ON\n", self.asked("4\n", short).stdout)
+        self.assertIn("EXCL \nWENT ON\n", self.asked("", short + " TRY=yes").stdout)
+        # Last time's folders first, and then room by what was answered.
+        self.assertIn("EXCL /home /srv\nWENT ON\n", self.asked("1\n1\n", short + " PREV=(/home)").stdout)
+        # No terminal: refused, as ever.
+        why = self.reason(self.asked("1\n", short, tty=False))
+        self.assertIn("Leaving out any one folder wouldn't be enough", why)
+        self.assertIn("--exclude FOLDER", why)
+
+    def test_a_folder_in_one_left_out_isnt_offered_again(self):
+        r = self.asked("1\n", f"used={15 * GIB} room={10 * GIB} EXCL=(/home)",
+                       folders=((3 * GIB, "/home"), (2 * GIB, "/home/m"), (2 * GIB, "/home2")))
+        self.assertNotIn("/home/m", r.stdout)
+        self.assertIn("in /home2", r.stdout)
+
+    def test_a_volume_chosen_counts_no_more(self):
+        r = self.asked("1\n", f"used={2 * GIB} room={10 * GIB}", rows=[("big", 8 * GIB, 8 * GIB), ("a", GIB, GIB)])
+        self.assertIn("  1. Leave out the volume v/big (8.0 GiB): a restore then gives it back EMPTY\n", r.stdout)
+        self.assertIn("WENT ON\nRAW volume\tv/a\n", r.stdout, r.stderr)
+        self.assertIn(f"LEFT v/big\t{8 * GIB}\n", r.stdout)
+
+    def test_nothing_is_written_before_yes(self):
+        """The one way to the first write is YES at the confirm screen, whatever was asked,
+        answered or given as an option before."""
+        x = self.TEXT
+        end = x.index("# ---- 5. The stick, first run only")
+        gate = between(x, "if [[ $DRY == yes ]]; then\n    STEP=done RESULT=DRY", "# ---- 5. The stick, first run only")
+        calls = [m.start() for m in re.finditer(r"^ *(ask_prev|check_room)$", x, re.M)]
+        self.assertEqual(len(calls), 3)
+        self.assertLess(max(calls), x.index('STEP="waiting for confirmation"'))
+        self.assertLess(x.index('STEP="waiting for confirmation"'), x.index(gate))
+        self.assertNotIn("WROTE=yes", x[:end])
+        for state in ("", "EXCL=(/home); CAND[/home]=5", "TRY=yes", "PREV=(/home)", "LEFT=($'v/a\\t5')"):
+            for typed in ("\n", "", "yes\n", "y\n", "1\n"):
+                r = self.sh(f"{state}\n{gate}\necho STARTS", typed)
+                self.assertNotIn("STARTS", r.stdout, (state, typed))
+                self.assertEqual(self.reason(r), "YES wasn't typed", (state, typed))
+            self.assertIn("STARTS", self.sh(f"{state}\n{gate}\necho STARTS", "YES\n").stdout, state)
+            self.assertNotIn("STARTS", self.sh(f"DRY=yes\n{state}\n{gate}\necho STARTS", "YES\n").stdout, state)
 
     def test_dropped_from_the_menu(self):
         r = self.room([("a", GIB, GIB), ("b", GIB, GIB)], "raw_drop v/a" + self.SHOW)

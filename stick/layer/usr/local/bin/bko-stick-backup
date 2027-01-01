@@ -46,8 +46,9 @@
 #                         name, sda3), which a restore shows
 #   --leave-out VG/LV     leaves a raw volume (below) out of the backup: a
 #                         restore gives it back EMPTY, and the run ends PARTIAL
-#   --try-anyway          goes ahead, without a terminal, when the estimate says
-#                         it won't fit (on a terminal the menu offers it)
+#   --try-anyway          goes ahead when the estimate says it may not fit,
+#                         without asking what to leave out (on a terminal the
+#                         list offers it too)
 #   --wipe-old-backups    formats partition 4 over what an earlier partition 4
 #                         left where it would go (a stick the image was written
 #                         to again): the only way past that refusal
@@ -105,8 +106,12 @@
 # the run then ends PARTIAL (exit 3), the snapshot tagged excluded:VG/LV.  It
 # stops at a raw volume that something above it has open.
 #
-# When the backup won't fit, it offers to leave a folder out (on a terminal; a
-# run without one needs --exclude or --try-anyway): a separate mount (one
+# When the backup may not fit, it offers to leave a folder out, and asks again
+# until it fits (on a terminal; a run without one needs --exclude or
+# --try-anyway).  That, and whether to leave out again what the last backup
+# left out, is asked before the confirm screen, which shows the answers; no
+# answer is the default, and nothing is written before YES is typed there.
+# What it offers: a separate mount (one
 # under /var/lib too, as /var/lib/docker), a top-level folder of /, a folder
 # of /var outside /var/lib or a /home/<user>,
 # never one the system can't boot or run without (the system folders, /nix,
@@ -1624,23 +1629,83 @@ fi
 
 # ---- 3. Room: what it needs, against what the stick has ----------------------------
 
-MENU= FITS=()
-# fit_text ENTRY: an entry of FITS, a folder or a raw volume (VG/LV), with its size.
+FITS=()
+# fit_text ENTRY: a folder or a raw volume (VG/LV) it may leave out, with its size.
 fit_text() {
     if [[ $1 == /* ]]; then echo "$1 ($(hsize "${CAND[$1]}"))"; else echo "the volume $1 ($(hsize "${RAW_NEED[$1]% *}"))"; fi
 }
-check_room() {
-    local eff need b p fl short raws= vol=
-    eff=$((used - $(excl_bytes)))
-    need=$(estimate "$eff")
-    if [[ -n $SNAP_BYTES ]]; then
-        [[ $RAW_ALL -eq 0 ]] || raws=" + $((RAW_NEW / 1048576)) MiB of raw volumes that isn't stored yet"
-        say "estimate: 4 GiB + what grew since the last snapshot (max(0, $((eff / 1048576)) - $((SNAP_BYTES / 1048576)) MiB))$raws + 5% of $(((eff + RAW_ALL) / 1048576)) MiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
-    else
-        [[ $RAW_ALL -eq 0 ]] || raws=" + $((RAW_ALL / 1048576)) MiB of raw volumes"
-        say "estimate: what the system uses ($((eff / 1048576)) MiB$([[ ${#EXCL[@]} -eq 0 ]] || echo " without $(excl_text)"))$raws + 10% + 4 GiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+
+# choose ITEM...: a numbered list; PICK is the one typed, from 0.  There is no
+# default: Enter alone, as anything that isn't on the list, stops the run.
+choose() {
+    local i a
+    for ((i = 1; i <= $#; i++)); do tell "  $i. ${!i}"; done
+    read -r -p "Choose 1-$#: " a || a=
+    say "answer: $a"
+    [[ $a =~ ^[1-9][0-9]{0,3}$ && $a -le $# ]] || die "no number of the list was typed"
+    PICK=$((a - 1))
+}
+
+# ask_prev: what the last backup left out: again?  (Asked before the confirm
+# screen, which shows the answer.)
+ask_prev() {
+    local p live=() names=
+    [[ ${#PREV[@]} -gt 0 && ${#EXCL[@]} -eq 0 ]] || return 0
+    for p in "${PREV[@]}"; do
+        [[ -n ${CAND[$p]+x} ]] || continue
+        live+=("$p") names+="${names:+, }$p"
+    done
+    if [[ -z $names || $DRY == yes || ! -t 0 ]]; then
+        [[ -n $names ]] || names="a folder that isn't there any more"
+        if [[ $DRY == yes && -t 0 && ${#live[@]} -gt 0 ]]; then
+            tell "The last backup left out $names.  A real run asks whether to do that again."
+        else
+            tell "The last backup left out $names.  This one saves everything, unless you use --exclude."
+        fi
+        return 0
     fi
-    if [[ $room -lt $need ]]; then
+    tell
+    tell "The last backup left out $names."
+    choose "Leave out $names again" "Save everything" "Stop"
+    case $PICK in
+        0) EXCL+=("${live[@]}") ;;
+        1) ;;
+        *) die "you chose to stop" ;;
+    esac
+}
+
+# left_already PATH: whether PATH, or a folder in or above it, is left out.
+left_already() {
+    local e
+    for e in ${EXCL[@]+"${EXCL[@]}"}; do
+        [[ $1/ != "$e"/* && $e/ != "$1"/* ]] || return 0
+    done
+    return 1
+}
+
+# check_room: whether the backup fits, by the estimate.  If it may not, what to
+# leave out is asked until it does (on a terminal; before the confirm screen,
+# which shows the answers).
+check_room() {
+    local eff need b p fl why how raws vol enough opts
+    while :; do
+        eff=$((used - $(excl_bytes))) raws='' vol='' FITS=() enough=yes
+        need=$(estimate "$eff")
+        if [[ -n $SNAP_BYTES ]]; then
+            [[ $RAW_ALL -eq 0 ]] || raws=" + $((RAW_NEW / 1048576)) MiB of raw volumes that isn't stored yet"
+            say "estimate: 4 GiB + what grew since the last snapshot (max(0, $((eff / 1048576)) - $((SNAP_BYTES / 1048576)) MiB))$raws + 5% of $(((eff + RAW_ALL) / 1048576)) MiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+        else
+            [[ $RAW_ALL -eq 0 ]] || raws=" + $((RAW_ALL / 1048576)) MiB of raw volumes"
+            say "estimate: what the system uses ($((eff / 1048576)) MiB$([[ ${#EXCL[@]} -eq 0 ]] || echo " without $(excl_text)"))$raws + 10% + 4 GiB = $((need / 1048576)) MiB; the stick has $((room / 1048576)) MiB"
+        fi
+        [[ $room -lt $need ]] || return 0
+        why="the backup may need $(hsize "$need"), and the stick has room for $(hsize "$room")"
+        [[ -z $raws ]] || why+=" (it counts${raws# +})"
+        if [[ $TRY == yes ]]; then
+            tell "It may not fit: $why."
+            tell "--try-anyway: going on.  If the stick fills up, this backup fails, and the older ones stay as they are."
+            return 0
+        fi
         candidates
         while IFS=$'\t' read -r b p _; do
             [[ $b == volume ]] || continue
@@ -1648,31 +1713,61 @@ check_room() {
             [[ $(estimate "$eff" $((RAW_ALL - b)) $((RAW_NEW - fl))) -gt $room ]] || { FITS+=("$p"); vol=yes; }
         done < <(printf '%s\n' "${RAWS[@]}" | sort -t $'\t' -k 6,6nr)
         while IFS=$'\t' read -r b p; do
-            [[ $(estimate $((eff - b))) -le $room && " ${EXCL[*]} " != *" $p "* ]] && FITS+=("$p")
+            left_already "$p" || [[ $(estimate $((eff - b))) -gt $room ]] || FITS+=("$p")
         done <"$WORK/candidates.txt"
-        short="the stick hasn't room: the estimate is $((need / 1048576)) MiB, and it has $((room / 1048576)) MiB"
-        [[ -z $raws ]] || short+=" (the estimate counts${raws# +})"
-        if [[ ! -t 0 ]]; then
-            if [[ $TRY == yes ]]; then
-                say "$short; --try-anyway: going ahead (if the stick fills up the backup stops, the repository stays consistent, and the internal disks are never touched)"
-                return 0
-            fi
-            if [[ ${#FITS[@]} -gt 0 ]]; then
-                fl=
-                for p in "${FITS[@]}"; do fl+="${fl:+, }$(fit_text "$p")"; done
-                die "$short.  Leaving out one of these would make it fit: $fl.  Run it again with --exclude PATH (that folder's contents are then NOT backed up), ${vol:+with --leave-out VG/LV (a restore then gives that volume back EMPTY), }with --try-anyway, or use a bigger stick"
-            fi
-            die "$short, and leaving out any one folder wouldn't make it fit; use a bigger stick, or run it again with --try-anyway"
+        how="Leaving out any one folder wouldn't be enough"
+        if [[ ${#FITS[@]} -gt 0 ]]; then
+            how=
+            for p in "${FITS[@]}"; do how+="${how:+, }$(fit_text "$p")"; done
+            how="Leaving out one of these would be enough: $how"
         fi
-        say "$short"
-        MENU=room
-    elif [[ ${#PREV[@]} -gt 0 && ${#EXCL[@]} -eq 0 ]]; then
-        if [[ -t 0 ]]; then
-            MENU=prev
+        [[ -t 0 ]] ||
+            die "it may not fit: $why.  $how.  Use a larger stick, or run this again with --exclude FOLDER (what is in it is then NOT saved), ${vol:+--leave-out VG/LV (a restore then gives that volume back EMPTY) }or --try-anyway"
+        tell
+        tell "It may not fit: $why."
+        tell "(What compression saves isn't counted, so it may fit all the same.)"
+        if [[ $DRY == yes ]]; then
+            tell "$how.  A real run asks you what to do."
+            return 0
+        fi
+        if [[ ${#FITS[@]} -eq 0 ]]; then
+            # No one is enough: the nine largest, and then it asks again.
+            enough=no
+            while IFS=$'\t' read -r b p; do
+                [[ $b -lt 1048576 ]] || left_already "$p" || FITS+=("$p")
+                [[ ${#FITS[@]} -lt 9 ]] || break
+            done < <({
+                cat "$WORK/candidates.txt"
+                while IFS=$'\t' read -r b p _; do
+                    [[ $b != volume ]] || printf '%s\t%s\n' "${RAW_NEED[$p]% *}" "$p"
+                done < <(printf '%s\n' "${RAWS[@]}")
+            } | sort -rn)
+        fi
+        [[ $enough == yes ]] || tell "No one folder is enough.$([[ ${#FITS[@]} -eq 0 ]] || echo "  Leave one out, and this asks again.")"
+        opts=()
+        for p in ${FITS[@]+"${FITS[@]}"}; do
+            if [[ $p == /* ]]; then
+                opts+=("Leave out what is in $(fit_text "$p"): it is then NOT saved")
+            else
+                opts+=("Leave out $(fit_text "$p"): a restore then gives it back EMPTY")
+            fi
+        done
+        opts+=("Try anyway: if the stick fills up, this backup fails, and the older ones stay" "Stop")
+        choose "${opts[@]}"
+        if [[ $PICK -eq $((${#opts[@]} - 1)) ]]; then
+            die "you chose to stop"
+        elif [[ $PICK -eq ${#FITS[@]} ]]; then
+            return 0
+        fi
+        p=${FITS[$PICK]}
+        if [[ $p == /* ]]; then
+            EXCL+=("$p")
         else
-            say "the last backup left out ${PREV[*]}; this one backs up everything (--exclude leaves a folder out again)"
+            read -r b fl <<<"${RAW_NEED[$p]}"
+            RAW_ALL=$((RAW_ALL - b)) RAW_NEW=$((RAW_NEW - fl))
+            raw_drop "$p"
         fi
-    fi
+    done
 }
 
 # A new repository's estimate needs no password: check it first.
@@ -1731,6 +1826,7 @@ print(best["summary"].get("total_bytes_processed", "") if best else "")' "$WORK/
     say "the latest snapshot holds ${SNAP_BYTES:+$((SNAP_BYTES / 1048576)) MiB}${SNAP_BYTES:-no size it can read}"
     step "checking the stick's room"
     raw_room "${REPO%/repo}/raw-stored.tsv"
+    ask_prev
     check_room
 fi
 TAGQ=()
@@ -1819,57 +1915,13 @@ STEP="waiting for confirmation"
     show_warnings
 } | tee -a "$LOG"
 if [[ $DRY == yes ]]; then
-    if [[ $MENU == room ]]; then
-        fl=${FITS[*]}
-        say "It doesn't fit: on a terminal it would offer to leave out ${fl:-(no one folder is enough)}, to try anyway, or to stop."
-    fi
-    [[ $MENU != prev ]] || say "On a terminal it would offer to leave out ${PREV[*]} again."
     STEP=done RESULT=DRY REASON=
     exit 0
 fi
-case $MENU in
-    room)
-        echo
-        if [[ ${FITS[0]:-/} != /* ]]; then
-            echo "It doesn't fit.  Leaving out one of these would make it fit; a folder stays, its contents are NOT backed up:"
-        elif [[ ${#FITS[@]} -gt 0 ]]; then
-            echo "It doesn't fit.  Leaving out one of these folders would make it fit; the folder stays, its contents are NOT backed up:"
-        else
-            echo "It doesn't fit, and leaving out any one folder wouldn't make it fit."
-        fi
-        opts=()
-        for p in "${FITS[@]}"; do opts+=("Leave out $(fit_text "$p")$([[ $p == /* ]] || echo ", which a restore then gives back EMPTY,") and back up the rest"); done
-        opts+=("Try anyway: the estimate ignores compression and deduplication; if the stick fills up the backup stops, the repository stays consistent, and the internal disks are never touched")
-        opts+=("Stop")
-        menu "" "${opts[@]}"
-        if [[ $PICK -lt ${#FITS[@]} && ${FITS[$PICK]} != /* ]]; then
-            raw_drop "${FITS[$PICK]}"
-        elif [[ $PICK -lt ${#FITS[@]} ]]; then
-            EXCL+=("${FITS[$PICK]}")
-        elif [[ $PICK -eq $((${#opts[@]} - 1)) ]]; then
-            REASON="stopped; nothing was changed"; say "$REASON"; exit 1
-        fi
-        ;;
-    prev)
-        echo
-        fits_all=$([[ $room -ge $(estimate "$used") ]] && echo "" || echo " (it may not fit)")
-        live=()
-        for p in "${PREV[@]}"; do [[ -n ${CAND[$p]+x} ]] && live+=("$p"); done
-        if [[ ${#live[@]} -gt 0 ]]; then
-            echo "The last backup left out ${live[*]}."
-            menu 1 "Leave out ${live[*]} again" "Back up everything$fits_all" "Stop"
-            case $PICK in
-                0) EXCL+=("${live[@]}") ;;
-                2) REASON="stopped; nothing was changed"; say "$REASON"; exit 1 ;;
-            esac
-        else
-            confirm_word "Type YES to go ahead: " YES
-        fi
-        ;;
-    *)
-        confirm_word "Type YES to go ahead: " YES
-        ;;
-esac
+# Always, whatever was asked before, and nothing else starts the writing.
+read -r -p "Type YES to start: " answer || answer=
+say "answer: $answer"
+[[ $answer == YES ]] || die "YES wasn't typed"
 [[ ${#EXCL[@]} -eq 0 ]] || say "LEAVING OUT: $(excl_text); their contents will NOT be in the backup"
 
 # ---- 5. The stick, first run only -----------------------------------------------------

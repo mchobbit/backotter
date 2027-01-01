@@ -19,7 +19,7 @@ its confirm screen.  Nothing at boot names the backup.
 1. Boot the PC from the stick.  At the GRUB menu, pick **Back up this PC
    to this stick**.
 2. The stick boots straight into `bko-stick-backup`: its screens as today
-   (what it found, the folder menu if the backup won't fit, the password,
+   (what it found, what to leave out if the backup may not fit, the password,
    the confirm screen naming the disks; type `YES`).
 3. At the end it says PASS or why not.  On PASS, press Enter: the PC powers
    off; take the stick away.
@@ -125,7 +125,7 @@ another system.
      snapshot added; `m` returns to the menu.
    - **Q23:** a refusal at boot (Q6's 4 GiB stick, refused for room): the
      reason, then Enter shows the menu; nothing written.
-   - **Q24:** `no` at the confirm screen: "nothing was changed", the menu;
+   - **Q24:** `no` at the confirm screen: "YES wasn't typed", the menu;
      agetty's restart doesn't start a second run.
 4. **Real hardware:** after the image round, the user on the Thinkpad
    picks the entry at the GRUB menu and types the password and `YES` at

@@ -73,8 +73,8 @@ bko-stick-backup [--password-file FILE] [--exclude PATH]... [--leave-out VG/LV].
   folder out").
 - `--leave-out VG/LV` leaves a raw volume out: a restore gives it back empty,
   and the run ends PARTIAL (see "Raw volumes").
-- `--try-anyway` goes ahead without a terminal when the room estimate says
-  it won't fit (a terminal gets the menu instead).
+- `--try-anyway` goes ahead when the room estimate says it may not fit,
+  without asking what to leave out.  `YES` is asked for all the same.
 - `--wipe-old-backups` is the only way to format partition 4 over a
   filesystem found where it would go (see "Growing the stick"); the
   confirm screen names what it will overwrite.
@@ -114,8 +114,9 @@ machine leaves the stick and the disks byte-for-byte as they were.
    snapshot's total size) + 5% of used now, against the btrfs's free
    space (the snapshot size comes from `rustic-bko snapshots --json`, so
    this check follows the password).  run.log states the estimate and its
-   parts.  If it doesn't fit, see "Leaving a folder out"; without a
-   terminal it is refused unless `--try-anyway`.
+   parts.  If it doesn't fit, see "Leaving a folder out": on a terminal what
+   to leave out is asked here, before the confirm screen; without one it is
+   refused unless `--try-anyway`.
    **The password** comes next, still before any write: on a later run it
    must open the repository (`rustic-bko snapshots`, partition 4 mounted
    `ro,rescue=nologreplay`), so a wrong one stops the run here.
@@ -130,8 +131,11 @@ machine leaves the stick and the disks byte-for-byte as they were.
 5. **Confirm**: one screen naming the installed system, its disks (model,
    serial, size), the stick, and what happens to partition 4: created,
    created over old backups (`--wipe-old-backups`), "finish the partition
-   a stopped run left", or already there.  Type `YES`.  Nothing on the
-   internal disks is ever written.
+   a stopped run left", or already there; and what is left out, whether an
+   option, an answer or the last backup's list says so.  Type `YES`: always,
+   on every path, and nothing on the stick is written before it (until
+   2027-01 an answer about room or last time's folders took its place).
+   Nothing on the internal disks is ever written.
 6. **Grow the stick, first run only** (next section).
 7. **Back up**: the installed system is mounted read-only by its fstab
    (since step 2), the dump from step 4 is copied across, then
@@ -444,18 +448,21 @@ folder out so it does.
    pseudo-filesystems /dev, /proc, /run, /sys; /lost+found), nor a path with
    a comma (a tag can't hold it).  If it doesn't fit, each candidate that
    frees enough on its own (by the same estimate as step 3 of "Order of
-   work", first run or later) goes in a menu at the confirm screen, smallest
-   first, with its size; then "Try anyway" (the estimate ignores
-   compression and dedup; a backup that runs out leaves the repository
-   consistent and never touches the internal disks) and "Stop".  If no one
-   candidate is enough, the menu says so and has only those two.  Picking
-   a number is the confirmation.  Without a terminal, a run that doesn't fit
+   work", first run or later) goes in a list, smallest first, with its
+   size; then "Try anyway" (the estimate ignores compression and dedup; a
+   backup that runs out leaves the repository consistent and never touches
+   the internal disks) and "Stop".  If no one candidate is enough, it says
+   so and lists the nine largest.  The list comes before the confirm screen,
+   and again until what is left fits.  It has no default: Enter alone, as
+   anything else that isn't a number of it, stops the run.  Picking one
+   starts nothing: the confirm screen shows it, and asks for `YES`.  Without
+   a terminal, a run that doesn't fit
    and has no `--exclude` is refused, the message naming the folders that
    would make it fit.
 3. **`--exclude PATH`** (repeatable, a path in the installed system) for
    scripted runs and tests; it must be one of the same candidates, so the
    never-offered folders are refused here too.  If the
-   rest still doesn't fit, the same menu (or refusal) follows.
+   rest still doesn't fit, the same list (or refusal) follows.
 4. **What leaving out means**: the folder's contents go, the folder itself
    stays, with its owner, mode and times; for /home, each /home/<user>
    folder stays too (empty), so the users' logins still work after a
@@ -469,10 +476,11 @@ folder out so it does.
    paragraph at the top of the machine's README.txt, `excluded.txt` beside
    it, lines in run.log, and the final message: `Done, but <path> (<size>)
    was NOT backed up.  Back it up separately.` instead of the plain Done
-   line.  A later run on a terminal shows the earlier exclusion and offers
-   it again as the default (1. leave it out again, 2. back up everything,
-   3. stop); without a terminal only `--exclude` leaves anything out, and
-   the log says the last run left something out.
+   line.  A later run on a terminal names the earlier exclusion and asks,
+   before the question of room and the confirm screen (1. leave it out
+   again, 2. save everything, 3. stop; no default); without a terminal only
+   `--exclude` leaves anything out, and the run says the last one left
+   something out.
 
 ## As built (2026-12-05)
 
@@ -737,8 +745,8 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q20 | A used stick with the image written over it again, its tail over the old partition 4's first superblock (zeros added up to it if the image's tail stops short) | refused, nothing written, naming the superblock's mirror; the printed copy-off command copies the repository to another disk, where `check --read-data` passes; with `--wipe-old-backups` PASS |
 | Q21 | The GRUB entry "Back up this PC to this stick (serial console)" (picked through stick-backup-boot.md's `bko_entry` hook), a first run, everything typed on the serial console | the console starts the run at boot; password twice, `YES`, PASS, and Enter on the result screen powers the VM off; Q1's checks; exactly one run (one log dir in RAM, one on partition 4) though tty1 ran the console too, which says "The backup is running on ttyS0."; a restore from a rescue-entry boot, compared and booted |
 | Q22 | Q21's stick from the rescue entry (serial console), menu item 5 | no run at boot, the menu `[1-6]` (the stick holds Q21's backup: item 6 too); item 5's run PASSes and adds a snapshot; `m` returns to the menu; a `--dry-run` with tty3 as its terminal shows the keyboard note right before the password prompt (read from `/dev/vcs3`), and no run on ttyS0 shows it (Q21, Q22, Q24) |
-| Q23 | Q6's 4 GiB stick from the backup entry | "the stick hasn't room" at boot; at a terminal bko-stick-backup offers its folder menu, where the test picks Stop; the failure's result screen, Enter shows the menu; nothing written (overlays) |
-| Q24 | `no` at the confirm screen of the run at boot | "nothing was changed", Enter shows the menu (`[1-5]`, no item 6: no backup on the stick); `^D` there ends the console and systemd restarts its getty: the menu again, no second run (one log dir); nothing written |
+| Q23 | Q6's 4 GiB stick from the backup entry | "It may not fit" at boot, and the list of what to leave out, before the password; the test picks Stop ("you chose to stop"); the failure's result screen, Enter shows the menu; nothing written (overlays) |
+| Q24 | `no` at the confirm screen of the run at boot | "YES wasn't typed", Enter shows the menu (`[1-5]`, no item 6: no backup on the stick); `^D` there ends the console and systemd restarts its getty: the menu again, no second run (one log dir); nothing written |
 | Q32 | The restore offered only with a backup (stick-restore-boot.md): GRUB's menu read off the serial console under OVMF and SeaBIOS (`graphics=off`), and the console's menu; a 32 GiB stick fresh, after a first run's PASS, after a first run killed in its backup step, and with restorable.json and README.txt's checked snapshot deleted | fresh: no restore entry, no item 6, `[1-5]` (both firmwares); after the PASS: both entries, item 6, `[1-6]` (both firmwares); half-made: none, and `bko-stick-restore` refuses ("This stick holds no backups"); deleted: item 6 but no entries, and a dry run says the newest backup's check can't be confirmed |
 | Q25 | The GRUB entry "Restore this PC from this stick (serial console)" onto a blank disk with the guest's serial, typed on the serial console | started at boot, the backup named, found by serial without a list; password, `ERASE`, PASS; D8's compare and Q4's (taken while the restore is stopped at its D8 step) find 0 unexpected differences; partition 4's sha256 unchanged, the stick's overlay empty; one run though tty1 ran the console ("The restore is running on ttyS0."); the stick unplugged (QMP `device_del`), Enter reboots by sysrq, and the same VM boots the restored guest |
 | Q26 | Menu item 6 from the rescue entry, over the guest's own disk | `[1-6]`; two wrong passwords asked again, then the right one; the confirm screen names the OS on the disk; `no`: "Nothing was changed", Enter shows the menu; `^D`'s getty restart starts no run; the disk's sha256 unchanged, both overlays empty |

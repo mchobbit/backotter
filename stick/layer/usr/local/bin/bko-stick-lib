@@ -55,6 +55,11 @@ stick_lock() {
 }
 
 say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOG"; }
+# tell TEXT: for the person: on the screen as it is; in the log with the time.
+tell() {
+    printf '%s\n' "${1:-}"
+    [[ -z ${1:-} ]] || printf '%s %s\n' "$(date -u +%H:%M:%S)" "$1" >>"$LOG"
+}
 step() { STEP=$1; sync; printf '\n' | tee -a "$LOG"; say "==== $STEP"; }
 
 # run CMD...: logs the command, its output and its exit status.

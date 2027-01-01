@@ -62,7 +62,10 @@ sshk() {
         *"tail -n 2 /run/late-cut.log"*) echo "late-cut: load ended, exit 0, before it filled its snapshot 3" ;;
         *"--only plan"*) cat "$T/plan" ;;
         *"--only status --json"*) cat "$T/status-$(cat "$T/last")" ;;
-        *"--only open --json"*) echo '{}'; echo open > "$T/last" ;;
+        # (Run as it is, but for where its files are, as its checks of the key file matter.)
+        *"--only open --json"*)
+            PATH=$T/here:$PATH sh -c "$(sed "s#/mnt/share#$T/r/share#g; s#/run/#$T/run/#g" <<<"$2")" || return
+            echo open > "$T/last" ;;
         *"--only status"*) echo "$(cat "$T/last" | sed 's/-.*//') done" ;;
     esac
 }
@@ -77,9 +80,20 @@ class Loop(unittest.TestCase):
         t = tempfile.TemporaryDirectory(prefix="ht1-late-")
         self.addCleanup(t.cleanup)
         self.t = Path(t.name)
-        for d in ("r/logs", "here"):
+        for d in ("r/logs", "r/share", "here", "run"):
             (self.t / d).mkdir(parents=True)
         (self.t / "args").write_text("")
+        # load's open stage under --json: as the real one, it refuses a key file that others can
+        # read, or one in a folder that they can (holt-json.md, "Secrets").
+        self.doc("here/bko-holt", """#!/bin/sh
+echo "$*" > "$T/open-args"
+for a; do case $a in *=/*)
+    f=${a#*=}
+    [ -n "$(find "$f" -type f -perm 600)" ] && [ -n "$(find "${f%/*}" -maxdepth 0 -perm 700)" ] || { echo '{"code":"key_file_unsafe"}'; exit 4; }
+    cat "$f" > "$T/open-key" ;;
+esac; done
+""")
+        (self.t / "here/bko-holt").chmod(0o755)
         self.doc("plan", LATE_PLAN)
 
     def doc(self, name, what):
@@ -90,12 +104,12 @@ class Loop(unittest.TestCase):
         self.doc("status-" + after, {"resume": dict({"go_on": True, "why": [], "stages": stages}, **more), "all_done": False,
                                      "targets": [{"node": "vdb", "resumable": True}]})
 
-    def run_loop(self, **env):
+    def run_loop(self, map="--map vda=vdb", **env):
         own = "".join(function(LIB, n) for n in ("ht_status_read", "ht_load_stages"))
         own += "".join(function(HT1, n) for n in ("goon_of", "resume_again", "resume_goon", "resume_reboot", "resume_rebooted",
                                                  "late_pack", "late_missing", "late_cut", "late_stage"))
         body = between(HT1, "    local repo=(--repo /mnt/share/repo", "    # The decoy was never a target")
-        r = subprocess.run([BASH, "-c", STUBS + own + "rebuild() {\n    local map=(--map vda=vdb)\n" + body + "}\nrebuild\n"],
+        r = subprocess.run([BASH, "-c", STUBS + own + f"rebuild() {{\n    local map=({map})\n" + body + "}\nrebuild\n"],
                            capture_output=True, text=True, env=dict({"PATH": os.environ["PATH"], "T": str(self.t)}, **env))
         self.assertEqual(r.stderr, "")
         self.args = (self.t / "args").read_text().splitlines()
@@ -135,6 +149,32 @@ class Loop(unittest.TestCase):
         self.assertEqual(ran[:len(want)], [s + " -> 0" for s in want], out)
         self.assertEqual(ran[len(want):], [s + "-3 -> 0" for s in ("mount", "restore", "boot", "snapshots", "close")], out)
         self.assertNotIn("FAIL", out)
+
+    def test_open_under_json_has_a_private_copy_of_the_key(self):
+        """The share's own is for all to read, which load refuses there; every other call has that one."""
+        key = self.t / "r/share/passphrase"
+        key.write_text("a passphrase")
+        key.chmod(0o644)
+        self.goes_on("booted", ["open"], ask_again=True)
+        self.goes_on("open", ["mount", "snapshots", "close"])
+        ran, out = self.run_cut(map="--map vda=vdb --key-file root=/mnt/share/passphrase")
+        self.assertEqual(ran[-3:], ["mount-2 -> 0", "snapshots-2 -> 0", "close-2 -> 0"], out)
+        self.assertNotIn("FAIL", out)
+        copy = self.t / "run/ht1-reopen"
+        self.assertIn(f"--map vda=vdb --key-file root={copy}/passphrase --only open --json --commit", (self.t / "open-args").read_text())
+        self.assertEqual((self.t / "open-key").read_text(), "a passphrase")
+        self.assertFalse(copy.exists(), "the copy is gone")
+        self.assertTrue(all("--key-file root=/mnt/share/passphrase " in a for a in self.args), self.args)
+
+    def test_a_refused_open_fails_and_leaves_no_copy(self):
+        (self.t / "r/share/passphrase").write_text("a passphrase")
+        self.doc("here/bko-holt", "#!/bin/sh\necho '{\"code\":\"open_refused\"}'; exit 4\n")
+        self.goes_on("booted", ["open"], ask_again=True)
+        ran, out = self.run_cut(map="--map vda=vdb --key-file root=/mnt/share/passphrase")
+        self.assertIn("FAIL after the rescuer's reboot, --only open --json --commit exits 4", out)
+        self.assertIn('"code":"open_refused"', out)
+        self.assertEqual(ran[-1], "boot -> 0")
+        self.assertFalse((self.t / "run/ht1-reopen").exists())
 
     def test_go_on_that_only_says_ask_again(self):
         self.goes_on("close", ["open"], ask_again=True)

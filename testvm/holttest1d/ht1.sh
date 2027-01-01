@@ -5866,7 +5866,11 @@ PY
 ) || why="its document can't be read ($(tail -n 1 "${f%.json}.err"))"
     [[ -z $why ]] || { bad "after the rescuer's reboot, status --json doesn't go on by opening: $why"; return 1; }
     read -ra GOON < <(goon_of "$f"); GOON=("${GOON[@]:1}")
-    TMO=600 sshk "$rkey" "$RHOLT load /mnt/share/layout.json $* --only open --json --commit" > "$o" 2> "${o%.json}.err"; rc=$?
+    # (With --json every run but status wants a key file nobody else can read: a copy of the
+    # share's.  The stages without --json take the share's own.)
+    local keys=/run/ht1-reopen args
+    args=("${@//=\/mnt\/share\/passphrase/=$keys/passphrase}")
+    TMO=600 sshk "$rkey" "{ [ ! -f /mnt/share/passphrase ] || { install -d -m 700 $keys && install -m 600 /mnt/share/passphrase $keys/passphrase; }; } && $RHOLT load /mnt/share/layout.json ${args[*]} --only open --json --commit; r=\$?; rm -rf $keys; exit \$r" > "$o" 2> "${o%.json}.err"; rc=$?
     ((rc == 0)) || { bad "after the rescuer's reboot, --only open --json --commit exits $rc (logs/rebuild-reboot-open.json: $(grep -o '"code":"[a-z_]*"' "$o" | sort -u | tr '\n' ' '))"; return 1; }
     ok "after the rescuer's reboot, status --json goes on by opening (every target resumable, all_done false), open ran; then ${GOON[*]}"
 }

@@ -1527,7 +1527,9 @@ target for the machine's own disk.  So each target is known to be another
 disk: status must still offer Go on with `open` first, every target
 `resumable` and `all_done` false (`logs/rebuild-reboot-status.json`);
 `--only open --json --commit` must exit 0
-(`logs/rebuild-reboot-open.json`), and the stages status listed after open
+(`logs/rebuild-reboot-open.json`; under `--json` load refuses a key file
+that others can read, so a LUKS guest's passphrase is given there as a
+private copy, deleted after), and the stages status listed after open
 run, tagged `-3` (mount, restore again over the copy, boot, close).  Where
 status says `ask_again` (it can't tell more while a container is closed), it
 is asked once more after open (`logs/rebuild-again-status.json`).

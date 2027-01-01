@@ -201,9 +201,20 @@ backups without touching them.
   partition is formatted, its three superblock places (64 KiB, 64 MiB and
   256 GiB in) are read.  A superblock in any of them, a read error there or in
   its first MiB, or a `blkid` status other than 0 or 2 stops the run, with
-  `--wipe-old-backups` too.  The message gives `btrfs restore -u 1`, and the
-  way to give the backups up: write the image again, then
-  `--wipe-old-backups`.
+  `--wipe-old-backups` too.  What the message advises:
+  - with a good mirror (its checksum right, and a copy of the chunk tree
+    there): `btrfs restore -u 1`, or `-u 2`.  Once the files are copied off,
+    `btrfs rescue super-recover` may repair the partition: it writes the
+    superblock again from a mirror.  (On a sparse file, with the first
+    superblock zeroed or with a wrong checksum, the partition came out byte for
+    byte as before the damage; btrfs-progs 7.3.)
+  - with no good mirror: no command, but somebody who recovers data.
+  - to give the backups up: write the image again, then
+    `--wipe-old-backups`.  It takes another tool than `bko-backup stick write`,
+    which refuses a stick that holds backups.  **Not after a read error**: the
+    run with `--wipe-old-backups` would stop at the same bad spot.  The message
+    then says to try once more, perhaps in another USB port, and else to use
+    another stick.
 - **Old backups under a rewritten image** (rules of 2027-01-01): with no
   partition 4 in the GPT, the run looks for what an earlier one left, and
   names all it finds, each with its place.  Anything found refuses the run,
@@ -224,16 +235,31 @@ backups without touching them.
   **A read error anywhere in this search stops the run**, with
   `--wipe-old-backups` too.  One bad sector that has nothing to do with backups
   then makes the stick useless for new ones; a stick that starts to fail is no
-  place for a backup, and the message says to use another.
+  place for a backup.  The message says to try once more, perhaps in another USB
+  port, and else to use another stick.  Writing the image again doesn't help
+  either, unless it happens to cover the bad spot.
+
+  **Known limit**: a bigger image and then a smaller one can hide an old
+  partition 4.  When the bigger one took all its superblocks, only the old GPT's
+  entry is left, and "was never formatted" goes by blank places: if the bigger
+  image left zeros where a superblock was, past the smaller one's end, the old
+  partition counts as never formatted, and the run formats over it without a
+  word.  btrfs can't open such a partition any more, but somebody who recovers
+  data might have found files in it.
 - **What the message says of old backups** goes by what is left:
 
   | Found | It says | Files that came back (btrfs-progs 7.3, 4 files) |
   |---|---|---|
-  | the first superblock | still on the stick; how to mount them read-only | |
-  | a mirror; at most 13 MiB of the start lost | still on the stick, can most likely be read | 4 (1 and 12 MiB lost) |
+  | the first superblock, its checksum right | still on the stick; how to mount them read-only | |
+  | a mirror; at most 13 MiB of the start lost, to this image, or the first superblock only damaged | still on the stick, can most likely be read | 4 (1 and 12 MiB lost) |
+  | a mirror, but this image doesn't reach the first superblock, which is gone, or a copy of the chunk tree is gone too | still on the stick at least in part, can perhaps be read: an earlier, bigger image may have taken more | |
   | a mirror and a copy of the chunk tree; more lost | part is lost, the rest can perhaps be read | 3 (20 and 28 MiB) |
   | a mirror, no chunk tree (its copies are 21 to 37 MiB in) | btrfs can't open it; only data recovery | 0 (38 and 60 MiB) |
+  | no superblock with a right checksum | the same | |
   | only the old GPT's entry | the same | |
+
+  A bigger image in between that took 13 to 21 MiB leaves no sign that this
+  sees: then "most likely" is too much said.
 
   The chunk tree is looked for, not guessed from sizes: an earlier, bigger
   image may have taken it.  The copy-off writes nothing to the stick (a
@@ -247,12 +273,17 @@ backups without touching them.
   image's tail.  Otherwise what lies between the image and 5 GiB, where
   nothing else overwrites it, would be found again after the next image.
   Everything is read first and read back after; a failure stops the run with
-  the table as it was.  A power cut is safe at each point:
+  the table as it was.  A signature that `blkid` still sees then is one near the
+  stick's end (Linux RAID metadata 0.90): `wipefs` tells where, and just those
+  bytes are zeroed, never the image's or a partition table's.  If it stays all
+  the same, the run says so and goes on, since it isn't a btrfs and `mkfs.btrfs
+  -f` formats over it; a btrfs still there stops it.
+  A power cut is safe at each point:
 
   | Cut | The next run |
   |---|---|
   | before the clearing | refuses as before |
-  | during it | finds what is left (a btrfs's first superblock goes last, so it still opens) and refuses, or finds nothing; `--wipe-old-backups` goes through |
+  | during it | finds what is left (a btrfs's first superblock goes last, so it still opens) and refuses, or finds nothing; `--wipe-old-backups` gets past it, unless the stick can't be read |
   | after it, before `sgdisk` | finds nothing, or only the old table's entry, as above |
   | after `sgdisk`, before the format | finishes a stopped run's partition 4, which holds nothing |
 

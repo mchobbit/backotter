@@ -75,6 +75,12 @@ const KEEP: &str = "keep-backups.json";
 const KEEP_FORMAT: &str = "backotter-stick-keep";
 pub const WIPE_FLAG: &str = "--wipe-old-backups";
 
+/// How the person runs the backup with FLAGS: where, and the command as a line
+/// of its own.  It ends the text that it is in.
+pub fn type_this(flags: &str) -> String {
+    format!("type this in the stick's Shell (menu item 1):\n  bko-stick-backup {flags}")
+}
+
 const T_EFI: u8 = 0xef;
 const T_FREEBSD: u8 = 0xa5;
 const T_FAT16: u8 = 0x06;
@@ -649,7 +655,8 @@ impl BootStick {
             return refuse(
                 "foreign",
                 format!(
-                    "the stick holds something else where partition 4 goes: {w}.  This won't write over it.  To lose it for good, run this again with {WIPE_FLAG}.  Nothing was written"
+                    "the stick holds something else where partition 4 goes: {w}.  This won't write over it, and nothing was written.  To lose it for good, {}",
+                    type_this(WIPE_FLAG)
                 ),
             );
         }
@@ -657,7 +664,8 @@ impl BootStick {
             return refuse(
                 "damaged",
                 format!(
-                    "the stick has BackOtter backups where partition 4 goes, and this can't use them: {w}.  It leaves them alone.  To lose them for good, run this again with {WIPE_FLAG}.  Nothing was written"
+                    "the stick has BackOtter backups where partition 4 goes, and this can't use them: {w}.  It leaves them alone, and nothing was written.  To lose them for good, {}",
+                    type_this(WIPE_FLAG)
                 ),
             );
         }

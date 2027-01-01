@@ -15,7 +15,7 @@ mod room;
 #[cfg(test)]
 mod tests;
 
-use super::slice4::{Free, WIPE_FLAG};
+use super::slice4::{Free, NAME, WIPE_FLAG, type_this};
 use crate::backupstore::snaps::Snapshot;
 use crate::backupstore::{self as store, Excluded, LastRun, Machine, snaps, system};
 use crate::json::{Obj, Value};
@@ -70,6 +70,36 @@ struct Opts {
     password_file: Option<String>,
     poweroff: bool,
     help: bool,
+}
+
+impl Opts {
+    /// These options and MORE, as they are typed.
+    fn and(&self, more: &[&str]) -> String {
+        let mut a: Vec<&str> = Vec::new();
+        for (flag, on) in [
+            ("--dry-run", self.dry),
+            ("--try-anyway", self.anyway),
+            (WIPE_FLAG, self.wipe),
+            ("--poweroff", self.poweroff),
+        ] {
+            if on {
+                a.push(flag);
+            }
+        }
+        let file: Vec<String> = self.password_file.iter().cloned().collect();
+        for (flag, values) in [
+            ("--exclude", &self.exclude),
+            ("--leave-empty", &self.leave_empty),
+            ("--leave-out", &self.leave_out),
+            ("--password-file", &file),
+        ] {
+            for v in values {
+                a.extend([flag, v.as_str()]);
+            }
+        }
+        a.extend(more);
+        crate::source::shell_words(&a)
+    }
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -580,8 +610,10 @@ impl Run<'_> {
         };
         if let Some(g) = f.gaps.iter().filter(part).find(|g| !named(g)) {
             return Err(format!(
-                "{}: {}.  This backup can't have it.  If it holds nothing you need, run this again with --leave-empty {0}: a restore then makes it again, empty",
-                g.name, g.why
+                "{}: {}.  This backup can't have it.  If it holds nothing you need, leave it empty: a restore then makes it again, with nothing in it.  For that, {}",
+                g.name,
+                g.why,
+                type_this(&self.o.and(&["--leave-empty", &g.name]))
             ));
         }
         let known = |kinds: &[&str], n: &str| {
@@ -876,7 +908,9 @@ impl Run<'_> {
             }
             if !self.pc.terminal() {
                 return Err(format!(
-                    "it may not fit: {why}.  {how}.  Use a larger stick, or run this again with --exclude FOLDER or --try-anyway"
+                    "it may not fit: {why}.  {how}.  Use a larger stick, or {}\nor, to go ahead all the same:\n  bko-stick-backup {}",
+                    type_this(&self.o.and(&["--exclude", "FOLDER"])),
+                    self.o.and(&["--try-anyway"])
                 ));
             }
             let mut items: Vec<String> = names
@@ -1396,7 +1430,10 @@ impl Run<'_> {
                         .log(&format!("{}: not finished, removed", p.display()));
                 }
             }
-            return "the stick is full.  Use a larger stick, or run this again and leave a folder out (--exclude FOLDER)".into();
+            return format!(
+                "the stick is full.  Use a larger stick, or leave a folder out.  For that, {}",
+                type_this(&self.o.and(&["--exclude", "FOLDER"]))
+            );
         }
         format!("saving the files failed: rustic-bko: {}", ran.why())
     }
@@ -1623,6 +1660,8 @@ impl Run<'_> {
                 }
                 end
             }
+            // (A command to type stays a line of its own.)
+            (Err(e), End::Fail(w)) if w.contains('\n') => End::Fail(format!("{w}\nAlso: {e}")),
             (Err(e), End::Fail(w)) => End::Fail(format!("{w}.  Also: {e}")),
             (Err(e), _) => End::Fail(format!(
                 "the backup is made, but the stick can't be let go: {e}"

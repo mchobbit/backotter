@@ -823,6 +823,21 @@ fn w15_a_partition_it_can_not_save_stops_it_until_you_name_it() {
     let mut l = Lab::new("w15");
     l.source = with(source(), "unmounted", item);
     l.refused(&[], "--leave-empty /dev/ada0p5");
+    // Where to type it, and the whole command as a line of its own, with what was asked for already.
+    l.did.clear();
+    l.refused(
+        &["--exclude", "/my data", "--dry-run"],
+        "type this in the stick's Shell (menu item 1):\n",
+    );
+    let i = l
+        .did
+        .iter()
+        .position(|d| d.ends_with("(menu item 1):"))
+        .unwrap();
+    assert_eq!(
+        l.did[i + 1],
+        "say   bko-stick-backup --dry-run --exclude '/my data' --leave-empty /dev/ada0p5"
+    );
     // Also one that the opener thinks nobody misses.
     let spare = item.replace("true", "false");
     let mut l = Lab::new("w15spare");
@@ -1449,7 +1464,11 @@ fn w13_when_it_may_not_fit_you_choose() {
     }
     let mut l = tight("w13d");
     l.terminal = false;
-    l.refused(&["--password-file", "/tmp/pw"], "or --try-anyway");
+    l.refused(&["--password-file", "/tmp/pw"], "to go ahead all the same:");
+    for more in ["--exclude FOLDER", "--try-anyway"] {
+        let say = format!("say   bko-stick-backup --password-file /tmp/pw {more}");
+        assert!(l.did.contains(&say), "{:#?}", l.did);
+    }
     let mut l = tight("w13e");
     assert_eq!(l.go(&["--try-anyway"]), End::Pass);
 }
@@ -1476,6 +1495,12 @@ fn w13_w6_a_full_stick_fails_and_the_older_backups_stay() {
     cut.2 = 40_000_000;
     l.packs = vec![whole.clone(), cut.clone()];
     l.failed("the stick is full");
+    assert!(
+        l.did
+            .contains(&"say   bko-stick-backup --exclude FOLDER".into()),
+        "{:#?}",
+        l.did
+    );
     assert!(l.said("What it stored so far stays on the stick"));
     assert!(l.said("may need less room"));
     let d = l

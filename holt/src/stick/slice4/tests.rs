@@ -983,7 +983,10 @@ fn a_foreign_file_system_is_left_alone_unless_told() {
         let r = lab.refused(false);
         assert_eq!(r.code, "foreign");
         assert!(
-            r.why.contains("PHOTOS") && r.why.contains(WIPE_FLAG),
+            r.why.contains("PHOTOS")
+                && r.why.ends_with(
+                    "type this in the stick's Shell (menu item 1):\n  bko-stick-backup --wipe-old-backups"
+                ),
             "{r:?}"
         );
         let plan = lab.look(true).unwrap();

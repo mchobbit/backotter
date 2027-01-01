@@ -190,6 +190,26 @@ def loader(v: Vm, key: str) -> str:
     return Seen(v).answer(AUTOBOOT, key, 120, enter=False)
 
 
+def press(v: Vm, key: str) -> None:
+    """KEY at BackOtter's boot screen, once more if nothing starts by it: a BIOS loader that turns to its next console
+    forgets what came on the serial line until then, and on a busy host that is late."""
+    class Starts:
+        pattern = rb"L+o+a+d+i+n+g+ +k+e+r+n+e+l+"   # (As at AUTOBOOT: UEFI has it twice.)
+
+        @staticmethod
+        def search(b: bytes):   # (What is heard stays there, for the next wait.)
+            return re.match(rb"", b) if re.search(Starts.pattern, b) else None
+    for n in range(3):
+        time.sleep(0.7)
+        v.con.send(key)
+        try:
+            v.con.expect(Starts, timeout=5 if n == 2 else 0.5)
+            return
+        except TimeoutError:
+            print(f"{key!r}: nothing starts by it yet", flush=True)
+    raise AssertionError(f"{key!r} starts nothing")
+
+
 def plain(t: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*H", "\n", re.sub(r"\x1b\[[0-9;?]*[A-GI-Za-z]", "", t))
 
@@ -244,8 +264,7 @@ def case_row(b: Bench, mode: str) -> None:
     pc, st = b.pc("freebsd15-ufs", f"row-{mode}"), b.stick(f"row-{mode}", b.make_whole())
     with b.vm(st, [pc], mode) as v:
         print(plain(row_screen(v))[-1500:], flush=True)
-        time.sleep(0.7)   # (A BIOS loader that turns to its next console forgets what came on the serial line until then.)
-        v.con.send("u")
+        press(v, "u")
         t = once(v, mode)
         check("Starting BackOtter" in plain(t), f"not by BackOtter's boot screen: {plain(t)[:1500]}")
     untouched(st)

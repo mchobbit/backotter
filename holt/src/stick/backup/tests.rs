@@ -64,6 +64,8 @@ struct Lab {
     used: u64,
     speed: u64,
     password: Option<String>,
+    /// What `--password-file` names.
+    file_password: String,
     snaps: Vec<Snap>,
     made: u64,
     /// How a rustic-bko command ends, by its verb.
@@ -138,6 +140,7 @@ impl Lab {
             used: 10 * GIB,
             speed: 40_000_000,
             password: None,
+            file_password: PW.into(),
             snaps: Vec::new(),
             made: 0,
             ends: Vec::new(),
@@ -305,6 +308,9 @@ impl Pc for Lab {
     fn ask_secret(&mut self, prompt: &str) -> R<Option<String>> {
         self.did.push(format!("secret {prompt}"));
         self.call("typing")?;
+        if self.stopped {
+            return Ok(None);
+        }
         Ok(self.secrets.pop_front().flatten())
     }
     fn on_console(&self) -> bool {
@@ -405,7 +411,7 @@ impl Pc for Lab {
     }
     fn password_of(&mut self, _: &str) -> R<String> {
         self.call("password_of")?;
-        Ok(PW.into())
+        Ok(self.file_password.clone())
     }
     fn private(&mut self, name: &str, text: &str) -> R<String> {
         assert_eq!(name, "system.json");
@@ -674,9 +680,29 @@ fn w11_a_dry_run_makes_every_check_and_writes_nothing() {
 
 #[test]
 fn w18_a_wrong_password_stops_before_any_write() {
+    let s = |t: &str| Some(t.to_string());
+    let asked = |l: &Lab| l.did.iter().filter(|d| d.starts_with("secret ")).count();
     let mut l = Lab::second("w18");
-    l.secrets = [Some("wrong".into())].into();
+    l.secrets = [s("wrong"), s("Wrong"), s("wrong"), s(PW)].into();
     l.refused(&[], "the password doesn't open");
+    assert_eq!(asked(&l), 3);
+    // The second or the third try opens them.
+    for wrong in 1..3 {
+        let mut l = Lab::second("w18again");
+        l.secrets = std::iter::repeat_n(s("wrong"), wrong)
+            .chain([s(PW)])
+            .collect();
+        assert_eq!(l.go(&[]), End::Pass);
+        assert_eq!(asked(&l), wrong + 1);
+        assert!(l.said("That password doesn't open this PC's backups on the stick.  Try again."));
+    }
+    // One from a file is tried once.
+    let mut l = Lab::second("w18file");
+    l.file_password = "wrong".into();
+    l.refused(
+        &["--password-file", "/tmp/pw"],
+        "doesn't open this PC's backups on the stick.  A lost",
+    );
     assert!(
         ran(1, "", WRONG)
             .why()
@@ -692,6 +718,12 @@ fn w18_a_wrong_password_stops_before_any_write() {
     let mut l = Lab::second("w18none");
     l.secrets = [None].into();
     l.refused(&[], "no password was typed");
+    // Ctrl-C at the question is a stop, and is said to be.
+    for mut l in [Lab::second("w18stop"), Lab::new("w18stop1")] {
+        l.stop_in = Some("typing");
+        l.refused(&[], "stopped by you (Ctrl-C)");
+        assert_eq!(asked(&l), 1);
+    }
 }
 
 #[test]
@@ -1120,7 +1152,7 @@ fn w13_another_choice_of_folders_asks_for_the_room_again() {
     let mut l = Lab::second("w13other");
     l.packs = vec![p];
     l.stop_in = Some("backup");
-    l.failed("stopped by SIGINT");
+    l.failed("stopped by you (Ctrl-C)");
     let need = 4 * GIB + 10 * GIB / 20;
     let stored = 300_000;
     for (args, asks) in [
@@ -1360,7 +1392,7 @@ fn w13_w6_a_run_that_was_cut_off_goes_on_where_it_was() {
     bad.1[100_000] ^= 1;
     l.packs = vec![good.clone(), bad.clone()];
     l.stop_in = Some("backup");
-    l.failed("stopped by SIGINT");
+    l.failed("stopped by you (Ctrl-C)");
     assert!(l.said("What it stored so far stays on the stick"));
     let need = Adds {
         used: l.used,
@@ -1853,7 +1885,7 @@ fn w6_n1_a_stop_at_any_point_closes_everything() {
     for at in ["look", "open_source", "dump", "look_ends", "answering"] {
         let mut l = Lab::second("stop1");
         l.stop_in = Some(at);
-        l.refused(&[], "stopped by SIGINT");
+        l.refused(&[], "stopped by you (Ctrl-C)");
     }
     for at in [
         "carry_out",
@@ -1871,7 +1903,9 @@ fn w6_n1_a_stop_at_any_point_closes_everything() {
         let old = l.snaps[0].clone();
         l.stop_in = Some(at);
         match l.go(&[]) {
-            End::Fail(w) if at != "dump" => assert!(w.contains("stopped by SIGINT"), "{at}: {w}"),
+            End::Fail(w) if at != "dump" => {
+                assert!(w.contains("stopped by you (Ctrl-C)"), "{at}: {w}")
+            }
             End::Refused(_) if at == "dump" => {}
             e => panic!("{at}: {e:?}"),
         }
@@ -1897,7 +1931,7 @@ fn w3_a_backup_that_is_marked_counts() {
     let mut l = Lab::second("w3late");
     (l.stop_in, l.late) = (Some("tag"), true);
     assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
-    assert!(l.said("SIGINT came when the backup was already checked and marked"));
+    assert!(l.said("Ctrl-C came when the backup was already checked and marked"));
     assert!(!l.said("Don't rely"));
     let r = l.restorable().unwrap();
     assert_eq!(r.get_str("snapshot"), Some(l.snaps[1].id.as_str()));

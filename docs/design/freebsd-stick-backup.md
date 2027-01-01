@@ -42,7 +42,10 @@ How sure each statement is:
    starts in a text field, which would take the `s` without the Tab.)
 2. The stick shows what it found: the system, its disks (model, serial,
    size), the used space, the room on the stick, and what won't be saved.
-3. Type a backup password, twice on the first run, once later.
+3. Type a backup password, twice on the first run, once later.  A wrong one
+   can be typed again twice; then the run stops, with nothing written.
+   Ctrl-C at the question stops it too, and the result says "stopped by you
+   (Ctrl-C)", as anywhere else in the run.
 4. The confirm screen names the disks and says what happens to partition 4.
    Type `YES`.  Until here nothing has been written.
 5. The backup runs, then the read-back check.

@@ -497,6 +497,7 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
 impl Run<'_> {
     fn go_on(&self) -> R<()> {
         match self.pc.stopped() {
+            Some("SIGINT") => Err("stopped by you (Ctrl-C)".into()),
             Some(s) => Err(format!("stopped by {s}")),
             None => Ok(()),
         }
@@ -699,31 +700,8 @@ impl Run<'_> {
         }
         self.f.again = true;
         self.f.exclude = m.excluded().unwrap_or_default();
-        let p = match &self.o.password_file {
-            Some(p) => self.pc.password_of(p)?,
-            None => {
-                self.keyboard();
-                self.pc
-                    .ask_secret("The password of this PC's backups on the stick: ")?
-                    .filter(|p| !p.is_empty())
-                    .ok_or("no password was typed")?
-            }
-        };
-        self.pc.keep_password(&p)?;
-        self.pc.say("Opening this PC's backups with it");
         let repo = m.repo_path();
-        let ran = self.pc.rustic(&repo, &words("snapshots --json"), Show::No);
-        if ran.code != Some(0) {
-            self.go_on()?;
-            return Err(if ran.err.contains("password") {
-                "the password doesn't open this PC's backups on the stick.  Type it again in a new run; a lost password can't be recovered".into()
-            } else {
-                format!(
-                    "this PC's backups on the stick can't be opened: rustic-bko: {}.  Damaged backups can't be repaired for now",
-                    ran.why()
-                )
-            });
-        }
+        let ran = self.opened(&repo)?;
         let list = snaps::parse(&ran.out)?;
         m.none_lost(&list)?;
         self.f.before = ran.out;
@@ -761,6 +739,56 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// This PC's backups in REPO, listed, once the password opens them: three
+    /// tries when it is typed.  (It only reads, so a wrong one harms nothing.)
+    fn opened(&mut self, repo: &Path) -> R<Ran> {
+        let file = self.o.password_file.clone();
+        if file.is_none() {
+            self.keyboard();
+        }
+        let mut left = if file.is_none() { 3 } else { 1 };
+        loop {
+            let p = match &file {
+                Some(p) => self.pc.password_of(p)?,
+                None => self.typed("The password of this PC's backups on the stick: ")?,
+            };
+            self.pc.keep_password(&p)?;
+            self.pc.say("Opening this PC's backups with it");
+            let ran = self.pc.rustic(repo, &words("snapshots --json"), Show::No);
+            if ran.code == Some(0) {
+                return Ok(ran);
+            }
+            self.go_on()?;
+            if !ran.err.contains("password") {
+                return Err(format!(
+                    "this PC's backups on the stick can't be opened: rustic-bko: {}.  Damaged backups can't be repaired for now",
+                    ran.why()
+                ));
+            }
+            left -= 1;
+            if left == 0 {
+                return Err(format!(
+                    "the password doesn't open this PC's backups on the stick{}.  A lost password can't be recovered",
+                    if file.is_none() {
+                        ", and that was the third try"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            self.pc
+                .say("That password doesn't open this PC's backups on the stick.  Try again.");
+        }
+    }
+
+    /// A password that the person types after PROMPT.
+    fn typed(&mut self, prompt: &str) -> R<String> {
+        let p = self.pc.ask_secret(prompt)?.filter(|p| !p.is_empty());
+        // (Ctrl-C at the question is a stop, not an empty answer.)
+        self.go_on()?;
+        p.ok_or("no password was typed".into())
+    }
+
     /// The snapshot ID's system.json.
     fn system_of(&mut self, repo: &Path, id: &str) -> Option<Value> {
         let arg = format!("{id}:/.bko-holt/system.json");
@@ -789,14 +817,8 @@ impl Run<'_> {
             .say("If you lose it, nobody can read them, and nobody can recover it.");
         self.keyboard();
         for _ in 0..3 {
-            let mut ask = |p: &str| {
-                self.pc
-                    .ask_secret(p)?
-                    .filter(|p| !p.is_empty())
-                    .ok_or("no password was typed".to_string())
-            };
-            let a = ask("New password: ")?;
-            if a == ask("The same again: ")? {
+            let a = self.typed("New password: ")?;
+            if a == self.typed("The same again: ")? {
                 return self.pc.keep_password(&a);
             }
             self.pc.say("The two aren't the same.  Try again.");
@@ -1520,6 +1542,7 @@ impl Run<'_> {
         self.marked = true;
         // It is done, but for the texts on the stick.  A stop comes too late.
         if let Some(s) = self.pc.stopped() {
+            let s = if s == "SIGINT" { "Ctrl-C" } else { s };
             self.warnings.push(format!(
                 "{s} came when the backup was already checked and marked: it counts"
             ));

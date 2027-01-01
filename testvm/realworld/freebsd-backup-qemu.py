@@ -204,9 +204,10 @@ ASK = r"(?:[Pp]assword[^\n]*|The same again): $"
 YES = r"Type YES[^\n]*: ?$"
 
 
-def backup(v: Vm, args: str = "", pw: str = PW, yes: bool = True) -> tuple[int, str]:
+def backup(v: Vm, args: str = "", pw: str = PW, yes: bool = True, wrong: int = 0) -> tuple[int, str]:
+    """A run with the password PW, after WRONG tries with another one."""
     t = Talk(v, args)
-    said = t.answer(ASK, pw)
+    said = "".join(t.answer(ASK, "not the password") for _ in range(wrong)) + t.answer(ASK, pw)
     if "New password" in said:
         said += t.answer(ASK, pw)
     if yes:
@@ -436,9 +437,10 @@ def case_wrong(b: Bench) -> None:
     was = b.work / "wrong.was"
     sparse_copy(s, was)
     with b.vm(s, [pc]) as v:
-        rc, out = backup(v, pw="not the password", yes=False)
-        print(rc, tail(out, 500), flush=True)
-        check(rc == 1 and "password" in out and "Nothing was written" in out, f"{rc}: {tail(out)}")
+        rc, out = backup(v, pw="not the password", yes=False, wrong=2)   # Three tries.
+        print(rc, tail(out, 900), flush=True)
+        check(rc == 1 and "that was the third try" in out and out.count("Try again.") == 2 and "Nothing was written" in out,
+              f"{rc}: {tail(out)}")
         closed(v)
         v.poweroff()
     check(subprocess.run(["cmp", str(s), str(was)]).returncode == 0, "the stick has changed")
@@ -447,15 +449,15 @@ def case_wrong(b: Bench) -> None:
         f.write(g.read(512))
     sparse_copy(s, was)
     with b.vm(s, [pc]) as v:
-        rc, out = backup(v, pw="not the password", yes=False)
+        rc, out = backup(v, pw="not the password", yes=False, wrong=2)
         print(rc, tail(out, 500), flush=True)
         check(rc == 1 and "password" in out, f"new image: {rc}: {tail(out)}")
         closed(v)
         v.poweroff()
     check(subprocess.run(["cmp", str(s), str(was)]).returncode == 0, "the stick has changed (new image)")
     with b.vm(s, [pc]) as v:
-        rc, out = backup(v)
-        check(rc == 0, f"after a new image: {rc}: {tail(out)}")
+        rc, out = backup(v, wrong=1)
+        check(rc == 0 and out.count("Try again.") == 1, f"after a new image: {rc}: {tail(out)}")
         check(len(snaps(v)) == 2, "the older backup is gone")
         v.poweroff()
     was.unlink()
@@ -629,6 +631,8 @@ def case_stops(b: Bench) -> None:
             rc, out = t.end(240)
             print(f"== {how} at {where}: {rc}\n{tail(out, 700)}", flush=True)
             check(rc != 0, f"{how} at {where} ended with 0")
+            if how == "INT":
+                check("stopped by you (Ctrl-C)" in out, tail(out))
             if how != "KILL":
                 check("RESULT" in out or "Nothing was written" in out, tail(out))
                 closed(v)

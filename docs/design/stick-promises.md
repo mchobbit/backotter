@@ -61,8 +61,9 @@ Backing up:
   warning before the `YES` and in the result, and mark the backup.
 - **W17** save the other boot environments, or name each one that it couldn't
   save and end PARTIAL.
-- **W18** stop at a wrong password before any write, ask for a new one twice,
-  and say that a lost one can't be recovered.
+- **W18** stop at a wrong password before any write (the FreeBSD stick after
+  three tries), ask for a new one twice, and say that a lost one can't be
+  recovered.
 - **W19** keep backups of several PCs, and several of each PC, on one stick.
 - **W20** keep the older backups when a newer image is written to the stick,
   and use them again after your `YES`.

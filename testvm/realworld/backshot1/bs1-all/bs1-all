@@ -1318,33 +1318,26 @@ class Lane:
             return None
         return m.group(1) if m else None
 
-    def old_key(self, row):
-        """The row's typed passphrase is mybig512's, not the lane's own."""
-        return row["kind"] == "library" and row.get("import") == "copy"
-
-    def typed_env(self, row):
-        """A typed boot's environment: the long wait, and with a typist the name (never the
-        contents) of the file with the passphrase typed_note names."""
+    def typed_env(self):
+        """A typed boot's environment: the long wait, and with a typist the word that has it
+        type the passphrase typed_note names."""
         env = {"BS1_WAIT_HOST": WAIT_TYPED}
-        key = ("mybig512" if self.old_key(row) else self.name) + "-disk-passphrase"
-        if self.typist() and (keys_dir() / key).is_file():
-            env["BS1_TYPE_KEY"] = key
+        if self.typist():
+            env["BS1_TYPE_KEY"] = "drive"
         return env
 
     def typed_note(self, row):
-        if self.old_key(row):
-            what = "mybig512's passphrase (~/.ssh/backshot1/mybig512-disk-passphrase)"
-        else:
-            what = f"{self.name}'s own keys/disk-passphrase"
+        # Of an old mybig512 run too: a restore gives each volume the drive's key, and only
+        # a mybig512-label row (row_body), which nobody types at, has mybig512's there.
         n = row.get("prompts") or 1
-        return f"type {what} at {self.name}: {n} prompt{'s' if n != 1 else ''}"
+        return f"type {self.name}'s own keys/disk-passphrase at {self.name}: {n} prompt{'s' if n != 1 else ''}"
 
     def typed(self, row, half):
         return row["unlock"] == "attended" and not (half == "B" and row.get("adopt_before_b"))
 
     def wait_host(self, row, typed):
         if typed:
-            return self.must("wait-host", env=self.typed_env(row), typed=self.typed_note(row))
+            return self.must("wait-host", env=self.typed_env(), typed=self.typed_note(row))
         return self.must("wait-host")
 
     def kexec_row(self, rid):
@@ -1367,7 +1360,7 @@ class Lane:
 
     def restart(self, row, typed):
         if typed:
-            return self.must("restart", env=self.typed_env(row), typed=self.typed_note(row))
+            return self.must("restart", env=self.typed_env(), typed=self.typed_note(row))
         return self.must("restart")
 
     def unlock_is(self, want):

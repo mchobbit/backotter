@@ -801,7 +801,7 @@ found something missing; 2 usage.
 field. STEP is `HALF.step` (`A.cycle`, `B.phase1`, `I.bootstrap`, `R.xcheck`)
 or `lane.start|lane.claim|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
 `FAIL`, `PARKED` (DETAIL: the failed step and its log path), `WAIT-USER`,
-`NEED-PASSPHRASE`, `TYPED` (DETAIL `by x13keyboard, try N`), `CONTINUE`,
+`NEED-PASSPHRASE`, `TYPED` (DETAIL `by PI, try N`, as `by x13keyboard, try 1`), `CONTINUE`,
 `ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N parked=N waiting=N`). The
 session's Monitor turns `NEED-PASSPHRASE`, `WAIT-USER`, `PARKED` and
 `ALL-DONE` into push notifications.
@@ -865,11 +865,14 @@ The loop:
      its line comes after 360 s (`BS1ALL_KEXEC_GRACE`; the installers took
      about 6 min in QEMU). It says that the installer runs first and that
      the screen will ask: the driver can't see which of the two it is.
-   - On a lane whose conf has `TYPIST` (x13: a Raspberry Pi that is a USB
-     keyboard; README.md, "The Pi that types"), and whose passphrase file is
-     in `~/.ssh/backshot1`, `wait-host` and `restart` of a typed boot also get
-     that file's name, `BS1_TYPE_KEY`: `mybig512-disk-passphrase` for a
-     library row with import `copy`, else `LANE-disk-passphrase`. The driver
+   - On a lane whose conf has `TYPIST` (x13, a100 and g3: a Raspberry Pi that
+     is a USB keyboard; README.md, "The Pi that types"), `wait-host` and
+     `restart` of a typed boot also get `BS1_TYPE_KEY=drive`: backshot1 finds
+     the file in `~/.ssh/backshot1` that matches the drive's
+     `keys/disk-passphrase`, and gives up at once if none does. That holds for
+     a library row with import `copy` too: nobody types at the rows that are
+     lent mybig512's key (`mybig512-label`), and every other restored volume
+     gets the drive's own key, not its source's. The driver
      reads the step's log for backshot1's `TYPIST=` lines: `typed N` becomes
      `TYPED`, and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s
      don't count there. `wait-install` stays a person's: nothing shows when the

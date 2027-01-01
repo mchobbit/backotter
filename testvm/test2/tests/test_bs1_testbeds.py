@@ -220,6 +220,16 @@ echo "entry $* with $(cd "$d" && echo *) $(grep -c '^INTERNAL_SERIAL=' "$d/bs1.c
         d.mkdir(exist_ok=True)
         return d
 
+    def reboot(self, conf):
+        """reboot, its log without the two looks for the Pi that types, which all three have (test_bs1_typist.py)."""
+        r, log = self.go("reboot", conf=conf)
+        looks = [ln for ln in log if "/sys/bus/usb/devices/*/serial" in ln]
+        self.assertEqual(len(looks), 1, log)
+        keys = [ln for ln in log if 'sha256sum <"$d/backshot1/keys/disk-passphrase"' in ln]
+        self.assertEqual(len(keys), 1, log)
+        looks += keys
+        return r, [ln for ln in log if ln not in looks]
+
 
 class Confs(unittest.TestCase):
     def read(self, name):
@@ -900,7 +910,7 @@ echo "switched $* with $(cd "$d" && echo *) $(grep -c '^STICK_SWITCH=yes' "$d/bs
 
     def test_reboot(self):
         self.on_stick()
-        r, log = self.go("reboot", conf="g3")
+        r, log = self.reboot("g3")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(log[-3:], ["backotter@192.0.2.54 switch", self.SWITCHED, "backotter@192.0.2.54 sudo -n systemctl reboot"])
         self.assertEqual(list((self.t / "tmp").glob("bs1-switch.*")), [])
@@ -1001,13 +1011,6 @@ class RescueEntry(Case):
         (self.state(serial) / "rescue-ip").write_text(ip + "\n")
         (self.t / "restored-as").write_text("gone")
 
-    def reboot(self, conf):
-        """reboot, its log without the look for the Pi that types, which x13 alone has (test_bs1_typist.py)."""
-        r, log = self.go("reboot", conf=conf)
-        looks = [ln for ln in log if "/sys/bus/usb/devices/*/serial" in ln]
-        self.assertEqual(len(looks), conf == "x13", log)
-        return r, [ln for ln in log if ln not in looks]
-
     def test_reboot(self):
         for conf, serial, _ in self.LINUX:
             with self.subTest(conf=conf):
@@ -1035,7 +1038,7 @@ class RescueEntry(Case):
         self.on_stick(G3)
         (self.here / "bs1-stick-switch").unlink()     # the link, not the script
         exe(self.here / "bs1-stick-switch", '#!/bin/bash\necho "switched $*" >>"$T/log"\n')
-        r, log = self.go("reboot", conf="g3")
+        r, log = self.reboot("g3")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(log[-2:], ["switched internal", "backotter@192.0.2.54 sudo -n systemctl reboot"])
         self.assertFalse([ln for ln in log if "entry" in ln], log)

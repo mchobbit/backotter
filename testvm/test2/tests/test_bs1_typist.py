@@ -6,6 +6,7 @@ No Pi, no testbed, no network: ssh is test_bs1_steps.py's fake with a Pi
 beside its machines, ping and ssh-keyscan answer for the names in a file, and
 the clock moves only as the driver sleeps."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -25,7 +26,8 @@ STICK = "192.0.2.54"
 # The Pi: each call to T/pi.jsonl; exits with the next line of T/pi-rc, else 0;
 # the T/up-after'th try it takes starts the system (T/off/* come back).
 # typist_look's command runs for real, on the machine's own M/usb.  A machine
-# restarted with T/goes-down there is off.
+# restarted with T/goes-down there is off.  typist_key's runs for real on the
+# drive T/drive.
 SSH = r"""#!/bin/bash
 for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
@@ -40,6 +42,9 @@ print(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "env": dict(o
     exit 0
 fi
 case $l in
+*'keys/disk-passphrase"'*) echo "$who key" >>"$T/log"; printf '%s\n' "$l" >>"$T/key-cmd"
+    [ ! -e "$T/key-fails" ] || exit 255
+    PATH=$T/drivebin:$PATH sh -c "$l"; exit ;;
 *SSH_CONNECTION*) echo "$who look" >>"$T/log"
     [ -d "$M" ] && [ ! -e "$T/look-fails" ] || exit 255
     SSH_CONNECTION="192.0.2.1 50000 192.0.2.77 22" sh -c "${l//\/sys\/bus\/usb\/devices/$M/usb}"; exit ;;
@@ -145,7 +150,7 @@ class Types(Case):
         r, log = self.run_it("reboot", key=None)
         self.assertEqual(r.returncode, 0, self.out)
         self.assertLess(log.index(f"backotter@{STICK} look"), log.index(f"backotter@{STICK} reboot"))
-        self.assertEqual(self.seen.read_text(), "1800000000 192.0.2.77\n")
+        self.assertEqual(self.seen.read_text(), "1800000000 - 192.0.2.77\n")     # the drive has another key
         r, _ = self.run_it("wait-host")
         self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1"]), self.out)
         self.no_secret()
@@ -203,6 +208,128 @@ class Types(Case):
                 self.assertEqual(self.pi(), [])
 
 
+class Drive(Case):
+    """BS1_TYPE_KEY=drive: the file here with the bytes of the drive's own key."""
+
+    def setUp(self):
+        super().setUp()
+        self.key_on_drive(SECRET)
+        (self.t / "keys/b-disk-passphrase").write_text("another")
+        # What is hashed here is on standard input alone.
+        exe(self.t / "bin/sha256sum", f'#!/bin/sh\necho "sha256sum $*" >>"$T/hashed"\nexec {shutil.which("sha256sum")} "$@"\n')
+
+    def key_on_drive(self, text):
+        (self.drive / "keys/disk-passphrase").write_text(text)
+
+    def nowhere(self, secret=SECRET, keys=(KEY,)):
+        """Neither the passphrase nor its hash, but for the key files and what the Pi got."""
+        ok = {self.t / "keys" / k for k in keys} | {self.drive / "keys/disk-passphrase", self.t / "pi.jsonl"}
+        digest = hashlib.sha256(secret.encode()).hexdigest()
+        for s in (secret, digest):
+            self.assertNotIn(s, self.out)
+            for p in self.t.rglob("*"):
+                if p.is_file() and not p.is_symlink() and p not in ok:
+                    self.assertNotIn(s.encode(), p.read_bytes(), p)
+        for c in self.pi():
+            self.assertEqual(c["stdin"], secret)
+            for s in (json.dumps(secret)[1:-1], digest):
+                self.assertNotIn(s, json.dumps([c["argv"], list(c["env"].values())]))
+        self.assertEqual(set((self.t / "hashed").read_text().splitlines()), {"sha256sum "})
+
+    def test_restart(self):
+        self.system(SERIAL)
+        self.up_after(1)
+        r, log = self.run_it("restart", key="drive")
+        self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1"]), self.out)
+        # Read while the drive is there: before bs1-release lets go of it.
+        release, = [i for i, ln in enumerate(log) if ln.startswith("root@a100.local sh -s -- '")]
+        self.assertLess(log.index("root@a100.local key"), release)
+        self.assertLess(release, log.index("root@a100.local look"))
+        self.assertEqual(self.pi()[0]["stdin"], SECRET)
+        self.nowhere()
+
+    def test_reboot_from_the_stick_then_wait_host(self):
+        self.system(SERIAL, name=STICK)
+        self.seen.parent.joinpath("rescue-ip").write_text(STICK + "\n")
+        self.up_after(1)
+        r, log = self.run_it("reboot", key=None)
+        self.assertEqual(r.returncode, 0, self.out)
+        self.assertLess(log.index(f"backotter@{STICK} key"), log.index(f"backotter@{STICK} reboot"))
+        self.assertTrue((self.t / "key-cmd").read_text().startswith("sudo -n sh -c '"))
+        self.assertEqual(self.seen.read_text(), f"1800000000 {KEY} 192.0.2.77\n")
+        self.nowhere()
+        r, _ = self.run_it("wait-host", key="drive")
+        self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1"]), self.out)
+        self.nowhere()
+
+    def test_identical_files(self):
+        """The first by name."""
+        keys = (KEY, "a-disk-passphrase", "disk-passphrase", "z-disk-passphrase")
+        for k in keys[1:]:
+            (self.t / "keys" / k).write_text(SECRET)
+        (self.t / "keys/a-other").write_text(SECRET)        # not so named: never looked at
+        self.system(SERIAL, name=STICK)
+        self.seen.parent.joinpath("rescue-ip").write_text(STICK + "\n")
+        self.run_it("reboot", key=None)
+        self.assertEqual(self.seen.read_text(), "1800000000 a-disk-passphrase 192.0.2.77\n")
+        self.nowhere(keys=(*keys, "a-other"))
+
+    def test_mybig512s_key_lent(self):
+        self.key_on_drive("the old drive's")
+        (self.t / "keys/mybig512-disk-passphrase").write_text("the old drive's")
+        self.system(SERIAL)
+        self.up_after(1)
+        r, _ = self.run_it("restart", key="drive", conf=self.conf(TYPIST=PI, TYPIST_SERIAL=SERIAL, BACKUP_LABEL="mybig512"))
+        self.assertEqual((r.returncode, self.typist_lines(r)), (0, ["TYPIST=typed 1"]), self.out)
+        self.assertIn("LABEL=mybig512", (self.t / "key-cmd").read_text())
+        self.nowhere("the old drive's", keys=("mybig512-disk-passphrase",))
+
+    def test_nothing_to_type(self):
+        """A person is asked at once; the restart goes on, by either way."""
+        def gone():
+            (self.drive / "keys/disk-passphrase").unlink()
+
+        for name, spoil in (("no match", lambda: self.key_on_drive(SECRET + "2")), ("empty", lambda: self.key_on_drive("")),
+                            ("unreadable", gone), ("no answer", lambda: (self.t / "key-fails").touch())):
+            (self.t / "keys/empty-disk-passphrase").write_text("")
+            for at in ("a100.local", STICK):
+                with self.subTest(name=name, at=at):
+                    for m in list((self.t / "m").iterdir()) + list((self.t / "off").iterdir()):
+                        shutil.rmtree(m)
+                    (self.t / "clock").write_text("0")
+                    self.key_on_drive(SECRET)
+                    spoil()
+                    self.system(SERIAL, name=at)
+                    if at == STICK:
+                        self.seen.parent.joinpath("rescue-ip").write_text(STICK + "\n")
+                        r, log = self.run_it("reboot", key=None)
+                        self.assertEqual(r.returncode, 0, self.out)
+                        self.assertEqual(self.seen.read_text(), "1800000000 - 192.0.2.77\n")
+                        r, _ = self.run_it("wait-host", key="drive", BS1_WAIT_HOST="300")
+                    else:
+                        r, log = self.run_it("restart", key="drive", BS1_WAIT_HOST="300")
+                    self.assertTrue([ln for ln in log if ln.endswith(f"@{at} reboot")], log)
+                    self.refused(r, "no passphrase file in")
+                    self.assertIn("matches the key on a100's drive", r.stdout)
+
+    def test_a_key_with_a_newline(self):
+        self.key_on_drive("two\n")
+        (self.t / "keys/b-disk-passphrase").write_text("two\n")
+        self.system(SERIAL)
+        r, _ = self.run_it("restart", key="drive", BS1_WAIT_HOST="300")
+        self.refused(r, "b-disk-passphrase has a byte that isn't printable ASCII")
+
+    def test_not_asked_to_type(self):
+        """A restart that nobody types at, or with a file named, leaves the drive alone."""
+        for key in (None, KEY):
+            with self.subTest(key=key):
+                shutil.rmtree(self.t / "m/a100.local", ignore_errors=True)
+                self.system(SERIAL)
+                _, log = self.run_it("restart", key=key, BS1_WAIT_HOST="300")
+                self.assertIn("root@a100.local look", log)
+                self.assertNotIn("root@a100.local key", log)
+
+
 class Refuses(Case):
     def test_nobody_asked(self):
         """No BS1_TYPE_KEY: as before, and the look is used up all the same."""
@@ -223,7 +350,7 @@ class Refuses(Case):
             with self.subTest(serials=serials, fails=fails):
                 shutil.rmtree(self.t / "m/a100.local", ignore_errors=True)
                 self.system(*serials)
-                self.seen.write_text("1800000000 192.0.2.77\n")     # an older restart's
+                self.seen.write_text(f"1800000000 {KEY} 192.0.2.77\n")     # an older restart's
                 if fails:
                     (self.t / "look-fails").touch()
                 r, log = self.run_it("restart", BS1_WAIT_HOST="300")
@@ -248,7 +375,7 @@ class Refuses(Case):
         for text, why in ((None, "no passphrase in"), ("", "no passphrase in"), ("two\n", "isn't printable ASCII"),
                           ("h\u00e9", "isn't printable ASCII")):
             with self.subTest(text=text):
-                self.seen.write_text("1800000000 192.0.2.77\n")
+                self.seen.write_text(f"1800000000 {KEY} 192.0.2.77\n")
                 (self.t / "clock").write_text("0")
                 (self.t / "keys" / KEY).unlink(missing_ok=True)
                 if text is not None:
@@ -271,13 +398,17 @@ class Refuses(Case):
                 self.assertIn("TYPIST", r.stderr)
 
     def test_the_testbeds(self):
-        """x13 alone has one, as the Pi's own files name it."""
+        """Each Linux testbed has a Pi of its own, its serial number the Pi's host name; the FreeBSD lanes none."""
+        pis = {}
         for f in BS1.glob("*.conf"):
-            self.assertEqual("\nTYPIST=" in f.read_text(), f.name == "x13.conf", f.name)
-        text = (BS1 / "x13.conf").read_text()
-        self.assertIn("\nTYPIST=root@x13keyboard.local\n", text)
-        self.assertIn("\nTYPIST_SERIAL=x13keyboard\n", text)
-        self.assertIn("echo x13keyboard >$G/strings/0x409/serialnumber\n", (BS1 / "typist/usbkbd-gadget").read_text())
+            kv = dict(ln.split("=", 1) for ln in f.read_text().splitlines() if ln.startswith("TYPIST"))
+            if kv:
+                pis[f.stem] = kv
+        self.assertEqual(pis, {n: {"TYPIST": f"root@{n}keyboard.local", "TYPIST_SERIAL": f"{n}keyboard"}
+                               for n in ("a100", "g3", "x13")})
+        for k in ("TYPIST", "TYPIST_SERIAL"):
+            self.assertEqual(len({kv[k] for kv in pis.values()}), 3, k)
+        self.assertIn("\nhostname >$G/strings/0x409/serialnumber\n", (BS1 / "typist/usbkbd-gadget").read_text())
 
 
 # bs1-all's fake backshot1, with the Pi's lines (BS1FAKE/typist) said first
@@ -303,8 +434,7 @@ class Driver(ALL.Base):
         confs.mkdir()
         for l in ("x13", "a100"):
             shutil.copy(BS1 / f"{l}.conf", confs)
-        for k in ("mybig512", "x13", "a100"):
-            (self.keys / f"{k}-disk-passphrase").write_text(SECRET)
+        (self.keys / "x13-disk-passphrase").write_text(SECRET)
         # The shell's own is never passed on.
         self.env.update(BS1ALL_CONF_DIR=str(confs), BS1_TYPE_KEY="rest-password")
 
@@ -329,36 +459,31 @@ class Driver(ALL.Base):
         got = self.typed("backshot1: x\nTYPIST=failed 1 no connection\nTYPIST=typed 2\n")
         self.assertEqual([(l[2], l[3], l[4]) for l in got],
                          [(f"{h}.wait-host", "TYPED", "by x13keyboard, try 2") for h in "AB"])
-        self.assertEqual(self.passed(), [("wait-host", "mybig512-disk-passphrase")] * 2)
+        self.assertEqual(self.passed(), [("wait-host", "drive")] * 2)
 
     def test_gave_up(self):
         got = self.typed("TYPIST=typed 1\nTYPIST=gave-up after 1 tries; the last: typed\n", **{"import": "none"})
         self.assertEqual([l[3] for l in got], ["TYPED", "NEED-PASSPHRASE"] * 2)
         self.assertIn("type x13's own keys/disk-passphrase at x13: 1 prompt (x13keyboard won't type: after 1 tries;", got[1][4])
-        self.assertEqual(self.passed(), [("wait-host", "x13-disk-passphrase")] * 2)
+        self.assertEqual(self.passed(), [("wait-host", "drive")] * 2)
 
     def test_gave_up_but_up_already(self):
         """Nobody is asked for a system that is up by then."""
         self.assertEqual(self.typed("TYPIST=gave-up x\n", sleep=0), [])
 
     def test_without_a_typist(self):
-        for l in ("a100", "x13"):
-            with self.subTest(lane=l):
-                if l == "x13":      # its conf has one, but the file isn't here
-                    self.tearDown()
-                    self.setUp()
-                    (self.keys / "x13-disk-passphrase").unlink()
-                got = self.typed("", lane=l, **({"import": "none"} if l == "x13" else {}))
-                self.assertEqual([x[3] for x in got], ["NEED-PASSPHRASE"] * 2)
-                self.assertNotIn("won't type", got[0][4])
-                self.assertEqual(self.passed(), [])
+        self.no_typist()
+        got = self.typed("", lane="a100")
+        self.assertEqual([x[3] for x in got], ["NEED-PASSPHRASE"] * 2)
+        self.assertNotIn("won't type", got[0][4])
+        self.assertEqual(self.passed(), [])
 
     def test_dry_run(self):
         rows = self.rows([ALL.boot("bs-b", "x13", unlock="attended", mode="steps"), ALL.kboot("bs-k", "x13")], lanes=("x13",))
         lines = [l.strip() for l in self.bs1all("dry-run", "--rows", str(rows), check=0).stdout.splitlines()]
         typed = [l for l in lines if "typed boot" in l]
         pi = "# typed boot: x13keyboard types it, NEED-PASSPHRASE if it can't"
-        key = "BS1_TYPE_KEY=x13-disk-passphrase"
+        key = "BS1_TYPE_KEY=drive"
         self.assertIn(f"I.wait-host: BS1_WAIT_HOST=2700 {key} backshot1 --on x13 wait-host   {pi}", typed)
         self.assertIn(f"I.restart: BS1_WAIT_HOST=2700 {key} backshot1 --on x13 restart   {pi}", typed)
         # An installer started by kexec stays a person's.

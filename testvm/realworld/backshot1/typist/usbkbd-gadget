@@ -22,7 +22,7 @@ echo 0x1d6b >$G/idVendor
 echo 0x0104 >$G/idProduct
 echo 0x0200 >$G/bcdUSB
 mkdir $G/strings/0x409
-echo x13keyboard >$G/strings/0x409/serialnumber
+hostname >$G/strings/0x409/serialnumber
 echo "Raspberry Pi" >$G/strings/0x409/manufacturer
 echo "Pi USB Keyboard" >$G/strings/0x409/product
 mkdir $G/functions/hid.usb0

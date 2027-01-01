@@ -57,7 +57,8 @@ How sure each statement is:
 3. Pick the target disk and confirm as bko-rescue asks today.
 4. After success, take the stick out and reboot.
 
-The console menu also gets `6) Restore a backup`, which starts bko-rescue.
+The console's menu also has `6) Restore this PC`, which starts bko-rescue.
+It has the name that the Linux stick's item 6 has.
 
 ### Where it differs from Linux
 

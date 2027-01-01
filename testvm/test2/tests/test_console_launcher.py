@@ -638,7 +638,7 @@ def bsd_case(shell):
                 lib = self.lib()
                 pre = self.fbsd(lib, **kw) + show + real + 'show_status() { :; }\nrun_backup() { echo BACKUP; }\n'
                 r, _ = lib.run(pre + 'menu left; echo BACK', stdin="5\n6\n\n")
-                for t in ("  5) Back up this PC to this stick\n  6) Restore a backup\n", "Choose [1-6]: ", "BACKUP"):
+                for t in ("  5) Back up this PC to this stick\n  6) Restore this PC\n", "Choose [1-6]: ", "BACKUP"):
                     self.assertEqual(t in r.stdout, six, (kw, t, r.stdout, r.stderr))
                 self.assertEqual("Choose [1-4]: " in r.stdout, not six, kw)
                 self.assertIn("BACK\n", r.stdout)

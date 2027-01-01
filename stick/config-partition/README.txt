@@ -164,8 +164,8 @@ How to restore
   1. Start the PC from the stick.
   2. On the Linux stick, choose "Restore this PC", or use the rescue program
      as below.  On the FreeBSD stick, press Enter: the rescue program starts
-     and lists the backups by computer and date.  (Item 6 of BackOtter's menu
-     starts it too.)
+     and lists the backups by computer and date.  (Item 6 of BackOtter's menu,
+     "Restore this PC", starts it too.)
   3. Pick a backup and type its password.  One that wasn't checked is marked
      "unchecked", and one that lacks something "incomplete".
   4. Pick the disk to restore to.  EVERYTHING ON THAT DISK IS ERASED.  The

@@ -443,7 +443,7 @@ menu() {
         echo "  4) Power off"
         if [ $most -eq 6 ]; then
             echo "  5) Back up this PC to this stick"
-            echo "  6) Restore a backup"
+            echo "  6) Restore this PC"
         fi
         [ -z "$back" ] || echo "$back"
         echo

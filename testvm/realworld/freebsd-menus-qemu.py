@@ -253,7 +253,7 @@ def once(v: Vm) -> str:
     t = s.answer(OTHER, "")
     print(t, flush=True)
     t = s.answer(MENU6, "1")
-    check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
+    check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore this PC" in t, t)
     s.answer(BT.PROMPT.pattern, "kenv bko.stick-hidden-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
     t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $",
                  "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; shutdown() { echo EN''D; }; echo WORK''ING; sleep 4; result_screen 0; echo BA''CK)")

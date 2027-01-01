@@ -6701,13 +6701,23 @@ Built 2026-12-07 (d7bffdb1), from two reviews of aa54ac78 and 52cfda14.
   bko-rescue offers neither (open question 34).  A dump with nothing
   mounted at /: the old rule.
 - **GRUB:** its own prompt only with `GRUB_ENABLE_CRYPTODISK=y` and a
-  LUKS container under /boot (under / when /boot isn't its own).  A
+  LUKS container under /boot (under / when /boot isn't its own).  Any
+  value that starts with `y` counts, as for grub-install (`yes` does,
+  `true` doesn't); load's plan goes by the same rule.  A
   grub.cfg `keymap` counts only with `terminal_input at_keyboard`, and
   `.gkb` comes off the keymap's name.
 - **`console.cmdline`:** from the boot entries (/etc/kernel/cmdline,
   /etc/default/grub's `GRUB_CMDLINE_LINUX` and `_DEFAULT`, the BLS
   entries' `options`), not /proc/cmdline, which is the running kernel's
-  (in a stick's chroot, the stick's).  None when they disagree.
+  (in a stick's chroot, the stick's).  None when they disagree.  GRUB's
+  two are read line by line with the drop-ins, as the shell would: `+=`
+  adds, and `$GRUB_CMDLINE_LINUX` and `$GRUB_CMDLINE_LINUX_DEFAULT` are
+  replaced by their values so far.  Anything else a shell would expand
+  stays as written.  So a known limit: after a later
+  `GRUB_CMDLINE_LINUX="${GRUB_CMDLINE_LINUX:+$GRUB_CMDLINE_LINUX }word"`
+  (or `:-`), what the earlier lines set isn't seen.
+  `boot.initramfs.encrypt_key` and `dracut_key` use the same lines;
+  `boot.grub.default_grub` keeps the last line's text.
 - **`why`:** each value taken from a file is at most 64 printable bytes,
   else `?`; `builder` too.
 - **The BSDs:** FreeBSD counts only GELI providers a passphrase unlocks

@@ -198,17 +198,18 @@ fn boot_cmdline_keymap(sys: &Sys) -> Option<String> {
 
 /// The kernel command lines of the machine's own boot entries:
 /// /etc/kernel/cmdline, /etc/default/grub's `GRUB_CMDLINE_LINUX` and
-/// `GRUB_CMDLINE_LINUX_DEFAULT`, and the `options` of the Boot Loader
-/// Specification's entries.  Not /proc/cmdline: that is the running kernel's,
-/// a one-off boot's or, in a stick's chroot, the stick's.
+/// `GRUB_CMDLINE_LINUX_DEFAULT` (over all their lines, `assigned_in_turn`), and
+/// the `options` of the Boot Loader Specification's entries.  Not /proc/cmdline:
+/// that is the running kernel's, a one-off boot's or, in a stick's chroot, the
+/// stick's.
 fn boot_cmdlines(sys: &Sys) -> Vec<String> {
     // autorewritten
     /// The most entries read of one directory.
     const ENTRIES_MAX: usize = 64;
     let mut lines: Vec<String> = small(sys, "/etc/kernel/cmdline").into_iter().collect();
     let grub = grub_defaults(sys);
-    lines.extend(last_assign(&grub, "GRUB_CMDLINE_LINUX"));
-    lines.extend(last_assign(&grub, "GRUB_CMDLINE_LINUX_DEFAULT"));
+    let cmdlines = assigned_in_turn(&grub, ["GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"]);
+    lines.extend(cmdlines.into_iter().flatten());
     for dir in [
         "/boot/loader/entries",
         "/efi/loader/entries",
@@ -1418,6 +1419,99 @@ fn last_assign(t: &str, key: &str) -> Option<String> {
     assignments.find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
+/// The values of KEYS once a shell has read T line by line: `KEY+=` adds, and
+/// `$KEY` and `${KEY}` are any of KEYS' values at that line.  None: never set.
+/// No shell runs: whatever else one would expand stays as written.
+fn assigned_in_turn<const N: usize>(t: &str, keys: [&str; N]) -> [Option<String>; N] {
+    let mut values = [const { None::<String> }; N];
+    let at = |name: &str| keys.iter().position(|k| *k == name);
+    for line in t.lines().map(str::trim) {
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, text)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, adds) = key.strip_suffix('+').map_or((key, false), |key| (key, true));
+        let Some(i) = at(key) else { continue };
+        let text = expanded(text, |name| Some(values[at(name)?].as_deref().unwrap_or_default()));
+        let value = crate::boot::shell_words(&text).join(" ");
+        match &mut values[i] {
+            Some(so_far) if adds => so_far.push_str(&value),
+            other => *other = Some(value),
+        }
+    }
+    values
+}
+
+/// TEXT, shell words, with the variables that VALUE knows replaced by their
+/// values, quoted.  Single quotes, `\$`, other expansions and commands
+/// (`${X:-y}`, `$(...)`, backquotes) stay as they are.
+fn expanded<'a>(text: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {
+    let mut out = String::new();
+    let mut in_double = false;
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let variable = variable(rest);
+        let len = if let Some((v, len)) = variable.and_then(|(name, len)| Some((value(name)?, len))) {
+            let quote = if in_double { "" } else { "\"" };
+            out.push_str(quote);
+            for c in v.chars() {
+                if matches!(c, '"' | '\\' | '$' | '`') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out.push_str(quote);
+            len
+        } else {
+            let to = |end: char| rest[1..].find(end).map_or(rest.len(), |i| i + 2);
+            let len = match c {
+                '\'' if !in_double => to('\''),
+                '`' => to('`'),
+                '\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+                '$' if rest.starts_with("$(") => command_len(rest),
+                '$' => variable.map_or(rest.len(), |(_, len)| len),
+                _ => c.len_utf8(),
+            };
+            in_double ^= c == '"';
+            out.push_str(&rest[..len]);
+            len
+        };
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// The name in the `$NAME` or `${NAME}` that TEXT starts with, and the length of
+/// it all.  The name is no variable's for `${X:-y}` and a `$` alone; None without
+/// a `$`, or without the closing brace.
+fn variable(text: &str) -> Option<(&str, usize)> {
+    let name = text.strip_prefix('$')?;
+    if let Some(braced) = name.strip_prefix('{') {
+        let (name, _) = braced.split_once('}')?;
+        return Some((name, name.len() + 3));
+    }
+    let end = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+    let name = &name[..end.unwrap_or(name.len())];
+    Some((name, name.len() + 1))
+}
+
+/// The length of the `$(...)` that TEXT starts with, to its own `)` or the end.
+fn command_len(text: &str) -> usize {
+    let mut depth = 0;
+    let end = text.find(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        c == ')' && depth == 0
+    });
+    end.map_or(text.len(), |i| i + 1)
+}
+
+/// Whether VALUE of `GRUB_ENABLE_CRYPTODISK` lets GRUB read encrypted disks: it
+/// starts with `y`, perhaps after a quote.  That is grub-install's own test
+/// (util/config.c), so `yes` does and `true` and `Y` don't.
+pub(crate) fn grub_cryptodisk_on(value: &str) -> bool {
+    value.strip_prefix(['"', '\'']).unwrap_or(value).starts_with('y')
+}
+
 /// What a prompt takes its keys through.
 enum Keymap {
     /// The kernel's or the firmware's own US: no keymap is loaded.
@@ -1816,7 +1910,7 @@ fn linux_prompts(sys: &Sys, inp: &Input<'_>, console: &Console) -> (Prompt, Opti
     // autorewritten
     let asks = linux_asks(inp.storage, initramfs_keyed(sys));
     let cryptodisk = last_assign(&grub_defaults(sys), "GRUB_ENABLE_CRYPTODISK");
-    let cryptodisk = matches!(cryptodisk.as_deref(), Some("y" | "true"));
+    let cryptodisk = cryptodisk.as_deref().is_some_and(grub_cryptodisk_on);
     // Where /boot is isn't known without a /: the setting counts alone, when
     // anything is encrypted.
     let (boot_encrypted, what) = if asks.no_root {
@@ -2560,6 +2654,54 @@ mod tests {
         assert_eq!(nonempty(Some(" \n".to_string())), None);
     }
 
+    /// `K` and `KX` as the shell has them in the end, None when never set.
+    #[test]
+    fn assigned_in_turn_as_the_shell_does() {
+        for (text, k, kx) in [
+            ("K='a b'\nK=\"$K c\"\n", Some("a b c"), None),
+            ("K='a b'\nK=\"${K} c\" # $K\n", Some("a b c"), None),
+            ("K=a\n  export K+=' b'\r\nK+=\" c\"\n", Some("a b c"), None),
+            ("K+=a\n", Some("a"), None),
+            ("K=\"$K a\"\n", Some(" a"), None),
+            ("K=a\nK=b\n", Some("b"), None),
+            ("K=a\nK=\n", Some(""), None),
+            ("K='a  #b'\nKX=c\nKX=$KX$K\n", Some("a  #b"), Some("ca  #b")),
+            // The value the other one has at that line.
+            ("K=a\nKX=\"$K x\"\nK=\"$K b\"\n", Some("a b"), Some("a x")),
+            ("KX=\"$K x\"\nK=a\n", Some("a"), Some(" x")),
+            // What a value holds isn't read again.
+            ("K='$K \" \\ `a'\nK=\"$K b\"\nK=$K\n", Some("$K \" \\ `a b"), None),
+            // Only the whole name.
+            ("K=a\nK=\"$KX $KXY ${KXY} $K-b\"\n", Some(" $KXY ${KXY} a-b"), None),
+            // No expansion for the shell either.
+            ("K=a\nK='$K b'\n", Some("$K b"), None),
+            ("K=a\nK=\"it's \\$K '$K'\"\n", Some("it's $K 'a'"), None),
+            ("K=a\nK=\\$K' $K'\"$K\"\n", Some("$K $Ka"), None),
+            // Left as written: other variables and expansions, commands.
+            ("K=a\nK=\"$X ${K:+$K }b $K\"\n", Some("$X ${K:+$K }b a"), None),
+            ("K=a\nK=\"$(f $(g) $K) `h $K` $K\"\n", Some("$(f $(g) $K) `h $K` a"), None),
+            // Cut short.
+            ("K=a\nK=\"$K $(f $K\n", Some("a $(f $K"), None),
+            ("K=a\nK=\"$K \u{e9} $ ${K\n", Some("a \u{e9} $ ${K"), None),
+            ("K=a\nK=$K\\\n", Some("a"), None),
+            ("K=a\nK=\"$K\" '$K\n", Some("a $K"), None),
+            ("#K=a\nXK=a\nK =a\nK+ =a\nK++=a\nK\n", None, None),
+        ] {
+            let values = assigned_in_turn(text, ["K", "KX"]);
+            assert_eq!([values[0].as_deref(), values[1].as_deref()], [k, kx], "{text:?}");
+        }
+    }
+
+    #[test]
+    fn grub_cryptodisk_as_grub_install_reads_it() {
+        for value in ["y", "yes", "\"y\"", "'yes'"] {
+            assert!(grub_cryptodisk_on(value), "{value}");
+        }
+        for value in ["", "\"", "n", "true", "1", "Y", " y", "$y"] {
+            assert!(!grub_cryptodisk_on(value), "{value}");
+        }
+    }
+
     #[test]
     fn with_dropins_reads_the_file_then_each_directory() {
         // autorewritten
@@ -2731,6 +2873,9 @@ mod tests {
         );
         assert_eq!(last("rd.vconsole.keymap=b vconsole.keymap=a").as_deref(), Some("a"));
         assert_eq!(last("vconsole.keymap=a vconsole.keymap="), None);
+        // A later line of /etc/default/grub adds to it.
+        let more = ("/etc/default/grub.d/a.cfg", "GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX quiet\"\n");
+        assert_eq!(cmdline(&[grub, more]).as_deref(), Some("pl"));
         // It is there beside the file's.
         let console = linux_console(&sys_of(&tree(&[kernel, ("/etc/vconsole.conf", "KEYMAP=de\n")])));
         assert_eq!(
@@ -2896,6 +3041,38 @@ mod tests {
         }
     }
 
+    /// /etc/default/grub and its drop-ins are shell files: a later line can add to
+    /// the one with cryptdevice=.
+    #[test]
+    fn encrypt_hook_key_of_a_command_line_that_grows() {
+        const CONF: &str = "FILES=(/crypto_keyfile.bin)\nHOOKS=(encrypt)\n";
+        const SETS: &str = "GRUB_CMDLINE_LINUX_DEFAULT='quiet cryptdevice=a:b'\n";
+        const ITSELF: &str = "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT nowatchdog\"\n";
+        const OTHER: &str = "GRUB_CMDLINE_LINUX=\"cryptdevice=a:b\"\n\
+            GRUB_CMDLINE_LINUX_DEFAULT=\"${GRUB_CMDLINE_LINUX} quiet\"\nGRUB_CMDLINE_LINUX=\n";
+        for (grub, dropin, found) in [
+            (format!("{SETS}{ITSELF}"), "", true),
+            (SETS.to_string(), ITSELF, true),
+            (
+                "GRUB_CMDLINE_LINUX='quiet'\nGRUB_CMDLINE_LINUX+=' cryptdevice=a:b'\n".to_string(),
+                "",
+                true,
+            ),
+            (OTHER.to_string(), "", true),
+            // What a later line replaces is gone.
+            (SETS.to_string(), "GRUB_CMDLINE_LINUX_DEFAULT='nowatchdog'\n", false),
+        ] {
+            let t = tree(&[
+                ("/etc/mkinitcpio.conf", CONF),
+                ("/etc/default/grub", &grub),
+                ("/etc/default/grub.d/a.cfg", dropin),
+            ]);
+            let key = encrypt_hook_key(&sys_of(&t)).map(|v| v.compact());
+            let said = r#"{"file":"/crypto_keyfile.bin","present":false,"cryptdevice":["a:b"]}"#;
+            assert_eq!(key.as_deref(), found.then_some(said), "{grub}{dropin}");
+        }
+    }
+
     #[test]
     fn initramfs_keyed_by_the_command_line_or_mkinitcpio() {
         // autorewritten
@@ -2950,6 +3127,15 @@ mod tests {
         }
         remove(&t, "/etc/os-release");
         assert_eq!(dracut_key(&sys_of(&t)), None);
+    }
+
+    /// rd.luks.uuid= counts on a line that a drop-in adds to.
+    #[test]
+    fn dracut_key_of_a_command_line_that_grows() {
+        let t = mocaccino();
+        let add = "GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT nowatchdog\"\n";
+        t.file(INSTALL.0, INSTALL.1).file("/etc/default/grub.d/a.cfg", add);
+        assert_eq!(dracut_key_file(&sys_of(&t)).as_deref(), Some(KEYFILE.0));
     }
 
     /// `install_items` as dracut has it once it has read its files: dracut.conf,
@@ -4252,7 +4438,9 @@ mod tests {
         let ask = |storage: &str| prompt_line(&section(&sys_of(&t), None, None, storage));
         for (setting, first) in [
             ("GRUB_ENABLE_CRYPTODISK=y\n", "grub "),
-            ("GRUB_ENABLE_CRYPTODISK=true\n", "grub "),
+            ("GRUB_ENABLE_CRYPTODISK=yes\n", "grub "),
+            ("GRUB_ENABLE_CRYPTODISK='y'\n", "grub "),
+            ("GRUB_ENABLE_CRYPTODISK=true\n", "initramfs "),
             ("GRUB_ENABLE_CRYPTODISK=n\n", "initramfs "),
             ("GRUB_ENABLE_CRYPTODISK=Y\n", "initramfs "),
             ("", "initramfs "),

@@ -6,8 +6,8 @@ use super::{
     ARGON2_SLOT0, DATA_KEY, DATA_KEY_GIVEN, GRUB_212, PBKDF2_SLOT1, at_mut, boot_key_adds,
     boot_text, built_from, built_on, corpus_json, data_content, data_crypttab, data_luks,
     data_luks1, err_of, every_command, fakes, grub_luks_layout, json, keep_data_header,
-    luks_format_of, out_of, root_passphrase, run_script, set, swapped, swapped_all, told,
-    typed_keyslots,
+    luks_format_of, out_of, root_passphrase, run_script, set, steps, swapped, swapped_all,
+    told, typed_keyslots,
 };
 use crate::json::Value;
 use crate::load::commands::Built;
@@ -277,6 +277,29 @@ fn grub_through_cryptroot(container: &str, options: &[&str]) -> Value {
     let default_grub = json(r#"{"GRUB_ENABLE_CRYPTODISK": "y"}"#);
     set(&mut v, "boot.grub.default_grub", default_grub);
     v
+}
+
+/// GRUB reads encrypted disks with any `GRUB_ENABLE_CRYPTODISK` that starts with
+/// `y`: crypttab's key file alone would leave its prompt without an answer, so
+/// the plan has a passphrase too.
+#[test]
+fn grub_cryptodisk_is_on_by_its_first_letter() {
+    let assemble = |setting: &str| {
+        let mut v = grub_through_cryptroot("", &["luks"]);
+        set(&mut v, "boot.grub.default_grub.GRUB_ENABLE_CRYPTODISK", setting);
+        let b = built_from(&v, &[]);
+        assert_empty!(b.problems, "{setting}");
+        steps(&b, Stage::Assemble).join("\n")
+    };
+    let (on, off) = (assemble("y"), assemble("n"));
+    assert_has!(on, "luksAddKey");
+    assert_lacks!(off, "luksAddKey");
+    for setting in ["yes", "\"yes\"", "'y'"] {
+        assert_eq!(assemble(setting), on, "{setting}");
+    }
+    for setting in ["true", "1", "Y", "", "$X"] {
+        assert_eq!(assemble(setting), off, "{setting}");
+    }
 }
 
 /// A link refusal's text with crypttab's key-slot=N names the keyslot that

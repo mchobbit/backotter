@@ -5,6 +5,7 @@ use super::Builder;
 use super::cmd::Cmd;
 use super::names::{num, s};
 use crate::json::Value;
+use crate::keyboard::grub_cryptodisk_on;
 use crate::load::layout::Layout;
 use crate::load::{RUN_DIR, shell_quote};
 use std::collections::BTreeSet;
@@ -692,7 +693,7 @@ pub(crate) fn key_file_keyslot_cost(c: &Value, version: &str, pin: Option<u64>) 
 impl Builder<'_> {
     /// Whether GRUB reads /boot through the device-mapper device NAME: the
     /// loader is GRUB, the dump's /etc/default/grub has
-    /// `GRUB_ENABLE_CRYPTODISK=y`, and the file system of /boot (of /, with
+    /// `GRUB_ENABLE_CRYPTODISK` on, and the file system of /boot (of /, with
     /// no /boot of its own) sits on NAME, at any depth (LVM on LUKS, every
     /// device of a multi-device btrfs).  A stale /etc/default/grub under
     /// another loader (systemd-boot, rEFInd, Limine) doesn't count, nor a
@@ -709,7 +710,7 @@ impl Builder<'_> {
         // autorewritten
         let cryptodisk = ["boot", "grub", "default_grub", "GRUB_ENABLE_CRYPTODISK"];
         if self.layout.str_at(&["boot", "loader", "name"]) != Some("grub")
-            || self.layout.str_at(&cryptodisk) != Some("y")
+            || !self.layout.str_at(&cryptodisk).is_some_and(grub_cryptodisk_on)
         {
             return None;
         }

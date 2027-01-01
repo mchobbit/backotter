@@ -2483,7 +2483,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   keylocation=file://...`) and destroys the temporary key.  The restored
   system then unlocks exactly as before, and nobody has to handle the key
   file.  One such container GRUB reads /boot through (the loader is
-  GRUB, `GRUB_ENABLE_CRYPTODISK=y`, /boot or, with none of its own, / on
+  GRUB, `GRUB_ENABLE_CRYPTODISK=y` or another value that starts with
+  `y`, as grub-install reads it, /boot or, with none of its own, / on
   it, at any depth, every device of a multi-device btrfs: Manjaro's
   Calamares, openSUSE) also gets a new passphrase, asked for in `assemble`
   (`cryptsetup luksAddKey` with the temporary key, at its cost) or given by

@@ -1,26 +1,10 @@
 //! The snapshots stage (load/snapstage.rs): what status says of it, by the lists on the
-//! btrfs's, and how a run goes on.  No plan has it yet, so these tests turn it on.
+//! btrfs's, and how a run goes on.
 
 use super::*;
-use crate::load::commands::SNAPSHOTS_STAGE;
 use crate::load::snapstage::PRINT_LIST;
+use crate::load::state;
 use crate::sys::FakeRunner;
-
-/// Plans have the stage while this lives.
-struct On;
-
-impl On {
-    fn new() -> Self {
-        SNAPSHOTS_STAGE.set(true);
-        Self
-    }
-}
-
-impl Drop for On {
-    fn drop(&mut self) {
-        SNAPSHOTS_STAGE.set(false);
-    }
-}
 
 /// A list of BACKUP's restore with WHOLE, of a system that has BOOTED or not.
 fn list(backup: &str, booted: bool, whole: &[&str]) -> String {
@@ -34,11 +18,10 @@ const ALL: [&str; 3] = ["@s/1", "@s/2", "@s/3"];
 impl Restore {
     /// What the btrfs on DEV has from now on: LIST ("": none), or it can't be read.
     fn has(&mut self, dev: &str, list: Option<&str>) {
-        let mut runner = FakeRunner::default().with("/usr/sbin/rustic-bko --version", "rustic 0.12.0+backotter.4\n");
         if let Some(list) = list {
-            runner = runner.with(&format!("unshare -m sh -c {PRINT_LIST} sh {dev}"), list);
+            self.b.write(&format!("{TOP}/{}", state::NAME), list);
         }
-        self.s = Sys::new(self.t.root(), Box::new(runner), true);
+        self.s = self.sys(list.is_some().then_some(dev));
     }
 
     /// This session restores the live system.
@@ -107,7 +90,8 @@ fn ran(evs: &[Value]) -> Vec<&str> {
 /// but where it is asked for.
 #[test]
 fn a_plan_without_the_stage() {
-    let mut r = Restore::new("stage-none", chain());
+    let none = layout(&[(257, "@home", 0, false)], &[("/home", "@home")], &[("/home", "subvol=@home")]);
+    let mut r = Restore::new("stage-none", none);
     r.copied();
     r.has("/dev/vdb3", Some(&list("1a2b3c4d", true, &[])));
     let v = r.status();
@@ -125,7 +109,6 @@ fn a_plan_without_the_stage() {
 /// The rows, by what the list has, while the tree is up.
 #[test]
 fn what_the_list_says() {
-    let _on = On::new();
     let mut r = Restore::new("stage-rows", chain());
     r.copied();
     let mut of = |list: Option<&str>| {
@@ -174,7 +157,6 @@ fn what_the_list_says() {
 /// system's restore and boot aren't run again; any other's are, from the start.
 #[test]
 fn after_a_restart() {
-    let _on = On::new();
     let mut r = Restore::new("stage-restart", chain());
     r.lay = known(chain());
     r.restart();
@@ -204,7 +186,6 @@ fn encrypted() -> Value {
 /// and is asked for again.  Then the list tells whether the restore is run.
 #[test]
 fn after_a_restart_with_luks() {
-    let _on = On::new();
     let mut r = Restore::new("stage-luks", chain());
     r.lay = known(encrypted());
     let luks = crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
@@ -240,7 +221,6 @@ fn after_a_restart_with_luks() {
 /// and doesn't ask for the boot stage.
 #[test]
 fn a_closed_container_is_opened_first() {
-    let _on = On::new();
     let mut r = Restore::new("stage-closed", chain());
     r.lay = known(encrypted());
     let luks = crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
@@ -255,7 +235,6 @@ fn a_closed_container_is_opened_first() {
 /// Of a system that is complete, `--through close` makes the snapshots only.
 #[test]
 fn only_the_snapshots_are_made() {
-    let _on = On::new();
     let mut r = Restore::new("stage-only", chain());
     r.t.file(MOUNTINFO, "");
     r.has("/dev/vdb3", Some(&list("1a2b3c4d", true, &[])));
@@ -270,7 +249,6 @@ fn only_the_snapshots_are_made() {
 /// `--through close` runs nothing, be it mounted or not: to restore over it takes --only.
 #[test]
 fn nothing_goes_over_a_system_in_use() {
-    let _on = On::new();
     let mut r = Restore::new("stage-doubt", chain());
     r.lay = known(chain());
     let other = list("99999999", true, &[]);
@@ -307,7 +285,6 @@ fn nothing_goes_over_a_system_in_use() {
 /// One list says that the system is complete, and another doesn't: nobody knows.
 #[test]
 fn lists_that_differ() {
-    let _on = On::new();
     let r = Restore::new("stage-differ", chain());
     let o = opts_of(&["--map", "vda=vdb", "--repo", "/srv/r", "--snapshot", "1a2b3c4d"]);
     let mapping = crate::load::target::prepare(&r.lay, &o, &r.s).mapping;
@@ -333,7 +310,6 @@ fn lists_that_differ() {
 /// snapshots were made, only they are left.  Once they are made, nothing is.
 #[test]
 fn in_the_same_session() {
-    let _on = On::new();
     let mut r = Restore::new("stage-session", chain());
     r.copied();
     assert_eq!(r.load(&["--only", "boot"]).0, EXIT_OK);
@@ -366,6 +342,184 @@ fn in_the_same_session() {
     }
 }
 
+/// Whatever goes wrong in the stage, the system is complete and is closed, and the run
+/// ends with 7.  The next one puts it right, and takes the list away.
+#[test]
+fn whatever_fails_close_still_runs() {
+    let mut v = chain();
+    v.at_mut(&["storage", "btrfs", "0"]).unwrap().put("quota_enabled", true);
+    let cases: [(&[&str], &str); 11] = [
+        (&["\nmount -t btrfs -o subvolid=5,"], "@s/1: skipped, its btrfs's top level couldn't be mounted"),
+        (&[" btrfs-snapshot list-booted "], "@s/3: skipped, no such luck"),
+        (&["archiver-profile.toml <<"], "@s/1: skipped, "),
+        (&[" restore --help "], "@s/2: skipped, no such luck"),
+        (&[" btrfs-snapshot make "], "@s/2: failed: no such luck"),
+        (&[" btrfs-snapshot place "], "@s/2: failed: no such luck"),
+        (&["@s/2 ro true"], "@s/2: restored, but it isn't read-only: no such luck"),
+        (&["btrfs subvolume sync"], "no such luck"),
+        (&["btrfs quota enable"], "no such luck"),
+        (&["\numount /run/bko-holt/btrfs/"], "no such luck"),
+        (&[" list-end "], "no such luck"),
+    ];
+    for (fails, said) in cases {
+        let mut r = Restore::new("stage-fails", v.clone());
+        assert_eq!(r.load(&["--through", "boot"]).0, EXIT_OK);
+        r.fails = fails;
+        let (code, evs, err) = r.load(&["--through", "close"]);
+        assert_eq!((code, ran(&evs)), (EXIT_SNAPSHOTS, vec!["snapshots", "close"]), "{fails:?}: {err}");
+        assert!(err.contains(said), "{fails:?}: {err}");
+        let is_booted = r.list().contains("\nbooted\n");
+        assert!(is_booted != fails[0].contains("list-booted") && !r.list().is_empty(), "{fails:?}: {}", r.list());
+        let failed = of_kind(&evs, "failed");
+        let at = if said == "no such luck" && fails[0] == " list-end " { "close" } else { "snapshots" };
+        assert_eq!(failed[0].get_str("stage"), Some(at), "{fails:?}");
+        r.fails = &[];
+        let (code, evs, err) = r.load(&["--through", "close"]);
+        let mut want = vec!["mount", "snapshots", "close"];
+        want.retain(|s| at == "snapshots" || *s != "snapshots");
+        assert_eq!((code, ran(&evs)), (EXIT_OK, want), "{fails:?}: {err}");
+        assert_eq!(ALL.map(|p| r.b.id(p).is_some() && r.b.is_ro(p)), [true; 3], "{fails:?}: {err}");
+        assert_eq!(r.list(), "", "{fails:?}: {err}");
+        assert!(!r.t.p(&status::snapshots_failed_marker()).exists(), "{fails:?}");
+    }
+}
+
+/// Stopped in the stage: that is no failure, and the next run makes only the rest.
+#[test]
+fn a_stop_in_the_stage() {
+    let mut r = Restore::new("stage-stop", chain());
+    r.stops = Some(" btrfs-snapshot place ");
+    let (code, evs, err) = r.load(&["--through", "close", "--json"]);
+    assert_eq!(code, EXIT_STOPPED, "{err}");
+    assert!(!ran(&evs).contains(&"snapshots") && of_kind(&evs, "failed").is_empty(), "{evs:?}");
+    assert_eq!(ALL.map(|p| r.b.id(p).is_some()), [true, false, false], "{err}");
+    let whole = r.b.id("@s/1");
+    assert_eq!(goes_on(&r.status()), "snapshots close");
+    r.stops = None;
+    let (code, evs, err) = r.load(&["--through", "close"]);
+    assert_eq!((code, ran(&evs)), (EXIT_OK, vec!["snapshots", "close"]), "{err}");
+    assert_eq!(r.restored(), ["@s/2", "@s/3"].map(|p| format!("1a2b3c4d:/mnt/top/{p}")));
+    assert_eq!((r.b.id("@s/1"), &*r.list()), (whole, ""));
+}
+
+/// A stop that comes while a snapshot that failed is put aside, or while its room is
+/// freed: nothing more runs, and it isn't the reason why that one stays (issue 63).
+#[test]
+fn a_stop_while_one_is_put_aside() {
+    for why in ["error: connection lost", "error: No space left on device"] {
+        let mut r = Restore::new("stage-stop-undo", chain());
+        r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
+        r.b.write("why", why);
+        r.stops = Some(" btrfs-snapshot aside ");
+        let (code, evs, err) = r.load(&["--through", "close", "--json"]);
+        assert_eq!(code, EXIT_STOPPED, "{err}");
+        assert_order(&evs);
+        let last = r.ran.borrow().last().unwrap().shell();
+        assert!(last.contains(" btrfs-snapshot aside "), "{last}");
+        assert!(!ran(&evs).contains(&"snapshots"), "{evs:?}");
+    }
+}
+
+/// Set in `text_undo_child`'s process: why the snapshot failed.
+const TEXT_UNDO_CHILD: &str = "BKO_HOLT_TEST_TEXT_UNDO_CHILD";
+
+/// In a process of its own (`a_signal_while_one_is_put_aside`'s): text mode, where a
+/// SIGTERM ends the step that puts the failed snapshot aside.
+#[test]
+fn text_undo_child() {
+    let Some(why) = std::env::var_os(TEXT_UNDO_CHILD) else {
+        return;
+    };
+    assert!(crate::sys::catch_term_signals());
+    let mut r = Restore::new("stage-signal", chain());
+    println!("TREE {}", r.t.root().display());
+    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
+    r.b.write("why", why.to_str().unwrap());
+    r.killed = Some(" btrfs-snapshot aside ");
+    println!("UNDO-CHILD-RETURNED {:?}", r.load(&["--through", "close"]));
+}
+
+/// `a_stop_while_one_is_put_aside`, in text mode: it dies of the signal.
+#[test]
+fn a_signal_while_one_is_put_aside() {
+    use std::os::unix::process::ExitStatusExt;
+    let child = concat!(module_path!(), "::text_undo_child");
+    let (_, child) = child.split_once("::").unwrap();
+    for why in ["error: connection lost", "error: No space left on device"] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", child, "--nocapture", "--test-threads", "1"])
+            .env(TEXT_UNDO_CHILD, why)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert_eq!(out.status.signal(), Some(crate::sys::SIGTERM), "{text}");
+        assert!(!text.contains("RETURNED"), "{text}");
+        let root = text.split("TREE ").nth(1).unwrap().lines().next().unwrap();
+        let log = std::fs::read_to_string(format!("{root}{RUN_DIR}/log/load.log")).unwrap();
+        // (Of two that failed it would say the same.)
+        assert!(log.contains("connection lost") != why.contains("No space"), "{log}");
+        assert!(!log.contains("note: @s/2: ") && !log.contains("stage snapshots done"), "{log}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// The keys: in a run that begins with the stage they go after the archiver's last step,
+/// or as it stops or fails; after boot they are gone already, and that was said once.
+#[test]
+fn the_keys_go_after_the_last_snapshot() {
+    let key = ["--wipe-secret", "/k/pw"];
+    let keys_done = |evs: &[Value]| {
+        let all = of_kind(evs, "keys_done");
+        all.iter().map(|e| e.get_str("stage").unwrap().to_string()).collect::<Vec<_>>()
+    };
+    for stops in [None, Some(" @s/2 259 --late --from ")] {
+        let mut r = Restore::new("stage-keys", chain());
+        assert_eq!(r.load(&["--through", "boot"]).0, EXIT_OK);
+        r.stops = stops;
+        let (code, evs, err) = r.load(&[&["--only", "snapshots", "--json"], &key[..]].concat());
+        assert_eq!(code == EXIT_OK, stops.is_none(), "{err}");
+        assert_eq!(keys_done(&evs), ["snapshots"], "{evs:?}");
+        assert!(!r.t.p("/k/pw").exists());
+        assert_order(&evs);
+    }
+    let r = Restore::new("stage-keys-boot", chain());
+    let (code, evs, err) = r.load(&[&["--through", "close", "--json"], &key[..]].concat());
+    assert_eq!((code, keys_done(&evs)), (EXIT_OK, vec!["boot".into()]), "{err}");
+    assert!(!r.t.p("/k/pw").exists());
+    assert_eq!(ALL.map(|p| r.b.id(p).is_some()), [true; 3], "{err}");
+}
+
+/// One in a live subvolume that is read-only, with the top level read-only too: both are
+/// writable while the stage works there, and read-only after it.
+#[test]
+fn a_late_one_in_a_read_only_subvolume() {
+    let mut v = layout(
+        &[(257, "@home", 0, true), (258, "@home/s/1", 257, true)],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let fs = v.at_mut(&["storage", "btrfs", "0"]).unwrap();
+    fs.put("top_level", crate::json::parse(r#"{"readonly": true}"#).unwrap());
+    let mut r = Restore::new("stage-holders", v);
+    let top = r.b.path(TOP);
+    let (top, home) = (top.to_str().unwrap().to_string(), format!("{TOP}/@home"));
+    for fails in [&[][..], &[" btrfs-snapshot fill "]] {
+        r.fails = fails;
+        assert_eq!(r.load_again().0 == EXIT_OK, fails.is_empty());
+        let ran = r.ran.borrow();
+        let flag = |ro: &str| {
+            let is_it = |c: &Cmd| c.argv.iter().any(|a| a == ro) && c.argv.contains(&home);
+            ran.iter().position(is_it).unwrap()
+        };
+        let make = ran.iter().position(|c| c.shell().contains(" btrfs-snapshot make ")).unwrap();
+        assert!(flag("false") < make && make < flag("true"), "{fails:?}");
+        assert!(ran[flag("true")].argv.last().is_some_and(|a| a == TOP), "the top level last");
+        assert!(r.b.is_ro("@home"), "{fails:?}, {top}");
+    }
+}
+
 /// What a run says at its end of those that are missing.
 #[test]
 fn how_to_make_them_later() {
@@ -388,7 +542,6 @@ fn how_to_make_them_later() {
 /// The stage comes after boot, and needs the backup.
 #[test]
 fn boot_first() {
-    let _on = On::new();
     let mut r = Restore::new("stage-first", chain());
     r.has("/dev/vdb3", Some(&list("1a2b3c4d", false, &[])));
     let (code, evs, err) = r.load(&["--only", "snapshots"]);
@@ -410,7 +563,6 @@ fn boot_first() {
 /// have been, as its list can't be read.
 #[test]
 fn a_hibernated_system_isnt_mounted() {
-    let _on = On::new();
     let mut r = Restore::new("stage-hibernated", chain());
     let swap = std::fs::read(r.t.p("/dev/vdb2")).unwrap();
     let mut asleep = swap.clone();

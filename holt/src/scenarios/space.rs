@@ -970,7 +970,8 @@ fn the_dump_measures_in_the_order_that_load_makes_them_in() {
     // Load's own order.  (@old, which no line of fstab mounts, may be mounted by its ID,
     // which it can't have here: so that is filled in place.)
     let b = built(&v, &REPO);
-    let all = b.stage(crate::load::Stage::Restore).iter();
+    let both = [crate::load::Stage::Restore, crate::load::Stage::Snapshots].into_iter();
+    let all = both.flat_map(|s| b.stage(s));
     let all = all.filter(|c| c.argv.get(2).is_some_and(|v| v == "fill"));
     let all: Vec<&str> = all.map(|c| &*c.argv[4]).collect();
     let made = ["work", "next", "s1", "s2"].map(|s| format!("@rootfs/{s}"));

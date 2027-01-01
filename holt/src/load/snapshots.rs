@@ -1,6 +1,6 @@
 //! `bko-holt btrfs-snapshot VERB TOP PATH ID [OPTION]...` (not in the usage: run
-//! by load's restore stage for each btrfs snapshot it makes, once the live system
-//! is restored: commands.rs `shared_snapshots`, docs/design/btrfs-snapshots.md).
+//! for each btrfs snapshot that load makes: the live system's in the restore stage, the
+//! others in the snapshots stage: commands/sharing.rs, docs/design/btrfs-snapshots.md).
 //! TOP is where the btrfs's top level is mounted, PATH the snapshot's path from
 //! there, ID its ID on the source.
 //!
@@ -25,9 +25,10 @@
 //! `place`, `aside` and `id` go by the list in the btrfs (load/state.rs) in place of
 //! `WHOLE` and `BEGUN`.  A subvolume in its place that isn't on the list is somebody
 //! else's: nothing touches it.  One that was whole and has gone from its place was
-//! deleted since: it isn't made again.  (No plan has these yet:
-//! docs/design/live-first.md, slice 8.)  Only then:
+//! deleted since: it isn't made again.  Only then:
 //!
+//!   - `if-whole ... --run COMMAND...`: runs that, where the snapshot is whole and in
+//!     its place: its read-only flag, its quota;
 //!   - `beside`: once it is in its place, the files beside it that `aside` renamed
 //!     (`HIDDEN`) get their names back;
 //!   - `list-begin TOP BACKUP PATH...`, as restore starts: a new list, by which it may
@@ -746,6 +747,9 @@ impl Snap<'_> {
                 self.list(&d, BEGUN)?;
             }
             // (`make` did so for the others.)
+            if self.is_late {
+                self.read_only(&d, false)?;
+            }
             self.clear(&d)?;
         }
         let restore = |from: Option<&str>| {
@@ -1405,6 +1409,8 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
             archiver: archiver.iter().map(String::as_str).collect(),
         }),
         "place" => s.put_in_place(),
+        "if-whole" if !s.is_whole(&s.place())? => Ok(0),
+        "if-whole" => host.run(&archiver.iter().map(String::as_str).collect::<Vec<_>>()),
         "id" => s.has_id(new_id, inner, one("--fstab")).map(|()| 0),
         "aside" if host.state().as_deref() == Some(DROP) => s.free(is("--by-id")),
         "aside" => {

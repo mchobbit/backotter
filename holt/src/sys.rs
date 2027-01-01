@@ -746,6 +746,8 @@ pub const ZFS_NAMES: &str =
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
+    /// The commands that print a file as it is then, "" if there is none.
+    pub files: HashMap<String, PathBuf>,
     /// What a command says on standard error (`with_stderr`).
     pub errs: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
@@ -773,7 +775,8 @@ impl FakeRunner {
             act(&key, env);
         }
         let own = || (key == ZFS_NAMES).then(|| self.zfs_names()).flatten();
-        self.answers.get(&key).cloned().or_else(own)
+        let file = || self.files.get(&key).map(|f| std::fs::read_to_string(f).unwrap_or_default());
+        self.answers.get(&key).cloned().or_else(file).or_else(own)
     }
 
     /// CMD fails with STATUS (for `run_code`; `run` says None).

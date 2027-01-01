@@ -227,12 +227,12 @@ const SUBVOL_FNS: &str = r#"subid() { btrfs subvolume show "$1" 2>/dev/null | aw
 issub() { [ -n "$(subid "$1")" ]; }"#;
 
 /// `check_script`'s own.  `lacks SUBVOLUME FILE`: whether SUBVOLUME, which FILE
-/// boots, is one of `$old` and isn't there or is empty, which it warns of.
+/// boots, is one of `$old` and isn't there or is empty: it is made after boot.
 /// `uuids FILE`: those of its `search --fs-uuid`, `root=UUID=` and
 /// `rd.luks.uuid=`.  `chk_uuids FILE`: each of them is one of `$kept`.
 const CHECK_FNS: &str = r#"lacks() {
   issub "$top/$1" && [ -n "$(ls -A "$top/$1")" ] && return 1
-  case $old in *" $1 "*) echo "warning: transactional: $2 boots $1, a snapshot that isn't restored" >&2 ;; *) return 1 ;; esac
+  case $old in *" $1 "*) echo "transactional: $2 boots $1, a snapshot that isn't there yet: that entry starts once it is made" ;; *) return 1 ;; esac
 }
 uuids() { awk '
   $1 == "search" { for (i = 2; i < NF; i++) if ($i == "--fs-uuid" || $i == "-u") { print $NF; break } }
@@ -267,7 +267,7 @@ fn word_list(words: &[String]) -> String {
 /// (`/@/.snapshots/N/snapshot`) is a subvolume.  BLS: each
 /// loader/entries/*.conf on the ESP has a linux line, its linux and initrd
 /// files are on the ESP, and its rootflags=subvol= is a subvolume.  One of OLD
-/// (`Builder::old_slots`) that isn't there, or is empty, is only a warning.
+/// (`Builder::old_slots`) that isn't there, or is empty, is only said.
 /// Every other mismatch is said and fails the stage (the errors last, with a
 /// count, so the last lines of a failure name what failed): nothing is
 /// regenerated to cover it.
@@ -488,8 +488,8 @@ impl Builder<'_> {
         })
     }
 
-    /// The snapshots of the btrfs UUID that the restore stage may go on without:
-    /// a boot entry for one that isn't there starts nothing, and that is all.
+    /// The snapshots of the btrfs UUID that are made only after boot: a boot entry for
+    /// one that isn't there starts nothing, and that is all.
     fn old_slots(&self, uuid: &str) -> Vec<String> {
         // autorewritten
         let is_it = |u: &str| u.eq_ignore_ascii_case(uuid);
@@ -1061,6 +1061,11 @@ mod tests {
         stage(b, Stage::Boot)
     }
 
+    /// The restore stage, and the snapshots stage.
+    fn restores(b: &Built) -> String {
+        stage(b, Stage::Restore) + &stage(b, Stage::Snapshots)
+    }
+
     /// PATH, as "boot.esps.0", set to X, or added.
     fn set(v: &mut Value, path: &str, x: impl Into<Value>) {
         let mut parent: Vec<&str> = path.split('.').collect();
@@ -1282,15 +1287,16 @@ mod tests {
         assert_atimes_by_bash(&bt);
         let t = top();
         holds(&bt, &format!("kept='\\'' bc00-0001 {UUID} '\\''"));
-        // Slot 1 is the only one that the restore stage may go on without.
+        // Slot 1 is the only one that is made after this stage.
         holds(&bt, &format!("old='\\'' {S1} '\\''"));
         // The image boots by BIOS too: its own boot.img and core.img,
         // restored in the writable @/boot/grub2/i386-pc, written to the MBR
         // and BIOS boot partition by its own grub2-bios-setup (run by its
         // own loader, no chroot) or else the rescue's, after the checks.
         let bios = "d=/mnt/bko-target/boot/grub2/i386-pc; t=/mnt/bko-target; [ -f \"$d/boot.img\" ] && [ -f \"$d/core.img\" ]";
+        // (First the list of the snapshots to come.)
         in_order(
-            &bt,
+            bt.split_once(&format!("umount {t}\n")).unwrap().1,
             &[
                 "atimes.before",
                 &format!("mkdir -p {t}\n"),
@@ -1318,7 +1324,7 @@ mod tests {
         // Its only NVRAM entry has no file (the firmware's own for the
         // disk): the restored disk boots EFI/BOOT's shim, as the source.
         lacks(&bt, "efibootmgr");
-        // Slot 1, shared, is made read-only in the restore stage; 2 last.
+        // Slot 1, shared, is made read-only in the snapshots stage; 2 last.
         lacks(&bt, "@/.snapshots/1/snapshot ro true");
         // The check's warnings show, and the rescue may lack its own GRUB.
         let step = |part: &str| {
@@ -1505,7 +1511,7 @@ mod tests {
                 b.notes
             );
         }
-        let r = stage(&b, Stage::Restore);
+        let r = restores(&b);
         holds(
             &r,
             "!/.snapshots/2/snapshot/**\n!/.snapshots/1/snapshot/**\n",
@@ -1524,15 +1530,18 @@ mod tests {
                 &slot,
                 &child,
                 &exact,
-                &format!(" btrfs-snapshot place {t} {S1} 258\n"),
+                &format!(" btrfs-snapshot place {t} {S1} 258 --late\n"),
                 &format!("btrfs property set -ts {t}/{S1} ro true\n"),
             ],
         );
         let after = |part: &str| r.split_once(part).unwrap().1;
-        holds(after(&slot), &format!(" 258 --new-id 273 --base {S2}\n"));
+        holds(
+            after(&slot),
+            &format!(" 258 --late --new-id 273 --base {S2}\n"),
+        );
         holds(
             after(&child),
-            &format!(" 258 etc --new-id 274 --base {S2}/etc\n"),
+            &format!(" 258 etc --late --new-id 274 --base {S2}/etc\n"),
         );
         holds(
             after(&exact),
@@ -1639,7 +1648,7 @@ mod tests {
         lacks(&f, "set-default");
         lacks(&f, S3);
         let t = top();
-        let r = stage(&b, Stage::Restore);
+        let r = restores(&b);
         holds(
             &r,
             "!/.snapshots/2/snapshot/**\n!/.snapshots/3/snapshot/**\n!/.snapshots/1/snapshot/**\n",
@@ -1648,9 +1657,9 @@ mod tests {
             &r,
             &[
                 &format!("# {S3}: a snapshot of {S2} (ID 273, as on the source)"),
-                &format!("# {S1}: a snapshot of {S2} (ID 27"),
                 &format!("btrfs property set -ts {t}/{S3} ro true\n"),
                 &format!("btrfs subvolume set-default {t}/{S3}\n"),
+                &format!("# {S1}: a snapshot of {S2} (ID 27"),
             ],
         );
         // The boot stage may miss 1, not 3, which starts next.
@@ -1829,9 +1838,11 @@ mod tests {
             &bt,
             &["atimes.before", "# transactional-update: no initramfs"],
         );
-        lacks(&bt, &format!("{RUN_DIR}/btrfs/"));
+        // (After the list of the snapshots to come.)
+        let (_, bt) = bt.split_once(&format!("umount {}\n", top())).unwrap();
+        lacks(bt, &format!("{RUN_DIR}/btrfs/"));
         for no in ["umount ", " log-copy ", "atimes-back"] {
-            lacks(&bt, no);
+            lacks(bt, no);
         }
         let upper = UUID.to_uppercase();
         let b = with(&upper);
@@ -2146,7 +2157,7 @@ mod tests {
     /// where a mount left an empty subvolume in its place.  A live one's still
     /// fails, and so does an old one's that is there without its files.
     #[test]
-    fn an_old_slot_that_isnt_there_is_a_warning() {
+    fn an_old_slot_that_isnt_there_is_said() {
         // autorewritten
         let r = grub_tree();
         let t = &r.tree;
@@ -2186,22 +2197,27 @@ mod tests {
                 t.file("/fakebin/btrfs", fake.replacen("#!/bin/sh\n", named, 1));
                 executable(t.p("/fakebin/btrfs"));
             }
-            let warning = |by: &str| {
-                format!("warning: transactional: {by} boots {S1}, a snapshot that isn't restored\n")
+            let said = |by: &str| {
+                format!(
+                    "transactional: {by} boots {S1}, a snapshot that isn't there yet: that entry starts once it is made\n"
+                )
             };
             for (mode, want) in [
-                ("grub", warning(".snapshots/1/grub-snapshot.cfg")),
-                ("bls", warning("a-1.conf")),
+                ("grub", said(".snapshots/1/grub-snapshot.cfg")),
+                ("bls", said("a-1.conf")),
                 ("slots", String::new()),
             ] {
                 let (ok, out, err) = check(mode, &[S1]);
-                assert_eq!((ok, err), (true, want), "{mode} {empty}: {out}");
+                assert!(
+                    ok && err.is_empty() && out.contains(&want),
+                    "{mode} {empty}: {out}{err}"
+                );
                 // It is live, or it is another that is old.  (bls only asks for a
                 // subvolume, slots for what is in it.)
                 for old in [&[][..], &[S2]] {
                     let (ok, _, err) = check(mode, old);
                     assert_eq!(ok, empty && mode == "bls", "{mode} {old:?}: {err}");
-                    lacks(&err, "warning");
+                    lacks(&err, "isn't there yet");
                 }
             }
         }
@@ -2947,7 +2963,7 @@ mod tests {
             let mut v = microos();
             subvolume(&mut v, S1).put("readonly", slot_is_ro);
             subvolume(&mut v, &child).put("readonly", true);
-            let r = stage(&plan(&v, &REPO), Stage::Restore);
+            let r = restores(&plan(&v, &REPO));
             holds(
                 &r,
                 &format!("btrfs property set -ts {}/{child} ro true\n", top()),

@@ -66,7 +66,7 @@ First, on every btrfs with late snapshots: the word `booted` goes into the list,
 4. Quotas on, groups, limits, rescan (commands/btrfs.rs:611-664).
 5. Set the flags of step 1 again. Put TOP's times back, unmount.
 
-Then once, for the whole stage: zero the secrets; the boot menu again, where grub-btrfs is used (3.6). If nothing is missing: the mark `RUN_DIR/snapshots.done`, as boot has `boot.done`; restore's start removes it.
+Then once, for the whole stage: zero the secrets. If nothing is missing: the mark `RUN_DIR/snapshots.done`, as boot has `boot.done`; restore's start removes it.
 
 - **Why the flags of step 1.** Boot sets them at its very end (`boot_tail`, commands/boot.rs:1248-1295), and `rename` needs its parent writable (snapshots.rs:697-719). `shared_ro_off`
   (commands/sharing.rs:398) is the pattern. A cut in the stage leaves these writable until Go on; the end text says so. In the corpus only slots' own `/etc` lie in a read-only subvolume, and no btrfs with subvolumes has a read-only top level; a user's can.
@@ -84,7 +84,7 @@ Then once, for the whole stage: zero the secrets; the boot menu again, where gru
 
 ### 3.3 The list on the btrfs
 
-**Built in slice 5** (`load/state.rs`, and `load/snapshots.rs` with `--late`), but no plan has its steps yet. What slice 8 has to add for it is with that slice.
+**Built in slice 5** (`load/state.rs`, and `load/snapshots.rs` with `--late`); the plans have its steps since slice 8.
 
 `TOP/.bko-holt-state`, mode 0600, plain text, on each btrfs with late snapshots. A first line for the reader, `backup "ID"` (resolved, never `latest`, unless the archiver doesn't say), then:
 
@@ -120,7 +120,7 @@ Then once, for the whole stage: zero the secrets; the boot menu again, where gru
 
 ### 3.4 Status, events, exit status
 
-**Built in slice 5** (`load/snapstage.rs`, `status.rs`), all but the two points on "due" and exit 7, which are slice 8's. Different from the plan, or added to it:
+**Built in slice 5** (`load/snapstage.rs`, `status.rs`), and in slice 8 the two points on "due" and exit 7. Different from the plan, or added to it:
 
 - Status reads a list in a mount of its own, which no other program sees and which ends with the program that reads it: read-only, with `rescue=nologreplay`, so nothing is written to the btrfs, not even the end of its journal. Tried by hand on kernel 7.3.4, as root: beside the same btrfs mounted read-write, and on one left by a power cut. Not tried in the rescue image.
 - `booted` counts if each list **that is there** has it. Close deletes the lists one by one, so a cut between two leaves only some.
@@ -168,15 +168,16 @@ Kept as the user decided on 2026-12-25 (D 375). Details:
 ### 3.6 After the snapshots: the boot menu; and transactional systems
 
 - **Transactional systems.** Boot's checks no longer *fail* for a missing old slot, as the design says; since 1a they warn (transactional.rs:274-300, `old_slots` 493-505).
-  In boot that warning becomes a quiet "the snapshots stage makes it". No second check after the stage: the end text names each missing one. (Lost: a word about a slot that is whole but has a boot entry for another kernel.)
-- **Boot menu, only with grub-btrfs**: where `/etc/grub.d/41_snapshots-btrfs` is in the restored tree (looked at when the step runs), as D 221 has it. That is Garuda, openmamba and BigLinux by their design documents.
-  Not Tumbleweed or AnduinOS: openSUSE's snapshot menus come from the backup (D 224), and docs/design/anduinos.md names no grub-btrfs.
-- **Never into the live name.** GRUB 2.12's `grub-mkconfig` writes into the old grub.cfg (grubmeta.rs:10-12), so a cut or a full disk there would leave an empty menu, and the machine wouldn't start. So:
-  `grub-mkconfig -o DIR/grub.cfg.bko-new` (never `update-grub`), check that it isn't empty, `syncfs`, rename, `syncfs`. If anything fails, the old one was never touched, the new one is deleted, and there is a warning.
-- `grub-btrfs.cfg` is written by that script itself [NV how]. Before slice 6, try it by hand: is it renamed into place, and does the machine start if it is empty? If not, leave this step out:
-  the menu then lacks the restored snapshots until grub-btrfs next runs, and nothing else is wrong.
-- Around it, boot's own pieces: note the atimes, bind dev, proc, sys and run, the step, unbind, `grub_meta_around` (mode, owner and label as before), put the atimes back. No `setfiles`: it would reset labels in all of /boot (commands/boot.rs:1121-1136).
-- It runs at the end of every run of the stage, not only of one that made a snapshot: a cut may have come just before it.
+  In boot that warning is now a plain line (built in slice 8): "a snapshot that isn't there yet: that entry starts once it is made". No second check after the stage: the end text names each missing one. (Lost: a word about a slot that is whole but has a boot entry for another kernel.)
+- **Boot menu, only with grub-btrfs** (built in slice 8; slice 6 is dropped). Nothing runs in the restored system after boot. Instead, boot leaves the backup's own list of snapshots, `grub-btrfs.cfg`, as it is.
+  Where the plan has late snapshots and the restored system has the package grub-btrfs (or BigLinux's grub-btrfs-timeshift), boot makes `/run/bko-holt/grub-btrfs` first, and its menu step gets
+  `GRUB_BTRFS_GBTRFS_DIRNAME=/run/bko-holt/grub-btrfs`. grub-btrfs then writes its list there. Without late snapshots the step is as before.
+- Why: with the late ones not made yet, grub-btrfs would delete the backup's list, or write one without them. And grub.cfg itself doesn't change with the snapshots: on the images of Garuda and BigLinux it was the same with and without them (tried by hand, 2026-12-31).
+- So the menu keeps the source's dates; a list made anew had the day of the restore for each.
+- Not Tumbleweed or AnduinOS: openSUSE's snapshot menus come from the backup (D 224), and docs/design/anduinos.md names no grub-btrfs.
+- Limits. An entry of a late snapshot that is missing doesn't start, until grub-btrfs next makes its list. A system that sets the variable in `/etc/default/grub-btrfs/config` goes by its own value, and grub-btrfs 4.11 doesn't know the variable: both make the list anew, as before.
+  If the backup has no `grub-btrfs.cfg`, the restored system has none until grub-btrfs next runs. The machine starts without that file, and with an empty one (read in the sources; only "missing" was seen on real starts).
+- Corrected: to write into the old grub.cfg isn't special to GRUB 2.12. All versions looked at (2.06 to 2.16) do that.
 
 ### 3.7 Files beside a snapshot (`info.xml`, `info.json`)
 
@@ -223,7 +224,7 @@ Lines are changed lines with tests, my estimate; golden plans not counted. Each 
 | 3 | Scripts and testers know the stage | 400 | - |
 | 4 | Live first, still inside restore | 550 | **Choice 1** |
 | 5 | The list on the disk; the stage's name and status | 800 | - |
-| 6 | The boot menu again, only with grub-btrfs | 200 | 5, a trial by hand |
+| 6 | Dropped: the boot menu again (3.6) | 0 | - |
 | 7 | bko-rescue knows the stage | 550 | 5 |
 | 8 | The late snapshots move behind boot | 650 | 1-7 |
 | 9 | The reserve, watched while an archiver writes | 200 | 8, **Choice 3** |
@@ -257,13 +258,12 @@ Safe alone: a full disk no longer costs a live one its place. **Changes restore 
 The new steps are in a plan only if it has the stage, and `make` looks for a list only when told to. Tests: no golden plan changes; the list written, read, half written, of another backup. After a restart, with the disk open and with LUKS: Go on is open, (asked again), mount, snapshots, close; `--only open` then `--through close` skips restore and boot. A second restore, or a boot, stopped half-way: Go on starts at restore.
 On a loop device (shared/mounted_tests.rs): a stranger in the place, empty and with files; a second restore makes all exact; a listed one deleted; a stop between any two steps of `fill` and `place`.
 
-**Slice 6.** `commands/boot.rs` gets `menu_again`, from `common_boot`'s pieces, with its own output name and rename; `transactional.rs`: the quiet "not yet".
-Tests: the step comes where boot runs the menu step and there are late snapshots (Garuda, AnduinOS, Tumbleweed), and does nothing on a tree without `41_snapshots-btrfs`; `grub-mkconfig` failing, writing nothing or finding a full disk leaves grub.cfg as it was.
+**Slice 6.** Dropped after the trial by hand: a menu made again after the snapshots has no use for grub.cfg, and only loses the dates in `grub-btrfs.cfg`. Slice 8 has what took its place (3.6), and the quiet "not yet" of transactional systems.
 
 **Slice 7.** `rescue/src/app/plan.rs:1059, 1072`; `restore.rs` rows, `was_last`, `Warned::add` (397-419), wipe rule, `try_again`, `no_entry`; `review.rs:903-927` (with `ask_again`); `demo.rs` (:1650 leaves out only `not-in-backup`), `strings.rs`. [NV: "Install without an entry" after a boot stage that ended well: `--through` would skip boot as done; then it must stay `--only boot`, with the snapshots asked for after.]
 Tests: rows with and without the stage; boot ahead is one run; an encrypted disk after a restart: open, asked again, never restore or boot, and `["open"]` with `ask_again` never ends in "Done"; after the wipe the password is asked for, once; a good Try again clears the warning; an unknown stage still turns Go on off.
 
-**Slice 8.** `commands/sharing.rs` splits `shared_snapshots` by live and late; `restore.rs`'s profile, help and environment steps become callable twice; `boot.rs` `read_only_subvolumes` (those filled in place); the parents' flags off and on; each late one's flag after `place`; quotas; `exec.rs`: accounting, exit 7, `unmount_leftovers` (2325 [M]), the end line; the secrets' hook is reached; `space()` gets the stage; `mount.rs:1126-1151` texts; the "due" mark goes, in this slice: before it, it offers the second try; after it, it would send Try again through restore and boot. If it grows past 650 lines, split off the quotas or the texts.
+**Slice 8.** *First part built:* the steps, exec, and the boot menu's variable. What is left is at the end of this slice. The plan was: `commands/sharing.rs` splits `shared_snapshots` by live and late; `restore.rs`'s profile, help and environment steps become callable twice; `boot.rs` `read_only_subvolumes` (those filled in place); the parents' flags off and on; each late one's flag after `place`; quotas; `exec.rs`: accounting, exit 7, `unmount_leftovers` (2325 [M]), the end line; the secrets' hook is reached; `space()` gets the stage; `mount.rs:1126-1151` texts; the "due" mark goes, in this slice: before it, it offers the second try; after it, it would send Try again through restore and boot. If it grows past 650 lines, split off the quotas or the texts.
 From slice 2, left for this one: `snapshots` run without boot wipes the `--wipe-secret` files afterwards, also on failure, and sends `keys_done` with its own stage name; the notice in the plan when text mode has no `--password-file`; the secrets aren't read when the stage is already done; every archiver step after boot that names a password file sets `password_at`.
 From slice 4, left for this one: `--read-back` for every late one, since the live tree has changed by then.
 From slice 5's first half, left for this one:
@@ -279,6 +279,22 @@ From its second half:
 - The end text of a run that stops after boot, where the stage is still to come.
 - It ships only with slice 7's bko-rescue (3.8).
 Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 and close done; a failed live one still ends restore; a stop in the stage, then `--through close`, makes only the rest; no step of it lacks the late mark; a scenario with a late one in a read-only live subvolume, and one with a read-only top level; two btrfs's, stopped in the second: both lists are there; plans of all systems without late snapshots are the same bytes.
+
+Different from the plan, or added to it:
+- Flags and quotas of a late one are set through the new verb `if-whole`: only on what the list says load made whole, so never on somebody else's subvolume in its place. Quotas of live subvolumes that wait for the stage look first whether the subvolume is there.
+- All quota steps of a btrfs with late snapshots wait for its last snapshot, so they are in this stage.
+- The stage says `booted` in all lists right after its mounts, before it asks anything of the archiver.
+- A list that can't be begun ends the restore. One that can't be deleted lets close go on, and the run ends with 7.
+- `--only snapshots` skips a stage that is done: once the lists are gone, nothing could tell which snapshot is whole.
+- No late snapshot is mounted in the restored tree in this session; fstab does that at the first start.
+- `space()` needs no steps of the stage: it counts from the plan of the snapshots.
+- A signal or a stop during the clean-up of a failed snapshot, or while a full btrfs is freed, stops the run (issue 63 of the code review). It isn't taken for the reason why that snapshot is incomplete.
+
+Left for the next part:
+- Texts: `mount.rs` (`MOUNT_IF_MADE`, and "the restore stage makes and mounts it"), "the restore goes on without it", and the end text of a run that stops after boot, where the stage is still to come.
+- The wording of status.
+- btrfs-snapshots.md, holt-json.md and layload.md (docs/design) still describe the snapshots as made in restore.
+- A test on a real btrfs (loop device) of the whole stage, and the guest tests of section 6.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 
 **Slice 9.** `space.rs` `reserve` for exec, `Host::run` with the watch, `Run::state`. After a stop at the reserve all later ones are still skipped, until slice 10. Tests: with a small reserve on a loop device the archiver is stopped, the snapshot deleted, exit 7; no reserve known: no watch.
@@ -292,7 +308,7 @@ Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 
 | Layout | What differs |
 |---|---|
 | No btrfs snapshots that share | nothing; the plan is the same to the byte |
-| Late snapshots only (Garuda 4, AnduinOS 2, Tumbleweed 1 in the golden plans) | nothing meant. The same IDs. Garuda's `grub.cfg` is made twice |
+| Late snapshots only (Garuda 4, AnduinOS 2, Tumbleweed 1 in the golden plans) | nothing meant. The same IDs. Garuda's `grub-btrfs.cfg` is the backup's, no longer a new one |
 | A live one newer than a late one: MicroOS | subvolume IDs. Slot 7: source 284, today 286, then **284**. Slots 1, 2, 4, 5, 6: today 275 to 284, then 287 to 296 |
 | KDE Linux | `/etc` layers keep 267 and 268. The snapshot of `/home/tester`: source 266, today **266**, then 269: it loses the source's ID |
 | Live copies of old snapshots | less sharing, so more room used; the same contents |
@@ -304,7 +320,6 @@ Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 
 
 Smaller risks, each to be looked at in the comparison:
 - MicroOS slot labels: a mount point's label is taken from *another slot* first (`MP_LABEL_PY`, transactional.rs:429-456). In boot fewer slots are there, so the source of the label may change.
-- Atimes of live files that the menu step reads: put back afterwards, as boot does.
 - The log in the restored system ends with boot (commands/boot.rs:258). This stage's part isn't in it.
 
 **What the user is shown**, twice (after slice 4, after slice 8), old bko-holt beside new, from `ht1.sh` with `HT_HOLT_BIN` and `HT_NO_T2_ROW=1` (command in map-space-tests.md, section 6; not run):
@@ -320,7 +335,7 @@ The three scripts that compare before boot (bko-stick-restore, bs1-restore, bko-
 2. A disk too small: the system starts, exit 7, the names; after slice 10 the newest are there. After slice 9: a cut while the disk fills up, and the machine still gets to a login.
 3. A damaged repository file that one snapshot uses: that one is kept apart and named; repaired, Try again finishes.
 4. MicroOS with an update waiting: slot 7 is there before boot, and started.
-5. Garuda: the menu lists the restored snapshots; a cut in the menu step, and `grub-mkconfig` made to fail: the machine starts with the old menu. With GRUB 2.12 too.
+5. Garuda: the menu lists the restored snapshots, with the source's dates, and one of them starts.
 6. A program of the restored system, run in boot, finds no secret in files, environment, command lines or open descriptors.
 7. bko-rescue: boot fails, Try again finishes with the password typed once.
 8. A cut right after a snapshot is listed as whole: every file of it against the backup.

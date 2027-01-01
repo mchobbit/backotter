@@ -1396,14 +1396,10 @@ pub(crate) fn read_as<'a>(
     // it as done (audit meta-3, VM M2-T2).  Another snapshot's copy is
     // neither mode's.
     let marked = restored && (opts.json || copy_marks);
-    // The btrfs snapshots that the restore stage left out.  Until the live
-    // system has booted and is closed (by hand too) the stage reads as done all
-    // the same: boot comes before another try at them.
+    // The btrfs snapshots that this session's stages left out.  The restore stage reads
+    // as done all the same: to run it again would undo what was changed since.  The
+    // snapshots stage has those that aren't live, and the lists on the disks say more.
     let mut missing = missing_snapshots(layout, &mapping, sys);
-    if let Some(m) = &mut missing {
-        m.due = m.is_failure() && (m.due || !tree_up && sys.exists(&boot_marker()));
-    }
-    // With a stage of their own, that has them, and the lists on the disks say more.
     let made = |node: &str| !bad.contains(&format!("{node} (btrfs)"));
     let is_live = boot_done_here(layout, &mapping, sys)
         && restore_complete(layout, &mapping, &system, opts, sys);
@@ -1463,9 +1459,6 @@ pub(crate) fn read_as<'a>(
         ));
     } else if let Some(row) = opened_row.filter(|_| restored) {
         out.push(row);
-    } else if let Some(m) = missing.as_ref().filter(|m| m.due) {
-        // Whatever is mounted now: the tree can't show it.
-        out.push((Stage::Restore, State::Partly, m.text()));
     } else if !unmade.is_empty() {
         let list = unmade.join(", ");
         // Not root, LVM can't be asked about one that isn't active.
@@ -1712,8 +1705,7 @@ pub(crate) fn read_as<'a>(
         .into_iter()
         .filter(|s| unfinished_here(*s, layout, &mapping, sys))
         .collect();
-    let left_unfinished = missing.as_ref().is_some_and(|m| m.due)
-        || snapshots.as_ref().is_some_and(|s| s.is_due)
+    let left_unfinished = snapshots.as_ref().is_some_and(|s| s.is_due)
         || restore_left_unfinished(layout, &mapping, &system, &out, opts, sys);
     Reading {
         rows: out,
@@ -2244,9 +2236,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // nothing is left but close, which needs nothing opened, so Go on never
     // opens (nor needs a key).
     let by_hand = anew::left(&r.mapping, &r.system, sys).booted;
-    // (Nor is a restore whose snapshots are to be tried again.)
-    let copied = complete && r.missing.as_ref().is_none_or(|m| !m.due);
-    let finished = copied && booted && !is_due || by_hand || is_done;
+    let finished = complete && booted && !is_due || by_hand || is_done;
 
     let stages: Vec<Value> = if ok {
         r.rows
@@ -2422,7 +2412,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     }
     // (As `resume_stages_opening` has it.)
     let mut copies =
-        opening && !copied && !matches!(row(Stage::Restore), Some(State::Done | State::Nothing));
+        opening && !complete && !matches!(row(Stage::Restore), Some(State::Done | State::Nothing));
     // Nobody knows whether a copy made by hand is of the backup asked for.
     copies |= by_hand;
     if !opening {
@@ -2466,7 +2456,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     } else if opening && is_unseen {
         vec![Stage::Open.name()]
     } else if opening {
-        resume_stages_opening(&r.rows, copied, booted)
+        resume_stages_opening(&r.rows, complete, booted)
     } else {
         // From mount with this session's copy complete (restore.done,
         // this layout's on these targets): a boot stage that failed, then
@@ -2475,7 +2465,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         // check (the restored tree's marker file) still stands, and a
         // later assemble or format stage takes restore.done away.
         // Nor is boot run again where only the snapshots are to be made.
-        let copied = next == Some(Stage::Mount) && copied;
+        let copied = next == Some(Stage::Mount) && complete;
         next.map_or_else(Vec::new, |n| {
             let copies = n <= Stage::Restore && !copied && !is_due;
             Stage::WRITING

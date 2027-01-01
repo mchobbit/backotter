@@ -323,14 +323,15 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let format = b.format_and_marks();
     let mount = b.mount();
     b.misread_problems(&[&partition, &assemble, &format], &mount);
-    let mut restore = b.restore();
+    let restore = b.restore();
     let boot = b.boot();
     b.lost_keyslot_notes();
+    let snapshots = b.snapshots_stage();
     let close = b.close();
 
     let thin_snapshots = b.thin_snapshots();
     let all = [
-        &partition, &assemble, &format, &mount, &restore, &boot, &close,
+        &partition, &assemble, &format, &mount, &restore, &boot, &snapshots, &close,
     ];
     #[cfg(debug_assertions)]
     all.into_iter()
@@ -339,12 +340,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let nowhere = b.nowhere_problem(&all);
     b.landing_notes();
     let space = b.space(&format, &restore);
-    let (mut late, mut snapshots) = (Vec::new(), Vec::new());
-    if has_snapshots_stage() {
-        late = b.late_snapshots();
-        let is_its = |c: &mut Cmd| c.late.as_ref().is_some_and(|l| !l.is_live);
-        snapshots = restore.extract_if(.., is_its).collect();
-    }
+    let late = b.late_snapshots();
     let mut stages = vec![
         (Stage::Partition, partition),
         (Stage::Assemble, assemble),
@@ -364,21 +360,6 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         space,
         ..b.into_built()
     }
-}
-
-/// Whether the snapshots that the system starts without are made in a stage of their
-/// own, after boot.  Not yet: slice 8 of docs/design/live-first.md moves their steps
-/// there.  Until then only tests turn it on, with the restore stage's steps as they are.
-fn has_snapshots_stage() -> bool {
-    #[cfg(test)]
-    return SNAPSHOTS_STAGE.get();
-    #[cfg(not(test))]
-    false
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static SNAPSHOTS_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) struct Builder<'a> {

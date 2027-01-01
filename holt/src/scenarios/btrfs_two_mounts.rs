@@ -2344,7 +2344,8 @@ fn with_snapshots(
 /// What B's snapshot steps make: of what, and fill from where in the backup.
 fn snapshots_made(b: &Built) -> Vec<(String, String, String)> {
     let steps = |verb: &str| {
-        let its = b.stage(Stage::Restore).iter().map(|c| &c.argv);
+        let both = [Stage::Restore, Stage::Snapshots].into_iter();
+        let its = both.flat_map(|s| b.stage(s)).map(|c| &c.argv);
         let its = its.filter(|a| a.len() > 5 && a[1] == "btrfs-snapshot" && a[2] == verb);
         its.cloned().collect::<Vec<_>>()
     };

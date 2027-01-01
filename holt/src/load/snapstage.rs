@@ -144,7 +144,6 @@ impl Seen {
     /// Those that FAILED, by this session's marks, and those still to be made.
     pub fn missing(&self, failed: Option<Missing>) -> Option<Missing> {
         let mut m = failed.unwrap_or_default();
-        m.due = false;
         m.total = self.total;
         let is_new = |x: &&Lacks| m.all.iter().all(|f| f.path != x.path);
         let more: Vec<_> = self.missing.iter().filter(is_new).cloned().collect();

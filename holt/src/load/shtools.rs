@@ -80,6 +80,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "rmdir",
     "sed",
     "sfdisk",
+    "sh",
     "sha256sum",
     "sleep",
     "sort",

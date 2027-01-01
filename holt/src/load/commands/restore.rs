@@ -145,6 +145,8 @@ struct Globs {
     snapdirs: Vec<String>,
     /// FreeBSD's UFS journals, each its new file system's own.
     journals: Vec<String>,
+    /// The backup's own lists of snapshots that were still to be made.
+    lists: Vec<String>,
 }
 
 impl Globs {
@@ -175,6 +177,7 @@ impl Globs {
             &own_globs(self.raw.has_volumes),
             &self.snapdirs,
             &self.journals,
+            &self.lists,
         ]
         .concat();
         // A glob without `!` lets only what some glob lets through: `**`
@@ -232,6 +235,10 @@ impl Globs {
             (
                 !self.zimaos.is_empty(),
                 "; and on ZimaOS what p7's work_etc has (overlayfs's scratch, which it wants empty at mount; the directory itself restored)",
+            ),
+            (
+                !self.lists.is_empty(),
+                "; and the list of snapshots that a restore of the source hadn't finished with, if there is one: this restore has its own",
             ),
         ];
         why.extend(others.iter().filter(|(is, _)| *is).map(|(_, text)| *text));
@@ -352,19 +359,10 @@ impl Builder<'_> {
         let (archiver, repo_env) = self.archiver_args(repo);
         // The raw volumes' dumps (rawvol.rs) write the image on standard
         // output, so they never take --json-progress: their prefix keeps
-        // --no-progress.  The restores do under --json (holt-json.md, "What
-        // differs under --json" 1): rustic-bko's status lines for the
-        // events' progress, once a second.
-        let with = |more: &[&str]| -> Vec<String> {
-            let more = more.iter().map(ToString::to_string);
-            archiver.iter().cloned().chain(more).collect()
-        };
-        let dump_prefix = with(&["--no-progress"]);
-        let prefix = if self.opts.json {
-            with(&["--json-progress", "--progress-interval", "1s"])
-        } else {
-            dump_prefix.clone()
-        };
+        // --no-progress.
+        let mut dump_prefix = archiver.clone();
+        dump_prefix.push("--no-progress".into());
+        let prefix = self.restore_prefix(&archiver);
         let mut pre = self.profile_steps();
         self.check_archiver(&mut pre);
         let main = self.main_restore(&prefix, repo, &mut pre);
@@ -382,6 +380,7 @@ impl Builder<'_> {
         // (load/ostree.rs).
         let mut out = self.ostree_absent_guards();
         out.extend(pre);
+        out.extend(self.lists_begin());
         out.extend(self.shared_ro_off());
         out.push(main);
         self.shared_snapshots(&prefix, &mut out);
@@ -458,9 +457,22 @@ impl Builder<'_> {
         notes
     }
 
+    /// ARCHIVER (`archiver_args`) for a restore.  Under --json it says how far it is
+    /// (holt-json.md, "What differs under --json" 1): rustic-bko's status lines for the
+    /// events' progress, once a second.
+    pub(super) fn restore_prefix(&self, archiver: &[String]) -> Vec<String> {
+        let more: &[&str] = if self.opts.json {
+            &["--json-progress", "--progress-interval", "1s"]
+        } else {
+            &["--no-progress"]
+        };
+        let more = more.iter().map(ToString::to_string);
+        archiver.iter().cloned().chain(more).collect()
+    }
+
     /// The archiver and its options for REPO, as every command of the stage has
     /// them; and the variables it runs with (`with_repo_env`).
-    fn archiver_args(&self, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
+    pub(super) fn archiver_args(&self, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
         // autorewritten
         let mut args = vec![self.opts.archiver.clone()];
         // rustic-bko's empty profile (archprofile.rs), in every archiver
@@ -490,7 +502,7 @@ impl Builder<'_> {
 
     /// The empty profile, made before the stage's first archiver command (a
     /// dry run makes it in exec.rs, which writes no step's file).
-    fn profile_steps(&self) -> Vec<Cmd> {
+    pub(super) fn profile_steps(&self) -> Vec<Cmd> {
         let mut steps = Vec::new();
         if !crate::load::archprofile::args(&self.opts.archiver).is_empty() {
             make_run_dir(&mut steps);
@@ -506,7 +518,7 @@ impl Builder<'_> {
     /// out.  The message names 0.11.4+backotter.11: before it, --clone-from into
     /// a snapshot inside the subvolume cloned from (`CachyOS`'s and Fedora's
     /// @/.snapshots/N) could empty a file there of the snapshot's size.
-    fn check_archiver(&self, pre: &mut Vec<Cmd>) {
+    pub(super) fn check_archiver(&self, pre: &mut Vec<Cmd>) {
         // autorewritten
         let mut plans = self.btrfs.values();
         let has_snapshots = plans.any(|p| !p.shared.is_empty() || !p.filled.is_empty());
@@ -631,6 +643,7 @@ impl Builder<'_> {
                 .iter()
                 .map(|p| format!("!{}", crate::load::shared::glob_literal(p)))
                 .collect(),
+            lists: self.list_globs(),
         };
         debug_assert_eq!(
             globs.of_the_tree(),

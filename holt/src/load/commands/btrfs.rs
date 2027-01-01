@@ -6,10 +6,9 @@ use super::btrfsplan::NotMade;
 use super::cmd::Cmd;
 use super::datasets::KEYSTORE;
 use super::names::{num, s};
-use super::sharing::{LateMarks, default_subvolume};
+use super::sharing::{Snapshots, default_subvolume};
 use crate::json::Value;
 use crate::load::RUN_DIR;
-use crate::load::late::Kind;
 use crate::load::layout::{Layout, may_mount_btrfs};
 use crate::load::shared::Plan;
 use crate::load::shtools::RUN;
@@ -384,6 +383,14 @@ fn made_later(plan: &Plan, id: &str) -> Option<(String, String)> {
     })
 }
 
+/// The path of the subvolume of FS whose level-0 qgroup ID is.
+fn path_of_group(fs: &Value, id: &str) -> Option<String> {
+    let n = id.strip_prefix("0/")?.parse::<u64>().ok()?;
+    let mut subs = fs.arr_at(&["subvolumes"]).iter();
+    let path = subs.find(|v| v.get_u64("id") == Some(n))?.get_str("path")?;
+    Some(path.trim_start_matches("<FS_TREE>/").to_string())
+}
+
 /// The step ARGV that makes a qgroup or a membership; AFTER: in the restore
 /// stage.
 fn made_once(argv: &[&str], after: bool) -> Cmd {
@@ -613,11 +620,12 @@ impl Builder<'_> {
         fs: &Value,
         top: &str,
         plan: &Plan,
-        marks: Option<&LateMarks<'_>>,
+        snapshots: Option<&Snapshots<'_>>,
         out: &mut Vec<Cmd>,
     ) {
         // autorewritten
-        let after = marks.is_some();
+        let from = out.len();
+        let after = snapshots.is_some();
         let squota = self.btrfs_squota(fs);
         let rescan = Cmd::new(&["btrfs", "quota", "rescan", "-w", top]);
         if !squota {
@@ -646,11 +654,16 @@ impl Builder<'_> {
                 continue;
             }
             let mut steps = qgroup_steps(q, id, top, after);
-            if let (Some(marks), Some((snapshot, path))) = (marks, later) {
+            if let Some((_, path)) = &later {
                 for c in &mut steps {
-                    *c = of_its_group(c, id, top, &path);
+                    *c = of_its_group(c, id, top, path);
                 }
-                marks.set(&mut steps, Some((&snapshot, None)), Kind::Quota);
+            }
+            if let Some(snapshots) = snapshots {
+                let of = later.as_ref().map(|(snapshot, _)| &**snapshot);
+                let path = later.as_ref().map(|(_, path)| path.clone());
+                let path = path.or_else(|| path_of_group(fs, id));
+                snapshots.quota_steps(&mut steps, of, path.as_deref());
             }
             out.extend(steps);
         }
@@ -660,6 +673,11 @@ impl Builder<'_> {
                 .any(|(_, q)| !q.arr_at(&["parents"]).is_empty())
         {
             out.push(rescan);
+        }
+        if let Some(snapshots) = snapshots {
+            for c in out[from..].iter_mut().filter(|c| c.late.is_none()) {
+                snapshots.quota_steps(std::slice::from_mut(c), None, None);
+            }
         }
     }
 

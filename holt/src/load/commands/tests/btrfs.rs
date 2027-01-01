@@ -81,12 +81,13 @@ fn a_uuid_that_leads_out_is_kept_in_by_the_format_and_boot_stages() {
 fn a_uuid_that_leads_out_is_kept_in_by_the_shared_snapshots_restore() {
     let j = corpus_json("tumbleweed").replace("bc000000-0000-4000-8000-000000000004", LEADS_OUT);
     let b = built_from(&j, &["--repo", "/r", "--snapshot", "latest:/mnt/src"]);
-    let restore = text(b.stage(Stage::Restore));
+    let late = text(b.stage(Stage::Snapshots));
     assert_has!(
-        restore,
+        late,
         format!(" make {RUN_DIR}{KEPT_IN} @/.snapshots/2/snapshot ")
     );
-    assert_kept_in(&restore);
+    assert_kept_in(&text(b.stage(Stage::Restore)));
+    assert_kept_in(&late);
 }
 
 /// NixOS's graphical installer (`BackShot1`'s Thinkpad, NixOS 26.05): /
@@ -734,15 +735,17 @@ impl snapshots::Host for ShBtrfs<'_> {
     }
 }
 
-/// The restore stage's steps for the shared snapshots of a plan, on a btrfs
-/// of plain directories (`sh_btrfs`).
+/// The steps for the shared snapshots of a plan, on a btrfs of plain directories
+/// (`sh_btrfs`).
 struct SharedRestore {
     t: TempDir,
     bin: String,
     top: String,
     /// The format stage's script that makes the subvolumes.
     format: String,
-    /// What the restore stage does while the top level is mounted.
+    /// What begins their list, if there is one, and what makes them while the top level
+    /// is mounted.
+    begin: Vec<Cmd>,
     restore: Vec<Cmd>,
     /// Where the shared snapshots go.
     places: Vec<String>,
@@ -752,17 +755,22 @@ impl SharedRestore {
     fn new(b: &Built) -> Self {
         // autorewritten
         let (t, top) = (TempDir::new("shared-nested"), btrfs_top_dir());
-        let steps = b.stage(Stage::Restore);
-        let on_top = |tool: &str| {
-            let is = |c: &Cmd| c.argv.last() == Some(&top) && c.argv[0] == tool;
-            steps.iter().position(is).unwrap()
+        let steps = [Stage::Restore, Stage::Snapshots]
+            .map(|s| b.stage(s))
+            .concat();
+        let on_top = |c: &Cmd| {
+            let others = ["mkdir", "mount", "touch", "umount"];
+            let is_on_it = c.argv.iter().any(|a| a.contains(&top));
+            is_on_it && !others.contains(&&*c.argv[0]) && !c.argv.contains(&"list-booted".into())
         };
-        let restore = steps[on_top("mount") + 1..on_top("umount")].to_vec();
+        let steps = steps.into_iter().filter(on_top);
+        let (begin, restore) = steps.partition(|c| c.argv.contains(&"list-begin".into()));
         let mut shared = Self {
             bin: sh_btrfs(t.path()),
             top: String::new(),
             format: String::new(),
             places: vec![],
+            begin,
             restore,
             t,
         };
@@ -817,6 +825,7 @@ impl SharedRestore {
         self.set_left(0);
         self.sh(&self.format)
             .unwrap_or_else(|e| panic!("{e}\n{}", self.format));
+        assert_eq!(self.run(&self.begin), Ok(()));
     }
 
     /// The steps run, the `CUT`th thing that they change failing (0: none).
@@ -827,7 +836,11 @@ impl SharedRestore {
             std::fs::create_dir_all(p).map_err(|e| format!("{p}: {e}"))?;
         }
         self.set_left(cut);
-        for c in &self.restore {
+        self.run(&self.restore)
+    }
+
+    fn run(&self, steps: &[Cmd]) -> Result<(), String> {
+        for c in steps {
             let done = if c.argv[1] == snapshots::VERB {
                 let args: Vec<String> = c.argv[2..].iter().map(|a| self.here(a)).collect();
                 let on = ShBtrfs {
@@ -962,7 +975,7 @@ fn a_fill_step_marks_its_password_file() {
     let given = ["--repo", "/srv/repo", "--password-file", "/k/pw"];
     for (args, marked) in [(&given[..], 1), (&given[..2], 0)] {
         let b = subvolume_plan(&subs, "@", args);
-        let steps = b.stage(Stage::Restore).iter();
+        let steps = b.stage(Stage::Snapshots).iter();
         let steps: Vec<_> = steps.filter(|c| c.password_at.is_some()).collect();
         assert_eq!(steps.len(), marked);
         for c in steps {
@@ -990,14 +1003,14 @@ impl NestedInShared {
         let b = subvolume_plan(&subs, "@", &["--repo", "/srv/repo"]);
         let t = TempDir::new("nested-symlink");
         let run_dir = t.path().join("run").display().to_string();
-        let steps = b.stage(Stage::Restore).iter();
+        let steps = b.stage(Stage::Snapshots).iter();
         let steps = steps.filter(|c| c.argv.get(1).is_some_and(|v| v == snapshots::VERB));
+        let steps = steps.filter(|c| NESTED_STEPS.contains(&&*c.argv[2]));
+        // As for a live one, whose steps go by what is in `RUN_DIR`.
         let steps: Vec<Vec<String>> = steps
             .map(|c| {
-                c.argv[2..]
-                    .iter()
-                    .map(|a| a.replace(RUN_DIR, &run_dir))
-                    .collect()
+                let args = c.argv[2..].iter().filter(|a| *a != "--late");
+                args.map(|a| a.replace(RUN_DIR, &run_dir)).collect()
             })
             .collect();
         let verbs: Vec<&str> = steps.iter().map(|s| s[0].as_str()).collect();

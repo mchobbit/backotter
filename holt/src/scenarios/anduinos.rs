@@ -393,7 +393,7 @@ fn anduinos_guest() {
             },
         );
         assert!(rb.problems.is_empty(), "{:?}", rb.problems);
-        rb.stage(Stage::Restore).iter().map(Cmd::shell).collect()
+        rb.stage(Stage::Snapshots).iter().map(Cmd::shell).collect()
     };
     // (BackShot2's btrfs-1 content: chattr +i and +a in @root's /srv and not in
     // the deployment's snapshot of it.)

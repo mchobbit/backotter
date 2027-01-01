@@ -23,7 +23,7 @@ use std::path::Path;
 /// Its name in the top level.
 pub const NAME: &str = ".bko-holt-state";
 /// Where a new one is written, before it takes that name.
-const NEW: &str = ".bko-holt-state.new";
+pub(super) const NEW: &str = ".bko-holt-state.new";
 /// The variable that tells the list's steps which backup this run restores, by its ID:
 /// the plan may only have `latest`.
 pub const BACKUP: &str = "BKO_HOLT_BACKUP";

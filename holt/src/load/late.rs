@@ -21,12 +21,13 @@
 use super::commands::Cmd;
 use super::snapshots::{HIDDEN, Left};
 use crate::json::{Obj, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What a step does for its snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
-    /// None of the btrfs's snapshots can be made without it.
+    /// None of the btrfs's snapshots can be made without it; with no btrfs named, none of
+    /// any.
     Opens,
     /// It makes the snapshot, fills it, or puts it in its place.
     Makes,
@@ -256,8 +257,8 @@ pub struct Run {
     pub failed: Vec<Failed>,
     /// The btrfs's where one found no room.
     full: BTreeSet<String>,
-    /// The btrfs's whose top level isn't mounted.
-    shut: BTreeSet<String>,
+    /// The btrfs's whose snapshots can't be made, "" for all of them, and why.
+    shut: BTreeMap<String, String>,
 }
 
 /// What becomes of a step.
@@ -280,11 +281,12 @@ impl Run {
         // autorewritten
         // (An ID is looked for all the same: an empty subvolume may have it.)
         let name = l.name.as_ref().filter(|_| l.kind != Kind::Id);
-        let is_shut = self.shut.contains(&l.fs);
-        match name {
-            Some(n) if self.is_missing(&l.fs, n) => Turn::Skip,
-            Some(_) if is_shut => Turn::Fail("its btrfs's top level couldn't be mounted".into()),
-            None if is_shut => Turn::Skip,
+        let (its, all) = (self.shut.get(&l.fs), self.shut.get(""));
+        match (name, its.or(all)) {
+            (Some(n), _) if self.is_missing(&l.fs, n) => Turn::Skip,
+            (Some(_), Some(why)) => Turn::Fail(why.clone()),
+            // (A top level that is mounted is unmounted again.)
+            (None, Some(_)) if its.is_some() || l.kind != Kind::Other => Turn::Skip,
             _ => Turn::Run,
         }
     }
@@ -303,7 +305,11 @@ impl Run {
     pub fn fail(&mut self, l: &Late, why: &str, status: Option<i32>) {
         // autorewritten
         if l.kind == Kind::Opens {
-            self.shut.insert(l.fs.clone());
+            let why = match l.fs.as_str() {
+                "" => cause(why),
+                _ => "its btrfs's top level couldn't be mounted".into(),
+            };
+            self.shut.insert(l.fs.clone(), why);
             return;
         }
         let is_absent = l.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
@@ -311,7 +317,7 @@ impl Run {
         if is_full {
             self.full.insert(l.fs.clone());
         }
-        let is_shut = self.shut.contains(&l.fs);
+        let is_shut = [&l.fs, ""].iter().any(|fs| self.shut.contains_key(*fs));
         let skipped = is_shut || is_full && status == Some(EXIT_NO_ROOM);
         self.failed.push(Failed {
             late: l.clone(),
@@ -368,16 +374,16 @@ impl Run {
         Some(format!("{}: {}\n    {AGAIN}", f.late.lacks()?, f.text()))
     }
 
-    /// What to do where the live system lacks the snapshot of FULL, whose step, the first
-    /// of REST, ended with STATUS and said WHY.
-    pub fn advice(full: &Late, why: &str, status: Option<i32>, rest: &[Cmd]) -> String {
+    /// What to do where the live system lacks the snapshot of FULL, whose step ended with
+    /// STATUS and said WHY.  LATER: the snapshots stage.
+    pub fn advice(full: &Late, why: &str, status: Option<i32>, later: &[Cmd]) -> String {
         // autorewritten
         if !full.is_full(why, status) {
             return AGAIN.into();
         }
         // (Only those that the next run makes again as they were.)
         let mut old = Vec::new();
-        for l in rest.iter().filter_map(|c| c.late.as_ref()) {
+        for l in later.iter().filter_map(|c| c.late.as_ref()) {
             let name = l.name.as_deref().filter(|n| !old.contains(n));
             let comes_back = !l.is_live && !l.in_place && !l.is_by_id;
             if l.kind == Kind::Makes && comes_back && l.fs == full.fs {
@@ -440,10 +446,6 @@ pub struct Missing {
     /// Of how many, without the live system's, though `all` may have one of those; 0 also
     /// where `read` can't tell.
     pub total: usize,
-    /// The boot stage and close have ended since: `--through` runs the restore
-    /// again for them.  Till then it goes on, so that the live system comes
-    /// first.
-    pub due: bool,
     pub all: Vec<Lacks>,
 }
 
@@ -488,7 +490,6 @@ impl Missing {
     pub fn of(failed: &[Failed], total: usize) -> Self {
         Self {
             total,
-            due: false,
             all: failed.iter().map(Lacks::of).collect(),
         }
     }
@@ -554,7 +555,6 @@ impl Missing {
     pub fn mark(&self) -> String {
         let doc = Obj::new()
             .set("total", self.total)
-            .set("due", self.due)
             .set("missing", self.json());
         format!("{}\n", doc.build().compact())
     }
@@ -573,14 +573,12 @@ impl Missing {
             };
             return Self {
                 total: 0,
-                due: true,
                 all: vec![unknown],
             };
         }
         let total = doc.get_u64("total").and_then(|n| n.try_into().ok());
         Self {
             total: total.unwrap_or_default(),
-            due: doc.get_bool("due") != Some(false),
             all,
         }
     }
@@ -890,21 +888,19 @@ mod tests {
         let left = a.left.insert(Left::default());
         (left.kept, left.gone) = (Some("k".into()), vec!["info.xml".into()]);
         let m = Missing::of(&all, 5);
-        let mark = r#"{"total":5,"due":false,"missing":[{"path":"a \"b\"\n","state":"incomplete","at":"/s/a","gone":["/s/info.xml"],"kept_as":"k","kept_at":"/k","text":"a \"b\"\n: failed: why; what could be restored is in k; deleted beside it, so that snapper doesn't list it: /s/info.xml"},{"path":"c","state":"inexact","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"c: restored, but its quota isn't as it was: why"},{"path":"d","state":"not-in-backup","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"d: the backup hasn't got it"}]}"#;
+        let mark = r#"{"total":5,"missing":[{"path":"a \"b\"\n","state":"incomplete","at":"/s/a","gone":["/s/info.xml"],"kept_as":"k","kept_at":"/k","text":"a \"b\"\n: failed: why; what could be restored is in k; deleted beside it, so that snapper doesn't list it: /s/info.xml"},{"path":"c","state":"inexact","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"c: restored, but its quota isn't as it was: why"},{"path":"d","state":"not-in-backup","at":null,"gone":[],"kept_as":null,"kept_at":null,"text":"d: the backup hasn't got it"}]}"#;
         assert_eq!(m.mark(), format!("{mark}\n"));
         assert_eq!(Missing::read(&m.mark()), m);
-        let due = with(m, |m| m.due = true);
-        assert_eq!(Missing::read(&due.mark()), due);
         for bad in ["", "{", "[]", r#"{"total": 5, "missing": []}"#] {
             let m = Missing::read(bad);
-            assert!(m.due && m.total == 0, "{bad}: {m:?}");
+            assert!(m.is_failure() && m.total == 0, "{bad}: {m:?}");
             assert_eq!(m.text(), "a step after its btrfs snapshots failed", "{bad}");
             assert_eq!(m.all[0].text, "which ones can't be read any more", "{bad}");
         }
         let odd = Missing::read(r#"{"missing":[7,{"path":"a","state":"?","gone":[7,"x"]}]}"#);
         let a = |x: &mut Lacks| (x.path, x.gone) = (Some("a".into()), vec!["x".into()]);
         let all = [Lacks::default(), with(Lacks::default(), a)];
-        assert_eq!((odd.total, odd.due, &*odd.all), (0, true, &all[..]));
+        assert_eq!((odd.total, &*odd.all), (0, &all[..]));
         assert_eq!(odd.all[1].state, State::Incomplete);
     }
 

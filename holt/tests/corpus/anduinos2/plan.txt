@@ -7,6 +7,7 @@
 # Notes:
 #   - AnduinOS: shim, MokManager and AnduinOS's GRUB, signed with the MOK /var/lib/shim-signed/mok/MOK.der (SHA-256 b39746963dd168d04d4fc5ed5dfb42fb656f1725d621c12de44ebb8ed1f7e3a4), are the restored ESP's; grub-install --target=x86_64-efi isn't run (AnduinOS's is plain GRUB and would write an unsigned image), only grub.cfg is remade.  On the same machine its firmware holds the key; on other hardware with Secure Boot on, enroll it again (`mokutil --import /var/lib/shim-signed/mok/MOK.der`, then confirm it at MokManager on the next boot) or turn Secure Boot off
 #   - AnduinOS: the Disk Snapshots Manager's records name each snapshot by its Btrfs subvolume UUID, which a restore can't keep (the subvolumes are made anew), so its snapshot list and Factory Reset may need re-pointing at the restored snapshots
+#   - no --password-file: unless a variable gives it the repository's password, the archiver asks for it again after the boot stage, for the btrfs snapshots that are made then
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures
@@ -106,37 +107,25 @@ cat > /run/bko-holt/restore.globs <<'EOF'
 !/.bko-holt/**
 !/.bko-holt
 EOF
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+mount -t btrfs -o subvolid=5,noatime /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+# btrfs bc000000-0000-4000-8000-000000000007: a list of the snapshots that are made after boot, with what is in their places now
+bko-holt btrfs-snapshot list-begin /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 latest @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 # btrfs bc000000-0000-4000-8000-000000000007: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)
 sh -c 'mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 && mount -t btrfs -o subvolid=5,noatime /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 || exit; s=0; for d in /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home; do if [ -d "$d" ] && [ "$(stat -c %i "$d")" = 256 ]; then btrfs property set -ts "$d" ro false || s=1; fi; done; umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 || exit; exit $s'
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
 RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob-file /run/bko-holt/restore.globs latest /mnt/bko-target
-mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
-# btrfs bc000000-0000-4000-8000-000000000007: its shared snapshots (noatime: reading them changes nothing)
-mount -t btrfs -o subvolid=5,noatime /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
-touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 /run/bko-holt/times.top
-# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: a snapshot of @root (ID 262, as on the source), under a temporary name until it is made exact
-# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --new-id 262 --ro
-bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --new-id 262 --base @root
-# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root, cloning the files that @root has
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --from latest:/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root --clone-at / --clone-from @root --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
-# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: whole, so in its place
-bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262
-# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: a snapshot of @home (ID 263, as on the source), under a temporary name until it is made exact
-# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --new-id 263 --ro
-bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --new-id 263 --base @home
-# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home, cloning the files that @home has
-RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --from latest:/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home --clone-at /home --clone-from @home --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
-# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: whole, so in its place
-bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263
-btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root ro true
-btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home ro true
-touch -r /run/bko-holt/times.top /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
-umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 # the atimes the restore set, for boot to put back after its reads
 bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); mkdir -p -m 700 /run/bko-holt && rm -f /run/bko-holt/atimes.before /run/bko-holt/atimes.after /run/bko-holt/atimes.before.gz /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.dev.gz /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.run.gz /run/bko-holt/atimes.before.run.gz.part && { { find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root -o -path /mnt/bko-target/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home \) -prune -o -printf '\''%A@\t%p\0'\''; true; } | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.gz.part && { ! { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; } || { { find /mnt/bko-target/dev -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.dev.gz.part && mv -f /run/bko-holt/atimes.before.dev.gz.part /run/bko-holt/atimes.before.dev.gz || { rm -f /run/bko-holt/atimes.before.dev.gz.part; false; }; }; } && { ! { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; } || { { find /mnt/bko-target/run -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z | gzip -1 > /run/bko-holt/atimes.before.run.gz.part && mv -f /run/bko-holt/atimes.before.run.gz.part /run/bko-holt/atimes.before.run.gz || { rm -f /run/bko-holt/atimes.before.run.gz.part; false; }; }; } && mv -f /run/bko-holt/atimes.before.gz.part /run/bko-holt/atimes.before.gz || { rm -f /run/bko-holt/atimes.before.gz.part; false; }; }'
 
 # ---- boot ----
 # refuses to start unless /mnt/bko-target/etc/fstab is the restored system's (its / matches the layout's)
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+mount -t btrfs -o subvolid=5,noatime /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+# the list there: the system isn't complete until this stage has ended
+bko-holt btrfs-snapshot list-boot /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
 rm -rf /run/bko-holt/keys
 # / with the source's atime options (rw,noatime), for host-only dracut's rootflags=
@@ -179,7 +168,50 @@ bko-holt grub-meta back /mnt/bko-target /boot/grub
 # the atimes this stage's reads changed, put back
 bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); { if [ ! -f /run/bko-holt/atimes.before.dev.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.dev.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/dev -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/dev: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && if [ ! -f /run/bko-holt/atimes.before.run.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.run.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/run -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/run: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run -o -path /mnt/bko-target/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root -o -path /mnt/bko-target/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z); } | bko-holt atimes-back'
 
+# ---- snapshots ----
+mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+# btrfs bc000000-0000-4000-8000-000000000007: its shared snapshots (noatime: reading them changes nothing)
+mount -t btrfs -o subvolid=5,noatime /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 /run/bko-holt/times.bc000000-0000-4000-8000-000000000007
+# the system can start: the lists say so, also after a restart; only the snapshots are still to be made
+bko-holt btrfs-snapshot list-booted /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+mkdir -p -m 700 /run/bko-holt
+# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
+cat > /run/bko-holt/archiver-profile.toml <<'EOF'
+
+EOF
+# the archiver's restore --exact, for the btrfs snapshots and aliases
+sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: a snapshot of @root (ID 262, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --late --new-id 262 --ro
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --late --new-id 262 --base @root
+# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root, cloning the files that @root has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --late --from latest:/.snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root --clone-at / --clone-from @root --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --late
+bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root 262 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/deployments/bc000000-0000-4000-8000-000000000011/root ro true
+# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: a snapshot of @home (ID 263, as on the source), under a temporary name until it is made exact
+# if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --late --new-id 263 --ro
+bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --late --new-id 263 --base @home
+# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: made exact from the backup's /.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home, cloning the files that @home has, then read back, unless the archiver compares them itself
+RUSTIC_STRICT_EXIT=true bko-holt btrfs-snapshot fill /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --late --from latest:/.snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home --clone-at /home --clone-from @home --read-back --run rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress
+# @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home: whole, so in its place
+bko-holt btrfs-snapshot place /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --late
+bko-holt btrfs-snapshot if-whole /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 @snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home 263 --late --run btrfs property set -ts /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007/@snapshots/anduinos-btrfs-snapshots-manager/personal/snapshots/bc000000-0000-4000-8000-000000000013/home ro true
+touch -r /run/bko-holt/times.bc000000-0000-4000-8000-000000000007 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
+
 # ---- close ----
+# every snapshot is made, so the list of them goes (not run while one is missing)
+sh -c 'dev=$1; top=$2; ro=$3; shift 4
+[ -e "$dev" ] || exit 0
+mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit
+s=0
+[ -z "$ro" ] || btrfs property set -ts "$top" ro false || s=1
+"$@" || s=1
+[ -z "$ro" ] || btrfs property set -ts "$top" ro true || s=1
+umount "$top" || exit
+exit $s' sh /dev/sdq4 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007 '' --run bko-holt btrfs-snapshot list-end /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000007
 # the restored tree (umount-tree when nothing is mounted at /mnt/bko-target itself: close run again, or after a stop before the mount stage)
 sh -c 'if mountpoint -q /mnt/bko-target; then umount --recursive /mnt/bko-target; else bko-holt umount-tree /mnt/bko-target; fi'
 # other mount namespaces' copies of the target's mounts

@@ -1187,6 +1187,7 @@ pub fn stage_label(name: &str) -> Option<&'static str> {
         "mount" => "Ready the filesystems",
         "restore" => "Copy your files back",
         "boot" => "Make it bootable",
+        "snapshots" => "Make the other snapshots",
         "close" => "Finish",
         _ => return None,
     })

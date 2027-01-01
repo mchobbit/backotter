@@ -1241,6 +1241,17 @@ pub fn resume_choices_unsure(when: &str) -> String {
     let rest = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
     format!("Go on: only for a restore of the same backup, the one of {when}.  Which backup it was isn't known here.  Nothing is erased, so files of another would stay on these disks.\n{rest}")
 }
+/// The choices where the system there is complete, and only its other
+/// snapshots are left to make.
+pub fn resume_choices_snapshots() -> String {
+    let rest = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
+    format!("Go on: nothing is erased, and the system on these disks stays as it is.  Only its other snapshots are made.\n{rest}")
+}
+/// CHOICES where only the opened disks tell how far the restore got.
+pub fn resume_choices_ask_again(choices: &str) -> String {
+    let (go_on, rest) = choices.split_once('\n').unwrap_or((choices, ""));
+    format!("{go_on}  A complete system there stays as it is: only its other snapshots are made.\n{rest}")
+}
 pub fn resume_only_again(why: &str) -> String {
     format!("It can't be gone on with: {why}.\nStart again erases everything on these disks first.  Review comes next and asks for the serials.")
 }
@@ -2092,6 +2103,8 @@ pub fn stop_text(name: &str, copying: bool, erase: Erase) -> String {
     }
     format!("{first}\n\nThe disks are then half written: {name} won't start from them.  The next screen can go on from where it stopped while this computer stays on; after a restart, the restore may have to start again from the beginning.\n\n{BACKUP_SAFE}")
 }
+/// The same while the other snapshots are made.
+pub const STOP_SNAPSHOTS: &str = "The system itself is complete: only its other snapshots are still being made.  Stop interrupts the one being made now.  The next screen can go on from there, and so can Go on after a restart from this stick.";
 pub const DRY_STOP_TITLE: &str = "Stop the dry run?";
 pub const DRY_STOP_TEXT: &str = "Nothing has been written, and nothing will be: stopping only ends the list of commands early.";
 pub const BTN_KEEP_GOING: &str = "Keep going";
@@ -2117,11 +2130,13 @@ pub fn done_title_missing(name: &str) -> String {
     format!("{name} is restored, but not all its snapshots")
 }
 /// Done where N btrfs snapshots aren't there, or aren't all they were; what each
-/// lacks is among the warnings.  WIPED: the passwords are.
-pub fn snapshots_missing(n: usize, wiped: bool) -> String {
+/// lacks is among the warnings.  WIPED: the passwords are.  LATER: they can be
+/// made after a restart too (bko-holt's stage `snapshots`).
+pub fn snapshots_missing(n: usize, wiped: bool, later: bool) -> String {
     let (were, them) = if n == 1 { ("A btrfs snapshot wasn't".to_string(), "it") } else { (format!("{n} btrfs snapshots weren't"), "them") };
     let ask = if wiped { ", and asks for the backup's password again" } else { "" };
-    format!("The system itself is complete.  {were} restored completely, but the backup still has {them}: Try again, before a restart, restores {them}{ask}.")
+    let (before, or) = if later { ("", format!("  Or restart first: Go on, from this stick, restores {them} later.")) } else { (", before a restart,", String::new()) };
+    format!("The system itself is complete.  {were} restored completely, but the backup still has {them}: Try again{before} restores {them}{ask}.{or}")
 }
 /// After the warnings, where one of them names what is left of a snapshot
 /// (bko-holt's own words, load/late.rs).
@@ -2198,6 +2213,8 @@ pub fn dry_done(n: usize, figures: Option<(&str, u64)>) -> String {
     };
     format!("Nothing was written: {n} command{} would have run, and none did.  Your disks are as they were.{fig}\n\nShow the commands lists them, in order.  They are in this computer's memory only, until you leave: nothing goes to the stick either.", if n == 1 { "" } else { "s" })
 }
+/// After `dry_done`, where more steps come after these.
+pub const DRY_ASK_AGAIN: &str = "These weren't all the steps: which ones come next, only the opened disks tell, and a dry run doesn't open them.";
 pub const BTN_RESTART: &str = "Restart";
 pub const BTN_POWER_OFF: &str = "Power off";
 pub const BTN_RESTART_ANYWAY: &str = "Restart anyway";
@@ -2307,6 +2324,8 @@ pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  Aft
 pub const POWER_OFF_NOT_ERASED: &str = "The disks stay as they are.  This attempt has not erased the disks yet.  After a restart, the restore has to start again from the beginning.";
 /// And where they may have been erased, or not, or written by something else.
 pub const POWER_OFF_UNSURE: &str = "The disks stay as they are.  After a restart, the restore may have to start again from the beginning.";
+/// And where the system is complete, without its other snapshots.
+pub const POWER_OFF_SNAPSHOTS: &str = "The system on these disks is complete: it starts, without its other snapshots.  After a restart from this stick, Go on makes them.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
 pub const MAY_RUN_TITLE: &str = "the restore may be running";
 /// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
@@ -2339,6 +2358,26 @@ pub fn no_next(why: &str) -> String {
 /// backup or make the containers again, with the secrets already wiped.
 pub fn wiped_no_next(stages: &str) -> String {
     format!("bko-holt's status says these stages would run again: {stages}.  The passwords and passphrases were wiped once the boot stage's key steps were done, so this restore can't go on from here.  The shell has the disks as they are; a report says what bko-holt found.")
+}
+/// What Failure says where the runs still to come can't be started.
+pub const NO_REST: &str = "The rest of the restore wasn't started: there is no plan for it, or a passphrase it needs wasn't typed.";
+/// The same where bko-holt's status, asked again once the disks were open,
+/// has no Go on: WHY.
+pub fn no_go_on(why: &str) -> String {
+    format!("The rest of the restore can't be started: {why}.")
+}
+/// Its reason where it gives none.
+pub const NO_GO_ON: &str = "bko-holt's status doesn't say how to go on";
+/// Try again where it has no Go on, and the system there may be complete.
+pub fn go_on_refused(why: &str) -> String {
+    format!("Go on can't run: {why}.  The shell has the disks as they are; a report says what bko-holt found.")
+}
+/// The rest of the restore reads the backup, after the wipe.
+pub const PASSWORD_AGAIN_TITLE: &str = "The backup's password is needed again";
+/// COMPLETE: only the other snapshots are left to make.
+pub fn password_again(complete: bool) -> String {
+    let first = if complete { "The system itself is complete.  Its other snapshots are still to be made, from the backup" } else { "The rest of the restore reads the backup" };
+    format!("{first}, and the password was wiped once the boot stage's key steps were done.\n\nType it again on the next screen, then choose the same backup and the same disks: bko-rescue finds the restore begun here, and offers to go on with it.")
 }
 // Try again's and Install without an entry's new plan, against the disks
 // confirmed on Review.
@@ -2393,8 +2432,14 @@ pub const LOCK_WHY: &str = "Only one restore runs at a time: two would write the
 pub const LOCK_TODO: &str = "Wait for it to end, or look in the shell: its pid is in /run/bko-holt/load.lock.";
 pub const STOPPED_TITLE: &str = "the restore was stopped";
 pub const STOPPED_WHAT: &str = "you stopped the restore.";
-pub fn stopped_why(copying: bool) -> String {
-    format!("the command that was running was let finish{}, and nothing ran after it.", if copying { " (the copy of your files was interrupted)" } else { "" })
+/// STAGE: where it was.
+pub fn stopped_why(stage: Option<&str>) -> String {
+    let copy = match stage {
+        Some("restore") => " (the copy of your files was interrupted)",
+        Some("snapshots") => " (the snapshot being made was interrupted)",
+        _ => "",
+    };
+    format!("the command that was running was let finish{copy}, and nothing ran after it.")
 }
 pub const STOPPED_TODO: &str = "Try again goes on from where it stopped, while this computer stays on.";
 /// The same, and `GENERAL_TODO`'s first sentence, before the erase that
@@ -2731,9 +2776,9 @@ pub const ALL: &[&str] = &[
     TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED, NO_RAM_FOR_SECRETS,
     SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, UNREAD, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_UNKNOWN, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_ERASE_ONLY_COPY, ONLY_COPY_TODO, ONLY_COPY_LVS_TODO, ONLY_COPY_LVS_APART_TODO, MD_PARTITIONS_TODO, MD_PARTITIONS_APART_TODO, ONLY_COPY_TITLE, LEFT_OUT_TODO, LEFT_OUT_TITLE, ONLY_COPY_SEED_TITLE, ONLY_COPY_PART_TITLE, BTN_ERASE_IT, FS_UNRECOGNISED_TODO, FS_UNRECOGNISED_TITLE, ZFS_STALE_POOL_TODO, ZFS_STALE_POOL_TITLE, UNREAD_TITLE, UNREAD_TODO, BOOT_AREA_TODO, BOOT_AREA_TOO_BIG_TODO, BTN_WITHOUT_BOOT_AREA, BOOT_AREA_TITLE, BTN_YES_GO_ON, BOOT_AREAS_AGAIN, BTN_TO_DO, TO_DO_TITLE, BTN_DONT, BTN_TO_DISKS, LEAVE_OUT_TITLE, BTN_LEAVE_OUT, BTN_TO_LEAVE_OUT, LEAVE_OUT_TODO, LEAVE_OUT_IMAGES_TODO, OR_LEAVE_OUT_TODO, LEFT_OUT_ROW, PLAIN_LEFT_OUT, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
     RAW_MISSING_TODO,
-    RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
+    RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, STOP_SNAPSHOTS, DRY_ASK_AGAIN, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, BTN_WARNINGS, WARNINGS_KEY, WARNINGS_TITLE, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
-    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
+    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, POWER_OFF_SNAPSHOTS, NO_REST, NO_GO_ON, PASSWORD_AGAIN_TITLE, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
     STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, WIPE_UNSURE, STOPPED_TODO, TODO_START_AGAIN, TODO_ERASE_AGAIN, TODO_CONFIRM_AGAIN, POWER_OFF_NOT_ERASED, POWER_OFF_UNSURE, GENERAL_TODO_REPORT, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE,
 ];
 
@@ -2773,9 +2818,14 @@ mod tests {
             holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
             done_title_missing("lovelace"),
-            snapshots_missing(1, false),
-            snapshots_missing(2, true),
+            snapshots_missing(1, false, false),
+            snapshots_missing(2, true, true),
             snapshots_no_go("x"),
+            password_again(true),
+            password_again(false),
+            no_go_on(NO_GO_ON),
+            go_on_refused("x"),
+            resume_choices_ask_again(&resume_choices_snapshots()),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
             drive_labelled("BKO BACKUP"),
             drive_by_uuid("ABCD-1234"),

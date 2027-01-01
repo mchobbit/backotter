@@ -39,7 +39,7 @@ X13, A100, G3 = "214532A60C34", "S7XMNF0Y787118", "TTSMA259LX00914"
 
 JOURNAL = re.compile(
     r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (x13|a100|g3|-) (\S+) (\S+) "
-    r"(START|OK|FAIL|PARKED|WAIT-USER|NEED-PASSPHRASE|CONTINUE|ALL-DONE) (.+)$")
+    r"(START|OK|FAIL|PARKED|WAIT-USER|NEED-PASSPHRASE|TYPED|CONTINUE|ALL-DONE) (.+)$")
 STEP = re.compile(r"^(-|[ABIR]\.[a-z0-9-]+|lane\.[a-z-]+|label|stage|inputs|row)$")
 
 # backshot1, faked: logs each call (JSON lines) and answers by rules.json:

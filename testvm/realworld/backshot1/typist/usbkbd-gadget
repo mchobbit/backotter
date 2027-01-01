@@ -1,0 +1,46 @@
+#!/bin/bash
+# Make this Pi a plain USB boot keyboard (works in UEFI and GRUB too).
+set -eu
+G=/sys/kernel/config/usb_gadget/usbkbd
+stop() {
+    [ -d $G ] || return 0
+    echo "" >$G/UDC 2>/dev/null || true
+    rm -f $G/configs/c.1/hid.usb0
+    rmdir $G/configs/c.1/strings/0x409 $G/configs/c.1 $G/functions/hid.usb0 \
+          $G/strings/0x409 $G
+}
+case "${1:-}" in
+stop) stop; exit ;;
+start) ;;
+*) echo "usage: usbkbd-gadget start|stop" >&2; exit 2 ;;
+esac
+modprobe libcomposite
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+stop
+mkdir $G
+echo 0x1d6b >$G/idVendor
+echo 0x0104 >$G/idProduct
+echo 0x0200 >$G/bcdUSB
+mkdir $G/strings/0x409
+echo x13keyboard >$G/strings/0x409/serialnumber
+echo "Raspberry Pi" >$G/strings/0x409/manufacturer
+echo "Pi USB Keyboard" >$G/strings/0x409/product
+mkdir $G/functions/hid.usb0
+F=$G/functions/hid.usb0
+echo 1 >$F/subclass      # boot interface
+echo 1 >$F/protocol      # keyboard
+echo 8 >$F/report_length
+echo 1 >$F/no_out_endpoint   # lights come by SET_REPORT, as on ordinary keyboards
+printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x05\x75\x01\x05\x08\x19\x01\x29\x05\x91\x02\x95\x01\x75\x03\x91\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' >$F/report_desc
+mkdir $G/configs/c.1
+mkdir $G/configs/c.1/strings/0x409
+echo Keyboard >$G/configs/c.1/strings/0x409/configuration
+echo 100 >$G/configs/c.1/MaxPower
+ln -s $F $G/configs/c.1/hid.usb0
+for _ in $(seq 20); do
+    U=$(ls /sys/class/udc | head -1)
+    [ -n "$U" ] && break
+    sleep 0.5
+done
+[ -n "$U" ] || { echo "no USB device controller: is dwc2 in peripheral mode?" >&2; exit 1; }
+echo "$U" >$G/UDC

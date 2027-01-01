@@ -801,9 +801,10 @@ found something missing; 2 usage.
 field. STEP is `HALF.step` (`A.cycle`, `B.phase1`, `I.bootstrap`, `R.xcheck`)
 or `lane.start|lane.claim|lane.end|label|stage|inputs`. STATUS is one of `START`, `OK`,
 `FAIL`, `PARKED` (DETAIL: the failed step and its log path), `WAIT-USER`,
-`NEED-PASSPHRASE`, `CONTINUE`, `ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N
-parked=N waiting=N`). The session's Monitor turns `NEED-PASSPHRASE`,
-`WAIT-USER`, `PARKED` and `ALL-DONE` into push notifications.
+`NEED-PASSPHRASE`, `TYPED` (DETAIL `by x13keyboard, try N`), `CONTINUE`,
+`ALL-DONE` (LANE and ROW `-`; DETAIL `passed=N parked=N waiting=N`). The
+session's Monitor turns `NEED-PASSPHRASE`, `WAIT-USER`, `PARKED` and
+`ALL-DONE` into push notifications.
 
 **The lane loop** (one process per lane; it holds the testbed's lock on fd 9,
 the file `~/backotter-work/backshot1-locks/SERIAL.lock`, for its whole life
@@ -864,6 +865,16 @@ The loop:
      its line comes after 360 s (`BS1ALL_KEXEC_GRACE`; the installers took
      about 6 min in QEMU). It says that the installer runs first and that
      the screen will ask: the driver can't see which of the two it is.
+   - On a lane whose conf has `TYPIST` (x13: a Raspberry Pi that is a USB
+     keyboard; README.md, "The Pi that types"), and whose passphrase file is
+     in `~/.ssh/backshot1`, `wait-host` and `restart` of a typed boot also get
+     that file's name, `BS1_TYPE_KEY`: `mybig512-disk-passphrase` for a
+     library row with import `copy`, else `LANE-disk-passphrase`. The driver
+     reads the step's log for backshot1's `TYPIST=` lines: `typed N` becomes
+     `TYPED`, and `gave-up WHY` becomes `NEED-PASSPHRASE` at once; the 90 s
+     don't count there. `wait-install` stays a person's: nothing shows when the
+     installer ends, and the keys might go into it. Such a row still counts as
+     one that needs a person, so the order is the same.
    - Before each `phase1` and `bootstrap`: `drive-info` FREE_MIB at least
      4096 (plus the inputs' size for a bootstrap), else WAIT-USER; the REST
      store's free space at least 200 GiB, else WAIT-USER: on Bigfoot

@@ -1001,11 +1001,18 @@ class RescueEntry(Case):
         (self.state(serial) / "rescue-ip").write_text(ip + "\n")
         (self.t / "restored-as").write_text("gone")
 
+    def reboot(self, conf):
+        """reboot, its log without the look for the Pi that types, which x13 alone has (test_bs1_typist.py)."""
+        r, log = self.go("reboot", conf=conf)
+        looks = [ln for ln in log if "/sys/bus/usb/devices/*/serial" in ln]
+        self.assertEqual(len(looks), conf == "x13", log)
+        return r, [ln for ln in log if ln not in looks]
+
     def test_reboot(self):
         for conf, serial, _ in self.LINUX:
             with self.subTest(conf=conf):
                 self.on_stick(serial)
-                r, log = self.go("reboot", conf=conf)
+                r, log = self.reboot(conf)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("warning", r.stderr)
                 self.assertEqual(log[-3:], ["backotter@192.0.2.54 entry", self.ENTRY, "backotter@192.0.2.54 sudo -n systemctl reboot"])
@@ -1016,7 +1023,7 @@ class RescueEntry(Case):
         for conf, serial, _ in self.LINUX:
             with self.subTest(conf=conf):
                 self.on_stick(serial)
-                r, log = self.go("reboot", conf=conf)
+                r, log = self.reboot(conf)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("STOPPED: no stick here", r.stdout)
                 self.assertIn(f"warning: to-stick's \"BKO rescue\" boot entry may still be in {conf}'s firmware (above): restarting anyway", r.stderr)

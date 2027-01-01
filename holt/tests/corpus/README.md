@@ -1,11 +1,11 @@
 # H1: the dump corpus and its golden plans
 
-One redacted `bko-holt dump` of each of the corpus's 119 guests, and the plan
+One redacted `bko-holt dump` of each of the corpus's 120 guests, and the plan
 `bko-holt load` makes of each (docs/design/test2.md, "Shared pieces to
 build", H1).  `holt/tests/golden_plans.rs` plans every dump again and fails
 when a plan changes or breaks an invariant, so a change to load shows here
 first, as a diff of plans, and HoltTest2 runs the guests whose plans
-changed.  Most of the 119 are HoltTest2's sources (testvm/test2/classes.json);
+changed.  Most of the 120 are HoltTest2's sources (testvm/test2/classes.json);
 some are not sources yet, and golden_plans.rs logs each source with no dump
 (`NO DUMP`).
 
@@ -929,6 +929,18 @@ dump is the first here whose boot entries start with `/boot` and whose /boot
 is mounted `ro`.  Its golden plan is kinoite44's but for what newer dumps say
 of a FAT's geometry and time zone, a btrfs's size and an ext4's orphan file
 size (`orphan_file_size=128`).
+dragonfly6-uefi (`make-dragonfly.sh --uefi`: DragonFly BSD 6.4.2; UEFI, GPT
+with a FAT32 ESP that no fstab line names and one DragonFly slice, whose
+disklabel64 holds a UFS /boot, swap and a HAMMER2 /; holt/README.md, "DragonFly
+on a GPT disk") was added on 2027-01-01 from its first HoltTest1 PASS,
+`dflygpt2` on czerny, dumped by a bko-holt 0.2.6 built from 787ad7494, the
+image the same as the run recorded (generation `-`).  Its golden plan writes
+the GPT and the ESP's own bytes back with `write-table`, then the slice's
+disklabel64 with `disklabel64 -R -B`; makes the UFS with `newfs -g 16384 -i
+65536` (the source's cylinder groups and inodes) and the HAMMER2 with the PFS
+ROOT; and restores the files.  The swap is the label's partition b, and needs
+nothing made.  The firmware starts the ESP's `EFI/BOOT/BOOTX64.EFI`, as on
+the source, which has no NVRAM entry: the plan makes none.
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -980,7 +992,10 @@ raw dumps are), for each dump:
    holt/tests/corpus/README.md\n`, ending in a newline, repeated): every `esp_image[].b64`,
    `boot_code.image_b64`, `boot_code.code_b64` and `boot_code.gap_b64`,
    and Ubuntu Core's `boot.snapcore.boot_areas.mbr_code_b64` (the pc
-   gadget's 440 bytes) and `bios_boot.image_b64` (since uc24's).
+   gadget's 440 bytes) and `bios_boot.image_b64` (since uc24's).  An ESP
+   image's checksum (`esp_image_format.crc32`, in dumps since 2026-12-18)
+   becomes the filled image's: write-table refuses an image that its checksum
+   doesn't fit.
    index.tsv's `filled` lists each as `PATH=BYTES/CRC32`, the length and
    CRC-32 of its redacted bytes; `blobs` and `blob_bytes` sum them (139
    blobs, 7.7 MB decoded, in 15 dumps).  EFI load options (`load_option_hex`) and
@@ -1374,6 +1389,23 @@ the Mac with the git e-mail, 0 findings; the same sha256 from both builds
 162 lines, check_plan ok, nothing scrubbed or filled.  `golden_plans` report:
 only kinoite45 differs (new), no invariant broken; plan.txt and plan.json
 blessed on chopin, no other guest's files changed.
+
+So did dragonfly6-uefi (2027-01-01), collected from czerny and built twice in
+a private directory on chopin (mode 0700, the holt build in its RAM disk, all
+deleted after the build): chopin with 158 of its 163 strings and the raw
+dump's identifiers, cinqcent with 155 of its 160, copland with 134 of its 139,
+cage with 132 of its 137, czerny with 134 of its 139, clementi with 138 of its
+143, the Mac with the git e-mail, 0 findings (its plans scanned too, on all
+seven); the same sha256 from both builds (src.json `0f3db352...`, index.tsv
+`3c260b3b...`), 11 identifiers, a plan of 87 lines, check_plan ok, one string
+scrubbed (the kernel's build signature), 8 blobs filled (the ESP's image,
+27,136 bytes).  It is the first dump here whose ESP image has a checksum
+(`esp_image_format`): the first build kept the source's, which the filler
+doesn't have, so `golden_plans` report said that the partition table couldn't
+be written; corpus_build gives the filled image its own since ("What was done
+to them", step 4).  `golden_plans` report after that: only dragonfly6-uefi
+differs (new), no invariant broken; plan.txt and plan.json blessed on chopin,
+no other guest's files changed.
 
 ## The golden plans
 

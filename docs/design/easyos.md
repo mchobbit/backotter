@@ -279,7 +279,10 @@ Deviations from the plan, each with its reason:
    not only on EasyOS's `releases`, `files`, `.session`, `containers`:
    easy.sfs ships fscryptctl and the ext4 has `encrypt`, so a policy can
    be anywhere (review, 2026-12-12).  Flags or entries that can't be read
-   are refused as well (unknown is not "no").  The walk stays on the
+   are refused as well (unknown is not "no").  A directory that is deleted
+   or moved while the walk runs (a live EasyOS writes its session there) is
+   passed over, so one moved to where the walk has been already isn't seen;
+   the partition itself going away is refused.  The walk stays on the
    partition's file system and follows no symlink.  A name that isn't
    UTF-8 is no reason to refuse; a message shows it with U+FFFD.
    The cmdline is split as the kernel splits it (double quotes removed per

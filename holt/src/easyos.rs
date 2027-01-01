@@ -701,14 +701,17 @@ fn dir_flags(dir: &Path) -> Result<Option<u32>, String> {
 /// has `encrypt`, so one may be on any directory.  The walk keeps to
 /// BASE's file system (another mounted there isn't this backup's source)
 /// and follows no symlink.  A name need not be UTF-8: it is made text only
-/// to be shown.
+/// to be shown.  A live `EasyOS` writes its session here: a directory that
+/// was deleted or moved after its parent was listed is passed over (one
+/// moved to where the walk has been already isn't seen).  BASE itself going
+/// away is told, whenever it happens.
 pub fn fscrypt_dirs(
     sys: &Sys,
     base: &str,
     flags_of: &dyn Fn(&Path) -> Result<Option<u32>, String>,
 ) -> (Vec<String>, Vec<String>) {
     // autorewritten
-    use std::os::unix::fs::MetadataExt;
+    use std::{io::ErrorKind::NotFound, os::unix::fs::MetadataExt};
     let (mut enc, mut unread) = (Vec::new(), Vec::new());
     let base = sys.p(base);
     let Ok(top) = std::fs::symlink_metadata(&base) else {
@@ -716,6 +719,7 @@ pub fn fscrypt_dirs(
     };
     // Depth first, in name order: the next one is the last.
     let mut todo = vec![PathBuf::new()];
+    let mut vanished = false;
     while let Some(rel) = todo.pop() {
         let dir = base.join(&rel);
         let shown = match rel.to_string_lossy() {
@@ -727,12 +731,22 @@ pub fn fscrypt_dirs(
             Ok(Some(flags)) if flags & ENCRYPT_FL != 0 => enc.push(shown.into_owned()),
             Ok(_) => {
                 let (mut names, failed) = subdirs(&dir, top.dev());
-                unread.extend(failed.map(|e| format!("{shown} ({e})")));
+                match failed {
+                    Some(e) if e.kind() == NotFound && !rel.as_os_str().is_empty() => {
+                        vanished = true;
+                    }
+                    Some(e) => unread.push(format!("{shown} ({e})")),
+                    None => {}
+                }
                 names.sort_unstable();
                 todo.extend(names.into_iter().rev().map(|n| rel.join(n)));
             }
             Err(e) => unread.push(format!("{shown} ({e})")),
         }
+    }
+    // They may have vanished with BASE itself.
+    if vanished && !std::fs::symlink_metadata(&base).is_ok_and(|m| m.dev() == top.dev()) {
+        unread.push("/ (it went away while it was read)".to_string());
     }
     (enc, unread)
 }
@@ -2171,7 +2185,8 @@ pub(crate) mod tests {
     }
 
     /// An fscrypt policy (`FS_ENCRYPT_FL`, 0x800) on any directory of the partition is named, not
-    /// what is under it; what can't be read said; no link followed.
+    /// what is under it; what can't be read said, but not one that was
+    /// deleted after its parent was listed; no link followed.
     #[test]
     #[cfg(target_os = "linux")]
     fn fscrypt_folders() {
@@ -2179,7 +2194,7 @@ pub(crate) mod tests {
         use crate::load::unflag::{Flags, Kernel};
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         let t = Tree::new("easyos-fscrypt");
-        for d in "b/enc/enc b/x/enc a/bad/enc a-b/enc gone z".split(' ') {
+        for d in "b/enc/enc b/x/enc a/bad/enc a-b/enc file gone/enc z".split(' ') {
             t.dir(&format!("/w/{d}"));
         }
         t.symlink("/w/link", "b").file("/w/enc", "a file");
@@ -2188,15 +2203,41 @@ pub(crate) mod tests {
             Some("enc") => Ok(Some(0x80800)),
             Some("bad") => Err("EACCES".to_string()),
             Some("z") => Ok(None),
-            Some("gone") => Ok(std::fs::remove_dir(p).ok().map(|()| 0)),
+            Some("gone") => Ok(std::fs::remove_dir_all(p).ok().map(|()| 0)),
+            Some("file") => {
+                std::fs::remove_dir(p).unwrap();
+                Ok(std::fs::write(p, "").ok().map(|()| 0))
+            }
             _ => Ok(Some(!0x800)),
         };
         let (enc, unread) = fscrypt_dirs(&sys, "/w/", &flags);
         assert_eq!(enc, ["a-b/enc", "b/enc", "b/x/enc"]);
-        assert!(unread.join(", ").starts_with("a/bad (EACCES), gone (No"));
+        assert_eq!(unread.len(), 2, "{unread:?}");
+        assert!(
+            unread
+                .join(", ")
+                .starts_with("a/bad (EACCES), file (Not a dir")
+        );
         let root = fscrypt_dirs(&sys, "/w", &|p| Ok((p == t.p("/w")).then_some(ENCRYPT_FL)));
         assert_eq!(root, (vec!["/".to_string()], vec![]));
         assert_eq!(fscrypt_dirs(&sys, "/none", &flags), (vec![], vec![]));
+        // The top is the partition itself: gone, nothing of it is known.
+        let (_, unread) = fscrypt_dirs(&sys, "/w/b/x", &|p| {
+            Ok(std::fs::remove_dir_all(p).ok().map(|()| 0))
+        });
+        assert!(
+            unread.len() == 1 && unread[0].starts_with("/ (No"),
+            "{unread:?}"
+        );
+        // Also when it goes while what is in it is looked at.
+        t.dir("/w/b/y/z");
+        let (_, unread) = fscrypt_dirs(&sys, "/w/b/y", &|p| {
+            if p.ends_with("z") {
+                std::fs::remove_dir_all(t.p("/w/b/y")).unwrap();
+            }
+            Ok(Some(0))
+        });
+        assert_eq!(unread, ["/ (it went away while it was read)"]);
         // Names that aren't UTF-8 are walked too, told apart, and shown as
         // near as text can.
         for d in [&b"l/caf\xe9/enc"[..], b"l/caf\xe8/sub", b"l/caf\xe9/bad"] {

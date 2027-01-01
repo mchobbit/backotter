@@ -80,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once};
@@ -988,6 +988,15 @@ impl Worker<'_> {
     }
 }
 
+/// Sets its flag when it goes, a panic too: what waits for the flag ends.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct Ctx<'a> {
     mode: Mode,
     samples: &'a [Sample],
@@ -1364,14 +1373,19 @@ fn sweep_slice(w: &mut Worker<'_>, ctx: &Ctx<'_>, si: usize) {
 }
 
 fn sweep(mode: Mode) -> Tally {
+    // Removed when the sweep fails, too: what is in it may fill the disk.
+    let scratch = crate::testutil::TempDir::new("d9");
+    sweep_in(mode, scratch.path().to_path_buf())
+}
+
+/// The sweep, its temp files in the directory SCRATCH.
+fn sweep_in(mode: Mode, scratch: PathBuf) -> Tally {
     install_hook();
     let samples = samples();
-    let scratch = std::env::temp_dir().join(format!("bko-d9-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).unwrap();
     let ctx = Ctx {
         mode,
         samples: &samples,
-        scratch: scratch.clone(),
+        scratch,
     };
     // The costliest first: the big devices.
     let mut order: Vec<usize> = (0..samples.len()).collect();
@@ -1393,6 +1407,8 @@ fn sweep(mode: Mode) -> Tally {
     let total = Mutex::new(Tally::default());
     let names: Vec<String> = samples.iter().map(|s| s.name.clone()).collect();
     std::thread::scope(|sc| {
+        // The scope waits for the watchdog, however this closure ends.
+        let _done = SetOnDrop(&done);
         // The watchdog: a call past HANG_ABORT is a hang; say what and stop.
         sc.spawn(|| {
             while !done.load(Ordering::Acquire) {
@@ -1429,27 +1445,41 @@ fn sweep(mode: Mode) -> Tally {
                             tally: Tally::default(),
                             sample: 0,
                         };
-                        loop {
-                            let n = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&si) = order.get(n) else { break };
-                            w.sample = si;
-                            if ctx.samples[si].kind == Kind::Dev {
-                                sweep_dev(&mut w, ctx, si);
-                            } else {
-                                sweep_slice(&mut w, ctx, si);
+                        let swept = catch_unwind(AssertUnwindSafe(|| {
+                            loop {
+                                let n = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(&si) = order.get(n) else { break };
+                                w.sample = si;
+                                if ctx.samples[si].kind == Kind::Dev {
+                                    sweep_dev(&mut w, ctx, si);
+                                } else {
+                                    sweep_slice(&mut w, ctx, si);
+                                }
                             }
+                        }));
+                        // A panic of the sweep's own (a temp file that can't
+                        // be written): the hook kept it, so it is said here.
+                        IN_D9.set(false);
+                        if swept.is_err() {
+                            let (file, line, msg) = LAST_PANIC
+                                .take()
+                                .unwrap_or_else(|| (String::new(), 0, "(not recorded)".into()));
+                            panic!(
+                                "D9: the sweep of sample {} failed at {file}:{line}: {msg}",
+                                ctx.samples[w.sample].name
+                            );
                         }
                         total.lock().unwrap().absorb(w.tally);
                     })
                     .unwrap()
             })
             .collect();
-        for h in workers {
-            h.join().unwrap();
+        // All of them first: the watchdog is there for those still running.
+        let ended: Vec<_> = workers.into_iter().map(|h| h.join()).collect();
+        for e in ended.into_iter().filter_map(Result::err) {
+            resume_unwind(e);
         }
-        done.store(true, Ordering::Release);
     });
-    let _ = std::fs::remove_dir_all(&scratch);
     let mut t = total.into_inner().unwrap();
     t.lines.sort();
     t.lines.push(format!(
@@ -1508,6 +1538,25 @@ fn parsers_survive_damaged_samples() {
         bad.is_empty() && new.is_empty() && gone.is_empty(),
         "D9 failures:\n{}\nnew debug overflows (H2-03's kind: add to KNOWN): {new:#?}\nKNOWN ones not seen: {gone:#?}",
         bad.join("\n")
+    );
+}
+
+/// A temp file that can't be written ends the sweep and says why: it doesn't
+/// hang, and the cause isn't lost.
+#[test]
+fn a_failed_write_ends_the_sweep() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let none = std::env::temp_dir().join(format!("bko-d9-none-{}", std::process::id()));
+        let r = catch_unwind(|| sweep_in(Mode { full: false }, none));
+        tx.send(r.map(drop)).unwrap();
+    });
+    let ended = rx.recv_timeout(Duration::from_secs(60));
+    let why = ended.expect("the sweep hangs").expect_err("it passed");
+    let why = why.downcast_ref::<String>().expect("no message");
+    assert!(
+        why.contains("d9.rs:") && why.contains("No such file or directory"),
+        "{why}"
     );
 }
 

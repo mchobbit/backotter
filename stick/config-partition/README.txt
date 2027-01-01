@@ -178,8 +178,11 @@ and says if they differ.
 
 Starting by itself: backotter/boot.env
 
-Both sticks' boot menus wait for a key; they never start anything on their
-own.  The FreeBSD stick has no setting to change that.  On the Linux stick,
+BackOtter's boot menu waits for a key on both sticks; it never starts anything
+on its own.  The FreeBSD stick has no setting to change that; where BackOtter's
+menu can't come there, FreeBSD's own plain menu does, and that one starts
+"Restore this PC" after 10 seconds.  (That writes nothing by itself.)  On the
+Linux stick,
 for a machine with no screen or keyboard, reached only over the network,
 boot.env names one menu entry to start after a few seconds.  Write it with
 bko-holt, not a text editor (it is a fixed 1024-byte block).

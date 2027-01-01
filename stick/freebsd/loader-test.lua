@@ -502,6 +502,14 @@ kinds_case("B does nothing, and no damaged arrow key starts anything", function(
 	assert(s.safe and s.starts[1] == "rescue")
 	s = run(env, { { 1, " o" }, { 2, "\027[\027OB" }, { 3, "\r" }, { 4, "r" } })
 	assert(s.safe and not s.verbose, "the ESC inside a sequence didn't begin a new one")
+	-- Enter after one that broke off ends it, and is an Enter.
+	for _, broken in ipairs({ "[", "\027[", "\027O", "\027[1;", "\027[[", "[2" }) do
+		for _, enter in ipairs({ "\r", "\n", "\r\n" }) do
+			s = run(env, { { 1, " " .. broken }, { 2, enter } })
+			assert(s.booted and #s.starts == 1 and s.starts[1] == "rescue",
+			    broken:gsub("\027", "ESC ") .. ": Enter after it seems dead")
+		end
+	end
 end)
 kinds_case("the backup's row: its letter, its digit, and Enter on it start a backup, not single user", function(env, kind)
 	for _, keys in ipairs({ { { 2, "u" } }, { { 1, " " }, { 2, "2" } }, { { 1, kind == "bios" and "\0" or DOWN }, { 2, "\r" } },

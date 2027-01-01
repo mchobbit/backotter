@@ -486,6 +486,8 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 # GRUB's part of the serial log: up to the kernel's first line (the EFI stub's, or Linux's
 # once console= is the serial port), without terminal escapes; its countdown's seconds.
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
+# FreeBSD's, which a release image's system writes on the serial line long before the console's menu.
+BSD_START = re.compile(rb"---<<BOOT>>---|Copyright \(c\) 1992-\d+ The FreeBSD Project|FreeBSD/SMP: ")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
 # The first screen of BackOtter's menu in FreeBSD's loader (stick/freebsd/loader/backotter.lua).
 LOADER_WAIT_S = 60   # Firmware and loader take some 10 s of it.
@@ -1171,7 +1173,7 @@ def loader_waits(con: "Console", sock: str) -> tuple[str, bool, str]:
     """loader-waits: BackOtter's menu in a FreeBSD release image starts nothing by itself (the test copy's does,
     after 3 s).  LOADER_WAIT_S s without a key, then Enter by QMP on SOCK."""
     try:
-        con.expect(KERNEL_START, MENU, LOGIN, FAILURE, timeout=LOADER_WAIT_S, nudge="")
+        con.expect(BSD_START, MENU, LOGIN, FAILURE, timeout=LOADER_WAIT_S, nudge="")
     except TimeoutError:
         qmp(sock, "send-key", {"keys": [{"type": "qcode", "data": "ret"}]})
         return "loader-waits", True, f"nothing started in {LOADER_WAIT_S} s without a key; then Enter"

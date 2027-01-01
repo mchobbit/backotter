@@ -432,30 +432,44 @@ end
 -- One key: "up", "down", "enter", "esc", "back", "next", "space", a letter or a digit; "" for others.
 -- An arrow key is ESC [ A or ESC O A; ESC with nothing after it is the Esc key.  A "[" alone is an arrow key whose
 -- ESC got lost.  Once one has begun, all of it belongs to it, however late it comes: its last byte must not count as
--- a letter, nor a number in it (ESC [ 2 ~ is Insert) as the digit of a row.  An ESC on the way begins a new one.
+-- a letter, nor a number in it (ESC [ 2 ~ is Insert) as the digit of a row.  An ESC on the way begins a new one, and
+-- an Enter (CR or LF, in no arrow key) ends it and counts as itself: after a "[" that somebody typed it must not seem dead.
 local function read_key()
 	local c = next_byte()
+	local function more()			-- the sequence's next byte; whether it goes on
+		c = next_byte()
+		if c == 13 or c == 10 then
+			ahead = c
+			return false
+		end
+		return true
+	end
 	if c == 27 or c == 91 then		-- ESC, "["
 		repeat
 			if c == 27 then
 				if not waiting(150) then
 					return "esc"
 				end
-				c = next_byte()
+				if not more() then
+					return ""
+				end
 			end
 			if c ~= 27 then
 				if c ~= 91 and c ~= 79 then	-- "[", "O"
 					return ""
 				end
-				c = next_byte()
+				if not more() then
+					return ""
+				end
 				if c == 91 then			-- ESC [ [ A: F1 on a Linux console
-					c = next_byte()
-					if c ~= 27 then
+					if not more() or c ~= 27 then
 						return ""
 					end
 				end
 				while c ~= 27 and (c < 64 or c > 126) do
-					c = next_byte()
+					if not more() then
+						return ""
+					end
 				end
 			end
 		until c ~= 27

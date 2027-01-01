@@ -106,8 +106,8 @@ From its sources and from boots in QEMU (2026-12-28).
 - **A damaged kernel is reported as "can't find 'kernel'"**: the loader tries several places, and each message replaces the one
   before. So the menu looks for the file itself.
 - **Keys on a serial line:** a damaged or slow arrow key must not count as letters or digits. So `[` alone counts as `ESC [`; once
-  `[` (or `ESC O`) has come, the menu waits for the sequence's end however late it is; and an `ESC` inside one begins a new
-  one. What no reading can save is a sequence that lost its beginning (`O B`, `ESC 1;5B`): hence the letter `u`. `CR LF` and `CR NUL` are one Enter. A byte 0 is an arrow key only where there is a BIOS screen.
+  `[` (or `ESC O`) has come, the menu waits for the sequence's end however late it is; an `ESC` inside one begins a new
+  one, and an Enter (CR or LF, in no arrow key) ends it and counts as Enter. What no reading can save is a sequence that lost its beginning (`O B`, `ESC 1;5B`): hence the letter `u`. `CR LF` and `CR NUL` are one Enter. A byte 0 is an arrow key only where there is a BIOS screen.
 - The loader has some 64 MB of memory for all this; one picture across a 3840x2160 screen would take 33. So big ones are cut into pieces.
 - QEMU's own fault, not the menu's: on a screen of 1366x768 everything is skewed, since QEMU draws 1360 columns.
 - Its Lua has whole numbers alone, and no `table`, `math` or `os`.
@@ -134,7 +134,8 @@ screen shows only the logo, for good, `?` and Enter bring nothing, and the seria
   show it there) and `boot-screen`: it types `loader-test.lua` into the booted image and runs it there with the image's own
   `flua`, `/boot/lua` and pictures. So Safe mode, Maintenance shell, Show more messages and Console are tested against
   FreeBSD's own `core.lua`.
-  On a release image it also checks `loader-waits`: nothing starts in 60 s without a key, and then Enter starts the system.
+  On a release image it also checks `loader-waits`: nothing starts in 60 s without a key, not even the first lines of
+  FreeBSD's kernel, and then Enter starts the system.
 - The pictures have no automatic boot test: boot-test's guests have a serial port, so OVMF gives them the text version.
   After a change, look at them: `-serial none`, UEFI, at several sizes.
 - `testvm/realworld/freebsd-menus-qemu.py`, cases `row:bios` and `row:uefi`: the row "Back up this PC" starts the backup on

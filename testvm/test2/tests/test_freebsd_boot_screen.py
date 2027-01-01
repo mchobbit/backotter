@@ -266,6 +266,10 @@ class BootTest(unittest.TestCase):
             return dict(re.findall(r'(?m)^(\w+)="(.*)"$', (STICK / "freebsd" / f"boot-tail.{which}").read_text()))
         self.assertEqual(tail("release"), {"autoboot_delay": "10", "bko_menu_delay": "NO"})
         self.assertEqual({k: v for k, v in tail("test").items() if "console" not in k}, {"autoboot_delay": "3", "bko_menu_delay": "3"})
+        # What the stick's own README says of the two menus.
+        readme = " ".join((STICK / "config-partition" / "README.txt").read_text().split())
+        self.assertIn("BackOtter's boot menu waits for a key on both sticks", readme)
+        self.assertIn(f"that one starts \"Restore this PC\" after {tail('release')['autoboot_delay']} seconds", readme)
         # What loader-test.lua runs the menu with.
         self.assertIn('pairs({ autoboot_delay = "10", bko_menu_delay = "NO",', LOADER_TEST.read_text())
 
@@ -277,6 +281,11 @@ class BootTest(unittest.TestCase):
             self.assertEqual((name, good), ("loader-waits", ok), detail)
             self.assertEqual(q.called, ok)   # Enter only where it waited.
             self.assertGreater(con.expect.call_args.kwargs["timeout"], 30)
+            # A system that started by itself is seen by its kernel's first lines: the console's menu comes too late.
+            for line in (b"---<<BOOT>>---\r\n", b"Copyright (c) 1992-2025 The FreeBSD Project.\r\n"):
+                self.assertTrue(any(p.search(line) for p in con.expect.call_args.args), line)
+            for line in (b"Loading /boot/loader.conf.local\r\n", b"[R] Restore this PC", b"FreeBSD/amd64 EFI loader, Revision 3.0"):
+                self.assertFalse(any(p.search(line) for p in con.expect.call_args.args), line)
 
     def test_the_made_up_loader_is_typed_into_the_guest(self):
         script = BT.check_script("freebsd", "usb")

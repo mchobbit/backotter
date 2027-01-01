@@ -4337,7 +4337,12 @@ files, logs rotated out, the modules load's `grub-install` leaves out, and a
 few programs' files, by name.  A Steam client that has updated itself since the
 backup (its `package/` has another manifest) may also lack the files that are
 named for their version or content (`STEAM_VERSIONED`), and any file of its own
-that was 0700 may be 0755 (`steam_rewritten`).  Anything else that is
+that was 0700 may be 0755 (`steam_rewritten`).  A user's journal
+(`user-UID.journal`) may be gone only when journald archived it: a new
+`user-UID@...` file beside it is the same journal by its creation time
+(`user.crtime_usec`), mode, owner and attributes (`journal_archived`).  The
+comparison names the two; with no such file the journal is lost, and `verify`
+fails.  Anything else that is
 gone, from `/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
 still take what those systems remove.
 

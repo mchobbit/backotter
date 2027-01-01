@@ -2539,3 +2539,48 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 **Correction to the fix (this one counts):** ok. Add three rows with four tab-separated columns, each `waiver` with a note; the check refuses a waiver without one. For format.rs's read_back, `layout` would match the cmd.rs row, and either passes.
 
+
+## Left over from the batches
+
+Each batch adds to these three lists. The details of a fix are in its commit message.
+
+### Needs a comparison run (fsmeta/judge) and the user's approval before `main`
+
+These fixes change what a restore writes, in the set-ups named.
+
+- 1: BIOS, several disks: the boot loader comes from the disks under / and /boot.
+- 2: md RAID 4, 5 and 6: made with a resync due, so parity is computed.
+- 4: a ZFS pool renamed at the restore keeps a received mountpoint.
+- 7: FreeBSD, GELI: a key file named only in loader.conf.local, loader.conf.d or rc.conf.d/geli is used.
+- 8: a new backup holds a pool's bootfs that has its own mount point.
+- 12: stick backup of openSUSE with systemd-boot behind shim: GRUB's tools don't run.
+- 13: Gentoo's bls layout with the kernels on an XBOOTLDR /boot: restored, was refused.
+- 15: a GRUB line that extends itself: the key file gets its LUKS keyslot back.
+- 16: btrfs quota limits are set at the end of the boot stage.
+- 18: GRUB_ENABLE_CRYPTODISK=yes: a keyslot that GRUB can open is kept.
+- 19: fstab lines with norecovery, rescue= and the like: load mounts without those words.
+- 21: XFS with an external log under 64 MiB: made, failed before.
+
+### Choices for the user (the code has the first one)
+
+- 2: the parity resync starts at once; or it waits until the restore ends.
+- 8: a dataset that something else has mounted stops a backup made with `source open`; bko-stick-backup has no --allow-uncovered.
+- 10: while an unreadable leftover pack is in the repository, damaged backups are kept and a prune is refused; or they are forgotten as before.
+- 16: a btrfs limit that the files already exceed is set, with a warning; or it is left out, as for ZFS.
+- 21: an XFS of one whole group and a last one under 16 MiB, with a small external log, comes back as one group, with a note; or it is refused before the wipe.
+
+### Faults seen beside the issues, not fixed
+
+Found by reading, not proved, unless it says otherwise.
+
+- fstab `journal_path=` and `journal_dev=` (ext4) still name the source's device; load doesn't handle an external ext4 journal.
+- efi.rs, `machine_is_uefi`: old boot code on a data disk counts as a sign of BIOS for a system opened from the stick.
+- grub.rs, `grub_bios_devices`: without debconf's answer GRUB goes on every mapped disk that had GRUB 2 code.
+- zfsbootmenu.rs, `root_is_be` takes "mounted anywhere" for "the running root".
+- GELI settings in files that the user named in `loader_conf_files` and the like are missed, and the dump doesn't warn.
+- openSUSE's shim with no NVRAM entry, or only the fallback path, in a stick backup: load could run `bootctl install` over the shim.
+- Gentoo's uki layout with the UKIs on an XBOOTLDR /boot is refused, with advice that doesn't help.
+- bko-mondo, signs.rs, `grub_opens` takes only `y`, as in issue 18 (done with a later bko-mondo batch).
+- nilfs2's `cp=N` and bcachefs's `nochanges` in fstab, as in issue 19.
+- puppy.rs `frugal_dirs` and boot.rs `esp_inventory` skip names that aren't UTF-8, without a message.
+- Two bko-rescue tests (`..._keeps_the_log_pending`) fail when TMPDIR is in /mnt/bko-ram (shown; the base has it too).

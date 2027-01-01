@@ -326,6 +326,26 @@ class Known(Case):
             self.reported(rel, row("0o100664"), row(extra="bb"), f"changed: {rel} (mode ")
         self.reported("boot/vmlinuz-6.18", row("0o100664"), row(extra="bb"), "changed: boot/vmlinuz-6.18 (mode ")
 
+    def test_loads_own_log(self):
+        # aerynos-2026.11-20261118-165316: the source was itself restored, by a
+        # bko-holt whose log was 0755 and 0644.
+        d, f, d0700, f0600 = "var/log/bko-holt", "var/log/bko-holt/load.log", "0o40700", "0o100600"
+        made, replaced = "load's log-copy made its log's directory 0700 (1): expected", "load's log-copy replaced an older bko-holt's log, 0600 (1): expected"
+        rc, out = self.compare({d: row(DIR), f: row()}, {d: row(d0700, mtime=LATER), f: row(f0600, mtime=LATER, extra="bb")})
+        self.assertEqual(rc, 0, out)
+        self.assertIn(made, out)
+        self.assertIn(replaced, out)
+        # Nothing copied, the other way round, another mode or owner, another label.
+        for a, b in ((row(DIR), row(d0700)), (row(d0700), row(DIR, mtime=LATER)), (row(DIR), row("0o40777", mtime=LATER)), (row(DIR), row(d0700, 5, mtime=LATER))):
+            self.reported(d, a, b, f"changed: {d} (")
+        for a, b in ((row(), row(f0600)), (row(f0600), row(extra="bb")), (row(), row("0o100666", extra="bb")), (row(), row(f0600, 5, extra="bb"))):
+            self.reported(f, a, b, f"changed: {f} (")
+        self.reported(f, row(**{LABEL: label("var_log_t")}), row(f0600, extra="bb", **{LABEL: label("unlabeled_t")}), f"xattrs: {f} (")
+        # No other log, nor another file beside it.
+        for rel in ("var/log/x.log", "var/log/bko-holt/x", "var/log/bko-holt/sub/load.log", "home/m/var/log/bko-holt/load.log"):
+            self.reported(rel, row(), row(f0600, extra="bb"), f"changed: {rel} (mode 0o100644 -> 0o100600)")
+        self.reported("var/log/x", row(DIR), row(d0700, mtime=LATER), "changed: var/log/x (mode ")
+
     def test_as_the_running_system_has_it(self):
         # deepin's var is persistent/var: accounts-daemon's file is there.
         head = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': 'x', 'etc': [], 'usr': [], 'opt': []})}\n"

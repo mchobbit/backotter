@@ -4316,8 +4316,9 @@ boot stage's, each by what exactly moved: `META_EXPECTED` (journald's journals
 made anew, gdm's greeter files to nobody's group, AccountsService's users'
 files to 0600, cupsd's two cache directories and, in an overlay,
 `printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
-systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
-grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
+systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600,
+grub-install's images 0644, and load's own log, 0700 and 0600, over the 0755
+and 0644 one of a bko-holt from before 2026-11-22), each with its writer (`plasmalogin`'s isn't known
 for sure), and the rules that were there (a label in `/boot` that load's
 `setfiles` made the policy's, `/tmp`'s at a first boot, `btrfs.compression`,
 the overlays' origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with

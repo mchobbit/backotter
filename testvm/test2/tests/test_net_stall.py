@@ -58,6 +58,8 @@ class NetStall(unittest.TestCase):
         self.assertIn("TLS handshake timeout", rows_guest.net_stall(self.out))
         self.log("in-guest: a download failed: rpm-ostree again in 30 s (1 of 10)\n")
         self.assertIn("rpm-ostree again", rows_guest.net_stall(self.out))
+        self.log("in-guest: the binhost's index wasn't fetched: again in 60 s (1 of 9): !!! [gentoo] Error fetching\n")
+        self.assertIn("index wasn't fetched", rows_guest.net_stall(self.out))
 
     def test_a_known_network_flake(self):
         self.log("E: Failed to fetch https://ppa.example/Components-amd64.yml  403  Forbidden\n")

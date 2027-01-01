@@ -13,6 +13,7 @@
 
 pub mod bsdlabel;
 pub mod dfly;
+mod dflynewfs;
 pub(crate) mod flags;
 pub mod freebsd;
 pub mod geli;

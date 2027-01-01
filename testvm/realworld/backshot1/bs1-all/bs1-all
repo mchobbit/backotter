@@ -71,7 +71,14 @@ REALWORLD = BS1_DIR.parent
 
 LANES = ("x13", "a100", "g3")
 HALVES_OK = {"library": (["A", "B"], ["A"]), "bootstrap": (["I", "R"], ["I", "R", "B"])}
-UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label")
+UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label", "mybig512-xfs")
+# What drive-label makes of the lane's drive for a row; "own" for every other unlock.
+# mybig512-label takes the drive as it is, ext4, or the stick's key partition where there is one (then
+# mybig512-xfs, as a stick has one LABEL=mybig512); mybig512-xfs is a row that needs the key partition.  With
+# none on the stick, it runs as mybig512-label where the lane has a Pi: that types what the old run asks for.
+LABELS = {"mybig512-label": "mybig512", "mybig512-xfs": "mybig512-xfs"}
+# A row's drive_key: a file of ~/.ssh/backshot1, lent to the drive for the row.
+DRIVE_KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]*-(disk-passphrase|recovery-key)\Z")
 XIDS = {"luks-uuid", "zpool", "zfs-keystore", "selinux", "plan-fresh", "plan-rlm", "check-boot",
         "deployments", "pve", "zbm-bes", "snapper", "subvols", "default-subvol",
         "boot-entries-initrd", "ukis", "nixos-gen", "efibootmgr", "recovery", "ro-root",
@@ -90,7 +97,7 @@ MUTATING = {"bootstrap", "phase1", "to-stick", "phase2", "reboot", "restart", "a
 # a wait for an installer may run again, but not on another controller's testbed.
 CLAIMED = MUTATING | {"tools", "format-lane", "release-drive", "verify", "check-boot", "reboot-other",
                       "wait-install", "hold", "drive-guard", "phase1-offline", "verify-disk", "boot-check",
-                      "cycle-offline"}
+                      "cycle-offline", "key-part"}
 # The steps after whose failure (or whose interruption) a backup, a restore or
 # an installer may still run on the testbed, with nobody waiting for it.
 MAY_RUN_ON = {"bootstrap", "wait-install", "phase1", "phase2", "cycle"}
@@ -392,8 +399,13 @@ def validate(doc):
             typ(r, k, t, where)
         for k, t in (("extra_checks", list), ("known_diffs", dict), ("adopt_before_b", bool),
                      ("prompts", int), ("first_boot_typed", bool), ("table_row", int),
-                     ("waiting", str), ("notes", str)):
+                     ("waiting", str), ("notes", str), ("drive_key", str)):
             typ(r, k, t, where, need=False)
+        if "drive_key" in r:
+            if not DRIVE_KEY_RE.match(str(r["drive_key"])):
+                errs.append(f"{where}: drive_key {r['drive_key']!r} isn't NAME-disk-passphrase or NAME-recovery-key")
+            if r.get("unlock") in LABELS:
+                errs.append(f"{where}: drive_key with unlock {r['unlock']} (that has mybig512's key)")
         waiting = bool(r.get("waiting"))
         if r.get("lane") not in lanes:
             errs.append(f"{where}: lane {r.get('lane')!r} isn't one of the lanes")
@@ -498,14 +510,29 @@ def validate_bootstrap(b, where, waiting):
 
 
 def needs_person(r):
-    """Someone types at the testbed during the row: the row says attended, its unlock is attended (every
-    restored boot, B's after adopt_before_b aside), or its install's first boot is typed."""
+    """A passphrase is typed at the testbed during the row: the row says attended, its unlock is attended
+    (every restored boot, B's after adopt_before_b aside), or its install's first boot is typed.  The
+    lane's Pi types it where there is one (pi_types), else a person."""
     return bool(r.get("attended") or r.get("unlock") == "attended" or r.get("first_boot_typed"))
 
 
+def conf_typist(conf):
+    """The name of the Pi that types at CONF's testbed (its TYPIST), or None."""
+    try:
+        m = re.search(r"^TYPIST=[^@\s]+@([^.\s]+)", (conf_dir() / f"{conf}.conf").read_text(), re.M)
+    except OSError:
+        return None
+    return m.group(1) if m else None
+
+
+def pi_types(r, typist):
+    """The Pi can type at each typed boot of the row: not at an installer's (wait_install)."""
+    return bool(typist) and not ((r.get("bootstrap") or {}).get("kexec_result") and r.get("first_boot_typed"))
+
+
 def plan_lanes(doc, lanes, only):
-    """{lane: [row ids in order]}, [(id, lane, why skipped)].  In each lane the rows that need a person
-    come first, so the typing is over early (docs/design/bs1-all.md, "Order"); otherwise rows.json's order.
+    """{lane: [row ids in order]}, [(id, lane, why skipped)].  In each lane the rows with a typed boot
+    come first, whoever types (the Pi may fail, and then a person must), so the typing is over early (docs/design/bs1-all.md, "Order"); otherwise rows.json's order.
     Only start and dry-run plan: a run's queue is its state.json's, so resume keeps it, and requeue puts
     a row first."""
     ids = {r["id"] for r in doc["rows"]}
@@ -747,11 +774,12 @@ class Lane:
             raise Stopped(f"stop asked, before {jstep}")
 
     def do(self, step, args=(), label=None, conf=None, env=None, typed=None, internal=None,
-           grace=None):
+           grace=None, late=None):
         """Run `backshot1 --on CONF STEP ARGS` (or a driver check: internal).
 
         typed: the NEED-PASSPHRASE line of a typed boot, due when the step still runs after grace
-        seconds (BS1ALL_TYPED_GRACE's by default), or with env's BS1_TYPE_KEY once the Pi gave up."""
+        seconds (BS1ALL_TYPED_GRACE's by default), or with env's BS1_TYPE_KEY once the Pi gave up.
+        late: that line for a boot where no prompt is expected, should the Pi have typed there in vain."""
         seq = self.seq
         self.seq += 1
         js = self.jstep(step, label)
@@ -761,7 +789,7 @@ class Lane:
         conf = conf or self.conf
         cmd = [self.bs1, "--on", conf, step, *args]
         if self.dry:
-            return self.dry_do(step, args, js, conf, typed, internal, env, grace)
+            return self.dry_do(step, args, js, conf, typed, internal, env, grace, late)
         self.boundary(seq, js)
         if step in CLAIMED and list(args) != ["status"]:
             self.claim_still(js, step, args)
@@ -775,7 +803,7 @@ class Lane:
             text = log.read_text(errors="replace")
             _, xc, failed_at, last = parse_out(text)
         else:
-            rc = self.exec(cmd, log, env or {}, typed, js, grace)
+            rc = self.exec(cmd, log, env or {}, typed, js, grace, late)
             text = log.read_text(errors="replace")
             kv, xc, failed_at, last = parse_out(text)
         res = {"rc": rc, "kv": kv, "xc": xc, "failed_at": failed_at, "log": str(log), "step": js,
@@ -799,7 +827,7 @@ class Lane:
             self.journal(js, "FAIL", f"exit {rc}; log {log}; {last[-300:]}")
         return res
 
-    def exec(self, cmd, log, env_extra, typed, js, grace=None):
+    def exec(self, cmd, log, env_extra, typed, js, grace=None, late=None):
         env = os.environ.copy()
         env["BS1_STATE"] = str(self.dir / "bs1-state")
         env["BS1_RESTORE_LIMIT"] = RESTORE_LIMIT
@@ -813,8 +841,8 @@ class Lane:
             except OSError as e:
                 f.write(f"bs1-all: can't run {cmd[0]}: {e}\n".encode())
                 return 127
-            if typed and "BS1_TYPE_KEY" in env_extra:
-                self.watch_typist(p, log, typed, js)
+            if late or typed and "BS1_TYPE_KEY" in env_extra:
+                self.watch_typist(p, log, typed or late, js, late=bool(late))
             elif typed:
                 try:
                     p.wait(timeout=env_num("BS1ALL_TYPED_GRACE", 90) if grace is None else grace)
@@ -822,9 +850,10 @@ class Lane:
                     self.journal(js, "NEED-PASSPHRASE", typed)
             return p.wait()
 
-    def watch_typist(self, p, log, typed, js):
+    def watch_typist(self, p, log, typed, js, late=False):
         """A typed boot's step until it ends: what backshot1 says of the Pi that types
-        (TYPIST=...) to the journal as it comes, a person asked for only when the Pi won't."""
+        (TYPIST=...) to the journal as it comes, a person asked for only when the Pi won't.
+        late: no prompt was expected, which the journal says too, here and at the row's end."""
         pos, ended = 0, False
         while not ended:
             try:
@@ -840,20 +869,26 @@ class Lane:
             for line in new.decode(errors="replace").splitlines():
                 word, _, why = line.partition(" ")
                 if word == "TYPIST=typed":
-                    self.journal(js, "TYPED", f"by {self.typist()}, try {why}")
+                    self.journal(js, "TYPED", f"by {self.typist()}, try {why}"
+                                 + (", at a boot that should have needed no one" if late else ""))
+                    if late:
+                        self.update(lambda s: s["current"].setdefault("pi_typed", []).append(js)
+                                    if s.get("current") and js not in s["current"].get("pi_typed", []) else None)
                 elif word == "TYPIST=gave-up" and not ended:
                     self.journal(js, "NEED-PASSPHRASE", f"{typed} ({self.typist()} won't type: {why})")
 
-    def dry_do(self, step, args, js, conf, typed, internal, env=None, grace=None):
+    def dry_do(self, step, args, js, conf, typed, internal, env=None, grace=None, late=None):
         if internal is not None:
             self.say(f"    {js}: (driver) {internal.__doc__ or step}")
         else:
             line = dry_join(["backshot1", "--on", conf, step, *args])
+            line = "".join(f"{k}={v} " for k, v in (env or {}).items()) + line
             if typed:
-                line = "".join(f"{k}={v} " for k, v in (env or {}).items()) + \
-                    f"{line}   # typed boot: " + (
+                line = f"{line}   # typed boot: " + (
                         f"{self.typist()} types it, NEED-PASSPHRASE if it can't" if "BS1_TYPE_KEY" in (env or {})
                         else f"NEED-PASSPHRASE after {90 if grace is None else grace:g} s")
+            elif late:
+                line += f"   # {self.typist()} types if it asks"
             self.say(f"    {js}: {line}")
         kv = {"where": {"WHERE": "host"}, "drive-info": {"KEY": "present", "FREE_MIB": "999999"},
               "entries": {"ENTRIES": "0"}, "phase1": {"RUN": "<RUN of phase1>"},
@@ -1265,15 +1300,27 @@ class Lane:
             return
         finally:
             self.half = None
+        pi = [] if self.dry else (self.st().get("current") or {}).get("pi_typed", [])
         self.update(lambda s: s.__setitem__("current", None))
-        self.journal("row", "OK", "passed " + ",".join(row["halves"][row["halves"].index(ctx["start_half"]):]))
+        self.journal("row", "OK", "passed " + ",".join(row["halves"][row["halves"].index(ctx["start_half"]):])
+                     + (f"; {self.typist()} typed at {', '.join(pi)}, which should have needed no one" if pi else ""))
         self.row = None
 
     def row_body(self, row, ctx):
-        want = "mybig512" if row["unlock"] == "mybig512-label" else "own"
-        r = self.do("drive-label", [want], label="label", conf=self.own_conf)
+        want = LABELS.get(row["unlock"], "own")
+        if want != "own":
+            r = self.do("drive-label", ["status"], label="label", conf=self.own_conf)
+            part = r["kv"].get("KEYPART")
+            if r["rc"] == 0 and part:
+                want = "mybig512-xfs"
+            elif r["rc"] == 0 and want == "mybig512-xfs" and self.typist() and not self.dry:
+                want = "mybig512"
+                self.journal("label", "OK", f"no key partition on the stick (backshot1 key-part make): the drive "
+                                            f"is relabelled, and {self.typist()} types if the old run asks")
+        args = [want] + ([row["drive_key"]] if row.get("drive_key") else [])
+        r = self.do("drive-label", args, label="label", conf=self.own_conf)
         if r["rc"] != 0:
-            raise Park("label", r["log"], f"drive-label {want}: exit {r['rc']}: {r['last']}")
+            raise Park("label", r["log"], f"drive-label {' '.join(args)}: exit {r['rc']}: {r['last']}")
         self.update(lambda s: s.__setitem__("label_mode", want))
         self.conf = self.m512_conf if want == "mybig512" else self.own_conf
         try:
@@ -1311,12 +1358,8 @@ class Lane:
 
     # -- the halves
     def typist(self):
-        """The name of the Pi that types at this testbed (its conf's TYPIST), or None."""
-        try:
-            m = re.search(r"^TYPIST=[^@\s]+@([^.\s]+)", (conf_dir() / f"{self.own_conf}.conf").read_text(), re.M)
-        except OSError:
-            return None
-        return m.group(1) if m else None
+        """The name of the Pi that types at this testbed, or None."""
+        return conf_typist(self.own_conf)
 
     def typed_env(self):
         """A typed boot's environment: the long wait, and with a typist the word that has it
@@ -1326,11 +1369,22 @@ class Lane:
             env["BS1_TYPE_KEY"] = "drive"
         return env
 
+    def untyped(self, row):
+        """do()'s words for a boot that should open by itself: on an encrypted system the Pi, if there
+        is one, types should it ask all the same (backshot1's BS1_TYPE_LATE); on any other it never does."""
+        if not self.typist():
+            return {}
+        if row["unlock"] == "none":
+            return {"env": {"BS1_TYPE_KEY": "no"}}
+        return {"env": {"BS1_TYPE_KEY": "drive", "BS1_TYPE_LATE": "yes"}, "late": self.typed_note(row)}
+
     def typed_note(self, row):
-        # Of an old mybig512 run too: a restore gives each volume the drive's key, and only
-        # a mybig512-label row (row_body), which nobody types at, has mybig512's there.
+        # Of an old mybig512 run too: a restore gives each volume the drive's key.  That is mybig512's
+        # while a row of LABELS runs (row_body), and a row's drive_key while that one does.
+        f = "mybig512-disk-passphrase" if row["unlock"] in LABELS else row.get("drive_key")
+        what = f"~/.ssh/backshot1/{f}" if f else f"{self.name}'s own keys/disk-passphrase"
         n = row.get("prompts") or 1
-        return f"type {self.name}'s own keys/disk-passphrase at {self.name}: {n} prompt{'s' if n != 1 else ''}"
+        return f"type {what} at {self.name}: {n} prompt{'s' if n != 1 else ''}"
 
     def typed(self, row, half):
         return row["unlock"] == "attended" and not (half == "B" and row.get("adopt_before_b"))
@@ -1338,7 +1392,7 @@ class Lane:
     def wait_host(self, row, typed):
         if typed:
             return self.must("wait-host", env=self.typed_env(), typed=self.typed_note(row))
-        return self.must("wait-host")
+        return self.must("wait-host", **self.untyped(row))
 
     def kexec_row(self, rid):
         return any(r["id"] == rid and (r.get("bootstrap") or {}).get("kexec_result") for r in self.rows()["rows"])
@@ -1361,7 +1415,7 @@ class Lane:
     def restart(self, row, typed):
         if typed:
             return self.must("restart", env=self.typed_env(), typed=self.typed_note(row))
-        return self.must("restart")
+        return self.must("restart", **self.untyped(row))
 
     def unlock_is(self, want):
         r = self.do("unlock")
@@ -1414,6 +1468,13 @@ class Lane:
             # what to change, by the controller's record of RUN; with no unlock.txt there, cycle's
             # own check stands.
             first = attended_baseline(self.serial, run)
+            if first is not None and self.typist() and row["unlock"] != "none":
+                # By its steps, which don't refuse it: the Pi types if its boot asks.  So B's backup of a
+                # system whose own A the Pi had to type at.
+                if not self.dry:
+                    self.journal(f"{self.half}.cycle", "OK", f"by its steps, {self.typist()} typing if it asks: "
+                                 f"{run}'s baseline/unlock.txt says \"{first[:160]}\"")
+                return self.roundtrip(row, run, steps=True, to_stick=to_stick, load_wipes=load_wipes)
             if first is not None:
                 why = (f"{run}'s baseline/unlock.txt says \"{first[:160]}\", which backshot1 cycle refuses: "
                        f"set the row's mode to steps in rows.json (its unlock to attended too if someone types "
@@ -1421,7 +1482,7 @@ class Lane:
                 if not self.dry:
                     raise Park(f"{self.half}.cycle", "-", why)
                 self.say(f"    {self.half}.cycle: PARKED: {why}")
-            r = self.do("cycle", [run, "1", "--erase-serial", self.serial, "--hold", *lw])
+            r = self.do("cycle", [run, "1", "--erase-serial", self.serial, "--hold", *lw], **self.untyped(row))
             if r["rc"] != 0:
                 if r.get("failed_at") == "verify" and self.known(row, self.half):
                     self.verify_wait(row, run, r)
@@ -1680,7 +1741,7 @@ class Lane:
         self.stage("host", label="I.stage")
         self.must("adopt")
         self.restart(row, typed=row["unlock"] == "attended")
-        self.unlock_is({"mybig512-label": "drive"}.get(row["unlock"], row["unlock"]))
+        self.unlock_is("drive" if row["unlock"] in LABELS else row["unlock"])
         return None
 
 
@@ -1822,8 +1883,10 @@ def controller_check(doc, lanes, queues, awake=True):
     if repo:
         want.append(("rest-password", "the REST login's password, printf '%s', no newline (README, \"Network repository\")"))
     old_run = lambda r: r["kind"] == "library" and r.get("import") == "copy"   # noqa: E731
-    if any(r.get("unlock") == "mybig512-label" or r.get("attended") and old_run(r) for r in rows):
+    if any(r.get("unlock") in LABELS or r.get("attended") and old_run(r) for r in rows):
         want.append(("mybig512-disk-passphrase", "bs1-import-library copies it from mybig512's keys/"))
+    for f in sorted({r["drive_key"] for r in rows if r.get("drive_key")}):
+        want.append((f, "a row's drive_key: the passphrase its backup's kept LUKS2 header has"))
     for f, how in want:
         p = k / f
         try:
@@ -2204,9 +2267,13 @@ def cmd_dry_run(a):
     for l in lanes:
         cfg = doc["lanes"][l]
         est = sum(byid[i]["est_min"] for i in queues[l])
-        typed = sum(1 for i in queues[l] if needs_person(byid[i]))
-        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min"
-              f"; the first {typed} need a person", file=out)
+        typed = [byid[i] for i in queues[l] if needs_person(byid[i])]
+        pi = conf_typist(cfg["conf"])
+        here = [r["id"] for r in typed if not pi_types(r, pi)]
+        who = f"{pi} types, a person if it can't" if pi else "a person types"
+        print(f"== lane {l} ({cfg['conf']}.conf, disk {cfg['serial']}): {len(queues[l])} rows, est. {est} min; "
+              + (f"the first {len(typed)} have a typed boot, where {who}" if typed else "none has a typed boot")
+              + (f"; a person types for {', '.join(here)}" if pi and here else ""), file=out)
         lane = Lane(l, cfg, dry=True, rows=doc, out=out)
         lane.dry_state["queue"] = list(queues[l])
         lane.lane_start(resume_row=False)
@@ -2231,7 +2298,8 @@ def cmd_dry_run(a):
 # ---------------------------------------------------------------- CLI
 
 def main(argv):
-    os.environ.pop("BS1_TYPE_KEY", None)        # only for a typed boot (typed_env), never the shell's
+    for k in ("BS1_TYPE_KEY", "BS1_TYPE_LATE"):     # the lane's (typed_env, untyped), never the shell's
+        os.environ.pop(k, None)
     if argv[:1] == ["_supervise"]:
         supervise(argv[1], "--resume" in argv[2:])
         return 0

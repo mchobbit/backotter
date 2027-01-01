@@ -26,7 +26,8 @@
 //!      `boot_code.code_b64`, `boot_code.gap_b64`, and Ubuntu Core's
 //!      `boot_areas.mbr_code_b64` and `bios_boot.image_b64`) is replaced by a fixed
 //!      filler of the same length, its redacted bytes' length and CRC-32 kept
-//!      in index.tsv;
+//!      in index.tsv; an ESP image's own checksum (`esp_image_format.crc32`,
+//!      which write-table checks) becomes the filled image's;
 //!   5. the result is planned against the redacted, unfilled dump (the same
 //!      plan, or index.tsv says how it differs), and `check_plan` runs on it
 //!      too.
@@ -353,7 +354,7 @@ fn fill(
     bad: &mut Vec<String>,
 ) -> Value {
     match v {
-        Value::Obj(kv) => Value::Obj(
+        Value::Obj(kv) => with_esp_crc(Value::Obj(
             kv.iter()
                 .map(|(k, x)| {
                     let p = format!("{path}.{k}");
@@ -377,7 +378,7 @@ fn fill(
                     (k.clone(), fill(x, &p, k, out, bad))
                 })
                 .collect(),
-        ),
+        )),
         Value::Arr(a) => Value::Arr(
             a.iter()
                 .enumerate()
@@ -386,6 +387,27 @@ fn fill(
         ),
         other => other.clone(),
     }
+}
+
+/// V; a partition whose `esp_image` was filled, with the filled image's
+/// checksum in `esp_image_format` (dumps since 2026-12-18 have one):
+/// write-table refuses an image that isn't its checksum's, so the corpus
+/// dump's partition table couldn't be planned.
+fn with_esp_crc(mut v: Value) -> Value {
+    let mut crc = 0;
+    for c in v.get_arr("esp_image").into_iter().flatten() {
+        let b = c.get_str("b64").and_then(bko_holt::bytes::unbase64);
+        let (Some(off), Some(b)) = (c.get_u64("offset"), b) else {
+            return v;
+        };
+        crc = bko_holt::other::esp_crc_update(crc, off, &b);
+    }
+    if v.get("esp_image").is_some() {
+        if let Some(old) = v.at_mut(&["esp_image_format", "crc32"]) {
+            *old = crc.into();
+        }
+    }
+    v
 }
 
 type Provenance = BTreeMap<String, BTreeMap<String, String>>;
@@ -1060,6 +1082,25 @@ fn boot_code_is_filled_to_its_length() {
         ])
         .and_then(Value::as_u64),
         Some(0)
+    );
+    // An ESP image's checksum is the filled image's, as write-table takes it;
+    // what else its format says stays.
+    let esp = json::parse(&format!(
+        r#"{{"partitions": [{{"esp_image": [{{"offset": 512, "b64": "{img}"}}, {{"offset": 4096, "b64": "{code}"}}],
+            "esp_image_format": {{"version": 2, "kind": "fat", "stored_bytes": 1507, "crc32": 1}}}}]}}"#
+    ))
+    .unwrap();
+    let (mut f, mut bad) = (Vec::new(), Vec::new());
+    let o = fill(&esp, "", "", &mut f, &mut bad);
+    assert!(bad.is_empty(), "{bad:?}");
+    let crc = bko_holt::other::esp_crc_update(0, 512, &filler(1500));
+    let crc = bko_holt::other::esp_crc_update(crc, 4096, &filler(7));
+    let format = ["partitions", "0", "esp_image_format"];
+    assert_eq!(
+        o.at(&format).map(Value::compact),
+        Some(format!(
+            r#"{{"version":2,"kind":"fat","stored_bytes":1507,"crc32":{crc}}}"#
+        ))
     );
     // Ubuntu Core's boot areas: the MBR code and BIOS Boot's image, not
     // their SHA-256.

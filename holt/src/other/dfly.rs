@@ -3058,6 +3058,30 @@ display block size: 1024
         cmds.map(|c| c.shell() + "\n").collect()
     }
 
+    /// A /boot made with newfs -i 65536 (dragonfly6-uefi's), which dumpfs -m
+    /// doesn't print: the plan gives newfs that, also from a dump that hasn't
+    /// the groups' size.  (The corpus's own /boot is by newfs's defaults.)
+    #[test]
+    fn a_ufs_gets_its_sources_inodes() {
+        let dump = crate::json::parse(include_str!("../../tests/corpus/dragonfly6/src.json"));
+        let mut v = dump.unwrap();
+        let newfs = |v: &Value| {
+            let text = text(&plan(v, &[]));
+            let line = text.lines().find(|l| l.starts_with("newfs -a 7 "));
+            line.unwrap_or_else(|| panic!("{text}")).to_string()
+        };
+        let same = "newfs -a 7 -b 16384 -e 4096 -f 2048 -g 16384 -h 64 -m 8 -o time";
+        assert_eq!(newfs(&v), format!("{same} /dev/sdqs1a"));
+        let part = ["storage", "disks", "0", "label_partitions", "0", "content"];
+        for fragments in [Value::Null, Value::from(107_520)] {
+            let content = v.at_mut(&part).unwrap();
+            content.put("cylinder_groups", 5);
+            content.put("inodes_per_group", 3328);
+            content.put("fragments_per_group", fragments);
+            assert_eq!(newfs(&v), format!("{same} -i 65536 /dev/sdqs1a"));
+        }
+    }
+
     /// A GPT disk that starts by UEFI: slices by their entries from 0, the
     /// disklabel64 in the second, filesystems with no label, the unmounted
     /// ESP's bytes, and the plan that makes them all under those names.

@@ -289,6 +289,29 @@ def firmware_entry(both):
     return ["only on the " + ("source" if a else "restored system")]
 
 
+# The A100's firmware (AMI's) parks an entry whose disk or partition is gone:
+# hidden, this path first, the entry's own path behind it.
+PARKED = "VenHw(99e275e7-75a0-4b37-a2e6-c5385e6c00cb)"
+
+
+def parked_entry(both):
+    """The source's own boot entry, which the firmware parked while other systems
+    had the disk and left so when the restore brought its partition back
+    (debian-13-20261119's "Linux Boot Manager").  Only on the restored system,
+    and only where both sides have the entry itself, in use: with the same name
+    and path.  That one is compared as ever."""
+    def key(e, at):
+        return e.get("description"), (e.get("device_path") or [])[at:]
+    efi = [rows(d, "boot", "efi", "entries") for d in both]
+    live = [[key(e, 0) for e in es if not e.get("hidden") and e.get("partition")] for es in efi]
+    had = [e.get("load_option_hex") for e in efi[0]]
+    gone = [e for e in efi[1] if e.get("hidden") and (e.get("device_path") or [None])[0] == PARKED
+            and e.get("load_option_hex") not in had and all(key(e, 1) in l for l in live)]
+    if gone:
+        both[1]["boot"]["efi"]["entries"] = [e for e in efi[1] if e not in gone]
+    return [f"{e.get('description')}, {e.get('file')}" for e in gone]
+
+
 def bsd_entries(both):
     """FreeBSD's dump keeps efibootmgr -v's text, with other disks' entries (the
     stick's): those whose HD() path is no partition of the disk.  (Linux's
@@ -564,13 +587,13 @@ def holders(v, at="", out=None):
     return out
 
 
-def new_fields(both):
-    """A field of ADDED that the source's dump is too old to have: it has none
-    anywhere, and either every dump since that day has one, or it was made by
-    that day, or with a bko-holt from before it.  The bko-holt's age (a run's
-    may be days old: guix, of 2026-11-26, has neither of 2026-11-24's) is told
-    by the fields that every newer dump has: the ones missing, and the ones
-    there."""
+def dump_age(both):
+    """The day by which the source's bko-holt was made, as far as the dump tells;
+    the fields of ADDED that it has nowhere and may be too old for, each (day,
+    path); and every field of the restored system's (holders').  The bko-holt's
+    age (a run's may be days old: guix, of 2026-11-26, has neither of
+    2026-11-24's) is told by the fields that every newer dump has: the ones
+    missing, and the ones there."""
     src, dst = both
     old, now = map(holders, both)
     there = {p.rpartition(".")[0] for p in old}     # (what a field is of: a reformat's new btrfs says nothing)
@@ -578,8 +601,64 @@ def new_fields(both):
     lacks = [(day, every, p) for day, every, field in ADDED for p in now
              if day >= since and p not in old and p.rpartition(".")[0] in there and re.fullmatch(field, p)]
     made = min([str(src.get("generated") or "9999")[:10], *(day for day, every, _ in lacks if every)])
+    return made, [(day, p) for day, _, p in lacks], now
+
+
+KDF = ("kdf", "kdf_hash", "kdf_time", "kdf_memory", "kdf_cpus", "kdf_iterations")
+
+
+def key_file_cost(both):
+    """A LUKS2 key slot of crypttab's key file, at another slot's cost: a dump from
+    before 2026-12-25 doesn't say which slot that file opens, and load then takes
+    the cost of the slot that asks for the least memory, the first on a tie
+    (key_file_keyslot_cost; docs/design/nitrux.md, "Key-file keyslot cost";
+    nitrux-7.0.0-20261215-205248, x13, 2027-01-01).  Only the slot that the
+    restored system's dump says the file opens, and only at just that cost."""
+    if dump_age(both)[0] > "2026-12-25":
+        return []
     out = []
-    for day, _, p in lacks:
+    old = {path(x): x for x in devices(both[0])}
+    for y in devices(both[1]):
+        a, b = (x.get("content") or {} for x in (old.get(path(y)) or {}, y))
+        key = b.get("crypttab_key_file") or {}
+        if not (a.get("type") == b.get("type") == "crypto_LUKS" and str(a.get("version")) == str(b.get("version")) == "2"
+                and a.get("uuid") == b.get("uuid")) or a.get("crypttab_key_file"):
+            continue
+        if not any(x.get("resolves_to") == old[path(y)].get("name") and x.get("key_file") == key.get("key_file")
+                   and not any(str(o).startswith("key-slot=") for o in x.get("options") or [])
+                   for x in rows(both[0], "storage", "crypttab")):
+            continue
+        tokens = {str(k) for t in rows(a, "tokens") for k in t.get("keyslots") or []}
+        free = [k for k in rows(a, "keyslots") if str(k.get("id")) not in tokens]
+        had, has = ([k for k in rows(c, "keyslots") if str(k.get("id")) == str(key.get("slot"))] for c in (a, b))
+        if len(had) != 1 or len(has) != 1 or had[0] not in free:
+            continue
+        least = min(free, key=lambda k: k.get("kdf_memory") or 0)
+        cost, took, now = ({f: k.get(f) for f in KDF} for k in (had[0], least, has[0]))
+        if now == took != cost:
+            has[0].update(cost)
+            out.append(f"{path(y)} slot {key['slot']} " + ", ".join(f"{f} {cost[f]} -> {now[f]}" for f in KDF if cost[f] != now[f]))
+    return out
+
+
+def initramfs_conf_d(both):
+    """initramfs-tools' MODULES and COMPRESS: a bko-holt from before 2026-12-25 read
+    initramfs.conf alone, and not the conf.d files that overrule it (Nitrux's has
+    MODULES=dep, over initramfs.conf's most: nitrux-7.0.0-20261215-205248).  What
+    those files hold is bs1-verify's file comparison's to check."""
+    src, dst = (get(d, "boot", "initramfs") or {} for d in both)
+    if not src.get("modules") or not dst.get("modules") or dump_age(both)[0] > "2026-12-25":
+        return []
+    return [x for k in ("modules", "compress") if src.get(k) and dst.get(k) for x in drop(both, "boot", "initramfs", k)]
+
+
+def new_fields(both):
+    """A field of ADDED that the source's dump is too old to have: it has none
+    anywhere, and either every dump since that day has one, or it was made by
+    that day, or with a bko-holt from before it (dump_age)."""
+    made, lacks, now = dump_age(both)
+    out = []
+    for day, p in lacks:
         if day < made:
             continue
         *_, of, k = ("", *p.split("."))
@@ -622,6 +701,71 @@ def kept_header(both):
     return ["only phase 1's dump kept it"] if got[0] != got[1] else []
 
 
+def unlock_mark(both):
+    """BackShot1's own word on a ZFSBootMenu system's command line,
+    bs1.zbm=ROOT:HOW (bs1-luks's boot-sel.d hook): whether ZFSBootMenu read the
+    passphrase from the drive at that boot, or someone typed it.  bs1-verify has
+    a check of its own for that.  The HOW alone; the roots are compared."""
+    word = re.compile(r"(?<!\S)bs1\.zbm=\S+")
+    lines = [get(d, "boot", "cmdline") or {} for d in both]
+    got = [word.findall(str(c.get("raw") or "")) for c in lines]
+    roots = [[re.sub(r":(drive|typed)(?=,|$)", "", w) for w in g] for g in got]
+    if got[0] == got[1] or roots[0] != roots[1]:
+        return []
+    for c, r in zip(lines, roots):
+        c["raw"] = word.sub(lambda _, left=iter(r): next(left), c["raw"])
+        left = iter(r)
+        c["words"] = [word.sub(lambda _: next(left), w) for w in c.get("words") or []]
+    return [f"{' '.join(got[0])} (source); {' '.join(got[1])} (restored)"]
+
+
+def unbacked_bes(both):
+    """A ZFSBootMenu boot environment that wasn't booted, in a backup from before
+    2026-11-25, when phase 1 began to refuse such a system (bs1-backup's
+    unhinted_check): its tree had none of that one's files, so the restored one is
+    an empty dataset (void-20261119-133257).  Told by the backup's own manifest,
+    beside its layout: with any path of it there, or no manifest, the kernels that
+    are gone are a loss.  bs1-verify counts it as not checked."""
+    out = []
+    old, now = ({x.get("dataset"): x for x in rows(d, "boot", "zfsbootmenu", "bes")} for d in both)
+    at = {x.get("source"): x.get("path") for x in rows(both[0], "storage", "backup_sources") if x.get("from") is None}
+    for name, x in old.items():
+        y = now.get(name) or {}
+        if (not at.get(name) or any(b.get("mounted") is not False or b.get("read") is not True for b in (x, y))
+                or y.get("kernels") != [] or y.get("initramfs") != [] or not (x.get("kernels") or x.get("initramfs"))):
+            continue
+        below = at[name].strip("/") + "/"
+        try:
+            with open(MANIFEST, encoding="utf-8", errors="surrogateescape") as f:
+                paths = [line.split("\t", 1)[0] for line in f]
+        except (OSError, TypeError):
+            continue
+        if "etc" in paths and not any(p.startswith(below) for p in paths):
+            y.update({k: x.get(k) for k in ("kernels", "initramfs")})
+            out.append(f"{name} (empty on the restored system)")
+    return out
+
+
+QUOTAS = re.compile(r"ZFS: the dump couldn't check these for quotas for users, groups and projects, as `zfs` failed or gave no answer: "
+                    r"(.+)\. A restore doesn't bring those back: .*")
+
+
+def unread_quotas(both):
+    """Since 2026-12-29 the dump names the ZFS datasets whose users' quotas `zfs`
+    didn't tell; before, it said nothing.  Only of datasets that neither system had
+    mounted (the restored void and ubuntu-26.10 both: all of those, and no other)."""
+    src, dst = both
+    if str(src.get("generated") or "9999")[:10] >= "2026-12-29" or any(QUOTAS.fullmatch(str(w)) for w in src.get("warnings") or []):
+        return []
+    off = [{x.get("name") for x in rows(d, "storage", "zfs", "tools", "datasets") if x.get("mounted") == "no"} for d in both]
+    said = [w for w in dst.get("warnings") or [] if (m := QUOTAS.fullmatch(str(w))) and set(m[1].split(", ")) <= off[0] & off[1]]
+    dst["warnings"] = [w for w in dst.get("warnings") or [] if w not in said]
+    return [f"{QUOTAS.fullmatch(w)[1]} (NOTE: what the source had there isn't known)" for w in said]
+
+
+# The backup's manifest (phase 1's, of the tree it backed up), beside LAYOUT: main's.
+MANIFEST = None
+
 # In this order: other drives' names go before the disk's is changed, and what
 # a rule finds a device by before that is taken out.
 RULES = (
@@ -634,6 +778,7 @@ RULES = (
     (designators, "udev's by-designator links"),
     (unread_variables, "the UEFI variables"),
     (firmware_entry, "the firmware's own entry \"UEFI OS\""),
+    (parked_entry, "an entry of the source's that the firmware had parked, beside the same one in use"),
     (bsd_entries, "other disks' boot entries"),
     (loader_copy, "the copy of the loader the firmware started"),
     (loader_version, "the loader's version"),
@@ -646,9 +791,14 @@ RULES = (
     (puppy_boot, "Puppy's own at each boot"),
     (grub_remade, "GRUB's files made again by load, with more"),
     (vitruvian_menu, "VitruvianOS's own GRUB menu made Debian's by load"),
+    (key_file_cost, "the cost of a key file's LUKS key slot, which the source's older bko-holt didn't record as its"),
+    (initramfs_conf_d, "initramfs-tools' settings, of which the source's older bko-holt read initramfs.conf alone"),
     (new_fields, "fields the source's older bko-holt didn't record"),
     (ufs_settings, "a UFS's settings, which the source's older bko-holt didn't record"),
     (kept_header, "the dump's warning about the LUKS2 header"),
+    (unlock_mark, "BackShot1's own mark of how ZFSBootMenu unlocked"),
+    (unbacked_bes, "a boot environment that the backup has no files of"),
+    (unread_quotas, "the dump's warning of quotas it couldn't read, which the source's older bko-holt didn't give"),
 )
 
 
@@ -712,6 +862,7 @@ def cut(line):
 
 
 def main():
+    global MANIFEST
     args, opts, pct = sys.argv[1:], ["--nvram-kept"], None
     while len(args) > 2 and args[0] in ("--reformat", "--fit-pct"):
         if args[0] == "--reformat":
@@ -723,6 +874,7 @@ def main():
         print(__doc__, file=sys.stderr)
         return 2
     sys.stdout.reconfigure(errors="backslashreplace")
+    MANIFEST = os.path.join(os.path.dirname(args[0]), "baseline", "manifest.tsv")
     both = []
     for p in args:
         with open(p, encoding="utf-8") as f:

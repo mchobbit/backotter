@@ -158,6 +158,11 @@ LOCALE=en_US.UTF-8
 KEYMAP=us
 USERNAME=tester
 W=/run/bko-parrot
+PROC=/proc     # (the tests' fake ones)
+SYS_BLOCK=/sys/class/block
+# How long close_map keeps trying, and its pause between tries, in seconds.
+CLOSE_LIMIT=120
+CLOSE_PAUSE=3
 umask 022    # the installer's: the files written below get its modes
 
 die() { echo "parrot-bootstrap: $*" >&2; exit 1; }
@@ -467,7 +472,7 @@ for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub disk-pass
 done
 KEY=$KEYS/disk-passphrase
 check_passphrase "$KEY"
-for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup find realpath cmp od tac efibootmgr; do
+for t in lsblk findmnt blkid blockdev wipefs udevadm sha256sum chroot losetup cryptsetup find realpath cmp od tac efibootmgr nsenter; do
     command -v $t >/dev/null || die "this system has no $t"
 done
 grep -qw squashfs /proc/filesystems || modprobe squashfs 2>/dev/null || true
@@ -529,8 +534,84 @@ in_chroot_procs() {
     done
     return 0
 }
+# copied_mounts: "NS PID" of each other mount namespace with something
+# mounted at or below $W.  By path, not by device number: mountinfo gives
+# btrfs an anonymous one, never the mapping's.
+copied_mounts() {
+    local f p ns me seen
+    me=$(readlink "$PROC/self/ns/mnt") || return 0
+    seen=" $me "
+    for f in "$PROC"/[0-9]*/mountinfo; do
+        awk -v w="$W" '$5 == w || index($5, w "/") == 1 { f = 1 } END { exit !f }' "$f" 2>/dev/null || continue
+        p=${f#"$PROC"/}; p=${p%/mountinfo}
+        ns=$(readlink "$PROC/$p/ns/mnt" 2>/dev/null) || continue
+        case $seen in *" $ns "*) continue ;; esac
+        seen+="$ns "
+        echo "$ns $p"
+    done
+}
+# unmount_elsewhere: a service that systemd started in a mount namespace of
+# its own (PrivateTmp=, ProtectSystem= and the like) while this script ran
+# has a copy of every mount below $W.  They are private, so umount here
+# doesn't reach the copy, which keeps the target's file system, and so the
+# LUKS mapping, in use until the service ends.  Unmounted there; the service
+# itself is left alone.
+unmount_elsewhere() {
+    local ns p
+    while read -r ns p; do
+        [[ -n $p ]] || continue
+        echo "unmounting $W in $ns too (process $p, $(cat "$PROC/$p/comm" 2>/dev/null || echo gone))"
+        # (The process may be gone by now: close_map's next try looks again.)
+        nsenter -t "$p" -m umount -R "$W" </dev/null || true
+    done < <(copied_mounts)
+}
+# map_users: what can be seen to use the mapping, for the log.
+map_users() {
+    local dm p l seen=no
+    dm=$(readlink -f "/dev/mapper/$MAP"); dm=${dm##*/}
+    while read -r _ p; do
+        [[ -n $p ]] || continue
+        echo "    mounted in the mount namespace of process $p ($(cat "$PROC/$p/comm" 2>/dev/null || echo gone))"; seen=yes
+    done < <(copied_mounts)
+    if grep -qE "^/dev/($dm|mapper/$MAP) " "$PROC/swaps" 2>/dev/null; then echo "    in use as swap"; seen=yes; fi
+    for l in "$SYS_BLOCK/$dm/holders/"*; do
+        [[ -e $l ]] || continue
+        echo "    held by the device ${l##*/}"; seen=yes
+    done
+    for p in "$PROC"/[0-9]*; do
+        l=$(find "$p/fd" "$p/cwd" "$p/root" "$p/exe" -maxdepth 1 \( -lname "/dev/$dm" -o -lname "/dev/mapper/$MAP" -o -lname "$W/*" \) \
+            -printf '%l\n' 2>/dev/null | head -n 1) || true
+        [[ -n $l ]] || continue
+        echo "    process ${p##*/} ($(cat "$p/comm" 2>/dev/null || echo gone)) has $l"; seen=yes
+    done
+    [[ $seen == yes ]] || echo "    no mount, swap, device or process is seen to use it"
+}
+# close_map: close the mapping, for up to CLOSE_LIMIT seconds (cryptsetup's
+# own tries are 5 s in all).  What uses it is named at the first try that
+# fails and at the last.
+close_map() {
+    local out end=$((SECONDS + CLOSE_LIMIT)) first=yes
+    while :; do
+        unmount_elsewhere
+        udevadm settle || true
+        if out=$(cryptsetup close "$MAP" 2>&1); then
+            [[ $first == yes ]] || echo "LUKS $MAP closed"
+            return 0
+        fi
+        if [[ $first == yes ]]; then
+            echo "LUKS $MAP can't be closed yet: $(tail -n 1 <<<"$out")"
+            map_users
+            first=no
+        fi
+        (( SECONDS < end )) || break
+        sleep "$CLOSE_PAUSE"
+    done
+    echo "LUKS $MAP is left open after $CLOSE_LIMIT s: $(tail -n 1 <<<"$out")"
+    map_users
+    return 1
+}
 teardown() {
-    local pids
+    local pids out
     findmnt -rn "$W" >/dev/null || return 0
     pids=$(in_chroot_procs)
     if [[ -n $pids ]]; then
@@ -542,12 +623,15 @@ teardown() {
         # shellcheck disable=SC2086
         [[ -z $pids ]] || kill -9 $pids 2>/dev/null || true
     fi
-    umount -R "$W" 2>/dev/null || umount -R -l "$W" || true
+    out=$(umount -R "$W" 2>&1) || {
+        echo "umount -R $W failed, so lazily: $(tail -n 1 <<<"$out")"
+        umount -R -l "$W" || true
+    }
 }
 cleanup() {
     set +e
     teardown
-    if [[ -n $MAP && -e /dev/mapper/$MAP ]]; then cryptsetup close "$MAP"; fi
+    if [[ -n $MAP && -e /dev/mapper/$MAP ]]; then close_map >&2; fi
     if findmnt -rno TARGET | grep -q "^$W"; then
         echo "parrot-bootstrap: $W still has mounts; left in place" >&2
     else
@@ -1165,7 +1249,7 @@ step "unmounting"
 sync
 trap - EXIT
 teardown
-cryptsetup close "$MAP"
+close_map || die "the install is complete, but $MAP is still open: nothing else can use $DISK until it's closed"
 MAP=""
 rmdir "$W"
 sync

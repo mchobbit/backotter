@@ -1650,7 +1650,7 @@ if [ -e "$T/restarts" ]; then
     *'bash -s') cat >/dev/null; echo "$w info" >>"$T/log"; printf 'zimaos yes\noffline True\nfirmware uefi\n'; exit 0 ;;
     *bs1-restore*--plan-only*) echo "$w plan" >>"$T/log"; exit 0 ;;
     *bs1-restore*--detach*) echo "$w phase2" >>"$T/log"; exit 0 ;;
-    *restore.exit*) echo 0; exit 0 ;;
+    'echo "BOOT='*) echo BOOT=b1; case $l in *restore.exit*) echo 0 ;; esac; exit 0 ;;
     *'systemctl reboot'*) touch "$T/rescue-down"; rm -f "$T/host-down" ;;
     *'ls $v'*) echo 7; exit 0 ;;
     esac

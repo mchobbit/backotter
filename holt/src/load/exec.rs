@@ -2335,7 +2335,8 @@ fn run_core(
                 // copy is refused until close and mount have run. Alternative: unmount it
                 // without asking. User, 2027-01-01.
                 // (Where close would shut a container that can't be opened again, the
-                // text says to unmount those places instead. The user wasn't asked that.)
+                // text says to unmount those places instead. The user was told of that
+                // and approved it, 2027-01-01.)
                 if again.is_empty() {
                     let over = over_the_tree(&opts.target, &b.mount_points, sys);
                     if !over.is_empty() {

@@ -1229,8 +1229,8 @@ names resolve): `status::rows`, structured.
   since.  After a reboot such a list can't be read while its container is
   closed.  `stages` is then `["open"]` alone, with `ask_again` true (left out
   otherwise): run it, ask status again, and take the stages from that answer.
-  If the list still can't be read then, or is of another backup, there is no
-  Go on, and `why` says so.
+  If the list still can't be read then, is of another backup, or says something
+  else than the list on another btrfs, there is no Go on, and `why` says so.
 - `open`: what of the layout is open now (containers, imported pools,
   mounts under the target), for Resume and for "Shell" on Failure.
   `containers`: `{source, node}` objects, each device assemble makes

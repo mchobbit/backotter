@@ -50,7 +50,7 @@ pub(crate) struct Seen {
     is_listed: bool,
     /// A list there says so of its own backup's system, this one or another.
     may_be_used: bool,
-    /// Why one of the lists can't be read.
+    /// Why one of the lists can't be read, or that they don't agree.
     pub unseen: Option<String>,
     /// The backup that a list there is of, where that is another one.
     pub other: Option<String>,
@@ -114,11 +114,31 @@ impl Seen {
         out.may_be_used = booted.contains(&true);
         // (One without a list is finished: close deletes them one by one, and restore
         // takes the word out of each before it writes.)
+        if out.may_be_used && booted.contains(&false) {
+            let why =
+                "of the lists on its btrfs's, some say that the system is complete and some don't";
+            out.unseen.get_or_insert(why.into());
+        }
         let is_told = out.unseen.is_none() && out.other.is_none();
-        out.is_booted = is_told && out.may_be_used && !booted.contains(&false);
+        out.is_booted = is_told && out.may_be_used;
         let is_open = out.other.is_none() && (out.is_listed || out.unseen.is_some());
         out.is_due = !is_done && (out.is_booted || is_live && is_open);
         Some(out)
+    }
+
+    /// Why a restore or a boot stage could go over a system that is complete, and in use
+    /// since.
+    pub fn doubt(&self) -> Option<String> {
+        if let Some(of) = &self.other {
+            let of = status::short_snapshot(of);
+            return Some(format!(
+                "the restore on these disks is of another backup ({of}), and isn't finished"
+            ));
+        }
+        let why = self.unseen.as_ref()?;
+        Some(format!(
+            "whether the system there is complete, and in use since, can't be seen: {why}"
+        ))
     }
 
     /// Those that FAILED, by this session's marks, and those still to be made.
@@ -177,7 +197,8 @@ impl Seen {
 /// would destroy them.  (A swap file isn't looked into.)
 pub(crate) fn hibernated(layout: &Layout, opts: &Options, sys: &Sys) -> Option<Problem> {
     let r = status::read(layout, opts, sys);
-    r.snapshots.filter(|s| s.may_be_used)?;
+    r.snapshots
+        .filter(|s| s.may_be_used || s.unseen.is_some())?;
     let swaps = r.built.filesystems.iter().filter(|(_, ty, _)| ty == "swap");
     let mut nodes = swaps.map(|(node, ..)| node);
     let node = nodes.find(|node| {

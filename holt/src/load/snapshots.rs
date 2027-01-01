@@ -367,13 +367,14 @@ impl Snap<'_> {
     }
 
     /// Whether a subvolume that load didn't make, and that wasn't there when restore
-    /// began, is in the late snapshot's place.
+    /// began, is in the late snapshot's place; or load's empty one, with files since.
     fn is_strangers(&self) -> Done<bool> {
         let place = self.place();
         if !self.host.is_sub(&place) || self.is_whole(&place)? {
             return Ok(false);
         }
-        Ok(!self.on_disk()?.ours.contains(&self.uuid(&place)?))
+        let (its, all) = (self.uuid(&place)?, self.on_disk()?);
+        Ok(!all.ours.contains(&its) || all.empty.contains(&its) && !is_empty(&place))
     }
 
     /// Whether VERB has something to do for the late one.
@@ -389,17 +390,19 @@ impl Snap<'_> {
         }
         if verb != "id" && self.is_strangers()? {
             return Err(format!(
-                "{}: something else is there, a subvolume that load didn't make and doesn't touch; to have the snapshot, move that away first",
+                "{}: something else is there, which load didn't make and doesn't touch (a subvolume, or files in the empty one that load left); to have the snapshot, move that away first",
                 self.path
             ));
         }
         Ok(true)
     }
 
-    /// Load made the empty subvolume P, and may replace it.
+    /// Load made the empty subvolume P, and may replace it while it is empty.
     fn own(&self, p: &Path) -> Done {
-        let mut all = self.on_disk()?;
-        all.ours.insert(self.uuid(p)?);
+        let (its, mut all) = (self.uuid(p)?, self.on_disk()?);
+        all.begun.remove(&its);
+        all.empty.insert(its.clone());
+        all.ours.insert(its);
         save(self.host, &self.top, &all)
     }
 
@@ -433,8 +436,9 @@ impl Snap<'_> {
             return self.list_whole(p);
         }
         if self.is_late {
-            let mut all = self.on_disk()?;
-            all.begun.insert(self.uuid(p)?);
+            let (its, mut all) = (self.uuid(p)?, self.on_disk()?);
+            all.empty.remove(&its);
+            all.begun.insert(its);
             return save(self.host, &self.top, &all);
         }
         let its = self.uuid(p)?;
@@ -541,6 +545,7 @@ impl Snap<'_> {
         self.clear(p)?;
         let find = ["find", text_of(p), "-xdev", "-mindepth", "1", "-delete"];
         match self.host.ask(&find)? {
+            (true, _) if self.is_late => self.own(p),
             (true, _) => Ok(()),
             (false, said) => Err(said.trim().to_string()),
         }
@@ -880,9 +885,6 @@ impl Snap<'_> {
             if d == place {
                 return Ok(());
             }
-            if self.is_late {
-                self.own(d)?;
-            }
             self.rename(d, &place)
         });
         if let Err(e) = emptied {
@@ -966,6 +968,13 @@ impl Snap<'_> {
                 self.empty_out(&place, &mut left);
             } else if a.is_ro {
                 self.read_only(&place, true)?;
+            }
+        } else if self.is_late && is_sub(&place) {
+            // (Nothing came into it.)
+            if let Err(e) = self.own(&place) {
+                left.wrong.push(format!(
+                    "keep no files in it: a later try deletes them ({e})"
+                ));
             }
         }
         if a.stays && !is_sub(&place) {
@@ -1225,7 +1234,8 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
             new.whole.insert(its, path.clone());
             continue;
         }
-        if old.begun.contains(&its) {
+        // (One that was whole had files: those of its user since, maybe.)
+        if old.begun.contains(&its) && !old.whole.contains_key(&its) {
             new.begun.insert(its.clone());
         }
         new.ours.insert(its);
@@ -1233,7 +1243,10 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
     save(host, top, &new)
 }
 
-/// The live system is complete: the lists at TOPS say so, all or none.
+/// The live system is complete: the lists at TOPS say so, if all can.  (Where one can't
+/// be written after another was, they differ, and after a restart status takes none at
+/// its word.  To take the word back would be worse: a restore could go over a system
+/// that is complete, and in use since.)
 fn booted(host: &dyn Host, tops: &[&Path]) -> Done {
     let mut lists = Vec::new();
     let marker = boot_marker();

@@ -2153,16 +2153,27 @@ fn run_core(
             );
             return fail_with(out, err, &format!("boot: {text}"));
         }
-        // Till then nothing is worth more than what the system needs to start.
-        if s == Stage::Snapshots
-            && opts.commit
-            && !matches!(state_of(layout, opts, sys, Stage::Boot).0, State::Done | State::Nothing)
-        {
-            let text = "the live system comes first, and its boot stage hasn't ended well: run that first";
-            let (code, none) = (FailureCode::CommitRefused, FailFacts::default());
-            let f = jsonout::failed_event(Some(s.name()), None, code, None, &none, text, log_at);
-            ev.fail(f, t0);
-            return fail_with(out, err, &format!("{}: {text}", s.name()));
+        // `--through` restores nothing over a system that may be in use, nor makes it
+        // bootable again: that takes --only.  And before the snapshots comes what the
+        // system needs to start.
+        let goes_over = matches!(s, Stage::Mount | Stage::Restore | Stage::Boot)
+            && opts.through.is_some_and(|t| t >= Stage::Restore);
+        if opts.commit && !p.built.late.is_empty() && (goes_over || s == Stage::Snapshots) {
+            let r = status::read(layout, opts, sys);
+            let is_booted = { r.rows.iter() }
+                .any(|r| r.0 == Stage::Boot && matches!(r.1, State::Done | State::Nothing));
+            let needs_boot = s == Stage::Snapshots && !is_booted;
+            let doubt = status::in_doubt(&r, sys).filter(|_| goes_over || needs_boot);
+            let first = "the live system comes first, and its boot stage hasn't ended well: run that first";
+            let text = doubt.map(|why| format!("{why}{IN_DOUBT}"));
+            let text = text.or_else(|| needs_boot.then(|| first.into()));
+            if let Some(text) = text {
+                log_line(&mut log, &format!("FAILED: {text}"));
+                let (code, none) = (FailureCode::CommitRefused, FailFacts::default());
+                let f = jsonout::failed_event(Some(s.name()), None, code, None, &none, &text, log_at);
+                ev.fail(f, t0);
+                return fail_with(out, err, &format!("{}: {text}", s.name()));
+            }
         }
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
@@ -2245,6 +2256,11 @@ fn run_core(
                     way = "this again then".into();
                 }
                 "mounted"
+            }
+            Stage::Snapshots => {
+                again.extend(snapstage::hibernated(layout, opts, sys));
+                way = "this again then".into();
+                "made"
             }
             Stage::Restore => {
                 if again.is_empty() {
@@ -2596,11 +2612,14 @@ fn run_core(
         // entry 1).
         if s == Stage::Boot {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            // (The snapshots' mark says that the system can start, too.)
+            let forgotten = forget_mark(sys, &status::snapshots_done_marker());
             // What another restore's stages kept isn't this tree's.
             let mut say = |text: String, warns: bool| {
                 said_of_kept(s, text, warns, &mut log, &mut out, &mut err, &mut discarded);
             };
-            let taken = kept::take(&this, false, sys, &mut say)
+            let taken = forgotten
+                .and_then(|()| kept::take(&this, false, sys, &mut say))
                 .and_then(|()| write_mark(sys, &status::boot_started_marker(), &mark));
             if let Err(e) = taken {
                 log_line(&mut log, &format!("FAILED: {e}"));
@@ -4363,7 +4382,10 @@ fn missing_text(m: &Missing, is_booted: bool, has_stage: bool) -> String {
 }
 
 /// What to do about snapshots that are missing where they have a stage of their own.
-const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished: what you change in it is lost when it is made.";
+const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
+
+/// What to do where a run could go over a system in use (`status::in_doubt`).
+const IN_DOUBT: &str = ".  So nothing more was run.  Where the disks are encrypted, or hold LVM, RAID or a pool, run --only open first.  To restore over that system all the same: --only mount, --only restore, then --through close.  To start again: --only partition with --erase, then --through close";
 
 /// M, for `status::missing_snapshots`.  A mark that can't be written ends nothing: the
 /// run says it all the same.

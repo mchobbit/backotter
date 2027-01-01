@@ -622,7 +622,7 @@ pub(crate) fn copy_marked(
 }
 
 /// --snapshot's SNAP for a message: its ID's first 8 characters.
-fn short_snapshot(snap: &str) -> String {
+pub(crate) fn short_snapshot(snap: &str) -> String {
     let id = snap.split(':').next().unwrap_or_default();
     if id.len() > 8 && snapid::is_id(id) {
         format!("{}{}", &id[..8], &snap[id.len()..])
@@ -1407,7 +1407,7 @@ pub(crate) fn read_as<'a>(
     let made = |node: &str| !bad.contains(&format!("{node} (btrfs)"));
     let is_live = boot_done_here(layout, &mapping, sys)
         && restore_complete(layout, &mapping, &system, opts, sys);
-    let snapshots = Seen::of(&built, &made, (snapshots_done(layout, &mapping, sys), is_live), opts, sys);
+    let snapshots = Seen::of(&built, &made, (snapshots_done(layout, &mapping, &system, opts, sys), is_live), opts, sys);
     if let Some(seen) = &snapshots {
         missing = seen.missing(missing);
     }
@@ -1784,10 +1784,35 @@ fn left_in_run(layout: &Layout, system: &target::System) -> Vec<String> {
 }
 
 /// Whether the snapshots stage made all in this session, for LAYOUT on MAPPING's
-/// targets: the live system is complete then too.
-fn snapshots_done(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> bool {
+/// targets, of the snapshot OPTS name: the live system is complete then too.
+fn snapshots_done(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> bool {
     sys.read(&snapshots_done_marker())
         .is_some_and(|t| t == restore_mark_text(layout, mapping))
+        && other_snapshot(mapping, system, opts, sys).is_none()
+}
+
+/// Whether what is on R's targets may be an earlier session's restore: this one's
+/// hasn't begun on them, nor made them all.
+fn is_earlier(r: &Reading<'_>, sys: &Sys) -> bool {
+    let is_made = |(src, tgt): &(String, String)| {
+        let disks = r.layout.disk(src).zip(r.system.disk(tgt));
+        disks.is_none_or(|(d, t)| target::load_wrote(&r.layout, d, t, sys))
+    };
+    !copy_marked(&restore_started_marker(), &r.layout, &r.mapping, sys)
+        && (!r.mapping.pairs.iter().all(is_made) || sys.exists(&opened_marker()))
+}
+
+/// Why `--through` may not go on over what is on R's targets: that system may be
+/// complete, and in use since (`Seen::doubt`).
+pub(crate) fn in_doubt(r: &Reading<'_>, sys: &Sys) -> Option<String> {
+    let seen = r.snapshots.as_ref().filter(|_| is_earlier(r, sys))?;
+    seen.doubt()
 }
 
 /// Whether this session's marks say its restore of LAYOUT onto these
@@ -1823,7 +1848,7 @@ fn restore_left_unfinished(
     let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
     let complete = restore_complete(layout, mapping, system, opts, sys);
     let booted = boot_done_here(layout, mapping, sys)
-        || snapshots_done(layout, mapping, sys)
+        || snapshots_done(layout, mapping, system, opts, sys)
         || rows
             .iter()
             .any(|r| r.0 == Stage::Boot && r.1 == State::Nothing);
@@ -1981,7 +2006,7 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     let unsure = next.is_none()
         && !copy_marked(&restore_done_marker(), layout, &r.mapping, sys)
         && !boot_done_here(layout, &r.mapping, sys)
-        && !snapshots_done(layout, &r.mapping, sys);
+        && !snapshots_done(layout, &r.mapping, &r.system, opts, sys);
     if unsure {
         out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
     }
@@ -2347,18 +2372,15 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     if !ok {
         why.insert(0, "the disks can't all be matched to the layout".into());
     }
-    if let Some(of) = seen.and_then(|s| s.other.as_deref()) {
-        let of = short_snapshot(of);
-        why.push(format!("the restore on these disks is of another backup ({of}), and isn't finished"));
-    }
     // Whether the system is complete, and maybe in use since, only the lists on the
     // disks tell after a restart: Go on opens those first, and is asked for again.
-    let is_earlier = !started && (!unrecorded.is_empty() || sys.exists(&opened_marker()));
-    let unseen = seen.and_then(|s| s.unseen.as_deref());
-    let unseen = unseen.filter(|_| ok && refused.is_empty() && is_earlier && !finished);
-    if let Some(unseen) = unseen.filter(|_| !opening) {
-        why.push(format!("whether the system there is complete, and in use since, can't be seen: {unseen}"));
-    }
+    let is_unseen = seen.is_some_and(|s| s.unseen.is_some())
+        && ok
+        && refused.is_empty()
+        && is_earlier(&r, sys)
+        && !finished;
+    let is_other = seen.is_some_and(|s| s.other.is_some());
+    why.extend(seen.filter(|_| is_other || is_unseen && !opening).and_then(Seen::doubt));
     why.extend(r.untold_paths().iter().map(|path| {
         format!("{path}: every stage is done, but only status can tell that what is on it is this session's restore, and any other run is refused; to start again, run --only partition with --erase {path}, which wipes it first")
     }));
@@ -2441,7 +2463,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     let go_on = why.is_empty();
     let runs: Vec<&str> = if !go_on {
         Vec::new()
-    } else if opening && unseen.is_some() {
+    } else if opening && is_unseen {
         vec![Stage::Open.name()]
     } else if opening {
         resume_stages_opening(&r.rows, copied, booted)
@@ -2473,7 +2495,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("go_on", go_on)
         .set("why", why)
         .set("stages", runs)
-        .set_some("ask_again", (go_on && opening && unseen.is_some()).then_some(true));
+        .set_some("ask_again", (go_on && opening && is_unseen).then_some(true));
 
     // What of the layout is open now (as close reads it).
     let containers: Vec<Value> = r

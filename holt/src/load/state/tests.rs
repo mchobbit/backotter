@@ -1,6 +1,6 @@
 use super::*;
 use crate::load::commands::Cmd;
-use crate::load::late::{NO_ROOM, STATE};
+use crate::load::late::{DROP, NO_ROOM, STATE};
 use crate::load::shared::mounted_tests::{Bench, TOP};
 use crate::load::snapshots::{Left, VERB};
 use crate::testutil::TempDir;
@@ -20,6 +20,7 @@ fn list() -> State {
         booted: true,
         ours: set(&["u1", "u2"]),
         begun: set(&["u2"]),
+        empty: set(&["u1"]),
         whole: [("u3".into(), "@s/a \"b\"\nbooted".into())].into(),
     }
 }
@@ -62,6 +63,7 @@ fn what_is_half_written() {
         let all = list();
         assert_eq!(got.backup, all.backup);
         assert!(got.ours.is_subset(&all.ours) && got.begun.is_subset(&all.begun));
+        assert!(got.empty.is_subset(&all.empty));
         assert!(got.whole.is_empty(), "{end}");
     }
     assert!(State::parse(&text.replace("\nbooted\n", "\nboo\n")).is_some_and(|s| !s.booted));
@@ -423,11 +425,58 @@ fn one_that_is_filled_in_its_place() {
     let mut all = read(&b);
     assert_eq!(all.whole.len(), 1);
     // Whole once, and used since.
-    (all.booted, all.begun) = (true, BTreeSet::new());
+    all.booted = true;
     all.write(&b.path(TOP)).unwrap();
     runs(&b, &begin);
     b.write("bad", &format!("{FROM}\n"));
     fails(&b, &fill, "connection lost");
     runs(&b, &aside);
     assert!(left(&b).is_old && b.from(SLOT) == FROM);
+}
+
+/// The empty one that load leaves in its place may be in use since: with files it is as
+/// somebody else's, but for a restore that begins anew.
+#[test]
+fn files_in_the_one_left_empty_stay() {
+    for in_place in [false, true] {
+        let b = bench("used");
+        let (make, mut fill) = (step("make", &["--base", "@rootfs"]), fill(&[]));
+        if in_place {
+            b.subvolume(SLOT);
+            fill = self::fill(&["--in-place"]);
+            runs(&b, &of_lists("list-begin", &["abcd1234", SLOT]));
+        } else {
+            runs(&b, &make);
+        }
+        b.write("bad", &format!("{FROM}\n"));
+        fails(&b, &fill, "connection lost");
+        runs(&b, &step("aside", &["--stays"]));
+        assert!(left(&b).is_empty);
+        let mine = format!("{TOP}/{SLOT}/mine");
+        b.write(&mine, "mine");
+        b.write("bad", "");
+        let first = if in_place { &fill } else { &make };
+        fails(&b, first, "something else is there");
+        let aside = step("aside", &["--stays"]);
+        for c in [aside.clone(), with(aside, STATE, DROP)] {
+            runs(&b, &c);
+            assert_eq!(b.read(&mine), "mine", "{}", c.shell());
+        }
+        // Emptied again, or with a new restore, it is made.
+        for is_new in [false, true] {
+            if is_new {
+                runs(&b, &of_lists("list-begin", &["beef", SLOT]));
+            } else {
+                fs::remove_file(b.path(&mine)).unwrap();
+            }
+            if in_place {
+                runs(&b, &fill);
+            } else {
+                for c in [&make, &fill, &step("place", &[])] {
+                    runs(&b, c);
+                }
+            }
+            assert_eq!(b.from(SLOT), FROM);
+        }
+    }
 }

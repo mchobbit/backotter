@@ -93,13 +93,15 @@ Then once, for the whole stage: zero the secrets; the boot menu again, where gru
 | `booted` | the live system is complete | by the stage's start, on all btrfs's at once |
 | `ours UUID` | restore may fill or replace this subvolume | see below |
 | `begun UUID` | it had no files when it was first filled in its place, so `aside` may empty it | by `fill` |
+| `empty UUID` | load left it empty in its place; with files since, it counts as somebody else's | by `aside` |
 | `whole UUID "PATH"` | this late snapshot is exact (the path as in JSON) | by `fill` |
 
 - **Restore's start** makes the list, or takes `booted` out of the one there, before its first write. Each subvolume that stands in a late one's place then is `ours`: `format`'s empty ones, those filled in place,
   and an earlier restore's. So a second restore over a finished system makes them exact, as today (snapshots.rs:506-513). `whole` lines stay under today's rule: the same backup, by its ID (exec.rs:2382-2387).
   One thing more: not if the list said `booted`. The system may have been used since, and a writable snapshot changed; it is made exact again then. (Today a restart loses the marks, with the same outcome.)
 - **Boot's start** takes `booted` out too. Without this, a cut in a second restore or boot would pass for a complete system.
-- The empty ones that load itself leaves in a place (`aside --stays`) are `ours` too.
+- The empty ones that load itself leaves in a place (`aside --stays`) are `ours` too, but only while they are empty: who starts the system may store files there. Filling one takes `empty` away.
+- `begun` goes once the snapshot was whole and a new restore begins: what is in it then may be its user's, so `aside` doesn't empty it.
 - **`make` looks first**: a subvolume in the place that is neither `whole` nor `ours`, with files or not, is a failure of its own, "something else is there". `aside` then touches nothing there. (Today `make` clears it,
   `aside` makes it read-only, `rename` deletes an empty one: snapshots.rs:506-513, 857-858, 705-706.)
 - **Order in `fill`**: `syncfs`, whose error is this snapshot's failure; the `whole` line; `syncfs`; only then the rename. Else a power cut leaves "whole" on the disk and empty files in the snapshot.
@@ -123,10 +125,13 @@ Then once, for the whole stage: zero the secrets; the boot menu again, where gru
 - Status reads a list in a mount of its own, which no other program sees and which ends with the program that reads it: read-only, with `rescue=nologreplay`, so nothing is written to the btrfs, not even the end of its journal. Tried by hand on kernel 7.3.4, as root: beside the same btrfs mounted read-write, and on one left by a power cut. Not tried in the rescue image.
 - `booted` counts if each list **that is there** has it. Close deletes the lists one by one, so a cut between two leaves only some.
 - No list at all, with the restored tree mounted: the row is done. A system restored by an older load has none, and nothing says that one is missing.
-- A list that still can't be read once the containers are open: no Go on, with the reason.
+- A list that still can't be read once the containers are open: no Go on, with the reason. The same where one list says `booted` and another doesn't: a write failed, or a second restore was cut off.
+  `list-booted` doesn't take the word back from the others when one can't be written: after a restart Go on would then restore over a complete system.
+- In these cases, and with a list of another backup, text mode's `--through restore` and further stop before `mount`, `restore` and `boot` too, unless this session's restore began on these targets. To restore over that system takes `--only restore`.
+- Boot's start removes `snapshots.done`: that mark says that the live system is complete. It counts only for the backup that it is of.
 - Also taught the new name: `keys_done_late` (or `--through close` after a complete restore asks for the keys again), `restored_nothing`, the check of `--repo-file`, `keptwipe.rs`, `kernelfs.rs`.
 - `--repo` is asked for only by `--only snapshots`. Without `--repo` a plan has no steps of the stage, so `--through close` has nothing to run there.
-- The check for hibernation (3.3) looks at swap partitions and volumes, not at a swap file.
+- The check for hibernation (3.3) looks at swap partitions and volumes, not at a swap file. It is made before `mount` and before `snapshots`, also where a list can't be read.
 
 - A row `snapshots`: done; "3 of 14 missing" with names; "not made yet". No row where the plan lacks the stage. `all_done: false`; `next: snapshots` while the tree is up, `mount` once it is closed, as today (status.rs:1842-1850).
 - **With `booted` in all lists, the rows `restore` and `boot` read done.** Otherwise text mode's own advice after a restart, `--only open` and then `--through close` (exec.rs:4279), runs both again: `--through` goes by the rows
@@ -190,7 +195,8 @@ Timeshift is a case for the design's stage 3, which brings its snapshots: it del
 - After the wipe, `open`, `mount`, `snapshots` and `close` are allowed. The Repository step comes first, for the password. Today only mount, boot and close are (restore.rs:2358).
 - `snapshots` is an optional row: three places take "all stages" for a whole restore (restore.rs:610-618, 676-683; demo.rs:1300 [M]).
 - `bko-stick-restore` erases the disk after a restart, as today: promise 2 gives it nothing. Its text says so already (stick/layer/usr/local/bin/bko-stick-restore:1825-1829).
-- An older bko-rescue with a new bko-holt turns Go on off (plan.rs:1153-1161). So both ship together.
+- An older bko-rescue with a new bko-holt turns Go on off where `resume.stages` has `snapshots` (plan.rs:1153-1161). **Not where it is `["open"]` with `ask_again`**: it knows `open`, doesn't read `ask_again`, runs `open` and shows "Done".
+  So no image may have a bko-holt with slice 8 and a bko-rescue without slice 7.
 
 ### 3.9 When not all fit
 
@@ -255,7 +261,7 @@ On a loop device (shared/mounted_tests.rs): a stranger in the place, empty and w
 Tests: the step comes where boot runs the menu step and there are late snapshots (Garuda, AnduinOS, Tumbleweed), and does nothing on a tree without `41_snapshots-btrfs`; `grub-mkconfig` failing, writing nothing or finding a full disk leaves grub.cfg as it was.
 
 **Slice 7.** `rescue/src/app/plan.rs:1059, 1072`; `restore.rs` rows, `was_last`, `Warned::add` (397-419), wipe rule, `try_again`, `no_entry`; `review.rs:903-927` (with `ask_again`); `demo.rs` (:1650 leaves out only `not-in-backup`), `strings.rs`. [NV: "Install without an entry" after a boot stage that ended well: `--through` would skip boot as done; then it must stay `--only boot`, with the snapshots asked for after.]
-Tests: rows with and without the stage; boot ahead is one run; an encrypted disk after a restart: open, asked again, never restore or boot; after the wipe the password is asked for, once; a good Try again clears the warning; an unknown stage still turns Go on off.
+Tests: rows with and without the stage; boot ahead is one run; an encrypted disk after a restart: open, asked again, never restore or boot, and `["open"]` with `ask_again` never ends in "Done"; after the wipe the password is asked for, once; a good Try again clears the warning; an unknown stage still turns Go on off.
 
 **Slice 8.** `commands/sharing.rs` splits `shared_snapshots` by live and late; `restore.rs`'s profile, help and environment steps become callable twice; `boot.rs` `read_only_subvolumes` (those filled in place); the parents' flags off and on; each late one's flag after `place`; quotas; `exec.rs`: accounting, exit 7, `unmount_leftovers` (2325 [M]), the end line; the secrets' hook is reached; `space()` gets the stage; `mount.rs:1126-1151` texts; the "due" mark goes, in this slice: before it, it offers the second try; after it, it would send Try again through restore and boot. If it grows past 650 lines, split off the quotas or the texts.
 From slice 2, left for this one: `snapshots` run without boot wipes the `--wipe-secret` files afterwards, also on failure, and sends `keys_done` with its own stage name; the notice in the plan when text mode has no `--password-file`; the secrets aren't read when the stage is already done; every archiver step after boot that names a password file sets `password_at`.
@@ -271,6 +277,7 @@ From its second half:
 - `snapshots.done` has to hold `status::restore_mark_text`: status takes no other text for the mark of these targets.
 - A read-back after the stage passes whatever its row says (exec.rs): the run itself has to name what is missing, and end with 7.
 - The end text of a run that stops after boot, where the stage is still to come.
+- It ships only with slice 7's bko-rescue (3.8).
 Tests: `late_tests.rs` moved to the new stage; each kind of failure ends with 7 and close done; a failed live one still ends restore; a stop in the stage, then `--through close`, makes only the rest; no step of it lacks the late mark; a scenario with a late one in a read-only live subvolume, and one with a read-only top level; two btrfs's, stopped in the second: both lists are there; plans of all systems without late snapshots are the same bytes.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 

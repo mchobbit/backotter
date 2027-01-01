@@ -39,6 +39,8 @@ pub struct State {
     pub booted: bool,
     pub ours: BTreeSet<String>,
     pub begun: BTreeSet<String>,
+    /// Those that load left empty: one with files has somebody else's.
+    pub empty: BTreeSet<String>,
     /// Each one's path, by its UUID.
     pub whole: BTreeMap<String, String>,
 }
@@ -72,6 +74,7 @@ impl State {
                 "booted" => out.booted = true,
                 "ours" => _ = out.ours.insert(rest.into()),
                 "begun" => _ = out.begun.insert(rest.into()),
+                "empty" => _ = out.empty.insert(rest.into()),
                 "whole" => {
                     let its = rest.split_once(' ');
                     let its = its.and_then(|(uuid, path)| Some((uuid.into(), quoted(path)?)));
@@ -91,7 +94,11 @@ impl State {
         if self.booted {
             out += "booted\n";
         }
-        for (word, all) in [("ours", &self.ours), ("begun", &self.begun)] {
+        for (word, all) in [
+            ("ours", &self.ours),
+            ("begun", &self.begun),
+            ("empty", &self.empty),
+        ] {
             for uuid in all {
                 let _ = writeln!(out, "{word} {uuid}");
             }

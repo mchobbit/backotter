@@ -236,6 +236,22 @@ fn after_a_restart_with_luks() {
     assert!(v.at(&["resume", "why"]).unwrap().compact().contains("in use since"), "{}", v.compact());
 }
 
+/// Of a list that can't be read while its container is closed, `--only snapshots` says so,
+/// and doesn't ask for the boot stage.
+#[test]
+fn a_closed_container_is_opened_first() {
+    let _on = On::new();
+    let mut r = Restore::new("stage-closed", chain());
+    r.lay = known(encrypted());
+    let luks = crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
+    r.t.file("/dev/vdb3", luks);
+    r.restart();
+    r.has("/dev/vdb3", None);
+    let (code, _, err) = r.load(&["--only", "snapshots", "--key-file", "cryptroot=/k/pw"]);
+    assert!(code != EXIT_OK && err.contains("run --only open first"), "{err}");
+    assert!(!err.contains("boot stage hasn't ended"), "{err}");
+}
+
 /// Of a system that is complete, `--through close` makes the snapshots only.
 #[test]
 fn only_the_snapshots_are_made() {
@@ -248,6 +264,69 @@ fn only_the_snapshots_are_made() {
     assert_eq!(ran(&evs), ["mount", "snapshots", "close"], "{err}");
     assert!(!r.ran("grub-install") && !r.ran(" 1a2b3c4d /mnt/bko-target"));
     assert_eq!(ALL.map(|p| r.b.id(p).is_some()), [true; 3], "{err}");
+}
+
+/// Where the lists don't tell whether the system is in use, or are of another backup,
+/// `--through close` runs nothing, be it mounted or not: to restore over it takes --only.
+#[test]
+fn nothing_goes_over_a_system_in_use() {
+    let _on = On::new();
+    let mut r = Restore::new("stage-doubt", chain());
+    r.lay = known(chain());
+    let other = list("99999999", true, &[]);
+    for (list, why) in [
+        (Some(&*other), "another backup (99999999)"),
+        (Some("x\n"), "can't be read"),
+        (None, "can't be mounted to look"),
+    ] {
+        for is_opened in [false, true] {
+            r.restart();
+            r.has("/dev/vdb3", list);
+            if is_opened {
+                assert_eq!(r.load(&["--only", "open"]).0, EXIT_OK);
+            }
+            for mounts in ["", MOUNTS] {
+                r.t.file(MOUNTINFO, mounts);
+                let (code, evs, err) = r.load(&["--through", "close"]);
+                assert!(code != EXIT_OK && err.contains(why) && err.contains("--only restore"), "{err}");
+                assert!(r.ran.borrow().is_empty(), "{evs:?}");
+            }
+        }
+    }
+    r.restart();
+    r.has("/dev/vdb3", Some(&other));
+    for only in ["open", "mount", "restore"] {
+        let (code, _, err) = r.load(&["--only", only]);
+        assert_eq!(code, EXIT_OK, "{err}");
+    }
+    assert!(r.ran(" 1a2b3c4d /mnt/bko-target"));
+    let (_, evs, err) = r.load(&["--through", "boot"]);
+    assert_eq!(ran(&evs), ["boot"], "{err}");
+}
+
+/// One list says that the system is complete, and another doesn't: nobody knows.
+#[test]
+fn lists_that_differ() {
+    let _on = On::new();
+    let r = Restore::new("stage-differ", chain());
+    let o = opts_of(&["--map", "vda=vdb", "--repo", "/srv/r", "--snapshot", "1a2b3c4d"]);
+    let mapping = crate::load::target::prepare(&r.lay, &o, &r.s).mapping;
+    let mut built = crate::load::commands::build(&r.lay, &o, &mapping);
+    let second = Late { fs: "second".into(), ..built.late[0].clone() };
+    built.late.push(second);
+    built.filesystems.push(("/dev/second".into(), "btrfs".into(), Some("second".into())));
+    for (one, two) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut runner = FakeRunner::default();
+        for (dev, booted) in [("/dev/vdb3", one), ("/dev/second", two)] {
+            let print = format!("unshare -m sh -c {PRINT_LIST} sh {dev}");
+            runner = runner.with(&print, &list("1a2b3c4d", booted, &[]));
+        }
+        let s = Sys::new(r.t.root(), Box::new(runner), true);
+        let seen = snapstage::Seen::of(&built, &|_| true, (false, false), &o, &s).unwrap();
+        assert_eq!((seen.is_booted, seen.unseen.is_some()), (one && two, one != two));
+        let doubt = seen.doubt().unwrap_or_default();
+        assert_eq!(doubt.contains("some don't"), one != two, "{doubt}");
+    }
 }
 
 /// In the session that restored the system its own marks tell too: closed before the
@@ -272,6 +351,19 @@ fn in_the_same_session() {
     let v = r.status();
     assert_eq!((v.get_str("next"), v.get_bool("all_done")), (None, Some(true)), "{}", v.compact());
     assert_eq!((states(&v), goes_on(&v)), ("done done done".into(), String::new()));
+    // That is of this backup alone.
+    let v = r.status_with(&["--snapshot", "99999999"]);
+    assert_eq!((states(&v), v.get_str("next")), ("unknown unknown not_done".into(), Some("mount")));
+    // A boot stage that is run again, and fails, leaves no system that is complete.
+    r.t.file(MOUNTINFO, MOUNTS);
+    r.fails = &["grub-install"];
+    assert_ne!(r.load(&["--only", "boot"]).0, EXIT_OK);
+    for (mounts, next) in [(MOUNTS, "boot"), ("", "mount")] {
+        r.t.file(MOUNTINFO, mounts);
+        let v = r.status();
+        assert_eq!((v.get_str("next"), v.get_bool("all_done")), (Some(next), Some(false)));
+        assert!(goes_on(&v).contains("boot"), "{}", v.compact());
+    }
 }
 
 /// What a run says at its end of those that are missing.
@@ -314,7 +406,8 @@ fn boot_first() {
     assert!(problems(&["snapshots"]) && !problems(&["boot"]));
 }
 
-/// A system that was started since and hibernates is left alone.
+/// A system that was started since and hibernates is left alone, and so is one that may
+/// have been, as its list can't be read.
 #[test]
 fn a_hibernated_system_isnt_mounted() {
     let _on = On::new();
@@ -322,15 +415,28 @@ fn a_hibernated_system_isnt_mounted() {
     let swap = std::fs::read(r.t.p("/dev/vdb2")).unwrap();
     let mut asleep = swap.clone();
     asleep[4086..4096].copy_from_slice(b"S1SUSPEND\0");
-    for (booted, image, is_refused) in [(true, &asleep, true), (false, &asleep, false), (true, &swap, false)] {
+    let of = |booted| list("1a2b3c4d", booted, &[]);
+    for (list, image, is_refused) in [
+        (of(true), &asleep, true),
+        ("x\n".into(), &asleep, true),
+        (of(false), &asleep, false),
+        (of(true), &swap, false),
+    ] {
         r.t.file(MOUNTINFO, "");
         r.t.file("/dev/vdb2", image.clone());
-        r.has("/dev/vdb3", Some(&list("1a2b3c4d", booted, &[])));
+        r.has("/dev/vdb3", Some(&list));
         let (code, _, err) = r.load(&["--only", "mount"]);
         assert_eq!(code != EXIT_OK, is_refused, "{err}");
         assert_eq!(err.contains("start that system and shut it down"), is_refused, "{err}");
         assert_eq!(r.ran.borrow().is_empty(), is_refused);
     }
+    // The snapshots stage mounts the btrfs by itself.
+    r.t.file(MOUNTINFO, "");
+    r.t.file("/dev/vdb2", asleep);
+    r.has("/dev/vdb3", Some(&of(true)));
+    let (code, _, err) = r.load(&["--only", "snapshots"]);
+    assert!(code != EXIT_OK && err.contains("start that system and shut it down"), "{err}");
+    assert!(r.ran.borrow().is_empty());
 }
 
 /// The script that prints the list, with its own mount in place of the kernel's.

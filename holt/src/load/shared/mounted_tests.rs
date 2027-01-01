@@ -1283,6 +1283,16 @@ fn a_tools_writable_snapshot_isnt_live() {
 /// the real ones: a subvolume is a directory whose inode `subvolumes` names.
 pub(crate) struct Bench {
     dir: std::path::PathBuf,
+    /// On real btrfs's, in place of the stand-ins.
+    pub(crate) disks: Option<Disks>,
+}
+
+/// The real btrfs's of a bench (exec/tests/loop_tests.rs).
+pub(crate) struct Disks {
+    /// The plan's device of each, and its own.
+    pub nodes: Vec<(String, String)>,
+    /// What is done before each thing that may change them.
+    pub before: Box<dyn Fn()>,
 }
 
 const STAND_INS: &[(&str, &str)] = &[
@@ -1374,7 +1384,7 @@ impl Bench {
 
     /// A bench in DIR, which may be there.
     pub(crate) fn at(dir: std::path::PathBuf) -> Self {
-        let b = Self { dir };
+        let b = Self { dir, disks: None };
         for (p, body) in STAND_INS {
             b.write(&format!("bin/{p}"), &format!("#!/bin/sh\n{body}\n"));
             crate::testutil::executable(b.path(&format!("bin/{p}")));
@@ -1474,7 +1484,11 @@ impl Bench {
                 .replace("/run/bko-holt", &format!("{here}/run/bko-holt"))
                 .replace("/mnt/bko-target", &format!("{here}/mnt/bko-target"))
         };
-        let argv: Vec<String> = c.argv.iter().map(at_home).collect();
+        let on_disk = |a: String| {
+            let all = self.disks.iter().flat_map(|d| &d.nodes);
+            all.fold(a, |a, (plans, own)| a.replace(plans, own))
+        };
+        let argv: Vec<String> = c.argv.iter().map(at_home).map(on_disk).collect();
         if argv[..2] == ["bko-holt", snapshots::VERB] {
             let on = On {
                 b: self,
@@ -1489,6 +1503,10 @@ impl Bench {
 
     /// The same for the program ARGV, with ENV.
     fn output<T: AsRef<str>>(&self, argv: &[T], env: &[(String, String)]) -> (Option<i32>, String) {
+        // (To look changes nothing.)
+        if !argv.iter().any(|a| ["show", "rootid"].contains(&a.as_ref())) {
+            self.disks.iter().for_each(|d| (d.before)());
+        }
         let path = format!(
             "{}/bin:{}",
             self.dir.display(),
@@ -1547,11 +1565,18 @@ impl snapshots::Host for On<'_> {
     }
 
     fn is_sub(&self, p: &std::path::Path) -> bool {
+        if self.b.disks.is_some() {
+            return snapshots::Real.is_sub(p);
+        }
         self.b.lists("subvolumes", p)
     }
 
     /// A read-only subvolume stays in its directory.
     fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        if let Some(d) = &self.b.disks {
+            (d.before)();
+            return snapshots::Real.rename(from, to);
+        }
         if let Ok(how) = std::fs::read_to_string(self.b.path("no-move")) {
             if how == "once" {
                 std::fs::remove_file(self.b.path("no-move")).unwrap();
@@ -1567,6 +1592,9 @@ impl snapshots::Host for On<'_> {
     /// The btrfs that TOP is named after; or another, with `other-fs`; or, with
     /// `temp-fs`, that one while another with its UUID is mounted.
     fn fs_uuids(&self, p: &std::path::Path) -> std::io::Result<[String; 2]> {
+        if self.b.disks.is_some() {
+            return snapshots::Real.fs_uuids(p);
+        }
         assert!(p.starts_with(self.b.path(TOP)));
         let is = |f: &str| self.b.path(f).exists();
         let (other, its) = (
@@ -1582,7 +1610,11 @@ impl snapshots::Host for On<'_> {
         Ok([now, on_disk].map(String::from))
     }
 
-    fn sync(&self, _: &std::path::Path) -> std::io::Result<()> {
+    fn sync(&self, p: &std::path::Path) -> std::io::Result<()> {
+        if let Some(d) = &self.b.disks {
+            (d.before)();
+            return snapshots::Real.sync(p);
+        }
         if self.b.path("no-sync").exists() {
             return Err(std::io::Error::from_raw_os_error(5));
         }

@@ -60,7 +60,7 @@ is there. Load prints "The live system is complete. Now the other snapshots." as
 
 First, on every btrfs with late snapshots: the word `booted` goes into the list, if `boot.done` is there (else it must be in it already; 3.3). If a list can't be written, no snapshot of any is begun, and load ends with 7. Then per btrfs:
 
-1. Mount TOP (`subvolid=5,noatime`), note its times (`opening`, commands/sharing.rs:287-299). Take the read-only flag off the live subvolumes that hold a late one's place, and off the top level, if they have it.
+1. Mount TOP (`subvolid=5,noatime`), note its times (`opening` and `keep_times`, commands/sharing.rs; `booted` has its line in the list by then, and has put back the time from before a cut, 3.3). Take the read-only flag off the live subvolumes that hold a late one's place, and off the top level, if they have it.
 2. Each late one: `make`, `nest`, `fill`, `place`, then **its read-only flag at once**, then its files beside it (3.7). Those filled in place: `fill` and the flag only.
 3. ID checks of the late ones, also of those already whole; the read-only flags again where one is missing.
 4. Quotas on, groups, limits, rescan (commands/btrfs.rs:611-664).
@@ -69,7 +69,7 @@ First, on every btrfs with late snapshots: the word `booted` goes into the list,
 Then once, for the whole stage: zero the secrets. If nothing is missing: the mark `RUN_DIR/snapshots.done`, as boot has `boot.done`; restore's start removes it.
 
 - **Why the flags of step 1.** Boot sets them at its very end (`boot_tail`, commands/boot.rs:1248-1295), and `rename` needs its parent writable (snapshots.rs:697-719). `shared_ro_off`
-  (commands/sharing.rs:398) is the pattern. A cut in the stage leaves these writable until Go on; the end text says so. In the corpus only slots' own `/etc` lie in a read-only subvolume, and no btrfs with subvolumes has a read-only top level; a user's can.
+  (commands/sharing.rs:398) is the pattern. A cut in the stage leaves these writable until Go on. No end text can say so: a run that is cut off has none, and after a failure step 5 still runs. In the corpus only slots' own `/etc` lie in a read-only subvolume, and no btrfs with subvolumes has a read-only top level; a user's can.
 - **Why the flag at once.** After a cut the system is used, and a snapshot without its flag could be changed and still count as whole.
 - Every step here is marked late, the mount of TOP as `Kind::Opens`, so none can end the stage. Today `ensure`, `set-default` and "quota on" have no such mark; the first two stay in restore.
 - A failed sync at the stage's end still ends load with 1, as in every stage: the disk itself is failing then.
@@ -91,6 +91,7 @@ Then once, for the whole stage: zero the secrets. If nothing is missing: the mar
 | Line | Means | Written |
 |---|---|---|
 | `booted` | the live system is complete | by the stage's start, on all btrfs's at once |
+| `changed SECONDS` | TOP's time of change before the first late one is made | with `booted`; a later start of the stage puts it back |
 | `ours UUID` | restore may fill or replace this subvolume | see below |
 | `begun UUID` | it had no files when it was first filled in its place, so `aside` may empty it | by `fill` |
 | `empty UUID` | load left it empty in its place; with files since, it counts as somebody else's | by `aside` |
@@ -108,6 +109,8 @@ Then once, for the whole stage: zero the secrets. If nothing is missing: the mar
   A file's own fsync isn't enough: it may be only in btrfs's log tree, which status doesn't read [K].
 - **`whole`, but gone from its path**: deleted since, by Snapper's cleanup or the user. Not made again, said once, not counted as missing.
 - **Close** deletes all lists, after its own sync (exec.rs:2545) and before its unmounts, if `snapshots.done` is there. A failed flag or quota step keeps them; what the backup hasn't got doesn't.
+  A cut can come between two lists, and the machine may restart. A btrfs without a list then counts as finished if another list says `booted` and this session ran no boot: the stage leaves it alone (`RUN_DIR/btrfs.ended`).
+  (Found with the test on two real btrfs's. Before, the stage failed there at every try.) In the session that ran boot, a list that is gone is still an error.
 - It replaces `RUN_DIR/btrfs.whole` and `btrfs.begun` for the late ones; the live ones keep those.
 - **Status reads it** through a read-only mount of TOP. If a later power cut left a journal, a plain read-only mount would write to the disk:
   use `rescue=nologreplay` when the btrfs isn't mounted yet [NV: that this works in the rescue image and beside a mounted tree].
@@ -116,11 +119,12 @@ Then once, for the whole stage: zero the secrets. If nothing is missing: the mar
 - **Limits.** `--through boot`, then `close`, then a restart: no `booted`, so Go on starts at restore as today, over whatever was changed since. The end text of such a run says: make the snapshots before you restart. The same for a power cut in the seconds between boot's end and the stage's first step.
   One filled in place and not whole is made exact again: changes made in it since are lost, and the end text says that it is unfinished.
   A `nofail` line with `subvolid=` for a late one may meet another subvolume with that ID after a cut; the ID check names it, but only at Go on.
-  A LUKS container with only a temporary key can't be opened again after close (status.rs:821 [M]); the end text says so.
+  A LUKS container with only a temporary key can't be opened again after close (status.rs:821 [M]). The end text of a run that ends with 7 says what is needed then: the system's own key file, by `--key-file`.
+  The system was used between a cut and Go on: TOP gets back the time of change that the restore gave it, not a later one.
 
 ### 3.4 Status, events, exit status
 
-**Built in slice 5** (`load/snapstage.rs`, `status.rs`), and in slice 8 the two points on "due" and exit 7. Different from the plan, or added to it:
+**Built in slice 5** (`load/snapstage.rs`, `status.rs`), and in slice 8 the two points on "due" and exit 7, and the texts: text mode's status, and a run that ends after boot or closes then, say that the system is complete, what is still to come, and how to make it (`Seen::to_come`). Different from the plan, or added to it:
 
 - Status reads a list in a mount of its own, which no other program sees and which ends with the program that reads it: read-only, with `rescue=nologreplay`, so nothing is written to the btrfs, not even the end of its journal. Tried by hand on kernel 7.3.4, as root: beside the same btrfs mounted read-write, and on one left by a power cut. Not tried in the rescue image.
 - `booted` counts if each list **that is there** has it. Close deletes the lists one by one, so a cut between two leaves only some.
@@ -290,11 +294,9 @@ Different from the plan, or added to it:
 - `space()` needs no steps of the stage: it counts from the plan of the snapshots.
 - A signal or a stop during the clean-up of a failed snapshot, or while a full btrfs is freed, stops the run (issue 63 of the code review). It isn't taken for the reason why that snapshot is incomplete.
 
-Left for the next part:
-- Texts: `mount.rs` (`MOUNT_IF_MADE`, and "the restore stage makes and mounts it"), "the restore goes on without it", and the end text of a run that stops after boot, where the stage is still to come.
-- The wording of status.
-- btrfs-snapshots.md, holt-json.md and layload.md (docs/design) still describe the snapshots as made in restore.
-- A test on a real btrfs (loop device) of the whole stage, and the guest tests of section 6.
+*Second part built:* the texts a person reads, the three documents, two faults in the stage (3.3: a cut between two lists; TOP's time after a stop or a cut), and the tests on two real btrfs's (`load/exec/tests/loop_tests.rs`, root only). What they showed: btrfs-snapshots.md, "What was run".
+
+Left: the guest tests of section 6, and the comparison.
 **Changes restore output: second comparison, and the guest tests of section 6.**
 
 **Slice 9.** `space.rs` `reserve` for exec, `Host::run` with the watch, `Run::state`. After a stop at the reserve all later ones are still skipped, until slice 10. Tests: with a small reserve on a loop device the archiver is stopped, the snapshot deleted, exit 7; no reserve known: no watch.
@@ -308,15 +310,15 @@ Left for the next part:
 | Layout | What differs |
 |---|---|
 | No btrfs snapshots that share | nothing; the plan is the same to the byte |
-| Late snapshots only (Garuda 4, AnduinOS 2, Tumbleweed 1 in the golden plans) | nothing meant. The same IDs. Garuda's `grub-btrfs.cfg` is the backup's, no longer a new one |
-| A live one newer than a late one: MicroOS | subvolume IDs. Slot 7: source 284, today 286, then **284**. Slots 1, 2, 4, 5, 6: today 275 to 284, then 287 to 296 |
-| KDE Linux | `/etc` layers keep 267 and 268. The snapshot of `/home/tester`: source 266, today **266**, then 269: it loses the source's ID |
+| Late snapshots only (Garuda 4, AnduinOS 2, Tumbleweed 1 in the golden plans) | nothing meant. The same IDs, all the source's: Garuda 264 to 267, AnduinOS 262 and 263, Tumbleweed 265. Garuda's `grub-btrfs.cfg` is the backup's, no longer a new one |
+| A live one newer than a late one: MicroOS | subvolume IDs. Slot 7: source 284, today 286, then **284** (its `/etc` 285, and `etc.syncpoint` in that 286: the source's too). Slots 1, 2, 4, 5, 6: source 258, 269, 276, 279, 282; today 275, 277, 279, 282, 284; then 287, 289, 291, 294, 296 |
+| KDE Linux | The `/etc` layers: `etc_202611270255.mstack` keeps 267; `.etc.1795820164`: source 262, today 268, then 266. The snapshot of `/home/tester`: source 266, today **266**, then 268: it loses the source's ID |
 | Live copies of old snapshots | less sharing, so more room used; the same contents |
 | Not all fit (slices 9, 10) | IDs reversed; which snapshots are missing: the oldest |
 | Any with late ones, stopped after boot | the late ones missing, quotas off, `.bko-holt-state` in the top level; a failed one's `info.xml` has another name; a read-only live parent of a late one may be writable |
-| A finished one | no trace: close deletes the list |
+| A finished one | no trace: close deletes the list. The log in `/var/log/bko-holt` has nothing of the stage |
 
-(The IDs come from a small script over `holt/tests/corpus`, with the code's rule for gaps, not from a build. In both dumps no fstab line has `subvolid=`; MicroOS's quota groups go by path.)
+(The IDs are those of the golden plans, `holt/tests/corpus/*/plan.txt`; "today" is `main` at efe9af9eb. The new order came with slice 4, and slice 8 moved the steps and no ID. In both dumps no fstab line has `subvolid=`; MicroOS's quota groups go by path.)
 
 Smaller risks, each to be looked at in the comparison:
 - MicroOS slot labels: a mount point's label is taken from *another slot* first (`MP_LABEL_PY`, transactional.rs:429-456). In boot fewer slots are there, so the source of the label may change.

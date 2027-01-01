@@ -131,7 +131,7 @@ impl Nesting {
     }
 
     /// What is in the way of PATH, and goes.  NOW: PATH is made there next; if
-    /// not (a shared snapshot's, which the restore stage makes), what is in its
+    /// not (a shared snapshot's, which is made later), what is in its
     /// very place stays till then.
     fn in_way(&mut self, path: &str, now: bool) -> Option<InWay> {
         // autoreviewed: original kept
@@ -166,7 +166,7 @@ impl Nesting {
     }
 }
 
-/// A command for the quota group of a subvolume made by the restore stage: its
+/// A command for the quota group of a subvolume made after the main restore: its
 /// place, then the command, where `0/-` stands for the group of the ID it has
 /// here.  What an earlier attempt made is there already.
 const OF_ITS_GROUP: &str = r#"id=$(btrfs inspect-internal rootid "$1") || exit; shift 2
@@ -613,7 +613,7 @@ impl Builder<'_> {
     /// qgroups) and no rescan (simple quotas have none).  Their
     /// higher-level qgroups, members and limits are made in the format
     /// stage (AFTER false), but for the shared snapshots' level-0 qgroups,
-    /// which don't exist until the restore stage makes them (AFTER: how it
+    /// which don't exist until a later stage makes them (AFTER: how it
     /// marks a snapshot's steps, but not a live subvolume's).
     pub(super) fn btrfs_quota(
         &self,

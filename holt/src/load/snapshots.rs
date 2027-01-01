@@ -71,6 +71,9 @@ const BEGUN: &str = "btrfs.begun";
 pub const BEFORE_RESTART: &str = "BEFORE you restart";
 /// What the last `aside` left (`Left`).
 pub const LEFT: &str = "btrfs.left";
+/// The top levels, a line for each, whose snapshots are all made and whose list is gone,
+/// while another's is still there (`booted`).
+const ENDED: &str = "btrfs.ended";
 
 /// What the temporary names start with, but where the source has such a name
 /// (`free_prefix`).
@@ -794,7 +797,7 @@ impl Snap<'_> {
 
     /// Whether the archiver compares what a source file holds with the backup's
     /// blobs before it clones it, by a word of its `restore --help`, which the
-    /// restore stage has just written.  Up to rustic-bko 0.12.0+backotter.11 it
+    /// stage has just written.  Up to rustic-bko 0.12.0+backotter.11 it
     /// goes by the path and the size, so that a file of another version gave the
     /// restored one its contents, with exit status 0 (docs/design/btrfs-snapshots.md,
     /// "The wrong clone source").
@@ -1189,7 +1192,7 @@ fn is_its_btrfs(top: &Path, host: &dyn Host) -> Done {
 
 fn no_list(top: &Path) -> String {
     let at = top.join(state::NAME);
-    format!("{}: the restore stage made no such list", at.display())
+    format!("{}: the restore made no such list", at.display())
 }
 
 fn read_list(top: &Path) -> Done<Option<State>> {
@@ -1252,11 +1255,15 @@ fn begin(host: &dyn Host, top: &Path, backup: &str, paths: &[String]) -> Done {
 /// its word.  To take the word back would be worse: a restore could go over a system
 /// that is complete, and in use since.)
 fn booted(host: &dyn Host, tops: &[&Path]) -> Done {
-    let mut lists = Vec::new();
+    let (mut lists, mut gone, mut is_told) = (Vec::new(), Vec::new(), false);
     let marker = boot_marker();
     let marker = Path::new(&marker).file_name().unwrap_or_default();
+    let has_ended = host.run_dir().join(marker).exists();
     for top in tops {
-        let mut list = read_list(top)?.ok_or_else(|| no_list(top))?;
+        let Some(mut list) = read_list(top)? else {
+            gone.push(*top);
+            continue;
+        };
         if let Some(now) = host.backup().filter(|b| snapid::differ(&list.backup, b)) {
             return Err(format!(
                 "{}: it is of the restore of another backup, {}, not {now}",
@@ -1264,14 +1271,28 @@ fn booted(host: &dyn Host, tops: &[&Path]) -> Done {
                 list.backup
             ));
         }
-        if !list.booted && !host.run_dir().join(marker).exists() {
+        if !list.booted && !has_ended {
             return Err("the boot stage hasn't ended well: run that first".into());
         }
-        if !list.booted {
+        is_told |= list.booted;
+        if let Some(t) = list.changed.filter(|_| list.booted) {
+            // (A stop or a power cut in this stage left another.)
+            let set = fs::File::open(top).and_then(|f| f.set_modified(t));
+            set.map_err(of(top))?;
+        } else if !list.booted {
             list.booted = true;
+            list.changed = fs::metadata(top).and_then(|m| m.modified()).ok();
             lists.push((top, list));
         }
     }
+    // (After a restart one may be gone: close, which was cut off, deletes them one by one
+    // once every snapshot is made.)
+    if let Some(top) = gone.first().filter(|_| has_ended || !is_told) {
+        return Err(no_list(top));
+    }
+    let gone: String = gone.iter().map(|t| format!("{}\n", t.display())).collect();
+    let file = host.run_dir().join(ENDED);
+    fs::write(&file, gone).map_err(of(&file))?;
     lists
         .iter()
         .try_for_each(|(top, list)| save(host, top, list))
@@ -1393,6 +1414,12 @@ fn steps(args: &[String], host: &dyn Host) -> Done<u8> {
         return Err(format!(
             "{path}: a name that load gives a snapshot that isn't whole"
         ));
+    }
+    if s.is_late && read_list(&s.top)?.is_none() {
+        let all = fs::read_to_string(host.run_dir().join(ENDED)).unwrap_or_default();
+        if all.lines().any(|t| t == top) {
+            return Ok(0);
+        }
     }
     if s.is_late && verb != "aside" && !s.is_to_do(verb, is("--in-place"))? {
         return Ok(0);

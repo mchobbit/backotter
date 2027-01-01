@@ -52,8 +52,8 @@ pub struct Shared {
     /// `/etc`, one per slot: docs/design/aeon.md): made right after it,
     /// parents first, and filled by its restore.
     pub children: Vec<Child>,
-    /// It has a mount of its own (`Own`), at `backup`: the restore stage
-    /// mounts it there once it is made.
+    /// It has a mount of its own (`Own`), at `backup`: a live one
+    /// is mounted there once it is made.
     pub mounted: bool,
 }
 
@@ -147,7 +147,7 @@ pub struct Plan {
     pub shared: Vec<Shared>,
     /// The mounted snapshots that, made again as snapshots, would lose an ID
     /// something goes by: made by format and mounted by the mount stage, as
-    /// any subvolume, and filled by the restore stage before `shared`,
+    /// any subvolume, and filled after the main restore before `shared`,
     /// cloning what the live subvolume has.
     pub filled: Vec<Own>,
     /// Where the backup has the files beside a snapshot (by its path) that go
@@ -255,7 +255,7 @@ impl Plan {
         g
     }
 
-    /// The mounted snapshot that the restore stage makes, and so mounts, at
+    /// The mounted snapshot that is made after the main restore, at
     /// the mount point AT.
     pub fn made_later_at(&self, at: &str) -> Option<&Shared> {
         self.shared
@@ -974,7 +974,7 @@ fn live_first<'a>(
     [live, late]
 }
 
-/// The mounted snapshot O as one the restore stage makes, from its live
+/// The mounted snapshot O as one made after the main restore, from its live
 /// subvolume.
 fn of_own(o: &Own) -> Shared {
     Shared {

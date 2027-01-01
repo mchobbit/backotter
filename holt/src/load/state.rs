@@ -5,6 +5,7 @@
 //!
 //!   - `backup "ID"`: the backup that is restored, in `--snapshot`'s form;
 //!   - `booted`: the live system is complete.  Restore's and boot's start take it out;
+//!   - `changed SECONDS`: the top level's time of change before the first late one is made;
 //!   - `ours UUID`: a subvolume in a late snapshot's place that load may fill or replace:
 //!     it was there when restore began, or load left it there, empty;
 //!   - `begun UUID`: one of those that had no files when it was first filled;
@@ -19,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Its name in the top level.
 pub const NAME: &str = ".bko-holt-state";
@@ -37,12 +39,20 @@ const FIRST: &str = "bko-holt keeps this list while it restores this system, and
 pub struct State {
     pub backup: String,
     pub booted: bool,
+    pub changed: Option<SystemTime>,
     pub ours: BTreeSet<String>,
     pub begun: BTreeSet<String>,
     /// Those that load left empty: one with files has somebody else's.
     pub empty: BTreeSet<String>,
     /// Each one's path, by its UUID.
     pub whole: BTreeMap<String, String>,
+}
+
+/// The time that `changed` has, in seconds with nine decimals.
+fn time_of(text: &str) -> Option<SystemTime> {
+    let (secs, nanos) = text.split_once('.').filter(|(_, n)| n.len() == 9)?;
+    let since = Duration::new(secs.parse().ok()?, nanos.parse().ok()?);
+    UNIX_EPOCH.checked_add(since)
 }
 
 impl State {
@@ -72,6 +82,7 @@ impl State {
             match word {
                 "backup" => backup = quoted(rest),
                 "booted" => out.booted = true,
+                "changed" => out.changed = time_of(rest),
                 "ours" => _ = out.ours.insert(rest.into()),
                 "begun" => _ = out.begun.insert(rest.into()),
                 "empty" => _ = out.empty.insert(rest.into()),
@@ -93,6 +104,10 @@ impl State {
         let mut out = format!("{FIRST}\nbackup {}\n", quoted(&self.backup));
         if self.booted {
             out += "booted\n";
+        }
+        let since = self.changed.and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        if let Some(t) = since {
+            let _ = writeln!(out, "changed {}.{:09}", t.as_secs(), t.subsec_nanos());
         }
         for (word, all) in [
             ("ours", &self.ours),

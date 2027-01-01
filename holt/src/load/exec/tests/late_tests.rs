@@ -25,6 +25,8 @@ struct Restore {
     /// The step that a stop comes with (bko-rescue's), or a signal that ends it.
     stops: Option<&'static str>,
     killed: Option<&'static str>,
+    /// The kernel's mounts once the mount stage has run.
+    mounts: String,
 }
 
 impl Restore {
@@ -59,6 +61,7 @@ impl Restore {
             fails: &[],
             stops: None,
             killed: None,
+            mounts: MOUNTS.into(),
         };
         r.s = r.sys(Some("/dev/vdb3"));
         r
@@ -100,7 +103,7 @@ impl Restore {
             if text.contains("umount --recursive /mnt/bko-target;") {
                 self.t.file(MOUNTINFO, "");
             } else if text.contains(" /dev/vdb3 /mnt/bko-target\n") {
-                self.t.file(MOUNTINFO, MOUNTS);
+                self.t.file(MOUNTINFO, self.mounts.as_str());
             } else if text.contains(" 1a2b3c4d /mnt/bko-target") {
                 self.t.file("/mnt/bko-target/etc/fstab", "");
                 self.t.file("/mnt/bko-target/etc/os-release", "ID=debian\n");
@@ -114,7 +117,7 @@ impl Restore {
             }
             let (code, out) = if self.fails.iter().any(|x| text.contains(x)) {
                 (Some(1), "no such luck".to_string())
-            } else if text.contains(" list-end ") {
+            } else if text.contains(" list-end ") && self.b.disks.is_none() {
                 // (`LIST_END` itself: sharing's own test.)
                 let own = c.argv.iter().position(|a| a == crate::load::shtools::RUN).unwrap();
                 self.b.run(&Cmd::new(&c.argv[own + 1..]))
@@ -213,7 +216,7 @@ fn one_in_the_middle_of_a_chain_fails() {
     let kept = ".bko-holt-unfinished-259";
     assert_eq!(r.b.names(), [kept, "@home", "@s"]);
     let why = "error: connection lost";
-    let first = err.find("snapshots: WARNING: a btrfs snapshot, the restore goes on without it: @s/2");
+    let first = err.find("snapshots: WARNING: a btrfs snapshot, load goes on without it: @s/2");
     let last = err.find(&format!(
         "WARNING:   @s/2: failed: {why}; what could be restored is in {kept}\n"
     ));

@@ -135,7 +135,7 @@ mount -t btrfs -o subvolid=5,noatime /dev/sdq3 /run/bko-holt/btrfs/bc000000-0000
 # btrfs bc000000-0000-4000-8000-000000000004: a list of the snapshots that are made after boot, with what is in their places now
 bko-holt btrfs-snapshot list-begin /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 latest @/.snapshots/2/snapshot
 umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-# btrfs bc000000-0000-4000-8000-000000000004: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)
+# btrfs bc000000-0000-4000-8000-000000000004: the read-only shared snapshots an earlier run made, writable for the restore again (none on a first run)
 sh -c 'mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 && mount -t btrfs -o subvolid=5,noatime /dev/sdq3 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 || exit; s=0; for d in /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004/@/.snapshots/2/snapshot; do if [ -d "$d" ] && [ "$(stat -c %i "$d")" = 256 ]; then btrfs property set -ts "$d" ro false || s=1; fi; done; umount /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 || exit; exit $s'
 # snapshot latest of /srv/bko-repo, with BackOtter's restore flags
 RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob-file /run/bko-holt/restore.globs latest /mnt/bko-target
@@ -194,7 +194,6 @@ bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/
 mkdir -p /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 # btrfs bc000000-0000-4000-8000-000000000004: its shared snapshots (noatime: reading them changes nothing)
 mount -t btrfs -o subvolid=5,noatime /dev/sdq3 /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
-touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.bc000000-0000-4000-8000-000000000004
 # the system can start: the lists say so, also after a restart; only the snapshots are still to be made
 bko-holt btrfs-snapshot list-booted /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004
 mkdir -p -m 700 /run/bko-holt
@@ -204,6 +203,7 @@ cat > /run/bko-holt/archiver-profile.toml <<'EOF'
 EOF
 # the archiver's restore --exact and --target-metadata, for the btrfs snapshots and aliases
 sh -c 'rustic-bko restore --help > /run/bko-holt/restore.help 2>&1; grep -q -- '\''--exact'\'' /run/bko-holt/restore.help && grep -q -- '\''--target-metadata'\'' /run/bko-holt/restore.help || { echo "rustic-bko has no restore --exact and --target-metadata, which this layout'\''s btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer" >&2; exit 1; }'
+touch -r /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 /run/bko-holt/times.bc000000-0000-4000-8000-000000000004
 # @/.snapshots/2/snapshot: a snapshot of @/.snapshots/1/snapshot (ID 265, as on the source), under a temporary name until it is made exact
 # if one of its steps fails, go on with the next one, and once all are made: bko-holt btrfs-snapshot aside /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/2/snapshot 265 --late --new-id 265 --ro --beside info.xml --beside grub-snapshot.cfg
 bko-holt btrfs-snapshot make /run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004 @/.snapshots/2/snapshot 265 --late --new-id 265 --base @/.snapshots/1/snapshot

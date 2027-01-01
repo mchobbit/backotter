@@ -433,7 +433,7 @@ fn leaves_the_snapshots_to_the_restore_stage() {
     ] {
         let b = plan(changes);
         let made = format!(
-            "the snapshots {} are made by the restore stage",
+            "the snapshots {} are made only with --repo",
             snapshots.join(", ")
         );
         assert!(

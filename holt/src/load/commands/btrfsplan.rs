@@ -579,7 +579,7 @@ impl Builder<'_> {
             if by_hand && !plan.shared.is_empty() {
                 let list: Vec<&str> = plan.shared.iter().map(|x| x.path.as_str()).collect();
                 self.notes.push(format!(
-                    "btrfs {uuid}: the snapshots {} are made by the restore stage, with --repo; to restore by hand, give --btrfs-snapshots copy (format then makes them, for a restore in full)",
+                    "btrfs {uuid}: the snapshots {} are made only with --repo; to restore by hand, give --btrfs-snapshots copy (format then makes them, for a restore in full)",
                     list.join(", ")
                 ));
             }

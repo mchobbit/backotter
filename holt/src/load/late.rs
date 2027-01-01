@@ -1,8 +1,8 @@
-//! The steps of the restore stage that make a btrfs's snapshots, once the live
-//! system is restored (docs/design/btrfs-snapshots.md, "When a snapshot
-//! fails").  One that fails doesn't end the stage: the others are made, then what
-//! is there of it is put aside or deleted, and the boot stage still makes the live
-//! system start.  The run names each such snapshot as it fails and again at its
+//! The steps that make a btrfs's snapshots, once the live system is restored: its own
+//! in the restore stage, the others after boot, in the snapshots stage
+//! (docs/design/btrfs-snapshots.md, "When a snapshot fails").  One that fails doesn't
+//! end the stage: the others are made, then what is there of it is put aside or
+//! deleted.  The run names each such snapshot as it fails and again at its
 //! end, and ends with exit status 7 (`EXIT_SNAPSHOTS`).  Where the snapshot is a
 //! part of the live system (`Late::is_live`), or the step has no such mark
 //! (`Cmd::late`), its failure ends the stage, as any other's.  Not so where the
@@ -10,7 +10,7 @@
 //! if that fails does the stage end).  Nor where its ID isn't the one that a line of
 //! fstab goes by (`Kind::Id`).
 //!
-//! Without room for one, no other is made on that btrfs: the boot stage needs
+//! Without room for one, no other is made on that btrfs: the system needs
 //! some, and what is there of a snapshot that lacks files is of no use.  The live
 //! system's are made before all others, so none of those takes their room.
 //!

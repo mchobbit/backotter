@@ -2209,6 +2209,9 @@ fn run_core(
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
         out += &format!("# ---- {} ----\n", s.name());
+        if opts.commit && s == Stage::Snapshots {
+            out += "# The system is complete and can start.  Now its other snapshots.\n";
+        }
         ev.emit(
             jsonout::event("stage")
                 .set("stage", s.name())
@@ -3475,6 +3478,7 @@ fn run_core(
     // The snapshots that aren't there, this run's stages' or an
     // earlier one's: a run that was to restore them didn't do all of it.
     let missing = left_out.unwrap_or_else(|| status::missing_snapshots(layout, &p.mapping, sys));
+    let lacks = missing.as_ref().is_some_and(Missing::is_failure);
     if let Some(m) = missing.filter(|_| opts.commit) {
         let is_booted = sys.exists(&status::boot_marker());
         let text = missing_text(&m, is_booted, !p.built.late.is_empty());
@@ -3492,6 +3496,16 @@ fn run_core(
             let f = jsonout::failed_event(Some(at.name()), None, code, None, &none, &text, log_at);
             ev.fail_with(EXIT_SNAPSHOTS, f.set("missing", m.json()), t0);
             return (EXIT_SNAPSHOTS, out, err);
+        }
+    }
+    // Stopped after boot, or closed then: what is still to come.
+    let ends = stages.contains(&Stage::Boot) || stages.contains(&Stage::Close);
+    if opts.commit && ends && !lacks && !p.built.late.is_empty() {
+        let r = status::read(layout, opts, sys);
+        let text = r.snapshots.as_ref().and_then(|s| s.to_come(r.openable));
+        if let Some(text) = text {
+            log_line(&mut log, &format!("note: {text}"));
+            out += &format!("\n# {text}\n");
         }
     }
     ev.end(EXIT_OK, false, t0);
@@ -4475,7 +4489,7 @@ fn missing_text(m: &Missing, is_booted: bool, has_stage: bool) -> String {
 }
 
 /// What to do about snapshots that are missing where they have a stage of their own.
-const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
+const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
 
 /// What to do where a run could go over a system in use (`status::in_doubt`).
 const IN_DOUBT: &str = ".  So nothing more was run.  Where the disks are encrypted, or hold LVM, RAID or a pool, run --only open first.  To restore over that system all the same: --only mount, --only restore, then --through close.  To start again: --only partition with --erase, then --through close";
@@ -4519,7 +4533,7 @@ fn snapshot_failed(
     let what = if x.is_absent {
         "a btrfs snapshot isn't made"
     } else {
-        "a btrfs snapshot, the restore goes on without it"
+        "a btrfs snapshot, load goes on without it"
     };
     let text = format!("WARNING: {what}: {}", x.text());
     log_line(log, &text);
@@ -9317,7 +9331,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(checks, 1);
+        // (The snapshots stage may run alone, so it has its own.)
+        assert_eq!(checks, 2);
         assert_eq!(
             failure_code(
                 &Cmd::write_file("/x", String::new()),

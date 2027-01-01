@@ -18,6 +18,7 @@ fn list() -> State {
     State {
         backup: "abcd1234:/mnt/src".into(),
         booted: true,
+        changed: Some(UNIX_EPOCH + Duration::new(1_000_000_000, 7)),
         ours: set(&["u1", "u2"]),
         begun: set(&["u2"]),
         empty: set(&["u1"]),
@@ -65,6 +66,7 @@ fn what_is_half_written() {
         assert!(got.ours.is_subset(&all.ours) && got.begun.is_subset(&all.begun));
         assert!(got.empty.is_subset(&all.empty));
         assert!(got.whole.is_empty(), "{end}");
+        assert!(got.changed.is_none() || got.changed == all.changed);
     }
     assert!(State::parse(&text.replace("\nbooted\n", "\nboo\n")).is_some_and(|s| !s.booted));
     let t = TempDir::new("state-odd");
@@ -164,9 +166,15 @@ fn what_the_stages_write() {
     fails(&b, &as_if("abcd1234"), "run that first");
     b.write("run/bko-holt/boot.done", "");
     runs(&b, &as_if("abcd1234"));
-    // After a restart the lists' own word is enough.
+    // After a restart the lists' own word is enough, and a stop has changed the time.
     fs::remove_file(b.path("run/bko-holt/boot.done")).unwrap();
+    let time = || fs::metadata(b.path(TOP)).unwrap().modified().unwrap();
+    let was = time();
+    fs::create_dir(b.top("x")).unwrap();
+    fs::remove_dir(b.top("x")).unwrap();
+    assert!(read(&b).changed == Some(was) && time() != was);
     runs(&b, &as_if("abcd1234"));
+    assert_eq!(time(), was);
     assert!(read(&b).booted && State::read(&second).unwrap().unwrap().booted);
     runs(&b, &both("list-boot"));
     assert!(!read(&b).booted && !State::read(&second).unwrap().unwrap().booted);
@@ -180,6 +188,33 @@ fn what_the_stages_write() {
     assert_eq!(b.names(), ["@rootfs", "@s"]);
     b.write("other-fs", "");
     fails(&b, &of_lists("list-boot", &[]), "isn't mounted there");
+}
+
+/// Close was cut off between two lists: the btrfs without one is finished, and the
+/// stage's steps leave it alone.  In the session that ran boot both must be there.
+#[test]
+fn close_was_cut_off_between_two_lists() {
+    let b = bench("one-gone");
+    let place = "/run/bko-holt/btrfs/second";
+    fs::create_dir_all(b.path(place)).unwrap();
+    let list = State {
+        backup: "abcd1234".into(),
+        booted: true,
+        ..State::default()
+    };
+    list.write(&b.path(place)).unwrap();
+    State::delete(&b.path(TOP)).unwrap();
+    let begins = of_lists("list-booted", &[place]);
+    b.write("run/bko-holt/boot.done", "");
+    fails(&b, &begins, "made no such list");
+    fails(&b, &step("make", &[]), "made no such list");
+    fs::remove_file(b.path("run/bko-holt/boot.done")).unwrap();
+    runs(&b, &begins);
+    for c in all_steps() {
+        runs(&b, &c);
+    }
+    assert_eq!(b.names(), ["@rootfs", "@s"]);
+    assert!(b.id(SLOT).is_none() && b.log("restore").is_empty());
 }
 
 /// A late one goes by the list in the btrfs alone, and is whole after a restart too.

@@ -427,17 +427,26 @@ impl<'a> Snapshots<'a> {
                 "btrfs {}: its shared snapshots (noatime: reading them changes nothing)",
                 self.of.uuid
             )),
-            // (The temporary names change its times.)
-            Cmd::new(&["touch", "-r", self.top, &self.times()]),
         ];
         if !self.is_late {
-            return steps.to_vec();
+            return [steps.to_vec(), vec![self.keep_times()]].concat();
         }
-        self.mark.set(&mut steps[..2], None, Kind::Opens);
-        self.mark.set(&mut steps[2..], None, Kind::Other);
+        self.mark.set(&mut steps, None, Kind::Opens);
         let mut off: Vec<Cmd> = self.holders_ro(false).into_iter().collect();
         self.mark.set(&mut off, None, Kind::Other);
         [steps.to_vec(), off].concat()
+    }
+
+    /// The step that keeps the top level's times, which the temporary names change.  (In
+    /// the snapshots stage it comes once the list has given back those from before a
+    /// stop.)
+    fn keep_times(&self) -> Cmd {
+        let mut step = [Cmd::new(&["touch", "-r", self.top, &self.times()])];
+        if self.is_late {
+            self.mark.set(&mut step, None, Kind::Other);
+        }
+        let [step] = step;
+        step
     }
 
     fn closing(&self) -> Vec<Cmd> {
@@ -577,13 +586,12 @@ impl<'a> Snapshots<'a> {
 }
 
 impl<'a> Builder<'a> {
-    /// The read-only flags an earlier attempt of this stage set on the
-    /// shared snapshots (and their children) it made, taken off before the
-    /// main restore: that sets the owner, mode and times of each snapshot's
-    /// own directory (only what is in it is left out), which a read-only
-    /// subvolume refuses (EROFS), and the snapshot's exact restore writes in
-    /// it.  The stage sets them again at its end.  Nothing is there on a
-    /// first run; this is for Try again and Go on after a reboot (audit
+    /// The read-only flags an earlier run set on the shared snapshots (and
+    /// their children) it made, taken off before the main restore: that sets
+    /// the owner, mode and times of each snapshot's own directory (only what is
+    /// in it is left out), which a read-only subvolume refuses (EROFS), and the
+    /// snapshot's exact restore writes in it.  They are set again once each is
+    /// made.  Nothing is there on a first run; this is for Try again and Go on after a reboot (audit
     /// meta-3).  The top level is mounted for it, and unmounted again
     /// whatever happens.
     pub(super) fn shared_ro_off(&mut self) -> Vec<Cmd> {
@@ -621,15 +629,14 @@ impl<'a> Builder<'a> {
             let script = Cmd::sh(&script, &mut out);
             out.push(
                 script.why(format!(
-                    "btrfs {uuid}: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)"
+                    "btrfs {uuid}: the read-only shared snapshots an earlier run made, writable for the restore again (none on a first run)"
                 )),
             );
         }
         out
     }
 
-    /// The plan of the btrfs UUID, if the restore stage makes or fills
-    /// snapshots of it.
+    /// The plan of the btrfs UUID, if load makes or fills snapshots of it.
     fn late_plan(&self, uuid: &str) -> Option<Plan> {
         let plan = self.btrfs.get(uuid)?;
         (!plan.shared.is_empty() || !plan.filled.is_empty()).then(|| plan.clone())
@@ -837,6 +844,7 @@ impl<'a> Builder<'a> {
         ready.insert(0, Cmd::new(&args).why("the system can start: the lists say so, also after a restart; only the snapshots are still to be made"));
         for_all(&mut ready);
         out.extend(ready);
+        out.extend(all.iter().map(Snapshots::keep_times));
         for snapshots in &all {
             out.extend(self.fill_snapshots(&prefix, snapshots));
             out.extend(snapshots.closing());

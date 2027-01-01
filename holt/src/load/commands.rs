@@ -181,8 +181,8 @@ pub struct Built {
     pub filesystems: Vec<(String, String, Option<String>)>,
     pub datasets: Vec<String>,
     pub mount_points: Vec<String>,
-    /// Those of them that the restore stage mounts, not the mount stage:
-    /// mounted snapshots, which it makes (docs/design/btrfs-snapshots.md).
+    /// Those of them that the mount stage mounts only if they are there:
+    /// mounted snapshots, which a later stage makes (docs/design/btrfs-snapshots.md).
     pub mounted_later: Vec<String>,
     /// The keys it asks for (`KeyAsk`), in the order it meets them.
     pub keys: Vec<KeyAsk>,

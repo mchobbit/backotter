@@ -1294,7 +1294,7 @@ pub(crate) fn read_as<'a>(
     // boot environments and the tree ESPs first).
     let boot_ran = boot_began_here(layout, &mapping, sys);
     let mut unmounted = tree_unmounted(&unmounted_all, &opts.target, be_dir, bes_apart || boot_ran);
-    // Mounted snapshots that aren't there yet: the restore stage mounts them.
+    // Mounted snapshots that weren't there yet as the mount stage ran.
     let later = |p: &String| built.mounted_later.contains(p) && unmounted_all.contains(p);
     unmounted.retain(|p| !later(p));
     // openKylin's mount points its physical root lacks (load/ostree.rs
@@ -2002,6 +2002,8 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     if unsure {
         out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
     }
+    let to_come = r.snapshots.as_ref().and_then(|s| s.to_come(r.openable));
+    out.extend(to_come.map(|text| format!("# {text}\n")));
     match next {
         None if unsure => out += "next: nothing that can be seen from here\n",
         None => out += "next: nothing; every stage is done\n",

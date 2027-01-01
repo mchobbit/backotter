@@ -539,6 +539,34 @@ fn how_to_make_them_later() {
     }
 }
 
+/// A run that ends after boot, or closes then, says what is still to come, and so does
+/// status; one that makes the snapshots says nothing of it.
+#[test]
+fn what_is_still_to_come() {
+    let mut r = Restore::new("stage-to-come", chain());
+    let log = r.t.p(&format!("{RUN_DIR}/log/load.log"));
+    let said = |r: &Restore, how: &[&str]| {
+        let _ = std::fs::remove_file(&log);
+        assert_eq!(r.load(how).0, EXIT_OK, "{how:?}");
+        let log = std::fs::read_to_string(&log).unwrap();
+        log.lines().filter(|l| l.contains("The system is complete")).map(str::to_string).collect::<Vec<_>>()
+    };
+    let (how, until) = ("To make them: this load with --repo and --through close.", "before you restart");
+    assert!(said(&r, &["--through", "restore"]).is_empty());
+    for run in [&["--through", "boot"], &["--only", "close"]] {
+        let text = said(&r, run);
+        assert!(text.len() == 1 && text[0].contains(how) && text[0].contains(until), "{run:?}: {text:?}");
+        let status = r.status_text();
+        assert!(status.contains(how) && status.contains(until), "{status}");
+    }
+    r.restart();
+    r.has("/dev/vdb3", Some(&list("1a2b3c4d", true, &[])));
+    let status = r.status_text();
+    assert!(status.contains(how) && !status.contains(until), "{status}");
+    assert!(said(&r, &["--through", "close"]).is_empty());
+    assert!(!r.status_text().contains(how));
+}
+
 /// The stage comes after boot, and needs the backup.
 #[test]
 fn boot_first() {
@@ -617,3 +645,6 @@ fn prints_the_list() {
     std::fs::create_dir(&at).unwrap();
     assert_eq!(said("true"), (true, "\n".into()));
 }
+
+#[path = "loop_tests.rs"]
+mod loop_tests;

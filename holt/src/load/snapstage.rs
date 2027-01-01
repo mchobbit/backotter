@@ -141,6 +141,21 @@ impl Seen {
         ))
     }
 
+    /// What to say while the system is complete and not all its snapshots are made.
+    /// OPENS: what they are in is closed.
+    pub fn to_come(&self, opens: bool) -> Option<String> {
+        let open = if opens { "--only open, then " } else { "" };
+        // (Before the stage begins no list says that the system is complete.)
+        let until = if self.is_booted {
+            ""
+        } else {
+            "  Do that before you restart this rescue system: after a restart load may not know that the system is complete, and restore it again."
+        };
+        self.is_due.then(|| {
+            format!("The system is complete and can start, but not all its btrfs snapshots are made yet.  To make them: {open}this load with --repo and --through close.{until}")
+        })
+    }
+
     /// Those that FAILED, by this session's marks, and those still to be made.
     pub fn missing(&self, failed: Option<Missing>) -> Option<Missing> {
         let mut m = failed.unwrap_or_default();

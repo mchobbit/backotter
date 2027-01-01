@@ -156,7 +156,7 @@ mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit
 made=
 [ ! -d "$top/$path" ] || [ "$(stat -c %i "$top/$path")" != 256 ] || [ -z "$(ls -A "$top/$path")" ] || made=y
 umount "$top" || exit
-if [ -n "$made" ]; then "$@"; else echo "$path: not made yet: the restore stage makes and mounts it"; fi"#;
+if [ -n "$made" ]; then "$@"; else echo "$path: not made yet: a later stage makes it"; fi"#;
 
 impl Builder<'_> {
     /// The type the mount stage mounts fstab entry E (at FILE, on SRC) with:
@@ -1140,7 +1140,7 @@ impl Builder<'_> {
     }
 
     /// The mount stage's command for C, the mount at P, where that is a
-    /// mounted snapshot's that the restore stage makes: only if it is there,
+    /// mounted snapshot's that a later stage makes: only if it is there,
     /// as after a restart of the rescue system.  Its directory stays empty
     /// till then: the main restore leaves it out.
     fn mount_if_made(&mut self, p: &str, c: &Cmd) -> Option<Cmd> {
@@ -1155,7 +1155,7 @@ impl Builder<'_> {
         let mut args = vec![dev, btrfs_top(&uuid), path.clone(), RUN.to_string()];
         args.extend(c.argv.iter().cloned());
         Some(Cmd::script(MOUNT_IF_MADE, &args).why(format!(
-            "{path}: made by the restore stage, which mounts it here then; mounted now only if an earlier restore stage made it"
+            "{path}: a snapshot that a later stage makes; mounted now only if an earlier run made it"
         )))
     }
 }

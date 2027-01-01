@@ -1166,6 +1166,7 @@ impl Layout {
         if let Some(e) = impossible_numbers(&v) {
             return Err(e);
         }
+        super::toprow::set_apart(&mut v);
         crate::wholedisk::fat_layout(&mut v);
         super::seeds::without_label(&mut v);
         let disks = read_disks(&v)?;

@@ -199,8 +199,9 @@ struct Entry {
     grow: u64,
     /// The variant's own arguments to load (+reformat-TYPE's --reformat /=TYPE).
     extra: Vec<String>,
-    /// +espfmt: the dump with its ESPs unimaged (`espfmt()`).
-    unimaged: bool,
+    /// A variant's name: "espfmt" and "toprow" edit GUEST's dump (the functions
+    /// of those names).
+    variant: String,
 }
 
 impl Entry {
@@ -272,7 +273,7 @@ fn entries(corpus: &Path) -> Result<Vec<Entry>, String> {
             plan: corpus.join(g).join("plan.txt"),
             grow: 0,
             extra: vec![],
-            unimaged: false,
+            variant: String::new(),
         })
         .collect();
     let listed = match std::fs::read_to_string(corpus.join("variants.txt")) {
@@ -298,7 +299,7 @@ fn entries(corpus: &Path) -> Result<Vec<Entry>, String> {
             continue;
         };
         let (grow, extra) = match v {
-            "bigger" | "espfmt" => (if v == "bigger" { BIGGER } else { 0 }, vec![]),
+            "bigger" | "espfmt" | "toprow" => (if v == "bigger" { BIGGER } else { 0 }, vec![]),
             // A tree whose load has no --reformat (the #16 replay's older
             // ones) can't plan these: they're skipped, not failed.
             "reformat-xfs" | "reformat-ext4" | "reformat-btrfs"
@@ -317,7 +318,7 @@ fn entries(corpus: &Path) -> Result<Vec<Entry>, String> {
                 ],
             ),
             _ => {
-                bad.push(format!("variants.txt: {l}: only +bigger, +espfmt and +reformat-TYPE have golden plans (+oneshot plans as its guest does)"));
+                bad.push(format!("variants.txt: {l}: only +bigger, +espfmt, +toprow and +reformat-TYPE have golden plans (+oneshot plans as its guest does)"));
                 continue;
             }
         };
@@ -332,7 +333,7 @@ fn entries(corpus: &Path) -> Result<Vec<Entry>, String> {
             plan: d.join(format!("plan+{v}.txt")),
             grow,
             extra,
-            unimaged: v == "espfmt",
+            variant: v.to_string(),
         });
     }
     for k in kept.iter().filter(|k| !listed.contains(k)) {
@@ -354,9 +355,12 @@ fn entries(corpus: &Path) -> Result<Vec<Entry>, String> {
 fn plan_entry(e: &Entry) -> Result<(String, Check), String> {
     let mut text =
         std::fs::read_to_string(&e.dump).map_err(|x| format!("{}: {x}", e.dump.display()))?;
-    if e.unimaged {
-        text = espfmt(&text).map_err(|x| format!("{}: {x}", e.name))?;
+    text = match e.variant.as_str() {
+        "espfmt" => espfmt(&text),
+        "toprow" => toprow(&text),
+        _ => Ok(text),
     }
+    .map_err(|x| format!("{}: {x}", e.name))?;
     let dump =
         json::parse(&text).map_err(|x| format!("{}: not JSON: {}", e.dump.display(), x.message))?;
     let p = if e.extra.is_empty() {
@@ -402,6 +406,79 @@ fn espfmt(text: &str) -> Result<String, String> {
         return Err("+espfmt: the dump has no ESP image (esp_image) to leave out".into());
     }
     Ok(v.compact())
+}
+
+/// +toprow's dump: GUEST's, with a row in `storage.backup_sources` for each btrfs
+/// (docs/design/unreached-subvolumes.md): its backup has the top level too, but
+/// for the subvolumes that were mounted.  A dump without a btrfs is an error.
+fn toprow(text: &str) -> Result<String, String> {
+    let mut v = json::parse(text).map_err(|x| format!("not JSON: {}", x.message))?;
+    let all = v.at(&["storage", "btrfs"]).and_then(Value::as_array);
+    let row = |fs: &Value| {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+        let uuid = text(fs.get("uuid"));
+        let mounted = fs.get("mounted_subvolumes").and_then(Value::as_array);
+        let mounted = mounted.into_iter().flatten().map(|m| text(m.get("subvol")));
+        let mount = json::Obj::new()
+            .set("device", format!("UUID={uuid}"))
+            .set("fstype", "btrfs")
+            .set("options", "ro,noatime,subvolid=5");
+        json::Obj::new()
+            .set("path", format!("/.bko-holt/btrfs/{uuid}"))
+            .set("from", Value::Null)
+            .set("device", text(fs.at(&["devices", "0"])))
+            .set("fstype", "btrfs")
+            .set("source", Value::Null)
+            .set("subvol", "/")
+            .set("mount", mount.build())
+            .set("exclude", mounted.collect::<Vec<String>>())
+            .build()
+    };
+    let rows: Vec<Value> = all.into_iter().flatten().map(row).collect();
+    let sources = v.at_mut(&["storage", "backup_sources"]);
+    match sources.and_then(Value::as_array_mut) {
+        Some(sources) if !rows.is_empty() => sources.extend(rows),
+        _ => return Err("+toprow: the dump has no btrfs, or no backup_sources".into()),
+    }
+    Ok(v.compact())
+}
+
+/// A row makes no difference to what load does, whichever the system: nothing but
+/// the notes on what the backup has changes.
+#[test]
+fn golden_a_row_changes_the_notes_alone() {
+    let told = [
+        "the backup also has",
+        "made empty, the backup having none of",
+        "not in the backup; not made",
+    ];
+    let is_told = |l: &str| l.starts_with("#   - ") && told.iter().any(|t| l.contains(t));
+    let without_notes = |text: &str| -> Vec<String> {
+        let lines = text.lines().filter(|l| !is_told(l));
+        lines.map(str::to_string).collect()
+    };
+    let (mut with_row, mut told_of) = (Vec::new(), 0);
+    for e in entries(&corpus_dir())
+        .unwrap()
+        .iter()
+        .filter(|e| e.is_guest())
+    {
+        let text = std::fs::read_to_string(&e.dump).unwrap();
+        let Ok(edited) = toprow(&text) else {
+            continue;
+        };
+        let was = common::golden_text(&common::plan(&text, 0).unwrap());
+        let now = common::golden_text(&common::plan(&edited, 0).unwrap());
+        assert_eq!(without_notes(&now), without_notes(&was), "{}", e.name);
+        told_of += usize::from(now.contains(told[0]));
+        with_row.push(e.name.clone());
+    }
+    println!(
+        "{told_of} of {} plans name the row's files: {}",
+        with_row.len(),
+        with_row.join(", ")
+    );
+    assert!(told_of > 5, "{with_row:?}");
 }
 
 /// How a plan differs from the one kept.

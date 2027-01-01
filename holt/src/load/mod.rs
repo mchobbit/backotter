@@ -88,6 +88,7 @@ pub mod status;
 pub mod steamos;
 pub mod target;
 pub mod tinyhat;
+pub(crate) mod toprow;
 pub mod transactional;
 pub mod treestate;
 pub(crate) mod trial;
@@ -1322,7 +1323,7 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
         };
         (exit, out, line + "\n")
     };
-    let json = match crate::json::parse(layout_text) {
+    let mut json = match crate::json::parse(layout_text) {
         Ok(v) => v,
         Err(e) => {
             return refuse(
@@ -1332,6 +1333,7 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
             );
         }
     };
+    toprow::set_apart(&mut json);
     // --reformat: every stage works from the edited layout (reformat.rs).
     let json = if opts.reformats.is_empty() {
         json

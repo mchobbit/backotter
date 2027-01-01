@@ -30,3 +30,8 @@ void-musl+reformat-xfs
 # golden-only, not HoltTest2 cells.  omnios58 is BIOS, oi2610 UEFI.
 omnios58+espfmt
 oi2610+espfmt
+# +toprow plans GUEST's dump with a row for its btrfs's top level in
+# storage.backup_sources (docs/design/unreached-subvolumes.md): a backup that
+# has what no mount showed too, here Timeshift's snapshots.  Golden-only, not a
+# HoltTest2 cell.
+biglinux+toprow

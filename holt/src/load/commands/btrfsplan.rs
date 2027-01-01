@@ -8,6 +8,7 @@ use crate::json::Value;
 use crate::load::layout::may_mount_btrfs;
 use crate::load::shared::{self, Mount, Own, Plan, Sub};
 use crate::load::snapshots;
+use crate::load::toprow::{self, TopRow};
 use crate::mounts::{last_value, split_options};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -220,16 +221,22 @@ struct LeftOut {
 }
 
 /// What the notes say of LEFT, the subvolumes of the btrfs UUID that aren't
-/// made; MOUNTS: that btrfs's.
-fn not_made_notes(uuid: &str, left: &[LeftOut], mounts: &[Mount]) -> Vec<String> {
+/// made; MOUNTS: that btrfs's.  (`row_note` names those that are `IN_ROW`.)
+fn not_made_notes(
+    uuid: &str,
+    left: &[LeftOut],
+    in_row: &BTreeSet<&str>,
+    mounts: &[Mount],
+) -> Vec<String> {
     // autorewritten
-    let names = |kind| -> BTreeSet<&str> {
-        let its = left.iter().filter(|x| x.kind == kind);
+    let names = |kind, is_told: &dyn Fn(&LeftOut) -> bool| -> BTreeSet<&str> {
+        let its = left.iter().filter(|x| x.kind == kind && is_told(x));
         its.map(|x| x.name.as_str()).collect()
     };
+    let is_lacking = |x: &LeftOut| !in_row.contains(x.path.as_str());
     let list = |names: &BTreeSet<&str>| names.iter().copied().collect::<Vec<_>>().join(", ");
     let mut notes = Vec::new();
-    let snapshots = names(NotMade::Timeshift);
+    let snapshots = names(NotMade::Timeshift, &is_lacking);
     if !snapshots.is_empty() {
         let n = snapshots.len();
         let (s_, verb) = if n == 1 { ("", "is") } else { ("s", "are") };
@@ -240,7 +247,7 @@ fn not_made_notes(uuid: &str, left: &[LeftOut], mounts: &[Mount]) -> Vec<String>
     }
     // Each job holds two or three subvolumes (saved, root, displaced): the
     // note counts jobs.
-    let jobs = names(NotMade::NobaraUpdater);
+    let jobs = names(NotMade::NobaraUpdater, &is_lacking);
     if !jobs.is_empty() {
         let n = jobs.len();
         let (s_, their) = if n == 1 { ("", "its") } else { ("s", "their") };
@@ -248,8 +255,9 @@ fn not_made_notes(uuid: &str, left: &[LeftOut], mounts: &[Mount]) -> Vec<String>
             "btrfs {uuid}: {n} nobara-updater recovery job{s_} ({}): {their} snapshots are not in the backup; not made",
             list(&jobs)
         ));
-        notes.extend(dead_entries_note(uuid, &jobs, mounts));
     }
+    let jobs = names(NotMade::NobaraUpdater, &|_| true);
+    notes.extend(dead_entries_note(uuid, &jobs, mounts));
     notes
 }
 
@@ -320,6 +328,26 @@ fn recovery_root_note(uuid: &str, mounts: &[Mount], empty: &[String]) -> Option<
     ))
 }
 
+/// The note on what the backup has in ROW of the btrfs UUID, which isn't restored yet.
+/// SUBS: each subvolume that is in it, and whether it is made.
+fn row_note(uuid: &str, row: &TopRow, subs: &[(&str, bool)]) -> String {
+    let how = |is_made: bool| if is_made { "made empty" } else { "not made" };
+    let subs = subs.iter();
+    let subs: Vec<String> = subs
+        .map(|(path, is_made)| format!("{path} ({})", how(*is_made)))
+        .collect();
+    let and = match subs.len() {
+        0 => "",
+        1 => ", and the subvolume ",
+        _ => ", and the subvolumes ",
+    };
+    format!(
+        "btrfs {uuid}: the backup also has, at {}, what no mount showed when it was made: the files of the top level itself{and}{}. This bko-holt doesn't restore them yet: they stay in the backup",
+        row.at,
+        subs.join(", ")
+    )
+}
+
 impl Builder<'_> {
     /// Each btrfs's plan of shared snapshots (shared.rs), from its
     /// subvolumes and the mounts the mount stage makes of it; with
@@ -346,6 +374,11 @@ impl Builder<'_> {
             let plan = self.btrfs_plan(&fs);
             self.btrfs.insert(uuid.to_string(), plan);
         }
+        for at in toprow::of_no_btrfs(&self.layout.v) {
+            self.notes.push(format!(
+                "the backup also has files at {at}, of a btrfs that this restore doesn't make: they aren't restored"
+            ));
+        }
     }
 
     /// The plan of FS, with the notes on it.
@@ -355,7 +388,19 @@ impl Builder<'_> {
         let (mounts, unmounted) = self.btrfs_mounts(fs);
         let needed = self.needed_subvolumes(fs, &mounts);
         let left_out = fs.not_made(&mounts, &needed);
-        self.notes.extend(not_made_notes(uuid, &left_out, &mounts));
+        let row = TopRow::of(&self.layout.v, fs.entry);
+        let in_row = row.as_ref().map(|r| self.in_row(fs, r, &mounts));
+        let in_row = in_row.unwrap_or_default();
+        let is_in_row = |path: &str| in_row.contains(path);
+        let notes = not_made_notes(uuid, &left_out, &in_row, &mounts);
+        self.notes.extend(notes);
+        if let Some(row) = &row {
+            let is_made = |path: &str| !left_out.iter().any(|l| l.path == path);
+            let its = fs.subs.iter().map(|x| x.path.as_str());
+            let its = its.filter(|p| is_in_row(p)).map(|p| (p, is_made(p)));
+            let its: Vec<(&str, bool)> = its.collect();
+            self.notes.push(row_note(uuid, row, &its));
+        }
         let mut subs = fs.subs.clone();
         if !left_out.is_empty() {
             subs.retain(|x| !left_out.iter().any(|l| l.path == x.path));
@@ -363,7 +408,10 @@ impl Builder<'_> {
             self.not_made.insert(uuid.to_string(), kinds.collect());
         }
         let empty = self.made_empty(fs, &subs, &mounts, &unmounted);
-        self.notes.extend(made_empty_note(uuid, &empty));
+        let lacking = empty.iter().filter(|(path, _)| !is_in_row(path));
+        let lacking: Vec<String> = lacking.map(|(_, name)| name.clone()).collect();
+        self.notes.extend(made_empty_note(uuid, &lacking));
+        let empty: Vec<String> = empty.into_iter().map(|(_, name)| name).collect();
         self.notes.extend(recovery_root_note(uuid, &mounts, &empty));
         let mut plan = self.plan_of_snapshots(fs, &subs, &mounts, &needed);
         plan.needed = needed;
@@ -473,8 +521,8 @@ impl Builder<'_> {
 
     /// Those of SUBS, the subvolumes of FS that are made, that the backup has
     /// none of (mounted nowhere, and no mount shows it: below none, or covered
-    /// there by another mount, `shared::hidden`), as the note names them:
-    /// format makes each, empty, so that the others keep their IDs and the
+    /// there by another mount, `shared::hidden`), each with what the note calls
+    /// it: format makes each, empty, so that the others keep their IDs and the
     /// tree its shape.
     fn made_empty(
         &self,
@@ -482,15 +530,9 @@ impl Builder<'_> {
         subs: &[Sub],
         mounts: &[Mount],
         unmounted: &[Mount],
-    ) -> Vec<String> {
+    ) -> Vec<(String, String)> {
         // autorewritten
-        // Not one the backup read through a mount of its own (by hand at its
-        // own path inside /, which load mounts nowhere: load/unlisted.rs).
-        let sources = self.layout.arr(&["storage", "backup_sources"]).iter();
-        let read: BTreeSet<String> = sources
-            .filter(|e| s(e, "device").is_some_and(|d| fs.devs.contains(&d)))
-            .filter_map(|e| crate::covered::source_subvol(&self.layout.v, e))
-            .collect();
+        let read = self.read_by_itself(fs);
         let is_backed = |p: &str| !unbacked(p, mounts, fs.others) || read.contains(p);
         // Nor one that holds subvolumes the backup has (openSUSE's @, all of
         // whose content is @/home, @/var...), but where the dump knows of files
@@ -509,14 +551,37 @@ impl Builder<'_> {
             .filter(|x| !is_backed(&x.path))
             .filter(|x| lost.contains(&x.path) || !holds_backed(x))
             .filter(|x| !has_own_note(x))
-            .map(|x| match shared::hidden(mounts, fs.others, &x.path) {
-                Some(h) => format!(
-                    "{} (at {}, covered by the mount at {})",
-                    x.path, h.path, h.by
-                ),
-                None => x.path.clone(),
+            .map(|x| {
+                let name = match shared::hidden(mounts, fs.others, &x.path) {
+                    Some(h) => format!(
+                        "{} (at {}, covered by the mount at {})",
+                        x.path, h.path, h.by
+                    ),
+                    None => x.path.clone(),
+                };
+                (x.path.clone(), name)
             })
             .collect()
+    }
+
+    /// The subvolumes of FS that the backup read through a mount of their own, also by
+    /// hand at a path inside / (which load mounts nowhere: load/unlisted.rs).
+    fn read_by_itself(&self, fs: &Planned<'_>) -> BTreeSet<String> {
+        let sources = self.layout.arr(&["storage", "backup_sources"]).iter();
+        sources
+            .filter(|e| s(e, "device").is_some_and(|d| fs.devs.contains(&d)))
+            .filter_map(|e| crate::covered::source_subvol(&self.layout.v, e))
+            .collect()
+    }
+
+    /// The subvolumes of FS that no mount shows and that the backup has in ROW.
+    fn in_row<'f>(&self, fs: &'f Planned<'_>, row: &TopRow, mounts: &[Mount]) -> BTreeSet<&'f str> {
+        let read = self.read_by_itself(fs);
+        let is_in_row = |p: &&str| {
+            unbacked(p, mounts, fs.others) && !read.contains(*p) && row.backup_path(p).is_some()
+        };
+        let all = fs.subs.iter().map(|x| x.path.as_str());
+        all.filter(is_in_row).collect()
     }
 
     /// The plan of SUBS, the subvolumes of FS that are made, by MOUNTS, with

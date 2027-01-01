@@ -78,7 +78,8 @@ Haiku; Redox and Sculpt OS from Linux):
   `/.bko-holt/system.json` out of every tree, and the opener's document a
   stick backup of stacked disks keeps, `/.bko-holt/source-open.json`;
   with no raw volume under `/.bko-holt`, all of it (`!/.bko-holt/**` and
-  `!/.bko-holt`).
+  `!/.bko-holt`); with one, what it has of a btrfs's top level
+  (`/.bko-holt/btrfs`, src/load/toprow.rs).
 - `bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR` is an online
   backup's staging step for raw GPT partitions (`src/rawpart.rs`;
   docs/design/gnome-os.md, GN3): each partition the dump LAYOUT takes raw
@@ -743,6 +744,12 @@ hand, then `--only boot`.
   boot environment that isn't booted, openKylin's backup LV at fstab's
   `noauto` /backup) is mounted at `path` for the backup as
   its `mount` says, read-only: by its `command` where it has one.
+  One with the path `/.bko-holt/btrfs/UUID` and no `from` is a btrfs's *row*: the
+  backup has the top level of that btrfs there, without what its `exclude` names
+  (holt-json.md, "What no mount showed of a btrfs").  `dump` writes none; a
+  backup tool that reads the top level adds it.  `load` doesn't restore those
+  files yet: its plan names them.  It asks before it erases the files of a
+  subvolume that nothing mounted, as without a row.
 - On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
   of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run
   the dump; then for each of the latter, parents first, `mkdir -p PATH` and

@@ -1352,6 +1352,9 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
             c.nested.join(", ")
         ));
     }
+    let mut all = v.arr_at(&["storage", "btrfs"]).iter();
+    let fs = all.find(|fs| fs.get_str("uuid") == Some(c.uuid.as_str()));
+    let row = fs.and_then(|fs| super::toprow::TopRow::of(v, fs));
     for u in &c.unmounted {
         // Below a mount, but another covers its place there (audit
         // meta-1): the backup holds that one's files there.
@@ -1361,7 +1364,16 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
             }
             None => "nor below a mount".to_string(),
         };
-        notes.push(format!("reformat {src}: subvolume {u} isn't mounted, {why}, so it isn't in the backup; it isn't recreated"));
+        // (commands/btrfsplan.rs says that nothing of a row is restored.)
+        let is_in_row = row.as_ref().is_some_and(|r| r.backup_path(u).is_some());
+        let so = if is_in_row {
+            ""
+        } else {
+            ", so it isn't in the backup"
+        };
+        notes.push(format!(
+            "reformat {src}: subvolume {u} isn't mounted, {why}{so}; it isn't recreated"
+        ));
     }
     for (snapshot, at) in &c.snapshots {
         notes.push(format!("reformat {src}: snapshot {snapshot} isn't recreated: {to} has no btrfs snapshots, so the restore leaves out {at}"));

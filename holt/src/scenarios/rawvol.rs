@@ -1167,6 +1167,32 @@ fn raw_images_in_the_plan() {
     }));
 }
 
+/// What no mount showed of a btrfs stands beside the raw volumes' images in the
+/// backup: not in the restored root either (load/toprow.rs).
+#[test]
+fn a_row_beside_raw_volumes_stays_out_of_the_root() {
+    let (t, r) = qubes_tree();
+    let mut v = run(&t, true, r);
+    let restore = |v: &Value| -> String {
+        let l = Layout::from_json(v.clone()).unwrap();
+        let mut a = REPO.to_vec();
+        a.extend(["--map", "vda=/dev/vdb"]);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let p = crate::load::plan::check(&l, &opts(&a), &sys);
+        let steps = p.built.stage(Stage::Restore).iter();
+        steps.map(Cmd::shell).collect()
+    };
+    let was = restore(&v);
+    for glob in ["!/.bko-holt/btrfs/**", "!/.bko-holt/btrfs"] {
+        assert!(was.lines().any(|l| l == glob), "{glob}: {was}");
+    }
+    let row = r#"{"path": "/.bko-holt/btrfs/U", "from": null, "fstype": "btrfs", "exclude": []}"#;
+    let sources = v.at_mut(&["storage", "backup_sources"]).unwrap();
+    let sources = sources.as_array_mut().unwrap();
+    sources.push(crate::json::parse(row).unwrap());
+    assert_eq!(restore(&v), was);
+}
+
 /// The problems --accept-empty answers have their own code and name their
 /// LV, for a screen to offer it.
 #[test]

@@ -55,7 +55,7 @@ fn lets_some_through(globs: &[String]) -> bool {
 /// A glob leaves out the one path it names, `/**` only what is under it
 /// (rustic-bko 0.12.0+backotter.4 checked, oq12 review and
 /// record-snaplayout.py), so both for a directory.  `HAS_RAW_VOLUMES`: their
-/// images are under /.bko-holt.
+/// images are under /.bko-holt, which is why not all of that is left out then.
 fn own_globs(has_raw_volumes: bool) -> Vec<String> {
     // autorewritten
     use crate::luksfetch::{BKO_DIR, REPO_DIR, SOURCE_OPEN_PATH};
@@ -78,9 +78,14 @@ fn own_globs(has_raw_volumes: bool) -> Vec<String> {
     // (raw_globs leaves the raw partitions' directory out too): a file a later
     // backup run puts there that no glob names comes back otherwise (approved
     // 2026-12-10, stick-backup.md B6).
-    if !has_raw_volumes {
-        globs.extend([format!("!{BKO_DIR}/**"), format!("!{BKO_DIR}")]);
-    }
+    // (Of what stands beside the images, what no mount showed of the btrfs: never
+    // the restored root's.)
+    let dir = if has_raw_volumes {
+        crate::load::toprow::DIR
+    } else {
+        BKO_DIR
+    };
+    globs.extend([format!("!{dir}/**"), format!("!{dir}")]);
     globs
 }
 

@@ -504,6 +504,94 @@ fn in_place_a_subvolume_mounted_nowhere_is_refused() {
     }
 }
 
+/// V with the row of its btrfs (load/toprow.rs), whose backup left out EXCLUDE.
+fn with_row(v: &Value, exclude: &[&str]) -> Value {
+    let uuid = v.str_at(&["storage", "btrfs", "0", "uuid"]).unwrap();
+    let row = crate::json::parse(&format!(
+        r#"{{"path": "/.bko-holt/btrfs/{uuid}", "from": null, "device": "vda6", "fstype": "btrfs", "source": "/dev/vda6", "subvol": "/", "mount": {{"device": "UUID={uuid}", "fstype": "btrfs", "options": "ro,noatime,subvolid=5"}}}}"#
+    ));
+    let mut row = row.unwrap();
+    row.put("exclude", exclude.to_vec());
+    let mut v = v.clone();
+    let sources = v.at_mut(&["storage", "backup_sources"]).unwrap();
+    sources.as_array_mut().unwrap().push(row);
+    v
+}
+
+/// A backup that has the files of a subvolume that nothing mounted, or that another
+/// mount hid, changes nothing about the question before they are erased.
+#[test]
+fn in_place_a_row_is_no_answer() {
+    let hidden = [
+        sv(40, "@old", "", "/mnt/old"),
+        "95 40 0:77 / /mnt/old rw - tmpfs tmpfs rw".into(),
+    ];
+    let t = super::super::bios_btrfs();
+    let disks = [("vda", "vdc")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    let part = sv(41, "@media", "/films", "/mnt/films");
+    for mounts in [&[][..], &[part], &hidden, &hidden[..1]] {
+        let (v, was) = of_btrfs(mounts);
+        assert_eq!(was.len(), 1, "{mounts:?}");
+        for left_out in [&["/@rootfs"][..], &["/@rootfs", "/@old"], &[]] {
+            let now = only_copies(&with_row(&v, left_out), &on, &args, &[]);
+            assert_eq!(now, was, "{mounts:?} {left_out:?}");
+        }
+    }
+}
+
+/// What the plan of a dump with a row says, and nothing else, is another: of what the
+/// backup has of the btrfs, or, where that becomes an ext4, that it has files of it.
+#[test]
+fn a_row_is_told_of_in_the_plan() {
+    let (mut v, _) = of_btrfs(&[]);
+    let packages = v.at_mut(&["boot", "packages"]).unwrap();
+    packages.put("e2fsprogs", "1.47.2-3");
+    let blank = rescue(&["vdc"]);
+    let plan = |v: &Value, more: &[&str]| {
+        let (code, text) = load(v, &blank, &[&["--map", "vda=vdc"], more].concat());
+        let lines = text.lines().map(str::to_string);
+        (code, lines.collect::<Vec<String>>())
+    };
+    let row = with_row(&v, &["/@rootfs"]);
+    let uuid = v.str_at(&["storage", "btrfs", "0", "uuid"]).unwrap();
+    for (more, lost, told) in [
+        (
+            &[][..],
+            1,
+            format!(
+                "#   - btrfs {uuid}: the backup also has, at /.bko-holt/btrfs/{uuid}, what no mount showed when it was made: the files of the top level itself, and the subvolumes @old (made empty), @media (made empty). This bko-holt doesn't restore them yet: they stay in the backup"
+            ),
+        ),
+        (
+            &["--reformat", "/=ext4"],
+            0,
+            format!(
+                "#   - the backup also has files at /.bko-holt/btrfs/{uuid}, of a btrfs that this restore doesn't make: they aren't restored"
+            ),
+        ),
+    ] {
+        let ((was_code, mut was), (code, mut now)) = (plan(&v, more), plan(&row, more));
+        assert_eq!(code, was_code);
+        let notes: Vec<&String> = now.iter().filter(|l| l.starts_with("#   - ")).collect();
+        assert!(notes.contains(&&told), "{notes:#?}");
+        now.retain(|l| *l != told);
+        for l in &mut was {
+            *l = l.replace(
+                "nor below a mount, so it isn't in the backup",
+                "nor below a mount",
+            );
+        }
+        let all = was.len();
+        was.retain(|l| !l.contains("made empty, the backup having none of"));
+        assert_eq!(all - was.len(), lost);
+        assert_eq!(now, was, "{more:?}");
+    }
+    // One with everything in the backup's usual places has no row.
+    let (v, _) = of_btrfs(&[sv(5, "", "", "/mnt/top")]);
+    assert_eq!(plan(&with_row(&v, &[]), &[]), plan(&v, &[]));
+}
+
 /// One answer gives up all of them, so the refusal names each; the way and the
 /// dump's warning, the first ones.
 #[test]

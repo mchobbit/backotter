@@ -319,6 +319,33 @@ fn nobara_updater_snapshots_are_not_made() {
     assert_lacks!(boot, "ro true");
 }
 
+/// The backup has one job's snapshots at its row (load/toprow.rs), and not the
+/// other's: the notes tell them apart, and the entries of both boot nothing.
+#[test]
+fn nobara_updater_snapshots_that_the_backup_has() {
+    let row = format!(
+        r#"[{{"path": "/.bko-holt/btrfs/{BTRFS_UUID}", "from": null, "fstype": "btrfs", "exclude": ["/@rootfs", "/@var", "/.nobara-updater/{JOB2}"]}}]"#
+    );
+    let was = with_nobara_updater();
+    let v = changed(&was, &[("storage.backup_sources", &row)]);
+    let (was, b) = (built_from(&was, &FROM_REPO), built_from(&v, &FROM_REPO));
+    assert_eq!(format_text(&b), format_text(&was));
+    let job = format!(".nobara-updater/{JOB1}");
+    for note in [
+        format!(
+            "the subvolumes {job}/saved (not made), {job}/root (not made), .nobara-updater/manual/root (made empty). "
+        ),
+        format!("1 nobara-updater recovery job ({JOB2}): its snapshots are not in the backup"),
+        format!(
+            "/boot/nobara-updater/{JOB1}/; /boot/loader/entries/nobara-recovery-{JOB2}.conf and /boot/nobara-updater/{JOB2}/), restored with /boot, boot nothing"
+        ),
+    ] {
+        let has = b.notes.iter().any(|n| n.contains(&note));
+        assert!(has, "{note}: {:?}", b.notes);
+    }
+    assert_lacks!(b.notes, "the backup having none of its files");
+}
+
 /// Their recovery entries, restored with /boot, boot nothing now.
 #[test]
 fn one_note_names_the_nobara_updater_jobs() {

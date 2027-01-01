@@ -3535,6 +3535,37 @@ files (those are metadata).
 (ZFS's `logicalreferenced`).  `storage.zfs.tools.space_why` says why one is
 missing.  Where a btrfs is mounted too, ZFS gets half of the 60 seconds.
 
+### What no mount showed of a btrfs (2027-01-01)
+
+An entry of `storage.backup_sources` that the backup tool adds, and `dump`
+doesn't write (docs/design/unreached-subvolumes.md, "The row").  It says that
+the backup has the btrfs's top level too, so also the subvolumes that no mount
+showed and the top level's own files:
+
+```json
+{"path": "/.bko-holt/btrfs/UUID", "from": null, "device": "vda2", "fstype": "btrfs", "subvol": "/",
+ "mount": {"device": "UUID=UUID", "fstype": "btrfs", "options": "ro,noatime,subvolid=5"},
+ "exclude": ["/@", "/@home", "/@swapfile"], "note": "..."}
+```
+
+| Field | |
+|---|---|
+| `path` | where the backup has the top level: `/.bko-holt/btrfs/` and the UUID of an entry of `storage.btrfs` |
+| `from` | null: the system mounted it nowhere |
+| `exclude` | what the backup left out of it, each a plain path from the top level (no pattern, nothing escaped), with all that is below it: the subvolumes that the backup has at their own mount points, and whatever else it lacks |
+
+`load` reads `path` and `exclude`.  It ignores a row where the backup read the
+btrfs's top level through a mount of the system's too.  A row whose UUID is
+none of `storage.btrfs`, or whose btrfs `--reformat` turns into something else,
+isn't restored, and a note says so.
+
+A row is no mount point, and no answer to the question before `load` erases
+the files of a subvolume that nothing mounted: `load` asks as it does without
+one.  An older `load` (from 2026-12-28 on) takes the row for the files
+themselves, and doesn't ask.
+
+Not restored yet: what the row has.  The plan names it in a note.
+
 ### Schema
 
 The dump stays `bko-holt` schema 1: the sections are new keys, which

@@ -289,6 +289,29 @@ def firmware_entry(both):
     return ["only on the " + ("source" if a else "restored system")]
 
 
+# The A100's firmware (AMI's) parks an entry whose disk or partition is gone:
+# hidden, this path first, the entry's own path behind it.
+PARKED = "VenHw(99e275e7-75a0-4b37-a2e6-c5385e6c00cb)"
+
+
+def parked_entry(both):
+    """The source's own boot entry, which the firmware parked while other systems
+    had the disk and left so when the restore brought its partition back
+    (debian-13-20261119's "Linux Boot Manager").  Only on the restored system,
+    and only where both sides have the entry itself, in use: with the same name
+    and path.  That one is compared as ever."""
+    def key(e, at):
+        return e.get("description"), (e.get("device_path") or [])[at:]
+    efi = [rows(d, "boot", "efi", "entries") for d in both]
+    live = [[key(e, 0) for e in es if not e.get("hidden") and e.get("partition")] for es in efi]
+    had = [e.get("load_option_hex") for e in efi[0]]
+    gone = [e for e in efi[1] if e.get("hidden") and (e.get("device_path") or [None])[0] == PARKED
+            and e.get("load_option_hex") not in had and all(key(e, 1) in l for l in live)]
+    if gone:
+        both[1]["boot"]["efi"]["entries"] = [e for e in efi[1] if e not in gone]
+    return [f"{e.get('description')}, {e.get('file')}" for e in gone]
+
+
 def bsd_entries(both):
     """FreeBSD's dump keeps efibootmgr -v's text, with other disks' entries (the
     stick's): those whose HD() path is no partition of the disk.  (Linux's
@@ -634,6 +657,7 @@ RULES = (
     (designators, "udev's by-designator links"),
     (unread_variables, "the UEFI variables"),
     (firmware_entry, "the firmware's own entry \"UEFI OS\""),
+    (parked_entry, "an entry of the source's that the firmware had parked, beside the same one in use"),
     (bsd_entries, "other disks' boot entries"),
     (loader_copy, "the copy of the loader the firmware started"),
     (loader_version, "the loader's version"),

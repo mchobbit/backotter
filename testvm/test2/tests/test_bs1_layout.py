@@ -328,6 +328,51 @@ class Loaders(Compare):
                 self.entry(src, name, file)
                 self.differs(src, dst, "boot.efi.entries")
 
+    def parked(self, d):
+        """D's own entry once more, as the A100's firmware keeps it while its partition is gone."""
+        old = next(e for e in d["boot"]["efi"]["entries"] if e.get("partition"))
+        new = dict(copy.deepcopy(old), number="0010", hidden=True, load_option_hex="09" + old["load_option_hex"][2:] + "00",
+                   device_path=["VenHw(99e275e7-75a0-4b37-a2e6-c5385e6c00cb)", *old["device_path"]])
+        d["boot"]["efi"]["entries"].append(new)
+        return old, new
+
+    def test_an_entry_the_firmware_parked(self):
+        src, dst = pair("solus49")
+        old, _ = self.parked(dst)
+        self.same(src, dst, f"an entry of the source's that the firmware had parked, beside the same one in use: {old['description']}, ")
+        # Parked on both: the same, with no rule.
+        self.parked(src)
+        self.same(src, dst)
+
+    def test_a_parked_entry_that_is_a_difference(self):
+        def no_live(src, dst, old, new):
+            dst["boot"]["efi"]["entries"].remove(old)
+
+        def not_the_sources(src, dst, old, new):
+            old["description"] = new["description"] = "Another"
+
+        def another_path(src, dst, old, new):
+            new["device_path"][1] = new["device_path"][1].replace("/File(", "/File(\\EFI\\other")
+
+        def another_name(src, dst, old, new):
+            new["description"] = "Another"
+
+        def in_sight(src, dst, old, new):
+            new["hidden"] = False
+
+        def not_parked(src, dst, old, new):
+            del new["device_path"][0]
+
+        for change in (no_live, not_the_sources, another_path, another_name, in_sight, not_parked):
+            with self.subTest(change.__name__):
+                src, dst = pair("solus49")
+                change(src, dst, *self.parked(dst))
+                self.differs(src, dst, "boot.efi.entries")
+        # Only the source has it.
+        src, dst = pair("solus49")
+        self.parked(src)
+        self.differs(src, dst, "boot.efi.entries")
+
     STICK = (" Boot0007* UEFI: SanDisk, Partition 3 HD(3,GPT,0c0c0c0c-0000-4000-8000-0000000000aa,0x800,0x1000)/File(\\EFI\\BOOT\\BOOTX64.EFI)\n"
              "                    da0p3:/EFI/BOOT/BOOTX64.EFI (null)\n")
     OWN = (" Boot0008* FreeBSD HD(1,GPT,{},0x28,0x82000)/File(\\efi\\freebsd\\loader.efi)\n"

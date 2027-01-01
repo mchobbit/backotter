@@ -163,6 +163,8 @@ pub struct Built {
     /// The snapshots that the snapshots stage makes, each with its btrfs, path and
     /// place, without --repo too.  None: the plan has no such stage.
     pub late: Vec<super::late::Late>,
+    /// Where the restored tree shows the lists of them (load/state.rs), if it does.
+    pub own_files: Vec<String>,
     pub problems: Vec<String>,
     pub notes: Vec<String>,
     /// The coded ones among them (codes.rs), each with its text as it is
@@ -341,6 +343,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.landing_notes();
     let space = b.space(&format, &restore);
     let late = b.late_snapshots();
+    let own_files = b.list_files();
     let mut stages = vec![
         (Stage::Partition, partition),
         (Stage::Assemble, assemble),
@@ -355,6 +358,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     Built {
         stages,
         late,
+        own_files,
         thin_snapshots,
         nowhere,
         space,
@@ -552,6 +556,7 @@ impl<'a> Builder<'a> {
         Built {
             stages: vec![],
             late: vec![],
+            own_files: vec![],
             problems: self.problems,
             notes: self.notes,
             codes: self.codes,

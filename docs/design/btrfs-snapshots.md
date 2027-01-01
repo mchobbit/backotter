@@ -624,7 +624,8 @@ over the free space: the user hasn't settled their values yet.  Their place is
   the user, did that.  It doesn't count as missing.
 - *Nothing in its place can be taken for a good one.*  Snapper's `info.xml`
   beside it gets another name, `.bko-holt-info.xml`: without it snapper doesn't list the
-  snapshot.  It gets its name back once the snapshot is in its place.  The run names each
+  snapshot.  It gets its name back once the snapshot is in its place.  (Of one that the
+  backup hasn't got it is deleted: no later try makes that.)  The run names each
   such file.  One with a mount leaves an empty subvolume in its place, so that
   fstab's line for it still mounts and the system starts.
 - *Timeshift's `info.json`* tells of the `@` and the `@home` of a snapshot.  It
@@ -661,7 +662,8 @@ over the free space: the user hasn't settled their values yet.  Their place is
 - *A run that ends after `boot`*, or closes without `snapshots`, ends with 0 and says what
   is still to come, and how.  Before the stage has begun no list says that the system is
   complete.  So the run then also says to do it before the rescue system is restarted:
-  after a restart load would restore that system again.
+  after a restart load would restore that system again.  A run that ends with 7 says so too
+  where the lists couldn't be written.
 - *Status* has a row for the stage, with the names.  `restore` and `boot` stay done, and
   `all_done` is false.
 - *Try again*, or the same load with `--through close`, runs `mount`, `snapshots` and
@@ -671,7 +673,7 @@ over the free space: the user hasn't settled their values yet.  Their place is
 - *The scripts that call load* (`load_through` in `bko-stick-lib` and `bs1-common`) compare
   the restored files with the backup after `restore`, so before these snapshots are made.
   They leave out the places that status names (`snapshots_missing`: `at`, `gone`,
-  `kept_at`), and say how many are made later.  After 7 from `--through close`
+  `kept_at`; and `own_files`, the list itself where the top level is in the tree), and say how many are made later.  After 7 from `--through close`
   `bko-stick-restore` says `RESULT: PARTIAL` with the names and
   ends with 5; `bs1-restore` and `bko-realworld-1a`, which are tests, fail with
   them.  If status can't name them, a difference may be theirs: the scripts say
@@ -690,8 +692,13 @@ Limits:
   that an earlier run left half made in its place is then taken for one that may
   be whole: it is made exact again, but if that fails it stays, and the run says
   that it may not be complete.
-- After a cut in the `snapshots` stage, a live subvolume or a top level that was read-only
+- After a cut or a stop in the `snapshots` stage, a live subvolume or a top level that was read-only
   may be writable until Go on, and quotas may be off.
+- A file's no-copy-on-write flag (`chattr +C`) is lost in a late snapshot if, by then, the
+  live subvolume has a file without that flag in its place: the kernel ignores the flag
+  on a file that has data, and `restore --exact` writes into the one that is there.  No step
+  of `boot` is known to replace such a file, but a system that was used may have.  The
+  remedy belongs in rustic_core: write a file anew when this flag differs.
 - The stage's own part of the log isn't in the restored system: `boot` copies the log.
 - The list keeps the top level's time of change from the stage's start, for a Go on after a
   cut.  If the system was used in between, the top level gets that older time back.

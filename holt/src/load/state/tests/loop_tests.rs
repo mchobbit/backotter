@@ -247,7 +247,18 @@ fn begin(d: &Disk, n: usize, start: Start) -> Slot {
         sh(&d.top().join(&s.0), old);
     }
     assert_eq!(d.run("list-begin", &["latest", &s.0]), 0);
+    sh(&d.top(), &format!("touch -d @{OLD} @s/{n}; sync"));
     s
+}
+
+/// The times of what holds the snapshots, which the main restore gave it.
+const OLD: &str = "1000000000";
+
+/// The directory that holds S has its time, also where the power failed.
+fn keeps_time(d: &Disk, s: &Slot, when: &str) {
+    let holder = Path::new(&s.0).parent().unwrap().display();
+    let its = sh(&d.top(), &format!("stat -c %Y {holder}"));
+    assert_eq!(its.trim(), OLD, "{when}");
 }
 
 /// The try that is broken off.
@@ -338,8 +349,11 @@ fn a_power_cut_at_any_step() {
         println!("{start:?}: {} cuts", cuts.len());
         for cut in cuts {
             let d = Disk::mounted(&dir, &cut);
+            let when = format!("{start:?}, {cut}");
             is_sound(&d, &s, start);
-            goes_on(&d, &s, &format!("{start:?}, {cut}"));
+            keeps_time(&d, &s, &when);
+            goes_on(&d, &s, &when);
+            keeps_time(&d, &s, &when);
         }
     }
 }

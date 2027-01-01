@@ -45,7 +45,7 @@
 //! there for fstab's line, and gives way to the snapshot.
 
 use super::RUN_DIR;
-use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, STATE, no_space};
+use super::late::{DROP, EXIT_NO_ROOM, EXIT_NOT_THERE, NO_ROOM, NOT_THERE, STATE, no_space};
 use super::settle::Flush;
 use super::shared::beside;
 use super::snapid;
@@ -256,6 +256,7 @@ fn of(p: &Path) -> impl Fn(io::Error) -> String + '_ {
 }
 
 /// A directory's times, put back once what is in it has changed.
+#[derive(Clone, Copy)]
 pub(super) struct Times<'a>(&'a Path, Option<fs::FileTimes>);
 
 impl<'a> Times<'a> {
@@ -829,7 +830,10 @@ impl Snap<'_> {
         let its_old = from.parent().unwrap_or(&self.top);
         let times = [Times::of(above), Times::of(its_old)];
         if self.host.is_sub(to) {
-            self.delete(to)?;
+            // (Its times at once, and no commit before them: a power cut would keep the
+            // new ones.)
+            self.btrfs(&["subvolume", "delete", text_of(to)])?;
+            times[0].put_back()?;
         }
         let mut done = self.host.rename(from, to);
         if done
@@ -863,6 +867,7 @@ impl Snap<'_> {
         let times = Times::of(above);
         if fs::symlink_metadata(&place).is_ok() {
             fs::remove_dir(&place).map_err(of(&place))?;
+            times.put_back()?;
         }
         if self.is_late {
             // (In its place only once it is on the list, or it would be a stranger's.)
@@ -1019,7 +1024,8 @@ impl Snap<'_> {
             left.is_listed = !a.beside.is_empty();
             return;
         }
-        if self.is_late {
+        // (What the backup hasn't got is never made, so its files go for good.)
+        if self.is_late && self.host.state().as_deref() != Some(NOT_THERE) {
             left.is_hidden = true;
             for name in &a.beside {
                 let hidden = above.join(format!("{HIDDEN}{name}"));
@@ -1033,12 +1039,16 @@ impl Snap<'_> {
             return;
         }
         for name in &a.beside {
-            match fs::remove_file(above.join(name)) {
-                Ok(()) => left.gone.push((*name).to_string()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => left
-                    .wrong
-                    .push(format!("{name} beside it couldn't be deleted ({e})")),
+            // (An earlier try may have renamed it.)
+            let hidden = self.is_late.then(|| format!("{HIDDEN}{name}"));
+            for file in [Some((*name).to_string()), hidden].into_iter().flatten() {
+                match fs::remove_file(above.join(&file)) {
+                    Ok(()) => left.gone.push((*name).to_string()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => left
+                        .wrong
+                        .push(format!("{file} beside it couldn't be deleted ({e})")),
+                }
             }
         }
     }

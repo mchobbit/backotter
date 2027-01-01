@@ -814,14 +814,15 @@ class Words(Base):
 
     def test_lacking_removed(self):
         """Of rustic-bko diff's lines, those of a snapshot that failed: what the
-        restored tree lacks, and what is kept of it; no other path."""
+        restored tree lacks, and what is kept of it; and load's own list of them
+        (KDE Linux mounts its btrfs's top level at /); no other path."""
         doc, diff = self.t / "lacking.json", self.t / "diff.txt"
-        doc.write_text(json.dumps({"snapshots_missing": [
+        doc.write_text(json.dumps({"own_files": ["/.bko-holt-state"], "snapshots_missing": [
             {"path": "@s/7", "state": "incomplete", "at": "/s/7", "gone": ["/i/7.xml"], "kept_at": "/top/.bko-holt-unfinished-7", "text": "t"},
             {"path": "@s/8", "state": "not-in-backup", "at": "/s/8", "gone": ["/i/8.xml"], "kept_at": None, "text": "t"}]}))
         ours = ['-    "s/7"', '-    "s/7/etc/a b"', '-    "i/7.xml"', '-    "i/8.xml"',
-                '+    "top/.bko-holt-unfinished-7"', '+    "top/.bko-holt-unfinished-7/etc"']
-        others = ['-    "s/70"', '+    "top/x"', 'M    "s/7/etc"', '-    "etc/s/7"', "Others: 1 new, 2 removed"]
+                '+    ".bko-holt-state"', '+    "top/.bko-holt-unfinished-7"', '+    "top/.bko-holt-unfinished-7/etc"']
+        others = ['-    "s/70"', '+    ".bko-holt-x"', '+    "etc/.bko-holt-state"', '+    "top/x"', 'M    "s/7/etc"', '-    "etc/s/7"', "Others: 1 new, 2 removed"]
         diff.write_text("\n".join(ours + others) + "\n")
         text = function(LIB, "lacking") + function(LIB, "lacking_removed")
         for f, want in ((doc, len(ours)), (self.t / "none.json", 0)):

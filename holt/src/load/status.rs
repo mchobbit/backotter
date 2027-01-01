@@ -2002,7 +2002,7 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
     if unsure {
         out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
     }
-    let to_come = r.snapshots.as_ref().and_then(|s| s.to_come(r.openable));
+    let to_come = r.snapshots.as_ref().and_then(|s| s.to_come(r.openable, s.is_booted));
     out.extend(to_come.map(|text| format!("# {text}\n")));
     match next {
         None if unsure => out += "next: nothing that can be seen from here\n",
@@ -2524,6 +2524,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("pools", pools)
         .set("mounted", mounted);
 
+    // Load's own in the restored tree, which close deletes.
+    let own_files = r.built.own_files.iter();
+    let is_there = |p: &&String| sys.exists(&format!("{}{p}", opts.target));
+    let own_files: Vec<String> = own_files.filter(is_there).cloned().collect();
+
     let doc = super::jsonout::header("bko-holt-status")
         .set("exit", if ok { EXIT_OK } else { EXIT_PLAN_PROBLEMS })
         .set("target", opts.target.as_str())
@@ -2535,6 +2540,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("temporary_keys", temporary)
         .set("resume", resume)
         .set_some("snapshots_missing", r.missing.as_ref().map(Missing::json))
+        .set_some("own_files", (!own_files.is_empty()).then_some(own_files))
         .set("open", open)
         .set("problems", r.problems.to_json());
     // With --only-disk or --exclude-disk, the disks here they leave alone,

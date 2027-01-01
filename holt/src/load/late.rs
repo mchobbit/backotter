@@ -484,6 +484,9 @@ pub struct Lacks {
     pub kept: Option<String>,
     pub kept_at: Option<String>,
     pub text: String,
+    /// The snapshots stage said it, or is still to make it: the next run of that stage
+    /// says it anew.  (Only the mark has it, not what the events and status print.)
+    pub is_late: bool,
 }
 
 impl Missing {
@@ -553,9 +556,13 @@ impl Missing {
 
     /// The line for `RUN_DIR/snapshots.failed`.
     pub fn mark(&self) -> String {
-        let doc = Obj::new()
-            .set("total", self.total)
-            .set("missing", self.json());
+        let mut all = self.json();
+        for (v, x) in all.iter_mut().zip(&self.all) {
+            if x.is_late {
+                v.put("late", true);
+            }
+        }
+        let doc = Obj::new().set("total", self.total).set("missing", all);
         format!("{}\n", doc.build().compact())
     }
 
@@ -593,6 +600,7 @@ impl Lacks {
             state: State::NotMadeYet,
             at: late.at.clone(),
             text: format!("{name}: not made yet"),
+            is_late: true,
             ..Self::default()
         }
     }
@@ -612,6 +620,7 @@ impl Lacks {
             kept_at: f.late.kept_at.clone().filter(|_| kept.is_some()),
             kept,
             text: f.text(),
+            is_late: false,
         }
     }
 
@@ -643,6 +652,7 @@ impl Lacks {
             kept: text("kept_as"),
             kept_at: text("kept_at"),
             text: text("text").unwrap_or_default(),
+            is_late: x.get_bool("late") == Some(true),
         }
     }
 }

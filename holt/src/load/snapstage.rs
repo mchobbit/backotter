@@ -142,17 +142,17 @@ impl Seen {
     }
 
     /// What to say while the system is complete and not all its snapshots are made.
-    /// OPENS: what they are in is closed.
-    pub fn to_come(&self, opens: bool) -> Option<String> {
+    /// OPENS: what they are in is closed.  `IS_TOLD`: the lists say that it is complete.
+    pub fn to_come(&self, opens: bool, is_told: bool) -> Option<String> {
         let open = if opens { "--only open, then " } else { "" };
         // (Before the stage begins no list says that the system is complete.)
-        let until = if self.is_booted {
+        let until = if is_told {
             ""
         } else {
             "  Do that before you restart this rescue system: after a restart load may not know that the system is complete, and restore it again."
         };
         self.is_due.then(|| {
-            format!("The system is complete and can start, but not all its btrfs snapshots are made yet.  To make them: {open}this load with --repo and --through close.{until}")
+            format!("The system is complete and can start, but not all its btrfs snapshots are made yet.  To make them: {open}this load with --repo and --through close.  Until then quotas may be off, and a read-only subvolume that one of them belongs in may be writable.{until}")
         })
     }
 
@@ -169,6 +169,12 @@ impl Seen {
     /// The stage's row.  MISSING: as `missing` has them; `IS_RESTORED`: the system's
     /// files are in the tree.
     pub fn row(&self, missing: Option<&Missing>, is_restored: bool) -> (State, String) {
+        // (A live one that the restore stage named isn't this stage's.)
+        let its = missing.map(|m| Missing {
+            all: m.all.iter().filter(|x| x.is_late).cloned().collect(),
+            ..*m
+        });
+        let missing = its.as_ref();
         let names = missing.map(Missing::names).unwrap_or_default();
         let is_new = |x: &Lacks| x.state == late::State::NotMadeYet;
         let none_made =

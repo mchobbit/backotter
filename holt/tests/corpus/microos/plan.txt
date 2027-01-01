@@ -310,7 +310,7 @@ fi
 sed "s/^LAST_WORKING_BTRFS_ID=.*/LAST_WORKING_BTRFS_ID=$new/" /run/bko-holt/health-check.state > "$f" && touch -m -r /run/bko-holt/health-check.state "$f" && rm -f /run/bko-holt/health-check.state || exit 1
 echo "transactional: /var/lib/misc/health-check.state: LAST_WORKING_BTRFS_ID $old -> $new ($p'\''s ID here)"
 '
-# the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's
+# the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's, else that of the directory above
 python3 -c 'import glob, os, re, sys
 slot, t, mps = sys.argv[1], sys.argv[2], sys.argv[3:]
 K = "security.selinux"
@@ -331,6 +331,8 @@ for m in mps:
     src = next((o for o in sorted(glob.glob(others + m)) if o != d and os.path.isdir(o) and get(o) is not None), None)
     if src is None and get(t + m) is not None:
         src = t + m
+    if src is None and get(os.path.dirname(d)) is not None:
+        src = os.path.dirname(d)
     if src is None:
         print(f"transactional: {m} in the booted slot has no label, and no other slot or mount has one for it")
         continue

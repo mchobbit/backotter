@@ -699,18 +699,19 @@ impl<'a> Builder<'a> {
             .collect()
     }
 
-    /// The restore's exclusions for the lists (load/state.rs): a backup of a system that
-    /// wasn't finished has its own.
+    /// Where the restored tree shows the lists (load/state.rs).
+    pub(super) fn list_files(&self) -> Vec<String> {
+        let all = self.sharing_late().into_iter();
+        let tops = all.filter_map(|of| of.plan.top_at);
+        tops.flat_map(|top| [state::NAME, state::NEW].map(|name| format!("{top}{name}")))
+            .collect()
+    }
+
+    /// The restore's exclusions for the lists: a backup of a system that wasn't finished
+    /// has its own.
     pub(super) fn list_globs(&self) -> Vec<String> {
-        let tops = self
-            .sharing_late()
-            .into_iter()
-            .filter_map(|of| of.plan.top_at);
-        tops.flat_map(|top| {
-            let top = glob_literal(&top);
-            [state::NAME, state::NEW].map(|name| format!("!{top}{name}"))
-        })
-        .collect()
+        let all = self.list_files().into_iter();
+        all.map(|f| format!("!{}", glob_literal(&f))).collect()
     }
 
     /// The steps before the main restore that begin a list on each btrfs: from here on

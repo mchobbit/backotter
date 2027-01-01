@@ -424,8 +424,10 @@ echo "transactional: {HC_STATE}: LAST_WORKING_BTRFS_ID $old -> $new ($p's ID her
 /// GRUB's snapshot menu then hit AVC denials on them (systemd-sysctl's
 /// getattr of /var, run aeon1c).  The label is the same directory's in
 /// another slot (restored through /.snapshots, with its own), else the
-/// mounted file system's root's at TARGET.  Nothing when the slot's root
-/// itself has none (no `SELinux`).
+/// mounted file system's root's at TARGET, else the directory's above it, as
+/// a new directory gets (/boot/efi: a vfat has no labels, and the old slots
+/// are made only after boot).  Nothing when the slot's root itself has none
+/// (no `SELinux`).
 pub const MP_LABEL_PY: &str = r#"import glob, os, re, sys
 slot, t, mps = sys.argv[1], sys.argv[2], sys.argv[3:]
 K = "security.selinux"
@@ -446,6 +448,8 @@ for m in mps:
     src = next((o for o in sorted(glob.glob(others + m)) if o != d and os.path.isdir(o) and get(o) is not None), None)
     if src is None and get(t + m) is not None:
         src = t + m
+    if src is None and get(os.path.dirname(d)) is not None:
+        src = os.path.dirname(d)
     if src is None:
         print(f"transactional: {m} in the booted slot has no label, and no other slot or mount has one for it")
         continue
@@ -946,7 +950,7 @@ impl Builder<'_> {
         }
         let mut argv = vec!["python3", "-c", MP_LABEL_PY, &slot, &self.opts.target];
         argv.extend(mount_points);
-        Some(Cmd::new(&argv).why("the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's"))
+        Some(Cmd::new(&argv).why("the SELinux label of each mount point in the booted slot, which the backup's / hides under its mounts and load made bare: another slot's, else the mounted file system's root's, else that of the directory above"))
     }
 
     /// A disk that boots by BIOS too (`MicroOS`'s kvm-and-xen image: GRUB's
@@ -1364,6 +1368,47 @@ mod tests {
             &b.notes,
             "into the restored root: /var/log/bko-holt (this restore's log), both",
         );
+    }
+
+    /// Where a mount point's label comes from: another slot, the mounted file system, or,
+    /// where neither has one (a vfat, with the old slots not made yet), the directory above.
+    #[test]
+    fn a_mount_points_label() {
+        let t = crate::testutil::TempDir::new("mp-label");
+        let at = |p: &str| t.path().join(p).to_str().unwrap().to_string();
+        let (slot, other, tree) = (at("@/.snapshots/3/snapshot"), at("@/.snapshots/2/snapshot"), at("t"));
+        for d in [&slot, &other, &tree] {
+            for m in ["/boot/efi", "/var"] {
+                std::fs::create_dir_all(format!("{d}{m}")).unwrap();
+            }
+        }
+        // (Labels of its own: only root may set one.)
+        let labels = r#"import os, sys
+L = dict(a.split("=") for a in sys.argv.pop(1).split(","))
+def one(p, *_, **__):
+    if p not in L: raise OSError(95, "no")
+    return L[p].encode()
+def put(p, k, v, **_): print("SET", p, v.decode())
+os.getxattr, os.setxattr = one, put
+"#;
+        let said = |labels_of: &[String]| {
+            let script = format!("{labels}{MP_LABEL_PY}");
+            let args = ["-c", &script, &labels_of.join(","), &slot, &tree, "/boot/efi", "/var"];
+            let o = std::process::Command::new("python3").args(args).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let out = String::from_utf8(o.stdout).unwrap();
+            let set = out.lines().filter_map(|l| l.strip_prefix("SET "));
+            set.map(|l| l.replace(&slot, "")).collect::<Vec<_>>()
+        };
+        let mut all = vec![
+            format!("{slot}=root_t"),
+            format!("{slot}/boot=boot_t"),
+            format!("{tree}/var=var_t"),
+        ];
+        assert_eq!(said(&all), ["/boot/efi boot_t", "/var var_t"]);
+        all.push(format!("{other}/boot/efi=efi_t"));
+        assert_eq!(said(&all), ["/boot/efi efi_t", "/var var_t"]);
+        assert!(said(&all[1..]).is_empty());
     }
 
     /// The label step's mount points: fstab's, but for swap, `none`, a bind

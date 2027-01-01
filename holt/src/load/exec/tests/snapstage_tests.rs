@@ -483,7 +483,16 @@ fn the_keys_go_after_the_last_snapshot() {
         assert_eq!(keys_done(&evs), ["snapshots"], "{evs:?}");
         assert!(!r.t.p("/k/pw").exists());
         assert_order(&evs);
+        // With the number of the last command that ended.
+        let at = evs.iter().position(|e| e.get_str("event") == Some("keys_done")).unwrap();
+        let last = of_kind(&evs[..at], "cmd_done").last().and_then(|e| e.get_u64("n"));
+        assert!(last.is_some() && last == evs[at].get_u64("n"), "{evs:?}");
     }
+    // One that is skipped or refused leaves them for the caller.
+    let mut r = Restore::new("stage-keys-stay", chain());
+    r.has("/dev/vdb3", Some(&list("1a2b3c4d", false, &[])));
+    let (code, evs, _) = r.load(&[&["--only", "snapshots", "--json"], &key[..]].concat());
+    assert!(code != EXIT_OK && keys_done(&evs).is_empty() && r.t.p("/k/pw").exists());
     let r = Restore::new("stage-keys-boot", chain());
     let (code, evs, err) = r.load(&[&["--through", "close", "--json"], &key[..]].concat());
     assert_eq!((code, keys_done(&evs)), (EXIT_OK, vec!["boot".into()]), "{err}");
@@ -532,10 +541,72 @@ fn how_to_make_them_later() {
         }],
         ..Missing::default()
     };
-    let text = missing_text(&m, true, true);
+    let text = missing_text(&m, true, Some(true));
     assert!(text.contains("It makes only those that are missing") && text.contains("don't hibernate it"), "{text}");
-    for (is_booted, has_stage) in [(true, false), (false, false), (false, true)] {
-        assert!(!missing_text(&m, is_booted, has_stage).contains("only those that are missing"));
+    for (is_booted, later) in [(true, None), (false, None), (false, Some(true)), (false, Some(false)), (true, Some(false))] {
+        assert!(!missing_text(&m, is_booted, later).contains("only those that are missing"));
+    }
+}
+
+/// One fails after a restart: the system is complete all the same, whether close has run
+/// or runs alone.
+#[test]
+fn one_fails_after_a_restart() {
+    let mut r = Restore::new("stage-restart-fails", chain());
+    r.lay = known(chain());
+    r.restart();
+    r.has("/dev/vdb3", Some(&list("1a2b3c4d", true, &[])));
+    assert_eq!(r.load(&["--only", "open"]).0, EXIT_OK);
+    r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
+    for (how, want) in [(["--through", "close"], EXIT_SNAPSHOTS), (["--only", "close"], EXIT_OK)] {
+        let (code, _, err) = r.load(&how);
+        assert_eq!(code, want, "{err}");
+        assert!(err.contains("It makes only those that are missing"), "{how:?}: {err}");
+        assert!(!err.contains("run those first"), "{how:?}: {err}");
+    }
+}
+
+/// Where the lists couldn't say that the system is complete, a restart would lose that.
+#[test]
+fn a_list_without_the_word_is_said() {
+    let mut r = Restore::new("stage-no-word", chain());
+    assert_eq!(r.load(&["--through", "boot"]).0, EXIT_OK);
+    r.fails = &[" btrfs-snapshot list-booted "];
+    for how in [["--through", "close"], ["--only", "close"]] {
+        let err = r.load(&how).2;
+        assert!(err.contains("make them BEFORE you restart"), "{how:?}: {err}");
+        assert!(!err.contains("now or later"), "{how:?}: {err}");
+    }
+}
+
+/// Status names the list while the restored tree shows it, for who compares that with
+/// the backup.
+#[test]
+fn the_list_in_the_restored_tree() {
+    let r = Restore::new("stage-own-file", chain());
+    let own = |r: &Restore| r.status().get("own_files").map(Value::compact);
+    assert_eq!(own(&r), None);
+    r.t.file("/mnt/bko-target/mnt/top/.bko-holt-state", "");
+    assert_eq!(own(&r).as_deref(), Some(r#"["/mnt/top/.bko-holt-state"]"#));
+}
+
+/// A dry run's figures say how many copies they leave out: the late ones too, where the
+/// run makes them.
+#[test]
+fn a_dry_run_counts_the_late_ones() {
+    let mut r = Restore::new("stage-dry", chain());
+    let t = Tree::new("stage-dry-archiver");
+    let archiver = super::super::tests::fake_dry_archiver(&t, 0);
+    r.t.file(&archiver, "");
+    let runner = FakeRunner::default().with(&format!("{archiver} --version"), "rustic 0.12.0+backotter.4\n");
+    r.s = Sys::new(r.t.root(), Box::new(runner), true);
+    for (stages, want) in [(&[Stage::Restore][..], 0), (&[Stage::Restore, Stage::Snapshots], 3)] {
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--archiver", &archiver, "--json"];
+        let none: Step<'_> = &|c, _, _, _, _| panic!("nothing else runs: {:?}", c.argv);
+        let (code, evs, err) = super::super::tests::events_of(&r.lay, &a, &r.s, stages, none, &|| false, || "SIGTERM", true);
+        assert_eq!(code, EXIT_OK, "{err}");
+        let done = of_kind(&evs, "stage_done");
+        assert_eq!(done[0].at(&["would_restore", "not_run"]).and_then(Value::as_u64), Some(want), "{evs:?}");
     }
 }
 

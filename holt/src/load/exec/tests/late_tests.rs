@@ -384,9 +384,12 @@ fn a_mark_that_cant_be_written_hides_nothing() {
     r.b.write("bad", "1a2b3c4d:/mnt/top/@s/2\n");
     let mark = status::snapshots_failed_marker();
     r.b.write(&format!("{mark}/in-the-way"), "");
-    let (code, _, err) = r.load(&["--through", "snapshots"]);
-    assert_eq!(code, EXIT_SNAPSHOTS, "{err}");
-    assert!(err.contains("WARNING:   @s/2: failed: "), "{err}");
+    for how in ["snapshots", "close"] {
+        let (code, evs, err) = r.load(&["--through", how, "--json"]);
+        assert_eq!(code, EXIT_SNAPSHOTS, "{how}: {err}");
+        assert!(err.contains("WARNING:   @s/2: failed: "), "{how}: {err}");
+        assert_eq!(of_kind(&evs, "failed").len(), 1, "{how}: {evs:?}");
+    }
 }
 
 /// With mounts, on fstab's lines: the one that failed is an empty subvolume.
@@ -819,13 +822,20 @@ fn a_record_of_one_that_the_backup_hasnt_got() {
     let r = Restore::new("gone-record", v);
     r.b.write(&format!("{TOP}/@snapshots/7/info.xml"), "<snapshot/>");
     r.b.write("gone", &format!("1a2b3c4d:/mnt/top/{snapper}\n"));
+    assert_eq!(r.load(&["--through", "boot"]).0, EXIT_OK);
+    // (A try that failed for another reason has renamed one.)
+    let (info, hidden) = (r.b.top("@snapshots/7/info.xml"), r.b.top("@snapshots/7/.bko-holt-info.xml"));
+    std::fs::rename(&info, &hidden).unwrap();
     let (code, _, err) = r.load(&["--through", "snapshots"]);
     assert_eq!(code, EXIT_OK, "{err}");
-    assert!(!r.b.top("@snapshots/7/info.xml").exists());
+    assert!(!info.exists() && !hidden.exists());
     let file = "/mnt/top/@snapshots/7/info.xml";
     assert!(err.contains(snapper) && err.contains(file), "{err}");
     let (code, _, err) = r.load(&["--through", "close"]);
     assert_eq!(code, EXIT_OK, "{err}");
+    // No later try makes it, so nothing of load's stays there.
+    let left = std::fs::read_dir(r.b.top("@snapshots/7")).unwrap();
+    assert_eq!((left.count(), &*r.list()), (0, ""));
     let st = r.status();
     let missing = st
         .get("snapshots_missing")
@@ -1067,6 +1077,34 @@ fn an_id_that_was_never_to_be_had_is_said() {
             }
         }
         assert!(r.t.p(&status::boot_marker()).exists());
+    }
+}
+
+/// The same of a live one where another is made after boot: no stage that goes well later
+/// hides it, be it in the same run or in the next.
+#[test]
+fn a_lost_id_of_a_live_one_is_said_to_the_end() {
+    let subs = [(258, "@s/b", 257, true), (260, "@s/a", 257, true), (261, "@s/c", 257, true)];
+    let mut v = with_lines(&subs, &[("/mnt/b", "subvolid=258"), ("/mnt/a", "subvol=@s/a")]);
+    let all = v.at_mut(&["storage", "btrfs", "0", "subvolumes"]).unwrap();
+    for x in all.as_array_mut().unwrap() {
+        if x.get("id").and_then(Value::as_u64) == Some(258) {
+            x.put("gen", 700u64);
+        }
+    }
+    for runs in [&["close"][..], &["restore", "boot", "snapshots", "close"]] {
+        let r = Restore::new("never-had-live", v.clone());
+        for until in runs {
+            let (code, evs, err) = r.load(&["--through", until, "--json"]);
+            assert_eq!(code, EXIT_SNAPSHOTS, "{until}: {err}");
+            let end = err.rsplit_once("bko-holt load: WARNING: the system").unwrap().1;
+            assert!(end.contains("BEFORE you restart, put subvol=@s/b"), "{until}: {err}");
+            let names: Vec<_> = of_kind(&evs, "failed")[0].get_arr("missing").unwrap().iter().filter_map(|x| x.get_str("path")).collect();
+            assert_eq!(names, ["@s/b"], "{until}");
+        }
+        assert!(r.b.id("@s/c").is_some());
+        assert_eq!(r.list(), "", "all that the stage makes are there");
+        assert_eq!(row(&r.status(), "snapshots").0, "done");
     }
 }
 

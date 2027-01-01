@@ -1791,7 +1791,8 @@ fn is_list(c: &Cmd, verb: &str) -> bool {
 
 /// The `--wipe-secret` files go, as in boot's key step (`Cmd::keys_wipe`), once the
 /// snapshots stage needs them no more, at its step N, where this run had no boot stage
-/// before it; and `keys_done` says so.  The line for standard error, if one stays.
+/// before it; and `keys_done` says so.  (A stage that is skipped or refused leaves them.)
+/// The line for standard error, if one stays.
 fn wipe_after_boot(
     opts: &Options,
     sys: &Sys,
@@ -2039,6 +2040,8 @@ fn run_core(
     let mut left_out: Option<Option<Missing>> = None;
     // The last stage in which one failed.
     let mut lacks_at: Option<Stage> = None;
+    // The lists on the btrfs's said, as close began, that the system is complete.
+    let mut is_told = false;
     // The keys' files are wiped, and `keys_done` has said so.
     let mut keys_gone = false;
     // Whether a tree of these targets was mounted as the run began.
@@ -2239,9 +2242,16 @@ fn run_core(
                     out += &format!("# WARNING: {text}\n");
                 }
             }
+            // (The stage's own figures leave these out too.)
+            let later = match s {
+                Stage::Restore if stages.contains(&Stage::Snapshots) => p.built.stage(Stage::Snapshots),
+                _ => &[],
+            };
+            let later = later.iter().filter(|c| c.archiver && !asks_restore_help(c)).count();
             match dry_stage(
                 s,
                 cmds,
+                later,
                 opts,
                 sys,
                 ev,
@@ -2676,6 +2686,9 @@ fn run_core(
         // writeback error: the file systems are synced and checked first
         // (settle.rs), the devices after its commands too.
         if s == Stage::Close {
+            // (Once their container is closed, the lists can't be read.)
+            is_told = !p.built.late.is_empty()
+                && status::read(layout, opts, sys).snapshots.is_some_and(|s| s.is_booted);
             if let Err(e) = settle_stage(sys, opts, &disks, true, &mut log) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -2754,13 +2767,17 @@ fn run_core(
         let all_made = sys.read(&status::snapshots_done_marker()).is_some_and(|t| t == mark);
         let stop_came = |ev: &mut Events<'_>| ev.stop_asked() || crate::sys::term_taken().is_some();
         let wipes_after = |gone: bool| s == Stage::Snapshots && !gone;
+        // The last command that ended.
+        let mut ended = None;
         for (i, c) in cmds.iter().enumerate() {
             if ev.secrets.is_some() && !archiver_ahead(&p.built, stages, s, i) {
                 ev.secrets = None;
             }
             let is_stop = stop_came(ev);
-            if wipes_after(keys_gone) && (is_stop || !archiver_ahead(&p.built, stages, s, i)) {
-                err += &wipe_after_boot(opts, sys, ev, &mut log, i + 1);
+            let wipes =
+                wipes_after(keys_gone) && (is_stop || !archiver_ahead(&p.built, stages, s, i));
+            if let Some(n) = ended.filter(|_| wipes) {
+                err += &wipe_after_boot(opts, sys, ev, &mut log, n);
                 keys_gone = true;
             }
             // A stop is taken between commands.  (Text mode's signal: one that came while
@@ -2915,6 +2932,7 @@ fn run_core(
             } else {
                 step(c, &mut log, sys, ev, &at)
             };
+            ended = Some(at.n);
             if copy {
                 copied = ran.is_ok() || held.is_none_or(|h| !treestate::still(&tree, h));
             }
@@ -3132,18 +3150,18 @@ fn run_core(
         }
         if matches!(s, Stage::Restore | Stage::Snapshots | Stage::Close) {
             let mut now = Missing::of(&late.failed, b.late.len());
-            // What the stages before it left out; for the snapshots stage only the live ones
-            // that the backup hasn't got, as the rest is what an earlier run of it said.
+            now.all.iter_mut().for_each(|x| x.is_late = s != Stage::Restore);
+            // What the stages before it left out, without what an earlier run of this one
+            // said.
             let stays = |x: &Lacks| match s {
                 Stage::Restore => false,
-                Stage::Snapshots => {
-                    let is_late = b.late.iter().any(|l| l.name == x.path);
-                    x.state == late::State::NotInBackup && !is_late
-                }
+                Stage::Snapshots => !x.is_late,
                 // (What has no name is then only that an earlier close couldn't end a list.)
-                _ => x.path.is_some() || !all_made,
+                _ => !x.is_late || x.path.is_some() || !all_made,
             };
-            let was = status::missing_snapshots(layout, &p.mapping, sys);
+            // (The mark may not have been written.)
+            let was = left_out.take();
+            let was = was.unwrap_or_else(|| status::missing_snapshots(layout, &p.mapping, sys));
             let was = was.into_iter().flat_map(|m| m.all);
             now.all.splice(0..0, was.filter(stays));
             left_out = Some(if now.all.is_empty() {
@@ -3478,10 +3496,20 @@ fn run_core(
     // The snapshots that aren't there, this run's stages' or an
     // earlier one's: a run that was to restore them didn't do all of it.
     let missing = left_out.unwrap_or_else(|| status::missing_snapshots(layout, &p.mapping, sys));
+    let missing = missing.filter(|_| opts.commit);
     let lacks = missing.as_ref().is_some_and(Missing::is_failure);
-    if let Some(m) = missing.filter(|_| opts.commit) {
-        let is_booted = sys.exists(&status::boot_marker());
-        let text = missing_text(&m, is_booted, !p.built.late.is_empty());
+    let has_stage = !p.built.late.is_empty();
+    let ends = stages.contains(&Stage::Boot) || stages.contains(&Stage::Close);
+    let asks = opts.commit && has_stage && (ends || missing.is_some());
+    let now = asks.then(|| status::read(layout, opts, sys));
+    let seen = now.as_ref().and_then(|r| Some((r.snapshots.as_ref()?, r.openable)));
+    is_told |= seen.is_some_and(|(s, _)| s.is_booted);
+    if let Some(m) = missing {
+        // (After a restart the boot stage has no mark.)
+        let is_booted = is_told
+            || lacks_at == Some(Stage::Snapshots)
+            || sys.exists(&status::boot_marker());
+        let text = missing_text(&m, is_booted, has_stage.then_some(is_told));
         log_line(&mut log, &format!("WARNING: {text}"));
         for l in text.lines() {
             err += &format!("bko-holt load: WARNING: {l}\n");
@@ -3499,14 +3527,10 @@ fn run_core(
         }
     }
     // Stopped after boot, or closed then: what is still to come.
-    let ends = stages.contains(&Stage::Boot) || stages.contains(&Stage::Close);
-    if opts.commit && ends && !lacks && !p.built.late.is_empty() {
-        let r = status::read(layout, opts, sys);
-        let text = r.snapshots.as_ref().and_then(|s| s.to_come(r.openable));
-        if let Some(text) = text {
-            log_line(&mut log, &format!("note: {text}"));
-            out += &format!("\n# {text}\n");
-        }
+    let text = seen.filter(|_| !lacks).and_then(|(s, opens)| s.to_come(opens, is_told));
+    if let Some(text) = text {
+        log_line(&mut log, &format!("note: {text}"));
+        out += &format!("\n# {text}\n");
     }
     ev.end(EXIT_OK, false, t0);
     (EXIT_OK, out, err)
@@ -3604,12 +3628,14 @@ enum DryEnd {
 /// OUT) and sent as `would`; then `stage_done`, unchecked.  In a dry run
 /// under `BKO_HOLT_NO_COMMIT` (open question 5) the restore's archiver runs
 /// read-only (`dry_archiver_cmd`) into an empty directory of load's own,
-/// and `stage_done` says what it would restore (`would_restore`).  T0 is
+/// and `stage_done` says what it would restore (`would_restore`), and that LATER
+/// commands of the snapshots stage aren't in that.  T0 is
 /// the run's start, `log_at` the log's path for `failed`.
 #[allow(clippy::too_many_arguments)]
 fn dry_stage(
     s: Stage,
     cmds: &[Cmd],
+    later: usize,
     opts: &Options,
     sys: &Sys,
     ev: &mut Events<'_>,
@@ -3623,7 +3649,10 @@ fn dry_stage(
     let dry_restore = ev.dry_archiver && s == Stage::Restore;
     let dest = sys.p(&dry_dest());
     let dest_text = dest.to_string_lossy().into_owned();
-    let mut dry = DryRestore::default();
+    let mut dry = DryRestore {
+        not_run: later,
+        ..DryRestore::default()
+    };
     let mut made = false;
     // The stage's `failed` (code CODE, step N's C) and `end`.
     let fail = |ev: &mut Events<'_>, n: Option<usize>, code, c: Option<&Cmd>, f: &StepFail| {
@@ -4448,8 +4477,9 @@ fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result
 }
 
 /// What a run says at its end of the snapshots M; IS_BOOTED: the boot stage is
-/// done; HAS_STAGE: they have a stage of their own, after that.
-fn missing_text(m: &Missing, is_booted: bool, has_stage: bool) -> String {
+/// done; LATER: they have a stage of their own, after that, and whether the lists on the
+/// btrfs's say that the system is complete.
+fn missing_text(m: &Missing, is_booted: bool, later: Option<bool>) -> String {
     let what = if is_booted {
         "the system is restored and complete"
     } else {
@@ -4475,8 +4505,10 @@ fn missing_text(m: &Missing, is_booted: bool, has_stage: bool) -> String {
         } else {
             "\nThe boot and close stages are still to come."
         }
-    } else if is_booted && has_stage {
+    } else if is_booted && later == Some(true) {
         MAKE_LATER
+    } else if is_booted && later == Some(false) {
+        MAKE_NOW
     } else if is_booted {
         "\nThey are still in the backup.  To try them again, while this system stays on: --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It keeps the snapshots that are whole."
     } else {
@@ -4490,6 +4522,9 @@ fn missing_text(m: &Missing, is_booted: bool, has_stage: bool) -> String {
 
 /// What to do about snapshots that are missing where they have a stage of their own.
 const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
+
+/// The same where a restart would make load forget that the system is complete.
+const MAKE_NOW: &str = "\nThe system can be started without them, and they are still in the backup.  But make them BEFORE you restart this rescue system: the disks don't say that the system is complete, so after a restart load would restore it again, over what was changed in it, or refuse.  To make them: --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.";
 
 /// What to do where a run could go over a system in use (`status::in_doubt`).
 const IN_DOUBT: &str = ".  So nothing more was run.  Where the disks are encrypted, or hold LVM, RAID or a pool, run --only open first.  To restore over that system all the same: --only mount, --only restore, then --through close.  To start again: --only partition with --erase, then --through close";
@@ -7130,7 +7165,7 @@ mod tests {
     /// `events_with`, the stop's signal named by SIGNAL, and with DRY the
     /// dry run's archiver run (`Events::dry_archiver`).
     #[allow(clippy::too_many_arguments)]
-    fn events_of(
+    pub(super) fn events_of(
         lay: &Layout,
         a: &[&str],
         s: &Sys,
@@ -9992,7 +10027,7 @@ mod tests {
     /// argv in /dry-argv, checks its destination (the last argument) is an
     /// empty directory, prints a status line and what it would restore as
     /// rustic-bko 0.12.0+backotter.7 does, and exits EXIT.
-    fn fake_dry_archiver(t: &Tree, exit: i32) -> String {
+    pub(super) fn fake_dry_archiver(t: &Tree, exit: i32) -> String {
         let rec = t.p("/dry-argv").to_string_lossy().into_owned();
         let sh = format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {rec}\n\

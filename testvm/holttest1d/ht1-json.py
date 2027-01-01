@@ -286,8 +286,10 @@ def inlog(log, paths):
         text = "\n" + f.read()
     at, found, skipped = 0, 0, 0
     cmds = cmds_of(paths)
-    # The keys' wipe and the keys_done after it: each has the other.
-    said = [(e.get("stage"), e.get("n")) for p in paths for e in events(p) if e.get("event") == "keys_done"]
+    # The keys' wipe and the keys_done after it: each has the other.  (But in the
+    # snapshots stage, run without boot, no command does it.)
+    said = [(e.get("stage"), e.get("n")) for p in paths for e in events(p)
+            if e.get("event") == "keys_done" and e.get("stage") != "snapshots"]
     wipes = [(e.get("stage"), e.get("n")) for e in cmds if is_wipe(e)]
     if said != wipes:
         return fail(["the events' keys_done are for %s, their wipes of bko-holt's keys are %s" % tuple(

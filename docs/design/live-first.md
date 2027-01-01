@@ -68,6 +68,7 @@ First, on every btrfs with late snapshots: the word `booted` goes into the list,
 
 Then once, for the whole stage: zero the secrets. If nothing is missing: the mark `RUN_DIR/snapshots.done`, as boot has `boot.done`; restore's start removes it.
 
+- **A stop** (bko-rescue's, or a signal) leaves them as a cut does: step 5 doesn't run. Status and the next run's end text say that they may be writable, and quotas off.
 - **Why the flags of step 1.** Boot sets them at its very end (`boot_tail`, commands/boot.rs:1248-1295), and `rename` needs its parent writable (snapshots.rs:697-719). `shared_ro_off`
   (commands/sharing.rs:398) is the pattern. A cut in the stage leaves these writable until Go on. No end text can say so: a run that is cut off has none, and after a failure step 5 still runs. In the corpus only slots' own `/etc` lie in a read-only subvolume, and no btrfs with subvolumes has a read-only top level; a user's can.
 - **Why the flag at once.** After a cut the system is used, and a snapshot without its flag could be changed and still count as whole.
@@ -143,6 +144,9 @@ Then once, for the whole stage: zero the secrets. If nothing is missing: the mar
 - **The list can't be read while its container is closed.** `resume.stages` is then `["open"]` alone, with `ask_again: true`: the caller runs `open`, asks status again and takes the stages from that answer (D 362-364).
   A caller that doesn't know this stops after `open`; it never restores over a system in use.
 - A list of another backup: no Go on. If the ID can't be asked, status takes it as the same and says so; the stage itself asks before it writes (`id_now` must ask for `snapshots` too, snapid.rs:78-93).
+- The mark of the missing ones says of each whether this stage named it. The next run of the stage drops those, and keeps what the restore stage named: a live one without the ID that fstab goes by stops the start, however well this stage goes.
+- **Which advice at the end.** "Now or later" only if the lists say `booted`. Else: make them before the restart, as load would restore over the system after it. That the system is complete is known by `boot.done`, or after a restart by the lists, which are read before close shuts their container.
+- `own_files` in status: the list's place in the restored tree, where the top level is mounted in it (KDE Linux). The three comparing scripts leave it out.
 - The "due" mark goes (exec.rs:3267-3274; status.rs:1389-1395, 1442-1444): it sends Try again through restore and boot.
 - `snapshots_missing` also lists late ones not made yet, with the new state `not-made-yet` and their places. The three scripts that compare before boot
   leave those out by themselves then: they ask for `places` (stick/layer/usr/local/bin/bko-stick-lib:103-111; also bs1-common).
@@ -164,7 +168,7 @@ Kept as the user decided on 2026-12-25 (D 375). Details:
 - **Boot's programs** no longer inherit the archivers' and storage services' variables. Today they do: nothing is removed (exec.rs:114-118).
 - **Core dumps** are off only with `--json` today (mod.rs:1272); the design says "already". Then for every writing run.
 - **`snapshots` without boot** reads the files by their paths, zeroes the `--wipe-secret` ones afterwards, also on failure, and sends `keys_done` with its own stage name. It doesn't
-  write the mark `keys.done`, which means that boot's key steps ran.
+  write the mark `keys.done`, which means that boot's key steps ran. A stage that is skipped as done, or refused, leaves the files to the caller, as boot does: after a refusal the next try needs them.
 - **No `--password-file` in text mode**: the archiver would ask again after boot. The plan says so in advance.
 - **Differences from the design, said plainly.** (a) In text mode a signal ends load at once: the kernel frees the memory, but nothing zeroes it first (D 399 wants that).
   (b) No `mlock` (D 396): our rescue image never turns swap on (stick/make-img.sh:1022), and the file in memory couldn't be locked as easily. On another live system with swap, a secret could reach it.
@@ -186,7 +190,7 @@ Kept as the user decided on 2026-12-25 (D 375). Details:
 ### 3.7 Files beside a snapshot (`info.xml`, `info.json`)
 
 They stay in the main restore, unlike D 208-213. Today a failed snapshot's are deleted (`tidy`, snapshots.rs:887-905), so a later try couldn't bring them
-back. Now they are renamed to `.bko-holt-<name>` in the same directory. Naming them back is a step of its own for each late one, also for one that is whole already, and never over a file that is there; its failure counts as one of that snapshot.
+back. Now they are renamed to `.bko-holt-<name>` in the same directory; but those of one that the backup hasn't got are deleted, as no later try makes it. Naming them back is a step of its own for each late one, also for one that is whole already, and never over a file that is there; its failure counts as one of that snapshot.
 That keeps their metadata exact and needs no more archiver runs.
 
 Limit: if the power fails before a late snapshot is made, Snapper's `info.xml` is there without its snapshot. Snapper then lists one that isn't there [NV: and doesn't use its number again]. If its cleanup deletes that directory, Go on makes the snapshot without its `info.xml`.
@@ -321,7 +325,8 @@ Left: the guest tests of section 6, and the comparison.
 (The IDs are those of the golden plans, `holt/tests/corpus/*/plan.txt`; "today" is `main` at efe9af9eb. The new order came with slice 4, and slice 8 moved the steps and no ID. In both dumps no fstab line has `subvolid=`; MicroOS's quota groups go by path.)
 
 Smaller risks, each to be looked at in the comparison:
-- MicroOS slot labels: a mount point's label is taken from *another slot* first (`MP_LABEL_PY`, transactional.rs:429-456). In boot fewer slots are there, so the source of the label may change.
+- MicroOS slot labels: a mount point's label is taken from *another slot* first (`MP_LABEL_PY`, transactional.rs). In boot fewer slots are there, so the source of the label may change. `/boot/efi` had none any more then, as a vfat has no labels: it now gets that of the directory above it, as a new directory does. Compare it with the source's.
+- The no-copy-on-write flag (`chattr +C`) of a file in a late snapshot is lost if the live system has another file there by then, without the flag (btrfs-snapshots.md, "Limits").
 - The log in the restored system ends with boot (commands/boot.rs:258). This stage's part isn't in it.
 
 **What the user is shown**, twice (after slice 4, after slice 8), old bko-holt beside new, from `ht1.sh` with `HT_HOLT_BIN` and `HT_NO_T2_ROW=1` (command in map-space-tests.md, section 6; not run):

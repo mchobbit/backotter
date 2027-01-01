@@ -314,6 +314,9 @@ STATUS = header(
     # The btrfs snapshots this session's restore couldn't make; left out when
     # there are none.
     snapshots_missing=Opt(MISSING),
+    # Load's own files in the restored tree, until its close stage; left out
+    # when there are none.
+    own_files=Opt(List(STR)),
     open=Obj({"containers": List(Obj({"source": STR, "node": STR})), "pools": List(STR), "mounted": List(STR)}),
     problems=List(CODED),
     bystanders=Opt(List(Obj({"disk": STR, "flag": Enum("--only-disk", "--exclude-disk"), "about": STR}))))
@@ -476,7 +479,7 @@ EVENTS = {
     "stopping": Obj({"signal": STR}),
     # open question 25: the boot stage's key steps are done and bko-holt's
     # keys wiped; right after that wipe's cmd_done, its n.  (Or the snapshots
-    # stage's, run without boot.)
+    # stage's, run without boot: n is the last command's that ended.)
     "keys_done": Obj({"stage": Enum("boot", "snapshots"), "n": INT}),
     "failed": Obj({"stage": S_, "n": I_, "code": Enum(*FAILURE_CODES), "program": S_, "argv": Or(NULL, List(STR)),
                    "status": I_, "signal": I_, "text": STR, "tail": List(STR), "log": S_,
@@ -626,6 +629,7 @@ def check_stream(lines, where):
     problems = False
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
+    ended_n = None      # the same, whatever came after it
     keys_done = False
     last_code = None    # the last failed's
     restart = False     # a restart_needed came: only end, exit 6, may follow it
@@ -662,8 +666,11 @@ def check_stream(lines, where):
             continue
         st = e.get("stage")
         after_done, done_n = done_n, (e["n"] if name == "cmd_done" else None)
+        if name in ("stage", "cmd_done"):
+            ended_n = done_n
         if name == "keys_done":
-            if open_stage != st or after_done != e["n"]:
+            # (A snapshot that is skipped, in between, has no command.)
+            if open_stage != st or (ended_n if st == "snapshots" else after_done) != e["n"]:
                 errs.append("%s: keys_done for command %s of %s, not right after the cmd_done of a command of that stage going (%s)" % (at, e["n"], st, after_done))
             if keys_done:
                 errs.append("%s: a second keys_done" % at)

@@ -95,11 +95,16 @@ later_words() {
 # FILE, what load says of each that failed (once load has ended with 7, one that
 # it still says isn't made yet is missing too), the names of those that it makes
 # after boot, or where the restored tree differs for them (a path, all below it
-# too), each with a NUL after it.
+# too; and load's own list of them, which its close stage deletes), each with a
+# NUL after it.
 lacking() {
     [[ -s $1 ]] || return 0
     python3 -c 'import json, os, sys
-for x in json.load(open(sys.argv[1])).get("snapshots_missing") or []:
+status = json.load(open(sys.argv[1]))
+own = status.get("own_files") if sys.argv[2] == "places" else None
+for s in own or []:
+    sys.stdout.buffer.write(os.fsencode(s) + b"\0")
+for x in status.get("snapshots_missing") or []:
     text = [x["text"]] if x.get("state") != "not-in-backup" else []
     later = text if x.get("state") == "not-made-yet" else []
     for s in {"text": text, "later": later}.get(sys.argv[2], [x.get("at"), x.get("kept_at")] + (x.get("gone") or [])):

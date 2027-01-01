@@ -32,12 +32,17 @@ impl Builder<'_> {
     /// `shared_snapshots`, `boot_tail` and `transactional_boot`, which mount
     /// a btrfs `format` made from its own devices.
     pub(crate) fn btrfs_dev(&mut self, uuid: &str, fs: Option<&Value>) -> Option<String> {
-        let listed = fs.and_then(|fs| devices(fs).find_map(|d| self.names.dev(d)));
-        let dev = listed.or_else(|| self.names.dev(&self.btrfs_leaf(uuid)?.0));
+        let dev = self.known_btrfs_dev(uuid, fs);
         if dev.is_none() {
             self.problem_once(format!("btrfs {uuid}: no target device in this layout"));
         }
         dev
+    }
+
+    /// The same, where a problem has been made of it if there is none.
+    pub(super) fn known_btrfs_dev(&self, uuid: &str, fs: Option<&Value>) -> Option<String> {
+        let listed = fs.and_then(|fs| devices(fs).find_map(|d| self.names.dev(d)));
+        listed.or_else(|| self.names.dev(&self.btrfs_leaf(uuid)?.0))
     }
 
     /// The first leaf that holds the btrfs UUID, with its content.

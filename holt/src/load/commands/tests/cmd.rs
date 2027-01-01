@@ -368,6 +368,8 @@ fn scripts(b: &Built) -> Vec<(&'static str, &str, &str)> {
 fn script_with(b: &Built, part: &str) -> String {
     let mut found = scripts(b);
     found.retain(|(_, _, script)| script.contains(part));
+    // (The archiver is looked at again before the snapshots stage.)
+    found.dedup_by(|a, b| a.2 == b.2);
     assert_eq!(found.len(), 1, "scripts with {part}: {found:?}");
     found[0].2.to_string()
 }

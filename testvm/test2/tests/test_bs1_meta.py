@@ -497,6 +497,13 @@ class Gone(Case):
             with self.subTest(rel=rel):
                 self.lacks(rel, 0)
 
+    def test_the_menu_of_snapshots_that_came_back(self):
+        """grub-btrfs's goes only with the snapshots."""
+        menu, slot = "boot/grub/grub-btrfs.cfg", {".snapshots/1/snapshot": row(DIR)}
+        self.lacks(menu, 1, others=slot)
+        rc, out = self.compare({menu: row(), **slot}, {})
+        self.assertNotIn(menu, [x.removeprefix("missing: ") for x in out.splitlines()])
+
     def test_a_users_journal_archived(self):
         """aeon-20261121-20261123-134515 (a100, 2027-01-01): gone only when
         its archive, the same journal by its CRTIME, is there instead."""

@@ -2,11 +2,12 @@
 """BackShot1's layout comparison: the restored system's bko-holt dump against
 the source's, by HoltTest1's judge.py (beside this script on the drive).
 
-bs1-layout [--reformat MOUNT=TYPE]... [--fit-pct PCT] LAYOUT AFTER
+bs1-layout [--reformat MOUNT=TYPE]... [--plan PLAN.txt] [--fit-pct PCT] LAYOUT AFTER
 
 LAYOUT is a run's layout.json, AFTER a restore's after.json (bs1-verify's).
 --reformat and --fit-pct are what bs1-restore was given (the PCT of
---fit-largest, only where load's plan says it fitted the layout).  A target
+--fit-largest, only where load's plan says it fitted the layout).  --plan is
+the attempt's plan.txt, whose notes give the btrfs snapshots' IDs.  A target
 bigger than the source's disk, with no fit, is judge.py's --grow.
 
 judge.py compares two boots of one virtual machine, field by field, and knows
@@ -864,8 +865,8 @@ def cut(line):
 def main():
     global MANIFEST
     args, opts, pct = sys.argv[1:], ["--nvram-kept"], None
-    while len(args) > 2 and args[0] in ("--reformat", "--fit-pct"):
-        if args[0] == "--reformat":
+    while len(args) > 2 and args[0] in ("--reformat", "--plan", "--fit-pct"):
+        if args[0] != "--fit-pct":
             opts += args[:2]
         else:
             pct = args[1]

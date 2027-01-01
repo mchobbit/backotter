@@ -29,13 +29,12 @@ fn stderr(o: &Output) -> String {
     String::from_utf8(o.stderr.clone()).unwrap()
 }
 
-/// dump leaves no core file: its limit is 0, for it and its children.
-/// Looked at while it waits to write to a full socket.
+/// The core file limits, soft and hard, of a bko-holt run with ARGS, looked
+/// at while it waits to write to a full socket.
 /// (Under testvm/holt-warm the hard limit is 0 already, which shows
 /// nothing: run the test binary from a login shell there to see it fail.)
 #[cfg(target_os = "linux")]
-#[test]
-fn dump_makes_no_core_file() {
+fn core_limits(args: &[&str]) -> Option<String> {
     use std::io::{ErrorKind, Read, Write};
     let (mut into, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
     into.set_nonblocking(true).unwrap();
@@ -48,13 +47,11 @@ fn dump_makes_no_core_file() {
         }
     }
     into.set_nonblocking(false).unwrap();
-    let t = Tree::new("cli-core");
-    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
     let exe = std::env::var("BKO_HOLT_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
     let mut c = Command::new(exe)
-        .args(["dump", "--sysroot", t.root().to_str().unwrap()])
+        .args(args)
+        .stderr(std::os::fd::OwnedFd::from(into.try_clone().unwrap()))
         .stdout(std::os::fd::OwnedFd::from(into))
-        .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let core = || {
@@ -73,8 +70,33 @@ fn dump_makes_no_core_file() {
     let mut out = Vec::new();
     from.read_to_end(&mut out).unwrap();
     c.wait().unwrap();
-    assert_eq!(got.as_deref(), Some("0 0"));
     assert!(out.len() > full, "it was still to write");
+    got
+}
+
+/// dump leaves no core file: its limit is 0, for it and its children.
+#[cfg(target_os = "linux")]
+#[test]
+fn dump_makes_no_core_file() {
+    let t = Tree::new("cli-core");
+    t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+    let got = core_limits(&["dump", "--sysroot", t.root().to_str().unwrap()]);
+    assert_eq!(got.as_deref(), Some("0 0"));
+}
+
+/// Nor does a load that writes, in text mode as under --json.
+#[cfg(target_os = "linux")]
+#[test]
+fn load_makes_no_core_file() {
+    let t = Tree::new("cli-core-load");
+    t.file("/layout.json", "{}");
+    let layout = t.p("/layout.json");
+    // (It refuses that layout, on standard error.)
+    for more in [&["--only", "boot"][..], &["--only", "boot", "--json"]] {
+        let args = ["load", layout.to_str().unwrap(), "--sysroot", t.root().to_str().unwrap()];
+        let got = core_limits(&[&args[..], more].concat());
+        assert_eq!(got.as_deref(), Some("0 0"), "{more:?}");
+    }
 }
 
 #[test]

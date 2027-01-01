@@ -4454,6 +4454,13 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
+The btrfs snapshots that load makes only after its boot stage aren't there yet.
+`bs1-restore` compares them with the backup before load's stage `close` (names, types, sizes,
+owners, modes, times, extended attributes), and its log names each one as the
+same, different, missing or not compared.  Any but the first fails the restore,
+unless the backup hasn't got it.  The record is `restores/STAMP/late/`: `words` and
+`differences.txt`.
+
 **It is a check since 2026-12-28** (`STRICT=check` at the top of
 `bs1-restore`): any difference, or that it couldn't be made, stops the
 restore.  Then the disk is wiped and its files are restored, but the boot loader
@@ -4591,7 +4598,8 @@ It needs only the two files, so an attempt that is over can be compared too:
 
     testvm/realworld/backshot1/bs1-layout RUN/layout.json RUN/restores/STAMP/after.json
 
-with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`, and
+with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`,
+`--plan RUN/restores/STAMP/plan.txt` (the IDs load gave btrfs snapshots), and
 `--fit-pct PCT` if its `plan.txt` says `fitted with --fit-largest PCT%`.
 
 Of the 80 pairs of dumps kept from 2026-11-16 to 2026-12-21 (on Bigfoot), 54

@@ -784,7 +784,7 @@ mod tests {
 
             let mut through = options(PW);
             through.through = Some(stage);
-            let restores = restores || matches!(stage, Stage::Boot | Stage::Close);
+            let restores = restores || matches!(stage, Stage::Boot | Stage::Snapshots | Stage::Close);
             assert_eq!(asks(&through), restores, "--through {stage:?}");
         }
     }

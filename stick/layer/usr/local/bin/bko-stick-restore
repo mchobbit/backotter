@@ -1875,6 +1875,7 @@ finish() {
         PASS | PARTIAL)
             say "RESULT: $RESULT${REASON:+: $REASON}"
             [[ $RESULT == PASS ]] || lacking_words
+            late_words
             say "Restored ${HOST:-the machine} ($OS), the backup of $SNAP_WHEN, onto $(targets_text)."
             [[ -z $PARTIAL_N ]] || say "This backup was PARTIAL: $PARTIAL_N path(s) couldn't be read whole when it was made: left out, or back without some of their metadata (its unreadable.txt lists them)."
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
@@ -2439,8 +2440,9 @@ fi
 LOAD+=(--repo "$REPO" --password-file "$PW" --snapshot "$SNAPARG" --archiver "$BIN/rustic-bko")
 # The password typed here: wiped by load's boot stage, after its key steps
 # and before anything runs from the restored system (holt-json.md's open
-# question 25); nothing after the restore stage reads it.  A given
-# --password-file stays.
+# question 25); for the btrfs snapshots that it makes after boot, load reads it
+# before that, and nothing else does after the comparison and the list of
+# them (late_list).  A given --password-file stays.
 [[ $PW_OURS != yes ]] || LOAD+=(--wipe-secret "$PW")
 [[ -z $HDRS ]] || LOAD+=(--luks-header-dir "$HDRS")
 # The root directory's own metadata (stick-backup.md, "The root directory's
@@ -2722,9 +2724,13 @@ if [[ $ROOTMETA == yes ]]; then
     rrc=${PIPESTATUS[0]}
 fi
 
+late_list "$WORK/late" "$WORK/lacking.json" "$TGT" "$SNAPARG" "$BIN/rustic-bko" --no-progress --no-cache -r "$REPO" --password-file "$PW"
+
 step "setting up the boot loader"
-load_through close "$WORK" || die "bko-holt load --through close failed (exit $?)"
 # Restored, boot loader and all: a failure from here on is a check's (exit 3).
+[[ $LATER -eq 0 ]] || { load_through snapshots "$WORK" && LOADED=yes; } || die "bko-holt load --through snapshots failed (exit $?)"
+late_compare "$WORK/late" "$BIN/rustic-bko" --no-progress --no-cache -r "$REPO" --password-file "$PW"
+load_through close "$WORK" || die "bko-holt load's close stage failed (exit $?)"
 LOADED=yes
 # A degraded build's ESP copy: the boot entry load's boot stage didn't make.
 [[ ${#ESPENTRY[@]} -eq 0 ]] || espentry_make
@@ -2749,6 +2755,7 @@ case $rrc in
     1) die "the restored root directory's own metadata differs from the backup's: $(grep -m 1 '^root: DIFFERS: ' "$WORK/root-compare.txt" | sed 's/^root: DIFFERS: //') (root-compare.txt)" ;;
     *) die "the restored root directory's own metadata couldn't be compared with the backup's (bko-store root-compare, exit $rrc)" ;;
 esac
+[[ $LATE_RC -ne 1 ]] || die "btrfs snapshots aren't as in the backup (late/words)"
 
 STEP=done RESULT=PASS REASON=
 [[ ${#LACKING[@]} -eq 0 ]] || { RESULT=PARTIAL REASON="the system is restored and starts, but not all its btrfs snapshots are$UNSURE"; exit 5; }

@@ -541,6 +541,11 @@ def test_schema_checker():
         f.write("\n".join(sn) + "\n")
     p = run(path)
     check(p.returncode == 0, "holt_schema: a run that lacks two btrfs snapshots passes (%s)" % p.stdout.strip()[-800:])
+    # The same of the stage that makes them after boot.
+    with open(path, "w") as f:
+        f.write("\n".join(x.replace('"restore"', '"snapshots"') for x in sn) + "\n")
+    p = run(path)
+    check(p.returncode == 0, "holt_schema: the same in the snapshots stage passes (%s)" % p.stdout.strip()[-800:])
     # app-rec-snapshots is built: its words are load's, and bko-rescue's its.
     repo = os.path.join(HERE, "..", "..")
     late, exec_, strings = (open(os.path.join(repo, p)).read() for p in ("holt/src/load/late.rs", "holt/src/load/exec.rs", "rescue/src/app/strings.rs"))
@@ -558,7 +563,7 @@ def test_schema_checker():
         "another failure with names": sn[:-2] + [sn[-2].replace("snapshots_failed", "cmd_failed"), sn[-1].replace('"exit":7', '"exit":1')],
         "snapshots_failed while the stage is going": sn[:-3] + sn[-2:],
         "a snapshot_failed of another command": sn[:5] + [sn[5].replace('"n":2', '"n":1')] + sn[6:],
-        "a snapshot_failed outside the restore stage": sn[:5] + [sn[5].replace('"stage":"restore"', '"stage":"boot"')] + sn[6:],
+        "a snapshot_failed outside the stages that make snapshots": sn[:5] + [sn[5].replace('"stage":"restore"', '"stage":"boot"')] + sn[6:],
     })
     for what, lines in bad_cases.items():
         path = os.path.join(TMP, "bad.events")

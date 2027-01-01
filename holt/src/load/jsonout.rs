@@ -60,6 +60,9 @@ pub const NO_COMMIT_VAR: &str = "BKO_HOLT_NO_COMMIT";
 ///
 /// And `loop_mounts`, which the image build asks for: a disk whose file
 /// system bko-store mounted through a loop device counts as mounted.
+///
+/// And `snapshots_stage`: load may have the stage `snapshots` after boot, and status
+/// `resume.ask_again` (docs/design/live-first.md).
 pub const FEATURES: &[&str] = &[
     "no_commit_env",
     "stop",
@@ -81,6 +84,7 @@ pub const FEATURES: &[&str] = &[
     "ssh_key",
     "repo_file",
     "loop_mounts",
+    "snapshots_stage",
 ];
 
 /// The documents this bko-holt writes, each with the schemas it writes.
@@ -1942,7 +1946,7 @@ mod tests {
             FEATURES.join(" "),
             "no_commit_env stop progress candidates sizes stick recovery_words stick_copy luks_headers \
              snapshot_layout open_stage fit_per_disk fit_fill_lv layouts_since stick_boot_default \
-             only_disk wipe_secret ssh_key repo_file loop_mounts"
+             only_disk wipe_secret ssh_key repo_file loop_mounts snapshots_stage"
         );
         for flag in ["--only-disk", "--wipe-secret", "--ssh-key", "--repo-file"] {
             assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
@@ -2179,6 +2183,7 @@ mod tests {
         let (_, mut p) = on.check(&l, "--map vda=vdb");
         let mut kept = Cmd::new(&["header-back", "/here/vda3.hdr"]);
         kept.planned_argv = Some(strings(&["header-back", "SHA"]));
+        kept.password_at = Some(1);
         let check = Cmd::read_back("/dev/vdb1", &Value::Null);
         let write = Cmd::write_file("/t/f", "x".into()).private().why("why");
         p.built.stages = vec![

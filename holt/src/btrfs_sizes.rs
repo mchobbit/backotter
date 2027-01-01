@@ -207,14 +207,19 @@ struct File {
 /// The files of the subvolumes that others are made from, or clone from.
 #[derive(Default)]
 struct Files {
-    /// The place of each such subvolume among those walked, by its ID.
-    walked: HashMap<u64, u32>,
-    /// Each inode with its list of extents: the first and the last that has it.
-    /// Load makes the snapshots in the source's order: one between has it too.
+    /// The place of each such subvolume, by its ID: its chain, and where in that.
+    walked: HashMap<u64, Place>,
+    /// Of each chain, in which each is made from the one before it, how many it has.
+    chains: Vec<u32>,
+    /// Each inode with its list of extents and a chain: the first and the last of a
+    /// row there that all have it, the latest such row.
     kept: HashMap<u64, (u32, u32)>,
     /// Each list of extents with the ID of the live subvolume that has it.
     lists: HashSet<u64>,
 }
+
+/// A chain, and a place in it.
+type Place = (usize, u32);
 
 impl Files {
     fn of(x: impl Hash) -> u64 {
@@ -227,8 +232,8 @@ impl Files {
     fn has(&self, s: &Subject, inode: u64, list: u64) -> bool {
         // autorewritten
         if let Some(base) = s.base
-            && let Some(at) = self.walked.get(&base)
-            && let Some((first, last)) = self.kept.get(&Self::of((inode, list)))
+            && let Some((chain, at)) = self.walked.get(&base)
+            && let Some((first, last)) = self.kept.get(&Self::of((chain, inode, list)))
             && (first..=last).contains(&at)
         {
             return true;
@@ -238,9 +243,12 @@ impl Files {
     }
 
     /// S, the one walked at AT, has it.
-    fn add(&mut self, s: &Subject, at: u32, inode: u64, list: u64) {
-        let kept = self.kept.entry(Self::of((inode, list)));
-        let (_, last) = kept.or_insert((at, at));
+    fn add(&mut self, s: &Subject, (chain, at): Place, inode: u64, list: u64) {
+        let kept = self.kept.entry(Self::of((chain, inode, list)));
+        let (first, last) = kept.or_insert((at, at));
+        if *last + 1 < at {
+            *first = at;
+        }
         *last = at;
         if s.live {
             self.lists.insert(Self::of((s.id, list)));
@@ -363,13 +371,21 @@ impl<'a> Walk<'a> {
 
     /// Enters S among those walked, and gives its place there; None: no other needs
     /// its files.
-    fn enter(&mut self, s: &Subject) -> Option<u32> {
+    fn enter(&mut self, s: &Subject) -> Option<Place> {
         if !self.sources.contains(&s.id) {
             return None;
         }
-        let at = u32::try_from(self.files.walked.len()).ok()?;
-        self.files.walked.insert(s.id, at);
-        Some(at)
+        let Files { walked, chains, .. } = &mut self.files;
+        let base = s.base.and_then(|b| walked.get(&b));
+        // (Another may have been made from the base before.)
+        let next = base.filter(|(chain, at)| chains[*chain] == at + 1);
+        let (chain, at) = next.map_or((chains.len(), 0), |(chain, at)| (*chain, at + 1));
+        if at == 0 {
+            chains.push(0);
+        }
+        chains[chain] = at + 1;
+        walked.insert(s.id, (chain, at));
+        Some((chain, at))
     }
 
     /// The inodes of S that its mount points hide.
@@ -558,7 +574,7 @@ fn extent(f: &mut File, at: u64, item: &[u8], before: &Seen, seen: &mut Seen) {
 
 /// The end of a file of S: what it adds to HELD; and to FILES, if S is a source
 /// there, walked at AT.
-fn end(f: Option<File>, s: &Subject, at: Option<u32>, files: &mut Files, held: &mut Held) {
+fn end(f: Option<File>, s: &Subject, at: Option<Place>, files: &mut Files, held: &mut Held) {
     // autorewritten
     let Some(f) = f.filter(|f| f.full.data > 0) else {
         return;
@@ -1355,6 +1371,32 @@ mod tests {
         let all: Vec<Subject> = bases.chain(made).collect();
         let written: Vec<_> = walk(&f, &all).iter().map(|h| h.adds_most.data).collect();
         assert_eq!(written[5..], [MIB, 0, 0, 0, MIB]);
+    }
+
+    /// Between two that have it, a base that lost it doesn't, whether it is of another
+    /// chain or of theirs.
+    #[test]
+    fn a_base_between_two_with_an_inode_may_not_have_it() {
+        let mut f = Fake::default();
+        let has = [300, 301, 303, 304, 305, 307, 308, 309];
+        for id in has {
+            f.file(id, 257, 0, &[X::Plain(A, 1024)]);
+        }
+        f.dir(302, 256, 0, &[]).dir(306, 256, 0, &[]);
+        let all = [
+            subject(300, true),
+            snapshot(301, Some(300), None),
+            snapshot(302, Some(300), None),
+            snapshot(303, Some(301), None),
+            snapshot(304, Some(303), None),
+            snapshot(305, Some(302), None),
+            snapshot(306, Some(304), None),
+            snapshot(307, Some(306), None),
+            snapshot(308, Some(307), None),
+            snapshot(309, Some(306), None),
+        ];
+        let written: Vec<_> = walk(&f, &all).iter().map(|h| h.adds_most.data).collect();
+        assert_eq!(written, [MIB, 0, 0, 0, 0, MIB, 0, MIB, 0, MIB]);
     }
 
     #[test]

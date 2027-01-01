@@ -244,7 +244,10 @@ archivers apart is for the session that prepares the patches to propose.
 order, newest first, but in the order in which load makes the snapshots now
 ("Why in the order of making").  So stage 1b can't use `adds_bytes` and
 `adds_most_bytes` for mode 2 as they are: it needs figures measured newest
-first, or another way to foresee what fits.
+first, or another way to foresee what fits.  (Since 2027-01-01 load makes the newest
+first where not all may fit, and its warning names every one that may be missing by the
+most that each can take then.  As a file that several share may come with any of them, those
+are often all: live-first.md, 3.9.)
 
 Per btrfs.  In both modes the unreached subvolumes that aren't snapshots come
 first (stage 3).
@@ -254,7 +257,8 @@ made here, at most 50 GiB.  Where that file system isn't smaller than the
 source's, also at most half of what the source had free: a restore writes a
 little more than the source held, so to reserve all of it would cost a
 snapshot on every disk of the same size.  There is no least amount, for the
-same reason.
+same reason.  (As built, 2027-01-01, there is one while the snapshots are written: 256 MiB,
+or a tenth of a smaller file system.  With less the watch comes too late.)
 
 **The room** is the unallocated space and what is free in data chunks, less
 the reserve, less the metadata still to come (twice with DUP), less one
@@ -292,7 +296,9 @@ that day's.
 
 **IDs in mode 2 are the reverse of the source's.**  That does no harm: load
 assigns quota groups by path (step 6), a `subvolid=` in fstab or a boot entry
-names a live one, Snapper goes by numbers and btrbk by names and UUIDs.
+mostly names a live one, Snapper goes by numbers and btrbk by names and UUIDs.
+(Where it names another, as with `noauto`, that one is made before the newest and keeps its
+ID: 2027-01-01.)
 Timeshift may keep IDs in `info.json` (to check in stage 3).  Only the rule
 above is misled at a later restore, where a tool has no order of its own or
 two tools are compared: it may then prefer an older one, and names what it
@@ -444,7 +450,8 @@ Each has to know the stage, exit 7, or both:
 (`bko-stick-restore` 2536, `bs1-restore` 733, `bko-realworld-1a` 318).  The
 snapshots aren't there yet then.  So they leave those paths out, save the
 backup's listing of them while the password is still there, and compare the
-snapshots with that listing after load's end.
+snapshots with that listing after load's end.  (Built: live-first.md, slice 11;
+but before load's stage `close`, while the containers are still open.)
 
 ### What replaces `NotMade`
 
@@ -546,10 +553,13 @@ foreseen to fit.  ZFS counts what a dataset's files refer to, cloned and
 deduplicated blocks each time, so its figures don't have this fault.
 
 **Why in the order of making** (2026-12-26; it was newest first).  Load makes
-them in the source's order, so that they get their IDs, and makes no more once
-the disk is full.  So each figure is what is written when its turn comes.  The
-oldest carries what all the others share: if it is deleted again for a live one,
-it frees less than its figure, and more may be missing than the warning names.
+those that the live system needs first, then the others in the source's order, and
+makes no more once the disk is full.  So each figure is what is written when its turn
+comes.  The dump knows no lines of fstab or boot entries that make a snapshot live, so
+load's order can differ there.  So each has `made_from`, what the dump took it to be made
+from.  Where load makes it from another, it counts the figures of those in between too, but
+no more than all its files.  A dump from before 2026-12-31 has no such field, and its
+order was the source's.
 
 The higher one can still be too low: a directory that was renamed, in snapshots only (the clone source is the live
 system); any renamed directory, with an archiver that has no clone check.  The
@@ -601,8 +611,8 @@ this differs from the plan below:
 - No tag `bko-whole`: load asks the backup's own listing instead, before it
   refuses.
 - A ZFS pool can be refused too, by the same two checks.
-- The snapshots are named in the order in which load makes them, not newest
-  first.
+- The snapshots are named in the order in which load makes them: the newest first,
+  since 2027-01-01.
 - The refusal's text is the user's of 2026-12-26, not the one below.
 
 Per target btrfs, before anything is written, in a plan and a real run alike.
@@ -615,8 +625,8 @@ fit".
 | Case, first match | Load |
 |---|---|
 | `live_sure_bytes` > size, nothing compresses on the target, and the backup is whole | **refuses** |
-| live need + metadata + reserve > size | warns: the live system may not fit, and no snapshot will |
-| the snapshots don't all fit the room | warns, and names those that don't, newest first: *won't fit* if it wouldn't by `adds_bytes` either, else *is tried* |
+| live need + metadata + reserve > size | warns: the live system may not fit, and, in a warning of its own that names them, no snapshot will |
+| the snapshots don't all fit the room | warns, and names those that may not, newest first |
 | else | one line with the figures |
 | no figures | warns only if the source used more than the target holds |
 
@@ -670,17 +680,17 @@ have it; what is built now is under "By itself"):
 **By itself**: this stage brings load's `--fs-snapshots none` for the
 snapshots saved today, so that the option exists.  The order and the reserve
 are stage 1's; alone, stage 1 has no figures and goes by "Without figures".
-Until then load makes them in the source's order (btrfs-snapshots.md), and the
-warning says so:
+Where not all may fit, load makes the live ones first, then the others, the newest first
+(live-first.md, 3.9), and the warning says so:
 
 > btrfs UUID: WARNING: not all 14 snapshots may fit: the file system made here can
-> hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB should stay
+> hold 119 GiB; the live system takes about 61.2 GiB, and 11.9 GiB stay
 > free.  That leaves 45.9 GiB, and the snapshots need 81.4 GiB to 96.0 GiB.  Load
-> restores the live system first, then the snapshots in the order in which the
-> source made them, till the disk is full.  By the estimate these will or may be
-> missing: .snapshots/9/snapshot (won't be there: 4 GiB to 5 GiB), ...  The restore
-> goes on without them, names them at its end and ends with exit status 7; they
-> stay in the backup.  Restore to a bigger disk to have them all
+> restores the live system first, then the snapshots, the newest first; one that finds
+> no room is left out, and the next older one is tried.  By the estimate these may be
+> missing: .snapshots/9/snapshot (up to 50 GiB), ...  What several of them share counts for
+> each, so some of these may be there.  The restore goes on without those, names them at its end and ends with exit
+> status 7; they stay in the backup.  Restore to a bigger disk to have them all
 
 ## Leaving snapshots out
 
@@ -793,7 +803,7 @@ and an fsmeta comparison.
 ### Stage 1a: the small first part
 
 **As built** (btrfs-snapshots.md, "When a snapshot fails"): all but the reserve
-and the watch over the free space, whose values are still open (choice 6).
+and the watch over the free space.  Those came with stage 1b (live-first.md, 3.9).
 
 The snapshots stay in the restore stage, in today's order.  A failure is noted
 instead of ending the stage; the other live steps, boot and close follow.
@@ -801,8 +811,7 @@ instead of ending the stage; the other live steps, boot and close follow.
 - **In it**: the live rule (a live one's failure still stops); the temporary
   name and `mv -T`; delete or keep; the reserve and the watch, since boot needs
   room; the end text, the events and exit 7; boot's transactional checks
-  lenient for a slot that failed.  The first one that reaches the reserve ends
-  the snapshots, so until 1b the newest may be the ones missing.
+  lenient for a slot that failed.
 - **It keeps the promise** for a damaged backup, a refused attribute, a lost
   connection and a full disk.  **It doesn't** for a power cut, a stop by the
   user or an archiver that hangs during the snapshots: as today, the machine

@@ -1009,6 +1009,14 @@ Nor does load know which backup it was: give the same `--snapshot` again.  A
 newer backup's files would come beside those that only the older one has; load
 warns of it.
 
+A boot stage that fails or is stopped leaves the rescue system's own /dev,
+/proc, /sys and /run mounted in the restored tree.  The restore stage doesn't
+copy into them: it stops, and says to run `--only close` and `--only mount`
+first (with `--only open` between them where the disks have LUKS, RAID, LVM
+or ZFS).  Where a container could not be opened again once closed, because its
+only key was load's temporary one, it gives the `umount` command for those
+folders instead.
+
 One load that writes runs at a time on a machine, whatever its target disks:
 a second one is refused before it writes anything ("another bko-holt load is
 running").  A plan and `status` can run beside it.

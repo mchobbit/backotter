@@ -420,9 +420,12 @@ phase_rebuild() {
     ok "rescuer up, share mounted"
     local map=(--map vdb=vdb --erase /dev/vdb ${BS2_FLAGS[@]+"${BS2_FLAGS[@]}"})
     local repo=(--repo /mnt/share/repo --password-file /mnt/share/repo-password --archiver /mnt/share/rustic-bko --snapshot "$snap")
-    for s in partition assemble format mount restore boot close; do
+    local stages
+    stages=$(ht_load_stages "$R/logs/rebuild-plan.txt" sshk "/mnt/share/bko-holt load /mnt/share/layout.json ${map[*]} ${repo[*]} --only plan") ||
+        { bad "load's plan couldn't be read: ssh got no answer (logs/rebuild-plan.txt)"; r_down; return; }
+    for s in $stages; do
         local extra=()
-        [[ $s != restore ]] || extra=("${repo[@]}")
+        [[ $s != restore && $s != snapshots ]] || extra=("${repo[@]}")
         TMO=3600 load_step 0 "$s" "${map[@]}" ${extra[@]+"${extra[@]}"} --only "$s" --commit || {
             sshk 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
             sshk 'set -x; findmnt -R /mnt/bko-target; lsblk -f; sfdisk -d /dev/vdb' > "$R/logs/rebuild-failed-state.txt" 2>&1

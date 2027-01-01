@@ -70,6 +70,7 @@ exit 0
   "-nro SOURCE /cdrom") echo /dev/sdb1 ;;
   "-nro FSTYPE /cdrom") echo iso9660 ;;
   "-R -rno TARGET,OPTIONS /mnt/bko-target") echo "/mnt/bko-target rw,relatime" ;;
+  "-R -l -v -J "*) echo '{"filesystems": [{"target": "/mnt/bko-target", "source": "/dev/null", "fstype": "btrfs", "fsroot": "/@"}]}' ;;
 esac
 exit 0
 ''',
@@ -80,7 +81,8 @@ exit 0
     # log line, so the runs took 30 s and timed out under t2 self-test.
     "sync": "#!/bin/sh\nexit 0\n",
 }
-for _n in ("wipefs", "blockdev", "vgchange", "pvs", "mdadm", "zpool", "udevadm", "mount",
+FAKES["unshare"] = FAKES["timeout"] = '#!/bin/sh\nshift\nexec "$@"\n'
+for _n in ("wipefs", "blockdev", "vgchange", "pvs", "mdadm", "zpool", "udevadm", "mount", "umount",
            "efibootmgr", "dmesg", "journalctl"):
     FAKES[_n] = LOGGED + "exit 0\n"
 
@@ -108,6 +110,8 @@ case " $* " in
   *" --through restore --commit "*)
     mkdir -p "$T/holt-run/log"; cat "$T/load.log.add" >>"$T/holt-run/log/load.log"
     cat "$T/commit.out"; exit "$(cat "$T/commit.rc")" ;;
+  *" --through snapshots --commit "*) printf '# ---- boot ----\n# ---- snapshots ----\n'; exit "$(cat "$T/commit.rc")" ;;
+  *" --only close --commit "*) printf '# ---- close ----\n'; exit 0 ;;
   *" --through close --commit "*) printf '# ---- boot ----\n# ---- close ----\n'; exit "$(cat "$T/commit.rc")" ;;
   *" --only status "*)
     [ "$(cat "$T/commit.rc")" != 7 ] || { echo "close      done"; echo "next: mount"; exit 0; }
@@ -121,6 +125,12 @@ echo "rustic-bko $*" >>"$T/calls"
 case " $* " in
   *" --version "*) echo "rustic-bko 0.11.4+backotter.5" ;;
   *" diff "*) if [ -f "$T/diff" ]; then cat "$T/diff"; else printf 'Files: 0 new, 0 removed, 0 changed\nDirs: 0 new, 0 removed, 0 changed\n'; fi ;;
+  # The snapshot @old, in the backup and then on the disk.
+  *" ls "*" latest:"*/" ") echo '[{"path":"old","type":"dir","mode":493}]' ;;
+  *" ls "*" latest:"*/old" ") echo '[{"path":"a","type":"file","mode":420}]' ;;
+  *" ls "*) for top; do :; done
+    top=${top#local:}
+    echo "[{\"path\":\"$top\",\"type\":\"dir\",\"mode\":493},{\"path\":\"$top/a\",\"type\":\"file\",\"mode\":$(cat "$T/late-mode")}]" ;;
 esac
 exit 0
 '''
@@ -360,6 +370,36 @@ layout_keys() { [ ! -f "$T/layout-keys" ] || cat "$T/layout-keys"; }
         r = self.restore("--load-wipes")
         self.assertEqual(r.returncode, 0, self.log[-3000:])
         self.assertIn("differences: 0 ", self.log)
+
+    def late(self, mode):
+        """A snapshot that load makes after boot; its file a is as in the backup with the mode 420."""
+        late = json.dumps({"snapshots_missing": [
+            {"path": "@old", "state": "not-made-yet", "at": "/old", "gone": [], "text": "@old: not made yet"}]})
+        (self.t / "lacks").write_text(late)
+        (self.t / "late-mode").write_text(str(mode))
+        exe(self.t / "fake" / "mount", LOGGED + 'case "$*" in *subvolid=5*) for top; do :; done; mkdir -p "$top/@old" ;; esac\nexit 0\n')
+        # (Load has made it by the time its status is asked for again.)
+        holt = self.here / "bin" / "bko-holt"
+        exe(holt, holt.read_text().replace("printf '# ---- boot ----", "echo '{}' >\"$T/lacks\"; printf '# ---- boot ----"))
+
+    def test_snapshots_that_load_makes_after_boot_fail_nothing(self):
+        self.late(420)
+        (self.t / "diff").write_text('-    "old/a"\nFiles   : 9 =, 0 +, 1 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 0 -, 0 M, 0 U\n')
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 0, self.log[-3000:])
+        self.assertIn("differences: 0 ", self.log)
+        self.assertIn("Of 1 btrfs snapshot(s) that load makes after boot, 1 were compared", self.log)
+        self.assertIn("the same as in the backup: @old (2 entries)", self.log)
+        self.assertLess(self.log.index("the same as in the backup: @old"), self.log.index("# ---- close ----"))
+
+    def test_a_late_snapshot_that_differs_fails_the_run(self):
+        self.late(384)
+        (self.t / "diff").write_text('-    "old/a"\nFiles   : 9 =, 0 +, 1 -, 0 M, 0 U\nDirs    : 9 =, 0 +, 0 -, 0 M, 0 U\n')
+        r = self.restore("--load-wipes")
+        self.assertEqual(r.returncode, 1, self.log[-3000:])
+        self.assertIn("DIFFERS from the backup: @old: 1 of 2 entries", self.log)
+        self.assertIn("its btrfs snapshots aren't as in the backup", self.log)
+        self.assertIn("/old/a: mode 0o644, restored 0o600", (self.attempt / "late" / "differences.txt").read_text())
 
     def test_missing_snapshots_that_status_cant_name(self):
         """The boot loader is set up all the same: what the diff has may be theirs."""

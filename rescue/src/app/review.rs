@@ -584,8 +584,15 @@ impl App {
         if st.go_on {
             // The copy deletes nothing: over another backup's it would
             // leave both backups' files there.
-            let sure = st.makes_anew() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
-            text.push_str(&if sure { s::RESUME_CHOICES.to_string() } else { s::resume_choices_unsure(&self.snap_when().0) });
+            // (The list that says the system is complete names its backup:
+            // bko-holt has no Go on with another.)
+            let sure = st.makes_anew() || st.only_snapshots() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
+            let choices = match sure {
+                _ if st.only_snapshots() => s::resume_choices_snapshots(),
+                true => s::RESUME_CHOICES.to_string(),
+                false => s::resume_choices_unsure(&self.snap_when().0),
+            };
+            text.push_str(&if st.ask_again { s::resume_choices_ask_again(&choices) } else { choices });
             m = Message::new(
                 Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
                 Clean::text(&text, room),
@@ -894,25 +901,42 @@ impl App {
         }
     }
 
+    /// STAGES's runs, each stage alone; but where the other snapshots are made,
+    /// boot (or these, with boot done) and all after it are one `--through
+    /// close`.  Boot wipes the secrets, which only its own process still has for
+    /// the snapshots; and these wipe them too, so that close alone would ask for
+    /// the disks' passphrases again.
+    pub(crate) fn runs_each(l: &Load, sha: &str, stages: &[&str]) -> Vec<Load> {
+        let snapshots = stages.contains(&plan::SNAPSHOTS);
+        let last = stages.iter().position(|x| snapshots && matches!(*x, "boot" | plan::SNAPSHOTS));
+        let (alone, rest) = stages.split_at(last.unwrap_or(stages.len()));
+        let mut v: Vec<Load> = alone.iter().map(|x| l.run_of(Stage::Only(x.to_string()), sha)).collect();
+        if !rest.is_empty() {
+            v.push(l.run_of(Stage::Through("close".to_string()), sha));
+        }
+        v
+    }
+
     /// The runs Review's plan stands for, each its arguments with its
     /// stage, `--commit` and the plan's hash (`Load::run_of`): Go on's
     /// stages, status's `resume.stages` (from a bko-holt before RT10o,
-    /// from status's next to close), each alone; Start again's `--only
+    /// from status's next to close), one by one (`runs_each`); Start again's `--only
     /// close` when anything is open, its `--only partition`, then
     /// `--through close` (J14), `--erase` kept; else `--through close`.
     pub(crate) fn runs_of(&self, l: &Load, sha: &str, open: bool) -> Vec<Load> {
         let only = |x: &str| Stage::Only(x.to_string());
         let through_close = Stage::Through("close".to_string());
         match self.resume {
-            // Go on: each stage alone (a `--through` would skip by
-            // status's rows, which a resume's stages already show).
-            Some(true) => match self.status.as_ref() {
-                Some(st) if !st.resume_stages.is_empty() => st.resume_stages.iter().map(|x| l.run_of(only(x), sha)).collect(),
-                st => match st.and_then(|st| st.next.clone()).and_then(|n| plan::STAGES.iter().position(|x| *x == n)) {
-                    Some(i) => plan::STAGES[i..].iter().map(|x| l.run_of(only(x), sha)).collect(),
-                    None => Vec::new(),
-                },
-            },
+            // Go on: one by one (a `--through` would skip by status's
+            // rows, which a resume's stages already show).
+            Some(true) => {
+                let Some(st) = self.status.as_ref() else { return Vec::new() };
+                let mut stages: Vec<&str> = st.resume_stages.iter().map(String::as_str).collect();
+                if stages.is_empty() {
+                    stages = st.plan_stages().skip_while(|x| Some(*x) != st.next.as_deref()).collect();
+                }
+                App::runs_each(l, sha, &stages)
+            }
             Some(false) => {
                 let mut v = Vec::new();
                 if open {

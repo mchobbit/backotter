@@ -170,6 +170,12 @@ struct Seen {
     status: Option<fn(String) -> String>,
     /// The same for Try again's alone (with `--only-disk`).
     try_status: Option<fn(String) -> String>,
+    /// The next status documents, in turn, each as this makes it; then as
+    /// recorded.
+    next_status: VecDeque<Box<dyn Fn(String) -> String>>,
+    /// Loads the scenario has no call for: the argv, and the call (SCENARIO/
+    /// CALL) that answers it.
+    more: Vec<(String, &'static str)>,
     /// bko-holt's log (`Sys::file_mark`), in the RUN_DIR that its api
     /// document names, which each load makes longer.
     load_log: Option<(u64, u64, u64)>,
@@ -553,6 +559,11 @@ impl Fake {
                         if let (Some(f), true) = (seen.try_status, a.windows(2).any(|w| w == ["--only", "status"]) && a.iter().any(|x| x == "--only-disk")) {
                             stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
                         }
+                        if a.windows(2).any(|w| w == ["--only", "status"]) {
+                            if let Some(f) = seen.next_status.pop_front() {
+                                stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
+                            }
+                        }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
                     None => Output { code: Some(98), stderr: format!("fake: no call of {} matches {a:?}", self.disks).into_bytes(), ..Output::default() },
@@ -729,13 +740,12 @@ impl Fake {
         let dir = format!("{FIX}/scenarios/{}", self.disks);
         let mut calls: Vec<PathBuf> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("argv").is_file()).collect();
         calls.sort();
-        let hits: Vec<PathBuf> = calls
-            .into_iter()
-            .filter(|c| {
-                let want: Vec<String> = fs::read_to_string(c.join("argv")).unwrap().lines().map(str::to_string).collect();
-                want.len() == a.len() && want.iter().zip(a).all(|(w, x)| glob(w.as_bytes(), x.as_bytes()))
-            })
-            .collect();
+        let fits = |want: Vec<&str>| want.len() == a.len() && want.iter().zip(a).all(|(w, x)| glob(w.as_bytes(), x.as_bytes()));
+        let mut hits: Vec<PathBuf> = calls.into_iter().filter(|c| fits(fs::read_to_string(c.join("argv")).unwrap().lines().collect())).collect();
+        if hits.is_empty() {
+            let seen = self.seen.borrow();
+            hits = seen.more.iter().filter(|(argv, _)| fits(argv.split(' ').collect())).map(|(_, c)| PathBuf::from(format!("{FIX}/scenarios/{c}"))).collect();
+        }
         let name = |c: &PathBuf| c.file_name().unwrap().to_string_lossy().to_string();
         let mut seen = self.seen.borrow_mut();
         let c = if self.in_turn { hits.iter().find(|c| !seen.loads.contains(&name(c))).or(hits.last()).cloned() } else { hits.first().cloned() }?;
@@ -5636,6 +5646,61 @@ fn after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once() {
     assert!(t.app.keys.is_empty() && t.app.key_retry.is_none());
 }
 
+/// The restore whose close needs a new plan after the boot stage's wipe
+/// (`after_the_wipe_a_plan_that_needs_a_key_asks_for_it_once`), and that plan
+/// (the seventh load with --only-disk that isn't a run) is as PLAN makes it; then MORE.
+fn close_needs_a_plan(plan: fn(usize, String) -> String, more: &[Reply]) -> (T, Shots) {
+    let mut t = restore_t("app-rec-wiped-keys", false);
+    t.seen.borrow_mut().review_plan = Some(plan);
+    let to_close = [P, B(R_TRY), P, P, Secrets(vec![b"for md1".to_vec()]), P, P, P, P, P];
+    let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &to_close, more]));
+    let end = t.app.run(&mut ui);
+    assert_eq!(end, Exit::Quit, "{:#?}", ui.titles());
+    ui.done();
+    (t, ui)
+}
+
+const STOPPED_AT_CLOSE: &str = "Problem: the restore stopped at \"Finish\"";
+
+#[test]
+fn a_plan_that_keeps_failing_after_the_wipe_ends_in_failure() {
+    // Issue 51 of the code review of 2026-12-31: the plan for the runs left
+    // after the wipe failed each time, and Back only made it again, for ever.
+    // Now Back is Failure, and its Try again and the problem's work.
+    let plan = |n, d| if n >= 6 { "{}".to_string() } else { d };
+    let (t, ui) = close_needs_a_plan(plan, &[B(B_TRY), P, Back, B(R_TRY), P, Back, Reply::Quit]);
+    let titles = ui.titles();
+    assert!(titles.ends_with(&[STOPPED_AT_CLOSE.to_string()]), "{titles:#?}");
+    assert_eq!(titles.iter().filter(|x| *x == STOPPED_AT_CLOSE).count(), 2, "{titles:#?}");
+    let f = ui.flat(STOPPED_AT_CLOSE, 0);
+    assert!(f.contains(s::NO_REST) && f.contains("< Try again >") && f.contains("< Power off >"), "{f}");
+    assert!(!titles.iter().any(|x| x == "lovelace is restored"), "{titles:#?}");
+    assert_eq!(t.seen.borrow().started.len(), 2, "close never ran");
+}
+
+#[test]
+fn a_plan_that_works_the_second_time_after_the_wipe_goes_on() {
+    let plan = |n, d| if n == 6 { "{}".to_string() } else { d };
+    let (_, ui) = close_needs_a_plan(plan, &[B(B_TRY), P, P, Reply::Quit]);
+    assert!(ui.titles().ends_with(&["lovelace is restored".to_string()]), "{:#?}", ui.titles());
+}
+
+#[test]
+fn other_disks_after_the_wipe_end_in_failure() {
+    // The same loop, where the plan writes a disk not confirmed.
+    let plan = |n, d| if n >= 6 { String::from_utf8(fixture("scenarios/app-rec-wiped-moved/31-plan/stdout")).unwrap() } else { d };
+    let (_, ui) = close_needs_a_plan(plan, &[Back, Reply::Quit]);
+    assert!(ui.titles().ends_with(&["Problem: the disks changed".to_string(), STOPPED_AT_CLOSE.to_string()]), "{:#?}", ui.titles());
+}
+
+#[test]
+fn a_passphrase_not_typed_after_the_wipe_ends_in_failure() {
+    // And where the plan asks for a passphrase, and Back leaves its screen.
+    let plan = |n, d| if n >= 6 { String::from_utf8(fixture("scenarios/app-rec-wiped-keys/31-plan/stdout")).unwrap() } else { d };
+    let (_, ui) = close_needs_a_plan(plan, &[Back, Reply::Quit]);
+    assert!(ui.titles().ends_with(&["Passphrase 1 of 1".to_string(), "Passphrase 1 of 1".to_string(), STOPPED_AT_CLOSE.to_string()]), "{:#?}", ui.titles());
+}
+
 /// Restore logs already in lovelace's folder on the stick, as FILES.
 fn logs_on_stick(t: &T, files: &[String]) {
     let mnt = t.app.session.path("mnt");
@@ -7540,6 +7605,7 @@ mod warnings;
 
 // A restore that lacks btrfs snapshots: tests/snapshots.rs.
 mod snapshots;
+mod stage_snapshots;
 
 // Try again before and after Review's erase has begun: tests/start_again.rs.
 mod start_again;

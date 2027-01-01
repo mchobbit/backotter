@@ -746,6 +746,8 @@ pub const ZFS_NAMES: &str =
 #[derive(Default)]
 pub struct FakeRunner {
     pub answers: HashMap<String, String>,
+    /// The commands that print a file as it is then, "" if there is none.
+    pub files: HashMap<String, PathBuf>,
     /// What a command says on standard error (`with_stderr`).
     pub errs: HashMap<String, String>,
     pub calls: std::rc::Rc<RefCell<Vec<String>>>,
@@ -773,7 +775,8 @@ impl FakeRunner {
             act(&key, env);
         }
         let own = || (key == ZFS_NAMES).then(|| self.zfs_names()).flatten();
-        self.answers.get(&key).cloned().or_else(own)
+        let file = || self.files.get(&key).map(|f| std::fs::read_to_string(f).unwrap_or_default());
+        self.answers.get(&key).cloned().or_else(file).or_else(own)
     }
 
     /// CMD fails with STATUS (for `run_code`; `run` says None).
@@ -2340,7 +2343,7 @@ fn kernel_sys_tz() -> Option<i32> {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
+pub(crate) fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
@@ -2381,6 +2384,12 @@ fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
     // statvfs succeeded.
     let s = unsafe { buf.assume_init() };
     usage_bytes(s.f_blocks, s.f_bfree, s.f_bavail, s.f_frsize)
+}
+
+/// (`df_usage` has it there.)
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub(crate) fn statvfs(_: &Path) -> Option<(u64, u64, u64)> {
+    None
 }
 
 /// Size, free and available bytes from statvfs's block counts, or None
@@ -2442,6 +2451,9 @@ pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGKILL: i32 = 9;
 pub const SIGTERM: i32 = 15;
+/// Linux's numbers: only its btrfs needs them (load/snapshots.rs).
+pub const SIGSTOP: i32 = 19;
+pub const SIGCONT: i32 = 18;
 
 /// The signals that stop a `load --json` (holt-json.md, J7 and open
 /// question 6): SIGTERM, and SIGHUP and SIGINT taken the same way.
@@ -2776,6 +2788,21 @@ pub fn send_signal(pid: i32, sig: i32) -> bool {
     // SAFETY: kill(2) takes any pid and signal number and reports what it
     // can't do by its return value.
     unsafe { kill(pid, sig) == 0 }
+}
+
+/// The process that calls this is killed once the thread that started it ends, also where
+/// it is stopped then.  For a child about to exec: async-signal-safe.
+#[cfg(target_os = "linux")]
+pub fn die_with_parent() {
+    // SAFETY: prctl(2) has this signature in every Linux libc.
+    unsafe extern "C" {
+        fn prctl(option: std::os::raw::c_int, ...) -> std::os::raw::c_int;
+    }
+    const PR_SET_PDEATHSIG: std::os::raw::c_int = 1;
+    // SAFETY: PR_SET_PDEATHSIG takes a signal's number and touches no memory.
+    unsafe {
+        prctl(PR_SET_PDEATHSIG, std::os::raw::c_ulong::from(SIGKILL.unsigned_abs()));
+    }
 }
 
 /// Whether process PID is alive: kill(PID, 0) succeeds, or fails only for

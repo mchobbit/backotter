@@ -4,21 +4,13 @@
 use super::Builder;
 use super::btrfs::btrfs_top;
 use super::cmd::Cmd;
+use super::restore::with_repo_env;
 use crate::json::Value;
 use crate::load::late::{EXIT_NOT_THERE, Kind, Late, NOT_THERE, STATE};
-use crate::load::shared::{Plan, Shared};
+use crate::load::shared::{Plan, Shared, beside, glob_literal, is_live};
 use crate::load::shtools::RUN;
-use crate::load::{RUN_DIR, shell_quote, snapshots};
-use std::collections::BTreeSet;
-
-/// Whether the subvolume PATH, which isn't mounted, is the live system's: what it
-/// may start, STARTED, or has something of that nested in it; or a writable copy
-/// that no tool for snapshots made.
-fn is_live(started: &BTreeSet<String>, path: &str, readonly: bool) -> bool {
-    use crate::load::shared::{is_snappers, timeshift_name};
-    let is_old = readonly || is_snappers(path) || timeshift_name(path).is_some();
-    !is_old || started.iter().any(|s| is_in(s, path))
-}
+use crate::load::{RUN_DIR, shell_quote, snapshots, state};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether the subvolume P is the subvolume PATH, or below it.
 fn is_in(p: &str, path: &str) -> bool {
@@ -26,7 +18,7 @@ fn is_in(p: &str, path: &str) -> bool {
     rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
-/// A snapshot that the restore stage makes, or fills in its place.
+/// A snapshot that load makes, or fills in its place.
 struct Making<'a> {
     path: &'a str,
     /// The source's ID, by which it has its temporary name, and the one it gets.
@@ -61,7 +53,7 @@ impl<'a> Making<'a> {
             prefix: snapshots::UNFINISHED,
             is_mounted: true,
             in_place: true,
-            readonly: false, // (The boot stage's.)
+            readonly: f.readonly,
         }
     }
 
@@ -94,16 +86,31 @@ impl<'a> Making<'a> {
     fn step(&self, verb: &str, top: &str) -> Vec<String> {
         let mut args = Self::helper(verb, top);
         args.extend([self.path.to_string(), self.id.to_string()]);
-        args.extend(self.temporary());
+        args.extend(self.how());
         args
     }
 
-    /// What the step has to know of the temporary name.
-    fn temporary(&self) -> Vec<String> {
-        if self.prefix == snapshots::UNFINISHED {
-            return Vec::new();
+    /// What each of its steps has to know: that the list in the btrfs has it, and what
+    /// the temporary names start with.
+    fn how(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        args.extend((!self.is_live).then(|| "--late".to_string()));
+        if self.prefix != snapshots::UNFINISHED {
+            args.extend(["--unfinished", self.prefix].map(String::from));
         }
-        ["--unfinished", self.prefix].map(String::from).to_vec()
+        args
+    }
+
+    /// The step C, but only where the snapshot is whole, and in its place: it may have
+    /// been deleted since, and something else be there.
+    fn if_whole(&self, top: &str, c: Cmd) -> Cmd {
+        let mut args = self.step("if-whole", top);
+        args.push(RUN.to_string());
+        args.extend(c.argv);
+        Cmd {
+            why: c.why,
+            ..Cmd::new(&args)
+        }
     }
 
     /// What puts it aside when it fails, the Ith of ALL, which are made in that
@@ -114,7 +121,9 @@ impl<'a> Making<'a> {
         // autorewritten
         let mut args = self.step("aside", top);
         args.extend(["--new-id".to_string(), self.new_id.to_string()]);
-        let stays = self.is_mounted || self.is_live || self.is_by_id;
+        // (Nor one for what `format` made: an empty one would have another ID, and the
+        // next run would take it for that.)
+        let stays = !self.in_place && (self.is_mounted || self.is_live || self.is_by_id);
         let flags = [
             ("--by-id", self.is_by_id),
             ("--stays", stays),
@@ -137,18 +146,6 @@ impl<'a> Making<'a> {
     }
 }
 
-/// The files beside the snapshot PATH that tell the tool that made it that it is
-/// there.
-pub(super) fn beside(path: &str) -> &'static str {
-    if crate::load::shared::is_snappers(path) {
-        "info.xml grub-snapshot.cfg"
-    } else if crate::load::shared::timeshift_name(path).is_some() {
-        "info.json"
-    } else {
-        ""
-    }
-}
-
 /// The ID of the default subvolume of FS, an entry of `storage.btrfs`.
 pub(super) fn default_subvolume(fs: &Value) -> u64 {
     fs.u64_at(&["default_subvolume", "id"]).unwrap_or(5)
@@ -160,6 +157,8 @@ pub(super) struct LateMarks<'a> {
     fs: &'a str,
     live: BTreeSet<String>,
     plan: &'a Plan,
+    /// For the snapshots stage, which nothing may end.
+    is_late: bool,
 }
 
 impl LateMarks<'_> {
@@ -177,7 +176,7 @@ impl LateMarks<'_> {
                 fs: self.fs.to_string(),
                 name: path.map(str::to_string),
                 at: of.and_then(|(_, at)| at).map(str::to_string),
-                is_live: path.is_some_and(|p| self.live.contains(p)),
+                is_live: !self.is_late && path.is_some_and(|p| self.live.contains(p)),
                 line: line.clone(),
                 kind,
                 ..Late::default()
@@ -203,7 +202,6 @@ impl LateMarks<'_> {
         }
         self.set(cmds, Some((x.path, Some(x.at))), Kind::Makes);
         let plan = self.plan;
-        let bases = plan.get(x.path).map(|s| plan.bases(s));
         let beside = plan.beside.get(x.path).cloned();
         let top_at = plan.top_at.as_ref();
         let kept_at = top_at.map(|t| format!("{t}{}", snapshots::unfinished(x.prefix, x.id)));
@@ -211,14 +209,44 @@ impl LateMarks<'_> {
             late.mounted = x.is_mounted;
             late.ids = (x.id, x.new_id);
             late.is_by_id = x.is_by_id;
-            late.bases = bases.clone().unwrap_or_default();
-            late.clones = x.live.map(|(_, sub)| sub.clone());
+            late.in_place = x.in_place;
             late.beside = beside.clone().unwrap_or_default();
             late.kept_at.clone_from(&kept_at);
             late.undo = Some(Box::new(undo.clone()));
         }
     }
 }
+
+/// Steps of the snapshots stage that go by the first of all its btrfs's: without them no
+/// snapshot of any is made.
+fn for_all(cmds: &mut [Cmd]) {
+    for c in cmds {
+        c.late = Some(Late {
+            kind: Kind::Opens,
+            ..Late::default()
+        });
+    }
+}
+
+/// A command for the subvolume at `$1`, which may have been deleted since.
+pub(super) const IF_THERE: &str = r#"[ -d "$1" ] || exit 0; shift 2; "$@""#;
+
+/// The read-only flag `$1` for the subvolumes that are there of the others.
+const EACH_RO: &str = r#"ro=$1; shift; s=0
+for d do [ "$(stat -c %i "$d" 2>/dev/null)" != 256 ] || btrfs property set -ts "$d" ro "$ro" || s=1; done
+exit $s"#;
+
+/// Close's step for a list: the device, the top level's place, whether that is
+/// read-only, and the command.  (Nothing is there where close ran before.)
+pub(super) const LIST_END: &str = r#"dev=$1; top=$2; ro=$3; shift 4
+[ -e "$dev" ] || exit 0
+mkdir -p "$top" && mount -t btrfs -o subvolid=5,noatime "$dev" "$top" || exit
+s=0
+[ -z "$ro" ] || btrfs property set -ts "$top" ro false || s=1
+"$@" || s=1
+[ -z "$ro" ] || btrfs property set -ts "$top" ro true || s=1
+umount "$top" || exit
+exit $s"#;
 
 /// A mount, but where something is mounted already (an earlier attempt's).
 const MOUNT_ONCE: &str = r#"dir=$1; shift 2; mountpoint -q "$dir" || "$@""#;
@@ -237,74 +265,201 @@ pub(super) fn snapshot_path(snapshot: &str, path: &str) -> (String, String) {
     (id.to_string(), path)
 }
 
-/// The snapshots of a btrfs that the restore stage fills, or makes too.
-struct Snapshots<'a> {
-    /// Its entry in the dump's storage.btrfs, and its UUID.
+/// A btrfs that load makes snapshots of, or fills those that are there.
+struct Sharing<'a> {
+    /// Its entry in the dump's storage.btrfs, its UUID, and its device here.
     fs: &'a Value,
     uuid: &'a str,
+    dev: String,
     /// Where its top level is mounted.
+    top: String,
+    plan: Plan,
+    /// The live system's (`Builder::live_shared`).
+    live: BTreeSet<String>,
+}
+
+impl Sharing<'_> {
+    /// Those that the snapshots stage makes, or fills.
+    fn late(&self) -> Vec<Making<'_>> {
+        let all = Snapshots::of(self, true).all;
+        all.into_iter().filter(|x| !x.is_live).collect()
+    }
+
+    fn is_top_read_only(&self) -> bool {
+        self.fs.bool_at(&["top_level", "readonly"]) == Some(true)
+    }
+
+    /// The step that mounts the top level.
+    fn mount(&self) -> [Cmd; 2] {
+        let (dev, top) = (&*self.dev, &*self.top);
+        let mount = ["mount", "-t", "btrfs", "-o", "subvolid=5,noatime", dev, top];
+        [Cmd::new(&["mkdir", "-p", top]), Cmd::new(&mount)]
+    }
+
+    /// C, a step for the list in the top level, with that mounted for it, and writable.
+    /// (The boot stage makes it read-only again.)
+    fn with_list(&self, c: Cmd) -> Vec<Cmd> {
+        let mut out = self.mount().to_vec();
+        if self.is_top_read_only() {
+            let off = ["btrfs", "property", "set", "-ts", &self.top, "ro", "false"];
+            out.push(Cmd::new(&off));
+        }
+        out.extend([c, Cmd::new(&["umount", &self.top])]);
+        out
+    }
+}
+
+/// The snapshots of a btrfs: those that the restore stage makes, or those of the
+/// snapshots stage (`is_late`).
+pub(super) struct Snapshots<'a> {
+    of: &'a Sharing<'a>,
     top: &'a str,
     plan: &'a Plan,
-    /// In the order they are filled: the mounted ones that keep their place
-    /// (`Plan::filled`), which others may be made from, then the shared ones,
-    /// in the source's order.
+    is_late: bool,
+    /// So many bytes stay free, whatever becomes of them.
+    keep_free: Option<u64>,
+    /// In the order they are filled: the live system's, then the others.  Of each
+    /// group first the mounted ones that keep their place (`Plan::filled`), which
+    /// others may be made from, then the shared ones, in the plan's order.
     all: Vec<Making<'a>>,
     mark: LateMarks<'a>,
 }
 
 impl<'a> Snapshots<'a> {
-    fn of(
-        fs: &'a Value,
-        uuid: &'a str,
-        top: &'a str,
-        plan: &'a Plan,
-        live: BTreeSet<String>,
-    ) -> Self {
+    fn of(of: &'a Sharing<'a>, is_late: bool) -> Self {
         // autorewritten
+        let (plan, live) = (&of.plan, &of.live);
         let filled = plan.filled.iter().map(Making::of_filled);
         let all = filled.chain(plan.shared.iter().map(Making::of_shared));
-        let all = all.map(|x| Making {
-            is_live: live.contains(x.path),
-            is_by_id: plan.by_id.contains_key(x.path),
-            prefix: &plan.unfinished,
-            ..x
+        let all = all.map(|x| {
+            let is_live = live.contains(x.path);
+            Making {
+                is_live,
+                is_by_id: plan.by_id.contains_key(x.path),
+                prefix: &plan.unfinished,
+                // (The boot stage makes what is filled in place of the live ones so.)
+                readonly: x.readonly && !(is_live && x.in_place),
+                ..x
+            }
         });
+        let mut all: Vec<_> = all.collect();
+        all.sort_by_key(|x| !x.is_live);
         Self {
-            fs,
-            uuid,
-            top,
+            of,
+            top: &of.top,
             plan,
-            all: all.collect(),
+            is_late,
+            keep_free: None,
+            all,
             mark: LateMarks {
-                fs: uuid,
-                live,
+                fs: of.uuid,
+                live: live.clone(),
                 plan,
+                is_late,
             },
         }
     }
 
-    /// The steps that mount the top level, from DEV.
-    fn opening(&self, dev: &str, times: &str) -> Vec<Cmd> {
-        // autorewritten
-        let (uuid, top) = (self.uuid, self.top);
-        let mount = ["mount", "-t", "btrfs", "-o", "subvolid=5,noatime", dev, top];
-        vec![
-            Cmd::new(&["mkdir", "-p", top]),
-            Cmd::new(&mount).why(format!(
-                "btrfs {uuid}: its shared snapshots (noatime: reading them changes nothing)"
-            )),
-            // (The temporary names change its times.)
-            Cmd::new(&["touch", "-r", top, times]),
-        ]
+    /// Those of this stage, each with its place among `all`.
+    fn its(&self) -> impl Iterator<Item = (usize, &Making<'a>)> {
+        let all = self.all.iter().enumerate();
+        all.filter(|(_, x)| x.is_live != self.is_late)
     }
 
-    fn closing(&self, times: &str) -> Vec<Cmd> {
+    /// Whether the btrfs's quotas go on in this stage: after all its snapshots.
+    fn has_quota(&self) -> bool {
+        // (With no shared one, format's quotas are on.)
+        let is_on = self.of.fs.get_bool("quota_enabled") == Some(true);
+        let waits = !self.is_late && self.all.iter().any(|x| !x.is_live);
+        is_on && !self.plan.shared.is_empty() && !waits
+    }
+
+    /// Where the top level's times are kept meanwhile.  (The snapshots stage has all of
+    /// them mounted at once.)
+    fn times(&self) -> String {
+        let of = if self.is_late { self.of.uuid } else { "top" };
+        format!("{RUN_DIR}/times.{of}")
+    }
+
+    /// The read-only subvolumes that hold a late one's place: nothing can be put there
+    /// while they are.  BACK: those that aren't late ones, which get their own again.
+    fn holders(&self, back: bool) -> Vec<String> {
+        let subs = self.of.fs.arr_at(&["subvolumes"]).iter();
+        let subs = subs.filter(|v| v.get_bool("readonly") == Some(true));
+        let paths = subs.filter_map(|v| v.get_str("path"));
+        let paths = paths.map(|p| p.trim_start_matches("<FS_TREE>/"));
+        let holds = |p: &&str| self.its().any(|(_, x)| x.path != *p && is_in(x.path, p));
+        let is_late = |p: &str| self.its().any(|(_, x)| is_in(p, x.path));
+        let mut out: Vec<String> = paths
+            .filter(holds)
+            .filter(|p| !(back && is_late(p)))
+            .map(|p| format!("{}/{p}", self.top))
+            .collect();
+        if self.of.is_top_read_only() {
+            out.push(self.top.to_string());
+        }
+        // (The top level first when writable, last when not.)
+        if !back {
+            out.reverse();
+        }
+        out
+    }
+
+    /// The step that gives the `holders` the flag RO.
+    fn holders_ro(&self, ro: bool) -> Option<Cmd> {
+        let mut args = self.holders(ro);
+        if args.is_empty() {
+            return None;
+        }
+        args.insert(0, ro.to_string());
+        let why = if ro {
+            "read-only again, as on the source: what holds a place of these snapshots"
+        } else {
+            "writable meanwhile: what holds a place of these snapshots"
+        };
+        Some(Cmd::script(EACH_RO, &args).why(why))
+    }
+
+    /// The steps that mount the top level.
+    fn opening(&self) -> Vec<Cmd> {
+        // autorewritten
+        let [dir, mount] = self.of.mount();
         let mut steps = [
-            Cmd::new(&["touch", "-r", times, self.top]),
-            Cmd::new(&["umount", self.top]),
+            dir,
+            mount.why(format!(
+                "btrfs {}: its shared snapshots (noatime: reading them changes nothing)",
+                self.of.uuid
+            )),
         ];
+        if !self.is_late {
+            return [steps.to_vec(), vec![self.keep_times()]].concat();
+        }
+        self.mark.set(&mut steps, None, Kind::Opens);
+        let mut off: Vec<Cmd> = self.holders_ro(false).into_iter().collect();
+        self.mark.set(&mut off, None, Kind::Other);
+        [steps.to_vec(), off].concat()
+    }
+
+    /// The step that keeps the top level's times, which the temporary names change.  (In
+    /// the snapshots stage it comes once the list has given back those from before a
+    /// stop.)
+    fn keep_times(&self) -> Cmd {
+        let mut step = [Cmd::new(&["touch", "-r", self.top, &self.times()])];
+        if self.is_late {
+            self.mark.set(&mut step, None, Kind::Other);
+        }
+        let [step] = step;
+        step
+    }
+
+    fn closing(&self) -> Vec<Cmd> {
+        let mut steps = vec![Cmd::new(&["touch", "-r", &self.times(), self.top])];
+        if self.is_late {
+            steps.extend(self.holders_ro(true));
+        }
+        steps.push(Cmd::new(&["umount", self.top]));
         self.mark.set(&mut steps, None, Kind::Other);
-        steps.to_vec()
+        steps
     }
 
     /// The step that makes sure of a subvolume wherever the system's start
@@ -330,31 +485,78 @@ impl<'a> Snapshots<'a> {
         Some(Cmd::new(&args).why("fstab mounts these without nofail or noauto: a subvolume is there, an empty one if the backup hasn't got it, or the system wouldn't start"))
     }
 
-    /// The steps that make read-only what was, last: a child (a slot's /etc) is
-    /// made and filled in its slot first, and a child that is read-only
+    /// The steps that make X read-only, if it was, and what is nested in it: a child (a
+    /// slot's /etc) is made and filled in its slot first, and a child that is read-only
     /// itself comes before its slot.
-    fn read_only(&self) -> Vec<Cmd> {
+    fn read_only(&self, x: &Making<'_>) -> Vec<Cmd> {
         // autorewritten
-        let mut out = Vec::new();
-        for x in &self.plan.shared {
-            let nested = x.children.iter().rev().filter(|c| c.readonly);
-            let its = nested.map(|c| &c.path).chain(x.readonly.then_some(&x.path));
-            let mut steps: Vec<Cmd> = its
-                .map(|path| {
-                    let at = format!("{}/{path}", self.top);
-                    Cmd::new(&["btrfs", "property", "set", "-ts", &at, "ro", "true"])
-                })
-                .collect();
-            let of = Some((x.path.as_str(), None));
-            self.mark.set(&mut steps, of, Kind::ReadOnly);
-            out.extend(steps);
+        let children = self.plan.get(x.path).into_iter().flat_map(|s| &s.children);
+        let nested = children.rev().filter(|c| c.readonly).map(|c| &*c.path);
+        let mut steps: Vec<Cmd> = nested
+            .chain(x.readonly.then_some(x.path))
+            .map(|path| {
+                let at = format!("{}/{path}", self.top);
+                let c = Cmd::new(&["btrfs", "property", "set", "-ts", &at, "ro", "true"]);
+                if self.is_late {
+                    x.if_whole(self.top, c)
+                } else {
+                    c
+                }
+            })
+            .collect();
+        self.mark
+            .set(&mut steps, Some((x.path, None)), Kind::ReadOnly);
+        steps
+    }
+
+    /// The step that gives the files beside X, a late one, their names back.
+    fn beside(&self, x: &Making<'_>) -> Option<Cmd> {
+        let names: Vec<&str> = beside(x.path).split_whitespace().collect();
+        if names.is_empty() {
+            return None;
         }
-        out
+        let mut args = x.step("beside", self.top);
+        args.extend(
+            names
+                .iter()
+                .flat_map(|n| ["--beside", *n])
+                .map(String::from),
+        );
+        let mut step = [Cmd::new(&args).why(format!(
+            "{}: what is beside it has its name again, if an earlier try failed",
+            x.path
+        ))];
+        self.mark.set(&mut step, Some((x.path, None)), Kind::Other);
+        step.into_iter().next()
+    }
+
+    /// The steps C for the quota of the subvolume PATH, in the snapshot OF if it is one's,
+    /// as the stage needs them.
+    pub(super) fn quota_steps(&self, c: &mut [Cmd], of: Option<&str>, path: Option<&str>) {
+        let late = of.and_then(|of| self.its().find(|(_, x)| self.is_late && x.path == of));
+        for c in c.iter_mut().filter(|_| self.is_late) {
+            *c = match (late, path) {
+                (Some((_, x)), _) => x.if_whole(self.top, c.clone()),
+                (None, Some(path)) => {
+                    let mut args = vec![format!("{}/{path}", self.top), RUN.to_string()];
+                    args.extend(c.argv.iter().cloned());
+                    let why = c.why.take();
+                    Cmd {
+                        why,
+                        ..Cmd::script(IF_THERE, &args)
+                    }
+                }
+                (None, None) => continue,
+            };
+        }
+        if self.is_late || of.is_some() {
+            self.mark.set(c, of.map(|of| (of, None)), Kind::Quota);
+        }
     }
 
     /// The step that makes one of them the default subvolume, if it was.
     fn set_default(&self) -> Option<Cmd> {
-        let default = Some(default_subvolume(self.fs));
+        let default = Some(default_subvolume(self.of.fs));
         let x = self.plan.shared.iter().find(|x| x.id == default)?;
         let at = format!("{}/{}", self.top, x.path);
         Some(Cmd::new(&["btrfs", "subvolume", "set-default", &at]))
@@ -365,12 +567,13 @@ impl<'a> Snapshots<'a> {
     fn id_checks(&self, fstab: &str) -> Vec<Cmd> {
         // autorewritten
         let mut out = Vec::new();
-        for x in self.all.iter().filter(|x| !x.in_place) {
+        for (_, x) in self.its().filter(|(_, x)| !x.in_place) {
             let Some((line, stops)) = self.plan.by_id.get(x.path) else {
                 continue;
             };
             let mut args = Making::helper("id", self.top);
             args.extend([x.path.to_string(), x.id.to_string(), line.clone()]);
+            args.extend(x.how());
             if *stops {
                 args.extend(["--fstab".to_string(), fstab.to_string()]);
             }
@@ -385,14 +588,13 @@ impl<'a> Snapshots<'a> {
     }
 }
 
-impl Builder<'_> {
-    /// The read-only flags an earlier attempt of this stage set on the
-    /// shared snapshots (and their children) it made, taken off before the
-    /// main restore: that sets the owner, mode and times of each snapshot's
-    /// own directory (only what is in it is left out), which a read-only
-    /// subvolume refuses (EROFS), and the snapshot's exact restore writes in
-    /// it.  The stage sets them again at its end.  Nothing is there on a
-    /// first run; this is for Try again and Go on after a reboot (audit
+impl<'a> Builder<'a> {
+    /// The read-only flags an earlier run set on the shared snapshots (and
+    /// their children) it made, taken off before the main restore: that sets
+    /// the owner, mode and times of each snapshot's own directory (only what is
+    /// in it is left out), which a read-only subvolume refuses (EROFS), and the
+    /// snapshot's exact restore writes in it.  They are set again once each is
+    /// made.  Nothing is there on a first run; this is for Try again and Go on after a reboot (audit
     /// meta-3).  The top level is mounted for it, and unmounted again
     /// whatever happens.
     pub(super) fn shared_ro_off(&mut self) -> Vec<Cmd> {
@@ -430,53 +632,176 @@ impl Builder<'_> {
             let script = Cmd::sh(&script, &mut out);
             out.push(
                 script.why(format!(
-                    "btrfs {uuid}: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)"
+                    "btrfs {uuid}: the read-only shared snapshots an earlier run made, writable for the restore again (none on a first run)"
                 )),
             );
         }
         out
     }
 
-    /// The plan of the btrfs UUID, if the restore stage makes or fills
-    /// snapshots of it.
+    /// The plan of the btrfs UUID, if load makes or fills snapshots of it.
     fn late_plan(&self, uuid: &str) -> Option<Plan> {
         let plan = self.btrfs.get(uuid)?;
         (!plan.shared.is_empty() || !plan.filled.is_empty()).then(|| plan.clone())
     }
 
+    /// The btrfs's that load makes or fills snapshots of.
+    fn sharing(&self) -> Vec<Sharing<'a>> {
+        let layout = self.layout;
+        let all = layout.arr(&["storage", "btrfs"]).iter();
+        all.filter_map(|fs| {
+            let uuid = fs.get_str("uuid").unwrap_or_default();
+            let plan = self.late_plan(uuid)?;
+            Some(Sharing {
+                fs,
+                uuid,
+                dev: self.known_btrfs_dev(uuid, Some(fs))?,
+                top: btrfs_top(uuid),
+                live: self.live_shared(fs, &plan),
+                plan,
+            })
+        })
+        .collect()
+    }
+
+    /// Those of them that have snapshots for the snapshots stage.
+    fn sharing_late(&self) -> Vec<Sharing<'a>> {
+        let mut all = self.sharing();
+        all.retain(|of| !of.late().is_empty());
+        all
+    }
+
+    /// Whether some snapshots are only made after boot.  (Also where this run has no --repo:
+    /// boot needs none, and may be run by itself.)
+    pub(super) fn has_late_snapshots(&self) -> bool {
+        !self.sharing_late().is_empty()
+    }
+
+    /// Each btrfs's snapshots that the system starts without: its UUID, their paths and
+    /// their places in the restored tree.
+    pub(super) fn late_snapshots(&self) -> Vec<Late> {
+        let mut out = Vec::new();
+        for of in self.sharing_late() {
+            out.extend(of.late().iter().map(|x| Late {
+                fs: of.uuid.to_string(),
+                name: Some(x.path.to_string()),
+                at: Some(x.at.to_string()),
+                ..Late::default()
+            }));
+        }
+        out
+    }
+
+    /// The subvolumes of the btrfs UUID that the snapshots stage still fills in their
+    /// places, so that the boot stage leaves them writable.
+    pub(super) fn filled_late(&self, uuid: &str) -> Vec<String> {
+        let mut all = self.sharing_late();
+        all.retain(|of| of.uuid == uuid && self.opts.repo.is_some());
+        let late = all.iter().flat_map(Sharing::late);
+        late.filter(|x| x.in_place)
+            .map(|x| x.path.to_string())
+            .collect()
+    }
+
+    /// Where the restored tree shows the lists (load/state.rs).
+    pub(super) fn list_files(&self) -> Vec<String> {
+        let all = self.sharing_late().into_iter();
+        let tops = all.filter_map(|of| of.plan.top_at);
+        tops.flat_map(|top| [state::NAME, state::NEW].map(|name| format!("{top}{name}")))
+            .collect()
+    }
+
+    /// The restore's exclusions for the lists: a backup of a system that wasn't finished
+    /// has its own.
+    pub(super) fn list_globs(&self) -> Vec<String> {
+        let all = self.list_files().into_iter();
+        all.map(|f| format!("!{}", glob_literal(&f))).collect()
+    }
+
+    /// The steps before the main restore that begin a list on each btrfs: from here on
+    /// the live system there isn't complete.
+    pub(super) fn lists_begin(&self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for of in self.sharing_late() {
+            let mut args = Making::helper("list-begin", &of.top);
+            args.push(self.opts.snapshot.clone());
+            args.extend(of.late().iter().map(|x| x.path.to_string()));
+            out.extend(of.with_list(Cmd::new(&args).why(format!(
+                "btrfs {}: a list of the snapshots that are made after boot, with what is in their places now",
+                of.uuid
+            )).warns()));
+        }
+        out
+    }
+
+    /// The steps that take its word back that the live system is complete, as boot begins.
+    pub(super) fn lists_boot(&self) -> Vec<Cmd> {
+        let all = self.sharing_late().into_iter();
+        all.flat_map(|of| {
+            let c = Cmd::new(&Making::helper("list-boot", &of.top));
+            of.with_list(
+                c.why("the list there: the system isn't complete until this stage has ended"),
+            )
+        })
+        .collect()
+    }
+
+    /// Close's steps that delete the lists, once no snapshot is missing.
+    pub(super) fn lists_end(&self) -> Vec<Cmd> {
+        let step = |of: Sharing<'_>| {
+            let ro = if of.is_top_read_only() { "ro" } else { "" };
+            let mut args = [&*of.dev, &of.top, ro, RUN].map(String::from).to_vec();
+            args.extend(Making::helper("list-end", &of.top));
+            let mut c = Cmd::script(LIST_END, &args).why(
+                "every snapshot is made, so the list of them goes (not run while one is missing)",
+            );
+            c.late = Some(Late {
+                fs: of.uuid.to_string(),
+                ..Late::default()
+            });
+            c
+        };
+        self.sharing_late().into_iter().map(step).collect()
+    }
+
     /// The step that makes the contents of the snapshot X exact from the backup.
-    fn fill(&mut self, prefix: &[String], top: &str, x: &Making<'_>) -> Cmd {
+    fn fill(&mut self, prefix: &[String], of: &Snapshots<'_>, x: &Making<'_>) -> Cmd {
         // autorewritten
         let restore = ["restore", "--numeric-id", "--exact"];
         self.note_restore_options(&restore.map(str::to_string));
         let (id, src) = snapshot_path(&self.opts.snapshot, x.at);
-        let mut args = x.step("fill", top);
+        let mut args = x.step("fill", of.top);
+        if let Some(keep) = of.keep_free {
+            args.extend(["--keep-free".to_string(), keep.to_string()]);
+        }
         args.extend(["--from".into(), format!("{id}:{src}")]);
         let mut how = String::new();
         if let Some((at, sub)) = x.live {
             self.note_restore_options(&["--clone-from".to_string()]);
             let (_, at) = snapshot_path(&self.opts.snapshot, at);
             args.extend(["--clone-at".into(), at, "--clone-from".into(), sub.clone()]);
-            how = format!(", cloning the files that {sub} has");
+            how = format!(
+                ", cloning the files that {sub} has, then read back, unless the archiver compares them itself"
+            );
             // (A wrong source could be cloned: load/snapshots.rs `compares`.)
-            if x.is_mounted || x.is_live {
-                args.push("--read-back".into());
-                how += ", then read back, unless the archiver compares them itself";
-            }
+            // (And after boot, one that was changed since the restore.)
+            args.push("--read-back".into());
         }
         args.extend(x.in_place.then(|| "--in-place".to_string()));
         args.push(RUN.to_string());
+        let password = prefix.iter().rposition(|a| a == "--password-file");
+        let password_at = password.map(|at| args.len() + at + 1);
         args.extend(prefix.iter().cloned());
         let why = format!("{}: made exact from the backup's {}{how}", x.path, x.at);
         let mut step = Cmd::new(&args).why(why).archiver().warns();
         let strict = ("RUSTIC_STRICT_EXIT".to_string(), "true".to_string());
         step.env.push(strict);
+        step.password_at = password_at;
         step
     }
 
-    /// Each btrfs's snapshots, once the main restore is done: the mounted ones that
-    /// keep their place (`Plan::filled`), which others may be made from, then the
-    /// shared ones, in the source's order.  A shared one is made as a snapshot of
+    /// Each btrfs's snapshots that the live system needs, once the main restore is done.
+    /// A shared one is made as a snapshot of
     /// its base in the top level, under a temporary name, with what is nested in
     /// it, then made exact from the backup (rustic-bko restore --exact), and only
     /// then put in its place, so that nothing takes one that isn't whole for a
@@ -487,67 +812,115 @@ impl Builder<'_> {
         let layout = self.layout;
         for fs in layout.arr(&["storage", "btrfs"]) {
             let uuid = fs.get_str("uuid").unwrap_or_default();
-            let Some(plan) = self.late_plan(uuid) else {
-                continue;
-            };
-            let Some(dev) = self.btrfs_dev(uuid, Some(fs)) else {
-                continue;
-            };
-            let top = btrfs_top(uuid);
-            let snapshots = Snapshots::of(fs, uuid, &top, &plan, self.live_shared(fs, &plan));
-            let times = format!("{RUN_DIR}/times.top");
-            let mut opening = snapshots.opening(&dev, &times);
-            let mut steps = self.fill_snapshots(prefix, &snapshots);
-            steps.extend(snapshots.closing(&times));
-            // Only where nothing the system needs waits for it does the stage
-            // go on without the top level.
-            if steps.iter().all(Cmd::is_late) {
-                snapshots.mark.set(&mut opening, None, Kind::Opens);
+            if self.late_plan(uuid).is_some() {
+                // (A problem where it has no device here.)
+                self.btrfs_dev(uuid, Some(fs));
             }
-            out.extend(opening);
-            out.extend(steps);
+        }
+        for of in self.sharing() {
+            let snapshots = Snapshots::of(&of, false);
+            if snapshots.its().next().is_none() {
+                continue;
+            }
+            out.extend(snapshots.opening());
+            out.extend(self.fill_snapshots(prefix, &snapshots));
+            out.extend(snapshots.closing());
             out.extend(self.late_mounts(&snapshots));
         }
+    }
+
+    /// The snapshots stage: each btrfs's snapshots that the system starts without, made
+    /// as in `shared_snapshots`, when that can start (docs/design/live-first.md, 3.2).
+    /// It may run alone, in a later session, and none of its steps ends it.  FORMAT: that
+    /// stage's commands.
+    pub(super) fn snapshots_stage(&mut self, format: &[Cmd]) -> Vec<Cmd> {
+        let all = self.sharing_late();
+        let opts = self.opts;
+        let Some(repo) = opts.repo.as_ref().filter(|_| !all.is_empty()) else {
+            return Vec::new();
+        };
+        if !opts.json && opts.password_file.is_none() {
+            self.notes.push("no --password-file: unless a variable gives it the repository's password, the archiver asks for it again after the boot stage, for the btrfs snapshots that are made then".into());
+        }
+        let (archiver, repo_env) = self.archiver_args(repo);
+        let prefix = self.restore_prefix(&archiver);
+        let all: Vec<_> = { all.iter() }
+            .map(|of| Snapshots {
+                keep_free: self.keeps_free(of.fs, format),
+                ..Snapshots::of(of, true)
+            })
+            .collect();
+        let mut out: Vec<Cmd> = all.iter().flat_map(Snapshots::opening).collect();
+        let mut args = Making::helper("list-booted", all[0].top);
+        args.extend(all[1..].iter().map(|s| s.top.to_string()));
+        let mut ready = self.profile_steps();
+        self.check_archiver(&mut ready);
+        ready.insert(0, Cmd::new(&args).why("the system can start: the lists say so, also after a restart; only the snapshots are still to be made"));
+        for_all(&mut ready);
+        out.extend(ready);
+        out.extend(all.iter().map(Snapshots::keep_times));
+        for snapshots in &all {
+            out.extend(self.fill_snapshots(&prefix, snapshots));
+            out.extend(snapshots.closing());
+        }
+        with_repo_env(out, &repo_env, repo)
     }
 
     /// The steps that make and fill SNAPSHOTS, with their top level mounted.
     fn fill_snapshots(&mut self, prefix: &[String], snapshots: &Snapshots<'_>) -> Vec<Cmd> {
         // autorewritten
         let Snapshots {
-            fs,
+            of,
             top,
             plan,
+            is_late,
             all,
             mark,
             ..
         } = snapshots;
         let mut out = Vec::new();
-        for (i, x) in all.iter().enumerate() {
+        for (i, x) in snapshots.its() {
             let mut steps = Vec::new();
             if let Some(shared) = plan.get(x.path) {
                 self.shared_snapshot(top, plan, x, shared, &mut steps);
             }
-            steps.push(self.fill(prefix, top, x));
+            steps.push(self.fill(prefix, snapshots, x));
             if !x.in_place {
                 let why = format!("{}: whole, so in its place", x.path);
                 steps.push(Cmd::new(&x.step("place", top)).why(why));
             }
             mark.makes(&mut steps, x, &x.aside(top, all, i));
             out.extend(steps);
+            if *is_late {
+                // Each at once: the system may be used before the next is made.  But one
+                // that another is put in waits for that.
+                let waits = |y: &Making<'_>| all[i + 1..].iter().any(|z| is_in(z.path, y.path));
+                let held = all[..=i]
+                    .iter()
+                    .filter(|y| is_in(x.path, y.path) && !y.is_live);
+                out.extend(
+                    held.filter(|y| !waits(y))
+                        .flat_map(|y| snapshots.read_only(y)),
+                );
+                out.extend(snapshots.beside(x));
+            }
         }
-        out.extend(snapshots.ensure());
-        // (With no shared one, format's quotas are on.)
-        let quota = fs.get_bool("quota_enabled") == Some(true) && !plan.shared.is_empty();
+        if !is_late {
+            out.extend(snapshots.ensure());
+        }
+        let quota = snapshots.has_quota();
         if quota {
             let mut sync = [Cmd::new(&["btrfs", "subvolume", "sync", top])
                 .why("what was deleted is gone before quotas are on (no qgroups for it)")];
             mark.set(&mut sync, None, Kind::Other);
             out.extend(sync);
         }
-        out.extend(snapshots.read_only());
-        out.extend(snapshots.set_default());
+        if !is_late {
+            out.extend(snapshots.its().flat_map(|(_, x)| snapshots.read_only(x)));
+            out.extend(snapshots.set_default());
+        }
         if quota {
-            self.btrfs_quota(fs, top, plan, Some(mark), &mut out);
+            self.btrfs_quota(of.fs, top, plan, Some(snapshots), &mut out);
         }
         out.extend(snapshots.id_checks(&self.fstab()));
         out
@@ -558,7 +931,9 @@ impl Builder<'_> {
     fn late_mounts(&self, snapshots: &Snapshots<'_>) -> Vec<Cmd> {
         // autorewritten
         let mut out = Vec::new();
-        for x in snapshots.plan.shared.iter().filter(|x| x.mounted) {
+        let plan = snapshots.plan;
+        for (_, x) in snapshots.its().filter(|(_, x)| x.is_mounted) {
+            let Some(x) = plan.get(x.path) else { continue };
             let dir = format!("{}{}", self.opts.target, x.backup);
             let mut later = self.mounted_later.iter();
             let Some((_, mount)) = later.find(|(d, _)| *d == dir) else {
@@ -611,12 +986,12 @@ impl Builder<'_> {
         for c in &shared.children {
             let mut args = Making::helper("nest", top);
             args.extend([x.path.to_string(), x.id.to_string(), c.rest.clone()]);
-            args.extend(x.temporary());
+            args.extend(x.how());
             args.extend(new_id(c.new_id));
             let mut how = "made empty".to_string();
             if let Some(b) = &c.base {
                 let nested = bases.iter().map(|b| format!("{b}/{}", c.rest));
-                args.extend(nested.flat_map(base));
+                args.extend(nested.skip_while(|n| n != b).flat_map(base));
                 how = format!("a snapshot of {b}");
             }
             let why = format!(
@@ -629,14 +1004,23 @@ impl Builder<'_> {
     }
 
     /// The subvolumes of the btrfs FS that the system may start next or go back to
-    /// (`transactional::started_slots`), its default subvolume among them.
-    fn started(&self, fs: &Value) -> BTreeSet<String> {
+    /// (`transactional::started_slots`), its default subvolume among them, and those
+    /// that it can't start without: NEEDED (`Plan::needed`).
+    pub(super) fn started(
+        &self,
+        fs: &Value,
+        needed: &BTreeMap<String, String>,
+    ) -> BTreeSet<String> {
         let mut started = crate::load::transactional::started_slots(&self.layout.v);
         let default = Some(default_subvolume(fs));
         let mut subs = fs.arr_at(&["subvolumes"]).iter();
         let path = subs.find(|v| v.get_u64("id") == default);
         let path = path.and_then(|v| v.get_str("path"));
         started.extend(path.map(|p| p.trim_start_matches("<FS_TREE>/").to_string()));
+        // DECISION(fstab-snapshot-is-live): a snapshot that fstab mounts without nofail or noauto
+        // is part of the live system wherever that is, below /mnt too. Alternative: not below /mnt
+        // or /media. User, 2026-12-26.
+        started.extend(needed.keys().cloned());
         started
     }
 
@@ -649,11 +1033,7 @@ impl Builder<'_> {
     /// snapshots made.
     pub(crate) fn live_shared(&self, fs: &Value, plan: &Plan) -> BTreeSet<String> {
         // autorewritten
-        let mut started = self.started(fs);
-        // DECISION(fstab-snapshot-is-live): a snapshot that fstab mounts without nofail or noauto
-        // is part of the live system wherever that is, below /mnt too. Alternative: not below /mnt
-        // or /media. User, 2026-12-26.
-        started.extend(plan.needed.keys().cloned());
+        let started = self.started(fs, &plan.needed);
         let shared = plan.shared.iter();
         let shared = shared.filter(|x| is_live(&started, &x.path, x.readonly));
         let filled = plan.filled.iter();

@@ -87,6 +87,7 @@ The audit of each layer against the Linux image's real tools is
 | `mount` | Mounts the target tree under the target directory | mounts only |
 | `restore` | Runs the archiver (rustic-bko, `--repo`) to restore a snapshot into the target tree; without `--repo`, the administrator restores by hand | the target tree, by the archiver |
 | `boot` | Fixes up the restored system, rebuilds the initramfs, installs the boot loader, adds missing UEFI boot entries | the restored system, NVRAM |
+| `snapshots` | (Only where the system has btrfs snapshots that it starts without, and with `--repo`: live-first.md.)  Makes those, and switches quotas on after them | subvolumes |
 | `close` | Unmounts, exports pools, deactivates VGs, closes LUKS, stops md arrays | nothing on disk |
 
 `plan` and `status` never write.  Every other stage is a dry run that prints
@@ -210,8 +211,10 @@ marks (J10)").
 A reboot clears these marks, and the rows decide as before (after one
 between `assemble` and `format`'s end, nothing tells what an md array gave
 back from what `format` made).  All of them are in "The marks", below.
-A shared btrfs snapshot an earlier restore stage made is
-kept and made exact again (audit meta-3).
+A shared btrfs snapshot of the live system that an earlier restore stage made is
+kept and made exact again (audit meta-3).  For the other snapshots a list on the
+btrfs itself says which are whole, and whether the live system is complete
+(`.bko-holt-state`; live-first.md, 3.3): a reboot doesn't clear it, `close` deletes it.
 
 So a lost state file (a reboot in the middle) costs nothing, and the state
 file mainly helps `status` explain what happened.
@@ -234,7 +237,8 @@ others:
 | `STAGE.unfinished` (`partition`, `assemble`, `format`) | as STAGE begins; `assemble`'s says too what of what it makes was open then, and the members of the arrays that hold what they held (below) | as it ends, or its first command failed and changed nothing; `assemble`'s and `format`'s also as `partition` begins, and where `left` goes | STAGE's row is "partly", and `--through` runs it again; `mount` is refused (not for `partition`'s) |
 | `emptied` | as `partition` ends, where a kept LUKS2 header is to go back | as `mount`, `restore`, `boot` or (with the tree mounted) `close` is reached, and as `partition` begins | `assemble` may clear that container |
 | `restore.started`, `restore.done` | as `restore` begins, and ends: the snapshot | as `partition` begins; the first also as `format` ends, the second as `assemble`, `format` or `restore` begins | whether the session's last copy is whole; `next` |
-| `snapshots.failed` | as `restore` ends, where btrfs snapshots are missing: the layout and the targets, and a line of JSON with the names; again as `close` ends after `boot`: they are due now | as `partition` or `restore` begins, and as `format` ends | the rows, `next` and the exit status (btrfs-snapshots.md, "When a snapshot fails") |
+| `snapshots.done` | as `snapshots` ends, where none is missing but those that the backup hasn't got: the layout and the targets | as `partition`, `assemble`, `format`, `restore` or `boot` begins | `close` deletes the lists on the btrfs's; the rows, `next` |
+| `snapshots.failed` | as `restore`, `snapshots` or `close` ends, where btrfs snapshots are missing: the layout and the targets, and a line of JSON with the names | as `partition` or `restore` begins, as `format` ends, and as `snapshots` ends with none missing | the rows, `next` and the exit status (btrfs-snapshots.md, "When a snapshot fails") |
 | `boot.started`, `boot.done` | as `boot` begins, and ends: the session's last one, whose the first says | as `restore` begins (under `--json`, `partition` too) or `format` ends; the second also as `boot` begins | `boot`'s row; `next` |
 | `keys.done` | once `boot`'s key steps have run | as `partition`, `assemble` or `restore` begins | they aren't run again |
 | `kept.for` | as `boot` begins, and once `restore`'s copy has ended (before any btrfs snapshot is made); as `partition` or `format` begins on the same disks: that it did | once `partition` or `format` has ended well on the same disks | whose the files are that `boot` puts back (below) |
@@ -356,7 +360,7 @@ of the first three may hold a restore:
 | `partition` | refused (`erase_required`), unless the disk is blank, or its table is load's and all that is in it is in `left` | wipes it |
 | `assemble`, `format` | refused (`remake_after_restore`) over anything that isn't in `left`; but an md array with the dump's UUID, its data and stripes where the dump has them, is made again, as it holds what it held, while its members agree | make it anew |
 | `mount` | refused while a file system there is "older": `format` is due; and while `assemble` or `format` stopped or failed: what it didn't come to may be missing | the same |
-| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree, or were as `boot` or `close` ended, and `copied` names none: they were copied by hand | the same: a copy deletes nothing |
+| `restore` | refused (`other_snapshot`) where `copied` names another backup, and, on a disk this session's load made something on, where files are in the tree, or were as `boot` or `close` ended, and `copied` names none: they were copied by hand; and (`tree_not_targets`) while a failed boot stage's mounts are still on the tree's /dev, /proc, /sys or /run: `close`, then `mount`, take them off, or `umount --recursive` of those places alone where a container couldn't be opened again once closed (`key_lost`) | the same: a copy deletes nothing |
 | `open`, `boot`, `close` | make nothing | make nothing |
 
 An array's members agree when each that the dump has is there and their
@@ -680,13 +684,13 @@ live on.
 - btrfs: subvolumes created with their recorded paths and IDs where btrfs
   allows it, read-only flags and properties set, and the default subvolume.
   With `--repo`, snapshots the backup holds below a mounted subvolume
-  (snapper's `/.snapshots/N/snapshot`) wait for `restore`, which makes each
-  one a snapshot of the one before it and restores only its changes, so they
-  share their extents; quotas go on after them
+  (snapper's `/.snapshots/N/snapshot`) wait for `snapshots`, after `boot`, which
+  makes each one a snapshot of the one before it and restores only its changes, so
+  they share their extents; quotas go on after them
   (docs/design/btrfs-snapshots.md; `--btrfs-snapshots copy` restores each in
-  full instead).  So does a snapshot with a mount of its own, which `restore`
-  then mounts.  One that fails is left out and named, and the run ends with 7,
-  but the live system is restored.  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
+  full instead).  So does a snapshot with a mount of its own.  One that the system
+  needs to start is made in `restore`.  Another that fails is left out and named, and
+  the run ends with 7, but the live system is restored and starts.  Timeshift's snapshots (`timeshift-btrfs/snapshots/NAME/@*`
   at the top level, where no mount reaches them: BigLinux,
   docs/design/biglinux.md) are outside the backup, so they are not made
   (an empty one would only be deleted by Timeshift as incomplete); the
@@ -1207,7 +1211,8 @@ Detailed in docs/design/kde-linux.md; `load/kdelinux.rs` is the code.
 - **Format:** `mkfs.btrfs -O squota` when the source had the `simple_quota`
   feature. `btrfs_quota` then relies on that alone and never runs a full
   `quota enable`. Subvolumes are made in path order, nested ones included,
-  and the snapshots' read-only flags are set after the restore.
+  and the snapshots' read-only flags are set once each is made.  The `/etc` layers are
+  made in `restore`, the user's own snapshots in `snapshots`.
 - **Mount:** the top level (`subvol=/`) at the target, then the ESP at
   `@system/boot`.
 - **Gate:** the restored marker is `@system/etc/machine-id` (a file only the
@@ -1537,8 +1542,8 @@ Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
 one load supports, 4 `plan` found problems (nothing written), or in text
 mode `format` or `restore` was refused as its turn came, after the stages
 before it had run, 7 the live system is restored, but some of its btrfs
-snapshots aren't (holt-json.md, "Exit statuses"; a script goes on to `--through
-close` after it).
+snapshots aren't (holt-json.md, "Exit statuses"; a script that gets it before `close`
+goes on to `--through close`).
 
 ## Safety
 

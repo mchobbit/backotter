@@ -417,9 +417,9 @@ fn garuda_guest() {
     // snap-pac's snapshots: left out of the main restore, then each a
     // snapshot of the one before (the first of @), made exact from the
     // backup with its extents shared, then read-only again.
-    let r: String = b
-        .stage(Stage::Restore)
-        .iter()
+    let r: String = [Stage::Restore, Stage::Snapshots]
+        .into_iter()
+        .flat_map(|s| b.stage(s))
         .map(commands::Cmd::shell)
         .collect();
     for (n, id, _) in GARUDA_SNAPSHOTS {
@@ -447,10 +447,26 @@ fn garuda_guest() {
     let install = bt.find("chroot /mnt/bko-target grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Garuda --no-nvram\n").expect(&bt);
     let off = bt.find("[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober").expect(&bt);
     let cfg = bt
-        .find("chroot /mnt/bko-target env LANG=C grub-mkconfig -o /boot/grub/grub.cfg\n")
+        .find("mkdir -p /run/bko-holt/grub-btrfs\n# grub-btrfs writes its menu of the snapshots that are there now elsewhere: the backup's own has those too that are made after this stage\nchroot /mnt/bko-target env LANG=C GRUB_BTRFS_GBTRFS_DIRNAME=/run/bko-holt/grub-btrfs grub-mkconfig -o /boot/grub/grub.cfg\n")
         .expect(&bt);
     assert!(rebuild < install && install < off && off < cfg, "{bt}");
     assert_eq!(bt.matches("grub-install").count(), 1, "{bt}");
+    // Run by itself, without --repo, it keeps the backup's menu too.
+    let Ok(Parsed::Run(o)) =
+        crate::load::parse_args(&["l.json", "--only", "boot"].map(str::to_string))
+    else {
+        unreachable!()
+    };
+    let alone = commands::build(
+        &l,
+        &o,
+        &Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        },
+    );
+    let alone = alone.stage(Stage::Boot).iter().map(commands::Cmd::shell);
+    assert!(alone.collect::<String>() == bt, "another stage by itself");
     assert!(
         !bt.contains("efibootmgr")
             && !bt.contains("mkinitcpio")

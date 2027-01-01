@@ -57,7 +57,7 @@ from . import jobs
 
 KINDS = ("power-cut", "archiver-killed", "damaged-repo", "failing-target")
 TARGETS = tuple(f"load.{k}" for k in KINDS)
-STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "close")
+STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close")
 CUT_STAGES = ("partition", "format", "restore", "boot")
 STAGE_GUESS_S = {"partition": 10, "format": 20, "restore": 240, "boot": 60}
 RERUN = ("power-cut", "archiver-killed")

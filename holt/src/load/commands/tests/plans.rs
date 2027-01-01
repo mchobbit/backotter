@@ -123,6 +123,7 @@ pub(super) fn builder<'a>(
         mounted_later: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
+        short: BTreeSet::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         rules_later: vec![],

@@ -164,13 +164,18 @@ and VM images, which snapper's default configs leave out of `/`.
 
 ### What changes, stage by stage
 
+**Since 2026-12-31 only the live system's snapshots are made in `restore`.  All others are
+made after `boot`, in a stage of their own, `snapshots`** (live-first.md, slice 8; the
+restore output is not approved yet).  "What is live, and what may fail" (below) says which
+are live.  The steps for one snapshot are the same in both stages.
+
 `format`, for a btrfs with shared snapshots:
 - Makes every other subvolume as today, in ID order, with placeholders for
   the gaps.  A shared snapshot's ID is a gap only when a later subvolume
   needs the IDs below it burnt.
-- Doesn't enable quotas.  Quotas are switched on after the restore (below),
-  so the qgroup accounting doesn't slow down the restore or the snapshot
-  creation.
+- Doesn't enable quotas.  Quotas are switched on after the last snapshot of that
+  btrfs (below), so the qgroup accounting doesn't slow down the restore or the
+  snapshot creation.
 - A mounted subvolume whose origin is a shared snapshot (the root after
   `snapper rollback`) is made as a plain subvolume.  The note says that it
   was a snapshot of `@/.snapshots/K/snapshot`, which is restored later.
@@ -195,7 +200,7 @@ and VM images, which snapper's default configs leave out of `/`.
 2. Runs the main restore as today, with `--glob-file RUN_DIR/restore.globs`.
 3. Mounts the top level (`subvolid=5`) with `noatime`, so that reading the
    existing trees doesn't dirty their inodes.
-4. For each shared snapshot, in source ID order, a few steps (`bko-holt
+4. For each live shared snapshot, in source ID order, a few steps (`bko-holt
    btrfs-snapshot`, `load/snapshots.rs`, its verbs `make`, `nest`, `fill` and
    `place`):
    - It is made under a temporary name at the top level,
@@ -236,25 +241,42 @@ and VM images, which snapper's default configs leave out of `/`.
      restart that list is gone, and it may be whole.  So it is never emptied or
      deleted, even if that fails.  One that was left under the temporary name is
      gone on with, so that it keeps what it shares.
-5. `btrfs subvolume sync`, where quotas follow, so that what was deleted is
-   gone by then.
-6. Sets `ro=true` on the read-only shared snapshots.  Nothing writes to them
+5. Sets `ro=true` on the read-only ones of these.  Nothing writes to them
    after this point.
-7. Quotas, if the source had them: `quota enable`, the higher-level qgroups
-   (snapper's `1/0`), the assignments and the limits.  A shared snapshot's
-   `0/ID` uses the ID it has here, asked for when the step runs.  Then one
-   `quota rescan -w`.
-8. The atime list (`atimes before`), pruning the read-only shared snapshots.
+6. Quotas, if the source had them and all snapshots of that btrfs are live: as
+   in `snapshots`, step 5.
+7. The atime list (`atimes before`), pruning the read-only shared snapshots.
    They can't change, so they don't need to be walked.
+
+Where a btrfs has snapshots for the later stage, `restore` begins with a list in its
+top level, `.bko-holt-state` (`load/state.rs`).  The list says whose backup this is, which
+subvolumes load may fill, which snapshots are whole, and whether the live system is
+complete.  It is still there after a power cut (live-first.md, 3.3).
 
 `boot`:
 - Its atime walks prune the same paths.  This takes away point 4's growth.
-- Its read-only loop skips the shared snapshots, which are already
-  read-only.
+- Its read-only loop skips all these snapshots: `restore` has set the flags of the live
+  ones, and the others aren't made yet.
+- grub-btrfs's menu stays the backup's (live-first.md, 3.6).
+
+`snapshots`, if there are any that the system starts without:
+1. Mounts the top level of each such btrfs, and writes in its list that the system is
+   complete.  From here on a restart costs nothing: Go on makes only what is missing.
+2. Takes the read-only flag off the live subvolumes that hold a snapshot's place, and
+   off the top level, if they have it.
+3. Each snapshot in turn, by the steps of `restore` 4.  The list, not `RUN_DIR`, says
+   which are whole.  Each one gets its read-only flag as soon as it is in its place.
+4. `btrfs subvolume sync`, where quotas follow, so that what was deleted is gone by then.
+5. Quotas, if the source had them: `quota enable`, the higher-level qgroups (snapper's
+   `1/0`), the assignments and the limits.  A shared snapshot's `0/ID` uses the ID it
+   has here, asked for when the step runs.  Then one `quota rescan -w`.
+6. Sets the flags of step 2 again, puts back the top level's times, and unmounts it.
+
+`close` deletes the lists, once all snapshots are made.
 
 snapper's `info.xml` files sit in `@/.snapshots/N/`, outside the snapshot
-subvolumes, so the main restore puts them back as before.  Nothing special
-is needed for them.
+subvolumes, so the main restore puts them back as before.  They are there before
+the snapshot is.
 
 Which snapshots are shared depends on the layout and `--btrfs-snapshots`
 only, never on `--repo`: each stage may run on its own (`--only`, as
@@ -271,7 +293,8 @@ today's behaviour, aliases left out.  It's for a stick whose rustic-bko
 predates `--exact`, or a layout this design gets wrong.  With `shared`, the
 `restore` stage first checks that `rustic-bko restore --help` lists
 `--exact`.  If it doesn't, the stage refuses before writing anything, and says
-to use `--btrfs-snapshots copy`.
+to use `--btrfs-snapshots copy`.  The `snapshots` stage looks again, as it may run on
+its own: there it makes none, and the run ends with 7.
 
 ### rustic-bko: `restore --exact`
 
@@ -411,9 +434,9 @@ names each snapshot and alias of the reformatted btrfs, and the restore's
 
 A snapshot can have a mount of its own: an fstab line, or a mount somebody made
 by hand (a Timeshift snapshot at `/mnt/old`).  Before this, `format` made it
-empty and the main restore wrote all of its files, sharing nothing.  Now the
-`restore` stage makes it from the live subvolume, as it makes an unmounted
-one, so the two share what is the same in both.  Where that would cost the
+empty and the main restore wrote all of its files, sharing nothing.  Now it is
+made from the live subvolume, as an unmounted one is, so the two share what is the same
+in both: in `restore` if it is live, else in `snapshots`.  Where that would cost the
 snapshot an ID that something goes by, it is **filled in place** instead.
 
 `--btrfs-snapshots copy` still gives the old way for all of them.
@@ -446,19 +469,20 @@ too: somebody works in it.
 - `format` leaves M out.  It keeps M's ID free where it can (a placeholder, as
   for unmounted ones).
 - `mount` makes M's mount point, and mounts M only if it is there already: an
-  earlier `restore` made it, and the rescue system was restarted since.  So
+  earlier run made it, and the rescue system was restarted since.  So
   `--only mount`, Try again and a restart need nothing special.  `status`
   doesn't count M as missing before it is made.
 - `restore`:
   1. The main restore leaves out `MP` and `MP/**`, so nothing is written into
      the directory below the mount.
-  2. The filled ones come first, as others may be made from them.  Then all other
-     snapshots in the source's ID order, mounted or not, live or not, by the same
-     steps.
-  3. The read-only property, the default subvolume and quotas, as for
-     unmounted ones.
+  2. The live ones are made.  Those filled in place come first, as others may be made from
+     them; then the rest in the source's ID order, mounted or not, by the same steps.
+  3. The read-only property and the default subvolume, as for unmounted ones.
   4. Each is mounted where the source had it.  `boot` and `close` find it
      there.
+- `snapshots` makes the others, in the same order; or the newest first, where by the
+  dump's figures not all may fit (live-first.md, 3.9), after those that something goes by the ID of.  It doesn't mount them in the restored
+  tree, as `close` comes next: fstab does that at the first start.
 - The plan says if the ID changes, and gives the old and the new one.
 
 **Filled in place.**  M keeps its ID if nothing that is made before it
@@ -487,46 +511,42 @@ There is no option for it.
 The live system must be complete.  A snapshot that isn't a part of it, and fails,
 must not cost it.
 
-All snapshots are made in the source's order, live or not.  So each is made from
-what it was taken of, shares the most, and keeps its ID where that is possible.
-(For two days load made the live ones first.  That could need three times the room,
-450 MiB instead of 150: a live copy of an old snapshot shares with that, not with
-`@home`.  The user chose the simpler way on 2026-12-26.)
+**The live ones are made first**, in `restore`, then the others, after `boot`, each group
+in the source's order (user, 2026-12-31).  Where not all may fit, the others are made
+the newest first (user, 2026-12-25).  So an old snapshot never takes room that the
+live system or its boot stage needs.  A run that stops while it makes the others leaves a
+system that starts.
 
-**A live one that finds no room.**  Load then deletes other snapshots, and tries the
-live one again after each:
-- *Only those that aren't live and that this run made*, or tried and couldn't finish.
-- *The oldest first*, by the ID on the source: the newer ones are worth more.  One
-  after the other, with `btrfs subvolume sync` after each, until the live one fits.
-  One that shares nearly all its files frees next to nothing.  That is expected, and
-  the next one goes.
-- *Never* one that a live one still to be made, or this one, is made from or
-  clones from.  That is mostly the newest one before it.  So a live one may still not
-  fit though the disk has old files that it could do without.  (Load makes no
-  snapshot that has another nested in it: that one is a full copy.)
-- One whose ID a line of fstab goes by, or that is filled in place, is emptied, not
-  deleted.
-- Each is named as it goes and again at the end, as skipped for want of room.  The
-  run ends with 7.  They are still in the backup.
-- After that no other snapshot is made on that btrfs, but for those that a live one
-  is made from.  If one of these finds no room, others go for it in the same way: a
-  live copy would need that room itself.
-- If nothing is left to delete, the stage fails.  It names what it deleted, and says
-  to use a bigger disk, or, where an earlier run made some, to delete those by hand.
+- *What a live one is made from.*  The first in its chain that is there by then: never
+  one of the others, which come later.
+- *A live one that is a copy of an old one* (`parent_uuid`).  The old one is then made
+  from the copy, not from what it was itself taken of.  So the two still share.
+- *The others* are made from each other as before, or from a live one.
 
-*What counts as made by this run.*  Each snapshot that this run of the `restore`
-stage made whole is in `RUN_DIR/btrfs.made`.  The stage starts without that file.  A
-snapshot that was whole before the stage began isn't in it.  Nor is one that was
-found in its place with files, after a restart for example.  Neither is ever deleted.
-A second run on a disk that is too small can therefore fail where the first, had it
-got that far, would have deleted old ones.  Then delete some of them by hand, or take
-a bigger disk.
+**A live one that finds no room.**  The stage fails.  Load deletes nothing for it.  The
+message says to use a bigger disk.  If the same btrfs has other snapshots, an earlier run
+may have made some of them.  The message then names them,
+and says to delete some by hand and to run the restore stage again.  It doesn't name those
+that the next run couldn't make again as they were: one that is filled in place, which
+only `format` makes, and one whose ID a line goes by.
 
 **What this gives up:**
-- On a disk that is nearly full, old snapshots may be written and then deleted again.
-  That costs time and wear.
-- A run that is interrupted may have made old snapshots, but not yet every live one.
-  The system may not start then.  Run the stage again: it goes on from there.
+- *Room.*  Two old snapshots and a writable copy of each, all with the same big file of
+  150 MiB, take 300 MiB: each pair shares, but not one pair with the other.  In the
+  source's order it was 150 MiB.
+- *IDs.*  A live one made before an old one with a lower ID takes that ID's turn: the old
+  one gets a new ID, and the plan says which.  If a line of fstab with `nofail` or
+  `noauto`, or an old boot entry, goes by that ID, the plan and the end of the run say
+  what to change (see "IDs that fstab goes by").  The live one itself keeps its ID: it
+  takes up all the IDs before it that the others would have taken up in the source's
+  order.
+- *A slot's own `/etc`.*  Where the slot is made from a writable copy, which has no `/etc`
+  subvolume, its `/etc` is made from that of the slot which the copy is made from.  That is
+  mostly the running one, so it may share less than with the slot before it.
+
+*History.*  For two days load made the live ones first, but without the second rule above,
+so that example took 450 MiB.  From 2026-12-26 to 2026-12-31 it made all in the source's
+order, and deleted the oldest for a live one that found no room.
 
 Live is:
 - what is mounted where the system needs it to start, whatever its record says;
@@ -572,11 +592,11 @@ live subvolume takes its place.
 
 `Cmd::late` marks the steps of each snapshot, and `Late::is_live` the live ones
 (`load/late.rs`).  What follows is of those that aren't live.  This is stage
-1a of docs/design/backup-all-snapshots.md, without the reserve and the watch
-over the free space: the user hasn't settled their values yet.  Their place is
-`late::Run::state`.
+1a of docs/design/backup-all-snapshots.md.  The space that stays free for the system, and
+how load watches it: live-first.md, 3.9.
 
-- The stage goes on with the next snapshot, and `boot` still runs.
+- The stage goes on with the next snapshot, and `close` still runs.  `boot` has run by
+  then: the system is complete, whatever happens here.
 - *Nothing else is made until all snapshots are* (`Run::owed`).  Every new subvolume
   takes the next ID.  A copy of what failed, or an empty subvolume in its place,
   would take the ID of the next snapshot, and a line of fstab with that `subvolid=`
@@ -592,59 +612,73 @@ over the free space: the user hasn't settled their values yet.  Their place is
   deleted.
 - *Only what load made and didn't finish is deleted or emptied*: what has the
   temporary name and isn't listed as whole, and in a snapshot's own place what
-  `fill` began when it was empty (`RUN_DIR/btrfs.begun`).  One that is whole but
+  `fill` began when it was empty (`begun` in the list on the btrfs; for a live one
+  `RUN_DIR/btrfs.begun`).  One that is whole but
   can't be moved to its place stays under the temporary name, and the run says
   that it is complete.  One that was found in its place with files stays there.
   What is nested in a deleted one goes with it, found by walking it, not by
   reading what a btrfs command prints; but not if it is a snapshot of its own
   that is whole.
+- *Somebody else's subvolume in its place is left alone*, and the snapshot fails.  That is
+  one that isn't on the list: the system may have been used since.
+- *One that was whole and has been deleted since isn't made again.*  Snapper's cleanup, or
+  the user, did that.  It doesn't count as missing.
 - *Nothing in its place can be taken for a good one.*  Snapper's `info.xml`
-  beside it goes: without it snapper doesn't list it.  It is in the backup, and
-  a later restore of the snapshot brings it back.  The run names each file that
-  it deleted.  One with a mount leaves an empty subvolume in its place, so that
+  beside it gets another name, `.bko-holt-info.xml`: without it snapper doesn't list the
+  snapshot.  It gets its name back once the snapshot is in its place.  (Of one that the
+  backup hasn't got it is deleted: no later try makes that.)  The run names each
+  such file.  One with a mount leaves an empty subvolume in its place, so that
   fstab's line for it still mounts and the system starts.
 - *Timeshift's `info.json`* tells of the `@` and the `@home` of a snapshot.  It
-  goes only if neither is there and none is still to come.  Otherwise it stays,
+  gets another name only if neither is there and none is still to come.  Otherwise it stays,
   and the run says that Timeshift still lists that snapshot.  Timeshift then
   restores the subvolumes that it finds.  Without the file it would take the
   snapshot for a broken one and delete all of it, the good subvolume too, the
   next time it makes one (its source: `SnapshotRepo.remove_invalid`,
   `restore_execute_btrfs`).
-- *A full disk ends the snapshots of that file system.*  "No space left" and a
-  full quota count.  Those not begun are skipped, and named.  Snapshots of
-  another btrfs go on.
+- *One that finds no room is deleted, and the next is tried*, which may be smaller.  "No
+  space left" and a full quota count, and that only the space is left that stays free for
+  the system.
 - *It is named* as it fails and again at the end of the run, with the cause and
-  the temporary name.  The names are kept in `RUN_DIR/snapshots.failed` until a
-  restore, format or partition stage runs, and in memory, in case that file
-  can't be written.
+  the temporary name.  The names and causes are kept in `RUN_DIR/snapshots.failed` until
+  the stage runs again, or a restore, format or partition stage does, and in memory, in
+  case that file can't be written.  After a restart the list on the btrfs still says which
+  are missing, but not why.
 - *A second try* goes on with what is under the temporary name, or starts from
   the base again, so the snapshot shares as much as at the first try.  One that
   is filled in place deletes what an earlier try had kept of it; if it can't, a
   warning says so, and the snapshot is complete all the same.  The same for the
   copy (`...-copy`) that a stopped `aside` left.
 - *By hand*, from the plan's text: the note of a snapshot's first step has the
-  `aside` command.  If one of its steps fails, run that once all are made.  With
-  `BKO_HOLT_SNAPSHOT=free` it makes room for a live one, at any time.
+  `aside` command.  If one of its steps fails, run that once all are made.
 - *Each step makes sure* that the btrfs with the right UUID is mounted where it
   works.  If the source's old disk, with the same UUID, is mounted too, the kernel
   gives the new one another UUID for the moment.  The step then goes by the one on
   the disk (`metadata_uuid`).
-- *Exit status 7* (`EXIT_SNAPSHOTS`), if the run's stages include `restore`,
-  also when an earlier run did the restore: the live system is restored, not all
-  snapshots are.  A run without it, `--only close` for example, names them and
-  ends with 0.  Under `--json`, `failed` has the code `snapshots_failed` and
-  lists them.
-- *`boot` comes first.* Until `close` has run after `boot` (or the tree was
-  unmounted by hand then), the restore stage counts as done, so `--through
-  restore` and then `--through close`, as the stick does it, restores nothing
-  twice before the system can start.  From then on status says that the restore
-  is partly done, with the names, and that `all_done` is false.  Try again, or
-  the same load with `--through close`, runs `restore`, `boot` and `close`
-  again.  Whole snapshots stay as they are.
-- *The scripts that call load go on after 7* (`load_through` in `bko-stick-lib`
-  and `bs1-common`): boot and close run, and the comparison with the backup
-  leaves out the places that status names (`snapshots_missing`: `at`, `gone`,
-  `kept_at`).  Then `bko-stick-restore` says `RESULT: PARTIAL` with the names and
+- *Exit status 7* (`EXIT_SNAPSHOTS`): the live system is restored, not all snapshots are.
+  A run ends so if one failed in it, in `snapshots` or, where a list couldn't be deleted,
+  in `close`; or if its stages include `restore` and an earlier run left some out.  A run
+  that only meets what an earlier one left, `--only close` for example, names them and ends
+  with 0.  Under `--json`, `failed` has the code `snapshots_failed` and lists them.
+- *A run that ends after `boot`*, or closes without `snapshots`, ends with 0 and says what
+  is still to come, and how.  Before the stage has begun no list says that the system is
+  complete.  So the run then also says to do it before the rescue system is restarted:
+  after a restart load would restore that system again.  A run that ends with 7 says so too
+  where the lists couldn't be written.
+- *Status* has a row for the stage, with the names.  `restore` and `boot` stay done, and
+  `all_done` is false.
+- *Try again*, or the same load with `--through close`, runs `mount`, `snapshots` and
+  `close`, also after a restart (where the disks are encrypted, `--only open` first).
+  Whole snapshots stay as they are, and so does the live system, which may have been used
+  since.  A system that hibernates is refused.
+- *The scripts that call load* (`load_through` in `bko-stick-lib` and `bs1-common`) compare
+  the restored files with the backup after `restore`, so before these snapshots are made.
+  They leave out the places that status names (`snapshots_missing`: `at`, `gone`,
+  `kept_at`; and `own_files`, the list itself where the top level is in the tree).
+  Those made later they compare before load's stage `close`, by metadata, with a list of them that they
+  took from the backup before `boot` (live-first.md, slice 11), and they name which were
+  compared and which are missing.  After 7 from `--through close`
+  `bko-stick-restore` says `RESULT: PARTIAL` with the names and
   ends with 5; `bs1-restore` and `bko-realworld-1a`, which are tests, fail with
   them.  If status can't name them, a difference may be theirs: the scripts say
   so, and don't call the restored files wrong.
@@ -652,33 +686,40 @@ over the free space: the user hasn't settled their values yet.  Their place is
   and only if load has no container to make anew (no LUKS2 header was kept).
   Otherwise it erases the finished system and starts over.  The end of the run
   says which of the two it is.
-- *A boot entry for it* (MicroOS and Aeon: an old slot) is a warning in the boot
-  stage's check, not a mismatch, whether nothing or an empty subvolume is in the
-  slot's place.
+- *A boot entry for it* (MicroOS and Aeon: an old slot) is no mismatch in the boot stage's
+  check.  One that is still to be made gets a plain line there.
 - A snapshot that the backup hasn't got is no failure ("What the backup hasn't
   got").
 
 Limits:
-- After a restart the lists of whole and begun ones are gone.  A mounted snapshot
+- After a restart the lists of whole and begun *live* ones are gone.  A mounted one
   that an earlier run left half made in its place is then taken for one that may
   be whole: it is made exact again, but if that fails it stays, and the run says
   that it may not be complete.
-- What isn't marked still ends the stage: the live system's own steps, and
-  switching quotas on.
+- After a cut or a stop in the `snapshots` stage, a live subvolume or a top level that was read-only
+  may be writable until Go on, and quotas may be off.
+- A file's no-copy-on-write flag (`chattr +C`) is lost in a late snapshot if, by then, the
+  live subvolume has a file without that flag in its place: the kernel ignores the flag
+  on a file that has data, and `restore --exact` writes into the one that is there.  No step
+  of `boot` is known to replace such a file, but a system that was used may have.  The
+  remedy belongs in rustic_core: write a file anew when this flag differs.
+- The stage's own part of the log isn't in the restored system: `boot` copies the log.
+- The list keeps the top level's time of change from the stage's start, for a Go on after a
+  cut.  If the system was used in between, the top level gets that older time back.
 - An empty subvolume takes up the IDs before its own only if a line of fstab goes by
   it.
-- Each deletion for a live one starts its restore again.  With many small snapshots
-  that can take hours.
-- Old snapshots may leave the boot stage too little room: there is no reserve yet.
-- What a live one is made from is never deleted for it, though that could be once the
-  live one is begun.
-- By hand, `aside` with `BKO_HOLT_SNAPSHOT=free` may fail on a read-only snapshot.
+- While a late snapshot is written, half of the space that stays free for the system may be
+  used for a moment, and a little more by a fast archiver (live-first.md, 3.9).
+- An archiver that is stopped for lack of room is killed, and so doesn't end the `rclone` it
+  started for an rclone repository: that runs on until the restart.  The rescue images have
+  no `rclone`.
+- Where an earlier run made old snapshots, a live one may find no room.  Load doesn't
+  delete them; the message says which may go.
 
-**If the snapshots move to a stage after `boot`** (stage 1b), the steps can move
-as they are, but the live tree has changed by then: `boot` writes fstab,
+**The live tree has changed** by the time of the `snapshots` stage: `boot` writes fstab,
 crypttab, the initramfs, the boot loader's files and `/var/log/bko-holt`.  A
 changed UUID keeps a file's size, so `--clone-from` could take such a file for
-the backup's.  Then load must always read back what an archiver without the fix
+the backup's.  So load reads back each snapshot that an archiver without the fix
 below cloned.
 
 ### IDs that fstab goes by
@@ -689,7 +730,8 @@ rewrite that.  So, for both ("line" below):
 - One that failed, or found no room, keeps its ID: what has it stays in its place,
   empty.  The next run restores the files into that subvolume.  That is so also
   where nothing mounts it at the restore (`nofail`, not mounted at the dump).
-- If the disk is full before its turn, an empty subvolume takes the ID in its turn.
+- Where not all snapshots may fit, those with such an ID are made before the newest ones, so
+  that they and the live ones have the ID that they have in the source's order.
 - The plan gives such an ID to no other subvolume.  If a snapshot can't have its own
   (one with a higher ID was made before it), a note says so and what to write there:
   the line finds nothing to mount.  A mounted snapshot is filled in place then, and
@@ -714,7 +756,8 @@ The proper fix is in the archivers: compare a source's contents with the
 backup's before cloning.  A fixed one has the word `compared` in its `restore
 --help`.  `Snap::compares` (`load/snapshots.rs`) is the one place that says so.
 
-With any other archiver, load guards mounted snapshots and live ones itself: a second
+With any other archiver, load guards every snapshot of the `snapshots` stage, and the live
+ones, itself: a second
 `restore --exact` without `--clone-from` reads every file and rewrites a wrong
 one, and keeps the sharing of all others.  The cost is one more read of the
 snapshot from the target disk, until the fixed archiver is on the sticks: both
@@ -725,12 +768,11 @@ the read there.  That took more code than it was worth.)
 
 The plan is made before the archiver is asked, so it is the same for both.  Its
 line for the step says "then read back, unless the archiver compares them
-itself".  The step decides as it runs, by the help that the `restore` stage has
+itself".  The step decides as it runs, by the help that its stage has
 just saved (`RUN_DIR/restore.help`).
 
-*What it doesn't cover*: unmounted snapshots that aren't live, which used `--clone-from` before
-this.  Reading each of those back too could take hours on a machine with many.
-They wait for the fix in the archivers.
+With many snapshots that can take hours, until the fixed archiver is on the sticks.  The
+system can start by then.
 
 ### What the backup hasn't got
 
@@ -742,8 +784,8 @@ SNAP:PATH`, and goes on only if that names the path as missing:
 - The snapshot's own path is missing: it isn't made, and a warning says so.  One
   that is live, or has a mount, stays as an empty subvolume; what was found in its
   place with files stays as it is.  The files beside it
-  go (snapper's `info.xml`), also if the backup has those, and the warning names
-  them.  Exit status 0, as the backup's maker left it out.  Status lists it with
+  go (snapper's `info.xml`; renamed as above where it isn't live), also if the backup has
+  those, and the warning names them.  Exit status 0, as the backup's maker left it out.  Status lists it with
   the `state` `not-in-backup`, so that a comparison can leave those files out.
   If what was begun of it can't be removed, that is a failure (7; of a live one,
   the stage's).
@@ -844,12 +886,35 @@ read-only snapshots and one that the backup hasn't got, and a Snapper one with
 - With the simpler order (Cinqcent, 2026-12-26; the steps, not load's executor): two
   old snapshots and a writable copy of each, with one file of 150 MB in all four, took
   150 MB.  On a full disk the oldest was deleted, and the live one then had room for
-  its files.  A full btrfs may refuse to rename a subvolume, so nothing is moved
+  its files (load no longer does this since 2026-12-31).  A full btrfs may refuse to rename a subvolume, so nothing is moved
   before it is deleted.  One that a line goes by was emptied and kept its ID.  A
   failed one took no ID of the next one.  25 rounds in which 53 steps were killed at
   random, some while they made room: all right after the last try.
 - Not run on a real btrfs: a full quota, which is told by its words as a full
   disk is (unit test).
+
+The whole `snapshots` stage on real btrfs's, as root on loop devices (Copland, 2027-01-01;
+`load/exec/tests/loop_tests.rs`, and `load/state/tests/loop_tests.rs` for the steps alone):
+load's executor and the plan's own steps, with a stand-in for the archiver that copies from
+a directory.  Two btrfs's with three and two snapshots to make; on the first the top level
+and the live subvolume that holds one of them are read-only, and quotas are on.
+
+- Stopped in the second btrfs: the first was finished, both lists were there, and the next
+  run made only the rest.  One failed: the run ended with 7, `close` had run.  Then it was
+  made too, and no trace of load was left.  Contents, modes, owners, times, links, IDs,
+  read-only flags, quotas and the top levels' times were as they should be.
+- A power cut before every command that follows a write, in this stage and in `close` (31
+  copies of the disks): each time what status said finished the restore.  In 26 the lists
+  said that the system was complete: Go on made the snapshots alone, and kept a file that
+  was changed in that system in between.  In one all was done.  In 4 the cut came before the
+  lists said so: three restored again, and for one there is no Go on, as the lists differ.
+  That one was restored again by hand.
+- This found two faults, both put right.  After a cut between the deletion of two lists
+  the stage failed for good.  After a stop or a cut the next run left the top level with a
+  new time.
+- One was written without end (2027-01-01): the archiver was stopped, the snapshot was
+  deleted with all its room back, the later one of that btrfs was skipped, and the other
+  btrfs's were made.  The next run, where it fitted, made both (live-first.md, 3.9).
 
 ### What is still to be checked
 

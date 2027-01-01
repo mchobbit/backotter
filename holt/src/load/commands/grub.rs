@@ -86,24 +86,46 @@ fn push_once(out: &mut Vec<String>, dev: String) {
     }
 }
 
+/// Where grub-btrfs writes its menu instead (`keeps_snapshot_menu`): the restored system
+/// has this system's /run while its boot menu is made.
+const SNAPSHOT_MENU_ASIDE: &str = "/run/bko-holt/grub-btrfs";
+
 impl Builder<'_> {
     /// grub.cfg remade, with the LANG the source's was made with: it
     /// decides whether grub.cfg loads gettext and sets lang.  Debian and its
     /// derivatives have update-grub; Arch and Fedora run grub-mkconfig.
-    fn update_grub(&self, t: &str) -> Cmd {
+    fn update_grub(&self, t: &str) -> Vec<Cmd> {
         // autorewritten
         let lang = match self.layout.str_at(&["boot", "grub", "grub_cfg", "lang"]) {
             Some(l) if !l.is_empty() => format!("LANG={l}.UTF-8"),
             _ => "LANG=C".to_string(),
         };
+        let mut argv = ["chroot", t, "env", &lang].map(str::to_string).to_vec();
+        let aside = self.keeps_snapshot_menu();
+        argv.extend(aside.then(|| format!("GRUB_BTRFS_GBTRFS_DIRNAME={SNAPSHOT_MENU_ASIDE}")));
         if self.os_is_one_of(&DEBIAN_GRUB_IDS) {
-            return Cmd::new(&["chroot", t, "env", &lang, "update-grub"]);
+            argv.push("update-grub".into());
+        } else {
+            let cfg = format!("{}/grub.cfg", self.grub_dir());
+            argv.extend([self.grub_tool("mkconfig"), "-o", &cfg].map(str::to_string));
         }
-        let (mkconfig, cfg) = (
-            self.grub_tool("mkconfig"),
-            format!("{}/grub.cfg", self.grub_dir()),
-        );
-        Cmd::new(&["chroot", t, "env", &lang, mkconfig, "-o", &cfg])
+        let step = Cmd::new(&argv);
+        if !aside {
+            return vec![step];
+        }
+        // (grub-btrfs makes no directory itself, and grub.cfg isn't made then.)
+        let why = "grub-btrfs writes its menu of the snapshots that are there now elsewhere: the backup's own has those too that are made after this stage";
+        vec![
+            Cmd::new(&["mkdir", "-p", SNAPSHOT_MENU_ASIDE]),
+            step.why(why),
+        ]
+    }
+
+    /// Whether grub-btrfs, run with the boot menu, would replace the backup's menu of
+    /// snapshots by one without those that are still to be made.
+    fn keeps_snapshot_menu(&self) -> bool {
+        let has = |p: &str| self.layout.str_at(&["boot", "packages", p]).is_some();
+        (has("grub-btrfs") || has("grub-btrfs-timeshift")) && self.has_late_snapshots()
     }
 
     fn os_is_one_of(&self, ids: &[&str]) -> bool {
@@ -120,7 +142,7 @@ impl Builder<'_> {
             Cmd::new(&["sh", "-c", &off])
                 .why("os-prober off: it would list the rescue system's disks"),
         );
-        out.push(self.update_grub(t));
+        out.extend(self.update_grub(t));
         out.push(Cmd::new(&["sh", "-c", &on]));
     }
 

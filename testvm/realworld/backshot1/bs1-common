@@ -64,17 +64,23 @@ must() { run "$@" || die "this failed: $*"; }
 # (stick/layer/usr/local/bin/bko-stick-lib has the same.)
 LACKING=()      # what load says of each, once load_through saw exit status 7
 UNNAMED=no      # yes: load's status can't name them, so nor what the tree lacks
+LATER=0         # how many load makes after boot: they aren't there yet when the tree is compared
 
 # load_through STAGE DIR: load through STAGE, --commit; its exit status, but 0
 # where only snapshots are missing: LACKING.  Load's status is in
 # DIR/lacking.json: it names those that the backup hasn't got too, which are no
-# failure (exit status 0), but for which load may have left out files.
+# failure (exit status 0), but for which load may have left out files; and after
+# the restore stage those that load makes after boot (LATER).  Where there are any, the
+# stage snapshots has a run of its own before close (late_compare), and close then runs
+# alone: it would try those that failed once more, and nothing would compare them.
 load_through() {
-    local rc x
-    run "${LOAD[@]}" --through "$1" --commit
+    local rc x how=--through
+    [[ $1 != close || $LATER -eq 0 ]] || how=--only
+    run "${LOAD[@]}" "$how" "$1" --commit
     rc=$?
     [[ $rc -eq 7 || $rc -eq 0 && $1 == restore ]] || return "$rc"
     "${LOAD[@]}" --only status --json >"$2/lacking.json" 2>>"$LOG"
+    [[ $1 != restore ]] || LATER=$(($(lacking "$2/lacking.json" later | tr -cd '\0' | wc -c)))
     [[ $rc -eq 7 ]] || return 0
     LACKING=()
     while IFS= read -r -d '' x; do LACKING+=("$x"); done < <(lacking "$2/lacking.json" text)
@@ -82,15 +88,23 @@ load_through() {
     say "WARNING: the system is restored, but not all its btrfs snapshots are; it is made to start all the same"
 }
 
-# lacking FILE text|places: of the snapshots missing by load's status in FILE,
-# what load says of each that failed, or where the restored tree differs for
-# them (a path, all below it too), each with a NUL after it.
+# lacking FILE text|later|places: of the snapshots missing by load's status in
+# FILE, what load says of each that failed (once load has ended with 7, one that
+# it still says isn't made yet is missing too), the names of those that it makes
+# after boot, or where the restored tree differs for them (a path, all below it
+# too; and load's own list of them, which its close stage deletes), each with a
+# NUL after it.
 lacking() {
     [[ -s $1 ]] || return 0
     python3 -c 'import json, os, sys
-for x in json.load(open(sys.argv[1])).get("snapshots_missing") or []:
+status = json.load(open(sys.argv[1]))
+own = status.get("own_files") if sys.argv[2] == "places" else None
+for s in own or []:
+    sys.stdout.buffer.write(os.fsencode(s) + b"\0")
+for x in status.get("snapshots_missing") or []:
     text = [x["text"]] if x.get("state") != "not-in-backup" else []
-    for s in text if sys.argv[2] == "text" else [x.get("at"), x.get("kept_at")] + (x.get("gone") or []):
+    later = text if x.get("state") == "not-made-yet" else []
+    for s in {"text": text, "later": later}.get(sys.argv[2], [x.get("at"), x.get("kept_at")] + (x.get("gone") or [])):
         if s:
             sys.stdout.buffer.write(os.fsencode(s) + b"\0")' "$1" "$2"
 }

@@ -144,6 +144,36 @@ ht_status_read() {
     done
     return 1
 }
+# ht_status_closed FILE: whether FILE, `load --only status` after close, has format "not made
+# yet" only for what is in containers that close has closed: each device and each ZFS dataset
+# that format's row names must be one that assemble's row misses, or in a pool it misses.
+# Status can't look into a closed LUKS or GELI container, an array, a volume group or an
+# exported pool (next_stage in holt/src/load/status.rs), so there format's row says nothing of
+# what load made.  A file system outside them that is missing still counts.
+ht_status_closed() {
+    python3 -I -c '
+import re, sys
+t = open(sys.argv[1]).read()
+def row(name, what):
+    m = re.search(r"^%s .*\(%s: (.*)\)[ \t]*$" % (name, what), t, re.M)
+    return m.group(1).split(", ") if m else []
+missing = row("assemble", "missing")
+def closed(x):
+    node = re.sub(r" \([^()]*\)$", "", x)
+    return node in missing if node.startswith("/") else "pool " + node.split("/")[0] in missing
+made = row("format", "not made yet")
+sys.exit(not (made and all(map(closed, made))))' "$1"
+}
+# ht_load_stages FILE CMD...: the stages to run, on one line: CMD is load with
+# `--only plan`, its output kept in FILE.  Only a plan with btrfs snapshots to
+# make after boot has the stage snapshots, and an older bko-holt's never.
+# Exit 1 when the plan can't be read.
+ht_load_stages() {
+    local file=$1 late=; shift
+    ht_status_read "$file" "$@" || return 1
+    ! grep -q '^# ---- snapshots ----$' "$file" || late=" snapshots"
+    echo "partition assemble format mount restore boot$late close"
+}
 # ht_load_try OUT ERR CMD...: CMD, the drivers' sshk of a load stage, its
 # remote command begun with `echo $HT_STARTED;`, its stdout (that line
 # taken off) into OUT, its stderr into ERR; CMD's exit.  The slow sshd
@@ -610,7 +640,7 @@ ht_limit_kib() {  # RESERVED: the use past which a run in RAM is stopped, RESERV
 # 912 s (a garuda load restore, chopin), 734 s in a backup (dragonfly6,
 # cinqcent), 467 s in verify and 223 s in source; FAILs that were slow,
 # not hung, reached 624 s (truenas25's source).  So 30 min for every stage
-# and 45 min for a load restore or oneshot (a big tree's writes), 2 to 3
+# and 45 min for a load restore, snapshots or oneshot (a big tree's writes), 2 to 3
 # times the longest seen.  HT_STALL_MIN=N takes N minutes for every stage
 # (0: no watchdog); HT_STALL_SEC (tests) the same in seconds.  But a stage
 # "wait ..." is never stopped, whatever they say: ht1-bsd.sh's wait for the
@@ -622,7 +652,7 @@ ht_stall_sec() {  # STAGE: the seconds of no progress that stop the run in it (0
     case $1 in "wait "*) echo 0; return ;; esac
     if [[ -n ${HT_STALL_SEC:-} ]]; then echo "$((10#$HT_STALL_SEC))"; return; fi
     if [[ -n ${HT_STALL_MIN:-} ]]; then m=$HT_STALL_MIN
-    else case $1 in "load restore"|"load oneshot") m=45 ;; *) m=30 ;; esac; fi
+    else case $1 in "load restore"|"load snapshots"|"load oneshot") m=45 ;; *) m=30 ;; esac; fi
     echo $((10#$m * 60))
 }
 ht_dur() { if (($1 % 60)); then echo "$1 s"; else echo "$(($1 / 60)) min"; fi; }   # SECONDS: "N min", else "N s"

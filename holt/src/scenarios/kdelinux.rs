@@ -434,7 +434,7 @@ fn kdelinux_load_plan() {
         "{format}"
     );
     assert!(!format.contains("0/262"), "{format}");
-    let restore = text(Stage::Restore);
+    let restore = text(Stage::Restore) + &text(Stage::Snapshots);
     // (By the ID that the snapshot gets.)
     let top = format!("{RUN_DIR}/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
     let its = format!(
@@ -735,7 +735,7 @@ fn kdelinux_luks_plan() {
     // (the btrfs's device and the top level's named alike): made after
     // the restore, sharing their extents, not full copies by format.
     let format = text(Stage::Format);
-    let restore = text(Stage::Restore);
+    let restore = text(Stage::Restore) + &text(Stage::Snapshots);
     let top = format!("{RUN_DIR}/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
     for p in [
         "@system/.etc.1763990000",
@@ -758,7 +758,7 @@ fn kdelinux_luks_plan() {
     assert!(b2.problems.is_empty(), "{:?}", b2.problems);
     let text2 = |st: Stage| b2.stage(st).iter().map(Cmd::shell).collect::<String>();
     assert_eq!(text2(Stage::Format), format);
-    assert_eq!(text2(Stage::Restore), restore);
+    assert_eq!(text2(Stage::Restore) + &text2(Stage::Snapshots), restore);
     assert_eq!(text2(Stage::Mount), mount);
 }
 
@@ -783,7 +783,12 @@ fn kdelinux_fstab_line_ignored() {
     let text = |b: &crate::load::commands::Built, st: Stage| {
         b.stage(st).iter().map(Cmd::shell).collect::<String>()
     };
-    for st in [Stage::Format, Stage::Mount, Stage::Restore] {
+    for st in [
+        Stage::Format,
+        Stage::Mount,
+        Stage::Restore,
+        Stage::Snapshots,
+    ] {
         assert_eq!(text(&b, st), text(&b0, st), "{st:?}");
     }
     assert!(!text(&b, Stage::Mount).contains("/mnt/top"));

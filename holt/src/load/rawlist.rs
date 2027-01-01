@@ -791,10 +791,10 @@ mod tests {
         };
         assert!(before_restore(&opts()));
         for stage in Stage::ALL {
-            let after = [Stage::Status, Stage::Open, Stage::Boot, Stage::Close];
+            let after = [Stage::Status, Stage::Open].contains(&stage) || stage > Stage::Restore;
             assert_eq!(
                 before_restore(&only(stage)),
-                !after.contains(&stage),
+                !after,
                 "{stage:?}"
             );
             // (--through a writing stage begins with partition.)

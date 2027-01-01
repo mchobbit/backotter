@@ -342,7 +342,7 @@ GONE = [
     ".autorelabel",
     # load's boot stage: grub-install empties its directories of the modules
     # and messages the target's GRUB doesn't have, and update-grub's btrfs
-    # snippet is only there while there are snapshots to boot.
+    # snippet is only there while there are snapshots to boot (snapshot_menu_lost).
     "boot/grub/*/*.mod", "boot/grub2/*/*.mod", "boot/grub/locale/*.mo", "boot/grub2/locale/*.mo", "boot/grub/grub-btrfs.cfg",
     # An entry whose name has systemd-boot's boot counter (ID+LEFT-DONE.conf):
     # each boot renames it, the last to ID.conf.
@@ -3678,6 +3678,15 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, p
     return any(fnmatch.fnmatch(p, pat) for p in (lrel, rel) for pat in own)
 
 
+def snapshot_menu_lost(old, new):
+    """grub-btrfs's menu, where NEW lacks it and has a snapper snapshot of OLD's
+    (Garuda, openMamba): load keeps the backup's menu for those it makes
+    after its boot stage."""
+    menu = "boot/grub/grub-btrfs.cfg"
+    slot = re.compile(r"(?:.*/)?\.snapshots/[0-9]+/snapshot")
+    return [menu] if menu in old and menu not in new and any(p in new and slot.fullmatch(p) for p in old) else []
+
+
 SNAPSHOT = re.compile(r"(.*?)\.snapshots/([0-9]+)(?:/|$)")
 # snapper's comparison of a snapshot pair, filelist-PRE.txt (or .txt.gz) in
 # the later snapshot's directory beside its info.xml: written whenever
@@ -4462,6 +4471,8 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         # (Where the metadata is all that moved, nothing else is left to judge.)
         rest = [p for p in paths if p not in wrong and not (p in meta and (label == "xattrs" or unchanged(p, old[p][:3] + new[p][3:])))]
         unexpected = sorted(wrong) + [p for p in rest if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
+        # (A reformat leaves the snapshots out, and so their menu.)
+        unexpected += snapshot_menu_lost(old, new) if label == "missing" and not reformatted else []
         unexpected += [p for p in rest if not kept(p, held) and (not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label], label == "missing")
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not (okylin and openkylin_ok(label, p, old, new, okylin, store))

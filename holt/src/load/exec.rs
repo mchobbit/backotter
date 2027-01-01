@@ -20,14 +20,16 @@
 use super::anew;
 use super::asmade;
 use super::codes::{FailureCode, Problem, ProblemCode, Problems};
-use super::commands::Cmd;
+use super::commands::{Built, Cmd};
 use super::jsonout::{self, FailFacts};
 use super::kept;
 use super::keptwipe;
 use super::late::{self, Kind, Lacks, Missing, Run, Turn};
 use super::layout::Layout;
+use super::reposecrets::{Given, RepoSecrets};
 use super::snapid;
 use super::snapshots::{self, Left};
+use super::snapstage;
 use super::status::{self, State};
 use super::treestate;
 use super::{
@@ -36,7 +38,6 @@ use super::{
 };
 use crate::json::{Obj, Value};
 use crate::sys::{Aside, Sys};
-use std::collections::BTreeSet;
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -72,16 +73,66 @@ fn key_step_env(c: &Cmd, cmd: &mut Command) {
     }
 }
 
+/// How the names begin of the variables that tell the archivers where the
+/// repository is and give them its secrets.  Known by its beginning, since
+/// several have no end of names (`RUSTIC_REPO_OPT_*`, `RCLONE_CONFIG_*`).
+const REPO_VARS: [&str; 20] = [
+    // The archivers' own (rustic src/commands.rs and src/config; restic
+    // internal/global).
+    "RUSTIC_",
+    "RESTIC_",
+    "OPENDAL_",
+    "OPENDALHOT_",
+    "OPENDALCOLD_",
+    // rclone, which both start.
+    "RCLONE_",
+    // The storage services', which restic (internal/backend) or rustic's
+    // OpenDAL (its reqsign crates) reads: S3, Backblaze, Azure, Google,
+    // Swift (the last two), Alibaba, Huawei, Tencent.
+    "AWS_",
+    "MINIO_",
+    "B2_",
+    "AZURE_",
+    "AZBLOB_",
+    "GOOGLE_",
+    "ST_",
+    "OS_",
+    "ALIBABA_CLOUD_",
+    "OSS_",
+    "HUAWEI_CLOUD_",
+    "TENCENTCLOUD_",
+    "TKE_",
+    "QCLOUD_",
+];
+
+/// CMD, which runs the step C, without the repository's variables that
+/// bko-holt itself was given (`REPO_VARS`), unless C runs the archiver: the
+/// boot stage's programs are the restored system's own, and none needs them.
+/// Before C's own variables are set, which it keeps.
+fn no_repo_vars(c: &Cmd, cmd: &mut Command) {
+    if c.archiver {
+        return;
+    }
+    for (name, _) in std::env::vars_os() {
+        let bytes = name.as_encoded_bytes();
+        if REPO_VARS.iter().any(|v| bytes.starts_with(v.as_bytes())) {
+            cmd.env_remove(&name);
+        }
+    }
+}
+
 /// Runs one step for real.  A command's output goes to the log (and, for
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
 /// for the terminal.  A read-back runs here, with SYS's probe.
-/// Meanwhile DISKS, the run's targets, are watched (`Watched`).
+/// Meanwhile DISKS, the run's targets, are watched (`Watched`).  KEPT: the
+/// repository's secrets, once their files are wiped.
 fn run_cmd_on(
     c: &Cmd,
     log: &mut Option<std::fs::File>,
     sys: &Sys,
     disks: &[String],
+    kept: Option<&RepoSecrets>,
 ) -> Result<Vec<String>, String> {
     log_line(log, &c.shell());
     if c.is_note() {
@@ -95,8 +146,8 @@ fn run_cmd_on(
     }
     // --repo-file's address, read now (crate::repofile), for the archiver's
     // environment alone; its password in none of what it writes, as the log
-    // and a failure quote it.
-    let address = crate::repofile::for_env(&c.env)?;
+    // and a failure quote it.  After boot's wipe, all the secrets, from KEPT.
+    let given = Given::to(c, kept)?;
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let no_thread = |e| no_thread(&c.argv[0], &e);
     let (feeder, out_r, err_r) = (
@@ -112,16 +163,15 @@ fn run_cmd_on(
     // (crate::sftp::Masters).
     let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(&c.argv[0]);
+    no_repo_vars(c, &mut cmd);
     masters.set(&mut cmd);
-    cmd.args(&c.argv[1..])
+    cmd.args(given.args(c))
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     key_step_env(c, &mut cmd);
-    if let Some(a) = &address {
-        a.set(&mut cmd);
-    }
+    given.set(&mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
@@ -194,10 +244,8 @@ fn run_cmd_on(
         stdout,
         stderr,
     };
-    if let Some(a) = &address {
-        out.stdout = a.scrub(&out.stdout);
-        out.stderr = a.scrub(&out.stderr);
-    }
+    out.stdout = given.scrub(out.stdout);
+    out.stderr = given.scrub(out.stderr);
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
     log_line(log, &String::from_utf8_lossy(&out.stderr));
@@ -223,7 +271,7 @@ fn run_cmd_on(
 /// `run_cmd_on`, with no target disk to watch.
 #[cfg(test)]
 fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<String>, String> {
-    run_cmd_on(c, log, sys, &[])
+    run_cmd_on(c, log, sys, &[], None)
 }
 
 /// The read-back C, and its warning, where a failure of C is only that.
@@ -474,7 +522,7 @@ fn run_text(
     at: &At,
 ) -> Result<Vec<String>, StepFail> {
     crate::sys::catch_interrupt(at.stage.makes());
-    run_cmd_on(c, log, sys, &ev.targets).map_err(StepFail::of_text)
+    run_cmd_on(c, log, sys, &ev.targets, ev.secrets.as_ref()).map_err(StepFail::of_text)
 }
 
 /// A command's standard error ERR as its failure, its warnings and their
@@ -663,6 +711,9 @@ pub struct Events<'a> {
     clock_boot: Option<std::time::SystemTime>,
     /// The run's target disks, by their kernel names (`Watched`).
     targets: Vec<String>,
+    /// The repository's secrets, from boot's wipe of their files to the last
+    /// step after it that runs the archiver (load/reposecrets.rs).
+    secrets: Option<RepoSecrets>,
     stopping: bool,
     /// How many snapshots the restored system lacks, for `end`.
     lacking: usize,
@@ -682,6 +733,7 @@ impl<'a> Events<'a> {
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
             targets: Vec::new(),
+            secrets: None,
             stopping: false,
             lacking: 0,
             lock: None,
@@ -698,6 +750,7 @@ impl<'a> Events<'a> {
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
             targets: Vec::new(),
+            secrets: None,
             stopping: false,
             lacking: 0,
             lock: None,
@@ -971,8 +1024,8 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
-    // --repo-file's address, as in `run_cmd`.
-    let address = crate::repofile::for_env(&c.env).map_err(StepFail::of_text)?;
+    // The repository's secrets, as in `run_cmd_on`.
+    let given = Given::to(c, ev.secrets.as_ref()).map_err(StepFail::of_text)?;
     let no_thread = |e| StepFail::of_text(no_thread(prog, &e));
     let (tx, rx) = std::sync::mpsc::channel::<Piece>();
     let feeder = feed(c).map_err(no_thread)?;
@@ -982,16 +1035,15 @@ fn run_cmd_json_out(
     // (crate::sftp::Masters): dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(&c.env);
     let mut cmd = Command::new(prog);
+    no_repo_vars(c, &mut cmd);
     masters.set(&mut cmd);
-    cmd.args(&c.argv[1..])
+    cmd.args(given.args(c))
         .env("LC_ALL", "C")
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     key_step_env(c, &mut cmd);
-    if let Some(a) = &address {
-        a.set(&mut cmd);
-    }
+    given.set(&mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
@@ -1068,10 +1120,8 @@ fn run_cmd_json_out(
             Ok((is_err, p)) => {
                 silence.broken();
                 open -= usize::from(p.is_none());
-                line_of(&mut rest[usize::from(is_err)], p).map(|l| match &address {
-                    Some(a) if is_err => (is_err, a.scrub(&l)),
-                    _ => (is_err, l),
-                })
+                line_of(&mut rest[usize::from(is_err)], p)
+                    .map(|l| (is_err, if is_err { given.scrub(l) } else { l }))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1170,10 +1220,7 @@ fn run_cmd_json_out(
     }
     let [out_rest, err_rest] = rest;
     stdout.push((out_rest, false));
-    stderr.extend(match &address {
-        Some(a) => a.scrub(&err_rest),
-        None => err_rest,
-    });
+    stderr.extend(given.scrub(err_rest));
     let waited = child.wait();
     hook::note(|h| h.child = None);
     let status = waited.map_err(|e| StepFail::of_text(format!("{prog}: {e}")))?;
@@ -1190,10 +1237,7 @@ fn run_cmd_json_out(
         }
     }
     // As logged only: the figures are read from it as it came.
-    match &address {
-        Some(a) => log_line(log, &String::from_utf8_lossy(&a.scrub(&kept))),
-        None => log_line(log, &String::from_utf8_lossy(&kept)),
-    }
+    log_line(log, &String::from_utf8_lossy(&given.scrub(kept.clone())));
     let kept = String::from_utf8_lossy(&kept).into_owned();
     log_line(log, &String::from_utf8_lossy(&stderr));
     let err = err_redacted(&stderr);
@@ -1732,6 +1776,41 @@ fn wipe_secret_files(sys: &Sys, files: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the archiver runs in stage S from its step FROM on, or in one of
+/// the run's STAGES after S.
+fn archiver_ahead(built: &Built, stages: &[Stage], s: Stage, from: usize) -> bool {
+    let later = stages.iter().skip_while(|t| **t != s).skip(1);
+    let mut later = later.flat_map(|t| built.stage(*t));
+    built.stage(s)[from..].iter().any(|c| c.archiver) || later.any(|c| c.archiver)
+}
+
+/// Whether C is bko-holt's step VERB for the lists on the btrfs's (load/snapshots.rs).
+fn is_list(c: &Cmd, verb: &str) -> bool {
+    c.argv.windows(2).any(|w| w[0] == snapshots::VERB && w[1] == verb)
+}
+
+/// The `--wipe-secret` files go, as in boot's key step (`Cmd::keys_wipe`), once the
+/// snapshots stage needs them no more, at its step N, where this run had no boot stage
+/// before it; and `keys_done` says so.  (A stage that is skipped or refused leaves them.)
+/// The line for standard error, if one stays.
+fn wipe_after_boot(
+    opts: &Options,
+    sys: &Sys,
+    ev: &mut Events<'_>,
+    log: &mut Option<std::fs::File>,
+    n: usize,
+) -> String {
+    for f in &opts.wipe_secrets {
+        log_line(log, &format!("wipe {f} (--wipe-secret)"));
+    }
+    let wiped = wipe_secret_files(sys, &opts.wipe_secrets);
+    let stage = Stage::Snapshots.name();
+    ev.emit(jsonout::event("keys_done").set("stage", stage).set("n", n).build());
+    let Err(why) = wiped else { return String::new() };
+    log_line(log, &format!("WARNING: {why}"));
+    format!("bko-holt load: {stage}: WARNING: {why}\n")
+}
+
 /// What `run_core` returns where it fails with TEXT: after ERR, which has the
 /// warnings of the commands before, as the terminal gets them only from here.
 fn fail_with(out: String, err: String, text: &str) -> (u8, String, String) {
@@ -1770,6 +1849,10 @@ fn run_core(
     // target, started from two terminals, wiped and wrote into each other.
     let lock = (opts.commit && commit_ok).then(|| Lock::take(sys));
     let p = plan::check(layout, opts, sys);
+    // (--only has asked for it: there it says that there is nothing to do.)
+    let has = |s: &Stage| opts.only.is_some() || !snapstage::is_absent(*s, &p.built);
+    let stages: Vec<Stage> = stages.iter().copied().filter(has).collect();
+    let stages = &stages[..];
     let counts: Vec<(&str, usize)> = stages
         .iter()
         .map(|s| (s.name(), p.built.stage(*s).len()))
@@ -1952,9 +2035,15 @@ fn run_core(
     tree_opts.json = false;
     // The stages --through skipped, with what status read.
     let mut skipped: Vec<(Stage, State)> = Vec::new();
-    // The snapshots this run's restore stage left out, once it has run: what
-    // the run says at its end, even if no mark of them can be written.
+    // The snapshots that this session's stages left out, once one of this run's has
+    // run: what the run says at its end, even if no mark of them can be written.
     let mut left_out: Option<Option<Missing>> = None;
+    // The last stage in which one failed.
+    let mut lacks_at: Option<Stage> = None;
+    // The lists on the btrfs's said, as close began, that the system is complete.
+    let mut is_told = false;
+    // The keys' files are wiped, and `keys_done` has said so.
+    let mut keys_gone = false;
     // Whether a tree of these targets was mounted as the run began.
     let mut mounts = p.system.mounts.iter();
     let mounted = mounts.any(|m| p.built.mount_points.contains(&m.target));
@@ -1984,8 +2073,17 @@ fn run_core(
                 return fail_with(out, err, &format!("{}: {e}", s.name()));
             }
         }
-        // --through skips what's done already; --only does what it's told.
-        if opts.through.is_some() {
+        if snapstage::is_absent(s, &p.built) {
+            let why = "every btrfs snapshot is restored with the system, or there is none";
+            out += &format!("# ---- {}: nothing to do: {why}\n", s.name());
+            let skip = jsonout::event("skip").set("stage", s.name());
+            ev.emit(skip.set("state", "nothing").set("why", why).build());
+            continue;
+        }
+        // --through skips what's done already; --only does what it's told.  (Once all
+        // snapshots are made, and the lists of them gone, nothing could tell which is
+        // whole.)
+        if opts.through.is_some() || s == Stage::Snapshots {
             let (st, why) = state_of(layout, opts, sys, s);
             if st == State::Nothing || (st == State::Done && !wiped) {
                 skipped.push((s, st));
@@ -2089,9 +2187,34 @@ fn run_core(
             );
             return fail_with(out, err, &format!("boot: {text}"));
         }
+        // `--through` restores nothing over a system that may be in use, nor makes it
+        // bootable again: that takes --only.  And before the snapshots comes what the
+        // system needs to start.
+        let goes_over = matches!(s, Stage::Mount | Stage::Restore | Stage::Boot)
+            && opts.through.is_some_and(|t| t >= Stage::Restore);
+        if opts.commit && !p.built.late.is_empty() && (goes_over || s == Stage::Snapshots) {
+            let r = status::read(layout, opts, sys);
+            let is_booted = { r.rows.iter() }
+                .any(|r| r.0 == Stage::Boot && matches!(r.1, State::Done | State::Nothing));
+            let needs_boot = s == Stage::Snapshots && !is_booted;
+            let doubt = status::in_doubt(&r, sys).filter(|_| goes_over || needs_boot);
+            let first = "the live system comes first, and its boot stage hasn't ended well: run that first";
+            let text = doubt.map(|why| format!("{why}{IN_DOUBT}"));
+            let text = text.or_else(|| needs_boot.then(|| first.into()));
+            if let Some(text) = text {
+                log_line(&mut log, &format!("FAILED: {text}"));
+                let (code, none) = (FailureCode::CommitRefused, FailFacts::default());
+                let f = jsonout::failed_event(Some(s.name()), None, code, None, &none, &text, log_at);
+                ev.fail(f, t0);
+                return fail_with(out, err, &format!("{}: {text}", s.name()));
+            }
+        }
         wiped |= s == Stage::Partition && !opts.erase.is_empty();
         let cmds = p.built.stage(s);
         out += &format!("# ---- {} ----\n", s.name());
+        if opts.commit && s == Stage::Snapshots {
+            out += "# The system is complete and can start.  Now its other snapshots.\n";
+        }
         ev.emit(
             jsonout::event("stage")
                 .set("stage", s.name())
@@ -2119,9 +2242,16 @@ fn run_core(
                     out += &format!("# WARNING: {text}\n");
                 }
             }
+            // (The stage's own figures leave these out too.)
+            let later = match s {
+                Stage::Restore if stages.contains(&Stage::Snapshots) => p.built.stage(Stage::Snapshots),
+                _ => &[],
+            };
+            let later = later.iter().filter(|c| c.archiver && !asks_restore_help(c)).count();
             match dry_stage(
                 s,
                 cmds,
+                later,
                 opts,
                 sys,
                 ev,
@@ -2165,7 +2295,16 @@ fn run_core(
                 };
                 again.extend(x);
                 way = run;
+                if again.is_empty() && !b.late.is_empty() {
+                    again.extend(snapstage::hibernated(layout, opts, sys));
+                    way = "this again then".into();
+                }
                 "mounted"
+            }
+            Stage::Snapshots => {
+                again.extend(snapstage::hibernated(layout, opts, sys));
+                way = "this again then".into();
+                "made"
             }
             Stage::Restore => {
                 if again.is_empty() {
@@ -2189,6 +2328,22 @@ fn run_core(
                             .with("target", opts.target.as_str()),
                         );
                         way = "--only mount first".into();
+                    }
+                }
+                // DECISION(restore-over-own-folders): where something is still mounted over
+                // the tree's /dev, /proc, /sys or /run, as by a boot stage that failed, the
+                // copy is refused until close and mount have run. Alternative: unmount it
+                // without asking. User, 2027-01-01.
+                // (Where close would shut a container that can't be opened again, the
+                // text says to unmount those places instead. The user was told of that
+                // and approved it, 2027-01-01.)
+                if again.is_empty() {
+                    let over = over_the_tree(&opts.target, &b.mount_points, sys);
+                    if !over.is_empty() {
+                        let lost = !status::lost_key_problems(layout, opts, b, sys).is_empty();
+                        let (x, run) = over_problem(&opts.target, &over, b, lost);
+                        again.push(x);
+                        way = run;
                     }
                 }
                 "copied"
@@ -2263,7 +2418,7 @@ fn run_core(
         let part_way = |log: &mut Option<std::fs::File>, begun: bool| {
             if s == Stage::Format {
                 // (One that stays is logged, and the next mkfs says so.)
-                let _ = unmount_leftovers(s, layout, sys, log);
+                let _ = unmount_leftovers(s, layout, opts, sys, log);
             }
             // It left nothing half done where its first command failed and
             // changed nothing, nor opened anything (else, or after an earlier
@@ -2318,12 +2473,13 @@ fn run_core(
         }
         log_line(&mut log, &format!("==== stage {}", s.name()));
         // A run killed in one of these, or in format, left its btrfs top
-        // level (format: or its keystore) mounted.  Before any mark changes:
-        // where it stays, this stage hasn't begun.  Close takes it off before
+        // level (format: or its keystore) mounted; a boot stage that failed or
+        // was killed, true over the restored os-prober.  Before any mark changes:
+        // where one stays, this stage hasn't begun.  Close takes it off before
         // its own commands, as what is under it can't be closed before that,
         // and Start again's partition stage can't wipe it (audit r2rerun-3).
-        if matches!(s, Stage::Restore | Stage::Boot | Stage::Close) {
-            if let Err(e) = unmount_leftovers(s, layout, sys, &mut log) {
+        if matches!(s, Stage::Restore | Stage::Boot | Stage::Snapshots | Stage::Close) {
+            if let Err(e) = unmount_leftovers(s, layout, opts, sys, &mut log) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
                     jsonout::failed_event(
@@ -2346,6 +2502,7 @@ fn run_core(
         // status's Go on doesn't skip it (audit review P-1).
         if matches!(s, Stage::Assemble | Stage::Format) {
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
+            let _ = forget_mark(sys, &status::snapshots_done_marker());
         }
         // Haiku (RT14): what's on the targets from here is format's, not
         // as the partition stage left them (`status::format_began_marker`,
@@ -2427,7 +2584,7 @@ fn run_core(
         let again = unfinishing
             && sys.read(&status::unfinished_marker(s)).as_deref() == Some(umark.as_str());
         if s == Stage::Format && again {
-            let _ = unmount_leftovers(s, layout, sys, &mut log);
+            let _ = unmount_leftovers(s, layout, opts, sys, &mut log);
         }
         if unfinishing {
             // What it makes anew isn't as the last one left it.
@@ -2516,11 +2673,14 @@ fn run_core(
         // entry 1).
         if s == Stage::Boot {
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+            // (The snapshots' mark says that the system can start, too.)
+            let forgotten = forget_mark(sys, &status::snapshots_done_marker());
             // What another restore's stages kept isn't this tree's.
             let mut say = |text: String, warns: bool| {
                 said_of_kept(s, text, warns, &mut log, &mut out, &mut err, &mut discarded);
             };
-            let taken = kept::take(&this, false, sys, &mut say)
+            let taken = forgotten
+                .and_then(|()| kept::take(&this, false, sys, &mut say))
                 .and_then(|()| write_mark(sys, &status::boot_started_marker(), &mark));
             if let Err(e) = taken {
                 log_line(&mut log, &format!("FAILED: {e}"));
@@ -2543,6 +2703,9 @@ fn run_core(
         // writeback error: the file systems are synced and checked first
         // (settle.rs), the devices after its commands too.
         if s == Stage::Close {
+            // (Once their container is closed, the lists can't be read.)
+            is_told = !p.built.late.is_empty()
+                && status::read(layout, opts, sys).snapshots.is_some_and(|s| s.is_booted);
             if let Err(e) = settle_stage(sys, opts, &disks, true, &mut log) {
                 log_line(&mut log, &format!("FAILED: {e}"));
                 ev.fail(
@@ -2611,23 +2774,44 @@ fn run_core(
         // own files ready.
         let ready = |c: &Cmd| c.write.is_some() || c.argv.first().is_some_and(|p| p == "mkdir");
         let mut late = Run::default();
-        if s == Stage::Restore {
-            let _ = std::fs::remove_file(sys.p(&format!("{RUN_DIR}/{}", snapshots::MADE)));
-        }
         let any_before = |n: usize| cmds[..n].iter().any(|c| !c.is_note() && !ready(c));
         let copies = |c: &Cmd| c.archiver && !asks_restore_help(c);
         // The live system's: a snapshot's may be skipped, and what the boot stage puts
         // back is in none.
         let is_systems = |c: &Cmd| copies(c) && c.late.is_none();
         let last_copy = cmds.iter().rposition(is_systems).filter(|_| s == Stage::Restore);
+        // (By its text: another restore's mark says nothing of these targets' lists.)
+        let all_made = sys.read(&status::snapshots_done_marker()).is_some_and(|t| t == mark);
+        let stop_came = |ev: &mut Events<'_>| ev.stop_asked() || crate::sys::term_taken().is_some();
+        let wipes_after = |gone: bool| s == Stage::Snapshots && !gone;
+        // The last command that ended.
+        let mut ended = None;
         for (i, c) in cmds.iter().enumerate() {
-            // A stop is taken between commands.
-            if ev.stop_asked() {
+            if ev.secrets.is_some() && !archiver_ahead(&p.built, stages, s, i) {
+                ev.secrets = None;
+            }
+            let is_stop = stop_came(ev);
+            let wipes =
+                wipes_after(keys_gone) && (is_stop || !archiver_ahead(&p.built, stages, s, i));
+            if let Some(n) = ended.filter(|_| wipes) {
+                err += &wipe_after_boot(opts, sys, ev, &mut log, n);
+                keys_gone = true;
+            }
+            // A stop is taken between commands.  (Text mode's signal: one that came while
+            // a snapshot that failed was put aside.)
+            if is_stop {
                 if !copied {
                     nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
                 }
                 part_way(&mut log, again || any_before(i));
+                if let Some(sig) = crate::sys::term_taken() {
+                    crate::sys::die_of(sig);
+                }
                 return stopped(ev, &mut log, out, err);
+            }
+            if is_list(c, "list-end") && !all_made {
+                log_line(&mut log, "skipped (not all snapshots are made): the end of their list");
+                continue;
             }
             if keys_were_done && c.key_step {
                 log_line(
@@ -2645,8 +2829,7 @@ fn run_core(
                 n: i + 1,
                 part: part_of(c),
             };
-            let with_state;
-            let c = if let Some(l) = &c.late {
+            if let Some(l) = &c.late {
                 let turn = late.turn(l);
                 if turn != Turn::Run {
                     let line = c.shell().trim_end().replace('\n', " / ");
@@ -2664,8 +2847,15 @@ fn run_core(
                         continue;
                     }
                 }
-                with_state = late::in_state(c, late.state(l, &cmds[i..]));
-                &with_state
+            }
+            // The plan may only have `latest` for the backup.
+            let with_backup;
+            let is_named = ["list-begin", "list-booted"].iter().any(|verb| is_list(c, verb));
+            let c = if let Some(id) = is_named.then(|| snapid::named(opts, sys).ok()).flatten() {
+                let mut named = c.clone();
+                named.env.push((super::state::BACKUP.into(), id));
+                with_backup = named;
+                &with_backup
             } else {
                 c
             };
@@ -2696,36 +2886,65 @@ fn run_core(
             let cmd_t0 = Instant::now();
             // Once a btrfs's snapshots are made: what those that failed left.
             let mut unsettled = None;
-            let is_making = c.late.as_ref().is_some_and(|l| l.kind == Kind::Makes);
+            let makes_on = |fs: &str| {
+                let later = cmds[i..].iter().filter_map(|c| c.late.as_ref());
+                later.into_iter().any(|l| l.kind == Kind::Makes && l.fs == fs)
+            };
+            let is_making = c.late.as_ref().is_some_and(|l| makes_on(&l.fs));
             if !is_making {
                 for (n, undo) in late.owed() {
                     let left = sys.p(&format!("{RUN_DIR}/{}", snapshots::LEFT));
                     let _ = std::fs::remove_file(&left);
                     let undone = step(&undo, &mut log, sys, ev, &at);
+                    if stop_came(ev) {
+                        unsettled = Some(StepFail {
+                            stopped: true,
+                            ..StepFail::of_text("stopped".into())
+                        });
+                        break;
+                    }
                     let left = std::fs::read_to_string(&left).ok();
                     let left = left.and_then(|t| Left::read(&t));
                     let lacks = late.undone(n, left, undone.err().map(|e| e.text).as_deref());
                     log_line(&mut log, &format!("note: {}", late.failed[n].text()));
-                    unsettled = unsettled.or(lacks);
+                    unsettled = unsettled.or(lacks.map(StepFail::of_text));
                 }
             }
             let is_settled = unsettled.is_none();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
             // to find): each file zeroed, then the directory removed.
-            let mut ran = if let Some(text) = unsettled {
-                Err(StepFail::of_text(text))
+            let ran = if let Some(why) = unsettled {
+                Err(why)
             } else if c.wipes_keys {
                 log_line(&mut log, &c.shell().trim_end().replace('\n', " / "));
                 for f in &opts.wipe_secrets {
                     log_line(&mut log, &format!("wipe {f} (--wipe-secret)"));
                 }
+                // (The last moment that the archiver's own are there.)
+                let mut warnings = Vec::new();
+                let is_made = || {
+                    let row = state_of(layout, opts, sys, Stage::Snapshots);
+                    row.0 == State::Done
+                };
+                if archiver_ahead(&p.built, stages, s, i) && !is_made() {
+                    match RepoSecrets::read(opts, sys) {
+                        Ok(kept) => ev.secrets = Some(kept),
+                        Err(why) => warnings.push(format!(
+                            "warning: {why}; without it the archiver can't open the repository after this stage"
+                        )),
+                    }
+                }
+                for w in &warnings {
+                    log_line(&mut log, w);
+                }
                 wipe_run_keys(sys)
                     .and_then(|()| wipe_secret_files(sys, &opts.wipe_secrets))
-                    .map(|()| Vec::new())
+                    .map(|()| warnings)
                     .map_err(StepFail::of_text)
             } else {
                 step(c, &mut log, sys, ev, &at)
             };
+            ended = Some(at.n);
             if copy {
                 copied = ran.is_ok() || held.is_none_or(|h| !treestate::still(&tree, h));
             }
@@ -2738,30 +2957,7 @@ fn run_core(
                     .set("secs", jsonout::secs(cmd_t0.elapsed()))
                     .build()
             };
-            let is_stopped = |f: &StepFail, ev: &mut Events<'_>| {
-                f.stopped || ev.stop_asked() || crate::sys::term_taken().is_some()
-            };
-            // No room for a snapshot that the live system needs: the oldest of the
-            // others goes, and it is tried again, until none is left that may go.
-            while let (Err(f), Some(l)) = (&ran, &c.late) {
-                if !l.is_full(&f.text, f.exit())
-                    || is_stopped(f, ev)
-                    || !late.is_needed(l, &cmds[i..])
-                {
-                    break;
-                }
-                let Some(old) = late.oldest(&l.fs, &cmds[i..]) else {
-                    break;
-                };
-                log_line(&mut log, &format!("FAILED: {}", f.text));
-                let free = old.undo.as_deref().map(|u| late::in_state(u, Some(late::FREE)));
-                let freed = free.map_or(Ok(Vec::new()), |c| step(&c, &mut log, sys, ev, &at));
-                let status = freed.err().map(|f| f.exit().unwrap_or(1));
-                if late.gone(&old, status, l) {
-                    err += &snapshot_failed(&late, &mut log, ev, &at);
-                    ran = step(c, &mut log, sys, ev, &at);
-                }
-            }
+            let is_stopped = |f: &StepFail, ev: &mut Events<'_>| f.stopped || stop_came(ev);
             // A snapshot's, with the live system there: the rest goes on.
             let mut goes_on = false;
             if let (Err(f), Some(l)) = (&ran, &c.late) {
@@ -2774,14 +2970,9 @@ fn run_core(
                     // (The next ones need its room.)
                     if let Some(u) = l.undo.as_deref().filter(|_| l.is_full(&f.text, status)) {
                         let drop = late::in_state(u, Some(late::DROP));
-                        if step(&drop, &mut log, sys, ev, &at).is_ok() {
-                            late.dropped();
-                        }
+                        let _ = step(&drop, &mut log, sys, ev, &at);
                     }
                 }
-            }
-            if let (Ok(_), Some(l)) = (&ran, &c.late) {
-                late.done(l);
             }
             match ran {
                 Ok(warnings) => {
@@ -2805,6 +2996,7 @@ fn run_core(
                     // becomes of the mark), then the mark, which names this
                     // layout and these targets (`status::keys_done_here`).
                     if c.wipes_keys {
+                        keys_gone = true;
                         ev.emit(
                             jsonout::event("keys_done")
                                 .set("stage", s.name())
@@ -2834,7 +3026,8 @@ fn run_core(
                 Err(mut f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
                     if let Some((l, lacks)) = c.late.as_ref().and_then(|l| Some((l, l.lacks()?))) {
-                        let advice = late.advice(l, &f.text, f.exit());
+                        let later = p.built.stage(Stage::Snapshots);
+                        let advice = Run::advice(l, &f.text, f.exit(), later);
                         f.text = format!("{lacks}: {}\n    {advice}", f.text);
                     }
                     if s == Stage::Restore && c.archiver && !asks_restore_help(c) {
@@ -2848,6 +3041,9 @@ fn run_core(
                         nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
                     }
                     part_way(&mut log, again || any_before(i));
+                    if wipes_after(keys_gone) {
+                        err += &wipe_after_boot(opts, sys, ev, &mut log, at.n);
+                    }
                     // Text mode's stop by a signal (`term_stop`).
                     if let Some(sig) = crate::sys::term_taken() {
                         crate::sys::die_of(sig);
@@ -2960,19 +3156,33 @@ fn run_core(
             }
         }
         hook::note(|h| h.n = None);
-        if s == Stage::Restore {
-            let all: BTreeSet<_> = cmds
-                .iter()
-                .filter_map(|c| c.late.as_ref())
-                .filter(|l| l.kind == Kind::Makes && !l.is_live)
-                .map(|l| (&l.fs, &l.name))
-                .collect();
-            let failed = Some(&late.failed).filter(|f| !f.is_empty());
-            let missing = failed.map(|f| Missing::of(f, all.len()));
-            if let Some(m) = &missing {
-                write_missing(sys, &mark, m, &mut log);
-            }
-            left_out = Some(missing);
+        let none_failed = late.failed.iter().all(|f| f.is_absent);
+        if !none_failed {
+            lacks_at = Some(s);
+        }
+        if matches!(s, Stage::Restore | Stage::Snapshots | Stage::Close) {
+            let mut now = Missing::of(&late.failed, b.late.len());
+            now.all.iter_mut().for_each(|x| x.is_late = s != Stage::Restore);
+            // What the stages before it left out, without what an earlier run of this one
+            // said.
+            let stays = |x: &Lacks| match s {
+                Stage::Restore => false,
+                Stage::Snapshots => !x.is_late,
+                // (What has no name is then only that an earlier close couldn't end a list.)
+                _ => !x.is_late || x.path.is_some() || !all_made,
+            };
+            // (The mark may not have been written.)
+            let was = left_out.take();
+            let was = was.unwrap_or_else(|| status::missing_snapshots(layout, &p.mapping, sys));
+            let was = was.into_iter().flat_map(|m| m.all);
+            now.all.splice(0..0, was.filter(stays));
+            left_out = Some(if now.all.is_empty() {
+                let _ = forget_mark(sys, &status::snapshots_failed_marker());
+                None
+            } else {
+                write_missing(sys, &mark, &now, &mut log);
+                Some(now)
+            });
         }
         // What the stage wrote, on the disks (settle.rs): a write the disk
         // refused in the kernel's writeback fails the stage here, not a
@@ -3076,6 +3286,16 @@ fn run_core(
                 }
             }
         }
+        // All are made: close deletes the lists.
+        if s == Stage::Snapshots && none_failed {
+            if let Err(e) = write_mark(sys, &status::snapshots_done_marker(), &mark) {
+                log_line(&mut log, &format!("FAILED: {e}"));
+                let (code, none) = (FailureCode::WriteFailed, FailFacts::default());
+                let f = jsonout::failed_event(Some(s.name()), None, code, None, &none, &e, log_at);
+                ev.fail(f, t0);
+                return fail_with(out, err, &format!("{}: {e}", s.name()));
+            }
+        }
         // Every command ran and is on the disks: the stage is no longer
         // under way, and its read-back decides.
         if unfinishing {
@@ -3127,7 +3347,8 @@ fn run_core(
             );
             log_line(&mut log, &format!("note: {note}"));
             err += &format!("bko-holt load: {note}\n");
-        } else if !matches!(st, State::Done | State::Nothing) {
+        // (A snapshot that is missing is no failure of its stage: the run names it.)
+        } else if s != Stage::Snapshots && !matches!(st, State::Done | State::Nothing) {
             let msg = format!(
                 "{} ran, but the disks don't show it done: {}{}",
                 s.name(),
@@ -3264,14 +3485,6 @@ fn run_core(
                 Err(e) => log_line(&mut log, &format!("note: {e}")),
             }
         }
-        // The live system is whole and booted: now the snapshots are due.
-        if s == Stage::Close && sys.exists(&status::boot_marker()) {
-            if let Some(m) = status::missing_snapshots(layout, &p.mapping, sys)
-                .filter(|m| !m.due && m.is_failure())
-            {
-                write_missing(sys, &mark, &Missing { due: true, ..m }, &mut log);
-            }
-        }
         out += &format!("# {} done\n", s.name());
         log_line(&mut log, &format!("==== stage {} done", s.name()));
         ev.emit(
@@ -3292,12 +3505,23 @@ fn run_core(
     if !opts.commit {
         out += "\n# Nothing was written: add --commit to run these.\n";
     }
-    // The snapshots that aren't there, this run's restore stage's or an
+    // The snapshots that aren't there, this run's stages' or an
     // earlier one's: a run that was to restore them didn't do all of it.
     let missing = left_out.unwrap_or_else(|| status::missing_snapshots(layout, &p.mapping, sys));
-    if let Some(m) = missing.filter(|_| opts.commit) {
-        let is_booted = sys.exists(&status::boot_marker());
-        let text = missing_text(&m, is_booted);
+    let missing = missing.filter(|_| opts.commit);
+    let lacks = missing.as_ref().is_some_and(Missing::is_failure);
+    let has_stage = !p.built.late.is_empty();
+    let ends = stages.contains(&Stage::Boot) || stages.contains(&Stage::Close);
+    let asks = opts.commit && has_stage && (ends || missing.is_some());
+    let now = asks.then(|| status::read(layout, opts, sys));
+    let seen = now.as_ref().and_then(|r| Some((r.snapshots.as_ref()?, r.openable)));
+    is_told |= seen.is_some_and(|(s, _)| s.is_booted);
+    if let Some(m) = missing {
+        // (After a restart the boot stage has no mark.)
+        let is_booted = is_told
+            || lacks_at == Some(Stage::Snapshots)
+            || sys.exists(&status::boot_marker());
+        let text = missing_text(&m, is_booted, has_stage.then_some(is_told));
         log_line(&mut log, &format!("WARNING: {text}"));
         for l in text.lines() {
             err += &format!("bko-holt load: WARNING: {l}\n");
@@ -3305,14 +3529,20 @@ fn run_core(
         if m.is_failure() {
             ev.lacking = m.names().len().max(1);
         }
-        if m.is_failure() && stages.contains(&Stage::Restore) {
+        let restores = stages.contains(&Stage::Restore).then_some(Stage::Restore);
+        if let Some(at) = lacks_at.or(restores).filter(|_| m.is_failure()) {
             err += &format!("bko-holt load: the log is {RUN_DIR}/log/load.log\n");
             let (code, none) = (FailureCode::SnapshotsFailed, FailFacts::default());
-            let of = Some(Stage::Restore.name());
-            let f = jsonout::failed_event(of, None, code, None, &none, &text, log_at);
+            let f = jsonout::failed_event(Some(at.name()), None, code, None, &none, &text, log_at);
             ev.fail_with(EXIT_SNAPSHOTS, f.set("missing", m.json()), t0);
             return (EXIT_SNAPSHOTS, out, err);
         }
+    }
+    // Stopped after boot, or closed then: what is still to come.
+    let text = seen.filter(|_| !lacks).and_then(|(s, opens)| s.to_come(opens, is_told));
+    if let Some(text) = text {
+        log_line(&mut log, &format!("note: {text}"));
+        out += &format!("\n# {text}\n");
     }
     ev.end(EXIT_OK, false, t0);
     (EXIT_OK, out, err)
@@ -3321,7 +3551,7 @@ fn run_core(
 /// A --through run that restored nothing, though its stages reach the
 /// restore (audit mut-10b, residual 2 of mut-1's text-mode gate): every
 /// stage that makes or fills the disks (partition, assemble, format,
-/// restore) was skipped as done already (SKIPPED, of STAGES), and this
+/// restore, snapshots) was skipped as done already (SKIPPED, of STAGES), and this
 /// session has no record of a restore onto these targets (no partition
 /// record, restore.started not this layout's).  That is the source's
 /// own disk as found, unchanged, with no --erase, which text mode takes as
@@ -3340,7 +3570,13 @@ fn restored_nothing(
     skipped: &[(Stage, State)],
 ) -> Option<String> {
     opts.through?;
-    let making = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Restore];
+    let making = [
+        Stage::Partition,
+        Stage::Assemble,
+        Stage::Format,
+        Stage::Restore,
+        Stage::Snapshots,
+    ];
     if !stages.contains(&Stage::Restore)
         || making
             .iter()
@@ -3404,12 +3640,14 @@ enum DryEnd {
 /// OUT) and sent as `would`; then `stage_done`, unchecked.  In a dry run
 /// under `BKO_HOLT_NO_COMMIT` (open question 5) the restore's archiver runs
 /// read-only (`dry_archiver_cmd`) into an empty directory of load's own,
-/// and `stage_done` says what it would restore (`would_restore`).  T0 is
+/// and `stage_done` says what it would restore (`would_restore`), and that LATER
+/// commands of the snapshots stage aren't in that.  T0 is
 /// the run's start, `log_at` the log's path for `failed`.
 #[allow(clippy::too_many_arguments)]
 fn dry_stage(
     s: Stage,
     cmds: &[Cmd],
+    later: usize,
     opts: &Options,
     sys: &Sys,
     ev: &mut Events<'_>,
@@ -3423,7 +3661,10 @@ fn dry_stage(
     let dry_restore = ev.dry_archiver && s == Stage::Restore;
     let dest = sys.p(&dry_dest());
     let dest_text = dest.to_string_lossy().into_owned();
-    let mut dry = DryRestore::default();
+    let mut dry = DryRestore {
+        not_run: later,
+        ..DryRestore::default()
+    };
     let mut made = false;
     // The stage's `failed` (code CODE, step N's C) and `end`.
     let fail = |ev: &mut Events<'_>, n: Option<usize>, code, c: Option<&Cmd>, f: &StepFail| {
@@ -4103,7 +4344,7 @@ fn said_of_kept(
 /// one won't come down or load is to stop, the rest: the command that makes
 /// that anew says so.  The signal that stopped it, if one did (text mode).
 fn undo_assemble(
-    built: &super::commands::Built,
+    built: &Built,
     was: &[String],
     is_open: &dyn Fn(&str) -> bool,
     step: Step<'_>,
@@ -4138,15 +4379,19 @@ fn undo_assemble(
     None
 }
 
-/// What an earlier run that didn't end may have left mounted in `RUN_DIR`
-/// comes off before stage S goes on, the last mounted first
-/// (`commands::run_mounts`): the btrfs top levels, which the format, restore
-/// and boot stages mount and unmount, and, for format and close, format's
-/// keystore.  mkfs refuses a mounted device (audit exec-1), so does the
-/// partition stage (audit r2rerun-3), and the kernel to mount a file system
-/// twice at one place.  Only load's own mount points for this layout's
-/// filesystems, whatever is mounted there, and never lazily.  Err: why one
-/// won't come off.
+/// What an earlier run that didn't end, or whose boot stage failed, may have
+/// left mounted comes off before stage S goes on, the last mounted first.
+/// In `RUN_DIR` (`commands::run_mounts`): the btrfs top levels, which the
+/// format, restore and boot stages mount and unmount, and, for format and
+/// close, format's keystore.  mkfs refuses a mounted device (audit exec-1),
+/// so does the partition stage (audit r2rerun-3), and the kernel to mount a
+/// file system twice at one place.  In OPTS's target: the restored system's
+/// true over its os-prober (`qubes::os_prober_off`), once for each boot stage
+/// that ended while it remade grub.cfg.  Under it, boot run again would give
+/// true the access time of os-prober, and the archiver write os-prober's
+/// contents into true.  Only load's own mount points for this layout and
+/// target, whatever is mounted there, and never lazily.  Err: why one won't
+/// come off.
 ///
 /// But for format nothing comes off while a command of a killed run may
 /// still write below it (`names_a_path`): umount itself sees only open files
@@ -4155,10 +4400,12 @@ fn undo_assemble(
 fn unmount_leftovers(
     s: Stage,
     layout: &Layout,
+    opts: &Options,
     sys: &Sys,
     log: &mut Option<std::fs::File>,
 ) -> Result<(), String> {
     let mut ours = super::commands::run_mounts(layout);
+    ours.push(super::qubes::os_prober_at(&opts.target));
     if !matches!(s, Stage::Format | Stage::Close) {
         let keystore = format!("{RUN_DIR}/{}", super::commands::KEYSTORE);
         ours.retain(|at| *at != keystore);
@@ -4207,6 +4454,51 @@ fn unmount_leftovers(
     left
 }
 
+/// The tree's folders that the boot stage binds this system's own onto
+/// (`logcopy::HOST_BINDS`) where something is mounted that the mount stage
+/// didn't: a boot stage that failed or was killed leaves them, and a copy would go
+/// into this system's /dev and /run.  Only these very places: Ubuntu Core's
+/// partitions are below /run.  (No such list on another kernel, whose boot stage
+/// binds nothing.)
+fn over_the_tree(target: &str, mount_points: &[String], sys: &Sys) -> Vec<String> {
+    let info = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    let all = crate::mounts::parse_mountinfo(&info);
+    let places = super::logcopy::HOST_BINDS.iter().map(|d| format!("{target}/{d}"));
+    let over = |at: &String| {
+        let Some(seen) = crate::mounts::seen_at(&all, at) else {
+            return false;
+        };
+        // (The backup's own file system there isn't on another at that place.)
+        let on_another = || all.iter().any(|m| m.id == seen.parent && m.target == *at);
+        !mount_points.contains(at) || on_another()
+    };
+    places.filter(over).collect()
+}
+
+/// The restore stage's refusal for the places OVER (`over_the_tree`), and what to
+/// run first.  LOST: once closed, a container couldn't be opened again
+/// (`status::lost_key_problems`), so the places are unmounted alone.
+fn over_problem(target: &str, over: &[String], b: &Built, lost: bool) -> (Problem, String) {
+    let opens = b.stage(Stage::Open).iter().any(|c| !c.is_note());
+    let first = if lost {
+        let places: Vec<String> = over.iter().map(|p| super::shell_quote(p)).collect();
+        format!("umount --recursive {}", places.join(" "))
+    } else if opens {
+        "--only close, then --only open, then --only mount".into()
+    } else {
+        "--only close, then --only mount".into()
+    };
+    let way = format!("{first}, then this again");
+    let text = format!(
+        "something is still mounted at {}, probably this system's own folders, left there by a boot stage that failed or was stopped: the copy would write into them; run {way}",
+        over.join(", ")
+    );
+    let x = Problem::new(ProblemCode::TreeNotTargets, text)
+        .with("target", target)
+        .with("path", over[0].as_str());
+    (x, way)
+}
+
 /// The processes with the path AT, or one below it, in their arguments (a
 /// script's text too), but load itself and what started it: `PID (PROGRAM)`.
 /// None where /proc can't be read.
@@ -4248,8 +4540,9 @@ fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result
 }
 
 /// What a run says at its end of the snapshots M; IS_BOOTED: the boot stage is
-/// done.
-fn missing_text(m: &Missing, is_booted: bool) -> String {
+/// done; LATER: they have a stage of their own, after that, and whether the lists on the
+/// btrfs's say that the system is complete.
+fn missing_text(m: &Missing, is_booted: bool, later: Option<bool>) -> String {
     let what = if is_booted {
         "the system is restored and complete"
     } else {
@@ -4275,6 +4568,10 @@ fn missing_text(m: &Missing, is_booted: bool) -> String {
         } else {
             "\nThe boot and close stages are still to come."
         }
+    } else if is_booted && later == Some(true) {
+        MAKE_LATER
+    } else if is_booted && later == Some(false) {
+        MAKE_NOW
     } else if is_booted {
         "\nThey are still in the backup.  To try them again, while this system stays on: --only open (where the disks are encrypted, or hold LVM, RAID or a pool), then this load again with --through close.  It keeps the snapshots that are whole."
     } else {
@@ -4285,6 +4582,15 @@ fn missing_text(m: &Missing, is_booted: bool) -> String {
     }
     text
 }
+
+/// What to do about snapshots that are missing where they have a stage of their own.
+const MAKE_LATER: &str = "\nThe system can be started without them, and they are still in the backup.  To make them, now or later: in this rescue system, --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.  It makes only those that are missing, and leaves the system itself as it is then.  If you have started that system, shut it down before (don't hibernate it).  A snapshot that the system mounts may be there unfinished or empty.  Change nothing in it: what you change in an unfinished one is lost when it is made, and an empty one that has files then isn't made.";
+
+/// The same where a restart would make load forget that the system is complete.
+const MAKE_NOW: &str = "\nThe system can be started without them, and they are still in the backup.  But make them BEFORE you restart this rescue system: the disks don't say that the system is complete, so after a restart load would restore it again, over what was changed in it, or refuse.  To make them: --only open (where the disks are encrypted, or hold LVM, RAID or a pool; a container that the restored system opens by a key file of its own needs that file then, by --key-file), then this load again with --through close.";
+
+/// What to do where a run could go over a system in use (`status::in_doubt`).
+const IN_DOUBT: &str = ".  So nothing more was run.  Where the disks are encrypted, or hold LVM, RAID or a pool, run --only open first.  To restore over that system all the same: --only mount, --only restore, then --through close.  To start again: --only partition with --erase, then --through close";
 
 /// M, for `status::missing_snapshots`.  A mark that can't be written ends nothing: the
 /// run says it all the same.
@@ -4304,6 +4610,7 @@ fn whole_snapshots() -> String {
 /// Removes the marks of a copy begun on P's targets.
 fn forget_copy(sys: &Sys, p: &plan::Planned) {
     let _ = forget_mark(sys, &status::snapshots_failed_marker());
+    let _ = forget_mark(sys, &status::snapshots_done_marker());
     let _ = forget_mark(sys, &status::restore_started_marker());
     for m in status::disk_marked(status::COPIED, &p.mapping, &p.system, sys) {
         let _ = forget_mark(sys, &m);
@@ -4324,7 +4631,7 @@ fn snapshot_failed(
     let what = if x.is_absent {
         "a btrfs snapshot isn't made"
     } else {
-        "a btrfs snapshot, the restore goes on without it"
+        "a btrfs snapshot, load goes on without it"
     };
     let text = format!("WARNING: {what}: {}", x.text());
     log_line(log, &text);
@@ -5052,6 +5359,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&short);
     }
 
+    /// Set in `repo_vars_child`'s process: the file its steps write to.
+    const REPO_VARS_CHILD: &str = "BKO_HOLT_TEST_REPO_VARS_CHILD";
+
+    /// In a process of its own (`only_the_archivers_steps_get_the_repositorys_variables`'s),
+    /// which has the variables: what a step sees of them, one that runs the
+    /// archiver and one that doesn't, in text mode and under --json.
+    #[test]
+    fn repo_vars_child() {
+        let Some(to) = std::env::var_os(REPO_VARS_CHILD) else {
+            return;
+        };
+        let t = Tree::new("load-exec-repo-vars");
+        let script = "env | sed -n 's/=bko-test$//p' | sort | tr '\\n' ' ' > \"$0\"";
+        let mut plain = Cmd::new(&["sh", "-c", script, to.to_str().unwrap()]);
+        // A step's own variable stays, whatever its name.
+        plain.env.push(("RUSTIC_OWN".into(), "bko-test".into()));
+        for c in [plain.clone(), plain.archiver()] {
+            let seen = || std::fs::read_to_string(&to).unwrap();
+            assert_eq!(run_cmd(&c, &mut None, &Sys::host()), Ok(Vec::new()));
+            println!("SEEN {} text: {}", c.archiver, seen());
+            assert_eq!(stream(&t, &c, &|_| false).0, Ok(Vec::new()));
+            println!("SEEN {} json: {}", c.archiver, seen());
+        }
+    }
+
+    /// `repo_vars_child`, run in a new process of this test binary: a step
+    /// that doesn't run the archiver (every one of the boot stage's) gets
+    /// none of the repository's variables, the archiver's gets them all.
+    #[test]
+    fn only_the_archivers_steps_get_the_repositorys_variables() {
+        let t = Tree::new("load-exec-repo-vars-out");
+        // Not the repository's, though alike.
+        let others = ["AWSOME", "MY_AWS_KEY", "aws_key"];
+        let given = REPO_VARS.map(|v| format!("{v}X"));
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "load::exec::tests::repo_vars_child",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(REPO_VARS_CHILD, t.p("/seen"))
+            .env("LC_ALL", "C")
+            .envs(others.iter().map(|v| (*v, "bko-test")))
+            .envs(given.iter().map(|v| (v.as_str(), "bko-test")))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        let mut few: Vec<&str> = others.to_vec();
+        few.push("RUSTIC_OWN");
+        let mut all = few.clone();
+        all.extend(given.iter().map(String::as_str));
+        for (archiver, want) in [(false, &mut few), (true, &mut all)] {
+            want.sort_unstable();
+            for mode in ["text", "json"] {
+                let seen = text.split(&format!("SEEN {archiver} {mode}: ")).nth(1);
+                let seen: Vec<&str> = seen.unwrap().lines().next().unwrap().split(' ').collect();
+                assert_eq!(seen[..seen.len() - 1], want[..], "{archiver} {mode}");
+            }
+        }
+    }
+
     /// The crypttab lines dracut's step names as lost reach the terminal
     /// through a command that `warns`, as that step's is for a source with a
     /// crypttab (the script itself, its tools sh functions).
@@ -5561,6 +5933,9 @@ mod tests {
         let mut runner = crate::sys::FakeRunner::default()
             .with("/usr/sbin/rustic-bko --version", "rustic 0.12.0+backotter.4\n")
             .with(&format!("umount {at}"), "");
+        // (No list of snapshots on its btrfs.)
+        let list = snapstage::PRINT_LIST;
+        runner = runner.with(&format!("unshare -m sh -c {list} sh /dev/vdb3"), "");
         runner.act = Some(std::rc::Rc::new(move |c: &str, _: &[(&str, &str)]| {
             if let Some(at) = c.strip_prefix("umount ") {
                 umounted(&info, at);
@@ -6853,7 +7228,7 @@ mod tests {
     /// `events_with`, the stop's signal named by SIGNAL, and with DRY the
     /// dry run's archiver run (`Events::dry_archiver`).
     #[allow(clippy::too_many_arguments)]
-    fn events_of(
+    pub(super) fn events_of(
         lay: &Layout,
         a: &[&str],
         s: &Sys,
@@ -7377,9 +7752,11 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(stages, Stage::WRITING.map(Stage::name));
+        // (No snapshots stage: this plan has none.)
+        let all = Stage::WRITING.into_iter().filter(|s| *s != Stage::Snapshots);
+        assert!(stages.iter().copied().eq(all.clone().map(Stage::name)), "{stages:?}");
         let p = plan::check(&lay, &opts_of(&a), &s);
-        for st in Stage::WRITING {
+        for st in all {
             assert_eq!(
                 start.u64_at(&["stage_commands", st.name()]),
                 Some(p.built.stage(st).len() as u64),
@@ -7843,6 +8220,166 @@ mod tests {
                 && err.ends_with("nothing was copied; run --only mount first\n"),
             "{err}"
         );
+    }
+
+    /// `restored`'s mountinfo.
+    const TREE: &str = "36 35 253:19 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw - ext4 /dev/vdb1 rw\n";
+
+    /// What a boot stage that was killed leaves mounted on `TREE`.
+    fn with_own_folders() -> String {
+        let own = [
+            "50 36 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw",
+            "51 50 0:25 / /mnt/bko-target/dev/pts rw - devpts devpts rw",
+            "52 36 0:23 / /mnt/bko-target/proc rw - proc proc rw",
+            "53 36 0:22 / /mnt/bko-target/sys rw - sysfs sysfs rw",
+            "54 36 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw",
+        ];
+        format!("{TREE}{}\n", own.join("\n"))
+    }
+
+    /// The boot stage binds the rescue system's /dev, /proc, /sys and /run into the
+    /// tree.  Where it failed or was killed they were still there, and a restore
+    /// stage run again wrote the backup's files into them.
+    #[test]
+    fn no_copy_into_this_systems_own_folders() {
+        let (t, s, l) = restored("load-exec-own-folders", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/proc/self/mountinfo", with_own_folders());
+        let lay = layout_of(&l);
+        let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+        let done = status::copy_mark_text(&lay, &m, Some("latest"));
+        let marks = [
+            (status::restore_started_marker(), done.as_str()),
+            (status::restore_done_marker(), &done),
+            (status::boot_started_marker(), "began"),
+        ];
+        for (f, text) in &marks {
+            t.file(f, *text);
+        }
+        let text = "something is still mounted at /mnt/bko-target/dev, /mnt/bko-target/proc, /mnt/bko-target/sys, /mnt/bko-target/run, probably this system's own folders, left there by a boot stage that failed or was stopped: the copy would write into them; run --only close, then --only mount, then this again";
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit"];
+        for json in [false, true] {
+            let extra: &[&str] = if json { &["--json"] } else { &[] };
+            let a = [&a[..], extra].concat();
+            let (code, evs, err) = events_with(
+                &lay,
+                &a,
+                &s,
+                &[Stage::Restore],
+                &|_, _, _, _, _| panic!("nothing runs"),
+                &|| false,
+            );
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{err}");
+            assert_eq!(names(&evs), ["start", "stage", "problems", "end"], "{err}");
+            let p = &evs[2].get_arr("problems").unwrap()[0];
+            let field = |k: &str| p.get_str(k);
+            assert_eq!(field("code"), Some("tree_not_targets"));
+            assert_eq!(field("text"), Some(text));
+            assert_eq!(field("target"), Some("/mnt/bko-target"));
+            assert_eq!(field("path"), Some("/mnt/bko-target/dev"));
+            assert!(
+                err.ends_with(&format!("bko-holt load: {text}\nbko-holt load: nothing was copied; run --only close, then --only mount, then this again\n")),
+                "{err}"
+            );
+            for (f, text) in &marks {
+                assert_eq!(s.read(f).as_deref(), Some(*text), "{f}");
+            }
+        }
+        // Once close and mount have run, it begins.
+        t.file("/proc/self/mountinfo", TREE);
+        let ran = std::cell::Cell::new(false);
+        let (_, _, err) = events_with(&lay, &a, &s, &[Stage::Restore], &|_, _, _, _, _| {
+            ran.set(true);
+            Err(StepFail::of_text("enough".into()))
+        }, &|| false);
+        assert!(ran.get() && !err.contains("still mounted"), "{err}");
+    }
+
+    /// `--through` after a failed boot stage doesn't copy again, so it isn't
+    /// refused.  (Nor are bko-rescue's Go on and Try again: status's `resume`.)
+    #[test]
+    fn a_complete_copy_goes_on_past_this_systems_folders() {
+        let (t, s, l) = restored("load-exec-own-folders-on", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/proc/self/mountinfo", with_own_folders());
+        let lay = layout_of(&l);
+        let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
+        let done = status::copy_mark_text(&lay, &m, Some("latest"));
+        t.file(&status::restore_started_marker(), done.as_str())
+            .file(&status::restore_done_marker(), done.as_str());
+        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--through", "restore", "--commit"];
+        let (code, evs, err) = events_with(
+            &lay,
+            &a,
+            &s,
+            &[Stage::Mount, Stage::Restore],
+            &|_, _, _, _, _| panic!("nothing runs"),
+            &|| false,
+        );
+        assert_eq!(code, EXIT_OK, "{err}");
+        assert_eq!(names(&evs), ["start", "skip", "skip", "end"], "{err}");
+    }
+
+    /// Only what is mounted at the four places, and not by the mount stage.
+    #[test]
+    fn what_is_mounted_over_the_tree() {
+        let t = Tree::new("load-exec-over-tree");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let over = |mounts: &str, own: &[&str]| {
+            t.file("/proc/self/mountinfo", mounts);
+            let own: Vec<String> = own.iter().map(ToString::to_string).collect();
+            let all = over_the_tree("/mnt/bko-target", &own, &s);
+            all.join(" ").replace("/mnt/bko-target", "")
+        };
+        assert_eq!(over(&with_own_folders(), &["/mnt/bko-target"]), "/dev /proc /sys /run");
+        assert_eq!(over(TREE, &["/mnt/bko-target"]), "");
+        // Ubuntu Core's partitions, and another tree's folders.
+        let below = "40 1 8:1 / /mnt/bko-target/run/mnt/data rw - ext4 /dev/vdb5 rw\n41 1 0:6 / /mnt/bko-target2/dev rw - devtmpfs udev rw\n";
+        assert_eq!(over(below, &["/mnt/bko-target/run/mnt/data"]), "");
+        // The backup's own file system at /run, alone and under this system's.
+        let own = format!("{TREE}40 36 8:1 / /mnt/bko-target/run rw - ext4 /dev/vdb5 rw\n");
+        let places = ["/mnt/bko-target", "/mnt/bko-target/run"];
+        assert_eq!(over(&own, &places), "");
+        let bound = format!("{own}54 40 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw\n");
+        assert_eq!(over(&bound, &places), "/run");
+        // The same tree and /run, mounted again over themselves: nothing of this
+        // system's is there, until it is bound there once more.
+        let anew = format!("{own}70 36 253:19 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n71 70 8:1 / /mnt/bko-target/run rw - ext4 /dev/vdb5 rw\n");
+        assert_eq!(over(&anew, &places), "");
+        let bound = format!("{anew}72 71 0:26 / /mnt/bko-target/run rw - tmpfs tmpfs rw\n");
+        assert_eq!(over(&bound, &places), "/run");
+        // Two boot stages', one on the other.
+        let twice = format!("{TREE}50 36 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw\n60 50 0:6 / /mnt/bko-target/dev rw - devtmpfs udev rw\n");
+        assert_eq!(over(&twice, &["/mnt/bko-target"]), "/dev");
+        // A tree mounted over all that: a copy doesn't reach them.
+        let again = format!("{}70 36 253:19 / /mnt/bko-target rw - btrfs /dev/vdb3 rw\n", with_own_folders());
+        assert_eq!(over(&again, &["/mnt/bko-target"]), "");
+        // Another kernel has no such list.
+        std::fs::remove_file(t.p("/proc/self/mountinfo")).unwrap();
+        let all = over_the_tree("/mnt/bko-target", &[], &s);
+        assert!(all.is_empty());
+    }
+
+    /// The commands the refusal names are those that work: a container is
+    /// closed by close too, and one that couldn't be opened again stays open.
+    #[test]
+    fn the_way_on_past_this_systems_folders() {
+        use crate::load::layout::sample;
+        let way = |l: &str, lost: bool| {
+            let (_t, s) = blank_rescue("load-exec-own-folders-way", 1 << 28);
+            let (lay, o) = (layout_of(l), opts_of(&["--map", "vda=vdb"]));
+            let p = crate::load::target::prepare(&lay, &o, &s);
+            let b = super::super::commands::build(&p.layout, &o, &p.mapping);
+            let over = ["/mnt/bko-target/dev", "/mnt/bko-target/run"].map(String::from);
+            let (x, way) = over_problem("/mnt/bko-target", &over, &b, lost);
+            assert!(x.text.ends_with(&format!("; run {way}")), "{x}");
+            way
+        };
+        let (plain, luks) = (sample::bios_mbr(), sample::luks_keyfile());
+        assert_eq!(way(&plain, false), "--only close, then --only mount, then this again");
+        assert_eq!(way(&luks, false), "--only close, then --only open, then --only mount, then this again");
+        let lost = "umount --recursive /mnt/bko-target/dev /mnt/bko-target/run, then this again";
+        assert_eq!(way(&luks, true), lost);
     }
 
     /// The checks asked again as a stage's turn comes give `problems` too,
@@ -8655,6 +9192,151 @@ mod tests {
         assert!(stream(&t, &c, &|_| false).0.is_err() && !got.exists());
     }
 
+    // ---- the repository's secrets after boot (load/reposecrets.rs) --------
+
+    /// `restored`'s machine and what its boot stage needs.
+    fn bootable(name: &str) -> (Tree, Sys, Layout) {
+        let (t, s, l) = restored(name, "/usr/sbin/rustic-bko");
+        for p in ["rustic-bko", "grub-install", "update-grub", "update-initramfs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        (t, s, layout_of(&l))
+    }
+
+    /// Boot, then a stage whose steps run the archiver, as the snapshots' stage will be
+    /// (restore stands for it).  RUN runs those in the place of the archiver.  The
+    /// password is 2 bytes, the sftp key 3.
+    #[cfg(target_os = "linux")]
+    fn boot_then_archiver(t: &Tree, s: &Sys, lay: &Layout, run: Step<'_>) -> (u8, Vec<Value>, String) {
+        let a = [
+            "--map", "vda=vdb", "--only", "boot", "--commit", "--json",
+            "--repo", "sftp://bko@nas.local/srv/r", "--password-file", "/k/pw", "--ssh-key", "/k/key",
+            "--wipe-secret", "/k/pw", "--wipe-secret", "/k/key",
+        ];
+        for (f, text) in [("/k/pw", "pw"), ("/k/key", "key")] {
+            use std::os::unix::fs::PermissionsExt;
+            t.file(f, text);
+            std::fs::set_permissions(t.p(f), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let is_wiped = || !t.p("/k/pw").exists() && !t.p("/k/key").exists();
+        // The archiver's steps to come.
+        let steps = plan::check(lay, &opts_of(&a), s).built.stage(Stage::Restore).to_vec();
+        let left = Cell::new(steps.iter().filter(|c| c.archiver).count());
+        assert!(left.get() > 0);
+        let never = || false;
+        events_with(lay, &a, s, &[Stage::Boot, Stage::Restore], &|c, log, sys, ev, at| {
+            // Kept from the wipe to the archiver's last step.
+            assert_eq!(ev.secrets.is_some(), left.get() > 0 && is_wiped(), "{c:?}");
+            if !c.archiver {
+                return Ok(Vec::new());
+            }
+            assert!(is_wiped() && at.stage == Stage::Restore, "{c:?}");
+            left.set(left.get() - 1);
+            run(c, log, sys, ev, at)
+        }, &never)
+    }
+
+    /// The archiver's steps after boot's wipe get the password and the key from memory,
+    /// in text mode and under --json; what they say names the wiped files.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_archiver_after_boot_gets_its_secrets_from_memory() {
+        let (t, s, lay) = bootable("load-exec-secrets");
+        let out = t.p("/got").display().to_string();
+        let script = "{ cat \"$2\"; stat -L -c ' %a ' \"$2\"; cat \"$OPENDAL_KEY\"; stat -L -c ' %a' \"$OPENDAL_KEY\"; ls -l /proc/self/fd | grep -c bko-repo-secret; } > \"$3\"; echo \"[WARN] at $2 and $OPENDAL_KEY\" >&2";
+        for text in [false, true] {
+            crate::load::reposecrets::tests::zeroed();
+            let ran = Cell::new(0);
+            let (code, evs, err) = boot_then_archiver(&t, &s, &lay, &|c, log, sys, ev, at| {
+                let mut fake = Cmd::new(&["sh", "-c", script, "sh", "--password-file", "/k/pw", &out]).archiver();
+                fake.password_at = Some(5);
+                fake.env.clone_from(&c.env);
+                let step: Step<'_> = if text { &run_text } else { &run_cmd_json };
+                let r = step(&fake, log, sys, ev, at);
+                assert_eq!(std::fs::read_to_string(&out).unwrap(), "pw 600 \nkey 600\n0\n");
+                ran.set(ran.get() + 1);
+                r
+            });
+            assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+            assert!(ran.get() > 0);
+            assert_eq!(crate::load::reposecrets::tests::zeroed(), [2, 3]);
+            let log = std::fs::read_to_string(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+            assert!(log.contains("[WARN] at /k/pw (kept in memory) and /k/key (kept in memory)\n"), "{log}");
+            assert!(!log.contains(&format!("/proc/{}/fd/", std::process::id())), "{log}");
+            std::fs::remove_file(t.p(&format!("{RUN_DIR}/log/load.log"))).unwrap();
+        }
+    }
+
+    /// They are zeroed when such a step fails, and when load panics in one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kept_secrets_are_zeroed_however_load_ends() {
+        use crate::load::reposecrets::tests::zeroed;
+        let (t, s, lay) = bootable("load-exec-secrets-end");
+        zeroed();
+        let fails = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| {
+            assert_eq!(zeroed(), [0; 0]);
+            Err(StepFail::of_text("no".into()))
+        };
+        let (code, evs, err) = boot_then_archiver(&t, &s, &lay, &fails);
+        assert_eq!((code, zeroed()), (EXIT_FAILED, vec![2, 3]), "{err}{evs:?}");
+        let panics = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys, _: &mut Events<'_>, _: &At| panic!("a test's");
+        let run = || boot_then_archiver(&t, &s, &lay, &panics);
+        assert_eq!(crate::load::caught(run).unwrap_err(), "a test's");
+        assert_eq!(zeroed(), [2, 3]);
+    }
+
+    /// One that can't be read as the wipe comes is a warning: boot goes on, and nothing is
+    /// kept.
+    #[test]
+    fn a_secret_that_cannot_be_kept_is_a_warning() {
+        let (t, s, lay) = bootable("load-exec-secrets-gone");
+        let a = [
+            "--map", "vda=vdb", "--only", "boot", "--commit", "--json",
+            "--repo", "/srv/r", "--password-file", "/k/pw", "--wipe-secret", "/k/pw",
+        ];
+        // (Asked for a stop first when the plan has been checked.)
+        let gone = || {
+            let _ = std::fs::remove_file(t.p("/k/pw"));
+            false
+        };
+        let ran = Cell::new(false);
+        let (code, evs, err) = events_with(&lay, &a, &s, &[Stage::Boot, Stage::Restore], &|c, _, _, ev, _| {
+            assert!(ev.secrets.is_none());
+            ran.set(ran.get() || c.archiver);
+            Ok(Vec::new())
+        }, &gone);
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert!(ran.get());
+        let warned = of_kind(&evs, "warning");
+        assert_eq!(warned.len(), 1, "{evs:?}");
+        let text = warned[0].get_str("text").unwrap();
+        assert!(
+            text.starts_with("warning: /k/pw: No such file")
+                && text.ends_with("; without it the archiver can't open the repository after this stage"),
+            "{text}"
+        );
+        assert!(err.contains(text), "{err}");
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+    }
+
+    /// Nothing is read where no later step runs the archiver: a restore, then boot.
+    #[test]
+    fn no_secret_is_kept_without_a_later_archiver() {
+        let (_t, s, l) = restored("load-exec-secrets-none", "/usr/sbin/rustic-bko");
+        let lay = layout_of(&l);
+        let o = opts_of(&["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--through", "close"]);
+        let b = plan::check(&lay, &o, &s).built;
+        let n = b.stage(Stage::Restore).iter().rposition(|c| c.archiver).unwrap();
+        let all = Stage::WRITING;
+        assert!(archiver_ahead(&b, &all, Stage::Mount, 0));
+        assert!(archiver_ahead(&b, &all, Stage::Restore, n));
+        assert!(!archiver_ahead(&b, &all, Stage::Restore, n + 1));
+        assert!(!archiver_ahead(&b, &all, Stage::Boot, 0));
+        assert!(archiver_ahead(&b, &[Stage::Boot, Stage::Restore], Stage::Boot, 0));
+    }
+
     /// Under --json the `failed` event's text and tail and a `warning`
     /// event's text hold no repository URL's password, redacted before the
     /// warning's 4096-byte cut, which here falls inside the password (the
@@ -8907,7 +9589,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(checks, 1);
+        // (The snapshots stage may run alone, so it has its own.)
+        assert_eq!(checks, 2);
         assert_eq!(
             failure_code(
                 &Cmd::write_file("/x", String::new()),
@@ -9567,7 +10250,7 @@ mod tests {
     /// argv in /dry-argv, checks its destination (the last argument) is an
     /// empty directory, prints a status line and what it would restore as
     /// rustic-bko 0.12.0+backotter.7 does, and exits EXIT.
-    fn fake_dry_archiver(t: &Tree, exit: i32) -> String {
+    pub(super) fn fake_dry_archiver(t: &Tree, exit: i32) -> String {
         let rec = t.p("/dry-argv").to_string_lossy().into_owned();
         let sh = format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {rec}\n\
@@ -10337,6 +11020,7 @@ mod tests {
 
     const TOP: &str = "/run/bko-holt/btrfs/b7b7b7b7-0000-4000-8000-000000000003";
     const KEYS: &str = "/run/bko-holt/keystore";
+    const PROBER: &str = "/mnt/bko-target/usr/bin/os-prober";
     const MOUNTS: &str = "/proc/self/mountinfo";
 
     impl Tops {
@@ -10381,6 +11065,7 @@ mod tests {
             let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
                 let at = c.argv.last().cloned().unwrap_or_default();
                 self.ran.borrow_mut().push(c.argv.join(" "));
+                assert!(!self.mounted().iter().any(|a| a == PROBER), "{c:?}");
                 match c.argv.first().map_or("", String::as_str) {
                     "mount" if at == TOP => {
                         let mut now = std::fs::read_to_string(&info).unwrap();
@@ -10412,9 +11097,15 @@ mod tests {
 
         /// What is mounted under `RUN_DIR`.
         fn left(&self) -> Vec<String> {
+            let mut all = self.mounted();
+            all.retain(|a| a.starts_with(RUN_DIR));
+            all
+        }
+
+        fn mounted(&self) -> Vec<String> {
             let now = std::fs::read_to_string(self.t.p(MOUNTS)).unwrap();
             let at = now.lines().filter_map(|l| l.split(' ').nth(4));
-            at.filter(|a| a.starts_with(RUN_DIR)).map(str::to_string).collect()
+            at.map(str::to_string).collect()
         }
 
         fn umounts(&self) -> Vec<String> {
@@ -10437,35 +11128,47 @@ mod tests {
     /// microos, killed in `transactional::hc_script`): run again, it takes
     /// that off before its first command, mounted twice or from another
     /// device too, and mounts its own.  Another layout's stays, and a run
-    /// with nothing left there unmounts nothing first.
+    /// with nothing left there unmounts nothing first.  So with true over
+    /// os-prober, which a boot stage leaves that failed in grub-mkconfig
+    /// (`HoltTest1`'s t7: true came out with os-prober's access time).
     #[test]
     fn a_boot_stage_run_again_takes_off_the_top_it_left_mounted() {
         let other = "/run/bko-holt/btrfs/bc000000-0000-4000-8000-000000000004";
+        let beside = "/mnt/bko-target/usr/bin/os-prober.old";
         let own = format!("umount {TOP}");
-        for (name, left, first) in [
-            ("none", &[][..], 0),
-            ("once", &[("/dev/vdb3", TOP)][..], 1),
-            ("twice", &[("/dev/vdc1", TOP), ("/dev/vdb3", other), ("/dev/vdb3", TOP)], 2),
+        for (name, left, off) in [
+            ("none", &[][..], &[][..]),
+            ("once", &[("/dev/vdb3", TOP)][..], &[TOP][..]),
+            ("twice", &[("/dev/vdc1", TOP), ("/dev/vdb3", other), ("/dev/vdb3", TOP)], &[TOP, TOP]),
+            ("prober", &[("/dev/vdb3", PROBER), ("/dev/vdb3", beside)], &[PROBER]),
+            ("prober-twice", &[("/dev/vdb3", PROBER), ("/dev/vdb3", TOP), ("/dev/vdb3", PROBER)], &[PROBER, TOP, PROBER]),
         ] {
             let r = Tops::new(&format!("load-exec-boot-top-{name}"), left, "");
             let (code, out, err) = r.run(Stage::Boot);
             assert_eq!(code, EXIT_OK, "{name}: {out}{err}");
-            assert_eq!(r.umounts(), vec![own.clone(); first], "{name}");
+            let want: Vec<String> = off.iter().map(|at| format!("umount {at}")).collect();
+            assert_eq!(r.umounts(), want, "{name}");
             assert!(r.ran.borrow().contains(&own), "{name}: {:?}", r.ran);
-            let stays = left.iter().filter(|(_, at)| *at == other).count();
-            assert_eq!(r.left(), vec![other; stays], "{name}");
+            for at in [other, beside] {
+                let is_at = |a: &&String| *a == at;
+                let stays = left.iter().filter(|(_, x)| *x == at).count();
+                assert_eq!(r.mounted().iter().filter(is_at).count(), stays, "{name}: {at}");
+            }
+            assert!(!r.mounted().iter().any(|a| a == TOP || a == PROBER), "{name}");
         }
     }
 
     /// The restore stage too takes off a top level that is there as it
-    /// begins.  (This layout has no shared snapshots, for which it mounts one
-    /// itself.)
+    /// begins, and true over os-prober: the archiver would write os-prober's
+    /// contents into it.  (This layout has no shared snapshots, for which it
+    /// mounts a top level itself.)
     #[test]
     fn a_restore_stage_run_again_takes_off_the_top_it_left_mounted() {
-        let r = Tops::new("load-exec-restore-top", &[("/dev/vdb3", TOP)], "");
+        let left = [("/dev/vdb3", PROBER), ("/dev/vdb3", TOP)];
+        let r = Tops::new("load-exec-restore-top", &left, "");
         let (code, out, err) = r.run(Stage::Restore);
         assert_eq!(code, EXIT_OK, "{out}{err}");
-        assert_eq!(r.umounts(), [format!("umount {TOP}")]);
+        assert_eq!(r.umounts(), [format!("umount {TOP}"), format!("umount {PROBER}")]);
         assert!(r.left().is_empty());
     }
 
@@ -10490,10 +11193,12 @@ mod tests {
             ("top", &[("/dev/vdb3", TOP)][..], &[TOP][..]),
             ("keys", &[("/dev/vdb1", KEYS)][..], &[KEYS][..]),
             ("both", &[("/dev/vdb3", TOP), ("/dev/vdb3", other), ("/dev/vdb1", KEYS), ("/dev/vdb3", TOP)][..], &[TOP, KEYS, TOP][..]),
+            ("prober", &[("/dev/vdb3", PROBER)][..], &[PROBER][..]),
         ] {
             let r = Tops::new(&format!("load-exec-close-{name}"), left, "");
             let info = r.s.read(MOUNTS);
             let mut open: Vec<&str> = off.to_vec();
+            open.retain(|at| *at != PROBER);
             open.sort_unstable();
             open.dedup();
             assert_eq!(tops(&r), open, "{name}");
@@ -11641,6 +12346,7 @@ mod tests {
             t.file(&status::restore_started_marker(), lay_mark.as_str())
                 .file(&status::restore_done_marker(), lay_mark.as_str())
                 .file(&status::boot_started_marker(), lay_mark.as_str())
+                .file(&status::snapshots_done_marker(), lay_mark.as_str())
                 .file(&status::boot_marker(), "");
             let (text, v) = st();
             assert!(
@@ -11659,6 +12365,7 @@ mod tests {
             // In text mode it runs, and the copy it made anew over is no
             // longer complete: restore.done goes, so Go on's stages hold
             // the copy again (status skips it while restore.done is there).
+            std::fs::remove_file(t.p(&status::snapshots_done_marker())).unwrap();
             std::fs::remove_file(t.p(&status::boot_marker())).unwrap();
             let (code, out, err) = run_with(&l, &opts_of(&a2), &s, &[Stage::Format], &step);
             if json {
@@ -11666,14 +12373,14 @@ mod tests {
                 assert!(t.p(&status::restore_done_marker()).exists());
                 assert_eq!(
                     st().1.at(&["resume", "stages"]).unwrap().compact(),
-                    r#"["mount","boot","close"]"#
+                    r#"["mount","boot","snapshots","close"]"#
                 );
             } else {
                 assert_eq!(code, EXIT_OK, "{out}{err}");
                 assert!(!t.p(&status::restore_done_marker()).exists());
                 assert_eq!(
                     st().1.at(&["resume", "stages"]).unwrap().compact(),
-                    r#"["mount","restore","boot","close"]"#
+                    r#"["mount","restore","boot","snapshots","close"]"#
                 );
             }
         }

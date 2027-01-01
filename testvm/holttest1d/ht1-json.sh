@@ -55,7 +55,7 @@
 
 JPY=$HERE/ht1-json.py
 JSCHEMA=$T/rescue/holt_schema.py
-JSTAGES=" partition assemble format mount restore boot close "
+JSTAGES=" partition assemble format mount restore boot snapshots close "
 [[ -f $JPY && -f $JSCHEMA ]] || { echo "${0##*/}: HT_VARIANT=json: no $JPY or $JSCHEMA" >&2; exit 2; }
 # The json pass's report lines say so.
 ok() { say "PASS ${JTAG:-}$*"; }

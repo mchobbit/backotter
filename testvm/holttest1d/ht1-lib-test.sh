@@ -1393,13 +1393,13 @@ chk "rescuer-try.qcow2 written in backup: exit 0, not $rcd" same "$rcd" 0
 chk "rescuer.qcow2 written in rebuild, nothing else: exit 1, not $rce, stopped in rebuild" eval 'same "$rce" 1 && hasre "$HT_RECORDS/c54e/fake/report.txt" "^FAIL stage rebuild made no progress for 12 s "'
 verdict 54 "the watchdog: a stage slower than the limit that writes, or uses CPU, goes on; a rescuer's own disk counts in backup only" "$oa" "$ob" "$oc" "$od" "$oe"
 
-# 55: the limits (ht_stall_sec): 30 min, 45 for a load restore or oneshot,
+# 55: the limits (ht_stall_sec): 30 min, 45 for a load restore, snapshots or oneshot,
 # HT_STALL_MIN for every stage (0: never); a bad HT_STALL_MIN is refused.
 lim=$(unset HT_STALL_SEC HT_STALL_MIN; . "$HERE/ht1-lib.sh"
-      echo "$(ht_stall_sec 'load restore') $(ht_stall_sec 'load oneshot') $(ht_stall_sec rebuild) $(ht_stall_sec 'load boot')" \
+      echo "$(ht_stall_sec 'load restore') $(ht_stall_sec 'load oneshot') $(ht_stall_sec 'load snapshots') $(ht_stall_sec rebuild) $(ht_stall_sec 'load boot')" \
            "$(HT_STALL_MIN=0 ht_stall_sec 'load restore') $(HT_STALL_MIN=7 ht_stall_sec 'load restore') $(HT_STALL_MIN=7 ht_stall_sec verify)" \
            "$(ht_dur 2700) $(ht_dur 12)")
-chk "the limits: '$lim'" same "$lim" "2700 2700 1800 1800 0 420 420 45 min 12 s"
+chk "the limits: '$lim'" same "$lim" "2700 2700 2700 1800 1800 0 420 420 45 min 12 s"
 # A "wait ..." stage (ht1-bsd.sh's wait for a prep lock) is never stopped, whatever the settings.
 lim=$(unset HT_STALL_SEC HT_STALL_MIN; . "$HERE/ht1-lib.sh"
       echo "$(ht_stall_sec 'wait prep lock') $(HT_STALL_MIN=7 ht_stall_sec 'wait prep lock') $(HT_STALL_SEC=12 ht_stall_sec 'wait prep lock') $(ht_stall_sec prep)")

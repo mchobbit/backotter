@@ -132,6 +132,16 @@ class TestManifests(unittest.TestCase):
         self.assertEqual(CM.BY_HAND - used, set())
         self.assertFalse(CM.BY_HAND & (variants | {n for _, n in named}))
 
+    def test_the_lines_of_blocks_run_by_hand(self):
+        """What only they use is no input that a spec must name; what another block's or no block's lines use is."""
+        p = "testvm/holttest1d/ht1.sh"
+        with open(os.path.join(REPO, p), encoding="utf-8") as f:
+            lines, by_hand = f.read().splitlines(), CM.by_hand_lines(p)
+        for text, want in (('"$HERE/late-pack.py"', True), ('"$HERE/late-cut.sh"', True), ("goon_of() {", False), ("json_private_args", False)):
+            at = [n for n, line in enumerate(lines, 1) if text in line]
+            self.assertTrue(at, text)
+            self.assertEqual({n in by_hand for n in at}, {want}, text)
+
     def test_changed_after_reads_the_file_behind_an_item(self):
         """rows_stic.input_files: pycode:PATH, only:PATH#NAME and PATH#SECTION are PATH's file."""
         src = keys.TreeSource(REPO)

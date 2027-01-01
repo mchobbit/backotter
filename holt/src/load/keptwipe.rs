@@ -49,7 +49,7 @@ pub(crate) fn ends(s: Stage, mounted: bool) -> bool {
     match s {
         // From mount on, the administrator too may put files into the tree
         // (a restore without --repo).
-        Stage::Mount | Stage::Restore | Stage::Boot => true,
+        Stage::Mount | Stage::Restore | Stage::Boot | Stage::Snapshots => true,
         // With nothing mounted, it only lets go of what a failed assemble
         // left open.
         Stage::Close => mounted,
@@ -224,7 +224,7 @@ mod tests {
     fn the_mark_and_what_ends_it() {
         assert_eq!(emptied_marker(), format!("{RUN_DIR}/emptied"));
         for s in Stage::ALL {
-            let always = [Stage::Mount, Stage::Restore, Stage::Boot].contains(&s);
+            let always = (Stage::Mount..=Stage::Snapshots).contains(&s);
             assert_eq!(ends(s, false), always, "{s:?}");
             assert_eq!(ends(s, true), always || s == Stage::Close, "{s:?}");
         }

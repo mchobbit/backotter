@@ -31,6 +31,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Kept free for the live system: a tenth, but at most this.
 const RESERVE_MOST: u64 = 50 << 30;
+/// With less to keep free the watch over an archiver comes too late: up to 110 MiB more
+/// were written between two looks, and what isn't on the disk yet may take half
+/// (docs/design/live-first.md, 3.9).
+const WATCHED_LEAST: u64 = 256 << 20;
 /// A file of at most this many bytes isn't counted in the backup's listing:
 /// it could go into the file system's metadata, whatever its sector size.
 const COUNTED_FROM: u64 = 64 * 1024;
@@ -108,7 +112,7 @@ fn scaled(n: u64, (a, b): (u64, u64)) -> u64 {
     u64::try_from(x).unwrap_or(u64::MAX)
 }
 
-/// What should stay free on a file system of SIZE bytes for the live system: a
+/// What stays free on a file system of SIZE bytes for the live system: a
 /// tenth, at most 50 GiB; where the source's was no bigger (WAS: its size, and
 /// what was free on it), at most half of that, or a disk of the same size would
 /// hold less than the source's did; on a smaller one at least 1 GiB, as the boot
@@ -122,6 +126,23 @@ fn reserve(size: u64, was: Option<(u64, u64)>) -> u64 {
     }
 }
 
+/// How much a btrfs holds as the plan makes it.
+struct Holds {
+    /// For data.
+    size: u64,
+    /// How many copies of data and of metadata it keeps (`copies`).
+    data: (u64, u64),
+    meta: (u64, u64),
+    /// The source's: its size, and how much was in use, one copy of the metadata with it.
+    old: Option<u64>,
+    used: Option<u64>,
+    /// What stays free on it here (`reserve`).
+    kept: u64,
+    /// What stays free while the snapshots are made that the system starts without: that,
+    /// but at least `WATCHED_LEAST`, or a tenth.
+    watched: u64,
+}
+
 /// A snapshot that load makes after the main restore, and what it adds: in blocks
 /// that nothing before it has, in whole files, and in those if nothing compresses.
 #[derive(Debug, Clone, PartialEq)]
@@ -130,10 +151,14 @@ struct Snapshot {
     least: u64,
     most: u64,
     loose: u64,
-    /// The live system needs it, or one of that is made from it: it isn't
-    /// deleted to make room.
-    stays: bool,
+    /// The same two in load's own order, whatever there was no room for before it.  (The
+    /// dump counted what several share only for the oldest of them.)
+    up_to: (u64, u64),
+    is_live: bool,
 }
+
+/// The path of such a snapshot, and those of what is nested in it.
+type Made<'a> = (&'a String, Vec<&'a String>);
 
 /// What a btrfs gets besides what the dump counts as live.
 #[derive(Debug, Default)]
@@ -145,6 +170,8 @@ struct After {
     made: Vec<Snapshot>,
     /// How many weren't measured.
     unknown: usize,
+    /// The paths of all that the system starts without, in that order.
+    late: Vec<String>,
 }
 
 /// A to B, for a person.
@@ -153,32 +180,47 @@ fn range(a: u64, b: u64) -> String {
     if a == b { a } else { format!("{a} to {b}") }
 }
 
-/// Which of ALL are missing at the end where there is ROOM for them, by what ADDS
-/// says of each (load/late.rs): once one finds no room, only the live system's are
-/// made, and for one of those that finds none the oldest others go again.
-fn missing<'s>(all: &'s [Snapshot], room: u64, adds: fn(&Snapshot) -> u64) -> Vec<&'s str> {
-    let (mut left, mut full) = (room, false);
-    let mut made: Vec<&Snapshot> = Vec::new();
-    let mut out = Vec::new();
-    for s in all {
-        while s.stays && adds(s) > left {
-            let Some(i) = made.iter().position(|m| !m.stays) else {
-                break;
-            };
-            let old = made.remove(i);
-            left = left.saturating_add(adds(old));
-            out.push(old.path.as_str());
-            full = true;
-        }
-        full |= adds(s) > left;
-        if full && !s.stays {
-            out.push(&s.path);
-        } else {
-            left = left.saturating_sub(adds(s));
-            made.push(s);
-        }
+/// Which of ALL, in the order in which load makes them, may be missing at the end where
+/// there is ROOM for them.  One that finds no room is left out, and the next is tried.
+/// (The live system's come first.)
+fn missing(all: &[Snapshot], room: u64) -> Vec<&Snapshot> {
+    // What those before it take, at most.
+    let mut taken = 0u64;
+    let may_miss = |s: &&Snapshot| {
+        let with = taken.saturating_add(s.up_to.0);
+        let fits = s.is_live || with <= room;
+        taken = if fits { with } else { room };
+        !fits
+    };
+    all.iter().filter(may_miss).collect()
+}
+
+/// The first `NAMED` of NAMES, for a person.
+fn named(names: &[String]) -> String {
+    let shown = names[..names.len().min(NAMED)].join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => shown,
+        n => format!("{shown} and {n} more"),
     }
-    out
+}
+
+/// The warning for the btrfs UUID that not all its snapshots may fit: WHAT, why, and
+/// WHICH will be missing.
+fn short_text(uuid: &str, what: &str, why: &str, which: &str) -> String {
+    format!(
+        "btrfs {uuid}: WARNING: {what}: {why}.  Load restores the live system first, then the snapshots, the newest first; one that finds no room is left out, and the next older one is tried.  {which}.  The restore goes on without those, names them at its end and ends with exit status 7; they stay in the backup.  Restore to a bigger disk to have them all"
+    )
+}
+
+/// That warning's note: PATHS may be missing, and with all of them MOST bytes of SIZE
+/// are needed.
+fn short_note(uuid: &str, text: String, paths: Vec<Value>, most: u64, size: u64) -> Note {
+    Note::new(NoteCode::SnapshotsMayNotFit, text)
+        .with("fstype", "btrfs")
+        .with("id", uuid)
+        .with("snapshots", Value::Arr(paths))
+        .with("needed_bytes", most)
+        .with("most_bytes", size)
 }
 
 /// Whether the mount options OPTS compress what is written.
@@ -337,10 +379,9 @@ impl Builder<'_> {
             })
     }
 
-    /// `space` of the btrfs FS, which FORMAT makes.
-    fn btrfs_space(&mut self, fs: &Value, format: &[Cmd]) -> Option<Doubt> {
-        let uuid = fs.get_str("uuid")?.to_string();
-        // (None: made another type, or nothing is made on it.)
+    /// How much the btrfs FS holds, which FORMAT makes.  (None: made another type, or
+    /// nothing is made on it.)
+    fn btrfs_holds(&self, fs: &Value, format: &[Cmd]) -> Option<Holds> {
         let sb = self.btrfs_super(fs)?;
         let devices: Vec<&str> = fs
             .arr_at(&["devices"])
@@ -350,8 +391,17 @@ impl Builder<'_> {
         if devices.is_empty() || devices.iter().any(|d| self.names.dev(d).is_none()) {
             return None;
         }
-        let raw: Option<u64> = sum(devices.iter().map(|d| self.made_bytes(d)));
-        let raw = raw?;
+        let targets = &self.names.mapping.target_bytes;
+        let whole = |d: &str| targets.iter().find(|(src, _)| src == d).map(|t| t.1);
+        let all = devices.iter().map(|d| {
+            // (LUKS or an md array on whole disks is as big as those make it.)
+            if self.layout.slaves(d).is_empty() {
+                self.made_bytes(d).or_else(|| whole(d))
+            } else {
+                self.bytes_here(d, 0)
+            }
+        });
+        let raw: u64 = sum(all)?;
         let n = devices.len() as u64;
         // As it is made, which isn't always as it was: of a mirror with a dead
         // disk, say.
@@ -363,17 +413,11 @@ impl Builder<'_> {
             let i = mkfs.iter().position(|a| a == flag)?;
             mkfs.get(i + 1).map(String::as_str)
         };
-        let data = copies(profile("-d"), n);
-        let size = scaled(raw, (data.1, data.0));
         // (mkfs.btrfs makes none so small: its own error to give.)
         if raw < super::seeds::LEAST {
             return None;
         }
-        let compressed = self.btrfs_compresses(fs);
-        let space = Space { fs };
-        let first = self.fs_on(devices[0]);
-        let (mounts, places) = self.placed(&|f: &str| f == first);
-        let used = sb.get("bytes_used").and_then(Value::as_u64);
+        let data = copies(profile("-d"), n);
         // What the source's could hold.  (fit.rs gives the whole's size anew, but
         // not its device's.)
         let had = sb.get_u64_lenient("num_devices").unwrap_or(n);
@@ -384,6 +428,55 @@ impl Builder<'_> {
             let (a, b) = copies(first.and_then(Value::as_str), had);
             scaled(t, (b, a))
         });
+        let (size, used) = (
+            scaled(raw, (data.1, data.0)),
+            sb.get("bytes_used").and_then(Value::as_u64),
+        );
+        // (What it said itself has all copies of the metadata, and is less.)
+        let mut mounts = self.layout.arr(&["storage", "mounts"]).iter();
+        let its = mounts.find(|m| m.get_str("device").is_some_and(|d| devices.contains(&d)));
+        let said = its.and_then(|m| m.get_u64("available_bytes"));
+        let free = |(t, u): (u64, u64)| t.saturating_sub(u).min(said.unwrap_or(u64::MAX));
+        let kept = reserve(size, old.zip(used).map(|was| (was.0, free(was))));
+        Some(Holds {
+            size,
+            data,
+            meta: copies(profile("-m"), n),
+            old,
+            used,
+            kept,
+            watched: kept.max(WATCHED_LEAST.min(size / 10)),
+        })
+    }
+
+    /// What stays free on the btrfs FS, which FORMAT makes, whatever becomes of the
+    /// snapshots that the system starts without.
+    pub(crate) fn keeps_free(&self, fs: &Value, format: &[Cmd]) -> Option<u64> {
+        // DECISION(free-space-kept): where not all btrfs snapshots fit, some space stays free for
+        // the system, and a snapshot that would use it is left out. Alternative: fill the disk.
+        // User, 2026-12-25.
+        self.btrfs_holds(fs, format).map(|h| h.watched)
+    }
+
+    /// `space` of the btrfs FS, which FORMAT makes.
+    fn btrfs_space(&mut self, fs: &Value, format: &[Cmd]) -> Option<Doubt> {
+        let uuid = fs.get_str("uuid")?.to_string();
+        let Holds {
+            size,
+            data,
+            meta,
+            old,
+            used,
+            kept,
+            watched,
+        } = self.btrfs_holds(fs, format)?;
+        let compressed = self.btrfs_compresses(fs);
+        let is_short = self.short.contains(&uuid);
+        // (Where the snapshots weren't all measured.)
+        let is_big = used.is_some_and(|u| u.saturating_add(watched) > size);
+        let space = Space { fs };
+        let first = self.fs_on(fs.arr_at(&["devices"]).first()?.as_str()?);
+        let (mounts, places) = self.placed(&|f: &str| f == first);
         let Some(live) = space.of(if compressed {
             "live_disk_bytes"
         } else {
@@ -393,37 +486,52 @@ impl Builder<'_> {
             // was measured: never refused for it.
             // (One no smaller than the source's, which held it, holds it too.)
             let smaller = old.is_none_or(|old| size < old);
+            let known = fs.at(&["space", "why"]).and_then(Value::as_str);
+            let why = known.map_or(
+                "the dump is older than bko-holt's figures for that".into(),
+                |w| format!("the dump couldn't measure it: {w}"),
+            );
             if let Some(used) = used.filter(|&u| smaller && u > size) {
-                let known = fs.at(&["space", "why"]).and_then(Value::as_str);
-                let why = known.map_or(
-                    "the dump is older than bko-holt's figures for that".into(),
-                    |w| format!("the dump couldn't measure it: {w}"),
-                );
                 self.coded_note(tight(
                     "btrfs", &uuid,
                     format!("btrfs {uuid}: WARNING: it may not fit: the source's file system had {} in use, its snapshots among them, and the one made here can hold {}; how much of that the live system needs isn't known ({why})", human(used), human(size)),
                     used, size,
                 ));
             }
+            if let Some(used) = used.filter(|_| is_short) {
+                let text = short_text(
+                    &uuid,
+                    "not all snapshots may fit",
+                    &format!(
+                        "the source's file system had {} in use, and the one made here can hold {}, of which {} stay free",
+                        human(used),
+                        human(size),
+                        human(watched)
+                    ),
+                    &format!("Which will be missing isn't known ({why})"),
+                );
+                self.coded_note(short_note(&uuid, text, vec![], used, size));
+            }
+            if is_big {
+                self.short.insert(uuid.clone());
+            }
             return sure_doubt(fs, &uuid, &space, compressed, size, mounts, places);
         };
         let doubt = sure_doubt(fs, &uuid, &space, compressed, size, mounts, places);
         if doubt.is_some() {
+            self.short.insert(uuid);
             return doubt;
         }
         let after = self.after(fs, compressed);
-        let own = after.made.iter().filter(|s| s.stays);
+        let own = after.made.iter().filter(|s| s.is_live);
         let more = own.fold(after.full, |(a, b), s| {
             (a.saturating_add(s.most), b.saturating_add(s.loose))
         });
         // (The files that didn't compress there are in LIVE in full.)
         let loose = space.of("live_bytes").unwrap_or(live).max(live);
         // The metadata, in what the data's profile makes of its copies.
-        let meta = copies(profile("-m"), n);
         let metadata = space.of("metadata_bytes").unwrap_or(0);
         let metadata = scaled(metadata, (meta.0 * data.1, meta.1 * data.0));
-        let was = old.zip(used).map(|(t, u)| (t, t.saturating_sub(u)));
-        let kept = reserve(size, was);
         let how = if compressed {
             ", compressed as it was on the source or not at all"
         } else {
@@ -431,7 +539,8 @@ impl Builder<'_> {
         };
         let need = live.saturating_add(metadata).saturating_add(more.0);
         let need_all = loose.saturating_add(metadata).saturating_add(more.1);
-        if need.saturating_add(kept) > size {
+        let is_tight = need.saturating_add(kept) > size;
+        if is_tight {
             let with = if more.1 == 0 {
                 String::new()
             } else {
@@ -440,22 +549,19 @@ impl Builder<'_> {
                     range(more.0, more.1)
                 )
             };
-            let others = if after.made.is_empty() {
-                ""
-            } else {
-                "  Snapshots that find no room are left out, and the run names them at its end."
-            };
             let text = format!(
-                "btrfs {uuid}: WARNING: the live system may not fit: its files take about {}{how}{with}, and the metadata {}; the file system made here can hold {}, of which {} should stay free.  If there is no room for the live system, the restore stops before the system can start.{others}  Restore to a bigger disk to be sure",
+                "btrfs {uuid}: WARNING: the live system may not fit: its files take about {}{how}{with}, and the metadata {}; the file system made here can hold {}, of which {} should stay free.  If there is no room for the live system, the restore stops before the system can start.  Restore to a bigger disk to be sure",
                 range(live, loose),
                 human(metadata),
                 human(size),
                 human(kept)
             );
             self.coded_note(tight("btrfs", &uuid, text, need, size));
-            return None;
         }
-        self.snapshots_note(&uuid, &after, &[need, need_all, kept, size]);
+        if !is_tight || !after.late.is_empty() {
+            let used = used.filter(|_| is_big && after.unknown > 0);
+            self.snapshots_note(&uuid, &after, &[need, need_all, watched, size], used);
+        }
         None
     }
 
@@ -465,6 +571,7 @@ impl Builder<'_> {
         let plan = fs.get_str("uuid").and_then(|u| self.btrfs.get(u));
         let plan = plan.cloned().unwrap_or_default();
         let live = self.live_shared(fs, &plan);
+        let is_short = { fs.get_str("uuid") }.is_some_and(|u| self.short.contains(u));
         let list = fs.arr_at(&["subvolumes"]);
         let known: BTreeMap<String, &Value> = list
             .iter()
@@ -480,32 +587,75 @@ impl Builder<'_> {
             }
         };
         let mut out = After::default();
-        // Those filled in place come first, and a slot's own subvolumes with it.
-        let filled = plan.filled.iter().map(|f| (&f.path, vec![], &f.live.1));
+        // The live system's come first (`Snapshots::all`), and of both those filled in
+        // place; and a slot's own subvolumes with it.
+        let filled = plan.filled.iter().map(|f| (&f.path, vec![]));
         let shared = plan.shared.iter().map(|s| {
             let kids = s.children.iter().map(|c| &c.path).collect();
-            (&s.path, kids, &s.base)
+            (&s.path, kids)
         });
-        let all: Vec<(&String, Vec<&String>, &String)> = filled.chain(shared).collect();
-        for (path, kids, _) in &all {
-            let all_of = |of: &dyn Fn(&Value, &str) -> Option<u64>, k| {
-                let its = std::iter::once(*path).chain(kids.iter().copied());
-                sum(its.map(|p| of(known.get(p)?, k)))
+        let mut all: Vec<Made<'_>> = filled.chain(shared).collect();
+        all.sort_by_key(|(path, _)| !live.contains(*path));
+        let all_of = |of: &dyn Fn(&Value, &str) -> Option<u64>, k, (path, kids): &Made<'_>| {
+            let its = std::iter::once(path).chain(kids);
+            sum(its.map(|p| of(known.get(*p)?, k)))
+        };
+        // What the dump took each to be made from; an older one doesn't say, and went by
+        // the source's order.
+        let made_from = |path: &String| -> Option<&String> {
+            if let Some(id) = known.get(path).and_then(|v| of(v, "made_from")) {
+                let mut its = known.iter().filter(|(_, v)| v.get_u64("id") == Some(id));
+                return its.next().map(|(p, _)| p);
+            }
+            let filled = plan.filled.iter().find(|f| f.path == *path);
+            let shared = plan.get(path).map(|s| &s.source_base);
+            shared.or(filled.map(|f| &f.live.1))
+        };
+        for its in &all {
+            // Made from another one here, it may also get what that of the dump's had to
+            // get, and so on; but no more than all its files.
+            let (path, _) = its;
+            let is_live = live.contains(*path);
+            if !is_live {
+                out.late.push((*path).clone());
+            }
+            let base = plan.get(path).map(|s| &s.base);
+            // (With the newest first, one before it that isn't live may have found no room:
+            // then it is made from what that would have been.)
+            let may_lack = |b: &String| is_short && !is_live && !live.contains(b);
+            let others = std::iter::successors(made_from(path), |b| made_from(b))
+                .take_while(|b| Some(*b) != base || may_lack(b))
+                .map_while(|b| all.iter().find(|(p, _)| *p == b));
+            // (A damaged dump may have a ring of them.)
+            let others: Vec<&Made<'_>> = others.take(all.len()).collect();
+            let most_of = |of: &dyn Fn(&Value, &str) -> Option<u64>, others: &[&Made<'_>]| {
+                let own = all_of(of, "adds_most", its)?;
+                let more = sum(others.iter().map(|x| all_of(of, "adds_most", x)));
+                let all = more.map_or(u64::MAX, |more| own.saturating_add(more));
+                Some(all.min(all_of(of, "full", its).unwrap_or(all)).max(own))
             };
-            let Some((least, most)) = all_of(&figure, "adds").zip(all_of(&figure, "adds_most"))
-            else {
+            let both = |others: &[&Made<'_>]| {
+                let most = most_of(&figure, others)?;
+                Some((most, most_of(&loose, others).unwrap_or(most).max(most)))
+            };
+            // (With the newest first, a file that several have counts once in the sum.)
+            let once = if is_short && !is_live {
+                &[][..]
+            } else {
+                &others
+            };
+            let all = all_of(&figure, "adds", its).zip(both(once));
+            let Some(((least, (most, loose)), up_to)) = all.zip(both(&others)) else {
                 out.unknown += 1;
                 continue;
             };
-            let is_base = all
-                .iter()
-                .any(|(p, _, base)| base == path && live.contains(*p));
             out.made.push(Snapshot {
                 path: (*path).clone(),
                 least,
                 most,
-                loose: all_of(&loose, "adds_most").unwrap_or(most).max(most),
-                stays: live.contains(*path) || is_base,
+                loose,
+                up_to,
+                is_live,
             });
         }
         // The rest that the backup has.
@@ -513,7 +663,7 @@ impl Builder<'_> {
             let flag = |k: &str| v.at(&["space", k]).and_then(Value::as_bool);
             let is_made = all
                 .iter()
-                .any(|(p, kids, _)| *p == path || kids.contains(&path));
+                .any(|(p, kids)| *p == path || kids.contains(&path));
             let skipped = self.not_made_kind(fs, v).is_some();
             if flag("seen") == Some(true) && flag("live") == Some(false) && !is_made && !skipped {
                 let (a, b) = (figure(v, "full"), loose(v, "full"));
@@ -525,13 +675,15 @@ impl Builder<'_> {
     }
 
     /// Whether the snapshots AFTER fit beside the live system: what that NEEDs, what
-    /// should stay free (KEPT) and the SIZE of it all.
-    /// (NEED_ALL: if nothing compresses.)
+    /// stays free (KEPT) and the SIZE of it all.
+    /// (NEED_ALL: if nothing compresses.)  USED: what the source had in use, where not all
+    /// were measured and that is too much.
     fn snapshots_note(
         &mut self,
         uuid: &str,
         after: &After,
         &[need, need_all, kept, size]: &[u64; 4],
+        used: Option<u64>,
     ) {
         let unknown = match after.unknown {
             0 => String::new(),
@@ -539,75 +691,77 @@ impl Builder<'_> {
                 "; how much {n} of its snapshots hold isn't known, as the dump's time ran out before it had measured them, so they may not fit"
             ),
         };
-        let others: Vec<&Snapshot> = after.made.iter().filter(|s| !s.stays).collect();
-        if others.is_empty() {
-            self.notes.push(format!("btrfs {uuid}: the live system takes about {}; the file system made here can hold {}{unknown}", range(need, need_all), human(size)));
-            return;
-        }
-        let room = size - kept - need;
+        let others: Vec<&Snapshot> = after.made.iter().filter(|s| !s.is_live).collect();
         let sum_of = |of: fn(&Snapshot) -> u64| {
             let all = others.iter().map(|s| of(s));
             all.fold(0, u64::saturating_add)
         };
         let (least, most) = (sum_of(|s| s.least), sum_of(|s| s.most));
-        let loose = sum_of(|s| s.loose);
-        if most <= room {
-            self.notes.push(format!("btrfs {uuid}: the live system takes about {}, and {} snapshots {} more; the file system made here can hold {}{unknown}", range(need, need_all), others.len(), range(least, loose), human(size)));
+        let need_them = range(least, sum_of(|s| s.loose));
+        let room = size.saturating_sub(kept).checked_sub(need);
+        // (NEED has the live ones already, by their most.)
+        let own = after.made.iter().filter(|s| s.is_live);
+        let all_room = own.fold(room.unwrap_or(0), |n, s| n.saturating_add(s.up_to.0));
+        let over = missing(&after.made, all_room);
+        if room.is_some() && over.is_empty() && used.is_none() || after.late.is_empty() {
+            let more = match others.len() {
+                0 => String::new(),
+                n => format!(", and {n} snapshots {need_them} more"),
+            };
+            let newest = if self.short.contains(uuid) {
+                ".  Load makes the newest snapshots first"
+            } else {
+                ""
+            };
+            self.notes.push(format!("btrfs {uuid}: the live system takes about {}{more}; the file system made here can hold {}{unknown}{newest}", range(need, need_all), human(size)));
             return;
         }
-        // (NEED has the live ones already, by their most.)
-        let own = after.made.iter().filter(|s| s.stays);
-        let all_room = own.fold(room, |n, s| n.saturating_add(s.most));
-        // (Load keeps nothing free yet.)
-        let never = missing(&after.made, all_room.saturating_add(kept), |s| s.least);
-        let maybe = missing(&after.made, all_room, |s| s.most);
-        let over: Vec<&Snapshot> = others
-            .iter()
-            .filter(|s| never.contains(&s.path.as_str()) || maybe.contains(&s.path.as_str()))
-            .copied()
-            .collect();
-        let names = over.iter().take(NAMED).map(|s| {
-            let how = if never.contains(&s.path.as_str()) {
-                "won't be there"
-            } else {
-                "may be missing"
-            };
-            format!("{} ({how}: {})", s.path, range(s.least, s.loose))
-        });
-        let shown = names.collect::<Vec<_>>().join(", ");
-        let more = match over.len().saturating_sub(NAMED) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
         // DECISION(snapshots-may-not-fit): btrfs snapshots that may not fit are only named, before
         // the erase and at the end. Alternative: refuse, or let the user pick which to restore.
         // User, 2026-12-25.
-        let what = if others.len() == 1 {
-            "the snapshot may not fit".to_string()
-        } else {
-            format!("not all {} snapshots may fit", others.len())
+        let what = match after.late.len() {
+            1 => "the snapshot may not fit".to_string(),
+            n => format!("not all {n} snapshots may fit"),
         };
-        let gives = if after.made.iter().any(|s| s.stays) {
-            "  If a snapshot that the live system needs finds no room, the oldest of the others are deleted again for it."
-        } else {
-            ""
+        let needs = match others.len() {
+            0 => String::new(),
+            _ => format!(", and the snapshots need {need_them}"),
         };
-        let text = format!(
-            "btrfs {uuid}: WARNING: {what}: the file system made here can hold {}; the live system takes about {}, and {} should stay free.  That leaves {}, and the snapshots need {}.  Load restores the live system first, then the snapshots in the order in which the source made them, till the disk is full.{gives}  By the estimate these will or may be missing: {shown}{more}{unknown}.  The restore goes on without them, names them at its end and ends with exit status 7; they stay in the backup.  Restore to a bigger disk to have them all",
+        let had = used.map_or_else(String::new, |used| {
+            format!("; the source's file system had {} in use", human(used))
+        });
+        let why = format!(
+            "the file system made here can hold {}; the live system takes about {}, and {} stay free.  That leaves {}{needs}{unknown}{had}",
             human(size),
             range(need, need_all),
             human(kept),
-            human(room),
-            range(least, loose)
+            human(room.unwrap_or(0)),
         );
-        let paths: Vec<Value> = over.iter().map(|s| Value::from(s.path.as_str())).collect();
-        let n = Note::new(NoteCode::SnapshotsMayNotFit, text)
-            .with("fstype", "btrfs")
-            .with("id", uuid)
-            .with("snapshots", Value::Arr(paths))
-            .with("needed_bytes", need.saturating_add(most))
-            .with("most_bytes", size);
-        self.coded_note(n);
+        let (paths, which) = if room.is_none() {
+            let which = format!(
+                "By the estimate there is no room for any of them: {}",
+                named(&after.late)
+            );
+            (after.late.clone(), which)
+        } else if over.is_empty() {
+            (vec![], "Which will be missing isn't known".into())
+        } else {
+            let names = { over.iter() }.map(|s| format!("{} (up to {})", s.path, human(s.up_to.1)));
+            let shared = match over.len() {
+                1 => "",
+                _ => ".  What several of them share counts for each, so some of these may be there",
+            };
+            let which = format!(
+                "By the estimate these may be missing: {}{shared}",
+                named(&names.collect::<Vec<_>>())
+            );
+            (over.iter().map(|s| s.path.clone()).collect(), which)
+        };
+        let text = short_text(uuid, &what, &why, &which);
+        let paths = paths.into_iter().map(Value::from).collect();
+        let all = need.saturating_add(most).max(used.unwrap_or(0));
+        self.coded_note(short_note(uuid, text, paths, all, size));
+        self.short.insert(uuid.to_string());
     }
 
     /// The most that the ZFS pool P can hold as the plan makes it: all of its
@@ -1145,5 +1299,50 @@ impl Sum {
             return Err("some of its files are marked for compression, so nobody can say how much they take".into());
         }
         Ok(self.sums)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Three snapshots, and files of 1, 4 and 9 that some of them have: with the newest
+    /// first, or one before it, one that finds no room is named, whatever they share.  The dump counted a
+    /// file for the first that has it and isn't made from one that does.
+    #[test]
+    fn those_that_find_no_room_are_named() {
+        let files = [1u64, 4, 9];
+        let orders = [[2, 1, 0], [0, 2, 1], [1, 2, 0]];
+        let all = (0..512).flat_map(|n| (0..20).map(move |room| (n, room)));
+        for ((n, room), order) in all.flat_map(|x| orders.map(|order| (x, order))) {
+            let has = |s: usize, f: usize| s < 3 && n >> (3 * f + s) & 1 == 1;
+            // What S takes, made from BASE.
+            let takes = |s: usize, base: usize| -> u64 {
+                let its = (0..3).filter(|&f| has(s, f) && !has(base, f));
+                its.map(|f| files[f]).sum()
+            };
+            let adds = [0, 1, 2].map(|s| takes(s, s.wrapping_sub(1)));
+            let all = order.map(|s| {
+                let (own, most) = (adds[s], adds[..=s].iter().sum());
+                Snapshot {
+                    path: s.to_string(),
+                    least: own,
+                    most: own,
+                    loose: own,
+                    up_to: (most, most),
+                    is_live: false,
+                }
+            });
+            let said = missing(&all, room);
+            let (mut left, mut base) = (room, usize::MAX);
+            for (s, x) in order.into_iter().zip(&all) {
+                if takes(s, base) <= left {
+                    left -= takes(s, base);
+                    base = s;
+                } else {
+                    assert!(said.contains(&x), "{s} of {all:?} in {room}: {said:?}");
+                }
+            }
+        }
     }
 }

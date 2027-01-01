@@ -252,6 +252,11 @@ impl Builder<'_> {
     }
 }
 
+/// Target T's os-prober, which `os_prober_off` binds T's true over.
+pub(crate) fn os_prober_at(t: &str) -> String {
+    format!("{t}/usr/bin/os-prober")
+}
+
 /// The `sh -c` scripts that turn os-prober off under target T for
 /// grub2-mkconfig (true bound over it) and on again; T and the paths in it
 /// shell-quoted (a word with nothing to quote stays bare).  With `BIN_TRUE`
@@ -260,7 +265,7 @@ impl Builder<'_> {
 pub(crate) fn os_prober_off(t: &str, bin_true: bool) -> (String, String) {
     // autorewritten
     let q = super::shell_quote;
-    let path = format!("{t}/usr/bin/os-prober");
+    let path = os_prober_at(t);
     let prober = q(&path);
     let usr_true = q(&format!("{t}/usr/bin/true"));
     let off = if bin_true {

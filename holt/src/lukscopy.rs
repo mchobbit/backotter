@@ -36,6 +36,7 @@
 use crate::bytes::{ByteSource, FileSource, be16, be32, be64, sub};
 use crate::json::Value;
 use crate::luksheader::{copy_content, header_copy};
+use crate::memfile::{anonymous, path, shown_in_proc};
 use crate::sys::Sys;
 use std::fs::File;
 
@@ -444,7 +445,7 @@ fn take<S: ByteSource>(open: &dyn Fn() -> std::io::Result<S>) -> (Option<Seen>, 
         };
         match copy {
             Err(NoCopy::Changing) => std::thread::sleep(std::time::Duration::from_millis(200)),
-            copy => return (last, copy.and_then(shown_in_proc)),
+            copy => return (last, copy.and_then(|f| Ok(shown_in_proc(f)?))),
         }
     }
     (last, Err(NoCopy::Changing))
@@ -470,7 +471,7 @@ fn steady_copy<S: ByteSource>(src: &S, header: &Seen, open: &dyn Fn() -> std::io
 fn private_copy(src: &dyn ByteSource, n: u64) -> Result<File, NoCopy> {
     // autorewritten
     use std::io::Write;
-    let mut f = anonymous()?;
+    let mut f = anonymous(c"bko-luks-header")?;
     for (at, len) in pieces(0..n, 1 << 20) {
         let piece = match src.read_exact_at(at, len) {
             Some(piece) => piece,
@@ -544,55 +545,6 @@ fn read_back(f: &File, at: u64, n: usize) -> std::io::Result<Vec<u8>> {
     let mut b = vec![0; n];
     f.read_exact_at(&mut b, at)?;
     Ok(b)
-}
-
-/// The path cryptsetup opens F by, a process of its own: bko-holt's
-/// descriptor, which it doesn't inherit.
-fn path(f: &File) -> String {
-    use std::os::fd::AsRawFd;
-    format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd())
-}
-
-/// F, if its `path` is F, as cryptsetup will see it: a /proc of another pid
-/// namespace, or none, has something else there, or nothing.
-fn shown_in_proc(f: File) -> Result<File, NoCopy> {
-    use std::os::unix::fs::MetadataExt;
-    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-    match (f.metadata().map(id), std::fs::metadata(path(&f)).map(id)) {
-        (Ok(ours), Ok(there)) if ours == there => Ok(f),
-        _ => Err(NoCopy::Other("/proc doesn't show this process".into())),
-    }
-}
-
-/// A new empty file in RAM with no name, mode 0600, not inherited.
-#[cfg(target_os = "linux")]
-fn anonymous() -> std::io::Result<File> {
-    // autorewritten
-    use std::os::fd::FromRawFd;
-    use std::os::raw::{c_char, c_int, c_uint};
-    use std::os::unix::fs::PermissionsExt;
-    // SAFETY: the declaration matches libc's memfd_create(2).
-    unsafe extern "C" {
-        fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
-    }
-    const CLOEXEC: c_uint = 1;
-    // Linux 6.3's, which vm.memfd_noexec=2 asks for; EINVAL before.
-    const NOEXEC_SEAL: c_uint = 8;
-    let fd = [CLOEXEC | NOEXEC_SEAL, CLOEXEC]
-        .into_iter()
-        // SAFETY: a valid NUL-terminated name.
-        .map(|flags| unsafe { memfd_create(c"bko-luks-header".as_ptr(), flags) })
-        .find(|&fd| fd >= 0)
-        .ok_or_else(std::io::Error::last_os_error)?;
-    // SAFETY: a descriptor just made, owned by nothing else.
-    let f = unsafe { File::from_raw_fd(fd) };
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok(f)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn anonymous() -> std::io::Result<File> {
-    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Whether D is a dm device cryptsetup puts between a LUKS2 mapping and the
@@ -1795,7 +1747,7 @@ mod tests {
         // autorewritten
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
-        let f = anonymous().unwrap();
+        let f = anonymous(c"bko-luks-header").unwrap();
         let m = f.metadata().unwrap();
         assert_eq!((m.len(), m.permissions().mode() & 0o7777), (0, 0o600));
         assert_eq!(std::fs::read_link(path(&f)).unwrap().to_str(), Some("/memfd:bko-luks-header (deleted)"));

@@ -163,9 +163,9 @@ How to restore
 
   1. Start the PC from the stick.
   2. On the Linux stick, choose "Restore this PC", or use the rescue program
-     as below.  On the FreeBSD stick, press Enter: the rescue program starts
-     and lists the backups by computer and date.  (Item 6 of BackOtter's menu,
-     "Restore this PC", starts it too.)
+     as below.  On the FreeBSD stick, choose "Restore this PC" too, with
+     Enter: the rescue program starts and lists the backups by computer and
+     date.  (Item 6 of BackOtter's menu, "Restore this PC", starts it too.)
   3. Pick a backup and type its password.  One that wasn't checked is marked
      "unchecked", and one that lacks something "incomplete".
   4. Pick the disk to restore to.  EVERYTHING ON THAT DISK IS ERASED.  The
@@ -178,10 +178,11 @@ and says if they differ.
 
 Starting by itself: backotter/boot.env
 
-The Linux stick's boot menu waits for a key; it never starts anything on its
-own.  For a machine with no screen or keyboard, reached only over the
-network, boot.env names one menu entry to start after a few seconds.  Write
-it with bko-holt, not a text editor (it is a fixed 1024-byte block).
+Both sticks' boot menus wait for a key; they never start anything on their
+own.  The FreeBSD stick has no setting to change that.  On the Linux stick,
+for a machine with no screen or keyboard, reached only over the network,
+boot.env names one menu entry to start after a few seconds.  Write it with
+bko-holt, not a text editor (it is a fixed 1024-byte block).
 
 bko-holt writes it only from Linux started off this very stick: it finds
 the partition through the disk the running system was started from, so it

@@ -488,6 +488,7 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
 # The first screen of BackOtter's menu in FreeBSD's loader (stick/freebsd/loader/backotter.lua).
+LOADER_WAIT_S = 60   # Firmware and loader take some 10 s of it.
 LOADER_ROWS = ("[R] Restore this PC", "[U] Back up this PC to this stick", "[O] Other Options...")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
 # --boot-env's first boot, under BIOS and UEFI (NOISE_MODES; amd64): what a COM port with nothing
@@ -1164,6 +1165,17 @@ def loader_menu_check(log: bytes, test_copy: bool) -> tuple[str, bool, str]:
     missing = [t for t in LOADER_ROWS if t.encode() not in g]
     return ("loader-menu", not missing, "not on the serial line: " + ", ".join(missing) if missing
             else "BackOtter's menu on the serial line, in the place of FreeBSD's")
+
+
+def loader_waits(con: "Console", sock: str) -> tuple[str, bool, str]:
+    """loader-waits: BackOtter's menu in a FreeBSD release image starts nothing by itself (the test copy's does,
+    after 3 s).  LOADER_WAIT_S s without a key, then Enter by QMP on SOCK."""
+    try:
+        con.expect(KERNEL_START, MENU, LOGIN, FAILURE, timeout=LOADER_WAIT_S, nudge="")
+    except TimeoutError:
+        qmp(sock, "send-key", {"keys": [{"type": "qcode", "data": "ret"}]})
+        return "loader-waits", True, f"nothing started in {LOADER_WAIT_S} s without a key; then Enter"
+    return "loader-waits", False, f"the system started within {LOADER_WAIT_S} s, without a key"
 
 
 def splash_shutdown(con: "Console", proc: subprocess.Popen, screens: "Screens", platform: str) -> tuple[str, bool, str]:
@@ -2249,7 +2261,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             if repo:
                 seed, repo_disk, repo_sha = repo_setup(img, tmp)
                 patches += seed
-            if ram == "toram" or screen:
+            waits = platform == "freebsd" and not is_test_copy(img, platform)
+            if ram == "toram" or screen or waits:
                 more += ["-qmp", f"unix:{sock},server=on,wait=off"]
             if swap:
                 more = swap_disk(tmp) + more
@@ -2288,6 +2301,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                       f"{sum(1 for f in screens.frames if f['png'])} kept as PNGs in {screens.out}")
                 print("  note: QEMU stopped, not powered off: emergency mode has no shell on the serial line")
                 return all_ok
+            if waits:
+                host.append(loader_waits(con, sock))
             noisy, got, grub_t = None, None, None
             if noise:
                 noisy, got = serial_noise(con, log_path, host, noise, timeout)

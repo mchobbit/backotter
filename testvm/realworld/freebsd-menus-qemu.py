@@ -24,6 +24,9 @@ Cases (MODE: bios or uefi):
   item5:MODE     the same stick, whose countdown runs out: the rescue and no
                  backup.  Then the other way that the README gives:
                  bko-rescue's shell, menu, item 5
+  wait:MODE      the release image's settings: BackOtter's boot screen starts
+                 nothing by itself in 60 s, then Enter starts the rescue; and
+                 without it, FreeBSD's menu still starts the rescue by itself
   screen:MODE    the same as menu with the release image's loader.conf, on the screen
                  (WORK/screen-MODE-*.ppm): the serial
                  console says that the backup runs on ttyv0
@@ -151,11 +154,13 @@ class Bench:
             v.ok("n=$(wc -l </boot/loader.conf); head -n $((n - 1 - $(wc -l </tmp/x/test))) /boot/loader.conf >/tmp/lc.head; cat /tmp/lc.head /tmp/x/release >/boot/loader.conf; sync")
             v.poweroff()
 
-    def make_whole(self) -> Path:
-        """The same with BackOtter's boot screen, as in the image that users get."""
-        img = self.work / "whole.img"
+    def make_whole(self, release: bool = False) -> Path:
+        """The same with BackOtter's boot screen, as in the test copy, or as in the image that users get."""
+        img = self.work / ("whole-release.img" if release else "whole.img")
+        if release:
+            self.make_release()
         if not img.exists():
-            sparse_copy(self.test, img)
+            sparse_copy(self.release if release else self.test, img)
             with Vm(img, self.work / "prepare.log") as v:
                 v.shell()
                 v.ok("mount -u -o rw / && mv /boot/lua/backotter.aside /boot/lua/backotter.lua && sync")
@@ -306,6 +311,24 @@ def case_item5(b: Bench, mode: str) -> None:
     untouched(st)
 
 
+def case_wait(b: Bench, mode: str) -> None:
+    pc = b.pc("freebsd15-ufs", f"wait-{mode}")
+    with b.vm(b.stick(f"wait-{mode}", b.make_whole(True)), [pc], mode) as v:
+        name, ok, detail = BT.loader_waits(v.con, v.qmp_path)
+        shown = v.con.buf
+        print(name, detail, flush=True)
+        check(ok, detail)
+        check(b"Starting in" not in shown and b"Space" not in shown, plain(shown.decode(errors="replace"))[-1500:])
+        t = Seen(v).to(BT.RESCUE_FIRST, 300)
+        check("backing this PC up" not in t, "Enter started a backup")
+        v.cut()
+    with b.vm(b.stick(f"wait-{mode}", b.release), [pc], mode) as v:   # FreeBSD's menu, and no key.
+        t = Seen(v).to(BT.RESCUE_FIRST, 300)
+        check("backing this PC up" not in t, "FreeBSD's menu started a backup")
+        unwritten(v)
+        v.cut()
+
+
 def gone(v: Vm, secs: int = 150) -> bool:
     """Whether the PC goes off, its console read all the while."""
     end = time.monotonic() + secs
@@ -330,7 +353,7 @@ def case_screen(b: Bench, mode: str) -> None:
         time.sleep(0.3)
     with b.vm(st, [pc], mode) as v:
         time.sleep(6 if mode == "bios" else 9)
-        for i in range(12):   # The countdown is 10 s: a key that isn't in the menu stops it.
+        for i in range(12):   # FreeBSD's countdown is 10 s: a key that isn't in the menu stops it.
             key("x")
             time.sleep(1)
         shot(v, b, f"screen-{mode}-loader")

@@ -150,7 +150,7 @@ class VmPair(Case):
             for x in (a, b):
                 self.assertTrue(x.endswith(b"\n") and b"\0" not in x)
             live = [x for x in a.splitlines() if not x.startswith(b"#")]
-            self.assertEqual([x.split(b"=")[0] for x in live], [{"freebsd": b"autoboot_delay", "netbsd": b"timeout"}[p]])
+            self.assertEqual(live, {"freebsd": [b'autoboot_delay="10"', b'bko_menu_delay="NO"'], "netbsd": [b"timeout=5"]}[p])
             self.assertRegex(b, {"freebsd": rb'(?m)^console="comconsole,', "netbsd": rb"(?m)^consdev=com0,"}[p])
 
     def test_the_real_build_sh_ends_its_file_so_with_and_without_test(self):

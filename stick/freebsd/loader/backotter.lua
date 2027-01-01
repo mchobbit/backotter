@@ -648,9 +648,10 @@ local function count_down(seconds)
 end
 
 function M.run()
-	-- As FreeBSD's menu.run() reads it.
-	local delay = loader.getenv("autoboot_delay")
-	delay = not (delay and delay:lower() == "no") and (tonumber(delay) or 10) or nil
+	-- The menu waits for a key, as the Linux stick's does, unless the image sets bko_menu_delay to a number of seconds
+	-- (-1: none, not even the menu).  autoboot_delay isn't ours: it is for FreeBSD's menu and for the loader's own
+	-- C code, which start the stick by themselves when this menu can't come.
+	local delay = tonumber(loader.getenv("bko_menu_delay") or "")
 
 	-- The little turning bar would show in the pictures while the loader reads them.
 	loader.setenv("twiddle_divisor", "1000000")
@@ -682,13 +683,19 @@ end
 
 -- Puts this menu in the place of FreeBSD's, for the loader's start and for its command "menu".
 function M.install(theirs)
-	local run = theirs.run
+	local run, delay = theirs.run, loader.getenv("autoboot_delay")
 	theirs.run = function()
 		local ok, err = pcall(M.run)
 		loader.setenv("twiddle_divisor", "16")
 		if not ok then
 			if all and all ~= "" then
 				loader.setenv("console", all)
+			end
+			-- FreeBSD's menu is to count down, also after prompt() has set this to NO.
+			if delay then
+				loader.setenv("autoboot_delay", delay)
+			else
+				loader.unsetenv("autoboot_delay")
 			end
 			printc(CSI .. "0m" .. CSI .. "H" .. CSI .. "J")
 			print("BackOtter's boot screen stopped: " .. tostring(err))

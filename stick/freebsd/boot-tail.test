@@ -1,3 +1,4 @@
 autoboot_delay="3"
+bko_menu_delay="3"
 comconsole_speed="115200"
 console="comconsole,vidconsole,efi"

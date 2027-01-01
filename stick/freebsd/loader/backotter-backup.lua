@@ -6,7 +6,7 @@
 --
 -- Either boots the same system with bko.stick-backup=1 in the kernel's
 -- environment, which BackOtter's console reads (stick/bsd/console).  The
--- default, by Enter or when the countdown ends, stays the rescue.
+-- default, by Enter or where a countdown ends, stays the rescue.
 
 local core = require("core")
 

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 STICK = TESTS.parent.parent.parent / "stick"
@@ -258,6 +259,24 @@ class BootTest(unittest.TestCase):
             for which in ("release", "test"):
                 img.write_bytes(b"\0" * 5000 + (STICK / "freebsd" / f"boot-tail.{which}").read_bytes() + b"\0" * 5000)
                 self.assertEqual(BT.is_test_copy(str(img), "freebsd"), which == "test")
+
+    def test_the_menu_waits_in_the_release_image_and_counts_in_the_test_copy(self):
+        """FreeBSD's menu and the loader's own C code, for when ours can't come, count in both."""
+        def tail(which):
+            return dict(re.findall(r'(?m)^(\w+)="(.*)"$', (STICK / "freebsd" / f"boot-tail.{which}").read_text()))
+        self.assertEqual(tail("release"), {"autoboot_delay": "10", "bko_menu_delay": "NO"})
+        self.assertEqual({k: v for k, v in tail("test").items() if "console" not in k}, {"autoboot_delay": "3", "bko_menu_delay": "3"})
+        # What loader-test.lua runs the menu with.
+        self.assertIn('pairs({ autoboot_delay = "10", bko_menu_delay = "NO",', LOADER_TEST.read_text())
+
+    def test_boot_test_waits_at_the_release_image_s_menu(self):
+        for got, ok in ((TimeoutError(), True), (0, False)):
+            con = mock.Mock(**{"expect.side_effect": [got]})
+            with mock.patch.object(BT, "qmp") as q:
+                name, good, detail = BT.loader_waits(con, "/sock")
+            self.assertEqual((name, good), ("loader-waits", ok), detail)
+            self.assertEqual(q.called, ok)   # Enter only where it waited.
+            self.assertGreater(con.expect.call_args.kwargs["timeout"], 30)
 
     def test_the_made_up_loader_is_typed_into_the_guest(self):
         script = BT.check_script("freebsd", "usb")

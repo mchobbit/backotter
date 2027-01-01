@@ -1,2 +1,3 @@
 autoboot_delay="10"
-# (Room for the test copy's serial console: see img_pair.py)
+bko_menu_delay="NO"
+# (Room for the test copy's serial console, by img_pair.py)

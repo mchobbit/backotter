@@ -27,10 +27,12 @@ end
 
 -- Runs the menu with ENV and the KEYS { second, bytes }...; what it did.  Keys that are left when it ends at the
 -- loader's prompt are for the menu again, as after the command "menu".  BROKEN: "kernel" (it can't be read),
--- "no kernel", "boot" (an error while it starts), "module", "code", "other menu" (FreeBSD's has no welcome.entries), or a part of a picture's path, which then can't be drawn.
+-- "no kernel", "boot" (an error while it starts), "module", "code", "prompt" (an error on the way to the loader's
+-- prompt), "second time" (an error when the menu comes again after that), "other menu" (FreeBSD's has no welcome.entries), or a part of a picture's path, which then can't be drawn.
 local function run(env, keys, broken)
 	local s = { env = {}, starts = {}, now = 0, booted = false, pictures = 0, tried = 0, text = "", freebsd = false, reboot = false, left = false }
-	for k, v in pairs({ autoboot_delay = "10", boot_multicons = "YES", kernel = "kernel", ["hw.uart.console"] = "io:1016,br:115200" }) do
+	-- As boot-tail.release has them (test_freebsd_boot_screen.py compares).
+	for k, v in pairs({ autoboot_delay = "10", bko_menu_delay = "NO", boot_multicons = "YES", kernel = "kernel", ["hw.uart.console"] = "io:1016,br:115200" }) do
 		s.env[k] = v
 	end
 	for k, v in pairs(env) do
@@ -94,7 +96,14 @@ local function run(env, keys, broken)
 		end,
 	}
 	_G.cli_execute_unparsed = function(c) assert(c == "boot"); core.boot() end
-	_G.print = function(t) s.text = s.text .. tostring(t) .. "\n" end
+	_G.print = function(t)
+		if broken == "prompt" then
+			assert(s.env.autoboot_delay == "NO")
+			broken = nil
+			error("an error on the way")
+		end
+		s.text = s.text .. tostring(t) .. "\n"
+	end
 	_G.printc = function(t)
 		local c = consoles()
 		local graphic = W and c:find("efi")
@@ -237,7 +246,10 @@ local function run(env, keys, broken)
 		package.loaded.core, package.loaded.config = core, {}
 		package.loaded.color = { highlight = function(t) return t end }
 	end
-	local menu = { run = function() s.freebsd = true end }
+	local menu = { run = function()
+		s.freebsd = true
+		assert(s.env.autoboot_delay == "10", "FreeBSD's menu doesn't start the stick by itself")
+	end }
 	if broken ~= "other menu" then
 		menu.welcome = { entries = function() return { { name = "one" }, { name = "two" } } end }
 	end
@@ -251,7 +263,11 @@ local function run(env, keys, broken)
 	local co = coroutine.create(function()
 		dofile(dir .. "/local.lua")
 		menu.run()
-		while queue[1] and not s.freebsd do
+		while (queue[1] or broken == "second time") and not s.freebsd do
+			if broken == "second time" then
+				assert(s.env.autoboot_delay == "NO")
+				core.isUEFIBoot = nil
+			end
 			menu.run()
 		end
 		s.left = true
@@ -288,15 +304,27 @@ local SIZES = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1152, 864 }, { 1280
     { 1920, 1440 }, { 2048, 1536 }, { 2160, 1440 }, { 2256, 1504 }, { 2560, 1080 }, { 2560, 1440 }, { 2560, 1600 }, { 2880, 1800 },
     { 3000, 2000 }, { 3440, 1440 }, { 3840, 2160 }, { 600, 1024 }, { 720, 1280 }, { 768, 1024 }, { 800, 1280 }, { 1080, 1920 }, { 1200, 1920 },
     { 1440, 2560 }, { 1600, 2560 } }
+-- Whether the menu showed a countdown: the plate, or the text versions' line.
+local function counted(s)
+	for name in pairs(s.seen) do
+		if name:find("^count") or name:find("^digit") then
+			return true
+		end
+	end
+	return s.text:find("Starting in", 1, true) ~= nil or s.text:find("Space", 1, true) ~= nil
+end
 for _, z in ipairs(SIZES) do
 	for _, font in ipairs({ { 8, 16 }, { 10, 18 }, { 12, 24 }, { 14, 28 }, { 16, 32 }, { 32, 64 } }) do
 		if z[1] // font[1] >= 80 and z[2] // font[2] >= 25 then
 			case(("pictures %dx%d with letters of %dx%d"):format(z[1], z[2], font[1], font[2]), function()
-				local s = run(screen(z[1], z[2], font[1], font[2]), TOUR)
-				assert(not s.freebsd, "FreeBSD's menu came")
-				assert(s.how == "boot" and s.booted == 18 and s.single and s.verbose and s.safe, "the keys did something else")
-				assert(s.pictures > 60, "too few pictures: " .. s.pictures)
-				assert(s.seen["night-1.png"], "no evening after the start")
+				for _, delay in ipairs({ "NO", "10" }) do	-- without the countdown's plate, and with it
+					local s = run(screen(z[1], z[2], font[1], font[2], { bko_menu_delay = delay }), TOUR)
+					assert(not s.freebsd, "FreeBSD's menu came")
+					assert(s.how == "boot" and s.booted == 18 and s.single and s.verbose and s.safe, "the keys did something else")
+					assert(s.pictures > 60, "too few pictures: " .. s.pictures)
+					assert(s.seen["night-1.png"], "no evening after the start")
+					assert(counted(s) == (delay == "10"), "the countdown's plate")
+				end
 			end)
 		end
 	end
@@ -321,12 +349,13 @@ case("any size: pictures that all fit, or text from the start", function()
 end)
 case("hardly upright: the countdown goes, and the menu and the greeting stay", function()
 	for _, z in ipairs({ { 640, 650, 8, 16 }, { 641, 670, 8, 32 }, { 660, 700, 8, 16 }, { 800, 1280, 8, 16 }, { 1080, 1920, 12, 24 } }) do
-		local s = run(screen(table.unpack(z)), { { 2, " " } })
+		local s = run(screen(z[1], z[2], z[3], z[4], { bko_menu_delay = "10" }), { { 2, " " } })
+		assert(counted(s))
 		assert(s.how == "waits" and s.card and s.hello and s.pictures > 20, z[1] .. "x" .. z[2] .. ": " .. s.pictures)
 	end
 end)
 case("10 bits a colour: text", function()
-	local s = run(screen(1920, 1080, 16, 32, { ["screen.depth"] = "30" }))
+	local s = run(screen(1920, 1080, 16, 32, { ["screen.depth"] = "30", bko_menu_delay = "10" }))
 	assert(s.how == "boot" and s.booted == 10 and s.pictures == 0 and not s.freebsd)
 end)
 
@@ -338,9 +367,18 @@ for name, env in pairs({ bios = { console = "vidconsole" }, ["bios and serial"] 
     ["uefi pictures without a serial port, the test copy"] = screen(1280, 800, 16, 32,
 	{ console = "comconsole,vidconsole,efi", ["hw.uart.console"] = false }),
     ["uefi pictures and serial"] = screen(1280, 800, 16, 32, { console = "comconsole efi" }) }) do
-	case(name .. ": starts by itself after 10 s", function()
+	case(name .. ": waits for a key, however long", function()
 		local s = run(env)
-		assert(s.how == "boot" and s.booted == 10 and not s.freebsd)
+		assert(s.how == "waits" and #s.starts == 0 and not s.freebsd and not counted(s))
+		for _, wait in ipairs({ 11, 3600 }) do
+			s = run(env, { { wait, "\r" } })
+			assert(s.how == "boot" and s.booted == wait and s.starts[1] == "rescue" and not counted(s))
+		end
+	end)
+	case(name .. ": starts by itself after 3 s where the image says so, as the test copy does", function()
+		env.bko_menu_delay = "3"
+		local s = run(env)
+		assert(s.how == "boot" and s.booted == 3 and s.starts[1] == "rescue" and not s.freebsd and counted(s))
 	end)
 end
 case("a screen too small for 80x25: FreeBSD's menu", function()
@@ -353,14 +391,17 @@ case("a BIOS PC's keys", function()
 	assert(s.how == "boot" and s.booted == 7 and s.safe and not s.single and s.pictures == 0, s.how)
 end)
 case("Space stops the countdown", function()
-	assert(run(screen(1920, 1080, 16, 32), { { 1, " " } }).how == "waits")
+	local s = run(screen(1920, 1080, 16, 32, { bko_menu_delay = "10" }), { { 1, " " } })
+	assert(s.how == "waits" and counted(s))
 end)
-case("autoboot_delay NO waits", function()
-	assert(run(screen(1920, 1080, 16, 32, { autoboot_delay = "NO" })).how == "waits")
-end)
-case("autoboot_delay -1 starts at once", function()
-	local s = run(screen(1920, 1080, 16, 32, { autoboot_delay = "-1" }))
-	assert(s.how == "boot" and s.booted == 0)
+case("bko_menu_delay: a number counts, -1 starts at once, all else waits; autoboot_delay says nothing here", function()
+	for delay, at in pairs({ ["10"] = 10, ["1"] = 1, ["-1"] = 0, ["NO"] = false, ["no"] = false, [""] = false, ["soon"] = false }) do
+		for _, theirs in ipairs({ "10", "-1", "NO" }) do
+			local s = run(screen(1920, 1080, 16, 32, { bko_menu_delay = delay, autoboot_delay = theirs }))
+			assert(s.how == (at and "boot" or "waits") and s.booted == at, delay .. ": " .. s.how)
+		end
+	end
+	assert(run(screen(1920, 1080, 16, 32, { bko_menu_delay = false })).how == "waits", "not set")
 end)
 case("reboot", function()
 	assert(run(screen(1920, 1080, 16, 32), { { 1, "e" } }).reboot)
@@ -370,9 +411,11 @@ case("Esc goes to the loader's prompt, which doesn't start by itself", function(
 	local s = run(screen(1920, 1080, 16, 32), { { 1, ESC } })
 	assert(s.left and not s.booted and not s.freebsd and s.env.autoboot_delay == "NO")
 end)
-case("a picture that can't be read: text instead, and it starts by itself", function()
-	local s = run(screen(1920, 1080, 16, 32), {}, "/otter-3")
-	assert(s.how == "boot" and s.booted == 10 and not s.freebsd and s.text:find("Restore this PC", 1, true))
+case("a picture that can't be read: text instead, and it still waits, or counts", function()
+	for delay, at in pairs({ ["NO"] = false, ["10"] = 10 }) do
+		local s = run(screen(1920, 1080, 16, 32, { bko_menu_delay = delay }), {}, "/otter-3")
+		assert(s.booted == at and not s.freebsd and s.text:find("Restore this PC", 1, true) and counted(s) == (delay == "10"))
+	end
 end)
 case("a row's picture that can't be read: the shorter list on every console", function()
 	for _, c in ipairs({ "efi comconsole", "comconsole efi" }) do
@@ -410,7 +453,7 @@ case("a kernel that can't be loaded: the prompt", function()
 	end
 	local s = run(screen(1920, 1080, 16, 32), { { 2, "\r" } }, "kernel")
 	assert(s.left and not s.freebsd and s.booted == 2 and s.env.autoboot_delay == "NO")
-	s = run({ console = "vidconsole" }, {}, "kernel")
+	s = run({ console = "vidconsole", bko_menu_delay = "10" }, {}, "kernel")
 	assert(s.left and not s.freebsd and s.booted == 10 and s.env.autoboot_delay == "NO")
 end)
 case("a broken file: FreeBSD's menu", function()
@@ -420,6 +463,12 @@ end)
 case("an error in the menu: FreeBSD's menu", function()
 	local s = run({ console = "comconsole vidconsole" }, { { 1, "o" } }, "code")
 	assert(s.left and s.freebsd and s.env.console == "comconsole vidconsole")
+end)
+case("an error on the way to the loader's prompt, or in the menu after it: FreeBSD's menu, which still counts", function()
+	for _, broken in ipairs({ "prompt", "second time" }) do
+		local s = run({ console = "comconsole vidconsole" }, { { 1, ESC } }, broken)	-- (The stand-in for that menu looks.)
+		assert(s.left and s.freebsd and s.env.autoboot_delay == "10", broken)
+	end
 end)
 -- On every kind of console.
 local KINDS = { pictures = screen(1280, 800, 14, 28), bios = { console = "vidconsole" }, serial = { console = "comconsole" } }
@@ -474,7 +523,8 @@ kinds_case("everything else starts the rescue and no backup, even with bko.stick
 	for k, v in pairs(env) do
 		e[k] = v
 	end
-	for _, c in ipairs({ { {}, "rescue" }, { { { 1, "\r" } }, "rescue" }, { { { 1, "r" } }, "rescue" }, { { { 1, "1" } }, "rescue" },
+	assert(run(e).how == "waits")
+	for _, c in ipairs({ { { { 1, "\r" } }, "rescue" }, { { { 1, "r" } }, "rescue" }, { { { 1, "1" } }, "rescue" },
 	    { { { 1, "s" } }, "shell" } }) do
 		local s = run(e, c[1])
 		assert(s.how == "boot" and #s.starts == 1 and s.starts[1] == c[2], table.concat(s.starts, " "))
@@ -511,7 +561,7 @@ end)
 case("the backup's row in FreeBSD's menu leaves BackOtter's boot screen as it is", function()
 	for broken, entry in pairs({ ["none"] = "1", ["other menu"] = false }) do
 		local s = run({ console = "comconsole" }, {}, broken)
-		assert(s.how == "boot" and s.booted == 10 and not s.freebsd and s.text:find("Restore this PC", 1, true))
+		assert(s.how == "waits" and not s.freebsd and s.text:find("Restore this PC", 1, true))
 		assert((s.env["bko.stick-hidden-entry"] or false) == entry and not s.env["bko.stick-backup"])
 	end
 end)

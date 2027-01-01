@@ -83,8 +83,10 @@ What changes from the memstick:
   entry.  The test copy names `comconsole` in `console=`, which makes serial
   primary and puts the loader menu there too, as the Linux image's `--test`
   makes its serial entry the default; `console=` lists the screen as both
-  `vidconsole` (the BIOS loader's name) and `efi` (the UEFI loader's).  A
-  10-second menu, 3 in the test copy.  Those lines are the file's end,
+  `vidconsole` (the BIOS loader's name) and `efi` (the UEFI loader's).  The
+  menu waits for a key (`bko_menu_delay="NO"`); in the test copy it starts the
+  rescue after 3 seconds.  FreeBSD's own menu, which comes when ours can't,
+  and the loader's C code do so after 10 (`autoboot_delay`).  Those lines are the file's end,
   `boot-tail.release`: `../img-one.sh` makes the test copy from the release
   image by writing `boot-tail.test` over it (`../img_pair.py`; the two are as
   long as each other), and nothing else differs.  `--test` builds such an image

@@ -11,7 +11,7 @@ of `menu.run`.
 
 | File | What it is |
 |------|------------|
-| `stick/freebsd/loader/local.lua` | The hook. If anything fails, FreeBSD's menu comes, with its countdown |
+| `stick/freebsd/loader/local.lua` | The hook. If anything fails, FreeBSD's menu comes, and starts the stick by itself after 10 s |
 | `stick/freebsd/loader/backotter-backup.lua` | What starts a backup, for the row "Back up this PC" here and for the entry in FreeBSD's menu, seen only when that comes (`freebsd-stick-backup.md`, "How the menu entry works") |
 | `stick/freebsd/loader/backotter.lua` | The menu, its keys, the text versions |
 | `stick/freebsd/loader/backotter-picture.lua` | The version with pictures |
@@ -21,8 +21,8 @@ of `menu.run`.
 
 ## What the user sees
 
-- **UEFI PC:** Hello. The otter, a white card with the rows, a honey bar on the selected one, the key line, and
-  the countdown at the top right. After Enter, the same wall in the evening with "Starting BackOtter...", and
+- **UEFI PC:** Hello. The otter, a white card with the rows, a honey bar on the selected one, and the key
+  line. (The test copy also has its countdown at the top right.) After Enter, the same wall in the evening with "Starting BackOtter...", and
   the loader's messages in the lowest fifth of the screen.
 - **BIOS PC:** a text screen with a pixel otter. FreeBSD's BIOS loader has no graphics (below).
 - **Serial line, and UEFI's own text console:** plain ASCII, 80x24, readable without colour.
@@ -34,7 +34,7 @@ of `menu.run`.
 
 First screen, with the Linux stick's rows, words and icons:
 
-- **Restore this PC** (`r`) starts BackOtter: bko-rescue comes. Enter and the countdown's end do the same.
+- **Restore this PC** (`r`) starts BackOtter: bko-rescue comes. Enter does the same.
 - **Back up this PC** (`u`) starts it with `bko.stick-backup=1`, so that the backup to the stick begins by itself. Nothing
   is written before its password and `YES`. The text versions have no second line for a row, so they say "Back up this PC
   to this stick", as the console's item 5.
@@ -42,8 +42,14 @@ First screen, with the Linux stick's rows, words and icons:
 
 Other Options: Show more messages (`v`), Safe mode (`m`, FreeBSD's), Maintenance shell (`s`, single user), Console (`c`),
 FreeBSD loader prompt (`p`), Plain text screen (`t`; only where there are pictures), Reboot (`e`), Back (Esc). Every letter
-works on both screens, the digits choose a row, Esc on the first screen goes to the loader's prompt, and any key but Enter
-stops the countdown.
+works on both screens, the digits choose a row, Esc on the first screen goes to the loader's prompt.
+
+**The menu waits for a key**, as the Linux stick's does (user, 2027-01-01; before, it started the first row after 10 s). So
+a PC without a keyboard, or one that nobody sits at, now stays at the menu. There is no setting for that on the stick's
+BACKOTTER partition, as the Linux stick has in `boot.env`. The time comes from `bko_menu_delay` in `loader.conf`: `NO` in the
+release image, 3 seconds in the test copy, whose menu then shows "Starting in" and stops that at any key but Enter.
+`autoboot_delay` stays 10 seconds: it is for FreeBSD's own menu and for the loader's C code. When our menu can't come, or
+fails on the way, they still start the rescue by themselves.
 
 The backup's letter is `u`, not `b`: the arrow keys, Home and End are sequences that end in A, B, C, D, H and F, and a
 damaged Down must not start a backup. `b` does nothing. FreeBSD's own menu, when it comes, keeps its letters: there `b`
@@ -61,7 +67,6 @@ are the same. What still differs:
 |---|---|---|
 | A BIOS PC gets a text screen with a pixel otter, no pictures | FreeBSD's BIOS loader is built without graphics | Yes, with a loader that we build from FreeBSD's sources |
 | After the menu the kernel's messages show, on dark slate, and no splash | FreeBSD's splash also hides every question that the kernel asks ("No splash" below) | Not with FreeBSD's own splash |
-| The menu starts "Restore this PC" by itself after 10 s; the Linux menu waits for a key | The image has always done so; a PC without a keyboard still starts | Yes, one line in `boot-tail.release`; the user's choice |
 | "Restore this PC" opens bko-rescue; on Linux it runs the plain-text `bko-stick-restore` | FreeBSD has no such program (freebsd-stick-backup.md) | Yes, if both open bko-rescue |
 | The top two rows run from the stick; on Linux from RAM | The FreeBSD image has no way to run from RAM | Not looked into |
 | The name is "BackOtter for FreeBSD", not "BackOtter" | So that one can tell which stick it is | Yes, the user's choice |
@@ -107,7 +112,7 @@ From its sources and from boots in QEMU (2026-12-28).
 - QEMU's own fault, not the menu's: on a screen of 1366x768 everything is skewed, since QEMU draws 1360 columns.
 - Its Lua has whole numbers alone, and no `table`, `math` or `os`.
 - After `loader.lua` ends, C code starts the kernel by itself unless `autoboot_delay` is `NO`: the menu sets that
-  before it leaves for the prompt.
+  before it leaves for the prompt, and puts the old value back when FreeBSD's menu has to come after all.
 - The turning bar that shows the loader reading (`twiddle_divisor`) would paint over the pictures; it is off until Enter.
 - `efi_max_resolution="1280x800"` in `loader.conf` picks a UEFI screen's size, for tests.
 
@@ -129,10 +134,12 @@ screen shows only the logo, for good, `?` and Enter bring nothing, and the seria
   show it there) and `boot-screen`: it types `loader-test.lua` into the booted image and runs it there with the image's own
   `flua`, `/boot/lua` and pictures. So Safe mode, Maintenance shell, Show more messages and Console are tested against
   FreeBSD's own `core.lua`.
+  On a release image it also checks `loader-waits`: nothing starts in 60 s without a key, and then Enter starts the system.
 - The pictures have no automatic boot test: boot-test's guests have a serial port, so OVMF gives them the text version.
   After a change, look at them: `-serial none`, UEFI, at several sizes.
 - `testvm/realworld/freebsd-menus-qemu.py`, cases `row:bios` and `row:uefi`: the row "Back up this PC" starts the backup on
-  the first console, up to its password question, once per boot.
+  the first console, up to its password question, once per boot. `wait:bios` and `wait:uefi`: the release image's settings start nothing in
+  60 s, Enter starts the rescue, and FreeBSD's menu in the place of ours starts it by itself.
 
 ## Changing the pictures
 

@@ -50,9 +50,11 @@ def night_lines(nt, world, n):
     for c in nt.choices:
         marks = ", ".join(x for x in ("BSD or illumos" if c.guest.bsd else "", "encrypted" if c.guest.enc else "") if x)
         up = {"yes": "update", "try": "try, then update", "no": "no update"}[c.can_update()]
+        no = c.can_update() == "no" and not c.partial and c.guest.update_why
         out.append(f"  {c.name:22} {c.minutes():5.0f} min  {up:17} {c.why}"
                    + (f" ({ago(c.last, nt.now)})" if c.why == "tested longest ago" else "")
-                   + (f"; only {', '.join(c.cells)}" if c.partial else "") + (f"  [{marks}]" if marks else ""))
+                   + (f"; only {', '.join(c.cells)}" if c.partial else "") + (f"  [{marks}]" if marks else "")
+                   + (f"; not updated: {no[:100]}" if no else ""))
     if nt.extras:
         out.append(f"  and GateTest2, ImgTest2 and +rescue, what is due: {len(nt.extras)} tests, {sum(nt.extras.values()):.0f} min")
     return out
@@ -67,6 +69,8 @@ def summary(ns, world):
             seen.setdefault(c.name, []).append(c)
     missing = sorted(want - set(seen))
     twice = sorted(n for n, cs in seen.items() if len(cs) > 1)
+    last = {n: cs[-1] for n, cs in seen.items()}
+    no = {n: str(c.guest.update_why or "no reason given").split(" (")[0][:100] for n, c in last.items() if c.can_update() == "no"}
     lines = [f"{len(ns)} night(s): {len(seen)} of {len(want)} runnable guests tested at least once"
              + (f"; not in them: {', '.join(missing)}" if missing else ""),
              f"more than once: {', '.join(twice) if twice else 'none'}",
@@ -74,6 +78,9 @@ def summary(ns, world):
              f"an encrypted one: {'yes' if all(any(c.guest.enc for c in n.choices) for n in ns) else 'NO'}",
              "minutes a night: " + ", ".join(f"{n.minutes():.0f}" for n in ns),
              f"all the runnable guests together: {world.total():.0f} job-minutes, a seventh is {world.total() / CYCLE_DAYS:.0f}"]
+    lines.append(f"updated: {len(seen) - len(no)} of the {len(seen)} guests; not updated: {len(no)}")
+    lines += [f"  {len(gs)}: {w}: {', '.join(gs)}" for w, gs in
+              sorted(((w, sorted(n for n in no if no[n] == w)) for w in set(no.values())), key=lambda x: (-len(x[1]), x[0]))]
     if world.out:
         lines.append(f"{len(world.out)} guest(s) can't run now: " + ", ".join(sorted(world.out)))
     if world.down:

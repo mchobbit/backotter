@@ -454,8 +454,11 @@ Nothing goes public without the user's approval.
 Commands, setup and the times: `testvm/nightotter/README.md`.
 
 1. Check the hosts' version. Take the farm claim. Check for an unfinished run of
-   another session, and fetch the results of an unfinished night of its own.
-2. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`).
+   another session, and fetch the results of an unfinished night of its own. If
+   that fails, the night is blocked, and later nights leave that run alone, so that
+   t2's 12-hour rule can set it aside.
+2. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`), but
+   only those that can be published afterwards (see "Open").
    The round refuses while another Test2 run is unfinished, so it runs alone.
    It needs a `--try` PASS within 7 days. A guest without one is first tried.
    If that gives no PASS, the guest is not updated but is still tested.
@@ -469,6 +472,8 @@ Commands, setup and the times: `testvm/nightotter/README.md`.
    would test the old version. Never `--changed`: it would also publish guests
    that are on hold. Never a guest on hold, or one the store has not had before.
    When the store has no room (exit 4), publishing stops and the report says so.
+   Exit 0 is no proof: the store's list must say that the new version is the latest.
+   Publishing ends at 02:15 and relinking at 02:45, so the tests keep their time.
 5. **Test** the night's guests (SticTest2, HoltTest2, and GuestTest2 of those
    that weren't booted in step 3).
 6. Copy the published versions from Chopin to Bigfoot. This is limited to 00:30 to
@@ -477,6 +482,24 @@ Commands, setup and the times: `testvm/nightotter/README.md`.
 
 If the time runs out, the tests come before the updates: an update that could
 not end by 01:00 is not started.
+
+Holds are the union of two files: `holds.json` of the hosts' version, and the one
+of `origin/main`. Without both, the night is skipped.
+
+### Corrected after the review of 2027-01-01
+
+An independent review found faults before the first night. What changed in the
+behaviour:
+
+- NightOtter refreshes and releases only the claim that its own take got
+  (`farm-claim --if-started --if-purpose`). Bigfoot's sessions share one label.
+- A night whose tests t2 refused is not "done". The refused part is tried once more,
+  without the hosts that the refusal names.
+- "Merged, but not published" comes from the ledger and the store's list, in every
+  report until it is resolved.
+- GateTest2, ImgTest2 and the +rescue tests have a week each. Only NightOtter's own
+  runs count, because other sessions run them nearly every day.
+- A night stopped by hand is final. Only a restart or a crash lets it go on.
 
 ### Corrected while building
 
@@ -489,9 +512,17 @@ not end by 01:00 is not started.
 
 ### Open
 
+- **Guests whose latest version didn't come from an update.** 17 guests on 2027-01-02
+  that t2 would otherwise update (their latest version begins with `i`). An update of such a guest is published, but
+  the store keeps the old version as the latest, so no other host would get it. They are
+  tested, but not updated, until the user decides on `--set-latest`.
+- **Publishing a guest whose boot check only waits for log lines** (TO-CLASS). Off until
+  the user decides: `PUBLISH_TO_CLASS` in `testvm/nightotter/nolib/night.py`. In the
+  ledger, the first test after a merge was a PASS for 58 merges and TO-CLASS for 56. So
+  with the setting off, about half of the merged guests would stay unpublished.
 - **Merged, but not published.** When the boot check of a merged guest fails, or the
   store is full, Chopin has another version of that guest than the store and the other
-  hosts. Nothing undoes that merge. The report names the guest each time.
+  hosts. Nothing undoes that merge. Each report names the guest until it is resolved.
 - **The +rescue tests** need a `rescue-bin` built from the commit that is tested. So
   they can run only after the Sunday procedure has built one from the commit it
   synced, and until the next sync.

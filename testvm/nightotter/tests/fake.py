@@ -12,7 +12,7 @@ TEST2 = os.path.join(os.path.dirname(os.path.dirname(HERE)), "test2")
 os.environ.setdefault("BKO_HOSTS_JSON", os.path.join(TEST2, "tests", "farm", "hosts.json"))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from nolib import night, pick   # noqa: E402
+from nolib import Refused, data, night, pick   # noqa: E402
 
 COMMIT = "c" * 40
 OLD = "b" * 40
@@ -52,9 +52,10 @@ class Proc:
 
     def __init__(self, ops, bid, end, on_end):
         self.ops, self.bid, self.end, self.on_end, self.returncode, self.termed = ops, bid, end, on_end, None, 0
+        self.deaf = False                      # a TERM takes it long
 
     def poll(self):
-        if self.returncode is None and (self.ops.t >= self.end or self.termed):
+        if self.returncode is None and (self.ops.t >= self.end or (self.termed and not self.deaf)):
             self.returncode = 130 if self.termed else self.on_end()
         return self.returncode
 
@@ -63,7 +64,14 @@ class Proc:
 
 
 class FakeOps:
-    """One farm.  Its batches end as VERDICTS says ({(phase, cell): verdict}), PASS by default."""
+    """One farm.  Its batches end as VERDICTS says ({(phase, cell): verdict}), PASS by default.  Its claim, store
+    and holds answer as the real ones do:
+      standing   the farm's claim, with an owner, a purpose, a start and an end; steal() gives it to another session
+      versions   the store: {guest: [version]}.  publish_rc is only what vm-store's exit says; `lands` is whether the
+                 version is there afterwards; the latest moves only from a version that vm-update made ("g...")
+      held, held_main   the holds of the hosts' commit, and of origin/main
+      bad_hosts, refuse what makes t2 refuse an entry: {host: why}, and {(phase, entry id): [why, each time]}
+      stuck      batches that no collect ends; waits: the unfinished runs t2 would wait for"""
     checkout = "/nowhere/wt"
 
     def __init__(self, root, t):
@@ -73,17 +81,19 @@ class FakeOps:
         self.stamp = {h: COMMIT[:7] for h in ("chopin", "cinqcent")}
         self.head, self.calls, self.sent, self.rows = COMMIT, [], [], []
         self.claim_free = lambda: True
-        self.claimed = False
-        self.refresh_rc = 0
-        self.blocks = []
+        self.standing, self.answers = None, True
+        self.blocks, self.waits, self.stuck = [], [], set()
         self.can = {"aa", "bsd1"}
-        self.held, self.known = set(), {"aa", "bsd1"}
+        self.held, self.held_main, self.holds_ok = set(), set(), True
+        self.versions = {g: [self.version("g0")] for g in ("aa", "bsd1")}
+        self.store_ok, self.lands, self.publish_s = True, {}, 60
+        self.bad_hosts, self.refuse, self.refusals = {}, {}, {}
         self.publish_rc, self.states, self.sums, self.verdicts = {}, {}, {}, {}
         self.minutes = {"try": 20, "update": 30, "boot": 10, "test": 60}
         self.batch_rc, self.hook, self.cut = {}, {}, {}
         self.in_main, self.has_nightotter, self.down = True, True, False
         self.free = {"chopin": 400.0, "cinqcent": 400.0}
-        self.procs = []
+        self.procs, self.asked = [], {}
 
     # the clock
     def now(self):
@@ -112,18 +122,41 @@ class FakeOps:
         raise AssertionError("re-exec")
 
     # the farm
-    def claim(self, verb):
+    @property
+    def claimed(self):
+        """True while NightOtter has the farm's claim."""
+        c = self.standing
+        return bool(c) and c["until"] > self.t and (c["owner"], c["purpose"]) == ("linux-og", "NightOtter")
+
+    def steal(self, purpose="OtterGrind1", owner="linux-og"):
+        """The claim as another session has it: one of this machine, unless OWNER says otherwise."""
+        self.standing = {"owner": owner, "purpose": purpose, "started": iso(self.t), "until": self.t + 8 * 3600}
+
+    def claim(self, verb, started=None):
         self.calls.append(("claim", verb, time.strftime("%H:%M", time.localtime(self.t))))
+        if not self.answers:
+            return 3, "no answer", None
+        c = self.standing
+        live = bool(c) and c["until"] > self.t
+        mine = bool(c) and c["owner"] == "linux-og"
         if verb == "take":
-            if self.claim_free():
-                self.claimed = True
-                return 0, "taken"
-            return 2, "held by mac-main (OtterGrind1)"
+            if not self.claim_free():
+                return 2, "held by mac-main (OtterGrind1)", None
+            if live and (not mine or c["purpose"] != "NightOtter"):
+                return 2, f"held for {c['purpose']}", None
+            if not live:
+                c = self.standing = {"owner": "linux-og", "purpose": "NightOtter", "started": iso(self.t)}
+            c["until"] = self.t + 3 * 3600
+            return 0, "taken", dict(c)
+        if verb == "show":
+            return 0, "", dict(c) if live and mine else None
+        if not mine or c["purpose"] != "NightOtter" or c["started"] != started or (verb == "refresh" and not live):
+            return 2, "not the claim you took", None
         if verb == "refresh":
-            return self.refresh_rc, "x"
-        if verb == "release":
-            self.claimed = False
-        return 0, "{}"
+            c["until"] = self.t + 3 * 3600
+            return 0, "refreshed", dict(c)
+        self.standing = None
+        return 0, "released", None
 
     def hosts(self):
         return ["chopin", "cinqcent"]
@@ -134,14 +167,24 @@ class FakeOps:
     def obstacles(self, mine=()):
         return list(self.blocks)
 
+    def unfinished(self, but=()):
+        return [r for r in self.waits if r not in but]
+
     def world(self, hosts, say):
-        return pick.World(self.guests, hosts=[h for h in self.hosts() if self.stamp[h]])
+        held = self.holds()
+        for g in self.guests:
+            no = data.no_publish(self.store_list(), g.name)
+            if g.can_update != "no" and no:
+                g.can_update, g.update_why = "no", no
+        return pick.World([g for g in self.guests if g.name not in held], out=held, hosts=[h for h in self.hosts() if self.stamp[h]])
 
     def updatable(self, hosts):
         return set(self.can)
 
     def holds(self):
-        return set(self.held)
+        if not self.holds_ok:
+            raise Refused("testvm/test2/holds.json of origin/main can't be read")
+        return {g: "waits" for g in self.held | self.held_main}
 
     # t2 batch
     def batch_dir(self, bid):
@@ -163,17 +206,31 @@ class FakeOps:
             self.procs.append(Proc(self, bid, self.t + 30, lambda: 2))
             return self.procs[-1]
         self.states[bid] = "open"
+        if bid in self.stuck:
+            self.procs.append(Proc(self, bid, self.t + 1800, lambda: 130))
+            return self.procs[-1]
         text = ""
         if not resume:
             with open(args[0]) as f:
                 text = f.read()
         cells = []
-        for m in re.finditer(r"^t2 (\w+) (update )?(.*?)(?= \w+=|$)", text, re.M):
+        hosts = re.findall(r"^set hosts (.*)$", text, re.M)
+        for m in re.finditer(r"^t2 (\w+) (update )?(.*?)((?: \w+=\S+)*)$", text, re.M):
+            opts = dict(o.split("=", 1) for o in m.group(4).split())
+            bad = [f"{h}: {w}" for h, w in self.bad_hosts.items() if h in (opts.get("hosts") or hosts[0]).split(",")]
+            why = ["preflight refuses: " + "; ".join(bad)] if bad else self.refuse.get((phase.rstrip("2"), opts["id"]))
+            if why:
+                self.refusals.setdefault(bid, {})[opts["id"]] = why.pop(0)
+                continue
             fam = {"SticTest2": "stic", "HoltTest2": "holt", "GuestTest2": "guest"}.get(m.group(1))
             cells += [f"{fam}:{g}" for g in m.group(3).split()] if fam else []
+        cells = self.asked.setdefault(bid, cells)          # (a resume goes on with the batch's own)
+        phase = phase.rstrip("2")
 
         def end():
             self.states[bid] = "done"
+            for i, why in self.refusals.get(bid, {}).items():
+                self.sums.setdefault(bid, []).append({"#entry": i, "cell": "-", "verdict": "REFUSED", "reason": why})
             for c in cells:
                 v = self.verdicts.get((phase, c), "PASS")
                 extra = {"mode": "update" if phase == "update" else "try"}
@@ -189,13 +246,16 @@ class FakeOps:
                         r["needs"] = {"logs": "unmet"}
                     self.rows.append(r)
                 self.sums.setdefault(bid, []).append({"cell": c, "verdict": v, "reason": "" if v == "PASS" else "it broke"})
-            return 0
+            return 1 if bid in self.refusals else 0
         self.procs.append(Proc(self, bid, self.t + 60 * self.minutes[phase], end))
         if phase in self.cut and not resume:            # t2 batch's own stop time came first
             self.procs[-1].end, self.procs[-1].on_end = self.cut[phase], lambda: 130
         if phase in self.hook:
             self.hook.pop(phase)()
         return self.procs[-1]
+
+    def refused(self, bid):
+        return dict(self.refusals.get(bid, {}))
 
     def summary(self, bid):
         return self.sums.get(bid, [])
@@ -204,15 +264,30 @@ class FakeOps:
         return list(self.rows)
 
     # the store
+    def version(self, name, latest=True):
+        return {"version": name, "latest": latest, "published": iso(self.t - 30 * 86400)}
+
+    def store_list(self):
+        return {g: [dict(v) for v in vs] for g, vs in self.versions.items()} if self.store_ok else None
+
     def store(self, args, timeout, tick=lambda: None):
         self.calls.append(("store", args, time.strftime("%H:%M", time.localtime(self.t))))
-        self.t += 60
-        tick()
-        if args.startswith("list"):
-            import json
-            return 0, json.dumps({g: [{"version": "v1", "latest": True}] for g in self.known})
         w = args.split()
-        return self.publish_rc.get(w[1] if w[0] == "publish" else w[0], 0), "said"
+        publish = w[0] == "publish"
+        rc = self.publish_rc.get(w[1] if publish else w[0], 0)
+        took = self.publish_s if publish else 60
+        if took > timeout:
+            took, rc = timeout, 124
+        self.t += took
+        if publish and self.lands.get(w[1], rc == 0):
+            vs = self.versions.setdefault(w[1], [])
+            move = not vs or any(v["latest"] and v["version"].startswith("g") for v in vs)
+            if move:
+                for v in vs:
+                    v["latest"] = False
+            vs.append(dict(self.version(data.version_of(w[w.index("--expect-generation") + 1]), move), published=iso(self.t)))
+        tick()
+        return rc, "said"
 
     def facts(self, hosts):
         return {}
@@ -260,6 +335,13 @@ class Base(Paris):
 
     def doc(self, name="20270105"):
         return night.read_json(os.path.join(self.root, "nights", name, "night.json"))
+
+    def batch_args(self, phase):
+        return [c[2] for c in self.ops.calls if c[:2] == ("batch", phase)]
+
+    def batch_text(self, phase, k=-1):
+        with open(self.batch_args(phase)[k][0]) as f:
+            return f.read()
 
     def report(self, name="20270105"):
         with open(os.path.join(self.root, "nights", name, "report.txt")) as f:

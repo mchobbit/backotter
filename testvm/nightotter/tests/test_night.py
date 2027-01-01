@@ -4,11 +4,12 @@ a restart, and what goes wrong.  No host, no claim, no message."""
 import os
 import signal
 import unittest
+from unittest import mock
 
 import fake
 from fake import COMMIT, Base, row
 
-from nolib import night, pick
+from nolib import data, night, pick, report
 
 
 class Plain(Base):
@@ -17,7 +18,7 @@ class Plain(Base):
         self.assertEqual(self.ops.phases(), ["update", "boot", "test"])
         self.assertEqual(self.ops.published(), ["aa", "bsd1"])
         stores = [c[1].split()[0] for c in self.ops.calls if c[0] == "store"]
-        self.assertEqual(stores, ["list", "publish", "publish", "relink-caches", "push"])
+        self.assertEqual(stores, ["publish", "publish", "relink-caches", "push"])
         self.assertFalse(self.ops.claimed)
         self.assertEqual(len(self.ops.sent), 1)
         d = self.doc()
@@ -126,6 +127,70 @@ class Plain(Base):
 
 
 class Claim(Base):
+    """Every session of this machine has the same label: "ours" is the claim that this night's own take got."""
+
+    def left_alone(self, purpose):
+        self.assertEqual((self.ops.standing or {}).get("purpose"), purpose)
+
+    def test_after_a_kill_another_sessions_claim_is_left_alone(self):
+        nt = night.Night(self.ops, "20270105", "20270105")
+        nt.doc.update(claimed=True, claim_started="2027-01-05T21:00:00Z")   # as a kill left it
+        nt.save()
+        self.ops.steal()
+        self.ops.t = self.at("2027-01-06 08:00")
+        self.assertEqual(self.run_night(), 0)                               # only its report
+        self.left_alone("OtterGrind1")
+        self.assertIn("was left alone", self.report())
+        self.assertFalse(self.doc()["claimed"])
+
+    def test_nor_taken_when_the_killed_night_goes_on(self):
+        nt = night.Night(self.ops, "20270105", "20270105")
+        nt.doc.update(claimed=True, claim_started="2027-01-05T21:00:00Z")
+        nt.save()
+        self.ops.steal()
+        before = dict(self.ops.standing)
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual((self.ops.standing, self.ops.phases()), (before, []))
+        self.assertEqual([c[1] for c in self.ops.calls if c[0] == "claim"], ["take"] * 4)    # no refresh, no release
+
+    def test_a_night_from_before_the_start_was_kept(self):
+        nt = night.Night(self.ops, "20270105", "20270105")
+        nt.doc["claimed"] = True
+        self.ops.steal("NightOtter")                                        # the same purpose, another start
+        nt.release()
+        self.left_alone("NightOtter")
+
+    def test_expired_and_taken_by_another_session(self):
+        nt = night.Night(self.ops, "20270105", "20270105")
+        self.assertIsNone(nt.take_once())
+        self.ops.t += 4 * 3600
+        for purpose in ("OtterGrind1", "NightOtter"):
+            self.ops.steal(purpose)
+            nt.doc.update(claimed=True)
+            with self.assertRaisesRegex(night.Stopped, "the farm claim was lost"):
+                nt.keep_claim()
+            nt.release()
+            self.left_alone(purpose)
+
+    def test_no_answer_until_its_end_is_lost(self):
+        self.ops.minutes["test"] = 200
+        self.ops.hook["test"] = lambda: setattr(self.ops, "answers", False)
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual((self.ops.procs[-1].termed, self.doc()["claimed"]), (1, False))
+        self.assertIn("the farm claim was lost: no answer", self.report())
+        self.assertLess(self.ops.t, self.ops.standing["until"])             # nobody else could have it yet
+
+    def test_a_take_whose_answer_was_lost(self):
+        claim = self.ops.claim
+
+        def lost(verb, started=None):
+            r = claim(verb, started)
+            return (3, "no answer", None) if verb == "take" else r
+        self.ops.claim = lost
+        self.assertEqual(self.run_night(), 0)
+        self.assertFalse(self.ops.claimed)
+        self.assertEqual([c[1] for c in self.ops.calls if c[0] == "claim"][:3], ["take", "show", "refresh"])
+
     def test_held_then_free_at_midnight(self):
         free = self.at("2027-01-05 23:30")
         self.ops.claim_free = lambda: self.ops.t >= free
@@ -154,15 +219,17 @@ class Claim(Base):
 
     def test_lost_stops_the_batch_and_releases_nothing(self):
         self.ops.minutes["test"] = 90
-        self.ops.hook["test"] = lambda: setattr(self.ops, "refresh_rc", 2)
+        self.ops.hook["test"] = self.ops.steal
         self.assertEqual(self.run_night(), 1)
         self.assertEqual(self.ops.procs[-1].termed, 1)
         self.assertEqual([c for c in self.ops.calls if c[:2] == ("claim", "release")], [])
+        self.left_alone("OtterGrind1")
         self.assertIn("the farm claim was lost", self.report())
 
     def test_no_answer_from_chopin_changes_nothing(self):
-        self.ops.hook["test"] = lambda: setattr(self.ops, "refresh_rc", 3)
+        self.ops.hook["test"] = lambda: setattr(self.ops, "answers", False)
         self.assertEqual(self.run_night(), 0)
+        self.assertIn("wasn't released (no answer): it ends by itself", self.report())
 
     def test_released_after_a_failure(self):
         def boom(hosts, say):
@@ -224,17 +291,165 @@ class Version(Base):
 
 class Publish(Base):
     def test_a_held_guest_is_never_published(self):
-        self.ops.held = {"aa"}
+        self.ops.hook["boot"] = lambda: self.ops.held.add("aa")              # held after it was merged
         self.run_night()
         self.assertEqual(self.ops.published(), ["bsd1"])
         self.assertEqual(self.doc()["publish"]["aa"], "no: on hold")
+        self.assertNotIn(" aa", self.batch_text("test"))
+        self.assertIn("on hold since the night began, so not tested: aa", self.report())
+
+    def test_a_hold_that_the_hosts_dont_have_yet(self):
+        self.ops.held_main = {"aa"}                                         # on origin/main only
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual([g["guest"] for g in self.doc()["choice"]["guests"]], ["bsd1"])
+        for ph in ("update", "boot", "test"):
+            self.assertNotIn(" aa", self.batch_text(ph))
+        self.assertEqual(self.ops.published(), ["bsd1"])
+
+    def test_held_between_the_choice_and_the_update(self):
+        self.ops.guests[1].can_update = "try"
+        self.ops.hook["try"] = lambda: self.ops.held_main.add("aa")
+        self.run_night()
+        self.assertNotIn(" aa", self.batch_text("update"))
+        self.assertEqual(self.doc()["not_updated"]["aa"], "held")
+
+    def test_no_night_when_the_holds_cant_be_read(self):
+        self.ops.holds_ok = False
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual((self.ops.phases(), self.ops.claimed), ([], False))
+        self.assertIn("skipped: testvm/test2/holds.json of origin/main can't be read", self.report())
+
+    def test_a_latest_that_would_stay_means_no_update_but_the_tests(self):
+        self.ops.versions["aa"] = [self.ops.version("i0b771a47085713d1")]
+        self.assertEqual(self.run_night(), 0)
+        self.assertNotIn(" aa", self.batch_text("update"))
+        self.assertIn("t2 HoltTest2 aa bsd1", self.batch_text("test"))
+        self.assertIn("t2 GuestTest2 aa", self.batch_text("test"))
+        self.assertIn("Not updated: 1 (aa: the store would keep its old version as the latest: you decide (--set-latest))", self.report())
+
+    def test_an_exit_0_that_leaves_latest_where_it_was(self):
+        store = self.ops.store
+
+        def s(args, timeout, tick):                                         # (the list that was read first is old by now)
+            if args.startswith("publish aa"):
+                self.ops.versions["aa"] = [self.ops.version("i0b771a47085713d1")]
+            return store(args, timeout, tick)
+        self.ops.store = s
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.ops.published(), ["aa", "bsd1"])
+        self.assertEqual(self.doc()["publish"]["aa"], "no: the store has it, but latest stays i0b771a47085713d1")
+        self.assertIn("relink-caches bsd1", [c[1] for c in self.ops.calls if c[0] == "store"])
+        self.assertIn("Published: 1;", self.report())
+        self.assertFalse([c for c in self.ops.calls if c[0] == "store" and "set-latest" in c[1]])
+
+    def test_a_lost_answer_is_looked_up_in_the_store(self):
+        self.ops.publish_rc.update(aa=255, bsd1=255)
+        self.ops.lands["aa"] = True
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.doc()["publish"], {"aa": "yes", "bsd1": "no: exit 255: said"})
+        self.assertIn("relink-caches aa", [c[1] for c in self.ops.calls if c[0] == "store"])
+
+    def test_the_stores_list_is_lost_after_a_publish(self):
+        self.ops.publish_rc["aa"] = 255
+        store = self.ops.store
+
+        def s(args, timeout, tick):
+            if args.startswith("publish"):
+                self.ops.store_ok = False
+            return store(args, timeout, tick)
+        self.ops.store = s
+        self.assertEqual(self.run_night(), 0)
+        self.assertIn("can't tell: the store's list can't be read after it (exit 255)", self.doc()["publish"]["aa"])
+        self.assertIn("Merged, not published, from earlier nights: can't tell", self.report())
+
+    def test_a_stop_while_it_publishes(self):
+        for lands in (True, False):
+            with self.subTest(lands=lands):
+                self.setUp()
+                store = self.ops.store
+
+                def s(args, timeout, tick, store=store):
+                    if args.startswith("publish"):
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return store(args, timeout, tick)
+                self.ops.store, self.ops.down = s, True
+                self.ops.lands["aa"] = lands
+                self.assertEqual(self.run_night(), 1)
+                self.assertEqual(self.doc()["publish"], {"aa": "yes"} if lands else {})
+                self.ops.store, self.ops.down, self.ops.lands = store, False, {}
+                self.ops.calls.clear()
+                self.assertEqual(self.run_night(), 0)                       # it goes on with the rest
+                self.assertEqual(self.ops.published(), ["bsd1"] if lands else ["aa", "bsd1"])
+                self.assertEqual(self.doc()["publish"], {"aa": "yes", "bsd1": "yes"})
+
+    def test_publishing_has_an_end(self):
+        for seconds, why in ((2400, "no: no time: publishing ends at 02:15"), (1500, "no: no time: publishing ends at 02:15"), (600, "yes")):
+            with self.subTest(seconds=seconds):
+                self.setUp()
+                self.ops.minutes["boot"], self.ops.publish_s = 180, seconds     # publishing starts at 01:30
+                self.assertEqual(self.run_night(), 0)
+                self.assertEqual(self.doc()["publish"], {"aa": "yes", "bsd1": why})
+                test = next(c for c in self.ops.calls if c[:2] == ("batch", "test"))
+                self.assertLessEqual(test[3], "02:20")
+
+    def test_relinking_has_an_end(self):
+        self.ops.minutes["boot"] = 219                                      # 22:30 and 3 h 39: 02:09
+        self.ops.publish_s = 200
+        store, limits = self.ops.store, {}
+
+        def s(args, timeout, tick):
+            limits[args.split()[0]] = timeout
+            return store(args, timeout, tick)
+        self.ops.store = s
+        self.assertEqual(self.run_night(), 0)
+        self.assertLessEqual(limits["relink-caches"], 36 * 60)
+        self.ops.t = self.at("2027-01-06 02:42")
+        nt = night.Night(self.ops, "x", "20270105")
+        nt.doc["publish"] = {"aa": "yes"}
+        nt.step_publish()
+        self.assertIn("no time to link the caches", nt.doc["notes"][0])
 
     def test_only_what_booted(self):
         self.ops.verdicts[("boot", "guest:aa")] = "FAIL"
         self.ops.verdicts[("boot", "guest:bsd1")] = "TO-CLASS"
         self.run_night()
-        self.assertEqual(self.ops.published(), ["bsd1"])
-        self.assertEqual(self.doc()["publish"]["aa"], "no: the boot check gave FAIL")
+        self.assertEqual(self.ops.published(), [])
+        self.assertEqual(self.doc()["publish"], {"aa": "no: the boot check gave FAIL",
+                                                 "bsd1": "no: its boot check waits for you to accept log lines"})
+
+    def test_the_users_setting_for_log_lines(self):
+        self.ops.verdicts[("boot", "guest:bsd1")] = "TO-CLASS"
+        with mock.patch.object(night, "PUBLISH_TO_CLASS", True):
+            self.run_night()
+        self.assertEqual(self.ops.published(), ["aa", "bsd1"])
+
+    def test_merged_and_then_stopped_is_named_until_it_is_published(self):
+        self.ops.hook["boot"] = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(self.run_night(), 1)
+        self.assertIn("Guests updated: 2 (aa, bsd1)", self.report())
+        self.assertIn("Not published: 2 (aa, bsd1: the night ended before it)", self.report())
+        self.ops.can = {"bsd1"}                                             # t2's 7 days: aa isn't due again
+        for date in ("20270106", "20270107"):
+            self.ops.t = self.at(f"2027-01-{date[6:]} 22:00")
+            self.assertEqual(self.run_night(), 0)
+            self.assertIn("Merged on an earlier night, still not published: 1 (aa 2027-01-05)", self.report(date))
+        self.ops.versions["aa"].append(self.ops.version(data.version_of("g-aa")))
+        self.ops.versions["aa"][0]["latest"] = False
+        self.ops.t = self.at("2027-01-08 22:00")
+        self.run_night()
+        self.assertNotIn("still not published", self.report("20270108"))
+
+    def test_merged_by_a_night_that_collect_ended(self):
+        self.ops.cut["update"] = self.at("2027-01-05 22:20")
+        self.ops.hook["update"] = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(self.run_night(), 1)
+        self.assertIn("Guests updated: 0", self.report())
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            night.cmd_collect([], self.ops)
+        self.assertIn("Guests updated: 2 (aa, bsd1)", self.report())       # (the jobs on Chopin had ended by themselves)
+        self.assertIn("Not published: 2 (aa, bsd1: the night ended before it)", self.report())
 
     def test_not_without_a_boot_check(self):
         self.ops.verdicts[("boot", "guest:aa")] = "NOT-RUN"
@@ -248,7 +463,7 @@ class Publish(Base):
         self.assertEqual(self.doc()["not_updated"]["aa"], "it broke")
 
     def test_a_guest_new_to_the_store(self):
-        self.ops.known = {"bsd1"}
+        del self.ops.versions["aa"]
         self.run_night()
         self.assertEqual(self.ops.published(), ["bsd1"])
 
@@ -275,10 +490,52 @@ class Stop(Base):
 
     def test_a_refused_batch_is_tried_once_more(self):
         self.ops.batch_rc["test"] = 2
-        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.run_night(), 1)
         self.assertEqual(self.ops.phases(), ["update", "boot", "test", "test"])
+        self.assertEqual(self.doc()["outcome"], "refused")
         self.assertIn("t2 batch refused the test batch", self.report())
+        self.assertIn("but t2 refused tests: all tests: ", self.report())
         self.assertIn("Not run: 3", self.report())
+        self.assertIn("but t2 refused tests", self.ops.sent[0])
+
+    def test_a_host_that_a_refusal_names_is_left_out(self):
+        self.ops.bad_hosts = {"cinqcent": "Tctl 93.0 C (>= 90)"}
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.ops.phases(), ["update", "update2", "boot", "test", "test2"])
+        self.assertIn("set hosts chopin\n", self.batch_text("test2"))
+        self.assertIn("t2 HoltTest2 aa bsd1 id=holt", self.batch_text("test2"))
+        self.assertIn("--allow-update", self.batch_args("update2")[0])
+        self.assertEqual(self.ops.published(), ["aa", "bsd1"])
+        r = self.report()
+        self.assertIn("test: without cinqcent, which t2 refused: holt: preflight refuses: cinqcent: Tctl 93.0 C", r)
+        self.assertIn("Passed: 5 of 5 tests", r)
+
+    def test_chopin_is_never_left_out_of_an_update(self):
+        self.ops.bad_hosts = {"chopin": "/bkoscratch has 70 GB free (< 80)"}
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.ops.phases(), ["update", "update2", "test", "test2"])
+        self.assertIn("set hosts chopin,cinqcent\n", self.batch_text("update2"))
+        self.assertIn("set hosts cinqcent\n", self.batch_text("test2"))
+        self.assertIn("the update didn't run: preflight refuses: chopin: /bkoscratch has 70 GB free", self.doc()["not_updated"]["aa"])
+
+    def test_only_the_refused_entry_goes_again(self):
+        self.ops.refuse = {("test", "holt"): ["another HoltTest2 run holds its lock"]}
+        self.assertEqual(self.run_night(), 0)
+        self.assertNotIn("SticTest2", self.batch_text("test2"))
+        self.assertIn("set hosts chopin,cinqcent\n", self.batch_text("test2"))
+        self.assertIn("Passed: 5 of 5 tests", self.report())
+
+    def test_refused_twice_is_no_done(self):
+        self.ops.refuse = {("test", "holt"): ["no such bko-holt", "no such bko-holt"]}
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual(self.doc()["outcome"], "refused")
+        head = self.report().splitlines()[0]
+        self.assertIn("but t2 refused tests: HoltTest2: no such bko-holt", head)
+        self.assertIn(head, self.ops.sent[0])
+        self.assertIn("Passed: 3 of 5 tests", self.report())
+        self.assertIn("Not run: 2 (holt:aa, holt:bsd1)", self.report())
+        self.assertEqual(self.run_night(), 0)                               # it doesn't start again
+        self.assertEqual(len(self.ops.sent), 1)
 
 
 class Restart(Base):
@@ -299,6 +556,75 @@ class Restart(Base):
         self.assertEqual(self.ops.published(), [])                          # done before
         self.assertEqual((self.doc()["outcome"], len(self.ops.sent)), ("done", 1))
 
+    def test_stopped_by_hand_is_final(self):
+        self.ops.hook["test"] = lambda: os.kill(os.getpid(), signal.SIGTERM)
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual(self.doc()["outcome"], "stopped")
+        self.assertIn("stopped by hand at", self.report())
+        self.ops.calls.clear()
+        for when in ("2027-01-06 01:00", "2027-01-06 03:00", "2027-01-06 08:00"):
+            self.ops.t = max(self.ops.t, self.at(when))
+            self.assertEqual(self.run_night(), 0)
+        self.assertEqual((self.ops.calls, len(self.ops.sent)), ([], 1))
+
+    def test_any_other_end_is_final_too(self):
+        self.ops.minutes["test"] = 90
+        self.ops.hook["test"] = self.ops.steal
+        self.run_night()
+        self.assertEqual(self.doc()["outcome"], "cut off")
+        self.ops.calls.clear()
+        self.ops.standing = None
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.ops.calls, [])
+
+    def test_killed_at_any_step_it_goes_on(self):
+        """The kill that ends a user's services 2 minutes into a shutdown: night.json as it was at that moment."""
+        for phase in ("update", "boot", "publish", "test"):
+            with self.subTest(phase=phase):
+                self.setUp()
+                path, kept = os.path.join(self.root, "nights", "20270105", "night.json"), {}
+
+                def snap(kept=kept, path=path):
+                    with open(path) as f:
+                        kept.update(text=f.read(), states=dict(self.ops.states), t=self.ops.t, rows=list(self.ops.rows),
+                                    standing=dict(self.ops.standing), sums={k: list(v) for k, v in self.ops.sums.items()})
+                if phase == "publish":
+                    store = self.ops.store
+
+                    def s(args, timeout, tick, store=store, snap=snap, kept=kept):
+                        if not kept:
+                            snap()
+                        return store(args, timeout, tick)
+                    self.ops.store = s
+                else:
+                    self.ops.hook[phase] = snap
+                self.run_night()
+                with open(path, "w") as f:
+                    f.write(kept["text"])
+                for k in ("states", "rows", "standing", "sums"):
+                    setattr(self.ops, k, kept[k])
+                self.ops.t, self.ops.sent = kept["t"] + 420, []             # a restart, and the timer's 5 minutes
+                self.ops.versions = {g: [self.ops.version("g0")] for g in self.ops.versions}
+                self.ops.calls.clear()
+                self.assertEqual(self.run_night(), 0)
+                self.assertEqual((self.doc()["outcome"], self.ops.standing, len(self.ops.sent)), ("done", None, 1))
+                self.assertEqual(self.ops.phases()[0], {"publish": "test"}.get(phase, phase))
+                self.assertEqual(self.ops.published(), [] if phase == "test" else ["aa", "bsd1"])
+
+    def test_a_shutdown_takes_less_than_its_two_minutes(self):
+        self.ops.down = True
+        at = []
+
+        def stop():
+            self.ops.procs[-1].deaf = True
+            at.append(self.ops.t)
+            os.kill(os.getpid(), signal.SIGTERM)
+        self.ops.hook["test"] = stop
+        self.assertEqual(self.run_night(), 1)
+        self.assertLess(self.ops.t - at[0], 100)
+        self.assertTrue(self.doc()["goes_on"])
+        self.assertFalse(self.ops.claimed)
+
     def test_in_the_morning_only_its_report(self):
         self.cut_off()
         self.ops.t = self.at("2027-01-06 08:00")
@@ -315,7 +641,28 @@ class Restart(Base):
         self.assertEqual(self.run_night(), 0)
         first = next(c for c in self.ops.calls if c[0] == "batch")[2]
         self.assertEqual(first[:4], ["resume", "NightOtter-20270105-test", "--stop-starts", "now"])
+        self.assertEqual(first[5], f"@{int(self.at('2027-01-06 22:30'))}")      # one moment, not a clock time
         self.assertIn("left its test batch unfinished", self.report("20270106"))
+
+    def test_a_run_that_cant_be_collected_blocks_one_night_at_most(self):
+        self.cut_off()
+        bid = "NightOtter-20270105-test"
+        self.ops.stuck, self.ops.waits = {bid}, [f"run-{bid}"]
+        self.ops.t = self.at("2027-01-06 22:00")
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual(self.doc("20270106")["outcome"], "blocked")
+        self.assertEqual(self.ops.phases(), ["test"])                       # the collect, and nothing of its own
+        self.assertIn(f"blocked by run run-{bid}", self.report("20270106").splitlines()[0])
+        self.assertIn(f"blocked by run run-{bid}", self.ops.sent[-1])
+        self.assertFalse(self.ops.claimed)
+        self.ops.calls.clear()
+        self.ops.t = self.at("2027-01-07 22:00")                            # t2 still waits for it: not touched again
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual(self.ops.phases(), [])
+        self.ops.waits = []                                                 # 12 hours after the last change
+        self.ops.t = self.at("2027-01-08 22:00")
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.ops.phases(), ["update", "boot", "test"])
 
     def test_collect_by_hand(self):
         self.cut_off()
@@ -332,6 +679,27 @@ class Restart(Base):
         self.assertEqual(self.run_night(), 0)
         self.assertIn("it never started", self.report("20270106"))
         self.assertEqual(len(self.ops.sent), 2)
+
+    def test_a_missed_night_is_said_after_noon_too(self):
+        self.run_night()
+        self.ops.t = self.at("2027-01-07 15:00")
+        self.assertEqual(self.run_night(), 0)
+        self.assertIn("it never started", self.report("20270106"))
+        self.ops.t = self.at("2027-01-07 17:00")
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(len(self.ops.sent), 2)                             # told once
+
+    def test_a_missed_night_is_said_by_the_next_one(self):
+        self.run_night()
+        self.ops.t = self.at("2027-01-07 22:00")
+        self.assertEqual(self.run_night(), 0)
+        self.assertIn("the night of 20270106 never started", self.report("20270107"))
+
+    def test_cut_off_and_back_after_noon(self):
+        self.cut_off()
+        self.ops.t = self.at("2027-01-06 15:00")
+        self.assertEqual(self.run_night(), 0)
+        self.assertIn("its time was over", self.report())
 
     def test_a_start_by_day_does_nothing(self):
         self.ops.t = self.at("2027-01-05 15:00")
@@ -391,6 +759,21 @@ class Lines(Base):
         self.assertIn("Waiting for you to accept log lines: 1 (guest:aa)", r)
         self.assertIn("Programs against their branches: restic-bko can't tell", r)
         self.assertIn("Rescue images against main (holt, rescue, stick): can't tell", r)
+
+    def test_every_planned_test_is_in_one_group(self):
+        vs = ("PASS", "FAIL", "FLAKY-FAIL", "TO-CLASS", "HARNESS", "LOST", "NOT-RUN", "SKIPPED", "BLOCKED", "INCOMPLETE", "REFUSED",
+              "ERROR", "UNKNOWN", "INVALID", "SOMETHING-NEW", "", None)
+        res = {f"holt:g{i:02}": {"cell": f"holt:g{i:02}", "verdict": v, "reason": ""} for i, v in enumerate(vs)}
+        k = report.classify(res, {}, [*res, "stic:never"])
+        k.pop("fixed")
+        self.assertEqual(sum(len(x) for x in k.values()), len(vs) + 1)
+        self.assertEqual([c for c, _ in k["trouble"]], ["holt:g04", "holt:g05", "holt:g13", "holt:g14", "holt:g15", "holt:g16"])
+
+    def test_an_invalid_result(self):
+        self.ops.verdicts[("test", "holt:aa")] = "INVALID"
+        self.run_night()
+        self.assertIn("The test system failed, not the guest: 1 (holt:aa): INVALID: it broke", self.report())
+        self.assertIn("1 test system faults", self.ops.sent[0])
 
     def test_a_batch_that_was_cut_off(self):
         def cut():

@@ -14,7 +14,6 @@ LINES = 30
 NEW_MAX = 8                 # new failures with a line of their own
 WIDTH = 150
 LOW_GB = 150
-TROUBLE = ("HARNESS", "LOST")
 FAILS = ("FAIL", "FLAKY-FAIL")
 NO_RESULT = ("NOT-RUN", "SKIPPED", "BLOCKED", "INCOMPLETE", "REFUSED", "ERROR", "UNKNOWN")
 
@@ -38,7 +37,8 @@ def before(rows, runs):
 
 def classify(results, prev, planned):
     """{new, known, fixed, passed, waiting, trouble, notrun} of RESULTS {cell: summary row} beside PREV
-    {cell: ledger row}; PLANNED: the cells the night meant to test."""
+    {cell: ledger row}; PLANNED: the cells the night meant to test.  Each of them is in one group ("fixed" is a
+    part of "passed"): a verdict that this file doesn't know says nothing of the guest, so it is trouble."""
     from t2lib import batchreport, report
     out = {k: [] for k in ("new", "known", "fixed", "passed", "waiting", "trouble", "notrun")}
     for cell, r in sorted(results.items()):
@@ -54,9 +54,11 @@ def classify(results, prev, planned):
         elif v in FAILS:
             same = was in FAILS and batchreport.head(batchreport._row_reason(p)) == batchreport.head(why)
             out["known" if same else "new"].append((cell, why if was not in FAILS or same else f"{why} (before: {batchreport._row_reason(p)})"))
-        elif v in TROUBLE:
-            out["trouble"].append((cell, why))
-    out["notrun"] = sorted(set(planned) - {c for c, r in results.items() if r.get("verdict") not in NO_RESULT})
+        elif v in NO_RESULT:
+            out["notrun"].append(cell)
+        else:
+            out["trouble"].append((cell, why if v in ("HARNESS", "LOST") else f"{v or 'no verdict'}: {why or 'no reason given'}"))
+    out["notrun"] = sorted(set(out["notrun"]) | (set(planned) - set(results)))
     return out
 
 
@@ -66,7 +68,7 @@ def results(nt, rows=()):
     ledger's, say what of it ended."""
     from t2lib import batchreport, report
     out = {}
-    for ph in ("try", "boot", "test"):
+    for ph in ("try", "try2", "boot", "boot2", "test", "test2"):
         p = nt.doc["phases"].get(ph) or {}
         got = nt.ops.summary(p["batch"]) if p.get("batch") else []
         if p.get("batch") and not got:
@@ -79,6 +81,28 @@ def results(nt, rows=()):
                 continue
             out[c] = r
     return out
+
+
+def by_reason(whys, most=4):
+    """`a, b: why; c: another` of {guest: why}, the reason with the most guests first."""
+    groups = {}
+    for g, w in sorted(whys.items()):
+        groups.setdefault(w, []).append(g)
+    parts = [f"{names(gs, 4)}: {w}" for w, gs in sorted(groups.items(), key=lambda x: (-len(x[1]), x[0]))]
+    return "; ".join(parts[:most]) + ("; ..." if len(parts) > most else "")
+
+
+def standing(rows, store, tonight):
+    """The line on the guests of earlier nights that were merged and not published, or None.  TONIGHT: the
+    night's own merges, which have a line of their own."""
+    if store is None:
+        return "Merged, not published, from earlier nights: can't tell, the store's list can't be read"
+    left = {g: x for g, x in data.unpublished(rows, store).items() if g not in tonight}
+    if not left:
+        return None
+    return f"Merged on an earlier night, still not published: {len(left)} (" + names(
+        [g + time.strftime(" %Y-%m-%d", time.localtime(t)) + (", in the store but not its latest" if at == "there" else "")
+         for g, (t, _, at) in sorted(left.items(), key=lambda x: -x[1][0])], 5) + ")"
 
 
 def behind(ops, commit, paths=(), repo=None, ref="refs/remotes/origin/main"):
@@ -120,7 +144,7 @@ def cycle(nt, rows):
     now = nt.ops.now()
     tests, _ = data.by_cell(rows)
     want = nt.doc.get("runnable") or {}
-    fresh = {c for c, xs in tests.items() if now - data.epoch(xs[0]["start"]) < CYCLE_DAYS * DAY}
+    fresh = {c for c, xs in tests.items() if now - data.began(xs[0]) < CYCLE_DAYS * DAY}
     full = sum(1 for cs in want.values() if set(cs) <= fresh)
     some = sum(1 for cs in want.values() if set(cs) & fresh)
     return (f"The cycle: {full} of {len(want)} guests had all their tests in the last {CYCLE_DAYS} days, "
@@ -135,7 +159,10 @@ def build(nt):
     title = f"NightOtter, night of {day}" + (f" ({doc['name'][9:]})" if len(doc["name"]) > 8 else "")
     outcome, why = doc.get("outcome"), doc.get("reason")
     hosts = doc.get("hosts") or ops.hosts()
-    head = [f"{title}: " + {"done": f"done at {end}", "skipped": f"skipped: {cut(why)}"}.get(outcome, f"cut off at {end}: {cut(why)}")]
+    head = [f"{title}: " + {
+        "done": f"done at {end}", "skipped": f"skipped: {cut(why)}", "blocked": cut(why, 250),
+        "refused": f"ended at {end}, but t2 refused tests: {cut(why, 250)}",
+        "stopped": f"stopped by hand at {end}, for good: {cut(why)}"}.get(outcome, f"cut off at {end}: {cut(why)}")]
     if doc.get("commit"):
         n = behind(ops, doc["commit"])
         head.append(f"Version tested: {doc['commit'][:9]}, {said(n, 'behind main')}")
@@ -166,20 +193,23 @@ def build(nt):
             body.append(cut(f"The test system failed, not the guest: {len(k['trouble'])} ({names([c for c, _ in k['trouble']], 4)}): {k['trouble'][0][1]}"))
         if k["notrun"]:
             body.append(f"Not run: {len(k['notrun'])} ({names(k['notrun'])})")
-        merged, pub, no = doc.get("merged") or {}, doc.get("publish") or {}, doc.get("not_updated") or {}
+        merged, pub, no = nt.merged(rows or []), doc.get("publish") or {}, doc.get("not_updated") or {}
         body.append(f"Guests updated: {len(merged)}" + (f" ({names(sorted(merged), 8)})" if merged else ""))
-        fell = {g: w for g, w in no.items() if w != "nothing new" and "leaves it out" not in w and not w.startswith("held")}
+        fell = {g: w for g, w in no.items() if g not in merged and w != "nothing new" and "leaves it out" not in w and not w.startswith("held")}
         if fell:
-            body.append(cut(f"Not updated: {len(fell)} ({'; '.join(f'{g}: {w}' for g, w in sorted(fell.items())[:3])}"
-                            f"{'; ...' if len(fell) > 3 else ''})"))
-        yes, nope = sorted(g for g, v in pub.items() if v == "yes"), {g: v[4:] for g, v in pub.items() if v != "yes"}
+            body.append(cut(f"Not updated: {len(fell)} ({by_reason(fell)})", 300))
+        store = ops.store_list()
+        # (the store's word goes before the night's: a publish whose answer was lost may have ended well)
+        yes = sorted(g for g, gen in merged.items() if (data.where_is(store, g, gen) == "latest" if store is not None else pub.get(g) == "yes"))
         if merged:
             body.append(f"Published: {len(yes)}; copied to Bigfoot: {cut(doc.get('push') or 'no', 90)}")
-            for g in sorted(set(merged) - set(pub)):
-                nope[g] = "the night ended before it"
+            nope = {g: (pub.get(g) or "no: the night ended before it")[4:] if pub.get(g) != "yes" else "the store has another latest now"
+                    for g in merged if g not in yes}
             if nope:
-                body.append(cut(f"Not published: {len(nope)} ({'; '.join(f'{g}: {w}' for g, w in sorted(nope.items())[:3])}"
-                                f"{'; ...' if len(nope) > 3 else ''})"))
+                body.append(cut(f"Not published: {len(nope)} ({by_reason(nope)})", 300))
+        if rows is not None:
+            line = standing(rows, store, merged)
+            body += [cut(line, 300)] if line else []
         if rows is not None:
             body.append(cycle(nt, rows))
         short = [f"{len(k['passed'])} passed", f"{len(k['new'])} new failures" + (f" ({names([c for c, _ in k['new']], 4)})" if k["new"] else ""),

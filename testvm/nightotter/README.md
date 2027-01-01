@@ -27,7 +27,8 @@ Run them from any checkout:
 - **To turn it off for good:** `systemctl --user disable --now nightotter.timer`.
 - **To stop a night that is running:** `systemctl --user stop nightotter.service`.
   Jobs that are already on the hosts finish.  The farm claim is given back, and
-  the report says that the night was cut off.
+  the report says that you stopped the night.  A night that you stopped doesn't
+  start again, not even after a restart.
 
 A skipped or paused night sends its report and message too.
 
@@ -45,7 +46,8 @@ Those plans refresh this machine's copies of the hosts' ledgers and facts, as
 | until 00:00 | **Try**: GuestTest2 of the guests without a `--try` PASS of the last 7 days. An update needs one. |
 | until 01:00 | **Update**: only the updates that should end by 01:00 |
 | | **Boot check**: GuestTest2, on Chopin, of the guests that were merged |
-| | **Publish**, one by one, then link the other hosts to the new versions |
+| until 02:15 | **Publish**, one by one |
+| until 02:45 | **Link** the other hosts to the new versions |
 | until 03:30 | **Test**: SticTest2 and HoltTest2, and GuestTest2 of the guests not booted yet |
 | 04:30 | Stops its own t2 run. The jobs on the hosts finish, and it waits for them until 05:30. |
 | 00:30 to 07:30 | Chopin copies the new versions to Bigfoot, once the tests have ended |
@@ -54,15 +56,52 @@ Those plans refresh this machine's copies of the hosts' ledgers and facts, as
 Each step is a `t2 batch` of its own, named `NightOtter-DATE-try`, `-update`,
 `-boot` or `-test`.  `t2 batch status` and `t2 batch ls` show them.
 
+**When t2 refuses a step**, or a part of it, NightOtter tries that part once more,
+as `...-test2` for example.  If the refusal names hosts, it leaves those out.
+Chopin stays in for the updates and the boot check, which only it can do.  If tests
+are refused again, the night doesn't count as done: the report and the message
+begin with the reason.
+
+**The farm claim.**  All sessions on Bigfoot have the same label, so "ours" may be
+another session's claim.  NightOtter refreshes and gives back only the claim that it
+took itself, known by its purpose and its start.  If that claim is lost, it
+starts nothing more, stops its own batch and says so.  If Chopin doesn't answer, it
+goes on until 10 minutes before the end that Chopin last confirmed: nobody else can
+take the claim before that.
+
+**An unfinished run of an earlier night** is collected once.  If that fails, t2 would
+start nothing beside it, so the night ends with "blocked by run X".  Later nights
+leave that run alone.  12 hours after its last change, t2 sets it aside by itself.
+
 **What it tests.**  The version that the hosts have.  All hosts must have the same
 commit, and it must be part of `origin/main`.  NightOtter never runs
 `sync-hosts.sh`.  The report says how many commits behind `main` that version is.
 
-**What it publishes.**  A guest that was merged this night, whose boot check is a
-PASS or only waits for log lines, that isn't in `testvm/test2/holds.json`, and that
-the store already had.  When the store has no room, publishing stops for the night.
-A merged guest that isn't published stays on Chopin only, until a person publishes
-it or a later night merges it again.
+**What is on hold.**  A guest in `testvm/test2/holds.json`, in the hosts' version or in
+the newer one of `origin/main`, is not updated, tested or published.  If either
+file can't be read, the night is skipped.
+
+**What it updates.**  Only a guest that can be published afterwards:
+
+- The store must know it.
+- The store's latest version of it must come from an update.  When it
+  doesn't (its name begins with `i`), the store keeps the old version as the latest,
+  although publishing says that it worked.  Only `--set-latest` changes that, and
+  NightOtter never uses it: that is your decision.
+
+The other guests are still tested.  The plan and the report list them as "not
+updated", with the reason.
+
+**What it publishes.**  A guest that was merged this night and whose boot check is a
+PASS.  Afterwards the store's own list must say that the new version is the latest.
+When the store has no room, publishing stops for the night.
+
+A merged guest that isn't published stays on Chopin only.  Every report names it,
+until the store has that version, or a newer one, as the latest.
+
+**A setting that waits for your decision:** `PUBLISH_TO_CLASS` in `nolib/night.py`.
+It says whether a guest is also published when its boot check only waits for
+you to accept new log lines.  It is `False` now.
 
 ## How it chooses
 
@@ -81,9 +120,11 @@ it or a later night merges it again.
   disks.  A guest whose passphrase isn't kept in such a file counts as not encrypted.
 - **Once in seven nights**, the night with the fewest minutes also runs what is due
   of GateTest2 and ImgTest2, and HoltTest2's seven `+rescue` tests if they can run.
+  Each of the three has its own week, and only NightOtter's own runs of it count.
   Those need a `rescue-bin` built from the version on the hosts.
 
-It keeps no list of its own of who had a turn: t2's ledger says it.
+It keeps no list of its own of who had a turn: t2's ledger says it.  Tests that
+were left out or refused two nights in a row count as a turn too.
 
 ## The report
 
@@ -95,8 +136,23 @@ is compared with its own last result before this night.
 | New failure | It passed last time, never ran, or failed for another reason |
 | Known failure | It failed last time for the same reason |
 | Waiting for you | Only new log lines: `t2 guest-lines RUN --show` |
-| The test system failed | HARNESS or LOST: says nothing about the guest |
-| Not run | Out of time, or stopped by a stop rule |
+| The test system failed | HARNESS, LOST, INVALID or a result that NightOtter doesn't know: says nothing about the guest |
+| Not run | Out of time, refused, or stopped by a stop rule |
+
+Each planned test is in exactly one of these groups or in "Passed".
+
+The first line says how the night ended:
+
+| Ending | Meaning |
+|---|---|
+| done | It did all its steps |
+| t2 refused tests | The rest was done; the reason follows |
+| skipped | It started nothing |
+| blocked by run X | An earlier night's run is unfinished |
+| stopped by hand | Final |
+| cut off | The claim was lost, something broke, or Bigfoot went down and the time was over |
+
+All but "done" end with exit code 1.
 
 The same folder has `night.json` (each step), `night.log` and `batch-output.log`.
 
@@ -104,9 +160,17 @@ The same folder has `night.json` (each step), `night.log` and `batch-output.log`
 
 The timer also starts five minutes after the machine does:
 
-- **Before 03:30** the night goes on where it was.
-- **Later** it sends the report of the night that was cut off, or says that the
-  night never started.  The next night fetches the missing results.
+- **Before 03:30** the night goes on where it was.  Only a restart or a
+  crash leads to this, never a stop by hand.
+- **Later**, also after noon, it sends the report of the night that was cut off, or
+  says that the night never started.  The next night fetches the missing results.
+
+You can restart Bigfoot during a night.  A shutdown gives the services of a user
+2 minutes, and NightOtter's own 8 minutes don't change that.  So in a shutdown it
+waits at most 75 seconds for its batch.  If it is killed all the same, nothing is
+lost: each step is on disk before the next one starts, the jobs on the hosts go on, and
+a publish is looked up in the store.  A claim that it left behind is taken again after
+the restart, or ends by itself within 3 hours.
 
 ## Set it up
 

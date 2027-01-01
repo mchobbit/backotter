@@ -10,11 +10,13 @@ Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONUNBUFFERED=1
 # A stop TERMs the script alone: it ends its t2 batch in order (up to 4 minutes), gives back the farm
 # claim and writes the report.
+# A shutdown gives all of m's services 2 minutes together (user@1000.service), whatever this says: the
+# script then waits less, and a kill is no harm (README.md, "After a restart of Bigfoot").
 KillMode=mixed
 TimeoutStopSec=8min
 # Longer than any night: 22:00 to 07:30 and some.
 RuntimeMaxSec=11h
 Restart=no
-# (1: the night was skipped or cut off, and its report says why)
+# (1: the night was skipped, blocked, stopped or cut off, or t2 refused its tests: its report says why)
 SuccessExitStatus=1
 Nice=5

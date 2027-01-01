@@ -2,8 +2,10 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -95,7 +97,7 @@ class Extras(unittest.TestCase):
     def nights(self, last):
         gs = guests(70)
         gs[25].cells["holt:g25"] = 150
-        w = world(gs, gate={"gate:holt": 10}, img={"img:linux": 8}, extras_last=last)
+        w = world(gs, gate={"gate:holt": 10}, img={"img:linux": 8}, extras_last={"gate": last, "img": last} if last else {})
         ns = pick.nights(w, NOW, 7)
         return ns, [i for i, n in enumerate(ns) if n.extras]
 
@@ -105,6 +107,14 @@ class Extras(unittest.TestCase):
         window = ns[3:7]
         self.assertEqual(min(n.minutes(False) for n in window), ns[which[0]].minutes(False))
         self.assertEqual(sorted(ns[which[0]].extras), ["gate:holt", "img:linux"])
+
+    def test_each_group_has_its_own_week(self):
+        w = world(guests(70), gate={"gate:holt": 10}, img={"img:linux": 8}, rescue={"holt:x+rescue": 9},
+                  extras_last={"gate": NOW - DAY, "img": NOW - 9 * DAY})
+        ns = pick.nights(w, NOW, 7)
+        self.assertEqual(sorted(ns[0].extras), ["holt:x+rescue", "img:linux"])     # overdue, and never
+        self.assertEqual([i for i, n in enumerate(ns) if "gate:holt" in n.extras][0] >= 3, True)
+        self.assertEqual(sum(len(n.extras) for n in ns), 3)
 
     def test_overdue_or_never_is_tonight(self):
         self.assertEqual(self.nights(None)[1], [0])
@@ -242,10 +252,94 @@ class Told(unittest.TestCase):
                                     ("holt:aa+rescue", "not-runnable", "refresh rescue-bin first", 4)]),
                       "update": plan([("guest:aa", "not-runnable", "no --try PASS within 7 days: run", 20), ("guest:ob", "due", None, 20)]),
                       "gate": plan([("gate:holt", "due", None, 0), ("gate:x", "current", None, 0)]), "img": plan([])}
+        self.store = {g: [{"version": "g1", "latest": True}] for g in ("aa", "fb", "ob")}
         self.facts = {"chopin": {"guests": {"ob": {"files": {"console-passphrase": "sha", "luks-passphrase": "absent"}}}}, "cage": None}
 
-    def world(self, rows=(), batches=()):
-        return data.world(self.plans, list(rows), self.git, self.facts, NOW, ["chopin"], [], batches)
+    def world(self, rows=(), batches=(), held=None):
+        return data.world(self.plans, list(rows), self.git, self.facts, NOW, ["chopin"], [], batches, held, self.store)
+
+    def test_only_what_can_be_published_is_updated(self):
+        self.store["ob"][0]["version"] = "i1"
+        del self.store["aa"]
+        w = self.world()
+        self.assertEqual([w.guests[g].can_update for g in ("aa", "ob")], ["no", "no"])
+        self.assertEqual(w.guests["aa"].update_why, "the store never had it")
+        self.assertIn("keep its old version as the latest", w.guests["ob"].update_why)
+        self.assertEqual((w.guests["ob"].update, sorted(w.guests["ob"].cells)), (None, ["guest:ob"]))     # still tested
+        self.store = None
+        w = self.world()
+        self.assertEqual({g.can_update for g in w.guests.values()}, {"no"})
+        self.assertTrue(any("the store's list can't be read" in n for n in w.notes))
+
+    def test_a_hold_that_the_plan_doesnt_know(self):
+        w = self.world(held={"aa": "waits for X"})
+        self.assertEqual((sorted(w.guests), w.out["aa"]), (["fb", "ob"], "held: waits for X"))
+
+    def test_only_nightotters_own_runs_start_a_group_anew(self):
+        rows = [row("gate:holt", NOW - DAY, word="GateTest2"), row("img:linux", NOW - DAY, word="ImgTest2")]
+        self.assertEqual(self.world(rows).extras_last, {})                 # another session's
+        own = [(NOW - 3 * DAY, {"gate:holt": {"PASS"}, "img:linux": {"NOT-RUN"}}), (NOW - 2 * DAY, {"holt:aa+rescue": {"FAIL"}})]
+        self.assertEqual(self.world(rows, own).extras_last, {"gate": NOW - 3 * DAY, "rescue": NOW - 2 * DAY})
+
+    def test_refused_tests_dont_come_first_for_ever(self):
+        two = [(NOW - 2 * DAY, {"stic:aa": {"REFUSED"}}), (NOW - DAY, {"stic:aa": {"REFUSED"}})]
+        self.assertEqual(self.world(batches=two[:1]).guests["aa"].last["stic:aa"], 0)
+        self.assertEqual(self.world(batches=two).guests["aa"].last["stic:aa"], NOW - DAY)
+
+    def test_own_batches(self):
+        d = tempfile.mkdtemp(prefix="nightotter-own-")
+        self.addCleanup(shutil.rmtree, d)
+
+        def put(bid, entries, rows):
+            b = os.path.join(d, "batches", bid)
+            os.makedirs(b)
+            with open(os.path.join(b, "batch.json"), "w") as f:
+                json.dump({"batch": {"entries": [{"id": i, "args": a} for i, a in entries.items()]}}, f)
+            with open(os.path.join(b, "summary.tsv"), "w") as f:
+                f.write("#entry\tcell\tverdict\n" + "".join("\t".join(r) + "\n" for r in rows))
+        two = {"stic": ["SticTest2", "aa"], "holt": ["HoltTest2", "aa+oneshot", "fb"]}
+        put("NightOtter-20270101-test", two, [("stic", "stic:aa", "PASS"), ("holt", "-", "REFUSED")])
+        put("NightOtter-20270102-test", two, [("stic", "stic:aa", "PASS"), ("holt", "-", "REFUSED")])
+        put("NightOtter-20270102-test2", {"holt": two["holt"]}, [("holt", "holt:aa+oneshot", "PASS"), ("holt", "holt:fb", "INVALID")])
+        put("NightOtter-20270102-update", {"update": ["GuestTest2", "update", "aa"]}, [("update", "guest:aa", "PASS")])
+        put("SomeoneElse-test", two, [("stic", "stic:aa", "PASS")])
+        n = os.path.join(d, "nights", "20270103")                            # t2 batch refused it whole
+        os.makedirs(n)
+        with open(os.path.join(n, "test.batch"), "w") as f:
+            f.write(batches.test_file(["holt:fb", "stic:aa"], [], ["chopin"]))
+        got = [c for _, c in data.own_batches(d, 0, os.path.join(d, "nights"))]
+        self.assertEqual(got, [{"stic:aa": {"PASS"}, "holt:aa+oneshot": {"REFUSED"}, "holt:fb": {"REFUSED"}},
+                               {"stic:aa": {"PASS"}, "holt:aa+oneshot": {"PASS"}, "holt:fb": {"INVALID"}},
+                               {"stic:aa": {"REFUSED"}, "holt:fb": {"REFUSED"}}])
+
+    def test_holds_of_both(self):
+        r = Repo(self)
+        r.put(data.HOLDS, json.dumps({"guests": {"aa": "old"}}))
+        r.commit("the hosts'")
+        g = moved.Git(r.d)
+        with self.assertRaisesRegex(Refused, "of origin/main can't be read"):
+            data.holds(g)
+        r.sh("branch", "here")
+        r.put(data.HOLDS, json.dumps({"guests": {"bb": "new"}}))
+        new = r.commit("main's")
+        r.sh("update-ref", "refs/remotes/origin/main", new)
+        r.sh("checkout", "-q", "here")
+        self.assertEqual(data.holds(moved.Git(r.d)), {"aa": "old", "bb": "new"})
+        r.put(data.HOLDS, "{")
+        r.commit("broken")
+        with self.assertRaisesRegex(Refused, "of the hosts' version can't be read"):
+            data.holds(moved.Git(r.d))
+
+    def test_merged_and_not_published(self):
+        gen = {g: g[0] * 64 for g in ("aa", "bb", "cc", "dd")}
+        up = [row(f"guest:{g}", NOW - 5 * DAY, extra={"mode": "update", "merged": True, "generation_after": x}) for g, x in gen.items()]
+        up.append(row("guest:aa", NOW - 9 * DAY, extra={"mode": "update", "merged": True, "generation_after": "f" * 64}))
+        old, later = {"published": "2020-01-01T00:00:00Z"}, {"published": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW))}
+        store = {"aa": [{"version": "g" + "a" * 16, "latest": True, **old}],                     # published
+                 "bb": [{"version": "i1", "latest": True, **old}, {"version": "g" + "b" * 16, "latest": False, **later}],
+                 "cc": [{"version": "g9", "latest": True, **later}]}                            # something newer
+        got = data.unpublished(up, store)
+        self.assertEqual({g: x[2] for g, x in got.items()}, {"bb": "there", "dd": "absent"})
 
     def test_an_empty_ledger(self):
         w = self.world()
@@ -296,7 +390,8 @@ class Told(unittest.TestCase):
                  "ImgTest2": "img"}.get(words[0], "update")
             return kw.get(k) or self.plans[k]
         with mock.patch.object(data, "stamps", return_value=st), mock.patch.object(data, "read_ledger", return_value=list(rows)), \
-                mock.patch.object(data, "read_facts", return_value=self.facts), mock.patch.object(data, "own_batches", return_value=[]):
+                mock.patch.object(data, "read_facts", return_value=self.facts), mock.patch.object(data, "own_batches", return_value=[]), \
+                mock.patch.object(data, "read_store", return_value=self.store), mock.patch.object(data, "holds", return_value={}):
             return data.read(list(st), NOW, plan=p)[0], seen
 
     def test_a_host_that_doesnt_answer(self):

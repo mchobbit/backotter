@@ -18,8 +18,9 @@ The rules (docs/design/nightly-rotation.md section 9):
   Moved up  a guest whose failure may be fixed, or whose own files changed (moved.py), is added to the
             share, never in its place, up to MOVED_PART of it (one at least): so no guest starves.
   Mix       a BSD or illumos guest and an encrypted one every night: added when the share has none.
-  Extras    once a cycle the night with the fewest minutes also takes the GateTest2 and ImgTest2
-            cells that are due, and HoltTest2's +rescue cells that can run.
+  Extras    once a cycle the night with the fewest minutes also takes the GateTest2 cells that are
+            due, the ImgTest2 cells that are due, and HoltTest2's +rescue cells that can run.  Each
+            of the three has its own week, and only NightOtter's own runs of it count.
 """
 
 import copy
@@ -30,6 +31,7 @@ MOVED_PART = 0.25
 RETURN_S = 2.5 * DAY
 STALE_S = 5 * DAY
 EXTRAS_MIN_S = 4 * DAY - DAY / 4     # extras: from the fourth night after the last ones
+GROUPS = ("gate", "img", "rescue")
 UPDATE_SLOTS = 2                     # t2lib/guest.py UPDATE_JOBS: a round updates two guests at once, on Chopin
 
 
@@ -72,13 +74,13 @@ class World:
         self.gate = dict(gate or {})         # due cell -> minutes
         self.img = dict(img or {})
         self.rescue = dict(rescue or {})     # +rescue cell that can run -> minutes
-        self.extras_last = extras_last       # when GateTest2, ImgTest2 or a +rescue cell last ran, or None
+        self.extras_last = dict(extras_last or {})   # group -> when a night of NightOtter last ran it
         self.out = dict(out or {})           # guest -> why none of its cells can run (held...)
         self.notes = list(notes)
         self.hosts, self.down = list(hosts), list(down)
 
-    def extras(self):
-        return {**self.gate, **self.img, **self.rescue}
+    def extras(self, groups=GROUPS):
+        return {c: m for g in groups for c, m in getattr(self, g).items()}
 
     def runnable(self):
         return [g for g in self.guests.values() if g.cells]
@@ -165,11 +167,13 @@ def _choose(world, now, limit=None):
 
 
 def _extras_tonight(world, now, limit):
-    """True when the extras go with this night: the lightest of the
-    nights that are left in the cycle since they last ran; a cycle or more since then: now."""
-    if limit or not world.extras():
-        return False
-    last = world.extras_last
+    """The groups of extras that go with this night."""
+    return [] if limit else [g for g in GROUPS if getattr(world, g) and _group_tonight(world, now, world.extras_last.get(g))]
+
+
+def _group_tonight(world, now, last):
+    """True when a group that a night last ran at LAST goes with this one: the lightest of the nights that
+    are left in the cycle since then; never run, or a cycle or more ago: now."""
     if last is None or now - last >= (CYCLE - 0.5) * DAY:
         return True
     if now - last < EXTRAS_MIN_S:
@@ -199,7 +203,7 @@ def pick(world, now, limit=None):
     """The night of NOW: a Night.  LIMIT: so many guests, the first of the order, and nothing more
     (a trial evening)."""
     share, choices = _choose(world, now, limit)
-    extras = world.extras() if _extras_tonight(world, now, limit) else {}
+    extras = world.extras(_extras_tonight(world, now, limit))
     run = world.runnable()
     names = {c.name for c in choices}
     covered = sum(1 for g in run if g.name in names or (g.oldest() and now - g.oldest() < (CYCLE - 0.5) * DAY))
@@ -214,8 +218,10 @@ def nights(world, now, n, limit=None):
         nt = pick(w, t, limit)
         _ran(w, nt.choices, t)
         nt.choices = copy.deepcopy(nt.choices)
-        if nt.extras:
-            w.gate, w.img, w.rescue, w.extras_last = {}, {}, {}, t
+        for group in GROUPS:
+            if set(getattr(w, group)) & set(nt.extras):
+                setattr(w, group, {})
+                w.extras_last[group] = t
         out.append(nt)
     return out
 

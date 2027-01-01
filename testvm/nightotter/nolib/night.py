@@ -12,12 +12,17 @@ import signal
 import sys
 import time
 
-from . import HERE, Refused, batches, pick, report
-from .ops import Ops, PURPOSE
+from . import HERE, Refused, batches, data, pick, report
+from .ops import CLAIM_HOURS, GOING_DOWN_S, Ops, PURPOSE
+
+# THE USER DECIDES: whether a merged guest whose boot check only waits for new log lines to be
+# accepted (TO-CLASS) is published.  False until then: section 9 says "the ones that pass".
+PUBLISH_TO_CLASS = False
 
 START = "22:00"
 CLAIM_TIMES = ("23:00", "00:00", "01:00")    # the first try is at the start
 TRY_STARTS, UPDATES_BY = "00:00", "01:00"
+PUBLISH_BY, RELINK_BY = "02:15", "02:45"     # the rest of the time is the tests'
 STARTS, STOP, COLLECT_BY = "03:30", "04:30", "05:30"
 PUSH_FROM, PUSH_TO = "00:30", "07:30"        # vm-store's own VM_STORE_WINDOW
 PUSH_WAIT_S = 3600
@@ -25,11 +30,19 @@ REFRESH_S = 1800
 POLL_S = 5
 RETRY_REFUSED_S = 300
 PUBLISH_S, RELINK_S, PUSH_S = 3600, 5400, 5400
+PUBLISH_MIN_S = 300                          # less time than this is not enough to start a publish or a relink
+CLAIM_SPARE_S = 600                          # without an answer, the claim counts as lost this long before its end
+TWICE = ("try", "update", "boot", "test")    # each has a second batch, for what t2 refused
+WORDS = {"stic": "SticTest2", "holt": "HoltTest2", "guest": "GuestTest2", "gate": "GateTest2", "img": "ImgTest2"}
 UPDATE_MARGIN = 5                            # minutes
 
 
 class Stopped(Exception):
     """A signal, or the claim was lost: no more steps, but the claim's release and the report."""
+
+
+class Blocked(Exception):
+    """An earlier night's run is unfinished, and t2 starts nothing beside it."""
 
 
 def read_json(path, default=None):
@@ -62,6 +75,10 @@ def clock(date, hhmm):
     """The epoch time of HH:MM in the night of DATE: that evening from noon on, else the next morning."""
     h, m = map(int, hhmm.split(":"))
     return time.mktime((int(date[:4]), int(date[4:6]), int(date[6:8]) + (h < 12), h, m, 0, 0, 0, -1))
+
+
+def day_before(date):
+    return time.strftime("%Y%m%d", time.localtime(clock(date, "12:00") - 86400))
 
 
 def hhmm(t):
@@ -106,7 +123,7 @@ class Night:
         self.doc = read_json(self.path) or {"name": name, "date": date, "id": f"NightOtter-{name}", "limit": limit,
                                             "phases": {}, "notes": [], "publish": {}}
         self.signal = None
-        self.refreshed = 0
+        self.refreshed = self.claim_end = 0
 
     # -- its record
     def save(self):
@@ -147,16 +164,32 @@ class Night:
             self.ops.sleep(min(POLL_S, max(0.1, until - self.ops.now())))
         self.check()
 
+    def got_claim(self, claim, asked, sure=True):
+        """CLAIM is this night's.  Not SURE: seen, but the take's own answer never came: refreshed soon."""
+        self.doc["claimed"], self.doc["claim_started"] = True, claim["started"]
+        self.refreshed = asked if sure else 0
+        self.claim_end = asked + (CLAIM_HOURS * 3600 if sure else 2 * CLAIM_SPARE_S)
+        self.save()
+
+    def no_claim(self):
+        self.doc["claimed"] = False
+        self.doc.pop("claim_started", None)
+        self.save()
+
     def keep_claim(self):
-        if not self.doc.get("claimed") or self.ops.now() - self.refreshed < REFRESH_S:
+        """Refresh the claim that this night's own take got, and no other.  A refusal says that it is lost.  No
+        answer says nothing: nobody else can have taken it before the end that Chopin last confirmed."""
+        now = self.ops.now()
+        if not self.doc.get("claimed") or now - self.refreshed < REFRESH_S:
             return
-        rc, text = self.ops.claim("refresh")
-        if rc == 2:
-            self.doc["claimed"] = False      # (not ours any more: not ours to release)
-            self.save()
+        rc, text, _ = self.ops.claim("refresh", self.doc.get("claim_started"))
+        if rc == 0:
+            self.refreshed, self.claim_end = now, now + CLAIM_HOURS * 3600
+        elif rc == 2 or now >= self.claim_end - CLAIM_SPARE_S:
+            self.no_claim()
             raise Stopped(f"the farm claim was lost: {text[:160]}")
-        # (Chopin out of reach: the claim stands for CLAIM_HOURS; asked again in 5 minutes)
-        self.refreshed = self.ops.now() if rc == 0 else self.ops.now() - REFRESH_S + 300
+        else:
+            self.refreshed = now - REFRESH_S + 300
 
     def take_claim(self):
         """True once the claim is this night's and nothing of another session is in the way.  Tried at
@@ -166,51 +199,41 @@ class Night:
         why = None
         for k, t in enumerate(tries):
             self.wait(t)
-            rc, text = self.ops.claim("take")
-            if rc == 3:          # no answer: it may have been made all the same
-                rc2, shown = self.ops.claim("show")
-                rc = 0 if rc2 == 0 and self.is_mine(shown) else 3
-            if rc == 0:
-                self.doc["claimed"] = True
-                self.refreshed = self.ops.now()
-                self.save()
+            why = self.take_once()
+            if why is None:
                 why = "; ".join(self.ops.obstacles(mine)[:3])
                 if not why:
                     return True
                 self.release()
-            else:
-                why = f"the farm claim wasn't free: {text[:200]}" if rc == 2 else f"farm-claim failed: {text[:200]}"
             again = f"; again at {hhmm(tries[k + 1])}" if k + 1 < len(tries) else ""
             self.log(why + again)
         self.doc["reason"] = why
         return False
 
-    @staticmethod
-    def is_mine(shown):
-        from .ops import LABEL
-        try:
-            d = json.loads(shown)
-        except ValueError:
-            return False
-        c = d.get("claim") or {}
-        return d.get("mine") is True and c.get("owner") == LABEL and c.get("purpose") == PURPOSE
-
-    def take_claim_once(self):
-        rc, text = self.ops.claim("take")
-        self.doc["claimed"], self.refreshed = rc == 0, self.ops.now()
-        self.save()
-        if rc != 0:
-            raise Refused(f"the farm claim wasn't free: {text[:200]}")
+    def take_once(self):
+        """None: the claim is this night's.  Else why it isn't."""
+        asked = self.ops.now()
+        rc, text, claim = self.ops.claim("take")
+        sure = rc == 0 and bool(claim)
+        if not sure and rc != 2:      # no answer: it may have been made all the same
+            rc2, _, shown = self.ops.claim("show")
+            claim = shown if rc2 == 0 and shown and shown.get("purpose") == PURPOSE else None
+        if claim and claim.get("started") and rc != 2:
+            self.got_claim(claim, asked, sure)
+            return None
+        self.no_claim()               # (an older start of this night had one: it is another session's now)
+        return f"the farm claim wasn't free: {text[:200]}" if rc == 2 else f"farm-claim failed: {text[:200]}"
 
     def release(self):
-        """Give back the claim, if this night's own take got it."""
+        """Give back the claim, if it is still the one that this night's own take got."""
         if not self.doc.get("claimed"):
             return
-        rc, text = self.ops.claim("release")
-        if rc == 0 or rc == 2:
-            self.doc["claimed"] = False
-            self.save()
-        if rc != 0:
+        rc, text, _ = self.ops.claim("release", self.doc.get("claim_started"))
+        if rc in (0, 2):
+            self.no_claim()
+        if rc == 2:
+            self.note(f"the farm claim wasn't this night's any more and was left alone ({text[:120]})")
+        elif rc != 0:
             self.note(f"the farm claim wasn't released ({text[:120]}): it ends by itself")
 
     def store(self, args, timeout):
@@ -247,8 +270,53 @@ class Night:
             self.log(f"{phase}: refused; once more in {RETRY_REFUSED_S // 60} minutes")
             self.wait(self.ops.now() + RETRY_REFUSED_S)
         if rc == 2 and self.ops.batch_state(bid) is None:
-            self.note(f"t2 batch refused the {phase} batch: {self.last_words()}")
+            p["why"] = self.last_words()
+            self.note(f"t2 batch refused the {phase} batch: {p['why']}")
         return rc
+
+    def run_phase(self, phase, make, stop_starts=STARTS, keep=(), **kw):
+        """The batch of PHASE, MAKE(hosts, None)'s text, and once more for the entries that t2 refused: MAKE(hosts,
+        their ids), without the hosts that the refusals name.  KEEP: hosts that the phase can't do without."""
+        hosts = list(self.doc["hosts"])
+        rc = self.run_batch(phase, make(hosts, None), stop_starts=stop_starts, **kw)
+        bid = self.doc["phases"][phase].get("batch")
+        no = self.ops.refused(bid) if bid and self.ops.batch_state(bid) == "done" else {}
+        if not no:
+            return rc
+        why = "; ".join(f"{i}: {w}" for i, w in sorted(no.items()))
+        named = [h for h in hosts if re.search(rf"(?<![\w.-]){re.escape(h)}: ", why)]
+        left = [h for h in hosts if h not in named or h in keep]
+        again = phase + "2"
+        if again not in self.doc["phases"]:
+            if not left or self.ops.now() >= self.at(stop_starts) - RETRY_REFUSED_S - 120:
+                self.log(f"{phase}: t2 refused {why}; no second try: {'no host is left' if not left else 'no time'}")
+                return rc
+            if left != hosts:
+                self.note(f"{phase}: without {', '.join(h for h in hosts if h not in left)}, which t2 refused: {why[:300]}")
+            else:
+                self.log(f"{phase}: t2 refused {why}; once more in {RETRY_REFUSED_S // 60} minutes")
+                self.wait(self.ops.now() + RETRY_REFUSED_S)
+        text = make(left or hosts, set(no))
+        return self.run_batch(again, text, stop_starts=stop_starts, **kw) if text else rc
+
+    def refused(self):
+        """{entry or "": why} of the tests that t2 refused and that no second try ran; "": all of them."""
+        out = {}
+        for ph in ("test", "test2"):
+            p = self.doc["phases"].get(ph) or {}
+            if not p.get("batch"):
+                continue
+            if self.ops.batch_state(p["batch"]) is None:
+                if ph == "test" and p.get("rc") == 2:
+                    out = {"": p.get("why") or "no reason given"}
+                continue
+            no = self.ops.refused(p["batch"])
+            out = no if ph == "test" else {i: no[i] for i in out if i in no}
+        return out
+
+    def phase_runs(self, *phases):
+        return {r for ph in phases for p in [self.doc["phases"].get(ph) or {}] if p.get("batch")
+                for r in self.ops.batch_runs(p["batch"])}
 
     def write(self, phase, text):
         os.makedirs(self.dir, exist_ok=True)
@@ -263,13 +331,14 @@ class Night:
                 lines = [x.strip() for x in f.read()[-4000:].splitlines() if x.strip()]
         except OSError:
             return "nothing said"
-        return " / ".join(lines[-3:])[:300] if lines else "nothing said"
+        own = [re.sub(r" \(\S+\.batch:\d+\)", "", x).removeprefix("t2 batch: refused: ") for x in lines[-3:]]
+        return " / ".join(dict.fromkeys(own))[:300] if own else "nothing said"
 
     def follow(self, p):
         """P's exit code, the claim kept alive meanwhile.  A signal, or the claim's loss, TERMs it once: the
         batch then stops its own t2 runs, and the jobs on the hosts finish."""
-        told = None
-        while p.poll() is None:
+        told, leave = None, None
+        while p.poll() is None and (leave is None or self.ops.now() < leave):
             if told is None:
                 try:
                     self.check()
@@ -277,6 +346,8 @@ class Night:
                 except Stopped as e:
                     told = e
                     p.terminate()
+                    if self.ops.shutting_down():     # (2 minutes are left for all of it)
+                        leave = self.ops.now() + GOING_DOWN_S
             self.ops.sleep(POLL_S if told is None else 1)
         if told:
             raise told
@@ -307,15 +378,22 @@ class Night:
     def no_update(self, guest, why):
         self.doc.setdefault("not_updated", {}).setdefault(guest, why)
 
+    def on_hold(self, names):
+        """NAMES without the guests on hold now, and those that are."""
+        held = self.ops.holds()
+        return [g for g in names if g not in held], [g for g in names if g in held]
+
     def step_try(self):
-        names = self.guests("try")
-        if not names or "update" in self.doc["phases"]:
+        if "update" in self.doc["phases"]:
+            return
+        names, _ = self.on_hold(self.guests("try"))
+        if not names:
             return
         if self.doc["phases"].get("try") is None and self.ops.now() >= self.at(TRY_STARTS):
             for g in names:
                 self.no_update(g, "no time left for the try it needs first")
             return
-        self.run_batch("try", batches.try_file(names, self.doc["hosts"]), stop_starts=TRY_STARTS)
+        self.run_phase("try", lambda hosts, _: batches.try_file(names, hosts), stop_starts=TRY_STARTS)
 
     def step_update(self):
         for g in self.doc["choice"]["guests"]:
@@ -325,8 +403,11 @@ class Night:
         if not want:
             return
         if "update" not in self.doc["phases"]:
+            want, held = self.on_hold(want)
+            for g in held:
+                self.no_update(g, "held")
             room = (self.at(UPDATES_BY) - self.ops.now()) / 60 - UPDATE_MARGIN
-            can = self.ops.updatable(self.doc["hosts"]) if room > 0 else set()
+            can = self.ops.updatable(self.doc["hosts"]) if room > 0 and want else set()
             todo, used = [], []
             for g in want:
                 m = self.doc["update_min"].get(g) or 0
@@ -337,108 +418,156 @@ class Night:
                 else:
                     todo.append(g)
                     used.append(m)
+            self.save()
             if not todo:
-                self.save()
                 return
             self.doc["updating"] = todo
             # nothing of the update starts when its longest job could not end in time
-            last = max(self.at(UPDATES_BY) - 60 * max(used), self.ops.now() + 120)
-            self.run_batch("update", batches.update_file(todo, self.doc["hosts"]), stop_starts=hhmm(last),
-                           extra=("--allow-update",))
-        else:
-            self.run_batch("update")
-        merged = {}
-        runs = set(self.ops.batch_runs(self.doc["phases"]["update"]["batch"]))
-        for r in self.ops.ledger():
-            x = r.get("extra") or {}
-            if r.get("run") in runs and x.get("merged") is True and x.get("generation_after"):
-                merged[r["cell"].split(":", 1)[1]] = x["generation_after"]
-            elif r.get("run") in runs and r.get("kind") == "run" and not x.get("merged"):
-                self.no_update(r["cell"].split(":", 1)[1],
-                               "nothing new" if r.get("verdict") == "PASS" else ((r.get("fails") or ["failed"])[0])[:90])
-        for g in merged:
-            (self.doc.get("not_updated") or {}).pop(g, None)
-        for g in self.doc.get("updating") or []:
+            self.doc["update_last"] = hhmm(max(self.at(UPDATES_BY) - 60 * max(used), self.ops.now() + 120))
+        todo = self.doc.get("updating") or []
+        self.run_phase("update", lambda hosts, _: batches.update_file(todo, hosts), stop_starts=self.doc.get("update_last") or UPDATES_BY,
+                       keep=(data.MAIN_HOST,), extra=("--allow-update",))
+        rows = self.ops.ledger()
+        merged, runs = self.merged(rows), self.phase_runs("update", "update2")
+        for r in rows:
+            g = data.guest_of(r["cell"])
+            if r.get("run") in runs and r.get("kind") == "run" and g not in merged:
+                self.no_update(g, "nothing new" if r.get("verdict") == "PASS" else ((r.get("fails") or ["failed"])[0])[:90])
+        p = self.doc["phases"].get("update2") or self.doc["phases"]["update"]
+        why = p.get("why") or "; ".join(self.ops.refused(p["batch"]).values())
+        for g in todo:
             if g not in merged:
-                self.no_update(g, "the update didn't run")
-        self.doc["merged"] = merged
+                self.no_update(g, "the update didn't run" + (f": {why[:120]}" if why else ""))
         self.save()
 
-    def step_boot(self):
-        merged = self.doc.get("merged")
-        if merged and (self.ops.now() < self.at(STARTS) or "boot" in self.doc["phases"]):
-            self.run_batch("boot", batches.boot_file(sorted(merged), self.doc["hosts"], "chopin"))
+    def merged(self, rows=None):
+        """{guest: its new generation} of this night's updates, by the ledger: so also of a night that was
+        stopped, or that `collect` ended."""
+        runs = self.phase_runs("update", "update2")
+        return {g: gen for g, (_, gen) in
+                data.merges(r for r in (self.ops.ledger() if rows is None else rows) if r.get("run") in runs).items()}
 
-    def booted(self):
-        """{guest: PASS, TO-CLASS or FAIL...} of the boot check, by the ledger."""
+    def step_boot(self):
+        merged = self.merged()
+        if merged and (self.ops.now() < self.at(STARTS) or "boot" in self.doc["phases"]):
+            self.run_phase("boot", lambda hosts, _: batches.boot_file(sorted(merged), hosts, data.MAIN_HOST), keep=(data.MAIN_HOST,))
+
+    def booted(self, merged):
+        """{guest: PASS, TO-CLASS or FAIL...} of the boot check of MERGED, by the ledger."""
         from t2lib import report as t2report
-        p = self.doc["phases"].get("boot")
-        runs = set(self.ops.batch_runs(p["batch"])) if p else set()
+        runs = self.phase_runs("boot", "boot2")
         out = {}
         for r in sorted((r for r in self.ops.ledger() if r.get("run") in runs and r.get("kind") == "run"),
                         key=lambda r: str(r.get("t"))):
             g = r["cell"].split(":", 1)[1]
             x = r.get("extra") or {}
-            want = (self.doc.get("merged") or {}).get(g)
             # (a boot of another state of the guest proves nothing of this one)
-            same = not x.get("generation_before") or x["generation_before"] == want
+            same = not x.get("generation_before") or x["generation_before"] == merged.get(g)
             out[g] = t2report.shown(r) if same else "another version"
         return out
 
     def step_publish(self):
-        """Publish the guests merged tonight whose boot check is a PASS or waits for log lines only; then
-        relink the caches to them."""
-        merged = self.doc.get("merged") or {}
+        """Publish the guests merged tonight whose boot check passed; then relink the caches to them.  Both
+        have an end, PUBLISH_BY and RELINK_BY, so that the tests keep their time."""
+        merged = self.merged()
         done = self.doc["publish"]
         todo = [g for g in sorted(merged) if g not in done]
         if todo:
-            boot, held = self.booted(), self.ops.holds()
-            rc, text = self.store("list --json", 120)
+            boot, store = self.booted(merged), self.ops.store_list()
+            fine = ("PASS", "TO-CLASS") if PUBLISH_TO_CLASS else ("PASS",)
+            if self.ops.git("fetch", "-q", "origin", "main")[0] != 0:
+                self.note("git fetch failed before publishing: a hold newer than the night's start isn't seen")
             try:
-                known = {g for g, vs in json.loads(text).items() if any(v.get("latest") for v in vs)} if rc == 0 else None
-            except (ValueError, AttributeError):
-                known = None
+                held, no_holds = self.ops.holds(), None
+            except Refused as e:
+                held, no_holds = {}, str(e)
         for g in todo:
             self.check()
             self.keep_claim()
-            if self.doc.get("store_full"):
-                done[g] = "no: the store has no room"
+            b = boot.get(g)
+            if no_holds:
+                why = no_holds
             elif g in held:
-                done[g] = "no: on hold"
-            elif boot.get(g) not in ("PASS", "TO-CLASS"):
-                done[g] = f"no: the boot check {'gave ' + boot[g] if g in boot else 'did not run'}"
-            elif known is None:
-                done[g] = "no: the store's list can't be read"
-            elif g not in known:
-                done[g] = "no: the store never had it"
+                why = "on hold"
+            elif b == "TO-CLASS" and b not in fine:
+                why = "its boot check waits for you to accept log lines"
+            elif b not in fine:
+                why = f"the boot check {'gave ' + b if b else 'did not run'}"
+            elif data.no_publish(store, g):
+                why = data.no_publish(store, g)
+            elif self.doc.get("store_full"):
+                why = "the store has no room"
+            elif self.ops.now() > self.at(PUBLISH_BY) - PUBLISH_MIN_S:
+                why = f"no time: publishing ends at {PUBLISH_BY}"
             else:
-                rc, text = self.store(f"publish {g} --no-relink --expect-generation {merged[g]}", PUBLISH_S)
-                last = (text.strip().splitlines() or ["nothing said"])[-1][:100]
-                done[g] = "yes" if rc == 0 else f"no: exit {rc}: {last}"
-                if rc == 4:
-                    self.doc["store_full"] = True
-                    done[g] = "no: the store has no room"
+                why = self.publish_one(g, merged[g])
+            done[g] = f"no: {why}" if why else "yes"
             self.log(f"publish {g}: {done[g]}")
             self.save()
         new = sorted(g for g, v in done.items() if v == "yes")
         if new and "relink" not in self.doc:
-            rc, text = self.store("relink-caches " + " ".join(new), RELINK_S)
+            room = self.at(RELINK_BY) - self.ops.now()
+            rc = self.store("relink-caches " + " ".join(new), min(RELINK_S, room))[0] if room >= PUBLISH_MIN_S else 124
             self.doc["relink"] = rc
             self.save()
             if rc != 0:
                 self.note({3: "a host was busy or down when the caches were linked to the new versions: it has the old ones",
-                           4: "a cache host has no room for the new versions: it tests the old ones"}.get(
+                           4: "a cache host has no room for the new versions: it tests the old ones",
+                           124: f"no time to link the caches to the new versions by {RELINK_BY}: the hosts test the old ones"}.get(
                                rc, f"linking the caches failed (exit {rc})"))
+
+    def publish_one(self, g, generation):
+        """None once GENERATION of G is the store's latest, else why not.  The store's own list decides: an exit
+        code can be lost with the connection, and vm-store exits 0 when it keeps the old version as the latest."""
+        stop, rc, text = None, None, ""
+        try:
+            rc, text = self.store(f"publish {g} --no-relink --expect-generation {generation}",
+                                  min(PUBLISH_S, self.at(PUBLISH_BY) - self.ops.now()))
+        except Stopped as e:
+            stop = e
+        store = self.ops.store_list()
+        at = data.where_is(store, g, generation)
+        if at == "latest":
+            why = None
+        elif at == "there":
+            why = f"the store has it, but latest stays {(data.latest(store, g) or {}).get('version')}"
+        elif stop:
+            raise stop                 # (not done: a night that goes on tries it again)
+        elif at is None:
+            why = f"can't tell: the store's list can't be read after it (exit {rc})"
+        elif rc == 4:
+            self.doc["store_full"], why = True, "the store has no room"
+        else:
+            last = (text.strip().splitlines() or ["nothing said"])[-1][:100]
+            why = "the store doesn't have it" if rc == 0 else f"no time: publishing ends at {PUBLISH_BY}" if rc == 124 \
+                else f"exit {rc}: {last}"
+        if stop:
+            self.doc["publish"][g] = f"no: {why}" if why else "yes"
+            self.save()
+            raise stop
+        return why
 
     def step_test(self):
         if "test" not in self.doc["phases"] and self.ops.now() >= self.at(STARTS) - 60:
             self.note(f"no time for the tests: nothing starts after {STARTS}")
             return
-        ran = {c for ph in ("try", "boot") for c in self.results(ph)}
-        cells = [c for g in self.doc["choice"]["guests"] for c in g["cells"] if c not in ran]
-        text = batches.test_file(cells, self.doc["choice"]["extras"], self.doc["hosts"])
-        if text:
-            self.run_batch("test", text)
+        ran = {c for ph in ("try", "try2", "boot", "boot2") for c in self.results(ph)}
+        names, held = self.on_hold(self.guests())
+        if held:
+            self.note(f"on hold since the night began, so not tested: {', '.join(held)}")
+        cells = [c for g in self.doc["choice"]["guests"] if g["guest"] in names for c in g["cells"] if c not in ran]
+        extras = self.doc["choice"]["extras"]
+
+        def make(hosts, only):
+            some = [[c for c in cs if only is None or self.entry_of(c) in only] for cs in (cells, extras)]
+            return batches.test_file(*some, hosts)
+        if make(self.doc["hosts"], None):
+            self.run_phase("test", make)
+
+    @staticmethod
+    def entry_of(cell):
+        """The entry of the test batch that a cell is in (batches.test_file)."""
+        return cell.split(":", 1)[0]
 
     def results(self, phase):
         """{cell: row} of a phase's batch that ended with a result."""
@@ -496,11 +625,13 @@ class Night:
         return up, full
 
     def go(self, lock=None):
-        """The night, to its report.  0: it ran; 1: it was skipped or cut off."""
+        """The night, to its report.  0: it ran; 1: it was skipped, cut off, stopped or blocked, or t2 refused
+        its tests."""
         outcome = "done"
         try:
             self.doc.setdefault("started", self.ops.now())
             self.doc.pop("outcome", None)
+            self.doc.pop("goes_on", None)
             if self.ops.now() >= self.at(STARTS) and not self.doc.get("choice"):
                 raise Refused(f"too late: nothing starts after {STARTS}")
             up, commit = self.prepare()
@@ -518,11 +649,18 @@ class Night:
                          self.step_collect, self.step_push):
                 self.check()
                 step()
+            no = self.refused()
+            if no:
+                outcome = "refused"
+                self.doc["reason"] = "; ".join(f"{WORDS.get(i, 'all tests')}: {w}" for i, w in sorted(no.items()))
+        except Blocked as e:
+            outcome = "blocked"
+            self.doc["reason"] = str(e)
         except Refused as e:
             outcome = "skipped" if not self.doc.get("choice") else "cut off"
             self.doc["reason"] = str(e)
         except Stopped as e:
-            outcome = "cut off"
+            outcome = "stopped" if self.signal and not self.ops.shutting_down() else "cut off"
             self.doc["reason"] = str(e)
         except Exception as e:     # noqa: BLE001 - the claim's release and the report come whatever broke
             outcome = "cut off"
@@ -574,20 +712,34 @@ class Night:
         self.ops.reexec([os.path.join(HERE, "nightotter")] + sys.argv[1:])
 
     def collect_others(self):
-        """An earlier night's unfinished batch: its results are fetched, nothing of it starts again.  What can't
-        be collected stays as it is: t2 sets a run aside by itself 12 hours after its last change."""
+        """An earlier night's unfinished batch: its results are fetched, nothing of it starts again.  Only once:
+        t2 waits for an unfinished run until 12 hours after its last change, and each try is a change.  Blocked
+        while t2 still waits for one."""
+        left = []
         for other in nights(self.ops, before=self):
             for ph, p in other.doc["phases"].items():
-                if p.get("batch") and self.ops.batch_state(p["batch"]) == "open":
+                if not p.get("batch") or self.ops.batch_state(p["batch"]) != "open":
+                    continue
+                if not p.get("not_collected"):
                     self.note(f"the night of {other.doc['name']} left its {ph} batch unfinished: collecting it")
-                    args = ["resume", p["batch"], "--stop-starts", "now", "--stop-at", hhmm(self.ops.now() + 1800)]
+                    args = ["resume", p["batch"], "--stop-starts", "now", "--stop-at", f"@{int(self.ops.now() + 1800)}"]
                     rc = self.follow(self.ops.batch(args, os.path.join(self.dir, "batch-output.log")))
-                    if self.ops.batch_state(p["batch"]) == "open":
-                        self.note(f"{p['batch']} is still unfinished (exit {rc}): `t2 batch resume {p['batch']}`")
+                    if self.ops.batch_state(p["batch"]) != "open":
+                        continue
+                    p["not_collected"] = self.ops.now()
+                    other.save()
+                    self.note(f"{p['batch']} is still unfinished (exit {rc}): `t2 batch resume {p['batch']}`")
+                left += [(r, other.doc["name"]) for r in self.ops.batch_runs(p["batch"])]
+        waits = set(self.ops.unfinished()) if left else set()
+        for run, name in left:
+            if run in waits:
+                raise Blocked(f"blocked by run {run}, which the night of {name} left unfinished: t2 leaves it aside "
+                              f"12 hours after its last change, or `nightotter collect` ends it")
 
     def end(self, outcome):
         """The report and the one message."""
         self.doc["outcome"], self.doc["finished"] = outcome, self.ops.now()
+        self.doc.pop("goes_on", None)
         self.save()
         self.log(f"{outcome}" + (f": {self.doc['reason']}" if outcome != "done" and self.doc.get("reason") else ""))
         try:
@@ -598,10 +750,13 @@ class Night:
             lines = [f"NightOtter, {self.doc['name']}: {outcome}: {self.doc.get('reason') or ''}",
                      f"The report failed: {type(e).__name__}: {e}. See {self.dir}"]
             message = " ".join(lines)
+        os.makedirs(self.dir, exist_ok=True)
         with open(os.path.join(self.dir, "report.txt"), "w") as f:
             f.write("\n".join(lines) + "\n")
         print("\n".join(lines), flush=True)
-        if outcome == "cut off" and self.signal and self.ops.shutting_down():
+        if outcome == "cut off" and self.signal and self.ops.shutting_down() and re.fullmatch(r"\d{8}", self.doc["name"]):
+            self.doc["goes_on"] = True               # (after this machine's start; nothing else does)
+            self.save()
             self.log("no message: this machine is going down, and the night goes on or ends after its start")
             return
         sent, why = self.ops.notify(message)
@@ -680,7 +835,8 @@ def cmd_run(argv, ops=None):
                 print(f"nightotter: {skip}")
                 return 0
         if fetch[0] != 0:
-            nt.doc["notes"].append("git fetch failed: origin/main is as of the last fetch")
+            nt.doc["notes"] = [n for n in nt.doc["notes"] if not n.startswith("git fetch failed")] + [
+                "git fetch failed: origin/main is as of the last fetch"]
         if skip is None:
             return with_signals(nt, lambda: nt.go(lock))
         nt.release()
@@ -692,6 +848,17 @@ def cmd_run(argv, ops=None):
         lock.close()
 
 
+def over(nt):
+    """True when a night has ended for good.  One without an outcome died (a kill, a power cut), and one that
+    this machine's own end cut off says goes_on: those two go on.  A night that somebody stopped doesn't."""
+    return bool(nt.doc.get("outcome")) and not nt.doc.get("goes_on")
+
+
+def missed(real, date):
+    """True when the night of DATE left no record, though NightOtter ran before it.  REAL: newest first."""
+    return bool(real) and real[-1].doc["name"] < date and all(n.doc["name"] != date for n in real)
+
+
 def tonight(ops, now, date):
     """(Night, why it is left out or None) for a start by the timer, or after this machine's own start;
     (None, why): nothing to do."""
@@ -699,22 +866,26 @@ def tonight(ops, now, date):
     nt = next((n for n in real if n.doc["name"] == date), None)
     in_time = clock(date, START) - 1800 <= now < clock(date, STARTS)
     paused = os.path.exists(switch(ops, "paused"))
-    if nt and nt.doc.get("outcome") in ("done", "skipped"):
+    if nt and over(nt):
         return None, f"the night of {date} has ended: nothing done"
-    if in_time and paused:
-        return nt or Night(ops, date, date), "NightOtter is paused (`nightotter resume` ends that)"
-    if in_time and nt:
-        return nt, None                              # cut off by a restart: it goes on
     if in_time:
+        if paused:
+            return nt or Night(ops, date, date), "NightOtter is paused (`nightotter resume` ends that)"
+        if nt:
+            return nt, None                          # it died, or this machine went down: it goes on
+        nt = Night(ops, date, date)
+        if missed(real, day_before(date)):
+            nt.doc["notes"].append(f"the night of {day_before(date)} never started: this machine was off, or the timer didn't run")
         if os.path.exists(switch(ops, "skip")):
             os.unlink(switch(ops, "skip"))
-            return Night(ops, date, date), "you asked to skip this night"
-        return Night(ops, date, date), None
-    last = nt or (real[0] if real else None)
-    if last and last.doc.get("outcome") not in ("done", "skipped") and not last.doc.get("told"):
+            return nt, "you asked to skip this night"
+        return nt, None
+    last = real[0] if real else None
+    if last and not over(last):
         return last, f"it was cut off ({last.doc.get('reason') or 'this machine stopped'}), and its time was over"
-    if real and nt is None and not paused and clock(date, STARTS) <= now:
-        return Night(ops, date, date), "it never started: this machine was off, or the timer didn't run"
+    gone = date if now >= clock(date, STARTS) else day_before(date)      # (after noon DATE is the coming night)
+    if missed(real, gone) and not paused:
+        return Night(ops, gone, gone), "it never started: this machine was off, or the timer didn't run"
     return None, "no night now (from 21:30 to 03:30; `nightotter run --now` starts one by hand)"
 
 
@@ -732,9 +903,11 @@ def cmd_collect(argv, ops=None):
 
         def go():
             try:
-                nt.take_claim_once()
+                why = nt.take_once()
+                if why:
+                    raise Refused(why)
                 for ph in list(nt.doc["phases"]):
-                    nt.run_batch(ph, stop_at=hhmm(ops.now() + 7200), collect=True)
+                    nt.run_batch(ph, stop_at=f"@{int(ops.now() + 7200)}", collect=True)
                 nt.doc["reason"] = "ended by nightotter collect"
             except Stopped as e:
                 nt.doc["reason"] = str(e)

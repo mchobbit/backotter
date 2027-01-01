@@ -10,7 +10,7 @@ from unittest import mock
 
 import fake   # noqa: F401  (sets the host table and the paths)
 
-from nolib import night, ops
+from nolib import data, night, ops
 
 
 class Here(unittest.TestCase):
@@ -35,27 +35,48 @@ class Here(unittest.TestCase):
             f.write(text)
 
     def test_claim(self):
-        self.assertEqual(self.ops.claim("take")[0], 0)
-        self.assertTrue(night.Night.is_mine(self.ops.claim("show")[1]))
-        self.assertEqual(self.ops.claim("take")[0], 0)                       # its own, again
-        self.assertEqual(self.ops.claim("refresh")[0], 0)
-        self.assertEqual(self.ops.claim("release")[0], 0)
-        self.assertFalse(night.Night.is_mine(self.ops.claim("show")[1]))
+        rc, _, c = self.ops.claim("take")
+        self.assertEqual((rc, c["purpose"]), (0, "NightOtter"))
+        self.assertEqual(self.ops.claim("show")[2]["started"], c["started"])
+        self.assertEqual(self.ops.claim("take")[2]["started"], c["started"])  # its own, again
+        self.assertEqual(self.ops.claim("refresh", c["started"])[0], 0)
+        for bad in ("2026-01-01T00:00:00Z", None):
+            self.assertEqual([self.ops.claim(v, bad)[0] for v in ("refresh", "release")], [2, 2])
+        self.assertEqual(self.ops.claim("release", c["started"])[0], 0)
+        self.assertEqual(self.ops.claim("show"), (0, "free", None))
 
     def test_claim_of_another_job_of_this_machine(self):
         tool = os.path.join(self.ops.checkout, "testvm", "ottergrind", "farm-claim")
         subprocess.run([tool, "take", "--owner", ops.LABEL, "--purpose", "OtterGrind1"], check=True, stdout=subprocess.DEVNULL)
-        self.assertEqual(self.ops.claim("take")[0], 2)
-        self.assertFalse(night.Night.is_mine(self.ops.claim("show")[1]))
+        c = self.ops.claim("show")[2]
+        self.assertEqual([self.ops.claim("take")[0], self.ops.claim("refresh", c["started"])[0],
+                          self.ops.claim("release", c["started"])[0]], [2, 2, 2])
+        self.assertEqual(self.ops.claim("show")[2], c)
 
-    def test_holds(self):
-        with open(os.path.join(ops.TEST2, "holds.json")) as f:
-            self.assertEqual(self.ops.holds(), set(json.load(f)["guests"]))
+    def test_no_answer(self):
+        with mock.patch.dict(os.environ, {"FARM_CLAIM_HOST": "x", "FARM_CLAIM_SSH": "x", "PATH": self.d + ":" + os.environ["PATH"]}):
+            with open(os.path.join(self.d, "ssh"), "w") as f:
+                f.write("#!/bin/sh\nexit 255\n")
+            os.chmod(os.path.join(self.d, "ssh"), 0o755)
+            self.assertEqual(self.ops.claim("take")[::2], (3, None))
+
+    def test_refused_entries(self):
+        self.put("b", "state.json", json.dumps({"entries": {
+            "stic": {"status": "REFUSED", "note": "preflight refuses: cage: no /mnt/bko-ram"}, "holt": {"status": "PASS", "run": "r"},
+            "gate": {"status": "ERROR"}, "img": {"status": "ERROR", "run": "r2"}, "x": {"status": "SKIPPED"}}}))
+        self.assertEqual(self.ops.refused("b"), {"stic": "preflight refuses: cage: no /mnt/bko-ram", "gate": "the entry ended ERROR"})
+        self.assertEqual(self.ops.refused("none"), {})
+
+    def test_the_stores_list(self):
+        self.assertEqual(data.read_store(lambda *a: (0, '{"aa": [{"version": "g1"}]}', "")), {"aa": [{"version": "g1"}]})
+        for rc, text in ((255, ""), (0, "no json"), (0, "[]"), (0, '{"aa": 1}')):
+            self.assertIsNone(data.read_store(lambda *a, r=rc, t=text: (r, t, "")))
+        self.assertEqual(data.version_of("8ecadf9d2e776bf7" + "0" * 48), "g8ecadf9d2e776bf7")
 
     def test_batches(self):
         self.assertIsNone(self.ops.batch_state("b"))
         self.put("b", "state.json", json.dumps({"entries": {"1": {"run": "t2h-1"}, "2": {"status": "pending"}}}))
-        self.put("b", "summary.tsv", "entry\tcell\tverdict\n1\tholt:aa\tPASS\n")
+        self.put("b", "summary.tsv", "#entry\tcell\tverdict\n1\tholt:aa\tPASS\n")
         self.assertEqual((self.ops.batch_state("b"), self.ops.batch_runs("b")), ("open", ["t2h-1"]))
         self.assertEqual([r["cell"] for r in self.ops.summary("b")], ["holt:aa"])
         self.put("b", "report.txt", "x")
@@ -64,6 +85,14 @@ class Here(unittest.TestCase):
 
     def test_obstacles(self):
         self.assertEqual(self.ops.obstacles(), [])
+        from t2lib import batch
+        os.makedirs(batch.batches_dir(os.environ["T2_MAC_ROOT"]))
+        with open(batch.beacon_path(os.environ["T2_MAC_ROOT"]), "w") as f:
+            json.dump({"batch": "OLD", "pid": os.getpid()}, f)               # left behind; its PID is another program's now
+        self.assertEqual(self.ops.obstacles(), [])
+        lk = batch.DriverLock(os.environ["T2_MAC_ROOT"]).acquire("B7")
+        self.assertEqual(self.ops.obstacles(), ["batch B7 is running"])
+        lk.release()
         from t2lib import run
         lk = run.FamilyLock("holt", os.environ["T2_MAC_ROOT"]).acquire("t2h-20270101T2200-beef")
         try:

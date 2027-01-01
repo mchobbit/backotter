@@ -145,6 +145,10 @@ show_status() {
     echo
     echo "Disks:"
     disks | sed 's/^/  /' | grep . || echo "  none found"
+    if [ "$(uname -s)" = FreeBSD ]; then
+        echo
+        echo "Running from this stick: leave it plugged in."
+    fi
     if [ -s $RUN/remote-access ]; then
         echo
         cat $RUN/remote-access

@@ -735,6 +735,15 @@ def bsd_case(shell):
             self.assertEqual(r.stdout.split(), names)
             self.assertEqual(log, ["sysctl -n kern.disks"])
 
+        def test_freebsds_menu_says_that_the_stick_stays_in(self):
+            say = "Disks:\n  da0\n\nRunning from this stick: leave it plugged in.\n"
+            for os_ in ("FreeBSD", "NetBSD", "OpenBSD", "DragonFly", "SunOS"):
+                lib = self.lib()
+                r, _ = lib.run(self.fbsd(lib, os_=os_) + "disks() { echo da0; }\nifconfig() { :; }\nhostname() { echo h; }\n"
+                               "show_status")
+                self.assertEqual(say in r.stdout, os_ == "FreeBSD", (os_, r.stdout, r.stderr))
+                self.assertEqual("plugged in" in r.stdout, os_ == "FreeBSD", os_)
+
         def test_each_freebsd_console_has_its_own_folder_for_the_scan(self):
             lib = self.lib()
             for kw, want in (({}, "/var/run/bko-store/ttyv0"), ({"tty": "pts/3"}, "/var/run/bko-store/pts-3"),

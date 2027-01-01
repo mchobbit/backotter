@@ -119,6 +119,8 @@ Linux stick's).
   `camcontrol devlist -v`): no disk is opened for them.  They get 5 seconds.
   What isn't known by then is left out, and the menu comes all the same.
   Only FreeBSD's list has this; the other BSD sticks and illumos' keep names.
+- **Below the disks**, "Running from this stick: leave it plugged in.": this
+  stick always runs from itself, never from memory.
 
 ## 2. Partition 4's file system
 

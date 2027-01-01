@@ -231,6 +231,7 @@ class Base(unittest.TestCase):
                         BS1ALL_INPUTS_ENSURE=str(self.tmp / "inputs-ensure"),
                         PATH=os.environ.get("PATH", "/usr/bin:/bin") + ":" + str(self.stubs))
         exe(self.tmp / "inputs-ensure", ENSURE)     # (the real one would ask Chopin's vm-store)
+        self.confs()
         self.rundir = None
 
     def tearDown(self):
@@ -256,14 +257,20 @@ class Base(unittest.TestCase):
                 (d / "layout.json").write_text("{}")
         return p
 
-    def no_typist(self):
-        """The lanes' confs as they are, but for the Pi that types."""
+    def confs(self, drop=("TESTBED_READY",), **ready):
+        """The lanes' confs as they are, less the keys DROP: every testbed ready, whichever is out of use
+        today, but for READY's (g3="no")."""
         d = self.tmp / "confs"
         d.mkdir(exist_ok=True)
         for l in ("x13", "a100", "g3"):
             text = (BS1 / f"{l}.conf").read_text()
-            (d / f"{l}.conf").write_text("".join(x for x in text.splitlines(True) if not x.startswith("TYPIST")))
+            (d / f"{l}.conf").write_text("".join(x for x in text.splitlines(True) if not x.startswith(drop))
+                                         + (f"TESTBED_READY={ready[l]}\n" if l in ready else ""))
         self.env["BS1ALL_CONF_DIR"] = str(d)
+
+    def no_typist(self):
+        """The same, without the Pi that types."""
+        self.confs(drop=("TESTBED_READY", "TYPIST"))
 
     def rules(self, rules):
         (self.fake / "rules.json").write_text(json.dumps(rules))
@@ -1517,6 +1524,102 @@ class TestInputsFromStore(Base):
         p = self.bs1all("dry-run", "--rows", str(rows), "--lanes", "g3", check=0)
         self.assertIn("if none has it, inputs-ensure --host chopin k", p.stdout)
         self.assertEqual(self.ensures(), [])
+
+
+class TestNotReady(Base):
+    """A lane whose conf says TESTBED_READY=no (g3, out of use since 2027-01-01)."""
+
+    def two(self):
+        return self.rows([lib("lib-x", "x13", "x-1", X13), lib("lib-g", "g3", "g-1", G3)], lanes=("x13", "g3"))
+
+    def nothing_ran(self):
+        self.assertFalse((self.fake / "calls.jsonl").exists())
+        self.assertFalse(self.home.exists(), "a run was made")
+        self.assertFalse((self.tmp / "claims").exists(), "a claim was asked for")
+
+    def test_start_leaves_it_out_and_says_so(self):
+        self.confs(g3="no")
+        p = self.bs1all("start", "--rows", str(self.two()), "--tools", str(self.tools), check=0)
+        self.rundir = self.home / re.search(r"^RUNID=(\S+)", p.stdout, re.M).group(1)
+        self.assertEqual(p.stdout.count("lane g3 left out: its testbed isn't ready (TESTBED_READY=no; the reason is in "
+                                        f"{self.tmp / 'confs' / 'g3.conf'})\n"), 1, p.stdout)
+        self.assertRegex(p.stdout, r"lanes x13 \(1 rows\)\n")
+        self.assertIn("passed=1 parked=0", self.wait_done())
+        self.assertEqual({c["lane"] for c in self.calls()}, {"x13"})
+        self.assertEqual(json.loads((self.rundir / "run.json").read_text())["lanes"], ["x13"])
+        self.assertFalse((self.rundir / "g3").exists())
+        self.assertFalse((self.tmp / "claims" / G3).exists())
+        self.assert_no_driver_errors()
+
+    def test_named_it_is_refused(self):
+        rows = str(self.two())
+        for v in ("no", "", '"no"'):
+            self.confs(g3=v)
+            for words in (["start", "--tools", str(self.tools)], ["dry-run"], ["check"]):
+                for named in (["--lanes", "g3"], ["--lanes", "x13,g3"], ["--only", "lib-g"], ["--only", "lib-x", "lib-g"]):
+                    with self.subTest(ready=v, words=words[0], named=named):
+                        p = self.bs1all(*words, "--rows", rows, *named, check=1)
+                        self.assertRegex(p.stderr, r"^bs1-all: lane g3.*: its testbed isn't ready \(TESTBED_READY=")
+                        self.assertEqual("lib-g" in p.stderr, "lib-g" in named)
+        self.nothing_ran()
+
+    def test_dry_run_and_check_leave_it_out(self):
+        self.confs(g3="no")
+        rows = str(self.two())
+        for w in ("dry-run", "check"):
+            out = self.bs1all(w, "--rows", rows, check=0).stdout
+            self.assertEqual(out.count("lane g3 left out: "), 1, out)
+            self.assertNotIn("== lane g3", out)
+            self.assertEqual("== lane x13" in out, w == "dry-run")
+            self.assertNotIn("left out", self.bs1all(w, "--rows", rows, "--lanes", "x13", check=0).stdout)
+        self.nothing_ran()
+
+    def test_no_lane_left(self):
+        self.confs(g3="no")
+        rows = self.rows([lib("lib-g", "g3", "g-1", G3)], lanes=("g3",))
+        p = self.bs1all("start", "--rows", str(rows), "--tools", str(self.tools), check=1)
+        self.assertIn("no lane is left: g3: its testbed isn't ready", p.stderr)
+        self.nothing_ran()
+
+    def test_ready_is_as_backshot1_reads_it(self):
+        rows = str(self.two())
+        for v in ("yes", '"yes"', "yes   # back"):
+            self.confs(g3=v)
+            self.assertIn("== lane g3", self.bs1all("dry-run", "--rows", rows, "--lanes", "g3", check=0).stdout)
+
+    def test_resume_leaves_it_out_and_keeps_its_queue(self):
+        """Taken out of use during a run: resume goes on with the others, and with it once it is back."""
+        rows = self.two()
+        self.rules([{"step": "where", "times": 2, "sleep": 2}])      # both lanes held at lane.start
+        rid = self.start(rows)
+        self.bs1all("stop", check=0)
+        self.wait_for(lambda: "driver stopped: " in self.journal_text() and not (self.rundir / "pid").exists(),
+                      what="the driver to stop")     # (no pid file yet, just after start)
+        self.assertEqual((self.state("x13")["queue"], self.state("g3")["queue"]), (["lib-x"], ["lib-g"]))
+        before = len(self.calls("g3"))
+        self.confs(g3="no")
+        p = self.bs1all("resume", rid, check=0)
+        self.assertEqual(p.stdout.count("lane g3 left out, its queue kept: its testbed isn't ready"), 1, p.stdout)
+        self.assertIn("passed=1 parked=0 waiting=0 left=1", self.wait_done())
+        self.assertEqual(len(self.calls("g3")), before)
+        self.assertEqual(self.state("g3")["queue"], ["lib-g"])
+        self.assertTrue([l for l in self.jlines() if l[0] == "g3" and l[2] == "lane.end" and "left out" in l[4]])
+        # Back in use, it goes on.
+        self.confs()
+        self.bs1all("resume", rid, check=0)
+        self.assertIn("passed=2 parked=0", self.wait_done())
+        self.assert_no_driver_errors()
+
+    def test_resume_with_no_lane_left(self):
+        self.rules([{"step": "where", "times": 1, "sleep": 2}])
+        rid = self.start(self.rows([lib("lib-g", "g3", "g-1", G3)], lanes=("g3",)))
+        self.bs1all("stop", check=0)
+        self.wait_for(lambda: "driver stopped: " in self.journal_text() and not (self.rundir / "pid").exists(),
+                      what="the driver to stop")     # (no pid file yet, just after start)
+        self.confs(g3="no")
+        p = self.bs1all("resume", rid, check=1)
+        self.assertIn("no lane is left: g3: its testbed isn't ready", p.stderr)
+        self.assertFalse((self.rundir / "pid").exists())
 
 
 class TestController(Base):

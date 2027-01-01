@@ -281,8 +281,13 @@ class Script(unittest.TestCase):
                 r.pop("waiting", None)
         rows = self.t / "rows.json"
         rows.write_text(json.dumps(doc))
+        # And g3 as when it is in use, whether it is out of use today or not.
+        confs = self.t / "confs"
+        confs.mkdir()
+        (confs / "g3.conf").write_text(re.sub(r"(?m)^TESTBED_READY=.*$", "TESTBED_READY=yes", (REALWORLD / "backshot1" / "g3.conf").read_text()))
         out = subprocess.run([sys.executable, "-B", str(BS1ALL), "dry-run", "--rows", str(rows), "--lanes", "g3", "--only", "bs-centos"],
-                             capture_output=True, text=True, timeout=60, env={**os.environ, "BS1ALL_HOME": str(self.t / "home"), "BS1ALL_RESOLVE": "*"}).stdout
+                             capture_output=True, text=True, timeout=60, env={**os.environ, "BS1ALL_HOME": str(self.t / "home"), "BS1ALL_RESOLVE": "*",
+                                                                            "BS1ALL_CONF_DIR": str(confs)}).stdout
         theirs = {}
         for step in ("bootstrap", "wait-install"):
             line = re.search(rf"^ *I\.{step}: (.*?)(?:   # .*)?$", out, re.M).group(1)

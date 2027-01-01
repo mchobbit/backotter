@@ -238,11 +238,28 @@ class Base(unittest.TestCase):
                         BS1_D7_SSH=str(self.t / "ssh"), BS1_D7_BACKSHOT1=str(self.t / "backshot1"),
                         BS1_D7_IMG_SRC=str(self.t / "img"))
         self.env.pop("BS1_WAIT_HOST", None)
+        # bs1-d7 with everything beside it, but a g3.conf that is ready, whether
+        # g3 is out of use today or not.
+        self.here = self.t / "repo" / "testvm" / "realworld" / "backshot1"
+        self.here.mkdir(parents=True)
+        for p in BS1.iterdir():
+            if p.name not in ("g3.conf", "bs1-d7"):
+                (self.here / p.name).symlink_to(p)
+        (self.here.parent.parent / "ostree_paths.py").symlink_to(BS1.parent.parent / "ostree_paths.py")
+        shutil.copy(D7, self.here / "bs1-d7")
+        self.g3_conf = self.here / "g3.conf"
+        self.ready("yes")
         # release_internal: nothing an earlier restore left, by default.
         self.resp("release_internal", "RELEASE=none\n")
 
-    def d7(self, *args, timeout=120, script=D7):
-        r = subprocess.run([BASH, str(script), *args], capture_output=True, text=True, env=self.env, timeout=timeout)
+    def ready(self, v):
+        text, n = re.subn(r"(?m)^TESTBED_READY=.*$", f"TESTBED_READY={v}", (BS1 / "g3.conf").read_text())
+        self.assertEqual(n, 1, "g3.conf's TESTBED_READY line")
+        self.g3_conf.write_text(text)
+
+    def d7(self, *args, timeout=120):
+        r = subprocess.run([BASH, str(self.here / "bs1-d7"), *args], capture_output=True, text=True, env=self.env,
+                           timeout=timeout)
         # After begin_run both go to the run's d7.log and stdout.
         r.stderr = r.stdout + r.stderr
         return r
@@ -270,17 +287,12 @@ class Base(unittest.TestCase):
         return p.read_text() if p.exists() else None
 
     def conf(self):
-        """bs1-d7 conf, from a copy of bs1-d7 beside a g3.conf with D7's own
-        stick: g3 has had another since 2026-12-26 (Conf's refusal).  The
-        other words run the repo's bs1-d7, which reads only g3-d7.conf."""
-        here = self.t / "repo" / "testvm" / "realworld" / "backshot1"
-        here.mkdir(parents=True, exist_ok=True)
-        text, n = re.subn(r"(?m)^STICK_SERIAL=.*$", f"STICK_SERIAL={STICK}", (BS1 / "g3.conf").read_text())
+        """bs1-d7 conf, with D7's own stick in g3.conf: g3 has had another
+        since 2026-12-26 (Conf's refusal)."""
+        text, n = re.subn(r"(?m)^STICK_SERIAL=.*$", f"STICK_SERIAL={STICK}", self.g3_conf.read_text())
         self.assertEqual(n, 1, "g3.conf's STICK_SERIAL line")
-        self.g3_conf = here / "g3.conf"
         self.g3_conf.write_text(text)
-        shutil.copy(D7, here / "bs1-d7")
-        r = self.d7("conf", script=here / "bs1-d7")
+        r = self.d7("conf")
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def saved_copy(self, name="original", key=DRIVE_KEY, sums_key=None):
@@ -369,6 +381,35 @@ class Claim(Base):
     def test_looking_takes_none(self):
         self.d7("status")
         self.assertFalse(self.file.exists())
+
+
+class NotReady(Base):
+    """g3 taken out of use in g3.conf: every word that works on it is
+    refused before the lock and the claim, though g3-d7.conf, a copy from
+    before, says yes; the looking words and restore-label still run."""
+
+    def setUp(self):
+        super().setUp()
+        self.conf()
+        self.assertIn("TESTBED_READY=yes\n", (self.base / "g3-d7.conf").read_text())
+        self.ready("no")
+
+    def test_refused_before_the_claim(self):
+        for args in (("save-drive",), ("flash", "--erase-serial", STICK), ("drive-make", "--erase-serial", STICK),
+                     ("install", "lib-debian13", "--erase-serial", INTERNAL), ("drive-to-backup", "--erase-serial", STICK),
+                     ("roundtrip", "lib-debian13", "--erase-serial", INTERNAL)):
+            with self.subTest(word=args[0]):
+                r = self.d7(*args)
+                self.assertEqual((r.returncode, self.log()), (3, []), r.stderr)
+                self.assertIn(f"testbed g3 isn't ready (TESTBED_READY; the reason is in {self.g3_conf}): nothing done", r.stderr)
+        self.assertFalse((self.t / "claims").exists(), "a claim was asked for")
+        self.assertFalse((self.t / "locks").exists(), "the lock was taken")
+
+    def test_still_run(self):
+        self.assertEqual(self.d7("status").returncode, 0)
+        r = self.d7("restore-label")
+        self.assertNotIn("isn't ready", r.stderr)
+        self.assertTrue((self.t / "claims" / INTERNAL / "claim.json").exists())
 
 
 class Serials(Base):

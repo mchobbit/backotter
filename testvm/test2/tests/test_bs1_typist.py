@@ -574,7 +574,7 @@ class Driver(ALL.Base):
         os.rename(self.tmp / "backshot1", self.fake / "backshot1")
         exe(self.tmp / "backshot1", FAKE)
         confs = self.tmp / "confs"
-        confs.mkdir()
+        confs.mkdir(exist_ok=True)
         for l in ("x13", "a100"):
             shutil.copy(BS1 / f"{l}.conf", confs)
         (self.keys / "x13-disk-passphrase").write_text(SECRET)

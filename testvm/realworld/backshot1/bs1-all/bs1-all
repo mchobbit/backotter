@@ -556,7 +556,22 @@ def plan_lanes(doc, lanes, only):
     return queues, skipped
 
 
-def pick_lanes(doc, arg):
+def not_ready(conf):
+    """Why CONF's testbed is out of use, as backshot1's ready_check reads its TESTBED_READY (unset is ready, empty
+    isn't), or None.  No conf: None, as start and check say that themselves."""
+    p = conf_dir() / f"{conf}.conf"
+    try:
+        v = re.findall(r"^[ \t]*TESTBED_READY=(\S*)", p.read_text(), re.M)
+    except OSError:
+        return None
+    if not v or v[-1].strip("\"'") == "yes":
+        return None
+    return f"its testbed isn't ready (TESTBED_READY={v[-1]}; the reason is in {p})"
+
+
+def pick_lanes(doc, arg, only=None):
+    """The lanes asked for.  One whose testbed isn't ready is refused when it, or a row of it, is named,
+    and otherwise left out with a line that says so."""
     lanes = [l for l in LANES if l in doc["lanes"]]
     if arg:
         want = [x for x in arg.split(",") if x]
@@ -564,7 +579,16 @@ def pick_lanes(doc, arg):
             if x not in doc["lanes"]:
                 raise Usage(f"--lanes: {x} isn't a lane of the rows file ({', '.join(lanes)})")
         lanes = [l for l in lanes if l in want]
-    return lanes
+    out = {l: why for l in lanes for why in [not_ready(doc["lanes"][l]["conf"])] if why}
+    for l, why in out.items():
+        named = [r["id"] for r in doc["rows"] if r["lane"] == l and r["id"] in (only or [])]
+        if arg or named:
+            raise Refuse(f"lane {l}" + (f" (--only {' '.join(named)})" if named else "") + f": {why}")
+    if lanes and len(out) == len(lanes):
+        raise Refuse("no lane is left: " + "; ".join(f"{l}: {why}" for l, why in out.items()))
+    for l, why in out.items():
+        print(f"bs1-all: lane {l} left out: {why}")
+    return [l for l in lanes if l not in out]
 
 
 def record_dir(serial, run):
@@ -1959,7 +1983,7 @@ def print_check(missing, notes, out=sys.stdout):
 def cmd_check(a):
     rows_file = Path(a.rows or HERE / "rows.json").resolve()
     doc = load_rows(rows_file)
-    lanes = pick_lanes(doc, a.lanes)
+    lanes = pick_lanes(doc, a.lanes, a.only)
     queues, _ = plan_lanes(doc, lanes, a.only)
     missing, notes = controller_check(doc, lanes, queues)
     print_check(missing, notes)
@@ -1976,7 +2000,7 @@ def cmd_start(a):
     refuse_if_alive()
     rows_file = Path(a.rows or HERE / "rows.json").resolve()
     doc = load_rows(rows_file)
-    lanes = pick_lanes(doc, a.lanes)
+    lanes = pick_lanes(doc, a.lanes, a.only)
     if not a.tools:
         raise Usage("start needs --tools DIR (bko-holt, rustic-bko, SHA256SUMS)")
     tools = check_tools(a.tools)
@@ -2036,6 +2060,11 @@ def cmd_start(a):
 def cmd_resume(a):
     refuse_if_alive()
     run = resolve_run(a.runid)
+    out = {l: why for l in run.lanes() for why in [not_ready(run.info["lane_conf"][l]["conf"])] if why}
+    if len(out) == len(run.lanes()):
+        raise Refuse("no lane is left: " + "; ".join(f"{l}: {why}" for l, why in out.items()))
+    for l, why in out.items():
+        print(f"bs1-all: lane {l} left out, its queue kept: {why}")
     for l in run.lanes():
         for f in (run.dir / l / "stop", run.dir / l / "pid"):
             f.unlink(missing_ok=True)
@@ -2055,6 +2084,10 @@ def supervise(rundir, resume):
         for l in run.lanes():
             st = run.state(l)
             if resume and not st["queue"] and not st.get("current"):
+                continue
+            why = not_ready(run.info["lane_conf"][l]["conf"]) if resume else None    # start left it out itself
+            if why:
+                run.journal(l, "-", "lane.end", "OK", f"left out, its queue kept: {why}")
                 continue
             cmd = [sys.executable, "-B", str(SELF), "_lane", str(run.dir), l] + (["--resume"] if resume else [])
             procs.append(subprocess.Popen(cmd, stdin=subprocess.DEVNULL))
@@ -2255,7 +2288,7 @@ def cmd_stop(a):
 def cmd_dry_run(a):
     rows_file = Path(a.rows or HERE / "rows.json").resolve()
     doc = load_rows(rows_file)
-    lanes = pick_lanes(doc, a.lanes)
+    lanes = pick_lanes(doc, a.lanes, a.only)
     queues, skipped = plan_lanes(doc, lanes, a.only)
     out = sys.stdout
     print(f"bs1-all dry-run: {rows_file} (sha256 {sha256(rows_file)[:12]}), lanes {','.join(lanes)}; "

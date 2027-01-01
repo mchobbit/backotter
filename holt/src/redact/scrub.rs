@@ -116,6 +116,9 @@ pub(super) enum Values {
     /// runs to a `,` or white space, quotes and backslashes and all; `,,`
     /// (mount.cifs's escaped comma) is in it.
     MountOptions,
+    /// As `MountOptions`, and S was in quotes (`Word::quoted`): white space
+    /// is in a value too, and one at S's start runs to its end.
+    QuotedOptions,
 }
 
 /// S with the secrets hidden that have one of the forms below, for anything
@@ -412,8 +415,10 @@ impl Key<'_> {
         // autorewritten
         let b = self.text;
         match (self.mode, b[..self.start].last(), &b[v..]) {
-            (Values::MountOptions, ..) => Some(v..mount_value_end(b, v)),
-            (Values::Whole, None, _) => Some(v..b.len()),
+            (Values::Whole | Values::QuotedOptions, None, _) => Some(v..b.len()),
+            (Values::MountOptions | Values::QuotedOptions, ..) => {
+                Some(v..mount_value_end(b, v, self.mode))
+            }
             // A JSON string that starts with the item: to its end.
             (_, Some(b'"'), _) => Some(v..json_string_end(b, v)),
             (.., [b'\\', b'"', ..]) => Some(v + 2..escaped_string_end(b, v + 2)),
@@ -450,14 +455,15 @@ impl Key<'_> {
 
     /// The password in a user name's value: the part after its `%`
     /// (mount.cifs) or `:` (curlftpfs), when it is in a list of options
-    /// (`MountOptions`, or a `,` is before the key or after the value) and
-    /// a user name is before it.
+    /// (`MountOptions`, `QuotedOptions`, or a `,` is before the key or after
+    /// the value) and a user name is before it.
     fn user_password(&self) -> Option<Range<usize>> {
         let b = self.text;
         let v = self.ends(USER_KEYS).find_map(|end| past(b, end, b"="))?;
-        let end = mount_value_end(b, v);
-        let list =
-            self.mode == Values::MountOptions || self.follows(b",") || past(b, end, b",").is_some();
+        let end = mount_value_end(b, v, self.mode);
+        let list = matches!(self.mode, Values::MountOptions | Values::QuotedOptions)
+            || self.follows(b",")
+            || past(b, end, b",").is_some();
         let user = b[v..end].iter().position(|c| b"%:".contains(c))?;
         let password = v + user + 1..end;
         (list && user > 0 && !password.is_empty()).then_some(password)
@@ -576,7 +582,6 @@ fn quoted(b: &[u8], i: usize) -> Option<Range<usize>> {
 /// string) is in the value.
 fn text_value_end(b: &[u8], mut i: usize, list: bool) -> usize {
     // autorewritten
-    let ends_word = |c: &u8| c.is_ascii_whitespace() || b",;:)]}>|&<".contains(c);
     loop {
         match &b[i..] {
             [] | [b'\\', b'n' | b'r' | b't', ..] => return i,
@@ -595,14 +600,19 @@ fn text_value_end(b: &[u8], mut i: usize, list: bool) -> usize {
     }
 }
 
+/// Whether C, after a run of quotes, ends the word (`text_value_end`).
+fn ends_word(c: &u8) -> bool {
+    c.is_ascii_whitespace() || b",;:)]}>|&<".contains(c)
+}
+
 /// Where a mount option's value at I in B ends: at a `,` that isn't `,,`
-/// (mount.cifs's escaped comma), or white space.
-fn mount_value_end(b: &[u8], mut i: usize) -> usize {
+/// (mount.cifs's escaped comma), or white space (not in `QuotedOptions`).
+fn mount_value_end(b: &[u8], mut i: usize, mode: Values) -> usize {
     loop {
         match &b[i..] {
             [b',', b',', ..] => i += 2,
             [] | [b',', ..] => return i,
-            [c, ..] if c.is_ascii_whitespace() => return i,
+            [c, ..] if c.is_ascii_whitespace() && mode != Values::QuotedOptions => return i,
             _ => i += 1,
         }
     }
@@ -663,15 +673,17 @@ pub(super) fn is_network_mount(fstype: &str, source: &str) -> bool {
 
 /// S with the options fields of every mount's line hidden: a network
 /// mount's (`is_network_mount`) replaced by `MOUNT_OPTIONS_MARK` whole,
-/// another's scrubbed as mount options (`Values::MountOptions`).  A
+/// another's scrubbed as mount options (`Values::MountOptions`, or
+/// `Values::QuotedOptions` for a command's in quotes).  A
 /// mount's line (`mount_options`) is an fstab, /proc/mounts or
 /// findmnt one (a commented-out one, one with a comment after it), a
 /// mountinfo one (its mount options and its super options), mount(8)'s
 /// `SRC on DIR type TYPE (OPTS)`, or a mount command's (`mount -t cifs -o
-/// OPTS`, `mount.cifs ... -o OPTS`, `sshfs ... -o OPTS`); on a line that
-/// names a network filesystem as a word of its own, any word that is a
-/// list of options (`a=b,c`).  The other fields, and the line's spacing,
-/// stay.
+/// OPTS`, `mount.cifs ... -o OPTS`, `sshfs ... -o OPTS`), white space
+/// inside its quotes and all, or as a list of strings (`string_lists`); on
+/// a line that is a command's or none of these, and names a network
+/// filesystem as a word of its own, any other word that is a list of options
+/// (`a=b,c`).  The other fields, and the line's spacing, stay.
 #[must_use = "the scrubbed copy is the one to show; the original still holds the secret"]
 pub(super) fn scrub_mount_lines(s: &str) -> Cow<'_, str> {
     // autorewritten
@@ -680,11 +692,12 @@ pub(super) fn scrub_mount_lines(s: &str) -> Cow<'_, str> {
     for line in s.split_inclusive('\n') {
         // One with neither a `=` nor a `,` has nothing to hide (`defaults`).
         if line.contains(['=', ',']) && has_any(line.as_bytes(), MOUNT_LINE_WORDS) {
-            for Options { field, network } in mount_options(line) {
+            for Options { field, network } in mount_options(line.trim_end_matches(['\r', '\n'])) {
                 let hidden = if network {
                     Cow::Borrowed(MOUNT_OPTIONS_MARK)
                 } else {
-                    scrub_keys(field.text, Values::MountOptions)
+                    let quoted = field.quoted.then_some(Values::QuotedOptions);
+                    scrub_keys(field.text, quoted.unwrap_or(Values::MountOptions))
                 };
                 if hidden != field.text {
                     let start = at + field.at;
@@ -702,6 +715,9 @@ pub(super) fn scrub_mount_lines(s: &str) -> Cow<'_, str> {
 struct Word<'a> {
     at: usize,
     text: &'a str,
+    /// Its quotes say where it ends (`in_quotes`, `string_lists`): white
+    /// space, brackets and a `"` in TEXT are its own.
+    quoted: bool,
 }
 
 /// A mount's options field, and whether it is a network mount's.
@@ -724,6 +740,7 @@ impl<'a> Word<'a> {
                 Self {
                     at,
                     text: &line[at..at + word.len()],
+                    quoted: false,
                 }
             })
             .filter(|word| !word.text.is_empty())
@@ -740,13 +757,60 @@ impl<'a> Word<'a> {
         Self {
             at: self.at + start,
             text: &self.text[start..end],
+            ..self
         }
+    }
+
+    /// Where it ends in the line.
+    fn end(&self) -> usize {
+        self.at + self.text.len()
     }
 
     /// A command's word without its quotes and brackets (an argument list's
     /// `"-o",`).
     fn argument(self) -> Self {
+        if self.quoted {
+            return self;
+        }
         self.trimmed(b"'\"([", b"'\")],;")
+    }
+
+    /// The options field that starts with the word, one of LINE's, and where
+    /// it ends there: the whole of what its quotes hold (`in_quotes`), or the
+    /// `argument`.
+    fn options_field(self, line: &'a str) -> (Self, usize) {
+        let quoted = (!self.quoted)
+            .then(|| self.trimmed(b"([", b""))
+            .and_then(|word| in_quotes(line, word.at));
+        quoted.unwrap_or_else(|| (self.argument(), self.end()))
+    }
+
+    /// What is after `-o` in the word, when it is that or ends other options
+    /// without a value (`-ro`).
+    fn after_o(self) -> Option<Self> {
+        let letters = self.text.strip_prefix('-')?;
+        let value = letters
+            .trim_start_matches(|c| "acfFilnrsvw".contains(c))
+            .strip_prefix('o')?;
+        self.after(&self.text[..self.text.len() - value.len()])
+    }
+
+    /// `options_field` of a word that is `-oOPTS` or `--options=OPTS`, its
+    /// quotes before the `-` or after that.
+    fn attached_options(self, line: &'a str) -> Option<(Self, usize)> {
+        let value = |word: Self| word.after("--options=").or_else(|| word.after_o());
+        let bare = self.text.trim_start_matches(['\'', '"', '\\']);
+        if !self.quoted
+            && bare.len() < self.text.len()
+            && bare.starts_with('-')
+            && let Some((word, end)) = in_quotes(line, self.at)
+            && let Some(field) = value(word.trimmed(b"'\"\\", b""))
+        {
+            return Some((field, end));
+        }
+        let field = value(self.argument())?;
+        let quoted = (!self.quoted).then(|| in_quotes(line, field.at)).flatten();
+        Some(quoted.unwrap_or((field, self.end())))
     }
 
     /// What is after PREFIX in the word, when it starts with it.
@@ -755,6 +819,7 @@ impl<'a> Word<'a> {
         Some(Self {
             at: self.at + prefix.len(),
             text,
+            ..self
         })
     }
 
@@ -763,9 +828,175 @@ impl<'a> Word<'a> {
     }
 }
 
-/// LINE's options fields, in order, by the first form that fits; none when
-/// it is no mount's (`scrub_mount_lines`).
+/// The word at AT in LINE as a shell reads it, white space inside its quotes
+/// and all, and where it ends; without the quotes when they are around all of
+/// it.  None when it has none.  It isn't `quoted` when a `"` inside it is the
+/// first: the key rules know what that holds (`password="my secret"`), but not
+/// every key before it (`MountCommand::options`).
+///
+/// `'\''` is the shell's `'` inside a `'...'`; elsewhere it is, as `\"`, a
+/// quote inside the quotes that the whole command is in (`sh -c '...'`).  A
+/// quote that isn't closed holds the rest of the line when the word or a value
+/// starts with it, and is a letter of the word elsewhere (`Ab'cd`).
+fn in_quotes(line: &str, at: usize) -> Option<(Word<'_>, usize)> {
+    const QUOTES: [&[u8]; 4] = [b"'\\''", b"'", b"\\\"", b"\""];
+    let b = line.trim_ascii_end().as_bytes();
+    // The text of the quotes that the word starts with; where the last ones
+    // close, before and after the closing quote.
+    let mut text = None;
+    let mut closed = None;
+    // Whether the word is `quoted`, by its first quote.
+    let mut by_first = None;
+    let mut i = at;
+    while b.get(i).is_some_and(|c| !c.is_ascii_whitespace()) {
+        let Some(quote) = QUOTES.into_iter().find(|quote| b[i..].starts_with(quote)) else {
+            // A blank after backslashes (`\\ ` in another string) is the word's.
+            let run = b[i..].iter().take_while(|&&c| c == b'\\').count();
+            if run > 0 && b.get(i + run).is_some_and(|&c| blank(c)) {
+                i += run + 1;
+                closed = Some((i - 1, i));
+                by_first.get_or_insert(true);
+            } else {
+                i = b.len().min(i + 1 + usize::from(run > 0));
+            }
+            continue;
+        };
+        let inner = i + quote.len();
+        // One at a word's end after an odd number of them closes the quotes
+        // that the command is in.
+        if let &[c] = quote
+            && b.get(inner).is_none_or(ends_word)
+            && b[..i].iter().filter(|&&x| x == c).count() % 2 == 1
+        {
+            if c == b'"' {
+                closed = closed.or(Some((i, i)));
+            }
+            break;
+        }
+        let starts = i == at || b[i - 1] == b'=';
+        let Some(end) = closing_quote(b, inner, quote).or(starts.then_some(b.len())) else {
+            i = inner;
+            continue;
+        };
+        by_first.get_or_insert(i == at || !quote.ends_with(b"\""));
+        if i == at {
+            text = Some(inner);
+        }
+        i = b.len().min(end + quote.len());
+        closed = Some((end, i));
+    }
+    let (end, after) = closed?;
+    // Punctuation after the quotes is no part of the word.
+    let all = b[after..i].iter().all(|c| b"'\")],;".contains(c));
+    let word = match text {
+        Some(text) if all => text..end,
+        _ => at..if all { after } else { i },
+    };
+    let rest = b[i..].iter().take_while(|c| !c.is_ascii_whitespace());
+    Some((
+        Word {
+            at: word.start,
+            text: &line[word],
+            quoted: by_first == Some(true),
+        },
+        i + rest.count(),
+    ))
+}
+
+/// Where the QUOTE that closes the one before I is in B: in a `'...'` not a
+/// `'\''` (`'\\''` in another string), in a `"..."` not a `\"`, in a
+/// `\"...\"` not a `\\\"`.
+fn closing_quote(b: &[u8], mut i: usize, quote: &[u8]) -> Option<usize> {
+    while i < b.len() {
+        match &b[i..] {
+            [b'\'', rest @ ..] if quote == b"'" => {
+                let run = rest.iter().take_while(|&&c| c == b'\\').count();
+                if run == 0 || !rest[run..].starts_with(b"''") {
+                    return Some(i);
+                }
+                i += run + 3;
+            }
+            [b'\\', _, ..] if quote == b"\"" => i += 2,
+            [b'\\', b'\\', b'\\', _, ..] if quote == b"\\\"" => i += 4,
+            rest if rest.starts_with(quote) => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The lists of strings in LINE, JSON's or Rust's `{:?}` (`["a", "b"]`), a
+/// command's arguments: each string a word, white space in it or not.
+fn string_lists(line: &str) -> Vec<Vec<Word<'_>>> {
+    let b = line.as_bytes();
+    let mut lists = Vec::new();
+    let mut i = 0;
+    while let Some(open) = b[i..].iter().position(|&c| c == b'[') {
+        i += open + 1;
+        let mut list = Vec::new();
+        while let Some(at) = past(b, skip_blanks(b, i), b"\"") {
+            let end = json_string_end(b, at);
+            i = b.len().min(end + 1);
+            let next = skip_blanks(b, i);
+            if !matches!(b.get(next), None | Some(b',' | b']')) {
+                break;
+            }
+            list.push(Word {
+                at,
+                text: &line[at..end],
+                quoted: true,
+            });
+            let Some(next) = past(b, next, b",") else {
+                break;
+            };
+            i = next;
+        }
+        lists.push(list);
+    }
+    lists
+}
+
+/// The options fields of the mount commands that are a list of strings in
+/// LINE (`string_lists`) or in one of its strings (`["sh","-c","mount
+/// ..."]`).
+fn listed_commands(line: &str) -> Vec<Options<'_>> {
+    let mut found = Vec::new();
+    for list in string_lists(line) {
+        found.extend(command_options(line, &list));
+        for string in list {
+            let mut words = Word::all(string.text);
+            for word in &mut words {
+                word.at += string.at;
+            }
+            let end = string.end();
+            // What the key rules hide of another mount's goes further.
+            let options = command_options(&line[..end], &words).into_iter();
+            found.extend(options.filter(|x| x.network || x.field.quoted));
+        }
+    }
+    found
+}
+
+/// LINE's options fields, in order; none when it is no mount's
+/// (`scrub_mount_lines`): its `listed_commands`', and those its words give.
 fn mount_options(line: &str) -> Vec<Options<'_>> {
+    let mut found = listed_commands(line);
+    found.extend(word_options(line));
+    found.sort_by_key(|options| options.field.at);
+    // A list's field, seen by its words too, or a command inside one.
+    found.dedup_by(|next, last| {
+        let same = next.field.at < last.field.end();
+        if same {
+            last.network |= next.network;
+            last.field.text = &line[last.field.at..last.field.end().max(next.field.end())];
+        }
+        same
+    });
+    found
+}
+
+/// The options fields that LINE's words give, by the first form that fits.
+fn word_options(line: &str) -> Vec<Options<'_>> {
     // autorewritten
     let words = Word::all(line);
     if let Some(options) = fstab_options(&words).or_else(|| mounted_options(&words)) {
@@ -774,17 +1005,22 @@ fn mount_options(line: &str) -> Vec<Options<'_>> {
     if let Some(options) = mountinfo_options(&words) {
         return options.into();
     }
-    let options = command_options(&words);
-    if options.is_empty() {
-        listed_options(&words)
-    } else {
-        options
-    }
+    // The lists that no command's field holds as well: where a field's quotes
+    // were misread, its rest is often one.
+    let mut options = command_options(line, &words);
+    let mut lists = listed_options(&words);
+    lists.retain(|Options { field: list, .. }| {
+        let next = options.partition_point(|x| x.field.end() <= list.at);
+        options.get(next).is_none_or(|x| list.end() <= x.field.at)
+    });
+    options.append(&mut lists);
+    options
 }
 
 /// fstab's, /proc/mounts' and findmnt's (TARGET SOURCE FSTYPE OPTIONS):
 /// `SPEC FILE TYPE OPTIONS [FREQ [PASSNO]] [# COMMENT]`; a path among the
-/// first two, no option among the first three (not `mount -t cifs //n/s`).
+/// first two, no option among the first four (not `mount -t cifs //n/s`, nor
+/// `mount //n/s /mnt -oOPTS`).
 fn fstab_options<'a>(words: &[Word<'a>]) -> Option<Options<'a>> {
     // autorewritten
     let [spec, file, fstype, field, more @ ..] = words else {
@@ -794,9 +1030,9 @@ fn fstab_options<'a>(words: &[Word<'a>]) -> Option<Options<'a>> {
     let numbers = &more[..comment.unwrap_or(more.len())];
     let is_fstab = numbers.len() <= 2
         && numbers.iter().all(Word::is_number)
-        && [spec, file, fstype]
+        && [spec, file, fstype, field]
             .iter()
-            .all(|word| !word.text.starts_with('-'))
+            .all(|word| !word.argument().text.starts_with('-'))
         && (spec.text.starts_with('/')
             || file.text.starts_with('/')
             || matches!(file.text, "none" | "swap"));
@@ -865,19 +1101,24 @@ fn listed_options<'a>(words: &[Word<'a>]) -> Vec<Options<'a>> {
         .collect()
 }
 
-/// The options fields of the mount commands among a line's WORDS.
-fn command_options<'a>(words: &[Word<'a>]) -> Vec<Options<'a>> {
+/// The options fields of the mount commands among LINE's WORDS.
+fn command_options<'a>(line: &'a str, words: &[Word<'a>]) -> Vec<Options<'a>> {
     // autorewritten
     let mut found = Vec::new();
     let mut rest = words;
     while let [word, args @ ..] = rest {
         rest = args;
         if let Some(mut command) = MountCommand::named(word.argument().text) {
-            rest = command.take_arguments(args);
+            rest = command.take_arguments(line, args);
             found.extend(command.options());
         }
     }
     found
+}
+
+/// Those of WORDS that start at END or after it.
+fn words_from<'w, 'a>(words: &'w [Word<'a>], end: usize) -> &'w [Word<'a>] {
+    &words[words.partition_point(|word| word.at < end)..]
 }
 
 /// What a mount command says of its mount.
@@ -912,10 +1153,11 @@ impl<'a> MountCommand<'a> {
         })
     }
 
-    /// Takes the command's arguments from ARGS, up to a `;`, `&&`, `||` or
-    /// `|`, or a `;` at a word's end (but not at the end of what `-o` or
-    /// `-t` takes: `-o a=b; mount ...` goes on); gives the words after them.
-    fn take_arguments<'w>(&mut self, mut args: &'w [Word<'a>]) -> &'w [Word<'a>] {
+    /// Takes the command's arguments from ARGS, words of LINE, up to a `;`,
+    /// `&&`, `||` or `|`, or a `;` at a word's end (but not at the end of what
+    /// `-o` or `-t` takes: `-o a=b; mount ...` goes on); gives the words after
+    /// them.
+    fn take_arguments<'w>(&mut self, line: &'a str, mut args: &'w [Word<'a>]) -> &'w [Word<'a>] {
         // autorewritten
         while let [arg, rest @ ..] = args {
             if matches!(arg.text, ";" | "&&" | "||" | "|") {
@@ -923,49 +1165,65 @@ impl<'a> MountCommand<'a> {
             }
             args = rest;
             let word = arg.argument();
-            let next = rest.first().map(|word| word.argument());
+            let mut end = arg.end();
             match word.text {
                 "-t" | "--types" => {
-                    self.fstype = next.map(|word| word.text).or(self.fstype);
+                    let next = rest.first().map(|word| word.argument().text);
+                    self.fstype = next.or(self.fstype);
                     args = rest.get(1..).unwrap_or(rest);
                 }
-                "-o" | "--options" => {
-                    self.fields.extend(next);
-                    args = rest.get(1..).unwrap_or(rest);
+                _ if word.text == "--options"
+                    || word.after_o().is_some_and(|value| value.text.is_empty()) =>
+                {
+                    if let Some(next) = rest.first() {
+                        let (field, end) = next.options_field(line);
+                        self.fields.push(field);
+                        args = words_from(rest, end);
+                    }
                 }
-                _ => self.take_word(word),
+                _ => {
+                    if let Some((field, after)) = arg.attached_options(line) {
+                        self.fields.push(field);
+                        end = after;
+                        args = words_from(rest, end);
+                    } else {
+                        self.take_word(word);
+                    }
+                }
             }
-            if arg.text.ends_with(';') {
+            if !arg.quoted && line[..end].ends_with(';') {
                 break;
             }
         }
         args
     }
 
-    /// Takes WORD, an option with its value in it or the source.
+    /// Takes WORD, a type's option with its value in it or the source.
     fn take_word(&mut self, word: Word<'a>) {
         if let Some(fstype) = word.after("--types=").or_else(|| word.after("-t")) {
             self.fstype = Some(fstype.text);
-        } else if let Some(field) = word.after("--options=").or_else(|| word.after("-o")) {
-            self.fields.push(field);
         } else if !word.text.starts_with('-') {
             self.source.get_or_insert(word.text);
         }
     }
 
     /// Its options fields, a network mount's (`is_network_mount`) or not.
-    /// Without a type, a source `//HOST/SHARE` is CIFS's.  A field with a
-    /// `"` in it is left to the key rules.
+    /// Without a type, a source `//HOST/SHARE` is CIFS's, also one that a
+    /// field's quotes took in (`password=Ab'cd //nas/s /mnt'`).  Another
+    /// mount's field with a `"` in it is left to the key rules, unless its
+    /// quotes say where it ends.
     fn options(self) -> impl Iterator<Item = Options<'a>> {
         // autorewritten
         let source = self.source.unwrap_or("");
         let network = match self.fstype {
             Some(fstype) => is_network_mount(fstype, source),
-            None => source.starts_with("//"),
+            None => source.starts_with("//") || self.fields.iter().any(|x| x.text.contains(" //")),
         };
         self.fields
             .into_iter()
-            .filter(|field| !field.text.is_empty() && !field.text.contains('"'))
+            .filter(move |field| {
+                !field.text.is_empty() && (network || field.quoted || !field.text.contains('"'))
+            })
             .map(move |field| Options { field, network })
     }
 }

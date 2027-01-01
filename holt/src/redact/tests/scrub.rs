@@ -509,6 +509,8 @@ fn mount_commands() {
         "sshfs u@h:/ /mnt -o ‹password_stdin,IdentityFile=/k›",
         "/usr/bin/ceph-fuse /mnt -o ‹a=b›",
         "mount -tcifs -o‹a,b› x /mnt",
+        "mount //nas/s /mnt -o‹password=x,a=b›",
+        "mount //nas/s '-o‹password=x,a=b›' /mnt",
         "mount --types cifs --options ‹a=b› x /mnt",
         "mount --types=cifs '--options=‹a=b›' x /mnt",
         "mount -t ext4 -t (cifs) -o ‹a=b› x /mnt",
@@ -533,13 +535,103 @@ fn mount_commands() {
         "mount -t cifs --fake=-o -a=b -O c=d //nas/s",
         "mount -T cifs -o a=b x /mnt",
     ]);
-    // An options word with a `"` in it is left to the key rules.
-    mount_lines_hide(&["mount -t cifs -o pass=x\"y //nas/s /mnt"]);
+    // Another mount's options word with a `"` in it is left to the key rules.
+    mount_lines_hide(&[
+        "mount -t cifs -o ‹pass=x\"y› //nas/s /mnt",
+        "mount -t ext4 -o pass=x\"y /dev/x /mnt",
+    ]);
     // Up to the next command.
     for next in [" ;", " &&", " ||", " |", ";"] {
         let row = format!("mount /dev/x /mnt{next} mount //nas/s /mnt -o ‹a=b›");
         text_hides(&[&row]);
     }
+}
+
+/// A mount command's options with white space inside their quotes: a shell's,
+/// or those of a list of strings (an argv).
+#[test]
+fn mount_options_with_spaces() {
+    text_hides(&[
+        // Quotes around the options, the password last and first.
+        "mount -t cifs //nas/s /mnt -o \"‹username=bob,password=my secretword›\"",
+        "mount -t cifs //nas/s /mnt -o \"‹password=my secretword,username=bob›\"",
+        "mount -t cifs -o '‹username=bob,password=my secret word›' //nas/s /mnt\n",
+        "mount -o '‹password=my secretword,username=bob›' //nas/s /mnt; ls 'a b'",
+        "mount -t cifs -o \"‹username=bob,password=a\\\"b c)›\" //nas/s /mnt",
+        "mount -t cifs -o '‹username=bob,password=a\"b c;›'; x",
+        "mount -t cifs --options=\"‹username=bob,password=my pw›\" //nas/s /mnt",
+        "mount -t cifs '--options=‹username=bob,password=my pw›' //nas/s /mnt",
+        "mount -t cifs -o'‹username=bob,password=my pw›' //nas/s /mnt",
+        // Quotes inside them.
+        "mount -t cifs //nas/s /mnt -o ‹username=bob,password='my secretword'›",
+        "mount -t cifs -o ‹password='my secretword',username=bob› //nas/s /mnt",
+        "mount -t cifs -o ‹username=bob,password=my' secretword'›; x",
+        "mount -t cifs -o ‹username=bob,password=my\\ secretword› //nas/s /mnt",
+        "mount -t cifs //nas/s /mnt -o ‹username=bob,password=\"my secretword\"›",
+        "mount -t cifs -o ‹password=\"my secretword\",username=bob› //nas/s /mnt",
+        "mount -t cifs -o‹password=\"my pw\",username=bob› //nas/s /mnt",
+        "mount -t cifs -o‹password=\"mypw\",username=bob› //nas/s /mnt",
+        "mount -t cifs -o ‹user=\"bob%my pw\",uid=1› //nas/s /mnt",
+        "mount -t cifs -o ‹uid=1,user=\"bob%my pw\"› //nas/s /mnt",
+        "mount -t cifs -o ‹username=bob,password=\"a\\\"b c\"› //nas/s /mnt",
+        "mount -t cifs -o‹password=a\\\"b,uid=1› //nas/s /mnt",
+        "sh -c \"mount -t cifs '-o‹uid=1,password=my pw'\\\\''s x›' //nas/s /mnt\"",
+        r#"["sh","-c","mount -t cifs -o '‹password=it'\\''s my pw,uid=1›' //nas/s /mnt"]"#,
+        // A backslash before a space, and that in another string.
+        "sh -c \"mount -t cifs -o ‹password=my\\\\ pw,uid=1› //nas/s /mnt\"",
+        r#"{"cmd":"mount -t cifs -o ‹password=my\\ pw› //nas/s /mnt"}"#,
+        // `-o` after other letters.
+        "mount -t cifs //nas/s /mnt -ro \"‹username=bob,password=my pw›\"",
+        "mount -t cifs //nas/s /mnt -vo ‹password='my pw',username=bob›",
+        "mount -t cifs //nas/s /mnt -rwo‹password=\"my pw\",username=bob›",
+        // The quote that ends a JSON string ends the options.
+        r#"{"cmd":"mount -t cifs //nas/s /mnt -o ‹uid=1,user=bob%pw›","x":"password=«y z»"}"#,
+        // The shell's quote inside quotes, and Python's.
+        "mount -t cifs -o '‹username=bob,password=it'\\''s my pw›' //nas/s /mnt",
+        "mount -t cifs -o ‹username=bob,password='it'\\''s my pw'› //nas/s /mnt",
+        "mount -t cifs -o '‹username=bob,password=it'\"'\"'s my pw›' //nas/s /mnt",
+        "sh -c 'mount -t cifs -o '\\''‹username=bob,password=my pw›'\\'' //nas/s /mnt'",
+        "sh -c 'mount -t cifs -o ‹username=bob,password='\\''my pw'\\''› //nas/s /mnt'",
+        "sh -c \"mount -t cifs -o \\\"‹username=bob,password=my pw›\\\" //nas/s /mnt\"",
+        "sh -c 'mount '\\''-o‹username=bob,password=my pw›'\\'' //nas/s /mnt'",
+        r#"sh -c "mount -t cifs -o \"‹username=bob,password=a\\\"b c›\" //nas/s /mnt""#,
+        // One inside `"..."`, in a command in `'...'`: the rest is a list.
+        r#"sh -c 'mount -t cifs -o ‹"uid=1,password=a'"'"'b› ‹c,username=bob›" //nas/s /mnt'"#,
+        "mount -t ext4 -o a=b,c /dev/x /mnt && mount -t cifs -o‹a=b,c› //nas/s /mnt",
+        // A quote that isn't closed: to the line's end.
+        "mount -t cifs -o \"‹username=bob,password=my secretword›\nnext a=b",
+        "mount -t cifs -o ‹username=bob,password='my secretword›\nnext a=b",
+        // One that closes the command's own quotes opens none.
+        "sh -c 'mount -t cifs x /mnt -o ‹a=b›' && echo 'x y'",
+        "sh -c \"mount -t cifs x /mnt -o ‹a=b›\" && echo \"x y\"",
+        "sh -c \"mount -t cifs x /mnt -o '‹a=b c›'\" && echo \"x y\"",
+        // The server inside quotes that are none.
+        "'mount -o ‹username=u,password=Ab'cd //nas/s /mnt'› failed",
+        // A list of strings, compact and spaced, alone or in other text.
+        r#"["mount","-t","cifs","//nas/s","/mnt","-o","‹username=bob,password=my secretword›"]"#,
+        r#"["mount","-t","cifs","-o","‹password=my secretword,username=bob›","//nas/s"]"#,
+        r#"["mount", "-t", "cifs", "//nas/s", "/mnt", "-o", "‹username=bob,password=my secretword›"]"#,
+        r#"["mount", "-t", "cifs", "-o", "‹password=my secretword,username=bob›", "//nas/s"]"#,
+        r#"{"n":1,"argv":["mount","-o","‹username=bob,password=a\"b /c d›","//nas/s"],"why":"x y"}"#,
+        r#"ran ["mount.cifs","//nas/s","/mnt;","-o‹user=bob,password=my pw›"]: exit 1"#,
+        r#"["sh","-c","mount -t cifs -o '‹username=bob,password=my pw›' //nas/s /mnt"]"#,
+        r#"["mount","-t","cifs","-o","‹username=bob,password=my secretword›"#,
+        "[\"mount.cifs\",\"-o\",\"‹pass=my secretword›\n[x",
+        r#"["mount.cifs","-o","‹a=b; mount -o pass=x y›","//nas/s"]; mount //nas/s -o ‹a=b›"#,
+        r#"cifs ‹username=bob,uid=1› ["mount","-o","ro,x=y","/dev/x"]"#,
+        "['mount', '-t', 'cifs', '-o', '‹username=bob,password=my pw›', '//nas/s']",
+        // Another mount's: by its keys.
+        "mount -t ext4 -o \"ro,password=«my secretword»,noatime\" /dev/x /mnt",
+        "mount -t ext4 -o \"password=«my secretword,noatime»\" /dev/x /mnt",
+        "mount -t ext4 -o ro,password=«'my secretword'»,noatime /dev/x /mnt",
+        // A `"` inside them is the key rules'.
+        "mount -t ext4 -o ro,password=\"«my, secretword»\",noatime /dev/x /mnt",
+        "mount -o \"ro,username=bob%«my pw»,noatime\" /dev/x /mnt",
+        r#"["mount","-o","ro,password=«my secretword»,noatime","/dev/x","/mnt"]"#,
+        r#"["mount","-o","password=«a,b»","/dev/x","/mnt"]"#,
+        "mount -o \"subvol=my vol,ro\" /dev/x '/mnt/a b'",
+        r#"["mount","-o","subvol=my vol,ro","/dev/x","/mnt"]"#,
+    ]);
 }
 
 /// On any other line that names a network filesystem, its lists of options.

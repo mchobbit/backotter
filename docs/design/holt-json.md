@@ -3688,12 +3688,20 @@ once.
   `options`, mountinfo's `super_options`, and those fields of such lines
   in a log or an attached file, one with a `# comment` after it too, and
   a mount command's `-o`) a value runs to its `,` (not `,,`) or white
-  space, quotes and backslashes included.  A network mount's (cifs, smb3,
-  smbfs, ceph, davfs, sshfs, curlftpfs, ncpfs, as a FUSE subtype too)
-  options fields are `<mount-options>` whole; its type, source and mount
-  point stay; on another line that names such a type as a word (findmnt
-  with more columns), each list of options (`a=b,c`) is.  load's own
-  output and log hide the same (Common rules).
+  space, quotes and backslashes included.  A mount command's options reach to
+  the end of their quotes, white space and all (`-o "a=b,password=my pw"`,
+  `password='my pw'`, `password="my pw"`, the shell's `'\''`, an argument
+  list's string, compact or not), also after a blank with backslashes before
+  it, and with other letters before the `o` (`-ro`): in such a field white
+  space ends no value, and the value of a key at its start runs to its end.
+  A quote that isn't closed holds the rest of the line.  Only where the first
+  quote is a `"` inside the word (`password="my pw"`) is a mount that isn't a
+  network one left to the rule for a key's quoted value.  A network mount's
+  (cifs, smb3, smbfs, ceph, davfs, sshfs, curlftpfs, ncpfs, as a FUSE subtype
+  too) options fields are `<mount-options>` whole; its type, source and mount
+  point stay; on a command's line or another one that names such a type as a
+  word (findmnt with more columns), each other list of options (`a=b,c`) is.
+  load's own output and log hide the same (Common rules).
 - The password in an address among the reported run's own arguments is
   `REDACTED` in the report, `--no-redact` or not, by the rule for an
   address load knows ("Secrets", above; `redact::address::Known`): in what

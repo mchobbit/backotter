@@ -117,20 +117,39 @@ def words(d):
 
 # ---- the drives and their names
 
+LEFT_OUT = re.compile(r"(.+) (?:is|are) on disks left out: not in the backup")
+QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"|[^\s,"]+')
+
+
+def left_out(warning):
+    """The mount points in the dump's warning of mounts on disks left out
+    (report.rs's warn_left_out, since 2026-12-25; one with a space is quoted),
+    or [] for another warning."""
+    m = LEFT_OUT.fullmatch(str(warning))
+    return [re.sub(r"\\(.)", r"\1", s[1:-1]) if s[0] == '"' else s for s in QUOTED.findall(m[1])] if m else []
+
+
 def other_drives(both):
     """The backup drive, the stick, any other disk: the dump is of the internal
     disk alone (--only-disk), but its mounts are the running system's.  Only a
-    source in /dev that is no device of the dump."""
+    source in /dev that is no device of the dump.  And the dump's warning that
+    these are not in the backup, if it names no other mount (vanilla-3.0-20261117)."""
     out = []
     for d in both:
         own = set().union(*map(names, devices(d)))
         out.append([])
+        gone = set()
         for k in ("mounts", "backup_sources"):
             there = [m for m in rows(d, "storage", k) if m.get("device") is None
                      and str(m.get("source") or "").startswith("/dev/") and m["source"] not in own]
             if there:
                 d["storage"][k] = [m for m in d["storage"][k] if m not in there]
                 out[-1] += [f"{m['source']} at {m['target']}" for m in there if "target" in m]
+                gone |= {m.get("target", m.get("path")) for m in there}
+        said = [w for w in d.get("warnings") or [] if (at := left_out(w)) and gone.issuperset(at)]
+        if said:
+            d["warnings"] = [w for w in d["warnings"] if w not in said]
+            out[-1].append("the dump's warning of them")
     return sides(*out)
 
 
@@ -523,11 +542,14 @@ ADDED = (
     ("2026-12-24", False, r"storage\.crypttab\.key_file_(resolved|regular)"),  # of a key file with a link on its path
     ("2026-12-24", False, r"storage\..+\.geli\.keyfile_links"),
     ("2026-12-24", True, r"tool\.features"),                                  # Linux's
+    ("2026-12-24", True, r"storage\.covered_by_recorded"),                    # true: it looked for hidden mounts
+    ("2026-12-24", True, r"boot\.package_db"),
     ("2026-12-24", False, r"storage\.disks\.partition_table\.(whole_disk|entries)"),  # of a FAT on the disk itself
     ("2026-12-24", False, r"storage\.disks\.boot_code\.code_b64"),           # of an MBR with nothing but its code
     ("2026-12-25", False, r"boot\.ostree\.update_initramfs_ostree"),
     ("2026-12-25", False, r"storage\..+\.content\.crypttab_key_file"),
     ("2026-12-27", True, r"storage\..+\.content\.orphan_file_blocks"),       # an ext4's, with that feature
+    ("2026-12-29", False, r"os\.distrib_id"),                                # where /etc/lsb-release has one
 )
 
 

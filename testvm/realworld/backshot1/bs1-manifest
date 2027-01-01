@@ -3869,6 +3869,7 @@ BOOT_TYPES = (b"boot_t", b"system_map_t")   # the policy's for /boot
 ACL_DEFAULT, ACL_GROUP = "system.posix_acl_default", 0x08
 XFS_ACL = "trusted.SGI_ACL_FILE"        # XFS's own form of an ACL_ACCESS, listed beside it
 CRTIME = "user.crtime_usec"             # journald's: when it made a journal
+ETAG = "user.gnome-software::etag"      # GNOME Software's: the web server's mark of a file it fetched
 GREETER_UIDS = range(60578, 60706)      # systemd's, for dynamic greeter users (UIDS-GIDS)
 NOBODY = "65534"
 
@@ -3934,6 +3935,14 @@ META_EXPECTED = [
     # default one, r-x within the mask r--; systemd-tmpfiles writes its groups
     # as r-- (21 journals).
     (r"var/log/journal/[0-9a-f]{32}/(?:system|user-[0-9]+)\.journal", "journald made its journal anew", journal_anew),
+    # The same journald in a user's podman container that the login starts
+    # (Vanilla OS's VSO: vanilla-3.0-20261117-132713, x13, 2026-12-31).
+    (r"home/[^/]+/\.local/share/containers/storage/overlay/[0-9a-f]{64}/diff[0-9]*/var/log/journal/[0-9a-f]{32}/(?:system|user-[0-9]+)\.journal",
+     "journald in a user's container made its journal anew", journal_anew),
+    # GNOME Software fetches an app's icon again, over the old one, when the
+    # server has another (the same run).
+    (r"home/[^/]+/\.cache/gnome-software/icons/[^/]+", "GNOME Software fetched its icons again",
+     lambda a, b, moved: written_again(a, b) and set(moved) == {ETAG} and None not in moved[ETAG]),
     # setup_seat_persist_dirs (gdm-launch-environment.c), at each start of a
     # greeter: config and state with all in them; what the greeter wrote
     # since the last one has gdm's group (six runs: only the group moved).

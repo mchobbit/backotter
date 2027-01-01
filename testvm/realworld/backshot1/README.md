@@ -4452,7 +4452,8 @@ nothing.
 `judge.py` knows what two boots of one virtual machine may differ in.  A real
 machine changes more that isn't the layout's, and `bs1-layout` takes that out
 of both dumps first, by a rule each (`RULES`), saying which it used
-(`allowed: ...`): mounts of other drives; a disk with another kernel name; the
+(`allowed: ...`): mounts of other drives, and the dump's warning that they
+aren't in the backup; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
 stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the

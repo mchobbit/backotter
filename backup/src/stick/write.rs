@@ -121,19 +121,19 @@ pub fn room(at: &Path, folder: &str, free: u64, cluster: u64) -> Room {
 }
 
 /// The file P made to hold B, and fsynced.
-fn put(p: &Path, b: &[u8]) -> std::io::Result<()> {
+pub(super) fn put(p: &Path, b: &[u8]) -> std::io::Result<()> {
     let mut f = fs::File::create(p)?;
     f.write_all(b)?;
     f.sync_all()
 }
 
 /// The folder P fsynced: the names made, renamed and removed in it.
-fn sync_dir(p: &Path) -> std::io::Result<()> {
+pub(super) fn sync_dir(p: &Path) -> std::io::Result<()> {
     fs::File::open(p)?.sync_all()
 }
 
 /// The file P removed, if it is there.
-fn gone(p: &Path) -> std::io::Result<()> {
+pub(super) fn gone(p: &Path) -> std::io::Result<()> {
     match fs::remove_file(p) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         done => done,
@@ -733,7 +733,7 @@ mod tests {
         fn mkfs(&mut self, _: &str, _: &str, _: &str) -> Result<(), String> {
             unreachable!("not write's")
         }
-        fn confirm(&mut self, _: &str) -> bool {
+        fn confirm(&mut self, _: &str, _: &str) -> bool {
             unreachable!("not write's")
         }
         fn claim(&mut self, _: &str, _: &str) -> Result<(), String> {

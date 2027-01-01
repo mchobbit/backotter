@@ -4,13 +4,20 @@
 //! - `mount` and `umount`, at the tool's own folders only: `ISO_DIR` for
 //!   partition 1's ISO 9660, `CONFIG_DIR` for the config partition;
 //! - `fsck.vfat` and `mkfs.vfat` (dosfstools);
-//! - the terminal, for `stick repair`'s YES.
+//! - the terminal, for `stick repair`'s YES and `stick write`'s ERASE;
+//! - for `stick write`, a whole disk: unmounted in every namespace that counts
+//!   (`nsenter`), taken (an flock and `O_EXCL`), its table read again
+//!   (`blockdev`), and its partitions' devices asked for where they lack.
 
+use super::find::Disk;
+use super::raw::Taken;
 use super::{Media, SMALL_MAX};
+use bko_holt::mounts::parse_mountinfo;
 use bko_holt::sys::Sys;
-use std::io::{BufRead, IsTerminal as _, Write};
+use std::fs::File;
+use std::io::{BufRead, IsTerminal as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // A unit test never starts a real tool or makes a real folder.
 #[cfg(not(test))]
@@ -37,6 +44,8 @@ pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
 const MOUNT_TIME: Duration = Duration::from_secs(60);
 /// The longest an `fsck.vfat` or `mkfs.vfat` may take.
 const FSCK_TIME: Duration = Duration::from_secs(600);
+/// How long a lock, a table read again or its partitions are waited for.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 pub struct Live {
     sys: Sys,
@@ -140,19 +149,32 @@ fn same_device(md: &std::fs::Metadata, devno: &str) -> Result<(), String> {
     }
 }
 
-/// Whether nothing else has DEV: opened exclusively and closed again.
-fn open_alone(dev: &str) -> Result<(), String> {
+/// ACT until it works, EVERY so often, for at most `PATIENCE`.
+fn patiently<T>(every: Duration, mut act: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let end = Instant::now() + PATIENCE;
+    loop {
+        match act() {
+            Err(_) if Instant::now() + every < end => std::thread::sleep(every),
+            done => return done,
+        }
+    }
+}
+
+/// DEV opened (WRITE: to write it too) while nothing else has it: until it is
+/// closed, no mount and no holder can.
+fn open_alone(dev: &str, write: bool) -> Result<File, String> {
     // autorewritten
     use std::os::unix::fs::OpenOptionsExt as _;
     // Linux's O_EXCL on a block device: fails (EBUSY) while a mount or
     // a holder has it, whichever namespace mounted it.
     const O_EXCL: i32 = 0o200;
-    let opened = std::fs::OpenOptions::new()
+    let opened = File::options()
         .read(true)
+        .write(write)
         .custom_flags(O_EXCL)
         .open(dev);
     match opened {
-        Ok(_) => Ok(()),
+        Ok(file) => Ok(file),
         Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => Err(
             "is in use: mounted or held, maybe by the desktop or another program's namespace"
                 .into(),
@@ -161,12 +183,49 @@ fn open_alone(dev: &str) -> Result<(), String> {
     }
 }
 
-/// Writes PROMPT to OUT: whether the line then read from INPUT is `YES`.
-fn ask_yes(prompt: &str, input: &mut impl BufRead, out: &mut impl Write) -> bool {
+/// Whether the mount table TEXT has a mount at AT.  One that can't be read may
+/// have it.
+fn may_have(text: Option<String>, at: &str) -> bool {
+    text.is_none_or(|text| parse_mountinfo(&text).iter().any(|m| m.target == at))
+}
+
+/// Waits until each partition of the disk NAME has its device, at two looks in
+/// a row, for at most `PATIENCE`.  PAUSE is called before each look.
+///
+/// Without udev, one look isn't enough: mdev removes an old partition's device
+/// a moment after the table was read again, when the new one of that name has
+/// it already, and nothing makes it again.  So one that lacks is asked for.
+fn partitions_show(sys: &Sys, name: &str, mut pause: impl FnMut(Duration)) -> Result<(), String> {
+    let base = format!("/sys/block/{name}");
+    let every = Duration::from_millis(500);
+    let mut good = 0;
+    pause(every);
+    for _ in 0..PATIENCE.as_millis() / every.as_millis() {
+        pause(every);
+        let mut parts = sys.list(&base);
+        parts.retain(|n| sys.exists(&format!("{base}/{n}/partition")));
+        let mut all = !parts.is_empty();
+        for n in parts {
+            if !sys.exists(&format!("/dev/{n}")) {
+                all = false;
+                // The kernel tells mdev, or udev, of it once more.
+                let _ = std::fs::write(sys.p(&format!("{base}/{n}/uevent")), "add");
+            }
+        }
+        good = if all { good + 1 } else { 0 };
+        if good == 2 {
+            return Ok(());
+        }
+    }
+    Err("its new partitions didn't show".into())
+}
+
+/// Writes PROMPT to OUT: whether the line then read from INPUT is WORD.
+fn ask_word(prompt: &str, word: &str, input: &mut impl BufRead, out: &mut impl Write) -> bool {
     let _ = write!(out, "{prompt}");
     let _ = out.flush();
     let mut line = String::new();
-    input.read_line(&mut line).is_ok() && line.trim_end() == "YES"
+    input.read_line(&mut line).is_ok() && line.trim_end() == word
 }
 
 impl Media for Live {
@@ -247,17 +306,96 @@ impl Media for Live {
         dev_ok(dev)?;
         let md = std::fs::metadata(dev).map_err(|e| format!("can't be looked at: {e}"))?;
         same_device(&md, devno)?;
-        open_alone(dev)
+        open_alone(dev, false).map(drop)
     }
 
-    fn confirm(&mut self, prompt: &str) -> bool {
-        if !std::io::stdin().is_terminal() {
+    fn at_terminal(&self) -> bool {
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    }
+
+    fn unmount_for_all(&mut self, at: &str) -> Result<(), String> {
+        // The tool's namespace is private: its mount and the system's go one by one.  Not by
+        // `umount` above, which detaches lazily what is in use.
+        let nsenter = ["-t", "1", "-m", "--", "umount", "--", at];
+        for (table, tool, args) in [
+            ("/proc/1/mountinfo", "nsenter", &nsenter[..]),
+            ("/proc/self/mountinfo", "umount", &nsenter[5..]),
+        ] {
+            let mounted = || may_have(self.sys.read(table), at);
+            if !mounted() {
+                continue;
+            }
+            let o = system(tool, args, MOUNT_TIME)?;
+            // Gone all the same: udisks removes its folder once the system's mount is gone, and
+            // with it goes ours, maybe just before this `umount`.
+            if !o.ok() && mounted() {
+                return Err(o.why(&crate::tool::shown(tool, args)));
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, d: &Disk) -> Result<Taken, String> {
+        let dev = format!("/dev/{}", d.name);
+        dev_ok(&dev)?;
+        let the_disk = |file: &File| {
+            let md = file
+                .metadata()
+                .map_err(|e| format!("can't be looked at: {e}"))?;
+            same_device(&md, &d.devno)
+        };
+        let lock = File::options().read(true).write(true).open(&dev);
+        let lock = lock.map_err(|e| format!("can't be opened to be written: {e}"))?;
+        the_disk(&lock)?;
+        // The lock udev takes before it looks at a disk: it, and so the desktop, stays away.
+        patiently(Duration::from_millis(200), || {
+            let locked = lock.try_lock();
+            locked.map_err(|_| "is locked by another program".to_string())
+        })?;
+        // The kernel may still be ending a mount that was just taken away.
+        let mut io = patiently(Duration::from_millis(200), || open_alone(&dev, true))?;
+        the_disk(&io)?;
+        let bytes = io
+            .seek(SeekFrom::End(0))
+            .map_err(|e| format!("can't be read: {e}"))?;
+        if bytes != d.bytes {
+            return Err(format!("is {bytes} bytes now, and was {}", d.bytes));
+        }
+        let seq = format!("/sys/block/{}/diskseq", d.name);
+        Ok(Taken::new(lock, io, dev.into(), bytes, seq.into()))
+    }
+
+    fn reread(&mut self, d: &Disk, parts: bool) -> Result<(), String> {
+        let dev = format!("/dev/{}", d.name);
+        dev_ok(&dev)?;
+        // Refused while a program that looked at a partition still has it open.
+        patiently(Duration::from_millis(500), || {
+            let args = ["--rereadpt", &dev];
+            let o = system("blockdev", &args, MOUNT_TIME)?;
+            if o.ok() {
+                Ok(())
+            } else {
+                Err(o.why(&crate::tool::shown("blockdev", &args)))
+            }
+        })?;
+        if parts {
+            partitions_show(&self.sys, &d.name, std::thread::sleep)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn confirm(&mut self, prompt: &str, word: &str) -> bool {
+        if !self.at_terminal() {
             return false;
         }
         // Ctrl-C at it ends the program, as at setup's prompts (nothing is
         // written while it waits).
         let _at = crate::setup::ask::at_prompt();
-        ask_yes(prompt, &mut std::io::stdin().lock(), &mut std::io::stderr())
+        let input = &mut std::io::stdin().lock();
+        // Typed before the question shows, it isn't its answer.
+        crate::setup::ask::drop_typed(input)
+            && ask_word(prompt, word, input, &mut std::io::stderr())
     }
 
     fn new_uuid(&mut self) -> Result<String, String> {
@@ -275,8 +413,8 @@ impl Drop for Live {
 mod tests {
     use super::*;
     use crate::rustic::exec::End;
-    use bko_holt::testutil::TempDir;
-    use fake::{ANSWERS, Answer, CALLS};
+    use bko_holt::testutil::{TempDir, Tree};
+    use fake::{ANSWERS, AT_CALL, Answer, CALLS};
 
     /// Stand-ins: each call is written down, nothing is run or made.
     pub(super) mod fake {
@@ -294,9 +432,14 @@ mod tests {
             /// One for each call to come, then `OK`: an `Err` fails an
             /// `ensure_dir`, and is a tool that `which` doesn't find.
             pub(crate) static ANSWERS: RefCell<VecDeque<Answer>> = RefCell::default();
+            /// Run once, at the next call.
+            pub(crate) static AT_CALL: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
         }
 
         fn answer(call: String) -> Answer {
+            if let Some(act) = AT_CALL.take() {
+                act();
+            }
             CALLS.with_borrow_mut(|calls| calls.push(call));
             ANSWERS.with_borrow_mut(VecDeque::pop_front).unwrap_or(OK)
         }
@@ -475,19 +618,165 @@ mod tests {
         check(&[], |l| l.claim("/dev/null", "1:3"), why, &[]);
         let why = Live::default().claim("/dev/bko-none", "1:3").unwrap_err();
         assert!(why.starts_with("can't be looked at: "), "{why}");
-        let why = open_alone("/none/such").unwrap_err();
+        let why = open_alone("/none/such", false).unwrap_err();
         assert!(why.starts_with("can't be opened: "), "{why}");
         // A folder opens to be read, not to be written or made.
-        assert_eq!(open_alone("/"), Ok(()));
+        assert!(open_alone("/", false).is_ok());
+        let why = open_alone("/", true).unwrap_err();
+        assert!(why.starts_with("can't be opened: "), "{why}");
+    }
+
+    /// A disk that isn't there, or is another, is never taken.
+    #[test]
+    fn only_the_disk_that_was_found_is_taken() {
+        let disk = |name: &str, devno: &str| Disk {
+            name: name.into(),
+            devno: devno.into(),
+            bytes: 0,
+            model: None,
+            serial: None,
+            removable: true,
+            usb: true,
+            parts: Vec::new(),
+            in_use: Vec::new(),
+            mounted: Vec::new(),
+        };
+        let why = |d: &Disk| Live::default().take(d).err().unwrap();
+        assert_eq!(why(&disk("../sdz3", "8:0")), NOT_A_PATH);
+        let none = why(&disk("bko-none", "8:0"));
+        assert!(
+            none.starts_with("can't be opened to be written: "),
+            "{none}"
+        );
+        // /dev/null has this number, as a character device.
+        assert_eq!(why(&disk("null", "1:3")), "isn't a block device");
+
+        // The table is read again, tried twice; no partition to wait for.
+        let reread = |parts| move |l: &mut Live| l.reread(&disk("sdz", "8:0"), parts);
+        let run = "60s blockdev|--rereadpt|/dev/sdz";
+        check(&[], reread(false), Ok(()), &[run]);
+        check(&[BUSY, OK], reread(false), Ok(()), &[run, run]);
+        check(
+            &[],
+            reread(true),
+            Err("its new partitions didn't show"),
+            &[run],
+        );
+        check(
+            &[],
+            |l| l.reread(&disk("../sdz3", ""), true),
+            Err(NOT_A_PATH),
+            &[],
+        );
+    }
+
+    /// `/` is in this namespace's table.  The system's can be read by root
+    /// alone, and has it too.
+    #[test]
+    fn unmounted_in_both_namespaces_never_lazily() {
+        let (all, ours) = ("60s nsenter|-t|1|-m|--|umount|--|/", "60s umount|--|/");
+        let off = |l: &mut Live| l.unmount_for_all("/");
+        check(&[], off, Ok(()), &[all, ours]);
+        let why = "`nsenter -t 1 -m -- umount -- /` exited 32: busy";
+        check(&[BUSY], off, Err(why), &[all]);
+        let why = "`umount -- /` exited 32: busy";
+        check(&[OK, BUSY], off, Err(why), &[all, ours]);
+    }
+
+    /// udisks removes its folder when the system's mount goes, and our mount
+    /// with it: `umount` fails, but nothing is mounted any more.
+    #[test]
+    fn a_failed_umount_counts_only_while_the_place_is_mounted() {
+        let table = |targets: &[&str]| -> String {
+            let line = |at: &&str| format!("40 1 8:17 / {at} rw - vfat /dev/sdb1 rw\n");
+            targets.iter().map(line).collect()
+        };
+        let why = "`umount -- /media/A` exited 32: busy";
+        for (after, want) in [
+            (Some(table(&["/media/B", "/media/A/B"])), Ok(())),
+            (Some(table(&["/media/B", "/media/A"])), Err(why)),
+            (None, Err(why)),
+        ] {
+            let tree = Tree::new("bko-backup-umount");
+            tree.file("/proc/1/mountinfo", table(&["/media/B"]))
+                .file("/proc/self/mountinfo", table(&["/media/B", "/media/A"]));
+            let ours = tree.p("/proc/self/mountinfo");
+            let off = |l: &mut Live| {
+                l.sys = Sys::sysroot(tree.root(), true);
+                AT_CALL.set(Some(Box::new(move || match after {
+                    Some(text) => std::fs::write(ours, text).unwrap(),
+                    None => std::fs::remove_file(ours).unwrap(),
+                })));
+                l.unmount_for_all("/media/A")
+            };
+            check(&[BUSY], off, want, &["60s umount|--|/media/A"]);
+        }
+    }
+
+    /// As with mdev: a device goes after the first look, and comes back only
+    /// when it is asked for.
+    #[test]
+    fn a_partition_shows_when_its_device_stays() {
+        let tree = Tree::new("bko-backup-nodes");
+        let sys = Sys::sysroot(tree.root(), true);
+        let uevent = |n: &str| tree.p(&format!("/sys/block/sdz/{n}/uevent"));
+        let asked = |n: &str| std::fs::read_to_string(uevent(n)).unwrap() == "add";
+        // What it gives, with ACT done before each look (1, 2, ...); and the looks.
+        let show = |act: &dyn Fn(u32)| {
+            let mut pauses = 0;
+            let gave = partitions_show(&sys, "sdz", |_| {
+                pauses += 1;
+                if pauses > 1 {
+                    act(pauses - 1);
+                }
+            });
+            (gave, pauses - 1)
+        };
+        let no = || Err("its new partitions didn't show".to_string());
+        tree.file("/sys/block/sdz/size", "1")
+            .dir("/sys/block/sdz/queue");
+        assert_eq!(show(&|_| ()), (no(), 20), "no partition");
+
+        for n in ["sdz1", "sdz3"] {
+            tree.file(&format!("/sys/block/sdz/{n}/partition"), "1")
+                .file(&format!("/sys/block/sdz/{n}/uevent"), "")
+                .file(&format!("/dev/{n}"), "");
+        }
+        assert_eq!(show(&|_| ()), (Ok(()), 2), "there at two looks");
+        assert!(!asked("sdz1") && !asked("sdz3"), "asked for in vain");
+
+        let node = tree.p("/dev/sdz3");
+        let mdev = |look| {
+            if look == 2 {
+                std::fs::remove_file(&node).unwrap();
+            } else if asked("sdz3") {
+                std::fs::write(&node, "").unwrap();
+            }
+        };
+        assert_eq!(show(&mdev), (Ok(()), 4), "gone at the second look");
+        assert!(
+            asked("sdz3") && !asked("sdz1"),
+            "only what lacks is asked for"
+        );
+
+        std::fs::remove_file(&node).unwrap();
+        assert_eq!(show(&|_| ()), (no(), 20), "one that never comes");
     }
 
     #[test]
     fn only_yes_is_yes() {
-        let said = |mut typed: &[u8]| ask_yes("Sure? ", &mut typed, &mut Vec::new());
+        let said = |mut typed: &[u8]| ask_word("Sure? ", "YES", &mut typed, &mut Vec::new());
         for yes in [&b"YES\n"[..], b"YES \r\n", b"YES", b"YES\nno\n"] {
             assert!(said(yes), "{:?}", yes.escape_ascii().to_string());
         }
-        for no in [&b"yes\n"[..], b"YES!", b" YES", b"\nYES\n", b"YES\xff\n"] {
+        for no in [
+            &b"yes\n"[..],
+            b"ERASE\n",
+            b"YES!",
+            b" YES",
+            b"\nYES\n",
+            b"YES\xff\n",
+        ] {
             assert!(!said(no), "{:?}", no.escape_ascii().to_string());
         }
     }
@@ -500,8 +789,55 @@ mod tests {
         // Nothing there yet is an error, not a wait.
         back.set_nonblocking(true).unwrap();
         let mut out = std::io::BufWriter::new(out);
-        let yes = ask_yes("YES\n", &mut std::io::BufReader::new(back), &mut out);
+        let yes = ask_word("YES\n", "YES", &mut std::io::BufReader::new(back), &mut out);
         assert!(yes, "read before the prompt was out");
+    }
+
+    /// `confirm` at a pseudo-terminal: this test runs itself again there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_what_is_typed_after_the_question_answers_it() {
+        use std::io::Read as _;
+        const CHILD: &str = "BKO_BACKUP_CONFIRM_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let yes = Live::default().confirm("Sure? ", "ERASE");
+            return println!("answer: {yes}");
+        }
+        for (typed, shown, yes) in [
+            (&b"no\n"[..], true, false),
+            (b"ERASE\n", true, true),
+            // The question goes to a file: not asked, whatever is typed.
+            (b"ERASE\n", false, false),
+        ] {
+            let (mut person, tty) = crate::setup::ask::tests::echo::pty();
+            person.write_all(b"ERASE\n").unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env(CHILD, "1").args(["--exact", "--nocapture"]);
+            child.arg("stick::live::tests::only_what_is_typed_after_the_question_answers_it");
+            child.stdin(tty.try_clone().unwrap());
+            child.stdout(std::process::Stdio::piped());
+            if shown {
+                child.stderr(tty.try_clone().unwrap());
+            } else {
+                child.stderr(std::process::Stdio::null());
+            }
+            let mut child = child.spawn().unwrap();
+            let (mut screen, mut b) = (Vec::new(), [0; 64]);
+            while shown && !String::from_utf8_lossy(&screen).contains("Sure? ") {
+                let n = person.read(&mut b).unwrap();
+                screen.extend(&b[..n]);
+            }
+            person.write_all(typed).unwrap();
+            while child.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+                if !shown {
+                    person.write_all(typed).unwrap();
+                }
+            }
+            let out = child.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(said.contains(&format!("answer: {yes}")), "{yes}: {said}");
+        }
     }
 
     #[test]
@@ -549,7 +885,10 @@ mod tests {
     /// `in_a_box`'s part in the box: an ordinary file is the marker.
     fn boxed() {
         // autorewritten
-        assert!(!Live::default().confirm("Sure? "), "yes without a terminal");
+        assert!(
+            !Live::default().confirm("Sure? ", "YES"),
+            "yes without a terminal"
+        );
         let marker = |live: &mut Live| live.marker(DEV);
         let file = "/run/bko-backup/stick-iso/.disk/backotter.json";
         std::fs::write(file, "{}").unwrap();

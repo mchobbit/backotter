@@ -178,6 +178,16 @@ BKO_BACKUP = LOG + r"""V=@V@
 older='' list=''
 case $1 in
 --version) echo "bko-backup $V" ;;
+--help)
+    echo "usage: bko-backup stick"
+    [ -e /world/no-stick-write ] || echo "       bko-backup stick write IMAGE"
+    ;;
+stick)
+    log "$0 umask=$(umask) $*"
+    [ -t 0 ] && echo "STICK HAS THE TERMINAL"
+    [ ! -e /world/stick-waits ] || { trap : INT; echo "Type ERASE"; sleep 60; echo "the stick stopped"; exit 1; }
+    exit "$(cat /world/stick-status)"
+    ;;
 verify-release)
     log "$0 umask=$(umask) $*"
     shift
@@ -404,7 +414,7 @@ class World:
         for n in sudo:
             self.standin(n, AS_ROOT.replace("NAME", n))
         for n, v in (("uid", 1000), ("uname-s", "Linux"), ("uname-m", "x86_64"), ("virt", "none"), ("enabled", "enabled"),
-                     ("keys", "key1"), ("setup-status", 0), ("dpkg-arch", "amd64"), ("count", 0), ("kill-at", -1)):
+                     ("keys", "key1"), ("setup-status", 0), ("stick-status", 0), ("dpkg-arch", "amd64"), ("count", 0), ("kill-at", -1)):
             self.write(f"/world/{n}", f"{v}\n")
         self.write("/world/calls", "")
         self.write("/world/put", PUT)
@@ -511,7 +521,8 @@ class World:
         words = " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
         run = {"pipe": f"cat /world/script | sh -s -- {words}", "file": f"sh /world/script {words}",
                "installed": f"backotter-get {words}"}[how]
-        self.write("/world/run", f"umask 022\ncd /home/u\n{run}\n")
+        # (The trap: else a Ctrl-C ends this shell too, and the status is its own.)
+        self.write("/world/run", f"umask 022\ntrap : INT\ncd /home/u\n{run}\n")
         self.write("/world/start", ("setsid -w /bin/sh /world/run\n" if killed else ". /world/run\n") +
                    's=$?\n[ -z "$LINGER" ] || while [ ! -e "$LINGER" ]; do sleep 0.05; done\nexit $s\n')
         dev = "".join(f"mount --bind /dev/{n} {self.dir}/dev/{n} && " for n in ("null", "zero", "full", "urandom", "tty"))
@@ -774,7 +785,8 @@ class Words(LinuxCase):
         def one(shell):
             with World(shell) as w, site() as base:
                 r = self.ok(w.run(script=R2.script, base=base, tty=[("Choice:", "7"), ("Choice:", "q")]), 0,
-                            "Test Linux 1, amd64. BackOtter: not installed.", "1  Install BackOtter", "4  Remove BackOtter   (not installed)")
+                            "Test Linux 1, amd64. BackOtter: not installed.", "1  Install BackOtter",
+                            "2  Get the rescue image, and write it to a USB stick", "4  Remove BackOtter   (not installed)")
                 self.assertEqual(r.err.count("Choice:"), 2)
                 self.ok(w.run(script=R2.script, base=base, tty=[("Choice:", "EOF")]), 0)
                 self.ok(w.run(script=R2.script, base=base, tty=[("Choice:", "INT")]), 130)
@@ -809,7 +821,8 @@ class Words(LinuxCase):
     def test_image_after_a_first_install(self):
         with World() as w, site() as base:
             self.ok(w.run("install", script=R2.script, base=base,
-                          tty=[("Go on?", "y"), ("Set up backups", "n"), ("Download it?", "y")]), 0, "write it to a USB stick")
+                          tty=[("Go on?", "y"), ("Set up backups", "n"), ("Download it?", "y"), ("Write it to a USB stick now?", "")]), 0,
+                    "To write a stick later:")
             self.assertEqual(w.names(f"{CACHE}/1.2.0"), [R2.image, "latest.json", "latest.json.minisig"])
 
 
@@ -1614,8 +1627,8 @@ class Root(LinuxCase):
 # ---- The image ----
 
 class Image(LinuxCase):
-    def get(self, w, base, *words, status=0, args=(), **kw):
-        return self.ok(w.run("image", "--yes", *args, base=base, **kw), status, *words)
+    def get(self, w, base, *words, status=0, args=(), no=(), **kw):
+        return self.ok(w.run("image", "--yes", *args, base=base, **kw), status, *words, no=no)
 
     def is_kept(self, w, r):
         v = r.image_version
@@ -1630,7 +1643,7 @@ class Image(LinuxCase):
             shell, kind = job
             with World(shell, pkg=kind) as w, site() as base:
                 (w.has_tarball if kind == "none" else w.has_package)("1.2.0")
-                self.get(w, base, f"sudo cp {CACHE}/1.2.0/{R2.image} .", "BackOtter can't write the stick yet")
+                self.get(w, base, "it belongs on a USB stick", f"To write a stick later: sudo bko-backup stick write {CACHE}/1.2.0/{R2.image}\n")
                 self.is_kept(w, R2)
                 self.assertEqual((w.names(CACHE), w.names(D)), ([".lock", "1.2.0"], [".lock", "latest.json", "latest.json.minisig"]))
                 n = len(base.lines)
@@ -1738,6 +1751,67 @@ class Image(LinuxCase):
             self.is_kept(w, R2)
             self.assertEqual(w.names(CACHE), [".lock", "1.2.0"])
 
+    # The stick: asked for at a terminal only, and bko-backup's own answer is the script's.
+    ASKED = "Write it to a USB stick now? That erases the stick. Plug it in first. [y/N]"
+    LATER = "To write a stick later: sudo bko-backup stick write "
+
+    def test_the_stick_is_offered(self):
+        def one(job):
+            shell, kind = job
+            with World(shell, pkg=kind) as w, site() as base:
+                (w.has_tarball if kind == "none" else w.has_package)("1.2.0")
+                image = f"{CACHE}/1.2.0/{R2.image}"
+                first = [("Download it?", "y")]
+                for answer in ("", "n", "what", "EOF"):
+                    asked = [*first, (self.ASKED, answer)] + ([(self.ASKED, "no")] if answer == "what" else [])
+                    self.ok(w.run("image", base=base, tty=asked), 0, f"{self.LATER}{image}\n")
+                    first = []
+                self.get(w, base, f"{self.LATER}{image}\n", no=("[y/N]",))
+                self.get(w, base, f"{self.LATER}{image}\n", no=("[y/N]",), tty=[])
+                self.assertEqual(w.calls(" stick "), [])
+                w.has_settings()
+                self.ok(w.run("image", base=base, tty=[(self.ASKED, "y")]), 0, "As root: writing the USB stick.", "STICK HAS THE TERMINAL",
+                        no=(self.LATER,))
+                self.assertEqual(w.calls(" stick "), [f"{T if kind == 'none' else P}/bko-backup umask=0022 stick write {image}"])
+
+        both([(s, k) for s in SHELLS for k in ("deb", "none")], one)
+
+    def test_what_became_of_the_stick(self):
+        def one(job):
+            shell, status = job
+            with World(shell) as w, site() as base:
+                w.has_package("1.2.0")
+                w.write("/world/stick-status", f"{status}\n")
+                r = w.run("image", base=base, tty=[("Download it?", "y"), (self.ASKED, "yes")])
+                self.ok(r, 1 if status == 5 else status)
+                self.assertEqual(self.LATER in r.err, status not in (0, 5), r)
+                self.is_kept(w, R2)
+
+        both([(s, n) for s in SHELLS for n in (0, 1, 2, 3, 4, 5)], one)
+
+    def test_ctrl_c_at_the_stick_is_bko_backups(self):
+        def one(shell):
+            with World(shell) as w, site() as base:
+                w.has_package("1.2.0")
+                w.write("/world/stick-waits", "")
+                self.ok(w.run("image", base=base, tty=[("Download it?", "y"), (self.ASKED, "y"), ("Type ERASE", "INT")]), 1,
+                        "the stick stopped", self.LATER)
+                self.ok(w.run("image", base=base, tty=[(self.ASKED, "INT")]), 130, no=(self.LATER,))
+
+        self.in_shells(one)
+
+    def test_a_bko_backup_that_cannot_write_sticks(self):
+        def one(shell):
+            with World(shell) as w, site() as base:
+                w.has_package("1.2.0")
+                w.write("/world/no-stick-write", "")
+                self.ok(w.run("image", base=base, tty=[("Download it?", "y")]), 0,
+                        "can't write a stick yet. Upgrade it, then run this again: backotter-get install", no=("[y/N]", self.LATER))
+                self.assertEqual(w.calls(" stick "), [])
+                self.is_kept(w, R2)
+
+        self.in_shells(one)
+
     def test_to_a_folder(self):
         def one(shell):
             with World(shell) as w, site() as base:
@@ -1745,7 +1819,9 @@ class Image(LinuxCase):
                 os.makedirs(w.dir + "/home/u/a b")
                 self.get(w, base, "is /home/u/a b/" + R2.image, args=("--to", "a b"))
                 self.assertEqual(w.names("/home/u/a b"), [R2.image])
-                self.get(w, base, "xz -d", args=("--platform", "freebsd"))
+                itself = "can write the stick itself once it is installed: backotter-get image"
+                self.get(w, base, "is here already", itself, args=("--to", "a b"))
+                self.get(w, base, "xz -d", args=("--platform", "freebsd"), no=(itself,))
                 self.get(w, base, "no rescue image for haiku on amd64 yet", args=("--platform", "haiku"))
                 self.assertEqual((w.names(CACHE), w.names("/home/u")), ([".lock"], [".cache", "a b", R2.xz]))
 
@@ -2061,7 +2137,7 @@ class BecomingRoot(LinuxCase):
             with World(shell, sudo=(tool,)) as w, site() as base:
                 self.ok(w.run("install", "--yes", script=R2.script, base=base), 0, f"To set up backups: {tool} bko-backup setup")
                 self.assertEqual(w.calls(tool + " "), [f"{tool} /bin/sh"])
-                self.ok(w.run("image", "--yes", base=base), 0, f"get a copy: {tool} cp")
+                self.ok(w.run("image", "--yes", base=base), 0, f"later: {tool} bko-backup stick write")
 
         both([(s, t) for s in SHELLS for t in ("sudo", "doas", "run0")], one)
 

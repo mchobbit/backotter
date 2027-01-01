@@ -23,9 +23,18 @@
 #                        loop, nothing running) is stopped at once.  A
 #                        timer's own job, should the list not name it
 #                        (dnf-automatic.service), is waited for the same way.
+#                     4. each unit of USER_UNITS, a logged-in user's own,
+#                        that the system has and nothing masked: masked
+#                        --runtime for every user, and stopped where a user's
+#                        systemd runs.  GNOME Software updates the Flatpaks
+#                        of a user by itself about a minute after the login,
+#                        an autologin's too (Vanilla OS, x13, 2026-12-31).
+#                        Stopped at work too: Flatpak puts each update in
+#                        place whole.
 #   bs1-hold off      undo what the state file says this hold did: unmask,
 #                     start again what it stopped (timers, sockets, snapd and
-#                     packagekit only), stop the inhibitor, delete the state
+#                     packagekit only; D-Bus starts a user's when it is asked
+#                     for), stop the inhibitor, delete the state
 #   bs1-hold status   HOLD=on|off|none and the state's lines
 #
 # Everything is runtime: the state is /run/bs1-hold/state and the masks are
@@ -41,11 +50,13 @@
 #   inhibit           the inhibitor unit was started
 #   stopped UNIT      UNIT was running and was stopped
 #   masked UNIT       UNIT was masked --runtime
+#   usermasked UNIT   a user's UNIT was masked --runtime for every user
 #
 # Exit: 0; 1 a part failed (what was done stays in the state, so off undoes
 # it); 2 usage; 3 not root.  status: 0 on or none, 1 off.
 #
-# BS1_HOLD_ROOT (tests only) is put before /run's and /proc/1's paths.
+# BS1_HOLD_ROOT (tests only) is put before /run's, /proc/1's and the user
+# units' paths.
 
 set -u
 
@@ -66,6 +77,7 @@ pamac-mirrorlist.timer pamac-cleancache.timer tuxedo-tomte.timer tuxedo-tomte.se
 transactional-update.timer rebootmgr.service pve-daily-update.timer pop-system-updater.service
 mintupdate-automation-upgrade.timer mintupdate-automation-autoremove.timer snapd.service snapd.socket"
 LISTED=$(echo $HOLD_UNITS)
+USER_UNITS="gnome-software.service"
 # What off starts again, of what on stopped: these only wait for their time
 # or a request.  A service such as apt-daily.service would run its job now.
 restartable() {
@@ -126,6 +138,28 @@ settle() {
         sleep "$POLL"
         waited=$((waited + POLL))
     done
+}
+# user_unit UNIT: whether the system has the user unit UNIT, and no mask of it
+# (systemctl --global has no word that says so on every systemd).
+user_unit() {
+    for d in /run/systemd/user /etc/systemd/user /usr/local/lib/systemd/user /usr/lib/systemd/user /lib/systemd/user; do
+        [ -e "$R$d/$1" ] || [ -L "$R$d/$1" ] || continue
+        [ "$(readlink "$R$d/$1")" != /dev/null ]
+        return
+    done
+    return 1
+}
+# each_user WORD...: systemctl --user WORD... for each user whose systemd
+# runs.  A greeter's user has no name on some systems, and no such unit.
+each_user() {
+    rcu=0
+    for s in "$R"/run/user/*/systemd/private; do
+        [ -e "$s" ] || continue
+        dir=${s%/systemd/private}
+        name=$(id -nu "${dir##*/}" 2>/dev/null) || continue
+        runuser -u "$name" -- env XDG_RUNTIME_DIR="$dir" systemctl --user "$@" </dev/null >/dev/null 2>&1 || rcu=1
+    done
+    return $rcu
 }
 inhibitor_up() { systemctl is-active --quiet "$UNIT.service"; }
 
@@ -206,6 +240,25 @@ hold_on() {
             rc=1
         done
     done
+    # 4. The users' own.  A user's systemd that runs reads the mask at its
+    # reload; one started later has it from the start.
+    for u in $USER_UNITS; do
+        if user_unit "$u"; then
+            if ! systemctl --global mask --runtime "$u" >/dev/null 2>&1; then
+                echo "bs1-hold: couldn't mask the users' $u" >&2
+                rc=1
+                continue
+            fi
+            record "usermasked $u" || rc=1
+            echo "masked the users' $u (--runtime)"
+        elif ! recorded "usermasked $u"; then
+            continue
+        fi
+        if ! each_user daemon-reload || ! each_user stop "$u"; then
+            echo "bs1-hold: couldn't stop a user's $u" >&2
+            rc=1
+        fi
+    done
     echo "HOLD=on"
     return $rc
 }
@@ -225,6 +278,18 @@ hold_off() {
             echo "bs1-hold: couldn't unmask $u" >&2
             left="$left
 masked $u"
+            rc=1
+        fi
+    done <"$STATE"
+    while read -r what u; do
+        [ "$what" = usermasked ] || continue
+        if systemctl --global unmask --runtime "$u" >/dev/null 2>&1; then
+            each_user daemon-reload || echo "bs1-hold: a user's systemd didn't reload" >&2
+            echo "unmasked the users' $u"
+        else
+            echo "bs1-hold: couldn't unmask the users' $u" >&2
+            left="$left
+usermasked $u"
             rc=1
         fi
     done <"$STATE"

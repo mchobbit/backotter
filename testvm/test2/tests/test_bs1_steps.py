@@ -1766,6 +1766,35 @@ class XCheck(unittest.TestCase):
         _, res = self.go("selinux")
         self.assertEqual(res["selinux"], ("FAIL", "SELinux is permissive, /etc/selinux/config says enforcing"))
 
+    def test_selinux_ultramarines_own_denials(self):
+        """The two its image has at every boot pass there alone, and hide no other."""
+        (self.root / "etc/selinux").mkdir(parents=True)
+        (self.root / "etc/selinux/config").write_text("SELINUX=enforcing\n")
+        (self.root / "sys/fs/selinux").mkdir(parents=True)
+        (self.root / "sys/fs/selinux/enforce").write_text("1")
+        self.fake("ausearch", 'cat "$T/audit"\n')
+        ctx = "scontext=system_u:system_r:init_t:s0 tcontext=system_u:system_r:udev_t:s0-s0:c0.c1023"
+        head = "type=AVC msg=audit(1798305547.972:74): avc:  denied  "
+        nnp = head + '{ nnp_transition } for  pid=2131 comm="(udevadm)" ' + ctx + " tclass=process2 permissive=0\n"
+        con = head + ('{ connectto } for  pid=2131 comm="udevadm" path="/run/udev/io.systemd.Udev" ' + ctx
+                      + " tclass=unix_stream_socket permissive=0\n")
+
+        def verdict(os_id, text):
+            (self.root / "etc/os-release").write_text(f'NAME="x"\nID={os_id}\nVERSION_ID=45\n')
+            (self.t / "audit").write_text("----\ntime->Sat Dec 26 18:19:07 2026\n" + text)
+            return self.go("selinux")[1]["selinux"]
+
+        self.assertEqual(verdict("ultramarine", nnp + con)[0], "PASS")
+        self.assertIn("2 of the OS's own", verdict("ultramarine", nnp + con)[1])
+        self.assertEqual(verdict("fedora", nnp + con)[0], "FAIL")
+        for bad in (nnp.replace("(udevadm)", "(sshd)"), con.replace("io.systemd.Udev", "other"),
+                    con.replace("udev_t", "unconfined_t"), nnp.replace("nnp_transition", "nosuid_transition"),
+                    nnp.replace("init_t", "unlabeled_t"),
+                    head + '{ read } for  pid=1 comm="x" ' + ctx + " tclass=file permissive=0\n"):
+            got = verdict("ultramarine", nnp + con + bad)
+            self.assertEqual(got[0], "FAIL", bad)
+            self.assertTrue(got[1].startswith("1 AVC denials"), got)
+
     def test_snapper(self):
         (self.run_ / "baseline/manifest.tsv").write_text(
             ".snapshots\t0o40750\t0\t0\t0\t0\t-\t-\n.snapshots/1/info.xml\t0o100640\t0\t0\t1\t1\tab\t-\t-\t-\n"

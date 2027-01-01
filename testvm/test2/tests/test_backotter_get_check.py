@@ -139,7 +139,7 @@ class ReleaseCheck(unittest.TestCase):
             keys.append(subprocess.run([*gpg, "--armor", "--export", who], check=True, capture_output=True, text=True).stdout)
         subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], check=True)
         old, new = keys
-        files = {"bin/ssh": "#!/bin/sh\ncat >/dev/null\n", "bin/sleep": "#!/bin/sh\n", "rel/stranger/InRelease": "", "rel/stranger/latest.json.minisig": "", "rel/stranger/repomd-x86_64.xml.asc": "",
+        files = {"bin/ssh": "#!/bin/sh\ncat >/dev/null\n", "bin/uname": UNAME, "bin/sleep": "#!/bin/sh\n", "rel/stranger/InRelease": "", "rel/stranger/latest.json.minisig": "", "rel/stranger/repomd-x86_64.xml.asc": "",
                  "testvm/vm-lib.sh": VM_LIB.replace("get-step", "rc-step").replace("FAIL:", "NONE:")}
         for n, (v, key) in enumerate((("0.9.1", old), ("0.9.2", old), ("0.9.3", new + old), ("0.9.4", new))):
             d, r = f"rel/{v}", f"rel/{v}/release/{v}"
@@ -160,12 +160,12 @@ class ReleaseCheck(unittest.TestCase):
             os.chmod(p, 0o755 if "/bin/" in p else 0o644)
         os.symlink("0.9.4", os.path.join(self.t, "rel", "site"))
 
-    def check(self, guest, *cases, script="release-check.sh"):
+    def check(self, guest, *cases, script="release-check.sh", **env):
         steps, work = os.path.join(self.t, "steps-" + guest), os.path.join(self.t, "work")
         os.makedirs(steps, exist_ok=True)
         os.makedirs(os.path.join(work, "vms", guest), exist_ok=True)
         return subprocess.run(["bash", os.path.join(self.t, "testvm", script), f"{script}-{guest}", guest, os.path.join(self.t, "rel"), *cases],
-                              env={**os.environ, "BKO_WORK": work, "TMPDIR": os.path.join(self.t, "tmp"), "STEPS": steps, "PATH": os.path.join(self.t, "bin") + os.pathsep + os.environ["PATH"]},
+                              env={**os.environ, "BKO_WORK": work, "TMPDIR": os.path.join(self.t, "tmp"), "STEPS": steps, "PATH": os.path.join(self.t, "bin") + os.pathsep + os.environ["PATH"], "MACHINE": "x86_64", **env},
                               capture_output=True, text=True, timeout=300), steps
 
     GUESTS = (("debian13", 20), ("debian12", 14), ("mint22", 3), ("fedora44", 23), ("ultramarine45", 23), ("rocky10", 22), ("leap16", 22), ("tumbleweed", 17))
@@ -193,6 +193,11 @@ class ReleaseCheck(unittest.TestCase):
                 for n in os.listdir(steps):
                     if n.isdigit() or n == "lib":
                         self.assertEqual(subprocess.run(["sh", "-n", os.path.join(steps, n)], capture_output=True, text=True).stderr, "", n)
+
+    def test_another_machine_is_refused(self):
+        r, steps = self.check("debian13", MACHINE="aarch64")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (2, "", "release-check: this host is aarch64, not x86_64\n"))
+        self.assertEqual(os.listdir(steps), [])
 
     def words(self, said, log=""):
         """Which of the library's judgements hold, when the package manager said that."""

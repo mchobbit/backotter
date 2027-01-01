@@ -19,9 +19,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     # A run past the root check erases a disk.
@@ -993,12 +997,12 @@ class RehearsalBs1(unittest.TestCase):
         # What docs/design/pearos.md says BackShot1 does with this install:
         # FILES=(/crypto_keyfile.bin) makes the volume own, and GRUB opening
         # /boot from LUKS makes it attended (lk_grub_luks, its reason first);
-        # the cycle refuses an attended run.
+        # the cycle refuses an attended run that no Pi can type for.
         luks = (BS1 / "bs1-luks").read_text()
         self.assertIn('[[ " $files " == *" /crypto_keyfile.bin "* ]]', luks)
         self.assertIn('unhandled=("$(grub_luks_reason "$g")" ${unhandled[@]+"${unhandled[@]}"})', luks)
         self.assertIn("GRUB asks for the passphrase of", (BS1 / "bs1-common").read_text())
-        self.assertRegex((BS1 / "backshot1").read_text(), r"attended\) die .*restore it by hand")
+        shtools.attended_cycle(self, BS1 / "backshot1")
 
     def test_vm_typed_wraps_qemu_in_console_boot(self):
         with tempfile.TemporaryDirectory() as t:

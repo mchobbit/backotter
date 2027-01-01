@@ -214,11 +214,16 @@ trait Pc {
     fn rows(&self) -> Option<usize>;
     /// L in lines for the screen, as `say` folds it on a terminal.
     fn folded(&self, l: &str) -> Vec<String>;
+    /// The rows that L, a line of `folded`, takes.
+    fn height(&self, l: &str) -> usize;
     /// Names that may have a blank in them, within which no line ends.
     fn whole(&mut self, names: Vec<String>);
     /// What was typed up to now answers no question.  Only on a terminal:
     /// answers may come through a pipe.
     fn drop_typed(&mut self);
+    /// Whether what is typed stays hidden, but for the answers to `ask`, until
+    /// it is turned off again.
+    fn quiet(&mut self, on: bool);
     /// How far a long step is, now and then on the screen.
     fn progress(&mut self, far: archive::Far);
     /// The step is over: how far it came in the end, if it ended well.
@@ -261,7 +266,8 @@ trait Pc {
     fn dump(&mut self, exclude: &[String]) -> Result<Value, String>;
 
     // The stick.
-    fn look(&mut self, wipe: bool) -> Result<Stick, String>;
+    /// FLAGS: the options given, and `WIPE_FLAG`, for a refusal's words.
+    fn look(&mut self, wipe: bool, flags: &str) -> Result<Stick, String>;
     /// Partition 4 mounted read-only, at `top`, until `look_ends`.
     fn look_at_backups(&mut self) -> Result<Free, String>;
     fn look_ends(&mut self) -> Result<(), String>;
@@ -489,6 +495,7 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
     let end = r
         .before()
         .and_then(|go| if go { r.back_up() } else { Ok(End::Dry) });
+    r.pc.quiet(false);
     let end = end.unwrap_or_else(|why| {
         if r.wrote {
             End::Fail(why)
@@ -520,12 +527,19 @@ impl Run<'_> {
 
     // ---- before the first write --------------------------------------------
 
+    /// The options given, with `WIPE_FLAG`.
+    fn with_wipe(&self) -> String {
+        self.o.and(if self.o.wipe { &[] } else { &[WIPE_FLAG] })
+    }
+
     /// Every look and every question.  True once the person has typed YES;
     /// false after a dry run.
     fn before(&mut self) -> R<bool> {
+        // (A password typed too early must not show.  `run` ends it.)
+        self.pc.quiet(self.o.password_file.is_none());
         self.pc.tidy()?;
         self.pc.say("Looking at the stick");
-        self.f.stick = self.pc.look(self.o.wipe)?;
+        self.f.stick = self.pc.look(self.o.wipe, &self.with_wipe())?;
         self.go_on()?;
         self.pc
             .say("Opening this PC's disks, for reading only, and its system");
@@ -552,6 +566,7 @@ impl Run<'_> {
             self.new_password()?;
             self.go_on()?;
         }
+        self.pc.quiet(false);
         self.confirm()?;
         if self.o.dry {
             return Ok(false);
@@ -764,7 +779,13 @@ impl Run<'_> {
         if file.is_none() {
             self.keyboard();
         }
-        let mut left = if file.is_none() { 3 } else { 1 };
+        // (What comes through a pipe was all written before the first answer.)
+        let tries = if file.is_none() && self.pc.terminal() {
+            3
+        } else {
+            1
+        };
+        let mut left = tries;
         loop {
             let p = match &file {
                 Some(p) => self.pc.password_of(p)?,
@@ -787,7 +808,7 @@ impl Run<'_> {
             if left == 0 {
                 return Err(format!(
                     "the password doesn't open this PC's backups on the stick{}.  A lost password can't be recovered",
-                    if file.is_none() {
+                    if tries > 1 {
                         ", and that was the third try"
                     } else {
                         ""
@@ -801,6 +822,8 @@ impl Run<'_> {
 
     /// A password that the person types after PROMPT.
     fn typed(&mut self, prompt: &str) -> R<String> {
+        // (An Enter pressed while the disks were opened is no password.)
+        self.pc.drop_typed();
         let p = self.pc.ask_secret(prompt)?.filter(|p| !p.is_empty());
         // (Ctrl-C at the question is a stop, not an empty answer.)
         self.go_on()?;
@@ -1004,12 +1027,13 @@ impl Run<'_> {
         let lines = |s: &Self, t: &[String]| -> Vec<String> {
             t.iter().flat_map(|l| s.pc.folded(l)).collect()
         };
+        let high = |s: &Self, l: &[String]| l.iter().map(|l| s.pc.height(l)).sum::<usize>();
         let long = rows
             .map(|rows| (rows, lines(self, &t)))
-            .filter(|(rows, l)| l.len() >= *rows);
+            .filter(|(rows, l)| high(self, l) >= *rows);
         if let Some((rows, all)) = long {
             t.iter().for_each(|l| self.pc.log(l));
-            let pages = screen::pages(&all, rows);
+            let pages = screen::pages(&all, rows, &|l| self.pc.height(l));
             for (i, page) in pages.iter().enumerate() {
                 page.iter().for_each(|l| self.pc.show(l));
                 if self.o.dry && i + 1 == pages.len() {
@@ -1020,9 +1044,11 @@ impl Run<'_> {
                 self.go_on()?;
             }
             if !self.o.dry {
-                let mut again = lines(self, &self.once_more(false));
-                if again.len() >= rows {
-                    again = lines(self, &self.once_more(true));
+                let mut again = lines(self, &self.once_more(Disks::InWords));
+                for short in [Disks::ByName, Disks::Counted] {
+                    if high(self, &again) >= rows {
+                        again = lines(self, &self.once_more(short));
+                    }
                 }
                 again.iter().for_each(|l| self.pc.show(l));
             }
@@ -1035,14 +1061,14 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A long confirm screen's last page.  SHORT: the disks by name alone.
-    fn once_more(&self, short: bool) -> Vec<String> {
+    /// A long confirm screen's last page.
+    fn once_more(&self, how: Disks) -> Vec<String> {
         let f = &self.f;
         let mut t = vec![
             String::new(),
             "============ Once more, before you type YES: what this does ============".into(),
         ];
-        t.extend(self.confirm_main(short));
+        t.extend(self.confirm_main(how));
         if f.gaps.iter().any(|g| g.partial) || !f.exclude.is_empty() {
             t.push(String::new());
             t.push("This backup will be PARTIAL.  What is NOT saved is named above.".into());
@@ -1057,32 +1083,37 @@ impl Run<'_> {
     }
 
     /// This PC, what is read and what is written.
-    fn confirm_main(&self, short: bool) -> Vec<String> {
+    fn confirm_main(&self, how: Disks) -> Vec<String> {
         let f = &self.f;
         let mut t = vec![format!(
             "This PC: {}, {}",
             f.host.as_deref().unwrap_or("no hostname"),
             f.os
         )];
-        let disks = if short {
-            let d = self.f.source.arr_at(&["disks"]).iter();
-            vec![d.map(disk_name).collect::<Vec<_>>().join(", ")]
-        } else {
-            f.disks.clone()
+        let (disks, left) = (f.source.arr_at(&["disks"]), f.source.arr_at(&["left_out"]));
+        let short = |l: &[Value]| {
+            let names = || l.iter().map(disk_name).collect::<Vec<_>>().join(", ");
+            let t = match how {
+                Disks::Counted if l.len() > 1 => format!("{} disks, named above", l.len()),
+                _ => names(),
+            };
+            (!l.is_empty()).then_some(t).into_iter().collect()
         };
+        let why = |d: &Value| format!("{}: {}", disk_words(d), d.get_str("why").unwrap_or(""));
+        let words = how == Disks::InWords;
         part(
             &mut t,
             "Its disks, which are only read, never written:",
-            disks,
+            if words { f.disks.clone() } else { short(disks) },
         );
         part(
             &mut t,
             "Left alone (not this PC's own disks, so not saved):",
-            f.source
-                .arr_at(&["left_out"])
-                .iter()
-                .map(|d| format!("{}: {}", disk_words(d), d.get_str("why").unwrap_or("")))
-                .collect(),
+            if words {
+                left.iter().map(why).collect()
+            } else {
+                short(left)
+            },
         );
         part(&mut t, "", f.stick.says.clone());
         t
@@ -1096,7 +1127,7 @@ impl Run<'_> {
             String::new(),
             "==================== Back up this PC to the stick ====================".into(),
         ];
-        t.extend(self.confirm_main(false));
+        t.extend(self.confirm_main(Disks::InWords));
         let mut list = |head: &str, l: Vec<String>| part(&mut t, head, l);
         let kind = if f.again {
             "This PC has backups on the stick.  This one is added to them."
@@ -1947,6 +1978,15 @@ fn words(s: &str) -> Vec<String> {
 fn strings(v: &Value, k: &str) -> Vec<String> {
     let l = v.arr_at(&[k]).iter();
     l.filter_map(|s| s.as_str().map(str::to_string)).collect()
+}
+
+/// How the confirm screen names the disks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disks {
+    /// Name, model, size and serial, and why one is left alone; a line each.
+    InWords,
+    ByName,
+    Counted,
 }
 
 /// A part of the confirm screen in T, after a blank line: HEAD, and its lines L.

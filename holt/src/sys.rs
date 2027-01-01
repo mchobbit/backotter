@@ -2623,6 +2623,7 @@ pub fn sigint_to_default() {
 extern "C" fn on_held_signal(sig: std::os::raw::c_int) {
     use std::sync::atomic::Ordering::SeqCst;
     if sig == SIGINT && STOP_TAKEN.load(SeqCst) {
+        crate::tty::put_back();
         die_of_raw(sig);
         return;
     }
@@ -2708,7 +2709,7 @@ static TERM_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 /// SIG to its default action, then to this process: it ends as SIG ends a
 /// process with no handler.  Async-signal-safe (in a handler the signal is
 /// blocked, so it ends the process as the handler returns).
-fn die_of_raw(sig: i32) {
+pub(crate) fn die_of_raw(sig: i32) {
     // SAFETY: signal(2) with SIG_DFL and kill(2) are async-signal-safe and
     // have no other precondition; getpid can't fail.
     unsafe {

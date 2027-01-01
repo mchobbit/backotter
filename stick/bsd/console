@@ -298,6 +298,8 @@ may_end() {
 # loads it anyway, and the kernel then says so in the middle of the screen.
 # Only a BIOS PC's loader asks for the passphrase of the PC's own disk.
 run_backup() {
+    trap ':' INT
+    stty -echo 2>/dev/null      # A password typed too early doesn't show.
     kldload -n zfs >/dev/null 2>&1
     clear 2>/dev/null
     echo "BackOtter: backing this PC up to this stick."
@@ -307,8 +309,8 @@ run_backup() {
         echo "up: it isn't needed.  Next time just press Enter there."
         echo
     fi
-    trap ':' INT
     if "$HOLT" store release --all >/dev/null; then
+        stty echo 2>/dev/null   # bko-stick-backup hides it itself from here on.
         "$BACKUP"
         rc=$?
     else

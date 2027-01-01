@@ -871,11 +871,24 @@ first unmounts and closes what that one left.
   type.  The log, a file and a pipe get them whole.
 - A confirm screen longer than the terminal stops at each page ("Enter: go
   on").  Then this PC, its disks, the stick and its partition 4 come once more,
-  so that they are on the screen with the question; so many disks that even
-  that is too long are named without their models.  A terminal that doesn't say
-  how high it is (a serial line) gets no pages.
-- Keys typed ahead answer no question: they are dropped before the `YES`, each
-  page and each numbered question.  Answers that come through a pipe count.
+  so that they are on the screen with the question.  Where even that is too
+  long, the PC's disks and the ones left alone are named without their models,
+  and where that is too long still, only counted ("12 disks, named above").
+  What counts is the rows on the screen: a name or a command longer than the
+  terminal is wide takes several.  A terminal that doesn't say how high it is
+  (a serial line) gets no pages.
+- Keys typed ahead answer no question: they are dropped before each password,
+  the `YES`, each page and each numbered question.  Answers that come through a
+  pipe count.
+- What is typed doesn't show from the start until the last password is known,
+  but for the answers to numbered questions; so neither does a password typed
+  too early, nor while a wrong one is being tried.  (With `--password-file`
+  nothing is hidden.)  The terminal is put back as it was before the confirm
+  screen, and however the run ends before that: an error, a stop, a second
+  Ctrl-C, `Ctrl-\`, a panic in the program.  Only `kill -9` leaves it; `stty
+  sane`, or the stick's own menu, then puts it back.
+- A password is asked for up to three times.  One from a file or through a
+  pipe gets one try.
 - The stick is named as the PC's disks are: `/dev/da0`, model, size and serial.
 
 **Which PC is it?**  The folder on the stick is the install ID if the PC has

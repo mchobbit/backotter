@@ -624,6 +624,14 @@ def bsd_case(shell):
                 self.assertEqual([x for x in log if x.startswith("shutdown")], want, (code, keys, r.stderr))
                 self.assertIn("BACK", r.stdout, (code, keys))
 
+        def test_what_is_typed_before_the_backup_starts_does_not_show(self):
+            """A password typed too early.  bko-stick-backup hides it itself, and must find the echo on: it puts
+            back what was before it shows the YES."""
+            lib = self.lib()
+            _, log = lib.run(self.fbsd(lib, backup=0) + 'run_backup', stdin="m\n")
+            at = [log.index(x) for x in ("stty -echo", "kldload -n zfs", "holt store release --all", "stty echo", "backup ", "stty sane")]
+            self.assertEqual(at, sorted(at), log)
+
         def test_the_note_on_the_loaders_question_is_for_bios_pcs(self):
             for boot, said in (("BIOS", True), ("UEFI", False), ("", False)):
                 lib = self.lib()

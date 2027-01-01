@@ -989,6 +989,11 @@ fn a_foreign_file_system_is_left_alone_unless_told() {
                 ),
             "{r:?}"
         );
+        // With the options that the person gave before.
+        let flags = "--exclude /data --wipe-old-backups";
+        let again = BootStick::find(&lab.sys()).unwrap();
+        let r = again.look_for(&lab.sys(), false, flags).unwrap_err();
+        assert!(r.why.ends_with(&format!("bko-stick-backup {flags}")), "{r:?}");
         let plan = lab.look(true).unwrap();
         assert!(plan.says().iter().any(|l| l.contains("LOST")));
         lab.nothing_written();

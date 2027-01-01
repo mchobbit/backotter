@@ -86,6 +86,7 @@ pub mod testutil;
 pub mod tinyhat;
 pub(crate) mod transactional;
 pub(crate) mod truenas;
+pub(crate) mod tty;
 pub(crate) mod tz;
 pub(crate) mod wholedisk;
 pub mod xfslog;

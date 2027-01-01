@@ -7,6 +7,7 @@ use crate::source::host::{Host, RealHost};
 use crate::source::{self, freebsd};
 use crate::stick::slice4::{self, BootStick, Free, Plan};
 use crate::sys::{self, Sys};
+use crate::tty::{self, Quiet};
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -42,6 +43,8 @@ struct Real {
     told: Option<Instant>,
     /// Names with a blank in them.
     whole: Vec<String>,
+    /// What is typed doesn't show.
+    quiet: Option<Quiet>,
 }
 
 pub(super) fn main(o: &Opts) -> u8 {
@@ -124,20 +127,10 @@ fn window() -> Option<(usize, usize)> {
     (r == 0).then(|| (w.row.into(), w.col.into()))
 }
 
-/// What the terminal at standard input has for us, whole lines and half ones,
-/// gone.
-fn drop_typed() {
-    #[cfg(target_os = "linux")]
-    const TCIFLUSH: i32 = 0;
-    #[cfg(not(target_os = "linux"))]
-    const TCIFLUSH: i32 = 1;
-    unsafe extern "C" {
-        fn tcflush(fd: i32, queue: i32) -> i32;
-    }
-    // SAFETY: it only takes two numbers.
-    unsafe {
-        tcflush(0, TCIFLUSH);
-    }
+/// The terminal's width.
+fn cols() -> usize {
+    let cols = window().map_or(0, |(_, cols)| cols);
+    if cols < 20 { screen::COLS } else { cols }
 }
 
 /// Whether standard input has something to read, or its end, within WAIT.
@@ -312,13 +305,6 @@ fn dies_with_us(c: &mut Command) {
 #[cfg(not(target_os = "freebsd"))]
 fn dies_with_us(_: &mut Command) {}
 
-fn stty(arg: &str) {
-    let _ = Command::new("/bin/stty")
-        .arg(arg)
-        .stderr(Stdio::null())
-        .status();
-}
-
 impl Real {
     /// No core dump of it, or of what it runs, can hold the password.
     fn new(work: PathBuf, log_file: PathBuf, rustic: PathBuf) -> Self {
@@ -338,6 +324,7 @@ impl Real {
             source: false,
             told: None,
             whole: Vec::new(),
+            quiet: None,
         }
     }
 
@@ -364,18 +351,23 @@ impl Real {
         std::fs::write(&p, "").map_err(|e| format!("{}: {e}", p.display()))
     }
 
-    fn prompt(prompt: &str, shown: bool) -> Option<Vec<u8>> {
+    /// PROMPT, and the line typed after it; SHOWN: as it is typed.
+    fn prompt(&mut self, prompt: &str, shown: bool) -> Option<Vec<u8>> {
         let tty = std::io::stdin().is_terminal();
+        let quiet = self.quiet.is_some();
         // (Before the prompt: a password typed at once must not show.)
-        if tty && !shown {
-            stty("-echo");
+        if !shown {
+            self.quiet(true);
+        } else if let Some(q) = &self.quiet {
+            q.echo(true);
         }
         print!("{prompt}");
         let _ = std::io::stdout().flush();
         let l = line(sys::stop_taken);
-        if tty && !shown {
-            stty("echo");
+        if let Some(q) = &self.quiet {
+            q.echo(false);
         }
+        self.quiet(quiet);
         if !tty || !shown || l.is_none() {
             println!();
         }
@@ -398,14 +390,16 @@ impl Pc for Real {
     }
 
     fn folded(&self, l: &str) -> Vec<String> {
-        let cols = window().map_or(0, |(_, cols)| cols);
-        let cols = if cols < 20 { screen::COLS } else { cols };
-        screen::fold(l, cols, &self.whole)
+        screen::fold(l, cols(), &self.whole)
     }
 
     fn whole(&mut self, names: Vec<String>) {
         self.whole
             .extend(names.into_iter().filter(|n| n.contains(' ')));
+    }
+
+    fn height(&self, l: &str) -> usize {
+        screen::height(l, cols())
     }
 
     fn rows(&self) -> Option<usize> {
@@ -414,8 +408,14 @@ impl Pc for Real {
     }
 
     fn drop_typed(&mut self) {
-        if std::io::stdin().is_terminal() {
-            drop_typed();
+        tty::drop_typed(0);
+    }
+
+    fn quiet(&mut self, on: bool) {
+        if !on {
+            self.quiet = None;
+        } else if self.quiet.is_none() {
+            self.quiet = Quiet::hold(0);
         }
     }
 
@@ -469,7 +469,7 @@ impl Pc for Real {
     }
 
     fn ask(&mut self, prompt: &str) -> Option<String> {
-        let a = Self::prompt(prompt, true);
+        let a = self.prompt(prompt, true);
         let a = a.map(|b| String::from_utf8_lossy(&b).into_owned());
         self.log(&format!(
             "{prompt}{}",
@@ -479,7 +479,7 @@ impl Pc for Real {
     }
 
     fn ask_secret(&mut self, prompt: &str) -> R<Option<String>> {
-        Self::prompt(prompt, false).map(secret).transpose()
+        self.prompt(prompt, false).map(secret).transpose()
     }
 
     fn on_console(&self) -> bool {
@@ -587,9 +587,9 @@ impl Pc for Real {
         crate::json::parse(&t).map_err(|e| format!("the layout: {e}"))
     }
 
-    fn look(&mut self, wipe: bool) -> R<Stick> {
+    fn look(&mut self, wipe: bool, flags: &str) -> R<Stick> {
         let p = BootStick::find(&self.sys)
-            .and_then(|s| s.look(&self.sys, wipe))
+            .and_then(|s| s.look_for(&self.sys, wipe, flags))
             .map_err(|r| r.why)?;
         let s = Stick {
             says: p.says(),

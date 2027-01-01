@@ -50,6 +50,10 @@ struct Lab {
     whole: Vec<String>,
     /// Typed before it was asked for.
     ahead: VecDeque<String>,
+    /// The same, typed while this is done.
+    typed_in: Vec<(&'static str, &'static str)>,
+    /// What is typed doesn't show.
+    quiet: bool,
     /// What may be refused or fail, by the call's name.
     fails: Vec<(&'static str, String)>,
     /// The stop signal comes in this call.
@@ -131,6 +135,8 @@ impl Lab {
             cols: 80,
             whole: Vec::new(),
             ahead: VecDeque::new(),
+            typed_in: Vec::new(),
+            quiet: false,
             fails: Vec::new(),
             stop_in: None,
             late: false,
@@ -178,11 +184,15 @@ impl Lab {
     fn go(&mut self, args: &[&str]) -> End {
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
         let o = parse(&args).unwrap();
-        run(self, &o)
+        let end = run(self, &o);
+        assert!(!self.quiet, "what is typed still doesn't show: {end:?}");
+        end
     }
 
     fn call(&mut self, what: &'static str) -> R<()> {
         self.did.push(what.into());
+        let now = self.typed_in.iter().filter(|(w, _)| *w == what);
+        self.ahead.extend(now.map(|(_, t)| t.to_string()));
         if self.stop_in == Some(what) {
             self.stopped = true;
         }
@@ -294,7 +304,8 @@ impl Pc for Lab {
         self.log(l);
     }
     fn show(&mut self, l: &str) {
-        assert!(l.chars().count() <= self.cols, "{l}");
+        let one = |l: &str| l.trim().split(' ').count() == 1;
+        assert!(l.chars().count() <= self.cols || one(l), "{l}");
         self.did.push(format!("show {l}"));
     }
     fn folded(&self, l: &str) -> Vec<String> {
@@ -302,6 +313,16 @@ impl Pc for Lab {
     }
     fn whole(&mut self, names: Vec<String>) {
         self.whole.extend(names);
+    }
+    fn height(&self, l: &str) -> usize {
+        screen::height(l, self.cols)
+    }
+    fn quiet(&mut self, on: bool) {
+        if self.terminal && self.quiet != on {
+            self.did
+                .push(format!("echo {}", if on { "off" } else { "on" }));
+            self.quiet = on;
+        }
     }
     fn rows(&self) -> Option<usize> {
         self.rows.filter(|_| self.terminal)
@@ -341,9 +362,13 @@ impl Pc for Lab {
     }
     fn ask_secret(&mut self, prompt: &str) -> R<Option<String>> {
         self.did.push(format!("secret {prompt}"));
+        assert!(self.quiet || !self.terminal, "a password in clear");
         self.call("typing")?;
         if self.stopped {
             return Ok(None);
+        }
+        if let Some(a) = self.ahead.pop_front() {
+            return Ok(Some(a));
         }
         Ok(self.secrets.pop_front().flatten())
     }
@@ -389,7 +414,8 @@ impl Pc for Lab {
         assert_eq!(exclude, ["da0", "da1"]);
         Ok(self.layout.clone())
     }
-    fn look(&mut self, wipe: bool) -> R<Stick> {
+    fn look(&mut self, wipe: bool, flags: &str) -> R<Stick> {
+        self.did.push(format!("flags {flags}"));
         self.call("look")?;
         if wipe {
             self.did.push("wipe".into());
@@ -471,6 +497,8 @@ impl Pc for Lab {
         let verb = VERBS.into_iter().find(|v| args.iter().any(|a| a == v));
         let verb = verb.unwrap();
         self.did.push(format!("rustic {verb} {}", args.join(" ")));
+        let now = self.typed_in.iter().filter(|(w, _)| *w == verb);
+        self.ahead.extend(now.map(|(_, t)| t.to_string()));
         // As the real one, which writes them as it goes on.
         if verb == "backup" {
             for (name, content, len) in &self.packs {
@@ -2368,7 +2396,127 @@ fn w1_what_was_typed_ahead_answers_no_question() {
     // A pipe isn't a terminal: its answers are all there from the start.
     let mut l = Lab::new("w1-pipe");
     l.terminal = false;
-    l.ahead = ["YES".to_string()].into();
+    l.ahead = [PW, PW, "YES"].map(String::from).into();
     l.answers.clear();
+    l.secrets.clear();
     assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+}
+
+#[test]
+fn w18_what_was_typed_ahead_is_no_password() {
+    // While the disks are opened: Enter, and "u" twice.
+    for early in [vec![""], vec!["u", "u"]] {
+        let mut l = Lab::new("w18-ahead");
+        l.typed_in = early.iter().map(|t| ("open_source", *t)).collect();
+        assert_eq!(l.go(&[]), End::Pass, "{early:?}: {:#?}", l.did);
+        assert_eq!(l.password.as_deref(), Some(PW), "{early:?}");
+        // Nor does it show, from the start to the last password.
+        let at = |w: &str| l.at(w).unwrap();
+        assert!(at("echo off") < at("open_source"));
+        assert!(at("secret The same") < at("echo on") && at("echo on") < at("ask Type YES"));
+    }
+    // While a wrong one is tried.
+    let mut l = Lab::second("w18-ahead-again");
+    l.secrets = ["wrong", PW].map(|t| Some(t.into())).into();
+    l.typed_in = vec![("snapshots", "")];
+    assert_eq!(l.go(&[]), End::Pass, "{:#?}", l.did);
+    let did = |w: &str| l.did.iter().filter(|d| d.starts_with(w)).count();
+    assert_eq!((did("secret"), did("echo off"), did("echo on")), (2, 1, 1));
+    // With the password in a file there is nothing to hide.
+    let mut l = Lab::new("w18-file");
+    assert_eq!(l.go(&["--password-file", "/x"]), End::Pass);
+    assert!(l.at("echo").is_none());
+}
+
+/// A pipe's next line isn't another try, but the answer to the next question.
+#[test]
+fn w18_a_pipe_has_one_try() {
+    let mut l = Lab::second("w18-pipe");
+    l.terminal = false;
+    l.secrets.clear();
+    l.ahead = ["wrong", PW, "YES"].map(String::from).into();
+    l.refused(&[], "the password doesn't open");
+    assert_eq!(l.did.iter().filter(|d| d.starts_with("secret")).count(), 1);
+    assert!(!l.said("third try") && !l.said("Try again"));
+    assert_eq!(l.ahead.len(), 2);
+}
+
+#[test]
+fn n11_the_hint_to_wipe_has_the_options_given() {
+    for (given, want) in [
+        (vec![], "flags --wipe-old-backups"),
+        (
+            vec!["--try-anyway", "--exclude", "/data"],
+            "flags --try-anyway --exclude /data --wipe-old-backups",
+        ),
+        (vec!["--wipe-old-backups"], "flags --wipe-old-backups"),
+    ] {
+        let mut l = Lab::new("n11-hint");
+        l.go(&given);
+        assert_eq!(l.did[l.at("flags").unwrap()], want);
+    }
+}
+
+/// The rows that LINES take, with the question's.
+fn rows(l: &Lab, lines: &[String]) -> usize {
+    let shown = lines.iter().filter_map(|d| d.strip_prefix("show "));
+    1 + shown.map(|d| screen::height(d, l.cols)).sum::<usize>()
+}
+
+#[test]
+fn w1_once_more_fits_with_many_disks_and_long_names() {
+    let once = |l: &mut Lab| -> Vec<String> {
+        l.answers = (0..40).map(|_| Some(String::new())).collect();
+        l.go(&[]);
+        let yes = l.at("ask Type YES").unwrap();
+        let from = l.at("show ============ Once more").unwrap();
+        l.did[from - 1..yes].to_vec()
+    };
+    let more = |l: &mut Lab, list: &str, n: usize| {
+        for i in 2..n {
+            let d = format!(
+                r#"{{"name": "da{i}", "dev": "/dev/da{i}", "model": "Backup Plus", "serial": "S{i}", "size_bytes": 500000000000, "why": "a USB disk"}}"#
+            );
+            l.source = with(l.source.clone(), list, &d);
+        }
+    };
+    // Disks left alone: by name.
+    let mut l = Lab::new("w1-left");
+    l.rows = Some(20);
+    more(&mut l, "left_out", 12);
+    let t = once(&mut l);
+    assert!(rows(&l, &t) <= 20, "{t:#?}");
+    assert!(
+        t.iter().any(|d| d.contains("/dev/da1, /dev/da2, ")),
+        "{t:#?}"
+    );
+    // So many that their names fill the screen: counted.
+    let mut l = Lab::new("w1-counted");
+    l.rows = Some(20);
+    more(&mut l, "left_out", 120);
+    let t = once(&mut l);
+    assert!(rows(&l, &t) <= 20, "{t:#?}");
+    assert!(
+        t.contains(&"show   119 disks, named above".into()),
+        "{t:#?}"
+    );
+    assert!(t.contains(&"show   /dev/ada0".into()), "{t:#?}");
+
+    // A name without a blank that is longer than the terminal: its rows count,
+    // also where the lines alone would fit.
+    let long = format!("The stick: {}.", "x".repeat(900));
+    let mut l = Lab::new("w1-long");
+    l.stick.says = vec![long];
+    let lines = {
+        l.rows = None;
+        l.answers = [None].into();
+        l.go(&[]);
+        l.did.iter().filter(|d| d.starts_with("say")).count()
+    };
+    l = Lab::new("w1-long2");
+    l.stick.says = vec![format!("The stick: {}.", "x".repeat(900))];
+    l.rows = Some(lines + 2);
+    l.answers = (0..9).map(|_| Some(String::new())).collect();
+    l.go(&[]);
+    assert!(l.at("ask -- Enter: go on --").is_some(), "{:#?}", l.did);
 }

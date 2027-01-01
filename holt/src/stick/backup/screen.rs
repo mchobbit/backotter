@@ -76,15 +76,39 @@ fn kept(t: &str, list: bool, whole: &[String]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// The rows that the line L takes: a word or a command longer than WIDTH goes
+/// on in the next one.
+pub(super) fn height(l: &str, width: usize) -> usize {
+    l.chars().count().div_ceil(width.max(1)).max(1)
+}
+
 /// LINES in pages for a terminal of ROWS, one row of which is for the
 /// question: each ends at its last blank line, unless that makes it a short
-/// one.
-pub(super) fn pages(lines: &[String], rows: usize) -> Vec<&[String]> {
+/// one.  HEIGHT: the rows of a line.
+pub(super) fn pages<'a>(
+    lines: &'a [String],
+    rows: usize,
+    height: &dyn Fn(&str) -> usize,
+) -> Vec<&'a [String]> {
     let (mut out, mut rest) = (Vec::new(), lines);
     let most = rows.saturating_sub(2).max(1);
-    while rest.len() > most {
-        let blank = (rows / 2 + 1..=most).rev().find(|i| rest[*i].is_empty());
-        let (page, more) = rest.split_at(blank.unwrap_or(most));
+    loop {
+        // How many lines fit, at least one; and how high those before each are.
+        let (mut high, mut n) = (Vec::new(), 0);
+        for l in rest {
+            high.push(n);
+            n += height(l);
+            if n > most {
+                break;
+            }
+        }
+        if n <= most {
+            break;
+        }
+        let fit = (high.len() - 1).max(1);
+        let long = |i: &usize| high.get(*i).is_some_and(|h| *h > rows / 2);
+        let blank = (1..=fit).rev().filter(long).find(|i| rest[*i].is_empty());
+        let (page, more) = rest.split_at(blank.unwrap_or(fit));
         out.push(page);
         rest = more;
     }
@@ -177,15 +201,39 @@ mod tests {
                 }
             })
             .collect();
-        let of = |rows| -> Vec<usize> { pages(&l, rows).iter().map(|p| p.len()).collect() };
+        let of = |rows| -> Vec<usize> { pages(&l, rows, &|_| 1).iter().map(|p| p.len()).collect() };
         // 17 is blank, and in the second half of 20 lines.
         assert_eq!(of(20), [17, 13]);
         // 8 is too near the top of a page of 23.
-        assert_eq!(pages(&l[..30], 25)[0].len(), 17);
+        assert_eq!(pages(&l[..30], 25, &|_| 1)[0].len(), 17);
         assert_eq!(of(40), [30]);
         let solid = vec!["x".to_string(); 50];
-        let n: Vec<usize> = pages(&solid, 22).iter().map(|p| p.len()).collect();
+        let n: Vec<usize> = pages(&solid, 22, &|_| 1).iter().map(|p| p.len()).collect();
         assert_eq!(n, [20, 20, 10]);
-        assert_eq!(pages(&l, 24).concat(), l);
+        assert_eq!(pages(&l, 24, &|_| 1).concat(), l);
+    }
+
+    #[test]
+    fn a_line_longer_than_the_terminal_takes_more_rows() {
+        let of = |n: usize| height(&"x".repeat(n), 80);
+        assert_eq!(
+            [of(0), of(1), of(80), of(81), of(160), of(161)],
+            [1, 1, 1, 2, 2, 3]
+        );
+        let mut l = vec!["x".to_string(); 12];
+        l[3] = "x".repeat(300);
+        let n: Vec<usize> = pages(&l, 10, &|l| height(l, 80))
+            .iter()
+            .map(|p| p.len())
+            .collect();
+        // 3 rows and 4 of the long one: another has room, and then 7.
+        assert_eq!(n, [5, 7]);
+        // One that is higher than the terminal has a page of its own.
+        let l = vec!["x".repeat(2000), "y".into()];
+        let n: Vec<usize> = pages(&l, 10, &|l| height(l, 80))
+            .iter()
+            .map(|p| p.len())
+            .collect();
+        assert_eq!(n, [1, 1]);
     }
 }

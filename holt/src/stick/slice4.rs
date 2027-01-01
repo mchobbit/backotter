@@ -599,6 +599,16 @@ impl BootStick {
     ///
     /// The refusal, when slice 4 isn't provably ours to write.
     pub fn look(self, sys: &Sys, wipe: bool) -> Result<Plan, Refusal> {
+        self.look_for(sys, wipe, WIPE_FLAG)
+    }
+
+    /// The same, for a command that was given other options too: FLAGS, those
+    /// and `WIPE_FLAG`, which the refusals say to type.
+    ///
+    /// # Errors
+    ///
+    /// As `look`.
+    pub fn look_for(self, sys: &Sys, wipe: bool, flags: &str) -> Result<Plan, Refusal> {
         let (total, s4) = (self.disk.size / SECTOR, self.slice(4));
         let src = open(sys, &self.disk)?;
         let entry = entry4(&self.sector0);
@@ -656,7 +666,7 @@ impl BootStick {
                 "foreign",
                 format!(
                     "the stick holds something else where partition 4 goes: {w}.  This won't write over it, and nothing was written.  To lose it for good, {}",
-                    type_this(WIPE_FLAG)
+                    type_this(flags)
                 ),
             );
         }
@@ -665,7 +675,7 @@ impl BootStick {
                 "damaged",
                 format!(
                     "the stick has BackOtter backups where partition 4 goes, and this can't use them: {w}.  It leaves them alone, and nothing was written.  To lose them for good, {}",
-                    type_this(WIPE_FLAG)
+                    type_this(flags)
                 ),
             );
         }

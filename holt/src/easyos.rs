@@ -44,6 +44,8 @@ use crate::mounts::Mount;
 use crate::osrel::OsRelease;
 use crate::report::{BackupSource, MountHint};
 use crate::sys::{RUN_DIR, RoMountWords, Sys};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 /// The `ID` of the os-release made from `DISTRO_SPECS` (`os_release`).
 pub const OS_ID: &str = "easyos";
@@ -680,11 +682,11 @@ fn with_read<R: Default>(
     result.flatten().or_else(|| call(None)).unwrap_or_default()
 }
 
-/// The inode flags of the directory at ABS: Ok(None) where its file system
-/// keeps none (or it isn't there).
-fn dir_flags(sys: &Sys, abs: &str) -> Result<Option<u32>, String> {
+/// The inode flags of the directory at DIR (a real path): Ok(None) where its
+/// file system keeps none (or it isn't there).
+fn dir_flags(dir: &Path) -> Result<Option<u32>, String> {
     use crate::load::unflag::{Flags, Kernel};
-    match std::fs::File::open(sys.p(abs)) {
+    match std::fs::File::open(dir) {
         Ok(dir) => Kernel.get(&dir).map_err(|e| e.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
@@ -692,42 +694,42 @@ fn dir_flags(sys: &Sys, abs: &str) -> Result<Option<u32>, String> {
 }
 
 /// The directories of the partition mounted at BASE, every one the backup
-/// covers, whose flags (`FLAGS_OF`, by path) say they have an fscrypt policy
-/// (`ENCRYPT_FL`), and those whose flags or entries couldn't be read
+/// covers, whose flags (`FLAGS_OF`, by real path) say they have an fscrypt
+/// policy (`ENCRYPT_FL`), and those whose flags or entries couldn't be read
 /// ("unknown" is not "no"); as paths relative to BASE.  `EasyOS` sets its
 /// policies on `FSCRYPT_DIRS`, but easy.sfs ships fscryptctl and the ext4
 /// has `encrypt`, so one may be on any directory.  The walk keeps to
 /// BASE's file system (another mounted there isn't this backup's source)
-/// and follows no symlink.
+/// and follows no symlink.  A name need not be UTF-8: it is made text only
+/// to be shown.
 pub fn fscrypt_dirs(
     sys: &Sys,
     base: &str,
-    flags_of: &dyn Fn(&str) -> Result<Option<u32>, String>,
+    flags_of: &dyn Fn(&Path) -> Result<Option<u32>, String>,
 ) -> (Vec<String>, Vec<String>) {
     // autorewritten
     use std::os::unix::fs::MetadataExt;
     let (mut enc, mut unread) = (Vec::new(), Vec::new());
-    let Ok(top) = std::fs::symlink_metadata(sys.p(base)) else {
+    let base = sys.p(base);
+    let Ok(top) = std::fs::symlink_metadata(&base) else {
         return (enc, unread);
     };
     // Depth first, in name order: the next one is the last.
-    let mut todo = vec![String::new()];
+    let mut todo = vec![PathBuf::new()];
     while let Some(rel) = todo.pop() {
-        let (abs, shown) = match rel.as_str() {
-            "" => (base.to_string(), "/"),
-            r => (join(base, r), r),
+        let dir = base.join(&rel);
+        let shown = match rel.to_string_lossy() {
+            r if r.is_empty() => "/".into(),
+            r => r,
         };
-        match flags_of(&abs) {
+        match flags_of(&dir) {
             // Everything below inherits the policy: named once.
-            Ok(Some(flags)) if flags & ENCRYPT_FL != 0 => enc.push(shown.to_string()),
+            Ok(Some(flags)) if flags & ENCRYPT_FL != 0 => enc.push(shown.into_owned()),
             Ok(_) => {
-                let (mut names, failed) = subdirs(&sys.p(&abs), top.dev());
+                let (mut names, failed) = subdirs(&dir, top.dev());
                 unread.extend(failed.map(|e| format!("{shown} ({e})")));
                 names.sort_unstable();
-                todo.extend(names.into_iter().rev().map(|n| match rel.as_str() {
-                    "" => n,
-                    r => format!("{r}/{n}"),
-                }));
+                todo.extend(names.into_iter().rev().map(|n| rel.join(n)));
             }
             Err(e) => unread.push(format!("{shown} ({e})")),
         }
@@ -737,7 +739,7 @@ pub fn fscrypt_dirs(
 
 /// The names of the directories in DIR on the file system DEV (no symlink
 /// followed), and the error that ended the reading, if one did.
-fn subdirs(dir: &std::path::Path, dev: u64) -> (Vec<String>, Option<std::io::Error>) {
+fn subdirs(dir: &Path, dev: u64) -> (Vec<OsString>, Option<std::io::Error>) {
     // autorewritten
     use std::os::unix::fs::MetadataExt;
     let mut names = Vec::new();
@@ -752,7 +754,7 @@ fn subdirs(dir: &std::path::Path, dev: u64) -> (Vec<String>, Option<std::io::Err
         };
         // One that can't be looked at any more is gone.
         if std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && m.dev() == dev) {
-            names.push(entry.file_name().to_string_lossy().into_owned());
+            names.push(entry.file_name());
         }
     }
     (names, None)
@@ -1038,8 +1040,7 @@ impl WkgDir<'_> {
     /// partition: the backup is all of it.
     fn check_fscrypt(&self, said: &mut Said) -> Vec<String> {
         // autorewritten
-        let sys = self.sys;
-        let (enc, unread) = fscrypt_dirs(sys, self.base, &|dir| dir_flags(sys, dir));
+        let (enc, unread) = fscrypt_dirs(self.sys, self.base, &dir_flags);
         if !enc.is_empty() {
             said.refuse(
                 code::FSCRYPT,
@@ -2176,35 +2177,44 @@ pub(crate) mod tests {
     fn fscrypt_folders() {
         // autorewritten
         use crate::load::unflag::{Flags, Kernel};
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
         let t = Tree::new("easyos-fscrypt");
         for d in "b/enc/enc b/x/enc a/bad/enc a-b/enc gone z".split(' ') {
             t.dir(&format!("/w/{d}"));
         }
         t.symlink("/w/link", "b").file("/w/enc", "a file");
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let flags = |p: &str| match p.rsplit('/').next() {
+        let flags = |p: &Path| match p.file_name().and_then(OsStr::to_str) {
             Some("enc") => Ok(Some(0x80800)),
             Some("bad") => Err("EACCES".to_string()),
             Some("z") => Ok(None),
-            Some("gone") => Ok(std::fs::remove_dir(t.p(p)).ok().map(|()| 0)),
+            Some("gone") => Ok(std::fs::remove_dir(p).ok().map(|()| 0)),
             _ => Ok(Some(!0x800)),
         };
         let (enc, unread) = fscrypt_dirs(&sys, "/w/", &flags);
         assert_eq!(enc, ["a-b/enc", "b/enc", "b/x/enc"]);
         assert!(unread.join(", ").starts_with("a/bad (EACCES), gone (No"));
-        let root = fscrypt_dirs(&sys, "/w", &|p| Ok((p == "/w").then_some(ENCRYPT_FL)));
+        let root = fscrypt_dirs(&sys, "/w", &|p| Ok((p == t.p("/w")).then_some(ENCRYPT_FL)));
         assert_eq!(root, (vec!["/".to_string()], vec![]));
         assert_eq!(fscrypt_dirs(&sys, "/none", &flags), (vec![], vec![]));
+        // Names that aren't UTF-8 are walked too, told apart, and shown as
+        // near as text can.
+        for d in [&b"l/caf\xe9/enc"[..], b"l/caf\xe8/sub", b"l/caf\xe9/bad"] {
+            std::fs::create_dir_all(t.p("/w").join(OsStr::from_bytes(d))).unwrap();
+        }
+        let (enc, unread) = fscrypt_dirs(&sys, "/w/l", &flags);
+        assert_eq!(enc, ["caf\u{fffd}/enc"]);
+        assert_eq!(unread, ["caf\u{fffd}/bad (EACCES)"]);
         // Another file system on a directory (/dev/pts) isn't the partition's.
         let host = Sys::new("/", Box::new(FakeRunner::default()), false);
-        let below = |p: &str| Ok((p != "/dev").then_some(ENCRYPT_FL));
+        let below = |p: &Path| Ok((p != Path::new("/dev")).then_some(ENCRYPT_FL));
         let (all, _) = fscrypt_dirs(&host, "/dev", &below);
         assert!(!host.exists("/dev/pts/ptmx") || !all.contains(&"pts".to_string()));
         // The real flags; none where nothing is; an error said.
         let kernels = Kernel.get(&std::fs::File::open(t.p("/w")).unwrap());
-        assert_eq!(dir_flags(&sys, "/w").ok(), kernels.ok());
-        assert_eq!(dir_flags(&sys, "/none"), Ok(None));
-        assert!(dir_flags(&sys, "/w/enc/x").is_err());
+        assert_eq!(dir_flags(&t.p("/w")).ok(), kernels.ok());
+        assert_eq!(dir_flags(&t.p("/none")), Ok(None));
+        assert!(dir_flags(&t.p("/w/enc/x")).is_err());
         let many: Vec<String> = (0..14).map(|i| format!("d{i}")).collect();
         assert!(some_of(&many[..12]).ends_with("d10, d11"));
         assert!(some_of(&many).ends_with("d10, d11 and 2 more"));

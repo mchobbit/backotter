@@ -280,7 +280,8 @@ Deviations from the plan, each with its reason:
    easy.sfs ships fscryptctl and the ext4 has `encrypt`, so a policy can
    be anywhere (review, 2026-12-12).  Flags or entries that can't be read
    are refused as well (unknown is not "no").  The walk stays on the
-   partition's file system and follows no symlink.
+   partition's file system and follows no symlink.  A name that isn't
+   UTF-8 is no reason to refuse; a message shows it with U+FFFD.
    The cmdline is split as the kernel splits it (double quotes removed per
    value); an empty `wkg_uuid=` counts as none.  An unsafe `wkg_dir`
    (cmdline or limine.conf) is refused before anything under it is read.

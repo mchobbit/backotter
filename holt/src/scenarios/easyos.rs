@@ -715,6 +715,21 @@ fn easyos_live_fscrypt_anywhere() {
     );
 }
 
+/// Folders whose names aren't UTF-8 (Latin-1, from an old archive) are
+/// looked at like any other: nothing is refused for the name.
+#[test]
+#[cfg(target_os = "linux")]
+fn easyos_live_names_not_utf8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let t = live_tree(false, Some("0"));
+    let files = t.p("/mnt/vda2/easyos/files");
+    std::fs::create_dir_all(files.join(OsStr::from_bytes(b"caf\xe9/\xe9t\xe9"))).unwrap();
+    let (v, r) = live_run(&t);
+    assert_eq!(r, None);
+    assert!(codes(&v, "refusal_codes").is_empty());
+    assert!(arr(eo(&v), &["wkg", "fscrypt"]).is_empty());
+}
+
 /// wkg_dir= with a path load wouldn't make: refused before anything under
 /// it is read, live (the cmdline) and offline (limine.conf).
 #[test]

@@ -365,12 +365,13 @@ impl Real {
     }
 
     fn prompt(prompt: &str, shown: bool) -> Option<Vec<u8>> {
-        print!("{prompt}");
-        let _ = std::io::stdout().flush();
         let tty = std::io::stdin().is_terminal();
+        // (Before the prompt: a password typed at once must not show.)
         if tty && !shown {
             stty("-echo");
         }
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
         let l = line(sys::stop_taken);
         if tty && !shown {
             stty("echo");

@@ -39,7 +39,7 @@ X13, A100, G3 = "214532A60C34", "S7XMNF0Y787118", "TTSMA259LX00914"
 
 JOURNAL = re.compile(
     r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (x13|a100|g3|-) (\S+) (\S+) "
-    r"(START|OK|FAIL|PARKED|WAIT-USER|NEED-PASSPHRASE|CONTINUE|ALL-DONE) (.+)$")
+    r"(START|OK|FAIL|PARKED|WAIT-USER|NEED-PASSPHRASE|TYPED|CONTINUE|ALL-DONE) (.+)$")
 STEP = re.compile(r"^(-|[ABIR]\.[a-z0-9-]+|lane\.[a-z-]+|label|stage|inputs|row)$")
 
 # backshot1, faked: logs each call (JSON lines) and answers by rules.json:
@@ -256,6 +256,15 @@ class Base(unittest.TestCase):
                 (d / "layout.json").write_text("{}")
         return p
 
+    def no_typist(self):
+        """The lanes' confs as they are, but for the Pi that types."""
+        d = self.tmp / "confs"
+        d.mkdir(exist_ok=True)
+        for l in ("x13", "a100", "g3"):
+            text = (BS1 / f"{l}.conf").read_text()
+            (d / f"{l}.conf").write_text("".join(x for x in text.splitlines(True) if not x.startswith("TYPIST")))
+        self.env["BS1ALL_CONF_DIR"] = str(d)
+
     def rules(self, rules):
         (self.fake / "rules.json").write_text(json.dumps(rules))
         (self.fake / "used.json").unlink(missing_ok=True)
@@ -332,7 +341,7 @@ class TestDryRun(Base):
         self.assertIn("B.cycle: backshot1 --on x13 cycle <RUN of phase1> 1 --erase-serial 214532A60C34 --hold --load-wipes", out)
         self.assertIn("label: backshot1 --on x13 drive-label mybig512", out)
         self.assertIn("backshot1 --on <RUN>/confs/x13-mybig512.conf put-run --if-missing m-1", out)
-        self.assertIn("BS1_WAIT_HOST=2700 backshot1 --on a100 wait-host", out)
+        self.assertIn("BS1_WAIT_HOST=2700 BS1_TYPE_KEY=drive backshot1 --on a100 wait-host", out)
         self.assertIn("I.bootstrap: backshot1 --on a100 bootstrap bs-k kubuntu-bootstrap.sh --erase-serial S7XMNF0Y787118", out)
         self.assertIn("bs-w (a100): waiting: its OS branch", out)
         self.assertRegex(out, r"lane a100 .*: 2 rows, est. 30 min")
@@ -656,6 +665,8 @@ class TestRun(Base):
         self.assert_no_driver_errors()
 
     def test_attended_row_needs_a_passphrase(self):
+        """Where no Pi types (test_bs1_typist.py has those that do)."""
+        self.no_typist()
         rows = self.rows([lib("lib-m", "a100", "m-1", A100, unlock="attended", mode="steps", prompts=2)], lanes=("a100",))
         self.rules([{"step": "wait-host", "sleep": 1.2}])
         self.start(rows)
@@ -666,7 +677,7 @@ class TestRun(Base):
         self.assertTrue(all(c["wait"] is None for c in self.calls("a100") if c["step"] != "wait-host"))
         need = [l for l in self.jlines() if l[3] == "NEED-PASSPHRASE"]
         self.assertEqual([l[2] for l in need], ["A.wait-host", "B.wait-host"])
-        self.assertIn("mybig512's passphrase", need[0][4])
+        self.assertIn("type a100's own keys/disk-passphrase at a100", need[0][4])      # an old mybig512 run's too
         self.assertIn("2 prompts", need[0][4])
         self.assertNotIn("cycle", [c["step"] for c in self.calls("a100")])
         self.assert_no_driver_errors()
@@ -773,6 +784,7 @@ class TestRun(Base):
         self.assertEqual(hold[-1], ["off"])
 
     def test_bootstrap_row(self):
+        self.no_typist()
         rows = self.rows([boot("bs-k", "g3")], lanes=("g3",))
         self.rules([{"step": "where", "out": "WHERE=rescue\nRESCUE=192.0.2.8", "times": 1},
                     {"step": "wait-host", "times": 1, "sleep": 1.0}])

@@ -751,7 +751,7 @@ class Lane:
         """Run `backshot1 --on CONF STEP ARGS` (or a driver check: internal).
 
         typed: the NEED-PASSPHRASE line of a typed boot, due when the step still runs after grace
-        seconds (BS1ALL_TYPED_GRACE's by default)."""
+        seconds (BS1ALL_TYPED_GRACE's by default), or with env's BS1_TYPE_KEY once the Pi gave up."""
         seq = self.seq
         self.seq += 1
         js = self.jstep(step, label)
@@ -813,12 +813,36 @@ class Lane:
             except OSError as e:
                 f.write(f"bs1-all: can't run {cmd[0]}: {e}\n".encode())
                 return 127
-            if typed:
+            if typed and "BS1_TYPE_KEY" in env_extra:
+                self.watch_typist(p, log, typed, js)
+            elif typed:
                 try:
                     p.wait(timeout=env_num("BS1ALL_TYPED_GRACE", 90) if grace is None else grace)
                 except subprocess.TimeoutExpired:
                     self.journal(js, "NEED-PASSPHRASE", typed)
             return p.wait()
+
+    def watch_typist(self, p, log, typed, js):
+        """A typed boot's step until it ends: what backshot1 says of the Pi that types
+        (TYPIST=...) to the journal as it comes, a person asked for only when the Pi won't."""
+        pos, ended = 0, False
+        while not ended:
+            try:
+                p.wait(timeout=0.5)
+                ended = True
+            except subprocess.TimeoutExpired:
+                pass
+            with open(log, "rb") as f:
+                f.seek(pos)
+                new = f.read()
+            new = new[:new.rfind(b"\n") + 1]
+            pos += len(new)
+            for line in new.decode(errors="replace").splitlines():
+                word, _, why = line.partition(" ")
+                if word == "TYPIST=typed":
+                    self.journal(js, "TYPED", f"by {self.typist()}, try {why}")
+                elif word == "TYPIST=gave-up" and not ended:
+                    self.journal(js, "NEED-PASSPHRASE", f"{typed} ({self.typist()} won't type: {why})")
 
     def dry_do(self, step, args, js, conf, typed, internal, env=None, grace=None):
         if internal is not None:
@@ -827,7 +851,9 @@ class Lane:
             line = dry_join(["backshot1", "--on", conf, step, *args])
             if typed:
                 line = "".join(f"{k}={v} " for k, v in (env or {}).items()) + \
-                    f"{line}   # typed boot: NEED-PASSPHRASE after {90 if grace is None else grace:g} s"
+                    f"{line}   # typed boot: " + (
+                        f"{self.typist()} types it, NEED-PASSPHRASE if it can't" if "BS1_TYPE_KEY" in (env or {})
+                        else f"NEED-PASSPHRASE after {90 if grace is None else grace:g} s")
             self.say(f"    {js}: {line}")
         kv = {"where": {"WHERE": "host"}, "drive-info": {"KEY": "present", "FREE_MIB": "999999"},
               "entries": {"ENTRIES": "0"}, "phase1": {"RUN": "<RUN of phase1>"},
@@ -1284,20 +1310,34 @@ class Lane:
             self.journal(f"{h}.done", "OK", f"run {run or '-'}")
 
     # -- the halves
+    def typist(self):
+        """The name of the Pi that types at this testbed (its conf's TYPIST), or None."""
+        try:
+            m = re.search(r"^TYPIST=[^@\s]+@([^.\s]+)", (conf_dir() / f"{self.own_conf}.conf").read_text(), re.M)
+        except OSError:
+            return None
+        return m.group(1) if m else None
+
+    def typed_env(self):
+        """A typed boot's environment: the long wait, and with a typist the word that has it
+        type the passphrase typed_note names."""
+        env = {"BS1_WAIT_HOST": WAIT_TYPED}
+        if self.typist():
+            env["BS1_TYPE_KEY"] = "drive"
+        return env
+
     def typed_note(self, row):
-        if row["kind"] == "library" and row.get("import") == "copy":
-            what = "mybig512's passphrase (~/.ssh/backshot1/mybig512-disk-passphrase)"
-        else:
-            what = f"{self.name}'s own keys/disk-passphrase"
+        # Of an old mybig512 run too: a restore gives each volume the drive's key, and only
+        # a mybig512-label row (row_body), which nobody types at, has mybig512's there.
         n = row.get("prompts") or 1
-        return f"type {what} at {self.name}: {n} prompt{'s' if n != 1 else ''}"
+        return f"type {self.name}'s own keys/disk-passphrase at {self.name}: {n} prompt{'s' if n != 1 else ''}"
 
     def typed(self, row, half):
         return row["unlock"] == "attended" and not (half == "B" and row.get("adopt_before_b"))
 
     def wait_host(self, row, typed):
         if typed:
-            return self.must("wait-host", env={"BS1_WAIT_HOST": WAIT_TYPED}, typed=self.typed_note(row))
+            return self.must("wait-host", env=self.typed_env(), typed=self.typed_note(row))
         return self.must("wait-host")
 
     def kexec_row(self, rid):
@@ -1311,7 +1351,8 @@ class Lane:
         args = [row["id"], "--result", b["kexec_result"], "--limit", str(limit)]
         if not typed:
             return self.must("wait-install", args)
-        # Nothing here sees when the installer ends and the prompt comes: say so.
+        # Nothing here sees when the installer ends and the prompt comes: say so.  A person types, also
+        # where a Pi could (typed_env): its keys might go into the installer.
         note = (f"not yet, maybe: {self.name}'s installer runs first (about 6 to 20 min, its screen may stand still; "
                 f"leave it alone) and restarts the machine by itself. When the screen then asks for the disk "
                 f"passphrase: {self.typed_note(row)}")
@@ -1319,7 +1360,7 @@ class Lane:
 
     def restart(self, row, typed):
         if typed:
-            return self.must("restart", env={"BS1_WAIT_HOST": WAIT_TYPED}, typed=self.typed_note(row))
+            return self.must("restart", env=self.typed_env(), typed=self.typed_note(row))
         return self.must("restart")
 
     def unlock_is(self, want):
@@ -2190,6 +2231,7 @@ def cmd_dry_run(a):
 # ---------------------------------------------------------------- CLI
 
 def main(argv):
+    os.environ.pop("BS1_TYPE_KEY", None)        # only for a typed boot (typed_env), never the shell's
     if argv[:1] == ["_supervise"]:
         supervise(argv[1], "--resume" in argv[2:])
         return 0

@@ -169,6 +169,18 @@
 # to-stick and wait-host wait 1800 s, unless BS1_WAIT_STICK or BS1_WAIT_HOST
 # says otherwise.  cycle and cycle-offline are never attended.
 #
+# Typed by a Raspberry Pi (README.md, "The Pi that types"): on a testbed whose
+# conf has TYPIST, BS1_TYPE_KEY=drive with wait-host or restart has the Pi type
+# the passphrase that a restored or newly installed volume has, the drive's
+# keys/disk-passphrase: from the file in ~/.ssh/backshot1 named
+# *disk-passphrase with the same bytes, found just before the restart; with
+# no such file it types nothing.  BS1_TYPE_KEY=NAME: the file NAME there,
+# whatever the drive has.  It types 60 s into wait-host's wait, then
+# every 120 s, 5 times at most, and never while the system answers
+# (TYPIST_DELAY, TYPIST_EVERY, TYPIST_TRIES).  Only if the last restart here
+# saw the Pi on that PC.  It prints TYPIST=typed N, TYPIST=failed N WHY or
+# TYPIST=gave-up WHY (a person types then).  No other step types.
+#
 # --on names the testbed: a100, x13 or g3, for a100.conf and so on beside
 # this, or a conf's path; BS1_CONF in the environment is the same.  With
 # neither, nothing runs.  A testbed that isn't ready refuses every step that
@@ -218,7 +230,7 @@ if [[ ! -e $conf && $(dirname "$conf") -ef $here ]]; then
 fi
 [[ -r $conf ]] || die "no conf $conf (BS1_CONF)"
 # The conf's alone, never the environment's.
-unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT
+unset SOURCE_HOST FORMER_NAMES INTERNAL_SERIAL ONBOARD_MACS BACKUP_LABEL BACKUP_FSTYPE BACKUP_REPO TESTBED_READY STICK_SWITCH USB_MACS_NONE SSH_CONNECT_TIMEOUT TYPIST TYPIST_SERIAL
 # shellcheck disable=SC1090
 . "$conf"
 [[ -n ${SOURCE_HOST:-} ]] || die "$conf has no SOURCE_HOST"
@@ -250,6 +262,13 @@ esac
 : "${SSH_CONNECT_TIMEOUT:=10}"
 [[ $SSH_CONNECT_TIMEOUT =~ ^[1-9][0-9]*$ && $SSH_CONNECT_TIMEOUT -le 300 ]] ||
     die "$conf's SSH_CONNECT_TIMEOUT is seconds, 1 to 300, not \"$SSH_CONNECT_TIMEOUT\""
+# TYPIST=USER@HOST: the Raspberry Pi that is a USB keyboard on this testbed
+# (typist_turn), and TYPIST_SERIAL, its serial number as a USB device there.
+: "${TYPIST:=}" "${TYPIST_SERIAL:=}"
+if [[ -n $TYPIST ]]; then
+    [[ $TYPIST =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "$conf's TYPIST is USER@HOST, not \"$TYPIST\""
+    [[ $TYPIST_SERIAL =~ ^[A-Za-z0-9._-]+$ ]] || die "$conf sets TYPIST, and its TYPIST_SERIAL isn't a plain USB serial number: \"$TYPIST_SERIAL\""
+fi
 
 # HOSTS: the names the installed system may answer to, its own first, then
 # FORMER_NAMES' (a machine not adopted since it was renamed, or a backup
@@ -1168,6 +1187,147 @@ host_up() {
     on_host "test ! -e $marker" </dev/null
 }
 
+# The typist (README.md, "The Pi that types"): the conf's TYPIST, a Raspberry
+# Pi that is a USB keyboard on this testbed, types the passphrase that a boot
+# asks for.  Nothing here sees the screen, so it goes by time, and by what
+# answers.  Its keys go to whatever PC it is plugged into, so:
+#
+# typist_look WHERE: just before a restart, while the installed system (host)
+# or the stick (rescue) still answers: is TYPIST_SERIAL among its USB devices?
+# STATE/typist-seen then holds the time, TYPIST_KEY (- for none) and the
+# address it answered at.  Run it as `typist_look WHERE || true`: no answer, or
+# a no, only means that nobody but a person types.  FreeBSD has no such sysfs: always a no.
+typist_look() {
+    local cmd out at
+    rm -f "$STATE/typist-seen"
+    [[ -n $TYPIST ]] || return 0
+    # shellcheck disable=SC2016  # expanded on the machine
+    cmd='echo "AT=${SSH_CONNECTION% *}"; cat /sys/bus/usb/devices/*/serial 2>/dev/null; true'
+    out=$(if [[ $1 == host ]]; then on_host "$cmd"; else on_rescue "$cmd"; fi 2>/dev/null </dev/null)
+    if ! grep -qxF -- "$TYPIST_SERIAL" <<<"$out"; then
+        echo "backshot1: the typist $TYPIST_SERIAL isn't seen on $SOURCE_HOST's USB: it won't type at this boot" >&2
+        return 0
+    fi
+    at=$(sed -n 's/^AT=.* \([0-9][0-9.]*\)$/\1/p' <<<"$out")
+    echo "$(date +%s) ${TYPIST_KEY:--} $at" >"$STATE/typist-seen"
+}
+# typist_key WHERE: before typist_look, while the drive is still there to
+# mount (reboot_host lets go of it): TYPIST_KEY, the name of the first file
+# *disk-passphrase in KEYS with the bytes of the drive's keys/disk-passphrase,
+# which a volume restored or installed from the drive opens with.  Empty:
+# no such file, or the drive's key can't be read; never a reason not to
+# restart.  Only hashes are compared, here in the shell: neither they nor the
+# key are in an argument, a log or a file.  Run it as typist_look is.
+TYPIST_KEY=
+typist_key() {
+    local sum f
+    TYPIST_KEY=
+    [[ -n $TYPIST ]] || return 0
+    sum=$(as_root "$1" "$DRIVE; sha256sum <\"\$d/backshot1/keys/disk-passphrase\"" 2>/dev/null </dev/null) || return 0
+    sum=${sum%% *}
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 0
+    for f in "$KEYS"/*disk-passphrase; do
+        [[ ${f##*/} != *[!A-Za-z0-9._-]* && -f $f && -r $f && -s $f ]] || continue
+        if [[ $(sha_in <"$f") == "$sum" ]]; then TYPIST_KEY=${f##*/}; return 0; fi
+    done
+}
+# typist_args: BS1_TYPE_KEY and the three times checked, before anything
+# changes.
+typist_args() {
+    local v
+    [[ -n ${BS1_TYPE_KEY:-} ]] || return 0
+    [[ $BS1_TYPE_KEY =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "BS1_TYPE_KEY is \"drive\" or the plain name of a file in $KEYS, not \"$BS1_TYPE_KEY\""
+    : "${TYPIST_DELAY:=60}" "${TYPIST_EVERY:=120}" "${TYPIST_TRIES:=5}"
+    for v in TYPIST_DELAY TYPIST_EVERY; do
+        [[ ${!v} =~ ^(0|[1-9][0-9]{0,5})$ ]] || die "$v is seconds, not \"${!v}\""
+    done
+    [[ $TYPIST_TRIES =~ ^[1-9][0-9]{0,2}$ ]] || die "TYPIST_TRIES is a number of tries, not \"$TYPIST_TRIES\""
+}
+# typist_here: the Pi is plugged into this controller (BS1_USB_DEVICES: the
+# tests'; a Mac: ioreg).
+typist_here() {
+    local d=${BS1_USB_DEVICES:-/sys/bus/usb/devices}
+    if [[ -d $d ]]; then grep -qsxF -- "$TYPIST_SERIAL" "$d"/*/serial
+    else [[ $(ioreg -p IOUSB -l -w 0 2>/dev/null) == *"\"$TYPIST_SERIAL\""* ]]; fi
+}
+# typist_start: at wait-host's start: may the Pi type in this wait?  A no to
+# someone who asked (BS1_TYPE_KEY) is said at once.  typist-seen counts for
+# one wait, typed or not, and for 15 min (a restart takes up to 5 to be seen).
+# TYPIST_FILE: what the Pi is to type.
+TYPIST_SEEN_FOR=900
+typist_start() {
+    local seen=$STATE/typist-seen key=${BS1_TYPE_KEY:-} found='' t='' age='' why='' f
+    TYPIST_AT=''
+    if [[ -e $seen ]]; then
+        read -r t found TYPIST_AT <"$seen" || true
+        rm -f "$seen" || t=''
+    fi
+    [[ -n $key ]] || return 1
+    [[ $key != drive ]] || key=${found#-}
+    f=$KEYS/$key
+    [[ ! $t =~ ^[1-9][0-9]*$ ]] || age=$(( $(date +%s) - t ))
+    if [[ -z $TYPIST ]]; then why="${conf##*/} has no TYPIST"
+    elif [[ ! $age =~ ^[0-9]+$ || $age -gt $TYPIST_SEEN_FOR ]]; then
+        why="$TYPIST_SERIAL wasn't seen on $SOURCE_HOST's USB by a restart just before this wait"
+    elif typist_here; then why="$TYPIST_SERIAL is plugged into this controller, not $SOURCE_HOST"
+    elif [[ -z $key ]]; then why="no passphrase file in $KEYS matches the key on $SOURCE_HOST's drive, or that key couldn't be read"
+    elif [[ ! -f $f || ! -r $f || ! -s $f ]]; then why="no passphrase in $f"
+    elif ! printable "$f"; then why="$f has a byte that isn't printable ASCII (a newline?)"
+    fi
+    [[ -z $why ]] || { echo "TYPIST=gave-up $why"; return 1; }
+    controller_os    # PING
+    TYPIST_FILE=$f TYPIST_TRY=0
+}
+# typist_up: host_up, as wait_for's COMMAND, and after each no a try that is
+# due.  Its words are on stdout: wait_for keeps stderr for host_up's.
+typist_up() {
+    ! host_up || return 0
+    typist_turn
+    return 1
+}
+# typist_turn: one try, if it is due (TYPIST_NEXT; empty: no more).  Not where
+# ping or sshd answers, at the system's own name or the address it had before
+# the restart: a system that is up, its sshd not yet or never ours, would take
+# the keys on its desktop.  Ctrl+U first, for a line half typed.  The
+# passphrase goes on ssh's stdin, never in a command; what usbkbd says isn't
+# repeated.  A try that fails is a try: the PC powers the Pi, which may still
+# be booting itself.
+typist_turn() {
+    local now a rc=0 why='' cap=() err=$STATE/typist.err
+    now=$(date +%s)
+    [[ -n $TYPIST_NEXT && $now -ge $TYPIST_NEXT ]] || return 0
+    if (( TYPIST_TRY >= TYPIST_TRIES )); then
+        TYPIST_NEXT=''
+        echo "TYPIST=gave-up after $TYPIST_TRY tries; the last: $TYPIST_LAST"
+        return 0
+    fi
+    TYPIST_NEXT=$((now + TYPIST_EVERY))
+    TYPIST_TRY=$((TYPIST_TRY + 1))
+    for a in "${HOSTS[0]}" $TYPIST_AT; do
+        if "${PING[@]}" "$a" >/dev/null 2>&1 || [[ -n $(ssh-keyscan -T 3 "$a" 2>/dev/null </dev/null) ]]; then
+            why="$a answers, so a system is up: not typed"
+            break
+        fi
+    done
+    if [[ -z $why ]]; then
+        # macOS has no timeout(1): ssh's own limits alone there.
+        ! command -v timeout >/dev/null || cap=(timeout -k 5 60)
+        ${cap[@]+"${cap[@]}"} ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o StrictHostKeyChecking=yes \
+            "$TYPIST" 'usbkbd key ctrl+u && usbkbd type --enter' <"$TYPIST_FILE" >/dev/null 2>"$err" 9>&- || rc=$?
+        case $rc in
+        0) ;;
+        1) why="the PC doesn't take $TYPIST's keys" ;;
+        2) why="$TYPIST's usbkbd refused the request" ;;
+        124|137) why="$TYPIST took over 60 s" ;;
+        255) why="no connection to $TYPIST: $(tail -n 1 "$err" | tr -d '\r')" ;;
+        *) why="usbkbd on $TYPIST: exit $rc" ;;
+        esac
+        rm -f "$err"
+    fi
+    TYPIST_LAST=${why:-typed, and no system came up}
+    if [[ -n $why ]]; then echo "TYPIST=failed $TYPIST_TRY $why"; else echo "TYPIST=typed $TYPIST_TRY"; fi
+}
+
 # lane WHERE ARGS...: bs1-lane ARGS (its guard, D3, or format) as root on the
 # installed system (WHERE host) or the stick (rescue).  The conf goes ahead
 # of the script on stdin, so it works before the drive is staged.  On the
@@ -1500,7 +1660,10 @@ reboot_host() {
     boot=$(on_host "$idcmd" </dev/null) && [[ -n $boot ]] || unrestarted "${2:-}" "can't read $HOST's boot id: not restarted"
     wait=${BS1_RELEASE_WAIT:-60}
     [[ $wait =~ ^[0-9]+$ ]] || unrestarted "${2:-}" "BS1_RELEASE_WAIT is seconds, not \"$wait\""
+    # Only if this restart is a typed one: it may mount the drive.
+    [[ ${BS1_TYPE_KEY:-} != drive ]] || typist_key host || true
     on_host "sh -s -- '$BACKUP_LABEL' $wait" <"$here/bs1-release" || unrestarted "${2:-}" "the drive isn't let go (above): not restarted"
+    typist_look host || true
     on_host "$1" </dev/null || true
     end=$(( $(date +%s) + 300 ))
     while now=$(on_host "$idcmd" 2>/dev/null </dev/null) && [[ $now == "$boot" ]]; do
@@ -2142,6 +2305,13 @@ efi_entry_count() {
         l=$(ls $v) || exit 1; echo "$l" | grep -c "^Boot[0-9A-F][0-9A-F][0-9A-F][0-9A-F]-8be4df61-93ca-11d2-aa0d-00e098032b8c" || true' </dev/null
 }
 
+# BS1_TYPE_KEY is wait-host's and restart's: no other step, nor the wait-host
+# of a cycle, which nobody has to type for, has the Pi type.
+case ${1:-} in
+wait-host|restart) typist_args ;;
+*) unset BS1_TYPE_KEY ;;
+esac
+
 # What each step needs first.  find-rescue, wait-host, where and find-host
 # only look, so a testbed that isn't ready has them; list, plan, preflight,
 # unlock, entries, drive-info, xcheck and the status words of hold and
@@ -2591,14 +2761,19 @@ reboot)
     fi
     # 255 from ssh too: Linux's systemctl may take the session down first.
     # Sent once, whatever comes back.
+    typist_key rescue || true    # for a wait-host apart from this
+    typist_look rescue || true
     on_rescue "$STICK_RESTART" </dev/null || true
     # The stick's address may be the installed system's next (host_sweep).
     stick_left
     ;;
 wait-host)
     limit=$(wait_limit BS1_WAIT_HOST 600) || exit 1
+    up=host_up
+    if typist_start; then up=typist_up; fi
     sleep 30
-    wait_for "the restored system" "$limit" "it may be at an unlock prompt, or hung; it needs a person" host_up
+    [[ $up == host_up ]] || TYPIST_NEXT=$(( $(date +%s) + TYPIST_DELAY ))
+    wait_for "the restored system" "$limit" "it may be at an unlock prompt, or hung; it needs a person" "$up"
     if [[ -n $BSD ]]; then
         on_host 'hostname -s; sed -n "s/^PRETTY_NAME=//p" /etc/os-release | tr -d "\""; efibootmgr 2>/dev/null | grep "^BootCurrent"' </dev/null || true
         exit

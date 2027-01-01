@@ -1,0 +1,164 @@
+#!/usr/bin/python3 -I
+"""Type on the PC that this Pi's USB data port is plugged into (US layout).
+
+  usbkbd status             is the PC listening?
+  usbkbd type [--enter]     type standard input; --enter presses Enter at the end
+  usbkbd key KEY...         press keys, e.g.  enter  f12  ctrl+alt+delete
+  usbkbd check              tap Caps Lock twice and wait for the PC's answer
+
+Text comes on standard input only, never as an argument, so that a password
+does not show in the process list.  One final newline is dropped.  Exit: 0 done,
+1 the PC did not take the keys, 2 bad request (nothing was typed).
+"""
+import fcntl, glob, os, select, sys, time
+
+DEV = "/dev/hidg0"
+GAP = 0.02
+MODS = {"ctrl": 1, "shift": 2, "alt": 4, "super": 8, "win": 8,
+        "rctrl": 16, "rshift": 32, "altgr": 64, "ralt": 64, "rsuper": 128}
+CHARS = {"\n": (0, 40), "\t": (0, 43), " ": (0, 44)}
+for i in range(26):
+    CHARS[chr(97 + i)] = (0, 4 + i)
+    CHARS[chr(65 + i)] = (2, 4 + i)
+for i, (a, b) in enumerate(zip("1234567890", "!@#$%^&*()")):
+    CHARS[a], CHARS[b] = (0, 30 + i), (2, 30 + i)
+for code, (a, b) in zip((45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56),
+                        ("-_", "=+", "[{", "]}", "\\|", ";:", "'\"", "`~", ",<", ".>", "/?")):
+    CHARS[a], CHARS[b] = (0, code), (2, code)
+KEYS = {"enter": 40, "esc": 41, "backspace": 42, "tab": 43, "space": 44,
+        "capslock": 57, "printscreen": 70, "sysrq": 70, "scrolllock": 71, "pause": 72,
+        "insert": 73, "home": 74, "pageup": 75, "delete": 76, "end": 77,
+        "pagedown": 78, "right": 79, "left": 80, "down": 81, "up": 82, "menu": 101}
+KEYS.update({f"f{n}": 57 + n for n in range(1, 13)})
+
+
+class Failed(Exception):
+    pass
+
+
+def state():
+    for p in glob.glob("/sys/class/udc/*/state"):
+        with open(p) as f:
+            return f.read().strip()
+    return "no USB device controller"
+
+
+def bad(msg):
+    print("usbkbd: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def report(fd, mod, code, wait=3.0):
+    data = bytes((mod, 0, code, 0, 0, 0, 0, 0))
+    end = time.monotonic() + wait
+    while True:
+        try:
+            if os.write(fd, data) == 8:
+                return
+            raise Failed("short write")
+        except BlockingIOError:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise Failed("the PC stopped reading keys") from None
+            select.select([], [fd], [], min(left, 0.05))
+        except OSError as e:
+            raise Failed(f"the PC is not connected ({e.strerror})") from None
+
+
+def press(fd, strokes):
+    try:
+        for mod, code in strokes:
+            report(fd, mod, code)
+            time.sleep(GAP)
+            report(fd, 0, 0)
+            time.sleep(GAP)
+    finally:
+        # Never leave a key held down, whatever went wrong.
+        try:
+            report(fd, 0, 0, 1.0)
+        except Failed:
+            pass
+
+
+def lights(fd, wait):
+    """The newest lights report within WAIT seconds, or None."""
+    if not select.select([fd], [], [], wait)[0]:
+        return None
+    last = None
+    try:
+        while select.select([fd], [], [], 0.05)[0]:
+            d = os.read(fd, 64)
+            if not d:
+                break
+            last = d[-1]
+    except OSError:
+        pass
+    return last
+
+
+def main(a):
+    if a == ["status"]:
+        s = state()
+        print(s)
+        return 0 if s == "configured" and os.path.exists(DEV) else 1
+    check = a == ["check"]
+    if a in (["type"], ["type", "--enter"]):
+        try:
+            text = sys.stdin.buffer.read().decode("ascii")
+        except UnicodeDecodeError:
+            bad("only plain ASCII text can be typed; nothing was typed")
+        if text.endswith("\n"):
+            text = text[:-1]
+        if any(c not in CHARS for c in text):
+            bad("the text has a character with no key; nothing was typed")
+        strokes = [CHARS[c] for c in text] + ([(0, 40)] if "--enter" in a else [])
+        if not strokes:
+            bad("no text on standard input")
+    elif len(a) > 1 and a[0] == "key":
+        strokes = []
+        for combo in a[1:]:
+            *mods, key = combo.split("+") if combo != "+" else ["shift", "="]
+            mod = 0
+            for m in mods:
+                if m.lower() not in MODS:
+                    bad(f"unknown modifier: {m}")
+                mod |= MODS[m.lower()]
+            if key.lower() in KEYS:
+                strokes.append((mod, KEYS[key.lower()]))
+            elif key in CHARS:
+                strokes.append((mod | CHARS[key][0], CHARS[key][1]))
+            elif key.lower() in MODS:
+                strokes.append((mod | MODS[key.lower()], 0))
+            else:
+                bad(f"unknown key: {key}")
+    elif not check:
+        print(__doc__.strip(), file=sys.stderr)
+        return 0 if a in (["-h"], ["--help"]) else 2
+
+    with open("/run/usbkbd.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)     # two callers never mix their keys
+        if state() != "configured":
+            raise Failed(f"the PC is not listening (USB state: {state()})")
+        try:
+            fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
+        except OSError as e:
+            raise Failed(f"{DEV}: {e.strerror}") from None
+        if not check:
+            press(fd, strokes)
+            return 0
+        lights(fd, 0)
+        press(fd, [(0, 57)])
+        one = lights(fd, 2)
+        press(fd, [(0, 57)])
+        two = lights(fd, 2)
+        if one is None or two is None or not (one ^ two) & 2:
+            raise Failed("keys were taken, but the PC did not answer Caps Lock")
+        print("The PC answered. Caps Lock is " + ("ON" if two & 2 else "off") + ".")
+        return 0
+
+
+try:
+    sys.exit(main(sys.argv[1:]))
+except Failed as e:
+    print(f"usbkbd: {e}", file=sys.stderr)
+    sys.exit(1)

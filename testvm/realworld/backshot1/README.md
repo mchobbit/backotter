@@ -3961,6 +3961,67 @@ all of these.  The driver says when it waits the longer time, and why.
 `cycle` and `cycle-offline` refuse attended runs and keep the unattended
 waits (`BS1_ATTENDED=no`, unless it is set).
 
+### The Pi that types
+
+A testbed whose conf has `TYPIST` and `TYPIST_SERIAL` has a Raspberry Pi
+plugged in as a USB keyboard, and the Pi can type the passphrase in place of
+the person.  x13, a100 and g3 each have their own (`root@x13keyboard.local`,
+`root@a100keyboard.local`, `root@g3keyboard.local`; their files and set-up:
+`typist/`).  BackShot1All uses it by itself.  By hand, with `wait-host` or
+`restart`:
+
+    BS1_TYPE_KEY=drive backshot1 --on x13 restart
+
+`drive` means the passphrase in the drive's `keys/disk-passphrase`, which a
+restored or newly installed volume opens with (exceptions: the limits, below).
+Just before the restart, the driver looks in `~/.ssh/backshot1` for a file named `*disk-passphrase` with the
+same bytes (the first by name, if several have them), and the Pi types that
+file.  If there is none, or the drive's key can't be read, the restart goes on,
+nothing is typed and a person is asked.  In place of `drive`, the name of a file
+in `~/.ssh/backshot1` has the Pi type that file, whatever the drive has: for a
+volume that still has an older passphrase.
+
+Without `BS1_TYPE_KEY`, and in every other step, nothing is typed.
+
+- **When.**  `wait-host` sleeps 30 s, then starts its wait.  The Pi types 60 s
+  into the wait, then every 120 s, at most 5 times (`TYPIST_DELAY`,
+  `TYPIST_EVERY`, `TYPIST_TRIES`).  Each try is Ctrl+U, the passphrase and
+  Enter.  So a boot with two prompts takes two tries.
+- **Never into a system that is up.**  Each try comes after a look for the
+  system by SSH, and after a ping and an SSH probe of its name and of the
+  address it had before the restart.
+- **The right PC.**  Just before `reboot` or `restart` restarts the testbed,
+  it looks for the Pi's serial number among the testbed's USB devices.  The
+  next `wait-host` types only if the Pi was seen there, at most 15 min
+  before.  That record counts once.  If the Pi is plugged into the controller,
+  nothing is typed.
+- **What it says.**  `TYPIST=typed N`, `TYPIST=failed N WHY` (the Pi or the PC
+  didn't take the keys; tried again) or `TYPIST=gave-up WHY`: then a person
+  types, and the wait goes on as usual.
+- **The passphrase** goes to the Pi on SSH's standard input, and is in no
+  command line, environment, log or state file.  Nor is its hash, by which the
+  files are compared; only the file's name is kept.  The file must be printable
+  ASCII with no newline.
+
+Its limits:
+
+- It goes by time.  Nothing sees the screen, so nothing knows that the prompt
+  is there.  A system that is up with no network gets the passphrase typed into
+  whatever its screen shows.
+- It types as on a US keyboard, whatever the PC's own keyboard is.  So a prompt
+  that reads the US layout gets the right characters, on the A100 with its
+  French keyboard too.  A prompt with another layout gets other characters.
+- `drive` is the key on the drive at the restart.  A volume made before that key
+  was changed, or whose LUKS header was kept from the source (deepin's), may have
+  another passphrase.
+- The Pi must be plugged into that testbed, and be seen there before the
+  restart.  After a restart by hand, a person types.
+- Anyone with root on the Pi can type on the PC.
+- `wait-install` (AlmaLinux's and CentOS's installers) stays a person's:
+  nothing shows when the installer ends, and keys typed into an installer
+  could change what it does.
+- The FreeBSD lanes have no such look, so nothing is typed there.
+
 ## BackShot1All
 
 Every row of `bs1-all/rows.json` on the three testbeds at once, one lane per
@@ -4115,9 +4176,11 @@ points at the newest): `run.json`, `rows.json` and `tools/` as started,
 `confs/` (each lane's mybig512 conf), and per lane `state.json`, `journal`
 and `logs/`.  The journal is one line per step: time, lane, row, step,
 status (`START`, `OK`, `FAIL`, `PARKED`, `WAIT-USER`, `NEED-PASSPHRASE`,
-`CONTINUE`, `ALL-DONE`), detail.  Watch it with grep and tail, never read it
-whole.  `NEED-PASSPHRASE` is a typed boot not back 90 s after its reboot:
-push the user.  For AlmaLinux and CentOS (`I.wait-install`) it comes 6 min
+`TYPED`, `CONTINUE`, `ALL-DONE`), detail.  Watch it with grep and tail, never
+read it whole.  `NEED-PASSPHRASE` is a typed boot not back 90 s after its
+reboot: push the user.  On a lane with a Pi that types (all three: "The Pi
+that types", above), `TYPED` says that it typed, and `NEED-PASSPHRASE` comes only
+once it can't or gave up.  For AlmaLinux and CentOS (`I.wait-install`) it comes 6 min
 into the installer, which runs first, 6 to 20 min, and can't be seen from
 here: type when the screen asks, and never restart the machine because the
 screen stands still.  `WAIT-USER` (the question is in `LANE/WAIT-USER`) waits

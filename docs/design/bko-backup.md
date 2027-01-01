@@ -1993,6 +1993,15 @@ What was decided where the text above left it open:
   own (its own process group, no controlling terminal), and on Linux
   SIGTERM when bko-backup dies (`PR_SET_PDEATHSIG`).  It runs in
   the run's namespace, so a mount it makes isn't the system's.
+- The command: `run.log` names the hook and its program only (`hook NAME
+  STAGE: $ mysqldump`), never an argument, which may hold a password the
+  filter can't know (`-pSECRET`, `PGPASSWORD=...`): the run's logs are copied
+  to the drive outside the encrypted repository.  The whole command is in
+  `config.json`.  What a hook itself writes still goes to the log (next), so
+  a hook must not write a password (`sh -x`).  Logs from before this
+  (2027-01-01) hold the whole commands: if one has a password, change it, or
+  delete those logs (in `/var/log/backotter` and the drive's
+  `machines/ID/logs`).
 - Output: each line to `run.log` only (`hook NAME STAGE: LINE`), filtered
   by the repository password (raw and URL-encoded) and bko-holt's scrubs
   (a line whole, up to 64 KiB), a longer line split at 4 KiB (at a
@@ -2042,6 +2051,16 @@ What was decided where the text above left it open:
   holding a SQLite `-wal` file open (the RPM database skipped); the unit
   from the process's cgroup (systemd's `.service`, OpenRC's
   `openrc.NAME`; a user's session ignored), else the program's name.
+  When a `covers` entry for that program's name would count for another
+  server found too (two PostgreSQL clusters under sysvinit, one in a
+  container beside one here), a server without a unit is named by its data
+  folder as well: `postgres:var-lib-postgresql-15-main`, in a container
+  `postgres:container:...` (`/` is `-`, any other byte but a letter or digit
+  `_` and two hex digits; over 200 characters, the folder's first 135, `:`
+  and the SHA-256 of them all).  A `covers` entry with that name counts for
+  that server alone, also while the other one is stopped; `postgres` then
+  counts for neither.  Two containers without a unit whose data folder has the same
+  path are still one entry.
   Warned of (result.json `said`, setup's result) when its data folder's
   capture row is `live`, it is backed up (not excluded or left out) and
   no hook whose `pre` passed (a dry run, setup: would run) names its unit;
@@ -2062,7 +2081,10 @@ What was decided where the text above left it open:
   more than one PostgreSQL running and that file unread, or more than one
   MySQL or MariaDB (whose clients reach the default server), or the dump
   tool not in the hooks' `PATH`, no example is offered, said (each needs
-  a hook of its own).  None for a server in a container.  None for SQLite (said with the warning).  The hooks kept
+  a hook of its own).  None, said, for a unit that runs more than one
+  database (a SQLite one in WAL mode counted): a hook that names it counts
+  for all of them.  None for a server in a container.  None for SQLite
+  (said with the warning).  The hooks kept
   are shown at a terminal, each kept by default; the warnings a run would
   give are said.
 - Left out: `status` showing `hooks-pending`; nothing in holt/ or the

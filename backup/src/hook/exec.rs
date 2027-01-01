@@ -911,7 +911,10 @@ pub fn run(c: &Cmd<'_>) -> Outcome {
     // autorewritten
     let begun = Instant::now();
     let shared = Arc::new(shared_of(c));
-    shared.write(&c.redactor.line(&format!("$ {}", c.argv.join(" "))));
+    // The program only: an argument may hold a password the redactor can't
+    // know, and run.log is copied to the drive unencrypted.
+    let program = c.argv.first().map_or("", String::as_str);
+    shared.write(&c.redactor.line(&format!("$ {program}")));
     let never_ran = |end: End| Outcome {
         end,
         secs: 0,
@@ -1854,7 +1857,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "hook t pre: $ sh -c echo out; echo \"$1\" >&2 sh ***\n".to_string(),
+                "hook t pre: $ sh\n".to_string(),
                 "hook t pre: ***\n".into(),
                 "hook t pre: out\n".into(),
                 format!("hook t pre: exited 0 ({} s)\n", o.secs),
@@ -1913,7 +1916,28 @@ mod tests {
                     left_open: false
                 }
             );
-            assert_eq!(desk.lines(), [format!("hook t pre: $ {}", argv.join(" "))]);
+            let program = argv.first().map_or("", String::as_str);
+            assert_eq!(desk.lines(), [format!("hook t pre: $ {program}")]);
+        }
+    }
+
+    /// run.log is copied to the drive, outside the encrypted repository.
+    #[test]
+    fn no_argument_is_logged() {
+        for argv in [
+            sh("PGPASSWORD=s3cret true"),
+            sh("MYSQL_PWD=s3cret true"),
+            words(&["true", "-ps3cret"]),
+            words(&["no-such-hook-here", "-ps3cret"]),
+        ] {
+            let desk = Desk::new("args");
+            run(&Cmd {
+                log: Some(&desk.log),
+                ..pre(&argv)
+            });
+            let lines = desk.lines();
+            assert_eq!(lines[0], format!("hook t pre: $ {}", argv[0]));
+            assert!(!lines.join("\n").contains("s3cret"), "{lines:?}");
         }
     }
 
@@ -1990,7 +2014,7 @@ mod tests {
         assert_eq!(
             desk.lines(),
             [
-                "hook t pre: $ sleep 30".to_string(),
+                "hook t pre: $ sleep".to_string(),
                 format!("hook t pre: couldn't be started ({why})")
             ]
         );

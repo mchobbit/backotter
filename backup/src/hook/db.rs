@@ -12,7 +12,8 @@
 //!
 //! A process of a user's session (`user.slice`) belongs to no service: its
 //! SQLite databases (a browser's history) are passed over.  A server with no
-//! unit (no systemd, or in a user's session) is named by its program.
+//! unit (no systemd, or in a user's session) is named by its program, and by
+//! its data folder too (`full_name`) when another server's name is the same.
 //!
 //! A process in another mount namespace than init's, with another root
 //! folder or PID namespace too (a container: docker, podman, systemd-nspawn,
@@ -24,6 +25,7 @@
 //! unless its data folder is another one here (`BindPaths=`), which is
 //! marked as a container's is.
 
+use bko_holt::bytes::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -51,7 +53,8 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Db {
     pub kind: Kind,
-    /// Its unit (`postgresql@16-main.service`), else its program's name.
+    /// Its unit (`postgresql@16-main.service`), else its program's name, or
+    /// its `full_name`.
     pub unit: String,
     /// A server's data directory, or the SQLite database's file.
     pub path: String,
@@ -72,6 +75,36 @@ impl Db {
             contained: false,
         }
     }
+
+    /// Whether a hook's `covers` entry COVER names it: by its unit, or by its
+    /// full name, whether it needs that now or not (the other server may be
+    /// stopped).
+    pub fn covered_by(&self, cover: &str) -> bool {
+        covers(cover, &self.unit) || cover == full_name(&self.unit, &self.path, self.contained)
+    }
+}
+
+/// PROGRAM's server with its data in DATA, as `covers` can hold it and no
+/// other server has it: `postgres:var-lib-postgresql-15-main`, in a container
+/// (CONTAINED) `postgres:container:...`.  `/` is `-`, any other byte but an
+/// ASCII letter or digit `_` and its two hex digits.  A long folder's is its
+/// start, `:` and the SHA-256 of it all: `covers` and a file name have limits.
+fn full_name(program: &str, data: &str, contained: bool) -> String {
+    let place = if contained { "container:" } else { "" };
+    let bytes = data.trim_start_matches('/').bytes();
+    let mut folder: String = bytes
+        .map(|b| match b {
+            b'/' => "-".to_string(),
+            _ if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+            _ => format!("_{b:02x}"),
+        })
+        .collect();
+    if folder.len() > 200 {
+        let sum = sha256_hex(folder.as_bytes());
+        folder.truncate(135);
+        folder = format!("{folder}:{sum}");
+    }
+    format!("{program}:{place}{folder}")
 }
 
 /// The cgroup path in CGROUP (`/proc/PID/cgroup`): cgroup v2's `0::` line,
@@ -182,9 +215,17 @@ fn unit_name(p: &Proc) -> Option<String> {
     }
 }
 
-/// What tells one server from another: its kind, its unit (or program) and
-/// its data folder.
-type ServerKey<'a> = (Kind, String, &'a str);
+/// What tells one server from another.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ServerKey<'a> {
+    kind: Kind,
+    /// Its unit, else its program.
+    name: String,
+    /// Its data folder.
+    data: &'a str,
+    /// For a server with no unit: whether it runs in a container.
+    no_unit: Option<bool>,
+}
 
 /// The server P is a process of; None: of none, or its working folder can't
 /// be a data folder (not known, not absolute, `/`).
@@ -194,7 +235,13 @@ fn server_key(p: &Proc) -> Option<ServerKey<'_>> {
     if !data.starts_with('/') || data == "/" {
         return None;
     }
-    Some((kind, unit_name(p).unwrap_or_else(|| p.comm.clone()), data))
+    let unit = unit_name(p);
+    Some(ServerKey {
+        kind,
+        no_unit: unit.is_none().then_some(p.contained),
+        name: unit.unwrap_or_else(|| p.comm.clone()),
+        data,
+    })
 }
 
 /// Whether P is a PostgreSQL backend: the postmaster's child, no server of
@@ -247,16 +294,25 @@ pub fn found(procs: &[Proc]) -> Vec<Db> {
     for p in procs {
         let Some(key) = server_key(p) else { continue };
         if let Some((false, extra)) = servers.get_mut(&key) {
-            extra.extend(folders_elsewhere(p, key.2));
+            extra.extend(folders_elsewhere(p, key.data));
         }
     }
 
     let mut out = Vec::new();
-    for ((kind, unit, data), (contained, extra)) in servers {
+    for (key, (contained, extra)) in &servers {
+        // One `covers` entry must not count for two servers.
+        let shares_name = servers
+            .keys()
+            .any(|k| k != key && (covers(&key.name, &k.name) || covers(&k.name, &key.name)));
+        let unit = if key.no_unit.is_some() && shares_name {
+            full_name(&key.name, key.data, *contained)
+        } else {
+            key.name.clone()
+        };
         out.push(Db {
-            extra: extra.into_iter().map(str::to_string).collect(),
-            contained,
-            ..Db::new(kind, unit, data)
+            extra: extra.iter().map(ToString::to_string).collect(),
+            contained: *contained,
+            ..Db::new(key.kind, unit, key.data)
         });
     }
     // A server's own files aren't looked at for SQLite's.
@@ -644,6 +700,80 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A server without a unit has its program's name only while that tells
+    /// it from every other server.
+    #[test]
+    fn servers_without_a_unit_have_names_of_their_own() {
+        let bare = |comm, data| server(comm, "0::/\n", data, &[]);
+        let names = |procs: &[Proc]| -> Vec<String> {
+            let names: Vec<String> = found(procs).into_iter().map(|d| d.unit).collect();
+            for name in &names {
+                assert!(crate::config::unit_ok(name), "{name}");
+                let matched = names.iter().filter(|n| covers(name, n)).count();
+                assert_eq!(matched, 1, "{name} of {names:?}");
+            }
+            names
+        };
+        let pg15 = bare("postgres", "/var/lib/postgresql/15/main");
+        let pg17 = bare("postgres", "/var/lib/postgresql/17/main");
+        assert_eq!(names(std::slice::from_ref(&pg15)), ["postgres"]);
+        let backend = child_of("postgres", pg17.clone());
+        assert_eq!(
+            names(&[pg15.clone(), pg17, backend]),
+            [
+                "postgres:var-lib-postgresql-15-main",
+                "postgres:var-lib-postgresql-17-main"
+            ]
+        );
+        // Another program's server doesn't count.
+        assert_eq!(
+            names(&[pg15, bare("mysqld", "/var/lib/mysql")]),
+            ["postgres", "mysqld"]
+        );
+        // Folders that differ only in what a name can't hold.
+        assert_eq!(
+            names(&["/srv/a/b", "/srv/a-b", "/srv/a@b", "/srv/a_b"].map(|d| bare("mysqld", d))),
+            [
+                "mysqld:srv-a-b",
+                "mysqld:srv-a_2db",
+                "mysqld:srv-a_40b",
+                "mysqld:srv-a_5fb"
+            ]
+        );
+
+        // Long folders, alike but for their ends: names a hook's `covers` and
+        // the dump's file (`NAME.sql.new`) can hold.
+        let long = ["a", "b"].map(|end| format!("/srv/{}/{end}", "\u{6570}".repeat(40)));
+        for name in names(&[
+            bare("mysqld", &long[0]),
+            bare("mysqld", &long[1]),
+            contained(bare("mysqld", &long[0])),
+        ]) {
+            assert!(name.len() <= 247, "{name}");
+        }
+
+        // One in a container has its own, with the same folder too.
+        let here = bare("mysqld", "/var/lib/mysql");
+        let boxed = contained(here.clone());
+        for procs in [[here.clone(), boxed.clone()], [boxed.clone(), here]] {
+            assert_eq!(
+                names(&procs),
+                ["mysqld:container:var-lib-mysql", "mysqld:var-lib-mysql"]
+            );
+        }
+        // A unit whose name the program's would match keeps its own.
+        for (cgroup, unit) in [
+            ("0::/system.slice/mysqld.service\n", "mysqld.service"),
+            ("0::/system.slice/mysqld@a.service\n", "mysqld@a.service"),
+            ("0::/openrc.mysqld\n", "mysqld"),
+        ] {
+            let mut expected = ["mysqld:container:var-lib-mysql", unit];
+            expected.sort_unstable();
+            let with_unit = server("mysqld", cgroup, "/srv/mysql", &[]);
+            assert_eq!(names(&[boxed.clone(), with_unit]), expected);
+        }
     }
 
     /// A PostgreSQL backend whose postmaster isn't seen is no server.

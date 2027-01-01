@@ -32,6 +32,7 @@ use crate::system::{Capture, How};
 use bko_holt::json::{Obj, Value};
 use exec::{Cmd, End, Group, Stage};
 use pending::Entry;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -563,7 +564,7 @@ pub fn pre_verdict(end: &End, on_fail: OnFail) -> PreVerdict {
 pub fn posts_after_snapshots(
     capture: &[Capture],
     boot: &[String],
-    remounted: &std::collections::BTreeSet<String>,
+    remounted: &BTreeSet<String>,
 ) -> bool {
     // autorewritten
     capture.iter().all(|row| {
@@ -614,9 +615,9 @@ pub fn backed_up(
     row_of(capture, path).is_some() && !excluded() && !on_left_out()
 }
 
-/// Whether a hook among COVERED (units) covers UNIT.
-pub fn covered(covered: &[String], unit: &str) -> bool {
-    covered.iter().any(|c| db::covers(c, unit))
+/// Whether a hook among COVERED (units) covers D.
+pub fn covered(covered: &[String], d: &db::Db) -> bool {
+    covered.iter().any(|c| d.covered_by(c))
 }
 
 /// The databases' warning (Consistency model, Databases): each of DBS
@@ -637,7 +638,7 @@ pub fn warnings(
 ) -> Vec<String> {
     // autorewritten
     let mut out = Vec::new();
-    for d in dbs.iter().filter(|d| !covered(covered_units, &d.unit)) {
+    for d in dbs.iter().filter(|d| !covered(covered_units, d)) {
         if d.contained {
             if capture.iter().any(|row| row.how == How::Live) {
                 out.push(format!(
@@ -698,7 +699,7 @@ fn remedy(d: &db::Db, failed: &[(String, Vec<String>)]) -> String {
     // autorewritten
     let hooks: Vec<&str> = failed
         .iter()
-        .filter(|(_, units)| covered(units, &d.unit))
+        .filter(|(_, units)| covered(units, d))
         .map(|(name, _)| name.as_str())
         .collect();
     if !hooks.is_empty() {
@@ -858,22 +859,38 @@ pub struct Offer {
 }
 
 /// Setup's offers (Hooks: "it writes none by itself"): one example for
-/// each server of DBS that none of HOOKS covers, one per unit; and why a
-/// server gets none (to be said).
+/// each server of DBS that none of HOOKS covers, none for a unit that runs
+/// more than one database; and why a server gets none (to be said).
 pub fn offers(dbs: &[db::Db], hooks: &[Hook], env: &ExampleEnv<'_>) -> (Vec<Offer>, Vec<String>) {
     // autorewritten
     let mut out: Vec<Offer> = Vec::new();
     let mut notes = Vec::new();
     let mut taken: Vec<String> = hooks.iter().map(|h| h.name.clone()).collect();
     for d in dbs {
-        let hooked = hooks.iter().any(|h| covered(&h.covers, &d.unit));
+        let hooked = hooks.iter().any(|h| covered(&h.covers, d));
         if hooked || out.iter().any(|o| o.db.unit == d.unit) {
             continue;
         }
+        // A hook names a unit, not which of its databases it saves (an
+        // SQLite one counts: the hook would end its warning too).
+        let paths: BTreeSet<&str> = dbs
+            .iter()
+            .filter(|x| x.unit == d.unit)
+            .map(|x| x.path.as_str())
+            .collect();
+        let several = paths.len() > 1 && d.kind != db::Kind::Sqlite && !d.contained;
         let alone = !dbs
             .iter()
             .any(|x| !x.contained && x.unit != d.unit && same_family(x.kind, d.kind));
-        match example(d, &taken, env, alone) {
+        let offer = if several {
+            Err(format!(
+                "it runs more than one database ({}), and a hook that names it counts for all of them: it needs a hook of yours that saves each",
+                Vec::from_iter(paths).join(", ")
+            ))
+        } else {
+            example(d, &taken, env, alone)
+        };
+        match offer {
             Ok(Some(hook)) => {
                 taken.push(hook.name.clone());
                 out.push(Offer {
@@ -1759,11 +1776,24 @@ mod tests {
         let mut mine = hook("mine", Some(NOWHERE), None, OnFail::Fail);
         mine.covers = strings(&["postgresql@15-main"]);
         assert!(offers(&two, &[mine], &has_all()).0.is_empty());
-        // One server with two data folders is alone.
+        // Two under one unit: a hook that names it would count for both.
         let mut second = postgres(16);
-        second.path = "/srv/pg".into();
-        let (found, _) = offers(&[postgres(16), second], &[], &has_all());
-        assert_eq!(names(&found), ["postgresql"]);
+        second.path = "/srv/16/pg".into();
+        let (found, notes) = offers(&[postgres(16), second], &[], &env);
+        assert!(found.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "no example hook for postgresql@16-main.service (PostgreSQL): it runs more than one database (/srv/16/pg, /var/lib/postgresql/16/main), and a hook that names it counts for all of them: it needs a hook of yours that saves each"
+            ]
+        );
+        // Its SQLite database counts as well.
+        let mut file = sqlite();
+        file.unit = postgres(16).unit;
+        let (found, notes) = offers(&[postgres(16), file.clone()], &[], &env);
+        assert!(found.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(&file.path), "{notes:?}");
 
         // MySQL and MariaDB share a default: neither is offered.
         let mysql = db::Db::new(db::Kind::MySql, "mysqld@a.service", "/srv/a");
@@ -1774,6 +1804,69 @@ mod tests {
             notes[0].contains("naming its socket (--socket)"),
             "{notes:?}"
         );
+    }
+
+    /// Two servers of PROGRAM without a unit, as on Devuan, with their data
+    /// in `/srv/15` and `/srv/17`.
+    fn two_without_a_unit(program: &str) -> Vec<db::Db> {
+        let procs = ["/srv/15", "/srv/17"].map(|data| db::Proc {
+            comm: program.into(),
+            cgroup: "0::/\n".into(),
+            cwd: Some(data.into()),
+            ..db::Proc::default()
+        });
+        db::found(&procs)
+    }
+
+    #[test]
+    fn two_servers_without_a_unit() {
+        let live = [row("/", How::Live)];
+        let warned =
+            |dbs: &[db::Db], covers: &[&str]| warnings(dbs, &live, &strings(covers), &[], &[], &[]);
+        let env = ExampleEnv {
+            have: &|_| true,
+            postmaster_pid: &|data| Some(format!("811\n{data}\n1\n54{}\n/tmp\n", &data[5..])),
+        };
+        // Each PostgreSQL has its example, dumped by its own port to a file
+        // of its own.
+        let two = two_without_a_unit("postgres");
+        let (found, notes) = offers(&two, &[], &env);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(names(&found), ["postgresql", "postgresql-2"]);
+        for (offer, n) in found.iter().zip(["15", "17"]) {
+            let name = format!("postgres:srv-{n}");
+            assert_eq!(offer.hook.covers, [name.as_str()]);
+            let dump = format!(" -p 54{n} -h /tmp > {DUMP_DIR}/{name}.sql.new ");
+            assert!(script(&offer.hook).contains(&dump), "{offer:?}");
+            let json = offer.hook.to_json();
+            assert_eq!(crate::config::hook(&json, "h").unwrap(), offer.hook);
+        }
+        // One accepted: the other is still warned of, and offered.
+        let first = std::slice::from_ref(&found[0].hook);
+        let lines = warned(&two, &["postgres:srv-15"]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("postgres:srv-17 (PostgreSQL, its data in /srv/17)"));
+        let (rest, _) = offers(&two, first, &env);
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].db, two[1]);
+        // The program's name alone covers neither.
+        assert_eq!(warned(&two, &["postgres"]).len(), 2);
+
+        // A server keeps its hook while the other one is stopped.
+        let alone = |path| [db::Db::new(db::Kind::PostgreSql, "postgres", path)];
+        assert!(warned(&alone("/srv/15"), &["postgres:srv-15"]).is_empty());
+        assert!(offers(&alone("/srv/15"), first, &env).0.is_empty());
+        assert_eq!(warned(&alone("/srv/17"), &["postgres:srv-15"]).len(), 1);
+        assert!(warned(&alone("/srv/17"), &["postgres"]).is_empty());
+
+        // No port known, or MySQL: neither has one, each said.
+        let mysql = two_without_a_unit("mysqld");
+        for (dbs, why) in [(&two, "its port isn't known"), (&mysql, "--socket")] {
+            let (found, notes) = offers(dbs, &[], &has_all());
+            assert!(found.is_empty());
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes.iter().all(|n| n.contains(why)), "{notes:?}");
+        }
     }
 
     #[test]

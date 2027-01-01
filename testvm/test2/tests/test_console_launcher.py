@@ -677,6 +677,70 @@ def bsd_case(shell):
             r, log = lib.run(self.fbsd(lib, asked="") + 'stick_busy_elsewhere() { return 0; }\nlaunch')
             self.assertEqual(log, ["menu busy"], r.stderr)
 
+        def menus(self, lib, keys, pre="", how="left", **kw):
+            """The real menu of a FreeBSD console (KW: fbsd's) with KEYS; what it said and did."""
+            with open(BSD) as f:
+                src = f.read()
+            real = "".join(re.search(rf"^{n}\(\) \{{.*?^\}}\n", src, re.M | re.S)[0] for n in ("menu", "stick_busy_elsewhere"))
+            r, log = lib.run(self.fbsd(lib, **kw) + "menu() { :; }\n" + real + "show_status() { echo STATUS; }\n"
+                             + 'reboot() { echo "reboot" >>"$LOG"; }\npoweroff() { echo "poweroff" >>"$LOG"; }\n'
+                             + 'ps() { cat "$T/ps" 2>/dev/null; }\n' + pre + f"menu {how}; echo BACK", stdin=keys)
+            return r.stdout, [x for x in log if not x.startswith("stty")]
+
+        def test_reboot_and_power_off_ask_while_a_backup_runs_elsewhere(self):
+            say = "A backup is running on ttyv0.  Stopping it now leaves it unfinished.\n"
+            boot = 'mkdir -p "$RUN/boot-backup"; echo $$ >"$RUN/boot-backup/pid"\n'
+            for key, what, does in (("3", "reboot", "shutdown -r now"), ("4", "power off", "shutdown -p now")):
+                ask = f"{say}y: {what} all the same   Enter: back to the menu "
+                for typed, goes in (("y", True), ("", False), ("n", False), ("yes", False), ("Y", False), (key, False)):
+                    lib = self.lib()
+                    out, log = self.menus(lib, f"{key}\n{typed}\n\n", boot, tty="ttyu0")
+                    self.assertIn(ask, out)
+                    self.assertEqual(log, [does] if goes else [], (key, typed))
+                    self.assertEqual("That isn't on the list.\nChoose [1-6]: " in out, not goes and typed != "", (key, typed, out))
+                    self.assertTrue(out.endswith("BACK\n"), out)
+                # Nothing runs: at once, and with no question.
+                lib = self.lib()
+                out, log = self.menus(lib, f"{key}\n\n", asked="")
+                self.assertEqual((log, "all the same" in out), ([does], False))
+                # The end of what is typed is no y.
+                lib = self.lib()
+                out, log = self.menus(lib, f"{key}\n", boot, tty="ttyu0")
+                self.assertEqual(log, [])
+            # The other sticks' systems go down as they did.
+            for os_, does in (("SunOS", ["reboot", "poweroff"]), ("NetBSD", ["shutdown -r now", "shutdown -p now"])):
+                lib = self.lib()
+                out, log = self.menus(lib, "3\n4\n\n", os_=os_, held=True)
+                self.assertEqual((log, "all the same" in out), (does, False))
+
+        def test_the_question_says_what_runs_and_where(self):
+            sh = "  500     1 ttyv0    /bin/sh /usr/local/lib/backotter/console\n"
+            other = "    7     1 -        /usr/sbin/cron -s\n  900   899 ttyu0    grep bko-holt stick-backup\n"
+            for ps, want in (
+                    (sh + "  510   500 pts/0    /usr/local/bin/bko-holt stick-backup --try-anyway\n", "A backup is running on pts/0"),
+                    (sh + "  510   500 ttyv0    /usr/local/bin/bko-rescue\n"
+                          "  511   510 -        /usr/local/bin/bko-holt store scan --json --base /var/run/bko-store/ttyv0\n",
+                     "A look for backups is running on ttyv0"),
+                    ("  511     1 -        /usr/local/bin/bko-holt store scan --json\n", "A look for backups is running on another console"),
+                    ("  511   512 -        /usr/local/bin/bko-holt store scan --json\n  512   511 -        loop\n",
+                     "A look for backups is running on another console"),
+                    ("", "A backup, or a look for backups, is running on another console")):
+                lib = self.lib()
+                with open(os.path.join(lib.dir, "ps"), "w") as f:
+                    f.write(other + ps)
+                out, log = self.menus(lib, "4\n\n\n", asked="", held=True)
+                self.assertIn(f"\n{want}.  Stopping it now leaves it unfinished.\ny: power off all the same", out)
+                self.assertEqual(log, [])
+
+        def test_a_wrong_key_is_said(self):
+            for kw, prompt in (({}, "Choose [1-6]: "), ({"os_": "NetBSD"}, "Choose [1-4]: ")):
+                for keys, n in (("7\n\n", 1), ("x\n1x\n\n", 2), ("\n", 0), ("5\n6\n\n", 0 if not kw else 2)):
+                    out, _ = self.menus(self.lib(), keys, "run_backup() { :; }\n", how="left" if keys != "5\n6\n\n" or kw else "nested", **kw)
+                    self.assertEqual(out.count(f"\nThat isn't on the list.\n{prompt}"), n, (kw, keys, out))
+            # Gone again with the next key.
+            out, _ = self.menus(self.lib(), "x\n5\n\n", "run_backup() { :; }\n")
+            self.assertTrue(out.endswith("Restore this PC\n  Enter: back to bko-rescue\n\nChoose [1-6]: BACK\n"), out)
+
         def test_the_shells_hint_names_what_the_menu_has(self):
             for os_, does in (("FreeBSD", "remote access, back up or restore with the stick, reboot, power off"),
                               ("NetBSD", "remote access, reboot, power off"), ("SunOS", "remote access, reboot, power off")):

@@ -122,6 +122,15 @@ Linux stick's).
   Only FreeBSD's list has this; the other BSD sticks and illumos' keep names.
 - **Below the disks**, "Running from this stick: leave it plugged in.": this
   stick always runs from itself, never from memory.
+- **Items 3 and 4 while a backup, or a look for backups, runs on another
+  console** ask first, with the words of the Linux stick: "A backup is running
+  on ttyv0.  Stopping it now leaves it unfinished." and "y: reboot all the same
+  Enter: back to the menu" ("power off" for item 4).  Only a typed `y` goes on.
+  Whose run it is comes from its lock, and what and where from `ps`.  A restore
+  that bko-rescue runs on another console takes no lock, so it isn't known
+  here, and isn't asked about.
+- **A key that isn't on the list** brings "That isn't on the list." above the
+  next question.  This one is true of every BSD stick's menu.
 
 ## 2. Partition 4's file system
 

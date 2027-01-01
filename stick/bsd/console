@@ -47,6 +47,7 @@ here=/usr/local/lib/backotter
 RESCUE=/usr/local/bin/bko-rescue
 RUN=/var/run/backotter                   # remote-access's note is here too
 FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
+UNKNOWN="That isn't on the list."          # after a wrong key
 VT_FONTS=/usr/share/vt/fonts
 # FreeBSD's:
 DISKS_WAIT=50                            # tenths of a second for what the kernel says of its disks
@@ -243,6 +244,52 @@ backup_status() {
     fi
 }
 
+# lock_holder: what holds the lock now and where, from ps: "A backup is running
+# on ttyv0".  bko-rescue starts its look in a session with no terminal, so the
+# terminal is the nearest one that a process above it has.
+lock_holder() {
+    ps -axww -o pid= -o ppid= -o tty= -o command= 2>/dev/null | awk '
+        { up[$1] = $2; tty[$1] = $3 }
+        $4 ~ /(^|\/)bko-holt$/ && $5 == "stick-backup" { backup = $1 }
+        $4 ~ /(^|\/)bko-holt$/ && $5 == "store" && $6 == "scan" { look = $1 }
+        END {
+            p = backup ? backup : look
+            if (!p) { print "A backup, or a look for backups, is running on another console"; exit }
+            for (i = 0; i < 20 && p in tty && tty[p] !~ /[a-z0-9]/; i++) p = up[p]
+            where = p in tty && tty[p] ~ /[a-z0-9]/ ? tty[p] : "another console"
+            print (backup ? "A backup" : "A look for backups") " is running on " where
+        }'
+}
+
+# run_elsewhere: what would be cut off by a reboot, as lock_holder says it;
+# false when nothing would.
+run_elsewhere() {
+    has_backup || return 1
+    if boot_run_asked && [ "$(this_tty)" != "$(primary_console)" ] && boot_run_going; then
+        echo "A backup is running on $(primary_console)"
+        return 0
+    fi
+    stick_run_going || return 1
+    lock_holder
+}
+
+# may_end WHAT: whether to WHAT ("reboot", "power off") now.  While a backup
+# or a look for backups runs elsewhere, only a typed y says so.  After any
+# other letter the menu says, by $note, that it doesn't know that one.
+may_end() {
+    runs=$(run_elsewhere) || return 0
+    echo
+    echo "$runs.  Stopping it now leaves it unfinished."
+    printf 'y: %s all the same   Enter: back to the menu ' "$1"
+    read -r sure || exit 0
+    case $sure in
+        y) return 0 ;;
+        "") ;;
+        *) note=$UNKNOWN ;;
+    esac
+    return 1
+}
+
 # run_backup [boot]: bko-stick-backup in the foreground on this terminal (it
 # asks for the password and YES), then its result screen.  "boot": the boot's
 # run, whose end the other consoles are told.  The mounts that looks for
@@ -428,7 +475,7 @@ menu() {
         failed) back="  Enter: start bko-rescue again" ;;
         *) back= ;;
     esac
-    most=4
+    most=4 note=
     ! has_backup || most=6
     while :; do
         clear 2>/dev/null
@@ -447,17 +494,21 @@ menu() {
         fi
         [ -z "$back" ] || echo "$back"
         echo
+        [ -z "$note" ] || echo "$note"
+        note=
         # printf, not read -p: OpenBSD's ksh takes -p as a coprocess.
         printf 'Choose [1-%s]: ' $most
         read -r choice || exit 0
-        if [ $most -eq 4 ]; then case $choice in 5 | 6) continue ;; esac; fi
+        if [ $most -eq 4 ]; then case $choice in 5 | 6) choice=none ;; esac; fi
         case $choice in
             # DragonFly's sh has no -l (a login shell).
             1) if [ "$(uname -s)" = DragonFly ]; then /bin/sh -i; else /bin/sh -l; fi ;;
             2) "$here/remote-access"; printf 'Press Enter to continue. '; read -r _ ;;
             # illumos' shutdown has neither: its reboot and poweroff do the same.
-            3) if [ "$(uname -s)" = SunOS ]; then reboot; else shutdown -r now; fi ;;
-            4) if [ "$(uname -s)" = SunOS ]; then poweroff; else shutdown -p now; fi ;;
+            3) may_end reboot || continue
+               if [ "$(uname -s)" = SunOS ]; then reboot; else shutdown -r now; fi ;;
+            4) may_end "power off" || continue
+               if [ "$(uname -s)" = SunOS ]; then poweroff; else shutdown -p now; fi ;;
             5) run_backup ;;
             6) if [ -z "$back" ]; then
                    printf "This stick has no bko-rescue.  Press Enter to continue. "; read -r _
@@ -468,6 +519,7 @@ menu() {
                    return 0
                fi ;;
             "") [ -z "$back" ] || return 0 ;;
+            *) note=$UNKNOWN ;;
         esac
     done
 }

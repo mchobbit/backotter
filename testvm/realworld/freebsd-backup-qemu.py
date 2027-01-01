@@ -525,8 +525,24 @@ def case_pages(b: Bench) -> None:
     pc, s = b.planted("freebsd15-ufs", "pages"), b.stick("pages")
     page = r"-- Enter: go on --$"
     with b.vm(s, [pc]) as v:
-        t = Talk(v, size="rows 20 columns 80")
-        said = t.answer(ASK, PW) + t.wait(ASK)
+        # Stopped while nothing that is typed shows: the terminal is as it was, also after a second Ctrl-C.
+        shows = r"(?<!-)\becho\b"
+        for where, keys in ((ASK, "\x03"), ("Looking at the stick", "\x03\x03")):
+            t = Talk(v, first="stty echo;")
+            t.wait(where)
+            v.con.send(keys)
+            time.sleep(10)
+            check(re.search(shows, on := v.ok("stty -a -f /dev/tty")) is not None, f"no echo after {len(keys)} Ctrl-C: {on}")
+        v.ok("stty -f /dev/tty -echo; bko-holt store release --all; true")
+        t = Talk(v, size="rows 20 columns 80", first="stty echo;")
+        early = t.wait("Looking at the stick\n")
+        v.con.send("\nu\nu\n" + "early\n" * 3)       # While the disks are opened: no password.
+        early += t.wait(ASK)
+        check("New password" in early and "early" not in early and "\nu\n" not in early, f"what was typed early shows or counts: {early}")
+        time.sleep(5)
+        check(not v.con.buf.strip(), f"a key typed ahead answered the password question: {v.con.buf[-300:]!r}")
+        v.con.send(PW + "\n")
+        said = early + t.wait(ASK)
         v.con.send(PW + "\n")
         v.con.send("\nYES\nYES\n")      # Before the confirm screen is there.
         more = t.wait(page)

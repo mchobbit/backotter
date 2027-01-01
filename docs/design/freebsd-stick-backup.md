@@ -1282,7 +1282,7 @@ disks, and that nothing of the PC is left open.
 | `small` | a stick of 4.2 GiB, and one of 8.1 GiB that is too full | the first is refused; the second gets the menu of W13 |
 | `wrong` | a wrong password, also after a new image | the stick is the same byte for byte; then a good backup |
 | `check` | the check's bytes by QEMU's count; then a pack changed on the stick, its time kept | 443 MiB read of the 436 MiB stored, twice; then FAIL: "the backup doesn't read back from the stick" |
-| `pages` | a terminal of 20 rows and 80 columns; Enter and `YES` typed ahead | PASS: the page and the question wait for a key of their own; the disks, the stick and partition 4 stand above the question; no line is wider than 80 columns, and no password shows |
+| `pages` | a terminal of 20 rows and 80 columns; Enter, a password and `YES` typed ahead; Ctrl-C once and twice while nothing shows | PASS: what is typed while the disks are opened doesn't show and is no password; after Ctrl-C the terminal shows again what is typed; the page and the question wait for a key of their own; the disks, the stick and partition 4 stand above the question; no line is wider than 80 columns, and no password shows |
 | `unread` | a file on a bad block | named, PARTIAL |
 | `gone` | a folder with a name whose file isn't there | named, PARTIAL, though rustic-bko ends with 0 |
 | `fullstick` | a first run fills the stick; then `/data` is left out.  A run that had room by the estimate is killed after 45 s, and run again; then its snapshots are deleted | FAIL, and why; then a good backup (PARTIAL).  The killed run's stored files are used, and it isn't called too large.  The store without snapshots is left as it is; the commands on the screen set it aside, and the next run is good |

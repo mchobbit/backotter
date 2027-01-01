@@ -928,18 +928,20 @@ pub(crate) fn kind_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Stri
         .map(|c| c.kind)
 }
 
-/// Whether a crypt dm device of LAYOUT sits on the source device SRC,
-/// straight or through others (dm-integrity under LUKS2's).
-pub(crate) fn crypt_over(layout: &Layout, src: &str, depth: usize) -> bool {
-    layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
-        let Some(n) = d.get("name").and_then(Value::as_str) else {
-            return false;
-        };
-        let under = layout.slaves(n);
-        under.iter().any(|x| x == src)
-            && (d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
-                || (depth < 8 && crypt_over(layout, n, depth + 1)))
-    })
+/// Why NODE has nothing of the source's NAME, a container of type TY that
+/// load makes nothing on (`Built::left_blank`).
+fn left_blank_text(node: &str, name: &str, ty: &str) -> String {
+    match ty {
+        "crypto_LUKS" => format!(
+            "{node} has no LUKS container: {name}'s was closed when the dump was made, so its content isn't in the backup and load didn't make it"
+        ),
+        "linux_raid_member" => format!(
+            "{node} is a member of no md array: the array of {name} wasn't running when the dump was made, so its content isn't in the backup and load didn't make it"
+        ),
+        _ => format!(
+            "{node} is no LVM physical volume: {name} was one of no volume group in the dump, so nothing of it is in the backup and load didn't make it"
+        ),
+    }
 }
 
 /// The UUID of what's on a device node, read from the device.
@@ -1142,7 +1144,10 @@ pub(crate) fn read_as<'a>(
             .filter(|p| !imported.contains(p))
             .map(|p| format!("pool {p}")),
     );
-    let total = assembled.len() + built.pools.len();
+    let bare = built.bare_groups_alone();
+    let not_there = bare.iter().filter(|g| !g.is_made(sys));
+    missing.extend(not_there.map(|g| format!("volume group {}", g.name)));
+    let total = assembled.len() + built.pools.len() + bare.len();
     let mut st = tally(total - missing.len(), total);
     let mut why = if missing.is_empty() {
         String::new()
@@ -1527,6 +1532,7 @@ pub(crate) fn read_as<'a>(
     // so after it alone none does (`Reading::assembled_seen`).
     let mut assembled_seen = false;
     let mut blank = vec![];
+    let mut left_blank = vec![];
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
         // A replace's old device, or a spare that was in use: made as
@@ -1581,12 +1587,10 @@ pub(crate) fn read_as<'a>(
         };
         checked += 1;
         if uuid_at(sys, fam, &node) != Some(want.to_ascii_lowercase()) {
-            // A LUKS container closed when the dump was made: load makes
-            // nothing on it (the plan's note, rawvol.rs `closed_luks_note`).
-            if ty == Some("crypto_LUKS") && !crypt_over(layout, name, 0) {
-                unsigned.push(format!(
-                    "{node} ({name}'s LUKS container was closed when the dump was made: load doesn't make it, and its content isn't in the backup)"
-                ));
+            // A container load makes nothing on, as the plan's note says
+            // (`Built::left_blank`): not missing, but said.
+            if let Some((_, ty)) = built.left_blank.iter().find(|(d, _)| d == name) {
+                left_blank.push(left_blank_text(&node, name, ty));
             } else {
                 blank.push((name.to_string(), node.clone()));
                 unsigned.push(node);
@@ -1657,7 +1661,9 @@ pub(crate) fn read_as<'a>(
             .is_some_and(|r| matches!(r.1, State::NotDone | State::Partly));
     let why = if open {
         "still open".into()
-    } else if closed || !partitioned {
+    } else if closed {
+        left_blank.join("; ")
+    } else if !partitioned {
         String::new()
     } else {
         format!("not made: {}", unsigned.join(", "))
@@ -2326,7 +2332,8 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     if opening && anew::left(&r.mapping, &r.system, sys).due {
         why.push("no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again".into());
     } else if opening
-        && matches!(assembled_row, Some(State::Nothing))
+        && (matches!(assembled_row, Some(State::Nothing))
+            || !r.built.bare_groups_alone().is_empty())
         && !matches!(row(Stage::Format), Some(State::Done | State::Nothing))
     {
         let missing = r
@@ -4682,6 +4689,301 @@ mod tests {
         t.file("/dev/vdb1", vec![0u8; 65536]);
         let r = close();
         assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
+    }
+
+    /// A LUKS container on a partition that was closed when the dump was made:
+    /// load makes nothing on it, as the plan says, so close's row doesn't want
+    /// it there, and says what isn't (a restore with all it promised ended
+    /// with exit 1, docs/design/mx.md, 2026-12-29).  A file system that load
+    /// makes is still wanted beside it.
+    #[test]
+    fn close_wants_no_container_that_was_closed_at_the_dump() {
+        let t = rescue_j("status-close-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::closed_luks();
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = ["--map", "vda=vdb", "--only", "status"];
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let close = || {
+            let rows = rows(&lay, &opts_j(&a), &s).0;
+            rows.into_iter().find(|r| r.0 == Stage::Close).unwrap()
+        };
+        let said = "/dev/vdb2 has no LUKS container: vda2's was closed when the dump was made, so its content isn't in the backup and load didn't make it";
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::Done, said), "{r:?}");
+        let (code, out, _) = run(&lay, &opts_j(&a), &s);
+        assert_eq!(code, EXIT_OK, "{out}");
+        assert!(
+            out.contains(&format!("\nclose      done           ({said})\n")),
+            "{out}"
+        );
+        let v = doc_of(&l, &[&a[..], &["--json"]].concat(), &s).1;
+        let row = v.arr_at(&["stages"]).last().unwrap();
+        assert_eq!(
+            (row.get_str("state"), row.get_str("why")),
+            (Some("done"), Some(said))
+        );
+
+        // The container is there after all (nothing wiped it): nothing to say.
+        t.file(
+            "/dev/vdb2",
+            crate::probe::luks::sample::luks2("c105ed00-0000-4000-8000-000000000002", ""),
+        );
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::Done, ""), "{r:?}");
+
+        // The ext4 not made is still seen, alone.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        t.file("/dev/vdb1", vec![0u8; 65536]);
+        let r = close();
+        assert_eq!(
+            (r.1, r.2.as_str()),
+            (State::NotDone, "not made: /dev/vdb1"),
+            "{r:?}"
+        );
+    }
+
+    /// A container that was open is load's to make: one that isn't there is
+    /// still "not made".  Beside it, the closed one doesn't keep what assemble
+    /// made from being opened again (`Reading::openable`).
+    #[test]
+    fn close_wants_the_container_that_was_open_beside_a_closed_one() {
+        let t = rescue_j("status-close-open-and-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let at = |j: &str| {
+            let j = crate::json::parse(j).unwrap();
+            j.at(&["storage", "disks", "0", "partitions", "1", "content"])
+                .unwrap()
+                .clone()
+        };
+        let mut v = crate::json::parse(&luks_keyfile()).unwrap();
+        *v.at_mut(&["storage", "disks", "0", "partitions", "1", "content"])
+            .unwrap() = at(&sample::closed_luks());
+        v.at_mut(&["storage", "fstab"])
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e.get_str("type") != Some("swap"));
+        let l = v.compact();
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = ["--map", "vda=vdb", "--only", "status"];
+        let lay = Layout::from_json(v).unwrap();
+        let look = || {
+            let r = read(&lay, &opts_j(&a), &s);
+            let close = r.rows.iter().find(|r| r.0 == Stage::Close).unwrap();
+            (close.1, close.2.clone(), r.openable)
+        };
+        t.file("/dev/vdb3", vec![0u8; 65536]);
+        assert_eq!(
+            look(),
+            (State::NotDone, "not made: /dev/vdb3".to_string(), false)
+        );
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        let (st, why, openable) = look();
+        assert!(
+            st == State::Done && why.starts_with("/dev/vdb2 has no LUKS container: ") && openable,
+            "{st:?} {why} {openable}"
+        );
+    }
+
+    /// A group none of whose volumes was active when the dump was made: status
+    /// has its volumes as assemble's (it said "nothing" of that stage), open as
+    /// long as they are there, and to be opened again once closed.
+    #[test]
+    fn a_group_with_no_volume_active_at_the_dump_is_assembles() {
+        let t = rescue_j("status-unseen-group", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        // (The PV sample's own UUID.)
+        let l = sample::second_group(false).replace(
+            "bkoLVM-0000-0000-0000-0000-0000-000011",
+            "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
+        );
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--accept-empty",
+            "debvg/swap",
+            "--accept-empty",
+            "debvg/boot",
+            "--only",
+            "status",
+        ];
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let look = || {
+            let r = read(&lay, &opts_j(&a), &s);
+            let row = |st: Stage| {
+                let r = r.rows.iter().find(|r| r.0 == st).unwrap();
+                (r.1, r.2.clone())
+            };
+            (row(Stage::Assemble), row(Stage::Close), r.openable)
+        };
+        let nodes = ["/dev/mapper/debvg-swap", "/dev/mapper/debvg-boot"];
+        let missing = format!("missing: {}, {}", nodes[0], nodes[1]);
+        assert_eq!(
+            look(),
+            (
+                (State::NotDone, missing.clone()),
+                (State::NotDone, "not made: /dev/vdb2".into()),
+                false
+            )
+        );
+        // Made, and open.
+        t.file("/dev/vdb2", crate::probe::lvm::sample::pv(512, 1 << 20));
+        nodes.iter().for_each(|n| _ = t.file(n, ""));
+        assert_eq!(
+            look(),
+            (
+                (State::Done, String::new()),
+                (State::NotDone, "still open".into()),
+                false
+            )
+        );
+        let v = doc_of(&l, &[&a[..], &["--json"]].concat(), &s).1;
+        let open = v.arr_at(&["open", "containers"]);
+        let open: Vec<_> = open
+            .iter()
+            .map(|c| (c.get_str("source"), c.get_str("node")))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                (Some("debvg/swap"), Some(nodes[0])),
+                (Some("debvg/boot"), Some(nodes[1]))
+            ]
+        );
+        // Closed again.
+        nodes
+            .iter()
+            .for_each(|n| std::fs::remove_file(s.p(n)).unwrap());
+        assert_eq!(
+            look(),
+            (
+                (State::NotDone, missing),
+                (State::Done, String::new()),
+                true
+            )
+        );
+    }
+
+    /// The other containers that load makes nothing on, beside what it makes:
+    /// a member of an array that wasn't running when the dump was made, and a
+    /// physical volume of no volume group.
+    #[test]
+    fn close_wants_no_stopped_arrays_member_nor_lone_physical_volume() {
+        for (content, said) in [
+            (
+                r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "3aaa0122:29827cfa:5331ad66:ca767371", "label": "deb13:0", "version": "1.2"}"#,
+                "/dev/vdb2 is a member of no md array: the array of vda2 wasn't running when the dump was made, so its content isn't in the backup and load didn't make it",
+            ),
+            (
+                r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000011"}"#,
+                "/dev/vdb2 is no LVM physical volume: vda2 was one of no volume group in the dump, so nothing of it is in the backup and load didn't make it",
+            ),
+        ] {
+            let t = rescue_j("status-close-left-blank", &source_mbr());
+            let s = sys_j(&t, FakeRunner::default());
+            let l = sample::with_vda2(content);
+            record(&t, &l, &s);
+            formatted(&t);
+            t.file("/dev/vdb2", vec![0u8; 65536]);
+            let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+            let close = || {
+                let rows = rows(&lay, &opts_j(&["--map", "vda=vdb", "--only", "status"]), &s).0;
+                let r = rows.into_iter().find(|r| r.0 == Stage::Close).unwrap();
+                (r.1, r.2)
+            };
+            assert_eq!(close(), (State::Done, said.to_string()));
+            t.file("/dev/vdb1", vec![0u8; 65536]);
+            assert_eq!(close(), (State::NotDone, "not made: /dev/vdb1".to_string()));
+        }
+    }
+
+    /// A group with no volume has no node: its physical volume shows it.  One
+    /// of that UUID with no group on it (a stop after pvcreate), or with
+    /// another's, isn't it.
+    #[test]
+    fn a_group_with_no_volume_shows_by_its_physical_volume() {
+        let t = rescue_j("status-bare-group", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = bare_group(&known_disks(&t));
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        record(&t, &l, &s);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let look = || {
+            let r = read(&lay, &opts_j(&["--map", "vda=vdb", "--only", "status"]), &s);
+            let of = |st: Stage| r.rows.iter().find(|r| r.0 == st).map(|r| (r.1, r.2.clone()));
+            (of(Stage::Assemble).unwrap(), of(Stage::Close).unwrap())
+        };
+        let missing = (State::NotDone, "missing: volume group vg0".to_string());
+        assert_eq!(look(), (missing.clone(), (State::NotDone, "not made: /dev/vdb2".into())));
+        let pv = |metadata: &str| crate::probe::lvm::sample::pv_with(512, 1 << 20, metadata);
+        t.file("/dev/vdb2", pv(""));
+        assert_eq!(look().0, missing);
+        let metadata = crate::probe::lvm::sample::METADATA;
+        t.file("/dev/vdb2", pv(&metadata.replacen("vg0", "vg9", 1)));
+        assert_eq!(look().0, missing);
+        t.file("/dev/vdb2", pv(metadata));
+        assert_eq!(look(), ((State::Done, String::new()), (State::Done, String::new())));
+    }
+
+    /// Going on after a reboot, which took this session's record: with the
+    /// group's volumes closed, open brings them back; with a group that has
+    /// none, there is nothing to open, and a format that didn't end is no Go
+    /// on, as where assemble makes nothing.
+    #[test]
+    fn a_reboot_goes_on_with_an_unseen_group() {
+        let t = rescue_j("status-reboot-unseen-group", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let known = known_disks(&t);
+        let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "status", "--json"];
+        let empty = ["--accept-empty", "debvg/swap", "--accept-empty", "debvg/boot"];
+        let inactive = sample::second_group(false)
+            .replace("bkoLVM-0000-0000-0000-0000-0000-000011", "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff")
+            .replacen(r#""serial": null"#, r#""serial": "BKOSRC-1""#, 1);
+        for (l, args) in [(inactive, &empty[..]), (bare_group(&known), &[])] {
+            let a = [&base[..], args].concat();
+            formatted(&t);
+            t.file("/dev/vdb2", crate::probe::lvm::sample::pv(512, 1 << 20));
+            let v = doc_of(&l, &a, &s).1;
+            schema(&v);
+            assert_eq!(
+                v.at(&["resume"]).unwrap().compact(),
+                r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
+            );
+            t.file("/dev/vdb1", vec![0u8; 65536]);
+            let v = doc_of(&l, &a, &s).1;
+            assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false), "{}", v.compact());
+        }
+    }
+
+    /// The dump L with vda2 the physical volume of the probe sample's group
+    /// vg0, which has no volume here.
+    fn bare_group(l: &str) -> String {
+        let id = "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff";
+        let of = crate::json::parse(&sample::second_group(false)).unwrap();
+        let mut v = crate::json::parse(l).unwrap();
+        for path in [
+            &["storage", "disks", "0", "partitions", "1", "content"][..],
+            &["storage", "lvm"],
+            &["storage", "fstab"],
+        ] {
+            *v.at_mut(path).unwrap() = of.at(path).unwrap().clone();
+        }
+        let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+        vg.put("name", "vg0");
+        vg.put("logical_volumes", Value::Arr(vec![]));
+        v.compact().replace("bkoLVM-0000-0000-0000-0000-0000-000011", id)
     }
 
     /// Bsd-night U, u02: a restore of a FreeBSD beside a Linux went through

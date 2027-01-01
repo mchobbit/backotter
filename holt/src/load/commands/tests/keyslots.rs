@@ -1937,13 +1937,15 @@ fn a_closed_luks_containers_cipher_isnt_tried() {
     assert_lacks!(every_command(&closed), "cipher-probe.img");
 }
 
-/// crypto-1: and none is given for a container that was open.  The close
-/// check's own test of it (`status::crypt_over`) agrees.
+/// crypto-1: and none is given for a container that was open.  Status's close
+/// row goes by the same (`Built::left_blank`).
 #[test]
 fn a_closed_luks_container_note_names_its_crypttab_line() {
     // autorewritten
     let closed = closed_data_luks("");
-    let notes = built_from(&closed, &[]).notes;
+    let built = built_from(&closed, &[]);
+    assert_eq!(built.left_blank, [("vda2".into(), "crypto_LUKS".into())]);
+    let notes = built.notes;
     let of_closed = notes.iter().filter(|n| n.contains("was closed"));
     let of_closed: Vec<&String> = of_closed.collect();
     assert_eq!(of_closed.len(), 1, "{notes:?}");
@@ -1952,8 +1954,7 @@ fn a_closed_luks_container_note_names_its_crypttab_line() {
     assert_has!(of_closed[0], "the restored crypttab's line data");
 
     let open = data_luks("", None, &["luks"]);
-    assert_lacks!(built_from(&open, &[]).notes, "was closed");
-    let was_open = |dump: &str| crate::load::status::crypt_over(&dump.layout(), "vda2", 0);
-    assert!(!was_open(&closed));
-    assert!(was_open(&open));
+    let built = built_from(&open, &[]);
+    assert_lacks!(built.notes, "was closed");
+    assert_empty!(built.left_blank);
 }

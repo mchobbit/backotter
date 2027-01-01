@@ -206,6 +206,7 @@ mod scripts_swapsview;
 mod sharing;
 mod shell;
 mod slackware;
+mod unseen;
 mod vdevs;
 mod vg;
 mod xfs;

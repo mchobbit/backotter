@@ -213,7 +213,7 @@ impl Builder<'_> {
     pub(super) fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
         // autorewritten
         let name = vg.get_str("name").unwrap_or_default();
-        if self.lost_pv_problems(name) {
+        if self.lost_pv_problems(name) || self.refused_groups.contains(name) {
             return;
         }
         let text = match vg_metadata(vg) {

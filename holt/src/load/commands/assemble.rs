@@ -320,24 +320,27 @@ impl Builder<'_> {
         }
         let (closers, pools) = (self.closers.len(), self.pools.len());
         let mut wipe = Vec::new();
+        let mut unseen = Vec::new();
         match item {
             Item::Md(v) => self.md(&v, &makes, out),
             Item::Luks(v) => self.luks(&v, out),
             Item::Vg(v) => {
                 wipe.extend(on.iter().map(|pv| unlabel(&self.names.node(pv))));
+                unseen = self.unseen_volumes(&v, &makes);
                 self.vg(&v, out);
             }
             Item::Pool(v) => self.pool(&v, out),
         }
         // (The first closer of each is what closes it.)
         if let Some(close) = self.closers.get(closers).cloned() {
-            let nodes = makes.into_iter().map(|(_, node)| node);
+            let nodes = makes.iter().chain(&unseen).map(|(_, node)| node.clone());
             self.undo.push(Undo {
                 nodes: nodes.chain(self.pools[pools..].iter().cloned()).collect(),
                 close,
                 wipe,
             });
         }
+        self.unseen.extend(unseen);
         mark.done(out);
     }
 

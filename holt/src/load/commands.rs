@@ -169,8 +169,13 @@ pub struct Built {
     pub note_codes: Vec<Note>,
     /// What the stages make, for `status` to look for: assemble's device
     /// nodes and pools, format's filesystems (node, type, UUID) and ZFS
-    /// datasets, and mount's mount points.
+    /// datasets, and mount's mount points.  Each of assemble's nodes with the
+    /// device it was in the dump; or with `VG/LV`, where the dump has a device
+    /// of none of the group's volumes (load/unseen.rs).
     pub made: Vec<(String, String)>,
+    /// The volume groups assemble makes that have no volume, so no node
+    /// (`bare_groups_alone`).
+    pub(crate) bare_groups: Vec<super::unseen::BareGroup>,
     /// The thin snapshots, in `made` too: the restore stage makes them, or
     /// nothing does without --repo, never assemble.
     pub thin_snapshots: Vec<super::rawvol::ThinSnapshot>,
@@ -223,6 +228,12 @@ pub struct Built {
     /// (`only_copy_problems`).  Those beside an own tree are in `unbacked`
     /// (load/apart.rs).
     pub closed: Vec<String>,
+    /// The partitions and whole disks (source names) whose container load
+    /// makes nothing on, as the notes say, each with its type: a closed LUKS
+    /// container, a member of an array that wasn't running, a physical volume
+    /// of no volume group (load/rawvol.rs `left_blank`).  Status's close row
+    /// doesn't want those there.
+    pub(crate) left_blank: Vec<(String, String)>,
     /// The source devices that steps name and that have none here
     /// (`nowhere_problem`), a problem of theirs or not.
     pub(crate) nowhere: Vec<String>,
@@ -267,6 +278,18 @@ impl Built {
             let array = s == Stage::Assemble && c.argv.first().is_some_and(|p| p == "mdadm");
             makes && !array && (c.on.is_empty() || c.on.iter().any(|d| d == src))
         })
+    }
+
+    /// The groups that have no volume, where assemble makes nothing else: no
+    /// node and no pool shows then whether it ran, only their physical
+    /// volumes do.  Else none of them: what else it makes shows it.
+    pub(crate) fn bare_groups_alone(&self) -> &[super::unseen::BareGroup] {
+        let is_snapshot = |src: &str| self.thin_snapshots.iter().any(|l| l.src == src);
+        let others = self.made.iter().any(|(src, _)| !is_snapshot(src));
+        if others || !self.pools.is_empty() {
+            return &[];
+        }
+        &self.bare_groups
     }
 
     /// The problems in their order, each with its code (`other` where its
@@ -451,6 +474,17 @@ pub(crate) struct Builder<'a> {
     pub(crate) unbacked: Vec<super::unbacked::Unbacked>,
     /// Built's `closed`.
     pub(crate) closed: Vec<String>,
+    /// Built's `left_blank`.
+    pub(crate) left_blank: Vec<(String, String)>,
+    /// The volumes assemble makes that the dump has no device of
+    /// (`unseen_volumes`): in Built's `made` too, not in `Names::made`, which
+    /// is by the dump's devices.
+    pub(crate) unseen: Vec<(String, String)>,
+    /// Built's `bare_groups`.
+    pub(crate) bare_groups: Vec<super::unseen::BareGroup>,
+    /// The volume groups that LVM won't make or activate, which the plan
+    /// refuses (load/unseen.rs `refuse_groups`).
+    pub(crate) refused_groups: BTreeSet<String>,
     /// The fstab lines whose place had nothing mounted when the source was
     /// dumped, and that aren't mounted for the restore (load/unlisted.rs).
     pub(crate) unmounted: Vec<super::unlisted::UnmountedLine>,
@@ -526,6 +560,10 @@ impl<'a> Builder<'a> {
             md_left_out: vec![],
             unbacked: vec![],
             closed: vec![],
+            left_blank: vec![],
+            unseen: vec![],
+            bare_groups: vec![],
+            refused_groups: BTreeSet::new(),
             unmounted: vec![],
             left_empty_paths: vec![],
             restore_options: vec![],
@@ -546,7 +584,8 @@ impl<'a> Builder<'a> {
             notes: self.notes,
             codes: self.codes,
             note_codes: self.note_codes,
-            made: self.names.made.into_iter().collect(),
+            made: self.names.made.into_iter().chain(self.unseen).collect(),
+            bare_groups: self.bare_groups,
             thin_snapshots: vec![],
             pools: self.pools,
             filesystems: self.filesystems,
@@ -562,6 +601,7 @@ impl<'a> Builder<'a> {
             md_left_out: self.md_left_out,
             unbacked: self.unbacked,
             closed: self.closed,
+            left_blank: self.left_blank,
             nowhere: vec![],
             restore_options: self.restore_options,
             space: vec![],
@@ -581,6 +621,7 @@ impl<'a> Builder<'a> {
         self.btrfs_seeds();
         self.btrfs_unread();
         self.qubes_problems();
+        self.refuse_groups();
         self.unread_problems();
         self.qubes_note();
         self.thin_problems();

@@ -3152,6 +3152,10 @@ fn run_core(
                 t0,
             );
             return fail_with(out, err, &msg);
+        } else if s == Stage::Close && !why.is_empty() {
+            // Done, without what load makes nothing of.
+            log_line(&mut log, &format!("note: {why}"));
+            err += &format!("bko-holt load: close: {why}\n");
         }
         // Haiku (RT14): format.began again once the disks show format
         // done, with what format made on each target, which ties it to the
@@ -6321,6 +6325,194 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("nothing of load's is open now"), "{err}");
+    }
+
+    /// A LUKS container that was closed when the dump was made isn't load's to
+    /// make: close ends with exit 0 and says what isn't there.  A file system
+    /// that load should have made is still a failure.
+    #[test]
+    fn close_after_a_restore_without_a_closed_container_is_no_failure() {
+        let (t, s, _) = restored("load-exec-close-closed-luks", "/usr/sbin/rustic-bko");
+        let lay = Layout::from_json(
+            crate::json::parse(&crate::load::layout::sample::closed_luks()).unwrap(),
+        )
+        .unwrap();
+        let map = opts_of(&["--map", "vda=vdb"]);
+        for (path, text) in crate::load::target::prepare(&lay, &map, &s).mapping.records {
+            t.file(&path, text);
+        }
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let said = "bko-holt load: close: /dev/vdb2 has no LUKS container: vda2's was closed when the dump was made, so its content isn't in the backup and load didn't make it\n";
+        for gone in [None, Some("/dev/vdb1")] {
+            with_filesystems(&t);
+            t.file("/proc/self/mountinfo", "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
+            t.file("/dev/vdb2", vec![0u8; 65536]);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if closes_the_tree(c) {
+                    t.file("/proc/self/mountinfo", "");
+                    if let Some(dev) = gone {
+                        t.file(dev, vec![0u8; 65536]);
+                    }
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+            if gone.is_none() {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(
+                    out.contains("# close done\n") && err.contains(said),
+                    "{out}{err}"
+                );
+                assert!(!err.contains("not done"), "{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(
+                    err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: /dev/vdb1)\n"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    /// A volume group none of whose volumes was active when the dump was made
+    /// is the only thing assemble makes: --through runs the stage, as its plan
+    /// says (it was skipped as "nothing to do already", and close then ended
+    /// with exit 1: docs/design/mx.md, 2026-12-29).  The stage is done once
+    /// its volumes are there, and a failure where they aren't.  Refused before
+    /// anything runs: a volume of that name on a disk that is no target, which
+    /// the clearing would hit.
+    #[test]
+    fn assemble_makes_a_group_with_no_volume_active_at_the_dump() {
+        let (t, s, _) = restored("load-exec-unseen-group", "/usr/sbin/rustic-bko");
+        for p in ["pvcreate", "vgcfgrestore", "vgchange", "vgs", "lvs", "lvcreate", "lvchange"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file("/proc/self/mountinfo", "");
+        let l = crate::load::layout::sample::second_group(false);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let a = ["--map", "vda=vdb", "--accept-empty", "debvg/swap", "--accept-empty", "debvg/boot"];
+        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s).mapping.records {
+            t.file(&path, text);
+        }
+        let stages = [Stage::Partition, Stage::Assemble];
+        let through = |more: &[&str]| opts_of(&[&a[..], &["--through", "assemble"], more].concat());
+        // The plan.
+        let (code, out, err) = run(&lay, &through(&[]), &s, &stages);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            out.contains("# ---- assemble ----\n") && out.contains("vgcfgrestore"),
+            "{out}"
+        );
+        let nodes = ["/dev/mapper/debvg-swap", "/dev/mapper/debvg-boot"];
+        // One of the two alone comes up, then both.
+        for up in [&nodes[..1], &nodes[..]] {
+            let ran = RefCell::new(Vec::new());
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                ran.borrow_mut().push(c.argv.join(" "));
+                if c.argv.first().is_some_and(|w| w == "vgchange") && c.argv.iter().any(|w| w == "y") {
+                    up.iter().for_each(|n| _ = t.file(n, ""));
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &through(&["--commit"]), &s, &stages, &step);
+            let ran = ran.into_inner();
+            let nth = |what: &str| ran.iter().position(|c| c.contains(what));
+            let order = ["pvcreate ", "vgcfgrestore ", "vgchange ", "wipefs --all /dev/mapper/debvg-swap"];
+            let at: Vec<_> = order.iter().map(|w| nth(w)).collect();
+            assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{at:?} {ran:#?}");
+            if up.len() == 2 {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(
+                    err.contains("bko-holt load: assemble ran, but the disks don't show it done: partly done (missing: /dev/mapper/debvg-boot)"),
+                    "{err}"
+                );
+            }
+            for n in nodes {
+                let _ = std::fs::remove_file(s.p(n));
+            }
+            let _ = std::fs::remove_file(s.p(&status::unfinished_marker(Stage::Assemble)));
+        }
+        // Another disk's debvg/boot.
+        t.disk("vdc", "253:32", &[], 512).file("/sys/block/vdc/size", "33554432\n");
+        t.file("/sys/block/dm-7/dev", "252:7\n")
+            .file("/sys/block/dm-7/size", "2048\n")
+            .file("/sys/block/dm-7/dm/name", "debvg-boot\n")
+            .file("/sys/block/dm-7/dm/uuid", "LVM-x\n")
+            .dir("/sys/block/dm-7/slaves/vdc")
+            .dir("/sys/block/vdc/holders/dm-7");
+        t.file("/dev/dm-7", "");
+        std::os::unix::fs::symlink("../dm-7", s.p(nodes[1])).unwrap();
+        let nothing = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| panic!("{c:?}");
+        let (code, out, err) = run_with(&lay, &through(&["--commit"]), &s, &stages, &nothing);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}").contains("/dev/mapper/debvg-boot (debvg/boot of the layout) is here already, as "),
+            "{out}{err}"
+        );
+    }
+
+    /// A volume group with no volume is all that assemble has to make: the
+    /// stage runs, and fails where the group isn't on its physical volume
+    /// then.  With a group of its name on a disk that is no target, nothing
+    /// runs.
+    #[test]
+    fn assemble_makes_a_group_with_no_volume() {
+        let (t, s, _) = restored("load-exec-bare-group", "/usr/sbin/rustic-bko");
+        for p in ["pvcreate", "vgcfgrestore", "vgchange", "vgs", "lvs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file("/proc/self/mountinfo", "");
+        let l = crate::load::layout::sample::second_group(false)
+            .replace("bkoLVM-0000-0000-0000-0000-0000-000011", "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff");
+        let mut v = crate::json::parse(&l).unwrap();
+        let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+        vg.put("name", "vg0");
+        vg.put("logical_volumes", crate::json::Value::Arr(vec![]));
+        let lay = Layout::from_json(v).unwrap();
+        let a = ["--map", "vda=vdb"];
+        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s).mapping.records {
+            t.file(&path, text);
+        }
+        let stages = [Stage::Partition, Stage::Assemble];
+        let o = opts_of(&["--map", "vda=vdb", "--through", "assemble", "--commit"]);
+        for works in [false, true] {
+            t.file("/dev/vdb2", vec![0u8; 65536]);
+            let ran = RefCell::new(Vec::new());
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                let program = c.argv.first().cloned().unwrap_or_default();
+                if works && program == "vgcfgrestore" {
+                    t.file("/dev/vdb2", crate::probe::lvm::sample::pv(512, 1 << 20));
+                }
+                ran.borrow_mut().push(program);
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &stages, &step);
+            let ran = ran.into_inner();
+            assert!(ran.iter().any(|c| c == "pvcreate") && ran.iter().any(|c| c == "vgcfgrestore"), "{ran:?} {out}{err}");
+            if works {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(
+                    err.contains("bko-holt load: assemble ran, but the disks don't show it done: not done (missing: volume group vg0)"),
+                    "{err}"
+                );
+                let _ = std::fs::remove_file(s.p(&status::unfinished_marker(Stage::Assemble)));
+            }
+        }
+        // Another disk's vg0.
+        t.disk("vdc", "253:32", &crate::probe::lvm::sample::pv(512, 1 << 20), 512)
+            .file("/sys/block/vdc/size", "33554432\n");
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let nothing = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| panic!("{c:?}");
+        let (code, out, err) = run_with(&lay, &o, &s, &stages, &nothing);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}").contains("a volume group named vg0 is on vdc (vdc), which isn't a target"),
+            "{out}{err}"
+        );
     }
 
     // ---- the copy marks (RT10e, J10) --------------------------------------

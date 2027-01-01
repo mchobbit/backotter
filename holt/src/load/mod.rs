@@ -97,6 +97,7 @@ pub(crate) mod unbacked;
 pub(crate) mod unlisted;
 pub(crate) mod unmakeable;
 pub(crate) mod unrecognised;
+pub(crate) mod unseen;
 pub(crate) mod vgname;
 pub mod writetable;
 pub mod zfs_be;

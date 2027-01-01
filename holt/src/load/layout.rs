@@ -2240,6 +2240,79 @@ pub mod sample {
             )
     }
 
+    /// `bios_mbr` with CONTENT on vda2 instead of its swap, and no swap line
+    /// in fstab.
+    pub fn with_vda2(content: &str) -> String {
+        let mut t = bios_mbr();
+        for (from, to) in [
+            (
+                r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                content,
+            ),
+            (
+                r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                "",
+            ),
+        ] {
+            assert!(t.contains(from), "the sample changed, no {from}");
+            t = t.replacen(from, to, 1);
+        }
+        t
+    }
+
+    /// `bios_mbr` with a LUKS container on vda2 that was closed when the dump
+    /// was made: load makes nothing on it.
+    pub fn closed_luks() -> String {
+        with_vda2(
+            r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "c105ed00-0000-4000-8000-000000000002", "label": null, "version": "2"}"#,
+        )
+    }
+
+    /// `bios_mbr` with vda2 the physical volume of a volume group beside the
+    /// system, debvg, with the linear LVs swap (32 extents of 4 MiB) and boot
+    /// (175), as in a dump made while it was ACTIVE, or while none of its LVs
+    /// was: the dump then has the group from its metadata alone.
+    pub fn second_group(active: bool) -> String {
+        let lv = |name: &str, n: u64, at: u64, id: u64| {
+            format!(
+                r#"{{"name": "{name}", "id": "bkoLVM-0000-0000-0000-0000-0000-00001{id}", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                    "segments": [{{"start_extent": 0, "extent_count": {n}, "type": "striped", "stripe_count": 1, "stripes": ["pv0", {at}]}}]}}"#,
+                n * 4_194_304
+            )
+        };
+        let vg = format!(
+            r#""lvm": {{"volume_groups": [{{"name": "debvg", "id": "bkoLVM-0000-0000-0000-0000-0000-000012", "seqno": 3, "format": "lvm2",
+                 "status": ["RESIZEABLE", "READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304, "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                 "physical_volumes": [{{"name": "pv0", "id": "bkoLVM-0000-0000-0000-0000-0000-000011", "device_hint": "/dev/vda2",
+                   "dev_size_bytes": 1999634432, "pe_start_bytes": 1048576, "pe_count": 476, "status": ["ALLOCATABLE"], "device": "vda2"}}],
+                 "logical_volumes": [{}, {}]}}]}}"#,
+            lv("swap", 32, 0, 3),
+            lv("boot", 175, 32, 4)
+        );
+        let dev = |dm: &str, name: &str, n: u64, content: &str| {
+            format!(
+                r#"{{"name": "{dm}", "kind": "dm", "size_bytes": {}, "slaves": ["vda2"], "holders": [], "content": {content},
+                   "dm": {{"dm_name": "debvg-{name}", "mapper_path": "/dev/mapper/debvg-{name}", "target": "lvm", "vg": "debvg", "lv": "{name}"}}}}"#,
+                n * 4_194_304
+            )
+        };
+        let dm = if active {
+            format!(
+                "{}, {}",
+                dev("dm-0", "swap", 32, r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000009", "label": null, "page_size": 4096}"#),
+                dev("dm-1", "boot", 175, r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "c105ed00-0000-4000-8000-000000000002", "label": null, "version": "2"}"#)
+            )
+        } else {
+            String::new()
+        };
+        with_vda2(
+            r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000011"}"#,
+        )
+        .replacen(r#""dm_devices": []"#, &format!(r#""dm_devices": [{dm}]"#), 1)
+        .replacen(r#""lvm": {"volume_groups": []}"#, &vg, 1)
+    }
+
     /// A minimal dump: Debian 13, one BIOS + MBR disk with /boot, swap and /.
     pub fn bios_mbr() -> String {
         r#"{

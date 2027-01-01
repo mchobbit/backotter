@@ -1058,6 +1058,11 @@ impl Builder<'_> {
             let full = format!("{}/{}", l.vg, l.lv);
             let size = h(l.bytes);
             let thin = l.kind == "thin";
+            // (Nothing of such a group comes back, asked for or not.)
+            if self.refused_groups.contains(&l.vg) {
+                self.accepted.insert(full);
+                continue;
+            }
             if self.opts.accept_empty.contains(&full) {
                 let note = match &l.origin {
                     Some(o) => format!(
@@ -1292,22 +1297,7 @@ impl Builder<'_> {
         };
         let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
         let (Some("lvm"), Some(vg), Some(lv)) = (dm("target"), dm("vg"), dm("lv")) else {
-            // A closed LUKS container on a partition, a whole disk or an md
-            // array (crypttab's noauto, one opened by hand) loses as much
-            // (crypto-1): its partition is made anew, its ends zeroed, so
-            // not even its header comes back.  A note, as for an LV's.
-            if ty == "crypto_LUKS" && self.names.dev(src).is_some() && !self.is_raw_volume(src)
-            {
-                self.closed_luks_note(src);
-            } else if ty == "linux_raid_member"
-                && self.closed_container(src)
-                && !self.said_unbacked(&[src.to_string()])
-            {
-                // A member of an array that wasn't running, on a partition
-                // or a whole disk: as much is lost (audit list A item 8).
-                // (Beside an own tree `apart_notes` has said so.)
-                self.closed_md_note(src);
-            }
+            self.closed_leaf_note(src, ty);
             return;
         };
         if !self.names.made.contains_key(src) || self.is_raw_volume(src) || self.volatile(vg, lv) {
@@ -1320,6 +1310,35 @@ impl Builder<'_> {
         // (Refused where a target holds it.)
         let lost = self.layout.content(src).and_then(|c| self.lost_lv(src, c));
         self.unbacked.extend(lost);
+    }
+
+    /// `closed_lv_note` for SRC, a partition, whole disk or md array, which
+    /// holds a container of type TY that load makes nothing on: as much is
+    /// lost as on an LV, and not even its header comes back, as the partition
+    /// stage zeroes the ends.  Status's close row doesn't want it there then
+    /// (`Built::left_blank`).
+    fn closed_leaf_note(&mut self, src: &str, ty: &str) {
+        if self.names.dev(src).is_none() || self.is_raw_volume(src) {
+            return;
+        }
+        match ty {
+            // (crypttab's noauto, one opened by hand: crypto-1.)
+            "crypto_LUKS" => self.closed_luks_note(src),
+            // (Audit list A item 8.  Beside an own tree `apart_notes` has
+            // said so.)
+            "linux_raid_member" if self.closed_container(src) => {
+                if !self.said_unbacked(&[src.to_string()]) {
+                    self.closed_md_note(src);
+                }
+            }
+            "LVM2_member" => {
+                if !self.said_unbacked(&[src.to_string()]) {
+                    self.lone_pv_note(src);
+                }
+            }
+            _ => return,
+        }
+        self.left_blank.push((src.to_string(), ty.to_string()));
     }
 
     /// `closed_lv_note`'s note for SRC, a partition, whole disk or md array
@@ -1381,6 +1400,16 @@ impl Builder<'_> {
         ));
     }
 
+    /// `closed_lv_note`'s note for SRC, a partition, whole disk or md array
+    /// load makes that holds a physical volume of no volume group in the dump:
+    /// one that was in none, or whose group the dump couldn't read.
+    fn lone_pv_note(&mut self, src: &str) {
+        let todo = self.reopen("make that readable (vgs, vgck)");
+        self.notes.push(format!(
+            "{src}: it holds an LVM physical volume of no volume group in the dump, so no backup has anything of it: load makes {src} anew with nothing on it, not even the physical volume's label; if it was in no group, nothing is lost, and pvcreate makes it again; if it was in one, {todo}"
+        ));
+    }
+
     /// Every thin snapshot must come back from a raw image: one whose
     /// device the dump doesn't have (inactive when it was made), or that
     /// holds what the dump didn't take raw, is a problem, with or without
@@ -1396,6 +1425,9 @@ impl Builder<'_> {
             }
             let Ok(thin) = self.thin(&vg) else { continue };
             let name = s(&vg, "name").unwrap_or_default();
+            if self.refused_groups.contains(&name) {
+                continue;
+            }
             for (pool, l) in thin
                 .pools
                 .iter()

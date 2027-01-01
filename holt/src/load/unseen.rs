@@ -41,8 +41,8 @@ impl BareGroup {
             let found = sys.open_dev(node).map(|dev| crate::probe::probe_all(&dev));
             let mut found = found.into_iter().flatten();
             let is_it = |uuid: &String| plain(uuid) == plain(id);
-            let Some(pv) = found
-                .find(|c| c.kind == "LVM2_member" && c.uuid.as_ref().is_some_and(is_it))
+            let Some(pv) =
+                found.find(|c| c.kind == "LVM2_member" && c.uuid.as_ref().is_some_and(is_it))
             else {
                 return false;
             };
@@ -66,7 +66,9 @@ fn volumes_with_node(vg: &Value) -> impl Iterator<Item = &str> {
         let kind = lv.str_at(&["segments", "0", "type"]);
         matches!(kind, Some("cache-pool" | "vdo-pool"))
     };
-    shown.filter(move |lv| !is_pool(lv)).filter_map(|lv| lv.get_str("name"))
+    shown
+        .filter(move |lv| !is_pool(lv))
+        .filter_map(|lv| lv.get_str("name"))
 }
 
 impl Builder<'_> {

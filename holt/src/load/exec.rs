@@ -6384,14 +6384,32 @@ mod tests {
     #[test]
     fn assemble_makes_a_group_with_no_volume_active_at_the_dump() {
         let (t, s, _) = restored("load-exec-unseen-group", "/usr/sbin/rustic-bko");
-        for p in ["pvcreate", "vgcfgrestore", "vgchange", "vgs", "lvs", "lvcreate", "lvchange"] {
+        for p in [
+            "pvcreate",
+            "vgcfgrestore",
+            "vgchange",
+            "vgs",
+            "lvs",
+            "lvcreate",
+            "lvchange",
+        ] {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
         t.file("/proc/self/mountinfo", "");
         let l = crate::load::layout::sample::second_group(false);
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let a = ["--map", "vda=vdb", "--accept-empty", "debvg/swap", "--accept-empty", "debvg/boot"];
-        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s).mapping.records {
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--accept-empty",
+            "debvg/swap",
+            "--accept-empty",
+            "debvg/boot",
+        ];
+        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s)
+            .mapping
+            .records
+        {
             t.file(&path, text);
         }
         let stages = [Stage::Partition, Stage::Assemble];
@@ -6409,7 +6427,9 @@ mod tests {
             let ran = RefCell::new(Vec::new());
             let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
                 ran.borrow_mut().push(c.argv.join(" "));
-                if c.argv.first().is_some_and(|w| w == "vgchange") && c.argv.iter().any(|w| w == "y") {
+                if c.argv.first().is_some_and(|w| w == "vgchange")
+                    && c.argv.iter().any(|w| w == "y")
+                {
                     up.iter().for_each(|n| _ = t.file(n, ""));
                 }
                 Ok(Vec::new())
@@ -6417,9 +6437,17 @@ mod tests {
             let (code, out, err) = run_with(&lay, &through(&["--commit"]), &s, &stages, &step);
             let ran = ran.into_inner();
             let nth = |what: &str| ran.iter().position(|c| c.contains(what));
-            let order = ["pvcreate ", "vgcfgrestore ", "vgchange ", "wipefs --all /dev/mapper/debvg-swap"];
+            let order = [
+                "pvcreate ",
+                "vgcfgrestore ",
+                "vgchange ",
+                "wipefs --all /dev/mapper/debvg-swap",
+            ];
             let at: Vec<_> = order.iter().map(|w| nth(w)).collect();
-            assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{at:?} {ran:#?}");
+            assert!(
+                at.iter().all(Option::is_some) && at.is_sorted(),
+                "{at:?} {ran:#?}"
+            );
             if up.len() == 2 {
                 assert_eq!(code, EXIT_OK, "{out}{err}");
             } else {
@@ -6435,7 +6463,8 @@ mod tests {
             let _ = std::fs::remove_file(s.p(&status::unfinished_marker(Stage::Assemble)));
         }
         // Another disk's debvg/boot.
-        t.disk("vdc", "253:32", &[], 512).file("/sys/block/vdc/size", "33554432\n");
+        t.disk("vdc", "253:32", &[], 512)
+            .file("/sys/block/vdc/size", "33554432\n");
         t.file("/sys/block/dm-7/dev", "252:7\n")
             .file("/sys/block/dm-7/size", "2048\n")
             .file("/sys/block/dm-7/dm/name", "debvg-boot\n")
@@ -6448,7 +6477,8 @@ mod tests {
         let (code, out, err) = run_with(&lay, &through(&["--commit"]), &s, &stages, &nothing);
         assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
         assert!(
-            format!("{out}{err}").contains("/dev/mapper/debvg-boot (debvg/boot of the layout) is here already, as "),
+            format!("{out}{err}")
+                .contains("/dev/mapper/debvg-boot (debvg/boot of the layout) is here already, as "),
             "{out}{err}"
         );
     }
@@ -6464,15 +6494,20 @@ mod tests {
             t.file(&format!("/usr/sbin/{p}"), "");
         }
         t.file("/proc/self/mountinfo", "");
-        let l = crate::load::layout::sample::second_group(false)
-            .replace("bkoLVM-0000-0000-0000-0000-0000-000011", "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff");
+        let l = crate::load::layout::sample::second_group(false).replace(
+            "bkoLVM-0000-0000-0000-0000-0000-000011",
+            "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
+        );
         let mut v = crate::json::parse(&l).unwrap();
         let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
         vg.put("name", "vg0");
         vg.put("logical_volumes", crate::json::Value::Arr(vec![]));
         let lay = Layout::from_json(v).unwrap();
         let a = ["--map", "vda=vdb"];
-        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s).mapping.records {
+        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s)
+            .mapping
+            .records
+        {
             t.file(&path, text);
         }
         let stages = [Stage::Partition, Stage::Assemble];
@@ -6490,7 +6525,10 @@ mod tests {
             };
             let (code, out, err) = run_with(&lay, &o, &s, &stages, &step);
             let ran = ran.into_inner();
-            assert!(ran.iter().any(|c| c == "pvcreate") && ran.iter().any(|c| c == "vgcfgrestore"), "{ran:?} {out}{err}");
+            assert!(
+                ran.iter().any(|c| c == "pvcreate") && ran.iter().any(|c| c == "vgcfgrestore"),
+                "{ran:?} {out}{err}"
+            );
             if works {
                 assert_eq!(code, EXIT_OK, "{out}{err}");
             } else {
@@ -6503,14 +6541,20 @@ mod tests {
             }
         }
         // Another disk's vg0.
-        t.disk("vdc", "253:32", &crate::probe::lvm::sample::pv(512, 1 << 20), 512)
-            .file("/sys/block/vdc/size", "33554432\n");
+        t.disk(
+            "vdc",
+            "253:32",
+            &crate::probe::lvm::sample::pv(512, 1 << 20),
+            512,
+        )
+        .file("/sys/block/vdc/size", "33554432\n");
         t.file("/dev/vdb2", vec![0u8; 65536]);
         let nothing = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| panic!("{c:?}");
         let (code, out, err) = run_with(&lay, &o, &s, &stages, &nothing);
         assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
         assert!(
-            format!("{out}{err}").contains("a volume group named vg0 is on vdc (vdc), which isn't a target"),
+            format!("{out}{err}")
+                .contains("a volume group named vg0 is on vdc (vdc), which isn't a target"),
             "{out}{err}"
         );
     }

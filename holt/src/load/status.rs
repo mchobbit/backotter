@@ -4922,11 +4922,22 @@ mod tests {
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
         let look = || {
             let r = read(&lay, &opts_j(&["--map", "vda=vdb", "--only", "status"]), &s);
-            let of = |st: Stage| r.rows.iter().find(|r| r.0 == st).map(|r| (r.1, r.2.clone()));
+            let of = |st: Stage| {
+                r.rows
+                    .iter()
+                    .find(|r| r.0 == st)
+                    .map(|r| (r.1, r.2.clone()))
+            };
             (of(Stage::Assemble).unwrap(), of(Stage::Close).unwrap())
         };
         let missing = (State::NotDone, "missing: volume group vg0".to_string());
-        assert_eq!(look(), (missing.clone(), (State::NotDone, "not made: /dev/vdb2".into())));
+        assert_eq!(
+            look(),
+            (
+                missing.clone(),
+                (State::NotDone, "not made: /dev/vdb2".into())
+            )
+        );
         let pv = |metadata: &str| crate::probe::lvm::sample::pv_with(512, 1 << 20, metadata);
         t.file("/dev/vdb2", pv(""));
         assert_eq!(look().0, missing);
@@ -4934,7 +4945,10 @@ mod tests {
         t.file("/dev/vdb2", pv(&metadata.replacen("vg0", "vg9", 1)));
         assert_eq!(look().0, missing);
         t.file("/dev/vdb2", pv(metadata));
-        assert_eq!(look(), ((State::Done, String::new()), (State::Done, String::new())));
+        assert_eq!(
+            look(),
+            ((State::Done, String::new()), (State::Done, String::new()))
+        );
     }
 
     /// Going on after a reboot, which took this session's record: with the
@@ -4946,10 +4960,28 @@ mod tests {
         let t = rescue_j("status-reboot-unseen-group", &source_mbr());
         let s = sys_j(&t, FakeRunner::default());
         let known = known_disks(&t);
-        let base = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "status", "--json"];
-        let empty = ["--accept-empty", "debvg/swap", "--accept-empty", "debvg/boot"];
+        let base = [
+            "--map",
+            "vda=vdb",
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--only",
+            "status",
+            "--json",
+        ];
+        let empty = [
+            "--accept-empty",
+            "debvg/swap",
+            "--accept-empty",
+            "debvg/boot",
+        ];
         let inactive = sample::second_group(false)
-            .replace("bkoLVM-0000-0000-0000-0000-0000-000011", "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff")
+            .replace(
+                "bkoLVM-0000-0000-0000-0000-0000-000011",
+                "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
+            )
             .replacen(r#""serial": null"#, r#""serial": "BKOSRC-1""#, 1);
         for (l, args) in [(inactive, &empty[..]), (bare_group(&known), &[])] {
             let a = [&base[..], args].concat();
@@ -4963,7 +4995,12 @@ mod tests {
             );
             t.file("/dev/vdb1", vec![0u8; 65536]);
             let v = doc_of(&l, &a, &s).1;
-            assert_eq!(v.bool_at(&["resume", "go_on"]), Some(false), "{}", v.compact());
+            assert_eq!(
+                v.bool_at(&["resume", "go_on"]),
+                Some(false),
+                "{}",
+                v.compact()
+            );
         }
     }
 
@@ -4983,7 +5020,8 @@ mod tests {
         let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
         vg.put("name", "vg0");
         vg.put("logical_volumes", Value::Arr(vec![]));
-        v.compact().replace("bkoLVM-0000-0000-0000-0000-0000-000011", id)
+        v.compact()
+            .replace("bkoLVM-0000-0000-0000-0000-0000-000011", id)
     }
 
     /// Bsd-night U, u02: a restore of a FreeBSD beside a Linux went through

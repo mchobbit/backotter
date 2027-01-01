@@ -3,8 +3,8 @@
 //! makes nothing on (load/rawvol.rs `closed_leaf_note`).
 
 use super::{
-    at_mut, built_from, data_luks, every_command, json, lv_mut,
-    partition_content, set, swapped, unset,
+    at_mut, built_from, data_luks, every_command, json, lv_mut, partition_content, set, swapped,
+    unset,
 };
 use crate::json::Value;
 use crate::load::Stage;
@@ -94,7 +94,9 @@ fn inactive_volumes_are_still_refused_without_accept_empty() {
 fn a_partly_active_group_shows_by_its_active_volumes() {
     let mut v = json(&sample::second_group(true));
     let devices = at_mut(&mut v, "storage.dm_devices").as_array_mut();
-    devices.unwrap().retain(|d| d.get_str("name") == Some("dm-0"));
+    devices
+        .unwrap()
+        .retain(|d| d.get_str("name") == Some("dm-0"));
     let plan = built_from(&v, &["--accept-empty", "debvg/boot"]);
     assert_empty!(plan.problems);
     assert_eq!(made(&plan), [format!("dm-0 {SWAP}")]);
@@ -118,17 +120,25 @@ fn a_thin_pool_with_no_volume_active_at_the_dump_is_made() {
     };
     let of = |lvs: &[&str]| -> Vec<String> {
         let lvs = lvs.iter();
-        lvs.map(|lv| format!("/dev/mapper/vos--root-{lv}")).collect()
+        lvs.map(|lv| format!("/dev/mapper/vos--root-{lv}"))
+            .collect()
     };
     let mut vg = thin_vg();
     set(&mut vg, "physical_volumes.0.device", "vda2");
     assert_eq!(nodes(&vg, &[]), of(&["init", "root--a", "root--b"]));
 
     let mut snapshot = vg.clone();
-    set(lv_mut(&mut snapshot, "root-b"), "segments.0.origin", "root-a");
+    set(
+        lv_mut(&mut snapshot, "root-b"),
+        "segments.0.origin",
+        "root-a",
+    );
     assert_eq!(nodes(&snapshot, &[]), of(&["init", "root--a"]));
     let empty = ["--accept-empty", "vos-root/root-b"];
-    assert_eq!(nodes(&snapshot, &empty), of(&["init", "root--a", "root--b"]));
+    assert_eq!(
+        nodes(&snapshot, &empty),
+        of(&["init", "root--a", "root--b"])
+    );
 
     let lvs = at_mut(&mut vg, "logical_volumes").as_array_mut().unwrap();
     lvs.retain(|lv| !matches!(lv.get_str("name"), Some("root-a" | "root-b")));
@@ -141,7 +151,10 @@ fn an_unused_cache_pool_isnt_looked_for() {
     let mut v = inactive();
     let boot = lv_mut(at_mut(&mut v, DEBVG), "boot");
     set(boot, "segments.0.type", "cache-pool");
-    assert_eq!(made(&built_from(&v, DEBVG_EMPTY)), [format!("debvg/swap {SWAP}")]);
+    assert_eq!(
+        made(&built_from(&v, DEBVG_EMPTY)),
+        [format!("debvg/swap {SWAP}")]
+    );
 }
 
 /// On vda1 and vda2: one pvcreate for each, then one vgcfgrestore.
@@ -164,7 +177,10 @@ fn an_inactive_group_on_two_physical_volumes_is_made() {
     assert_empty!(plan.problems);
     assert_eq!(made(&plan).len(), 2);
     let steps: Vec<String> = assemble(&plan).iter().map(|(a, _)| a.join(" ")).collect();
-    assert_eq!(steps.iter().filter(|c| c.starts_with("pvcreate ")).count(), 2);
+    assert_eq!(
+        steps.iter().filter(|c| c.starts_with("pvcreate ")).count(),
+        2
+    );
     let both = "vgcfgrestore --devicesfile  --devices /dev/vdb2,/dev/vdb1 ";
     assert_has!(steps, both);
 
@@ -203,7 +219,11 @@ fn an_inactive_group_inside_luks_is_made() {
         ["cryptsetup open", "pvcreate ", "vgcfgrestore ", "vgchange "]
     );
     // (The container's own node shows that assemble ran.)
-    set(&mut v, "storage.lvm.volume_groups.0.logical_volumes", json("[]"));
+    set(
+        &mut v,
+        "storage.lvm.volume_groups.0.logical_volumes",
+        json("[]"),
+    );
     let plan = built_from(&v, &[]);
     assert_eq!(plan.bare_groups.len(), 1);
     assert_empty!(plan.bare_groups_alone());
@@ -225,7 +245,11 @@ fn a_group_with_no_volume_at_all_is_made() {
 
 /// vda2 with its size, which the sample lacks.
 fn sized(v: &mut Value) {
-    set(v, "storage.disks.0.partitions.1.size_bytes", 1_999_634_432u64);
+    set(
+        v,
+        "storage.disks.0.partitions.1.size_bytes",
+        1_999_634_432u64,
+    );
 }
 
 fn exported(v: &mut Value) {
@@ -257,8 +281,11 @@ type Change = fn(&mut Value);
 /// not: nothing makes such a group come back.
 #[test]
 fn a_group_that_lvm_wont_make_is_refused() {
-    let cases: [(Change, &str); 3] =
-        [(exported, EXPORTED), (twice, TWICE), (past_the_end, PAST_THE_END)];
+    let cases: [(Change, &str); 3] = [
+        (exported, EXPORTED),
+        (twice, TWICE),
+        (past_the_end, PAST_THE_END),
+    ];
     for (change, why) in cases {
         for active in [false, true] {
             let mut v = json(&sample::second_group(active));
@@ -286,11 +313,18 @@ fn a_group_that_fits_isnt_refused() {
     let mut v = inactive();
     sized(&mut v);
     let pv = format!("{DEBVG}.physical_volumes.0");
-    set(&mut v, &format!("{pv}.pe_start_bytes"), 1_999_634_432u64 - 476 * 4_194_304);
+    set(
+        &mut v,
+        &format!("{pv}.pe_start_bytes"),
+        1_999_634_432u64 - 476 * 4_194_304,
+    );
     assert_empty!(built_from(&v, DEBVG_EMPTY).problems);
     unset(&mut v, &format!("{pv}.pe_start_bytes"));
     past_the_end(&mut v);
-    assert_lacks!(built_from(&v, DEBVG_EMPTY).problems, "LVM won't make it again");
+    assert_lacks!(
+        built_from(&v, DEBVG_EMPTY).problems,
+        "LVM won't make it again"
+    );
 }
 
 /// What a stage after assemble does needs no such group made.
@@ -309,12 +343,17 @@ fn only_a_run_that_makes_the_group_refuses_it() {
 
 /// The member of an array that no device of the dump is.
 const STOPPED: &str = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "3aaa0122:29827cfa:5331ad66:ca767371", "label": "deb13:0", "version": "1.2"}"#;
-const LONE_PV: &str = r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000011"}"#;
+const LONE_PV: &str =
+    r#"{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000011"}"#;
 
 #[test]
 fn a_container_that_load_makes_nothing_on_is_noted_and_listed() {
     for (content, ty, said) in [
-        (STOPPED, "linux_raid_member", "vda2: it is a member of an md array \"deb13:0\""),
+        (
+            STOPPED,
+            "linux_raid_member",
+            "vda2: it is a member of an md array \"deb13:0\"",
+        ),
         (
             LONE_PV,
             "LVM2_member",

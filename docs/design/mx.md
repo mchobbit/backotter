@@ -521,10 +521,10 @@ What the step can't see:
 - **A closed LUKS container is recognised only by a `cryptomount` line.** If the file has
   none, and the filesystem that it names is in a closed container, it is replaced.
   `grub-install` writes that line whenever `/boot` is encrypted.
-- **A volume group that load doesn't make.** If all its volumes were inactive at the dump, as
-  on antiX, which has no LVM tools, load ends without making the group (below). A container's
-  bytes can then still be on the disk, but nothing finds them there, GRUB neither, so the
-  file is replaced.
+- **A volume group whose volumes were all inactive at the dump**, as on antiX, which has no
+  LVM tools. Load makes the group since 2027-01-01, and its volumes only with `--accept-empty`,
+  which clears the first 4 MiB of each. A container's header is then gone, so the file is
+  replaced.
 - **"Restored" is said of a filesystem, not of the Debian in it.** The file stays, although
   the menu is lost, if the Debian's filesystem was mounted when the dump was made but its
   files aren't in the backup: another mount hid it, `bko-backup` left it out, or the
@@ -631,7 +631,7 @@ marker files, not a whole Debian. `EFI/debian/grub.cfg` was written by hand in
 | on a partition, `--luks2-metadata-size 4m` | the source's own disk | MX | both headers gone | corrected | starts MX |
 | on an LVM volume at the front of its group | the source's own disk | MX, antiX | header gone | corrected | starts MX or antiX |
 | on an LVM volume behind 128 MiB of swap | the source's own disk | MX; antiX with the group active | whole, same sha256 | stays, warning | asks for the passphrase, then shows that Debian's menu |
-| the same, but the group inactive at the dump | the source's own disk | antiX | bytes whole, group not made | corrected | starts antiX |
+| the same, but the group inactive at the dump (before the fix below) | the source's own disk | antiX | bytes whole, group not made | corrected | starts antiX |
 | on a second disk that stays | a new disk | MX | untouched | stays | asks for the passphrase, then shows that Debian's menu |
 
 - **Where the volume lies decides.** Load erases a partition's first 4 MiB, and LVM's data
@@ -641,13 +641,20 @@ marker files, not a whole Debian. `EFI/debian/grub.cfg` was written by hand in
 - Load first refused each restore onto the source's own disk, because it could erase an only
   copy. `--accept-empty` let it go on.
 
-Two faults of load were seen, not of this step, and aren't fixed:
+Two faults of load were seen, not of this step. Both were fixed on 2027-01-01, tested in unit
+tests and not yet in a guest. The table shows the runs before the fix.
 
 - **Exit 1 after a complete restore**, if a container on a partition was closed at the dump:
   "close ran, but the disks don't show it done: not done (not made: ...)". The system starts.
-  62cababf2 does the same.
-- **A volume group whose volumes were all inactive at the dump isn't made.** The plan says
-  that its volumes come back without content; load runs no `vgcfgrestore` and ends with exit 1.
+  62cababf2 does the same. Now load ends with exit 0 and says which container isn't there and
+  why ([layload.md](layload.md), "close"). The same goes for a member of an array that was
+  stopped at the dump, and for a physical volume of no volume group: a unit test showed the
+  same fault there.
+- **A volume group whose volumes were all inactive at the dump isn't made.** The plan said
+  that its volumes come back without content; load ran no `vgcfgrestore` and ended with exit 1.
+  Now `assemble` makes the group and its volumes, and the restore ends with exit 0. A group
+  with no volume is made too. A group that LVM can't make or activate is refused before
+  anything is written ([layload.md](layload.md), "assemble").
 
 Not run: a container on an array, a wrong passphrase, the last row and the 4 MiB one on
 antiX. The logs are on Bigfoot, `~/backotter-work/mx-shared-esp-records/closed-luks`.

@@ -2300,8 +2300,18 @@ pub mod sample {
         let dm = if active {
             format!(
                 "{}, {}",
-                dev("dm-0", "swap", 32, r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000009", "label": null, "page_size": 4096}"#),
-                dev("dm-1", "boot", 175, r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "c105ed00-0000-4000-8000-000000000002", "label": null, "version": "2"}"#)
+                dev(
+                    "dm-0",
+                    "swap",
+                    32,
+                    r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000009", "label": null, "page_size": 4096}"#
+                ),
+                dev(
+                    "dm-1",
+                    "boot",
+                    175,
+                    r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "c105ed00-0000-4000-8000-000000000002", "label": null, "version": "2"}"#
+                )
             )
         } else {
             String::new()

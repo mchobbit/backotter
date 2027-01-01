@@ -801,7 +801,11 @@ fn elementary_with(luks: bool, luks1: bool) -> Tree {
             },
         );
     // (As many extents as vda2 holds.)
-    let extents = if luks { "pe_count = 3839" } else { "pe_count = 15" };
+    let extents = if luks {
+        "pe_count = 3839"
+    } else {
+        "pe_count = 15"
+    };
     let metadata = metadata.replace("pe_count = 3839", extents);
     let pv = lvm::sample::pv_with(512, 1 << 20, &metadata);
     let pv_part = if luks { "vda3" } else { "vda2" };

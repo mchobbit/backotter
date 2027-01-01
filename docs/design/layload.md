@@ -551,6 +551,31 @@ live on.
   runs sees the group's own PVs only (`--devicesfile "" --devices PV,...`),
   so a group elsewhere on the machine, or a PV with one of the group's
   UUIDs on another disk, is never what it acts on.
+  Groups that no device of the dump shows (2027-01-01, `load/unseen.rs`):
+  - None of a group's volumes was active at the dump, as on a system without
+    LVM's tools.  The dump has the group from its PVs' metadata.  `assemble`
+    makes it with the same commands as any other.  Its volumes still need
+    `--accept-empty` (below).  Status looks for each volume's node, and names
+    the volume `VG/LV`, as it has no device name from the dump.  If one
+    volume or more was active, those alone show the group, as before.
+  - A group has no volume at all.  It is made too, with its UUIDs.  Where it
+    is all that `assemble` makes, status looks for it on its PVs: each has
+    its UUID, and one of them names the group.
+  Before that, a stage with only such a group to make was skipped as
+  "nothing to do", and `close` then failed.
+  Groups that LVM can't make or activate are refused by every run that would
+  partition or assemble, so before anything is written (the user,
+  2027-01-01).  With `--accept-empty` too, as no answer makes LVM take them.
+  Tried with LVM 2.03.31:
+  - an exported group: `vgchange --activate y` fails;
+  - two groups of one name: `vgcfgrestore` of the second asks a question
+    while the first has an active volume, and fails without a terminal;
+  - a PV whose extents end past its device, on the source and here:
+    `pvcreate --restorefile` fails.  (If only the target is too small, the
+    refusal is about that.)
+  Each refusal says what to do on the source before a new dump: `vgimport`,
+  `vgrename`, or `pvresize`.  It names `--leave-out-disk` too where load
+  takes that.  Without the source there is no way on for such a layout.
   The seqno: vgcfgrestore commits the file's seqno + 1, and each of close's
   `lvchange`s (read-only, activation skip) one more (lvm2 2.03.31).  The
   restored root's `/etc/lvm/backup/VG` is the source's, at the source's
@@ -622,7 +647,10 @@ live on.
   thin LV the dump shows to have nothing in it are made empty.
   An LV that was active and holds a closed LUKS container, a PV of no volume
   group in the dump, or a member of no md array in it, gets a note: nothing
-  is made on it and nothing puts its content back (`closed_lv_note`).  Since
+  is made on it and nothing puts its content back (`closed_lv_note`).  The
+  same three on a partition or a whole disk get a note as well (the PV's
+  since 2027-01-01, `closed_leaf_note`), and `close` doesn't want them there
+  (below).  Since
   2026-12-28 a restore in place over the LUKS container or the md member is
   refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`), as is one
   over a filesystem on an md array that runs on an LV.  So it is, since that day, on a data disk of a system whose backup is its own tree
@@ -1313,7 +1341,15 @@ after a format that read done, or after a copy began (`restore.started`),
 is still close's failure; status then names partition next, not
 assemble (after a stop marked unfinished, or after an assemble that ended
 when its md, LUKS, LVM or ZFS labels are on the targets' raw devices and
-no copy began: audit review P-3 and its residual).  Close's other steps ask first too: each md member's `bko-holt
+no copy began: audit review P-3 and its residual).
+Three things on a partition or a whole disk are not "not made", as load makes
+nothing of them and the plan's note says so (`Built::left_blank`, 2027-01-01):
+a LUKS container that was closed at the dump, a member of an md array that
+wasn't running then, and an LVM PV of no volume group in the dump.  Close's
+row then reads done and says which isn't there and why ("/dev/vdb2 has no
+LUKS container: ..."), and `close` ends 0 and prints the same, also in its
+log.  Anything else that isn't there is a failure, named alone.
+Close's other steps ask first too: each md member's `bko-holt
 md-lbs` runs only when `mdadm --examine` finds a superblock on it (a member
 of an array assemble never made has none, and is skipped, said, 0), and an
 LV's ACTIVATION_SKIP or read-only flag is set only when `lvs` finds the LV

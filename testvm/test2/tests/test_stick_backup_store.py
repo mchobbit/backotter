@@ -130,14 +130,15 @@ class SystemJson(Base):
         self.assertNotIn("layouts_since", d, "the writer leaves the key out until there is one")
 
     def test_warnings_refusals_first(self):
-        p = self.dump(warnings=["a note", "no pools:\n\x1b[31m load refuses", "empty LV", "other disk", "new option",
+        p = self.dump(warnings=["a note", "no pools:\n\x1b[31m load refuses", "empty LV", "other disk", "a group", "new option",
                                 "keep it (load looks there, or in its --luks-header-dir)"],
                       restore_refused=[{"text": "empty LV", "accept": "--accept-empty"},
                                        {"text": "no pools:\n\x1b[31m load refuses", "accept": None},
                                        {"text": "other disk", "accept": "--leave-out-disk"},
+                                       {"text": "a group", "accept": "--leave-out-vg"},
                                        {"text": "new option", "accept": "--accept-later"}])
         self.assertEqual(self.cli("warnings", p).stdout.splitlines(),
-                         ["refused\tno pools: [31m load refuses", "refused\tnew option", "ask\tempty LV", "ask\tother disk",
+                         ["refused\tno pools: [31m load refuses", "refused\tnew option", "ask\tempty LV", "ask\tother disk", "ask\ta group",
                           "warning\ta note", "kept\tkeep it (load looks there, or in its --luks-header-dir)"])
 
     def test_warnings_none(self):

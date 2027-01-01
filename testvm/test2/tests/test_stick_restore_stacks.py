@@ -1068,6 +1068,11 @@ class KeysTokens(unittest.TestCase):
         self.assertEqual(said(), ["dm-0", "dm-1", "dm-2", "md0", "vda1", "vda2", "vdb1", "vdb2"])
         plan["disks"][1]["target"] = None
         self.assertEqual(said(), ["dm-0", "vda1", "vda2"])
+        # A volume group left out (--leave-out-vg): what is in it isn't made.
+        # What it is on is: vda2's own container, and the rest of the disk.
+        plan["disks"][1]["target"] = {"node": "sdb"}
+        plan["notes"] = [{"code": "vg_left_out", "text": "x", "on": ["vda3"]}]
+        self.assertEqual(said(), ["dm-1", "dm-2", "md0", "vda1", "vda2", "vdb1", "vdb2"])
 
     @unittest.skipUnless((CORPUS / "ubuntu26-luks" / "src.json").exists(), "needs the holt corpus")
     def test_needs_keys(self):
@@ -1593,6 +1598,173 @@ echo "NOW ${SRCS[*]} on ${TARGETS[*]}, other ${OTHER[*]}, fit $FIT"
         self.assertIn("LEFT=disk/by-id/ata-DATA_1 disk/by-path/pci-0000:00:04.0-ata-1.0\n", r.stdout, r.stdout + r.stderr)
 
 
+class LeaveOutVg(unittest.TestCase):
+    """leave_out_vg_offer (the user, 2027-01-01): load's plan refuses a volume
+    group that LVM can't make again, and has the ways to restore the rest
+    (leave_out_vg).  Only those are offered, Enter being no, which stops with
+    load's refusal; y puts --leave-out-vg on every load."""
+
+    SAYS = "volume group arch was exported (vgexport) when the dump was made"
+    GONE = ["volume group arch (UUID UUID-A, on sdb1) isn't made, so these are missing: its volume arch/media, what was mounted at /srv/media",
+            "sdb1 is made and left blank"]
+    WAY = {"vgs": ["arch"], "groups": [{"name": "arch", "uuid": "UUID-A", "on": ["sdb1"]}], "volumes": ["arch/media"],
+           "mounts": ["/srv/media"], "missing": GONE}
+    PROBLEM = {"code": "unsupported", "text": SAYS + ": import it on the source", "vg": "arch", "why": "exported", "says": SAYS,
+               "leave_out_vg": [WAY], "needed": []}
+    TWIN = dict(WAY, vgs=["UUID-B"], groups=[{"name": "arch", "uuid": "UUID-B", "on": ["sdc1", "sdd1"]}], mounts=[], missing=["sdc1 and sdd1 are made and left blank"])
+    TWINS = dict(PROBLEM, why="same_name", says="the source has 2 volume groups named arch", leave_out_vg=[dict(WAY, vgs=["UUID-A"]), TWIN])
+    NOTE = dict(WAY["groups"][0], code="vg_left_out", text="x", missing=GONE, volumes=["arch/media"], mounts=["/srv/media"])
+    HOLT = """#!/bin/bash
+# load --json: $FAKE_T/with.json once the line has $FAKE_T/way's words, else
+# $FAKE_T/plan.json, exit 4.
+echo "$*" >>"$FAKE_T/calls"
+if [ "$2" = "--help" ]; then
+    [ -e "$FAKE_T/old" ] && echo "usage: bko-holt load LAYOUT [--json]" || echo "usage: bko-holt load LAYOUT [--json] [--leave-out-vg NAME|UUID]..."
+    exit 0
+fi
+case "$* " in *"$(cat "$FAKE_T/way") "*) cat "$FAKE_T/with.json"; exit 0 ;; esac
+cat "$FAKE_T/plan.json"
+exit 4
+"""
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-leave-out-vg-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "work").mkdir(mode=0o700)
+        exe(t / "bin" / "bko-holt", self.HOLT)
+        os.environ["FAKE_T"] = str(t)
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("leave_out_vg_offer", "left_out_vgs"))
+        self.layout([{"name": "arch"}])
+        self.plans([self.PROBLEM])
+
+    def layout(self, vgs):
+        (self.t / "layout.json").write_text(json.dumps({"storage": {"lvm": {"volume_groups": vgs}}}))
+
+    def plans(self, problems, way="--leave-out-vg arch", problems_with=(), notes=(NOTE,)):
+        doc = {"format": "bko-holt-plan", "schema": 1, "notes": []}
+        (self.t / "plan.json").write_text(json.dumps(dict(doc, problems=list(problems))))
+        (self.t / "with.json").write_text(json.dumps(dict(doc, problems=list(problems_with), notes=list(notes))))
+        (self.t / "way").write_text(way)
+
+    def run_bash(self, stdin="", given=""):
+        t = self.t
+        script = f"""set -uo pipefail
+export LC_ALL=C
+. {LIB}
+BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json
+ACCEPT=() LUKSDEF=() LEAVE_OUT_VG=() VG_WORDS=()
+LOAD=("$BIN/bko-holt" load "$LAYOUT")
+say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
+die() {{ echo "DIED: $*"; exit 1; }}
+{self.funcs}
+{given}
+leave_out_vg_offer
+echo "LEFT=${{LEAVE_OUT_VG[*]-}} LOAD=${{LOAD[*]:2}} ACCEPT=${{ACCEPT[*]-}} LUKSDEF=${{LUKSDEF[*]-}}"
+left_out_vgs
+for x in ${{VG_WORDS[@]+"${{VG_WORDS[@]}}"}}; do echo "WORDS=$x"; done
+"""
+        exe(t / "s.sh", script)
+        return subprocess.run([BASH, str(t / "s.sh")], input=stdin, capture_output=True, text=True, timeout=60)
+
+    def calls(self):
+        return (self.t / "calls").read_text().splitlines() if (self.t / "calls").exists() else []
+
+    def test_yes_leaves_it_out_of_every_load(self):
+        r = self.run_bash("y\n")
+        lay = f"{self.t}/layout.json"
+        self.assertIn(f"LEFT=arch LOAD={lay} --leave-out-vg arch ACCEPT= LUKSDEF=\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn(f"The restore can't go on with one of the backup's volume groups: {self.SAYS}.\n", r.stdout)
+        self.assertIn("Left out, all of it is missing from the restored system:\n" + "".join(f"  - {x}\n" for x in self.GONE), r.stdout)
+        self.assertIn("put the group right there, and back up again", r.stdout)
+        # What the confirm screen and the end say, from the plan with it.
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("WORDS=")], ["WORDS=" + x for x in self.GONE])
+        self.assertEqual(self.calls(), ["load --help", f"load {lay} --json", f"load {lay} --leave-out-vg arch --json", f"load {lay} --leave-out-vg arch --json"],
+                         "plans: nothing is written")
+        self.assertIn("left out (--leave-out-vg): arch", (self.t / "work" / "run.log").read_text())
+
+    def test_no_is_the_default_and_stops_with_the_refusal(self):
+        refusal = f"DIED: bko-holt load's plan refuses: {self.PROBLEM['text']}; nothing was changed\n"
+        for answer in ("\n", "n\n", "ERASE\n", ""):
+            r = self.run_bash(answer)
+            self.assertEqual(r.returncode, 1, answer)
+            self.assertTrue(r.stdout.endswith(refusal), (answer, r.stdout, r.stderr))
+            self.assertNotIn("--leave-out-vg arch", "\n".join(self.calls()), answer)
+
+    def test_of_two_with_one_name_the_person_picks(self):
+        for stdin, uuid, missing in (("1\ny\n", "UUID-A", self.GONE[1]), ("2\ny\n", "UUID-B", self.TWIN["missing"][0])):
+            self.plans([self.TWINS], "--leave-out-vg " + uuid)
+            # A volume by its name may be the other group's: it stays.
+            r = self.run_bash(stdin, "ACCEPT=(arch/media)")
+            self.assertIn(f"LEFT={uuid} LOAD={self.t}/layout.json --leave-out-vg {uuid} ACCEPT=arch/media", r.stdout, r.stdout + r.stderr)
+            self.assertIn("  1. the one on sdb1, UUID UUID-A, mounted at /srv/media\n  2. the one on sdc1, sdd1, UUID UUID-B, nothing of it was mounted\n", r.stdout)
+            said = r.stdout.split("You chose ")[1].split("LEFT=")[0]
+            self.assertIn(missing, said)
+            self.assertEqual(said.count("made and left blank"), 1, "only the one picked: " + said)
+        for stdin in ("\n", "3\n", "0\n", "x\n", "", "2\n", "2\n\n"):
+            r = self.run_bash(stdin)
+            self.assertEqual(r.returncode, 1, stdin)
+            self.assertIn("DIED: bko-holt load's plan refuses: ", r.stdout, stdin)
+
+    def test_one_that_the_system_needs_is_said_and_not_offered(self):
+        needed = {"name": "arch", "uuid": "UUID-A", "on": ["sdb1"], "why": "the system's /usr is on it"}
+        self.plans([dict(self.TWINS, leave_out_vg=[self.TWIN], needed=[needed])], "--leave-out-vg UUID-B")
+        r = self.run_bash("y\n")
+        self.assertIn("The one on sdb1 can't be left out: the system's /usr is on it.\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn("LEFT=UUID-B ", r.stdout)
+        # Alone: nothing to offer, so nothing asked; the plan refuses it, in load's words.
+        self.plans([dict(self.PROBLEM, leave_out_vg=[], needed=[needed])])
+        r = self.run_bash("y\n")
+        self.assertEqual(r.stdout, f"LEFT= LOAD={self.t}/layout.json ACCEPT= LUKSDEF=\n", r.stderr)
+
+    def test_asks_only_what_this_bko_holt_answers(self):
+        nothing = f"LEFT= LOAD={self.t}/layout.json ACCEPT= LUKSDEF=\n"
+        # Another refusal, and one from before the field.
+        self.plans([{"code": "unsupported", "text": "x", "what": "bcache"}, {k: v for k, v in self.PROBLEM.items() if k != "leave_out_vg"}])
+        self.assertEqual(self.run_bash("y\n").stdout, nothing)
+        # A word that isn't one for the option is no way.
+        self.plans([dict(self.PROBLEM, leave_out_vg=[dict(self.WAY, vgs=["-x; rm"])])])
+        self.assertEqual(self.run_bash("y\n").stdout, nothing)
+        self.plans([self.PROBLEM])
+        (self.t / "old").touch()
+        self.assertEqual(self.run_bash("y\n").stdout, nothing)
+        (self.t / "old").unlink()
+        # No volume group in the backup: no plan run for it.
+        self.layout([])
+        (self.t / "calls").unlink()
+        self.assertEqual((self.run_bash("y\n").stdout, self.calls()), (nothing, []))
+
+    def test_each_group_is_a_question_of_its_own(self):
+        other = dict(self.PROBLEM, vg="two", says="volume group two was exported", leave_out_vg=[dict(self.WAY, vgs=["two"])])
+        self.plans([self.PROBLEM, other], problems_with=[other])
+        r = self.run_bash("y\n\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("volume group two was exported", r.stdout)
+        self.assertEqual(r.stdout.count("Left out, all of it is missing"), 2, r.stdout)
+
+    def test_what_was_accepted_in_the_group_goes(self):
+        """load refuses an --accept-empty that names nothing it restores.  The
+        device that the group is on stays: its only copy is asked about still."""
+        r = self.run_bash("y\n", "ACCEPT=(arch/media sys/root sdb1) LUKSDEF=(arch/media sda3)")
+        self.assertIn("ACCEPT=sys/root sdb1 LUKSDEF=sda3\n", r.stdout, r.stdout + r.stderr)
+
+    def test_given_it_asks_nothing(self):
+        r = self.run_bash("", "LEAVE_OUT_VG=(arch) LOAD+=(--leave-out-vg arch)")
+        self.assertIn(f"LEFT=arch LOAD={self.t}/layout.json --leave-out-vg arch ", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("The restore can't go on", r.stdout)
+        self.assertIn("WORDS=" + self.GONE[0], r.stdout)
+
+    def test_option_takes_only_a_name_or_a_uuid(self):
+        for bad in ("-x", "x; rm", "/dev/vg0", "vg0/data", ""):
+            r = subprocess.run([BASH, str(SCRIPT), "--leave-out-vg", bad], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("[--leave-out-vg NAME|UUID]...", r.stderr, bad)
+        for good in ("vg0", "debian-vg", "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff"):
+            r = subprocess.run([BASH, str(SCRIPT), "--leave-out-vg", good, "--help"], capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), good)
+        self.assertIn("--leave-out-vg NAME|UUID", r.stdout)
+
+
 class AcceptEmpty(unittest.TestCase):
     """--accept-empty DEV (audit 2026-12-14 list A, entry 4): load's JSON
     plan without the flag says what each DEV holds (only_copy's and
@@ -1647,6 +1819,17 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
 
     def words(self, r):
         return [l[6:] for l in r.stdout.splitlines() if l.startswith("WORDS=")]
+
+    def test_an_only_copy_in_a_group_left_out(self):
+        p = {"code": "only_copy", "dev": "sdb3", "target": "sdb", "type": "LVM2_member", "container": "LVM2_member", "vg": "arch",
+             "volumes": ["arch/media", "arch/old"], "text": "x"}
+        ends = "  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds."
+        for extra, where in (({}, "It is on /dev/sdb now, and that may be the only copy."),
+                             ({"unread": "sdb can't be read"}, "It isn't known whether that is still on /dev/sdb: sdb can't be read.  This may be the only copy.")):
+            self.plan(dict(p, **extra))
+            r = self.run_bash(["sdb3"], then="accept_empty_words; accept_empty_screen")
+            self.assertEqual(self.words(r), [f"sdb3 held the volume group arch, which is left out.  The backup has nothing of arch/media, arch/old.  {where}{ends}"], r.stdout + r.stderr)
+            self.assertIn("Erased (--accept-empty): sdb3 held", r.stdout)
 
     def test_each_refusal_in_plain_words_and_the_flag_on_load(self):
         self.plan({"code": "key_needed", "text": "x"}, self.ONLY_COPY, self.UNRECOGNISED, self.UNREAD)
@@ -2129,6 +2312,17 @@ class Script(unittest.TestCase):
         self.assertLess(ask, erase)
         self.assertIn('echo "Comes back EMPTY (--accept-empty): $x"', t)
         self.assertIn('if [[ $x == "${ACCEPT[i]-}: its boot "* ]]; then\n            echo "Not restored (--accept-empty): $x"', t)
+        # --leave-out-vg: what is given is on LOAD before the first plan it
+        # runs; asked once the disks are chosen, before what its yes changes
+        # and before the passphrases; what is missing, from the plan that runs.
+        given = t.index('for d in ${LEAVE_OUT_VG[@]+"${LEAVE_OUT_VG[@]}"}; do LOAD+=(--leave-out-vg "$d"); done')
+        vg = t.index("\nleave_out_vg_offer\n")
+        self.assertLess(t.index('\nLOAD=("$BIN/bko-holt" load "$LAYOUT"'), given)
+        self.assertLess(given, vg)
+        self.assertLess(vg, t.index('do LOAD+=(--accept-luks-defaults "$d"); done'))
+        self.assertLess(vg, t.index("\nvolumes_missing\n"))
+        self.assertLess(plan, t.index("\nleft_out_vgs\n"))
+        self.assertLess(t.index("\nleft_out_vgs\n"), t.index("THESE DISKS WILL BE ERASED"))
         # --accept-luks-defaults: on LOAD before the first plan it runs, and
         # y asked before ERASE too.
         self.assertLess(t.index('for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done'), words)

@@ -64,6 +64,8 @@ def opt(n):
 only, through, commit = opt("--only"), opt("--through"), "--commit" in a
 erased = [a[i + 1] for i, x in enumerate(a) if x == "--erase"]
 assert erased == ["/dev/vdb"], a
+if os.path.exists(T + "/vg-notes"):
+    assert opt("--leave-out-vg") == "arch", a
 said = " ".join(x for x in ("--only " + only if only else "", "--through " + through if through else "",
                             "--commit" if commit else "", "--json" if "--json" in a else "") if x)
 open(T + "/calls", "a").write("load " + said + "\n")
@@ -97,7 +99,8 @@ if "--json" in a and only != "status":
         problems += [{"code": "remake_after_restore", "text": "vda -> /dev/vdb: %s would make what it makes anew there" % s,
                       "disk": "vda", "target": "vdb", "stage": s} for s in ("assemble", "format")]
     print(json.dumps({"format": "bko-holt-plan", "ok": not problems, "exit": 4 if problems else 0, "disks": [
-        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}], "problems": problems}))
+        {"source": {"name": "vda"}, "target": {"node": "vdb", "will_erase": partition}}], "problems": problems,
+        "notes": json.load(open(T + "/vg-notes")) if os.path.exists(T + "/vg-notes") else []}))
 elif not only and not through:
     print("# bko-holt load plan for layout.json\n#\n# Disks:\n#   vda (16 GiB) -> /dev/vdb")
     if problems:
@@ -296,12 +299,12 @@ class Stick(Base):
 
     SHELL = BASH44
 
-    def go(self, answer="ERASE", dry=False):
+    def go(self, answer="ERASE", dry=False, given=""):
         t, kept = self.t, self.disk()["kept"]
         shutil.rmtree(t / "work")
         (t / "work").mkdir()
         own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "another_refusal", "finish", "src_words", "printable",
-                                                     "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words", "left_out_words",
+                                                     "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words", "left_out_words", "left_out_vgs",
                                                      "accept_empty_screen", "accept_empty_confirm", "luks_defaults_confirm", "lacking_words"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
         own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word", "load_through", "lacking", "load_ended"))
@@ -310,8 +313,9 @@ WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks 
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LACKING=() UNNAMED=no nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LEAVE_OUT_VG=() VG_WORDS=() LACKING=() UNNAMED=no nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
+{given}
 {own}
 snap_text() {{ :; }}
 os_of() {{ return 1; }}
@@ -343,6 +347,29 @@ trap finish EXIT
         # The person is told before ERASE is asked for.
         self.assertIn(self.EARLIER, r.stdout)
         self.assertIn("the plan is to erase it first", r.stdout)
+
+    def test_a_volume_group_left_out_is_on_every_load_and_said(self):
+        """--leave-out-vg: every run has it (the fake refuses one without), one
+        again after a failed copy too, and the confirm screen, the end and
+        RESULT say what is missing.  ERASE is asked all the same."""
+        gone = ["volume group arch (on vda3) isn't made, so these are missing: its volume arch/media", "vda3 is made and left blank"]
+        (self.t / "vg-notes").write_text(json.dumps([{"code": "other", "text": "x"}, {"code": "vg_left_out", "text": "x", "name": "arch", "missing": gone}]))
+        given = "LEAVE_OUT_VG=(arch) LOAD+=(--leave-out-vg arch)"
+        self.disk(kept=True, table=True, recorded=False, holds="the old system")
+        r, load = self.go("no", given=given)
+        self.assertEqual((r.returncode, load), (1, [PLAN, JSON]), r.stdout + r.stderr)
+        self.fail_copy()
+        r, load = self.go(given=given)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        r, load = self.go(given=given)
+        self.assertEqual((r.returncode, load), (0, [PLAN, PART, JSON] + self.AGAIN[2:]), r.stdout + r.stderr)
+        screen, end = r.stdout.split("Everything on the disks above will be erased")[0], r.stdout.split("RESULT: PASS")[1]
+        self.assertIn("Left out (--leave-out-vg), so missing from the restored system:\n" + "".join(f"  - {x}\n" for x in gone), screen)
+        self.assertIn("You left this out (--leave-out-vg), so it isn't there:", end)
+        result = (self.t / "work" / "RESULT").read_text()
+        for x in gone:
+            self.assertIn("  - " + x, end)
+            self.assertIn("left out: " + x + "\n", result)
 
     def test_after_a_finished_restore_only_with_erase_typed(self):
         self.go()

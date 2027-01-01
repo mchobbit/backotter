@@ -860,7 +860,7 @@ def raw_of(layout_path):
 # ---- reading a store --------------------------------------------------------------------
 
 # The options of bko-holt load that bko-stick-restore gives it too.
-ASKS = ("--accept-empty", "--accept-luks-defaults", "--leave-out-disk")
+ASKS = ("--accept-empty", "--accept-luks-defaults", "--leave-out-disk", "--leave-out-vg")
 
 
 def warnings_of(layout_path):

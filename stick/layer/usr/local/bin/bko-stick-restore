@@ -4,7 +4,8 @@
 # Usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID]
 #                          [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]...
 #                          [--passphrase-file FILE]... [--accept-empty DEV]...
-#                          [--accept-luks-defaults DEV]... [--dry-run]
+#                          [--accept-luks-defaults DEV]...
+#                          [--leave-out-vg NAME|UUID]... [--dry-run]
 #        (as root: from the stick's shell, menu item 6 or the GRUB entries;
 #        docs/design/stick-restore-boot.md, docs/design/boot-menu.md)
 #
@@ -96,6 +97,19 @@
 #                         and options (allow-discards) it had aren't kept; its
 #                         files are restored.  The confirm screen says so, and
 #                         asks y before ERASE (Enter: no).  One for each
+#   --leave-out-vg NAME|UUID  as bko-holt load's: a volume group that LVM
+#                         can't make or activate again (an exported one, one
+#                         of two with the same name, one with a physical
+#                         volume bigger than its device) isn't made, instead of
+#                         the plan refusing it: its volumes, what was mounted
+#                         on them and their content are missing.  Everything
+#                         else is restored, and what the group was on is made
+#                         and left blank.  Of two with the same name, the
+#                         UUID.  Without it you are asked (below), and with no
+#                         answer the refusal stands.  load refuses it for a group that it
+#                         can make or that the system needs.  The confirm screen
+#                         and the end say what is missing; ERASE and
+#                         --accept-empty are still asked.  One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
 #
@@ -110,7 +124,9 @@
 # whether it has nothing of it or only the image of a volume; for
 # each disk of the backup that isn't here, which disk takes it; the same y
 # for a disk with the image of a volume, where a disk chosen for it holds
-# something beside that that no backup has (or --accept-empty); each encrypted
+# something beside that that no backup has (or --accept-empty); y to leave
+# out a volume group that LVM can't make or activate again, where the system
+# doesn't need it (of two with the same name, which one first); each encrypted
 # volume's passphrase; with --accept-empty, y to restore without its files; for
 # LVM volumes that aren't in the backup, y to restore with them empty; with
 # --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
@@ -189,10 +205,10 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() RESIZED=() ACCEPT=() MISSING=() ACC_WORDS=() ACC_HOW=() LUKSDEF=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() RESIZED=() ACCEPT=() MISSING=() ACC_WORDS=() ACC_HOW=() LUKSDEF=() LEAVE_OUT_VG=() VG_WORDS=()
 declare -A OPT_MAP=()
 
-usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
+usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--leave-out-vg NAME|UUID]... [--dry-run]" >&2; exit 1; }
 LAYOUT_NAME='^/?[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*(/[A-Za-z0-9._+#:=@][A-Za-z0-9._+#:=@-]*)*$'
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -223,6 +239,12 @@ while [[ $# -gt 0 ]]; do
             # A layout name, or VG/LV, as --accept-empty's.
             [[ $# -ge 2 && $2 != /dev/* && $2 =~ $LAYOUT_NAME ]] || usage
             [[ " ${LUKSDEF[*]-} " == *" $2 "* ]] || LUKSDEF+=("$2")
+            shift 2
+            ;;
+        --leave-out-vg)
+            # As LVM names a group, or its UUID.
+            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9_.+][A-Za-z0-9_.+-]*$ ]] || usage
+            [[ " ${LEAVE_OUT_VG[*]-} " == *" $2 "* ]] || LEAVE_OUT_VG+=("$2")
             shift 2
             ;;
         --dry-run) DRY=yes; shift ;;
@@ -737,6 +759,7 @@ only_copy_offer() {
     for i in "${!SRCS[@]}"; do args+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
     for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do args+=(--leave-out-disk "$d"); done
     for d in ${ACCEPT[@]+"${ACCEPT[@]}"}; do args+=(--accept-empty "$d"); done
+    for d in ${LEAVE_OUT_VG[@]+"${LEAVE_OUT_VG[@]}"}; do args+=(--leave-out-vg "$d"); done
     leave_out_offer only_copy "${args[@]}"
     FIT=no
     for i in "${!SRCS[@]}"; do
@@ -786,6 +809,145 @@ left_out_words() {
     fi
 }
 
+# leave_out_vg_offer: a volume group of the backup that LVM can't make or
+# activate again, which bko-holt refuses the restore for (the user, 2027-01-01).
+# load's JSON plan (LOAD as it is: it only reads) has in such a problem
+# (`unsupported`, holt-json.md, "Plan problems") why LVM can't, each way to
+# restore everything else with what --leave-out-vg takes for it, what is
+# missing then, and which group the system needs.  Nothing here decides which
+# groups are fit: with no way there, or a bko-holt without the option, nothing
+# is asked, and the plan below says what it refuses.  Of two groups with one
+# name the person picks one first.  Asked once for each name, No the default: with that, or no answer,
+# the restore stops with the refusal, before anything is written.  y puts the
+# option in LOAD, so on every run, and takes what was accepted on the group's
+# volumes out of ACCEPT and LUKSDEF, as load refuses a name that answers
+# nothing.  It answers no other question: ERASE and --accept-empty stay.
+leave_out_vg_offer() {
+    local doc=$WORK/plan-leave-out-vg.json rc line kind a b c n i pick says refusal why d
+    local -a ways vols needed missing left
+    python3 -c 'import json, sys
+st = json.load(open(sys.argv[1])).get("storage") or {}
+sys.exit(0 if (st.get("lvm") or {}).get("volume_groups") else 1)' "$LAYOUT" 2>>"$LOG" || return 0
+    [[ $("$BIN/bko-holt" load --help 2>&1) == *"--leave-out-vg"* ]] || return 0
+    # (Each turn leaves a group out, or is the last.)
+    for ((n = 0; n < 100; n++)); do
+        "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+        rc=$?
+        if [[ ! ($rc -eq 0 || $rc -eq 4) || ! -s $doc ]]; then
+            say "can't read which volume groups can be left out (bko-holt load --json, exit $rc); the plan below says what it refuses"
+            return 0
+        fi
+        ways=() vols=() needed=() missing=() says='' refusal='' why=''
+        # The first such problem: R, its text; S, why LVM can't; for each way W,
+        # what the option takes, and its volumes, G, what it is on, its UUID and
+        # where it was mounted, and M, each thing that is missing; N, a group
+        # that the system needs, and why.
+        while IFS=$'\t' read -r kind a b c; do
+            case $kind in
+                R) refusal=$a ;;
+                S) says=$a why=$b ;;
+                W) ways+=("$a") vols+=("$b") missing+=("") ;;
+                G) ways[-1]+=$'\t'"the one on $a, UUID $b, $c" ;;
+                M) missing[-1]+="  - $a"$'\n' ;;
+                N) needed+=("The one on $a can't be left out: $b.") ;;
+            esac
+        done < <(python3 -c 'import json, re, sys
+def c(v, n=1000):
+    return ("".join(x for x in v if x.isprintable() and x != "\t")[:n] if isinstance(v, str) else "") or "-"
+def l(v):
+    return v if isinstance(v, list) else []
+def on(g):
+    return ", ".join(c(x, 64) for x in l(g.get("on"))) or "-"
+NAME = r"[A-Za-z0-9_.+][A-Za-z0-9_.+-]*"
+for p in l(json.load(open(sys.argv[1])).get("problems")):
+    ways = [w for w in l(p.get("leave_out_vg")) if isinstance(w, dict)] if isinstance(p, dict) else []
+    ways = [w for w in ways if l(w.get("vgs")) and l(w.get("missing")) and all(isinstance(x, str) and re.fullmatch(NAME, x) for x in w["vgs"])]
+    if not ways:
+        continue
+    print("\t".join(["R", c(p.get("text"), 4000)]))
+    print("\t".join(["S", c(p.get("says")), c(p.get("why"), 32)]))
+    for w in ways:
+        vols = [x for x in l(w.get("volumes")) if isinstance(x, str) and re.fullmatch(NAME + "/" + NAME, x)]
+        print("\t".join(["W", " ".join(w["vgs"]), " ".join(vols) or "-"]))
+        at = ", ".join(c(x, 64) for x in l(w.get("mounts")))
+        for g in l(w.get("groups")):
+            print("\t".join(["G", on(g), c(g.get("uuid"), 64), "mounted at " + at if at else "nothing of it was mounted"]))
+        for x in w["missing"]:
+            print("\t".join(["M", c(x, 4000)]))
+    for g in l(p.get("needed")):
+        print("\t".join(["N", on(g), c(g.get("why"))]))
+    break' "$doc" 2>>"$LOG")
+        [[ ${#ways[@]} -gt 0 ]] || return 0
+        refusal="bko-holt load's plan refuses: $refusal; nothing was changed"
+        {
+            echo
+            echo "The restore can't go on with one of the backup's volume groups: $says."
+            for a in ${needed[@]+"${needed[@]}"}; do echo "$a"; done
+            echo "If the old system still works, answer no, put the group right there, and back up again."
+        } | tee -p -a "$LOG"
+        pick=0
+        if [[ ${#ways[@]} -gt 1 ]]; then
+            {
+                echo "Everything else can be restored if one is left out:"
+                for i in "${!ways[@]}"; do
+                    a=${ways[i]#*$'\t'}
+                    echo "  $((i + 1)). ${a//$'\t'/; }"
+                done
+            } | tee -p -a "$LOG"
+            read -r -p "Which one is left out?  1-${#ways[@]}   Enter: none " a || { say "no answer"; die "$refusal"; }
+            say "answer: $a"
+            [[ $a =~ ^[1-9][0-9]?$ && $a -le ${#ways[@]} ]] || die "$refusal"
+            pick=$((a - 1))
+        fi
+        a=${ways[pick]#*$'\t'}
+        {
+            [[ ${#ways[@]} -eq 1 ]] || echo "You chose ${a//$'\t'/; }."
+            echo "Everything else can be restored.  Left out, all of it is missing from the restored system:"
+            printf '%s' "${missing[pick]}"
+        } | tee -p -a "$LOG"
+        read -r -p "Leave it out of the restore?  y: leave it out   Enter: no " a || { say "no answer"; die "$refusal"; }
+        say "answer: $a"
+        case $a in
+            y | Y | yes | YES) ;;
+            *) die "$refusal" ;;
+        esac
+        for a in ${ways[pick]%%$'\t'*}; do
+            LEAVE_OUT_VG+=("$a") LOAD+=(--leave-out-vg "$a")
+            say "left out (--leave-out-vg): $a"
+        done
+        # (A volume by its name may be the other group's.)
+        [[ $why != same_name ]] || continue
+        left=()
+        for d in ${ACCEPT[@]+"${ACCEPT[@]}"}; do
+            if [[ " ${vols[pick]} " == *" $d "* ]]; then say "--accept-empty $d: not needed, as its volume group is left out"; else left+=("$d"); fi
+        done
+        ACCEPT=(${left[@]+"${left[@]}"}) left=()
+        for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
+            if [[ " ${vols[pick]} " == *" $d "* ]]; then say "--accept-luks-defaults $d: not needed, as its volume group is left out"; else left+=("$d"); fi
+        done
+        LUKSDEF=(${left[@]+"${left[@]}"})
+    done
+}
+
+# left_out_vgs: VG_WORDS, what is missing with the volume groups that
+# LEAVE_OUT_VG leaves out, a line for each thing, from the notes of load's JSON plan
+# (vg_left_out): the confirm screen and the end say it.
+left_out_vgs() {
+    [[ ${#LEAVE_OUT_VG[@]} -gt 0 ]] || return 0
+    local doc=$WORK/plan-vg-left-out.json rc
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    rc=$?
+    [[ ($rc -eq 0 || $rc -eq 4) && -s $doc ]] ||
+        say "can't read what is missing with what --leave-out-vg leaves out (bko-holt load --json, exit $rc)"
+    mapfile -t VG_WORDS < <(python3 -c 'import json, sys
+for p in json.load(open(sys.argv[1])).get("notes") or []:
+    if isinstance(p, dict) and p.get("code") == "vg_left_out":
+        for x in p.get("missing") or []:
+            if isinstance(x, str):
+                print("".join(y for y in x if y.isprintable())[:4000])' "$doc" 2>>"$LOG")
+    [[ ${#VG_WORDS[@]} -gt 0 ]] || VG_WORDS=("the volume group ${LEAVE_OUT_VG[*]} isn't made; plan.txt says what is missing with it")
+}
+
 # volumes_missing: the LVM volumes the backup hasn't, left out when it was
 # made or by an older stick, which bko-holt load refuses by name
 # (raw_image_missing, lv_unread): each goes into ACCEPT, so that the confirm
@@ -818,7 +980,8 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, way, partitions (an md array's), datasets, names and pool (a
+# its words are chosen, way, partitions (an md array's), vg and volumes (a
+# volume group's that is left out), datasets, names and pool (a
 # ZFS pool's, which DEV may name too), and seed_of for a btrfs's seed device (with why
 # only where the backup hasn't the files of what is built on it either; of
 # several btrfs, that why may be of one only);
@@ -926,6 +1089,14 @@ for p in problems:
         hold = "they hold" if many else "it holds"
         keep = "copy off what %s, or back %s up another way: a new backup of this system wouldn'"'"'t have %s, mounted or not" % (hold, them, them) if apart else "mount %s, then back up again, or copy off what %s" % (them, hold)
         said[dev] = "%s  %s their only copy.  The restore makes %s anew without partitions, and may erase what was on %s.  To keep those files, answer no, %s." % (has, where, dev, them, keep)
+        continue
+    # A volume group that --leave-out-vg leaves out, on a disk that is erased.
+    if code == "only_copy" and c(p.get("vg")):
+        gone.add(dev)
+        on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
+        vols = ", ".join(c(x, 256) for x in p.get("volumes") or []) or "its volumes"
+        where = "It isn'"'"'t known whether that is still on %s: %s.  This may be" % (on, c(p.get("unread"), 200)) if p.get("unread") else "It is on %s now, and that may be" % on
+        said[dev] = "%s held the volume group %s, which is left out.  The backup has nothing of %s.  %s the only copy.  The restore erases it and puts nothing of it back.  To keep it, answer no and copy off what it holds." % (dev, c(p.get("vg")), vols, where)
         continue
     # What bko-holt knows by its name alone (BitLocker, ReiserFS), or doesn'"'"'t restore
     # (left_empty: NTFS, exFAT): the restore makes nothing in its place.
@@ -1863,6 +2034,7 @@ finish() {
             [[ -z $PARTIAL_N ]] || echo "partial: $PARTIAL_N"
             for x in ${LACKING[@]+"${LACKING[@]}"}; do echo "missing snapshot: ${x//$'\n'/ }"; done
             for x in ${DEG_LINES[@]+"${DEG_LINES[@]}"}; do echo "degraded: $x"; done
+            for x in ${VG_WORDS[@]+"${VG_WORDS[@]}"}; do echo "left out: $x"; done
             [[ $HEALED == no ]] || echo "degraded: restored whole"
             [[ $BUILT_DEGRADED == no ]] || echo "degraded: built degraded"
             for x in ${TOKENS[@]+"${TOKENS[@]}"}; do echo "re-enrol: ${x//$'\t'/ }"; done
@@ -1880,6 +2052,8 @@ finish() {
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
             [[ $BUILT_DEGRADED == no ]] || while IFS= read -r x; do say "$x"; done < <(esp_words)
+            [[ ${#VG_WORDS[@]} -eq 0 ]] || say "You left this out (--leave-out-vg), so it isn't there:"
+            for x in ${VG_WORDS[@]+"${VG_WORDS[@]}"}; do say "  - $x"; done
             # What load had to say about Alpine's initramfs (load/mkinitfs.rs).
             while IFS= read -r x; do say "$x"; done < <(mkinitfs_words)
             for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
@@ -2456,6 +2630,10 @@ sys.exit(0 if isinstance(json.load(open(sys.argv[1])).get("snapshot_root"), dict
         say "WARNING: this backup keeps the root directory's own metadata (owner, mode, times, SELinux label), and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't put it back: the restored root keeps what the restore gave it, and the check after the restore fails on it; write a newer image to the stick"
 fi
 for k in ${KEYS[@]+"${KEYS[@]}"}; do LOAD+=(--key-file "$k"); done
+# Each stage needs it again (layload.md, --leave-out-vg): what was given, then
+# what is asked about here.
+for d in ${LEAVE_OUT_VG[@]+"${LEAVE_OUT_VG[@]}"}; do LOAD+=(--leave-out-vg "$d"); done
+leave_out_vg_offer
 # Each stage needs it again (layload.md, --accept-luks-defaults).
 for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do LOAD+=(--accept-luks-defaults "$d"); done
 # --accept-empty: what each holds, from the plan's refusal, and the flag on
@@ -2599,6 +2777,8 @@ for d in "${others[@]}"; do
     fi
 done
 
+left_out_vgs
+
 STEP="waiting for confirmation"
 {
     echo
@@ -2649,6 +2829,11 @@ STEP="waiting for confirmation"
     for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do
         left_out_words "$d"
     done
+    if [[ ${#VG_WORDS[@]} -gt 0 ]]; then
+        echo
+        echo "Left out (--leave-out-vg), so missing from the restored system:"
+        for x in "${VG_WORDS[@]}"; do echo "  - $x"; done
+    fi
     accept_empty_screen
     for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
         echo

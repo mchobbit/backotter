@@ -1000,6 +1000,33 @@ Open, for the farm runs to show:
   should add the target's disk driver to mkinitfs features is open (a
   restore-output change: the user's call).
 
+## A volume group that LVM can't make again (2027-01-01)
+
+`bko-holt load` refuses such a group (layload.md, "assemble").  The user's
+decision: the stick offers to restore everything else.  Built and unit-tested;
+it comes with the next images.
+
+- **The question.**  `leave_out_vg_offer` runs once the disks are chosen and
+  before the passphrases.  It reads load's JSON plan and offers only the ways
+  in `leave_out_vg` (holt-json.md, "Plan problems").  It says why LVM can't
+  make the group and lists all that is missing without it.  Of two groups with
+  one name the person first picks one, told apart by device, UUID and mounts.
+  A group that the system needs is named with the reason, and not offered.
+- **The answer.**  Enter, any other answer, or no answer at all is no: the restore stops with
+  load's refusal, exit 1, and nothing is written.  `y` puts `--leave-out-vg` on
+  every run of load.  ERASE and `--accept-empty` are still asked about.
+- **Without a terminal.**  `--leave-out-vg NAME|UUID` on bko-stick-restore's
+  command line does the same and asks nothing.  Without it the refusal stands.
+- **What is said.**  The confirm screen, the end and the RESULT file ("left
+  out: ...") list what is missing, from the plan's `vg_left_out` notes.
+- **Enrolments.**  `bko-stick-stacks tokens` doesn't name a TPM2, FIDO2 or other
+  enrolment of a container in such a group, as the container isn't made.
+- **Other sticks.**  bko-stick-restore is on the Linux stick only.  The BSD,
+  illumos and Haiku sticks restore with bko-rescue, which asks the same
+  (rescue-screens.md, "Problems and their help").  One difference: with No,
+  bko-stick-restore stops at once, and bko-rescue goes on to Review, which
+  can't start the restore until the group is left out.
+
 ## S4-S5 code (2026-12-09)
 
 All of S4 and S5 is written and unit-tested on the Mac; nothing has run on

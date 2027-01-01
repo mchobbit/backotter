@@ -5488,7 +5488,33 @@ class FsBootStage(unittest.TestCase):
         self.excused(src, {}, gone=[cfg])
         src[".snapshots/1/snapshot/etc"] = meta("dir")
         self.counts(f"missing: 1: {cfg}", src, {}, gone=[cfg])
-        self.excused(src, {cfg: {"sha256": "cd", "mtime": 2}})
+        # Nor another menu, be it empty, nor one that the source hadn't.
+        for new in ({"sha256": "cd", "mtime": 2}, {"sha256": "cd", "size": 0, "mtime": 2}):
+            self.counts([f"content: 1: {cfg}", f"mtime: 1: {cfg}"], src, {cfg: new})
+        self.counts(f"mtime: 1: {cfg}", src, {cfg: {"mtime": 2}})
+        self.excused(src, {cfg: {"atime": 2}})
+        self.counts(f"extra: 1: {cfg}", {p: e for p, e in src.items() if p != cfg}, {}, add={cfg: meta("file")})
+
+    def test_grub_btrfs_cfg_by_loads_plan(self):
+        """Snapshots made before boot are listed again; for later ones the menu stays."""
+        cfg, new = "boot/grub/grub-btrfs.cfg", {"sha256": "cd", "mtime": 2}
+        src = {**self.SRC, cfg: meta("file"), "etc/grub.d/41_snapshots-btrfs": meta("file")}
+        back = {**src, ".snapshots/1/snapshot/etc": meta("dir")}
+        head = "# bko-holt load plan for garuda\n# ---- boot ----\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            early, late, none = (os.path.join(tmp, n) for n in ("early", "late", "none"))
+            for p, text in ((early, head), (late, head + "# ---- snapshots ----\n"), (none, "ssh: no answer\n")):
+                with open(p, "w") as f:
+                    f.write(text)
+            for s in (src, back):
+                self.excused(s, {cfg: new}, "--plan", early)
+                self.counts([f"content: 1: {cfg}", f"mtime: 1: {cfg}"], s, {cfg: new}, "--plan", late)
+                self.counts(f"missing: 1: {cfg}", s, {}, "--plan", late, gone=[cfg])
+            self.excused(src, {}, "--plan", early, gone=[cfg])
+            self.counts(f"missing: 1: {cfg}", back, {}, "--plan", early, gone=[cfg])
+            out = self.excused(src, {cfg: new}, "--plan", none)
+            self.assertIn(f"no plan to compare the menu of snapshots with: {none}: not load's plan", out)
+            self.counts(f"content: 1: {cfg}", back, {cfg: new}, "--plan", none)
 
     def test_another_systems_grub_on_the_esp(self):
         """Two bootloader-ids: the one whose GRUB is this system's package's is this system's."""
@@ -5947,6 +5973,7 @@ class SharedSnapshotIds(unittest.TestCase):
             s = f.read()
         line = re.search(r"(?m)^    local plan=\(\).*$", s)[0]
         self.assertIn('"${plan[@]}" "${how[@]}" "$jsrc"', s)
+        self.assertLess(s.index('|| kdl+=(--plan "$R/logs/rebuild-plan.txt")'), s.index('"${kdl[@]}" > "$R/logs/fsjudge.txt"'))
         for text, want in (("x", "--plan\n"), ("", "\n"), (None, "\n")):
             with tempfile.TemporaryDirectory() as t:
                 os.mkdir(os.path.join(t, "logs"))

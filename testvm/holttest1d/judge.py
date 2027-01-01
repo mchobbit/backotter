@@ -10,7 +10,7 @@ Usage: judge.py [--expect] [--new-uuids] [--removable] [--nvram-kept] [--disk-po
        judge.py fs FSMETA.py SRC-META.json DST-META.json [--no-atime] [--new-uuids] [--drifted] [--reformat MOUNT=TYPE]...
                [--swap-files-of SRC.json] [--tinyhat-booted [--tinyhat-grow]] [--tinyhat-dump SRC.json]
                [--kdelinux VERSION|newest] [--gnomeos] [--easyos-dump SRC.json]
-               [--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json]
+               [--steamos-origins SRC-ORIGINS.json DST-ORIGINS.json] [--plan LOAD-PLAN.txt]
        judge.py esp DIR
        judge.py bes SRC.json DST.json
        judge.py zbm SRC.json DST.json SRC-META.json DST-META.json
@@ -62,7 +62,8 @@ compression property, GRUB's cryptomount, the ESP, the console's prompts
 
 --plan FILE is the plan that load printed for the restore (`load --only plan`).
 Its notes say which btrfs snapshots get another ID here, and which; each must
-have that one, and every other subvolume its own (shared_snapshot_ids).
+have that one, and every other subvolume its own (shared_snapshot_ids).  In the
+fs form it says whether load makes snapshots after boot (boot_stage_holds).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
 disk's size, GPT's last usable LBA and backup header, and the protective MBR's
@@ -626,9 +627,9 @@ BOOT_STAGE = [
     (r"^boot/grub2?/(locale/[^/]+\.mo|" + GRUB_PLATFORM + r"/[^/]+)$", _WRITTEN | {"missing"}, GRUB_WHY),
     (r"^boot/grub2?/grubenv$", {"mtime", "atime", "extra"}, GRUB_WHY),
     (r"^boot/grub2/install\.sh$", {"content", "mtime", "atime"}, "load names the new disk, by its /dev/disk/by-id name, in drakx's install.sh (Mageia, PCLinuxOS)"),
-    # Gone only where no snapper snapshot of the source came back: load keeps the
-    # backup's menu for those that it makes after boot (boot_stage_holds).
-    (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the restored snapshots again (openMamba), or takes its menu away where load left them out (BigLinux's Timeshift)"),
+    # Not where load makes snapshots after boot: it keeps the backup's menu for
+    # those (boot_stage_holds).
+    (r"^boot/grub2?/grub-btrfs\.cfg$", _WRITTEN | {"missing"}, "update-grub's 41_snapshots-btrfs lists the snapshots made before boot again, or takes its menu away where load left them out (BigLinux's Timeshift)"),
     (r"^boot/loader(/entries(/[^/]+)?)?$", _WRITTEN, "grub2-mkconfig rewrites Fedora's BLS entries' options lines"),
     (r"^boot/(initrd\.img-[^/]+|initramfs-[^/]+|initrd-[^/]+)$", _WRITTEN, "the boot stage rebuilds every initramfs (Alpine's have no .img; openSUSE's are initrd-VERSION)"),
     # Garuda: load runs dracut-rebuild, whose dracut-install-garuda does
@@ -816,11 +817,12 @@ def label_gained(kind, p, before, after):
         and label not in (before[p].get("xattrs") or {}) and label in ((after.get(p) or {}).get("xattrs") or {})
 
 
-def boot_stage_holds(kind, p, before, after, copies):
+def boot_stage_holds(kind, p, before, after, copies, late=None):
     """Whether P, whose difference KIND a BOOT_STAGE rule excuses, is in the
     restored record AFTER as the tool named there leaves it (script audit
-    issue 12); COPIES() is boot_copies(AFTER).  Its mode and owner no rule
-    excuses.  Asked of /boot and the ESPs only."""
+    issue 12); COPIES() is boot_copies(AFTER).  LATE: whether load's plan makes
+    btrfs snapshots after boot (plan_is_late), None with no plan.  Its mode and
+    owner no rule excuses.  Asked of /boot and the ESPs only."""
     if not re.match(r"(boot|efi)(/|$)", p):
         return True
     b, a = before.get(p) or {}, after.get(p) or {}
@@ -830,6 +832,15 @@ def boot_stage_holds(kind, p, before, after, copies):
         # (What had no label: label_gained.)
         t = selinux_type(a)
         return t in ("boot_t", "system_map_t") or t not in (None, "unlabeled_t") and t == selinux_type(b)
+    name = re.sub(r"^boot/grub2?/", "", p)
+    if name == "grub-btrfs.cfg" and kind in ("content", "mtime", "extra", "missing"):
+        # Load leaves the backup's menu as it is where it makes snapshots after
+        # boot (docs/design/live-first.md, "Boot menu").  With no plan
+        # (bko-rescue's restore), a snapper snapshot that came back says so.  (An
+        # empty .snapshots/N/snapshot is a --reformat's, which leaves them out.)
+        back = any(IN_SLOT.search(q) for q in before.keys() & after.keys())
+        if (back if late is None else late) or kind == "missing" and back:
+            return False
     if kind not in ("content", "extra", "missing"):
         return True
     if kind == "extra" and ((a.get("uid"), a.get("gid")) != (0, 0) or a.get("type") != "symlink" and a.get("mode", 0) & 0o022
@@ -842,10 +853,8 @@ def boot_stage_holds(kind, p, before, after, copies):
         # /boot: load rewrites only Chimera's (gen-systemd-boot), with the
         # same bytes.
         return "boot/grub2/grub.cfg" in before
-    name = re.sub(r"^boot/grub2?/", "", p)
     if name == "grub-btrfs.cfg":
-        # (An empty .snapshots/N/snapshot is a --reformat's, which leaves them out.)
-        return "etc/grub.d/41_snapshots-btrfs" in after and not (kind == "missing" and any(IN_SLOT.search(q) for q in before.keys() & after.keys()))
+        return "etc/grub.d/41_snapshots-btrfs" in after
     if name == "install.sh":
         return "boot/grub2/i386-pc" in before
     if kind == "missing":
@@ -2977,23 +2986,38 @@ PLAN_MOVED = re.compile(r"#   - btrfs (\S+): (.+): ID (\d+) on the source, (\d+)
                         r"\((?:a subvolume made after it on the source is made first here|too many IDs before it are no subvolume's here)\)")
 
 
-def plan_moved_ids(path):
-    """{btrfs UUID: {subvolume path: (ID on the source, ID here)}}, as the
-    notes of load's plan at PATH announce them; None, said in a line, when
-    it can't be read or isn't a plan."""
+def plan_lines(path, use):
+    """The lines of load's plan at PATH; None, said in a line with its USE,
+    when it can't be read or isn't a plan."""
     try:
         with open(path, encoding="utf-8", errors="surrogateescape") as f:
             lines = f.read().split("\n")
         if any(x.startswith("# bko-holt load plan for ") for x in lines):
-            out = {}
-            for m in filter(None, map(PLAN_MOVED.fullmatch, lines)):
-                out.setdefault(m[1], {})[m[2]] = (int(m[3]), int(m[4]))
-            return out
+            return lines
         why = "not load's plan"
     except OSError as e:
         why = str(e)
-    print(f"no plan to compare the btrfs snapshots' IDs with: {path}: {why}")
+    print(f"no plan to compare {use} with: {path}: {why}")
     return None
+
+
+def plan_moved_ids(path):
+    """{btrfs UUID: {subvolume path: (ID on the source, ID here)}}, as the
+    notes of load's plan at PATH announce them; None with no plan."""
+    lines = plan_lines(path, "the btrfs snapshots' IDs")
+    if lines is None:
+        return None
+    out = {}
+    for m in filter(None, map(PLAN_MOVED.fullmatch, lines)):
+        out.setdefault(m[1], {})[m[2]] = (int(m[3]), int(m[4]))
+    return out
+
+
+def plan_is_late(path):
+    """Whether load's plan at PATH makes btrfs snapshots after boot (its stage
+    snapshots, as ht1-lib.sh's ht_load_stages reads it); None with no plan."""
+    lines = plan_lines(path, "the menu of snapshots") if path else None
+    return None if lines is None else "# ---- snapshots ----" in lines
 
 
 def btrfs_ids(d):
@@ -3560,7 +3584,7 @@ def root_alias_live(kind, p, before, after, diff, slots):
 
 
 def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, reforms=(), swaps=(), th_booted=False, th_grow=False, th_arch="x86_64", kdelinux=None,
-             gnomeos=False, eos_dump=(False, ()), sos_origins=None, drifted=False):
+             gnomeos=False, eos_dump=(False, ()), sos_origins=None, drifted=False, late=None):
     import importlib.util
     spec = importlib.util.spec_from_file_location("fsmeta", fsmeta_py)
     fsmeta = importlib.util.module_from_spec(spec)
@@ -3734,7 +3758,7 @@ def judge_fs(fsmeta_py, src_path, dst_path, no_atime=False, new_uuids=False, ref
         if why or tu or snapcore or deepin or own_only:
             return why
         why = next((w for r, kinds, w in boot_stage if kind in kinds and re.search(r, q)), None)
-        return why if why and boot_stage_holds(kind, q, before, after, made) else None
+        return why if why and boot_stage_holds(kind, q, before, after, made, late) else None
     alias_slots = set() if tu else root_alias_slots(before, after)
     for kind, paths in diff.items():
         for p in paths:
@@ -6420,6 +6444,7 @@ def main():
                  th_booted="--tinyhat-booted" in rest, th_grow="--tinyhat-grow" in rest, th_arch=tinyhat_arch(th_dump),
                  kdelinux=rest[rest.index("--kdelinux") + 1] if "--kdelinux" in rest[:-1] else None,
                  gnomeos="--gnomeos" in rest, eos_dump=easyos_dump(eos_dump), drifted="--drifted" in rest,
+                 late=plan_is_late(rest[rest.index("--plan") + 1] if "--plan" in rest[:-1] else None),
                  sos_origins=tuple(load_json(p) for p in rest[rest.index("--steamos-origins") + 1:][:2]) if "--steamos-origins" in rest[:-2] else None)
     grow, fit, pct, plan_only = 0, None, None, None
     flags = set()

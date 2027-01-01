@@ -1315,7 +1315,9 @@ It differs from the plan above in these ways:
     restored GRUB package's own bytes.  A module or translation may be gone
     only where that package has it no more.  `user.cfg` (GRUB's password),
     `custom.cfg` and other themes are the source's; so are `grubenv`'s
-    bytes, but with `--reformat`;
+    bytes, but with `--reformat`; and so is grub-btrfs's menu of snapshots
+    (`grub-btrfs.cfg`), its time too, where load's plan (`--plan`) makes
+    snapshots after boot, or, with no plan, where a snapper snapshot came back;
   - on the ESP, where load runs grub-install (`/boot/grub`): the loaders and
     `grub.cfg` in the source's own bootloader-id directory and in
     `EFI/BOOT`; where it runs `bootctl install`: systemd-boot's, the random

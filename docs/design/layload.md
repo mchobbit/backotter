@@ -2492,6 +2492,17 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   the key file, and the source had that keyslot beside the key file's.
   Should the temporary key be gone when `boot` adds the key file (a reboot
   cleared `RUN_DIR`), `cryptsetup` asks for that passphrase instead.
+- Two keys can have one temporary file (2027-01-01): the file's name is the
+  encryption root's with each `/` as `_` (`rpool/data/a` and `rpool/data_a`),
+  or the LUKS container's own (`rpool_x` and the root `rpool/x`).  A run that
+  makes the disks' contents (`partition`, `assemble` or `format`) is refused
+  then (`key_needed`), until `--key-file` gives the root a key of its own.
+  Two roots that the source opened with one key file in a keystore that
+  load fills (`keystores()`) are refused the same way, as format would put
+  one's new key over the other's there, until `--key-file` gives both the
+  same FILE.
+  Later stages (a restore that an earlier bko-holt began) go on with a
+  warning that the file may hold only one of the two keys.
 - A container crypttab gives no key file (`none`, or no line) that
   mkinitcpio's `encrypt` hook opens with a key file of its own (the dump's
   `boot.initramfs.encrypt_key`: FILES lists /crypto_keyfile.bin, or

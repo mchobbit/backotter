@@ -1008,7 +1008,9 @@ Field by field:
     link"); a key file must be given (`key_file_unrestorable`).  For GELI
     keyed by key files alone, also when the dump doesn't say which key
     file, or one is under /dev, /proc, /sys or /run or behind such a link
-    ("A GELI key file behind a link").
+    ("A GELI key file behind a link").  For a ZFS encryption root, whenever
+    it is refused for its key (`key_needed`), also where its key would be
+    written over another's (plan.rs `key_clashes`).
 
   `given`: a `--key-file` covers it.  `min_bytes` and `max_bytes`: what the
   tool takes and what the restored system's start-up prompt can take back
@@ -2296,7 +2298,7 @@ lists every one.
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
 | `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes`; a btrfs with `live_bytes` in its `space` (2026-12-26) is refused only under the 109 MiB that mkfs.btrfs takes, with `fstype` and `id` too: else `live_wont_fit` and the notes `live_may_not_fit` and `snapshots_may_not_fit` say whether it fits | another disk |
 | `data_unknown` | fit.rs `data_fits` | `disk`, `dev` | another disk (where the space used comes from) |
-| `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key), and GELI with no terminal; ZFS's existing one | `name`, `group`, `kind` | Passphrases |
+| `key_needed` | new, `--json` only (cryptsetup, GELI, bioctl with no key), and GELI with no terminal; ZFS's existing one; a ZFS encryption root whose key would share its temporary file, or its place in the keystore, with another key (plan.rs `key_clashes`, 2027-01-01), in text mode too | `name`, `group`, `kind` | Passphrases |
 | `kept_header_key_needed` | commands.rs `luks_keep_header` | `name` | Passphrases, "the passphrase this disk had" |
 | `kept_header_requirement` | commands.rs `kept_requirements`: a kept LUKS2 header with a requirement (`config.requirements`) no cryptsetup restores (`opal`, `offline-reencrypt`): luksHeaderRestore would refuse it after the wipe | `dev`, `requirements` | report |
 | `key_file_unrestorable` | commands.rs `needs_key_file`, `needs_key_file_link` | `name`, `key_file` | Passphrases (a key must be given) |

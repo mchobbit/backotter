@@ -87,6 +87,14 @@ struct Keystore {
     key: String,
 }
 
+/// Where format puts the key of encryption root ROOT: BELOW in the file
+/// system on NODE.
+pub(crate) struct KeyPlace {
+    pub root: String,
+    pub node: String,
+    pub below: std::path::PathBuf,
+}
+
 /// Why an encryption root's new key goes nowhere.
 enum NoKeystore {
     /// Nothing the restore leaves alone holds the source's: the user gives a
@@ -322,7 +330,14 @@ impl Builder<'_> {
                 continue;
             }
             match self.keystore_of(ds, name) {
-                Ok(store) => self.fill_keystore(name, &store, out),
+                Ok(store) => {
+                    self.fill_keystore(name, &store, out);
+                    self.key_places.push(KeyPlace {
+                        root: name.to_string(),
+                        node: store.node,
+                        below: store.below.into(),
+                    });
+                }
                 Err(NoKeystore::NotMade(why)) => self.problem_once(why),
                 Err(NoKeystore::NotHere) => {
                     let fmt = ds.get_str("keyformat").unwrap_or_default();

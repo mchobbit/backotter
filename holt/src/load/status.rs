@@ -801,7 +801,7 @@ pub(crate) fn restore_complete(
 /// source unlocked it with a key file the restore brings back), as the
 /// builders name it.  A ZFS encryption root's is load's random key, named
 /// as `Builder::new_key` and the keylocation name it.
-fn temporary_key(k: &commands::KeyAsk) -> Option<String> {
+pub(crate) fn temporary_key(k: &commands::KeyAsk) -> Option<String> {
     match k.kind {
         "luks" => commands::temp_key_name(k.names.first()?).map(|n| format!("{RUN_DIR}/keys/{n}")),
         "geli" => Some(crate::other::geli::tmp_key(k.devices.first()?)),

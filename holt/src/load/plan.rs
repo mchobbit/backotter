@@ -1496,6 +1496,21 @@ fn check_listed(
         layout,
         (!restored.is_empty()).then_some(restored.as_slice()),
     ));
+    // Two keys in one file: refused where this run makes what they open.
+    // What an earlier bko-holt made goes on, and is warned of.
+    let clashes = key_clashes(layout, opts, &built, &problems);
+    if !clashes.is_empty() {
+        let rows = || super::status::rows(given, planned, sys).0;
+        let would = would_run(layout, planned, sys, &system, &mapping, &built, rows);
+        let makes = would.partition || !would.remaking.is_empty();
+        for c in clashes {
+            if makes {
+                problems.push(c.refused());
+            } else {
+                notes.push(Note::new(NoteCode::Other, c.warning));
+            }
+        }
+    }
     problems.extend(zfs_problems(sys, layout, &mut notes));
     problems.extend(super::kernelfs::problems(
         sys, opts, layout, &built, &mut notes,
@@ -1674,6 +1689,112 @@ fn check_listed(
         system,
         json,
     }
+}
+
+/// Two keys that the plan puts in one file, the second over the first.
+struct KeyClash {
+    /// The ZFS encryption root that needs a --key-file.
+    name: String,
+    refusal: String,
+    warning: String,
+}
+
+impl KeyClash {
+    fn refused(self) -> Problem {
+        Problem::new(ProblemCode::KeyNeeded, self.refusal)
+            .with("name", self.name.as_str())
+            .with("group", self.name.as_str())
+            .with("kind", "zfs")
+    }
+}
+
+/// What --key-file's FILE for encryption root ASK has to hold.
+fn key_words(ask: &commands::KeyAsk) -> &'static str {
+    match ask.min_bytes {
+        32 => "32 random bytes",
+        64 => "64 random hex digits",
+        _ => "a passphrase",
+    }
+}
+
+/// The keys that would be written over one another: in the keystore, or else
+/// in their temporary file.  PROBLEMS: a root refused for its key already
+/// isn't named again.
+fn key_clashes(
+    layout: &Layout,
+    opts: &Options,
+    built: &Built,
+    problems: &Problems,
+) -> Vec<KeyClash> {
+    let asks = super::jsonout::zfs_key_asks(layout, opts, built, problems);
+    let mut clashes = Vec::new();
+    // Roots that the source opened with one key file, which format puts both
+    // keys in: right only where --key-file gives both the same one.
+    let mut one_place = Vec::new();
+    for (i, b) in built.key_places.iter().enumerate() {
+        let key = opts.key_file(&b.root);
+        let Some(a) = built.key_places[..i].iter().find(|a| {
+            let same_key = key.is_some() && opts.key_file(&a.root) == key;
+            a.node == b.node && a.below == b.below && !same_key
+        }) else {
+            continue;
+        };
+        one_place.push(b.root.as_str());
+        let only_a = key.is_some() && opts.key_file(&a.root).is_none();
+        let name = if only_a { &a.root } else { &b.root };
+        let what = asks.iter().find(|k| k.group == b.root).map_or("", key_words);
+        let (a, b) = (&a.root, &b.root);
+        let both = format!("--key-file {a}=FILE --key-file {b}=FILE");
+        clashes.push(KeyClash {
+            name: name.clone(),
+            refusal: format!(
+                "ZFS encryption roots {a} and {b}: the source opened both with one key file, but here each would get a key of its own: one would be written over the other, and the restored system couldn't unlock both. Give both the same key ({what}) with {both}"
+            ),
+            warning: format!(
+                "WARNING: the source opened ZFS encryption roots {a} and {b} with one key file. If they weren't made with the same key here, that file holds the key of only one of them, and the restored system can't unlock the other: start the restore again, with the same key for both ({both})"
+            ),
+        });
+    }
+    // The files of the LUKS containers' keys, whether the key is the only one
+    // or has a passphrase beside it: assemble makes them with dd.
+    let steps = built.stage(Stage::Assemble).iter().flat_map(|c| &c.argv);
+    let mut held: Vec<(String, String)> = steps
+        .filter_map(|arg| arg.strip_prefix("of="))
+        .filter_map(|path| Some((path, path.rsplit_once('/')?.1)))
+        .map(|(path, name)| (path.to_string(), format!("LUKS container {name}")))
+        .collect();
+    // A root's file has its name with each / as _ (rpool/data/a and
+    // rpool/data_a), a container's its own (rpool_x and rpool/x).
+    for root in &asks {
+        let name = &root.group;
+        if root.given || root.unlock != "temporary" || one_place.contains(&name.as_str()) {
+            continue;
+        }
+        let Some(path) = super::status::temporary_key(root) else {
+            continue;
+        };
+        let Some((_, other)) = held.iter().find(|(p, _)| *p == path) else {
+            held.push((path, format!("ZFS encryption root {name}")));
+            continue;
+        };
+        let what = key_words(root);
+        // --key-file goes by the name alone.
+        let (own, too) = if *other == format!("LUKS container {name}") {
+            ("a key", format!(" (it is then the key of {other} too)"))
+        } else {
+            ("a key of its own", String::new())
+        };
+        clashes.push(KeyClash {
+            name: name.clone(),
+            refusal: format!(
+                "ZFS encryption root {name}: its new key and that of {other} would have the same temporary key file {path}: one would be written over the other, and the restored system couldn't unlock both. Give {name} {own} ({what}) with --key-file {name}=FILE{too}"
+            ),
+            warning: format!(
+                "WARNING: ZFS encryption root {name} and {other} have the same temporary key file {path}. If they were made without --key-file, it holds the key of only one of them, and the restored system can't unlock the other: start the restore again, with {own} for {name} (--key-file {name}=FILE){too}"
+            ),
+        });
+    }
+    clashes
 }
 
 /// The problems a key not given makes, which `keys_done_late` takes back:
@@ -2052,7 +2173,7 @@ fn render(layout: &Layout, opts: &Options, p: &Planned, elide: bool) -> (u8, Str
 mod tests {
     use super::*;
     use crate::load::layout::sample;
-    use crate::load::{Parsed, parse_args};
+    use crate::load::{Parsed, RUN_DIR, parse_args};
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 
@@ -2845,6 +2966,153 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("names mycustom"), "{out}");
+    }
+
+    /// Ubuntu's rpool with its raw key in the keystore, and each of ROOTS, a
+    /// dataset below it with a raw key of its own there.  The keystore's LUKS
+    /// container is opened as MAPPER, with the key file KEY in crypttab.
+    fn zfs_roots(roots: &[&str], mapper: &str, key: &str) -> Layout {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let text = std::fs::read_to_string(format!("{dir}/tests/corpus/bs1-ubuntu2610-zfsenc/src.json")).unwrap();
+        let text = text.replace("keystore-rpool", mapper);
+        let mut v = crate::json::parse(&text).unwrap();
+        let sets = v.at_mut(&["storage", "zfs", "tools", "datasets"]).unwrap().as_array_mut().unwrap();
+        for root in roots {
+            let ds = format!(
+                r#"{{"name": "{root}", "type": "filesystem", "mountpoint": "/{root}", "canmount": "on", "encryption": "aes-256-gcm",
+                     "encryptionroot": "{root}", "keyformat": "raw", "keylocation": "file:///run/keystore/rpool/{}.key"}}"#,
+                root.replace('/', "-")
+            );
+            sets.push(crate::json::parse(&ds).unwrap());
+        }
+        let tab = v.at_mut(&["storage", "crypttab"]).unwrap().as_array_mut().unwrap();
+        let line = format!(r#"{{"name": "{mapper}", "device": "/dev/zvol/rpool/keystore", "key_file": "{key}", "options": ["luks"]}}"#);
+        tab.push(crate::json::parse(&line).unwrap());
+        Layout::from_json(v).unwrap()
+    }
+
+    /// Two keys with one temporary file: the second would be written over the
+    /// first, and the restored system couldn't unlock what has that one.  So
+    /// refused before anything is made; a restore that an earlier bko-holt
+    /// began goes on, with a warning.
+    #[test]
+    fn two_keys_in_one_temporary_file_are_refused() {
+        let t = Tree::new("plan-shared-key");
+        t.disk("sdq", "65:0", &[], 512)
+            .file("/sys/block/sdq/size", "1953525168\n")
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let found = |l: &Layout, more: &[&str]| {
+            let p = check(l, &opts(&[&["--map", "nvme0n1=sdq", "--repo", "/srv/r"], more].concat()), &s);
+            let said = |text: &str| text.contains("temporary key file");
+            let refused = p.problems.iter().filter(|p| said(&p.text));
+            let refused: Vec<_> = refused.map(|p| (p.code, p.str_field("name").unwrap_or_default().to_string(), p.text.clone())).collect();
+            (refused, p.notes.iter().filter(|n| said(&n.text)).count(), p.built)
+        };
+        let typed = "none";
+        for (l, root, other) in [
+            (zfs_roots(&["rpool/data/a", "rpool/data_a"], "ks", typed), "rpool/data_a", "ZFS encryption root rpool/data/a"),
+            (zfs_roots(&["rpool/x"], "rpool_x", "/etc/ks.key"), "rpool/x", "LUKS container rpool_x"),
+            (zfs_roots(&[], "rpool", "/etc/ks.key"), "rpool", "the key of LUKS container rpool too"),
+        ] {
+            let path = format!("{RUN_DIR}/keys/{}", root.replace('/', "_"));
+            for more in [&[][..], &["--only", "partition"], &["--only", "format"]] {
+                let (refused, notes, built) = found(&l, more);
+                // What it is refused for: two steps make that file.
+                let makes = |c: &&commands::Cmd| c.shell().contains("/dev/urandom") && c.shell().contains(&path);
+                assert_eq!(built.stages.iter().flat_map(|(_, c)| c).filter(makes).count(), 2, "{root}");
+                assert_eq!((refused.len(), notes), (1, 0), "{root} {more:?}: {refused:?}");
+                let (code, name, text) = &refused[0];
+                assert_eq!((*code, name.as_str()), (ProblemCode::KeyNeeded, root));
+                assert!(text.contains(other) && text.contains(&format!("--key-file {root}=FILE")), "{text}");
+            }
+            // Made already: nothing is written over.
+            for stage in ["mount", "restore", "boot", "close"] {
+                let (refused, notes, _) = found(&l, &["--only", stage]);
+                assert_eq!((refused.len(), notes), (0, 1), "{root} {stage}: {refused:?}");
+            }
+            // A key of its own.
+            let (refused, notes, _) = found(&l, &["--key-file", &format!("{root}=/k/a")]);
+            assert_eq!((refused.len(), notes), (0, 0), "{root}: {refused:?}");
+        }
+        // Other names; a container of that name with no temporary key.
+        for l in [
+            zfs_roots(&["rpool/data/a", "rpool/data_b"], "ks", typed),
+            zfs_roots(&["rpool/x"], "rpool_x", typed),
+        ] {
+            let (refused, notes, _) = found(&l, &[]);
+            assert_eq!((refused.len(), notes), (0, 0), "{refused:?}");
+        }
+    }
+
+    /// Two roots that the source opened with one key file in the keystore:
+    /// two keys would go to that one place there, the second over the first.
+    /// So refused too, unless both are given the same key.
+    #[test]
+    fn two_keys_at_one_place_in_the_keystore_are_refused() {
+        let t = Tree::new("plan-one-key-file");
+        t.disk("sdq", "65:0", &[], 512)
+            .file("/sys/block/sdq/size", "1953525168\n")
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        // ROOTS, each with its key file in the keystore.
+        let layout = |roots: [(&str, &str); 2]| {
+            let made: Vec<&str> = roots.iter().map(|(r, _)| *r).filter(|r| *r != "rpool").collect();
+            let mut v = zfs_roots(&made, "ks", "none").v;
+            for ds in v.at_mut(&["storage", "zfs", "tools", "datasets"]).unwrap().as_array_mut().unwrap() {
+                if let Some((_, file)) = roots.iter().find(|(r, _)| ds.get_str("name") == Some(r)) {
+                    let at = crate::json::parse(&format!(r#""file:///run/keystore/rpool/{file}""#)).unwrap();
+                    *ds.at_mut(&["keylocation"]).unwrap() = at;
+                }
+            }
+            Layout::from_json(v).unwrap()
+        };
+        let found = |l: &Layout, more: &[&str]| {
+            let p = check(l, &opts(&[&["--map", "nvme0n1=sdq", "--repo", "/srv/r"], more].concat()), &s);
+            let refused = p.problems.iter().filter(|p| p.code == ProblemCode::KeyNeeded);
+            let refused: Vec<_> = refused.map(|p| (p.str_field("name").unwrap_or_default().to_string(), p.text.clone())).collect();
+            (refused, p.notes.iter().filter(|n| n.text.contains("with one key file")).count(), p.built)
+        };
+        for (a, b, files) in [
+            ("rpool", "rpool/other", ["system.key", "system.key"]),
+            ("rpool", "rpool/other", ["system.key", "/./system.key"]),
+            // Their temporary file is one too.
+            ("rpool/data/a", "rpool/data_a", ["one.key", "one.key"]),
+        ] {
+            let l = layout([(a, files[0]), (b, files[1])]);
+            let (to_a, to_b) = (format!("{a}=/k/a"), format!("{b}=/k/a"));
+            let other = format!("{b}=/k/b");
+            for (more, name) in [
+                (&[][..], b),
+                (&["--only", "partition"], b),
+                (&["--only", "format"], b),
+                // One given, or two that differ.
+                (&["--key-file", &to_a], b),
+                (&["--key-file", &to_b], a),
+                (&["--key-file", &to_a, "--key-file", &other], b),
+            ] {
+                let (refused, notes, built) = found(&l, more);
+                // What it is refused for: two keys go to one place.
+                let file = files[0];
+                let puts = |c: &&commands::Cmd| c.shell().starts_with("install ") && c.shell().trim_end().ends_with(file);
+                assert_eq!(built.stage(Stage::Format).iter().filter(puts).count(), 2, "{a} {b}");
+                assert_eq!((refused.len(), notes), (1, 0), "{a} {b} {more:?}: {refused:?}");
+                let (named, text) = &refused[0];
+                assert_eq!(named, name, "{more:?}");
+                assert!(text.contains(&format!("--key-file {a}=FILE --key-file {b}=FILE")), "{text}");
+            }
+            for stage in ["mount", "restore", "boot", "close"] {
+                let (refused, notes, _) = found(&l, &["--only", stage]);
+                assert_eq!((refused.len(), notes), (0, 1), "{a} {b} {stage}: {refused:?}");
+            }
+            // The same key for both.
+            let (refused, notes, _) = found(&l, &["--key-file", &to_a, "--key-file", &to_b]);
+            assert_eq!((refused.len(), notes), (0, 0), "{a} {b}: {refused:?}");
+        }
+        let (refused, notes, _) = found(&layout([("rpool", "system.key"), ("rpool/other", "other.key")]), &[]);
+        assert_eq!((refused.len(), notes), (0, 0), "{refused:?}");
     }
 
     /// A pool's log, cache and spare vdevs come back, each under its class

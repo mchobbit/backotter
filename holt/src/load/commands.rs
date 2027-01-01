@@ -67,7 +67,7 @@ pub(crate) use cmd::{
     HOSTID_MAY_LACK, OnMark, dq_escape, hostid_words, lv_flag_closer, lvm_argv,
     safe_target_subpath, under_hostid, unless_gone, zvol_link, zvol_of, zvol_wait,
 };
-pub(crate) use datasets::{KEYSTORE, zvols_of};
+pub(crate) use datasets::{KEYSTORE, KeyPlace, zvols_of};
 pub(crate) use efientries::efi_dedupe;
 #[cfg(test)]
 pub(crate) use efientries::{OptionalData, efi_optional_data};
@@ -204,6 +204,8 @@ pub struct Built {
     /// where a target this run wipes holds its label right now
     /// (load/unbacked.rs `stale_pool_problems`, audit list A entry 6).
     pub zfs_stale: Vec<super::unbacked::StalePool>,
+    /// Where format puts the encryption roots' keys (`Builder::keystores`).
+    pub(crate) key_places: Vec<KeyPlace>,
     /// Source devices of md arrays' members the kernel had marked faulty
     /// and out of the array: left out of the create (`md`), so nothing is
     /// made on them.  Close's md-lbs and its check of the signatures skip
@@ -449,6 +451,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) zfs_set_aside: Vec<String>,
     /// Built's `zfs_stale`.
     pub(crate) zfs_stale: Vec<super::unbacked::StalePool>,
+    /// Built's `key_places`.
+    pub(crate) key_places: Vec<KeyPlace>,
     /// Built's `md_left_out`.
     pub(crate) md_left_out: Vec<String>,
     /// Built's `unbacked`.
@@ -528,6 +532,7 @@ impl<'a> Builder<'a> {
             grub_efi_written: None,
             zfs_set_aside: vec![],
             zfs_stale: vec![],
+            key_places: vec![],
             md_left_out: vec![],
             unbacked: vec![],
             closed: vec![],
@@ -564,6 +569,7 @@ impl<'a> Builder<'a> {
             kept: self.kept,
             zfs_set_aside: self.zfs_set_aside,
             zfs_stale: self.zfs_stale,
+            key_places: self.key_places,
             md_left_out: self.md_left_out,
             unbacked: self.unbacked,
             closed: self.closed,

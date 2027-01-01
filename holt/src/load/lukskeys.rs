@@ -918,6 +918,7 @@ mod tests {
             grub_efi_written: None,
             zfs_set_aside: vec![],
             zfs_stale: vec![],
+            key_places: vec![],
             md_left_out: vec![],
             unbacked: vec![],
             closed: vec![],

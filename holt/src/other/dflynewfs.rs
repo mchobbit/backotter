@@ -133,7 +133,11 @@ impl Newfs {
                 least(all, MOST_CYLINDERS, |c| !few(&c)) - 1
             }
         });
-        let fits = |c: &u64| self.header(*c, self.inodes(*c, density)) <= self.block;
+        // (Without the inodes first, which take long to work out.)
+        let fits = |c: &u64| {
+            self.header(*c, 0) <= self.block
+                && self.header(*c, self.inodes(*c, density)) <= self.block
+        };
         let most = (smallest..=first).rev().find(few)?;
         // (No more than the header has bits for the fragments of.)
         let most = most.min(self.block * 8 * self.fragment / 512 / self.cylinder);
@@ -240,6 +244,10 @@ pub(super) fn density_words(
     };
     for c in tries.rev().filter(|c| (1..=MOST_CYLINDERS).contains(c)) {
         let density = newfs.density(c, inodes);
+        // (Groups this big fit, and make fewer than the source's.)
+        if all.div_ceil(c) < count && c < too_many && newfs.inodes(c, density) == inodes {
+            continue;
+        }
         if same(newfs.groups(density, None)) {
             return (option("-i", density).to_vec(), None);
         }
@@ -255,7 +263,7 @@ pub(super) fn density_words(
     let tries = tries.chain(left_out.rev());
     for c in tries.filter(|c| (1..=MOST_CYLINDERS).contains(c)) {
         let density = newfs.density(c, inodes);
-        if !same(newfs.groups(density, Some(c))) {
+        if newfs.inodes(c, density) != inodes || !same(newfs.groups(density, Some(c))) {
             continue;
         }
         let unsure = recorded.is_none() && count > 1 && all.div_ceil(c + 1) == count;
@@ -463,6 +471,14 @@ mod tests {
                 [32768, 4096, 3],
                 [7, 9472, 40960],
                 "-i 16384 -c 10",
+            ),
+            // (Took seconds, when it tried every size of a group in full.)
+            (
+                GIB << 10,
+                512,
+                [65536, 8192, 7],
+                [17477, 29184, 0],
+                "-i 2048 -c 30",
             ),
         ] {
             let source = content(count, inodes, fragments);

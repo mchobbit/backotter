@@ -213,6 +213,19 @@ class Known(Case):
         self.reported(rel, row(), row("0o100600", 1000), f"changed: {rel} (mode 0o100644 -> 0o100600, uid 0 -> 1000)")
         self.reported("var/lib/AccountsService/icons/m", row(), row("0o100600"), "changed: ")
 
+    def test_plocates_database(self):
+        # kde-linux-202611270255-20270101-082523: tmpfiles.d's 0750 at each
+        # boot, 0640 from updatedb (Arch's package, group 21).
+        rel, daily, boot = "var/lib/plocate/plocate.db", dict(mode="0o100640", gid=21), dict(mode="0o100750", gid=21)
+        self.passes(rel, row(**daily), row(**boot), "metadata: systemd-tmpfiles made plocate's database 0750 at the boot (1): expected")
+        self.again(rel, boot, daily, "updatedb made plocate's database anew, 0640")
+        for now in ({**boot, "mode": "0o100755"}, {**boot, "mode": "0o100600"}, {**boot, "uid": 1000}, {**boot, "gid": 0}):
+            with self.subTest(now=now):
+                self.reported(rel, row(**daily), row(**now), f"changed: {rel} (")
+        # Another group's: Debian's package has no such line.
+        self.reported(rel, row("0o100640", gid=108), row("0o100750", gid=108), f"changed: {rel} (mode ")
+        self.reported("var/lib/plocate/x.db", row(**daily), row(**boot), "changed: var/lib/plocate/x.db (mode ")
+
     def test_cupsd(self):
         d = lambda mode: row(mode, 0, 9, "-")
         self.passes("var/cache/cups", d("0o40750"), d("0o40770"), "cupsd made its cache directory 0770 (1): expected")

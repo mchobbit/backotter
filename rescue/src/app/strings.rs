@@ -2326,6 +2326,8 @@ pub const POWER_OFF_NOT_ERASED: &str = "The disks stay as they are.  This attemp
 pub const POWER_OFF_UNSURE: &str = "The disks stay as they are.  After a restart, the restore may have to start again from the beginning.";
 /// And where the system is complete, without its other snapshots.
 pub const POWER_OFF_SNAPSHOTS: &str = "The system on these disks is complete: it starts, without its other snapshots.  After a restart from this stick, Go on makes them.";
+/// The same, but none of them was begun.
+pub const POWER_OFF_SNAPSHOTS_FIRST: &str = "The system on these disks is complete: it starts, without its other snapshots.  Make those before a restart: after one, Go on may copy the backup's files over the system again, also over what was changed since.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
 pub const MAY_RUN_TITLE: &str = "the restore may be running";
 /// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
@@ -2374,10 +2376,12 @@ pub fn go_on_refused(why: &str) -> String {
 }
 /// The rest of the restore reads the backup, after the wipe.
 pub const PASSWORD_AGAIN_TITLE: &str = "The backup's password is needed again";
-/// COMPLETE: only the other snapshots are left to make.
-pub fn password_again(complete: bool) -> String {
+/// COMPLETE: only the other snapshots are left to make.  WAITS: and none was
+/// begun, so after a restart Go on may not know that the system is complete.
+pub fn password_again(complete: bool, waits: bool) -> String {
     let first = if complete { "The system itself is complete.  Its other snapshots are still to be made, from the backup" } else { "The rest of the restore reads the backup" };
-    format!("{first}, and the password was wiped once the boot stage's key steps were done.\n\nType it again on the next screen, then choose the same backup and the same disks: bko-rescue finds the restore begun here, and offers to go on with it.")
+    let before = if complete && waits { "\n\nDo this before a restart.  After one, Go on may copy the backup's files over the system again, also over what was changed since." } else { "" };
+    format!("{first}, but the password has been wiped from this computer's memory.\n\nType it again on the next screen, then choose the same backup and the same disks: bko-rescue finds the restore begun here, and offers to go on with it.{before}")
 }
 // Try again's and Install without an entry's new plan, against the disks
 // confirmed on Review.
@@ -2778,7 +2782,7 @@ pub const ALL: &[&str] = &[
     RAW_MISSING_TODO,
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, STOP_SNAPSHOTS, DRY_ASK_AGAIN, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, BTN_WARNINGS, WARNINGS_KEY, WARNINGS_TITLE, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
-    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, POWER_OFF_SNAPSHOTS, NO_REST, NO_GO_ON, PASSWORD_AGAIN_TITLE, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
+    STOPPED_EARLY, STOPPED_BY_YOU, BTN_HELP, FAILURE_KEYS, POWER_OFF_TITLE, POWER_OFF_TEXT, POWER_OFF_SNAPSHOTS, POWER_OFF_SNAPSHOTS_FIRST, NO_REST, NO_GO_ON, PASSWORD_AGAIN_TITLE, NOT_STARTED, BAD_EVENTS, NO_END, NOT_ASKED, UNCLEAR, BTN_FIRST, ATTACHED_NO_RETRY,
     STICK_GONE, BTN_NO_ENTRY, BTN_PASSPHRASE_AGAIN, HELP_KEYS, BOOT_TITLE, BOOT_WHY_UEFI, BOOT_TODO_UEFI, BOOT_WHY_BIOS, BOOT_TODO_BIOS, NO_ENTRY_TITLE, NO_ENTRY_TEXT, PASSPHRASE_TITLE_HELP, PASSPHRASE_WHAT, PASSPHRASE_WHY, PASSPHRASE_TODO, COPY_TITLE, COPY_WHAT, COPY_WHY, COPY_TODO, LOCK_TITLE, LOCK_WHAT, LOCK_WHY, LOCK_TODO, STOPPED_TITLE, STOPPED_WHAT, BOOT_WHY_READ_ONLY, NO_NEXT_TITLE, NO_NEXT, MOVED_TITLE, WORD_SIZE, WORD_MODEL, WORD_LINK, WORD_SERIAL, MOVED_WHY, MOVED_TODO, WIPE_UNSURE, STOPPED_TODO, TODO_START_AGAIN, TODO_ERASE_AGAIN, TODO_CONFIRM_AGAIN, POWER_OFF_NOT_ERASED, POWER_OFF_UNSURE, GENERAL_TODO_REPORT, CHECKS_TITLE, CHECKS_WHY, CHECKS_TODO, GENERAL_TITLE, GENERAL_WHY, GENERAL_TODO, REPORT_TODO, REFUSED_TODO, RAW_FAILED_TITLE, RAW_TAIL, RAW_STDERR, EARLIER_TITLE, BTN_FOLLOW, EARLIER_UNKNOWN_TITLE,
 ];
 
@@ -2821,8 +2825,8 @@ mod tests {
             snapshots_missing(1, false, false),
             snapshots_missing(2, true, true),
             snapshots_no_go("x"),
-            password_again(true),
-            password_again(false),
+            password_again(true, true),
+            password_again(false, false),
             no_go_on(NO_GO_ON),
             go_on_refused("x"),
             resume_choices_ask_again(&resume_choices_snapshots()),

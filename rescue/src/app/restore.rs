@@ -756,6 +756,12 @@ impl Restore {
         is("restore", true) && is("boot", true) && is(SNAPSHOTS, false)
     }
 
+    /// The stage that makes the other snapshots hasn't begun here.  Only its
+    /// start puts on the disks that the system is complete.
+    fn snapshots_wait(&self) -> bool {
+        self.merged().iter().any(|r| r.name == SNAPSHOTS && r.mark == Mark::Waiting)
+    }
+
     /// The rows, with the running run's stages over them.
     fn merged(&self) -> Vec<Row> {
         let mut rows = self.rows.clone();
@@ -2459,9 +2465,10 @@ impl App {
             let missing = !self.warned.missing.is_empty();
             let snapshots = st.ask_again || stages.iter().any(|x| x == SNAPSHOTS);
             if st.go_on && (missing || snapshots) {
-                // (Done has said so where some are missing.)
-                if !missing {
-                    let m = Message::new(Chrome::ours(s::SCR_RESTORE, s::PASSWORD_AGAIN_TITLE), Clean::text(&s::password_again(st.only_snapshots()), cap::PROBLEM));
+                // (Done has said so.)
+                if !self.restore.as_ref().is_some_and(|r| matches!(r.end, Some(End::Done))) {
+                    let waits = self.restore.as_ref().is_some_and(Restore::snapshots_wait);
+                    let m = Message::new(Chrome::ours(s::SCR_RESTORE, s::PASSWORD_AGAIN_TITLE), Clean::text(&s::password_again(st.only_snapshots(), waits), cap::PROBLEM));
                     match ui.message(&m) {
                         Answer::Ok(()) | Answer::Button(_) => {}
                         a => return self.or_no_rest(Go::of(a)),
@@ -2627,8 +2634,10 @@ impl App {
 
     /// Power off's question.
     fn power_off_text(&self) -> &'static str {
+        let r = self.restore.as_ref().filter(|r| r.lacks_only_snapshots());
         match self.wipe {
-            _ if self.restore.as_ref().is_some_and(Restore::lacks_only_snapshots) => s::POWER_OFF_SNAPSHOTS,
+            _ if r.is_some_and(Restore::snapshots_wait) => s::POWER_OFF_SNAPSHOTS_FIRST,
+            _ if r.is_some() => s::POWER_OFF_SNAPSHOTS,
             Wipe::Past => s::POWER_OFF_TEXT,
             _ if self.not_erased() && !self.elsewhere() => s::POWER_OFF_NOT_ERASED,
             _ => s::POWER_OFF_UNSURE,

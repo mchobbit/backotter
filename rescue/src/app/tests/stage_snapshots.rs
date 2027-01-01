@@ -5,6 +5,7 @@ use super::super::restore::{B_FOLLOW, B_HELP, B_POWER};
 use super::*;
 
 const DONE: &str = "lovelace is restored";
+const NOT_ALL: &str = "lovelace is restored, but not all its snapshots";
 const AGAIN: &str = "The backup's password is needed again";
 const SHA: &str = "d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1";
 const ALL: [&str; 8] = ["partition", "assemble", "format", "mount", "restore", "boot", "snapshots", "close"];
@@ -40,7 +41,10 @@ fn run(stages: &[&str]) -> Option<(String, i32)> {
 
 /// The same, but its stage LAST fails at once.
 fn fails(stages: &[&str], last: &str) -> Option<(String, i32)> {
-    let (t, _) = run(stages).unwrap();
+    fails_at(run(stages).unwrap(), last)
+}
+
+fn fails_at((t, _): (String, i32), last: &str) -> Option<(String, i32)> {
     let (t, _) = t.split_once(&format!(r#"{{"event":"stage_done","stage":"{last}""#)).unwrap();
     let failed = format!(r#"{{"event":"failed","stage":"{last}","n":null,"code":"cmd_failed","program":null,"argv":null,"status":null,"signal":null,"text":"it failed","tail":[],"log":null}}"#);
     Some((format!("{t}{failed}\n{{\"event\":\"end\",\"exit\":1,\"stopped\":false,\"secs\":2.0}}\n"), 1))
@@ -51,6 +55,28 @@ fn keys_done((t, exit): (String, i32)) -> Option<(String, i32)> {
     let at = r#"{"event":"stage","stage":"boot","commands":1}"#;
     assert!(t.contains(at), "{t}");
     Some((t.replace(at, &format!("{at}\n{{\"event\":\"keys_done\",\"stage\":\"boot\"}}")), exit))
+}
+
+/// The run for a complete system, `--through close`: what is done is skipped,
+/// and the stage `snapshots` wipes the keys too, and says so.
+fn only_snapshots() -> Option<(String, i32)> {
+    let (mut t, exit) = run(&ALL).unwrap();
+    for x in &ALL[..6] {
+        let ran = format!("{{\"event\":\"stage\",\"stage\":\"{x}\",\"commands\":1}}\n{{\"event\":\"stage_done\",\"stage\":\"{x}\",\"secs\":1.0,\"checked\":true}}");
+        assert!(t.contains(&ran), "{t}");
+        t = t.replace(&ran, &format!(r#"{{"event":"skip","stage":"{x}","state":"done"}}"#));
+    }
+    let at = r#"{"event":"stage_done","stage":"snapshots""#;
+    assert!(t.contains(at), "{t}");
+    Some((t.replace(at, &format!("{{\"event\":\"keys_done\",\"stage\":\"snapshots\",\"n\":1}}\n{at}")), exit))
+}
+
+/// The same run, but one snapshot is left out (exit 7).
+fn lacks_one((t, _): (String, i32)) -> Option<(String, i32)> {
+    let missing = r#"{"event":"failed","stage":"snapshots","n":null,"code":"snapshots_failed","program":null,"argv":null,"status":null,"signal":null,"text":"x","tail":[],"log":null,"missing":[{"path":"@snapshots/9/snapshot","state":"incomplete","kept_as":null,"text":"@snapshots/9/snapshot: skipped, no room"}]}"#;
+    let end = r#"{"event":"end","exit":0"#;
+    assert!(t.contains(end), "{t}");
+    Some((t.replace(end, &format!("{missing}\n{{\"event\":\"end\",\"snapshots_missing\":1,\"exit\":7")), 7))
 }
 
 const SECRETS: &str = " --repo * --password-file * --key-file md1_crypt=*";
@@ -137,12 +163,12 @@ fn boot_and_the_other_snapshots_are_one_run() {
 #[test]
 fn a_complete_system_only_gets_its_other_snapshots() {
     // After a restart: open, then bko-holt says what is left.
-    let after = [run(&["open"]), run(&["mount"]), run(&["snapshots"]), run(&["close"])];
+    let after = [run(&["open"]), run(&["mount"]), only_snapshots()];
     let complete = says(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS);
     let mut t = t_of("app-rec-reboot", resume(MADE, OPEN_FIRST, vec![complete]), after.into());
-    let ui = go(&mut t, &[&go_on(), &[P, P, P, P, P, P, Reply::Quit]]);
+    let ui = go(&mut t, &[&go_on(), &[P, P, P, P, P, Reply::Quit]]);
     assert!(restored(&ui), "{:#?}", ui.titles());
-    assert_eq!(runs(&t), ["only open", "only mount", "only snapshots", "only close"]);
+    assert_eq!(runs(&t), ["only open", "only mount", "through close"]);
     let r = ui.flat(s::RESUME_TITLE, 0);
     assert!(r.contains("A complete system there stays as it is: only its other snapshots are made."), "{r}");
     ui.golden(s::RESUME_TITLE, 0, "resume-ask-again");
@@ -150,16 +176,28 @@ fn a_complete_system_only_gets_its_other_snapshots() {
     let seen = t.seen.borrow();
     let left = |i: usize| crate::json::parse(&seen.run_json[i]).ok().and_then(|v| v.get_u64("steps_left"));
     let lefts: Vec<Option<u64>> = (0..seen.run_json.len()).map(left).collect();
-    assert_eq!(lefts, [Some(1), Some(2), Some(1), Some(0)]);
+    assert_eq!(lefts, [Some(1), Some(1), Some(0)]);
+}
+
+#[test]
+fn a_snapshot_that_cant_be_made_still_ends_in_done() {
+    // The stage wiped the keys, yet nothing asks for them again after it.
+    let after = [run(&["open"]), run(&["mount"]), lacks_one(only_snapshots().unwrap())];
+    let complete = says(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS);
+    let mut t = t_of("app-rec-reboot", resume(MADE, OPEN_FIRST, vec![complete]), after.into());
+    let ui = go(&mut t, &[&go_on(), &[P, P, P, P, P, Reply::Quit]]);
+    assert!(ui.titles().ends_with(&[NOT_ALL.to_string()]), "{:#?}", ui.titles());
+    assert_eq!(runs(&t), ["only open", "only mount", "through close"]);
+    assert!(t.app.secrets_wiped && ui.flat(NOT_ALL, 0).contains("asks for the backup's password again"));
 }
 
 #[test]
 fn without_a_restart_resume_says_the_system_stays() {
-    let after = [run(&["mount"]), run(&["snapshots"]), run(&["close"])];
+    let after = [run(&["mount"]), only_snapshots()];
     let mut t = t_of("app-rec-goon", resume(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS, vec![]), after.into());
-    let ui = go(&mut t, &[&go_on(), &[P, P, P, Reply::Quit]]);
+    let ui = go(&mut t, &[&go_on(), &[P, P, Reply::Quit]]);
     assert!(restored(&ui), "{:#?}", ui.titles());
-    assert_eq!(runs(&t), ["only mount", "only snapshots", "only close"]);
+    assert_eq!(runs(&t), ["only mount", "through close"]);
     let r = ui.flat(s::RESUME_TITLE, 0);
     assert!(r.contains("the system on these disks stays as it is") && !r.contains("copied"), "{r}");
     ui.golden(s::RESUME_TITLE, 0, "resume-snapshots");
@@ -180,10 +218,10 @@ fn open_alone_is_never_the_end() {
     // Try again asks once more.
     let erases = r#"{"go_on":true,"why":[],"stages":["format","mount","restore","boot","snapshots","close"]}"#;
     for (second, why) in [(REFUSED, "the list of its snapshots can't be read"), (OPEN_FIRST, s::NO_GO_ON), (erases, s::NO_GO_ON)] {
-        let after = [run(&["open"]), run(&["mount"]), run(&["snapshots"]), run(&["close"])];
+        let after = [run(&["open"]), run(&["mount"]), only_snapshots()];
         let complete = says(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS);
         let mut t = t_of("app-rec-reboot", resume(MADE, OPEN_FIRST, vec![says(MADE, second), complete]), after.into());
-        let mut ui = Shots::new(script(&[&go_on(), &[P, P, B(R_TRY), P, P, P, P, P, Reply::Quit]]));
+        let mut ui = Shots::new(script(&[&go_on(), &[P, P, B(R_TRY), P, P, P, P, Reply::Quit]]));
         assert_eq!(t.app.run(&mut ui), Exit::Quit, "{second}: {:#?}", ui.titles());
         ui.done();
         let titles = ui.titles();
@@ -191,7 +229,7 @@ fn open_alone_is_never_the_end() {
         assert!(!titles[..at].iter().any(|x| x.starts_with(DONE)) && restored(&ui), "{titles:#?}");
         let f = ui.flat(&titles[at], 0);
         assert!(f.contains(&s::no_go_on(why)), "{f}");
-        assert_eq!(runs(&t), ["only open", "only mount", "only snapshots", "only close"], "{second}");
+        assert_eq!(runs(&t), ["only open", "only mount", "through close"], "{second}");
     }
 }
 
@@ -238,7 +276,7 @@ fn after_the_wipe_the_snapshots_ask_for_the_password_again() {
     assert!(titles.ends_with(&[AGAIN.to_string(), "The backup password".to_string()]), "{titles:#?}");
     assert_eq!(titles.iter().filter(|x| *x == STOPPED).count(), 2, "{titles:#?}");
     let m = ui.flat(AGAIN, 0);
-    assert!(m.contains("The system itself is complete."), "{m}");
+    assert!(m.contains("The system itself is complete.") && !m.contains("before a restart"), "{m}");
     ui.golden(AGAIN, 0, "password-again");
     ui.golden(STOPPED, 0, "failure-other-snapshots");
     assert!(t.app.restore.is_none() && runs(&t).len() == 1);
@@ -276,9 +314,14 @@ fn without_an_entry_after_the_wipe_boot_then_the_password() {
     let (first, exit) = keys_done(fails(&ALL, "boot").unwrap()).unwrap();
     let left = says(&["partition", "assemble", "format", "mount", "restore", "boot"], r#"{"go_on":true,"why":[],"stages":["snapshots","close"]}"#);
     let mut t = t_of("app-rec-wiped", anew(vec![left]), vec![Some((first.replace(boot, &format!("{boot},\"program\":\"grub-install\"")), exit)), run(&["boot"])]);
-    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, B(B_HELP), B(R_FIX), Reply::Yes, P, P, P, Back, Reply::Quit]]);
+    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, B(B_HELP), B(R_FIX), Reply::Yes, P, P, P, Back, B(B_POWER), Back, Reply::Quit]]);
     assert!(!restored(&ui), "{:#?}", ui.titles());
-    assert!(ui.titles().ends_with(&[AGAIN.to_string(), STOPPED.to_string()]), "{:#?}", ui.titles());
+    assert!(ui.titles().ends_with(&[AGAIN, STOPPED, s::POWER_OFF_TITLE, STOPPED].map(String::from)), "{:#?}", ui.titles());
+    // Nothing on the disks says yet that the system is complete.
+    for x in [AGAIN, s::POWER_OFF_TITLE] {
+        let m = ui.flat(x, 0);
+        assert!(m.contains("Go on may copy the backup's files over the system again") && !m.contains("Go on makes them"), "{m}");
+    }
     assert_eq!(runs(&t), ["through close", "only boot"]);
 }
 
@@ -301,20 +344,33 @@ fn a_stop_during_the_snapshots_says_the_system_is_complete() {
 fn snapshots_missing_are_made_by_try_again() {
     // The stage left one out (exit 7): Done says that Go on can make it after
     // a restart too, and a good second time leaves no warning.
-    let missing = r#"{"event":"failed","stage":"snapshots","n":null,"code":"snapshots_failed","program":null,"argv":null,"status":null,"signal":null,"text":"x","tail":[],"log":null,"missing":[{"path":"@snapshots/9/snapshot","state":"incomplete","kept_as":null,"text":"@snapshots/9/snapshot: skipped, no room"}]}"#;
-    let (first, _) = run(&ALL).unwrap();
-    let end = r#"{"event":"end","exit":0"#;
-    let first = first.replace(end, &format!("{missing}\n{{\"event\":\"end\",\"snapshots_missing\":1,\"exit\":7"));
     let left = says(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS);
-    let after = vec![Some((first, 7)), run(&["mount"]), run(&["snapshots"]), run(&["close"])];
+    let after = vec![lacks_one(run(&ALL).unwrap()), run(&["mount"]), only_snapshots()];
     let mut t = t_of("app-rec-fail", anew(vec![left]), after);
     t.seen.borrow_mut().more.push((format!("load * --json --only mount{SECRETS}{DISKS} --snapshot * --expect-plan * --commit"), "app-rec-reboot/22-mount"));
-    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, P, Reply::Quit]]);
-    let title = "lovelace is restored, but not all its snapshots";
-    let d = ui.flat(title, 0);
+    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, Reply::Quit]]);
+    let d = ui.flat(NOT_ALL, 0);
     assert!(d.contains("Or restart first: Go on, from this stick, restores it later."), "{d}");
-    assert!(ui.titles().ends_with(&[title.to_string(), DONE.to_string()]), "{:#?}", ui.titles());
-    assert_eq!(runs(&t), ["through close", "only mount", "only snapshots", "only close"]);
+    assert!(ui.titles().ends_with(&[NOT_ALL.to_string(), DONE.to_string()]), "{:#?}", ui.titles());
+    assert_eq!(runs(&t), ["through close", "only mount", "through close"]);
+}
+
+#[test]
+fn only_done_has_said_that_the_password_is_asked_for() {
+    // Try again at Done, and then the stage fails: that Failure is the last
+    // screen, though Done named the snapshot that is missing.
+    let left = says(&["partition", "assemble", "format", "restore", "boot"], ONLY_SNAPSHOTS);
+    let again = says(&["partition", "assemble", "format", "mount", "restore", "boot"], r#"{"go_on":true,"why":[],"stages":["snapshots","close"]}"#);
+    let after = vec![lacks_one(run(&ALL).unwrap()), run(&["mount"]), fails_at(only_snapshots().unwrap(), "snapshots")];
+    let mut t = t_of("app-rec-wiped", anew(vec![left, again]), after);
+    t.seen.borrow_mut().more.push((format!("load * --json --only mount{SECRETS}{DISKS} --snapshot * --expect-plan * --commit"), "app-rec-reboot/22-mount"));
+    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, B(R_TRY), P, P, P, P, B(R_TRY), P, P, Reply::Quit]]);
+    assert!(ui.titles().ends_with(&[STOPPED, AGAIN, "The backup password"].map(String::from)), "{:#?}", ui.titles());
+    // At Done itself, Try again needn't say it once more.
+    let left = says(&["partition", "assemble", "format", "mount", "restore", "boot"], r#"{"go_on":true,"why":[],"stages":["snapshots","close"]}"#);
+    let mut t = t_of("app-rec-wiped", anew(vec![left]), vec![lacks_one(keys_done(run(&ALL).unwrap()).unwrap())]);
+    let ui = go(&mut t, &[&to_restore(b"for md1"), &[P, B(R_TRY), P, Reply::Quit]]);
+    assert!(ui.titles().ends_with(&[NOT_ALL, "The backup password"].map(String::from)), "{:#?}", ui.titles());
 }
 
 #[test]

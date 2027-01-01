@@ -901,13 +901,15 @@ impl App {
         }
     }
 
-    /// STAGES's runs, each stage alone; but boot, and all after it, as one
-    /// `--through close` where the other snapshots are made then: boot wipes
-    /// the secrets, and only its own process still has them for those.
+    /// STAGES's runs, each stage alone; but where the other snapshots are made,
+    /// boot (or these, with boot done) and all after it are one `--through
+    /// close`.  Boot wipes the secrets, which only its own process still has for
+    /// the snapshots; and these wipe them too, so that close alone would ask for
+    /// the disks' passphrases again.
     pub(crate) fn runs_each(l: &Load, sha: &str, stages: &[&str]) -> Vec<Load> {
         let snapshots = stages.contains(&plan::SNAPSHOTS);
-        let boot = stages.iter().position(|x| snapshots && *x == "boot");
-        let (alone, rest) = stages.split_at(boot.unwrap_or(stages.len()));
+        let last = stages.iter().position(|x| snapshots && matches!(*x, "boot" | plan::SNAPSHOTS));
+        let (alone, rest) = stages.split_at(last.unwrap_or(stages.len()));
         let mut v: Vec<Load> = alone.iter().map(|x| l.run_of(Stage::Only(x.to_string()), sha)).collect();
         if !rest.is_empty() {
             v.push(l.run_of(Stage::Through("close".to_string()), sha));

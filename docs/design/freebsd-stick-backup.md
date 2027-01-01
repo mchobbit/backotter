@@ -965,14 +965,16 @@ can't show what a cheap stick's own cache loses.
 **The menus** (step 6): `testvm/realworld/freebsd-menus-qemu.py` drives the
 loader's menu, the console and bko-rescue's own screens on a private image.
 Since BackOtter's boot screen was joined in, the script puts that aside in its
-image, so that FreeBSD's menu comes; only `item5` has it in its place.  With
-the join, `menu` and `item5` were run; the other cases ran before it.
-Its cases are run by name; the results of 2026-12-28:
+image, so that FreeBSD's menu comes; only `row` and `item5` have it in its
+place.  Its cases are run by name.  Results of 2026-12-28, and of 2027-01-01 on
+an image with the boot screen's own row (all but `full:freebsd15:uefi` and
+`older`, which weren't run again):
 
 | Case | What it shows | Result |
 |---|---|---|
 | `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` (since 2027-01-01 `U`) starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
-| `item5:bios`, `item5:uefi` | The stick as users have it: BackOtter's boot screen comes (then without a row for a backup; the case `row` tests it now); Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
+| `row:bios`, `row:uefi` | The stick as users have it: `B` on BackOtter's boot screen starts the backup, once per boot, on the first console, up to its password question; nothing written | PASS |
+| `item5:bios`, `item5:uefi` | The same stick: the countdown's end starts the rescue and no backup; Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
 | `screen:bios`, `screen:uefi` | The same as `menu` with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
 | `full:freebsd15:uefi` | The same with ZFS | PASS |

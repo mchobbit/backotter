@@ -33,7 +33,7 @@ stick_cleanup() {
     [[ -n $stick_kt ]] || return 0
     # Never rm -r: $stick_kt/mnt may still be the stick.
     if [[ -n $stick_own ]]; then umount "$stick_kt/mnt" 2>/dev/null; rmdir "$stick_kt/mnt" 2>/dev/null; fi
-    rm -f "$stick_kt/keys" "$stick_kt/want" "$stick_kt/host" "$stick_kt/env"
+    rm -f "$stick_kt/keys" "$stick_kt/want" "$stick_kt/host" "$stick_kt/env" "$stick_kt/old" "$stick_kt/new"
     rmdir "$stick_kt" 2>/dev/null
     stick_kt=''
 }
@@ -219,6 +219,106 @@ bsd_esp_cleanup() {
     bsd_esp_own=''
 }
 
+# The FreeBSD stick's own countdown.  Since 2027-01-01 BackOtter's menu on it
+# waits for a key too, and has no setting on BACKOTTER.  Its
+# /boot/loader.conf ends in STICK_TAIL (stick/freebsd/boot-tail.release), in
+# which "NO" and "10" have the same length: so those two bytes are written in
+# their place on the slice, with nothing mounted there, and its UFS stays as
+# it was built.  Only BackShot1's stick: the image isn't changed, and a stick
+# written anew waits again.  An older image has no such line; its menu, and a
+# test copy's, count by themselves.
+STICK_TAIL='autoboot_delay="10"
+bko_menu_delay="NO"
+# (Room for the test copy'"'"'s serial console, by img_pair.py)'
+
+# patch_in_place DEV OLD NEW: the one place on DEV where the file OLD's bytes
+# are, made the file NEW's (the same length), by whole blocks, and read back.
+patch_in_place() {
+    python3 - "$@" <<'EOF'
+import os, sys
+dev, old, new = sys.argv[1], open(sys.argv[2], "rb").read(), open(sys.argv[3], "rb").read()
+if not old or len(old) != len(new):
+    sys.exit("the new text hasn't the old one's length")
+MIB, BLOCK = 1 << 20, 4096
+fd = os.open(dev, os.O_RDWR)
+found, at, before = [], 0, b""
+while True:
+    got = os.pread(fd, MIB, at)
+    if not got:
+        break
+    buf, start = before + got, at - len(before)
+    i = buf.find(old)
+    while i >= 0:
+        found.append(start + i)
+        i = buf.find(old, i + 1)
+    before = buf[-(len(old) - 1):] if len(old) > 1 else b""
+    at += len(got)
+if len(found) != 1:
+    sys.exit("its text is in %d places on %s, not one" % (len(found), dev))
+diff = [i for i in range(len(old)) if old[i] != new[i]]
+if diff:
+    first = (found[0] + diff[0]) // BLOCK * BLOCK
+    end = ((found[0] + diff[-1]) // BLOCK + 1) * BLOCK
+    block = bytearray(os.pread(fd, end - first, first))
+    for i in diff:
+        block[found[0] + i - first] = new[i]
+    if os.pwrite(fd, block, first) != len(block):
+        sys.exit("only a part was written")
+    os.fsync(fd)
+    if os.pread(fd, len(block), first) != block:
+        sys.exit("what was written doesn't read back")
+os.close(fd)
+EOF
+}
+
+# set_bsd_countdown: the above, before any boot variable changes; on any
+# failure BootNext is left alone.
+set_bsd_countdown() {
+    local root=/dev/${disk}s2a kt m conf text delay left="BootNext is left alone"
+    kt=$(mktemp -d) || die "can't make a temporary directory"
+    stick_kt=$kt
+    trap stick_cleanup EXIT
+    m=$(bsd_mount_of "$root")
+    if [[ -n $m ]]; then
+        conf=$(printf '%b' "$m")/boot/loader.conf
+    else
+        mkdir "${kt:?}/mnt" || die "can't make a mount point in $kt"
+        stick_own=1
+        mount -t ufs -o ro "$root" "$kt/mnt" || die "can't mount $root, the stick's system, to read its boot/loader.conf: $left"
+        conf=$kt/mnt/boot/loader.conf
+    fi
+    cp "$conf" "$kt/old" || die "$root, the stick's system, has no readable boot/loader.conf: $left"
+    if [[ -n $stick_own ]]; then
+        umount "$kt/mnt" || die "can't unmount $root"
+        rmdir "${kt:?}/mnt"
+        stick_own=''
+    fi
+    delay=$(sed -n 's/^bko_menu_delay="\(.*\)"$/\1/p' "$kt/old")
+    case $delay in
+    '') say "the stick's menu counts down by itself: its image is from before the menu that waits for a key.  Nothing written there" ;;
+    *[!0-9]*)
+        text=$(cat "$kt/old")
+        [[ $delay == NO && $text == *$'\n'"$STICK_TAIL" ]] ||
+            die "the stick's boot/loader.conf ($root) doesn't end as its image's does, so its countdown can't be set: $left"
+        [[ -z $m ]] || die "the stick's system ($root) is mounted at $m: unmount it, so that the menu's countdown can be set.  $left"
+        sed 's/^bko_menu_delay="NO"$/bko_menu_delay="10"/' "$kt/old" >"$kt/new"
+        patch_in_place "$root" "$kt/old" "$kt/new" ||
+            die "can't set the countdown in the stick's boot/loader.conf ($root; it would wait at its menu): $left"
+        mkdir "${kt:?}/mnt" || die "can't make a mount point in $kt"
+        stick_own=1
+        mount -t ufs -o ro "$root" "$kt/mnt" || die "can't mount $root again to read boot/loader.conf back: $left"
+        same_bytes "$kt/new" "$kt/mnt/boot/loader.conf" ||
+            die "boot/loader.conf on $root, read back, isn't what was written (the stick may be failing): $left"
+        umount "$kt/mnt" || die "can't unmount $root"
+        rmdir "${kt:?}/mnt"
+        stick_own=''
+        say "the stick's menu waited for a key: BackShot1 gave this stick a countdown of 10 s (bko_menu_delay in its boot/loader.conf).  It stays until the image is written to the stick anew" ;;
+    *) say "the stick's menu counts down $delay s by itself already (bko_menu_delay in its boot/loader.conf)" ;;
+    esac
+    stick_cleanup
+    trap - EXIT
+}
+
 bsd_to_stick() {
     local internal esp found loader order n entry m ids
     [[ $(sysctl -n machdep.bootmethod 2>/dev/null) == UEFI ]] || die "this system wasn't booted by UEFI (machdep.bootmethod)"
@@ -242,6 +342,7 @@ bsd_to_stick() {
     [[ $(bsd_scheme "$disk") == MBR ]] || die "$disk isn't sliced by MBR, as the FreeBSD stick is"
     esp=/dev/${disk}s1
     [[ $(fstyp "$esp" 2>/dev/null) == msdosfs ]] || die "$esp, the stick's slice 1, isn't FAT"
+    set_bsd_countdown
     # efibootmgr -l names the loader by its path in the mounted ESP.
     m=$(bsd_mount_of "$esp")
     if [[ -n $m ]]; then

@@ -467,11 +467,22 @@ mount (where a desktop has BACKOTTER mounted, there); a stick that has it
 already isn't written.  If that fails it stops, BootNext untouched.  The file
 stays on the stick, so it boots the menu by itself after 10 s from then on,
 as the old image did; `bko-holt stick --boot-default none`, run on the
-booted stick, removes it.  The FreeBSD stick has its own loader: nothing is
-written there.  Its menu waits for a key too since 2027-01-01, and has no such
-setting: with an image from then on, a person presses Enter at the stick's
-menu within those 7 minutes, also in the rows of `bs1-all` that need nobody
-else.
+booted stick, removes it.
+
+The FreeBSD stick has its own loader.  Its menu waits for a key too since
+2027-01-01, and has no such setting on BACKOTTER.  So at the same point
+`bs1-to-stick` gives BackShot1's stick a countdown of 10 s, in the stick's
+own `/boot/loader.conf`: `bko_menu_delay="NO"` becomes `"10"`, and it says so
+on the screen.  The two have the same length, and the release image's
+`loader.conf` ends in a known text (`stick/freebsd/boot-tail.release`).  It
+checks that text first, finds the file's bytes in exactly one place on slice
+`s2a`, which must not be mounted, writes the one block that differs, and
+reads the file back from a read-only mount.  If any of that fails it stops,
+BootNext untouched.  Nothing is written when the stick counts already, or
+when its image is from before that date (that one's menu starts by itself).
+It needs `python3` on the installed system, as the other steps do.
+**The countdown stays on the stick until the image is written to it anew**;
+the image file itself isn't changed, and a normal stick waits.
 
 If that doesn't work, the laptop comes back up as it was, and the person boots the
 stick by hand (on g3 with Esc: "g3's switch"), then runs `find-rescue`.  It

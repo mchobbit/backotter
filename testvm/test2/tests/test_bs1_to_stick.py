@@ -1019,6 +1019,7 @@ HERE={self.here}
 LOG=/dev/null STEP=to-stick INTERNAL_SERIAL=X STICK_SERIAL=STICK001
 say() {{ printf '%s\\n' "$*"; }}
 die() {{ say "STOPPED: $*"; exit 1; }}
+same_bytes() {{ cmp -s "$1" "$2"; }}
 internal_disk() {{ echo nda0; }}
 disk_of() {{ echo da1; }}
 bsd_umass() {{ [ ! -e {t}/not-usb ]; }}
@@ -1038,9 +1039,18 @@ for a; do dev=$tgt; tgt=$a; done
 case $dev in
 */msdosfs/BACKOTTER) [ ! -e {t}/mount-fails ] || exit 32; cp -R {t}/backotter-part/. "$tgt"/ ;;
 /dev/da1s1) mkdir -p "$tgt/EFI/BOOT" && : >"$tgt/EFI/BOOT/BOOTX64.EFI" ;;
+/dev/da1s2a) [ ! -e {t}/ufs-fails ] || exit 32
+    mkdir -p "$tgt/boot" && tail -c +{self.CONF_AT + 1} {t}/da1s2a | head -c "$(cat {t}/conf-size)" >"$tgt/boot/loader.conf" ;;
 *) exit 32 ;;
 esac
 """)
+        # The stick's slice 2, by its name in /dev, and what stands in for its UFS.
+        exe(b / "python3", f"""#!/bin/sh
+a=$1 dev=$2; shift 2
+[ "$dev" = /dev/da1s2a ] || exit 9
+exec {sys.executable} "$a" {t}/da1s2a "$@"
+""")
+        self.slice2(self.OLD_CONF)
         self.state = t / "efi-state.json"
         self.efi_state(entries={"0001": {"desc": "FreeBSD"}, "0000": {"desc": "UiApp"},
                                 "0003": {"desc": "BKO rescue", "active": False},
@@ -1048,6 +1058,66 @@ esac
                        order=["0001", "0003", "0000"])
         exe(b / "efibootmgr", FAKE_EFIBOOTMGR % {"py": sys.executable, "state": str(self.state), "log": str(t / "efi.log")})
         exe(b / "daemon", f'#!/bin/sh\necho "daemon $*" >>{t}/reboot.log\n')
+
+    # Over a block's edge, and the value with it ("N" in one, "O" in the next).
+    CONF_AT = 3 * 4096 - len('x="1"\nautoboot_delay="10"\nbko_menu_delay="N')
+    OLD_CONF = b'x="1"\nautoboot_delay="10"\n'
+    WAITS = b'x="1"\n' + (BS1.parents[2] / "stick/freebsd/boot-tail.release").read_bytes()
+
+    def slice2(self, conf, more=b""):
+        (self.t / "conf-size").write_text(str(len(conf)))
+        (self.t / "da1s2a").write_bytes((b"\xa5" * self.CONF_AT + conf + b"\x5a" * (2 << 20) + more).ljust(3 << 20, b"\0"))
+
+    def test_a_stick_that_waits_gets_a_countdown(self):
+        self.stick_keys()
+        self.slice2(self.WAITS)
+        old = (self.t / "da1s2a").read_bytes()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("BackShot1 gave this stick a countdown of 10 s", r.stdout)
+        self.assertIn("until the image is written to the stick anew", r.stdout)
+        new = (self.t / "da1s2a").read_bytes()
+        self.assertEqual(new, old.replace(b'bko_menu_delay="NO"', b'bko_menu_delay="10"'))
+        self.assertEqual(sum(a != b for a, b in zip(old, new)), 2)
+        self.assertEqual(self.st()["next"], "0002")
+        self.assertNotIn("rw", "".join(m for m in self.mounts() if "da1s2a" in m))
+        self.assert_clean()
+        # Again: nothing to do.
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("counts down 10 s by itself already", r.stdout)
+        self.assertEqual((self.t / "da1s2a").read_bytes(), new)
+
+    def test_an_older_image_is_left_as_it_is(self):
+        self.stick_keys()
+        old = (self.t / "da1s2a").read_bytes()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("from before the menu that waits for a key.  Nothing written there", r.stdout)
+        self.assertEqual((self.t / "da1s2a").read_bytes(), old)
+
+    def test_the_countdown_can_t_be_set(self):
+        self.stick_keys()
+        mounted = f"/dev/da1s2a {self.t}/media ufs ro 0 0\n"
+        for name, conf, more, mount_p, why in (
+                ("another end", self.WAITS + b'y="2"\n', b"", "", "doesn't end as its image's does"),
+                ("another value", self.WAITS.replace(b'"NO"', b'"no"'), b"", "", "doesn't end as its image's does"),
+                ("in two places", self.WAITS, self.WAITS, "", "its text is in 2 places"),
+                ("mounted", self.WAITS, b"", mounted, "unmount it")):
+            with self.subTest(name):
+                self.slice2(conf, more)
+                if mount_p:
+                    (self.t / "mount-p").write_text(mount_p)
+                    (self.t / "media/boot").mkdir(parents=True)
+                    (self.t / "media/boot/loader.conf").write_bytes(conf)
+                old = (self.t / "da1s2a").read_bytes()
+                r = self.run_it()
+                self.stopped_unchanged(r, "BootNext is left alone")
+                self.assertIn(why, r.stdout + r.stderr)
+                self.assertEqual((self.t / "da1s2a").read_bytes(), old)
+        (self.t / "mount-p").unlink()
+        (self.t / "ufs-fails").touch()
+        self.stopped_unchanged(self.run_it(), "can't mount /dev/da1s2a")
 
     def efi_state(self, **st):
         self.state.write_text(json.dumps(st))
@@ -1155,7 +1225,7 @@ esac
         r = self.run_it()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"is mounted at {at} already", r.stdout)
-        self.assertEqual(self.mounts(), [])
+        self.assertEqual([m for m in self.mounts() if "-t ufs -o ro /dev/da1s2a" not in m and "umount" not in m], [])
         self.assertEqual(self.st()["entries"]["0002"]["path"], f"{esp}/efi/boot/bootx64.efi")
         self.assert_no_temp()
 

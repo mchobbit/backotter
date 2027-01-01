@@ -204,9 +204,10 @@ class FakeOps:
         return list(self.rows)
 
     # the store
-    def store(self, args, timeout):
+    def store(self, args, timeout, tick=lambda: None):
         self.calls.append(("store", args, time.strftime("%H:%M", time.localtime(self.t))))
         self.t += 60
+        tick()
         if args.startswith("list"):
             import json
             return 0, json.dumps({g: [{"version": "v1", "latest": True}] for g in self.known})

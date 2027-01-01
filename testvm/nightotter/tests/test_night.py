@@ -37,6 +37,7 @@ class Plain(Base):
     def test_a_second_start_does_nothing(self):
         lk = night.Lock(self.root)
         self.assertTrue(lk.take())
+        night.Night(self.ops, "20270105", "20270105").save()                # this night, as the first start left it
         self.assertEqual(self.run_night(), 0)
         self.assertIn("running already", self.out)
         self.assertEqual((self.ops.calls, self.ops.sent), ([], []))
@@ -46,6 +47,40 @@ class Plain(Base):
         self.ops.t = self.at("2027-01-06 02:00")
         self.assertEqual(self.run_night(), 0)                               # the night has ended
         self.assertEqual(len(self.ops.calls), n)
+
+    def test_a_trial_that_still_runs_at_22(self):
+        lk = night.Lock(self.root)
+        self.assertTrue(lk.take())
+        sleep, end = self.ops.sleep, self.at("2027-01-05 22:40")
+
+        def until(s):
+            sleep(s)
+            if self.ops.t >= end and lk.fd is not None:
+                lk.close()
+                lk.fd = None
+        self.ops.sleep = until
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual(self.doc()["outcome"], "done")
+        self.assertGreaterEqual(self.doc()["started"], end)
+
+    def test_a_trial_that_runs_too_long(self):
+        lk = night.Lock(self.root)
+        self.assertTrue(lk.take())
+        self.addCleanup(lk.close)
+        self.assertEqual(self.run_night(), 0)
+        self.assertEqual((self.ops.calls, len(self.ops.sent)), ([], 1))
+        self.assertIn("was still going at 01:00", self.report())
+
+    def test_a_signal_while_it_publishes(self):
+        store = self.ops.store
+
+        def s(args, timeout, tick):
+            if args.startswith("publish"):
+                os.kill(os.getpid(), signal.SIGTERM)
+            return store(args, timeout, tick)
+        self.ops.store = s
+        self.assertEqual(self.run_night(), 1)
+        self.assertEqual((self.ops.phases(), self.ops.claimed), (["update", "boot"], False))
 
     def test_a_try_comes_first_where_it_is_due(self):
         self.ops.guests[0].can_update = "try"

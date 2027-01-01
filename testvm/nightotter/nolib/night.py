@@ -213,6 +213,13 @@ class Night:
         if rc != 0:
             self.note(f"the farm claim wasn't released ({text[:120]}): it ends by itself")
 
+    def store(self, args, timeout):
+        """vm-store on Chopin, the claim kept alive and signals heard meanwhile."""
+        def tick():
+            self.check()
+            self.keep_claim()
+        return self.ops.store(args, timeout, tick)
+
     # -- t2 batch
     def run_batch(self, phase, text=None, stop_starts=STARTS, stop_at=STOP, extra=(), collect=False):
         """The batch of PHASE to its end, or what the stop time leaves of it: its exit code.  One that is there
@@ -386,7 +393,7 @@ class Night:
         todo = [g for g in sorted(merged) if g not in done]
         if todo:
             boot, held = self.booted(), self.ops.holds()
-            rc, text = self.ops.store("list --json", 120)
+            rc, text = self.store("list --json", 120)
             try:
                 known = {g for g, vs in json.loads(text).items() if any(v.get("latest") for v in vs)} if rc == 0 else None
             except (ValueError, AttributeError):
@@ -405,7 +412,7 @@ class Night:
             elif g not in known:
                 done[g] = "no: the store never had it"
             else:
-                rc, text = self.ops.store(f"publish {g} --no-relink --expect-generation {merged[g]}", PUBLISH_S)
+                rc, text = self.store(f"publish {g} --no-relink --expect-generation {merged[g]}", PUBLISH_S)
                 last = (text.strip().splitlines() or ["nothing said"])[-1][:100]
                 done[g] = "yes" if rc == 0 else f"no: exit {rc}: {last}"
                 if rc == 4:
@@ -415,7 +422,7 @@ class Night:
             self.save()
         new = sorted(g for g, v in done.items() if v == "yes")
         if new and "relink" not in self.doc:
-            rc, text = self.ops.store("relink-caches " + " ".join(new), RELINK_S)
+            rc, text = self.store("relink-caches " + " ".join(new), RELINK_S)
             self.doc["relink"] = rc
             self.save()
             if rc != 0:
@@ -464,7 +471,7 @@ class Night:
             self.doc["push"] = f"no: it was past {PUSH_TO}; the next night copies them"
             return
         self.log("copying the store to Bigfoot (Chopin does it)")
-        rc, text = self.ops.store("push", min(PUSH_S, self.at(PUSH_TO) - self.ops.now()))
+        rc, text = self.store("push", min(PUSH_S, self.at(PUSH_TO) - self.ops.now()))
         last = (text.strip().splitlines() or ["nothing said"])[-1][:120]
         self.doc["push"] = "yes" if rc == 0 else f"no: {'it took too long' if rc == 124 else f'exit {rc}: {last}'}"
         self.save()
@@ -648,9 +655,19 @@ def cmd_run(argv, ops=None):
         return Night(ops, date, date, limit).dry()
     lock = Lock(ops.root)
     try:
-        if not lock.take():
-            print("nightotter: a night is running already: nothing done")
-            return 0
+        while not lock.take():
+            # By hand, or this night itself: nothing to do.  A trial or a collect from before 22:00: wait for its end.
+            if hand or os.path.exists(os.path.join(ops.root, "nights", date, "night.json")) \
+                    or not clock(date, START) - 1800 <= ops.now() < clock(date, STARTS):
+                print("nightotter: a night is running already: nothing done")
+                return 0
+            if ops.now() >= clock(date, CLAIM_TIMES[-1]):
+                nt = Night(ops, date, date)
+                nt.doc["reason"] = "a run of NightOtter started by hand was still going at " + CLAIM_TIMES[-1]
+                nt.end("skipped")
+                return 0
+            ops.sleep(60)
+        now = ops.now()
         fetch = ops.git("fetch", "-q", "origin", "main")
         if hand:
             # (the re-exec keeps the night's name)

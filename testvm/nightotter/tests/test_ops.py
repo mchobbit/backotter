@@ -76,6 +76,23 @@ class Here(unittest.TestCase):
         self.assertEqual(self.ops.obstacles(), ["run t2h-20270101T2200-beef is unfinished"])
         self.assertEqual(self.ops.obstacles(["t2h-20270101T2200-beef"]), [])
 
+    def test_store(self):
+        sh = os.path.join(self.d, "ssh")
+        with open(sh, "w") as f:
+            f.write('#!/bin/sh\nfor a; do :; done\necho "$a"\ncase "$a" in *bad*) echo why >&2; exit 4;; esac\n')
+        os.chmod(sh, 0o755)
+        ticks = []
+        with mock.patch.dict(os.environ, {"T2_SSH": sh}):
+            rc, text = self.ops.store("push", 60, lambda: ticks.append(1))
+            self.assertEqual((rc, text.strip()), (0, "timeout -k 60 60 ~/backotter-work/testvm/vm-store push"))
+            rc, text = self.ops.store("publish bad", 60)
+            self.assertEqual((rc, text.splitlines()[-1]), (4, "why"))
+
+            def stop():
+                raise night.Stopped("x")
+            with self.assertRaises(night.Stopped):
+                self.ops.store("push", 60, stop)
+
     def test_no_message_from_a_test(self):
         self.assertEqual(self.ops.notify("x"), (False, "messages are turned off"))
 

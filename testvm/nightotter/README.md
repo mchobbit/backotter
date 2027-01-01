@@ -121,7 +121,7 @@ Do this once, on Bigfoot, as user `m`, when NightOtter is in `main`.
    git -C ~/git/backotter worktree add --detach ~/backotter-work/nightotter/wt origin/main
    ```
 
-3. Try one evening by hand, after 20:00:
+3. Try one evening by hand, between noon and 03:30:
 
    ```
    ~/backotter-work/nightotter/wt/testvm/nightotter/nightotter run --guests 4
@@ -136,6 +136,9 @@ Do this once, on Bigfoot, as user `m`, when NightOtter is in `main`.
    systemctl --user daemon-reload
    systemctl --user enable --now nightotter.timer
    ```
+
+A trial that still runs at 22:00 doesn't stop that night: the night waits for it
+until 01:00.
 
 User `m` must be allowed to run services without being logged in: `loginctl
 show-user m -p Linger` says `yes`.

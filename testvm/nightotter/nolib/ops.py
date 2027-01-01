@@ -11,6 +11,7 @@ from . import CHECKOUT, Refused, TEST2, data
 LABEL = "linux-og"
 PURPOSE = "NightOtter"
 CLAIM_HOURS = 3                      # a night that dies frees the farm this much later
+STORE_GRACE_S = 180                  # below the service's TimeoutStopSec
 STORE = "~/backotter-work/testvm/vm-store"
 
 
@@ -139,10 +140,34 @@ class Ops:
         return data.read_ledger()
 
     # -- the store, on Chopin
-    def store(self, args, timeout):
-        """(exit code, text) of `vm-store ARGS` on Chopin, ended there by timeout(1) after TIMEOUT s."""
-        rc, out, errs = data.ssh(data.MAIN_HOST, f"timeout -k 60 {int(timeout)} {STORE} {args}", timeout + 120)
-        return rc, out if rc == 0 else (out + "\n" + errs).strip()
+    def store(self, args, timeout, tick=lambda: None):
+        """(exit code, text) of `vm-store ARGS` on Chopin, ended there by timeout(1) after TIMEOUT s.  TICK()
+        is called meanwhile; what it raises waits up to STORE_GRACE_S for the command, then leaves it."""
+        import tempfile
+        from t2lib import hostrun
+        argv = hostrun.ssh_base() + [hostrun.dest(data.MAIN_HOST), f"timeout -k 60 {int(timeout)} {STORE} {args}"]
+        with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as errs:
+            p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=errs, text=True, start_new_session=True)
+            end = time.time() + timeout + 120
+            try:
+                while p.poll() is None and time.time() < end:
+                    tick()
+                    time.sleep(0.5)
+            except Exception:
+                try:
+                    p.wait(STORE_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                raise
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+                return 255, f"no answer in {timeout} s"
+            out.seek(0)
+            errs.seek(0)
+            text = out.read()
+            return p.returncode, text if p.returncode == 0 else (text + "\n" + errs.read()).strip()
 
     # -- read only, for the report
     def facts(self, hosts):

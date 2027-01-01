@@ -208,7 +208,10 @@ boot() {
     on root 'systemctl --failed --no-legend --plain' >"$W/$1-failed.txt" 2>&1 || true
     on root 'cat /usr/lib/os-release /proc/cmdline /etc/fstab /etc/crypttab /etc/kernel/cmdline /etc/kernel/entry-token; uname -r; efibootmgr -v;
              findmnt -R /; swapon --show; lsblk -o NAME,SIZE,FSTYPE,FSVER,LABEL,PARTTYPE,UUID; sfdisk -d '"$DISK"'; bootctl status --no-pager;
-             find /boot -type f ! -path "*/grub/*" | sort; dpkg-query -W "grub-*" shim-signed systemd-boot limine limine-soplos avahi-daemon' >"$f" 2>&1 || true
+             find /boot -type f ! -path "*/grub/*" | sort; dpkg-query -W "grub-*" shim-signed systemd-boot limine limine-soplos avahi-daemon;
+             for c in /etc/limine-soplos/install.conf $(find /boot -name "*.conf" -o -path "*/efi/*" -name grub.cfg); do echo "== $c"; cat "$c"; done;
+             echo "== images and boot sector"; find /boot \( -name "initrd*" -o -name "limine*" -o -iname "*.efi" \) -type f -exec sha256sum {} +;
+             df -h /boot /boot/*/; head -c 512 '"$DISK"' | od -A x -t x1z' >"$f" 2>&1 || true
     check "the boot finished: $(cat "$W/$1-state.txt")" grep -qxE 'running|degraded' "$W/$1-state.txt"
     # These two fail on every machine but VirtualBox's, by the image itself: it
     # has the Guest Additions 7.2.10 in /opt, in no package, with both units

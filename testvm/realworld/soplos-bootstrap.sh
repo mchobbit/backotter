@@ -1,7 +1,7 @@
 #!/bin/bash
 # REHEARSED in QEMU only (soplos-bootstrap-qemu.sh), on 2027-01-01, with
 # soplos-linux-tyron-2027.01.iso (sha256 653e55bd7186...), and only these:
-#   grub uefi PLAIN
+#   grub uefi PLAIN, grub uefi LUKS
 # Never run on a real machine.  Written from the source of Soplos Linux
 # Installer 3.0.1-6 (github.com/SoplosLinux/soplos-linux-installer, commit
 # 95c06396), which is the version in that image.

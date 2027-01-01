@@ -2396,30 +2396,35 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
-            forget_copy(sys, &p);
+            let _ = forget_mark(sys, &status::snapshots_failed_marker());
             // The snapshots known to be whole are, only while they are of the
             // backup that is copied now.
             let is_id = |x: &String| snapid::is_id(x.split(':').next().unwrap_or_default());
             if there != snap || !snap.as_ref().is_some_and(is_id) {
                 let _ = forget_mark(sys, &whole_snapshots());
             }
-            if let Err(e) = write_records(sys, &copy_marks(false, snap.as_deref())) {
-                if opts.json {
-                    log_line(&mut log, &format!("FAILED: {e}"));
-                    ev.fail(
-                        jsonout::failed_event(
-                            Some(s.name()),
-                            None,
-                            FailureCode::WriteFailed,
-                            None,
-                            &FailFacts::default(),
-                            &e,
-                            log_at,
-                        ),
-                        t0,
-                    );
-                    return fail_with(out, err, &format!("restore: {e}"));
-                }
+            // As for the unfinished marks below, in text mode too.  Written
+            // over an earlier copy's, so where they can't be, one that
+            // stopped still reads as stopped.
+            let marks = copy_marks(false, snap.as_deref());
+            if let Err(e) = mark_anew(sys, status::COPIED, &marks, &p) {
+                let text = format!(
+                    "{e}; without this mark a stopped copy could pass for a finished one, so restore wasn't started"
+                );
+                log_line(&mut log, &format!("FAILED: {text}"));
+                ev.fail(
+                    jsonout::failed_event(
+                        Some(s.name()),
+                        None,
+                        FailureCode::WriteFailed,
+                        None,
+                        &FailFacts::default(),
+                        &text,
+                        log_at,
+                    ),
+                    t0,
+                );
+                return fail_with(out, err, &format!("restore: {text}"));
             }
         }
         // A partition, assemble or format stage under way isn't done until
@@ -3273,6 +3278,10 @@ fn run_core(
                     );
                     return fail_with(out, err, &format!("restore: {e}"));
                 }
+                // The row reads partly, so the worst is a copy run again.
+                let note = format!("the copy is complete, but status shows it as not finished: {e}");
+                log_line(&mut log, &format!("note: {note}"));
+                err += &format!("bko-holt load: restore: {note}\n");
             }
         }
         if before.is_some() && s != Stage::Assemble {
@@ -4262,7 +4271,18 @@ fn names_a_path(at: &str, sys: &Sys) -> Vec<String> {
 /// The marks `anew::LEFT` of P's targets are MARKS now, and none stays under
 /// another name the disk had.
 fn mark_left(sys: &Sys, marks: &[(String, String)], p: &plan::Planned) -> Result<(), String> {
-    let had = status::disk_marked(anew::LEFT, &p.mapping, &p.system, sys);
+    mark_anew(sys, anew::LEFT, marks, p)
+}
+
+/// The same of the marks WHAT.  The old ones go only once the new ones are
+/// written.
+fn mark_anew(
+    sys: &Sys,
+    what: &str,
+    marks: &[(String, String)],
+    p: &plan::Planned,
+) -> Result<(), String> {
+    let had = status::disk_marked(what, &p.mapping, &p.system, sys);
     write_records(sys, marks)?;
     let mut old = had.iter().filter(|f| marks.iter().all(|(m, _)| m != *f));
     old.try_for_each(|f| forget_mark(sys, f))
@@ -12370,6 +12390,103 @@ mod tests {
             assert!(t.p(&status::restore_started_marker()).exists());
             assert!(t.p(&format).exists());
             assert!(records.iter().all(|(f, _)| t.p(f).exists()));
+        }
+    }
+
+    /// A restore stage whose start marks can't be written (a directory or a
+    /// file in their place) doesn't begin, in text mode either: stopped, its
+    /// copy could pass for a finished one.
+    #[test]
+    fn a_restore_without_its_start_marks_does_not_begin() {
+        for disks_own in [false, true] {
+            for json in [false, true] {
+                let name = format!("{disks_own}-{json}");
+                let (t, s, a, _) = two_restores(&format!("load-exec-no-start-{name}"));
+                let mark = if disks_own {
+                    let dir = format!("{RUN_DIR}/{}", status::COPIED);
+                    t.file(&dir, "");
+                    dir
+                } else {
+                    let mark = status::restore_started_marker();
+                    std::fs::create_dir_all(t.p(&mark).join("x")).unwrap();
+                    mark
+                };
+                let mut args = vec![
+                    "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only",
+                    "restore", "--commit",
+                ];
+                if json {
+                    args.push("--json");
+                }
+                let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                    panic!("{name}: it ran {}", c.shell())
+                };
+                let (code, out, err) = run_with(&a, &opts_of(&args), &s, &[Stage::Restore], &step);
+                assert_eq!(code, EXIT_FAILED, "{name}: {out}{err}");
+                assert!(
+                    err.starts_with("bko-holt load: restore: ")
+                        && err.contains(&mark)
+                        && err.contains("restore wasn't started"),
+                    "{name}: {err}"
+                );
+                let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+                assert!(
+                    log.lines().any(|l| l.contains("FAILED: ") && l.contains(&mark)),
+                    "{name}: {log}"
+                );
+            }
+        }
+    }
+
+    /// Such a refused restore stage leaves an earlier copy that stopped as
+    /// stopped: the disk's own mark of it stays.
+    #[test]
+    fn a_refused_restore_stage_leaves_a_stopped_copy_stopped() {
+        let (t, s, a, _) = two_restores("load-exec-no-start-half");
+        let stop = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+            if c.archiver {
+                Err("stopped".to_string())
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let (code, out, err) = stage_with(&s, &a, Stage::Restore, &stop);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        let o = opts_of(&["--map", "vda=vdb"]);
+        let restore = || state_of(&a, &o, &s, Stage::Restore).0;
+        assert_eq!(restore(), State::Partly);
+        let mark = t.p(&status::restore_started_marker());
+        std::fs::remove_file(&mark).unwrap();
+        std::fs::create_dir_all(mark.join("x")).unwrap();
+        assert_eq!(restore(), State::Partly);
+
+        let (code, out, err) = stage_with(&s, &a, Stage::Restore, &stop);
+        assert_eq!(code, EXIT_FAILED, "{out}{err}");
+        assert!(err.contains("restore wasn't started"), "{err}");
+        assert_eq!(restore(), State::Partly);
+    }
+
+    /// Text mode goes on without the copy's complete mark, and says so: the
+    /// restore stage reads as partly done.
+    #[test]
+    fn text_mode_says_that_the_complete_mark_is_not_written() {
+        let (t, s, a, _) = two_restores("load-exec-no-done");
+        let mark = status::restore_done_marker();
+        std::fs::create_dir_all(t.p(&mark).join("x")).unwrap();
+        let o = opts_of(&[
+            "--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--commit",
+        ]);
+        let fine = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Ok(Vec::new());
+        let (code, out, err) = run_with(&a, &o, &s, &[Stage::Restore, Stage::Boot], &fine);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(t.p(&status::boot_marker()).exists(), "{out}{err}");
+        assert_eq!(state_of(&a, &o, &s, Stage::Restore).0, State::Partly);
+        let log = s.read(&format!("{RUN_DIR}/log/load.log")).unwrap();
+        for said in [&log, &err] {
+            assert!(
+                said.lines().any(|l| l.contains(&mark) && l.contains("as not finished")),
+                "{said}"
+            );
         }
     }
 

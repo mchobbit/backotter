@@ -53,7 +53,9 @@ pub fn keys_done_here(layout: &Layout, mapping: &target::Mapping, sys: &Sys) -> 
 /// restore.done, so a stopped or failed copy always runs again.  In text
 /// mode it's not done while restore.started is this layout's on these
 /// targets and restore.done isn't (audit meta-3); without restore.started
-/// the tree decides, as before.
+/// the tree decides, as before, so in both modes a copy whose start marks
+/// can't be written doesn't begin.  A complete mark that can't be written
+/// fails a --json run; text mode says so and goes on, the row partly.
 pub fn restore_started_marker() -> String {
     format!("{RUN_DIR}/restore.started")
 }

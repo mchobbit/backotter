@@ -425,10 +425,11 @@ keeps today's behaviour.
    status's row and in `--through`'s skip (J10).  The copy marks are
    written in text mode too, where the row reads them only to see a copy
    that began and didn't end (audit meta-3) or is another snapshot's
-   (J10); under `--json` a
-   copy mark that can't be written fails the run (exit 1), where text mode
-   goes on without it (not without a `STAGE.unfinished` mark: that fails
-   the run in both).  A partition stage that runs removes both marks in
+   (J10).  Where the mark that the copy begins can't be written, the run
+   fails in both modes (exit 1, nothing copied), as without a
+   `STAGE.unfinished` mark; where the one that it is complete can't, it
+   fails under `--json`, and text mode says so and goes on (the row reads
+   partly).  A partition stage that runs removes both marks in
    either mode, and under `--json` `boot.done` as well (J10).
 6. **A dry run's `boot` and `close`** print their commands instead of
    refusing `boot` for want of a restored tree (J11).
@@ -2874,7 +2875,10 @@ pid N") before anything is written.
   `restore.started` is the session's only one, and a run onto another disk
   removes or replaces it (QA 3).
   The marks are written in text mode as well
-  (in RAM), so a JSON run after a text run sees the truth.
+  (in RAM), so a JSON run after a text run sees the truth.  In both modes
+  the copy doesn't begin where they can't be written (exit 1), and an
+  earlier copy's go only once the new ones are there, so one that stopped
+  still reads as stopped.
 - `restore.done`, with the same text, is written where `boot.done` is:
   after the stage's last command (the shared snapshots' read-only flags,
   `thin_restore`'s raw volumes and LV snapshots, the atimes' capture all

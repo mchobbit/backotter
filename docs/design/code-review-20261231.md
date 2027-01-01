@@ -19,7 +19,7 @@ The user's order (2026-12-31): 11 issues at a time, the most serious first, on t
 | Batch | Issues | Severity | State |
 |---|---|---|---|
 | 1 | 1-11 | high | done 2026-12-31 |
-| 2 | 12-22 | medium | waiting |
+| 2 | 12-22 | medium | done 2027-01-01 |
 | 3 | 23-33 | medium | waiting |
 | 4 | 34-44 | medium | waiting |
 | 5 | 45-55 | medium and low | waiting |
@@ -436,6 +436,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/boot.rs:1617` · correctness · older than the rewrite · review id 06-1
 
+**State:** fixed in batch 2, commit 5809ee415.
+
 **Problem:** detect_loader_on takes any boot file whose path has SHIM for GRUB, unless it is in \REFIND\ or \LIMINE\. openSUSE's sdbootutil puts shim at \EFI\systemd\shim.efi, and that shim loads systemd-boot. The test for \EFI\SYSTEMD\ stands after the SHIM branch, so it is never reached. On the running system LoaderInfo corrects the name. In a source that the rescue stick opened (offline), loader_info is dropped on purpose and nothing corrects it.
 
 **Why it matters:** Input: Tumbleweed installed with systemd-boot (NVRAM entry \EFI\systemd\shim.efi), backed up from the stick (`source open`, then dump). offline_boot_file returns that path, and loader.name becomes "grub" with via_shim true. On load, loader_steps takes ("grub", true) and uefi_grub plans grub-install or grub-mkconfig in a system that boots with systemd-boot. Where GRUB isn't installed, the boot stage fails after the whole restore and the boot entries after it aren't made. The right arm, systemd_boot with via_shim, would only keep the restored ESP's files. MicroOS and Aeon have their own boot stage and aren't hit by the wrong arm, but their dump names the wrong loader too.
@@ -450,6 +452,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 13. systemd-boot entries on an XBOOTLDR /boot are never read when the ESP has a loader.conf
 
 `holt/src/boot.rs:2078` · edge-case · older than the rewrite · review id 06-3
+
+**State:** fixed in batch 2, commit 5809ee415.
 
 **Problem:** The entries in /boot/loader/entries are read only if sd_boot is None. systemd_boot_json returns Some as soon as the ESP has loader/loader.conf, even with no entry. `bootctl install` writes that file on the ESP, so in the usual XBOOTLDR layout (ESP at /efi, XBOOTLDR at /boot) the fallback made for that layout isn't used.
 
@@ -466,6 +470,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/easyos.rs:755` · edge-case · older than the rewrite · review id 07-2
 
+**State:** fixed in batch 2, commit ef009b9ae.
+
 **Problem:** subdirs turns each directory name into text with to_string_lossy, and fscrypt_dirs builds the next path from that text. For a name with bytes that aren't UTF-8 the path has U+FFFD in it and names nothing. dir_flags then answers Ok(None) (NotFound), read_dir fails with NotFound, and the directory is reported as unread, which refuses the dump.
 
 **Why it matters:** State: a folder such as `caf\xe9` (Latin-1, from an old archive or a USB stick) anywhere on the working partition, for example under easyos/files. Every dump, live and offline, is refused with "has an fscrypt policy couldn't be read (... No such file or directory)". The message shows a replacement character and doesn't say that the name is the cause, so the user can't tell what to do. The archiver itself would keep such names.
@@ -480,6 +486,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 15. A GRUB_CMDLINE_LINUX line that extends itself hides cryptdevice= or rd.luks.uuid= from the dump
 
 `holt/src/keyboard.rs:210` · edge-case · older than the rewrite · review id 08-1
+
+**State:** fixed in batch 2, commit a3865c87d.
 
 **Problem:** boot_cmdlines takes the last assignment of GRUB_CMDLINE_LINUX and of GRUB_CMDLINE_LINUX_DEFAULT as literal text (last_assign, which uses boot::parse_shell_assignments). /etc/default/grub and its drop-ins are shell files, and a common way to add a word is GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT word". The parser drops the earlier assignment and keeps the unexpanded text "$GRUB_CMDLINE_LINUX_DEFAULT word". A `+=` line is skipped too, so what it adds is lost.
 
@@ -496,6 +504,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/commands/btrfs.rs:545` · edge-case · older than the rewrite · review id 10-1
 
+**State:** fixed in batch 2, commit f4be5c365.
+
 **Problem:** For a btrfs with no shared snapshots (or with --btrfs-snapshots copy, or with simple quotas), btrfs_inside calls btrfs_quota in the format stage. That turns quotas on and also runs `btrfs qgroup limit N 0/ID` (qgroup_steps) while the subvolumes are still empty. The archiver then writes all files under the source's limits. For ZFS the same case is handled on purpose: datasets.rs `set_later` puts off quota and refquota to the end of the boot stage, because 'what it counts can be more here than on the source ... and the restore would stop at it'. btrfs has no such step.
 
 **Why it matters:** Example: @home has `btrfs qgroup limit 50G`, and its files refer to 45G because some are reflinked (`cp` does that by default on btrfs) or deduplicated. docs/design/backup-all-snapshots.md says the archiver writes every such file out in full. The restored @home then needs more than 50G, writes fail with EDQUOT, and the restore stage fails after the disk was wiped. With --btrfs-snapshots copy, every snapshot is written in full, so a limit on a parent group such as 1/0 is reached even sooner. Full qgroups that are on during the restore also slow it down, which is the reason the code itself gives for putting them off when there are shared snapshots.
@@ -510,6 +520,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 17. Two ZFS encryption roots whose names differ only in / and _ share one temporary key file, and one is left locked
 
 `holt/src/load/commands/datasets.rs:127` · edge-case · older than the rewrite · review id flow-holt-3
+
+**State:** fixed in batch 2, commit 51bd83a01.
 
 **Problem:** The file of a new random key is the dataset's name with each / made _ (temp_key_name; the same text is built again in encryption_props, pool_keys and status.rs temporary_key). Nothing checks that two encryption roots get different files. new_key() overwrites the file without looking.
 
@@ -526,6 +538,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/commands/keyslots.rs:712` · edge-case · older than the rewrite · review id 11-4
 
+**State:** fixed in batch 2, commit a3865c87d.
+
 **Problem:** `cryptodisk_boot_device` accepts only the exact value `y`. grub-install looks only at the first letter of the value, so `yes` turns the feature on as well. The dump's own code disagrees with this function too: keyboard.rs `linux_prompts` takes `y` or `true`.
 
 **Why it matters:** A source with `GRUB_ENABLE_CRYPTODISK=yes`, /boot inside LUKS, and crypttab naming a key file inside it. `ct.grub` is false, so `keys.cryptodisk` is false and no new passphrase is asked for. The boot stage then removes the temporary key and leaves the key file's keyslot as the only one. GRUB asks for a passphrase that no keyslot takes, and the machine doesn't boot. The plan has only the general note that other ways in don't come back. Without a key file, a benchmarked or argon2id keyslot could also be made where GRUB needs PBKDF2.
@@ -540,6 +554,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 19. An fstab line with ro,norecovery (XFS) or ro,rescue=... (btrfs) loses only the ro, so its mount fails
 
 `holt/src/load/commands/mount.rs:26` · edge-case · older than the rewrite · review id 11-3
+
+**State:** fixed in batch 2, commit cb50ee2f5.
 
 **Problem:** `mount_options` removes `ro`, since the restore writes into every mount, but keeps the options the kernel accepts only together with `ro`: XFS `norecovery`, btrfs `nologreplay` and `rescue=...`.
 
@@ -556,6 +572,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/commands/restore.rs:406` · edge-case · older than the rewrite · review id 12-2
 
+**State:** fixed in batch 2, commit 66a4d0a6d.
+
 **Problem:** Without --repo, by_hand_notes lists what the user must leave out of a restore by hand: /.bko-holt, boot environments, raw images, the Puppy, ZimaOS and EasyOS scratch directories, doubly mounted and moved places. It omits other things that main_restore always leaves out: FreeBSD's .sujournal files (Globs::journals) and the .zfs of datasets with snapdir=visible (Globs::snapdirs). Only holt/README.md mentions .sujournal.
 
 **Why it matters:** State: a FreeBSD source on UFS with soft-updates journaling (the installer's default), load run without --repo, and the user restores with the exclusions the plan names. The backup's /.sujournal is written over the new file system's live journal. The comment on journal_paths (other/freebsd.rs) records the measured result where the backup's copy is smaller: 343 of 120,000 files had wrong contents, the restore ended well and fsck found nothing. With snapdir=visible, the restore by hand tries to write into .zfs, where nothing can be written.
@@ -571,6 +589,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 
 `holt/src/load/commands/xfs.rs:33` · edge-case · older than the rewrite · review id 12-3
 
+**State:** fixed in batch 2, commit cb50ee2f5.
+
 **Problem:** xfs_test_env sets fstests' variables for a small log only when the log is internal (`logdev.is_none() && ...`). The upstream change that added the refusal tests `sb_logblocks < XFS_MIN_REALISTIC_LOG_BLOCKS` with no test for an internal log, so a small external log is refused too. No code refuses or warns of such an XFS before the wipe.
 
 **Why it matters:** Input: an XFS of 20 GiB in four groups with its log on a 32 MiB partition, made by an xfsprogs older than 5.19. mkfs_xfs gives `mkfs.xfs ... -l lazy-count=1,logdev=/dev/sdb1` with no variables. mkfs.xfs takes the log's size from the device, prints "Log size must be at least 64MB." and exits. The format stage fails with the target already partitioned and wiped, and no option gets past it.
@@ -585,6 +605,8 @@ Not tested: the failed mount at the restored system's start, which needs a guest
 #### 22. In text mode a restore whose start mark can't be written goes on silently, and a later --through takes a stopped copy as done
 
 `holt/src/load/exec.rs:2388` · correctness · older than the rewrite · review id flow-holt-2
+
+**State:** fixed in batch 2, commit 184f38ef5.
 
 **Problem:** As the restore stage begins, write_records() writes restore.started and each disk's `copied` mark. If that fails, only a --json run logs it and stops; in text mode the error is dropped with no log line and no message. The old marks were removed a few lines above (forget_copy). In text mode those marks are the only thing that tells a stopped copy from a finished one: status.rs falls back to 'the tree has etc/fstab and etc/os-release' without them.
 

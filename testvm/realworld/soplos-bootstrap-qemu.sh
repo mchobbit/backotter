@@ -160,7 +160,7 @@ bootstrap() {
 refused() {
     local rc=0
     bootstrap "$W/refused.log" "$3" "${4:-}" || rc=$?
-    check "refused: $1" sh -c "test $rc = 1 && grep -qF '$2' '$W/refused.log'"
+    check "refused: $1" sh -c 'test "$1" = 1 && grep -qF -- "$2" "$3"' _ "$rc" "$2" "$W/refused.log"
 }
 # The disk's first MiB and its size, as one sum.
 SUM="sudo -n sh -c 'blockdev --getsize64 $DISK; head -c 1048576 $DISK | sha256sum'"

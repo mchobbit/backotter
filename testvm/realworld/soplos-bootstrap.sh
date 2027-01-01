@@ -477,7 +477,8 @@ for f in etc/os-release etc/fstab etc/crypttab etc/kernel/cmdline etc/kernel/ent
 done
 ls "$T/lib/modules" | sed 's/^/  kernel: /'
 find "$T/boot" -type f ! -path '*/boot/grub/*' -printf '  boot: /boot/%P %s\n' | sort
-while read -r f; do grep -E 'root=UUID=|initrd|module_path|linux' "$f" | sed "s|^[[:space:]]*|  ${f##*/}: |" | head -n 20; done <<<"$menus"
+# Not head: it can leave before a long menu's end, and pipefail would then stop the script.
+while read -r f; do grep -E 'root=UUID=|initrd|module_path|linux' "$f" | sed "s|^[[:space:]]*|  ${f##*/}: |" | sed -n 1,20p; done <<<"$menus"
 in_target dpkg-query -W -f '  ${db:Status-Abbrev}${Package} ${Version}\n' 'grub-*' shim-signed systemd-boot limine limine-soplos dracut openssh-server 2>/dev/null || true
 if [[ $FIRMWARE == uefi ]]; then in_target efibootmgr 2>&1 | sed 's/^/  firmware: /' || true; fi
 df -h "$T" "$T/boot" "$T$fat"

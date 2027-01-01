@@ -446,6 +446,18 @@ class Rehearsal(unittest.TestCase):
             self.assertIn(w, CODE)
         self.assertLess(QTEXT.index("none of them changed the disk"), QTEXT.index('bootstrap "$W/bootstrap.log"'))
 
+    def test_refused_wants_exit_1_and_the_words(self):
+        # With each refusal's own words: "isn't" once broke the quoting.
+        for w in re.findall(r'^refused "[^"]*" "([^"]+)"', QTEXT, re.M):
+            for rc, said, want in ((1, w, "ok"), (0, w, "FAIL"), (255, w, "FAIL"), (1, "other words", "FAIL")):
+                with tempfile.TemporaryDirectory(prefix="a b") as t:
+                    script = ('set -euo pipefail\nfails=()\n' + re.search(r"^check\(\) .*\n", QTEXT, re.M).group(0)
+                              + 'bootstrap() { echo "soplos-bootstrap: $SAID" >"$1"; return "$RC"; }\n'
+                              + vit.function("refused", QTEXT) + 'refused "a case" "$WORDS" SERIAL\n')
+                    r = subprocess.run([BASH, "-c", script], capture_output=True, text=True,
+                                       env=dict(os.environ, W=t, SAID=said, RC=str(rc), WORDS=w))
+                self.assertEqual((r.returncode, r.stdout.split(), r.stderr), (0, [want, "refused:", "a", "case"], ""), (w, rc, said))
+
     def test_serial_console_words(self):
         # GRUB's own default words come after them; the other loaders end with them.
         pattern = re.search(r"grep -qE \"(console=tty0 [^\"]*)\" /proc/cmdline", QTEXT).group(1)

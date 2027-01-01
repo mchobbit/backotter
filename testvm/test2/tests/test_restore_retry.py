@@ -364,8 +364,8 @@ trap finish EXIT
         r, load = self.go(given=given)
         self.assertEqual((r.returncode, load), (0, [PLAN, PART, JSON] + self.AGAIN[2:]), r.stdout + r.stderr)
         screen, end = r.stdout.split("Everything on the disks above will be erased")[0], r.stdout.split("RESULT: PASS")[1]
-        self.assertIn("Left out (--leave-out-vg), so missing from the restored system:\n" + "".join(f"  - {x}\n" for x in gone), screen)
-        self.assertIn("You left this out (--leave-out-vg), so it isn't there:", end)
+        self.assertIn("Left out (--leave-out-vg), a volume group that LVM can't make again.  Without it:\n" + "".join(f"  - {x}\n" for x in gone), screen)
+        self.assertIn("You left out a volume group (--leave-out-vg).  Without it:", end)
         result = (self.t / "work" / "RESULT").read_text()
         for x in gone:
             self.assertIn("  - " + x, end)

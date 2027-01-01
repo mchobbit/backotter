@@ -1675,7 +1675,7 @@ for x in ${{VG_WORDS[@]+"${{VG_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         lay = f"{self.t}/layout.json"
         self.assertIn(f"LEFT=arch LOAD={lay} --leave-out-vg arch ACCEPT= LUKSDEF=\n", r.stdout, r.stdout + r.stderr)
         self.assertIn(f"The restore can't go on with one of the backup's volume groups: {self.SAYS}.\n", r.stdout)
-        self.assertIn("Left out, all of it is missing from the restored system:\n" + "".join(f"  - {x}\n" for x in self.GONE), r.stdout)
+        self.assertIn("Everything else can be restored.  Without that group:\n" + "".join(f"  - {x}\n" for x in self.GONE), r.stdout)
         self.assertIn("put the group right there, and back up again", r.stdout)
         # What the confirm screen and the end say, from the plan with it.
         self.assertEqual([l for l in r.stdout.splitlines() if l.startswith("WORDS=")], ["WORDS=" + x for x in self.GONE])
@@ -1705,6 +1705,13 @@ for x in ${{VG_WORDS[@]+"${{VG_WORDS[@]}}"}}; do echo "WORDS=$x"; done
             r = self.run_bash(stdin)
             self.assertEqual(r.returncode, 1, stdin)
             self.assertIn("DIED: bko-holt load's plan refuses: ", r.stdout, stdin)
+
+    def test_two_that_go_together_are_one_way(self):
+        both = dict(self.WAY, vgs=["UUID-A", "UUID-B"], groups=self.WAY["groups"] + self.TWIN["groups"])
+        self.plans([dict(self.TWINS, leave_out_vg=[both])], "--leave-out-vg UUID-A --leave-out-vg UUID-B")
+        r = self.run_bash("y\n")
+        self.assertIn(f"LEFT=UUID-A UUID-B LOAD={self.t}/layout.json --leave-out-vg UUID-A --leave-out-vg UUID-B ", r.stdout, r.stdout + r.stderr)
+        self.assertIn("Everything else can be restored.  Without those groups:\n", r.stdout)
 
     def test_one_that_the_system_needs_is_said_and_not_offered(self):
         needed = {"name": "arch", "uuid": "UUID-A", "on": ["sdb1"], "why": "the system's /usr is on it"}
@@ -1740,7 +1747,7 @@ for x in ${{VG_WORDS[@]+"${{VG_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         r = self.run_bash("y\n\n")
         self.assertEqual(r.returncode, 1)
         self.assertIn("volume group two was exported", r.stdout)
-        self.assertEqual(r.stdout.count("Left out, all of it is missing"), 2, r.stdout)
+        self.assertEqual(r.stdout.count("Without that group:"), 2, r.stdout)
 
     def test_what_was_accepted_in_the_group_goes(self):
         """load refuses an --accept-empty that names nothing it restores.  The

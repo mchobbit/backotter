@@ -10,7 +10,7 @@
   │                                                                          │  
   │ At the next start, type the passphrase you chose for the disks.          │  
   │                                                                          │  
-  │ You left this out, so it isn't there:                                    │  
+  │ You left out a volume group:                                             │  
   │ Volume group archive isn't made, so these are missing: its volume        │  
   │ archive/media.                                                           │  
   │                                                                          │  
@@ -64,7 +64,7 @@ s 0;40
   |                                                                          |  
   | At the next start, type the passphrase you chose for the disks.          |  
   |                                                                          |  
-  | You left this out, so it isn't there:                                    |  
+  | You left out a volume group:                                             |  
   | Volume group archive isn't made, so these are missing: its volume        |  
   | archive/media.                                                           |  
   |                                                                          |  

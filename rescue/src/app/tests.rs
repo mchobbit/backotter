@@ -6056,8 +6056,8 @@ fn done_says_what_is_missing_with_a_volume_group_left_out() {
         ui.done();
         let flat = ui.flat(title, 0);
         assert!(flat.contains("Remove the stick, then press Enter to restart into lovelace. < Restart >"), "{flat}");
-        assert_eq!(flat.contains("You left this out, so it isn't there: Volume group archive isn't made"), !long, "{flat}");
-        assert_eq!(flat.contains("You left volume group archive out, so what was on it isn't there (see < Missing >)."), long, "{flat}");
+        assert_eq!(flat.contains("You left out a volume group: Volume group archive isn't made"), !long, "{flat}");
+        assert_eq!(flat.contains("You left volume group archive out, so its volumes aren't there (see < Missing >)."), long, "{flat}");
         assert!(!flat.contains("< To do >"), "{flat}");
         if long {
             let all = ui.flat(s::MISSING_TITLE, 0);

@@ -102,7 +102,9 @@
 #                         of two with the same name, one with a physical
 #                         volume bigger than its device) isn't made, instead of
 #                         the plan refusing it: its volumes, what was mounted
-#                         on them and their content are missing.  Everything
+#                         on them and their content are missing (files that
+#                         the backup has of them go into the filesystem
+#                         above).  Everything
 #                         else is restored, and what the group was on is made
 #                         and left blank.  Of two with the same name, the
 #                         UUID.  Without it you are asked (below), and with no
@@ -899,10 +901,11 @@ for p in l(json.load(open(sys.argv[1])).get("problems")):
             [[ $a =~ ^[1-9][0-9]?$ && $a -le ${#ways[@]} ]] || die "$refusal"
             pick=$((a - 1))
         fi
-        a=${ways[pick]#*$'\t'}
+        a=${ways[pick]#*$'\t'} b="that group"
+        [[ ${ways[pick]%%$'\t'*} != *" "* ]] || b="those groups"
         {
             [[ ${#ways[@]} -eq 1 ]] || echo "You chose ${a//$'\t'/; }."
-            echo "Everything else can be restored.  Left out, all of it is missing from the restored system:"
+            echo "Everything else can be restored.  Without $b:"
             printf '%s' "${missing[pick]}"
         } | tee -p -a "$LOG"
         read -r -p "Leave it out of the restore?  y: leave it out   Enter: no " a || { say "no answer"; die "$refusal"; }
@@ -2052,7 +2055,7 @@ finish() {
             [[ $HEALED == no ]] || say "The array(s) or pool(s) degraded when the backup was made came back whole: each missing member has a disk of its own again."
             [[ $BUILT_DEGRADED == no ]] || say "Built DEGRADED, as the backup's source was: add a disk for each missing member (mdadm --add, zpool attach) to make it whole."
             [[ $BUILT_DEGRADED == no ]] || while IFS= read -r x; do say "$x"; done < <(esp_words)
-            [[ ${#VG_WORDS[@]} -eq 0 ]] || say "You left this out (--leave-out-vg), so it isn't there:"
+            [[ ${#VG_WORDS[@]} -eq 0 ]] || say "You left out a volume group (--leave-out-vg).  Without it:"
             for x in ${VG_WORDS[@]+"${VG_WORDS[@]}"}; do say "  - $x"; done
             # What load had to say about Alpine's initramfs (load/mkinitfs.rs).
             while IFS= read -r x; do say "$x"; done < <(mkinitfs_words)
@@ -2831,7 +2834,7 @@ STEP="waiting for confirmation"
     done
     if [[ ${#VG_WORDS[@]} -gt 0 ]]; then
         echo
-        echo "Left out (--leave-out-vg), so missing from the restored system:"
+        echo "Left out (--leave-out-vg), a volume group that LVM can't make again.  Without it:"
         for x in "${VG_WORDS[@]}"; do echo "  - $x"; done
     fi
     accept_empty_screen

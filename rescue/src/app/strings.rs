@@ -2043,11 +2043,11 @@ pub fn vg_only_copy(dev: &str, vg: &str, volumes: &str, disk: Option<&str>, why:
     )
 }
 /// Done's words before what is missing with a volume group left out.
-pub const VGS_MISSING: &str = "You left this out, so it isn't there:";
+pub const VGS_MISSING: &str = "You left out a volume group:";
 /// The same where it is too long for the screen.
 pub fn vgs_missing_short(name: &str, more: usize) -> String {
     let and = if more > 0 { format!(" and {more} more") } else { String::new() };
-    format!("You left volume group {name}{and} out, so what was on it isn't there (see < {BTN_MISSING} >).")
+    format!("You left volume group {name}{and} out, so its volumes aren't there (see < {BTN_MISSING} >).")
 }
 pub const BTN_MISSING: &str = "Missing";
 pub const MISSING_TITLE: &str = "What is missing";

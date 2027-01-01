@@ -12,7 +12,7 @@
   │                                                                          │  
   │ At the next start, type the passphrase you chose for the disks.          │  
   │                                                                          │  
-  │ You left volume group archive out, so what was on it isn't there (see <  │  
+  │ You left volume group archive out, so its volumes aren't there (see <    │  
   │ Missing >).                                                              │  
   │                                                                          │  
   │ The log is on the stick, in lovelace's folder.                           │  
@@ -66,7 +66,7 @@ s 0;40
   |                                                                          |  
   | At the next start, type the passphrase you chose for the disks.          |  
   |                                                                          |  
-  | You left volume group archive out, so what was on it isn't there (see <  |  
+  | You left volume group archive out, so its volumes aren't there (see <    |  
   | Missing >).                                                              |  
   |                                                                          |  
   | The log is on the stick, in lovelace's folder.                           |  

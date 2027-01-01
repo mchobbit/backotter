@@ -641,6 +641,90 @@ def exe(path, text):
     os.chmod(path, 0o755)
 
 
+class Unmounting(unittest.TestCase):
+    """The end: a mount that another mount namespace copied, and a LUKS
+    mapping that is busy for a while (the A100, 2027-01-01: "Device or
+    resource busy" for cryptsetup's 5 s, free less than a minute later)."""
+
+    NAMES = ("copied_mounts", "unmount_elsewhere", "map_users", "close_map")
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.t = Path(os.path.realpath(t.name))
+        (self.t / "bin").mkdir()
+        (self.t / "w").mkdir()
+
+    def script(self, body, proc="/proc", limit=120):
+        return ("set -euo pipefail\n" + f"W={self.t}/w MAP=luks-bko-test PROC={proc} SYS_BLOCK={self.t}/sys "
+                f"CLOSE_LIMIT={limit} CLOSE_PAUSE=0\n" + "".join(function(f) for f in self.NAMES) + body)
+
+    def closing(self, fails, limit=120):
+        """close_map with a cryptsetup that is busy FAILS times."""
+        (self.t / "proc" / "self").mkdir(parents=True)
+        b = self.t / "bin"
+        exe(b / "udevadm", "#!/bin/sh\nexit 0\n")
+        exe(b / "cryptsetup", f"#!/bin/sh\necho \"$*\" >>{self.t}/calls\n"
+            f"[ $(wc -l <{self.t}/calls) -gt {fails} ] || {{ echo 'Device x is still in use.' >&2; exit 5; }}\n")
+        r = subprocess.run([BASH, "-c", self.script("close_map || { echo FAILED; exit 0; }\necho CLOSED\n", self.t / "proc", limit)],
+                           capture_output=True, text=True, timeout=60, env={"PATH": f"{b}:/usr/bin:/bin", "LC_ALL": "C"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout, (self.t / "calls").read_text().splitlines()
+
+    def test_close_at_once(self):
+        out, calls = self.closing(0)
+        self.assertEqual(out, "CLOSED\n")
+        self.assertEqual(calls, ["close luks-bko-test"])
+
+    def test_close_when_it_is_free_again(self):
+        out, calls = self.closing(3)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(out.count("can't be closed yet: Device x is still in use."), 1)
+        self.assertEqual(out.count("no mount, swap, device or process is seen to use it"), 1)
+        self.assertTrue(out.endswith("LUKS luks-bko-test closed\nCLOSED\n"), out)
+
+    def test_close_gives_up_and_says_so(self):
+        out, calls = self.closing(10 ** 6, limit=0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("is left open after 0 s: Device x is still in use.", out)
+        self.assertTrue(out.endswith("FAILED\n"), out)
+
+    def test_a_copy_in_another_namespace_goes(self):
+        """Real namespaces, in a user namespace: umount -R here leaves the
+        copy of a process that has its own; unmount_elsewhere takes it."""
+        if not all(map(shutil.which, ("unshare", "nsenter"))) or subprocess.run(
+                ["unshare", "-Urm", "true"], capture_output=True, timeout=30).returncode:
+            self.skipTest("no unprivileged user namespaces here")
+        body = """
+mount -t tmpfs bko-test "$W"; mount --make-private "$W"
+mkdir "$W/in"; mount -t tmpfs bko-in "$W/in"
+unshare -m --propagation private sleep 60 & pid=$!
+trap 'kill $pid' EXIT
+for _ in $(seq 100); do [[ $(readlink /proc/$pid/ns/mnt) == "$(readlink /proc/self/ns/mnt)" || $(cat /proc/$pid/comm) != sleep ]] || break; sleep 0.1; done
+umount -R "$W"
+copies() { grep -c " $W[ /]" /proc/$1/mountinfo || true; }
+echo "here $(copies self), there $(copies $pid), found $(copied_mounts | wc -l)"
+unmount_elsewhere
+echo "there $(copies $pid), found $(copied_mounts | wc -l)"
+kill -0 $pid && echo "the process lives"
+"""
+        r = subprocess.run(["unshare", "-Urm", "--propagation", "private", BASH, "-c", self.script(body)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "here 0, there 2, found 1")
+        self.assertRegex(lines[1], r"^unmounting \S+/w in mnt:\[\d+\] too \(process \d+, sleep\)$")
+        self.assertEqual(lines[2:], ["there 0, found 0", "the process lives"])
+
+    def test_every_close_of_the_new_mapping_waits(self):
+        self.assertIn("close_map", function("cleanup"))
+        end = CODE[CODE.index('step "unmounting"'):]
+        self.assertLess(end.index("\nteardown\n"), end.index("\nclose_map || die "))
+        self.assertLess(end.index("\nclose_map || die "), end.index("BKO-PARROT-INSTALL-OK"))
+        self.assertEqual(CODE.count('cryptsetup close "$MAP"'), 1)    # close_map's
+        self.assertIn("umount -R $W failed, so lazily", function("teardown"))
+
+
 class Guards(unittest.TestCase):
     """The erase's and the writes' guards, as text."""
 

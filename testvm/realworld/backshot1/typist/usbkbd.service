@@ -1,0 +1,12 @@
+[Unit]
+Description=Act as a USB keyboard on the data port
+After=sys-kernel-config.mount systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/usbkbd-gadget start
+ExecStop=/usr/local/sbin/usbkbd-gadget stop
+
+[Install]
+WantedBy=multi-user.target

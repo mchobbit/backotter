@@ -195,7 +195,7 @@ NET_STALL = (
     r"\bCurl error \((?:6|7|18|28|35|52|56)\)",
     r"\bTLS handshake timeout\b",
     r"\bi/o timeout\b",
-    r"^in-guest: (?:a download failed|a download timed out|flatpak update failed|the snap store didn't answer|emerge --sync failed)\b",
+    r"^in-guest: (?:a download failed|a download timed out|flatpak update failed|the snap store didn't answer|emerge --sync failed|the binhost's index wasn't fetched)\b",
 )
 # apt's total: "Fetched 32.8 MB in 1h 13min 51s (7,400 B/s)"
 APT_FETCHED = re.compile(r"^Fetched [0-9.,]+ [kMG]?B in (?P<t>[0-9hmins ]+?) \((?P<r>[0-9.,]+) (?P<u>[kMG]?)B/s\)", re.M)

@@ -1244,6 +1244,61 @@ class TestInGuest(unittest.TestCase):
         for error, why in (("rsync error: timeout (code 30)\nnext\n", "rsync error: timeout (code 30)"), ("what\n", "no !!! or error line")):
             self.assertEqual(self.run_emerge_sync(1, error)[1][0], f"in-guest: emerge --sync failed: again in 60 s (1 of 4): {why}")
 
+    def run_binhost_index(self, fails, error=None, rc=0):
+        """Linux.portage's fetch of the binhost's index under a stub emerge that says ERROR on stderr
+        FAILS times, and exits RC each time: (exit status, its lines, how many tries, the seconds slept)."""
+        m = re.search(r"^( *)tries=0\n\1while :; do\n\1    emerge -puDN [^\n]*>/run/bko-index\.out .*?\n\1done\n",
+                      self.sections()["Linux.portage"], re.M | re.S)
+        self.assertIsNotNone(m)
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "error").write_text(self.NO_INDEX if error is None else error)
+            b = self.stub_bin("emerge", textwrap.dedent(f"""\
+                [ "$*" = "-puDN --color=n --nospinner @world" ] || exit 2
+                echo x >>{d}/calls
+                echo "[ebuild     U  ] sys-libs/glibc-2.44-r9 [2.43-r4]"
+                [ "$(grep -c . {d}/calls)" -gt {fails} ] || cat {d}/error >&2
+                exit {rc}
+                """))
+            code = (f'say() {{ echo "in-guest: $*"; }}\nsleep() {{ echo $1 >>{d}/slept; }}\n'
+                    'o="--color=n --nospinner"\n(\n' + textwrap.dedent(m[0]).replace("/run/", f"{d}/") + '); echo "rc=$?"\n')
+            r = subprocess.run(["sh", "-c", code], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{b}:{os.environ['PATH']}"})
+            self.assertEqual(r.stderr, "")
+            self.assertFalse(Path(d, "bko-index.out").exists(), "the loop leaves its file behind")
+            calls = len(Path(d, "calls").read_text().split())
+            slept = sum(map(int, Path(d, "slept").read_text().split())) if Path(d, "slept").exists() else 0
+        lines = r.stdout.splitlines()
+        return int(lines[-1][3:]), lines[:-1], calls, slept
+
+    # gentoo-systemd's stderr (t2v-20261231T1624-089d)
+    NO_INDEX = (
+        "\n\n!!! [gentoo] Error fetching binhost package info from 'https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64'\n"
+        "!!! [gentoo] <urlopen error [Errno -2] Name or service not known>\n\n\n!!! The following installed packages are masked:\n")
+
+    def test_portage_waits_for_the_binhosts_index(self):
+        """An index that can't be fetched leaves emerge its old copy and exit status 0: it is tried
+        again, a line a try, before the plan; after 10 tries the update stops with a line that
+        flakes.json knows.  Nothing else emerge says or returns makes another try."""
+        why = ("!!! [gentoo] Error fetching binhost package info from 'https://distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64' "
+               "!!! [gentoo] <urlopen error [Errno -2] Name or service not known>")
+        again = lambda n: [f"in-guest: the binhost's index wasn't fetched: again in 60 s ({i} of 9): {why}" for i in range(1, n + 1)]  # noqa: E731
+        self.assertEqual(self.run_binhost_index(0), (0, [], 1, 0))
+        self.assertEqual(self.run_binhost_index(2), (0, again(2), 3, 120))
+        gone = f"in-guest: the binhost's index couldn't be fetched (10 tries): {why}"
+        self.assertEqual(self.run_binhost_index(99), (1, again(9) + [gone], 10, 540))
+        self.assertEqual(self.unknown_lines("portage", again(9)), [])
+        self.assertEqual(self.unknown_lines("portage", [gone]), [gone])
+        from t2lib import guest_judge   # (unknown_lines has put T2 on sys.path)
+        flakes = json.loads((TESTVM / "test2/guest/flakes.json").read_text(encoding="utf-8"))
+        self.assertIsNotNone(guest_judge.match_flake("gentoo-systemd", again(9)[-7:] + [gone], flakes))
+        self.assertIsNone(guest_judge.match_flake("gentoo-systemd", again(8), flakes))
+        for rc in (0, 1):
+            self.assertEqual(self.run_binhost_index(99, "!!! The following installed packages are masked:\n", rc), (0, [], 1, 0))
+        # and it comes between the sync and the first plan
+        sec = self.sections()["Linux.portage"]
+        self.assertLess(sec.index("until emerge --sync"), sec.index(">/run/bko-index.out"))
+        self.assertLess(sec.index(">/run/bko-index.out"), sec.index("HOLD_DAYS="))
+
     def run_flatpak(self, fails):
         """Linux.apt's flatpak update on elementary under a stub flatpak whose update fails FAILS
         times: (exit status, stdout, stderr, how many updates ran)."""

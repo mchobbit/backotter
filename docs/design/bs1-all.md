@@ -550,6 +550,11 @@ testbed's lock unless named read-only.
      user's Flatpaks by itself about a minute after the login: Vanilla OS,
      which logs its user in at the boot, failed its verify on x13 so on
      2026-12-31.
+  5. each unit of `FINISH_UNITS` (`pear-firmware-realign.service`) that is
+     loaded and not masked: waited for (up to `BS1_HOLD_WAIT` seconds, a
+     failure after that), its start too if that is still a job of the boot's,
+     then masked. Never stopped: it is `Type=simple`, so active while its
+     pacman works. See docs/design/pearos.md, "BackShot1All on x13".
   It records each change, as it makes it, in `/run/bs1-hold/state` (lines
   `inhibit`, `masked UNIT`, `stopped UNIT`, `usermasked UNIT`; written by temp
   and rename), one

@@ -1075,7 +1075,9 @@ errors = []
 num = lambda b: int.from_bytes(b, "little")
 
 def read(at, n):
-    """The N bytes at AT, or none of them and a line in errors."""
+    """The N bytes at AT, or none of them and a line in errors; none past the end, where a damaged pointer may lead."""
+    if at >= size:
+        return b""
     try:
         return os.pread(fd, n, at)
     except OSError:
@@ -1148,8 +1150,9 @@ if word == "find":
             continue
         mirror, sb, ours = seen[-1] if whole(seen[-1][1]) else seen[0]
         lost = max(tail - off, 0)
-        trees = chunk_trees(off, sb, tail) if mirror else [True]
-        if not whole(sb):
+        good = whole(sb)        # only then is what it points to followed
+        trees = chunk_trees(off, sb, tail) if good and mirror else [True]
+        if not good:
             how = "bad"
         elif not any(trees):
             how = "dead"

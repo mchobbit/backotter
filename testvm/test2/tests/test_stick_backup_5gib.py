@@ -489,6 +489,39 @@ release_store_mounts() {{ :; }}
         self.put(FIVE + SB[0] + 0xc4, b"\2")
         self.assertIn(f"mount -o ro,offset={FIVE} ", self.refused())
 
+    def test_a_damaged_superblocks_pointers_lead_nowhere(self):
+        # A chunk tree copy at an offset no disk has, in the only superblock left.
+        stripe = 0x32b + 17 + 48 + 8
+        for what, kind, want in (("its checksum wrong", 0, "Its superblocks are damaged, and btrfs can't open it"),
+                                 ("its checksum of a kind not checked", 2, "btrfs can't open it any more")):
+            with self.subTest(what=what):
+                def damaged(at, to=None):
+                    self.old_btrfs(at, mirrors=(1,), to=to)
+                    self.put(at + SB[1] + 0xc4, bytes([kind]), to)
+                    for n in range(2):
+                        self.put(at + SB[1] + stripe + 32 * n, b"\xff" * 8, to)
+                self.stick(64 * GIB)
+                damaged(FIVE)
+                self.assertIn(want, self.refused())
+                self.passes(f"first={FIVE} ", wipe="yes", more="forget_olds\n", funcs=FORGET)
+                self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=0")
+                # In a partition 4 that looks empty.
+                self.stick(64 * GIB, p4=FIVE)
+                self.p4()
+                damaged(0, self.t / "p4.img")
+                self.assertIn("ask somebody who recovers data", self.refused())
+        # The old table's own numbers, which have no checksum here either.
+        for field in (slice(32, 40), slice(40, 48)):
+            self.stick(64 * GIB)
+            self.old_gpt(FIVE)
+            at = 64 * GIB - 512 - 128 * 128 + 3 * 128
+            self.put(at + field.start, b"\xff" * 8)
+            self.passes(f"first={FIVE} ")
+        self.stick(64 * GIB)
+        self.old_gpt(FIVE)
+        self.put(64 * GIB - 512 + 72, b"\xff" * 8)
+        self.passes(f"first={FIVE} ")
+
     def test_an_earlier_bigger_image_may_have_taken_more(self):
         def made(tail, chunks=CHUNKS):
             self.stick(64 * GIB)

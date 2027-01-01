@@ -746,7 +746,8 @@ pub(crate) const UNMOUNTED_ESP_MOUNTS: &str = crate::sys::RUN_DIR;
 
 /// Where a backup's tree has the ESPs the installed system never mounts
 /// (an ESP copy beside a RAID's, proxmox-boot-tool's), one per directory
-/// named by its PARTUUID (docs/design/stick-stacks.md, D9): `bko-holt
+/// named by its PARTUUID, or otherwise where two have one PARTUUID
+/// (`Opener::tree_esps`; docs/design/stick-stacks.md, D9): `bko-holt
 /// source open` mounts them there read-only, the dump lists them in
 /// boot.esps and backup_sources at that path, and load mounts each
 /// restored one there for the restore, then unmounts it and removes the

@@ -18,11 +18,15 @@ HOLT=
 case ${1:-} in "") ;; --holt) HOLT=1 ;; *) die "usage: build.sh [--holt]" ;; esac
 W=$HOME/backotter-work OUT=$WT/proof-bin TRIPLE=x86_64-unknown-linux-gnu
 . "$SRC/testvm/hosts.sh" && hosts_rust_env "$(hostname -s)" 2>/dev/null
-export RUSTUP_AUTO_INSTALL=0 PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.94.1}
+export RUSTUP_AUTO_INSTALL=0 PATH=$HOME/.cargo/bin:$PATH RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.95.0}
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 mkdir -p "$OUT" || exit 1
 build() {  # CRATE BIN [CARGO_ARG...]
     local crate=$1 bin=$2; shift 2
-    (cd "$SRC/$crate" && CARGO_TARGET_DIR=$WT/target-static RUSTFLAGS="-C target-feature=+crt-static" \
+    (cd "$SRC/$crate" && CARGO_TARGET_DIR=$WT/target-static RUSTFLAGS="-C target-feature=+crt-static $UNROLL_FIX" \
         cargo build --offline --release --bin "$bin" --target $TRIPLE "$@" 2>&1 | tail -3) || exit 1
     cp "$WT/target-static/$TRIPLE/release/$bin" "$OUT/" || exit 1
 }

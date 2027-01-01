@@ -345,6 +345,43 @@ class RunnerTest(ParityCase):
         short, want = P.record_tree(root), P.fsmeta().record(root)      # a shallow tree: fsmeta's own
         self.assertEqual({k: dict(v, atime=0) for k, v in short.items()}, {k: dict(v, atime=0) for k, v in want.items()})
 
+    def xattr_findings(self, b, a):
+        """restore_findings of one directory with xattrs B and its restore with A: [(kind, attr, class, evidence)]."""
+        e = {"type": "dir", "mode": 0o755, "uid": 0, "gid": 0, "mtime": 1, "atime": 1, "flags": 0}
+        raws = P.restore_findings("btrfs", "restic->rustic", "rustic", 0, "", {"d": dict(e, xattrs=b)},
+                                  {"d": dict(e, xattrs=a)}, {"rustic": "v"})
+        self.assertEqual(len({SIG.of(r)[2] for r in raws}), len(raws))
+        return [tuple(r["fields"][k] for k in ("fsmeta_kind", "attr", "value_class")) + (r["evidence"],) for r in raws]
+
+    def test_unreadable_xattrs_are_named(self):
+        eio, eperm = (P.fsmeta().UNREADABLE + x.hex() for x in (b"EIO", b"EPERM"))
+        acl = "system.posix_acl_access"
+        for b, a, vc, text in ((eio, eio, "plain", "source unreadable (EIO), restored unreadable (EIO)"),
+                               (eio, eperm, "plain", "source unreadable (EIO), restored unreadable (EPERM)"),
+                               (eio, "31", "plain", "source unreadable (EIO), restored 1 bytes"),
+                               (eio, None, "plain", "source unreadable (EIO), restored absent"),
+                               ("", eio, "empty", "source 0 bytes, restored unreadable (EIO)"),       # the source's class
+                               (None, eio, "extra", "source absent, restored unreadable (EIO)")):
+            got = self.xattr_findings(*({} if v is None else {acl: v} for v in (b, a)))
+            self.assertEqual(got, [("acl", acl, vc, [f"acl: d: {acl}: {text}"])])
+
+    def test_unreadable_xattr_beside_another_of_its_kind(self):
+        eio, dacl = P.fsmeta().UNREADABLE + b"EIO".hex(), "system.posix_acl_default"
+        acl = "system.posix_acl_access"
+        got = self.xattr_findings({acl: eio, dacl: "3132", "user.a": "31"}, {acl: eio, "user.a": "31"})
+        self.assertEqual([g[:3] + (set(g[3]),) for g in got],
+                         [("acl", acl, "plain", {f"acl: d: {acl}: source unreadable (EIO), restored unreadable (EIO)"}),
+                          ("acl", dacl, "plain", {f"acl: d: {dacl}: source 2 bytes, restored absent"})])
+
+    def test_unreadable_xattrs_class_is_not_the_markers_length(self):
+        # An unknown length (None), whatever the marker's: xattr_class then goes by the name alone.
+        long = "user." + "n" * 250
+        eio = P.fsmeta().UNREADABLE + b"EIO".hex()
+        with mock.patch.object(P.T, "xattr_class", wraps=T.xattr_class) as xc:
+            got = self.xattr_findings({"user.x": eio, long: eio}, {"user.x": eio, long: eio})
+        self.assertEqual([g[:3] for g in got], [("user-xattr", "user.*", "name-1"), ("user-xattr", "user.*", "name-255")])
+        self.assertEqual({c.args[1] for c in xc.call_args_list}, {None})
+
     def test_honest_pair_finds_nothing(self):
         for target in ("bb.P8.ext4", "bb.P9.btrfs"):
             keep = os.path.join(self.tmp, "k-" + target)

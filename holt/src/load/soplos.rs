@@ -196,7 +196,7 @@ impl Builder<'_> {
     pub(super) fn soplos_starts(
         &self,
         e: &Value,
-        i: Option<usize>,
+        i: usize,
         file: &Value,
         copies: &[&Value],
     ) -> Option<bool> {
@@ -206,7 +206,7 @@ impl Builder<'_> {
         let names = self.boot_names();
         let path = |f: &Value| f.get_str("path").unwrap_or_default().to_string();
         let is = |f: &Value, p: &str| path(f).eq_ignore_ascii_case(p);
-        let esp = i.unwrap_or_default().to_string();
+        let esp = i.to_string();
         let files = self
             .layout
             .arr(&["boot", "esps", &esp, "contents", "files"]);
@@ -233,7 +233,7 @@ impl Builder<'_> {
             }
         }
         // (Another ESP's has the images of before.)
-        Some(starts && i == self.soplos_esp())
+        Some(starts && Some(i) == self.soplos_esp())
     }
 
     /// What starts the restored Soplos, whose loader is in the directories
@@ -269,7 +269,7 @@ impl Builder<'_> {
             }
         }
         let own = &owns[0];
-        let fix = self.own_fix(own);
+        let fix = self.own_entry_fix(own);
         let (entries, order) = (self.layout_entries(), self.boot_order());
         let made: Vec<(&str, Loader<'_>)> = order
             .iter()

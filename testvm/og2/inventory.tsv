@@ -49,7 +49,7 @@ holt/src/load/atimesback.rs	parse_record	atimes
 holt/src/load/atimesback.rs	parse_time	atimes	
 holt/src/load/codes.rs	from_json	jsonin	arm 4: Problem/Note::from_json, round trip
 holt/src/load/codes.rs	parse	jsonin	a code's name, through from_json (arm 4)
-holt/src/load/commands.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
+holt/src/load/commands/cmd.rs	read_back	layout	builds a stage's expected read-back from the dump while load plans
 holt/src/load/covered.rs	read_as_cover	waiver	a predicate on the layout's mounts and backup sources; reads nothing
 holt/src/load/covered.rs	read_at	waiver	looks up the backup's sources among the mounts of the layout already read; no parsing
 holt/src/load/efidedupe.rs	parse_verbose	text	
@@ -59,7 +59,9 @@ holt/src/load/fatset.rs	parse_id	text
 holt/src/load/fatset.rs	parse_oem	text	
 holt/src/load/fit.rs	read_lvs	layout	a VG's LVs from the dump's JSON while load fits
 holt/src/load/grubmeta.rs	parse_list	waiver	bko-holt's own list: `grub-meta keep` writes it (mode 0600, in RUN_DIR, root's alone), `keep` and `back` read it; not outside input; grubmeta's own test the_list_holds_any_name_and_refuses_what_it_isnt covers cut and damaged lists
-holt/src/load/grubmeta.rs	parse_record	waiver	one record of that list, under parse_list; the same test covers bad records
+holt/src/load/grubmeta.rs	parse_record	waiver	one record of that list, under parse_list; its test a_record_that_isnt_one_is_refused
+holt/src/load/grubmeta.rs	parse_time	waiver	a time in such a record, under parse_record; the same test
+holt/src/load/grubmeta.rs	parse_xattr	waiver	an extended attribute in such a record, under parse_record; the same test
 holt/src/load/kept.rs	parse	waiver	Mark::parse reads bko-holt's own mark (RUN_DIR/kept.for), which kept.rs writes whole; not outside input; its test the_mark_reads_back covers a mark cut anywhere
 holt/src/load/kept.rs	parse_restore	waiver	a restore's lines of that mark, under Mark::parse; the same test
 holt/src/load/layout.rs	from_json	layout	the dump load reads (load::run)
@@ -74,10 +76,12 @@ holt/src/load/rewrite.rs	decode	text	a restored file's bytes as text and back (t
 holt/src/load/rewrite.rs	read_confined	waiver	reads a restored file inside the target during a writing run; no parsing here
 holt/src/load/rewrite.rs	read_dir	waiver	a directory listing during a writing run
 holt/src/load/rootmeta.rs	parse	text	Ts::parse (text arm load::archcap+rootmeta)
+holt/src/load/snapshots.rs	read_only	waiver	no parser: sets btrfs's `ro` property on a subvolume through `btrfs property set`
 holt/src/load/status.rs	read_as	waiver	status's rows from the system through Sys; no parsing here
 holt/src/load/status.rs	read_path	waiver	a device path through Sys (sysfs); no parsing
 holt/src/load/target.rs	parse_zpool_status	text	
 holt/src/load/target.rs	read_dev	waiver	opens a target's device through Sys; its bytes go to parttable and probe
+holt/src/load/ufsid.rs	parse_id	text	
 holt/src/load/unlisted.rs	read_only	waiver	a predicate on a mount's options (parsed by parse_mountinfo, text); reads nothing
 holt/src/load/zfsmount.rs	parse_args	waiver	a command line's arguments
 holt/src/lukscopy.rs	read_at	waiver	the private header copy's ByteSource read_at, over read_back; no parsing
@@ -91,6 +95,7 @@ holt/src/mounts.rs	parse_crypttab	text
 holt/src/mounts.rs	parse_dmcrypt	text	
 holt/src/mounts.rs	parse_fstab	text	
 holt/src/mounts.rs	parse_mdadm_conf	text	
+holt/src/mounts.rs	parse_mount_p	text	
 holt/src/mounts.rs	parse_mountinfo	text	
 holt/src/mounts.rs	parse_swaps	text	
 holt/src/osrel.rs	parse	text	
@@ -135,6 +140,8 @@ holt/src/probe/geli.rs	decode	geli
 holt/src/probe/geli.rs	from_json	geli	
 holt/src/probe/lvm.rs	read_metadata	probe	an LVM PV's metadata area (probe_all; D9)
 holt/src/probe/zfs.rs	unpack	nvlist	
+holt/src/probe/zfs.rs	unpack_native	nvlist	the native encoding, under unpack
+holt/src/probe/zfs.rs	unpack_xdr	nvlist	the XDR encoding, under unpack
 holt/src/puppy.rs	parse_distro_specs	text	
 holt/src/puppy.rs	parse_pupstate	text	
 holt/src/puppy.rs	parse_savespec	text	
@@ -142,6 +149,8 @@ holt/src/qubes.rs	parse_all_status	text	dmsetup status (text arm qubes::parse_al
 holt/src/qubes.rs	parse_pool_status	text	
 holt/src/qubes.rs	parse_thin_status	text	
 holt/src/qubes.rs	parse_xml	text	
+holt/src/rawpart.rs	parse	waiver	rawpart-stage's own arguments from the command line; the layout file it names goes to json::parse
+holt/src/rawpart.rs	read_piece	waiver	fills a buffer of at most 1 MiB from a partition's device, to copy and hash it; no parsing
 holt/src/recovery.rs	decode	secrets	words to entropy, under recovery::check (arms 2, 3)
 holt/src/redact/scrub.rs	scrub_keys	secrets	under scrub_passwords (arm 0)
 holt/src/redact/scrub.rs	scrub_logins	secrets	under scrub_passwords (arm 0)
@@ -185,7 +194,10 @@ holt/src/store.rs	parse_manifest	text
 holt/src/store.rs	parse_sexps	text	
 holt/src/sys.rs	parse	text	BootId::parse (text arm sys::parse_df_pk*)
 holt/src/sys.rs	parse_df_pk	text	df -Pk output (text arm sys::parse_df_pk*, overlay shim)
+holt/src/sys.rs	read_archiver	waiver	the archiver's output through a Runner, a piece at a time; its bytes go to load/space.rs's Sum::feed, which cuts out each object for json::parse (json)
+holt/src/sys.rs	read_aside	waiver	a command's pipe read by a thread, capped (MAX_STDOUT); its bytes are what Sys's run and the like give their callers
 holt/src/sys.rs	read_bytes	waiver	FFI-bound: Sys's file reader (sysroot or the host)
+holt/src/sys.rs	read_or_warn	waiver	read_or_why for the files a restore goes by, as text; fstab, crypttab and dmcrypt go to mounts::parse_fstab, parse_crypttab and parse_dmcrypt (text), illumos's vfstab into the dump as it is
 holt/src/sys.rs	read_or_why	waiver	Sys's bounded file reader; its bytes go to snapcore's parse_grubenv (grubenv), ostree's parse_ini (text) and grubprefix's core_prefix (grubprefix)
 holt/src/sys.rs	read_trim	waiver	FFI-bound: Sys's file reader
 holt/src/sys.rs	read_u64	waiver	FFI-bound: Sys's file reader, one number
@@ -215,9 +227,9 @@ holt/src/zimaos.rs	read_gpt_main	waiver	the zimaos-read-gpt subcommand's main ov
 rescue/src/app/hostkey.rs	parse	waiver	Added::parse reads bko-rescue's own record files (record() writes them, mode 0600, in its own dir); not outside input
 rescue/src/app/hostkey.rs	scan_cmd	waiver	builds ssh-keyscan's command; reads nothing
 rescue/src/app/pending.rs	read_fat_id	plan_stick	a stick's FAT boot sector and root directory, from a file (arm 3)
+rescue/src/app/pending.rs	read_to_put	waiver	a bounded file reader; its bytes are copied to the stick as they are
 rescue/src/app/plan.rs	read_plan	plan_stick	
 rescue/src/app/plan.rs	read_status	plan_stick	
-rescue/src/app/restlogin.rs	decode	repo_restore	a login's password in a rest-server's address, under Address::scrub (arm 4)
 rescue/src/app/restore.rs	read_lock	repo_restore	
 rescue/src/app/restore.rs	scan_tail	repo_restore	
 rescue/src/app/strings.rs	scan_failed	waiver	a screen's text; reads nothing

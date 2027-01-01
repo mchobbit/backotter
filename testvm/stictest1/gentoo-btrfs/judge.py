@@ -43,8 +43,11 @@ out = []
 def line(v, need, detail): out.append((v, need, detail))
 recs = DIRS + ["over-restic", "over-rustic"]
 full = {d: js(d + ".json") for d in recs}
-from importlib.machinery import SourceFileLoader
-fsmeta = SourceFileLoader("fsmeta", os.path.join(os.path.dirname(__file__), "fsmeta.py")).load_module()
+import importlib.util
+# (Not a loader's load_module(): Python 3.15 has none.)
+_spec = importlib.util.spec_from_file_location("fsmeta", os.path.join(os.path.dirname(__file__), "fsmeta.py"))
+fsmeta = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fsmeta)
 # btrfs's placeholder directories in the snapshot (inner.sh's
 # placeholders: inode 2, where a nested subvolume sits in it).  btrfs stores
 # nothing for them: new_simple_dir() makes each in memory with the current

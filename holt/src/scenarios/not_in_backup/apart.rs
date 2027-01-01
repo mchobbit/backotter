@@ -510,6 +510,13 @@ fn swap_beside_an_own_tree_is_not_said_in_luks_either() {
             let v = dump_of_os(os, &t);
             assert_eq!(warned(&v, &dev), Vec::<String>::new(), "{os} {what}");
             assert!(!v.compact().contains("unrecognised"), "{os} {what}");
+            // (So too with crypttab's options as its line has them.)
+            let mut as_line = v.clone();
+            if let Some(e) = as_line.at_mut(&["storage", "crypttab", "0"]) {
+                e.put("options", tab.split_whitespace().last().unwrap());
+            }
+            let apart = |v: &Value| crate::load::apart::all(&Layout::from_json(v.clone()).unwrap());
+            assert_eq!(apart(&as_line), apart(&v), "{os} {what}");
             let disks = [(disk, "vdc")];
             let (it, args) = (itself(&t, &disks), in_place(&disks));
             let p = only_copies(&v, &it, &args, &[]);
@@ -805,19 +812,23 @@ fn a_type_that_load_cannot_make_beside_steamos_is_refused() {
 /// and load's note is the one it had.
 #[test]
 fn an_unknown_partition_of_an_ordinary_system_is_said_as_before() {
-    for (fs, said) in [
+    for (named, fs, said) in [
         (
+            false,
             bitlocker(),
             "sdk1: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty partition",
         ),
         (
+            true,
             luks::sample::luks2(ID, ""),
             "; open it (cryptsetup open), then dump and back up again, or back it up another way",
         ),
     ] {
         let t = machine("not-in-backup-apart", "", "");
         data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
-        udev_says(&t, "sdk", "sdk1", "BitLocker");
+        if named {
+            udev_says(&t, "sdk", "sdk1", "BitLocker");
+        }
         let v = run(&t, true, FakeRunner::default());
         assert_eq!(warned(&v, "sdk1"), Vec::<String>::new());
         assert!(!v.compact().contains("unrecognised"));

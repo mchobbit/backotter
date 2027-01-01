@@ -1371,6 +1371,10 @@ pub fn is_erased(at: &str) -> String {
 pub fn boot_area_change(dev: &str) -> String {
     format!("{dev}: its boot files or boot code aren't restored, as the backup has no copy of them.")
 }
+/// An accepted one that bko-holt doesn't recognise, or doesn't restore (Review's changes).
+pub fn is_gone(dev: &str) -> String {
+    format!("{dev} is erased: what is on it isn't in the backup.")
+}
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }
@@ -1456,7 +1460,7 @@ pub fn only_copy_todo(lack: Lack, way: Option<&str>) -> String {
     let go_on = match lack {
         Lack::Unmounted => return ONLY_COPY_TODO.to_string(),
         Lack::Hidden => "If you can do without what is on it, let the restore erase it and make it anew without its files.",
-        Lack::UnmountedApart | Lack::OwnTree => "If you can do without what is on it, let the restore erase it and make it anew, empty.",
+        Lack::UnmountedApart | Lack::OwnTree | Lack::Fuse => "If you can do without what is on it, let the restore erase it and make it anew, empty.",
         Lack::HiddenPart | Lack::Part | Lack::Unknown => "If you can do without the files the backup doesn't have, let the restore erase it and make it anew without them.",
     };
     format!("{go_on}  Else stop here: {}.", only_copy_keep(lack, way))
@@ -1475,7 +1479,7 @@ pub const ONLY_COPY_TITLE: &str = "Erase its only copy?";
 pub const ONLY_COPY_PART_TITLE: &str = "Erase what the backup lacks?";
 pub fn only_copy_title(lack: Lack) -> &'static str {
     match lack {
-        Lack::HiddenPart | Lack::Part | Lack::Unknown => ONLY_COPY_PART_TITLE,
+        Lack::HiddenPart | Lack::Part | Lack::Fuse | Lack::Unknown => ONLY_COPY_PART_TITLE,
         _ => ONLY_COPY_TITLE,
     }
 }
@@ -1498,16 +1502,18 @@ pub fn only_copy(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, d
         Lack::HiddenPart => "and the backup has only part of its files: when it was made, something else was mounted over some of them and hid them.  This is the only copy of the files the backup doesn't have.".to_string(),
         Lack::Part => "and the backup has only part of its files: when it was made, only part of it was mounted.  This is the only copy of the files the backup doesn't have.".to_string(),
         Lack::OwnTree => format!("and that is its only copy: a backup of this system holds the system's own partitions only, and {dev} isn't one of them.  So the backup has none of its files, though it was mounted."),
+        Lack::Fuse => "and this may be its only copy: when the backup was made, something was mounted by FUSE, and the backup doesn't say from which device.  So it isn't known whether the backup has its files.".to_string(),
         Lack::Unknown => "and the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.".to_string(),
     };
     let (anew, end) = anew_as(lack);
+    let anew = if lack == Lack::Fuse { "leaves its place EMPTY".to_string() } else { format!("makes it {anew}") };
     let too = kept_by_none(lack);
     // (With a way the first is what to do before a backup.)
     let keep = only_copy_keep(lack, way);
     let say_no = if keep.starts_with("copy off") { "say No and" } else { "say No," };
     format!(
         "{dev}{what} is{on} right now, {why}\n\n\
-         If you go on, the restore erases {dev} and makes it {anew}.  Nothing can give those files back after that.  To keep them, {say_no} {keep}{too}.\n\n\
+         If you go on, the restore erases {dev} and {anew}.  Nothing can give those files back after that.  To keep them, {say_no} {keep}{too}.\n\n\
          Erase {dev} and restore it {end}?"
     )
 }
@@ -1594,14 +1600,19 @@ fn lacks(lack: Lack, dev: &str) -> (String, &'static str) {
         Lack::HiddenPart => "When the backup was made, something else was mounted over some of its files and hid them, so the backup has only part of them".to_string(),
         Lack::Part => "When the backup was made, only part of it was mounted, so the backup has only part of its files".to_string(),
         Lack::OwnTree => format!("A backup of this system holds the system's own partitions only, and {dev} isn't one of them, so the backup has none of its files"),
+        Lack::Fuse => "When the backup was made, something was mounted by FUSE, and the backup doesn't say from which device, so it isn't known whether the backup has its files".to_string(),
         Lack::Unknown => "The backup has none of its files, or not all of them".to_string(),
     };
     let of = if matches!(lack, Lack::HiddenPart | Lack::Part | Lack::Unknown) { "the only copy of those it doesn't have" } else { "their only copy" };
     (why, of)
 }
 /// `only_copy` where it can't be told whether what is there is the one the dump
-/// found or an earlier restore's (its `undated`).
+/// found or an earlier restore's, or whether the backup has its files (its `undated`).
 pub fn only_copy_undated(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&str>, way: Option<&str>) -> String {
+    // (It is the one that the dump found: load makes nothing on another system's.)
+    if lack == Lack::Fuse {
+        return only_copy(lack, dev, ty, mount, disk, way);
+    }
     let what = type_and_line(ty, mount);
     let on = disk.map(|d| format!(" on {d}")).unwrap_or_default();
     let (why, of) = lacks(lack, dev);
@@ -1648,6 +1659,76 @@ pub fn md_partitions(dev: &str, parts: &str, many: bool, disk: Option<&str>, unr
         "{dev} is an md (software RAID) array.  Its {its} {parts} {lacks}, so the backup has none of the files on {them}.  {is}\n\n\
          If you go on, the restore makes {dev} anew without partitions, and may erase what was on {them}.  Nothing can give those files back after that.  To keep them, say No and {keep}.\n\n\
          Restore {dev} without {them}?"
+    )
+}
+/// `only_copy` of an imported ZFS pool (its `datasets`): a volume of it, such as a
+/// virtual machine's disk, or a dataset that nothing mounted or another mount hid,
+/// which no backup has.  WAY: how the next backup has them; none for a volume.
+pub fn pool_todo(way: Option<&str>) -> String {
+    let keep = way.map_or_else(|| ", and".to_string(), |w| format!(": {w} and back up again, or"));
+    format!("If you can do without what is in them, let the restore erase them.  Else stop here{keep} copy off what they hold.")
+}
+/// The problem of a pool with N of them, more than a problem's text has room for.
+pub fn pool_problem_what(pool: Option<&str>, n: usize) -> String {
+    let pool = pool.map_or_else(|| "a ZFS pool".to_string(), |p| format!("ZFS pool {p}"));
+    format!("bko-holt found a problem with the plan, so the restore can't start: it would erase {n} parts of {pool} that aren't in the backup.  \"{BTN_ERASE_ONLY_COPY}\" names them, and asks.")
+}
+/// POOL: its name; SETS: their names, MANY or one, after all else, as they may be
+/// hundreds; WAY: `pool_todo`'s; HIDDEN: another mount hid one of them; BESIDE: the
+/// rescue stick that made the backup hadn't opened the pool; DISK: the disk that the pool is on now; UNREAD: why that can't be read; UNDATED: it may be
+/// one that a restore made.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, way: Option<&str>, hidden: bool, beside: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+    let pool = pool.map_or_else(|| "a ZFS pool".to_string(), |p| format!("ZFS pool {p}"));
+    let (them, their, hold) = if many { ("them", "their", "they hold") } else { ("it", "its", "it holds") };
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether the pool is still on {on}: {why}.  This may be {their} only copy."),
+        None if undated => format!("The pool is on {on} right now.  It can't be told whether that is the old one, or one that an earlier restore made.  This may be {their} only copy."),
+        None => format!("The pool is on {on} right now, and that is {their} only copy."),
+    };
+    let or_hidden = if hidden { ", or hidden by another mount," } else { "" };
+    let shut = "the rescue stick that made the backup hadn't opened this pool";
+    let lacks = match way {
+        None if beside => format!("a backup has files, not volumes such as a virtual machine's disk, and {shut}"),
+        Some(_) if beside => shut.to_string(),
+        None => format!("a backup has files, not volumes such as a virtual machine's disk, nor a dataset that was mounted nowhere{}", or_hidden.trim_end_matches(',')),
+        Some(_) => format!("{} mounted nowhere{or_hidden} when the backup was made", if many { "they were" } else { "it was" }),
+    };
+    let keep = way.map_or_else(String::new, |w| format!("{w} and back up again, or "));
+    format!(
+        "{} of {pool} {} not in the backup ({lacks}).  {is}\n\n\
+         If you go on, the restore erases the pool and makes it anew with {them} EMPTY, and without its snapshots.  Nothing can give that back after that.  To keep what {hold}, say No and {keep}copy off what {hold}.\n\n\
+         Restore {pool} without what {hold}?\n\n\
+         Not in the backup: {sets}",
+        if many { "Parts" } else { "A part" },
+        if many { "are" } else { "is" }
+    )
+}
+/// `only_copy` of what bko-holt knows by its name alone (`unrecognised`): BitLocker,
+/// ReiserFS; or of a type that it doesn't restore (`left_empty`), NTFS or exFAT.  The
+/// restore makes nothing in its place.
+pub const UNMADE_CONTENT_TODO: &str = "If you can do without what is on it, let the restore erase it.  Else stop here: copy off what it holds, or back it up another way.";
+/// LACK: why the backup hasn't it; DEV: the device; TY: that name; KNOWN: it is of such
+/// a type; DISK, UNREAD, UNDATED: as `pool_data`'s.
+pub fn unmade_content(lack: Lack, dev: &str, ty: Option<&str>, known: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+    let (ty, it) = (ty.map(|t| format!(" ({t})")).unwrap_or_default(), "what is on it");
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether {it} is still on {on}: {why}.  This may be its only copy."),
+        None if undated && known => format!("Something like that is on {on} right now, and this may be its only copy."),
+        None if undated => format!("Something that bko-holt doesn't recognise is on {on} right now, and this may be its only copy."),
+        None => format!("It is on {on} right now, and that is its only copy."),
+    };
+    let why = match lack {
+        Lack::Unmounted | Lack::UnmountedApart => ", and nothing had it mounted or open when the backup was made, so the backup has nothing of it".to_string(),
+        _ => format!(".  {}", lacks(lack, dev).0),
+    };
+    let held = if known { "is a filesystem that BackOtter doesn't restore" } else { "held something that bko-holt doesn't recognise" };
+    format!(
+        "{dev}{ty} {held}{why}.  {is}\n\n\
+         If you go on, the restore erases it and puts nothing of it back.  Nothing can give it back after that.  To keep it, say No and copy off what it holds, or back it up another way.\n\n\
+         Erase {it}?"
     )
 }
 /// The same for DISK here, which isn't blank and may hold THINGS, what
@@ -2803,6 +2884,7 @@ mod tests {
             only_copy(Lack::Part, "sdb2", None, None, None, Some("mount it whole")),
             only_copy(Lack::OwnTree, "sdb2", None, None, None, None),
             only_copy(Lack::UnmountedApart, "sdb2", None, None, None, None),
+            only_copy(Lack::Fuse, "sdb2", None, None, None, None),
             only_copy(Lack::Unknown, "sdb2", None, None, None, None),
             only_copy_todo(Lack::Hidden, Some("mount it elsewhere")),
             only_copy_todo(Lack::HiddenPart, None),
@@ -2826,12 +2908,21 @@ mod tests {
             md_partitions("md0", "md0p2 (ext4)", false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None, false, false),
             md_partitions("md0", "md0p2 (ext4), md0p3 (xfs)", true, None, Some("sdb1 can't be read"), false, false),
             md_partitions("md0", "md0p2 (ext4), md0p3 (xfs)", true, None, None, true, true),
+            pool_todo(None),
+            pool_todo(Some("mount them")),
+            pool_problem_what(Some("rpool"), 300),
+            pool_problem_what(None, 300),
+            is_gone("sdb2"),
+            pool_data(Some("rpool"), "rpool/data/vm-100-disk-0", false, None, true, false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None, false),
+            pool_data(Some("rpool"), "rpool/ROOT/old, rpool/ROOT/older", true, Some("mount them"), false, false, None, None, true),
+            pool_data(None, "rpool/ROOT/old", false, Some("unmount what hides it"), true, true, None, Some("sdb1 can't be read"), false),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),
             only_copy_undated(Lack::Part, "sdb2", None, None, None, Some("mount it whole")),
             only_copy_undated(Lack::OwnTree, "sdb2", None, None, None, None),
             only_copy_undated(Lack::UnmountedApart, "sdb2", None, None, None, None),
+            only_copy_undated(Lack::Fuse, "sdb2", None, None, None, None),
             only_copy_undated(Lack::Unknown, "sdb2", None, None, None, None),
             unread(Lack::Unmounted, "sdb2", Some("ext4"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), "sdb2 can't be read at byte 0 (x)", None),
             unread(Lack::HiddenPart, "sdb2", None, None, None, "x", None),

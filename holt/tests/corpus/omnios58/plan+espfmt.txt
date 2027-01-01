@@ -8,6 +8,8 @@
 #   - ZFS pool rpool: illumos can't set a pool's GUID; it gets a new one
 #   - c3t0d0s0: the new FAT holds nothing of the backup (an illumos restore mounts ZFS only); an ESP gets illumos' loader from installboot
 #   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols
+#   - ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: rpool/ROOT/omnios-r151058 (943 MiB); they are made empty, so none of them can be started (mount them, or load their keys, and dump and back up again to have them)
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): rpool/ROOT (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - boot environment omnios-r151058 (rpool/ROOT/omnios-r151058) isn't the booted one: it comes back as an empty plain dataset (only the booted BE is restored)
 
 # ---- partition ----
@@ -71,7 +73,7 @@ bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # ---- close ----
 # everything under the target, deepest first
 sh -c 'awk '\''{ print $2 }'\'' /etc/mnttab | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
-zpool export rpool
+sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 || { echo '\''rpool: not imported, nothing to export'\''; exit 0; }; zpool export rpool'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status pool rpool

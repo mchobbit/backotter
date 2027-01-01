@@ -20,7 +20,7 @@
 # ("-" when that phase is left out); HOLT this branch's bko-holt, a static
 # x86_64 Linux build (the stick's own is never run).  Build it on the host
 # from the worktree copy as HoltTest's linux build does (build-holt.sh
-# linux: Rust 1.94.1, +crt-static, cargo's target/ in the RAM disk under a
+# linux: Rust 1.95.0, +crt-static, cargo's target/ in the RAM disk under a
 # reservation), e.g. in ~/backotter-work/zimaos-wt:
 #
 #   mkdir -p /mnt/bko-ram/zimaos-holt && WEAR_TAG=zimaos:holt-build ~/backotter-work/cmp-run.sh \

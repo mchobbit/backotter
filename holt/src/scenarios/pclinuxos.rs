@@ -1205,6 +1205,7 @@ fn run_mkinitrd_one(t: &Tree, k: &str, mkinitrd: &str) -> (Option<i32>, String) 
         "/lib/modules/$k",
         "/etc/sysconfig/installkernel",
         "/usr/lib/kbd/",
+        "/tmp/.delete.map",
         "/etc/blkid",
     ] {
         assert!(script.contains(p), "{p}");
@@ -1271,6 +1272,7 @@ fn mkinitrd_one_keeps_the_tree() {
     let dir = "/usr/lib/kbd/keymaps/i386/include";
     let tab = "/etc/blkid/blkid.tab";
     t.dir(&format!("/lib/modules/{KV}/kernel"))
+        .dir("/tmp")
         .file(&format!("{dir}/delete.map.gz"), "gz")
         .file(tab, "the source's\n");
     let root = t.root().display().to_string();
@@ -1297,7 +1299,10 @@ mkinitrd() {{ d={root}{dir}; [ ! -e $d/delete.map ] || return 9; echo shipped > 
         (m.mtime(), m.mtime_nsec(), m.mode(), m.ino())
     };
     let owners = format!("{dir}/delete.map");
-    let mut files = vec![dir, "/etc/blkid", tab];
+    // Someone's directory with the name the mark gets in /tmp.
+    let in_tmp = "/tmp/.delete.map.bko-holt";
+    t.dir(in_tmp);
+    let mut files = vec![dir, "/etc/blkid", tab, in_tmp];
     for own in [false, true] {
         if own {
             t.file(&owners, "the owner's\n");
@@ -1317,6 +1322,7 @@ mkinitrd() {{ d={root}{dir}; [ ! -e $d/delete.map ] || return 9; echo shipped > 
             if own { 2 } else { 1 }
         );
     }
+    assert_eq!(std::fs::read_dir(t.p("/tmp")).unwrap().count(), 1);
     let text = |f: &str| std::fs::read_to_string(t.p(f)).unwrap();
     assert_eq!(text(&owners), "the owner's\n");
     assert_eq!(text(tab), "the source's\n");
@@ -1333,6 +1339,7 @@ fn mkinitrd_one_run_again_keeps_the_owners_delete_map() {
     let t = Tree::new("scn-mkinitrd-one-killed");
     let dir = "/usr/lib/kbd/keymaps/i386/include";
     t.dir(&format!("/lib/modules/{KV}/kernel"))
+        .dir("/tmp")
         .file(&format!("{dir}/delete.map.gz"), "gz")
         .file(&format!("{dir}/delete.map"), "the owner's\n");
     let d = format!("{}{dir}", t.root().display());
@@ -1350,4 +1357,122 @@ fn mkinitrd_one_run_again_keeps_the_owners_delete_map() {
         (read("delete.map"), read("delete.map.bko-holt")),
         (Some("the owner's\n".to_string()), None),
     );
+}
+
+/// The kbd package's include directory, where mkinitrd unpacks delete.map.
+const KBD: &str = "/usr/lib/kbd/keymaps/i386/include";
+
+/// `MKINITRD_ONE` over T, killed before the STOP_ATth command that changes
+/// a file (0: not killed); mkinitrd unpacks delete.map and removes it.
+/// touch counts as two, as it makes the file and then sets its time.
+fn run_mkinitrd_one_until(t: &Tree, stop_at: usize) -> Option<i32> {
+    let kbd = t.p(KBD).display().to_string();
+    let fakes = format!(
+        "STOP_AT={stop_at}
+step() {{ STOP_AT=$((STOP_AT - 1)); [ $STOP_AT -ne 0 ] || kill -KILL $$; }}
+touch() {{ step; [ -e \"$3\" ] || : > \"$3\"; step; command touch \"$@\"; }}
+mv() {{ step; command mv \"$@\"; }}
+rm() {{ step; command rm \"$@\"; }}
+mkinitrd() {{ step; gzip -dc {kbd}/delete.map.gz > {kbd}/delete.map; rm -f {kbd}/delete.map; }}"
+    );
+    run_mkinitrd_one(t, KV, &fakes).0
+}
+
+/// All that a run may not change: each file of `KBD` by its name, and the
+/// directory itself (""), with inode, mode, owner, mtime and content.
+fn kbd_files(t: &Tree) -> Vec<(String, [i64; 6], String)> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = t.p(KBD);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.push(String::new());
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let path = dir.join(&name);
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            let meta = [
+                m.ino() as i64,
+                m.mode().into(),
+                m.uid().into(),
+                m.gid().into(),
+                m.mtime(),
+                m.mtime_nsec(),
+            ];
+            let content = match std::fs::read_link(&path) {
+                Ok(to) => to.display().to_string(),
+                Err(_) => std::fs::read_to_string(&path).unwrap_or_default(),
+            };
+            (name, meta, content)
+        })
+        .collect()
+}
+
+/// `MKINITRD_ONE` killed between any two commands, then run whole: the
+/// owner's delete.map (or its absence) and the directory's mtime are as they
+/// first were, and nothing is left over.  The same with the rerun killed
+/// anywhere too (TWICE), and from what an older bko-holt's kill left, with
+/// the owner's file aside, already back, or none.
+#[test]
+fn mkinitrd_one_killed_anywhere_keeps_the_owners_delete_map() {
+    const FILE: &str = "echo \"the owner's\" > delete.map; chmod 640 delete.map; \
+        touch -d '2020-02-03 04:05:06.7' delete.map; ";
+    const LINK: &str = "ln -s nowhere delete.map; ";
+    const OLD_MARK: &str = "touch -r . .delete.map.bko-holt; ";
+    const ASIDE: &str = "mv delete.map delete.map.bko-holt; ";
+    const LEFTOVER: &str = "gzip -dc delete.map.gz > delete.map; ";
+    let tree = |owners: &str, half_done: &str| {
+        let t = Tree::new("scn-mkinitrd-one-killed-anywhere");
+        t.dir(&format!("/lib/modules/{KV}/kernel"))
+            .dir("/tmp")
+            .dir(KBD);
+        let sh = |script: &str| {
+            let done = std::process::Command::new("sh")
+                .args(["-ec", script])
+                .current_dir(t.p(KBD))
+                .status();
+            assert!(done.unwrap().success(), "{script}");
+        };
+        sh("echo shipped | gzip > delete.map.gz");
+        sh(&format!("{owners}touch -d '2021-03-04 05:06:07.8' ."));
+        let before = kbd_files(&t);
+        sh(half_done);
+        (t, before)
+    };
+    for (owners, half_done, twice) in [
+        ("", String::new(), true),
+        (FILE, String::new(), true),
+        (LINK, String::new(), false),
+        ("", OLD_MARK.to_string(), false),
+        ("", format!("{OLD_MARK}{LEFTOVER}"), false),
+        (FILE, OLD_MARK.to_string(), false),
+        (LINK, OLD_MARK.to_string(), false),
+        (FILE, format!("{OLD_MARK}{ASIDE}"), false),
+        (FILE, format!("{OLD_MARK}{ASIDE}{LEFTOVER}"), false),
+    ] {
+        for first in 1.. {
+            let mut first_was_killed = false;
+            for second in 1.. {
+                let (t, before) = tree(owners, &half_done);
+                first_was_killed = run_mkinitrd_one_until(&t, first).is_none();
+                let second_was_killed = run_mkinitrd_one_until(&t, second).is_none();
+                let last = run_mkinitrd_one_until(&t, 0);
+                let when = format!("{owners}{half_done}killed at {first}, then at {second}");
+                assert_eq!(last, Some(0), "{when}");
+                assert_eq!(kbd_files(&t), before, "{when}");
+                let in_tmp = std::fs::read_dir(t.p("/tmp")).unwrap().count();
+                assert_eq!(in_tmp, 0, "{when}");
+                if !twice || !second_was_killed {
+                    break;
+                }
+            }
+            if !first_was_killed {
+                assert!(first > 5, "{first}");
+                break;
+            }
+        }
+    }
 }

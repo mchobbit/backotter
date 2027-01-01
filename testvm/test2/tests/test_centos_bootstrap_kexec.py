@@ -273,8 +273,16 @@ class Script(unittest.TestCase):
 
     @NEW_BASH
     def test_the_rows_arguments_are_bs1_alls(self):
-        out = subprocess.run([sys.executable, "-B", str(BS1ALL), "dry-run", "--lanes", "g3", "--only", "bs-centos"], capture_output=True,
-                             text=True, timeout=60, env={**os.environ, "BS1ALL_HOME": str(self.t / "home"), "BS1ALL_RESOLVE": "*"}).stdout
+        # bs-centos waits for the laptop that replaces g3 for typed rows, and dry-run skips a waiting row: so a copy
+        # of the committed rows.json where it doesn't wait.
+        doc = json.loads((BS1ALL.parent / "rows.json").read_text())
+        for r in doc["rows"]:
+            if r["id"] == "bs-centos":
+                r.pop("waiting", None)
+        rows = self.t / "rows.json"
+        rows.write_text(json.dumps(doc))
+        out = subprocess.run([sys.executable, "-B", str(BS1ALL), "dry-run", "--rows", str(rows), "--lanes", "g3", "--only", "bs-centos"],
+                             capture_output=True, text=True, timeout=60, env={**os.environ, "BS1ALL_HOME": str(self.t / "home"), "BS1ALL_RESOLVE": "*"}).stdout
         theirs = {}
         for step in ("bootstrap", "wait-install"):
             line = re.search(rf"^ *I\.{step}: (.*?)(?:   # .*)?$", out, re.M).group(1)

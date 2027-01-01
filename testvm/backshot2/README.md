@@ -85,8 +85,9 @@ HARNESS), as every by-hand run on a fixed port did until 2026-11-30.
 Each host needs, once:
 
 - `/bkoscratch/backshot2/bin/`: `bko-holt` (the build under test: a static
-  build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (`cargo test
-  --release --no-run --test bs2_plan`'s binary) and `caps.json` (`bs2-host caps`);
+  build of this tree's holt, `build-holt.sh linux`), `bs2_plan` (the binary of
+  `RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo test --release --no-run
+  --test bs2_plan`; the flag: `docs/rust-fault-164297.md`) and `caps.json` (`bs2-host caps`);
   the same on every host (`bs2 bin FROM` copies one host's to the others).
   bin/ is copied by hand, so it falls behind: a preparation and a tier 0
   sweep say so when bin/'s bko-holt (no `BS2_HOLT`) is another build, more
@@ -552,7 +553,7 @@ today; bs2-host prepares it from its corpus dump, no boot, generation
 case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the
 piece that builds it: A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
-of BackShot2 written for PCLinuxOS yet; mageia10 and mageia10-luks, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; qubes43, nor for Qubes OS; uc24-fde, not a HoltTest2 source).
+of BackShot2 written for PCLinuxOS yet; mageia10 and mageia10-luks, nor for Mageia; kinoite45, nothing run on it yet; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; qubes43, nor for Qubes OS; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that
 touch an ESP or the NVRAM, `case.touches_esp`); `secs(source, tier)` is a
 case's seconds: measured for Alpine's four and Guix's two, else 0.7 of

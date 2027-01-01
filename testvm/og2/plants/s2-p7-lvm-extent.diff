@@ -1,11 +1,11 @@
 --- a/holt/src/lvmtext.rs
 +++ b/holt/src/lvmtext.rs
-@@ -281,7 +281,7 @@
-                     .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
-                     .cloned(),
-             )
--            .set("extent_size_bytes", bytes(Some(extent_sectors)))
-+            .set("extent_size_bytes", extent_sectors) // OG2-PLANT: the extent size in sectors, not bytes
-             .set("max_lv", u(vg, "max_lv"))
-             .set("max_pv", u(vg, "max_pv"))
-             .set("metadata_copies", u(vg, "metadata_copies"))
+@@ -178,7 +178,7 @@
+         .set("status", copied_list(vg, "status"))
+         .set("flags", copied_list(vg, "flags"))
+         .set_some("tags", tags(vg))
+-        .set("extent_size_bytes", bytes(extent_sectors))
++        .set("extent_size_bytes", extent_sectors) // OG2-PLANT: the extent size in sectors, not bytes
+         .set("max_lv", vg.get_u64("max_lv"))
+         .set("max_pv", vg.get_u64("max_pv"))
+         .set("metadata_copies", vg.get_u64("metadata_copies"))

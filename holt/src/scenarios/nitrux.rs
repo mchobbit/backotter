@@ -16,7 +16,7 @@
 use super::{LINUX, MIB, arr, efi_load_option, plan_text, put, run};
 use crate::json::Value;
 use crate::load::{RUN_DIR, Stage};
-use crate::load::commands::{Built, Cmd};
+use crate::load::commands::{Built, Cmd, assert_atimes_by_bash};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{f2fs, fat, luks, misc, xfs};
@@ -577,6 +577,7 @@ fn nitrux_plan() {
     for no in ["chroot", "update-grub", "update-initramfs", "grub-install", "grub-mkconfig", "mount --rbind"] {
         assert!(!run.contains(no), "{no}: {boot}");
     }
+    assert_atimes_by_bash(&boot);
     assert!(boot.contains("Nitrux: $n kernels"), "{boot}");
     assert!(boot.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/luks-")), "{boot}");
     // The key file's keyslot is the source's 1 again, at its 5 iterations,

@@ -155,6 +155,28 @@ class Drives(Compare):
                 dst["storage"]["mounts"] = [*src["storage"]["mounts"], own]
                 self.differs(src, dst, "storage.mounts")
 
+    def test_the_dumps_warning_of_other_drives(self):
+        """vanilla-3.0-20261117-132713 (x13, 2026-12-31): since 2026-12-25 the
+        dump says that such mounts aren't in the backup.  The words are load's
+        own (report.rs); one that names any other mount stays a difference."""
+        left = one(r'^const ON_LEFT_OUT: &str = "(.*)";', (REPO / "holt/src/report.rs").read_text(), "report.rs's words")
+
+        def pair_with(warning):
+            src, dst = pair("solus49")
+            for at, dev in (("/run/media/m/Ubuntu-Server 26.10 amd64", "sda1"), ("/var/mnt/bs1-backup", "sdb1")):
+                usb = {"source": f"/dev/{dev}", "fstype": "ext4", "device": None}
+                dst["storage"]["mounts"].append(dict(usb, target=at, devno="8:17", root="/", options="rw"))
+                dst["storage"]["backup_sources"].append(dict(usb, path=at, subvol=None, **{"from": at}))
+            dst["warnings"] = [*dst["warnings"], warning]
+            return src, dst
+        for said in ('"/run/media/m/Ubuntu-Server 26.10 amd64", /var/mnt/bs1-backup are', "/var/mnt/bs1-backup is"):
+            with self.subTest(said):
+                out = self.same(*pair_with(said + left), "mounts of other drives: ")
+                self.assertIn("; the dump's warning of them (restored)", out)
+        for said in ("/srv, /var/mnt/bs1-backup are" + left, "/srv is" + left, "/var/mnt/bs1-backup is hidden"):
+            with self.subTest(said):
+                self.differs(*pair_with(said), "warnings.")
+
     def test_another_testbed(self):
         src, dst = pair("bs1-ubuntu2610-zfsenc")
         disk(dst).update(serial="OTHER", model="Micron MTFDHBA512TDV", wwid="eui.0", firmware_revision="1", transport="sata")
@@ -610,6 +632,29 @@ class Older(Compare):
         self.same(src, dst, self.LACKS + said)
         root[0]["orphan_file_blocks"] = 2
         self.differs(src, dst, "storage.disks.0.partitions.2.content.orphan_file_blocks")
+
+    def test_what_vanilla_lacked(self):
+        """vanilla-3.0-20261117-132713 and kaos-20261213-162117 (x13, 2026-12-31): the hidden mounts
+        looked for, which package database it is, /etc/lsb-release's name."""
+        new = {"storage": ("covered_by_recorded", True), "boot": ("package_db", "dpkg"), "os": ("distrib_id", "Vanilla")}
+        src, dst = self.restored("vanilla3")
+        for k, (f, v) in new.items():
+            dst[k][f] = v
+        out = self.same(src, dst, self.LACKS)
+        for said in ("storage.covered_by_recorded true", "boot.package_db dpkg", "os.distrib_id Vanilla"):
+            self.assertIn(said, out)
+        # The other way round each is a loss; and what both have is compared.
+        self.differs(dst, src, *(f"{k}.{f}" for k, (f, _) in new.items()), "keyboard.", "time.", "storage.sys_tz_minuteswest")
+        src = copy.deepcopy(dst)
+        dst["boot"]["package_db"], dst["os"]["distrib_id"] = "rpm", "Other"
+        self.differs(src, dst, "boot.package_db", "os.distrib_id")
+        # A source that has the older two is from after them: only the last may be new.
+        del src["os"]["distrib_id"]
+        dst["boot"]["package_db"] = "dpkg"
+        src["generated"] = "2026-12-28T00:00:00Z"
+        self.same(src, dst, self.LACKS + "os.distrib_id Other")
+        src["generated"] = "2026-12-30T00:00:00Z"
+        self.differs(src, dst, "os.distrib_id")
 
     def test_what_a_disk_holds_itself(self):
         """A FAT on the disk itself, an MBR with nothing but its code: a dump of

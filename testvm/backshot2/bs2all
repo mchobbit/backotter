@@ -146,11 +146,15 @@ B=/mnt/bko-ram/bs2all-build W=$HOME/backotter-work/$BS2_WT D=/bkoscratch/backsho
 # (A root-owned $D, made by a step under sudo on a host that never had it, back to m's: bs2's root_mine())
 [ ! -d $D ] || [ -w $D -a -x $D ] || sudo -n chown "$(id -u):$(id -g)" $D
 rm -rf $D/bin.new && mkdir -p $D/bin.new $D/build-log
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+unset CARGO_ENCODED_RUSTFLAGS   # (cargo would take it instead of RUSTFLAGS)
 WEAR_TAG=bs2all:build ~/backotter-work/cmp-run.sh --reserve 6 4 bash -c "
   set -euo pipefail; mkdir -p $B; cd $W
   HOLT_SRC=$W/holt HOLT_OUT=$D/bin.new HOLT_LOGS=$D/build-log HOLT_INFO=$D/bin.new/build.json \
     TMPDIR=$B testvm/holttest1d/build-holt.sh linux
-  cd holt && CARGO_TARGET_DIR=$B/plan RUSTUP_TOOLCHAIN=1.94.1 cargo test --release --no-run --test bs2_plan
+  cd holt && CARGO_TARGET_DIR=$B/plan RUSTUP_TOOLCHAIN=1.95.0 RUSTFLAGS='$UNROLL_FIX' cargo test --release --no-run --test bs2_plan
   cp \"\$(ls -t $B/plan/release/deps/bs2_plan-* | grep -v '\.d\$' | head -1)\" $D/bin.new/bs2_plan
   rm -rf $B"
 # caps (bs2-host caps: bin/caps.json) reads CAPS_SRC's preparation at its current

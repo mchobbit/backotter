@@ -32,7 +32,7 @@
 //! made (nothing could be restored into one) and set again at the end of
 //! the boot stage.
 
-use super::commands::{Builder, Cmd, safe_target_subpath};
+use super::commands::{Builder, Cmd, num, safe_target_subpath};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 use crate::other::Family;
@@ -134,6 +134,159 @@ fn copies(tools: &Value, pool: &str, bes: &[&BootEnv]) -> Option<Copies> {
         need,
         have: fig(top, "used")?.saturating_add(fig(top, "available")?),
     })
+}
+
+/// Sets the dataset HERE's PROP, `quota` or `refquota`, to N once its files
+/// are there.  zfs refuses one that they are over already: said, not a
+/// failure, as all of the files are there.
+pub(crate) fn quota_cmd(prop: &str, n: &str, here: &str) -> Cmd {
+    let size = n.parse().map_or_else(|_| n.to_string(), human);
+    Cmd::script(QUOTA, &[format!("{prop}={n}").as_str(), here, prop, &size])
+        .warns()
+        .why(format!("the source's {prop}, once the files are there: they can take more room here than there"))
+}
+
+const DEFAULTS: &str = r#"d=$1; shift; zfs set "$@" "$d" || printf '%s\n' "warning: $d didn't get the source's default quotas, which a ZFS before 2.4 doesn't know: $*" >&2"#;
+
+const QUOTA: &str = r#"zfs set "$1" "$2" || printf '%s\n' "warning: $2 has no $3 now: the source's, $4, is less than its files take here, as they were written anew with its settings of today. To set one, choose a bigger size: zfs set $3=SIZE '$2'" >&2"#;
+
+/// What dump and load say of an imported pool P of the dump V whose file
+/// systems, those that a backup has, take more room than it has: their files
+/// share it (`cp` on ZFS 2.2 and newer, `zfs clone`), and a restore writes
+/// each in full.  None where dedup, which stays on, may make them share
+/// again.  Not counted: what another mount hid, and a start environment
+/// mounted elsewhere (`bectl mount`).  Only that it may not fit: compression
+/// set since the files were written makes them smaller.  (Of a raidz, the size
+/// has the parity's room too.)
+pub(crate) fn wont_fit(p: &Value, v: &Value) -> Option<String> {
+    let datasets = v.arr_at(&["storage", "zfs", "tools", "datasets"]);
+    let mounts = v.arr_at(&["storage", "mounts"]);
+    let hidden = crate::other::freebsd::hidden_mounts(mounts);
+    let hidden = |n: &str| hidden.iter().any(|(m, _)| m.get_str("source") == Some(n));
+    let elsewhere = |d: &Value, n: &str| {
+        let own = d.get_str("mountpoint").filter(|m| m.starts_with('/'));
+        let at = |m: &Value| m.get_str("source") == Some(n) && m.get_str("target") == own;
+        d.get_str("canmount") == Some("noauto") && own.is_some() && !mounts.iter().any(at)
+    };
+    let name = p.get_str("name")?;
+    let size = p.get_u64("size")?;
+    // (ZFS keeps a 32nd for itself.)
+    let room = size - size / 32;
+    let of_it = |d: &&Value| {
+        let n = d.get_str("name").unwrap_or_default();
+        n.strip_prefix(name).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    let all: Vec<&Value> = datasets.iter().filter(of_it).collect();
+    let dedup = |d: &&Value| d.at(&["properties", "dedup", "value"]).is_some_and(|v| v.as_str() != Some("off"));
+    if all.iter().any(dedup) {
+        return None;
+    }
+    let there = |d: &&&Value| {
+        let n = d.get_str("name").unwrap_or_default();
+        d.get_str("type") == Some("filesystem") && d.get_str("mounted") == Some("yes") && !hidden(n) && !elsewhere(d, n)
+    };
+    let need = all.iter().filter(there).filter_map(|d| d.get_u64("referenced")).fold(0, u64::saturating_add);
+    (need > room).then(|| {
+        format!(
+            "ZFS pool {name}: its files may share room (copies made by `cp` on ZFS 2.2 or newer, or `zfs clone`), and a restore writes each in full: they may need about {}, and the pool has {}. On disks of the same size the restore may run out of room, after the disks are erased. Restore to bigger disks, or delete copies, then dump and back up again",
+            human(need),
+            human(room)
+        )
+    })
+}
+
+/// The commands that give the dataset HERE what the dump has of DS's quotas
+/// for users, groups and projects and of its `zfs allow` permissions
+/// (report/zfs_rules.rs).  By number: the system this runs on has other names.
+pub(crate) fn rule_cmds(ds: &Value, here: &str) -> Vec<Cmd> {
+    let list = |k: &str| ds.arr_at(&[k]).to_vec();
+    let mut sets = Vec::new();
+    for q in list("quotas") {
+        let Some(kind) = s(&q, "type").filter(|k| matches!(k.as_str(), "user" | "group" | "project")) else {
+            continue;
+        };
+        let Some(who) = num(&q, "id").map(|n| n.to_string()).or_else(|| s(&q, "sid")) else {
+            continue;
+        };
+        for (of, prop) in [("bytes", "quota"), ("objects", "objquota")] {
+            if let Some(n) = num(&q, of).filter(|n| *n > 0) {
+                sets.push(format!("{kind}{prop}@{who}={n}"));
+            }
+        }
+    }
+    let mut out: Vec<Cmd> = Vec::new();
+    // (A few at a time: a server's home directories can have thousands.)
+    for some in sets.chunks(100) {
+        let mut a = vec!["zfs", "set"];
+        a.extend(some.iter().map(String::as_str));
+        a.push(here);
+        out.push(Cmd::new(&a));
+    }
+    if let Some(c) = out.first_mut() {
+        c.why = Some("the source's quotas for users, groups and projects, by number; now, so that the restore's own writes didn't count".into());
+    }
+    // (By themselves: a ZFS before 2.4 refuses them, and all that is set with
+    // them.)
+    let defaults = list("default_quotas");
+    let defaults: Vec<String> = defaults
+        .iter()
+        .filter_map(|q| s(q, "property").filter(|p| p.starts_with("default")).zip(num(q, "value")))
+        .map(|(p, n)| format!("{p}={n}"))
+        .collect();
+    if !defaults.is_empty() {
+        let mut a = vec![here];
+        a.extend(defaults.iter().map(String::as_str));
+        out.push(Cmd::script(DEFAULTS, &a).warns().why("the source's default quotas (ZFS 2.4)"));
+    }
+    let mut allows: Vec<(bool, Cmd)> = Vec::new();
+    for r in list("allow") {
+        let (Some(scope), Some(perms)) = (s(&r, "scope"), s(&r, "permissions")) else {
+            continue;
+        };
+        let mut a: Vec<String> = vec!["zfs".into(), "allow".into()];
+        match scope.as_str() {
+            "create" => a.push("-c".into()),
+            "set" => {
+                let Some(name) = s(&r, "name") else {
+                    continue;
+                };
+                a.extend(["-s".into(), name]);
+            }
+            _ => {
+                match scope.as_str() {
+                    "local" => a.push("-l".into()),
+                    "descendent" => a.push("-d".into()),
+                    _ => {}
+                }
+                match (s(&r, "type").as_deref(), num(&r, "id")) {
+                    (Some("everyone"), _) => a.push("-e".into()),
+                    (Some("user"), Some(id)) => a.extend(["-u".into(), id.to_string()]),
+                    (Some("group"), Some(id)) => a.extend(["-g".into(), id.to_string()]),
+                    // (No number: the dump said so.)
+                    _ => continue,
+                }
+            }
+        }
+        a.extend([perms, here.to_string()]);
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        allows.push((scope != "set", Cmd::new(&a)));
+    }
+    // A set of permissions before those that name it.
+    allows.sort_by_key(|(later, _)| *later);
+    if let Some((_, c)) = allows.first_mut() {
+        c.why = Some("what the source's `zfs allow` let others do, by number".into());
+    }
+    out.extend(allows.into_iter().map(|(_, c)| c));
+    out
+}
+
+/// What the source had mounted of ZFS (`Builder::mounted`).
+pub(crate) struct Mounted {
+    /// (Source, path) of each mount that a later one hid.
+    hidden: std::collections::HashSet<(String, String)>,
+    /// `Builder::legacy_sources`, and its paths by dataset.
+    sources: Vec<(String, String)>,
+    at: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Builder<'_> {
@@ -314,6 +467,13 @@ impl Builder<'_> {
                 out.push(format!(
                     "ZFS dataset {n}: its mount point {mp:?} isn't a safe path under the target (it has a .. part): give it one without on the source (`zfs set mountpoint=`), then dump and back up again"
                 ));
+            }
+        }
+        for m in layout.arr(&["storage", "mounts"]) {
+            let source = m.get_str("source").unwrap_or_default();
+            let zfs = m.get_str("fstype") == Some("zfs") || source.starts_with("/dev/zvol/");
+            if let Some(at) = m.get_str("target").filter(|at| zfs && unsafe_path(at)) {
+                out.push(format!("{source:?} was mounted at {at:?}, which isn't a safe path under the target (it has a .. part)"));
             }
         }
         for b in layout.arr(&["storage", "backup_sources"]) {
@@ -671,15 +831,8 @@ impl Builder<'_> {
         let fs_flag = if self.illumos() { "-F" } else { "-t" };
         let mut out: Vec<(String, Cmd)> = Vec::new();
         let mut done: Vec<(String, String)> = Vec::new();
-        for b in self.layout.arr(&["storage", "backup_sources"]).to_vec() {
-            let (Some(path), Some(ds)) = (s(&b, "path"), s(&b, "source")) else {
-                continue;
-            };
-            if s(&b, "fstype").as_deref() != Some("zfs")
-                || b.get("from").is_none_or(Value::is_null)
-                || path == "/"
-                || !path.starts_with('/')
-            {
+        for (path, ds) in self.legacy_sources().to_vec() {
+            if path == "/" || !path.starts_with('/') {
                 continue;
             }
             if self.dataset_mountpoint(&ds).as_deref() != Some("legacy")
@@ -717,6 +870,135 @@ impl Builder<'_> {
             }
         }
         out
+    }
+
+    /// The ZFS volume whose UFS SPEC, /dev/zvol/VOLUME, is, where the dump has
+    /// what it takes to make it again (`ufs`).
+    pub(crate) fn zvol_ufs(&self, spec: &str) -> Option<String> {
+        let all = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
+        let own = spec.strip_prefix("/dev/zvol/");
+        let is = |d: &&Value| {
+            let named = |u: &Value| u.arr_at(&["names"]).iter().any(|n| n.as_str() == Some(spec));
+            let ufs = d.get("ufs").filter(|u| !u.is_null());
+            ufs.is_some_and(|u| own.is_some_and(|n| d.get_str("name") == Some(n)) || named(u))
+        };
+        all.iter().find(is).and_then(|d| s(d, "name"))
+    }
+
+    /// What becomes of the ZFS volume NAME (DS), which has a UFS.
+    pub(crate) fn zvol_ufs_said(&self, ds: &Value, name: &str) -> String {
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let its = |i: &usize| {
+            let spec = s(&mounts[*i], "source").unwrap_or_default();
+            self.zvol_ufs(&spec).as_deref() == s(ds, "name").as_deref()
+        };
+        let its: Vec<usize> = (0..mounts.len()).filter(its).collect();
+        // (As load/zfslost.rs has it, which refuses to erase one that is hidden.)
+        if its.iter().any(|i| !crate::other::freebsd::is_covered(mounts, *i)) {
+            format!("ZFS volume {name}: its UFS is made again on it, and gets its files back")
+        } else if let Some(i) = its.last() {
+            let (at, spec) = (s(&mounts[*i], "target").unwrap_or_default(), s(&mounts[*i], "source").unwrap_or_default());
+            // (`zvol_mounts` mounts it then.)
+            let instead = if self.was_hidden(&spec, &at) {
+                String::new()
+            } else {
+                format!(", and what the backup has at {at}, the other mount's files, goes into it instead")
+            };
+            format!("ZFS volume {name}: its UFS is made again on it, but without its files: another mount hid it when the dump was made, so the backup has none of them{instead} (to have them, unmount what hides it, then dump and back up again)")
+        } else {
+            format!("ZFS volume {name}: its UFS is made again on it, but comes back empty: it wasn't mounted when the dump was made, so the backup has none of its files (to have them, mount it, then dump and back up again)")
+        }
+    }
+
+    /// The UFSes on ZFS volumes the source had mounted, where it had them.
+    pub(crate) fn zvol_mounts(&self) -> Vec<(String, Cmd)> {
+        let t = &self.opts.target;
+        let one = |m: &Value| {
+            let (at, spec) = (s(m, "target")?, s(m, "source")?);
+            let name = self.zvol_ufs(&spec).filter(|_| safe_target_subpath(&at) && !self.was_hidden(&spec, &at))?;
+            let dev = format!("/dev/zvol/{}", self.zname(&name));
+            Some((at.clone(), Cmd::new(&["mount", "-t", "ufs", &dev, &format!("{t}{at}")])))
+        };
+        self.layout.arr(&["storage", "mounts"]).iter().filter_map(one).collect()
+    }
+
+    /// Whether a later mount hid what the `FreeBSD` source had of SOURCE, a
+    /// device or a dataset, at AT (`freebsd::hidden_mounts`): what the backup
+    /// has there is the other's, so it isn't mounted there for the restore.
+    pub(crate) fn was_hidden(&self, source: &str, at: &str) -> bool {
+        self.mounted().hidden.contains(&(source.to_string(), at.to_string()))
+    }
+
+    /// Whether the source's OpenZFS meant attributes in directories by
+    /// `xattr=on` of DS: 2.2 and older do; 2.3 and newer mean `sa` (2.3 even
+    /// says "on" of a dataset set to `sa`, 2.4 says "sa").  The dump has no
+    /// version, but the features that the source's ZFS knew, set or not:
+    /// `longname` came with that change, both first in 2.3.0-rc1.  (Not
+    /// `fast_dedup` or `raidz_expansion`: TrueNAS 24.10's 2.2.99 has them, and
+    /// means directories.)  No features (none listed): not known, so false,
+    /// and "on" stays "on".
+    pub(crate) fn xattr_on_was_dir(&self, ds: &str) -> bool {
+        let pool = ds.split('/').next().unwrap_or_default();
+        let pools = self.layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+        let features = pools
+            .iter()
+            .find(|p| p.get_str("name") == Some(pool))
+            .and_then(|p| p.get("features")?.as_object());
+        features.is_some_and(|f| !f.is_empty() && !f.iter().any(|(k, _)| k == "longname"))
+    }
+
+    /// The source's mounts but those of a disk left out: they cover nothing
+    /// here, as the restore puts their files where they would be seen.
+    pub(crate) fn mounts_here(&self) -> Vec<Value> {
+        self.layout.arr(&["storage", "mounts"]).iter().filter(|m| self.is_here(m)).cloned().collect()
+    }
+
+    /// Whether M, one of the source's mounts, isn't of a disk left out.
+    pub(crate) fn is_here(&self, m: &Value) -> bool {
+        s(m, "device").is_none_or(|d| self.names.src_of_path(&d).is_some())
+    }
+
+    /// `Mounted`, worked out once: each dataset asks, and a server has
+    /// thousands.
+    fn mounted(&self) -> &Mounted {
+        self.zfs_mounted.get_or_init(|| {
+            let mut hidden = std::collections::HashSet::new();
+            if self.fam == Some(crate::other::Family::FreeBsd) {
+                for (m, _) in crate::other::freebsd::hidden_mounts(&self.mounts_here()) {
+                    hidden.extend(s(m, "source").zip(s(m, "target")));
+                }
+            }
+            let sources = self.zfs_sources(&hidden);
+            let mut at: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+            for (p, ds) in &sources {
+                at.entry(ds.clone()).or_default().push(p.clone());
+            }
+            Mounted { hidden, sources, at }
+        })
+    }
+
+    /// (Path, dataset) of the ZFS file systems the backup has at the path
+    /// the source had them mounted at: the dump's backup sources, or on
+    /// `FreeBSD`, whose dump lists none, its mounts (fstab's `zroot/data
+    /// /data zfs`, a jail's, one mounted by hand).  Not a mounted snapshot
+    /// (`zroot/data@old`), which is no dataset to restore into.
+    pub(crate) fn legacy_sources(&self) -> &[(String, String)] {
+        &self.mounted().sources
+    }
+
+    fn zfs_sources(&self, hidden: &std::collections::HashSet<(String, String)>) -> Vec<(String, String)> {
+        let of = |v: &Value, path: &str| Some((s(v, path)?, s(v, "source")?));
+        let zfs = |v: &&Value| s(v, "fstype").as_deref() == Some("zfs");
+        if self.fam == Some(crate::other::Family::FreeBsd) {
+            let mounts = self.layout.arr(&["storage", "mounts"]);
+            let seen = |(p, ds): &(String, String)| {
+                safe_target_subpath(p) && !ds.contains('@') && !hidden.contains(&(ds.clone(), p.clone()))
+            };
+            return mounts.iter().filter(zfs).filter_map(|m| of(m, "target")).filter(seen).collect();
+        }
+        let sources = self.layout.arr(&["storage", "backup_sources"]);
+        let from = |b: &&Value| b.get("from").is_some_and(|f| !f.is_null());
+        sources.iter().filter(zfs).filter(from).filter_map(|b| of(b, "path")).collect()
     }
 
     /// Whether this layout's BEs come back filled (it has BE sources, or
@@ -917,6 +1199,19 @@ impl Builder<'_> {
         }))
     }
 
+    /// Where the source had the dataset DS mounted, when that isn't at its
+    /// mountpoint MP: a jail's (its mountpoint is a path in the jail), a boot
+    /// environment's by `bectl mount`, one mounted by hand.  Also a jailed
+    /// one's at MP: `zfs mount` refuses those outside a jail.
+    pub(crate) fn mounted_elsewhere(&self, ds: &Value, mp: &str) -> Option<String> {
+        let name = s(ds, "name")?;
+        let jailed = ds.at(&["properties", "jailed", "value"]).or_else(|| ds.at(&["properties", "zoned", "value"]));
+        let jailed = jailed.and_then(Value::as_str) == Some("on");
+        let at = self.mounted().at.get(&name)?;
+        let first = at.iter().find(|p| *p == mp).or_else(|| at.first())?;
+        (first.starts_with('/') && first != "/" && (jailed || first != mp)).then(|| first.clone())
+    }
+
     /// The datasets whose readonly=on was held back, made read-only again:
     /// the last of the boot stage, before close exports the pools.
     pub(crate) fn readonly_sets(&self) -> Vec<Cmd> {
@@ -929,6 +1224,39 @@ impl Builder<'_> {
             c.why = Some("readonly=on as on the source, held back until now so that the restore and this stage could write".into());
         }
         out
+    }
+
+    /// Restore globs leaving out `.zfs` of each ZFS dataset the source had
+    /// mounted with snapdir=visible (its own, or its nearest parent's): the
+    /// directory is listed there like any other, so a backup of the running
+    /// system has it, with a copy of the files for each snapshot, and a
+    /// restore stopped at it, after the wipe: the target's is ZFS's own, and
+    /// takes no directory.  Nothing else on ZFS can have that name there.
+    pub(crate) fn snapdir_globs(&self) -> Vec<String> {
+        let datasets = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
+        let own = |n: &str| {
+            let d = datasets.iter().find(|d| s(d, "name").as_deref() == Some(n))?;
+            d.at(&["properties", "snapdir", "value"]).and_then(Value::as_str)
+        };
+        let visible = |ds: &str| {
+            let up = std::iter::successors(Some(ds), |d| d.rsplit_once('/').map(|(up, _)| up));
+            up.filter_map(own).next() == Some("visible")
+        };
+        let mut at: Vec<String> = Vec::new();
+        for m in self.layout.arr(&["storage", "mounts"]) {
+            if s(m, "fstype").as_deref() != Some("zfs") {
+                continue;
+            }
+            if let (Some(p), Some(ds)) = (s(m, "target"), s(m, "source")) {
+                if p.starts_with('/') && !at.contains(&p) && visible(&ds) {
+                    at.push(p);
+                }
+            }
+        }
+        at.iter()
+            .map(|p| super::shared::glob_literal(p.trim_end_matches('/')))
+            .flat_map(|p| [format!("!{p}/.zfs/**"), format!("!{p}/.zfs")])
+            .collect()
     }
 
     /// Restore globs leaving out the backup sources --pools left untouched

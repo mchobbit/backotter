@@ -1184,6 +1184,18 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("a pool's space in use changes as the machine runs", out)
 
+    def test_a_pools_own_snapshots(self):
+        # A pool's own dataset has usedbysnapshots where its snapshots hold anything:
+        # none do on the restored system, as they aren't restored.
+        src, dst = self.dump(), self.dump()
+        for d in (src, dst):
+            d["storage"]["zfs"]["tools"]["datasets"] = [{"name": "rpool", "used": 9, "quota": "none"}]
+        src["storage"]["zfs"]["tools"]["datasets"][0]["usedbysnapshots"] = 5
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        dst["storage"]["zfs"]["tools"]["datasets"][0]["quota"] = "5"
+        self.assertEqual(self.judge(src, dst)[0], 1)
+
     def test_size_compared(self):
         src, dst = self.dump(), self.dump()
         dst["storage"]["zfs"]["tools"]["imported_pools"][0]["size"] = 2000
@@ -1276,6 +1288,194 @@ class PoolFigures(unittest.TestCase):
         rc, out = self.judge(src, esp(self.dump(), "AwQF", 2, 4, label="OTHER"))
         self.assertEqual(rc, 1, out)
         self.assertIn("storage.disks.0.partitions.0.content.label", out)
+
+
+class ZfsLeftOut(unittest.TestCase):
+    """2026-12-28 (freebsd14, HoltTest1): a ZFS file system that the source's
+    dump names as not in the backup comes back empty: its objects may fall to
+    two, and the warning naming it may go.  Nothing else of either may."""
+
+    judge = PoolFigures.judge
+    BE = ("ZFS boot environments that weren't the running one when the dump was made, so the backup has none of their files: %s; "
+          "they are made empty, so none of them can be started (to have one, start it, and dump and back up that too)")
+    DATA = ("ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: %s; "
+            "they are made empty (mount them, or load their keys and mount them, and dump and back up again to have them)")
+    FULL = {"z/ROOT/14.5-p3 old": 21939, "z/ROOT/b": 19304, "z/data": 500, "z/ROOT": 2}
+
+    def dump(self, *warnings, **objects):
+        """The pool's unmounted file systems, each with OBJECTS (None: not
+        counted), beside a mounted one, and the WARNINGS."""
+        sets = [{"name": "z/ROOT/default", "type": "filesystem", "mounted": "yes", "referenced": 900000}]
+        sets += [{"name": n, "type": "filesystem", "mounted": "no", "referenced": 98304 if c == 2 else 800000, **({} if c is None else {"objects": c})}
+                 for n, c in dict(self.FULL, **objects.get("of", {})).items()]
+        return {"format": "bko-holt", "schema": 1, "warnings": list(warnings), "storage": {"zfs": {"tools": {"datasets": sets}}}}
+
+    def source(self):
+        self.bes, self.data = self.BE % "z/ROOT/14.5-p3 old (776 MiB), z/ROOT/b (551 MiB)", self.DATA % "z/data (1.5 MiB)"
+        return self.dump("another", self.data, self.bes, "a last one")
+
+    EMPTY = {"z/ROOT/14.5-p3 old": 2, "z/ROOT/b": 2, "z/data": 2}
+
+    def passes(self, src, dst):
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def fails(self, src, dst, *what):
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        for w in what:
+            self.assertIn("DIFF " + w, out)
+        return out
+
+    def test_named_ones_come_back_empty(self):
+        out = self.passes(self.source(), self.dump("another", "a last one", of=self.EMPTY))
+        self.assertIn("z/ROOT/14.5-p3 old 21939 -> 2, z/ROOT/b 19304 -> 2, z/data 500 -> 2", out)
+        self.assertEqual(out.count("a warning the restored dump has no more"), 2)
+        self.assertIn("0 differences", out)
+
+    def test_one_no_warning_names(self):
+        for left in ("bes", "data"):
+            src = self.source()
+            src["warnings"].remove(getattr(self, left))
+            self.fails(src, self.dump("another", "a last one", of=self.EMPTY), "storage.zfs.tools.datasets.")
+        out = self.fails(self.dump(), self.dump(of=self.EMPTY))
+        self.assertIn("3 differences", out)
+        # One whose name only begins like a named one's.
+        src = self.dump(self.BE % "z/ROOT/b (551 MiB)", of={"z/ROOT/b2": 700})
+        self.fails(src, self.dump(of={"z/ROOT/b": 2, "z/ROOT/b2": 2}), "storage.zfs.tools.datasets.5.objects: 700 -> 2")
+
+    def test_another_warning_missing(self):
+        out = self.fails(self.source(), self.dump("another", of=self.EMPTY), "warnings.1")
+        self.assertIn("1 differences", out)
+        self.fails(self.source(), self.dump("a last one", of=self.EMPTY), "warnings.0")
+        # Of the two, words added before or after them, or no list of names.
+        for w in ("x " + self.BE % "z/ROOT/b (1 MiB)", self.BE % "", self.BE % "z/ROOT/b", "ZFS boot environments: z/ROOT/b (1 MiB); they are made empty"):
+            self.fails(self.dump(w), self.dump(of={"z/ROOT/b": 2}), "warnings.0", "storage.zfs.tools.datasets.2.objects")
+        # And one that only the restored dump has.
+        self.fails(self.source(), self.dump("another", "a last one", "new", of=self.EMPTY), "warnings.2")
+
+    def test_the_warning_missing_with_files_still_counted(self):
+        for n in (3, 19000, 19304, 19305):
+            self.fails(self.source(), self.dump("another", "a last one", of=dict(self.EMPTY, **{"z/ROOT/b": n})), "warnings.")
+        # A named dataset gone, or mounted.
+        dst = self.dump("another", "a last one", of=self.EMPTY)
+        dst["storage"]["zfs"]["tools"]["datasets"][2]["mounted"] = "yes"
+        self.fails(self.source(), dst, "warnings.", "storage.zfs.tools.datasets.2.mounted")
+        src = self.dump(self.BE % "z/ROOT/gone (1 MiB)")
+        self.fails(src, self.dump(), "warnings.0")
+
+    def test_a_small_change_counts_too(self):
+        # (Only an unmounted file system has objects, and nothing writes there.)
+        for n in (499, 501, 3):
+            self.fails(self.dump(), self.dump(of={"z/data": n}), "storage.zfs.tools.datasets.3.objects: 500")
+        self.fails(self.source(), dict(self.source(), storage=self.dump(of={"z/data": 499})["storage"]), "storage.zfs.tools.datasets.3.objects")
+        self.fails(self.dump(), self.dump(of={"z/ROOT": 1}), "storage.zfs.tools.datasets.4.objects: 2 -> 1")
+
+    def test_more_than_the_warning_names(self):
+        many = {f"z/ROOT/m{i:02}": 100 + i for i in range(13)}
+        said = self.BE % (", ".join(f"{n} (1 MiB)" for n in list(many)[:10]) + " and %d more")
+        gone = dict.fromkeys(many, 2)
+        base = {"z/ROOT/14.5-p3 old": 2, "z/ROOT/b": 2, "z/data": 2}
+        dst = self.dump(of={**base, **gone})
+        self.assertIn("z/ROOT/m12 112 -> 2", self.passes(self.dump(said % 3, of={**base, **many}), dst))
+        # One more with files than it says, or one fewer: not what it tells of.
+        self.fails(self.dump(said % 2, of={**base, **many}), dst, "warnings.0", "storage.zfs.tools.datasets.17.objects: 112 -> 2")
+        self.fails(self.dump(said % 4, of={**base, **many}), dst, "warnings.0")
+        # An unnamed one that kept some.
+        self.fails(self.dump(said % 3, of={**base, **many}), self.dump(of={**base, **gone, "z/ROOT/m12": 50}), "warnings.0", "storage.zfs.tools.datasets.17.objects: 112 -> 50")
+
+    def test_one_whose_files_arent_counted(self):
+        # Its key isn't loaded: as big as the pool's emptiest is empty.
+        src, dst = (self.dump(*w, of={"z/data": None}) for w in ((self.DATA % "z/data (1 MiB)",), ()))
+        self.fails(src, dst, "warnings.0")
+        dst["storage"]["zfs"]["tools"]["datasets"][3]["referenced"] = 98304
+        self.passes(src, dst)
+
+    def test_a_source_from_before_the_count(self):
+        # Nothing to compare there; the other way about it counts.
+        src, dst = self.dump(of=dict.fromkeys(self.FULL)), self.dump(of=self.EMPTY)
+        self.assertIn("a field bko-holt began recording after the source's dump was made", self.passes(src, dst))
+        self.fails(dst, src, "storage.zfs.tools.datasets.1.objects: 2")
+
+    def test_the_words_are_bko_holts(self):
+        with open(os.path.join(HERE, "../../holt/src/report/zfs.rs"), encoding="utf-8") as f:
+            text = f.read()
+        for w in (self.BE, self.DATA):
+            self.assertIn('"' + w.replace("%s", "{}") + '"', text)
+
+
+class BtrfsLeftOut(unittest.TestCase):
+    """2026-12-31 (leap16, tumbleweed): a btrfs subvolume that the source's
+    dump names as not in the backup comes back with no files, so the warning
+    naming it goes.  No other warning may."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+    UUID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    ONE = ("btrfs %s: its subvolume %s was mounted nowhere: no backup of files has what is in it, and a restore makes it empty; "
+           "if there are files in it, mount it, then dump and back up again, or back it up another way")
+    MANY = ("btrfs %s: its subvolumes %s were mounted nowhere: no backup of files has what is in them, and a restore makes them empty; "
+            "if there are files in them, mount them, then dump and back up again, or back them up another way")
+
+    def source(self, warning=None, **subvolumes):
+        """btrfs_root_guest with SUBVOLUMES that no mount shows (whether each has files)."""
+        d = btrfs_root_guest()
+        fs = d["storage"]["btrfs"][0]
+        for i, (name, files) in enumerate(subvolumes.items()):
+            fs["subvolumes"].append({"id": 300 + i, "path": f"<FS_TREE>/{name}", "parent_uuid": None, "readonly": False, "properties": None,
+                                     "space": {"live": False, "seen": False, "full_bytes": 0, "has_files": files}})
+        d["warnings"] = ["another", warning or self.ONE % (self.UUID, "top")]
+        return d
+
+    def restored(self, src, *warnings, files=False):
+        d = copy.deepcopy(src)
+        for s in d["storage"]["btrfs"][0]["subvolumes"]:
+            if "space" in s:
+                s["space"]["has_files"] = files
+        d["warnings"] = ["another", *warnings]
+        return d
+
+    def test_a_named_one_comes_back_empty(self):
+        src = self.source(top=True)
+        self.assertIn("having no files now: btrfs", self.good(src, self.restored(src)))
+        src = self.source(self.MANY % (self.UUID, "top, two"), top=True, two=True)
+        self.assertIn("having no files now: btrfs", self.good(src, self.restored(src)))
+
+    def test_the_same_warning_on_both_sides(self):
+        src = self.source(top=True)
+        self.assertNotIn("has no more", self.good(src, copy.deepcopy(src)))
+
+    def test_one_that_still_has_files(self):
+        src = self.source(top=True)
+        for files in (True, None):
+            self.assertIn("DIFF warnings", self.bad(src, self.restored(src, files=files)))
+
+    def test_one_the_restored_dump_lacks(self):
+        src = self.source(top=True)
+        dst = self.restored(src)
+        dst["storage"]["btrfs"][0]["subvolumes"].pop()
+        self.assertIn("DIFF warnings", self.bad(src, dst))
+
+    def test_one_the_source_doesnt_bear_out(self):
+        for src in (self.source(top=False), self.source(self.ONE % (self.UUID, "other"), top=True), self.source(self.ONE % ("another-uuid", "top"), top=True)):
+            self.assertIn("DIFF warnings", self.bad(src, self.restored(src)))
+
+    def test_other_warnings_count(self):
+        src = self.source(top=True)
+        dst = self.restored(src)
+        dst["warnings"] = []
+        self.assertIn('DIFF warnings.0: "another"', self.bad(src, dst))
+        self.assertIn("DIFF warnings", self.bad(src, self.restored(src, "a new one")))
+        src = self.source(self.MANY % (self.UUID, "top, two, three, four, five and 1 more"), top=True, two=True, three=True, four=True, five=True, six=True)
+        self.assertIn("DIFF warnings", self.bad(src, self.restored(src)))
+
+    def test_reformatted(self):
+        src = self.source(top=True)
+        dst = reformatted(src)
+        dst["warnings"] = ["another"]
+        self.assertIn("being ext4 now (--reformat)", self.good(src, dst, "--reformat", "/=ext4"))
+        self.assertIn("DIFF warnings", self.bad(src, dst))
+
 
 class Fs(unittest.TestCase):
     """judge.py fs over an ostree repository's links (kinoite44, B6)."""
@@ -1627,6 +1827,68 @@ class FsLimine(unittest.TestCase):
         rc, out = self.judge(self.SRC, a)
         self.assertEqual(rc, 1, out)
         self.assertIn(f"DIFF missing: 1: boot/{self.M}/linux-cachyos/initramfs", out)
+
+
+class FsPacmanKeyring(unittest.TestCase):
+    """judge.py fs over a keyring of pacman's whose trust database came due
+    (cachyos-zfs, t2h-20261231T1208-8ccf): limine-mkinitcpio-hook's pacman in
+    load's boot stage has gpg write trustdb.gpg and pubring.gpg again."""
+
+    G = "etc/pacman.d/gnupg"
+    SRC = {"usr/bin/limine-mkinitcpio": meta("file"), G: meta("dir"),
+           f"{G}/pubring.gpg": meta("file", sha256="a1", mtime=20), f"{G}/pubring.gpg~": meta("file", sha256="a0", mtime=10),
+           f"{G}/trustdb.gpg": meta("file", sha256="b1", mtime=21, size=13440), f"{G}/gpg.conf": meta("file")}
+    CHECKED = {G: {"mtime": 91}, f"{G}/pubring.gpg": {"mtime": 90}, f"{G}/pubring.gpg~": {"sha256": "a1", "mtime": 20},
+               f"{G}/trustdb.gpg": {"sha256": "b2", "mtime": 91}}
+
+    judge = Fs.judge
+
+    def changed(self, changes, src=None):
+        src = src or self.SRC
+        a = copy.deepcopy(src)
+        for p, kw in changes.items():
+            a[p].update(kw)
+        return self.judge(src, a)
+
+    def but(self, name, **kw):
+        """CHECKED, with the file NAME of the keyring changed by KW too."""
+        p = f"{self.G}/{name}"
+        return self.changed({**self.CHECKED, p: {**self.CHECKED.get(p, {}), **kw}})
+
+    def test_gpgs_own_check_is_the_boot_stages(self):
+        rc, out = self.changed(self.CHECKED)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("DIFF", out)
+        self.assertIn("boot stage (gpg checks pacman's trust database again once its date has passed, as limine-mkinitcpio-hook runs pacman): 6: ", out)
+
+    def test_the_trust_database_alone(self):
+        rc, out = self.changed({p: kw for p, kw in self.CHECKED.items() if "pubring" not in p})
+        self.assertEqual(rc, 0, out)
+
+    def test_other_bytes_still_count(self):
+        for name, kw in (("pubring.gpg", {"sha256": "ff"}), ("pubring.gpg~", {"sha256": "ff"}), ("pubring.gpg~", {"mtime": 5}),
+                         ("trustdb.gpg", {"size": 13400}), ("trustdb.gpg", {"size": 13441}), ("trustdb.gpg", {"mtime": 3}),
+                         ("trustdb.gpg", {"sha256": "b1"})):
+            with self.subTest(name=name, **kw):
+                rc, out = self.but(name, **kw)
+                self.assertEqual(rc, 1, out)
+                self.assertRegex(out, rf"DIFF (content|mtime): .*{self.G}/{re.escape(name)}")
+
+    def test_modes_owners_and_the_other_files_still_count(self):
+        rc, out = self.but("trustdb.gpg", mode=0o600)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF mode: 1: {self.G}/trustdb.gpg", out)
+        rc, out = self.but("pubring.gpg", uid=1000)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF owner: 1: {self.G}/pubring.gpg", out)
+        rc, out = self.but("gpg.conf", sha256="ff")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 1: {self.G}/gpg.conf", out)
+
+    def test_only_where_the_boot_stage_runs_pacman(self):
+        rc, out = self.changed(self.CHECKED, {p: e for p, e in self.SRC.items() if not p.startswith("usr/")})
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF content: 2: {self.G}/pubring.gpg~, {self.G}/trustdb.gpg", out)
 
 
 class FsObarun(unittest.TestCase):

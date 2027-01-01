@@ -35,10 +35,10 @@ and rustic, each tool's output kept only where the line is ours.
 | `rust/baseline.txt` | The last `--baseline` run's summary: commits, toolchains, per crate, target and tool the counts on our lines, top lints and files, holt's tests, step times and memory |
 
 - **Targets** (`--targets`, default all): `linux`, `musl`, `aarch64-musl`,
-  `freebsd`, `netbsd`, `illumos` with rustup's std (1.94.1); `openbsd`,
+  `freebsd`, `netbsd`, `illumos` with rustup's std (1.95.0); `openbsd`,
   `dragonfly`, `haiku`, which rustup has no std for, with
   nightly-2026-10-31's clippy and `-Zbuild-std` (a check build, nothing
-  linked: newer clippy, so a few lints 1.94.1 lacks).  holt gets every
+  linked: newer clippy, so a few lints 1.95.0 lacks).  holt gets every
   target, rustic_core all but the musl two (its lib only, off Linux), rustic
   linux only.  A cross target's build scripts (zstd-sys's C) compile with the
   host's `cc` and `ar` (`CC_T`, `AR_T`): NetBSD's and illumos' found no
@@ -48,8 +48,9 @@ and rustic, each tool's output kept only where the line is ours.
   clippy as the separate `rust-clippy` package, which `install_tools` in
   `stick/openbsd/build-rustic.sh` doesn't add); Haiku's `rust_bin` (whether
   it carries `cargo-clippy` is not checked); DragonFly has no native build at
-  all (dports' Rust is 1.85.1, too old for rustic; `stick/dragonfly/
-  build-rustic.sh` cross-builds with the same nightly).  A native mode would
+  all (dports' Rust was 1.85.1, too old for rustic, and is 1.98.1 now, but no
+  native build has been tried; `stick/dragonfly/build-rustic.sh`
+  cross-builds with the same nightly).  A native mode would
   need clippy added to those guests' build images (`--setup`) and a lint
   step in `stick/build-rustic-native.sh` and `stick/haiku/build-rustic.sh`,
   which only build and smoke-test; the nightly check build above reads the
@@ -121,9 +122,9 @@ Chopin when Cinqcent can't.  Commands follow the projects' CI
   rustic_core fork's merge-base); the fork is pointed at the rustic_core fork
   tree of the same run with `stick/prep-rustic-src.sh`, as `build-round.sh`
   builds rustic-bko.
-- Rust 1.94.1, Chopin's: on Cinqcent, whose default stays 1.85.1 (stock
-  rustic needs 1.91), rustup's toolchain 1.94.1 (`rustup toolchain install
-  1.94.1 --profile minimal`, done 2026-11-04) through `RUSTUP_TOOLCHAIN`.
+- Rust 1.95.0 (`BKO_AUDIT_RUST`), rustup's toolchain of that name, through
+  `RUSTUP_TOOLCHAIN`, whatever the host's default is.  1.94.1 until
+  2026-12-28: `stock-baseline.txt` names the one its results were made with.
   The dev profile without debug info, not CI's `-r` (fat LTO for every
   test binary); doc tests are not in CI but are run.
 

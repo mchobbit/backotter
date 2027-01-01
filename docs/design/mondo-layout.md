@@ -1761,7 +1761,10 @@ What tells them:
   encrypted".  A name in `/dev/disk/by-id/dm-name-...` counts like the one in
   `/dev/mapper`, and so does an id in `dm-uuid-...`, but for LVM's.
   Without fdisk's list it is also more `dm-` devices in `/proc/partitions` than
-  there are volumes; with it nothing is counted, since it names each one.
+  there are volumes and mapped devices mounted by hand, each of these counted
+  once, at however many places it is.  What is over can also be Docker's pool or
+  another partition in a disk image: by its number nothing tells it from an
+  encrypted disk.  With the list nothing is counted, since it names each one.
   `GRUB_ENABLE_CRYPTODISK=y` only says that GRUB may open a disk, and elementary
   OS and Mageia set it on every machine.  It is a sign only if the backup has
   neither `/etc/crypttab` nor both `mount result:` and a list of the disks; then

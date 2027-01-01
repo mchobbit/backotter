@@ -100,8 +100,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... [--strict-note] [--load-wipes] RUN" >&2; exit 2; }
-# FreeBSD's load --erase is gpart destroy -F and a 1 MiB dd, which leaves
-# GELI's and ZFS's end-of-disk labels: the script's own wipe below stays.
+# FreeBSD's load --erase left GELI's and ZFS's end-of-disk labels until
+# 2026-12-28.  It clears the disk's two ends and the new partitions' places
+# now, not each old partition's ends: the script's own wipe below stays.
 if [[ $LOAD_WIPES == yes && -n $FREEBSD ]]; then
     echo "--load-wipes is Linux only: on FreeBSD the script wipes the disk itself" >&2
     exit 2
@@ -637,10 +638,12 @@ elif [[ -n $FREEBSD ]]; then
     busy=$(bsd_busy "$disk")
     [[ -z $busy ]] || die "still active on $disk: ${busy//$'\n'/; }; nothing has been erased"
     WIPED=yes
-    # load's --erase is gpart destroy -F and a 1 MiB dd: a GELI provider's
-    # metadata (its last sector), ZFS's labels L2 and L3 (the last 512 KiB)
-    # and the backup GPT would outlive it, and the new partitions, at the
-    # same offsets, would taste as the old ones.  So each partition's first.
+    # load's --erase was gpart destroy -F and a 1 MiB dd until 2026-12-28: a
+    # GELI provider's metadata (its last sector), ZFS's labels L2 and L3 (the
+    # last 512 KiB) and the backup GPT outlived it, and the new partitions, at
+    # the same offsets, tasted as the old ones.  It clears the disk's two ends
+    # and the new partitions' places now, but not the ends of an old partition
+    # that lay elsewhere.  So each partition's first.
     while read -r p _; do
         [[ -n $p ]] || continue
         if geli dump "/dev/$p" >/dev/null 2>&1; then must geli clear "/dev/$p"; fi
@@ -731,6 +734,7 @@ if [[ -n $FREEBSD ]]; then
     target_mounts=$(bsd_mounts | awk '$2 == "/mnt/bko-target" || index($2, "/mnt/bko-target/") == 1 { print $2, $4 }')
     while read -r m _; do
         [[ -n $m ]] || continue
+        m=$(bsd_path "$m")
         mount -u -o noatime "$m" || say "couldn't make $m noatime: the boot stage will take longer"
     done <<<"$target_mounts"
 else
@@ -754,6 +758,7 @@ if [[ -n $FREEBSD ]]; then
     while read -r m opts; do
         [[ -n $m ]] || continue
         case ,$opts, in *,noatime,*) continue ;; esac
+        m=$(bsd_path "$m")
         mount -u -o atime "$m" || say "couldn't put $m back to atime"
     done <<<"$target_mounts"
 else
@@ -899,6 +904,18 @@ if [[ ${#REFORMAT[@]} -gt 0 && -s $HOLT_RUN/restore.globs ]]; then
         changes=$((changes - left))
         say "$left removed under what --reformat left out of the restore (restore.globs: btrfs snapshots and aliases), not differences"
     fi
+fi
+# A UFS's soft-updates journal: load leaves the backup's out of the restore and
+# newfs made a new one (holt's journal_paths), so the diff lists it as changed.
+# Only at the root of a UFS mounted there.
+if [[ -n $FREEBSD ]]; then
+    while IFS= read -r at; do
+        at=$(sed 's/\\040/ /g' <<<"${at#/mnt/bko-target}")
+        if grep -qxF -e "M    \"${at:+${at#/}/}.sujournal\"" "$ATTEMPT/diff.txt"; then
+            changes=$((changes - 1))
+            say "/${at:+${at#/}/}.sujournal is the new file system's own journal, not a difference"
+        fi
+    done < <(bsd_mounts | awk '$3 == "ufs" && ($2 == "/mnt/bko-target" || index($2, "/mnt/bko-target/") == 1) { print $2 }')
 fi
 # bko-holt load's mount points for a second ZFS boot environment
 # (/run/bko-be/NAME or POOL/NAME, holt's zfs_be BE_DIR), made on the restored

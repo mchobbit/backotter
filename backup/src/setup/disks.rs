@@ -10,9 +10,11 @@
 //! Pure: the facts are gathered by the host.
 
 use crate::config::{LeftOut, LeftOutId};
-use crate::tree::others::{Facts, OWN_MOUNTS, waited_for};
+use crate::tree::others::{self, Facts, OWN_MOUNTS, waited_for};
 use crate::tree::sources::pool_of;
 use bko_holt::disksel::{Here, resolve};
+use bko_holt::mounts::{FstabEntry, Mount, is_layout_mount};
+use bko_holt::report::human;
 use bko_holt::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +37,7 @@ pub struct Fs {
 /// What setup does with a disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
-    /// The system needs it: recorded, can't be left out.
+    /// The system needs it (why): recorded, can't be left out.
     Needed(String),
     /// Another internal disk: recorded, or its file systems left out.
     Ask,
@@ -57,6 +59,134 @@ pub struct Disk {
     pub fss: Vec<Fs>,
 }
 
+/// The disks of FACTS that hold a file system the system mounts or fstab
+/// mounts at boot, each with its file systems, in kernel-name order; and
+/// the needed disks NEEDED (kernel name, why) among them, or added when
+/// no such file system is found on them.  The tool's own mounts are left
+/// out, and so is TARGET's file system (a local target, by UUID).
+pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) -> Vec<Disk> {
+    // autorewritten
+    let mut found = Found {
+        facts,
+        target,
+        by_disk: BTreeMap::new(),
+        seen: BTreeSet::new(),
+    };
+    // The mounts first: what is both mounted and in fstab is named by its
+    // mount.  Not so a ZFS dataset: it is listed twice, as `/tank/a` and as
+    // `fstab's /tank/a`.
+    for m in &facts.mounts {
+        if is_layout_mount(m) && !is_own_mount(m) {
+            let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
+            found.add(&m.target, &m.fstype, &m.source, &devs, false);
+        }
+    }
+    let waited: Vec<(&FstabEntry, Vec<String>)> = facts
+        .fstab
+        .iter()
+        .filter(|e| waited_for(e))
+        .map(|e| (e, facts.devices(&e.vfstype, &e.spec, None)))
+        .collect();
+    for (e, devs) in &waited {
+        let what = format!("fstab's {}", e.file);
+        found.add(&what, &e.vfstype, &e.spec, devs, true);
+    }
+
+    let mut by_disk = found.by_disk;
+    for (d, _) in needed {
+        by_disk.entry(d.clone()).or_default();
+    }
+    let fstab_disks: BTreeSet<String> = waited
+        .iter()
+        .flat_map(|(_, devs)| facts.disks_under(devs))
+        .collect();
+    // Internal, whatever sysfs says, when the boot waits for it.
+    let is_internal = |d: &str| {
+        let built_in = |x: &others::Disk| !(x.removable || x.usb || x.sd);
+        fstab_disks.contains(d) || facts.disks.get(d).is_some_and(built_in)
+    };
+    by_disk
+        .into_iter()
+        .map(|(name, fss)| Disk {
+            shown: shown(facts, &name),
+            serials: facts
+                .disks
+                .get(&name)
+                .map(others::Disk::serials)
+                .unwrap_or_default(),
+            serial: own_serial(facts, &name),
+            role: match needed.iter().find(|(d, _)| *d == name) {
+                Some((_, why)) => Role::Needed(why.clone()),
+                None if is_internal(&name) => Role::Ask,
+                None => Role::Removable,
+            },
+            fss,
+            name,
+        })
+        .collect()
+}
+
+/// Whether M is `OWN_MOUNTS` or under it.
+fn is_own_mount(m: &Mount) -> bool {
+    m.target
+        .strip_prefix(OWN_MOUNTS)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The file systems `survey` has found.
+struct Found<'a> {
+    facts: &'a Facts,
+    target: Option<&'a str>,
+    /// Each disk's, in the order found.
+    by_disk: BTreeMap<String, Vec<Fs>>,
+    /// Each disk with the key of every file system listed on it.
+    seen: BTreeSet<(String, String)>,
+}
+
+impl Found<'_> {
+    /// Lists the file system WHAT, of FSTYPE from SOURCE on block devices
+    /// DEVS, on each disk under them: once, or for ZFS once for each pool
+    /// and WHAT.  The target's isn't listed.
+    fn add(&mut self, what: &str, fstype: &str, source: &str, devs: &[String], waited_for: bool) {
+        // autorewritten
+        let uuid = devs.iter().find_map(|d| self.facts.uuid_of.get(d));
+        let is_target = |u: &String| self.target.is_some_and(|t| u.eq_ignore_ascii_case(t));
+        if uuid.is_some_and(is_target) {
+            return;
+        }
+        // One mounted at several places is listed once, but each dataset of
+        // a pool for itself.
+        let (id, key) = if fstype == "zfs" {
+            let key = format!("zfs:{}:{what}", pool_of(source));
+            (Some(pool_id(self.facts, source)), key)
+        } else if let Some(u) = uuid {
+            let key = format!("uuid:{}", u.to_lowercase());
+            (Some(LeftOutId::Uuid(u.clone())), key)
+        } else {
+            (None, format!("dev:{}", devs.join(",")))
+        };
+        let fs = Fs {
+            what: what.to_string(),
+            fstype: fstype.to_string(),
+            source: source.to_string(),
+            id,
+            waited_for,
+        };
+        for d in self.facts.disks_under(devs) {
+            let listed = self.by_disk.entry(d.clone()).or_default();
+            if self.seen.insert((d, key.clone())) {
+                listed.push(fs.clone());
+            } else if waited_for && fs.id.is_some() {
+                // fstab's line for a file system already listed mounted:
+                // it says whether the boot waits for it.
+                if let Some(first) = listed.iter_mut().find(|f| f.id == fs.id) {
+                    first.waited_for = true;
+                }
+            }
+        }
+    }
+}
+
 /// What the pool of dataset DS is left out by: its GUID, or its name when
 /// `zpool` gave none.
 fn pool_id(facts: &Facts, ds: &str) -> LeftOutId {
@@ -67,135 +197,22 @@ fn pool_id(facts: &Facts, ds: &str) -> LeftOutId {
     }
 }
 
-/// The disks of FACTS that hold a file system the system mounts or fstab
-/// mounts at boot, each with its file systems, in kernel-name order; and
-/// the needed disks NEEDED (kernel name, why) among them, or added when
-/// no such file system is found on them.  The tool's own mounts are left
-/// out, and so is TARGET's file system (a local target, by UUID).
-pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) -> Vec<Disk> {
-    let fstab_disks: BTreeSet<String> = facts
-        .fstab
-        .iter()
-        .filter(|e| waited_for(e))
-        .flat_map(|e| facts.disks_under(&facts.devices(&e.vfstype, &e.spec, None)))
-        .collect();
-    let mut by_disk: BTreeMap<String, Vec<Fs>> = BTreeMap::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut add = |what: String, fstype: &str, source: &str, devs: &[String], waited: bool| {
-        if devs.is_empty() {
-            return;
-        }
-        let uuid = devs.iter().find_map(|d| facts.uuid_of.get(d)).cloned();
-        if target.is_some_and(|t| uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(t))) {
-            return;
-        }
-        let id = if fstype == "zfs" {
-            Some(pool_id(facts, source))
-        } else {
-            uuid.map(LeftOutId::Uuid)
-        };
-        let key = match &id {
-            Some(LeftOutId::Dataset(p) | LeftOutId::Pool { name: p, .. }) => {
-                format!("zfs:{p}:{what}")
-            }
-            Some(
-                LeftOutId::Uuid(u) | LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. },
-            ) => {
-                format!("uuid:{}", u.to_lowercase())
-            }
-            None => format!("dev:{}", devs.join(",")),
-        };
-        for d in facts.disks_under(devs) {
-            if !seen.insert((d.clone(), key.clone())) {
-                // fstab's line for a file system already listed mounted:
-                // it says whether the boot waits for it.
-                if waited {
-                    if let Some(f) = by_disk
-                        .get_mut(&d)
-                        .and_then(|v| v.iter_mut().find(|f| f.id == id && id.is_some()))
-                    {
-                        f.waited_for = true;
-                    }
-                }
-                continue;
-            }
-            by_disk.entry(d).or_default().push(Fs {
-                what: what.clone(),
-                fstype: fstype.to_string(),
-                source: source.to_string(),
-                id: id.clone(),
-                waited_for: waited,
-            });
-        }
-    };
-    for m in &facts.mounts {
-        if !bko_holt::mounts::is_layout_mount(m)
-            || m.target == OWN_MOUNTS
-            || m.target.starts_with(&format!("{OWN_MOUNTS}/"))
-        {
-            continue;
-        }
-        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
-        add(m.target.clone(), &m.fstype, &m.source, &devs, false);
-    }
-    for e in facts.fstab.iter().filter(|e| waited_for(e)) {
-        let devs = facts.devices(&e.vfstype, &e.spec, None);
-        add(
-            format!("fstab's {}", e.file),
-            &e.vfstype,
-            &e.spec,
-            &devs,
-            true,
-        );
-    }
-    let mut names: BTreeSet<String> = by_disk.keys().cloned().collect();
-    names.extend(needed.iter().map(|(d, _)| d.clone()));
-    names
-        .into_iter()
-        .map(|name| {
-            let x = facts.disks.get(&name);
-            let role = match needed.iter().find(|(d, _)| *d == name) {
-                Some((_, why)) => Role::Needed(why.clone()),
-                None if fstab_disks.contains(&name)
-                    || x.is_some_and(|x| !(x.removable || x.usb || x.sd)) =>
-                {
-                    Role::Ask
-                }
-                None => Role::Removable,
-            };
-            Disk {
-                shown: shown(facts, &name),
-                serials: x
-                    .map(crate::tree::others::Disk::serials)
-                    .unwrap_or_default(),
-                serial: own_serial(facts, &name),
-                fss: by_disk.get(&name).cloned().unwrap_or_default(),
-                role,
-                name,
-            }
-        })
-        .collect()
-}
-
-/// `vdb (MODEL, 1 TiB, serial S)`.
+/// Disk D with what is known of it: `vdb (MODEL, 1 TiB, serial S)`.
 pub fn shown(facts: &Facts, d: &str) -> String {
-    let Some(x) = facts.disks.get(d) else {
+    // autorewritten
+    let Some(disk) = facts.disks.get(d) else {
         return d.to_string();
     };
-    let mut parts = Vec::new();
-    if let Some(m) = &x.model {
-        parts.push(m.clone());
-    }
-    if x.size_bytes > 0 {
-        parts.push(bko_holt::report::human(x.size_bytes));
-    }
-    if let Some(s) = &x.serial {
-        parts.push(format!("serial {s}"));
-    }
-    if parts.is_empty() {
+    let size = (disk.size_bytes > 0).then(|| human(disk.size_bytes));
+    let serial = disk.serial.as_ref().map(|s| format!("serial {s}"));
+    let known: Vec<String> = [disk.model.clone(), size, serial]
+        .into_iter()
+        .flatten()
+        .collect();
+    if known.is_empty() {
         d.to_string()
     } else {
-        format!("{d} ({})", parts.join(", "))
+        format!("{d} ({})", known.join(", "))
     }
 }
 
@@ -204,23 +221,21 @@ pub fn shown(facts: &Facts, d: &str) -> String {
 /// two disks here have (two cheap disks, an `NVMe` drive's namespaces, to
 /// each of which udev 257 gives an `ID_SERIAL` of its own).
 fn own_serial(facts: &Facts, d: &str) -> Option<String> {
+    // autorewritten
+    let serials = facts.disks.get(d)?.serials();
     let here: Vec<Here<'_>> = facts
         .disks
         .iter()
-        .map(|(name, x)| Here {
+        .map(|(name, disk)| Here {
             name,
-            serials: x.serials(),
+            serials: disk.serials(),
             parts: Vec::new(),
         })
         .collect();
-    // (The system is read only for a path, which a serial isn't.)
-    let found = |s: &str| resolve(&Sys::host(), "--only-disk", s, &here);
-    facts
-        .disks
-        .get(d)?
-        .serials()
-        .into_iter()
-        .find(|s| serial_ok(s) && found(s).as_deref() == Ok(d))
+    // The system is read only for a path, which a `serial_ok` one isn't.
+    let sys = Sys::host();
+    let finds_d = |s: &str| resolve(&sys, "--only-disk", s, &here).is_ok_and(|found| found == d);
+    serials.into_iter().find(|s| serial_ok(s) && finds_d(s))
 }
 
 /// How config.json records disk D (each run's `--only-disk`): its serial;
@@ -228,31 +243,28 @@ fn own_serial(facts: &Facts, d: &str) -> Option<String> {
 /// kernel name can change when disks are added or moved; bko-holt's
 /// `--only-disk` takes both).
 pub fn record_id(d: &Disk) -> (String, Option<String>) {
-    match &d.serial {
-        Some(s) => (s.clone(), None),
-        None => (
-            d.name.clone(),
-            Some(format!(
-                "{} has no serial{}: recorded by its kernel name {}, which can change when disks are added or moved (run setup again then)",
-                d.shown,
-                if d.serials.is_empty() {
-                    ""
-                } else {
-                    " of its own"
-                },
-                d.name
-            )),
-        ),
+    // autorewritten
+    if let Some(serial) = &d.serial {
+        return (serial.clone(), None);
     }
+    let of_its_own = if d.serials.is_empty() {
+        ""
+    } else {
+        " of its own"
+    };
+    let line = format!(
+        "{} has no serial{of_its_own}: recorded by its kernel name {}, which can change when disks are added or moved (run setup again then)",
+        d.shown, d.name
+    );
+    (d.name.clone(), Some(line))
 }
 
 /// A serial `--only-disk` can be given: printable (a space in it too), and
 /// not one it would take for a path.
 fn serial_ok(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
+    (1..=128).contains(&s.len())
         && !s.starts_with('/')
-        && s.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        && s.bytes().all(|b| matches!(b, b' '..=b'~'))
 }
 
 /// What one disk's answer was.
@@ -267,6 +279,7 @@ pub enum Choice {
 /// name, `/dev/` path or a by-id link the facts can't check (taken as its
 /// serial's: `ata-MODEL_SERIAL`, `virtio-SERIAL`).
 pub fn names_disk(e: &str, d: &Disk) -> bool {
+    // autoreviewed: original kept
     e == d.name
         || e.strip_prefix("/dev/") == Some(d.name.as_str())
         || d.serials.iter().any(|s| {
@@ -282,6 +295,7 @@ pub fn names_disk(e: &str, d: &Disk) -> bool {
 /// Whether answer entry E names file system F: its mount point, its
 /// UUID, or its ZFS pool.
 pub fn names_fs(e: &str, f: &Fs) -> bool {
+    // autoreviewed: original kept
     let point = f.what.strip_prefix("fstab's ").unwrap_or(&f.what);
     e == point
         || match &f.id {
@@ -303,6 +317,7 @@ pub fn names_fs(e: &str, f: &Fs) -> bool {
 /// A file system with no UUID: it can't be left out, so the disk must be
 /// recorded.
 pub fn leave_out(d: &Disk) -> Result<(Vec<LeftOut>, Vec<String>), String> {
+    // autoreviewed: original kept
     let mut out: Vec<LeftOut> = Vec::new();
     let mut said = Vec::new();
     for f in &d.fss {
@@ -340,6 +355,7 @@ pub(crate) mod tests {
     use bko_holt::mounts::{FstabEntry, Mount};
 
     pub(crate) fn mount(target: &str, fstype: &str, source: &str, devno: &str) -> Mount {
+        // autorewritten
         Mount {
             id: 1,
             parent: 0,
@@ -368,6 +384,7 @@ pub(crate) mod tests {
     /// and fstab's /data without nofail), sdc a USB drive (the target),
     /// vdd an internal ZFS disk (pool tank), vde internal with no serial.
     pub(crate) fn facts() -> Facts {
+        // autorewritten
         let mut f = Facts::default();
         let disk = |removable: bool, usb: bool, serial: Option<&str>| FDisk {
             removable,
@@ -422,92 +439,256 @@ pub(crate) mod tests {
         vec![("vda".into(), "/ is on it".into())]
     }
 
-    #[test]
-    fn disks_by_role() {
-        let d = survey(&facts(), &needed(), Some("U-SDC1"));
-        let names: Vec<&str> = d.iter().map(|x| x.name.as_str()).collect();
-        // sdc holds only the target: not listed.
-        assert_eq!(names, ["vda", "vdb", "vdd", "vde"]);
-        assert_eq!(d[0].role, Role::Needed("/ is on it".into()));
-        assert_eq!(d[0].fss.len(), 2);
-        assert_eq!(d[1].role, Role::Ask);
-        assert_eq!(d[1].shown, "vdb (M, 1 GiB, serial SB)");
-        let srv = &d[1].fss[0];
-        assert_eq!(srv.what, "/srv");
-        assert!(srv.waited_for, "fstab's /srv line marks the mounted one");
-        assert_eq!(d[1].fss[1].what, "fstab's /data");
-        assert_eq!(d[1].fss.len(), 2);
-        // The pool once per dataset mounted, each named by the pool, and
-        // by its GUID (QA 22: another may have its name later).
-        let mut f = facts();
-        f.pool_guids.insert("tank".into(), "77".into());
-        let by_guid = survey(&f, &needed(), Some("U-SDC1"));
-        let pool = LeftOutId::Pool {
-            name: "tank".into(),
-            guid: "77".into(),
-        };
-        for (d, id) in [(&d, LeftOutId::Dataset("tank".into())), (&by_guid, pool)] {
-            let ids: Vec<_> = d[2].fss.iter().map(|f| f.id.clone()).collect();
-            assert_eq!(ids, [Some(id.clone()), Some(id)]);
-            assert!(names_fs("tank", &d[2].fss[1]));
+    /// With sdc's file system the target.
+    fn surveyed(f: &Facts) -> Vec<Disk> {
+        survey(f, &needed(), Some("u-sdc1"))
+    }
+
+    fn names(disks: &[Disk]) -> Vec<&str> {
+        disks.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    fn named<'a>(disks: &'a [Disk], name: &str) -> &'a Disk {
+        let found = disks.iter().find(|d| d.name == name);
+        found.unwrap_or_else(|| panic!("no {name} in {disks:?}"))
+    }
+
+    /// Each file system of D, and whether the boot waits for it.
+    fn rows(d: &Disk) -> Vec<(&str, bool)> {
+        let fss = d.fss.iter();
+        fss.map(|f| (f.what.as_str(), f.waited_for)).collect()
+    }
+
+    fn uuid(u: &str) -> LeftOutId {
+        LeftOutId::Uuid(u.into())
+    }
+
+    fn pool(name: &str, guid: &str) -> LeftOutId {
+        LeftOutId::Pool {
+            name: name.into(),
+            guid: guid.into(),
         }
-        // Without the target named, the USB drive is listed, removable.
-        let d = survey(&facts(), &needed(), None);
-        let sdc = d.iter().find(|x| x.name == "sdc").unwrap();
-        assert_eq!(sdc.role, Role::Removable);
-        assert_eq!(sdc.fss.len(), 1, "{:?}", sdc.fss);
+    }
+
+    fn fs(what: &str, id: Option<LeftOutId>, waited_for: bool) -> Fs {
+        Fs {
+            what: what.into(),
+            fstype: "ext4".into(),
+            source: "/dev/x1".into(),
+            id,
+            waited_for,
+        }
     }
 
     #[test]
-    fn left_out_entries() {
-        let d = survey(&facts(), &needed(), Some("u-sdc1"));
-        let (lo, said) = leave_out(&d[1]).unwrap();
-        assert_eq!(
-            lo,
-            [
-                LeftOut {
-                    id: LeftOutId::Uuid("u-vdb1".into()),
-                    path: Some("/srv".into())
-                },
-                LeftOut {
-                    id: LeftOutId::Uuid("u-vdb2".into()),
-                    path: Some("/data".into())
-                },
-            ]
-        );
-        assert!(
-            said.iter()
-                .any(|l| l.contains("/srv's fstab line lacks nofail"))
-        );
-        assert!(
-            said.iter()
-                .any(|l| l.contains("/data's fstab line lacks nofail"))
-        );
-        let (lo, _) = leave_out(&d[2]).unwrap();
-        assert_eq!(lo.len(), 1, "one entry for the pool: {lo:?}");
-        let e = leave_out(&d[3]).unwrap_err();
-        assert!(e.contains("no file system UUID"), "{e}");
+    fn disks_by_role() {
+        // autorewritten
+        // The target's UUID in any case.  sdc holds only the target: not
+        // listed.
+        let d = survey(&facts(), &needed(), Some("U-SDC1"));
+        assert_eq!(names(&d), ["vda", "vdb", "vdd", "vde"]);
+        assert_eq!(d[0].role, Role::Needed("/ is on it".into()));
+        assert_eq!(rows(&d[0]), [("/", false), ("/boot/efi", false)]);
+        assert_eq!(d[1].role, Role::Ask);
+        assert_eq!(d[1].shown, "vdb (M, 1 GiB, serial SB)");
+        // fstab's /srv line marks the mounted one.
+        assert_eq!(rows(&d[1]), [("/srv", true), ("fstab's /data", true)]);
+        // Without the target named, the USB drive is listed, removable.
+        let d = survey(&facts(), &needed(), None);
+        let sdc = named(&d, "sdc");
+        assert_eq!(sdc.role, Role::Removable);
+        assert_eq!(rows(sdc), [("/media/usb", false)]);
+    }
+
+    /// Removable, USB or SD: internal all the same when the boot waits for
+    /// it, and needed when the system needs it.
+    #[test]
+    fn removable_disks() {
+        // autorewritten
+        let marks: [fn(&mut FDisk); 3] =
+            [|d| d.removable = true, |d| d.usb = true, |d| d.sd = true];
+        for mark in marks {
+            let mut f = facts();
+            mark(f.disks.get_mut("vde").unwrap());
+            let role =
+                |f: &Facts, needed: &[_]| named(&survey(f, needed, None), "vde").role.clone();
+            assert_eq!(role(&f, &[]), Role::Removable);
+            f.fstab = vec![fstab("/dev/vde1", "/scratch", "ext2", "nofail")];
+            assert_eq!(role(&f, &[]), Role::Removable);
+            f.fstab = vec![fstab("/dev/vde1", "/scratch", "ext2", "defaults")];
+            assert_eq!(role(&f, &[]), Role::Ask);
+            let needed = [("vde".into(), "swap".into())];
+            assert_eq!(role(&f, &needed), Role::Needed("swap".into()));
+        }
+    }
+
+    /// A needed disk is listed with no file system found on it, and with
+    /// nothing known of it; the first reason is the one given.
+    #[test]
+    fn needed_disks() {
+        // autorewritten
+        let needed = [("vdz", "swap"), ("sdc", "/boot"), ("vdz", "/")];
+        let needed = needed.map(|(d, why)| (d.to_string(), why.to_string()));
+        let d = survey(&facts(), &needed, Some("u-sdc1"));
+        assert_eq!(names(&d), ["sdc", "vda", "vdb", "vdd", "vde", "vdz"]);
+        assert_eq!(d[0].role, Role::Needed("/boot".into()));
+        assert_eq!(rows(&d[0]), []);
+        let unknown = Disk {
+            name: "vdz".into(),
+            shown: "vdz".into(),
+            serials: vec![],
+            serial: None,
+            role: Role::Needed("swap".into()),
+            fss: vec![],
+        };
+        assert_eq!(d[5], unknown);
+    }
+
+    #[test]
+    fn mounts_that_count() {
+        // autorewritten
+        let mut f = facts();
+        f.resolve.insert("254:65".into(), "vde1".into());
+        f.mounts = vec![
+            mount("/run/bko-backup", "ext4", "/dev/vda1", "254:1"),
+            mount("/run/bko-backup/t", "ext4", "/dev/vda2", "254:2"),
+            mount("/run/bko-backup2", "ext4", "/dev/vdb1", "254:17"),
+            mount("/merged", "overlay", "/dev/vdb2", "254:18"),
+            mount("/net", "nfs", "nas:/export", "0:70"),
+            // Found by its device number.
+            mount("/old", "ext2", "/dev/root", "254:65"),
+        ];
+        f.fstab = vec![
+            fstab("/dev/vdd1", "/late", "ext4", "nofail"),
+            fstab("/dev/sdc1", "/run/bko-backup/t", "ext4", "defaults"),
+        ];
+        let d = survey(&f, &[], None);
+        assert_eq!(names(&d), ["sdc", "vdb", "vde"]);
+        assert_eq!(rows(&d[0]), [("fstab's /run/bko-backup/t", true)]);
+        assert_eq!(rows(&d[1]), [("/run/bko-backup2", false)]);
+        assert_eq!(rows(&d[2]), [("/old", false)]);
+    }
+
+    /// However often it is mounted (btrfs subvolumes), by its UUID in any
+    /// case, or by its device when it has none.
+    #[test]
+    fn a_file_system_is_listed_once() {
+        // autorewritten
+        let mut f = facts();
+        f.uuid_of.insert("vdb2".into(), "U-VDB1".into());
+        f.mounts = vec![
+            mount("/srv", "btrfs", "/dev/vdb1", "0:50"),
+            mount("/home", "btrfs", "/dev/vdb1", "0:51"),
+            mount("/var", "btrfs", "/dev/vdb2", "0:52"),
+            mount("/scratch", "ext2", "/dev/vde1", "254:65"),
+            mount("/scratch2", "ext2", "/dev/vde1", "254:65"),
+        ];
+        f.fstab = vec![fstab("/dev/vde1", "/scratch", "ext2", "defaults")];
+        let d = survey(&f, &[], None);
+        assert_eq!(rows(named(&d, "vdb")), [("/srv", false)]);
+        // With no UUID it can't be left out: nothing to say of the boot.
+        assert_eq!(rows(named(&d, "vde")), [("/scratch", false)]);
+        assert_eq!(named(&d, "vde").fss[0].id, None);
+    }
+
+    /// The pool once per dataset mounted, each named by the pool, and by
+    /// its GUID (QA 22: another may have its name later).
+    #[test]
+    fn datasets() {
+        // autorewritten
+        let mut f = facts();
+        f.fstab = vec![fstab("tank/a", "/tank/a", "zfs", "defaults")];
+        let by_name = LeftOutId::Dataset("tank".into());
+        for id in [by_name, pool("tank", "77")] {
+            if let LeftOutId::Pool { name, guid } = &id {
+                f.pool_guids.insert(name.clone(), guid.clone());
+            }
+            let d = surveyed(&f);
+            let vdd = named(&d, "vdd");
+            assert_eq!(
+                rows(vdd),
+                [
+                    ("/tank", false),
+                    ("/tank/a", false),
+                    ("fstab's /tank/a", true)
+                ]
+            );
+            for f in &vdd.fss {
+                assert_eq!(f.id.as_ref(), Some(&id));
+                assert!(names_fs("tank", f));
+            }
+            let (lo, _) = leave_out(vdd).unwrap();
+            assert_eq!(lo.len(), 1, "one entry for the pool: {lo:?}");
+        }
+    }
+
+    /// On each of its disks, by the first UUID its devices have; the target
+    /// goes by that one alone.
+    #[test]
+    fn a_file_system_on_two_disks() {
+        // autorewritten
+        let mut f = facts();
+        let members = vec!["vde1".into(), "vdb1".into(), "vda2".into()];
+        f.members.insert("vdb1".into(), members);
+        f.mounts = vec![mount("/srv", "btrfs", "/dev/vdb1", "0:50")];
+        f.fstab = vec![fstab("/dev/vdb1", "/srv", "btrfs", "defaults")];
+        let d = survey(&f, &[], Some("u-vda2"));
+        assert_eq!(names(&d), ["vda", "vdb", "vde"]);
+        for disk in &d {
+            assert_eq!(rows(disk), [("/srv", true)]);
+            assert_eq!(disk.fss[0].id, Some(uuid("u-vdb1")));
+        }
+        assert_eq!(survey(&f, &[], Some("u-vdb1")), []);
+    }
+
+    #[test]
+    fn what_is_known_is_shown() {
+        // autorewritten
+        let mut f = facts();
+        for (model, size_bytes, serial, want) in [
+            (Some("M"), 1 << 40, Some("S"), "vda (M, 1 TiB, serial S)"),
+            (None, 1 << 30, None, "vda (1 GiB)"),
+            (Some("M"), 0, None, "vda (M)"),
+            (None, 0, Some("S"), "vda (serial S)"),
+            (None, 0, None, "vda"),
+        ] {
+            let vda = FDisk {
+                model: model.map(str::to_string),
+                serial: serial.map(str::to_string),
+                other_serials: vec!["OTHER".into()],
+                size_bytes,
+                ..FDisk::default()
+            };
+            f.disks.insert("vda".into(), vda);
+            assert_eq!(shown(&f, "vda"), want);
+        }
+        assert_eq!(shown(&f, "vdz"), "vdz");
     }
 
     #[test]
     fn record_ids() {
-        let d = survey(&facts(), &needed(), Some("u-sdc1"));
+        // autorewritten
+        let d = surveyed(&facts());
         assert_eq!(record_id(&d[0]), ("SA".into(), None));
-        let vde = d.iter().find(|x| x.name == "vde").unwrap();
-        let (id, why) = record_id(vde);
-        assert_eq!(id, "vde");
-        assert!(why.unwrap().contains("no serial"));
+        assert_eq!(
+            record_id(named(&d, "vde")),
+            (
+                "vde".into(),
+                Some("vde (M, 1 GiB) has no serial: recorded by its kernel name vde, which can change when disks are added or moved (run setup again then)".into())
+            )
+        );
     }
 
     /// Every serial bko-holt reads names the disk; the first that
     /// `--only-disk` can be given is recorded, with a space in it too.
     #[test]
     fn every_serial() {
+        // autorewritten
         let mut f = facts();
         let vda = f.disks.get_mut("vda").unwrap();
         vda.serial = Some("S A".into());
         vda.other_serials = vec!["S_A".into(), "M_S_A".into()];
-        let d = survey(&f, &needed(), Some("u-sdc1"));
+        let d = surveyed(&f);
         assert_eq!(record_id(&d[0]), ("S A".into(), None));
         for yes in ["S A", "S_A", "M_S_A", "/dev/disk/by-id/ata-M_S_A"] {
             assert!(names_disk(yes, &d[0]), "{yes}");
@@ -515,13 +696,30 @@ pub(crate) mod tests {
         assert!(!names_disk("S_A", &d[1]));
     }
 
+    /// `--only-disk` would take the first for a path, the second for
+    /// another disk's kernel name.
+    #[test]
+    fn a_later_serial_is_recorded() {
+        // autorewritten
+        for first in ["/dev/vda", "vdb"] {
+            let mut f = facts();
+            let vda = f.disks.get_mut("vda").unwrap();
+            vda.serial = Some(first.into());
+            vda.other_serials = vec!["S2".into(), "S3".into()];
+            let d = surveyed(&f);
+            assert_eq!(d[0].serials, [first, "S2", "S3"]);
+            assert_eq!(d[0].serial.as_deref(), Some("S2"), "{first}");
+        }
+    }
+
     /// A serial another disk here has too (sdc, not even one setup lists)
     /// is one `--only-disk` refuses: the disk is recorded by kernel name.
     #[test]
     fn a_serial_two_disks_have() {
+        // autorewritten
         let mut f = facts();
         f.disks.get_mut("sdc").unwrap().serial = Some("SB".into());
-        let d = survey(&f, &needed(), Some("u-sdc1"));
+        let d = surveyed(&f);
         assert_eq!(record_id(&d[0]), ("SA".into(), None));
         assert_eq!(
             record_id(&d[1]),
@@ -533,41 +731,161 @@ pub(crate) mod tests {
         assert!(names_disk("SB", &d[1]) && names_disk("vdb", &d[1]));
     }
 
+    /// An eMMC's boot partitions, disks to the kernel, have its serial: it
+    /// is the eMMC's.
     #[test]
-    fn answer_names() {
-        let d = survey(&facts(), &needed(), Some("u-sdc1"));
-        let vdb = &d[1];
-        for yes in [
-            "vdb",
-            "/dev/vdb",
-            "SB",
-            "/dev/disk/by-id/ata-M_SB",
-            "/dev/disk/by-id/virtio-SB",
-        ] {
-            assert!(names_disk(yes, vdb), "{yes}");
-        }
-        for no in [
-            "vdb1",
-            "SA",
-            "/dev/disk/by-id/ata-M_SBX",
-            "/dev/disk/by-id/virtio-XSB",
-        ] {
-            assert!(!names_disk(no, vdb), "{no}");
-        }
-        assert!(names_fs("/srv", &vdb.fss[0]));
-        assert!(names_fs("U-VDB1", &vdb.fss[0]));
-        assert!(names_fs("/data", &vdb.fss[1]));
-        assert!(!names_fs("/srv/x", &vdb.fss[0]));
-        assert!(names_fs("tank", &d[2].fss[0]));
+    fn an_emmcs_serial() {
+        let mut f = facts();
+        let vda = f.disks["vda"].clone();
+        let disks = ["mmcblk0", "mmcblk0boot0"].map(|d| (d.to_string(), vda.clone()));
+        f.disks = disks.into();
+        let needed = ["mmcblk0", "mmcblk0boot0"].map(|d| (d.to_string(), String::new()));
+        let d = survey(&f, &needed, None);
+        assert_eq!(named(&d, "mmcblk0").serial.as_deref(), Some("SA"));
+        assert_eq!(named(&d, "mmcblk0boot0").serial, None);
     }
 
     #[test]
     fn serials() {
-        for ok in ["S4EWNX0R123456", "QM00001", "a b", "a/b", "a,b"] {
+        // autorewritten
+        let longest = "x".repeat(128);
+        for ok in [
+            "S4EWNX0R123456",
+            "QM00001",
+            "a b",
+            "a/b",
+            "a,b",
+            "~",
+            &longest,
+        ] {
             assert!(serial_ok(ok), "{ok}");
         }
-        for bad in ["", "/a", "a\u{7}b"] {
+        let too_long = "x".repeat(129);
+        for bad in ["", "/a", "a\u{7}b", "a\u{7f}", "é", &too_long] {
             assert!(!serial_ok(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn answers_that_name_a_disk() {
+        // autorewritten
+        let mut f = facts();
+        f.disks.get_mut("vdb").unwrap().other_serials = vec!["A-B".into()];
+        let vdb = &surveyed(&f)[1];
+        for yes in [
+            "vdb",
+            "/dev/vdb",
+            "SB",
+            "A-B",
+            "/dev/disk/by-id/SB",
+            "/dev/disk/by-id/ata-M_SB",
+            "/dev/disk/by-id/virtio-SB",
+            "/dev/disk/by-id/virtio-A-B",
+        ] {
+            assert!(names_disk(yes, vdb), "{yes}");
+        }
+        for no in [
+            "",
+            "vdb1",
+            "SA",
+            "sb",
+            "/dev/SB",
+            "ata-M_SB",
+            "/dev/disk/by-id/vdb",
+            "/dev/disk/by-id/ata-M_SBX",
+            "/dev/disk/by-id/ata-M_SB-part1",
+            "/dev/disk/by-id/virtio-XSB",
+            "/dev/disk/by-id/usb-M-SB",
+        ] {
+            assert!(!names_disk(no, vdb), "{no}");
+        }
+    }
+
+    #[test]
+    fn answers_that_name_a_file_system() {
+        // autorewritten
+        let held = LeftOutId::Held {
+            partuuid: "p-2".into(),
+            holds: "swap".into(),
+        };
+        let srv = fs("/srv", Some(uuid("u-1")), false);
+        let data = fs("fstab's /data", None, true);
+        let part = fs("/part", Some(LeftOutId::Partuuid("p-1".into())), false);
+        let held = fs("/held", Some(held), false);
+        let by_name = fs("/tank/a", Some(LeftOutId::Dataset("tank".into())), false);
+        let by_guid = fs("/tank/a", Some(pool("tank", "77")), false);
+        for (f, yes, no) in [
+            (&srv, vec!["/srv", "u-1", "U-1"], vec!["", "/srv/x", "u-2"]),
+            (&data, vec!["/data"], vec!["", "fstab's /data"]),
+            (&part, vec!["/part", "P-1"], vec!["p-2"]),
+            (&held, vec!["/held", "P-2"], vec!["swap"]),
+            (&by_name, vec!["/tank/a", "tank"], vec!["TANK", "tank/a"]),
+            (&by_guid, vec!["tank", "77"], vec!["TANK", "7"]),
+        ] {
+            for e in yes {
+                assert!(names_fs(e, f), "{e} {f:?}");
+            }
+            for e in no {
+                assert!(!names_fs(e, f), "{e} {f:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn left_out_entries() {
+        // autorewritten
+        let d = surveyed(&facts());
+        let (lo, said) = leave_out(&d[1]).unwrap();
+        let entry = |u: &str, path: &str| LeftOut {
+            id: uuid(u),
+            path: Some(path.into()),
+        };
+        assert_eq!(lo, [entry("u-vdb1", "/srv"), entry("u-vdb2", "/data")]);
+        assert_eq!(
+            said,
+            [
+                "/srv (xfs /dev/vdb1) is left out: a restore doesn't bring it back",
+                "/srv's fstab line lacks nofail: the restored system will stop at boot waiting for it: add nofail",
+                "fstab's /data (ext4 UUID=u-vdb2) is left out: a restore doesn't bring it back",
+                "/data's fstab line lacks nofail: the restored system will stop at boot waiting for it: add nofail",
+            ]
+        );
+    }
+
+    /// What goes with an entry made already adds nothing; a mount point
+    /// that is no path isn't recorded; `nofail` is spoken of only where the
+    /// boot waits.
+    #[test]
+    fn left_out_with_another() {
+        // autorewritten
+        let mut d = surveyed(&facts()).remove(1);
+        d.fss = vec![
+            fs("none", Some(pool("tank", "77")), false),
+            fs("fstab's /tank/a", Some(pool("tank", "77")), true),
+        ];
+        let (lo, said) = leave_out(&d).unwrap();
+        let entry = LeftOut {
+            id: pool("tank", "77"),
+            path: None,
+        };
+        assert_eq!(lo, [entry]);
+        assert_eq!(
+            said,
+            ["none (ext4 /dev/x1) is left out: a restore doesn't bring it back"]
+        );
+        d.fss.clear();
+        assert_eq!(leave_out(&d), Ok((vec![], vec![])));
+    }
+
+    /// One with no UUID refuses the whole disk, whatever came before it.
+    #[test]
+    fn no_uuid_to_leave_out_by() {
+        let mut d = surveyed(&facts()).remove(1);
+        d.fss.push(fs("fstab's /x", None, true));
+        d.fss.push(fs("/y", None, false));
+        assert_eq!(
+            leave_out(&d).unwrap_err(),
+            "fstab's /x on vdb (M, 1 GiB, serial SB) has no file system UUID to leave it out by: record the disk"
+        );
     }
 }

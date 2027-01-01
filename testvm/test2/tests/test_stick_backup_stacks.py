@@ -819,6 +819,8 @@ if a[:2] == ["source", "--help"]:
     print("Usage: bko-holt source open --disk DISK... [--key-file NAME=FILE]...")
     sys.exit(0)
 if a[:2] == ["source", "close"]:
+    if sc.get("close"):
+        print(json.dumps(sc["close"])); sys.exit(1)
     print(json.dumps({"format": "bko-holt-source", "action": "close", "ok": True, "nothing_open": True}))
     sys.exit(0)
 keys = [a[i + 1] for i, x in enumerate(a) if x == "--key-file"]
@@ -930,6 +932,18 @@ class Open(LibBase):
         r = self.run_bash('INTERNAL=(vda); release_src() { :; }; open_source; close_source && echo "CLOSED $SRC_OPEN"')
         self.assertIn("CLOSED no", r.stdout, r.stdout + r.stderr)
         self.assertIn("source close --json", (self.t / "calls").read_text())
+
+    def closed_with(self, **doc):
+        self.scenario(need={}, close=doc)
+        r = self.run_bash('INTERNAL=(vda); release_src() { :; }; open_source; close_source || echo "LEFT $SRC_OPEN"')
+        self.assertIn("LEFT yes", r.stdout, r.stdout + r.stderr)
+        return re.search("source close didn't close everything: (.*)", r.stdout).group(1)
+
+    def test_a_close_that_fails_says_why(self):
+        self.assertEqual(self.closed_with(refused=[{"code": "state_unreadable", "text": "S isn't JSON: x", "dev": None}],
+                                          close_problems=[]), "S isn't JSON: x;")
+        self.assertEqual(self.closed_with(refused=[], close_problems=[{"step": "umount /a", "why": "busy"}]),
+                         "umount /a: busy;")
 
 
 @unittest.skipUnless(BASH, "needs bash")

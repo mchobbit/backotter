@@ -621,6 +621,8 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
 - **ESP copies (E2, 2026-12-10).** ESPs the installed system doesn't mount
   (a RAID's copies on the other disks) are mounted read-only on the stick
   and backed up as `/run/bko-esp/<PARTUUID>`, merged into the snapshot.
+  Copies that share a PARTUUID (cloned disks) go by their volume IDs, else
+  their kernel names.
 
 ## Raw volumes (2026-12-22)
 

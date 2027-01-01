@@ -207,6 +207,13 @@ and VM images, which snapper's default configs leave out of `/`.
      is made in it next.  What the snapshot has in that place goes first.
      The empty directories btrfs left go too (`load/unflag.rs`, "A subvolume
      nested in the live one").
+     So does whatever isn't a directory on the way there.  Where the live
+     subvolume has a symlink now in the place of a directory, the nested one
+     would be made where that leads, and come back as a plain directory.  In a
+     snapshot found in its place nothing is removed for that.  With a symlink
+     on the way the nested one comes back as a directory then, and a warning
+     says so.  With a file there the step fails, and the snapshot isn't made
+     exact.
    - `rustic-bko … restore --numeric-id --exact --clone-from
      LIVE_BACKUP_PATH=TOP/LIVE SNAP:BACKUP_PATH` makes it, and what is nested
      in it, exact.

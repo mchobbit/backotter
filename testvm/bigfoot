@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""bigfoot: from gmkthree, have Bigfoot run Test2 words on the farm.
+
+    bigfoot start [--ref REF] WORD [ARG...]   start one t2 word; it goes on when you log out
+    bigfoot plan  [--ref REF] WORD [ARG...]   print what t2 would run, and run nothing
+    bigfoot status                            the farm claim, and the last runs started here
+    bigfoot log [NAME] [-n N]                 the last N (40) lines of a run's log
+    bigfoot stop [NAME]                       stop a run (can take minutes: see `status`)
+    bigfoot claude [PROMPT]                   talk to Claude on Bigfoot (needs a terminal)
+
+    bigfoot start HoltTest2 debian13          bigfoot start --ref fix/lvm GateTest2 holt
+
+REF is a branch or commit on origin (default main): push your branch first.  NAME is a run
+that `status` lists; without it, the newest.  WORD and ARG are t2's own (t2 --help).
+
+start takes GateTest2, SticTest2, HoltTest2, HoltTest2X (X: a family's letter) and GuestTest2,
+for guests you name or one HoltTest2 family.  It refuses farm-wide words, `stale` (but for
+GateTest2) and image tests: ask Claude on Bigfoot for those.  It also refuses a second run while
+one of its own is running, and any run while someone holds the farm claim.
+
+How it works: this file runs itself on Bigfoot over ssh (host "bigfoot", or BKO_BIGFOOT).
+There, ~/backotter-work/gmkthree has a worktree of its own (wt) and each run's log (runs/).
+
+Not covered: a run's exit status (its log ends with the report), a claim taken after the start,
+runs that others started (t2's own locks see to those), and removing old logs.  After a stop,
+checks that already run on the farm's hosts, or GateTest2's self-test on Bigfoot, may go on to their end.
+Exit: 0 done; 1 t2 ended at once; 2 refused; 255 ssh failed; plan: t2's own status.
+"""
+import argparse
+import collections
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+
+HOST = os.environ.get("BKO_BIGFOOT") or "bigfoot"
+HOME = os.path.expanduser("~")
+REPO = os.path.join(HOME, "git", "backotter")
+STATE = os.path.join(HOME, "backotter-work", "gmkthree")
+PROC = "/proc"
+SETTLE = 3      # seconds: a t2 that can't start has usually ended by then
+VALUE_OPTS = ("--hosts", "--universe", "--holt-bin", "--harness-stop", "--lock-wait")   # (t2's cmd_word)
+LETTERS = "d a m u z f c v bsd h i g obscure arm".split()       # HoltTest2's families (t2's words.py)
+
+
+class Refused(Exception):
+    """Nothing was started or stopped; the text says why."""
+
+
+def names(args):
+    """The guests, layers, letters and rounds among ARGS, without t2's "holt:" and the like."""
+    out, value = [], False
+    for a in args:
+        if value:
+            value = False
+        elif a in VALUE_OPTS:
+            value = True
+        else:
+            a = re.sub(r"^(gate|stic|holt|guest):", "", a)
+            if a[:1] not in ("", "-", "+") and a.lower() not in ("stale", "plan"):
+                out.append(a)
+    return out
+
+
+def families(w, args):
+    """The HoltTest2 families that HoltTest2X (W) and ARGS name: D, 2D and holt:d are one."""
+    said = [w[len("holttest2"):]] + [re.sub("^2", "", n.lower()) for n in names(args)]
+    return {x for x in said if x in LETTERS}
+
+
+def check(cmd, ref, word, args):
+    w, low = word.lower(), [a.lower() for a in args]
+    if ref.startswith("-") or not ref:
+        raise Refused("REF must be a branch or commit, not %r" % ref)
+    if any(a.split("=")[0] == "--ref" for a in args):
+        raise Refused("put --ref before the word: bigfoot %s --ref REF %s ..." % (cmd, word))
+    if not re.fullmatch(r"(gate|stic|holt|guest|img|bko|sweep)test2[a-z]*", w):
+        raise Refused("%r is no Test2 word. For anything else on Bigfoot, ask Claude there: bigfoot claude" % word)
+    if cmd == "plan":
+        return
+    if not re.fullmatch(r"(gate|stic|guest)test2|holttest2[a-z]*", w) or w.endswith("all") or "all" in low \
+            or (w == "guesttest2" and "update" in low) or (w.startswith("holt") and len(families(w, args)) > 1):
+        raise Refused("farm-wide runs and image tests can't be started from here. Ask Claude on Bigfoot: bigfoot claude")
+    if any("bigfoot" in a for a in low):
+        raise Refused("Bigfoot drives the farm; it is no test host. Leave it out of --hosts")
+    if "stale" in low and not w.startswith("gate"):
+        raise Refused("'stale' adds every guest whose result is out of date, not only those you name. "
+                      "Leave it out, or ask Claude on Bigfoot: bigfoot claude")
+    if w in ("stictest2", "holttest2", "guesttest2") and not names(args):
+        raise Refused("%s without a guest's name can run every guest. Name the guests; "
+                      "`bigfoot plan %s` shows which are due" % (word, word))
+
+
+def git(*args, cwd=None):
+    p = subprocess.run(["git", "-C", cwd or REPO] + list(args), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if p.returncode:
+        raise Refused("git %s failed on Bigfoot: %s" % (args[0], p.stderr.strip()))
+    return p.stdout.strip()
+
+
+def resolve(ref):
+    """REF's commit: a branch on origin, or a commit that such a branch has."""
+    with contextlib.suppress(Refused):
+        return git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/%s^{commit}" % ref)
+    if re.fullmatch(r"[0-9a-f]{7,40}", ref):
+        with contextlib.suppress(Refused):
+            commit = git("rev-parse", "--verify", "--quiet", ref + "^{commit}")
+            if git("for-each-ref", "--contains", commit, "refs/remotes/origin"):
+                return commit
+    raise Refused("origin has no branch or commit %r. Push it first" % ref)
+
+
+def start_time(pid):
+    """When PID started (clock ticks since boot), or None when it has ended."""
+    try:
+        with open("%s/%d/stat" % (PROC, pid)) as f:
+            fields = f.read().rsplit(")", 1)[1].split()     # (the name before it may hold spaces)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return None if fields[0] == "Z" else fields[19]
+
+
+def runs():
+    """The runs started here, the newest first."""
+    d = os.path.join(STATE, "runs")
+    have = os.listdir(d) if os.path.isdir(d) else []
+    return sorted((n for n in have if os.path.exists(os.path.join(d, n, "run.json"))), reverse=True)
+
+
+def running(name):
+    """The run's pid while it is still the process that was started, else None."""
+    with open(os.path.join(STATE, "runs", name, "run.json")) as f:
+        r = json.load(f)
+    return r["pid"] if r["start"] and start_time(r["pid"]) == r["start"] else None
+
+
+def pick(name):
+    have = runs()
+    if not have:
+        raise Refused("no run was started from here yet")
+    if name and name not in have:
+        raise Refused("no run is named %r. `bigfoot status` lists them" % name)
+    return name or have[0]
+
+
+def tail(name, n):
+    with open(os.path.join(STATE, "runs", name, "log"), errors="replace") as f:
+        return "".join(collections.deque(f, maxlen=max(n, 0))).rstrip("\n")
+
+
+def farm_claim():
+    """(whether the farm is free, what farm-claim says of it)"""
+    p = subprocess.run([os.path.join(REPO, "testvm", "ottergrind", "farm-claim"), "show", "--json"],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if p.returncode:
+        return False, "can't tell whether the farm is free: " + p.stderr.strip()
+    said = json.loads(p.stdout)["said"]     # (exit 0 for a held and for a broken claim too)
+    return said == "free" or said.startswith("expired: "), "farm claim: " + said
+
+
+@contextlib.contextmanager
+def worktree(ref):
+    """The worktree at REF's commit, for one start or plan at a time."""
+    wt = os.path.join(STATE, "wt")
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, "lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("another start or plan is at work. Try again when it is done")
+        for n in runs():
+            if running(n):
+                raise Refused("%s is still running, and uses the worktree. Wait for it, or: bigfoot stop %s" % (n, n))
+        git("fetch", "--quiet", "origin")
+        commit = resolve(ref)
+        if not os.path.isdir(wt):
+            git("worktree", "add", "--quiet", "--detach", wt, commit)
+        if git("status", "--porcelain", cwd=wt):
+            raise Refused("Bigfoot's %s has uncommitted changes. Look at them there first" % wt)
+        git("checkout", "--quiet", "--detach", commit, cwd=wt)
+        yield wt, commit
+
+
+def plan(ref, word, args):
+    with worktree(ref) as (wt, _):
+        return subprocess.run(["./testvm/test2/t2", "plan", word] + args, cwd=wt, stdin=subprocess.DEVNULL).returncode
+
+
+def start(ref, word, args):
+    free, said = farm_claim()
+    if not free:
+        raise Refused(said + ". Try again when the farm is free")
+    with worktree(ref) as (wt, commit):
+        if word.lower() == "stictest2" and not any(os.path.exists(os.path.join(
+                wt, "testvm", "stictest1", n, "check.sh")) for n in names(args)):
+            raise Refused("%s names no guest with a SticTest check, so it could run every guest" % " ".join([word] + args))
+        stop = [] if any(a.split("=")[0] == "--harness-stop" for a in args) else ["--harness-stop", "4"]
+        cmd = ["./testvm/test2/t2", word] + stop + args
+        name = time.strftime("%Y%m%dT%H%M%SZ-", time.gmtime()) + word
+        d = os.path.join(STATE, "runs", name)
+        os.makedirs(d)
+        # (ssh's PATH lacks what a login shell on Bigfoot has)
+        env = dict(os.environ, PATH=":".join([HOME + "/.local/bin", HOME + "/.cargo/bin", os.environ["PATH"]]))
+        p = subprocess.run([sys.executable, os.path.join(REPO, "testvm", "ottergrind", "t2-detached.py"), "--run",
+                            d + "/pid", word, d + "/log"] + cmd, cwd=wt, env=env, capture_output=True, text=True)
+        if p.returncode:
+            raise Refused("t2 could not be started: " + p.stderr.strip())
+        with open(d + "/pid") as f:
+            pid = int(f.read().split()[0])
+        with open(d + "/run.json", "w") as f:
+            json.dump({"ref": ref, "commit": commit, "argv": cmd, "pid": pid, "start": start_time(pid)}, f, indent=1)
+        end = time.time() + SETTLE
+        while running(name) and time.time() < end:
+            time.sleep(0.1)
+        if not running(name):
+            print("t2 ended at once. Its log (%s):\n%s" % (name, tail(name, 40)))
+            return 1
+    print("Started %s at %s (%s).\nt2 can still refuse while it plans, so look at its log soon:\n"
+          "  bigfoot log %s\n  bigfoot stop %s" % (name, ref, commit[:9], name, name))
+
+
+def status():
+    print(farm_claim()[1])
+    for n in runs()[:10]:
+        print("%s  %s  %s" % (n, "running" if running(n) else "finished", tail(n, 1)))
+
+
+def stop(name):
+    name = pick(name)
+    pid = running(name)
+    if not pid:
+        raise Refused("%s isn't running, so nothing was stopped" % name)
+    told = os.path.join(STATE, "runs", name, "stopped")
+    if os.path.exists(told):    # (a second signal would cut short t2's wait for its own children)
+        raise Refused("%s was already told to stop. Wait until `bigfoot status` says finished" % name)
+    # As Ctrl-C: SticTest2 and GuestTest2 don't catch a TERM, and would leave their children running
+    os.kill(pid, signal.SIGINT)
+    with open(told, "w"):
+        pass
+    print("Told %s to stop. That can take some minutes: wait until `bigfoot status` says finished. "
+          "Checks already running on the farm's hosts may go on to their end" % name)
+
+
+def ssh(argv):
+    """ARGV done on Bigfoot, by this same file."""
+    with open(os.path.abspath(__file__), "rb") as f:
+        rc = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST, "python3 -I - --remote "
+                             + " ".join(map(shlex.quote, argv))], input=f.read()).returncode
+    if rc == 255:
+        print("bigfoot: ssh to %s failed (its message is above). If you were starting a run, look at "
+              "`bigfoot status` before you try again" % HOST, file=sys.stderr)
+    return rc
+
+
+def claude(prompt):
+    if prompt.startswith("-"):
+        raise Refused("the prompt can't begin with '-': Claude would take it for an option")
+    if not sys.stdin.isatty():
+        raise Refused("`bigfoot claude` needs a terminal")
+    # (linux-og: Bigfoot's own farm-claim label, which CLAUDE.md wants set where Claude starts)
+    there = 'cd ~/git/backotter && export FARM_CLAIM_OWNER=linux-og && exec ~/.local/bin/claude "$@"'
+    os.execvp("ssh", ["ssh", "-t", "-o", "BatchMode=yes", HOST, " ".join(map(shlex.quote, ["bash", "-lc", there, "claude"] + ([prompt] if prompt else [])))])
+
+
+def main(argv):
+    remote = argv[:1] == ["--remote"]
+    argv = argv[1:] if remote else argv
+    ap = argparse.ArgumentParser(prog="bigfoot", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 usage="bigfoot start|plan|status|log|stop|claude ... (bigfoot --help)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for c in ("start", "plan"):
+        s = sub.add_parser(c, allow_abbrev=False)
+        s.add_argument("--ref", default="main")
+        s.add_argument("word")
+        s.add_argument("args", nargs=argparse.REMAINDER)
+    sub.add_parser("status")
+    sub.add_parser("stop").add_argument("name", nargs="?")
+    s = sub.add_parser("log")
+    s.add_argument("name", nargs="?")
+    s.add_argument("-n", type=int, default=40)
+    sub.add_parser("claude").add_argument("prompt", nargs="*")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "claude":
+            return claude(" ".join(a.prompt))
+        if a.cmd in ("start", "plan"):
+            check(a.cmd, a.ref, a.word, a.args)
+        if not remote:
+            return ssh(argv)
+        return {"start": lambda: start(a.ref, a.word, a.args), "plan": lambda: plan(a.ref, a.word, a.args),
+                "status": status, "log": lambda: print(tail(pick(a.name), a.n)), "stop": lambda: stop(a.name)}[a.cmd]() or 0
+    except Refused as e:
+        print("bigfoot: %s" % e, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

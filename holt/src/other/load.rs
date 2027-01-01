@@ -91,7 +91,8 @@ fn wedge_names(d: &Disk) -> Vec<Wedge<'_>> {
 /// its GUID, is the order the disks' wedges are made in (and the old
 /// wedges a target still has then), which load can't know when it names
 /// the nodes; and so is a partition that gets no wedge at all (a
-/// duplicate GPT name and no GUID).  Nothing for a layout that isn't
+/// duplicate GPT name and no GUID).  So is a listing that gives no answer,
+/// asked twice: that isn't "no such wedge".  Nothing for a layout that isn't
 /// NetBSD's.  `pairs` are the mapping's (source disk, target disk).
 pub fn wedge_clashes(
     layout: &Layout,
@@ -157,11 +158,36 @@ pub fn wedge_clashes(
     if wanted.is_empty() {
         return out;
     }
+    // A listing without an answer, one problem for each target.  Only NetBSD
+    // has dkctl: elsewhere there are no wedges.
+    let no_answer = |cmd: String, which: &str, way: &str| {
+        if !sys.installed("dkctl") {
+            return Vec::new();
+        }
+        let mut on: Vec<(&String, &String)> = wanted.iter().map(|w| (&w.0, &w.1)).collect();
+        on.dedup();
+        on.into_iter()
+            .map(|(src, tgt)| {
+                let text = format!(
+                    "{src} -> /dev/{tgt}: {cmd}, so {which}, which isn't a target, may have a wedge of the name one of {src}'s partitions is to have: NetBSD's wedge names are the whole system's, so newfs and mount of NAME=that could write to {which}; {way}, first"
+                );
+                Problem::new(ProblemCode::WedgeClash, text)
+                    .with("disk", src)
+                    .with("target", tgt)
+            })
+            .collect::<Vec<_>>()
+    };
     // Every disk but the wedges themselves (cgd, raid and vnd disks have
     // wedges too), and but the targets.
-    let names = sys
-        .run("sysctl", &["-n", "hw.disknames"])
-        .unwrap_or_default();
+    let args = ["-n", "hw.disknames"];
+    let names = sys.ask("sysctl", &args).unwrap_or_else(|| {
+        out.extend(no_answer(
+            no_answer_from("sysctl", &args),
+            "another disk",
+            "try again, or restart this system",
+        ));
+        String::new()
+    });
     let others = names
         .split(|c: char| c == ',' || c.is_whitespace())
         .map(|w| w.split(':').next().unwrap_or(w))
@@ -170,12 +196,26 @@ pub fn wedge_clashes(
         })
         .filter(|n| !pairs.iter().any(|(_, t)| t == n));
     for disk in others {
-        for (dk, name, _) in super::labelled::parse_wedges(
-            &sys.run("dkctl", &[disk, "listwedges"]).unwrap_or_default(),
-        ) {
+        let args = [disk, "listwedges"];
+        let list = if !may_have_wedges(disk) {
+            sys.run("dkctl", &args)
+        } else if let Some(list) = sys.ask("dkctl", &args) {
+            Some(list)
+        } else {
+            if !no_medium(sys, disk) {
+                out.extend(no_answer(
+                    no_answer_from("dkctl", &args),
+                    disk,
+                    &format!("{}, or try again", how_to_part_with(disk)),
+                ));
+            }
+            None
+        };
+        for (dk, name, _) in super::labelled::parse_wedges(&list.unwrap_or_default()) {
             for (src, tgt, part, _) in wanted.iter().filter(|w| w.3 == name) {
                 let text = format!(
-                    "{src} -> /dev/{tgt}: {part}'s wedge is to be named {name}, and {disk}, which isn't a target, has a wedge of that name ({dk}): NetBSD's wedge names are the whole system's, so newfs and mount of NAME={name} would write to {disk}; disconnect {disk}, or give its partition another GPT name (gpt label), first"
+                    "{src} -> /dev/{tgt}: {part}'s wedge is to be named {name}, and {disk}, which isn't a target, has a wedge of that name ({dk}): NetBSD's wedge names are the whole system's, so newfs and mount of NAME={name} would write to {disk}; {}, or give its partition another GPT name (gpt label), first",
+                    how_to_part_with(disk)
                 );
                 out.push(
                     Problem::new(ProblemCode::WedgeClash, text)
@@ -186,6 +226,44 @@ pub fn wedge_clashes(
         }
     }
     out
+}
+
+/// Whether dkctl has to answer for NetBSD's disk NAME: a driver's letters and a
+/// unit number, a unit made of others (cgd, ccd, raid, vnd) too, which
+/// hw.disknames has only while it is set up.  Not a CD, a floppy or a RAM
+/// disk, where dkctl normally fails, nor what never has wedges, where it
+/// always does: an LVM volume (dm0, or NetBSD 10's vg0-data), a ZFS volume
+/// (tank/vol) and a snapshot (fss0, read-only too).
+fn may_have_wedges(name: &str) -> bool {
+    let driver = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    driver.len() < name.len()
+        && !driver.is_empty()
+        && driver.bytes().all(|c| c.is_ascii_lowercase())
+        && !["cd", "fd", "md", "rd", "dm", "fss"].contains(&driver)
+}
+
+/// What to do with NetBSD's disk NAME so that its wedges are gone: a unit made
+/// of others can't be unplugged.
+fn how_to_part_with(name: &str) -> String {
+    let close = [
+        ("cgd", "cgdconfig"),
+        ("ccd", "ccdconfig"),
+        ("raid", "raidctl"),
+        ("vnd", "vndconfig"),
+    ];
+    match close.iter().find(|(driver, _)| is_unit(name, driver)) {
+        Some((_, tool)) => format!("close {name} ({tool} -u {name})"),
+        None => format!("disconnect {name}"),
+    }
+}
+
+/// Whether NetBSD's disk NAME is a drive with no medium (a card reader with no
+/// card): the drive says so, and opening it fails with ENODEV.  Any other
+/// failure can be a disk's that doesn't work: EIO, ENXIO (sd.c's for one whose
+/// size can't be read) or no answer in time.
+fn no_medium(sys: &Sys, name: &str) -> bool {
+    let said = sys.run_code_within("dkctl", &[name, "listwedges"], crate::sys::TIME_LIMIT);
+    said.is_ok_and(|(_, err, code)| code != 0 && err.contains("Operation not supported by device"))
 }
 
 /// Whether dkctl lists the wedges of `tgt`, which has the GPT of `d`, and one
@@ -3017,6 +3095,93 @@ mod tests {
         assert!(wedge_clashes(&fb, &pairs, &sys(wedges, "")).is_empty());
     }
 
+    /// A listing that gives no answer isn't "no wedge of that name": a disk
+    /// dkctl doesn't answer for, a cgd, ccd, raid or vnd unit too, and
+    /// hw.disknames without an answer are refused.  A CD, floppy or RAM disk,
+    /// an LVM or ZFS volume, a snapshot, a drive with no medium, and a system
+    /// without dkctl (not NetBSD) aren't.
+    #[test]
+    fn wedges_that_cant_be_listed_are_refused() {
+        let l = alpinebsd();
+        let pairs = vec![("ld0".to_string(), "wd1".to_string())];
+        let clashes = |r: FakeRunner| {
+            let calls = r.calls.clone();
+            let p = wedge_clashes(&l, &pairs, &Sys::new("/nonexistent", Box::new(r), true));
+            let asked = |cmd: &str| calls.borrow().iter().filter(|c| *c == cmd).count();
+            (
+                p,
+                asked("sysctl -n hw.disknames"),
+                asked("dkctl cd0 listwedges"),
+            )
+        };
+        let none = "no wedges configured\n";
+        let named = |names: &str| FakeRunner::default().with("sysctl -n hw.disknames", names);
+        for (disk, way) in [
+            ("wd0", "disconnect wd0"),
+            ("sd10", "disconnect sd10"),
+            ("ld0", "disconnect ld0"),
+            ("cgd0", "close cgd0 (cgdconfig -u cgd0)"),
+            ("ccd0", "close ccd0 (ccdconfig -u ccd0)"),
+            ("raid1", "close raid1 (raidctl -u raid1)"),
+            ("vnd0", "close vnd0 (vndconfig -u vnd0)"),
+        ] {
+            let r = named(&format!(
+                "{disk} wd1 wd2 dk0 cd0 fd0 md0 dm0 vg0-data vg0-lv1 tank/vol tank/vol1 fss0"
+            ));
+            let r = r.with("dkctl wd2 listwedges", none);
+            let (p, _, cd) = clashes(r.exits(&format!("dkctl {disk} listwedges"), 1));
+            assert_eq!(p.len(), 1, "{disk}: {p:?}");
+            assert!(
+                p[0].starts_with(&format!(
+                    "ld0 -> /dev/wd1: `dkctl {disk} listwedges` gives no answer, so {disk}, which isn't a target, may have a wedge "
+                )) && p[0].ends_with(&format!("; {way}, or try again, first")),
+                "{p:?}"
+            );
+            assert!(
+                p[0].code == crate::load::codes::ProblemCode::WedgeClash
+                    && p[0].str_field("disk") == Some("ld0")
+                    && p[0].str_field("target") == Some("wd1"),
+                "{p:?}"
+            );
+            // Not asked again where no answer doesn't count.
+            assert_eq!(cd, 1, "{disk}");
+        }
+        // The disks that do answer are still looked at.
+        let r = named("wd0 wd1 sd0").with(
+            "dkctl sd0 listwedges",
+            "dk0: AlpineBSD, 2048 blocks at 2048, type: ffs\n",
+        );
+        let (p, ..) = clashes(r);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(
+            p.iter()
+                .any(|x| x.contains("sd0, which isn't a target, has a wedge of that name (dk0)"))
+        );
+        // No list of the disks at all, asked twice.
+        let (p, asked, _) = clashes(FakeRunner::default());
+        assert_eq!((p.len(), asked), (1, 2), "{p:?}");
+        assert!(
+            p[0].starts_with("ld0 -> /dev/wd1: `sysctl -n hw.disknames` gives no answer, so "),
+            "{p:?}"
+        );
+        // A card reader with no card; a disk that fails.
+        for (why, refused) in [
+            ("Operation not supported by device", 0),
+            ("Device not configured", 1),
+            ("Input/output error", 1),
+        ] {
+            let mut r = named("wd1 sd0").exits("dkctl sd0 listwedges", 1);
+            r.errs.insert(
+                "dkctl sd0 listwedges".into(),
+                format!("dkctl: sd0: {why}\n"),
+            );
+            assert_eq!(clashes(r).0.len(), refused, "{why}");
+        }
+        // No dkctl: not NetBSD, whatever sysctl says.
+        assert!(clashes(named("wd0 wd1").without("dkctl")).0.is_empty());
+        assert!(clashes(FakeRunner::default().without("dkctl")).0.is_empty());
+    }
+
     /// `RustAudit1` HD3-02: GPT names needn't be unique.  On one disk the
     /// kernel names the first entry by its name and a later one of the same
     /// name by its GUID (dk.c refuses, EEXIST; `dkwedge_gpt.c` retries), so
@@ -3030,7 +3195,8 @@ mod tests {
         let sys = || {
             let r = FakeRunner::default()
                 .with("sysctl -n hw.disknames", "wd0 wd1 wd2 cd0")
-                .with("dkctl wd0 listwedges", "");
+                .with("dkctl wd0 listwedges", "")
+                .with("dkctl wd2 listwedges", "");
             Sys::new("/nonexistent", Box::new(r), true)
         };
         // One disk: the ESP's name on the FFS root too.
@@ -3218,7 +3384,9 @@ mod tests {
                 &[],
             );
         }
-        let r = FakeRunner::default().with("dkctl sdq listwedges", said);
+        let r = FakeRunner::default()
+            .with("sysctl -n hw.disknames", "sdq")
+            .with("dkctl sdq listwedges", said);
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut o = opts();
         o.maps = vec![("ld0".into(), "sdq".into())];

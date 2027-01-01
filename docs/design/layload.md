@@ -442,6 +442,11 @@ Checks, in this order, and reports all failures at once:
    `--erase` too (`TargetDisk::use_unknown`): all of them without the mounts
    or swap; only those that may hold a vdev (ZFS, GELI, LUKS or unreadable
    content) without the pools, on Linux too while ZFS is loaded.
+   On NetBSD, whose wedge names are the whole system's, no disk that isn't a
+   target has a wedge of a name that a target's GPT partition is to get.  A
+   disk whose wedges can't be listed, asked twice, is refused too
+   (other/load.rs `wedge_clashes`), but not a drive with no medium, nor what
+   never has wedges: an LVM or ZFS volume, a snapshot.
 4. The stick's tools can recreate every feature the source had: ext4, XFS
    and btrfs feature names, LUKS ciphers and KDFs, md metadata versions,
    ZFS pool features (the check `stick-config.md`'s "Is this stick good

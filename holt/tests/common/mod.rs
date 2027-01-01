@@ -265,11 +265,11 @@ pub(crate) fn plan_onto_named(
         t.file(&exe, "");
     }
     let sys = || {
-        Sys::new(
-            t.root(),
-            Box::new(FakeRunner::default().with("/usr/sbin/rustic-bko --version", RUSTIC_VERSION)),
-            true,
-        )
+        // (NetBSD's plans ask it for the disks that aren't targets: none.)
+        let r = FakeRunner::default()
+            .with("/usr/sbin/rustic-bko --version", RUSTIC_VERSION)
+            .with("sysctl -n hw.disknames", "");
+        Sys::new(t.root(), Box::new(r), true)
     };
     // Every tool the plan asks for, installed as a rescue system has it: a
     // path where it says, a name in /usr/sbin.

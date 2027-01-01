@@ -21,6 +21,7 @@ use crate::json::Value;
 use crate::other::Family;
 use crate::probe::md::{self, State};
 use crate::sys::Sys;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -462,6 +463,8 @@ const CONTAINER_HEAD: u64 = 48 << 20;
 thread_local! {
     /// Less than that, for a sample whose volumes are further in.
     pub(crate) static SHORT_HEAD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// The nodes read so far (`found`, `no_file_system`), each time they were.
+    static READ: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn container_head() -> u64 {
@@ -501,6 +504,8 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str, volumes: &[(u64, u64)]) -> 
     if !sys.exists(&path) {
         return None;
     }
+    #[cfg(test)]
+    READ.with_borrow_mut(|all| all.push(node.into()));
     // Linux keeps a cache for each device, and a partition's doesn't show
     // what was written through the container on it.
     let dev = match fam {
@@ -840,6 +845,11 @@ pub(crate) fn problems(
         let asked_later = arrays_first && p.stage == Stage::Format;
         !known.knows(f) && !again(p) && !asked_later
     });
+    // Both read the disks, for an answer that is the same for each target:
+    // once, and only where a refusal needs it.
+    let (was_older, was_without) = (OnceCell::new(), OnceCell::new());
+    let older = || was_older.get_or_init(|| older(layout, mapping, system, built, sys));
+    let without = || was_without.get_or_init(|| no_file_system(layout, built, sys));
     let mut out = Vec::new();
     for (src, d, t) in targets {
         let on = std::slice::from_ref(src);
@@ -869,7 +879,7 @@ pub(crate) fn problems(
             Stage::Format if !closed(built, sys) => "--only mount",
             _ => "--only open, then --only mount",
         };
-        let go_on = match stuck(p.stage, stopped, layout, mapping, system, built, sys) {
+        let go_on = match stuck(p.stage, stopped, older, without) {
             // Format asks itself, once what assemble made is open.
             Some(why) if p.stage == Stage::Assemble && stopped != Some(Stage::Assemble) => {
                 format!(
@@ -904,32 +914,40 @@ fn refused_already(mapping: &Mapping, tgt: &str) -> bool {
 }
 
 /// Why mount wouldn't take what is there either, which stage AT would make
-/// anew.  STOPPED: the `unfinished` stage.
-fn stuck(
+/// anew.  STOPPED: the `unfinished` stage.  OLDER and WITHOUT: what `older`
+/// and `no_file_system` say, each asked only if nothing before it answers.
+fn stuck<'a>(
     at: Stage,
     stopped: Option<Stage>,
-    layout: &Layout,
-    mapping: &Mapping,
-    system: &System,
-    built: &Built,
-    sys: &Sys,
+    older: impl FnOnce() -> &'a Option<String>,
+    without: impl FnOnce() -> &'a Option<String>,
 ) -> Option<String> {
     // autorewritten
     if let Some(s) = stopped {
         return Some(unfinished_text(s));
     }
-    if let Some(node) = older(layout, mapping, system, built, sys) {
-        return Some(older_text(&node));
+    if let Some(node) = older() {
+        return Some(older_text(node));
     }
     if at != Stage::Format {
         return None;
     }
     // Where assemble made what a file system was in anew (with --erase),
     // beside one that is there still.
-    let fam = Family::of_layout(&layout.v);
-    let mut nodes = built.filesystems.iter().map(|f| &f.0);
-    let node = nodes.find(|n| sys.exists(n) && status::kind_at(sys, fam, n).is_none())?;
+    let node = without().as_ref()?;
     Some(format!("there is no file system on {node}"))
+}
+
+/// The first node there that format makes a file system on and that has none.
+fn no_file_system(layout: &Layout, built: &Built, sys: &Sys) -> Option<String> {
+    let fam = Family::of_layout(&layout.v);
+    let has_none = |node: &&String| {
+        #[cfg(test)]
+        READ.with_borrow_mut(|all| all.push((*node).clone()));
+        status::kind_at(sys, fam, node).is_none()
+    };
+    let mut nodes = built.filesystems.iter().map(|f| &f.0);
+    nodes.find(|n| sys.exists(n) && has_none(n)).cloned()
 }
 
 /// The members (the source's names) of the dump's arrays that hold what they
@@ -2360,6 +2378,120 @@ mod tests {
         ] {
             r.goes_on(Stage::Assemble, member, marks, unfinished, there, go_on);
         }
+    }
+
+    /// However many targets are refused, a place is read no more often than
+    /// for one: what the refusal says of going on is the same for all.  And
+    /// only what that needs is read.
+    #[test]
+    fn each_place_is_read_once_for_all_targets() {
+        // The array and /boot are on three disks, with a member on each.
+        let mut r = Run::new("load-anew-reads");
+        let mut v = r.lay.v.clone();
+        let disks = v.at_mut(&["storage", "disks"]);
+        let disks = disks.and_then(Value::as_array_mut).unwrap();
+        for (src, tgt) in [("vdy", "vdc"), ("vdz", "vdd")] {
+            let mut d = disks[0].clone();
+            d.put("name", Value::from(src));
+            let parts = d.get_mut("partitions").and_then(Value::as_array_mut);
+            let parts = parts.unwrap();
+            parts.drain(..2);
+            parts[0].put("name", format!("{src}3"));
+            disks.push(d);
+            r.m.pairs.push((src.into(), tgt.into()));
+            r.sy.disks.push(disk(tgt, &[&format!("{tgt}3")]));
+            r.b.stages[0].1[0].argv.push(format!("/dev/{tgt}3"));
+        }
+        r.lay = Layout::from_json(v).unwrap();
+        for c in r.b.stages.iter_mut().flat_map(|(_, all)| all) {
+            c.on = ["vda", "vdy", "vdz"].map(String::from).into();
+        }
+        // The marks, a stage that didn't end, and what is on md127 ("0":
+        // nothing); what all refusals say, and how often vdb1 and md127 are
+        // read: once to see what the stage would take, once for `older` where
+        // the marks have such lines, and once for `no_file_system` where that
+        // has to be asked.
+        for (marks, unfinished, root, says, reads) in [
+            (
+                &["older b"][..],
+                None,
+                "b",
+                "what is on /dev/md127 is older than",
+                [2, 2],
+            ),
+            (
+                &["older c"],
+                None,
+                "0",
+                "there is no file system on /dev/md127",
+                [3, 3],
+            ),
+            (
+                &[],
+                None,
+                "0",
+                "there is no file system on /dev/md127",
+                [2, 2],
+            ),
+            (
+                &["older c"],
+                None,
+                "b",
+                "to go on with it, run --only mount",
+                [3, 3],
+            ),
+            (
+                &["older b"],
+                Some(Stage::Format),
+                "b",
+                "this session's format stage stopped or failed",
+                [1, 1],
+            ),
+            // (Nobody is refused.)
+            (&["older a", "older b"], None, "b", "", [1, 1]),
+        ] {
+            r.marked(marks);
+            r.there(["a", "", "", root.trim_matches('0')]);
+            if root == "0" {
+                r.t.file("/dev/md127", [0; 4096]);
+            }
+            if let Some(s) = unfinished {
+                r.unfinished(s);
+            }
+            READ.take();
+            let all = r.refused(FORMAT, &[]);
+            let _ = std::fs::remove_file(r.t.p(&status::unfinished_marker(Stage::Format)));
+            let read = READ.take();
+            let times = |node: &str| read.iter().filter(|n| *n == node).count();
+            let targets: Vec<_> = all.iter().filter_map(|p| p.str_field("target")).collect();
+            let want: &[&str] = if says.is_empty() {
+                &[]
+            } else {
+                &["vdb", "vdc", "vdd"]
+            };
+            assert_eq!(targets, want, "{marks:?} {root}");
+            let texts: Vec<String> = all.iter().map(|p| p.to_json().compact()).collect();
+            assert!(texts.iter().all(|t| t.contains(says)), "{texts:?}");
+            assert_eq!(
+                ["/dev/vdb1", "/dev/md127"].map(times),
+                reads,
+                "{marks:?} {root}"
+            );
+        }
+
+        // Assemble doesn't ask `no_file_system`, which would read md127 again.
+        let members = ["/dev/vdb3", "/dev/vdc3", "/dev/vdd3"];
+        r.marked(&["held md:a", "made c"]);
+        r.there(["", "", "", ""]);
+        for node in members {
+            r.put(node, "md:a");
+        }
+        r.t.file("/dev/md127", [0; 4096]);
+        READ.take();
+        assert_eq!(r.refused(ASSEMBLE, &[]).len(), 3);
+        let mut want = [members, members].concat();
+        want.push("/dev/md127");
+        assert_eq!(READ.take(), want);
     }
 
     /// An array made again as it was isn't refused, nor is format before that

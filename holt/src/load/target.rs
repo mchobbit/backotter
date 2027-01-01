@@ -51,7 +51,7 @@ pub struct TargetDisk {
     /// stacked on it, as the scan of the other systems finds them
     /// (other/load.rs: softraid, cgd, `RAIDframe`, GEOM, a pool's datasets):
     /// there no device numbers or device tree say so, for `holds_mount` and
-    /// `foreign_disk`.  Empty on Linux, whose `holds` reads its device tree.
+    /// `foreign_disk`.  Empty on Linux, whose `holds_on` reads its device tree.
     pub mounted: Vec<(String, String)>,
 }
 
@@ -402,6 +402,36 @@ pub(crate) fn resolve_name_on(
     }
 }
 
+/// Every device (kernel name) among ALL of the mount M of a btrfs or a
+/// bcachefs, which may be on several: mountinfo names one of a btrfs's, and a
+/// bcachefs's in one word (`/dev/sda2:/dev/sdb2`), and no holder in sysfs says
+/// so.  Nothing for any other filesystem, or on a system FAM that isn't Linux.
+pub(super) fn fs_devices(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    all: &[BlockDev],
+    m: &Mount,
+) -> Vec<String> {
+    if fam.is_some() || !matches!(m.fstype.as_str(), "btrfs" | "bcachefs") {
+        return Vec::new();
+    }
+    // (mdev's /dev/mapper/<dm_name> is no link: sysfs has it as dm-N.)
+    let kernel_name = |name: String| {
+        let mapped = all.iter().find(|b| b.dm_name.as_ref() == Some(&name));
+        mapped.map_or(name, |b| b.name.clone())
+    };
+    let mut devs: Vec<String> = crate::report::devices_of(sys, all, m)
+        .into_iter()
+        .map(kernel_name)
+        .collect();
+    for d in crate::report::fs_members(sys, &m.fstype, &devs) {
+        if !devs.contains(&d) {
+            devs.push(d);
+        }
+    }
+    devs
+}
+
 /// Whether REAL, a path with no link left in it, is a device's: what is in
 /// /dev (but for /dev/shm, which has ordinary files) or in /sys
 /// (/sys/block/sda), and a device node anywhere (in a chroot's /dev, in
@@ -475,6 +505,10 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
             }
         }
     }
+    let several: Vec<Vec<String>> = mounts
+        .iter()
+        .map(|m| fs_devices(None, sys, &all, m))
+        .collect();
     let swaps: Vec<String> = sys
         .read("/proc/swaps")
         .map(|t| mounts::parse_swaps(&t))
@@ -516,10 +550,11 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
         let mut boot_medium = false;
         let mut holds_root = false;
         for d in std::iter::once(b).chain(parts.iter()) {
-            for m in mounts
-                .iter()
-                .filter(|m| m.devno == d.devno || resolve_name(sys, &m.source) == d.name)
-            {
+            for (m, _) in mounts.iter().zip(&several).filter(|(m, devs)| {
+                m.devno == d.devno
+                    || resolve_name(sys, &m.source) == d.name
+                    || devs.contains(&d.name)
+            }) {
                 if m.target == "/" {
                     holds_root = true;
                 }
@@ -566,10 +601,11 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
                 continue;
             };
             let matches_dev = |x: &str| x == d.name || d.dm_name.as_deref() == Some(x);
-            for m in mounts
-                .iter()
-                .filter(|m| m.devno == d.devno || matches_dev(&resolve_name(sys, &m.source)))
-            {
+            for (m, _) in mounts.iter().zip(&several).filter(|(m, devs)| {
+                m.devno == d.devno
+                    || matches_dev(&resolve_name(sys, &m.source))
+                    || devs.contains(&d.name)
+            }) {
                 holds_root |= m.target == "/";
                 boot_medium |= MEDIUM_MOUNTS.contains(&m.target.as_str());
             }
@@ -1337,7 +1373,12 @@ fn way_past(sys: &Sys, system: &System, node: &str, name: &str) -> String {
     for m in system
         .mounts
         .iter()
-        .filter(|m| on_it(&resolve_name(sys, &m.source)))
+        .filter(|m| {
+            on_it(&resolve_name(sys, &m.source))
+                || fs_devices(crate::other::Family::current(), sys, &system.devs, m)
+                    .iter()
+                    .any(|d| on_it(d))
+        })
     {
         if m.target == "/" {
             return "it holds the running system's /, so start a rescue system".into();
@@ -1945,6 +1986,9 @@ fn mounted_where<'a>(
             .iter()
             .any(|n| devno(n).as_deref() == Some(m.devno.as_str()))
             || in_stack(system, &stack, &resolve_name(sys, &m.source))
+            || fs_devices(crate::other::Family::current(), sys, &system.devs, m)
+                .iter()
+                .any(|d| stack.contains(d))
     });
     on.map(|m| m.target.as_str())
 }
@@ -1985,9 +2029,12 @@ fn other_uses(
         let what = super::release::describe(b);
         let is_b = |x: &str| x == b.name || b.dm_name.as_deref() == Some(x);
         for m in &system.mounts {
-            if (m.devno == b.devno || is_b(&resolve_name(sys, &m.source)))
-                && !under_target(opts, &m.target)
+            if !under_target(opts, &m.target)
                 && !run_mounts.contains(&m.target)
+                && (m.devno == b.devno
+                    || is_b(&resolve_name(sys, &m.source))
+                    || fs_devices(crate::other::Family::current(), sys, &system.devs, m)
+                        .contains(&b.name))
             {
                 out.push(format!("{what} is mounted at {}", m.target));
             }
@@ -2304,17 +2351,9 @@ fn holds_mount(
             .is_some_and(|m| holds_on(fam, sys, system, t, m))
 }
 
-/// Whether the mount M is of something on T (`holds_mount`'s test).  An
-/// empty device number (the BSDs' and illumos' scans fill in none, for
-/// mounts or devices) never matches: only the names do there (RT14: every
-/// disk "held" the repository's mount, so a plan refused them all), and
-/// what's stacked on a disk there is the scan's (`TargetDisk::mounted`).
-fn holds(sys: &Sys, system: &System, t: &TargetDisk, m: &Mount) -> bool {
-    holds_on(crate::other::Family::current(), sys, system, t, m)
-}
-
-/// `holds` on the system FAM (None: Linux): M's source named as
-/// `resolve_name_on` names it there.
+/// Whether the mount M is of something on T (`holds_mount`'s test) on the
+/// system FAM (None: Linux), also where M's filesystem is on several devices
+/// and another one is its source (`fs_devices`).
 fn holds_on(
     fam: Option<crate::other::Family>,
     sys: &Sys,
@@ -2322,10 +2361,35 @@ fn holds_on(
     t: &TargetDisk,
     m: &Mount,
 ) -> bool {
+    holds_source(fam, sys, system, t, m)
+        || fs_devices(fam, sys, &system.devs, m)
+            .iter()
+            .any(|d| names_on(system, t).contains(d))
+}
+
+/// T, its partitions and what's stacked on them, by their kernel names.
+fn names_on(system: &System, t: &TargetDisk) -> Vec<String> {
     let mut names: Vec<String> = std::iter::once(t.b.name.clone())
         .chain(t.parts.iter().map(|p| p.name.clone()))
         .collect();
     names.extend(super::release::stack(&system.devs, &t.b.name));
+    names
+}
+
+/// Whether M's device number or its source, named as `resolve_name_on` names
+/// it on the system FAM, is something on T.  An empty device number (the
+/// BSDs' and illumos' scans fill in none, for mounts or devices) never
+/// matches: only the names do there (RT14: every disk "held" the
+/// repository's mount, so a plan refused them all), and what's stacked on a
+/// disk there is the scan's (`TargetDisk::mounted`).
+fn holds_source(
+    fam: Option<crate::other::Family>,
+    sys: &Sys,
+    system: &System,
+    t: &TargetDisk,
+    m: &Mount,
+) -> bool {
+    let names = names_on(system, t);
     let src = resolve_name_on(fam, sys, &m.source);
     let devno = |d: &str| !m.devno.is_empty() && d == m.devno;
     names.iter().any(|n| {
@@ -2355,8 +2419,9 @@ fn haiku_node_of(disk: &str, spec: &str) -> bool {
 /// The disk scanned here that the mount M is on, when none of TARGETS (the
 /// run's target disks, by kernel name) holds it: another restore's tree
 /// left mounted under --target, a disk mounted there by hand (audit
-/// exec-2).  None when a target holds it, when there are no targets, and
-/// when nothing here can be named for it (a ZFS dataset, a device that
+/// exec-2).  Of a filesystem on several devices, the first disk that holds
+/// one which is on no target.  None when a target holds it, when there are
+/// no targets, and when nothing here can be named for it (a ZFS dataset, a device that
 /// isn't here, a tmpfs): taken as the run's own, as before.  Off Linux the
 /// scan says what is on a disk (`TargetDisk::mounted`), a pool's datasets
 /// too; not where a listing that would say so gave no answer
@@ -2373,7 +2438,14 @@ fn foreign_disk(sys: &Sys, system: &System, targets: &[String], m: &Mount) -> Op
         let mut all = t.mounted.iter();
         all.any(|(dev, at)| *dev == m.source && *at == m.target)
     };
-    let on = |t: &TargetDisk| seen(t) || holds(sys, system, t, m);
+    let fam = crate::other::Family::current();
+    let mut astray = fs_devices(fam, sys, &system.devs, m);
+    astray.retain(|d| !ours.iter().any(|t| names_on(system, t).contains(d)));
+    let astray_on = |t: &&&TargetDisk| names_on(system, t).iter().any(|n| astray.contains(n));
+    if let Some(t) = others.iter().find(astray_on) {
+        return Some(t.b.name.clone());
+    }
+    let on = |t: &TargetDisk| seen(t) || holds_source(fam, sys, system, t, m);
     // (Only the other systems' scan gives a mount no ID.)
     let unknown = |t: &TargetDisk| m.id == 0 && t.use_unknown.is_some();
     if ours.iter().any(|t| on(t) || unknown(t)) {
@@ -5494,6 +5566,154 @@ mod tests {
         assert!(p(&["--map", "vda=vdb", "--erase", "vdc"]).contains("isn't a target"));
     }
 
+    /// `tree`, with a partition on vdb and one on vdc that are the devices of
+    /// one mounted filesystem: a btrfs, whose mount names vdb1 alone, or a
+    /// bcachefs, whose mount names both or one.
+    fn tree_of_two() -> Tree {
+        let t = tree();
+        t.partition("vdb", "vdb1", "253:17", 1, 2048, 65536, &[])
+            .partition("vdc", "vdc1", "253:33", 1, 2048, 65536, &[])
+            .file("/sys/fs/btrfs/features/raid1c34", "")
+            .file("/sys/fs/btrfs/0f5e2a6c/devices/vdb1", "")
+            .file("/sys/fs/btrfs/0f5e2a6c/devices/vdc1", "")
+            .symlink("/sys/fs/bcachefs/7c1d/dev-0/block", "../../../../devices/vdb/vdb1")
+            .symlink("/sys/fs/bcachefs/7c1d/dev-1/block", "../../../../devices/vdc/vdc1");
+        t
+    }
+
+    const TWO_DEVICES: [&str; 3] = [
+        "btrfs /dev/vdb1",
+        "bcachefs /dev/vdb1:/dev/vdc1",
+        "bcachefs /dev/vdb1",
+    ];
+
+    /// Every disk of a mounted btrfs or bcachefs is in use, not the one alone
+    /// that the mount names.
+    #[test]
+    fn a_filesystem_on_two_disks_has_both_in_use() {
+        use super::super::codes::RefusalCode as R;
+        let t = tree_of_two();
+        let s = sys(&t);
+        let refusals = |at: &str, a: &[&str]| {
+            let o = opts(a);
+            let system = scan(&s, &o, &[]);
+            ["vdb", "vdc"].map(|d| {
+                let r = refusal(&layout(), &o, &system, &s, system.disk(d).unwrap());
+                r.map(|(code, text)| {
+                    assert!(code != R::InUse || text.contains(&format!("{d}1 is mounted at {at}")), "{text}");
+                    code
+                })
+            })
+        };
+        for fs in TWO_DEVICES {
+            let mount = |at: &str| {
+                t.file("/proc/self/mountinfo", format!("30 1 0:40 / {at} rw - {fs} rw\n"));
+            };
+            mount("/mnt/backup");
+            assert_eq!(refusals("/mnt/backup", &[]), [Some(R::InUse), Some(R::InUse)], "{fs}");
+            assert_eq!(
+                refusals("/mnt/backup", &["--repo", "/mnt/backup/repo"]),
+                [Some(R::BackupDrive), Some(R::BackupDrive)],
+                "{fs}"
+            );
+            // --erase doesn't let go of it either.
+            let o = opts(&["--map", "vda=vdc", "--fit-largest", "50", "--erase", "vdc"]);
+            let m = map(&layout(), &o, &scan(&s, &o, &[]), &s);
+            assert!(codes(&m).contains(&ProblemCode::InUse), "{fs}: {:?}", m.problems);
+            mount("/");
+            assert_eq!(refusals("/", &[]), [Some(R::RunningRoot), Some(R::RunningRoot)], "{fs}");
+            mount("/cdrom");
+            assert_eq!(refusals("/cdrom", &[]), [Some(R::BootDisk), Some(R::BootDisk)], "{fs}");
+            // Under --target it is load's own, as on one device.
+            mount("/mnt/bko-target/home");
+            assert_eq!(refusals("", &[]), [None, None], "{fs}");
+            let o = opts(&[]);
+            let system = scan(&s, &o, &[]);
+            for d in ["vdb", "vdc"] {
+                assert!(loads_own(&s, &system, &o, &[], d), "{fs}: {d}");
+            }
+            // Two filesystems, one on each, don't touch each other.
+            t.file("/proc/self/mountinfo", "30 1 253:17 / /mnt/a rw - ext4 /dev/vdb1 rw\n");
+            assert_eq!(refusals("/mnt/a", &[]), [Some(R::InUse), None]);
+        }
+    }
+
+    /// The same of one on two LUKS containers, under mdev, where the mount's
+    /// source is a node of its own and no link to dm-N.
+    #[test]
+    fn a_filesystem_on_two_mappings_has_both_disks_in_use() {
+        let t = tree_of_two();
+        for (dm, name, on, disk) in [("dm-0", "cr0", "vdb1", "vdb"), ("dm-1", "cr1", "vdc1", "vdc")] {
+            let b = format!("/sys/block/{dm}");
+            t.disk(dm, &dm.replace("dm-", "252:"), &[], 512)
+                .file(&format!("{b}/size"), "2048\n")
+                .file(&format!("{b}/slaves/{on}"), "")
+                .file(&format!("{b}/dm/name"), format!("{name}\n"))
+                .file(&format!("{b}/dm/uuid"), format!("CRYPT-LUKS2-0123-{name}\n"))
+                .file(&format!("/sys/block/{disk}/{on}/holders/{dm}"), "")
+                .file(&format!("/dev/mapper/{name}"), "")
+                .file(&format!("/sys/fs/btrfs/aaaa/devices/{dm}"), "");
+        }
+        let s = sys(&t);
+        let mount = |at: &str| {
+            t.file(
+                "/proc/self/mountinfo",
+                format!("30 1 0:40 / {at} rw - btrfs /dev/mapper/cr0 rw\n"),
+            );
+        };
+        mount("/mnt/backup");
+        let o = opts(&["--map", "vda=vdc", "--fit-largest", "50", "--erase", "vdc"]);
+        let system = scan(&s, &o, &[]);
+        let held = super::super::release::plan(&s, &system, &["vdc".into()], &["vdc".into()]);
+        assert_eq!(
+            held.problems,
+            [("vdc".to_string(), "dm-1 (cr1) is mounted at /mnt/backup".to_string())]
+        );
+        assert_eq!(
+            other_uses(&s, &system, &o, &[], "vdc"),
+            ["dm-1 (cr1) is mounted at /mnt/backup"]
+        );
+        assert!(holds_mount(None, &s, &system, system.disk("vdc").unwrap(), "/mnt/backup"));
+        assert_eq!(
+            way_past(&s, &system, "/dev/mapper/cr1", "dm-1"),
+            "close it (umount --recursive /mnt/backup, then cryptsetup close cr1) or disconnect that disk"
+        );
+        mount("/");
+        let system = scan(&s, &o, &[]);
+        for d in ["vdb", "vdc"] {
+            assert!(system.disk(d).unwrap().holds_root, "{d}");
+        }
+    }
+
+    /// Another system's tree at --target, on a target and on a disk that is
+    /// none: refused whichever of its devices the mount names.  The run's own
+    /// tree on two targets isn't, nor one on a single device across both disks.
+    #[test]
+    fn a_tree_on_a_target_and_another_disk() {
+        let t = tree_of_two();
+        let s = sys(&t);
+        let at = "/mnt/bko-target";
+        let on = |fs: &str, targets: &[&str]| {
+            t.file("/proc/self/mountinfo", format!("30 1 0:40 / {at} rw - {fs} rw\n"));
+            let system = scan(&s, &opts(&[]), &[]);
+            let targets: Vec<String> = targets.iter().map(ToString::to_string).collect();
+            foreign_tree(&s, &system, &targets, at, &[at.to_string()])
+        };
+        for fs in TWO_DEVICES {
+            assert_eq!(on(fs, &["vdc"]), [(at.to_string(), "vdb".to_string())], "{fs}");
+            assert_eq!(on(fs, &["vdb"]), [(at.to_string(), "vdc".to_string())], "{fs}");
+            assert!(on(fs, &["vdb", "vdc"]).is_empty(), "{fs}");
+        }
+        t.disk("dm-0", "252:0", &[], 512)
+            .file("/sys/block/dm-0/size", "2048\n")
+            .file("/sys/block/dm-0/slaves/vdb1", "")
+            .file("/sys/block/dm-0/slaves/vdc1", "")
+            .file("/sys/block/vdb/vdb1/holders/dm-0", "")
+            .file("/sys/block/vdc/vdc1/holders/dm-0", "")
+            .file("/sys/fs/btrfs/aaaa/devices/dm-0", "");
+        assert!(on("btrfs /dev/dm-0", &["vdc"]).is_empty());
+    }
+
     /// RT14: a scan that fills in no device numbers (the BSDs', illumos')
     /// leaves them empty on the mounts and the disks alike, and two empty
     /// ones are no match: the disk the repository's mount is on is still
@@ -5509,6 +5729,9 @@ mod tests {
             d.parts.iter_mut().for_each(|p| p.devno.clear());
         }
         sy.devs.clear();
+        let holds = |sy: &System, d: &TargetDisk, m: &Mount| {
+            holds_on(crate::other::Family::current(), &s, sy, d, m)
+        };
         let at = |source: &str| Mount {
             source: source.into(),
             target: "/mnt/share".into(),
@@ -5517,7 +5740,7 @@ mod tests {
         let held = |m: &Mount| -> Vec<String> {
             sy.disks
                 .iter()
-                .filter(|d| holds(&s, &sy, d, m))
+                .filter(|d| holds(&sy, d, m))
                 .map(|d| d.b.name.clone())
                 .collect()
         };
@@ -5529,8 +5752,8 @@ mod tests {
             devno: "253:16".into(),
             ..at("/dev/mapper/x")
         };
-        assert!(linux.disks.iter().any(|d| d.b.name == "vdb" && holds(&s, &linux, d, &m)));
-        assert!(!linux.disks.iter().any(|d| d.b.name != "vdb" && holds(&s, &linux, d, &m)));
+        assert!(linux.disks.iter().any(|d| d.b.name == "vdb" && holds(&linux, d, &m)));
+        assert!(!linux.disks.iter().any(|d| d.b.name != "vdb" && holds(&linux, d, &m)));
     }
 
     /// RT14 (haiku6, rt15b/rt16a): Haiku's mounts name a partition by its

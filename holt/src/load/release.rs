@@ -6,7 +6,7 @@
 //! table, the swaps, the PVs and the imported pools; refused when any of it
 //! is mounted, swap, open, or also on a disk that isn't named with --erase.
 
-use super::target::{System, resolve_name};
+use super::target::{System, fs_devices, resolve_name};
 use crate::blockdev::{BlockDev, Kind};
 use crate::sys::Sys;
 
@@ -158,6 +158,10 @@ pub(crate) fn dm_open_counts(sys: &Sys) -> Option<Vec<(String, u32)>> {
 pub fn plan(sys: &Sys, system: &System, held: &[String], erased: &[String]) -> Release {
     // autoreviewed: original kept
     let all = &system.devs;
+    let fam = crate::other::Family::current();
+    let several: Vec<Vec<String>> = (system.mounts.iter())
+        .map(|m| fs_devices(fam, sys, all, m))
+        .collect();
     let mut r = Release::default();
     // (key, action, what it stops) in the order first met, and "a before b".
     let mut actions: Vec<(String, Action, Vec<String>, Vec<String>)> = Vec::new();
@@ -246,11 +250,11 @@ pub fn plan(sys: &Sys, system: &System, held: &[String], erased: &[String]) -> R
             }
             // A holder: never mounted, swap or open, and only on erased disks.
             let d = describe(b);
-            for m in system
-                .mounts
-                .iter()
-                .filter(|m| m.devno == b.devno || on_b(&resolve_name(sys, &m.source)))
-            {
+            for (m, _) in system.mounts.iter().zip(&several).filter(|(m, devs)| {
+                m.devno == b.devno
+                    || on_b(&resolve_name(sys, &m.source))
+                    || devs.contains(&b.name)
+            }) {
                 why.push(format!("{d} is mounted at {}", m.target));
             }
             if system.swaps.iter().any(|s| on_b(s)) {

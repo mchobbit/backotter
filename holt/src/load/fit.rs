@@ -3387,6 +3387,16 @@ impl One<'_> {
                 ),
             ));
         }
+        if kind == "btrfs" && self.btrfs_devices(&c) > 1 {
+            return Err(why(
+                "multi_device",
+                format!(
+                    "--fit-largest: {vg}/{} holds one of {} devices of a btrfs filesystem",
+                    big.name,
+                    self.btrfs_devices(&c)
+                ),
+            ));
+        }
         Ok(big.i)
     }
 
@@ -7335,6 +7345,37 @@ mod tests {
                 .is("multi_device")
                 .contains("has 2 physical volumes")
         );
+        // The largest LV one of two devices of a btrfs: what the mount says is
+        // in use is on both.  Free extents that cover the loss are enough, and
+        // on one device it shrinks.
+        let on_btrfs = |free: u64, devices: &str| {
+            let root = 5119 - 256 - free;
+            let v = D::gpt(LVM_TOTAL)
+                .part(1, 2048, 20 * G, &pv(), "")
+                .vg(vg(
+                    "vda1",
+                    20 * G * 512,
+                    5119,
+                    &[("root", root, vec![0]), ("swap_1", 256, vec![root])],
+                ))
+                .dm(lv_dm("dm-0", "root", "vda1", root * EXT, &btrfs(root * EXT)))
+                .dm(lv_dm("dm-1", "swap_1", "vda1", 256 * EXT, &swap()))
+                .mount("dm-0", root * EXT, GIB)
+                .build();
+            let pool = format!(
+                r#""btrfs":[{{"uuid":"b7b7b7b7-0000-4000-8000-000000000003","devices":[{devices}]}}]"#
+            );
+            crate::json::parse(&v.compact().replace(r#""btrfs":[]"#, &pool)).unwrap()
+        };
+        let two = r#""dm-0","vdb1""#;
+        let less = (LVM_TOTAL - G) * 512;
+        assert!(
+            refused(&on_btrfs(0, two), less, 50)
+                .is("multi_device")
+                .contains("vg0/root holds one of 2 devices of a btrfs filesystem")
+        );
+        fitted(&on_btrfs(512, two), less, 50);
+        fitted(&on_btrfs(0, r#""dm-0""#), less, 50);
         // Thin pools and thin LVs hold no extents of their own: with
         // nothing else in the group, nothing can give any up.
         let thin = crate::json::parse(

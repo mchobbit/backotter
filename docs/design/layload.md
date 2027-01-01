@@ -1607,7 +1607,9 @@ The tool erases disks.  So:
      "Finding the config at boot" finds it);
    - any disk with a mounted partition or active swap, unless load made
      those itself in an earlier stage of this layout (mounted under
-     `--target`, or at its own places in `RUN_DIR` by a run that was killed);
+     `--target`, or at its own places in `RUN_DIR` by a run that was killed).
+     A mounted btrfs or bcachefs on several devices has all of their disks in
+     use, also those that the mount table doesn't name (sysfs lists them);
    - any disk holding the running system's `/`;
    - any disk whose holders (below) can't all be let go of.
    The plan is refused, for every stage, while a node the layout makes
@@ -1896,7 +1898,8 @@ except that the "target is smaller" problem now names the flag.
   the group's free extents first, from the highest down, and if they don't
   cover it the largest logical volume gives up the rest from its end, which
   PCT limits as well.  That volume must be linear, hold a
-  filesystem the fit resizes, and never be swap or a raw volume; a tie for largest is
+  filesystem the fit resizes (so not one of several devices of a btrfs), and
+  never be swap or a raw volume; a tie for largest is
   refused.  The extents that go are dropped and the ones above them
   renumbered downwards in order, keeping `pe_start` and the extent size, with
   the segments, `pe_count` and `dev_size` worked out again.  A striped,

@@ -342,7 +342,7 @@ verify; verify's own checks, the unlock check among them, aren't repeated):
 | `luks-uuid` | every LUKS device of `layout.json` has its UUID and LUKS version |
 | `zpool` | `zpool status -x` healthy; pool names as `layout.json`'s (not `rpool_bko`) |
 | `zfs-keystore` | the keystore zvol and the encryption root as the baseline's |
-| `selinux` | Enforcing where the baseline was, and no AVC denial this boot |
+| `selinux` | Enforcing where the baseline was, and no AVC denial this boot but the OS's own at every boot (`OWN_DENIALS` in bs1-xcheck: Ultramarine's two) |
 | `plan-fresh` | (B) the attempt's `plan.txt`: the partition stage runs, nothing to release |
 | `plan-rlm` | (B, Rocky) as `plan-fresh`, but releasing VG `rlm` is allowed |
 | `check-boot` | `bs1-verify --boot RUN` passes (ostree's or deepin's default deployment, ABRoot's root, SteamOS's default slot) |
@@ -557,9 +557,16 @@ testbed's lock unless named read-only.
      mintupdate-automation-upgrade.timer
      mintupdate-automation-autoremove.timer snapd.service snapd.socket`.
      None of bs1-common's `UPDATERS`, `SNAPSHOTTERS`, `UPDATER_DAEMONS`,
-     `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks).
+     `SYSUPDATE_MASK` may be in it (a test parses bs1-common and checks);
+  4. each user unit of `USER_UNITS` (`gnome-software.service`) that the
+     system has and nobody masked: `systemctl --global mask --runtime`, then
+     each running user systemd reloads and stops it. GNOME Software updates a
+     user's Flatpaks by itself about a minute after the login: Vanilla OS,
+     which logs its user in at the boot, failed its verify on x13 so on
+     2026-12-31.
   It records each change, as it makes it, in `/run/bs1-hold/state` (lines
-  `inhibit`, `masked UNIT`, `stopped UNIT`; written by temp and rename), one
+  `inhibit`, `masked UNIT`, `stopped UNIT`, `usermasked UNIT`; written by temp
+  and rename), one
   line per action on stdout, then `HOLD=on`. Exit 0; 1 if any action failed
   (what was done stays recorded, so `off` undoes it); 3 not root.
 - **`off`:** from the state file alone: unmask what it masked, start again
@@ -864,10 +871,10 @@ The loop:
      lib-gnomeos-x13's case (2026-12-23).
    - After every `reboot`/`restart` into a system whose boot is typed (an
      attended row's restored boot, a bootstrap's first boot), the driver runs
-     `wait-host` with `BS1_WAIT_HOST=5400` and, if the system hasn't
+     `wait-host` with `BS1_WAIT_HOST=2700` and, if the system hasn't
      answered 90 s after the reboot, writes `NEED-PASSPHRASE` ("type
      keys/disk-passphrase at LANE: N prompts"). `wait-install` gets the
-     row's `limit_min` plus those 90 min (plus 10 when nobody types), and
+     row's `limit_min` plus those 45 min (plus 10 when nobody types), and
      its line comes after 360 s (`BS1ALL_KEXEC_GRACE`; the installers took
      about 6 min in QEMU). It says that the installer runs first and that
      the screen will ask: the driver can't see which of the two it is.

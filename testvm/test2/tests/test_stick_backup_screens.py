@@ -278,8 +278,8 @@ class Stops(Base):
     DISK = "mkdir -p $SYSFS/class/block/sdb; STICK=sdb WROTE=yes STORING=yes BK=/b OWN_MNT=no REASON='rustic-bko failed (exit 1)'\n"
 
     def test_a_full_stick(self):
-        full = ("RESULT: FAIL.  Don't rely on this backup: the stick is full.  Use a larger stick, or run this again and leave a "
-                "folder out (--exclude FOLDER).\n")
+        full = ("RESULT: FAIL.  Don't rely on this backup: the stick is full.  Use a larger stick, or leave a folder out: "
+                "type this in the stick's Shell (menu item 1): bko-stick-backup --exclude FOLDER.\n")
         for how in ("df() { printf 'Avail\\n4096\\n'; }", "df() { printf 'Avail\\n9999999999\\n'; }; echo 'Error: No space left on device (os error 28)' >>$LOG"):
             r = self.go(f"SYSFS={self.t}/sys; {self.DISK}{how}; trap - EXIT; finish")
             self.assertIn(full, r.stdout)

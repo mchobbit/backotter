@@ -1361,7 +1361,7 @@ why_fail() {
         [[ $WROTE == no ]] || REASON+="; the next run repairs what this one left on it"
     elif [[ $STORING == yes && $SNAP_CHECKED == no && $REASON != "stopped by "* ]] && stick_full; then
         say "the stick is full; what stopped this: $REASON"
-        REASON="the stick is full.  Use a larger stick, or run this again and leave a folder out (--exclude FOLDER)"
+        REASON="the stick is full.  Use a larger stick, or leave a folder out: type this in the stick's Shell (menu item 1): bko-stick-backup --exclude FOLDER"
     fi
 }
 
@@ -1521,7 +1521,8 @@ mkdir -p -m 700 "$WORK"
 ENDS=$$
 trap finish EXIT
 stop_traps
-LOG=$WORK/run.log LOG_REST=$WORK/run-rest.log
+LOG=$WORK/run.log
+LOG_REST=$WORK/run-rest.log
 : >"$LOG" || die "can't write $LOG"
 # rustic-bko's empty profile (holt-json.md, open question 5's open point,
 # approved 2026-12-10 by the user): each of its runs reads this one alone,

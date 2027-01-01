@@ -1,6 +1,6 @@
 """soplos-bootstrap.sh (testvm/realworld: Soplos Linux by its own installer's
-helper, from the rescue stick), its QEMU rehearsal and make-soplos.sh.  None of
-them has run: no Soplos image was downloaded.  Here: the arguments, the
+helper, from the rescue stick), its QEMU rehearsal and make-soplos.sh.  Their
+headers say what has run.  Here, without a Soplos image: the arguments, the
 arithmetic of the five layouts, the plan, the comparison with the helper's dry
 run (a made-up log in the shape of the installer's source at 95c06396), the
 refusal of a wrong disk with fake tools, no secret in a log or on a command
@@ -112,10 +112,9 @@ class Arguments(unittest.TestCase):
                 self.assertNotIn(never, text)
 
     def test_the_headers_say_what_was_rehearsed(self):
-        for text in (TEXT, QTEXT):
+        for text in (TEXT, QTEXT, MAKE.read_text()):
             self.assertTrue(text.splitlines()[1].startswith("# REHEARSED"))
         self.assertIn("# Never run on a real machine.", TEXT)
-        self.assertTrue(MAKE.read_text().splitlines()[1].startswith("# NOT REHEARSED"))
 
 
 class Layouts(Base):
@@ -516,6 +515,14 @@ class Rehearsal(unittest.TestCase):
                 r = subprocess.run([BASH, "-c", 'set -euo pipefail\n' + line + '\nprintf %s "$bad"', "_", "first"],
                                    capture_output=True, text=True, env=dict(os.environ, W=t))
             self.assertEqual((r.returncode, r.stdout), (0, want), text)
+
+    def test_a_guest_s_check_boot_lets_only_those_two_fail(self):
+        pattern = re.search(r'! echo "\$f" \| grep -vE "(\^\(vboxadd[^"]*)" && grep -qx ID=soplos', MAKE.read_text()).group(1)
+        two = "vboxadd-service.service loaded failed failed x\nvboxadd.service loaded failed failed x\n"
+        for text, want in (("\n", 1), (two, 1), (two + "ssh.service loaded failed failed x\n", 0),
+                           ("vboxadd-other.service loaded failed\n", 0), ("vboxaddXservice loaded\n", 0)):
+            r = subprocess.run(["grep", "-vE", pattern.replace("\\$", "$")], input=text, capture_output=True, text=True)
+            self.assertEqual(r.returncode, want, text)
 
     def test_serial_console_words(self):
         # GRUB's own default words come after them; the other loaders end with them.

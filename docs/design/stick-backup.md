@@ -28,8 +28,10 @@ stick, a script before any bko-rescue screen, a restore to prove the backup).
 3. On the first run the stick adds a fourth partition on the rest of itself,
    formats it btrfs, and backs up the machine's internal disks to it.  Later
    runs reuse the partition and add a snapshot to the same repository.
-4. When it prints `Done: the backup is checked.  You can shut down and
-   remove the stick.`, shut down and take the stick away.  Started from the
+4. When it prints `You can turn this PC off now, and then take the stick
+   out.`, do so.  Above that line is the result: `RESULT: PASS.  The backup
+   is complete, and all of it was read back from the stick.`, or `RESULT:
+   PARTIAL.` with a list of what the backup lacks.  Started from the
    GRUB entry or item 5, the result screen says what next: after a PASS,
    Enter powers the PC off (`r` reboots, `m` shows the menu); after
    anything else Enter shows the menu, its reason still on screen above.
@@ -68,7 +70,7 @@ bko-stick-backup [--password-file FILE] [--exclude PATH]... [--leave-out VG/LV].
   repository to check it before anything is backed up.
 - `--dry-run` does every check and prints what it would do, writing
   nothing (not even partition 4).
-- `--poweroff` shuts the machine down after the "Done" line.
+- `--poweroff` shuts the machine down after a PASS.
 - `--exclude PATH` leaves PATH's contents out of the backup (see "Leaving a
   folder out").
 - `--leave-out VG/LV` leaves a raw volume out: a restore gives it back empty,
@@ -142,7 +144,7 @@ machine leaves the stick and the disks byte-for-byte as they were.
    `rustic-bko backup --set-atime yes` with `RUSTIC_STRICT_EXIT=true`,
    then `rustic-bko check --read-data`.
 8. **Finish**: unmount everything, `btrfs filesystem sync`, `sync`,
-   `blockdev --flushbufs` on the stick, and only then print "Done".
+   `blockdev --flushbufs` on the stick, and only then print the last line.
 
 ## Growing the stick
 
@@ -472,11 +474,10 @@ folder out so it does.
    (`!home/*/*`) matches nothing when the source is an absolute path.
 5. **Recorded loudly**: a snapshot tag `excluded:<path>` (blanks, commas and
    backslashes in it as fstab writes them, `\040`, `\054`, `\134`, since
-   rustic-bko and bko-stick-restore split tags there), a "NOT BACKED UP"
+   rustic-bko and bko-stick-restore split tags there), a PARTIAL
    paragraph at the top of the machine's README.txt, `excluded.txt` beside
-   it, lines in run.log, and the final message: `Done, but <path> (<size>)
-   was NOT backed up.  Back it up separately.` instead of the plain Done
-   line.  A later run on a terminal names the earlier exclusion and asks,
+   it, lines in run.log, and the result: PARTIAL, exit 3, with `what is in
+   <path> (<size>): you left it out`.  A later run on a terminal names the earlier exclusion and asks,
    before the question of room and the confirm screen (1. leave it out
    again, 2. save everything, 3. stop; no default); without a terminal only
    `--exclude` leaves anything out, and the run says the last one left
@@ -579,6 +580,17 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   is, with a warning before the backup and after the result, the snapshot
   tagged `degraded:NAME`, which RESULT, README.txt and restorable.json's
   `degraded` repeat.
+- **PARTIAL: anything it lacks (2027-01, the user).** PASS says "complete".
+  So whatever a checked backup lacks makes it `RESULT: PARTIAL`, exit 3, and
+  the result screen names each thing on a line of its own: what couldn't be
+  read, what a restore will refuse or ask about, a file system that isn't
+  open here, and what the person left out: a folder, a volume or
+  `--leave-empty`.  Those say "you left it out": a choice, no damage.  After
+  a PARTIAL, Enter on the console opens the menu instead of powering the PC
+  off, and `--poweroff` doesn't.  The backup is kept, listed and restored as
+  any other.  Before, a folder left out, `--leave-empty` and a file system
+  not open ended PASS, exit 0; a backup made then stays what it was: its
+  tags are the same.
 - **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
   RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the
   run lists them (`unreadable.txt` in its log dir, the first 20 on the
@@ -638,7 +650,7 @@ The dump marks what it recognised nothing on: an LVM volume
 (`raw_volume`: a virtual machine's disk, Nobara's reserve) or a GPT
 partition (`raw_partition`: GNOME OS's and ZimaOS's slots).  Only an image
 brings one back, and load refuses a backup without it.  Until this the stick
-left them out and still ended "Done: the backup is checked" (audit
+left them out and still ended "the backup is checked" (audit
 2026-12-22, issue 01).  Built, with unit tests
 (test_stick_raw_volumes.py); no stick has run it yet (Q43, Q44).
 
@@ -672,8 +684,8 @@ left them out and still ended "Done: the backup is checked" (audit
   holder in /sys, a btrfs, bcachefs or ZFS pool) always stops the run: its
   image, written back, would damage that.
 - **A file system the layout lists that isn't open on the stick** doesn't stop
-  the run: the confirm screen and the last line name it ("NOT backed up: not
-  open here"), exit 0.  The snapshot is tagged `excluded:<path>` too, written
+  the run: the confirm screen and the result name it ("it isn't open here"),
+  and the run ends PARTIAL, exit 3 (until 2027-01 exit 0).  The snapshot is tagged `excluded:<path>` too, written
   as a folder's is, so bko-rescue marks it incomplete and asks before it uses it.
 - **Room:** the images count in the estimate, a thin volume by what is in it
   (`mapped_bytes`).  `raw-stored.tsv` in the machine's folder says what earlier
@@ -724,7 +736,7 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 
 | # | Case | Pass means |
 |---|------|------------|
-| Q1 | First run, UEFI | partition 4 made, backup + `check --read-data` exit 0, "Done" printed |
+| Q1 | First run, UEFI | partition 4 made, backup + `check --read-data` exit 0, PASS |
 | Q2 | Boot the grown stick again, UEFI and BIOS | both reach the stick's shell (the grow didn't break booting) |
 | Q3 | Second run | same repository, second snapshot, check exit 0 |
 | Q4 | Restore from partition 4 with `bko-holt load --erase`, boot the guest | guest boots, compare finds 0 unexpected differences |

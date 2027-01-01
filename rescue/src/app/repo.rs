@@ -457,7 +457,8 @@ pub enum Gap {
     /// doesn't say how many (partial all the same).
     Partial(Option<u64>),
     /// `excluded:WHAT`: a folder's contents (`/home`) or a raw volume
-    /// (`VG/LV`) left out on purpose.
+    /// (`VG/LV`) left out on purpose, or a file system that wasn't open.
+    /// `left-empty:NAME`: a partition left out on purpose.
     LeftOut(String),
     /// `degraded:NAME`: an array or pool with a disk missing or failing.
     Degraded(String),
@@ -506,6 +507,7 @@ fn gap(tag: &str) -> Option<Gap> {
     match tag.split_once(':') {
         Some(("partial", count)) => Some(Gap::Partial(count.parse().ok())),
         Some(("excluded", what)) => Some(Gap::LeftOut(clean(what))),
+        Some(("left-empty", name)) => Some(Gap::LeftOut(format!("the partition {}", clean(name)))),
         Some(("degraded", name)) => Some(Gap::Degraded(clean(name))),
         None if tag == "restore-refused" => Some(Gap::Refused),
         None if tag == "restore-asks" => Some(Gap::Asks),
@@ -1094,6 +1096,11 @@ mod tests {
             (
                 "excluded:vg0/scratch",
                 Gap::LeftOut("vg0/scratch".into()),
+                "incomplete",
+            ),
+            (
+                "left-empty:sda3",
+                Gap::LeftOut("the partition sda3".into()),
                 "incomplete",
             ),
             ("restore-refused", Gap::Refused, "incomplete"),

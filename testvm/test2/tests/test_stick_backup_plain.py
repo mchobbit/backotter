@@ -588,31 +588,55 @@ echo "${{m:-$2}}"
 
 
 @unittest.skipUnless(BASH, "needs bash")
-class LastLine(stacks.LibBase):
-    """The PASS line names what wasn't backed up: a folder excluded and a
-    partition left empty, both when both (audit 2026-12-23 review)."""
+class ChosenOut(stacks.LibBase):
+    """PASS says "complete", so a backup that lacks anything ends PARTIAL, what was
+    left out by choice named as a choice (until 2027-01 it was a PASS, after
+    which Enter powers the PC off)."""
 
-    def last(self, excl, empty):
+    def end(self, state):
+        """How the script's last lines and finish() end with STATE."""
         text = stacks.SCRIPT.read_text()
-        i = text.index("        PASS)\n            if [[ ${#EXCL[@]} -gt 0 && ${#LEFT_EMPTY[@]} -gt 0 ]]; then")
-        block = text[text.index("            if", i):text.index("            [[ $POWEROFF == yes ]]", i)]
-        fns = stacks.function(text, "excl_text")
+        last = text[text.index("STEP=done RESULT=PASS REASON=\n"):]
+        fns = "".join(stacks.function(text, n) for n in (
+            "left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
+            "restore_whys", "excl_text", "finish"))
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
-        r = self.run_bash(fns + f"EXCL=({excl}) LEFT_EMPTY=({empty}) GAPS=()\n{block}")
-        return r.stdout.split("REASON=")[0].strip()
+        (self.t / "work" / "warnings.txt").write_text("")
+        r = self.run_bash("""OWN_MNT=no S0_PENDING=no ON_STICK=yes HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=yes EXCL=() DEGRADED=() LEFT_EMPTY=()
+SNAP_ID=abc SNAP_CHECKED=yes PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=N STAMP=s MDIR= WROTE=yes
+declare -A CAND=([/home]=2147483648)
+sync() { :; }
+systemctl() { echo "systemctl $*"; }
+""" + f"{state}\ntrap finish EXIT\n{last}", extra=fns)
+        return r.returncode, r.stdout, (self.t / "work" / "RESULT").read_text()
 
-    def test_both(self):
-        out = self.last("/home", "/dev/vda3")
-        self.assertIn("Done, but /home", out)
-        self.assertIn("NOT backed up (back it up separately), and /dev/vda3 (4.0 GiB) was NOT backed up "
-                      "(--leave-empty: a restore makes it again with nothing restored in it).", out)
+    def test_complete_is_a_pass(self):
+        rc, out, result = self.end("")
+        self.assertEqual((rc, result.splitlines()[0]), (0, "PASS"), out)
+        self.assertIn("RESULT: PASS.  The backup is complete, and all of it was read back from the stick.\n", out)
+        self.assertTrue(out.endswith("You can turn this PC off now, and then take the stick out.\nsystemctl poweroff\n"), out)
 
-    def test_each_alone(self):
-        self.assertIn("NOT backed up.  Back it up separately.", self.last("/home", ""))
-        self.assertNotIn("vda3", self.last("/home", ""))
-        self.assertEqual(self.last("", "/dev/vda3 /dev/vda4"), "Done, but /dev/vda3 (4.0 GiB) and /dev/vda4 (4.0 GiB) were "
-                         "NOT backed up (--leave-empty): a restore makes it again with nothing restored in it.")
-        self.assertEqual(self.last("", ""), "Done: the backup is checked.  You can shut down and remove the stick.")
+    def test_anything_left_out_is_partial_and_named(self):
+        for state, line, said in (
+                ("EXCL=(/home)", "  what is in /home (2.0 GiB): you left it out\n", "not backed up: /home (2.0 GiB)"),
+                ("LEFT_EMPTY=(/dev/vda3)", "  what is in the partition /dev/vda3 (4.0 GiB): you left it out (--leave-empty), "
+                 "and a restore gives it back empty\n", "left empty: /dev/vda3 (4.0 GiB)"),
+                ("LEFT=($'v/a\\t4294967296')", "  the volume v/a (4.0 GiB): you left it out, and a restore gives it back EMPTY\n",
+                 "volumes not backed up: v/a (4.0 GiB)"),
+                ("GAPS=($'/data\\t/dev/sdb1, ext4')", "  what is in /data (/dev/sdb1, ext4): it isn't open here, and a restore gives it "
+                 "back EMPTY\n", "/data (/dev/sdb1, ext4) was NOT backed up: not open here")):
+            rc, out, result = self.end(state)
+            self.assertEqual((rc, result.splitlines()[0]), (3, "PARTIAL"), (state, out))
+            self.assertIn("RESULT: PARTIAL.  What is in the backup was read back from the stick, but it lacks:\n" + line, out)
+            self.assertIn(said, result)
+            self.assertNotIn("RESULT: PASS", out)
+            self.assertNotIn("failing", out, "a choice is no damage")
+            self.assertNotIn("systemctl", out)
+            self.assertTrue(out.endswith("You can turn this PC off now, and then take the stick out.\n"), out)
+
+    def test_each_thing_has_its_line(self):
+        rc, out, _ = self.end("EXCL=(/home) LEFT_EMPTY=(/dev/vda3 /dev/vda4) LEFT=($'v/a\\t0')")
+        self.assertEqual((rc, out.count("you left it out"), out.count("RESULT:")), (3, 4, 1), out)
 
 
 @unittest.skipUnless(BASH, "needs bash")

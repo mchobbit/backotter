@@ -309,15 +309,15 @@ class Unreadable(LibBase):
         fn = function(t, "partial_list") + function(t, "partial_rest")
         r = self.run_bash(fn + f"SNAP_ID=abc PARTIAL={partial} LEFT_OUT={left} PARTIAL_UNNAMED=no; "
                                f"partial_list {f} /x/unreadable.txt; say \"$(partial_rest)\"")
-        return re.sub(r"^\S+ ", "", r.stdout.split("REASON=")[0].strip(), flags=re.M)
+        return re.sub(r"^\d\d:\d\d:\d\d ", "", r.stdout.split("REASON=")[0].rstrip(), flags=re.M)
 
     def test_metadata_losses_listed_apart_and_never_the_rest(self):
         out = self.said([("/srv/big", "left out: Input/output error"),
                          ("/etc/shadow", "saved without its metadata: extended attribute security.selinux: x")], 2, 1)
         self.assertEqual(out.split("\n")[:4], [
-            "  Left out, NOT in the backup:", "    /srv/big: Input/output error",
-            "  Saved without some of their metadata (they ARE in the backup; a restore gives them back without what's said):",
-            "    /etc/shadow: saved without its metadata: extended attribute security.selinux: x"])
+            "    Left out, NOT in the backup:", "      /srv/big: Input/output error",
+            "    Saved without some of their metadata (they ARE in the backup; a restore gives them back without what's said):",
+            "      /etc/shadow: saved without its metadata: extended attribute security.selinux: x"])
         self.assertNotIn("The rest is backed up", out)
         out = self.said([("/etc/shadow", "saved without its metadata: x")], 1, 0)
         self.assertNotIn("Left out", out)
@@ -392,7 +392,7 @@ class Unreadable(LibBase):
     def warned(self, lines, snippet):
         (self.t / "work" / "warnings.txt").write_text("".join("\t".join(x) + "\n" for x in lines))
         t = SCRIPT.read_text()
-        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "restore_words", "restore_whys", "show_warnings", "finish"))
+        fns = "".join(function(t, n) for n in ("partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "show_warnings", "finish"))
         r = self.run_bash(snippet, extra=fns)
         return r.returncode, r.stdout.split("REASON=")[0]
 
@@ -411,16 +411,13 @@ sync() { :; }
 """
 
     def test_a_refused_restore_ends_partial(self):
-        for mark, kind, words in (("refused", "refused", "a restore will refuse this backup as it is"),
-                                  ("asks", "ask", "a restore will need a decision before it uses this backup")):
+        for mark, kind, words in (("refused", "refused", "a restore will REFUSE it as it is"),
+                                  ("asks", "ask", "a restore will need a decision")):
             rc, out = self.warned([(kind, "no pools")], self.FINISH + f"PARTIAL=0 RESTORE={mark}; finish")
             self.assertEqual(rc, 3, out)
-            self.assertIn(f"RESULT: PARTIAL: {words}:", out)
-            self.assertIn("no pools", out)
-            self.assertIn(f"tagged restore-{mark}", out)
+            self.assertIn(f"RESULT: PARTIAL.  What is in the backup was read back from the stick, but it lacks:\n  {words}: no pools\n", out)
             self.assertNotIn("couldn't be read whole", out)
-            self.assertNotIn("Done: the backup is checked", out)
-            self.assertTrue(out.strip().splitlines()[-1].startswith(f"Done, but {words}"), out)
+            self.assertNotIn("RESULT: PASS", out)
 
     def test_unreadable_files_and_a_refused_restore(self):
         (self.t / "work" / "unreadable.txt").write_text("/x\tleft out: I/O error\n")
@@ -429,7 +426,7 @@ sync() { :; }
         # (partial_list's sections, F6: what is left out under its heading.)
         self.assertIn("Left out, NOT in the backup:", out)
         self.assertIn("/x: I/O error", out)
-        self.assertIn("Also: a restore will refuse", out)
+        self.assertIn("  a restore will REFUSE it as it is: no pools", out)
 
     def test_a_failed_zfs_from_the_layout_to_the_result(self):
         # What the dump marks when the system's zpool or zfs gave no answer,
@@ -438,8 +435,8 @@ sync() { :; }
         # ends as before.
         t = SCRIPT.read_text()
         read = re.search(r'^"\$STOREPY" warnings "\$WORK/layout.json".*?^fi\n', t, re.M | re.S).group(0)
-        ends = re.search(r"^\[\[ \$PARTIAL -eq 0 && -z \$RESTORE \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
-        fns = "".join(function(t, n) for n in ("restore_words", "restore_whys", "excl_text", "finish"))
+        ends = re.search(r"^\[\[ -z \$\(lacks\) \]\] \|\| RESULT=PARTIAL$", t, re.M).group(0)
+        fns = "".join(function(t, n) for n in ("lacks", "result_partial", "restore_whys", "excl_text", "finish"))
         fakes = 'die() { echo "DIED: $*"; exit 1; }\nsystemctl() { echo "systemctl $*"; }\n'
         run = fakes + self.FINISH.replace("POWEROFF=no", "POWEROFF=yes").replace("RESULT=PARTIAL", "RESULT=PASS") + (
             f"STACKED=no NO_IGNORE=0 LEFT_EMPTY=() NAME=BKOBACKUP STAMP=s MDIR= WROTE=yes ON_STICK=yes PARTIAL=0 RESTORE= STOREPY={BIN}/bko-store\n"
@@ -467,7 +464,7 @@ sync() { :; }
                 self.assertIn(f"\nrestore-refused\nit will refuse: {why}\n", result)
             else:
                 self.assertEqual(r.returncode, 0, out + r.stderr)
-                self.assertIn("Done: the backup is checked.  You can shut down and remove the stick.\nsystemctl poweroff", out)
+                self.assertIn("You can turn this PC off now, and then take the stick out.\nsystemctl poweroff", out)
                 self.assertNotIn("refuse", out + result)
                 self.assertEqual(result.splitlines()[0], "PASS")
 
@@ -481,7 +478,7 @@ sync() { :; }
         self.assertLess(read, shown)
         self.assertLess(shown, t.index("STEP=done RESULT=DRY"))
         self.assertIn('for tg in "${DEGRADED[@]}" ${RESTORE:+"restore-$RESTORE"}; do opts+=(--tag "$tg")', t)
-        self.assertIn('[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL', t)
+        self.assertIn('[[ -z $(lacks) ]] || RESULT=PARTIAL', t)
 
     def dir_with_a_lost_file(self, listed):
         """$SRC/usr/bin holding ld.gold, ld.bfd and a subdir; a fake rustic-bko whose

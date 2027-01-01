@@ -987,7 +987,8 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
 
 - 2026-12-22, the user: a mark, one question, and the mark again in
   Review.  bko-stick-backup's tags say what a backup lacks: `partial:N`,
-  `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `degraded:NAME`,
+  `excluded:PATH` (a folder, or a raw volume as `VG/LV`), `left-empty:NAME`
+  (a partition left out by choice; shown since 2027-01), `degraded:NAME`,
   `restore-refused` and `restore-asks` (`Snap::gaps`).
 - Its tag column says "incomplete", or "degraded" when a degraded array or
   pool is all, after "unchecked" and before "newest"; a

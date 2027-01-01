@@ -620,10 +620,10 @@ def backup_script(prefix: str, src_id: str | None) -> str:
     lines = [
         f"check {prefix}-run 'printf \"%s\\n\" {BACKUP_PW} >/run/bko-bt-pw; printf \"YES\\n\" | "
         f"bko-stick-backup --password-file /run/bko-bt-pw >/run/bko-bt-backup.out 2>&1; r=$?; "
-        f"grep -E \"RESULT|^Done\" /run/bko-bt-backup.out | tail -n 3; echo \"exit $r\"; "
+        f"grep -E \"RESULT|^You can\" /run/bko-bt-backup.out | tail -n 3; echo \"exit $r\"; "
         f"test $r = 0 || grep -hv unmounting /run/backotter/stick-backup/*/run.log | grep -B8 -m 1 \"^[0-9:]*   exit [1-9]\"; "
         f"test $r = 0'",
-        f"check {prefix}-done 'grep -F \"Done: the backup is checked.\" /run/bko-bt-backup.out'",
+        f"check {prefix}-done 'grep -F \"RESULT: PASS.  The backup is complete\" /run/bko-bt-backup.out'",
         f"check {prefix}-p4 'mkdir -p /mnt/bko-bt && mount -o ro LABEL=BKOBACKUP /mnt/bko-bt && "
         f"ls -d /mnt/bko-bt/backotter-backup.json /mnt/bko-bt/restorable.json /mnt/bko-bt/{folder}; "
         f"r=$?; umount /mnt/bko-bt; exit $r'",

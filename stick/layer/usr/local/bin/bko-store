@@ -430,9 +430,9 @@ LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:", "restore-refuse
 def not_whole(tag):
     """Whether a "checked" backup with TAG is checked, but not whole: each of
     LEFT_OUT but a path's (a folder left out by choice, a file system that
-    wasn't open on the stick) and a partition's left empty by choice.  Such a
-    run of bko-stick-backup ends PASS, one with the others PARTIAL, or with a
-    warning (a degraded source)."""
+    wasn't open on the stick) and a partition's left empty by choice: the
+    backup is whole but for what its maker chose.  bko-stick-backup ends
+    PARTIAL for these too (PASS until 2027-01); the count is as it was."""
     return tag.startswith(LEFT_OUT) and not tag.startswith(("excluded:/", "left-empty:"))
 
 

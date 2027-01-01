@@ -14,7 +14,7 @@
 # system.json, its disk layout (bko-holt dump) inside, at /.bko-holt/system.json
 # (--add-file), and reads the whole backup back (check --read-data, and the
 # system.json).  A snapshot is tagged bko-unchecked until that read-back
-# passes.  It prints "Done" only once everything is on the stick and flushed.
+# passes.  Its last line comes only once everything is on the stick and flushed.
 #
 # A machine's folder in the old layout (backups/machines/<install-id>, before
 # 2026-12) moves to the new one at its next run, the same repository: first
@@ -41,9 +41,9 @@
 #                         Only for one that holds nothing to keep (never
 #                         formatted, a leftover); a volume not opened (plain
 #                         dm-crypt, VeraCrypt) would be lost.  Said in the
-#                         log, the README, the last line it prints and the
-#                         snapshot's tags (left-empty:NAME, NAME its kernel
-#                         name, sda3), which a restore shows
+#                         log, the README, the result and the snapshot's
+#                         tags (left-empty:NAME, NAME its kernel name,
+#                         sda3), which a restore shows
 #   --leave-out VG/LV     leaves a raw volume (below) out of the backup: a
 #                         restore gives it back EMPTY, and the run ends PARTIAL
 #   --try-anyway          goes ahead when the estimate says it may not fit,
@@ -54,7 +54,7 @@
 #                         to again): the only way past that refusal
 #   --dry-run             makes every check and says what it would do; writes
 #                         nothing at all
-#   --poweroff            shuts the machine down after "Done"
+#   --poweroff            shuts the machine down after a PASS
 #
 # Nothing is ever written to the internal disks: they're mounted read-only.
 # On the stick it writes the GPT (once, to add partition 4 and give the stick
@@ -117,7 +117,12 @@
 # never one the system can't boot or run without (the system folders, /nix,
 # /gnu, /ostree, /sysroot, /var, /var/lib, or one holding the kernel, init or
 # the package database).  What's left out is said in the snapshot's tags (excluded:PATH),
-# README.txt, the log, and the last line it prints.
+# README.txt, the log and the result.
+#
+# PASS (exit 0) means complete.  A backup that lacks anything ends PARTIAL
+# (exit 3), kept and checked, each thing named: also what was left out by
+# choice (a folder, a volume, --leave-empty), which the result says was your
+# choice, and a file system that isn't open here.
 #
 # On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
 # bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
@@ -783,15 +788,15 @@ partial_list() {
     local f=$1 where=$2 n path why
     n=$(grep -c $'\tleft out: ' "$f")
     if [[ $n -gt 0 ]]; then
-        say "  Left out, NOT in the backup:"
-        grep $'\tleft out: ' "$f" | head -n 20 | while IFS=$'\t' read -r path why; do say "    $path: ${why#left out: }"; done
-        [[ $n -le 20 ]] || say "    ... and $((n - 20)) more: the whole list is in $where"
+        tell "    Left out, NOT in the backup:"
+        grep $'\tleft out: ' "$f" | head -n 20 | while IFS=$'\t' read -r path why; do tell "      $path: ${why#left out: }"; done
+        [[ $n -le 20 ]] || tell "      ... and $((n - 20)) more: the whole list is in $where"
     fi
     n=$(grep -vc $'\tleft out: ' "$f")
     if [[ $n -gt 0 ]]; then
-        say "  Saved without some of their metadata (they ARE in the backup; a restore gives them back without what's said):"
-        grep -v $'\tleft out: ' "$f" | head -n 20 | while IFS=$'\t' read -r path why; do say "    $path: $why"; done
-        [[ $n -le 20 ]] || say "    ... and $((n - 20)) more: the whole list is in $where"
+        tell "    Saved without some of their metadata (they ARE in the backup; a restore gives them back without what's said):"
+        grep -v $'\tleft out: ' "$f" | head -n 20 | while IFS=$'\t' read -r path why; do tell "      $path: $why"; done
+        [[ $n -le 20 ]] || tell "      ... and $((n - 20)) more: the whole list is in $where"
     fi
 }
 
@@ -807,13 +812,43 @@ partial_rest() {
     fi
 }
 
-# restore_words: what a restore will do with this backup's layout ($RESTORE).
-restore_words() {
-    if [[ $RESTORE == refused ]]; then
-        echo "a restore will refuse this backup as it is"
-    else
-        echo "a restore will need a decision before it uses this backup"
+# lacks [LIST]: what this backup lacks, one a line; nothing when it is complete.
+# What was left out by choice says so: it is no damage.  LIST: the file that
+# names the paths it couldn't read whole.
+lacks() {
+    local e p
+    [[ $PARTIAL -eq 0 ]] || echo "$(partial_words)${1:+ ($1)}"
+    for e in ${LEFT[@]+"${LEFT[@]}"}; do
+        echo "the volume ${e%%$'\t'*}$(vol_size "${e#*$'\t'}"): you left it out, and a restore gives it back EMPTY"
+    done
+    for p in ${EXCL[@]+"${EXCL[@]}"}; do echo "what is in $p ($(hsize "${CAND[$p]:-0}")): you left it out"; done
+    for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do
+        echo "what is in the partition $(LEFT_EMPTY=("$p") && empty_text): you left it out (--leave-empty), and a restore gives it back empty"
+    done
+    for e in ${GAPS[@]+"${GAPS[@]}"}; do
+        echo "what is in ${e%%$'\t'*} (${e#*$'\t'}): it isn't open here, and a restore gives it back EMPTY"
+    done
+    [[ -z $RESTORE ]] ||
+        sed -n $'s/^refused\t/a restore will REFUSE it as it is: /p; s/^ask\t/a restore will need a decision: /p' "$WORK/warnings.txt"
+}
+
+# result_partial: the result screen of a PARTIAL backup: each thing it lacks,
+# under the first the paths by name.
+result_partial() {
+    local l first=yes
+    tell "RESULT: PARTIAL.  What is in the backup was read back from the stick, but it lacks:"
+    while IFS= read -r l; do
+        tell "  $l"
+        if [[ $first == yes && $PARTIAL -gt 0 && -s $WORK/unreadable.txt ]]; then
+            partial_list "$WORK/unreadable.txt" "$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt"
+        fi
+        first=no
+    done < <(lacks)
+    if [[ $PARTIAL -gt 0 ]]; then
+        say "$(partial_rest)"
+        tell "A disk may be failing: copy those files off another way if you can, and replace it."
     fi
+    [[ -z $RESTORE ]] || tell "Do what those lines say, and back up again while this PC still works."
 }
 
 # restore_whys: the warnings that say so, one a line.
@@ -1176,31 +1211,8 @@ finish() {
     fi
     printf '\n' | tee -a "$LOG"
     case $RESULT in
-        PASS)
-            say "RESULT: PASS"
-            [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
-            [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || say "NOT BACKED UP (--leave-empty): $(empty_text); a restore makes them again with nothing restored in them"
-            ;;
-        PARTIAL)
-            # D2: the backup is kept, and checked; what it lacks is listed.
-            if [[ ${#LEFT[@]} -gt 0 ]]; then
-                say "RESULT: PARTIAL: $(left_words)."
-                say "The rest is backed up and checked: snapshot $SNAP_ID.  A restore asks about it (bko-holt load: --accept-empty VG/LV)."
-            fi
-            if [[ $PARTIAL -gt 0 ]]; then
-                say "$([[ ${#LEFT[@]} -gt 0 ]] && echo "Also" || echo "RESULT: PARTIAL"): $(partial_words):"
-                unr=$([[ $ON_STICK == yes ]] && echo "$LOGDIR" || echo "$WORK")/unreadable.txt
-                [[ ! -s $WORK/unreadable.txt ]] || partial_list "$WORK/unreadable.txt" "$unr"
-                say "$(partial_rest)"
-            fi
-            if [[ -n $RESTORE ]]; then
-                say "$([[ ${#LEFT[@]} -gt 0 || $PARTIAL -gt 0 ]] && echo "Also" || echo "RESULT: PARTIAL"): $(restore_words):"
-                restore_whys | while IFS= read -r why; do say "  $why"; done
-                say "Its files are in the backup: snapshot $SNAP_ID, tagged restore-$RESTORE.  Do what the lines above say and back up again while this machine still works."
-            fi
-            [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
-            [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || say "NOT BACKED UP (--leave-empty): $(empty_text); a restore makes them again with nothing restored in them"
-            ;;
+        PASS) tell "RESULT: PASS.  The backup is complete, and all of it was read back from the stick." ;;
+        PARTIAL) result_partial ;;     # It is kept, and checked.
         DRY) say "Dry run: nothing was written." ;;
         *)
             say "RESULT: FAIL: $REASON"
@@ -1216,7 +1228,7 @@ finish() {
     esac
     if [[ $RESULT == PASS || $RESULT == PARTIAL ]]; then
         for tg in "${DEGRADED[@]}"; do
-            say "WARNING: backed up from a DEGRADED array or pool ($tg): its missing or failed disk needs replacing."
+            tell "WARNING: backed up from a DEGRADED array or pool ($tg): its missing or failed disk needs replacing."
         done
     fi
     if [[ $ON_STICK == yes ]]; then
@@ -1238,27 +1250,11 @@ finish() {
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
     case $RESULT in
-        PASS)
-            if [[ ${#EXCL[@]} -gt 0 && ${#LEFT_EMPTY[@]} -gt 0 ]]; then
-                echo "Done, but $(excl_text) $([[ ${#EXCL[@]} -gt 1 ]] && echo were || echo was) NOT backed up (back it up separately), and $(empty_text) $([[ ${#LEFT_EMPTY[@]} -gt 1 ]] && echo were || echo was) NOT backed up (--leave-empty: a restore makes it again with nothing restored in it)."
-            elif [[ ${#EXCL[@]} -gt 0 ]]; then
-                echo "Done, but $(excl_text) $([[ ${#EXCL[@]} -gt 1 ]] && echo were || echo was) NOT backed up.  Back it up separately."
-            elif [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
-                echo "Done, but $(empty_text) $([[ ${#LEFT_EMPTY[@]} -gt 1 ]] && echo were || echo was) NOT backed up (--leave-empty): a restore makes it again with nothing restored in it."
-            elif [[ ${#GAPS[@]} -eq 0 ]]; then
-                echo "Done: the backup is checked.  You can shut down and remove the stick."
-            fi
-            [[ ${#GAPS[@]} -eq 0 ]] || echo "$([[ ${#EXCL[@]} -gt 0 || ${#LEFT_EMPTY[@]} -gt 0 ]] && echo "Also" || echo "Done, but") $(gaps_words).  The rest is checked."
+        PASS | PARTIAL)
+            echo "You can turn this PC off now, and then take the stick out."
+            [[ $RESULT == PASS ]] || exit 3     # No --poweroff: the list above is to be read.
             [[ $POWEROFF == yes ]] && systemctl poweroff
             exit 0
-            ;;
-        PARTIAL)
-            # No --poweroff: the list above is to be read.
-            [[ ${#LEFT[@]} -eq 0 ]] || echo "Done, but $(left_words).  The rest is checked."
-            [[ $PARTIAL -eq 0 ]] || echo "$([[ ${#LEFT[@]} -gt 0 ]] && echo "Also" || echo "Done, but") $(partial_words) (listed above and in the log).  The backup is checked as it is."
-            [[ -z $RESTORE ]] || echo "$([[ ${#LEFT[@]} -gt 0 || $PARTIAL -gt 0 ]] && echo "Also" || echo "Done, but") $(restore_words) (why is above and in the log).  What it holds is checked."
-            [[ ${#GAPS[@]} -eq 0 ]] || echo "Also $(gaps_words)."
-            exit 3
             ;;
         DRY) exit 0 ;;
     esac
@@ -2410,27 +2406,14 @@ fi
 {
     echo "BackOtter: this machine's backups, made by bko-stick-backup on its rescue stick."
     echo
-    if [[ ${#LEFT[@]} -gt 0 ]]; then
-        echo "The last backup ($STAMP) is PARTIAL: $(left_words)."
-        echo
-    fi
-    if [[ ${#GAPS[@]} -gt 0 ]]; then
-        echo "The last backup ($STAMP): $(gaps_words)."
-        echo
-    fi
-    if [[ ${#EXCL[@]} -gt 0 ]]; then
-        echo "NOT BACKED UP by the last backup ($STAMP): the contents of $(excl_text)."
-        echo "Their folders are in the backup, empty.  Back them up separately."
-        echo
-    fi
-    if [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
-        echo "NOT BACKED UP by the last backup ($STAMP), as asked (--leave-empty): the"
-        echo "partitions $(empty_text).  A restore makes them again, with nothing restored in them."
-        echo
-    fi
-    if [[ -n $RESTORE ]]; then
-        echo "The last backup ($STAMP) is PARTIAL: $(restore_words):"
-        restore_whys
+    if [[ -n $(lacks) ]]; then
+        echo "The last backup ($STAMP) is PARTIAL.  What is in it was read back from the"
+        echo "stick, but it lacks:"
+        lacks "logs/$STAMP/unreadable.txt" | sed 's/^/  /'
+        if [[ ${#EXCL[@]} -gt 0 || ${#LEFT[@]} -gt 0 || ${#LEFT_EMPTY[@]} -gt 0 ]]; then
+            echo "\"You left it out\" is a choice made for that backup, and no damage: NOT BACKED"
+            echo "UP, so save it another way.  A folder left out is in the backup, empty."
+        fi
         echo
     fi
     echo "Machine:     ${host:-no hostname}, $os"
@@ -2444,8 +2427,6 @@ fi
     if [[ $STACKED == yes ]]; then
         echo "They hold $STACK_WHAT, opened read-only for the backup."
         for tg in "${DEGRADED[@]}"; do echo "The last backup was made from a DEGRADED array or pool ($tg)."; done
-        [[ $PARTIAL -eq 0 ]] ||
-            echo "The last backup is PARTIAL: $(partial_words) (logs/$STAMP/unreadable.txt)."
     fi
     echo
     echo "repo/ is a rustic repository, encrypted with the password typed when it was"
@@ -2521,7 +2502,7 @@ d = os.open(os.path.dirname(p), os.O_RDONLY)
 os.fsync(d)
 os.close(d)' "$BK/restorable.json" "$STAMP" "backotter/machines/$mid" "$SNAP_ID" "$PARTIAL" "$RESTORE" "${DEGRADED[@]}"
 must btrfs filesystem sync "$BK"
+# PASS says "complete": whatever it lacks, by choice or not, makes it PARTIAL.
 STEP=done RESULT=PASS REASON=
-[[ $PARTIAL -eq 0 && -z $RESTORE ]] || RESULT=PARTIAL
-[[ ${#LEFT[@]} -eq 0 ]] || RESULT=PARTIAL
+[[ -z $(lacks) ]] || RESULT=PARTIAL
 exit 0

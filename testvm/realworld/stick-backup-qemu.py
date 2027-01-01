@@ -24,7 +24,7 @@ stick's RAM, or typed on the serial console (Q21-Q26).
       passphrase typed at the prompt (stdin piped from its file in the stick's RAM),
       PASS; the disks hash the same, everything closed, no passphrase in any log, the
       LUKS2 header in the snapshot, the disk's byte for byte (docs/design/stick-stacks.md)
-  Q1  first run (after a --dry-run and a "no"): partition 4 made, PASS, "Done"
+  Q1  first run (after a --dry-run and a "no"): partition 4 made, PASS
   Q2  the grown stick boots under SeaBIOS, and (with Q3) under OVMF
   Q8  a wrong password on a later run: refused before any backup
   Q3  second run: same repository, a second snapshot
@@ -317,7 +317,8 @@ SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "User
 PW = "correct horse battery staple 7"
 ALL = ["Q6", "Q23", "Q7", "Q5", "Q21", "Q22", "Q24", "Q32", "Q25", "Q26", "Q27", "Q28", "Q29", "Q30", "Q31", "Q33", "Q34", "Q13", "Q16", "Q17", "Q18", "Q19", "Q1", "Q2", "Q8", "Q3",
        "Q14", "Q9", "Q4", "Q11", "Q12", "Q20", "Q15", "Q10"]
-DONE = "Done: the backup is checked.  You can shut down and remove the stick."
+# bko-stick-backup's last line, after a PASS and a PARTIAL.
+DONE = "You can turn this PC off now, and then take the stick out."
 # The console's screens (stick/layer/usr/lib/backotter/console, docs/design/stick-backup-boot.md).
 # [1-6]: item 6, "Restore this PC", is always shown since docs/design/boot-menu.md (OQ3; [1-5]
 # on a stick from before, when it held no backup); group 1 is the last item.  Since RT13 the
@@ -1299,7 +1300,7 @@ def main() -> int:
             res.check("Q1", vm.root(FINGERPRINT).stdout == before, "--dry-run and no wrote nothing (sha256)")
             rc, out = vm.tool("Q1", "--password-file /run/sbk-pw")
             res.check("Q1", rc == 0 and "RESULT: PASS" in out, f"first run PASS, exit {rc}")
-            res.check("Q1", out.rstrip().splitlines()[-2:-1] == [DONE] or DONE in out, "prints the Done line")
+            res.check("Q1", out.rstrip().splitlines()[-2:-1] == [DONE] or DONE in out, "its last line says to turn the PC off, and then take the stick out")
             first_run_checks(vm, res, "Q1", out)
         finally:
             vm.stop()
@@ -1461,13 +1462,13 @@ def q10(a: argparse.Namespace, res: Results, guest: str) -> None:
         rc, out = vm.tool("Q10", "--password-file /run/sbk-pw", answer="")
         res.check("Q10", rc == 1 and "it may not fit: " in out and "/home" in out, f"without --exclude: refused, /home offered, exit {rc}")
         rc, out = vm.tool("Q10", "--password-file /run/sbk-pw --exclude /home")
-        res.check("Q10", rc == 0 and "RESULT: PASS" in out, f"--exclude /home: PASS, exit {rc}")
-        res.check("Q10", re.search(r"Done, but /home \([^)]*\) was NOT backed up\.  Back it up separately\.", out) is not None,
-                  "the final message names /home")
+        res.check("Q10", rc == 3 and "RESULT: PARTIAL.  " in out and "RESULT: PASS" not in out, f"--exclude /home: PARTIAL, exit {rc}")
+        res.check("Q10", re.search(r"^  what is in /home \([^)]*\): you left it out$", out, re.M) is not None,
+                  "the result names /home as left out by choice")
         r = vm.root("mkdir -p /mnt/p && mount -o ro LABEL=BKOBACKUP /mnt/p && M=$(ls -d /mnt/p/backotter/machines/*/ | head -n 1) && "
-                    "grep -i 'not backed up' $M/README.txt; rustic-bko -r $M/repo --password-file /run/sbk-pw --no-cache --no-progress snapshots; umount /mnt/p", 300)
+                    "grep -i 'you left it out' $M/README.txt; rustic-bko -r $M/repo --password-file /run/sbk-pw --no-cache --no-progress snapshots; umount /mnt/p", 300)
         res.check("Q10", "excluded:/home" in r.stdout, "snapshot tagged excluded:/home")
-        res.check("Q10", re.search(r"NOT BACKED UP.*/home", r.stdout) is not None, "README.txt says so")
+        res.check("Q10", re.search(r"what is in /home .*: you left it out", r.stdout) is not None, "README.txt says so")
     finally:
         vm.stop()
     blank = f"{w}/q10-restored.qcow2"
@@ -1533,9 +1534,11 @@ def first_run_checks(vm: VM, res: Results, case: str, out: str) -> None:
 
 
 def first_run(vm: VM, res: Results, case: str, what: str = "first run", args: str = "",
-              done: str = DONE) -> str:
+              lacks: str = "") -> str:
+    """A run that must PASS; LACKS, a line of what it was told to leave out: be PARTIAL, naming it."""
     rc, out = vm.tool(case, "--password-file /run/sbk-pw " + args)
-    res.check(case, rc == 0 and "RESULT: PASS" in out and done in out, f"{what} PASS, exit {rc}")
+    want = "PARTIAL" if lacks else "PASS"
+    res.check(case, rc == (3 if lacks else 0) and f"RESULT: {want}." in out and lacks in out and DONE in out, f"{what} {want}, exit {rc}")
     return out
 
 
@@ -1957,7 +1960,7 @@ def q21(a: argparse.Namespace, res: Results, guest: str, q22: bool) -> None:
         out = vm.since(0)
         save_out(a, "Q21", "the serial console, boot to the result screen", out)
         res.check("Q21", i == 0 and "RESULT: PASS" in out and DONE in out,
-                  "PASS, \"Done\", then the result screen \"Enter: power off   r: reboot   m: menu\"")
+                  "PASS, then the result screen \"Enter: power off   r: reboot   m: menu\"")
         res.check("Q21", KEYBOARD not in out, "no keyboard note on ttyS0 (the far terminal sends the characters)")
         res.check("Q21", vm.wait_ssh(), "the stick answers over SSH")
         r = vm.root("echo cmdline=$(cat /proc/cmdline); echo active=$(cat /sys/class/tty/console/active); "
@@ -2755,7 +2758,7 @@ def q31(a: argparse.Namespace, res: Results) -> None:
         vm.wait_ssh()
         vm.inject()
         first_run(vm, res, "Q31", "a backup with --exclude /home", "--exclude /home",
-                  done="Done, but /home (1 MiB) was NOT backed up.")
+                  lacks="  what is in /home (1 MiB): you left it out")
         rc, out = vm.restore_tool("Q31", answers="\nERASE\n")
         res.check("Q31", "This backup left out the contents of /home: it comes back as an empty folder." in out
                   and "left out: /home" in out, "the newest backup and the confirm screen say /home was left out")
@@ -2847,7 +2850,7 @@ def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:
         end = time.monotonic() + 1800
         while time.monotonic() < end:
             first = vm.root("cat /run/q14.out", 30).stdout
-            if "RESULT:" in first and ("Done" in first or "FAIL" in first):
+            if "RESULT:" in first and (DONE in first or "FAIL" in first):
                 break
             time.sleep(5)
         with open(f"{a.work}/Q14.out", "a") as f:
@@ -3142,9 +3145,9 @@ def closed_checks(vm: VM, res: Results, case: str, who: str, before: list[str] |
 def expect_checks(res: Results, case: str, who: str, rc: int, out: str, expect: str, refusal: str | None,
                   secrets: list[tuple[str, bytes]]) -> None:
     if expect == "PASS":
-        res.check(case, rc == 0 and "RESULT: PASS" in out and DONE in out, f"{who}: PASS, \"Done\", exit {rc}")
+        res.check(case, rc == 0 and "RESULT: PASS" in out and DONE in out, f"{who}: PASS, exit {rc}")
     elif expect == "PARTIAL":
-        res.check(case, rc == 3 and "RESULT: PARTIAL" in out and "Done, but" in out and DONE not in out,
+        res.check(case, rc == 3 and "RESULT: PARTIAL.  " in out and "but it lacks:" in out and "RESULT: PASS" not in out,
                   f"{who}: PARTIAL, exit {rc} (3)")
     else:
         res.check(case, rc == 1 and refusal is not None and re.search(refusal, out) is not None,
@@ -3687,7 +3690,7 @@ def q39(a: argparse.Namespace, res: Results) -> None:
         i, _ = vm.expect(PASS_SCREEN, FAIL_SCREEN, MENU, timeout=7200)
         out = vm.since(mark)
         save_out(a, case, "the serial console, item 5 to the result screen", out)
-        res.check(case, i == 0 and "RESULT: PASS" in out and DONE in out, "PASS, \"Done\", the result screen")
+        res.check(case, i == 0 and "RESULT: PASS" in out and DONE in out, "PASS, the result screen")
         res.check(case, t[1] not in out, "the passphrase isn't echoed or printed")
         closed_checks(vm, res, case, g, state)
         facts_checks(res, case, g, get_facts(vm, case, g), "PASS")

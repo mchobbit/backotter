@@ -311,7 +311,7 @@ class Shell(Base):
     def sh(self, snippet, stdin="", tty=False, **env):
         t, x = self.t, self.TEXT
         funcs = between(x, "# vol_size BYTES", "# partial_words: what a PARTIAL")
-        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "excl_bytes", "excl_text"))
+        funcs += "".join(function(x, n) for n in ("estimate", "raw_room", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial", "restore_whys", "excl_bytes", "excl_text"))
         funcs += between(x, "FITS=()\n", "# A new repository's estimate needs no password")
         if tty:
             funcs = funcs.replace("[[ -t 0 ]]", "true").replace("! -t 0 ]]", "1 == 2 ]]")
@@ -679,30 +679,22 @@ finish""")
     def test_left_out_volume_ends_partial(self):
         rc, out = self.finish(f"LEFT=($'pve/a\\t{32 * GIB}') RESULT=PARTIAL")
         self.assertEqual(rc, 3)
-        self.assertIn("RESULT: PARTIAL: pve/a (32.0 GiB) is NOT in the backup: a restore gives it back EMPTY.", out)
-        self.assertEqual(out.rstrip().split("\n")[-1],
-                         "Done, but pve/a (32.0 GiB) is NOT in the backup: a restore gives it back EMPTY.  The rest is checked.")
-        self.assertNotIn("Done: the backup is checked", out)
-        self.assertIn("[[ ${#LEFT[@]} -eq 0 ]] || RESULT=PARTIAL\n", self.TEXT)
+        self.assertIn("but it lacks:\n  the volume pve/a (32.0 GiB): you left it out, and a restore gives it back EMPTY\n", out)
+        self.assertNotIn("RESULT: PASS", out)
+        self.assertIn("[[ -z $(lacks) ]] || RESULT=PARTIAL\n", self.TEXT)
 
     def test_with_unread_files_too(self):
         self.file("work/unreadable.txt", "/x\tleft out: Input/output error\n")
         rc, out = self.finish("LEFT=($'pve/a\\t0' $'pve/b\\t0') PARTIAL=1 LEFT_OUT=1 RESULT=PARTIAL")
         self.assertEqual(rc, 3)
-        self.assertIn("pve/a and pve/b are NOT in the backup", out)
-        self.assertIn("Also: 1 path(s) couldn't be read whole", out)
-
-    def test_not_open_file_system_is_in_the_last_line(self):
-        rc, out = self.finish("GAPS=($'/data\\t/dev/sdb1, ext4')")
-        self.assertEqual(rc, 0)
-        self.assertEqual(out.rstrip().split("\n")[-1],
-                         "Done, but /data (/dev/sdb1, ext4) was NOT backed up: not open here.  The rest is checked.")
-        self.assertNotIn("Done: the backup is checked", out)
+        self.assertIn("  1 path(s) couldn't be read whole, and are NOT in the backup\n    Left out, NOT in the backup:\n      /x: Input/output error\n"
+                      "  the volume pve/a: you left it out", out)
+        self.assertIn("  the volume pve/b: you left it out", out)
 
     def test_nothing_left_out_as_before(self):
         rc, out = self.finish("")
         self.assertEqual((rc, out.rstrip().split("\n")[-1]),
-                         (0, "Done: the backup is checked.  You can shut down and remove the stick."))
+                         (0, "You can turn this PC off now, and then take the stick out."))
 
     def test_a_failure_removes_the_images_snapshots(self):
         self.file("snaps.json", [snap(1, tags=["bko-unchecked"]), snap(2, "bko-raw", ["bko-unchecked"])])

@@ -1,10 +1,10 @@
 # Build plan, stage 3: restore the btrfs subvolumes that no mount shows
 
-For docs/design/backup-all-snapshots.md, stage 3. Written 2027-01-01 from the code at dfebec2f2 (`feat/snapshots`, level with main), and corrected the same day after two reviews (section 10).
-It builds on docs/design/live-first.md (stage 1b). Everything here comes from reading. Nothing was built, run or tested.
+For docs/design/backup-all-snapshots.md, stage 3. Written 2027-01-01 from the code at dfebec2f2 (`feat/snapshots`, level with main), and corrected the same day after two reviews (section 10) and after the trial by hand (step 0, section 11).
+It builds on docs/design/live-first.md (stage 1b). Everything here comes from reading, but for what is marked **[S0]**: step 0 ran it, with the programs that bko ships.
 
 **How to read the citations.** Paths are below `holt/src/load/` unless they start with `holt/`, `stick/`, `testvm/` or `docs/`.
-No mark: read in the code. **[M]**: taken from the two surveys made for this plan, not read again. **[T]**: from Timeshift's source, its `master` branch on GitHub, read through a tool that sums a page up; BigLinux has version 25.12. **[K]**: general knowledge, not from this repo. **[NV]**: not verified by anyone.
+No mark: read in the code. **[M]**: taken from the two surveys made for this plan, not read again. **[T]**: from Timeshift's source at its tags 25.12.4 and 26.11.0, which are the same in what is said here. (The biglinux guest has 26.11.0 since its updates; its first snapshot was made by 25.12.4.) **[K]**: general knowledge, not from this repo. **[NV]**: not verified by anyone.
 DESIGN: backup-all-snapshots.md. SNAPDOC: btrfs-snapshots.md. LIVE: live-first.md.
 
 **Words**
@@ -36,10 +36,10 @@ No released backup has a row yet. Stage 4 makes the backup tools write it. Until
 | R8 | The row never counts as "the backup has it" when load asks before it erases. So load asks as it does today. |
 
 **Why R3 forbids `--exact`.** This is the most dangerous point of the stage. `--exact` also deletes what the backup doesn't have (rustic_core, `commands/restore.rs`: `resolved` sets `delete`).
-On openSUSE the unreached `@` holds the mounted `@/home` and `@/var`. The row's backup leaves those out. So an exact restore of `@` would delete the restored `/home`.
+On openSUSE the unreached `@` holds the mounted `@/home` and `@/var`. The row's backup leaves those out. So an exact restore of `@` would delete the restored `/home`. It does: every file in it was gone [S0].
 A plain run doesn't go into a directory that it doesn't know. It deletes in one case only: where the backup has another type at a path (a file where a directory now stands), what is there goes (`replace_existing`). Load leaves every reached subvolume out by name (3.5), so that can't hit one.
 
-**Why `--verify-existing`.** Without it the archiver takes a file with the right size and time for right, unread (`match_file`). It gives each file its full size first. So after a power cut, size and time may be on the disk and the contents not [NV: inferred]. The second try would accept such a file, and no later one would look again. The option exists. It costs reading what is there, so next to nothing on a first run.
+**Why `--verify-existing`.** Without it the archiver takes a file with the right size and time for right, unread (`match_file`). It gives each file its full size first. So after a power cut, size and time may be on the disk and the contents not. In step 0 that was so for 19 of 300 files [S0]. The second try would accept such a file, and no later one would look again. The option exists. It costs reading what is there, so next to nothing on a first run.
 
 **Why one run and not one per subvolume.** The top level's files need such a run anyway. It also fills the subvolumes, which `format` has already made, empty and with the source's IDs. So no new way of making a subvolume is needed.
 The price: the rest shares nothing with the live system, so it takes its full size on the disk. R2 is there so that this rarely matters.
@@ -146,8 +146,9 @@ rustic-bko ... restore --numeric-id --target-metadata --verify-existing --glob-f
 
 - `--target-metadata` gives the top level its own mode, owner, times and attributes. Today it has those of `mkfs.btrfs`.
 - Both lines are needed for each X. With `!/X` alone, the archiver would still restore what is in X, and X with it.
-- The globs count from the row's path, not from the backup's root (rustic_core, `NodeStreamer` starts with an empty path).
-- *Names.* They are escaped (`glob_literal`). A space at a name's end needs that too in the line `!/X`, which today's lines never end with. A name with a line break can't be written in a file, so it is given by `--glob`.
+- The globs count from the row's path, not from the backup's root (rustic_core, `NodeStreamer` starts with an empty path) [S0].
+- *Names.* They are escaped (`glob_literal`). The archiver cuts off white space at a glob's end, with `--glob` as well, and the line `!/X` can end with some. So **the last character, if it is white space, goes in braces: `!/two { }`**. That works for a space, a tab, CR, a line break and a no-break space [S0]. (A backslash helps for a space only. Before a tab it stops the whole run: "dangling '\'".) A name with a line break can't be written in a file, so it is given by `--glob`.
+- *One line to leave out.* The archiver always says `[WARN] Note: additional entries exist in destination` here, as the list and the reached subvolumes aren't in the backup [S0]. Under `--json` load would pass it on as a warning. `rest` drops exactly this line.
 - **`list-begin`** gets the rest's subvolumes too: each is `ours`, and also `empty` if it has nothing in it then.
 - **The word `top` lives as long as `whole` does** (`begin`, snapshots.rs:1326): a new restore keeps it only for the same backup, and only if the list didn't say `booted`. Kept wrongly, a new restore would skip the rest without a word.
 - **The free space.** For a snapshot, what isn't on the disk yet may take half of the reserve, as the snapshot is deleted then (`Room::is_low`). Nothing of the rest is deleted, so here all of that counts. The archiver is paused and everything brought to the disk before load believes it, as now. So the full reserve stays free.
@@ -167,26 +168,35 @@ rustic-bko ... restore --numeric-id --target-metadata --verify-existing --glob-f
 
 ### 3.6 Timeshift's `info.json`
 
-What Timeshift does with its folder for a date [T]:
-- `info.json` is there, but no `@`: the date is **listed**. Whoever restores it loses the running `@`: Timeshift moves that away first, puts nothing in its place, and reports success. With `@` there and `@home` not, the same happens to `/home`, if the user asked for it.
-- `@` is there, but no `info.json`: Timeshift takes the date for broken. It **deletes** the folder the next time it tidies up; on BigLinux an hourly job does.
+What Timeshift does with its folder for a date ([T], and on the biglinux guest where marked):
+- `info.json` is there, but no `@`: the date is **listed** [S0]. It may even become the newest daily one, so that no new one is made [S0].
+  Whoever restores it in Timeshift's window loses the running `@`: Timeshift moves that away first, puts nothing in its place, and reports success (read only, not tried). The command line refuses, "Target device not specified!", and changes nothing [S0]. With `@` there and `@home` not, the same happens to `/home`, if the user asked for it.
+- `@` is there, but no `info.json`: Timeshift takes the date for broken and doesn't list it [S0]. It **deletes** the folder, with the whole snapshot and any file beside it, at its next `--check` [S0] or `--create` [T], also when no new snapshot is due. On BigLinux an hourly job runs `--check`. `--list` deletes nothing [S0].
+- **If that `@` is read-only, Timeshift can't delete it** [S0]: it says so and goes on, each time, and the snapshot keeps every file. A file beside it may go, if it was put there before the snapshot (inferred from the source). An empty one can go: Linux removes an empty read-only subvolume as a folder [S0].
+- An `info.json` that was cut short counts as none [S0].
 
 So neither may be there without the other for long. 1b's way (the file comes with the main restore and is renamed if the snapshot fails) doesn't work here: Timeshift would delete the renamed file with its folder, and then also the snapshot that a later try puts there.
 
 Instead:
 1. The rest leaves out the files beside every snapshot: the names that `beside` gives (shared.rs:647).
-2. `fetch` restores them as `.bko-holt-<name>` in the right folder. The folder keeps its times.
+2. `fetch` restores them as `.bko-holt-<name>` in the right folder. It **makes that file first, empty**: else the archiver takes the name for a folder's, prints an `[ERROR]` line, and ends with 0 all the same [S0]. Owner, mode, ACL, extended attributes and times are then the backup's [S0]. The archiver changes the folder's time [S0], so load puts that back after the last rename.
 3. `beside`, which 1b has already, gives them their names: for Snapper once its snapshot is in its place, for Timeshift **once every subvolume of that date that the backup has is in its place** (R6).
 4. If the backup hasn't got such a file, the snapshot is placed without it, as on the source.
 5. For a snapshot in the rest, `fetch` and `beside` come after the rest is whole.
 
-**A date that Timeshift deletes after a power cut.** 1b takes "whole, but gone" for deleted by the user: not made again, not missing (`is_deleted`). Here Timeshift may have done it, as `info.json` wasn't there yet. So `beside` notes each snapshot that it has finished in the list (`shown`, a new word). A Timeshift snapshot that is whole and gone, but not `shown`, is made again. One of the rest can't be made again, as `format` made it: it is named as missing.
+**A date that Timeshift would delete after a power cut.** 1b takes "whole, but gone" for deleted by the user: not made again, not missing (`is_deleted`). Here Timeshift could have done it, as `info.json` wasn't there yet. So **a Timeshift snapshot is read-only from the moment it is in its place until `beside` has given its date the `info.json`**. Then it gets the source's flag (Timeshift's own are writable). Timeshift can't delete it before that [S0], so what is gone was deleted by the user, and `is_deleted` stays right.
+- This takes the place of a new word in the list (`shown`), which this plan had before step 0. It also keeps the snapshot, where the word only made load notice that it was gone.
+- The flag goes on at once after the rename, as 1b does it. Before the rename it can't: Linux doesn't move a read-only subvolume to another folder [S0]. Only a power cut in that instant leaves a writable one.
+- Go on, after a cut between `beside` and the flag, sets the source's flag: LIVE 3.2 sets missing ones only, so here it also takes one off.
+- Where the backup has no `info.json` for it, the snapshot gets the source's flag at once.
+- For one in the rest `format` made the subvolume, and it is writable while it is filled. If Timeshift deletes it after a cut, it is named as missing.
+- It is a default that no one asked the user about; section 5 shows it.
 
 What follows:
-- A date of which one part failed isn't listed, and Timeshift later deletes the good part too. Both are still in the backup, and the end text says so.
+- A date of which one part failed isn't listed. Its good part stays, read-only, until Try again has made the other. Until then each run of Timeshift's job says that it can't remove it. The end text says both.
 - Nobara's `owner.json` comes with the rest. It is there even if a snapshot of its job fails. Load names the job's boot entry then (`dead_entries_note`).
 
-`info.json` also has the subvolumes' IDs. Timeshift replaces them by what `btrfs subvolume list` says. In the parts I saw it uses them only for the sizes it shows [T]; I did not see all of its code for deleting. So other IDs should do no harm; guest test 5 checks it.
+`info.json` also has the subvolumes' IDs. Timeshift replaces them by what `btrfs subvolume list` says. A snapshot with another ID than its `info.json` says is listed, and Timeshift deletes it as any other [S0]. So other IDs do no harm.
 
 ### 3.7 What replaces `NotMade`
 
@@ -266,8 +276,8 @@ Each decision gets its marker in the slice that builds it:
 Tests: a golden variant `biglinux+toprow` in `holt/tests/corpus/variants.txt`; plain `biglinux` stays the same. A row with raw volumes: nothing of it goes into `/`. A row of another UUID, and one beside a mounted top level: ignored. **With a row load asks before an erase exactly as without one**, for an unmounted subvolume and for a hidden one.
 Until slice 4b the plan says what load doesn't restore yet.
 
-**Slice 3.** `backup_path` knows the row; the live rule (3.3); `NotMade` lets through what the row has; `fetch`; the word `shown`; `info.json` last, for reached Timeshift snapshots too (section 5). What R2 doesn't make as a snapshot is still made empty, with its note.
-Tests: BigLinux; a date with `@home`; that date with `@home` failing, and with a cut between the two, after which the folder is deleted: both are made again; Nobara's three, none of them live; the default subvolume is an unreached snapshot; the newest first when not all fit; an unreached snapshot whose ID is higher than the reached ones'; one known to be empty is made by `format`. `copy` makes none.
+**Slice 3.** `backup_path` knows the row; the live rule (3.3); `NotMade` lets through what the row has; `fetch`; `info.json` last, and the snapshot read-only until then, for reached Timeshift snapshots too (section 5). What R2 doesn't make as a snapshot is still made empty, with its note.
+Tests: BigLinux; a date with `@home`; that date with `@home` failing, and with a cut between the two: `@` is there, read-only and without `info.json`, and the next try makes `@home`, puts `info.json` in place and makes both writable; a cut before the last flag; Nobara's three, none of them live; the default subvolume is an unreached snapshot; the newest first when not all fit; an unreached snapshot whose ID is higher than the reached ones'; one known to be empty is made by `format`. `copy` makes none.
 
 **Slice 4a.** The verb `rest`; the words `top` and `empty` in `state.rs`; the list's first line; `list-begin` with the rest's paths.
 Tests, as root on a real btrfs (`exec/tests/loop_tests.rs`):
@@ -304,7 +314,7 @@ Tests: each reason; btrbk's snapshot isn't made; one known to be empty, and one 
 | No row, all reached | | the same |
 | No row, a read-only snapshot in an unmounted place, which the dump knows to have files | empty subvolume | not made (Choice 1); snapshots with lower IDs than it may so keep the source's IDs |
 | No row, Timeshift or Nobara | not made | not made; other words |
-| Timeshift's folder in the normal backup (top level mounted), and one part of a date failed | the date stays listed | not listed: its `info.json` gets another name until Try again has made that part. Timeshift may delete the date before that |
+| Timeshift's folder in the normal backup (top level mounted), and one part of a date failed | the date stays listed | not listed: its `info.json` gets another name, and its good part is read-only, until Try again has made the other part |
 | Row: Timeshift's, Nobara's, btrbk's snapshots | not made, or empty | restored, sharing with the live system; same IDs where possible |
 | Row: reached snapshots beside those | | the same contents; some IDs nearer to the source's (3.2) |
 | Row: old roots | empty, the source's ID | restored, sharing; a new ID |
@@ -322,7 +332,7 @@ Also new, and not a change of files:
 
 ## 6. The tests that prove it
 
-**Step 0, before any slice, by hand on a btrfs in a file** (`~/backotter-work/snapshots-1b/fail/try.sh`; needs root on Linux): a backup with `--as-path`, excludes and `merge`; then the command of 3.5. It must show:
+**Step 0, done on 2027-01-01; the results are in section 11. It was: before any slice, by hand on a btrfs in a file** (`~/backotter-work/snapshots-1b/fail/try.sh`; needs root on Linux): a backup with `--as-path`, excludes and `merge`; then the command of 3.5. It must show:
 - the globs count from the row's path;
 - the backup has the top level's own mode, owner and times at the row's path, and the restore sets them;
 - a mounted `@/home` inside an unreached `@` keeps all its files;
@@ -331,7 +341,7 @@ Also new, and not a change of files:
 - how long the run takes: it reads the lists of what it leaves out as well (`NodeStreamer`), on BigLinux those of three whole snapshots.
 
 If one of the first five fails, slices 3 and 4 need another way.
-And on a BigLinux guest: does Timeshift 25.12 behave as `master` (3.6)? That decides whether `fetch` is needed.
+And on a BigLinux guest: does its Timeshift behave as the source says (3.6)? That decides whether `fetch` is needed.
 
 **Guests**, in this order. They need the farm, so the user's go; the run scripts of 1b also read the farm claim on Chopin.
 1. Tumbleweed with a row: small (3 GiB at most). Its unreached `@` has files that are lost today, and it holds the mounted subvolumes.
@@ -368,7 +378,7 @@ Not on guests: layouts without a row. Their golden plans must be the same to the
 
 **Found on the way, in today's code, and not fixed by this plan:**
 - *The main restore after a power cut* trusts size and time as well, so a second try can leave a damaged file (R3). `--verify-existing` would cure it, at the cost of reading everything that is there.
-- *Timeshift with the top level mounted*: `info.json` comes with the main restore, before boot. After a power cut before the snapshots, Timeshift lists dates whose `@` isn't there. To restore one would move the running `@` away [T]. `fetch` could be used there too.
+- *Timeshift with the top level mounted*: `info.json` comes with the main restore, before boot. After a power cut before the snapshots, Timeshift lists dates whose `@` isn't there. To restore one in its window would move the running `@` away [T]. `fetch` could be used there too.
 
 (`tidy`, snapshots.rs:1121, keeps `info.json` if only a date's `@home` came back. Slice 3 fixes that.)
 
@@ -390,7 +400,7 @@ Two reviews, 2027-01-01. Their claims about the code that changed the plan were 
 | A snapshot that fstab needs comes after boot | said in 3.3, and part of Choice 2 |
 | The refusal for a default subvolume fell away | it stays (3.3) |
 | Half the reserve only | the full reserve (3.5). That nothing is deleted is Choice 3 |
-| Half a Timeshift date is listed; a date deleted after a cut is never missed | R6 and the word `shown` (3.6) |
+| Half a Timeshift date is listed; a date deleted after a cut is never missed | R6, and the snapshot is read-only until its date has its `info.json` (3.6) |
 | IDs of other snapshots change | said in 3.2 and section 5. The rule "never from an unreached one" is dropped |
 | R7 breaks start scripts that copy an empty snapshot | R2 and R7 go by `has_files` |
 | R7 turns a subvolume into a directory | such a one stays (3.7) |
@@ -403,6 +413,27 @@ Two reviews, 2027-01-01. Their claims about the code that changed the plan were 
 | A line break in a name | `--glob` (3.5) |
 | Choice 3, when to test Nobara, isn't the user's | decided: stage 4 (section 7) |
 | Ask the user about half a date, and about exit 7 | not as questions of their own: both are in section 5, which needs a yes |
+
+## 11. Step 0: what the trial by hand showed
+
+2027-01-01, as root on czerny (Linux 7.3.4, btrfs-progs 7.3), with rustic-bko 0.12.0+backotter.19 and restic-bko 0.20.0+backotter.10, the programs of `bko-bin`. rustic-bko restored, as load always does, once from its own backup (two runs, `--as-path` and `merge`) and once from one by restic-bko (one run, the top level bound at the row's path, in a chroot: it has no `--as-path`). The two gave the same but for inode numbers.
+
+| Point | Result |
+|---|---|
+| Globs count from the row's path | yes. Globs with the whole path leave nothing out |
+| Both `!/X` and `!/X/**` are needed | yes. With the first alone, X came back with all its files |
+| The top level's own mode, owner, times, ACL and extended attributes | in the backup at the row's path, and set by the restore |
+| `@/home`, `@/var` and two more mounted ones inside an unreached `@` | the same after the run: contents, mode, owner, times, links. With no glob at all `@/home` also kept its files; with `--exact` it lost every one |
+| The rest against the source, by fsmeta: 31 paths | no difference (hard links, a hole, fifo, device, immutable flag, odd names, ACL) |
+| `fetch` | keeps all, if the empty file is made first (3.6) |
+| Two names of one file, and the same inode number in three subvolumes | each pair is linked, and nothing across subvolumes |
+| Right size and time, wrong contents | accepted without `--verify-existing`, put right with it. The same for the 19 files of a simulated power cut (the device as it was at a commit, before the data was written back) |
+| A read-only subvolume in the rest, second run | fails with exit 1, also where nothing differs: the flag has to come off first (3.5, point 3) |
+| A file added since, a file changed since | stays; gets the backup's contents |
+| Time | 6.7 s to leave out three snapshots with 1.06 million paths in all, the repository in RAM; 0.2 s without them; 0.2 s for one `fetch`. BigLinux's `@` has about 600,000 paths, so about 11 s for three, by calculation. A slow disk or network takes longer |
+| Timeshift 26.11.0 on the biglinux guest | as its source says (3.6), the command line's refusal included. 25.12.4 was only read, not run. `fetch` is needed |
+
+Not tried: Timeshift's window; a folder that stands where the backup has a file; quotas with a limit.
 
 ## Choices for the user
 

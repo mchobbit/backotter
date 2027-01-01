@@ -41,7 +41,7 @@ import sys
 
 HOST_TARGET = "x86_64-unknown-linux-gnu"
 BUILD_STD = ("x86_64-unknown-openbsd", "x86_64-unknown-dragonfly", "x86_64-unknown-haiku")
-TOOLCHAIN, FLOOR, NIGHTLY = "1.94.1", "1.85.1", "nightly-2026-10-31"
+TOOLCHAIN, FLOOR, NIGHTLY = "1.95.0", "1.95.0", "nightly-2026-10-31"
 TOOLS = ("flock", "time", "cc")
 ONCE_LOAD, ONCE_LOAD_TESTS = 3, 2
 

@@ -116,7 +116,7 @@ The port must stay out of the way of all of that.
 /home/m/bko-arm64/
   work/       BKO_WORK: sync-hosts.sh's testvm/ and stick/, bko-bin/, holt-bin/, vms/, runs
   scratch/    what /bkoscratch is on the other hosts (images, rebuild-inputs, holttest1d)
-  toolchains/ RUSTUP_HOME, CARGO_HOME, GOROOT: rustup 1.94.1 + 1.85.1, Go as pinned elsewhere
+  toolchains/ RUSTUP_HOME, CARGO_HOME, GOROOT: rustup 1.95.0 (and the older 1.94.1, 1.85.1), Go as pinned elsewhere
   README      what this folder is, who made it, and how to remove it
 ```
 
@@ -325,7 +325,7 @@ folder's `README` lists every change outside it and how to undo each one.
   `toolchains/cargo`, `work/build-cache`, and the `cmp-run.sh` link.
 - **bko-holt `linux-arm64`.** `build-holt.sh linux-arm64`, and
   `--reserved RUN linux-arm64`, are the twin of its linux build:
-  `aarch64-unknown-linux-gnu`, `+crt-static`, `HOLT_RUST_TOOLCHAIN` (1.94.1
+  `aarch64-unknown-linux-gnu`, `+crt-static`, `HOLT_RUST_TOOLCHAIN` (1.95.0
   by default, as for amd64). It builds natively on the host, as linux's build
   does, and not in a build guest: the guests exist only for the systems that
   can't build on the host. It refuses an x86_64 host. It takes the row's
@@ -1234,7 +1234,7 @@ SticTest1's and t2's Mac results, outside the repository. It never copies
     4. collect-dumps.sh `--scan` runs leakscan on the redacted dumps and
        their plans.
 
-    The cargo is rustup's (`~/.cargo/bin`, `RUSTUP_TOOLCHAIN=1.94.1`,
+    The cargo is rustup's (`~/.cargo/bin`, `RUSTUP_TOOLCHAIN=1.95.0`,
     hosts_rust_env's homes), as build-holt.sh takes it: PATH's
     `/usr/bin/cargo` is Debian's, which has no `+toolchain` (run
     20261116-161412's t2:corpus failed so).

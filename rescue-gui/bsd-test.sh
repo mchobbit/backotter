@@ -10,14 +10,19 @@
 #
 #   rescue-gui/bsd-test.sh [HOST] [STEP ...]
 #
+# `rescue-gui/bsd-test.sh HOST pkgs build screen` runs the display tests: the
+# skin under the launcher bko-rescue-gui-x on a real Xorg, under BIOS and
+# UEFI, with keys and a mouse from QEMU (bsd-host.sh, bsd-screen.py).
+#
 # HOST: an ssh name (default: testvm/pick-host --reserve 8 6 --guest
-# freebsd15).  STEPs: bsd-guest.sh's (default: all).  TAG is the run's
+# freebsd15: every step together, both boots too, filled 5.0 GB).
+# STEPs: bsd-guest.sh's (default: all but the display ones).  TAG is the run's
 # (its time and this script's pid), so two runs on one host, from any
 # sessions, never share a dir.  The tree goes to
 # ~/backotter-work/rescue-gui-bsd-wt-$TAG on the host (never
 # sync-hosts.sh); the overlay and the output to
-# /mnt/bko-ram/rescue-gui-bsd-$TAG under cmp-run.sh --reserve 8 6 as the
-# host's user; both are deleted at the end.  The logs, pkgs.txt (versions,
+# /mnt/bko-ram/rescue-gui-bsd-$TAG under cmp-run.sh --reserve as the host's
+# user; both are deleted at the end.  The logs, pkgs.txt (versions,
 # sizes) and the screenshots land in
 # ~/backotter-work/rescue-gui-shots/freebsd-$TAG/ here.
 # BSD_GUEST=freebsd14 runs on 14's build image; BSD_HOLD=1 keeps the
@@ -52,7 +57,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 rsync -aR --delete --exclude target --exclude __pycache__ \
-    rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui \
+    rescue holt/src/json.rs holt/src/bip39-english.txt holt/src/load/late.rs holt/src/load/exec.rs \
+    testvm/rescue rescue-gui \
     "$host:$wt/"
 rc=0
 ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve 8 6 \

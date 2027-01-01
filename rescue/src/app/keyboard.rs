@@ -28,7 +28,11 @@ pub struct Layout {
 }
 
 const fn l(layout: &'static str, variant: Option<&'static str>, name: &'static str) -> Layout {
-    Layout { layout, variant, name }
+    Layout {
+        layout,
+        variant,
+        name,
+    }
 }
 
 /// The stick's default (open question 5, decided 2026-11-24).
@@ -71,14 +75,6 @@ pub const LAYOUTS: &[Layout] = &[
 /// change the layout.
 pub const NATIVE: &[(&str, Option<&str>, &str, &str)] = &[];
 
-/// Where the layout set now came from, for the keyboard line.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum From {
-    Default,
-    Backup(String),
-    Chosen,
-}
-
 /// An XKB layout and variant as the dump gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xkb {
@@ -88,58 +84,84 @@ pub struct Xkb {
 
 impl Xkb {
     pub fn of(l: &Layout) -> Xkb {
-        Xkb { layout: l.layout.to_string(), variant: l.variant.map(str::to_string) }
+        Xkb {
+            layout: l.layout.to_string(),
+            variant: l.variant.map(str::to_string),
+        }
     }
 
     /// The console's when it isn't known: a `loadkeys` that failed may
     /// have changed some of the keys.  No row of the table, so it is never
     /// offered, loaded or equal to one that is; its name reads as theirs.
     pub fn unknown() -> Xkb {
-        Xkb { layout: "an unknown layout".to_string(), variant: None }
+        Xkb {
+            layout: "an unknown layout".to_string(),
+            variant: None,
+        }
     }
 
     /// The table's row, if it has one.
     pub fn row(&self) -> Option<&'static Layout> {
-        LAYOUTS.iter().find(|r| r.layout == self.layout && r.variant == self.variant.as_deref())
+        LAYOUTS
+            .iter()
+            .find(|r| r.layout == self.layout && r.variant == self.variant.as_deref())
+    }
+
+    /// The table's row of the layout without its variant.
+    fn base_row(&self) -> Option<&'static Layout> {
+        LAYOUTS
+            .iter()
+            .find(|r| r.layout == self.layout && r.variant.is_none())
     }
 
     /// `German (de, nodeadkeys)`, `English (US)`, or the XKB names alone
     /// for a layout the table hasn't.
     pub fn name(&self) -> String {
-        let names = match &self.variant {
-            Some(v) => format!("{}, {v}", self.layout),
-            None => self.layout.clone(),
-        };
+        // autorewritten
         if *self == Xkb::of(&US) {
             return US.name.to_string();
         }
-        match LAYOUTS.iter().find(|r| r.layout == self.layout && r.variant.is_none()) {
-            Some(base) => format!("{} ({names})", base.name.split(',').next().unwrap_or(base.name)),
+        let names = match &self.variant {
+            Some(variant) => format!("{}, {variant}", self.layout),
+            None => self.layout.clone(),
+        };
+        match self.base_row() {
+            Some(base) => format!("{} ({names})", base.name),
             None => names,
         }
     }
 
     /// The base layout's name alone: `German`.
     pub fn short(&self) -> String {
-        LAYOUTS
-            .iter()
-            .find(|r| r.layout == self.layout && r.variant.is_none())
-            .map(|r| r.name.to_string())
-            .unwrap_or_else(|| self.layout.clone())
+        match self.base_row() {
+            Some(base) => base.name.to_string(),
+            None => self.layout.clone(),
+        }
     }
 }
 
+/// Whether S has the form of an XKB name: a backup's text ends up on the
+/// screen and in `ckbcomp`'s arguments, so nothing else is taken from it.
 fn xkb_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    matches!(s.len(), 1..=32)
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// The `layout` and `variant` of V.  None without a good layout; a bad
+/// variant is dropped, and the layout stands without one.
+fn xkb_from(v: &Value) -> Option<Xkb> {
+    let name = |key| v.get_str(key).filter(|s| xkb_name(s)).map(str::to_string);
+    Some(Xkb {
+        layout: name("layout")?,
+        variant: name("variant"),
+    })
 }
 
 /// The layout a machine's backup names (`keyboard.canonical`), when it
 /// names one in XKB's form.
 pub fn canonical(kb: Option<&Value>) -> Option<Xkb> {
-    let c = kb?.get("canonical")?;
-    let layout = c.get_str("layout").filter(|l| xkb_name(l))?.to_string();
-    let variant = c.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string);
-    Some(Xkb { layout, variant })
+    kb?.get("canonical").and_then(xkb_from)
 }
 
 /// The layout the backup's repository password was typed on, as
@@ -147,61 +169,58 @@ pub fn canonical(kb: Option<&Value>) -> Option<Xkb> {
 /// else the machine's own (`canonical`).  `at_setup` `"ssh"` (typed over
 /// SSH, on another computer's keyboard) or null names none of its own.
 pub fn password(kb: Option<&Value>) -> Option<Xkb> {
-    if let Some(a) = kb.and_then(|k| k.get("at_setup")) {
-        if let Some(layout) = a.get_str("layout").filter(|l| xkb_name(l)) {
-            let variant = a.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string);
-            return Some(Xkb { layout: layout.to_string(), variant });
-        }
-    }
-    canonical(kb)
+    let at_setup = kb?.get("at_setup").and_then(xkb_from);
+    at_setup.or_else(|| canonical(kb))
 }
 
-/// The other layouts its users' desktops had, in order (`desktop[].layouts`).
+/// The layouts its users' desktops had, each once, in order
+/// (`desktop[].layouts`).
 pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
-    let mut v: Vec<Xkb> = Vec::new();
-    for d in kb.map(|k| k.arr_at(&["desktop"])).unwrap_or(&[]) {
-        for x in d.arr_at(&["layouts"]) {
-            if let Some(l) = x.get_str("layout").filter(|l| xkb_name(l)) {
-                let k = Xkb { layout: l.to_string(), variant: x.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string) };
-                if !v.contains(&k) {
-                    v.push(k);
-                }
+    // autorewritten
+    let desktops = kb.map_or(&[][..], |k| k.arr_at(&["desktop"]));
+    let mut found = Vec::new();
+    for d in desktops {
+        for x in d.arr_at(&["layouts"]).iter().filter_map(xkb_from) {
+            if !found.contains(&x) {
+                found.push(x);
             }
         }
     }
-    v
+    found
 }
 
 /// The layout the machine's start-up prompt takes the disk passphrase in
 /// (`keyboard.boot_prompt`, RT10l; rescue-screens.md, "The keyboard at
-/// start-up"): the dump's own answer in XKB's names (`xkb`) when it gives
-/// one; else US where no map is loaded there (`us_fallback`, and
-/// FreeBSD's loader and OpenBSD's boot, which are US by nature), the
-/// console's own layout where the prompt loads one (`native` named);
-/// None where the dump doesn't say (`where` `none`: nothing is asked at
-/// start-up; a builder bko-holt doesn't know; two prompts in different
-/// layouts, holt-json.md's open question 34; every dump before RT10l), or
-/// says US from too little (`guessed_us`).
-/// `where` `system` (a container the running system opens) gives its
-/// `xkb`, the console's map.
+/// start-up").  The first of these that applies:
+/// - None where the dump says US from too little (`guessed_us`);
+/// - the dump's own answer in XKB's names (`xkb`).  `where` `system` (a
+///   container the running system opens) gives the console's map there;
+/// - US where no map is loaded (`us_fallback`, and FreeBSD's loader and
+///   OpenBSD's boot, which are US by nature);
+/// - the console's own layout where the prompt loads one (`native` named);
+/// - None: the dump doesn't say (`where` `none`: nothing is asked at
+///   start-up; a builder bko-holt doesn't know; two prompts in different
+///   layouts, holt-json.md's open question 34; every dump before RT10l).
 pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
-    let b = kb?.get("boot_prompt").filter(|b| !b.is_null())?;
-    if b.get_str("where") == Some("initramfs") && kb.is_some_and(guessed_us) {
+    // autorewritten
+    let kb = kb?;
+    let prompt = kb.get("boot_prompt")?;
+    let place = prompt.get_str("where");
+    if place == Some("initramfs") && guessed_us(kb) {
         return None;
     }
-    if let Some(x) = b.get("xkb") {
-        if let Some(layout) = x.get_str("layout").filter(|l| xkb_name(l)) {
-            let variant = x.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string);
-            return Some(Xkb { layout: layout.to_string(), variant });
-        }
+    if let Some(told) = prompt.get("xkb").and_then(xkb_from) {
+        return Some(told);
     }
-    if b.get_bool("us_fallback") == Some(true) || matches!(b.get_str("where"), Some("loader" | "boot")) {
+    if prompt.get_bool("us_fallback") == Some(true) || matches!(place, Some("loader" | "boot")) {
         return Some(Xkb::of(&US));
     }
-    if b.get("native").is_some_and(|n| !n.is_null()) {
-        return canonical(kb);
+    let loads_a_map = prompt.get("native").is_some_and(|n| !n.is_null());
+    if loads_a_map {
+        canonical(Some(kb))
+    } else {
+        None
     }
-    None
 }
 
 /// Whether a US initramfs prompt in KB is one bko-holt gave Debian's
@@ -212,20 +231,21 @@ pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
 /// before it, `why` is GRUB's, and any US there may be right: it isn't known
 /// on a machine of Debian's family whose own layout is another.
 fn guessed_us(kb: &Value) -> bool {
-    const CONF: Option<&str> = Some("/etc/default/keyboard");
-    let own = canonical(Some(kb));
-    let us = Xkb::of(&US);
+    // autorewritten
+    // The file Debian's family sets the console's layout in.
+    let from_debians_file =
+        |section| kb.str_at(&[section, "source"]) == Some("/etc/default/keyboard");
+    let own_is_us = canonical(Some(kb)).map(|own| own == Xkb::of(&US));
     match kb.str_at(&["boot_prompt", "builder"]) {
         Some("initramfs-tools") => {
-            let guess = kb
+            let from_conf_alone = kb
                 .str_at(&["boot_prompt", "why"])
-                .and_then(|w| w.split_once("initramfs.conf KEYMAP="))
-                .is_some_and(|(_, k)| !k.starts_with(['y', 'Y']));
-            guess && !(own == Some(us) && kb.str_at(&["xkb", "source"]) == CONF)
+                .and_then(|why| why.split_once("initramfs.conf KEYMAP="))
+                .is_some_and(|(_, keymap)| !keymap.starts_with(['y', 'Y']));
+            let console_is_us = own_is_us == Some(true) && from_debians_file("xkb");
+            from_conf_alone && !console_is_us
         }
-        Some("grub") => {
-            kb.str_at(&["console", "source"]) == CONF && own.is_some_and(|own| own != us)
-        }
+        Some("grub") => own_is_us == Some(false) && from_debians_file("console"),
         _ => false,
     }
 }
@@ -251,38 +271,42 @@ pub enum At {
 /// (holt-json.md's open question 34): the dump's `prompts` entries of its
 /// kind (a kept header's is `luks`) that name one of its `names` or sit on
 /// one of its `devices`.  A dump without `prompts` (before it, or null:
-/// not known) gives `boot_prompt`'s one answer, as before.  A list that
-/// names none of them says no start-up prompt asks it (review of open
-/// question 34).  One entry whose layout isn't known (`guessed_us` too)
-/// makes it unknown.
+/// not known) gives `boot_prompt`'s one answer.  A list that names none of
+/// them says no start-up prompt asks it (review of open question 34).  One
+/// entry whose layout isn't known (`guessed_us` too) makes it unknown.
 pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[String]) -> At {
-    let kind = if kind == "luks_kept_header" { "luks" } else { kind };
-    let Some(listed) = kb.and_then(|k| k.get("prompts")).and_then(Value::as_array) else {
+    // autorewritten
+    let Some(prompts) = kb.and_then(|k| k.get("prompts")?.as_array()) else {
         return boot_prompt(kb).map_or(At::Unknown, At::Layout);
     };
-    let mine: Vec<&Value> = listed
-        .iter()
-        .filter(|e| e.get_str("kind") == Some(kind))
-        .filter(|e| e.get_str("name").is_some_and(|n| names.iter().any(|x| x == n)) || e.get_str("device").is_some_and(|d| devices.iter().any(|x| x == d)))
-        .collect();
-    if mine.is_empty() {
-        return At::NotAtStart;
-    }
-    let mut seen: Vec<Xkb> = Vec::new();
-    for e in mine {
-        let Some(layout) = e.get("xkb").and_then(|x| x.get_str("layout")).filter(|l| xkb_name(l)) else { return At::Unknown };
-        let x = Xkb { layout: layout.to_string(), variant: e.get("xkb").and_then(|x| x.get_str("variant")).filter(|v| xkb_name(v)).map(str::to_string) };
-        if e.get_str("where") == Some("initramfs") && x == Xkb::of(&US) && kb.is_some_and(guessed_us) {
+    let kind = match kind {
+        "luks_kept_header" => "luks",
+        other => other,
+    };
+    let is_one_of =
+        |s: Option<&str>, list: &[String]| s.is_some_and(|s| list.iter().any(|x| x == s));
+    let asks_it = |p: &&Value| {
+        p.get_str("kind") == Some(kind)
+            && (is_one_of(p.get_str("name"), names) || is_one_of(p.get_str("device"), devices))
+    };
+
+    let mut layouts = Vec::new();
+    for prompt in prompts.iter().filter(asks_it) {
+        let Some(x) = prompt.get("xkb").and_then(xkb_from) else {
+            return At::Unknown;
+        };
+        let us_in_initramfs = prompt.get_str("where") == Some("initramfs") && x == Xkb::of(&US);
+        if us_in_initramfs && kb.is_some_and(guessed_us) {
             return At::Unknown;
         }
-        if !seen.contains(&x) {
-            seen.push(x);
+        if !layouts.contains(&x) {
+            layouts.push(x);
         }
     }
-    if seen.len() == 1 {
-        At::Layout(seen.remove(0))
-    } else {
-        At::Differ(seen)
+    match layouts.len() {
+        0 => At::NotAtStart,
+        1 => At::Layout(layouts.remove(0)),
+        _ => At::Differ(layouts),
     }
 }
 
@@ -297,33 +321,64 @@ pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[S
 /// US, so a character US can't type is always told; AltGr's level
 /// isn't here, so a character only AltGr gives is told too.
 type Keys = [&'static str; 2];
-const KEYS_US: Keys = ["`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ \0", "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>? \0"];
+const KEYS_US: Keys = [
+    "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ \0",
+    "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>? \0",
+];
 /// German and Austrian (XKB's `at` is `de`'s keys).
-const KEYS_DE: Keys = ["\01234567890ß\0qwertzuiopü+#asdfghjklöäyxcvbnm,.- <", "°!\"§$%&/()=?\0QWERTZUIOPÜ*'ASDFGHJKLÖÄYXCVBNM;:_ >"];
+const KEYS_DE: Keys = [
+    "\01234567890ß\0qwertzuiopü+#asdfghjklöäyxcvbnm,.- <",
+    "°!\"§$%&/()=?\0QWERTZUIOPÜ*'ASDFGHJKLÖÄYXCVBNM;:_ >",
+];
 /// Swiss German and Swiss French (the same keys for every character US
 /// has).
-const KEYS_CH: Keys = ["§1234567890'\0qwertzuiopü\0$asdfghjklöäyxcvbnm,.- <", "°+\"*ç%&/()=?\0QWERTZUIOPè!£ASDFGHJKLéàYXCVBNM;:_ >"];
+const KEYS_CH: Keys = [
+    "§1234567890'\0qwertzuiopü\0$asdfghjklöäyxcvbnm,.- <",
+    "°+\"*ç%&/()=?\0QWERTZUIOPè!£ASDFGHJKLéàYXCVBNM;:_ >",
+];
 
 /// The keys of a layout this stick knows against US: plain US, and the
 /// variants of de, at and ch that move no key a US character is on.
 fn keys_of(x: &Xkb) -> Option<&'static Keys> {
+    // autoreviewed: original kept
     let v = x.variant.as_deref();
     match x.layout.as_str() {
         "us" if v.is_none() => Some(&KEYS_US),
-        "de" | "at" if matches!(v, None | Some("nodeadkeys" | "deadacute" | "deadgraveacute" | "sundeadkeys")) => Some(&KEYS_DE),
-        "ch" if matches!(v, None | Some("de_nodeadkeys" | "de_sundeadkeys" | "fr" | "fr_nodeadkeys" | "fr_sundeadkeys")) => Some(&KEYS_CH),
+        "de" | "at"
+            if matches!(
+                v,
+                None | Some("nodeadkeys" | "deadacute" | "deadgraveacute" | "sundeadkeys")
+            ) =>
+        {
+            Some(&KEYS_DE)
+        }
+        "ch" if matches!(
+            v,
+            None | Some(
+                "de_nodeadkeys" | "de_sundeadkeys" | "fr" | "fr_nodeadkeys" | "fr_sundeadkeys"
+            )
+        ) =>
+        {
+            Some(&KEYS_CH)
+        }
         _ => None,
     }
 }
 
 /// Where C is on KEYS: each level and key that gives it.
 fn spots(keys: &Keys, c: char) -> Vec<(usize, usize)> {
+    // autoreviewed: original kept
     let mut v = Vec::new();
     if c == '\0' {
         return v;
     }
     for (level, row) in keys.iter().enumerate() {
-        v.extend(row.chars().enumerate().filter(|(_, k)| *k == c).map(|(i, _)| (level, i)));
+        v.extend(
+            row.chars()
+                .enumerate()
+                .filter(|(_, k)| *k == c)
+                .map(|(i, _)| (level, i)),
+        );
     }
     v
 }
@@ -356,14 +411,22 @@ impl Moved {
 /// list.  Empty when no pair is known or nothing moves.  Nothing of PASS
 /// is kept but what is returned.
 pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Moved {
+    // autoreviewed: original kept
     // US against each other layout this stick knows: the pairs it knows.
     // A character on the same keys as in US in each of them is on the same
     // keys in all, so with US there every pair of known layouts is told.
     let known: Vec<&Keys> = there.iter().filter_map(keys_of).collect();
     let has_us = known.iter().any(|k| *k == &KEYS_US);
-    let pairs: Vec<&Keys> = if has_us { known.iter().copied().filter(|k| *k != &KEYS_US).collect() } else { Vec::new() };
+    let pairs: Vec<&Keys> = if has_us {
+        known.iter().copied().filter(|k| *k != &KEYS_US).collect()
+    } else {
+        Vec::new()
+    };
     let partial = there.len() > 1 && (known.len() < there.len() || !has_us);
-    let mut out = Moved { partial, ..Moved::default() };
+    let mut out = Moved {
+        partial,
+        ..Moved::default()
+    };
     if pairs.is_empty() {
         return out;
     }
@@ -389,6 +452,14 @@ pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Moved {
     out
 }
 
+/// Where the layout set now came from, for the keyboard line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum From {
+    Default,
+    Backup(String),
+    Chosen,
+}
+
 /// The keyboard as it is now.
 #[derive(Clone, Debug)]
 pub struct Keyboard {
@@ -406,7 +477,13 @@ pub struct Keyboard {
 
 impl Keyboard {
     pub fn new(can_change: bool) -> Keyboard {
-        Keyboard { set: Xkb::of(&US), from: From::Default, loaded: Xkb::of(&US), can_change, offered: Vec::new() }
+        Keyboard {
+            set: Xkb::of(&US),
+            from: From::Default,
+            loaded: Xkb::of(&US),
+            can_change,
+            offered: Vec::new(),
+        }
     }
 }
 
@@ -416,71 +493,257 @@ pub const CKBCOMP: &str = "ckbcomp";
 pub const LOADKEYS: &str = "loadkeys";
 
 pub fn ckbcomp_args(x: &Xkb) -> Vec<String> {
-    let mut a = vec!["-layout".to_string(), x.layout.clone()];
-    if let Some(v) = &x.variant {
-        a.push("-variant".to_string());
-        a.push(v.clone());
+    let mut args = vec!["-layout".to_string(), x.layout.clone()];
+    if let Some(variant) = &x.variant {
+        args.extend(["-variant".to_string(), variant.clone()]);
     }
-    a
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn names_and_the_dump() {
-        assert_eq!(Xkb::of(&US).name(), "English (US)");
-        let de = Xkb { layout: "de".into(), variant: Some("nodeadkeys".into()) };
-        assert_eq!(de.name(), "German (de, nodeadkeys)");
-        assert_eq!(de.short(), "German");
-        assert_eq!(Xkb { layout: "xx".into(), variant: None }.name(), "xx");
-        let not_known = Xkb::unknown();
-        assert_eq!((not_known.name(), not_known.short(), not_known.row()), ("an unknown layout".into(), "an unknown layout".into(), None));
-        let kb = crate::json::parse(
-            r#"{"canonical": {"layout": "de", "variant": "nodeadkeys", "from": "xkb"},
-                "desktop": [{"source": "kxkbrc", "layouts": [{"layout": "de", "variant": "nodeadkeys"}, {"layout": "us", "variant": null}]}]}"#,
-        )
-        .unwrap();
-        assert_eq!(canonical(Some(&kb)), Some(de.clone()));
-        assert_eq!(desktop(Some(&kb)), vec![de, Xkb::of(&US)]);
-        let bad = crate::json::parse(r#"{"canonical": {"layout": "de; rm -rf /", "variant": null}}"#).unwrap();
-        assert_eq!(canonical(Some(&bad)), None);
-        assert_eq!(canonical(None), None);
-        // The password's layout: setup's answer first, then the machine's.
-        let at = crate::json::parse(
-            r#"{"at_setup": {"layout": "fr", "variant": "bepo"}, "canonical": {"layout": "de", "variant": null}}"#,
-        )
-        .unwrap();
-        assert_eq!(password(Some(&at)), Some(Xkb { layout: "fr".into(), variant: Some("bepo".into()) }));
-        let plain = crate::json::parse(r#"{"at_setup": {"layout": "fr", "variant": ""}}"#).unwrap();
-        assert_eq!(password(Some(&plain)), Some(Xkb { layout: "fr".into(), variant: None }));
-        for other in [r#""ssh""#, "null", r#"{"layout": "F R"}"#] {
-            let k = crate::json::parse(&format!(r#"{{"at_setup": {other}, "canonical": {{"layout": "de"}}}}"#)).unwrap();
-            assert_eq!(password(Some(&k)), Some(Xkb { layout: "de".into(), variant: None }), "{other}");
+    fn plain(layout: &str) -> Xkb {
+        Xkb {
+            layout: layout.to_string(),
+            variant: None,
         }
-        assert_eq!(password(None), None);
-        assert!(LAYOUTS.iter().all(|l| xkb_name(l.layout) && l.variant.is_none_or(xkb_name)));
+    }
+
+    fn with(layout: &str, variant: &str) -> Xkb {
+        Xkb {
+            layout: layout.to_string(),
+            variant: Some(variant.to_string()),
+        }
+    }
+
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap_or_else(|e| panic!("{e:?}: {text}"))
+    }
+
+    fn list(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|s| s.to_string()).collect()
+    }
+
+    // The layouts and their names.
+
+    #[test]
+    fn a_layouts_names() {
+        // autorewritten
+        // The base layout's name, never the variant's own row's.
+        for (xkb, name, short) in [
+            (plain("us"), "English (US)", "English (US)"),
+            (
+                with("us", "intl"),
+                "English (US) (us, intl)",
+                "English (US)",
+            ),
+            (plain("de"), "German (de)", "German"),
+            (
+                with("de", "nodeadkeys"),
+                "German (de, nodeadkeys)",
+                "German",
+            ),
+            (with("ch", "fr"), "Swiss German (ch, fr)", "Swiss German"),
+            (plain("xx"), "xx", "xx"),
+            (with("xx", "neo"), "xx, neo", "xx"),
+            // An empty variant is one too.
+            (with("de", ""), "German (de, )", "German"),
+        ] {
+            assert_eq!((xkb.name(), xkb.short()), (name.into(), short.into()));
+        }
+        let unknown = Xkb::unknown();
+        assert_eq!(unknown.name(), "an unknown layout");
+        assert_eq!(unknown.short(), "an unknown layout");
+    }
+
+    #[test]
+    fn the_layouts_listed() {
+        // autorewritten
+        let xkb = |l: &Layout| match l.variant {
+            Some(variant) => format!("{}+{variant}", l.layout),
+            None => l.layout.to_string(),
+        };
+        // The Keyboard screen shows them in this order.
+        assert_eq!(
+            LAYOUTS.iter().map(xkb).collect::<Vec<_>>().join(" "),
+            "us de+nodeadkeys de gb fr be es it ch ch+fr pt br nl se no dk fi pl cz hu ru \
+             us+intl us+dvorak ca latam tr"
+        );
+        for l in LAYOUTS {
+            assert!(
+                xkb_name(l.layout) && l.variant.is_none_or(xkb_name),
+                "{l:?}"
+            );
+            assert_eq!(Xkb::of(l).row(), Some(l));
+        }
+        for not_listed in [
+            plain("xx"),
+            with("de", "neo"),
+            with("de", ""),
+            Xkb::unknown(),
+        ] {
+            assert_eq!(not_listed.row(), None);
+        }
         assert!(NATIVE.is_empty(), "open question 11 decides the table");
+    }
+
+    // The layouts a backup names.
+
+    #[test]
+    fn the_form_of_an_xkb_name() {
+        for good in ["us", "latam", "de_nodeadkeys", "az_-09", &"a".repeat(32)] {
+            assert!(xkb_name(good), "{good}");
+        }
+        for bad in ["", "DE", " de", "de ", "de; rm -rf /", "é", &"a".repeat(33)] {
+            assert!(!xkb_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_machines_own_layout() {
+        // autorewritten
+        for (own, layout) in [
+            (
+                r#"{"layout": "de", "variant": "nodeadkeys", "from": "xkb"}"#,
+                Some(with("de", "nodeadkeys")),
+            ),
+            (r#"{"layout": "de"}"#, Some(plain("de"))),
+            (r#"{"layout": "de", "variant": null}"#, Some(plain("de"))),
+            // A variant that isn't XKB's form is dropped, a layout is no answer.
+            (r#"{"layout": "de", "variant": ""}"#, Some(plain("de"))),
+            (r#"{"layout": "de", "variant": "N O"}"#, Some(plain("de"))),
+            (r#"{"layout": "de; rm -rf /", "variant": null}"#, None),
+            (r#"{"variant": "nodeadkeys"}"#, None),
+            (r#""de""#, None),
+            ("null", None),
+        ] {
+            let kb = json(&format!(r#"{{"canonical": {own}}}"#));
+            assert_eq!(canonical(Some(&kb)), layout, "{own}");
+        }
+        assert_eq!(canonical(Some(&json("{}"))), None);
+        assert_eq!(canonical(None), None);
+    }
+
+    /// Setup's answer first, whole; then the machine's own.
+    #[test]
+    fn the_passwords_layout() {
+        // autorewritten
+        let own = with("de", "nodeadkeys");
+        for (at_setup, layout) in [
+            (r#"{"layout": "fr", "variant": "bepo"}"#, with("fr", "bepo")),
+            (r#"{"layout": "fr", "variant": ""}"#, plain("fr")),
+            (r#"{"layout": "fr"}"#, plain("fr")),
+            (r#"{"layout": "F R", "variant": "bepo"}"#, own.clone()),
+            (r#""ssh""#, own.clone()),
+            ("null", own.clone()),
+        ] {
+            let kb = json(&format!(
+                r#"{{"at_setup": {at_setup},
+                    "canonical": {{"layout": "de", "variant": "nodeadkeys"}}}}"#
+            ));
+            assert_eq!(password(Some(&kb)), Some(layout), "{at_setup}");
+        }
+        let no_own = json(r#"{"at_setup": {"layout": "fr"}}"#);
+        assert_eq!(password(Some(&no_own)), Some(plain("fr")));
+        let no_answer = json(r#"{"canonical": {"layout": "de"}}"#);
+        assert_eq!(password(Some(&no_answer)), Some(plain("de")));
+        assert_eq!(password(None), None);
+    }
+
+    #[test]
+    fn the_desktops_layouts() {
+        // autorewritten
+        // In order, each once; what can't be read is passed over.
+        let kb = json(
+            r#"{"desktop": [
+                {"source": "kxkbrc", "layouts": [{"layout": "de", "variant": "nodeadkeys"},
+                                                 {"layout": "us", "variant": null}]},
+                null,
+                {"layouts": "fr"},
+                {"layouts": [{"layout": "F R"}, 3, {"layout": "us", "variant": "B A D"},
+                             {"layout": "de"}, {"layout": "de", "variant": "nodeadkeys"}]}]}"#,
+        );
+        assert_eq!(
+            desktop(Some(&kb)),
+            [with("de", "nodeadkeys"), plain("us"), plain("de")]
+        );
+        for none in ["{}", r#"{"desktop": null}"#, r#"{"desktop": "de"}"#] {
+            assert_eq!(desktop(Some(&json(none))), [], "{none}");
+        }
+        assert_eq!(desktop(None), []);
+    }
+
+    // The start-up prompts.
+
+    /// `boot_prompt` of a machine whose own layout is German.
+    fn prompt_on_german(boot_prompt_is: &str) -> Option<Xkb> {
+        boot_prompt(Some(&json(&format!(
+            r#"{{"canonical": {{"layout": "de", "variant": null}}, "boot_prompt": {boot_prompt_is}}}"#
+        ))))
     }
 
     #[test]
     fn the_start_up_prompts_layout() {
-        let kb = |t: &str| crate::json::parse(t).unwrap();
-        let de = r#""canonical": {"layout": "de", "variant": null}"#;
-        // Debian's initramfs without KEYMAP=y: US whatever the console has.
-        assert_eq!(boot_prompt(Some(&kb(&format!(r#"{{{de}, "boot_prompt": {{"where": "initramfs", "us_fallback": true, "native": null}}}}"#)))), Some(Xkb::of(&US)));
-        // FreeBSD's loader and OpenBSD's boot are US by nature.
-        for w in ["loader", "boot"] {
-            assert_eq!(boot_prompt(Some(&kb(&format!(r#"{{{de}, "boot_prompt": {{"where": "{w}", "us_fallback": false, "native": null}}}}"#)))), Some(Xkb::of(&US)));
+        // autorewritten
+        for (prompt, layout) in [
+            // Debian's initramfs without KEYMAP=y: US whatever the console has.
+            (
+                r#"{"where": "initramfs", "us_fallback": true, "native": null}"#,
+                Some("us"),
+            ),
+            // FreeBSD's loader and OpenBSD's boot are US by nature.
+            (
+                r#"{"where": "loader", "us_fallback": false, "native": null}"#,
+                Some("us"),
+            ),
+            (
+                r#"{"where": "boot", "us_fallback": false, "native": null}"#,
+                Some("us"),
+            ),
+            // A prompt that loads the console's map: the backup's layout.
+            (
+                r#"{"where": "initramfs", "us_fallback": false, "native": "fr-latin1"}"#,
+                Some("de"),
+            ),
+            // `xkb` goes before `us_fallback` and `loader`, those before `native`.
+            (
+                r#"{"where": "loader", "us_fallback": true, "native": "x", "xkb": {"layout": "fr"}}"#,
+                Some("fr"),
+            ),
+            (
+                r#"{"us_fallback": true, "native": "de-latin1"}"#,
+                Some("us"),
+            ),
+            (r#"{"where": "loader", "native": "de-latin1"}"#, Some("us")),
+            // A layout that isn't XKB's form is no answer: the rest is asked.
+            (
+                r#"{"us_fallback": true, "xkb": {"layout": "de; reboot"}}"#,
+                Some("us"),
+            ),
+            (
+                r#"{"where": "initramfs", "us_fallback": null, "native": null,
+                    "xkb": {"layout": "de; reboot", "variant": null}}"#,
+                None,
+            ),
+            // The dump doesn't say.
+            (
+                r#"{"where": "initramfs", "us_fallback": false, "native": null}"#,
+                None,
+            ),
+            (r#"{"us_fallback": "true"}"#, None),
+            (r#""us""#, None),
+            ("null", None),
+        ] {
+            assert_eq!(prompt_on_german(prompt), layout.map(plain), "{prompt}");
         }
-        // A prompt that loads the console's map: the backup's layout.
-        let native = kb(&format!(r#"{{{de}, "boot_prompt": {{"where": "initramfs", "us_fallback": false, "native": "de-latin1"}}}}"#));
-        assert_eq!(boot_prompt(Some(&native)), Some(Xkb { layout: "de".into(), variant: None }));
-        // The dump doesn't say (every dump before RT10l): not known.
-        assert_eq!(boot_prompt(Some(&kb(&format!("{{{de}}}")))), None);
-        assert_eq!(boot_prompt(Some(&kb(&format!(r#"{{{de}, "boot_prompt": null}}"#)))), None);
-        assert_eq!(boot_prompt(Some(&kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": false, "native": null}}"#))), None);
+        // Every dump before RT10l.
+        let before = json(r#"{"canonical": {"layout": "de", "variant": null}}"#);
+        assert_eq!(boot_prompt(Some(&before)), None);
+        // The console's own, but the backup doesn't name it.
+        let unnamed = json(r#"{"boot_prompt": {"native": "de-latin1"}}"#);
+        assert_eq!(boot_prompt(Some(&unnamed)), None);
         assert_eq!(boot_prompt(None), None);
     }
 
@@ -488,184 +751,499 @@ mod tests {
     /// dump-sections-json): `boot_prompt.xkb` is the prompt's layout.
     #[test]
     fn the_start_up_prompt_as_bko_holt_writes_it() {
-        let kb = |t: &str| crate::json::parse(t).unwrap();
-        // Arch, mkinitcpio's keymap hook: the console's map at the prompt.
-        let arch = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "mkinitcpio", "native": "de-latin1-nodeadkeys", "us_fallback": false, "why": "mkinitcpio HOOKS has keymap", "xkb": {"layout": "de", "variant": "nodeadkeys"}},
-                          "canonical": {"layout": "de", "variant": "nodeadkeys", "from": "console"}, "notes": []}"#);
-        assert_eq!(boot_prompt(Some(&arch)), Some(Xkb { layout: "de".into(), variant: Some("nodeadkeys".into()) }));
-        // Debian, initramfs-tools with KEYMAP=y: setupcon's map, no native name.
-        let deb = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": false, "why": "initramfs.conf KEYMAP=y", "xkb": {"layout": "fr", "variant": null}},
-                         "canonical": {"layout": "fr", "variant": null, "from": "xkb"}}"#);
-        assert_eq!(boot_prompt(Some(&deb)), Some(Xkb { layout: "fr".into(), variant: None }));
-        // Nothing asked at start-up, or a builder bko-holt doesn't know.
-        let none = kb(r#"{"boot_prompt": {"where": "none", "builder": null, "native": null, "us_fallback": null, "why": "no encrypted container asks for a passphrase at start-up", "xkb": null}}"#);
-        assert_eq!(boot_prompt(Some(&none)), None);
-        // Asked by the running system after start-up (review of RT10l): the
-        // console's map.
-        let sys = kb(r#"{"boot_prompt": {"where": "system", "builder": null, "native": null, "us_fallback": false, "why": "home_crypt: asked after start-up, with the console's map", "xkb": {"layout": "de", "variant": null}}}"#);
-        assert_eq!(boot_prompt(Some(&sys)), Some(Xkb { layout: "de".into(), variant: None }));
-        // Two prompts in different layouts: no answer, so no offer.
-        let two = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": null, "why": "two start-up prompts in different layouts: initramfs us (...), then the running system de (...)", "xkb": null},
-                         "canonical": {"layout": "de", "variant": null, "from": "xkb"}}"#);
-        assert_eq!(boot_prompt(Some(&two)), None);
-        // A layout that isn't XKB's form is no answer.
-        let bad = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": null, "native": null, "xkb": {"layout": "de; reboot", "variant": null}}}"#);
-        assert_eq!(boot_prompt(Some(&bad)), None);
+        // autorewritten
+        for (prompt, layout) in [
+            // Arch, mkinitcpio's keymap hook: the console's map at the prompt.
+            (
+                r#"{"where": "initramfs", "builder": "mkinitcpio", "native": "de-latin1-nodeadkeys",
+                    "us_fallback": false, "why": "mkinitcpio HOOKS has keymap",
+                    "xkb": {"layout": "de", "variant": "nodeadkeys"}}"#,
+                Some(with("de", "nodeadkeys")),
+            ),
+            // Debian, initramfs-tools with KEYMAP=y: setupcon's map, no native name.
+            (
+                r#"{"where": "initramfs", "builder": "initramfs-tools", "native": null,
+                    "us_fallback": false, "why": "initramfs.conf KEYMAP=y",
+                    "xkb": {"layout": "fr", "variant": null}}"#,
+                Some(plain("fr")),
+            ),
+            // Nothing asked at start-up, or a builder bko-holt doesn't know.
+            (
+                r#"{"where": "none", "builder": null, "native": null, "us_fallback": null,
+                    "why": "no encrypted container asks for a passphrase at start-up", "xkb": null}"#,
+                None,
+            ),
+            // Asked by the running system after start-up (review of RT10l):
+            // the console's map.
+            (
+                r#"{"where": "system", "builder": null, "native": null, "us_fallback": false,
+                    "why": "home_crypt: asked after start-up, with the console's map",
+                    "xkb": {"layout": "es", "variant": null}}"#,
+                Some(plain("es")),
+            ),
+            // Two prompts in different layouts: no answer, so no offer.
+            (
+                r#"{"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": null,
+                    "why": "two start-up prompts in different layouts: initramfs us (...), then the running system de (...)",
+                    "xkb": null}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(prompt_on_german(prompt), layout, "{prompt}");
+        }
+    }
+
+    const DEBIANS_FILE: &str = "/etc/default/keyboard";
+    const CONF_N: &str = "initramfs.conf KEYMAP=n (cryptroot)";
+    const GRUBS_WHY: &str =
+        "GRUB_ENABLE_CRYPTODISK=y (/boot is in a LUKS container), and grub.cfg loads no keymap";
+
+    /// The section of a Debian whose layout is OWN: the root's prompt is US
+    /// in the initramfs (after GRUB's, if that is the BUILDER), and /home is
+    /// asked for later, in OWN.  X11_FILE is where X11's layout is from.
+    fn debian(builder: &str, why: &str, own: &Xkb, x11_file: &str) -> Value {
+        // autorewritten
+        let (first, grub) = if builder == "grub" {
+            (
+                "grub",
+                r#"{"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "grub",
+                    "xkb": {"layout": "us", "variant": null}},"#,
+            )
+        } else {
+            ("initramfs", "")
+        };
+        let variant = own.variant.as_deref().unwrap_or("");
+        let own = format!(r#""layout": "{}", "variant": "{variant}""#, own.layout);
+        json(&format!(
+            r#"{{"console": {{"source": "{DEBIANS_FILE}", "native": null, "cmdline": null}},
+                "boot_prompt": {{"where": "{first}", "builder": "{builder}", "native": null,
+                                 "us_fallback": true, "why": "{why}",
+                                 "xkb": {{"layout": "us", "variant": null}}}},
+                "prompts": [{grub}
+                            {{"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "initramfs",
+                              "xkb": {{"layout": "us", "variant": null}}}},
+                            {{"kind": "luks", "name": "home_crypt", "device": "vdb1", "where": "system",
+                              "xkb": {{{own}}}}}],
+                "xkb": {{"source": "{x11_file}", "model": "pc105", {own}, "options": null}},
+                "canonical": {{{own}, "from": "xkb"}}}}"#
+        ))
+    }
+
+    fn root(kb: &Value) -> At {
+        key_prompt(Some(kb), "luks", &list(&["cryptroot"]), &list(&["vda2"]))
+    }
+
+    fn home(kb: &Value) -> At {
+        key_prompt(Some(kb), "luks", &list(&["home_crypt"]), &list(&["vdb1"]))
     }
 
     /// Review of QA 29: dumps made before it give Debian's initramfs US from
     /// initramfs.conf alone: not known, at that prompt only.
     #[test]
     fn an_older_dumps_guess_isnt_known() {
-        let v = |x: &str| vec![x.to_string()];
-        let us = Xkb::of(&US);
-        let de = Xkb { layout: "de".into(), variant: None };
-        // As a dump of Debian has it, its layout OWN, with its /home asked
-        // for later.
-        let kb = |builder: &str, why: &str, own: &str| {
-            let (first, grub) = if builder == "grub" {
-                ("grub", r#"{"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "grub", "xkb": {"layout": "us", "variant": null}}, "#)
-            } else {
-                ("initramfs", "")
-            };
-            crate::json::parse(&format!(
-                r#"{{"console": {{"source": "/etc/default/keyboard", "native": null, "cmdline": null}},
-                    "boot_prompt": {{"where": "{first}", "builder": "{builder}", "native": null, "us_fallback": true, "why": "{why}", "xkb": {{"layout": "us", "variant": null}}}},
-                    "prompts": [{grub}{{"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "initramfs", "xkb": {{"layout": "us", "variant": null}}}},
-                                {{"kind": "luks", "name": "home_crypt", "device": "vdb1", "where": "system", "xkb": {{"layout": "{own}", "variant": null}}}}],
-                    "xkb": {{"source": "/etc/default/keyboard", "model": "pc105", "layout": "{own}", "variant": null, "options": null}},
-                    "canonical": {{"layout": "{own}", "variant": null, "from": "xkb"}}}}"#
-            ))
-            .unwrap()
-        };
-        let root = |k: &Value| key_prompt(Some(k), "luks", &v("cryptroot"), &v("vda2"));
-        let home = |k: &Value| key_prompt(Some(k), "luks", &v("home_crypt"), &v("vdb1"));
-        let (n, grub) = ("initramfs.conf KEYMAP=n (cryptroot)", "GRUB_ENABLE_CRYPTODISK=y (/boot is in a LUKS container), and grub.cfg loads no keymap");
-        let old = kb("initramfs-tools", n, "de");
-        assert_eq!((boot_prompt(Some(&old)), root(&old), home(&old)), (None, At::Unknown, At::Layout(de.clone())));
+        // autorewritten
         // The words it had with a prompt of another layout after it.
-        let two = format!("two start-up prompts in different layouts: initramfs us ({n}), then the running system de (home_crypt: asked after start-up, with the console's map)");
-        let old = kb("initramfs-tools", &two, "de");
-        assert_eq!((root(&old), home(&old)), (At::Unknown, At::Layout(de.clone())));
-        // GRUB's prompt first: GRUB's US is known, the initramfs's isn't.
-        let old = kb("grub", grub, "de");
-        assert_eq!((boot_prompt(Some(&old)), root(&old), home(&old)), (Some(us.clone()), At::Unknown, At::Layout(de)));
-        // X11 has a file of its own, which a dump gives for the machine's
-        // layout: with GRUB's prompt, US stays unless that is another, or if
-        // no file names one; the guess from initramfs.conf doesn't, as the
-        // console's may be another (review of QA 29).
-        let x11 = |builder: &str, why: &str, own: &str| {
-            let k = kb(builder, why, own).compact();
-            let (console, xkb) = k.split_once(r#""xkb":{"source""#).unwrap();
-            let xkb = xkb.replacen(
-                "/etc/default/keyboard",
-                "/etc/X11/xorg.conf.d/00-keyboard.conf",
-                1,
-            );
-            crate::json::parse(&format!(r#"{console}"xkb":{{"source"{xkb}"#)).unwrap()
-        };
-        assert_eq!(root(&x11("grub", grub, "us")), At::Layout(us.clone()));
-        assert_eq!(root(&kb("grub", grub, "")), At::Layout(us.clone()));
-        assert_eq!(root(&x11("grub", grub, "de")), At::Unknown);
-        assert_eq!(root(&x11("initramfs-tools", n, "us")), At::Unknown);
-        // On a US machine it is US either way.  And what bko-holt says since,
-        // or had right before.
-        for (builder, why, own) in [
-            ("initramfs-tools", n, "us"),
-            ("grub", grub, "us"),
-            ("initramfs-tools", "conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (cryptroot)", "de"),
-            ("initramfs-tools", "initramfs.conf KEYMAP=yes (cryptroot)", "de"),
-            ("mkinitcpio", "mkinitcpio HOOKS has neither keymap nor sd-vconsole (cryptroot)", "de"),
+        let two = format!(
+            "two start-up prompts in different layouts: initramfs us ({CONF_N}), then the running \
+             system de (home_crypt: asked after start-up, with the console's map)"
+        );
+        for why in [
+            CONF_N,
+            &two,
+            "initramfs.conf KEYMAP=",
+            "initramfs.conf KEYMAP= y",
+            "initramfs.conf KEYMAP=n, then initramfs.conf KEYMAP=y",
         ] {
-            let k = kb(builder, why, own);
-            assert_eq!((boot_prompt(Some(&k)), root(&k)), (Some(us.clone()), At::Layout(us.clone())), "{why}");
+            for own in [plain("de"), with("us", "intl")] {
+                let kb = debian("initramfs-tools", why, &own, DEBIANS_FILE);
+                assert_eq!(
+                    (boot_prompt(Some(&kb)), root(&kb), home(&kb)),
+                    (None, At::Unknown, At::Layout(own)),
+                    "{why}"
+                );
+            }
+        }
+        // GRUB's prompt first: GRUB's US is known, the initramfs's isn't.
+        for own in [plain("de"), with("us", "intl")] {
+            let kb = debian("grub", GRUBS_WHY, &own, DEBIANS_FILE);
+            assert_eq!(
+                (boot_prompt(Some(&kb)), root(&kb), home(&kb)),
+                (Some(plain("us")), At::Unknown, At::Layout(own))
+            );
         }
     }
 
-    /// Open question 47: the characters on other keys at two prompts.
+    /// On a US machine it is US either way.  And what bko-holt says since QA
+    /// 29, or had right before.
     #[test]
-    fn the_characters_that_move() {
-        let x = |l: &str, v: Option<&str>| Xkb { layout: l.into(), variant: v.map(str::to_string) };
-        let us = Xkb::of(&US);
-        let de = x("de", None);
-        for k in [&KEYS_US, &KEYS_DE, &KEYS_CH] {
-            assert!(k.iter().all(|r| r.chars().count() == 49), "49 keys a level: {k:?}");
+    fn a_us_prompt_that_is_no_guess() {
+        // autorewritten
+        for (builder, why, own) in [
+            ("initramfs-tools", CONF_N, "us"),
+            ("grub", GRUBS_WHY, "us"),
+            // No file names the machine's layout.
+            ("grub", GRUBS_WHY, ""),
+            (
+                "initramfs-tools",
+                "conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (cryptroot)",
+                "de",
+            ),
+            (
+                "initramfs-tools",
+                "initramfs.conf KEYMAP=yes (cryptroot)",
+                "de",
+            ),
+            (
+                "initramfs-tools",
+                "initramfs.conf KEYMAP=Y (cryptroot)",
+                "de",
+            ),
+            (
+                "initramfs-tools",
+                "initramfs.conf KEYMAP=y, then initramfs.conf KEYMAP=n",
+                "de",
+            ),
+            (
+                "mkinitcpio",
+                "mkinitcpio HOOKS has neither keymap nor sd-vconsole (cryptroot)",
+                "de",
+            ),
+            ("mkinitcpio", CONF_N, "de"),
+        ] {
+            let kb = debian(builder, why, &plain(own), DEBIANS_FILE);
+            assert_eq!(
+                (boot_prompt(Some(&kb)), root(&kb)),
+                (Some(plain("us")), At::Layout(plain("us"))),
+                "{builder}, {why}, {own}"
+            );
         }
-        let m = |there: &[Xkb], p: &[u8]| moved_chars(there, p).moved.into_iter().collect::<String>();
-        let u = |there: &[Xkb], p: &[u8]| moved_chars(there, p).untyped.into_iter().collect::<String>();
-        // Letters but Y and Z, digits, space, comma and full stop stay;
-        // so do ! $ and % against German.
-        let same = b"abcdefghijklmnopqrstuvwxABCDEFGHIJKLMNOPQRSTUVWX0123456789 ,.!$%";
-        assert!(moved_chars(&[us.clone(), de.clone()], same).is_empty());
-        assert_eq!(moved_chars(&[de.clone(), us.clone()], b"Zebra@home"), Moved { moved: vec!['@', 'Z'], untyped: vec![], partial: false });
-        let all_us: Vec<u8> = (0x21u8..0x7f).collect();
-        assert_eq!(m(&[us.clone(), de.clone()], &all_us), "\"#&'()*+-/:;<=>?@YZ[\\]^_`yz{|}~");
-        assert_eq!(u(&[us.clone(), de.clone()], &all_us), "");
-        // Swiss German moves ! and $ too; Austrian is German's.
-        assert_eq!(m(&[us.clone(), x("ch", None)], b"!$%yz"), "!$yz");
-        assert_eq!(m(&[us.clone(), x("at", Some("nodeadkeys"))], b"!y"), "y");
-        // Characters US has no key for, and bytes that aren't text: apart
-        // from those only on other keys (review of open question 47).
-        let g = moved_chars(&[us.clone(), de.clone()], "Gr\u{fc}\u{df}e y\u{20ac}".as_bytes());
-        assert_eq!((g.moved, g.untyped), (vec!['y'], vec!['\u{df}', '\u{fc}', '\u{20ac}']));
-        assert_eq!(u(&[us.clone(), de.clone()], b"a\xffb"), "\u{fffd}");
-        // Each once, in Unicode's order.
-        assert_eq!(m(&[us.clone(), de.clone()], b"zzyZ"), "Zyz");
-        // Pairs this stick doesn't know: nothing said.
-        for there in [vec![us.clone(), x("fr", None)], vec![us.clone(), x("de", Some("neo"))], vec![x("us", Some("intl")), de.clone()], vec![de.clone(), x("ch", None)]] {
-            let w = moved_chars(&there, b"azerty\xc3\xa4");
-            assert!(w.is_empty() && w.partial, "{there:?}: {w:?}");
+    }
+
+    /// X11 may have a file of its own, which a dump gives for the machine's
+    /// layout: with GRUB's prompt, US stays unless that is another; the guess
+    /// from initramfs.conf doesn't, as the console's may be another (review
+    /// of QA 29).
+    #[test]
+    fn a_guess_when_x11_has_its_own_file() {
+        // autorewritten
+        for (builder, why, own, at_root) in [
+            ("grub", GRUBS_WHY, "us", At::Layout(plain("us"))),
+            ("grub", GRUBS_WHY, "de", At::Unknown),
+            ("initramfs-tools", CONF_N, "us", At::Unknown),
+        ] {
+            let x11_file = "/etc/X11/xorg.conf.d/00-keyboard.conf";
+            let kb = debian(builder, why, &plain(own), x11_file);
+            assert_eq!(root(&kb), at_root, "{builder}, {own}");
+            assert_eq!(home(&kb), At::Layout(plain(own)), "{builder}, {own}");
         }
-        assert_eq!(moved_chars(&[us.clone()], b"yz"), Moved::default());
-        // Three prompts: each known pair with US, and told that there may
-        // be more.
-        let three = moved_chars(&[us.clone(), x("fr", None), de.clone()], b"ya");
-        assert_eq!((three.moved, three.partial), (vec!['y'], true));
-        // Each known layout against US tells every pair of them.
-        let known = moved_chars(&[us.clone(), de.clone(), x("ch", None)], b"y$");
-        assert_eq!((known.moved, known.partial), (vec!['$', 'y'], false));
-        // The same pairs as the start-up keyboard's screen names.
-        for l in LAYOUTS.iter().filter(|l| l.layout != "us") {
-            assert_eq!(keys_of(&Xkb::of(l)).is_some(), crate::app::strings::layout_moves(l.layout).is_some(), "{l:?}");
-        }
+    }
+
+    /// Beside a guess: `boot_prompt` has no answer even if its `xkb` isn't
+    /// US, but one of `prompts` that isn't US is no guess.  And GRUB on a
+    /// machine that isn't of Debian's family.
+    #[test]
+    fn what_a_guess_reaches() {
+        // autorewritten
+        let kb = json(
+            r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools",
+                                "why": "initramfs.conf KEYMAP=n", "xkb": {"layout": "de"}},
+                "prompts": [{"kind": "luks", "name": "a", "where": "initramfs", "xkb": {"layout": "de"}}]}"#,
+        );
+        assert_eq!(boot_prompt(Some(&kb)), None);
+        assert_eq!(
+            key_prompt(Some(&kb), "luks", &list(&["a"]), &[]),
+            At::Layout(plain("de"))
+        );
+        let arch = json(
+            r#"{"console": {"source": "/etc/vconsole.conf"}, "xkb": {"source": "/etc/default/keyboard"},
+                "canonical": {"layout": "de"}, "boot_prompt": {"where": "grub", "builder": "grub"},
+                "prompts": [{"kind": "luks", "name": "cryptroot", "where": "initramfs", "xkb": {"layout": "us"}}]}"#,
+        );
+        assert_eq!(root(&arch), At::Layout(plain("us")));
     }
 
     /// Open question 34: each key's layout from `prompts`.
     #[test]
     fn each_key_from_the_prompts() {
-        let kb = |t: &str| crate::json::parse(t).unwrap();
-        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<String>>();
-        let us = Xkb::of(&US);
-        let de = Xkb { layout: "de".into(), variant: None };
-        let two = kb(r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null, "us_fallback": null, "why": "two start-up prompts in different layouts", "xkb": null},
-            "prompts": [{"kind": "luks", "name": "cryptroot", "uuid": null, "device": "vda2", "where": "initramfs", "xkb": {"layout": "us", "variant": null}},
-                        {"kind": "luks", "name": "home_crypt", "uuid": null, "device": "vdb1", "where": "system", "xkb": {"layout": "de", "variant": null}},
-                        {"kind": "zfs", "name": "tank/secret", "uuid": null, "device": null, "where": "system", "xkb": null}]}"#);
-        let k = Some(&two);
-        // By name, by device; a kept header's is luks.
-        assert_eq!(key_prompt(k, "luks", &v(&["cryptroot"]), &v(&[])), At::Layout(us.clone()));
-        assert_eq!(key_prompt(k, "luks_kept_header", &v(&["x"]), &v(&["vdb1"])), At::Layout(de.clone()));
-        // One group of both: they differ, in the prompts' order.
-        assert_eq!(key_prompt(k, "luks", &v(&["cryptroot", "home_crypt"]), &v(&["vda2", "vdb1"])), At::Differ(vec![us.clone(), de.clone()]));
-        // Another kind's entry of that name isn't it: no prompt asks a
-        // GELI key here.  An unknown layout is unknown.
-        assert_eq!(key_prompt(k, "geli", &v(&["cryptroot"]), &v(&["vda2"])), At::NotAtStart);
-        assert_eq!(key_prompt(k, "zfs", &v(&["tank/secret"]), &v(&[])), At::Unknown);
-        // No `prompts` (a dump before it), or null (not known):
-        // boot_prompt's.
-        let one = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": true, "native": null}}"#);
-        assert_eq!(key_prompt(Some(&one), "luks", &v(&["cryptroot"]), &v(&["vda2"])), At::Layout(us.clone()));
-        let null = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": true, "native": null}, "prompts": null}"#);
-        assert_eq!(key_prompt(Some(&null), "luks", &v(&["x"]), &v(&[])), At::Layout(us.clone()));
-        // A list that names it nowhere (review of open question 34: a
-        // `noauto` container, a ZFS key read later): no start-up prompt
-        // asks it, whatever boot_prompt says of the others.
-        let listed = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": true, "native": null}, "prompts": []}"#);
-        assert_eq!(key_prompt(Some(&listed), "luks", &v(&["x"]), &v(&[])), At::NotAtStart);
-        assert_eq!(key_prompt(k, "luks", &v(&["x"]), &v(&[])), At::NotAtStart);
-        assert_eq!(key_prompt(None, "luks", &v(&["x"]), &v(&[])), At::Unknown);
-        // A layout that isn't an XKB name is unknown, never passed on.
-        let bad = kb(r#"{"prompts": [{"kind": "luks", "name": "a", "xkb": {"layout": "de; reboot", "variant": null}}]}"#);
-        assert_eq!(key_prompt(Some(&bad), "luks", &v(&["a"]), &v(&[])), At::Unknown);
+        // autorewritten
+        let kb = json(
+            r#"{"boot_prompt": {"where": "initramfs", "builder": "initramfs-tools", "native": null,
+                                "us_fallback": true, "why": "", "xkb": null},
+                "prompts": [
+                {"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "initramfs",
+                 "xkb": {"layout": "us", "variant": null}},
+                "not a prompt",
+                {"name": "home_crypt", "device": "vdb1", "xkb": {"layout": "fr"}},
+                {"kind": "luks", "name": "home_crypt", "device": "vdb1", "where": "system",
+                 "xkb": {"layout": "de", "variant": null}},
+                {"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "system",
+                 "xkb": {"layout": "us", "variant": "N O"}},
+                {"kind": "luks", "name": "bad", "device": "vdc1", "where": "system",
+                 "xkb": {"layout": "de; reboot", "variant": null}},
+                {"kind": "luks_kept_header", "name": "kept", "xkb": {"layout": "de"}},
+                {"kind": "zfs", "name": "tank/secret", "device": null, "where": "system", "xkb": null}]}"#,
+        );
+        let differ = At::Differ(vec![plain("us"), plain("de")]);
+        for (kind, names, devices, at) in [
+            // By name or by device; a kept header's is luks.
+            ("luks", &["cryptroot"][..], &[][..], At::Layout(plain("us"))),
+            (
+                "luks",
+                &["x", "home_crypt"],
+                &["x"],
+                At::Layout(plain("de")),
+            ),
+            (
+                "luks_kept_header",
+                &["x"],
+                &["vdb1"],
+                At::Layout(plain("de")),
+            ),
+            ("luks_kept_header", &["kept"], &[], At::NotAtStart),
+            // One group of both: they differ, in the prompts' order, each once.
+            (
+                "luks",
+                &["home_crypt", "cryptroot"],
+                &["vdb1", "vda2"],
+                differ,
+            ),
+            // An unknown layout, or one that isn't an XKB name, is unknown,
+            // whatever the prompts before it say.
+            ("zfs", &["tank/secret"], &[], At::Unknown),
+            ("luks", &["bad"], &[], At::Unknown),
+            ("luks", &["cryptroot", "bad"], &[], At::Unknown),
+            // Another kind's entry of that name isn't it: no prompt asks a
+            // GELI key here.  Nor is a name a device.
+            ("geli", &["cryptroot"], &["vda2"], At::NotAtStart),
+            ("luks", &["vda2"], &["cryptroot"], At::NotAtStart),
+            // In no entry (review of open question 34: a `noauto` container,
+            // a ZFS key read later): no start-up prompt asks it, whatever
+            // `boot_prompt` says of the others.
+            ("luks", &["x"], &[], At::NotAtStart),
+            ("luks", &[], &[], At::NotAtStart),
+        ] {
+            assert_eq!(
+                key_prompt(Some(&kb), kind, &list(names), &list(devices)),
+                at,
+                "{kind} {names:?} {devices:?}"
+            );
+        }
+    }
+
+    /// No `prompts` (a dump before it), or null (not known): `boot_prompt`'s.
+    /// An empty list says that none asks.
+    #[test]
+    fn a_key_without_prompts() {
+        // autorewritten
+        let us = At::Layout(plain("us"));
+        for (kb, at) in [
+            (r#"{"boot_prompt": {"us_fallback": true}}"#, us.clone()),
+            (
+                r#"{"boot_prompt": {"us_fallback": true}, "prompts": null}"#,
+                us,
+            ),
+            (
+                r#"{"boot_prompt": {"us_fallback": true}, "prompts": []}"#,
+                At::NotAtStart,
+            ),
+            (r#"{"boot_prompt": null}"#, At::Unknown),
+        ] {
+            assert_eq!(root(&json(kb)), at, "{kb}");
+        }
+        assert_eq!(key_prompt(None, "luks", &list(&["x"]), &[]), At::Unknown);
+    }
+
+    // Open question 47: the characters on other keys at two prompts.
+
+    /// The characters of PASS that move, and those US can't type.
+    fn moved(there: &[Xkb], pass: impl AsRef<[u8]>) -> (String, String) {
+        let found = moved_chars(there, pass.as_ref());
+        (
+            found.moved.into_iter().collect(),
+            found.untyped.into_iter().collect(),
+        )
+    }
+
+    fn told(moved: &str, untyped: &str) -> (String, String) {
+        (moved.to_string(), untyped.to_string())
+    }
+
+    #[test]
+    fn the_keys_of_each_layout() {
+        // autorewritten
+        for keys in [&KEYS_US, &KEYS_DE, &KEYS_CH] {
+            assert!(
+                keys.iter().all(|level| level.chars().count() == 49),
+                "49 keys a level: {keys:?}"
+            );
+        }
+        assert_eq!(keys_of(&plain("us")), Some(&KEYS_US));
+        for layout in ["de", "at"] {
+            assert_eq!(keys_of(&plain(layout)), Some(&KEYS_DE));
+            for variant in ["nodeadkeys", "deadacute", "deadgraveacute", "sundeadkeys"] {
+                assert_eq!(keys_of(&with(layout, variant)), Some(&KEYS_DE), "{variant}");
+            }
+        }
+        assert_eq!(keys_of(&plain("ch")), Some(&KEYS_CH));
+        for variant in [
+            "de_nodeadkeys",
+            "de_sundeadkeys",
+            "fr",
+            "fr_nodeadkeys",
+            "fr_sundeadkeys",
+        ] {
+            assert_eq!(keys_of(&with("ch", variant)), Some(&KEYS_CH), "{variant}");
+        }
+        for not_known in [
+            with("us", "intl"),
+            with("de", "neo"),
+            with("de", ""),
+            with("de", "fr"),
+            with("ch", "nodeadkeys"),
+            plain("fr"),
+        ] {
+            assert_eq!(keys_of(&not_known), None, "{not_known:?}");
+        }
+        // The same pairs as the start-up keyboard's screen names.
+        for l in LAYOUTS.iter().filter(|l| l.layout != "us") {
+            assert_eq!(
+                keys_of(&Xkb::of(l)).is_some(),
+                crate::app::strings::layout_moves(l.layout).is_some(),
+                "{l:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_characters_that_move() {
+        // autorewritten
+        let german = [plain("us"), plain("de")];
+        let swiss = [plain("us"), plain("ch")];
+        // Letters but Y and Z, digits, space, comma and full stop stay;
+        // so do ! $ and % against German, and % against Swiss German.
+        let ascii: String = (' '..='~').collect();
+        assert_eq!(
+            moved(&german, &ascii),
+            told("\"#&'()*+-/:;<=>?@YZ[\\]^_`yz{|}~", "")
+        );
+        assert_eq!(
+            moved(&swiss, &ascii),
+            told("!\"#$&'()*+-/:;<=>?@YZ[\\]^_`yz{|}~", "")
+        );
+        // Austrian is German's.
+        assert_eq!(
+            moved(&[plain("us"), with("at", "nodeadkeys")], "!y"),
+            told("y", "")
+        );
+        // Each once, in Unicode's order, whichever layout is first.
+        assert_eq!(moved(&german, "zzyZ"), told("Zyz", ""));
+        assert_eq!(
+            moved(&[plain("de"), plain("us")], "Zebra@home"),
+            told("@Z", "")
+        );
+        // What moves in any of three.
+        assert_eq!(
+            moved(&[plain("de"), plain("us"), plain("ch")], "y$a"),
+            told("$y", "")
+        );
+    }
+
+    /// Characters US has no key for, and bytes that aren't text: apart from
+    /// those only on other keys (review of open question 47).
+    #[test]
+    fn the_characters_us_cant_type() {
+        let german = [plain("us"), plain("de")];
+        assert_eq!(moved(&german, "Grüße y€ü"), told("y", "ßü€"));
+        // One stand-in for all the bytes that aren't text; the rest counts.
+        assert_eq!(moved(&german, b"a\xffb\xfez"), told("z", "\u{fffd}"));
+        assert_eq!(moved(&german, b"y\xe2\x82"), told("y", "\u{fffd}"));
+        // NUL isn't the tables' "no character".
+        assert_eq!(moved(&german, "\0\t\x7f"), told("", "\0\t\x7f"));
+    }
+
+    /// Nothing is said of the characters without US and another layout this
+    /// stick knows, and `partial` tells of a pair it doesn't.
+    #[test]
+    fn the_pairs_known() {
+        // autorewritten
+        let (us, de, ch, fr) = (plain("us"), plain("de"), plain("ch"), plain("fr"));
+        for (there, compared, partial) in [
+            (vec![us.clone(), de.clone()], true, false),
+            (vec![us.clone(), de.clone(), ch.clone()], true, false),
+            // Three prompts: the known pair, and there may be more.
+            (vec![us.clone(), fr.clone(), de.clone()], true, true),
+            (vec![us.clone(), fr.clone()], false, true),
+            (vec![us.clone(), with("de", "neo")], false, true),
+            (vec![with("us", "intl"), de.clone()], false, true),
+            (vec![de.clone(), ch], false, true),
+            // Only one layout: no pair.
+            (vec![us.clone(), us.clone()], false, false),
+            (vec![us], false, false),
+            (vec![de], false, false),
+            (vec![fr], false, false),
+            (vec![], false, false),
+        ] {
+            let found = moved_chars(&there, "zä".as_bytes());
+            let (moved, untyped) = if compared {
+                (vec!['z'], vec!['ä'])
+            } else {
+                (vec![], vec![])
+            };
+            assert_eq!(
+                found,
+                Moved {
+                    moved,
+                    untyped,
+                    partial
+                },
+                "{there:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_moved_whether_or_not_partial() {
+        // autorewritten
+        let found = |moved: &[char], untyped: &[char], partial| Moved {
+            moved: moved.to_vec(),
+            untyped: untyped.to_vec(),
+            partial,
+        };
+        assert!(found(&[], &[], false).is_empty());
+        assert!(found(&[], &[], true).is_empty());
+        assert!(!found(&['y'], &[], false).is_empty());
+        assert!(!found(&[], &['ü'], false).is_empty());
+    }
+
+    // The keyboard set, and the commands.
+
+    #[test]
+    fn the_keyboard_at_the_start() {
+        // autorewritten
+        for can_change in [true, false] {
+            let keyboard = Keyboard::new(can_change);
+            assert_eq!(
+                (&keyboard.set, &keyboard.loaded),
+                (&plain("us"), &plain("us"))
+            );
+            assert_eq!(keyboard.from, From::Default);
+            assert_eq!(keyboard.can_change, can_change);
+            assert!(keyboard.offered.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_commands_that_set_a_layout() {
+        // autorewritten
+        assert_eq!((CKBCOMP, LOADKEYS), ("ckbcomp", "loadkeys"));
+        assert_eq!(ckbcomp_args(&plain("de")), ["-layout", "de"]);
+        assert_eq!(
+            ckbcomp_args(&with("de", "nodeadkeys")),
+            ["-layout", "de", "-variant", "nodeadkeys"]
+        );
+        assert_eq!(
+            ckbcomp_args(&with("de", "")),
+            ["-layout", "de", "-variant", ""]
+        );
     }
 }

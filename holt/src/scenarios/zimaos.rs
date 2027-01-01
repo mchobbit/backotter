@@ -1581,6 +1581,12 @@ fn zimaos_load_refusals() {
         &["storage", "disks", "0", "partitions", "2", "sectors"],
         Value::from(512u64),
     );
+    let ends = |e: &mut Value, n: &str| {
+        let p = e.at_mut(&["storage", "disks", "0", "partitions", n]).unwrap();
+        let end = p.get_u64("start_lba").unwrap() + p.get_u64("sectors").unwrap() - 1;
+        p.put("end_lba", Value::from(end));
+    };
+    ends(&mut e, "2");
     let b = plan_of(&e, &[]);
     let p = problem(&b, "isn't the installer's as the dump has it");
     assert!(
@@ -1597,6 +1603,7 @@ fn zimaos_load_refusals() {
             Value::from(x),
         );
     }
+    ends(&mut e, "7");
     let p = problem(
         &plan_of(&e, &[]),
         "isn't the installer's as the dump has it",
@@ -1623,6 +1630,7 @@ fn zimaos_load_refusals() {
         &["storage", "disks", "0", "partitions", "7", "start_lba"],
         Value::from(37760u64),
     );
+    ends(&mut e, "7");
     let p = problem(
         &plan_of(&e, &["--fit-largest", "10"]),
         "isn't the installer's",

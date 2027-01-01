@@ -105,16 +105,16 @@ pub const LAYOUT_MAX: u64 = 1 << 30;
 /// The report's timestamp: now, or `SOURCE_DATE_EPOCH` when set (for
 /// reproducible output).
 pub fn timestamp() -> String {
-    let secs = std::env::var("SOURCE_DATE_EPOCH")
+    // autorewritten
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    let fixed = std::env::var("SOURCE_DATE_EPOCH")
         .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        });
-    report::rfc3339(secs)
+        .and_then(|s| s.trim().parse().ok());
+    report::rfc3339(fixed.unwrap_or_else(now))
 }
 
 /// `bko-holt dump`: the report for `sys`, after checking it's a supported system.
@@ -156,21 +156,20 @@ pub fn choose_disks(
     only: &[String],
     exclude: &[String],
 ) -> Result<DiskChoice, (u8, String)> {
+    // autorewritten
     if only.is_empty() && exclude.is_empty() {
         return Ok(DiskChoice::default());
     }
-    let r = match other::Family::current() {
+    let chosen = match other::Family::current() {
+        None => report::choose_disks(sys, only, exclude),
         Some(other::Family::FreeBsd) => other::freebsd::choose_disks(sys, only, exclude),
         Some(_) => {
-            return Err((
-                3,
-                "--only-disk and --exclude-disk work on Linux and FreeBSD only".to_string(),
-            ));
+            let why = "--only-disk and --exclude-disk work on Linux and FreeBSD only";
+            return Err((3, why.to_string()));
         }
-        None => report::choose_disks(sys, only, exclude),
     };
-    r.map(|(only, exclude)| DiskChoice { only, exclude })
-        .map_err(|e| (2, e))
+    let (only, exclude) = chosen.map_err(|why| (2, why))?;
+    Ok(DiskChoice { only, exclude })
 }
 
 /// `bko-holt dump` of DISKS (`choose_disks`), with --keep-luks-header and
@@ -187,6 +186,7 @@ pub fn dump_with(
     disks: &DiskChoice,
     luks: &luksheader::Options,
 ) -> Result<json::Value, String> {
+    // autorewritten
     let only = disks.only.as_slice();
     if let Some(fam) = other::Family::current() {
         if !only.is_empty() && fam != other::Family::FreeBsd {
@@ -202,16 +202,15 @@ pub fn dump_with(
     let os = easyos::live_os(sys)
         .or_else(|| puppy::live_os(sys))
         .or_else(|| osrel::read(sys));
+    let id = os.as_ref().and_then(|o| o.get("ID"));
     // Tiny Hat 1.0.6 and older have no os-release of their own (the
     // squashfs's usr/lib/os-release is archlinux32's, ID=arch32; a 64-bit
     // one could say arch): refused by their markers, never taken for Arch
     // (docs/design/tinyhat.md, decision 4).
-    if os.as_ref().and_then(|o| o.get("ID")) != Some(tinyhat::OS_ID)
-        && tinyhat::looks_like_tinyhat(sys)
-    {
+    if id != Some(tinyhat::OS_ID) && tinyhat::looks_like_tinyhat(sys) {
         return Err(format!(
             "this is Tiny Hat without an os-release of its own (ID={}): Tiny Hat 1.0.6 and older are refused; bko-holt dump supports Tiny Hat 1 from 1.0.7 (docs/design/tinyhat.md)",
-            os.as_ref().and_then(|o| o.get("ID")).unwrap_or("")
+            id.unwrap_or("")
         ));
     }
     // bootc's composefs backend (crate::ostree): refused by its own signs,
@@ -335,6 +334,7 @@ pub fn dump_layout_warned(
     req: &DumpRequest,
     warned: &mut Vec<String>,
 ) -> Result<String, DumpError> {
+    // autorewritten
     if req.keyboard_desktop && !req.disks.is_empty() {
         // The systems --disk describes get no keyboard section.
         return Err(DumpError::new(
@@ -361,6 +361,11 @@ pub fn dump_layout_warned(
         // boot would show; on the running system this is None.
         None => {
             let source = source::chrooted_source();
+            // (A dump not run as root says that it reads little.)
+            if let (Err(why), 0) = (&source, sys::euid()) {
+                return Err(DumpError::new(3, why.clone(), false, false));
+            }
+            let source = source.unwrap_or_default();
             if source.is_some() {
                 if let Err(e) = source::enter_source_view() {
                     return Err(DumpError::new(
@@ -377,68 +382,62 @@ pub fn dump_layout_warned(
         }
     }
     .with_keyboard_desktop(req.keyboard_desktop);
-    let sys = if req.no_sizes { sys.without_sizes() } else { sys };
-    if !req.disks.is_empty() {
-        for (flag, l) in [("--only-disk", &req.only), ("--exclude-disk", &req.exclude)] {
-            if !l.is_empty() {
-                return Err(DumpError::new(
-                    2,
-                    format!("{flag} and --disk don't go together"),
-                    true,
-                    false,
-                ));
-            }
-        }
-    }
-    // Every form of a disk's name as its kernel name, the exclusions as
-    // what's kept, and a disk the system needs refused (choose_disks).
-    let chosen = choose_disks(&sys, &req.only, &req.exclude)
-        .map_err(|(code, e)| DumpError::new(code, e, false, code == 3))?;
-    if !req.disks.is_empty() && (!req.luks.keep.is_empty() || req.luks.dir.is_some()) {
-        return Err(DumpError::new(
-            2,
-            "--keep-luks-header and --luks-header-dir don't go with --disk",
-            true,
-            false,
-        ));
-    }
+    let sys = if req.no_sizes {
+        sys.without_sizes()
+    } else {
+        sys
+    };
     let report = if req.disks.is_empty() {
+        // Every form of a disk's name as its kernel name, the exclusions as
+        // what's kept, and a disk the system needs refused (choose_disks).
+        let chosen = choose_disks(&sys, &req.only, &req.exclude)
+            .map_err(|(code, e)| DumpError::new(code, e, false, code == 3))?;
         dump_with(&sys, &chosen, &req.luks)
     } else {
+        let refuse = |flags: &str| Err(DumpError::new(2, flags, true, false));
+        if !req.only.is_empty() {
+            return refuse("--only-disk and --disk don't go together");
+        }
+        if !req.exclude.is_empty() {
+            return refuse("--exclude-disk and --disk don't go together");
+        }
+        if !req.luks.keep.is_empty() || req.luks.dir.is_some() {
+            return refuse("--keep-luks-header and --luks-header-dir don't go with --disk");
+        }
         other::offline::report(&sys, &req.disks, &timestamp())
     };
     *warned = sys.warnings();
     let report = report.map_err(|e| DumpError::new(3, e, false, true))?;
-    let text = if req.compact {
+    layout_text(&report, req.compact)
+}
+
+/// REPORT as `bko-holt dump` writes it, unless that is more than load reads.
+fn layout_text(report: &json::Value, compact: bool) -> Result<String, DumpError> {
+    // autorewritten
+    let mut text = if compact {
         report.compact() + "\n"
     } else {
         report.pretty()
     };
-    // Never a recovery key, whatever a file the dump read held.  (Unchanged
-    // text comes back borrowed: keep it rather than copy it.)
-    let text = if let std::borrow::Cow::Owned(s) = redact::scrub_recovery_keys(&text) {
-        s
-    } else {
-        text
-    };
-    if text.len() as u64 > LAYOUT_MAX {
-        return Err(DumpError::new(
-            3,
-            format!(
-                "the layout is {} bytes, more than load reads ({}): not written",
-                text.len(),
-                LAYOUT_MAX
-            ),
-            false,
-            true,
-        ));
+    // Never a recovery key, whatever a file the dump read held.  (Text without
+    // one comes back borrowed: it stays, rather than being copied.)
+    if let std::borrow::Cow::Owned(scrubbed) = redact::scrub_recovery_keys(&text) {
+        text = scrubbed;
+    }
+    let size = text.len();
+    if size as u64 > LAYOUT_MAX {
+        let why =
+            format!("the layout is {size} bytes, more than load reads ({LAYOUT_MAX}): not written");
+        return Err(DumpError::new(3, why, false, true));
     }
     Ok(text)
 }
 
 #[cfg(test)]
 mod dump_layout_tests {
-    use super::{DumpError, DumpRequest, dump_layout};
+    use super::*;
+    use crate::json::Value;
+    use crate::sys::{FakeRunner, SourceChroot, Sys, TreeBe};
     use crate::testutil::Tree;
 
     fn err(req: &DumpRequest) -> DumpError {
@@ -473,110 +472,191 @@ mod dump_layout_tests {
         );
     }
 
-    #[test]
-    fn disk_flags_that_dont_go_together() {
-        let t = Tree::new("dl-flags");
-        t.debian13();
-        let root = t.root().to_str().unwrap().to_string();
-        let base = DumpRequest {
-            sysroot: Some(root),
-            disks: vec!["vdb".into()],
-            ..DumpRequest::default()
-        };
-        // --only-disk is named first when both are given, as the CLI did.
-        let e = err(&DumpRequest {
-            only: vec!["vda".into()],
-            exclude: vec!["vdc".into()],
-            ..base.clone()
-        });
-        assert_eq!(
-            e,
-            DumpError::new(2, "--only-disk and --disk don't go together", true, false)
-        );
-        let e = err(&DumpRequest {
-            exclude: vec!["vdc".into()],
-            ..base.clone()
-        });
-        assert_eq!(e.message, "--exclude-disk and --disk don't go together");
-        let mut luks = base.clone();
-        luks.luks.dir = Some("/run/x".into());
-        assert_eq!(
-            err(&luks),
-            DumpError::new(
-                2,
-                "--keep-luks-header and --luks-header-dir don't go with --disk",
-                true,
-                false
-            )
-        );
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
     }
 
-    #[test]
-    fn unsupported_system_is_3_with_the_hint() {
-        let t = Tree::new("dl-buster");
-        t.file(
-            "/etc/os-release",
-            "PRETTY_NAME=\"Debian GNU/Linux 10 (buster)\"\nID=debian\nVERSION_ID=\"10\"\n",
-        );
-        let e = err(&DumpRequest {
+    /// The request for T, by --sysroot.
+    fn of(t: &Tree) -> DumpRequest {
+        DumpRequest {
             sysroot: Some(t.root().to_str().unwrap().to_string()),
             ..DumpRequest::default()
+        }
+    }
+
+    /// Debian 13 on one empty disk, vda.
+    fn debian(tag: &str) -> Tree {
+        let t = Tree::new(tag);
+        t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
+        t
+    }
+
+    /// The last of these is told first, where several are given.
+    #[test]
+    fn flags_that_dont_go_with_disk() {
+        // autorewritten
+        let t = Tree::new("dl-flags");
+        let mut req = of(&t);
+        req.disks = names(&["vdb"]);
+        let told = |req: &DumpRequest, why: &str| {
+            assert_eq!(err(req), DumpError::new(2, why, true, false), "{req:?}");
+        };
+        let luks = "--keep-luks-header and --luks-header-dir don't go with --disk";
+        req.luks.keep = names(&["vda5"]);
+        told(&req, luks);
+        req.luks.keep.clear();
+        req.luks.dir = Some("/run/x".into());
+        told(&req, luks);
+        req.exclude = names(&["vdc"]);
+        told(&req, "--exclude-disk and --disk don't go together");
+        req.only = names(&["vda"]);
+        told(&req, "--only-disk and --disk don't go together");
+        // Alone, --disk is read, from the tree.
+        let e = err(&DumpRequest {
+            disks: names(&["/dev/none"]),
+            ..of(&t)
         });
+        assert_eq!((e.code, e.usage, e.report_hint), (3, false, true));
+        assert!(e.message.starts_with("/dev/none: "), "{e:?}");
+    }
+
+    /// What the dump itself refuses is 3, with how to report it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refused_systems_and_disks() {
+        // autorewritten
+        let t = debian("dl-buster");
+        let mut req = of(&t);
+        req.only = names(&["nosuch"]);
+        let mut warned = names(&["as it was"]);
+        let e = dump_layout_warned(&req, &mut warned).unwrap_err();
+        assert_eq!(warned, ["as it was"]);
+        assert_eq!((e.code, e.usage, e.report_hint), (2, false, false), "{e:?}");
+        assert!(e.message.contains("nosuch"), "{e:?}");
+        // Another system is refused only once the disks are chosen.
+        let buster = "PRETTY_NAME=\"Debian GNU/Linux 10 (buster)\"\nID=debian\nVERSION_ID=\"10\"\n";
+        t.file("/etc/os-release", buster);
+        assert_eq!(err(&req).code, 2);
+        let e = err(&of(&t));
         assert_eq!((e.code, e.usage, e.report_hint), (3, false, true));
         assert!(e.message.contains("Debian GNU/Linux 10 (buster)"), "{e:?}");
     }
 
+    /// The disks left out are out of the report, by either flag.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chosen_disks() {
+        // autorewritten
+        let t = debian("dl-choose");
+        t.disk("vdb", "254:16", &vec![0u8; 1 << 20], 512);
+        for (only, exclude, left) in [
+            (&[][..], &[][..], &["vda", "vdb"][..]),
+            (&["vdb"], &[], &["vdb"]),
+            (&[], &["vdb"], &["vda"]),
+        ] {
+            let mut req = of(&t);
+            (req.only, req.exclude) = (names(only), names(exclude));
+            let v = json::parse(&dump_layout(&req).unwrap()).unwrap();
+            let disks = v.arr_at(&["storage", "disks"]).iter();
+            let got: Vec<_> = disks.filter_map(|d| d.get_str("name")).collect();
+            assert_eq!(got, left, "{only:?} {exclude:?}");
+        }
+    }
+
+    /// The refusals of `dump_with`, on trees with little more than what tells
+    /// their systems; all but `SteamOS`'s, which needs its two slots' disk, and
+    /// `check_supported`'s, which is in `refused_systems_and_disks`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_refusals_stop_the_dump() {
+        // autorewritten
+        use crate::osrel::tests::{DEEPIN, TINYHAT, UBUNTU_CORE};
+        use crate::puppy::tests::SPECS;
+        const NUTS: &str = "/usr/libexec/nuts-helper\0";
+        const SOLUS: &str = "/var/lib/eopkg/package/clr-boot-manager-3.6.0-39/metadata.xml";
+        const COMPOSEFS: &str = "22 1 0:27 / / ro,relatime - overlay composefs:ab ro\n";
+        const RELEASE: &str = "/etc/os-release";
+        const EASY: &str = "DISTRO_NAME_NORMAL='EasyOS'\nDISTRO_VERSION='7.5.3'\n";
+        const SLACKWARE: &str = "ID=slackware\nVERSION_ID=15.0\nVERSION_CODENAME=current\n";
+        const KDE: &str = "ID=kde-linux\nVERSION_ID=202611270255\n";
+        const UKI: &str = "[Target]\nType=regular-file\nPath=/EFI/Linux\nPathRelativeTo=boot\nMatchPattern=kde-linux_@v.efi\n";
+        let refusal = |files: &[(&str, &str)], source: Option<SourceChroot>| {
+            let t = Tree::new("dl-chain");
+            for (path, text) in files {
+                t.file(path, text);
+            }
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            dump(&sys.with_source(source)).map(|v| v.compact())
+        };
+        #[rustfmt::skip]
+        let cases = [
+            (RELEASE, UBUNTU_CORE, "/x", "", "Ubuntu Core: no partition is named ubuntu-seed"),
+            (RELEASE, TINYHAT, "/x", "", "Tiny Hat: no XFS file system labelled TINYHAT"),
+            (RELEASE, "ID=arch\n", "/usr/lib/tinyhat/persist", "", "of its own (ID=arch): Tiny Hat 1.0.6"),
+            (RELEASE, "", "/usr/lib/tinyhat/persist", "", "of its own (ID=): Tiny Hat 1.0.6"),
+            ("/etc/DISTRO_SPECS", SPECS, "/etc/rc.d/PUPSTATE", "PUPMODE=13\n", "Puppy: PUPMODE 13"),
+            (RELEASE, "ID=zimaos\nVERSION_ID=1.8.1\n", "/x", "", "ZimaOS: no disk here carries"),
+            ("/etc/DISTRO_SPECS", EASY, "/etc/rc.d/PUPSTATE", "PUPMODE=2\n", "EasyOS: the kernel's command line has no wkg_uuid="),
+            (RELEASE, KDE, "/usr/lib/sysupdate.d/50-uki.transfer", UKI, "this is KDE Linux, but no sysupdate transfer has MatchPattern="),
+            (RELEASE, DEEPIN, "/x", "", "this deepin isn't the immutable one"),
+            (RELEASE, "ID=nitrux\nVERSION_ID=\"7.0.0\"\n", "/proc/900/cmdline", NUTS, "Nitrux: nothing is mounted at /"),
+            (RELEASE, "ID=solus\nVERSION_ID=\"4.9\"\n", SOLUS, "<PISI/>", "Solus keeps its ESP out of fstab"),
+            (RELEASE, SLACKWARE, "/proc/sys/kernel/arch", "aarch64\n", "this is Slackware -current on aarch64"),
+            (RELEASE, "ID=debian\nVERSION_ID=\"13\"\n", "/proc/self/mountinfo", COMPOSEFS, "bootc's own composefs backend"),
+        ];
+        for (at, os, path, text, why) in cases {
+            let e = refusal(&[(at, os), (path, text)], None).expect_err(why);
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        // A boot environment that source open mounted and the dump doesn't list.
+        let debian = [("/etc/os-release", "ID=debian\nVERSION_ID=\"13\"\n")];
+        let mut source = SourceChroot::default();
+        refusal(&debian, Some(source.clone())).unwrap();
+        let mut old = TreeBe::default();
+        (old.dataset, old.path) = ("rpool/ROOT/old".into(), "/run/bko-be/old".into());
+        source.tree_bes.push(old);
+        let e = refusal(&debian, Some(source)).unwrap_err();
+        assert!(e.contains("rpool/ROOT/old at /run/bko-be/old"), "{e}");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn sysroot_dump_is_the_report_text() {
-        let t = Tree::new("dl-sysroot");
-        t.debian13().disk("vda", "254:0", &vec![0u8; 1 << 20], 512);
-        let req = DumpRequest {
-            sysroot: Some(t.root().to_str().unwrap().to_string()),
-            ..DumpRequest::default()
-        };
-        let pretty = dump_layout(&req).unwrap();
+        // autorewritten
+        let t = debian("dl-sysroot");
+        // An ESP that isn't mounted: a warning.
+        t.file("/etc/fstab", "LABEL=ESP /boot/efi vfat defaults 0 1\n");
+        let mut warned = names(&["old"]);
+        let pretty = dump_layout_warned(&of(&t), &mut warned).unwrap();
+        assert!(!warned.is_empty());
         assert!(pretty.starts_with("{\n  \"format\": \"bko-holt\",\n  \"schema\": 1,\n"));
-        let compact = dump_layout(&DumpRequest {
-            compact: true,
-            ..req.clone()
-        })
-        .unwrap();
-        assert!(compact.ends_with('\n'));
-        assert_eq!(compact.lines().count(), 1);
-        // The same report either way (the timestamp may move between them).
-        let drop_ts = |s: &str| {
-            let mut v = crate::json::parse(s).unwrap();
-            if let crate::json::Value::Obj(m) = &mut v {
-                m.retain(|(k, _)| k != "generated");
-            }
-            v.compact()
+        let mut req = of(&t);
+        req.compact = true;
+        let compact = dump_layout(&req).unwrap();
+        assert!(compact.ends_with("}\n") && compact.lines().count() == 1);
+        // The same report but for its time.
+        let report = |text: &str| {
+            let mut v = json::parse(text).unwrap();
+            v.put("generated", Value::Null);
+            v
         };
-        assert_eq!(drop_ts(&pretty), drop_ts(&compact));
+        assert_eq!(report(&pretty), report(&compact));
+        assert_eq!(report(&pretty).get("warnings"), Some(&Value::from(warned)));
     }
 
     /// A recovery key in a file whose text the dump copies (the kernel
     /// version string) never reaches the layout, indented or compact.
+    #[cfg(target_os = "linux")]
     #[test]
     fn recovery_keys_are_scrubbed() {
+        // autorewritten
         let key = "12345-00001-65535-00256-54321-00000-11111-22222";
-        let t = Tree::new("dl-scrub");
-        t.debian13()
-            .disk("vda", "254:0", &vec![0u8; 1 << 20], 512)
-            .file("/proc/sys/kernel/version", format!("#1 SMP {key}\n"));
-        let req = DumpRequest {
-            sysroot: Some(t.root().to_str().unwrap().to_string()),
-            ..DumpRequest::default()
-        };
+        let t = debian("dl-scrub");
+        t.file("/proc/sys/kernel/version", format!("#1 SMP {key}\n"));
         for compact in [false, true] {
-            let text = dump_layout(&DumpRequest {
-                compact,
-                ..req.clone()
-            })
-            .unwrap();
-            assert!(
-                text.contains("#1 SMP <recovery-key>") && !text.contains(key),
-                "{text}"
-            );
+            let text = dump_layout(&DumpRequest { compact, ..of(&t) }).unwrap();
+            assert!(text.contains("#1 SMP <recovery-key>"), "{text}");
+            assert!(!text.contains(key), "{text}");
         }
     }
 }

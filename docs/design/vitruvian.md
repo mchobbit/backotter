@@ -515,8 +515,8 @@ are kept, not that a whole Debian starts afterwards. Making a new entry for V\OS
   one at `/boot/efi`. The old one is left as restored. If the source has an entry for
   the old one, and Debian's menu is known to be gone, load makes that entry first, not
   a new one. With `--reformat` the plan then has a WARNING.
-- MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
-  no boot entry of their own comes first. That isn't fixed.
+- MX and antiX have `ID=debian` too, and had the same fault. Their fix is of
+  2026-12-28 (docs/design/mx.md, "An ESP shared with a real Debian").
 - Some notes and WARNINGs can be missing or wrong; the commands aren't affected. There
   is no WARNING if the first entry starts a loader on another disk's ESP that wasn't
   mounted at the dump. Under `--reformat` the WARNING can give V\OS's old GRUB as the
@@ -537,7 +537,9 @@ disk with `bko-holt` `bc8fae459` (run debian-13-20261227-171420, one round, I an
   80,614 files were compared, with nothing unexpected.
 - The layout dump differs in 32 of 491 fields, all of the kinds approved for vos1:
   GRUB's menu and the kernel's words. `resume=` is no longer among those words; the
-  initramfs has `RESUME=`. Hibernation wasn't tried.
+  initramfs has `RESUME=`. Hibernation wasn't tried. Since 2026-12-28, when a layout
+  difference became a failed check, `bs1-layout` allows these by a rule of their own
+  (`vitruvian_menu`): with it both this run and vos1 have no differences.
 - **Not tested:** the desktop, since g3 shows no monitor on either HDMI port. The
   restored desktop did work in QEMU (vos1).
 - The first try stopped before it erased anything: the stick's sshd shut the

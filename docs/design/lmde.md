@@ -274,7 +274,7 @@ The installer always sets hibernation up: a swap volume as big as the RAM and
   bs1-adopt stops the testbed from sleeping, as on every system. The swap
   volume takes the RAM's size from the disk, so the bootstrap refuses a disk
   that would leave `/` under 12000 MB.
-- **R3 (`--reformat /=btrfs`):** bko-holt's `swap_refused`
+- **R3 (`--reformat /=btrfs`):** bko-holt's `check_swap_files`
   (`holt/src/load/reformat.rs`) refuses a swap *file* on the file system
   being reformatted, because `resume_offset=` would no longer match. Here the
   swap is a volume with no offset, so there should be nothing to refuse, and

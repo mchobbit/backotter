@@ -17,7 +17,7 @@
 # (chopin), NAME.local or USER@HOST.  Without them (F10 of
 # docs/design/img-speed.md: Chopin and Cinqcent were the defaults by name),
 # the build-role hosts are probed (audit-hosts.py probe: a Go, rustup's
-# BKO_AUDIT_RUST toolchain, default 1.94.1) and ranked by pick-host for
+# BKO_AUDIT_RUST toolchain, default 1.95.0) and ranked by pick-host for
 # RESERVE (6 12 leaves the small hosts out: their ceiling is under 12); restic
 # goes to the best host with a Go, the Rust pair to the best other host with
 # the toolchain (the same host when no other has it).
@@ -76,7 +76,7 @@ pick() {
     for c in $picked; do
         [[ $want == rust && $c == "$rpick" && -n $(pick_other) ]] && continue
         python3 -I -B "$here/audit-hosts.py" stock-need --probe "$LOCAL/stock-probe/$c.txt" \
-            --toolchain "${BKO_AUDIT_RUST:-1.94.1}" "$([[ $want == restic ]] && echo restic || echo rustic_core)" && { echo "$c"; return 0; }
+            --toolchain "${BKO_AUDIT_RUST:-1.95.0}" "$([[ $want == restic ]] && echo restic || echo rustic_core)" && { echo "$c"; return 0; }
     done
     die "no host among $picked can run $want's stock baseline (the reasons above)"
 }
@@ -86,7 +86,7 @@ pick_other() {
     for c in $picked; do
         [[ $c != "$rpick" ]] || continue
         python3 -I -B "$here/audit-hosts.py" stock-need --probe "$LOCAL/stock-probe/$c.txt" \
-            --toolchain "${BKO_AUDIT_RUST:-1.94.1}" rustic_core 2>/dev/null && { echo "$c"; return 0; }
+            --toolchain "${BKO_AUDIT_RUST:-1.95.0}" rustic_core 2>/dev/null && { echo "$c"; return 0; }
     done
 }
 rpick=
@@ -122,7 +122,7 @@ for n in "${names[@]}"; do
         [[ -n $rhost ]] || { rank; rhost=$(pick restic) || exit 1; log "restic: on $rhost (best of $picked with a Go)"; }
         rpick=$rhost h=$(dest_of "$rhost")
     else
-        [[ -n $chost ]] || { rank; chost=$(pick rust) || exit 1; log "$n: on $chost (best of $picked with Rust ${BKO_AUDIT_RUST:-1.94.1})"; }
+        [[ -n $chost ]] || { rank; chost=$(pick rust) || exit 1; log "$n: on $chost (best of $picked with Rust ${BKO_AUDIT_RUST:-1.95.0})"; }
         h=$(dest_of "$chost")
     fi
     ship_tools "$h"

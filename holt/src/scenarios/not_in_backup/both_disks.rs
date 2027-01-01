@@ -330,8 +330,8 @@ fn parts_on_both(t: &Tree, up: bool, idle: bool, other: bool) {
 }
 
 /// `--accept-empty md0` gives up every partition of it, so the refusal names them
-/// all: those that were mounted, and those of a type that isn't known, too.  They
-/// alone refuse nothing.
+/// all: those that were mounted, and those of a type that isn't known, too.  One that
+/// was mounted is refused alone too.
 #[test]
 fn an_md_arrays_refusal_names_every_partition_that_goes() {
     let here = |up, idle, other| {
@@ -345,11 +345,13 @@ fn an_md_arrays_refusal_names_every_partition_that_goes() {
     let idle = r#"["md0p1 (ext4)","md0p2 (ext4)"]"#;
     let two = r#"["md0p2 (ext4)","md0p1 (ext4, mounted at /media/mine)"]"#;
     let all = r#"["md0p2 (ext4)","md0p1 (ext4, mounted at /media/mine)","md0p3 (unknown type)","md0p4 (reiserfs, mounted at /media/old)"]"#;
+    let up = r#"["md0p1 (ext4, mounted at /media/mine)"]"#;
+    let known = r#"["md0p1 (ext4, mounted at /media/mine)","md0p4 (reiserfs, mounted at /media/old)","md0p3 (unknown type)"]"#;
     for (idle, other, names) in [
-        (true, false, Some(two)),
-        (true, true, Some(all)),
-        (false, false, None),
-        (false, true, None),
+        (true, false, two),
+        (true, true, all),
+        (false, false, up),
+        (false, true, known),
     ] {
         let on = here(true, idle, other);
         for (os, disk, v) in own_trees(&|t| parts_on_both(t, true, idle, other)) {
@@ -359,18 +361,28 @@ fn an_md_arrays_refusal_names_every_partition_that_goes() {
             let what = format!("{os}, {idle}, {other}");
             let args = in_place(&[(disk, "vdc"), ("sdk", "vdd")]);
             let p = only_copies(&v, &on, &args, &[]);
-            assert_eq!(p.len(), usize::from(idle), "{what}: {p:?}");
-            let Some(names) = names else { continue };
+            assert_eq!(p.len(), 1, "{what}: {p:?}");
             let parts = p[0].field("partitions").map(Value::compact);
             assert_eq!(parts.as_deref(), Some(names), "{what}");
             let list = names.trim_matches(['[', ']', '"']).replace(r#"",""#, ", ");
+            let (s, was) = match (idle, other) {
+                (false, false) => ("", was.replacen("were", "was", 1)),
+                _ => ("s", was.to_string()),
+            };
             let starts = format!(
-                "md0: its partitions {list} {was}, and the backup of {os} is its own tree, "
+                "md0: its partition{s} {list} {was}, and the backup of {os} is its own tree, "
             );
             assert!(p[0].text.starts_with(&starts), "{what}: {}", p[0].text);
-            assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{what}");
-            let accept = ["--accept-empty", "md0"];
-            assert!(only_copies(&v, &on, &args, &accept).is_empty(), "{what}");
+            let why = if idle { "unmounted" } else { "own_tree" };
+            assert_eq!(why_and_way(&p[0]), (why, None), "{what}");
+            let blank = rescue(&["vdc", "vdd"]);
+            let was = texts(&problems(&v, &blank, &args, &[]));
+            assert!(
+                !was.iter().any(|p| p.starts_with("md0:")),
+                "{what}: {was:?}"
+            );
+            let accept = problems(&v, &on, &args, &["--accept-empty", "md0"]);
+            assert_eq!(texts(&accept), was, "{what}");
         }
     }
     // None mounted: as before.
@@ -389,7 +401,7 @@ fn an_md_arrays_refusal_names_every_partition_that_goes() {
 }
 
 /// Three layers up from the LV: a LUKS container on an md array on it.  Mounted, it
-/// is refused as one straight on the LV is; one that nothing had mounted has a note.
+/// is refused as one straight on the LV is, and so is one that nothing had mounted.
 #[test]
 fn a_mounted_volume_in_luks_on_md_on_a_tied_lv_is_refused() {
     let add = |t: &Tree, up: bool| {
@@ -418,19 +430,24 @@ fn a_mounted_volume_in_luks_on_md_on_a_tied_lv_is_refused() {
             }
             let args = in_place(&[(disk, "vdc"), ("sdk", "vdd")]);
             let p = only_copies(&v, &on, &args, &[]);
-            assert_eq!(p.len(), usize::from(up), "{os}: {p:?}");
-            if !up {
-                continue;
-            }
+            assert_eq!(p.len(), 1, "{os}: {p:?}");
+            let (why, was) = if up {
+                (
+                    "own_tree",
+                    "though it was mounted at /media/vault when the dump was made",
+                )
+            } else {
+                ("unmounted", "it was mounted nowhere when the dump was made")
+            };
             let text = &p[0].text;
             for says in [
                 "dm-42: its ext4 \"mine\" is on /dev/vdd1 right now",
-                "though it was mounted at /media/vault when the dump was made",
+                was,
                 "then give --accept-empty dm-42 to restore onto /dev/vdd ",
             ] {
                 assert!(text.contains(says), "{os}: {says}: {text}");
             }
-            assert_eq!(why_and_way(&p[0]), ("own_tree", None), "{os}");
+            assert_eq!(why_and_way(&p[0]), (why, None), "{os}");
             assert!(p[0].field("disks").is_none(), "{os}");
             for name in ["dm-42", "mine"] {
                 let accept = ["--accept-empty", name];
@@ -438,6 +455,118 @@ fn a_mounted_volume_in_luks_on_md_on_a_tied_lv_is_refused() {
                     only_copies(&v, &on, &args, &accept).is_empty(),
                     "{os}: {name}"
                 );
+            }
+        }
+    }
+}
+
+/// Disk sdk with nas/blob, of the group on both disks, and beside it in sdk2, KIND:
+/// an ext4 or an NTFS, one in LUKS, one on an array, or a `ReiserFS`; mounted if UP.
+fn beside_group(t: &Tree, kind: &str, up: bool) {
+    on_both(t, system_disk(t), &[]);
+    let mut reiser = vec![0u8; 0x1003d];
+    reiser[0x10034..].copy_from_slice(b"ReIsEr2Fs");
+    let fs = match kind {
+        "ntfs" => ntfs(),
+        "reiserfs" => reiser,
+        "luks" => {
+            // (Its salt, by which it is known.)
+            let mut b = luks::sample::luks2(ID, "");
+            b[104..168].fill(0x5c);
+            b
+        }
+        "md" => member(),
+        _ => small(),
+    };
+    let part = extra_of(t, "sdk", None, [LINUX, ""], &fs);
+    let mut on = vec![0u8; 48 * MIB];
+    put(&mut on, 0, &small());
+    let (nr, dev) = match kind {
+        "luks" => {
+            let uuid = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+            mapped(t, 42, ["mine", &uuid, &part], &on);
+            ("251:42", "mapper/mine")
+        }
+        "md" => {
+            array(t, "1.2", &[&part], &on);
+            ("9:0", "md0")
+        }
+        _ => ("8:162", "sdk2"),
+    };
+    if up {
+        let ty = if ["ntfs", "reiserfs"].contains(&kind) {
+            kind
+        } else {
+            "ext4"
+        };
+        mounted(
+            t,
+            &format!("91 1 {nr} / /media/mine rw - {ty} /dev/{dev} rw"),
+        );
+    }
+}
+
+/// What was mounted beside a volume group on both disks, on no LV: refused too, as
+/// that disk can't be left out.  Before, a note alone.
+#[test]
+fn in_place_a_mounted_partition_beside_a_group_on_both_disks_is_refused() {
+    let blank = rescue(&["vdc", "vdd"]);
+    let kinds = [
+        (
+            "ext4",
+            "sdk2: its ext4 \"mine\" is on /dev/vdd2 right now",
+            vec!["sdk2"],
+        ),
+        ("ntfs", "sdk2: its ntfs", vec!["sdk2"]),
+        (
+            "reiserfs",
+            "sdk2: something that bko-holt doesn't recognise (reiserfs, by the dump) is on /dev/vdd2 right now",
+            vec!["sdk2"],
+        ),
+        (
+            "luks",
+            "dm-42: its ext4 \"mine\" is on dm-42, over the LUKS container sdk2 (UUID",
+            vec!["dm-42", "mine"],
+        ),
+        (
+            "md",
+            "md0: its ext4 \"mine\" is on md0, over the md array member sdk2 (UUID",
+            vec!["md0"],
+        ),
+    ];
+    for (kind, starts, names) in kinds {
+        let on = in_place_of(&|t| {
+            t.file("/proc/self/mountinfo", "");
+            data_disk(t, "sdz", (8, 240), &mbr_disk(&[0u8; 512]));
+            beside_group(t, kind, false);
+        });
+        for (os, disk, v) in own_trees(&|t| beside_group(t, kind, true)) {
+            if ["ZimaOS", "Puppy", "EasyOS"].contains(&os) {
+                continue;
+            }
+            let what = format!("{os}, {kind}");
+            let args = in_place(&[(disk, "vdc"), ("sdk", "vdd")]);
+            let was = texts(&problems(&v, &blank, &args, &[]));
+            assert!(!was.iter().any(|p| p.contains("mine")), "{what}: {was:?}");
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), 1, "{what}: {p:?}");
+            let text = &p[0].text;
+            assert!(text.starts_with(starts), "{what}: {text}");
+            for says in [
+                "though it was mounted at /media/mine when the dump was made",
+                &format!(
+                    "then give --accept-empty {} to restore onto /dev/vdd ",
+                    names[0]
+                ),
+            ] {
+                assert!(text.contains(says), "{what}: {says}: {text}");
+            }
+            assert_eq!(why_and_way(&p[0]), ("own_tree", None), "{what}");
+            assert!(p[0].field("undated").is_none(), "{what}: {p:?}");
+            assert!(p[0].field("disks").is_none(), "{what}");
+            for name in names.iter() {
+                let p = problems(&v, &on, &args, &["--accept-empty", name]);
+                assert_eq!(texts(&p), was, "{what}: {name}");
             }
         }
     }

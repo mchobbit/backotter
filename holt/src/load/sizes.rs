@@ -1,23 +1,28 @@
-//! A dump whose filesystem is bigger than the device it's on: its
-//! superblock says more blocks than the partition, LV, md array or LUKS
-//! mapping under it has.  No source system made that; the dump is
-//! inconsistent (a device truncated since, a superblock misread, or a
-//! filesystem grown past its partition), and load would run a mkfs that
-//! can't fit (mke2fs ... 65536k on 28 MiB) or make something else than the
-//! source had.  The kernel refuses such a filesystem too: ext4's "block
-//! count exceeds size of device", XFS's "filesystem size mismatch", btrfs's
-//! device `total_bytes` check, swapon's "swap area shorter than signature
-//! indicates", md's "device too small".
+//! What a dump says that can't fit: a filesystem bigger than the device it's
+//! on (`problems`), an XFS mkfs.xfs won't make (`xfs_counts`), a volume group
+//! whose sizes can't be counted (`vg_impossible`), a partition past its
+//! target's table (`past_target`).
+//!
+//! A filesystem is bigger than its device when its superblock says more
+//! blocks than the partition, LV, md array or LUKS mapping under it has.  No
+//! source system made that; the dump is inconsistent (a device truncated
+//! since, a superblock misread, or a filesystem grown past its partition),
+//! and load would run a mkfs that can't fit (mke2fs ... 65536k on 28 MiB) or
+//! make something else than the source had.  The kernel refuses such a
+//! filesystem too: ext4's "block count exceeds size of device", XFS's
+//! "filesystem size mismatch", btrfs's device `total_bytes` check, swapon's
+//! "swap area shorter than signature indicates", md's "device too small".
 //!
 //! Each device's size is its own entry's (bytes; a partition's sectors are
 //! the disk's logical sectors), and a filesystem is held to the device whose
 //! entry holds it: inside LUKS, LVM or md that's the mapping's dm or md
 //! device, smaller than the partition under it, and a zvol's its volsize.
-//! Smaller than its device is normal and never said.  What the dump gives
-//! no size for (UFS, ZFS, bcachefs, an LVM PV) isn't checked.  What load
-//! doesn't make (`unmade`: a guest's filesystem in a raw volume, say) is held
-//! to its device too, but not to what a mkfs makes.  What a thin pool's own
-//! devices show isn't theirs (`on_pools`), and is held to neither.
+//! Smaller than its device is normal and never said.  What has no size of its
+//! own in the dump (UFS, ZFS, bcachefs) isn't checked, nor is an LVM PV.
+//!
+//! What load doesn't make (`unmade`: a guest's filesystem in a raw volume,
+//! say) is held to its device too, but not to what a mkfs makes.  What a thin
+//! pool's own devices show isn't theirs (`on_pools`), and is held to neither.
 
 use super::codes::{Problem, ProblemCode};
 use crate::json::Value;
@@ -29,156 +34,80 @@ fn u(v: &Value, k: &str) -> Option<u64> {
     v.get_u64_lenient(k)
 }
 
-/// What CONTENT needs of the device it's on, in bytes, and what that is:
-/// None where the dump doesn't say.
+/// What the content C needs of the device it's on, in bytes, and what that
+/// is, as said to the user.  None where the dump doesn't say, or it isn't
+/// checked.  A sum or product past 2^64 is the largest size there is, never
+/// wrapped round to a small one.
 fn needs(c: &Value) -> Option<(u64, String)> {
-    let kind = c.get("type").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        // A btrfs's own total_bytes is every device's: the device's
-        // (dev_item's) is this one's.
-        "btrfs" => {
-            let one = u(c, "num_devices").is_none_or(|n| n <= 1);
-            let b = c
-                .at(&["device"])
-                .and_then(|d| u(d, "total_bytes"))
-                .or_else(|| u(c, "total_bytes").filter(|_| one))?;
-            Some((b, "btrfs (its device item's total_bytes)".into()))
-        }
-        // The payload's offset, and its end where its size is fixed; a
-        // dynamic one needs at least a sector past the offset.
-        "crypto_LUKS" => {
-            let seg = c.at(&["segments", "0"]);
-            let off = seg
-                .and_then(|s| u(s, "offset"))
-                .or_else(|| u(c, "data_offset_bytes"))?;
-            match seg.and_then(|s| u(s, "size")) {
-                Some(n) => Some((
-                    off.saturating_add(n),
-                    format!("LUKS container (payload {} at {})", human(n), human(off)),
-                )),
-                None => Some((
-                    off.saturating_add(512),
-                    format!("LUKS container (payload at {})", human(off)),
-                )),
-            }
-        }
-        // md's v1 superblock: the data area (kernel super_1_load refuses a
-        // device smaller); 0.90's: the size each member gives the array.
-        "linux_raid_member" => match (u(c, "data_offset_bytes"), u(c, "data_size_bytes")) {
-            (Some(off), Some(n)) if n > 0 => Some((
-                off.saturating_add(n),
-                format!("md member (data {} at {})", human(n), human(off)),
-            )),
-            _ => u(c, "component_size_bytes")
-                .filter(|&n| n > 0)
-                .map(|n| (n, "md member (component size)".into())),
-        },
+    // autorewritten
+    match c.get_str("type").unwrap_or("") {
+        "btrfs" => btrfs_needs(c),
+        "crypto_LUKS" => luks_needs(c),
+        "linux_raid_member" => md_member_needs(c),
         // v0 swap has no last_page: its header is a bitmap.
-        "swap" if c.get("version").and_then(Value::as_str) == Some("0") => None,
+        "swap" if c.get_str("version") == Some("0") => None,
         // An ISO 9660 volume (a hybrid image) may start in one partition
         // and run past it; load doesn't make one.
-        "iso9660" => None,
-        "" => None,
-        k => {
-            let b = u(c, "size_bytes")
-                .or_else(|| Some(u(c, "blocks")?.saturating_mul(u(c, "block_size")?)))?;
-            Some((b, k.to_string()))
+        "" | "iso9660" => None,
+        kind => {
+            let blocks = || Some(u(c, "blocks")?.saturating_mul(u(c, "block_size")?));
+            Some((u(c, "size_bytes").or_else(blocks)?, kind.to_string()))
         }
     }
+}
+
+/// A btrfs's own `total_bytes` is all its devices' together; this device's
+/// is in its device item.  Without that, the total serves only where there is
+/// one device, or the dump gives no count of them.
+fn btrfs_needs(c: &Value) -> Option<(u64, String)> {
+    let one_device = u(c, "num_devices").is_none_or(|n| n <= 1);
+    let bytes = c
+        .get("device")
+        .and_then(|item| u(item, "total_bytes"))
+        .or_else(|| u(c, "total_bytes").filter(|_| one_device))?;
+    Some((bytes, "btrfs (its device item's total_bytes)".into()))
+}
+
+/// A LUKS container runs to its payload's end where the payload's size is
+/// fixed; a dynamic one needs at least a sector past the payload's start.
+fn luks_needs(c: &Value) -> Option<(u64, String)> {
+    let segment = c.at(&["segments", "0"]);
+    let in_segment = |k: &str| segment.and_then(|s| u(s, k));
+    let start = in_segment("offset").or_else(|| u(c, "data_offset_bytes"))?;
+    let (payload, what) = match in_segment("size") {
+        Some(size) => (size, format!("payload {} at {}", human(size), human(start))),
+        None => (512, format!("payload at {}", human(start))),
+    };
+    Some((start.saturating_add(payload), format!("LUKS container ({what})")))
+}
+
+/// An md member with a v1 superblock runs to its data area's end (the
+/// kernel's `super_1_load` refuses a smaller device); 0.90's superblock has
+/// only the size each member gives the array.
+fn md_member_needs(c: &Value) -> Option<(u64, String)> {
+    let size = |k: &str| u(c, k).filter(|&n| n > 0);
+    if let Some((start, data)) = u(c, "data_offset_bytes").zip(size("data_size_bytes")) {
+        let what = format!("md member (data {} at {})", human(data), human(start));
+        return Some((start.saturating_add(data), what));
+    }
+    Some((size("component_size_bytes")?, "md member (component size)".into()))
 }
 
 /// The device's name as the plan gives it: a dm device with its mapping's.
 pub(super) fn named(d: &Value) -> String {
-    let name = d.get("name").and_then(Value::as_str).unwrap_or("?");
-    match d.at(&["dm", "dm_name"]).and_then(Value::as_str) {
-        Some(m) if m != name => format!("{name} ({m})"),
+    let name = d.get_str("name").unwrap_or("?");
+    match d.str_at(&["dm", "dm_name"]) {
+        Some(mapping) if mapping != name => format!("{name} ({mapping})"),
         _ => name.to_string(),
     }
 }
 
-/// What mkfs.xfs isn't given for the XFS C on DEV, whatever the device's
-/// size, as said to the user: an allocation group bigger than the whole
-/// filesystem (mkfs.xfs: "agsize too big") where there is more than one,
-/// an internal log bigger than an allocation group (it lives in one), or a
-/// stripe width that isn't a whole number of stripe units (the kernel's "SB
-/// stripe unit/width mismatch").  One group bigger than its filesystem
-/// (commands.rs `xfs_group_past_fs`) is made the filesystem's size, so it
-/// is held to what mkfs.xfs makes of a group that size: its log in it, a
-/// whole number of stripe units (mkfs.xfs rounds the group up to one, past
-/// the filesystem: "agsize too big"), and no less than mkfs.xfs's least
-/// group, 16 MiB.  Each is a count of the XFS's blocks.  Sizes past 64 PiB,
-/// from_json refuses first (layout.rs `impossible_numbers`).
-///
-/// Then an internal log more than mkfs.xfs makes room for in the group it
-/// puts it in (commands.rs `xfs_log_room`): past that group's headers,
-/// reserves and, in group 0, the root directory's inode chunk, or past the
-/// end of a short last group of two.  mkfs.xfs refuses that log, or fails
-/// writing that group, only once the disk is wiped.
-pub(super) fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
-    if c.get("type").and_then(Value::as_str) != Some("xfs") {
-        return None;
-    }
-    let n = |k: &str| u(c, k).filter(|&n| n > 0);
-    let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
-    let more = |k: &str, a: Option<u64>, than: &str, b: Option<u64>| {
-        let (a, b) = a.zip(b).filter(|(a, b)| a > b)?;
-        Some(format!("{k} {a}, more than its {than} {b}"))
-    };
-    let stripes = || {
-        let (su, sw) = n("stripe_unit").zip(u(c, "stripe_width"))?;
-        (sw == 0 || sw % su != 0)
-            .then(|| format!("stripe_width {sw}, which isn't a multiple of its stripe_unit {su}"))
-    };
-    let what = match super::commands::xfs_group_past_fs(c) {
-        Some((ag, blocks, bs)) => {
-            let one = format!("one allocation group of ag_blocks {ag}, more than its blocks {blocks}, and those {blocks} blocks, the group load makes,");
-            more("log_blocks", n("log_blocks").filter(|_| internal), "blocks", Some(blocks))
-                .or_else(stripes)
-                .or_else(|| {
-                    let su = n("stripe_unit").filter(|su| blocks % su != 0)?;
-                    Some(format!("{one} aren't a multiple of its stripe_unit {su}"))
-                })
-                .or_else(|| {
-                    (blocks.saturating_mul(bs) < super::fit::XFS_AG_MIN_BYTES)
-                        .then(|| format!("{one} are under the 16 MiB mkfs.xfs makes a group of"))
-                })
-        }
-        None => more("ag_blocks", n("ag_blocks"), "blocks", n("blocks"))
-            .or_else(|| more("log_blocks", n("log_blocks").filter(|_| internal), "ag_blocks", n("ag_blocks")))
-            .or_else(stripes),
-    };
-    if let Some(what) = what {
-        return Some(format!(
-            "{dev}: the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
-        ));
-    }
-    let log = n("log_blocks").filter(|_| internal)?;
-    let r = super::commands::xfs_log_room(c)?;
-    let at = format!("group {} of {}", r.group, r.made.groups);
-    let what = if log > r.room {
-        let chunk = if r.group == 0 { ", reserves and the root directory's inode chunk" } else { " and reserves" };
-        format!(
-            "an internal log of log_blocks {log}, more than the {} blocks mkfs.xfs makes room for in {at}, the one it puts the log in: {} blocks less its headers{chunk}",
-            r.room, r.made.ag
-        )
-    } else if log > r.fits {
-        format!(
-            "an internal log of log_blocks {log}, more than the {} blocks past the headers of {at}, the one mkfs.xfs puts the log in: the short last group, of {} blocks",
-            r.fits, r.group_blocks
-        )
-    } else {
-        return None;
-    };
-    Some(format!(
-        "{dev}: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped; the dump is damaged, or an older mkfs.xfs or xfs_growfs left the XFS so; load can't make it again"
-    ))
-}
-
 /// That the content C of DEV, of SIZE bytes, is bigger than DEV, as said to
-/// the user.
+/// the user.  None where it fits, or what it needs isn't known.  A device of
+/// unknown size (or 0, an empty drive's) holds anything.
 fn past_device(dev: &str, size: Option<u64>, c: &Value) -> Option<String> {
     let size = size.filter(|&s| s > 0)?;
-    let (need, what) = needs(c).filter(|(need, _)| *need > size)?;
+    let (need, what) = needs(c).filter(|&(need, _)| need > size)?;
     Some(format!(
         "{dev}: the dump's {what} is {} ({need} bytes), bigger than {dev} itself, {} ({size} bytes): the dump is inconsistent (a device truncated since, a superblock misread, or a filesystem grown past its partition), and load won't make what can't fit; check the source and dump it again",
         human(need),
@@ -186,189 +115,362 @@ fn past_device(dev: &str, size: Option<u64>, c: &Value) -> Option<String> {
     ))
 }
 
-/// Volume group VG's sizes, which are counts of extents in the dump: why
-/// load can't work with them, as said to the user.  A thin pool or thin LV
-/// in a group whose extent size the dump doesn't give (probe/lvm.rs
-/// `vg_summary` leaves one out that is past 2^64 bytes) has no known size.
-/// And extents that together are past 2^64 bytes: from_json holds each
-/// number to 64 PiB (layout.rs `impossible_numbers`), not a group's sum of
-/// hundreds of them.  `thin_of`, fit.rs `resize_vg` and `fill_lv_at` ask it
-/// before they add any of them up.
-pub(crate) fn vg_impossible(vg: &Value) -> Option<String> {
-    let list = |v: &Value, k: &str| -> Vec<Value> {
-        v.get(k).and_then(Value::as_array).cloned().unwrap_or_default()
-    };
-    let named = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
-    let name = named(vg);
-    let ext = u(vg, "extent_size_bytes");
-    let past = |what: String| {
-        Some(format!(
-            "{what} past 2^64 bytes, which no disk has: the dump is damaged, or the group's metadata was"
-        ))
-    };
-    // A sum of extent counts, in bytes (of extents of a byte where the size
-    // isn't known: no sum is less than its count).
-    fn sum(counts: impl Iterator<Item = u64>, ext: Option<u64>) -> Option<u64> {
-        let mut n = 0u64;
-        for c in counts {
-            n = n.checked_add(c)?;
-        }
-        n.checked_mul(ext.unwrap_or(1).max(1))
+/// Why mkfs.xfs can't make the XFS C of DEV again, whatever the device's
+/// size, as said to the user; None for any other content.  Its counts don't
+/// fit each other (`xfs_misfit`), or its log doesn't fit its group
+/// (`xfs_log_misfit`), which mkfs.xfs finds only once the disk is wiped.
+/// Sizes past 64 PiB, `from_json` refuses first (layout.rs
+/// `impossible_numbers`).
+pub(super) fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
+    // autorewritten
+    if c.get_str("type") != Some("xfs") {
+        return None;
     }
-    let bytes = |counts: &mut dyn Iterator<Item = u64>| sum(counts, ext);
-    let lvs = list(vg, "logical_volumes");
-    for lv in &lvs {
-        let segs = list(lv, "segments");
-        let ln = named(lv);
-        let thin = segs
-            .iter()
-            .any(|g| matches!(g.get("type").and_then(Value::as_str), Some("thin-pool" | "thin")));
-        if ext.is_none() && thin {
+    if let Some(what) = xfs_misfit(c) {
+        return Some(format!(
+            "{dev}: the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
+        ));
+    }
+    let what = xfs_log_misfit(c)?;
+    Some(format!(
+        "{dev}: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped; the dump is damaged, or an older mkfs.xfs or xfs_growfs left the XFS so; load can't make it again"
+    ))
+}
+
+/// The XFS C's count K, in blocks; 0 is as good as none.
+fn xfs_blocks(c: &Value, k: &str) -> Option<u64> {
+    u(c, k).filter(|&n| n > 0)
+}
+
+/// The blocks of the XFS C's log where that is internal, as it is unless the
+/// dump says otherwise.  An external one is on a device of its own, and in no
+/// allocation group.
+fn xfs_internal_log(c: &Value) -> Option<u64> {
+    xfs_blocks(c, "log_blocks").filter(|_| c.get_bool("log_internal") != Some(false))
+}
+
+/// The first of the XFS C's counts that doesn't fit another:
+/// - an allocation group bigger than the whole filesystem (mkfs.xfs: "agsize
+///   too big");
+/// - an internal log bigger than an allocation group: it lives in one;
+/// - a stripe width that doesn't fit the stripe unit (`xfs_stripe_misfit`).
+///
+/// A single group bigger than its filesystem is no misfit: load makes it the
+/// filesystem's size (commands.rs `xfs_group_past_fs`).  The log is held to
+/// that size, and so is the group itself (`xfs_one_group_misfit`).
+fn xfs_misfit(c: &Value) -> Option<String> {
+    // autorewritten
+    let log = xfs_internal_log(c);
+    if let Some((ag, blocks, block_size)) = super::commands::xfs_group_past_fs(c) {
+        return xfs_more("log_blocks", log, "blocks", Some(blocks))
+            .or_else(|| xfs_stripe_misfit(c))
+            .or_else(|| xfs_one_group_misfit(c, ag, blocks, block_size));
+    }
+    let ag = xfs_blocks(c, "ag_blocks");
+    xfs_more("ag_blocks", ag, "blocks", xfs_blocks(c, "blocks"))
+        .or_else(|| xfs_more("log_blocks", log, "ag_blocks", ag))
+        .or_else(|| xfs_stripe_misfit(c))
+}
+
+/// That an XFS's COUNT, called NAME, is more than MOST, called BOUND.  None
+/// where the dump lacks either.
+fn xfs_more(name: &str, count: Option<u64>, bound: &str, most: Option<u64>) -> Option<String> {
+    let (count, most) = count.zip(most).filter(|(count, most)| count > most)?;
+    Some(format!("{name} {count}, more than its {bound} {most}"))
+}
+
+/// A stripe width that isn't a whole number of stripe units (the kernel's "SB
+/// stripe unit/width mismatch"); a width of 0 beside a unit is one too.
+fn xfs_stripe_misfit(c: &Value) -> Option<String> {
+    let (unit, width) = xfs_blocks(c, "stripe_unit").zip(u(c, "stripe_width"))?;
+    (width == 0 || width % unit != 0)
+        .then(|| format!("stripe_width {width}, which isn't a multiple of its stripe_unit {unit}"))
+}
+
+/// Why mkfs.xfs makes no single group of all the BLOCKS (of `BLOCK_SIZE`
+/// bytes) of the XFS C, whose own group is AG blocks: they aren't a whole
+/// number of stripe units (mkfs.xfs rounds the group up to one, past the
+/// filesystem: "agsize too big"), or are under its least group, 16 MiB.
+fn xfs_one_group_misfit(c: &Value, ag: u64, blocks: u64, block_size: u64) -> Option<String> {
+    // autorewritten
+    let why = match xfs_blocks(c, "stripe_unit") {
+        Some(unit) if blocks % unit != 0 => format!("aren't a multiple of its stripe_unit {unit}"),
+        _ if blocks.saturating_mul(block_size) < super::fit::XFS_AG_MIN_BYTES => {
+            "are under the 16 MiB mkfs.xfs makes a group of".into()
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "one allocation group of ag_blocks {ag}, more than its blocks {blocks}, and those {blocks} blocks, the group load makes, {why}"
+    ))
+}
+
+/// An internal log of the XFS C bigger than mkfs.xfs makes room for in the
+/// group it puts it in (commands.rs `xfs_log_room`): past what that group's
+/// headers, reserves and, in group 0, the root directory's inode chunk leave,
+/// which mkfs.xfs refuses; or past the end of a short last group of two, and
+/// it fails writing that group.
+fn xfs_log_misfit(c: &Value) -> Option<String> {
+    // autorewritten
+    let log = xfs_internal_log(c)?;
+    let place = super::commands::xfs_log_room(c)?;
+    let group = format!("group {} of {}", place.group, place.made.groups);
+    if log > place.room {
+        let kept = if place.group == 0 { ", reserves and the root directory's inode chunk" } else { " and reserves" };
+        return Some(format!(
+            "an internal log of log_blocks {log}, more than the {} blocks mkfs.xfs makes room for in {group}, the one it puts the log in: {} blocks less its headers{kept}",
+            place.room, place.made.ag
+        ));
+    }
+    (log > place.fits).then(|| {
+        format!(
+            "an internal log of log_blocks {log}, more than the {} blocks past the headers of {group}, the one mkfs.xfs puts the log in: the short last group, of {} blocks",
+            place.fits, place.group_blocks
+        )
+    })
+}
+
+/// Why load can't work with volume group VG's sizes, which are counts of
+/// extents in the dump, as said to the user:
+/// - A thin pool or thin LV has no known size where the dump doesn't give
+///   the extent size (lvmtext.rs `vg_summary` writes null for one that is
+///   past 2^64 bytes).
+/// - Extents that together are past 2^64 bytes: those of one LV's segments,
+///   of all the LVs' striped segments, or of all the PVs.  `from_json` holds
+///   each number to 64 PiB (layout.rs `impossible_numbers`), not a group's
+///   sum of hundreds of them.
+///
+/// `thin_of`, fit.rs `resize_vg` and `fill_lv_at` ask it before they add any
+/// of them up.
+pub(crate) fn vg_impossible(vg: &Value) -> Option<String> {
+    // autorewritten
+    let extent_size = u(vg, "extent_size_bytes");
+    let vg_name = vg.get_str("name").unwrap_or("?");
+    let lvs = vg.arr_at(&["logical_volumes"]);
+    for lv in lvs {
+        let segments = lv.arr_at(&["segments"]);
+        let lv_name = format!("{vg_name}/{}", lv.get_str("name").unwrap_or("?"));
+        let thin = segments.iter().any(|s| matches!(s.get_str("type"), Some("thin-pool" | "thin")));
+        if thin && extent_size.is_none() {
             return Some(format!(
-                "the dump doesn't give {name}'s extent size (extent_size_bytes), so the size of {name}/{ln} isn't known"
+                "the dump doesn't give {vg_name}'s extent size (extent_size_bytes), so the size of {lv_name} isn't known"
             ));
         }
-        if bytes(&mut segs.iter().filter_map(|g| u(g, "extent_count"))).is_none() {
-            return past(format!("the extent_count of {name}/{ln}'s segments together is"));
+        if extents_overflow(segments, "extent_count", extent_size) {
+            return Some(past_all_disks(&format!("the extent_count of {lv_name}'s segments")));
         }
     }
-    let striped = lvs.iter().flat_map(|lv| list(lv, "segments")).filter(|g| {
-        g.get("type").and_then(Value::as_str) == Some("striped")
-    });
-    if bytes(&mut striped.filter_map(|g| u(&g, "extent_count"))).is_none() {
-        return past(format!("the extent_count of {name}'s logical volumes together is"));
+    // (Only striped segments, linear ones among them, take the PVs' extents;
+    // the other kinds, a RAID's or a thin LV's, lie on other LVs.)
+    let striped = lvs
+        .iter()
+        .flat_map(|lv| lv.arr_at(&["segments"]))
+        .filter(|s| s.get_str("type") == Some("striped"));
+    if extents_overflow(striped, "extent_count", extent_size) {
+        return Some(past_all_disks(&format!("the extent_count of {vg_name}'s logical volumes")));
     }
-    let pvs = list(vg, "physical_volumes");
-    if bytes(&mut pvs.iter().filter_map(|p| u(p, "pe_count"))).is_none() {
-        return past(format!("the pe_count of {name}'s physical volumes together is"));
+    if extents_overflow(vg.arr_at(&["physical_volumes"]), "pe_count", extent_size) {
+        return Some(past_all_disks(&format!("the pe_count of {vg_name}'s physical volumes")));
     }
     None
 }
 
+/// Whether the extents that ENTRIES count in KEY are together past 2^64
+/// bytes.  Where the extent size isn't known, or is 0, an extent is taken as a
+/// byte: no sum in bytes is less than its count.
+fn extents_overflow<'a>(
+    entries: impl IntoIterator<Item = &'a Value>,
+    key: &str,
+    extent_size: Option<u64>,
+) -> bool {
+    // autorewritten
+    entries
+        .into_iter()
+        .filter_map(|e| u(e, key))
+        .try_fold(0, u64::checked_add)
+        .and_then(|extents| extents.checked_mul(extent_size.unwrap_or(1).max(1)))
+        .is_none()
+}
+
+fn past_all_disks(counts: &str) -> String {
+    format!(
+        "{counts} together is past 2^64 bytes, which no disk has: the dump is damaged, or the group's metadata was"
+    )
+}
+
 /// The partitions of LAYOUT that end past where the table sfdisk makes on
-/// their target lets them (PAIRS: source disk, its target's path and bytes,
-/// and where its table ends when that moves, `Mapping::new_end`): sfdisk
-/// refuses such a table, after the disk was wiped.  On MBR that is the
-/// disk's end; on GPT the last usable LBA the table gets there, the
-/// script's last-lba line (`commands::gpt_last_lba`) or else sfdisk's own,
-/// before the backup's entries and header, and a line past sfdisk's own is
-/// refused as that.  One the dump has past its own disk's end (a disk image
-/// cut short, a disk that shows less than it did) can still be made on a
-/// target that holds it.  A target smaller than its source is refused, or
-/// fitted, elsewhere; the other systems' tables are written as they were
-/// (write-table).
+/// their target lets them (`table_end`): sfdisk refuses such a table, after
+/// the disk was wiped.  PAIRS: a source disk, its target's path and bytes, and
+/// where its table ends when that moves (`Mapping::new_end`).
+///
+/// A partition the dump has past its own disk's end (a disk image cut short, a
+/// disk that shows less than it did) can still be made on a target that holds
+/// it.  A target smaller than its source is refused, or fitted, elsewhere; the
+/// other systems' tables are written as they were (write-table).
 pub(crate) fn past_target(
     layout: &super::layout::Layout,
     pairs: &[(String, String, u64, Option<u64>)],
 ) -> Vec<Problem> {
-    use super::commands::{gpt_entry_sectors, gpt_last_lba, sfdisk_last_usable};
+    // autorewritten
     let mut out = Vec::new();
     if crate::other::Family::of_layout(&layout.v).is_some() {
         return out;
     }
     for (src, path, bytes, new_end) in pairs {
-        let Some(d) = layout.disk(src).filter(|d| d.size_bytes <= *bytes) else {
+        let Some(disk) = layout.disk(src).filter(|d| d.size_bytes <= *bytes) else {
             continue;
         };
-        let (here, ss) = (bytes / d.sector_size, d.sector_size);
-        // Where a partition's sectors may end (a sector past its last), and
-        // on GPT what puts that there.
-        let (end, gpt) = match d.table.as_ref().filter(|t| t.kind == super::layout::TableKind::Gpt) {
-            None => (here, None),
-            Some(t) => {
-                let entries = gpt_entry_sectors(t.entry_count, ss);
-                let own = sfdisk_last_usable(here, entries);
-                let tail = format!(
-                    "{here} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries"
-                );
-                match gpt_last_lba(d, t, *new_end) {
-                    Some(l) if l > own => {
-                        out.push(
-                            Problem::new(
-                                ProblemCode::LayoutInconsistent,
-                                format!(
-                                    "{src} -> {path}: the dump's GPT ends its usable sectors at {l}, past {own}, the last sfdisk gives a GPT of {} entries here ({tail}): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
-                                    t.entry_count.unwrap_or(128)
-                                ),
-                            )
-                            .with("disk", src.as_str())
-                            .with("last_usable_lba", l),
-                        );
-                        continue;
-                    }
-                    Some(l) if new_end.is_none() => (
-                        l + 1,
-                        Some(format!("sector {l}, the dump's last usable LBA, which a target of the source's size keeps")),
-                    ),
-                    Some(l) => (l + 1, Some(format!("sector {l}, the last usable LBA its table keeps here"))),
-                    None => (own + 1, Some(format!("sector {own}: {tail}"))),
-                }
+        match table_end(disk, path, *bytes, *new_end) {
+            Err(no_table) => out.push(no_table),
+            Ok(end) => {
+                let after_last = end.after_last();
+                // (from_json holds each number to 64 PiB: no sum wraps.)
+                let past = disk.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > after_last);
+                out.extend(past.map(|p| partition_past_end(disk, path, p, &end)));
             }
-        };
-        // (from_json holds each to 64 PiB: no sum wraps.)
-        for p in d.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > end) {
-            let what = if p.name.is_empty() { format!("number {}", p.number) } else { p.name.clone() };
-            let text = match &gpt {
-                None => format!(
-                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the end of the disk ({} sectors of {ss} bytes on the source, {here} here): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
-                    p.sectors,
-                    p.start_lba,
-                    d.size_bytes / ss
-                ),
-                Some(last) => format!(
-                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the last its GPT can use here ({last}): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
-                    p.sectors, p.start_lba
-                ),
-            };
-            let problem = Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", src.as_str());
-            // A partition with no name: its number, as the text gives it.
-            out.push(if p.name.is_empty() {
-                problem.with("number", p.number)
-            } else {
-                problem.with("dev", &p.name)
-            });
         }
     }
     out
 }
 
-/// Every device of the dump holding a filesystem (or swap, a LUKS container
-/// or an md member) bigger than itself, whether load makes that or not (but
-/// not one that a thin pool's own device shows: `on_pools`), or an XFS that
-/// load makes and `xfs_counts` refuses.
+/// Where the partitions of a target's table must end.  Numbers alone, as most
+/// disks need no more: `said` words them once a partition is past them.
+enum TableEnd {
+    /// MBR, or a disk with no table: the end of the disk, of SECTORS.
+    Disk { sectors: u64 },
+    /// GPT with a last-lba line in its script (`commands::gpt_last_lba`): the
+    /// dump's last usable LBA, or where it is MOVED to with the table's end.
+    Script { last: u64, moved: bool },
+    /// GPT with none: the last usable LBA sfdisk gives it on a disk of
+    /// SECTORS, before the backup's entries and header.
+    Sfdisk { last: u64, sectors: u64, entry_sectors: u64 },
+}
+
+impl TableEnd {
+    /// The sector after the last one a partition may have.
+    fn after_last(&self) -> u64 {
+        match self {
+            Self::Disk { sectors } => *sectors,
+            Self::Script { last, .. } | Self::Sfdisk { last, .. } => last + 1,
+        }
+    }
+
+    /// What this end of DISK's table is, as said to the user.
+    fn said(&self, disk: &super::layout::Disk) -> String {
+        // autorewritten
+        let sector_size = disk.sector_size;
+        let (last, why) = match *self {
+            Self::Disk { sectors } => {
+                let on_source = disk.size_bytes / sector_size;
+                return format!("the end of the disk ({on_source} sectors of {sector_size} bytes on the source, {sectors} here)");
+            }
+            Self::Script { last, moved: false } => {
+                (last, ", the dump's last usable LBA, which a target of the source's size keeps".to_string())
+            }
+            // (`gpt_last_lba` keeps the dump's own partitions inside this one.)
+            Self::Script { last, moved: true } => (last, ", the last usable LBA its table keeps here".to_string()),
+            Self::Sfdisk { last, sectors, entry_sectors } => {
+                (last, format!(": {}", less_the_backup(sectors, sector_size, entry_sectors)))
+            }
+        };
+        format!("the last its GPT can use here (sector {last}{why})")
+    }
+}
+
+/// What sfdisk's own last usable LBA of a GPT is reckoned from.  Both messages
+/// give it in brackets: that a partition is past that LBA (`TableEnd::said`),
+/// and that the dump's last usable LBA is (`table_end`).
+fn less_the_backup(sectors: u64, sector_size: u64, entry_sectors: u64) -> String {
+    format!("{sectors} sectors of {sector_size} bytes, less the backup GPT's header and its {entry_sectors} sectors of entries")
+}
+
+/// Where the table of DISK ends on its target PATH, of BYTES.  sfdisk takes no
+/// last-lba line past its own last usable LBA: Err, that no such table can be
+/// made.
+fn table_end(disk: &super::layout::Disk, path: &str, bytes: u64, new_end: Option<u64>) -> Result<TableEnd, Problem> {
+    // autorewritten
+    use super::commands::{gpt_entry_sectors, gpt_last_lba, sfdisk_last_usable};
+    let sectors = bytes / disk.sector_size;
+    let Some(gpt) = disk.table.as_ref().filter(|t| t.kind == super::layout::TableKind::Gpt) else {
+        return Ok(TableEnd::Disk { sectors });
+    };
+    let entry_sectors = gpt_entry_sectors(gpt.entry_count, disk.sector_size);
+    let own = sfdisk_last_usable(sectors, entry_sectors);
+    let Some(last) = gpt_last_lba(disk, gpt, new_end) else {
+        return Ok(TableEnd::Sfdisk { last: own, sectors, entry_sectors });
+    };
+    if last <= own {
+        return Ok(TableEnd::Script { last, moved: new_end.is_some() });
+    }
+    let text = format!(
+        "{} -> {path}: the dump's GPT ends its usable sectors at {last}, past {own}, the last sfdisk gives a GPT of {} entries here ({}): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
+        disk.name,
+        gpt.entry_count.unwrap_or(128),
+        less_the_backup(sectors, disk.sector_size, entry_sectors)
+    );
+    Err(Problem::new(ProblemCode::LayoutInconsistent, text)
+        .with("disk", disk.name.as_str())
+        .with("last_usable_lba", last))
+}
+
+/// That the partition P of DISK ends past END, its table's on the target PATH.
+/// P is given by its name; one with none, by its number, in the text and the
+/// fields alike.
+fn partition_past_end(disk: &super::layout::Disk, path: &str, p: &super::layout::Part, end: &TableEnd) -> Problem {
+    // autorewritten
+    let (called, key, id) = if p.name.is_empty() {
+        (format!("number {}", p.number), "number", Value::from(p.number))
+    } else {
+        (p.name.clone(), "dev", Value::from(p.name.as_str()))
+    };
+    let text = format!(
+        "{} -> {path}: the dump's partition {called} has {} sectors from sector {}, which end past {}: the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
+        disk.name,
+        p.sectors,
+        p.start_lba,
+        end.said(disk)
+    );
+    Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", disk.name.as_str()).with(key, id)
+}
+
+/// Every device of the dump V that load refuses V for (`refusals`), as the
+/// plan's problems.
 pub fn problems(v: &Value) -> Vec<Problem> {
-    let mut out = Vec::new();
-    each_refusal(v, &mut |dev, text| {
-        out.push(Problem::new(ProblemCode::LayoutInconsistent, text).with("dev", dev));
-    });
-    out
+    refusals(v)
+        .into_iter()
+        .map(|(dev, why)| Problem::new(ProblemCode::LayoutInconsistent, why).with("dev", dev))
+        .collect()
 }
 
 /// Marks in the dump OUT as refused by load whatever `problems` will refuse
-/// it for: a filesystem bigger than its device, or an XFS whose internal log
-/// mkfs.xfs makes no room for (an older mkfs.xfs's, or left so by
-/// `xfs_growfs`) or whose counts it takes from nobody.
+/// it for: a content bigger than its device, or an XFS mkfs.xfs won't make
+/// again (an older mkfs.xfs's log, say, or one `xfs_growfs` left so).
 pub(crate) fn warn(sys: &crate::sys::Sys, out: &Value) {
-    each_refusal(out, &mut |_, w| {
-        sys.warn_refused(format!("{w}; bko-holt load refuses this layout; its files are backed up as usual"), None);
-    });
+    for (_, why) in refusals(out) {
+        sys.warn_refused(format!("{why}; bko-holt load refuses this layout; its files are backed up as usual"), None);
+    }
 }
 
-/// Calls F with each device of the dump V that load refuses V for, and why:
-/// `problems` and `warn`, one check for both.
-fn each_refusal(v: &Value, f: &mut dyn FnMut(&str, String)) {
-    let (none, pools) = (unmade(v), on_pools(v));
-    let one_of = |l: &[&Value], c: &Value| l.iter().any(|n| std::ptr::eq(*n, c));
-    each_device(v, &mut |dev, size, c| {
-        let Some(c) = c.filter(|c| !c.is_null()) else {
-            return;
+/// Each device of the dump V that load refuses V for, and why; one check for
+/// `problems` and `warn`.  That is an XFS that load makes and mkfs.xfs doesn't
+/// (`xfs_counts`), and a filesystem, swap, LUKS container or md member bigger
+/// than its device (`past_device`), whether load makes it or not, but not one
+/// that a thin pool's own device shows (`on_pools`).
+fn refusals(v: &Value) -> Vec<(String, String)> {
+    // autorewritten
+    let (unmade, on_pools) = (unmade(v), on_pools(v));
+    // (The very same entry: another device may hold an equal one.)
+    let among = |list: &[&Value], c: &Value| list.iter().any(|x| std::ptr::eq(*x, c));
+    let mut out = Vec::new();
+    for Device { name, size, content } in devices(v) {
+        let Some(c) = content.filter(|c| !c.is_null()) else {
+            continue;
         };
-        let counts = xfs_counts(dev, c).filter(|_| !one_of(&none, c));
-        let past = past_device(dev, size, c).filter(|_| !one_of(&pools, c));
-        for text in counts.into_iter().chain(past) {
-            f(dev, text);
-        }
-    });
+        let counts = xfs_counts(&name, c).filter(|_| !among(&unmade, c));
+        let past = past_device(&name, size, c).filter(|_| !among(&on_pools, c));
+        out.extend(counts.into_iter().chain(past).map(|why| (name.to_string(), why)));
+    }
+    out
 }
 
 /// What the dump V has on its thin pools' own devices (layout.rs
@@ -380,998 +482,999 @@ fn each_refusal(v: &Value, f: &mut dyn FnMut(&str, String)) {
 /// load makes nothing there: the thin LV is an entry of its own, held to its
 /// own size.
 fn on_pools(v: &Value) -> Vec<&Value> {
-    let dms = v.arr_at(&["storage", "dm_devices"]).iter();
-    dms.filter(|d| super::layout::thin_pool_own(v, d))
+    v.arr_at(&["storage", "dm_devices"])
+        .iter()
+        .filter(|d| super::layout::thin_pool_own(v, d))
         .filter_map(|d| d.get("content"))
         .collect()
 }
 
-/// The contents in the dump V that load doesn't make, so that nothing a mkfs
-/// asks of one is asked of them, nor that their numbers are ones a device has
-/// (layout.rs `impossible_numbers`); only that each fits its device
-/// (`past_device`), but for a thin pool's.  commands.rs `format` passes over
-/// each:
-/// - What comes back as the bytes it was, whatever they are: a raw volume's
-///   and a raw partition's.
+/// The contents in the dump V that load doesn't make: commands.rs `format`
+/// passes over each.  So nothing a mkfs asks of one is asked of them, nor that
+/// their numbers are ones a device has (layout.rs `impossible_numbers`); only
+/// that each fits its device (`past_device`), but for a thin pool's.  One that
+/// is passed over for two reasons is in the list twice.  They are
+/// - what a thin pool's own devices show, a thin LV's (`on_pools`);
+/// - what `format` makes nothing of for its kind (`passed_over`): NTFS and
+///   exFAT, whose device comes back empty, swap on a system other than Linux,
+///   and what another system has beside `FreeBSD`;
+/// - some of what is on a disk or its partitions (`unmade_on_disk`), and on a
+///   dm device or its partitions (`unmade_on_dms`).
+pub(super) fn unmade(v: &Value) -> Vec<&Value> {
+    // autorewritten
+    let family = crate::other::Family::of_layout(v);
+    let mut out = on_pools(v);
+    let contents = devices(v).into_iter().filter_map(|d| d.content);
+    out.extend(contents.filter(|c| super::commands::passed_over(c, family, false)));
+    for d in v.arr_at(&["storage", "disks"]) {
+        out.extend(unmade_on_disk(v, family, d));
+    }
+    out.extend(unmade_on_dms(v));
+    out
+}
+
+/// What load doesn't make on the disk D of the dump V, of the system FAMILY:
 /// - What a ZFS volume holds, or its partitions (a virtual machine's disk):
-///   the volume comes back empty.  Not a LUKS container on the volume
-///   itself, say (Ubuntu's keystore), which assemble makes.
-/// - What it makes nothing of for its kind (`passed_over`): NTFS and exFAT,
-///   whose device comes back empty, swap on a system other than Linux, and
-///   the FAT of an unmounted ESP, written as it was (`esp_image`).
+///   the volume comes back empty.  Not a LUKS container on the volume itself,
+///   say (Ubuntu's keystore), which assemble makes.  A RAM disk's likewise.
 /// - The leftover on a whole disk under an MBR table
 ///   (`Builder::leftover_under_table`).
-/// - What a thin pool's own devices show, a thin LV's (`on_pools`).
-/// - What crypttab makes anew at each boot (`Layout::random_key_crypt`), and
-///   GNOME OS's /usr, a dm-verity device over raw partitions.
-pub(super) fn unmade(v: &Value) -> Vec<&Value> {
-    let set = |x: &Value, k: &str| x.get(k).is_some_and(|r| !r.is_null());
-    fn parts(d: &Value) -> impl Iterator<Item = &Value> {
-        let of = |k: &str| d.arr_at(&[k]).iter();
-        of("partitions").chain(of("label_partitions"))
-    }
-    let assembled = |c: &Value| {
-        let ty = c.get_str("type").unwrap_or("");
-        super::commands::MADE_BY_ASSEMBLE.contains(&ty)
-    };
-    let fam = crate::other::Family::of_layout(v);
-    let passed = |c: &Value, imaged| super::commands::passed_over(c, fam, imaged);
-    let mut out = on_pools(v);
-    each_device(v, &mut |_, _, c| out.extend(c.filter(|c| passed(c, false))));
-    for d in v.arr_at(&["storage", "disks"]) {
-        let zvol = crate::rawpart::unmapped_kind(d);
-        let own = d.get("content").filter(|c| !c.is_null() && !assembled(c));
-        let left = |d: &Value| {
-            super::layout::disk_in(d)
-                .is_ok_and(|d| super::commands::Builder::leftover_under_table(v, &d))
-        };
-        out.extend(own.filter(|_| zvol || left(d)));
-        for p in parts(d) {
-            let bytes = zvol || set(p, "raw_partition");
-            let imaged = p.get("esp_image").is_some();
-            out.extend(p.get("content").filter(|c| bytes || passed(c, imaged)));
-        }
-    }
+/// - A raw partition's, which comes back as the bytes it was.
+/// - The FAT of an unmounted ESP, written as it was (`esp_image`).
+fn unmade_on_disk<'a>(v: &Value, family: Option<crate::other::Family>, d: &'a Value) -> Vec<&'a Value> {
+    // autorewritten
+    use super::commands::{Builder, MADE_BY_ASSEMBLE, passed_over};
+    let emptied = crate::rawpart::unmapped_kind(d);
+    let assembled = |c: &Value| MADE_BY_ASSEMBLE.contains(&c.get_str("type").unwrap_or(""));
+    let leftover = || super::layout::disk_in(d).is_ok_and(|disk| Builder::leftover_under_table(v, &disk));
+    let whole = d
+        .get("content")
+        .filter(|c| !c.is_null() && !assembled(c))
+        .filter(|_| emptied || leftover());
+    let on_partitions = partitions(d).filter_map(|p| {
+        let whatever = emptied || given(p, "raw_partition");
+        let imaged = p.get("esp_image").is_some();
+        p.get("content").filter(|c| whatever || passed_over(c, family, imaged))
+    });
+    whole.into_iter().chain(on_partitions).collect()
+}
+
+/// What load doesn't make on the dm devices of the dump V:
+/// - A raw volume's, and its partitions', which come back as the bytes they
+///   were, whatever they are.
+/// - What crypttab makes anew at each boot (`Layout::random_key_crypt`).
+/// - GNOME OS's /usr, a dm-verity device over raw partitions.
+fn unmade_on_dms(v: &Value) -> Vec<&Value> {
+    // autorewritten
     let dms = v.arr_at(&["storage", "dm_devices"]);
-    let at = |d: &Value, k: &str, x: &str| d.str_at(&["dm", k]) == Some(x);
+    let is = |d: &Value, key: &str, what: &str| d.str_at(&["dm", key]) == Some(what);
     let gnomeos = super::gnomeos::of(v).is_some();
-    // (Only a layout can say it, and few dumps have such a device.)
-    let plain = dms.iter().any(|d| at(d, "crypt_type", "PLAIN"));
-    let layout = plain.then(|| super::layout::Layout { v: v.clone(), disks: Vec::new() });
-    let at_boot = |d: &Value| {
+    // (Only a Layout can say whose key is random.  It takes a copy of the
+    // dump, so it's made only where a device may have one: few dumps do.)
+    let layout = dms
+        .iter()
+        .any(|d| is(d, "crypt_type", "PLAIN"))
+        .then(|| super::layout::Layout { v: v.clone(), disks: Vec::new() });
+    let new_at_boot = |d: &Value| {
         let name = d.get_str("name").unwrap_or("");
         layout.as_ref().is_some_and(|l| l.random_key_crypt(name).is_some())
     };
+    let mut out = Vec::new();
     for d in dms {
-        let raw = set(d, "raw_volume");
-        if raw || at_boot(d) || gnomeos && at(d, "target", "verity") {
+        let raw = given(d, "raw_volume");
+        if raw || new_at_boot(d) || (gnomeos && is(d, "target", "verity")) {
             out.extend(d.get("content"));
         }
         if raw {
-            out.extend(parts(d).filter_map(|p| p.get("content")));
+            out.extend(partitions(d).filter_map(|p| p.get("content")));
         }
     }
     out
 }
 
-/// Calls F with every device of the dump V: its name, its size and what it
-/// holds.
-fn each_device<'a>(v: &'a Value, f: &mut dyn FnMut(&str, Option<u64>, Option<&'a Value>)) {
-    for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
-        for d in v
-            .at(&["storage", sect])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if d.get("kind").and_then(Value::as_str) == Some("ram") {
+/// A device of the dump, its size in bytes (None where the dump gives none),
+/// and what it holds.
+struct Device<'a> {
+    /// Most are the dump's own text, not copied.
+    name: std::borrow::Cow<'a, str>,
+    size: Option<u64>,
+    content: Option<&'a Value>,
+}
+
+/// Every device of the dump V but its RAM disks, in its order: each disk, md
+/// array, dm device and softraid volume, then its partitions; each followed by
+/// the GELI provider on it.
+fn devices(v: &Value) -> Vec<Device<'_>> {
+    // autorewritten
+    let mut out = Vec::new();
+    for section in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
+        for d in v.arr_at(&["storage", section]) {
+            if d.get_str("kind") == Some("ram") {
                 continue;
             }
+            out.push(Device { name: named(d).into(), size: u(d, "size_bytes"), content: d.get("content") });
+            out.extend(geli_provider(d));
             let sector = u(d, "logical_sector_size").unwrap_or(512).max(512);
-            let name = named(d);
-            f(&name, u(d, "size_bytes"), d.get("content"));
-            // A GELI provider (FreeBSD's): its content against its provsize.
-            let geli = |f: &mut dyn FnMut(&str, Option<u64>, Option<&'a Value>), p: &'a Value| {
-                if let Some(g) = p.get("geli").filter(|g| !g.is_null()) {
-                    let prov = g.get("provider").and_then(Value::as_str).map_or_else(
-                        || {
-                            format!(
-                                "{}.eli",
-                                p.get("name").and_then(Value::as_str).unwrap_or("?")
-                            )
-                        },
-                        str::to_string,
-                    );
-                    f(&prov, u(g, "provsize"), g.get("content"));
-                }
-            };
-            geli(f, d);
-            for k in ["partitions", "label_partitions"] {
-                for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
-                    let size = u(p, "size_bytes")
-                        .or_else(|| u(p, "sectors").map(|n| n.saturating_mul(sector)));
-                    f(p.get("name").and_then(Value::as_str).unwrap_or("?"), size, p.get("content"));
-                    geli(f, p);
-                }
+            for p in partitions(d) {
+                let by_sectors = || Some(u(p, "sectors")?.saturating_mul(sector));
+                out.push(Device {
+                    name: p.get_str("name").unwrap_or("?").into(),
+                    size: u(p, "size_bytes").or_else(by_sectors),
+                    content: p.get("content"),
+                });
+                out.extend(geli_provider(p));
             }
         }
     }
+    out
+}
+
+/// The partitions of the device D, its table's and then its BSD label's.
+fn partitions(d: &Value) -> impl Iterator<Item = &Value> {
+    d.arr_at(&["partitions"]).iter().chain(d.arr_at(&["label_partitions"]))
+}
+
+/// The GELI provider (`FreeBSD`'s) on the disk or partition D, where it has
+/// one: its content is held to its provsize.
+fn geli_provider(d: &Value) -> Option<Device<'_>> {
+    let geli = d.get("geli").filter(|g| !g.is_null())?;
+    let name = geli
+        .get_str("provider")
+        .map_or_else(|| format!("{}.eli", d.get_str("name").unwrap_or("?")).into(), Into::into);
+    Some(Device { name, size: u(geli, "provsize"), content: geli.get("content") })
+}
+
+/// Whether D has a K that isn't null.
+fn given(d: &Value, k: &str) -> bool {
+    d.get(k).is_some_and(|x| !x.is_null())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::json::parse;
+    use crate::load::layout::{Layout, disk_in, impossible_numbers};
+    use crate::sys::{FakeRunner, Sys};
+    use crate::testutil::Tree;
 
     const M: u64 = 1 << 20;
+    const G: u64 = 1 << 30;
+    /// No problems, or no names: a `Problem` equals a `&str` that is its text,
+    /// so a list of either compares with this one.
+    const NONE: [&str; 0] = [];
 
-    /// A dump with one 32 MiB disk vda whose partition vda1 is PART bytes
-    /// and holds CONTENT, and DM (`dm_devices` entries).
-    fn dump(part: u64, content: &str, dm: &str) -> Value {
-        parse(&format!(
-            r#"{{"storage": {{"disks": [{{"name": "vda", "kind": "disk", "size_bytes": {}, "logical_sector_size": 512, "content": null,
-                "partitions": [{{"name": "vda1", "number": 1, "start_lba": 2048, "sectors": {}, "size_bytes": {part}, "content": {content}}}]}}],
-              "md_arrays": [], "dm_devices": [{dm}]}}}}"#,
-            32 * M,
-            part / 512
-        ))
-        .unwrap()
+    fn json(text: &str) -> Value {
+        parse(text).unwrap_or_else(|e| panic!("{e:?}: {text}"))
     }
 
-    fn ext4(blocks: u64) -> String {
-        format!(
-            r#"{{"type": "ext4", "block_size": 4096, "blocks": {blocks}, "size_bytes": {}}}"#,
-            blocks * 4096
-        )
+    /// The object V with each (key, JSON text) of CHANGES put in it.
+    fn with(mut v: Value, changes: &[(&str, &str)]) -> Value {
+        for (key, text) in changes {
+            v.put(key, json(text));
+        }
+        v
     }
 
-    /// The motivating dump: a full 64 MiB ext4 on a 28 MiB vda2.
+    /// A dump whose storage has SECTIONS, and MORE beside it.
+    fn dump(sections: &str, more: &str) -> Value {
+        json(&format!(r#"{{"storage": {{{sections}}}{more}}}"#))
+    }
+
+    /// An ext4 of BYTES.
+    fn ext4(bytes: u64) -> String {
+        format!(r#"{{"type": "ext4", "size_bytes": {bytes}}}"#)
+    }
+
+    /// The devices `problems` names, in its order.
+    fn refused(v: &Value) -> Vec<String> {
+        problems(v).iter().map(|p| p.str_field("dev").unwrap().to_string()).collect()
+    }
+
+    // ---- What a content needs of its device ----
+
     #[test]
-    fn an_ext4_bigger_than_its_partition() {
-        let p = problems(&dump(28 * M, &ext4(16384), ""));
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert_eq!(
-            (p[0].code, p[0].str_field("dev")),
-            (ProblemCode::LayoutInconsistent, Some("vda1"))
-        );
-        assert!(p[0].starts_with("vda1: the dump's ext4 is 64 MiB (67108864 bytes), bigger than vda1 itself, 28 MiB (29360128 bytes): the dump is inconsistent"), "{}", p[0]);
-        // Exactly the partition, and a little smaller: nothing to say.
-        assert!(problems(&dump(28 * M, &ext4(7168), "")).is_empty());
-        assert!(problems(&dump(28 * M, &ext4(7163), "")).is_empty());
-        // One block over is over.
-        assert_eq!(problems(&dump(28 * M, &ext4(7169), "")).len(), 1);
-        // blocks and block_size alone are enough.
-        assert_eq!(
-            problems(&dump(
-                28 * M,
-                r#"{"type": "ext2", "block_size": 1024, "blocks": 30000}"#,
-                ""
-            ))
-            .len(),
-            1
-        );
-    }
-
-    /// Bytes, not sectors: a partition with sectors only is the disk's
-    /// logical sectors, 4 KiB on a 4Kn disk.
-    #[test]
-    fn a_partitions_sectors_are_the_disks_logical_sectors() {
-        let v = |ss: u64, sectors: u64| {
-            parse(&format!(
-                r#"{{"storage": {{"disks": [{{"name": "nvme0n1", "size_bytes": {}, "logical_sector_size": {ss}, "content": null,
-                    "partitions": [{{"name": "nvme0n1p1", "sectors": {sectors}, "content": {}}}]}}]}}}}"#,
-                64 * M,
-                ext4(4096)
-            ))
-            .unwrap()
-        };
-        // 4096 4 KiB sectors are 16 MiB: the 16 MiB ext4 fits.
-        assert!(problems(&v(4096, 4096)).is_empty());
-        // 4096 512-byte sectors are 2 MiB: it doesn't.
-        assert_eq!(problems(&v(512, 4096)).len(), 1);
-    }
-
-    /// Every sized kind, each bigger than its 28 MiB partition.
-    #[test]
-    fn every_kind_with_a_size() {
-        let big = 30 * M;
-        for (c, what) in [
-            (
-                format!(
-                    r#"{{"type": "xfs", "block_size": 4096, "blocks": {}, "size_bytes": {big}}}"#,
-                    big / 4096
-                ),
-                "xfs is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "f2fs", "block_size": 4096, "blocks": {}, "size_bytes": {big}}}"#,
-                    big / 4096
-                ),
-                "f2fs is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "vfat", "total_sectors": {}, "size_bytes": {big}}}"#,
-                    big / 512
-                ),
-                "vfat is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "swap", "version": "1", "page_size": 4096, "last_page": {}, "size_bytes": {big}}}"#,
-                    big / 4096 - 1
-                ),
-                "swap is 30 MiB",
-            ),
-            (
-                format!(r#"{{"type": "jfs", "size_bytes": {big}}}"#),
-                "jfs is 30 MiB",
-            ),
-            (
-                format!(r#"{{"type": "nilfs2", "size_bytes": {big}}}"#),
-                "nilfs2 is 30 MiB",
-            ),
-            (
-                format!(r#"{{"type": "ntfs", "size_bytes": {big}}}"#),
-                "ntfs is 30 MiB",
-            ),
-            (
-                format!(r#"{{"type": "exfat", "size_bytes": {big}}}"#),
-                "exfat is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "btrfs", "total_bytes": {big}, "num_devices": 1, "device": {{"devid": 1, "total_bytes": {big}}}}}"#
-                ),
-                "btrfs (its device item's total_bytes) is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "{big}", "size": "dynamic"}}]}}"#
-                ),
-                "LUKS container (payload at 30 MiB) is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "16777216", "size": "{}"}}]}}"#,
-                    14 * M
-                ),
-                "LUKS container (payload 14 MiB at 16 MiB) is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "linux_raid_member", "metadata": "1.2", "data_offset_bytes": {}, "data_size_bytes": {}}}"#,
-                    2 * M,
-                    28 * M
-                ),
-                "md member (data 28 MiB at 2 MiB) is 30 MiB",
-            ),
-            (
-                format!(
-                    r#"{{"type": "linux_raid_member", "metadata": "0.90", "component_size_bytes": {big}}}"#
-                ),
-                "md member (component size) is 30 MiB",
-            ),
+    fn a_number_is_read_in_every_spelling_of_a_dump() {
+        // autorewritten
+        for (text, number) in [
+            ("7", Some(7)),
+            (r#""7""#, Some(7)),
+            (r#""0x1f""#, Some(31)),
+            ("18446744073709551615", Some(u64::MAX)),
+            (r#""0X1f""#, None),
+            (r#""dynamic""#, None),
+            ("-1", None),
+            ("null", None),
         ] {
-            let p = problems(&dump(28 * M, &c, ""));
-            assert_eq!(p.len(), 1, "{c}: {p:?}");
-            assert!(
-                p[0].starts_with(&format!("vda1: the dump's {what} ")),
-                "{c}: {}",
-                p[0]
-            );
-            // The same on a partition big enough for it is fine.
-            assert!(problems(&dump(31 * M, &c, "")).is_empty(), "{c}");
+            assert_eq!(u(&json(&format!(r#"{{"n": {text}}}"#)), "n"), number, "{text}");
+        }
+        assert_eq!(u(&json("{}"), "n"), None);
+    }
+
+    #[test]
+    fn what_each_content_needs() {
+        // autorewritten
+        let device_item = "btrfs (its device item's total_bytes)";
+        for (content, bytes, what) in [
+            // Any filesystem: its bytes, or else its blocks.
+            (r#""type": "ext4", "size_bytes": 5000, "blocks": 9, "block_size": 1024"#, 5000, "ext4"),
+            (r#""type": "ext2", "blocks": 9, "block_size": 1024"#, 9216, "ext2"),
+            (r#""type": "vfat", "size_bytes": "0x200""#, 512, "vfat"),
+            (r#""type": "swap", "version": "1", "size_bytes": 8192"#, 8192, "swap"),
+            (r#""type": "swap", "size_bytes": 8192"#, 8192, "swap"),
+            // A btrfs: its device item's, or its own where that's its only device.
+            (r#""type": "btrfs", "total_bytes": 90, "num_devices": 2, "device": {"total_bytes": 40}"#, 40, device_item),
+            (r#""type": "btrfs", "total_bytes": 90, "num_devices": 1, "device": {}"#, 90, device_item),
+            (r#""type": "btrfs", "total_bytes": 90"#, 90, device_item),
+            // LUKS: to its payload's end, or a sector of it.
+            (r#""type": "crypto_LUKS", "segments": [{"offset": "4096", "size": "1024"}]"#, 5120, "LUKS container (payload 1 KiB at 4 KiB)"),
+            (r#""type": "crypto_LUKS", "segments": [{"offset": "4096", "size": "dynamic"}]"#, 4608, "LUKS container (payload at 4 KiB)"),
+            (r#""type": "crypto_LUKS", "segments": [{"offset": "4096"}], "data_offset_bytes": 9"#, 4608, "LUKS container (payload at 4 KiB)"),
+            (r#""type": "crypto_LUKS", "data_offset_bytes": 2048"#, 2560, "LUKS container (payload at 2 KiB)"),
+            // md: its data area, or else the size it gives the array.
+            (r#""type": "linux_raid_member", "data_offset_bytes": 1024, "data_size_bytes": 2048, "component_size_bytes": 9"#, 3072, "md member (data 2 KiB at 1 KiB)"),
+            (r#""type": "linux_raid_member", "data_offset_bytes": 0, "data_size_bytes": 1"#, 1, "md member (data 1 B at 0 B)"),
+            (r#""type": "linux_raid_member", "data_offset_bytes": 1024, "data_size_bytes": 0, "component_size_bytes": 9"#, 9, "md member (component size)"),
+            (r#""type": "linux_raid_member", "data_size_bytes": 2048, "component_size_bytes": 9"#, 9, "md member (component size)"),
+        ] {
+            assert_eq!(needs(&json(&format!("{{{content}}}"))), Some((bytes, what.to_string())), "{content}");
         }
     }
 
-    /// One device of a two-device btrfs: the filesystem's `total_bytes` is
-    /// both, its device item's this one.
     #[test]
-    fn a_btrfs_of_two_devices_is_held_to_its_own_device_item() {
-        let c = format!(
-            r#"{{"type": "btrfs", "total_bytes": {}, "num_devices": 2, "device": {{"devid": 1, "total_bytes": {}}}}}"#,
-            56 * M,
-            28 * M
-        );
-        assert!(problems(&dump(28 * M, &c, "")).is_empty());
-        // Without a device item, the total says nothing about one device.
-        let c = format!(
-            r#"{{"type": "btrfs", "total_bytes": {}, "num_devices": 2}}"#,
-            56 * M
-        );
-        assert!(problems(&dump(28 * M, &c, "")).is_empty());
+    fn what_isnt_held_to_its_device() {
+        // autorewritten
+        for content in [
+            r#""type": "ufs""#,
+            r#""type": "LVM2_member", "device_size": 999"#,
+            r#""type": "ext4", "blocks": 9"#,
+            r#""type": "ext4", "block_size": 1024"#,
+            r#""type": "swap", "version": "0", "size_bytes": 999"#,
+            r#""type": "iso9660", "size_bytes": 999"#,
+            r#""type": "", "size_bytes": 999"#,
+            r#""size_bytes": 999"#,
+            // All its devices' bytes together.
+            r#""type": "btrfs", "total_bytes": 999, "num_devices": 2"#,
+            r#""type": "crypto_LUKS", "segments": [{"size": "999"}]"#,
+            r#""type": "linux_raid_member", "component_size_bytes": 0"#,
+            r#""type": "linux_raid_member", "data_offset_bytes": 1024"#,
+        ] {
+            assert_eq!(needs(&json(&format!("{{{content}}}"))), None, "{content}");
+        }
     }
 
-    /// Inside LUKS or LVM the filesystem is held to the mapping, smaller
-    /// than the partition: one that fits the partition but not the mapping
-    /// is over, and the partition's own content (LUKS) is fine.
+    /// Sizes that add or multiply past 2^64 bytes, a crafted dump's, are the
+    /// largest there is, not wrapped round to a small one.
     #[test]
-    fn a_filesystem_on_a_mapping_is_held_to_the_mapping() {
-        let luks =
-            r#"{"type": "crypto_LUKS", "segments": [{"offset": "16777216", "size": "dynamic"}]}"#;
-        let dm = |fs: &str| {
-            format!(
-                r#"{{"name": "dm-0", "kind": "dm", "size_bytes": {}, "slaves": ["vda1"], "content": {fs}, "dm": {{"dm_name": "cryptroot", "target": "crypt"}}}}"#,
-                12 * M
+    fn a_need_past_u64_is_the_largest_there_is() {
+        for content in [
+            r#""type": "ext4", "blocks": 9223372036854775807, "block_size": 4096"#,
+            r#""type": "crypto_LUKS", "segments": [{"offset": "4096", "size": "18446744073709551615"}]"#,
+            r#""type": "crypto_LUKS", "data_offset_bytes": 18446744073709551615"#,
+            r#""type": "linux_raid_member", "data_offset_bytes": 1024, "data_size_bytes": 18446744073709551615"#,
+        ] {
+            assert_eq!(needs(&json(&format!("{{{content}}}"))).map(|(bytes, _)| bytes), Some(u64::MAX), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_dm_device_is_named_with_its_mapping() {
+        // autorewritten
+        for (device, name) in [
+            (r#"{"name": "vda1"}"#, "vda1"),
+            (r#"{"name": "dm-0", "dm": {"dm_name": "vg0-root"}}"#, "dm-0 (vg0-root)"),
+            (r#"{"name": "root", "dm": {"dm_name": "root"}}"#, "root"),
+            (r#"{"dm": {"dm_name": "root"}}"#, "? (root)"),
+            ("{}", "?"),
+        ] {
+            assert_eq!(named(&json(device)), name);
+        }
+    }
+
+    /// A full 64 MiB ext4 on a 28 MiB vda2: the dump this check was made for.
+    #[test]
+    fn a_content_bigger_than_its_device() {
+        // autorewritten
+        let content = json(&ext4(64 * M));
+        assert_eq!(
+            past_device("vda2", Some(28 * M), &content).as_deref(),
+            Some(
+                "vda2: the dump's ext4 is 64 MiB (67108864 bytes), bigger than vda2 itself, 28 MiB (29360128 bytes): the dump is inconsistent (a device truncated since, a superblock misread, or a filesystem grown past its partition), and load won't make what can't fit; check the source and dump it again"
             )
-        };
-        assert!(problems(&dump(28 * M, luks, &dm(&ext4(3072)))).is_empty());
-        let p = problems(&dump(28 * M, luks, &dm(&ext4(4096))));
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].starts_with("dm-0 (cryptroot): the dump's ext4 is 16 MiB (16777216 bytes), bigger than dm-0 (cryptroot) itself, 12 MiB"), "{}", p[0]);
-        // An LV: the same.
-        let lv = format!(
-            r#"{{"name": "dm-1", "kind": "dm", "size_bytes": {}, "slaves": ["vda1"], "content": {}, "dm": {{"dm_name": "vg0-root", "target": "linear"}}}}"#,
-            8 * M,
-            ext4(4096)
         );
-        let pv = r#"{"type": "LVM2_member", "device_size": 29360128}"#;
-        let p = problems(&dump(28 * M, pv, &lv));
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(
-            p[0].starts_with("dm-1 (vg0-root): the dump's ext4 is 16 MiB"),
-            "{}",
-            p[0]
-        );
+        assert!(past_device("vda2", Some(64 * M - 1), &content).is_some());
+        assert_eq!(past_device("vda2", Some(64 * M), &content), None);
+        // A device of no known size.
+        assert_eq!(past_device("vda2", Some(0), &content), None);
+        assert_eq!(past_device("vda2", None, &content), None);
     }
 
-    /// md arrays and zvols are held to their own size; a GELI provider's
-    /// content to its provsize.
-    #[test]
-    fn md_zvol_and_geli() {
-        let v = parse(&format!(
-            r#"{{"storage": {{
-                "disks": [{{"name": "zd0", "size_bytes": {}, "links": ["/dev/zvol/rpool/swap"], "content": {{"type": "swap", "version": "1", "size_bytes": {}}}, "partitions": []}},
-                          {{"name": "vtbd0", "size_bytes": {}, "logical_sector_size": 512, "content": null, "partitions": [
-                             {{"name": "vtbd0p2", "size_bytes": {}, "content": null, "geli": {{"provider": "vtbd0p2.eli", "provsize": {}, "content": {}}}}}]}}],
-                "md_arrays": [{{"name": "md0", "kind": "md", "size_bytes": {}, "content": {}, "partitions": []}}]}}}}"#,
-            8 * M,
-            9 * M,
-            64 * M,
-            16 * M,
-            16 * M - 512,
-            ext4(4096),
-            10 * M,
-            ext4(2560)
-        ))
-        .unwrap();
-        let p = problems(&v);
-        assert_eq!(p.len(), 2, "{p:?}");
-        assert!(
-            p[0].starts_with("zd0: the dump's swap is 9 MiB"),
-            "{}",
-            p[0]
-        );
-        assert!(p[1].starts_with("vtbd0p2.eli: the dump's ext4 is 16 MiB (16777216 bytes), bigger than vtbd0p2.eli itself, 16 MiB (16776704 bytes)"), "{}", p[1]);
+    // ---- XFS counts ----
+
+    /// A 16 MiB XFS of four groups, with CHANGES.
+    fn xfs(changes: &[(&str, &str)]) -> Value {
+        let base = r#"{"type": "xfs", "block_size": 4096, "blocks": 4096, "ag_count": 4, "ag_blocks": 1024, "log_blocks": 100}"#;
+        with(json(base), changes)
     }
 
-    /// What the dump gives no size for, and what isn't load's, isn't
-    /// checked; nor is a device of unknown size.
-    #[test]
-    fn what_isnt_checked() {
-        for c in [
-            r#"{"type": "ufs"}"#,
-            r#"{"type": "zfs_member"}"#,
-            r#"{"type": "bcachefs"}"#,
-            r#"{"type": "LVM2_member", "device_size": 999999999999}"#,
-            r#"{"type": "swap", "version": "0", "size_bytes": 999999999999}"#,
-            r#"{"type": "iso9660", "size_bytes": 999999999999}"#,
-            r#"{"type": "linux_raid_member", "metadata": "1.2", "data_offset_bytes": 1048576, "data_size_bytes": 0}"#,
-            "null",
-        ] {
-            assert!(problems(&dump(28 * M, c, "")).is_empty(), "{c}");
-        }
-        let v = parse(&format!(
-            r#"{{"storage": {{"disks": [{{"name": "sr0", "size_bytes": 0, "content": {}}}]}}}}"#,
-            ext4(4096)
-        ))
-        .unwrap();
-        assert!(problems(&v).is_empty());
-        let v = parse(&format!(r#"{{"storage": {{"disks": [{{"name": "ram0", "kind": "ram", "size_bytes": 4096, "content": {}}}]}}}}"#, ext4(4096))).unwrap();
-        assert!(problems(&v).is_empty());
+    /// One whose single group of 32 MiB is past its 16 MiB, with CHANGES.
+    fn one_group(changes: &[(&str, &str)]) -> Value {
+        with(xfs(&[("ag_count", "1"), ("ag_blocks", "8192"), ("log_blocks", "1024")]), changes)
     }
 
-    /// ext-audit 011: a crafted dump whose sizes add or multiply past
-    /// 2^64 bytes (a LUKS2 segment's offset and size, an md member's data
-    /// offset and size, blocks times block size, a partition's sectors)
-    /// is held to the largest size there is, so it is reported, not
-    /// wrapped round to a small one (nor a panic in a debug build).
     #[test]
-    fn sizes_past_u64_are_too_big() {
-        let max = u64::MAX;
-        for c in [
-            format!(
-                r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "16777216", "size": "{max}"}}]}}"#
-            ),
-            format!(r#"{{"type": "crypto_LUKS", "data_offset_bytes": {max}}}"#),
-            format!(
-                r#"{{"type": "linux_raid_member", "metadata": "1.2", "data_offset_bytes": 1048576, "data_size_bytes": {max}}}"#
-            ),
-            format!(
-                r#"{{"type": "ext4", "block_size": 4096, "blocks": {}}}"#,
-                max / 2
-            ),
-        ] {
-            let p = problems(&dump(28 * M, &c, ""));
-            assert_eq!(p.len(), 1, "{c}: {p:?}");
-            assert_eq!(p[0].code, ProblemCode::LayoutInconsistent, "{c}");
-            assert!(
-                p[0].contains(&format!("({max} bytes), bigger than vda1 itself")),
-                "{}",
-                p[0]
-            );
-        }
-        // A partition of more sectors than bytes there are: the largest
-        // size, so what it holds fits.
-        let v = parse(&format!(
-            r#"{{"storage": {{"disks": [{{"name": "vda", "size_bytes": {}, "logical_sector_size": 4096, "content": null,
-                "partitions": [{{"name": "vda1", "sectors": {}, "content": {}}}]}}]}}}}"#,
-            32 * M,
-            max / 2,
-            ext4(4096)
-        ))
-        .unwrap();
-        assert!(problems(&v).is_empty());
-    }
-
-    /// What mkfs.xfs makes no XFS of, though every figure fits, is said with
-    /// the field named, whatever the device's size (the review of og2
-    /// c24ec14ded045932's fix: impossible AG, log and stripe sizes).
-    #[test]
-    fn an_xfs_no_mkfs_makes() {
-        // A 16 MiB XFS of 4 AGs, with KV in place of its own.
-        let xfs = |kv: &[(&str, &str)]| {
-            let mut f = vec![("block_size", "4096"), ("blocks", "4096"), ("ag_blocks", "1024"), ("log_blocks", "100"), ("size_bytes", "16777216")];
-            for &(k, v) in kv {
-                f.retain(|&(o, _)| o != k);
-                f.push((k, v));
-            }
-            let f: Vec<String> = f.iter().map(|(k, v)| format!(r#""{k}": {v}"#)).collect();
-            format!(r#"{{"type": "xfs", {}}}"#, f.join(", "))
-        };
-        assert!(problems(&dump(28 * M, &xfs(&[("stripe_unit", "16"), ("stripe_width", "48")]), "")).is_empty());
-        for part in [28 * M, 0] {
-            for (kv, what) in [
-                (&[("ag_blocks", "4097")][..], "ag_blocks 4097, more than its blocks 4096"),
-                (&[("log_blocks", "1025")], "log_blocks 1025, more than its ag_blocks 1024"),
-                (&[("stripe_unit", "16"), ("stripe_width", "24")], "stripe_width 24, which isn't a multiple of its stripe_unit 16"),
-                (&[("stripe_unit", "16"), ("stripe_width", "0")], "stripe_width 0, which isn't a multiple of its stripe_unit 16"),
-            ] {
-                let p = problems(&dump(part, &xfs(kv), ""));
-                assert_eq!(p.len(), 1, "{kv:?}: {p:?}");
-                assert_eq!(p[0].str_field("dev"), Some("vda1"));
-                assert!(p[0].starts_with(&format!("vda1: the dump's xfs has {what}: mkfs.xfs makes no such XFS")), "{}", p[0]);
-            }
-        }
-        // An external log's size has nothing to do with the AGs'; one AG of
-        // the whole; no stripe; an ext4 isn't asked.
-        for kv in [
-            &[("log_internal", "false"), ("log_blocks", "1025")][..],
-            &[("ag_blocks", "4096")],
-            &[("stripe_unit", "0"), ("stripe_width", "0")],
-        ] {
-            assert!(problems(&dump(28 * M, &xfs(kv), "")).is_empty(), "{kv:?}");
-        }
-        let ext4 = r#"{"type": "ext4", "block_size": 4096, "blocks": 4096, "ag_blocks": 9999}"#;
-        assert!(problems(&dump(28 * M, ext4, "")).is_empty());
-    }
-
-    /// One allocation group bigger than its filesystem, as a superblock
-    /// whose dblocks was written smaller by hand has it, is made the
-    /// filesystem's size (commands.rs `xfs_group_past_fs`; the user's
-    /// decision of 2026-12-23), so it is no problem; more groups than one,
-    /// or none named, are refused as before.  The group load makes is held
-    /// to what mkfs.xfs makes of a group that size: the log in it, a whole
-    /// number of stripe units, 16 MiB at least.
-    #[test]
-    fn one_xfs_group_bigger_than_its_filesystem() {
-        // A 16 MiB XFS of one 32 MiB group, with KV in place of its own.
-        let xfs = |kv: &[(&str, &str)]| {
-            let mut f = vec![
-                ("block_size", "4096"),
-                ("blocks", "4096"),
-                ("ag_count", "1"),
-                ("ag_blocks", "8192"),
-                ("log_blocks", "1024"),
-                ("size_bytes", "16777216"),
-            ];
-            for &(k, v) in kv {
-                f.retain(|&(o, _)| o != k);
-                f.push((k, v));
-            }
-            let f: Vec<String> = f.iter().map(|(k, v)| format!(r#""{k}": {v}"#)).collect();
-            format!(r#"{{"type": "xfs", {}}}"#, f.join(", "))
-        };
-        for kv in [
-            &[("ag_count", r#""1""#)][..],
-            &[],
-            &[("stripe_unit", "16"), ("stripe_width", "32")],
-            &[("log_internal", "false"), ("log_blocks", "8000")],
-            // One group of exactly the filesystem.
-            &[("ag_blocks", "4096")],
-        ] {
-            assert!(problems(&dump(28 * M, &xfs(kv), "")).is_empty(), "{kv:?}");
-        }
-        let group = "one allocation group of ag_blocks 8192, more than its blocks";
-        for (kv, what) in [
-            (&[("ag_count", "2")][..], "ag_blocks 8192, more than its blocks 4096".to_string()),
-            (&[("ag_count", "null")], "ag_blocks 8192, more than its blocks 4096".into()),
-            (&[("log_blocks", "4097")], "log_blocks 4097, more than its blocks 4096".into()),
-            (
-                &[("blocks", "4100"), ("size_bytes", "16793600"), ("stripe_unit", "16"), ("stripe_width", "32")],
-                format!("{group} 4100, and those 4100 blocks, the group load makes, aren't a multiple of its stripe_unit 16"),
-            ),
-            (
-                &[("blocks", "4095"), ("size_bytes", "16773120")],
-                format!("{group} 4095, and those 4095 blocks, the group load makes, are under the 16 MiB mkfs.xfs makes a group of"),
-            ),
-            // A stripe width the stripe unit doesn't divide, as before.
-            (&[("stripe_unit", "16"), ("stripe_width", "24")], "stripe_width 24, which isn't a multiple of its stripe_unit 16".into()),
-        ] {
-            let p = problems(&dump(28 * M, &xfs(kv), ""));
-            assert_eq!(p.len(), 1, "{kv:?}: {p:?}");
-            assert_eq!(p[0].str_field("dev"), Some("vda1"));
-            assert!(p[0].starts_with(&format!("vda1: the dump's xfs has {what}: mkfs.xfs makes no such XFS")), "{}", p[0]);
-        }
-        // A group past 1 TiB isn't made the filesystem's size: a damaged
-        // superblock (F1 of the review of a2d4dc7c5).
-        let p = problems(&dump(28 * M, &xfs(&[("ag_blocks", "268435457")]), ""));
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].starts_with("vda1: the dump's xfs has ag_blocks 268435457, more than its blocks 4096: mkfs.xfs makes no such XFS; the dump is damaged"), "{}", p[0]);
-        // 1 TiB itself is.
-        assert!(problems(&dump(28 * M, &xfs(&[("ag_blocks", "268435456")]), "")).is_empty());
-    }
-
-    /// The dump marks whatever `problems` refuses, and nothing else (F4 of
-    /// 904f1d11's review): every XFS for its log or its counts, but not one in
-    /// a raw volume or a leftover under an MBR table, which load doesn't make
-    /// (finding 2 of d6823d906's), and every content bigger than its device,
-    /// there too.
-    #[test]
-    fn what_load_refuses_is_marked_in_the_dump() {
-        let xfs = |log: u64, more: &str| {
-            format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": 262144, "ag_count": 4, "ag_blocks": 65536, "log_blocks": {log}, "log_internal": true{more}}}"#)
-        };
-        let (big, fits) = (xfs(65530, ""), xfs(16384, ""));
-        let v = |disk: &str, part: &str, dm: &str, fstab: &str| {
-            parse(&format!(
-                r#"{{"storage": {{"disks": [{{"name": "sda", "size_bytes": 4294967296, "logical_sector_size": 512, "partition_table": {{"type": "dos"}}, "content": {disk},
-                    "partitions": [{part}]}}], "md_arrays": [], "dm_devices": [{dm}], "fstab": [{fstab}]}}}}"#
-            ))
-            .unwrap()
-        };
-        let part = |c: &str| format!(r#"{{"name": "sda1", "number": 1, "type": "0x83", "start_lba": 2048, "size_bytes": 2147483648, "content": {c}}}"#);
-        let geli = format!(r#"{{"name": "sda2", "size_bytes": 2147483648, "content": null, "geli": {{"provider": "sda2.eli", "provsize": 2147483136, "content": {big}}}}}"#);
-        let dm = |c: &str, more: &str| format!(r#"{{"name": "dm-0", "size_bytes": 2147483648, "content": {c}{more}}}"#);
-        let raw = dm(&big, r#", "raw_volume": {"image": "x"}"#);
-        let small = |v: &Value| parse(&v.compact().replace("2147483648", "536870912")).unwrap();
-        for (what, v, n) in [
-            ("a partition", v("null", &part(&big), "", ""), 1),
-            ("a partition, GELI, an LV", v("null", &format!("{}, {geli}", part(&big)), &dm(&big, ""), ""), 3),
-            ("a raw volume", v("null", &part(&fits), &raw, ""), 0),
-            ("a leftover", v(&big, &part(&fits), "", ""), 0),
-            // fstab names the whole disk: load makes what is on it.
-            ("no leftover", v(&big, &part(&fits), "", r#"{"file": "/x", "resolves_to": "sda"}"#), 1),
-            ("a leftover and a raw volume beside a partition", v(&big, &part(&big), &raw, ""), 1),
-            ("a stripe width", v("null", &part(&xfs(16384, r#", "stripe_unit": 16, "stripe_width": 24"#)), "", ""), 1),
-            ("an external log", v("null", &part(&big.replace("true", "false")), "", ""), 0),
-            ("one that fits", v(&fits, &part(&fits), &dm(&fits, ""), ""), 0),
-            // On a partition or an LV of 512 MiB.
-            ("one bigger than its device", small(&v("null", &part(&fits), "", "")), 1),
-            ("its log too", small(&v("null", &part(&big), "", "")), 2),
-            ("one bigger than its raw volume", small(&v("null", "", &raw, "")), 1),
-        ] {
-            let t = crate::testutil::Tree::new("sizes-warn");
-            let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-            warn(&s, &v);
-            let marks: Vec<String> =
-                s.restore_refused().unwrap_or_default().iter().map(|m| m.get_str("text").unwrap().to_string()).collect();
-            let load: Vec<String> =
-                problems(&v).iter().map(|p| format!("{}; bko-holt load refuses this layout; its files are backed up as usual", p.text)).collect();
-            assert_eq!((marks.len(), &marks), (n, &load), "{what}");
-        }
-    }
-
-    /// What load doesn't make (`unmade`) is held to its device's size alone,
-    /// as any other: an XFS not to what mkfs.xfs makes, and numbers in it that
-    /// no device has don't refuse the layout, but for the size they say (what
-    /// a thin pool's data shows, not for that either).
-    /// Beside each, the same on the same device, but one that load does make.
-    #[test]
-    fn what_load_doesnt_make_is_held_to_its_devices_size_alone() {
-        let disks = |d: &str| format!(r#""disks": [{d}]"#);
-        let dms = |d: &str| disks("") + &format!(r#", "dm_devices": [{d}]"#);
-        let part = |more: &str| disks(&format!(r#"{{"name": "sda", "size_bytes": 1073741824, "content": null, "partition_table": {{"type": "gpt"}}, "partitions": [{{"name": "sda1", "size_bytes": 536870912, "content": C{more}}}]}}"#));
-        let mbr = disks(r#"{"name": "sda", "size_bytes": 536870912, "content": C, "partition_table": {"type": "dos"}, "partitions": [{"name": "sda1", "number": 1, "type": "0x83", "start_lba": 2048, "sectors": 2048, "content": null}]}"#);
-        let mounted = format!(r#"{mbr}, "mounts": [{{"device": "sda", "target": "/x"}}]"#);
-        let zd = |link: &str, own: &str, part: &str| disks(&format!(r#"{{"name": "zd0", "size_bytes": 536870912, "links": ["{link}"], "content": {own}, "partitions": [{{"name": "zd0p1", "size_bytes": 536870912, "content": {part}}}]}}"#));
-        let lv = |more: &str| dms(&format!(r#"{{"name": "dm-0", "size_bytes": 536870912, "content": C{more}}}"#));
-        let crypt = |key: &str| lv(r#", "dm": {"dm_name": "tmp", "target": "crypt", "crypt_type": "PLAIN"}"#) + &format!(r#", "crypttab": [{{"name": "tmp", "key_file": "{key}", "options": ["plain", "tmp=xfs"]}}]"#);
-        let verity = r#", "dm": {"dm_name": "usr", "target": "verity", "crypt_type": "VERITY"}"#;
-        let layer = |l: &str| lv(&format!(r#", "dm": {{"target": "lvm", "vg": "g", "lv": "p", "lv_layer": "{l}"}}"#));
-        let zvol = "/dev/zvol/tank/vm";
-        let gnomeos = r#", "boot": {"sysupdate": {"gnomeos": {}}}"#;
-        let xfs = |blocks: u64, log: u64| format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": {blocks}, "ag_count": 4, "ag_blocks": {}, "log_blocks": {log}, "log_internal": true}}"#, blocks / 4);
-        let ext4 = |more: &str| format!(r#"{{"type": "ext4", "block_size": 4096, "blocks": 262144{more}}}"#);
-        // Each with whether it is bigger than its device of 512 MiB, whether
-        // mkfs.xfs makes none like it, and whether no device has a number of
-        // it: a log mkfs.xfs has no room for, a filesystem of 1 GiB, one of
-        // more bytes than there are, and one that fits by its size, but gives
-        // such a number too.
-        let contents = [
-            (xfs(65536, 16380), false, true, false),
-            (xfs(262_144, 2560), true, false, false),
-            (ext4(""), true, false, false),
-            (xfs(1 << 60, 2560), true, false, true),
-            (ext4(r#", "size_bytes": 4096, "reserved_blocks": 1152921504606846976"#), false, false, true),
-        ];
-        for (what, unmade, made, boot) in [
-            ("a raw volume", lv(r#", "raw_volume": {"image": "x"}"#), lv(r#", "raw_volume": null"#), ""),
-            ("a raw partition", part(r#", "raw_partition": {"image": "x"}"#), part(""), ""),
-            ("a zvol", zd(zvol, "C", "null"), zd("/dev/x", "C", "null"), ""),
-            ("a zvol's partition", zd(zvol, "null", "C"), zd("/dev/x", "null", "C"), ""),
-            ("a leftover", mbr, mounted, ""),
-            ("a thin pool's data", layer("tdata"), layer("real"), ""),
-            ("crypttab's /tmp", crypt("/dev/urandom"), crypt("/etc/key"), ""),
-            ("GNOME OS's /usr", lv(verity), lv(""), gnomeos),
-        ] {
-            for (c, big, odd, past) in &contents {
-                let v = |at: &str| parse(&format!(r#"{{"storage": {{{}}}{boot}}}"#, at.replace('C', c))).unwrap();
-                let judged = |v: &Value| {
-                    let t = crate::testutil::Tree::new("sizes-unmade");
-                    let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-                    warn(&s, v);
-                    let p = problems(v);
-                    assert_eq!(p.len(), s.restore_refused().map_or(0, |r| r.len()), "{what}: {c}");
-                    let of = |says: &str| p.iter().filter(|p| p.contains(says)).count();
-                    let (size, mkfs) = (of(", bigger than "), of("mkfs.xfs"));
-                    assert_eq!(p.len(), size + mkfs, "{what}: {c}: {p:?}");
-                    (size == 1, mkfs == 1, crate::load::layout::impossible_numbers(v).is_some())
-                };
-                let big_there = *big && what != "a thin pool's data";
-                assert_eq!(judged(&v(&unmade)), (big_there, false, false), "{what}: {c}");
-                assert_eq!(judged(&v(&made)), (*big, *odd, *past), "{what}, made: {c}");
-            }
-        }
-        // What format makes nothing of for its kind: NTFS and exFAT, swap on
-        // a system other than Linux, and the FAT of an ESP kept as bytes
-        // (over which it makes any other filesystem the dump found there).
-        // Each is held to its size, a number of it no device has to nothing.
-        let esp = r#", "esp_image": []"#;
-        let freebsd = r#", "os": {"family": "freebsd"}"#;
-        for (kind, more, os, made) in [
-            ("ntfs", "", "", false),
-            ("exfat", "", "", false),
-            ("swap", "", "", true),
-            ("swap", "", freebsd, false),
-            ("vfat", "", "", true),
-            ("vfat", esp, "", false),
-            ("xfs", esp, freebsd, true),
-        ] {
-            for (size, n) in [(536_870_912, 0), (1_073_741_824, 1)] {
-                let c = format!(r#"{{"type": "{kind}", "size_bytes": {size}, "offset": 1152921504606846976}}"#);
-                let v = parse(&format!(r#"{{"storage": {{{}}}{os}}}"#, part(more).replace('C', &c))).unwrap();
-                assert_eq!(
-                    (problems(&v).len(), crate::load::layout::impossible_numbers(&v).is_some()),
-                    (n, made),
-                    "{c}{more}{os}"
-                );
-            }
-        }
-    }
-
-    /// A thin pool's own devices show the thin LV written first into it, which
-    /// is bigger than the pool where the pool promises more than it has: they
-    /// are held to no size, by load, by the dump's marks or by what dump asks
-    /// load of a disk's older table (trial.rs).  That is its _tdata, _tmeta,
-    /// -tpool and the pool LV, and the raid1 images under them.  The thin LV
-    /// itself is held to its own size, and so is every other LV.
-    #[test]
-    fn a_thin_pools_own_devices_are_held_to_no_size() {
-        // Name, LV, layer, holders and GiB of vg0's: raid1 images under the
-        // pool's data and under an LV in no pool, the pool's devices, a thin LV
-        // and a thick snapshot's hidden origin.
-        let stack = |thin: u64| {
-            [
-                ("dm-0", "pool_tdata_rimage_0", "", "dm-2", 1, true),
-                ("dm-1", "pool_tmeta", "tmeta", "dm-3", 1, true),
-                ("dm-2", "pool_tdata", "tdata", "dm-3", 1, true),
-                ("dm-3", "pool-tpool", "tpool", "dm-4", 1, true),
-                ("dm-4", "pool", "pool", "", 1, true),
-                ("dm-5", "thin", "", "", thin, false),
-                ("dm-6", "r_rimage_0", "", "dm-7", 1, false),
-                ("dm-7", "r", "", "", 1, false),
-                ("dm-8", "data-real", "real", "dm-9", 1, false),
-            ]
-        };
-        const G: u64 = 1 << 30;
-        let kinds = [
-            format!(r#"{{"type": "ext4", "block_size": 4096, "blocks": {0}, "size_bytes": {1}}}"#, 2 * G / 4096, 2 * G),
-            format!(r#"{{"type": "xfs", "block_size": 4096, "blocks": {0}, "size_bytes": {1}, "ag_count": 4, "ag_blocks": {2}, "log_blocks": 2560, "log_internal": true}}"#, 2 * G / 4096, 2 * G, G / 8192),
-            format!(r#"{{"type": "btrfs", "total_bytes": {0}, "num_devices": 1, "device": {{"devid": 1, "total_bytes": {0}}}}}"#, 2 * G),
-            format!(r#"{{"type": "swap", "version": "1", "size_bytes": {}}}"#, 2 * G),
-            format!(r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "16777216", "size": "{}"}}]}}"#, 2 * G - (16 << 20)),
-            format!(r#"{{"type": "linux_raid_member", "metadata": "1.2", "data_offset_bytes": 1048576, "data_size_bytes": {}}}"#, 2 * G - M),
-        ];
-        for c in &kinds {
-            for (thin, pool_alone) in [(2, true), (2, false), (1, false)] {
-                let (mut dms, mut want) = (Vec::new(), Vec::new());
-                for (name, lv, layer, holder, gib, own) in stack(thin) {
-                    if pool_alone && !own && name != "dm-5" {
-                        continue;
-                    }
-                    let q = |s: &str| if s.is_empty() { String::new() } else { format!("\"{s}\"") };
-                    let layer = if layer.is_empty() { "null".into() } else { q(layer) };
-                    dms.push(format!(
-                        r#"{{"name": "{name}", "size_bytes": {}, "holders": [{}], "content": {c}, "dm": {{"dm_name": "vg0-{lv}", "target": "lvm", "vg": "vg0", "lv": "{lv}", "lv_layer": {layer}}}}}"#,
-                        gib * G,
-                        q(holder)
-                    ));
-                    if !own && gib < 2 {
-                        want.push(format!("{name} (vg0-{lv})"));
-                    }
-                }
-                let v = parse(&format!(r#"{{"storage": {{"disks": [], "dm_devices": [{}]}}}}"#, dms.join(", "))).unwrap();
-                let p = problems(&v);
-                let got: Vec<&str> = p.iter().filter_map(|p| p.str_field("dev")).collect();
-                assert_eq!(got, want, "{thin} GiB, {c}");
-                assert!(p.iter().all(|p| p.contains(", bigger than ")), "{p:?}");
-                let t = crate::testutil::Tree::new("sizes-thin-pool");
-                let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-                warn(&s, &v);
-                assert_eq!(s.restore_refused().map_or(0, |r| r.len()), want.len(), "{thin} GiB, {c}");
-                if pool_alone {
-                    // (A made-up LV: load has nothing that makes it.)
-                    let said = crate::load::trial::says(v.get("storage").unwrap().clone()).unwrap();
-                    assert!(!said.refuses.iter().any(|r| r.contains(", bigger than ")), "{c}: {said:?}");
-                }
-            }
-        }
-    }
-
-    /// An internal log more than mkfs.xfs makes room for in the group it
-    /// puts it in (commands.rs `xfs_log_room`; F2 of the review of
-    /// a2d4dc7c5): the most mkfs.xfs 6.13.0 and 6.18.0 take is no problem,
-    /// and a block more is refused here, before the wipe, not by mkfs.xfs
-    /// after it.
-    #[test]
-    fn an_xfs_log_mkfs_makes_no_room_for() {
-        // A 16 MiB XFS of one group, crc, finobt and reflink, sectors and
-        // inodes of 512 bytes, its log the most mkfs.xfs takes, with KV in
-        // place of its own.
-        let xfs = |kv: &[(&str, &str)]| {
-            let mut f = vec![
-                ("block_size", "4096"),
-                ("blocks", "4096"),
-                ("ag_count", "1"),
-                ("ag_blocks", "4096"),
-                ("sector_size", "512"),
-                ("inode_size", "512"),
-                ("log_blocks", "4053"),
-                ("size_bytes", "16777216"),
-                ("features", r#"["crc", "finobt", "reflink", "sparse"]"#),
-            ];
-            for &(k, v) in kv {
-                f.retain(|&(o, _)| o != k);
-                f.push((k, v));
-            }
-            let f: Vec<String> = f.iter().map(|(k, v)| format!(r#""{k}": {v}"#)).collect();
-            format!(r#"{{"type": "xfs", {}}}"#, f.join(", "))
-        };
-        // Four groups of 16 MiB; two of 32 MiB, the second 20 MiB; one of
-        // 32 MiB and a 10 MiB one mkfs.xfs leaves out.
-        let four = [("blocks", "16384"), ("size_bytes", "67108864"), ("ag_count", "4")];
-        let two = [("blocks", "13312"), ("size_bytes", "54525952"), ("ag_count", "2"), ("ag_blocks", "8192")];
-        let stub = [("blocks", "10752"), ("size_bytes", "44040192"), ("ag_count", "2"), ("ag_blocks", "8192")];
-        let with = |base: &[(&'static str, &'static str)], log: &'static str| {
-            let mut kv = base.to_vec();
-            kv.push(("log_blocks", log));
-            xfs(&kv)
-        };
-        for c in [
+    fn xfs_counts_that_fit() {
+        // autorewritten
+        for content in [
             xfs(&[]),
-            // One group past its filesystem: made its size, the same room.
-            xfs(&[("ag_blocks", "8192")]),
-            // A 1 MiB stripe unit: twice it for the root inode chunk.
-            xfs(&[("stripe_unit", "256"), ("stripe_width", "512"), ("log_blocks", "3573")]),
-            with(&four, "4085"),
-            with(&two, "5114"),
-            with(&stub, "8149"),
-            // An external log is no group's.
-            xfs(&[("log_internal", "false"), ("log_blocks", "4096")]),
+            xfs(&[("ag_blocks", "4096")]),
+            xfs(&[("stripe_unit", "16"), ("stripe_width", "48")]),
+            xfs(&[("stripe_unit", "16"), ("stripe_width", "16")]),
+            xfs(&[("stripe_unit", "0"), ("stripe_width", "24")]),
+            xfs(&[("stripe_unit", "16")]),
+            // Not a group's: an external log.
+            xfs(&[("log_internal", "false"), ("log_blocks", "9999")]),
+            // A count of 0 is none.
+            xfs(&[("blocks", "0")]),
+            xfs(&[("ag_blocks", "0"), ("log_blocks", "9999")]),
+            // One group past its filesystem is made the filesystem's size, up
+            // to a group of 1 TiB.
+            one_group(&[]),
+            one_group(&[("ag_blocks", "268435456")]),
+            one_group(&[("stripe_unit", "16"), ("stripe_width", "32")]),
+            one_group(&[("log_internal", "false"), ("log_blocks", "9999")]),
+            // Not an XFS.
+            xfs(&[("type", r#""ext4""#), ("ag_blocks", "9999")]),
+            xfs(&[("type", "null"), ("ag_blocks", "9999")]),
         ] {
-            assert!(problems(&dump(0, &c, "")).is_empty(), "{c}");
-        }
-        // The most it takes, one less than the log, in group 0 of 1.
-        let room = |n: u64, ag: u64| {
-            format!("an internal log of log_blocks {n}, more than the {} blocks mkfs.xfs makes room for in group 0 of 1, the one it puts the log in: {ag} blocks less its headers, reserves and the root directory's inode chunk", n - 1)
-        };
-        for (c, what) in [
-            (xfs(&[("log_blocks", "4054")]), room(4054, 4096)),
-            (xfs(&[("stripe_unit", "256"), ("stripe_width", "512"), ("log_blocks", "3574")]), room(3574, 4096)),
-            (with(&four, "4086"), "an internal log of log_blocks 4086, more than the 4085 blocks mkfs.xfs makes room for in group 2 of 4, the one it puts the log in: 4096 blocks less its headers and reserves".into()),
-            (with(&two, "5115"), "an internal log of log_blocks 5115, more than the 5114 blocks past the headers of group 1 of 2, the one mkfs.xfs puts the log in: the short last group, of 5120 blocks".into()),
-            (with(&stub, "8150"), room(8150, 8192)),
-        ] {
-            for part in [64 * M, 0] {
-                let p = problems(&dump(part, &c, ""));
-                assert_eq!(p.len(), 1, "{c}: {p:?}");
-                assert_eq!(p[0].str_field("dev"), Some("vda1"));
-                assert!(
-                    p[0].starts_with(&format!("vda1: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped")),
-                    "{}",
-                    p[0]
-                );
-            }
+            assert_eq!(xfs_counts("vda1", &content), None, "{}", content.compact());
         }
     }
 
-    /// A volume group whose sizes load can't work with: a thin LV without
-    /// the extent size, and extents that together are past 2^64 bytes, each
-    /// said with the group, the LV and the field.
     #[test]
-    fn a_volume_group_load_cant_count() {
-        let vg = |ext: &str, segs: &str, pvs: &str| {
-            parse(&format!(
-                r#"{{"name": "vg0", {ext} "physical_volumes": [{pvs}],
-                    "logical_volumes": [{{"name": "lv", "segments": [{segs}]}}]}}"#
-            ))
-            .unwrap()
-        };
-        let e = r#""extent_size_bytes": 4194304,"#;
-        let seg = |kind: &str, n: u64| format!(r#"{{"type": "{kind}", "extent_count": {n}}}"#);
-        let pv = |n: u64| format!(r#"{{"name": "/dev/vda2", "pe_count": {n}}}"#);
-        assert_eq!(vg_impossible(&vg(e, &seg("striped", 1 << 30), &pv(1 << 30))), None);
-        assert_eq!(vg_impossible(&vg("", &seg("striped", 100), &pv(100))), None);
-        // Each 2^63 bytes in extents of 4 MiB: two are past 2^64.
-        let half = 1u64 << 41;
-        for (ext, segs, pvs, what) in [
-            ("", seg("thin-pool", 100), pv(100), "the dump doesn't give vg0's extent size (extent_size_bytes), so the size of vg0/lv isn't known"),
-            ("", seg("thin", 100), pv(100), "the dump doesn't give vg0's extent size"),
-            (e, format!("{0}, {0}", seg("linear", half)), pv(1), "the extent_count of vg0/lv's segments together is past 2^64 bytes"),
-            (e, seg("striped", 1), format!("{0}, {0}", pv(half)), "the pe_count of vg0's physical volumes together is past 2^64 bytes"),
+    fn xfs_counts_no_mkfs_makes() {
+        // autorewritten
+        let group = "one allocation group of ag_blocks 8192, more than its blocks";
+        let made = "blocks, the group load makes,";
+        let width_24 = "stripe_width 24, which isn't a multiple of its stripe_unit 16";
+        let stripes_24 = [("stripe_unit", "16"), ("stripe_width", "24")];
+        for (content, what) in [
+            (xfs(&[("ag_blocks", "4097")]), "ag_blocks 4097, more than its blocks 4096".to_string()),
+            (xfs(&[("log_blocks", "1025")]), "log_blocks 1025, more than its ag_blocks 1024".into()),
+            (xfs(&[("log_blocks", "1025"), ("log_internal", "true")]), "log_blocks 1025, more than its ag_blocks 1024".into()),
+            (xfs(&stripes_24), width_24.into()),
+            (xfs(&[("stripe_unit", "16"), ("stripe_width", "0")]), "stripe_width 0, which isn't a multiple of its stripe_unit 16".into()),
+            // The first of several: the group, the log, the stripes.
+            (with(xfs(&stripes_24), &[("ag_blocks", "4097"), ("log_blocks", "4098")]), "ag_blocks 4097, more than its blocks 4096".into()),
+            (with(xfs(&stripes_24), &[("log_blocks", "1025")]), "log_blocks 1025, more than its ag_blocks 1024".into()),
+            // A group past its filesystem that isn't the only one, or isn't
+            // known to be, or is past 1 TiB (a damaged superblock).
+            (one_group(&[("ag_count", "2")]), "ag_blocks 8192, more than its blocks 4096".into()),
+            (one_group(&[("ag_count", "null")]), "ag_blocks 8192, more than its blocks 4096".into()),
+            (one_group(&[("ag_blocks", "268435457")]), "ag_blocks 268435457, more than its blocks 4096".into()),
+            // The only one, which is made the filesystem's size.
+            (one_group(&[("log_blocks", "4097")]), "log_blocks 4097, more than its blocks 4096".into()),
+            (one_group(&stripes_24), width_24.into()),
+            (
+                one_group(&[("blocks", "4100"), ("stripe_unit", "16"), ("stripe_width", "32")]),
+                format!("{group} 4100, and those 4100 {made} aren't a multiple of its stripe_unit 16"),
+            ),
+            (
+                one_group(&[("blocks", "4095")]),
+                format!("{group} 4095, and those 4095 {made} are under the 16 MiB mkfs.xfs makes a group of"),
+            ),
+            // The first of several: the log, the stripes, their unit, 16 MiB.
+            (with(one_group(&stripes_24), &[("blocks", "4095"), ("log_blocks", "4096")]), "log_blocks 4096, more than its blocks 4095".into()),
+            (with(one_group(&stripes_24), &[("blocks", "4095")]), width_24.into()),
+            (
+                one_group(&[("blocks", "4095"), ("stripe_unit", "16")]),
+                format!("{group} 4095, and those 4095 {made} aren't a multiple of its stripe_unit 16"),
+            ),
         ] {
-            let w = vg_impossible(&vg(ext, &segs, &pvs)).unwrap_or_default();
-            assert!(w.starts_with(what), "{w}");
-        }
-        // Two LVs' striped extents together.
-        let two = parse(&format!(
-            r#"{{"name": "vg0", "extent_size_bytes": 4194304, "logical_volumes": [
-                {{"name": "a", "segments": [{0}]}}, {{"name": "b", "segments": [{0}]}}]}}"#,
-            seg("striped", half)
-        ))
-        .unwrap();
-        let w = vg_impossible(&two).unwrap_or_default();
-        assert!(w.starts_with("the extent_count of vg0's logical volumes together is past 2^64 bytes"), "{w}");
-    }
-
-    /// A partition that ends past where its target's table lets it is
-    /// refused: on MBR the disk's end; on GPT the last usable LBA sfdisk
-    /// gives the table there (the dump's on a target the source's size,
-    /// else sfdisk's own before the backup's entries and header).  So is a
-    /// GPT whose last usable LBA is past sfdisk's own.  A target that holds
-    /// them takes them, and the big disks are as fine.
-    #[test]
-    fn a_partition_past_the_target() {
-        // sda (DISK bytes of SS-byte sectors, partition table TABLE) with
-        // sda1 SECTORS long from START, onto a target of TARGET bytes whose
-        // table ends at NEW_END (`Mapping::new_end`).
-        let of = |table: &str, disk: u64, ss: u64, start: u64, sectors: u64, target: u64, new_end: Option<u64>| {
-            let l = crate::load::layout::Layout::from_json(
-                parse(&format!(
-                    r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}},
-                        "storage": {{"disks": [{{"name": "sda", "size_bytes": {disk}, "logical_sector_size": {ss}, "partition_table": {table},
-                          "partitions": [{{"name": "sda1", "number": 1, "start_lba": {start}, "sectors": {sectors}, "type": "x"}}]}}]}}}}"#
-                ))
-                .unwrap(),
-            )
-            .unwrap();
-            past_target(&l, &[("sda".into(), "/dev/sdq".into(), target, new_end)])
-        };
-        let end = "the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it";
-        for (disk, ss) in [(32 * M, 512), (16 << 40, 512), (16 << 40, 4096), (1 << 50, 512), (1 << 50, 4096)] {
-            let (total, more) = (disk / ss, Some(disk + (1 << 20)));
-            // MBR: to the disk's last sector.
-            let dos = r#"{"type": "dos"}"#;
-            let all = total - 2048;
-            assert!(of(dos, disk, ss, 2048, all, disk, None).is_empty(), "{disk} {ss}");
-            let p = of(dos, disk, ss, 2048, all + 1, disk, None);
-            assert_eq!(p.len(), 1, "{disk} {ss}");
-            assert_eq!(p[0].str_field("dev"), Some("sda1"));
-            assert!(
-                p[0].starts_with(&format!("sda -> /dev/sdq: the dump's partition sda1 has {} sectors from sector 2048, which end past the end of the disk", all + 1)),
-                "{}",
-                p[0]
-            );
-            assert!(of(dos, disk, ss, 2048, all + 1, disk + ss, Some(disk + ss)).is_empty());
-            // A target smaller than the source is refused as that.
-            assert!(of(dos, disk, ss, 2048, all, disk - ss, None).is_empty());
-
-            // GPT with no last usable LBA in the dump: sfdisk's own, before
-            // the backup's 16 KiB of entries and its header.
-            let gpt = r#"{"type": "gpt"}"#;
-            let entries = 16384 / ss;
-            let own = total - 2 - entries;
-            let all = own + 1 - 2048;
-            assert!(of(gpt, disk, ss, 2048, all, disk, None).is_empty(), "{disk} {ss}");
-            let p = of(gpt, disk, ss, 2048, all + 1, disk, None);
-            assert_eq!(p.len(), 1, "{disk} {ss}");
-            assert_eq!(p[0].str_field("dev"), Some("sda1"));
             assert_eq!(
-                p[0].text,
-                format!(
-                    "sda -> /dev/sdq: the dump's partition sda1 has {} sectors from sector 2048, which end past the last its GPT can use here (sector {own}: {total} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries): {end}",
-                    all + 1
-                )
-            );
-            // A target a sector bigger moves the backup a sector on.
-            assert!(of(gpt, disk, ss, 2048, all + 1, disk + ss, Some(disk + ss)).is_empty());
-            assert_eq!(of(gpt, disk, ss, 2048, all + 2, disk + ss, Some(disk + ss)).len(), 1);
-
-            // The dump's last usable LBA, kept on a target the same size.
-            let last = own - 7;
-            let kept = format!(r#"{{"type": "gpt", "last_usable_lba": {last}, "entry_count": 128, "backup_lba": {}}}"#, total - 1);
-            let all = last + 1 - 2048;
-            assert!(of(&kept, disk, ss, 2048, all, disk, None).is_empty());
-            let p = of(&kept, disk, ss, 2048, all + 1, disk, None);
-            assert_eq!(p.len(), 1, "{p:?}");
-            assert!(
-                p[0].ends_with(&format!(
-                    "which end past the last its GPT can use here (sector {last}, the dump's last usable LBA, which a target of the source's size keeps): {end}"
+                xfs_counts("dm-0 (vg0-x)", &content),
+                Some(format!(
+                    "dm-0 (vg0-x): the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
                 )),
                 "{}",
-                p[0]
+                content.compact()
             );
-            // On a bigger one the table keeps the source's tail past it.
-            assert!(of(&kept, disk, ss, 2048, all + 1, disk + (1 << 20), more).is_empty());
-
-            // A last usable LBA past sfdisk's own: no table on a target the
-            // same size, whatever its partitions; a bigger one takes it.
-            let past = format!(r#"{{"type": "gpt", "last_usable_lba": {}, "entry_count": 128}}"#, own + 1);
-            let p = of(&past, disk, ss, 2048, 2048, disk, None);
-            assert_eq!(p.len(), 1, "{p:?}");
-            assert_eq!(p[0].str_field("disk"), Some("sda"));
-            assert_eq!(p[0].field("last_usable_lba").and_then(Value::as_u64), Some(own + 1));
-            assert_eq!(
-                p[0].text,
-                format!(
-                    "sda -> /dev/sdq: the dump's GPT ends its usable sectors at {}, past {own}, the last sfdisk gives a GPT of 128 entries here ({total} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
-                    own + 1
-                )
-            );
-            assert_eq!(of(&past, disk, ss, 2048, all + 9, disk, None).len(), 1);
-            assert!(of(&past, disk, ss, 2048, 2048, disk + (1 << 20), more).is_empty());
         }
-        // The og2 review's case (util-linux 2.41.5: "The last usable GPT
-        // sector is 65502, but 65530 is requested"): 32 MiB, the dump's last
-        // usable LBA 65502, sda1 to sector 65530, in the backup's entries.
-        let gpt = r#"{"type": "gpt", "last_usable_lba": 65502, "entry_count": 128, "backup_lba": 65535}"#;
-        let p = of(gpt, 32 * M, 512, 2048, 63483, 32 * M, None);
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].contains("63483 sectors from sector 2048, which end past the last its GPT can use here (sector 65502,"), "{}", p[0]);
-        // Fewer entries: less of the end is the backup's (4 of them, one
-        // sector: sfdisk's own last usable LBA is 65533).
-        let four = r#"{"type": "gpt", "entry_count": 4}"#;
-        assert!(of(four, 32 * M, 512, 2048, 65534 - 2048, 32 * M, None).is_empty());
-        assert_eq!(of(four, 32 * M, 512, 2048, 65535 - 2048, 32 * M, None).len(), 1);
-        // A partition with no name: its number, in the text and the JSON,
-        // no empty dev.
-        let l = crate::load::layout::Layout::from_json(
-            parse(
-                r#"{"format": "bko-holt", "schema": 1, "os": {"id": "debian", "version_id": "13"},
-                    "storage": {"disks": [{"name": "sda", "size_bytes": 33554432, "logical_sector_size": 512, "partition_table": {"type": "dos"},
-                      "partitions": [{"name": "", "number": 1, "start_lba": 2048, "sectors": 65535, "type": "0x83"}]}]}}"#,
-            )
-            .unwrap(),
+    }
+
+    /// The biggest log that mkfs.xfs 6.13.0 and 6.18.0 take in the group they
+    /// put it in is no problem, and a block more is refused, before the wipe.
+    #[test]
+    fn an_xfs_log_mkfs_makes_no_room_for() {
+        // autorewritten
+        let features = ("features", r#"["crc", "finobt", "reflink", "sparse"]"#);
+        let of = |blocks, groups, ag| xfs(&[("blocks", blocks), ("ag_count", groups), ("ag_blocks", ag), features]);
+        let log_of = |content: &Value, blocks: u64| with(content.clone(), &[("log_blocks", &blocks.to_string())]);
+        let in_group_0 = |blocks| format!("group 0 of 1, the one it puts the log in: {blocks} blocks less its headers, reserves and the root directory's inode chunk");
+        let makes_room = "blocks mkfs.xfs makes room for in";
+        // Two groups of 8192 blocks, but the last has only 5120.
+        let short_last = || of("13312", "2", "8192");
+        let past_short_last = "blocks past the headers of group 1 of 2, the one mkfs.xfs puts the log in: the short last group, of 5120 blocks";
+        let refusal = |log: u64, most: u64, what: &str| {
+            Some(format!(
+                "vda1: the dump's xfs has an internal log of log_blocks {log}, more than the {most} {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped; the dump is damaged, or an older mkfs.xfs or xfs_growfs left the XFS so; load can't make it again"
+            ))
+        };
+        for (content, most, what) in [
+            (of("4096", "1", "4096"), 4053, format!("{makes_room} {}", in_group_0(4096))),
+            // One group past its filesystem, made its size.
+            (of("4096", "1", "8192"), 4053, format!("{makes_room} {}", in_group_0(4096))),
+            // A 1 MiB stripe unit: twice it for the root inode chunk.
+            (
+                with(of("4096", "1", "4096"), &[("stripe_unit", "256"), ("stripe_width", "512")]),
+                3573,
+                format!("{makes_room} {}", in_group_0(4096)),
+            ),
+            // A last group of 10 MiB, which mkfs.xfs leaves out.
+            (of("10752", "2", "8192"), 8149, format!("{makes_room} {}", in_group_0(8192))),
+            (
+                of("16384", "4", "4096"),
+                4085,
+                format!("{makes_room} group 2 of 4, the one it puts the log in: 4096 blocks less its headers and reserves"),
+            ),
+            (short_last(), 5114, past_short_last.into()),
+        ] {
+            assert_eq!(xfs_counts("vda1", &log_of(&content, most)), None, "{what}");
+            assert_eq!(xfs_counts("vda1", &log_of(&content, most + 1)), refusal(most + 1, most, &what));
+            let external = with(log_of(&content, most + 1), &[("log_internal", "false")]);
+            assert_eq!(xfs_counts("vda1", &external), None, "{what}");
+        }
+        // In the short last one, a log is held first to what mkfs.xfs makes
+        // room for in a whole one.
+        let whole = format!("{makes_room} group 1 of 2, the one it puts the log in: 8192 blocks less its headers and reserves");
+        for (log, most, what) in [(8181, 5114, past_short_last), (8182, 8181, &whole)] {
+            assert_eq!(xfs_counts("vda1", &log_of(&short_last(), log)), refusal(log, most, what));
+        }
+    }
+
+    // ---- Volume group sizes ----
+
+    /// The volume group vg0 with an extent size of EXTENT (JSON), the LVs LVS
+    /// (each a name and its segments' types and extents), and PVs of PVS
+    /// extents.
+    fn vg(extent: &str, lvs: &[(&str, &[(&str, u64)])], pvs: &[u64]) -> Value {
+        // autorewritten
+        let segment = |(kind, n): &(&str, u64)| format!(r#"{{"type": "{kind}", "extent_count": {n}}}"#);
+        let list = |items: Vec<String>| items.join(", ");
+        let lv = |(name, segments): &(&str, &[(&str, u64)])| {
+            format!(r#"{{"name": "{name}", "segments": [{}]}}"#, list(segments.iter().map(segment).collect()))
+        };
+        let pv = |n: &u64| format!(r#"{{"pe_count": {n}}}"#);
+        json(&format!(
+            r#"{{"name": "vg0", "extent_size_bytes": {extent}, "logical_volumes": [{}], "physical_volumes": [{}]}}"#,
+            list(lvs.iter().map(lv).collect()),
+            list(pvs.iter().map(pv).collect())
+        ))
+    }
+
+    /// Half of 2^64 bytes, in extents of 4 MiB.
+    const HALF: u64 = 1 << 41;
+
+    #[test]
+    fn volume_groups_load_can_count() {
+        // autorewritten
+        for group in [
+            json("{}"),
+            vg("4194304", &[("a", &[("striped", HALF), ("striped", HALF - 1)])], &[HALF, HALF - 1]),
+            // No extent size, and no thin LV that needs it.
+            vg("null", &[("a", &[("striped", 100)])], &[u64::MAX]),
+            // An extent size of 0 is one given.
+            vg("0", &[("a", &[("thin", 100)])], &[u64::MAX]),
+            // Only the striped segments of several LVs are added up.
+            vg("4194304", &[("a", &[("raid1", HALF)]), ("b", &[("thin", HALF)]), ("c", &[("striped", HALF)])], &[]),
+        ] {
+            assert_eq!(vg_impossible(&group), None, "{}", group.compact());
+        }
+    }
+
+    #[test]
+    fn volume_groups_load_cant_count() {
+        // autorewritten
+        let unknown = |lv: &str| {
+            format!("the dump doesn't give vg0's extent size (extent_size_bytes), so the size of vg0/{lv} isn't known")
+        };
+        let past = |what: &str| {
+            format!("the {what} together is past 2^64 bytes, which no disk has: the dump is damaged, or the group's metadata was")
+        };
+        let a_past: &[(&str, u64)] = &[("raid1", HALF), ("raid1", HALF)];
+        let half: &[(&str, u64)] = &[("striped", HALF)];
+        for (group, why) in [
+            (vg("null", &[("a", &[("striped", 1)]), ("p", &[("thin-pool", 1)])], &[]), unknown("p")),
+            (vg("null", &[("t", &[("striped", 1), ("thin", 1)])], &[]), unknown("t")),
+            (vg("4194304", &[("a", a_past)], &[]), past("extent_count of vg0/a's segments")),
+            (vg("4194304", &[("a", half), ("b", half)], &[]), past("extent_count of vg0's logical volumes")),
+            (vg("4194304", &[], &[HALF, HALF]), past("pe_count of vg0's physical volumes")),
+            // Counts past 2^64 themselves, whatever the size of an extent.
+            (vg("null", &[], &[u64::MAX, 1]), past("pe_count of vg0's physical volumes")),
+            (vg("0", &[], &[u64::MAX, 1]), past("pe_count of vg0's physical volumes")),
+            // The first of several: each LV in turn, all of them, the PVs.
+            (vg("null", &[("t", &[("thin", u64::MAX), ("thin", 1)])], &[]), unknown("t")),
+            (vg("null", &[("a", &[("raid1", u64::MAX), ("raid1", 1)]), ("t", &[("thin", 1)])], &[]), past("extent_count of vg0/a's segments")),
+            (vg("4194304", &[("b", half), ("c", half), ("a", a_past)], &[HALF, HALF]), past("extent_count of vg0/a's segments")),
+            (vg("4194304", &[("b", half), ("c", half)], &[HALF, HALF]), past("extent_count of vg0's logical volumes")),
+        ] {
+            assert_eq!(vg_impossible(&group), Some(why), "{}", group.compact());
+        }
+        // A group and an LV with no names.
+        let nameless = json(r#"{"logical_volumes": [{"segments": [{"type": "thin"}]}]}"#);
+        assert_eq!(
+            vg_impossible(&nameless).as_deref(),
+            Some("the dump doesn't give ?'s extent size (extent_size_bytes), so the size of ?/? isn't known")
+        );
+    }
+
+    // ---- Partitions past the target's table ----
+
+    /// A disk NAME of BYTES in sectors of SS bytes, with the partition table
+    /// TABLE (JSON) and PARTS, each a name, a number, a start and sectors.
+    fn disk(name: &str, bytes: u64, ss: u64, table: &str, parts: &[(&str, u32, u64, u64)]) -> Value {
+        // autorewritten
+        let parts: Vec<String> = parts
+            .iter()
+            .map(|(name, number, start, sectors)| {
+                format!(r#"{{"name": "{name}", "number": {number}, "start_lba": {start}, "sectors": {sectors}, "type": "0x83"}}"#)
+            })
+            .collect();
+        json(&format!(
+            r#"{{"name": "{name}", "size_bytes": {bytes}, "logical_sector_size": {ss}, "partition_table": {table}, "partitions": [{}]}}"#,
+            parts.join(", ")
+        ))
+    }
+
+    fn layout(disks: &[Value]) -> Layout {
+        Layout { v: json("{}"), disks: disks.iter().map(|d| disk_in(d).unwrap()).collect() }
+    }
+
+    /// `past_target` of the one disk D on /dev/sdq, of BYTES.  A bigger target
+    /// moves the table's end to its own.
+    fn onto(d: &Value, bytes: u64) -> Vec<Problem> {
+        let moved = (Some(bytes) != d.get_u64("size_bytes")).then_some(bytes);
+        past_target(&layout(std::slice::from_ref(d)), &[("sda".into(), "/dev/sdq".into(), bytes, moved)])
+    }
+
+    /// The problem of a partition of sda past END.
+    fn past_end(called: &str, start: u64, sectors: u64, end: &str) -> String {
+        format!(
+            "sda -> /dev/sdq: the dump's partition {called} has {sectors} sectors from sector {start}, which end past {end}: the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it"
         )
-        .unwrap();
-        let p = past_target(&l, &[("sda".into(), "/dev/sdq".into(), 32 * M, None)]);
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert_eq!(p[0].str_field("dev"), None);
-        assert_eq!(p[0].field("number").and_then(Value::as_u64), Some(1));
-        assert_eq!(p[0].str_field("disk"), Some("sda"));
-        assert!(p[0].to_string().contains("the dump's partition number 1 has 65535 sectors"), "{}", p[0]);
+    }
+
+    /// What is said of a partition that ends a sector past LAST, on a disk of
+    /// SIZE bytes in sectors of SS bytes with the partition table TABLE, onto a
+    /// target of TARGET bytes.  Asserts that one that ends at LAST fits there.
+    fn sector_more(size: u64, ss: u64, table: &str, last: u64, target: u64) -> String {
+        let to = |end: u64| disk("sda", size, ss, table, &[("sda1", 1, 40, end - 40 + 1)]);
+        assert_eq!(onto(&to(last), target), NONE, "{table} {size} {ss}: {last} on {target}");
+        let p = onto(&to(last + 1), target);
+        assert_eq!(p.len(), 1, "{table} {size} {ss}: {last} on {target}");
+        p[0].text.clone()
+    }
+
+    #[test]
+    fn an_mbr_partition_past_the_end_of_the_disk() {
+        // autorewritten
+        for (size, ss) in [(M, 512), (M, 4096), (16 << 40, 512), (1 << 50, 4096)] {
+            let n = size / ss;
+            for table in [r#"{"type": "dos"}"#, "null"] {
+                for (target, here) in [(size, n), (size + ss, n + 1), (size + ss - 1, n)] {
+                    assert_eq!(
+                        sector_more(size, ss, table, here - 1, target),
+                        past_end("sda1", 40, here - 40 + 1, &format!("the end of the disk ({n} sectors of {ss} bytes on the source, {here} here)"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gpt_partition_past_the_last_usable_sector() {
+        // autorewritten
+        // sfdisk's own last usable LBA, before the backup's entries (128 of
+        // them where the dump doesn't say) and header.
+        for (size, ss, table, entries) in [
+            (M, 512, r#"{"type": "gpt"}"#, 32),
+            (M, 4096, r#"{"type": "gpt"}"#, 4),
+            (16 << 40, 512, r#"{"type": "gpt"}"#, 32),
+            (M, 512, r#"{"type": "gpt", "entry_count": 4}"#, 1),
+        ] {
+            for target in [size, size + ss] {
+                let here = target / ss;
+                let last = here - 1 - entries - 1;
+                let end = format!("the last its GPT can use here (sector {last}: {here} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries)");
+                assert_eq!(sector_more(size, ss, table, last, target), past_end("sda1", 40, last - 40 + 2, &end));
+            }
+        }
+        // The dump's own, on a target of the source's size.
+        for last in [2000, 2014] {
+            let table = format!(r#"{{"type": "gpt", "last_usable_lba": {last}, "backup_lba": 2047}}"#);
+            let end = format!("the last its GPT can use here (sector {last}, the dump's last usable LBA, which a target of the source's size keeps)");
+            assert_eq!(sector_more(M, 512, &table, last, M), past_end("sda1", 40, last - 40 + 2, &end));
+            // On a bigger one that moves, and takes in what was past it.
+            assert_eq!(onto(&disk("sda", M, 512, &table, &[("sda1", 1, 40, last)]), 2 * M), NONE);
+        }
+        // A sector more isn't enough for that: the last usable LBA goes where
+        // the partition ends, and takes in its last sector.
+        let table = r#"{"type": "gpt", "last_usable_lba": 2000, "backup_lba": 2047}"#;
+        assert_eq!(onto(&disk("sda", M, 512, table, &[("sda1", 1, 40, 2010 - 40 + 1)]), M + 512), NONE);
+    }
+
+    /// A GPT whose last usable LBA is past sfdisk's own is no table at all on
+    /// a target of the source's size, whatever its partitions.
+    #[test]
+    fn a_gpt_that_ends_past_sfdisks_own_last_sector() {
+        // autorewritten
+        for (entries, count) in [("null", 128), ("128", 128), ("127", 127)] {
+            let table = format!(r#"{{"type": "gpt", "last_usable_lba": 2015, "entry_count": {entries}}}"#);
+            let d = disk("sda", M, 512, &table, &[("sda1", 1, 40, 8), ("sda2", 2, 48, 9999)]);
+            let text = format!("sda -> /dev/sdq: the dump's GPT ends its usable sectors at 2015, past 2014, the last sfdisk gives a GPT of {count} entries here (2048 sectors of 512 bytes, less the backup GPT's header and its 32 sectors of entries): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it");
+            let want = Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", "sda").with("last_usable_lba", 2015u64);
+            assert_eq!(onto(&d, M), [want]);
+        }
+        let d = disk("sda", M, 512, r#"{"type": "gpt", "last_usable_lba": 2015}"#, &[("sda1", 1, 40, 8)]);
+        assert_eq!(onto(&d, 2 * M), NONE);
+    }
+
+    /// Every partition past the end is said, in the pairs' order, with its
+    /// name, or its number where it has none.
+    #[test]
+    fn which_partitions_are_past_their_target() {
+        // autorewritten
+        let dos = r#"{"type": "dos"}"#;
+        let sda = disk("sda", M, 512, dos, &[("sda1", 1, 40, 2009), ("sda2", 2, 40, 2008), ("", 3, 2048, 1)]);
+        let sdb = disk("sdb", M, 512, r#"{"type": "gpt", "last_usable_lba": 2015}"#, &[]);
+        let sdc = disk("sdc", M, 512, dos, &[("sdc1", 1, u64::MAX, 2)]);
+        let mut l = layout(&[sda, sdb, sdc]);
+        let to = |src: &str, bytes: u64| (src.to_string(), "/dev/sdq".to_string(), bytes, None);
+        let pairs = [to("sdc", M), to("sdx", M), to("sdb", M), to("sda", M)];
+
+        let p = past_target(&l, &pairs);
+        assert!(p.iter().all(|p| p.code == ProblemCode::LayoutInconsistent));
+        let fields: Vec<String> = p
+            .iter()
+            .map(|p| p.fields.iter().map(|(k, v)| format!("{k}={}", v.compact())).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                r#"disk="sdc" dev="sdc1""#,
+                r#"disk="sdb" last_usable_lba=2015"#,
+                r#"disk="sda" dev="sda1""#,
+                r#"disk="sda" number=3"#,
+            ]
+        );
+        let end = "the end of the disk (2048 sectors of 512 bytes on the source, 2048 here)";
+        assert_eq!(p[2].text, past_end("sda1", 40, 2009, end));
+        assert_eq!(p[3].text, past_end("number 3", 2048, 1, end));
+
+        // A target smaller than its source is another check's.
+        assert_eq!(past_target(&l, &[to("sda", M - 1)]), NONE);
+        // Another system's table is written as it was.
+        l.v = json(r#"{"os": {"family": "freebsd"}}"#);
+        assert_eq!(past_target(&l, &pairs), NONE);
+    }
+
+    // ---- The walk over a dump ----
+
+    /// Every device is held to its own size, and refused in the dump's order.
+    #[test]
+    fn every_device_is_held_to_its_own_size() {
+        // autorewritten
+        let big = ext4(9 * M);
+        // Each device of SIZE bytes, each GELI provider of PROVSIZE.
+        let v = |size: u64, provsize: u64| {
+            let device = |name: &str, more: &str| format!(r#"{{"name": "{name}", "size_bytes": {size}, "content": {big}{more}}}"#);
+            let geli = |provider: &str| format!(r#", "geli": {{{provider} "provsize": {provsize}, "content": {big}}}"#);
+            let parts = format!(
+                r#", "label_partitions": [{}], "partitions": [{}, {}]"#,
+                device("vda1a", ""),
+                device("vda1", &geli(r#""provider": "gpt/x.eli","#)),
+                device("vda2", r#", "geli": null"#)
+            );
+            dump(
+                &format!(
+                    r#""softraid_volumes": [{}], "dm_devices": [{}], "md_arrays": [{}], "disks": [{}, {}, {}]"#,
+                    device("sd2", ""),
+                    device("dm-0", r#", "dm": {"dm_name": "root"}"#),
+                    device("md0", &format!(r#", "partitions": [{}]"#, device("md0p1", ""))),
+                    device("vda", &(geli("") + &parts)),
+                    device("ram0", r#", "kind": "ram""#),
+                    device("vdb", r#", "kind": "disk""#)
+                ),
+                "",
+            )
+        };
+        let (size, provsize) = (8 * M, 9 * M - 1);
+        let small = v(size, provsize);
+        let all = ["vda", "vda.eli", "vda1", "gpt/x.eli", "vda2", "vda1a", "vdb", "md0", "md0p1", "dm-0 (root)", "sd2"];
+        assert_eq!(refused(&small), all);
+        for p in problems(&small) {
+            let dev = p.str_field("dev").unwrap();
+            let own = if dev.contains(".eli") { provsize } else { size };
+            let why = past_device(dev, Some(own), &json(&big)).unwrap();
+            assert_eq!(p, Problem::new(ProblemCode::LayoutInconsistent, why).with("dev", dev));
+        }
+        // Each as big as what it holds.
+        assert_eq!(refused(&v(9 * M, 9 * M)), NONE);
+    }
+
+    /// A partition's size is its bytes, or else its sectors, which are the
+    /// disk's logical ones, 512 bytes at least.
+    #[test]
+    fn a_partitions_size() {
+        // autorewritten
+        let v = |sector: &str, size: &str| {
+            dump(
+                &format!(
+                    r#""disks": [{{"name": "vda", "logical_sector_size": {sector}, "content": null, "partitions": [{{"name": "vda1", {size}, "content": {}}}]}}]"#,
+                    ext4(4096)
+                ),
+                "",
+            )
+        };
+        for (sector, size, holds_it) in [
+            ("512", r#""sectors": 8"#, true),
+            ("512", r#""sectors": 7"#, false),
+            ("4096", r#""sectors": 1"#, true),
+            ("null", r#""sectors": 8"#, true),
+            ("null", r#""sectors": 7"#, false),
+            ("1", r#""sectors": 8"#, true),
+            ("4096", r#""sectors": 8, "size_bytes": 4095"#, false),
+            ("512", r#""sectors": 7, "size_bytes": 4096"#, true),
+            // More bytes than there are: the most there are.
+            ("4096", r#""sectors": 4503599627370497"#, true),
+            ("512", r#""number": 1"#, true),
+        ] {
+            assert_eq!(refused(&v(sector, size)).is_empty(), holds_it, "{sector} {size}");
+        }
+    }
+
+    /// A device with no name is still said, as "?".
+    #[test]
+    fn a_device_with_no_name() {
+        let big = ext4(4096);
+        let v = dump(
+            &format!(
+                r#""disks": [{{"size_bytes": 512, "content": {big}, "geli": {{"provsize": 512, "content": {big}}}, "partitions": [{{"size_bytes": 512, "content": {big}}}]}}]"#
+            ),
+            "",
+        );
+        assert_eq!(refused(&v), ["?", "?.eli", "?"]);
+    }
+
+    /// The labels of the contents that load doesn't make, sorted.
+    fn unmade_labels(v: &Value) -> Vec<&str> {
+        let mut labels: Vec<&str> = unmade(v).iter().filter_map(|c| c.get_str("label")).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        labels
+    }
+
+    /// A content of type KIND labelled LABEL, as an entry's member.
+    fn holds(kind: &str, label: &str) -> String {
+        format!(r#""content": {{"type": "{kind}", "label": "{label}"}}"#)
+    }
+
+    #[test]
+    fn what_load_doesnt_make_on_a_disk() {
+        // autorewritten
+        let disk = |own: &str, link: &str, table: &str| {
+            let parts = [
+                holds("xfs", "plain"),
+                holds("xfs", "raw") + r#", "raw_partition": {"image": "x"}"#,
+                holds("xfs", "not-raw") + r#", "raw_partition": null"#,
+                holds("vfat", "fat"),
+                holds("vfat", "esp") + r#", "esp_image": []"#,
+                holds("ext4", "esp-ext4") + r#", "esp_image": []"#,
+                holds("crypto_LUKS", "luks"),
+                holds("ntfs", "ntfs"),
+            ];
+            format!(
+                r#""disks": [{{"name": "sda", "links": ["{link}"], "partition_table": {{"type": "{table}"}}, {}, "partitions": [{{"number": 1, "start_lba": 1, "sectors": 1, "type": "x", {}}}], "label_partitions": [{{{}}}]}}]"#,
+                holds(own, "whole"),
+                parts.join(r#"}, {"number": 1, "start_lba": 1, "sectors": 1, "type": "x", "#),
+                holds("exfat", "labelled") + r#", "raw_partition": {}"#
+            )
+        };
+        let zvol = "/dev/zvol/tank/vm";
+        let always = ["esp", "labelled", "ntfs", "raw"];
+        let all_parts = ["esp", "esp-ext4", "fat", "labelled", "luks", "not-raw", "ntfs", "plain", "raw"];
+        let also_whole = |parts: &[&'static str]| [parts, &["whole"]].concat();
+        let mounted = r#", "mounts": [{"device": "sda", "target": "/x"}]"#;
+        for (what, sections, want) in [
+            ("a GPT disk", disk("xfs", "", "gpt"), always.to_vec()),
+            ("a leftover under an MBR", disk("xfs", "", "dos"), also_whole(&always)),
+            ("no leftover: it's mounted", disk("xfs", "", "dos") + mounted, always.to_vec()),
+            ("a container under an MBR", disk("crypto_LUKS", "", "dos"), always.to_vec()),
+            ("a zvol", disk("xfs", zvol, "gpt"), also_whole(&all_parts)),
+            ("a container on a zvol", disk("crypto_LUKS", zvol, "gpt"), all_parts.to_vec()),
+        ] {
+            assert_eq!(unmade_labels(&dump(&sections, "")), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn what_load_doesnt_make_on_a_dm_device() {
+        // autorewritten
+        let dm = |more: &str| {
+            format!(r#""dm_devices": [{{"name": "dm-0", {}, "partitions": [{{{}}}]{more}}}]"#, holds("xfs", "own"), holds("xfs", "part"))
+        };
+        let crypt = |kind: &str, key: &str| {
+            dm(&format!(r#", "dm": {{"dm_name": "tmp", "target": "crypt", "crypt_type": "{kind}"}}"#))
+                + &format!(r#", "crypttab": [{{"name": "tmp", "key_file": "{key}", "options": ["plain", "tmp=xfs"]}}]"#)
+        };
+        let target = |target: &str| dm(&format!(r#", "dm": {{"target": "{target}"}}"#));
+        let layer = |layer: &str| dm(&format!(r#", "dm": {{"target": "lvm", "vg": "vg0", "lv": "p", "lv_layer": "{layer}"}}"#));
+        let gnomeos = r#", "boot": {"sysupdate": {"gnomeos": {}}}"#;
+        for (what, sections, more, want) in [
+            ("an LV", dm(""), "", &[][..]),
+            ("a raw volume", dm(r#", "raw_volume": {"image": "x"}"#), "", &["own", "part"]),
+            ("a raw volume of null", dm(r#", "raw_volume": null"#), "", &[]),
+            ("crypttab's own", crypt("PLAIN", "/dev/urandom"), "", &["own"]),
+            ("one with a key", crypt("PLAIN", "/etc/key"), "", &[]),
+            ("LUKS", crypt("LUKS2", "/dev/urandom"), "", &[]),
+            ("GNOME OS's /usr", target("verity"), gnomeos, &["own"]),
+            ("GNOME OS's /home", target("linear"), gnomeos, &[]),
+            ("another system's /usr", target("verity"), "", &[]),
+            ("a thin pool's data", layer("tdata"), "", &["own"]),
+            ("a snapshot's origin", layer("real"), "", &[]),
+        ] {
+            assert_eq!(unmade_labels(&dump(&sections, more)), want, "{what}");
+        }
+    }
+
+    /// What `format` makes nothing of for its kind, wherever it is.
+    #[test]
+    fn what_load_doesnt_make_for_its_kind() {
+        // autorewritten
+        let sections = |kind: &str| {
+            let on = |k: &str| holds(kind, k);
+            format!(
+                r#""disks": [{{{}, "geli": {{{}}}, "partitions": [{{{}}}]}}], "md_arrays": [{{{}}}], "dm_devices": [{{{}}}]"#,
+                on("a disk"),
+                on("a geli"),
+                on("a partition"),
+                on("an array"),
+                on("an lv")
+            )
+        };
+        let freebsd = r#", "os": {"family": "freebsd"}"#;
+        for (kind, more, passed_over) in [
+            ("ext4", "", false),
+            ("ntfs", "", true),
+            ("exfat", "", true),
+            ("vfat", "", false),
+            ("swap", "", false),
+            ("swap", freebsd, true),
+            ("ufs", freebsd, false),
+            ("ext4", freebsd, true),
+        ] {
+            let want = if passed_over { vec!["a disk", "a geli", "a partition", "an array", "an lv"] } else { vec![] };
+            assert_eq!(unmade_labels(&dump(&sections(kind), more)), want, "{kind}{more}");
+        }
+    }
+
+    /// What load doesn't make is held to its device's size, but not to what
+    /// mkfs.xfs makes, nor to numbers a device has; a thin pool's own device,
+    /// which shows the thin LV first written in it, not to its size either.
+    #[test]
+    fn what_load_doesnt_make_is_held_to_its_size_alone() {
+        // autorewritten
+        // Bigger than its device of 512 MiB, more bytes than any device has,
+        // and a width no mkfs.xfs makes; then the last alone.
+        let past = xfs(&[("blocks", "1152921504606846976"), ("stripe_unit", "16"), ("stripe_width", "24")]).compact();
+        let odd = xfs(&[("stripe_unit", "16"), ("stripe_width", "24")]).compact();
+        let v = |more: &str, content: &str| {
+            dump(&format!(r#""dm_devices": [{{"name": "dm-0", "size_bytes": {}, "content": {content}{more}}}]"#, 512 * M), "")
+        };
+        let pool = r#", "dm": {"target": "lvm", "vg": "vg0", "lv": "p", "lv_layer": "tpool"}"#;
+        for (what, more, content, says, impossible) in [
+            ("an LV", "", &past, &["mkfs.xfs makes no such XFS", "bigger than dm-0"][..], true),
+            ("an LV", "", &odd, &["mkfs.xfs makes no such XFS"], false),
+            ("a raw volume", r#", "raw_volume": {}"#, &past, &["bigger than dm-0"], false),
+            ("a raw volume", r#", "raw_volume": {}"#, &odd, &[], false),
+            ("a thin pool", pool, &past, &[], false),
+            ("a thin pool", pool, &odd, &[], false),
+        ] {
+            let v = v(more, content);
+            let p = problems(&v);
+            assert_eq!(p.len(), says.len(), "{what}: {p:?}");
+            assert!(p.iter().zip(says).all(|(p, says)| p.contains(says)), "{what}: {p:?}");
+            assert_eq!(impossible_numbers(&v).is_some(), impossible, "{what}: {content}");
+        }
+    }
+
+    /// What a thin LV of 2 GiB may hold, each kind filling it.
+    fn of_2_gib() -> [String; 6] {
+        [
+            ext4(2 * G),
+            xfs(&[("blocks", "524288"), ("ag_blocks", "131072"), ("log_blocks", "2560")]).compact(),
+            format!(r#"{{"type": "btrfs", "total_bytes": {0}, "num_devices": 1, "device": {{"total_bytes": {0}}}}}"#, 2 * G),
+            format!(r#"{{"type": "swap", "version": "1", "size_bytes": {}}}"#, 2 * G),
+            format!(r#"{{"type": "crypto_LUKS", "segments": [{{"offset": "{M}", "size": "{}"}}]}}"#, 2 * G - M),
+            format!(r#"{{"type": "linux_raid_member", "data_offset_bytes": {M}, "data_size_bytes": {}}}"#, 2 * G - M),
+        ]
+    }
+
+    /// The pool's own devices, and the raid1 images under them, are held to no
+    /// size, here and where load is asked about a disk's older table
+    /// (trial.rs `says`); the thin LV and every other LV to their own.
+    #[test]
+    fn a_thin_pools_own_devices_are_held_to_no_size() {
+        // autorewritten
+        // Name dm-DM, its GiB, its LV, layer and holder.
+        type Lv = (u8, u64, &'static str, &'static str, &'static str);
+        let pool: [Lv; 5] = [
+            (0, 1, "pool_tdata_rimage_0", "null", r#""dm-2""#),
+            (1, 1, "pool_tmeta", r#""tmeta""#, r#""dm-3""#),
+            (2, 1, "pool_tdata", r#""tdata""#, r#""dm-3""#),
+            (3, 1, "pool-tpool", r#""tpool""#, r#""dm-4""#),
+            (4, 1, "pool", r#""pool""#, ""),
+        ];
+        let others: [Lv; 4] = [
+            (5, 1, "thin", "null", ""),
+            (6, 1, "r_rimage_0", "null", r#""dm-7""#),
+            (7, 1, "r", "null", ""),
+            (8, 1, "data-real", r#""real""#, r#""dm-9""#),
+        ];
+        for content in of_2_gib() {
+            let entry = |(dm, gib, lv, layer, holder): &Lv| {
+                format!(
+                    r#"{{"name": "dm-{dm}", "size_bytes": {}, "holders": [{holder}], "content": {content}, "dm": {{"target": "lvm", "vg": "vg0", "lv": "{lv}", "lv_layer": {layer}}}}}"#,
+                    gib * G
+                )
+            };
+            let storage = |lvs: &[Lv]| {
+                let entries: Vec<String> = lvs.iter().map(entry).collect();
+                dump(&format!(r#""disks": [], "dm_devices": [{}]"#, entries.join(", ")), "")
+            };
+            assert_eq!(refused(&storage(&[&pool[..], &others].concat())), ["dm-5", "dm-6", "dm-7", "dm-8"], "{content}");
+
+            for (thin_gib, want) in [(2, &[][..]), (1, &["dm-5"])] {
+                let v = storage(&[&pool[..], &[(5, thin_gib, "thin", "null", "")]].concat());
+                assert_eq!(refused(&v), want, "{thin_gib} GiB: {content}");
+                let said = crate::load::trial::says(v.get("storage").unwrap().clone()).unwrap();
+                let too_big: Vec<&str> =
+                    said.refuses.iter().filter(|r| r.contains(", bigger than ")).filter_map(|r| r.split(':').next()).collect();
+                assert_eq!(too_big, want, "{thin_gib} GiB: {content}: {said:?}");
+            }
+        }
+    }
+
+    /// `warn` marks in the dump just what `problems` refuses, in its order,
+    /// and warns of it.
+    #[test]
+    fn what_load_refuses_is_marked_in_the_dump() {
+        // autorewritten
+        let marked = |v: &Value| {
+            let tree = Tree::new("sizes-warn");
+            let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
+            warn(&sys, v);
+            let marks = sys.restore_refused().unwrap_or_default();
+            assert!(marks.iter().all(|m| m.get("accept").is_some_and(Value::is_null)));
+            let texts: Vec<String> = marks.iter().map(|m| m.get_str("text").unwrap().to_string()).collect();
+            assert_eq!(sys.warnings(), texts);
+            texts
+        };
+        let sections = |width: &str| {
+            format!(
+                r#""disks": [{{"name": "sda", "size_bytes": 4096, "content": null, "partitions": [{{"name": "sda1", "size_bytes": 16777216, "content": {}}}]}}], "md_arrays": [{{"name": "md0", "size_bytes": 16777215, "content": {}}}]"#,
+                xfs(&[("stripe_unit", "16"), ("stripe_width", width)]).compact(),
+                xfs(&[("stripe_unit", "16"), ("stripe_width", width)]).compact()
+            )
+        };
+        let v = dump(&sections("24"), "");
+        assert_eq!(refused(&v), ["sda1", "md0", "md0"]);
+        let refusals: Vec<String> = problems(&v)
+            .iter()
+            .map(|p| format!("{}; bko-holt load refuses this layout; its files are backed up as usual", p.text))
+            .collect();
+        assert_eq!(marked(&v), refusals);
+        assert!(refusals[1].contains("stripe_width 24") && refusals[2].contains("bigger than md0"), "{refusals:?}");
+        assert_eq!(marked(&dump(&sections("32"), "")).len(), 1);
+        assert_eq!(marked(&json("{}")), NONE);
     }
 }

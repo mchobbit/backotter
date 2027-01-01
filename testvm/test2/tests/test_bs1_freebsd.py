@@ -122,6 +122,27 @@ case "$*" in *-vHP*) printf 'zroot\\n\\t/dev/nda0p3\\n' | sed 's,^\\t,,' ;; *) e
         self.zfs([("zroot/ROOT/old", "no", "noauto", "/", 5 << 30)])
         self.stops("an inactive boot environment?")
 
+    # MidnightBSD 4.1's mount -p (X13, 2026-12-28): spaces as they are; a
+    # source of 24 bytes and more is followed by a space, not a tab.
+    SPACED = ("zroot/ROOT/default\t/\t\t\tzfs\trw,noatime,nfsv4acls \t0 0\n"
+              "/dev/nda0p1\t\t/boot/efi\tmsdosfs\trw\t\t0 0\n"
+              "zroot/srv/spaced\t/srv/My Files & more\tzfs\trw,nfsv4acls \t0 0\n"
+              "zroot/home/a rather long name /home/a rather long name zfs\trw \t0 0\n")
+
+    def test_a_mount_point_with_spaces_is_in_the_tree(self):
+        """/srv/My Files read as /srv/My of type "Files": not in the backup,
+        and nothing said so."""
+        (self.t / "mounts").write_text(self.SPACED)
+        r = self.bash("REAL_FS='ufs|zfs|msdosfs'; on_disk() { return 0; }; internal_mounts nda0; "
+                      "bsd_mounted '/srv/My Files & more' && echo mounted; bsd_mounted /srv/My || echo not", LIB)
+        self.assertEqual(r.stdout, "/\t/\tzfs\n/boot/efi\t/boot/efi\tmsdosfs\n"
+                                   "/home/a rather long name\t/home/a rather long name\tzfs\n"
+                                   "/srv/My Files & more\t/srv/My Files & more\tzfs\nmounted\nnot\n", r.stderr)
+
+    def test_a_file_system_on_a_volume_stops(self):
+        (self.t / "mounts").write_text(self.SPACED + "/dev/zvol/zroot/ufsvol\t/srv2/zvol\tufs\trw\t\t1 1\n")
+        self.stops("/srv2/zvol is on the ZFS volume zroot/ufsvol, which BackShot1's backup leaves out")
+
     ESP = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
     ROOT_ONLY = "zroot/ROOT/default\t/\tzfs\trw\t0\t0\n"
 

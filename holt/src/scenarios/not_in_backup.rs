@@ -38,6 +38,8 @@ mod apart;
 mod beside_raw;
 mod boot;
 mod both_disks;
+mod by_name;
+mod every_kind;
 mod in_place;
 mod layers;
 mod lost_halves;
@@ -45,6 +47,7 @@ mod net;
 mod on_lvm;
 mod partly;
 mod pools;
+mod zfs_sets;
 
 /// The plan's notes that a filesystem comes back with nothing in it
 /// (`not_restored`).
@@ -5812,15 +5815,14 @@ fn what_a_restore_made_anew_is_told_from_the_dumps_own() {
             std::fs::write(on.p("/dev/vdd1"), &now).unwrap();
             let p = only_copies(&v, &on, &args, &[]).into_iter();
             let p: Vec<Problem> = p.filter(|p| p.str_field("dev") == Some("sdk1")).collect();
-            // (Load leaves the partition of the last two empty; mounted nowhere,
-            // a note alone says it.)
+            // (Load leaves the partition of the last two empty.)
             let makes = !["ntfs3", "exfat"].contains(&ty);
             let says = match says {
                 NEWER if hidden => "",
                 NEWER => UNSURE,
                 says => says,
             };
-            let refused = !says.is_empty() && (hidden || makes);
+            let refused = !says.is_empty();
             let what = format!("{i} {ty} {hidden}: {p:?}");
             assert_eq!(p.len(), usize::from(refused), "{what}");
             let Some(p) = p.first() else {
@@ -5838,11 +5840,11 @@ fn what_a_restore_made_anew_is_told_from_the_dumps_own() {
             };
             assert!(p.text.contains(then), "{what}");
             let (lack, way) = if hidden {
-                ("hidden", ONE)
+                ("hidden", Some(ONE))
             } else {
-                ("unmounted", "mount it")
+                ("unmounted", makes.then_some("mount it"))
             };
-            assert_eq!(why_and_way(p), (lack, Some(way)), "{what}");
+            assert_eq!(why_and_way(p), (lack, way), "{what}");
             let given = problems(&v, &on, &args, &accept);
             let no = |p: &Problem| {
                 p.str_field("why").is_some() && p.str_field("dev") == Some("sdk1")

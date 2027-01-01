@@ -27,7 +27,8 @@ The ids:
   zfs-keystore         the keystore zvol and each encrypted dataset's
                        encryption root as layout.json's
   selinux              the mode /etc/selinux/config sets (Enforcing where the
-                       source was), and no AVC denial this boot
+                       source was), and no AVC denial this boot but the OS's
+                       own at every boot (OWN_DENIALS: Ultramarine's two)
   plan-fresh           (B) the attempt's plan.txt: the partition stage runs,
                        and lets go of nothing first
   plan-rlm             (B, Rocky) the same, but deactivating VG rlm is allowed
@@ -264,6 +265,31 @@ def check_zfs_keystore(r):
         " ".join(sorted(set(v for v in roots.values() if v)))
 
 
+# OS (os-release's ID) to the denials its own image has at every boot, before
+# any backup.  Ultramarine 45: ultramarine-dgpu-detect.service runs udevadm
+# under NoNewPrivileges, so it can't enter udev_t, and as init_t may not talk to
+# udevd (docs/design/ultramarine.md; the rehearsal's no_denial excuses the same).
+_INIT, _UDEV = r"system_u:system_r:init_t:s0", r"system_u:system_r:udev_t:s0-s0:c0\.c1023"
+OWN_DENIALS = {
+    "ultramarine": re.compile(
+        r"avc:\s+denied\s+(?:"
+        rf"\{{ nnp_transition \}} for .*comm=\"\(udevadm\)\" scontext={_INIT} tcontext={_UDEV} tclass=process2"
+        rf"|\{{ connectto \}} for .*comm=\"udevadm\" path=\"/run/udev/io\.systemd\.Udev\" scontext={_INIT} tcontext={_UDEV} tclass=unix_stream_socket"
+        r")(?:\s|$)"),
+}
+
+
+def os_id():
+    try:
+        with open(at("/etc/os-release")) as f:
+            for line in f:
+                if line.startswith("ID="):
+                    return line[3:].strip().strip("\"'")
+    except OSError:
+        pass
+    return None
+
+
 def check_selinux(r):
     mode = None
     try:
@@ -295,8 +321,12 @@ def check_selinux(r):
         if rc != 0:
             raise Fail(f"can't read this boot's AVC denials: journalctl exited {rc}: {one_line(err)}")
         denials = [ln for ln in out.splitlines() if re.search(r"avc:\s+denied", ln)]
+    own = OWN_DENIALS.get(os_id())
+    other = [ln for ln in denials if not (own and own.search(ln))]
+    if other:
+        raise Fail(f"{len(other)} AVC denials this boot; first: {one_line(other[0], 200)}")
     if denials:
-        raise Fail(f"{len(denials)} AVC denials this boot; first: {one_line(denials[0], 200)}")
+        return f"{now}, no AVC denial this boot but {len(denials)} of the OS's own, there before the backup too"
     return f"{now}, no AVC denial this boot"
 
 

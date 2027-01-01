@@ -37,6 +37,7 @@ impl Key {
     /// A short name, for the spike's key log.  A `Char` is its character,
     /// which the caller still sanitises before showing.
     pub fn name(self) -> String {
+        // autoreviewed: original kept
         match self {
             Key::Up => "Up".into(),
             Key::Down => "Down".into(),
@@ -68,7 +69,10 @@ enum State {
     /// ESC O seen, then `len` more bytes.
     Ss3,
     /// A UTF-8 lead byte seen: `need` more continuation bytes.
-    Utf8 { need: u8, len: u8 },
+    Utf8 {
+        need: u8,
+        len: u8,
+    },
 }
 
 pub struct Decoder {
@@ -87,7 +91,13 @@ impl Default for Decoder {
 
 impl Decoder {
     pub fn new() -> Decoder {
-        Decoder { state: State::Ground, seq: [0; MAX_SEQ], len: 0, cp: 0, after_cr: false }
+        Decoder {
+            state: State::Ground,
+            seq: [0; MAX_SEQ],
+            len: 0,
+            cp: 0,
+            after_cr: false,
+        }
     }
 
     /// True while a sequence is half read: the caller then waits only the
@@ -112,6 +122,7 @@ impl Decoder {
     }
 
     pub fn feed(&mut self, b: u8, out: &mut Vec<Key>) {
+        // autoreviewed: original kept
         let after_cr = std::mem::take(&mut self.after_cr);
         match self.state {
             State::Ground => self.ground(b, after_cr, out),
@@ -146,7 +157,11 @@ impl Decoder {
                     self.ground(b, false, out);
                 } else if (0x40..=0x7e).contains(&b) {
                     let params = &self.seq[..self.len];
-                    let k = if self.state == State::Csi { csi_key(params, b) } else { ss3_key(params, b) };
+                    let k = if self.state == State::Csi {
+                        csi_key(params, b)
+                    } else {
+                        ss3_key(params, b)
+                    };
                     if let Some(k) = k {
                         out.push(k);
                     }
@@ -167,7 +182,10 @@ impl Decoder {
                 }
                 self.cp = (self.cp << 6) | u32::from(b & 0x3f);
                 if need > 1 {
-                    self.state = State::Utf8 { need: need - 1, len };
+                    self.state = State::Utf8 {
+                        need: need - 1,
+                        len,
+                    };
                     return;
                 }
                 let min = match len {
@@ -188,6 +206,7 @@ impl Decoder {
     }
 
     fn ground(&mut self, b: u8, after_cr: bool, out: &mut Vec<Key>) {
+        // autoreviewed: original kept
         match b {
             0x1b => self.state = State::Esc,
             b'\r' => {
@@ -227,109 +246,234 @@ fn arrow(b: u8) -> Option<Key> {
 /// `ESC [ A`, and the modifier form `ESC [ 1 ; 5 A`, are arrows; every
 /// other CSI sequence is dropped.
 fn csi_key(params: &[u8], fin: u8) -> Option<Key> {
-    let plain = params.is_empty()
-        || (params.len() > 2
-            && params.starts_with(b"1;")
-            && params[2..].iter().all(u8::is_ascii_digit));
-    if plain {
-        arrow(fin)
-    } else {
-        None
+    match params {
+        [] => arrow(fin),
+        [b'1', b';', digits @ ..] if !digits.is_empty() && all_digits(digits) => arrow(fin),
+        _ => None,
     }
 }
 
 /// `ESC O A`, the old modifier form `ESC O 5 A`, and keypad Enter
 /// `ESC O M` (a keypad left in application mode); the rest is dropped.
 fn ss3_key(params: &[u8], fin: u8) -> Option<Key> {
-    if !params.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
     match fin {
+        _ if !all_digits(params) => None,
         b'M' => Some(Key::Enter),
         _ => arrow(fin),
     }
 }
 
+/// True for no bytes at all, too.
+fn all_digits(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_digit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{Rng, fuzz_cases};
+    use Key::*;
 
-    fn keys(bytes: &[u8]) -> Vec<Key> {
+    /// A decoder that has read `bytes`, and the keys it gave.
+    fn fed(bytes: &[u8]) -> (Decoder, Vec<Key>) {
         let mut d = Decoder::new();
         let mut out = Vec::new();
         for &b in bytes {
             d.feed(b, &mut out);
         }
+        (d, out)
+    }
+
+    /// The keys of `bytes` when nothing comes after them.
+    fn keys(bytes: &[u8]) -> Vec<Key> {
+        let (mut d, mut out) = fed(bytes);
         d.timeout(&mut out);
+        assert!(!d.pending(), "{bytes:x?}: not at rest after a timeout");
         out
     }
 
-    use crate::testkit::{fuzz_cases, Rng};
-    use Key::*;
+    /// Every character of `text` as its key.
+    fn chars(text: &str) -> Vec<Key> {
+        text.chars().map(Char).collect()
+    }
+
+    /// `start`, `n` digits, then `end`.
+    fn with_digits(start: &[u8], n: usize, end: &[u8]) -> Vec<u8> {
+        [start, &vec![b'7'; n], end].concat()
+    }
+
+    #[test]
+    fn names_are_short() {
+        // autorewritten
+        let named = [Up, Down, Left, Right, Tab, Enter, Esc, Space, Backspace];
+        assert_eq!(
+            named.map(Key::name),
+            [
+                "Up", "Down", "Left", "Right", "Tab", "Enter", "Esc", "Space", "BS"
+            ]
+        );
+        // A character is itself: the caller sanitises it.
+        for c in ['q', 'é', '\u{202e}', '\u{7}'] {
+            assert_eq!(Char(c).name(), c.to_string());
+        }
+    }
+
+    #[test]
+    fn plain_bytes() {
+        assert_eq!(keys(b"\x7f\x08\t "), [Backspace, Backspace, Tab, Space]);
+        for b in 0x21..=0x7e {
+            assert_eq!(keys(&[b]), [Char(char::from(b))]);
+        }
+    }
+
+    #[test]
+    fn control_bytes_are_dropped() {
+        assert_eq!(keys(b"\x00\x01\x03\x1a\x1ca\x7f"), [Char('a'), Backspace]);
+        for b in (0x00..=0x1f).filter(|b| !b"\x08\t\n\r\x1b".contains(b)) {
+            let (d, out) = fed(&[b]);
+            assert!(out.is_empty() && !d.pending(), "{b:#x}");
+        }
+    }
+
+    #[test]
+    fn cr_lf_is_one_enter() {
+        // autorewritten
+        assert_eq!(keys(b"\r\n"), [Enter]);
+        assert_eq!(keys(b"\r\r"), [Enter, Enter]);
+        assert_eq!(keys(b"\n\n"), [Enter, Enter]);
+        assert_eq!(keys(b"\n\r"), [Enter, Enter]);
+        assert_eq!(keys(b"\r\n\n"), [Enter, Enter]);
+        assert_eq!(keys(b"\r\r\n"), [Enter, Enter]);
+        // Only the very next byte, even if the one between is no key.
+        assert_eq!(keys(b"\r\x00\n"), [Enter, Enter]);
+        assert_eq!(keys(b"\r\x1b\n"), [Enter, Esc, Enter]);
+        assert_eq!(keys(b"\r\x1b[Z\n"), [Enter, Enter]);
+        // A CR that breaks off a sequence is a CR; keypad Enter isn't.
+        for cut in [&b"\x1b[1"[..], b"\x1b[[", b"\x1bO", b"\xc2"] {
+            assert_eq!(keys(&[cut, b"\r\n"].concat()), [Enter], "{cut:x?}");
+        }
+        assert_eq!(keys(b"\x1bOM\n"), [Enter, Enter]);
+    }
+
+    /// The LF may come in a later read: a CR is not half of anything, and
+    /// a timeout between them changes nothing.
+    #[test]
+    fn cr_lf_is_one_enter_across_a_timeout() {
+        let (mut d, mut out) = fed(b"\r");
+        assert!(!d.pending());
+        d.timeout(&mut out);
+        d.feed(b'\n', &mut out);
+        assert_eq!(out, [Enter]);
+        d.feed(b'\n', &mut out);
+        assert_eq!(out, [Enter, Enter]);
+    }
+
+    #[test]
+    fn esc_alone_needs_the_timeout() {
+        let (mut d, mut out) = fed(b"\x1b");
+        assert!(out.is_empty() && d.pending());
+        d.timeout(&mut out);
+        assert_eq!(out, [Esc]);
+        assert!(!d.pending());
+        // Only once.
+        d.timeout(&mut out);
+        assert_eq!(out, [Esc]);
+    }
+
+    #[test]
+    fn esc_then_a_key_is_both() {
+        // autorewritten
+        assert_eq!(keys(b"\x1bq"), [Esc, Char('q')]);
+        assert_eq!(keys(b"\x1b\r"), [Esc, Enter]);
+        assert_eq!(keys(b"\x1b\x00a"), [Esc, Char('a')]);
+        assert_eq!(keys(b"\x1b\xc3\xa9"), [Esc, Char('é')]);
+        // The second ESC may itself start a sequence.
+        let (d, out) = fed(b"\x1b\x1b");
+        assert_eq!(out, [Esc]);
+        assert!(d.pending());
+        assert_eq!(keys(b"\x1b\x1b"), [Esc, Esc]);
+        assert_eq!(keys(b"\x1b\x1b[A"), [Esc, Up]);
+    }
 
     #[test]
     fn arrows_in_both_forms_and_with_modifiers() {
         assert_eq!(keys(b"\x1b[A\x1b[B\x1b[C\x1b[D"), [Up, Down, Right, Left]);
         assert_eq!(keys(b"\x1bOA\x1bOB\x1bOC\x1bOD"), [Up, Down, Right, Left]);
-        assert_eq!(keys(b"\x1b[1;5A\x1b[1;2D"), [Up, Left]);
-        assert_eq!(keys(b"\x1bO5A\x1bO2C"), [Up, Right]);
-        assert_eq!(keys(b"\x1bOM"), [Enter]);
-        // Not arrows: other parameters, an SS3 with a ';', other finals.
-        assert_eq!(keys(b"\x1b[2;5A\x1bO1;5B\x1bOPx"), [Char('x')]);
-    }
-
-    #[test]
-    fn enter_backspace_tab_space() {
-        assert_eq!(keys(b"\r\n"), [Enter]);
-        assert_eq!(keys(b"\r\r"), [Enter, Enter]);
-        assert_eq!(keys(b"\n\n"), [Enter, Enter]);
-        assert_eq!(keys(b"\r\n\n"), [Enter, Enter]);
-        assert_eq!(keys(b"\x7f\x08\t "), [Backspace, Backspace, Tab, Space]);
-    }
-
-    #[test]
-    fn esc_alone_needs_the_timeout() {
-        let mut d = Decoder::new();
-        let mut out = Vec::new();
-        d.feed(0x1b, &mut out);
-        assert!(out.is_empty() && d.pending());
-        d.timeout(&mut out);
-        assert_eq!(out, [Esc]);
-        assert!(!d.pending());
-        assert_eq!(keys(b"\x1b\x1b"), [Esc, Esc]);
-        assert_eq!(keys(b"\x1bq"), [Esc, Char('q')]);
-        assert_eq!(keys(b"\x1b\r"), [Esc, Enter]);
+        assert_eq!(keys(b"\x1b[1;5A\x1b[1;2D\x1b[1;10B"), [Up, Left, Down]);
+        assert_eq!(keys(b"\x1bO5A\x1bO2C\x1bO123B"), [Up, Right, Down]);
+        // Keypad Enter, with a modifier too.
+        assert_eq!(keys(b"\x1bOM\x1bO5M"), [Enter, Enter]);
     }
 
     #[test]
     fn other_sequences_are_dropped() {
-        // Delete, F1 (both forms), F5, Shift-Tab, a mouse report's start.
-        assert_eq!(keys(b"\x1b[3~x\x1bOPy\x1b[11~\x1b[15~\x1b[Zz"), [Char('x'), Char('y'), Char('z')]);
-        assert_eq!(keys(b"\x1b[2A"), []);
-        // A control byte inside a sequence ends it; the byte counts afresh.
-        assert_eq!(keys(b"\x1b[12\rk"), [Enter, Char('k')]);
-        // ESC inside a sequence starts a new one.
-        assert_eq!(keys(b"\x1b[1\x1b[B"), [Down]);
+        // autorewritten
+        // Delete, F1 (both forms), F5, Shift-Tab.
+        assert_eq!(
+            keys(b"\x1b[3~x\x1bOPy\x1b[11~\x1b[15~\x1b[Zz"),
+            chars("xyz")
+        );
+        // The final bytes of arrows and Enter, but not their parameters.
+        for almost in [
+            "[2A", "[1A", "[;5A", "[1;A", "[1;5;6A", "[01;5A", "[2;5A", "[1;5 A", "[ A", "[?A",
+            "[M", "[1;5M", "O1;5B", "O;M", "O A",
+        ] {
+            let (d, out) = fed(format!("\x1b{almost}").as_bytes());
+            assert!(out.is_empty() && !d.pending(), "ESC {almost}");
+        }
+        // The first and the last final byte end a sequence like any other.
+        assert_eq!(keys(b"\x1b[@a\x1b[~b\x1bO@c\x1bO~d"), chars("abcd"));
+        // Only a `[` right after `ESC [` isn't a final byte.
+        assert_eq!(keys(b"\x1b[1[A\x1bO[A"), [Char('A'), Char('A')]);
+    }
+
+    /// A byte that can't be in a sequence ends it, and counts afresh.
+    #[test]
+    fn a_broken_off_sequence_is_dropped() {
+        // autorewritten
+        for start in ["\x1b[", "\x1b[12", "\x1bO", "\x1bO5"] {
+            let then = |rest: &[u8]| keys(&[start.as_bytes(), rest].concat());
+            assert_eq!(then(b"\rk"), [Enter, Char('k')], "{start:?}");
+            assert_eq!(then(b"\x7fA"), [Backspace, Char('A')], "{start:?}");
+            assert_eq!(then(b"\x1fA"), [Char('A')], "{start:?}");
+            assert_eq!(then(b"\x80A"), [Char('A')], "{start:?}");
+            assert_eq!(then("é".as_bytes()), [Char('é')], "{start:?}");
+            // ESC starts a new one: it is no Esc.
+            assert_eq!(then(b"\x1b[B"), [Down], "{start:?}");
+        }
     }
 
     /// F1 to F5 on the Linux console: `ESC [ [ A` to `ESC [ [ E`, whose
     /// second `[` isn't the end of the sequence.
     #[test]
     fn the_linux_consoles_f1_to_f5_are_dropped() {
-        assert_eq!(keys(b"a\x1b[[Ab\x1b[[Bc\x1b[[Cd\x1b[[De\x1b[[Ef"), [Char('a'), Char('b'), Char('c'), Char('d'), Char('e'), Char('f')]);
+        // autorewritten
+        assert_eq!(
+            keys(b"a\x1b[[Ab\x1b[[Bc\x1b[[Cd\x1b[[De\x1b[[Ef"),
+            chars("abcdef")
+        );
         // Pressed twice, and next to an arrow, F6 and Esc.
-        assert_eq!(keys(b"\x1b[[A\x1b[[A\x1b[A\x1b[[B\x1b[17~\x1b[[C\x1b"), [Up, Esc]);
-        // `ESC [ [` is a whole key on some consoles: it is dropped alone,
-        // and the key after it is taken, whatever it is.
-        assert_eq!(keys(b"\x1b[[x\x1b[[1\x1b[[~A"), [Char('x'), Char('1'), Char('~'), Char('A')]);
-        assert_eq!(keys(b"\x1b[[\r\x1b[[\x7f\x1b[[ \x1b[[\xc3\xa9"), [Enter, Backspace, Space, Char('\u{e9}')]);
+        assert_eq!(
+            keys(b"\x1b[[A\x1b[[A\x1b[A\x1b[[B\x1b[17~\x1b[[C\x1b"),
+            [Up, Esc]
+        );
+    }
+
+    /// `ESC [ [` is a whole key on some consoles: it is dropped alone, and
+    /// the key after it is taken, whatever it is.
+    #[test]
+    fn esc_bracket_bracket_alone_is_dropped() {
+        // autorewritten
+        for c in ['x', '1', '~', 'F', '@', '['] {
+            assert_eq!(keys(format!("\x1b[[{c}A").as_bytes()), [Char(c), Char('A')]);
+        }
+        assert_eq!(
+            keys(b"\x1b[[\r\x1b[[\x7f\x1b[[ \x1b[[\xc3\xa9"),
+            [Enter, Backspace, Space, Char('é')]
+        );
         assert_eq!(keys(b"\x1b[[\x1b[B\x1b[[\x1b[[Az\x1b[["), [Down, Char('z')]);
         // Nothing more within the timeout: the next `A` is typed.
-        let mut d = Decoder::new();
-        let mut out = Vec::new();
-        for &b in b"\x1b[[" {
-            d.feed(b, &mut out);
-        }
+        let (mut d, mut out) = fed(b"\x1b[[");
         assert!(out.is_empty() && d.pending());
         d.timeout(&mut out);
         assert!(out.is_empty() && !d.pending());
@@ -337,102 +481,198 @@ mod tests {
         assert_eq!(out, [Char('A')]);
     }
 
+    /// `MAX_SEQ` bytes may wait for their final byte; one more that isn't
+    /// it goes with them, and what follows is read as keys.
     #[test]
-    fn a_too_long_sequence_resets_within_max_seq() {
-        let mut long = b"\x1b[".to_vec();
-        long.extend(std::iter::repeat(b'1').take(40));
-        long.push(b'A');
-        let got = keys(&long);
-        // The sequence is dropped at MAX_SEQ; what follows is read as keys.
-        assert!(got.iter().all(|k| matches!(k, Char('1') | Char('A'))));
-        assert_eq!(got.last(), Some(&Char('A')));
-        assert!(got.len() < 40 - (MAX_SEQ - 2) + 2);
+    fn a_too_long_sequence_is_dropped() {
+        // autorewritten
+        assert_eq!(MAX_SEQ, 32);
+        for (start, end, key) in [
+            ("\x1b[1;", "A", Up),
+            ("\x1bO", "B", Down),
+            ("\x1bO", "M", Enter),
+        ] {
+            let (start, end) = (start.as_bytes(), end.as_bytes());
+            let room = MAX_SEQ - start.len();
+            assert!(fed(&with_digits(start, room, b"")).0.pending());
+            assert_eq!(keys(&with_digits(start, room, end)), [key]);
+
+            let (d, out) = fed(&with_digits(start, room + 1, b""));
+            assert!(out.is_empty() && !d.pending());
+            let typed = Char(char::from(end[0]));
+            assert_eq!(keys(&with_digits(start, room + 1, end)), [typed]);
+            assert_eq!(keys(&with_digits(start, room + 2, end)), [Char('7'), typed]);
+        }
     }
 
     #[test]
     fn utf8_characters() {
-        assert_eq!(keys("é€😀a".as_bytes()), [Char('é'), Char('€'), Char('😀'), Char('a')]);
-        // Overlong, surrogate, cut short, stray continuation, C1 control.
-        assert_eq!(keys(b"\xc0\xaf\xe0\x80\xafx"), [Char('x')]);
-        assert_eq!(keys(b"\xed\xa0\x80y"), [Char('y')]);
-        assert_eq!(keys(b"\xe2\x82z"), [Char('z')]);
-        assert_eq!(keys(b"\x80\xbfw"), [Char('w')]);
-        assert_eq!(keys(b"\xc2\x9bv"), [Char('v')]);
-        assert_eq!(keys(b"\xf4\x90\x80\x80u"), [Char('u')]);
+        // autorewritten
+        assert_eq!(keys("é€😀a".as_bytes()), chars("é€😀a"));
+        // The first and the last of each length, and next to the
+        // surrogates.  Odd characters are the widgets' business.
+        for c in [
+            '\u{a0}',
+            '\u{7ff}',
+            '\u{800}',
+            '\u{202e}',
+            '\u{d7ff}',
+            '\u{e000}',
+            '\u{ffff}',
+            '\u{10000}',
+            '\u{10ffff}',
+        ] {
+            assert_eq!(keys(c.to_string().as_bytes()), [Char(c)], "{c:?}");
+        }
+    }
+
+    /// What isn't a character gives nothing, and doesn't touch the next
+    /// key.
+    #[test]
+    fn bad_utf8_is_dropped() {
+        // autorewritten
+        for bad in [
+            // Stray continuation bytes, and leads that never are.
+            &b"\x80\xbf"[..],
+            b"\xc0\xaf",
+            b"\xc1\xbf",
+            b"\xf5\x80\x80\x80",
+            b"\xff",
+            // Overlong: the first and the last of each length.
+            b"\xe0\x80\xaf",
+            b"\xe0\x9f\xbf",
+            b"\xf0\x80\x80\x80",
+            b"\xf0\x8f\xbf\xbf",
+            // The surrogates, and past the last code point.
+            b"\xed\xa0\x80",
+            b"\xed\xbf\xbf",
+            b"\xf4\x90\x80\x80",
+            // C1 controls.
+            b"\xc2\x80",
+            b"\xc2\x9b",
+            b"\xc2\x9f",
+        ] {
+            let (d, out) = fed(bad);
+            assert!(out.is_empty() && !d.pending(), "{bad:x?}");
+            assert_eq!(keys(&[bad, b"x"].concat()), [Char('x')], "{bad:x?}");
+        }
+    }
+
+    /// Only a byte that can start a character waits for more.
+    #[test]
+    fn utf8_lead_bytes() {
+        for b in 0x80..=0xff {
+            let (d, out) = fed(&[b]);
+            assert!(out.is_empty(), "{b:#x}");
+            assert_eq!(d.pending(), (0xc2..=0xf4).contains(&b), "{b:#x}");
+        }
     }
 
     #[test]
-    fn control_bytes_are_dropped() {
-        assert_eq!(keys(b"\x00\x01\x03\x1a\x1ca\x7f"), [Char('a'), Backspace]);
+    fn a_character_cut_short_is_dropped() {
+        // autorewritten
+        for cut in [&b"\xc3"[..], b"\xe2\x82", b"\xf0\x9f\x98"] {
+            assert_eq!(keys(cut), [], "{cut:x?}");
+            assert_eq!(keys(&[cut, b"z"].concat()), [Char('z')], "{cut:x?}");
+            assert_eq!(
+                keys(&[cut, "€".as_bytes()].concat()),
+                [Char('€')],
+                "{cut:x?}"
+            );
+            assert_eq!(keys(&[cut, b"\x1b[A"].concat()), [Up], "{cut:x?}");
+        }
     }
 
+    /// The caller times the Esc timeout by `pending`, so it counts after
+    /// every byte: true up to the last one, also in a character that
+    /// already can't be one.
     #[test]
-    fn split_reads_decode_the_same() {
+    fn pending_until_the_last_byte() {
+        // autorewritten
+        for whole in [
+            &b"\x1b[A"[..],
+            b"\x1b[1;5A",
+            b"\x1b[15~",
+            b"\x1b[[A",
+            b"\x1b[[x",
+            b"\x1bOA",
+            b"\x1bO5M",
+            b"\x1bq",
+            b"\xc3\xa9",
+            b"\xe2\x82\xac",
+            b"\xf0\x9f\x98\x80",
+            b"\xe0\x80\x80",
+            b"\xed\xa0\x80",
+            b"\xf0\x80\x80\x80",
+            b"\xf4\x90\x80\x80",
+        ] {
+            for n in 0..=whole.len() {
+                let waits = 0 < n && n < whole.len();
+                assert_eq!(fed(&whole[..n]).0.pending(), waits, "{:x?}", &whole[..n]);
+            }
+        }
+    }
+
+    /// Where reads end is nothing to the decoder, but a timeout may come
+    /// there: a mixed stream gives its keys with one after any whole key.
+    #[test]
+    fn a_mixed_stream_with_a_timeout_between_keys() {
+        // autorewritten
         let all = b"ab\x1b[A\xc3\xa9\r\n\x1bOD\x1b[[E\x1b[1;5C\t";
-        let whole = keys(all);
+        let want = [Char('a'), Char('b'), Up, Char('é'), Enter, Left, Right, Tab];
+        assert_eq!(keys(all), want);
         for cut in 0..all.len() {
-            let mut d = Decoder::new();
-            let mut out = Vec::new();
-            for &b in &all[..cut] {
-                d.feed(b, &mut out);
+            let (mut d, mut out) = fed(&all[..cut]);
+            if !d.pending() {
+                d.timeout(&mut out);
             }
             for &b in &all[cut..] {
                 d.feed(b, &mut out);
             }
-            d.timeout(&mut out);
-            assert_eq!(out, whole, "cut at {cut}");
+            assert_eq!(out, want, "cut at {cut}");
         }
     }
 
-    /// Feed `bytes` cut into reads at random points, with a timeout
-    /// (nothing more within the Esc timeout) after a read now and then.
-    fn feed_split(r: &mut Rng, bytes: &[u8], timeouts: bool, out: &mut Vec<Key>) -> Decoder {
-        let mut d = Decoder::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            let n = 1 + r.below(8) as usize;
-            for &b in &bytes[i..(i + n).min(bytes.len())] {
-                d.feed(b, out);
-            }
-            i += n;
-            if timeouts && r.below(4) == 0 {
-                d.timeout(out);
-                assert!(!d.pending());
-            }
-        }
-        d
-    }
-
-    /// Fuzz-style (BKO_RESCUE_FUZZ=N for more): random bytes, skewed to
-    /// where the states are, read in random pieces with timeouts at random
-    /// moments.  It never panics, consumes everything (a timeout always
-    /// leaves it at rest), and never makes a control character.
+    /// Fuzz-style (`BKO_RESCUE_FUZZ=N` for more): random bytes, skewed to
+    /// where the states are, with timeouts at random moments.  It never
+    /// panics, a timeout always leaves it at rest, and it never makes a
+    /// control character.
     #[test]
-    fn random_bytes_split_with_timeouts() {
+    fn random_bytes_with_timeouts() {
+        // autorewritten
         let mut r = Rng::new(0x2545_f491_4f6c_dd1d);
-        let mut out = Vec::new();
         for case in 0..fuzz_cases(100_000) {
-            let n = r.below(48) as usize;
-            let bytes: Vec<u8> = (0..n)
-                .map(|_| match r.below(8) {
+            let mut d = Decoder::new();
+            let mut out = Vec::new();
+            let mut bytes = Vec::new();
+            for _ in 0..r.below(48) {
+                let b = match r.below(8) {
                     0 => 0x1b,
                     1 => *r.pick(b"[O"),
-                    2 => b'0' + r.below(10) as u8,
+                    2 => *r.pick(b"0123456789"),
                     3 => *r.pick(b";ABCDM~\r\n"),
                     _ => r.below(256) as u8,
-                })
-                .collect();
-            let mut d = feed_split(&mut r, &bytes, true, &mut out);
+                };
+                bytes.push(b);
+                d.feed(b, &mut out);
+                if r.below(16) == 0 {
+                    d.timeout(&mut out);
+                    assert!(!d.pending(), "case {case}: {bytes:x?}");
+                }
+            }
             d.timeout(&mut out);
-            assert!(!d.pending(), "case {case}: not at rest after a timeout");
-            assert!(out.iter().all(|k| !matches!(k, Char(c) if c.is_control())), "case {case}: a control Char");
-            out.clear();
+            assert!(!d.pending(), "case {case}: {bytes:x?}");
+            assert!(
+                !out.iter().any(|k| matches!(k, Char(c) if c.is_control())),
+                "case {case}: a control Char: {bytes:x?}"
+            );
         }
     }
 
-    /// A pending sequence never lasts past MAX_SEQ bytes, byte by byte.
+    /// A sequence never stays pending past `MAX_SEQ` bytes.
     #[test]
     fn never_held_past_max_seq() {
+        // autorewritten
         let mut r = Rng::new(0x9e37_79b9);
         let mut d = Decoder::new();
         let mut out = Vec::new();
@@ -441,17 +681,17 @@ mod tests {
             let b = match r.below(6) {
                 0 => 0x1b,
                 1 => b'[',
-                2 => b'0' + r.below(10) as u8,
+                2 => *r.pick(b"0123456789"),
                 3 => b';',
                 _ => r.below(256) as u8,
             };
             d.feed(b, &mut out);
-            held = if b == 0x1b {
-                1
-            } else if d.pending() {
-                held + 1
-            } else {
+            held = if !d.pending() {
                 0
+            } else if b == 0x1b {
+                1
+            } else {
+                held + 1
             };
             assert!(held <= MAX_SEQ, "held {held} bytes");
             out.clear();
@@ -459,73 +699,71 @@ mod tests {
     }
 
     /// Random keys, each sent in one of its forms, with sequences that
-    /// mean nothing and control bytes between them, read in random
-    /// pieces: exactly those keys come out.  Esc is an ESC with the
-    /// timeout after it.
+    /// mean nothing and control bytes between them: exactly those keys
+    /// come out.  Esc is an ESC with the timeout after it; after anything
+    /// else a timeout may come or not.
     #[test]
     fn random_keys_round_trip() {
+        // autorewritten
+        const FORMS: &[(Key, &[&[u8]])] = &[
+            (Up, &[b"\x1b[A", b"\x1bOA", b"\x1b[1;5A", b"\x1bO2A"]),
+            (Down, &[b"\x1b[B", b"\x1bOB", b"\x1b[1;5B", b"\x1bO2B"]),
+            (Right, &[b"\x1b[C", b"\x1bOC", b"\x1b[1;5C", b"\x1bO2C"]),
+            (Left, &[b"\x1b[D", b"\x1bOD", b"\x1b[1;5D", b"\x1bO2D"]),
+            (Enter, &[b"\r", b"\r\n", b"\x1bOM", b"\n"]),
+            (Esc, &[b"\x1b"]),
+            (Backspace, &[b"\x7f", b"\x08"]),
+            (Tab, &[b"\t"]),
+            (Space, &[b" "]),
+        ];
+        const CHARS: &[&str] = &["a", "Z", "0", "~", "[", "O", "é", "Ж", "€", "😀", "ß"];
+        const NOISE: &[&[u8]] = &[
+            b"\x1b[15~",
+            b"\x1b[Z",
+            b"\x1b[3~",
+            b"\x1bOP",
+            b"\x1b[[A",
+            b"\x1b[[E",
+            b"\x1b[[",
+            b"\x1b[2;5A",
+            b"\x00",
+            b"\x03",
+            b"\x1c",
+        ];
         let mut r = Rng::new(0x0dd_ba11);
-        const CHARS: &[char] = &['a', 'Z', '0', '~', '[', 'O', 'é', 'Ж', '€', '😀', 'ß'];
-        const NOISE: &[&[u8]] = &[b"\x1b[15~", b"\x1b[Z", b"\x1b[3~", b"\x1bOP", b"\x1b[[A", b"\x1b[[E", b"\x1b[[", b"\x1b[2;5A", b"\x00", b"\x03", b"\x1c"];
         for case in 0..fuzz_cases(100_000) / 10 {
-            let mut want = Vec::new();
-            // (bytes, a timeout after them)
-            let mut parts: Vec<(Vec<u8>, bool)> = Vec::new();
-            let mut last_cr = false;
+            let mut d = Decoder::new();
+            let (mut want, mut got) = (Vec::new(), Vec::new());
+            // The bytes, and whether a timeout came after them.
+            let mut sent: Vec<(&[u8], bool)> = Vec::new();
             for _ in 0..r.below(12) {
-                if r.below(4) == 0 {
-                    parts.push((r.pick(NOISE).to_vec(), false));
-                    last_cr = false;
-                    continue;
-                }
-                let (k, b): (Key, Vec<u8>) = match r.below(10) {
-                    0 => {
-                        let k = *r.pick(&[Up, Down, Right, Left]);
-                        let f = b"ABCD"[[Up, Down, Right, Left].iter().position(|&x| x == k).unwrap_or(0)];
-                        let form = match r.below(4) {
-                            0 => vec![0x1b, b'[', f],
-                            1 => vec![0x1b, b'O', f],
-                            2 => vec![0x1b, b'[', b'1', b';', b'5', f],
-                            _ => vec![0x1b, b'O', b'2', f],
-                        };
-                        (k, form)
-                    }
-                    1 => {
-                        let forms: &[&[u8]] = if last_cr { &[b"\r", b"\r\n"] } else { &[b"\r", b"\n", b"\r\n", b"\x1bOM"] };
-                        (Enter, r.pick(forms).to_vec())
-                    }
-                    2 => (Esc, vec![0x1b]),
-                    3 => (Backspace, vec![*r.pick(&[0x7f, 0x08])]),
-                    4 => (Tab, vec![b'\t']),
-                    5 => (Space, vec![b' ']),
-                    _ => {
+                let (key, bytes) = match r.below(8) {
+                    0 | 1 => (None, *r.pick(NOISE)),
+                    2..=4 => {
                         let c = *r.pick(CHARS);
-                        (Char(c), c.to_string().into_bytes())
+                        (Some(chars(c)[0]), c.as_bytes())
+                    }
+                    _ => {
+                        let &(key, forms) = r.pick(FORMS);
+                        (Some(key), *r.pick(forms))
                     }
                 };
-                last_cr = b.last() == Some(&b'\r');
-                want.push(k);
-                parts.push((b, k == Esc));
-            }
-            let mut d = Decoder::new();
-            let mut got = Vec::new();
-            let all: Vec<(u8, bool)> = parts
-                .iter()
-                .flat_map(|(b, t)| b.iter().enumerate().map(move |(i, &x)| (x, *t && i + 1 == b.len())))
-                .collect();
-            let mut i = 0;
-            while i < all.len() {
-                let n = 1 + r.below(6) as usize;
-                for &(b, t) in &all[i..(i + n).min(all.len())] {
-                    d.feed(b, &mut got);
-                    if t {
-                        d.timeout(&mut got);
-                    }
+                if bytes == b"\n" && matches!(sent.last(), Some((b"\r", _))) {
+                    // It would be that CR's own LF.
+                    continue;
                 }
-                i += n;
+                for &b in bytes {
+                    d.feed(b, &mut got);
+                }
+                let timeout = key == Some(Esc) || r.below(4) == 0;
+                if timeout {
+                    d.timeout(&mut got);
+                }
+                want.extend(key);
+                sent.push((bytes, timeout));
             }
             d.timeout(&mut got);
-            assert_eq!(got, want, "case {case}: {parts:?}");
+            assert_eq!(got, want, "case {case}: {sent:x?}");
         }
     }
 }

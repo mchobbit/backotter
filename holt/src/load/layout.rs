@@ -298,6 +298,15 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64), unmade: &[&Value]) 
             v.compact()
         ));
     }
+    // A partition's three numbers, of which the table is made from two and
+    // read back by the third.
+    if let (Some(start), Some(len), Some(end)) = (n("start_lba"), n("sectors"), n("end_lba")) {
+        if start.saturating_add(len) != end.saturating_add(1) {
+            return Some(format!(
+                "{name}: the layout gives start_lba {start}, sectors {len} and end_lba {end}, which don't fit together: the layout file is damaged or was changed"
+            ));
+        }
+    }
     kv.iter()
         .find_map(|(_, x)| impossible_size(x, name, (sector, extent), unmade))
 }
@@ -1324,12 +1333,8 @@ impl Layout {
         let key = s(e, "key_file")
             .or_else(|| (by != "crypttab").then(|| dmcrypt_swap_key(e)).flatten())
             .filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
-        let opt = e
-            .get("options")
-            .and_then(Value::as_array)
+        let opt = crypttab_options(e)
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
             .find(|o| *o == "swap" || *o == "tmp" || o.starts_with("tmp="))?;
         Some((
             s(e, "name").unwrap_or_else(|| dm_name.to_string()),
@@ -1346,11 +1351,7 @@ impl Layout {
         let on = |v: &Value, k: &str| s(v, k).as_deref() == Some(dev);
         let crypttab = self.arr(&["storage", "crypttab"]).iter().any(|e| {
             // Swap or /tmp crypttab makes afresh at each boot.
-            on(e, "resolves_to")
-                && !e
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .is_some_and(|o| o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp"))))
+            on(e, "resolves_to") && !crypttab_options(e).iter().any(|o| matches!(*o, "swap" | "tmp"))
         });
         let under = self.arr(&["storage", "dm_devices"]).iter().any(|d| {
             d.get("slaves")
@@ -1460,6 +1461,17 @@ pub(crate) fn crypttab_line<'a>(entries: &'a [Value], dm_name: &str, luks_uuid: 
 /// load's key steps read it (`crate::load::commands`' `tab_key`).
 pub(crate) fn crypttab_gives_key(e: &Value) -> bool {
     s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""))
+}
+
+/// The options of the crypttab line E: a list, as the dump writes them, or,
+/// edited by hand, as the line has them.
+pub(crate) fn crypttab_options(e: &Value) -> Vec<&str> {
+    let options: Vec<&str> = match e.get("options") {
+        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Str(o)) => o.split(',').collect(),
+        _ => Vec::new(),
+    };
+    options.into_iter().map(str::trim).collect()
 }
 
 /// What `--pools` makes of a layout (`Layout::only_pools`).
@@ -2285,6 +2297,19 @@ pub mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table is made from a partition's start and length, and read back
+    /// by its end: a dump where they disagree would be refused only after
+    /// the wipe.
+    #[test]
+    fn a_partition_whose_numbers_disagree_is_refused() {
+        let with = |end: u64| {
+            impossible_numbers(&crate::json::parse(&format!(r#"{{"storage": {{"disks": [{{"partitions": [{{"name": "vda1", "start_lba": 2048, "sectors": 100, "end_lba": {end}}}]}}]}}}}"#)).unwrap())
+        };
+        assert_eq!(with(2147), None);
+        let e = with(2148).unwrap();
+        assert!(e.starts_with("vda1: the layout gives start_lba 2048, sectors 100 and end_lba 2148, which don't fit together"), "{e}");
+    }
 
     /// A line's type tells whether it mounts a btrfs, or its device does.
     #[test]

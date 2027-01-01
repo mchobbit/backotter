@@ -13,6 +13,10 @@
 #     BKO_PROFILE and BKO_GUEST_PROFILE): what is in bko-bin ships in the
 #     images.  BKO_ALLOW_FAST_PROFILE=1 takes such a round anyway, with a
 #     WARNING; setting it is the user's call alone;
+#   - every PLATFORM/rustic-commit there names the flag against Rust issue
+#     164297 (docs/rust-fault-164297.md).  Rounds from before the flag (rel22
+#     and older) don't; BKO_ALLOW_NO_UNROLL_FIX=1 takes one anyway, to go
+#     back to it, with a WARNING; the user's call alone too;
 #   - no bko-bin.prev-YYYYMMDD of today is there (a second set in one day
 #     would be put inside it, or over it: move it away first);
 #   - images/.round.lock is free (an image round's plan checked the set) and
@@ -63,6 +67,13 @@ if [[ -n $fast && ${BKO_ALLOW_FAST_PROFILE:-} != 1 ]]; then
         "without BKO_PROFILE=fast and BKO_GUEST_PROFILE=fast, and test it (BKO_ALLOW_FAST_PROFILE=1 takes it as it is: the user's call)"
 fi
 [[ -z $fast ]] || echo "bko-bin-install: WARNING: a rustic-bko of the fast profile for ${fast% }: taken anyway (BKO_ALLOW_FAST_PROFILE=1)" >&2
+nofix=$(cd "$SRC" && for f in */rustic-bko; do
+    grep -qs -e '-unroll-runtime=false' "${f%-bko}-commit" || printf '%s ' "${f%/*}"; done)
+if [[ -n $nofix && ${BKO_ALLOW_NO_UNROLL_FIX:-} != 1 ]]; then
+    die "$SRC has a rustic-bko whose rustic-commit names no -unroll-runtime=false for ${nofix% }: Rust issue 164297 can make" \
+        "it wrong (docs/rust-fault-164297.md): build the round again (BKO_ALLOW_NO_UNROLL_FIX=1 takes it as it is: the user's call)"
+fi
+[[ -z $nofix ]] || echo "bko-bin-install: WARNING: a rustic-bko without the flag against Rust issue 164297 for ${nofix% }: taken anyway (BKO_ALLOW_NO_UNROLL_FIX=1)" >&2
 [[ ! -e $PREV && ! -L $PREV ]] || die "$PREV is there: move it away first (it is the set from before today's last install or promotion)"
 if [[ -d $I ]]; then
     exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"

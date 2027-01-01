@@ -1,6 +1,6 @@
-//! What a block device holds, read from its superblocks: the signatures
-//! blkid knows, for the formats a Debian 13 system can be installed on or
-//! commonly carries.
+//! What a block device holds, read from its superblocks: each prober looks
+//! for one format or a few related ones, and names what it finds as blkid
+//! does, where blkid has a name for it.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -47,7 +47,9 @@ pub struct Content {
 }
 
 impl Content {
+    /// For the device's entry in the report: all but `extra`.
     pub fn to_json(&self) -> Value {
+        // autoreviewed: original kept
         let mut o = Obj::new()
             .set("type", self.kind.as_str())
             .set("usage", self.usage)
@@ -63,9 +65,11 @@ impl Content {
 
 type Prober = fn(&dyn ByteSource) -> Option<Content>;
 
-/// In blkid's spirit: RAID and container signatures first (an md 1.0
-/// member also shows the filesystem inside it at its start), then
-/// crypto, volume managers, filesystems, swap.
+/// Every prober, in the order that `probe_all` gives what they find: the first
+/// is the main one (`content_json`).  So what is around something else goes
+/// before it, in blkid's spirit: RAID (an md 1.0 member shows the filesystem
+/// inside it at its own start), then encryption and volume managers, then
+/// filesystems and swap.
 const PROBERS: &[Prober] = &[
     md::probe,
     luks::probe,
@@ -93,8 +97,10 @@ const PROBERS: &[Prober] = &[
 ];
 
 /// Whether TY, blkid's name (udev's `ID_FS_TYPE`), is of something that a
-/// prober here looks for.
+/// prober here looks for.  (blkid has no name for GELI and `RedoxFS`.  Its
+/// swsuspend, a hibernated system's swap, is `swap` here.)
 fn knows(ty: &str) -> bool {
+    // autoreviewed: original kept
     const TYPES: [&str; 27] = [
         "linux_raid_member",
         "crypto_LUKS",
@@ -127,8 +133,9 @@ fn knows(ty: &str) -> bool {
     TYPES.contains(&ty)
 }
 
-/// TY, udev's `ID_FS_TYPE` of a device, if it names something that no prober
-/// here looks for.  (Not a multipath disk's: what is on that is on the map.)
+/// TY, udev's `ID_FS_TYPE` of a device (blkid's name), if it names something
+/// that no prober here looks for: then only udev can say what is there.  (Not a
+/// multipath disk's: what is on that is on the map.)
 pub(crate) fn only_udevs(ty: Option<&str>) -> Option<&str> {
     ty.filter(|t| !t.is_empty() && !knows(t) && *t != "mpath_member")
 }
@@ -144,21 +151,18 @@ pub fn probe_all(src: &dyn ByteSource) -> Vec<Content> {
 /// The device's content for the report: its main signature, and the names
 /// of any others found (stale signatures, or an md 1.0 member's filesystem).
 pub fn content_json(found: &[Content]) -> Value {
-    match found.split_first() {
-        None => Value::Null,
-        Some((first, rest)) => {
-            let mut v = first.to_json();
-            if !rest.is_empty() {
-                if let Value::Obj(o) = &mut v {
-                    o.push((
-                        "other_signatures".into(),
-                        Value::from(rest.iter().map(|c| c.kind.clone()).collect::<Vec<_>>()),
-                    ));
-                }
-            }
-            v
-        }
+    // autorewritten
+    let Some((main, others)) = found.split_first() else {
+        return Value::Null;
+    };
+    let mut json = main.to_json();
+    if !others.is_empty()
+        && let Value::Obj(fields) = &mut json
+    {
+        let kinds: Vec<&str> = others.iter().map(|c| c.kind.as_str()).collect();
+        fields.push(("other_signatures".into(), kinds.into()));
     }
+    json
 }
 
 #[cfg(test)]
@@ -166,83 +170,142 @@ mod tests {
     use super::*;
     use crate::bytes::MemSource;
 
+    fn kinds(image: Vec<u8>) -> Vec<String> {
+        let found = probe_all(&MemSource(image));
+        found.into_iter().map(|c| c.kind).collect()
+    }
+
+    fn iso9660() -> Vec<u8> {
+        let mut image = vec![0; 0x10000];
+        image[0x8000..0x8006].copy_from_slice(b"\x01CD001");
+        image
+    }
+
+    /// For each of PROBERS, in their order, something that it finds.
+    fn samples() -> [(&'static str, Vec<u8>); PROBERS.len()] {
+        // autorewritten
+        let pool = Obj::new().set("name", "tank").set("pool_guid", 1u64);
+        [
+            ("linux_raid_member", md::sample::disk("1.0", 2048, 1, 1024)),
+            ("crypto_LUKS", luks::sample::luks2("u", "")),
+            ("geli", geli::sample::guest(1 << 20)),
+            ("DM_verity_hash", misc::sample::verity_hash()),
+            ("LVM2_member", lvm::sample::pv(512, 1 << 20)),
+            ("zfs_member", zfs::pack::vdev(1 << 20, &pool.build())),
+            ("xfs", xfs::sample::image("x")),
+            ("ext4", ext::sample::image(0x4, 0x40, 0, "r")),
+            ("btrfs", btrfs::sample::image("b", 0)),
+            ("bcache", bcachefs::sample::bcache(1)),
+            ("bcachefs", bcachefs::sample::image("c", 0)),
+            ("f2fs", f2fs::sample::image("f", 0)),
+            ("nilfs2", nilfs2::sample::image("n", 0)),
+            ("jfs", misc::sample::jfs(2, "j")),
+            ("ufs", ufs::sample::image("u")),
+            ("hammer2", hammer2::sample::image()),
+            ("befs", bfs::sample::image("Haiku")),
+            ("redoxfs", redoxfs::sample::image()),
+            ("erofs", misc::sample::erofs(16, 12, "e")),
+            ("vfat", fat::sample::fat32(1 << 20, 1, "EFI")),
+            ("iso9660", iso9660()),
+            ("swap", misc::sample::swap(64, "")),
+            ("xfs_external_log", xfs::sample::log_record(1)),
+        ]
+    }
+
     #[test]
-    fn nothing_on_blank_or_empty() {
-        assert!(probe_all(&MemSource(vec![0u8; 1 << 20])).is_empty());
-        assert!(probe_all(&MemSource(vec![])).is_empty());
+    fn nothing_on_a_blank_or_empty_device() {
+        for size in [0, 1 << 20] {
+            assert_eq!(kinds(vec![0; size]), [""; 0]);
+        }
         assert_eq!(content_json(&[]), Value::Null);
     }
 
     #[test]
     fn each_sample_is_found_alone() {
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("ext4", ext::sample::image(0x4, 0x40, 0, "r")),
-            ("xfs", xfs::sample::image("x")),
-            ("btrfs", btrfs::sample::image("b", 0)),
-            ("f2fs", f2fs::sample::image("f", 0)),
-            ("bcachefs", bcachefs::sample::image("c", 0)),
-            ("bcache", bcachefs::sample::bcache(1)),
-            ("ufs", ufs::sample::image("u")),
-            ("hammer2", hammer2::sample::image()),
-            ("befs", bfs::sample::image("Haiku")),
-            ("redoxfs", redoxfs::sample::image()),
-            ("nilfs2", nilfs2::sample::image("n", 0)),
-            ("vfat", fat::sample::fat32(1 << 20, 1, "EFI")),
-            ("swap", misc::sample::swap(64, "")),
-            ("erofs", misc::sample::erofs(16, 12, "e")),
-            ("DM_verity_hash", misc::sample::verity_hash()),
-            ("crypto_LUKS", luks::sample::luks2("u", "")),
-            ("geli", geli::sample::guest(1 << 20)),
-            ("LVM2_member", lvm::sample::pv(512, 1 << 20)),
-            (
-                "linux_raid_member",
-                md::sample::v1(1 << 20, 4096, "h:0", 1, 0, 0),
-            ),
-        ];
-        for (want, img) in cases {
-            // (Those two blkid has no name for.)
-            assert_eq!(knows(want), !matches!(want, "redoxfs" | "geli"), "{want}");
-            let found = probe_all(&MemSource(img));
-            let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
-            assert_eq!(kinds, vec![want]);
-            let j = content_json(&found);
-            assert_eq!(j.get("type").and_then(Value::as_str), Some(want));
-            assert!(j.get("other_signatures").is_none());
+        for (kind, image) in samples() {
+            assert_eq!(kinds(image), [kind]);
+        }
+    }
+
+    /// Two on one device: the earlier prober's is first.  Each with the next two:
+    /// the next one alone may be at the same place, so that only one is left.
+    #[test]
+    fn two_are_found_in_the_order_of_probers() {
+        // autorewritten
+        let samples = samples();
+        let mut both = 0;
+        for (i, (first, over)) in samples.iter().enumerate() {
+            for (second, under) in samples[i + 1..].iter().take(2) {
+                let mut image = under.clone();
+                image.resize(under.len().max(over.len()), 0);
+                let at_end = matches!(*first, "linux_raid_member" | "geli");
+                let at = if at_end { image.len() - over.len() } else { 0 };
+                for (byte, new) in image[at..].iter_mut().zip(over) {
+                    if *new != 0 {
+                        *byte = *new;
+                    }
+                }
+                let found = kinds(image);
+                assert_ne!(found, [*second, *first]);
+                both += usize::from(found == [*first, *second]);
+            }
+        }
+        assert!(both > 30, "{both}");
+    }
+
+    #[test]
+    fn an_esp_mirrored_by_md_1_0_is_a_member_first() {
+        // autorewritten
+        // The FAT is at the start, and the member's superblock near the end.
+        let mut image = fat::sample::fat32(65536 * 2, 7, "EFI");
+        let size = image.len();
+        let at = ((size / 512 - 16) & !7) * 512;
+        let member = md::sample::v1(size, at, "h:esp", 1, 0, 0);
+        image[at..at + 4096].copy_from_slice(&member[at..at + 4096]);
+        let json = content_json(&probe_all(&MemSource(image)));
+        assert_eq!(json.get_str("type"), Some("linux_raid_member"));
+        assert_eq!(json.get_str("version"), Some("1.0"));
+        assert_eq!(json.get("other_signatures"), Some(&vec!["vfat"].into()));
+    }
+
+    #[test]
+    fn the_report_has_the_main_content_and_the_others_names() {
+        // autorewritten
+        let content = |kind: &str| Content {
+            kind: kind.into(),
+            usage: "raid",
+            uuid: Some("u".into()),
+            label: None,
+            version: Some("1".into()),
+            details: Obj::new().set("level", 5u64).set("label", "own"),
+            extra: Some("not here".into()),
+        };
+        let main = r#"{"type":"a","usage":"raid","uuid":"u","label":"own","version":"1","level":5"#;
+        for (found, others) in [
+            (&["a"][..], "}"),
+            (&["a", "b", "c"], r#","other_signatures":["b","c"]}"#),
+        ] {
+            let found: Vec<Content> = found.iter().map(|k| content(k)).collect();
+            let json = content_json(&found).compact();
+            assert_eq!(json.trim_end(), format!("{main}{others}"));
         }
     }
 
     #[test]
-    fn md10_member_shows_its_filesystem_too() {
-        // An ESP mirrored with md metadata 1.0: FAT at the start, md at the end.
-        let mut img = fat::sample::fat32(65536 * 2, 7, "EFI");
-        let size = img.len();
-        let off = ((size / 512 - 16) & !7) * 512;
-        let sb = md::sample::v1(size, off, "h:esp", 1, 0, 0);
-        img[off..off + 4096].copy_from_slice(&sb[off..off + 4096]);
-        let found = probe_all(&MemSource(img));
-        assert_eq!(
-            found.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>(),
-            vec!["linux_raid_member", "vfat"]
-        );
-        let j = content_json(&found);
-        assert_eq!(j.get("version").and_then(Value::as_str), Some("1.0"));
-        assert_eq!(j.get("other_signatures"), Some(&Value::from(vec!["vfat"])));
-    }
-
-    #[test]
-    fn content_json_fields() {
-        let found = probe_all(&MemSource(ext::sample::image(0x4, 0x40, 0, "root")));
-        let j = content_json(&found);
-        assert_eq!(j.get("usage").and_then(Value::as_str), Some("filesystem"));
-        assert_eq!(j.get("label").and_then(Value::as_str), Some("root"));
-        assert!(j.get("features").is_some());
-        let keys: Vec<&str> = j
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .take(5)
-            .collect();
-        assert_eq!(keys, vec!["type", "usage", "uuid", "label", "version"]);
+    fn only_udev_knows_what_no_prober_looks_for() {
+        // autorewritten
+        // blkid has no name for these two.
+        let unnamed = ["geli", "redoxfs"];
+        let named = samples().map(|(kind, _)| kind);
+        let named = named.iter().filter(|kind| !unnamed.contains(kind));
+        // What the same probers find besides.
+        let besides = ["ext2", "ext3", "jbd", "ntfs", "exfat", "swsuspend"];
+        for known in named.chain(&besides).chain(&["", "mpath_member"]) {
+            assert_eq!(only_udevs(Some(known)), None, "{known}");
+        }
+        for unknown in ["BitLocker", "reiserfs", "EXT4"].iter().chain(&unnamed) {
+            assert_eq!(only_udevs(Some(unknown)), Some(*unknown));
+        }
+        assert_eq!(only_udevs(None), None);
     }
 }

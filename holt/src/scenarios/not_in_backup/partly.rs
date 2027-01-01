@@ -612,6 +612,12 @@ fn in_place_an_md_array_with_a_partition_mounted_nowhere_is_refused() {
         let parts = p.field("partitions").map(Value::compact);
         assert_eq!(parts.as_deref(), Some(r#"["md0p1 (ext4)"]"#));
         assert!(problems(&v, &it, &args, &accept).is_empty());
+        assert!(p.field("undated").is_none(), "{p:?}");
+        // A dump that doesn't say when the array was made can't tell which it is.
+        let older = v.compact().replace(r#""creation_time""#, r#""x""#);
+        let older = crate::json::parse(&older).unwrap();
+        let p = only_copies(&older, &it, &args, &[]);
+        assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
         // Onto blank disks no; and the note doesn't say for certain that it's lost.
         let blank = rescue(&["vdc", "vdd", "vde"]);
         let (code, plan) = load(&v, &blank, &maps);

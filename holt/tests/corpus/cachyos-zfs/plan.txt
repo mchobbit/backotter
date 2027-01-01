@@ -5,6 +5,7 @@
 #   vda (24 GiB) -> /dev/sdq
 #
 # Notes:
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): zpcachyos (96 KiB), zpcachyos/ROOT (96 KiB), zpcachyos/ROOT/cos (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - fstab's /tmp (tmpfs) isn't on the layout's disks; not mounted
 #   - Limine: its EFI binary and limine.conf came back with the ESP; nothing to install
 

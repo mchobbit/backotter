@@ -276,18 +276,29 @@ class HandlerFlow(FuzzBase):
 
 
 class StableToolchain(og2test.Og2Case):
-    """§7.2: every stable build of og2's names Rust 1.94.1, whatever the host's default is."""
+    """§7.2: every stable build of og2's names Rust 1.95.0, whatever the host's default is."""
+
+    def test_the_callers_encoded_flags_dont_beat_ours(self):
+        """cargo takes CARGO_ENCODED_RUSTFLAGS, even an empty one, instead of RUSTFLAGS (Rust issue 164297)."""
+        show = ["sh", "-c", 'echo "${RUSTFLAGS-none}|${CARGO_ENCODED_RUSTFLAGS-none}"']
+        for v in ("", "-Cdebuginfo=1"):
+            with mock.patch.dict(os.environ, {"CARGO_ENCODED_RUSTFLAGS": v}):
+                self.assertEqual(LC.Runner().cmd(show, env={"RUSTFLAGS": LC.UNROLL_FIX}), (0, LC.UNROLL_FIX + "|none\n"))
+                self.assertEqual(LC.Runner().cmd(show, env={"RUSTFLAGS": ""}), (0, "|none\n"))
+                self.assertEqual(LC.Runner().cmd(show)[1].split("|")[1], v + "\n")   # (another command keeps it)
 
     def test_every_stable_build_is_pinned(self):
         tree = os.path.join(self.tmp, "t")
         self.write("holt/src/lib.rs", OVERLAY, tree)
         self.write("rescue/src/lib.rs", OVERLAY, tree)
         self.write("holt/Cargo.toml", "", tree)
-        seen = []
+        seen, released = [], []
 
         class Rec:
             def cmd(self, argv, cwd=None, env=None, timeout=None):
                 seen.append((argv[:2], (env or {}).get("RUSTUP_TOOLCHAIN")))
+                if "--release" in argv:                    # (Rust issue 164297: docs/rust-fault-164297.md)
+                    released.append((argv[1], env.get("RUSTFLAGS")))
                 return 1, "error"
         r, base = Rec(), os.path.join(self.tmp, "b")
         builds = (lambda: LC.replay_bin(tree, r, base), lambda: LC.cargo_test(tree, "holt", "test", "x", r, base),
@@ -305,6 +316,7 @@ class StableToolchain(og2test.Og2Case):
                 self.assertGreater(len(seen), n)
             self.assertEqual({tc for _, tc in seen}, {LC.STABLE}, seen)
             self.assertEqual({a[0] for a, _ in seen}, {"cargo"})
+            self.assertEqual(released, [(w, LC.UNROLL_FIX) for w in ("test", "build", "build")])
             cb = os.path.join(self.tmp, "cb")              # rustup's cargo, not /usr/bin's, which ignores the pin
             self.write("cargo", "", cb)
             with mock.patch.dict(os.environ, {"OG2_CARGO_BIN": cb, "PATH": "/usr/bin"}):

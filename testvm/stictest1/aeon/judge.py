@@ -51,8 +51,11 @@ else:  # vfat: the mount gives every file its owner and mode (fmask, dmask)
 out = []
 def line(v, need, detail): out.append((v, need, detail))
 full = {d: js(d + ".json") for d in DIRS + ["over-restic", "over-rustic"]}
-from importlib.machinery import SourceFileLoader
-fsmeta = SourceFileLoader("fsmeta", os.path.join(os.path.dirname(__file__), "fsmeta.py")).load_module()
+import importlib.util
+# (Not a loader's load_module(): Python 3.15 has none.)
+_spec = importlib.util.spec_from_file_location("fsmeta", os.path.join(os.path.dirname(__file__), "fsmeta.py"))
+fsmeta = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fsmeta)
 diffs = {d: (fsmeta.differences(src, full[d]) if full[d] is not None else None) for d in full}
 def tree_paths(ps): return [p for p in ps if p == TREE or p.startswith(TREE + "/")]
 socket = TREE + "/socket"

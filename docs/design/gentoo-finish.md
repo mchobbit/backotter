@@ -60,7 +60,7 @@ all five. Peaks are HoltTest1's RAM-disk peaks.
 | GF5 | `gentoo-sdboot` on czerny and clementi, rebuilt with `DNSSEC=no` (9426633cc): `--try` ok on both; HoltTest1 FAIL on both, on one field only (4.7 GiB). HoltTest1 of 2026-12-27, with the judge rule and `main`'s bko-holt: PASS on both | K-gentoo; publish, corpus dump, GuestTest2 |
 | GF6a | `gentoo-luks` on cage and copland, with 4 GiB of memory (71cea7195): `--try` ok on both. HoltTest1 with main's bko-holt: PASS on cage, FAIL on copland; with the branch `fix/dmcrypt-key-slot`: PASS on both (5.0 GiB) | that branch is in `main` since 2026-12-27; publish, corpus dump, GuestTest2 |
 | GF6b | `bs1-qemu.py --luks-typed --strip-embedded-key` on `gentoo-luks` PASS | nothing |
-| GF7 | `gentoo-ugrd` on cage and copland: HoltTest1 PASS (4.9 GiB) and `--try` ok on both. ugrd's own validation passes in the rescue chroot, which answers GF7's *check* | publish, corpus dump, GuestTest2 |
+| GF7 | `gentoo-ugrd` on cage and copland: HoltTest1 PASS (4.9 GiB) and `--try` ok on both. ugrd's own validation passes in the rescue chroot, which answers GF7's *check*; the plan's note says so since 2026-12-30 | publish, corpus dump, GuestTest2 |
 | GF8 | `gentoo-uki` on czerny and clementi, rebuilt as `gentoo-sdboot` was: `--try` ok on both. HoltTest1 with main's bko-holt: load refuses it (`/lib/modules/K/initrd`); with the branch `fix/gentoo-uki-initrd`: PASS on both (5.0 GiB), the UKI's SHA-256 unchanged | that branch is in `main` since 2026-12-27; K-gentoo; publish, corpus dump, GuestTest2 |
 
 Open, and why:
@@ -133,12 +133,10 @@ Open, and why:
     not on the other hosts). `gentoo` has had none. No record says what
     `ping`'s file capability is after a real update.
   - The new guests join BackShot2 once they have corpus rows.
-  - HoltTest1's README still says that 1G hasn't run since GF1 and that the
-    five aren't built; backshot1/README.md still says that GF3's rehearsals
-    haven't run.
+  - backshot1/README.md still says that GF3's rehearsals haven't run.
   - D12's monthly rehearsals aren't in `carpetbeater.batch`.
 
-GF11 is done in the repo, apart from the README lines just named. Memory
+GF11 is done in the repo, apart from the README line just named. Memory
 `gentoo-support.md` is on the Mac and not updated from here.
 
 ## Summary

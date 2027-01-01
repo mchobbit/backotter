@@ -1,0 +1,12 @@
+# What table.py expects.  SIDE, what is looked for, what must be seen, why.
+#side	key	expected	why
+base	source	A, then B over it	the case is there: both mounted at /data, the backup has B's files
+base	A	B's files	the fault: B's files went onto A
+base	B	empty	the fault: B came back without them
+base	result	FAIL in fs	the comparison of the restored files with the source finds B's missing
+fix	source	A, then B over it	as base
+fix	A	empty	A's own files were hidden, so no backup has them; made anew, and the plan says so
+fix	B	B's files	B has its own back
+fix	boot	A at /data	the restored system mounts fstab's line, as the source would after a reboot
+fix	note	both	the plan's notes: B is mounted for the restore, A comes back empty
+fix	result	PASS	the files, the attributes, the boot and the dumps agree with the source's

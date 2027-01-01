@@ -83,7 +83,8 @@ class Record(unittest.TestCase):
             write(os.path.join(self.repo, rel), text)
         self.git("init", "-q")
         self.a = self.commit()
-        for tool, text in (("cargo", CARGO), ("rustc", "#!/bin/sh\necho rustc 1.94.1\n"), ("ss", "#!/bin/sh\n")):
+        for tool, text in (("cargo", CARGO), ("rustc", "#!/bin/sh\necho rustc 1.94.1\n"), ("ss", "#!/bin/sh\n"),
+                           ("readelf", "#!/bin/sh\necho nothing dynamic\n")):
             write(os.path.join(self.d, "bin", tool), text, 0o755)
         # build-holt.sh beside a guest of ours, and this checkout's t2lib
         t = os.path.join(self.d, "testvm")

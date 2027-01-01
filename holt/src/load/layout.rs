@@ -2261,6 +2261,26 @@ pub mod sample {
         t
     }
 
+    /// `bios_mbr` with /boot on md0, a mirror that vda1 alone was left of, and
+    /// vda2 an old member of it: both have the UUID of
+    /// `probe::md::sample::v1`.
+    pub fn old_member() -> String {
+        let member = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "30313233-3435-3637-3839-3a3b3c3d3e3f", "label": "deb13:0", "version": "1.2", "metadata": "1.2", "data_offset_bytes": 1048576, "super_offset_bytes": 4096}"#;
+        let mut v = crate::json::parse(&with_vda2(member)).unwrap();
+        let at = ["storage", "disks", "0", "partitions", "0", "content"];
+        let boot = v.at(&at).unwrap().compact();
+        *v.at_mut(&at).unwrap() = crate::json::parse(member).unwrap();
+        let array = format!(
+            r#"[{{"name": "md0", "kind": "md", "size_bytes": 1000341504, "slaves": ["vda1"], "partitions": [], "content": {boot}, "mounted_at": [],
+                 "md": {{"level": "raid1", "raid_disks": 2, "metadata_version": "1.2", "uuid": "30313233:34353637:38393a3b:3c3d3e3f", "name": "deb13:0",
+                         "members": [{{"device": "vda1", "slot": "0", "state": "in_sync"}}]}}}}]"#
+        );
+        let storage = v.get_mut("storage").unwrap();
+        storage.put("md_arrays", crate::json::parse(&array).unwrap());
+        let t = v.compact();
+        t.replace(r#""resolves_to":"vda1""#, r#""resolves_to":"md0""#)
+    }
+
     /// `bios_mbr` with a LUKS container on vda2 that was closed when the dump
     /// was made: load makes nothing on it.
     pub fn closed_luks() -> String {

@@ -587,6 +587,43 @@ fn a_group_that_load_refuses_is_warned_of_at_the_dump() {
     }
 }
 
+/// A mirror of sdb1 and sdc1, and sdd1, which was one of it and was removed
+/// (`mdadm --fail`, `--remove`), its superblock still there: the kernel lists
+/// it as no member.
+#[test]
+fn a_member_removed_from_a_running_array_is_left_blank() {
+    let t = base();
+    add_md0(&t, "1.2", &["sdb", "sdc"], &data_ext4());
+    let old = member("1.2", 1, 2, &data_ext4());
+    add_disk(&t, "sdd", 48, super::RAID, &old);
+    also(
+        &t,
+        "28 26 9:0 / /srv rw,relatime shared:3 - ext4 /dev/md0 rw\n",
+        "/dev/md0 /srv ext4 defaults 0 2\n",
+    );
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(content_type(&v, "sdd1"), "linux_raid_member");
+    let pairs = [
+        ("nvme1n1", "nvme9n1"),
+        ("sdb", "sdx"),
+        ("sdc", "sdy"),
+        ("sdd", "sdz"),
+    ];
+    let b = plan(&v, &pairs);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let create = &md_create(&b).argv;
+    assert!(!create.iter().any(|a| a.contains("sdz")), "{create:?}");
+    let blank = ("sdd1".to_string(), "linux_raid_member".to_string());
+    assert_eq!(b.left_blank, [blank]);
+    let notes: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("sdd1: ")).collect();
+    assert_eq!(
+        notes,
+        [
+            "sdd1: it holds an old member of the md array md0 (UUID 30313233:34353637:38393a3b:3c3d3e3f), or a copy of one: the array ran without it when the dump was made, so load makes sdd1 with nothing on it, and not a part of the array; to have it in the array, add it on the restored system (mdadm --add)"
+        ]
+    );
+}
+
 /// A LUKS container on an LV of the missing group: assemble's refusal says
 /// the cause too.
 #[test]

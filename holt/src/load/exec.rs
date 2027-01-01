@@ -6374,6 +6374,49 @@ mod tests {
         }
     }
 
+    /// The same of an old member of an array that ran without it; the array's
+    /// own member, where it isn't there, is a failure.
+    #[test]
+    fn close_after_a_restore_without_an_old_member_is_no_failure() {
+        let (t, s, _) = restored("load-exec-close-old-member", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/mdadm", "");
+        let l = crate::load::layout::sample::old_member();
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let map = opts_of(&["--map", "vda=vdb"]);
+        for (path, text) in crate::load::target::prepare(&lay, &map, &s).mapping.records {
+            t.file(&path, text);
+        }
+        // (As in a full run: files were copied before close.)
+        t.file(&status::restore_started_marker(), "layout x -\n");
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let member = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 0, 0);
+        let blank = vec![0u8; 65536];
+        for is_there in [true, false] {
+            with_filesystems(&t);
+            t.file(
+                "/proc/self/mountinfo",
+                "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n",
+            );
+            t.file("/dev/vdb1", if is_there { &member } else { &blank });
+            t.file("/dev/vdb2", &blank);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if closes_the_tree(c) {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+            if is_there {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                let said = "bko-holt load: close: /dev/vdb2 is a member of no md array: vda2 held an old member of md0, ";
+                assert!(err.contains(said), "{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(err.contains("(not made: /dev/vdb1)\n"), "{err}");
+            }
+        }
+    }
+
     /// A group that --leave-out-vg leaves out: the partition and assemble
     /// stages of one run, and those after it, end with exit 0, and close says
     /// what is missing.  What else is missing is still a failure, and without

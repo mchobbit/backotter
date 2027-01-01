@@ -657,7 +657,15 @@ live on.
   is made on it and nothing puts its content back (`closed_lv_note`).  The
   same three on a partition or a whole disk get a note as well (the PV's
   since 2027-01-01, `closed_leaf_note`), and `close` doesn't want them there
-  (below).  Since
+  (below).  The same holds for a partition or a whole disk with an old member of an array
+  that ran without it at the dump (2027-01-01, `old_member_note`): it was
+  removed from the array, or left out when the array started.  Its array UUID
+  is a running array's, but the array doesn't list it.  A member that the
+  array lists is no old one, whether in a slot or a spare; one listed as
+  faulty is left out of `mdadm --create`, as before.  The note says that the
+  device isn't put in the array again, how to add it, and with how many of
+  its devices the array comes back if it was degraded.  An old member on an
+  LV gets no note: `close` doesn't look at LVs.  Since
   2026-12-28 a restore in place over the LUKS container or the md member is
   refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`), as is one
   over a filesystem on an md array that runs on an LV.  So it is, since that day, on a data disk of a system whose backup is its own tree
@@ -1349,10 +1357,12 @@ is still close's failure; status then names partition next, not
 assemble (after a stop marked unfinished, or after an assemble that ended
 when its md, LUKS, LVM or ZFS labels are on the targets' raw devices and
 no copy began: audit review P-3 and its residual).
-Three things on a partition or a whole disk are not "not made", as load makes
+Four things on a partition or a whole disk are not "not made", as load makes
 nothing of them and the plan's note says so (`Built::left_blank`, 2027-01-01):
 a LUKS container that was closed at the dump, a member of an md array that
-wasn't running then, and an LVM PV of no volume group in the dump.  Close's
+wasn't running then, an old member of one that ran without it, and an LVM PV
+of no volume group in the dump.  A member that the array had is still wanted,
+also where the array was degraded.  Close's
 row then reads done and says which isn't there and why ("/dev/vdb2 has no
 LUKS container: ..."), and `close` ends 0 and prints the same, also in its
 log.  Anything else that isn't there is a failure, named alone.

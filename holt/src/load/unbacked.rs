@@ -1362,14 +1362,18 @@ fn which_container(c: &Value, here: &Value) -> Option<Is> {
 /// degraded array), and holds a stale copy of what the running array has, so
 /// it isn't the only copy.
 pub(super) fn array_runs(layout: &Layout, src: &str) -> bool {
-    let uuid = layout.content(src).and_then(|c| s(c, "uuid"));
-    let Some(u) = uuid.map(|u| crate::source::parse::norm_uuid(&u)) else {
-        return false;
+    array_of(layout, src).is_some()
+}
+
+/// That array.
+pub(super) fn array_of<'a>(layout: &'a Layout, src: &str) -> Option<&'a Value> {
+    let uuid = layout.content(src).and_then(|c| s(c, "uuid"))?;
+    let uuid = crate::source::parse::norm_uuid(&uuid);
+    let is_it = |a: &&Value| {
+        let its = a.str_at(&["md", "uuid"]);
+        its.is_some_and(|u| crate::source::parse::norm_uuid(u) == uuid)
     };
-    let arrays = layout.arr(&["storage", "md_arrays"]).iter();
-    arrays
-        .filter_map(|a| a.at(&["md", "uuid"]).and_then(Value::as_str))
-        .any(|a| crate::source::parse::norm_uuid(a) == u)
+    layout.arr(&["storage", "md_arrays"]).iter().find(is_it)
 }
 
 /// The disks and partitions whose content right now tells whether DEV's

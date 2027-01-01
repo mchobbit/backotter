@@ -1290,10 +1290,11 @@ impl Builder<'_> {
             {
                 "an LVM physical volume of no volume group in the dump"
             }
-            // (Not a stale member of an array that the dump has.)
-            "linux_raid_member"
-                if !named("md_arrays", false) && !super::unbacked::array_runs(self.layout, src) =>
-            {
+            "linux_raid_member" if !named("md_arrays", false) => {
+                if let Some(array) = super::unbacked::array_of(self.layout, src) {
+                    self.old_member_note(src, array);
+                    return;
+                }
                 "a member of an md array that wasn't running when the dump was made"
             }
             _ => return,
@@ -1404,6 +1405,37 @@ impl Builder<'_> {
         self.notes.push(format!(
             "{src}: it is a member of an md array{name}{uuid} that wasn't running when the dump was made, so the dump couldn't see inside it and no backup of files has what is in it: load makes {src} anew with nothing on it, not even the md superblock, so the array and its content don't come back; {todo}"
         ));
+    }
+
+    /// The note for SRC, a partition, whole disk or md array which holds an old
+    /// member of ARRAY, one that ran without it: removed from it, or left out
+    /// when it started.  Load puts the array's own members in it again
+    /// (`md_members`), a spare among them, and makes nothing of this one; so
+    /// status's close row doesn't want it there (`Built::left_blank`).  Nothing
+    /// is lost by it: what the array holds is the dump's and the backup's.
+    /// (Close doesn't look at an LV, so one has no note.)
+    fn old_member_note(&mut self, src: &str, array: &Value) {
+        let is_lv = self.lv_name(src).is_some();
+        if is_lv || self.names.dev(src).is_none() || self.is_raw_volume(src) {
+            return;
+        }
+        let md = array.get("md").unwrap_or(&Value::Null);
+        let all = md.get_u64("raid_disks").unwrap_or(0);
+        let slots = md.arr_at(&["members"]).iter();
+        let slots = slots.filter_map(|m| m.get_str("slot")?.parse::<u64>().ok());
+        let there = slots.filter(|slot| *slot < all).count() as u64;
+        let degraded = if there < all {
+            format!("; the array comes back with {there} of its {all} devices, as it was")
+        } else {
+            String::new()
+        };
+        self.notes.push(format!(
+            "{src}: it holds an old member of the md array {} (UUID {}), or a copy of one: the array ran without it when the dump was made, so load makes {src} with nothing on it, and not a part of the array{degraded}; to have it in the array, add it on the restored system (mdadm --add)",
+            array.get_str("name").unwrap_or_default(),
+            md.get_str("uuid").unwrap_or_default()
+        ));
+        let ty = "linux_raid_member".to_string();
+        self.left_blank.push((src.to_string(), ty));
     }
 
     /// `closed_lv_note`'s note for SRC, a partition, whole disk or md array

@@ -930,10 +930,15 @@ pub(crate) fn kind_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Stri
 
 /// Why NODE has nothing of the source's NAME, a container of type TY that
 /// load makes nothing on (`Built::left_blank`).
-fn left_blank_text(node: &str, name: &str, ty: &str) -> String {
+fn left_blank_text(layout: &Layout, node: &str, name: &str, ty: &str) -> String {
+    let array = super::unbacked::array_of(layout, name);
     match ty {
         "crypto_LUKS" => format!(
             "{node} has no LUKS container: {name}'s was closed when the dump was made, so its content isn't in the backup and load didn't make it"
+        ),
+        "linux_raid_member" if let Some(array) = array => format!(
+            "{node} is a member of no md array: {name} held an old member of {}, which ran without it when the dump was made, so load didn't make it; nothing of the array is missing by that",
+            array.get_str("name").unwrap_or_default()
         ),
         "linux_raid_member" => format!(
             "{node} is a member of no md array: the array of {name} wasn't running when the dump was made, so its content isn't in the backup and load didn't make it"
@@ -1592,7 +1597,7 @@ pub(crate) fn read_as<'a>(
             if super::leftvg::on_device(layout, name).is_some() {
                 // (Said of its group, below.)
             } else if let Some((_, ty)) = built.left_blank.iter().find(|(d, _)| d == name) {
-                left_blank.push(left_blank_text(&node, name, ty));
+                left_blank.push(left_blank_text(layout, &node, name, ty));
             } else {
                 blank.push((name.to_string(), node.clone()));
                 unsigned.push(node);
@@ -5221,6 +5226,33 @@ mod tests {
         record(&t, &active, &s);
         let r = close(&active);
         assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb2"), "{r:?}");
+    }
+
+    /// An old member of an array that ran without it isn't load's to make:
+    /// close's row is done and says so.  The array's own member, the one it had
+    /// left, is still wanted, and named alone.
+    #[test]
+    fn close_wants_no_old_member_of_a_running_array() {
+        let t = rescue_j("status-close-md-old-member", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::old_member();
+        record(&t, &l, &s);
+        formatted(&t);
+        let a = ["--map", "vda=vdb", "--only", "status"];
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let close = || {
+            let rows = rows(&lay, &opts_j(&a), &s).0;
+            let r = rows.into_iter().find(|r| r.0 == Stage::Close).unwrap();
+            (r.1, r.2)
+        };
+        let member = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 0, 0);
+        let blank = vec![0u8; 65536];
+        t.file("/dev/vdb1", &member).file("/dev/vdb2", &blank);
+        let said = "/dev/vdb2 is a member of no md array: vda2 held an old member of md0, which ran without it when the dump was made, so load didn't make it; nothing of the array is missing by that";
+        assert_eq!(close(), (State::Done, said.to_string()));
+        t.file("/dev/vdb1", &blank);
+        let missing = "not made: /dev/vdb1".to_string();
+        assert_eq!(close(), (State::NotDone, missing));
     }
 
     /// The mount row reads the tree's mount points as mounted only from

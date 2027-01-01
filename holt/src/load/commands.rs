@@ -230,8 +230,9 @@ pub struct Built {
     pub closed: Vec<String>,
     /// The partitions and whole disks (source names) whose container load
     /// makes nothing on, as the notes say, each with its type: a closed LUKS
-    /// container, a member of an array that wasn't running, a physical volume
-    /// of no volume group (load/rawvol.rs `left_blank`).  Status's close row
+    /// container, a member of an array that wasn't running, an old member of
+    /// one that ran without it, a physical volume of no volume group
+    /// (load/rawvol.rs `left_blank`).  Status's close row
     /// doesn't want those there.
     pub(crate) left_blank: Vec<(String, String)>,
     /// The source devices that steps name and that have none here

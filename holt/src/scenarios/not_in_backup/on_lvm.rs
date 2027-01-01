@@ -299,6 +299,14 @@ fn a_stale_md_member_on_an_lv_is_no_only_copy() {
     let arrays = crate::json::parse(&array).unwrap();
     v.at_mut(&["storage"]).unwrap().put("md_arrays", arrays);
     assert_eq!((only_copies(&v, &it, &args, &[]).len(), notes(&v)), (0, 0));
+    // (By its other name either: close doesn't look for it, so nothing is said.)
+    let b = planned(&v);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("old member")),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.left_blank.is_empty(), "{:?}", b.left_blank);
 }
 
 /// As on Proxmox: two running containers' volumes, one of the host's own that

@@ -648,8 +648,8 @@ tests and not yet in a guest. The table shows the runs before the fix.
   "close ran, but the disks don't show it done: not done (not made: ...)". The system starts.
   62cababf2 does the same. Now load ends with exit 0 and says which container isn't there and
   why ([layload.md](layload.md), "close"). The same goes for a member of an array that was
-  stopped at the dump, and for a physical volume of no volume group: a unit test showed the
-  same fault there.
+  stopped at the dump, for a physical volume of no volume group, and for an old member that
+  had been removed from a running array: unit tests showed the same fault there.
 - **A volume group whose volumes were all inactive at the dump isn't made.** The plan said
   that its volumes come back without content; load ran no `vgcfgrestore` and ended with exit 1.
   Now `assemble` makes the group and its volumes, and the restore ends with exit 0. A group

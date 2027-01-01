@@ -3,8 +3,8 @@
 //! makes nothing on (load/rawvol.rs `closed_leaf_note`).
 
 use super::{
-    at_mut, built_from, data_luks, every_command, json, lv_mut, partition_content, set, swapped,
-    unset,
+    add_disk_like, at_mut, built_from, built_on, corpus, data_luks, every_command, json, lv_mut,
+    partition_content, set, swapped, unset,
 };
 use crate::json::Value;
 use crate::load::Stage;
@@ -463,4 +463,82 @@ fn a_container_that_load_makes_nothing_on_is_noted_and_listed() {
     let plan = built_from(&bare(), &[]);
     assert_empty!(plan.left_blank);
     assert_lacks!(plan.notes, "of no volume group");
+}
+
+/// `ubuntu26-raid`, a mirror on partition 2 of each of four disks, with a
+/// fifth disk like them, vde, that the array had before and has no more.
+fn with_old_member() -> Value {
+    let mut v = corpus("ubuntu26-raid");
+    add_disk_like(&mut v, "vdd", "vde");
+    v
+}
+
+const FIVE: [(&str, &str); 5] = [
+    ("vda", "vda"),
+    ("vdb", "vdb"),
+    ("vdc", "vdc"),
+    ("vdd", "vdd"),
+    ("vde", "vde"),
+];
+
+/// Load makes the array of its own members and nothing of the old one, and
+/// says so; whether all of its places are filled or not.
+#[test]
+fn an_old_member_of_a_running_array_is_noted_and_listed() {
+    let why = "vde2: it holds an old member of the md array md0 (UUID ";
+    let mut v = with_old_member();
+    let plan = built_on(&v, &FIVE, &[]);
+    assert_empty!(plan.problems);
+    assert_eq!(
+        plan.left_blank,
+        [("vde2".to_string(), "linux_raid_member".to_string())]
+    );
+    let note = |plan: &Built| -> String {
+        let mut of = plan.notes.iter().filter(|n| n.contains("vde2"));
+        let note = of.next().unwrap().clone();
+        assert!(of.next().is_none(), "{:#?}", plan.notes);
+        note
+    };
+    assert_starts!([note(&plan)], why);
+    assert_lacks!(note(&plan), "as it was");
+    let create = every_command(&plan);
+    let create = create.lines().find(|c| c.contains("mdadm --create"));
+    assert_lacks!(create.unwrap(), "/dev/vde2");
+
+    // Degraded: vdd2 was pulled out too, and isn't there.
+    let members = at_mut(&mut v, "storage.md_arrays.0.md.members");
+    members.as_array_mut().unwrap().pop();
+    let disks = at_mut(&mut v, "storage.disks").as_array_mut().unwrap();
+    disks.retain(|d| d.get_str("name") != Some("vdd"));
+    let four = [FIVE[0], FIVE[1], FIVE[2], FIVE[4]];
+    let plan = built_on(&v, &four, &[]);
+    assert_has!(
+        note(&plan),
+        "; the array comes back with 3 of its 4 devices, as it was; "
+    );
+}
+
+/// One that the array has, in a place, as a spare or as faulty, is none.
+#[test]
+fn a_member_that_the_array_has_is_no_old_one() {
+    for (slot, state) in [
+        ("4", "in_sync"),
+        ("none", "spare"),
+        ("none", "faulty"),
+        ("3", "faulty"),
+    ] {
+        let mut v = with_old_member();
+        let array = "storage.md_arrays.0";
+        let members = at_mut(&mut v, &format!("{array}.md.members"));
+        members.as_array_mut().unwrap().push(json(&format!(
+            r#"{{"device": "vde2", "slot": "{slot}", "state": "{state}"}}"#
+        )));
+        let raid = at_mut(&mut v, &format!("{array}.md"));
+        if slot == "4" {
+            raid.put("raid_disks", 5u64);
+        }
+        let plan = built_on(&v, &FIVE, &[]);
+        assert_empty!(plan.left_blank, "{slot} {state}");
+        assert_lacks!(plan.notes, "old member", "{slot} {state}");
+    }
 }

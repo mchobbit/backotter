@@ -7,7 +7,7 @@ holt: the restriction-lint parser files (every holt/src file whose crate-level #
 clippy::indexing_slicing: 28 at OG2-10), luksfetch.rs, load/{sizes,readback,fit}.rs; rescue:
 app/time.rs, text.rs, term/keys.rs.  slices(TREE) finds them in a tree, in that order.
 
-The command (cargo-mutants on stable 1.94.1, §7.2, offline):
+The command (cargo-mutants on stable 1.95.0, §7.2, offline):
   cargo mutants --dir TREE/CRATE --file src/FILE.rs --timeout-multiplier 2 --jobs 2
                 --shard K/N --output OUT [--re FN] -- --lib MODULE::
 (after `--`: cargo test's own arguments, so only the module's lib tests judge a mutant).  Counting:

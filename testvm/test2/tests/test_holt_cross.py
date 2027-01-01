@@ -608,8 +608,8 @@ class HoltCrossSysrootLock(unittest.TestCase):
                 f.write(text)
             os.chmod(path, mode)
         put(os.path.join(home, ".cargo", "bin", "rustup"),
-            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n "run -vV") printf "rustc 1.94.1 (fake)\\ncommit-hash: %s\\n" ' + "ef" * 20 + ' ;;\n'
-            ' run*) echo "rustc 1.94.1 (fake)" ;;\n target*) echo x86_64-unknown-freebsd ;;\nesac\n', 0o755)
+            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n "run -vV") printf "rustc 1.95.0 (fake)\\ncommit-hash: %s\\n" ' + "ef" * 20 + ' ;;\n'
+            ' run*) echo "rustc 1.95.0 (fake)" ;;\n target*) echo x86_64-unknown-freebsd ;;\nesac\n', 0o755)
         put(os.path.join(home, ".cargo", "bin", "cargo"),
             '#!/usr/bin/env bash\nif flock -n -x "$LOCKF" true; then echo free >"$PROBE"; else echo held >"$PROBE"; fi\n'
             'mkdir -p "$CARGO_TARGET_DIR/x86_64-unknown-freebsd/release"\n'
@@ -640,7 +640,7 @@ class HoltCrossSysrootLock(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(out, "bko-holt")))
         self.assertEqual(subprocess.run(["flock", "-n", "-x", lockf, "true"]).returncode, 0, "let go at the end")
         j = jload_file(info)
-        self.assertEqual((j["build"], j["kind"]), ("cross:1.94.1:freebsd14@" + "ab" * 6, "cross"))
+        self.assertEqual((j["build"], j["kind"]), ("cross:1.95.0:freebsd14@" + "ab" * 6, "cross"))
         self.assertTrue(j["clang"] and j["lld"], j)
 
 
@@ -679,9 +679,121 @@ class E2Exit(unittest.TestCase):
                     self.assertEqual(self.rc(*self.PASS[:n], text, *self.PASS[n + 1:]), 1)
 
 
+@unittest.skipUnless(FLOCK and shutil.which("ss") and os.path.ismount("/dev/shm"), "needs flock, ss and /dev/shm (the test hosts')")
+class E2Room(unittest.TestCase):
+    """holt-e2.sh's room (its header's "Room"; ref-20261228T2253) and a lost guest, in a fake world: vm-lib.sh,
+    holt-cross.sh and cmp-run.sh are stubs, and the guest's commands go to a log."""
+
+    # LOSE: the guest is gone from the first command that has it on.
+    VM_LIB = """vm_boot() { echo "boot $*" >>"$LOG"; }
+vm_halt() { :; }
+vm_ssh() {
+    [[ $1 == true ]] || echo "T=${T:-} $1" >>"$LOG"
+    [[ -z ${LOSE:-} || $1 != *"$LOSE"* ]] || : >"$LOG.lost"
+    [[ ! -e $LOG.lost ]] || return 255
+    case $1 in
+        *"cargo test"*) echo '{"reason": "compiler-artifact", "target": {"kind": ["lib"], "name": "a"}, "profile": {"test": true}, "executable": "/n/a"}' ;;
+        *--test-threads*) printf 'test t ... ok\\n\\ntest result: ok. 1 passed\\n' ;;
+        *"tar -xf"*|"cat >"*) cat >/dev/null ;;
+    esac
+}
+vm_put() { vm_ssh "cat >$2" <"$1"; }
+"""
+    CROSS = """#!/usr/bin/env bash
+echo "cross incremental=${CARGO_INCREMENTAL:-} debug=${CARGO_PROFILE_DEV_DEBUG:-} $1 $2" >>"$LOG"
+mkdir -p "$3" "$TMPDIR/e2/holt" "$TMPDIR/e2-target"
+echo "$TMPDIR/e2/holt" >"$3/tree"
+for n in a b; do echo x >"$TMPDIR/e2-target/$n"; printf 'lib-%s\\t1\\t%s\\n' $n "$TMPDIR/e2-target/$n"; done >"$3/artifacts.tsv"
+"""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="t2-e2r-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        h = os.path.join(self.d, "testvm", "holttest1d")
+        os.makedirs(h)
+        for n in ("holt-e2.sh", "holt_e2.py", "holt-e2-accepted.md", "illumos-cc.sh"):
+            shutil.copy(os.path.join(H1D, n), h)
+        self.log, self.out, self.tool = (os.path.join(self.d, x) for x in ("log", "out", "testvm/holttest1d/holt-e2.sh"))
+        cmp_run = '#!/usr/bin/env bash\necho "cmp-run $*" >>"$LOG"\n'
+        for path, text in (("testvm/vm-lib.sh", self.VM_LIB), ("testvm/holttest1d/holt-cross.sh", self.CROSS),
+                           ("cmp-run.sh", cmp_run), ("vm", "x"), ("x", "x")):
+            with open(os.path.join(self.d, path), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(self.d, path), 0o755)
+        os.makedirs(os.path.join(self.d, "tmp"))
+
+    def e2(self, *args, **env):
+        r = subprocess.run([BASH, self.tool, *args, os.path.join(self.d, "vm"), os.path.join(self.d, "x"), self.out],
+                           capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, LOG=self.log, BKO_WORK=self.d, TMPDIR=os.path.join(self.d, "tmp"),
+                                    HOLT_CMP_RUN=os.path.join(self.d, "cmp-run.sh"), HOLT_RAM_ROOT="/dev/shm", **env))
+        with open(self.log) as f:
+            return r, f.read()
+
+    def step2(self):
+        with open(os.path.join(self.out, "step2.txt")) as f:
+            return f.read().splitlines()[-1]
+
+    def test_the_reservation_is_the_guest_s_memory_and_2(self):
+        for plat in sorted(holt_e2.TEST_PLATFORMS):
+            with self.subTest(plat):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                _, res = self.e2("--reserved", f"t2-{os.getpid()}", plat)
+                _, log = self.e2(plat)
+                mem = int(re.search(r"^boot .* --memory (\d+)$", log, re.M)[1])
+                self.assertEqual(mem, 8192)
+                self.assertRegex(res, rf"^cmp-run --reserve {'8.5' if plat == 'dragonfly' else '8'} {mem // 1024 + 2} env TMPDIR=/dev/shm/t2e-")
+
+    def test_both_builds_are_small_and_the_native_one_is_bounded(self):
+        for plat in ("freebsd", "openbsd"):
+            _, log = self.e2(plat)
+            self.assertIn(f"cross incremental=0 debug=0 --tests {plat}\n", log)
+            build = [ln for ln in log.splitlines() if "cargo test" in ln][-1]
+            for w in ("CARGO_INCREMENTAL=0 ", "CARGO_PROFILE_DEV_DEBUG=0 ", "CARGO_BUILD_JOBS=2 "):
+                self.assertIn(w, build)
+            self.assertLessEqual(int(re.match(r"T=(\d+) ", build)[1]), 1800)
+            # (OpenBSD's 4 GiB data limit a process, which the lib test's rustc passes)
+            self.assertEqual("ulimit -d unlimited;" in build, plat == "openbsd")
+            self.assertRegex(self.step2(), rf"^E2 step 2 {plat}: PASS, 1 tests")
+
+    def test_dragonfly_s_lib_tests_get_longer(self):
+        with open(os.path.join(self.d, "testvm/holttest1d/holt-cross.sh"), "a") as f:
+            f.write("sed -i 's/^lib-a/lib-bko_holt/' \"$3/artifacts.tsv\"\n")
+        for plat, t in (("dragonfly", "7200"), ("freebsd", "3600")):
+            os.path.exists(self.log) and os.remove(self.log)
+            _, log = self.e2(plat)
+            ts = [ln.split()[0] for ln in log.splitlines() if "e2-target" in ln and "--test-threads" in ln]
+            self.assertEqual(ts, ["T=" + t, "T=3600"], plat)   # (lib-bko_holt, then lib-b)
+
+    def test_a_guest_lost_in_the_tests_ends_the_run(self):
+        _, log = self.e2("netbsd", LOSE="--test-threads")
+        self.assertEqual(log.count("--test-threads"), 1, "the other binaries are not tried")
+        self.assertNotIn("cargo test", log)
+        self.assertEqual(self.step2(), "E2 step 2 netbsd: FAIL (no test results: native; no native build: "
+                                       "the guest is lost: it stopped answering ssh)")
+
+    def test_a_guest_lost_in_the_copies_or_the_build(self):
+        _, log = self.e2("netbsd", LOSE="cat >" + os.path.join(self.d, "tmp", "e2-target"))
+        self.assertNotIn("--test-threads", log)
+        self.assertIn("no native build: the guest is lost", self.step2())
+        os.remove(self.log + ".lost")
+        self.e2("netbsd", LOSE="cargo test")
+        self.assertIn("native build failed (exit 255, the guest is lost: it stopped answering ssh)", self.step2())
+
+    def test_a_full_ram_disk_is_named(self):
+        df = os.path.join(self.d, "bin", "df")
+        os.makedirs(os.path.dirname(df))
+        with open(df, "w") as f:
+            f.write("#!/bin/sh\necho Avail\necho ' 0M'\n")
+        os.chmod(df, 0o755)
+        self.e2("netbsd", LOSE="--test-threads", PATH=os.path.dirname(df) + os.pathsep + os.environ["PATH"])
+        self.assertIn("is full, so QEMU paused it", self.step2())
+
+
 @unittest.skipUnless(FLOCK, "needs flock, sha256sum and GNU stat (the test hosts')")
 class HoltCrossTier3(unittest.TestCase):
-    """I11: openbsd and dragonfly build with the pinned 1.94.1 and -Zbuild-std (rustup has no std
+    """I11: openbsd and dragonfly build with the pinned 1.95.0 and -Zbuild-std (rustup has no std
     for them; RUSTC_BOOTSTRAP=1 for -Z on a stable toolchain), OpenBSD's with -Zcf-protection=branch, and OpenBSD's lld takes -lNAME as OpenBSD's
     ld does (a fake world: rustup, cargo, clang and ld.lld stubs, a current sysroot).  The same world builds
     illumos (tier 2, test_illumos)."""
@@ -697,8 +809,8 @@ class HoltCrossTier3(unittest.TestCase):
                 f.write(text)
             os.chmod(path, mode)
         put(os.path.join(home, ".cargo", "bin", "rustup"),
-            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n "run -vV") printf "rustc 1.94.1 (fake)\\ncommit-hash: %s\\n" ' + "ef" * 20 + ' ;;\n'
-            ' run*) echo "rustc 1.94.1 (fake)" ;;\n component*) echo rust-src ;;\n target*) ;;\nesac\n', 0o755)
+            '#!/bin/sh\ncase "$1 $4" in\n "run --print") echo /fake/sysroot ;;\n "run -vV") printf "rustc 1.95.0 (fake)\\ncommit-hash: %s\\n" ' + "ef" * 20 + ' ;;\n'
+            ' run*) echo "rustc 1.95.0 (fake)" ;;\n component*) echo rust-src ;;\n target*) ;;\nesac\n', 0o755)
         put(os.path.join(home, ".cargo", "bin", "cargo"),
             '#!/usr/bin/env bash\nprintf "%s\\n" "$RUSTUP_TOOLCHAIN" "$RUSTFLAGS" "$*" "${RUSTC_BOOTSTRAP:-}" >"$PROBE"\n'
             f'mkdir -p "$CARGO_TARGET_DIR/{target}/release"\ncp "$FAKE_ELF" "$CARGO_TARGET_DIR/{target}/release/bko-holt"\n', 0o755)
@@ -740,13 +852,16 @@ class HoltCrossTier3(unittest.TestCase):
         with open(probe) as f:
             tc, flags, args, got_boot = f.read().split("\n")[:4]
         self.assertEqual(got_boot, boot, "-Z on the stable toolchain (tier 3 alone)")
+        fix = "-C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/rust-fault-164297.md)
+        self.assertTrue(flags.endswith(" " + fix), flags)
+        self.assertEqual(jload_file(info)["rustc"], "rustc 1.95.0 (fake) " + fix)
         return tc, flags, args, jload_file(info), tmp
 
     def test_openbsd(self):
         tc, flags, args, info, tmp = self.build("openbsd", "openbsd8", "x86_64-unknown-openbsd",
                                                 libs=("libc.so.103.0", "libc.so.104.0", "libc.so.97.2", "libc.a",
                                                       "libc++abi.so.10.0", "libcompiler_rt.a", "libm.so"))
-        self.assertEqual(tc, "1.94.1")
+        self.assertEqual(tc, "1.95.0")
         self.assertIn("-Zbuild-std=std,panic_unwind", args.split())
         self.assertNotIn("--offline", args.split(), "std's crates may come from crates.io")
         self.assertIn("--locked", args.split())
@@ -755,7 +870,7 @@ class HoltCrossTier3(unittest.TestCase):
         self.assertNotIn("/rustc/" + "ef" * 20, flags, "tier 3 keeps its /rustc/src (its bytes unchanged)")
         self.assertEqual(holt_e2.shape(info["out"])["load_flags"], ["E"], "execute-only, as OpenBSD's lld links")
         self.assertEqual((info["build"], info["toolchain"], info["tier"]),
-                         ("cross:1.94.1:openbsd8@" + "cd" * 6, "1.94.1", 3))
+                         ("cross:1.95.0:openbsd8@" + "cd" * 6, "1.95.0", 3))
         # The linker: -lNAME is the newest libNAME.so.MAJOR.MINOR (not libc.a), by name in DT_NEEDED.
         r = subprocess.run([os.path.join(tmp, "holt-cross-ld"), "-o", "x", "-L/usr/lib", "-lc", "-lc++abi", "-lcompiler_rt", "-lm",
                             "-lnone", "-l:libc.so.97.2"], capture_output=True, text=True, timeout=30)
@@ -765,10 +880,10 @@ class HoltCrossTier3(unittest.TestCase):
 
     def test_dragonfly(self):
         tc, flags, args, info, tmp = self.build("dragonfly", "dragonfly6", "x86_64-unknown-dragonfly")
-        self.assertEqual(tc, "1.94.1")
+        self.assertEqual(tc, "1.95.0")
         self.assertIn("-Zbuild-std=std,panic_unwind", args.split())
         self.assertNotIn("-Zcf-protection=branch", flags.split(), "DragonFly's VM build has no landing pads")
-        self.assertEqual(info["build"], "cross:1.94.1:dragonfly6@" + "cd" * 6)
+        self.assertEqual(info["build"], "cross:1.95.0:dragonfly6@" + "cd" * 6)
         self.assertFalse(os.path.exists(os.path.join(tmp, "holt-cross-ld")))
         self.assertEqual(holt_e2.shape(info["out"])["load_flags"], ["RE"], "xonly is OpenBSD's alone")
         with open(os.path.join(tmp, "holt-cross-cc")) as f:
@@ -782,12 +897,12 @@ class HoltCrossTier3(unittest.TestCase):
         runtime's runpath /usr/gcc/15/lib/amd64, as the VM build's (E2 step 0, 2026-12-19)."""
         gcc = "opt/gcc-15/lib/gcc/x86_64-pc-solaris2.11/15.2.0"
         tc, flags, args, info, tmp = self.build("illumos", "omnios60", "x86_64-unknown-illumos", dirs=(gcc,), boot="")
-        self.assertEqual(tc, "1.94.1")
+        self.assertEqual(tc, "1.95.0")
         self.assertIn("--offline", args.split(), "rustup's std: nothing fetched")
         self.assertIn("--remap-path-prefix=/fake/sysroot/lib/rustlib/src/rust=/rustc/" + "ef" * 20, flags.split(),
                       "std's sources /rustc/HASH, rust-src or not: the same bytes on every host (2026-12-19)")
         self.assertEqual((info["build"], info["sysroot_guest"], info["tier"]),
-                         ("cross:1.94.1:omnios60@" + "cd" * 6, "omnios60", 2))
+                         ("cross:1.95.0:omnios60@" + "cd" * 6, "omnios60", 2))
         sr = os.path.join(os.path.dirname(tmp), "cache", "sysroot", "omnios60")
         with open(os.path.join(tmp, "holt-cross-cc")) as f:
             cc = f.read()

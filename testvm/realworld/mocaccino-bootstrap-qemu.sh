@@ -118,7 +118,7 @@
 # bko-holt in TOOLS_DIR must be os/mocaccino's (it is refused unless its
 # MOCACCINO_DRACUT step, "mocaccino-dracut --rebuild-all", is in it).  On an
 # amd64 farm host, from the branch's copy in ~/backotter-work/mocaccino-wt
-# (rsynced there, never sync-hosts), with rustup's Rust 1.94.1 and its
+# (rsynced there, never sync-hosts), with rustup's Rust 1.95.0 and its
 # x86_64-unknown-linux-gnu target, as holt-bin's are built (static,
 # +crt-static: build-holt.sh linux):
 #

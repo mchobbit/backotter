@@ -155,6 +155,28 @@ class Drives(Compare):
                 dst["storage"]["mounts"] = [*src["storage"]["mounts"], own]
                 self.differs(src, dst, "storage.mounts")
 
+    def test_the_dumps_warning_of_other_drives(self):
+        """vanilla-3.0-20261117-132713 (x13, 2026-12-31): since 2026-12-25 the
+        dump says that such mounts aren't in the backup.  The words are load's
+        own (report.rs); one that names any other mount stays a difference."""
+        left = one(r'^const ON_LEFT_OUT: &str = "(.*)";', (REPO / "holt/src/report.rs").read_text(), "report.rs's words")
+
+        def pair_with(warning):
+            src, dst = pair("solus49")
+            for at, dev in (("/run/media/m/Ubuntu-Server 26.10 amd64", "sda1"), ("/var/mnt/bs1-backup", "sdb1")):
+                usb = {"source": f"/dev/{dev}", "fstype": "ext4", "device": None}
+                dst["storage"]["mounts"].append(dict(usb, target=at, devno="8:17", root="/", options="rw"))
+                dst["storage"]["backup_sources"].append(dict(usb, path=at, subvol=None, **{"from": at}))
+            dst["warnings"] = [*dst["warnings"], warning]
+            return src, dst
+        for said in ('"/run/media/m/Ubuntu-Server 26.10 amd64", /var/mnt/bs1-backup are', "/var/mnt/bs1-backup is"):
+            with self.subTest(said):
+                out = self.same(*pair_with(said + left), "mounts of other drives: ")
+                self.assertIn("; the dump's warning of them (restored)", out)
+        for said in ("/srv, /var/mnt/bs1-backup are" + left, "/srv is" + left, "/var/mnt/bs1-backup is hidden"):
+            with self.subTest(said):
+                self.differs(*pair_with(said), "warnings.")
+
     def test_another_testbed(self):
         src, dst = pair("bs1-ubuntu2610-zfsenc")
         disk(dst).update(serial="OTHER", model="Micron MTFDHBA512TDV", wwid="eui.0", firmware_revision="1", transport="sata")
@@ -611,6 +633,29 @@ class Older(Compare):
         root[0]["orphan_file_blocks"] = 2
         self.differs(src, dst, "storage.disks.0.partitions.2.content.orphan_file_blocks")
 
+    def test_what_vanilla_lacked(self):
+        """vanilla-3.0-20261117-132713 and kaos-20261213-162117 (x13, 2026-12-31): the hidden mounts
+        looked for, which package database it is, /etc/lsb-release's name."""
+        new = {"storage": ("covered_by_recorded", True), "boot": ("package_db", "dpkg"), "os": ("distrib_id", "Vanilla")}
+        src, dst = self.restored("vanilla3")
+        for k, (f, v) in new.items():
+            dst[k][f] = v
+        out = self.same(src, dst, self.LACKS)
+        for said in ("storage.covered_by_recorded true", "boot.package_db dpkg", "os.distrib_id Vanilla"):
+            self.assertIn(said, out)
+        # The other way round each is a loss; and what both have is compared.
+        self.differs(dst, src, *(f"{k}.{f}" for k, (f, _) in new.items()), "keyboard.", "time.", "storage.sys_tz_minuteswest")
+        src = copy.deepcopy(dst)
+        dst["boot"]["package_db"], dst["os"]["distrib_id"] = "rpm", "Other"
+        self.differs(src, dst, "boot.package_db", "os.distrib_id")
+        # A source that has the older two is from after them: only the last may be new.
+        del src["os"]["distrib_id"]
+        dst["boot"]["package_db"] = "dpkg"
+        src["generated"] = "2026-12-28T00:00:00Z"
+        self.same(src, dst, self.LACKS + "os.distrib_id Other")
+        src["generated"] = "2026-12-30T00:00:00Z"
+        self.differs(src, dst, "os.distrib_id")
+
     def test_what_a_disk_holds_itself(self):
         """A FAT on the disk itself, an MBR with nothing but its code: a dump of
         2026-12-23 has neither's field, and is told by tool.features."""
@@ -698,6 +743,63 @@ class Rest(Compare):
         src, dst = pair("ubuntu24-uefi")
         dst["boot"]["grub"]["grub_cfg"]["modules"].remove("ext2")
         self.differs(src, dst, "boot.grub.grub_cfg.modules")
+
+    KERNEL, ROOT = "/boot/vmlinuz-6.8.0-149-generic", "root=UUID=0d0d0d0d-0000-4000-8000-00000000000d"
+
+    def vitruvian(self, words="ro rw quiet splash loglevel=3", resume=True):
+        """VitruvianOS's installer's menu, and update-grub's after the restore,
+        with WORDS in it (made from its two real pairs of dumps)."""
+        both = src, dst = pair("ubuntu24-uefi")
+        part = disk(src)["partitions"][-1]
+        part["content"] = disk(dst)["partitions"][-1]["content"] = {"type": "swap", "uuid": "5a5a5a5a-0000-4000-8000-00000000005a"}
+        lines = (f"($root){self.KERNEL} {self.ROOT} rw quiet splash" + " resume=UUID=5a5a5a5a-0000-4000-8000-00000000005a" * resume,
+                 f"{self.KERNEL} {self.ROOT} {words}")
+        for d, line, title, run in zip(both, lines, ("Vitruvian", "Vitruvian GNU/Linux, with Linux 6.8.0-149-generic"), ("(hd1,gpt3)", "")):
+            g = d["boot"]["grub"]
+            g["default_grub"] = {"GRUB_DISTRIBUTOR": "Vitruvian", "GRUB_CMDLINE_LINUX": "rw", "GRUB_CMDLINE_LINUX_DEFAULT": "quiet splash loglevel=3"}
+            g["grub_cfg"].update(entries=[title, "Vitruvian (Safe Mode)"], default_linux=line,
+                                 default_initrd="($root)" * (d is src) + "/boot/initrd.img-6.8.0-149-generic")
+            ran = ["BOOT_IMAGE=" + run + line.split()[0].replace("($root)", ""), *line.split()[1:]]
+            d["boot"]["cmdline"] = {"raw": " ".join(ran) + "\n", "words": ran[:-1] + [ran[-1] + "\n"], "storage": {"BOOT_IMAGE": ran[0]}}
+        src["boot"]["grub"]["grub_cfg"]["modules"], dst["boot"]["grub"]["grub_cfg"]["modules"] = ["part_msdos", "ext2"], ["ext2", "bli"]
+        src["boot"]["efi"]["loader_interface"] = dict.fromkeys(dst["boot"]["efi"]["loader_interface"])
+        dst["boot"]["efi"]["loader_interface"] = dict(src["boot"]["efi"]["loader_interface"], loader_info="GRUB 2.12-9+deb13u4",
+                                                      loader_device_partuuid=next(p["uuid"] for p in disk(dst)["partitions"] if p["type"].startswith("c12a7328-")))
+        return both
+
+    def test_vitruvians_menu(self):
+        what = "VitruvianOS's own GRUB menu made Debian's by load: "
+        self.same(*self.vitruvian(), what)
+        self.same(*self.vitruvian(resume=False), what)
+
+    def test_vitruvians_menu_is_what_its_settings_say(self):
+        """Another word than /etc/default/grub's, or another system."""
+        fields = "boot.cmdline.", "boot.grub.grub_cfg.", "boot.efi.loader_interface.loader_"
+        for words in ("ro rw quiet splash", "ro rw quiet splash loglevel=3 single", "rw quiet splash loglevel=3"):
+            with self.subTest(words):
+                self.differs(*self.vitruvian(words), *fields)
+        src, dst = self.vitruvian()
+        for d in (src, dst):
+            d["boot"]["grub"]["default_grub"]["GRUB_DISTRIBUTOR"] = "Debian"
+        self.differs(src, dst, *fields)
+        # A word of the installer's that is lost, and is no resume= of the swap.
+        for lost in ("resume=UUID=0c0c0c0c-0000-4000-8000-0000000000cc", "cryptdevice=/dev/sda3:root"):
+            with self.subTest(lost):
+                src, dst = self.vitruvian(resume=False)
+                g, c = src["boot"]["grub"]["grub_cfg"], src["boot"]["cmdline"]
+                g["default_linux"] += " " + lost
+                c.update(raw=c["raw"].strip() + f" {lost}\n", words=[w.strip() for w in c["words"]] + [lost])
+                self.differs(src, dst, *fields)
+        # Beside the rule: an entry of the menu, the running kernel, and the loader's ESP.
+        src, dst = self.vitruvian()
+        dst["boot"]["grub"]["grub_cfg"]["entries"].pop()
+        self.differs(src, dst, *fields)
+        src, dst = self.vitruvian()
+        dst["boot"]["cmdline"]["words"].insert(3, "single")
+        self.differs(src, dst, *fields)
+        src, dst = self.vitruvian()
+        dst["boot"]["efi"]["loader_interface"]["loader_device_partuuid"] = "0c0c0c0c-0000-4000-8000-0000000000cc"
+        self.differs(src, dst, "boot.efi.loader_interface.loader_")
 
     def test_deepins_header(self):
         src, dst = pair("deepin25")
@@ -895,13 +997,13 @@ class LongValues(Compare):
 
 
 class Step(Compare):
-    """bs1-verify's step: a note that can't fail a run or stop it, until
-    LAYOUT=check."""
+    """bs1-verify's step: a check like its others, which doesn't stop it; with
+    LAYOUT=note, one that can't fail a run."""
 
-    def step(self, here, src=None, dst=None, switch="note", reformat=None, plan=None):
+    def step(self, here, src=None, dst=None, switch="check", reformat=None, plan=None):
         """The step run with HERE's tools: its output, its count of failed checks."""
         v = VERIFY.read_text()
-        self.assertEqual(v.count("\nLAYOUT=note\n"), 1, "it isn't a note")
+        self.assertEqual(v.count("\nLAYOUT=check\n"), 1, "it isn't a check")
         a = self.t / "attempt"
         a.mkdir(exist_ok=True)
         for f, d in ((self.t / "layout.json", src), (a / "after.json", dst)):
@@ -933,10 +1035,10 @@ class Step(Compare):
     WHAT = "the layout comparison with the source's dump: "
 
     def test_no_difference(self):
-        out, fails = self.step(self.drive(), *pair("solus49"))
+        out, fails = self.step(self.drive(), *pair("solus49"), switch="note")
         self.assertIn(f"\n  note  {self.WHAT}no differences\n", "\n" + out)
         self.assertEqual(fails, 0)
-        out, fails = self.step(self.drive(), *pair("solus49"), switch="check")
+        out, fails = self.step(self.drive(), *pair("solus49"))
         self.assertEqual((out.splitlines()[0], fails), (f"  ok    {self.WHAT}no differences", 0))
 
     def changed(self):
@@ -946,7 +1048,7 @@ class Step(Compare):
         return src, dst
 
     def test_a_difference(self):
-        out, fails = self.step(self.drive(), *self.changed())
+        out, fails = self.step(self.drive(), *self.changed(), switch="note")
         self.assertEqual(out.splitlines()[:3], [
             "        allowed: the label of what had the whole disk before: /dev/disk/by-label/old",
             '        DIFF storage.disks.0.partitions.2.partlabel: "" -> "FAIL"',
@@ -954,7 +1056,7 @@ class Step(Compare):
         self.assertEqual(fails, 0)
         self.assertNotRegex(out, r"(?m)^\s*FAIL\b")      # (bs1-d7 counts such lines)
         self.assertIn("\ndifferences: 1\n", (self.t / "attempt/layout-compare.txt").read_text())
-        out, fails = self.step(self.drive(), *self.changed(), switch="check")
+        out, fails = self.step(self.drive(), *self.changed())
         self.assertEqual((out.splitlines()[2], fails), (f"  FAIL  {self.WHAT}1 differences (layout-compare.txt)", 1))
 
     def test_the_storage_is_shown(self):
@@ -965,7 +1067,7 @@ class Step(Compare):
         out, _ = self.step(self.drive(), src, dst)
         lines = out.splitlines()
         self.assertIn('        DIFF storage.disks.0.partitions.2.partlabel: "" -> "FAIL"', lines)
-        self.assertEqual(lines[40], f"  note  {self.WHAT}51 differences (layout-compare.txt); a note, which stops nothing")
+        self.assertEqual(lines[40], f"  FAIL  {self.WHAT}51 differences (layout-compare.txt)")
 
     def test_a_long_line_is_whole(self):
         """What differs may be at the end of one, and the words of a rule are said nowhere else."""
@@ -989,11 +1091,11 @@ class Step(Compare):
                 ("bs1-layout ends early", self.drive(layout="raise KeyError('storage')"), both, "KeyError: 'storage'"),
                 ("a count and no end", self.drive(layout="print('differences: 0'); raise SystemExit(1)"), both, "")):
             with self.subTest(name):
-                out, fails = self.step(drive, *args)
+                out, fails = self.step(drive, *args, switch="note")
                 self.assertIn(f"\n  note  {self.WHAT}couldn't be made (layout-compare.err); a note, which stops nothing\n", "\n" + out)
                 self.assertIn(why, out)
                 self.assertEqual(fails, 0)
-                out, fails = self.step(drive, *args, switch="check")
+                out, fails = self.step(drive, *args)
                 self.assertIn(f"\n  FAIL  {self.WHAT}couldn't be made (layout-compare.err)\n", "\n" + out)
                 self.assertEqual(fails, 1)
 

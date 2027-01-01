@@ -217,6 +217,46 @@ fn gentoo_sdboot_bls() {
     assert!(b.notes.iter().any(|n| n.contains("installkernel's bls layout")), "{:?}", b.notes);
 }
 
+/// An entry whose `version` line is text of the owner's: the kernel is still
+/// its directory's, in the dump and for dracut.
+#[test]
+fn gentoo_sdboot_entry_with_its_own_version() {
+    let t = gentoo_sdboot(false);
+    let entry = t.p(&format!("/efi/loader/entries/{MID}-{KV}.conf"));
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let line = format!("version    {KV}\n");
+    assert!(text.contains(&line), "{text}");
+    std::fs::write(&entry, text.replace(&line, "version    My kernel\n")).unwrap();
+    let (v, b) = plan(&t, |_| {});
+    let kernels = arr(&v, &["boot", "gentoo", "bls", "kernels"]);
+    assert!(kernels.iter().any(|k| s(k, &["version"]) == KV), "{kernels:?}");
+    let (_, plain) = plan(&gentoo_sdboot(false), |_| {});
+    assert_eq!(boot_stage(&b), boot_stage(&plain));
+    assert_eq!((b.problems, b.notes), (plain.problems, plain.notes));
+}
+
+/// A kernel in a directory made by hand, whose entry says the version that
+/// /lib/modules has: dracut runs for that.
+#[test]
+fn gentoo_sdboot_directory_by_hand() {
+    let t = gentoo_sdboot(false);
+    let entry = t.p(&format!("/efi/loader/entries/{MID}-{KV}.conf"));
+    let text = std::fs::read_to_string(&entry).unwrap();
+    let (made, by_hand) = (format!("/{MID}/{KV}"), format!("/{MID}/stable"));
+    std::fs::write(&entry, text.replace(&format!("{made}/"), &format!("{by_hand}/"))).unwrap();
+    std::fs::rename(t.p(&format!("/efi{made}")), t.p(&format!("/efi{by_hand}"))).unwrap();
+    let (v, b) = plan(&t, |_| {});
+    let kernels = arr(&v, &["boot", "gentoo", "bls", "kernels"]);
+    let by_entry = |k: &&Value| k.get("version_by_entry") == Some(&Value::Bool(true));
+    let by_entry: Vec<&Value> = kernels.iter().filter(by_entry).collect();
+    let versions: Vec<&str> = by_entry.iter().map(|k| s(k, &["version"])).collect();
+    assert_eq!(versions, [KV], "{kernels:?}");
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let q = crate::load::shell_quote(DRACUT_ONE_IMAGE);
+    let remade = format!("chroot /mnt/bko-target sh -c {q} sh {KV} /efi{by_hand}/initrd\n");
+    assert!(boot_stage(&b).contains(&remade), "{}", boot_stage(&b));
+}
+
 /// A source with a crypttab: the same commands with `DRACUT_ONE_IMAGE_TAB`,
 /// which keeps the restored images' crypttab lines (docs/design/centos.md);
 /// not its `_KEEP_MODE_TAB` (vfat).  Nothing else of the boot stage changes.

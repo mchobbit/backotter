@@ -1,0 +1,54 @@
+{
+ "format": "backotter-release",
+ "schema": 1,
+ "number": 10,
+ "version": "0.4.0",
+ "date": "2027-03-01T10:00:00Z",
+ "files": [
+  {
+   "kind": "image",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter-live-linux-0.4.0-amd64.img",
+   "size": 3145728,
+   "sha256": "130a99ab1984191e2d302911869f4f698c7a1473b45e73fcf70c684d741e6bf3",
+   "url": "https://github.com/mchobbit/backotter/releases/download/v0.4.0/backotter-live-linux-0.4.0-amd64.img"
+  },
+  {
+   "kind": "image",
+   "platform": "linux",
+   "arch": "arm64",
+   "version": "0.4.0",
+   "name": "backotter-live-linux-0.4.0-arm64.img",
+   "size": 3145728,
+   "sha256": "130a99ab1984191e2d302911869f4f698c7a1473b45e73fcf70c684d741e6bf3",
+   "url": "https://github.com/mchobbit/backotter/releases/download/v0.4.0/backotter-live-linux-0.4.0-arm64.img"
+  },
+  {
+   "kind": "image",
+   "platform": "freebsd",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter-live-freebsd-0.4.0-amd64.img",
+   "size": 3145728,
+   "sha256": "130a99ab1984191e2d302911869f4f698c7a1473b45e73fcf70c684d741e6bf3",
+   "url": "https://github.com/mchobbit/backotter/releases/download/v0.4.0/backotter-live-freebsd-0.4.0-amd64.img"
+  },
+  {
+   "kind": "deb",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter_0.4.0_amd64.deb",
+   "size": 10,
+   "sha256": "c5919a885d0e983e8bcfedc3ad1ab67b4020c2c31be5bfc2e8117f072fdc9106",
+   "url": "https://kotter.dev/release/0.4.0/backotter_0.4.0_amd64.deb"
+  }
+ ],
+ "no_image": [],
+ "keys": [
+  "main RWROu2rlHmd8gZucZ0mpeiC3AuuoJc9ka0OfOn4cyIHGaoGXJfMn2Y0I",
+  "spare RWQoN8IH8oCB0pcwcWDT7Ext2mOAe4isSngQLGe7V7w0AbpZzqXolUdb"
+ ]
+}

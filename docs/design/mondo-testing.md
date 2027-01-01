@@ -485,10 +485,11 @@ Two more count only where a better source is missing:
   one says `n`, which can stand in an `if` that wasn't true; so does a value that
   only the shell knows, and a file that can't be used but has the word in it.  The
   layout itself has the last value, as `grub-mkconfig` does.
-- More `dm-` devices in `/proc/partitions` than volumes, if fdisk's list is
-  missing.  That list has each mapped device by its name (seen in `rlvm`), but
-  for LVM's private ones (knowledge); the kernel's has those too, so a thin
-  pool or a snapshot would look like encryption.
+- More `dm-` devices in `/proc/partitions` than volumes and mapped devices
+  mounted by hand (each counted once), if fdisk's list is missing.  That list
+  has each mapped device by its name (seen in `rlvm`), but for LVM's private
+  ones (knowledge); the kernel's has those too, so a thin pool or a snapshot
+  would look like encryption.
 
 Not refused, only noted: a device that was mounted by hand, isn't in fstab and
 has no files in the backup, such as an encrypted stick.  Without the log's list
@@ -651,7 +652,8 @@ model it until a dump was taken.  "held": Test2 doesn't restore this guest yet
 | | `fedora44-uefi`: UEFI, btrfs, XFS `/boot` | native, real | **proven** | keep | 3 |
 | | `fedora44-raid`: UEFI, 2 disks, RAID 1 for all, the ESP too (metadata 1.0), btrfs | native | `md` | proven | 5 |
 | | `kinoite44`: an ostree system with Fedora's name | no | `os_unsupported` | refused: done | 1 |
-| Fedora 45 | none found; to build | native | by its disks | proven | 4 |
+| Fedora 45 | `kinoite45`: an ostree system with Fedora's name | no | `os_unsupported` | refused: done | 1 |
+| | none found with Mondo's disks; to build | native | by its disks | proven | 4 |
 | Nobara 44 | none found on the hosts; LUKS2, LVM, ext4 | native | `luks` | proven | 4 |
 | Ultramarine 45 | `ultramarine45` (chopin, copland): UEFI, LUKS2, btrfs, 2 sv, ext4 `/boot`, SELinux | native | `luks` | proven | 4 |
 
@@ -734,7 +736,7 @@ Mondo backup of them exists is knowledge, not proof.
 | System | Guest | Why not |
 |---|---|---|
 | Vanilla OS 3 | `vanilla3` | two read-only roots in thin volumes, renewed as images |
-| Bazzite 44 and 45, Aurora 45 | none; Kinoite is their base (`kinoite44`) | ostree |
+| Bazzite 44 and 45, Aurora 45 | none; Kinoite is their base (`kinoite44`, `kinoite45`) | ostree |
 | SteamOS 3 | `steamos3` | A/B images, read-only |
 | KDE Linux | `kdelinux`, `kdelinux-luks` | an image; no fstab (Mindi stops without one) |
 | GNOME OS | `gnomeos51`, `gnomeos51-tpm` | verity images |
@@ -759,7 +761,7 @@ each of them (`grade.rs`), must be refused with this text, never planned:
 `the system is ...; bko-holt can restore it from a BackOtter backup, but Mondo
 Rescue can't back up systems of this kind, so this backup can't be complete`
 
-The same for `kinoite44`, `truenas25` and Proxmox, whose os-release says
+The same for `kinoite44`, `kinoite45`, `truenas25` and Proxmox, whose os-release says
 Fedora or Debian: they must not pass as the plain system.  For Proxmox two more
 modelled backups have LVM instead of ZFS, one of them with a thin volume; else
 ZFS alone would get it refused, and the test would prove nothing.  Backup Server,

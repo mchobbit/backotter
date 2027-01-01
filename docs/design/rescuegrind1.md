@@ -367,7 +367,8 @@ As OtterGrind1's (docs/ottergrind1.md:223-229), plus:
 - never build images, start farm runs or wait for them; name the
   platforms the fix touches and the cells it makes due;
 - holt tests by `testvm/holt-warm test TAG`, TAG `<claim label>-rg1-N`
-  (CLAUDE.md:136); rescue tests by `cargo test` in a warm dir on a build
+  (CLAUDE.md:136); rescue tests by
+  `~/.cargo/bin/cargo +1.95.0 test --locked --offline` in a warm dir on a build
   host under `cmp-run.sh --reserve` (GateTest2's `rescue` layer, since
   2026-12-23, tests committed sources only);
 - a fix that changes restore output: not made; a user item;

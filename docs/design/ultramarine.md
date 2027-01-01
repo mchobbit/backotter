@@ -634,7 +634,8 @@ bko-holt was built from 78305652 (sha256 `e273c82bfa5a...`), rustic-bko is
   list and the btrfs subvolumes are unchanged, and no unit failed.
 - **SELinux denials.** The two of `ultramarine-dgpu-detect.service` (Fourth
   run) were there before the backup. `backshot1 xcheck`'s `selinux` check,
-  which fails on any denial, wasn't run.
+  which failed on any denial then, wasn't run. It parked BackShot1All's row
+  on them on 2026-12-31; since then it excuses these two, on Ultramarine alone.
 - Nobody logged in at the desktop between the backup and verify: a login
   adds files under /home/tester, which verify would call unexpected.
 

@@ -301,7 +301,7 @@ if what == "bootstrap":
         out += ["--with", w]
     out += ["--input", iso, "--ok", b["ok"], "--kexec", "--limit", str(limit), "--", *b["args"]]
 elif what == "wait":
-    out = [rid, "--result", b["kexec_result"], "--limit", str(limit + (90 if r.get("first_boot_typed") else 10))]
+    out = [rid, "--result", b["kexec_result"], "--limit", str(limit + (45 if r.get("first_boot_typed") else 10))]
 elif what == "markers":
     out = [b["ok"], b["kexec_result"]]
 else:

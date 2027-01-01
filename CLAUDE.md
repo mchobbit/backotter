@@ -13,6 +13,19 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
   their branch `backotter` (main machine, and Bigfoot: see "Fork commits on
   Bigfoot" below).
+- gmkthree (user, 2026-12-29) is for code audits only. It is not a farm host or
+  a controller: it never drives the farm, runs sync-hosts or takes the farm
+  claim. It commits only on its own branches, never on `main` or the forks'
+  `backotter`. Heavy builds and tests there run in `bko.slice` (4 GB, 2 cores),
+  since the machine also runs Plex and Samba.
+  It may log in to the six farm hosts (user, same day) for its own builds and
+  code tests: spread them with `testvm/pick-host --reserve`, start `holt-warm`
+  tags with `gmkthree-`, and keep to "Farm etiquette". No t2 runs from there.
+  It may ask Bigfoot to run farm tests (user, 2026-12-30), with
+  `testvm/bigfoot` or a Claude session on Bigfoot over SSH; Bigfoot is then the
+  controller, and its rules here hold. It has a full login there (`ssh
+  bigfoot`), for that only: never touch Bigfoot's pools or other services, and
+  leave farm-wide runs and image work to a Claude session on Bigfoot.
 - Push when you think it's appropriate, without asking (user, 2026-12-25), in
   accordance with the best practices at
   https://gitmore.io/resources/checklists/git-workflow-standards-checklist
@@ -257,6 +270,13 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   guests; it tests from a `~/backotter-work/<name>-wt` copy.
 - It merges when the OS passes the gate in docs/os-branches.md; the main
   machine or Bigfoot merges it into `main` (`--no-ff`) and deletes it.
+
+## Rust version
+- The minimum is Rust 1.95 (user, 2026-12-28), for every bko* program (bko-holt,
+  bko-backup, bko-rescue, bko-mondo) and the rustic forks: rustic_core 0.15.0
+  needs it. Going above 1.95 is the user's decision.
+- Every release build has the flag against Rust issue 164297 (a fault that
+  silently makes wrong code): docs/rust-fault-164297.md.
 
 ## Naming
 - BackOtter abbreviates to `bko`/`BKO` (restic-bko, BKO-CHECK), never `bo`/`BO`.

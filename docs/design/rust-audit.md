@@ -66,10 +66,11 @@ These beat a generic recommendation; a finding that only asks to break one is
 recorded and dropped, not fixed.
 
 1. **holt has no dependencies** (its Cargo.toml says why: offline builds with
-   Debian's own cargo).  No `thiserror`, `anyhow`, `serde`, `libc` or `nix`:
+   cargo alone).  No `thiserror`, `anyhow`, `serde`, `libc` or `nix`:
    their idioms are written by hand.  That includes holt's own JSON reader.
-2. **holt's floor is Rust 1.85** (Debian 13).  Clippy runs with `msrv =
-   "1.85"` so it suggests nothing newer.
+2. **holt's floor is Rust 1.95** (the user, 2026-12-28; until then 1.85,
+   Debian 13's).  Clippy runs with `msrv = "1.95"` so it suggests nothing
+   newer.
 3. **The forks stay rebasable onto each upstream release** (the forks'
    `BACKOTTER.md`):
    no reformatting or renaming of upstream lines, our code in our own files

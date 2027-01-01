@@ -1,20 +1,29 @@
-//! `load` for `MocaccinoOS` (docs/design/mocaccino.md, "bko-holt"): its
+//! `load` for `MocaccinoOS` (docs/design/mocaccino.md, "bko-holt").  Its
 //! boot stage is Linux's (crypttab's and `install_items`' key files, GRUB,
-//! the boot entries) but for the initramfs, which
-//! `mocaccino-dracut --rebuild-all` remakes under `MocaccinoOS`'s own name,
-//! `/boot/initramfs-TYPE-ARCH-K` (`MOCACCINO_DRACUT`), never the
-//! `/boot/initramfs-K.img` Gentoo's arm (`gentoo_initramfs`) would make:
-//! `MocaccinoOS` has /etc/gentoo-release, but its os id wins.
+//! the boot entries) but for the initramfs.
 //!
-//! GRUB needs nothing of its own here: format keeps the LUKS UUID that the
-//! GRUB image's `cryptomount -u` and `rd.luks.uuid=` name, the UEFI arm runs
-//! grub-install into the NVRAM entry's directory (`EFI/Mocaccino_Linux`,
-//! `bootloader_id`) with `GRUB_ENABLE_CRYPTODISK=y` as restored, renews the
-//! fallback copy the dump saw (`EFI/boot/bootx64.efi`), remakes grub.cfg,
-//! and makes the boot entry again (`efi_entries`).
+//! The initramfs is remade by `mocaccino-dracut --rebuild-all`
+//! (`MOCACCINO_DRACUT`), under `MocaccinoOS`'s own name for it,
+//! `/boot/initramfs-TYPE-ARCH-K`.  `MocaccinoOS` has /etc/gentoo-release too,
+//! but its os id wins: Gentoo's arm (`gentoo_initramfs`) would make a
+//! `/boot/initramfs-K.img`.
+//!
+//! GRUB needs nothing of its own here:
+//! - format keeps the LUKS UUID, which the GRUB image's `cryptomount -u` and
+//!   `rd.luks.uuid=` name;
+//! - the UEFI arm runs grub-install into the NVRAM entry's directory
+//!   (`EFI/Mocaccino_Linux`, `bootloader_id`), with `GRUB_ENABLE_CRYPTODISK=y`
+//!   as restored, renews the fallback copy that the dump saw
+//!   (`EFI/boot/bootx64.efi`), remakes grub.cfg, and makes the boot entry
+//!   again (`efi_entries`).
 
 use super::commands::{Builder, Cmd, MOCACCINO_DRACUT};
+use super::layout::Layout;
+use crate::boot::{MOCACCINO_DRACUT as PROGRAM, MOCACCINO_DRACUT_CONF as CONF};
 use crate::json::Value;
+
+/// The variable of mocaccino-dracut's that holds dracut's arguments.
+const COMMON_ARGS: &str = "MOCACCINO_DRACUT_COMMON_ARGS";
 
 impl Builder<'_> {
     /// Whether the source is `MocaccinoOS` (os-release's `ID=mocaccinoos`).
@@ -22,84 +31,138 @@ impl Builder<'_> {
         self.layout.str_at(&["os", "id"]) == Some("mocaccinoos")
     }
 
-    /// `MocaccinoOS`'s initramfs step: `MOCACCINO_DRACUT` in the chroot, for
-    /// the kernels in /boot with an image (`kernel-TYPE-ARCH-K` and
-    /// `initramfs-TYPE-ARCH-K`, K ending in `-mocaccino`), checking after
-    /// that each remade image still has dracut's crypt module, etc/crypttab
-    /// and the key file dracut's `install_items` carries
-    /// (`boot.initramfs.dracut_key`, when it was there at the dump), each
-    /// as the restored one had it, and its resume= too.  Refused at plan
-    /// time when the dump found no mocaccino-dracut or no such image, when
-    /// /etc/mocaccino-dracut.conf sets (or may set) the images' place or
-    /// names, or when the key file's path has bytes the check can't take.
+    /// `MocaccinoOS`'s initramfs step in the chroot at T: one command, or
+    /// none and a problem that says why the plan refuses.
     pub(crate) fn mocaccino_initramfs(&mut self, t: &str) -> Vec<Cmd> {
-        if self.layout.v.at(&["boot", "initramfs", "mocaccino_dracut"]) == Some(&Value::Bool(false)) {
-            self.problems.push(format!("MocaccinoOS: the dump found no {}, which makes its initramfs (/boot/initramfs-TYPE-ARCH-K); bko-holt load remakes it with that only", crate::boot::MOCACCINO_DRACUT));
-            return Vec::new();
+        match self.mocaccino_rebuild(t) {
+            Ok(rebuild) => vec![rebuild],
+            Err(refused) => {
+                self.problems.push(refused);
+                Vec::new()
+            }
         }
-        let images: Vec<String> = self
-            .layout
-            .arr(&["boot", "kernels", "installed"])
-            .iter()
-            .filter(|k| k.get("dir").is_none_or(Value::is_null) && k.get("initrd_bytes").is_some_and(|b| !b.is_null()))
-            .filter_map(|k| k.get("version").and_then(Value::as_str))
-            .filter(|v| v.ends_with("-mocaccino") && v.matches('-').count() >= 3)
-            .map(|v| format!("/boot/initramfs-{v}"))
-            .collect();
+    }
+
+    /// `MOCACCINO_DRACUT` in the chroot at T, or why it's refused.
+    ///
+    /// It remakes the image of each kernel in /boot that has one, and then
+    /// checks each new image against the restored one: what that had of
+    /// dracut's crypt module, etc/crypttab, the key file that dracut's
+    /// `install_items` carries, and its resume=, the new one must have too.
+    fn mocaccino_rebuild(&mut self, t: &str) -> Result<Cmd, String> {
+        // autorewritten
+        let layout = self.layout;
+        if layout.v.bool_at(&["boot", "initramfs", "mocaccino_dracut"]) == Some(false) {
+            return Err(format!(
+                "MocaccinoOS: the dump found no {PROGRAM}, which makes its initramfs (/boot/initramfs-TYPE-ARCH-K); bko-holt load remakes it with that only"
+            ));
+        }
+        let images = images_to_remake(layout);
         if images.is_empty() {
-            self.problems.push("MocaccinoOS: no kernel in /boot (kernel-TYPE-ARCH-K, K ending in -mocaccino) has an initramfs-TYPE-ARCH-K, which mocaccino-dracut remakes".into());
-            return Vec::new();
+            return Err("MocaccinoOS: no kernel in /boot (kernel-TYPE-ARCH-K, K ending in -mocaccino) has an initramfs-TYPE-ARCH-K, which mocaccino-dracut remakes".into());
         }
-        match self.layout.v.at(&["boot", "initramfs", "mocaccino_dracut_conf"]) {
-            None => {}
-            Some(Value::Arr(a)) => {
-                let set: Vec<&str> = a
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|n| *n != "MOCACCINO_DRACUT_COMMON_ARGS")
-                    .collect();
-                if !set.is_empty() {
-                    self.problems.push(format!("MocaccinoOS: {} sets {} (or may: bash sources it), which can move or rename mocaccino-dracut's images and kernels; bko-holt load remakes them, and checks them, only at its defaults (/boot/initramfs-TYPE-ARCH-K beside /boot/kernel-TYPE-ARCH-K, K ending in -mocaccino)", crate::boot::MOCACCINO_DRACUT_CONF, set.join(", ")));
-                    return Vec::new();
-                }
-                if a.iter().any(|n| n.as_str() == Some("MOCACCINO_DRACUT_COMMON_ARGS")) {
-                    self.notes.push(format!("MocaccinoOS: {} sets MOCACCINO_DRACUT_COMMON_ARGS, dracut's arguments; mocaccino-dracut runs with them as the source's did, and each image is checked after", crate::boot::MOCACCINO_DRACUT_CONF));
-                }
-            }
-            Some(_) => {
-                self.problems.push(format!("MocaccinoOS: the dump couldn't read {}, which can move or rename mocaccino-dracut's images; bko-holt load remakes them only at its defaults", crate::boot::MOCACCINO_DRACUT_CONF));
-                return Vec::new();
-            }
+        if conf_sets_arguments(layout)? {
+            self.notes.push(format!("MocaccinoOS: {CONF} sets {COMMON_ARGS}, dracut's arguments; mocaccino-dracut runs with them as the source's did, and each image is checked after"));
         }
-        let mut paths = vec!["/etc/crypttab".to_string()];
-        // The key file install_items carries, checked in the image only
-        // where it was there at the dump (else the restore has none to
-        // put in), and only a path the script's checks take as it is: no
-        // glob or case pattern bytes, no backslash (awk -v reads escapes),
-        // no white space (word splitting).
-        if let Some((file, true, _, true)) = self.layout.encrypt_hook_key() {
-            if !file.starts_with('/') || file.len() < 2 || file.contains(|c: char| c.is_whitespace() || matches!(c, '*' | '?' | '[' | ']' | '|' | '\\')) {
-                self.problems.push(format!("MocaccinoOS: the key file dracut's install_items carries, {file:?}, has white space or one of * ? [ ] | \\ in its path, which the image check after mocaccino-dracut can't take as it is"));
-                return Vec::new();
-            }
-            if !paths.contains(&file) {
-                paths.push(file);
-            }
-        }
+        let paths = paths_to_check(layout)?;
         self.notes.push("MocaccinoOS: the initramfs is remade by its own mocaccino-dracut (dracut without its systemd modules), under the restored image's name; GRUB's 10_linux pairs it with its kernel".into());
-        let mut argv: Vec<&str> = vec!["chroot", t, "sh", "-c", MOCACCINO_DRACUT, "sh"];
+        let mut argv = vec!["chroot", t, "sh", "-c", MOCACCINO_DRACUT, "sh"];
         argv.extend(paths.iter().map(String::as_str));
-        vec![Cmd::new(&argv).why(format!(
+        Ok(Cmd::new(&argv).why(format!(
             "MocaccinoOS: {} remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one), as its installer makes it, with each restored image's kernel modules, resume module and resume= kept; each must then be new and hold what the restored one held of dracut's crypt module, {}, and /boot have no new initramfs-*",
             images.join(", "),
             paths.join(" and ")
-        ))]
+        )))
     }
+}
+
+/// The images that mocaccino-dracut remakes: `/boot/initramfs-TYPE-ARCH-K` of
+/// each `/boot/kernel-TYPE-ARCH-K` that has one, K ending in `-mocaccino`.
+/// The dump's version of such a kernel is TYPE-ARCH-K, and its dir is null:
+/// it's in /boot itself.
+fn images_to_remake(layout: &Layout) -> Vec<String> {
+    // autorewritten
+    let there = |kernel: &Value, key: &str| kernel.get(key).is_some_and(|v| !v.is_null());
+    layout
+        .arr(&["boot", "kernels", "installed"])
+        .iter()
+        .filter(|kernel| !there(kernel, "dir") && there(kernel, "initrd_bytes"))
+        .filter_map(|kernel| kernel.get_str("version"))
+        // Three dashes at least: after TYPE, after ARCH, and K's own.
+        .filter(|name| name.ends_with("-mocaccino") && name.matches('-').count() >= 3)
+        .map(|name| format!("/boot/initramfs-{name}"))
+        .collect()
+}
+
+/// Whether /etc/mocaccino-dracut.conf sets dracut's arguments, which is fine.
+/// Refused is a file that sets, or may set, anything else (the images' place
+/// or names, or the kernels'), or that the dump couldn't read: the step finds
+/// the images only at the defaults.
+///
+/// The dump lists the variables of mocaccino-dracut's that the file names
+/// (`crate::boot::MOCACCINO_DRACUT_VARS`), and `source` where it reads another
+/// file or runs `eval`.  It has null for a file that it couldn't read, and
+/// nothing where there is none.
+fn conf_sets_arguments(layout: &Layout) -> Result<bool, String> {
+    // autorewritten
+    let set: Vec<&str> = match layout.v.at(&["boot", "initramfs", "mocaccino_dracut_conf"]) {
+        // The source has no such file.
+        None => return Ok(false),
+        Some(Value::Arr(names)) => names.iter().filter_map(Value::as_str).collect(),
+        Some(_) => {
+            return Err(format!(
+                "MocaccinoOS: the dump couldn't read {CONF}, which can move or rename mocaccino-dracut's images; bko-holt load remakes them only at its defaults"
+            ));
+        }
+    };
+    let others: Vec<&str> = set
+        .iter()
+        .copied()
+        .filter(|name| *name != COMMON_ARGS)
+        .collect();
+    if !others.is_empty() {
+        return Err(format!(
+            "MocaccinoOS: {CONF} sets {} (or may: bash sources it), which can move or rename mocaccino-dracut's images and kernels; bko-holt load remakes them, and checks them, only at its defaults (/boot/initramfs-TYPE-ARCH-K beside /boot/kernel-TYPE-ARCH-K, K ending in -mocaccino)",
+            others.join(", ")
+        ));
+    }
+    Ok(set.contains(&COMMON_ARGS))
+}
+
+/// The files that a remade image must hold where the restored one did:
+/// /etc/crypttab, and the key file that dracut's `install_items` carries
+/// (`boot.initramfs.dracut_key`).  The key file only if it was there at the
+/// dump: else the restore has none to put in.
+///
+/// The script takes a path as it is, so one that would mean something else
+/// there is refused: glob or case pattern bytes, a backslash (`awk -v` reads
+/// escapes), white space (word splitting).  So is one that isn't absolute,
+/// or is `/`.
+fn paths_to_check(layout: &Layout) -> Result<Vec<String>, String> {
+    // autorewritten
+    let mut paths = vec!["/etc/crypttab".to_string()];
+    // (The file, whether it was there, its containers, whether it's dracut's.)
+    let Some((file, true, _, true)) = layout.encrypt_hook_key() else {
+        return Ok(paths);
+    };
+    let special = |c: char| c.is_whitespace() || "*?[]|\\".contains(c);
+    if !file.starts_with('/') || file == "/" || file.contains(special) {
+        return Err(format!(
+            "MocaccinoOS: the key file dracut's install_items carries, {file:?}, has white space or one of * ? [ ] | \\ in its path, which the image check after mocaccino-dracut can't take as it is"
+        ));
+    }
+    if !paths.contains(&file) {
+        paths.push(file);
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
 mod tests {
     use super::MOCACCINO_DRACUT;
+    use crate::json::{Value, parse};
+    use crate::load::commands::{Built, Cmd, build};
+    use crate::load::{Options, Stage, layout::Layout, target::Mapping};
     use std::path::Path;
     use std::process::{Command, Output, Stdio};
 
@@ -403,5 +466,226 @@ mod tests {
         assert_eq!(out(&o), "");
         assert!(!conf.exists());
         assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    /// The plan of a system with os-release's ID, on one disk; BOOT is its
+    /// dump's `boot`.
+    fn plan(id: &str, boot: &str) -> Built {
+        // autorewritten
+        let dump = format!(
+            r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "mocaccinoos"}}, "boot": {boot},
+                "storage": {{"disks": [{{"name": "sda", "size_bytes": 1073741824}}]}}}}"#
+        );
+        let mut layout = Layout::from_json(parse(&dump).unwrap()).unwrap();
+        // Only now, since `from_json` refuses the ID of a system that isn't
+        // supported.
+        layout.v.get_mut("os").unwrap().put("id", id);
+        let mapping = Mapping {
+            pairs: vec![("sda".into(), "sda".into())],
+            ..Mapping::default()
+        };
+        build(&layout, &Options::new("l.json"), &mapping)
+    }
+
+    /// `MocaccinoOS`'s, with one image; INITRAMFS is boot.initramfs's fields.
+    fn plan_with(initramfs: &str) -> Built {
+        plan(
+            "mocaccinoos",
+            &format!(
+                r#"{{"kernels": {{"installed": [{{"version": "{KNAME}", "initrd_bytes": 9}}]}}, "initramfs": {{{initramfs}}}}}"#
+            ),
+        )
+    }
+
+    fn step(b: &Built) -> Option<&Cmd> {
+        let mut steps = b.stage(Stage::Boot).iter();
+        steps.find(|c| c.argv.iter().any(|w| w == MOCACCINO_DRACUT))
+    }
+
+    fn ours(said: &[String]) -> Vec<&str> {
+        let ours = said.iter().filter(|s| s.starts_with("MocaccinoOS: "));
+        ours.map(String::as_str).collect()
+    }
+
+    const REMADE: &str = "MocaccinoOS: the initramfs is remade by its own mocaccino-dracut (dracut without its systemd modules), under the restored image's name; GRUB's 10_linux pairs it with its kernel";
+    const UNREAD: &str = "MocaccinoOS: the dump couldn't read /etc/mocaccino-dracut.conf, which can move or rename mocaccino-dracut's images; bko-holt load remakes them only at its defaults";
+    const ARGS: &str = "MocaccinoOS: /etc/mocaccino-dracut.conf sets MOCACCINO_DRACUT_COMMON_ARGS, dracut's arguments; mocaccino-dracut runs with them as the source's did, and each image is checked after";
+
+    /// The plan has no step, this one refusal, and only NOTES.
+    fn refused(b: &Built, why: &str, notes: &[&str]) {
+        assert_eq!(ours(&b.problems), [why]);
+        assert_eq!(ours(&b.notes), notes, "{why}");
+        assert!(step(b).is_none(), "{why}");
+    }
+
+    /// The files the step looks for in the images: its last arguments.
+    fn checked(b: &Built) -> Vec<&str> {
+        assert!(ours(&b.problems).is_empty(), "{:?}", b.problems);
+        let argv = &step(b).unwrap().argv;
+        argv[6..].iter().map(String::as_str).collect()
+    }
+
+    /// The whole step, for the images of mocaccino-dracut's names in /boot
+    /// itself, in the dump's order.
+    #[test]
+    fn the_step_and_its_images() {
+        // autorewritten
+        let b = plan(
+            "mocaccinoos",
+            r#"{"initramfs": {"mocaccino_dracut": true}, "kernels": {"installed": [
+                {"version": "vanilla-x86_64-6.18.65-mocaccino", "initrd_bytes": 0, "dir": null},
+                {"version": "in-another-dir-mocaccino", "initrd_bytes": 9, "dir": "/boot/efi"},
+                {"version": "without-an-image-mocaccino", "initrd_bytes": null},
+                {"version": "nor-has-this-mocaccino"},
+                {"version": "x86_64-6.18.65-mocaccino", "initrd_bytes": 9},
+                {"version": "vanilla-x86_64-6.18.65-mocaccino.old", "initrd_bytes": 9},
+                {"version": null, "initrd_bytes": 9},
+                {"version": "lts-x86_64-6.12.60-mocaccino", "initrd_bytes": 9}]}}"#,
+        );
+        let step = step(&b).unwrap();
+        assert_eq!(
+            step.argv,
+            [
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                MOCACCINO_DRACUT,
+                "sh",
+                "/etc/crypttab"
+            ]
+        );
+        assert_eq!(
+            step.why.as_deref(),
+            Some(
+                "MocaccinoOS: /boot/initramfs-vanilla-x86_64-6.18.65-mocaccino, /boot/initramfs-lts-x86_64-6.12.60-mocaccino remade by mocaccino-dracut --rebuild-all (each kernel with an image, under its own type; none made for a kernel without one), as its installer makes it, with each restored image's kernel modules, resume module and resume= kept; each must then be new and hold what the restored one held of dracut's crypt module, /etc/crypttab, and /boot have no new initramfs-*"
+            )
+        );
+        assert_eq!(ours(&b.notes), [REMADE]);
+        assert!(ours(&b.problems).is_empty(), "{:?}", b.problems);
+    }
+
+    /// One refusal at a time: the program, the images, the conf, the key file.
+    #[test]
+    fn the_first_refusal_is_the_only_one() {
+        // autorewritten
+        const BAD: &str = r#""mocaccino_dracut_conf": null, "generator": "dracut", "dracut_key": {"file": "k", "present": true}"#;
+        let no_program = "MocaccinoOS: the dump found no /usr/bin/mocaccino-dracut, which makes its initramfs (/boot/initramfs-TYPE-ARCH-K); bko-holt load remakes it with that only";
+        let no_image = "MocaccinoOS: no kernel in /boot (kernel-TYPE-ARCH-K, K ending in -mocaccino) has an initramfs-TYPE-ARCH-K, which mocaccino-dracut remakes";
+        let bare = |initramfs: &str| {
+            plan(
+                "mocaccinoos",
+                &format!(r#"{{"initramfs": {{{initramfs}}}}}"#),
+            )
+        };
+        refused(
+            &bare(&format!(r#""mocaccino_dracut": false, {BAD}"#)),
+            no_program,
+            &[],
+        );
+        refused(&bare(BAD), no_image, &[]);
+        refused(&plan_with(BAD), UNREAD, &[]);
+        // A dump that doesn't say whether the program was there: no refusal.
+        assert_eq!(
+            checked(&plan_with(r#""mocaccino_dracut": null"#)),
+            ["/etc/crypttab"]
+        );
+    }
+
+    #[test]
+    fn the_conf_may_set_dracuts_arguments_only() {
+        // autorewritten
+        let with = |conf: &str| plan_with(&format!(r#""mocaccino_dracut_conf": {conf}"#));
+        for (conf, notes) in [
+            ("[]", &[REMADE][..]),
+            ("[7]", &[REMADE]),
+            (
+                r#"["MOCACCINO_DRACUT_COMMON_ARGS", "MOCACCINO_DRACUT_COMMON_ARGS"]"#,
+                &[ARGS, REMADE],
+            ),
+        ] {
+            let b = with(conf);
+            assert_eq!(checked(&b), ["/etc/crypttab"], "{conf}");
+            assert_eq!(ours(&b.notes), notes, "{conf}");
+        }
+        let sets = "MocaccinoOS: /etc/mocaccino-dracut.conf sets source, MOC_ARCH, MOCACCINO_DRACUT_ARGS (or may: bash sources it), which can move or rename mocaccino-dracut's images and kernels; bko-holt load remakes them, and checks them, only at its defaults (/boot/initramfs-TYPE-ARCH-K beside /boot/kernel-TYPE-ARCH-K, K ending in -mocaccino)";
+        // The last is made up: a name that only begins like the one allowed.
+        refused(
+            &with(
+                r#"["source", "MOCACCINO_DRACUT_COMMON_ARGS", "MOC_ARCH", "MOCACCINO_DRACUT_ARGS"]"#,
+            ),
+            sets,
+            &[],
+        );
+        refused(&with(r#""MOC_ARCH""#), UNREAD, &[]);
+    }
+
+    /// The key file is looked for where dracut carries it and it was there at
+    /// the dump, by a path that the script takes as it is.
+    #[test]
+    fn the_key_file_in_the_images() {
+        // autorewritten
+        let with = |generator: &str, field: &str, file: &str, present: bool| {
+            plan_with(&format!(
+                r#""mocaccino_dracut_conf": ["MOCACCINO_DRACUT_COMMON_ARGS"], "generator": "{generator}",
+                   "{field}": {{"file": {}, "present": {present}}}"#,
+                Value::from(file).compact()
+            ))
+        };
+        let dracuts = |file: &str| with("dracut", "dracut_key", file, true);
+        for file in ["/k", "/etc/a'b$c{d}\"&;#.bin"] {
+            let b = dracuts(file);
+            assert_eq!(checked(&b), ["/etc/crypttab", file]);
+            let both = format!("dracut's crypt module, /etc/crypttab and {file}, and /boot");
+            assert!(
+                step(&b).unwrap().why.as_ref().unwrap().contains(&both),
+                "{file}"
+            );
+        }
+        assert_eq!(checked(&dracuts("/etc/crypttab")), ["/etc/crypttab"]);
+        assert_eq!(
+            checked(&with("dracut", "dracut_key", "/no such", false)),
+            ["/etc/crypttab"]
+        );
+        assert_eq!(
+            checked(&with("mkinitcpio", "encrypt_key", "/k", true)),
+            ["/etc/crypttab"]
+        );
+        for file in [
+            "",
+            "/",
+            "etc/key",
+            "/a b",
+            "/a\tb",
+            "/a\u{a0}b",
+            "/a*",
+            "/a?",
+            "/[a",
+            "/a]",
+            "/a|b",
+            "/a\\b",
+        ] {
+            let why = format!(
+                "MocaccinoOS: the key file dracut's install_items carries, {file:?}, has white space or one of * ? [ ] | \\ in its path, which the image check after mocaccino-dracut can't take as it is"
+            );
+            refused(&dracuts(file), &why, &[ARGS]);
+        }
+    }
+
+    /// The os id alone says it: another system with the same record has no
+    /// such step.
+    #[test]
+    fn another_system_has_no_such_step() {
+        // autorewritten
+        let boot = format!(
+            r#"{{"kernels": {{"installed": [{{"version": "{KNAME}", "initrd_bytes": 9}}]}}, "initramfs": {{"mocaccino_dracut": true}}}}"#
+        );
+        assert!(step(&plan("mocaccinoos", &boot)).is_some());
+        for id in ["gentoo", "mocaccino"] {
+            let b = plan(id, &boot);
+            assert!(step(&b).is_none(), "{id}");
+            assert!(ours(&b.notes).is_empty(), "{id}");
+            assert!(ours(&b.problems).is_empty(), "{id}");
+        }
     }
 }

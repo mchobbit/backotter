@@ -2,12 +2,12 @@
 name = "bko-rescue"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 description = "BackOtter's restore program for the rescue stick: Whiptail-style screens on every console"
 license = "GPL-3.0-or-later"      # it includes holt's json.rs
 publish = false
 
-# No dependencies, as holt/'s: offline, with Debian's own cargo.  The
+# No dependencies, as holt/'s: offline, with cargo alone.  The
 # terminal layer is ours (docs/design/rescue-tui.md).
 [dependencies]
 
@@ -32,3 +32,5 @@ undocumented_unsafe_blocks = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
+# `n % 3 == 0` is fine; clippy asks for is_multiple_of() since the floor is 1.95.
+manual_is_multiple_of = "allow"

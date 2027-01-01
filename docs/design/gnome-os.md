@@ -549,9 +549,18 @@ SHA-256; a partition that changed since the dump fails with exit 1, and
 its image is removed. A PARTUUID that isn't one file-name word (ASCII
 letters, digits and `-`), or a partition with no SHA-256 in the dump (64
 hex digits), fails before anything is copied. DIR is made 0700 (a symbolic
-link is refused, one named with a trailing slash too) and each image 0600, made anew (ext-audit 002, 009). It
-removes DIR's other `.img` files and prints "PARTUUID BYTES SHA256" for
-each image. The caller does the rest:
+link is refused, one named with a trailing slash too) and each image
+0600, made anew (ext-audit 002, 009).
+
+DIR must be rawpart-stage's own. Before it touches anything there (or makes
+DIR), it refuses a DIR with an `.img` file it can't have made (one not named
+`<partuuid>.img` in lower case, or a link or directory), so a folder of
+virtual machines' images given by mistake stays as it is, unless each is
+named like a PARTUUID; and it opens every partition's device, so a missing
+one fails there too. The images of earlier layouts are removed last, once
+all of this one's are staged and checked: a run that fails keeps them, and a
+reused DIR needs room for them too until then. It prints "PARTUUID BYTES SHA256" for each
+image. The caller does the rest:
 
 ```sh
 bko-holt dump > system.json
@@ -566,7 +575,8 @@ the guest's partitions, or by-partuuid works as it is once udev has seen
 the overlay's partitions.
 
 **Tests:** `rawpart::tests` (rules, partitions in use, zvols, mark and
-stage with a changed or short device, a trailing-slash link, unprivileged),
+stage with a changed, short or missing device, a trailing-slash link,
+others' images in DIR, unprivileged),
 `bytes::sha256_tests::streaming_matches`,
 `load::rawvol::tests::sha256_checked`,
 `load::fit::tests::a_raw_largest_is_refused`, and the scenario

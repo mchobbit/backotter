@@ -27,7 +27,8 @@ Frame {
             flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, flick.contentY + dy))
         }
         Keys.onPressed: (e) => {
-            const line = fm.height, page = flick.height - line
+            // Whole rows, so that a page starts with a whole line.
+            const line = flick.rowH, page = Math.max(1, Math.floor(flick.height / line) - 1) * line
             if (e.key === Qt.Key_Up) view.by(0, -line)
             else if (e.key === Qt.Key_Down) view.by(0, line)
             else if (e.key === Qt.Key_Left) view.by(-fm.advanceWidth("M") * 8, 0)
@@ -63,7 +64,9 @@ Frame {
             boundsBehavior: Flickable.StopAtBounds
             reuseItems: true
             C.ScrollBar.vertical: C.ScrollBar { policy: flick.contentHeight > flick.height + 1 ? C.ScrollBar.AlwaysOn : C.ScrollBar.AlwaysOff }
-            C.ScrollBar.horizontal: C.ScrollBar { policy: flick.contentWidth > flick.width + 1 ? C.ScrollBar.AlwaysOn : C.ScrollBar.AlwaysOff }
+            // Room under the last line for the bar, which lies on the lines.
+            footer: Item { width: 1; height: sideways.policy === C.ScrollBar.AlwaysOn ? sideways.height : 0 }
+            C.ScrollBar.horizontal: C.ScrollBar { id: sideways; objectName: "viewSideways"; policy: flick.contentWidth > flick.width + 1 ? C.ScrollBar.AlwaysOn : C.ScrollBar.AlwaysOff }
             delegate: PText {
                 required property string modelData
                 width: flick.contentWidth

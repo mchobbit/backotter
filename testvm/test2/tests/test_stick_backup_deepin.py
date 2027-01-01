@@ -455,6 +455,13 @@ class Dump(Base):
             " /run/bko-be/rpool/ROOT/tank); a restore would leave their files beside them, not in them; the dump also"
             " counts the pools imported beside them (tank), which changes their places: export those and back up again")
 
+    def test_a_state_file_the_dump_cant_take_says_why(self):
+        holt = (Path(__file__).resolve().parents[3] / "holt/src/source/mod.rs").read_text()
+        said = "what source open opened can't be told ("
+        self.assertEqual(holt.count(f'"{said}{{STATE}}: {{why}})'), 1, "the words chroot_dump looks for")
+        self.assertEqual(self.why(f"bko-holt dump: {said}X: it isn't JSON), and more\n"),
+                         f"bko-holt can't back this system up as it is: {said}X: it isn't JSON), and more")
+
     def test_other_failures_as_before(self):
         self.assertEqual(self.why("bko-holt dump: something else\n"), "bko-holt dump failed")
         self.assertIn("needs a disk besides the internal ones (vda)",

@@ -306,6 +306,48 @@ class SparseArguments(unittest.TestCase):
             self.assertEqual(go("a", "b", "", "nosuch"), "die: no nosuch")
 
 
+class SparseExport(unittest.TestCase):
+    """sparse-rt.sh's evict_src on ZFS: a pool that is busy for a moment is exported at a later
+    try; one that stays busy, or fails another way, fails the check, its source mounted again."""
+
+    def go(self, busy, word="pool is busy"):
+        with open(SPARSE, encoding="utf-8") as f:
+            text = f.read()
+        block = text[text.index("fail() {"):text.index("# BIN REPO: init REPO.")]
+        with tempfile.TemporaryDirectory() as d:
+            write(f"{d}/zpool", f"""#!/bin/sh
+echo "zpool $1" >>{d}/calls
+[ "$1" = export ] || exit 0
+[ "$(grep -c export {d}/calls)" -gt {busy} ] || {{ echo "cannot export 'p': {word}" >&2; exit 1; }}
+""", 0o755)
+            write(f"{d}/zfs", f"#!/bin/sh\necho \"zfs $1\" >>{d}/calls\n", 0o755)
+            write(f"{d}/sleep", "#!/bin/sh\n", 0o755)
+            r = subprocess.run(["sh", "-uc", "failed='' syncmd=: files='' H=: SRC=/s FS=zfs POOL=p W=/w\n" + block + '\nevict_src; echo "failed=$failed"'],
+                               capture_output=True, text=True, cwd=d, timeout=30, env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"})
+            self.assertEqual(r.stderr, "")
+            with open(f"{d}/calls", encoding="utf-8") as f:
+                return r.stdout, f.read().split("\n")[:-1]
+
+    def test_free(self):
+        self.assertEqual(self.go(0), ("failed=\n", ["zpool export", "zpool import"]))
+
+    def test_busy_for_a_moment(self):
+        out, calls = self.go(2)
+        self.assertEqual(out, "   (the pool was busy: exported at try 3)\nfailed=\n")
+        self.assertEqual(calls, ["zpool export"] * 3 + ["zpool import"])
+
+    def test_busy_for_good(self):
+        out, calls = self.go(99)
+        self.assertIn("pool is busy", out)
+        self.assertIn("failed=; ZFS eviction\n", out)
+        self.assertEqual(calls, ["zpool export"] * 5 + ["zfs mount"])
+
+    def test_another_failure(self):
+        out, calls = self.go(99, "no such pool")
+        self.assertIn("failed=; ZFS eviction\n", out)
+        self.assertEqual(calls, ["zpool export", "zfs mount"])
+
+
 class Row(unittest.TestCase):
     """run_loop's row and report line, from what loop.sh left on the host."""
 

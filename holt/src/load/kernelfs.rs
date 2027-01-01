@@ -30,7 +30,8 @@ use crate::sys::Sys;
 struct Feature {
     /// As the probe names it, in the content's features.
     name: &'static str,
-    /// The first Linux release with it.
+    /// The first Linux release with it; (0, 0): each has it, unless built
+    /// without.
     since: (u32, u32),
     /// The kernel option it needs whatever the release: it's always tried.
     config: Option<&'static str>,
@@ -42,8 +43,11 @@ struct Feature {
 impl Feature {
     /// Whether a filesystem of the features HAVE has it.
     fn is_in(&self, have: &[String]) -> bool {
-        let has = |n: &str| have.iter().any(|h| h == n);
-        self.lacks.map_or_else(|| has(self.name), |l| !has(l))
+        let has = |name: &str| have.iter().any(|h| h == name);
+        match self.lacks {
+            Some(lacked) => !has(lacked),
+            None => has(self.name),
+        }
     }
 }
 
@@ -56,12 +60,11 @@ const fn feature(name: &'static str, major: u32, minor: u32) -> Feature {
     }
 }
 
+/// Its release is each type's own.
 const fn casefold(major: u32, minor: u32) -> Feature {
     Feature {
-        name: "casefold",
-        since: (major, minor),
         config: Some("CONFIG_UNICODE"),
-        lacks: None,
+        ..feature("casefold", major, minor)
     }
 }
 
@@ -76,7 +79,7 @@ const XFS_V4: Feature = Feature {
 };
 
 /// An XFS with ASCII case-insensitive names (mkfs.xfs -n version=ci; its
-/// version_flags' asciici).  The option came with Linux 6.2 (every older
+/// `version_flags`' asciici).  The option came with Linux 6.2 (every older
 /// one mounts it), and it's off in Debian's 6.19.
 const XFS_ASCII_CI: Feature = Feature {
     name: "asciici",
@@ -84,9 +87,6 @@ const XFS_ASCII_CI: Feature = Feature {
     config: Some("CONFIG_XFS_SUPPORT_ASCII_CI"),
     lacks: None,
 };
-
-/// What an XFS with crc always has besides: mkfs.xfs refuses one without.
-const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
 /// By type, those load asks mkfs for.
 const FEATURES: [(&str, &[Feature]); 4] = [
@@ -128,11 +128,47 @@ const FEATURES: [(&str, &[Feature]); 4] = [
     ("f2fs", &[casefold(5, 4)]),
 ];
 
-/// The types whose driver the kernel must have at all (ext2's and ext3's
-/// can be ext4's).
-const DRIVERS: [&str; 8] = [
-    "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
-];
+/// The features of C (a TY) that a Linux KERNEL needn't have, by its
+/// release (all of them when it can't be read): the newest first, those that
+/// depend on how it was built before them.
+fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
+    // autorewritten
+    let mut have = super::readback::features(c);
+    // XFS's asciici is a version bit, not a feature.
+    if ty == "xfs" && commands::xfs_ascii_ci(c) {
+        have.push(XFS_ASCII_CI.name.to_string());
+    }
+    let release = super::reformat::kernel_version(kernel);
+    let in_doubt = |f: &Feature| f.config.is_some() || release.is_none_or(|r| r < f.since);
+    let mut doubts: Vec<&Feature> = FEATURES
+        .iter()
+        .filter(|(of, _)| *of == ty)
+        .flat_map(|(_, features)| *features)
+        .filter(|f| f.is_in(&have) && in_doubt(f))
+        .collect();
+    // Stable: those of one release stay in the table's order.
+    doubts.sort_by_key(|f| std::cmp::Reverse((f.config.is_some(), f.since)));
+    doubts
+}
+
+/// "metadir, parent".
+fn names(f: &[&Feature]) -> String {
+    f.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+}
+
+/// What a kernel needs to have the features F.
+fn needs(f: &[&Feature]) -> String {
+    let options: Vec<&str> = f.iter().filter_map(|f| f.config).collect();
+    let built = format!("built with {}", options.join(" and "));
+    match f.iter().map(|f| f.since).max().unwrap_or_default() {
+        (0, 0) => format!("a kernel {built}"),
+        (major, minor) if options.is_empty() => format!("Linux {major}.{minor} or newer"),
+        (major, minor) => format!("Linux {major}.{minor} or newer, {built}"),
+    }
+}
+
+/// What an XFS with crc always has besides: mkfs.xfs refuses one without.
+const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
 /// What the image's filesystem is made without: what names the source's, and
 /// its size and what follows from it.  (A second XFS or btrfs of a UUID
@@ -165,141 +201,49 @@ const LEFT_OUT: [&str; 24] = [
     "errors_behavior",
 ];
 
-/// The memory the image and its tmpfs can take, and what must be free for it.
-const TMPFS_MIB: u32 = 256;
-const FREE_MIB: u64 = 384;
-
-/// How long a trial may take, all its tries together: it ends itself, well
-/// before `sys::TIME_LIMIT`, which would kill `unshare` and nothing of it.
-const TRIAL_SECS: u64 = 20;
-
 /// The image's path for mkfs, in the tmpfs.
 const IMAGE: &str = "./i";
-
-/// A filesystem format makes and a stage mounts.
-struct Made<'a> {
-    dev: &'a str,
-    ty: &'a str,
-    content: &'a Value,
-    /// Where load mounts it.
-    dirs: Vec<&'a str>,
-}
-
-/// The filesystems in BUILT that format makes (each has its read-back) and
-/// that a mount command names: one load never mounts can't fail to.
-fn made(built: &Built) -> Vec<Made<'_>> {
-    let mut out = Vec::new();
-    let mut prev: &[String] = &[];
-    for c in built.stage(Stage::Format) {
-        let Some((dev, content)) = &c.check else {
-            if c.argv
-                .first()
-                .is_some_and(|p| p.starts_with("mkfs.") || p == "mke2fs" || p == "bcachefs")
-            {
-                prev = &c.argv;
-            }
-            continue;
-        };
-        // A btrfs of several devices can be mounted by any of them.
-        let mut devs = vec![dev.as_str()];
-        if prev.contains(dev) {
-            devs.extend(
-                prev.iter()
-                    .map(String::as_str)
-                    .filter(|a| a.starts_with("/dev/")),
-            );
-        }
-        let dirs: Vec<&str> = built
-            .stages
-            .iter()
-            .flat_map(|(_, cmds)| cmds)
-            .filter_map(Cmd::mount_argv)
-            .filter(|m| m.iter().any(|a| devs.contains(&a.as_str())))
-            .filter_map(|m| m.last().map(String::as_str))
-            .collect();
-        if let (Some(ty), false) = (content.get("type").and_then(Value::as_str), dirs.is_empty()) {
-            out.push(Made {
-                dev,
-                ty,
-                content,
-                dirs,
-            });
-        }
-    }
-    out
-}
-
-/// The features of C (a TY) that a Linux KERNEL needn't have, by its
-/// release (all of them when it can't be read): the newest first, those that
-/// depend on how it was built before them.
-fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
-    let mut have = super::readback::features(c);
-    // XFS's asciici is a version bit, not a feature.
-    if ty == "xfs" && commands::xfs_ascii_ci(c) {
-        have.push(XFS_ASCII_CI.name.to_string());
-    }
-    let release = super::reformat::kernel_version(kernel);
-    let mut out: Vec<&Feature> = FEATURES
-        .iter()
-        .filter(|(t, _)| *t == ty)
-        .flat_map(|(_, f)| f.iter())
-        .filter(|f| f.is_in(&have))
-        .filter(|f| f.config.is_some() || release.is_none_or(|r| r < f.since))
-        .collect();
-    out.sort_by_key(|f| std::cmp::Reverse((f.config.is_some(), f.since)));
-    out
-}
 
 /// C for the image: without its names and its size (`LEFT_OUT`), nor the
 /// features OFF.
 fn scratch(c: &Value, off: &[&Feature]) -> Value {
-    let Value::Obj(kv) = c else {
-        return c.clone();
+    // autorewritten
+    let is_off = |name: &str| off.iter().any(|f| f.name == name);
+    let mut c = c.clone();
+    let Value::Obj(fields) = &mut c else {
+        return c;
     };
-    let is_off = |f: &str| off.iter().any(|o| o.name == f);
-    let out = Value::Obj(
-        kv.iter()
-            .filter(|(k, _)| !LEFT_OUT.contains(&k.as_str()))
-            // mkfs.f2fs -C turns casefold on by itself.
-            .filter(|(k, _)| !(k == "encoding" && is_off("casefold")))
-            .map(|(k, v)| {
-                let v = match v {
-                    Value::Arr(a)
-                        if k == "features" || k == "compat_ro_features" || k == "version_flags" =>
-                    {
-                        Value::Arr(
-                            a.iter()
-                                .filter(|f| !f.as_str().is_some_and(is_off))
-                                .cloned()
-                                .collect(),
-                        )
-                    }
-                    v => v.clone(),
-                };
-                (k.clone(), v)
-            })
-            .collect(),
-    );
-    if is_off(XFS_V4.name) {
-        return xfs_v5(out);
+    fields.retain(|(key, _)| !LEFT_OUT.contains(&key.as_str()));
+    // mkfs.f2fs -C turns casefold on by itself.
+    if is_off("casefold") {
+        fields.retain(|(key, _)| key != "encoding");
     }
-    out
+    for (key, value) in fields {
+        if let ("features" | "compat_ro_features" | "version_flags", Value::Arr(list)) =
+            (key.as_str(), value)
+        {
+            list.retain(|f| !f.as_str().is_some_and(is_off));
+        }
+    }
+    if is_off(XFS_V4.name) { xfs_v5(c) } else { c }
 }
 
 /// The XFS C with crc, and what mkfs.xfs then takes: inodes of 512 bytes or
 /// more, blocks (and a directory's) of 1024, and a log of version 2.
 fn xfs_v5(mut c: Value) -> Value {
-    let mut f = super::readback::features(&c);
-    f.extend(XFS_V5.map(str::to_string));
-    c.put("features", f);
-    for (k, least) in [
+    // autorewritten
+    let mut features = super::readback::features(&c);
+    features.extend(XFS_V5.map(String::from));
+    c.put("features", features);
+    for (key, least) in [
         ("inode_size", 512),
         ("block_size", 1024),
         ("dir_block_size", 1024),
         ("log_version", 2),
     ] {
-        if let Some(n) = c.get(k).and_then(Value::as_u64) {
-            c.put(k, n.max(least));
+        // One C doesn't give stays mkfs's own choice.
+        if let Some(n) = c.get_u64(key) {
+            c.put(key, n.max(least));
         }
     }
     c
@@ -308,29 +252,43 @@ fn xfs_v5(mut c: Value) -> Value {
 /// load's own mkfs command for C on the image, and the image's size in MiB
 /// (mkfs.xfs makes none under 300, and zeroes a log of 64).
 fn mkfs(ty: &str, c: &Value) -> Option<(Vec<String>, u32)> {
+    // autorewritten
     Some(match ty {
         "xfs" => (commands::mkfs_xfs(IMAGE, c, None), 512),
-        "btrfs" => (
-            commands::mkfs_btrfs(&[IMAGE.to_string()], c, &Value::Null),
-            256,
-        ),
+        "btrfs" => {
+            let devices = [IMAGE.to_string()];
+            (commands::mkfs_btrfs(&devices, c, &Value::Null), 256)
+        }
         "ext4" => (commands::mke2fs(IMAGE, c), 64),
         "f2fs" => (commands::mkfs_f2fs(IMAGE, c), 128),
         _ => return None,
     })
 }
 
-/// What `unshare` runs, in a mount namespace of its own, where the tmpfs,
-/// the image and its mount are (no other process sees them, and they're gone
-/// with the namespace; the image's loop device goes with its mount: mount -o
-/// loop makes it so), and as process 1 of a PID namespace of its own: when
-/// it ends, the kernel kills whatever it started, a mkfs or a mount that
-/// hangs too, and so nothing keeps the mount namespace, which has a copy of
-/// every mount bko-holt sees.  `tries` is what `probe` adds before it: a
-/// line for each try, "NAME ok", or "NAME mkfs", "NAME mount": which of them
-/// failed.  "time out": it had its $4 seconds, and was killed.  (The time is
-/// kept here, so it's kept when bko-holt is killed as well: nothing is
-/// printed before the kill, since a closed pipe would end what prints.)
+/// The memory the image and its tmpfs can take, and what must be free for it.
+const TMPFS_MIB: u32 = 256;
+const FREE_MIB: u64 = 384;
+
+/// How long a trial may take, all its tries together: it ends itself, well
+/// before `sys::TIME_LIMIT`, which would kill `unshare` and nothing of it.
+const TRIAL_SECS: u64 = 20;
+
+/// What `unshare` runs, with the type, the tmpfs's size and the image's in
+/// MiB, and the seconds it has.  `tries` is what `probe` adds before it: a
+/// line for each try, "NAME ok", or what failed: "NAME image", "NAME mkfs",
+/// "NAME mount".
+///
+/// - It has a mount namespace of its own, where the tmpfs, the image and its
+///   mount are: no other process sees them, and they're gone with the
+///   namespace.  The image's loop device goes with its mount (mount -o loop
+///   makes it so).
+/// - It's process 1 of a PID namespace of its own: when it ends, the kernel
+///   kills whatever it started, a mkfs or a mount that hangs too, and so
+///   nothing keeps the mount namespace, which has a copy of every mount
+///   bko-holt sees.
+/// - "time out": it had its $4 seconds, and was killed.  The time is kept
+///   here, so it's kept when bko-holt is killed as well: nothing is printed
+///   before the kill, since a closed pipe would end what prints.
 const PROBE: &str = r#"p=/mnt; [ -d "$p" ] || p=/tmp
 t=$1; mb=$3; secs=$4
 try() {
@@ -356,35 +314,44 @@ exit 0
 /// doesn't mount, without the first 1, 2, ... of DOUBTS until one mounts,
 /// and as load would make it once more.  None: nothing to try.
 fn probe(sys: &Sys, ty: &str, c: &Value, doubts: &[&Feature]) -> Option<Vec<String>> {
+    // autorewritten
     if doubts.is_empty() {
         return None;
     }
-    let line = |off: &[&Feature]| -> Option<(String, u32)> {
+    // The mkfs of C without the features OFF, as a shell's words, and the
+    // image's size.
+    let mkfs_without = |off: &[&Feature]| -> Option<(String, u32)> {
         let (mut argv, mib) = mkfs(ty, &scratch(c, off))?;
         // Not installed here is missing_tools' to say.
         argv[0] = plan::find(sys, &argv[0])?;
         let words: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
         Some((words.join(" "), mib))
     };
-    let (full, mib) = line(&[])?;
-    let without = (1..=doubts.len())
-        .map(|n| Some(format!("try {n} {}", line(doubts.get(..n)?)?.0)))
+    let (full, mib) = mkfs_without(&[])?;
+    let fewer = (1..=doubts.len())
+        .map(|n| {
+            let (mkfs, _) = mkfs_without(&doubts[..n])?;
+            Some(format!("try {n} {mkfs}"))
+        })
         .collect::<Option<Vec<_>>>()?
         .join(" ||\n");
     let script = format!(
-        "tries() {{\ntry full {full} && return\n{without} || return\ntry again {full}\n}}\n{PROBE}"
+        "tries() {{
+try full {full} && return
+{fewer} || return
+try again {full}
+}}
+{PROBE}"
     );
-    Some(
-        ["-m", "-p", "-f", "sh", "-c", &script, "bko-holt", ty]
-            .iter()
-            .map(ToString::to_string)
-            .chain([
-                TMPFS_MIB.to_string(),
-                mib.to_string(),
-                TRIAL_SECS.to_string(),
-            ])
-            .collect(),
-    )
+    let [tmpfs, image, secs] = [
+        TMPFS_MIB.to_string(),
+        mib.to_string(),
+        TRIAL_SECS.to_string(),
+    ];
+    let argv = [
+        "-m", "-p", "-f", "sh", "-c", &script, "bko-holt", ty, &tmpfs, &image, &secs,
+    ];
+    Some(argv.map(String::from).into())
 }
 
 #[derive(Debug, PartialEq)]
@@ -392,12 +359,14 @@ enum Verdict {
     Mounts,
     /// It doesn't, and does without the first N doubtful features.
     Cannot(usize),
+    /// Why it can't be told.
     Unknown(String),
 }
 
 /// What the probe's output says (None: it couldn't be run, or didn't even
 /// end when its time was over).
 fn verdict(out: Option<&str>) -> Verdict {
+    // autorewritten
     let Some(out) = out else {
         return Verdict::Unknown("the trial couldn't be run (unshare), or didn't end".into());
     };
@@ -406,41 +375,50 @@ fn verdict(out: Option<&str>) -> Verdict {
         .filter_map(|l| l.trim().split_once(' '))
         .collect();
     let said = |name: &str| tries.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+    // How many features the one that mounted was made without.
     let without = tries
         .iter()
-        .find_map(|(n, r)| n.parse::<usize>().ok().filter(|_| *r == "ok"));
-    match (said("full"), without, said("again")) {
-        (Some("ok"), _, _) => Verdict::Mounts,
-        (Some("mount"), Some(n), Some("mount")) => Verdict::Cannot(n),
-        _ if said("time").is_some() => Verdict::Unknown(format!(
-            "the trial's mkfs and mounts weren't done in {TRIAL_SECS} seconds"
-        )),
-        (Some("mount"), Some(_), _) => {
-            Verdict::Unknown("the trial's mount failed, and then didn't fail again".into())
+        .filter(|(_, r)| *r == "ok")
+        .find_map(|(n, _)| n.parse::<usize>().ok());
+    let why = match (said("full"), without, said("again")) {
+        (Some("ok"), _, _) => return Verdict::Mounts,
+        // Before "time out": what was said before its time was over counts.
+        (Some("mount"), Some(n), Some("mount")) => return Verdict::Cannot(n),
+        _ if said("time").is_some() => {
+            &format!("the trial's mkfs and mounts weren't done in {TRIAL_SECS} seconds")
         }
-        (Some("mount"), None, _) => Verdict::Unknown(
+        (Some("mount"), Some(_), _) => "the trial's mount failed, and then didn't fail again",
+        (Some("mount"), None, _) => {
             "the trial's mount failed, with and without them, so for another reason (no loop device?)"
-                .into(),
-        ),
-        (Some("mkfs"), _, _) => {
-            Verdict::Unknown("this system's mkfs couldn't make it on the trial's image, so format may fail too".into())
         }
-        _ => Verdict::Unknown("the trial couldn't be set up (its namespaces, tmpfs or image)".into()),
-    }
+        (Some("mkfs"), _, _) => {
+            "this system's mkfs couldn't make it on the trial's image, so format may fail too"
+        }
+        _ => "the trial couldn't be set up (its namespaces, tmpfs or image)",
+    };
+    Verdict::Unknown(why.into())
 }
+
+/// The types whose driver the kernel must have at all (ext2's and ext3's
+/// can be ext4's).
+const DRIVERS: [&str; 8] = [
+    "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
+];
 
 /// Whether the kernel here has filesystem TY: Some(false) only when it isn't
 /// there once its module has been asked for, and the kernel's module list
 /// was read and hasn't it.  None: that can't be said.
 fn has_driver(sys: &Sys, ty: &str, kernel: &str) -> Option<bool> {
-    let listed = || -> Option<bool> {
-        let text = sys.read("/proc/filesystems")?;
-        Some(
-            text.lines()
-                .any(|l| l.split_whitespace().next_back() == Some(ty)),
-        )
+    // autorewritten
+    let is_listed = || -> Option<bool> {
+        let list = sys.read("/proc/filesystems")?;
+        // "nodev\tTY" or "\tTY".
+        let mut types = list
+            .lines()
+            .filter_map(|l| l.split_whitespace().next_back());
+        Some(types.any(|t| t == ty))
     };
-    if listed()? {
+    if is_listed()? {
         return Some(true);
     }
     let modules = [
@@ -449,55 +427,116 @@ fn has_driver(sys: &Sys, ty: &str, kernel: &str) -> Option<bool> {
         "/run/booted-system/kernel-modules/lib/modules",
     ]
     .iter()
-    .find_map(|d| sys.read_trim(&format!("{d}/{kernel}/modules.dep")));
-    if modules
-        .as_ref()
-        .is_some_and(|m| m.contains(&format!("/{ty}.ko")))
-    {
+    .find_map(|dir| sys.read_trim(&format!("{dir}/{kernel}/modules.dep")));
+    let module = format!("/{ty}.ko");
+    if modules.as_ref().is_some_and(|m| m.contains(&module)) {
         return Some(true);
     }
     // Asked for as the kernel's own mount would.
     let _ = sys.run("modprobe", &["-q", &format!("fs-{ty}")]);
-    if listed()? {
+    if is_listed()? {
         return Some(true);
     }
-    modules.filter(|_| sys.installed("modprobe")).map(|_| false)
+    (modules.is_some() && sys.installed("modprobe")).then_some(false)
 }
 
 /// Whether one of DIRS is a TY mounted here already (a later stage's run).
 fn mounted(sys: &Sys, ty: &str, dirs: &[&str]) -> bool {
-    crate::mounts::parse_mountinfo(&sys.read("/proc/self/mountinfo").unwrap_or_default())
+    let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    crate::mounts::parse_mountinfo(&mountinfo)
         .iter()
         .any(|m| m.fstype == ty && dirs.contains(&m.target.as_str()))
 }
 
-/// /proc/meminfo's MemAvailable, in KiB.
+/// /proc/meminfo's `MemAvailable`, in KiB.
 pub(crate) fn available_kib(sys: &Sys) -> Option<u64> {
-    sys.read("/proc/meminfo")?
+    let meminfo = sys.read("/proc/meminfo")?;
+    let available = meminfo
         .lines()
-        .find_map(|l| l.strip_prefix("MemAvailable:"))
-        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib = available.trim().trim_end_matches("kB").trim();
+    kib.parse().ok()
 }
 
+/// Whether a trial has the memory it needs, or that can't be told.
 fn enough_memory(sys: &Sys) -> bool {
     available_kib(sys).is_none_or(|kib| kib >= FREE_MIB * 1024)
 }
 
-/// "metadir, parent".
-fn names(f: &[&Feature]) -> String {
-    f.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+/// A filesystem format makes and a stage mounts.
+struct Made<'a> {
+    dev: &'a str,
+    ty: &'a str,
+    content: &'a Value,
+    /// Where load mounts it: one or more.
+    dirs: Vec<&'a str>,
 }
 
-/// What a kernel needs to have FEATURES.
-fn needs(f: &[&Feature]) -> String {
-    let with: Vec<&str> = f.iter().filter_map(|f| f.config).collect();
-    let built = format!("built with {}", with.join(" and "));
-    match f.iter().map(|f| f.since).max().unwrap_or_default() {
-        (0, 0) => format!("a kernel {built}"),
-        (major, minor) if with.is_empty() => format!("Linux {major}.{minor} or newer"),
-        (major, minor) => format!("Linux {major}.{minor} or newer, {built}"),
+impl<'a> Made<'a> {
+    /// Its mount point in the restored system, whose root is TARGET here.
+    fn mount_point(&self, target: &str) -> &'a str {
+        let in_target = self.dirs.iter().filter_map(|d| d.strip_prefix(target));
+        // Of a btrfs mounted more than once, the mount nearest the root.
+        match in_target.min_by_key(|d| d.len()) {
+            Some("") => "/",
+            Some(d) => d,
+            None => self.dirs.last().copied().unwrap_or_default(),
+        }
     }
 }
+
+/// The filesystems in BUILT that format makes (each has its read-back) and
+/// that a mount command names: one load never mounts can't fail to.
+fn made(built: &Built) -> Vec<Made<'_>> {
+    // autorewritten
+    let mounts: Vec<&[String]> = built
+        .stages
+        .iter()
+        .flat_map(|(_, cmds)| cmds)
+        .filter_map(Cmd::mount_argv)
+        .collect();
+    let mut out = Vec::new();
+    let mut last_mkfs: &[String] = &[];
+    for c in built.stage(Stage::Format) {
+        let Some((dev, content)) = &c.check else {
+            if is_mkfs(&c.argv) {
+                last_mkfs = &c.argv;
+            }
+            continue;
+        };
+        // A btrfs of several devices can be mounted by any of them.
+        let mut devs = vec![dev];
+        if last_mkfs.contains(dev) {
+            devs.extend(last_mkfs.iter().filter(|a| a.starts_with("/dev/")));
+        }
+        let dirs: Vec<&str> = mounts
+            .iter()
+            .filter(|m| m.iter().any(|a| devs.contains(&a)))
+            .filter_map(|m| m.last().map(String::as_str))
+            .collect();
+        if dirs.is_empty() {
+            continue;
+        }
+        if let Some(ty) = content.get_str("type") {
+            out.push(Made {
+                dev,
+                ty,
+                content,
+                dirs,
+            });
+        }
+    }
+    out
+}
+
+fn is_mkfs(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|p| p.starts_with("mkfs.") || p == "mke2fs" || p == "bcachefs")
+}
+
+/// The trials made so far, by unshare's arguments: one for all the
+/// filesystems it's the same for.
+type Trials = std::collections::HashMap<Vec<String>, Verdict>;
 
 /// What is said of M on KERNEL.
 struct Finding<'a> {
@@ -513,112 +552,119 @@ impl Finding<'_> {
     }
 
     fn problem(&self, features: &[&Feature], needs: &str, why: &str) -> Problem {
+        // autorewritten
+        let text = format!(
+            "{}: this system's kernel ({}) {why}: start a rescue system with {needs}",
+            self.what(),
+            self.kernel
+        );
         let features: Vec<&str> = features.iter().map(|f| f.name).collect();
-        Problem::new(
-            ProblemCode::KernelCannotMount,
-            format!(
-                "{}: this system's kernel ({}) {why}: start a rescue system with {needs}",
-                self.what(),
-                self.kernel
-            ),
-        )
-        .with("dev", self.m.dev)
-        .with("type", self.m.ty)
-        .with("mount", self.dir)
-        .with("features", features)
-        .with("kernel", self.kernel)
-        .with("needs", needs)
+        Problem::new(ProblemCode::KernelCannotMount, text)
+            .with("dev", self.m.dev)
+            .with("type", self.m.ty)
+            .with("mount", self.dir)
+            .with("features", features)
+            .with("kernel", self.kernel)
+            .with("needs", needs)
     }
 
     /// Nothing is refused for it, but what wasn't checked is said: CODE in
     /// a word, WHY in some.
     fn unchecked(&self, features: &[&Feature], code: &str, why: &str) -> Note {
+        // autorewritten
         let ty = self.m.ty;
         let of = if features.is_empty() {
             ty.to_string()
         } else {
             format!("{ty} with {}", names(features))
         };
+        let text = format!(
+            "{}: whether this system's kernel ({}) can mount {of} wasn't checked: {why}; \
+             if it can't, the mount stage fails, after the format",
+            self.what(),
+            self.kernel
+        );
         let features: Vec<&str> = features.iter().map(|f| f.name).collect();
-        Note::new(
-            NoteCode::KernelMountUnchecked,
-            format!(
-                "{}: whether this system's kernel ({}) can mount {of} wasn't checked: {why}; if it can't, the mount stage fails, after the format",
-                self.what(),
-                self.kernel
-            ),
-        )
-        .with("dev", self.m.dev)
-        .with("type", ty)
-        .with("features", features)
-        .with("kernel", self.kernel)
-        .with("why", code)
+        Note::new(NoteCode::KernelMountUnchecked, text)
+            .with("dev", self.m.dev)
+            .with("type", ty)
+            .with("features", features)
+            .with("kernel", self.kernel)
+            .with("why", code)
     }
 
     /// Whether the kernel has M's driver at all; NOTES, where that can't be
     /// told.
     fn driver(&self, sys: &Sys, notes: &mut Notes) -> Option<Problem> {
+        // autorewritten
         let ty = self.m.ty;
         if !DRIVERS.contains(&ty) {
             return None;
         }
         match has_driver(sys, ty, self.kernel) {
+            Some(true) => None,
             Some(false) => {
-                return Some(self.problem(&[], &format!("a kernel that has {ty}"), &format!("has no {ty} (not in /proc/filesystems, no such module, and modprobe fs-{ty} brought none), so it couldn't mount what load would make")));
+                let why = format!(
+                    "has no {ty} (not in /proc/filesystems, no such module, and modprobe fs-{ty} \
+                     brought none), so it couldn't mount what load would make"
+                );
+                Some(self.problem(&[], &format!("a kernel that has {ty}"), &why))
             }
-            None if sys.exists("/proc/filesystems") => notes.push(self.unchecked(
-                &[],
-                "driver",
-                &format!(
-                    "{ty} isn't in /proc/filesystems, and the kernel's module list couldn't be read"
-                ),
-            )),
-            _ => {}
+            None => {
+                // Without the list itself there's nothing to go by, or to say.
+                if sys.exists("/proc/filesystems") {
+                    let why = format!(
+                        "{ty} isn't in /proc/filesystems, and the kernel's module list couldn't \
+                         be read"
+                    );
+                    notes.push(self.unchecked(&[], "driver", &why));
+                }
+                None
+            }
         }
-        None
     }
 
-    /// Whether the kernel mounts it with its features, TRIED the trials
-    /// made so far (one for all the filesystems it's the same for).
-    fn features(
-        &self,
-        sys: &Sys,
-        tried: &mut Vec<(Vec<String>, Verdict)>,
-        notes: &mut Notes,
-    ) -> Option<Problem> {
-        let (ty, c) = (self.m.ty, self.m.content);
-        let doubts = doubtful(ty, c, self.kernel);
-        let argv = probe(sys, ty, c, &doubts)?;
+    /// Whether the kernel mounts it with its features; NOTES, where that
+    /// can't be told.
+    fn features(&self, sys: &Sys, trials: &mut Trials, notes: &mut Notes) -> Option<Problem> {
+        // autorewritten
+        let doubts = doubtful(self.m.ty, self.m.content, self.kernel);
+        let argv = probe(sys, self.m.ty, self.m.content, &doubts)?;
         if !enough_memory(sys) {
-            notes.push(self.unchecked(
-                &doubts,
-                "memory",
-                &format!("under {FREE_MIB} MiB of memory is available for the trial"),
-            ));
+            let why = format!("under {FREE_MIB} MiB of memory is available for the trial");
+            notes.push(self.unchecked(&doubts, "memory", &why));
             return None;
         }
-        if !tried.iter().any(|(a, _)| *a == argv) {
+        let verdict = trials.entry(argv).or_insert_with_key(|argv| {
             let args: Vec<&str> = argv.iter().map(String::as_str).collect();
-            let said = sys.run_any("unshare", &args);
-            tried.push((argv.clone(), verdict(said.as_deref())));
-        }
-        match &tried.iter().find(|(a, _)| *a == argv)?.1 {
+            verdict(sys.run_any("unshare", &args).as_deref())
+        });
+        match verdict {
             Verdict::Mounts => None,
+            Verdict::Cannot(n) => Some(self.cannot(doubts.get(..*n).unwrap_or(&doubts))),
             Verdict::Unknown(why) => {
                 notes.push(self.unchecked(&doubts, "trial", why));
                 None
             }
-            Verdict::Cannot(n) => {
-                let f = doubts.get(..*n).unwrap_or(&doubts);
-                let whose = if c.get("reformatted_from").is_some() {
-                    "--reformat makes it with"
-                } else {
-                    "the source's has"
-                };
-                let them = if f.len() == 1 { "it" } else { "them" };
-                Some(self.problem(f, &needs(f), &format!("can't mount {ty} with {}, which {whose} (tried on an image in memory: with {them} the mount fails, without {them} it doesn't)", names(f))))
-            }
         }
+    }
+
+    /// The trial's mount failed with FEATURES, and only with them.
+    fn cannot(&self, features: &[&Feature]) -> Problem {
+        // autorewritten
+        let whose = if self.m.content.get("reformatted_from").is_some() {
+            "--reformat makes it with"
+        } else {
+            "the source's has"
+        };
+        let them = if features.len() == 1 { "it" } else { "them" };
+        let why = format!(
+            "can't mount {} with {}, which {whose} (tried on an image in memory: \
+             with {them} the mount fails, without {them} it doesn't)",
+            self.m.ty,
+            names(features)
+        );
+        self.problem(features, &needs(features), &why)
     }
 }
 
@@ -636,6 +682,7 @@ pub fn problems(
     built: &Built,
     notes: &mut Notes,
 ) -> Vec<Problem> {
+    // autorewritten
     let mut out = Vec::new();
     if opts.sysroot.is_some()
         || !sys.privileged
@@ -648,32 +695,20 @@ pub fn problems(
     let Some(kernel) = sys.read_trim("/proc/sys/kernel/osrelease") else {
         return out;
     };
-    let mut tried = Vec::new();
+    let mut trials = Trials::new();
     for m in made(built) {
         if mounted(sys, m.ty, &m.dirs) {
             continue;
         }
-        // Of a btrfs mounted more than once, the mount nearest the root.
-        let in_tree = m.dirs.iter().filter(|d| d.starts_with(&opts.target));
-        let dir = in_tree
-            .min_by_key(|d| d.len())
-            .or(m.dirs.last())
-            .copied()
-            .unwrap_or_default();
-        let dir = match dir.strip_prefix(opts.target.as_str()) {
-            Some("") => "/",
-            Some(d) => d,
-            None => dir,
-        };
-        let f = Finding {
+        let finding = Finding {
             m: &m,
-            dir,
+            dir: m.mount_point(&opts.target),
             kernel: &kernel,
         };
-        let found = f
+        let problem = finding
             .driver(sys, notes)
-            .or_else(|| f.features(sys, &mut tried, notes));
-        out.extend(found);
+            .or_else(|| finding.features(sys, &mut trials, notes));
+        out.extend(problem);
     }
     out
 }
@@ -681,18 +716,38 @@ pub fn problems(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::Obj;
     use crate::load::{Parsed, parse_args};
     use crate::sys::FakeRunner;
-    use crate::testutil::Tree;
+    use crate::testutil::{TempDir, Tree, executable};
+    use std::path::Path;
     use std::time::Duration;
 
-    /// Debian 13's, which hasn't XFS's metadir, and two that have it all.
+    /// Debian 13's, which hasn't XFS's metadir, and one that has it all.
     const DEB13: &str = "6.12.118+deb13-amd64";
     const NEW: &str = "7.2.12+deb13-amd64";
     const FILESYSTEMS: &str = "nodev\tsysfs\nnodev\ttmpfs\n\text3\n\text4\n\txfs\n";
 
+    /// What the trial prints on a kernel without the newest doubtful feature.
+    const REFUSED: &str = "full mount\n1 ok\nagain mount\n";
+
+    // What's asked about: contents, and the commands that make and mount them.
+
+    fn fs(ty: &str, features: &[&str]) -> Value {
+        Obj::new()
+            .set("type", ty)
+            .set("features", features.to_vec())
+            .build()
+    }
+
+    fn with(mut c: Value, key: &str, v: impl Into<Value>) -> Value {
+        c.put(key, v);
+        c
+    }
+
     fn xfs(features: &[&str]) -> Value {
-        crate::json::Obj::new()
+        // autorewritten
+        Obj::new()
             .set("type", "xfs")
             .set("uuid", "a0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf")
             .set("label", "root")
@@ -704,6 +759,7 @@ mod tests {
             .set("ag_blocks", 1_966_016u64)
             .set("log_blocks", 16384u64)
             .set("log_version", 2u64)
+            .set("log_stripe_unit", 4096u64)
             .set("stripe_unit", 8u64)
             .set("stripe_width", 16u64)
             .set("imax_pct", 25u64)
@@ -712,7 +768,7 @@ mod tests {
             .build()
     }
 
-    /// pclinuxos-bios's XFS root.
+    /// pclinuxos-bios's XFS root, but for metadir.
     const PCLOS: [&str; 13] = [
         "lazysbcount",
         "projid32bit",
@@ -735,22 +791,30 @@ mod tests {
         xfs(&f)
     }
 
+    /// A `CentOS` 7.2's root: no crc, inodes of 256 bytes.
+    fn v4() -> Value {
+        let mut c = xfs(&["lazysbcount", "attr2", "projid32bit"]);
+        c.put("inode_size", 256u64);
+        c.put("block_size", 512u64);
+        c.put("dir_block_size", 4096u64);
+        c.put("log_version", 1u64);
+        c
+    }
+
+    const DEV: &str = "/dev/vdb3";
+    const TARGET: &str = "/mnt/bko-target";
+
     fn opts(a: &[&str]) -> Options {
-        let mut v = vec!["l.json".to_string()];
-        v.extend(a.iter().map(ToString::to_string));
-        match parse_args(&v).unwrap() {
+        // autorewritten
+        let words: Vec<String> = [&["l.json"], a]
+            .concat()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        match parse_args(&words).unwrap() {
             Parsed::Run(o) => o,
             Parsed::Help => unreachable!(),
         }
-    }
-
-    /// A rescue system of KERNEL, and the answers of RUNNER.
-    fn sys(tree: &Tree, kernel: &str, runner: FakeRunner) -> Sys {
-        tree.file("/proc/sys/kernel/osrelease", format!("{kernel}\n"))
-            .file("/proc/self/mountinfo", "")
-            .file("/proc/filesystems", FILESYSTEMS)
-            .file("/usr/sbin/mkfs.xfs", "");
-        Sys::new(tree.root(), Box::new(runner), true)
     }
 
     fn layout() -> Layout {
@@ -758,82 +822,105 @@ mod tests {
             .unwrap()
     }
 
-    /// C on /dev/vdb3, made and mounted at the target.
-    fn built(c: &Value, mounts: bool) -> Built {
-        use crate::load::commands::Cmd;
-        let dev = "/dev/vdb3";
-        let mkfs = match c.get("type").and_then(Value::as_str) {
-            Some("xfs") => commands::mkfs_xfs(dev, c, None),
-            Some("ext4") => commands::mke2fs(dev, c),
-            Some("bcachefs") => commands::mkfs_bcachefs(dev, c),
-            _ => unreachable!(),
-        };
-        let mut mount = vec![Cmd::new(&["mkdir", "-p", "/mnt/bko-target"])];
-        if mounts {
-            mount.push(Cmd::new(&[
-                "mount",
-                "-t",
-                "xfs",
-                "-o",
-                "rw",
-                dev,
-                "/mnt/bko-target",
-            ]));
-        }
-        let mut b = commands::build(
-            &layout(),
-            &opts(&[]),
-            &crate::load::target::Mapping::default(),
-        );
-        b.stages = vec![
-            (Stage::Format, vec![Cmd::new(&mkfs), Cmd::read_back(dev, c)]),
-            (Stage::Mount, mount),
-        ];
+    fn stages(format: Vec<Cmd>, mount: Vec<Cmd>) -> Built {
+        let mapping = crate::load::target::Mapping::default();
+        let mut b = commands::build(&layout(), &opts(&[]), &mapping);
+        b.stages = vec![(Stage::Format, format), (Stage::Mount, mount)];
         b
     }
 
-    fn check(s: &Sys, c: &Value) -> (Vec<Problem>, Notes) {
-        let mut notes = Notes::new();
-        let p = problems(s, &opts(&[]), &layout(), &built(c, true), &mut notes);
-        (p, notes)
+    fn mount(dev: &str, dir: &str) -> Cmd {
+        Cmd::new(&["mount", "-t", "xfs", "-o", "rw", dev, dir])
     }
 
-    /// The trial's command on T (KERNEL's doubts), as `FakeRunner` keys it.
-    fn key(tree: &Tree, kernel: &str, c: &Value) -> String {
-        let s = sys(tree, kernel, FakeRunner::default());
-        let ty = c.get("type").and_then(Value::as_str).unwrap();
-        let argv = probe(&s, ty, c, &doubtful(ty, c, kernel)).unwrap();
-        format!("unshare {}", argv.join(" "))
+    /// C made on DEV, and mounted at DIRS.
+    fn built(c: &Value, dirs: &[&str]) -> Built {
+        // autorewritten
+        let mkfs = match c.get_str("type") {
+            Some("xfs") => commands::mkfs_xfs(DEV, c, None),
+            Some("ext4") => commands::mke2fs(DEV, c),
+            Some("bcachefs") => commands::mkfs_bcachefs(DEV, c),
+            ty => unreachable!("{ty:?}"),
+        };
+        let mut mounts = vec![Cmd::new(&["mkdir", "-p", TARGET])];
+        mounts.extend(dirs.iter().map(|d| mount(DEV, d)));
+        stages(vec![Cmd::new(&mkfs), Cmd::read_back(DEV, c)], mounts)
+    }
+
+    // Where it's asked: a rescue system, and what its commands answer.
+
+    /// A rescue system of KERNEL, with every mkfs.
+    fn rescue(kernel: &str) -> Tree {
+        let tree = Tree::new("kernelfs");
+        tree.file("/proc/sys/kernel/osrelease", format!("{kernel}\n"))
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/filesystems", FILESYSTEMS);
+        for mkfs in ["mkfs.xfs", "mkfs.btrfs", "mke2fs", "mkfs.f2fs"] {
+            tree.file(&format!("/usr/sbin/{mkfs}"), "");
+        }
+        tree
+    }
+
+    fn sys(tree: &Tree, runner: FakeRunner) -> Sys {
+        Sys::new(tree.root(), Box::new(runner), true)
+    }
+
+    /// The arguments of C's trial on KERNEL.
+    fn trial(kernel: &str, c: &Value) -> Vec<String> {
+        let tree = rescue(kernel);
+        let s = sys(&tree, FakeRunner::default());
+        let ty = c.get_str("type").unwrap();
+        probe(&s, ty, c, &doubtful(ty, c, kernel)).unwrap()
+    }
+
+    /// A runner whose `unshare` prints OUT for C's trial on KERNEL (None:
+    /// it can't be run).
+    fn says(kernel: &str, c: &Value, out: Option<&str>) -> FakeRunner {
+        let key = format!("unshare {}", trial(kernel, c).join(" "));
+        out.map_or_else(FakeRunner::default, |o| FakeRunner::default().with(&key, o))
+    }
+
+    /// `problems` of B in TREE: them, the notes, the commands run.
+    fn ask(tree: &Tree, runner: FakeRunner, b: &Built) -> (Vec<Problem>, Vec<Note>, Vec<String>) {
+        let calls = runner.calls.clone();
+        let mut notes = Notes::new();
+        let p = problems(&sys(tree, runner), &opts(&[]), &layout(), b, &mut notes);
+        let calls = calls.borrow().clone();
+        (p, notes.0, calls)
+    }
+
+    /// `ask` for C at the target, the trial printing OUT.
+    fn check(kernel: &str, c: &Value, out: Option<&str>) -> (Vec<Problem>, Vec<Note>) {
+        let (p, n, _) = ask(&rescue(kernel), says(kernel, c, out), &built(c, &[TARGET]));
+        (p, n)
+    }
+
+    /// The one problem of C on KERNEL when the trial prints OUT.
+    fn problem(kernel: &str, c: &Value, out: &str) -> Problem {
+        let (mut p, n) = check(kernel, c, Some(out));
+        assert!(p.len() == 1 && n.is_empty(), "{p:?} {n:?}");
+        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
+        p.remove(0)
     }
 
     fn doubts(kernel: &str, c: &Value) -> Vec<&'static str> {
-        doubtful(c.get("type").and_then(Value::as_str).unwrap(), c, kernel)
+        doubtful(c.get_str("type").unwrap(), c, kernel)
             .iter()
             .map(|f| f.name)
             .collect()
     }
 
-    /// A mount run by `sh -c '...; exec "$@"' sh mount ...` (openKylin's
-    /// mount points the physical root lacks, load/ostree.rs
-    /// `ostree_absent_mount_cmds`) is a mount of what format made.
-    #[test]
-    fn a_guarded_mount_counts() {
-        let mut b = built(&pclos(), true);
-        let m = &mut b.stages[1].1[1];
-        let mut argv: Vec<String> = ["sh", "-c", "[ ! -e /x ] || exit 0; exec \"$@\"", "sh"]
-            .map(String::from)
-            .to_vec();
-        argv.append(&mut m.argv);
-        m.argv = argv;
-        let dirs: Vec<Vec<&str>> = made(&b).iter().map(|x| x.dirs.clone()).collect();
-        assert_eq!(dirs, [["/mnt/bko-target"]]);
-        // Another script is no mount.
-        b.stages[1].1[1].argv[2] = "exec \"$@\"; true".into();
-        assert!(made(&b).is_empty());
+    /// The mkfs of C's image without the features OFF.
+    fn line(c: &Value, off: &[&Feature]) -> String {
+        let (argv, _) = mkfs(c.get_str("type").unwrap(), &scratch(c, off)).unwrap();
+        argv.join(" ")
     }
+
+    // features
 
     #[test]
     fn what_a_kernel_need_not_have() {
+        // autorewritten
         assert_eq!(doubts(DEB13, &pclos()), ["metadir"]);
         assert_eq!(doubts("6.13.0", &pclos()), [""; 0]);
         assert_eq!(doubts(NEW, &pclos()), [""; 0]);
@@ -843,108 +930,167 @@ mod tests {
             ["metadir", "parent", "exchange", "nrext64"]
         );
         assert_eq!(doubts(DEB13, &xfs(&PCLOS)), [""; 0]);
-        // A release that says nothing: every one the source has.
-        assert_eq!(doubts("custom", &pclos()).len(), 9);
         // casefold depends on how the kernel was built: always.
-        let ext4 = |f: &[&str]| {
-            crate::json::Obj::new()
-                .set("type", "ext4")
-                .set("features", f.to_vec())
-                .build()
-        };
-        let all = ext4(&["has_journal", "orphan_file", "casefold", "verity"]);
-        assert_eq!(doubts(NEW, &all), ["casefold"]);
-        assert_eq!(doubts("4.19.0", &all), ["casefold", "verity"]);
+        let ext4 = fs(
+            "ext4",
+            &["has_journal", "orphan_file", "casefold", "verity"],
+        );
+        assert_eq!(doubts(NEW, &ext4), ["casefold"]);
+        assert_eq!(doubts("4.19.0", &ext4), ["casefold", "verity"]);
         // btrfs's compat_ro features count.
-        let btrfs = crate::json::Obj::new()
-            .set("type", "btrfs")
-            .set("features", vec!["no_holes", "simple_quota"])
-            .set(
-                "compat_ro_features",
-                vec!["free_space_tree", "block_group_tree"],
-            )
-            .build();
+        let btrfs = with(
+            fs("btrfs", &["no_holes", "simple_quota"]),
+            "compat_ro_features",
+            vec!["free_space_tree", "block_group_tree"],
+        );
         assert_eq!(
             doubts("5.14.0", &btrfs),
             ["simple_quota", "block_group_tree"]
         );
-        // Every name is one load asks mkfs for.
-        for (ty, f) in &FEATURES {
-            let asked = |n: &str| match *ty {
-                "ext4" => commands::EXT_SETTABLE.contains(&n),
-                "f2fs" => commands::F2FS_SETTABLE.contains(&n),
-                "btrfs" => commands::BTRFS_FEATURES.iter().any(|(sb, _)| *sb == n),
-                // A version bit: -n version=ci.
-                _ if n == XFS_ASCII_CI.name => {
-                    let mut ci = xfs(&[]);
-                    ci.put("version_flags", vec!["asciici"]);
-                    let on = commands::mkfs_xfs("d", &ci, None).join(" ");
-                    let off = commands::mkfs_xfs("d", &xfs(&[]), None).join(" ");
-                    on == off.replace("parent=0", "parent=0,version=ci")
-                }
-                _ => {
-                    let n = f
-                        .iter()
-                        .find(|f| f.name == n)
-                        .and_then(|f| f.lacks)
-                        .unwrap_or(n);
-                    // With projid32bit, which a V4 XFS without it would
-                    // also name (projid32bit=0).
-                    let on = commands::mkfs_xfs("d", &xfs(&[n, "projid32bit"]), None).join(" ");
-                    let off = commands::mkfs_xfs("d", &xfs(&["projid32bit"]), None).join(" ");
-                    on == off.replace(&format!("{n}=0"), &format!("{n}=1")) && on != off
-                }
-            };
-            for x in *f {
-                assert!(asked(x.name), "{ty} {}", x.name);
+        // An XFS with crc isn't of the V4 format, whatever else it lacks.
+        assert_eq!(doubts("custom", &fs("xfs", &["crc"])), [""; 0]);
+        // Another type's features are none of its own.
+        assert_eq!(
+            doubts("custom", &fs("btrfs", &["casefold", "metadir"])),
+            [""; 0]
+        );
+        assert_eq!(doubts("custom", &fs("jfs", &["casefold"])), [""; 0]);
+    }
+
+    /// A release that says nothing: every one the source has, the newest
+    /// first, and what each needs.
+    #[test]
+    fn every_feature() {
+        // autorewritten
+        let all = |ty: &str| -> Vec<String> {
+            let table = FEATURES.iter().find(|(t, _)| *t == ty).unwrap().1;
+            // The table's backwards, so the order isn't the content's.
+            let have: Vec<&str> = table.iter().rev().map(|f| f.name).collect();
+            let c = with(fs(ty, &have), "version_flags", vec!["asciici"]);
+            doubtful(ty, &c, "custom")
+                .iter()
+                .map(|f| format!("{}: {}", f.name, needs(&[f])))
+                .collect()
+        };
+        assert_eq!(
+            all("xfs"),
+            [
+                "asciici: a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI",
+                "the V4 format: a kernel built with CONFIG_XFS_SUPPORT_V4",
+                "metadir: Linux 6.13 or newer",
+                "parent: Linux 6.10 or newer",
+                "exchange: Linux 6.10 or newer",
+                "nrext64: Linux 5.19 or newer",
+                "bigtime: Linux 5.10 or newer",
+                "inobtcount: Linux 5.10 or newer",
+                "reflink: Linux 4.9 or newer",
+                "rmapbt: Linux 4.8 or newer",
+                "sparse: Linux 4.2 or newer",
+            ]
+        );
+        assert_eq!(
+            all("ext4"),
+            [
+                "casefold: Linux 5.2 or newer, built with CONFIG_UNICODE",
+                "verity: Linux 5.4 or newer",
+                "large_dir: Linux 4.13 or newer",
+                "ea_inode: Linux 4.13 or newer",
+                "project: Linux 4.5 or newer",
+                "metadata_csum_seed: Linux 4.4 or newer",
+            ]
+        );
+        assert_eq!(
+            all("btrfs"),
+            [
+                "simple_quota: Linux 6.7 or newer",
+                "block_group_tree: Linux 6.1 or newer",
+                "free_space_tree: Linux 4.5 or newer",
+            ]
+        );
+        // casefold's release is each type's own.
+        assert_eq!(
+            all("f2fs"),
+            ["casefold: Linux 5.4 or newer, built with CONFIG_UNICODE"]
+        );
+    }
+
+    /// Of several, the newest release and every option.
+    #[test]
+    fn what_several_need() {
+        // autorewritten
+        let of = |ty: &str, f: &[&str]| needs(&doubtful(ty, &fs(ty, f), "custom"));
+        assert_eq!(
+            of("ext4", &["casefold", "verity"]),
+            "Linux 5.4 or newer, built with CONFIG_UNICODE"
+        );
+        assert_eq!(
+            of("btrfs", &["free_space_tree", "simple_quota"]),
+            "Linux 6.7 or newer"
+        );
+        assert_eq!(
+            of("xfs", &["sparse"]),
+            "Linux 4.2 or newer, built with CONFIG_XFS_SUPPORT_V4"
+        );
+    }
+
+    /// Every name in the table is one load asks mkfs for.
+    #[test]
+    fn mkfs_knows_every_feature() {
+        // autorewritten
+        let xfs_line = |c: &Value| commands::mkfs_xfs("d", c, None).join(" ");
+        let asked = |ty: &str, f: &Feature| match ty {
+            "ext4" => commands::EXT_SETTABLE.contains(&f.name),
+            "f2fs" => commands::F2FS_SETTABLE.contains(&f.name),
+            "btrfs" => commands::BTRFS_FEATURES.iter().any(|(sb, _)| *sb == f.name),
+            // A version bit: -n version=ci.
+            _ if f.name == XFS_ASCII_CI.name => {
+                let on = xfs_line(&with(xfs(&[]), "version_flags", vec!["asciici"]));
+                let off = xfs_line(&xfs(&[]));
+                on == off.replace("parent=0", "parent=0,version=ci")
+            }
+            _ => {
+                let n = f.lacks.unwrap_or(f.name);
+                // With projid32bit, which a V4 XFS without it would also
+                // name (projid32bit=0).
+                let on = xfs_line(&xfs(&[n, "projid32bit"]));
+                let off = xfs_line(&xfs(&["projid32bit"]));
+                on == off.replace(&format!("{n}=0"), &format!("{n}=1")) && on != off
+            }
+        };
+        for (ty, features) in &FEATURES {
+            for f in *features {
+                assert!(asked(ty, f), "{ty} {}", f.name);
             }
         }
     }
 
-    /// The trial is load's own mkfs, without the source's names and size.
+    // image
+
+    /// What's left of C's fields for the image.
+    fn kept(c: &Value) -> Vec<String> {
+        let image = scratch(c, &[]);
+        let fields = image.as_object().unwrap();
+        fields.iter().map(|(key, _)| key.clone()).collect()
+    }
+
+    /// load's own mkfs, without the source's names and size.
     #[test]
-    fn the_trial() {
-        let tree = Tree::new("kernelfs");
-        let s = sys(&tree, DEB13, FakeRunner::default());
-        let c = pclos();
-        let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, DEB13)).unwrap();
-        assert_eq!(argv[..5], ["-m", "-p", "-f", "sh", "-c"]);
-        assert_eq!(argv[6..], ["bko-holt", "xfs", "256", "512", "20"]);
-        // It ends itself before its time limit would end only unshare.
-        assert!(Duration::from_secs(TRIAL_SECS + 5) < crate::sys::TIME_LIMIT);
-        let made = |metadir: u8| {
-            format!(
-                "/usr/sbin/mkfs.xfs -f -m crc=1,finobt=1,rmapbt=1,reflink=1,inobtcount=1,bigtime=1,metadir={metadir} -i sparse=1,nrext64=1,size=512,exchange=1,maxpct=25 -n ftype=1,size=4096,parent=1 -b size=4096 -s size=512 -l lazy-count=1,version=2 ./i"
-            )
-        };
+    fn the_image() {
+        // autorewritten
         assert_eq!(
-            argv[5].strip_suffix(PROBE).unwrap(),
-            format!(
-                "tries() {{\ntry full {} && return\ntry 1 {} || return\ntry again {}\n}}\n",
-                made(1),
-                made(0),
-                made(1)
-            )
+            kept(&pclos()),
+            [
+                "type",
+                "block_size",
+                "sector_size",
+                "inode_size",
+                "log_version",
+                "imax_pct",
+                "dir_block_size",
+                "features"
+            ]
         );
-        // Several: one fewer at a time, the newest first.
-        let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, "6.6.0")).unwrap();
-        let off = |m: u8, p: u8, e: u8| {
-            made(m)
-                .replace("parent=1", &format!("parent={p}"))
-                .replace("exchange=1", &format!("exchange={e}"))
-        };
-        assert!(
-            argv[5].contains(&format!(
-                "\ntry 1 {} ||\ntry 2 {} ||\ntry 3 {} || return\n",
-                off(0, 1, 1),
-                off(0, 0, 1),
-                off(0, 0, 0)
-            )),
-            "{}",
-            argv[5]
-        );
-        // ext4, btrfs and f2fs the same way.
-        let ext4 = crate::json::Obj::new()
+        let ext4 = Obj::new()
             .set("type", "ext4")
             .set("uuid", "u-u")
             .set("label", "root")
@@ -955,23 +1101,28 @@ mod tests {
             .set("blocks_per_group", 32768u64)
             .set("flex_bg_size", 16u64)
             .set("hash_seed", "h-h")
+            .set("raid_stride", 16u64)
+            .set("raid_stripe_width", 32u64)
             .set("descriptor_size", 64u64)
             .set("reserved_gdt_blocks", 127u64)
             .set("orphan_file_blocks", 512u64)
+            .set("reserved_blocks", 13107u64)
+            // The trial's mount mustn't panic the rescue system.
             .set("errors_behavior", "panic")
             .set(
                 "features",
                 vec!["orphan_file", "resize_inode", "extent", "casefold"],
             )
             .build();
-        // Nor -e panic: the trial's mount mustn't panic the rescue system.
-        let (argv, mib) = mkfs("ext4", &scratch(&ext4, &[&casefold(5, 2)])).unwrap();
         assert_eq!(
-            argv.join(" "),
+            kept(&ext4),
+            ["type", "block_size", "inode_size", "features"]
+        );
+        assert_eq!(
+            line(&ext4, &[&casefold(5, 2)]),
             "mke2fs -F -q -t ext4 -O none,orphan_file,resize_inode,extent -b 4096 -I 256 ./i"
         );
-        assert_eq!(mib, 64);
-        let btrfs = crate::json::Obj::new()
+        let btrfs = Obj::new()
             .set("type", "btrfs")
             .set("uuid", "u-u")
             .set("label", "root")
@@ -980,380 +1131,90 @@ mod tests {
             .set("sector_size", 4096u64)
             .set("features", vec!["extended_iref", "simple_quota"])
             .set("compat_ro_features", vec!["block_group_tree"])
-            .set("device", crate::json::Obj::new().set("uuid", "d-d").build())
+            .set("device", Obj::new().set("uuid", "d-d").build())
+            .set("grub_env_block", Obj::new().set("a", "b").build())
             .build();
-        let d = doubtful("btrfs", &btrfs, "5.14.0");
-        let (argv, _) = mkfs("btrfs", &scratch(&btrfs, &d[..1])).unwrap();
         assert_eq!(
-            argv.join(" "),
-            "mkfs.btrfs -f -O extref,^skinny-metadata,^no-holes,^raid56,^raid1c34,^zoned,^squota,^free-space-tree,block-group-tree --csum crc32c -n 16384 -s 4096 ./i"
+            kept(&btrfs),
+            [
+                "type",
+                "checksum",
+                "node_size",
+                "sector_size",
+                "features",
+                "compat_ro_features"
+            ]
         );
-        let f2fs = crate::json::Obj::new()
+        let newest = doubtful("btrfs", &btrfs, "5.14.0");
+        let without_quota = "mkfs.btrfs -f -O extref,^skinny-metadata,^no-holes,^raid56,^raid1c34,^zoned,^squota,^free-space-tree,block-group-tree --csum crc32c -n 16384 -s 4096 ./i";
+        assert_eq!(line(&btrfs, &newest[..1]), without_quota);
+        // A compat_ro feature goes as well.
+        assert_eq!(
+            line(&btrfs, &newest),
+            without_quota.replace(",block-group-tree", ",^block-group-tree")
+        );
+        let f2fs = Obj::new()
             .set("type", "f2fs")
             .set("uuid", "u-u")
             .set("encoding", "utf8")
             .set("segments_per_section", 4u64)
+            .set("sections_per_zone", 2u64)
             .set("features", vec!["extra_attr", "casefold"])
             .build();
-        let line = |off: &[&Feature]| mkfs("f2fs", &scratch(&f2fs, off)).unwrap().0.join(" ");
+        assert_eq!(kept(&f2fs), ["type", "encoding", "features"]);
         assert_eq!(
-            line(&[]),
+            line(&f2fs, &[]),
             "mkfs.f2fs -f -q -O extra_attr,casefold -C utf8 ./i"
         );
         assert_eq!(
-            line(&[&casefold(5, 4)]),
+            line(&f2fs, &[&casefold(5, 4)]),
             "mkfs.f2fs -f -q -O extra_attr ./i"
         );
-    }
-
-    /// What the trial printed on real systems (2026-12-02), and what it
-    /// can't be told from.
-    #[test]
-    fn verdicts() {
-        let v = |o: &str| verdict(Some(o));
-        // Alpine 3.24's 6.18; Debian 13's 6.12.
-        assert_eq!(v("full ok\n"), Verdict::Mounts);
-        assert_eq!(v("full mount\n1 ok\nagain mount\n"), Verdict::Cannot(1));
+        // The images' sizes; load makes no other type on one.
+        let mib = |ty: &str| mkfs(ty, &fs(ty, &[])).map(|(_, mib)| mib);
         assert_eq!(
-            v("full mount\n1 mount\n2 mkfs\n3 ok\nagain mount\n"),
-            Verdict::Cannot(3)
-        );
-        // Anything less is no reason to refuse.
-        for o in [
-            "",
-            "full image\n",
-            "full mkfs\n1 ok\nagain mkfs\n",
-            "full mount\n",
-            "full mount\n1 mount\n",
-            "full mount\n1 ok\n",
-            "full mount\n1 ok\nagain ok\n",
-            "full mount\n1 ok\nagain mkfs\n",
-            "full mount\n1 ok\nagain image\n",
-            "full\n",
-            "sh: 1: something else\n",
-        ] {
-            assert!(matches!(v(o), Verdict::Unknown(_)), "{o:?}");
-        }
-        assert!(matches!(verdict(None), Verdict::Unknown(_)));
-        // What it has said before its time was over counts.
-        assert_eq!(
-            v("full mount\n1 ok\nagain mount\ntime out\n"),
-            Verdict::Cannot(1)
-        );
-        assert!(matches!(
-            v("full mount\n1 ok\ntime out\n"),
-            Verdict::Unknown(w) if w.contains("in 20 seconds")
-        ));
-    }
-
-    #[test]
-    fn a_kernel_that_cannot_mount_it_is_refused() {
-        let tree = Tree::new("kernelfs");
-        let c = pclos();
-        let trial = key(&tree, DEB13, &c);
-        let s = sys(
-            &tree,
-            DEB13,
-            FakeRunner::default().with(&trial, "full mount\n1 ok\nagain mount\n"),
-        );
-        let (p, notes) = check(&s, &c);
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(notes.0.is_empty(), "{:?}", notes.0);
-        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
-        assert_eq!(
-            p[0].text,
-            "/dev/vdb3 (xfs, mounted at /): this system's kernel (6.12.118+deb13-amd64) can't mount xfs with metadir, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with Linux 6.13 or newer"
-        );
-        assert_eq!(
-            p[0].to_json().compact().split_once(",\"dev\"").unwrap().1,
-            r#":"/dev/vdb3","type":"xfs","mount":"/","features":["metadir"],"kernel":"6.12.118+deb13-amd64","needs":"Linux 6.13 or newer"}"#
-        );
-        // --reformat's new filesystem, held to what it chose.
-        let mut made = c.clone();
-        made.put("reformatted_from", "ext4");
-        let (p, _) = check(&s, &made);
-        assert!(
-            p[0].text
-                .contains("metadir, which --reformat makes it with")
+            ["xfs", "btrfs", "ext4", "f2fs", "bcachefs", "ext3"].map(mib),
+            [Some(512), Some(256), Some(64), Some(128), None, None]
         );
     }
 
+    /// What isn't left out stays as it was, in its place.
     #[test]
-    fn a_kernel_that_mounts_it_is_not() {
-        let tree = Tree::new("kernelfs");
-        let c = pclos();
-        // A vendor's 6.12 with metadir: it mounted.
-        let trial = key(&tree, DEB13, &c);
-        let s = sys(
-            &tree,
-            DEB13,
-            FakeRunner::default().with(&trial, "full ok\n"),
-        );
-        let (p, notes) = check(&s, &c);
-        assert!(p.is_empty() && notes.0.is_empty(), "{p:?} {:?}", notes.0);
-        // By its version it has them all: nothing is run.
-        let r = FakeRunner::default();
-        let calls = r.calls.clone();
-        let (p, notes) = check(&sys(&tree, NEW, r), &c);
-        assert!(p.is_empty() && notes.0.is_empty(), "{p:?} {:?}", notes.0);
-        // Nor for an XFS with nothing newer than the kernel, nor one nothing
-        // mounts, nor on one mounted already (restore's run of the checks).
-        let r = FakeRunner::default();
-        let calls2 = r.calls.clone();
-        let s = sys(&tree, DEB13, r);
-        assert!(check(&s, &xfs(&PCLOS)).0.is_empty());
-        let mut notes = Notes::new();
-        assert!(problems(&s, &opts(&[]), &layout(), &built(&c, false), &mut notes).is_empty());
-        tree.file(
-            "/proc/self/mountinfo",
-            "60 26 252:19 / /mnt/bko-target rw,relatime shared:9 - xfs /dev/vdb3 rw\n",
-        );
-        assert!(check(&s, &c).0.is_empty());
-        assert!(notes.0.is_empty());
-        assert!(calls.borrow().is_empty() && calls2.borrow().is_empty());
-    }
-
-    #[test]
-    fn what_cannot_be_told_is_a_note() {
-        let tree = Tree::new("kernelfs");
-        let c = pclos();
-        let trial = key(&tree, DEB13, &c);
-        for (out, why) in [
-            (None, "couldn't be run"),
-            (Some(""), "couldn't be set up"),
-            (Some("full mount\n1 ok\ntime out\n"), "in 20 seconds"),
-            (Some("time out\n"), "in 20 seconds"),
-            (Some("full mkfs\n"), "mkfs couldn't make it"),
-            (Some("full mount\n1 mount\n"), "no loop device?"),
-            (Some("full mount\n1 ok\nagain ok\n"), "didn't fail again"),
-        ] {
-            let r = match out {
-                Some(o) => FakeRunner::default().with(&trial, o),
-                None => FakeRunner::default(),
-            };
-            let (p, notes) = check(&sys(&tree, DEB13, r), &c);
-            assert!(p.is_empty(), "{out:?}: {p:?}");
-            assert_eq!(notes.0.len(), 1, "{out:?}");
-            assert_eq!(notes.0[0].code, NoteCode::KernelMountUnchecked);
-            assert!(notes.0[0].text.contains(why), "{}", notes.0[0].text);
-            assert_eq!(notes.0[0].str_field("why"), Some("trial"));
-            assert_eq!(
-                notes.0[0].field("features").map(Value::compact).as_deref(),
-                Some(r#"["metadir"]"#)
-            );
-        }
-        // No mkfs here: missing_tools' problem, nothing to try.
-        let s = sys(&tree, DEB13, FakeRunner::default());
-        std::fs::remove_file(tree.p("/usr/sbin/mkfs.xfs")).unwrap();
-        let (p, notes) = check(&s, &c);
-        assert!(p.is_empty() && notes.0.is_empty(), "{:?}", notes.0);
-        // Too little memory for it: not tried.
-        tree.file(
-            "/proc/meminfo",
-            "MemTotal:         497412 kB\nMemAvailable:     201000 kB\n",
-        );
-        let r = FakeRunner::default().with(&trial, "full mount\n1 ok\nagain mount\n");
-        let calls = r.calls.clone();
-        let (p, notes) = check(&sys(&tree, DEB13, r), &c);
-        assert!(p.is_empty() && calls.borrow().is_empty());
-        assert_eq!(notes.0[0].str_field("why"), Some("memory"));
-        tree.file("/proc/meminfo", "MemAvailable:     901000 kB\n");
-        let r = FakeRunner::default().with(&trial, "full mount\n1 ok\nagain mount\n");
-        assert_eq!(check(&sys(&tree, DEB13, r), &c).0.len(), 1);
-    }
-
-    /// Only the running Linux, as root.
-    #[test]
-    fn not_for_another_system() {
-        let tree = Tree::new("kernelfs");
-        let c = pclos();
-        let trial = key(&tree, DEB13, &c);
-        let refused = || FakeRunner::default().with(&trial, "full mount\n1 ok\nagain mount\n");
-        let none = |s: &Sys, o: &Options, l: &Layout| {
-            let mut n = Notes::new();
-            problems(s, o, l, &built(&c, true), &mut n).is_empty() && n.0.is_empty()
+    fn what_the_image_keeps() {
+        // autorewritten
+        let of = |text: &str, off: &[&Feature]| {
+            scratch(&crate::json::parse(text).unwrap(), off).compact()
         };
-        let s = sys(&tree, DEB13, refused());
-        assert!(!none(&s, &opts(&[]), &layout()));
-        assert!(none(&s, &opts(&["--sysroot", "/tmp"]), &layout()));
-        // Nothing of it is left to make or mount; what's there may still
-        // have to be closed.
-        for (stage, checked) in [
-            ("partition", true),
-            ("format", true),
-            ("mount", true),
-            ("restore", false),
-            ("boot", false),
-            ("close", false),
-        ] {
-            assert_eq!(
-                !none(&s, &opts(&["--repo", "/srv/r", "--only", stage]), &layout()),
-                checked,
-                "{stage}"
-            );
-        }
-        let mut bsd = layout();
-        bsd.v.at_mut(&["os"]).unwrap().put("family", "freebsd");
-        assert!(none(&s, &opts(&[]), &bsd));
-        let user = Sys::new(tree.root(), Box::new(refused()), false);
-        assert!(none(&user, &opts(&[]), &layout()));
-        std::fs::remove_file(tree.p("/proc/sys/kernel/osrelease")).unwrap();
-        let s = Sys::new(tree.root(), Box::new(refused()), true);
-        assert!(none(&s, &opts(&[]), &layout()));
-    }
-
-    /// Two filesystems of one kind are one trial.
-    #[test]
-    fn one_trial_for_the_same() {
-        let tree = Tree::new("kernelfs");
-        let c = pclos();
-        let trial = key(&tree, DEB13, &c);
-        let runner = FakeRunner::default().with(&trial, "full mount\n1 ok\nagain mount\n");
-        let calls = runner.calls.clone();
-        let here = sys(&tree, DEB13, runner);
-        let mut other = c.clone();
-        other.put("uuid", "b0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf");
-        let mut b = built(&c, true);
-        let more = built(&other, true);
-        for (a, x) in b.stages.iter_mut().zip(more.stages) {
-            a.1.extend(x.1);
-        }
-        let p = problems(&here, &opts(&[]), &layout(), &b, &mut Notes::new());
-        assert_eq!((p.len(), calls.borrow().len()), (2, 1));
-    }
-
-    #[test]
-    fn a_kernel_without_the_type() {
-        let c = crate::json::Obj::new().set("type", "bcachefs").build();
-        let dep = format!("/lib/modules/{NEW}/modules.dep");
-        let run = |tree: &Tree, r: FakeRunner| {
-            let calls = r.calls.clone();
-            let got = check(&sys(tree, NEW, r), &c);
-            let calls = calls.borrow().join("\n");
-            (got.0, got.1, calls)
-        };
-        // Its module list was read, hasn't it, and modprobe brought none.
-        let tree = Tree::new("kernelfs");
-        tree.file(&dep, "kernel/fs/xfs/xfs.ko.xz:\n");
-        let (p, n, calls) = run(&tree, FakeRunner::default());
-        assert!(n.0.is_empty());
-        assert_eq!(calls, "modprobe -q fs-bcachefs");
-        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
-        assert!(
-            p[0].text.starts_with("/dev/vdb3 (bcachefs, mounted at /): this system's kernel (7.2.12+deb13-amd64) has no bcachefs "),
-            "{}",
-            p[0].text
-        );
         assert_eq!(
-            p[0].field("features").map(Value::compact).as_deref(),
-            Some("[]")
+            of(
+                r#"{"uuid":"u-u","type":"xfs","features":["crc",7,"asciici"],"version_flags":["asciici","attr"],"other":["asciici"],"compat_ro_features":"asciici"}"#,
+                &[&XFS_ASCII_CI]
+            ),
+            r#"{"type":"xfs","features":["crc",7],"version_flags":["attr"],"other":["asciici"],"compat_ro_features":"asciici"}"#
         );
-        // No modprobe to ask with: it can't be told.
-        let (p, n, _) = run(&tree, FakeRunner::default().without("modprobe"));
-        assert!(p.is_empty());
-        assert_eq!(n.0[0].str_field("why"), Some("driver"));
-        // The module is there (DKMS's, not loaded yet).
-        tree.file(&dep, "updates/dkms/bcachefs.ko.xz: kernel/lib/xor.ko\n");
-        let (p, n, calls) = run(&tree, FakeRunner::default());
-        assert!(p.is_empty() && n.0.is_empty() && calls.is_empty());
-        // No module list (a monolithic kernel, or one updated underneath).
-        let tree = Tree::new("kernelfs");
-        let (p, n, _) = run(&tree, FakeRunner::default());
-        assert!(p.is_empty());
-        assert_eq!(n.0.len(), 1);
+        assert_eq!(of(r#"["uuid"]"#, &[&XFS_V4]), r#"["uuid"]"#);
     }
 
-    /// The trial's script runs as `sh` runs it, with mkfs, mount and the rest
-    /// standing in: what each failure prints, and in which order.
+    /// An XFS without the V4 format is one with what V5 has in its place.
     #[test]
-    fn the_script() {
-        let dir = crate::testutil::TempDir::new("kernelfs-sh");
-        let fake = |name: &str, body: &str| {
-            let p = dir.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            crate::testutil::executable(&p);
-        };
-        let d = dir.path().display().to_string();
-        std::fs::create_dir(dir.path().join("w")).unwrap();
-        // -o loop: refused where the image's mkfs had metadir=1 and the
-        // kernel stands for one without it.
-        fake(
-            "mount",
-            "case \"$*\" in *loop*) [ ! -e \"$KERNEL_OLD\" ] || ! grep -q metadir=1 args;; esac",
-        );
-        fake("umount", "exit 0");
-        fake(
-            "mkfs.xfs",
-            "echo \"$*\" > args; echo chatter; [ ! -e \"$MKFS_OLD\" ] || exit 1",
-        );
-        let tree = Tree::new("kernelfs");
-        tree.file("/proc/sys/kernel/osrelease", DEB13)
-            .file("/usr/sbin/mkfs.xfs", "");
-        let s = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
-        let c = pclos();
-        let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, DEB13)).unwrap();
-        let script = argv[5].replace("/usr/sbin/mkfs.xfs", "mkfs.xfs").replacen(
-            "p=/mnt; [ -d \"$p\" ] || p=/tmp",
-            &format!("p={}", shell_quote(&format!("{d}/w"))),
-            1,
-        );
-        assert_ne!(script, argv[5]);
-        let run = |kernel_old: bool, mkfs_old: bool| {
-            std::fs::remove_dir_all(dir.path().join("w")).unwrap();
-            std::fs::create_dir(dir.path().join("w")).unwrap();
-            let on = |b: bool| if b { "/" } else { "/nonexistent" };
-            let o = std::process::Command::new("sh")
-                .args(["-c", &script])
-                .args(&argv[6..])
-                .env("PATH", format!("{d}:/usr/bin:/bin:/usr/sbin:/sbin"))
-                .env("KERNEL_OLD", on(kernel_old))
-                .env("MKFS_OLD", on(mkfs_old))
-                .output()
-                .unwrap();
-            String::from_utf8(o.stdout).unwrap()
-        };
-        assert_eq!(run(false, false), "full ok\n");
-        let old = run(true, false);
-        assert_eq!(old, "full mount\n1 ok\nagain mount\n");
-        assert_eq!(verdict(Some(&old)), Verdict::Cannot(1));
-        assert_eq!(run(false, true), "full mkfs\n1 mkfs\n");
-        assert_eq!(run(true, true), "full mkfs\n1 mkfs\n");
-    }
-
-    /// A CentOS 7.2's root: no crc, inodes of 256 bytes.
-    fn v4() -> Value {
-        let mut c = xfs(&["lazysbcount", "attr2", "projid32bit"]);
-        c.put("inode_size", 256u64);
-        c.put("block_size", 512u64);
-        c.put("dir_block_size", 4096u64);
-        c.put("log_version", 1u64);
-        c
-    }
-
-    /// XFS's V4 format is in doubt whatever the release, and tried with
-    /// what V5 has in its place.
-    #[test]
-    fn the_v4_format() {
-        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
-            assert_eq!(doubts(kernel, &v4()), ["the V4 format"], "{kernel}");
-        }
-        assert!(!doubts(DEB13, &pclos()).contains(&"the V4 format"));
+    fn the_v4_image() {
+        // autorewritten
         let c = v4();
-        let line = |off: &[&Feature]| mkfs("xfs", &scratch(&c, off)).unwrap().0.join(" ");
         let full = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,maxpct=25 -n ftype=0,size=4096,parent=0 -b size=512 -s size=512 -l lazy-count=1,version=1 ./i";
-        assert_eq!(line(&[]), full);
+        assert_eq!(line(&c, &[]), full);
         assert_eq!(
-            line(&[&XFS_V4]),
+            line(&c, &[&XFS_V4]),
             full.replace("crc=0", "crc=1")
                 .replace("size=256", "size=512")
                 .replace("ftype=0", "ftype=1")
                 .replace("-b size=512", "-b size=1024")
                 .replace("version=1", "version=2")
         );
+        assert!(
+            line(&with(c, "dir_block_size", 512u64), &[&XFS_V4]).contains("ftype=1,size=1024,")
+        );
         // Larger ones, and none, stay.
-        let mut big = xfs(&[]);
-        big.put("inode_size", 2048u64);
-        let big = mkfs("xfs", &scratch(&big, &[&XFS_V4])).unwrap().0.join(" ");
+        let big = line(&with(xfs(&[]), "inode_size", 2048u64), &[&XFS_V4]);
         assert!(
             big.contains(" -m crc=1,")
                 && big.contains("size=2048,")
@@ -1361,155 +1222,229 @@ mod tests {
                 && big.ends_with(" lazy-count=1,version=2 ./i"),
             "{big}"
         );
-        let bare = crate::json::Obj::new().set("type", "xfs").build();
-        let bare = mkfs("xfs", &scratch(&bare, &[&XFS_V4])).unwrap().0;
         assert_eq!(
-            bare.join(" "),
+            line(&Obj::new().set("type", "xfs").build(), &[&XFS_V4]),
             "mkfs.xfs -f -m crc=1,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,exchange=0 -n ftype=1,parent=0 -l lazy-count=1 ./i"
         );
-        // Its trial.
-        let tree = Tree::new("kernelfs");
-        let s = sys(&tree, NEW, FakeRunner::default());
-        let argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, NEW)).unwrap();
-        let of = |off: &[&Feature]| format!("/usr/sbin/{}", line(off));
-        assert_eq!(
-            argv[5].strip_suffix(PROBE).unwrap(),
+    }
+
+    // trial
+
+    /// What `unshare` is given.
+    #[test]
+    fn the_trial() {
+        // autorewritten
+        let c = pclos();
+        let argv = trial(DEB13, &c);
+        assert_eq!(argv[..5], ["-m", "-p", "-f", "sh", "-c"]);
+        assert_eq!(argv[6..], ["bko-holt", "xfs", "256", "512", "20"]);
+        // It ends itself before its time limit would end only unshare.
+        assert!(Duration::from_secs(TRIAL_SECS + 5) < crate::sys::TIME_LIMIT);
+        let made = |metadir: u8, parent: u8, exchange: u8| {
             format!(
-                "tries() {{\ntry full {} && return\ntry 1 {} || return\ntry again {}\n}}\n",
-                of(&[]),
-                of(&[&XFS_V4]),
-                of(&[])
+                "/usr/sbin/mkfs.xfs -f -m crc=1,finobt=1,rmapbt=1,reflink=1,inobtcount=1,bigtime=1,metadir={metadir} -i sparse=1,nrext64=1,size=512,exchange={exchange},maxpct=25 -n ftype=1,size=4096,parent={parent} -b size=4096 -s size=512 -l lazy-count=1,version=2 ./i"
+            )
+        };
+        let tries = |argv: &[String]| argv[5].strip_suffix(PROBE).unwrap().to_string();
+        let full = made(1, 1, 1);
+        assert_eq!(
+            tries(&argv),
+            format!(
+                "tries() {{\ntry full {full} && return\ntry 1 {} || return\ntry again {full}\n}}\n",
+                made(0, 1, 1)
             )
         );
-    }
-
-    #[test]
-    fn a_kernel_without_the_v4_format() {
-        let tree = Tree::new("kernelfs");
+        // Several: one fewer at a time, the newest first.
+        assert_eq!(
+            tries(&trial("6.6.0", &c)),
+            format!(
+                "tries() {{\ntry full {full} && return\ntry 1 {} ||\ntry 2 {} ||\ntry 3 {} || return\ntry again {full}\n}}\n",
+                made(0, 1, 1),
+                made(0, 0, 1),
+                made(0, 0, 0)
+            )
+        );
+        // The V4 format's, which is no feature to turn off.
         let c = v4();
-        let trial = key(&tree, NEW, &c);
-        let on = |out: Option<&str>| {
-            let r = match out {
-                Some(o) => FakeRunner::default().with(&trial, o),
-                None => FakeRunner::default(),
-            };
-            check(&sys(&tree, NEW, r), &c)
-        };
-        // Rocky 10's.
-        let (p, n) = on(Some("full mount\n1 ok\nagain mount\n"));
-        assert!(n.0.is_empty(), "{:?}", n.0);
-        assert_eq!(p.len(), 1);
-        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
+        let full = format!("/usr/sbin/{}", line(&c, &[]));
         assert_eq!(
-            p[0].text,
-            "/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with the V4 format, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_V4"
-        );
-        assert_eq!(
-            p[0].to_json()
-                .compact()
-                .split_once(",\"features\"")
-                .unwrap()
-                .1,
-            r#":["the V4 format"],"kernel":"7.2.12+deb13-amd64","needs":"a kernel built with CONFIG_XFS_SUPPORT_V4"}"#
-        );
-        // Debian's.
-        let (p, n) = on(Some("full ok\n"));
-        assert!(p.is_empty() && n.0.is_empty(), "{p:?} {:?}", n.0);
-        // An mkfs.xfs that makes no V4 any more, a V5 that doesn't mount
-        // either, no answer.
-        for out in [
-            Some("full mkfs\n1 ok\nagain mkfs\n"),
-            Some("full mount\n1 mkfs\n"),
-            Some("full mount\n1 mount\n"),
-            Some("time out\n"),
-            None,
-        ] {
-            let (p, n) = on(out);
-            assert!(p.is_empty(), "{out:?}: {p:?}");
-            assert_eq!(n.0.len(), 1, "{out:?}");
-            assert_eq!(n.0[0].code, NoteCode::KernelMountUnchecked);
-            assert!(
-                n.0[0].text.contains("can mount xfs with the V4 format "),
-                "{}",
-                n.0[0].text
-            );
-        }
-    }
-
-    /// XFS's ASCII case-insensitive names (a version bit) are in doubt
-    /// whatever the release, ahead of the V4 format, and a kernel built
-    /// without CONFIG_XFS_SUPPORT_ASCII_CI (Debian's 6.19) is refused.
-    #[test]
-    fn ascii_ci_names() {
-        // RHEL 6's: V4, 16-bit project IDs, case-insensitive.
-        let mut c = v4();
-        c.put("features", vec!["lazysbcount", "attr2"]);
-        c.put(
-            "version_flags",
-            vec!["attr", "nlink", "asciici", "morebits"],
-        );
-        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
-            assert_eq!(doubts(kernel, &c), ["asciici", "the V4 format"], "{kernel}");
-        }
-        let mut v5 = pclos();
-        v5.put("version_flags", vec!["asciici"]);
-        assert_eq!(doubts(NEW, &v5), ["asciici"]);
-        assert_eq!(doubts(DEB13, &v5), ["asciici", "metadir"]);
-        let line = |off: &[&Feature]| mkfs("xfs", &scratch(&c, off)).unwrap().0.join(" ");
-        let full = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,projid32bit=0,maxpct=25 -n ftype=0,size=4096,parent=0,version=ci -b size=512 -s size=512 -l lazy-count=1,version=1 ./i";
-        assert_eq!(line(&[]), full);
-        assert_eq!(line(&[&XFS_ASCII_CI]), full.replace(",version=ci", ""));
-        let tree = Tree::new("kernelfs");
-        let trial = key(&tree, NEW, &c);
-        let on = |out: &str| {
-            check(
-                &sys(&tree, NEW, FakeRunner::default().with(&trial, out)),
-                &c,
+            tries(&trial(NEW, &c)),
+            format!(
+                "tries() {{\ntry full {full} && return\ntry 1 /usr/sbin/{} || return\ntry again {full}\n}}\n",
+                line(&c, &[&XFS_V4])
             )
-        };
-        let (p, n) = on("full mount\n1 ok\nagain mount\n");
-        assert!(n.0.is_empty(), "{:?}", n.0);
-        assert_eq!(p.len(), 1);
-        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
-        assert_eq!(
-            p[0].text,
-            "/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with asciici, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI"
         );
-        // Without the V4 format as well.
-        let (p, _) = on("full mount\n1 mount\n2 ok\nagain mount\n");
+        // Another type's name and size, and a word the shell must not split.
+        let c = with(fs("btrfs", &["simple_quota"]), "checksum", "a b");
+        let argv = trial("5.14.0", &c);
+        assert_eq!(argv[6..], ["bko-holt", "btrfs", "256", "256", "20"]);
         assert!(
-            p[0].text.ends_with("can't mount xfs with asciici, the V4 format, which the source's has (tried on an image in memory: with them the mount fails, without them it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI and CONFIG_XFS_SUPPORT_V4"),
+            argv[5].contains(" --csum 'a b' ./i && return\n"),
             "{}",
-            p[0].text
+            argv[5]
         );
-        let (p, n) = on("full ok\n");
-        assert!(p.is_empty() && n.0.is_empty(), "{p:?} {:?}", n.0);
     }
 
-    /// What's needed: casefold's release is each type's own.
     #[test]
-    fn what_is_needed() {
-        let of = |ty: &str, f: &[&str]| {
-            let c = crate::json::Obj::new()
-                .set("type", ty)
-                .set("features", f.to_vec())
-                .build();
-            needs(&doubtful(ty, &c, "custom"))
+    fn nothing_to_try() {
+        // autorewritten
+        let tree = rescue(DEB13);
+        let c = pclos();
+        let of = |ty: &str, doubts: &[&Feature]| {
+            probe(&sys(&tree, FakeRunner::default()), ty, &c, doubts)
         };
+        assert!(of("xfs", &[&XFS_V4]).is_some());
+        assert_eq!(of("xfs", &[]), None);
+        assert_eq!(of("bcachefs", &[&XFS_V4]), None);
+        std::fs::remove_file(tree.p("/usr/sbin/mkfs.xfs")).unwrap();
+        assert_eq!(of("xfs", &[&XFS_V4]), None);
+    }
+
+    /// What the trial printed on real systems (2026-12-02), and what it
+    /// can't be told from.
+    #[test]
+    fn verdicts() {
+        // autorewritten
+        let v = |o: &str| verdict(Some(o));
+        // Alpine 3.24's 6.18; Debian 13's 6.12.
+        assert_eq!(v("full ok\n"), Verdict::Mounts);
+        assert_eq!(v(REFUSED), Verdict::Cannot(1));
         assert_eq!(
-            of("f2fs", &["casefold"]),
-            "Linux 5.4 or newer, built with CONFIG_UNICODE"
+            v("full mount\n1 mount\n2 mkfs\n3 ok\nagain mount\n"),
+            Verdict::Cannot(3)
+        );
+        // What it has said before its time was over counts.
+        assert_eq!(v(&format!("{REFUSED}time out\n")), Verdict::Cannot(1));
+        assert_eq!(v("full ok\ntime out\n"), Verdict::Mounts);
+        assert_eq!(v("full ok\n1 ok\nagain mount\n"), Verdict::Mounts);
+        // White space around a line is nothing; a name's first line counts.
+        assert_eq!(v(" full ok\r\n"), Verdict::Mounts);
+        assert_eq!(
+            v("full mount\nfull ok\n1 ok\nagain mount\n"),
+            Verdict::Cannot(1)
         );
         assert_eq!(
-            of("ext4", &["casefold"]),
-            "Linux 5.2 or newer, built with CONFIG_UNICODE"
+            v("full mount\n2 ok\n1 ok\nagain mount\n"),
+            Verdict::Cannot(2)
+        );
+
+        // Anything less is no reason to refuse.
+        let not_run = "the trial couldn't be run (unshare), or didn't end";
+        assert_eq!(verdict(None), Verdict::Unknown(not_run.into()));
+        let no_setup = "the trial couldn't be set up (its namespaces, tmpfs or image)";
+        let no_mkfs =
+            "this system's mkfs couldn't make it on the trial's image, so format may fail too";
+        let no_mount = "the trial's mount failed, with and without them, so for another reason (no loop device?)";
+        let mounts_again = "the trial's mount failed, and then didn't fail again";
+        let no_time = "the trial's mkfs and mounts weren't done in 20 seconds";
+        for (out, why) in [
+            ("", no_setup),
+            ("full image\n", no_setup),
+            ("full\n", no_setup),
+            ("full  ok\n", no_setup),
+            ("full ok then\n", no_setup),
+            ("sh: 1: something else\n", no_setup),
+            ("1 ok\nagain mount\n", no_setup),
+            ("full mkfs\n1 mkfs\n", no_mkfs),
+            ("full mkfs\n1 ok\nagain mkfs\n", no_mkfs),
+            ("full mount\n", no_mount),
+            ("full mount\n1 mount\n", no_mount),
+            ("full mount\n1 mount\nagain mount\n", no_mount),
+            ("full mount\nx ok\nagain mount\n", no_mount),
+            ("full mount\n1 ok\n", mounts_again),
+            ("full mount\n1 ok\nagain ok\n", mounts_again),
+            ("full mount\n1 ok\nagain mkfs\n", mounts_again),
+            ("full mount\n1 ok\nagain image\n", mounts_again),
+            ("time out\n", no_time),
+            ("time is over\n", no_time),
+            ("full mkfs\ntime out\n", no_time),
+            ("full mount\n1 mount\ntime out\n", no_time),
+            ("full mount\n1 ok\ntime out\n", no_time),
+        ] {
+            assert_eq!(v(out), Verdict::Unknown(why.into()), "{out:?}");
+        }
+    }
+
+    /// A trial's arguments with its mkfs.xfs at MKFS, and its tmpfs in DIR.
+    fn moved(mut argv: Vec<String>, mkfs: &str, dir: &Path) -> Vec<String> {
+        let place = "p=/mnt; [ -d \"$p\" ] || p=/tmp";
+        assert!(argv[5].contains(place) && argv[5].contains("/usr/sbin/mkfs.xfs"));
+        let dir = shell_quote(&dir.display().to_string());
+        argv[5] =
+            argv[5]
+                .replace("/usr/sbin/mkfs.xfs", mkfs)
+                .replacen(place, &format!("p={dir}"), 1);
+        argv
+    }
+
+    /// The trial's script runs as `sh` runs it, with mkfs, mount and the rest
+    /// standing in: what each failure prints, and in which order.
+    #[test]
+    fn the_script() {
+        // autorewritten
+        let dir = TempDir::new("kernelfs-sh");
+        let (d, w) = (dir.path().display().to_string(), dir.path().join("w"));
+        let fake = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            executable(&p);
+        };
+        // -o loop: refused where the image's mkfs had metadir=1 and the
+        // kernel stands for one without it.
+        fake(
+            "mount",
+            "echo \"mount $*\" >> \"$LOG\"
+case \"$*\" in
+*loop*) [ -z \"$KERNEL_OLD\" ] || ! grep -q metadir=1 args;;
+*tmpfs*) [ -z \"$NO_TMPFS\" ];;
+esac",
+        );
+        fake("umount", "echo \"umount $*\" >> \"$LOG\"");
+        // It leaves its mark on the image, which the next try mustn't see.
+        fake(
+            "mkfs.xfs",
+            "[ \"$(dd if=i bs=1 count=1)\" != x ] || echo used >> \"$LOG\"
+printf x 1<> i
+echo \"$*\" > args; echo chatter; [ -z \"$MKFS_OLD\" ]",
+        );
+        let argv = moved(trial(DEB13, &pclos()), "mkfs.xfs", &w);
+        let log = dir.path().join("log");
+        let run = |env: &[&str]| {
+            let _ = std::fs::remove_dir_all(&w);
+            let _ = std::fs::remove_file(&log);
+            std::fs::create_dir(&w).unwrap();
+            let o = std::process::Command::new("sh")
+                .args(&argv[4..])
+                .env("PATH", format!("{d}:/usr/bin:/bin:/usr/sbin:/sbin"))
+                .env("LOG", &log)
+                .envs(env.iter().map(|name| (name, "1")))
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{o:?}");
+            String::from_utf8(o.stdout).unwrap()
+        };
+        assert_eq!(run(&[]), "full ok\n");
+        // No mount of it is seen outside, and the image has its size.
+        let w = w.display();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "mount --make-rprivate /\nmount -t tmpfs -o size=256m,mode=0700 bko-holt {w}\nmount -t xfs -o loop {w}/i {w}/m\numount {w}/m\n"
+            )
         );
         assert_eq!(
-            of("ext4", &["casefold", "verity"]),
-            "Linux 5.4 or newer, built with CONFIG_UNICODE"
+            std::fs::metadata(format!("{w}/i")).unwrap().len(),
+            512 << 20
         );
-        assert_eq!(of("btrfs", &["simple_quota"]), "Linux 6.7 or newer");
-        assert_eq!(of("xfs", &[]), "a kernel built with CONFIG_XFS_SUPPORT_V4");
+        let old = run(&["KERNEL_OLD"]);
+        assert_eq!(old, REFUSED);
+        assert_eq!(verdict(Some(&old)), Verdict::Cannot(1));
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("used"));
+        assert_eq!(run(&["MKFS_OLD"]), "full mkfs\n1 mkfs\n");
+        assert_eq!(run(&["KERNEL_OLD", "MKFS_OLD"]), "full mkfs\n1 mkfs\n");
+        assert_eq!(run(&["NO_TMPFS"]), "");
+        fake("dd", "exit 1");
+        assert_eq!(run(&[]), "full image\n1 image\n");
     }
 
     /// A mkfs that never returns, and what it started: the trial says so when
@@ -1517,6 +1452,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_trial_that_hangs_leaves_nothing() {
+        // autorewritten
         use std::process::{Command, Stdio};
         // As a user, in a user namespace: some systems have it off.
         let user = ["-U", "-r"];
@@ -1529,31 +1465,19 @@ mod tests {
             crate::skip::skip("no user namespaces here");
             return;
         }
-        let dir = crate::testutil::TempDir::new("kernelfs-hang");
+        let dir = TempDir::new("kernelfs-hang");
         let d = dir.path().display().to_string();
-        let mkfs = dir.path().join("mkfs.xfs");
-        std::fs::create_dir(dir.path().join("w")).unwrap();
+        let (mkfs, w) = (dir.path().join("mkfs.xfs"), dir.path().join("w"));
+        std::fs::create_dir(&w).unwrap();
         // Its own path is in its command line, and its child's.
         std::fs::write(
             &mkfs,
             "#!/bin/sh\ntrap '' TERM HUP\nsh -c 'while :; do sleep 1; done' \"$0\" &\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
-        crate::testutil::executable(&mkfs);
-        let tree = Tree::new("kernelfs");
-        let s = sys(&tree, DEB13, FakeRunner::default());
-        let c = pclos();
-        let mut argv = probe(&s, "xfs", &c, &doubtful("xfs", &c, DEB13)).unwrap();
-        argv[5] = argv[5]
-            .replace(
-                "/usr/sbin/mkfs.xfs",
-                &shell_quote(&mkfs.display().to_string()),
-            )
-            .replacen(
-                "p=/mnt; [ -d \"$p\" ] || p=/tmp",
-                &format!("p={}", shell_quote(&format!("{d}/w"))),
-                1,
-            );
+        executable(&mkfs);
+        let mkfs = shell_quote(&mkfs.display().to_string());
+        let mut argv = moved(trial(DEB13, &pclos()), &mkfs, &w);
         *argv.last_mut().unwrap() = "2".to_string();
         let left = || -> Vec<String> {
             std::fs::read_dir("/proc")
@@ -1607,5 +1531,506 @@ mod tests {
         // And its tmpfs was never seen here.
         let here = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         assert!(!here.contains(&d), "{here}");
+    }
+
+    // system
+
+    /// Whether the kernel has the type at all, asked of a bcachefs, which
+    /// has no feature to try.
+    #[test]
+    fn a_kernel_without_the_type() {
+        // autorewritten
+        let c = fs("bcachefs", &[]);
+        let b = built(&c, &[TARGET]);
+        let modprobe = ["modprobe -q fs-bcachefs"];
+        let dep = |dir: &str| format!("{dir}/{NEW}/modules.dep");
+        let (lib, usr, nixos) = (
+            dep("/lib/modules"),
+            dep("/usr/lib/modules"),
+            dep("/run/booted-system/kernel-modules/lib/modules"),
+        );
+        // Its module list was read, hasn't it, and modprobe brought none.
+        for list in [&lib, &usr, &nixos] {
+            let tree = rescue(NEW);
+            // (Others' names that hold its own aren't it.)
+            tree.file(list, "fs/xfs.ko.xz: fs/bcachefs/x.ko fs/xbcachefs.ko\n");
+            let (p, n, calls) = ask(&tree, FakeRunner::default(), &b);
+            assert!(n.is_empty() && calls == modprobe, "{n:?} {calls:?}");
+            assert_eq!(p.len(), 1, "{list}");
+            assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
+            assert_eq!(
+                p[0].to_json().compact(),
+                r#"{"code":"kernel_cannot_mount","text":"/dev/vdb3 (bcachefs, mounted at /): this system's kernel (7.2.12+deb13-amd64) has no bcachefs (not in /proc/filesystems, no such module, and modprobe fs-bcachefs brought none), so it couldn't mount what load would make: start a rescue system with a kernel that has bcachefs","dev":"/dev/vdb3","type":"bcachefs","mount":"/","features":[],"kernel":"7.2.12+deb13-amd64","needs":"a kernel that has bcachefs"}"#
+            );
+        }
+        // The module is there (DKMS's, not loaded yet), or named by one that
+        // needs it; an empty list is none.
+        for (list, text) in [
+            (&lib, "updates/dkms/bcachefs.ko.xz: kernel/lib/xor.ko\n"),
+            (&usr, "kernel/a.ko: kernel/fs/bcachefs/bcachefs.ko\n"),
+        ] {
+            let tree = rescue(NEW);
+            tree.file(&lib, "\n").file(list, text);
+            let (p, n, calls) = ask(&tree, FakeRunner::default(), &b);
+            assert!(p.is_empty() && n.is_empty() && calls.is_empty(), "{text}");
+        }
+        // The kernel has it, or has it once modprobe was run: the last word
+        // of a line, whole.
+        for (before, after, calls) in [
+            ("nodev\tsysfs\n\tbcachefs\n", "", &[][..]),
+            ("\tbcachefs2\nbcachefs x\n", "\tbcachefs\n", &modprobe),
+        ] {
+            let tree = rescue(NEW);
+            tree.file("/proc/filesystems", before).file(&lib, "a.ko:\n");
+            let list = tree.p("/proc/filesystems");
+            let runner = FakeRunner {
+                act: Some(std::rc::Rc::new(move |_, _| {
+                    std::fs::write(&list, after).unwrap();
+                })),
+                ..FakeRunner::default()
+            };
+            let (p, n, ran) = ask(&tree, runner, &b);
+            assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
+            assert_eq!(ran, calls);
+        }
+    }
+
+    /// The types it's asked of: a kernel with none of them lacks these.
+    #[test]
+    fn whose_driver_is_asked_for() {
+        // autorewritten
+        let tree = rescue(NEW);
+        tree.file("/proc/filesystems", "nodev\tsysfs\n")
+            .file(&format!("/lib/modules/{NEW}/modules.dep"), "a.ko:\n");
+        let lacks = |ty: &&str| {
+            let format = vec![Cmd::read_back(DEV, &fs(ty, &["crc"]))];
+            let b = stages(format, vec![mount(DEV, TARGET)]);
+            let (p, n, calls) = ask(&tree, FakeRunner::default(), &b);
+            assert!(n.is_empty() && calls.len() == p.len(), "{n:?} {calls:?}");
+            !p.is_empty()
+        };
+        let asked = [
+            "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
+        ];
+        assert!(asked.iter().all(lacks));
+        // An ext2's or ext3's can be ext4's.
+        assert!(!["ext2", "ext3", "swap"].iter().any(lacks));
+    }
+
+    /// Where the driver can't be told, that's said, and the features are
+    /// tried all the same.
+    #[test]
+    fn a_driver_that_cannot_be_told() {
+        // autorewritten
+        let bcachefs = built(&fs("bcachefs", &[]), &[TARGET]);
+        let why = |n: &[Note]| -> Vec<String> {
+            n.iter()
+                .filter_map(|n| n.str_field("why").map(String::from))
+                .collect()
+        };
+        // No module list (a monolithic kernel, or one updated underneath).
+        let tree = rescue(NEW);
+        let (p, n, _) = ask(&tree, FakeRunner::default(), &bcachefs);
+        assert!(p.is_empty() && n.len() == 1, "{p:?} {n:?}");
+        assert_eq!(
+            n[0].to_json().compact(),
+            r#"{"code":"kernel_mount_unchecked","text":"/dev/vdb3 (bcachefs, mounted at /): whether this system's kernel (7.2.12+deb13-amd64) can mount bcachefs wasn't checked: bcachefs isn't in /proc/filesystems, and the kernel's module list couldn't be read; if it can't, the mount stage fails, after the format","dev":"/dev/vdb3","type":"bcachefs","features":[],"kernel":"7.2.12+deb13-amd64","why":"driver"}"#
+        );
+        // No modprobe to ask with.
+        tree.file(&format!("/lib/modules/{NEW}/modules.dep"), "a.ko:\n");
+        let (p, n, _) = ask(&tree, FakeRunner::default().without("modprobe"), &bcachefs);
+        assert!(p.is_empty() && why(&n) == ["driver"], "{p:?} {n:?}");
+        // Not even /proc/filesystems: nothing to say.
+        std::fs::remove_file(tree.p("/proc/filesystems")).unwrap();
+        let (p, n, calls) = ask(&tree, FakeRunner::default(), &bcachefs);
+        assert!(p.is_empty() && n.is_empty() && calls.is_empty());
+        let c = pclos();
+        let tree = rescue(DEB13);
+        tree.file("/proc/filesystems", "\text4\n");
+        let b = built(&c, &[TARGET]);
+        let (p, n, calls) = ask(&tree, FakeRunner::default(), &b);
+        assert!(p.is_empty() && calls.len() == 2, "{p:?} {calls:?}");
+        assert_eq!(why(&n), ["driver", "trial"]);
+        let (p, n, _) = ask(&tree, says(DEB13, &c, Some(REFUSED)), &b);
+        assert!(p.len() == 1 && why(&n) == ["driver"], "{p:?} {n:?}");
+        // A kernel known to lack the type isn't tried.
+        tree.file(&format!("/lib/modules/{DEB13}/modules.dep"), "a.ko:\n");
+        let (p, n, calls) = ask(&tree, FakeRunner::default(), &b);
+        assert!(p.len() == 1 && n.is_empty(), "{p:?} {n:?}");
+        assert_eq!(calls, ["modprobe -q fs-xfs"]);
+    }
+
+    #[test]
+    fn available_memory() {
+        // autorewritten
+        let tree = rescue(DEB13);
+        let of = || available_kib(&sys(&tree, FakeRunner::default()));
+        assert_eq!(of(), None);
+        for (text, kib) in [
+            (
+                "MemTotal:         497412 kB\nMemAvailable:     201000 kB\n",
+                Some(201_000),
+            ),
+            ("MemAvailable:7", Some(7)),
+            ("MemTotal: 5 kB\n", None),
+            (" MemAvailable: 5 kB\n", None),
+            ("MemAvailable: 5 MB\n", None),
+            ("MemAvailable: kB\n", None),
+            // The first line decides.
+            ("MemAvailable: x\nMemAvailable: 5 kB\n", None),
+        ] {
+            tree.file("/proc/meminfo", text);
+            assert_eq!(of(), kib, "{text:?}");
+        }
+    }
+
+    /// Too little memory for it: not tried, and said for each filesystem.
+    #[test]
+    fn too_little_memory() {
+        // autorewritten
+        let c = pclos();
+        let tree = rescue(DEB13);
+        let mut b = built(&c, &[TARGET]);
+        let format = b.stages[0].1.clone();
+        b.stages[0].1.extend(format);
+        let with_kib = |kib: u64| {
+            tree.file("/proc/meminfo", format!("MemAvailable: {kib} kB\n"));
+            ask(&tree, says(DEB13, &c, Some(REFUSED)), &b)
+        };
+        let (p, n, calls) = with_kib(384 * 1024 - 1);
+        assert!(p.is_empty() && calls.is_empty(), "{p:?} {calls:?}");
+        assert_eq!(n.len(), 2);
+        for n in n {
+            assert_eq!(
+                n.to_json().compact(),
+                r#"{"code":"kernel_mount_unchecked","text":"/dev/vdb3 (xfs, mounted at /): whether this system's kernel (6.12.118+deb13-amd64) can mount xfs with metadir wasn't checked: under 384 MiB of memory is available for the trial; if it can't, the mount stage fails, after the format","dev":"/dev/vdb3","type":"xfs","features":["metadir"],"kernel":"6.12.118+deb13-amd64","why":"memory"}"#
+            );
+        }
+        let (p, n, calls) = with_kib(384 * 1024);
+        assert_eq!((p.len(), n.len(), calls.len()), (2, 0, 1));
+    }
+
+    // findings
+
+    /// A mount run by `sh -c '...; exec "$@"' sh mount ...` (openKylin's
+    /// mount points the physical root lacks, load/ostree.rs
+    /// `ostree_absent_mount_cmds`) is a mount of what format made.
+    #[test]
+    fn a_guarded_mount_counts() {
+        let mut b = built(&pclos(), &[TARGET]);
+        let guarded = &mut b.stages[1].1[1].argv;
+        let sh = ["sh", "-c", "[ ! -e /x ] || exit 0; exec \"$@\"", "sh"];
+        guarded.splice(..0, sh.map(String::from));
+        assert_eq!(dirs(&b), [[TARGET]]);
+        // Another script is no mount.
+        b.stages[1].1[1].argv[2] = "exec \"$@\"; true".into();
+        assert!(made(&b).is_empty());
+    }
+
+    fn dirs(b: &Built) -> Vec<Vec<&str>> {
+        made(b).into_iter().map(|m| m.dirs).collect()
+    }
+
+    /// What format makes and something mounts, by whichever of its devices.
+    #[test]
+    fn what_is_made_and_mounted() {
+        // autorewritten
+        let c = fs("btrfs", &[]);
+        let mkfs = |words: &[&str]| Cmd::new(words);
+        let back = |dev: &str| Cmd::read_back(dev, &c);
+        // Of two devices, mounted by the second; the next mkfs is another's.
+        let b = stages(
+            vec![
+                mkfs(&["mkfs.btrfs", "-f", "/dev/vda1", "/dev/vdb1"]),
+                mkfs(&["wipefs", "/dev/vda1", "/dev/vdc1"]),
+                back("/dev/vda1"),
+                mkfs(&["mke2fs", "-F", "/dev/vdc1"]),
+                back("/dev/vda1"),
+                back("/dev/vdc1"),
+            ],
+            vec![mount("/dev/vdb1", "/t/b"), mount("/dev/vdc1", "/t/c")],
+        );
+        assert_eq!(dirs(&b), [["/t/b"], ["/t/c"]]);
+        // Its other words are no devices.
+        let b = stages(
+            vec![
+                mkfs(&["bcachefs", "format", "rw", "/dev/vda1", "/dev/vdb1"]),
+                back("/dev/vda1"),
+            ],
+            vec![mount("/dev/vdb1", "/t/b"), mount("/dev/vdc1", "/t/c")],
+        );
+        assert_eq!(dirs(&b), [["/t/b"]]);
+        // Every stage's mounts, each time; a filesystem of no type is none.
+        let mut b = stages(
+            vec![back(DEV), Cmd::read_back(DEV, &Obj::new().build())],
+            vec![mount(DEV, "/t"), mount(DEV, "/t"), Cmd::new(&["ls", DEV])],
+        );
+        b.stages.push((Stage::Boot, vec![mount(DEV, "/t/x")]));
+        assert_eq!(dirs(&b), [["/t", "/t", "/t/x"]]);
+    }
+
+    /// The mount point that's named: in the restored system, and the nearest
+    /// its root.
+    #[test]
+    fn the_mount_point() {
+        // autorewritten
+        let c = fs("bcachefs", &[]);
+        let tree = rescue(NEW);
+        tree.file(&format!("/lib/modules/{NEW}/modules.dep"), "a.ko:\n");
+        for (dirs, named) in [
+            (&["/mnt/bko-target"][..], "/"),
+            (&["/mnt/bko-target/srv"], "/srv"),
+            (&["/mnt/bko-target/home", "/mnt/bko-target/srv"], "/srv"),
+            (&["/mnt/bko-target/opt", "/mnt/bko-target/srv"], "/opt"),
+            (&["/mnt/bko-target/var/x", "/a", "/mnt/bko-target"], "/"),
+            // Nowhere in it: the last, whole.
+            (&["/mnt/a", "/mnt/pool"], "/mnt/pool"),
+        ] {
+            let (p, _, _) = ask(&tree, FakeRunner::default(), &built(&c, dirs));
+            assert_eq!(p[0].str_field("mount"), Some(named), "{dirs:?}");
+            let what = format!("/dev/vdb3 (bcachefs, mounted at {named}): ");
+            assert!(p[0].text.starts_with(&what), "{}", p[0].text);
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_cannot_mount_it_is_refused() {
+        // autorewritten
+        let c = pclos();
+        assert_eq!(
+            problem(DEB13, &c, REFUSED).to_json().compact(),
+            r#"{"code":"kernel_cannot_mount","text":"/dev/vdb3 (xfs, mounted at /): this system's kernel (6.12.118+deb13-amd64) can't mount xfs with metadir, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with Linux 6.13 or newer","dev":"/dev/vdb3","type":"xfs","mount":"/","features":["metadir"],"kernel":"6.12.118+deb13-amd64","needs":"Linux 6.13 or newer"}"#
+        );
+        // --reformat's new filesystem, held to what it chose.
+        for from in [Value::from("ext4"), Value::Null] {
+            let p = problem(DEB13, &with(c.clone(), "reformatted_from", from), REFUSED);
+            assert!(
+                p.text.contains("metadir, which --reformat makes it with ("),
+                "{}",
+                p.text
+            );
+        }
+        // Only those it had to be made without are named.
+        let of = |n: usize| {
+            let out = format!("full mount\n{n} ok\nagain mount\n");
+            problem("5.14.0", &c, &out)
+        };
+        let features = |p: &Problem| p.field("features").unwrap().compact();
+        assert_eq!(features(&of(2)), r#"["metadir","parent"]"#);
+        let all = r#"["metadir","parent","exchange","nrext64"]"#;
+        assert_eq!(features(&of(4)), all);
+        assert_eq!(features(&of(5)), all);
+        assert_eq!(features(&of(0)), "[]");
+        for (n, them) in [(0, "without them"), (1, "without it"), (2, "without them")] {
+            assert!(of(n).text.contains(them), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_that_mounts_it_is_not() {
+        // autorewritten
+        let c = pclos();
+        // A vendor's 6.12 with metadir: it mounted.
+        let (p, n) = check(DEB13, &c, Some("full ok\n"));
+        assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
+        let nothing_run = |tree: &Tree, b: &Built| {
+            let (p, n, calls) = ask(tree, FakeRunner::default(), b);
+            p.is_empty() && n.is_empty() && calls.is_empty()
+        };
+        let b = built(&c, &[TARGET]);
+        // By its version it has them all.
+        assert!(nothing_run(&rescue(NEW), &b));
+        // Nor for an XFS with nothing newer than the kernel, nor one nothing
+        // mounts, nor on one mounted already (restore's run of the checks).
+        let tree = rescue(DEB13);
+        assert!(nothing_run(&tree, &built(&xfs(&PCLOS), &[TARGET])));
+        assert!(nothing_run(&tree, &built(&c, &[])));
+        let mounted = |ty: &str, dir: &str| {
+            tree.file(
+                "/proc/self/mountinfo",
+                format!("60 26 252:19 / {dir} rw,relatime shared:9 - {ty} {DEV} rw\n"),
+            );
+        };
+        mounted("xfs", TARGET);
+        assert!(nothing_run(&tree, &b));
+        // Another type there, or this one elsewhere, isn't it.
+        mounted("ext4", TARGET);
+        assert!(!nothing_run(&tree, &b));
+        mounted("xfs", "/mnt");
+        assert!(!nothing_run(&tree, &b));
+        // No mkfs here: missing_tools' problem, nothing to try.
+        std::fs::remove_file(tree.p("/usr/sbin/mkfs.xfs")).unwrap();
+        assert!(nothing_run(&tree, &b));
+    }
+
+    #[test]
+    fn what_cannot_be_told_is_a_note() {
+        // autorewritten
+        let c = pclos();
+        for (out, why) in [
+            (None, "couldn't be run"),
+            (Some(""), "couldn't be set up"),
+            (Some("full mount\n1 ok\ntime out\n"), "in 20 seconds"),
+            (Some("time out\n"), "in 20 seconds"),
+            (Some("full mkfs\n"), "mkfs couldn't make it"),
+            (Some("full mount\n1 mount\n"), "no loop device?"),
+            (
+                Some("full mount\n1 ok\nagain ok\n"),
+                "didn't fail again; if it can't, the mount stage fails, after the format",
+            ),
+        ] {
+            let (p, n) = check(DEB13, &c, out);
+            assert!(p.is_empty() && n.len() == 1, "{out:?}: {p:?} {n:?}");
+            assert_eq!(n[0].code, NoteCode::KernelMountUnchecked);
+            assert!(n[0].text.contains(why), "{}", n[0].text);
+            assert_eq!(n[0].str_field("why"), Some("trial"));
+            assert_eq!(n[0].field("features").unwrap().compact(), r#"["metadir"]"#);
+        }
+        let (_, n) = check("6.6.0", &c, None);
+        let of = " can mount xfs with metadir, parent, exchange wasn't checked: ";
+        assert!(n[0].text.contains(of), "{}", n[0].text);
+    }
+
+    /// Only the running Linux, as root.
+    #[test]
+    fn not_for_another_system() {
+        // autorewritten
+        let c = pclos();
+        let tree = rescue(DEB13);
+        let refused = |s: &Sys, o: &[&str], l: &Layout| {
+            let mut n = Notes::new();
+            let p = problems(s, &opts(o), l, &built(&c, &[TARGET]), &mut n);
+            assert!(n.0.is_empty(), "{:?}", n.0);
+            !p.is_empty()
+        };
+        let runner = || says(DEB13, &c, Some(REFUSED));
+        let s = sys(&tree, runner());
+        assert!(refused(&s, &[], &layout()));
+        assert!(!refused(&s, &["--sysroot", "/tmp"], &layout()));
+        // Nothing of it is left to make or mount; what's there may still
+        // have to be closed.
+        for (stage, checked) in [
+            ("partition", true),
+            ("format", true),
+            ("mount", true),
+            ("restore", false),
+            ("boot", false),
+            ("close", false),
+        ] {
+            let only = ["--repo", "/srv/r", "--only", stage];
+            assert_eq!(refused(&s, &only, &layout()), checked, "{stage}");
+        }
+        // Redox's and Genode's are made on Linux, by its tools.
+        for (family, checked) in [("freebsd", false), ("redox", true), ("genode", true)] {
+            let mut l = layout();
+            l.v.at_mut(&["os"]).unwrap().put("family", family);
+            assert_eq!(refused(&s, &[], &l), checked, "{family}");
+        }
+        let user = Sys::new(tree.root(), Box::new(runner()), false);
+        assert!(!refused(&user, &[], &layout()));
+        tree.file("/proc/sys/kernel/osrelease", "\n");
+        assert!(!refused(&s, &[], &layout()));
+        std::fs::remove_file(tree.p("/proc/sys/kernel/osrelease")).unwrap();
+        assert!(!refused(&s, &[], &layout()));
+    }
+
+    /// Two filesystems of one kind are one trial, and two problems.
+    #[test]
+    fn one_trial_for_the_same() {
+        // autorewritten
+        let c = pclos();
+        let other = with(c.clone(), "uuid", "b0a1a2a3-a4a5-a6a7-a8a9-aaabacadaeaf");
+        let two = |other: &Value| {
+            let dev = "/dev/vdc1";
+            let b = stages(
+                vec![Cmd::read_back(DEV, &c), Cmd::read_back(dev, other)],
+                vec![mount(dev, "/mnt/bko-target/srv"), mount(DEV, TARGET)],
+            );
+            let (p, n, calls) = ask(&rescue(DEB13), says(DEB13, &c, Some(REFUSED)), &b);
+            let refused: Vec<String> = p
+                .iter()
+                .filter_map(|p| p.str_field("dev").map(String::from))
+                .collect();
+            (refused, n.len(), calls.len())
+        };
+        // In the order format makes them.
+        assert_eq!(two(&other), (vec![DEV.into(), "/dev/vdc1".into()], 0, 1));
+        // One made otherwise has its own (which can't be run here).
+        let other = with(other, "inode_size", 1024u64);
+        assert_eq!(two(&other), (vec![DEV.into()], 1, 2));
+    }
+
+    /// XFS's V4 format is in doubt whatever the release.
+    #[test]
+    fn a_kernel_without_the_v4_format() {
+        // autorewritten
+        let c = v4();
+        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
+            assert_eq!(doubts(kernel, &c), ["the V4 format"], "{kernel}");
+        }
+        assert!(!doubts(DEB13, &pclos()).contains(&"the V4 format"));
+        // Rocky 10's.
+        assert_eq!(
+            problem(NEW, &c, REFUSED).to_json().compact(),
+            r#"{"code":"kernel_cannot_mount","text":"/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with the V4 format, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_V4","dev":"/dev/vdb3","type":"xfs","mount":"/","features":["the V4 format"],"kernel":"7.2.12+deb13-amd64","needs":"a kernel built with CONFIG_XFS_SUPPORT_V4"}"#
+        );
+        // Debian's.
+        let (p, n) = check(NEW, &c, Some("full ok\n"));
+        assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
+        // An mkfs.xfs that makes no V4 any more, a V5 that doesn't mount
+        // either, no answer.
+        for out in [
+            Some("full mkfs\n1 ok\nagain mkfs\n"),
+            Some("full mount\n1 mkfs\n"),
+            Some("full mount\n1 mount\n"),
+            Some("time out\n"),
+            None,
+        ] {
+            let (p, n) = check(NEW, &c, out);
+            assert!(p.is_empty() && n.len() == 1, "{out:?}: {p:?} {n:?}");
+            assert_eq!(n[0].code, NoteCode::KernelMountUnchecked);
+            assert!(
+                n[0].text.contains("can mount xfs with the V4 format "),
+                "{}",
+                n[0].text
+            );
+        }
+    }
+
+    /// XFS's ASCII case-insensitive names (a version bit) are in doubt
+    /// whatever the release, ahead of the V4 format, and a kernel built
+    /// without `CONFIG_XFS_SUPPORT_ASCII_CI` (Debian's 6.19) is refused.
+    #[test]
+    fn ascii_ci_names() {
+        // autorewritten
+        // RHEL 6's: V4, 16-bit project IDs, case-insensitive.
+        let mut c = v4();
+        c.put("features", vec!["lazysbcount", "attr2"]);
+        c.put(
+            "version_flags",
+            vec!["attr", "nlink", "asciici", "morebits"],
+        );
+        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
+            assert_eq!(doubts(kernel, &c), ["asciici", "the V4 format"], "{kernel}");
+        }
+        let v5 = with(pclos(), "version_flags", vec!["asciici"]);
+        assert_eq!(doubts(NEW, &v5), ["asciici"]);
+        assert_eq!(doubts(DEB13, &v5), ["asciici", "metadir"]);
+        let full = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,projid32bit=0,maxpct=25 -n ftype=0,size=4096,parent=0,version=ci -b size=512 -s size=512 -l lazy-count=1,version=1 ./i";
+        assert_eq!(line(&c, &[]), full);
+        assert_eq!(line(&c, &[&XFS_ASCII_CI]), full.replace(",version=ci", ""));
+        assert_eq!(
+            problem(NEW, &c, REFUSED).text,
+            "/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with asciici, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI"
+        );
+        // Without the V4 format as well.
+        let p = problem(NEW, &c, "full mount\n1 mount\n2 ok\nagain mount\n");
+        assert!(
+            p.text.ends_with("can't mount xfs with asciici, the V4 format, which the source's has (tried on an image in memory: with them the mount fails, without them it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI and CONFIG_XFS_SUPPORT_V4"),
+            "{}",
+            p.text
+        );
+        let (p, n) = check(NEW, &c, Some("full ok\n"));
+        assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
     }
 }

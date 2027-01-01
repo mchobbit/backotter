@@ -83,13 +83,16 @@ No golden plan changed: no Linux dump in the corpus records them (only
 the illumos guests', whose load doesn't run this).  Unit tests:
 `zfs_records_dev_strs_decides_from_the_dump`,
 `zfs_pool_with_source_devids_is_imported_again_by_a_scan`,
-`zfs_rescan_is_per_pool_and_loads_the_roots_key`,
+`a_rescan_is_two_steps_more`, `a_rescan_is_of_one_pool`,
+`a_rescan_loads_the_roots_key`,
 `zfs_rescan_export_step_fails_only_on_the_export` (the step's script run
-with fake udevadm and zpool), `zfs_rescan_import_renamed_no_guid_no_hostid`
-(a pool renamed here: `-t GUID HERE`, the key under HERE, both before
-`zfs set mountpoint=/NAME`; no GUID: by name; no hostid: no F6 wrapper),
-`zfs_rescan_names_spare_and_cache_devices` and `zfs_rescan_not_on_illumos`
-(omnios58, whose dump has devid: no export or import in assemble).  A file
+with fake udevadm and zpool), `a_renamed_pools_rescan_is_by_its_name_here`
+(`-t GUID HERE`, the key under HERE, both before
+`zfs set mountpoint=/NAME`), `a_rescan_without_a_guid_is_by_name`,
+`a_rescan_without_a_hostid_is_plain` (no F6 wrapper),
+`zfs_rescan_names_spare_and_cache_devices` and `only_linux_makes_a_rescan`
+(FreeBSD, and omnios58, whose dump has devid: no export or import in
+assemble).  A file
 vdev is refused at plan time (`leaf`), so it never reaches the rescan.
 
 ## Result (2026-12-21)

@@ -1,12 +1,12 @@
 --- a/holt/src/mounts.rs
 +++ b/holt/src/mounts.rs
-@@ -255,7 +255,8 @@
-         out.push(CrypttabEntry {
-             name: f[0].to_string(),
-             device: f[1].to_string(),
--            key: f.get(2).unwrap_or(&"none").to_string(),
-+            // OG2-PLANT: the key field read without checking it is there (og2's OG2-11a proof)
-+            key: f[2].to_string(),
-             options: f.get(3).unwrap_or(&"").to_string(),
-         });
-     }
+@@ -564,7 +564,8 @@
+             Some(CrypttabEntry {
+                 name: fields.next()?.to_string(),
+                 device: fields.next()?.to_string(),
+-                key: fields.next().unwrap_or("none").to_string(),
++                // OG2-PLANT: the key field read without checking it is there (og2's OG2-11a proof)
++                key: fields.by_ref().take(1).collect::<Vec<_>>()[0].to_string(),
+                 options: fields.next().unwrap_or_default().to_string(),
+             })
+         })

@@ -32,6 +32,9 @@
     reason = "one run after another, as a machine makes them"
 )]
 
+#[path = "data/release/offer.rs"]
+mod offer;
+
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
@@ -115,6 +118,9 @@ struct Test {
     halt: bool,
     /// A rescue stick plugged in (BB10): a fixture's.
     stick: Option<bko_backup::stick::fixture::Fixture>,
+    /// The bundle's rustic-bko replaced once the command has checked it, by
+    /// one that isn't a program at all.
+    replace: bool,
 }
 
 static HALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -152,6 +158,12 @@ impl Host for Test {
         _say: &mut dyn FnMut(&str),
     ) -> Result<Option<PathBuf>, Stop> {
         assert_eq!(uuid, UUID);
+        if std::mem::take(&mut self.replace) {
+            let at = self.paths.rustic();
+            std::fs::copy(&at, at.with_extension("was")).unwrap();
+            std::fs::remove_file(&at).unwrap();
+            write(&at, b"");
+        }
         Ok(self.plugged.then(|| self.drive.clone()))
     }
 
@@ -324,14 +336,31 @@ fn stick_written(t: &mut Test, r: &Rustic, rep: &Report, seq: u64) {
         Some(format!("backotter/machines/{ID_A}/repo").as_str())
     );
     assert!(row.at(&["repository", "url"]).is_some_and(Value::is_null));
-    // `bko-backup stick`: the newest checked snapshot's, already there.
+    // `bko-backup stick`: the newest checked snapshot's, already there; by
+    // the rustic-bko it checked, whatever replaces it.
     let mut rep2 = Report::default();
+    t.replace = true;
     bko_backup::stick::cmd::stick(t, &find::Ask::default(), &mut rep2)
         .unwrap_or_else(|e| panic!("{e:?} {:?}", rep2.said));
+    let at = t.paths.rustic();
+    std::fs::rename(at.with_extension("was"), &at).unwrap();
     assert_eq!(
         rep2.stick.as_ref().and_then(|v| v.get_str("answer")),
         Some("up_to_date")
     );
+}
+
+/// `stick write` on T's stick, which ends well: what it says at its end.
+fn image_written(t: &mut Test) -> Vec<String> {
+    let fx = t.stick.as_mut().unwrap();
+    fx.set_removable("sdc", true);
+    fx.yes = true;
+    let offer = offer::Offer::new();
+    let (done, mut said) = offer.write_file(t, &offer.image);
+    assert!(matches!(done, Ok(Exit::Checked)), "{done:?} {said:?}");
+    let disk = std::fs::read(t.stick.as_ref().unwrap().tree.p("/dev/sdc")).unwrap();
+    assert!(disk.starts_with(&offer::image()));
+    said.split_off(said.len() - 2)
 }
 
 /// The stick, holding backup SEQ, given a later copy of this repository's
@@ -749,6 +778,7 @@ fn whole_runs() {
         after_read: Vec::new(),
         dump_writes: Vec::new(),
         stick: None,
+        replace: false,
     };
     private_dir(&paths.work);
     let r = rustic(&t);
@@ -764,8 +794,25 @@ fn whole_runs() {
     write(&tree.join("srv/data/a"), &noise(1, 300_000));
     write(&tree.join("srv/skip/big"), &noise(2, 100_000));
     write(&tree.join(".bko-backup-snap/1/x"), b"a snapshot's\n");
+    // The kept rescue images (D4 of distribution.md): one, and what a
+    // backotter-get at work has.
+    let images = tree.join("var/cache/backotter/images");
+    write(&images.join("0.3.0/backotter-live.img"), &noise(8, 50_000));
+    write(&images.join(".work/latest.json"), b"{}");
+    write(&tree.join("var/cache/backotter/other"), b"kept\n");
     write(&tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"), &noise(6, 4096));
     write(&tree.join("var/lib/dpkg/status"), b"Package: base-files\n");
+
+    // The rescue image on a stick, before any backup.
+    t.stick = Some(stick_fixture());
+    assert_eq!(
+        image_written(&mut t),
+        [
+            "There is no checked backup yet. The next one writes this computer's record to the stick, if it is plugged in.",
+            "You can take the stick out. Try it once: start this computer from it."
+        ]
+    );
+    t.stick = None;
 
     // A dry run: nothing written.
     let (d, rep) = run(&mut t, true);
@@ -799,6 +846,27 @@ fn whole_runs() {
         bko_backup::rustic::Dumped::NotInTree => {}
         bko_backup::rustic::Dumped::Bytes(_) => panic!("an excluded folder's contents backed up"),
     }
+    let ls = std::process::Command::new(&rustic_bko)
+        .args(["-P", "/dev/null", "--no-cache", "-r"])
+        .arg(&repo)
+        .args(["ls", &s.id])
+        .env("RUSTIC_PASSWORD_FILE", paths.state.join("password"))
+        .output()
+        .unwrap();
+    let ls = String::from_utf8(ls.stdout).unwrap();
+    let mut cache: Vec<&str> = ls
+        .lines()
+        .map(|l| l.trim_start_matches('/'))
+        .filter(|l| l.starts_with("var/cache/backotter/"))
+        .collect();
+    cache.sort_unstable();
+    let want = ["var/cache/backotter/images", "var/cache/backotter/other"];
+    assert_eq!(cache, want, "the images' folder, and nothing in it");
+    assert!(
+        !s.tags.iter().any(|t| t.contains("/var/cache")),
+        "{:?}",
+        s.tags
+    );
     assert_eq!(
         std::fs::read_to_string(paths.state.join("sequence"))
             .unwrap()
@@ -1062,6 +1130,13 @@ fn whole_runs() {
     assert_eq!(seq(&paths.state), before + 1);
     stick_written(&mut t, &r, &rep, before + 1);
     later_on_the_stick(&mut t, &r, before + 1);
+    // The rescue image on another stick: with the newest backup's record.
+    t.stick = Some(stick_fixture());
+    image_written(&mut t);
+    let files = t.stick.as_ref().unwrap().files("sdc");
+    let record = &files[&format!("backotter/machines/{ID_A}/system.json")];
+    let record = bko_holt::json::parse(std::str::from_utf8(record).unwrap()).unwrap();
+    assert!(record.get_u64("sequence") > Some(before), "{before}");
     t.stick = None;
 
     // Partial: a file it can't read (not as root).

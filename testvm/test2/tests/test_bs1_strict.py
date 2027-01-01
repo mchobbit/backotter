@@ -3,8 +3,8 @@ restored tree against the baseline with nothing excused that a boot may
 change, and the snapshot's own nodes (rustic-bko ls --json --long) telling
 what came back wrong from what changed on the running source; and
 bs1-restore's step, the whole script run against fakes (test_bs1_load_wipes'):
-a note that stops nothing until STRICT=check; and bs1-verify's, which fails on
-what that found restored wrong.  Made-up manifests, listings and trees: no
+a check, unless --strict-note; and bs1-verify's, which fails on what that found
+restored wrong.  Made-up manifests, listings and trees: no
 root, no VM."""
 
 import base64
@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -299,6 +300,12 @@ class Strict(Case):
         now = {".sujournal": row("0o100400", extra="bb")}
         self.passes("\nleft out: the content of .sujournal: ", old={**bsd, **j}, new={**bsd, **now}, snap={**bsd, **j})
         self.finds("backed up wrong: .sujournal (content aa -> bb)", old=j, new=now, snap=j)
+        # load leaves the backup's out: the new one has newfs's time and size,
+        # but still its mode, and no other file on FreeBSD may differ so.
+        fresh = {".sujournal": row("0o100400", size=9, mtime=NEW, extra="bb")}
+        self.passes("\nleft out: the time and size of .sujournal: ", old={**bsd, **j}, new={**bsd, **fresh}, snap={**bsd, **j})
+        self.finds("restored wrong: .sujournal (mode 0o100400 -> 0o100644)", old={**bsd, **j}, new={**bsd, ".sujournal": row(size=9, mtime=NEW, extra="bb")}, snap={**bsd, **j})
+        self.finds(f"restored wrong: sujournal (mtime {OLD} -> {NEW})", old={**bsd, "sujournal": row()}, new={**bsd, "sujournal": row(mtime=NEW)}, snap={**bsd, "sujournal": row()})
 
     def test_a_directory_with_two_paths(self):
         # The walk lists it at the one it met first, which can be the other.
@@ -441,12 +448,6 @@ exec "{sys.executable}" "$@"
         before the time of the run's layout, 2026-12-14T10:00:00Z)."""
         (self.t / "ls.json").write_text(listing(node(p, r, ctime) for p, r in rows.items()))
 
-    def as_a_check(self):
-        p = self.here / "bs1-restore"
-        text = p.read_text()
-        self.assertEqual(text.count("\nSTRICT=note\n"), 1, "it isn't a note")
-        lw.exe(p, text.replace("\nSTRICT=note\n", "\nSTRICT=check\n"))
-
     def closed(self):
         return [i for i, c in enumerate(self.calls) if c.startswith("bko-holt ") and "--through close --commit" in c]
 
@@ -468,7 +469,6 @@ exec "{sys.executable}" "$@"
         self.assertEqual(self.closed(), [])
 
     def test_as_it_was(self):
-        self.as_a_check()
         self.goes_on("no differences\n")
         self.assertIn("\ndifferences: 0\n", (self.attempt / "strict.txt").read_text())
         self.assertFalse((self.attempt / "manifest-restored.tsv").exists(), "kept for nothing")
@@ -481,30 +481,45 @@ exec "{sys.executable}" "$@"
         self.assertEqual(at, sorted(at))
         self.assertLess(at[-1], self.closed()[0])
 
-    def test_a_difference_is_a_note(self):
+    def test_a_difference_is_a_note_when_asked(self):
         self.secret.chmod(0o666)
         note = "1 differences (strict.txt, manifest-restored.tsv); a note, which stops nothing\n"
-        self.goes_on(note)
+        self.goes_on(note, "--strict-note")
+        self.assertIn(" --strict-note: the strict comparison before the first boot is a note for this restore", self.log)
         self.assertIn("\nrestored wrong: var/lib/x/secret (mode ", self.log)
         self.assertTrue((self.attempt / "manifest-restored.tsv").stat().st_size)
         # And again at the end, which the driver shows.
         self.assertIn(SAID + note, "\n".join(self.log.splitlines()[-4:]))
 
-    def test_a_difference_stops_it_once_a_check(self):
-        self.as_a_check()
+    def test_a_difference_stops_it(self):
         self.secret.chmod(0o666)
         self.stops("1 differences (strict.txt, manifest-restored.tsv)\n")
         self.assertIn("\nrestored wrong: var/lib/x/secret (mode ", self.log)
+        self.assertNotIn("--strict-note: ", self.log)
+        # What verify and bs1-list take for a restore that ended isn't there.
+        self.assertFalse((self.attempt / "RESTORED").exists())
+
+    def test_what_it_says_when_it_stops(self):
+        """In the 30 lines that phase2 shows: what is left, where to look, and
+        load's own command that lets go of the disk, as it can be typed."""
+        self.secret.chmod(0o666)
+        self.stops("1 differences (")
+        end = "\n".join(self.log.splitlines()[-30:])
+        for said in ("the files are restored, but not the boot loader: don't boot this system", f"look at {self.attempt}: strict.txt",
+                     f"BS1_STRICT_NOTE=1 backshot1 --on TESTBED phase2 {lw.RUN}, with this restore's other options"):
+            self.assertIn(said, end)
+        cmd = shlex.split(re.search(r" first let go of the disk, here as root: (.*)$", end, re.M)[1])
+        ran = next(shlex.split(c) for c in self.calls if c.startswith("bko-holt load ") and "--through restore --commit" in c)
+        self.assertEqual(cmd[1:], ran[1:-3] + ["--only", "close", "--commit"])
+        self.assertTrue(os.access(cmd[0], os.X_OK), cmd[0])
 
     def test_what_the_running_source_changed_is_no_difference(self):
-        self.as_a_check()
         self.secret.chmod(0o600)
         self.list(self.manifest(self.t / "now.tsv"), M.node_time("2026-12-14T10:01:30Z"))
         self.goes_on("no differences\n")
         self.assertIn("restored as backed up: 1 (var/lib/x/secret)\n", self.log)
 
     def test_a_second_boot_environments_mount_points(self):
-        self.as_a_check()
         run = self.tree / "run"
         run.mkdir()
         self.list(self.manifest(self.baseline))
@@ -519,32 +534,34 @@ exec "{sys.executable}" "$@"
         self.secret.chmod(0o666)
         (self.t / "ls.json").write_text("[")
         (self.t / "ls.rc").write_text("1\n")
-        self.goes_on("1 differences (")
+        self.goes_on("1 differences (", "--strict-note")
         self.assertIn("\nnot told apart: var/lib/x/secret (mode ", self.log)
         self.assertIn("\nrustic-bko grumbles\n", self.log)
 
     def test_a_baseline_it_cant_read(self):
         self.baseline.write_text("no manifest\n")
-        self.goes_on("couldn't be made (strict.err); a note, which stops nothing\n")
+        self.goes_on("couldn't be made (strict.err); a note, which stops nothing\n", "--strict-note")
 
-    def test_a_baseline_it_cant_read_stops_it_once_a_check(self):
-        self.as_a_check()
+    def test_a_baseline_it_cant_read_stops_it(self):
         self.baseline.write_text("no manifest\n")
         self.stops("couldn't be made (strict.err)\n")
 
     def test_a_tree_it_cant_read(self):
         lw.exe(self.here / "bs1-manifest", "import sys\nsys.exit('it broke')\n")
-        self.goes_on("couldn't be made: no manifest of the restored tree; a note, which stops nothing\n")
+        self.goes_on("couldn't be made: no manifest of the restored tree; a note, which stops nothing\n", "--strict-note")
+        self.assertIn("\nit broke\n", self.log)
+
+    def test_a_tree_it_cant_read_stops_it(self):
+        lw.exe(self.here / "bs1-manifest", "import sys\nsys.exit('it broke')\n")
+        self.stops("couldn't be made: no manifest of the restored tree\n")
         self.assertIn("\nit broke\n", self.log)
 
     def test_left_out_without_a_baseline(self):
-        self.as_a_check()
         self.baseline.unlink()
         self.goes_on("left out (the run has no baseline/manifest.tsv)\n")
         self.assertEqual(self.called("bs1-manifest"), [])
 
     def test_left_out_where_a_filesystem_changes(self):
-        self.as_a_check()
         self.goes_on("left out (--reformat: ", "--reformat", "/=xfs")
         self.assertEqual(self.called("bs1-manifest"), [])
 

@@ -56,8 +56,11 @@ ZDIRS = ["rz", "uz"] if FS == "btrfs" else []
 NAMES.update(rz="restic->restic onto compress=zstd:1", uz="rustic->rustic onto compress=zstd:1")
 cmp = {d: js(d + ".cmp.json") for d in DIRS + ["over-restic", "over-rustic"] + ZDIRS}
 full = {d: js(d + ".json") for d in DIRS + ["over-restic", "over-rustic"] + ZDIRS}
-from importlib.machinery import SourceFileLoader
-fsmeta = SourceFileLoader("fsmeta", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fsmeta.py")).load_module()
+import importlib.util
+# (Not a loader's load_module(): Python 3.15, Kinoite 45's, has none.)
+_spec = importlib.util.spec_from_file_location("fsmeta", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fsmeta.py"))
+fsmeta = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fsmeta)
 diffs = {d: (fsmeta.differences(src, full[d]) if full[d] is not None else None) for d in full}
 def tree_paths(ps): return [p for p in ps if p == TREE or p.startswith(TREE + "/")]
 # ostree's layout (ostree.sh): its hardlinked symlinks are judged by their

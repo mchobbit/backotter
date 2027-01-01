@@ -654,7 +654,7 @@ R11_DS_PROP = re.compile(r"^storage\.zfs\.tools\.datasets\.(\d+)\.properties\.(.
 # pool: judge.py's IGNORED has them all.  A ZFS mount's size is what it uses and
 # what the pool has left, so it moves with them; another filesystem's doesn't.
 R11_SPACE = re.compile(r"^storage\.(mounts\.\d+\.(used_bytes|available_bytes|size_bytes)"
-                       r"|zfs\.tools\.datasets\.\d+\.(used|available|referenced)"
+                       r"|zfs\.tools\.datasets\.\d+\.(used|available|referenced|usedbysnapshots)"
                        r"|zfs\.tools\.imported_pools\.\d+\.(allocated|free|vdevs\..+\.alloc_space))$")
 
 

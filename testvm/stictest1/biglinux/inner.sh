@@ -248,6 +248,14 @@ if [[ -n $SWM ]]; then
 fi
 df -m /mnt/src $P/$ESPN /mnt/d* /mnt/nr $W >$L/df.txt 2>&1
 btrfs filesystem df /mnt/src >>$L/df.txt 2>&1
-python3 $B/judge.py $L
+# judge.py says PASS, FAIL or LIMIT of each need and exits 0, whatever it says.  One that
+# crashed or said nothing judged nothing: a FAIL of its own, not a few needs less.
+out=$(python3 $B/judge.py $L); rc=$?
+[[ -z $out ]] || printf '%s\n' "$out"
+if [[ $rc -ne 0 ]]; then
+    echo "FAIL harness: judge.py exited $rc, so its needs aren't all judged (its error is in check.out)"
+elif ! grep -qE "^(PASS|FAIL|LIMIT) " <<<"$out"; then
+    echo "FAIL harness: judge.py gave no result line"
+fi
 # The logs for the host.
 tar -C /mnt/bkw/logs -cf /root/bk/logs.tar .

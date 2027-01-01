@@ -8,16 +8,17 @@ pub struct MountRow {
     pub device: String,
     /// Unescaped; `lvm`, `raid`, `swap`, `image` and `none` as they are.
     pub mount: String,
-    /// What the file has, where `fs::put_right` found that to be another
-    /// device's.
+    /// The mount point in the file, where `fs::put_right` found that to be
+    /// another device's.
     pub listed: Option<String>,
     pub format: String,
     pub size: RowSize,
     /// A UUID, a PV's id or a label: which, only fstab says.
     pub id: Option<String>,
     pub line: u32,
-    /// The line, if nothing can be made from this row: it only tells what was
-    /// there, so that the refusal can name RAID or ZFS, and not the line.
+    /// The line, if nothing can be made from this row.  The row is only kept
+    /// to tell what was there, so that the refusal can name RAID or ZFS, and
+    /// not the line.
     pub odd: Option<String>,
 }
 
@@ -26,9 +27,9 @@ pub enum RowSize {
     Kib(u64),
     Lvm,
     Raid,
-    /// `-1`, Mindi's own sign that it found none: of an array for one whose
-    /// partitions aren't of RAID's type, and of any other where fdisk isn't
-    /// installed or the disk isn't there.  `refuse::no_size` tells which.
+    /// `-1`, Mindi's own sign that it found none: for an array, that its
+    /// partitions aren't of RAID's type; for any other device, that fdisk
+    /// isn't installed or the disk isn't there.  `refuse::no_size` tells which.
     Unknown,
 }
 
@@ -36,6 +37,7 @@ impl MountRow {
     /// Whether Mindi took the size as that of a swap: one that isn't in use
     /// gets a made-up one.
     pub(super) fn swap_size(&self) -> bool {
+        // It went by the mount point it wrote, right or not.
         self.listed.as_ref().unwrap_or(&self.mount) == "swap"
     }
 
@@ -45,66 +47,78 @@ impl MountRow {
     }
 }
 
+/// The first row that nothing can be made from, if ROWS have one.
+pub(super) fn odd(rows: &[MountRow]) -> Option<&MountRow> {
+    rows.iter().find(|r| r.odd.is_some())
+}
+
+pub(super) const WHAT: &str = "mountlist.txt";
+
 /// # Errors
 ///
 /// A line that isn't a row.
 pub fn parse(text: &[u8]) -> Result<Vec<MountRow>, NotUnderstood> {
-    let mut out = Vec::new();
+    // autorewritten
+    let mut rows = Vec::new();
     let mut lines = lines(WHAT, text);
-    while let Some(l) = lines.next() {
-        let (n, line) = l?;
+    while let Some(first) = lines.next() {
+        let (n, line) = first?;
         // A RAID member's row ends in spaces, and so does one without an id.
         let mut words: Vec<_> = line.split_ascii_whitespace().collect();
         if words.is_empty() {
             continue;
         }
-        // Where fstab has a device N times, as with N subvolumes of a btrfs,
-        // Mindi takes the format from each of these lines.  Its `printf` has
-        // five places, so the rest goes on the next line, and it does all of
-        // that N times.
-        // `lvm` and `raid` aren't from fstab, and are sizes as well.
-        let kinds = |words: &[&str]| match words {
-            [_, _, "lvm" | "raid", ..] => 1,
-            [_, _, kind, ..] => words[2..].iter().take_while(|w| *w == kind).count(),
-            _ => 0,
-        };
-        let mut read = 1;
-        while kinds(&words) > 1 {
-            // All the words: with these the device, the mount point, the size
-            // and the id.  The count is right once another word follows.
-            let same = kinds(&words);
-            if words.len() > 2 + same && read * 5 >= 4 + same {
-                break;
-            }
-            let Some(l) = lines.next() else { break };
-            words.extend(l?.1.split_ascii_whitespace());
-            read += 1;
-        }
-        let same = kinds(&words);
+        let repeated = undo_printf(&mut words, &mut lines)?;
+        let row = row(&words, n).filter(|_| rows.len() < ROWS_MAX);
+        let mut row = row.ok_or_else(|| bad(WHAT, n, line))?;
         // Of a btrfs all is there, with the size and the id: one file system,
         // however often fstab mounts it.
-        let whole = words.len() == 4 + same && words[2] == "btrfs";
-        if same > 1 {
-            words.drain(3..2 + same);
-        }
-        let row = row(&words, n).filter(|_| out.len() < ROWS_MAX);
-        let mut row = row.ok_or_else(|| bad(WHAT, n, line))?;
-        if same > 1 && !whole || row.size == RowSize::Unknown {
+        let whole = !repeated || row.format == "btrfs" && row.id.is_some();
+        if !whole || row.size == RowSize::Unknown {
             row.odd = Some(line.into());
         }
-        out.push(row);
+        rows.push(row);
     }
-    Ok(out)
+    Ok(rows)
 }
 
-pub(super) const WHAT: &str = "mountlist.txt";
-
-/// The row that nothing can be made from, if ROWS have one.
-pub(super) fn odd(rows: &[MountRow]) -> Option<&MountRow> {
-    rows.iter().find(|r| r.odd.is_some())
+/// Makes WORDS, the first line of a row, the whole row with its format once.
+/// What is missing comes from LINES.  Returns whether the format was repeated.
+///
+/// Where fstab has a device N times, as with N subvolumes of a btrfs, Mindi
+/// takes the format from each of these lines.  Its `printf` has five places,
+/// so the rest goes on the next line, and it does all of that N times.
+fn undo_printf<'a>(
+    words: &mut Vec<&'a str>,
+    lines: &mut impl Iterator<Item = Result<(u32, &'a str), NotUnderstood>>,
+) -> Result<bool, NotUnderstood> {
+    // autorewritten
+    let format = match words.get(2) {
+        // `lvm` and `raid` aren't from fstab, and are sizes as well.
+        None | Some(&("lvm" | "raid")) => return Ok(false),
+        Some(&format) => format,
+    };
+    let mut formats = 0;
+    for read in 1.. {
+        let unseen = words[2 + formats..].iter();
+        formats += unseen.take_while(|w| **w == format).count();
+        // The count is right once another word follows.
+        let counted = words.len() > 2 + formats;
+        // The others are the device, the mount point, the size and the id.  An
+        // empty id has a place too, so it's the places that tell, not the words.
+        let printed = read * 5 >= 4 + formats;
+        if formats == 1 || counted && printed {
+            break;
+        }
+        let Some(next) = lines.next() else { break };
+        words.extend(next?.1.split_ascii_whitespace());
+    }
+    words.drain(3..2 + formats);
+    Ok(formats > 1)
 }
 
 fn row(words: &[&str], line: u32) -> Option<MountRow> {
+    // autoreviewed: original kept
     let (device, mount, format, size, id) = match *words {
         [d, m, f, s] => (d, m, f, s, None),
         [d, m, f, s, id] => (d, m, f, s, Some(id.into())),
@@ -153,6 +167,7 @@ mod tests {
 
     #[test]
     fn the_real_rows() {
+        // autoreviewed: original kept
         let rows = parse(RLVM).unwrap();
         let of = |r: &MountRow| {
             let id = r.id.clone().unwrap();
@@ -201,6 +216,7 @@ mod tests {
 
     #[test]
     fn rows_mindi_can_write() {
+        // autoreviewed: original kept
         // As its source prints them: `gaps.md` and `mondo.md` of the trial.
         let r = one("/dev/sdz8 raid raid 1048576 12341234-aaaa-bbbb-cccc-1234567890ab \n");
         assert_eq!((&r.mount[..], &r.format[..]), ("raid", "raid"));
@@ -219,6 +235,7 @@ mod tests {
 
     #[test]
     fn a_device_that_fstab_has_more_than_once() {
+        // autoreviewed: original kept
         // `printf '%s %s %s %s %s\n'` with too many words, for N subvolumes.
         let printed = |n: usize| {
             let mut words = vec!["/dev/vda3", "/"];
@@ -273,6 +290,7 @@ mod tests {
     /// See tests/fixtures/mondo-test/README.
     #[test]
     fn the_samples_of_mondos_own_tests() {
+        // autoreviewed: original kept
         let simple = include_bytes!("../../tests/fixtures/mondo-test/mountlist-simple.txt");
         let md = include_bytes!("../../tests/fixtures/mondo-test/mountlist-md.txt");
         let mpath = include_bytes!("../../tests/fixtures/mondo-test/mountlist-mpath.txt");
@@ -293,6 +311,7 @@ mod tests {
 
     #[test]
     fn what_is_not_a_row_is_shown() {
+        // autoreviewed: original kept
         for bad in [
             "/dev/vda1",
             "/dev/vda1 / ext4",

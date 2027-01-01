@@ -172,6 +172,7 @@ ESP_COPIES='' SNAPOPTS=()
 # rustic-bko couldn't read.
 BE_COPIES='' BE_UNREADABLE=no
 FAR=no                              # whether this rustic-bko can say how far it is (far_run)
+STICK_SEQ=                          # the kernel's number of the stick (stick_gone)
 STORING=no                          # whether the store may hold something of this run's
 # A switched-off deepin 25 (deepin_root), and what it mounts over its own root
 # (source_view's JSON; empty for every other system): resolve_in_src.
@@ -1310,15 +1311,32 @@ how_long() {
     [[ $speed -ge 10000000 ]] || tell "This stick is slow.  A USB 3 stick or drive, in a USB 3 port, would be much faster."
 }
 
+# part_held DEV: whether anything has DEV mounted or open for itself alone, in
+# whatever mount namespace.
+part_held() {
+    python3 -c 'import errno, os, sys
+try:
+    os.open(sys.argv[1], os.O_RDONLY | os.O_EXCL)
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EBUSY else 1)
+sys.exit(1)' "$1"
+}
+
 # reopen: partition 4 off and on again, so that what follows is read from the
 # stick, not from this PC's memory.  The log is in RAM meanwhile.
 reopen() {
-    local on=$LOG
+    local on=$LOG i
     cp "$LOG" "$WORK/run.log" || die "can't keep the log in RAM"
     btrfs filesystem sync "$BK" 2>/dev/null
     LOG=$WORK/run.log ON_STICK=no
     run umount "$BK" || die "the stick's partition $PARTNO can't be taken off: a program or a shell uses it"
-    run blockdev --flushbufs "/dev/$STICK"
+    release_mnt "$BK"
+    for i in 1 2 3 4 5 6 7 8 9 10 11; do
+        part_held "$P4" || break
+        [[ $i -lt 11 ]] || die "a program still holds the stick's partition $PARTNO, so the check could read this PC's memory and not the stick.  Start the stick again, and try again"
+        sleep 0.5
+    done
+    run blockdev --flushbufs "/dev/$STICK" || die "this PC's memory of the stick can't be emptied, so the check could read that and not the stick"
     must mount -t btrfs -o noatime "$P4" "$BK"
     [[ $(json_get "$BK/$MARK" stick_id) == "$STICK_ID" ]] || die "$P4 changed under us"
     cp "$LOG" "$on" || die "can't write the log to the stick"
@@ -1339,10 +1357,15 @@ stopped() {
 }
 stop_traps() { trap 'stopped INT' INT; trap 'stopped TERM' TERM; trap 'stopped HUP' HUP; }
 
-# stick_gone: whether the stick was pulled out.  stick_full: whether it is
+# stick_gone: whether the stick was pulled out, put back since or not (the
+# kernel numbers each disk that appears: STICK_SEQ).  stick_full: whether it is
 # full: partition 4 has no room left, or none for btrfs's own records (its
 # metadata: df still shows room then), or the command that failed last says so.
-stick_gone() { [[ -n $STICK && ! -e $SYSFS/class/block/$STICK ]]; }
+stick_gone() {
+    [[ -n $STICK ]] || return 1
+    [[ -e $SYSFS/class/block/$STICK ]] || return 0
+    [[ -n $STICK_SEQ && $(cat "$SYSFS/class/block/$STICK/diskseq" 2>/dev/null) != "$STICK_SEQ" ]]
+}
 stick_full() {
     local b
     b=$(df -B1 --output=avail "$BK" 2>/dev/null | tail -n 1 | tr -dc 0-9)
@@ -1416,6 +1439,17 @@ result_lines() {
     else
         tell "Logs: $WORK (in RAM: gone at shutdown)."
     fi
+}
+
+# unconfirmed WHY: no PASS or PARTIAL after all: what this run wrote last may
+# not be on the stick, its mark as checked among it.
+unconfirmed() {
+    [[ $RESULT == PASS || $RESULT == PARTIAL ]] || return 0
+    RESULT=FAIL SNAP_CHECKED=no REASON="$1.  Put it back in, start the PC from it, and back up again"
+    ! stick_gone || ON_STICK=no
+    LOG=$WORK/run.log
+    last=$(result_lines)
+    LOG=/dev/null
 }
 
 finish() {
@@ -1494,14 +1528,15 @@ finish() {
     # (Kept in a variable: a full /run can't hide why it failed.)
     last=$(result_lines)
     # What the stick's log didn't take: it may have room again by now.
-    [[ $ON_STICK == no || ! -s $LOG_REST ]] || ! cat "$LOG_REST" >>"$LOG" || : >"$LOG_REST"
+    [[ $ON_STICK == no || ! -s $LOG_REST ]] || ! cat "$LOG_REST" >>"$LOG" 2>/dev/null || : >"$LOG_REST"
     # (The whole log in RAM too, for a look without mounting the partition.)
     [[ $ON_STICK == no ]] || log_to_ram
     [[ ! -s $LOG_REST ]] || cat "$LOG_REST" >>"$WORK/run.log"
     LOG=/dev/null
     if [[ $OWN_MNT == yes ]]; then
         if findmnt -rn "$BK" >/dev/null; then
-            btrfs filesystem sync "$BK" >/dev/null 2>&1
+            btrfs filesystem sync "$BK" >/dev/null 2>&1 ||
+                unconfirmed "the stick didn't take all that was written to it"
             if ! umount "$BK" 2>"$WORK/umount.err"; then
                 cat "$WORK/umount.err" >>"$WORK/run.log"
                 [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; last=$(result_lines); }
@@ -1511,13 +1546,12 @@ finish() {
         findmnt -rn "$CFG" >/dev/null && umount "$CFG"
     fi
     sync
-    [[ -n $STICK ]] && blockdev --flushbufs "/dev/$STICK" 2>/dev/null
+    [[ -z $STICK ]] || blockdev --flushbufs "/dev/$STICK" 2>/dev/null ||
+        unconfirmed "the stick didn't say that it has all that was written to it"
+    ! stick_gone || unconfirmed "the stick was taken out before it said that it has all that was written to it"
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
     printf '%s\n' "$last"
-    if [[ $RESULT != FAIL ]] && stick_gone; then
-        echo "WARNING: the stick was taken out before it said that it has written everything out of its own memory.  Put it back, and run this again."
-    fi
     case $RESULT in
         PASS | PARTIAL)
             echo "You can turn this PC off now, and then take the stick out."
@@ -1567,6 +1601,7 @@ done
 
 step "finding the stick" "Looking at the stick"
 find_stick
+STICK_SEQ=$(cat "$SYSFS/class/block/$STICK/diskseq" 2>/dev/null)
 marker=/cdrom/.disk/backotter.json
 [[ -s $marker ]] || die "the live medium has no BackOtter marker ($marker)"
 cfg_no=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["config_partition"]["number"])' "$marker") ||
@@ -2163,8 +2198,8 @@ if [[ -z $STICK_ID || $NEW_PART == yes ]]; then
         run sha256sum "$WORK/sector0"
     fi
     must umount "$CFG"
+    WROTE=yes       # (A mount to write to it marks it in use.)
     must mount -t vfat -o rw,noatime "$CONFIG_DEV" "$CFG"
-    WROTE=yes
     if [[ -z $STICK_ID ]]; then
         STICK_ID=$(cat /proc/sys/kernel/random/uuid)
         must python3 -c 'import json, os, sys

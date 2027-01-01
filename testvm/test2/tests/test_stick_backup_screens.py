@@ -77,13 +77,13 @@ class Split(stacks.LibBase):
 class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
            "restore_whys", "excl_text", "listed", "confirm_screen", "holt_kept", "why_in", "failed_words", "far_run", "time_words",
-           "how_long", "reopen", "excl_bytes", "stopped", "stop_traps",
+           "how_long", "reopen", "part_held", "unconfirmed", "excl_bytes", "stopped", "stop_traps",
            "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
 OLD_BKO=no PARTNO=4 P4=/dev/sdb4 STICK_ID=x mid=m TAGQ=() INTERNAL=(vda nvme0n1) EXTERNALS=() RAWS=() RAW_ALL=0 HDR_FILES=() SRC_DOC=doc
-SYSFS=/sys LOG_REST= BK=/b
+SYSFS=/sys LOG_REST= BK=/b STICK_SEQ=
 host=love os="Ubuntu 26.04" used={10 * GIB} room={50 * GIB} GIB={GIB} STOREPY={stacks.BIN}/bko-store
 declare -A CAND=([/home]={2 * GIB})
 sync() {{ :; }}
@@ -230,6 +230,36 @@ unbind() { :; }; release_src() { :; }; release_mnt() { :; }; findmnt() { [[ $* =
         self.assertNotIn("RESULT: PASS", out)
         self.assertIn("RESULT: FAIL, but the backup itself is good", out)
         self.assertIn("the stick's partition 4 can't be unmounted", out)
+
+    def test_no_pass_for_a_stick_that_isnt_there_at_the_end(self):
+        # Pulled out once the result is known: words, exit status and no power off agree.
+        gone = """LOG_REST=$WORK/rest WROTE=yes STORING=yes SNAP_CHECKED=yes SNAP_ID=abc OWN_MNT=yes ON_STICK=yes MDIR=/b/m CFG=/c STICK=sdb
+unbind() { :; }; release_src() { :; }; release_mnt() { :; }; btrfs() { :; }; umount() { :; }; systemctl() { echo POWEROFF; }
+mkdir -p $SYSFS/class/block/sdb; echo 7 >$SYSFS/class/block/sdb/diskseq; STICK_SEQ=7 POWEROFF=yes
+"""
+        rm = "sync() { rm -r $SYSFS/class/block/sdb; }"
+        for how, want in ((rm, "the stick was taken out before it said that it has all"), ("sync() { echo 8 >$SYSFS/class/block/sdb/diskseq; }", "the stick was taken out before"),
+                          ("blockdev() { return 1; }", "the stick didn't say that it has all"),
+                          ("btrfs() { return 1; }; findmnt() { [[ $* == *' /b'* ]]; }", "the stick didn't take all")):
+            for result in ("PASS", "PARTIAL"):
+                rc, out = self.end(f"SYSFS={self.t}/sys; {gone}{how}; RESULT={result}; (exit 0)")
+                self.assertEqual(rc, 1, (how, out))
+                self.assertIn(f"RESULT: FAIL.  Don't rely on this backup: {want}", out)
+                self.assertIn("Put it back in, start the PC from it, and back up again.\n", out)
+                for no in ("PASS", "PARTIAL", "turn this PC off", "POWEROFF", "is good"):
+                    self.assertNotIn(no, out, how)
+                self.assertIn("RESULT: FAIL.", (self.t / "work" / "run.log").read_text())
+        rc, out = self.end(f"SYSFS={self.t}/sys; {gone}RESULT=PASS; (exit 0)")
+        self.assertEqual((rc, "POWEROFF" in out, "RESULT: PASS" in out), (0, True, True), out)
+        # A dry run wrote nothing: nothing of it is to be confirmed.
+        self.assertIn("DRY RUN", self.end(f"SYSFS={self.t}/sys; {gone}{rm}; RESULT=DRY; (exit 0)")[1])
+
+    def test_the_first_write_counts_as_one(self):
+        # BACKOTTER mounted to write to it: no "Nothing was written" from there on.
+        part = between('    must umount "$CFG"\n', "    if [[ -z $STICK_ID ]]; then")
+        r = self.go(f"CFG=/c CONFIG_DEV=/dev/sdb3; trap finish EXIT; umount() {{ :; }}; mount() {{ return 32; }}\n{part}")
+        self.assertIn("RESULT: FAIL.", r.stdout)
+        self.assertNotIn("Nothing was written: the stick", r.stdout)
 
     def test_why_a_command_failed(self):
         rustic = """[ERROR] error backing up d: `rustic_core` experienced an error related to `input/output operations`.
@@ -505,6 +535,17 @@ reopen; echo "AFTER $LOG $ON_STICK" """)
         r = self.go(f"""BK={b} LOG={b}/run.log STICK=sdb MARK=mark ON_STICK=yes WROTE=yes; trap finish EXIT
 umount() {{ return 32; }}; btrfs() {{ :; }}; reopen""")
         self.assertIn("RESULT: FAIL.  Don't rely on this backup: the stick's partition 4 can't be taken off: a program or a shell uses it.", r.stdout)
+        # A copy of the mount elsewhere keeps its data in memory: taken off too, and what stays stops it.
+        fakes = f"""BK={b} LOG={b}/run.log STICK=sdb MARK=mark ON_STICK=yes WROTE=yes; trap finish EXIT; sleep() {{ :; }}
+umount() {{ :; }}; mount() {{ :; }}; btrfs() {{ :; }}; json_get() {{ echo x; }}; release_mnt() {{ echo "release $1" >>{self.t}/rel; }}
+"""
+        r = self.go(fakes + "part_held() { return 0; }; reopen; echo WENT ON")
+        self.assertIn("a program still holds the stick's partition 4, so the check could read this PC's memory", r.stdout)
+        self.assertNotIn("WENT ON", r.stdout)
+        self.assertIn(f"release {b}\n", (self.t / "rel").read_text())
+        r = self.go(fakes + "blockdev() { return 1; }; reopen; echo WENT ON")
+        self.assertIn("this PC's memory of the stick can't be emptied", r.stdout)
+        self.assertEqual(self.go(f"part_held {b}/run.log; echo $?").stdout.split()[0], "1")
         # It comes before the check, and the check before "checked".
         self.assertRegex(TEXT, r"(?s)\nreopen\n.{0,80}far_run check .*?tag --remove bko-unchecked")
 

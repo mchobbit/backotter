@@ -2031,7 +2031,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   there but can't be taken, so that an open may be running: nothing is closed
   then).  Without a lock file, where none can be made, the close goes on.  A
   crash leaves the file unlocked.  Closing is idempotent: what is already gone
-  counts as closed.
+  counts as closed, a disk that was unplugged since the open too; but a
+  volume group whose disk has gone while its LVs are still active is a
+  problem, whose `why` names the `dmsetup remove` to run first.
 - Text mode: one line per mount, degraded layer and unmounted item on
   stdout; refusals on stderr.
 

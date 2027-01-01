@@ -106,7 +106,8 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   or `replace` runs.  A pool that won't import read-only stops the run.
 - **btrfs:** `btrfs device scan` of internal devices only, then mounts by
   fstab's own options plus `ro,rescue=nologreplay` (so `subvol=` lines mount the
-  right subvolume).  Subvolumes nothing mounts (snapper's snapshots, for
+  right subvolume), less `device=`, whose names are the installed system's and
+  may be others on the stick.  Subvolumes nothing mounts (snapper's snapshots, for
   one) are named in run.log and not backed up, as BackShot1 does (D8).
 - **Logs that need replaying** stop the run with v1's "boot it and shut it
   down properly first" (D3): ext3/4 `needs_recovery` (as now), an XFS log

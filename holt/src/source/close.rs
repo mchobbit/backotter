@@ -8,6 +8,7 @@
 
 use super::host::Host;
 use super::state::{State, Step};
+use crate::blockdev::split_lvm_dm_name;
 use crate::mounts::{mount_point, parse_mountinfo};
 use crate::sys::dm_escaped;
 
@@ -37,6 +38,15 @@ pub fn name_taken(name: &str) -> String {
     )
 }
 
+/// The device-mapper names of VG's LVs that are there, an LV before its parts
+/// (`vg-lv`, `vg-lv_rimage_0`).
+fn lvs_there(h: &dyn Host, vg: &str) -> Vec<String> {
+    let mut out = h.list("/dev/mapper");
+    out.retain(|n| split_lvm_dm_name(n).is_some_and(|(v, _)| v == vg));
+    out.sort();
+    out
+}
+
 /// Undoes STEP if its thing is still there.
 ///
 /// # Errors
@@ -52,7 +62,15 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
         }
     };
     match step {
-        Step::SetRo { dev } => run(&["blockdev", "--setrw", dev]),
+        Step::SetRo { dev } => {
+            // Unplugged, or dropped off its bus: the guard went with it.
+            if !h.lexists(dev) {
+                h.log(&format!("{dev} has gone: it isn't set read-write again"));
+                return Ok(());
+            }
+            run(&["blockdev", "--setrw", dev])
+                .map_err(|e| format!("{e}: if the disk has failed, unplug it, then close again"))
+        }
         Step::BtrfsScan => run(&["btrfs", "device", "scan", "--forget"]),
         Step::Md { dev, members } => {
             if h.lexists(dev) {
@@ -86,12 +104,24 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
                 vg.as_str(),
             ];
             let o = h.run(&argv);
-            // Its PVs gone already: nothing of it can be active.
-            if o.ok() || o.stderr.contains("not found") {
-                Ok(())
-            } else {
-                Err(format!("vgchange -an {vg}: {}", o.why()))
+            if o.ok() {
+                return Ok(());
             }
+            if !o.stderr.contains("not found") {
+                return Err(format!("vgchange -an {vg}: {}", o.why()));
+            }
+            // Its PVs have gone.  LVs that were active then still are, and LVM
+            // can't deactivate them any more.
+            let lvs = lvs_there(h, vg);
+            if lvs.is_empty() {
+                return Ok(());
+            }
+            let mut by_hand = vec!["dmsetup", "remove"];
+            by_hand.extend(lvs.iter().map(String::as_str));
+            Err(format!(
+                "the disk of volume group {vg} has gone, but its volumes are still active: run {}, then close again",
+                super::shell_words(&by_hand)
+            ))
         }
         Step::Pool { pool, id } => {
             // The datasets' unmounts leave the pool busy for a moment (their

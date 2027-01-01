@@ -688,7 +688,11 @@ mod source_mod_tests {
         fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> { None }
         fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> { None }
         fn lexists(&self, path: &str) -> bool {
-            if path == "/s.lock" { self.lock != Err("no") } else { path == "/s" && self.state.is_some() }
+            match path {
+                "/s.lock" => self.lock != Err("no"),
+                "/s" => self.state.is_some(),
+                _ => path.ends_with("vda") || path.ends_with("vdb"),
+            }
         }
         fn is_real_dir(&self, _: &str) -> bool { true }
         fn readlink(&self, _: &str) -> Option<String> { None }
@@ -784,13 +788,17 @@ mod source_mod_tests {
     fn every_end_of_a_close() {
         let (state, a) = (state_file, STEP);
         let b = r#"{"kind":"set_ro","dev":"vdb"}"#;
+        let gone = r#"{"kind":"set_ro","dev":"vdc"}"#;
         let busy = r#"{"code":"busy","text":"a bko-holt source open or close is running: wait for it, then close","dev":null}"#;
         let unread = r#"{"code":"state_unreadable","text":"/s can't be read","dev":null}"#;
         let held = r#"{"code":"state_unwritable","text":"the lock can't be taken: EIO: a bko-holt source open may be running; if none is, remove /s.lock (or make its file system writable), then close again","dev":null}"#;
         let undid = r#""blockdev --setrw vda""#;
-        let problem = r#"{"step":"blockdev --setrw vdb","why":"blockdev --setrw vdb: exit 1: no"}"#;
+        let problem = r#"{"step":"blockdev --setrw vdb","why":"blockdev --setrw vdb: exit 1: no: if the disk has failed, unplug it, then close again"}"#;
         let done = "blockdev --setrw vda; rm /s; close: 1 undone, 0 couldn't be";
         let half = "blockdev --setrw vdb; blockdev --setrw vda; close: 1 undone, 1 couldn't be";
+        let both = format!(r#""blockdev --setrw vdc",{undid}"#);
+        let unplugged = format!("vdc has gone: it isn't set read-write again; {done}")
+            .replace("1 undone", "2 undone");
         // The last ones: nothing_open, refused, closed, close_problems, left;
         // what was done.
         #[rustfmt::skip]
@@ -802,6 +810,7 @@ mod source_mod_tests {
             (Err("EIO"), state(a), 1, (false, held, "", "", ""), ""),
             (Err("EIO"), None, 1, (false, held, "", "", ""), ""),
             (Ok(true), state(&format!("{a}, {b}")), 1, (false, "", undid, problem, b), half),
+            (Ok(true), state(&format!("{a}, {gone}")), 0, (false, "", &both, "", ""), &unplugged),
         ];
         for (lock, file, status, (nothing, refused, closed, problems, left), did) in cases {
             let ok = status == 0;

@@ -349,6 +349,23 @@ impl Fake {
                 Out::text(&format!("/dev/loop{}\n", 8 + *n))
             }
             "losetup" | "truncate" => Out::text(""),
+            // A disk that was made read-only has its node, until it is unplugged.
+            "blockdev" if w("--setro") => {
+                let d = argv[argv.len() - 1].to_string();
+                self.nodes.borrow_mut().insert(d);
+                Out::text("")
+            }
+            "blockdev" if w("--setrw") => {
+                let d = argv[argv.len() - 1];
+                if self.nodes.borrow().contains(d) {
+                    Out::text("")
+                } else {
+                    Out::fail(
+                        1,
+                        &format!("blockdev: cannot open {d}: No such file or directory"),
+                    )
+                }
+            }
             "blockdev" | "udevadm" | "nsenter" => Out::text(""),
             "btrfs" if w("scan") => Out::text(""),
             "dmsetup" if w("mknodes") => Out::text(""),
@@ -597,6 +614,11 @@ impl Host for Fake {
         }
         if let Some(v) = self.holders.borrow().get(path) {
             return v.clone();
+        }
+        if path == "/dev/mapper" {
+            let nodes = self.nodes.borrow();
+            let names = nodes.iter().filter_map(|n| n.strip_prefix("/dev/mapper/"));
+            return names.map(str::to_string).collect();
         }
         let Some((files, rel)) = self.in_mount(path) else {
             return Vec::new();
@@ -3784,11 +3806,12 @@ fn an_encrypted_dataset_without_a_key_stops_the_run() {
 
 // ---- btrfs and D3 -----------------------------------------------------------------
 
+/// fstab's device= is the installed system's name: the stick is sda here.
 fn btrfs_fake(log_root: u64) -> Fake {
     let t = tree(&[n("/dev/vda", "disk", "")
         .kid(n("/dev/vda1", "part", "ext4").uuid("BOOT"))
         .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))]);
-    let fstab = "UUID=FS1 / btrfs subvol=root,compress=zstd:1,defaults 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=home,compress=zstd:1 0 0\n";
+    let fstab = "UUID=FS1 / btrfs subvol=root,device=/dev/sda2,compress=zstd:1,defaults 0 0\nUUID=BOOT /boot ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=home,compress=zstd:1,device=/dev/sda2 0 0\n";
     let top = format!("{WORK}/top-FS1");
     let mut f = Fake::new()
         .exact(&lsblk_key(&[]), Out::text(&t))
@@ -7638,6 +7661,51 @@ fn close_keeps_what_it_cant_undo_and_the_guard_then_finishes() {
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
+}
+
+/// A disk that was unplugged after the open has no guard to lift: the close
+/// ends, and the next open isn't refused.
+#[test]
+fn a_disk_that_has_gone_doesnt_keep_the_source_open() {
+    let f = root_and_data("/data");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    f.nodes.borrow_mut().remove("/dev/vda");
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}", d.pretty());
+    assert_eq!(d.get_arr("close_problems").map(Vec::len), Some(0));
+    assert!(!f.called("blockdev --setrw"));
+    assert!(f.mounted().is_empty() && !f.files.borrow().contains_key(STATE));
+    // Plugged in again.
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// LVs outlive their disk in device-mapper, and LVM no longer finds their
+/// group (copland, 2027-01-01): the close says so and how to remove them, and
+/// ends once they have gone.
+#[test]
+fn volumes_whose_disk_has_gone_arent_called_closed() {
+    use super::close::undo;
+    let gone = "  Volume group \"my-vg\" not found\n  Cannot process volume group my-vg";
+    let f = Fake::new().words(&["vgchange", "-an"], Out::fail(5, gone));
+    for n in ["my--vg-root_rimage_0", "my--vg-root", "my-vg", "other-root", "luks-1"] {
+        f.nodes.borrow_mut().insert(format!("/dev/mapper/{n}"));
+    }
+    let step = super::state::Step::Vg {
+        vg: "my-vg".into(),
+        config: String::new(),
+    };
+    assert_eq!(
+        undo(&f, &step).unwrap_err(),
+        "the disk of volume group my-vg has gone, but its volumes are still active: run dmsetup remove my--vg-root my--vg-root_rimage_0, then close again"
+    );
+    assert!(!f.called("dmsetup"));
+    f.nodes.borrow_mut().retain(|n| !n.contains("my--vg"));
+    assert_eq!(undo(&f, &step), Ok(()));
 }
 
 #[test]

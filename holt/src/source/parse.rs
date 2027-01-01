@@ -682,7 +682,9 @@ pub fn get_default(text: &str) -> Option<u64> {
 /// fstab's options for a read-only mount of a btrfs line: its own
 /// (`subvol=`, `subvolid=`, `compress=`...) less those that write, repair
 /// or only matter read-write, plus `ro,rescue=nologreplay` (S1: the bare
-/// `nologreplay` is gone from the stick's kernel).
+/// `nologreplay` is gone from the stick's kernel).  Nor `device=`: the kernel
+/// refuses the mount when one isn't there, and the names are the installed
+/// system's, not the stick's.  The opener has scanned the filesystem's devices.
 pub fn btrfs_options(fstab: &str) -> String {
     // autoreviewed: original kept
     let mut out: Vec<&str> = fstab
@@ -724,6 +726,7 @@ pub fn btrfs_options(fstab: &str) -> String {
                     | "enospc_debug"
                     | "fatal_errors"
                     | "ssd_spread"
+                    | "device"
             ) || k.starts_with("x-")
                 || k.starts_with("check_int"))
         })
@@ -1711,7 +1714,7 @@ ARRAY /dev/md2
             comment clear_cache rescan_uuid_tree space_cache nospace_cache autodefrag \
             noautodefrag commit flushoncommit noflushoncommit skip_balance discard nodiscard \
             usebackuproot recovery rescue nologreplay degraded enospc_debug fatal_errors \
-            ssd_spread x-a check_int check_int_data"
+            ssd_spread device x-a check_int check_int_data"
             .split_whitespace()
         {
             assert_eq!(
@@ -1723,6 +1726,10 @@ ARRAY /dev/md2
         assert_eq!(
             btrfs_options("ssd,subvolid=5,X-a"),
             format!("ssd,subvolid=5,X-a,{clean}")
+        );
+        assert_eq!(
+            btrfs_options("device=/dev/sda2,subvol=@,device=/dev/sdb2"),
+            format!("subvol=@,{clean}")
         );
     }
 

@@ -10,8 +10,9 @@ Status: the code and its tests are written (`holt/src/minios.rs`,
 `holt/src/load/minios.rs`, `holt/src/scenarios/minios.rs`). Two private guests
 were built on 2026-12-28 with MiniOS's own installer
 (`testvm/make-minios.sh`): `minios6` (V1, Secure Boot on) and `minios6-bios`
-(V4). HoltTest1 restored both. The results are in section 7. No real machine has
-been tested.
+(V4). HoltTest1 restored both, with the code from before `origin/main` was
+merged in on 2027-01-01. It must run again with the merged code (section 7). No
+real machine has been tested.
 
 ## 1. What the image and the installer say
 
@@ -241,9 +242,13 @@ a simpler rule.
 
 ## 7. HoltTest1 on the guests
 
-Run `minios3` on Copland, 2026-12-28, with `bko-holt` built from `5451f31eb`
-(no product code has changed since) and `judge.py` at `688454930`. **Both guests
-PASS**, with 22 checks each:
+**This run is from before the merge of `origin/main` (`a8fcfbe93`, 2027-01-01).**
+The merge changed much of `bko-holt`, `load`'s boot stage included, and
+`judge.py`. No MiniOS guest has been restored with the merged code yet: only the
+unit tests and the scenarios cover it.
+
+Run `minios3` on Copland, 2026-12-28, with `bko-holt` built from `5451f31eb` and
+`judge.py` at `688454930`. **Both guests PASS**, with 22 checks each:
 
 - every stage of `load`, and the refusals of three unsafe targets;
 - the files agree but for what the boot stage writes: 0 differences;
@@ -266,8 +271,13 @@ as missing, at this exact path. As with any change to `judge.py`, every HoltTest
 cell becomes due once the farm uses it.
 
 **The user approved this restore output on 2026-12-28** (run `minios3`, both
-guests). Still to do before the merge: a BackShot1 run on a real machine, only
-after the user says so, and the row in `docs/design/bs1-all.md`.
+guests). Still to do before this branch goes into `main`:
+
+- HoltTest1 of `minios6` and `minios6-bios` again, with `bko-holt` built from the
+  merged code. If the restore output differs from run `minios3`, the user
+  decides on it;
+- a BackShot1 run on a real machine, only after the user says so;
+- the row in `docs/design/bs1-all.md`.
 
 ## 8. BackShot1
 

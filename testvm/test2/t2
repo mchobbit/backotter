@@ -36,7 +36,7 @@
                                          probe guests with no fingerprint at their generation
                                          (--sync: copy Chopin's to the vm-store caches, no boot)
   t2 self-test                           tests/test_*.py, those of testvm/{backshot2,og2,realworld,
-                                         store,rescuegrind,ottergrind}/tests and judge-test.py
+                                         store,rescuegrind,ottergrind,nightotter}/tests and judge-test.py
                                          (a process each; T2_SELFTEST_JOBS at once, else the
                                          CPUs less two),
                                          drive.py --self-test, the specs' checker,
@@ -704,7 +704,8 @@ UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "back
              os.path.join(CHECKOUT, "testvm", "og2", "tests"),
              os.path.join(CHECKOUT, "testvm", "realworld", "tests"), os.path.join(CHECKOUT, "testvm", "store", "tests"),
              os.path.join(CHECKOUT, "testvm", "rescuegrind", "tests"),
-             os.path.join(CHECKOUT, "testvm", "ottergrind", "tests"))
+             os.path.join(CHECKOUT, "testvm", "ottergrind", "tests"),
+             os.path.join(CHECKOUT, "testvm", "nightotter", "tests"))      # (since 2027-01-01)
 # A test file no dir's test_*.py takes in, in the same pool: judge.py's own.
 UNIT_FILES = (os.path.join(CHECKOUT, "testvm", "holttest1d", "judge-test.py"),)
 # The longest test files (170 to 72 s of CPU on the Mac, 2026-12-23; test_bs1_all waits more than
@@ -1044,7 +1045,7 @@ def cmd_self_test(argv):
         return 143
     good = bool(res) and all(rc == 0 for _, rc, _, _ in res)
     ok = ok and good
-    say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/{{backshot2,og2,realworld,store,rescuegrind,ottergrind}}/tests/test_*.py, "
+    say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/{{backshot2,og2,realworld,store,rescuegrind,ottergrind,nightotter}}/tests/test_*.py, "
         f"judge-test.py) ({time.time() - t0:.1f} s, {jobs} at once): "
         + (unit_summary([t for _, _, t, _ in res]) if res else "no tests/test_*.py"))
     if res:

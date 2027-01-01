@@ -9,6 +9,7 @@ BkoTest2 and SweepTest2, the ledger, the planner, the runners and their specs.
 Everything runs from the Mac: `testvm/test2/t2`.  The hosts run the cells, from a
 private copy of this checkout (never from the synced `~/backotter-work/testvm`).
 Check `t2 batch status` before starting heavy work: a running batch holds whole pools on its hosts (`BATCH.md`: unattended batches, and how a session analyses one).
+NightOtter (`testvm/nightotter/README.md`) updates and tests a seventh of the guests every night by itself, with `t2 batch`: its batches are named `NightOtter-DATE-...`.
 
 ## The words
 
@@ -755,7 +756,7 @@ Tests set all of them; `t2 ledger seed-current` refuses the default MAC_ROOT.
 ## Tests
 
     testvm/test2/t2 self-test        every tests/test_*.py, those of testvm/{backshot2,og2,realworld,
-                                     store,rescuegrind,ottergrind}/tests and judge-test.py (t2
+                                     store,rescuegrind,ottergrind,nightotter}/tests and judge-test.py (t2
                                      UNIT_DIRS and UNIT_FILES, one pool), drive.py --self-test, check-manifests.py
                                      over stic's manifests (and --strict-watch) and the holt, gate,
                                      guest and img specs, leakscan over the corpus, the fixtures and

@@ -1,0 +1,20 @@
+# NightOtter's night (testvm/nightotter/README.md, "Set it up").  A user unit of Bigfoot's user m.
+[Unit]
+Description=NightOtter: BackOtter's nightly updates and tests
+Documentation=file:%h/git/backotter/testvm/nightotter/README.md
+
+[Service]
+Type=exec
+ExecStart=%h/backotter-work/nightotter/wt/testvm/nightotter/nightotter run
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+# A stop TERMs the script alone: it ends its t2 batch in order (up to 4 minutes), gives back the farm
+# claim and writes the report.
+KillMode=mixed
+TimeoutStopSec=8min
+# Longer than any night: 22:00 to 07:30 and some.
+RuntimeMaxSec=11h
+Restart=no
+# (1: the night was skipped or cut off, and its report says why)
+SuccessExitStatus=1
+Nice=5

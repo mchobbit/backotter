@@ -418,7 +418,9 @@ All decided by the user on 2027-01-01.
    or whose own files changed, move up. Never "oldest PASS first". A general
    bko-holt change does not count as "changed".
 4. Bigfoot drives it with a systemd user timer, without Claude: start at 22:00
-   local time, nothing new after 03:30, TERM to its own t2 process at 04:30.
+   local time, nothing new after 03:30, a stop of its own t2 runs at 04:30.
+   (As built, a SIGINT: a TERM ends a GuestTest2 or SticTest2 run at once and
+   leaves its `drive.py` going.  `testvm/test2/BATCH.md`, "A stop time".)
 5. The night tests the version on the hosts, if it is part of `main`, and never
    runs `sync-hosts.sh`. The report says how many commits behind it is.
 6. The name is NightOtter.
@@ -449,29 +451,47 @@ Nothing goes public without the user's approval.
 
 ### The order of a night
 
-1. Take the farm claim. Check the hosts' version, and for an unfinished run.
+Commands, setup and the times: `testvm/nightotter/README.md`.
+
+1. Check the hosts' version. Take the farm claim. Check for an unfinished run of
+   another session, and fetch the results of an unfinished night of its own.
 2. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`).
    The round refuses while another Test2 run is unfinished, so it runs alone.
    It needs a `--try` PASS within 7 days. A guest without one is first tried.
    If that gives no PASS, the guest is not updated but is still tested.
+   (A round that names its guests doesn't check the 7 days itself: NightOtter
+   asks the plan of the round without names, which does.)
 3. **Boot check** (`GuestTest2 GUEST...`) of the merged guests: a merged guest
-   has not booted yet.
+   has not booted yet. On Chopin only: the other hosts don't have the merged
+   version yet.
 4. **Publish** the ones that pass, by name, on Chopin, and relink the caches.
    The other hosts take guests from the published store, so without this they
    would test the old version. Never `--changed`: it would also publish guests
    that are on hold. Never a guest on hold, or one the store has not had before.
    When the store has no room (exit 4), publishing stops and the report says so.
-5. **Test** the night's guests (SticTest2, HoltTest2).
-6. Release the claim, write the report, send the message.
-
-The copy from Chopin to Bigfoot is limited to 00:30 to 07:30. NightOtter runs
-it there after the tests.
+5. **Test** the night's guests (SticTest2, HoltTest2, and GuestTest2 of those
+   that weren't booted in step 3).
+6. Copy the published versions from Chopin to Bigfoot. This is limited to 00:30 to
+   07:30.
+7. Release the claim, write the report, send the message.
 
 If the time runs out, the tests come before the updates: an update that could
 not end by 01:00 is not started.
 
+### Corrected while building
+
+- **Old guest versions are removed already.** This section said that nothing is
+  removed until the user approves a rule. But since 2026-12-01 vm-store has one
+  (`testvm/store/README.md`): Chopin and the other hosts keep a guest's latest
+  version only, once Bigfoot has it. So a week's updates add much less than 240 GiB
+  there, if the copy to Bigfoot succeeds each night. Bigfoot itself keeps every
+  version, so that is where the space goes.
+
 ### Open
 
-- **Removing old guest versions.** At about 2.5 GiB a version, a week adds more
-  than Chopin has free above its floor. Nothing is removed until the user
-  approves a rule.
+- **Merged, but not published.** When the boot check of a merged guest fails, or the
+  store is full, Chopin has another version of that guest than the store and the other
+  hosts. Nothing undoes that merge. The report names the guest each time.
+- **The +rescue tests** need a `rescue-bin` built from the commit that is tested. So
+  they can run only after the Sunday procedure has built one from the commit it
+  synced, and until the next sync.

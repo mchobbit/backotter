@@ -1396,6 +1396,18 @@ impl Builder<'_> {
             if let Some(i) = words.iter().position(|w| w == "-s") {
                 words.drain(i..(i + 2).min(words.len()));
             }
+            // (Nor does it print the inodes' density.)
+            let disks = self.layout.disks.iter().filter(|d| src.starts_with(&d.name));
+            let sector = disks.max_by_key(|d| d.name.len()).map_or(512, |d| d.sector_size);
+            let content = p.get("content").unwrap_or(&Value::Null);
+            let bytes = p.get_u64("size_bytes").unwrap_or(0);
+            let (more, note) = super::dflynewfs::density_words(&words, content, bytes, sector);
+            if !more.is_empty() {
+                why += "; its cylinder groups and inodes as the source's, which dumpfs -m leaves out";
+            }
+            let last = words.len() - 1;
+            words.splice(last..last, more);
+            self.notes.extend(note.map(|n| format!("{src}: {n}")));
         } else if self.fam == Some(Family::FreeBsd) {
             if let Some(said) =
                 newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, p))

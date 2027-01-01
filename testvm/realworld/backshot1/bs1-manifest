@@ -3952,6 +3952,15 @@ META_EXPECTED = [
     # 0644 till the next (ten runs).
     (r"var/lib/AccountsService/users/[^/]+", "accounts-daemon made its users' files 0600",
      lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o100600"),
+    # Arch's plocate package (group locate is 21) has the tmpfiles.d line
+    # "f /var/lib/plocate/plocate.db   0750 root locate": each boot makes the
+    # file there 0750, its bytes and times as they were, and updatedb, its
+    # daily run, writes a new one, 0640 (kde-linux-202611270255-20270101-082523:
+    # written 4 minutes before the baseline).
+    (r"var/lib/plocate/plocate\.db", "systemd-tmpfiles made plocate's database 0750 at the boot",
+     lambda a, b, moved: became(moved, "0o100640", "0o100750") and a[1:3] == ["0", "21"]),
+    (r"var/lib/plocate/plocate\.db", "updatedb made plocate's database anew, 0640",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100750", "0o100640") and a[1:3] == ["0", "21"]),
     # cupsdCheckPermissions (scheduler/conf.c), at its start (Solus: the
     # package has both 0750).
     (r"var/cache/cups", "cupsd made its cache directory 0770", lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o40770"),

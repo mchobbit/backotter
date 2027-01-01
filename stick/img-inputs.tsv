@@ -15,6 +15,9 @@ all	stick/ro-boot-zoo.pin	tests
 vm	stick/make-img-bsd.sh	base
 vm	stick/img_pair.py	base
 vm	stick/bsd/*	base
+illumos,haiku	stick/bsd/tools.sh	none	bash, nano and rsync, which only the four BSDs get
+freebsd,netbsd,openbsd,dragonfly	stick/bsd_pkgs.py	base
+freebsd,netbsd,openbsd,dragonfly	stick/layer/usr/lib/backotter/bashrc	base
 vm	testvm/vm-run	base
 vm	stick/img_gpt.py	base
 freebsd	stick/freebsd/**	base

@@ -51,7 +51,8 @@
 #                                        3 when they don't fit
 #                   in/ holds the media, console, remote-access,
 #                   key-access (FreeBSD installs it) and
-#                   sshd_config.backotter (from stick/bsd/), BUILD_FILES,
+#                   sshd_config.backotter (from stick/bsd/), on the four BSDs
+#                   tools.sh and bashrc (bash, nano and rsync), BUILD_FILES,
 #                   restic-bko (unless RESTIC_REQUIRED=no and there is none)
 #                   and rustic-bko (if there is one for this platform, and
 #                   always with RUSTIC_REQUIRED=yes), bko-holt, bko-rescue,
@@ -243,6 +244,11 @@ same_builder "while its VM came up"
 mkdir "$work/in"
 cp "$here/bsd/console" "$here/bsd/remote-access" "$here/bsd/key-access" "$here/bsd/sshd_config.backotter" \
     "$here/bsd/refresh-lib.sh" "$pdir/build.sh" "$work/in/"
+# bash, nano and rsync: the packages and tools.list are in MEDIA (stick/bsd_pkgs.py).
+case $PLATFORM in
+    freebsd | netbsd | openbsd | dragonfly)
+        cp "$here/bsd/tools.sh" "$here/layer/usr/lib/backotter/bashrc" "$work/in/" ;;
+esac
 for f in "${BUILD_FILES[@]}"; do cp "$pdir/$f" "$work/in/"; done
 if [[ -x $BKO_BIN/$PLATFORM/restic-bko ]]; then
     cp "$BKO_BIN/$PLATFORM/restic-bko" "$work/in/"

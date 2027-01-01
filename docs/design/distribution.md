@@ -308,6 +308,11 @@ These need an answer from someone qualified; this spec only names them.
 
 - **Source code.** Publishing the images means passing on GPL programs (Linux,
   GRUB and many more), which brings a duty to offer their source.
+  Since 2027-01-01 the four BSD images have GPL programs too: bash, nano and rsync (GPLv3), and
+  bash-completion (GPLv2). Each such image lists them, with their libraries, versions and the
+  addresses they came from, in `/usr/local/lib/backotter/tools.txt`. That is the record an offer
+  of source starts from, not the offer. FreeBSD's and DragonFly's packages bring their licence
+  texts (`/usr/local/share/licenses`); NetBSD's and OpenBSD's don't.
 - **Libraries' licences.** The Rust libraries built into the three programs have
   licences of their own. Since DI6 the packages and the tarballs hold all their texts
   (below, "Built (DI6)"). Whether that is enough in law is still to be answered.

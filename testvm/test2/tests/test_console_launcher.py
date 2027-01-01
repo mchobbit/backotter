@@ -7,7 +7,9 @@ an end with 0 brings it and resets the count, the menu's Enter goes back, no bko
 it up), the dry run's flag (and its menu refusing items 5 and 6), the boot's run first, the
 busy menu before each start, --menu, the console's size and font, TERM where getty gave none,
 the shell's $ENV, the scan's folder per console, the first notes (the failed-units line, the address), the doubled
-font on a large screen.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
+font on a large screen.  The bash a person gets (stick/layer/usr/lib/backotter/bashrc: the "menu"
+alias, TAB completion, its silence) in a real bash, and the BSD menu's Shell, which opens it,
+with boot-test.py's way from there to the system's sh.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
 real thing on a pty through stick/boot-test.py's Console: its first screen, the shell, the
 menu from there, and back.  No host, no VM."""
 
@@ -26,6 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 LINUX = os.path.join(WT, "stick", "layer", "usr", "lib", "backotter", "console")
 BSD = os.path.join(WT, "stick", "bsd", "console")
+BASHRC = os.path.join(WT, "stick", "layer", "usr", "lib", "backotter", "bashrc")
 HAIKU = os.path.join(WT, "stick", "haiku", "console")
 RESCUE_DIR = os.path.join(WT, "testvm", "rescue")
 
@@ -687,6 +690,40 @@ def bsd_case(shell):
                 self.assertEqual(r.stdout.strip(), want, (a, r.stderr))
                 self.assertEqual(log, ["stty rows 24 columns 80"] if want == "0 0" else [], a)
 
+        def test_shell_is_bash_only_with_the_start_up_file(self):
+            lib = self.lib()
+            here = os.path.join(lib.dir, "lib")
+            os.makedirs(here)
+            fake = os.path.join(lib.dir, "bash")
+
+            def shell(system="FreeBSD", bash="exit 0", rc=True):
+                with open(fake, "w") as f:
+                    f.write(f'#!/bin/sh\necho "bash $*" >>"{lib.log}"\n{bash}\n')
+                os.chmod(fake, 0o755)
+                if rc:
+                    shutil.copy(BASHRC, os.path.join(here, "bashrc"))
+                elif os.path.exists(os.path.join(here, "bashrc")):
+                    os.remove(os.path.join(here, "bashrc"))
+                r, log = lib.run(f'uname() {{ echo {system}; }}\nhere="{here}"; BASHES="{lib.dir}/none {fake}"\nmenu_shell',
+                                 stdin="echo SH-$((6 * 7))\n", env={"HOME": lib.dir})
+                return log, "SH-42" in r.stdout
+            self.assertEqual(shell(), (["bash -c :", f"bash --rcfile {here}/bashrc -i"], False))
+            # No start-up file (illumos, an older image), a bash that doesn't run, no bash: sh.
+            self.assertEqual(shell(rc=False), ([], True))
+            self.assertEqual(shell(system="DragonFly", rc=False), ([], True))
+            self.assertEqual(shell(bash="exit 1"), (["bash -c :"], True))
+            r, log = lib.run(f'here="{here}"; BASHES="{lib.dir}/none"\nmenu_shell', stdin="echo SH-$((6 * 7))\n",
+                             env={"HOME": lib.dir})
+            self.assertIn("SH-42", r.stdout)
+
+        def test_path_has_netbsds_packages_last_and_only_there(self):
+            base = "/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin"
+            for system, want in (("NetBSD", base + ":/usr/pkg/sbin:/usr/pkg/bin"), ("SunOS", "/usr/xpg4/bin:" + base),
+                                 ("FreeBSD", base), ("OpenBSD", base), ("DragonFly", base)):
+                r = subprocess.run([shell, "-c", f'uname() {{ echo {system}; }}\nBKO_CONSOLE_LIB=1 . "{BSD}"\necho "$PATH"'],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.stdout.strip(), want, (system, r.stderr))
+
         def test_the_vt_font_leaves_80x24(self):
             lib = self.lib()
             for args, want in (("240 67", "terminus-b32"), ("170 48", "terminus-b32"), ("128 48", "spleen-12x24"),
@@ -789,6 +826,192 @@ os.waitpid(pid, 0)
 """
 
 
+def load_boot_test():
+    spec = importlib.util.spec_from_file_location("boot_test", os.path.join(WT, "stick", "boot-test.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class BashrcDir(unittest.TestCase):
+    """A copy of the start-up file whose places for the completion script are in the test's
+    folder, where one that completes "bkotest" is, and the console's $ENV file."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="bko-bashrc-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        with open(BASHRC) as f:
+            text = f.read()
+        self.assertEqual(text.count("for bko_f in /usr/share /usr/local/share /usr/pkg/share;"), 1)
+        self.rc = os.path.join(self.dir, "bashrc")
+        with open(self.rc, "w") as f:
+            f.write(text.replace("/usr/share /usr/local/share /usr/pkg/share", f'"{self.dir}/none" "{self.dir}"'))
+        os.makedirs(os.path.join(self.dir, "bash-completion"))
+        self.completion = os.path.join(self.dir, "bash-completion", "bash_completion")
+        with open(self.completion, "w") as f:
+            f.write('BASH_COMPLETION_VERSINFO=(2 16)\nbkoloads=$((${bkoloads:-0} + 1))\n'
+                    'complete -W "alpha-only" bkotest\n')
+        self.env_file = os.path.join(self.dir, "shell-env")
+        with open(self.env_file, "w") as f:
+            f.write("case $- in *i*)\nalias menu='/x/console --menu'\necho \"menu: BackOtter's menu (x).\"\n;; esac\n")
+
+
+@unittest.skipUnless(BASH, "no bash 4.2 or later here")
+class Bashrc(BashrcDir):
+    """The start-up file in a real bash on a pty, its stderr apart."""
+
+    def env(self, **more):
+        """A small environment: HOME the test's folder, $ENV the console's file."""
+        e = {"PATH": os.environ["PATH"], "HOME": self.dir, "TERM": "vt100", "ENV": self.env_file}
+        e.update(more)
+        return {k: v for k, v in e.items() if v is not None}
+
+    def bash(self, *args, **env):
+        """(what it printed, its stderr) of BASH ARGS, a pty its terminal."""
+        err = os.path.join(self.dir, "err")
+        pid, fd = os.forkpty()
+        if pid == 0:
+            try:
+                os.dup2(os.open(err, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 2)
+                os.execve(BASH, [BASH, *args], self.env(**env))
+            finally:
+                os._exit(127)
+        out = b""
+        while True:
+            try:
+                b = os.read(fd, 4096)
+            except OSError:
+                break
+            if not b:
+                break
+            out += b
+        os.close(fd)
+        os.waitpid(pid, 0)
+        with open(err) as f:
+            return out.decode().replace("\r", ""), f.read()
+
+    LOOK = 'alias menu; complete -p bkotest; echo "loads $bkoloads"'
+    WANT = "menu: BackOtter's menu (x).\nalias menu='/x/console --menu'\ncomplete -W 'alpha-only' bkotest\nloads 1\n"
+
+    def test_the_alias_its_line_once_and_completion(self):
+        self.assertEqual(self.bash("--rcfile", self.rc, "-ic", self.LOOK), (self.WANT, ""))
+        # Read again, by hand.
+        self.assertEqual(self.bash("--rcfile", self.rc, "-ic", f'. "{self.rc}"; {self.LOOK}'), (self.WANT, ""))
+
+    def test_linux_reads_the_users_own_first_and_no_loop(self):
+        with open(os.path.join(self.dir, ".bashrc"), "w") as f:
+            f.write(f'echo own\nalias ll="ls -l"\n. "{self.rc}"\n')
+        out = self.bash("--rcfile", self.rc, "-ic", "alias ll; " + self.LOOK, OSTYPE="linux-gnu")
+        self.assertEqual(out, (self.WANT.replace("alias menu", "alias ll='ls -l'\nalias menu").join(["own\n", ""]), ""))
+
+    def test_the_bsds_bashrc_line(self):
+        with open(os.path.join(self.dir, ".bashrc"), "w") as f:
+            f.write(f'. "{self.rc}"\n')
+        for system in ("freebsd15.1", "netbsd", "openbsd8.0", "dragonfly6.4", "linux-gnu"):
+            for args in ((), ("--rcfile", self.rc)):
+                self.assertEqual(self.bash(*args, "-ic", self.LOOK, OSTYPE=system), (self.WANT, ""), (system, args))
+
+    def test_it_says_nothing_when_something_is_missing(self):
+        for case in ({"ENV": None}, {"ENV": ""}, {"ENV": self.dir + "/gone/shell-env"}, {"HOME": "/nowhere"}, {"TERM": None}):
+            out, err = self.bash("--rcfile", self.rc, "-ic", "echo up", **case)
+            self.assertEqual((out.replace("menu: BackOtter's menu (x).\n", ""), err), ("up\n", ""), case)
+        os.remove(self.completion)
+        self.assertEqual(self.bash("--rcfile", self.rc, "-ic", "echo up", ENV=None), ("up\n", ""))
+
+    def test_another_env_file_is_left_alone(self):
+        # FreeBSD's root login shell: ENV=~/.shrc, with its sh's own "bind" lines.
+        shrc = os.path.join(self.dir, ".shrc")
+        with open(shrc, "w") as f:
+            f.write("bind ^[[A ed-search-prev-history\n")
+        self.assertEqual(self.bash("--rcfile", self.rc, "-ic", "echo up", ENV=shrc), ("up\n", ""))
+
+    def test_a_script_gets_nothing(self):
+        r = subprocess.run([BASH, "-c", f'. "{self.rc}"; alias menu || echo NO-ALIAS; complete -p bkotest || echo NO-COMPLETION'],
+                           capture_output=True, text=True, timeout=30, env=self.env())
+        self.assertEqual(r.stdout, "NO-ALIAS\nNO-COMPLETION\n")
+
+    def test_no_bracketed_paste_on_dragonflys_screen_alone(self):
+        for term, want in (("cons25", "off"), ("cons25l1", "off"), ("xterm", "on"), ("vt100", "on")):
+            out, err = self.bash("--rcfile", self.rc, "-ic", "bind -v | grep enable-bracketed-paste", TERM=term, ENV=None)
+            self.assertEqual((out, err), (f"set enable-bracketed-paste {want}\n", ""), term)
+
+    def test_with_this_machines_bash_completion(self):
+        if not os.path.exists("/usr/share/bash-completion/bash_completion"):
+            self.skipTest("no bash-completion here")
+        out, err = self.bash("--rcfile", BASHRC, "-ic", "complete -p -D; complete -p | wc -l", ENV=None)
+        self.assertEqual(err, "")
+        self.assertRegex(out, r"^complete .*-F _\S+")
+        self.assertGreater(int(out.split()[-1]), 10)
+
+
+@unittest.skipUnless(BASH, "no bash 4.2 or later here")
+class BsdMenuShell(BashrcDir):
+    """The BSD console's menu on a pty, driven by boot-test.py's Console: its Shell is bash,
+    where TAB completes; to_sh goes from there to the system's sh, in which a long check line
+    runs; exit is the menu again.  An image without the start-up file passes the same way."""
+
+    def menu(self, bashrc, system):
+        here = os.path.join(self.dir, "lib")
+        os.makedirs(here)
+        if bashrc:
+            shutil.copy(self.rc, here)
+        sh = next((s for s in SHELLS if os.path.basename(s) == "dash"), "/bin/sh")
+        go = os.path.join(self.dir, "go")
+        with open(go, "w") as f:
+            f.write(f'#!{sh}\nuname() {{ echo {system}; }}\nBKO_CONSOLE_LIB=1 . "{BSD}"\n'
+                    f'PATH={os.environ["PATH"]}; HOME={self.dir}; RUN={self.dir}/run; here={here}; BASHES={BASH}\n'
+                    "TERM=vt100; export TERM\nshow_status() { :; }\nfix_size\nshell_env\nmenu\n")
+        os.chmod(go, 0o755)
+        proc = subprocess.Popen([sys.executable, "-c", BRIDGE, go], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        log = open(os.path.join(self.dir, "console.log"), "wb")
+
+        def stop():
+            proc.stdin.close()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            log.close()
+        self.addCleanup(stop)
+        bt = load_boot_test()
+        return bt, bt.Console(proc, log, bt.TYPING_RATE.get(system.lower()))
+
+    def drive(self, bashrc, system):
+        bt, con = self.menu(bashrc, system)
+        con.expect(bt.OLD_MENU, timeout=30)
+        con.send("1\n")
+        con.expect(bt.PROMPT, timeout=30)
+        con.send('echo BKO-$((6 * 7))-END "${BASH_VERSION:+bash}"\n')
+        con.expect(re.compile(rb"BKO-42-END " + (b"bash" if bashrc else b"") + rb"\r?\n"), timeout=30)
+        con.expect(bt.PROMPT, timeout=30)
+        if bashrc:
+            # A real TAB: the one word there is, and the alias the line named.
+            con.send("bkotest al\t")
+            con.expect(re.compile(rb"alpha-only"), timeout=30)
+            con.send("\x15alias menu\n")
+            con.expect(re.compile(rb"alias menu='[^']*console --menu'"), timeout=30)
+            con.expect(bt.PROMPT, timeout=30)
+        bt.to_sh(con, system.lower())
+        con.send("export TERM=dumb; stty -echo\n")
+        con.expect(bt.PROMPT, timeout=30)
+        con.send(f"echo BKO-$((6 * 7))-END \"${{BASH_VERSION:-sh}}\" {'x' * 300}\n")
+        con.expect(re.compile(rb"BKO-42-END sh x{300}\r?\n"), timeout=30)
+        con.expect(bt.PROMPT, timeout=30)
+        con.send("exit\n")
+        con.expect(bt.OLD_MENU, timeout=30)
+
+    def test_freebsd(self):
+        self.drive(True, "FreeBSD")
+
+    def test_dragonfly(self):
+        self.drive(True, "DragonFly")
+
+    def test_an_image_without_it(self):
+        self.drive(False, "NetBSD")
+
+
 class RealRescue(unittest.TestCase):
     """The Linux and BSD launchers with the real bko-rescue and the fake bko-holt
     (testvm/rescue/fake-bko-holt) on a pty: the first screen (a Machine list; a Type a
@@ -799,9 +1022,7 @@ class RealRescue(unittest.TestCase):
         self.bin = rescue_bin()
         if not self.bin or not BASH:
             self.skipTest("no bko-rescue built (rescue/target) or no bash 4.2 here")
-        spec = importlib.util.spec_from_file_location("boot_test", os.path.join(WT, "stick", "boot-test.py"))
-        self.bt = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.bt)
+        self.bt = load_boot_test()
 
     def run_console(self, script, shell, scenario):
         t = tempfile.mkdtemp(prefix="bko-console-real-")

@@ -460,9 +460,9 @@ failed_line() {
     fi
 }
 
-# What bko-rescue's shell (/bin/sh -i, which reads $ENV) gets: the "menu"
-# alias and a line saying so, in an interactive shell only (as
-# stick/bsd/console's).  Written once a boot, in RAM.
+# What bko-rescue's shell (bash with the bashrc beside this file, which reads
+# $ENV; else /bin/sh -i, which does so itself) gets: the "menu" alias and a
+# line saying so, in an interactive shell only (as stick/bsd/console's).  Written once a boot, in RAM.
 shell_env() {
     export BKO_MENU="$SELF --menu"
     if [[ ! -s $SHELL_ENV ]]; then

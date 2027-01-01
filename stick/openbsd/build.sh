@@ -386,7 +386,7 @@ assemble) ;;
 *) die "usage: build.sh info|assemble|list|room|refresh" ;;
 esac
 command -v cc >/dev/null || die "no cc: the build VM needs OpenBSD's comp set"
-for f in console remote-access sshd_config.backotter restic-bko bko-holt backotter.json config.img; do
+for f in console remote-access sshd_config.backotter restic-bko bko-holt backotter.json config.img tools.sh tools.list bashrc; do
     [ -f in/$f ] || die "no in/$f"
 done
 [ "$(wc -c <in/config.img)" -eq $((CFG_SIZE * 512)) ] || die "config.img isn't $CFG_SIZE sectors"
@@ -591,6 +591,11 @@ main(int argc, char *argv[])
 }
 EOF
 cc -O2 -Wall -Werror -o "$root$LIB/autologin" autologin.c -lutil
+
+# bash, nano and rsync; before the root is measured.
+in=$PWD/in
+. in/tools.sh
+tools_install "$root"
 
 # --- The image ------------------------------------------------------------------
 # The root's size, plus an eighth for FFS's own and 32 MiB, in whole MiB; and

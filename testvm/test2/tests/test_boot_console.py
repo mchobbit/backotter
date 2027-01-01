@@ -156,7 +156,8 @@ def load_img_boot():
 
 # A NetBSD rescuer at its serial menu, for img-boot.py: silent a while before the menu (anything it
 # gets then is written to SEEN as "early"), "Shell", a prompt hidden by a syslog line until Enter,
-# then the typed lines, and the sshd line's echo stuck until ^T, as the stalled console held it.
+# then boot-test.py's way to the system's sh (TO_SH's line, its own prompt after it; argv 4, empty
+# for none), the typed lines, and the sshd line's echo stuck until ^T, as the stalled console held it.
 # Exits 0 once the echo is out, 3 when the wake never came (img-boot.py's status is the command's).
 RESCUER = r"""
 import os, select, sys, time
@@ -186,6 +187,9 @@ if sys.argv[3] == "hidden":
     os.write(1, b"backotter# Nov 27 17:23:40 backotter login: root on tty ttyE1\r\r\n")
     wait_for(b"\r", 10)
 os.write(1, b"\r\nbackotter# ")
+if sys.argv[4]:
+    wait_for(sys.argv[4].encode() + b"\n", 10)
+    os.write(1, b"\r\nbackotter# ")
 wait_for(b"echo BKO-IMG-SSHD-$?\n", 20)
 wait_for(b"\x14", 20)
 os.write(1, b"load: 0.00  cmd: sh 1139 [ttyin]\r\nBKO-IMG-SSHD-0\r\nbackotter# ")
@@ -216,7 +220,8 @@ class ImgBootOnAStalledConsole(unittest.TestCase):
             f.write("ssh-" + "ed25519 AAAA t2\n")
         seen = os.path.join(t, "seen")
         argv = ["img-boot.py", os.path.join(t, "console.log"), plat, key, "--",
-                sys.executable, "-c", RESCUER, seen, str(quiet_before_menu), prompt]
+                sys.executable, "-c", RESCUER, seen, str(quiet_before_menu), prompt,
+                self.bt.TO_SH.get(plat, "")]
         out = io.StringIO()
         old = sys.argv
         sys.argv = argv

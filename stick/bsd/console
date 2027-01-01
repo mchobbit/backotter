@@ -21,11 +21,14 @@
 # bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up); for
 # good when the image has no bko-rescue; and from bko-rescue's shell, as
 # "menu" (an alias from $ENV) or "$BKO_MENU" (console --menu).  Enter alone
-# there goes (back) to bko-rescue.
+# there goes (back) to bko-rescue.  The menu's Shell is the same bash as
+# bko-rescue's, where the image has it (menu_shell).
 
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
-# illumos: POSIX grep (-E) first.
-[ "$(uname -s)" = SunOS ] && PATH=/usr/xpg4/bin:$PATH
+case $(uname -s) in
+    SunOS) PATH=/usr/xpg4/bin:$PATH ;;                 # POSIX grep (-E) first
+    NetBSD) PATH=$PATH:/usr/pkg/sbin:/usr/pkg/bin ;;   # its packages, last: the base's and our own first
+esac
 HOME=/root
 export PATH HOME
 # A "menu" alias, from a $ENV read where it shouldn't be (shell_env), would
@@ -36,6 +39,7 @@ RESCUE=/usr/local/bin/bko-rescue
 RUN=/var/run/backotter                   # remote-access's note is here too
 FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
 VT_FONTS=/usr/share/vt/fonts
+BASHES="/usr/local/bin/bash /usr/pkg/bin/bash"   # the last is NetBSD's
 
 disks() {
     case $(uname -s) in
@@ -130,10 +134,11 @@ set_font() {
     return 0
 }
 
-# What bko-rescue's shell (/bin/sh -i, which reads $ENV) gets: the "menu"
-# alias and a line saying so, in an interactive shell only: NetBSD's sh reads
-# $ENV when it runs a script too, and this script, run as "menu", would then
-# read its own "menu() {" as the alias.  Written once a boot, in RAM.
+# What the shells here get from $ENV (bash through $here/bashrc; /bin/sh -i
+# reads it itself): the "menu" alias and a line saying so, in an interactive
+# shell only: NetBSD's sh reads $ENV when it runs a script too, and this
+# script, run as "menu", would then read its own "menu() {" as the alias.
+# Written once a boot, in RAM.
 shell_env() {
     BKO_MENU="/bin/sh $here/console --menu"
     export BKO_MENU
@@ -155,6 +160,21 @@ console_setup() {
     fix_size
     set_font
     shell_env
+}
+
+# menu_shell: the menu's Shell.  bash with TAB completion and the "menu" alias
+# where the image has bash and our start-up file for it (the four BSDs; not
+# illumos), as bko-rescue's shell key does (rescue/src/app/sys.rs); else, or
+# when bash doesn't run (a library gone), the system's sh, a login shell.
+menu_shell() {
+    for b in $BASHES; do
+        if [ -r "$here/bashrc" ] && [ -x "$b" ] && "$b" -c : 2>/dev/null; then
+            "$b" --rcfile "$here/bashrc" -i
+            return 0
+        fi
+    done
+    # DragonFly's sh has no -l (a login shell).
+    if [ "$(uname -s)" = DragonFly ]; then /bin/sh -i; else /bin/sh -l; fi
 }
 
 # menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
@@ -186,8 +206,7 @@ menu() {
         printf 'Choose [1-4]: '
         read -r choice || exit 0
         case $choice in
-            # DragonFly's sh has no -l (a login shell).
-            1) if [ "$(uname -s)" = DragonFly ]; then /bin/sh -i; else /bin/sh -l; fi ;;
+            1) menu_shell ;;
             2) "$here/remote-access"; printf 'Press Enter to continue. '; read -r _ ;;
             # illumos' shutdown has neither: its reboot and poweroff do the same.
             3) if [ "$(uname -s)" = SunOS ]; then reboot; else shutdown -r now; fi ;;

@@ -1242,10 +1242,14 @@ os.replace(p + ".new", p)' "$BK/$MARK" "$STICK_ID" "$IMAGE_ID"
     must btrfs filesystem sync "$BK"
 }
 
-# why_in FILE: why a command failed, by the end of its output in FILE:
-# rustic-bko's message with its cause, else the last line (not one of say's).
+# log_end: the end of the log: what the stick's no longer took is its end.
+log_end() { { tail -n 60 "$LOG"; [[ ! -s $LOG_REST ]] || tail -n 60 "$LOG_REST"; } 2>/dev/null; }
+
+# why_in [FILE]: why a command failed, by the end of its output in FILE (else
+# standard input): rustic-bko's message with its cause, else the last line
+# (not one of say's).
 why_in() {
-    tail -n 60 "$1" 2>/dev/null | awk '
+    tail -n 60 "${1:--}" 2>/dev/null | awk '
         /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] \$ / { m = c = last = next_is = "" }
         /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] / { next }
         next_is == "m" && /./ { m = $0; next_is = "" }
@@ -1260,7 +1264,7 @@ why_in() {
 # log has the command whole.
 failed_words() {
     local w
-    w=$(why_in "$LOG")
+    w=$(log_end | why_in)
     say "$STEP: this failed: $*"
     echo "${1##*/} failed (exit ${RUN_RC:-?})${w:+: $w}"
 }
@@ -1336,12 +1340,22 @@ stopped() {
 stop_traps() { trap 'stopped INT' INT; trap 'stopped TERM' TERM; trap 'stopped HUP' HUP; }
 
 # stick_gone: whether the stick was pulled out.  stick_full: whether it is
-# full: partition 4 has no room left, or the command that failed last says so.
+# full: partition 4 has no room left, or none for btrfs's own records (its
+# metadata: df still shows room then), or the command that failed last says so.
 stick_gone() { [[ -n $STICK && ! -e $SYSFS/class/block/$STICK ]]; }
 stick_full() {
     local b
     b=$(df -B1 --output=avail "$BK" 2>/dev/null | tail -n 1 | tr -dc 0-9)
-    [[ -n $b && $b -lt 16777216 ]] || tail -n 60 "$LOG" 2>/dev/null | grep -q "No space left on device"
+    [[ -n $b && $b -lt 16777216 ]] || no_metadata_room || log_end | grep "No space left on device" >/dev/null
+}
+# no_metadata_room: btrfs has under 16 MiB for more metadata, its reserve not
+# counted, and too little that no block group has yet to make one (two copies).
+no_metadata_room() {
+    btrfs filesystem usage -b "$BK" 2>/dev/null | awk '
+        /Device unallocated:/ { free = $3; seen = 1 }
+        /Global reserve:/ { kept = $3 }
+        /^Metadata,/ { gsub(/[^0-9 ]/, " "); room += $1 - $2; groups = 1 }
+        END { exit !(seen && groups && free < 67108864 && room - kept < 16777216) }'
 }
 
 # log_to_ram: the stick's run.log, whole, as the one in RAM.
@@ -1405,7 +1419,7 @@ result_lines() {
 }
 
 finish() {
-    local rc=$?
+    local rc=$? last
     trap - EXIT TERM HUP
     trap '' INT     # a second Ctrl-C doesn't leave the disks open
     [[ $rc -eq 0 ]] || RESULT=FAIL
@@ -1477,7 +1491,10 @@ finish() {
     fi
     # The last lines go to the log on the stick now, and to the screen once the
     # stick is unmounted: until then nothing can say that all of it is there.
-    result_lines >"$WORK/result.txt"
+    # (Kept in a variable: a full /run can't hide why it failed.)
+    last=$(result_lines)
+    # What the stick's log didn't take: it may have room again by now.
+    [[ $ON_STICK == no || ! -s $LOG_REST ]] || ! cat "$LOG_REST" >>"$LOG" || : >"$LOG_REST"
     # (The whole log in RAM too, for a look without mounting the partition.)
     [[ $ON_STICK == no ]] || log_to_ram
     [[ ! -s $LOG_REST ]] || cat "$LOG_REST" >>"$WORK/run.log"
@@ -1487,7 +1504,7 @@ finish() {
             btrfs filesystem sync "$BK" >/dev/null 2>&1
             if ! umount "$BK" 2>"$WORK/umount.err"; then
                 cat "$WORK/umount.err" >>"$WORK/run.log"
-                [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; result_lines >"$WORK/result.txt"; }
+                [[ $RESULT == FAIL ]] || { RESULT=FAIL REASON="the stick's partition $PARTNO can't be unmounted"; last=$(result_lines); }
             fi
         fi
         release_mnt "$BK"
@@ -1497,7 +1514,7 @@ finish() {
     [[ -n $STICK ]] && blockdev --flushbufs "/dev/$STICK" 2>/dev/null
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
-    cat "$WORK/result.txt"
+    printf '%s\n' "$last"
     if [[ $RESULT != FAIL ]] && stick_gone; then
         echo "WARNING: the stick was taken out before it said that it has written everything out of its own memory.  Put it back, and run this again."
     fi

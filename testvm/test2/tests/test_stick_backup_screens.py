@@ -78,7 +78,7 @@ class Base(stacks.LibBase):
     FNS = ("left_text", "vol_size", "gaps_words", "partial_words", "partial_list", "partial_rest", "lacks", "result_partial",
            "restore_whys", "excl_text", "listed", "confirm_screen", "holt_kept", "why_in", "failed_words", "far_run", "time_words",
            "how_long", "reopen", "excl_bytes", "stopped", "stop_traps",
-           "stick_gone", "stick_full", "log_to_ram", "why_fail", "result_lines", "finish")
+           "stick_gone", "stick_full", "no_metadata_room", "log_end", "log_to_ram", "why_fail", "result_lines", "finish")
     STATE = f"""PLAIN=yes ENDS=$$ OWN_MNT=no S0_PENDING=no ON_STICK=no HDR_DIR= STICK= PW= PW_OURS=no POWEROFF=no EXCL=() DEGRADED=() LEFT_EMPTY=()
 SNAP_ID= SNAP_CHECKED=no PARTIAL=0 LEFT_OUT=0 NO_IGNORE=0 PARTIAL_UNNAMED=no LEFT=() GAPS=() RAW_DIRTY=no RESTORE= STACKED=no NAME=BKOBACKUP
 STAMP=s MDIR= WROTE=no STORING=no RESULT=FAIL NEW_PART=no NEW_REPO=no HALF= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= OLD_AT= OLD_WHAT=
@@ -302,7 +302,43 @@ class Stops(Base):
         r = self.run_bash(f"PLAIN=yes LOG=/dev/full LOG_REST={self.t}/rest; say one; tell two; run echo three; LOG=/nowhere/x; say four")
         self.assertEqual((r.stdout.split("REASON=")[0], r.stderr), ("two\n", ""))
         rest = (self.t / "rest").read_text()
-        self.assertIn(" four\n", rest)
+        self.assertRegex(rest, r"^\S+ one\n\S+ two\n\S+ \$ echo three\nthree\n\S+   exit 0 after \d+ s\n\S+ four\n$", "nothing is lost, or there twice")
+
+    FULL = "LOG=$WORK/full; : >$LOG; chmod 444 $LOG\n"      # a log that takes no more
+
+    def test_the_line_that_says_why_isnt_lost_with_the_log(self):
+        # The first line that the log doesn't take is the one that matters.
+        enospc = "fails() { echo 'Error: No space left on device (os error 28)'; return 1; }"
+        r = self.go(f"""{self.FULL}LOG_REST=$WORK/rest WROTE=yes STORING=yes; df() {{ printf 'Avail\n9999999999\n'; }}
+{enospc}; fails | to_log; trap - EXIT; REASON=x; (exit 1); finish""")
+        self.assertIn("No space left on device", (self.t / "work" / "rest").read_text())
+        self.assertIn("this backup: the stick is full.", r.stdout)
+
+    def test_why_is_read_where_the_log_goes_on(self):
+        # btrfs went read-only: the stick's log ends with the command before.
+        r = self.go("""LOG_REST=$WORK/rest WROTE=yes; trap finish EXIT
+run echo 'repository successfully created'; chmod 444 $LOG
+ro() { echo 'Read-only file system'; return 1; }; must ro""")
+        self.assertIn("this backup: ro failed (exit 1): Read-only file system.\n", r.stdout)
+        r = self.go("""LOG_REST=$WORK/rest WROTE=yes STORING=yes; df() { printf 'Avail\n9999999999\n'; }; trap finish EXIT
+echo 'write: No space left on device' >$LOG_REST; (exit 1); exit 1""")
+        self.assertIn("this backup: the stick is full.", r.stdout)
+
+    def test_a_command_goes_on_when_no_log_takes_its_words(self):
+        r = self.run_bash("PLAIN=yes LOG=/dev/full LOG_REST=/dev/full; run seq 200000; echo \"RC=$RUN_RC\"")
+        self.assertIn("RC=0\n", r.stdout)
+
+    def test_a_full_run_hides_no_reason(self):
+        # (The disk in RAM is full: nothing there can be written.)
+        r = self.go("WROTE=yes REASON='the disk failed' WORK=/nowhere LOG=/nowhere/log LOG_REST=/nowhere/rest; trap - EXIT; (exit 1); finish")
+        self.assertIn("RESULT: FAIL.  Don't rely on this backup: the disk failed.\n", r.stdout)
+
+    def test_btrfs_without_room_for_its_records_is_full(self):
+        usage = """btrfs() {{ printf 'Overall:\n    Device unallocated:\t\t%s\n    Global reserve:\t\t 5832704\t(used: 0)\n' {free}
+printf '\nData,single: Size:9000000000, Used:8000000000 (88%%)\n\nMetadata,DUP: Size:268435456, Used:{used} (97.00%%)\n'; }}"""
+        for free, used, want in ((1048576, 260000000, True), (1 << 30, 260000000, False), (1048576, 100000000, False)):
+            r = self.go(f"df() {{ printf 'Avail\n900000000\n'; }}; {usage.format(free=free, used=used)}; stick_full && echo FULL")
+            self.assertEqual("FULL" in r.stdout, want, (free, used))
 
 
 class Passwords(Base):

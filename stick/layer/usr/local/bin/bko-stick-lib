@@ -60,13 +60,19 @@ stick_lock() {
 PLAIN=no
 # (Ctrl-C reaches the whole pipe: the log still gets a stopped command's last
 # words.)  LOG_REST: a file in RAM for what a full or missing stick's log no
-# longer takes.
+# longer takes, from the first line that it didn't take whole.  A line at a
+# time, so that this one isn't lost.  Where neither takes it, it is read all
+# the same: the command that writes it mustn't die of that.
 LOG_REST=
 to_log() {
     if [[ $PLAIN == yes ]]; then
         (
             trap '' INT
-            { cat >>"$LOG"; } 2>/dev/null || [[ -z $LOG_REST ]] || cat >>"$LOG_REST"
+            while IFS= read -r line || [[ -n $line ]]; do
+                { [[ -z $LOG_REST || ! -s $LOG_REST ]] && printf '%s\n' "$line" >>"$LOG"; } ||
+                    { [[ -n $LOG_REST ]] && printf '%s\n' "$line" >>"$LOG_REST"; }
+            done 2>/dev/null
+            exit 0
         )
     else
         tee -a "$LOG"

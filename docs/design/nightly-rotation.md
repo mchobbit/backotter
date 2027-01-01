@@ -1,6 +1,8 @@
 # A nightly rotation for the intensive tests
 
-**DRAFT, 2027-01-01. Nothing of the rotation is built, scheduled or started.**
+**DECIDED 2027-01-01, being built on `feat/nightotter`. Nothing is scheduled or
+started. Section 9 holds the user's decisions and the changed plan. Where it
+differs from sections 1 to 8, section 9 stands.**
 
 **Who does what (user, 2027-01-01).** The stuck-job fault (decision 2, build
 step 1) is fixed from the Mac. The user plans to ask the Claude on Bigfoot to
@@ -403,3 +405,73 @@ change.
 8. **Try a USB keyboard device on one laptop?** Recommended: yes, but after the
    rotation works. Until then those rows need you.
 9. **Keep a full run before each release?** Recommended: yes.
+
+## 9. The user's decisions, and the plan as built
+
+All decided by the user on 2027-01-01.
+
+### Answers to section 8
+
+1. One seventh of the guests each night, shared out by measured minutes.
+2. The stuck-job fix is done from the Mac (`3e9e7d2d8`).
+3. Order: tested longest ago first. Guests whose failure has been fixed since,
+   or whose own files changed, move up. Never "oldest PASS first". A general
+   bko-holt change does not count as "changed".
+4. Bigfoot drives it with a systemd user timer, without Claude: start at 22:00
+   local time, nothing new after 03:30, TERM to its own t2 process at 04:30.
+5. The night tests the version on the hosts, if it is part of `main`, and never
+   runs `sync-hosts.sh`. The report says how many commits behind it is.
+6. The name is NightOtter.
+7. and 8. The laptop rows and the USB keyboard are not part of this.
+9. A full run before a release stays, started only when the user asks.
+
+### What changed afterwards: updates, binaries and images
+
+The user wants the guests, the bko* programs and the rescue images kept up to
+date. Doing all of it every day was rejected, for these reasons:
+
+- A full update round is estimated at 5.5 hours for 98 guests.
+- 58 versions published on 2026-12-14 took 143 GiB. At that rate 98 guests need
+  about 240 GiB. Chopin had about 224 GiB above its 200 GiB floor.
+- If the programs change each night, no version is ever tested on every guest.
+- A rescue image is someone's last resort, so it carries tested programs only.
+
+So the plan is:
+
+| When | What | Driven by |
+|---|---|---|
+| Every night | Update that night's guests, boot them, publish them, then test them | NightOtter, no Claude |
+| Every morning | The report also says whether the programs and images are behind `main` | NightOtter, no Claude |
+| Every Sunday | Sync the hosts, build one set of programs, test it, then build and test the images from it | A procedure of its own, not NightOtter |
+| Every Monday | Report new restic, rustic and rustic_core releases, with advice | `fork-release-report` |
+
+Nothing goes public without the user's approval.
+
+### The order of a night
+
+1. Take the farm claim. Check the hosts' version, and for an unfinished run.
+2. **Update** the night's guests (`GuestTest2 update GUEST...`, `--allow-update`).
+   The round refuses while another Test2 run is unfinished, so it runs alone.
+   It needs a `--try` PASS within 7 days. A guest without one is first tried.
+   If that gives no PASS, the guest is not updated but is still tested.
+3. **Boot check** (`GuestTest2 GUEST...`) of the merged guests: a merged guest
+   has not booted yet.
+4. **Publish** the ones that pass, by name, on Chopin, and relink the caches.
+   The other hosts take guests from the published store, so without this they
+   would test the old version. Never `--changed`: it would also publish guests
+   that are on hold. Never a guest on hold, or one the store has not had before.
+   When the store has no room (exit 4), publishing stops and the report says so.
+5. **Test** the night's guests (SticTest2, HoltTest2).
+6. Release the claim, write the report, send the message.
+
+The copy from Chopin to Bigfoot is limited to 00:30 to 07:30. NightOtter runs
+it there after the tests.
+
+If the time runs out, the tests come before the updates: an update that could
+not end by 01:00 is not started.
+
+### Open
+
+- **Removing old guest versions.** At about 2.5 GiB a version, a week adds more
+  than Chopin has free above its floor. Nothing is removed until the user
+  approves a rule.

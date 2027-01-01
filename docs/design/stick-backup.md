@@ -196,40 +196,67 @@ backups without touching them.
   left".  Anything else stays refused.  The marker is written before the
   `backups` subvolume, so a run stopped later than that is a normal
   later run.
-- **Old backups under a rewritten image**: with no partition 4 in the GPT,
-  the places where one may have started are probed first: `blkid -p` at the
-  first 1 MiB boundary after partition 3 and at 5 GiB, then a scan of each
-  MiB for a btrfs superblock, from 64 MiB before that boundary to 4 GiB past
-  the 5 GiB.  All that is found is named, each with its place.  Any
-  filesystem signature there refuses the run, with nothing
-  written; if it is a btrfs labelled `BKOBACKUP` the message says the old
-  backups are still on the stick and how to mount them read-only.
-  `--wipe-old-backups`, named on the confirm screen, is the only way past.
-  The probe also finds a btrfs by a superblock mirror alone (64 MiB or
-  256 GiB in, its bytenr checked).
-  That was the usual re-flash while partition 4 started right after
-  partition 3: the 2026-12-06 image's tail (padding, backup
-  GPT) runs 0.19 MiB past partition 4's start, over the first superblock,
-  and on the real stick the probe missed it.  The message then says so and
-  gives a copy-off that writes nothing to the stick (a read-only mount
-  can't work: the kernel reads only the first superblock):
+  **One that only looks empty** (added 2027-01-01): a btrfs whose first
+  superblock is damaged gives `blkid` nothing either.  So before such a
+  partition is formatted, its three superblock places (64 KiB, 64 MiB and
+  256 GiB in) are read.  A superblock in any of them, a read error there or in
+  its first MiB, or a `blkid` status other than 0 or 2 stops the run, with
+  `--wipe-old-backups` too.  The message gives `btrfs restore -u 1`, and the
+  way to give the backups up: write the image again, then
+  `--wipe-old-backups`.
+- **Old backups under a rewritten image** (rules of 2027-01-01): with no
+  partition 4 in the GPT, the run looks for what an earlier one left, and
+  names all it finds, each with its place.  Anything found refuses the run,
+  with nothing written; `--wipe-old-backups`, named on the confirm screen, is
+  the only way past.  It looks:
+  - with `blkid -p` at the first 1 MiB boundary after partition 3 and at 5 GiB,
+    for any filesystem;
+  - for a btrfs superblock, by any of its three places (its own place in it
+    checked), at each MiB up to 4 GiB past the 5 GiB.  More than 64 MiB before
+    the end of the image only one labelled `BKOBACKUP` counts;
+  - **in the GPT's backup at the stick's end**, which writing an image leaves:
+    for a btrfs superblock at the start of each partition it lists, however far
+    in.  A partition it names `BKOBACKUP` refuses the run also when no
+    superblock is left, as after a much bigger image, **unless it was never
+    formatted**: a superblock place is there that the image, its tail and
+    1 MiB more did not reach, and every such place is blank.
+
+  **A read error anywhere in this search stops the run**, with
+  `--wipe-old-backups` too.  One bad sector that has nothing to do with backups
+  then makes the stick useless for new ones; a stick that starts to fail is no
+  place for a backup, and the message says to use another.
+- **What the message says of old backups** goes by what is left:
+
+  | Found | It says | Files that came back (btrfs-progs 7.3, 4 files) |
+  |---|---|---|
+  | the first superblock | still on the stick; how to mount them read-only | |
+  | a mirror; at most 13 MiB of the start lost | still on the stick, can most likely be read | 4 (1 and 12 MiB lost) |
+  | a mirror and a copy of the chunk tree; more lost | part is lost, the rest can perhaps be read | 3 (20 and 28 MiB) |
+  | a mirror, no chunk tree (its copies are 21 to 37 MiB in) | btrfs can't open it; only data recovery | 0 (38 and 60 MiB) |
+  | only the old GPT's entry | the same | |
+
+  The chunk tree is looked for, not guessed from sizes: an earlier, bigger
+  image may have taken it.  The copy-off writes nothing to the stick (a
+  read-only mount can't work: the kernel reads only the first superblock):
   `mkdir -p DIR && l=$(losetup -r -f --show -o OFFSET /dev/sdX) &&
   btrfs restore -u 1 $l DIR`, DIR on another disk with the old btrfs's used
   bytes free (Q20 runs it; btrfs restore needs DIR to exist).
-  `--wipe-old-backups` still formats over it, with `mkfs.btrfs -f`.
-  **A bigger image over an old partition 4** (added 2027-01-01): when
-  partition 3 now ends more than 64 MiB past the old start, the first two
-  superblocks are gone.  The one at 256 GiB is looked for from 1 MiB on (so far
-  back only a btrfs labelled `BKOBACKUP` counts).  On a smaller stick
-  nothing of the btrfs can be opened any more, but the GPT's backup at the
-  stick's end, which writing an image leaves, still lists `BKOBACKUP`: that
-  refuses the run too, and the message says that only data recovery could get
-  at what is left.
-  `--wipe-old-backups` also zeroes the older btrfs's superblocks, after
-  partition 4 is made and before it is formatted.  They can lie between the
-  image and 5 GiB, where nothing else overwrites them, and the next image
-  written to the stick would otherwise find those lost backups again.
-  A search that fails stops the run.
+- **`--wipe-old-backups` clears what was found before the partition table is
+  written**: every superblock of each, then its first MiB (so that an ext4 or
+  any other filesystem goes too), never a byte of partitions 1 to 3 or of the
+  image's tail.  Otherwise what lies between the image and 5 GiB, where
+  nothing else overwrites it, would be found again after the next image.
+  Everything is read first and read back after; a failure stops the run with
+  the table as it was.  A power cut is safe at each point:
+
+  | Cut | The next run |
+  |---|---|
+  | before the clearing | refuses as before |
+  | during it | finds what is left (a btrfs's first superblock goes last, so it still opens) and refuses, or finds nothing; `--wipe-old-backups` goes through |
+  | after it, before `sgdisk` | finds nothing, or only the old table's entry, as above |
+  | after `sgdisk`, before the format | finishes a stopped run's partition 4, which holds nothing |
+
+  `mkfs.btrfs` still gets `-f` then.
 - Before the first write: `sgdisk`, `partx`, `mkfs.btrfs` and `btrfs` (and
   the other tools it calls) must all be there.
 - Before writing: `sgdisk --backup` of the table and a copy of sector 0, both

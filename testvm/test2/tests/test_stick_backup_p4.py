@@ -92,7 +92,7 @@ def partitions_block():
     # (part_dev moved to bko-stick-lib with bko-stick-restore, d6b9660c; taken
     # from there and defined again after the lib, so its /sys/ is the fake's)
     funcs = function(LIB.read_text(), "part_dev", "bko-stick-lib")
-    funcs += "".join(function(text, n) for n in ("stick_table", "probe_old", "old_text", "old_copy"))
+    funcs += "".join(function(text, n) for n in ("stick_table", "old_fs", "probe_old", "olds_text", "old_text", "old_copy", "half_check"))
     return head.group(0), funcs, block.group(0)
 
 

@@ -24,8 +24,10 @@ MIB, GIB = 1 << 20, 1 << 30
 SB = (64 << 10, 64 * MIB, 256 * GIB)        # a btrfs's superblock and its mirrors
 IMAGE_END = 1215 * MIB                      # where partition 3 ends: the 2026 images'
 FIVE = 5 * GIB
+CHUNKS = (21 * MIB, 29 * MIB)               # where mkfs.btrfs -m dup puts the chunk tree
 SGDISK = shutil.which("sgdisk", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
 MKFS_BTRFS = shutil.which("mkfs.btrfs", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
+BTRFS = shutil.which("btrfs", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin")
 BLKID_REAL = shutil.which("blkid", path=os.environ.get("PATH", "") + ":/usr/sbin:/sbin") if sys.platform == "linux" else None
 
 BLKID = """#!{python}
@@ -37,10 +39,14 @@ off = int(a[a.index("-O") + 1]) if "-O" in a else 0
 tag, path = a[a.index("-s") + 1], a[-1]
 if "-O" not in a:
     path = "{t}/p4." + tag
+    if os.path.exists("{t}/blkid.rc"):
+        sys.exit(int(open("{t}/blkid.rc").read()))
     if os.path.exists(path):
         print(open(path).read())
         sys.exit(0)
     sys.exit(2)
+if os.path.exists("{t}/blkid.rc"):
+    sys.exit(int(open("{t}/blkid.rc").read()))
 with open(path, "rb") as f:
     f.seek(off + 65536)
     sb = f.read(4096)
@@ -87,6 +93,8 @@ class FirstFiveGiB(unittest.TestCase):
             f.truncate(size)
         at = [(1, 64 * sector, 900 * MIB), (2, 901 * MIB, 4 * MIB), (3, 905 * MIB, image_end - 905 * MIB)]
         rows = [(n, s // sector, z // sector, "x") for n, s, z in at]
+        with open(self.t / "p4.img", "wb") as f:
+            f.truncate(size - p4 if p4 else MIB)
         if p4 is not None:
             rows.append((4, p4 // sector, (size - p4) // sector - 34, name))
         parts = ", ".join(f'{{"node": "/dev/sdz{n}", "start": {s}, "size": {z}, "type": "T", "uuid": "U{n}", "name": "{nm}"}}'
@@ -98,8 +106,8 @@ echo "blockdev $*" >>{self.t}/calls
 case "$1" in --getss) echo {sector} ;; --getsize64) echo {size} ;; esac
 """)
 
-    def put(self, at, data):
-        with open(self.disk, "r+b") as f:
+    def put(self, at, data, to=None):
+        with open(to or self.disk, "r+b") as f:
             f.seek(at)
             f.write(data)
 
@@ -108,7 +116,7 @@ case "$1" in --getss) echo {sector} ;; --getsize64) echo {size} ;; esac
             f.seek(at)
             return f.read(n)
 
-    def old_btrfs(self, at, label="BKOBACKUP", used=3 * GIB, mirrors=(0, 1, 2)):
+    def old_btrfs(self, at, label="BKOBACKUP", used=3 * GIB, mirrors=(0, 1, 2), to=None):
         """The superblocks of a btrfs that starts AT, those of MIRRORS that fit."""
         for m in mirrors:
             if at + SB[m] + 4096 > self.size:
@@ -118,7 +126,35 @@ case "$1" in --getss) echo {sector} ;; --getsize64) echo {size} ;; esac
             sb[64:72] = b"_BHRfS_M"
             sb[0x78:0x80] = used.to_bytes(8, "little")
             sb[0x12b:0x12b + len(label)] = label.encode()
-            self.put(at + SB[m], sb)
+            # The chunk tree: 64 KiB into the system chunk, which has two copies, as mkfs.btrfs puts them.
+            root = CHUNKS[0] + 65536
+            sb[0x58:0x60], sb[0x94:0x98] = root.to_bytes(8, "little"), (16384).to_bytes(4, "little")
+            item = bytes(8) + b"\xe4" + CHUNKS[0].to_bytes(8, "little") + (8 * MIB).to_bytes(8, "little") + bytes(36) + b"\2\0\0\0"
+            item += b"".join(bytes(8) + c.to_bytes(8, "little") + bytes(16) for c in CHUNKS)
+            sb[0xa0:0xa4] = len(item).to_bytes(4, "little")
+            sb[0x32b:0x32b + len(item)] = item
+            self.put(at + SB[m], sb, to)
+        for c in CHUNKS:
+            self.put(at + c + 65536, bytes(0x30) + (CHUNKS[0] + 65536).to_bytes(8, "little") + bytes(45), to)
+
+    def bad_spots(self, *spots, write=()):
+        """Reads of the bytes at SPOTS fail, and writes to those at WRITE, in the script's Python."""
+        d = self.t / "faulty"
+        d.mkdir(exist_ok=True)
+        (d / "sitecustomize.py").write_text(f"""import errno, os
+pread, pwrite = os.pread, os.pwrite
+def r(fd, n, at):
+    if any(at <= b < at + n for b in {spots!r}):
+        raise OSError(errno.EIO, "Input/output error")
+    return pread(fd, n, at)
+def w(fd, data, at):
+    if any(at <= b < at + len(data) for b in {tuple(write)!r}):
+        raise OSError(errno.EIO, "Input/output error")
+    return pwrite(fd, data, at)
+os.pread, os.pwrite = r, w
+""")
+        (self.bin / "python3").unlink()
+        exe(self.bin / "python3", f'#!/bin/sh\nPYTHONDONTWRITEBYTECODE=1 PYTHONPATH={d} exec {sys.executable} "$@"\n')
 
     def old_gpt(self, p4, name="BKOBACKUP"):
         """The grown stick's own GPT backup at its end, which lists a partition 4 at P4."""
@@ -129,7 +165,9 @@ case "$1" in --getss) echo {sector} ;; --getsize64) echo {size} ;; esac
         head[72:80] = (table // ss).to_bytes(8, "little")
         head[80:84], head[84:88] = (128).to_bytes(4, "little"), (128).to_bytes(4, "little")
         e = 3 * 128
+        entries[e:e + 16] = b"T" * 16
         entries[e + 32:e + 40] = (p4 // ss).to_bytes(8, "little")
+        entries[e + 40:e + 48] = (table // ss - 1).to_bytes(8, "little")
         entries[e + 56:e + 56 + 2 * len(name)] = name.encode("utf-16-le")
         self.put(table, entries)
         self.put(self.size - ss, head)
@@ -145,7 +183,8 @@ case "$1" in --getss) echo {sector} ;; --getsize64) echo {size} ;; esac
 LOG=$WORK/run.log LOGDIR=$WORK STEP=starting REASON=
 STICK=sdz cfg_no=3 WIPE={wipe} STICK_ID=S1
 release_store_mounts() {{ :; }}
-{block_funcs}{''.join(function(text, n) for n in funcs)}{body}
+{block_funcs}{''.join(function(text, n) for n in funcs)}part_dev() {{ echo {t}/p4.img; }}
+{body}
 """
         script = re.sub(r"/dev/\$STICK\b", str(self.disk), script).replace("/sys/", f"{t}/sys/")
         exe(t / "block.sh", script)
@@ -284,14 +323,14 @@ release_store_mounts() {{ :; }}
                 self.assertNotIn("It also holds", why)
 
     def test_only_the_mirror_is_left(self):
-        # The image's tail over the first superblock; a smaller image's partition 4, up to
-        # 64 MiB before the end of this one; and a tail over the superblock at 5 GiB.
-        for at in (IMAGE_END, IMAGE_END - 20 * MIB, IMAGE_END - 63 * MIB, FIVE):
+        # The image's tail over the first superblock; a smaller image's partition 4, just
+        # before the end of this one; and a tail over the superblock at 5 GiB.
+        for at in (IMAGE_END, IMAGE_END - 12 * MIB, FIVE):
             with self.subTest(at=at):
                 self.stick(64 * GIB)
                 self.old_btrfs(at, mirrors=(1,))
                 why = self.refused()
-                self.assertIn(f"at byte {at}, which the stick's partition table no longer lists: the image was written", why)
+                self.assertIn(f"at byte {at}, which the stick's partition table no longer lists: an image was written", why)
                 self.assertRegex(why, r"To copy its files off first \(this writes nothing to the stick\): mkdir -p DIR && "
                                       rf"l=\$\(losetup -r -f --show -o {at} \S+\) && btrfs restore -u 1 \$l DIR, with DIR .* that has 3 GiB free")
 
@@ -309,7 +348,8 @@ release_store_mounts() {{ :; }}
         self.old_btrfs(IMAGE_END)
         why = self.refused()
         self.assertIn(f"at byte {IMAGE_END}, ", why)
-        self.assertIn("btrfs restore -u 2 ", why)
+        self.assertIn("over its first 2048 MiB", why)
+        self.assertIn("btrfs can't open it any more", why)
         # On a small one only the partition table at the stick's end tells.
         self.stick(64 * GIB, image_end=IMAGE_END + 2 * GIB)
         self.old_btrfs(IMAGE_END, mirrors=())
@@ -324,13 +364,18 @@ release_store_mounts() {{ :; }}
         self.assertIn(f"at byte {FIVE}, which only the old partition table", self.refused())
         self.stick(64 * GIB, image_end=FIVE + 20 * MIB)
         self.old_btrfs(FIVE, mirrors=(1,))
-        self.assertIn(f"at byte {FIVE}, which the stick's partition table no longer lists: the image was written", self.refused())
+        self.assertIn(f"at byte {FIVE}, which the stick's partition table no longer lists: an image was written", self.refused())
 
     def test_the_old_table_alone_names_no_backups_that_never_were(self):
-        # A first run stopped before the format, then the image again: nothing lost.
-        self.stick(64 * GIB)
-        self.old_gpt(FIVE)
-        self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=0")
+        # A first run stopped before the format (or bs1-d7's emptied partition), then the
+        # image again: a superblock place the image can't have reached is blank.
+        for at in (IMAGE_END, FIVE):
+            self.stick(64 * GIB)
+            self.old_gpt(at)
+            self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=0")
+        # Not blank: a bigger image was there in between, and took the superblocks.
+        self.put(FIVE + SB[1], b"squashfs")
+        self.assertIn(f"(named BKOBACKUP) at byte {FIVE}, which only the old partition table", self.refused())
         # Another name isn't bko-stick-backup's; what the old table lists is told once.
         self.stick(64 * GIB, image_end=3 * GIB)
         self.old_gpt(IMAGE_END, "DATA")
@@ -340,12 +385,129 @@ release_store_mounts() {{ :; }}
         self.old_gpt(FIVE)
         self.assertNotIn("It also holds", self.refused())
 
+    def test_the_old_table_tells_unless_a_place_the_image_did_not_reach_is_blank(self):
+        # The image ends where the second superblock was, or a little before it, its tail over it.
+        for end in (IMAGE_END + 64 * MIB, IMAGE_END + 64 * MIB + 4096, IMAGE_END + 64 * MIB - 4096, IMAGE_END + 63 * MIB + 4096):
+            with self.subTest(end=end):
+                self.stick(64 * GIB, image_end=end)
+                self.old_gpt(IMAGE_END)
+                self.assertIn(f"at byte {IMAGE_END}, which only the old partition table", self.refused())
+                self.passes(f"first={FIVE} ", wipe="yes")
+        # The image's own GPT backup tells where its tail ends.
+        self.stick(64 * GIB, image_end=IMAGE_END + 50 * MIB)
+        self.old_gpt(IMAGE_END)
+        self.passes(f"first={FIVE} ")
+        self.put(512, b"EFI PART" + bytes(24) + ((IMAGE_END + 64 * MIB) // 512).to_bytes(8, "little"))
+        self.assertIn(f"at byte {IMAGE_END}, which only the old partition table", self.refused())
+
+    def test_the_old_table_leads_to_backups_anywhere(self):
+        for at in (16 * GIB, 16 * GIB + 512, 40 * GIB):
+            for mirrors in ((0, 1), (1,)):
+                with self.subTest(at=at, mirrors=mirrors):
+                    self.stick(64 * GIB)
+                    self.old_gpt(at)
+                    self.old_btrfs(at, mirrors=mirrors)
+                    self.assertIn(f"(labelled BKOBACKUP) at byte {at}, which the stick's partition table no longer lists", self.refused())
+        # Whatever the partition is named; and both superblocks lost, the name is enough.
+        self.stick(64 * GIB)
+        self.old_gpt(16 * GIB, "DATA")
+        self.old_btrfs(16 * GIB)
+        self.assertIn(f"at byte {16 * GIB}, ", self.refused())
+        self.stick(64 * GIB)
+        self.old_gpt(16 * GIB)
+        self.put(16 * GIB + SB[0], b"junk")
+        self.assertIn(f"at byte {16 * GIB}, which only the old", self.refused())
+
+    def test_the_words_go_by_how_much_is_lost(self):
+        # The image's end over the first LOST bytes of it: the chunk tree's copies are at 21 and 29 MiB.
+        for lost, want, command in ((12, "can most likely be read through", True), (20, "can perhaps be read through", True),
+                                    (28, "can perhaps be read through", True), (38, "btrfs can't open it any more", False),
+                                    (60, "btrfs can't open it any more", False)):
+            with self.subTest(lost=lost):
+                self.stick(64 * GIB)
+                self.old_btrfs(IMAGE_END - lost * MIB, mirrors=(1,))
+                why = self.refused()
+                self.assertIn(f"over its first {lost} MiB", why)
+                self.assertIn(want, why)
+                self.assertEqual(f"btrfs restore{'' if lost == 12 else ' -i'} -u 1 " in why, command)
+                self.assertEqual("STILL ON THE STICK" in why, lost == 12)
+        # Lost to an earlier, bigger image: what is there decides, not this image's end.
+        self.stick(64 * GIB)
+        self.old_btrfs(FIVE, mirrors=(1,))
+        for c in CHUNKS:
+            self.put(FIVE + c + 65536, bytes(4096))
+        self.assertIn("btrfs can't open it any more", self.refused())
+
+    # ---- what can't be read ------------------------------------------------------
+
+    def test_a_read_error_in_the_search_stops_it(self):
+        for what, at in (("the old table's header", 64 * GIB - 512), ("the old table", 64 * GIB - 512 - 128 * 128 + 384),
+                         ("a superblock's place", FIVE + SB[0]), ("its mirror's place", FIVE + SB[1]),
+                         ("where blkid looks", IMAGE_END + 1024), ("the image's own GPT", 512),
+                         ("a place of no other interest", 3 * GIB + SB[0])):
+            for wipe in ("no", "yes"):
+                with self.subTest(what=what, wipe=wipe):
+                    self.stick(64 * GIB)
+                    self.old_gpt(FIVE)
+                    self.bad_spots(at)
+                    why = self.refused(wipe=wipe)
+                    self.assertIn("the stick can't be read near byte ", why)
+                    self.assertIn("can't tell whether older backups are there", why)
+                    self.assertIn("also with --wipe-old-backups.  Use another stick", why)
+        # What is found is told all the same.  A bad spot nothing looks at stops nothing.
+        self.stick(64 * GIB)
+        self.old_btrfs(FIVE)
+        self.bad_spots(3 * GIB + SB[0])
+        self.assertIn(f"But the stick holds an earlier bko-stick-backup partition's btrfs (labelled BKOBACKUP) at byte {FIVE}", self.refused())
+        self.stick(64 * GIB)
+        self.bad_spots(3 * GIB + 300000)
+        self.passes(f"first={FIVE} ")
+
+    def test_blkids_own_failures(self):
+        self.stick(64 * GIB)
+        (self.t / "blkid.rc").write_text("4")
+        for wipe in ("no", "yes"):
+            self.assertIn("blkid ends with status 4", self.refused(wipe=wipe))
+        (self.t / "blkid.rc").write_text("8")       # more than one file system's signs
+        self.assertIn(f"a file system (unclear) at byte {FIVE}, where partition 4 would go", self.refused())
+        self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=2", wipe="yes")
+
+    def test_a_partition_4_that_looks_empty_may_hold_backups(self):
+        for at in (IMAGE_END, FIVE):
+            for mirrors in ((1,), (2,), (1, 2), (0,)):      # (0: blkid sees nothing in a damaged one)
+                for wipe in ("no", "yes"):
+                    with self.subTest(at=at, mirrors=mirrors, wipe=wipe):
+                        self.stick(300 * GIB, p4=at)
+                        self.p4()
+                        self.old_btrfs(0, mirrors=mirrors, to=self.t / "p4.img")
+                        why = self.refused(wipe=wipe)
+                        self.assertIn("holds a btrfs whose first superblock is damaged.  There may be BACKUPS on it, so this doesn't format it", why)
+                        self.assertIn("write the image to the stick again, and then run this with --wipe-old-backups", why)
+                        self.assertEqual(f"btrfs restore -u {mirrors[0]} {self.t}/p4.img DIR" in why, mirrors != (0,))
+            for spot in (1024, *SB):
+                with self.subTest(at=at, spot=spot):
+                    self.stick(300 * GIB, p4=at)
+                    self.p4()
+                    self.bad_spots(spot)
+                    self.assertIn("so this can't tell whether it holds backups, and doesn't format it", self.refused())
+            self.bad_spots()
+            for rc in (4, 8):
+                with self.subTest(at=at, rc=rc):
+                    self.stick(300 * GIB, p4=at)
+                    (self.t / "blkid.rc").write_text(str(rc))
+                    self.assertIn(f"blkid ends with status {rc}).  It may hold older backups", self.refused())
+                    (self.t / "blkid.rc").unlink()
+        # Something old and unrelated in it, no superblock: a stopped run's, as before.
+        self.stick(64 * GIB, p4=FIVE)
+        self.put(SB[1], b"photos" * 99, to=self.t / "p4.img")
+        self.passes(f"first={FIVE} room={59 * GIB - 34 * 512 - MIB} new=no half=nofs olds=0")
+
     def test_other_file_systems(self):
         for at, place in ((IMAGE_END, "after the image's partitions"), (FIVE, "where partition 4 would go")):
             with self.subTest(at=at):
                 self.stick(64 * GIB)
                 self.put(at + 1024 + 56, b"\x53\xef")
-                self.assertIn(f"the stick holds a ext4 filesystem at byte {at}, {place}.  This won't format over it.", self.refused())
+                self.assertIn(f"the stick holds a file system (ext4) at byte {at}, {place}.", self.refused())
         # A btrfs from before the stick was a BackOtter stick, by its mirror at 256 GiB
         # alone: not backups, and no reason to stop.
         self.stick(300 * GIB)
@@ -368,7 +530,13 @@ release_store_mounts() {{ :; }}
         self.assertEqual(r.returncode, 1)
         self.assertIn("STOPPED: can't look for older backups", r.stdout)
 
-    # ---- after --wipe-old-backups -------------------------------------------------
+    # ---- --wipe-old-backups -------------------------------------------------------
+
+    def wipe(self, olds, image_end=IMAGE_END, sector=512):
+        """forget_olds alone, on OLDS."""
+        rows = " ".join(f'"{at} {what} - 0 0 ok 0"' for at, what in olds)
+        return self.sh(f"SECTOR={sector} total={self.size // sector} last_end={image_end // sector}\nOLDS=({rows})\nforget_olds\necho CLEARED\n",
+                       wipe="yes", funcs=("forget_olds",))
 
     def test_wiped_backups_arent_found_again(self):
         # Partition 4 starts past an older one's superblocks, so mkfs.btrfs leaves those.
@@ -377,11 +545,125 @@ release_store_mounts() {{ :; }}
         self.old_btrfs(IMAGE_END - 20 * MIB, mirrors=(0, 1))    # its first one: the image's bytes now
         under = self.get(IMAGE_END - 20 * MIB + SB[0])
         self.passes(f"first={FIVE} room={295 * GIB - MIB} new=yes half= olds=2", wipe="yes",
-                    more="must forget_olds\n", funcs=("forget_olds",))
+                    more="forget_olds\n", funcs=("forget_olds",))
         for m in SB:
             self.assertEqual(self.get(IMAGE_END + m), bytes(4096))
         self.assertEqual(self.get(IMAGE_END - 20 * MIB + SB[0]), under, "a byte of the image's partitions was written")
         self.passes(f"first={FIVE} room={295 * GIB - MIB} new=yes half= olds=0")
+
+    def test_any_other_file_system_is_cleared_too(self):
+        for at in (IMAGE_END, FIVE):
+            with self.subTest(at=at):
+                self.stick(64 * GIB)
+                self.put(IMAGE_END - 4096, b"i" * 4096)
+                self.put(at + 1024 + 56, b"\x53\xef")
+                self.put(at + MIB, b"next")
+                self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=1", wipe="yes",
+                            more="forget_olds\n", funcs=("forget_olds",))
+                self.assertEqual(self.get(at, MIB), bytes(MIB))
+                self.assertEqual(self.get(at + MIB, 4), b"next")
+                self.assertEqual(self.get(IMAGE_END - 4096), b"i" * 4096, "a byte of the image's partitions was written")
+                self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=0")
+        # The image's tail, past its partitions (its GPT's backup), stays: the table is not written yet.
+        self.stick(64 * GIB)
+        self.put(512, b"EFI PART" + bytes(24) + (IMAGE_END // 512 + 400).to_bytes(8, "little"))
+        self.put(IMAGE_END, b"t" * 401 * 512 + b"old")
+        self.assertIn("CLEARED", self.wipe([(IMAGE_END, "xfs")]).stdout)
+        self.assertEqual(self.get(IMAGE_END, 401 * 512 + 3), b"t" * 401 * 512 + bytes(3))
+        # Still seen after that: stopped.
+        self.put(IMAGE_END + 1024 + 56, b"\x53\xef")
+        r = self.wipe([(IMAGE_END, "ext4")])
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is still found after it was cleared.  The stick's partition table is as it was", r.stdout)
+
+    def test_what_cant_be_cleared_stops_it_before_the_table(self):
+        for kind in ("read", "write"):
+            for m in (0, 1):
+                with self.subTest(kind=kind, m=m):
+                    self.stick(64 * GIB)
+                    self.old_btrfs(IMAGE_END)
+                    self.bad_spots(*([IMAGE_END + SB[m]] if kind == "read" else []), write=[IMAGE_END + SB[m]] if kind == "write" else [])
+                    r = self.wipe([(IMAGE_END, "btrfs")])
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn("STOPPED: can't clear the older backups: the stick ", r.stdout)
+                    self.assertIn("The stick's partition table is as it was", r.stdout)
+                    # A read error comes before the first write; the first superblock is the last to go.
+                    self.assertNotEqual(self.get(IMAGE_END + SB[0]), bytes(4096))
+                    self.assertEqual(self.get(IMAGE_END + SB[1]) == bytes(4096), (kind, m) == ("write", 0))
+
+    def test_the_old_ones_are_cleared_before_the_table_is_written(self):
+        text = SCRIPT.read_text()
+        m = re.search(r"^mkfs_opts=\(.*?^    add_p4\n", text, re.M | re.S)
+        self.assertIsNotNone(m, "the step that adds partition 4 moved")
+        body = partitions_block()[2] + "add_p4() { echo TABLE; exit 7; }\n" + m.group(0) + "fi\n"
+        self.stick(64 * GIB)
+        self.old_btrfs(IMAGE_END)
+        r = self.sh(body, wipe="yes", funcs=("forget_olds",))
+        self.assertEqual((r.returncode, "\nTABLE\n" in r.stdout), (7, True), r.stdout)
+        self.assertEqual(self.get(IMAGE_END + SB[0]) + self.get(IMAGE_END + SB[1]), bytes(8192))
+        self.old_btrfs(IMAGE_END)
+        self.bad_spots(write=[IMAGE_END + SB[1]])
+        r = self.sh(body, wipe="yes", funcs=("forget_olds",))
+        self.assertEqual((r.returncode, "TABLE" in r.stdout), (1, False), r.stdout)
+        # The formatting comes after both.
+        self.assertLess(m.end(), text.index('must mkfs.btrfs "${mkfs_opts[@]}"'))
+
+    def test_a_power_cut_at_any_point_leaves_a_stick_that_a_run_can_finish(self):
+        # An older one before partition 4's place, one in it, one under the image, and an ext4.
+        layouts = {
+            "before": (IMAGE_END, lambda: self.old_btrfs(IMAGE_END)),
+            "in place": (FIVE, lambda: self.old_btrfs(FIVE)),
+            "under": (IMAGE_END - 20 * MIB, lambda: self.old_btrfs(IMAGE_END - 20 * MIB, mirrors=(1, 2))),
+            "ext4": (FIVE, lambda: self.put(FIVE + 1024 + 56, b"\x53\xef")),
+            "only listed": (IMAGE_END - 200 * MIB, lambda: None),
+        }
+        for name, (at, make) in layouts.items():
+            for cut in range(6):        # after this many writes of forget_olds
+                with self.subTest(layout=name, cut=cut):
+                    self.stick(300 * GIB)
+                    self.bad_spots()
+                    make()
+                    if name != "ext4":
+                        self.old_gpt(at)
+                    d = self.t / "faulty/sitecustomize.py"
+                    whole = d.read_text()
+                    d.write_text(whole + f"""
+left = [{cut}]
+def cut(fd, data, at):
+    if not left[0]:
+        os._exit(99)
+    left[0] -= 1
+    return pwrite(fd, data, at)
+os.pwrite = cut
+""")
+                    r = self.block(wipe="yes", more="forget_olds\n", funcs=("forget_olds",))
+                    done = r.returncode == 0
+                    d.write_text(whole)
+                    # A btrfs that is still found opens as it did: its first superblock goes last.
+                    if name in ("before", "in place") and cut and not done and self.get(at + SB[1]) != bytes(4096):
+                        self.assertNotEqual(self.get(at + SB[0]), bytes(4096))
+                    # Run again without the option: it refuses, or there is nothing left to lose.
+                    r = self.block()
+                    if r.returncode:
+                        self.assertIn("run again with --wipe-old-backups", r.stdout)
+                    else:
+                        self.assertIn(" olds=0", r.stdout)
+                    # With it: always through, and then nothing is found but what the old table says.
+                    self.assertIn(" new=yes ", self.passes(f"first={FIVE} ", wipe="yes", more="forget_olds\n", funcs=("forget_olds",)))
+                    self.old_gpt(FIVE)      # sgdisk's table, at the stick's end too
+                    self.passes(f"first={FIVE} room={295 * GIB - MIB} new=yes half= olds=0")
+                    # A cut after sgdisk: partition 4 is there, its bytes the stick's.
+                    self.stick_p4_from_disk()
+                    self.passes(f"first={FIVE} room={295 * GIB - 34 * 512 - MIB} new=no half=nofs olds=0")
+                if done:
+                    break
+
+    def stick_p4_from_disk(self):
+        """The table gets partition 4 at 5 GiB, which holds what the stick holds there."""
+        keep = {at: self.get(FIVE + at, 1 << 16) for at in (0, *SB)}
+        self.stick(self.size, p4=FIVE)
+        for at, data in keep.items():
+            self.put(at, data, to=self.t / "p4.img")
 
     @unittest.skipUnless(SGDISK, "needs sgdisk")
     def test_sgdisk_makes_it_there(self):
@@ -426,10 +708,66 @@ release_store_mounts() {{ :; }}
                 why = self.refused()
                 self.assertIn(f"at byte {at}, which the stick's partition table no longer lists (was the image", why)
                 self.put(at, bytes(128 << 10))
-                self.assertIn("btrfs restore -u 1 ", self.refused())
+                why = self.refused()
+                self.assertIn("can most likely be read", why)
+                self.assertIn("btrfs restore -u 1 ", why)
                 self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=1", wipe="yes",
-                            more="must forget_olds\n", funcs=("forget_olds",))
+                            more="forget_olds\n", funcs=("forget_olds",))
                 self.passes(f"first={FIVE} room={59 * GIB - MIB} new=yes half= olds=0")
+
+
+    @unittest.skipUnless(MKFS_BTRFS and BLKID_REAL, "needs mkfs.btrfs and util-linux's blkid")
+    def test_a_real_btrfs_with_a_damaged_first_superblock_isnt_formatted(self):
+        small = self.t / "small.img"
+        with open(small, "wb") as f:
+            f.truncate(300 * MIB)
+        subprocess.run([MKFS_BTRFS, "-L", "BKOBACKUP", "-m", "dup", "-d", "single", str(small)], check=True, capture_output=True)
+        (self.bin / "blkid").unlink()
+        os.symlink(BLKID_REAL, self.bin / "blkid")
+        for what, at, data in (("lost", SB[0], bytes(4096)), ("a byte of its checksum", SB[0], b"\xa5\x5a")):
+            with self.subTest(what=what):
+                self.stick(FIVE + 300 * MIB, p4=FIVE)
+                shutil.copyfile(small, self.t / "p4.img")
+                self.put(at, data, to=self.t / "p4.img")
+                seen = subprocess.run([BLKID_REAL, "-p", "-s", "TYPE", "-o", "value", str(self.t / "p4.img")], capture_output=True, text=True)
+                if seen.stdout.strip():     # a blkid that doesn't look at the checksum: no stopped run's either
+                    self.assertEqual(seen.stdout.strip(), "btrfs")
+                    continue
+                self.assertIn("holds a btrfs whose first superblock is damaged", self.refused())
+
+    @unittest.skipUnless(MKFS_BTRFS and BTRFS, "needs btrfs-progs")
+    def test_the_words_match_what_btrfs_restore_brings_back(self):
+        # A real btrfs with files, its first MiBs overwritten as by an image's end.
+        src = self.t / "files"
+        src.mkdir()
+        for n in range(4):
+            (src / f"f{n}").write_bytes(os.urandom(6 * MIB))
+        small = self.t / "small.img"
+        with open(small, "wb") as f:
+            f.truncate(600 * MIB)
+        subprocess.run([MKFS_BTRFS, "-L", "BKOBACKUP", "-m", "dup", "-d", "single", "--rootdir", str(src), str(small)],
+                       check=True, capture_output=True)
+        for lost in (1, 12, 20, 28, 38, 60):
+            with self.subTest(lost=lost):
+                cut = self.t / "cut.img"
+                shutil.copyfile(small, cut)
+                with open(cut, "r+b") as f:
+                    f.write(os.urandom(lost * MIB))
+                out = self.t / f"out{lost}"
+                out.mkdir()
+                subprocess.run([BTRFS, "restore", "-i", "-u", "1", str(cut), str(out)], capture_output=True)
+                good = sum((out / f.name).is_file() and (out / f.name).read_bytes() == f.read_bytes() for f in src.iterdir())
+                self.stick(64 * GIB)
+                self.put(IMAGE_END - lost * MIB, cut.read_bytes())
+                why = self.refused()
+                if os.environ.get("BKO_TEST_SAY"):
+                    print(f"lost {lost} MiB: {good} of 4 files; {why}", file=sys.stderr)
+                if "can most likely be read" in why:
+                    self.assertEqual(good, 4)
+                elif "btrfs can't open it any more" in why:
+                    self.assertEqual(good, 0)
+                else:
+                    self.assertIn("can perhaps be read", why)
 
 
 if __name__ == "__main__":

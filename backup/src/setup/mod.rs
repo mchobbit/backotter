@@ -954,16 +954,31 @@ fn is_under(real: &Path, base: &Path) -> bool {
 
 /// Whether folder REAL, a real path, is on the target mounted at TOP: by
 /// the file system's device when TOP is a mount's root, else (a test's
-/// folder) by its path.
+/// folder) by its path.  A btrfs's subvolumes each have a device number of
+/// their own, so two folders with the same btrfs UUID are on one drive too.
 fn is_on_target(real: &Path, top: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
     let mount_root = dev(top).is_some() && top.parent().and_then(dev) != dev(top);
     if mount_root {
-        dev(real) == dev(top)
+        let same_btrfs = || btrfs_uuid(top).is_some_and(|id| btrfs_uuid(real) == Some(id));
+        dev(real) == dev(top) || same_btrfs()
     } else {
         is_under(real, top)
     }
+}
+
+/// The UUID of the btrfs that folder P is on; None on another file system.
+#[cfg(target_os = "linux")]
+fn btrfs_uuid(p: &Path) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    let folder = std::fs::File::open(p).ok()?;
+    crate::ns::sys::fs_uuid(folder.as_raw_fd()).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn btrfs_uuid(_: &Path) -> Option<String> {
+    None
 }
 
 /// This machine's DMI system UUID and the one the newest snapshot's
@@ -3626,6 +3641,60 @@ esac
         .unwrap_err();
         check_words_file(&tp.join("words"), None, Some(Path::new("/proc"))).unwrap();
         check_words_file(Path::new("/proc/self/words"), None, Some(Path::new("/"))).unwrap();
+    }
+
+    /// A btrfs's subvolumes have device numbers of their own, but are one
+    /// drive: a subvolume in the drive's own mount, and one mounted elsewhere.
+    /// As root only, since it mounts: this test runs itself again in a mount
+    /// namespace, with a small btrfs in a file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn words_files_on_a_btrfs() {
+        const AT: &str = "BKO_BACKUP_BTRFS_TEST_AT";
+        const MAKE: &str = r#"
+            cd "$BKO_BACKUP_BTRFS_TEST_AT"
+            mkdir drive data other
+            truncate -s 200M img img2
+            mkfs.btrfs -q img
+            mkfs.btrfs -q img2
+            mount -o loop img drive
+            mount -o loop img2 other
+            btrfs -q subvolume create drive/@data
+            mkdir drive/folder
+            mount -o subvol=@data "$(findmnt -no SOURCE drive)" data
+            exec "$0" --exact setup::tests::words_files_on_a_btrfs --nocapture"#;
+        if let Some(at) = std::env::var_os(AT) {
+            let at = Path::new(&at);
+            let check = |top: &str, words: &str| {
+                check_words_file(&at.join(words), None, Some(&at.join(top))).map_err(|e| e.exit)
+            };
+            for words in ["drive/words", "drive/folder/words", "drive/@data/words"] {
+                assert_eq!(check("drive", words), Err(Exit::Usage), "{words}");
+            }
+            assert_eq!(check("drive", "data/words"), Err(Exit::Usage));
+            assert_eq!(check("data", "drive/words"), Err(Exit::Usage));
+            // Another btrfs, and no btrfs.
+            assert_eq!(check("drive", "other/words"), Ok(()));
+            assert_eq!(check("drive", "words"), Ok(()));
+            return println!("btrfs: looked at");
+        }
+        let there = |tool: &&str| crate::tool::which(tool).is_some();
+        if bko_holt::sys::euid() != 0 || !["mkfs.btrfs", "btrfs", "unshare"].iter().all(there) {
+            return eprintln!("not root, or no btrfs-progs: not tested on a btrfs");
+        }
+        let t = TempDir::new("bkob-setup-btrfs");
+        let o = std::process::Command::new("unshare")
+            .args(["-m", "sh", "-ec", MAKE])
+            .arg(std::env::current_exe().unwrap())
+            .env(AT, t.path())
+            .env("PATH", crate::tool::PATH)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            o.status.success() && said.contains("btrfs: looked at"),
+            "{o:?}"
+        );
     }
 
     #[test]

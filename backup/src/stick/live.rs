@@ -12,10 +12,11 @@
 use super::find::Disk;
 use super::raw::Taken;
 use super::{Media, SMALL_MAX};
+use crate::store::open_file;
 use bko_holt::mounts::parse_mountinfo;
 use bko_holt::sys::Sys;
 use std::fs::File;
-use std::io::{BufRead, IsTerminal as _, Seek as _, SeekFrom, Write};
+use std::io::{BufRead, IsTerminal as _, Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,9 @@ use tests::fake::{ensure_dir, system, which};
 pub const ISO_DIR: &str = "/run/bko-backup/stick-iso";
 /// Where the config partition is mounted.
 pub const CONFIG_DIR: &str = "/run/bko-backup/stick";
-/// The marker's path on the ISO 9660.
-pub const MARKER: &str = ".disk/backotter.json";
+/// The marker's folder on the ISO 9660, and its name there.
+const MARKER_DIR: &str = ".disk";
+const MARKER: &str = "backotter.json";
 
 /// bko-holt's options to write the config partition (holt/src/stick/boot.rs).
 pub const RW_OPTIONS: &str = "flush,nosuid,nodev,noexec";
@@ -109,20 +111,32 @@ fn first_of(names: &[&'static str]) -> Result<&'static str, String> {
         .ok_or_else(|| format!("{} isn't installed (dosfstools)", names.join(" or ")))
 }
 
-/// The marker on the ISO 9660 mounted at ISO; None when it can't be looked
-/// at, whatever the error: as a rule there is no such file.
+/// The marker on the ISO 9660 mounted at ISO; None when there is no such
+/// file.  The stick may be anyone's: only a plain file in a real folder is
+/// opened (a FIFO's open may never end, a link may lead to the machine's own
+/// `/dev/zero`), and no more than `SMALL_MAX` of it is read.
 fn read_marker(iso: &Path) -> Result<Option<String>, String> {
-    // autorewritten
-    let path = iso.join(MARKER);
-    let Ok(md) = std::fs::metadata(&path) else {
+    let folder = iso.join(MARKER_DIR);
+    match std::fs::symlink_metadata(&folder) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(format!("/{MARKER_DIR} is a link or a file, not a folder")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("/{MARKER_DIR}: {e}")),
+    }
+    let shown = format!("/{MARKER_DIR}/{MARKER}");
+    let Some(file) = open_file(&folder.join(MARKER), Path::new(&shown))? else {
         return Ok(None);
     };
-    if md.len() > SMALL_MAX {
-        return Err(format!("/{MARKER} is {} bytes", md.len()));
+    let mut bytes = Vec::new();
+    file.take(SMALL_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if bytes.len() as u64 > SMALL_MAX {
+        return Err(format!("{shown} is over {SMALL_MAX} bytes"));
     }
-    std::fs::read_to_string(&path)
+    String::from_utf8(bytes)
         .map(Some)
-        .map_err(|e| format!("/{MARKER}: {e}"))
+        .map_err(|e| format!("{shown}: {e}"))
 }
 
 /// A device number as sysfs writes it (`M:N`), from Linux's `dev_t`: the
@@ -546,13 +560,11 @@ mod tests {
         "60s umount|--|/run/bko-backup/stick-iso",
     ];
 
-    /// Nothing is mounted over the fakes, so there is no marker to read.
+    /// (`boxed` has the mounts that work: what is read then is the machine's
+    /// own `/run/bko-backup`, which may be there.)
     #[test]
-    fn the_iso_mounted_only_to_read_the_marker() {
+    fn an_iso_that_isnt_mounted_isnt_unmounted() {
         let marker = |live: &mut Live| live.marker(DEV);
-        check(&[], marker, Ok(None), &ISO);
-        check(&[OK, OK, NONE], marker, Err("none"), &ISO);
-        // The mount fails: no umount.
         check(&[OK, NONE], marker, Err("none"), &ISO[..2]);
     }
 
@@ -603,10 +615,53 @@ mod tests {
         assert_eq!(read(b" {}\n"), Ok(Some(" {}\n".into())));
         let most = " ".repeat(65536);
         assert!(read(most.as_bytes()) == Ok(Some(most)), "65536 bytes");
-        let why = "/.disk/backotter.json is 65537 bytes";
+        let why = "/.disk/backotter.json is over 65536 bytes";
         assert_eq!(read(" ".repeat(65537).as_bytes()), Err(why.into()));
         let why = read(b"\xff").unwrap_err();
         assert!(why.starts_with("/.disk/backotter.json: "), "{why}");
+    }
+
+    /// Anyone can make a stick: one whose marker is a link (to `/dev/zero`,
+    /// say) or a FIFO is refused, and nothing is opened that never ends.
+    #[test]
+    fn a_marker_is_a_plain_file_in_a_real_folder() {
+        use std::os::unix::fs::symlink;
+        let iso = TempDir::new("bko-backup-live");
+        let folder = iso.path().join(MARKER_DIR);
+        let file = folder.join(MARKER);
+        // In a thread: a read that hangs fails the test, and no more.
+        let read = || {
+            let (tell, told) = std::sync::mpsc::channel();
+            let at = iso.path().to_path_buf();
+            std::thread::spawn(move || tell.send(read_marker(&at)));
+            told.recv_timeout(Duration::from_secs(20))
+                .expect("the read hangs")
+        };
+        let refused = |why: &str| assert_eq!(read(), Err(why.into()));
+
+        std::fs::create_dir(&folder).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        refused("/.disk/backotter.json isn't a plain file");
+        std::fs::remove_file(&file).unwrap();
+
+        // (Not /dev/zero itself: without the check, this would fill the memory.)
+        std::fs::write(iso.path().join("other"), "{}").unwrap();
+        for to in ["/dev/null", "../other", "/none/such"] {
+            symlink(to, &file).unwrap();
+            refused("/.disk/backotter.json is a symbolic link");
+            std::fs::remove_file(&file).unwrap();
+        }
+        std::fs::create_dir(&file).unwrap();
+        refused("/.disk/backotter.json isn't a plain file");
+        std::fs::remove_dir(&file).unwrap();
+
+        // A good marker, but in a folder that a link leads to.
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(read(), Ok(Some("{}".into())));
+        std::fs::rename(&folder, iso.path().join("moved")).unwrap();
+        symlink("moved", &folder).unwrap();
+        refused("/.disk is a link or a file, not a folder");
     }
 
     #[test]
@@ -867,8 +922,8 @@ mod tests {
         }
         let test = std::env::current_exe().unwrap();
         let bwrap = |run: &str| {
-            let options = "--unshare-all --dir /run/bko-backup/stick-iso/.disk --ro-bind /usr /usr \
-                --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind";
+            let options = "--unshare-all --proc /proc --dir /run/bko-backup/stick-iso/.disk \
+                --ro-bind /usr /usr --ro-bind-try /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind";
             let mut bwrap = std::process::Command::new("bwrap");
             bwrap.args(options.split(' ')).arg(&test).arg("/live-test");
             bwrap.args(run.split(' ')).output()
@@ -882,7 +937,7 @@ mod tests {
         assert!(!said.contains("Sure?"), "asked without a terminal: {said}");
     }
 
-    /// `in_a_box`'s part in the box: an ordinary file is the marker.
+    /// `in_a_box`'s part in the box: no marker, then an ordinary file as it.
     fn boxed() {
         // autorewritten
         assert!(
@@ -890,12 +945,15 @@ mod tests {
             "yes without a terminal"
         );
         let marker = |live: &mut Live| live.marker(DEV);
+        // Nothing is mounted over the fakes, so there is no marker to read.
+        check(&[], marker, Ok(None), &ISO);
+        check(&[OK, OK, NONE], marker, Err("none"), &ISO);
         let file = "/run/bko-backup/stick-iso/.disk/backotter.json";
         std::fs::write(file, "{}").unwrap();
         check(&[], marker, Ok(Some("{}".into())), &ISO);
         // The read's error is said, not the umount's.
         std::fs::write(file, " ".repeat(65537)).unwrap();
-        let why = "/.disk/backotter.json is 65537 bytes";
+        let why = "/.disk/backotter.json is over 65536 bytes";
         check(&[OK, OK, NONE], marker, Err(why), &ISO);
     }
 }

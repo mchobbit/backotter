@@ -654,9 +654,10 @@ root).*  Where this section left it open:
   take an earlier key away: `key remove` isn't driven).  With an answers
   file, `recovery_words_file` (a new 0600 file, in a folder that is
   there, neither under `/run/bko-backup` nor on the target's file
-  system) gets the words and the type-back is skipped; at a terminal,
-  the words go off the screen (scroll-back too) before two are typed
-  back, three tries, and the words typed back go off it after.
+  system, on a btrfs in any of its subvolumes) gets the words and the
+  type-back is skipped; at a terminal, the words go off the screen
+  (scroll-back too) before two are typed back, three tries, and the words
+  typed back go off it after.
 - Hooks (step 10): built in BB9 (see "Hooks", Built (BB9)).
 - Step 11: the service runs
   `/usr/bin/env /usr/local/lib/backotter/bko-backup run`
@@ -2732,8 +2733,10 @@ a stick plugged in.)*  Where this spec left it open:
 - Finding: every whole disk in `/sys/block` with a `device` (loop, zram
   and the like only when `--allow-fixed-disk` names them); partition 1
   an ISO 9660 by udev's `ID_FS_TYPE` or its `CD001` at byte 32769, then
-  mounted read-only at `/run/bko-backup/stick-iso` for the marker; a
-  marker whose `platform` isn't `linux` refused (`not_linux`).  The
+  mounted read-only at `/run/bko-backup/stick-iso` for the marker (only
+  a plain file of at most 64 KiB in a real folder is read: a link, a FIFO
+  or an error there makes the disk `unreadable`); a marker whose
+  `platform` isn't `linux` refused (`not_linux`).  The
   config partition is read by bko-holt's FAT reader off its device,
   nothing mounted: serial (case aside), the boot sector's or the root
   directory's label, `stick.json` a `backotter-stick` of the marker's

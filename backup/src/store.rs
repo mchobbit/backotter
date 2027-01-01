@@ -186,8 +186,9 @@ fn kind_error(m: &std::fs::Metadata, shown: &Path, want: &str) -> String {
     }
 }
 
-/// The plain file at P, open for reading; None when nothing is there.
-fn open_file(p: &Path, shown: &Path) -> Result<Option<File>, String> {
+/// The plain file at P, open for reading; None when nothing is there.  Only
+/// P's last component is held to be no link.
+pub(crate) fn open_file(p: &Path, shown: &Path) -> Result<Option<File>, String> {
     let Some((f, m)) = open_path(p, shown)? else {
         return Ok(None);
     };

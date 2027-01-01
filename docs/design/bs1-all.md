@@ -220,6 +220,16 @@ Per row, rows.json's `unlock` says which way:
   cycle refuses.
 - `none`: no LUKS.
 
+A drive of ext4 isn't enough for every family (Void, 2027-01-01). mybig512 was
+XFS, and the old runs' own unlock script (`bs1-unlock-key`: families D, E, P and
+Z) mounts the drive with the type recorded at the adopt, `mount -t xfs`. On the
+lane's ext4 drive that fails, and the boot asks. Families S and G found the key
+(Aeon, Gentoo and Guix, same run). `lib-void-zbm` is `attended` since, and has
+no B: its backup, from before phase 1 refused that, has no files of its second
+boot environment, which comes back empty. The D, E and P rows are unchanged, and
+will ask at the restored boot: each one's record says `fstype=xfs` (its SHA-256
+in the backup's manifest), and PikaOS didn't answer in the same run.
+
 Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
 can't read ext4 the prompt shows and the row parks (rows.json's note).
 
@@ -365,8 +375,8 @@ many rows of each lane need a person.
   typed at the first boot only), Parrot (every boot; here, not on g3, where
   its login screen hangs from the second boot on, restored or not:
   docs/design/parrot.md); then Aeon, the canary (the newest L, the first
-  `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
-  systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
+  `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM (typed once
+  at A since 2027-01-01, so in the first block now), Gentoo systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
   restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
   Artix OpenRC); KDE Linux (its own run, drive unlock); the plain ones;
   Gentoo OpenRC btrfs last. Guix LUKS goes right after Alpine, before Aeon

@@ -945,6 +945,8 @@ case $layout_rc:$n in
        tail -n 5 "$ATTEMPT/layout-compare.err" | sed 's/^/        /' | tee -a "$LOG" ;;
 esac
 layout_out="the layout comparison with the source's dump: $layout_out"
+unbacked=$(sed -n 's/^allowed: a boot environment that the backup has no files of: //p' "$ATTEMPT/layout-compare.txt")
+[[ -z $unbacked ]] || not_applicable "the files of every boot environment: the backup has none of $unbacked"
 if [[ $LAYOUT == check ]]; then check "$layout_out" test "$layout_rc" = 0
 else [[ $layout_rc -eq 0 ]] || layout_out+="; a note, which stops nothing"
     say "  note  $layout_out"

@@ -200,19 +200,19 @@
    "run": "void-20261119-133257",
    "origin_serial": "S7XMNF0Y787118",
    "lane": "a100",
-   "attended": false,
-   "unlock": "mybig512-label",
+   "attended": true,
+   "unlock": "attended",
    "extra_checks": [
     "zpool",
     "zbm-bes"
    ],
    "est_min": 25,
-   "notes": "The older BE isn't booted (Decision 4). ZBM reads the key from the drive by label: ext4 p4 relabelled mybig512 (bs1-luks LUKS_MODULES carry ext4).",
-   "mode": "cycle",
+   "notes": "Typed once, at A's restored boot: the run's ZFSBootMenu hook mounts the drive as xfs (mybig512 was xfs), and the lane's drive is ext4 (2027-01-01). Needs the a100's own key to be mybig512's, as it is: phase2 refuses another than the backup's /etc/zfs/zroot.key. A only: the backup, from before phase 1 refused it, has no files of the other BE, void-6.18, which comes back empty; and phase 1 would refuse B for that BE. The older BE isn't booted (Decision 4).",
+   "mode": "steps",
    "halves": [
-    "A",
-    "B"
+    "A"
    ],
+   "prompts": 1,
    "table_row": 14,
    "import": "copy"
   },

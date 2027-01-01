@@ -4454,7 +4454,10 @@ stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
 `LoaderConfigTimeout`); a source that ran an older kernel or loader than the
 one it had installed; a ZFS vdev's other name; a swap with a random key;
 VitruvianOS's own GRUB menu, which load makes Debian's (approved for that system:
-docs/design/vitruvian.md).  A
+docs/design/vitruvian.md); BackShot1's own `bs1.zbm=` mark on the command line; a
+boot environment that the backup's manifest has no files of, which `verify` then
+counts as not checked; the dump's warning of ZFS quotas it couldn't read, where
+the source's dump is from before 2026-12-29.  A
 rule has its condition, and the same field in any other state is a difference.
 A new one is a fault until its cause is known; then it gets a rule, with a test
 of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The

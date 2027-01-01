@@ -1003,7 +1003,7 @@ an image with the boot screen's own row (all but `full:freebsd15:uefi` and
 | `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` (since 2027-01-01 `U`) starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
 | `row:bios`, `row:uefi` | The stick as users have it: `U` on BackOtter's boot screen starts the backup, once per boot, on the first console, up to its password question; nothing written | PASS |
 | `item5:bios`, `item5:uefi` | The same stick, as the test copy has it: the countdown's end starts the rescue and no backup; Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
-| `wait:bios`, `wait:uefi` | The release image's settings: BackOtter's boot screen starts nothing in 60 s, and Enter starts the rescue; FreeBSD's menu in its place starts the rescue by itself | not run yet |
+| `wait:bios`, `wait:uefi` | The release image's settings: BackOtter's boot screen starts nothing in 60 s, and Enter starts the rescue; FreeBSD's menu in its place starts the rescue by itself | PASS |
 | `screen:bios`, `screen:uefi` | The same as `menu` with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
 | `full:freebsd15:uefi` | The same with ZFS | PASS |

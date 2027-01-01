@@ -67,7 +67,8 @@ YES = rb"Type YES[^\n]*: ?$"
 AUTOBOOT = rb"A+u+t+o+b+o+t+ +i+n+ +\d"
 PASSED = rb"Enter: power off   r: reboot   m: menu $"
 OTHER = rb"Enter: menu   r: reboot   p: power off $"
-MENU6 = rb"Choose \[1-6\]: $"
+# (The kernel says what it has to say on every console: here, that the backup on the other one loads ZFS.)
+MENU6 = rb"Choose \[1-6\]: (?:ZFS [^\n]*\n)*$"
 
 
 def check(ok: object, what: str) -> None:
@@ -243,6 +244,7 @@ def case_row(b: Bench, mode: str) -> None:
     pc, st = b.pc("freebsd15-ufs", f"row-{mode}"), b.stick(f"row-{mode}", b.make_whole())
     with b.vm(st, [pc], mode) as v:
         print(plain(row_screen(v))[-1500:], flush=True)
+        time.sleep(0.7)   # (A BIOS loader that turns to its next console forgets what came on the serial line until then.)
         v.con.send("u")
         t = once(v, mode)
         check("Starting BackOtter" in plain(t), f"not by BackOtter's boot screen: {plain(t)[:1500]}")
@@ -359,7 +361,7 @@ def case_screen(b: Bench, mode: str) -> None:
         shot(v, b, f"screen-{mode}-loader")
         key("u")
         s = Seen(v)
-        t = s.to(MENU6, 300)
+        t = re.sub(r"ZFS (filesystem|storage pool) version: [^\n]*\n", "", s.to(MENU6, 300))   # (As at MENU6: anywhere in it.)
         check("The backup is running on ttyv0." in t, plain(t))
         check("Enter: start bko-rescue, once that run has ended" in t, plain(t))
         time.sleep(20)

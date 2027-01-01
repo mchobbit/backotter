@@ -1018,6 +1018,7 @@ def cmd_self_test(argv):
     py = sys.executable
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **nohost_env())
     env.pop(HARNESS_STOP_ENV, None)     # (the tests read classes.json's own policy; theirs set it themselves)
+    env.pop(runmod.STOP_STARTS_ENV, None)   # (a batch's stop time is no test's)
     env.pop("T2_SELFTEST_JOBS", None)   # (this pool's; test_l2.py compares the T2_ variables a child gets)
     t0 = time.time()
 

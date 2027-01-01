@@ -444,7 +444,7 @@ So the plan is:
 |---|---|---|
 | Every night | Update that night's guests, boot them, publish them, then test them | NightOtter, no Claude |
 | Every morning | The report also says whether the programs and images are behind `main` | NightOtter, no Claude |
-| Every Sunday | Sync the hosts, build one set of programs, test it, then build and test the images from it | A procedure of its own, not NightOtter |
+| Every Sunday | Sync the hosts, build one set of programs, test it, then build and test the images from it | A procedure of its own: `docs/nightotter-weekly.md` |
 | Every Monday | Report new restic, rustic and rustic_core releases, with advice | `fork-release-report` |
 
 Nothing goes public without the user's approval.

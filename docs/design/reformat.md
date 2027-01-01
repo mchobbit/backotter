@@ -79,10 +79,12 @@ Out, refused by `plan` with a reason:
   a dump older than the flag that lists 500 files or more, is refused too
   (`refind_reads`; audit list A item 13);
 - hibernation into a swap file on the reformatted filesystem: the file would
-  move, and `resume_offset=` with it.  A swap file elsewhere, or a swap
-  partition, is fine.  Onto btrfs a swap file on the reformatted
-  filesystem is made again by the rewrite (below): btrfs swaps only on a
-  file without copy-on-write;
+  move, and `resume_offset=` with it.  A swap file elsewhere (by the device
+  of the longest fstab mount above it, so one on a separate `/data` when `/`
+  is reformatted), or a swap partition, is fine; where that mount's device
+  isn't known (a bind mount), one under the mount point is refused.  Onto
+  btrfs a swap file on the reformatted filesystem is made again by the
+  rewrite (below): btrfs swaps only on a file without copy-on-write;
 - a `--reformat` whose mount point isn't in the layout's `fstab`, or whose
   type the filesystem already has;
 - a mount point of the filesystem's (the mount's, or a folded subvolume's)
@@ -251,6 +253,13 @@ is logged as not checked.  BackShot2 found both (rocky10 `/boot=ext4`: three
 `kdump.img`s with XFS only, and `/boot` never needed a module in an
 initramfs).  openSUSE's and Debian's kdump keep their image in
 `/var/lib/kdump`, which the check doesn't list.
+
+Unified kernel images (`EFI/Linux/*.efi` on the ESP or in `/boot`) aren't
+checked: their initramfs is inside the `.efi` file, which the listers don't
+read, and `EFI/Linux` can hold another system's.  The log names each as not
+checked.  A source that has only these (mkinitcpio's `default_uki` and
+`fallback_uki` presets) passes with those log lines; no image of either kind
+is an error.
 
 **Leftovers.** Last, it searches the restored `/etc`, `/boot` and the ESP for
 anything still tied to the old type: `subvol=`, and the old type's name next
@@ -430,7 +439,8 @@ fitted to main's load.  What had to change, and why:
   `refind_linux.conf` and `refind.conf` (PikaOS).  The initramfs check
   lists dracut's, mkinitcpio's and initramfs-tools' images (and
   limine-mkinitcpio-hook's `MACHINE-ID/KERNEL/initramfs`); booster,
-  mkinitfs and tiny-initramfs images are logged as not checked.
+  mkinitfs and tiny-initramfs images, and unified kernel images, are logged
+  as not checked.
 - **plan**: `--reformat` is applied to the JSON in `load::run`, before
   `target::prepare` (main's --fit-largest step); `plan::check` applies it
   itself for a caller that didn't.

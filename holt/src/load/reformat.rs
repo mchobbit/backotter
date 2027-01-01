@@ -190,16 +190,22 @@ pub fn grub_env_block(v: &Value, c: &Change) -> Option<Value> {
         .cloned()
 }
 
-/// Whether PATH (in the restored system) is on C's filesystem: the source's
-/// fstab mount holding it, the longest one above it, is C's mount or one
-/// it folds.
-pub fn holds(v: &Value, c: &Change, path: &str) -> bool {
+/// The source's fstab mount holding PATH: the longest one above it, and its
+/// entry.  A swap line is no mount, whatever its second field.
+fn mount_holding<'a>(v: &'a Value, path: &str) -> Option<(&'a str, &'a Value)> {
     arr(v, &["storage", "fstab"])
         .iter()
-        .filter_map(|e| e.get_str("file"))
-        .filter(|file| file.starts_with('/') && under(path, file))
-        .max_by_key(|file| file.len())
-        .is_some_and(|file| file == c.mount || c.folded.iter().any(|f| f == file))
+        .filter(|e| e.get_str("type") != Some("swap"))
+        .filter_map(|e| Some((e.get_str("file")?, e)))
+        .filter(|(file, _)| file.starts_with('/') && under(path, file))
+        .max_by_key(|(file, _)| file.len())
+}
+
+/// Whether PATH (in the restored system) is on C's filesystem: the source's
+/// fstab mount holding it is C's mount or one it folds.
+pub fn holds(v: &Value, c: &Change, path: &str) -> bool {
+    mount_holding(v, path)
+        .is_some_and(|(file, _)| file == c.mount || c.folded.iter().any(|f| f == file))
 }
 
 /// The swap files on C's filesystem (`holds`): those swapped on when the
@@ -1104,10 +1110,16 @@ fn new_label(
     (Some(cut), Some(label))
 }
 
-/// The swap files under ASKED's mount: refused, each, when the system
-/// hibernates into one (the file moves, and `resume_offset=` with it), else
-/// noted.
-fn check_swap_files(v: &Value, asked: &Asked<'_>, notes: &mut Notes) -> Result<(), Problems> {
+/// The swap files on ASKED's filesystem, on SRC: refused, each, when the
+/// system hibernates into one (the file moves, and `resume_offset=` with it),
+/// else noted.  Where the device of the mount holding one isn't known (a bind
+/// mount), one under ASKED's mount counts as on it.
+fn check_swap_files(
+    v: &Value,
+    asked: &Asked<'_>,
+    src: &str,
+    notes: &mut Notes,
+) -> Result<(), Problems> {
     // autorewritten
     let &Asked { mount, to, what } = asked;
     let hibernates = v
@@ -1117,7 +1129,12 @@ fn check_swap_files(v: &Value, asked: &Asked<'_>, notes: &mut Notes) -> Result<(
         .iter()
         .filter(|sw| sw.get_str("type") == Some("file"))
         .filter_map(|sw| sw.get_str("file"))
-        .filter(|file| under(file, mount))
+        .filter(|file| {
+            mount_holding(v, file).is_some_and(|(_, e)| match e.get_str("resolves_to") {
+                Some(device) => device == src,
+                None => under(file, mount),
+            })
+        })
         .collect();
     if hibernates && !files.is_empty() {
         let refusals = files.iter().map(|file| {
@@ -1222,7 +1239,7 @@ fn checked_change(
 
     let (options, dropped) = generic_options(n.entry.get_str("options").unwrap_or_default());
     let (label, label_was) = new_label(n.content, to, what, &mut r.notes);
-    check_swap_files(v, asked, &mut r.notes)?;
+    check_swap_files(v, asked, n.src, &mut r.notes)?;
 
     Ok(Change {
         mount: mount.to_string(),
@@ -1394,7 +1411,7 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
     }
 
     notes.push(if mount == "/" {
-        "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module".to_string()
+        "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks that the initramfs images it can list have the new type's module".to_string()
     } else {
         format!("reformat: boot rewrites fstab for {mount}")
     });
@@ -1882,6 +1899,10 @@ mod tests {
             "/home/dev/swap",
         ];
         assert_eq!(swap_files(&v, &change(&v, "/", "ext4")), want);
+        // A swap line that has the file's path as its second field too.
+        let line = r#"{"spec": "/swapfile", "file": "/swapfile", "type": "swap"}"#;
+        let v = add(&split(""), "storage.fstab", &[line]);
+        assert_eq!(swap_files(&v, &change(&v, "/", "btrfs")), ["/swapfile"]);
     }
 
     #[test]
@@ -2977,6 +2998,53 @@ mod tests {
         change(&hibernates(r#""34816""#), "/boot", "xfs");
     }
 
+    /// Under / but on another filesystem (the longest fstab mount above it),
+    /// a swap file neither refuses / nor is noted.  One whose mount's device
+    /// isn't known (a bind mount, which may be of / itself) still does.
+    #[test]
+    fn a_swap_file_on_another_filesystem_is_fine() {
+        let swap = |file: &str| {
+            let v = add(
+                &split(""),
+                "storage.swaps",
+                &[&format!(r#"{{"file": "{file}", "type": "file"}}"#)],
+            );
+            // A swap line's second field is no mount, even as a path.
+            let line = format!(r#"{{"spec": "{file}", "file": "{file}", "type": "swap"}}"#);
+            add(&v, "storage.fstab", &[&line])
+        };
+        let hibernates = |v: &Value| {
+            let cmdline = json(r#"{"storage": {"resume_offset": "34816"}}"#);
+            set(v, "boot.cmdline", cmdline)
+        };
+        let noted = |v: &Value| {
+            let notes = done(v, "/", "ext4").notes.texts();
+            notes.iter().any(|n| n.ends_with(" is on it"))
+        };
+        let data = swap("/data/swap");
+        assert!(!noted(&data));
+        change(&hibernates(&data), "/", "ext4");
+        change(&hibernates(&data), "/", "btrfs");
+
+        let root = swap("/swapfile");
+        let bind = set(&data, "storage.fstab.2.resolves_to", Value::Null);
+        for (v, file) in [(&root, "/swapfile"), (&bind, "/data/swap")] {
+            assert!(noted(v), "{file}");
+            let text = format!(
+                "the system hibernates into the swap file {file} on it, and resume_offset= would no longer match"
+            );
+            let want = [("hibernation".to_string(), text)];
+            assert_eq!(refusals(&hibernates(v), "/", "ext4"), want);
+        }
+        // So is one in another mounted subvolume of the same btrfs.
+        let eos = add(
+            &eos(),
+            "storage.swaps",
+            &[r#"{"file": "/home/swap", "type": "file"}"#],
+        );
+        assert_eq!(refusals(&hibernates(&eos), "/", "ext4").len(), 1);
+    }
+
     /// ext4's fsck pass, 1 for / and 2 for another; none for XFS and btrfs.
     #[test]
     fn passno_and_specs() {
@@ -3279,7 +3347,7 @@ mod tests {
                 "reformat nvme0n1p2: subvolumes @/var/lib/portables become plain directories",
                 "reformat nvme0n1p2: subvolume @snapshots isn't mounted, nor below a mount, so it isn't in the backup; it isn't recreated",
                 "reformat nvme0n1p2: chattr C and c and btrfs.* xattrs don't come along (xfs refuses them; rustic-bko warns in load.log)",
-                "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module",
+                "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks that the initramfs images it can list have the new type's module",
             ]
         );
     }
@@ -3347,7 +3415,7 @@ mod tests {
                 "reformat nvme0n1p2: /@log is a mounted subvolume seen again; the restore leaves it out",
                 "reformat nvme0n1p2: chattr C and c and btrfs.* xattrs don't come along (ext4 refuses them; rustic-bko warns in load.log)",
                 "reformat nvme0n1p2: GRUB's environment block in btrfs's reserved area (next_entry=1 saved= a=b c) has no place on ext4: boot moves its variables into grubenv and takes out grubenv's env_block=",
-                "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module",
+                "reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks that the initramfs images it can list have the new type's module",
                 "reformat sda1: ext4 w -> xfs (same UUID); its features: mkfs.xfs's lts_6.12 profile (the oldest installed kernel is 6.18)",
                 "fstab's /data: xfs with defaults (pass 0); acl dropped",
                 "reformat: boot rewrites fstab for /data",

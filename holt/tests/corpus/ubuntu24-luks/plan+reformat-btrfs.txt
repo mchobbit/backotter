@@ -8,7 +8,7 @@
 #   - reformat dm-1: ext4 bc000000-0000-4000-8000-000000000008 -> btrfs (same UUID); its features: mkfs.btrfs's defaults, for a 6.8 kernel
 #   - fstab's /: btrfs with defaults (pass 0)
 #   - reformat dm-1: the swap file /swap.img is made again, as btrfs swaps only on a file without copy-on-write: boot's rewrite empties it, sets chattr +C (no copy-on-write, so no compression), fallocates it to its restored size and runs mkswap with its UUID, label and page size, kept first in /run/bko-holt/rewrite so that a boot run again after a failed step makes it too; its owner, mode, xattrs and times stay
-#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module
+#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks that the initramfs images it can list have the new type's module
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures
@@ -161,7 +161,7 @@ sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinf
 # NVRAM's entries for this partition and loader, from an earlier restore here, deleted
 bko-holt efi-dedupe /dev/sdq 1 '\EFI\ubuntu\shimx64.efi'
 efibootmgr --quiet --create --disk /dev/sdq --part 1 --label Ubuntu --loader '\EFI\ubuntu\shimx64.efi'
-# --reformat: the initramfs has the new type's module; what's left of the old type, listed
+# --reformat: the initramfs images it can list have the new type's module; what's left of the old type, listed
 bko-holt rewrite layout.json /mnt/bko-target --check --reformat /=btrfs
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt

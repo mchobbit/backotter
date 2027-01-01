@@ -10,7 +10,7 @@
 #   - fstab's /home: a directory of / now (--reformat /=xfs)
 #   - reformat vda3: subvolumes root/var/lib/portables become plain directories
 #   - reformat vda3: chattr C and c and btrfs.* xattrs don't come along (xfs refuses them; rustic-bko warns in load.log)
-#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module
+#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks that the initramfs images it can list have the new type's module
 
 # ---- partition ----
 # vda -> /dev/sdq: clear the old table and signatures
@@ -100,7 +100,7 @@ chroot /mnt/bko-target grub2-install --target=i386-pc /dev/sdq
 sh -c '[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober'
 chroot /mnt/bko-target env LANG=C grub2-mkconfig -o /boot/grub2/grub.cfg
 sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinfo || umount /mnt/bko-target/usr/bin/os-prober'
-# --reformat: the initramfs has the new type's module; what's left of the old type, listed
+# --reformat: the initramfs images it can list have the new type's module; what's left of the old type, listed
 bko-holt rewrite layout.json /mnt/bko-target --check --reformat /=xfs
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt

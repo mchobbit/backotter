@@ -14,11 +14,12 @@
 //!
 //! With --check, after the boot stage made the initramfs and the loader:
 //! each initramfs image is listed with its generator's tool and must hold
-//! the new type's module (or its kernel has it built in); a kernel command
-//! line still asking for a subvolume fails too (grub-btrfs's old
-//! grub-btrfs.cfg only while a grub.cfg reads it).  What else is left of the
-//! old type (its UUID next to its name, its tools' configuration) is listed
-//! as warnings.
+//! the new type's module (or its kernel has it built in); unified kernel
+//! images, and those of a generator with no such tool, are only logged as not
+//! checked.  A kernel command line still asking for a subvolume fails too
+//! (grub-btrfs's old grub-btrfs.cfg only while a grub.cfg reads it).  What
+//! else is left of the old type (its UUID next to its name, its tools'
+//! configuration) is listed as warnings.
 //!
 //! A folder that either looks into and can't read is an error: the rest is
 //! still done, and the exit is 1.  One that isn't there is empty.
@@ -1566,7 +1567,8 @@ impl Run<'_> {
     /// Each initramfs image, by the generator's own lister, must have the
     /// new type's module or a kernel with it built in: for a filesystem
     /// the initramfs mounts (`initrd_mounts`) only.  kdump's images aren't
-    /// checked (`is_kdump_image`).
+    /// checked (`is_kdump_image`), nor unified kernel images
+    /// (`unified_images`), which can be all a system boots from.
     fn check_initramfs(&mut self, c: &Change, layout: &Value) {
         let generator = layout
             .at(&["boot", "initramfs", "generator"])
@@ -1608,7 +1610,13 @@ impl Run<'_> {
             }
         };
         let images = self.initramfs_images(layout);
-        if images.is_empty() {
+        let unified = self.unified_images(layout);
+        for u in &unified {
+            let inside = u.to_string_lossy().trim_start_matches(self.t).to_string();
+            self.log +=
+                &format!("bko-holt rewrite: {inside}: a unified kernel image; not checked\n");
+        }
+        if images.is_empty() && unified.is_empty() {
             self.errors
                 .push("no initramfs image found under /boot or the ESP to check".into());
             return;
@@ -1714,6 +1722,19 @@ impl Run<'_> {
                 "bko-holt rewrite: {inside}: kdump's image, remade by the kdump service when /etc/fstab is newer than it (as the rewrite made it); not checked\n"
             );
         }
+        images
+    }
+
+    /// The unified kernel images (an initramfs inside each) in the boot
+    /// directories' EFI/Linux, which may hold another system's too.
+    fn unified_images(&mut self, layout: &Value) -> Vec<PathBuf> {
+        let mut images: Vec<PathBuf> = boot_dirs(layout)
+            .iter()
+            .flat_map(|d| self.read_dir(&self.at(&format!("{d}/EFI/Linux"))))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("efi")) && is_file(p))
+            .collect();
+        images.sort();
+        images.dedup();
         images
     }
 
@@ -3525,6 +3546,55 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             run.log
         );
         assert!(run.errors.is_empty(), "{:?}", run.errors);
+    }
+
+    /// A source that boots only from unified kernel images (mkinitcpio's
+    /// `default_uki`): each is logged as not checked, and is no error.  With no
+    /// image of either kind, there is one.
+    #[test]
+    fn unified_kernel_images_are_not_checked() {
+        let t = crate::testutil::TempDir::new("rewrite-uki");
+        let root = t.path().to_string_lossy().into_owned();
+        let linux = format!("{root}/efi/EFI/Linux");
+        std::fs::create_dir_all(format!("{linux}/arch-linux.efi.extra.d")).unwrap();
+        std::fs::create_dir_all(format!("{linux}/folder.efi")).unwrap();
+        std::fs::write(format!("{linux}/notes.txt"), "x").unwrap();
+        let check = |generator: &str| {
+            let layout = crate::json::parse(&format!(
+                r#"{{"boot": {{"esps": [{{"mounted_at": "/efi"}}], "initramfs": {{"generator": "{generator}"}}}}}}"#
+            ))
+            .unwrap();
+            let mut run = run_at(&root);
+            run.check_initramfs(&change(), &layout);
+            (run.log, run.errors)
+        };
+        let generators = ["mkinitcpio", "dracut", "initramfs-tools"];
+        for g in generators {
+            let want = ["no initramfs image found under /boot or the ESP to check"];
+            assert_eq!(check(g), (String::new(), want.map(String::from).to_vec()));
+        }
+        for n in ["arch-linux.efi", "OTHER.EFI"] {
+            std::fs::write(format!("{linux}/{n}"), "x").unwrap();
+        }
+        for g in generators {
+            let (log, errors) = check(g);
+            assert!(errors.is_empty(), "{g}: {errors:?}");
+            assert_eq!(
+                log,
+                "bko-holt rewrite: /efi/EFI/Linux/OTHER.EFI: a unified kernel image; not checked\n\
+                 bko-holt rewrite: /efi/EFI/Linux/arch-linux.efi: a unified kernel image; not checked\n"
+            );
+        }
+        // A plain image beside them is still checked (nothing here lists it).
+        std::fs::create_dir_all(format!("{root}/boot")).unwrap();
+        std::fs::write(format!("{root}/boot/initramfs-linux.img"), "x").unwrap();
+        let (log, errors) = check("mkinitcpio");
+        assert_eq!(
+            log.matches("a unified kernel image; not checked").count(),
+            2
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("lsinitcpio"), "{errors:?}");
     }
 
     /// The copies a kernel's tools leave of the image they replaced

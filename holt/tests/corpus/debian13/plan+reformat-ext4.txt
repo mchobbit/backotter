@@ -8,7 +8,7 @@
 #   - reformat vda3: btrfs bc000000-0000-4000-8000-000000000004 -> ext4 (same UUID); its features: e2fsprogs 1.47's defaults, for a 6.12 kernel
 #   - fstab's /: ext4 with defaults (pass 1); subvol=@rootfs dropped
 #   - reformat vda3: chattr C and c and btrfs.* xattrs don't come along (ext4 refuses them; rustic-bko warns in load.log)
-#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks the initramfs has the new type's module
+#   - reformat: boot rewrites fstab and the kernel command lines (rootflags=, rootfstype=), then checks that the initramfs images it can list have the new type's module
 #   - fstab's /media/cdrom0 is on sr0, which isn't restored
 #   - fstab's /media/cdrom1 (udf,iso9660) isn't on the layout's disks; not mounted
 #   - debconf's grub-pc/install_devices still names the source's disks; `dpkg-reconfigure grub-pc` on the restored system fixes it
@@ -99,7 +99,7 @@ chroot /mnt/bko-target grub-install --target=i386-pc /dev/sdq
 sh -c '[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober'
 chroot /mnt/bko-target env LANG=C update-grub
 sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinfo || umount /mnt/bko-target/usr/bin/os-prober'
-# --reformat: the initramfs has the new type's module; what's left of the old type, listed
+# --reformat: the initramfs images it can list have the new type's module; what's left of the old type, listed
 bko-holt rewrite layout.json /mnt/bko-target --check --reformat /=ext4
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt

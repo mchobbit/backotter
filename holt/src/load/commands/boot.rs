@@ -1220,8 +1220,9 @@ impl Builder<'_> {
 
     /// `bko-holt rewrite` for --reformat (rewrite.rs): first the restored
     /// files that name the old filesystems, before the initramfs and the
-    /// loader are made from them; with CHECK, at the end, the initramfs read
-    /// back for the new type's module, and what's left of the old type listed.
+    /// loader are made from them; with CHECK, at the end, the initramfs
+    /// images it can list read back for the new type's module, and what's left
+    /// of the old type listed.
     fn rewrite_cmd(&self, check: bool) -> Option<Cmd> {
         // autorewritten
         let opts = self.opts;
@@ -1239,7 +1240,7 @@ impl Builder<'_> {
             argv.extend(["--reformat".into(), format!("{mount}={ty}")]);
         }
         Some(Cmd::new(&argv).why(if check {
-            "--reformat: the initramfs has the new type's module; what's left of the old type, listed"
+            "--reformat: the initramfs images it can list have the new type's module; what's left of the old type, listed"
         } else {
             "--reformat: fstab and the kernel command lines for the new filesystem"
         }))

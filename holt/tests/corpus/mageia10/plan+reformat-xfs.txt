@@ -110,7 +110,7 @@ sh -c '! grep -q '\'' /mnt/bko-target/usr/bin/os-prober '\'' /proc/self/mountinf
 # NVRAM's entries for this partition and loader, from an earlier restore here, deleted
 bko-holt efi-dedupe /dev/sdq 1 '\EFI\mageia\grubx64.efi'
 efibootmgr --quiet --create --disk /dev/sdq --part 1 --label mageia --loader '\EFI\mageia\grubx64.efi'
-# --reformat: the initramfs has the new type's module; what's left of the old type, listed
+# --reformat: the initramfs images it can list have the new type's module; what's left of the old type, listed
 bko-holt rewrite layout.json /mnt/bko-target --check --reformat /=xfs
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt

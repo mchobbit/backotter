@@ -215,7 +215,7 @@ def case_menu(b: Bench, mode: str) -> None:
         v.cut()
     with b.vm(st, [pc], mode) as v:   # U: the backup, here, and once.
         loader(v, "u")
-        once(v)
+        once(v, mode)
     untouched(st)
 
 
@@ -239,25 +239,43 @@ def case_row(b: Bench, mode: str) -> None:
     with b.vm(st, [pc], mode) as v:
         print(plain(row_screen(v))[-1500:], flush=True)
         v.con.send("u")
-        t = once(v)
+        t = once(v, mode)
         check("Starting BackOtter" in plain(t), f"not by BackOtter's boot screen: {plain(t)[:1500]}")
     untouched(st)
 
 
-def once(v: Vm) -> str:
+def lists_disks(t: str) -> None:
+    """T, the console's menu, tells the stick from the PC's disk."""
+    check(re.search(r"\n  da0 +10 GiB  USB  \S[^\n]*  \(this stick\)\n  vtbd0 +16 GiB\n\nRunning from this stick: leave it plugged in\.\n", t),
+          f"the disks: {t}")
+
+
+def once(v: Vm, mode: str) -> str:
     """A backup that a loader's menu started: here, on the first console, up to its
     password; once per boot; nothing written.  What came before it."""
     s = Seen(v)
     before = s.to(BACKUP, 240)
-    s.answer(ASK, "\x03", 300)     # Ctrl-C at the password.
+    t = s.answer(ASK, "\x03", 300)     # Ctrl-C at the password.
+    print(t, flush=True)
+    check("ZFS " not in t, f"a message of the kernel's in the backup's first screen: {t}")
+    check(("asked for a disk's passphrase" in t) == (mode == "bios"), f"the note on the loader's question, on {mode}: {t}")
     t = s.answer(OTHER, "")
     print(t, flush=True)
-    t = s.answer(MENU6, "1")
+    check("STOPPED: stopped by you (Ctrl-C)." in t, t)
+    t = s.answer(MENU6, "x")
+    print(t, flush=True)
     check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore this PC" in t, t)
-    s.answer(BT.PROMPT.pattern, "kenv bko.stick-hidden-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
+    lists_disks(t)
+    t = s.answer(MENU6, "1")
+    check("That isn't on the list.\nChoose" in t, t)
+    s.answer(BT.PROMPT.pattern, "kenv bko.stick-hidden-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'; "
+             # (A look for backups that waits for the lock: what another console's menu says of it.)
+             "lockf -k /var/run/bko-holt/stick-backup.lock sleep 8 & sleep 1; bko-holt store scan --json --base /tmp/look >/dev/null 2>&1 & sleep 1; "
+             "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; run_elsewhere); wait")
     t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $",
                  "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; shutdown() { echo EN''D; }; echo WORK''ING; sleep 4; result_screen 0; echo BA''CK)")
     print(t, flush=True)
+    check("A look for backups is running on ttyu0\n" in t, t)
     s.answer(rb"WORKING", "\nr", enter=False)   # Typed while a backup runs: a line, and half a one.
     s.answer(rb"m: menu $", "m")
     t = s.to(rb"BACK")
@@ -325,6 +343,13 @@ def case_screen(b: Bench, mode: str) -> None:
         shot(v, b, f"screen-{mode}-backup")
         s.v.con.send("\n")
         check("The backup is running on ttyv0." in s.to(MENU6, 60), "Enter left the menu while the backup runs")
+        for item, what, typed in (("3", "reboot", ""), ("4", "power off", "n")):   # Both ask, and neither answer is a y.
+            s.v.con.send(item + "\n")
+            t = s.answer(rb"back to the menu $", typed, 60)
+            check(f"A backup is running on ttyv0.  Stopping it now leaves it unfinished.\ny: {what} all the same   Enter: " in t, t)
+            t = s.to(MENU6, 60)
+        print(plain(t), flush=True)
+        check("That isn't on the list.\nChoose" in t, t)
         key("ctrl", "c")
         time.sleep(10)
         shot(v, b, f"screen-{mode}-stopped")

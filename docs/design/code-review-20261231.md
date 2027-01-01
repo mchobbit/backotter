@@ -14,7 +14,7 @@ A fix that changes what a restore writes needs the user's approval and a compari
 
 ## Batches
 
-The user's order (2026-12-31): 11 issues at a time, the most serious first, on the branch `fix/code-review-20261231`. Each batch starts only when the user says "Proceed", and ends with a commit and a push.
+The user's order (2026-12-31): 11 issues at a time, the most serious first, on the branch `fix/code-review-20261231`. Each batch ends with a commit and a push. At first each batch waited for the user to say "Proceed"; since 2027-01-01 they run one after another without waiting (user).
 
 | Batch | Issues | Severity | State |
 |---|---|---|---|

@@ -6,14 +6,16 @@ The console's part is test_console_launcher.py's.  No host, no VM."""
 
 import os
 import re
-import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 FBSD = os.path.join(WT, "stick", "freebsd")
-LUA = next((x for x in map(shutil.which, ("flua", "lua5.4", "lua5.3", "lua")) if x), None)
+sys.path.insert(0, HERE)
+from test_freebsd_boot_screen import LUA_RUN  # noqa: E402  (a lua command, or one made of liblua5.4)
 
 
 def rd(*p):
@@ -137,15 +139,24 @@ class Loader(unittest.TestCase):
         self.assertLess(hook.index('require("backotter")'), hook.index('require("backotter-backup").install()'))
         readme = " ".join(rd("stick", "config-partition", "README.txt").split())
         self.assertIn('Choose "Back up this PC" in the first menu.', readme)
-        self.assertIn('on its first screen press Tab and then s, for the shell. Type menu there, and press Enter. Then '
-                      'choose item 5, "Back up this PC to this stick"', readme)   # (freebsd-menus-qemu.py item5)
+        # (freebsd-menus-qemu.py item5.)  Only there: the Linux stick's "Restore this PC" is a text program without these keys.
+        self.assertIn('If the FreeBSD stick has started BackOtter already: on its first screen press Tab and then s, for the '
+                      'shell. Type menu there, and press Enter. Then choose item 5, "Back up this PC to this stick"', readme)
         self.assertRegex(rd("rescue", "src", "app", "strings.rs"), r"s: shell")
         self.assertIn("alias menu='$BKO_MENU'", rd("stick", "bsd", "console"))
 
-    @unittest.skipUnless(LUA, "no Lua here (the image's own is tried in the boot test)")
     def test_the_entry_and_a_loader_without_that_menu(self):
+        if not LUA_RUN:
+            why = "NOT RUN: the backup's entry in FreeBSD's own menu: no lua5.4 command or library here"
+            print(why, file=sys.stderr)
+            self.skipTest(why)
+        f = tempfile.NamedTemporaryFile("w", suffix=".lua")
+        self.addCleanup(f.close)
+        f.write(FAKE)
+        f.flush()
+
         def run(*args):
-            return subprocess.run([LUA, "-", self.path, *args], input=FAKE, capture_output=True, text=True, timeout=30)
+            return subprocess.run([*LUA_RUN, f.name, self.path, *args], capture_output=True, text=True, timeout=30)
         r = run()
         self.assertEqual(r.stdout.splitlines(), ["3\tone\tBack up this PC to this stick\ttwo\t3\tnil",
                                                  "1\tnil\tuU\tBackOtter rescue", "true\tfalse"], r.stderr)

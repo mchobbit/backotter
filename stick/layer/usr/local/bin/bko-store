@@ -73,8 +73,8 @@ Commands (each reads and writes only what it names; none writes a disk but
       filters rustic-bko's output under --json-progress (stdin): how far it is
       goes to file descriptor 3 (a terminal: one line, written over; else a
       line a minute), all but that to stdout, for the log.  The errors, which
-      rustic-bko doesn't write to its own log then, are added to ERRLOG as it
-      writes them without --json-progress.  TOTAL: how many bytes there are,
+      rustic-bko doesn't write to its own log then, are added to ERRLOG, a
+      line each: its form without --json-progress, but with the cause alone.  TOTAL: how many bytes there are,
       where rustic-bko can't tell.  It ends with its input, never by Ctrl-C.
   write-speed DIR
       the bytes a second that DIR's filesystem takes: 64 MiB of random bytes,
@@ -857,9 +857,10 @@ def progress(errlog, total, src=None, log=None, screen=None, clock=time.monotoni
             about = " ".join(x for x in (d.get("during"), d.get("item")) if x)
             raw = ("error: %s%s\n" % (about + ": " if about else "", why)).encode("utf-8", "surrogateescape")
             if kind == "error":
+                cause = " ".join(str(why).rsplit("caused by: ", 1)[-1].split())
                 try:
                     with open(errlog, "ab") as f:
-                        f.write(b"[WARN] - " + raw)
+                        f.write(("[WARN] - error: %s: %s\n" % (about, cause)).encode("utf-8", "surrogateescape"))
                 except OSError as e:
                     raw += ("(not added to %s: %s)\n" % (errlog, e.strerror)).encode()
         try:

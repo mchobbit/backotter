@@ -404,12 +404,13 @@ class Progress(unittest.TestCase):
         self.assertIn(out.count("\n"), (1, 2, 3))
 
     def test_errors_go_to_the_log_and_to_rustics_own(self):
-        err = {"message_type": "error", "error": {"message": "Error: no (os error 5)"}, "during": "archival", "item": "/usr/bin"}
+        err = {"message_type": "error", "error": {"message": "Error: Error while backing up `/usr/bin`\nFailed (kind: io): caused by: I/O error (os error 5)"}, "during": "archival", "item": "/usr/bin"}
         out, log, own = self.go([err, {"message_type": "exit_error", "code": 3, "message": "Warning: some"}, b"{not json\n"])
         self.assertEqual(out, "")
-        self.assertEqual(log, "error: archival /usr/bin: Error: no (os error 5)\nerror: Warning: some\n{not json\n")
-        # As rustic-bko writes it itself without --json-progress: unreadable_list reads that.
-        self.assertEqual(own, "[WARN] - error: archival /usr/bin: Error: no (os error 5)\n")
+        self.assertEqual(log, "error: archival /usr/bin: Error: Error while backing up `/usr/bin`\n"
+                         "Failed (kind: io): caused by: I/O error (os error 5)\nerror: Warning: some\n{not json\n")
+        # In the form that rustic-bko writes without --json-progress: unreadable_list reads that.
+        self.assertEqual(own, "[WARN] - error: archival /usr/bin: I/O error (os error 5)\n")
 
     def test_speed(self):
         import tempfile

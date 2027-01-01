@@ -2539,14 +2539,22 @@ phase2)
             note_attended ""
         fi
     fi
+    # The stick's boot, before the restore: a stick that restarts takes the
+    # restore and its restore.exit with it, so the wait below ends at once.
+    # Not by FreeBSD's kern.boottime, which moves when its clock is set; a
+    # stick that can't say has the limit alone.
+    bootcmd='echo "BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.boot_id 2>/dev/null)"'
+    boot=$(again on_rescue "$bootcmd" </dev/null) || die "can't ask the stick for its boot id: not restoring: nothing changed"
+    boot=$(sed -n 's/^BOOT=//p' <<<"$boot")
+    [[ -n $boot ]] || echo "backshot1: warning: the stick has no boot id: if it restarts during the restore, only the limit ends the wait" >&2
     # Detached: a dropped connection must not stop a restore halfway.  Sent
     # once (no AGAIN): it erases the disk.
     # BS1_STRICT_NOTE: in the environment, as cycle and bs1-d7 call this.
     note=()
     [[ ${BS1_STRICT_NOTE:-} != 1 ]] || note=(--strict-note)
     run_on_drive bs1-restore --erase-serial "$INTERNAL_SERIAL" --detach ${note[@]+"${note[@]}"} "${@:3}" "$run"
-    # Bounded, so that a stick that hangs, loses its network or reboots
-    # doesn't keep a cycle waiting for ever.
+    # Bounded, so that a stick that hangs or loses its network doesn't keep a
+    # cycle waiting for ever.
     limit=${BS1_RESTORE_LIMIT:-300}    # minutes
     [[ $limit =~ ^[1-9][0-9]*$ ]] || die "BS1_RESTORE_LIMIT is minutes, not \"$limit\""
     end=$(( $(date +%s) + limit * 60 ))
@@ -2554,8 +2562,11 @@ phase2)
     until [[ -n $status ]]; do
         sleep 20
         # The remote side always succeeds, so a failure here is ssh's.
-        if out=$(on_rescue "$SUDO cat $RUNDIR/restore.exit 2>/dev/null; true" 2>/dev/null </dev/null); then
-            status=$out misses=0
+        if out=$(on_rescue "$bootcmd; $SUDO cat $RUNDIR/restore.exit 2>/dev/null; true" 2>/dev/null </dev/null); then
+            now=$(sed -n 's/^BOOT=//p' <<<"$out")
+            [[ -z $boot || -z $now || $now == "$boot" ]] ||
+                die "the stick restarted during the restore (its boot id changed), which ended it: $SOURCE_HOST's internal disk may be half restored. The attempt's logs are on the drive, in runs/$run/restores"
+            status=$(sed '/^BOOT=/d' <<<"$out") misses=0
         elif (( ++misses >= 30 )); then
             die "the stick stopped answering (30 tries, 10 min) during the restore"
         fi

@@ -77,7 +77,7 @@ esac
 # More answers of the fake, after it logs.
 MORE = r"""
 *kernel/hostname*) cat "$M/hostname" 2>/dev/null ;;
-*random/boot_id*) cat "$M/boot_id" ;;
+'cat /proc/sys/kernel/random/boot_id'*) cat "$M/boot_id" ;;
 *'systemctl reboot || reboot'*|*' --reboot-other'*) [ -e "$T/no-reboot" ] || echo 2 >"$M/boot_id"
     [ ! -e "$T/drop-once" ] || echo 1 >"$M/drops" ;;
 """

@@ -717,9 +717,11 @@ Still needs a person:
 - a reboot into the stick that falls through to the installed system
   (`to-stick` gives up after 7 min, and says why the last `find-rescue`
   failed): boot the stick by hand, then carry on from `find-rescue`;
-- a stick that hangs, loses its network or reboots during the restore:
-  `phase2` gives up once the stick hasn't answered for 10 min, or once the
-  restore has run for `BS1_RESTORE_LIMIT` minutes (300);
+- a stick that reboots during the restore: `phase2` stops as soon as the
+  stick answers with another boot id (the restore ended with the old boot);
+- a stick that hangs or loses its network during the restore: `phase2` gives
+  up once the stick hasn't answered for 10 min, or once the restore has run
+  for `BS1_RESTORE_LIMIT` minutes (300);
 - the firmware's boot entries, once the cycle stops for them (above);
 - an attended run's passphrase, and an ostree or deepin run's rollback visit.
 

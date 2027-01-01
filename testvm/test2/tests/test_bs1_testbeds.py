@@ -103,8 +103,15 @@ case $l in
     echo "RUN=$RUN"; if [ -e "$T/hang" ]; then touch "$T/hanging"; exec "$SLEEP" 60; fi ;;
 *'grep -qx STICK_SWITCH'*) [ ! -e "$T/old-stage" ] || exit 1 ;;
 *bs1-to-stick*) [ ! -e "$T/stays" ] || exit 0; mv "$M" "$T/m/192.0.2.54" ;;
+# phase2's: the stick's boot id (T/boots: one line for each time it is asked,
+# the last one's for good; empty, none), alone before the restore, then with
+# restore.exit, which a boot other than the restore's hasn't got.
 # With T/restore-rc, the restore failed, and with T/strict left its strict.txt.
-*restore.exit*) [ ! -e "$T/restore-rc" ] || { cat "$T/restore-rc"; [ ! -e "$T/strict" ] || { n=$T/drive/backshot1/runs/$RUN/restores/stopped; mkdir "$n"; echo "found it" >"$n/strict.txt"; }; exit 0; }
+'echo "BOOT='*) b=b1; [ ! -e "$T/boots" ] || { b=$(head -n 1 "$T/boots"); [ "$(wc -l <"$T/boots")" -lt 2 ] || sed -i.b 1d "$T/boots"; }
+    echo "BOOT=$b"
+    case $l in *restore.exit*) ;; *) exit 0 ;; esac
+    [ ! -e "$T/no-exit" ] || exit 0
+    [ ! -e "$T/restore-rc" ] || { cat "$T/restore-rc"; [ ! -e "$T/strict" ] || { n=$T/drive/backshot1/runs/$RUN/restores/stopped; mkdir "$n"; echo "found it" >"$n/strict.txt"; }; exit 0; }
     echo 0 ;;
 # With T/strict, a round's restore left its strict.txt on the drive.
 *bs1-verify*) [ ! -e "$T/strict" ] || { n=$(ls "$T/drive/backshot1/runs/$RUN/restores" | wc -l | tr -d ' ')
@@ -1467,6 +1474,28 @@ class Saved(Case):
         self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at phase2")
         self.assertEqual(self.files(self.copy), {**self.want, "restores/stopped/strict.txt": "found it\n"})
         self.assertEqual([ln for ln in log if "systemctl reboot" in ln or "bs1-verify" in ln], [])
+
+    def test_a_stick_that_restarts_ends_the_wait(self):
+        """At the first answer from another boot, not at BS1_RESTORE_LIMIT; the
+        restore is sent once, and a cycle goes no further."""
+        self.phase1()
+        (self.t / "no-exit").touch()
+        (self.t / "boots").write_text("b1\nb1\nb1\nb2\n")      # before the restore, two polls, restarted
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the stick restarted during the restore (its boot id changed)", r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at phase2")
+        self.assertEqual(len([ln for ln in log if "restore.exit" in ln]), 3)
+        self.assertEqual(len([ln for ln in log if "--detach" in ln and "bs1-restore" in ln]), 1)
+        self.assertEqual([ln for ln in log if "systemctl reboot" in ln or "bs1-verify" in ln], [])
+
+    def test_a_stick_with_no_boot_id(self):
+        """It is said, and the restore is waited for as before."""
+        self.phase1()
+        (self.t / "boots").write_text("\n")
+        r, _ = self.cycle()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the stick has no boot id", r.stderr)
 
     def test_the_strict_comparison_as_a_note(self):
         """BS1_STRICT_NOTE=1, and no other value, through cycle too."""

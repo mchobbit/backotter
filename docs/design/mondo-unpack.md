@@ -170,8 +170,9 @@ The target [all `target` but the first]:
 - with `--layout`: a file system of the layout's fstab that isn't mounted at its
   place in the target, or is of another type.  ext2 to ext4 count as one type,
   and `noauto` lines count too.  Only if the layout has `backup_sources`, `load` leaves those
-  out that weren't mounted during the backup, but for `/boot`, what is below it and an ESP,
-  and then they don't count.  The same for what `backup_sources` lists that was mounted by
+  with `noauto` out that weren't mounted during the backup, but for `/boot`, what is below it
+  and an ESP, and then they don't count.  (Those without `noauto` it mounts, since the layout's
+  `mounts` has them all.)  The same for what `backup_sources` lists that was mounted by
   hand: each of these `load` mounts (mondo-layout.md, "btrfs");
 - with `--layout`, a btrfs that shows another subvolume at its place than the layout has
   there, by the mount table: its files would go into the wrong one.

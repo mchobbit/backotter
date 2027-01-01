@@ -293,8 +293,7 @@ fn mine(work: &Work<'_>, names: &[String], kind: &str) -> Vec<String> {
 /// that it needs or shows: from the kernel's source (fs/f2fs/super.c).
 const F2FS_OPTIONS: [(&str, &[&str]); 6] = [
     ("compress_", &["compression", "extra_attr"]),
-    // With `compression` the kernel lists `compress_algorithm` always, which adds the other.
-    ("nocompress_extension", &["compression"]),
+    ("nocompress_extension", &["compression", "extra_attr"]),
     ("prjquota", &["project_quota"]),
     ("prjjquota", &["project_quota"]),
     // Both need this one too.
@@ -1091,8 +1090,7 @@ mod tests {
                 "compression extra_attr",
             ),
             ("compress_extension=txt", "compression extra_attr"),
-            // `mount` always lists one of the others with it.
-            ("nocompress_extension=txt", "compression"),
+            ("nocompress_extension=txt", "compression extra_attr"),
             ("prjquota", "extra_attr project_quota"),
             ("prjjquota=aquota.project", "extra_attr project_quota"),
             ("prj", "extra_attr"),

@@ -12,6 +12,9 @@
 //! archiver isn't in it, since Mondo's files don't come from one.
 //! `BKO_HOLT_MONDO_PLANS=bless` writes them anew.
 //!
+//! Some more layouts, made from records written by hand, have no NAME.plan: of
+//! those only what they mount is checked.
+//!
 //! Where there is no mondo/ beside holt/, each test says that it checked
 //! nothing (common/skip.rs): gate:holt puts it there, and fails without.
 
@@ -108,6 +111,32 @@ fn mondo_layouts_are_planned_as_kept() {
             println!("{name}\n  kept {a}\n  now  {b}");
         }
         assert!(was == now, "{name}: the plan isn't the one kept");
+    }
+}
+
+/// fstab has a place, which wasn't mounted, and its btrfs subvolume, or one in it, was
+/// mounted by hand.  `unpack` looks for both mounts once the disks are made anew, so `load`
+/// has to make both, also where one is below the other.
+#[test]
+fn a_mondo_layout_with_a_line_that_was_not_mounted_has_it_mounted() {
+    let Some(dir) = layouts() else { return };
+    for (name, listed, by_hand) in [
+        ("not-mounted", "/data", "/mnt/x"),
+        ("in-one-not-mounted", "/data", "/mnt/y"),
+        ("below-one-not-mounted", "/mnt", "/mnt/x"),
+    ] {
+        let text = read(&dir.join(format!("{name}.json")));
+        let p = common::plan(&text, 0).unwrap();
+        sound(name, &text, &p);
+        let steps = Sections::of(&p.out).steps("mount");
+        for at in [listed, by_hand] {
+            let end = format!(" /mnt/bko-target{at}");
+            let is_it = |cmd: &str| cmd.starts_with("mount ") && cmd.ends_with(&end);
+            assert!(
+                steps.iter().any(|s| is_it(&s.cmd)),
+                "{name}: {at} isn't mounted"
+            );
+        }
     }
 }
 

@@ -119,7 +119,11 @@ Beside deb, ubuefi and rlvm, for each NAME:
   NAME.plan  bko-holt's commands for that layout, checked and written by
              holt/tests/mondo_layouts.rs
 
-A change to either is a change to what is restored, but in the layout's `mondo`
+not-mounted.json, in-one-not-mounted.json and below-one-not-mounted.json are such
+layouts of three machines that are records written by hand (`by_hands` in
+src/layout/btrfs.rs): what they mount is checked by the same test in holt/.
+
+A change to any of these is a change to what is restored, but in the layout's `mondo`
 block, which bko-holt doesn't read.
 
 `gather`'s loader (`fixture::load`) makes a `Backup` of a directory.  With

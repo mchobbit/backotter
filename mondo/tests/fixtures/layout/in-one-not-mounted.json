@@ -1,0 +1,795 @@
+{
+  "format": "bko-holt",
+  "schema": 1,
+  "privileged": true,
+  "host": {
+    "hostname": "deb12"
+  },
+  "os": {
+    "id": "debian",
+    "version_id": "12",
+    "version_codename": "bookworm",
+    "machine": "x86_64",
+    "kernel_release": "6.1.0-58-amd64"
+  },
+  "firmware": {
+    "mode": "bios"
+  },
+  "storage": {
+    "disks": [
+      {
+        "name": "vda",
+        "size_bytes": 17179869184,
+        "logical_sector_size": 512,
+        "model": null,
+        "serial": null,
+        "wwid": null,
+        "content": null,
+        "boot_code": {
+          "kind": "grub2"
+        },
+        "partition_table": {
+          "type": "dos",
+          "disk_signature": "6fbfc5db"
+        },
+        "partitions": [
+          {
+            "name": "vda1",
+            "number": 1,
+            "start_lba": 2048,
+            "sectors": 1998848,
+            "type": "0x83",
+            "bootable": true,
+            "content": {
+              "type": "ext4",
+              "uuid": "792b8695-24e4-43bf-8003-0151b424a789",
+              "label": null,
+              "features": [
+                "has_journal",
+                "ext_attr",
+                "resize_inode",
+                "dir_index",
+                "filetype",
+                "extent",
+                "64bit",
+                "flex_bg",
+                "sparse_super",
+                "large_file",
+                "huge_file",
+                "dir_nlink",
+                "extra_isize",
+                "metadata_csum"
+              ],
+              "block_size": 4096,
+              "inode_size": 256,
+              "inodes": 62464,
+              "blocks": 249856,
+              "free_blocks": 217823,
+              "reserved_blocks": 12492
+            }
+          },
+          {
+            "name": "vda2",
+            "number": 2,
+            "start_lba": 2000896,
+            "sectors": 3999744,
+            "type": "0x82",
+            "bootable": false,
+            "content": {
+              "type": "swap",
+              "uuid": "652d9ab8-3955-4d1b-9641-56440532510d",
+              "label": null,
+              "page_size": 4096
+            }
+          },
+          {
+            "name": "vda3",
+            "number": 3,
+            "start_lba": 6000640,
+            "sectors": 27551744,
+            "type": "0x83",
+            "bootable": false,
+            "content": {
+              "type": "btrfs",
+              "uuid": "5dac49a0-9320-405a-8aea-f90d880a43b0",
+              "label": null,
+              "features": ["extended_iref", "skinny_metadata", "no_holes"],
+              "compat_ro_features": ["free_space_tree"],
+              "checksum": "crc32c",
+              "node_size": 16384,
+              "sector_size": 4096,
+              "total_bytes": 14106492928
+            }
+          }
+        ]
+      }
+    ],
+    "dm_devices": [],
+    "lvm": {
+      "volume_groups": []
+    },
+    "btrfs": [
+      {
+        "uuid": "5dac49a0-9320-405a-8aea-f90d880a43b0",
+        "devices": ["vda3"],
+        "allocation_profiles": {
+          "data": ["single"],
+          "metadata": ["dup"],
+          "system": ["dup"]
+        },
+        "subvolumes": [
+          {
+            "id": 256,
+            "path": "@rootfs"
+          },
+          {
+            "id": 262,
+            "path": "@x/y"
+          },
+          {
+            "path": "@x"
+          }
+        ],
+        "default_subvolume": {
+          "id": 256
+        }
+      }
+    ],
+    "backup_sources": [
+      {
+        "path": "/boot",
+        "from": "/boot",
+        "device": "vda1",
+        "fstype": "ext4",
+        "source": "/dev/vda1",
+        "subvol": null
+      },
+      {
+        "path": "/",
+        "from": "/",
+        "device": "vda3",
+        "fstype": "btrfs",
+        "source": "/dev/vda3",
+        "subvol": "/@rootfs"
+      },
+      {
+        "path": "/mnt/y",
+        "from": "/mnt/y",
+        "device": "vda3",
+        "fstype": "btrfs",
+        "source": "/dev/vda3",
+        "subvol": "/@x/y"
+      }
+    ],
+    "fstab": [
+      {
+        "spec": "UUID=792b8695-24e4-43bf-8003-0151b424a789",
+        "file": "/boot",
+        "type": "ext4",
+        "options": "defaults",
+        "freq": 0,
+        "passno": 2,
+        "resolves_to": "vda1"
+      },
+      {
+        "spec": "UUID=652d9ab8-3955-4d1b-9641-56440532510d",
+        "file": "none",
+        "type": "swap",
+        "options": "sw",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda2"
+      },
+      {
+        "spec": "/dev/sr0",
+        "file": "/media/cdrom0",
+        "type": "udf,iso9660",
+        "options": "user,noauto",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": null
+      },
+      {
+        "spec": "/dev/sr1",
+        "file": "/media/cdrom1",
+        "type": "udf,iso9660",
+        "options": "user,noauto",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": null
+      },
+      {
+        "spec": "UUID=5dac49a0-9320-405a-8aea-f90d880a43b0",
+        "file": "/",
+        "type": "btrfs",
+        "options": "defaults,subvol=@rootfs",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda3"
+      },
+      {
+        "spec": "UUID=5dac49a0-9320-405a-8aea-f90d880a43b0",
+        "file": "/data",
+        "type": "btrfs",
+        "options": "subvol=@x",
+        "freq": 0,
+        "passno": 0,
+        "resolves_to": "vda3"
+      }
+    ],
+    "mounts": [
+      {
+        "source": "/dev/vda1",
+        "device": "vda1",
+        "target": "/boot",
+        "fstype": "ext4",
+        "options": "rw,relatime"
+      },
+      {
+        "source": "/dev/vda3",
+        "device": "vda3",
+        "target": "/",
+        "fstype": "btrfs",
+        "options": "rw,relatime,space_cache=v2,subvolid=256,subvol=/@rootfs",
+        "root": "/@rootfs"
+      },
+      {
+        "source": "/dev/vda3",
+        "device": "vda3",
+        "target": "/mnt/y",
+        "fstype": "btrfs",
+        "options": "rw,relatime,space_cache=v2,subvolid=262,subvol=/@x/y",
+        "root": "/@x/y"
+      },
+      {
+        "source": "/dev/vda3",
+        "device": "vda3",
+        "target": "/data",
+        "fstype": "btrfs",
+        "options": "subvol=@x",
+        "root": "/@x"
+      }
+    ],
+    "swaps": [
+      {
+        "file": "/dev/vda2",
+        "type": "partition"
+      }
+    ]
+  },
+  "boot": {
+    "loader": {
+      "name": "grub",
+      "firmware": "bios",
+      "via_shim": false
+    },
+    "grub": {
+      "dir": "/boot/grub",
+      "grub_cfg": {
+        "lang": null
+      },
+      "default_grub": {
+        "GRUB_DISTRIBUTOR": "`lsb_release -i -s 2> /dev/null || echo Debian`"
+      }
+    },
+    "initramfs": {
+      "generator": "initramfs-tools",
+      "resume": "UUID=652d9ab8-3955-4d1b-9641-56440532510d"
+    },
+    "kernels": {
+      "installed": [
+        {
+          "version": "6.1.0-57-amd64",
+          "running": false
+        },
+        {
+          "version": "6.1.0-58-amd64",
+          "running": true
+        }
+      ]
+    },
+    "cmdline": {
+      "storage": {
+        "resume_offset": null
+      }
+    },
+    "package_db": "dpkg",
+    "esps": [],
+    "efi": null
+  },
+  "mondo": {
+    "schema": 2,
+    "version": "0.1.0",
+    "backup": {
+      "serial": "deb-1",
+      "made": "Tue Dec 22 06:19:58 AM UTC 2026",
+      "system": "Debian GNU/Linux 12 (bookworm)",
+      "records_sha256": "e53b549dccd8e262961d1afa0acaafa6e94e14132f1d889e777b2e21f4736e6e"
+    },
+    "grade": {
+      "name": "proven_other_disks",
+      "text": "Restores of this system have been tested, but not with disks like these (btrfs)."
+    },
+    "answers": [],
+    "values": [
+      {
+        "path": "/storage/disks/0/logical_sector_size",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/size_bytes",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partition_table/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["grub.cfg"]
+      },
+      {
+        "path": "/storage/disks/0/partition_table/disk_signature",
+        "from": "record",
+        "source": "BOOTLOADER.MBR",
+        "checked_by": ["fdisk"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/bootable",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/bootable",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/start_lba",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/sectors",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": ["mountlist", "/proc/partitions"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/type",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/bootable",
+        "from": "log",
+        "source": "fdisk in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/boot_code/kind",
+        "from": "record",
+        "source": "bootloader.device and BOOTLOADER.MBR",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["mount", "fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["mount", "fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/type",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/1/content/uuid",
+        "from": "record",
+        "source": "mountlist.txt",
+        "checked_by": ["fstab"]
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/blocks",
+        "from": "derived",
+        "source": "the device's size",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/inodes",
+        "from": "log",
+        "source": "df -i in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/free_blocks",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/reserved_blocks",
+        "from": "log",
+        "source": "df in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/features",
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/block_size",
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/0/content/inode_size",
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/btrfs/0/uuid",
+        "from": "derived",
+        "source": "the file system's own",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/btrfs/0/subvolumes/0/path",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": ["mount"]
+      },
+      {
+        "path": "/storage/btrfs/0/subvolumes/1/path",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/btrfs/0/subvolumes/2/path",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/btrfs/0/default_subvolume/id",
+        "from": "derived",
+        "source": "where / was",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/total_bytes",
+        "from": "derived",
+        "source": "the device's size",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/features",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/compat_ro_features",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/node_size",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/sector_size",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/disks/0/partitions/2/content/checksum",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/btrfs/0/allocation_profiles",
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/0/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/1/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/4/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/fstab/5/resolves_to",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/0",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/1",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/2",
+        "from": "log",
+        "source": "mount in Mondo's log",
+        "checked_by": []
+      },
+      {
+        "path": "/storage/mounts/3",
+        "from": "file",
+        "source": "/etc/fstab",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/grub/dir",
+        "from": "file",
+        "source": "the names in /boot",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/initramfs/generator",
+        "from": "file",
+        "source": "the names in /usr",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/package_db",
+        "from": "file",
+        "source": "the names in /var",
+        "checked_by": []
+      },
+      {
+        "path": "/boot/kernels/installed",
+        "from": "file",
+        "source": "the names in /boot",
+        "checked_by": []
+      },
+      {
+        "path": "/firmware/mode",
+        "from": "record",
+        "source": "boot-type",
+        "checked_by": []
+      },
+      {
+        "path": "/host/hostname",
+        "from": "file",
+        "source": "/etc/hostname",
+        "checked_by": []
+      },
+      {
+        "path": "/os/id",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/version_id",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/version_codename",
+        "from": "file",
+        "source": "/etc/os-release",
+        "checked_by": []
+      },
+      {
+        "path": "/os/kernel_release",
+        "from": "derived",
+        "source": "the installed kernels",
+        "checked_by": []
+      }
+    ],
+    "open": [
+      {
+        "code": "ext_features",
+        "level": "start",
+        "kind": "guess",
+        "paths": [
+          "/storage/disks/0/partitions/0/content/features",
+          "/storage/disks/0/partitions/0/content/block_size",
+          "/storage/disks/0/partitions/0/content/inode_size"
+        ],
+        "from": "file",
+        "source": "/etc/mke2fs.conf",
+        "what": "ext4 on vda1: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
+        "why": "Mondo doesn't record which features a file system had.  Nor does it record other settings, such as what the kernel does after an error (`tune2fs -e`): the new file system has the usual ones",
+        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them; if the blocks of a file system had another size, its numbers of blocks (all, free, kept for root), the groups of blocks and inodes, the first block and the room to grow were others too",
+        "change": []
+      },
+      {
+        "code": "btrfs_default",
+        "level": "start",
+        "kind": "guess",
+        "paths": ["/storage/btrfs/0/default_subvolume/id"],
+        "from": "derived",
+        "source": "where / was",
+        "what": "the default subvolume of the btrfs on vda3: @rootfs (ID 256)",
+        "why": "Mondo doesn't record which one it was.  / is the subvolume @rootfs, and /boot/grub/grub.cfg doesn't name it: with that the kernel most likely found it as the default one",
+        "risk": "if it was another one, the kernel or its initramfs looks for / in the wrong subvolume",
+        "change": []
+      },
+      {
+        "code": "subvolume_differs",
+        "level": "loss",
+        "kind": "guess",
+        "paths": ["/storage/btrfs/0/subvolumes/2/path"],
+        "from": "file",
+        "source": "/etc/fstab",
+        "what": "nothing of the btrfs on vda3 was mounted at /data, and /etc/fstab has the subvolume @x there: the files that the backup has from /data go into that",
+        "why": "the restored system mounts what /etc/fstab says, and so does `load`",
+        "risk": "they were in the file system above, and what was in @x isn't in the backup",
+        "change": []
+      },
+      {
+        "code": "btrfs_features",
+        "level": "start",
+        "kind": "guess",
+        "paths": [
+          "/storage/disks/0/partitions/2/content/features",
+          "/storage/disks/0/partitions/2/content/compat_ro_features",
+          "/storage/disks/0/partitions/2/content/node_size",
+          "/storage/disks/0/partitions/2/content/sector_size",
+          "/storage/disks/0/partitions/2/content/checksum",
+          "/storage/btrfs/0/allocation_profiles"
+        ],
+        "from": "derived",
+        "source": "the oldest installed kernel",
+        "what": "btrfs on vda3: features extended_iref skinny_metadata no_holes free_space_tree, nodes of 16384 bytes, sectors of 4096, checksum crc32c, data single, metadata dup",
+        "why": "Mondo doesn't record how a btrfs was made.  These are what mkfs.btrfs gives it by itself in release 6.1, the number of the oldest installed kernel.  The system's own can be another one, as beside a kernel from backports.  How free space is kept is by the options that `mount` shows",
+        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+        "change": []
+      },
+      {
+        "code": "btrfs_lost",
+        "level": "loss",
+        "kind": "left_out",
+        "paths": ["/storage/btrfs/0/subvolumes", "/storage/btrfs/0/quota_enabled", "/storage/btrfs/0/qgroups"],
+        "from": "record",
+        "source": "no record",
+        "what": "on vda3 only these subvolumes are made: @rootfs (ID 256), @x/y (ID 262), @x, with new IDs for @x.  Any other one that could be reached from / comes back as a directory with its files, a snapshot as one more copy of them; one that couldn't isn't in the backup.  Nor are the files that lay beside the subvolumes, in the top level itself, since no record has that mounted on vda3: such as those in Timeshift's directory timeshift-btrfs",
+        "why": "Mondo saves files, and records no subvolumes; these are the ones that something mounts",
+        "risk": "gone are snapshots as such, and which subvolumes were read-only, quotas, settings such as `chattr +C`, and what files shared.  Snapper, Docker or `btrfs send` don't find what they made",
+        "change": []
+      },
+      {
+        "code": "system_unproven",
+        "level": "start",
+        "kind": "unproven",
+        "paths": [],
+        "from": "derived",
+        "source": "the list of tests in bko-mondo",
+        "what": "Restores of this system have been tested, but not with disks like these (btrfs).",
+        "why": "every system and every kind of disk has its own ways; restored in tests were Debian 12, MX Linux 25, Debian 13, Ubuntu 24.04, Ubuntu 26.04, Linux Mint 22, Zorin OS 18, KDE neon, elementary OS 8, Devuan 6, Kali Linux, Rocky Linux 10, Fedora 44",
+        "risk": "something that nobody has seen yet can keep it from starting",
+        "change": []
+      }
+    ],
+    "notes": [
+      {
+        "code": "disk_left_out",
+        "text": "vdb: nothing of it is in the backup; left out"
+      },
+      {
+        "code": "mounted_by_hand",
+        "text": "the subvolume @x/y of the btrfs on vda3 was mounted at /mnt/y, but not by /etc/fstab: `load` mounts it there for the restore, so that its files go into it, and the restored system doesn't.  If only a directory of it was there, its files come out too high up in it: no record tells the two apart"
+      },
+      {
+        "code": "debconf_device",
+        "text": "grub-pc remembers its disk by the hardware: its next update asks for the new one"
+      },
+      {
+        "code": "no_label",
+        "text": "nothing in the backup names a label of vda1, vda2, vda3: if there was one, it is lost"
+      },
+      {
+        "code": "left_out",
+        "text": "not in the backup, so gone after a restore: whatever was in /media, which Mondo never saves, and in /mnt/work, which was excluded when the backup was made.  Nor is what was in /tmp, /run, /mnt/cdrom and /mnt/floppy"
+      }
+    ],
+    "disks": [
+      {
+        "name": "vda",
+        "size_bytes": 17179869184,
+        "model": null
+      }
+    ],
+    "accepted": {
+      "when": "2026-12-22T12:30:00Z",
+      "sha256": "795a404eafaafa7a82d3209caff28f664d51faec96c02732df565d4405ac6598"
+    }
+  }
+}

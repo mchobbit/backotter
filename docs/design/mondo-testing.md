@@ -481,7 +481,8 @@ Two more count only where a better source is missing:
 - `GRUB_ENABLE_CRYPTODISK=y`, if neither `/etc/crypttab` nor the log's mounts
   and disks are there.  elementary OS and Mageia write it on every machine
   (seen in the dumps), so with one of those sources it says nothing, and isn't
-  noted either.  A `y` in any line of any of GRUB's files counts, also if a later
+  noted either.  A `y`, or a value that starts with one (grub-install's own test),
+  in any line of any of GRUB's files counts, also if a later
   one says `n`, which can stand in an `if` that wasn't true; so does a value that
   only the shell knows, and a file that can't be used but has the word in it.  The
   layout itself has the last value, as `grub-mkconfig` does.
@@ -1075,6 +1076,12 @@ is refused.  Besides what the reviews had named, the check found:
   first one, and the backup was refused;
 - a `noauto` line whose place had something of another device on it: `load` mounts that line
   then, and the layout went by the device's own mounts alone.
+
+2027-01-01: this check fails.  bko-holt has since learnt not to mount a place that another mount
+hid during the backup (holt/src/load/elsewhere.rs), and the layout still has it: so `unpack`
+would refuse 206 of 5,022 machines.  It would refuse one more, as `/srv` has a `noauto` line
+there that `load` leaves out, and the layout still counts that as hiding what is below `/srv`.
+The named machines pass.
 
 ### Tier 2: records of real Mondo
 

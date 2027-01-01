@@ -75,8 +75,9 @@ pub(super) struct Tree {
     pub left: BTreeSet<String>,
     /// And where the backup has nothing of it, but at a place by hand.
     unheld: BTreeSet<String>,
-    /// Of `listed` what `load` would leave, and then not make the subvolume: so it is told
-    /// that something was mounted there.
+    /// Of `listed` what `load` is told that something was mounted there: else it would leave
+    /// it, and then not make the subvolume, or not mount a line without `noauto`, which
+    /// `unpack` looks for.
     forced: BTreeSet<String>,
     /// Subvolumes that `load` wouldn't make, and that aren't in `subvolumes` for it.
     pub unmade: Vec<String>,
@@ -1205,7 +1206,8 @@ impl Plan {
 /// Whether L is a `noauto` line that wasn't mounted, as far as the layout can say it: its
 /// list of mounts has nothing at that place, of any device that it has.  `load` leaves it out
 /// where the layout says what the backup was made of, but not where the boot loader is.
-/// `noauto_unmounted_kind` in holt/src/load/unlisted.rs.
+/// `unmounted_kind` in holt/src/load/unlisted.rs, which leaves out one without `noauto` too:
+/// for those see `forced`.
 pub(super) fn idle(work: &Work<'_>, l: &FstabLine) -> bool {
     let has = |o: &str| l.options.split(',').any(|x| x == o);
     if !has("noauto") || has("x-systemd.automount") {
@@ -1259,6 +1261,9 @@ fn by_hand(work: &Work<'_>, trees: &mut [Tree]) {
             let nothing = (whole && !there) || files_at(facts, at) == 0;
             if at != "/" && nothing && all.iter().any(|(_, p)| is_in(p, path)) {
                 t.unheld.insert(at.clone());
+                if line.is_some_and(|l| l.options.split(',').all(|o| o != "noauto")) {
+                    t.forced.insert(at.clone());
+                }
             }
         }
     }
@@ -2338,9 +2343,13 @@ pub(super) fn root_at(work: &Work<'_>, name: &str, target: &str) -> Option<Strin
     Some(format!("/{path}"))
 }
 
-/// Of what fstab mounts, all that MOUNTS, the layout's, hasn't got: device, place and
-/// options.  `load` goes by that list where something was mounted by hand.
-pub(super) fn not_shown(work: &Work<'_>, mounts: &[Value]) -> Vec<(String, String, String)> {
+/// Of what fstab mounts, all that isn't at one of PLACES, those of the log's mounts: device,
+/// place and options.  `load` goes by the layout's list of mounts where something was
+/// mounted by hand.
+pub(super) fn not_shown(
+    work: &Work<'_>,
+    places: &BTreeSet<String>,
+) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     if !some_by_hand(work) {
         return out;
@@ -2348,7 +2357,7 @@ pub(super) fn not_shown(work: &Work<'_>, mounts: &[Value]) -> Vec<(String, Strin
     for l in work.facts.fstab.here().into_iter().flatten() {
         let mut all = work.contents.iter();
         let own = all.find(|(_, c)| c.kind != "swap" && c.is_at(&l.file));
-        let there = mounts.iter().any(|m| m.get_str("target") == Some(&l.file));
+        let there = places.contains(&l.file);
         // Without files it wasn't mounted.
         let left = l.options.split(',').any(|o| o == "noauto");
         let left = left && files_at(work.facts, &l.file) == 0;
@@ -2407,7 +2416,8 @@ pub(super) fn sources(work: &Work<'_>, mounts: &[Value]) -> Vec<Value> {
 
 /// Whether `load` doesn't mount L, a line of LAYOUT's fstab: where the layout says what was
 /// mounted by hand it leaves out a `noauto` line that wasn't mounted, and the backup has
-/// nothing of it.  `noauto_unmounted_kind` in holt/src/load/unlisted.rs.
+/// nothing of it.  `unmounted_kind` in holt/src/load/unlisted.rs would leave out one without
+/// `noauto` too, but the layout's list of mounts has each of those (`not_shown`).
 pub(crate) fn passed_over(layout: &Value, l: &Value) -> bool {
     let sources = layout.arr_at(&["storage", "backup_sources"]);
     let options = l.get_str("options").unwrap_or_default();
@@ -3504,6 +3514,12 @@ pub(super) mod tests {
             &[ROOTFS, auto, ("/mnt/y", "", "subvolid=262,subvol=/@x/y")],
             &[("/mnt/y", MOUNTED)],
         );
+        let above = ("/mnt", "subvol=@x", "");
+        add(
+            "below-one-not-mounted",
+            &[ROOTFS, above, hand],
+            &[("/mnt/x", MOUNTED)],
+        );
         // One of these isn't mounted, and then the other isn't either.
         add(
             "only-noauto",
@@ -3539,6 +3555,36 @@ pub(super) mod tests {
             ways: &[("/mnt/h", "from /home")],
         });
         all
+    }
+
+    /// `load` leaves a line of fstab whose place had nothing, unless the layout's list of
+    /// mounts has it: and for each without `noauto` `unpack` looks, with the disk made anew.
+    #[test]
+    fn a_line_that_was_not_mounted_is_a_mount_of_the_layout() {
+        let hand = ("/mnt/x", "", X);
+        let in_it = ("/mnt/y", "", "subvolid=262,subvol=/@x/y");
+        for (options, by_hand, is_mounted) in [
+            ("subvol=@x", hand, true),
+            ("subvol=@x", in_it, true),
+            ("nofail,subvol=@x", hand, true),
+            ("noauto,subvol=@x", hand, false),
+            ("noauto,subvol=@x", in_it, false),
+        ] {
+            let line = ("/data", options, "");
+            let v = made(&on_btrfs(&[ROOTFS, line, by_hand]), &[]);
+            let at_data = |v: &&Value, k: &str| v.get_str(k) == Some("/data");
+            let mut mounts = v.arr_at(&["storage", "mounts"]).iter();
+            let row = mounts.find(|m| at_data(m, "target"));
+            let root = row.map(|m| m.get_str("root").unwrap_or_default());
+            let all = format!("{options} {}", by_hand.0);
+            assert_eq!(root, is_mounted.then_some("/@x"), "{all}");
+            let mut lines = v.arr_at(&["storage", "fstab"]).iter();
+            let line = lines.find(|l| at_data(l, "file")).unwrap();
+            assert_eq!(passed_over(&v, line), !is_mounted, "{all}");
+            // The backup has nothing of the subvolume from there.
+            let mut sources = v.arr_at(&["storage", "backup_sources"]).iter();
+            assert!(!sources.any(|s| at_data(&s, "path")), "{all}");
+        }
     }
 
     /// `load` mounts only some of the places by hand, and the layout has just those: with

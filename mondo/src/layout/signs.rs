@@ -285,8 +285,11 @@ impl<'a> Seen<'a> {
     fn grub_opens(&self) -> Option<(String, &'static str)> {
         // autorewritten
         const KEY: &str = "GRUB_ENABLE_CRYPTODISK";
+        // grub-install's own test (util/config.c), as `grub_cryptodisk_on` in
+        // holt/src/keyboard.rs: `yes` is on too, but `true` and `Y` aren't.
+        let is_on = |v: &str| v.strip_prefix(['"', '\'']).unwrap_or(v).starts_with('y');
         // A value that the shell has to work out can be `y`.
-        let yes = |v: &str| v == "y" || v.contains(['$', '`']);
+        let yes = |v: &str| is_on(v) || v.contains(['$', '`']);
         let mut files = self.facts.grub_settings();
         if let Some((file, _)) = files.find(|(_, set)| set.every(KEY).any(yes)) {
             return Some((file, "GRUB_ENABLE_CRYPTODISK=y"));
@@ -972,7 +975,11 @@ mod tests {
         grub KEY y; no-partitions => ok
         grub KEY y; no-fdisk; no-partitions => grub KEY=y in /etc/default/grub
         grub KEY y; no-log; crypttab => ok
-        grub KEY yes; drop-in KEY Y; unused GRUB_ENABLE_CRYPTO=y; no-log => ok
+        # It is on by the first letter of its value, as for grub-install.
+        grub KEY yes; no-log => grub KEY=y in /etc/default/grub
+        grub KEY true; drop-in KEY yes; no-log => grub KEY=y in /etc/default/grub.d/x.cfg
+        grub KEY 'y'; no-log => grub KEY=y in /etc/default/grub
+        grub KEY true; drop-in KEY Y; unused GRUB_ENABLE_CRYPTO=y; no-log => ok
         grub KEY y`:`; no-log => grub KEY=y in /etc/default/grub
         # One that can't be read says nothing; one that is empty does.
         grub KEY y; no-mounts; bad-crypttab => grub KEY=y in /etc/default/grub

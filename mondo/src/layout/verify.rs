@@ -783,10 +783,19 @@ const F2FS: [&str; 11] = [
     "sb_checksum",
     "compression",
 ];
+/// Those that it makes only with `extra_attr` (1.16.0, run).
+const F2FS_EXTRA: [&str; 5] = [
+    "project_quota",
+    "inode_checksum",
+    "flexible_inline_xattr",
+    "inode_crtime",
+    "compression",
+];
 const NILFS2: [&str; 1] = ["block_count"];
 
 // What is said of more than one type.
 const UNKNOWN_FEATURE: &str = "have one that isn't known";
+const NEEDS_ANOTHER: &str = "has one without another that it needs";
 const BAD_BLOCK: &str = "is no size for this type, or less than a sector of the disk";
 const TOO_LARGE: &str = "is more than the device has";
 
@@ -969,8 +978,7 @@ impl<'c> ContentCheck<'c> {
         };
         self.need(ok, "features", text);
         let ok = NEEDS.iter().all(|(one, other)| !has(one) || has(other));
-        let text = "has one without another that it needs";
-        self.need(ok, "features", text);
+        self.need(ok, "features", NEEDS_ANOTHER);
     }
 
     /// The features that `load` tells mkfs of a btrfs, an F2FS or a NILFS2: the list must
@@ -1016,6 +1024,10 @@ impl<'c> ContentCheck<'c> {
 
     fn f2fs(&mut self) {
         self.known_features(&F2FS);
+        let features = self.names("features");
+        let ok =
+            features.contains(&"extra_attr") || !features.iter().any(|f| F2FS_EXTRA.contains(f));
+        self.need(ok, "features", NEEDS_ANOTHER);
         let block = self.number("block_size");
         let ok = block == 4096 && self.device.sector <= block;
         self.need(ok, "block_size", BAD_BLOCK);
@@ -2430,6 +2442,9 @@ features = null or "quota" => features: are missing
 features = ["encrypt", "extra_attr", "project_quota", "inode_checksum", "flexible_inline_xattr", "quota",
   "inode_crtime",
   "lost_found", "verity", "sb_checksum", "compression"] => ok
+features = ["extra_attr", "compression"] or ["encrypt", "quota", "lost_found", "verity", "sb_checksum"] => ok
+features = ["compression"] or ["project_quota", "quota"] or ["inode_checksum"] or ["flexible_inline_xattr"]
+  or ["inode_crtime"] => features: has one without another that it needs
 features = ["zoned"] or ["quota", 1] => features: have one that isn't known
 block_size = 512 or 2048 or 16384 or null & no blocks
   => block_size: is no size for this type, or less than a sector of the disk

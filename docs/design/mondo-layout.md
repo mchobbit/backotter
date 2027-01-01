@@ -981,10 +981,20 @@ with one name stays.  What was hidden during the backup isn't in it, and the poi
 With such a list `load` also passes over a line of fstab with `noauto` whose place
 had nothing mounted, and what was there goes into the file system above, as it was.  If that
 line names a snapshot of Timeshift's (`timeshift-btrfs/snapshots/NAME/@`) and nothing that is
-mounted shows it, `load` doesn't make it, and the layout hasn't got it: [`mount_empty`].  One with
+mounted shows it, `load` doesn't make it, and the layout hasn't got it: [`mount_empty`].  A line
+without `noauto` it would pass over too, if nothing said that it was mounted.  So the layout's
+`mounts` has each of those, also where the log hasn't: `load` mounts it, as `unpack` expects, and
+what was there goes into that: [`subvolume_differs`].  Such a row stands before the first one
+whose place is below its own, as a start of the system would mount it: what is listed later and
+further up, `load` takes for what hid the place, and doesn't mount that.  A subvolume with
 a comma in its name that `load` would have to mount is refused, `btrfs`: it does that with
-`subvol=`, which the comma ends.  Checked against bko-holt's own plans, on named machines and
-on random ones: mondo-testing.md, "Random machines".
+`subvol=`, which the comma ends.
+
+Not right yet: a place that really was hidden during the backup, by a later mount further up or
+at the same place.  Today's `load` may not mount it, and `unpack --layout` then stops with
+"isn't mounted", with the disks already erased.  Mounting the place by hand helps.  The rest is
+checked against bko-holt's own plans on named machines.  On random ones that check fails, nearly
+always for these places: mondo-testing.md, "Random machines".
 
 mondo-unpack.md, "Two more systems", has what becomes of the mount point.  Another file system
 that was mounted by hand stays `not_mounted`.
@@ -1767,10 +1777,11 @@ What tells them:
   once, at however many places it is.  What is over can also be Docker's pool or
   another partition in a disk image: by its number nothing tells it from an
   encrypted disk.  With the list nothing is counted, since it names each one.
-  `GRUB_ENABLE_CRYPTODISK=y` only says that GRUB may open a disk, and elementary
-  OS and Mageia set it on every machine.  It is a sign only if the backup has
-  neither `/etc/crypttab` nor both `mount result:` and a list of the disks; then
-  in any line of any of GRUB's files, whatever a later one says, and in one that
+  `GRUB_ENABLE_CRYPTODISK=y` (or any value that starts with `y`, as grub-install has it)
+  only says that GRUB may open a disk, and elementary OS and Mageia set it on every
+  machine.  It is a sign only if the backup has neither `/etc/crypttab` nor both
+  `mount result:` and a list of the disks; then in any line of any of GRUB's files,
+  whatever a later one says, and in one that
   can't be used.
   Not counted: Docker's, os-prober's and a loop device's, a volume
   that is gone but whose group is known, and one that was mounted by hand
@@ -1850,7 +1861,9 @@ and `--accept` use it on the file.
    `block_group_tree` not without `free_space_tree` and `no_holes`, a known checksum, nodes
    and sectors of a size that goes together, no more bytes than the device, and as
    `grub_env_block` an empty object, if any.  F2FS and NILFS2 have known features, a block
-   size and no more than the device holds.
+   size and no more than the device holds.  F2FS has `compression`, `project_quota`,
+   `flexible_inline_xattr`, `inode_checksum` and `inode_crtime` only with `extra_attr`: else
+   mkfs.f2fs makes none (1.16.0, run).
 9. Labels: ext 16 bytes, XFS 12, FAT 11, swap 15, btrfs 255, F2FS 512, NILFS2 80.  FAT's
    has no character that mkfs.fat refuses.
 10. LVM: names in LVM's letters, ids in its form (letters, digits, `!` and
@@ -2459,7 +2472,10 @@ them with what the reader makes of the media in `BKO_MONDO_LAYOUT_MEDIA`.
 **Golden layouts**: `deb.json`, `ubuefi.json` and `rlvm.json`, in the form that
 `--accept` writes, with a fixed date; compared byte
 for byte but for `mondo.version`.  Changed only by hand, with the reason in the
-commit.
+commit.  So are `not-mounted.json`, `in-one-not-mounted.json` and `below-one-not-mounted.json`,
+of three of the machines with a subvolume mounted by hand in `layout/btrfs.rs`: fstab has a
+place there that wasn't mounted, in the third above the one by hand.  bko-holt's test holds that
+`load` mounts both.
 
 **The gate**: each path that writes a layout, with and without open points; the
 format swapped by hand in both directions, and an edit after the acceptance,

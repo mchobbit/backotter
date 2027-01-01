@@ -1333,11 +1333,13 @@ fn elsewhere(work: &Work<'_>, target: &str) -> Option<(&'static str, String)> {
     (!same).then_some((by, name))
 }
 
-/// `mount`'s lines for the devices of the layout, and what `load` needs beside them.
+/// `mount`'s lines for the devices of the layout, and what `load` needs beside them:
+/// each of those before what is below its place, as a start of the system would mount it.
+/// `load` takes what is listed later, and further up, for what hid a place.
 fn mounts(work: &mut Work<'_>) -> Vec<Value> {
     // autorewritten
     const LOG: &str = "mount in Mondo's log";
-    let mut out = Vec::new();
+    let mut all: Vec<Row> = Vec::new();
     let mut seen = BTreeSet::new();
     for m in work.facts.mounts.here().into_iter().flatten() {
         let Some(name) = work.device(&m.source) else {
@@ -1359,10 +1361,11 @@ fn mounts(work: &mut Work<'_>) -> Vec<Value> {
         }
         // Mounted twice at one place it is there twice, and once is enough.
         if seen.insert((&m.source, &m.target, &m.options)) {
-            add_mount(work, &mut out, m, &name, (Whence::Log, LOG));
+            all.push((m.clone(), name, (Whence::Log, LOG)));
         }
     }
-    for (name, target, options) in btrfs::not_shown(work, &out) {
+    let places = all.iter().map(|(m, ..)| m.target.clone()).collect();
+    for (name, target, options) in btrfs::not_shown(work, &places) {
         let lv = work.volumes.lvs.iter().find(|l| l.name == name);
         let path = lv.map_or_else(|| name.clone(), |l| format!("mapper/{}", l.dm_name));
         let m = Mounted {
@@ -1371,30 +1374,34 @@ fn mounts(work: &mut Work<'_>) -> Vec<Value> {
             fstype: work.contents[&name].kind.clone(),
             options,
         };
-        add_mount(work, &mut out, &m, &name, (Whence::File, "/etc/fstab"));
+        let at = btrfs::trim(&m.target);
+        let is_below = |o: &str| o != at && btrfs::is_below(o, at);
+        let first = all
+            .iter()
+            .position(|(o, ..)| is_below(btrfs::trim(&o.target)));
+        let row = (m, name, (Whence::File, "/etc/fstab"));
+        all.insert(first.unwrap_or(all.len()), row);
     }
-    out
+    let all = all.iter().enumerate();
+    all.map(|(i, row)| mount_entry(work, i, row)).collect()
 }
 
-/// M, a mount of the device NAME, as the next of MOUNTS, the layout's.
-fn add_mount(
-    work: &mut Work<'_>,
-    mounts: &mut Vec<Value>,
-    m: &Mounted,
-    name: &str,
-    (from, source): (Whence, &str),
-) {
+/// A mount, the name of its device, and the record that it is from.
+type Row = (Mounted, String, (Whence, &'static str));
+
+/// The mount at place I of the layout's.
+fn mount_entry(work: &mut Work<'_>, i: usize, (m, name, (from, source)): &Row) -> Value {
     // autorewritten
-    let path = format!("/storage/mounts/{}", mounts.len());
-    work.marks.value(path, from, source);
-    let mount = Obj::new()
+    let path = format!("/storage/mounts/{i}");
+    work.marks.value(path, *from, source);
+    Obj::new()
         .set("source", m.source.as_str())
-        .set("device", name)
+        .set("device", name.as_str())
         .set("target", m.target.as_str())
         .set("fstype", m.fstype.as_str())
         .set("options", m.options.as_str())
-        .set_some("root", btrfs::root_at(work, name, &m.target));
-    mounts.push(mount.build());
+        .set_some("root", btrfs::root_at(work, name, &m.target))
+        .build()
 }
 
 #[cfg(test)]
@@ -2601,6 +2608,41 @@ mod tests {
         let root = |i| at(&v, &format!("/storage/mounts/{i}")).get_str("root");
         let roots = [None, Some("/@rootfs"), Some("/@x"), Some("/@srv")];
         assert_eq!([0, 1, 2, 3].map(root), roots);
+    }
+
+    /// `load` takes what is listed later, and further up, for what hid a place.
+    #[test]
+    fn a_line_that_was_not_mounted_comes_before_what_is_below_its_place() {
+        let in_order = |f: &Facts, want: &[(&str, &str)]| {
+            let v = made(f, &[]);
+            let all = v.arr_at(&["storage", "mounts"]).iter().enumerate();
+            let all = all.map(|(i, m)| {
+                let by = from(&v, &format!("/storage/mounts/{i}"));
+                (m.get_str("target").unwrap(), by)
+            });
+            assert_eq!(all.collect::<Vec<_>>(), want);
+        };
+        let by_hand = ("/mnt/x", "", "subvolid=300,subvol=/@x");
+        let (boot, root) = (("/boot", "log"), ("/", "log"));
+        let (mnt, x) = (("/mnt", "file"), ("/mnt/x", "log"));
+        // The same subvolume, or another one.
+        let own = on_btrfs(&[ON_ROOTFS, ("/mnt", "subvol=@x", ""), by_hand]);
+        in_order(&own, &[boot, root, mnt, x]);
+        let other = on_btrfs(&[ON_ROOTFS, ("/mnt", "subvol=@m", ""), by_hand]);
+        in_order(&other, &[boot, root, mnt, x]);
+        // Another file system, and one that only the log lacks.
+        let mut f = on_btrfs(&[ON_ROOTFS, by_hand]);
+        data_disk(&mut f, "/mnt", "ext4");
+        below(&mut f, "mnt", 12);
+        in_order(&f, &[boot, root, mnt, x]);
+        here(&mut f.mounts).retain(|m| m.target != "/");
+        in_order(&f, &[("/", "file"), boot, mnt, x]);
+        // A name that only begins like it isn't below it.
+        let mut f = on_btrfs(&[ON_ROOTFS, ("/mn", "subvol=@m", ""), by_hand]);
+        in_order(&f, &[boot, root, x, ("/mn", "file")]);
+        // One that is below it comes after it, also from the log's end.
+        mount(&mut f, "/dev/vda3 /mn/a btrfs rw,subvolid=300,subvol=/@x");
+        in_order(&f, &[boot, root, x, ("/mn", "file"), ("/mn/a", "log")]);
     }
 
     #[test]

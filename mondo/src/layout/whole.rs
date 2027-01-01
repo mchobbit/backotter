@@ -1,5 +1,6 @@
 //! From the fixtures to the finished layout: both halves together.
 
+use super::btrfs::tests::by_hands;
 use super::gather::fixture;
 use super::testing::*;
 use super::{Facts, accept, facts, logfile};
@@ -31,19 +32,36 @@ fn golden(name: &str) -> Value {
 fn the_real_backups_give_the_golden_layouts() {
     for name in fixture::ALL {
         let facts = read(name);
-        let file = made(&facts, &[]);
-        let judged = accept::judge(&file, &facts).unwrap();
-        let mut got = accept::accept(&file, &judged, "2026-12-22T12:30:00Z");
-        let want = golden(name);
-        set(
-            &mut got,
-            "/mondo/version",
-            at(&want, "/mondo/version").clone(),
-        );
-        for e in accept::compare(&got, &want) {
-            eprintln!("{name} {}: golden {:?}, now {:?}", e.path, e.made, e.file);
-        }
-        assert_eq!(got.pretty().trim_end(), want.pretty().trim_end(), "{name}");
+        is_golden(name, &facts);
+    }
+}
+
+/// That the layout of FACTS, accepted, is NAME.json.
+fn is_golden(name: &str, facts: &Facts) {
+    let file = made(facts, &[]);
+    let judged = accept::judge(&file, facts).unwrap();
+    let mut got = accept::accept(&file, &judged, "2026-12-22T12:30:00Z");
+    let want = golden(name);
+    set(
+        &mut got,
+        "/mondo/version",
+        at(&want, "/mondo/version").clone(),
+    );
+    for e in accept::compare(&got, &want) {
+        eprintln!("{name} {}: golden {:?}, now {:?}", e.path, e.made, e.file);
+    }
+    assert_eq!(got.pretty().trim_end(), want.pretty().trim_end(), "{name}");
+}
+
+/// Machines with a line of fstab that wasn't mounted, and its subvolume, or one in it,
+/// mounted by hand.  `holt/tests/mondo_layouts.rs` checks that `load` mounts both by these
+/// layouts.
+#[test]
+fn a_line_that_was_not_mounted_gives_the_layouts_that_bko_holt_plans() {
+    for name in ["not-mounted", "in-one-not-mounted", "below-one-not-mounted"] {
+        let mut hands = by_hands().into_iter();
+        let hand = hands.find(|h| h.name == name).unwrap();
+        is_golden(name, &hand.facts);
     }
 }
 

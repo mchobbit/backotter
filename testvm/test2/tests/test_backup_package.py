@@ -28,10 +28,15 @@ DIR = "/usr/libexec/backotter"
 ARCHES = (("amd64", "linux", "x86_64"), ("arm64", "linux-arm64", "aarch64"))
 INSTALL, REMOVE = (os.path.join(STICK, f"backup-package-{n}.sh") for n in ("install", "remove"))
 KNOWS = DIR + "/bko-backup"     # (what makes a bko-backup new enough for a package)
+KEY_FILE = "/usr/share/backotter/backotter-packages.asc"
 # What both packages hold: path: (mode, a link's target).
 BOTH = {DIR: (0o755, ""), DIR + "/SHA256SUMS": (0o644, ""), "/usr/sbin/bko-backup": (0o777, "../libexec/backotter/bko-backup"),
         "/usr/bin/backotter-get": (0o777, "../libexec/backotter/backotter-get"),
+        "/usr/share/backotter": (0o755, ""), KEY_FILE: (0o644, ""),
         **{f"{DIR}/{n}": (0o755, "") for n in ("backotter-get", *THREE)}}
+KEY = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\na made-up key\n-----END PGP PUBLIC KEY BLOCK-----\n"
+LICENCE = ("GPL-3.0-or-later AND GPL-3.0-or-later WITH GCC-exception-3.1 AND LGPL-2.1-or-later AND "
+           "Apache-2.0 WITH LLVM-exception AND ")
 NEEDRESTART = """# BackOtter: a backup that is running isn't restarted when its package is upgraded.
 $nrconf{override_rc}->{qr(^bko-backup\\.service$)} = 0;
 """
@@ -47,7 +52,12 @@ class PackageCase(BB.SetCase):
     def setUp(self):
         super().setUp()
         self.out = os.path.join(self.t, "rel")
+        self.key = os.path.join(self.t, "key.asc")
+        wr(self.key, KEY)
         self.assertEqual(self.refresh().returncode, 0)
+
+    def env(self, **over):
+        return super().env(**{"PACKAGE_KEY": self.key, **over})
 
     def bytes(self, p, tag=""):
         return program("bko-backup", p, KNOWS, tag)
@@ -97,9 +107,11 @@ class PackageCase(BB.SetCase):
     def licence(self, data):
         t = data.decode()
         for x in ("GPL-3.0-or-later", "Apache-2.0 or MIT", "Copyright (c) 2022 Alexander Weiss",
-                  "Permission is hereby granted, free of charge", "bko-backup and bko-holt", "aren't listed here yet",
+                  "Permission is hereby granted, free of charge", "bko-backup and bko-holt", "the Rust libraries in\nrustic-bko",
+                  "The Rust standard library", "GCC RUNTIME LIBRARY EXCEPTION", "GNU LESSER GENERAL PUBLIC LICENSE", "a made-up library 1.0.0",
                   "Copyright (c) 2019-2026 Frank Denis", "Copyright (c) 2006-2009 Graydon Hoare", "2009-2013 Mozilla Foundation"):
             self.assertIn(x, t)
+        self.assertNotIn("aren't listed here yet", t)
         self.assertTrue(data.endswith(rd(GPL3, "rb")))
 
 
@@ -129,6 +141,7 @@ class Deb(PackageCase):
                 self.assertEqual(have[DIR + "/SHA256SUMS"].decode(), self.sums(plat))
                 self.assertEqual(have["/etc/needrestart/conf.d/backotter.conf"].decode(), NEEDRESTART)
                 self.licence(have["/usr/share/doc/backotter/copyright"])
+                self.assertEqual(have[KEY_FILE].decode(), KEY)
                 self.assertEqual(c.extractfile("./postinst").read(), rd(INSTALL, "rb"))
                 self.assertEqual(c.extractfile("./prerm").read(), rd(REMOVE, "rb"))
                 self.assertEqual(c.extractfile("./md5sums").read().decode(),
@@ -231,7 +244,18 @@ Description: whole-computer backups that restore to an empty disk
                     wr(f, data)
                 self.refuses("isn't the GPL's text", "--kinds", "deb", PACKAGE_GPL3=f)
                 self.assertFalse(os.path.exists(self.out))
-        self.made(PACKAGE_GPL3=os.path.join(self.t, "none"))    # (a tarball needs none)
+
+    def test_no_key(self):
+        secret = os.path.join(self.t, "secret.asc")
+        wr(secret, KEY.replace("PUBLIC", "PRIVATE"))
+        both = os.path.join(self.t, "both.asc")
+        wr(both, KEY + KEY.replace("PUBLIC", "PRIVATE"))
+        for p in (self.t + "/none", secret, both):
+            with self.subTest(p=p):
+                self.refuses(f"{p} isn't there, or isn't a public key: --kinds deb needs it (docs/release-keys.md)",
+                             "--kinds", "tar,deb", PACKAGE_KEY=p)
+                self.assertFalse(os.path.exists(self.out))
+        self.made(PACKAGE_KEY=self.t + "/none")     # (a tarball needs none)
 
     def test_kinds(self):
         for k in ("snap", "deb,snap", "", ",deb", "deb,", "deb rpm"):
@@ -267,8 +291,13 @@ class Spec(unittest.TestCase):
         t = subprocess.run([BASH, "-c", '. "$1" && package_spec 0.2.0', "sh", os.path.join(STICK, "backup-package.sh")],
                            check=True, capture_output=True, text=True).stdout
         for line in ("Name: backotter", "Version: 0.2.0", "Release: 1", "AutoReqProv: no", f"%dir {DIR}", f"{DIR}/*",
-                     "/usr/sbin/bko-backup", "/usr/bin/backotter-get", "%dir /usr/share/licenses/backotter", "cp -a %{tree}/. %{buildroot}/"):
+                     "/usr/sbin/bko-backup", "/usr/bin/backotter-get", "%dir /usr/share/licenses/backotter", "%dir /usr/share/backotter", KEY_FILE,
+                     "cp -a %{tree}/. %{buildroot}/"):
             self.assertIn("\n" + line + "\n", t)
+        # (The libraries' licences are the fourth line of the committed list.)
+        libs = rd(os.path.join(STICK, "licences-rustic.txt")).splitlines()[3]
+        self.assertTrue(libs.startswith("licences: MIT Apache-2.0 "), libs)
+        self.assertIn(f"\nLicense: {LICENCE}{libs[10:].replace(' ', ' AND ')}\n", t)
         self.assertIn(f"\n%post\n{rd(INSTALL)}%preun\n{rd(REMOVE)}%files\n", t)
         # Nothing in the two scripts or the text is a macro of rpm's.
         self.assertNotIn("%", rd(INSTALL) + rd(REMOVE) + t.split("%description\n")[1].split("%install\n")[0])
@@ -299,7 +328,7 @@ class Rpm(PackageCase):
                 self.assertEqual({r[0]: (int(r[1], 8) & 0o7777, r[2]) for r in rows}, want)
                 self.assertEqual({tuple(r[3:]) for r in rows}, {("root", "root", str(WHEN))})
                 self.assertEqual(self.q(name, "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}|%{OS}|%{EPOCH}|%{LICENSE}|%{BUILDHOST}|%{BUILDTIME}"),
-                                 f"backotter|0.2.0|1|{m}|linux|(none)|GPL-3.0-or-later AND (Apache-2.0 OR MIT)|backotter|{WHEN}")
+                                 f"backotter|0.2.0|1|{m}|linux|(none)|{LICENCE}MIT AND ISC|backotter|{WHEN}")
                 needs = out("rpm", "-qp", "--requires", os.path.join(self.out, name)).decode().splitlines()
                 self.assertEqual([x for x in needs if x != "/bin/sh" and not x.startswith("rpmlib(")], [])
                 self.assertEqual([self.q(name, "%{" + s + "}") for s in ("POSTIN", "PREUN", "PREIN", "POSTUN", "PRETRANS", "POSTTRANS")],
@@ -311,6 +340,7 @@ class Rpm(PackageCase):
                 self.assertEqual({n: rd(f"{d}{DIR}/{n}", "rb") for n in ("backotter-get", *THREE)}, self.files(plat))
                 self.assertEqual(rd(f"{d}{DIR}/SHA256SUMS"), self.sums(plat))
                 self.licence(rd(f"{d}{lic}/LICENSE", "rb"))
+                self.assertEqual(rd(d + KEY_FILE), KEY)
 
     def test_the_same_set_gives_the_same_bytes(self):
         a = self.made("--kinds", "rpm")

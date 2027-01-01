@@ -241,17 +241,21 @@ fn esp_area(v: &Value, fam: Family, disk: &str, dev: &str, p: &Value) -> Option<
     let no_fs = p.get("content").is_none_or(Value::is_null);
     let loader = !no_fs && uefi(v) && load_has_loader(fam, p);
     // Only these systems' dumps ask the running system which firmware started
-    // it.  Haiku's and DragonFly's always say "bios"; Redox's and Sculpt's go
-    // by what the disks can boot with.
+    // it.  Haiku's always says "bios"; Redox's and Sculpt's go by what the
+    // disks can boot with.
     let started_without = bios(v)
         && matches!(
             fam,
-            Family::FreeBsd | Family::NetBsd | Family::OpenBsd | Family::Illumos
+            Family::FreeBsd
+                | Family::DragonFly
+                | Family::NetBsd
+                | Family::OpenBsd
+                | Family::Illumos
         );
     // Load makes these systems' anew with no loader on it, so it asks.
     let comes_back_empty = matches!(
         fam,
-        Family::FreeBsd | Family::Haiku | Family::Redox | Family::Genode
+        Family::FreeBsd | Family::DragonFly | Family::Haiku | Family::Redox | Family::Genode
     );
     Some(Area {
         dev: dev.to_string(),
@@ -380,6 +384,9 @@ impl Area {
             "dump and back up again (a second try may read it)"
         } else if fam == Some(Family::FreeBsd) {
             "mount it, then dump and back up again, so that its files are in the backup"
+        } else if fam == Some(Family::DragonFly) {
+            // (Its files can be misread: `dfly::mounted_fats`.)
+            "copy the slice to another place with dd first"
         } else {
             "copy its files to another place first"
         }
@@ -1219,8 +1226,8 @@ mod tests {
             ("illumos", "uefi", OTHER_TYPE, true, Yes, false),
             ("illumos", "bios", ESP, false, Yes, false),
             ("illumos", "unknown", ESP, false, Unsure, false),
-            ("dragonfly", "uefi", ESP, false, Unsure, false),
-            ("dragonfly", "bios", ESP, false, Unsure, false),
+            ("dragonfly", "uefi", ESP, false, Unsure, true),
+            ("dragonfly", "bios", ESP, false, Yes, true),
             ("haiku", "uefi", ESP, false, Unsure, true),
             ("haiku", "bios", ESP, false, Unsure, true),
             ("redox", "bios", ESP, false, Unsure, true),

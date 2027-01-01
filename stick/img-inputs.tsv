@@ -92,13 +92,12 @@ all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
 -	stick/backup-set.sh	none	what a whole backup-bin is, for the scripts that write, promote and pack it
 -	stick/bko-bin-install.sh	none	installs a round's archivers as bko-bin, which the bins digest covers
 -	stick/backup-tarball.sh	none	makes bko-backup's release tarballs and packages from backup-bin
--	stick/release_manifest.py	none	writes the release manifest from finished files
--	stick/backotter-get.sh	none	the script that users run; in the bundle and packages
--	stick/release_script.py	none	puts a release's list in it
+-	stick/release*	none	makes a release from finished files: its manifest, the script's list, the .rpm files' signatures, the lists for apt, dnf and zypper
+-	stick/backotter*	none	the script that users run, in the bundle and packages; the source files for apt, dnf and zypper, and their public key (backotter-packages.asc)
 -	stick/backup-package.sh	none	makes bko-backup's .deb and .rpm, for backup-tarball.sh
 -	stick/backup-package-install.sh	none	the packages' script after an install
 -	stick/backup-package-remove.sh	none	the packages' script before a removal
--	stick/backup-package-licence.txt	none	the packages' licence text, before the GPL's
+-	stick/*licence*	none	the packages' and tarballs' licence texts, and licences.py, which makes rustic-bko's
 -	stick/img-round.sh	none	the round's dealer, on the Mac: plans, builds nothing itself
 -	stick/img_round.py	none	the round's planner, on the Mac
 -	stick/img_round_facts.py	none	the planner's facts on a host: reads digests and images, writes nothing
@@ -108,4 +107,4 @@ all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
 -	stick/img-retain.sh	none	deletes old prev-* sets (D6) after a build; never the current image
 -	stick/img-publish.sh	none	publishes a tested set for download, on the Mac
 -	stick/img_publish.py	none	the publisher's rules, on the Mac
--	stick/img-publish-host.sh	none	compresses copies of tested images; reads images/P, never writes it
+-	stick/img-publish-host.sh	none	copies tested images and compresses all but Linux's; reads images/P, never writes it

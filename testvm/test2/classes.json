@@ -47,7 +47,7 @@
                   "chimera-uefi", "chimera-zfs", "vanilla3", "pikaos4", "pikaos4-luks", "microos",
                   "solus49", "slackware15", "slackware15-uefi", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16", "pclinuxos", "pclinuxos-bios", "mageia10", "mageia10-luks", "tinyhat64", "kdelinux", "steamos3", "deepin25", "gnomeos51", "gnomeos51-tpm", "peppermint", "sparky", "openkylin", "qubes43"],
       "BSD": ["freebsd15", "freebsd15-mirror", "freebsd15-geli", "freebsd15-geli-bios", "freebsd15-geli-ufs", "freebsd14", "ghostbsd26", "ghostbsd26-zfs", "hardenedbsd15",
-              "hardenedbsd15-zfs", "netbsd11", "alpinebsd", "openbsd8", "dragonfly6"]
+              "hardenedbsd15-zfs", "netbsd11", "alpinebsd", "openbsd8", "dragonfly6", "dragonfly6-uefi"]
     },
     "no_family": ["devuan6"],
     "family_variants": {
@@ -184,7 +184,7 @@
                         "testvm/holttest1d/rescue-again.*",
                         "testvm/make-linuxlite.sh", "testvm/make-lmde.sh",
                         "testvm/make-mx.sh", "testvm/make-nitrux.sh", "testvm/make-parrot.sh", "testvm/holttest1d/parrot-boot.sh", "testvm/make-vitruvian.sh",
-                        "testvm/make-test-release.sh", "testvm/stick-write-check.sh", "testvm/stick-write-tool.py",
+                        "testvm/make-test-release.sh", "testvm/stick-write-check.sh", "testvm/stick-write-tool.py", "testvm/release-check.sh",
                         "testvm/holttest1d/cmp-*", "testvm/holttest1d/prep/fault-*.sh", "testvm/holttest1d/fault-prep-test.sh",
                         "testvm/holttest1d/prep/zfs-r11-*", "testvm/holttest1d/prep/wd-*.sh", "testvm/holttest1d/probe/*",
                         "testvm/holttest1d/img-boot.d/linux-arm64.json"]

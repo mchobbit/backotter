@@ -958,9 +958,26 @@ class SpecJson(unittest.TestCase):
         p = os.path.join(T2, "classes.json")
         cls.classes = jload(p) if os.path.exists(p) else None
 
+    def test_dragonfly6_uefis_blocks_key_it_alone(self):
+        """ht1-bsd.sh's dfly-esp blocks (the ESP's files) and new-guest.sh's dfly-uefi (its firmware)
+        are dragonfly6-uefi's: its two entries name them, and no other cell's key has them.  (A block
+        more or less on purpose changes the count here.)"""
+        for path, name, n, word in (("testvm/holttest1d/ht1-bsd.sh", "dfly-esp", 4, "esp_"),
+                                    ("testvm/test2/guest/new-guest.sh", "dfly-uefi", 1, "DragonFly")):
+            data = self.src.read(path)
+            self.assertEqual(data.count(b"# t2-only: " + name.encode() + b"\n"), n, path)
+            for v in (None, "img", "rescue", "bs2", "json", "reformat-ufs"):
+                self.assertNotIn(word, keys.only_text(data, v).decode(), (path, v))
+            self.assertIsNone(keys.only_blocks(data, [name])[1])
+            item = f"only:{path}#{name}"
+            for fam in ("holt", "guest"):
+                sf = keys.Specs(self.src).get(fam)
+                has = [g for g in sf.names() if item in (sf.entry(g).get("harness") or ())]
+                self.assertEqual(has, ["dragonfly6-uefi"] if (fam == "holt") == (name == "dfly-esp") else [], (fam, item))
+
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 125)   # 120 (kinoite45, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin, qubes43), and A6's five arm64 sources
+        self.assertEqual(len(names), 126)   # 121 (kinoite45, dragonfly6-uefi, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin, qubes43), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")

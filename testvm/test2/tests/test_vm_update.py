@@ -308,28 +308,33 @@ class TestInGuest(unittest.TestCase):
             [ebuild     U  ] sys-apps/dbus-1.16.6::gentoo [1.16.2::gentoo] 0 KiB
             [ebuild     U  ] sys-apps/dbus-broker-37::gentoo [36::gentoo] 0 KiB
             """)
+        name = re.search(r"^    (cpv_name\(\) .*)$", self.sections()["Linux.portage"], re.M)[1]
         for systemd, dbus in ((True, []), (False, ["sys-apps/dbus"])):
             ok = " ".join(self.source_ok(systemd))
-            script = f'SOURCE_OK="{ok}"\nplan=$(cat)\nprintf \'%s\\n\' "$plan" | {m[1]}\n'
+            script = f'{name}\nSOURCE_OK="{ok}"\nplan=$(cat)\nprintf \'%s\\n\' "$plan" | {m[1]}\n'
             r = subprocess.run(["sh", "-c", script], input=plan, capture_output=True, text=True)
             self.assertEqual(r.stdout.split(), ["dev-libs/font-adobe-100dpi", "dev-lang/rust"] + dbus + ["sys-apps/dbus-broker"], r.stderr)
 
     NOW = 1795412065       # 2026-11-23 05:34 UTC, the stand-in date's
 
-    def run_portage_plan(self, first, err, second="", index=None, systemd=False, vdb={}):
+    def run_portage_plan(self, first, err, second="", index=None, systemd=False, vdb={}, err2=None, third=None):
         """The Portage section's plan loop over a stand-in emerge, whose plan is FIRST with ERR on
         stderr, and SECOND once it is given an --exclude: (exit status, its output, each emerge's
-        arguments, $hold).  INDEX is Portage's copy of the binhost's index (None: no such file).
+        arguments, $hold).  With ERR2 the plan with --exclude fails, ERR2 on its stderr; THIRD is
+        the plan once HOLD_MASK is there (None: that fails too), and each call then ends in "mask:"
+        and the file's lines.  INDEX is Portage's copy of the binhost's index (None: no such file).
         SYSTEMD: the guest runs it (gentoo-systemd), else OpenRC (gentoo); VDB: source_ok's.  /run
         is a scratch folder, which the loop must leave empty."""
         sec = self.sections()["Linux.portage"]
-        m = re.search(r'^    HOLD_DAYS=\d+\n    hold=""\n.*?^    done\n    rm -f /run/bko-plan\.err\n', sec, re.M | re.S)
+        m = re.search(r'^    cpv_name\(\).*?^    HOLD_DAYS=\d+\n.*?^    done\n    rm -f /run/bko-plan\.err\n', sec, re.M | re.S)
         self.assertIsNotNone(m)
         ok = " ".join(self.source_ok(systemd, vdb))
         with tempfile.TemporaryDirectory() as d:
             Path(d, "first").write_text(textwrap.dedent(first))
             Path(d, "second").write_text(textwrap.dedent(second))
             Path(d, "err").write_text(textwrap.dedent(err))
+            Path(d, "err2").write_text(textwrap.dedent(err2 or ""))
+            Path(d, "third").write_text(textwrap.dedent(third or ""))
             os.mkdir(f"{d}/run")
             if index is not None:
                 os.makedirs(f"{d}/binhost/distfiles.gentoo.org/releases/amd64/binpackages/23.0/x86-64")
@@ -338,16 +343,23 @@ class TestInGuest(unittest.TestCase):
                 say() {{ echo "in-guest: $*"; }}
                 date() {{ echo {self.NOW}; }}
                 emerge() {{
+                    if [ -e {d}/mask/bko-hold ]; then
+                        echo "$* mask:" $(cat {d}/mask/bko-hold) >>{d}/calls
+                        cat {d}/third; {"false" if third is None else "true"}; return
+                    fi
                     echo "$*" >>{d}/calls
-                    case " $* " in *" --exclude="*) cat {d}/second ;; *) cat {d}/first; cat {d}/err >&2 ;; esac
+                    case " $* " in *" --exclude="*) cat {d}/second; cat {d}/err2 >&2; {"true" if err2 is None else "false"} ;; *) cat {d}/first; cat {d}/err >&2 ;; esac
                 }}
                 SOURCE_OK="{ok}"
                 o="--color=n --nospinner"
                 """) + (textwrap.dedent(m[0]).replace("/run/", f"{d}/run/").replace("/var/cache/edb/binhost", f"{d}/binhost")
+                        .replace("/etc/portage/package.mask/", f"{d}/mask/")
                         + 'echo "hold=$hold"\n')
             self.assertIn(f"{d}/binhost -name Packages", script)
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
             self.assertEqual(os.listdir(f"{d}/run"), [], "the plan loop leaves its file behind")
+            if r.returncode:
+                self.assertFalse(Path(d, "mask/bko-hold").exists(), "a stopped update leaves its mask behind")
             calls = Path(d, "calls").read_text().splitlines()
         hold = [l[5:].split() for l in r.stdout.splitlines() if l.startswith("hold=")]
         return r.returncode, r.stdout, calls, hold[0] if hold else None
@@ -488,6 +500,67 @@ class TestInGuest(unittest.TestCase):
             rc, out, calls, hold = self.run_portage_plan(self.GLIB[0], self.IGNORED, "", index)
             self.assertEqual((rc, len(calls)), (1, 1), (index, out))
             self.assertIn(stop, out)
+
+    GLIBC_MASKED = """\
+
+        !!! All ebuilds that could satisfy ">=sys-libs/glibc-2.44-r7" have been masked.
+        !!! One of the following masked packages is required to complete your request:
+        - sys-libs/glibc-9999::gentoo (masked by: missing keyword)
+        - sys-libs/glibc-2.44-r9::gentoo (masked by: exclude option)
+        - sys-libs/glibc-2.44-r8::gentoo (masked by: ~amd64 keyword)
+        - sys-libs/glibc-2.44-r7::gentoo (masked by: exclude option)
+
+        (dependency required by "sys-apps/portage-3.0.83-r3::gentoo" [binary])
+        """
+
+    def test_portage_masks_one_version_when_builds_need_a_newer_one(self):
+        """The binhost has glibc 2.44-r7, which its other builds need, and not yet 2.44-r9: the plan
+        with --exclude=sys-libs/glibc fails, and 2.44-r9 alone is masked instead; what the failure
+        doesn't name stays excluded (t2v-20261231T1624-089d's gentoo)."""
+        first = """\
+            [ebuild     U  ] sys-libs/glibc-2.44-r9 [2.43-r4]
+            [ebuild     U  ] sys-libs/zlib-1.4-r2 [1.3.2-r1]
+            [binary    gU  ] sys-apps/portage-3.0.83-r3-1 [3.0.83-r1]
+            """
+        third = "[binary    gU  ] sys-libs/glibc-2.44-r7-3 [2.43-r4]\n[binary    gU  ] sys-apps/portage-3.0.83-r3-1 [3.0.83-r1]\n"
+        rc, out, calls, hold = self.run_portage_plan(first, "", err2=self.GLIBC_MASKED, third=third)
+        self.assertEqual((rc, hold), (0, ["--exclude=sys-libs/zlib"]), out)
+        self.assertEqual(calls, ["-puDN --color=n --nospinner @world",
+                                 "-puDN --color=n --nospinner --exclude=sys-libs/glibc --exclude=sys-libs/zlib @world",
+                                 "-puDN --color=n --nospinner --exclude=sys-libs/zlib @world mask: =sys-libs/glibc-2.44-r9"])
+        self.assertIn("in-guest: held back, that version alone, as other builds need a newer one than installed:"
+                      " sys-libs/glibc-2.44-r9\n", out)
+        self.assertNotIn("@world failed", out)
+        # the version before has no build either: it stops the update, by name
+        rc, out, calls, hold = self.run_portage_plan(first, "", err2=self.GLIBC_MASKED,
+                                                     third="[ebuild     U  ] sys-libs/glibc-2.44-r7 [2.43-r4]\n")
+        self.assertEqual((rc, len(calls)), (1, 3), out)
+        self.assertIn("in-guest: source builds outside the allowlist: sys-libs/glibc\n", out)
+        # the third plan fails too, or the second for another reason: the old failure
+        for err2, n in ((self.GLIBC_MASKED, 3), ("!!! some other failure\n", 2)):
+            rc, out, calls, hold = self.run_portage_plan(first, "", err2=err2)
+            self.assertEqual((rc, len(calls)), (1, n), out)
+            self.assertIn("in-guest: emerge -puDN @world failed\n", out)
+        # and the mask goes once the update is done, or failed
+        self.assertRegex(self.sections()["Linux.portage"],
+                         r"emerge --depclean \$o \|\| \{ rm -f \$HOLD_MASK; exit 1; \}\n    rm -f \$HOLD_MASK\n")
+
+    def test_eopkg_restarts_a_replaced_sshd(self):
+        """Solus: an upgrade that replaces sshd re-executes PID 1 and restarts sshd, in that order;
+        one that doesn't leaves both alone (t2v-20261231T1624-089d: openssh 10.6 to 10.7)."""
+        sec = textwrap.dedent(self.sections()["Linux.eopkg"])
+        for new, rc_ctl, want, rc in (("new", 0, ["daemon-reexec", "try-restart sshd.service"], 0), ("old", 0, [], 0),
+                                      ("new", 1, ["daemon-reexec"], 1)):
+            with self.subTest(new=new, rc_ctl=rc_ctl), tempfile.TemporaryDirectory() as d:
+                Path(d, "sshd").write_text("old")
+                Path(d, "calls").write_text("")
+                script = textwrap.dedent(f"""\
+                    say() {{ echo "in-guest: $*"; }}
+                    eopkg() {{ if [ "$1" = up ]; then printf {new} >{d}/sshd; fi; }}
+                    systemctl() {{ echo "$*" >>{d}/calls; return {rc_ctl}; }}
+                    """) + sec.replace("/usr/sbin/sshd", f"{d}/sshd").replace("/run/systemd/system", d)
+                r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+                self.assertEqual((r.returncode, Path(d, "calls").read_text().splitlines()), (rc, want), r.stdout + r.stderr)
 
     def test_portage_still_stops_on_what_no_wait_brings(self):
         """Not held back, and named as before: a new package, a rebuild, a new slot, and whatever

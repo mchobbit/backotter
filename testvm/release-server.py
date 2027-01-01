@@ -3,13 +3,15 @@
 
     release-server.py DIR [--port N] [--cut NAME:BYTES[:TIMES]] [--no-ranges] [--swap NAME:FILE] [--log FILE]
 
-It listens on 127.0.0.1 only and prints its port as its first line. Script: BACKOTTER_BASE=http://127.0.0.1:PORT
-(in a guest: http://10.0.2.2:PORT). It serves the files of DIR and those one folder down (DIR/V/latest.json).
+It listens on 127.0.0.1 only and prints its port as its first line. Script: BACKOTTER_BASE=http://127.0.0.1:PORT/release
+(in a guest: http://10.0.2.2:PORT/release). It serves DIR's files, in folders of any depth; each part of a path begins
+with a letter or digit, so ".." and hidden files stay out.
 
 --cut        after BYTES of the body the connection is closed, TIMES times (default 1), then no more.
 --no-ranges  a request for a part gets the whole file (status 200).
 --swap       NAME gets FILE's bytes.
---log        a line for each request: PATH RANGE STATUS SENT (RANGE is - when none was asked, SENT in bytes).
+--log        a line for each request: PATH RANGE STATUS SENT (RANGE is - when none was asked, and HEAD for a HEAD
+             request, which zypper begins with; SENT in bytes).
 --cut and --swap may be given more than once. Stop it by its own process id.
 """
 
@@ -20,18 +22,31 @@ import re
 import sys
 import threading
 
-PATH = re.compile(r"/([A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+PATH = re.compile(r"(/[A-Za-z0-9][A-Za-z0-9._-]*)+\Z")
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # one request a connection, so a close is a cut
 
+    def file(self):
+        """The file that is asked for; None: there is none."""
+        s = self.server
+        file = s.swap.get(self.path.rsplit("/", 1)[-1]) or os.path.join(s.dir, self.path[1:])
+        return file if PATH.match(self.path) and os.path.isfile(file) else None
+
+    def do_HEAD(self):
+        file = self.file()
+        self.send_response(200 if file else 404)
+        self.send_header("Content-Length", str(os.path.getsize(file) if file else 0))
+        self.end_headers()
+        self.server.note(self.path, "HEAD", 200 if file else 404, 0)
+
     def do_GET(self):
         s = self.server
         name = self.path.rsplit("/", 1)[-1]
         asked = self.headers.get("Range")
-        file = s.swap.get(name) or os.path.join(s.dir, self.path[1:])
-        if not PATH.match(self.path) or not os.path.isfile(file):
+        file = self.file()
+        if not file:
             self.send_error(404)
             return s.note(self.path, asked, 404, 0)
         with open(file, "rb") as f:

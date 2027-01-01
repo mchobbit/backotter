@@ -3,10 +3,13 @@
 # whose variables it reads: SET, FILES, GET (the script backotter-get), when, and t,
 # its scratch folder.  Both hold the set's three programs and backotter-get in
 # /usr/libexec/backotter with a SHA256SUMS of plain names, the links
-# /usr/sbin/bko-backup and /usr/bin/backotter-get, and the licence text; the .deb
-# also a needrestart file.  Nothing is in /var, and setup writes the unit files.
+# /usr/sbin/bko-backup and /usr/bin/backotter-get, the public key that signs the
+# .rpm files and the package lists, and the licence text; the .deb also a
+# needrestart file.  Nothing is in /var, and setup writes the unit files.
 #
-#   package_ready KIND...     0 when this host can make them; else 1, why on stdout
+#   package_ready KIND...     0 when this host can make them (tar too); else 1, why on stdout
+#   package_licence           the licence text, for the tarball and both packages
+#   licences_fit ARCH         0 when it is of the set's rustic-bko; else 1, why on stdout
 #   package_fits ARCH         0 when the set's ARCH can be a package; else 1, why on stdout
 #   package_name KIND ARCH VERSION [-staging]     the file's name
 #   package_deb|package_rpm ARCH VERSION FILE     makes FILE and reads it back
@@ -15,7 +18,11 @@ PACKAGE_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The GPL's text, which must be the repository's LICENSE.
 PACKAGE_GPL3=${PACKAGE_GPL3:-/usr/share/common-licenses/GPL-3}
 PACKAGE_GPL3_SUM=3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
+# rustic-bko's libraries, by stick/licences.py.
+LICENCES_RUSTIC=${LICENCES_RUSTIC:-$PACKAGE_HERE/licences-rustic.txt}
+PACKAGE_KEY=${PACKAGE_KEY:-$PACKAGE_HERE/backotter-packages.asc}
 PACKAGE_DIR=usr/libexec/backotter
+PACKAGE_KEY_FILE=usr/share/backotter/backotter-packages.asc
 # DECISION(package-public-names): the packages name "BackOtter" and the site's address as their
 # maintainer, and as the holder of the copyright of bko-backup and bko-holt (backup-package-licence.txt).
 # Alternative: a person's name and mail address. Default, not asked.
@@ -27,13 +34,28 @@ run "bko-backup setup" as root for that.'
 package_ready() {
     local k x
     for k; do
-        case $k in deb) set -- dpkg-deb "" ;; rpm) set -- "rpmbuild rpm rpm2cpio cpio" " (Debian: apt-get -y install rpm)" ;; esac
+        case $k in tar) continue ;; deb) set -- dpkg-deb "" ;; rpm) set -- "rpmbuild rpm rpm2cpio cpio" " (Debian: apt-get -y install rpm)" ;; esac
         for x in $1; do
             command -v "$x" >/dev/null 2>&1 || { echo "no $x here$2, which --kinds $k needs"; return 1; }
         done
+        # (A secret key never gets into a package.)
+        [[ $(head -n 1 -- "$PACKAGE_KEY" 2>/dev/null) == "-----BEGIN PGP PUBLIC KEY BLOCK-----" ]] && ! grep -q 'PRIVATE KEY' -- "$PACKAGE_KEY" ||
+            { echo "$PACKAGE_KEY isn't there, or isn't a public key: --kinds $k needs it (docs/release-keys.md)"; return 1; }
     done
     [[ $(sha256sum "$PACKAGE_GPL3" 2>/dev/null | cut -d' ' -f1) == "$PACKAGE_GPL3_SUM" ]] ||
         { echo "$PACKAGE_GPL3 isn't there, or isn't the GPL's text as in the repository's LICENSE"; return 1; }
+}
+
+package_licence() { cat "$PACKAGE_HERE/backup-package-licence.txt" "$PACKAGE_HERE/licences-other.txt" "$LICENCES_RUSTIC" "$PACKAGE_GPL3"; }
+
+licences_fit() {
+    local is
+    is=$(backup_set_rustic "$SET/linux-$1/rustic-commit")
+    [[ $(head -n 2 -- "$LICENCES_RUSTIC" 2>/dev/null) == "rustic ${is/ /$'\n'rustic_core }" ]] || {
+        echo "$LICENCES_RUSTIC isn't of this set's rustic-bko. Make it again and commit it, where the fork and its crates are:"
+        echo "  stick/licences.py make --rustic REPO --rev ${is% *} --out stick/licences-rustic.txt"
+        return 1
+    }
 }
 
 package_fits() {
@@ -57,13 +79,13 @@ package_name() {
 package_tree() {
     local d=$t/tree doc=usr/share/licenses/backotter/LICENSE
     [[ $1 == rpm ]] || doc=usr/share/doc/backotter/copyright
-    mkdir -p "$d/$PACKAGE_DIR" "$d/usr/sbin" "$d/usr/bin" "$d/${doc%/*}" &&
+    mkdir -p "$d/$PACKAGE_DIR" "$d/usr/sbin" "$d/usr/bin" "$d/${PACKAGE_KEY_FILE%/*}" "$d/${doc%/*}" &&
         (cd "$SET/linux-$2" && cp -- $FILES "$d/$PACKAGE_DIR/") && cp -- "$GET" "$d/$PACKAGE_DIR/backotter-get" &&
         { backup_set_lines "$SET" "linux-$2" | sed 's|  linux-[a-z0-9]*/|  |' && (cd "$d/$PACKAGE_DIR" && sha256sum backotter-get); } |
             LC_ALL=C sort -k 2 >"$d/$PACKAGE_DIR/SHA256SUMS" &&
         ln -s ../libexec/backotter/bko-backup "$d/usr/sbin/bko-backup" &&
         ln -s ../libexec/backotter/backotter-get "$d/usr/bin/backotter-get" &&
-        cat "$PACKAGE_HERE/backup-package-licence.txt" "$PACKAGE_GPL3" >"$d/$doc" || return 1
+        cp -- "$PACKAGE_KEY" "$d/$PACKAGE_KEY_FILE" && package_licence >"$d/$doc" || return 1
     [[ $1 == rpm ]] || {
         # DECISION(needrestart-leaves-a-backup-running): the .deb holds a file that keeps needrestart
         # (Ubuntu's, after each apt call) from restarting a running backup at an upgrade.
@@ -92,6 +114,8 @@ package_list() {
         echo "-rw-r--r-- root/root /$PACKAGE_DIR/SHA256SUMS"
         echo "lrwxrwxrwx root/root /usr/sbin/bko-backup ../libexec/backotter/bko-backup"
         echo "lrwxrwxrwx root/root /usr/bin/backotter-get ../libexec/backotter/backotter-get"
+        echo "drwxr-xr-x root/root /${PACKAGE_KEY_FILE%/*}"
+        echo "-rw-r--r-- root/root /$PACKAGE_KEY_FILE"
         if [[ $1 == deb ]]; then
             printf 'drwxr-xr-x root/root %s\n' / /etc /etc/needrestart /etc/needrestart/conf.d /usr /usr/bin /usr/libexec \
                 /usr/sbin /usr/share /usr/share/doc /usr/share/doc/backotter
@@ -103,13 +127,13 @@ package_list() {
     } | LC_ALL=C sort
 }
 
-# package_back KIND ARCH <SEEN: the package, unpacked in $t/back, has the set's programs and the script, and
+# package_back KIND ARCH <SEEN: the package, unpacked in $t/back, has the set's programs, the script and the key, and
 # SEEN (its own list, in package_list's form) names what it should and no more.
 package_back() {
     local f
     (cd "$t/back/$PACKAGE_DIR" && sha256sum -c --quiet --strict SHA256SUMS) || return 1
     for f in $FILES; do cmp "$SET/linux-$2/$f" "$t/back/$PACKAGE_DIR/$f" || return 1; done
-    cmp "$GET" "$t/back/$PACKAGE_DIR/backotter-get" || return 1
+    cmp "$GET" "$t/back/$PACKAGE_DIR/backotter-get" && cmp "$PACKAGE_KEY" "$t/back/$PACKAGE_KEY_FILE" || return 1
     sed 's/ *$//' | LC_ALL=C sort | diff <(package_list "$1") - >&2 ||
         { echo "backup-package: it doesn't hold what it should (above: < should, > does)" >&2; return 1; }
 }
@@ -143,6 +167,8 @@ END
 # package_spec VERSION: the .rpm's spec.  The first three lines keep the programs' bytes and add
 # no links; no glibc is required (the programs are static).
 package_spec() {
+    local libs
+    libs=$(sed -n '4s/^licences: //p' "$LICENCES_RUSTIC")
     cat <<END
 %global debug_package %{nil}
 %global _build_id_links none
@@ -157,7 +183,7 @@ Name: backotter
 Version: $1
 Release: 1
 Summary: Whole-computer backups that restore to an empty disk
-License: GPL-3.0-or-later AND (Apache-2.0 OR MIT)
+License: GPL-3.0-or-later AND GPL-3.0-or-later WITH GCC-exception-3.1 AND LGPL-2.1-or-later AND Apache-2.0 WITH LLVM-exception AND ${libs// / AND }
 URL: https://kotter.dev/
 AutoReqProv: no
 %description
@@ -174,6 +200,8 @@ $(cat "$PACKAGE_HERE/backup-package-remove.sh")
 /$PACKAGE_DIR/*
 /usr/sbin/bko-backup
 /usr/bin/backotter-get
+%dir /${PACKAGE_KEY_FILE%/*}
+/$PACKAGE_KEY_FILE
 %dir /usr/share/licenses/backotter
 %license /usr/share/licenses/backotter/LICENSE
 END
@@ -191,6 +219,7 @@ package_rpm() {
         { echo "backup-package: it requires more than /bin/sh and rpmlib (above)" >&2; return 1; }
     cmp <(rpm --dbpath "$t/rpmdb" -qp --qf '%{POSTIN}\n' "$3") "$PACKAGE_HERE/backup-package-install.sh" &&
         cmp <(rpm --dbpath "$t/rpmdb" -qp --qf '%{PREUN}\n' "$3") "$PACKAGE_HERE/backup-package-remove.sh" || return 1
-    rpm2cpio "$3" | (cd "$t/back" && cpio -id --quiet --no-absolute-filenames) || return 1
+    # (cat: cpio leaves off before the last bytes, and rpm2cpio, still writing, then fails now and then.)
+    rpm2cpio "$3" | (cd "$t/back" && cpio -id --quiet --no-absolute-filenames && cat >/dev/null) || return 1
     rpm --dbpath "$t/rpmdb" -qp --qf '[%{FILEMODES:perms} %{FILEUSERNAME}/%{FILEGROUPNAME} %{FILENAMES} %{FILELINKTOS}\n]' "$3" | package_back rpm "$1"
 }

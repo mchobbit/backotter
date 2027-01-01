@@ -329,9 +329,9 @@ in §14.
   build when its stick/ inputs, its builder, the ISO, slim, the host tools
   or the binaries differ from the digest taken at its start (the media
   aside: the build's own fetch sets them).
-- **C8. What is tested is the raw image.** Publishing compresses a copy and
-  checks that the decompressed copy has the raw image's SHA-256, as
-  `compress-images.sh` does today.
+- **C8. What is tested is the raw image.** Publishing compresses a copy (but
+  Linux's, which is published raw, §7) and checks that the decompressed copy
+  has the raw image's SHA-256, as `compress-images.sh` does today.
 - **C9. Locks and order as today.** `images/.lock-P`, done.exit written last,
   and img-xcopy's move-then-done.exit protocol stay the only way an image
   directory changes. A retest (§6) follows them too.
@@ -1188,7 +1188,7 @@ due by the harness digest.
   deletes a directory that a running refresh reads as its parent (it holds
   `images/.lock-P`), and a deleted image that an ImgTest2 pin still
   hard-links frees its space only when the pin moves. Published sets stay
-  as `.xz`.
+  as `.xz`, but for Linux's raw image.
 - **As built (I5).** `img-one.sh` writes `SHA256SUMS` once the build is
   checked, before the boot tests, whatever their verdict (compress-images.sh
   wrote it only after a pass); `BKO_IMG_COMPRESS=1` still compresses after a
@@ -1218,6 +1218,13 @@ due by the harness digest.
   decompressed SHA-256 (C8), writes `P/SHA256SUMS` with both lines and drops
   the raw copy, then renames the whole to `publish/SET` with the Mac's
   `PUBLISHED.json` (what was proved, where). A set name is published once.
+- **Linux stays raw (DI6, 2027-01-01).** For `linux` there is no xz: the raw
+  image stays in `publish/SET/linux/`, and its `SHA256SUMS` has that one
+  line. A release takes only the raw Linux image (`release_manifest.py`
+  refuses its `.img.xz`), so an `.xz` would only cost time.
+  `DECISION(publish-linux-raw-only)`, not asked yet. As a hard link the image
+  costs no disk while `images/linux` has it. A set published before has no
+  raw Linux image: publish it again, under a new name.
 
 ## 8. Speedup 5: cross-compiled bko-holt (and bko-rescue)
 

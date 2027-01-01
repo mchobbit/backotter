@@ -294,6 +294,16 @@ UEFI.add("kinoite45")
 NEW_GUESTS.add("kinoite45")
 PM["rpm-ostree"] += " kinoite45"
 PM_OF["kinoite45"] = "rpm-ostree"
+# dragonfly6-uefi (2026-12-28, make-dragonfly.sh --uefi): GuestTest2's and a HoltTest2 source
+# (family BSD), dragonfly6 on GPT started by UEFI, its rescuer dragonfly6's; held until its first
+# PASS; no SticTest2 check.
+GUESTS.append("dragonfly6-uefi")
+UEFI.add("dragonfly6-uefi")
+NEW_GUESTS.add("dragonfly6-uefi")
+PM["DragonFly"] += " dragonfly6-uefi"
+PM_OF["dragonfly6-uefi"] = "DragonFly"
+BSD_PLAT["dragonfly6-uefi"] = "dragonfly"
+BSD_RESCUER["dragonfly6-uefi"] = "dragonfly6-newfsid.qcow2"
 # gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
 # HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
 # check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,

@@ -673,6 +673,9 @@ impl Builder<'_> {
         left_empty: &mut Vec<(Line<'l>, String)>,
     ) {
         // autorewritten
+        if self.is_kept_esp_line(&line) {
+            return;
+        }
         let e = line.e;
         if let Some(fs) = self.left_empty(&line.src) {
             // On a disk this run doesn't partition, a node that holds that
@@ -717,6 +720,21 @@ impl Builder<'_> {
                 "fstab's {file} ({ty}) is on {src}, whose {fs} is on {dev} already, which this run doesn't partition: mounted for the restore as found, so what the backup has under {file} is restored into it"
             ));
         }
+    }
+
+    /// Whether LINE is on `DragonFly`'s EFI system partition that the source
+    /// didn't have mounted, and the dump has whole; says so.  Mounted, it would
+    /// hide its mount point's directory, which the backup has.
+    fn is_kept_esp_line(&mut self, line: &Line<'_>) -> bool {
+        let Line { file, src, .. } = line;
+        let is_kept = self.fam == Some(crate::other::Family::DragonFly)
+            && (self.layout.device(src)).is_some_and(|v| v.get("esp_image").is_some());
+        if is_kept {
+            self.notes.push(format!(
+                "fstab's {file} ({src}) wasn't mounted when the source was dumped: not mounted for the restore"
+            ));
+        }
+        is_kept
     }
 
     /// Whether LINE is on a raw volume or a raw partition (`crate::rawpart`),

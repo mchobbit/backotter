@@ -1888,7 +1888,15 @@ impl Layout {
                         continue;
                     }
                     None => {
-                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS) leave a disk out, and any other's a disk whose partition table load can't make; dump this system again with --only-disk naming the disks to restore"));
+                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS) leave a disk out, and any other's a disk whose partition table load can't make; {}",
+                            if crate::other::Family::of_layout(&self.v)
+                                == Some(crate::other::Family::DragonFly)
+                            {
+                                "take that disk off, then dump this system again"
+                            } else {
+                                "dump this system again with --only-disk naming the disks to restore"
+                            }
+                        ));
                         continue;
                     }
                 },

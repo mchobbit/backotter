@@ -495,6 +495,7 @@ pub(crate) fn boot_mode_here(sys: &Sys) -> Option<&'static str> {
             }
         }
         Some(Family::OpenBsd) => sys.run("dmesg", &[])?.contains("efi0 at "),
+        Some(Family::DragonFly) => crate::other::dfly::by_uefi(sys)?,
         Some(Family::Illumos) => sys.run("prtconf", &["-v"])?.contains("efi-systab"),
         Some(_) => return None,
     };
@@ -516,8 +517,9 @@ pub(crate) fn efivars_here(sys: &Sys) -> Option<bool> {
                 None => uefi == Some(true) && !sys.list("/sys/firmware/efi/efivars").is_empty(),
             })
         }
-        // FreeBSD's efibootmgr writes them through the kernel's EFI runtime.
-        Some(Family::FreeBsd) => uefi,
+        // FreeBSD's and DragonFly's efibootmgr write them through the kernel's
+        // EFI runtime.
+        Some(Family::FreeBsd | Family::DragonFly) => uefi,
         // load writes none elsewhere.
         Some(_) => Some(false),
     }

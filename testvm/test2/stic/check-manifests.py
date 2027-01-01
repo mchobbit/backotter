@@ -842,7 +842,7 @@ def check_spec(path, files):
             for name in names_:
                 others = [listed[n] for n in names_ if n != name]
                 for sec in sorted(set.intersection(*others) - listed[name]) if others else ():
-                    if "#" in sec:
+                    if "#" in sec and not sec.startswith("only:"):    # (an only: item is one guest's own blocks)
                         errs.append(f"{path}#{name}: {sec}: every other guest of its package manager lists it")
 
     def guest_exempt(entry, p):

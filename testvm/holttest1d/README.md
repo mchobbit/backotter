@@ -1342,6 +1342,9 @@ It differs from the plan above in these ways:
   what can't be kept or changes at every boot, each with its reason: ZFS
   vdev GUIDs and object numbers, btrfs subvolume UUIDs, md members'
   device UUIDs, LVM's last-writer fields, mount order, usage, zram.
+  With load's plan (`--plan`), each btrfs snapshot must have the ID that the
+  plan's notes say, snapper's too, or else the source's.  Without a plan, the
+  IDs of snapper's snapshots aren't compared.
 - `vm-run` takes its SSH port from `SSH_PORT`; `ht1.sh` sets it from
   `HT_PORT`.
 

@@ -5885,8 +5885,8 @@ class SharedSnapshotIds(unittest.TestCase):
         """None announced; another ID; another source ID; another filesystem's."""
         self.differs(self.LIVE)
         self.differs(self.LIVE, self.SLOT)
-        self.assertIn(".id: 269 -> 266", self.differs(self.LIVE, self.ETC.replace("266", "269")))
-        self.assertNotIn("as load's plan announced", self.differs(self.LIVE, self.ETC.replace("262", "263")))
+        self.assertIn(".id: 269 -> 266", self.differs(self.LIVE, self.ETC.replace("266", "269"), self.SLOT))
+        self.assertNotIn("as load's plan announced", self.differs(self.LIVE, self.ETC.replace("262", "263"), self.SLOT))
         self.differs(self.LIVE, self.ETC, uuid="2925f3bf-0000-40b4-8b04-66046ae6a4c5")
 
     def test_an_announced_move_that_did_not_happen(self):
@@ -5901,17 +5901,100 @@ class SharedSnapshotIds(unittest.TestCase):
         above = [s for s in self.SUBS if s[1] < 262] + [("@system/.etc.1795820164", 262, 263, "@system/etc"), ("@system/home/tester", 264, 264, None)]
         self.differs(above, self.ETC.replace("266", "263"))
         plain = [(p, a, b, None if a == 262 else o) for p, a, b, o in self.LIVE]
-        self.differs(plain, self.ETC)
+        self.differs(plain, self.ETC, self.SLOT)
         for src, dst in ((plain, self.LIVE), (self.LIVE, plain)):
-            rc, out = self.planned(self.kde(False, src), self.kde(True, dst), self.ETC)
+            rc, out = self.planned(self.kde(False, src), self.kde(True, dst), self.ETC, self.SLOT)
             self.assertEqual(rc, 1, out)
             self.assertNotIn("as load's plan announced", out)
 
     def test_a_snapper_snapshot_made_before_it(self):
-        """The later one may be snapper's, whose own ID isn't compared."""
+        """The later one may be snapper's."""
         subs = [s for s in self.SUBS if s[1] < 262] + [("@system/.etc.1795820164", 262, 263, "@system/etc"), (self.SNAPPER, 264, 262, "@system")]
-        rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), self.ETC.replace("266", "263"))
+        rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), *self.notes(subs))
         self.assertEqual(rc, 0, out)
+
+    def snapper(self, subs, *moves, want=1, **kw):
+        rc, out = self.planned(self.kde(False, subs), self.kde(True, subs), *moves, **kw)
+        self.assertEqual(rc, want, out)
+        self.assertEqual("DIFF snapper-ids: " in out, bool(want), out)
+        self.assertNotIn("DIFF storage.", out)
+        return out
+
+    def test_a_snapper_snapshots_id_is_the_plans(self):
+        """The one announced: not the source's, and no other."""
+        says = "the IDs that load's plan says: 1\n"
+        self.assertIn(says, self.snapper(self.LIVE, self.ETC, self.SLOT, want=0))
+        for here in (768, 266):
+            subs = [(p, a, here if p == self.SNAPPER else 265 if a == 262 else b, o) for p, a, b, o in self.LIVE]
+            out = self.snapper(subs, self.ETC.replace("266", "265"), self.SLOT)
+            self.assertIn(f"DIFF snapper-ids: btrfs {self.UUID}: {self.SNAPPER}: ID {here}, not 268 (as load's plan announced)", out)
+            self.assertNotIn(says, out)
+
+    def test_a_snapper_snapshot_the_plan_has_not(self):
+        """It keeps the source's ID: no note, one for another source ID, or
+        another filesystem's."""
+        own = self.SUBS[:3] + [(self.SNAPPER, 266, 266, "@system")]
+        self.snapper(own, want=0)
+        moved = self.SUBS[:3] + [(self.SNAPPER, 266, 268, "@system")]
+        note = self.SLOT
+        for notes, uuid in (((), self.UUID), ((note.replace("266", "265"),), self.UUID), ((note,), "2925f3bf-0000-40b4-8b04-66046ae6a4c5")):
+            self.assertIn(f"{self.SNAPPER}: ID 268, not 266 (the source's, as load's plan announced no other)", self.snapper(moved, *notes, uuid=uuid))
+
+    def test_a_subvolume_in_a_snapper_snapshot_too(self):
+        """A transactional system's /etc of each slot."""
+        etc = self.SNAPPER + "/etc"
+        for here, want in ((269, 0), (270, 1)):
+            subs = self.LIVE + [(etc, 268, here, None)]
+            out = self.snapper(subs, self.ETC, self.SLOT, f"{etc}: ID 268 on the source, 269 here", want=want)
+            self.assertEqual(f"{etc}: ID 270, not 269 " in out, bool(want), out)
+
+    def test_snapper_snapshots_after_a_rollback(self):
+        """Slot 2 is / and made first; slot 1 gets the ID after it, and so slot 3
+        the next, with no later one made before it: the plan's IDs, all the same."""
+        slot = "@system/.snapshots/{}/snapshot".format
+        subs = self.SUBS[:3] + [(slot(1), 259, 261, None), (slot(2), 260, 260, None), (slot(3), 261, 262, slot(2))]
+        self.assertIn("the IDs that load's plan says: 3\n", self.snapper(subs, *self.notes(subs), want=0))
+        self.assertIn(f"{slot(3)}: ID 262, not 261 ", self.snapper(subs, *self.notes(subs)[:1]))
+
+    def test_a_snapper_snapshots_id_with_no_plan(self):
+        """Not compared; nor is one that is missing, which is a DIFF by its path."""
+        subs = self.SUBS[:3] + [(self.SNAPPER, 266, 768, "@system")]
+        rc, out = self.judge(self.kde(False, subs), self.kde(True, subs))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("load's plan", out)
+        self.snapper(subs, want=0, head="ssh: connect to host\n")
+        rc, out = self.planned(self.kde(False, subs), self.kde(True, self.SUBS[:3]), *self.notes(subs))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("snapper-ids", out)
+        self.assertIn("DIFF storage.btrfs.0.subvolumes.3.path", out)
+
+    def test_the_golden_plans_of_snapper_systems(self):
+        """Each guest's own dump, with the IDs its golden plan says, passes the
+        check; with another ID for any one of its snapper snapshots, it doesn't."""
+        corpus = os.path.join(HERE, "../../holt/tests/corpus")
+        if not os.path.isdir(corpus):
+            self.skipTest("no corpus of bko-holt here")
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("judge_under_test", JUDGE)
+        judge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(judge)
+        for guest, count in (("tumbleweed", 2), ("garuda", 4), ("kdelinux", 1), ("microos", 16)):
+            plan = os.path.join(corpus, guest, "plan.txt")
+            with open(os.path.join(corpus, guest, "src.json")) as f:
+                src = json.load(f)
+            told = judge.plan_moved_ids(plan)
+            dst = copy.deepcopy(src)
+            for fs in dst["storage"]["btrfs"]:
+                for v in fs["subvolumes"]:
+                    moved = told.get(fs["uuid"], {}).get(v["path"].removeprefix("<FS_TREE>/"))
+                    v["id"] = moved[1] if moved else v["id"]
+            self.assertEqual(judge.snapper_ids(src, dst, told), ([], count), guest)
+            for fs in dst["storage"]["btrfs"]:
+                for v in fs["subvolumes"]:
+                    if "/.snapshots/" in v["path"]:
+                        v["id"] += 500
+                        self.assertEqual(len(judge.snapper_ids(src, dst, told)[0]), 1, f"{guest}: {v['path']}")
+                        v["id"] -= 500
 
     def test_too_many_ids_before_it(self):
         """More than load burns: the next free one, which is lower."""

@@ -62,7 +62,8 @@ compression property, GRUB's cryptomount, the ESP, the console's prompts
 
 --plan FILE is the plan that load printed for the restore (`load --only plan`).
 Its notes say which btrfs snapshots get another ID here, and which; each must
-have that one, and every other subvolume its own (shared_snapshot_ids).  In the
+have that one, and every other subvolume its own (shared_snapshot_ids;
+snapper_ids for snapper's snapshots, whose IDs aren't compared with no plan).  In the
 fs form it says whether load makes snapshots after boot (boot_stage_holds).
 
 --grow BYTES is for a restore onto disks BYTES bigger than the source's: a
@@ -2919,7 +2920,7 @@ def btrfs_by_path(d):
     snapshot's ID, its qgroup's, and whether it has an origin (each is a
     snapshot of the one before it; after a rollback the live root, made
     first, has none) are not compared; its path, flags and qgroup
-    membership are."""
+    membership are.  (Its ID is snapper_ids', where there is load's plan.)"""
     for fs in (d.get("storage") or {}).get("btrfs") or []:
         subs = fs.get("subvolumes") or []
         for v in subs:
@@ -3027,6 +3028,38 @@ def btrfs_ids(d):
             for fs in (d.get("storage") or {}).get("btrfs") or []]
 
 
+def snapper_ids(src, dst, plan):
+    """The IDs of snapper's snapshots, and of the subvolumes in them, that are
+    in both dumps, which must be as they are before btrfs_by_path: with PLAN
+    (plan_moved_ids'), each must have the ID it announced for the source's,
+    or else the source's.  (Load's reason isn't asked for, as
+    moved_as_planned does: after a rollback, one may move only because the
+    slot before it, an older one, did.)  One that is missing is a DIFF by its
+    path.  Without PLAN, nothing.  -> (problems, how many were compared)."""
+    bad, n = [], 0
+    if plan is None:
+        return bad, n
+    fa, fb = ((d.get("storage") or {}).get("btrfs") or [] for d in (src, dst))
+    # (By UUID; by place where the restored one has another, as with --new-uuids.)
+    place = {fs.get("uuid"): i for i, fs in enumerate(fb)}
+    ia, ib = btrfs_ids(src), btrfs_ids(dst)
+    for i, fs in enumerate(fa):
+        uuid = fs.get("uuid")
+        j = place.get(uuid, i if len(fa) == len(fb) else None)
+        if j is None:
+            continue
+        told = plan.get(uuid) or {}
+        for p, a in ia[i].items():
+            if p not in ib[j] or not (SNAPPER_SLOT.search(p) or IN_SLOT.search(p)):
+                continue
+            n += 1
+            was, here = told.get(p, (None, None))
+            want, why = (here, "as load's plan announced") if was == a else (a, "the source's, as load's plan announced no other")
+            if ib[j][p] != want:
+                bad.append(f"btrfs {uuid}: {p}: ID {ib[j][p]}, not {want} ({why})")
+    return bad, n
+
+
 def moved_as_planned(sa, sb, told, ids_a, ids_b):
     """{source ID: ID here} that load's plan announced (TOLD: path to both).
     One is left out, and so a DIFF if it moved, unless its source ID is the
@@ -3077,7 +3110,7 @@ def shared_snapshot_ids(src, dst, plan=None, ids=None):
     Such a subvolume's source ID, and what names it (its level-0 qgroup, a
     qgroup's parents, a subvolume's parent and top_level, the default
     subvolume), become its ID here, in SRC.  Otherwise nothing changes, and
-    the IDs are DIFFs.  Snapper's slots are btrfs_by_path's.  The (path,
+    the IDs are DIFFs.  Snapper's slots are snapper_ids'.  The (path,
     source ID, ID here) of each moved."""
     out = []
     pairs = zip((src.get("storage") or {}).get("btrfs") or [], (dst.get("storage") or {}).get("btrfs") or [])
@@ -6497,6 +6530,7 @@ def main():
         del sys.argv[1]
     src, dst = (md_by_name(illumos_normalise(load_json(p))) for p in sys.argv[1:3])
     ids = btrfs_ids(src), btrfs_ids(dst)
+    sn_bad, sn_count = snapper_ids(src, dst, plan)
     src, dst = btrfs_by_path(src), btrfs_by_path(dst)
     illumos_clones(src, dst)
     for x in zfs_left_out(src, dst):
@@ -6746,6 +6780,11 @@ def main():
         else:
             real.append(k)
             print(f"DIFF {k}: {json.dumps(a.get(k, '<absent>'))[:200]} -> {json.dumps(b.get(k, '<absent>'))[:200]}")
+    for x in sn_bad:
+        real.append("snapper-ids")
+        print(f"DIFF snapper-ids: {x}")
+    if sn_count and not sn_bad:
+        print(f"snapper's snapshots, and the subvolumes in them, have the IDs that load's plan says: {sn_count}")
     for x in tu_bad:
         real.append("transactional")
         print(f"DIFF transactional: {x}")
